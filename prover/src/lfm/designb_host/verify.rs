@@ -641,11 +641,17 @@ impl LeafSchedule {
     }
 }
 
-/// Level 1's schedule as the prover pages it: its leaves' maximal affine runs
-/// ([`super::affine_runs`]'s entries, in program order), never one word a leaf.
+/// Level 1's schedule as the prover pages it (page order version 2, change L3): its leaves'
+/// affine runs in program order, none crossing a unit edge, those outside the units EXACTLY each
+/// stretch's ([`super::affine_runs_v2`]), never one word a leaf; the units (the groups of the
+/// plan, leaf ranges); and under the walk its units as records at their interfaces (the
+/// evaluation then takes each record's inner sums once, [`super::sched2::units`]).
 pub(crate) struct EntrySchedule {
     pub(crate) entries: Vec<Entry>,
     pub(crate) leaves: usize,
+    pub(crate) units: Vec<(usize, usize)>,
+    #[cfg(feature = "canon-tiers")]
+    pub(crate) v2: Option<super::sched2::units::V2>,
 }
 
 impl EntrySchedule {
@@ -683,9 +689,13 @@ impl EntrySchedule {
     }
 
     /// A leaf-by-leaf schedule's entries: every leaf's word count against its template's, then
-    /// the affine runs.
+    /// the affine runs of each stretch and each unit (`units`, leaf ranges).
     #[cfg_attr(feature = "canon-tiers", allow(dead_code))]
-    pub(crate) fn of_leaves(key: &ReleaseKey, s: &LeafSchedule) -> Result<Self, String> {
+    pub(crate) fn of_leaves(
+        key: &ReleaseKey,
+        s: &LeafSchedule,
+        units: Vec<(usize, usize)>,
+    ) -> Result<Self, String> {
         let mut last: Option<(u128, u32)> = None;
         for (i, h) in s.ids.iter().enumerate() {
             let n = match last {
@@ -715,8 +725,11 @@ impl EntrySchedule {
             .map(|i| (s.ids[i], s.words(i)))
             .collect();
         Ok(EntrySchedule {
-            entries: super::affine_runs(&per, |p| p.0, |p| p.1),
+            entries: super::affine_runs_v2(&per, |p| p.0, |p| p.1, &units)?,
             leaves: s.ids.len(),
+            units,
+            #[cfg(feature = "canon-tiers")]
+            v2: None,
         })
     }
 }
@@ -737,7 +750,7 @@ pub(crate) fn level1_schedule(
     #[cfg(not(feature = "canon-tiers"))]
     {
         use super::super::whir_block::PartsOf;
-        let leaves = match of {
+        let (leaves, units) = match of {
             PartsOf::Closed => standin_schedule(plan, key)?,
             PartsOf::Leaf(leaf) => {
                 let (instrs, num_addrs, marks) =
@@ -745,7 +758,7 @@ pub(crate) fn level1_schedule(
                 schedule_of_instrs(instrs, num_addrs, &marks, key)?
             }
         };
-        EntrySchedule::of_leaves(key, &leaves)
+        EntrySchedule::of_leaves(key, &leaves, units)
     }
 }
 
@@ -762,6 +775,18 @@ struct WalkState {
     release: std::collections::HashSet<u128>,
     /// Whether the release macros ([`MACROS_ENV`]) are in the memo.
     macros: bool,
+    /// Each release macro's structure (page order version 2's inner layout), made once.
+    preps: super::sched2::units::PrepCache,
+}
+
+/// Diagnostic A/B of change L3 (`DBV_L3=flat`): level 1's paged chips evaluated from the flat
+/// entries ([`super::layout_v2_entries`], [`super::eval_chip`]) in place of the units'
+/// inner sums ([`super::sched2::units::eval_v2`]); `DBV_L3=check` evaluates both and refuses
+/// unless EQUAL. The units are the default.
+#[cfg(feature = "canon-tiers")]
+fn l3_mode() -> &'static str {
+    static MODE: OnceLock<String> = OnceLock::new();
+    MODE.get_or_init(|| std::env::var("DBV_L3").unwrap_or_else(|_| "units".into()))
 }
 
 /// [`level1_schedule`] by the walk: its group records resolved into entries with no leaf
@@ -799,6 +824,7 @@ fn walk_schedule(
                 scratch: Default::default(),
                 release: key.rom.keys().copied().collect(),
                 macros: macros.is_some(),
+                preps: Default::default(),
             })
         })
         .as_ref()
@@ -829,7 +855,16 @@ fn walk_schedule(
     let workers = rayon::current_num_threads();
     let t_walk = std::time::Instant::now();
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
-    let ws = sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st)?;
+    let with_units = (l3_mode() != "flat").then_some((&key.rom, &state.preps));
+    let ws = sched2::schedule_entries(
+        &ctx,
+        plan,
+        of,
+        &state.release,
+        workers,
+        &mut st,
+        with_units,
+    )?;
     let walk_ms = t_walk.elapsed().as_secs_f64() * 1e3;
     // The walk's split (wall ms: front, groups, tail, expand, then the flat schedule and the page
     // layout; CPU ms summed over the group threads: emission of the groups, their post-processing).
@@ -853,7 +888,7 @@ fn walk_schedule(
     eprintln!(
         "DBV WALK: state {state_ms:.0} ms (made once a process) | walk {walk_ms:.0} ms = front \
          {:.0} + groups {:.0} + tail {:.0} + entries {:.0} (no leaf expanded: {} entries over {} \
-         leaves, {} leaves one by one) + ids {:.0} | {} groups: {} emitted, {} captured by the \
+         leaves, {} leaves one by one) + ids {:.0} + units {:.0} | {} groups: {} emitted, {} captured by the \
          release macros ({} misfits), {} leaves emitted, {} instrs, {} new shapes | CPU ms: emit \
          {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0})",
         st.front_ms,
@@ -864,6 +899,7 @@ fn walk_schedule(
         st.leaves,
         st.literal_leaves,
         st.flat_ms,
+        st.units_ms,
         st.groups,
         st.groups - st.captured,
         st.captured,
@@ -893,6 +929,8 @@ fn walk_schedule(
     Ok(EntrySchedule {
         entries: ws.entries,
         leaves: ws.leaves,
+        units: ws.units,
+        v2: ws.v2,
     })
 }
 
@@ -900,21 +938,23 @@ fn walk_schedule(
 fn standin_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
     key: &ReleaseKey,
-) -> Result<LeafSchedule, String> {
+) -> Result<(LeafSchedule, Vec<(usize, usize)>), String> {
     let (instrs, num_addrs, marks) = plan.closed_block_source_marked()?;
     schedule_of_instrs(instrs, num_addrs, &marks, key)
 }
 
 /// The stand-in's second half, also a two-card range leaf's: `instrs` (with their census marks)
-/// cut by the prover's leaf cut, each leaf's template derived and looked up in the key.
+/// cut by the prover's leaf cut, each leaf's template derived and looked up in the key; the
+/// units by the prover's rule ([`super::unit_ranges`]).
 #[cfg_attr(feature = "canon-tiers", allow(dead_code))]
 pub(crate) fn schedule_of_instrs(
     instrs: Vec<super::Instr>,
     num_addrs: u64,
     marks: &[(usize, &'static str, bool)],
     key: &ReleaseKey,
-) -> Result<LeafSchedule, String> {
+) -> Result<(LeafSchedule, Vec<(usize, usize)>), String> {
     let (leaves, absolute) = super::leaf_cut(&instrs, marks, num_addrs)?;
+    let units = super::unit_ranges(&leaves, marks)?;
     let mask = super::mult_mask();
     let mut per: Vec<(u128, Vec<u64>)> = leaves
         .par_iter()
@@ -942,7 +982,7 @@ pub(crate) fn schedule_of_instrs(
         b2 += u64::from(body.rows[compiler::chip::B2L]);
     }
     std::thread::spawn(move || drop((instrs, leaves, absolute)));
-    Ok(LeafSchedule::of(per))
+    Ok((LeafSchedule::of(per), units))
 }
 
 /// Places `p` (chip coordinates) in the tables `tabs` (`(from, padded)` in row order), cut in
@@ -1130,8 +1170,35 @@ pub(crate) fn level1_values(
             eprintln!("DBV TOP B3L: {h:032x} x{n} rows {:?}", key.rom[h].rows);
         }
     }
+    // Page order version 2 (change L3): under the walk, the units' pages (one item a unit,
+    // [`super::sched2::units::eval_v2`] sums each record's inner pages once); else (or for the
+    // A/B) the entries' pages through each unit's inner layout ([`super::layout_v2_entries`]).
     let t = std::time::Instant::now();
-    let pages = super::layout(entries, &key.rom);
+    #[cfg(feature = "canon-tiers")]
+    let v2 = sched.v2.as_ref();
+    #[cfg(not(feature = "canon-tiers"))]
+    let v2: Option<&()> = None;
+    #[cfg(feature = "canon-tiers")]
+    let both = l3_mode() == "check";
+    #[cfg(not(feature = "canon-tiers"))]
+    let both = false;
+    #[cfg(feature = "canon-tiers")]
+    let unit_pages: Option<Vec<Vec<Page>>> = v2.map(|v| {
+        (0..NUM_CHIPS)
+            .into_par_iter()
+            .map(|c| super::layout_items_chip(&v.items, c))
+            .collect()
+    });
+    #[cfg(not(feature = "canon-tiers"))]
+    let unit_pages: Option<Vec<Vec<Page>>> = None;
+    let flat_pages: Option<Vec<Vec<Page>>> = if v2.is_none() || both {
+        Some(
+            super::layout_v2_entries(entries, &sched.units, &key.rom)
+                .map_err(|e| format!("design B verify: level 1's page order v2: {e}"))?,
+        )
+    } else {
+        None
+    };
     stamps.layout = t.elapsed().as_secs_f64();
 
     // The level's tables, and a point for each one with instruction columns.
@@ -1160,47 +1227,98 @@ pub(crate) fn level1_values(
     let chips: Vec<usize> = (0..NUM_CHIPS)
         .filter(|&c| c != chip::B3L || super::B3L_PAGED)
         .collect();
-    let mut jobs: Vec<(usize, usize, Vec<Page>)> = Vec::new();
-    for &c in &chips {
-        let mine: Vec<(usize, &TableRows)> = trows
-            .iter()
-            .enumerate()
-            .filter(|(_, tr)| matches!(tr.source, TableSource::Chip { chip, .. } if chip == c))
-            .collect();
-        if mine.is_empty() {
-            if !pages[c].is_empty() {
-                return Err(format!("design B verify: chip {c} has rows and no table"));
+    let jobs_of = |pages: &[Vec<Page>]| -> Result<Vec<(usize, usize, Vec<Page>)>, String> {
+        let mut jobs: Vec<(usize, usize, Vec<Page>)> = Vec::new();
+        for &c in &chips {
+            let mine: Vec<(usize, &TableRows)> = trows
+                .iter()
+                .enumerate()
+                .filter(|(_, tr)| matches!(tr.source, TableSource::Chip { chip, .. } if chip == c))
+                .collect();
+            if mine.is_empty() {
+                if !pages[c].is_empty() {
+                    return Err(format!("design B verify: chip {c} has rows and no table"));
+                }
+                continue;
             }
-            continue;
-        }
-        let tabs: Vec<(u64, u64)> = mine
-            .iter()
-            .map(|(_, tr)| match tr.source {
-                TableSource::Chip { from, .. } => (from as u64, tr.padded as u64),
-                _ => unreachable!(),
-            })
-            .collect();
-        let mut out: Vec<Vec<Page>> = vec![Vec::new(); mine.len()];
-        for p in &pages[c] {
-            place(*p, &tabs, &mut out)?;
-        }
-        for ((t, _), ps) in mine.iter().zip(out) {
-            if point_of[*t].is_some() {
-                jobs.push((c, *t, ps));
+            let tabs: Vec<(u64, u64)> = mine
+                .iter()
+                .map(|(_, tr)| match tr.source {
+                    TableSource::Chip { from, .. } => (from as u64, tr.padded as u64),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let mut out: Vec<Vec<Page>> = vec![Vec::new(); mine.len()];
+            for p in &pages[c] {
+                place(*p, &tabs, &mut out)?;
             }
+            for ((t, _), ps) in mine.iter().zip(out) {
+                if point_of[*t].is_some() {
+                    jobs.push((c, *t, ps));
+                }
+            }
+        }
+        Ok(jobs)
+    };
+    let flat_values: Option<Vec<(usize, Vec<FEE>)>> = match &flat_pages {
+        Some(pages) => Some(
+            jobs_of(pages)?
+                .par_iter()
+                .map(|(c, t, ps)| {
+                    let k = point_of[*t].expect("a digested table");
+                    let width = rows.width[*c];
+                    (
+                        *t,
+                        super::eval_chip(*c, entries, ps, &key.rom, &points[k], width),
+                    )
+                })
+                .collect(),
+        ),
+        None => None,
+    };
+    #[cfg(feature = "canon-tiers")]
+    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = match (&unit_pages, v2) {
+        (Some(pages), Some(v)) => Some(
+            jobs_of(pages)?
+                .par_iter()
+                .map(|(c, t, ps)| {
+                    let k = point_of[*t].expect("a digested table");
+                    let width = rows.width[*c];
+                    super::sched2::units::eval_v2(v, &key.rom, *c, ps, &points[k], width)
+                        .map(|v| (*t, v))
+                        .map_err(|e| format!("design B verify: level 1's units: {e}"))
+                })
+                .collect::<Result<_, String>>()?,
+        ),
+        _ => None,
+    };
+    #[cfg(not(feature = "canon-tiers"))]
+    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = {
+        let _ = &unit_pages;
+        None
+    };
+    if let (Some(f), Some(u)) = (&flat_values, &unit_values) {
+        let bad = f
+            .iter()
+            .zip(u)
+            .filter(|(a, b)| a.0 != b.0 || a.1 != b.1)
+            .count();
+        eprintln!(
+            "DBV L3 CHECK: {} paged tables, the units' evaluation against the flat entries': {}",
+            f.len(),
+            if bad == 0 && f.len() == u.len() {
+                "EQUAL".to_string()
+            } else {
+                format!("{bad} DIFFER")
+            }
+        );
+        if bad != 0 || f.len() != u.len() {
+            return Err("design B verify: level 1's units and entries evaluate apart".into());
         }
     }
-    let paged: Vec<(usize, Vec<FEE>)> = jobs
-        .par_iter()
-        .map(|(c, t, ps)| {
-            let k = point_of[*t].expect("a digested table");
-            let width = rows.width[*c];
-            (
-                *t,
-                super::eval_chip(*c, entries, ps, &key.rom, &points[k], width),
-            )
-        })
-        .collect();
+    let paged = unit_values
+        .or(flat_values)
+        .ok_or("design B verify: level 1's paged chips have no evaluation")?;
     for (t, v) in paged {
         values[point_of[t].expect("a digested table")] = Some(v);
     }
@@ -1374,12 +1492,16 @@ mod tests {
         EntrySchedule {
             entries: super::super::affine_runs(leaves, |p| p.0, |p| p.1),
             leaves: leaves.len(),
+            units: Vec::new(),
+            #[cfg(feature = "canon-tiers")]
+            v2: None,
         }
     }
 
     /// The leaves as the verifier holds them: their affine runs.
     fn sched(leaves: &[(u128, &[u64])]) -> EntrySchedule {
-        EntrySchedule::of_leaves(&key(), &leaf_sched(leaves)).expect("words fit their templates")
+        EntrySchedule::of_leaves(&key(), &leaf_sched(leaves), Vec::new())
+            .expect("words fit their templates")
     }
 
     /// Per entry, the premises give leaf by leaf's verdict: random schedules of a writer, a
@@ -1465,7 +1587,7 @@ mod tests {
             }
             let refs: Vec<(u128, &[u64])> = leaves.iter().map(|l| (l.0, l.1.as_slice())).collect();
             let by_leaf = check_premises_leaves(&k, &leaf_sched(&refs)).is_ok();
-            let es = EntrySchedule::of_leaves(&k, &leaf_sched(&refs)).expect("words fit");
+            let es = EntrySchedule::of_leaves(&k, &leaf_sched(&refs), Vec::new()).expect("words fit");
             let by_entry = check_premises(&k, &es).is_ok();
             assert_eq!(by_leaf, by_entry, "verdicts differ on {leaves:?}");
             agree += 1;

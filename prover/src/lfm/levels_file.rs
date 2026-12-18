@@ -571,6 +571,38 @@ mod tests {
         assert!(e.contains("canonical tier rule"), "{e}");
     }
 
+    /// Change L3: a file of level 1's page order version 1 (10 / 11, 0x86 / 0x87, the format
+    /// before every group was one unit) is refused at the header by name, in either build.
+    #[test]
+    fn the_header_names_page_order_v1() {
+        use crate::lfm::last_level::{
+            CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1,
+            LAST_FILE_VERSION_COMPRESSION, LAST_FILE_VERSION_COMPRESSION_ORDER_V1,
+        };
+        let outer = |version: u8| {
+            let mut b = super::FILE_MAGIC.to_vec();
+            b.extend_from_slice(&[version, 1]);
+            b.extend_from_slice(&[0u8; 64]);
+            b
+        };
+        assert_eq!(LAST_FILE_VERSION_COMPRESSION_ORDER_V1, [10, 11, 20]);
+        assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1, [0x86, 0x87, 0x94]);
+        assert!([14, 15, 21].contains(&LAST_FILE_VERSION_COMPRESSION));
+        assert!([0x88, 0x89, 0x95].contains(&CLUSTER_COMPRESSION_FILE_VERSION));
+        for v in LAST_FILE_VERSION_COMPRESSION_ORDER_V1 {
+            let Err(e) = BlockLevelsFile::from_published(&outer(v), None) else {
+                panic!("a version {v} file read");
+            };
+            assert!(e.contains("page order version 1"), "{e}");
+        }
+        for v in CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1 {
+            let Err(e) = BlockLevelsFile::from_range_published(&outer(v), None) else {
+                panic!("a {v:#x} file read");
+            };
+            assert!(e.contains("page order version 1"), "{e}");
+        }
+    }
+
     /// ★ Review R-160-C5W3 F1: c5w3's code (6) is the fixed route's own. The ordinary reader and
     /// the range reader refuse a header naming it, by name, in the 160-bit build (and as an unknown
     /// code elsewhere), and so does an ordinary or range file's inner final header; the fixed

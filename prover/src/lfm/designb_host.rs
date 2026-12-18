@@ -1915,6 +1915,203 @@ pub(crate) fn page_order_v2<T: Sync>(
         .collect())
 }
 
+/// [`affine_runs`] of each stretch between the units and of each unit on its own (leaf indices of
+/// the whole program): no entry crosses a unit edge, and those outside the units are EXACTLY each
+/// stretch's affine runs, as [`page_order_v2`] pages them.
+pub(crate) fn affine_runs_v2<T: Sync>(
+    per: &[T],
+    class: impl Fn(&T) -> u128 + Sync + Copy,
+    words: impl Fn(&T) -> &[u64] + Sync + Copy,
+    units: &[(usize, usize)],
+) -> Result<Vec<Entry>, String> {
+    let mut cuts: Vec<(usize, usize)> = Vec::with_capacity(2 * units.len() + 1);
+    let mut at = 0usize;
+    for &(lo, hi) in units {
+        if lo < at || hi < lo || hi > per.len() {
+            return Err(format!("a unit ({lo}..{hi}) is not after the leaves before it"));
+        }
+        cuts.push((at, lo));
+        cuts.push((lo, hi));
+        at = hi;
+    }
+    cuts.push((at, per.len()));
+    let parts: Vec<Vec<Entry>> = cuts
+        .par_iter()
+        .map(|&(lo, hi)| {
+            let mut es = affine_runs(&per[lo..hi], class, words);
+            for e in &mut es {
+                e.first_seg += lo;
+            }
+            es
+        })
+        .collect();
+    Ok(parts.concat())
+}
+
+/// ★ Version 2's pages as ENTRY pages (the verifier's flat path, any schedule): `entries` are
+/// affine runs of the program's leaves in order, none crossing a unit edge, those outside the
+/// units EXACTLY each stretch's affine runs ([`affine_runs_v2`]); `units` the units' leaf ranges.
+/// Per chip: the outer layout ([`layout_items_chip`]) of the stretches' entries and the units (one
+/// item each, its row totals), each unit page resolved through the unit's inner layout of its
+/// body runs ([`body_runs`]) into pages of the entries inside it (a block of repeats over two
+/// entries halved until each half lies in one), at its place in the chip. The rows these pages
+/// name, in page order, are [`page_order_v2`]'s.
+pub(crate) fn layout_v2_entries(
+    entries: &[Entry],
+    units: &[(usize, usize)],
+    rom: &HashMap<u128, Arc<Body>>,
+) -> Result<Vec<Vec<Page>>, String> {
+    // Each unit's entries `ea..eb`; the outer items in program order.
+    let rows_of = |e: &Entry| -> Result<[u64; NUM_CHIPS], String> {
+        let b = rom
+            .get(&e.body)
+            .ok_or_else(|| format!("template {:032x} is not in the ROM", e.body))?;
+        Ok(b.rows.map(u64::from))
+    };
+    let mut items: Vec<Item> = Vec::with_capacity(entries.len());
+    let mut uent: Vec<(usize, usize)> = Vec::with_capacity(units.len());
+    let mut u = 0usize;
+    let mut i = 0usize;
+    while i < entries.len() {
+        let e = &entries[i];
+        if e.seg_stride != 1 || e.count == 0 {
+            return Err(format!("entry {i} is not a run of consecutive leaves"));
+        }
+        let end = e.first_seg + e.count as usize;
+        if u < units.len() && e.first_seg >= units[u].0 {
+            let (lo, hi) = units[u];
+            if e.first_seg != lo {
+                return Err(format!("unit {u} ({lo}..{hi}) does not start at an entry"));
+            }
+            let ea = i;
+            let mut r = [0u64; NUM_CHIPS];
+            let mut at = lo;
+            while i < entries.len() && entries[i].first_seg < hi {
+                let x = &entries[i];
+                if x.first_seg != at || x.seg_stride != 1 || x.count == 0 {
+                    return Err(format!("unit {u}'s entries do not follow its leaves"));
+                }
+                at += x.count as usize;
+                let rr = rows_of(x)?;
+                for c in 0..NUM_CHIPS {
+                    r[c] += rr[c] * u64::from(x.count);
+                }
+                i += 1;
+            }
+            if at != hi {
+                return Err(format!("an entry crosses the end of unit {u} ({lo}..{hi})"));
+            }
+            items.push(Item {
+                rows: r,
+                count: 1,
+                e: UNIT_BIT | u as u32,
+            });
+            uent.push((ea, i));
+            u += 1;
+            continue;
+        }
+        if u < units.len() && end > units[u].0 {
+            return Err(format!("entry {i} crosses the start of unit {u}"));
+        }
+        items.push(Item {
+            rows: rows_of(e)?,
+            count: e.count,
+            e: i as u32,
+        });
+        i += 1;
+    }
+    if u != units.len() {
+        return Err(format!("{} units of {} hold no entry", units.len() - u, units.len()));
+    }
+    // Each unit's body runs: (first entry, entries end, inner item).
+    let inner: Vec<(Vec<(usize, usize)>, Vec<Item>)> = uent
+        .par_iter()
+        .map(|&(ea, eb)| {
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut its: Vec<Item> = Vec::new();
+            for x in ea..eb {
+                let e = &entries[x];
+                match runs.last_mut() {
+                    Some(r) if entries[r.0].body == e.body => {
+                        r.1 = x + 1;
+                        its.last_mut().expect("an item a run").count += e.count;
+                    }
+                    _ => {
+                        runs.push((x, x + 1));
+                        its.push(Item {
+                            rows: rom[&e.body].rows.map(u64::from),
+                            count: e.count,
+                            e: (runs.len() - 1) as u32,
+                        });
+                    }
+                }
+            }
+            (runs, its)
+        })
+        .collect();
+    (0..NUM_CHIPS)
+        .into_par_iter()
+        .map(|c| {
+            let outer = layout_items_chip(&items, c);
+            let mut out: Vec<Page> = Vec::with_capacity(outer.len());
+            let mut cached: HashMap<usize, Vec<Page>> = HashMap::new();
+            for p in outer {
+                if p.e & UNIT_BIT == 0 {
+                    out.push(p);
+                    continue;
+                }
+                let u = (p.e & !UNIT_BIT) as usize;
+                let (runs, its) = &inner[u];
+                let ipages = cached
+                    .entry(u)
+                    .or_insert_with(|| layout_items_chip(its, c));
+                let (start, end) = (u64::from(p.start), u64::from(p.start) + (1u64 << p.d));
+                let size = |q: &Page| 1u64 << (q.k + q.d);
+                let mut j = ipages.partition_point(|q| q.offset < start);
+                let mut covered = 0u64;
+                while j < ipages.len() && ipages[j].offset < end {
+                    let q = ipages[j];
+                    j += 1;
+                    if q.offset + size(&q) > end {
+                        return Err(format!("unit {u}'s piece cuts one of its inner pages"));
+                    }
+                    covered += size(&q);
+                    let (ra, rb) = runs[q.e as usize];
+                    let first = entries[ra].first_seg;
+                    // (block's first leaf, log repeats, offset in the chip).
+                    let mut stack = vec![(
+                        first + q.q0 as usize,
+                        q.k,
+                        p.offset + (q.offset - start),
+                    )];
+                    while let Some((l0, k, off)) = stack.pop() {
+                        let x = ra + entries[ra..rb].partition_point(|e| e.first_seg <= l0) - 1;
+                        let e = &entries[x];
+                        if l0 + (1usize << k) <= e.first_seg + e.count as usize {
+                            out.push(Page {
+                                e: x as u32,
+                                d: q.d,
+                                k,
+                                start: q.start,
+                                q0: (l0 - e.first_seg) as u32,
+                                offset: off,
+                            });
+                        } else {
+                            let h = 1usize << (k - 1);
+                            stack.push((l0 + h, k - 1, off + ((h as u64) << q.d)));
+                            stack.push((l0, k - 1, off));
+                        }
+                    }
+                }
+                if covered != end - start {
+                    return Err(format!("unit {u}'s piece is not its inner pages"));
+                }
+            }
+            Ok(out)
+        })
+        .collect()
+}
+
 fn log2_ceil(n: usize) -> usize {
     n.max(2).next_power_of_two().trailing_zeros() as usize
 }
@@ -2237,8 +2434,9 @@ pub(crate) fn page_order_rows(
 /// innermost census scopes, the gaps between them, a gap's hints one a leaf), each leaf relocated
 /// ONCE (copy a of [`derive`]) and compiled once into unpadded rows, its body id a digest of those
 /// rows' non-multiplicity cells and its rows per chip read off them: no second copy, no per-cell
-/// classification, no ROM lock. Then the same affine runs, layout and page order. B3L is kept in
-/// emission order (its head values come from the lean fill in emission order).
+/// classification, no ROM lock. Then level 1's page order version 2 ([`page_order_v2`]: every
+/// group of the plan one unit, [`unit_ranges`]). B3L is kept in emission order (its head values
+/// come from the lean fill in emission order).
 pub(crate) fn order_fast(
     instrs: &[Instr],
     marks: &[(usize, &'static str, bool)],
@@ -2281,29 +2479,22 @@ pub(crate) fn order_fast_full(
         b2 += p.2[compiler::chip::B2L] as u64;
     }
     lap("leaves derived", &mut stamps);
-    let entries = affine_runs(&per, |p| p.0, |p| &p.1);
-    let mut romv: HashMap<u128, Arc<Body>> = HashMap::new();
-    for e in &entries {
-        romv.entry(e.body)
-            .or_insert_with(|| Arc::new(Body::rows_only(per[e.first_seg].2)));
-    }
-    lap("rom + entries", &mut stamps);
-    let pages = layout(&entries, &romv);
-    lap("layout", &mut stamps);
+    // Level 1's page order version 2 (change L3): every group of the plan one unit.
+    let units = unit_ranges(&leaves, marks)?;
+    lap("units", &mut stamps);
     let seg_rows: Vec<[u32; NUM_CHIPS]> = per.par_iter().map(|p| p.2).collect();
-    let mut order = page_order_rows(&entries, &pages, &seg_rows);
+    let mut order = page_order_v2(&per, |p| p.0, |p| &p.1, &seg_rows, &units)?;
     if !B3L_PAGED {
         order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
     }
-    lap("page order", &mut stamps);
-    let (n_per, n_bodies, n_entries) = (per.len(), romv.len(), entries.len());
+    lap("page order v2", &mut stamps);
+    let (n_per, n_units) = (per.len(), units.len());
     // Millions of small buffers: freed off the schedule's path.
-    std::thread::spawn(move || drop((per, entries, romv, pages)));
+    std::thread::spawn(move || drop(per));
     eprintln!(
-        "PAGED L1 STAGES: {} leaves {} bodies {} entries | {}",
+        "PAGED L1 STAGES (order v{L1_ORDER_VERSION}): {} leaves {} units | {}",
         n_per,
-        n_bodies,
-        n_entries,
+        n_units,
         stamps
             .iter()
             .map(|(n, t)| format!("{n} @{t:.3}s"))

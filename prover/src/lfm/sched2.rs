@@ -1054,6 +1054,8 @@ pub(crate) struct Stats {
     /// [`schedule_entries`]: the runs resolved and merged into entries, ms; the leaves, the
     /// entries, the leaves taken one by one (literal lanes, strided argument cells).
     pub(crate) entries_ms: f64,
+    /// Version 2's units as records at their interfaces ([`units::v2_of`]).
+    pub(crate) units_ms: f64,
     pub(crate) leaves: usize,
     pub(crate) entries: usize,
     pub(crate) literal_leaves: usize,
@@ -2335,9 +2337,10 @@ impl Merger {
 
 /// ★ The walk's level-1 schedule as entries, from the group records with no leaf expanded:
 /// every run resolved at its group's true bases into a piece, literal lanes and strided
-/// argument cells leaf by leaf, then one merge that gives EXACTLY [`super::affine_runs`]'s
-/// entries over the expanded leaves ([`Merger`]). Returns (entries, leaves, leaves taken one by
-/// one).
+/// argument cells leaf by leaf, then a merge per part (the front, each group, the tail: page
+/// order version 2 cuts the runs at every unit edge) that gives EXACTLY [`super::affine_runs`]'s
+/// entries over each part's expanded leaves ([`Merger`]). Returns (entries, leaves, leaves taken
+/// one by one).
 fn entries_of_parts(
     parts: &WalkParts,
     workers: usize,
@@ -2374,7 +2377,10 @@ fn entries_of_parts(
     let mut at: Vec<(u32, u32)> = Vec::with_capacity(n);
     let mut leaf_before: Vec<usize> = Vec::with_capacity(n);
     let mut leaves = 0usize;
+    // Every part's first piece: a merge never crosses it (version 2's unit edges).
+    let mut part_cuts: Vec<usize> = Vec::with_capacity(all.len());
     for (pi, p) in all.iter().enumerate() {
+        part_cuts.push(at.len());
         for k in 0..p.len() {
             at.push((pi as u32, k as u32));
             leaf_before.push(leaves);
@@ -2396,6 +2402,9 @@ fn entries_of_parts(
         }
     }
     cuts.push(n);
+    cuts.extend(part_cuts);
+    cuts.sort_unstable();
+    cuts.dedup();
     let merged: Vec<Result<Vec<Entry>, String>> = cuts
         .par_windows(2)
         .map(|w| {
@@ -2477,14 +2486,21 @@ fn class_line(parts: &WalkParts, entries: &[Entry], st: &Stats) -> String {
         .join(" | ")
 }
 
-/// What the verifier cut before: every leaf expanded, then [`super::affine_runs`]. Returns the
-/// entries and the leaves.
+/// What the verifier cut before: every leaf expanded, then [`super::affine_runs`] of each part
+/// (the front, each group, the tail: version 2's unit edges). Returns the entries and the leaves.
 fn leaf_runs(flats: &[Flat]) -> (Vec<Entry>, usize) {
-    let per: Vec<(u128, &[u64])> = flats
-        .iter()
-        .flat_map(|f| (0..f.len()).map(move |k| (f.bodies[k], f.words_of(k))))
-        .collect();
-    (super::affine_runs(&per, |p| p.0, |p| p.1), per.len())
+    let mut out = Vec::new();
+    let mut leaves = 0usize;
+    for f in flats {
+        let per: Vec<(u128, &[u64])> = (0..f.len()).map(|k| (f.bodies[k], f.words_of(k))).collect();
+        let mut es = super::affine_runs(&per, |p| p.0, |p| p.1);
+        for e in &mut es {
+            e.first_seg += leaves;
+        }
+        out.extend(es);
+        leaves += per.len();
+    }
+    (out, leaves)
 }
 
 /// `a` and `b` entry for entry, or the first difference.
@@ -2523,6 +2539,25 @@ pub(crate) struct EntryWalk {
     pub(crate) leaves: usize,
     /// Template ids the release ROM lacks (closure misses), distinct, in id order.
     pub(crate) missing: Vec<u128>,
+    /// The units of page order version 2: each group's leaves (the non-empty ones).
+    pub(crate) units: Vec<(usize, usize)>,
+    /// The units as records at their interfaces ([`units::v2_of`]), when asked and no template
+    /// is missing.
+    pub(crate) v2: Option<units::V2>,
+}
+
+/// The units of page order version 2 of a walk: each group's leaves, the non-empty ones.
+fn units_of_parts(parts: &WalkParts) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(parts.groups.len());
+    let mut at = parts.front.len();
+    for g in &parts.groups {
+        let l = g.rec.leaves();
+        if l > 0 {
+            out.push((at, at + l));
+        }
+        at += l;
+    }
+    out
 }
 
 /// ★ [`schedule_plan`] for a verifier: the walk's entries with no leaf expanded. `DBV_SCHED_CHECK=1`
@@ -2534,6 +2569,7 @@ pub(crate) fn schedule_entries(
     release: &std::collections::HashSet<u128>,
     workers: usize,
     st: &mut Stats,
+    units_with: Option<(&HashMap<u128, Arc<Body>>, &units::PrepCache)>,
 ) -> Result<EntryWalk, String> {
     let t_all = Instant::now();
     let parts = walk_parts(ctx, plan, of, workers, st)?;
@@ -2605,12 +2641,21 @@ pub(crate) fn schedule_entries(
             })?;
         }
     }
+    let units = units_of_parts(&parts);
+    let t = Instant::now();
+    let v2 = match units_with {
+        Some((rom, cache)) if missing.is_empty() => Some(units::v2_of(&parts, rom, cache)?),
+        _ => None,
+    };
+    st.units_ms += t.elapsed().as_secs_f64() * 1e3;
     std::thread::spawn(move || drop(parts));
     st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
     Ok(EntryWalk {
         entries,
         leaves,
         missing,
+        units,
+        v2,
     })
 }
 
