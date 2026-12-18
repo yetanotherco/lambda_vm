@@ -3935,6 +3935,39 @@ pub(crate) mod tests {
             std::fs::write(format!("{path}.key"), key).expect("the key file");
             println!("DBF ROM written to {path} (+ .key)");
         }
+        // `DBF_EVAL_IDS=i,j,..`: the host evaluation of those statements (the same recipes), timed
+        // on 12 threads and 1 thread (`evaluate`), one statement at a time; nothing else runs.
+        if let Ok(ids) = std::env::var("DBF_EVAL_IDS") {
+            let gate = RwLock::new(());
+            let pools = (
+                rayon::ThreadPoolBuilder::new().num_threads(12).build().unwrap(),
+                rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+            );
+            for i in ids.split(',').map(|x| x.trim().parse::<u64>().unwrap()) {
+                let f = fuzz_recipe(seed.wrapping_mul(0x0100_0000_01b3) ^ (i + 1));
+                FUZZ_CUT.with(|c| c.set(f.cut));
+                FUZZ_OUT.with(|c| c.set(Some(f.out)));
+                let local: Rom = Mutex::new(frozen.clone());
+                let d = synth_full(&elf, &f.rows, &f.alone, &f.runtime, f.private, f.gov)
+                    .and_then(|st| schedule_of(&elf, &st, &local, &mask, true))
+                    .expect("a legal statement");
+                let o = evaluate(&format!("fz{i}"), i, &d, &local, &mask, &gate, &pools);
+                println!(
+                    "DBF EVAL {i}: ok {} | eval 12 thr {:.2} ms, 1 thr {:.2} ms, layout {:.2} ms | E+W {} pages {} | \
+                     segs {} words {} | L1 instrs {}",
+                    o.ok,
+                    o.eval12_ms,
+                    o.eval1_ms,
+                    o.lay_ms,
+                    o.ew,
+                    o.pages,
+                    d.segs,
+                    d.words_total,
+                    d.instrs.len()
+                );
+            }
+            return;
+        }
         #[derive(Default)]
         struct Tally {
             closed: usize,
