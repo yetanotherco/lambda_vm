@@ -50,6 +50,8 @@ thread_local! {
     static LAST_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The last emitted plan's prepared roots (per stack, in plan order).
     static PREP_ROOTS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The last emitted plan's prepared stacks (a report, [`prep_dump`]).
+    static PREP_DUMP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 const W_LOCAL: u32 = 0;
 const W_B3: u32 = 1;
@@ -634,6 +636,7 @@ fn emit(
         false,
     )?;
     let plan_s = t.elapsed().as_secs_f64();
+    PREP_DUMP.with(|d| *d.borrow_mut() = prep_dump(&plan, statement, None));
     // The base proof's prepared (fixed) columns: what binding their roots costs the host.
     let split = super::whir_block::take_plan_split().unwrap_or_default();
     let names = plan.table_names();
@@ -749,6 +752,130 @@ pub(crate) fn schedule_of(
         mask,
         hier,
         &notes,
+    )
+}
+
+#[cfg(test)]
+/// Design B release key, two cards: the schedules of a statement's range leaves under the leaf map
+/// `map` (the two-card verifier's plan, `cluster_levels::cluster_plan_from`; each leaf in emission
+/// order with its census scopes, as `cluster_levels::paged_leaf_digest` pages it), their bodies
+/// added to `rom`, the plan's prepared roots in `PREP_ROOTS`, and a dump of its prepared stacks.
+pub(crate) fn schedule_range_leaves(
+    elf: &[u8],
+    statement: &crate::block_whir::OwnedBlockStatement,
+    map: &super::cluster_levels::LeafMap,
+    rom: &Rom,
+    mask: &[Vec<bool>; NUM_CHIPS],
+) -> Result<(Vec<Derived>, String), String> {
+    use crate::block_whir::BlockFormat;
+    let format = BlockFormat::DEFAULT;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    let plan = super::cluster_levels::cluster_plan_from(
+        elf.into(),
+        &opts,
+        &format,
+        statement.view(),
+        super::whir_block::PreparedRootsFrom::Commit,
+        Some(map),
+    )?;
+    let roots: Vec<Vec<u8>> = plan
+        .prepared()
+        .iter()
+        .flat_map(|p| p.roots.iter().map(|c| c.to_vec()))
+        .collect();
+    let dump = prep_dump(&plan, statement, Some(map.as_bytes()));
+    PREP_DUMP.with(|d| *d.borrow_mut() = dump.clone());
+    let mut out = Vec::new();
+    for leaf in 0..map.num_leaves() {
+        let (program, census) = super::cluster_levels::range_leaf_census(&plan, leaf)?;
+        let release_pos = release_mark(&census)?;
+        hook::NOTES.with(|m| m.borrow_mut().clear());
+        out.push(schedule_of_program_notes(
+            program.instrs,
+            &census,
+            release_pos,
+            (0.0, 0.0),
+            rom,
+            mask,
+            true,
+            &[],
+        )?);
+    }
+    PREP_ROOTS.with(|r| *r.borrow_mut() = roots);
+    Ok((out, dump))
+}
+
+#[cfg(test)]
+/// A plan's prepared stacks: per stack its group (and leaf, under a map), its tables (name / vars
+/// / prefix) and its roots' first bytes; then the statement's group count and the map.
+pub(crate) fn prep_dump(
+    plan: &super::whir_block::WhirBlockPlan,
+    statement: &crate::block_whir::OwnedBlockStatement,
+    map: Option<&[u8]>,
+) -> String {
+    let names = plan.table_names();
+    let stacks: Vec<String> = plan
+        .prepared()
+        .iter()
+        .map(|p| {
+            let tabs: Vec<String> = p
+                .tables
+                .iter()
+                .zip(&p.vars)
+                .map(|(&(_, air, prefix), v)| {
+                    format!("{}/{v}/{prefix}", names.get(air).map_or("?", |n| n.as_str()))
+                })
+                .collect();
+            let roots: Vec<String> = p
+                .roots
+                .iter()
+                .map(|c| c.iter().take(6).map(|b| format!("{b:02x}")).collect())
+                .collect();
+            format!(
+                "g{}{} [{}] roots {}",
+                p.group,
+                map.map_or(String::new(), |m| format!("@L{}", m[p.group])),
+                tabs.join(" "),
+                roots.join(",")
+            )
+        })
+        .collect();
+    let leaves: String = map.map_or("-".into(), |m| {
+        let mut v = vec![0usize; m.iter().map(|&x| x as usize + 1).max().unwrap_or(0)];
+        for &x in m {
+            v[x as usize] += 1;
+        }
+        format!("{v:?}")
+    });
+    let groups: Vec<String> = statement
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(g, tabs)| {
+            let t: Vec<String> = tabs
+                .iter()
+                .map(|&i| {
+                    format!(
+                        "{}/{}",
+                        names.get(i as usize).map_or("?", |n| n.as_str()),
+                        statement.table_num_vars.get(i as usize).copied().unwrap_or(255)
+                    )
+                })
+                .collect();
+            format!(
+                "g{g}{}[{}]",
+                map.map_or(String::new(), |m| format!("@L{}", m[g])),
+                t.join(" ")
+            )
+        })
+        .collect();
+    format!(
+        "groups {} map leaves {leaves} split {:?} | stacks {}: {} || GROUPS {}",
+        statement.groups.len(),
+        statement.split,
+        stacks.len(),
+        stacks.join(" | "),
+        groups.join(" ")
     )
 }
 
@@ -2468,6 +2595,45 @@ pub(crate) mod tests {
         s
     }
 
+    /// A job file's statement and, for a two-card range file, its leaf map.
+    fn statement_and_map(
+        path: &std::path::Path,
+    ) -> (
+        crate::block_whir::OwnedBlockStatement,
+        Option<super::super::cluster_levels::LeafMap>,
+    ) {
+        let bytes = std::fs::read(path).expect("proof file");
+        use crate::lfm::levels_file::BlockLevelsFile as F;
+        if let Ok((c, f)) = F::from_range_published(&bytes, None) {
+            let map = super::super::cluster_levels::range_file_map(
+                f.statement.groups.len(),
+                &f.last_level,
+                c,
+            )
+            .expect("the range file's leaf map");
+            return (f.statement, Some(map));
+        }
+        (statement_of(path), None)
+    }
+
+    /// A job's level-1 programs scheduled against `rom`: a one-card file's closed level 1, or a
+    /// two-card range file's range leaves (its own leaf map); and the plan's prepared stacks.
+    fn close_job(
+        elf: &[u8],
+        path: &std::path::Path,
+        rom: &Rom,
+        mask: &[Vec<bool>; NUM_CHIPS],
+    ) -> (Vec<Derived>, String) {
+        let (st, map) = statement_and_map(path);
+        match map {
+            None => (
+                vec![schedule_of(elf, &st, rom, mask, true).expect("schedule_of")],
+                PREP_DUMP.with(|d| d.borrow().clone()),
+            ),
+            Some(map) => schedule_range_leaves(elf, &st, &map, rom, mask).expect("range leaves"),
+        }
+    }
+
     pub(crate) struct Out {
         pub(crate) block: u64,
         pub(crate) line: String,
@@ -3398,6 +3564,59 @@ pub(crate) mod tests {
         synth_full(elf, rows, alone, runtime, private, 0)
     }
 
+    thread_local! {
+        /// [`synth_full`] states the two-card form ([`two_card_groups`]).
+        static TWO_CARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Two cards: the group holding DECODE in the order the two-card files state their terminal
+    /// range's page group (every file of the fleet): the ELF's PAGE_W pages, then DECODE, then the
+    /// rest, each in AIR order. Its prepared stack (PAGE_W..., DECODE) is the two-card root; the
+    /// one-card planners put DECODE first.
+    fn two_card_groups(mut groups: Vec<Vec<u32>>, names: &[String]) -> Vec<Vec<u32>> {
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g.iter().any(|&i| names[i as usize] == "DECODE"))
+        {
+            g.sort();
+            g.sort_by_key(|&i| {
+                let n = &names[i as usize];
+                if n.starts_with("PAGE_W") {
+                    0
+                } else if n == "DECODE" {
+                    1
+                } else {
+                    2
+                }
+            });
+        }
+        groups
+    }
+
+    /// The default two-card leaf map of `groups` groups: the first half of the groups to leaf 0,
+    /// the rest (the page group last) to leaf 1.
+    fn two_card_map(groups: usize) -> Result<super::super::cluster_levels::LeafMap, String> {
+        let bytes: Vec<u8> = (0..groups).map(|g| u8::from(g >= groups / 2)).collect();
+        super::super::cluster_levels::LeafMap::decode(&bytes, groups)
+    }
+
+    /// The one level-1 program's schedule of several (a two-card statement's range leaves).
+    fn merge_derived(ds: Vec<Derived>) -> Result<Derived, String> {
+        let mut d = ds
+            .into_iter()
+            .reduce(|mut a, b| {
+                a.instrs.extend(b.instrs);
+                a.new_bodies += b.new_bodies;
+                a.new_instrs += b.new_instrs;
+                a.new_by.extend(b.new_by);
+                a.new_detail.extend(b.new_detail);
+                a
+            })
+            .ok_or("no level-1 program")?;
+        d.new_by.sort_by_key(|x| std::cmp::Reverse(x.2));
+        Ok(d)
+    }
+
     /// The synthetic statement builder. `gov`: groups the governance's slot classes admit (the
     /// page and fixed tables in one P group, every other table in an F group of its own,
     /// height-descending), instead of the prover's contiguous packing.
@@ -3452,6 +3671,12 @@ pub(crate) mod tests {
                 private,
                 &call_list,
                 |airs, shapes| {
+                    let names: Vec<String> = airs
+                        .air_refs()
+                        .iter()
+                        .map(|a| a.name().to_string())
+                        .collect();
+                    let groups = (|| -> Vec<Vec<u32>> {
                     let config = format.chain_config(shapes);
                     let refs = airs.air_refs();
                     halt.set(refs.iter().position(|a| a.name() == "HALT"));
@@ -3566,6 +3791,12 @@ pub(crate) mod tests {
                             .map(|i| vec![i]),
                     );
                     groups
+                    })();
+                    if TWO_CARD.with(|t| t.get()) {
+                        two_card_groups(groups, &names)
+                    } else {
+                        groups
+                    }
                 },
             )
         }))
@@ -3848,6 +4079,9 @@ pub(crate) mod tests {
     /// One synthetic statement of the release sweep.
     #[derive(Clone, Debug)]
     enum Spec {
+        /// The two-card form of a spec: its page group as the terminal range states it, the
+        /// default two-card leaf map, both range leaves emitted.
+        Two(Box<Spec>),
         /// `kind` at `h` beside the small base mix; `alone`: in a group of its own.
         Kind {
             kind: &'static str,
@@ -3904,6 +4138,12 @@ pub(crate) mod tests {
     ) -> Result<crate::block_whir::OwnedBlockStatement, String> {
         use crate::block_whir::slot_plan::{SLOT_CPU_VARS, SLOT_ECDAS_VARS};
         match *spec {
+            Spec::Two(ref inner) => {
+                TWO_CARD.with(|t| t.set(true));
+                let st = spec_statement(elf, inner);
+                TWO_CARD.with(|t| t.set(false));
+                st
+            }
             Spec::Kind { kind, h, alone } => {
                 let mut rows: Vec<(String, usize, usize)> =
                     BASE.iter().map(|&(f, r)| (f.to_string(), r, 1)).collect();
@@ -4043,6 +4283,11 @@ pub(crate) mod tests {
             }
         }
         specs.extend_from_slice(blocks);
+        // Two cards (`DBH_TWO`, default on): every spec's two-card form too.
+        if !std::env::var("DBH_TWO").is_ok_and(|v| v == "0") {
+            let one: Vec<Spec> = specs.clone();
+            specs.extend(one.into_iter().map(|s| Spec::Two(Box::new(s))));
+        }
         let (a, b, c, d, refused) = run_specs(elf, &specs, rom, mask, workers);
         // A refused all-kinds statement: each kind alone beside the base mix at that height.
         let mut again: Vec<Spec> = Vec::new();
@@ -4105,8 +4350,14 @@ pub(crate) mod tests {
                         }
                         let t = Instant::now();
                         let (r, misses) = with_const_log(|| {
-                            spec_statement(elf, &specs[i])
-                                .and_then(|st| schedule_of(elf, &st, rom, mask, true))
+                            spec_statement(elf, &specs[i]).and_then(|st| match specs[i] {
+                                Spec::Two(_) => {
+                                    let map = two_card_map(st.groups.len())?;
+                                    let (ds, _) = schedule_range_leaves(elf, &st, &map, rom, mask)?;
+                                    merge_derived(ds)
+                                }
+                                _ => schedule_of(elf, &st, rom, mask, true),
+                            })
                         });
                         if r.is_ok() {
                             notes
@@ -4576,11 +4827,15 @@ pub(crate) mod tests {
             );
         }
         // Closure on every job.
+        let dump = std::env::var("DBH_DUMP").is_ok_and(|v| v == "1");
         let tested = run_jobs(&jobs, workers, &|block, elf, path| {
             let local: Rom = Mutex::new(frozen.clone());
-            let (d, misses) = with_const_log(|| {
-                schedule_of(elf, &statement_of(path), &local, &mask, true).expect("schedule_of")
-            });
+            let ((ds, prep), misses) = with_const_log(|| close_job(elf, path, &local, &mask));
+            if dump {
+                println!("DBH DUMP {block}: {prep}");
+            }
+            let legs = ds.len();
+            let d = merge_derived(ds).expect("a level-1 program");
             let outside: Vec<&([u64; 4], String)> = misses
                 .iter()
                 .filter(|m| !enumerated.contains(&m.0))
@@ -4598,7 +4853,7 @@ pub(crate) mod tests {
             let r = PREP_ROOTS.with(|r| r.borrow().clone());
             let roots_in = r.iter().all(|x| roots.contains(x));
             println!(
-                "DBH REL {block}: instrs {} new {} ({} instrs) | roots in key {roots_in} | {}{}",
+                "DBH REL {block}: programs {legs} instrs {} new {} ({} instrs) | roots in key {roots_in} | {}{}",
                 d.instrs.len(),
                 d.new_bodies,
                 d.new_instrs,

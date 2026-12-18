@@ -750,6 +750,30 @@ fn range_leaf_program_deferred(
     Ok((program, marks, census))
 }
 
+/// Design B release key (test only): range leaf `leaf` in emission order and its census scopes,
+/// as the two-card prover and verifier page it ([`range_leaf_program_deferred`]).
+#[cfg(test)]
+pub(crate) fn range_leaf_census(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+) -> Result<(LfmProgram, Vec<(usize, &'static str, bool)>), String> {
+    let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
+    Ok((program, census))
+}
+
+/// Design B release key (test only): a range file's leaf map, read from its last-level bytes.
+#[cfg(test)]
+pub(crate) fn range_file_map(
+    groups: usize,
+    last_level: &[u8],
+    compression: ProofCompression,
+) -> Result<LeafMap, String> {
+    let body = compression_file_parts(last_level, compression, CLUSTER_COMPRESSION_FILE_VERSION)?;
+    let mut body = Reader::new(body);
+    let size = body.length(groups)?;
+    LeafMap::decode(body.take(size)?, groups)
+}
+
 /// PoC: wait for the paged program the prebuild thread derives.
 fn wait_paged(slot: &std::sync::OnceLock<Result<LfmProgram, String>>) -> Result<&LfmProgram, String> {
     loop {
