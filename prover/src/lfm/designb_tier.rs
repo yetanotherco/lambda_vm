@@ -37,6 +37,13 @@ use super::word::LfmWord;
 /// BLAKE3 suite only).
 pub(crate) const TIER_KEY: bool = cfg!(all(feature = "tier-key", not(feature = "blake2b-320")));
 
+/// Under U, whether the tier chain's last level is evaluated by the host (feature `tier-eval`): its
+/// program derived per block from the tier entry's level below it, its instruction columns
+/// evaluated at the proof's points as today's last level is; the entry's `last` / `last_roots`
+/// then state the level BELOW the last. Off: the last level is host-verified on its closing roots
+/// ([`super::wlfm::WlfmPrep::ClosingHost`]), and the entry states the last level itself.
+pub(crate) const TIER_LAST_EVALUATED: bool = TIER_KEY && cfg!(feature = "tier-eval");
+
 /// The words level 1's identity is published as (a node's words of `u32` lanes).
 pub(crate) const ID_WORDS: usize = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
 
@@ -169,11 +176,16 @@ impl TierFile {
         let tiers = super::wlfm::canon_tiers::rule_digest();
         format!(
             "design B tier chain v1 | stop {stop:?} | last {last:?} | levers {:?} | canon {} | \
-             lean tail {:?} / {:?}",
+             lean tail {:?} / {:?}{}",
             last.levers(),
             tiers.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             super::levels::level_lean_tail(1),
             super::levels::level_lean_tail(2),
+            if TIER_LAST_EVALUATED {
+                " | last level evaluated (entries state the level below it)"
+            } else {
+                ""
+            },
         )
         .into_bytes()
     }

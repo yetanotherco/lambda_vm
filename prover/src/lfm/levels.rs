@@ -522,6 +522,11 @@ fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLe
             prep: WlfmPrep::Closing,
             ..level_levers()
         },
+        // Feature `tier-eval`: the last level as the format's last (evaluated by the host, its
+        // identity its program's: no statement is bound).
+        ChainKind::TierClosing if super::designb_tier::TIER_LAST_EVALUATED => {
+            levers_for(last, true)
+        }
         ChainKind::TierClosing => WlfmLevers {
             prep: WlfmPrep::ClosingHost,
             ..levers_for(last, true)
@@ -4688,8 +4693,15 @@ fn verify_levels_with_points(
     let child = child_of_build(plan, shape.build(), 1);
     // Design B change U ([`super::designb_tier`]): levels 2 on looked up by level 1's tier in the
     // release's tier file, never derived; the last level's artifacts rebuilt from the entry.
-    let tier_last = if super::designb_tier::TIER_KEY {
-        Some(tier_last_level(&child, stop, last_level, points.len())?)
+    // Feature `tier-eval`: the last level's program derived beside level 1 (the upper closure).
+    let tier_last = if super::designb_tier::TIER_KEY && !super::designb_tier::TIER_LAST_EVALUATED {
+        Some(tier_last_level(
+            plan,
+            &child,
+            stop,
+            last_level,
+            points.len(),
+        )?)
     } else {
         None
     };
@@ -4697,8 +4709,15 @@ fn verify_levels_with_points(
     // Design B with the release key: level 1 from the key (the memory premises on its schedule,
     // its digest at the file's points) in place of the pieces fold, beside levels 2 on.
     let level1 = |shape, lap: &mut Lap| level1_check(plan, key, stop, last_level, shape, lap);
-    let upper =
-        |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
+    let upper = |lap: &mut Lap| {
+        if super::designb_tier::TIER_LAST_EVALUATED {
+            let tier = tier_last_level(plan, &child, stop, last_level, points.len());
+            lap.stamp("tier lookup and last level derived");
+            tier
+        } else {
+            upper_levels(plan, stop, last_level, last, points, grouped, child, lap)
+        }
+    };
     let (folded, upper) = if let Some(tier) = tier_last {
         // Every thread on level 1: nothing above it is derived.
         (level1(shape, &mut lap), (Ok(tier), Vec::new(), Vec::new()))
@@ -4818,6 +4837,7 @@ fn verify_levels_with_points(
 /// level 1's identity as the words the final proof publishes after level 1's columns digest. The
 /// file must carry exactly one point set (level 1's): no level above it is digested.
 fn tier_last_level(
+    plan: &WhirBlockPlan,
     child: &WlfmChild,
     stop: LevelStop,
     last_level: LastLevel,
@@ -4837,7 +4857,11 @@ fn tier_last_level(
         );
     }
     let entry = file.lookup(&super::designb_tier::level1_tier(&child.artifacts))?;
-    let last = tier_last_artifacts(entry, last_level)?;
+    let last = if super::designb_tier::TIER_LAST_EVALUATED {
+        tier_evaluated_last(plan, entry, stop, last_level)?
+    } else {
+        tier_last_artifacts(entry, last_level)?
+    };
     #[cfg_attr(not(feature = "r2-fault"), allow(unused_mut))]
     let mut id = child.artifacts.program_id;
     // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the expected
@@ -4851,6 +4875,75 @@ fn tier_last_level(
         last,
         digests: super::designb_tier::id_words(&id),
     })
+}
+
+/// Feature `tier-eval`: the last level of a tier entry evaluated by the host. The level below it
+/// rebuilt from the entry's stated shape and closing roots under this verifier's own levers (its
+/// identity recomputed and held to the entry's), the last level's program emitted over it as the
+/// prover emits it ([`next_program`]), admitted and built with its columns
+/// ([`build_level_admitting`]), its identity held to the entry's last.
+fn tier_evaluated_last(
+    plan: &WhirBlockPlan,
+    entry: &super::designb_tier::TierEntry,
+    stop: LevelStop,
+    last_level: LastLevel,
+) -> Result<WlfmArtifacts, String> {
+    let index = usize::from(entry.levels);
+    if index < 3 {
+        return Err("an evaluated tier chain states a closing level below its last".into());
+    }
+    let levers = levers_bound(last_level, ChainKind::TierClosing, index - 1, false);
+    let s = &entry.last;
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
+        return Err("a tier entry states BLAKE2b tables: refused".into());
+    }
+    let b3l = super::b3l_tables::B3lShape {
+        rounds: u(&s.b3l[0]),
+        heads: u(&s.b3l[1]),
+        muxes: u(&s.b3l[2]),
+        caps: u(&s.b3l[3]),
+        cap_reads: u(&s.b3l[4]),
+        ..Default::default()
+    };
+    let below = super::wlfm::closing_artifacts_from_shape(
+        s.lfm_chunks.iter().map(|c| u(c)).collect(),
+        b3l,
+        level_rate(),
+        levers,
+        s.rounds,
+        entry.last_roots.clone(),
+    )?;
+    if below.program_id != entry.upper_ids[index - 3] {
+        return Err(
+            "the tier entry's level below the last is not the one its shape and roots give: \
+             refused"
+                .into(),
+        );
+    }
+    let child = WlfmChild {
+        artifacts: below,
+        num_public_words: plan.top_layout().total()
+            + super::wlfm_leg::DIGEST_PUBLIC_WORDS
+            + super::designb_tier::ID_WORDS,
+        cap_mux: plan.cap_mux(),
+    };
+    let (program, _) = next_program(&child, index, plan.greedy_lean_tail)?;
+    let Level { program, build } = build_level_admitting(
+        program,
+        child.artifacts.rounds,
+        (stop, index),
+        last_level,
+        ChainKind::after(&child.artifacts),
+    )?;
+    drop(program);
+    if build.artifacts.program_id != entry.last_id()? {
+        return Err(
+            "the tier entry's last identity is not the one its derived program gives: refused"
+                .into(),
+        );
+    }
+    Ok(build.artifacts)
 }
 
 /// The last level of a tier entry: its stated shape and closing roots under this verifier's own
@@ -5519,6 +5612,8 @@ pub(crate) fn tier_chain(
     let l1 = super::designb_tier::level1_tier(&child.artifacts);
     eprintln!("TIER CHAINS level 1: {}", chain_census(&child.artifacts)?);
     let mut upper_ids = Vec::new();
+    // The level below the current one (feature `tier-eval`: the entry states it).
+    let mut below: Option<WlfmArtifacts> = None;
     for index in 2..=MAX_LEVELS {
         let (program, _) = next_program(&child, index, plan.greedy_lean_tail)?;
         let level = build_level_admitting(
@@ -5536,25 +5631,38 @@ pub(crate) fn tier_chain(
             chain_census(&build.artifacts)?
         );
         if !level_more(stop, index, &build) {
-            if build.artifacts.prep != WlfmPrep::ClosingHost {
-                return Err(format!(
-                    "the tier chain's last level is under {:?}, not host-verified on its roots",
-                    build.artifacts.prep
-                ));
-            }
+            let stated = if super::designb_tier::TIER_LAST_EVALUATED {
+                if !build.artifacts.prep.is_evaluated() {
+                    return Err(format!(
+                        "the tier chain's last level is under {:?}, not evaluated by the host",
+                        build.artifacts.prep
+                    ));
+                }
+                below
+                    .take()
+                    .ok_or("an evaluated last level states the level below it: none")?
+            } else {
+                if build.artifacts.prep != WlfmPrep::ClosingHost {
+                    return Err(format!(
+                        "the tier chain's last level is under {:?}, not host-verified on its roots",
+                        build.artifacts.prep
+                    ));
+                }
+                build.artifacts.without_columns()
+            };
             return Ok(super::designb_tier::TierEntry {
                 l1,
                 levels: u8::try_from(index).map_err(|_| "levels")?,
                 upper_ids,
-                last: super::route2_key::LastShape::of(&build.artifacts),
-                last_roots: build
-                    .artifacts
+                last: super::route2_key::LastShape::of(&stated),
+                last_roots: stated
                     .stacks
                     .iter()
                     .flat_map(|s| s.roots.iter().copied())
                     .collect(),
             });
         }
+        below = Some(build.artifacts.without_columns());
         child = child_of_build(plan, &build, index);
     }
     Err(format!("the tier chain has no last level in {MAX_LEVELS}"))
