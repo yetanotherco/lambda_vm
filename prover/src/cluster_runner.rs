@@ -112,6 +112,7 @@ pub fn worker_with_inputs(
     let topology = Topology::read(topology)?;
     let cards = topology.worker_cards(id)?;
     select_cards(&cards)?;
+    crate::block_whir::declare_pair_worker();
     let format = install_range_format()?;
     let opts = block_base_options_under(&format.zf);
     serve_attempts_with_inputs(&topology, id, &opts, &format, attempts, input_dir)?;
@@ -139,6 +140,7 @@ pub fn resident_worker(
     let topology = Topology::read(topology)?;
     select_cards(&topology.worker_cards(id)?)?;
     crate::setup::install();
+    crate::block_whir::declare_pair_worker();
     let format = install_range_format()?;
     let opts = block_base_options_under(&format.zf);
     serve_resident(

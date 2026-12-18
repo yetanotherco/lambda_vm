@@ -568,17 +568,17 @@ pub(crate) fn keep_pages(cycles: u64, headroom: Option<u64>, kept: u64, target: 
         && kept <= kept_cap(target)
 }
 
-/// The most freed pages a boundary keeps: 8 GiB, or a twelfth of the memory
-/// target on a smaller host. Pages one process keeps are invisible to another
-/// process's admission (a one-host pair's worker weighs only what it holds);
-/// the memory target already leaves 10 GiB of the host out, which covers this
-/// cap.
+/// The most freed pages a boundary keeps: 18 GiB, or a sixth of the memory
+/// target on a smaller host (a coordinator's job end frees 10-17 GiB on
+/// today's blocks). Pages one process keeps are invisible to another
+/// process's memory decisions: a pair's worker leaves this cap out of its
+/// own memory target ([`crate::block_whir::memory_target_bytes`]).
 pub(crate) fn kept_cap(target: u64) -> u64 {
-    KEPT_CAP_MAX.min(target / 12)
+    KEPT_CAP_MAX.min(target / 6)
 }
 
-/// [`kept_cap`] on a large host: 8 GiB.
-const KEPT_CAP_MAX: u64 = 8 << 30;
+/// [`kept_cap`] on a large host: 18 GiB.
+const KEPT_CAP_MAX: u64 = 18 << 30;
 
 /// The most guest cycles the job in progress has seen (its count pass, its
 /// walk); 0 once a job is done ([`job_done`]).
@@ -657,8 +657,9 @@ fn crossing_purge(
 }
 
 /// How long an admission waits for a crossing's purge in flight: 2 s. Past
-/// it the admission goes ahead (it may then read kept pages as room, within
-/// the [`kept_cap`] the memory target's reserve covers) and says so.
+/// it the admission goes ahead (it may then read up to [`kept_cap`] of kept
+/// pages as room; a job-end purge takes under half a second on today's
+/// hosts) and says so.
 const CROSSING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Waits, through the gate, until `in_flight` clears or `limit` passes;
@@ -907,8 +908,8 @@ mod tests {
             (m(80), Some(target / 4), 6 * G, true),
             (m(80), Some(target / 4 - 1), 6 * G, false),
             (m(80), None, 6 * G, false),
-            (m(80), Some(40 * G), 8 * G, true),
-            (m(80), Some(40 * G), 8 * G + 1, false),
+            (m(80), Some(40 * G), 18 * G, true),
+            (m(80), Some(40 * G), 18 * G + 1, false),
             (m(80), Some(40 * G), 100 * G, false),
         ];
         for (cycles, headroom, kept, keeps) in cases {
@@ -919,11 +920,11 @@ mod tests {
             );
         }
         assert!(!keep_pages(0, Some(u64::MAX), 0, u64::MAX), "no target");
-        // A small host keeps a twelfth of its target.
-        assert_eq!(kept_cap(48 * G), 4 * G);
-        assert_eq!(kept_cap(110 * G), 8 * G);
-        assert!(keep_pages(0, Some(24 * G), 4 * G, 48 * G));
-        assert!(!keep_pages(0, Some(24 * G), 4 * G + 1, 48 * G));
+        // A small host keeps a sixth of its target.
+        assert_eq!(kept_cap(48 * G), 8 * G);
+        assert_eq!(kept_cap(110 * G), 18 * G);
+        assert!(keep_pages(0, Some(24 * G), 8 * G, 48 * G));
+        assert!(!keep_pages(0, Some(24 * G), 8 * G + 1, 48 * G));
     }
 
     /// An admission purges only when freed pages are there to return: the

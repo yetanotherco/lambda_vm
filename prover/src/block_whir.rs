@@ -245,8 +245,49 @@ pub fn coset_counts() -> (u64, u64) {
 /// ([`memory_target_knob`]; its old name, unregistered, refuses the prove,
 /// [`crate::env_words`]), else the smaller of the cgroup's memory limit (v2 or v1, [`cgroup_memory`])
 /// and `MemTotal`, less 10 GiB ([`memory_target_from`]) (#1013's
-/// `spill_target_bytes` @ 035aef5d6).
+/// `spill_target_bytes` @ 035aef5d6). A pair's worker leaves out the pages
+/// its coordinator may keep ([`worker_target`]).
 pub fn memory_target_bytes() -> u64 {
+    target_for(
+        host_memory_target_bytes(),
+        PAIR_WORKER.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// This process serves a pair's coordinator as its worker
+/// ([`declare_pair_worker`]).
+static PAIR_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Declares this process a pair's worker, before its first job: every memory
+/// decision then reads [`worker_target`].
+pub fn declare_pair_worker() {
+    PAIR_WORKER.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The memory target of a process: the host's, or a pair worker's
+/// ([`worker_target`]).
+pub(crate) fn target_for(host: u64, pair_worker: bool) -> u64 {
+    if pair_worker {
+        worker_target(host)
+    } else {
+        host
+    }
+}
+
+/// A pair worker's memory target: the host's less what its coordinator may
+/// keep at a boundary ([`crate::alloc_purge::kept_cap`]). The worker cannot
+/// see those pages (on a one-host pair they share the host); the coordinator
+/// and a one-card process see their own and purge before their admissions.
+pub(crate) fn worker_target(host: u64) -> u64 {
+    if host == u64::MAX {
+        return host;
+    }
+    host.saturating_sub(crate::alloc_purge::kept_cap(host))
+}
+
+/// The host's memory target, before a pair worker's reserve
+/// ([`memory_target_bytes`]).
+fn host_memory_target_bytes() -> u64 {
     if let Some(bytes) = memory_target_knob(|name| std::env::var(name).ok()) {
         return bytes;
     }

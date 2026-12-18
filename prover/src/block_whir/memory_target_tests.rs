@@ -224,6 +224,26 @@ fn the_memory_target_is_the_smaller_limit_less_ten_gib() {
     assert_eq!(memory_target_from(None, None), u64::MAX);
 }
 
+/// A pair's worker leaves out of its memory target what its coordinator may
+/// keep (the coordinator's keep cap on the same host): 18 GiB on a 120 GiB
+/// host, a sixth on a small one. A one-card process or a coordinator reads the
+/// host's target, and no target stays none.
+#[test]
+fn a_pair_workers_target_leaves_out_the_coordinators_kept_pages() {
+    let host = memory_target_from(Some(120 * GIB), Some(125 * GIB));
+    assert_eq!(host, 110 * GIB);
+    assert_eq!(super::target_for(host, false), host);
+    assert_eq!(super::target_for(host, true), 92 * GIB);
+    assert_eq!(
+        host - super::target_for(host, true),
+        crate::alloc_purge::kept_cap(host),
+        "the reserve is the coordinator's cap"
+    );
+    let small = memory_target_from(None, Some(64 * GIB));
+    assert_eq!(super::target_for(small, true), small - small / 6);
+    assert_eq!(super::target_for(u64::MAX, true), u64::MAX);
+}
+
 /// The `auto` rule wants a table out only once the host, its reserve and
 /// the table would pass the target.
 #[test]
