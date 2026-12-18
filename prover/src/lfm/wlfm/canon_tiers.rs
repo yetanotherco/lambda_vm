@@ -139,7 +139,21 @@ pub(super) fn lfm_lists(
             _ => true,
         })
     };
-    ladder().into_iter().map(lists_at).find(|l| fits(l))
+    let found = ladder().into_iter().find(|&s| fits(&lists_at(s)));
+    // PoC print: the joint scale and each scaled chip's real / canonical rows.
+    if let Some(s) = found {
+        let l = lists_at(s);
+        let per: Vec<String> = LFM
+            .iter()
+            .zip(&l)
+            .filter_map(|(&c, l)| {
+                let (c, l) = (c?, l.as_ref()?);
+                Some(format!("{c}:{}/{}", rows.real[c], l.iter().sum::<usize>()))
+            })
+            .collect();
+        eprintln!("CANON LFM scale {s:.4} chip:real/canon {}", per.join(" "));
+    }
+    found.map(lists_at)
 }
 
 /// `r`'s binary pieces, largest first.
@@ -157,6 +171,12 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
     if !CANON_TIERS || shape.is_empty() {
         return;
     }
+    let before = format!("{shape:?}");
+    apply_lean_inner(rows, shape);
+    eprintln!("CANON LEAN natural {before} canon {shape:?}");
+}
+
+fn apply_lean_inner(rows: &ProgramRows, shape: &mut B3lShape) {
     let r = reference(rows);
     // Round tables: the full chunks, the remainder rounded up to 2^ROUND_Q pieces.
     canon_rounds(&mut shape.rounds);
