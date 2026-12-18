@@ -548,10 +548,298 @@ pub fn purge_now() -> Option<Purge> {
     purge_all_arenas()
 }
 
-/// Reclaim the host allocations of a finished resident job. The pinned pool's
-/// arenas keep their pages, and purging leaves the CUDA context untouched.
-pub(crate) fn purge_resident_job() {
-    if let Some(purge) = purge_now() {
+/// A job of this many guest cycles or more keeps no freed pages: 2^27. The
+/// first progress reading past it purges once ([`note_job_cycles`]), and the
+/// job's boundaries purge as before.
+pub(crate) const KEEP_CYCLES_MAX: u64 = 1 << 27;
+
+/// Whether a resident prover keeps its freed pages at a boundary of its jobs
+/// instead of purging them: the job is under [`KEEP_CYCLES_MAX`] cycles
+/// (`cycles`, the most it has seen so far; 0 before a job's first reading), the
+/// host's headroom is at least a quarter of the memory target, and the pages
+/// it keeps (`kept`: freed but resident) are at most [`kept_cap`]. Kept pages
+/// spare the next job its page faults (0.17 s a block on one card, 0.36 s on a
+/// one-host pair; a boundary keeps about 3-6 GiB on today's blocks). No
+/// target, or no headroom reading: purge.
+pub(crate) fn keep_pages(cycles: u64, headroom: Option<u64>, kept: u64, target: u64) -> bool {
+    target != u64::MAX
+        && cycles < KEEP_CYCLES_MAX
+        && headroom.is_some_and(|headroom| headroom >= target / 4)
+        && kept <= kept_cap(target)
+}
+
+/// The most freed pages a boundary keeps: 18 GiB, or a sixth of the memory
+/// target on a smaller host (a coordinator's job end frees 10-17 GiB on
+/// today's blocks). Pages one process keeps are invisible to another
+/// process's own readings: a pair's worker leaves this cap out of its
+/// BLAKE2B admission's target ([`crate::block_whir::admission_target_bytes`])
+/// and, on a host with no cgroup reading, out of its memory target.
+pub(crate) fn kept_cap(target: u64) -> u64 {
+    KEPT_CAP_MAX.min(target / 6)
+}
+
+/// [`kept_cap`] on a large host: 18 GiB.
+const KEPT_CAP_MAX: u64 = 18 << 30;
+
+/// The most guest cycles the job in progress has seen (its count pass, its
+/// walk); 0 once a job is done ([`job_done`]).
+static JOB_CYCLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The one gate of the purges that return kept pages: a boundary's and a
+/// crossing's never run at once.
+static KEPT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn gated_purge() -> Option<Purge> {
+    let _gate = KEPT_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    purge_now()
+}
+
+/// Whether a progress reading moved the job from under [`KEEP_CYCLES_MAX`]
+/// (`before`, the most seen until then) to at or past it (`now`): true once
+/// per job, whatever the order of the readings.
+fn crosses(before: u64, now: u64) -> bool {
+    before < KEEP_CYCLES_MAX && now >= KEEP_CYCLES_MAX
+}
+
+/// Records a progress reading in `seen` (the most so far) and says whether it
+/// is the job's first past [`KEEP_CYCLES_MAX`].
+fn first_crossing(seen: &std::sync::atomic::AtomicU64, cycles: u64) -> bool {
+    crosses(
+        seen.fetch_max(cycles, std::sync::atomic::Ordering::AcqRel),
+        cycles,
+    )
+}
+
+/// A progress reading of the job in progress: the guest cycles its count pass
+/// or its walk has seen. The first past [`KEEP_CYCLES_MAX`] returns the pages
+/// the last boundary kept, on a thread of its own beside the job. Decisions
+/// taken before that purge ends read the kept pages too (a few GiB, on a
+/// block this large); that costs a rare block time, never a proof.
+pub(crate) fn note_job_cycles(cycles: u64) {
+    if first_crossing(&JOB_CYCLES, cycles) {
+        CROSSING_PURGE.store(true, std::sync::atomic::Ordering::Release);
+        let crossing = move || {
+            if let Some(purge) = crossing_purge(&CROSSING_PURGE, gated_purge) {
+                eprintln!(
+                    "ALLOC PURGE: job past {cycles} cycles, kept pages returned in {:.3}s · \
+                     jemalloc resident {} to {} bytes",
+                    purge.secs, purge.resident_before, purge.resident_after,
+                );
+            }
+        };
+        // No thread to be had: purge here, on the job's thread.
+        if std::thread::Builder::new()
+            .name("alloc-crossing-purge".into())
+            .spawn(crossing)
+            .is_err()
+        {
+            crossing();
+        }
+    }
+}
+
+/// Clears a crossing's in-flight flag however its purge ends (a return or an
+/// unwind), so no admission waits on a purge that will never finish.
+struct CrossingDone<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for CrossingDone<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Runs a crossing's purge with its in-flight flag cleared at every exit.
+fn crossing_purge(
+    in_flight: &std::sync::atomic::AtomicBool,
+    purge: impl FnOnce() -> Option<Purge>,
+) -> Option<Purge> {
+    let _done = CrossingDone(in_flight);
+    purge()
+}
+
+/// How long an admission waits for a crossing's purge in flight: 2 s. Past
+/// it the admission goes ahead (it may then read up to [`kept_cap`] of kept
+/// pages as room; a job-end purge takes under half a second on today's
+/// hosts) and says so.
+const CROSSING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Waits, through the gate, until `in_flight` clears or `limit` passes;
+/// whether it cleared. The gate is only tried, never waited on, so a purge
+/// that stalls holding it cannot hold the admission past `limit`.
+fn wait_for_crossing(
+    in_flight: &std::sync::atomic::AtomicBool,
+    gate: &std::sync::Mutex<()>,
+    limit: std::time::Duration,
+) -> bool {
+    use std::sync::TryLockError;
+    let cleared = || !in_flight.load(std::sync::atomic::Ordering::Acquire);
+    let start = std::time::Instant::now();
+    loop {
+        let done = match gate.try_lock() {
+            Ok(_held) => cleared(),
+            Err(TryLockError::Poisoned(held)) => {
+                let _held = held.into_inner();
+                cleared()
+            }
+            Err(TryLockError::WouldBlock) => false,
+        };
+        if done {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// A crossing's purge is spawned and not yet done ([`note_job_cycles`]).
+static CROSSING_PURGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The job is done: the next starts with no cycles seen.
+pub(crate) fn job_done() {
+    JOB_CYCLES.store(0, std::sync::atomic::Ordering::Release);
+}
+
+/// The most guest cycles the job in progress has seen, for a test.
+#[cfg(test)]
+pub(crate) fn job_cycles() -> u64 {
+    JOB_CYCLES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Sets what the job in progress has seen, for a test (no purge).
+#[cfg(test)]
+pub(crate) fn set_job_cycles(cycles: u64) {
+    JOB_CYCLES.store(cycles, std::sync::atomic::Ordering::Release);
+}
+
+/// Ends the job however it leaves (a proof, an error, an unwind): the next
+/// job's first large reading purges again.
+#[must_use]
+pub(crate) struct JobEnd<'a>(&'a std::sync::atomic::AtomicU64);
+
+impl JobEnd<'static> {
+    /// The job in progress.
+    pub(crate) fn job() -> Self {
+        JobEnd(&JOB_CYCLES)
+    }
+}
+
+impl Drop for JobEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A memory-heavy admission (the BLAKE2B round tables' share) is about to read
+/// what the process holds: it must see no kept pages, since guest cycles do
+/// not bound that memory. The job counts as large from here (its boundaries
+/// purge): if no cycle reading crossed yet, this call purges, through the same
+/// gate and on this thread; else it waits until the crossing's purge is done.
+/// Whether the kept pages are back (or there were none to speak of): when
+/// not (the wait timed out, the purge failed), the admission counts the
+/// allocator's freed pages as held, not as room
+/// ([`crate::block_whir::held_bytes_after`]).
+pub(crate) fn purge_kept_before_admission() -> bool {
+    let crossed = first_crossing(&JOB_CYCLES, KEEP_CYCLES_MAX);
+    match admission_step(crossed, stats().map(|s| purgeable(&s))) {
+        AdmissionStep::Go => true,
+        AdmissionStep::Purge => match gated_purge() {
+            Some(purge) => {
+                eprintln!(
+                    "ALLOC PURGE: kept pages returned before an admission in {:.3}s · \
+                     jemalloc resident {} to {} bytes",
+                    purge.secs, purge.resident_before, purge.resident_after,
+                );
+                true
+            }
+            None => {
+                eprintln!("ALLOC PURGE: no purge before an admission: freed pages count as held");
+                false
+            }
+        },
+        AdmissionStep::Wait => {
+            let waited = wait_for_crossing(&CROSSING_PURGE, &KEPT_GATE, CROSSING_WAIT);
+            if !waited {
+                eprintln!(
+                    "ALLOC PURGE: an admission went ahead after {}s without the crossing's \
+                     purge: freed pages count as held",
+                    CROSSING_WAIT.as_secs()
+                );
+            }
+            waited
+        }
+    }
+}
+
+/// What an admission does about kept pages ([`purge_kept_before_admission`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionStep {
+    /// Nothing kept to speak of (or no allocator reading): no purge, no wait.
+    Go,
+    /// This call made the job large: it purges, on its own thread.
+    Purge,
+    /// A cycle crossing made the job large first: wait for its purge.
+    Wait,
+}
+
+/// The admission's step: `crossed` when this call made the job large,
+/// `purgeable` the allocator's freed pages now.
+fn admission_step(crossed: bool, purgeable: Option<u64>) -> AdmissionStep {
+    match purgeable {
+        Some(bytes) if bytes >= KEPT_NOTHING => {
+            if crossed {
+                AdmissionStep::Purge
+            } else {
+                AdmissionStep::Wait
+            }
+        }
+        _ => AdmissionStep::Go,
+    }
+}
+
+/// Freed pages under this (1 GiB) count as nothing kept for an admission: its
+/// reading errs by less, inside the memory target's reserve.
+const KEPT_NOTHING: u64 = 1 << 30;
+
+/// Purge at a boundary of a resident prover's jobs unless the block noted
+/// memory pressure or [`keep_pages`] keeps them
+/// ([`crate::block_whir::retain_room`]).
+pub(crate) fn purge_unless_retained() -> Option<Purge> {
+    if retained() {
+        return None;
+    }
+    gated_purge()
+}
+
+/// Whether this boundary keeps its freed pages: no memory pressure noted and
+/// [`keep_pages`] keeps them.
+fn retained() -> bool {
+    let cycles = JOB_CYCLES.load(std::sync::atomic::Ordering::Acquire);
+    !PRESSURE.load(std::sync::atomic::Ordering::Relaxed) && crate::block_whir::retain_room(cycles)
+}
+
+/// Whether a resident job's end keeps its freed pages: only a job asked to
+/// (`retain`: the coordinator's proved job) and only when `room` says so. A
+/// pair's worker and a failed job always purge.
+fn job_end_keeps(retain: bool, room: impl FnOnce() -> bool) -> bool {
+    retain && room()
+}
+
+/// Reclaim the host allocations of a finished resident job, unless the
+/// coordinator (`retain`) keeps them for the next one
+/// ([`purge_unless_retained`]). A pair's worker always purges: it idles
+/// between its jobs, and only the coordinator sees the next block's size. The
+/// pinned pool's arenas keep their pages, and purging leaves the CUDA context
+/// untouched.
+pub(crate) fn purge_resident_job(retain: bool) {
+    let purge = if job_end_keeps(retain, retained) {
+        None
+    } else {
+        gated_purge()
+    };
+    job_done();
+    if let Some(purge) = purge {
         eprintln!(
             "CLUSTER TCP: idle allocator purge {:.3}s · jemalloc resident {} to {} bytes",
             purge.secs, purge.resident_before, purge.resident_after,
@@ -620,6 +908,159 @@ fn jemalloc_purge_all() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The boundary's rule: a small job on a host with room keeps; a large
+    /// job, a host short of headroom (or unread), too many kept pages, or no
+    /// target purges.
+    #[test]
+    fn keep_pages_keeps_only_small_jobs_with_room() {
+        const G: u64 = 1 << 30;
+        let target = 110 * G;
+        let m = |cycles: u64| cycles * 1_000_000;
+        let cases = [
+            // cycles, headroom, kept, keeps
+            (m(80), Some(40 * G), 6 * G, true),
+            (0, Some(40 * G), 6 * G, true),
+            (KEEP_CYCLES_MAX - 1, Some(40 * G), 6 * G, true),
+            (KEEP_CYCLES_MAX, Some(40 * G), 6 * G, false),
+            (m(1_000), Some(40 * G), 6 * G, false),
+            (m(80), Some(target / 4), 6 * G, true),
+            (m(80), Some(target / 4 - 1), 6 * G, false),
+            (m(80), None, 6 * G, false),
+            (m(80), Some(40 * G), 18 * G, true),
+            (m(80), Some(40 * G), 18 * G + 1, false),
+            (m(80), Some(40 * G), 100 * G, false),
+        ];
+        for (cycles, headroom, kept, keeps) in cases {
+            assert_eq!(
+                keep_pages(cycles, headroom, kept, target),
+                keeps,
+                "{cycles} cycles, headroom {headroom:?}, kept {kept}"
+            );
+        }
+        assert!(!keep_pages(0, Some(u64::MAX), 0, u64::MAX), "no target");
+        // A small host keeps a sixth of its target.
+        assert_eq!(kept_cap(48 * G), 8 * G);
+        assert_eq!(kept_cap(110 * G), 18 * G);
+        assert!(keep_pages(0, Some(24 * G), 8 * G, 48 * G));
+        assert!(!keep_pages(0, Some(24 * G), 8 * G + 1, 48 * G));
+    }
+
+    /// An admission purges only when freed pages are there to return: the
+    /// call that made the job large purges, a later one waits for the
+    /// crossing's purge, and under 1 GiB it goes on at once. A block's
+    /// BLAKE2B rounds from 2^20 ask.
+    #[test]
+    fn an_admission_purges_kept_pages_only_when_there_are_some() {
+        const G: u64 = 1 << 30;
+        assert_eq!(admission_step(true, Some(4 * G)), AdmissionStep::Purge);
+        assert_eq!(admission_step(false, Some(4 * G)), AdmissionStep::Wait);
+        assert_eq!(
+            admission_step(true, Some(KEPT_NOTHING)),
+            AdmissionStep::Purge
+        );
+        assert_eq!(
+            admission_step(true, Some(KEPT_NOTHING - 1)),
+            AdmissionStep::Go
+        );
+        assert_eq!(admission_step(false, Some(0)), AdmissionStep::Go);
+        assert_eq!(admission_step(true, None), AdmissionStep::Go);
+        use crate::tables::blake2b::{KEPT_PAGES_ROUNDS, purges_kept_pages};
+        assert!(!purges_kept_pages(KEPT_PAGES_ROUNDS - 1));
+        assert!(purges_kept_pages(KEPT_PAGES_ROUNDS));
+        assert!(purges_kept_pages(60_000_000), "the 88 GiB block");
+    }
+
+    /// A job's end keeps pages only on the coordinator's proved job with room:
+    /// the worker (`retain` false) and a failed job purge whatever the room.
+    #[test]
+    fn only_a_proved_coordinator_job_keeps_pages_at_its_end() {
+        assert!(job_end_keeps(true, || true));
+        assert!(!job_end_keeps(true, || false));
+        assert!(!job_end_keeps(false, || true));
+        assert!(!job_end_keeps(false, || panic!(
+            "the worker never reads the room"
+        )));
+    }
+
+    /// A crossing's purge that panics still clears its flag, and an admission
+    /// waiting on a flag that never clears goes ahead at its limit.
+    #[test]
+    fn a_crossing_purge_that_dies_never_blocks_an_admission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let in_flight = AtomicBool::new(true);
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crossing_purge(&in_flight, || panic!("the purge died"))
+        }));
+        assert!(died.is_err());
+        assert!(!in_flight.load(Ordering::Acquire), "the flag cleared");
+        let gate = std::sync::Mutex::new(());
+        assert!(wait_for_crossing(
+            &in_flight,
+            &gate,
+            std::time::Duration::ZERO
+        ));
+        let stuck = AtomicBool::new(true);
+        let limit = std::time::Duration::from_millis(20);
+        let start = std::time::Instant::now();
+        assert!(!wait_for_crossing(&stuck, &gate, limit), "it went ahead");
+        assert!(start.elapsed() >= limit);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        // A purge that stalls holding the gate: the wait still ends at its
+        // limit, even with the flag already clear.
+        let held = gate.lock().unwrap();
+        let start = std::time::Instant::now();
+        assert!(
+            !wait_for_crossing(&in_flight, &gate, limit),
+            "it went ahead"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
+        assert!(wait_for_crossing(&in_flight, &gate, limit));
+    }
+
+    /// A job that fails still ends: its guard resets what it saw, so the next
+    /// job's first large reading fires again.
+    #[test]
+    fn a_failed_job_leaves_the_gate_reset() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let seen = AtomicU64::new(0);
+        let job = |seen: &AtomicU64| -> Result<(), String> {
+            let _end = JobEnd(seen);
+            assert!(first_crossing(seen, 2 * KEEP_CYCLES_MAX));
+            let proved: Result<(), String> = Err("the block did not prove".into());
+            proved?;
+            Ok(())
+        };
+        assert!(job(&seen).is_err());
+        assert_eq!(seen.load(Ordering::Acquire), 0);
+        assert!(first_crossing(&seen, KEEP_CYCLES_MAX), "the next job fires");
+    }
+
+    /// A job's first reading at or past the line purges once, whatever the
+    /// order of its readings (the count pass and the walk race); the next job
+    /// starts again.
+    #[test]
+    fn the_first_crossing_of_a_job_purges_once() {
+        use std::sync::atomic::AtomicU64;
+        let seen = AtomicU64::new(0);
+        let line = KEEP_CYCLES_MAX;
+        let fired: Vec<bool> = [line / 2, line - 1, line + 5, line, 2 * line, line / 3]
+            .into_iter()
+            .map(|c| first_crossing(&seen, c))
+            .collect();
+        assert_eq!(fired, [false, false, true, false, false, false]);
+        // A job that never reaches the line never fires.
+        let small = AtomicU64::new(0);
+        assert!(
+            ![1, line - 1, 7]
+                .into_iter()
+                .any(|c| first_crossing(&small, c))
+        );
+        // job_done's reset: the next large job fires again.
+        seen.store(0, std::sync::atomic::Ordering::Release);
+        assert!(first_crossing(&seen, line));
+    }
 
     /// ★ The lib's test harness runs the CLI's compiled allocator options
     /// ([`NEVER_PURGE_CONF`], exported beside `TEST_ALLOC` in `lib.rs`): in a

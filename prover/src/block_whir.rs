@@ -245,8 +245,77 @@ pub fn coset_counts() -> (u64, u64) {
 /// ([`memory_target_knob`]; its old name, unregistered, refuses the prove,
 /// [`crate::env_words`]), else the smaller of the cgroup's memory limit (v2 or v1, [`cgroup_memory`])
 /// and `MemTotal`, less 10 GiB ([`memory_target_from`]) (#1013's
-/// `spill_target_bytes` @ 035aef5d6).
+/// `spill_target_bytes` @ 035aef5d6). The plans, the drop rule and the
+/// pressure readings compare it with the cgroup's working set, which counts
+/// a one-host pair's coordinator, kept pages included: a pair's worker
+/// leaves those out ([`worker_target`]) only on a host with no cgroup reading.
 pub fn memory_target_bytes() -> u64 {
+    target_for(
+        host_memory_target_bytes(),
+        PAIR_WORKER.load(std::sync::atomic::Ordering::Relaxed),
+        cgroup_charge_read(),
+    )
+}
+
+/// The BLAKE2B admission's memory target: it weighs what this process
+/// holds, which never counts the coordinator's kept pages, so a pair's worker
+/// always leaves them out ([`worker_target`]).
+pub(crate) fn admission_target_bytes() -> u64 {
+    target_for(
+        host_memory_target_bytes(),
+        PAIR_WORKER.load(std::sync::atomic::Ordering::Relaxed),
+        false,
+    )
+}
+
+/// Whether this process reads its cgroup's charge (the working set every
+/// process of a one-host pair counts in).
+fn cgroup_charge_read() -> bool {
+    cgroup_memory(
+        &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
+        std::path::Path::new(CGROUP_ROOT),
+        CgroupValue::File("memory.current"),
+        CgroupValue::File("memory.usage_in_bytes"),
+    )
+    .is_some()
+}
+
+/// This process serves a pair's coordinator as its worker
+/// ([`declare_pair_worker`]).
+static PAIR_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Declares this process a pair's worker, before its first job: its BLAKE2B
+/// admission (and, with no cgroup reading, every memory decision) then reads
+/// [`worker_target`].
+pub fn declare_pair_worker() {
+    PAIR_WORKER.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The memory target of a reading: the host's, or a pair worker's
+/// ([`worker_target`]) when the reading does not count the coordinator
+/// (`counts_coordinator`: it compares with the cgroup's working set).
+pub(crate) fn target_for(host: u64, pair_worker: bool, counts_coordinator: bool) -> u64 {
+    if pair_worker && !counts_coordinator {
+        worker_target(host)
+    } else {
+        host
+    }
+}
+
+/// A pair worker's memory target: the host's less what its coordinator may
+/// keep at a boundary ([`crate::alloc_purge::kept_cap`]). The worker cannot
+/// see those pages (on a one-host pair they share the host); the coordinator
+/// and a one-card process see their own and purge before their admissions.
+pub(crate) fn worker_target(host: u64) -> u64 {
+    if host == u64::MAX {
+        return host;
+    }
+    host.saturating_sub(crate::alloc_purge::kept_cap(host))
+}
+
+/// The host's memory target, before a pair worker's reserve
+/// ([`memory_target_bytes`]).
+fn host_memory_target_bytes() -> u64 {
     if let Some(bytes) = memory_target_knob(|name| std::env::var(name).ok()) {
         return bytes;
     }
@@ -268,13 +337,58 @@ pub fn memory_target_bytes() -> u64 {
     memory_target_from(limit, mem_total)
 }
 
+/// Whether this resident prover keeps its freed pages at a job boundary
+/// ([`crate::alloc_purge::keep_pages`]), for a job that has seen `cycles`: the
+/// headroom is the memory target less the host's working set (the cgroup's
+/// charge less its inactive file pages: every process in it, a one-host pair's
+/// other one included), or `MemAvailable` without a cgroup reading; the kept
+/// pages are the allocator's resident bytes past its active ones.
+pub(crate) fn retain_room(cycles: u64) -> bool {
+    let target = memory_target_bytes();
+    let host = HostReading::now();
+    let headroom = if host.raw_charged != 0 {
+        Some(target.saturating_sub(host.raw_charged.saturating_sub(host.inactive_file)))
+    } else {
+        mem_available()
+    };
+    let kept = crate::alloc_purge::stats().map_or(u64::MAX, |s| crate::alloc_purge::purgeable(&s));
+    crate::alloc_purge::keep_pages(cycles, headroom, kept, target)
+}
+
+/// `MemAvailable` in `/proc/meminfo`, on Linux.
+fn mem_available() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
+        m.lines()
+            .find_map(|l| l.strip_prefix("MemAvailable:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .map(|kib| kib << 10)
+    })
+}
+
 /// What this process holds now that a block's base does not take back: its
 /// resident set (Linux `VmRSS`) less the allocator's freed pages still
-/// resident ([`held_from`]). 0 where the resident set is not read (off
-/// Linux). The BLAKE2B_ROUND admission's base is at least this
-/// (`tables::blake2b::admit`).
-pub(crate) fn held_bytes() -> u64 {
-    held_from(memlog::proc_rss_bytes(), crate::alloc_purge::stats())
+/// resident ([`held_from`]) when the kept pages are back (`kept_returned`),
+/// else the whole resident set: freed pages an admission could not return
+/// count as held, not as room
+/// ([`crate::alloc_purge::purge_kept_before_admission`]). 0 where the
+/// resident set is not read (off Linux). The BLAKE2B_ROUND admission's base
+/// is at least this (`tables::blake2b::admit`).
+pub(crate) fn held_bytes_after(kept_returned: bool) -> u64 {
+    held_for(
+        memlog::proc_rss_bytes(),
+        crate::alloc_purge::stats(),
+        kept_returned,
+    )
+}
+
+/// [`held_from`], the allocator's freed pages left in `rss` unless
+/// `kept_returned`.
+fn held_for(
+    rss: Option<usize>,
+    stats: Option<crate::alloc_purge::AllocStats>,
+    kept_returned: bool,
+) -> u64 {
+    held_from(rss, stats.filter(|_| kept_returned))
 }
 
 /// `rss` less the allocator's resident bytes past its active ones (its dirty
@@ -9448,6 +9562,7 @@ fn prove_streamed_on_host<'a>(
                     }
                     let first_cycle = cycles;
                     cycles += window_cycles as u64;
+                    crate::alloc_purge::note_job_cycles(cycles);
                     // Both modeled paths grow with the workload. If the
                     // prefix already exceeds the budget, stop before the
                     // rest of the walk can materialize its traces.
