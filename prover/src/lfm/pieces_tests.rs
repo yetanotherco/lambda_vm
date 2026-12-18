@@ -1062,7 +1062,7 @@ fn each_admission_check_refuses_in_pieces_as_in_the_whole_program() {
     );
     // The front's first written cell: address 0 without the sink, the next one under witness
     // multiplicities (the sink at 0 is written by no instruction).
-    let front_cell = {
+    let front_written = {
         let mut writes = Vec::new();
         for i in &pieces[0].instrs {
             i.writes_into(&mut writes);
@@ -1080,8 +1080,8 @@ fn each_admission_check_refuses_in_pieces_as_in_the_whole_program() {
         },
         Mutant {
             name: "a write of a front cell from a group",
-            source: Box::new(move |s| set_out(&mut s.instrs[ok + b1], front_cell)),
-            pieces: Box::new(move |p| set_out(&mut p[k].instrs[b1], front_cell)),
+            source: Box::new(move |s| set_out(&mut s.instrs[ok + b1], front_written)),
+            pieces: Box::new(move |p| set_out(&mut p[k].instrs[b1], front_written)),
             row: None,
         },
         Mutant {
