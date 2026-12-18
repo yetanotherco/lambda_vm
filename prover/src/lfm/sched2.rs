@@ -2855,7 +2855,9 @@ mod tests {
         let rom: Rom = Mutex::new(loaded);
         let dmap: DMap = Mutex::new(IdMap::default());
         // `S2_MEMO`: the release key's group records, frozen (nothing learned from the blocks).
-        let index = std::env::var("S2_MEMO").ok().map(|path| {
+        // `S2_MEMO=none`: no memo at all and nothing learned (every group emitted).
+        let no_memo = std::env::var("S2_MEMO").is_ok_and(|v| v == "none");
+        let index = std::env::var("S2_MEMO").ok().filter(|v| v != "none").map(|path| {
             let ix = MemoIndex::open(&path).expect("the release memo");
             println!("S2C MEMO {} records in {path} (frozen, read on use)", ix.len());
             ix
@@ -2863,7 +2865,7 @@ mod tests {
         let memo: Memo = Mutex::new(HashMap::new());
         let (learn, disk) = match &index {
             Some(ix) => (false, Disk::Read(ix)),
-            None => (true, Disk::None),
+            None => (!no_memo, Disk::None),
         };
         let scratch = Mutex::new(Vec::new());
         // `S2_KEY=1`: the prepared roots from the release key (the first job's ELF's canonical
@@ -3033,7 +3035,7 @@ mod tests {
             let r = rom.lock().unwrap();
             let mut sel: Vec<(u128, usize)> = usage
                 .iter()
-                .filter(|(_, &k)| k * 20 >= n && k * 2 <= n)
+                .filter(|&(_, &k)| k * 20 >= n && k * 2 <= n)
                 .map(|(&b, &k)| (b, k))
                 .collect();
             sel.sort_by_key(|x| (x.1, x.0));
