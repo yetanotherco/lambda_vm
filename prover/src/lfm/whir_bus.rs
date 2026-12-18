@@ -141,6 +141,40 @@ fn read(values: &[Ext], slot: usize) -> Ext {
     })
 }
 
+/// The emission branches a bus's interactions take that depend on their values: per interaction
+/// its bus id (an interned constant, read at its address in the pool), and per affine (the
+/// numerator, then each element) its term count, which coefficients are one ([`emit_affine`]
+/// folds a unit coefficient without a constant) and whether a constant after at least one term is
+/// zero (skipped). Two buses with one key emit one instruction list over their values (a census
+/// and memo key, FNV-1a; not a commitment). A table's per-instance data (a page base, a CPU
+/// table's timestamp base) reaches these branches: a first CPU table's zero base skips a constant
+/// the others add.
+pub(crate) fn affine_branch_key(shapes: &[Shape]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut put = |x: u64| {
+        for byte in x.to_le_bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for shape in shapes {
+        put(u64::MAX);
+        for lane in ext_word(&shape.bus_id) {
+            put(lane.canonical());
+        }
+        for affine in core::iter::once(&shape.numerator).chain(&shape.elements) {
+            put(affine.terms().len() as u64);
+            for (_, coefficient) in affine.terms() {
+                put(u64::from(*coefficient == FEE::one()));
+            }
+            put(u64::from(
+                !affine.terms().is_empty() && *affine.constant_term() == FEE::zero(),
+            ));
+        }
+    }
+    h
+}
+
 /// Fold the affine expression as the host does. Coefficient one needs no constant and its leading
 /// term needs no multiply.
 pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
