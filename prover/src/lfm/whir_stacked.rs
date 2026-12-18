@@ -78,11 +78,31 @@ pub fn weight_at_rows(layout: &StackedLayout, poly: usize, group_of: &[usize]) -
     }
 
     // The prefix tree: per depth one `1 − at_j`, per formed parent two rows.
+    #[cfg(not(feature = "blake2b-320"))]
     let tree_rows: usize = weight_tree_parents(layout, &columns)
         .iter()
         .skip(1)
         .map(|parents| 1 + 2 * parents.len())
         .sum();
+    // PoC (160): the per-bit form, one shared `1 − at_j` per position any column reads as a zero
+    // bit, then `max(p, 1)` rows per column (its `p − 1` products and its fold).
+    #[cfg(feature = "blake2b-320")]
+    let tree_rows: usize = {
+        let mut reads_a_zero = vec![false; layout.n_stack()];
+        for &column in &columns {
+            for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
+                if !bit {
+                    reads_a_zero[position] = true;
+                }
+            }
+        }
+        let shared_subs = reads_a_zero.iter().filter(|seen| **seen).count();
+        let products: usize = columns
+            .iter()
+            .map(|&column| prefix_len(layout, column).max(1) - 1)
+            .sum();
+        shared_subs + products
+    };
 
     let mut seen_groups: Vec<usize> = Vec::new();
     let mut group_rows = 0;
@@ -180,6 +200,11 @@ pub fn emit_weight_at(
     // their last bits, so the tree pays about two rows per column instead of one per prefix bit,
     // and every read is at a position-fixed address (no per-bit choice of operand).
     let one = b.ext_const(&FEE::one());
+    #[cfg(feature = "blake2b-320")]
+    {
+        return emit_weight_per_bit(b, layout, &groups, claims, at, one);
+    }
+    #[allow(unreachable_code)]
     let parents = weight_tree_parents(layout, &columns);
     // `nodes[k]`: the formed depth-`k` nodes as (index, value), in increasing index order.
     let mut nodes: Vec<Vec<(usize, Ext)>> = Vec::with_capacity(parents.len());
@@ -248,6 +273,79 @@ pub fn emit_weight_at(
         });
     }
 
+    total.expect("a non-empty polynomial has at least one group")
+}
+
+/// PoC (160 only): the per-bit corner indicators (the form before the prefix tree), with every
+/// shared `1 − at_j` emitted up front in position order, so a column's body is its `p − 1` products
+/// and its fold. Same field value as the tree; more rows, but the 160 level-1 packing is cheaper.
+#[cfg(feature = "blake2b-320")]
+fn emit_weight_per_bit(
+    b: &mut LfmBuilder,
+    layout: &StackedLayout,
+    groups: &[(Vec<Addr>, Vec<usize>)],
+    claims: &[ColumnClaim<'_>],
+    at: &[Ext],
+    one: Ext,
+) -> Ext {
+    let placements = layout.placements();
+    let mut reads_a_zero = vec![false; at.len()];
+    for (_, members) in groups {
+        for &column in members {
+            for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
+                if !bit {
+                    reads_a_zero[position] = true;
+                }
+            }
+        }
+    }
+    let mut not_at: Vec<Option<Ext>> = vec![None; at.len()];
+    for position in 0..at.len() {
+        if reads_a_zero[position] {
+            let _s = super::builder::census_hook::Scope::new("weight_not_at");
+            not_at[position] = Some(b.esub(one, at[position]));
+        }
+    }
+    let mut total: Option<Ext> = None;
+    for (_, members) in groups {
+        let _s = super::builder::census_hook::Scope::new("weight_group");
+        let leader = members[0];
+        let prefix = prefix_len(layout, leader);
+        assert_eq!(
+            claims[leader].point.len(),
+            placements[leader].num_vars,
+            "a column is claimed on its own cube"
+        );
+        let eq_low = emit_eq_eval(b, claims[leader].point, &at[prefix..]);
+        let mut inner: Option<Ext> = None;
+        for &column in members {
+            let _s = super::builder::census_hook::Scope::new("weight_column");
+            let mut indicator: Option<Ext> = None;
+            for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
+                let factor = if *bit {
+                    at[position]
+                } else {
+                    not_at[position].expect("a zero bit's complement is formed up front")
+                };
+                indicator = Some(match indicator {
+                    None => factor,
+                    Some(acc) => b.emul(acc, factor),
+                });
+            }
+            // A column filling the whole stack has an empty indicator: the interned `1`.
+            let indicator = indicator.unwrap_or(one);
+            let weight = claims[column].weight;
+            inner = Some(match inner {
+                None => b.emul(indicator, weight),
+                Some(acc) => b.emul_add(indicator, weight, acc),
+            });
+        }
+        let inner = inner.expect("a group holds at least one column");
+        total = Some(match total {
+            None => b.emul(eq_low, inner),
+            Some(acc) => b.emul_add(eq_low, inner, acc),
+        });
+    }
     total.expect("a non-empty polynomial has at least one group")
 }
 
