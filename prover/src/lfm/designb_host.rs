@@ -3613,14 +3613,19 @@ pub(crate) mod tests {
                 }
             }
         }
-        if !chosen.contains(&"CPU") {
-            chosen.push("CPU");
+        // The two tables every block states.
+        for k in ["CPU", "MEMW_R"] {
+            if !chosen.contains(&k) {
+                chosen.push(k);
+            }
         }
         let mut rows: Vec<(String, usize, usize)> = Vec::new();
         for &k in &chosen {
             let call = calls.iter().find(|c| c.name() == k).copied();
             let max_t = if k == "CPU" {
                 512
+            } else if k == "ECREC_W" {
+                8
             } else {
                 call.and_then(|c| c.caps())
                     .map_or(64, |c| c.max_tables)
@@ -3656,12 +3661,31 @@ pub(crate) mod tests {
                         1 => 27,
                         _ => r(28) as usize,
                     };
+                    // The word families are refused past 2^21 (a statement rule).
+                    let h = if crate::tables::word_cpu::WORD_TABLES.contains(&k) {
+                        h.min(crate::block_whir::BLOCK_WORD_MAX_VARS)
+                    } else {
+                        h
+                    };
                     rows.push((k.to_string(), kind_height(k, h), 1));
                 }
             }
         }
         let partner_h = r(22) as usize;
         add_partners(&mut rows, partner_h);
+        // JUMPDEST_STEP: one to as many tables as JUMPDEST holds.
+        let count = |rows: &Vec<(String, usize, usize)>, k: &str| -> usize {
+            rows.iter().filter(|x| x.0 == k).map(|x| x.2).sum()
+        };
+        let jd = count(&rows, "JUMPDEST");
+        while jd > 0 && count(&rows, "JUMPDEST_STEP") > jd {
+            let i = rows.iter().rposition(|x| x.0 == "JUMPDEST_STEP").expect("a step table");
+            if rows[i].2 > 1 {
+                rows[i].2 -= 1;
+            } else {
+                rows.remove(i);
+            }
+        }
         let mut runtime = Vec::new();
         if r(2) == 0 {
             let big = r(25) == 0;
@@ -3791,7 +3815,36 @@ pub(crate) mod tests {
         let (roots, consts) = match std::env::var("DBH_ROM_IN") {
             Ok(path) => {
                 *rom.lock().unwrap() = load_rom(&path);
-                (None, None)
+                // `<rom>.key`: the sweep's roots and constants, when written beside it.
+                match std::fs::read_to_string(format!("{path}.key")) {
+                    Ok(text) => {
+                        let mut roots = Vec::new();
+                        let mut consts = std::collections::BTreeMap::new();
+                        for line in text.lines() {
+                            let mut it = line.split(' ');
+                            match it.next() {
+                                Some("R") => roots.push(
+                                    it.next()
+                                        .unwrap_or("")
+                                        .as_bytes()
+                                        .chunks(2)
+                                        .map(|c| {
+                                            u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16)
+                                                .unwrap()
+                                        })
+                                        .collect::<Vec<u8>>(),
+                                ),
+                                Some("C") => {
+                                    let w: Vec<u64> = it.map(|x| x.parse().unwrap()).collect();
+                                    consts.insert([w[0], w[1], w[2], w[3]], String::new());
+                                }
+                                _ => {}
+                            }
+                        }
+                        (Some(roots), Some(consts))
+                    }
+                    Err(_) => (None, None),
+                }
             }
             Err(_) => {
                 let heights: Vec<usize> = (0..=21).collect();
@@ -3825,7 +3878,15 @@ pub(crate) mod tests {
         );
         if let Ok(path) = std::env::var("DBH_ROM_OUT") {
             save_rom(&path, &frozen, &order);
-            println!("DBF ROM written to {path}");
+            let mut key = String::new();
+            for r in roots.iter().flatten() {
+                key.push_str(&format!("R {}\n", hex(r)));
+            }
+            for w in enumerated.iter().flatten() {
+                key.push_str(&format!("C {} {} {} {}\n", w[0], w[1], w[2], w[3]));
+            }
+            std::fs::write(format!("{path}.key"), key).expect("the key file");
+            println!("DBF ROM written to {path} (+ .key)");
         }
         #[derive(Default)]
         struct Tally {
@@ -3842,6 +3903,8 @@ pub(crate) mod tests {
             roots_out: usize,
         }
         let next = std::sync::atomic::AtomicU64::new(start);
+        let heavy = Mutex::new(());
+        let heavy_at = env_n("DBF_HEAVY_TABLES", 100) as usize;
         let tally = Mutex::new(Tally::default());
         let miss_fam = Mutex::new(HashMap::<&'static str, (usize, u64)>::new());
         let refusals = Mutex::new(HashMap::<String, usize>::new());
@@ -3863,6 +3926,10 @@ pub(crate) mod tests {
                         let do_tiers = tiers && i % tier_every == 0;
                         KEEP_PLAN.with(|k| k.set(do_tiers));
                         super::super::whir_block::GOV_SEEN_FOR_TEST.with(|g| g.borrow_mut().take());
+                        // Statements of many tables emit tens of millions of instructions: one at a
+                        // time (RSS).
+                        let tables: usize = f.rows.iter().map(|x| x.2).sum();
+                        let _heavy = (tables > heavy_at).then(|| heavy.lock().unwrap());
                         let local: Rom = Mutex::new(frozen.clone());
                         let (r, misses) = with_const_log(|| {
                             synth_full(&elf, &f.rows, &f.alone, &f.runtime, f.private, f.gov)
