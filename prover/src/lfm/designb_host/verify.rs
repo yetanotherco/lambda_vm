@@ -54,7 +54,7 @@ fn release_macros() -> Result<Option<&'static LoadedMacros>, String> {
                 let m = super::sched2::parse_macros(&bytes)
                     .map_err(|e| format!("the design B release macros {path}: {e}"))?;
                 eprintln!(
-                    "DBV MACROS: {} K / C macros read in {:.0} ms from {path} (digest {})",
+                    "DBV MACROS: {} K / C / E macros read in {:.0} ms from {path} (digest {})",
                     m.recs.len(),
                     t.elapsed().as_secs_f64() * 1e3,
                     hex32(&m.digest)
@@ -777,7 +777,7 @@ fn walk_schedule(
     let t_state = std::time::Instant::now();
     let state = STATE
         .get_or_init(|| {
-            // The release macros: each K or C record confirmed in the memo, structure only (the
+            // The release macros: each K, C or E record confirmed in the memo, structure only (the
             // walk takes the group's literal lanes from its own stripped emission).
             let mut memo = std::collections::HashMap::new();
             let macros = release_macros()?;

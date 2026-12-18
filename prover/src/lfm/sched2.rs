@@ -1787,10 +1787,11 @@ fn walk_parts(
                         // structure only; the values come from a stripped run of its own emitter
                         // (literal rows captured in order, nothing stored). Any size or count
                         // mismatch records it again.
-                        // Stored macros (`ctx.capture`): a K or C group takes the same stripped
+                        // Stored macros (`ctx.capture`): a K, C or E group takes the same stripped
                         // run, its record giving the structure only.
                         let macro_class =
-                            ctx.capture && matches!(classes_of.get(i).copied(), Some('K' | 'C'));
+                            ctx.capture
+                                && matches!(classes_of.get(i).copied(), Some('K' | 'C' | 'E'));
                         let instance = macro_class
                             || key.split('|').next().unwrap_or("").split(';').any(|t| {
                                 matches!(
@@ -3081,7 +3082,8 @@ impl MemoIndex {
 }
 
 /// The class of a stored macro's key ([`WhirBlockPlan::s2_group_key`]) by its table families: `K`
-/// (KECCAK_RND and LOCAL_BYTES tables only) or `C` (CPU tables only); `None` otherwise.
+/// (KECCAK_RND and LOCAL_BYTES tables only), `C` (CPU tables only) or `E` (ECDAS tables only);
+/// `None` otherwise.
 fn macro_key_class(key: &str) -> Option<char> {
     let fams: Vec<&str> = key
         .split('|')
@@ -3100,6 +3102,8 @@ fn macro_key_class(key: &str) -> Option<char> {
         .all(|f| matches!(*f, "KECCAK_RND" | "LOCAL_BYTES"))
     {
         Some('K')
+    } else if fams.iter().all(|f| *f == "ECDAS") {
+        Some('E')
     } else {
         None
     }
@@ -3136,7 +3140,7 @@ pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
 /// bases and arguments, and its literal lanes come from the group's own stripped emission. So it
 /// refuses a record holding a fitted word (`Rc::Aff`, in a run or a front read) or stored literal
 /// lanes, a record without its structural stream digest (a block's stripped run takes a macro
-/// only when its own stream has that digest: [`capture_fits`]), a key that is not a K or C
+/// only when its own stream has that digest: [`capture_fits`]), a key that is not a K, C or E
 /// group's ([`macro_key_class`]), a key twice, a malformed or truncated record, bytes after the
 /// last record, and a digest that differs from its header.
 pub(crate) fn parse_macros(d: &[u8]) -> Result<Macros, String> {
@@ -3168,7 +3172,7 @@ pub(crate) fn parse_macros(d: &[u8]) -> Result<Macros, String> {
         let rl = u64_(take(8)?) as usize;
         let rec = record_of(take(rl)?).map_err(|e| format!("macro {i}: {e}"))?;
         if macro_key_class(&key).is_none() {
-            return Err(format!("macro {i}: not a K or C group's key"));
+            return Err(format!("macro {i}: not a K, C or E group's key"));
         }
         let fitted = |r: &Rc| matches!(r, Rc::Aff(..));
         if rec.runs.iter().any(|r| r.base.iter().any(fitted)) || rec.front_reads.iter().any(fitted)
@@ -3465,17 +3469,23 @@ mod tests {
 
     const C_KEY: &str = "CPU/(42, 21)/None;CPU/(42, 21)/None;|Lx|T1|A4";
     const K_KEY: &str = "KECCAK_RND/(1480, 16)/None;LOCAL_BYTES/(7, 16)/None;|Ly|T1";
+    const E_KEY: &str = "ECDAS/(611, 18)/None;ECDAS/(611, 18)/None;|Lz|T1";
 
     /// The macro file reads back what it holds, and refuses each malformed or non-derived form
     /// (change L: every word of a macro is derived per block, nothing fitted or stored).
     #[test]
     fn macro_file_round_trip_and_refusals() {
         let rec = macro_rec();
-        let good = macros_bytes(&[(C_KEY.into(), rec.clone()), (K_KEY.into(), rec.clone())]);
+        let good = macros_bytes(&[
+            (C_KEY.into(), rec.clone()),
+            (K_KEY.into(), rec.clone()),
+            (E_KEY.into(), rec.clone()),
+        ]);
         let m = parse_macros(&good).expect("a good file");
-        assert_eq!(m.recs.len(), 2);
+        assert_eq!(m.recs.len(), 3);
         assert_eq!(*m.recs[C_KEY], rec);
         assert_eq!(*m.recs[K_KEY], rec);
+        assert_eq!(*m.recs[E_KEY], rec);
         let refused = |d: &[u8]| parse_macros(d).err().expect("refused");
         // A fitted word in a run, then in a front read.
         let mut aff = rec.clone();
@@ -3498,7 +3508,7 @@ mod tests {
             "CPU/(42, 21)/None;KECCAK_RND/(1480, 16)/None;|L",
             "|L",
         ] {
-            assert!(refused(&macros_bytes(&[(k.into(), rec.clone())])).contains("K or C"));
+            assert!(refused(&macros_bytes(&[(k.into(), rec.clone())])).contains("K, C or E"));
         }
         // A key twice.
         let twice = macros_bytes(&[(C_KEY.into(), rec.clone()), (C_KEY.into(), rec.clone())]);
@@ -4366,7 +4376,7 @@ mod tests {
         let macros = std::env::var("S2_MACROS").ok().map(|path| {
             let m = parse_macros(&std::fs::read(&path).expect("the macro file"))
                 .expect("the release macros");
-            println!("S2C MACROS {} K / C macros from {path}", m.recs.len());
+            println!("S2C MACROS {} K / C / E macros from {path}", m.recs.len());
             m
         });
         let mut held = HashMap::new();
