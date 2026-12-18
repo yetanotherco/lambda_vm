@@ -554,7 +554,9 @@ fn emit_counted_steps(
     let m = schedule.len();
     let cap = m + dead;
     let bits = usize::BITS as usize - cap.leading_zeros() as usize;
-    let count = b.felt_const(crate::tables::types::FE::from(m as u64));
+    // The live count is per block: a literal, never an interned value (a count that is a release
+    // constant would be read at its absolute address, so the body would depend on the count).
+    let count = b.felt_lit(crate::tables::types::FE::from(m as u64));
     let active = emit_active_bits(b, count, cap, bits);
     let zero = b.ext_const(&FEE::zero());
     let mut state = transcript
@@ -1046,6 +1048,20 @@ pub(crate) fn emit_table_term_at_with(
     extras: [Option<&[Ext]>; 2],
 ) -> Ext {
     let _cs = super::builder::census_hook::Scope::new("emit_table_term_at_with");
+    super::builder::census_hook::note(|| {
+        format!(
+            "term roots{} bus{} cols{} vars{} row_vars{} pad{} g{} l{} x{}",
+            shape.ir.num_roots(),
+            shape.bus.len(),
+            shape.num_columns,
+            shape.num_vars,
+            row_vars,
+            u8::from(padding.is_some()),
+            u8::from(pair.global.is_some()),
+            u8::from(pair.local.is_some()),
+            u8::from(extras.iter().any(Option::is_some))
+        )
+    });
     let [lambda, lambda2, lambda3] = ctx.lambdas;
     let pair_powers = |first: usize| -> (Ext, Ext) {
         match first {

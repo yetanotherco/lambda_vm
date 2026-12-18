@@ -1419,6 +1419,16 @@ pub(crate) mod census_hook {
         /// Rule-2 census: per caller, the constants the closed pool lacked (fresh rows).
         pub(crate) static POOL_MISSES: RefCell<std::collections::HashMap<String, u64>> =
             RefCell::new(std::collections::HashMap::new());
+        /// Census notes: (instruction position, text), e.g. a table term's shape.
+        pub(crate) static NOTES: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+    }
+    #[inline(always)]
+    pub(crate) fn note(_f: impl FnOnce() -> String) {
+        #[cfg(test)]
+        if ON.with(|o| o.get()) {
+            let at = N.with(|n| n.get());
+            NOTES.with(|m| m.borrow_mut().push((at, _f())));
+        }
     }
     #[cfg(test)]
     pub(crate) fn affine_zero(zero: bool) {

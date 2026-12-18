@@ -240,6 +240,24 @@ fn release_air(
 }
 
 impl ShapeTable {
+    /// One digest over the release table (a verifier key's shape-table field): every entry in
+    /// (kind, width, height) order, its table digest, preprocessed count and family, then every
+    /// kind record. Host data only.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"lean-plan shape table v1");
+        let mut keys: Vec<&ShapeKey> = self.shapes.keys().collect();
+        keys.sort();
+        for k in keys {
+            let e = &self.shapes[k];
+            h.update(format!("{k:?}|{:?}|{}|{}\n", e.digest, e.preprocessed, e.family).as_bytes());
+        }
+        for (k, r) in &self.kinds {
+            h.update(format!("{k}|{r:?}\n").as_bytes());
+        }
+        *h.finalize().as_bytes()
+    }
+
     /// The release table of `elf` under the default format.
     pub fn from_release(elf: &[u8]) -> Result<Self, String> {
         let t = Instant::now();
