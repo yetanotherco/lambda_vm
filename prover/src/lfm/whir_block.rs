@@ -2177,9 +2177,12 @@ impl WhirBlockPlan {
     /// A leaf's builder: the tree's wrap hash (and under BLAKE3 the plan's
     /// compression rows).
     fn leaf_builder(&self) -> LfmBuilder {
+        // Today's leaf (no route-2 leaf) emits per-instance values as fresh rows and interns the
+        // release constants first, so its group bodies lay out the same on every block.
         let b = LfmBuilder::new()
             .with_wrap_hash(self.wrap_hash())
-            .with_b3_lean(true);
+            .with_b3_lean(true)
+            .with_uniform_literals(self.route2_leaf.is_none());
         match self.cap_mux {
             Some(mode) => b.with_cap_mux(mode),
             None => b,
@@ -5884,6 +5887,9 @@ fn emit_leaf_front(
     plan: &WhirBlockPlan,
     at: &mut u32,
 ) -> Result<LeafFront, String> {
+    if b.uniform_literals() {
+        b.intern_release(&super::l1_release::release_words());
+    }
     let first_page = first_page_index(&plan.frame.airs).map_err(|e| format!("{e:?}"))?;
     let arena = b.declare_arena(0);
     // Route 2, the front at data shape (`-chain` leaves): the descriptor's cells right after the

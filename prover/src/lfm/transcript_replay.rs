@@ -1035,7 +1035,9 @@ impl Packer {
                 Partial::Const(mut v) => {
                     v.push(byte);
                     if v.len() == BYTES_PER_HALF {
-                        let c = b.felt_const(FE::from(le_value(&v)));
+                        // A label's bytes differ per instance (a group's index): a fresh row
+                        // under the uniform literal form, so the count does not hang on the pool.
+                        let c = b.felt_lit(FE::from(le_value(&v)));
                         self.out.push(c);
                         v.clear();
                     }

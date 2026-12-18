@@ -38,6 +38,10 @@ pub(crate) struct SealedPiece {
     pub(crate) instrs: Vec<Instr>,
     pub(crate) reads: Vec<u64>,
     pub(crate) outside: Vec<(u64, u64)>,
+    /// The piece's fresh constants' addresses, ascending: rows the builder
+    /// made outside its pool ([`super::builder::LfmBuilder::felt_lit`]), so
+    /// no other part interns or reuses them.
+    pub(crate) fresh: Vec<u64>,
 }
 
 /// Where a piece's rows start in the whole program: its first row in each
@@ -1021,6 +1025,7 @@ impl ChunkCounter {
             let (c, n) = chip_rows_of(instr);
             self.count.rows[c] += n;
             match instr {
+                Instr::Const { out, .. } if piece.fresh.binary_search(&out.0).is_ok() => {}
                 Instr::Const { out, value, .. } => {
                     self.count.consts.push(core::array::from_fn(|i| {
                         GoldilocksField::canonical(value[i].value())
@@ -1344,6 +1349,8 @@ pub(crate) struct PartFolder<Fr: std::ops::Deref<Target = LevelFrame>> {
     consts: Vec<(u64, usize)>,
     /// The constants the part makes, in order: `(value, address)`.
     made: Vec<([u64; 4], u64)>,
+    /// The fresh constants' addresses the builder noted ([`Self::note_fresh`]).
+    fresh: std::collections::HashSet<u64>,
     sums: HashMap<usize, Vec<FEE>>,
     max_hint: HashMap<u32, u32>,
     reads_total: u64,
@@ -1381,6 +1388,7 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
             cap_tables: 0,
             consts: Vec::new(),
             made: Vec::new(),
+            fresh: std::collections::HashSet::new(),
             sums: HashMap::new(),
             max_hint: HashMap::new(),
             reads_total: 0,
@@ -1414,6 +1422,12 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
     /// The next chunk of the part's instructions, in program order. A
     /// refusal is kept and returned by [`Self::finish`]; nothing after it is
     /// read.
+    /// The fresh constants among the next chunk's instructions: made outside
+    /// the pool, so not the part's own interned constants ([`check_made`]).
+    pub(crate) fn note_fresh(&mut self, fresh: &[u64]) {
+        self.fresh.extend(fresh.iter().copied());
+    }
+
     pub(crate) fn absorb(&mut self, instrs: &[Instr]) {
         if self.error.is_some() {
             return;
@@ -1499,10 +1513,12 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                 }
                 Instr::Const { out, value, .. } => {
                     self.consts.push((out.0, self.start.rows[c] + self.rank[c]));
-                    self.made.push((
-                        core::array::from_fn(|i| GoldilocksField::canonical(value[i].value())),
-                        out.0,
-                    ));
+                    if !self.fresh.contains(&out.0) {
+                        self.made.push((
+                            core::array::from_fn(|i| GoldilocksField::canonical(value[i].value())),
+                            out.0,
+                        ));
+                    }
                 }
                 Instr::Hint { arena, index, .. } => {
                     let m = self.max_hint.entry(*arena).or_insert(*index);
@@ -1939,6 +1955,7 @@ pub(crate) fn consume_streamed(
     later: &[(u64, u64)],
 ) -> Result<PieceOut, Refusal> {
     let mut folder = PartFolder::new(frame, *start, piece.first_addr, piece.end_addr, FOLD_CHUNK);
+    folder.note_fresh(&piece.fresh);
     for chunk in piece.instrs.chunks(folder.every()) {
         folder.absorb(chunk);
     }
@@ -2037,6 +2054,7 @@ pub(crate) fn const_seats(
 /// builder makes itself), so each part's emission is the whole program's.
 pub(crate) fn check_seats(piece: &SealedPiece, seats: &[([u64; 4], u64)]) -> Result<(), Refusal> {
     let made = piece.instrs.iter().filter_map(|instr| match instr {
+        Instr::Const { out, .. } if piece.fresh.binary_search(&out.0).is_ok() => None,
         Instr::Const { out, value, .. } => Some((
             core::array::from_fn::<u64, 4, _>(|i| GoldilocksField::canonical(value[i].value())),
             out.0,
@@ -2197,6 +2215,7 @@ pub(crate) fn made_of(piece: &SealedPiece) -> Vec<([u64; 4], u64)> {
         .instrs
         .iter()
         .filter_map(|instr| match instr {
+            Instr::Const { out, .. } if piece.fresh.binary_search(&out.0).is_ok() => None,
             Instr::Const { out, value, .. } => Some((
                 core::array::from_fn(|i| GoldilocksField::canonical(value[i].value())),
                 out.0,

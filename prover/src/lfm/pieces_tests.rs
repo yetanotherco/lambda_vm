@@ -98,6 +98,7 @@ fn split(raw: &[Vec<Instr>]) -> Vec<SealedPiece> {
             instrs: instrs.clone(),
             reads,
             outside: outside.into_iter().collect(),
+            fresh: Vec::new(),
         });
         first = end;
     }

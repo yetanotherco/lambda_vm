@@ -40,6 +40,8 @@ pub mod executor;
 pub mod hash;
 pub mod instr;
 pub mod keccak_host;
+/// The release constants today's level-1 leaf interns first.
+pub(crate) mod l1_release;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
 pub mod last_level;

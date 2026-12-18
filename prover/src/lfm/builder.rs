@@ -226,6 +226,28 @@ pub struct LfmBuilder {
     gate_bits: std::collections::HashSet<u64>,
     /// Lane 134: every interned constant's address.
     const_addrs: std::collections::HashSet<u64>,
+    /// Per-instance values are fresh rows ([`Self::with_uniform_literals`]).
+    uniform: bool,
+    /// The fresh constants' addresses since the last seal, ascending.
+    fresh: Vec<u64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Census: every constant asked for, with its caller and whether it made a row.
+    pub(crate) static CONST_LOG: std::cell::RefCell<Option<Vec<(&'static std::panic::Location<'static>, [u64; 4], bool)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[track_caller]
+fn const_log(key: [u64; 4], miss: bool) {
+    let at = std::panic::Location::caller();
+    CONST_LOG.with(|log| {
+        if let Some(log) = log.borrow_mut().as_mut() {
+            log.push((at, key, miss));
+        }
+    });
 }
 
 /// A builder's part folder ([`LfmBuilder::fold_from_here`]).
@@ -351,6 +373,8 @@ impl LfmBuilder {
         if let Some(folder) = self.folding.as_mut()
             && self.instrs.len() >= folder.every()
         {
+            folder.note_fresh(&self.fresh);
+            self.fresh.clear();
             folder.absorb(&self.instrs);
             self.sealed += self.instrs.len();
             self.instrs.clear();
@@ -378,6 +402,8 @@ impl LfmBuilder {
     #[cfg(feature = "parallel")]
     pub(crate) fn finish_folding(&mut self) -> Option<(BuilderFolder, super::pieces::SealedPiece)> {
         let mut folder = self.folding.take()?;
+        folder.note_fresh(&self.fresh);
+        self.fresh.clear();
         folder.absorb(&self.instrs);
         self.sealed += self.instrs.len();
         self.instrs.clear();
@@ -470,6 +496,7 @@ impl LfmBuilder {
             instrs,
             reads,
             outside,
+            fresh: std::mem::take(&mut self.fresh),
         }
     }
 
@@ -489,7 +516,11 @@ impl LfmBuilder {
         cap_tables: u64,
         consts: &[([u64; 4], u64)],
     ) -> Result<(), String> {
-        if !self.instrs.is_empty() || !self.read_counts.is_empty() || !self.outside.is_empty() {
+        if !self.instrs.is_empty()
+            || !self.read_counts.is_empty()
+            || !self.outside.is_empty()
+            || !self.fresh.is_empty()
+        {
             return Err("a builder resumes only right after a seal".into());
         }
         if first < self.next_addr {
@@ -538,11 +569,16 @@ impl LfmBuilder {
 
     // ---- constants (interned; one LFM_CONST row per distinct word) ----
 
+    #[track_caller]
     fn word_const(&mut self, value: LfmWord) -> Addr {
         let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
         if let Some(&addr) = self.const_pool.get(&key) {
+            #[cfg(test)]
+            const_log(key, false);
             return addr;
         }
+        #[cfg(test)]
+        const_log(key, true);
         let out = self.alloc();
         self.push_instr(Instr::Const {
             out,
@@ -554,20 +590,90 @@ impl LfmBuilder {
         out
     }
 
+    #[track_caller]
     pub fn felt_const(&mut self, v: FE) -> Felt {
         Felt(self.word_const(base_word(v)))
     }
 
+    #[track_caller]
     pub fn ext_const(&mut self, v: &FEE) -> Ext {
         Ext(self.word_const(ext_word(v)))
     }
 
+    #[track_caller]
     pub fn digest_const(&mut self, v: LfmWord) -> DigestVal {
         DigestVal(self.word_const(v))
     }
 
+    #[track_caller]
     pub fn bit_const(&mut self, b: bool) -> Bit {
         Bit(self.word_const(base_word(if b { FE::one() } else { FE::zero() })))
+    }
+
+    /// Whether this program emits its per-instance values as fresh constants
+    /// ([`Self::with_uniform_literals`]).
+    pub fn uniform_literals(&self) -> bool {
+        self.uniform
+    }
+
+    /// Emit per-instance values ([`Self::felt_lit`], [`Self::ext_lit`]) as
+    /// fresh constant rows, never interned, and nothing else: the program's
+    /// own-cell layout then follows its code, not which values collide in the
+    /// constant pool. Program shape, chosen before emission.
+    pub fn with_uniform_literals(mut self, uniform: bool) -> Self {
+        assert!(
+            self.instrs.is_empty() && self.sealed == 0 && self.next_addr == 0,
+            "the literal form is program shape and must be chosen before emission"
+        );
+        self.uniform = uniform;
+        self
+    }
+
+    /// One fresh constant row of `value`, outside the pool (two rows may hold
+    /// one value; addresses are what is unique).
+    fn word_fresh(&mut self, value: LfmWord) -> Addr {
+        let out = self.alloc();
+        // Noted before the push: a counting or folding builder may hand the
+        // chunk this row closes over at once.
+        self.fresh.push(out.0);
+        self.const_addrs.insert(out.0);
+        self.push_instr(Instr::Const {
+            out,
+            value,
+            mult: 0,
+        });
+        out
+    }
+
+    /// A per-instance base value (a height, a count, an offset): a fresh row
+    /// under [`Self::with_uniform_literals`], else interned as
+    /// [`Self::felt_const`].
+    #[track_caller]
+    pub fn felt_lit(&mut self, v: FE) -> Felt {
+        if self.uniform {
+            Felt(self.word_fresh(base_word(v)))
+        } else {
+            self.felt_const(v)
+        }
+    }
+
+    /// [`Self::felt_lit`] for an extension value.
+    #[track_caller]
+    pub fn ext_lit(&mut self, v: &FEE) -> Ext {
+        if self.uniform {
+            Ext(self.word_fresh(ext_word(v)))
+        } else {
+            self.ext_const(v)
+        }
+    }
+
+    /// Intern `values` in order, before anything else of the program: release
+    /// constants at fixed addresses, so a body reads them at the same address
+    /// on every block.
+    pub(crate) fn intern_release(&mut self, values: &[LfmWord]) {
+        for v in values {
+            self.word_const(*v);
+        }
     }
 
     // ---- base ALU ----
