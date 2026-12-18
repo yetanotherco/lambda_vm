@@ -55,10 +55,10 @@ What is assumed: the claim on the leaves is checked (`Argue.lean`: the group's c
 sumcheck reduces it to the columns' values; WHIR, assumed, to the commitment), and the
 challenges are drawn after the prover's messages (Fiat-Shamir).
 
-What is left for the end-to-end theorem: `sound` is about the roots the prover sends and
-`RootsCheck` about the true ones, and no theorem here joins them. The step is short (outside
-the bad challenges of `sound` the roots sent are the true ones, so the verifier's check on them
-is `RootsCheck`), but it needs the leaf claims of all the trees closed together.
+`sound` is about the roots the prover sends and `RootsCheck` about the true ones. `Block.lean`
+joins them: outside the bad challenges of the ladder, the chunks and the group's sumcheck, the
+roots sent are the true ones, so the verifier's check on them is `RootsCheck`
+(`Block.class_sound`, `BlockWitness.hglobal_of_placed`).
 -/
 
 namespace LambdaVM.Verifier.Gkr
@@ -151,7 +151,7 @@ lemma mle_add_const_mul : ∀ (n : ℕ) (c c' : (Fin n → Bool) → K) (a : K) 
 
 open scoped Classical in
 /-- Two different lines agree at one point at most. -/
-lemma card_line_le [Fintype K] [DecidableEq K] {a b a' b' : K} (h : ¬ (a = a' ∧ b = b')) :
+lemma card_line_le [Fintype K] {a b a' b' : K} (h : ¬ (a = a' ∧ b = b')) :
     (univ.filter fun t : K => (1 - t) * a + t * b = (1 - t) * a' + t * b').card ≤ 1 := by
   refine le_trans (card_le_card fun t ht => ?_)
     (card_affine_roots_le (a := a - a') (b := (b - b') - (a - a')) fun h0 =>
@@ -227,7 +227,7 @@ open scoped Classical in
 /-- **Soundness of one layer.** If the claim `cl` is false of the layer above (`foldP`, `foldQ`),
 the verifier accepts the layer and is left with a true claim on the layer below for at most a
 fraction `(1 + 3k + 1) / |K|` of the challenges: one `λ`, the sumcheck, one `c`. -/
-theorem layer_sound [Fintype K] [DecidableEq K] {k : ℕ} (s : LayerStrategy K k) (cl : Claim K k)
+theorem layer_sound [Fintype K] {k : ℕ} (s : LayerStrategy K k) (cl : Claim K k)
     (p q : (Fin (k + 1) → Bool) → K) (hfalse : ¬ cl.Holds (foldP p q) (foldQ q)) :
     (univ.filter fun c : LayerChal K k => LayerAcceptsTrue s cl p q c).card * Fintype.card K ≤
       (1 + (k * 3 + 1)) * Fintype.card (LayerChal K k) := by
@@ -287,14 +287,22 @@ theorem layer_complete {k : ℕ} (cl : Claim K k) (p q : (Fin (k + 1) → Bool) 
 
 /-! ## The whole tree -/
 
-/-- The challenges of the first `n` layers, from the root down. -/
-def Chal (K : Type) : ℕ → Type
+/-- The challenges of the first `i` steps of a protocol, step `j` drawing `X j` after the steps
+before. Shared with the ladder of `GkrLockstep.lean`. -/
+def Chals (X : ℕ → Type) : ℕ → Type
   | 0 => Unit
-  | n + 1 => Chal K n × LayerChal K n
+  | i + 1 => Chals X i × X i
 
-instance instFintypeChal [Fintype K] : (n : ℕ) → Fintype (Chal K n)
+instance instFintypeChals (X : ℕ → Type) [∀ i, Fintype (X i)] : (i : ℕ) → Fintype (Chals X i)
   | 0 => inferInstanceAs (Fintype Unit)
-  | n + 1 => letI := instFintypeChal n; inferInstanceAs (Fintype (Chal K n × LayerChal K n))
+  | i + 1 => letI := instFintypeChals X i; inferInstanceAs (Fintype (Chals X i × X i))
+
+lemma card_chals_succ (X : ℕ → Type) [∀ i, Fintype (X i)] (i : ℕ) :
+    Fintype.card (Chals X (i + 1)) = Fintype.card (Chals X i) * Fintype.card (X i) :=
+  Fintype.card_prod (Chals X i) (X i)
+
+/-- The challenges of the first `n` layers, from the root down. -/
+abbrev Chal (K : Type) (n : ℕ) : Type := Chals (LayerChal K) n
 
 /-- What the prover does in the first `n` layers: in each, a layer strategy that may depend on
 the challenges of the layers before. -/
@@ -321,13 +329,13 @@ def AcceptsTrue (n : ℕ) (s : TreeStrategy K n) (P Q : K) (p q : (Fin n → Boo
 omit [Field K] in
 lemma card_chal_succ [Fintype K] (n : ℕ) :
     Fintype.card (Chal K (n + 1)) = Fintype.card (Chal K n) * Fintype.card (LayerChal K n) :=
-  Fintype.card_prod (Chal K n) (LayerChal K n)
+  card_chals_succ _ n
 
 open scoped Classical in
 /-- **Soundness of GKR.** If `(P, Q)` is not the root of the tree with leaves `p, q`, the
 verifier accepts the `n` layers and is left with a true claim on the leaves for at most a
 fraction `Σ_{k<n} (3k + 2) / |K|` of the challenges, whatever the prover does. -/
-theorem sound [Fintype K] [DecidableEq K] : ∀ (n : ℕ) (s : TreeStrategy K n)
+theorem sound [Fintype K] : ∀ (n : ℕ) (s : TreeStrategy K n)
     (p q : (Fin n → Bool) → K) (P Q : K), (P, Q) ≠ root n p q →
     (univ.filter fun c : Chal K n => AcceptsTrue n s P Q p q c).card * Fintype.card K ≤
       (∑ k ∈ range n, (1 + (k * 3 + 1))) * Fintype.card (Chal K n)

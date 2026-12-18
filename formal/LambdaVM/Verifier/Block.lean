@@ -38,24 +38,25 @@ This file joins the theorems of the steps into one bound.
   (`Argue.leaves`, `(ℓ + b') + n` variables).
 * `chunks_stage`: the `s'` of all the cut tables, drawn together: if one chunk claim is false,
   every combined claim is true for at most a fraction `L / |K|`, `L` the most chunk bits.
-* `pipeline_sound`: a group is a sequence of stages (the ladders' steps, the `s'`, the argue),
-  each drawn after the ones before and with a prover that sees them; if the claims the verifier
-  starts from are false, the group accepts for at most the sum of the stages' fractions. It is
-  `GkrLockstep.chain_sound` with nothing asked after the last stage.
+* `pipeline_sound`: a group is a sequence of stages (its bins, then the sumcheck), each drawn
+  after the ones before, with a prover that sees them and sends each stage's roots after them
+  (`verify_ladders`); if a stage that starts from a false claim or from false roots accepts and
+  leaves true claims for few of its challenges, the group accepts with a wrong row or false
+  roots for at most the sum of the stages' fractions.
 * `class_sound`: one class of buses. If its leaves do not balance and the verifier's check on
   the claimed roots, once they are the true roots, is the LogUp check (`Gkr.passes_iff_rootsCheck`),
-  the verifier accepts for at most `(n · L + n) / |K| + ε / |K|`, `ε / |K|` the bound of what
-  follows the draw of `(α, z)` when a root claim is false.
-* `block_sound`: **the block.** If the global leaves do not balance, or some table's constraints
-  fail on a row, the block is accepted for at most a fraction
-  `((n · L + n) + m + Σ_g ε_g) / |K|` of the challenges `(α, z, β)` and the groups' own.
+  the verifier accepts with unbalanced leaves (or whatever else the rest must catch) for at most
+  `(n · L + n) / |K| + ε / |K|`, `ε / |K|` the bound of what follows the draw of `(α, z)`. With
+  the group's `(α_g, z_g)` it is the local class.
+* `block_sound`: **the block.** If the global leaves do not balance, some table's constraints
+  fail on a row, or some group's local leaves do not balance, the block is accepted for at most
+  a fraction `((n · L + n) + m + Σ_g ε_g) / |K|` of the challenges `(α, z, β)` and the groups'
+  own. The groups' global outputs are sent on their forks, after the group's own challenges, and
+  the global check is on all of them (`card_exists_le`: some group's claims are false).
 
-What is a parameter: the partition of the tables into groups and the trees into bins (they come
-from the statement and the packing, and #1096 changes the packing); the ladder's schedule; and
-how each group's claims and acceptance are those of `Argue`, `Chunks` and `GkrLockstep` on the
-group's trees (`hgroup`). What is a hypothesis: WHIR and Fiat-Shamir. That the leaves are the
-interactions of a Clean witness (`Witness.lean`, split into the global and local classes) and
-that `Rows` is `witness.Constraints` are the next step (see the README).
+What is a parameter: the partition of the tables into groups (from the statement). Each group's
+bound (`hgroup`) is `Group.group_sound`, and `EndToEnd.block_e2e` puts it all together for a
+Clean witness. What is a hypothesis: WHIR and Fiat-Shamir.
 -/
 
 namespace LambdaVM.Verifier.Block
@@ -171,23 +172,58 @@ end Chunks
 
 /-! ## A group's stages -/
 
-open GkrLockstep in
+/-- Some stage before the `i`-th brought a false claim of its own (`Bad j c`: the roots stage `j`
+receives, sent after the challenges `c` before it). -/
+def AnyBad {X : ℕ → Type} (Bad : (i : ℕ) → Gkr.Chals X i → Prop) :
+    (i : ℕ) → Gkr.Chals X i → Prop
+  | 0, _ => False
+  | i + 1, (c, _) => AnyBad Bad i c ∨ Bad i c
+
+open Gkr GkrLockstep in
 open scoped Classical in
 /-- **A group's stages in sequence.** Stage `i` draws `X i` after the stages before, and the
-prover's moves may depend on them (`Step i c x`). `Good i c` says the claims the verifier holds
-after `i` stages are true: on the roots before the first, the leaves after the ladders, the
-leaf claims after the `s'`; nothing is asked after the last, the argue (`hlast`). If a stage that
-starts from a false claim accepts and leaves true claims for at most a fraction `ε i / q` of its
-challenges, a group whose root claims are false is accepted for at most `Σ_{i<L} ε i / q`. -/
+prover's moves, its claimed roots included, may depend on them (`Step i c x`, `Bad i c`).
+`Good i c` says the claims the verifier holds after `i` stages are true: the rows before the
+first, then the leaf claims each bin leaves. `Bad i c` says the roots stage `i` starts from are
+false. If a stage that starts from a false claim, or from false roots, accepts and leaves true
+claims for at most a fraction `ε i / q` of its challenges, the verifier accepts `L` stages,
+holds true claims after them, and the rows were wrong or some stage's roots false, for at most
+a fraction `Σ_{i<L} ε i / q`. -/
 theorem pipeline_sound (X : ℕ → Type) [∀ i, Fintype (X i)] (q : ℕ)
-    (Step : (i : ℕ) → Chals X i → X i → Prop) (Good : (i : ℕ) → Chals X i → Prop) (ε : ℕ → ℕ)
-    (hstep : ∀ i c, AccAll Step i c → ¬ Good i c →
-      (univ.filter (StepGood Step Good i c)).card * q ≤ ε i * Fintype.card (X i))
-    (h0 : ¬ Good 0 ()) (L : ℕ) (hlast : ∀ c, Good L c) :
-    (univ.filter (AccAll Step L)).card * q ≤ (∑ i ∈ range L, ε i) * Fintype.card (Chals X L) := by
-  refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun c hc => ?_))
-    (chain_sound X q Step Good ε hstep h0 L)
-  exact ⟨hc, hlast c⟩
+    (Step : (i : ℕ) → Chals X i → X i → Prop) (Good Bad : (i : ℕ) → Chals X i → Prop)
+    (ε : ℕ → ℕ)
+    (hstep : ∀ i c, AccAll Step i c → ¬ Good i c ∨ Bad i c →
+      (univ.filter (StepGood Step Good i c)).card * q ≤ ε i * Fintype.card (X i)) :
+    ∀ L, (univ.filter fun c => AccGood Step Good L c ∧ (¬ Good 0 () ∨ AnyBad Bad L c)).card *
+        q ≤ (∑ i ∈ range L, ε i) * Fintype.card (Chals X L)
+  | 0 => by
+    rw [card_filter_none' fun c hc => ?_]
+    · simp
+    · obtain ⟨⟨_, hg⟩, h⟩ := hc
+      rcases h with h | h
+      · exact h hg
+      · exact h
+  | L + 1 => by
+    have h := card_prod_mul_le q (∑ i ∈ range L, ε i) (ε L)
+      (fun c => AccGood Step Good (L + 1) c ∧ (¬ Good 0 () ∨ AnyBad Bad (L + 1) c))
+      (fun c => AccGood Step Good L c ∧ (¬ Good 0 () ∨ AnyBad Bad L c))
+      (le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun c hc => hc))
+        (pipeline_sound X q Step Good Bad ε hstep L)) fun c hc => ?_
+    · rw [sum_range_succ, card_chals_succ]
+      exact le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun c hc => hc)) h
+    · by_cases hb : AccAll Step L c ∧ (¬ Good L c ∨ Bad L c)
+      · refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun x hx => ?_))
+          (hstep L c hb.1 hb.2)
+        exact ⟨hx.1.1.2, hx.1.2⟩
+      · rw [card_filter_none' fun x hx => ?_]
+        · simp
+        · obtain ⟨⟨⟨hacc, _⟩, _⟩, h⟩ := hx
+          have hg : Good L c ∧ ¬ Bad L c := by
+            by_contra hn
+            exact hb ⟨hacc, by tauto⟩
+          have h0 : ¬ (¬ Good 0 () ∨ AnyBad Bad L c) := fun h' => hc ⟨⟨hacc, hg.1⟩, h'⟩
+          simp only [AnyBad] at h
+          tauto
 
 /-! ## A class of buses -/
 
@@ -196,33 +232,39 @@ open LogUp
 open scoped Classical in
 /-- **One class of buses.** The class' leaves are the fractions `num i / (z − compress α (msg
 i))` (`L` bounds the messages' length, distinct messages have distinct polynomials). The
-verifier draws `(α, z)`, then the rest `y`. `Check` is its check on the claimed roots; once they
-are the trees' true roots (`RootsTrue`) it is the LogUp check (`hcheck`, from
-`Gkr.passes_iff_rootsCheck`). If a root claim is false, what follows accepts for at most a
-fraction `ε / |K|` of the `y` (`hacc`: the ladders, the chunks and the argue). Then, if the
-leaves do not balance, the verifier accepts for at most a fraction `((n · L + n) + ε) / |K|`. -/
+verifier draws `(α, z)`, then the rest `y`, and the prover's claimed roots may depend on both.
+`Check αz y` is its check on the claimed roots; once they are the trees' true roots
+(`RootsTrue`) it is the LogUp check (`hcheck`, from `Gkr.passes_iff_rootsCheck`). `Ok` is
+whatever else the rest must catch. If the rest accepts with false roots or `¬ Ok` for at most a
+fraction `ε / |K|` of the `y` (`hrest`: the ladders, the chunks and the argue), the verifier
+accepts with `¬ Ok` or unbalanced leaves for at most a fraction `((n · L + n) + ε) / |K|`. -/
 theorem class_sound [Fintype K] [DecidableEq K] {ι : Type} [Fintype ι] (num : ι → K)
     (msg : ι → List K) (L : ℕ) (hlen : ∀ i, (msg i).length ≤ L)
-    (hpoly : ∀ i j, msg i ≠ msg j → msgPoly (msg i) ≠ msgPoly (msg j))
-    (hbal : ¬ Balanced num msg) {Y : Type} [Fintype Y] (Check RootsTrue : K × K → Prop)
-    (Acc : K × K → Y → Prop) (ε : ℕ)
-    (hcheck : ∀ αz, Check αz → RootsTrue αz → Passes num msg αz.1 αz.2)
-    (hacc : ∀ αz, ¬ RootsTrue αz →
-      (univ.filter (Acc αz)).card * Fintype.card K ≤ ε * Fintype.card Y) :
-    (univ.filter fun c : (K × K) × Y => Check c.1 ∧ Acc c.1 c.2).card * Fintype.card K ≤
+    (hpoly : ∀ i j, msg i ≠ msg j → msgPoly (msg i) ≠ msgPoly (msg j)) {Y : Type} [Fintype Y]
+    (Check RootsTrue Ok Acc : K × K → Y → Prop) (ε : ℕ)
+    (hcheck : ∀ αz y, Check αz y → RootsTrue αz y → Passes num msg αz.1 αz.2)
+    (hrest : ∀ αz, (univ.filter fun y => Acc αz y ∧ ¬ (RootsTrue αz y ∧ Ok αz y)).card *
+      Fintype.card K ≤ ε * Fintype.card Y) :
+    (univ.filter fun c : (K × K) × Y =>
+        Check c.1 c.2 ∧ Acc c.1 c.2 ∧ ¬ (Ok c.1 c.2 ∧ Balanced num msg)).card *
+        Fintype.card K ≤
       ((Fintype.card ι * L + Fintype.card ι) + ε) *
         (Fintype.card (K × K) * Fintype.card Y) := by
   refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun c hc => hc))
-    (card_prod_mul_le (Fintype.card K) _ ε (fun c : (K × K) × Y => Check c.1 ∧ Acc c.1 c.2)
-      (fun αz : K × K => Passes num msg αz.1 αz.2) ?_ fun αz hαz => ?_)
+    (card_prod_mul_le (Fintype.card K) _ ε (fun c : (K × K) × Y =>
+      Check c.1 c.2 ∧ Acc c.1 c.2 ∧ ¬ (Ok c.1 c.2 ∧ Balanced num msg))
+    (fun αz : K × K => ¬ Balanced num msg ∧ Passes num msg αz.1 αz.2) ?_ fun αz hαz => ?_)
   · rw [Fintype.card_prod, ← mul_assoc]
-    exact Nat.mul_le_mul_right _ (LogUp.card_bad_challenges_le num msg L hlen hpoly hbal)
-  · by_cases hc : Check αz
-    · have hroots : ¬ RootsTrue αz := fun h => hαz (hcheck αz hc h)
-      exact le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun y hy => hy.2))
-        (hacc αz hroots)
-    · rw [card_filter_none' fun y hy => hc hy.1]
+    by_cases hb : Balanced num msg
+    · rw [card_filter_none' fun αz h => h.1 hb]
       simp
+    · exact Nat.mul_le_mul_right _ (le_trans (card_filter_mono' fun αz h => h.2)
+        (LogUp.card_bad_challenges_le num msg L hlen hpoly hb))
+  · refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun y hy => ⟨hy.2.1, ?_⟩))
+      (hrest αz)
+    rintro ⟨hr, hok⟩
+    obtain ⟨hc, -, hn⟩ := hy
+    exact hn ⟨hok, by_contra fun hb => hαz ⟨hb, hcheck αz y hc hr⟩⟩
 
 /-! ## The block -/
 
@@ -230,55 +272,75 @@ section Block
 
 variable {G : Type} [Fintype G] [DecidableEq G] {Ω : G → Type} [∀ g, Fintype (Ω g)]
 
+open scoped Classical in
+/-- If each group's bad challenges are a fraction `ε g / q` of its own, the challenges where
+some group's are bad are at most a fraction `Σ_g ε g / q`. -/
+lemma card_exists_le (q : ℕ) (P : (g : G) → Ω g → Prop) (ε : G → ℕ)
+    (h : ∀ g, (univ.filter (P g)).card * q ≤ ε g * Fintype.card (Ω g)) :
+    (univ.filter fun ω : (g : G) → Ω g => ∃ g, P g (ω g)).card * q ≤
+      (∑ g, ε g) * Fintype.card ((g : G) → Ω g) := by
+  have hsub : (univ.filter fun ω : (g : G) → Ω g => ∃ g, P g (ω g)) ⊆
+      univ.biUnion fun g => univ.filter fun ω : (g : G) → Ω g => P g (ω g) := by
+    intro ω hω
+    obtain ⟨g, hg⟩ := (mem_filter.1 hω).2
+    exact mem_biUnion.2 ⟨g, mem_univ _, mem_filter.2 ⟨mem_univ _, hg⟩⟩
+  refine le_trans (Nat.mul_le_mul_right _ ((card_le_card hsub).trans card_biUnion_le)) ?_
+  rw [sum_mul, sum_mul]
+  exact sum_le_sum fun g _ => card_coord_le (X := Ω) q (ε g) g (P g) (h g)
+
 open LogUp
 
 open scoped Classical in
 /-- **Soundness of the block verifier.** The global leaves are the fractions
 `num i / (z − compress α (msg i))`. The verifier draws `(α, z)` and `β` once, then each group
-`g` its own challenges `Ω g` on its own fork, with a prover that sees `(α, z, β)`:
+`g` its own challenges `Ω g` on its own fork, with a prover that sees `(α, z, β)` and the
+group's challenges before each message:
 
 * `Rows g β`: group `g`'s constraints, combined with `β`, vanish on every row of its tables; if
   some table's constraints fail on a row (`¬ RowsOK`), there is a group where few `β` hide it,
   at most `m` (`hrows`, from `Zerocheck.card_combine_zero_le`);
-* `RootsTrue g αz β`: group `g`'s claimed global outputs are its trees' true roots;
-* `Acc g αz β ω`: group `g` accepts. If its claims are false or a row of its tables fails
-  (`¬ (RootsTrue ∧ Rows)`), it accepts for at most a fraction `ε g / |K|` of `Ω g` (`hgroup`:
-  the pipeline of `pipeline_sound` with `chunks_stage`, `Argue.sound` and
-  `GkrLockstep.ladder_sound`; a group with a local class adds `class_sound` for it);
-* `Global αz β`: the global balance on the claimed outputs, which on the true roots is the LogUp
-  check on the leaves (`hglobal`, `Gkr.passes_iff_rootsCheck` or, with COMMIT,
-  `Gkr.check_iff_rootsCheck`).
+* `RootsTrue g αz β ω`: group `g`'s claimed global outputs, sent on its fork, are its trees'
+  true roots;
+* `LocalOK g`: group `g`'s local class balances (true for a group without one);
+* `Acc g αz β ω`: group `g` accepts. It accepts with false roots, a failing row or an
+  unbalanced local class for at most a fraction `ε g / |K|` of `Ω g` (`hgroup`:
+  `Group.group_sound`);
+* `Global αz β ω`: the global balance on all the groups' claimed outputs, which on the true
+  roots is the LogUp check on the leaves (`hglobal`, `Gkr.passes_iff_rootsCheck` or, with
+  COMMIT, `Gkr.check_iff_rootsCheck`).
 
-If the leaves do not balance or some row fails, the block is accepted for at most a fraction
-`((n · L + n) + m + Σ_g ε g) / |K|` of all the challenges. -/
+If the leaves do not balance, some row fails or some local class does not balance, the block is
+accepted for at most a fraction `((n · L + n) + m + Σ_g ε g) / |K|` of all the challenges. -/
 theorem block_sound [Fintype K] [DecidableEq K] {ι : Type} [Fintype ι] (num : ι → K)
     (msg : ι → List K) (L : ℕ) (hlen : ∀ i, (msg i).length ≤ L)
     (hpoly : ∀ i j, msg i ≠ msg j → msgPoly (msg i) ≠ msgPoly (msg j))
     (RowsOK : Prop) (Rows : G → K → Prop) (m : ℕ)
     (hrows : ¬ RowsOK → ∃ g, (univ.filter (Rows g)).card ≤ m)
-    (RootsTrue : G → K × K → K → Prop) (Acc : (g : G) → K × K → K → Ω g → Prop) (ε : G → ℕ)
-    (hgroup : ∀ g αz β, ¬ (RootsTrue g αz β ∧ Rows g β) →
-      (univ.filter (Acc g αz β)).card * Fintype.card K ≤ ε g * Fintype.card (Ω g))
-    (Global : K × K → K → Prop)
-    (hglobal : ∀ αz β, Global αz β → (∀ g, RootsTrue g αz β) → Passes num msg αz.1 αz.2)
-    (hbad : ¬ (Balanced num msg ∧ RowsOK)) :
+    (LocalOK : G → Prop) (RootsTrue Acc : (g : G) → K × K → K → Ω g → Prop) (ε : G → ℕ)
+    (hgroup : ∀ g αz β, (univ.filter fun ω =>
+        Acc g αz β ω ∧ ¬ (RootsTrue g αz β ω ∧ Rows g β ∧ LocalOK g)).card * Fintype.card K ≤
+      ε g * Fintype.card (Ω g))
+    (Global : K × K → K → ((g : G) → Ω g) → Prop)
+    (hglobal : ∀ αz β ω, Global αz β ω → (∀ g, RootsTrue g αz β (ω g)) →
+      Passes num msg αz.1 αz.2)
+    (hbad : ¬ (Balanced num msg ∧ RowsOK ∧ ∀ g, LocalOK g)) :
     (univ.filter fun c : (K × K) × K × ((g : G) → Ω g) =>
-        Global c.1 c.2.1 ∧ ∀ g, Acc g c.1 c.2.1 (c.2.2 g)).card * Fintype.card K ≤
+        Global c.1 c.2.1 c.2.2 ∧ ∀ g, Acc g c.1 c.2.1 (c.2.2 g)).card * Fintype.card K ≤
       ((Fintype.card ι * L + Fintype.card ι) + (m + ∑ g, ε g)) *
         (Fintype.card (K × K) * (Fintype.card K * Fintype.card ((g : G) → Ω g))) := by
-  -- once a group's claims are false or a row of its tables fails, it bounds the block
-  have hrest : ∀ αz β, (∃ g, ¬ (RootsTrue g αz β ∧ Rows g β)) →
-      (univ.filter fun ω : (g : G) → Ω g => ∀ g, Acc g αz β (ω g)).card * Fintype.card K ≤
-        (∑ g, ε g) * Fintype.card ((g : G) → Ω g) := by
-    rintro αz β ⟨g, hg⟩
-    refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun ω hω => hω g))
-      (le_trans (card_coord_le (X := Ω) _ (ε g) g (Acc g αz β) (hgroup g αz β hg))
-        (Nat.mul_le_mul_right _ (single_le_sum (fun g _ => Nat.zero_le (ε g)) (mem_univ g))))
+  -- the `β` that hide a failing row
+  obtain ⟨B, hB, hBrows⟩ : ∃ B : K → Prop, (univ.filter B).card ≤ m ∧
+      ∀ β, ¬ B β → ¬ RowsOK → ∃ g, ¬ Rows g β := by
+    by_cases hR : RowsOK
+    · exact ⟨fun _ => False, by simp, fun _ _ h => absurd hR h⟩
+    · obtain ⟨g₀, hg₀⟩ := hrows hR
+      exact ⟨Rows g₀, hg₀, fun β hβ _ => ⟨g₀, hβ⟩⟩
   rw [← Fintype.card_prod K ((g : G) → Ω g)]
   refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun c hc => hc))
     (card_prod_mul_le (Fintype.card K) _ (m + ∑ g, ε g)
-      (fun c : (K × K) × K × ((g : G) → Ω g) => Global c.1 c.2.1 ∧ ∀ g, Acc g c.1 c.2.1 (c.2.2 g))
-      (fun αz : K × K => ¬ Balanced num msg ∧ Passes num msg αz.1 αz.2) ?_ fun αz hαz => ?_)
+    (fun c : (K × K) × (K × ((g : G) → Ω g)) =>
+      Global c.1 c.2.1 c.2.2 ∧ ∀ g, Acc g c.1 c.2.1 (c.2.2 g))
+    (fun αz : K × K => ¬ Balanced num msg ∧ Passes num msg αz.1 αz.2) ?_ fun αz hαz => ?_)
   · -- few `(α, z)` let unbalanced leaves pass
     rw [Fintype.card_prod, ← mul_assoc]
     by_cases hb : Balanced num msg
@@ -286,31 +348,24 @@ theorem block_sound [Fintype K] [DecidableEq K] {ι : Type} [Fintype ι] (num : 
       simp
     · exact Nat.mul_le_mul_right _ (le_trans (card_filter_mono' fun αz h => h.2)
         (LogUp.card_bad_challenges_le num msg L hlen hpoly hb))
-  · by_cases hR : RowsOK
-    · -- the rows hold, so the leaves do not balance and do not pass: a root claim is false
-      have hpass : ¬ Passes num msg αz.1 αz.2 := fun h => hαz ⟨fun hb => hbad ⟨hb, hR⟩, h⟩
-      refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun c hc => hc))
-        ((card_prod_mul_le (Fintype.card K) m (∑ g, ε g)
-          (fun x : K × ((g : G) → Ω g) => Global αz x.1 ∧ ∀ g, Acc g αz x.1 (x.2 g))
-          (fun _ => False) (by simp) fun β _ => ?_).trans (le_of_eq ?_))
-      by_cases hgl : Global αz β
-      · refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun ω h => h.2))
-          (hrest αz β ?_)
-        by_contra hall
-        push Not at hall
-        exact hpass (hglobal αz β hgl fun g => (hall g).1)
-      · rw [card_filter_none' fun ω h => hgl h.1]
-        simp
-      · rw [Fintype.card_prod]
-    · -- a row fails: few `β` hide it, and elsewhere its group catches it
-      obtain ⟨g₀, hg₀⟩ := hrows hR
-      refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun c hc => hc))
-        ((card_prod_mul_le (Fintype.card K) m (∑ g, ε g)
-          (fun x : K × ((g : G) → Ω g) => Global αz x.1 ∧ ∀ g, Acc g αz x.1 (x.2 g))
-          (Rows g₀) (Nat.mul_le_mul_right _ hg₀) fun β hβ => ?_).trans (le_of_eq ?_))
-      · exact le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun ω h => h.2))
-          (hrest αz β ⟨g₀, fun h => hβ h.2⟩)
-      · rw [Fintype.card_prod]
+  · refine le_trans (card_prod_mul_le (Fintype.card K) m (∑ g, ε g)
+      (fun x : K × ((g : G) → Ω g) => Global αz x.1 x.2 ∧ ∀ g, Acc g αz x.1 (x.2 g)) B
+      (Nat.mul_le_mul_right _ hB) fun β hβ => ?_) (le_of_eq (by rw [Fintype.card_prod]))
+    -- some group accepts with a false claim
+    refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun ω hω => ?_))
+      (card_exists_le (Fintype.card K) (fun g ω => Acc g αz β ω ∧
+        ¬ (RootsTrue g αz β ω ∧ Rows g β ∧ LocalOK g)) ε fun g =>
+          le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun ω h => h)) (hgroup g αz β))
+    obtain ⟨hgl, hacc⟩ := hω
+    by_contra hall
+    push Not at hall
+    have hok := fun g => hall g (hacc g)
+    have hR : RowsOK := by
+      by_contra hR
+      obtain ⟨g, hg⟩ := hBrows β hβ hR
+      exact hg (hok g).2.1
+    exact hαz ⟨fun hb => hbad ⟨hb, hR, fun g => (hok g).2.2⟩,
+      hglobal αz β ω hgl fun g => (hok g).1⟩
 
 end Block
 

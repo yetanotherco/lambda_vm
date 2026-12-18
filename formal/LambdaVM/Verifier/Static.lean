@@ -1,6 +1,6 @@
 module
 
-public import LambdaVM.Verifier.Fixed
+public import LambdaVM.Verifier.Sumcheck
 public import LambdaVM.StaticLookup
 
 @[expose] public section
@@ -82,7 +82,8 @@ theorem static_sound [Fintype K] {n : ℕ} (busId : F) (slc : StaticLookupChanne
     (univ.filter fun r : Fin n → K => ∀ j, mle n (fun x => algebraMap F K (committed j x)) r =
         mle n (fun x => algebraMap F K (own j x)) r).card * Fintype.card K ≤
       n * Fintype.card K ^ n := by
-  refine fixed_columns_sound n (size M) committed own fun h => ?_
+  refine le_trans (Nat.mul_le_mul_right _ (Sumcheck.card_filter_mono' fun r hr => hr))
+    (fixed_columns_sound (K := K) n (size M) committed own fun h => ?_)
   subst h
   obtain ⟨msg, hmsg⟩ := hbad
   exact hmsg (leafSum_eq_of_eq busId slc e committed hown m msg)

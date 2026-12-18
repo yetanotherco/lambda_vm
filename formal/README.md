@@ -474,32 +474,43 @@ other four prove soundness and completeness:
   `q ≡ 1`). It is `mle_append` (`combine_holds`), and a false chunk claim
   survives for at most `ℓ/|K|` of the `s'` (`sound`).
 
-Five more files put the pieces together:
+Seven more files put the pieces together:
 
 - `Ladder.lean`: the ladder's schedule, `ladder_steps` in Rust. Step `i`
   starts on layer `2i`; the active trees are those taller than `2i`, in the
   bin's order; a tree descends two layers if it is at least `2i + 2` tall and
   one otherwise. `state` is what the verifier holds after `i` steps (the common
   point, each active tree's values, the claim each finished tree was left
-  with at its step's point), so `ladder_sound`'s `Good`, `hbad` and `hnext`
-  hold by construction and `ladder_steps_sound` has no hypothesis on the
-  schedule: a false root survives `L` steps with probability at most
-  `Σ_i ((2A_i − 1) + 2i·deg_i + lay_i)/|K|`.
+  with at its step's point, shared by the trees of its height), so
+  `ladder_sound`'s `Good`, `hbad` and `hnext` hold by construction and
+  `ladder_steps_sound` has no hypothesis on the schedule: a false root
+  survives `L` steps with probability at most
+  `Σ_i ((2A_i − 1) + 2i·deg_i + lay_i)/|K|`. `Tree.ofLeaves` builds a tree
+  from its leaves; its root is `Gkr.root` (`ofLeaves_root`).
 - `Block.lean`: the block. A cut table's combined claim on `ℓ + (b' + n)`
   variables is the group sumcheck's leaf claim on `(ℓ + b') + n`
   (`combine_argue_holds`, `combine_argue_sound`); the `s'` of all the cut
-  tables of a group, drawn together, catch a false chunk claim but for
-  `L/|K|` (`chunks_stage`); a group is a sequence of stages, each with a prover
-  that sees the challenges before it, and its bounds add up
-  (`pipeline_sound`). `class_sound` is one class of buses: unbalanced leaves
-  pass the check on the claimed roots for at most `(n·L + n)/|K|` of `(α, z)`
-  when the roots are true, and a false root is caught by what follows;
-  `group_sound` applies it to a group's local class, at its own `(α_g, z_g)`.
-  `block_sound` is the block: `(α, z)` and `β` drawn once, the groups on their
-  own forks, the global balance once after them. If the global leaves do not
-  balance, a row breaks a constraint or a local class does not balance, the
-  block is accepted with probability at most `((n·L + n) + m + Σ_g ε_g)/|K|`,
-  `ε_g` the bound of group `g`'s stages.
+  tables of a bin, drawn together, catch a false chunk claim but for
+  `L/|K|` (`chunks_stage`); a group is a sequence of stages, each with a
+  prover that sees the challenges before it and sends each stage's roots
+  after them, and its bounds add up (`pipeline_sound`). `class_sound` is one
+  class of buses: unbalanced leaves pass the check on the claimed roots for
+  at most `(n·L + n)/|K|` of `(α, z)` when the roots are true, and a false
+  root is caught by what follows. `block_sound` is the block: `(α, z)` and
+  `β` drawn once, the groups on their own forks, the global balance on all
+  the groups' outputs after them. If the global leaves do not balance, a row
+  breaks a constraint or a local class does not balance, the block is
+  accepted with probability at most `((n·L + n) + m + Σ_g ε_g)/|K|`, `ε_g`
+  group `g`'s bound (`hgroup`).
+- `Group.lean`: a group, end to end. Its layout (rows, chunk and slot bits,
+  the chunks built, the bin of each pair, the steps and the trees' order in
+  each bin), its sides and its prover. Bin `j`'s stage is its ladder, then the
+  `s'` of its pairs: with false outputs it accepts and leaves true leaf
+  claims for at most `(Σ_i (…) + cut)/|K|` (`bin_sound`). The bins in
+  sequence, then the group's sumcheck: with false outputs or a failing row
+  the group accepts for at most the sum (`rest_sound`). With the local class
+  (`class_sound` at `(α_g, z_g)`) it is `block_sound`'s `hgroup`
+  (`group_sound`).
 - `BlockWitness.lean`: the block on a Clean witness. Each interaction is in
   the global class or one group's local class; if every class balances, the
   witness does (`balanced_of_classes`). The trees' leaves are the group
@@ -511,6 +522,12 @@ Five more files put the pieces together:
   if the witness does not satisfy `witness.Constraints` and
   `witness.Balanced`, the block is accepted with probability at most
   `((n·L + n) + m + Σ_g ε_g)/|K|`.
+- `EndToEnd.lean`: `witness_block_sound` with every group running
+  `Group.lean`'s verifier, so `hgroup` and `hglobal` are theorems
+  (`block_e2e`). What is left as hypotheses is what the data are: the sides
+  on the cube are the witness's interactions at their slots with `0/1`
+  padding (`Gkr.Placed`, `Chunks.Padded`), the tables' degree, every tree
+  fits in its bin's steps; and WHIR and Fiat-Shamir.
 - `Static.lean`: `Fixed` and `StaticLookupChannel`. Rust commits BITWISE as
   `2^n` rows of fixed columns and a multiplicity column; the model has one
   row of multiplicities (`countedPushStatic`). If the verifier's own columns
@@ -548,9 +565,9 @@ follows main's `ladder_steps`. The model always draws `c₂`, as `DoubleC2`
 does; `Double` draws it in every step but one with only one-layer relations
 (the last step of a bin whose tallest tree has odd height). A one-layer
 relation does not read it, so the bound is the same. The partition of the
-tables into groups and of the trees into bins are parameters of
-`block_sound`, not derived from the packing, which #1096 changes; so is how
-each group's stages are wired to its trees (`hgroup`). The zero-denominator
+tables into groups and of the trees into bins are parameters (`Layout`),
+not derived from `argue_plan_packed`, which #1096 changes: the theorems hold
+for any partition and any order of a bin's trees. The zero-denominator
 rejection in Rust looks only at the trees' outputs; with true roots that is
 enough, as a root's denominator is the product of its leaves'. LOCAL_BYTES has
 no global pair in Rust (rules `[C, N^L, D^L]`); in the model all its

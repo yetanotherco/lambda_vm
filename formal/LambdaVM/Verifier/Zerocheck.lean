@@ -68,7 +68,7 @@ open scoped Classical in
 /-- **Soundness of the zerocheck.** If `C`, of degree at most `d` in each variable, is not zero
 on some row, the zerocheck passes for at most a fraction `(n + n · (d + 1)) / |K|` of the
 challenges `(ξ, r)`, whatever the prover does after seeing `ξ`. -/
-theorem sound [Fintype K] [DecidableEq K] (d n : ℕ) (C : (Fin n → K) → K) (hC : DegreeLE d n C)
+theorem sound [Fintype K] (d n : ℕ) (C : (Fin n → K) → K) (hC : DegreeLE d n C)
     (hbad : ∃ b : Fin n → Bool, C (boolPoint b) ≠ 0) (s : (Fin n → K) → Strategy K n) :
     (univ.filter fun ξr : (Fin n → K) × (Fin n → K) => Accepts d C (s ξr.1) ξr.1 ξr.2).card *
         Fintype.card K ≤
@@ -139,7 +139,7 @@ open scoped Classical in
 /-- **Soundness of the zerocheck for a list of constraints.** If one of the `m` constraints, each
 of degree at most `d`, is not zero on some row, the zerocheck of their combination passes for at
 most a fraction `(m + n + n · (d + 1)) / |K|` of the challenges `(β, ξ, r)`. -/
-theorem sound_combined [Fintype K] [DecidableEq K] (d m n : ℕ) (C : Fin m → (Fin n → K) → K)
+theorem sound_combined [Fintype K] (d m n : ℕ) (C : Fin m → (Fin n → K) → K)
     (hC : ∀ j, DegreeLE d n (C j)) (hbad : ∃ j, ∃ b : Fin n → Bool, C j (boolPoint b) ≠ 0)
     (s : K → (Fin n → K) → Strategy K n) :
     (univ.filter (AcceptsCombined d C s)).card * Fintype.card K ≤
@@ -242,7 +242,7 @@ open scoped Classical in
 the table does not satisfy the component's constraints, the zerocheck passes for at most a
 fraction `(m + n + n · (d + 1)) / |K|` of the challenges `(β, ξ, r)`, where `m` is the number of
 constraints and `d` bounds their degree. -/
-theorem sound_table [Fintype K] [DecidableEq K] (table : Air.Flat.Table F)
+theorem sound_table [Fintype K] (table : Air.Flat.Table F)
     (hrows : ∀ row ∈ table.table, ∃ b, rows b = row) (d : ℕ)
     (hd : ∀ e ∈ table.component.operations.constraints, degree e ≤ d)
     (hbad : ¬ PolyConstraints table) (s : K → (Fin n → K) → Strategy K n) :
@@ -294,7 +294,7 @@ open scoped Classical in
 the witness does not satisfy `witness.Constraints`, the hypothesis of every ensemble theorem,
 there is a table whose zerocheck passes for few challenges: the bound of `sound_table`, for
 any trace that has the table's rows. -/
-theorem sound_witness [Fintype K] [DecidableEq K] (witness : EnsembleWitness ens)
+theorem sound_witness [Fintype K] (witness : EnsembleWitness ens)
     (hlookups : ∀ component ∈ ens.tables, component.operations.lookups = [])
     (hbad : ¬ witness.Constraints) :
     ∃ table ∈ witness.tables, ∀ (n : ℕ) (rows : (Fin n → Bool) → Array F),

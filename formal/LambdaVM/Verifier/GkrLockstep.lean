@@ -52,14 +52,15 @@ two-layer relation. A one-layer
 relation does not read it, so the bound of a step with only one-layer relations counts `c₁`
 alone.
 
-What is not modelled: the schedule (which trees are active in step `i`, how each descends, the
-common point's length) is a parameter of `ladder_sound`, and so is how the claims the verifier
-holds before a step are those the previous step left (`hbad`, `hnext`). `ladder_steps` in Rust
-derives both from the trees' heights alone. Under `GkrPack::Chunks` (the default) a table is
-cut into several trees, each a tree here; `Chunks.lean` combines their leaf claims. #1096 (open)
-changes the ladder's schedule and the transcript's labels, not the relations of a step: the
-schedule is a parameter here and the theorems count challenges, so they hold for both. Fiat-Shamir
-is not modelled.
+The schedule (which trees are active in step `i`, how each descends, the common point's length)
+is a parameter of `ladder_sound`, and so is how the claims the verifier holds before a step are
+those the previous step left (`hbad`, `hnext`). `Ladder.lean` derives both from the trees'
+heights, as `ladder_steps` in Rust does (`Ladder.ladder_steps_sound`). Under
+`GkrPack::Chunks` (the default) a table is cut into several trees, each a tree here;
+`Chunks.lean` combines their leaf claims. #1096 (open) changes the ladder's schedule and the
+transcript's labels, not the relations of a step: the schedule is a parameter of `ladder_sound`
+and the theorems count challenges, so the relations' bounds hold for both. Fiat-Shamir is not
+modelled.
 -/
 
 namespace LambdaVM.Verifier.GkrLockstep
@@ -501,18 +502,10 @@ theorem step_complete (T : Trees K A ℓ) (cl : Claims K A ℓ) (deg : ℕ)
 /-! ## Steps in sequence
 
 A ladder is a sequence of steps, each with its own challenges `X i`, drawn after the steps
-before. The verifier holds claims between steps; `Good i c` says they are true after the first
-`i` steps, at their challenges `c`. If a step that starts from a false claim is left with true
-ones for few of its challenges, the whole sequence is, with the bounds added up. -/
-
-/-- The challenges of the first `i` steps. -/
-def Chals (X : ℕ → Type) : ℕ → Type
-  | 0 => Unit
-  | i + 1 => Chals X i × X i
-
-instance instFintypeChals (X : ℕ → Type) [∀ i, Fintype (X i)] : (i : ℕ) → Fintype (Chals X i)
-  | 0 => inferInstanceAs (Fintype Unit)
-  | i + 1 => letI := instFintypeChals X i; inferInstanceAs (Fintype (Chals X i × X i))
+before (`Gkr.Chals`, the challenges of the first `i` steps). The verifier holds claims between
+steps; `Good i c` says they are true after the first `i` steps, at their challenges `c`. If a
+step that starts from a false claim is left with true ones for few of its challenges, the whole
+sequence is, with the bounds added up. -/
 
 /-- The verifier accepts the first `i` steps. -/
 def AccAll {X : ℕ → Type} (Step : (i : ℕ) → Chals X i → X i → Prop) : (i : ℕ) → Chals X i → Prop
@@ -528,10 +521,6 @@ def AccGood {X : ℕ → Type} (Step : (i : ℕ) → Chals X i → X i → Prop)
 def StepGood {X : ℕ → Type} (Step : (i : ℕ) → Chals X i → X i → Prop)
     (Good : (i : ℕ) → Chals X i → Prop) (i : ℕ) (c : Chals X i) (x : X i) : Prop :=
   Step i c x ∧ Good (i + 1) (c, x)
-
-lemma card_chals_succ (X : ℕ → Type) [∀ i, Fintype (X i)] (i : ℕ) :
-    Fintype.card (Chals X (i + 1)) = Fintype.card (Chals X i) * Fintype.card (X i) :=
-  Fintype.card_prod (Chals X i) (X i)
 
 open scoped Classical in
 /-- **Steps in sequence.** If, whenever the claims after the first `i` steps are false, step `i`

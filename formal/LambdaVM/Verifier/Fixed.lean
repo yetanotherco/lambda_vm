@@ -76,13 +76,15 @@ theorem mle_sub : ∀ (n : ℕ) (c c' : (Fin n → Bool) → K) (r : Fin n → K
     simp only [mle, mle_sub n]
     ring
 
+open scoped Classical in
 /-- The points where the extension of `d` vanishes. -/
-noncomputable def zeros [Fintype K] [DecidableEq K] (n : ℕ) (d : (Fin n → Bool) → K) :
+noncomputable def zeros [Fintype K] (n : ℕ) (d : (Fin n → Bool) → K) :
     Finset (Fin n → K) :=
   univ.filter fun r => mle n d r = 0
 
+open scoped Classical in
 /-- An affine function `a + t · b` of `t`, not identically zero, has at most one root. -/
-lemma card_affine_roots_le [Fintype K] [DecidableEq K] {a b : K} (h : ¬ (a = 0 ∧ b = 0)) :
+lemma card_affine_roots_le [Fintype K] {a b : K} (h : ¬ (a = 0 ∧ b = 0)) :
     (univ.filter fun t : K => a + t * b = 0).card ≤ 1 := by
   refine card_le_one.2 fun s hs t ht => ?_
   simp only [mem_filter, mem_univ, true_and] at hs ht
@@ -91,9 +93,10 @@ lemma card_affine_roots_le [Fintype K] [DecidableEq K] {a b : K} (h : ¬ (a = 0 
     exact absurd ⟨by simpa using hs, rfl⟩ h
   · exact mul_right_cancel₀ hb (by linear_combination hs - ht)
 
+open scoped Classical in
 /-- **Multilinear Schwartz-Zippel.** The extension of a nonzero column of `2^n` rows vanishes on
 at most `n · |K|^(n−1)` points: `|zeros| · |K| ≤ n · |K|ⁿ`. -/
-theorem card_zeros_mul_le [Fintype K] [DecidableEq K] :
+theorem card_zeros_mul_le [Fintype K] :
     ∀ (n : ℕ) (d : (Fin n → Bool) → K), d ≠ 0 →
       (zeros n d).card * Fintype.card K ≤ n * Fintype.card K ^ n
   | 0, d, hd => by
@@ -155,10 +158,11 @@ theorem card_zeros_mul_le [Fintype K] [DecidableEq K] :
       _ ≤ n * q ^ n * q + q ^ (n + 1) := by gcongr
       _ = (n + 1) * q ^ (n + 1) := by ring
 
+open scoped Classical in
 /-- **Two different columns agree at few points.** The extensions of two different columns of
 `2^n` rows agree on at most `n · |K|^(n−1)` of the `|K|ⁿ` points: at a uniformly random point,
 with probability at most `n / |K|`. -/
-theorem card_agree_mul_le [Fintype K] [DecidableEq K] (n : ℕ) (c c' : (Fin n → Bool) → K)
+theorem card_agree_mul_le [Fintype K] (n : ℕ) (c c' : (Fin n → Bool) → K)
     (hne : c ≠ c') :
     (univ.filter fun r : Fin n → K => mle n c r = mle n c' r).card * Fintype.card K ≤
       n * Fintype.card K ^ n := by
@@ -171,11 +175,12 @@ theorem card_agree_mul_le [Fintype K] [DecidableEq K] (n : ℕ) (c c' : (Fin n �
   rw [heq]
   exact card_zeros_mul_le n _ hd
 
+open scoped Classical in
 /-- **The verifier's check on a table's fixed columns.** A table of `2^n` rows has `k` fixed
 columns; the committed ones are `committed`, the verifier's own are `own`, both over the base
 field `F`. If any committed column differs from the verifier's, the verifier's check (every
 committed extension equals its own at `r`) passes at no more than `n · |K|^(n−1)` points `r`. -/
-theorem fixed_columns_sound [Fintype K] [DecidableEq K] {F : Type} [Field F] [Algebra F K]
+theorem fixed_columns_sound [Fintype K] {F : Type} [Field F] [Algebra F K]
     (n k : ℕ) (committed own : Fin k → (Fin n → Bool) → F) (hne : committed ≠ own) :
     (univ.filter fun r : Fin n → K => ∀ i, mle n (fun x => algebraMap F K (committed i x)) r =
         mle n (fun x => algebraMap F K (own i x)) r).card * Fintype.card K ≤
