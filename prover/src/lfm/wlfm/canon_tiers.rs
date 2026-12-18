@@ -242,6 +242,30 @@ const LADDER: [u64; ((TOP_OCTAVE + 3) * STEPS + 1) as usize] = [
     0xeac0c6e7dd2439, 0x100000000000000,
 ];
 
+/// The tier rule's constants as one digest (its candidates, the reference rows, the ladder):
+/// what a release key carries so a key names the rule its tiers follow.
+pub(crate) fn rule_digest() -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"design-b canonical tier rule v1");
+    h.update(&[u8::from(CANON_TIERS)]);
+    for t in RULE {
+        h.update(&(t.tag.len() as u64).to_le_bytes());
+        h.update(t.tag.as_bytes());
+        h.update(&[
+            u8::from(t.chipwise),
+            u8::from(t.tail_chipwise),
+            t.rounds.map_or(0xff, |q| q as u8),
+        ]);
+    }
+    for r in REFERENCE.iter().flatten() {
+        h.update(&(*r as u64).to_le_bytes());
+    }
+    for x in LADDER {
+        h.update(&x.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
 /// `ceil(r · rung j)`, exactly.
 fn rung_target(r: usize, j: usize) -> usize {
     ((r as u128 * LADDER[j] as u128).div_ceil(1u128 << 32)) as usize

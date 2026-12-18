@@ -519,6 +519,47 @@ mod tests {
     use super::BlockLevelsFile;
     use crate::block_whir::OwnedBlockStatement;
 
+    /// The header refuses, by name, a file of the format before the Pack-lane relocation rule
+    /// (9, 0x85) and one made under the other tier rule.
+    #[test]
+    fn the_header_names_the_pack_lane_and_tier_formats() {
+        use crate::lfm::last_level::{
+            CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_VERSION_COMPRESSION,
+            LAST_FILE_VERSION_COMPRESSION_PACK_SHARED,
+            CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED,
+        };
+        let outer = |version: u8| {
+            let mut b = super::FILE_MAGIC.to_vec();
+            b.extend_from_slice(&[version, 1]);
+            b.extend_from_slice(&[0u8; 64]);
+            b
+        };
+        assert_eq!(LAST_FILE_VERSION_COMPRESSION_PACK_SHARED, 9);
+        let Err(e) =
+            BlockLevelsFile::from_published(&outer(LAST_FILE_VERSION_COMPRESSION_PACK_SHARED), None)
+        else {
+            panic!("a version 9 file read");
+        };
+        assert!(e.contains("Pack-lane relocation rule"), "{e}");
+        let Err(e) = BlockLevelsFile::from_range_published(
+            &outer(CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED),
+            None,
+        ) else {
+            panic!("a 0x85 file read");
+        };
+        assert!(e.contains("Pack-lane relocation rule"), "{e}");
+        let other = LAST_FILE_VERSION_COMPRESSION ^ 1;
+        let Err(e) = BlockLevelsFile::from_published(&outer(other), None) else {
+            panic!("the other tier rule's file read");
+        };
+        assert!(e.contains("canonical tier rule"), "{e}");
+        let other = CLUSTER_COMPRESSION_FILE_VERSION ^ 1;
+        let Err(e) = BlockLevelsFile::from_range_published(&outer(other), None) else {
+            panic!("the other tier rule's range file read");
+        };
+        assert!(e.contains("canonical tier rule"), "{e}");
+    }
+
     /// ★ Review R-160-C5W3 F1: c5w3's code (6) is the fixed route's own. The ordinary reader and
     /// the range reader refuse a header naming it, by name, in the 160-bit build (and as an unknown
     /// code elsewhere), and so does an ordinary or range file's inner final header; the fixed
@@ -949,7 +990,12 @@ mod tests {
         assert!(e.contains("group-point sets"), "{e}");
         // Today's reader refuses the fixed file, outer and inner.
         let e = BlockLevelsFile::from_published(&bytes, None).unwrap_err();
-        assert!(e.contains("version 0x6, expected 0x9"), "{e}");
+        assert!(
+            e.contains(&format!(
+                "version 0x6, expected {LAST_FILE_VERSION_COMPRESSION:#x}"
+            )),
+            "{e}"
+        );
         assert!(
             compression_file_parts(&read.last_level, c, LAST_FILE_VERSION_COMPRESSION).is_err()
         );
@@ -972,7 +1018,12 @@ mod tests {
         .to_published_bytes(c)
         .unwrap();
         let e = BlockLevelsFile::from_fixed_published(&poc, None).unwrap_err();
-        assert!(e.contains("version 0x9, expected 0x6"), "{e}");
+        assert!(
+            e.contains(&format!(
+                "version {LAST_FILE_VERSION_COMPRESSION:#x}, expected 0x6"
+            )),
+            "{e}"
+        );
         // The mutant: ignore the version and the PoC's file is read as a fixed one.
         test_fixed::set_ignore_version(true);
         let accepted = BlockLevelsFile::from_fixed_published(&poc, None);

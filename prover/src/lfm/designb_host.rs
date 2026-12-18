@@ -406,26 +406,34 @@ fn for_each_addr_grouped(instr: &mut Instr, f: &mut impl FnMut(&mut Addr, u32)) 
     }
 }
 
-struct H2(
-    std::collections::hash_map::DefaultHasher,
-    std::collections::hash_map::DefaultHasher,
-);
+/// A body's id: BLAKE3 (fixed across platforms and toolchains, unlike the standard library's
+/// hasher) over its rows and cells, the first 128 bits.
+struct H2(Vec<u8>);
 impl H2 {
     fn new() -> Self {
-        use std::hash::Hash;
-        let mut b = std::collections::hash_map::DefaultHasher::new();
-        0xd5b0u64.hash(&mut b);
-        Self(std::collections::hash_map::DefaultHasher::new(), b)
+        Self(b"design-b body id v2".to_vec())
     }
     fn u(&mut self, v: u64) {
-        use std::hash::Hasher;
-        self.0.write_u64(v);
-        self.1.write_u64(v);
+        self.0.extend_from_slice(&v.to_le_bytes());
     }
     fn fin(&self) -> u128 {
-        use std::hash::Hasher;
-        ((self.0.finish() as u128) << 64) | self.1.finish() as u128
+        let h = blake3::hash(&self.0);
+        u128::from_le_bytes(h.as_bytes()[..16].try_into().expect("16 bytes"))
     }
+}
+
+/// `b`'s id recomputed from its template ([`derive`] hashes the same rows and cells): what a
+/// ROM's stored id must equal.
+pub(crate) fn body_id(b: &Body) -> u128 {
+    let mut h = H2::new();
+    for c in 0..NUM_CHIPS {
+        h.u(b.rows[c] as u64);
+        for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
+            h.u(canon(x));
+            h.u(*w as u64);
+        }
+    }
+    h.fin()
 }
 
 /// Keys of the Pack lanes' outside reads in [`relocate`]'s slots (above every address).
@@ -4432,6 +4440,8 @@ pub(crate) mod tests {
             }
         }
         if again.is_empty() {
+            let mut c = c;
+            c.sort();
             return (a, b, c, d);
         }
         println!(
@@ -4450,6 +4460,8 @@ pub(crate) mod tests {
         for (k, v) in d2 {
             consts.entry(k).or_insert(v);
         }
+        // Worker-finish order is not part of the key: the roots sorted.
+        roots.sort();
         (a + a2, b + b2, roots, consts)
     }
 
@@ -4585,9 +4597,10 @@ pub(crate) mod tests {
         (r, misses)
     }
 
-    /// Positional ROM: bodies ordered by (label, instructions, cells, template bytes); one blake3
-    /// digest over every body in that order (label, rows, widths, constant and word cells).
-    fn rom_digest(rom: &HashMap<u128, Option<Arc<Body>>>) -> ([u8; 32], Vec<u128>) {
+    /// Positional ROM: bodies ordered by (instructions, template bytes); one blake3 digest over
+    /// every body in that order: its position, the id it is stored under and its cells, then the
+    /// format constants a key carries (the canonical tier rule's, the release constant list).
+    pub(crate) fn rom_digest(rom: &HashMap<u128, Option<Arc<Body>>>) -> ([u8; 32], Vec<u128>) {
         let ser = |b: &Body| -> Vec<u8> {
             // No label: a template seen first under two labels keeps the first thread's
             // (a race), so the label is a diagnostic, not ROM content.
@@ -4610,11 +4623,21 @@ pub(crate) mod tests {
             .collect();
         items.sort_by(|a, b| (a.1, &a.2).cmp(&(b.1, &b.2)));
         let mut hs = blake3::Hasher::new();
-        hs.update(b"design-b release rom v1");
+        hs.update(b"design-b release rom v2");
         hs.update(&(items.len() as u64).to_le_bytes());
-        for it in &items {
+        for (pos, it) in items.iter().enumerate() {
+            hs.update(&(pos as u64).to_le_bytes());
+            hs.update(&it.3.to_le_bytes());
             hs.update(&(it.2.len() as u64).to_le_bytes());
             hs.update(&it.2);
+        }
+        hs.update(&super::super::wlfm::canon_tiers::rule_digest());
+        let release = super::super::l1_release::release_words();
+        hs.update(&(release.len() as u64).to_le_bytes());
+        for w in release.iter() {
+            for x in w.iter() {
+                hs.update(&canon(x).to_le_bytes());
+            }
         }
         (
             *hs.finalize().as_bytes(),
@@ -4622,12 +4645,13 @@ pub(crate) mod tests {
         )
     }
 
-    /// Writes `rom` to `path` in positional order (`order`, from [`rom_digest`]): per body its
-    /// lookup key (u128), label, instruction count, word counts, then per chip rows, width and
-    /// cells (constant as a canonical u64, word as u32). Little endian.
-    fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
+    /// Writes `rom` to `path` in positional order (`order`, from [`rom_digest`]): the digest,
+    /// then per body its id (u128), label, instruction count, word counts, then per chip rows,
+    /// width and cells (constant as a canonical u64, word as u32). Little endian.
+    pub(crate) fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
         let mut v: Vec<u8> = Vec::new();
-        v.extend_from_slice(b"DBROM001");
+        v.extend_from_slice(b"DBROM002");
+        v.extend_from_slice(&rom_digest(rom).0);
         v.extend_from_slice(&(order.len() as u64).to_le_bytes());
         for h in order {
             let b = rom[h].as_ref().expect("a held body");
@@ -4650,59 +4674,105 @@ pub(crate) mod tests {
         std::fs::write(path, v).expect("write the ROM");
     }
 
-    /// Reads a ROM [`save_rom`] wrote.
-    fn load_rom(path: &str) -> HashMap<u128, Option<Arc<Body>>> {
-        let d = std::fs::read(path).expect("read the ROM");
-        assert_eq!(&d[..8], b"DBROM001", "a ROM file");
-        let mut cur = std::io::Cursor::new(&d[8..]);
-        let mut take = |n: usize| -> Vec<u8> {
+    /// Reads a ROM [`save_rom`] wrote, refusing one whose body is stored under an id that is not
+    /// its template's, whose bodies are out of positional order, or whose digest differs.
+    pub(crate) fn load_rom(path: &str) -> Result<HashMap<u128, Option<Arc<Body>>>, String> {
+        let d = std::fs::read(path).map_err(|e| format!("read the ROM: {e}"))?;
+        if d.len() < 48 || &d[..8] != b"DBROM002" {
+            return Err("not a version 2 ROM file".into());
+        }
+        let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
+        let mut cur = std::io::Cursor::new(&d[40..]);
+        let mut take = |n: usize| -> Result<Vec<u8>, String> {
             use std::io::Read;
             let mut v = vec![0u8; n];
-            cur.read_exact(&mut v).expect("a whole ROM file");
-            v
+            cur.read_exact(&mut v)
+                .map_err(|_| "a truncated ROM file".to_string())?;
+            Ok(v)
         };
         let u32_ = |s: Vec<u8>| u32::from_le_bytes(s[..].try_into().unwrap());
         let u64_ = |s: Vec<u8>| u64::from_le_bytes(s[..].try_into().unwrap());
-        let n = u64_(take(8)) as usize;
-        let mut rom = HashMap::with_capacity(n);
-        for _ in 0..n {
-            let h = u128::from_le_bytes(take(16)[..].try_into().unwrap());
-            let ll = u32_(take(4)) as usize;
-            let label: &'static str =
-                Box::leak(String::from_utf8(take(ll)).unwrap().into_boxed_str());
-            let n_instrs = u32_(take(4));
-            let n_words = u32_(take(4));
-            let val0 = u32_(take(4));
+        let n = u64_(take(8)?) as usize;
+        let mut rom = HashMap::with_capacity(n.min(1 << 20));
+        let mut order = Vec::with_capacity(n.min(1 << 20));
+        for pos in 0..n {
+            let h = u128::from_le_bytes(take(16)?[..].try_into().unwrap());
+            let ll = u32_(take(4)?) as usize;
+            let label: &'static str = Box::leak(
+                String::from_utf8(take(ll)?)
+                    .map_err(|_| "a label")?
+                    .into_boxed_str(),
+            );
+            let n_instrs = u32_(take(4)?);
+            let n_words = u32_(take(4)?);
+            let val0 = u32_(take(4)?);
             let mut rows = [0u32; NUM_CHIPS];
             let mut width = [0usize; NUM_CHIPS];
             let mut cst: [Vec<FE>; NUM_CHIPS] = Default::default();
             let mut word: [Vec<u32>; NUM_CHIPS] = Default::default();
             for c in 0..NUM_CHIPS {
-                rows[c] = u32_(take(4));
-                width[c] = u32_(take(4)) as usize;
-                let k = u64_(take(8)) as usize;
-                cst[c].reserve(k);
-                word[c].reserve(k);
+                rows[c] = u32_(take(4)?);
+                width[c] = u32_(take(4)?) as usize;
+                let k = u64_(take(8)?) as usize;
                 for _ in 0..k {
-                    cst[c].push(FE::from(u64_(take(8))));
-                    word[c].push(u32_(take(4)));
+                    cst[c].push(FE::from(u64_(take(8)?)));
+                    word[c].push(u32_(take(4)?));
                 }
             }
-            rom.insert(
-                h,
-                Some(Arc::new(Body {
-                    rows,
-                    width,
-                    cst,
-                    word,
-                    n_words,
-                    val0,
-                    n_instrs,
-                    label,
-                })),
-            );
+            let body = Body {
+                rows,
+                width,
+                cst,
+                word,
+                n_words,
+                val0,
+                n_instrs,
+                label,
+            };
+            if body_id(&body) != h {
+                return Err(format!("body {pos} is stored under an id that is not its own"));
+            }
+            if rom.insert(h, Some(Arc::new(body))).is_some() {
+                return Err(format!("body {pos} is stored twice"));
+            }
+            order.push(h);
         }
-        rom
+        let (dig, positional) = rom_digest(&rom);
+        if positional != order {
+            return Err("the bodies are not in positional order".into());
+        }
+        if dig != want {
+            return Err("the ROM digest differs from its header".into());
+        }
+        Ok(rom)
+    }
+
+    /// The release key: the ROM digest, the release constant list, the prepared roots and the
+    /// shape table digest. The roots are a set: hashed sorted (by value) and deduplicated, so the
+    /// key does not follow the order the sweep's workers finished in.
+    pub(crate) fn release_key(
+        dig: &[u8; 32],
+        release: &[u64],
+        roots: &[Vec<u8>],
+        shape_digest: &[u8],
+    ) -> [u8; 32] {
+        let mut roots: Vec<&Vec<u8>> = roots.iter().collect();
+        roots.sort();
+        roots.dedup();
+        let mut kh = blake3::Hasher::new();
+        kh.update(b"design-b verifier key v2");
+        kh.update(dig);
+        kh.update(&(release.len() as u64).to_le_bytes());
+        for x in release {
+            kh.update(&x.to_le_bytes());
+        }
+        kh.update(&(roots.len() as u64).to_le_bytes());
+        for r in roots {
+            kh.update(&(r.len() as u64).to_le_bytes());
+            kh.update(r);
+        }
+        kh.update(shape_digest);
+        *kh.finalize().as_bytes()
     }
 
     fn hex(b: &[u8]) -> String {
@@ -4832,7 +4902,7 @@ pub(crate) mod tests {
         // `DBH_ROM_IN`: a ROM `DBH_ROM_OUT` wrote (closure only; no roots or constants then).
         let (ok, refused, roots, consts) = match std::env::var("DBH_ROM_IN") {
             Ok(path) => {
-                *rom.lock().unwrap() = load_rom(&path);
+                *rom.lock().unwrap() = load_rom(&path).expect("a release ROM");
                 (0, 0, Vec::new(), Default::default())
             }
             Err(_) => build_release_rom(&elf, &rom, &mask, workers, &heights, &blocks),
@@ -4912,19 +4982,7 @@ pub(crate) mod tests {
             .iter()
             .flat_map(|w| w.iter().map(canon).collect::<Vec<_>>())
             .collect();
-        let mut kh = blake3::Hasher::new();
-        kh.update(b"design-b verifier key v1");
-        kh.update(&dig);
-        kh.update(&(release.len() as u64).to_le_bytes());
-        for x in &release {
-            kh.update(&x.to_le_bytes());
-        }
-        kh.update(&(roots.len() as u64).to_le_bytes());
-        for r in &roots {
-            kh.update(r);
-        }
-        kh.update(&shape_digest);
-        let key = kh.finalize();
+        let key = release_key(&dig, &release, &roots, &shape_digest);
         println!(
             "DBH RELEASE ROM: specs ok {ok} refused {refused} | bodies {nb} (positional ids 0..{}) instrs {ni} cells {nc} \
              ({:.1} MB at 12 B) | build {build_s:.1}s on {workers} workers | rom digest {} | release words {} | \
@@ -4936,7 +4994,7 @@ pub(crate) mod tests {
             roots.len(),
             hex(&shape_digest),
             t1.elapsed().as_secs_f64(),
-            hex(key.as_bytes())
+            hex(&key)
         );
         let mut fam: HashMap<&'static str, (usize, u64)> = HashMap::new();
         for b in frozen.values().flatten() {
@@ -4951,12 +5009,14 @@ pub(crate) mod tests {
         if std::env::var("DBH_TWICE").is_ok_and(|v| v == "1") {
             let rom2: Rom = Mutex::new(HashMap::new());
             let w2 = (workers / 2).max(1);
-            build_release_rom(&elf, &rom2, &mask, w2, &heights, &blocks);
+            let (_, _, roots2, _) = build_release_rom(&elf, &rom2, &mask, w2, &heights, &blocks);
             let (dig2, _) = rom_digest(&rom2.lock().unwrap());
+            let key2 = release_key(&dig2, &release, &roots2, &shape_digest);
             println!(
-                "DBH RELEASE TWICE: digest {} on {w2} workers: {}",
+                "DBH RELEASE TWICE: digest {} KEY {} on {w2} workers: {}",
                 hex(&dig2),
-                if dig2 == dig { "EQUAL" } else { "DIFFERS" }
+                hex(&key2),
+                if (dig2, key2) == (dig, key) { "EQUAL" } else { "DIFFERS" }
             );
         }
         // Closure on every job.
@@ -5184,6 +5244,78 @@ mod release_rule_tests {
             derive(&[add(0, 7, 7)], 0, 0, &[], &mask, "mutant")
         });
         assert!(r.is_err());
+    }
+
+    /// A ROM file names each body by its own template id under the release digest: a body stored
+    /// under another body's id, a changed cell or a changed header digest is refused at load.
+    #[test]
+    fn rom_identity_is_checked_at_load() {
+        use super::tests::{load_rom, rom_digest, save_rom};
+        let mask = mult_mask();
+        let mut rom: HashMap<u128, Option<Arc<Body>>> = HashMap::new();
+        for seg in [vec![add(10, 7, 0)], vec![add(10, 7, 0), add(11, 10, 7)]] {
+            let (h, _, b) = derive(&seg, 0, 0, &[], &mask, "t");
+            assert_eq!(body_id(&b), h, "the id is the template's");
+            rom.insert(h, Some(Arc::new(b)));
+        }
+        let (dig, order) = rom_digest(&rom);
+        let dir = std::env::temp_dir().join(format!("dbrom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rom.bin");
+        let p = path.to_str().unwrap();
+        save_rom(p, &rom, &order);
+        let back = load_rom(p).expect("an honest ROM");
+        assert_eq!(rom_digest(&back).0, dig);
+        let bytes = std::fs::read(p).unwrap();
+        // Two bodies' stored ids swapped: each stored under the other's id.
+        let mut swapped = bytes.clone();
+        let first = 48;
+        let second = bytes
+            .windows(16)
+            .position(|w| w == order[1].to_le_bytes())
+            .unwrap();
+        swapped[first..first + 16].copy_from_slice(&order[1].to_le_bytes());
+        swapped[second..second + 16].copy_from_slice(&order[0].to_le_bytes());
+        std::fs::write(p, &swapped).unwrap();
+        let e = load_rom(p).err().expect("refused");
+        assert!(e.contains("not its own"), "{e}");
+        // One header digest byte changed.
+        let mut dig_changed = bytes.clone();
+        dig_changed[8] ^= 1;
+        std::fs::write(p, &dig_changed).unwrap();
+        let e = load_rom(p).err().expect("refused");
+        assert!(e.contains("digest differs"), "{e}");
+        // The last cell's constant changed (the id no longer matches the body).
+        let mut cell = bytes.clone();
+        let at = cell.len() - 12;
+        cell[at] ^= 1;
+        std::fs::write(p, &cell).unwrap();
+        assert!(load_rom(p).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The release key does not follow the order the sweep's workers met the prepared roots in
+    /// (two builds on different worker counts): any order, and a repeat, give one key.
+    #[test]
+    fn release_key_ignores_root_order() {
+        use super::tests::release_key;
+        let dig = [7u8; 32];
+        let release = [1u64, 2, 3];
+        let shape = [9u8; 32];
+        let roots: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i.wrapping_mul(37); 32]).collect();
+        let want = release_key(&dig, &release, &roots, &shape);
+        let mut rev = roots.clone();
+        rev.reverse();
+        assert_eq!(release_key(&dig, &release, &rev, &shape), want);
+        let mut rot = roots.clone();
+        rot.rotate_left(3);
+        rot.push(roots[2].clone());
+        assert_eq!(release_key(&dig, &release, &rot, &shape), want);
+        // A root changed, missing or added changes the key.
+        let mut other = roots.clone();
+        other[4][0] ^= 1;
+        assert_ne!(release_key(&dig, &release, &other, &shape), want);
+        assert_ne!(release_key(&dig, &release, &roots[1..], &shape), want);
     }
 
     /// The schedule's segments tile the program; overlapping write ranges and a gap at the
