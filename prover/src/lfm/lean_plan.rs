@@ -1554,6 +1554,280 @@ pub fn tier_key_census(
     ))
 }
 
+/// ★ Design B change U, the release's tier file builder ([`crate::lfm::designb_tier`]): every
+/// statement's level-1 tier (level 1's rows by chip by the count pass under the strict release
+/// verifier key, its shape as the verifier's key path builds it), each new tier's chain derived,
+/// admitted and committed once.
+#[cfg(not(feature = "blake2b-320"))]
+pub struct TierBuilder {
+    compression: crate::lfm::last_level::ProofCompression,
+    entries: Vec<crate::lfm::designb_tier::TierEntry>,
+    seen: std::collections::BTreeSet<Vec<u8>>,
+    /// Every statement's level-1 rows by chip (the ceilings' input).
+    totals: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]>,
+    /// The last statement's plan: the synthetic ceilings' (its identity enters no upper level).
+    anchor: Option<WhirBlockPlan>,
+}
+
+#[cfg(not(feature = "blake2b-320"))]
+impl TierBuilder {
+    /// A builder under compression `code` (the cli's `--compression`).
+    pub fn new(code: u8) -> Result<Self, String> {
+        if !crate::lfm::designb_tier::TIER_KEY {
+            return Err("the tier file is built by a change-U build (feature tier-key)".into());
+        }
+        Ok(Self {
+            compression: crate::lfm::last_level::ProofCompression::from_compression_code(code)?,
+            entries: Vec::new(),
+            seen: Default::default(),
+            totals: Vec::new(),
+            anchor: None,
+        })
+    }
+
+    /// The tier of level-1 rows `totals` on `plan`, its chain built when new: `(new, tier rows)`.
+    fn add_totals(
+        &mut self,
+        plan: &WhirBlockPlan,
+        totals: [usize; crate::lfm::compiler::NUM_CHIPS],
+    ) -> Result<(bool, u64), String> {
+        let (_rows, build) =
+            super::super::levels::level1_shape_for_tiers(plan, totals, self.compression)?;
+        let tier = crate::lfm::designb_tier::level1_tier(&build.artifacts);
+        let bytes = crate::lfm::designb_tier::tier_bytes(&tier);
+        let rows = crate::lfm::designb_tier::tier_rows(&tier);
+        if self.seen.contains(&bytes) {
+            return Ok((false, rows));
+        }
+        let entry = super::super::levels::designb_tier_entry(plan, totals, self.compression)?;
+        if entry.l1 != tier {
+            return Err("the tier chain's level-1 tier is not the shape's".into());
+        }
+        self.seen.insert(bytes);
+        self.entries.push(entry);
+        Ok((true, rows))
+    }
+
+    /// `statement`'s level-1 rows by chip recorded for the ceilings, no tier built.
+    pub fn add_totals_only(
+        &mut self,
+        elf: &[u8],
+        statement: BlockStatement<'_>,
+        key: &crate::lfm::verifier_key::VerifierKey,
+    ) -> Result<(), String> {
+        let (plan, totals) = level1_totals(elf, statement, key)?;
+        self.totals.push(totals);
+        self.anchor = Some(plan);
+        Ok(())
+    }
+
+    /// Ceiling tiers over every statement added so far: the prefix maxima of their rows by chip
+    /// (statements ordered by total rows; each prefix's componentwise maximum), then `rungs` rungs
+    /// above the largest, each 2^(1/4) more on every chip; of those, the ones of shard
+    /// `shard.0` of `shard.1` (by index). Each new tier's chain is built.
+    /// Returns `(candidates, new tiers)`.
+    pub fn ceilings(
+        &mut self,
+        rungs: u32,
+        shard: (usize, usize),
+    ) -> Result<(usize, usize), String> {
+        let plan = self
+            .anchor
+            .take()
+            .ok_or("no statement added: no plan for the ceilings")?;
+        let mut order = self.totals.clone();
+        order.sort_by_key(|t| t.iter().sum::<usize>());
+        let mut candidates: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> = Vec::new();
+        let mut m = [0usize; crate::lfm::compiler::NUM_CHIPS];
+        for t in &order {
+            for (a, &b) in m.iter_mut().zip(t) {
+                *a = (*a).max(b);
+            }
+            if candidates.last() != Some(&m) {
+                candidates.push(m);
+            }
+        }
+        for k in 1..=rungs {
+            let f = 2f64.powf(f64::from(k) / 4.0);
+            candidates.push(m.map(|x| (x as f64 * f).ceil() as usize));
+        }
+        let mut new = 0;
+        for (_, c) in candidates
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % shard.1.max(1) == shard.0)
+        {
+            match self.add_totals(&plan, *c) {
+                Ok((true, _)) => new += 1,
+                Ok((false, _)) => {}
+                Err(e) => eprintln!("TIERBUILD ceiling {c:?} ERROR {e}"),
+            }
+        }
+        self.anchor = Some(plan);
+        Ok((candidates.len(), new))
+    }
+
+    /// `statement`'s tier, its chain built when the tier is new: `(new, tier rows, seconds)`.
+    pub fn add(
+        &mut self,
+        elf: &[u8],
+        statement: BlockStatement<'_>,
+        key: &crate::lfm::verifier_key::VerifierKey,
+    ) -> Result<(bool, u64, f64), String> {
+        let t = Instant::now();
+        let (plan, totals) = level1_totals(elf, statement, key)?;
+        let (new, rows) = self.add_totals(&plan, totals)?;
+        self.totals.push(totals);
+        self.anchor = Some(plan);
+        Ok((new, rows, t.elapsed().as_secs_f64()))
+    }
+
+    /// The entries so far.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no entry is built yet.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The tier file's bytes.
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        let (stop, last) = (self.compression.stop(), self.compression.last());
+        Ok(crate::lfm::designb_tier::TierFile::new(
+            crate::lfm::designb_tier::TierFile::rule(stop, last),
+            self.entries,
+        )?
+        .to_bytes())
+    }
+}
+
+/// Refusal tests of design B change U: `file` with `statement`'s tier entry changed by `mode`
+/// (`drop`: the entry removed; `root`: a byte of its last closing root flipped, its last identity
+/// kept; `rootid`: the same flip with the last identity recomputed from the shape and the flipped
+/// roots; `swap`: the entry's chain replaced by another entry's). Compression `code`.
+#[cfg(not(feature = "blake2b-320"))]
+pub fn tier_tamper(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    key: &crate::lfm::verifier_key::VerifierKey,
+    file: &[u8],
+    mode: &str,
+    code: u8,
+) -> Result<Vec<u8>, String> {
+    use crate::lfm::designb_tier::{TierFile, level1_tier};
+    let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
+    let (plan, totals) = level1_totals(elf, statement, key)?;
+    let (_rows, build) = super::super::levels::level1_shape_for_tiers(&plan, totals, compression)?;
+    let tier = level1_tier(&build.artifacts);
+    let mut f = TierFile::from_bytes(file)?;
+    let i = f
+        .entries
+        .iter()
+        .position(|e| e.l1 == tier)
+        .ok_or("the statement's tier is not in the file")?;
+    match mode {
+        "drop" => {
+            f.entries.remove(i);
+        }
+        "root" | "rootid" => {
+            let e = &mut f.entries[i];
+            e.last_roots[0][0] ^= 1;
+            if mode == "rootid" {
+                let last = compression.last();
+                let levers = super::super::levels::levers_bound(
+                    last,
+                    super::super::levels::ChainKind::TierClosing,
+                    usize::from(e.levels),
+                    true,
+                );
+                let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+                let s = &e.last;
+                let b3l = crate::lfm::b3l_tables::B3lShape {
+                    rounds: u(&s.b3l[0]),
+                    heads: u(&s.b3l[1]),
+                    muxes: u(&s.b3l[2]),
+                    caps: u(&s.b3l[3]),
+                    cap_reads: u(&s.b3l[4]),
+                    ..Default::default()
+                };
+                let a = crate::lfm::wlfm::closing_artifacts_from_shape(
+                    s.lfm_chunks.iter().map(|c| u(c)).collect(),
+                    b3l,
+                    last.rate,
+                    levers,
+                    s.rounds,
+                    e.last_roots.clone(),
+                )?;
+                *e.upper_ids.last_mut().ok_or("no upper level")? = a.program_id;
+            }
+        }
+        "swap" => {
+            let j = (0..f.entries.len())
+                .filter(|&j| j != i && f.entries[j].levels == f.entries[i].levels)
+                .min_by_key(|&j| i.abs_diff(j))
+                .ok_or("no other entry of the same depth")?;
+            let other = f.entries[j].clone();
+            let e = &mut f.entries[i];
+            e.upper_ids = other.upper_ids;
+            e.last = other.last;
+            e.last_roots = other.last_roots;
+        }
+        m => return Err(format!("unknown tamper mode {m}")),
+    }
+    Ok(TierFile::new(f.rule, f.entries)?.to_bytes())
+}
+
+/// Merges tier files built in shards: one entry a tier, a tier built twice must have the same
+/// chain (a check of the builds), the same chain rule in every file.
+#[cfg(not(feature = "blake2b-320"))]
+pub fn merge_tier_files(files: &[Vec<u8>]) -> Result<(Vec<u8>, usize), String> {
+    use crate::lfm::designb_tier::TierFile;
+    let mut rule = None;
+    let mut entries = Vec::new();
+    for bytes in files {
+        let f = TierFile::from_bytes(bytes)?;
+        match &rule {
+            None => rule = Some(f.rule.clone()),
+            Some(r) if *r != f.rule => return Err("tier files of two chain rules".into()),
+            _ => {}
+        }
+        entries.extend(f.entries);
+    }
+    let all = entries.len();
+    let f = TierFile::new(rule.ok_or("no tier file")?, entries)?;
+    let _ = all;
+    let n = f.entries.len();
+    Ok((f.to_bytes(), n))
+}
+
+/// `statement`'s plan under the strict release verifier key and level 1's rows by chip by the
+/// count pass.
+#[cfg(not(feature = "blake2b-320"))]
+fn level1_totals(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    key: &crate::lfm::verifier_key::VerifierKey,
+) -> Result<(WhirBlockPlan, [usize; crate::lfm::compiler::NUM_CHIPS]), String> {
+    let format = BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let plan = super::super::levels::level_plan_with(
+        elf.into(),
+        &opts,
+        &format,
+        statement,
+        PreparedRootsFrom::Verifier(KeyMode::Strict(key)),
+        Some(super::super::merkle_cap::CapMux::Packed),
+        false,
+    )?;
+    let _ = take_plan_split();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let counts = plan.count_parts(PartsOf::Closed, workers)?;
+    let pieces = super::super::pieces::plan_pieces(&counts, plan.closed_block_builder().b3_lean())?;
+    Ok((plan, pieces.totals))
+}
+
 /// [`compare_key_rows`] under `blake2b-320`: design B's key path is the BLAKE3 build's.
 #[cfg(feature = "blake2b-320")]
 pub fn compare_key_rows(

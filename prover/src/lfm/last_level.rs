@@ -663,10 +663,26 @@ pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 /// 11 in a build with the canonical tier rule (`canon-tiers`): the tier rule
 /// is a rule of the version, so each build refuses the other's file by name
 /// ([`earlier_format_refusal`]).
-pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::wlfm::canon_tiers::CANON_TIERS {
+pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_KEY {
+    LAST_FILE_VERSION_TIER_KEY
+} else if super::wlfm::canon_tiers::CANON_TIERS {
     11
 } else {
     10
+};
+
+/// [`LAST_FILE_VERSION_COMPRESSION`] under design B change U (feature `tier-key`,
+/// [`super::designb_tier`]): level 1's identity a published word, levels 2 on closing levels from
+/// the release's tier file, one point set. A build with and a build without the change refuse
+/// each other's file by name ([`earlier_format_refusal`]).
+pub const LAST_FILE_VERSION_TIER_KEY: u8 = 20;
+
+/// The canonical-tier version a change-U build refuses, and the change-U version a canonical-tier
+/// build refuses, by name.
+const LAST_FILE_VERSION_OTHER_U: u8 = if super::designb_tier::TIER_KEY {
+    11
+} else {
+    LAST_FILE_VERSION_TIER_KEY
 };
 
 /// [`LAST_FILE_VERSION_COMPRESSION`] of the build with the other tier rule.
@@ -794,10 +810,20 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// layout (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED`]);
 /// 0x87 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
 pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
-    | if super::wlfm::canon_tiers::CANON_TIERS {
+    | if super::designb_tier::TIER_KEY {
+        LAST_FILE_VERSION_TIER_KEY
+    } else if super::wlfm::canon_tiers::CANON_TIERS {
         7
     } else {
         6
+    };
+
+/// [`CLUSTER_COMPRESSION_FILE_VERSION`] of the build on the other side of design B change U.
+const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_U: u8 = CLUSTER_FILE_VERSIONS
+    | if super::designb_tier::TIER_KEY {
+        7
+    } else {
+        LAST_FILE_VERSION_TIER_KEY
     };
 
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`] of the build with the other tier rule.
@@ -865,6 +891,22 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    if super::wlfm::canon_tiers::CANON_TIERS
+        && matches!(
+            version,
+            LAST_FILE_VERSION_OTHER_U | CLUSTER_COMPRESSION_FILE_VERSION_OTHER_U
+        )
+    {
+        let (made, this) = if super::designb_tier::TIER_KEY {
+            ("without", "with")
+        } else {
+            ("with", "without")
+        };
+        return Some(format!(
+            "block proof version {version:#x}: made {made} design B change U (levels 2 on by \
+             tier key); this verifier is built {this} it"
+        ));
+    }
     if matches!(
         version,
         LAST_FILE_VERSION_COMPRESSION_PACK_SHARED | CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED
@@ -1073,7 +1115,13 @@ pub(crate) fn compression_file(
         .zip(&run.digested_points)
         .map(|(level, points)| super::wlfm::compress_group_points(&level.build.artifacts, points))
         .collect::<Result<Vec<_>, _>>()?;
-    if points.len() + 1 != run.proofs.len() {
+    // Design B change U: level 1 is the one digested level (levels 2 on are closing levels).
+    let digested_levels = if super::designb_tier::TIER_KEY {
+        1
+    } else {
+        run.proofs.len().saturating_sub(1)
+    };
+    if points.len() != digested_levels || run.proofs.len() < 2 {
         return Err("the compression file needs the points of every digested level".into());
     }
     let mut file = LAST_FILE_MAGIC.to_vec();
@@ -1092,7 +1140,19 @@ pub(crate) fn compression_file(
         .iter()
         .map(|(_, word)| *word)
         .collect();
-    if digests.len() != points.len() * super::wlfm_leg::DIGEST_PUBLIC_WORDS {
+    // Design B change U: one point set (level 1's), then level 1's identity after its digest.
+    let id_words = if super::designb_tier::TIER_KEY {
+        if points.len() != 1 {
+            return Err(format!(
+                "a tier chain's file carries level 1's points alone, not {} sets",
+                points.len()
+            ));
+        }
+        super::designb_tier::ID_WORDS
+    } else {
+        0
+    };
+    if digests.len() != points.len() * super::wlfm_leg::DIGEST_PUBLIC_WORDS + id_words {
         return Err("missing digested level words".into());
     }
     file.extend_from_slice(&encode_wrap(&run.plan, final_level, final_proof, &digests)?);

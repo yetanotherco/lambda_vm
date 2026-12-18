@@ -3167,6 +3167,19 @@ pub(crate) struct ShapeFacts {
     pub(crate) config: ChainConfig,
 }
 
+/// Design B change U: `rows`' chunk lists (every LFM group's, in [`table_rows`]' order) and lean
+/// shape under the canonical-tier mode `m` and `cuts`: a level's tier as [`table_rows`] cuts it.
+pub(crate) fn chunks_under(
+    m: canon_tiers::Mode,
+    rows: &ProgramRows,
+    cuts: &ChipCuts,
+) -> (Vec<Vec<usize>>, B3lShape) {
+    canon_tiers::trial(m, || {
+        let (_, lfm, b3l) = table_rows(rows, chunk_log(), cuts);
+        (lfm, b3l)
+    })
+}
+
 /// [`wlfm_shape`]'s table shapes, counts, config and groups, without building a table's AIR:
 /// each table's trace width is its kind's ([`table_kind`]), learned once per process from an
 /// AIR set over one-row tables of the same kinds. The same arithmetic on the same rows as

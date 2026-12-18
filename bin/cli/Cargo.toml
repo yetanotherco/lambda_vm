@@ -26,6 +26,7 @@ env_logger = "0.11"
 [features]
 # PoC (Design B): the canonical tier layout (prover and verifier alike).
 canon-tiers = ["prover/canon-tiers"]
+tier-key = ["prover/tier-key"]
 test-faults = ["prover/test-faults"]
 # Route 2, B7a prototype only (see prover/Cargo.toml); never in a shipped binary.
 r2-fault = ["prover/r2-fault"]

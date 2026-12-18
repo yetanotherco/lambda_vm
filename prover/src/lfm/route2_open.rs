@@ -1450,6 +1450,10 @@ pub(crate) fn emit_checkpoints_beyond_gamma(
 /// one reader and refused by another (three card arms were lost to two lists).
 #[cfg(feature = "r2-fault")]
 pub(crate) const R2_FAULT_WORDS: &[&str] = &[
+    // Design B change U (tierkey lane): the verifier expects level 1's identity with one bit
+    // flipped in the final proof's published words (an honest proof must then be refused: the
+    // identity cells are part of the verified statement).
+    "tier-id-flip",
     // D13 piece 4 (lane r2e2e-26): the `-chain` front's sponge reads a SECOND hinted seed (25 arena
     // words after the descriptor), not descriptor v5's hashed FRONT cells. `front-shadow-seed`: the
     // shadow is the honest seed with cv[0] + 1 (the bound digest unchanged; must FAIL at level 1:

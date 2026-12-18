@@ -71,20 +71,52 @@ pub(crate) const RULE: [Tier; 14] = [
 ];
 
 /// What the format functions cut a level's tables to.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Natural,
     Tier(usize),
+    /// Design B change U: a stated shape ([`stated`]): level 1 padded to the release's least
+    /// covering tier ([`crate::lfm::designb_tier::TierFile::cover`]).
+    Stated(usize),
+}
+
+/// Design B change U: a level's stated chunks (every LFM group's list in [`super::table_rows`]'
+/// order, the lean tables' shape), registered once a process ([`register_stated`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stated {
+    pub(crate) lfm: Vec<Vec<usize>>,
+    pub(crate) b3l: B3lShape,
+}
+
+/// Every stated shape of the process, by [`Mode::Stated`]'s index.
+static STATED: Mutex<Vec<std::sync::Arc<Stated>>> = Mutex::new(Vec::new());
+
+/// The index of `s` among the process's stated shapes (registered if new).
+pub(crate) fn register_stated(s: Stated) -> usize {
+    let mut g = STATED.lock().expect("stated");
+    if let Some(i) = g.iter().position(|x| **x == s) {
+        return i;
+    }
+    g.push(std::sync::Arc::new(s));
+    g.len() - 1
+}
+
+/// Stated shape `i`.
+fn stated(i: usize) -> std::sync::Arc<Stated> {
+    std::sync::Arc::clone(&STATED.lock().expect("stated")[i])
 }
 
 type Key = ([usize; NUM_CHIPS], bool);
+
+/// A choice: the level configuration it was made under and its mode.
+type Choice = (String, Mode);
 
 /// The chosen tier of every level program seen, by its rows, with the complete level
 /// configuration it was chosen under ([`crate::lfm::levels`]' `canon_choose`: stop, index, chain
 /// kind, rate, levers with their cuts, round form, lean tail). The same rows prepared under
 /// another configuration are chosen again (the entry replaced), so a long-lived process picks
 /// what a fresh one does.
-static CHOICE: Mutex<BTreeMap<Key, (String, usize)>> = Mutex::new(BTreeMap::new());
+static CHOICE: Mutex<BTreeMap<Key, Choice>> = Mutex::new(BTreeMap::new());
 /// Signalled on every [`record`] (a shape read waiting for its level's choice).
 static CHOSEN: Condvar = Condvar::new();
 /// How long a shape read waits for its level's choice before it refuses.
@@ -117,11 +149,11 @@ fn mode(rows: &ProgramRows) -> Mode {
     let (g, _) = CHOSEN
         .wait_timeout_while(g, CHOICE_WAIT, |m| !m.contains_key(&k))
         .expect("choice");
-    let found = g.get(&k).map(|&(_, i)| i);
+    let found = g.get(&k).map(|&(_, m)| m);
     // Released before a refusal, so the panic does not poison the choices.
     drop(g);
     match found {
-        Some(i) => Mode::Tier(i),
+        Some(m) => m,
         None => panic!(
             "canon tiers: no tier chosen for a level's rows (a shape read before its level's choice)"
         ),
@@ -154,7 +186,15 @@ pub(crate) fn in_trial() -> bool {
 /// The tier already fixed for `rows` under the level configuration `config`, if any.
 pub(crate) fn chosen(rows: &ProgramRows, config: &str) -> Option<usize> {
     match CHOICE.lock().expect("choice").get(&key(rows)) {
-        Some((c, i)) if c == config => Some(*i),
+        Some((c, Mode::Tier(i))) if c == config => Some(*i),
+        _ => None,
+    }
+}
+
+/// The mode already fixed for `rows` under `config`, if any (a tier or a stated shape).
+pub(crate) fn chosen_mode(rows: &ProgramRows, config: &str) -> Option<Mode> {
+    match CHOICE.lock().expect("choice").get(&key(rows)) {
+        Some((c, m)) if c == config => Some(*m),
         _ => None,
     }
 }
@@ -169,10 +209,16 @@ pub(crate) fn trial<T>(m: Mode, f: impl FnOnce() -> T) -> T {
 
 /// Publishes tier `i` for `rows` under `config` (replacing a choice made under another).
 pub(crate) fn record(rows: &ProgramRows, config: String, i: usize) {
+    record_mode(rows, config, Mode::Tier(i));
+}
+
+/// Publishes mode `m` for `rows` under `config` (a tier, or under design B change U a stated
+/// shape).
+pub(crate) fn record_mode(rows: &ProgramRows, config: String, m: Mode) {
     CHOICE
         .lock()
         .expect("choice")
-        .insert(key(rows), (config, i));
+        .insert(key(rows), (config, m));
     CHOSEN.notify_all();
 }
 
@@ -498,6 +544,7 @@ pub(super) fn lfm_lists(
     let t = match mode(rows) {
         Mode::Natural => return None,
         Mode::Tier(i) => RULE[i],
+        Mode::Stated(i) => return Some(stated(i).lfm.iter().cloned().map(Some).collect()),
     };
     let padded = crate::lfm::layout::padded_rows;
     let r = reference(rows);
@@ -561,6 +608,15 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
     let t = match mode(rows) {
         Mode::Natural => return,
         Mode::Tier(i) => RULE[i],
+        Mode::Stated(i) => {
+            let st = stated(i);
+            shape.rounds = st.b3l.rounds.clone();
+            shape.heads = st.b3l.heads.clone();
+            shape.muxes = st.b3l.muxes.clone();
+            shape.caps = st.b3l.caps.clone();
+            shape.cap_reads = st.b3l.cap_reads.clone();
+            return;
+        }
     };
     let r = reference(rows);
     // Round tables: the full chunks, the remainder rounded up to 2^q pieces (`None`: as they are).

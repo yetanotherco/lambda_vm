@@ -7,6 +7,9 @@ license.workspace = true
 [features]
 # PoC (Design B): the canonical tier layout of every level program (src/lfm/wlfm/canon_tiers.rs).
 canon-tiers = []
+# PoC (Design B change U): levels 2 on bound by tier key (src/lfm/designb_tier.rs); a file format of
+# its own (the level-1 identity a public word, levels 2 on closing stacks from the release key).
+tier-key = ["canon-tiers"]
 # PoC: the WHIR hash (see crypto/src/hash/blake2b.rs).
 blake2b-256 = ["stark/blake2b-256", "multilinear/blake2b-256", "crypto/blake2b-256"]
 blake2b-320 = ["stark/blake2b-320", "multilinear/blake2b-320", "crypto/blake2b-320"]

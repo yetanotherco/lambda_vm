@@ -286,6 +286,111 @@ fn main() {
             std::fs::write(&args[4], out).expect("keys out");
             println!("SUMMARY tierkey distinct {}", keys.len());
         }
+        Some("tierbuild") => {
+            // `lean_plan tierbuild <verifier key> <jobs.tsv> <compression> <out>`: design B change
+            // U's tier file over every statement (a change-U build, feature tier-key).
+            let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
+                .expect("a verifier key");
+            let jobs = std::fs::read_to_string(&args[3]).expect("jobs");
+            let code: u8 = args[4].parse().expect("a compression code");
+            let mut builder = lean_plan::TierBuilder::new(code).expect("a tier builder");
+            let mut elfs: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut failed = 0usize;
+            // TIER_SHARD=i/n: the statements (or the ceiling candidates) of index i mod n.
+            let shard: (usize, usize) = std::env::var("TIER_SHARD")
+                .ok()
+                .and_then(|v| {
+                    let (a, b) = v.split_once('/')?;
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                })
+                .unwrap_or((0, 1));
+            // TIER_CEIL=<rungs>: the ceilings pass (every statement's rows read, only the ceiling
+            // candidates of this shard built).
+            let ceil: Option<u32> = std::env::var("TIER_CEIL").ok().and_then(|v| v.parse().ok());
+            for (k, line) in jobs.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+                if ceil.is_none() && k % shard.1.max(1) != shard.0 {
+                    continue;
+                }
+                let f: Vec<&str> = line.split('\t').collect();
+                let (b, elf_path, proof) = (f[0], f[1], f[2]);
+                let elf = elfs
+                    .entry(elf_path.to_string())
+                    .or_insert_with(|| std::fs::read(elf_path).expect("the ELF reads"))
+                    .clone();
+                let bytes = std::fs::read(proof).expect("the proof reads");
+                let st = match lean_plan::statement_of_published(&bytes) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        failed += 1;
+                        println!("TIERBUILD {b} ERROR statement {e}");
+                        continue;
+                    }
+                };
+                if ceil.is_some() {
+                    if let Err(e) = builder.add_totals_only(&elf, st.view(), &vk) {
+                        failed += 1;
+                        println!("TIERBUILD {b} ERROR {e}");
+                    }
+                    continue;
+                }
+                match builder.add(&elf, st.view(), &vk) {
+                    Ok((new, rows, s)) => println!(
+                        "TIERBUILD {b} {} rows {rows} s {s:.3} entries {}",
+                        if new { "NEW" } else { "seen" },
+                        builder.len()
+                    ),
+                    Err(e) => {
+                        failed += 1;
+                        println!("TIERBUILD {b} ERROR {e}");
+                    }
+                }
+            }
+            let observed = builder.len();
+            if let Some(rungs) = ceil {
+                let (candidates, ceilings) = builder.ceilings(rungs, shard).expect("the ceilings");
+                println!(
+                    "TIERBUILD ceilings: {candidates} candidates ({rungs} rungs above the maximum), {ceilings} new tiers in shard {shard:?}; observed tiers {observed}"
+                );
+            }
+            let n = builder.len();
+            let out = builder.finish().expect("the tier file");
+            std::fs::write(&args[5], &out).expect("the tier file writes");
+            println!(
+                "SUMMARY tierbuild entries {n} bytes {} failed {failed} blake3 {}",
+                out.len(),
+                blake3::hash(&out).to_hex()
+            );
+        }
+        Some("tiertamper") => {
+            // `lean_plan tiertamper <verifier key> <elf> <proof> <tiers in> <mode> <out>`: the refusal
+            // tests' tier files (compression 4).
+            let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
+                .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let bytes = std::fs::read(&args[4]).expect("the proof reads");
+            let st = lean_plan::statement_of_published(&bytes).expect("a statement");
+            let file = std::fs::read(&args[5]).expect("the tier file reads");
+            let out = lean_plan::tier_tamper(&elf, st.view(), &vk, &file, &args[6], 4)
+                .expect("the tampered file");
+            std::fs::write(&args[7], &out).expect("writes");
+            println!("TIERTAMPER {} -> {} bytes", args[6], out.len());
+        }
+        Some("tiermerge") => {
+            // `lean_plan tiermerge <out> <in>...`: one tier file of shards' files.
+            let files: Vec<Vec<u8>> = args[3..]
+                .iter()
+                .map(|p| std::fs::read(p).expect("a tier file reads"))
+                .collect();
+            let (out, n) = lean_plan::merge_tier_files(&files).expect("the merge");
+            std::fs::write(&args[2], &out).expect("the merged file writes");
+            println!(
+                "SUMMARY tiermerge entries {n} bytes {} blake3 {}",
+                out.len(),
+                blake3::hash(&out).to_hex()
+            );
+        }
         Some("l2diff") => {
             // `lean_plan l2diff <verifier key> <elf> <proof a> <proof b>`: level 2's programs of
             // two statements, position by position.

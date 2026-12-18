@@ -230,6 +230,12 @@ pub(crate) enum ChainKind {
     FixedClosing,
     /// The same inner chain with a separate opening of the final instruction prefix.
     FixedClosingHost,
+    /// ★ Design B change U ([`super::designb_tier`], feature `tier-key`): the levels above a
+    /// digested level 1. Every non-last level on one closing stack ([`WlfmPrep::Closing`]), the
+    /// last host-verified on its closing roots ([`WlfmPrep::ClosingHost`]); the keyed cuts and
+    /// today's chain's lean tails and wrap rule; level 1's identity reaches them as published
+    /// cells, so each level is a function of level 1's tier alone.
+    TierClosing,
     /// The tests' unbound chain: [`levers_for`]'s, no cut.
     Unbound,
 }
@@ -251,14 +257,23 @@ impl ChainKind {
     pub(crate) fn statement(self) -> Option<multilinear::whir_commit::Commitment> {
         match self {
             Self::Bound(id) => Some(id),
-            Self::FixedClosing | Self::FixedClosingHost | Self::Unbound => None,
+            Self::FixedClosing | Self::FixedClosingHost | Self::TierClosing | Self::Unbound => None,
         }
     }
 
     /// The kind of the level above a level whose artifacts are `child`: bound to the child's
     /// statement when it is bound; the fixed chain when the child is on a closing stack (only the
     /// fixed chain prepares one, [`levers_bound`]); otherwise unbound.
+    ///
+    /// Under design B change U ([`super::designb_tier::TIER_KEY`]) the level above a digested level
+    /// and above a closing level is [`Self::TierClosing`]: route 2's fixed chain is refused in
+    /// such a build ([`fixed_statement_decision`]), so a closing level is a tier chain's.
     pub(crate) fn after(child: &super::wlfm::WlfmArtifacts) -> Self {
+        if super::designb_tier::TIER_KEY
+            && matches!(child.prep, WlfmPrep::Digested | WlfmPrep::Closing)
+        {
+            return Self::TierClosing;
+        }
         match child.bound {
             Some(id) => Self::Bound(id),
             None if child.prep == WlfmPrep::Closing => Self::FixedClosing,
@@ -320,6 +335,13 @@ pub(crate) fn fixed_statement_decision(
     governed: bool,
     statement: crate::block_whir::BlockStatement<'_>,
 ) -> Result<(), String> {
+    if super::designb_tier::TIER_KEY {
+        return Err(
+            "route 2's fixed chain is not in a design B change U build (feature tier-key): \
+             its closing levels would read as a tier chain's"
+                .into(),
+        );
+    }
     if !governed {
         return Err("route 2 does not govern this statement (its reason is above)".into());
     }
@@ -389,7 +411,7 @@ pub(crate) fn levers_bound(
     #[cfg(not(test))]
     let statement_only = false;
     let cut = match kind {
-        ChainKind::Bound(_) => true,
+        ChainKind::Bound(_) | ChainKind::TierClosing => true,
         ChainKind::FixedClosing | ChainKind::FixedClosingHost => !statement_only,
         ChainKind::Unbound => false,
     };
@@ -495,6 +517,15 @@ pub(crate) fn fixed_level1_shape(plan: &WhirBlockPlan) -> Result<(Vec<u8>, Vec<u
 /// [`levers_bound`] before its keyed cuts.
 fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLevers {
     match kind {
+        // Design B change U: one closing stack a level, the last host-verified on its roots.
+        ChainKind::TierClosing if !is_last => WlfmLevers {
+            prep: WlfmPrep::Closing,
+            ..level_levers()
+        },
+        ChainKind::TierClosing => WlfmLevers {
+            prep: WlfmPrep::ClosingHost,
+            ..levers_for(last, true)
+        },
         ChainKind::Bound(_) if !is_last => WlfmLevers {
             prep: WlfmPrep::Digested,
             ..level_levers()
@@ -815,7 +846,7 @@ pub(crate) fn inadmissible_for_test(program: LfmProgram) -> LfmProgram {
 pub(crate) fn wrap_min_level(kind: ChainKind) -> usize {
     match kind {
         ChainKind::FixedClosing | ChainKind::FixedClosingHost => FIXED_DEPTH3_LEVEL,
-        ChainKind::Bound(_) | ChainKind::Unbound => 2,
+        ChainKind::Bound(_) | ChainKind::TierClosing | ChainKind::Unbound => 2,
     }
 }
 
@@ -1024,7 +1055,7 @@ fn canon_choose(
     };
     // The choice reads every one of these: the cache is keyed by all of them.
     let config = canon_config(stop, index, last, kind, rate, levers, rounds, &rows);
-    if ct::chosen(&rows, &config).is_some() {
+    if ct::chosen_mode(&rows, &config).is_some() {
         return Ok(());
     }
     let t0 = std::time::Instant::now();
@@ -1096,7 +1127,13 @@ fn canon_choose(
             (k.3, Some(k))
         }
     };
-    ct::record(&rows, config, i);
+    // Design B change U: level 1 on a covered tier, else padded to the least covering one.
+    let m = if super::designb_tier::TIER_KEY && index == 1 && matches!(kind, ChainKind::Bound(_)) {
+        tier_cover(&rows, &levers, rounds, i)?
+    } else {
+        Mode::Tier(i)
+    };
+    ct::record_mode(&rows, config, m);
     eprintln!(
         "CANON-TIERS level {index}: {}{} (natural groups {ng} polys {np} last {nl}; chosen in {:.1} ms)",
         ct::RULE[i].tag,
@@ -1106,6 +1143,111 @@ fn canon_choose(
         t0.elapsed().as_secs_f64() * 1e3
     );
     Ok(())
+}
+
+/// ★ Design B change U: level 1's mode on the release's tier file. Its tier under the canonical
+/// rule's choice `i` when the file has it (or when no file is set: the release's builder reads
+/// natural tiers); else the least entry whose chunks hold every LFM group's and every lean
+/// family's rows under the same round form ([`super::designb_tier::TierFile::cover`]), as a stated
+/// shape: the prover pads, and the verifier, deriving the same rows, makes the same choice. A
+/// block no entry covers is refused by name (the release must add a ceiling tier above it).
+fn tier_cover(
+    rows: &super::wlfm::ProgramRows,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+    i: usize,
+) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    use super::compiler::chip;
+    use super::designb_tier::{TierNeeds, tier_bytes};
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    let Some(file) = super::designb_tier::release_tiers()? else {
+        return Ok(Mode::Tier(i));
+    };
+    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts);
+    let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
+    let tier = super::route2_key::LastShape {
+        lfm_chunks: lfm.iter().map(|c| v(c)).collect(),
+        b3l: [
+            v(&b3l.rounds),
+            v(&b3l.heads),
+            v(&b3l.muxes),
+            v(&b3l.caps),
+            v(&b3l.cap_reads),
+            v(b3l.b2l_rounds()),
+            v(b3l.b2l_heads()),
+        ],
+        rounds,
+    };
+    if file.lookup(&tier).is_ok() {
+        return Ok(Mode::Tier(i));
+    }
+    // What a covering tier must hold: each LFM group's rows (the range group's natural chunks)
+    // and each lean family's (the round rows as the natural shape cuts them).
+    let (natural_lfm, natural_b3l) = super::wlfm::chunks_under(Mode::Natural, rows, &levers.cuts);
+    let groups = [
+        Some(chip::CONST),
+        Some(chip::BALU),
+        Some(chip::XALU),
+        Some(chip::SELECT),
+        Some(chip::BITDEC),
+        Some(chip::LANES),
+        Some(chip::HINT),
+        Some(chip::PUBLIC),
+        None,
+    ];
+    if natural_lfm.len() != groups.len() {
+        return Err(format!(
+            "a level-1 program of {} LFM groups, the tier rule's {}",
+            natural_lfm.len(),
+            groups.len()
+        ));
+    }
+    let sum = |l: &[usize]| l.iter().map(|&n| n as u64).sum::<u64>();
+    let needs = TierNeeds {
+        lfm: groups
+            .iter()
+            .zip(&natural_lfm)
+            .map(|(c, natural)| c.map_or_else(|| sum(natural), |c| rows.real[c] as u64))
+            .collect(),
+        lean: [
+            sum(&natural_b3l.rounds),
+            rows.real[chip::B3L] as u64,
+            rows.real[chip::MUX] as u64,
+            rows.real[chip::CAP] as u64,
+            rows.real[chip::CAP_READ] as u64,
+            sum(natural_b3l.b2l_rounds()),
+            sum(natural_b3l.b2l_heads()),
+        ],
+        rounds,
+    };
+    let entry = file.cover(&needs).ok_or_else(|| {
+        format!(
+            "level 1's tier is not in the release's tier file and no entry covers its rows \
+             ({} entries; tier rows {}): refused, the release needs a ceiling tier above it",
+            file.entries.len(),
+            super::designb_tier::tier_rows(&tier)
+        )
+    })?;
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    let stated = ct::Stated {
+        lfm: entry.l1.lfm_chunks.iter().map(|c| u(c)).collect(),
+        b3l: super::b3l_tables::B3lShape {
+            rounds: u(&entry.l1.b3l[0]),
+            heads: u(&entry.l1.b3l[1]),
+            muxes: u(&entry.l1.b3l[2]),
+            caps: u(&entry.l1.b3l[3]),
+            cap_reads: u(&entry.l1.b3l[4]),
+            ..Default::default()
+        },
+    };
+    eprintln!(
+        "DESIGNB TIER PAD level 1: tier rows {} not in the file; padded to an entry of {} rows \
+         (tier {:02x?})",
+        super::designb_tier::tier_rows(&tier),
+        super::designb_tier::tier_rows(&entry.l1),
+        &blake3::hash(&tier_bytes(&entry.l1)).as_bytes()[..6]
+    );
+    Ok(Mode::Stated(ct::register_stated(stated)))
 }
 
 /// Level `index`'s prebuild by `prepare` under the levers it proves at: as
@@ -3857,6 +3999,10 @@ pub fn child_of(plan: &WhirBlockPlan, level: &Level) -> WlfmChild {
 fn child_of_build(plan: &WhirBlockPlan, build: &WlfmBuild, index: usize) -> WlfmChild {
     let carried = if build.artifacts.prep == WlfmPrep::Digested {
         (index - 1) * super::wlfm_leg::DIGEST_PUBLIC_WORDS
+    } else if super::designb_tier::TIER_KEY && index >= 2 && build.artifacts.prep.is_closing() {
+        // Design B change U: every level above level 1 republishes level 1's columns digest and
+        // its identity ([`super::wlfm_leg::wlfm_leg_words`]).
+        super::wlfm_leg::DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS
     } else {
         0
     };
@@ -4538,27 +4684,22 @@ fn verify_levels_with_points(
     // columns: they are derived beside level 1's fold pass (tests: after
     // it, on this thread, which holds a test's faults).
     let child = child_of_build(plan, shape.build(), 1);
-    // PoC (tierkey lane, change U's verify wall): `DBV_UPPER_MEMO=1` looks levels 2 on up in a
-    // process memo by level 1's id and the file's upper points (a resident verifier's second
-    // visit of the same file), in place of deriving them: what U's release-key lookup leaves.
-    let memo_key = upper_memo_on().then(|| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}", &points[1..]).hash(&mut h);
-        (child.artifacts.program_id, h.finish())
-    });
-    let memo_hit = memo_key.and_then(|k| UPPER_MEMO.lock().ok()?.get(&k).cloned());
+    // Design B change U ([`super::designb_tier`]): levels 2 on looked up by level 1's tier in the
+    // release's tier file, never derived; the last level's artifacts rebuilt from the entry.
+    let tier_last = if super::designb_tier::TIER_KEY {
+        Some(tier_last_level(&child, stop, last_level, points.len())?)
+    } else {
+        None
+    };
+    lap.stamp("tier lookup");
     // Design B with the release key: level 1 from the key (the memory premises on its schedule,
     // its digest at the file's points) in place of the pieces fold, beside levels 2 on.
     let level1 = |shape, lap: &mut Lap| level1_check(plan, key, stop, last_level, shape, lap);
-    let upper = |lap: &mut Lap| {
-        upper_levels(plan, stop, last_level, last, points, grouped, child, lap)
-            .map(std::sync::Arc::new)
-    };
-    let (folded, upper) = if let Some(hit) = memo_hit {
-        let folded = level1(shape, &mut lap);
-        lap.stamp("upper levels looked up (memo)");
-        (folded, (Ok(hit), Vec::new(), Vec::new()))
+    let upper =
+        |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
+    let (folded, upper) = if let Some(tier) = tier_last {
+        // Every thread on level 1: nothing above it is derived.
+        (level1(shape, &mut lap), (Ok(tier), Vec::new(), Vec::new()))
     } else if derive_beside() {
         let armed = verify_stamps::armed();
         std::thread::scope(|scope| {
@@ -4635,27 +4776,24 @@ fn verify_levels_with_points(
     lap.stamp("level 1 digested check");
     drop(level1);
     verify_stamps::replay(stamps, census);
-    let upper = upper?;
-    if let Some(k) = memo_key
-        && let Ok(mut m) = UPPER_MEMO.lock()
-    {
-        m.entry(k).or_insert_with(|| upper.clone());
-    }
-    let build = &upper.last;
-    digests.extend(upper.digests.iter().cloned());
+    let UpperLevels {
+        last: final_artifacts,
+        digests: upper_digests,
+    } = upper?;
+    digests.extend(upper_digests);
     let decoded;
     let last = match last {
         #[cfg(test)]
         LastProof::Legacy(proof) => proof,
         LastProof::Tight(body) => {
-            let shape = super::wire::TightShape::of(&build.artifacts)?;
+            let shape = super::wire::TightShape::of(&final_artifacts)?;
             let (words, state) = super::whir_block::tight_public_words(plan, &digests);
             decoded = super::wire::decode_tight(body, &shape, words, state)?;
             lap.stamp("decode final proof");
             &decoded
         }
     };
-    verify_wlfm(&build.artifacts, last, &last.public_words).map_err(|e| {
+    verify_wlfm(&final_artifacts, last, &last.public_words).map_err(|e| {
         format!(
             "the last level does not verify (this verifier checks the last level's format: \
              {last_level}, level 1 bound by evaluation; a proof made in another is refused): {e}"
@@ -4666,26 +4804,97 @@ fn verify_levels_with_points(
         return Err("the last level does not claim this block".into());
     }
     lap.stamp("claims");
-    drop(upper);
+    drop(final_artifacts);
     lap.stamp("free levels");
     Ok(())
 }
 
-/// PoC (tierkey lane): `DBV_UPPER_MEMO=1`, see [`verify_levels_with_points`].
-fn upper_memo_on() -> bool {
-    std::env::var("DBV_UPPER_MEMO").is_ok_and(|v| v == "1")
+/// ★ Design B change U: the chain above level 1 (`child`, level 1's shape and identity) from the
+/// release's tier file: its entry by level 1's tier (refused by name when absent), the last
+/// level's artifacts rebuilt from the entry's stated shape and closing roots under this verifier's
+/// own levers ([`ChainKind::TierClosing`]), their identity recomputed and held to the entry's, and
+/// level 1's identity as the words the final proof publishes after level 1's columns digest. The
+/// file must carry exactly one point set (level 1's): no level above it is digested.
+fn tier_last_level(
+    child: &WlfmChild,
+    stop: LevelStop,
+    last_level: LastLevel,
+    point_sets: usize,
+) -> Result<UpperLevels, String> {
+    if point_sets != 1 {
+        return Err(format!(
+            "a tier chain's file carries level 1's points alone, not {point_sets} sets"
+        ));
+    }
+    let file = super::designb_tier::required_tiers()?;
+    if file.rule != super::designb_tier::TierFile::rule(stop, last_level) {
+        return Err(
+            "the tier file was built under another chain rule (compression, stop, last level, \
+             levers or tier rule): refused"
+                .into(),
+        );
+    }
+    let entry = file.lookup(&super::designb_tier::level1_tier(&child.artifacts))?;
+    let last = tier_last_artifacts(entry, last_level)?;
+    #[cfg_attr(not(feature = "r2-fault"), allow(unused_mut))]
+    let mut id = child.artifacts.program_id;
+    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the expected
+    // level-1 identity with one bit flipped (the refusal test of the id words' binding).
+    #[cfg(feature = "r2-fault")]
+    if super::route2_open::r2_fault_word().as_deref() == Some("tier-id-flip") {
+        id[0] ^= 1;
+        eprintln!("R2FAULT tier-id-flip: the verifier expects a flipped level-1 identity");
+    }
+    Ok(UpperLevels {
+        last,
+        digests: super::designb_tier::id_words(&id),
+    })
 }
 
-/// PoC (tierkey lane): levels 2 on by (level 1's id, the file's upper points' hash).
-#[allow(clippy::type_complexity)]
-static UPPER_MEMO: std::sync::LazyLock<
-    Mutex<
-        std::collections::HashMap<
-            (multilinear::whir_commit::Commitment, u64),
-            std::sync::Arc<UpperLevels>,
-        >,
-    >,
-> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+/// The last level of a tier entry: its stated shape and closing roots under this verifier's own
+/// levers for the last level of a `levels`-level tier chain, the identity recomputed and compared.
+pub(crate) fn tier_last_artifacts(
+    entry: &super::designb_tier::TierEntry,
+    last_level: LastLevel,
+) -> Result<WlfmArtifacts, String> {
+    let index = usize::from(entry.levels);
+    let levers = levers_bound(last_level, ChainKind::TierClosing, index, true);
+    let s = &entry.last;
+    if let Some(shrink) = levers.shrink
+        && s.rounds != Some(shrink)
+    {
+        return Err(format!(
+            "the tier entry's last round form is not its shrink {shrink}: refused"
+        ));
+    }
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    let b3l = super::b3l_tables::B3lShape {
+        rounds: u(&s.b3l[0]),
+        heads: u(&s.b3l[1]),
+        muxes: u(&s.b3l[2]),
+        caps: u(&s.b3l[3]),
+        cap_reads: u(&s.b3l[4]),
+        ..Default::default()
+    };
+    if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
+        return Err("a tier entry states BLAKE2b tables: refused".into());
+    }
+    let a = super::wlfm::closing_artifacts_from_shape(
+        s.lfm_chunks.iter().map(|c| u(c)).collect(),
+        b3l,
+        last_level.rate,
+        levers,
+        s.rounds,
+        entry.last_roots.clone(),
+    )?;
+    if a.program_id != entry.last_id()? {
+        return Err(
+            "the tier entry's last identity is not the one its shape and roots give: refused"
+                .into(),
+        );
+    }
+    Ok(a)
+}
 
 /// PoC (design B piece 5): level 1's columns digest at `points` from the WHOLE program, paged as
 /// the prover pages it (the census on for its walk, so the compile joins in page order).
@@ -4969,7 +5178,7 @@ fn cross_check_level1(
 /// each digested level's columns digest at the file's points (tests: each
 /// compared with the last proof's published one).
 struct UpperLevels {
-    last: WlfmBuild,
+    last: WlfmArtifacts,
     digests: Vec<super::LfmWord>,
 }
 
@@ -5033,7 +5242,7 @@ fn upper_levels(
                 ));
             }
             return Ok(UpperLevels {
-                last: build,
+                last: build.artifacts,
                 digests,
             });
         }
@@ -5231,6 +5440,86 @@ pub fn designb_tier_key(
         id,
         instrs,
     ))
+}
+
+/// Design B change U: level 1's shape-only build from its rows by chip `totals` under
+/// `compression` (the verifier's key path's [`level_shape_of_totals`]).
+pub(crate) fn level1_shape_for_tiers(
+    plan: &WhirBlockPlan,
+    totals: [usize; super::compiler::NUM_CHIPS],
+    compression: ProofCompression,
+) -> Result<(super::wlfm::ProgramRows, WlfmBuild), String> {
+    level_shape_of_totals(
+        plan,
+        totals,
+        (compression.stop(), 1),
+        compression.last(),
+        *plan.id(),
+    )
+}
+
+/// ★ Design B change U, the release ([`super::designb_tier`]): the tier entry of `plan`'s level 1
+/// with rows by chip `totals` (its shape-only build, as the verifier's key path derives it) under
+/// `compression`: the chain above it derived, admitted and committed on the host.
+pub(crate) fn designb_tier_entry(
+    plan: &WhirBlockPlan,
+    totals: [usize; super::compiler::NUM_CHIPS],
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierEntry, String> {
+    let (stop, last) = (compression.stop(), compression.last());
+    let (_rows, build) = level_shape_of_totals(plan, totals, (stop, 1), last, *plan.id())?;
+    tier_chain(plan, child_of_build(plan, &build, 1), stop, last)
+}
+
+/// ★ Design B change U: the tier chain above level 1's shape-only `child`, each level emitted as
+/// the prover emits it ([`next_program`]), admitted and built on the host as the verifier built
+/// it ([`build_level_admitting`]), to the last (host-verified, [`WlfmPrep::ClosingHost`]).
+pub(crate) fn tier_chain(
+    plan: &WhirBlockPlan,
+    mut child: WlfmChild,
+    stop: LevelStop,
+    last: LastLevel,
+) -> Result<super::designb_tier::TierEntry, String> {
+    if !super::designb_tier::id_as_cells(&child.artifacts) {
+        return Err("a tier chain stands on a digested level 1 under change U".into());
+    }
+    let l1 = super::designb_tier::level1_tier(&child.artifacts);
+    let mut upper_ids = Vec::new();
+    for index in 2..=MAX_LEVELS {
+        let (program, _) = next_program(&child, index, plan.greedy_lean_tail)?;
+        let level = build_level_admitting(
+            program,
+            child.artifacts.rounds,
+            (stop, index),
+            last,
+            ChainKind::after(&child.artifacts),
+        )?;
+        let Level { program, build } = level;
+        drop(program);
+        upper_ids.push(build.artifacts.program_id);
+        if !level_more(stop, index, &build) {
+            if build.artifacts.prep != WlfmPrep::ClosingHost {
+                return Err(format!(
+                    "the tier chain's last level is under {:?}, not host-verified on its roots",
+                    build.artifacts.prep
+                ));
+            }
+            return Ok(super::designb_tier::TierEntry {
+                l1,
+                levels: u8::try_from(index).map_err(|_| "levels")?,
+                upper_ids,
+                last: super::route2_key::LastShape::of(&build.artifacts),
+                last_roots: build
+                    .artifacts
+                    .stacks
+                    .iter()
+                    .flat_map(|s| s.roots.iter().copied())
+                    .collect(),
+            });
+        }
+        child = child_of_build(plan, &build, index);
+    }
+    Err(format!("the tier chain has no last level in {MAX_LEVELS}"))
 }
 
 /// Route-2 pricing: level 1's shape-only build from program rows `rows`, as
@@ -8377,6 +8666,15 @@ fn prove_levels_from_level1(
              spilled bytes at base phase A {phase_a} · base end {base_spilled} · now {now}"
         );
     };
+    // Design B change U: level 1's tier must be the release's (the canonical choice padded it to
+    // the least covering entry when its own is absent), or the verifier refuses the file.
+    if super::designb_tier::TIER_KEY {
+        super::designb_tier::required_tiers()?
+            .lookup(&super::designb_tier::level1_tier(
+                &levels[0].build.artifacts,
+            ))
+            .map_err(|e| format!("level 1 (design B change U): {e}"))?;
+    }
     if std::env::var("ZF_POC_PLAN").is_ok_and(|v| v == "1") {
         poc_plan_chain(plan, &levels[0].build, stop, last, greedy_lean_tail)?;
         return Err("ZF_POC_PLAN: plan only, nothing proved".into());

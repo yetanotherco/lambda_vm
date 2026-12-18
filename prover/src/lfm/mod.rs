@@ -34,6 +34,7 @@ pub mod cluster_levels;
 pub mod compiler;
 #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
 pub(crate) mod designb_host;
+pub(crate) mod designb_tier;
 pub mod device_permit;
 pub mod edsl;
 pub mod epoch;

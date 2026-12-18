@@ -288,7 +288,7 @@ pub fn emit_wlfm_leg_marked(
     marks: Option<&mut Vec<u32>>,
 ) -> Result<LegCells, String> {
     refuse_digested(child)?;
-    emit_wlfm_leg_digesting(b, child, arena, marks, None).map(|(leg, _)| leg)
+    emit_wlfm_leg_digesting(b, child, arena, marks, None).map(|(leg, _, _)| leg)
 }
 
 /// ⛔ A digested child ([`WlfmPrep::Digested`]) is verified by the levels'
@@ -306,6 +306,16 @@ fn refuse_digested(child: &WlfmChild) -> Result<(), String> {
     Ok(())
 }
 
+/// What a leg's emission hands its caller: its cells, a digested child's columns digest (`None`
+/// for a stacked one) and, under design B change U, a digested child's identity cells
+/// ([`super::designb_tier::id_as_cells`]): the caller publishes the digest after the child's
+/// words, then the identity ([`publish_leg`]).
+type LegEmitted = (
+    LegCells,
+    Option<super::edsl::WrapDigest>,
+    Option<super::edsl::WrapDigest>,
+);
+
 /// [`emit_wlfm_leg_marked`] for a child of either binding, with the columns
 /// digest of a digested child (`None` for a stacked one), which the caller
 /// must publish after the child's words.
@@ -315,7 +325,7 @@ fn emit_wlfm_leg_digesting(
     arena: ArenaId,
     mut marks: Option<&mut Vec<u32>>,
     catalog: Option<&LegCatalog>,
-) -> Result<(LegCells, Option<super::edsl::WrapDigest>), String> {
+) -> Result<LegEmitted, String> {
     let a = &child.artifacts;
     // PoC B census (tests only): the leg's front, each group and the tail as scopes.
     let census_front = super::builder::census_hook::Scope::new("emit_leaf_front");
@@ -371,6 +381,20 @@ fn emit_wlfm_leg_digesting(
             }
         })
         .collect();
+    // Design B change U: a digested child's identity as hinted cells, after its words: absorbed
+    // where the constants were (the statement head and the columns-digest head) and published
+    // after the columns digest ([`super::designb_tier`]).
+    let id_cells: Option<super::edsl::WrapDigest> =
+        (super::designb_tier::id_as_cells(a) && entry.is_none()).then(|| {
+            let cells: Vec<Cell> = (0..dw)
+                .map(|_| {
+                    let cell = b.hint_word(arena, at);
+                    at += 1;
+                    cell
+                })
+                .collect();
+            super::edsl::WrapDigest::from_cells(&cells)
+        });
     let num_roots: usize = layouts.iter().map(|l| trees(l, &a.config).len()).sum();
     let num_answers: usize = layouts.iter().map(StackedLayout::num_polys).sum();
     let carried: Vec<Cell> = (0..num_roots * dw)
@@ -395,14 +419,20 @@ fn emit_wlfm_leg_digesting(
     // roots block, the answers, then (z, α, β).
     let mut transcript = WhirTranscript::for_builder(b);
     let head = statement_head_for(&a.program_id, child.num_public_words);
-    match &entry {
-        None => {
+    match (&entry, id_cells) {
+        (None, None) => {
             for call in &head {
                 transcript.absorb_const_bytes(call);
             }
         }
+        // Design B change U: the id call is the hinted id cells (the same 32 bytes).
+        (None, Some(id)) => {
+            transcript.absorb_const_bytes(&head[0]);
+            transcript.absorb_root(b, id);
+            transcript.absorb_const_bytes(&head[2]);
+        }
         // The id call is the entry's id cells (one 32-byte call, as native).
-        Some(e) => {
+        (Some(e), _) => {
             transcript.absorb_const_bytes(&head[0]);
             transcript.absorb_root(b, e.id);
             transcript.absorb_const_bytes(&head[2]);
@@ -463,7 +493,18 @@ fn emit_wlfm_leg_digesting(
     let outside = a.outside();
     let mut digest = (a.prep == WlfmPrep::Digested).then(|| {
         let mut d = WhirTranscript::for_builder(b);
-        d.absorb_const_bytes(&digested_columns_head(&a.program_id, digested.len()));
+        let head = digested_columns_head(&a.program_id, digested.len());
+        match id_cells {
+            None => d.absorb_const_bytes(&head),
+            // Design B change U: the identity's 32 bytes from the hinted cells (the tag is a
+            // multiple of four bytes, so the cells' halves land as they stand).
+            Some(id) => {
+                let tag = head.len() - a.program_id.len() - 8;
+                d.absorb_const_bytes(&head[..tag]);
+                d.absorb_root(b, id);
+                d.absorb_const_bytes(&head[tag + a.program_id.len()..]);
+            }
+        }
         d
     });
     #[cfg(test)]
@@ -948,6 +989,7 @@ fn emit_wlfm_leg_digesting(
             z_alpha: (z, alpha),
         },
         digest,
+        id_cells,
     ))
 }
 
@@ -985,6 +1027,9 @@ pub fn wlfm_leg_arena(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWor
         return Err("the proof's groups or prepared openings are not the child's".into());
     }
     let mut words: Vec<LfmWord> = proof.public_words.iter().map(|(_, w)| *w).collect();
+    if super::designb_tier::id_as_cells(a) {
+        words.extend(super::designb_tier::id_words(&a.program_id));
+    }
     let wrap = wlfm_wrap_hash();
     words.extend(
         proof
@@ -1080,6 +1125,9 @@ pub fn wlfm_leg_front(
         ));
     }
     let mut words: Vec<LfmWord> = public_words.iter().map(|(_, w)| *w).collect();
+    if super::designb_tier::id_as_cells(a) {
+        words.extend(super::designb_tier::id_words(&a.program_id));
+    }
     let wrap = wlfm_wrap_hash();
     words.extend(
         roots
@@ -1299,8 +1347,8 @@ pub(crate) fn wlfm_leg_program_catalog(
 ) -> Result<LfmProgram, String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
-    let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, None, Some(catalog))?;
-    publish_leg(&mut b, &leg, digest);
+    let (leg, digest, id) = emit_wlfm_leg_digesting(&mut b, child, arena, None, Some(catalog))?;
+    publish_leg(&mut b, &leg, digest, id);
     finish_program(b)
 }
 
@@ -1314,8 +1362,8 @@ fn leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), Strin
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
     let mut marks = Vec::new();
-    let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks), None)?;
-    publish_leg(&mut b, &leg, digest);
+    let (leg, digest, id) = emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks), None)?;
+    publish_leg(&mut b, &leg, digest, id);
     let program = finish_program(b)?;
     if marks.len() != arena_parts(child)
         || marks.last().copied() != program.arena_schema.lens.first().copied()
@@ -1359,17 +1407,25 @@ pub(crate) fn cluster_join_leg(
     b: &mut LfmBuilder,
     child: &WlfmChild,
     arena: ArenaId,
-) -> Result<(LegCells, super::edsl::WrapDigest), String> {
+) -> Result<
+    (
+        LegCells,
+        super::edsl::WrapDigest,
+        Option<super::edsl::WrapDigest>,
+    ),
+    String,
+> {
     if child.artifacts.prep != WlfmPrep::Digested {
         return Err(format!(
             "the range join's digesting leg takes a digested leaf, not one under {:?}",
             child.artifacts.prep
         ));
     }
-    let (leg, digest) = emit_wlfm_leg_digesting(b, child, arena, None, None)?;
+    let (leg, digest, id) = emit_wlfm_leg_digesting(b, child, arena, None, None)?;
     Ok((
         leg,
         digest.ok_or("a digested leaf's leg yields its columns digest")?,
+        id,
     ))
 }
 
@@ -1410,20 +1466,26 @@ pub(crate) fn levels_leg_program_unadmitted(child: &WlfmChild) -> Result<LfmProg
 fn leg_builder(child: &WlfmChild) -> Result<LfmBuilder, String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
-    let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, None, None)?;
-    publish_leg(&mut b, &leg, digest);
+    let (leg, digest, id) = emit_wlfm_leg_digesting(&mut b, child, arena, None, None)?;
+    publish_leg(&mut b, &leg, digest, id);
     Ok(b)
 }
 
 /// A leg's program's publics: the child's words in order, each as a whole
-/// word, then, for a digested child, its columns digest's words.
-fn publish_leg(b: &mut LfmBuilder, leg: &LegCells, digest: Option<super::edsl::WrapDigest>) {
+/// word, then, for a digested child, its columns digest's words, then, under design B change U,
+/// the child's identity cells ([`super::designb_tier`]).
+fn publish_leg(
+    b: &mut LfmBuilder,
+    leg: &LegCells,
+    digest: Option<super::edsl::WrapDigest>,
+    id: Option<super::edsl::WrapDigest>,
+) {
     for word in &leg.publics {
         let packed = b.pack_word([word.lanes[0], word.lanes[1], word.lanes[2], word.lanes[3]]);
         b.public(packed);
     }
-    if let Some(digest) = digest {
-        for &cell in digest.cells() {
+    for extra in [digest, id].into_iter().flatten() {
+        for &cell in extra.cells() {
             b.public(cell);
         }
     }
@@ -1436,6 +1498,11 @@ pub fn wlfm_leg_words(child: &WlfmChild) -> usize {
         + match child.artifacts.prep {
             WlfmPrep::Digested => DIGEST_PUBLIC_WORDS,
             _ => 0,
+        }
+        + if super::designb_tier::id_as_cells(&child.artifacts) {
+            super::designb_tier::ID_WORDS
+        } else {
+            0
         }
 }
 

@@ -1,0 +1,412 @@
+//! ★ Design B change U (feature `tier-key`): levels 2 on bound by level 1's TIER, not derived per
+//! block.
+//!
+//! Level 2's program is a function of level 1's shape (its stated chunks, from the canonical
+//! tiers) and of level 1's identity, which it read as eight program constants. Under U the leg
+//! over a digested child hints the identity as cells ([`id_as_cells`]), absorbs those cells where
+//! it absorbed the constants (the statement head and the columns-digest head) and publishes them
+//! after the child's columns digest. Levels 2 on then depend on level 1's shape alone: they are
+//! closing levels ([`super::levels::ChainKind::TierClosing`]: one closing stack each, the last
+//! host-verified on its closing roots), and their identities and roots are a function of the tier.
+//!
+//! The release builds each tier's chain once and writes it to the TIER FILE ([`TierFile`],
+//! `LAMBDA_DESIGNB_TIERS`): per level-1 shape, the last level's stated shape, its closing roots
+//! and its identity (and, for audit, every upper level's identity). The verifier derives level
+//! 1 from the statement as before (its schedule, rows, shape, identity and columns digest), looks
+//! the shape up, rebuilds the last level's artifacts from the entry (its identity recomputed and
+//! compared) and checks the final proof, whose public words are the block's, level 1's columns
+//! digest and level 1's identity, all three derived by the verifier. Nothing of levels 2 on is
+//! derived per block.
+//!
+//! Binding: the final proof's program is the entry's (its identity holds its closing roots, which
+//! commit to its program, whose constants are the level below's identity and roots, down to level
+//! 2, whose program holds no per-block constant); level 1's identity enters level 2's transcript
+//! from cells the final proof publishes and the verifier compares with the one it derived.
+//!
+//! A level-1 shape with no entry is refused by name ([`TierFile::lookup`]); the prover pads such
+//! a block to the least covering entry ([`TierFile::cover`]), so the verifier stays flat.
+
+use multilinear::whir_commit::Commitment;
+
+use super::route2_key::LastShape;
+use super::wire::Reader;
+use super::wlfm::{WlfmArtifacts, WlfmPrep};
+use super::word::LfmWord;
+
+/// Whether the build is under change U: a verifier constant (the `tier-key` feature, the 128-bit
+/// BLAKE3 suite only).
+pub(crate) const TIER_KEY: bool = cfg!(all(feature = "tier-key", not(feature = "blake2b-320")));
+
+/// The words level 1's identity is published as (a node's words of `u32` lanes).
+pub(crate) const ID_WORDS: usize = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
+
+/// Whether a leg over a child with artifacts `a` takes the child's identity as hinted cells (and
+/// publishes them): under U, a digested child.
+pub(crate) fn id_as_cells(a: &WlfmArtifacts) -> bool {
+    TIER_KEY && a.prep == WlfmPrep::Digested
+}
+
+/// An identity as the words a leg hints and publishes it as.
+pub(crate) fn id_words(id: &Commitment) -> Vec<LfmWord> {
+    super::proof_arena::commitment_words_for(&id[..], super::edsl::WrapHash::Blake3)
+}
+
+/// Level 1's tier: its stated shape (every LFM chip's chunks, the lean tables' chunks, the round
+/// form). With the format constants of the file ([`TierFile::rule`]) it fixes every field of
+/// level 1's artifacts but the identity and the bound statement.
+pub(crate) fn level1_tier(a: &WlfmArtifacts) -> LastShape {
+    let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
+    let b = &a.b3l;
+    LastShape {
+        lfm_chunks: a.lfm_chunks.iter().map(|c| v(c)).collect(),
+        b3l: [
+            v(&b.rounds),
+            v(&b.heads),
+            v(&b.muxes),
+            v(&b.caps),
+            v(&b.cap_reads),
+            v(b.b2l_rounds()),
+            v(b.b2l_heads()),
+        ],
+        rounds: a.rounds,
+    }
+}
+
+/// A tier's canonical bytes (the file's order).
+pub(crate) fn tier_bytes(t: &LastShape) -> Vec<u8> {
+    let mut out = Vec::new();
+    t.put(&mut out);
+    out
+}
+
+/// Committed rows of a tier (every chunk's rows): the padding order's measure.
+pub(crate) fn tier_rows(t: &LastShape) -> u64 {
+    t.lfm_chunks
+        .iter()
+        .flatten()
+        .chain(t.b3l.iter().flatten())
+        .map(|&n| u64::from(n))
+        .sum()
+}
+
+/// One tier's chain: what the verifier reads in place of deriving levels 2 on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TierEntry {
+    /// Level 1's tier (the lookup key).
+    pub l1: LastShape,
+    /// The chain's level count (the last level's index).
+    pub levels: u8,
+    /// Each upper level's identity, level 2 first, the last's included (audit; the verifier reads
+    /// the last's alone).
+    pub upper_ids: Vec<Commitment>,
+    /// The last level's stated shape.
+    pub last: LastShape,
+    /// The last level's closing roots.
+    pub last_roots: Vec<Commitment>,
+}
+
+impl TierEntry {
+    /// The last level's identity.
+    pub fn last_id(&self) -> Result<Commitment, String> {
+        self.upper_ids
+            .last()
+            .copied()
+            .ok_or_else(|| "a tier entry with no upper level".to_string())
+    }
+
+    fn put(&self, out: &mut Vec<u8>) {
+        self.l1.put(out);
+        out.push(self.levels);
+        put_nodes(out, &self.upper_ids);
+        self.last.put(out);
+        put_nodes(out, &self.last_roots);
+    }
+
+    fn get(r: &mut Reader<'_>) -> Result<Self, String> {
+        let l1 = LastShape::get(r)?;
+        let levels = r.take(1)?[0];
+        let upper_ids = get_nodes(r)?;
+        let last = LastShape::get(r)?;
+        let last_roots = get_nodes(r)?;
+        if usize::from(levels) != upper_ids.len() + 1 || !(2..=8).contains(&levels) {
+            return Err(format!(
+                "a tier entry of {levels} levels states {} upper identities",
+                upper_ids.len()
+            ));
+        }
+        Ok(Self {
+            l1,
+            levels,
+            upper_ids,
+            last,
+            last_roots,
+        })
+    }
+}
+
+/// The tier file's magic and version.
+const MAGIC: &[u8; 8] = b"DBTIER01";
+/// The most entries a tier file holds.
+const MAX_ENTRIES: usize = 1 << 20;
+/// The most roots or identities a list holds.
+const MAX_NODES: usize = 4096;
+
+/// ★ The release's tier file: every covered level-1 tier's chain, sorted by the tier's bytes, one
+/// entry a tier, under the chain rule the verifier holds ([`TierFile::rule`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TierFile {
+    /// The chain rule the entries were built under (the compression's stop and last level, the
+    /// canonical tier rule's digest, this module's version): compared with the verifier's own.
+    pub rule: Vec<u8>,
+    pub entries: Vec<TierEntry>,
+}
+
+impl TierFile {
+    /// The chain rule of a chain stopping under `stop` with last level `last`: the words a tier
+    /// file must state (review: the tier fixes level 1's shape only; the compression, the stop,
+    /// the final levers and the lean-tail policy are the file's).
+    pub fn rule(stop: super::levels::LevelStop, last: super::last_level::LastLevel) -> Vec<u8> {
+        let tiers = super::wlfm::canon_tiers::rule_digest();
+        format!(
+            "design B tier chain v1 | stop {stop:?} | last {last:?} | levers {:?} | canon {} | \
+             lean tail {:?} / {:?}",
+            last.levers(),
+            tiers.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            super::levels::level_lean_tail(1),
+            super::levels::level_lean_tail(2),
+        )
+        .into_bytes()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&(self.rule.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.rule);
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for e in &self.entries {
+            e.put(&mut out);
+        }
+        let digest = blake3::hash(&out);
+        out.extend_from_slice(digest.as_bytes());
+        out
+    }
+
+    /// The file's BLAKE3 digest (the release pins it).
+    pub fn digest(bytes: &[u8]) -> [u8; 32] {
+        *blake3::hash(bytes).as_bytes()
+    }
+
+    /// Reads a tier file: its magic, its trailing digest, every entry, the order (strictly
+    /// increasing tiers) and nothing after the digest. Every refusal is an error.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < MAGIC.len() + 32 || &bytes[..MAGIC.len()] != MAGIC {
+            return Err("not a design B tier file (magic)".into());
+        }
+        let (body, trailer) = bytes.split_at(bytes.len() - 32);
+        if blake3::hash(body).as_bytes() != trailer {
+            return Err("the tier file's digest is not its contents'".into());
+        }
+        let mut r = Reader::new(&body[MAGIC.len()..]);
+        let n = u32::from_le_bytes(r.take(4)?.try_into().unwrap()) as usize;
+        if n > 4096 {
+            return Err("the tier file's rule is too long".into());
+        }
+        let rule = r.take(n)?.to_vec();
+        let n = u32::from_le_bytes(r.take(4)?.try_into().unwrap()) as usize;
+        if n > MAX_ENTRIES {
+            return Err(format!("{n} tier entries, past the limit {MAX_ENTRIES}"));
+        }
+        let entries = (0..n)
+            .map(|_| TierEntry::get(&mut r))
+            .collect::<Result<Vec<_>, _>>()?;
+        if r.left() != 0 {
+            return Err("bytes after the tier file's last entry".into());
+        }
+        for w in entries.windows(2) {
+            if tier_bytes(&w[0].l1) >= tier_bytes(&w[1].l1) {
+                return Err("the tier file's entries are not in strictly increasing order".into());
+            }
+        }
+        Ok(Self { rule, entries })
+    }
+
+    /// A file of `entries` (sorted, one a tier: a repeated tier must state the same chain).
+    pub fn new(rule: Vec<u8>, mut entries: Vec<TierEntry>) -> Result<Self, String> {
+        entries.sort_by_key(|e| tier_bytes(&e.l1));
+        let mut out: Vec<TierEntry> = Vec::with_capacity(entries.len());
+        for e in entries {
+            match out.last() {
+                Some(p) if p.l1 == e.l1 => {
+                    if *p != e {
+                        return Err("one tier with two chains".into());
+                    }
+                }
+                _ => out.push(e),
+            }
+        }
+        Ok(Self { rule, entries: out })
+    }
+
+    /// The entry of tier `t`, or a refusal by name.
+    pub fn lookup(&self, t: &LastShape) -> Result<&TierEntry, String> {
+        let key = tier_bytes(t);
+        self.entries
+            .binary_search_by(|e| tier_bytes(&e.l1).cmp(&key))
+            .map(|i| &self.entries[i])
+            .map_err(|_| {
+                format!(
+                    "level 1's tier is not in the release's tier file ({} entries): refused \
+                     (tier rows {})",
+                    self.entries.len(),
+                    tier_rows(t)
+                )
+            })
+    }
+
+    /// The least entry that covers `needs` (each LFM chip's rows and each lean family's rows at
+    /// most the entry's chunks' sum, the same round form): least by committed rows, then by the
+    /// tier's bytes. `None` when no entry covers.
+    pub fn cover(&self, needs: &TierNeeds) -> Option<&TierEntry> {
+        self.entries
+            .iter()
+            .filter(|e| needs.fits(&e.l1))
+            .min_by_key(|e| (tier_rows(&e.l1), tier_bytes(&e.l1)))
+    }
+}
+
+/// What a level-1 program needs of a covering tier: each LFM group's rows, each lean family's
+/// rows, the round form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TierNeeds {
+    pub lfm: Vec<u64>,
+    pub lean: [u64; 7],
+    pub rounds: Option<u8>,
+}
+
+impl TierNeeds {
+    /// Whether tier `t` holds these rows: as many LFM groups, each with room, the same round form,
+    /// each lean family with room (a family with no rows needs no chunk).
+    pub fn fits(&self, t: &LastShape) -> bool {
+        let sum = |l: &[u32]| l.iter().map(|&n| u64::from(n)).sum::<u64>();
+        t.rounds == self.rounds
+            && t.lfm_chunks.len() == self.lfm.len()
+            && t.lfm_chunks
+                .iter()
+                .zip(&self.lfm)
+                .all(|(c, &n)| sum(c) >= n && !c.is_empty())
+            && t.b3l.iter().zip(&self.lean).all(|(c, &n)| sum(c) >= n)
+    }
+}
+
+fn put_nodes(out: &mut Vec<u8>, nodes: &[Commitment]) {
+    out.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+    for n in nodes {
+        out.extend_from_slice(&n[..]);
+    }
+}
+
+fn get_nodes(r: &mut Reader<'_>) -> Result<Vec<Commitment>, String> {
+    let n = u32::from_le_bytes(r.take(4)?.try_into().unwrap()) as usize;
+    if n > MAX_NODES {
+        return Err(format!("{n} roots, past the limit {MAX_NODES}"));
+    }
+    (0..n)
+        .map(|_| Ok(r.take(32)?.try_into().unwrap()))
+        .collect()
+}
+
+/// The release's tier file (`LAMBDA_DESIGNB_TIERS`), read once a process; `None` when unset.
+pub(crate) fn release_tiers() -> Result<Option<&'static TierFile>, String> {
+    static FILE: std::sync::OnceLock<Result<Option<TierFile>, String>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let Some(path) = std::env::var_os("LAMBDA_DESIGNB_TIERS") else {
+            return Ok(None);
+        };
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("the tier file {}: {e}", path.to_string_lossy()))?;
+        let file = TierFile::from_bytes(&bytes)?;
+        eprintln!(
+            "DESIGNB TIERS: {} entries, digest {}",
+            file.entries.len(),
+            TierFile::digest(&bytes)
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        Ok(Some(file))
+    })
+    .as_ref()
+    .map(Option::as_ref)
+    .map_err(Clone::clone)
+}
+
+/// The tier file the verifier and the prover read under U: refused by name when unset.
+pub(crate) fn required_tiers() -> Result<&'static TierFile, String> {
+    release_tiers()?.ok_or_else(|| {
+        "design B change U reads the release's tier file: set LAMBDA_DESIGNB_TIERS".to_string()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(x: u32) -> LastShape {
+        LastShape {
+            lfm_chunks: vec![vec![x], vec![2 * x]],
+            b3l: [vec![x], vec![], vec![], vec![], vec![], vec![], vec![]],
+            rounds: Some(3),
+        }
+    }
+
+    fn entry(x: u32) -> TierEntry {
+        TierEntry {
+            l1: shape(x),
+            levels: 3,
+            upper_ids: vec![[x as u8; 32], [x as u8 + 1; 32]],
+            last: shape(x / 2),
+            last_roots: vec![[7; 32]],
+        }
+    }
+
+    /// The file reads back what it wrote, and refuses a flipped byte, a wrong order and a
+    /// missing tier by name.
+    #[test]
+    fn tier_file_round_trip_and_refusals() {
+        let f = TierFile::new(b"rule".to_vec(), vec![entry(64), entry(16), entry(32)]).unwrap();
+        let bytes = f.to_bytes();
+        assert_eq!(TierFile::from_bytes(&bytes).unwrap(), f);
+        for i in [0, 9, bytes.len() / 2, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[i] ^= 1;
+            assert!(TierFile::from_bytes(&bad).is_err(), "byte {i}");
+        }
+        assert_eq!(f.lookup(&shape(32)).unwrap().levels, 3);
+        let e = f.lookup(&shape(8)).unwrap_err();
+        assert!(e.contains("not in the release's tier file"), "{e}");
+        // One tier with two chains is refused.
+        let mut other = entry(16);
+        other.last_roots = vec![[8; 32]];
+        assert!(TierFile::new(b"r".to_vec(), vec![entry(16), other]).is_err());
+    }
+
+    /// The cover is the least entry with room for every chip and family, under the same round
+    /// form; none when no entry has room.
+    #[test]
+    fn cover_takes_the_least_entry_with_room() {
+        let f = TierFile::new(b"rule".to_vec(), vec![entry(64), entry(16), entry(32)]).unwrap();
+        let needs = |a: u64, b: u64, l: u64| TierNeeds {
+            lfm: vec![a, b],
+            lean: [l, 0, 0, 0, 0, 0, 0],
+            rounds: Some(3),
+        };
+        assert_eq!(f.cover(&needs(17, 20, 3)).unwrap().l1, shape(32));
+        assert_eq!(f.cover(&needs(1, 1, 1)).unwrap().l1, shape(16));
+        assert_eq!(f.cover(&needs(1, 129, 1)), None);
+        let mut other_form = needs(1, 1, 1);
+        other_form.rounds = None;
+        assert_eq!(f.cover(&other_form), None);
+    }
+}

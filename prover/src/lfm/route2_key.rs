@@ -363,7 +363,7 @@ impl PrevShape {
         }
     }
 
-    fn put(&self, out: &mut Vec<u8>) {
+    pub(crate) fn put(&self, out: &mut Vec<u8>) {
         let list = |out: &mut Vec<u8>, l: &[u32]| {
             put_u32(out, l.len());
             l.iter()
@@ -384,7 +384,7 @@ impl PrevShape {
         out.push(self.cap_mux);
     }
 
-    fn get(r: &mut Reader<'_>) -> Result<Self, String> {
+    pub(crate) fn get(r: &mut Reader<'_>) -> Result<Self, String> {
         let list = |r: &mut Reader<'_>| -> Result<Vec<u32>, String> {
             let n = get_count(r, MAX_ROOTS, "level chunks")?;
             (0..n).map(|_| get_u32(r)).collect()
@@ -534,7 +534,7 @@ impl LastShape {
         }
     }
 
-    fn put(&self, out: &mut Vec<u8>) {
+    pub(crate) fn put(&self, out: &mut Vec<u8>) {
         let list = |out: &mut Vec<u8>, l: &[u32]| {
             put_u32(out, l.len());
             l.iter()
@@ -553,7 +553,7 @@ impl LastShape {
         }
     }
 
-    fn get(r: &mut Reader<'_>) -> Result<Self, String> {
+    pub(crate) fn get(r: &mut Reader<'_>) -> Result<Self, String> {
         let list = |r: &mut Reader<'_>| -> Result<Vec<u32>, String> {
             let n = get_count(r, MAX_STATED_TABLES, "last-level chunks")?;
             (0..n).map(|_| get_u32(r)).collect()

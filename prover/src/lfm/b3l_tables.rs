@@ -1985,7 +1985,9 @@ pub fn build_b3l_traces_held(
     let mut heads = Vec::with_capacity(shape.heads.len());
     let mut start = 0usize;
     for &size in &shape.heads {
-        let end = (start + size).min(n);
+        // A chunk wholly past the last compression (a padded tier, design B change U) holds
+        // padding rows only: no live row, never an underflow.
+        let end = (start + size).min(n).max(start);
         let mut data = zeroed_fe_vec(size * head::NUM_COLUMNS);
         let fill = |k: usize, hrow: &mut [FE], hist: &mut TableHist| {
             let (prep, block_len, flags) = consts(k);

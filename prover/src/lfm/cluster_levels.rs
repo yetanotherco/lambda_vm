@@ -325,12 +325,14 @@ fn join_builder(
     };
     let mut legs = Vec::with_capacity(children.len());
     let mut digests = Vec::new();
+    let mut ids = Vec::new();
     for child in children {
         let arena = b.declare_arena(0);
         if digested {
-            let (leg, digest) = cluster_join_leg(&mut b, child, arena)?;
+            let (leg, digest, id) = cluster_join_leg(&mut b, child, arena)?;
             legs.push(leg);
             digests.push(digest);
+            ids.extend(id);
         } else {
             legs.push(emit_wlfm_leg(&mut b, child, arena)?);
         }
@@ -340,6 +342,12 @@ fn join_builder(
     // words the range file check compares with its own derived leaves'.
     for digest in &digests {
         for &cell in digest.cells() {
+            b.public(cell);
+        }
+    }
+    // Design B change U: then each leaf's identity cells in leaf order ([`super::designb_tier`]).
+    for id in &ids {
+        for &cell in id.cells() {
             b.public(cell);
         }
     }
@@ -1756,6 +1764,13 @@ fn check_range_compression(
     check: FileCheck<'_>,
     key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
+    if super::designb_tier::TIER_KEY {
+        return Err(
+            "design B change U (feature tier-key): the two-card range file is not built under \
+             change U yet; prove and verify on one card"
+                .into(),
+        );
+    }
     // Design B's release macros are taken only under a verifier key that pins them.
     #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::verify::check_macros_pin(key.verifier_key())?;
@@ -3032,6 +3047,13 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     topology: &Topology,
     compression: ProofCompression,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
+    if super::designb_tier::TIER_KEY {
+        return Err(
+            "design B change U (feature tier-key): the two-card range file is not built under \
+             change U yet; prove and verify on one card"
+                .into(),
+        );
+    }
     let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;
