@@ -4890,6 +4890,26 @@ pub(crate) mod tests {
             g.len(),
             sites.len()
         );
+        if let Ok(path) = std::env::var("DBH_POOL_OUT") {
+            let mut text = String::new();
+            for (s, a) in &sites {
+                let all = |v: &std::collections::BTreeSet<[u64; 4]>| {
+                    v.iter().map(pool_word).collect::<Vec<_>>().join(" ")
+                };
+                text.push_str(&format!(
+                    "{}:{}:{}\t{}\t{}\t{}\t{}\t{}\n",
+                    s.0.rsplit('/').next().unwrap_or(""),
+                    s.1,
+                    s.2,
+                    a.stmts,
+                    a.hit_sets.len(),
+                    a.mixed,
+                    all(&a.hits),
+                    all(&a.misses)
+                ));
+            }
+            std::fs::write(path, text).expect("write the pool audit");
+        }
         for (s, a) in sites {
             let hits: Vec<String> = a.hits.iter().take(24).map(pool_word).collect();
             let misses: Vec<String> = a.misses.iter().take(6).map(pool_word).collect();
@@ -5102,10 +5122,13 @@ pub(crate) mod tests {
                 };
                 eprintln!("DBG {name} {arm}: proving");
                 let t = Instant::now();
-                let (proof, _) = crate::block_whir::prove_block_whir_with(
-                    &elf, &input, &opts, &format, &options, &dev,
-                )
-                .expect("the block proves");
+                let prove = if format.local_lookups() {
+                    crate::block_whir::prove_block_whir_local_with
+                } else {
+                    crate::block_whir::prove_block_whir_with
+                };
+                let (proof, _) =
+                    prove(&elf, &input, &opts, &format, &options, &dev).expect("the block proves");
                 let prove_s = t.elapsed().as_secs_f64();
                 let t = Instant::now();
                 let ok = crate::block_whir::verify_block_whir(&proof, &elf, &opts, &format)
@@ -5426,41 +5449,48 @@ pub(crate) mod tests {
             })
             .unwrap_or_default();
         let cut_out: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+        let cuts_only = std::env::var("DBH_CUTS_ONLY").is_ok_and(|v| v == "1");
         let tested = run_jobs(&jobs, workers, &|block, elf, path| {
-            let local: Rom = Mutex::new(frozen.clone());
-            let ((ds, prep), misses) = with_const_log(|| close_job(elf, path, &local, &mask));
-            if dump {
-                println!("DBH DUMP {block}: {prep}");
-            }
-            let legs = ds.len();
-            let d = merge_derived(ds).expect("a level-1 program");
-            let outside: Vec<&([u64; 4], String)> = misses
-                .iter()
-                .filter(|m| !enumerated.contains(&m.0))
-                .collect();
-            let mut os: HashMap<&str, usize> = HashMap::new();
-            for m in &outside {
-                *os.entry(m.1.as_str()).or_default() += 1;
-            }
-            println!(
-                "DBH CONSTS {block}: pool misses {} (distinct value, site), outside the enumerated list {} {:?}",
-                misses.len(),
-                outside.len(),
-                os
-            );
-            let r = PREP_ROOTS.with(|r| r.borrow().clone());
-            let roots_in = r.iter().all(|x| roots.contains(x));
-            println!(
-                "DBH REL {block}: programs {legs} instrs {} new {} ({} instrs) | roots in key {roots_in} | {}{}",
-                d.instrs.len(),
-                d.new_bodies,
-                d.new_instrs,
-                by_label(&d.new_by, 8),
-                if d.new_instrs == 0 { " CLOSED" } else { "" }
-            );
-            if !d.new_detail.is_empty() {
-                println!("DBH RELNEW {block}: {}", d.new_detail.join(" | "));
-            }
+            // `DBH_CUTS_ONLY=1`: the two-card cuts alone (the one-card closure skipped).
+            let one = if cuts_only {
+                (block, 0, true, 0)
+            } else {
+                let local: Rom = Mutex::new(frozen.clone());
+                let ((ds, prep), misses) = with_const_log(|| close_job(elf, path, &local, &mask));
+                if dump {
+                    println!("DBH DUMP {block}: {prep}");
+                }
+                let legs = ds.len();
+                let d = merge_derived(ds).expect("a level-1 program");
+                let outside: Vec<&([u64; 4], String)> = misses
+                    .iter()
+                    .filter(|m| !enumerated.contains(&m.0))
+                    .collect();
+                let mut os: HashMap<&str, usize> = HashMap::new();
+                for m in &outside {
+                    *os.entry(m.1.as_str()).or_default() += 1;
+                }
+                println!(
+                    "DBH CONSTS {block}: pool misses {} (distinct value, site), outside the enumerated list {} {:?}",
+                    misses.len(),
+                    outside.len(),
+                    os
+                );
+                let r = PREP_ROOTS.with(|r| r.borrow().clone());
+                let roots_in = r.iter().all(|x| roots.contains(x));
+                println!(
+                    "DBH REL {block}: programs {legs} instrs {} new {} ({} instrs) | roots in key {roots_in} | {}{}",
+                    d.instrs.len(),
+                    d.new_bodies,
+                    d.new_instrs,
+                    by_label(&d.new_by, 8),
+                    if d.new_instrs == 0 { " CLOSED" } else { "" }
+                );
+                if !d.new_detail.is_empty() {
+                    println!("DBH RELNEW {block}: {}", d.new_detail.join(" | "));
+                }
+                (block, d.new_instrs, roots_in, outside.len())
+            };
             // `DBH_CUTS`: the job's two-card form under each named cut, every range leaf closed
             // against the frozen ROM (a fresh copy per cut).
             for cut in &cuts {
@@ -5509,7 +5539,7 @@ pub(crate) mod tests {
                     }
                 }
             }
-            (block, d.new_instrs, roots_in, outside.len())
+            one
         });
         for cut in &cuts {
             let v = cut_out.lock().unwrap();
