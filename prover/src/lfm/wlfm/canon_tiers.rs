@@ -65,15 +65,27 @@ fn ladder() -> Vec<f64> {
 }
 
 fn reference(rows: &ProgramRows) -> &'static [usize; NUM_CHIPS] {
+    let (k, r) = reference_index(rows);
+    // PoC print: the program rows a level is tiered from (the 160 reference rows came from these).
+    eprintln!(
+        "CANON ROWS ref L{} lean_tail {:?} real {:?}",
+        k + 1,
+        rows.lean_tail,
+        rows.real
+    );
+    r
+}
+
+fn reference_index(rows: &ProgramRows) -> (usize, &'static [usize; NUM_CHIPS]) {
     if rows.lean_tail.is_some() {
-        return &REFERENCE[0];
+        return (0, &REFERENCE[0]);
     }
     let x = rows.real[chip::XALU] as f64;
     let mid = (REFERENCE[1][chip::XALU] as f64 * REFERENCE[2][chip::XALU] as f64).sqrt();
     if x >= mid {
-        &REFERENCE[1]
+        (1, &REFERENCE[1])
     } else {
-        &REFERENCE[2]
+        (2, &REFERENCE[2])
     }
 }
 

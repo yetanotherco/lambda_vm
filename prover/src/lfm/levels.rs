@@ -3564,7 +3564,7 @@ pub(super) fn stream_level_over_arenas(
         ex.finish().map_err(|e| format!("the execution: {e:?}"))?
     };
     // PoC (design B piece 5 on two cards): a paged range leaf's records gathered by its order.
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[cfg(feature = "parallel")]
     let execution = {
         let mut execution = execution;
         let paged_s = if opts.paged {
