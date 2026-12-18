@@ -74,10 +74,83 @@ meta def exportKeccakRc : IO Unit := do
   IO.FS.writeFile "export/keccak_rc.json" json.compress
   IO.println "wrote export/keccak_rc.json"
 
+/-- Field sets to sample for DECODE. `decode.rs` has no constraints and no fixed table -- its
+rows are the program's -- so there is no circuit or table to export. What the differential can
+pin is the one piece of arithmetic the chip does carry: `packed_decode`. These cover each flag
+alone, each byte field at its edges, and pseudo-random mixtures. -/
+meta def decodeSamples : List DecodeCore.Fields :=
+  let zero : DecodeCore.Fields :=
+    ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
+  let ofLists (f : List ℕ) (b : List ℕ) : DecodeCore.Fields :=
+    ⟨f.getD 0 0, f.getD 1 0, f.getD 2 0, f.getD 3 0, f.getD 4 0, f.getD 5 0, f.getD 6 0,
+     f.getD 7 0, f.getD 8 0, f.getD 9 0,
+     b.getD 0 0, b.getD 1 0, b.getD 2 0, b.getD 3 0, b.getD 4 0, b.getD 5 0⟩
+  -- one flag at a time, every other field zero
+  let singles := (List.range 10).map fun i =>
+    ofLists ((List.range 10).map fun j => if i = j then 1 else 0) []
+  -- one byte field at a time, at each edge; 0 is left out because `zero` already covers it
+  -- and repeating it per field would give six identical rows
+  let edges := [1, 0x1F, 0x7F, 0x80, 0xFF]
+  let bytes := (List.range 6).flatMap fun i =>
+    edges.map fun v => ofLists [] ((List.range 6).map fun j => if i = j then v else 0)
+  -- every flag and every byte at once
+  let full := ofLists (List.replicate 10 1) (List.replicate 6 0xFF)
+  let random := (List.range 64).map fun k =>
+    let h := fun (s : ℕ) => (k * 2654435761 + s * 40503 + 12345)
+    ofLists ((List.range 10).map fun j => h (j + 1) % 2)
+            ((List.range 6).map fun j => h (j + 20) % 256)
+  [zero, full] ++ singles ++ bytes ++ random
+
+/-- An entry with the one-entry `Program` that holds it. -/
+meta def decodeProgram (e : DECODE.Entry) (h : e.WellFormed) : DECODE.Entry × DECODE.Program :=
+  (e, DECODE.Program.single e h)
+
+/-- Entries whose `DECODE` message is taken out of `DECODE.table` itself, through a
+one-entry `Program`, so the differential pins the order the chip's bus interaction sends.
+The first has five pairwise distinct elements, nonzero high limbs among them, so any
+permutation of `Msg` shows; the second is the padding entry at `pc = 1`; the third mixes
+flags and bytes. -/
+meta def decodePrograms : List (DECODE.Entry × DECODE.Program) :=
+  [ decodeProgram
+      ⟨0x80001234, 7, 0xFFFFFFFF, 5,
+       ⟨1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF⟩⟩
+      ⟨by decide, by decide, by decide, by decide, ⟨by decide, by decide⟩⟩
+  , decodeProgram
+      ⟨1, 0, 0, 0, ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩⟩
+      ⟨by decide, by decide, by decide, by decide, ⟨by decide, by decide⟩⟩
+  , decodeProgram
+      ⟨0x1000, 0xFFFFFFFF, 0x12345678, 0xFFFFFFFF,
+       ⟨1, 0, 1, 0, 1, 0, 0, 1, 0, 0, 3, 0x1F, 7, 2, 0x21, 0x80⟩⟩
+      ⟨by decide, by decide, by decide, by decide, ⟨by decide, by decide⟩⟩ ]
+
+/-- DECODE exports the sixteen fields of each sample and the element they pack into, so
+`lean_diff_decode` can check `DecodeCore.pack` against `ShrunkDecode::pack`, and, for the
+entries of `decodePrograms`, the message `DECODE.table` serves, so it can check the element
+order against the chip's bus interaction. The chip's five value columns are preprocessed
+from the program and its one interaction carries them unchanged. -/
+meta def exportDecode : IO Unit := do
+  let samples := decodeSamples.map fun f =>
+    toJson [f.flag 0, f.flag 1, f.flag 2, f.flag 3, f.flag 4, f.flag 5, f.flag 6, f.flag 7,
+            f.flag 8, f.flag 9, f.byte 0, f.byte 1, f.byte 2, f.byte 3, f.byte 4, f.byte 5,
+            DecodeCore.pack f]
+  let entries ← decodePrograms.mapM fun (e, prog) => do
+    let channel ← channelJson (DECODE.table prog) 1 [0]
+    let f := e.fields
+    pure <| Json.mkObj [
+      ("entry", toJson [e.pcLo, e.pcHi, e.immLo, e.immHi,
+        f.flag 0, f.flag 1, f.flag 2, f.flag 3, f.flag 4, f.flag 5, f.flag 6, f.flag 7,
+        f.flag 8, f.flag 9, f.byte 0, f.byte 1, f.byte 2, f.byte 3, f.byte 4, f.byte 5]),
+      ("channel", channel)]
+  let json := Json.mkObj [("name", "decode"), ("samples", Json.arr samples.toArray),
+    ("entries", Json.arr entries.toArray)]
+  IO.FS.writeFile "export/decode.json" json.compress
+  IO.println "wrote export/decode.json"
+
 /-- The bus IDs the verifier proofs use (`Verifier.rustBusId`), for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
   let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "BRANCH",
-    "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "LOCAL_ARE_BYTES", "LOCAL_BYTE_ALU"]
+    "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "LOCAL_ARE_BYTES",
+    "LOCAL_BYTE_ALU"]
   let json := Json.mkObj (names.map fun n => (n, toJson (Verifier.rustBusId n).val))
   IO.FS.writeFile "export/bus_ids.json" (json.pretty 100)
   IO.println "wrote export/bus_ids.json"
@@ -93,4 +166,5 @@ public meta def main : IO Unit := do
   exportCircuit "keccak_round" KECCAK_ROUND.main
   exportBitwise
   exportKeccakRc
+  exportDecode
   exportBusIds

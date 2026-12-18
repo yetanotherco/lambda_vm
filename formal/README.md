@@ -257,6 +257,30 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   stays a byte because its two sources sit a halfword apart and their bits never
   collide inside one (`piVal_lt`). Without them χ's lookups would carry operands
   `BYTE_ALU` has no row for.
+- `LambdaVM/Tables/DecodeCore.lean` and `Tables/Decode.lean` — the DECODE table,
+  which like KECCAK_RC is a static lookup channel and not a chip: `decode.rs`
+  emits no constraint and one interaction, and its five value columns are
+  preprocessed from the committed program. So there is no `circuit` here either,
+  and soundness over zero constraints would say nothing. What the model does say
+  is where the content is. `DecodeCore.pack` is `packed_decode`: ten flag bits at
+  positions 0..9 and six bytes at `10 + 8·i`, the layout
+  `ShrunkDecode::pack` in `types.rs` fixes — not the field order of the prose
+  list in `decode.toml`. `ShrunkDecode::pack` folds its shifted fields with `|`
+  and this with `+`, which agree only because no field reaches into another's
+  bits — not assumed, but what `unpackFlag_pack` and `unpackByte_pack` say.
+  `pack_inj` proves that packing is unambiguous, which is what lets CPU and
+  CPU32 unpack it with constraints and pin an instruction;
+  `unpack_of_guarantees`, `bounds_of_guarantees` and `same_pc` are the interface
+  they take. The table is a `Program` parameter, not a constant, since it *is*
+  the program; binding it to an ELF is the verifier's job, outside the AIR, and
+  the file says so. `Program`'s two hypotheses, `wellFormed` and `pcFunctional`,
+  are checked on the prover's table by `lean_diff_decode_program`, and
+  `pcFunctional` holds only because no instruction sits at the padding's
+  `pc = 1`: `generate_decode_trace` does not check that, and the ELF's word
+  alignment is what keeps it true. `packed` is the one value in the whole model that passes `2^40`: it packs
+  58 bits, so it needs the bound against `p` itself rather than the `2^40` helper
+  every other limb uses. `decode.toml` is identical in all three spec revisions;
+  PR #1049 rewrites `cpu.toml` and `cpu32.toml`, the consumers, instead.
 
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
@@ -381,6 +405,17 @@ enforces, on every PR:
   include the all-ones and all-zeros states, which the parity chain, the
   rotation carries and χ's complement each need and a random state reaches on
   no byte.
+- DECODE: no constraints and no circuit. `lean_diff_decode` checks that
+  `DecodeCore.pack` and `ShrunkDecode::pack` agree on 106 exported samples: all
+  flags off, all on, each flag alone, each byte field at `1`, `0x1F`, `0x7F`,
+  `0x80` and `0xFF`, and 64 pseudo-random fillings. It also takes three messages
+  out of `DECODE.table` itself and checks them against `bus_interactions()`
+  evaluated on the row the generator writes, which pins the bus, the direction,
+  the multiplicity and the order of the five elements — the first entry's are
+  pairwise distinct, so a permuted `Msg` would show. `lean_diff_decode_program`
+  checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
+  `instructions_from_elf` on an ELF made in the test, and that a map with an
+  instruction at `pc = 1` breaks them.
 
 Every modelled chip now has a test here. The three that landed without one,
 BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were
@@ -654,6 +689,12 @@ branch; naming the disjunct and clearing the conjunction took it from 15s to 9s.
 
 Scope limits, not bugs. Each is also noted where it applies.
 
+- **DECODE's table is a parameter, and nothing builds one.** The model proves
+  what holds of any well-formed `Program`: that a pulled message is one of its
+  entries, with its sixteen fields and their bounds. That the program is the
+  committed ELF is not stated here, because `decode.rs` does not state it
+  either — the verifier binds the preprocessed columns, outside the AIR. And
+  until CPU or CPU32 pulls the channel, nothing in the model exercises it.
 - **KECCAK_ROUND is in no ensemble.** The chip itself is proven: `circuit`
   carries soundness and completeness over 1,480 columns, 141 constraints and
   1,011 interactions. What it has no counterpart for is its `KECCAK` push, which
@@ -680,9 +721,10 @@ Scope limits, not bugs. Each is also noted where it applies.
   checked.
 - **BRANCH is in no ensemble.** Nothing modelled pulls the `BRANCH` bus: its
   only puller is `CPU`, with multiplicity `branch_cond` (`cpu.rs`), and the
-  CPU reaches nine buses of which five — `Reg`, `Decode`, `Cpu32`,
-  `MemoryOp`, `Ecall` — have no model at all. So `BRANCH.circuit` is a row
-  theorem and a differential check, and no more: no `LogUpBalanced` argument
+  CPU reaches nine buses of which four — `Reg`, `Cpu32`, `MemoryOp`, `Ecall`
+  — have no model at all, `Decode` being the one that now does. So
+  `BRANCH.circuit` is a row theorem and a differential check, and no more: no
+  `LogUpBalanced` argument
   ties its rows to anything, the way `LtStaged` and `DvrmStaged` do for theirs.
   Adding it to `DvrmStaged` would not help, since a bus that is only pushed
   cannot balance.
