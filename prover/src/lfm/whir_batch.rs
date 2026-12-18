@@ -1046,6 +1046,20 @@ pub(crate) fn emit_table_term_at_with(
     extras: [Option<&[Ext]>; 2],
 ) -> Ext {
     let _cs = super::builder::census_hook::Scope::new("emit_table_term_at_with");
+    super::builder::census_hook::note(|| {
+        format!(
+            "term roots{} bus{} cols{} vars{} row_vars{} pad{} g{} l{} x{}",
+            shape.ir.num_roots(),
+            shape.bus.len(),
+            shape.num_columns,
+            shape.num_vars,
+            row_vars,
+            u8::from(padding.is_some()),
+            u8::from(pair.global.is_some()),
+            u8::from(pair.local.is_some()),
+            u8::from(extras.iter().any(Option::is_some))
+        )
+    });
     let [lambda, lambda2, lambda3] = ctx.lambdas;
     let pair_powers = |first: usize| -> (Ext, Ext) {
         match first {

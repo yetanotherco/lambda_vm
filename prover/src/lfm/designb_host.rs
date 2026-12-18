@@ -46,6 +46,10 @@ thread_local! {
     static PREP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// The last emitted plan's table kinds (AIR names without an index suffix).
     static KINDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The last schedule_of's census notes (distinct texts).
+    static LAST_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The last emitted plan's prepared roots (per stack, in plan order).
+    static PREP_ROOTS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 const W_LOCAL: u32 = 0;
 const W_B3: u32 = 1;
@@ -472,6 +476,8 @@ pub(crate) struct Derived {
     pub(crate) new_by: Vec<(&'static str, usize, u64)>,
     /// The largest new bodies: label, instructions, kinds.
     pub(crate) new_detail: Vec<String>,
+    /// Every body this block added to the ROM (its digest).
+    pub(crate) new_ids: Vec<u128>,
 }
 
 /// Emits today's leaf of `statement` (production finish, multiplicities filled) with the census
@@ -510,6 +516,13 @@ fn emit(
     let (mut stacks, mut dec, mut pages, mut cells, mut dec_cells) =
         (0usize, 0usize, 0usize, 0u64, 0u64);
     let mut heights: HashMap<(String, usize, usize), usize> = HashMap::new();
+    PREP_ROOTS.with(|r| {
+        *r.borrow_mut() = plan
+            .prepared()
+            .iter()
+            .flat_map(|p| p.roots.iter().map(|c| c.to_vec()))
+            .collect()
+    });
     for p in plan.prepared() {
         stacks += 1;
         for (i, &(_, air, prefix)) in p.tables.iter().enumerate() {
@@ -546,6 +559,7 @@ fn emit(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
+    hook::NOTES.with(|m| m.borrow_mut().clear());
     let r = plan.emit_closed_block_parts(&mut b, |_, _| Ok(()));
     hook::ON.with(|o| o.set(false));
     r?;
@@ -584,6 +598,21 @@ pub(crate) fn schedule_of(
     hier: bool,
 ) -> Result<Derived, String> {
     let (instrs, marks, plan_s, emit_s) = emit(elf, statement)?;
+    let notes = hook::NOTES.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    LAST_NOTES.with(|l| {
+        let mut v: Vec<String> = notes.iter().map(|n| n.1.clone()).collect();
+        v.sort();
+        v.dedup();
+        *l.borrow_mut() = v;
+    });
+    let note_at = |lo: usize| -> String {
+        let k = notes.partition_point(|n| n.0 <= lo);
+        if k == 0 {
+            String::new()
+        } else {
+            format!(" <{}>", notes[k - 1].1)
+        }
+    };
     let t = Instant::now();
     let release_pos = marks
         .iter()
@@ -656,6 +685,7 @@ pub(crate) fn schedule_of(
     let new = Mutex::new((0usize, 0u64));
     let new_by = Mutex::new(HashMap::<&'static str, (usize, u64)>::new());
     let new_detail = Mutex::new(Vec::<(u32, String)>::new());
+    let new_ids = Mutex::new(Vec::<u128>::new());
     let der = |lo: usize, hi: usize, label: &'static str| {
         derive(
             &instrs[lo..hi],
@@ -699,8 +729,14 @@ pub(crate) fn schedule_of(
             e.1 += body.n_instrs as u64;
             new_detail.lock().unwrap().push((
                 body.n_instrs,
-                format!("{label}#{} [{}]", body.n_instrs, kinds(&instrs[lo..hi])),
+                format!(
+                    "{label}#{} [{}]{}",
+                    body.n_instrs,
+                    kinds(&instrs[lo..hi]),
+                    note_at(lo)
+                ),
             ));
+            new_ids.lock().unwrap().push(h);
             r.insert(h, Some(Arc::new(body)));
         }
         (lo, h, words)
@@ -987,6 +1023,7 @@ pub(crate) fn schedule_of(
         new_instrs,
         new_by,
         new_detail,
+        new_ids: new_ids.into_inner().unwrap(),
     })
 }
 
@@ -1864,6 +1901,1308 @@ mod tests {
             pct(&mut ew, 1.0),
             if pass { "PASS" } else { "FAIL" },
             t0.elapsed().as_secs_f64()
+        );
+    }
+
+    // ── Piece 7: the release ROM, enumerated from synthetic statements ──
+
+    use crate::call_tables::{CallTable, KIND_RELATIONS, KindRelation};
+
+    /// The call kinds a statement of this build can name.
+    fn landed() -> Vec<CallTable> {
+        CallTable::ALL
+            .iter()
+            .copied()
+            .filter(|k| k.caps().is_some())
+            .collect()
+    }
+
+    /// `kinds` closed under the rules between kinds (a table and what it needs or comes with).
+    fn with_partners(kinds: &[CallTable]) -> Vec<CallTable> {
+        let mut v = kinds.to_vec();
+        loop {
+            let n = v.len();
+            for r in KIND_RELATIONS {
+                let (a, b) = match *r {
+                    KindRelation::OneWhenAny { table, of }
+                    | KindRelation::SomeWhenAny { table, of } => (table, of),
+                    KindRelation::Needs { table, needs } => (table, needs),
+                };
+                if v.contains(&a) || v.contains(&b) {
+                    for k in [a, b] {
+                        if !v.contains(&k) {
+                            v.push(k);
+                        }
+                    }
+                }
+            }
+            if v.len() == n {
+                break;
+            }
+        }
+        v.sort();
+        v
+    }
+
+    /// A call table's height (log rows) in a synthetic statement at target `h`: a constant
+    /// table's own, else `h` within the kind's cap (at least 1).
+    fn call_height(k: CallTable, h: usize) -> usize {
+        match k {
+            CallTable::Sha256K => crate::tables::sha256_k::NUM_ROWS.trailing_zeros() as usize,
+            CallTable::JumpdestStep => {
+                crate::tables::jumpdest_step::NUM_ROWS.trailing_zeros() as usize
+            }
+            _ => h.clamp(1, k.caps().expect("landed").max_vars),
+        }
+    }
+
+    /// A synthetic 128 statement for the ROM enumeration: a small base mix (`base`: family, log
+    /// rows), plus one table of each of `calls` at `call_height(_, h)`. `alone`: every call table
+    /// in a group of its own after the packed rest; else all packed as the prover packs.
+    fn synth(
+        elf: &[u8],
+        base: &[(&str, usize)],
+        calls: &[CallTable],
+        h: usize,
+        alone: bool,
+    ) -> Result<crate::block_whir::OwnedBlockStatement, String> {
+        let rows: Vec<(String, usize, usize)> = base
+            .iter()
+            .map(|&(f, r)| (f.to_string(), r, 1))
+            .chain(
+                calls
+                    .iter()
+                    .map(|&k| (k.name().to_string(), call_height(k, h), 1)),
+            )
+            .collect();
+        let alone_f: Vec<String> = if alone {
+            calls.iter().map(|k| k.name().to_string()).collect()
+        } else {
+            Vec::new()
+        };
+        synth_rows(elf, &rows, &alone_f)
+    }
+
+    /// A synthetic 128 statement of `rows` (family, log rows, count; a call kind's family is its
+    /// name), packed as the prover packs (`block_groups` over the tables in AIR order), except
+    /// that every table of a family in `alone` is taken out into a group of its own after the
+    /// packed rest. No runtime page, no private page, four zero output bytes.
+    fn synth_rows(
+        elf: &[u8],
+        rows: &[(String, usize, usize)],
+        alone: &[String],
+    ) -> Result<crate::block_whir::OwnedBlockStatement, String> {
+        synth_pages(elf, rows, alone, &[], 0)
+    }
+
+    /// [`synth_rows`] with runtime page ranges of `runtime` pages each and `private` private
+    /// input pages.
+    fn synth_pages(
+        elf: &[u8],
+        rows: &[(String, usize, usize)],
+        alone: &[String],
+        runtime: &[u64],
+        private: usize,
+    ) -> Result<crate::block_whir::OwnedBlockStatement, String> {
+        synth_full(elf, rows, alone, runtime, private, 0)
+    }
+
+    /// The synthetic statement builder. `gov`: groups the governance's slot classes admit (the
+    /// page and fixed tables in one P group, every other table in an F group of its own,
+    /// height-descending), instead of the prover's contiguous packing.
+    fn synth_full(
+        elf: &[u8],
+        rows: &[(String, usize, usize)],
+        alone: &[String],
+        runtime: &[u64],
+        private: usize,
+        gov: u8,
+    ) -> Result<crate::block_whir::OwnedBlockStatement, String> {
+        let page_size = crate::tables::page::DEFAULT_PAGE_SIZE as u64;
+        let mut ranges = Vec::new();
+        // The second range set starts off a release constant (0x4000_0000 is one).
+        let mut base = if runtime.len() == 2 {
+            0x4810_0000u64
+        } else {
+            0x4000_0000u64
+        };
+        for &count in runtime {
+            ranges.push(crate::RuntimePageRange { base, count });
+            base += (count + 2) * page_size;
+        }
+        use crate::block_whir::BlockFormat;
+        let format = BlockFormat::DEFAULT;
+        let opts = super::super::proof::block_base_options_under(&format.zf);
+        // One mix entry per family, its runs (rows, count).
+        let mut fams: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
+        for (f, r, c) in rows {
+            match fams.iter_mut().find(|x| &x.0 == f) {
+                Some(x) => x.1.push((1usize << r, *c)),
+                None => fams.push((f.clone(), vec![(1usize << r, *c)])),
+            }
+        }
+        let mix: Vec<(&str, &[(usize, usize)])> =
+            fams.iter().map(|(f, r)| (f.as_str(), &r[..])).collect();
+        let call_list: Vec<(CallTable, usize)> = landed()
+            .into_iter()
+            .filter_map(|k| {
+                let n: usize = rows.iter().filter(|r| r.0 == k.name()).map(|r| r.2).sum();
+                (n > 0).then_some((k, n))
+            })
+            .collect();
+        let halt = std::cell::Cell::new(None::<usize>);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::super::whir_block::words_tests::mix_statement_with_groups(
+                elf,
+                &opts,
+                &format,
+                &mix,
+                ranges,
+                private,
+                &call_list,
+                |airs, shapes| {
+                    let config = format.chain_config(shapes);
+                    let refs = airs.air_refs();
+                    halt.set(refs.iter().position(|a| a.name() == "HALT"));
+                    if gov == 2 {
+                        // Route 2's slot planner: full K / C / E groups, packed tail groups, the
+                        // page group; groups in the canonical class order.
+                        use crate::block_whir::slot_plan::{
+                            CAP, CLASS_ORDER, MAXP, Tab, class_of, kind_of, pack_rest, split,
+                        };
+                        let tabs: Vec<Tab> = (0..shapes.len())
+                            .map(|i| Tab {
+                                air: i,
+                                kind: kind_of(refs[i].name()),
+                                width: shapes[i].0,
+                                vars: shapes[i].1,
+                            })
+                            .collect();
+                        let (_, rest, full_groups) = split(&tabs);
+                        let (tail, pages) = pack_rest(&rest, CAP, MAXP).expect("the slot plan");
+                        let mut gs: Vec<Vec<u32>> = full_groups
+                            .iter()
+                            .chain(tail.iter())
+                            .map(|g| g.iter().map(|t| t.air as u32).collect())
+                            .collect();
+                        let lb = (
+                            "LOCAL_BYTES".to_string(),
+                            crate::tables::local_bytes::NUM_ROWS.trailing_zeros() as usize,
+                        );
+                        gs.sort_by_key(|g| {
+                            let mut t: Vec<(String, usize)> = g
+                                .iter()
+                                .map(|&i| (kind_of(refs[i as usize].name()), shapes[i as usize].1))
+                                .collect();
+                            if g.iter().any(|&i| {
+                                crate::tables::local_bytes::sends_local(
+                                    refs[i as usize].bus_interactions(),
+                                )
+                            }) {
+                                t.push(lb.clone());
+                            }
+                            let c = class_of(&t, 1).unwrap_or('F');
+                            CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(99)
+                        });
+                        gs.extend(
+                            pages
+                                .iter()
+                                .map(|g| g.iter().map(|t| t.air as u32).collect::<Vec<u32>>()),
+                        );
+                        return gs.into_iter().filter(|g| !g.is_empty()).collect();
+                    }
+                    if gov == 1 {
+                        use crate::block_whir::slot_plan::{is_page_or_fixed, kind_of};
+                        let n = shapes.len() as u32;
+                        let mut p: Vec<u32> = (0..n)
+                            .filter(|&i| is_page_or_fixed(&kind_of(refs[i as usize].name())))
+                            .collect();
+                        p.sort_by_key(|&i| std::cmp::Reverse(shapes[i as usize].1));
+                        // Every other table alone, its group's class as the governance reads it
+                        // (a local sender gets LOCAL_BYTES appended after this), groups in the
+                        // canonical class order (K, C, W, E, F, P), height-descending in a class.
+                        use crate::block_whir::slot_plan::{CLASS_ORDER, class_of};
+                        let lb = (
+                            "LOCAL_BYTES".to_string(),
+                            crate::tables::local_bytes::NUM_ROWS.trailing_zeros() as usize,
+                        );
+                        let mut rest: Vec<(usize, std::cmp::Reverse<usize>, u32)> = (0..n)
+                            .filter(|i| !p.contains(i))
+                            .map(|i| {
+                                let air = refs[i as usize];
+                                let mut t = vec![(kind_of(air.name()), shapes[i as usize].1)];
+                                if crate::tables::local_bytes::sends_local(air.bus_interactions()) {
+                                    t.push(lb.clone());
+                                }
+                                let c = class_of(&t, 1).unwrap_or('F');
+                                let rank = CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(99);
+                                (rank, std::cmp::Reverse(shapes[i as usize].1), i)
+                            })
+                            .collect();
+                        rest.sort();
+                        let mut groups: Vec<Vec<u32>> =
+                            rest.into_iter().map(|x| vec![x.2]).collect();
+                        groups.push(p);
+                        return groups;
+                    }
+                    let is_alone = |i: u32| {
+                        let n = refs[i as usize].name();
+                        let f = n.split('[').next().unwrap_or(n);
+                        alone.iter().any(|a| a == f)
+                    };
+                    let order: Vec<u32> =
+                        (0..shapes.len() as u32).filter(|&i| !is_alone(i)).collect();
+                    let ordered: Vec<(usize, usize)> =
+                        order.iter().map(|&i| shapes[i as usize]).collect();
+                    let sizes = stark::multilinear_block::block_groups(
+                        &ordered,
+                        config.format.stack,
+                        format.group_polys,
+                    )
+                    .expect("groups");
+                    let mut at = 0usize;
+                    let mut groups: Vec<Vec<u32>> = sizes
+                        .iter()
+                        .map(|&n| {
+                            let g = order[at..at + n].to_vec();
+                            at += n;
+                            g
+                        })
+                        .collect();
+                    groups.extend(
+                        (0..shapes.len() as u32)
+                            .filter(|&i| is_alone(i))
+                            .map(|i| vec![i]),
+                    );
+                    groups
+                },
+            )
+        }))
+        .map(|mut st| {
+            st.public_output = vec![0; out_len()];
+            // HALT holds one row in a proved block (the mix helper states 32).
+            if let Some(i) = halt.get() {
+                st.table_num_vars[i] = 0;
+            }
+            st
+        })
+        .map_err(|e| {
+            e.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "panic".into())
+        })
+    }
+
+    /// The synthetic statements' public output length: `DBH_OUT` (default 192, the corpus').
+    fn out_len() -> usize {
+        std::env::var("DBH_OUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(192)
+    }
+
+    /// Bodies, instructions and cells of a ROM.
+    fn rom_size(rom: &HashMap<u128, Option<Arc<Body>>>) -> (usize, u64, u64) {
+        let held: Vec<&Arc<Body>> = rom.values().flatten().collect();
+        (
+            held.len(),
+            held.iter().map(|b| b.n_instrs as u64).sum(),
+            held.iter().map(|b| b.cells() as u64).sum(),
+        )
+    }
+
+    fn env_list(name: &str, default: &str) -> Vec<String> {
+        std::env::var(name)
+            .unwrap_or_else(|_| default.to_string())
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    /// One synthetic statement per (target height, alone) into `rom`; returns (ok, refused) and
+    /// the refusals' first lines.
+    fn enumerate_into(
+        elf: &[u8],
+        base: &[(&str, usize)],
+        calls: &[CallTable],
+        heights: &[usize],
+        rom: &Rom,
+        mask: &[Vec<bool>; NUM_CHIPS],
+        workers: usize,
+    ) -> (usize, usize, Vec<String>) {
+        let specs: Vec<(usize, bool)> = heights
+            .iter()
+            .flat_map(|&h| [(h, true), (h, false)])
+            .collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out = Mutex::new((0usize, 0usize, Vec::<String>::new()));
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if i >= specs.len() {
+                            break;
+                        }
+                        let (h, alone) = specs[i];
+                        let r = synth(elf, base, calls, h, alone).and_then(|st| {
+                            schedule_of(elf, &st, rom, mask, true).map(|d| d.instrs.len())
+                        });
+                        let mut o = out.lock().unwrap();
+                        match r {
+                            Ok(n) => {
+                                o.0 += 1;
+                                println!("DBH ENUM h {h} alone {alone}: ok, {n} instrs");
+                            }
+                            Err(e) => {
+                                o.1 += 1;
+                                let line = e
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(160)
+                                    .collect::<String>();
+                                println!("DBH ENUM h {h} alone {alone}: refused: {line}");
+                                o.2.push(line);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        out.into_inner().unwrap()
+    }
+
+    /// Piece 7, first number: the bodies of the call kinds `DBH_KINDS` (default ARITH256_WIDE,
+    /// BLAKE2B), enumerated from synthetic statements at every height, against the bodies the
+    /// census found new on the held-out blocks `DBH_TEST` (a ROM learned on `DBH_LEARN` other
+    /// jobs, default 60). Prints the match and the closure with the union.
+    #[test]
+    #[ignore = "design B release ROM, per-kind enumeration: needs DBH_JOBS; box CPU only"]
+    fn designb_rom_kinds() {
+        let jobs = read_jobs();
+        let test: Vec<u64> = env_list("DBH_TEST", "26653225,26653228,26653231,26617684,26653236")
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let learn_n: usize = std::env::var("DBH_LEARN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
+        let workers: usize = std::env::var("DBH_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let kind_names = env_list("DBH_KINDS", "ARITH256_WIDE,BLAKE2B");
+        let kinds: Vec<CallTable> = kind_names
+            .iter()
+            .map(|n| {
+                *CallTable::ALL
+                    .iter()
+                    .find(|k| k.name() == n)
+                    .expect("a kind name")
+            })
+            .collect();
+        let calls = with_partners(&kinds);
+        let mask = mult_mask();
+        let t0 = Instant::now();
+        let learn: Vec<_> = jobs
+            .iter()
+            .filter(|j| !test.contains(&j.0))
+            .take(learn_n)
+            .cloned()
+            .collect();
+        let held: Vec<_> = jobs
+            .iter()
+            .filter(|j| test.contains(&j.0))
+            .cloned()
+            .collect();
+        let rom: Rom = Mutex::new(HashMap::new());
+        run_jobs(&learn, workers, &|_, elf, path| {
+            schedule_of(elf, &statement_of(path), &rom, &mask, true).expect("schedule_of");
+        });
+        let frozen: HashMap<u128, Option<Arc<Body>>> = rom.lock().unwrap().clone();
+        let (nb, ni, nc) = rom_size(&frozen);
+        println!(
+            "DBH LEARNED {} jobs: bodies {nb} instrs {ni} cells {nc} | {:.0}s",
+            learn.len(),
+            t0.elapsed().as_secs_f64()
+        );
+        // The census: each held-out block's new bodies against the learned ROM.
+        let census = run_jobs(&held, workers, &|block, elf, path| {
+            let local: Rom = Mutex::new(frozen.clone());
+            let d =
+                schedule_of(elf, &statement_of(path), &local, &mask, true).expect("schedule_of");
+            let kinds = KINDS.with(|k| k.borrow().clone());
+            let l = local.lock().unwrap();
+            let ids: Vec<(u128, &'static str, u32)> = d
+                .new_ids
+                .iter()
+                .map(|h| {
+                    let b = l[h].as_ref().unwrap();
+                    (*h, b.label, b.n_instrs)
+                })
+                .collect();
+            (block, ids, kinds)
+        });
+        // The enumeration.
+        let elf = std::fs::read(&jobs[0].1).expect("elf");
+        let base: Vec<(&str, usize)> = vec![
+            ("CPU", 12),
+            ("MEMW_R", 10),
+            (crate::tables::copy_w::NAME, 6),
+            ("MEM_LOAD8", 6),
+        ];
+        let heights: Vec<usize> = (0..=26).collect();
+        let enum_rom: Rom = Mutex::new(HashMap::new());
+        let t1 = Instant::now();
+        let (ok, refused, _) =
+            enumerate_into(&elf, &base, &calls, &heights, &enum_rom, &mask, workers);
+        let er: HashMap<u128, Option<Arc<Body>>> = enum_rom.lock().unwrap().clone();
+        let (eb, ei, ec) = rom_size(&er);
+        println!(
+            "DBH ENUMERATED kinds {:?}: statements ok {ok} refused {refused} | bodies {eb} instrs {ei} cells {ec} ({:.1} MB) | {:.1}s",
+            calls.iter().map(|k| k.name()).collect::<Vec<_>>(),
+            ec as f64 * 12.0 / 1e6,
+            t1.elapsed().as_secs_f64()
+        );
+        // Match and closure with the union.
+        let mut union = frozen.clone();
+        for (h, b) in &er {
+            if b.is_some() {
+                union.insert(*h, b.clone());
+            }
+        }
+        for (block, ids, kinds) in &census {
+            let n = ids.len();
+            let ins: u64 = ids.iter().map(|x| x.2 as u64).sum();
+            let hit: Vec<_> = ids
+                .iter()
+                .filter(|x| matches!(er.get(&x.0), Some(Some(_))))
+                .collect();
+            let hit_i: u64 = hit.iter().map(|x| x.2 as u64).sum();
+            let miss: Vec<String> = ids
+                .iter()
+                .filter(|x| !matches!(er.get(&x.0), Some(Some(_))))
+                .map(|x| format!("{}#{}", x.1, x.2))
+                .collect();
+            println!(
+                "DBH MATCH {block}: census new {n} bodies / {ins} instrs; in the enumerated ROM {} / {hit_i}; \
+                 not: {:?} | kinds {:?}",
+                hit.len(),
+                miss.iter().take(12).collect::<Vec<_>>(),
+                kinds
+            );
+        }
+        let closed = run_jobs(&held, workers, &|block, elf, path| {
+            let local: Rom = Mutex::new(union.clone());
+            let d =
+                schedule_of(elf, &statement_of(path), &local, &mask, true).expect("schedule_of");
+            println!(
+                "DBH UNION {block}: new {} ({} instrs) | {}{}",
+                d.new_bodies,
+                d.new_instrs,
+                by_label(&d.new_by, 8),
+                if d.new_instrs == 0 { " CLOSED" } else { "" }
+            );
+            d.new_instrs
+        });
+        println!(
+            "DBH KINDS SUMMARY: held-out {} closed with the union {} | {:.0}s",
+            closed.len(),
+            closed.iter().filter(|&&n| n == 0).count(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+
+    /// The families a synthetic statement states (the frame lays out the rest: fixed, page and
+    /// register tables, LOCAL_BYTES): the format's kinds less those.
+    fn mix_kinds() -> Vec<&'static str> {
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        super::super::route2_key_build::format_kinds(&format)
+            .into_iter()
+            .filter(|k| {
+                !(k.starts_with("PAGE")
+                    || *k == "LOCAL_BYTES"
+                    || *k == "REGISTER"
+                    || *k == "DECODE"
+                    || crate::block_whir::slot_plan::is_page_or_fixed(k))
+            })
+            .collect()
+    }
+
+    /// A kind's height at target `h` in a block-like statement: a call kind within its cap, CPU
+    /// within the block's, the rest at `h`.
+    fn kind_height(kind: &str, h: usize) -> usize {
+        use crate::block_whir::{
+            BLOCK_COPY_MAX_VARS, BLOCK_CPU_MAX_VARS, BLOCK_ECDAS_MAX_VARS, BLOCK_KECCAK_MAX_VARS,
+            BLOCK_KECCAK_RND_MAX_VARS, BLOCK_MAX_TABLE_VARS,
+        };
+        match landed().into_iter().find(|k| k.name() == kind) {
+            Some(k) => call_height(k, h),
+            None if kind == "CPU" => h.clamp(2, BLOCK_CPU_MAX_VARS),
+            None => h.min(match kind {
+                "COPY_W" => BLOCK_COPY_MAX_VARS,
+                "KECCAK_W" => BLOCK_KECCAK_MAX_VARS,
+                "KECCAK_RND" => BLOCK_KECCAK_RND_MAX_VARS,
+                "ECDAS" => BLOCK_ECDAS_MAX_VARS,
+                _ => BLOCK_MAX_TABLE_VARS,
+            }),
+        }
+    }
+
+    /// One synthetic statement of the release sweep.
+    #[derive(Clone, Debug)]
+    enum Spec {
+        /// `kind` at `h` beside the small base mix; `alone`: in a group of its own.
+        Kind {
+            kind: &'static str,
+            h: usize,
+            alone: bool,
+        },
+        /// Every mixable kind once at `h`; `alone`: each in a group of its own.
+        All { h: usize, alone: bool },
+        /// [`Spec::All`] grouped as the governance admits ([`synth_full`]'s `gov`).
+        Gov { h: usize },
+        /// A block-like statement grouped by route 2's slot planner.
+        Slot {
+            cpu: usize,
+            krnd: usize,
+            ecdas: usize,
+            h: usize,
+            runtime: &'static [u64],
+            private: usize,
+        },
+        /// The base mix with runtime page ranges of these counts and `private` private pages.
+        Pages {
+            runtime: &'static [u64],
+            private: usize,
+        },
+        /// A block-like statement: `cpu` CPU tables at the C slot height, `krnd` KECCAK_RND at
+        /// 2^16, `ecdas` ECDAS at the E slot height, every other kind once at `h`.
+        Block {
+            cpu: usize,
+            krnd: usize,
+            ecdas: usize,
+            h: usize,
+        },
+    }
+
+    const BASE: [(&str, usize); 4] = [("CPU", 12), ("MEMW_R", 10), ("COPY_W", 6), ("MEM_LOAD8", 6)];
+
+    /// `rows` with every call kind a stated call kind needs or comes with (the rules between
+    /// kinds), at `call_height(_, h)`.
+    fn add_partners(rows: &mut Vec<(String, usize, usize)>, h: usize) {
+        let present: Vec<CallTable> = landed()
+            .into_iter()
+            .filter(|k| rows.iter().any(|r| r.0 == k.name()))
+            .collect();
+        for p in with_partners(&present) {
+            if !rows.iter().any(|r| r.0 == p.name()) {
+                rows.push((p.name().to_string(), call_height(p, h), 1));
+            }
+        }
+    }
+
+    fn spec_statement(
+        elf: &[u8],
+        spec: &Spec,
+    ) -> Result<crate::block_whir::OwnedBlockStatement, String> {
+        use crate::block_whir::slot_plan::{SLOT_CPU_VARS, SLOT_ECDAS_VARS};
+        match *spec {
+            Spec::Kind { kind, h, alone } => {
+                let mut rows: Vec<(String, usize, usize)> =
+                    BASE.iter().map(|&(f, r)| (f.to_string(), r, 1)).collect();
+                rows.push((kind.to_string(), kind_height(kind, h), 1));
+                // A kind's partners (the rules between call kinds) at the same target.
+                if let Some(k) = landed().into_iter().find(|k| k.name() == kind) {
+                    for p in with_partners(&[k]) {
+                        if p != k {
+                            rows.push((p.name().to_string(), call_height(p, h), 1));
+                        }
+                    }
+                }
+                let alone_f = if alone {
+                    vec![kind.to_string()]
+                } else {
+                    Vec::new()
+                };
+                synth_rows(elf, &rows, &alone_f)
+            }
+            Spec::Pages { runtime, private } => {
+                let rows: Vec<(String, usize, usize)> =
+                    BASE.iter().map(|&(f, r)| (f.to_string(), r, 1)).collect();
+                synth_pages(elf, &rows, &[], runtime, private)
+            }
+            Spec::All { h, alone } => {
+                let kinds = mix_kinds();
+                let mut rows: Vec<(String, usize, usize)> = kinds
+                    .iter()
+                    .map(|k| (k.to_string(), kind_height(k, h), 1))
+                    .collect();
+                add_partners(&mut rows, h);
+                let alone_f: Vec<String> = if alone {
+                    kinds.iter().map(|k| k.to_string()).collect()
+                } else {
+                    Vec::new()
+                };
+                synth_rows(elf, &rows, &alone_f)
+            }
+            Spec::Gov { h } => {
+                let mut rows: Vec<(String, usize, usize)> = mix_kinds()
+                    .iter()
+                    .map(|k| (k.to_string(), kind_height(k, h), 1))
+                    .collect();
+                add_partners(&mut rows, h);
+                synth_full(elf, &rows, &[], &[], 0, 1)
+            }
+            Spec::Slot {
+                cpu,
+                krnd,
+                ecdas,
+                h,
+                runtime,
+                private,
+            } => {
+                use crate::block_whir::slot_plan::{SLOT_CPU_VARS, SLOT_ECDAS_VARS};
+                let mut rows: Vec<(String, usize, usize)> = Vec::new();
+                if cpu > 0 {
+                    rows.push(("CPU".into(), SLOT_CPU_VARS, cpu));
+                    // The block's last CPU table: partial, at the target height.
+                    rows.push(("CPU".into(), h.clamp(2, SLOT_CPU_VARS), 1));
+                }
+                if krnd > 0 {
+                    rows.push(("KECCAK_RND".into(), 16, krnd));
+                }
+                if ecdas > 0 {
+                    rows.push(("ECDAS".into(), SLOT_ECDAS_VARS, ecdas));
+                }
+                for k in mix_kinds() {
+                    if (k == "CPU" && cpu > 0)
+                        || (k == "KECCAK_RND" && krnd > 0)
+                        || (k == "ECDAS" && ecdas > 0)
+                    {
+                        continue;
+                    }
+                    rows.push((k.to_string(), kind_height(k, h), 1));
+                }
+                add_partners(&mut rows, h);
+                synth_full(elf, &rows, &[], runtime, private, 2)
+            }
+            Spec::Block {
+                cpu,
+                krnd,
+                ecdas,
+                h,
+            } => {
+                let mut rows: Vec<(String, usize, usize)> = Vec::new();
+                if cpu > 0 {
+                    rows.push(("CPU".into(), SLOT_CPU_VARS, cpu));
+                }
+                if krnd > 0 {
+                    rows.push(("KECCAK_RND".into(), 16, krnd));
+                }
+                if ecdas > 0 {
+                    rows.push(("ECDAS".into(), SLOT_ECDAS_VARS, ecdas));
+                }
+                for k in mix_kinds() {
+                    if (k == "CPU" && cpu > 0)
+                        || (k == "KECCAK_RND" && krnd > 0)
+                        || (k == "ECDAS" && ecdas > 0)
+                    {
+                        continue;
+                    }
+                    rows.push((k.to_string(), kind_height(k, h), 1));
+                }
+                add_partners(&mut rows, h);
+                synth_rows(elf, &rows, &[])
+            }
+        }
+    }
+
+    /// `build_release_rom`: every body the release's synthetic statements emit (the sweep:
+    /// every format kind at every height 0..=26, alone and packed; block-like statements over
+    /// the rigid groups' counts), into `rom`. No block statement is read. Prints per-spec
+    /// refusals; returns (ok, refused) and the prepared roots seen.
+    fn build_release_rom(
+        elf: &[u8],
+        rom: &Rom,
+        mask: &[Vec<bool>; NUM_CHIPS],
+        workers: usize,
+        heights: &[usize],
+        blocks: &[Spec],
+    ) -> (
+        usize,
+        usize,
+        Vec<Vec<u8>>,
+        std::collections::BTreeMap<[u64; 4], String>,
+    ) {
+        let mut specs: Vec<Spec> = Vec::new();
+        let mut seen_h = std::collections::BTreeSet::new();
+        for &h in heights {
+            let key: Vec<usize> = mix_kinds().iter().map(|k| kind_height(k, h)).collect();
+            if seen_h.insert(key) {
+                for alone in [false, true] {
+                    specs.push(Spec::All { h, alone });
+                }
+                specs.push(Spec::Gov { h });
+            }
+        }
+        specs.extend_from_slice(blocks);
+        let (a, b, c, d, refused) = run_specs(elf, &specs, rom, mask, workers);
+        // A refused all-kinds statement: each kind alone beside the base mix at that height.
+        let mut again: Vec<Spec> = Vec::new();
+        for r in &refused {
+            if let Spec::All { h, alone } = *r {
+                for k in mix_kinds() {
+                    again.push(Spec::Kind { kind: k, h, alone });
+                }
+            }
+        }
+        if again.is_empty() {
+            return (a, b, c, d);
+        }
+        println!(
+            "DBH RELEASE phase 2: {} per-kind statements for {} refused",
+            again.len(),
+            refused.len()
+        );
+        let (a2, b2, c2, d2, _) = run_specs(elf, &again, rom, mask, workers);
+        let mut roots = c;
+        for r in c2 {
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        let mut consts = d;
+        for (k, v) in d2 {
+            consts.entry(k).or_insert(v);
+        }
+        (a + a2, b + b2, roots, consts)
+    }
+
+    /// Runs `specs` into `rom`: (ok, refused count, prepared roots, closed-pool constants, the
+    /// refused specs).
+    fn run_specs(
+        elf: &[u8],
+        specs: &[Spec],
+        rom: &Rom,
+        mask: &[Vec<bool>; NUM_CHIPS],
+        workers: usize,
+    ) -> (
+        usize,
+        usize,
+        Vec<Vec<u8>>,
+        std::collections::BTreeMap<[u64; 4], String>,
+        Vec<Spec>,
+    ) {
+        let refused_specs = Mutex::new(Vec::<Spec>::new());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out = Mutex::new((0usize, 0usize, Vec::<Vec<u8>>::new()));
+        let consts = Mutex::new(std::collections::BTreeMap::<[u64; 4], String>::new());
+        let notes = Mutex::new(std::collections::BTreeSet::<String>::new());
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if i >= specs.len() {
+                            break;
+                        }
+                        let t = Instant::now();
+                        let (r, misses) = with_const_log(|| {
+                            spec_statement(elf, &specs[i])
+                                .and_then(|st| schedule_of(elf, &st, rom, mask, true))
+                        });
+                        if r.is_ok() {
+                            notes
+                                .lock()
+                                .unwrap()
+                                .extend(LAST_NOTES.with(|l| l.borrow().clone()));
+                            let mut c = consts.lock().unwrap();
+                            for (k, at) in misses {
+                                c.entry(k).or_insert(at);
+                            }
+                        }
+                        let mut o = out.lock().unwrap();
+                        match r {
+                            Ok(d) => {
+                                o.0 += 1;
+                                let roots = PREP_ROOTS.with(|r| r.borrow().clone());
+                                for root in roots {
+                                    if !o.2.contains(&root) {
+                                        o.2.push(root);
+                                    }
+                                }
+                                if d.new_instrs > 0 || !matches!(specs[i], Spec::Kind { .. }) {
+                                    println!(
+                                        "DBH SPEC {:?}: ok, {} instrs, new {} ({} instrs) {:.2}s",
+                                        specs[i],
+                                        d.instrs.len(),
+                                        d.new_bodies,
+                                        d.new_instrs,
+                                        t.elapsed().as_secs_f64()
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                o.1 += 1;
+                                refused_specs.lock().unwrap().push(specs[i].clone());
+                                let line: String =
+                                    e.lines().next().unwrap_or("").chars().take(200).collect();
+                                println!("DBH SPEC {:?}: refused: {line}", specs[i]);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let (a, b, c) = out.into_inner().unwrap();
+        let notes = notes.into_inner().unwrap();
+        println!(
+            "DBH SWEEP NOTES {}: roots0 {:?} | CPU-like (roots41) {:?}",
+            notes.len(),
+            notes
+                .iter()
+                .filter(|n| n.contains("roots0 "))
+                .collect::<Vec<_>>(),
+            notes
+                .iter()
+                .filter(|n| n.contains("roots41 "))
+                .collect::<Vec<_>>()
+        );
+        (
+            a,
+            b,
+            c,
+            consts.into_inner().unwrap(),
+            refused_specs.into_inner().unwrap(),
+        )
+    }
+
+    /// Runs `f` with the builder's constant log on; returns its result and every constant the
+    /// pool lacked (value, call site).
+    fn with_const_log<T>(f: impl FnOnce() -> T) -> (T, Vec<([u64; 4], String)>) {
+        use super::super::builder::CONST_LOG;
+        CONST_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        let r = f();
+        let log = CONST_LOG
+            .with(|l| l.borrow_mut().take())
+            .unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        let misses = log
+            .into_iter()
+            .filter(|e| e.2 && seen.insert((e.1, e.0.line(), e.0.file())))
+            .map(|(at, key, _)| {
+                (
+                    key,
+                    format!(
+                        "{}:{}",
+                        at.file().rsplit('/').next().unwrap_or(""),
+                        at.line()
+                    ),
+                )
+            })
+            .collect();
+        (r, misses)
+    }
+
+    /// Positional ROM: bodies ordered by (label, instructions, cells, template bytes); one blake3
+    /// digest over every body in that order (label, rows, widths, constant and word cells).
+    fn rom_digest(rom: &HashMap<u128, Option<Arc<Body>>>) -> ([u8; 32], Vec<u128>) {
+        let ser = |b: &Body| -> Vec<u8> {
+            // No label: a template seen first under two labels keeps the first thread's
+            // (a race), so the label is a diagnostic, not ROM content.
+            let mut v = Vec::with_capacity(b.cells() * 12 + 64);
+            for c in 0..NUM_CHIPS {
+                v.extend_from_slice(&b.rows[c].to_le_bytes());
+                v.extend_from_slice(&(b.width[c] as u32).to_le_bytes());
+                for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
+                    v.extend_from_slice(&canon(x).to_le_bytes());
+                    v.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            v.extend_from_slice(&b.n_words.to_le_bytes());
+            v.extend_from_slice(&b.val0.to_le_bytes());
+            v
+        };
+        let mut items: Vec<(&'static str, u32, Vec<u8>, u128)> = rom
+            .iter()
+            .filter_map(|(h, b)| b.as_ref().map(|b| (b.label, b.n_instrs, ser(b), *h)))
+            .collect();
+        items.sort_by(|a, b| (a.1, &a.2).cmp(&(b.1, &b.2)));
+        let mut hs = blake3::Hasher::new();
+        hs.update(b"design-b release rom v1");
+        hs.update(&(items.len() as u64).to_le_bytes());
+        for it in &items {
+            hs.update(&(it.2.len() as u64).to_le_bytes());
+            hs.update(&it.2);
+        }
+        (
+            *hs.finalize().as_bytes(),
+            items.iter().map(|x| x.3).collect(),
+        )
+    }
+
+    /// Writes `rom` to `path` in positional order (`order`, from [`rom_digest`]): per body its
+    /// lookup key (u128), label, instruction count, word counts, then per chip rows, width and
+    /// cells (constant as a canonical u64, word as u32). Little endian.
+    fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
+        let mut v: Vec<u8> = Vec::new();
+        v.extend_from_slice(b"DBROM001");
+        v.extend_from_slice(&(order.len() as u64).to_le_bytes());
+        for h in order {
+            let b = rom[h].as_ref().expect("a held body");
+            v.extend_from_slice(&h.to_le_bytes());
+            v.extend_from_slice(&(b.label.len() as u32).to_le_bytes());
+            v.extend_from_slice(b.label.as_bytes());
+            v.extend_from_slice(&b.n_instrs.to_le_bytes());
+            v.extend_from_slice(&b.n_words.to_le_bytes());
+            v.extend_from_slice(&b.val0.to_le_bytes());
+            for c in 0..NUM_CHIPS {
+                v.extend_from_slice(&b.rows[c].to_le_bytes());
+                v.extend_from_slice(&(b.width[c] as u32).to_le_bytes());
+                v.extend_from_slice(&(b.cst[c].len() as u64).to_le_bytes());
+                for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
+                    v.extend_from_slice(&canon(x).to_le_bytes());
+                    v.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        std::fs::write(path, v).expect("write the ROM");
+    }
+
+    /// Reads a ROM [`save_rom`] wrote.
+    fn load_rom(path: &str) -> HashMap<u128, Option<Arc<Body>>> {
+        let d = std::fs::read(path).expect("read the ROM");
+        assert_eq!(&d[..8], b"DBROM001", "a ROM file");
+        let mut cur = std::io::Cursor::new(&d[8..]);
+        let mut take = |n: usize| -> Vec<u8> {
+            use std::io::Read;
+            let mut v = vec![0u8; n];
+            cur.read_exact(&mut v).expect("a whole ROM file");
+            v
+        };
+        let u32_ = |s: Vec<u8>| u32::from_le_bytes(s[..].try_into().unwrap());
+        let u64_ = |s: Vec<u8>| u64::from_le_bytes(s[..].try_into().unwrap());
+        let n = u64_(take(8)) as usize;
+        let mut rom = HashMap::with_capacity(n);
+        for _ in 0..n {
+            let h = u128::from_le_bytes(take(16)[..].try_into().unwrap());
+            let ll = u32_(take(4)) as usize;
+            let label: &'static str =
+                Box::leak(String::from_utf8(take(ll)).unwrap().into_boxed_str());
+            let n_instrs = u32_(take(4));
+            let n_words = u32_(take(4));
+            let val0 = u32_(take(4));
+            let mut rows = [0u32; NUM_CHIPS];
+            let mut width = [0usize; NUM_CHIPS];
+            let mut cst: [Vec<FE>; NUM_CHIPS] = Default::default();
+            let mut word: [Vec<u32>; NUM_CHIPS] = Default::default();
+            for c in 0..NUM_CHIPS {
+                rows[c] = u32_(take(4));
+                width[c] = u32_(take(4)) as usize;
+                let k = u64_(take(8)) as usize;
+                cst[c].reserve(k);
+                word[c].reserve(k);
+                for _ in 0..k {
+                    cst[c].push(FE::from(u64_(take(8))));
+                    word[c].push(u32_(take(4)));
+                }
+            }
+            rom.insert(
+                h,
+                Some(Arc::new(Body {
+                    rows,
+                    width,
+                    cst,
+                    word,
+                    n_words,
+                    val0,
+                    n_instrs,
+                    label,
+                })),
+            );
+        }
+        rom
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// Piece 7: the release ROM from synthetic statements only (`build_release_rom`), its key
+    /// (one ROM digest by position, the release constant list, the prepared roots, the shape
+    /// table digest), and its closure on every job in `DBH_JOBS` (no job is read to build it).
+    /// `DBH_HEIGHTS` (default 0..=26), `DBH_BLOCKS` (0 = no block-like statements),
+    /// `DBH_TWICE=1` builds a second time with other workers and compares the digest.
+    #[test]
+    #[ignore = "design B release ROM: needs DBH_JOBS; box CPU only"]
+    fn designb_rom_release() {
+        let jobs = read_jobs();
+        let workers: usize = std::env::var("DBH_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let heights: Vec<usize> = std::env::var("DBH_HEIGHTS")
+            .ok()
+            .map(|v| v.split(',').map(|x| x.trim().parse().unwrap()).collect())
+            .unwrap_or_else(|| (0..=26).collect());
+        let blocks: Vec<Spec> = if std::env::var("DBH_BLOCKS").is_ok_and(|v| v == "0") {
+            Vec::new()
+        } else {
+            let mut v = Vec::new();
+            for (runtime, private) in [
+                (&[][..], 1usize),
+                (&[][..], 31),
+                (&[][..], 48),
+                (&[31u64][..], 0),
+                (&[16, 3][..], 0),
+                (&[1, 2, 4, 8][..], 21),
+                (&[64][..], 64),
+            ] {
+                v.push(Spec::Pages { runtime, private });
+            }
+            for h in (2..=21).filter(|h| h % 4 != 0) {
+                v.push(Spec::Slot {
+                    cpu: 13,
+                    krnd: 1,
+                    ecdas: 3,
+                    h,
+                    runtime: &[],
+                    private: 0,
+                });
+            }
+            // The last CPU table's ts_base is 4·2^21·k; for k a power of two it is a release
+            // constant (absolute in the body), else a literal slot: both variants, every height.
+            for cpu in [1usize, 2, 4, 8, 16, 32] {
+                for h in 2..=20 {
+                    v.push(Spec::Slot {
+                        cpu,
+                        krnd: 1,
+                        ecdas: 0,
+                        h,
+                        runtime: &[],
+                        private: 0,
+                    });
+                }
+            }
+            for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14), (24, 5, 0)] {
+                for h in [4, 8, 12, 16, 20] {
+                    for (runtime, private) in [(&[][..], 0usize), (&[16u64, 3][..], 21)] {
+                        v.push(Spec::Slot {
+                            cpu,
+                            krnd,
+                            ecdas,
+                            h,
+                            runtime,
+                            private,
+                        });
+                    }
+                }
+            }
+            for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14)] {
+                for h in [6, 12, 18] {
+                    v.push(Spec::Block {
+                        cpu,
+                        krnd,
+                        ecdas,
+                        h,
+                    });
+                }
+            }
+            v
+        };
+        let mask = mult_mask();
+        let elf = std::fs::read(&jobs[0].1).expect("elf");
+        println!(
+            "DBH RELEASE mix kinds {} {:?}",
+            mix_kinds().len(),
+            mix_kinds()
+        );
+        let t0 = Instant::now();
+        let rom: Rom = Mutex::new(HashMap::new());
+        // `DBH_ROM_IN`: a ROM `DBH_ROM_OUT` wrote (closure only; no roots or constants then).
+        let (ok, refused, roots, consts) = match std::env::var("DBH_ROM_IN") {
+            Ok(path) => {
+                *rom.lock().unwrap() = load_rom(&path);
+                (0, 0, Vec::new(), Default::default())
+            }
+            Err(_) => build_release_rom(&elf, &rom, &mask, workers, &heights, &blocks),
+        };
+        // The enumerated release constant list: today's list and every constant the sweep's
+        // emissions asked for that the pool lacked (the closed pool's fresh rows).
+        let today: std::collections::BTreeSet<[u64; 4]> = super::super::l1_release::release_words()
+            .iter()
+            .map(|w| core::array::from_fn(|i| canon(&w[i])))
+            .collect();
+        let mut by_site: HashMap<&str, usize> = HashMap::new();
+        for (k, at) in &consts {
+            if !today.contains(k) {
+                *by_site.entry(at.as_str()).or_default() += 1;
+            }
+        }
+        let mut bs: Vec<_> = by_site.into_iter().collect();
+        bs.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let enumerated: std::collections::BTreeSet<[u64; 4]> = today
+            .iter()
+            .copied()
+            .chain(consts.keys().copied())
+            .collect();
+        println!(
+            "DBH RELEASE CONSTS: today's list {} words; the sweep asked for {} constants outside it; enumerated list {} \
+             words | new by site: {:?}",
+            today.len(),
+            enumerated.len() - today.len(),
+            enumerated.len(),
+            bs
+        );
+        if let Ok(path) = std::env::var("DBH_CONSTS_OUT") {
+            let text: String = enumerated
+                .iter()
+                .map(|w| {
+                    format!(
+                        "    [{:#x}, {:#x}, {:#x}, {:#x}],\n",
+                        w[0], w[1], w[2], w[3]
+                    )
+                })
+                .collect();
+            std::fs::write(path, text).expect("write the list");
+        }
+        let build_s = t0.elapsed().as_secs_f64();
+        // `DBH_UNION_LEARN=n`: also learn the LAST `n` jobs into the ROM (learned + enumerated);
+        // the closure is then reported on the other jobs (the giant is the first).
+        let learn_n: usize = std::env::var("DBH_UNION_LEARN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if learn_n > 0 {
+            let enum_n = rom.lock().unwrap().values().flatten().count();
+            let n = learn_n.min(jobs.len());
+            run_jobs(&jobs[jobs.len() - n..], workers, &|_, elf, path| {
+                schedule_of(elf, &statement_of(path), &rom, &mask, true).expect("schedule_of");
+            });
+            let all_n = rom.lock().unwrap().values().flatten().count();
+            println!(
+                "DBH UNION learned {learn_n} jobs: bodies {enum_n} enumerated + {} learned",
+                all_n - enum_n
+            );
+        }
+        let jobs: Vec<(u64, String, String)> =
+            jobs[..jobs.len() - learn_n.min(jobs.len())].to_vec();
+        let frozen: HashMap<u128, Option<Arc<Body>>> = rom.lock().unwrap().clone();
+        let (nb, ni, nc) = rom_size(&frozen);
+        let (dig, order) = rom_digest(&frozen);
+        if let Ok(path) = std::env::var("DBH_ROM_OUT") {
+            save_rom(&path, &frozen, &order);
+            println!("DBH RELEASE ROM written to {path}");
+        }
+        let t1 = Instant::now();
+        let table = super::super::whir_block::lean_plan::ShapeTable::from_release(&elf)
+            .expect("shape table");
+        let shape_digest = table.digest();
+        let release: Vec<u64> = super::super::l1_release::release_words()
+            .iter()
+            .flat_map(|w| w.iter().map(canon).collect::<Vec<_>>())
+            .collect();
+        let mut kh = blake3::Hasher::new();
+        kh.update(b"design-b verifier key v1");
+        kh.update(&dig);
+        kh.update(&(release.len() as u64).to_le_bytes());
+        for x in &release {
+            kh.update(&x.to_le_bytes());
+        }
+        kh.update(&(roots.len() as u64).to_le_bytes());
+        for r in &roots {
+            kh.update(r);
+        }
+        kh.update(&shape_digest);
+        let key = kh.finalize();
+        println!(
+            "DBH RELEASE ROM: specs ok {ok} refused {refused} | bodies {nb} (positional ids 0..{}) instrs {ni} cells {nc} \
+             ({:.1} MB at 12 B) | build {build_s:.1}s on {workers} workers | rom digest {} | release words {} | \
+             prepared roots {} | shape table digest {} ({:.2}s) | KEY {}",
+            order.len(),
+            nc as f64 * 12.0 / 1e6,
+            hex(&dig),
+            release.len() / 4,
+            roots.len(),
+            hex(&shape_digest),
+            t1.elapsed().as_secs_f64(),
+            hex(key.as_bytes())
+        );
+        let mut fam: HashMap<&'static str, (usize, u64)> = HashMap::new();
+        for b in frozen.values().flatten() {
+            let e = fam.entry(b.label).or_default();
+            e.0 += 1;
+            e.1 += b.n_instrs as u64;
+        }
+        let mut fam: Vec<(&'static str, usize, u64)> =
+            fam.into_iter().map(|(l, (n, i))| (l, n, i)).collect();
+        fam.sort_by_key(|x| std::cmp::Reverse(x.2));
+        println!("DBH RELEASE families: {}", by_label(&fam, 25));
+        if std::env::var("DBH_TWICE").is_ok_and(|v| v == "1") {
+            let rom2: Rom = Mutex::new(HashMap::new());
+            let w2 = (workers / 2).max(1);
+            build_release_rom(&elf, &rom2, &mask, w2, &heights, &blocks);
+            let (dig2, _) = rom_digest(&rom2.lock().unwrap());
+            println!(
+                "DBH RELEASE TWICE: digest {} on {w2} workers: {}",
+                hex(&dig2),
+                if dig2 == dig { "EQUAL" } else { "DIFFERS" }
+            );
+        }
+        // Closure on every job.
+        let tested = run_jobs(&jobs, workers, &|block, elf, path| {
+            let local: Rom = Mutex::new(frozen.clone());
+            let (d, misses) = with_const_log(|| {
+                schedule_of(elf, &statement_of(path), &local, &mask, true).expect("schedule_of")
+            });
+            let outside: Vec<&([u64; 4], String)> = misses
+                .iter()
+                .filter(|m| !enumerated.contains(&m.0))
+                .collect();
+            let mut os: HashMap<&str, usize> = HashMap::new();
+            for m in &outside {
+                *os.entry(m.1.as_str()).or_default() += 1;
+            }
+            println!(
+                "DBH CONSTS {block}: pool misses {} (distinct value, site), outside the enumerated list {} {:?}",
+                misses.len(),
+                outside.len(),
+                os
+            );
+            let r = PREP_ROOTS.with(|r| r.borrow().clone());
+            let roots_in = r.iter().all(|x| roots.contains(x));
+            println!(
+                "DBH REL {block}: instrs {} new {} ({} instrs) | roots in key {roots_in} | {}{}",
+                d.instrs.len(),
+                d.new_bodies,
+                d.new_instrs,
+                by_label(&d.new_by, 8),
+                if d.new_instrs == 0 { " CLOSED" } else { "" }
+            );
+            if !d.new_detail.is_empty() {
+                println!("DBH RELNEW {block}: {}", d.new_detail.join(" | "));
+            }
+            (block, d.new_instrs, roots_in, outside.len())
+        });
+        let n = tested.len();
+        let zero = tested.iter().filter(|t| t.1 == 0).count();
+        let mut ni: Vec<f64> = tested.iter().map(|t| t.1 as f64).collect();
+        println!(
+            "DBH RELEASE SUMMARY: tested {n}, closed {zero} ({:.1} %) | new instrs p50 {:.0} p90 {:.0} max {:.0} | \
+             roots in key {} / {n} | constants all in the enumerated list {} / {n} | {}",
+            100.0 * zero as f64 / n.max(1) as f64,
+            pct(&mut ni, 0.5),
+            pct(&mut ni, 0.9),
+            pct(&mut ni, 1.0),
+            tested.iter().filter(|t| t.2).count(),
+            tested.iter().filter(|t| t.3 == 0).count(),
+            if zero == n { "PASS" } else { "FAIL" }
         );
     }
 }
