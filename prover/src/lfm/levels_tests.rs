@@ -3276,7 +3276,7 @@ fn rta_one_run(
                 &elf,
                 &cfg.format,
                 run.base_proof.statement(),
-                super::merkle_cap::CapMux::Packed,
+                super::merkle_cap::LEVEL_CAP_MUX,
             )
             .expect("derive the verifier's block plan");
             let points: Vec<_> = run.digested_points.iter().map(Vec::as_slice).collect();
@@ -4254,7 +4254,7 @@ fn no_production_code_builds_weakened_verifier_checks() {
 /// runs. Read from the source, every function on the entry's path down to
 /// the plan and the level children, whitespace collapsed:
 /// - the entry (`verify_blake3_block_compression`) derives its plan through
-///   `verifier_level_plan` under the packed cap check and verifies the tight
+///   `verifier_level_plan` under the levels' cap check (`LEVEL_CAP_MUX`) and verifies the tight
 ///   last proof through `verify_levels_with_points`;
 /// - each link of the path: `verifier_level_plan` calls
 ///   `verifier_level_plan_with`, which calls `level_plan_with(.., None,
@@ -4294,7 +4294,7 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
         ),
         (
             "verify_blake3_block_compression_using",
-            "verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key)?",
+            "verifier_level_plan_using(elf, &format, statement, LEVEL_CAP_MUX, key)?",
         ),
         (
             "verify_blake3_block_compression_using",
@@ -4415,7 +4415,7 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
     use super::levels::{
         prove_block_levels_format, verifier_level_plan, verify_levels_with_digests,
     };
-    use super::merkle_cap::CapMux;
+    use super::merkle_cap::LEVEL_CAP_MUX;
 
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let mode = ProofCompression::Three;
@@ -4455,7 +4455,7 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
         assert_eq!(run.levels.len(), count);
         assert_eq!(run.digested_points.len(), count - 1);
         assert_eq!(run.times.wrap_stream.is_some(), stream);
-        let plan = verifier_level_plan(&elf, &format, run.base_proof.statement(), CapMux::Packed)
+        let plan = verifier_level_plan(&elf, &format, run.base_proof.statement(), LEVEL_CAP_MUX)
             .expect("derive the verifier's own plan");
         let proof = run.proofs.last().expect("last proof");
         assert_eq!(

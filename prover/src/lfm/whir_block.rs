@@ -326,8 +326,8 @@ pub struct WhirBlockPlan {
     /// The statement's `append_bytes` calls replayed by the leaves.
     statement_calls: Vec<Vec<u8>>,
     pub(crate) greedy_lean_tail: bool,
-    /// The cap check its programs' BLAKE3 openings take, when the deriver
-    /// named it; `None` takes [`super::merkle_cap::CapMux::Packed`].
+    /// The cap check its programs' BLAKE3 openings take: the deriver's, else
+    /// [`super::merkle_cap::LEVEL_CAP_MUX`]. Always named.
     cap_mux: Option<super::merkle_cap::CapMux>,
     public_output: Vec<u8>,
     /// The statement's groups: AIR indices in each group's order.
@@ -582,6 +582,10 @@ impl WhirBlockPlan {
         measure: bool,
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
+        // A deriver that names no cap check takes the levels' one, so the
+        // plan names it to every program it emits (`leaf_builder`) and to its
+        // children (`levels::child_of`).
+        let cap_mux = Some(cap_mux.unwrap_or(super::merkle_cap::LEVEL_CAP_MUX));
         let wrap_hash = super::edsl::WrapHash::Blake3;
         // The derivation's seconds by part, for the levels' stamps
         // ([`take_plan_split`]).
@@ -1023,8 +1027,9 @@ impl WhirBlockPlan {
         }
     }
 
-    /// The cap check the deriver named (`derive_full`'s or
-    /// `derive_blake3_with_share`'s `cap_mux`), if any.
+    /// The cap check the plan's programs take: the deriver's
+    /// (`derive_blake3_with_share`'s `cap_mux`), else
+    /// [`super::merkle_cap::LEVEL_CAP_MUX`].
     pub(crate) fn cap_mux(&self) -> Option<super::merkle_cap::CapMux> {
         self.cap_mux
     }
