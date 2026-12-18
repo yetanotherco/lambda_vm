@@ -1237,21 +1237,14 @@ fn lean_diff_register() {
 }
 
 /// KECCAK_ROUND is the largest chip modelled: 1,480 columns, 141 constraints and 1,011
-/// interactions, against DVRM's 35. The trace below mixes six operations -- the all-zeros and
-/// all-ones states among them, which the parity chain, the rotation carries and chi's
-/// complement each need and a random state reaches on no byte -- and pads to 256 rows, so the
-/// padding row is checked without being asked for.
+/// interactions, against DVRM's 35. The trace below mixes six operations and pads to 256 rows,
+/// so the padding row is checked without being asked for.
 #[test]
 fn lean_diff_keccak_round() {
     use crate::tables::keccak_rnd::{
         KeccakRndConstraints, KeccakRndForm, KeccakRoundOperation, bus_interactions_for, cols,
         generate_keccak_rnd_trace,
     };
-    // The model is `LeanLocal`, the form `block_whir::format::B3_BASE_KECCAK_RND` pins on the
-    // BLAKE3 base: the lean list with each `AreBytes` send on `LocalAreBytes` and each
-    // `ByteAlu` send on `LocalByteAlu`, which `BlockFormat::DEFAULT` runs. `bus_interactions()`
-    // is `Full`, the whole-run builder's form, so comparing against it would check another list.
-    let bus_interactions = || bus_interactions_for(KeccakRndForm::LeanLocal);
     use executor::vm::instruction::execution::keccak_f1600;
 
     let mut rng = SplitMix64(0xC5);
@@ -1283,7 +1276,11 @@ fn lean_diff_keccak_round() {
     // being asked for them.
     let trace = generate_keccak_rnd_trace(&ops);
     let lean = load_lean("keccak_round");
-    let interactions = bus_interactions();
+    // The model is `LeanLocal`, the form `BlockFormat::DEFAULT` runs
+    // (`block_whir::format::B3_BASE_KECCAK_RND`): the lean list with each `AreBytes` send on
+    // `LocalAreBytes` and each `ByteAlu` send on `LocalByteAlu`. `bus_interactions()` is
+    // `Full`, whose 1,031 would leave twenty Rust-only interactions here.
+    let interactions = bus_interactions_for(KeccakRndForm::LeanLocal);
     let honest = rows_of(&trace, cols::NUM_COLUMNS);
     assert_has_padding("KECCAK_ROUND", &honest, &[cols::MU]);
     assert_eq!(
@@ -1300,9 +1297,6 @@ fn lean_diff_keccak_round() {
         cols::NUM_COLUMNS,
         &honest,
     );
-    // The Lean model is the `LeanLocal` form, the one `BlockFormat::DEFAULT` runs, so both sides
-    // carry the same 1,011 interactions and agree exactly. Comparing it against `Full`'s
-    // 1,031 would leave twenty Rust-only interactions here, not Lean-only ones.
     assert!(
         report.lean_asserts_unmatched.is_empty(),
         "[KECCAK_ROUND] Lean-only constraints"

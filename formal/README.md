@@ -209,10 +209,11 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `Tables/KeccakRound.lean` — the KECCAK_ROUND chip, one Keccak-f[1600] round per
   row: **1,480 columns, 141 constraints and 1,011 bus interactions**, an order of
   magnitude past DVRM, which has 35. The `Core` is the arithmetic on naturals,
-  and its load-bearing result is that the chip's two-step ρ — `hwsl` by the
+  and its central result is that the chip's two-step ρ — `hwsl` by the
   nibble `rnc`, then π reading bytes a halfword offset `rbc` away — is
-  `rotl64 _ (KECCAK_RHO[x][y])`, the rotation the reference asks for
-  (`rho_two_steps`). It gets there through bit indices rather than arithmetic:
+  `rotl64 _ (16·rbc + rnc)`, which `rho_split` makes `KECCAK_RHO[x][y]`, the
+  rotation the reference asks for (`rotl64_eq_recombine_shifted`; on lanes,
+  `rho_two_steps`). It gets there through bit indices rather than arithmetic:
   `rotl64`'s definition multiplies by `2^s` before reducing, and `omega` loses
   the `% 2^64` of a product the size of `2^95`, while on bit indices a rotation
   is a cyclic shift and composing two is adding them (`testBit_rotl64`,
