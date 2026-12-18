@@ -2056,7 +2056,7 @@ fn designb_l2_leaf_rom() {
         .ok()
         .map_or(15, |v| v.parse().expect("q"));
     // Grid points: (instruction scale, rounds, tail scale, one chip's table override).
-    type Point = (f64, Vec<usize>, f64, Option<(usize, u32, bool)>);
+    type Point = (f64, Vec<usize>, f64, Option<(usize, u32, bool, u32)>);
     let mut points: Vec<Point> = Vec::new();
     for &s in &ladder {
         points.push((s, ref_rounds.clone(), 1.0, None));
@@ -2070,8 +2070,14 @@ fn designb_l2_leaf_rom() {
             let Some(c) = c else { continue };
             for h in 1..=cuts.log_for(Some(c), cut) {
                 for full in [true, false] {
-                    points.push((1.0, ref_rounds.clone(), 1.0, Some((k, h, full))));
+                    points.push((1.0, ref_rounds.clone(), 1.0, Some((k, h, full, 1))));
                 }
+            }
+            // A chip past its cut is several full tables at the cut, read at one claim point: the
+            // second's term shares the first's work (x-keccak-1MB: BITDEC [22, 22, 19]).
+            let top = cuts.log_for(Some(c), cut);
+            for n in [2u32, 3] {
+                points.push((1.0, ref_rounds.clone(), 1.0, Some((k, top, true, n))));
             }
         }
     }
@@ -2084,10 +2090,15 @@ fn designb_l2_leaf_rom() {
             }
         }
     }
-    let cross: Vec<f64> = std::env::var("ROM_CROSS")
-        .ok()
-        .map(|v| v.split(',').map(|x| x.parse().expect("scale")).collect())
-        .unwrap_or_default();
+    // The cross (default on): instruction x tail scales with the reference's full rounds +-1 and
+    // a half round. A small tail beside 3-5 full rounds (tail 0.5: the L1 side chain at 2^24,
+    // depth 19) is a chain no one-dimension point makes (p02-sha256-32B, p0c-bls-g1msm-1 under
+    // chip-tailchip-rnat). `ROM_CROSS=none` turns it off.
+    let cross: Vec<f64> = match std::env::var("ROM_CROSS") {
+        Ok(v) if v == "none" => Vec::new(),
+        Ok(v) => v.split(',').map(|x| x.parse().expect("scale")).collect(),
+        Err(_) => vec![0.125, 0.25, 0.5, 1.0, 1.5, 2.0, 2.6, 3.5, 5.0],
+    };
     for &a in &cross {
         for &b in &cross {
             for n in [n0.saturating_sub(1), n0, n0 + 1] {
@@ -2134,10 +2145,11 @@ fn designb_l2_leaf_rom() {
                     let ts = tail_at(*ti);
                     let mut rows = rows;
                     let mut lfm = lists_at(*si);
-                    if let Some((k, h, full)) = *ov {
+                    if let Some((k, h, full, n)) = *ov {
                         let c = LFM[k].1.expect("a chip");
-                        rows.real[c] = if full { 1usize << h } else { (1usize << h) - 1 }.max(1);
-                        lfm[k] = Some(vec![1usize << h]);
+                        let one = if full { 1usize << h } else { (1usize << h) - 1 }.max(1);
+                        rows.real[c] = one + (n as usize - 1) * (1usize << h);
+                        lfm[k] = Some(vec![1usize << h; n as usize]);
                     }
                     let p1 = CanonPlan {
                         real: rows.real.to_vec(),
