@@ -122,6 +122,9 @@ pub const fn wlfm_wrap_hash() -> WrapHash {
 
 /// The bus ids a W-leg interns before its front ([`emit_wlfm_leg_digesting`]): every id below.
 const LEG_BUS_IDS: u64 = 64;
+// Every bus id is below the prologue's bound (the largest today; `leg_bus_ids_cover_every_bus`
+// checks the whole enum).
+const _: () = assert!((crate::tables::types::BusId::B2lSpread as u64) < LEG_BUS_IDS);
 
 /// A W-leg's builder with BLAKE3 and the lean tables' compressions.
 pub fn wlfm_leg_builder() -> LfmBuilder {
@@ -1580,6 +1583,23 @@ mod ladder_tests {
             double.format.argue = config.format.argue.with_ladder(GkrLadder::Double);
             let refused = super::child_planning(&double).expect_err("refused");
             assert!(refused.contains("one tree layer"), "{rate:?}: {refused}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bus_id_tests {
+    /// Every bus id the enum knows is below the leg's prologue bound, so no table term's bus id
+    /// is interned outside the prologue.
+    #[test]
+    fn leg_bus_ids_cover_every_bus() {
+        use crate::tables::types::BusId;
+        let ids: Vec<u64> = (0..4096u64)
+            .filter(|&v| BusId::try_from(v).is_ok())
+            .collect();
+        assert!(!ids.is_empty());
+        for v in ids {
+            assert!(v < super::LEG_BUS_IDS, "bus id {v} is past the leg prologue");
         }
     }
 }
