@@ -45,7 +45,7 @@ interactions as multisets of functions, so a column or a bus message that disagr
 there. `RowSpec` and `Honest` state what an active row establishes and what the generator
 writes, and `circuit` proves both directions between them.
 
-Soundness: a row that satisfies the 141 constraints and whose 1,011 pulls are answered takes,
+Soundness: a row that satisfies the 141 constraints and whose 1,010 pulls are answered takes,
 when it is active, the state it pushes to the state it pulls by one round of Keccak-f[1600].
 Completeness: an honest row satisfies the constraints and every pull it makes is legal. The
 Keccak arithmetic is written once, in `rowSpec_of_honest`: soundness derives `Honest` from the
@@ -1229,8 +1229,8 @@ theorem iota_lane {r : Row (F p)} (h : Honest r) (hmu : r.mu ≠ 0) :
   · rw [show laneOf r.chi 0 = laneOf r.chi (laneIdx 0 0 0) from by rw [hidxb 0],
       h.chi_lane (by norm_num) (by norm_num), h.rcOf hmu]
 
-/-- **The round.** An honest active row sends one Keccak-f[1600] round of the state it
-receives. Every step above meets here: θ's chain and rotation, ρ's shift, π's reindexing, χ's
+/-- **The round.** On an honest active row, the state it pulls is one Keccak-f[1600] round of
+the state it pushes. Every step above meets here: θ's chain and rotation, ρ's shift, π's reindexing, χ's
 two lookups and ι's constant. -/
 theorem round_lane {r : Row (F p)} (h : Honest r) (hmu : r.mu ≠ 0) :
     ∀ x < 5, ∀ y < 5,

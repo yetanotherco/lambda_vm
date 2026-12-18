@@ -10,7 +10,7 @@ are numbered in `Row` field order, which is the Rust column order.
 
 BITWISE has no row circuit: its export is the table size, the size of every static lookup
 channel, and a sample of the table: the precomputed columns of `Bitwise.row i` and the message
-every channel serves at row `i`.
+every channel serves at row `i`. LOCAL_BYTES is exported the same way.
 -/
 
 open Lean LambdaVM
@@ -74,6 +74,30 @@ meta def exportKeccakRc : IO Unit := do
   IO.FS.writeFile "export/keccak_rc.json" json.compress
   IO.println "wrote export/keccak_rc.json"
 
+/-- LOCAL_BYTES rows to sample: every pair of edge bytes, which includes the last row, and
+pseudo-random rows. -/
+meta def localBytesIndices : List ℕ :=
+  let edge := [0, 1, 0x7F, 0x80, 0xFF]
+  let grid := edge.flatMap fun y => edge.map fun x => LocalBytes.index x y
+  let random := (List.range 256).map fun k => (k * 2654435761 + 12345) % LocalBytes.numRows
+  grid ++ random
+
+/-- LOCAL_BYTES the way BITWISE is exported: the table size, the precomputed columns of the
+sampled rows, and the messages each channel serves there (`LOCAL_BYTE_ALU` serves two per
+row, `AND` then `XOR`). -/
+meta def exportLocalBytes : IO Unit := do
+  let indices := localBytesIndices
+  let channels ← [
+    channelJson LocalBytes.localAreBytesTable 1 indices,
+    channelJson LocalBytes.localByteAluTable 2 indices].mapM id
+  let rowJson (r : LocalBytes.Row) : Json := toJson [r.x, r.y, r.and, r.xor]
+  let json := Json.mkObj [("name", "local_bytes"), ("numRows", LocalBytes.numRows),
+    ("indices", toJson indices),
+    ("rows", Json.arr (indices.map (rowJson ∘ LocalBytes.row)).toArray),
+    ("channels", Json.arr channels.toArray)]
+  IO.FS.writeFile "export/local_bytes.json" json.compress
+  IO.println "wrote export/local_bytes.json"
+
 /-- The bus IDs the verifier proofs use (`Verifier.rustBusId`), for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
   let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "BRANCH",
@@ -93,4 +117,5 @@ public meta def main : IO Unit := do
   exportCircuit "keccak_round" KECCAK_ROUND.main
   exportBitwise
   exportKeccakRc
+  exportLocalBytes
   exportBusIds
