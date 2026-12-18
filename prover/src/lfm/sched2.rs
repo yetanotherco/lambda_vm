@@ -4475,14 +4475,11 @@ mod tests {
                 );
             }
             if std::env::var("S2_KEYS").is_ok_and(|v| v == "1") {
-                // Change L, m1: per K / C group its key's segments (name prefix: hash), and the
-                // whole key's hash, for the key census.
+                // Change L, m1: per group its key's segments (name prefix: hash), and the whole
+                // key's hash, for the key census.
                 let n = s.group_ms.len();
                 let keys = &s.keys[s.keys.len().saturating_sub(n)..];
                 for (k, (&(g, c, _), key)) in s.group_ms.iter().zip(keys).enumerate() {
-                    if c != 'K' && c != 'C' {
-                        continue;
-                    }
                     let fh = |t: &str| {
                         let mut h = Fh(0x4b, t.len() as u64);
                         for b in t.bytes() {
