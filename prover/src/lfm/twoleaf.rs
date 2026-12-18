@@ -30,6 +30,14 @@ pub(crate) fn cuts(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
     if n < 2 {
         return Err("two leaves need at least two groups".into());
     }
+    // Design A11 (PoC, `ZF_A11_CUTEST=1`): the place rule over the plan's estimated group costs
+    // (no count pass; a function of the tuple all the same). Read by the prover and the key's
+    // derivation alike.
+    let estimated = balanced_cut(plan.costs().iter().map(|&c| c as u64).collect());
+    if std::env::var("ZF_A11_CUTEST").as_deref() == Ok("1") {
+        eprintln!("A11 CUTEST groups={n} k={} (estimated costs)", estimated);
+        return Ok(vec![0, estimated, n]);
+    }
     let workers = std::thread::available_parallelism().map_or(1, |p| p.get().min(16));
     // Each part held whole (the counts are the chunked pass's, `count_parts_chunked`); the
     // chunked pass trips the test build's per-section price.
@@ -46,6 +54,20 @@ pub(crate) fn cuts(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
         .map(|g| g.rows.iter().map(|&r| r as u64).sum())
         .collect();
     let total: u64 = rows.iter().sum();
+    let k = balanced_cut(rows.clone());
+    let left: u64 = rows[..k].iter().sum();
+    eprintln!(
+        "A7 CUTS groups={n} k={k} rows left={left} right={} total={total} (A11 estimated k={estimated})",
+        total - left
+    );
+    Ok(vec![0, k, n])
+}
+
+/// The cut `k` in `1..n` that best balances `weights[..k]` against `weights[k..]` for leaf 0's
+/// target share (ties to the smaller `k`).
+fn balanced_cut(weights: Vec<u64>) -> usize {
+    let n = weights.len();
+    let total: u64 = weights.iter().sum();
     // PoC (`ZF_A7_LEFT_PCT`, default 50): leaf 0's (the worker's) target share of the rows, so its
     // leaf can land before leaf 1's prove ends. Read by the prover and the key's derivation alike.
     let pct: u64 = std::env::var("ZF_A7_LEFT_PCT")
@@ -56,19 +78,13 @@ pub(crate) fn cuts(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
     let mut best = (u64::MAX, 1);
     let mut prefix = 0u64;
     for k in 1..n {
-        prefix += rows[k - 1];
+        prefix += weights[k - 1];
         let worst = (prefix * 100 / pct).max((total - prefix) * 100 / (100 - pct));
         if worst < best.0 {
             best = (worst, k);
         }
     }
-    let k = best.1;
-    let left: u64 = rows[..k].iter().sum();
-    eprintln!(
-        "A7 CUTS groups={n} k={k} rows left={left} right={} total={total}",
-        total - left
-    );
-    Ok(vec![0, k, n])
+    best.1
 }
 
 /// The fixed join over both leaves, a level-2 program: one W-leg per leaf (each against its own
