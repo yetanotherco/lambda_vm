@@ -245,7 +245,8 @@ fn learn(reps: &[&[Instr]]) -> Option<Body> {
     if reps.iter().any(|r| r.len() != t0.len()) {
         return None;
     }
-    let pairs: Option<Vec<Option<Vec<(u64, u64)>>>> = t0
+    type Moves = Option<Vec<(u64, u64)>>;
+    let pairs: Option<Vec<Moves>> = t0
         .par_iter()
         .zip(t1.par_iter())
         .map(|(a, b)| {
@@ -562,8 +563,8 @@ pub(crate) fn stamp_columns(bodies: &L1Bodies) -> super::compiler::LfmColumnGrou
                     let mut data: Vec<FE> = Vec::with_capacity(total);
                     {
                         let mut rest = &mut data.spare_capacity_mut()[..total];
-                        let mut jobs: Vec<(&mut [MaybeUninit<FE>], Option<(usize, u64)>)> =
-                            Vec::with_capacity(bodies.parts.len() + 1);
+                        type Job<'a> = (&'a mut [MaybeUninit<FE>], Option<(usize, u64)>);
+                        let mut jobs: Vec<Job<'_>> = Vec::with_capacity(bodies.parts.len() + 1);
                         for &(b, j, _) in &bodies.parts {
                             let (rows, w) = of(b, j);
                             let (head, tail) = rest.split_at_mut(rows * w);

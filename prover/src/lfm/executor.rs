@@ -1764,7 +1764,7 @@ impl PiecedSetup {
 fn forward_on_parts(
     instrs: &[Instr],
     num_addrs: u64,
-    ranges: &[((usize, usize), (u64, u64))],
+    ranges: &[exec_schedule::PartRange],
     hint: &(dyn Fn(&Instr) -> u64 + Sync),
 ) -> Vec<u64> {
     use rayon::prelude::*;

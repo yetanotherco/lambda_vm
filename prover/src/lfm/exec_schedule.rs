@@ -484,20 +484,22 @@ impl ScheduleBeside {
     }
 }
 
+/// A part's instruction range and address range.
+pub(crate) type PartRange = ((usize, usize), (u64, u64));
+
 /// Design A: the instruction and address ranges of a closed program's parts (front, groups,
 /// tail) from their `(instruction end, address end)`, when every group reads only the front's
 /// addresses and its own and writes only its own, the front writes only its own and the tail only
 /// its own: then the groups' dataflow passes run in parallel.
-#[allow(clippy::type_complexity)]
 pub(crate) fn independent_parts(
     instrs: &[Instr],
     parts: &[(usize, u64)],
-) -> Option<Vec<((usize, usize), (u64, u64))>> {
+) -> Option<Vec<PartRange>> {
     use rayon::prelude::*;
     if parts.len() < 3 || parts.last()?.0 != instrs.len() {
         return None;
     }
-    let ranges: Vec<((usize, usize), (u64, u64))> = parts
+    let ranges: Vec<PartRange> = parts
         .iter()
         .enumerate()
         .map(|(p, &(e, c))| {
@@ -541,7 +543,7 @@ unsafe impl Sync for Scatter {}
 pub(crate) fn build_on_parts(
     instrs: &[Instr],
     num_addrs: u64,
-    ranges: &[((usize, usize), (u64, u64))],
+    ranges: &[PartRange],
 ) -> ScheduleBeside {
     use rayon::prelude::*;
     let n = instrs.len();

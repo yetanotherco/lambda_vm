@@ -475,8 +475,8 @@ fn join_slices(slices: Vec<ColumnGroupBuilder>) -> ColumnGroup {
     let mut data: Vec<FE> = Vec::with_capacity(total);
     {
         let mut rest = &mut data.spare_capacity_mut()[..total];
-        let mut jobs: Vec<(&mut [MaybeUninit<FE>], Option<&[FE]>)> =
-            Vec::with_capacity(slices.len() + 1);
+        type Job<'a> = (&'a mut [MaybeUninit<FE>], Option<&'a [FE]>);
+        let mut jobs: Vec<Job<'_>> = Vec::with_capacity(slices.len() + 1);
         for b in &slices {
             let (head, tail) = rest.split_at_mut(b.data.len());
             jobs.push((head, Some(&b.data)));
