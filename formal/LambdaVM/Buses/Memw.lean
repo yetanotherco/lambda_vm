@@ -28,8 +28,9 @@ what was there.
 
 The two shapes do not cancel against each other, but not because their lengths differ: the
 fingerprint has no length term, so a 24-tuple whose last eight elements are zero would match
-its 16-element prefix. What separates them is element 8, which is `1` on a read (the write
-message's `is_register`, behind the eight-word output) and the value's fifth word on a write.
+its 16-element prefix. What separates them is element 8, a constant on both sides: `1` on a
+read (the write message's `is_register`, behind the eight-word output) and `0` on a write,
+where it is the value's sixth word and every sender fills it with zero.
 `PINNED_TWO_LENGTH_BUSES` in `prover/src/tables/air_index_sweep_tests.rs` pins exactly that.
 The model carries two channels under the one name, `memwRead` and `memwWrite`, mirroring the
 two signatures.
