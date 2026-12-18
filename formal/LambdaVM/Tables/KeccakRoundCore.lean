@@ -15,8 +15,7 @@ rather than the way the reference implementation states it. None of this is abou
 which is why it lives here, next to `ShiftCore`, `MulCore` and `DvrmCore`.
 
 The chip's decomposition differs from `keccak_f1600`
-(`executor/src/vm/instruction/execution.rs:1040`) in three places. Two are proven here; the
-third is proven halfway and says so.
+(`executor/src/vm/instruction/execution.rs`) in three places, all three proven here.
 
 * **θ's rotate-by-1 is done per halfword.** The reference rotates the 64-bit lane `C[x+1]`;
   the chip rotates each of its four 16-bit halfwords with `hwsl` and recombines, letting the
@@ -26,7 +25,7 @@ third is proven halfway and says so.
   lane `(x,y)` to `(y, (2x+3y) % 5)`; `pi_src_cols` reads lane `((x+3y) % 5, x)` for the
   destination `(x,y)`. `piSrc_leftInverse` and `piSrc_rightInverse` prove those inverse,
   which is what makes reading legitimate.
-* **ρ's rotation is split**, and this one is only half proven. `KECCAK_RHO[x][y]` is
+* **ρ's rotation is split**, and this one takes two steps to prove. `KECCAK_RHO[x][y]` is
   `16 · rbc + rnc` (`rho_split`): the chip shifts by the nibble `rnc` with `hwsl` and does
   the `16 · rbc` part by *reading* other bytes, so no column holds the rotated lane.
   `rotl64_shift16` proves that rotating by whole halfwords is that reindexing, and
@@ -270,10 +269,10 @@ halfword offset of `rbc` (`cols::pi_src_cols`, and `pi`'s `[[variables.virtual]]
 `spec/src/keccak_round.toml`). Composing the two gives this: halfword `hw` of the result is
 the `hwsl` pair of source halfwords `hw − rbc` and `hw − rbc − 1`.
 
-What is still open is that this equals `rotl64 a (16·rbc + rnc)`, i.e. that `rotl64`
-composes. That is a separate fact: brute force reaches neither it nor this statement
-directly (`omega` loses the `% 2 ^ 64` of a product the size of `2 ^ 95`), and the two
-halves proved here each needed their own decomposition. -/
+That this equals `rotl64 a (16·rbc + rnc)` is `rotl64_comp` and
+`rotl64_eq_recombine_shifted` below, which `rho_two_steps` puts together. Brute force reaches
+neither statement directly (`omega` loses the `% 2 ^ 64` of a product the size of `2 ^ 95`),
+which is why each needed its own decomposition. -/
 theorem rotl64_comp_halfwords {a s k : ℕ} (ha : a < 2 ^ 64) (hs : s < 16) (hk : k < 4) :
     rotl64 (rotl64 a s) (16 * k) =
       (hwslLeft (hwOf a ((4 - k) % 4)) s + hwslRight (hwOf a ((7 - k) % 4)) s)

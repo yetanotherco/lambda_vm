@@ -225,9 +225,11 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   of the column order (`8·(5x + y) + b` against `8·(x + 5y) + b`), which the
   differential check would catch at 160 of the 200 positions — they agree
   exactly when `x = y`, which `statePos_eq_stateCol_iff` proves.
-  The model is `KeccakRndForm::LeanLocal`, the form production runs:
+  The model is `KeccakRndForm::LeanLocal`, the form the block format runs by
+  default (`BlockFormat::DEFAULT`, what `cli prove` proves):
   `block_whir::format` sets `B3_BASE_LOCAL_DEFAULT = true`, so
-  `B3_BASE_KECCAK_RND` is `LeanLocal`, *"the form the levels verifier pins"*.
+  `B3_BASE_KECCAK_RND` is `LeanLocal`. `Full` is the type's `#[default]` and is
+  still what the whole-run builder uses.
   The three forms differ in the interaction list alone —
   `KeccakRndConstraints::eval` does not take the form — so the 141 constraints,
   and everything proven about them, are the chip's whatever the form.
@@ -392,8 +394,8 @@ enforces, on every PR:
   `lean_diff_keccak_round` compares against
   `bus_interactions_for(KeccakRndForm::LeanLocal)` and **not** `bus_interactions()`,
   which is `Full`: the model follows the form
-  `block_whir::format::B3_BASE_KECCAK_RND` pins, so comparing against the
-  default would check a list the prover uses only when a caller names it. The
+  `block_whir::format::B3_BASE_KECCAK_RND` pins for `BlockFormat::DEFAULT`, so
+  comparing against `Full` would check a different list. The
   interaction split (`LOCAL_BYTE_ALU` 808, `LOCAL_ARE_BYTES` 200, `KECCAK`
   twice, `KECCAK_RC` once) is what the export carries. Its honest-trace cases
   include the all-ones and all-zeros states, which the parity chain, the
@@ -558,7 +560,7 @@ writes the ensemble that crosses them. This model hit it on ALU, on ZERO, on MSB
 IS_HALF and on BYTE_ALU, each one a separate surprise.
 
 `Buses/Canonical.lean` says it up front. `modelChannels` lists the one spelling each bus
-uses; `lt_canonical` through `branch_canonical` check the seven chips against it, and four
+uses; `lt_canonical` through `keccakRound_canonical` check the eight chips against it, and four
 more checks do the same for the `LtStaged` and `eqLookup` ensembles and the stand-alone `SIGN`
 and `NEG` templates. `DvrmStaged` needs no check of its own: its `channels` is `modelChannels`
 itself. A chip that
@@ -572,7 +574,7 @@ closes by evaluating a `String` and then by `rfl` on two syntactically equal cha
 closures of a chip with 35 interactions.
 
 It leaves `model_channels_agree` behind, which is the `tables_channels` premise of an
-ensemble over all seven chips, and `modelChannels_unique_names` is its `unique_channel_names`.
+ensemble over all eight chips, and `modelChannels_unique_names` is its `unique_channel_names`.
 
 `ARE_BYTES` and `HWSL` are the two buses on `toRaw`: the first is pulled with multiplicity
 `1` everywhere, in the model and in the prover, and the second has a single puller.

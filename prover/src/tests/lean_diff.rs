@@ -1076,8 +1076,8 @@ fn lean_diff_keccak_round() {
     };
     // The model is `LeanLocal`, the form `block_whir::format::B3_BASE_KECCAK_RND` pins on the
     // BLAKE3 base: the lean list with each `AreBytes` send on `LocalAreBytes` and each
-    // `ByteAlu` send on `LocalByteAlu`. `bus_interactions()` is `Full`, which the prover uses
-    // only when a caller names it, so comparing against that would check the wrong list.
+    // `ByteAlu` send on `LocalByteAlu`, which `BlockFormat::DEFAULT` runs. `bus_interactions()`
+    // is `Full`, the whole-run builder's form, so comparing against it would check another list.
     let bus_interactions = || bus_interactions_for(KeccakRndForm::LeanLocal);
     use executor::vm::instruction::execution::keccak_f1600;
 
@@ -1127,7 +1127,7 @@ fn lean_diff_keccak_round() {
         cols::NUM_COLUMNS,
         &honest,
     );
-    // The Lean model is the `LeanLocal` form, the one the block presets pin, so both sides
+    // The Lean model is the `LeanLocal` form, the one `BlockFormat::DEFAULT` runs, so both sides
     // carry the same 1,011 interactions and agree exactly. Comparing it against `Full`'s
     // 1,031 would leave twenty Rust-only interactions here, not Lean-only ones.
     assert!(
@@ -1148,13 +1148,21 @@ fn lean_diff_keccak_round() {
     );
 }
 
+/// KECCAK_RC is a preprocessed table, not a row circuit, so there is nothing to match as
+/// constraint polynomials: the whole content is which messages the channel serves. The Lean
+/// export carries all 32 of them, padding included -- the table is small enough to go whole,
+/// unlike BITWISE, which is sampled -- and the message is exactly the nine precomputed columns,
+/// so comparing against `generate_row` compares the tables themselves. The receiver is then
+/// pinned too: its bus, its direction, the order it packs the columns in, and that it answers
+/// `MU` times, by evaluating `bus_interactions()` on every row of the trace.
 #[test]
 fn lean_diff_keccak_rc() {
     use crate::tables::keccak_rc::{
-        NUM_PRECOMPUTED_COLS, NUM_REAL_ROWS, NUM_ROWS, cols, generate_keccak_rc_trace,
-        generate_row, update_multiplicities,
+        NUM_PRECOMPUTED_COLS, NUM_REAL_ROWS, NUM_ROWS, bus_interactions, cols,
+        generate_keccak_rc_trace, generate_row, update_multiplicities,
     };
     let json = load_export("keccak_rc");
+    let challenges = Challenges::random(&mut SplitMix64(seed_of("KECCAK_RC")));
     let as_u64s = |v: &Value| -> Vec<u64> {
         v.as_array()
             .expect("array")
@@ -1244,6 +1252,33 @@ fn lean_diff_keccak_rc() {
                 "[KECCAK_RC] trace row {round}, column {col}"
             );
         }
+    }
+    // The receiver: one interaction, on the KECCAK_RC bus, receiving. On every row of the
+    // trace it answers `MU` times with the message the Lean table exports for that row,
+    // compared as the LogUp fingerprint, so the bus and the element order are both pinned.
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 1, "[KECCAK_RC] one interaction");
+    let receiver = &interactions[0];
+    assert!(!receiver.is_sender, "[KECCAK_RC] the table receives");
+    let bus = bus_id_of("KECCAK_RC");
+    assert_eq!(receiver.bus_id, bus, "[KECCAK_RC] bus id");
+    let prog = capture_interaction(receiver);
+    for (round, (row, entry)) in rows.iter().zip(messages).enumerate() {
+        let lean: Vec<FE> = as_u64s(&entry.as_array().expect("per-row array")[0])
+            .into_iter()
+            .map(FE::from)
+            .collect();
+        let (mult, rust) = rust_interaction_at(&prog, row, &challenges);
+        assert_eq!(
+            fp(&rust),
+            fp(&challenges.fingerprint(bus, &lean)),
+            "[KECCAK_RC] row {round}: the receiver's message"
+        );
+        assert_eq!(
+            fp(&mult),
+            fp(&row[cols::MU].to_extension::<Gl3>()),
+            "[KECCAK_RC] row {round}: the receiver answers MU times"
+        );
     }
 }
 
