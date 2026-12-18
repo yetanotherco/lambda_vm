@@ -145,6 +145,21 @@ pub(crate) fn record(rows: &ProgramRows, i: usize) {
     CHOICE.lock().expect("choice").insert(key(rows), i);
 }
 
+/// Shape fuzzer (tests only): the rows whose tier was the forced last resort.
+#[cfg(test)]
+static FORCED_ROWS: Mutex<std::collections::BTreeSet<Key>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+pub(crate) fn mark_forced(rows: &ProgramRows) {
+    FORCED_ROWS.lock().expect("forced").insert(key(rows));
+}
+
+#[cfg(test)]
+pub(crate) fn was_forced(rows: &ProgramRows) -> bool {
+    FORCED_ROWS.lock().expect("forced").contains(&key(rows))
+}
+
 /// Whether the canonical tiers are on (the `canon-tiers` feature): a verifier constant.
 pub const CANON_TIERS: bool = cfg!(feature = "canon-tiers");
 

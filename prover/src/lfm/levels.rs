@@ -1024,6 +1024,10 @@ fn canon_choose(
     }
     let (i, forced) = chosen.map_or((ct::FORCED, true), |i| (i, false));
     ct::record(&rows, i);
+    #[cfg(test)]
+    if forced {
+        ct::mark_forced(&rows);
+    }
     eprintln!(
         "CANON-TIERS level {index}: {}{} (natural groups {ng} polys {np} last {nl}; chosen in {:.1} ms)",
         ct::RULE[i].tag,
@@ -1031,6 +1035,42 @@ fn canon_choose(
         t0.elapsed().as_secs_f64() * 1e3
     );
     Ok(())
+}
+
+/// Shape fuzzer (tests only): the covering rule's tier at every level of `plan`'s chain under
+/// compression 4, each level's shape from its rows alone (the census path: level 1's program
+/// emitted, every next level's program emitted over the shape of the one below). Per level:
+/// (index, tier tag, forced, groups); the chain ends where the format stops it.
+#[cfg(test)]
+pub(crate) fn fuzz_tier_chain(
+    plan: &WhirBlockPlan,
+) -> Result<Vec<(usize, &'static str, bool, usize)>, String> {
+    use super::wlfm::canon_tiers as ct;
+    let compression = ProofCompression::Four;
+    let (stop, last) = (compression.stop(), compression.last());
+    let program = plan.closed_block_program()?;
+    let mut rows = super::wlfm::ProgramRows::of(&program);
+    drop(program);
+    let mut rounds = level_rounds(plan);
+    let mut bound: ChainKind = Some(*plan.id()).into();
+    let mut out = Vec::new();
+    for index in 1..=MAX_LEVELS {
+        let build = build_level_shape(&rows, rounds, (stop, index), last, bound)?;
+        let tag = ct::chosen(&rows)
+            .and_then(|i| ct::RULE.get(i))
+            .map_or("none", |t| t.tag);
+        out.push((index, tag, ct::was_forced(&rows), build.artifacts.sizes.len()));
+        if !level_more(stop, index, &build) {
+            return Ok(out);
+        }
+        let child = child_of_build(plan, &build, index);
+        let (program, _) = next_program(&child, index + 1, false)?;
+        rows = super::wlfm::ProgramRows::of(&program);
+        drop(program);
+        rounds = child.artifacts.rounds;
+        bound = ChainKind::after(&child.artifacts);
+    }
+    Err(format!("no last level in {MAX_LEVELS}"))
 }
 
 /// Level `index`'s prebuild by `prepare` under the levers it proves at: as
