@@ -774,6 +774,12 @@ impl LfmBuilder {
     /// The caller binds `p`; an absent position's checks then hold whatever its witness, and its
     /// outputs must be masked by the caller.
     pub(crate) fn set_gate(&mut self, p: Option<Felt>) {
+        // A gated division and `known_bool` see only pooled constants; a fresh row is not one.
+        // Gates are set only on route-2 leaves, which keep the uniform form off.
+        assert!(
+            p.is_none() || !self.uniform,
+            "a gate on a uniform-literal builder: its fresh rows are not pooled constants"
+        );
         self.gate = None;
         self.gate_bits.clear();
         self.gate = p.map(|p| {
