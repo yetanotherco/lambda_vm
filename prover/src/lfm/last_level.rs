@@ -791,13 +791,28 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION_EARLIER: u8 = CLUSTER_FILE_VERSIONS |
 /// current one (the cutovers at [`LAST_FILE_VERSION_COMPRESSION`] and
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`]): its layout parses, its proof does
 /// not verify under today's programs, so it is refused by its version alone.
-pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
-    // Census harnesses only (test builds): `ZF_READ_EARLIER=1` reads an earlier file's statement
-    // (the layout is the same) so a census can rebuild today's levels from it.
+/// Census harnesses only (test builds): under `ZF_READ_EARLIER=1` a reader expecting `expected`
+/// also takes the slot-groups file version just before it (the same layout), so a census can
+/// rebuild today's levels from an earlier file's statement. Never in a release build.
+pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
     #[cfg(test)]
     if std::env::var("ZF_READ_EARLIER").is_ok_and(|v| v == "1") {
-        return None;
+        return (found, expected)
+            == (
+                LAST_FILE_VERSION_COMPRESSION_SLOT_GROUPS,
+                LAST_FILE_VERSION_COMPRESSION,
+            )
+            || (found, expected)
+                == (
+                    CLUSTER_COMPRESSION_FILE_VERSION_SLOT_GROUPS,
+                    CLUSTER_COMPRESSION_FILE_VERSION,
+                );
     }
+    let _ = (found, expected);
+    false
+}
+
+pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
     matches!(
         version,
         LAST_FILE_VERSION_COMPRESSION_EARLIER
@@ -1155,7 +1170,7 @@ pub(crate) fn compression_file_parts(
     if header[..4] != LAST_FILE_MAGIC {
         return Err("missing LVLF compression header".into());
     }
-    if header[4] != version {
+    if header[4] != version && !earlier_read_ok(header[4], version) {
         if let Some(refusal) = earlier_format_refusal(header[4]) {
             return Err(refusal);
         }

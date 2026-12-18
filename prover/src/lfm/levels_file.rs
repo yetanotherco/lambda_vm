@@ -398,7 +398,7 @@ impl BlockLevelsFile {
             return Err("missing LVBLOCK3 header".into());
         }
         let header = reader.take(2)?;
-        if header[0] != version {
+        if header[0] != version && !super::last_level::earlier_read_ok(header[0], version) {
             if let Some(refusal) = super::last_level::earlier_format_refusal(header[0]) {
                 return Err(refusal);
             }
