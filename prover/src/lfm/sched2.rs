@@ -2088,9 +2088,7 @@ fn resolve_run(
             Rc::Carried(i) if d == 0 => (arg(&g.args.carried, i)?, 0),
             Rc::Answer(i) if d == 0 => (arg(&g.args.answers, i)?, 0),
             Rc::Aff(b, s) if d == 0 => (
-                i128::from(canon(
-                    &(FE::from(b) + FE::from(s) * FE::from(g.args.label)),
-                )),
+                i128::from(canon(&(FE::from(b) + FE::from(s) * FE::from(g.args.label)))),
                 0,
             ),
             _ => return Ok(false),
@@ -2134,7 +2132,9 @@ fn leaf_words(
                 .ok_or("a record reads an answer cell past its arguments")?,
             Rc::FrontEnd(o) => front_end.wrapping_sub(o),
             Rc::Val(v) => v,
-            Rc::Aff(base, slope) => canon(&(FE::from(base) + FE::from(slope) * FE::from(g.args.label))),
+            Rc::Aff(base, slope) => {
+                canon(&(FE::from(base) + FE::from(slope) * FE::from(g.args.label)))
+            }
             Rc::Slot(_) => {
                 let v = *slots
                     .get(*cur)
@@ -2384,7 +2384,8 @@ fn entries_of_parts(
             m.finish().map(|(e, _)| e)
         })
         .collect();
-    let mut entries = Vec::with_capacity(merged.iter().map(|m| m.as_ref().map_or(0, Vec::len)).sum());
+    let mut entries =
+        Vec::with_capacity(merged.iter().map(|m| m.as_ref().map_or(0, Vec::len)).sum());
     for m in merged {
         entries.extend(m?);
     }
@@ -2419,7 +2420,10 @@ fn class_line(parts: &WalkParts, entries: &[Entry], st: &Stats) -> String {
     }
     starts.push(at);
     keys.push("tail".into());
-    add("tail".into(), [0.0, parts.tail.len() as f64, 0.0, 0.0, st.tail_ms]);
+    add(
+        "tail".into(),
+        [0.0, parts.tail.len() as f64, 0.0, 0.0, st.tail_ms],
+    );
     for e in entries {
         let p = starts.partition_point(|&s| s <= e.first_seg) - 1;
         add(keys[p].clone(), [0.0, 0.0, 0.0, 1.0, 0.0]);
@@ -2460,7 +2464,8 @@ fn leaf_runs(flats: &[Flat]) -> (Vec<Entry>, usize) {
 /// `a` and `b` entry for entry, or the first difference.
 fn entries_equal(a: &[Entry], b: &[Entry]) -> Result<(), String> {
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        if (x.body, x.first_seg, x.count, x.seg_stride) != (y.body, y.first_seg, y.count, y.seg_stride)
+        if (x.body, x.first_seg, x.count, x.seg_stride)
+            != (y.body, y.first_seg, y.count, y.seg_stride)
             || x.base != y.base
             || x.stride != y.stride
         {
@@ -3196,16 +3201,22 @@ mod tests {
                 let n = body as usize + 1;
                 let count = 1 + rnd(5) as u32;
                 let fresh: Vec<i64> = (0..n).map(|_| rnd(5) as i64 - 2).collect();
-                let cont = pieces.last().filter(|p| p.0 == body && rnd(2) == 0).map(|p| {
-                    let last: Vec<i128> = p
-                        .2
-                        .iter()
-                        .zip(&p.3)
-                        .map(|(&b, &d)| i128::from(b) + i128::from(d) * i128::from(p.1))
-                        .collect();
-                    let d = if rnd(2) == 0 { p.3.clone() } else { fresh.clone() };
-                    (last, d)
-                });
+                let cont = pieces
+                    .last()
+                    .filter(|p| p.0 == body && rnd(2) == 0)
+                    .map(|p| {
+                        let last: Vec<i128> =
+                            p.2.iter()
+                                .zip(&p.3)
+                                .map(|(&b, &d)| i128::from(b) + i128::from(d) * i128::from(p.1))
+                                .collect();
+                        let d = if rnd(2) == 0 {
+                            p.3.clone()
+                        } else {
+                            fresh.clone()
+                        };
+                        (last, d)
+                    });
                 let (base, stride): (Vec<i128>, Vec<i64>) = match cont {
                     Some((b, d)) if b.iter().all(|&v| in_range(v)) => (b, d),
                     _ => (
@@ -3220,15 +3231,21 @@ mod tests {
                         fresh,
                     ),
                 };
-                let exact = base.iter().zip(&stride).all(|(&b, &d)| {
-                    in_range(b + i128::from(d) * i128::from(count - 1))
-                });
+                let exact = base
+                    .iter()
+                    .zip(&stride)
+                    .all(|(&b, &d)| in_range(b + i128::from(d) * i128::from(count - 1)));
                 let (count, stride) = if exact {
                     (count, stride)
                 } else {
                     (1, vec![0; n])
                 };
-                pieces.push((body, count, base.iter().map(|&v| v as u64).collect(), stride));
+                pieces.push((
+                    body,
+                    count,
+                    base.iter().map(|&v| v as u64).collect(),
+                    stride,
+                ));
             }
             let leaves: Vec<(u128, Vec<u64>)> = pieces
                 .iter()
@@ -3255,7 +3272,8 @@ mod tests {
             }
             let mut m = Merger::default();
             for (h, w) in &leaves {
-                m.push(*h, 1, w, &vec![0; w.len()]).expect("one word count a template");
+                m.push(*h, 1, w, &vec![0; w.len()])
+                    .expect("one word count a template");
             }
             let (got, _) = m.finish().expect("runs under 2^32");
             if let Err(e) = entries_equal(&got, &want) {
@@ -3264,7 +3282,10 @@ mod tests {
             multi += want.iter().filter(|e| e.count > 1).count();
             entries += want.len();
         }
-        assert!(multi > 10_000 && entries > multi, "runs met: {multi} of {entries}");
+        assert!(
+            multi > 10_000 && entries > multi,
+            "runs met: {multi} of {entries}"
+        );
     }
 
     fn statement_of(path: &std::path::Path) -> crate::block_whir::OwnedBlockStatement {

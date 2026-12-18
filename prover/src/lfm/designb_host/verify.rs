@@ -290,7 +290,9 @@ pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<
                         Some((lh, f)) if lh == h => f,
                         _ => {
                             let f = key.facts.get(&h).ok_or_else(|| {
-                                format!("design B verify: leaf {i}'s template {h:032x} has no facts")
+                                format!(
+                                    "design B verify: leaf {i}'s template {h:032x} has no facts"
+                                )
                             })?;
                             last = Some((h, f));
                             f
@@ -1119,10 +1121,18 @@ pub(crate) fn level1_values(
             }
             let (b, d) = (e.base[super::W_B3 as usize], e.stride[super::W_B3 as usize]);
             if b != at || (e.count > 1 && d != r as i64) {
-                let i = if b != at { e.first_seg } else { e.first_seg + 1 };
+                let i = if b != at {
+                    e.first_seg
+                } else {
+                    e.first_seg + 1
+                };
                 return Err(format!(
                     "design B verify: leaf {i}'s B3L base {} is not the {} rows before it",
-                    if b != at { b } else { word_at(e, super::W_B3 as usize, 1) },
+                    if b != at {
+                        b
+                    } else {
+                        word_at(e, super::W_B3 as usize, 1)
+                    },
                     if b != at { at } else { at + r as u64 }
                 ));
             }
@@ -1281,7 +1291,8 @@ mod tests {
         const H: u128 = 6;
         let mut k = key();
         k.rom.insert(G, Arc::new(body(&[(0, 0), (9, NONE)], 3)));
-        k.rom.insert(C, Arc::new(body(&[(0, 3), (1, 3), (0, 0), (1, 0)], 4)));
+        k.rom
+            .insert(C, Arc::new(body(&[(0, 3), (1, 3), (0, 0), (1, 0)], 4)));
         k.rom.insert(N, Arc::new(body(&[(0, 3), (5, NONE)], 4)));
         k.rom.insert(H, Arc::new(body(&[(0, 3), (0, 0)], 4)));
         k.facts = k.rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
@@ -1307,7 +1318,15 @@ mod tests {
                     kind = rnd(7);
                     g_at = rnd(g_bases.len() as u64 + 1) as usize;
                 }
-                let jitter = |v: u64, r: u64| if r == 0 { v.saturating_sub(1) } else if r == 1 { v + 1 } else { v };
+                let jitter = |v: u64, r: u64| {
+                    if r == 0 {
+                        v.saturating_sub(1)
+                    } else if r == 1 {
+                        v + 1
+                    } else {
+                        v
+                    }
+                };
                 let (h, words) = match kind {
                     0 => (W, vec![next, 0, 0]),
                     1 => (G, vec![next, 0, 0]),
@@ -1346,7 +1365,10 @@ mod tests {
             agree += 1;
             accepted += usize::from(by_leaf);
         }
-        assert!(accepted > 1_000 && agree - accepted > 1_000, "both verdicts met: {accepted} of {agree}");
+        assert!(
+            accepted > 1_000 && agree - accepted > 1_000,
+            "both verdicts met: {accepted} of {agree}"
+        );
     }
 
     #[test]
@@ -1388,9 +1410,7 @@ mod tests {
         want[0] = 1 + 1 + 3 + 1 + 3;
         want[2] = 5 + 5;
         assert_eq!(s.totals(&k).expect("known templates"), want);
-        let e = raw(&[(W, &[1, 0, 0]), (77, &[0])])
-            .totals(&k)
-            .unwrap_err();
+        let e = raw(&[(W, &[1, 0, 0]), (77, &[0])]).totals(&k).unwrap_err();
         assert!(e.contains("does not hold"), "{e}");
     }
 
