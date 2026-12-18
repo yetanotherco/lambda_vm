@@ -5493,6 +5493,7 @@ fn emit_local_argue(
     // leaf's published share). Each share is `p · (1/q)` ([`emit_share`]).
     let mut sum: Option<Ext> = None;
     for (p, q) in &store.bus_outputs {
+        let _s = super::builder::census_hook::Scope::new("local_share");
         let share = emit_share(b, *p, *q);
         sum = Some(match sum {
             None => share,

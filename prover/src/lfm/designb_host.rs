@@ -285,6 +285,118 @@ fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
     }
 }
 
+/// [`for_each_addr`] with an operand group per address: each scalar operand a group of its own,
+/// each vector operand (a lane list, an output list, a bit list) one group.
+fn for_each_addr_grouped(instr: &mut Instr, f: &mut impl FnMut(&mut Addr, u32)) {
+    let mut g = 0u32;
+    let mut one = |x: &mut Addr, f: &mut dyn FnMut(&mut Addr, u32), g: &mut u32| {
+        f(x, *g);
+        *g += 1;
+    };
+    match instr {
+        Instr::Const { out, .. } | Instr::Hint { out, .. } => one(out, f, &mut g),
+        Instr::BaseAlu { out, a, b, c, .. } | Instr::ExtAlu { out, a, b, c, .. } => {
+            for x in [out, a, b, c] {
+                one(x, f, &mut g);
+            }
+        }
+        Instr::Select {
+            bit,
+            out_l,
+            out_r,
+            in_l,
+            in_r,
+            ..
+        } => {
+            for x in [bit, out_l, out_r, in_l, in_r] {
+                one(x, f, &mut g);
+            }
+        }
+        Instr::Mux {
+            bit,
+            out,
+            in_l,
+            in_r,
+            ..
+        } => {
+            for x in [bit, out, in_l, in_r] {
+                one(x, f, &mut g);
+            }
+        }
+        Instr::CapTable(t) => {
+            t.nodes.iter_mut().for_each(|x| f(x, 0));
+            f(&mut t.handle, 1);
+        }
+        Instr::CapRead {
+            handle, index, out, ..
+        } => {
+            for x in [handle, index, out] {
+                one(x, f, &mut g);
+            }
+        }
+        Instr::BitDec {
+            input,
+            bits,
+            halves,
+        } => {
+            f(input, 0);
+            bits.iter_mut().for_each(|(a, _)| f(a, 1));
+            if let Some(h) = halves {
+                h.iter_mut().for_each(|(a, _)| f(a, 2));
+            }
+        }
+        Instr::Pack { lanes, out, .. } => {
+            lanes.iter_mut().for_each(|x| f(x, 0));
+            f(out, 1);
+        }
+        Instr::Unpack { input, outs, .. } => {
+            f(input, 0);
+            outs.iter_mut().for_each(|x| f(x, 1));
+        }
+        Instr::B3l(k) => {
+            if let B3lCv::Words(w) = &mut k.cv {
+                w.iter_mut().for_each(|x| f(x, 0));
+            }
+            match &mut k.block {
+                B3lBlock::Lanes(w) => w.iter_mut().for_each(|x| f(x, 1)),
+                B3lBlock::Felts(w) => w.iter_mut().for_each(|x| f(x, 1)),
+            }
+            k.outs.iter_mut().for_each(|x| f(x, 2));
+            if let Some(rev) = &mut k.rev {
+                rev.outs.iter_mut().for_each(|x| f(x, 3));
+            }
+        }
+        Instr::B2l(k) => {
+            if let B2lCv::Words(w) = &mut k.cv {
+                w.iter_mut().for_each(|x| f(x, 0));
+            }
+            for (i, half) in k.halves.iter_mut().enumerate() {
+                let gi = 1 + i as u32;
+                match half {
+                    B2lHalf::Lanes(w) => w.iter_mut().for_each(|x| f(x, gi)),
+                    B2lHalf::Felts(w) => w.iter_mut().for_each(|x| f(x, gi)),
+                }
+            }
+            k.outs.iter_mut().for_each(|x| f(x, 10));
+            if let Some((a, _)) = &mut k.tail {
+                f(a, 11);
+            }
+            if let Some(rev) = &mut k.rev {
+                rev.outs.iter_mut().for_each(|x| f(x, 12));
+            }
+        }
+        Instr::Public { addr, .. } => f(addr, 0),
+    }
+}
+
+/// Rule (a): a contiguous outside run is one word only inside one vector operand of one
+/// instruction (`DBH_MERGE=any` restores the old rule: any outside address one past one the
+/// segment already read).
+fn merge_any() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("DBH_MERGE").is_ok_and(|v| v == "any"))
+}
+
 struct H2(
     std::collections::hash_map::DefaultHasher,
     std::collections::hash_map::DefaultHasher,
@@ -324,9 +436,14 @@ fn relocate(
     dx: u64,
 ) -> Vec<Instr> {
     let mut out = seg.to_vec();
+    let any = merge_any();
     for ins in &mut out {
-        for_each_addr(ins, &mut |x: &mut Addr| {
+        // Per operand group of this instruction: the previous address it held.
+        let mut prev: [u64; 16] = [u64::MAX; 16];
+        for_each_addr_grouped(ins, &mut |x: &mut Addr, g: u32| {
             let a = x.0;
+            let gi = (g as usize).min(15);
+            let before = std::mem::replace(&mut prev[gi], a);
             x.0 = if wr.binary_search(&a).is_ok() {
                 L0 + dl + (a - a_lo)
             } else if a == 0 || absolute.get(a as usize).copied().unwrap_or(false) {
@@ -335,7 +452,12 @@ fn relocate(
                 let (k, off) = match slots.get(&a) {
                     Some(&ko) => ko,
                     None => {
-                        let ko = match a.checked_sub(1).and_then(|p| slots.get(&p)) {
+                        let joinable = |p: u64| any || before == p;
+                        let ko = match a
+                            .checked_sub(1)
+                            .filter(|&p| joinable(p))
+                            .and_then(|p| slots.get(&p))
+                        {
                             Some(&(k, o)) if o + 1 < SPAN => (k, o + 1),
                             _ => {
                                 ext.push(a);
@@ -808,9 +930,27 @@ fn schedule_of_program_notes(
             new_detail.lock().unwrap().push((
                 body.n_instrs,
                 format!(
-                    "{label}#{} [{}]{}",
+                    "{label}#{} [{}] words {} (outside {}, values {}) abs-reads {}{}",
                     body.n_instrs,
                     kinds(&instrs[lo..hi]),
+                    body.n_words,
+                    body.val0 - W_EXT0,
+                    body.n_words - body.val0,
+                    {
+                        let mut v = Vec::new();
+                        let mut n = 0usize;
+                        for ins in &instrs[lo..hi] {
+                            let mut i2 = ins.clone();
+                            for_each_addr(&mut i2, &mut |x: &mut Addr| {
+                                if x.0 == 0 || absolute.get(x.0 as usize).copied().unwrap_or(false)
+                                {
+                                    n += 1;
+                                }
+                            });
+                        }
+                        v.push(n);
+                        v[0]
+                    },
                     note_at(lo)
                 ),
             ));
@@ -4186,6 +4326,35 @@ pub(crate) mod tests {
                     runtime: &[],
                     private: 0,
                 });
+            }
+            // Page-heavy statements: the page group (pages and once-a-block tables) is cut where it
+            // passes the stack, so its last part can hold a column that fills its whole stack.
+            const R16X8: [u64; 8] = [16; 8];
+            const R16X16: [u64; 16] = [16; 16];
+            const R16X26: [u64; 26] = [16; 26];
+            const R31X5: [u64; 5] = [31; 5];
+            const R1X26: [u64; 26] = [1; 26];
+            const R2X13: [u64; 13] = [2; 13];
+            for (runtime, private) in [
+                (&R16X8[..], 0usize),
+                (&R16X16[..], 64),
+                (&R16X26[..], 144),
+                (&R31X5[..], 31),
+                (&R1X26[..], 9),
+                (&R2X13[..], 0),
+                (&[][..], 144),
+                (&[][..], 100),
+            ] {
+                for h in [8, 16] {
+                    v.push(Spec::Slot {
+                        cpu: 13,
+                        krnd: 1,
+                        ecdas: 3,
+                        h,
+                        runtime,
+                        private,
+                    });
+                }
             }
             // The last CPU table's ts_base is 4·2^21·k; for k a power of two it is a release
             // constant (absolute in the body), else a literal slot: both variants, every height.
