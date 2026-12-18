@@ -3585,7 +3585,14 @@ pub(crate) mod tests {
     fn fuzz_recipe(seed: u64) -> Fz {
         let mut x = seed;
         let mut r = |n: u64| sm64(&mut x) % n.max(1);
-        let style = ["real", "wild", "sparse"][r(3) as usize];
+        // `DBF_REACH=1`: production-reachable recipes only (chunked families, the streaming packer,
+        // ethrex's 192-byte output, page counts as real blocks have them).
+        let reach = std::env::var("DBF_REACH").is_ok_and(|v| v == "1");
+        let style = if reach {
+            "real"
+        } else {
+            ["real", "wild", "sparse"][r(3) as usize]
+        };
         let kinds = mix_kinds();
         let p_in: u64 = match style {
             "sparse" => 12,
@@ -3631,7 +3638,15 @@ pub(crate) mod tests {
                     .map_or(64, |c| c.max_tables)
                     .clamp(1, 64)
             };
-            let n = if k == "CPU" {
+            let n = if reach {
+                if k == "CPU" {
+                    1 + r(64) as usize
+                } else if r(3) == 0 {
+                    1 + r(9) as usize
+                } else {
+                    1
+                }
+            } else if k == "CPU" {
                 match r(20) {
                     0 => 128 + r(385) as usize,
                     1..=3 => 25 + r(103) as usize,
@@ -3689,7 +3704,7 @@ pub(crate) mod tests {
         }
         let mut runtime = Vec::new();
         if r(2) == 0 {
-            let big = r(25) == 0;
+            let big = !reach && r(25) == 0;
             let ranges = if r(5) == 0 { 30 } else { 6 };
             for _ in 0..1 + r(ranges) {
                 let c = match r(7) {
@@ -3720,11 +3735,11 @@ pub(crate) mod tests {
             3 => 9 + r(15) as usize,
             4 => 31 + r(40) as usize,
             5 => 100 + r(60) as usize,
-            6 => crate::tables::page::max_private_input_pages().min(300),
+            6 if !reach => crate::tables::page::max_private_input_pages().min(300),
             7 if r(2) == 0 => [127usize, 128, 63, 64, 65, 129][r(6) as usize],
             _ => r(64) as usize,
         };
-        let (gov, pack) = match r(6) {
+        let (gov, pack) = match if reach { 4 } else { r(6) } {
             0 => (0u8, "prover"),
             1 => (1, "gov"),
             2 => (2, "slot"),
@@ -3732,7 +3747,7 @@ pub(crate) mod tests {
             4 => (4, "stream"),
             _ => (0, "alone"),
         };
-        let out = match r(10) {
+        let out = match if reach { 9 } else { r(10) } {
             0 => 193,
             1 => 4,
             2 => 1024,
@@ -3902,10 +3917,14 @@ pub(crate) mod tests {
             ungov_missed: usize,
             const_out: usize,
             roots_out: usize,
+            reach: usize,
+            reach_closed: usize,
         }
         let next = std::sync::atomic::AtomicU64::new(start);
         let heavy = Mutex::new(());
         let heavy_at = env_n("DBF_HEAVY_TABLES", 30) as usize;
+        // Past this estimate a statement is not run (its emission would pass the box's memory).
+        let skip_at = env_n("DBF_SKIP_TABLES", 120) as usize;
         let tally = Mutex::new(Tally::default());
         let miss_fam = Mutex::new(HashMap::<&'static str, (usize, u64)>::new());
         let refusals = Mutex::new(HashMap::<String, usize>::new());
@@ -3937,6 +3956,10 @@ pub(crate) mod tests {
                             "alone" | "gov" | "runs" => n_tab,
                             _ => n_tab / 4,
                         } + pages / 16;
+                        if tables > skip_at {
+                            println!("DBF SKIPPED {i}: about {tables} level-1 groups | {}", fz_shape(&f));
+                            continue;
+                        }
                         let _heavy = (tables > heavy_at).then(|| heavy.lock().unwrap());
                         let local: Rom = Mutex::new(frozen.clone());
                         let (r, misses) = with_const_log(|| {
@@ -4032,6 +4055,20 @@ pub(crate) mod tests {
                         drop(plan);
                         let closed = d.new_instrs == 0;
                         let is_gov = gov == "governed";
+                        // Class (i), production-reachable: chunked families (full tables and one
+                        // partial last, every height <= 21), the streaming packer, governed, 192 bytes.
+                        let reachable = f.style == "real"
+                            && f.pack == "stream"
+                            && f.out == 192
+                            && is_gov
+                            && f.rows.iter().all(|x| x.1 <= 21);
+                        {
+                            let mut tl = tally.lock().unwrap();
+                            if reachable {
+                                tl.reach += 1;
+                                tl.reach_closed += usize::from(closed);
+                            }
+                        }
                         {
                             let mut tl = tally.lock().unwrap();
                             if closed {
@@ -4065,13 +4102,14 @@ pub(crate) mod tests {
                             }
                         }
                         println!(
-                            "DBF STMT {i}: {} instrs, new {} ({} instrs){} | {} | consts out {c_out} roots out {r_out} | \
+                            "DBF STMT {i}: {} instrs, new {} ({} instrs){} | {} {} | consts out {c_out} roots out {r_out} | \
                              eval segs {} words {} | {emit_s:.1}s/{:.1}s{tier_txt} | {shape}",
                             d.instrs.len(),
                             d.new_bodies,
                             d.new_instrs,
                             if closed { " CLOSED" } else { " MISS" },
                             if is_gov { "governed" } else { "UNGOVERNED" },
+                            if reachable { "CLASS-I" } else { "class-ii" },
                             d.segs,
                             d.words_total,
                             t.elapsed().as_secs_f64()
@@ -4109,6 +4147,13 @@ pub(crate) mod tests {
         for (k, c) in tier_mix.into_inner().unwrap() {
             println!("DBF TIER MIX x{c}: {k}");
         }
+        println!(
+            "DBF CLASS I (production-reachable): closed {} / {} | CLASS II (format-legal only): closed {} / {}",
+            tl.reach_closed,
+            tl.reach,
+            tl.closed - tl.reach_closed,
+            legal - tl.reach
+        );
         println!(
             "DBF SUMMARY: fuzzed {n} (seed {seed}, from {start}) | legal {legal}, refused {} | L1 closed {} / {legal} \
              ({:.1} %), missed {} | governed {} ungoverned {} (missed {}) | constants outside the list {} | roots \
