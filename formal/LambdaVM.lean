@@ -41,6 +41,12 @@ public import LambdaVM.Buses.Ecall
 public import LambdaVM.Tables.Cpu
 public import LambdaVM.Tables.CpuRow
 public import LambdaVM.Tables.Halt
+public import LambdaVM.Buses.MemWord
+public import LambdaVM.Buses.MemWordMsg
+public import LambdaVM.Tables.MemLoad8
+public import LambdaVM.Tables.MemStore8
+public import LambdaVM.Tables.MemwW
+public import LambdaVM.Tables.MemLoadW
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
 public import LambdaVM.Buses.Canonical
