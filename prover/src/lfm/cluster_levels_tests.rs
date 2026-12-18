@@ -1403,8 +1403,9 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         ),
         ("prove_range_compression_reference", "check_before_return("),
         ("check_before_return", "check_shipment("),
-        ("check_range_compression", "levels::level_in_pieces("),
-        ("check_range_compression", "digest_of_values("),
+        ("check_range_compression", "levels::shape_in_pieces("),
+        ("check_range_compression", "range_leaf_from_key("),
+        ("check_range_compression", "levels::fold_in_pieces("),
         (
             "check_range_compression",
             "tight_public_words(&plan, &digests)",
@@ -1417,14 +1418,16 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     }
     let at = |text: &str, call: &str| text.find(call).unwrap_or_else(|| panic!("{call}"));
     let tight = body("check_range_compression");
-    assert!(at(tight, "levels::level_in_pieces(") < at(tight, "join_level("));
+    assert!(at(tight, "levels::shape_in_pieces(") < at(tight, "join_level("));
     // Data flow in the tight reader, whitespace aside: every derived digest
     // (each leaf's, then each digested level's) goes into `digests`, the
     // final proof's public words are built from them and decoded into it,
     // and the final proof's verdict and its claim are both acted on.
     let flat = tight.split_whitespace().collect::<Vec<_>>().join(" ");
     for anchor in [
-        "digests.extend(digest_of_values( &build.artifacts, &tables, &expanded, &values, )?);",
+        "digests.extend( range_leaf_from_key( &plan, key, leaf, &build.artifacts, &rows, &tables, \
+         &expanded, ) .map_err(|error| format!(\"range leaf {leaf}: {error}\"))?, );",
+        "digests.extend(paged_leaf_digest( &plan, leaf, bounds.leaves[leaf], &expanded, )?);",
         "digests.extend(derive_digest_words(&artifacts, &expanded)?);",
         "let (words, state) = tight_public_words(&plan, &digests);",
         "let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;",
@@ -1439,6 +1442,10 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         );
     }
     assert_eq!(flat.matches("derive_digest_words(").count(), 1);
+    // Each leaf's digest is derived once on each path: the key's, or the fold's paged leaf (a
+    // BLAKE2b-320 build: the fold's values).
+    assert_eq!(flat.matches("range_leaf_from_key(").count(), 1);
+    assert_eq!(flat.matches("paged_leaf_digest(").count(), 1);
     assert_eq!(flat.matches("digest_of_values(").count(), 1);
     assert!(at(tight, "tight_public_words(&plan, &digests)") < at(tight, "verify_wlfm(&artifacts"));
     assert_eq!(

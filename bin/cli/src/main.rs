@@ -1809,6 +1809,7 @@ fn cmd_verify_block_levels(
             file.verify_compression_ethrex(&elf, level, chain_config_hash)
         }
     };
+    let chains_before = prover::chains_verified();
     let verdict = if time {
         let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
         print_verify_steps(read, &stamps);
@@ -1821,6 +1822,10 @@ fn cmd_verify_block_levels(
     };
     let output = verdict.map_err(|e| format!("Verification failed: {e}"))?;
     eprintln!("Verification succeeded!");
+    println!(
+        "WHIR opening chains verified: {}",
+        prover::chains_verified() - chains_before
+    );
     println!("Chain configuration hash: {}", output.chain_config_hash);
     println!("Output: {}", hex(&file.statement.public_output));
     if time {

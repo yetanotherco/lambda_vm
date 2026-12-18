@@ -222,6 +222,7 @@ impl B3lShape {
             program.greedy_lean_tail,
             program.lean_tail,
         );
+        #[cfg(feature = "parallel")]
         if super::wlfm::canon_tiers::CANON_TIERS {
             super::wlfm::canon_tiers::apply_lean(
                 &super::wlfm::ProgramRows::of(program),

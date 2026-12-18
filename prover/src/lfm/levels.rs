@@ -404,12 +404,13 @@ pub(crate) fn levers_bound(
     }
 }
 
-/// ★ Design B1: today's chain's level 1 takes every `LfmMem` send count as the prover's
-/// committed column ([`super::wlfm::WlfmLevers::witness_mult`]). A verifier constant of the
-/// format; `false` is today's format, byte for byte. The leaf builder reserves the sink under the
-/// same rule ([`super::whir_block::WhirBlockPlan`]'s leaf builder). Not under either BLAKE2b
-/// feature (`blake2b-256`, `blake2b-320`): their `B2L_HEAD` rows are not covered
-/// (`validator::check_witness_mult`), so the lever is reviewed for the BLAKE3 suite only.
+/// ★ Design B1: every level of today's (statement-bound, evaluated) chain takes every `LfmMem`
+/// send count as the prover's committed column ([`super::wlfm::WlfmLevers::witness_mult`]): level
+/// 1, the upper levels, the join and the last level alike ([`level1_witness_mult`]). A verifier
+/// constant of the format; `false` is the format before design B, byte for byte. Every builder of
+/// such a level reserves the sink under the same rule (the leaf, the legs, the cluster join).
+/// Not under either BLAKE2b feature (`blake2b-256`, `blake2b-320`): their `B2L_HEAD` rows are not
+/// covered (`validator::check_witness_mult`), so the lever is reviewed for the BLAKE3 suite only.
 pub(crate) const LEVEL1_WITNESS_MULT: bool =
     !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"));
 
@@ -419,9 +420,10 @@ pub(crate) const fn level1_witness_mult_on() -> bool {
 }
 
 /// The witness-multiplicity lever of level `index` of a chain of `kind` bound per `prep`: on for
-/// today's chain's (a statement-bound chain's) level 1 when not its last, under the digested
-/// binding ([`level1_witness_mult_on`]); off everywhere else (the fixed chain, the unbound chain,
-/// every upper level).
+/// EVERY level of a statement-bound chain whose columns the verifier evaluates (`Evaluated`,
+/// `Digested`, `EvaluatedBound`: level 1, every upper level, the join and the last level; `index`
+/// and `is_last` do not enter), in a build where [`level1_witness_mult_on`]; off for the fixed
+/// chain, the unbound chain and a prepared-stack binding.
 fn level1_witness_mult(kind: ChainKind, index: usize, is_last: bool, prep: WlfmPrep) -> bool {
     // PoC (review B2): every level of today's chain, the last included.
     let _ = (index, is_last);
@@ -1020,7 +1022,9 @@ fn canon_choose(
     let Some((rows, rounds)) = ct::level() else {
         return Ok(());
     };
-    if ct::chosen(&rows).is_some() {
+    // The choice reads every one of these: the cache is keyed by all of them.
+    let config = canon_config(stop, index, last, kind, rate, levers, rounds, &rows);
+    if ct::chosen(&rows, &config).is_some() {
         return Ok(());
     }
     let t0 = std::time::Instant::now();
@@ -1092,7 +1096,7 @@ fn canon_choose(
             (k.3, Some(k))
         }
     };
-    ct::record(&rows, i);
+    ct::record(&rows, config, i);
     eprintln!(
         "CANON-TIERS level {index}: {}{} (natural groups {ng} polys {np} last {nl}; chosen in {:.1} ms)",
         ct::RULE[i].tag,
@@ -1120,6 +1124,79 @@ fn canon_choose(
 /// ([`WlfmPrep::EvaluatedBound`]); each such prebuild is bound to `bound`
 /// ([`WlfmPrebuild::bind`]). With no statement (the tests' unbound chain,
 /// level 1's columns in prepared stacks), [`levers_for`]'s.
+/// A level's rate and levers as [`prepare_as_level_bound`] first takes them (`is_last`: known to
+/// be the last level).
+fn level_format(
+    index: usize,
+    last: LastLevel,
+    kind: ChainKind,
+    is_last: bool,
+) -> (WlfmRate, WlfmLevers) {
+    let levers = levers_bound(last, kind, index, is_last);
+    let rate = if is_last && last.rate != LEVEL_RATE {
+        last.rate
+    } else {
+        level_rate()
+    };
+    (rate, levers)
+}
+
+/// Design B: `program`'s canonical tier at level `at` chosen and published now, as
+/// [`prepare_level_program`] would choose it, before any shape-dependent fill of the program
+/// starts on another thread (that preparation then finds it).
+pub(crate) fn publish_canon_tier(
+    program: &LfmProgram,
+    rounds: Option<u8>,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    bound: impl Into<ChainKind>,
+) -> Result<(), String> {
+    use super::wlfm::canon_tiers as ct;
+    if !ct::CANON_TIERS || ct::in_trial() {
+        return Ok(());
+    }
+    let kind: ChainKind = bound.into();
+    let _canon = ct::level_rows(super::wlfm::ProgramRows::of(program), rounds);
+    let (rate, levers) = level_format(at.1, last, kind, known_last(at.0, at.1));
+    canon_choose(at.0, at.1, last, kind, rate, levers)
+}
+
+/// Tests only: the canonical tier [`prepare_as_level_bound`] takes for a level of `rows` (the
+/// process's cache as it stands).
+#[cfg(all(test, feature = "canon-tiers"))]
+pub(crate) fn canon_tier_for_test(
+    rows: super::wlfm::ProgramRows,
+    rounds: Option<u8>,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    kind: ChainKind,
+) -> Result<usize, String> {
+    use super::wlfm::canon_tiers as ct;
+    let _canon = ct::level_rows(rows, rounds);
+    let (rate, levers) = level_format(at.1, last, kind, known_last(at.0, at.1));
+    canon_choose(at.0, at.1, last, kind, rate, levers)?;
+    let config = canon_config(at.0, at.1, last, kind, rate, levers, rounds, &rows);
+    ct::chosen(&rows, &config).ok_or_else(|| "no tier recorded".into())
+}
+
+/// Everything [`canon_choose`] reads besides the rows' counts: its cache key.
+#[allow(clippy::too_many_arguments)]
+fn canon_config(
+    stop: LevelStop,
+    index: usize,
+    last: LastLevel,
+    kind: ChainKind,
+    rate: WlfmRate,
+    levers: WlfmLevers,
+    rounds: Option<u8>,
+    rows: &super::wlfm::ProgramRows,
+) -> String {
+    format!(
+        "{stop:?} {index} {last:?} {kind:?} {rate:?} {levers:?} {rounds:?} {:?} {}",
+        rows.lean_tail, rows.greedy_lean_tail
+    )
+}
+
 pub(crate) fn prepare_as_level_bound(
     stop: LevelStop,
     index: usize,
@@ -1131,19 +1208,12 @@ pub(crate) fn prepare_as_level_bound(
     let bound = kind.statement();
     fixed_on_one_card(kind, several_explicit_cards(), levels_split_acts())?;
     check_last_level_format(last)?;
-    let format_at = |last: LastLevel, is_last: bool| {
-        let levers = levers_bound(last, kind, index, is_last);
-        let rate = if is_last && last.rate != LEVEL_RATE {
-            last.rate
-        } else {
-            level_rate()
-        };
-        (rate, levers)
-    };
+    let format_at = |last: LastLevel, is_last: bool| level_format(index, last, kind, is_last);
     let (rate, levers) = format_at(last, known_last(stop, index));
     if super::wlfm::canon_tiers::CANON_TIERS && !super::wlfm::canon_tiers::in_trial() {
         canon_choose(stop, index, last, kind, rate, levers)?;
     }
+
     let pre = prepare(rate, levers)?;
     let a = pre.artifacts();
     // The polynomial bound a wrap was taken under (the stop's).
@@ -3401,6 +3471,24 @@ pub(super) fn prepare_level_program(
     prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
         prepare_wlfm_rounds(program, hasher, rate, levers, rounds)
     })
+}
+
+/// Design B: level 1's records put in its program's page order
+/// ([`super::designb_host::page_records`]); a BLAKE2b-320 build pages no program.
+fn page_records(
+    records: &mut super::executor::LfmRecords,
+    page: Option<&std::sync::Arc<super::compiler::PageOrder>>,
+) -> Result<f64, String> {
+    #[cfg(not(feature = "blake2b-320"))]
+    return super::designb_host::page_records(records, page);
+    #[cfg(feature = "blake2b-320")]
+    {
+        let _ = records;
+        match page {
+            None => Ok(0.0),
+            Some(_) => Err("a paged program under blake2b-320".into()),
+        }
+    }
 }
 
 /// Level `k + 1`'s view of level `k`: its artifacts and the top's word count.
@@ -6615,9 +6703,8 @@ pub(crate) fn level1_share_fill(
             })
             .transpose()?;
         let mut execution = execution;
-        let paged_s =
-            super::designb_host::page_records(&mut execution.records, program.page.as_ref())
-                .map_err(|e| format!("level 1: {e}"))?;
+        let paged_s = page_records(&mut execution.records, program.page.as_ref())
+            .map_err(|e| format!("level 1: {e}"))?;
         eprintln!("PAGED L1: records gathered in {paged_s:.3}s");
         let filled = super::proof::lfm_fill_executed_parts(
             program,
@@ -7545,10 +7632,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 };
                 let t = std::time::Instant::now();
                 let mut execution = execution;
-                let paged_s = super::designb_host::page_records(
-                    &mut execution.records,
-                    program.page.as_ref(),
-                )
+                let paged_s = page_records(&mut execution.records, program.page.as_ref())
                 .map_err(|e| format!("level 1: {e}"))?;
                 eprintln!("PAGED L1: records gathered in {paged_s:.3}s");
                 let filled = super::proof::lfm_fill_executed_parts(
@@ -8784,3 +8868,86 @@ mod giant_leaf_poc;
 ))]
 #[path = "tiled_p3.rs"]
 mod tiled_p3;
+
+/// The canonical tier choice depends on the whole level configuration, not on the rows alone.
+#[cfg(all(test, feature = "canon-tiers"))]
+mod canon_choice_tests {
+    use super::super::last_level::ProofCompression;
+    use super::super::wlfm::{ProgramRows, canon_tiers as ct};
+    use super::*;
+
+    fn rows(real: [usize; super::super::compiler::NUM_CHIPS], tail: Option<u32>) -> ProgramRows {
+        ProgramRows {
+            real,
+            width: super::super::compiler::emit_rows(&[], 0, 0)
+                .into_array()
+                .map(|b| b.width),
+            greedy_lean_tail: false,
+            lean_tail: tail,
+        }
+    }
+
+    /// Compression 1 then compression 2 in one process picks, at every level and row count,
+    /// the tier a fresh process picks for compression 2 (and back again).
+    #[test]
+    fn compression_one_then_two_picks_fresh_tiers() {
+        let kind = ChainKind::Bound(Default::default());
+        // The WHIR round form the block chains use (its default shrink).
+        let rounds = u8::try_from(multilinear::whir_chain::DEFAULT_SHRINK).ok();
+        let (c1, c2) = (ProofCompression::One, ProofCompression::Two);
+        let mut cases = Vec::new();
+        for (index, base, tail) in [
+            (
+                1,
+                [
+                    9658, 1010382, 3218352, 147386, 589217, 1056928, 1079444, 52, 295464, 1341045,
+                    0, 0, 0,
+                ],
+                Some(13),
+            ),
+            (
+                2,
+                [
+                    249, 186507, 444221, 42972, 50614, 144520, 212709, 54, 54900, 75663, 0, 0, 0,
+                ],
+                None,
+            ),
+            (
+                3,
+                [
+                    249, 58797, 144129, 14324, 25065, 48777, 52638, 56, 16724, 24659, 0, 0, 0,
+                ],
+                None,
+            ),
+        ] {
+            for f in [0.3, 0.5, 0.8, 1.0, 1.3, 1.7, 2.2, 3.1, 4.5, 7.0] {
+                let mut real = base;
+                for c in 1..real.len() {
+                    if c != super::super::compiler::chip::PUBLIC {
+                        real[c] = (real[c] as f64 * f) as usize;
+                    }
+                }
+                cases.push((index, rows(real, tail)));
+            }
+        }
+        let mut differ = 0;
+        for (index, r) in &cases {
+            let at = |c: ProofCompression| (c.stop(), *index);
+            let pick = |c: ProofCompression| {
+                canon_tier_for_test(*r, rounds, at(c), c.last(), kind).expect("a tier")
+            };
+            ct::forget(r);
+            let fresh2 = pick(c2);
+            ct::forget(r);
+            let fresh1 = pick(c1);
+            // Same process: compression 1 is cached, then compression 2, then 1 again.
+            assert_eq!(pick(c2), fresh2, "level {index} rows {:?}", r.real);
+            assert_eq!(pick(c1), fresh1, "level {index} rows {:?}", r.real);
+            differ += usize::from(fresh1 != fresh2);
+        }
+        eprintln!(
+            "CANON CHOICE TEST: {} cases, {differ} where compression 1 and 2 differ",
+            cases.len()
+        );
+    }
+}

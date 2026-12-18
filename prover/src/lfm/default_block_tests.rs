@@ -1331,7 +1331,13 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "the outer version 4",
             published(&with_bytes(&|b| b[8] = 4), None),
-            "block proof version 0x4, expected 0x9",
+            Box::leak(
+                format!(
+                    "block proof version 0x4, expected {:#x}",
+                    super::last_level::LAST_FILE_VERSION_COMPRESSION
+                )
+                .into_boxed_str(),
+            ),
         ),
         (
             "the outer version 0x83",

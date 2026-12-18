@@ -27,7 +27,7 @@ use super::super::wlfm::{ProgramRows, TableRows, TableSource, WlfmArtifacts};
 use super::{Body, Entry, NONE, NUM_CHIPS, Page, compiler};
 use crate::tables::types::{FE, FEE};
 
-/// The environment variable that names the release key's level-1 ROM file (`DBROM001`).
+/// The environment variable that names the release key's level-1 ROM file (`DBROM002`).
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
 /// The release key's level-1 part: every body by its template id.
@@ -64,11 +64,13 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
     .map_err(Clone::clone)
 }
 
-/// A ROM file as the release build writes it (`DBROM001`, little endian): the body count, then
-/// per body its template id (u128), label, instruction count, word count, first value word, and
-/// per chip its rows, width and cells (a canonical u64 constant and a u32 word each). Refuses a
-/// truncated or overlong file, a repeated id, a chip whose cells are not rows times width, and a
-/// cell whose word is past the body's words.
+/// A ROM file as the release build writes it (`DBROM002`, little endian): its ROM digest (32
+/// bytes), the body count, then per body its template id (u128), label, instruction count, word
+/// count, first value word, and per chip its rows, width and cells (a canonical u64 constant and
+/// a u32 word each). Refuses a truncated or overlong file, a repeated id, a chip whose cells are
+/// not rows times width, a cell whose word is past the body's words, a body stored under an id
+/// that is not its template's ([`super::body_id`]), bodies out of positional order and a digest
+/// that differs from the one recomputed ([`super::rom_digest_of`]).
 pub(crate) fn parse_rom(d: &[u8]) -> Result<HashMap<u128, Arc<Body>>, String> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> {
@@ -78,13 +80,15 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<HashMap<u128, Arc<Body>>, String> {
         at += n;
         Ok(s)
     };
-    if take(8)? != b"DBROM001" {
-        return Err("not a DBROM001 file".into());
+    if take(8)? != b"DBROM002" {
+        return Err("not a DBROM002 file".into());
     }
+    let want: [u8; 32] = take(32)?.try_into().expect("32 bytes");
     let u32_ = |s: &[u8]| u32::from_le_bytes(s.try_into().expect("4 bytes"));
     let u64_ = |s: &[u8]| u64::from_le_bytes(s.try_into().expect("8 bytes"));
     let n = u64_(take(8)?) as usize;
-    let mut rom = HashMap::with_capacity(n);
+    let mut rom = HashMap::with_capacity(n.min(1 << 20));
+    let mut order = Vec::with_capacity(n.min(1 << 20));
     for b in 0..n {
         let h = u128::from_le_bytes(take(16)?.try_into().expect("16 bytes"));
         let ll = u32_(take(4)?) as usize;
@@ -134,12 +138,25 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<HashMap<u128, Arc<Body>>, String> {
             n_instrs,
             label,
         };
+        if super::body_id(&body) != h {
+            return Err(format!(
+                "body {b} is stored under {h:032x}, which is not its template's id"
+            ));
+        }
         if rom.insert(h, Arc::new(body)).is_some() {
             return Err(format!("template id {h:032x} twice"));
         }
+        order.push(h);
     }
     if at != d.len() {
         return Err(format!("{} bytes past the last body", d.len() - at));
+    }
+    let (digest, positional) = super::rom_digest_of(rom.iter().map(|(h, b)| (*h, &**b)));
+    if positional != order {
+        return Err("the bodies are not in positional order".into());
+    }
+    if digest != want {
+        return Err("the ROM digest differs from its header".into());
     }
     Ok(rom)
 }
@@ -730,6 +747,7 @@ pub(crate) fn level1_values(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{body_id, rom_digest_of};
     use super::*;
 
     /// A one-chip body (chip CONST) of one row: `cells` as (constant, word), `n_words` words.
@@ -820,8 +838,10 @@ mod tests {
         check_premises(&k, &touch).expect("reads across two touching extents");
     }
 
-    fn rom_bytes(bodies: &[(u128, &Body)]) -> Vec<u8> {
-        let mut v = b"DBROM001".to_vec();
+    /// A `DBROM002` file holding `bodies` under the ids given, in the order given, with `digest`.
+    fn rom_file(bodies: &[(u128, &Body)], digest: [u8; 32]) -> Vec<u8> {
+        let mut v = b"DBROM002".to_vec();
+        v.extend_from_slice(&digest);
         v.extend_from_slice(&(bodies.len() as u64).to_le_bytes());
         for (h, b) in bodies {
             v.extend_from_slice(&h.to_le_bytes());
@@ -843,6 +863,15 @@ mod tests {
         v
     }
 
+    /// The honest file of `bodies`: each under its own id, in positional order, with its digest.
+    fn rom_bytes(bodies: &[&Body]) -> Vec<u8> {
+        let ided: Vec<(u128, &Body)> = bodies.iter().map(|b| (body_id(b), *b)).collect();
+        let (digest, order) = rom_digest_of(ided.iter().copied());
+        let by_id: HashMap<u128, &Body> = ided.into_iter().collect();
+        let placed: Vec<(u128, &Body)> = order.iter().map(|h| (*h, by_id[h])).collect();
+        rom_file(&placed, digest)
+    }
+
     fn refused(d: &[u8]) -> String {
         match parse_rom(d) {
             Ok(_) => panic!("a malformed key read"),
@@ -850,24 +879,48 @@ mod tests {
         }
     }
 
-    /// The key reader takes a well-formed file and refuses each malformed one.
+    /// The key reader takes a well-formed file and refuses each malformed one: its shape, a
+    /// body under an id that is not its template's, bodies out of positional order, a digest
+    /// that differs.
     #[test]
     fn rom_reader_refuses_malformed_keys() {
         let (a, b) = (body(&[(0, 0), (1, 0)], 3), body(&[(0, 3), (5, NONE)], 4));
-        let good = rom_bytes(&[(W, &a), (R, &b)]);
+        let (ia, ib) = (body_id(&a), body_id(&b));
+        assert_ne!(ia, ib);
+        let good = rom_bytes(&[&a, &b]);
         let rom = parse_rom(&good).expect("a well-formed key");
         assert_eq!(rom.len(), 2);
-        assert_eq!(Facts::of(&rom[&R]), Facts::of(&b));
+        assert_eq!(Facts::of(&rom[&ib]), Facts::of(&b));
         assert!(refused(&good[..good.len() - 1]).contains("truncated"));
         let mut long = good.clone();
         long.push(0);
         assert!(refused(&long).contains("past the last body"));
-        assert!(refused(&rom_bytes(&[(W, &a), (W, &b)])).contains("twice"));
+        let (digest, order) = rom_digest_of([(ia, &a), (ib, &b)].into_iter());
+        let first_a = order[0] == ia;
+        let (first, second) = if first_a { (&a, &b) } else { (&b, &a) };
+        let (h1, h2) = (body_id(first), body_id(second));
+        assert!(refused(&rom_file(&[(h1, first), (h1, first)], digest)).contains("twice"));
         let wide = body(&[(0, 9)], 3);
-        assert!(refused(&rom_bytes(&[(W, &wide)])).contains("word 9"));
+        assert!(refused(&rom_file(&[(body_id(&wide), &wide)], digest)).contains("word 9"));
         let mut magic = good.clone();
-        magic[7] = b'2';
-        assert!(refused(&magic).contains("DBROM001"));
+        magic[7] = b'1';
+        assert!(refused(&magic).contains("DBROM002"));
+        // Each body under the other's id.
+        assert!(
+            refused(&rom_file(&[(h2, first), (h1, second)], digest))
+                .contains("not its template's id")
+        );
+        // Honest ids and digest, the bodies swapped out of positional order.
+        assert!(
+            refused(&rom_file(&[(h2, second), (h1, first)], digest)).contains("positional order")
+        );
+        // One digest byte changed.
+        let mut dig = good.clone();
+        dig[8] ^= 1;
+        assert!(refused(&dig).contains("digest differs"));
+        // A changed cell constant under the honest body's id.
+        let a2 = body(&[(0, 0), (2, 0)], 3);
+        assert!(refused(&rom_file(&[(ia, &a2)], digest)).contains("not its template's id"));
     }
 
     /// A page that straddles two tables is cut into parts that each sit inside one table at an

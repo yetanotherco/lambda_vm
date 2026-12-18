@@ -4362,6 +4362,10 @@ fn check_variant<F: IsField, E: IsField>(
     }
 }
 
+/// The opening chains this process has verified ([`verify_chain`] calls): an accounting count
+/// (a file's chain inventory is the difference across its verification).
+pub static CHAINS_VERIFIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// [`verify_weighted`] and [`verify_grouped`]: one chain over `roots.len()`
 /// polynomials. At one polynomial every check and every transcript call is
 /// [`verify_weighted`]'s as it was.
@@ -4386,6 +4390,7 @@ where
     T: IsTranscript<E>,
     W: FnOnce(&[FieldElement<E>]) -> Result<FieldElement<E>, Error>,
 {
+    CHAINS_VERIFIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // A chain over no variable runs no round, so it would open no tree: the
     // closing equation alone would then accept any claimed value against any
     // root. Refused, before anything is read.

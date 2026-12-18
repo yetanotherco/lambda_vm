@@ -1012,12 +1012,18 @@ mod tests {
             let error = BlockLevelsFile::from_published(&bytes, None).unwrap_err();
             assert_eq!(
                 error,
-                format!("block proof version {version:#x}, expected 0x9")
+                format!(
+                    "block proof version {version:#x}, expected {:#x}",
+                    crate::lfm::last_level::LAST_FILE_VERSION_COMPRESSION
+                )
             );
             let error = BlockLevelsFile::from_range_published(&bytes, None).unwrap_err();
             assert_eq!(
                 error,
-                format!("block proof version {version:#x}, expected 0x85")
+                format!(
+                    "block proof version {version:#x}, expected {:#x}",
+                    crate::lfm::last_level::CLUSTER_COMPRESSION_FILE_VERSION
+                )
             );
             let path = dir.join(format!("{version:#x}"));
             fs::write(&path, &bytes).unwrap();
@@ -1026,7 +1032,10 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains(&format!("block proof version {version:#x}, expected 0x9")),
+                error.contains(&format!(
+                    "block proof version {version:#x}, expected {:#x}",
+                    crate::lfm::last_level::LAST_FILE_VERSION_COMPRESSION
+                )),
                 "{version:#x}: {error}"
             );
         }

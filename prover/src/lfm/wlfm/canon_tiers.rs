@@ -30,7 +30,7 @@ use crate::lfm::b3l_tables::B3lShape;
 use crate::lfm::compiler::{NUM_CHIPS, chip};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 /// One tier of the covering rule: the instruction chips on one joint tier or each on its own,
 /// the round remainder in 2^q pieces (`None`: the format's own round list), the lean tail on one
@@ -79,8 +79,19 @@ pub(crate) enum Mode {
 
 type Key = ([usize; NUM_CHIPS], bool);
 
-/// The chosen tier of every level program seen (by its rows).
-static CHOICE: Mutex<BTreeMap<Key, usize>> = Mutex::new(BTreeMap::new());
+/// The chosen tier of every level program seen, by its rows, with the complete level
+/// configuration it was chosen under ([`crate::lfm::levels`]' `canon_choose`: stop, index, chain
+/// kind, rate, levers with their cuts, round form, lean tail). The same rows prepared under
+/// another configuration are chosen again (the entry replaced), so a long-lived process picks
+/// what a fresh one does.
+static CHOICE: Mutex<BTreeMap<Key, (String, usize)>> = Mutex::new(BTreeMap::new());
+/// Signalled on every [`record`] (a shape read waiting for its level's choice).
+static CHOSEN: Condvar = Condvar::new();
+/// How long a shape read waits for its level's choice before it refuses.
+#[cfg(not(test))]
+const CHOICE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const CHOICE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 thread_local! {
     /// The mode under trial on this thread (a choice's shape arithmetic).
@@ -94,14 +105,26 @@ fn key(rows: &ProgramRows) -> Key {
     (rows.real, rows.lean_tail.is_some())
 }
 
-/// The mode for `rows`: this thread's trial's, else its chosen tier, else primary.
+/// The mode for `rows`: this thread's trial's, else its published tier. A read before its level's
+/// choice is published (a fill on another thread) waits for it; none published is refused, never
+/// a silent default tier.
 fn mode(rows: &ProgramRows) -> Mode {
     if let Some(m) = TRIAL.with(Cell::get) {
         return m;
     }
-    match CHOICE.lock().expect("choice").get(&key(rows)) {
-        Some(&i) => Mode::Tier(i),
-        None => Mode::Tier(0),
+    let k = key(rows);
+    let g = CHOICE.lock().expect("choice");
+    let (g, _) = CHOSEN
+        .wait_timeout_while(g, CHOICE_WAIT, |m| !m.contains_key(&k))
+        .expect("choice");
+    let found = g.get(&k).map(|&(_, i)| i);
+    // Released before a refusal, so the panic does not poison the choices.
+    drop(g);
+    match found {
+        Some(i) => Mode::Tier(i),
+        None => panic!(
+            "canon tiers: no tier chosen for a level's rows (a shape read before its level's choice)"
+        ),
     }
 }
 
@@ -128,9 +151,12 @@ pub(crate) fn in_trial() -> bool {
     TRIAL.with(Cell::get).is_some()
 }
 
-/// The tier already fixed for `rows`, if any.
-pub(crate) fn chosen(rows: &ProgramRows) -> Option<usize> {
-    CHOICE.lock().expect("choice").get(&key(rows)).copied()
+/// The tier already fixed for `rows` under the level configuration `config`, if any.
+pub(crate) fn chosen(rows: &ProgramRows, config: &str) -> Option<usize> {
+    match CHOICE.lock().expect("choice").get(&key(rows)) {
+        Some((c, i)) if c == config => Some(*i),
+        _ => None,
+    }
 }
 
 /// `f` under `m` on this thread.
@@ -141,8 +167,19 @@ pub(crate) fn trial<T>(m: Mode, f: impl FnOnce() -> T) -> T {
     out
 }
 
-pub(crate) fn record(rows: &ProgramRows, i: usize) {
-    CHOICE.lock().expect("choice").insert(key(rows), i);
+/// Publishes tier `i` for `rows` under `config` (replacing a choice made under another).
+pub(crate) fn record(rows: &ProgramRows, config: String, i: usize) {
+    CHOICE
+        .lock()
+        .expect("choice")
+        .insert(key(rows), (config, i));
+    CHOSEN.notify_all();
+}
+
+/// Tests only: forget the choice for `rows` (as a fresh process has none).
+#[cfg(all(test, feature = "canon-tiers"))]
+pub(crate) fn forget(rows: &ProgramRows) {
+    CHOICE.lock().expect("choice").remove(&key(rows));
 }
 
 /// Whether the canonical tiers are on (the `canon-tiers` feature): a verifier constant.
@@ -154,6 +191,259 @@ const STEPS: i32 = 8;
 /// The ladder's top: 2^24 times the reference's rows, at the same density as below 8x (the
 /// total rule: a chip far past the reference pads at most one step, never to the next octave).
 const TOP_OCTAVE: i32 = 24;
+
+/// The ladder as a format constant, in integers: rung `j` is `2^((j − 24) / 8)` in 32-bit fixed
+/// point (`round(2^((j − 24) / 8) · 2^32)`, half to even; `j = 0..=216`, 0.125 to 2^24). A rung's
+/// row target is [`rung_target`]: no floating point, the same on every platform.
+const LADDER: [u64; ((TOP_OCTAVE + 3) * STEPS + 1) as usize] = [
+    0x20000000,
+    0x22e57079,
+    0x260dfc14,
+    0x297fb5aa,
+    0x2d413ccd,
+    0x3159ca84,
+    0x35d13f33,
+    0x3ab031ba,
+    0x40000000,
+    0x45cae0f2,
+    0x4c1bf829,
+    0x52ff6b55,
+    0x5a82799a,
+    0x62b39509,
+    0x6ba27e65,
+    0x75606374,
+    0x80000000,
+    0x8b95c1e4,
+    0x9837f052,
+    0xa5fed6aa,
+    0xb504f334,
+    0xc5672a11,
+    0xd744fccb,
+    0xeac0c6e8,
+    0x100000000,
+    0x1172b83c8,
+    0x1306fe0a3,
+    0x14bfdad53,
+    0x16a09e668,
+    0x18ace5423,
+    0x1ae89f996,
+    0x1d5818dd0,
+    0x200000000,
+    0x22e570790,
+    0x260dfc146,
+    0x297fb5aa7,
+    0x2d413ccd0,
+    0x3159ca845,
+    0x35d13f32b,
+    0x3ab031b9f,
+    0x400000000,
+    0x45cae0f1f,
+    0x4c1bf828c,
+    0x52ff6b54e,
+    0x5a82799a0,
+    0x62b39508b,
+    0x6ba27e657,
+    0x75606373f,
+    0x800000000,
+    0x8b95c1e3f,
+    0x9837f0519,
+    0xa5fed6a9b,
+    0xb504f3340,
+    0xc5672a115,
+    0xd744fccad,
+    0xeac0c6e7e,
+    0x1000000000,
+    0x1172b83c7d,
+    0x1306fe0a32,
+    0x14bfdad536,
+    0x16a09e667f,
+    0x18ace5422b,
+    0x1ae89f995b,
+    0x1d5818dcfc,
+    0x2000000000,
+    0x22e57078fb,
+    0x260dfc1463,
+    0x297fb5aa6c,
+    0x2d413cccfe,
+    0x3159ca8455,
+    0x35d13f32b6,
+    0x3ab031b9f7,
+    0x4000000000,
+    0x45cae0f1f5,
+    0x4c1bf828c7,
+    0x52ff6b54d9,
+    0x5a827999fd,
+    0x62b39508ab,
+    0x6ba27e656b,
+    0x75606373ef,
+    0x8000000000,
+    0x8b95c1e3eb,
+    0x9837f0518e,
+    0xa5fed6a9b1,
+    0xb504f333fa,
+    0xc5672a1155,
+    0xd744fccad7,
+    0xeac0c6e7dd,
+    0x10000000000,
+    0x1172b83c7d5,
+    0x1306fe0a31b,
+    0x14bfdad5363,
+    0x16a09e667f4,
+    0x18ace5422aa,
+    0x1ae89f995ad,
+    0x1d5818dcfba,
+    0x20000000000,
+    0x22e57078faa,
+    0x260dfc14637,
+    0x297fb5aa6c5,
+    0x2d413cccfe7,
+    0x3159ca84554,
+    0x35d13f32b5a,
+    0x3ab031b9f75,
+    0x40000000000,
+    0x45cae0f1f54,
+    0x4c1bf828c6e,
+    0x52ff6b54d8b,
+    0x5a827999fcf,
+    0x62b39508aa8,
+    0x6ba27e656b5,
+    0x75606373ee9,
+    0x80000000000,
+    0x8b95c1e3ea9,
+    0x9837f0518dc,
+    0xa5fed6a9b15,
+    0xb504f333f9e,
+    0xc5672a11550,
+    0xd744fccad6a,
+    0xeac0c6e7dd2,
+    0x100000000000,
+    0x1172b83c7d51,
+    0x1306fe0a31b7,
+    0x14bfdad5362a,
+    0x16a09e667f3c,
+    0x18ace5422aa1,
+    0x1ae89f995ad4,
+    0x1d5818dcfba5,
+    0x200000000000,
+    0x22e57078faa3,
+    0x260dfc14636e,
+    0x297fb5aa6c54,
+    0x2d413cccfe78,
+    0x3159ca845542,
+    0x35d13f32b5a7,
+    0x3ab031b9f749,
+    0x400000000000,
+    0x45cae0f1f546,
+    0x4c1bf828c6dc,
+    0x52ff6b54d8a9,
+    0x5a827999fcef,
+    0x62b39508aa83,
+    0x6ba27e656b4f,
+    0x75606373ee92,
+    0x800000000000,
+    0x8b95c1e3ea8c,
+    0x9837f0518db9,
+    0xa5fed6a9b151,
+    0xb504f333f9de,
+    0xc5672a115507,
+    0xd744fccad69d,
+    0xeac0c6e7dd24,
+    0x1000000000000,
+    0x1172b83c7d518,
+    0x1306fe0a31b71,
+    0x14bfdad5362a2,
+    0x16a09e667f3bd,
+    0x18ace5422aa0e,
+    0x1ae89f995ad3b,
+    0x1d5818dcfba48,
+    0x2000000000000,
+    0x22e57078faa2f,
+    0x260dfc14636e3,
+    0x297fb5aa6c545,
+    0x2d413cccfe77a,
+    0x3159ca845541b,
+    0x35d13f32b5a76,
+    0x3ab031b9f7491,
+    0x4000000000000,
+    0x45cae0f1f545f,
+    0x4c1bf828c6dc5,
+    0x52ff6b54d8a8a,
+    0x5a827999fcef3,
+    0x62b39508aa837,
+    0x6ba27e656b4eb,
+    0x75606373ee922,
+    0x8000000000000,
+    0x8b95c1e3ea8bd,
+    0x9837f0518db8b,
+    0xa5fed6a9b1514,
+    0xb504f333f9de6,
+    0xc5672a115506e,
+    0xd744fccad69d7,
+    0xeac0c6e7dd244,
+    0x10000000000000,
+    0x1172b83c7d517b,
+    0x1306fe0a31b715,
+    0x14bfdad5362a27,
+    0x16a09e667f3bcd,
+    0x18ace5422aa0db,
+    0x1ae89f995ad3ad,
+    0x1d5818dcfba487,
+    0x20000000000000,
+    0x22e57078faa2f6,
+    0x260dfc14636e2a,
+    0x297fb5aa6c544e,
+    0x2d413cccfe7799,
+    0x3159ca845541b7,
+    0x35d13f32b5a75b,
+    0x3ab031b9f7490e,
+    0x40000000000000,
+    0x45cae0f1f545eb,
+    0x4c1bf828c6dc55,
+    0x52ff6b54d8a89c,
+    0x5a827999fcef32,
+    0x62b39508aa836d,
+    0x6ba27e656b4eb5,
+    0x75606373ee921d,
+    0x80000000000000,
+    0x8b95c1e3ea8bd7,
+    0x9837f0518db8a9,
+    0xa5fed6a9b15139,
+    0xb504f333f9de65,
+    0xc5672a115506db,
+    0xd744fccad69d6b,
+    0xeac0c6e7dd2439,
+    0x100000000000000,
+];
+
+/// The tier rule's constants as one digest (its candidates, the reference rows, the ladder):
+/// what a release key carries so a key names the rule its tiers follow.
+#[cfg(test)]
+pub(crate) fn rule_digest() -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"design-b canonical tier rule v1");
+    h.update(&[u8::from(CANON_TIERS)]);
+    for t in RULE {
+        h.update(&(t.tag.len() as u64).to_le_bytes());
+        h.update(t.tag.as_bytes());
+        h.update(&[
+            u8::from(t.chipwise),
+            u8::from(t.tail_chipwise),
+            t.rounds.map_or(0xff, |q| q as u8),
+        ]);
+    }
+    for r in REFERENCE.iter().flatten() {
+        h.update(&(*r as u64).to_le_bytes());
+    }
+    for x in LADDER {
+        h.update(&x.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// `ceil(r · rung j)`, exactly.
+fn rung_target(r: usize, j: usize) -> usize {
+    ((r as u128 * LADDER[j] as u128).div_ceil(1u128 << 32)) as usize
+}
 
 /// Block 25475471's program rows (canon arm, r3d-l2host h3), levels 1, 2, 3.
 const REFERENCE: [[usize; NUM_CHIPS]; 3] = [
@@ -181,19 +471,14 @@ const LFM: [Option<usize>; 9] = [
     None,
 ];
 
-fn ladder() -> Vec<f64> {
-    (-3 * STEPS..=TOP_OCTAVE * STEPS)
-        .map(|k| 2f64.powf(k as f64 / STEPS as f64))
-        .collect()
-}
-
 fn reference(rows: &ProgramRows) -> &'static [usize; NUM_CHIPS] {
     if rows.lean_tail.is_some() {
         return &REFERENCE[0];
     }
-    let x = rows.real[chip::XALU] as f64;
-    let mid = (REFERENCE[1][chip::XALU] as f64 * REFERENCE[2][chip::XALU] as f64).sqrt();
-    if x >= mid {
+    // XALU rows at or past the geometric mean of the two references' (in integers: x² ≥ a·b).
+    let x = rows.real[chip::XALU] as u128;
+    let ab = REFERENCE[1][chip::XALU] as u128 * REFERENCE[2][chip::XALU] as u128;
+    if x * x >= ab {
         &REFERENCE[1]
     } else {
         &REFERENCE[2]
@@ -218,11 +503,11 @@ pub(super) fn lfm_lists(
     let r = reference(rows);
     // Chips scaled: every instruction chip but the constant-sized ones, with reference rows.
     let scaled = |c: usize| c != chip::CONST && c != chip::PUBLIC && r[c] > 0;
-    let lists_at = |s: f64| -> Vec<Option<Vec<usize>>> {
+    let lists_at = |j: usize| -> Vec<Option<Vec<usize>>> {
         LFM.iter()
             .map(|&c| {
                 let c = c.filter(|&c| scaled(c))?;
-                let target = ((r[c] as f64 * s).ceil() as usize).max(1);
+                let target = rung_target(r[c], j).max(1);
                 Some(chip_chunk_rows_split(
                     target,
                     padded(target),
@@ -240,13 +525,12 @@ pub(super) fn lfm_lists(
     };
     if t.chipwise {
         // Each scaled chip on the least tier at which it fits on its own.
-        let lad = ladder();
         return Some(
             (0..LFM.len())
                 .map(|k| {
                     let c = LFM[k].filter(|&c| scaled(c))?;
-                    lad.iter()
-                        .map(|&s| lists_at(s)[k].clone())
+                    (0..LADDER.len())
+                        .map(|j| lists_at(j)[k].clone())
                         .find(|l| {
                             l.as_ref()
                                 .is_some_and(|l| rows.real[c] <= l.iter().sum::<usize>())
@@ -256,7 +540,7 @@ pub(super) fn lfm_lists(
                 .collect(),
         );
     }
-    ladder().into_iter().map(lists_at).find(|l| fits(l))
+    (0..LADDER.len()).map(lists_at).find(|l| fits(l))
 }
 
 /// `r`'s binary pieces, largest first.
@@ -303,8 +587,8 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
     if !fams.iter().all(|&c| rows.real[c] == 0 || r[c] > 0) {
         return;
     }
-    let shape_at = |s: f64| {
-        let t = |c: usize| (r[c] as f64 * s).ceil() as usize;
+    let shape_at = |j: usize| {
+        let t = |c: usize| rung_target(r[c], j);
         B3lShape::of_rows_with_tail(
             t(chip::B3L),
             0,
@@ -324,9 +608,8 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
     };
     if t.tail_chipwise {
         // Each family on the least tier at which it fits on its own (kept when the whole fits).
-        let lad = ladder();
-        let pick = |f: &dyn Fn(&B3lShape) -> bool| lad.iter().map(|&s| shape_at(s)).find(|x| f(x));
-        let mut sh = shape_at(lad[0]);
+        let pick = |f: &dyn Fn(&B3lShape) -> bool| (0..LADDER.len()).map(shape_at).find(|x| f(x));
+        let mut sh = shape_at(0);
         if let Some(x) = pick(&|x| rows.real[chip::B3L] <= sum(&x.heads)) {
             sh.heads = x.heads;
         }
@@ -347,10 +630,75 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
             return;
         }
     }
-    if let Some(sh) = ladder().into_iter().map(shape_at).find(fit) {
+    if let Some(sh) = (0..LADDER.len()).map(shape_at).find(fit) {
         shape.heads = sh.heads;
         shape.muxes = sh.muxes;
         shape.caps = sh.caps;
         shape.cap_reads = sh.cap_reads;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The integer ladder cuts every reference row count to the row target the old
+    /// floating-point ladder (`ceil(r · 2^(k/8))`) gave on this platform, at every rung: the
+    /// format is unchanged where the old one was well defined.
+    #[test]
+    fn integer_ladder_matches_the_float_ladder_on_the_references() {
+        let mut n = 0;
+        for r in REFERENCE.iter().flatten().copied() {
+            for (j, k) in (-3 * STEPS..=TOP_OCTAVE * STEPS).enumerate() {
+                let s = 2f64.powf(k as f64 / STEPS as f64);
+                assert_eq!(
+                    rung_target(r, j),
+                    (r as f64 * s).ceil() as usize,
+                    "r {r} rung {k}"
+                );
+                n += 1;
+            }
+        }
+        assert_eq!(LADDER[24], 1 << 32);
+        assert_eq!(n, 3 * NUM_CHIPS * 217);
+        // The geometric-mean split in integers: the same side as the float one around it.
+        let (a, b) = (REFERENCE[1][chip::XALU], REFERENCE[2][chip::XALU]);
+        let mid = ((a as f64) * (b as f64)).sqrt();
+        for x in [mid.floor() as usize, mid.ceil() as usize, a, b] {
+            let mut real = [0usize; NUM_CHIPS];
+            real[chip::XALU] = x;
+            let rows = ProgramRows {
+                real,
+                width: [0; NUM_CHIPS],
+                greedy_lean_tail: false,
+                lean_tail: None,
+            };
+            let want = if x as f64 >= mid {
+                &REFERENCE[1]
+            } else {
+                &REFERENCE[2]
+            };
+            assert_eq!(reference(&rows), want, "x {x}");
+        }
+    }
+
+    /// A shape read with no published tier is refused, never cut at a silent tier 0.
+    #[test]
+    fn no_published_tier_is_refused() {
+        let mut real = [0usize; NUM_CHIPS];
+        real[chip::XALU] = 7_777_777;
+        let rows = ProgramRows {
+            real,
+            width: [0; NUM_CHIPS],
+            greedy_lean_tail: false,
+            lean_tail: Some(13),
+        };
+        let started = std::time::Instant::now();
+        assert!(std::panic::catch_unwind(|| mode(&rows)).is_err());
+        assert!(started.elapsed() >= CHOICE_WAIT);
+        record(&rows, "c".into(), 3);
+        assert!(matches!(mode(&rows), Mode::Tier(3)));
+        assert_eq!(chosen(&rows, "c"), Some(3));
+        assert_eq!(chosen(&rows, "d"), None);
     }
 }

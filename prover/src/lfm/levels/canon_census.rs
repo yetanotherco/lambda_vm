@@ -2310,8 +2310,8 @@ fn designb_l2_leaf_rom() {
     let release: HashMap<u128, Option<std::sync::Arc<crate::lfm::designb_host::Body>>> =
         rom.lock().unwrap().clone();
     let next_block = std::sync::atomic::AtomicUsize::new(0);
-    let tally: Mutex<(usize, usize, BTreeMap<&'static str, (usize, u64)>)> =
-        Mutex::new((0, 0, BTreeMap::new()));
+    type Tally = (usize, usize, BTreeMap<&'static str, (usize, u64)>);
+    let tally: Mutex<Tally> = Mutex::new((0, 0, BTreeMap::new()));
     std::thread::scope(|sc| {
         for _ in 0..block_workers {
             sc.spawn(|| loop {

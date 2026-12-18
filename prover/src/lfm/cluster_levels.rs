@@ -28,8 +28,7 @@ use super::{
     wire::{Reader, TightShape, decode_tight},
     wlfm::{
         StackPlace, WlfmArtifacts, WlfmBuild, WlfmPrebuild, WlfmPrep, WlfmProof, WlfmProving,
-        compress_group_points, derive_digest_words, expand_group_points,
-        verify_wlfm,
+        compress_group_points, derive_digest_words, expand_group_points, verify_wlfm,
     },
     wlfm_leg::{
         DIGEST_PUBLIC_WORDS, WlfmChild, cluster_join_leg, emit_wlfm_leg, levels_leg_program,
@@ -726,16 +725,14 @@ fn prepare_admitted<T, B: Send>(
     })
 }
 
-/// A walk's census marks: (instruction position, scope label, entering).
-pub(crate) type CensusMarks = Vec<(usize, &'static str, bool)>;
-
+#[cfg(not(feature = "blake2b-320"))]
 /// PoC (design B piece 5 on two cards, deferred): range leaf `leaf` compiled in emission order
 /// under the census, and the census marks of its walk (its page order is derived from them).
 fn range_leaf_program_deferred(
     plan: &WhirBlockPlan,
     leaf: usize,
     clock: Clock,
-) -> Result<(LfmProgram, Vec<u32>, CensusMarks), String> {
+) -> Result<(LfmProgram, Vec<u32>, super::compiler::CensusMarks), String> {
     use super::builder::census_hook as hook;
     use super::whir_block::{DEFER_LEAF_PAGING, LEAF_CENSUS};
     hook::ON.with(|o| o.set(true));
@@ -755,11 +752,11 @@ fn range_leaf_program_deferred(
 
 /// Design B release key (test only): range leaf `leaf` in emission order and its census scopes,
 /// as the two-card prover and verifier page it ([`range_leaf_program_deferred`]).
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 pub(crate) fn range_leaf_census(
     plan: &WhirBlockPlan,
     leaf: usize,
-) -> Result<(LfmProgram, Vec<(usize, &'static str, bool)>), String> {
+) -> Result<(LfmProgram, super::compiler::CensusMarks), String> {
     let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
     Ok((program, census))
 }
@@ -777,6 +774,7 @@ pub(crate) fn range_file_map(
     LeafMap::decode(body.take(size)?, groups)
 }
 
+#[cfg(not(feature = "blake2b-320"))]
 /// PoC: wait for the paged program the prebuild thread derives.
 fn wait_paged(
     slot: &std::sync::OnceLock<Result<LfmProgram, String>>,
@@ -799,6 +797,21 @@ pub(crate) fn prepare_range_leaf(
     clock: Clock,
     pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
+    // A BLAKE2b-320 build pages no leaf: the earlier preparation, emission order.
+    #[cfg(feature = "blake2b-320")]
+    return prepare_range_leaf_undeferred(plan, leaf, clock, pieces);
+    #[cfg(not(feature = "blake2b-320"))]
+    prepare_range_leaf_paged(plan, leaf, clock, pieces)
+}
+
+/// [`prepare_range_leaf`], paged (design B).
+#[cfg(not(feature = "blake2b-320"))]
+fn prepare_range_leaf_paged(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+    clock: Clock,
+    pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+) -> Result<(LeafPrebuild, LeafArena), String> {
     let (program, marks, census) = range_leaf_program_deferred(plan, leaf, clock)?;
     let rounds = level_rounds(plan);
     let format = JoinFormat::leaf();
@@ -812,7 +825,13 @@ pub(crate) fn prepare_range_leaf(
             let t = Instant::now();
             let made = super::designb_host::order_fast(&program.instrs, census, program.num_addrs)
                 .map(|order| super::designb_host::paged_copy(program, order))
-                .map_err(|e| format!("paged range leaf {leaf}: {e}"));
+                .map_err(|e| format!("paged range leaf {leaf}: {e}"))
+                .and_then(|p| {
+                    // The canonical tier published before the fill may read the paged
+                    // program's shape (it starts once `paged` is set).
+                    levels::publish_canon_tier(&p, rounds, (format.stop, 1), format.last, bound)?;
+                    Ok(p)
+                });
             let secs = t.elapsed().as_secs_f64();
             let _ = paged.set(made);
             clock.mark("leaf-paged-done");
@@ -849,8 +868,8 @@ pub(crate) fn prepare_range_leaf(
     Ok((LeafPrebuild { program, pre }, arena))
 }
 
-/// The earlier (undeferred) range leaf preparation.
-#[allow(dead_code)]
+/// The earlier (undeferred) range leaf preparation (a BLAKE2b-320 build's).
+#[cfg_attr(not(feature = "blake2b-320"), allow(dead_code))]
 fn prepare_range_leaf_undeferred(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -912,6 +931,7 @@ pub(crate) fn range_leaf_program_paged(
     made
 }
 
+#[cfg(not(feature = "blake2b-320"))]
 /// PoC: range leaf `leaf`'s columns digest at `points` from its WHOLE program, paged as the
 /// prover pages it ([`range_leaf_program_paged`]).
 fn paged_leaf_digest(
@@ -993,7 +1013,7 @@ fn range_leaf_from_key(
 pub(crate) fn range_leaf_source(
     plan: &WhirBlockPlan,
     leaf: usize,
-) -> Result<(Vec<super::instr::Instr>, u64, CensusMarks), String> {
+) -> Result<(Vec<super::instr::Instr>, u64, super::compiler::CensusMarks), String> {
     let (mut program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
     let (instrs, num_addrs) = (std::mem::take(&mut program.instrs), program.num_addrs);
     std::thread::spawn(move || drop(program));
@@ -1084,6 +1104,7 @@ fn fill_range_leaf(
     Ok(LeafArena::Streamed(Box::new(filled)))
 }
 
+#[cfg(not(feature = "blake2b-320"))]
 /// [`fill_range_leaf`] executing `program` (emission order) and filling from the paged
 /// program the prebuild thread makes ([`prepare_range_leaf`]).
 fn fill_range_leaf_deferred(
@@ -1830,12 +1851,25 @@ fn check_range_compression(
                     let ((build, tables, values), expanded) =
                         levels::fold_in_pieces(&plan, shape, &mut lap)
                             .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-                    let _ = (&tables, &values);
-                    digests.extend(paged_leaf_digest(
-                        &plan,
-                        leaf,
-                        bounds.leaves[leaf],
+                    // The leaf's digest from the whole PAGED leaf; the pieces fold above runs
+                    // for its checks and its values are unused.
+                    #[cfg(not(feature = "blake2b-320"))]
+                    {
+                        let _ = (&tables, &values);
+                        digests.extend(paged_leaf_digest(
+                            &plan,
+                            leaf,
+                            bounds.leaves[leaf],
+                            &expanded,
+                        )?);
+                    }
+                    // A BLAKE2b-320 build pages no leaf: the pieces fold's values are the digest's.
+                    #[cfg(feature = "blake2b-320")]
+                    digests.extend(super::wlfm::digest_of_values(
+                        &build.artifacts,
+                        &tables,
                         &expanded,
+                        &values,
                     )?);
                     build
                 }
