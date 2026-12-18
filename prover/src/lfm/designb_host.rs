@@ -1658,6 +1658,261 @@ fn layout(entries: &[Entry], rom: &HashMap<u128, Arc<Body>>) -> Vec<Vec<Page>> {
         .collect()
 }
 
+/// Level 1's page order version: 2 = every group one unit (change L3). Version 1 (one layout
+/// over every leaf's affine runs) is refused by name.
+pub(crate) const L1_ORDER_VERSION: u8 = 2;
+
+/// A page's `e` with this bit set names a unit (its index below the bit), not an entry.
+pub(crate) const UNIT_BIT: u32 = 1 << 31;
+
+/// One item of a layout: rows per chip of one repeat, and its repeats.
+#[derive(Clone, Copy)]
+pub(crate) struct Item {
+    pub(crate) rows: [u64; NUM_CHIPS],
+    pub(crate) count: u32,
+    /// The page's `e` (an entry, a unit with [`UNIT_BIT`], a body run).
+    pub(crate) e: u32,
+}
+
+/// ★ Shared by the prover and the verifier: every chip's pages over `items` (in order), largest
+/// first and stable: item by item its pieces (binary digits of its rows, largest first) times
+/// its blocks (binary digits of its count), each page aligned to its size. [`layout`] is this
+/// over the entries.
+pub(crate) fn layout_items(items: &[Item]) -> Vec<Vec<Page>> {
+    (0..NUM_CHIPS)
+        .into_par_iter()
+        .map(|c| layout_items_chip(items, c))
+        .collect()
+}
+
+/// [`layout_items`] of chip `c`.
+pub(crate) fn layout_items_chip(items: &[Item], c: usize) -> Vec<Page> {
+    let mut buckets: Vec<Vec<Page>> = vec![Vec::new(); 64];
+    for it in items {
+        let r = it.rows[c] as usize;
+        if r == 0 || it.count == 0 {
+            continue;
+        }
+        for (start, d) in bits_desc(r) {
+            for (q0, k) in bits_desc(it.count as usize) {
+                buckets[63 - (k + d)].push(Page {
+                    e: it.e,
+                    d: d as u8,
+                    k: k as u8,
+                    start: start as u32,
+                    q0: q0 as u32,
+                    offset: 0,
+                });
+            }
+        }
+    }
+    let mut pages = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
+    let mut at = 0u64;
+    for b in buckets {
+        for mut p in b {
+            p.offset = at;
+            at += 1u64 << (p.k + p.d);
+            pages.push(p);
+        }
+    }
+    pages
+}
+
+/// ★ Shared: a unit's body runs, `(class, leaves)`: maximal runs of consecutive leaves of one
+/// class (their words aside), so a release macro's are the same on every instance.
+pub(crate) fn body_runs(classes: impl Iterator<Item = u128>) -> Vec<(u128, u32)> {
+    let mut out: Vec<(u128, u32)> = Vec::new();
+    for h in classes {
+        match out.last_mut() {
+            Some((lh, n)) if *lh == h => *n += 1,
+            _ => out.push((h, 1)),
+        }
+    }
+    out
+}
+
+/// The census scope of one group of level 1's plan: a unit of version 2.
+pub(crate) const UNIT_SCOPE: &str = "emit_leaf_group";
+
+/// ★ Shared: the units of a program cut into `leaves` (instruction ranges, in order): per
+/// [`UNIT_SCOPE`] scope of `marks`, the range of leaves inside it (empty scopes have none).
+pub(crate) fn unit_ranges(
+    leaves: &[(usize, usize)],
+    marks: &[(usize, &'static str, bool)],
+) -> Result<Vec<(usize, usize)>, String> {
+    let mut out = Vec::new();
+    let mut open: Option<usize> = None;
+    for &(pos, label, enter) in marks {
+        if label != UNIT_SCOPE {
+            continue;
+        }
+        match (enter, open) {
+            (true, None) => open = Some(pos),
+            (false, Some(lo)) => {
+                let a = leaves.partition_point(|l| l.0 < lo);
+                let b = leaves.partition_point(|l| l.0 < pos);
+                if b > a && leaves[b - 1].1 > pos {
+                    return Err(format!("a leaf crosses the end of the group at {pos}"));
+                }
+                if a > 0 && leaves[a - 1].1 > lo {
+                    return Err(format!("a leaf crosses the start of the group at {lo}"));
+                }
+                if b > a {
+                    out.push((a, b));
+                }
+                open = None;
+            }
+            _ => return Err("the groups' scopes nest or do not close".into()),
+        }
+    }
+    if open.is_some() {
+        return Err("a group's scope does not close".into());
+    }
+    Ok(out)
+}
+
+/// ★ Version 2 (change L3), the prover's side: each chip's row order, `order[c][i]` = the
+/// emission-order row placed at row `i`. `per` are the leaves in program order (class, words,
+/// rows per chip), `units` the groups' leaf ranges (in order, disjoint). Outside the units the
+/// leaves' affine runs, cut at every unit edge, are paged as in version 1; a unit is one item of
+/// its row totals, its rows inside in its own layout of its body runs ([`body_runs`]).
+pub(crate) fn page_order_v2<T: Sync>(
+    per: &[T],
+    class: impl Fn(&T) -> u128 + Sync + Copy,
+    words: impl Fn(&T) -> &[u64] + Sync + Copy,
+    seg_rows: &[[u32; NUM_CHIPS]],
+    units: &[(usize, usize)],
+) -> Result<Vec<Vec<u32>>, String> {
+    // The outer items in program order: entries of the stretches between units, then units.
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    let rows_of = |lo: usize, hi: usize| -> [u64; NUM_CHIPS] {
+        let mut r = [0u64; NUM_CHIPS];
+        for s in &seg_rows[lo..hi] {
+            for c in 0..NUM_CHIPS {
+                r[c] += u64::from(s[c]);
+            }
+        }
+        r
+    };
+    let mut push_stretch = |lo: usize, hi: usize, entries: &mut Vec<Entry>, items: &mut Vec<Item>| {
+        if hi <= lo {
+            return;
+        }
+        for mut e in affine_runs(&per[lo..hi], class, words) {
+            e.first_seg += lo;
+            let mut rows = [0u64; NUM_CHIPS];
+            for c in 0..NUM_CHIPS {
+                rows[c] = u64::from(seg_rows[e.first_seg][c]);
+            }
+            items.push(Item {
+                rows,
+                count: e.count,
+                e: entries.len() as u32,
+            });
+            entries.push(e);
+        }
+    };
+    let mut at = 0usize;
+    for (u, &(lo, hi)) in units.iter().enumerate() {
+        if lo < at || hi < lo || hi > per.len() {
+            return Err(format!("unit {u} ({lo}..{hi}) is not after the leaves before it"));
+        }
+        push_stretch(at, lo, &mut entries, &mut items);
+        items.push(Item {
+            rows: rows_of(lo, hi),
+            count: 1,
+            e: UNIT_BIT | u as u32,
+        });
+        at = hi;
+    }
+    push_stretch(at, per.len(), &mut entries, &mut items);
+    let pages = layout_items(&items);
+    // Each unit's rows in its own order (per chip: emission rows, unit-relative order).
+    let inner: Vec<Vec<Vec<u32>>> = units
+        .par_iter()
+        .map(|&(lo, hi)| {
+            let runs = body_runs(per[lo..hi].iter().map(class));
+            let mut firsts = Vec::with_capacity(runs.len());
+            let mut its = Vec::with_capacity(runs.len());
+            let mut leaf = lo;
+            for (i, &(_, n)) in runs.iter().enumerate() {
+                firsts.push(leaf);
+                let mut rows = [0u64; NUM_CHIPS];
+                for c in 0..NUM_CHIPS {
+                    rows[c] = u64::from(seg_rows[leaf][c]);
+                }
+                its.push(Item {
+                    rows,
+                    count: n,
+                    e: i as u32,
+                });
+                leaf += n as usize;
+            }
+            (0..NUM_CHIPS)
+                .map(|c| {
+                    let mut first = 0u32;
+                    let mut seg_first: Vec<u32> = Vec::with_capacity(hi - lo);
+                    for s in &seg_rows[lo..hi] {
+                        seg_first.push(first);
+                        first += s[c];
+                    }
+                    let mut out = Vec::with_capacity(first as usize);
+                    for p in layout_items_chip(&its, c) {
+                        let rows_d = 1u32 << p.d;
+                        for q in 0..(1u32 << p.k) {
+                            let l = firsts[p.e as usize] + (p.q0 + q) as usize - lo;
+                            let base = seg_first[l] + p.start;
+                            out.extend(base..base + rows_d);
+                        }
+                    }
+                    out
+                })
+                .collect()
+        })
+        .collect();
+    Ok((0..NUM_CHIPS)
+        .into_par_iter()
+        .map(|c| {
+            let mut seg_first: Vec<u32> = Vec::with_capacity(seg_rows.len());
+            let mut at = 0u32;
+            for r in seg_rows {
+                seg_first.push(at);
+                at += r[c];
+            }
+            let mut order = vec![u32::MAX; at as usize];
+            let mut slices: Vec<(&Page, &mut [u32])> = Vec::with_capacity(pages[c].len());
+            let mut rest: &mut [u32] = &mut order;
+            for p in &pages[c] {
+                let (s, tail) = rest.split_at_mut(1usize << (p.k + p.d));
+                slices.push((p, s));
+                rest = tail;
+            }
+            slices.into_par_iter().with_min_len(64).for_each(|(p, s)| {
+                if p.e & UNIT_BIT != 0 {
+                    let u = (p.e & !UNIT_BIT) as usize;
+                    let base = seg_first[units[u].0];
+                    let src = &inner[u][c][p.start as usize..][..s.len()];
+                    for (o, v) in s.iter_mut().zip(src) {
+                        *o = base + v;
+                    }
+                    return;
+                }
+                let e = &entries[p.e as usize];
+                let rows_d = 1usize << p.d;
+                for q in 0..(1usize << p.k) {
+                    let seg = e.first_seg + (p.q0 as usize + q) * e.seg_stride as usize;
+                    let base = seg_first[seg] + p.start;
+                    for (j, o) in s[q * rows_d..(q + 1) * rows_d].iter_mut().enumerate() {
+                        *o = base + j as u32;
+                    }
+                }
+            });
+            order
+        })
+        .collect())
+}
+
 fn log2_ceil(n: usize) -> usize {
     n.max(2).next_power_of_two().trailing_zeros() as usize
 }
