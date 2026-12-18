@@ -20,9 +20,7 @@ use super::instr::{
     CapTableOperands, ExtOp, Instr,
 };
 use super::layout;
-use super::validator::{
-    LfmViolation, check_witness_mult, mult_columns, send_slots, validate,
-};
+use super::validator::{LfmViolation, check_witness_mult, mult_columns, send_slots, validate};
 use super::wlfm::{digested_columns, whir_lfm_airs_with, witness_mult_columns};
 
 /// A value through every send-carrying LFM chip the leaf uses: constants, a
@@ -203,14 +201,18 @@ fn addr_column(name: &str, i: &BusInteraction) -> usize {
             packing: Packing::Direct,
         }) => *start_column,
         Some(BusValue::Linear(terms)) => match terms.as_slice() {
-            [LinearTerm::Column {
-                coefficient: 1,
-                column,
-            }]
-            | [LinearTerm::ColumnUnsigned {
-                coefficient: 1,
-                column,
-            }] => *column,
+            [
+                LinearTerm::Column {
+                    coefficient: 1,
+                    column,
+                },
+            ]
+            | [
+                LinearTerm::ColumnUnsigned {
+                    coefficient: 1,
+                    column,
+                },
+            ] => *column,
             _ => panic!("{name}: an LfmMem address that is not one column"),
         },
         _ => panic!("{name}: an LfmMem address that is not one column"),
@@ -431,7 +433,10 @@ const VARIANTS: usize = 14;
 ///   lanes chip's other mode) is the lanes chip's, and its count there is 0;
 /// - a padding row sends only at 0 and receives nothing;
 /// - a live receive's gate is 1.
-fn layout_addresses(instrs: &[Instr], airs: &[(String, Vec<BusInteraction>, usize)]) -> (Vec<u64>, Vec<u64>) {
+fn layout_addresses(
+    instrs: &[Instr],
+    airs: &[(String, Vec<BusInteraction>, usize)],
+) -> (Vec<u64>, Vec<u64>) {
     let groups = emit_rows(instrs, 0, 0).finish();
     let (mut sent, mut received) = (Vec::new(), Vec::new());
     for (name, interactions, count) in airs {
@@ -510,10 +515,16 @@ fn every_instruction_sends_only_its_writes() {
         assert_eq!(sent, sorted(instr.writes()), "{instr:?}: send slots");
         assert_eq!(received, sorted(instr.reads()), "{instr:?}: receives");
     }
-    assert!(seen.iter().all(|&s| s), "an instruction variant has no instance");
+    assert!(
+        seen.iter().all(|&s| s),
+        "an instruction variant has no instance"
+    );
     let (sent, received) = layout_addresses(&all, &airs);
     assert_eq!(sent, sorted(all.iter().flat_map(Instr::writes).collect()));
-    assert_eq!(received, sorted(all.iter().flat_map(Instr::reads).collect()));
+    assert_eq!(
+        received,
+        sorted(all.iter().flat_map(Instr::reads).collect())
+    );
     let mut once = sent.clone();
     once.dedup();
     assert_eq!(once, sent, "an address with two send slots");
