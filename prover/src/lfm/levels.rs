@@ -4858,7 +4858,7 @@ fn tier_last_level(
     }
     let entry = file.lookup(&super::designb_tier::level1_tier(&child.artifacts))?;
     let last = if super::designb_tier::TIER_LAST_EVALUATED {
-        tier_evaluated_last(plan, entry, stop, last_level)?
+        tier_evaluated_last(plan, child, entry, stop, last_level)?
     } else {
         tier_last_artifacts(entry, last_level)?
     };
@@ -4881,14 +4881,45 @@ fn tier_last_level(
 /// rebuilt from the entry's stated shape and closing roots under this verifier's own levers (its
 /// identity recomputed and held to the entry's), the last level's program emitted over it as the
 /// prover emits it ([`next_program`]), admitted and built with its columns
-/// ([`build_level_admitting`]), its identity held to the entry's last.
+/// ([`build_level_admitting`]), its identity held to the entry's last. A two-level chain's last
+/// level stands on level 1 (`level1`, the verifier's own derivation): the entry states no level
+/// below it, and the last program is emitted over level 1's shape.
 fn tier_evaluated_last(
     plan: &WhirBlockPlan,
+    level1: &WlfmChild,
     entry: &super::designb_tier::TierEntry,
     stop: LevelStop,
     last_level: LastLevel,
 ) -> Result<WlfmArtifacts, String> {
     let index = usize::from(entry.levels);
+    let derive_last = |child: &WlfmChild| -> Result<WlfmArtifacts, String> {
+        let (program, _) = next_program(child, index, plan.greedy_lean_tail)?;
+        let Level { program, build } = build_level_admitting(
+            program,
+            child.artifacts.rounds,
+            (stop, index),
+            last_level,
+            ChainKind::after(&child.artifacts),
+        )?;
+        drop(program);
+        if build.artifacts.program_id != entry.last_id()? {
+            return Err(
+                "the tier entry's last identity is not the one its derived program gives: refused"
+                    .into(),
+            );
+        }
+        Ok(build.artifacts)
+    };
+    if index == 2 {
+        if !entry.last.lfm_chunks.is_empty()
+            || entry.last.b3l.iter().any(|c| !c.is_empty())
+            || entry.last.rounds.is_some()
+            || !entry.last_roots.is_empty()
+        {
+            return Err("a two-level evaluated tier entry states a level below its last".into());
+        }
+        return derive_last(level1);
+    }
     if index < 3 {
         return Err("an evaluated tier chain states a closing level below its last".into());
     }
@@ -4928,22 +4959,7 @@ fn tier_evaluated_last(
             + super::designb_tier::ID_WORDS,
         cap_mux: plan.cap_mux(),
     };
-    let (program, _) = next_program(&child, index, plan.greedy_lean_tail)?;
-    let Level { program, build } = build_level_admitting(
-        program,
-        child.artifacts.rounds,
-        (stop, index),
-        last_level,
-        ChainKind::after(&child.artifacts),
-    )?;
-    drop(program);
-    if build.artifacts.program_id != entry.last_id()? {
-        return Err(
-            "the tier entry's last identity is not the one its derived program gives: refused"
-                .into(),
-        );
-    }
-    Ok(build.artifacts)
+    derive_last(&child)
 }
 
 /// The last level of a tier entry: its stated shape and closing roots under this verifier's own
@@ -5637,6 +5653,24 @@ pub(crate) fn tier_chain(
                         "the tier chain's last level is under {:?}, not evaluated by the host",
                         build.artifacts.prep
                     ));
+                }
+                // A two-level chain: the last level stands on level 1, which the verifier derives
+                // itself; the entry states no level below it.
+                if index == 2 {
+                    if below.is_some() {
+                        return Err("a two-level tier chain with a closing level below".into());
+                    }
+                    return Ok(super::designb_tier::TierEntry {
+                        l1,
+                        levels: 2,
+                        upper_ids,
+                        last: super::route2_key::LastShape {
+                            lfm_chunks: Vec::new(),
+                            b3l: Default::default(),
+                            rounds: None,
+                        },
+                        last_roots: Vec::new(),
+                    });
                 }
                 below
                     .take()
