@@ -4715,30 +4715,31 @@ mod tests {
             r.slots.clear();
             recs.push((k.clone(), r));
         }
-        if std::env::var("S2_MACRO_MUTATE").is_ok_and(|v| v == "1") {
-            let (k, r) = recs.first_mut().expect("a record to mutate");
-            let w = r.runs[0]
-                .base
-                .iter_mut()
-                .find(|x| matches!(x, Rc::Own(_)))
-                .expect("an Own recipe");
-            if let Rc::Own(o) = w {
-                *o += 1;
+        // `S2_MACRO_MUTATE`: mutants for the refusal runs. `1` / `1-all`: the first record's (every
+        // record's) first Own recipe + 1 (the walk takes it: the premises refuse two writers of one
+        // address). `stream` / `stream-all`: the first record's (every record's) structural stream
+        // digest, one bit flipped (no block's run fits it: every group of its key is emitted).
+        let mutate = std::env::var("S2_MACRO_MUTATE").unwrap_or_default();
+        let n_mut = if mutate.ends_with("-all") { recs.len() } else { 1 };
+        for (k, r) in recs.iter_mut().take(n_mut) {
+            match mutate.trim_end_matches("-all") {
+                "1" => {
+                    let w = r.runs[0]
+                        .base
+                        .iter_mut()
+                        .find(|x| matches!(x, Rc::Own(_)))
+                        .expect("an Own recipe");
+                    if let Rc::Own(o) = w {
+                        *o += 1;
+                    }
+                    println!("S2X MUTANT: {}'s first Own recipe + 1", &k[..k.len().min(60)]);
+                }
+                "stream" => {
+                    r.stream[0] ^= 1;
+                    println!("S2X MUTANT: {}'s stream digest, one bit", &k[..k.len().min(60)]);
+                }
+                _ => {}
             }
-            println!(
-                "S2X MUTANT: {}'s first Own recipe + 1",
-                &k[..k.len().min(60)]
-            );
-        }
-        // `S2_MACRO_MUTATE=stream`: the first record's structural stream digest, one bit flipped
-        // (every group of its key must then be emitted: a misfit by structure).
-        if std::env::var("S2_MACRO_MUTATE").is_ok_and(|v| v == "stream") {
-            let (k, r) = recs.first_mut().expect("a record to mutate");
-            r.stream[0] ^= 1;
-            println!(
-                "S2X MUTANT: {}'s stream digest, one bit",
-                &k[..k.len().min(60)]
-            );
         }
         let bytes = macros_bytes(&recs);
         std::fs::write(&out, &bytes).expect("write the macros");
