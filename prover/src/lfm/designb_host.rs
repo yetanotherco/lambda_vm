@@ -2378,6 +2378,24 @@ pub(crate) mod tests {
                         );
                         return gs.into_iter().filter(|g| !g.is_empty()).collect();
                     }
+                    if gov == 4 {
+                        // Shape fuzzer: production's streaming packer (`SlotStream`), tables in AIR
+                        // order, CPU and the walk kinds streamed.
+                        use crate::block_whir::slot_plan::{CAP, MAXP, SlotStream, WALK_KINDS, kind_of};
+                        let mut st = SlotStream::new(CAP, MAXP);
+                        let mut gs: Vec<Vec<u32>> = Vec::new();
+                        for (i, air) in refs.iter().enumerate() {
+                            let k = kind_of(air.name());
+                            let streamed = k == "CPU" || WALK_KINDS.contains(&k.as_str());
+                            for g in st.place(i, &k, shapes[i], streamed) {
+                                gs.push(g.into_iter().map(|x| x as u32).collect());
+                            }
+                        }
+                        for g in st.finish() {
+                            gs.push(g.into_iter().map(|x| x as u32).collect());
+                        }
+                        return gs.into_iter().filter(|g| !g.is_empty()).collect();
+                    }
                     if gov == 3 {
                         // Shape fuzzer: the tables in AIR order cut into random runs.
                         let mut x = FUZZ_CUT.with(std::cell::Cell::get) | 1;
@@ -2465,7 +2483,7 @@ pub(crate) mod tests {
             )
         }))
         .map(|mut st| {
-            st.public_output = vec![0; out_len()];
+            st.public_output = vec![0; FUZZ_OUT.with(std::cell::Cell::get).unwrap_or_else(out_len)];
             // HALT holds one row in a proved block (the mix helper states 32).
             if let Some(i) = halt.get() {
                 st.table_num_vars[i] = 0;
@@ -2483,6 +2501,8 @@ pub(crate) mod tests {
     thread_local! {
         /// Shape fuzzer: the seed of `synth_full`'s random runs (`gov` 3).
         static FUZZ_CUT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+        /// Shape fuzzer: the public output length, when set (else `out_len()`).
+        static FUZZ_OUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
 
     /// The synthetic statements' public output length: `DBH_OUT` (default 192, the corpus').
@@ -3548,6 +3568,7 @@ pub(crate) mod tests {
         private: usize,
         gov: u8,
         pack: &'static str,
+        out: usize,
         cut: u64,
         style: &'static str,
     }
@@ -3606,6 +3627,7 @@ pub(crate) mod tests {
                 match r(20) {
                     0 => 128 + r(385) as usize,
                     1..=3 => 25 + r(103) as usize,
+                    4 => 511,
                     _ => [1usize, 1, 2, 3, 5, 6, 7, 8, 13, 24][r(10) as usize],
                 }
             } else {
@@ -3670,14 +3692,22 @@ pub(crate) mod tests {
             4 => 31 + r(40) as usize,
             5 => 100 + r(60) as usize,
             6 => crate::tables::page::max_private_input_pages().min(300),
+            7 if r(2) == 0 => [127usize, 128, 63, 64, 65, 129][r(6) as usize],
             _ => r(64) as usize,
         };
-        let (gov, pack) = match r(5) {
+        let (gov, pack) = match r(6) {
             0 => (0u8, "prover"),
             1 => (1, "gov"),
             2 => (2, "slot"),
             3 => (3, "runs"),
+            4 => (4, "stream"),
             _ => (0, "alone"),
+        };
+        let out = match r(10) {
+            0 => 193,
+            1 => 4,
+            2 => 1024,
+            _ => 192,
         };
         let alone: Vec<String> = match pack {
             "alone" => chosen.iter().map(|k| k.to_string()).collect(),
@@ -3696,6 +3726,7 @@ pub(crate) mod tests {
             private,
             gov,
             pack,
+            out,
             cut,
             style,
         }
@@ -3712,9 +3743,10 @@ pub(crate) mod tests {
         }
         let rt: u64 = f.runtime.iter().sum();
         format!(
-            "style {} pack {} alone {} runtime {}r/{}p private {} | {}",
+            "style {} pack {} out {} alone {} runtime {}r/{}p private {} | {}",
             f.style,
             f.pack,
+            f.out,
             f.alone.len(),
             f.runtime.len(),
             rt,
@@ -3823,6 +3855,7 @@ pub(crate) mod tests {
                         let t = Instant::now();
                         let f = fuzz_recipe(seed.wrapping_mul(0x0100_0000_01b3) ^ (i + 1));
                         FUZZ_CUT.with(|c| c.set(f.cut));
+                        FUZZ_OUT.with(|c| c.set(Some(f.out)));
                         let do_tiers = tiers && i % tier_every == 0;
                         KEEP_PLAN.with(|k| k.set(do_tiers));
                         super::super::whir_block::GOV_SEEN_FOR_TEST.with(|g| g.borrow_mut().take());
@@ -3940,12 +3973,14 @@ pub(crate) mod tests {
                         }
                         println!(
                             "DBF STMT {i}: {} instrs, new {} ({} instrs){} | {} | consts out {c_out} roots out {r_out} | \
-                             {emit_s:.1}s/{:.1}s{tier_txt} | {shape}",
+                             eval segs {} words {} | {emit_s:.1}s/{:.1}s{tier_txt} | {shape}",
                             d.instrs.len(),
                             d.new_bodies,
                             d.new_instrs,
                             if closed { " CLOSED" } else { " MISS" },
                             if is_gov { "governed" } else { "UNGOVERNED" },
+                            d.segs,
+                            d.words_total,
                             t.elapsed().as_secs_f64()
                         );
                         if !closed {
