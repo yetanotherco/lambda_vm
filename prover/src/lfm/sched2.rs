@@ -1048,6 +1048,10 @@ pub(crate) struct Stats {
     pub(crate) capture_mismatch: usize,
     /// Change L: captures that fit the record's counts but not its structural stream digest.
     pub(crate) stream_mismatch: usize,
+    /// Test census (`S2_STRIP_ALL=1`): this group's stripped run, ms, without and with its stream
+    /// digest; per group in `group_ms` order.
+    pub(crate) strip_ms: [f64; 2],
+    pub(crate) group_strip: Vec<[f64; 2]>,
     /// Per group, in `group_ms` order: 0 emitted, 1 replayed whole, 2 captured, 3 a capture that
     /// did not fit (emitted).
     pub(crate) group_how: Vec<u8>,
@@ -1733,6 +1737,50 @@ fn walk_parts(
                             answers,
                             hinted_end,
                         };
+                        // Test census (`S2_STRIP_ALL=1`): the group's stripped run, timed without
+                        // and with its stream digest (the capture's floor by class and the digest's
+                        // cost), before the walk proper (whose ms leave these out).
+                        #[cfg(test)]
+                        if std::env::var("S2_STRIP_ALL").is_ok_and(|v| v == "1") {
+                            for digest in [false, true] {
+                                let t = Instant::now();
+                                let first = b.next_addr();
+                                if let Some((i, r)) = spare.take() {
+                                    b.s2_recycle(i, r);
+                                }
+                                b.resume_at(first, 0, &[])?;
+                                hook::STRIP.with(|x| x.set(true));
+                                hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                                if digest {
+                                    hook::STREAM.with(|s| {
+                                        *s.borrow_mut() = Some(Box::new(hook::StreamDigest::new(
+                                            first,
+                                            front_end,
+                                            args.hinted_end,
+                                            &args.carried,
+                                            &args.answers,
+                                            absolute_ref.clone(),
+                                        )))
+                                    });
+                                }
+                                let mut at = 0u32;
+                                let r = plan.s2_emit_group(&mut b, &front, g, &mut at);
+                                hook::STRIP.with(|x| x.set(false));
+                                let _ = hook::CAPTURE.with(|c| c.borrow_mut().take());
+                                let d = hook::STREAM.with(|s| s.borrow_mut().take());
+                                let outputs = r?;
+                                let addrs = b.next_addr() - first;
+                                let _ = b.seal();
+                                if let Some(d) = d {
+                                    let outs: Vec<(u64, u64)> = outputs
+                                        .iter()
+                                        .map(|(n, dd)| (n.addr().0 - first, dd.addr().0 - first))
+                                        .collect();
+                                    let _ = d.finish(addrs, &outs);
+                                }
+                                gst.strip_ms[digest as usize] += t.elapsed().as_secs_f64() * 1e3;
+                            }
+                        }
                         let key = &keys[i];
                         // A group holding an instance kind (CPU, REGISTER, PAGE_*) carries per-table
                         // values (a C group's 13 vs 7, MEASURED): its confirmed record gives the
@@ -1934,7 +1982,7 @@ fn walk_parts(
                         }
                         Ok(GroupOut::Rec(rec, args, false, None))
                     })();
-                    let ms = tg.elapsed().as_secs_f64() * 1e3;
+                    let ms = tg.elapsed().as_secs_f64() * 1e3 - gst.strip_ms[0] - gst.strip_ms[1];
                     results.lock().unwrap()[i] = Some(r.map(|o| (o, gst, ms)));
                 }
             });
@@ -1977,6 +2025,7 @@ fn walk_parts(
         st.captured += gst.captured;
         st.capture_mismatch += gst.capture_mismatch;
         st.stream_mismatch += gst.stream_mismatch;
+        st.group_strip.push(gst.strip_ms);
         for k in 0..5 {
             st.post_parts[k] += gst.post_parts[k];
         }
@@ -4454,16 +4503,19 @@ mod tests {
             {
                 // Per class: groups, emitted, replayed whole, captured, capture misfits, CPU ms
                 // (emitted groups' ms apart from the others').
-                let mut by: Vec<(char, [f64; 7])> = Vec::new();
+                let mut by: Vec<(char, [f64; 9])> = Vec::new();
                 for (k, &(_, c, gms)) in s.group_ms.iter().enumerate() {
                     let how = s.group_how.get(k).copied().unwrap_or(0) as usize;
                     let e = match by.iter_mut().position(|x| x.0 == c) {
                         Some(p) => &mut by[p].1,
                         None => {
-                            by.push((c, [0.0; 7]));
+                            by.push((c, [0.0; 9]));
                             &mut by.last_mut().unwrap().1
                         }
                     };
+                    let sm = s.group_strip.get(k).copied().unwrap_or([0.0; 2]);
+                    e[7] += sm[0];
+                    e[8] += sm[1];
                     e[0] += 1.0;
                     e[1 + how] += 1.0;
                     if how == 0 || how == 3 {
@@ -4476,8 +4528,8 @@ mod tests {
                     "S2C CLASSES {block}: {}",
                     by.iter()
                         .map(|(c, v)| format!(
-                            "{c}: {} groups, emitted {} replayed {} captured {} misfit {} | ms emitted {:.1} hit {:.1}",
-                            v[0], v[1], v[2], v[3], v[4], v[5], v[6]
+                            "{c}: {} groups, emitted {} replayed {} captured {} misfit {} | ms emitted {:.1} hit {:.1} | stripped {:.1} with digest {:.1}",
+                            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]
                         ))
                         .collect::<Vec<_>>()
                         .join(" | ")
