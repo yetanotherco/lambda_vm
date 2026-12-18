@@ -466,6 +466,8 @@ pub(crate) fn chain_lean_tail(kind: ChainKind, index: usize) -> Option<u32> {
         kind if kind.is_fixed() && index >= FIXED_DEPTH3_LEVEL => {
             Some(super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG)
         }
+        // PoC: today's chain's upper levels take the same 2^16 tail (fewer lean tables).
+        ChainKind::Bound(_) if index >= 2 => Some(super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG),
         _ => level_lean_tail(index),
     }
 }
