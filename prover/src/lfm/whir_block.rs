@@ -3093,6 +3093,27 @@ impl WhirBlockPlan {
         let bound = (first..self.groups.len())
             .find(|&g| !matches!(classes.get(g).copied().flatten(), Some('K' | 'C')))
             .unwrap_or(self.groups.len());
+        // Design A12: a non-carrier leaf whose cuts are known walks its groups at once.
+        #[cfg(feature = "parallel")]
+        let pwalk = (k != CARRIER && a12_pwalk() != "0")
+            .then(|| peek())
+            .flatten()
+            .filter(|c| k + 1 < c.len() && c[k] == first);
+        #[cfg(not(feature = "parallel"))]
+        let pwalk: Option<Vec<usize>> = None;
+        if let Some(c) = pwalk {
+            #[cfg(feature = "parallel")]
+            emit_leaf_over_parallel(
+                &mut b,
+                self,
+                &(c[k]..c[k + 1]).collect::<Vec<_>>(),
+                false,
+                false,
+                LeafChecks::ALL,
+                Some(&mut marks),
+            )?;
+            known = Some(c);
+        } else {
         emit_leaf_over_until(
             &mut b,
             self,
@@ -3125,6 +3146,7 @@ impl WhirBlockPlan {
                 }
             },
         )?;
+        }
         if let Some(e) = failed {
             return Err(e);
         }
@@ -3146,8 +3168,56 @@ impl WhirBlockPlan {
         }
         // Design A8 (PoC): the leaf's part ends (front, each group, tail) for the stamper, as the
         // closed program records them.
-        let source = b.finish();
+        #[allow(unused_mut)]
+        let mut source = b.finish();
         let walk_s = t_walk.elapsed().as_secs_f64();
+        // Design A12 (`ZF_A12_PWALK=check`): the serial walk beside, compared; the serial one
+        // kept when they differ.
+        #[cfg(feature = "parallel")]
+        if k != CARRIER && a12_pwalk() == "check" {
+            let mut b2 = self.leaf_builder();
+            let mut marks2 = LeafMarks::default();
+            emit_leaf_over(
+                &mut b2,
+                self,
+                &groups,
+                false,
+                false,
+                LeafChecks::ALL,
+                Some(&mut marks2),
+            )?;
+            let s2 = b2.finish();
+            let first_diff = source
+                .instrs
+                .iter()
+                .zip(&s2.instrs)
+                .position(|(x, y)| x != y);
+            let equal = first_diff.is_none()
+                && source.instrs.len() == s2.instrs.len()
+                && source.num_addrs == s2.num_addrs
+                && source.read_counts == s2.read_counts
+                && source.arena_schema.lens == s2.arena_schema.lens
+                && source.public_len == s2.public_len
+                && marks.arena_ends == marks2.arena_ends
+                && marks.part_ends == marks2.part_ends;
+            eprintln!(
+                "A12 PWALKEQ leaf {k}: {} | instrs {} / {} first diff {:?} | addrs {} / {} | reads {} | arena {:?} / {:?} | marks {}",
+                if equal { "EQUAL" } else { "DIFFER" },
+                source.instrs.len(),
+                s2.instrs.len(),
+                first_diff.map(|i| (i, format!("{:?}", source.instrs[i]), format!("{:?}", s2.instrs[i]))),
+                source.num_addrs,
+                s2.num_addrs,
+                source.read_counts == s2.read_counts,
+                source.arena_schema.lens,
+                s2.arena_schema.lens,
+                marks.arena_ends == marks2.arena_ends && marks.part_ends == marks2.part_ends
+            );
+            if !equal {
+                source = s2;
+                marks = marks2;
+            }
+        }
         {
             let mut ends = vec![(marks.front, marks.front_addr)];
             ends.extend_from_slice(&marks.part_ends);
@@ -6179,6 +6249,201 @@ fn emit_leaf_over_until(
     );
     if stamping_tail {
         eprintln!("R2T TAIL secs={:.4}", t_tail.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
+/// Design A12: where a group walked alone ([`emit_leaf_over_parallel`]) starts its arena hints;
+/// an index at or past it is the group's own, moved to the group's place on the merge.
+#[cfg(feature = "parallel")]
+const A12_PROV_AT: u32 = 1 << 31;
+
+/// Design A12: one group of a leaf walked on a builder of its own.
+#[cfg(feature = "parallel")]
+struct A12Walked {
+    instrs: Vec<super::instr::Instr>,
+    reads: Vec<u64>,
+    outside: Vec<(u64, u64)>,
+    outputs: Vec<(Ext, Ext)>,
+    at_adv: u32,
+    caps: u32,
+    secs: f64,
+}
+
+/// Design A12: `instr` of a group walked alone moved to its place: its addresses at or past the
+/// front's end by `delta`, its own arena hints to `at0`, its cap tags by `tag0`.
+#[cfg(feature = "parallel")]
+fn a12_relocate(instr: &mut super::instr::Instr, front_end: u64, delta: u64, at0: u32, tag0: u32) {
+    use super::instr::{Addr, Instr};
+    let mut f = |a: &mut Addr| {
+        if a.0 >= front_end {
+            a.0 += delta;
+        }
+    };
+    super::l1_stamp::for_each_addr(instr, &mut f);
+    match instr {
+        Instr::Hint { index, .. } if *index >= A12_PROV_AT => *index = *index - A12_PROV_AT + at0,
+        Instr::CapTable(t) => t.tag += tag0,
+        Instr::B2l(k) => {
+            if let Some(c) = &mut k.ctr {
+                f(c);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Design A12 (PoC, `ZF_A12_PWALK`, default on; `0` = the serial walk, `check` = both, compared):
+/// whether a non-carrier leaf's groups are walked in parallel.
+#[cfg(feature = "parallel")]
+pub(crate) fn a12_pwalk() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| std::env::var("ZF_A12_PWALK").unwrap_or_else(|_| "1".into()))
+}
+
+/// ★ Design A12: [`emit_leaf_over`] with every group walked at once, each on a builder of its own:
+/// the front emitted again there (the same cells), sealed, the builder resumed at the front's end
+/// with no cap table before it, the group's hints from [`A12_PROV_AT`]. The groups are then
+/// taken in emission order onto `b` ([`LfmBuilder::inject_part`]), each moved to where the serial
+/// walk puts it ([`a12_relocate`]), and the tail emitted on `b` over their moved bus fractions.
+/// Sound to do because a route-2 group reads only the front's cells and its own (its constants
+/// live in a pool of its own, [`LfmBuilder::set_site_consts`]); the program is the serial walk's
+/// instruction for instruction, which `ZF_A12_PWALK=check` compares. Refused (the caller walks
+/// serially) when a group publishes, declares an arena or the front differs on a group's builder.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn emit_leaf_over_parallel(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    groups: &[usize],
+    carrier: bool,
+    closed: bool,
+    checks: LeafChecks,
+    mut marks: Option<&mut LeafMarks>,
+) -> Result<(), String> {
+    use rayon::prelude::*;
+    let mut at = 0u32;
+    let t_front = std::time::Instant::now();
+    let front = emit_leaf_front(b, plan, &mut at)?;
+    if let Some(m) = marks.as_deref_mut() {
+        m.front = b.instrs().len();
+        m.front_addr = b.next_addr();
+        m.arena_ends.push(at);
+        eprintln!(
+            "R2T FRONT secs={:.4} instrs={}",
+            t_front.elapsed().as_secs_f64(),
+            m.front
+        );
+    }
+    super::verify_stamps::mark_part_end(b.emitted());
+    let front_end = b.next_addr();
+    let front_at = at;
+    let front_caps = b.cap_tables();
+    let front_pub = b.public_count();
+    let front_lens = b.arena_schema().lens.clone();
+    let t_walk = std::time::Instant::now();
+    let walked: Vec<Result<A12Walked, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = groups
+            .iter()
+            .map(|&g| {
+                let front_lens = &front_lens;
+                scope.spawn(move || -> Result<A12Walked, String> {
+                    let t = std::time::Instant::now();
+                    let mut bg = plan.leaf_builder();
+                    let mut at_g = 0u32;
+                    let front_g = emit_leaf_front(&mut bg, plan, &mut at_g)?;
+                    if bg.next_addr() != front_end
+                        || at_g != front_at
+                        || bg.cap_tables() != front_caps
+                        || bg.public_count() != front_pub
+                    {
+                        return Err(format!("design A12: group {g}'s front is not the leaf's"));
+                    }
+                    drop(bg.seal());
+                    bg.resume_at(front_end, 0, &[])?;
+                    let mut at_rel = A12_PROV_AT;
+                    let outputs = emit_leaf_group(&mut bg, plan, &front_g, g, checks, &mut at_rel)?;
+                    if bg.public_count() != front_pub || &bg.arena_schema().lens != front_lens {
+                        return Err(format!(
+                            "design A12: group {g} publishes or declares an arena"
+                        ));
+                    }
+                    let caps = bg.cap_tables();
+                    let piece = bg.seal();
+                    Ok(A12Walked {
+                        instrs: piece.instrs,
+                        reads: piece.reads,
+                        outside: piece.outside,
+                        outputs,
+                        at_adv: at_rel - A12_PROV_AT,
+                        caps,
+                        secs: t.elapsed().as_secs_f64(),
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("design A12: a group's walk panicked".into()))
+            })
+            .collect()
+    });
+    let walk_s = t_walk.elapsed().as_secs_f64();
+    let t_merge = std::time::Instant::now();
+    let mut outputs: Vec<(Ext, Ext)> = Vec::new();
+    let classes = crate::block_whir::slot_plan::frame_classes(&plan.frame);
+    for (&g, w) in groups.iter().zip(walked) {
+        let mut w = w?;
+        let a0 = b.next_addr();
+        let delta = a0 - front_end;
+        let (at0, tag0) = (at, b.cap_tables());
+        w.instrs
+            .par_iter_mut()
+            .with_min_len(1 << 14)
+            .for_each(|i| a12_relocate(i, front_end, delta, at0, tag0));
+        let n = w.instrs.len();
+        if w.outside.iter().any(|&(a, _)| a >= front_end) {
+            return Err(format!(
+                "design A12: group {g} reads a cell past the front's that is not its own"
+            ));
+        }
+        b.inject_part(w.instrs, &w.reads, &w.outside, w.caps)?;
+        at = at0 + w.at_adv;
+        let shift = |e: Ext| {
+            if e.0.0 >= front_end {
+                Ext(super::instr::Addr(e.0.0 + delta))
+            } else {
+                e
+            }
+        };
+        outputs.extend(w.outputs.into_iter().map(|(x, y)| (shift(x), shift(y))));
+        if marks.is_some() {
+            eprintln!(
+                "R2T WALK g={g} class={} secs={:.4} instrs={n} in(typed,local,env)=[0, 0, 0] (A12 alone)",
+                classes.get(g).copied().flatten().unwrap_or('?'),
+                w.secs,
+            );
+        }
+        if let Some(m) = marks.as_deref_mut() {
+            m.arena_ends.push(at);
+            m.part_ends.push((b.instrs().len(), b.next_addr()));
+        }
+        super::verify_stamps::mark_part_end(b.emitted());
+    }
+    let merge_s = t_merge.elapsed().as_secs_f64();
+    let t_tail = std::time::Instant::now();
+    let stamping_tail = marks.is_some();
+    emit_leaf_tail(
+        b, plan, &front, &outputs, carrier, closed, checks, at, marks,
+    );
+    if stamping_tail {
+        eprintln!(
+            "R2T TAIL secs={:.4} | A12 PWALK {} groups walked at once in {walk_s:.3} s, merged in {merge_s:.3} s",
+            t_tail.elapsed().as_secs_f64(),
+            groups.len()
+        );
     }
     Ok(())
 }
