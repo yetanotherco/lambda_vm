@@ -4779,13 +4779,13 @@ fn level1_check<'a>(
                 points,
                 tables,
                 ..
-            } = keyed;
+            } = *keyed;
             Ok(((build, tables, Vec::new()), points, Some(words)))
         }
         (None, Level1Shape::Pieces(shape)) => {
             #[cfg(feature = "blake2b-320")]
             let _ = (stop, last_level);
-            let (pieces, points) = fold_in_pieces(plan, shape, lap)?;
+            let (pieces, points) = fold_in_pieces(plan, *shape, lap)?;
             Ok((pieces, points, None))
         }
         _ => Err("level 1's shape is not its check's (the release key's or the pieces')".into()),
@@ -4795,9 +4795,9 @@ fn level1_check<'a>(
 /// Level 1's shape as its check derives it: under the release key from the walk's schedule
 /// ([`keyed_shape`]), else from the count pass ([`shape_in_pieces`]).
 enum Level1Shape<'a> {
-    Pieces(PiecesShape<'a>),
+    Pieces(Box<PiecesShape<'a>>),
     #[cfg(not(feature = "blake2b-320"))]
-    Keyed(KeyedShape<'a>),
+    Keyed(Box<KeyedShape<'a>>),
 }
 
 impl Level1Shape<'_> {
@@ -4836,10 +4836,12 @@ fn level1_shape<'a>(
 ) -> Result<Level1Shape<'a>, String> {
     match key {
         #[cfg(not(feature = "blake2b-320"))]
-        Some(key) => keyed_shape(plan, key, level, points, grouped, lap).map(Level1Shape::Keyed),
+        Some(key) => keyed_shape(plan, key, level, points, grouped, lap)
+            .map(|shape| Level1Shape::Keyed(Box::new(shape))),
         #[cfg(feature = "blake2b-320")]
         Some(never) => match never {},
-        None => shape_in_pieces(plan, level, points, grouped, lap).map(Level1Shape::Pieces),
+        None => shape_in_pieces(plan, level, points, grouped, lap)
+            .map(|shape| Level1Shape::Pieces(Box::new(shape))),
     }
 }
 
