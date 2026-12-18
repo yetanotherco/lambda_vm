@@ -1552,6 +1552,19 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
     use super::levels::test_hooks::{self, PiecesFault};
     use super::levels::{refuse_a_panic, verifier_level_plan, verify_levels_digested};
     let w = whole_level1(31);
+    {
+        let whole = super::whir_block::words_tests::level_1_fixture_plan_ungoverned()
+            .count_closed_block_parts_chunked(1, None)
+            .expect("held whole");
+        assert!(
+            whole
+                .groups
+                .iter()
+                .chain([&whole.tail])
+                .all(|p| p.consts.is_empty()),
+            "the closed pool: no part makes a constant of its own"
+        );
+    }
     // `whole_level1`'s statement and format: the ungoverned fixture's.
     let (elf, statement) = super::whir_block::words_tests::level_1_fixture_statement_ungoverned();
     let entries: Vec<super::wlfm::DigestedTable<'_>> = w
@@ -1635,10 +1648,10 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
             "the verifier's derivation panicked on this statement (piece 1: a test's panic while \
              a piece is checked)",
         ),
-        (
-            PiecesFault::SeedMoved,
-            "did not match the constant made there by part",
-        ),
+        // Under the closed constant pool (today's leaf) no part makes a constant a later part
+        // is seeded with (asserted below): the seed has nothing to move and the stub's last
+        // level refuses. The seat rule itself stays for programs that intern.
+        (PiecesFault::SeedMoved, LAST_PROOF),
     ] {
         let (refused, _) = {
             let _fault = test_hooks::pieces_fault(fault);
@@ -2731,10 +2744,16 @@ fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
     use super::whir_block::words_tests::{
         default_level_1_fixture_plan, several_groups_default_plan, small_words_default_plan,
     };
+    // Today's leaf closes its constant pool after the release constants: no part of the three
+    // default fixtures makes a constant of its own, so the pinned fixture with interned literals
+    // covers a part that does.
+    let mut interned = default_level_1_fixture_plan();
+    interned.interned_literals_for_test = true;
     for (name, plan) in [
         ("the pinned level-1 fixture", default_level_1_fixture_plan()),
         ("the small word block", small_words_default_plan()),
         ("a block of several groups", several_groups_default_plan()),
+        ("the pinned level-1 fixture, interned literals", interned),
     ] {
         let whole = plan
             .count_closed_block_parts_chunked(1, None)
@@ -2749,9 +2768,10 @@ fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
             parts.iter().any(|p| p.front_reads.iter().any(|&n| n > 0)),
             "{name}: a part reading the front"
         );
-        assert!(
+        assert_eq!(
             parts.iter().any(|p| !p.consts.is_empty()),
-            "{name}: a part with constants of its own"
+            plan.interned_literals_for_test,
+            "{name}: a part with constants of its own iff the literals are interned"
         );
         let b3_lean = plan.closed_block_builder().b3_lean();
         let planned = super::pieces::plan_pieces(&whole, b3_lean).expect("the plan");
