@@ -441,6 +441,34 @@ mod tests {
         assert!(TierFile::new(b"r".to_vec(), vec![entry(16), other]).is_err());
     }
 
+    /// A two-level entry under `tier-eval` (its last level stands on level 1: no level below
+    /// stated, no roots) reads back as written; its level count must match its identities.
+    #[test]
+    fn a_two_level_entry_round_trips() {
+        let two = TierEntry {
+            l1: shape(4),
+            levels: 2,
+            upper_ids: vec![[4; 32]],
+            last: LastShape {
+                lfm_chunks: Vec::new(),
+                b3l: Default::default(),
+                rounds: None,
+            },
+            last_roots: Vec::new(),
+        };
+        let f = TierFile::new(b"rule".to_vec(), vec![entry(16), two.clone()]).unwrap();
+        let back = TierFile::from_bytes(&f.to_bytes()).unwrap();
+        assert_eq!(back.lookup(&shape(4)).unwrap(), &two);
+        assert_eq!(back.lookup(&shape(4)).unwrap().last_id().unwrap(), [4; 32]);
+        let mut wrong = two;
+        wrong.upper_ids.push([5; 32]);
+        let bytes = TierFile::new(b"rule".to_vec(), vec![wrong])
+            .unwrap()
+            .to_bytes();
+        let e = TierFile::from_bytes(&bytes).unwrap_err();
+        assert!(e.contains("2 levels states 2 upper identities"), "{e}");
+    }
+
     /// The cover is the least entry with room for every chip and family, under the same round
     /// form; none when no entry has room.
     #[test]
