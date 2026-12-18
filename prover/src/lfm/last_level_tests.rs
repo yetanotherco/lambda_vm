@@ -314,7 +314,14 @@ fn a_wrap_that_never_fits_is_refused_at_level_eight() {
     use super::wlfm::{ProgramRows, test_format};
 
     let _stack = test_format::set_stack_log(12);
-    let mut builder = LfmBuilder::new().with_b3_lean(true);
+    let builder = LfmBuilder::new().with_b3_lean(true);
+    // A bound chain's level 1 takes its send counts as witness (design B1): its program reserves
+    // the sink at address 0, as the leaf builder's does.
+    let mut builder = if super::levels::level1_witness_mult_on() {
+        builder.with_witness_mult()
+    } else {
+        builder
+    };
     let arena = builder.declare_arena(1);
     let mut value = builder.hint_felt(arena, 0);
     let step = builder.felt_const(FE::one());

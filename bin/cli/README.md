@@ -96,7 +96,7 @@ Prove a RISC-V program with a BLAKE3 WHIR base and two BLAKE3 recursion levels.
 The first level verifies the base and the second verifies the first level.
 The output file contains the block statement, the second level's proof, and the
 points at which the verifier evaluates each digested level's instruction columns (a
-version-7 published file).
+version-9 published file).
 For GPU proving, build with `cargo build --release -p cli --features cuda`.
 
 The format is fixed. The 7-round BLAKE3 base runs at blowup 2 with the WHIR round form and
@@ -131,7 +131,7 @@ respectively) and produces near-constant file sizes. The help reports sizes
 for mainnet blocks 25475471 (median) and 25481021 (large), in decimal KB.
 Added time is relative to compression level 1.
 
-The levels files use a flat statement and a tight version-7 proof encoding.
+The levels files use a flat statement and a tight version-9 proof encoding.
 The verifier reads the compression level from the file header. The
 environment only selects a level when proving.
 

@@ -5,7 +5,7 @@ use super::*;
 /// The two leaves' and the shipped join's program ids for the test fixture's
 /// block and map, under the production parameters every level proves at: the
 /// join at the default profile's stop and last level, as `cli verify` derives
-/// a 0x84 file's.
+/// a 0x85 file's.
 #[test]
 #[ignore = "GPU tier: proves a small range block at the production posture"]
 fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
@@ -72,7 +72,7 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
         ]
     );
     // The shipped join: the default profile's stop and last level, as the
-    // 0x84 file's verifier derives it.
+    // 0x85 file's verifier derives it.
     let join = join_level(
         &children,
         &plan.child_layout(),
@@ -103,7 +103,7 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     );
 }
 
-/// The ELF, and the runner's published 0x84 range file: its statement, its
+/// The ELF, and the runner's published 0x85 range file: its statement, its
 /// last-level bytes and its profile.
 fn read_shipped_cluster_file() -> (Vec<u8>, OwnedBlockStatement, Vec<u8>, ProofCompression) {
     let var = |name| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is unset"));
@@ -114,7 +114,7 @@ fn read_shipped_cluster_file() -> (Vec<u8>, OwnedBlockStatement, Vec<u8>, ProofC
     (elf, file.statement, file.last_level, compression)
 }
 
-/// A 0x84 file's leaf map and the bytes after it (its point sets and body).
+/// A 0x85 file's leaf map and the bytes after it (its point sets and body).
 fn range_map_and_rest(
     file: &[u8],
     compression: ProofCompression,
@@ -183,7 +183,7 @@ fn median_reference_card_artifacts_match_host() {
     assert_card_artifacts_match_host(&elf, statement.view(), &map);
 }
 
-/// ★ A real block's 0x84 file whose join is digested (a further level
+/// ★ A real block's 0x85 file whose join is digested (a further level
 /// follows it; `LAMBDA_VM_TEST_RANGE_FILE`, `LAMBDA_VM_TEST_RANGE_ELF` and
 /// `LAMBDA_VM_TEST_RANGE_PROFILE`, proved at the production posture) verifies,
 /// and one coordinate changed in the join's point set, or in leaf 0's, is

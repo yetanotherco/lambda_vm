@@ -235,10 +235,10 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
-    // The published file: `LVBLOCK3`, version 7, the default profile's code,
+    // The published file: `LVBLOCK3`, version 9, the default profile's code,
     // its last level's tight body; the profile's chain stop and last level.
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
-    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, 7);
+    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, 9);
     assert_eq!(super::last_level::TIGHT_WIRE_CODE, 3);
     assert_eq!(ProofCompression::DEFAULT, ProofCompression::One);
     assert_eq!(ProofCompression::DEFAULT.code(), 1);
@@ -365,24 +365,25 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
 
 /// [`super::levels::level_levers`] under BLAKE3, as `Debug` prints it.
 // `cuts`: route 2's keyed per-family cuts lever (S2); none on an unbound level.
-const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {} }";
+const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {}, witness_mult: false }";
 
 /// Level 1's levers under the default block's binding, as `Debug` prints them.
+// `witness_mult`: design B1, level 1's send counts are witness columns (`SOUNDNESS.md` section 8).
 // `cuts`: route 2's keyed cuts, level 1's base ALU (chip 1) at 2^20 (S2), its extension ALU
 // (chip 2) at 2^20 (T2 slice 1: clears the 2^22 + 2^21 cliff of the tuple program's XALU), its
 // lanes (chip 5) at 2^20 and split remainders (kinds pricing: the bank's two remainder cliffs).
 const LEVEL_1_BOUND_LEVERS: &str = "WlfmLevers { prep: Digested, final_poly: Off, fold: None, \
-     first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {1: 20, 2: 20, 5: 20} + split remainders }";
+     first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {1: 20, 2: 20, 5: 20} + split remainders, witness_mult: true }";
 
 /// The last level's levers under the default block's binding.
 // `cuts`: route 2's keyed cut, level 2's extension ALU (chip 2) at 2^19 (S2).
 const LAST_LEVEL_BOUND_LEVERS: &str = "WlfmLevers { prep: EvaluatedBound, final_poly: Vars(9), \
-     fold: None, first_fold: Some(4), shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {2: 19} }";
+     fold: None, first_fold: Some(4), shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {2: 19}, witness_mult: false }";
 
 /// [`DEFAULT_BLOCK_LAST`]'s levers under BLAKE3, as `Debug` prints them.
 // `cuts`: none on an unbound level (S2's lever).
 const LAST_LEVEL_LEVERS: &str = "WlfmLevers { prep: Evaluated, final_poly: Vars(9), fold: None, \
-     first_fold: Some(4), shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {} }";
+     first_fold: Some(4), shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {}, witness_mult: false }";
 
 /// At production, the base's, level 1's and the last level's chain configs at
 /// a 2^27 stack: fold word, per-round query counts, grind and cap.
@@ -504,7 +505,7 @@ fn the_default_prover_refuses_the_shared_test_process() {
 #[test]
 fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
     use super::levels::{DERIVATION_PANICS_FOR_TEST, verify_blake3_block_compression};
-    // A version-7 header and one empty group-point set, so the file's reader
+    // A version-9 header and one empty group-point set, so the file's reader
     // does not refuse before the derivation.
     let level = ProofCompression::DEFAULT;
     let mut file = super::last_level::LAST_FILE_MAGIC.to_vec();
@@ -969,27 +970,27 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "version 0",
             v(&with_last_level(&file, |b| b[4] = 0)),
-            "LVLF version 0, expected version 7",
+            "LVLF version 0, expected version 9",
         ),
         (
             "version 1",
             v(&with_last_level(&file, |b| b[4] = 1)),
-            "LVLF version 1, expected version 7",
+            "LVLF version 1, expected version 9",
         ),
         (
             "version 2",
             v(&with_last_level(&file, |b| b[4] = 2)),
-            "LVLF version 2, expected version 7",
+            "LVLF version 2, expected version 9",
         ),
         (
             "version 3",
             v(&with_last_level(&file, |b| b[4] = 3)),
-            "LVLF version 3, expected version 7",
+            "LVLF version 3, expected version 9",
         ),
         (
             "version 4",
             v(&with_last_level(&file, |b| b[4] = 4)),
-            "LVLF version 4, expected version 7",
+            "LVLF version 4, expected version 9",
         ),
         (
             "version 0x83",
@@ -1330,7 +1331,7 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "the outer version 4",
             published(&with_bytes(&|b| b[8] = 4), None),
-            "block proof version 0x4, expected 0x7",
+            "block proof version 0x4, expected 0x9",
         ),
         (
             "the outer version 0x83",
@@ -1491,7 +1492,7 @@ struct Change {
     /// the rule), `b3l_tables::test_tail`.
     tail_log: Option<u32>,
     /// The last level's version byte written in place of the published
-    /// file's (`None`: version 7, which the child asserts).
+    /// file's (`None`: version 9, which the child asserts).
     file_version: Option<u8>,
     /// The BLAKE3 base's cap height and final polynomial moved in the prover
     /// alone (`block_whir::test_base`; `None`: the format's constants).
@@ -2372,7 +2373,7 @@ const MUTANTS: &[Mutant] = &[
             c.tail_log = Some(0);
             c.file_version = Some(2);
         },
-        expect: Expect::Refused(&["LVLF version 2, expected version 7"]),
+        expect: Expect::Refused(&["LVLF version 2, expected version 9"]),
     },
     // One cell of the prover's own level-1 columns changed after level 1's
     // prove (its columns and its trace's prefix disagree, as under a fill

@@ -605,8 +605,8 @@ mod tests {
             assert!(whir_grind_bits(g) <= g);
         }
     }
-    /// Generates (`prove`) or checks (`verify`) the shipped version-7 fixture
-    /// (`lfm/testdata/basic-program-levels-v7.wproof`) at test security, from
+    /// Generates (`prove`) or checks (`verify`) the shipped version-9 fixture
+    /// (`lfm/testdata/basic-program-levels-v9.wproof`) at test security, from
     /// the ELF kept beside it, which the proof binds. Run with
     /// `LAMBDA_VM_TEST_WRAP_FIXTURE=<path> LAMBDA_VM_TEST_WRAP_FIXTURE_ACTION=prove`,
     /// `DEFAULT_BLOCK_CHILD=1` (block proving runs in a test subprocess
@@ -658,10 +658,10 @@ mod tests {
         use sha2::{Digest, Sha256};
 
         let elf = include_bytes!("lfm/testdata/basic-program.elf");
-        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v7.wproof");
+        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v9.wproof");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "67e81aa0850af68699447e91b399664bdf3307bb068dc16dd5df9f1f59f48978"
+            "375a6144145edfb3dd27afb3e24d21d0f1374908a028f9c8fc5b52c5025d0839"
         );
         let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::DEFAULT))
             .expect("read the default test-security fixture");
@@ -709,7 +709,7 @@ mod tests {
     fn published_fixture() -> (&'static [u8], crate::lfm::levels_file::BlockLevelsFile) {
         use crate::lfm::{last_level::ProofCompression, levels_file::BlockLevelsFile};
         let elf = include_bytes!("lfm/testdata/basic-program.elf");
-        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v7.wproof");
+        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v9.wproof");
         let (_, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::One))
             .expect("the shipped profile-1 file");
         (elf, file)

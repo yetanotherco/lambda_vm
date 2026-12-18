@@ -1678,7 +1678,7 @@ mod tests {
     /// the ELF frame, the stack digests, the prepared and carried roots, every level's id and
     /// roots, level 1's identity, the last identity) must be byte-identical, compared as the
     /// entry's bytes with those fields blanked. `CENSUS_ELF`; `KEY_FILES` colon list of files
-    /// (version 6 or today's version 7: only the statement is read); groups of two or more
+    /// (version 6 or today's version 9: only the statement is read); groups of two or more
     /// statements per tuple are built, at most `KEY_MAX_PER_TUPLE` (default 3) each, the largest
     /// `KEY_MAX_TUPLES` (default 4) groups.
     #[test]
