@@ -82,6 +82,8 @@ struct Cand {
     /// holds); 0: the least that fits.
     instr_floor: f64,
     tail_floor: f64,
+    /// Each instruction chip on its own tier of the instruction ladder.
+    chipwise: bool,
 }
 
 impl Spec {
@@ -94,6 +96,7 @@ impl Spec {
             rounds: Some(None),
             instr_floor: 0.0,
             tail_floor: 0.0,
+            chipwise: false,
         }
     }
 
@@ -108,6 +111,7 @@ impl Spec {
             rounds: Some(Some(q)),
             instr_floor: 0.0,
             tail_floor: 0.0,
+            chipwise: false,
         };
         let fine_r = |tag, rounds| Cand {
             tag,
@@ -116,12 +120,22 @@ impl Spec {
             rounds,
             instr_floor: 0.0,
             tail_floor: 0.0,
+            chipwise: false,
+        };
+        let chip = |tag, q| Cand {
+            chipwise: true,
+            ..up(tag, q)
         };
         vec![
             self.primary(),
             up("up-r16", 16),
             up("up-r15", 15),
             up("up-r14", 14),
+            up("up-r12", 12),
+            up("up-r10", 10),
+            chip("chip", 17),
+            chip("chip-r15", 15),
+            chip("chip-r12", 12),
             fine_r("fine", Some(None)),
             fine_r("fine-r14", Some(Some(14))),
             fine_r("fine-rnat", None),
@@ -132,6 +146,7 @@ impl Spec {
                 rounds: None,
                 instr_floor: 0.0,
                 tail_floor: 0.0,
+                chipwise: false,
             },
             Cand {
                 tag: "instrnat",
@@ -140,6 +155,7 @@ impl Spec {
                 rounds: None,
                 instr_floor: 0.0,
                 tail_floor: 0.0,
+                chipwise: false,
             },
             Cand {
                 tag: "natural",
@@ -148,6 +164,7 @@ impl Spec {
                 rounds: None,
                 instr_floor: 0.0,
                 tail_floor: 0.0,
+                chipwise: false,
             },
         ]
     }
@@ -389,13 +406,29 @@ fn canon_plan(
                 let top = *ladder.last().expect("a scale");
                 ladder.push(top * 2.0);
             }
-            let (scale, lists) = ladder
-                .iter()
-                .map(|&s| (s, lists_at(s)))
-                .find(|(s, l)| *s >= cand.instr_floor && fits(l))
-                .expect("a tier");
-            plan.lfm = lists;
-            (scale, !scales.contains(&scale))
+            if cand.chipwise {
+                // Each chip on its own tier of the ladder (no joint scale).
+                plan.lfm = (0..LFM.len())
+                    .map(|k| {
+                        let c = LFM[k].1?;
+                        ladder
+                            .iter()
+                            .filter(|&&s| s >= cand.instr_floor)
+                            .map(|&s| lists_at(s)[k].clone())
+                            .find(|l| l.as_ref().is_some_and(|l| rows.real[c] <= l.iter().sum()))
+                            .flatten()
+                    })
+                    .collect();
+                (0.0, false)
+            } else {
+                let (scale, lists) = ladder
+                    .iter()
+                    .map(|&s| (s, lists_at(s)))
+                    .find(|(s, l)| *s >= cand.instr_floor && fits(l))
+                    .expect("a tier");
+                plan.lfm = lists;
+                (scale, !scales.contains(&scale))
+            }
         }
         None => {
             plan.lfm = vec![None; LFM.len()];
@@ -620,6 +653,11 @@ fn fill_tag(tag: &'static str) -> &'static str {
         "fine" => "fill-fine",
         "fine-r14" => "fill-fine-r14",
         "fine-rnat" => "fill-fine-rnat",
+        "up-r12" => "fill-up-r12",
+        "up-r10" => "fill-up-r10",
+        "chip" => "fill-chip",
+        "chip-r15" => "fill-chip-r15",
+        "chip-r12" => "fill-chip-r12",
         "tailnat" => "fill-tailnat",
         "instrnat" => "fill-instrnat",
         _ => "fill-other",
@@ -1015,6 +1053,16 @@ fn designb_canon_census() {
                 .all(|&t| primary(t) || t.trim_start_matches("fill-").starts_with("up-"))
         })
         .count();
+    // ... or with chips on their own f8 tiers.
+    let chipwise = held
+        .iter()
+        .filter(|(_, _, c)| {
+            c.cands.values().all(|&t| {
+                let t = t.trim_start_matches("fill-");
+                t == "primary" || t.starts_with("up-") || t.starts_with("chip")
+            })
+        })
+        .count();
     let mut by_cand: BTreeMap<(usize, &'static str), usize> = BTreeMap::new();
     for (_, _, c) in &held {
         for (&l, &t) in &c.cands {
@@ -1022,7 +1070,7 @@ fn designb_canon_census() {
         }
     }
     println!(
-        "CANON3 coverage: held-out blocks {}, all levels primary {covered}, all levels on the f8 ladders x round forms {upfront}; candidates per level {by_cand:?}",
+        "CANON3 coverage: held-out blocks {}, all levels primary {covered}, all levels on the f8 ladders x round forms {upfront}, with chipwise f8 tiers too {chipwise}; candidates per level {by_cand:?}",
         held.len()
     );
     // Group bodies: per level, per arm, each block's group-glue bodies against the first block's.
