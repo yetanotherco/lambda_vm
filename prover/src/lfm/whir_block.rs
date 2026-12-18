@@ -3991,6 +3991,8 @@ impl<'a> Shapes<'a> {
         shapes: &[(usize, usize)],
         tables: &[usize],
     ) -> Result<Self, String> {
+        #[cfg(test)]
+        let _walk_timer = super::builder::census_hook::ShapesTimer::new();
         let mut layouts = Vec::with_capacity(tables.len());
         let mut buses = Vec::with_capacity(tables.len());
         for &t in tables {
