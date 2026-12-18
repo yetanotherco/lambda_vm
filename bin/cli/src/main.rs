@@ -1800,7 +1800,10 @@ fn cmd_verify_block_levels(
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let key = read_verifier_key(verifier_key)?;
     let mut read = Some(read);
-    for (i, proof) in std::iter::once(proof).chain(more.iter().map(PathBuf::as_path)).enumerate() {
+    for (i, proof) in std::iter::once(proof)
+        .chain(more.iter().map(PathBuf::as_path))
+        .enumerate()
+    {
         let t_read = read.take().unwrap_or_else(Instant::now);
         let bytes = read_block_proof(proof)?;
         let read = t_read.elapsed().as_secs_f64();

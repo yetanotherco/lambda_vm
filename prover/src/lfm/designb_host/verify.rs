@@ -394,7 +394,8 @@ fn walk_schedule(
     let pp = st.post_parts;
     // Per group (wall ms on its thread): the largest three and the sum (the critical path is at
     // least the largest; the sum over the threads the ideal).
-    let mut gm: Vec<(f64, usize, char)> = st.group_ms.iter().map(|&(g, c, ms)| (ms, g, c)).collect();
+    let mut gm: Vec<(f64, usize, char)> =
+        st.group_ms.iter().map(|&(g, c, ms)| (ms, g, c)).collect();
     gm.sort_by(|a, b| b.0.total_cmp(&a.0));
     eprintln!(
         "DBV WALK GROUPS: {} groups, sum {:.0} ms on {workers} threads (ideal {:.0} ms), largest {}",
@@ -550,6 +551,49 @@ pub(crate) struct Stamps {
     pub(crate) fixed: f64,
 }
 
+/// [`level1_values`]'s per-leaf checks on the leaves `first..first + ids.len()`: each leaf's body
+/// (a run of one template repeats its id, so the previous leaf's body is reused then: one map
+/// lookup a change of template), its words against its template, and the chips' row totals.
+fn check_leaves<'k>(
+    key: &'k ReleaseKey,
+    sched: &LeafSchedule,
+    first: usize,
+    ids: &[u128],
+) -> Result<(Vec<&'k Body>, [usize; NUM_CHIPS]), String> {
+    let mut out: Vec<&Body> = Vec::with_capacity(ids.len());
+    let mut totals = [0usize; NUM_CHIPS];
+    let mut last: Option<(u128, &Body)> = None;
+    for (j, h) in ids.iter().enumerate() {
+        let i = first + j;
+        let body = match last {
+            Some((lh, b)) if lh == *h => b,
+            _ => {
+                let b: &Body = key.rom.get(h).ok_or_else(|| {
+                    format!(
+                        "design B verify: level 1 leaf {i} has template {h:032x}, which the \
+                         release key {} does not hold: refused",
+                        key.path
+                    )
+                })?;
+                last = Some((*h, b));
+                b
+            }
+        };
+        if sched.words(i).len() != body.n_words as usize {
+            return Err(format!(
+                "design B verify: level 1 leaf {i} has {} words; its template {h:032x} has {}",
+                sched.words(i).len(),
+                body.n_words
+            ));
+        }
+        for c in 0..NUM_CHIPS {
+            totals[c] += body.rows[c] as usize;
+        }
+        out.push(body);
+    }
+    Ok((out, totals))
+}
+
 /// ★ Level 1's digested values from the key and `sched`: for each table of `tables` (the
 /// level's tables with instruction columns, `(table, height, count)` in table order), its
 /// columns at its point (`points`, in the same order). `a` and `rows` are the level's shape
@@ -581,41 +625,7 @@ pub(crate) fn level1_values(
         .ids
         .par_chunks(CHUNK)
         .enumerate()
-        .map(|(ci, ids)| -> Result<(Vec<&Body>, [usize; NUM_CHIPS]), String> {
-            let mut out: Vec<&Body> = Vec::with_capacity(ids.len());
-            let mut totals = [0usize; NUM_CHIPS];
-            let mut last: Option<(u128, &Body)> = None;
-            for (j, h) in ids.iter().enumerate() {
-                let i = ci * CHUNK + j;
-                let body = match last {
-                    Some((lh, b)) if lh == *h => b,
-                    _ => {
-                        let b: &Body = key.rom.get(h).ok_or_else(|| {
-                            format!(
-                                "design B verify: level 1 leaf {i} has template {h:032x}, which \
-                                 the release key {} does not hold: refused",
-                                key.path
-                            )
-                        })?;
-                        last = Some((*h, b));
-                        b
-                    }
-                };
-                if sched.words(i).len() != body.n_words as usize {
-                    return Err(format!(
-                        "design B verify: level 1 leaf {i} has {} words; its template {h:032x} \
-                         has {}",
-                        sched.words(i).len(),
-                        body.n_words
-                    ));
-                }
-                for c in 0..NUM_CHIPS {
-                    totals[c] += body.rows[c] as usize;
-                }
-                out.push(body);
-            }
-            Ok((out, totals))
-        })
+        .map(|(ci, ids)| check_leaves(key, sched, ci * CHUNK, ids))
         .collect::<Result<_, String>>()?;
     let mut bodies: Vec<&Body> = Vec::with_capacity(n);
     let mut totals = [0usize; NUM_CHIPS];
