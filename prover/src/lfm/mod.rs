@@ -40,6 +40,9 @@ pub mod executor;
 pub mod hash;
 pub mod instr;
 pub mod keccak_host;
+/// Design A (PoC): level 1 stamped from bodies.
+#[cfg(feature = "parallel")]
+pub mod l1_stamp;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
 pub mod last_level;
@@ -72,9 +75,6 @@ pub mod placement;
 pub mod preprocessed;
 pub mod program_budget;
 pub(crate) mod program_cache;
-/// Design A (PoC): level 1 stamped from bodies.
-#[cfg(feature = "parallel")]
-pub mod l1_stamp;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;

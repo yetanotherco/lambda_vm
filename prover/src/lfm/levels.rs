@@ -5650,7 +5650,11 @@ fn level1_designa(
         String::from_utf8_lossy(
             &keys
                 .iter()
-                .map(|k| if k & 0x80 != 0 { (k & 0x7f).to_ascii_lowercase() } else { *k })
+                .map(|k| if k & 0x80 != 0 {
+                    (k & 0x7f).to_ascii_lowercase()
+                } else {
+                    *k
+                })
                 .collect::<Vec<u8>>()
         )
     );

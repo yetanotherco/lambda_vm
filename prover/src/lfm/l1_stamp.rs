@@ -242,10 +242,12 @@ fn learn(reps: &[&[Instr]]) -> Option<Body> {
             if xa != xb || va.len() != vb.len() {
                 return None;
             }
-            Some(
-                (va != vb)
-                    .then(|| va.iter().zip(&vb).map(|(x, y)| (*x, y.wrapping_sub(*x))).collect()),
-            )
+            Some((va != vb).then(|| {
+                va.iter()
+                    .zip(&vb)
+                    .map(|(x, y)| (*x, y.wrapping_sub(*x)))
+                    .collect()
+            }))
         })
         .collect();
     let pairs = pairs?;
@@ -389,11 +391,9 @@ pub(crate) fn stamp(bodies: &L1Bodies) -> LfmProgramSource {
             .zip(bodies.parts.par_iter())
             .for_each(|(slot, &(b, j, _))| {
                 let body = &bodies.bodies[b];
-                slot.par_iter_mut()
-                    .enumerate()
-                    .for_each(|(i, s)| {
-                        s.write(stamp_one(body, i, j));
-                    });
+                slot.par_iter_mut().enumerate().for_each(|(i, s)| {
+                    s.write(stamp_one(body, i, j));
+                });
             });
     }
     // SAFETY: every one of the first `total` slots was written above (the parts tile them).
