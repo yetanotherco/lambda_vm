@@ -406,3 +406,53 @@ fn retention_keeps_pages_under_half_the_target_only() {
     assert!(!retain_under(Some(G), None, target));
     assert!(!retain_under(Some(G), Some(GIB), u64::MAX));
 }
+
+/// A memory decision taken on pages a boundary kept is taken again after the
+/// release: a reading past both the pressure line and the drop line, then one
+/// under both once the kept pages are gone, decides on the second. Without a
+/// release, or with an unconstrained first verdict, the first reading stands
+/// and nothing is released.
+#[test]
+fn a_decision_on_kept_pages_is_taken_again_after_the_release() {
+    use super::decide_without_kept;
+    use std::cell::Cell;
+    let target = 106 * GIB;
+    let drop_line = 100 * GIB;
+    let reading = |bytes: u64| HostReading {
+        hwm: bytes,
+        raw_hwm: bytes,
+        ..HostReading::default()
+    };
+    let wants = |r: &HostReading| (memory_short(r.bytes(), target), r.bytes() > drop_line);
+    let constrained = |&(short, drop): &(bool, bool)| short || drop;
+    // First reading with 20 GiB kept: past both lines (pressure 90.1 GiB, drop 100).
+    let reads = [reading(102 * GIB), reading(82 * GIB)];
+    let at = Cell::new(0);
+    let read = || {
+        let r = reads[at.get()];
+        at.set(at.get() + 1);
+        r
+    };
+    let (r, verdict) = decide_without_kept(read, wants, constrained, || true);
+    assert_eq!(
+        verdict,
+        (false, false),
+        "decided again without the kept pages"
+    );
+    assert_eq!(r.bytes(), 82 * GIB);
+    assert_eq!(at.get(), 2);
+    // Nothing kept: the first verdict stands.
+    at.set(0);
+    let (_, verdict) = decide_without_kept(read, wants, constrained, || false);
+    assert_eq!(verdict, (true, true));
+    assert_eq!(at.get(), 1);
+    // An unconstrained verdict never releases.
+    at.set(1);
+    let released = Cell::new(false);
+    let (_, verdict) = decide_without_kept(read, wants, constrained, || {
+        released.set(true);
+        true
+    });
+    assert_eq!(verdict, (false, false));
+    assert!(!released.get());
+}

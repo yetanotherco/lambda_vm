@@ -233,7 +233,7 @@ impl ResidentCoordinator {
         if result.is_err() {
             self.session.close_peers();
         }
-        crate::alloc_purge::purge_resident_job();
+        crate::alloc_purge::purge_resident_job(true);
         result
     }
 
@@ -274,7 +274,7 @@ impl ResidentCoordinator {
 
     /// Return the freed host pages of the last job.
     pub fn purge(&self) {
-        crate::alloc_purge::purge_resident_job();
+        crate::alloc_purge::purge_resident_job(true);
     }
 
     /// Read a private input within the wire limit, then prove and publish it.

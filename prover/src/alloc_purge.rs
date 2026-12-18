@@ -580,10 +580,9 @@ pub(crate) const KEPT_CYCLES_MAX: u64 = 1 << 28;
 /// again on what the block itself holds. Returns whether it purged: the
 /// caller then reads the host again.
 pub(crate) fn release_kept() -> bool {
-    if !KEPT.swap(false, std::sync::atomic::Ordering::AcqRel) {
+    let Some(purge) = release_marked(&KEPT, purge_now) else {
         return false;
-    }
-    let purge = purge_now();
+    };
     let reset = crate::lfm::levels::reset_peak_rss();
     if let Some(p) = &purge {
         eprintln!(
@@ -597,11 +596,30 @@ pub(crate) fn release_kept() -> bool {
     purge.is_some()
 }
 
-/// Reclaim the host allocations of a finished resident job, unless they are
-/// kept for the next one ([`purge_unless_retained`]). The pinned pool's arenas
-/// keep their pages, and purging leaves the CUDA context untouched.
-pub(crate) fn purge_resident_job() {
-    if let Some(purge) = purge_unless_retained() {
+/// Clears `mark` and, when it was set, purges (`purge`): `None` when nothing
+/// was marked, else what the purge returned.
+fn release_marked(
+    mark: &std::sync::atomic::AtomicBool,
+    purge: impl FnOnce() -> Option<Purge>,
+) -> Option<Option<Purge>> {
+    mark.swap(false, std::sync::atomic::Ordering::AcqRel)
+        .then(purge)
+}
+
+/// Reclaim the host allocations of a finished resident job, unless the
+/// coordinator (`retain`) keeps them for the next one
+/// ([`purge_unless_retained`]). A pair's worker always purges: it idles
+/// between its jobs and would hold its pages through a large block of the
+/// coordinator's, which only the coordinator's own decisions see. The pinned
+/// pool's arenas keep their pages, and purging leaves the CUDA context
+/// untouched.
+pub(crate) fn purge_resident_job(retain: bool) {
+    let purge = if retain {
+        purge_unless_retained()
+    } else {
+        purge_now()
+    };
+    if let Some(purge) = purge {
         eprintln!(
             "CLUSTER TCP: idle allocator purge {:.3}s · jemalloc resident {} to {} bytes",
             purge.secs, purge.resident_before, purge.resident_after,
@@ -673,22 +691,29 @@ fn jemalloc_purge_all() -> bool {
 mod tests {
     use super::*;
 
-    /// Kept pages go back once: after a release nothing is kept, and any purge
-    /// (the test build's jemalloc) clears the mark.
+    /// A marked release purges once; an unmarked one does not purge. On a
+    /// local mark: the process-wide one is shared with the levels' tests.
     #[test]
-    fn kept_pages_are_released_once_and_any_purge_returns_them() {
-        use std::sync::atomic::Ordering;
-        KEPT.store(true, Ordering::Release);
-        // Another test's purge may return them first: either way, once.
-        let _ = release_kept();
-        assert!(!release_kept(), "nothing kept after a release");
-        KEPT.store(true, Ordering::Release);
-        purge_now().expect("the test build purges");
-        assert!(
-            !KEPT.load(Ordering::Acquire),
-            "a purge returns the kept pages"
-        );
-        assert!(!release_kept());
+    fn a_marked_release_purges_once() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let mark = AtomicBool::new(true);
+        let calls = AtomicUsize::new(0);
+        let purge = || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some(Purge {
+                secs: 0.0,
+                resident_before: 2,
+                resident_after: 1,
+            })
+        };
+        assert!(matches!(release_marked(&mark, purge), Some(Some(_))));
+        assert!(!mark.load(Ordering::Acquire), "the release clears the mark");
+        assert!(release_marked(&mark, purge).is_none(), "nothing marked");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "one purge");
+        // A build that cannot purge still clears the mark.
+        mark.store(true, Ordering::Release);
+        assert!(matches!(release_marked(&mark, || None), Some(None)));
+        assert!(!mark.load(Ordering::Acquire));
     }
 
     /// ★ The lib's test harness runs the CLI's compiled allocator options

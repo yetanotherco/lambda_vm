@@ -3420,7 +3420,7 @@ pub(crate) fn serve_resident(
             if result.is_err() {
                 socket.close();
             }
-            crate::alloc_purge::purge_resident_job();
+            crate::alloc_purge::purge_resident_job(false);
             match result {
                 Ok(()) => current = Some(socket),
                 Err(error) => eprintln!("CLUSTER TCP: worker {id} closed session: {error}"),

@@ -730,6 +730,27 @@ fn note_pressure_past(host: u64, target: u64) -> bool {
     short
 }
 
+/// Reads (`read`) and decides (`decide`); when the verdict is constrained and
+/// `release` hands back pages a boundary kept
+/// ([`crate::alloc_purge::release_kept`]), reads and decides again, so no
+/// memory decision is taken on kept pages. Returns the final reading and
+/// verdict.
+fn decide_without_kept<R, V>(
+    read: impl Fn() -> R,
+    decide: impl Fn(&R) -> V,
+    constrained: impl Fn(&V) -> bool,
+    release: impl FnOnce() -> bool,
+) -> (R, V) {
+    let reading = read();
+    let verdict = decide(&reading);
+    if constrained(&verdict) && release() {
+        let reading = read();
+        let verdict = decide(&reading);
+        return (reading, verdict);
+    }
+    (reading, verdict)
+}
+
 /// The line past which the block's memory is short: [`PRESSURE_SHARE`] of
 /// `target`.
 fn pressure_line(target: u64) -> u64 {
@@ -8979,27 +9000,25 @@ fn prove_streamed_on_host<'a>(
             if planned_auto {
                 return false;
             }
-            let decide = || {
-                let reading = HostReading::now();
-                note_pressure_past(reading.real_bytes(), target);
-                let is_armed = armed.as_ref().is_some_and(|r| r.is_armed());
-                let extra = if is_armed { reserve } else { 0 };
-                let now = purges.is_some() && is_armed;
-                let allocator = now
-                    .then(crate::alloc_purge::stats)
-                    .flatten()
-                    .map(|s| s.resident as u64);
-                let host = decision_bytes(&reading, allocator, now);
-                let (rule, guard) =
-                    auto_wants(&reading, host, now, extra, target, per_g, cells, bytes);
-                (reading, rule, guard)
-            };
             // A drop decided on pages a boundary kept is decided again
-            // without them.
-            let (mut reading, mut rule, mut guard) = decide();
-            if (rule || guard) && crate::alloc_purge::release_kept() {
-                (reading, rule, guard) = decide();
-            }
+            // without them; the pressure is noted on the final reading.
+            let (reading, (rule, guard)) = decide_without_kept(
+                HostReading::now,
+                |reading| {
+                    let is_armed = armed.as_ref().is_some_and(|r| r.is_armed());
+                    let extra = if is_armed { reserve } else { 0 };
+                    let now = purges.is_some() && is_armed;
+                    let allocator = now
+                        .then(crate::alloc_purge::stats)
+                        .flatten()
+                        .map(|s| s.resident as u64);
+                    let host = decision_bytes(reading, allocator, now);
+                    auto_wants(reading, host, now, extra, target, per_g, cells, bytes)
+                },
+                |(rule, guard)| *rule || *guard,
+                crate::alloc_purge::release_kept,
+            );
+            note_pressure_past(reading.real_bytes(), target);
             {
                 let mut most = host_most.lock().unwrap_or_else(|e| e.into_inner());
                 if most.is_none_or(|m| reading.bytes() > m.bytes()) {
@@ -9937,16 +9956,40 @@ fn prove_streamed_on_host<'a>(
                 let cycles = (window_stamps.windows as u64).saturating_mul(window as u64);
                 // A large block plans without the pages a boundary kept.
                 if cycles >= crate::alloc_purge::KEPT_CYCLES_MAX {
-                    crate::alloc_purge::release_kept();
+                    let walked = HostReading::now().raw_hwm;
+                    if crate::alloc_purge::release_kept() {
+                        eprintln!(
+                            "BLOCK MEMORY PLAN: {cycles} cycles, kept pages released · walked peak \
+                             {:.2} GiB with them, {:.2} GiB after",
+                            walked as f64 / (1u64 << 30) as f64,
+                            HostReading::now().raw_hwm as f64 / (1u64 << 30) as f64,
+                        );
+                    }
                 }
                 if calibrated {
                     // The finish still owns the last window, whose allocation
                     // needs room even when its trace is shorter than a window.
                     let cycles = cycles.saturating_add(window as u64);
-                    let reading = HostReading::now();
                     let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
-                    let memory = regen::MemoryPlan::new(
-                        cycles, mapped_pool, locked_pool, reading.raw_hwm, workspace, target,
+                    // A plan that drops or refuses on pages a boundary kept
+                    // is made again without them.
+                    let (reading, memory) = decide_without_kept(
+                        HostReading::now,
+                        |reading| {
+                            regen::MemoryPlan::new(
+                                cycles,
+                                mapped_pool,
+                                locked_pool,
+                                reading.raw_hwm,
+                                workspace,
+                                target,
+                            )
+                        },
+                        |memory| {
+                            memory.check_target(target).is_err()
+                                || (planned_auto && memory.drop_bytes > 0)
+                        },
+                        crate::alloc_purge::release_kept,
                     );
                     let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                     let floor = memory.floor();
@@ -9972,10 +10015,20 @@ fn prove_streamed_on_host<'a>(
                     }
                 }
                 if let Some(spill) = walk_spill.as_ref().filter(|_| !planned_auto) {
-                    let reading = HostReading::now();
+                    // A hand-off wanted on pages a boundary kept is weighed
+                    // again without them.
+                    let (reading, (forecast, real)) = decide_without_kept(
+                        HostReading::now,
+                        |reading| {
+                            (
+                                hand_off_need(reading.hwm, cycles, target),
+                                real_hand_off_need(reading.raw_hwm, target),
+                            )
+                        },
+                        |(forecast, real)| *forecast > 0 || *real > 0,
+                        crate::alloc_purge::release_kept,
+                    );
                     let hwm = reading.hwm;
-                    let forecast = hand_off_need(hwm, cycles, target);
-                    let real = real_hand_off_need(reading.raw_hwm, target);
                     hand_off_guard.note(reading.real_bytes(), real > 0 && forecast == 0);
                     let need = if deviations.hand_off_all {
                         u64::MAX
