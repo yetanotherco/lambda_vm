@@ -48,6 +48,12 @@ pub mod env_words;
 mod genesis;
 pub mod hash_pin;
 pub mod lfm;
+
+/// The WHIR opening chains this process has verified so far (an accounting count: a file's
+/// chain inventory is the difference across its verification).
+pub fn chains_verified() -> usize {
+    multilinear::whir_chain::CHAINS_VERIFIED.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub mod multilinear_prove;
 mod paged_mem;
 pub use stark::profile_markers;
