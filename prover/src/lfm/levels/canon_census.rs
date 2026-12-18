@@ -223,10 +223,22 @@ fn canon_plan(
         ..Default::default()
     };
     // Instruction chips: the least scale of the ladder at which every chip fits.
+    // The constant-sized chips (CONST, PUBLIC) keep the format's own list: their rows do not
+    // track the block, and a scaled tier would force the joint scale up (`CANON_FIXED_SMALL=0`:
+    // scaled like the rest).
+    let fixed_small = std::env::var("CANON_FIXED_SMALL").map_or(true, |v| v != "0");
+    let small = |c: usize| fixed_small && (c == chip::CONST || c == chip::PUBLIC);
     let lists_at = |s: f64| -> Vec<Option<Vec<usize>>> {
         LFM.iter()
             .map(|&(_, c)| {
                 c.map(|c| {
+                    if small(c) {
+                        return natural.artifacts.lfm_chunks[LFM
+                            .iter()
+                            .position(|&(_, d)| d == Some(c))
+                            .expect("a chip")]
+                        .clone();
+                    }
                     let target = (reference.real[c] as f64 * s).ceil() as usize;
                     chip_chunk_rows_split(
                         target,
