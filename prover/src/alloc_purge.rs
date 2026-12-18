@@ -557,15 +557,28 @@ pub(crate) const KEEP_CYCLES_MAX: u64 = 1 << 27;
 /// instead of purging them: the job is under [`KEEP_CYCLES_MAX`] cycles
 /// (`cycles`, the most it has seen so far; 0 before a job's first reading), the
 /// host's headroom is at least a quarter of the memory target, and the pages
-/// it keeps (`kept`: freed but resident) are at most a third of it. Kept pages
+/// it keeps (`kept`: freed but resident) are at most [`kept_cap`]. Kept pages
 /// spare the next job its page faults (0.17 s a block on one card, 0.36 s on a
-/// one-host pair). No target, or no headroom reading: purge.
+/// one-host pair; a boundary keeps about 3-6 GiB on today's blocks). No
+/// target, or no headroom reading: purge.
 pub(crate) fn keep_pages(cycles: u64, headroom: Option<u64>, kept: u64, target: u64) -> bool {
     target != u64::MAX
         && cycles < KEEP_CYCLES_MAX
         && headroom.is_some_and(|headroom| headroom >= target / 4)
-        && kept <= target / 3
+        && kept <= kept_cap(target)
 }
+
+/// The most freed pages a boundary keeps: 8 GiB, or a twelfth of the memory
+/// target on a smaller host. Pages one process keeps are invisible to another
+/// process's admission (a one-host pair's worker weighs only what it holds);
+/// the memory target already leaves 10 GiB of the host out, which covers this
+/// cap.
+pub(crate) fn kept_cap(target: u64) -> u64 {
+    KEPT_CAP_MAX.min(target / 12)
+}
+
+/// [`kept_cap`] on a large host: 8 GiB.
+const KEPT_CAP_MAX: u64 = 8 << 30;
 
 /// The most guest cycles the job in progress has seen (its count pass, its
 /// walk); 0 once a job is done ([`job_done`]).
@@ -604,17 +617,68 @@ fn first_crossing(seen: &std::sync::atomic::AtomicU64, cycles: u64) -> bool {
 pub(crate) fn note_job_cycles(cycles: u64) {
     if first_crossing(&JOB_CYCLES, cycles) {
         CROSSING_PURGE.store(true, std::sync::atomic::Ordering::Release);
-        std::thread::spawn(move || {
-            let purge = gated_purge();
-            CROSSING_PURGE.store(false, std::sync::atomic::Ordering::Release);
-            if let Some(purge) = purge {
+        let crossing = move || {
+            if let Some(purge) = crossing_purge(&CROSSING_PURGE, gated_purge) {
                 eprintln!(
                     "ALLOC PURGE: job past {cycles} cycles, kept pages returned in {:.3}s · \
                      jemalloc resident {} to {} bytes",
                     purge.secs, purge.resident_before, purge.resident_after,
                 );
             }
-        });
+        };
+        // No thread to be had: purge here, on the job's thread.
+        if std::thread::Builder::new()
+            .name("alloc-crossing-purge".into())
+            .spawn(crossing)
+            .is_err()
+        {
+            crossing();
+        }
+    }
+}
+
+/// Clears a crossing's in-flight flag however its purge ends (a return or an
+/// unwind), so no admission waits on a purge that will never finish.
+struct CrossingDone<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for CrossingDone<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Runs a crossing's purge with its in-flight flag cleared at every exit.
+fn crossing_purge(
+    in_flight: &std::sync::atomic::AtomicBool,
+    purge: impl FnOnce() -> Option<Purge>,
+) -> Option<Purge> {
+    let _done = CrossingDone(in_flight);
+    purge()
+}
+
+/// How long an admission waits for a crossing's purge in flight: 2 s. Past
+/// it the admission goes ahead (it may then read kept pages as room, within
+/// the [`kept_cap`] the memory target's reserve covers) and says so.
+const CROSSING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Waits, through the gate, until `in_flight` clears or `limit` passes;
+/// whether it cleared.
+fn wait_for_crossing(
+    in_flight: &std::sync::atomic::AtomicBool,
+    gate: &std::sync::Mutex<()>,
+    limit: std::time::Duration,
+) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        let held = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if !in_flight.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        drop(held);
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -662,7 +726,12 @@ impl Drop for JobEnd<'_> {
 /// purge): if no cycle reading crossed yet, this call purges, through the same
 /// gate and on this thread; else it waits until the crossing's purge is done.
 pub(crate) fn purge_kept_before_admission() {
-    if first_crossing(&JOB_CYCLES, KEEP_CYCLES_MAX) {
+    let crossed = first_crossing(&JOB_CYCLES, KEEP_CYCLES_MAX);
+    // Nothing kept to speak of: no purge, no wait.
+    if stats().is_none_or(|s| purgeable(&s) < KEPT_NOTHING) {
+        return;
+    }
+    if crossed {
         if let Some(purge) = gated_purge() {
             eprintln!(
                 "ALLOC PURGE: kept pages returned before an admission in {:.3}s · jemalloc \
@@ -670,18 +739,18 @@ pub(crate) fn purge_kept_before_admission() {
                 purge.secs, purge.resident_before, purge.resident_after,
             );
         }
-    } else {
-        // The crossing's thread may not hold the gate yet: wait for its flag.
-        loop {
-            let gate = KEPT_GATE.lock().unwrap_or_else(|e| e.into_inner());
-            if !CROSSING_PURGE.load(std::sync::atomic::Ordering::Acquire) {
-                break;
-            }
-            drop(gate);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+    } else if !wait_for_crossing(&CROSSING_PURGE, &KEPT_GATE, CROSSING_WAIT) {
+        // The crossing's thread may not hold the gate yet: it had its time.
+        eprintln!(
+            "ALLOC PURGE: an admission went ahead after {}s without the crossing's purge",
+            CROSSING_WAIT.as_secs()
+        );
     }
 }
+
+/// Freed pages under this (1 GiB) count as nothing kept for an admission: its
+/// reading errs by less, inside the memory target's reserve.
+const KEPT_NOTHING: u64 = 1 << 30;
 
 /// Purge at a boundary of a resident prover's jobs unless the block noted
 /// memory pressure or [`keep_pages`] keeps them
@@ -797,8 +866,8 @@ mod tests {
             (m(80), Some(target / 4), 6 * G, true),
             (m(80), Some(target / 4 - 1), 6 * G, false),
             (m(80), None, 6 * G, false),
-            (m(80), Some(40 * G), target / 3, true),
-            (m(80), Some(40 * G), target / 3 + 1, false),
+            (m(80), Some(40 * G), 8 * G, true),
+            (m(80), Some(40 * G), 8 * G + 1, false),
             (m(80), Some(40 * G), 100 * G, false),
         ];
         for (cycles, headroom, kept, keeps) in cases {
@@ -809,6 +878,36 @@ mod tests {
             );
         }
         assert!(!keep_pages(0, Some(u64::MAX), 0, u64::MAX), "no target");
+        // A small host keeps a twelfth of its target.
+        assert_eq!(kept_cap(48 * G), 4 * G);
+        assert_eq!(kept_cap(110 * G), 8 * G);
+        assert!(keep_pages(0, Some(24 * G), 4 * G, 48 * G));
+        assert!(!keep_pages(0, Some(24 * G), 4 * G + 1, 48 * G));
+    }
+
+    /// A crossing's purge that panics still clears its flag, and an admission
+    /// waiting on a flag that never clears goes ahead at its limit.
+    #[test]
+    fn a_crossing_purge_that_dies_never_blocks_an_admission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let in_flight = AtomicBool::new(true);
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crossing_purge(&in_flight, || panic!("the purge died"))
+        }));
+        assert!(died.is_err());
+        assert!(!in_flight.load(Ordering::Acquire), "the flag cleared");
+        let gate = std::sync::Mutex::new(());
+        assert!(wait_for_crossing(
+            &in_flight,
+            &gate,
+            std::time::Duration::ZERO
+        ));
+        let stuck = AtomicBool::new(true);
+        let limit = std::time::Duration::from_millis(20);
+        let start = std::time::Instant::now();
+        assert!(!wait_for_crossing(&stuck, &gate, limit), "it went ahead");
+        assert!(start.elapsed() >= limit);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     /// A job that fails still ends: its guard resets what it saw, so the next
