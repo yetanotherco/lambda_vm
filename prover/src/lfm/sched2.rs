@@ -2830,7 +2830,8 @@ mod tests {
         let with_v1 = std::env::var("S2_V1").is_ok_and(|v| v == "1");
         let mask = mult_mask();
         let t = Instant::now();
-        let mut loaded = super::super::tests::load_rom(&std::env::var("S2_ROM").expect("S2_ROM"));
+        let mut loaded = super::super::tests::load_rom(&std::env::var("S2_ROM").expect("S2_ROM"))
+            .expect("a release ROM");
         let load_ms = t.elapsed().as_secs_f64() * 1e3;
         if let Ok(drop) = std::env::var("S2_DROP") {
             // A label, or one body's id in hex (32 digits).
@@ -3094,7 +3095,8 @@ mod tests {
             .map(|v| v.split(',').map(|x| x.trim().parse().unwrap()).collect())
             .unwrap_or_else(|| (0..=21).collect());
         let mask = mult_mask();
-        let loaded = super::super::tests::load_rom(&std::env::var("S2_ROM").expect("S2_ROM"));
+        let loaded = super::super::tests::load_rom(&std::env::var("S2_ROM").expect("S2_ROM"))
+            .expect("a release ROM");
         let release: std::collections::HashSet<u128> = loaded.keys().copied().collect();
         let rom: Rom = Mutex::new(loaded);
         let dmap: DMap = Mutex::new(IdMap::default());
@@ -3322,7 +3324,8 @@ mod tests {
         let (workers, reps) = (env_n("S2_WORKERS", 12), env_n("S2_REPS", 3));
         let mask = mult_mask();
         let r0 = rss_mb();
-        let loaded = super::super::tests::load_rom(&std::env::var("S2_ROM").expect("S2_ROM"));
+        let loaded = super::super::tests::load_rom(&std::env::var("S2_ROM").expect("S2_ROM"))
+            .expect("a release ROM");
         let release: std::collections::HashSet<u128> = loaded.keys().copied().collect();
         let rom: Rom = Mutex::new(loaded);
         println!("S2P RSS start {r0:.0} MB, after the ROM {:.0} MB", rss_mb());
