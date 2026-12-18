@@ -478,13 +478,18 @@ pub fn compare(
     let moved: Option<Vec<(usize, Vec<Commitment>)>> = match (roots, &lean) {
         (Some([(_, r)]), Ok(l)) => {
             let mut at = 0usize;
-            l.frame.stacks.sizes.iter().enumerate().find_map(|(g, &size)| {
-                let hit = l.frame.stacks.order[at..at + size]
-                    .iter()
-                    .any(|&t| l.frame.names[t].starts_with("DECODE"));
-                at += size;
-                hit.then(|| vec![(g, r.clone())])
-            })
+            l.frame
+                .stacks
+                .sizes
+                .iter()
+                .enumerate()
+                .find_map(|(g, &size)| {
+                    let hit = l.frame.stacks.order[at..at + size]
+                        .iter()
+                        .any(|&t| l.frame.names[t].starts_with("DECODE"));
+                    at += size;
+                    hit.then(|| vec![(g, r.clone())])
+                })
         }
         _ => None,
     };
