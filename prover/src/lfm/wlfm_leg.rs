@@ -1311,12 +1311,16 @@ pub(crate) fn arena_parts(child: &WlfmChild) -> usize {
 }
 
 fn leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), String> {
-    let mut b = child_leg_builder(child);
-    let arena = b.declare_arena(0);
     let mut marks = Vec::new();
-    let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks), None)?;
-    publish_leg(&mut b, &leg, digest);
-    let program = finish_program(b)?;
+    let (b, census) = leg_census(|| -> Result<LfmBuilder, String> {
+        let mut b = child_leg_builder(child);
+        let arena = b.declare_arena(0);
+        let (leg, digest) =
+            emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks), None)?;
+        publish_leg(&mut b, &leg, digest);
+        Ok(b)
+    });
+    let program = super::whir_block::finish_leg_program(b?, census, true)?;
     if marks.len() != arena_parts(child)
         || marks.last().copied() != program.arena_schema.lens.first().copied()
     {
@@ -1395,16 +1399,34 @@ pub(crate) fn levels_leg_program(child: &WlfmChild) -> Result<LfmProgram, String
 }
 
 fn leg_program(child: &WlfmChild) -> Result<LfmProgram, String> {
-    finish_program(leg_builder(child)?)
+    let (b, census) = leg_census(|| leg_builder(child));
+    super::whir_block::finish_leg_program(b?, census, true)
+}
+
+/// Design B: a leg's emission under the census (the leg is paged as level 1 is,
+/// [`super::whir_block::finish_leg_program`]): its scopes' marks at instruction positions from 0,
+/// behind an empty release scope at 0 (a leg has no release constants: no cell is absolute). The
+/// census is this emission's alone: an outer one (its switch, count and marks) is put back.
+fn leg_census<T>(emit: impl FnOnce() -> T) -> (T, super::compiler::CensusMarks) {
+    use super::builder::census_hook as hook;
+    let on = hook::ON.with(|o| o.replace(true));
+    let n = hook::N.with(|c| c.replace(0));
+    let outer = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    hook::mark("release_end", true);
+    hook::mark("release_end", false);
+    let made = emit();
+    let marks = hook::MARKS.with(|m| std::mem::replace(&mut *m.borrow_mut(), outer));
+    hook::N.with(|c| c.set(n));
+    hook::ON.with(|o| o.set(on));
+    (made, marks)
 }
 
 /// [`levels_leg_program`] compiled and not admitted: for the
 /// verifier, which admits it beside its columns
 /// ([`super::whir_block::finish_program_unadmitted`]).
 pub(crate) fn levels_leg_program_unadmitted(child: &WlfmChild) -> Result<LfmProgram, String> {
-    Ok(super::whir_block::finish_program_unadmitted(leg_builder(
-        child,
-    )?))
+    let (b, census) = leg_census(|| leg_builder(child));
+    super::whir_block::finish_leg_program(b?, census, false)
 }
 
 fn leg_builder(child: &WlfmChild) -> Result<LfmBuilder, String> {

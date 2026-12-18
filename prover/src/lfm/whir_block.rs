@@ -3742,6 +3742,41 @@ pub(crate) fn finish_program(b: LfmBuilder) -> Result<LfmProgram, String> {
     finish(b)
 }
 
+/// Design B: a leg's program compiled PAGED, as level 1's is: the census `marks` of its emission
+/// ([`super::wlfm_leg`]'s `leg_census`) give the page order ([`super::compiler::set_paged_marks`]),
+/// and the parallel compile joins the rows in it; admitted when `validate`. Where nothing pages
+/// (no `parallel`, or BLAKE2b-320, as for level 1) the rows stay in emission order. Prover and
+/// verifier both make every leg here: one rule, the level format's (file versions 14 / 15).
+pub(crate) fn finish_leg_program(
+    b: LfmBuilder,
+    marks: super::compiler::CensusMarks,
+    validate: bool,
+) -> Result<LfmProgram, String> {
+    let source = b.finish();
+    let t = std::time::Instant::now();
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    let program = {
+        super::compiler::set_paged_marks(marks);
+        super::compiler::compile_parallel(source)
+    };
+    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
+    let program = {
+        let _ = marks;
+        compile(source)
+    };
+    let compiled = t.elapsed().as_secs_f64();
+    if !validate {
+        super::verify_stamps::note_finish(compiled, 0.0);
+        return Ok(program);
+    }
+    let t = std::time::Instant::now();
+    let admitted =
+        super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"));
+    super::verify_stamps::note_finish(compiled, t.elapsed().as_secs_f64());
+    admitted?;
+    Ok(program)
+}
+
 /// [`finish_program`] compiled and NOT admitted: for a verifier that admits
 /// it itself, beside its columns ([`super::levels`]). Its compile seconds are
 /// noted for the stamps.
