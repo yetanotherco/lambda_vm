@@ -189,11 +189,7 @@ impl VerifierKey {
     }
 
     /// The digest of the design B release macros this key pins, if any.
-    #[cfg_attr(
-        any(not(feature = "parallel"), feature = "blake2b-320"),
-        allow(dead_code)
-    )]
-    pub(crate) fn designb_macros(&self) -> Option<[u8; 32]> {
+    pub fn designb_macros(&self) -> Option<[u8; 32]> {
         self.designb_macros
     }
 
