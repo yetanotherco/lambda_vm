@@ -1995,8 +1995,9 @@ fn lean_diff_cpu32() {
         report.rust_interacts_unmatched.is_empty(),
         "[CPU32] Rust-only interactions"
     );
-    // Each path and both extensions really are in the trace: without them a model that swapped
-    // the two carry templates, or gated a sign on the wrong flag, would still pass.
+    // Each path and both extensions really are in the trace, so the honest-row checks -- every
+    // constraint vanishes, every interaction agrees -- cover each. A swapped carry template or a
+    // sign gated on the wrong flag is caught on the random rows already.
     for (name, col) in [
         ("ADD", cols::ADD),
         ("SUB", cols::SUB),

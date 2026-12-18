@@ -538,9 +538,9 @@ enforces, on every PR:
   `Cpu32Operation`s and run through the prover's own `compute_aux`, so the
   derived columns are the generator's, not the test's. The test asserts the
   trace holds an `ADD` row, a `SUB` row, an `ALU` row, a signed and an unsigned
-  row, and a negative source and result, since without them a model that
-  swapped the two carry templates or gated a sign on the wrong flag would still
-  pass. One row is `ADDIW`-shaped, with no second register and a negative
+  row, and a negative source and result, so the honest-row checks cover each
+  path and both extensions; a swapped carry template or a sign gated on the
+  wrong flag is caught on the random rows already. One row is `ADDIW`-shaped, with no second register and a negative
   immediate, and one is compressed and writes nowhere.
 - REGISTER: no constraints and no circuit either. `lean_diff_register` matches
   the three `REG` interactions and their multiplicities -- `1`, `IS_PC`,
