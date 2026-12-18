@@ -722,7 +722,7 @@ pub(crate) fn prepare_range_leaf(
     clock: Clock,
     pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
-    let (program, marks) = range_leaf_program(plan, leaf, clock)?;
+    let (program, marks) = range_leaf_program_paged(plan, leaf, clock, true)?;
     let (pre, arena) = prepare_admitted(
         &program,
         (
@@ -746,6 +746,56 @@ fn range_leaf_bound(plan: &WhirBlockPlan, leaf: usize) -> Result<Option<Commitme
         return Ok(None);
     }
     Ok(Some(cluster_bounds(plan)?.leaves[leaf]))
+}
+
+/// PoC (design B piece 5 on two cards): range leaf `leaf`'s program PAGED as the one-card level 1
+/// is: its walk records the census scopes, its rows are taken through the page order. `keep`:
+/// hold the order for the records gather (the prover).
+pub(crate) fn range_leaf_program_paged(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+    clock: Clock,
+    keep: bool,
+) -> Result<(LfmProgram, Vec<u32>), String> {
+    use super::builder::census_hook as hook;
+    hook::ON.with(|o| o.set(true));
+    hook::N.with(|n| n.set(0));
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    let made = range_leaf_program(plan, leaf, clock);
+    hook::ON.with(|o| o.set(false));
+    let census = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    let (mut program, marks) = made?;
+    let secs = super::designb_host::page_compiled(&mut program, &census, keep)
+        .map_err(|e| format!("paged range leaf {leaf}: {e}"))?;
+    eprintln!("PAGED LEAF {leaf}: paged in {secs:.3}s (keep {keep})");
+    Ok((program, marks))
+}
+
+/// PoC: range leaf `leaf`'s columns digest at `points` from its WHOLE program, paged as the
+/// prover pages it ([`range_leaf_program_paged`]).
+fn paged_leaf_digest(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+    bound: Commitment,
+    points: &[Vec<crate::tables::types::FEE>],
+) -> Result<Vec<super::LfmWord>, String> {
+    let t = Instant::now();
+    let (program, _) = range_leaf_program_paged(plan, leaf, Clock::default(), false)?;
+    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+    let level = levels::build_level_bound(
+        program,
+        level_rounds(plan),
+        true,
+        (LevelStop::DEFAULT, 1),
+        LastLevel::pinned(),
+        Some(bound),
+    )?;
+    let words = super::wlfm::derive_digest_words(&level.build.artifacts, points);
+    eprintln!(
+        "PAGED LEAF {leaf} VERIFY: whole paged leaf derived in {:.3}s",
+        t.elapsed().as_secs_f64()
+    );
+    words
 }
 
 fn range_leaf_program(
@@ -783,6 +833,7 @@ fn stream_opts() -> levels::StreamOpts {
     levels::StreamOpts {
         fill_parts: levels::fill_parts(),
         in_order: levels::waves_in_order(),
+        paged: false,
     }
 }
 
@@ -809,7 +860,10 @@ fn fill_range_leaf(
         program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
         &mut pieces,
         Instant::now(),
-        stream_opts(),
+        levels::StreamOpts {
+            paged: true,
+            ..stream_opts()
+        },
         |piece| clock.mark(format_args!("leaf-piece-landed-{piece}")),
     )?;
     clock.mark("leaf-stream-filled");
@@ -1483,11 +1537,14 @@ fn check_range_compression(
                 &mut lap,
             )
             .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-            digests.extend(digest_of_values(
-                &build.artifacts,
-                &tables,
+            // PoC (design B piece 5 on two cards): the leaf's digest from the whole PAGED leaf;
+            // the pieces fold above still runs (emission order) and its values are unused.
+            let _ = (&tables, &values);
+            digests.extend(paged_leaf_digest(
+                &plan,
+                leaf,
+                bounds.leaves[leaf],
                 &expanded,
-                &values,
             )?);
             children.push(leaf_child(&plan, &build));
             drop(build);

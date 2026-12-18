@@ -1832,6 +1832,43 @@ pub(crate) fn page_program(
     Ok((sched_s, order_s, t.elapsed().as_secs_f64()))
 }
 
+/// PoC (two cards): a compiled level-1 range leaf paged as the closed level 1 is: the order
+/// [`order_fast`] derives from the census marks of its walk, every chip's real rows taken through
+/// it exactly as `compiler::join_slices_paged` does (a chip whose order does not cover its real
+/// rows, or of no width, is kept). `keep`: hold the order for [`page_records`] (the prover; a
+/// verifier passes false).
+pub(crate) fn page_compiled(
+    program: &mut compiler::LfmProgram,
+    marks: &[(usize, &'static str, bool)],
+    keep: bool,
+) -> Result<f64, String> {
+    let t = Instant::now();
+    let order = order_fast(&program.instrs, marks, program.num_addrs)?;
+    let groups = std::mem::replace(
+        &mut program.groups,
+        compiler::emit_rows(&[], 0, 0).take_groups(),
+    );
+    let arr = groups.into_array_owned();
+    let paged: Vec<compiler::ColumnGroup> = arr
+        .into_par_iter()
+        .enumerate()
+        .map(|(c, g)| {
+            if g.width == 0 || order[c].len() != g.real_rows {
+                g
+            } else {
+                permute_group(&g, &order[c])
+            }
+        })
+        .collect();
+    let paged: [compiler::ColumnGroup; NUM_CHIPS] =
+        paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
+    program.groups = compiler::LfmColumnGroups::from_array(paged);
+    if keep {
+        *PAGED.lock().unwrap() = Some(Arc::new(order));
+    }
+    Ok(t.elapsed().as_secs_f64())
+}
+
 /// PoC: drop a kept order (a verifier has no records to gather).
 pub(crate) fn clear_paged() {
     *PAGED.lock().unwrap() = None;

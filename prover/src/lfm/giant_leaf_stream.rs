@@ -330,6 +330,7 @@ fn prepare(
                 StreamOpts {
                     fill_parts: fill_parts(),
                     in_order: waves_in_order(),
+                    paged: false,
                 },
                 |_| {},
             )

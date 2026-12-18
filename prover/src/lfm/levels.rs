@@ -1670,6 +1670,8 @@ pub fn waves_in_order() -> bool {
 pub(super) struct StreamOpts {
     pub(super) fill_parts: bool,
     pub(super) in_order: bool,
+    /// PoC (design B piece 5 on two cards): gather the records by a paged range leaf's order.
+    pub(super) paged: bool,
 }
 
 /// Level 1's execution as its thread hands it on: already filled, beside the
@@ -3559,6 +3561,20 @@ pub(super) fn stream_level_over_arenas(
             return Err(format!("the pieces stopped at {landed} of {npieces}"));
         }
         ex.finish().map_err(|e| format!("the execution: {e:?}"))?
+    };
+    // PoC (design B piece 5 on two cards): a paged range leaf's records gathered by its order.
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    let execution = {
+        let mut execution = execution;
+        let paged_s = if opts.paged {
+            super::designb_host::page_records(&mut execution.records)
+        } else {
+            0.0
+        };
+        if paged_s > 0.0 {
+            eprintln!("PAGED LEAF: records gathered in {paged_s:.3}s");
+        }
+        execution
     };
     times.executed = now();
     let t = std::time::Instant::now();
@@ -6550,6 +6566,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let stream_opts = StreamOpts {
         fill_parts: fill_parts_on,
         in_order: waves_in_order_on,
+        paged: false,
     };
     let late = settle_late() || super::wlfm_knobs::levels_untrimmed();
     // Level 1's lean round tables filled beside its execution: under the
