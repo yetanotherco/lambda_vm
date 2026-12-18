@@ -792,6 +792,12 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION_EARLIER: u8 = CLUSTER_FILE_VERSIONS |
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`]): its layout parses, its proof does
 /// not verify under today's programs, so it is refused by its version alone.
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    // Census harnesses only (test builds): `ZF_READ_EARLIER=1` reads an earlier file's statement
+    // (the layout is the same) so a census can rebuild today's levels from it.
+    #[cfg(test)]
+    if std::env::var("ZF_READ_EARLIER").is_ok_and(|v| v == "1") {
+        return None;
+    }
     matches!(
         version,
         LAST_FILE_VERSION_COMPRESSION_EARLIER
