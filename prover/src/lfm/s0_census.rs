@@ -746,9 +746,44 @@ pub(crate) fn emit_with_marks(
     // Run 2: the compiler's pass 1 (the builder's finish, then the multiplicity backfill exactly as
     // `compiler::compile` does it), so every instruction carries its filled multiplicity.
     let t = std::time::Instant::now();
-    hook::KEEP_SELECTS.with(|k| k.set(true));
+    let keep = std::env::var("S0_KEEP_SELECTS").map_or(true, |v| v != "0");
+    let pre_sel: Vec<usize> = b
+        .instrs()
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i, Instr::Select { .. }))
+        .map(|(k, _)| k)
+        .collect();
+    hook::KEEP_SELECTS.with(|k| k.set(keep));
     let source = b.finish();
     hook::KEEP_SELECTS.with(|k| k.set(false));
+    {
+        // Reader-dependent kinds: per innermost scope, selects the finish pass turned into muxes
+        // (one output unread) against selects it kept. A scope with both depends on its readers.
+        let segs = segments(source.instrs.len(), &marks);
+        let mut by: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+        let mut si = 0usize;
+        for &k in &pre_sel {
+            while si + 1 < segs.len() && segs[si].1 <= k {
+                si += 1;
+            }
+            let label = if segs.is_empty() { "root" } else { segs[si].2 };
+            let e = by.entry(label).or_default();
+            if matches!(source.instrs[k], Instr::Mux { .. }) {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+        let mixed: Vec<_> = by.iter().filter(|(_, v)| v.0 > 0 && v.1 > 0).collect();
+        let (rw, kept): (u64, u64) = by.values().fold((0, 0), |a, v| (a.0 + v.0, a.1 + v.1));
+        eprintln!(
+            "S0 READER-DEPENDENT kinds (keep_selects {keep}): selects rewritten {rw}, kept {kept}; \
+             scopes with both {}: {:?}",
+            mixed.len(),
+            mixed
+        );
+    }
     let mut instrs = source.instrs;
     let mut counts = source.read_counts;
     if counts.len() as u64 != source.num_addrs {
@@ -794,6 +829,105 @@ mod tests {
         let mut s = f.statement;
         s.split = None;
         s
+    }
+
+    /// Held-out closure (run 3 metrics only): `S0_ELF`, `S0_MANIFEST` (MANIFEST.tsv: block, file),
+    /// `S0_LEARN` (default 60), `S0_THREADS` (default 3). Blocks in block order; the first
+    /// `S0_LEARN` of the consecutive run learn the leaf bodies (folded and raw), the rest and any
+    /// file whose name does not start with `ordinary` are tested against the learned set alone.
+    #[test]
+    #[ignore = "S0 closure: needs S0_ELF and S0_MANIFEST"]
+    fn s0_closure() {
+        let elf = std::fs::read(std::env::var("S0_ELF").expect("S0_ELF")).expect("elf");
+        let manifest = std::env::var("S0_MANIFEST").expect("S0_MANIFEST");
+        let dir = std::path::Path::new(&manifest).parent().unwrap().to_path_buf();
+        let learn: usize = std::env::var("S0_LEARN").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let threads: usize =
+            std::env::var("S0_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let text = std::fs::read_to_string(&manifest).expect("manifest");
+        let mut rows: Vec<(u64, String)> = text
+            .lines()
+            .skip(1)
+            .filter_map(|l| {
+                let mut it = l.split('\t');
+                let b = it.next()?.parse().ok()?;
+                Some((b, it.next()?.to_string()))
+            })
+            .collect();
+        rows.sort();
+        let ordinary: Vec<&(u64, String)> = rows.iter().filter(|r| r.1.starts_with("ordinary")).collect();
+        let others: Vec<&(u64, String)> = rows.iter().filter(|r| !r.1.starts_with("ordinary")).collect();
+        let jobs: Vec<(u64, String, bool)> = ordinary
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.0, r.1.clone(), i < learn))
+            .chain(others.iter().map(|r| (r.0, r.1.clone(), false)))
+            .collect();
+        type Out = (u64, bool, String, HashMap<u128, (u64, &'static str)>, HashMap<u128, (u64, &'static str)>);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let outs: std::sync::Mutex<Vec<Out>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if k >= jobs.len() {
+                        break;
+                    }
+                    let (block, file, is_learn) = &jobs[k];
+                    let st = statement_of(dir.join(file).to_str().unwrap());
+                    let (instrs, mult, marks, groups) = emit_with_marks(&elf, &st).expect("emit");
+                    let routine = segments(instrs.len(), &marks);
+                    let r3 = analyse3(&instrs, mult.len() as u64, &routine, &marks);
+                    let line = format!("groups {groups} L1 instrs {} {}", instrs.len(), r3.lines[0]);
+                    eprintln!("S3C done {block} ({k})");
+                    drop((instrs, mult, marks));
+                    outs.lock().unwrap().push((*block, *is_learn, line, r3.leaf_folded, r3.leaf));
+                });
+            }
+        });
+        let mut outs = outs.into_inner().unwrap();
+        outs.sort_by_key(|o| (!o.1, o.0));
+        let mut learned_f: HashMap<u128, (u64, &'static str)> = HashMap::new();
+        let mut learned_r: HashMap<u128, (u64, &'static str)> = HashMap::new();
+        for o in outs.iter().filter(|o| o.1) {
+            println!("S3C LEARN {} {}", o.0, o.2);
+            for (h, v) in &o.3 {
+                learned_f.entry(*h).or_insert(*v);
+            }
+            for (h, v) in &o.4 {
+                learned_r.entry(*h).or_insert(*v);
+            }
+        }
+        println!(
+            "S3C LEARNED from {} blocks: folded bodies {} instrs {}; raw bodies {} instrs {}",
+            outs.iter().filter(|o| o.1).count(),
+            learned_f.len(),
+            learned_f.values().map(|b| b.0).sum::<u64>(),
+            learned_r.len(),
+            learned_r.values().map(|b| b.0).sum::<u64>()
+        );
+        let (mut max_f, mut max_r) = ((0u64, 0u64), (0u64, 0u64));
+        for o in outs.iter().filter(|o| !o.1) {
+            let mut by: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+            let mut nf = 0u64;
+            for (h, v) in &o.3 {
+                if !learned_f.contains_key(h) {
+                    nf += v.0;
+                    let e = by.entry(v.1).or_default();
+                    e.0 += 1;
+                    e.1 += v.0;
+                }
+            }
+            let nr: u64 = o.4.iter().filter(|(h, _)| !learned_r.contains_key(h)).map(|(_, v)| v.0).sum();
+            if nf > max_f.1 {
+                max_f = (o.0, nf);
+            }
+            if nr > max_r.1 {
+                max_r = (o.0, nr);
+            }
+            println!("S3C TEST {} NEW-FOLDED-INSTRS {nf} NEW-RAW-INSTRS {nr} {}; new folded by family {:?}", o.0, o.2, by);
+        }
+        println!("S3C MAX new folded instrs {} at block {}; max new raw instrs {} at block {}", max_f.1, max_f.0, max_r.1, max_r.0);
     }
 
     /// `S0_ELF`, `S0_FILES` (comma-separated `name=path` of published files, in time order): per
