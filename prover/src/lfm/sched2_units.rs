@@ -564,6 +564,52 @@ pub(crate) struct V2 {
     pub(crate) preps: Vec<Arc<Prep>>,
     pub(crate) ifaces: Vec<Iface>,
     pub(crate) leaves: usize,
+    /// The walk itself (the premises' entries are made from it, beside the upper levels).
+    pub(crate) parts: Option<WalkParts>,
+}
+
+impl V2 {
+    /// The walk's entries ([`super::entries_of_parts`]: merged per part), for the checks that
+    /// still read them (the memory premises, B3L).
+    pub(crate) fn walk_entries(&self, workers: usize) -> Result<Vec<Entry>, String> {
+        let parts = self.parts.as_ref().ok_or("the units hold no walk")?;
+        super::entries_of_parts(parts, workers).map(|x| x.0)
+    }
+
+    /// Level 1's rows by chip over the units and the front's and tail's entries (checked).
+    pub(crate) fn totals(&self) -> Result<[usize; NUM_CHIPS], String> {
+        let mut t = [0usize; NUM_CHIPS];
+        for it in &self.items {
+            for c in 0..NUM_CHIPS {
+                t[c] = usize::try_from(it.rows[c])
+                    .ok()
+                    .and_then(|r| r.checked_mul(it.count as usize))
+                    .and_then(|r| t[c].checked_add(r))
+                    .ok_or("design B verify: level 1's rows overflow")?;
+            }
+        }
+        Ok(t)
+    }
+}
+
+/// The leaves of a walk: the front's, every group's, the tail's.
+pub(crate) fn leaves_of(parts: &WalkParts) -> usize {
+    parts.front.len() + parts.groups.iter().map(|g| g.rec.leaves()).sum::<usize>() + parts.tail.len()
+}
+
+/// Every template a walk uses (each record's once).
+pub(crate) fn bodies_of(parts: &WalkParts, mut f: impl FnMut(u128)) {
+    for h in parts.front.bodies.iter().chain(&parts.tail.bodies) {
+        f(*h);
+    }
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for g in &parts.groups {
+        if seen.insert(Arc::as_ptr(&g.rec) as usize) {
+            for r in &g.rec.runs {
+                f(r.body);
+            }
+        }
+    }
 }
 
 /// The front's or the tail's leaves as entries (affine runs), from leaf `first` of the program.
@@ -669,6 +715,7 @@ pub(crate) fn v2_of(
         preps,
         ifaces,
         leaves,
+        parts: None,
     })
 }
 
