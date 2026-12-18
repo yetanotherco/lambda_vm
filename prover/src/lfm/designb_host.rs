@@ -730,9 +730,26 @@ pub(crate) fn schedule_of(
             new_detail.lock().unwrap().push((
                 body.n_instrs,
                 format!(
-                    "{label}#{} [{}]{}",
+                    "{label}#{} [{}] words {} (outside {}, values {}) abs-reads {}{}",
                     body.n_instrs,
                     kinds(&instrs[lo..hi]),
+                    body.n_words,
+                    body.val0 - W_EXT0,
+                    body.n_words - body.val0,
+                    {
+                        let mut v = Vec::new();
+                        let mut n = 0usize;
+                        for ins in &instrs[lo..hi] {
+                            let mut i2 = ins.clone();
+                            for_each_addr(&mut i2, &mut |x: &mut Addr| {
+                                if x.0 == 0 || absolute.get(x.0 as usize).copied().unwrap_or(false) {
+                                    n += 1;
+                                }
+                            });
+                        }
+                        v.push(n);
+                        v[0]
+                    },
                     note_at(lo)
                 ),
             ));
