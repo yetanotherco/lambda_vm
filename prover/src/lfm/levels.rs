@@ -3010,6 +3010,7 @@ fn take_whole_program(p: &mut LfmProgram, sizes: &mut Vec<(usize, usize)>) -> Lf
         data: Vec::new(),
     });
     let shell = LfmProgram {
+        page: p.page.clone(),
         instrs: Vec::new(),
         num_addrs: p.num_addrs,
         arena_schema: p.arena_schema.clone(),
@@ -3737,7 +3738,7 @@ pub(super) fn stream_level_over_arenas_filled_by<'p>(
     let execution = {
         let mut execution = execution;
         let paged_s = if opts.paged {
-            super::designb_host::page_records(&mut execution.records)
+            super::designb_host::page_records(&mut execution.records, fill_program.page.as_ref())?
         } else {
             0.0
         };
@@ -4545,8 +4546,8 @@ fn paged_level1_digest(
     hook::MARKS.with(|m| m.borrow_mut().clear());
     let made = plan.closed_block_program_marked_timed(true);
     hook::ON.with(|o| o.set(false));
+    // The verifier's paged program owns its page order; nothing process-wide to clear.
     let (program, _, _) = made?;
-    super::designb_host::clear_paged();
     super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
     let level = build_level_bound(
         program,
@@ -6433,7 +6434,9 @@ pub(crate) fn level1_share_fill(
             })
             .transpose()?;
         let mut execution = execution;
-        let paged_s = super::designb_host::page_records(&mut execution.records);
+        let paged_s =
+            super::designb_host::page_records(&mut execution.records, program.page.as_ref())
+                .map_err(|e| format!("level 1: {e}"))?;
         eprintln!("PAGED L1: records gathered in {paged_s:.3}s");
         let filled = super::proof::lfm_fill_executed_parts(
             program,
@@ -7361,7 +7364,11 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 };
                 let t = std::time::Instant::now();
                 let mut execution = execution;
-                let paged_s = super::designb_host::page_records(&mut execution.records);
+                let paged_s = super::designb_host::page_records(
+                    &mut execution.records,
+                    program.page.as_ref(),
+                )
+                .map_err(|e| format!("level 1: {e}"))?;
                 eprintln!("PAGED L1: records gathered in {paged_s:.3}s");
                 let filled = super::proof::lfm_fill_executed_parts(
                     program,

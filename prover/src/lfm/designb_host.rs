@@ -2195,9 +2195,6 @@ fn derive_fast(
     (h, words, rows)
 }
 
-/// PoC (piece 5 on the card): the page order the prover applies to level 1, set by the walk's
-/// thread once the program is paged and read by the fill to gather the records the same way.
-static PAGED: Mutex<Option<Arc<Vec<Vec<u32>>>>> = Mutex::new(None);
 /// PoC A/B arm: derive the order but leave level 1 in emission order (prices the schedule alone).
 const SCHEDULE_ONLY: bool = false;
 
@@ -2255,7 +2252,7 @@ pub(crate) fn page_program(
     let paged: [compiler::ColumnGroup; NUM_CHIPS] =
         paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
     program.groups = compiler::LfmColumnGroups::from_array(paged);
-    *PAGED.lock().unwrap() = Some(Arc::new(order));
+    program.page = Some(Arc::new(compiler::PageOrder { order, inv: None }));
     Ok((sched_s, order_s, t.elapsed().as_secs_f64()))
 }
 
@@ -2291,17 +2288,18 @@ pub(crate) fn page_compiled(
         paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
     program.groups = compiler::LfmColumnGroups::from_array(paged);
     if keep {
-        *PAGED.lock().unwrap() = Some(Arc::new(order));
+        program.page = Some(Arc::new(compiler::PageOrder { order, inv: None }));
     }
     Ok(t.elapsed().as_secs_f64())
 }
 
-/// PoC (two cards, deferred paging): `program` paged by `order` into a new program: its
-/// instructions copied, every chip's real rows taken through the order by
-/// `compiler::join_slices_paged`'s rule (a chip the order does not cover, or of no width, kept).
+/// PoC (two cards, deferred paging): `program` paged by `order` into a new program that owns the
+/// order (for the records gather): its instructions copied, every chip's real rows taken through
+/// the order by `compiler::join_slices_paged`'s rule (a chip the order does not cover, or of no
+/// width, kept).
 pub(crate) fn paged_copy(
     program: &compiler::LfmProgram,
-    order: &[Vec<u32>],
+    order: Vec<Vec<u32>>,
 ) -> compiler::LfmProgram {
     let arr = program.groups.as_array();
     let paged: Vec<compiler::ColumnGroup> = arr
@@ -2325,62 +2323,42 @@ pub(crate) fn paged_copy(
         groups: compiler::LfmColumnGroups::from_array(paged),
         greedy_lean_tail: program.greedy_lean_tail,
         lean_tail: program.lean_tail,
+        page: Some(Arc::new(compiler::PageOrder { order, inv: None })),
     }
 }
 
-/// PoC: drop a kept order (a verifier has no records to gather).
-pub(crate) fn clear_paged() {
-    *PAGED.lock().unwrap() = None;
-    *PAGED_INV.write().unwrap() = None;
-}
-
-/// PoC: keep `order` for [`page_records`].
-pub(crate) fn set_paged(order: Arc<Vec<Vec<u32>>>) {
-    *PAGED.lock().unwrap() = Some(order);
-}
-
-/// PoC lever (b): level 1's inverse page order (`inv[c][emission row]` = its paged row), keyed by
-/// the address of the program's instruction buffer; the executor writes each record at its paged
-/// row through it, so no gather follows the execution.
-static PAGED_INV: RwLock<Option<(usize, Arc<Vec<Vec<u32>>>)>> = RwLock::new(None);
-static INV_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// PoC: `order`'s inverse per chip (`order` is a permutation of each chip's real rows).
+/// `order`'s inverse per chip (`inv[c][emission row]` = its paged row). Panics unless every
+/// chip's order is a permutation of `0..len`: the paged row scatter and the executor's record
+/// writes rely on it (a duplicate would leave a slot unwritten).
 pub(crate) fn inverse(order: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    inverse_checked(order).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`inverse`], refusing an order that is not a permutation.
+pub(crate) fn inverse_checked(order: &[Vec<u32>]) -> Result<Vec<Vec<u32>>, String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
     order
         .par_iter()
-        .map(|o| {
-            let mut inv = vec![0u32; o.len()];
-            let at = inv.as_mut_ptr() as usize;
+        .enumerate()
+        .map(|(c, o)| {
+            let n = o.len();
+            let inv: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(u32::MAX)).collect();
+            // `n` distinct values in `0..n` cover it: a permutation.
             o.par_iter()
                 .enumerate()
                 .with_min_len(1 << 14)
-                .for_each(|(i, &e)| {
-                    assert!((e as usize) < o.len());
-                    // SAFETY: `o` is a permutation of 0..len, so every write is in bounds and the
-                    // writes are to distinct cells.
-                    unsafe { *(at as *mut u32).add(e as usize) = i as u32 };
-                });
-            inv
+                .try_for_each(|(i, &e)| {
+                    let cell = inv
+                        .get(e as usize)
+                        .ok_or_else(|| format!("chip {c}: row {e} outside {n} rows"))?;
+                    match cell.swap(i as u32, Ordering::Relaxed) {
+                        u32::MAX => Ok(()),
+                        _ => Err(format!("chip {c}: row {e} placed twice (not a permutation)")),
+                    }
+                })?;
+            Ok(inv.into_iter().map(AtomicU32::into_inner).collect())
         })
         .collect()
-}
-
-/// PoC: keep `inv` for the execution of the program whose instructions start at `key`.
-pub(crate) fn set_paged_inv(key: usize, inv: Arc<Vec<Vec<u32>>>) {
-    *PAGED_INV.write().unwrap() = Some((key, inv));
-}
-
-/// PoC: the inverse page order for `instrs`' program, if it is level 1's paged program.
-pub(crate) fn paged_inv(instrs: &[Instr]) -> Option<Arc<Vec<Vec<u32>>>> {
-    let g = PAGED_INV.read().unwrap();
-    match &*g {
-        Some((k, inv)) if *k == instrs.as_ptr() as usize => {
-            INV_USED.store(true, std::sync::atomic::Ordering::Relaxed);
-            Some(Arc::clone(inv))
-        }
-        _ => None,
-    }
 }
 
 /// PoC: the record row `slot` of `instr` moved to its paged row (B3L and PUBLIC stay put).
@@ -2400,28 +2378,48 @@ pub(crate) fn paged_slot(inv: &[Vec<u32>], instr: &Instr, slot: u32) -> u32 {
     inv[c][slot as usize]
 }
 
-/// PoC: level 1's records gathered by the order [`page_program`] kept (taken: once a prove).
-pub(crate) fn page_records(records: &mut super::executor::LfmRecords) -> f64 {
-    let Some(order) = PAGED.lock().unwrap().take() else {
-        return 0.0;
+/// Design B: a paged program's records put in its page order (`page`, the program's own; `None`:
+/// not paged). When the executor wrote them at their paged rows only PUBLIC is gathered; else
+/// every paged chip is, and `LFM_BITDEC`'s folded values are gathered later by the order kept in
+/// the records. A chip whose record count is not its order's length is refused, not skipped.
+pub(crate) fn page_records(
+    records: &mut super::executor::LfmRecords,
+    page: Option<&Arc<compiler::PageOrder>>,
+) -> Result<f64, String> {
+    let Some(page) = page else {
+        return Ok(0.0);
     };
     let t = Instant::now();
-    *PAGED_INV.write().unwrap() = None;
-    if INV_USED.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        // The executor wrote every paged chip's records at its paged row; PUBLIC (52 rows) only.
-        let o = &order[compiler::chip::PUBLIC];
-        if !o.is_empty() && records.public.len() == o.len() {
-            records.public = o.iter().map(|&i| records.public[i as usize]).collect();
-        }
-        return t.elapsed().as_secs_f64();
-    }
-    fn gather<T: Clone + Send + Sync>(v: &mut Vec<T>, o: &[u32]) {
-        if !o.is_empty() && v.len() == o.len() {
-            let g: Vec<T> = o.par_iter().map(|&i| v[i as usize].clone()).collect();
-            *v = g;
-        }
-    }
+    let order = &page.order;
     use compiler::chip;
+    let fits = |name: &str, len: usize, c: usize| -> Result<(), String> {
+        if len == order[c].len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "paged records: {name} has {len} records, its page order {} rows",
+                order[c].len()
+            ))
+        }
+    };
+    fits("PUBLIC", records.public.len(), chip::PUBLIC)?;
+    if records.paged_rows {
+        // The executor wrote every paged chip's records at its paged row; PUBLIC (52 rows) only.
+        let o = &order[chip::PUBLIC];
+        records.public = o.iter().map(|&i| records.public[i as usize]).collect();
+        return Ok(t.elapsed().as_secs_f64());
+    }
+    fits("BALU", records.balu.len(), chip::BALU)?;
+    fits("XALU", records.xalu.len(), chip::XALU)?;
+    fits("SELECT", records.select.len(), chip::SELECT)?;
+    fits("LANES", records.lanes.len(), chip::LANES)?;
+    fits("HINT", records.hint.len(), chip::HINT)?;
+    fits("MUX", records.mux.len(), chip::MUX)?;
+    fits("BITDEC", records.bitdec.len(), chip::BITDEC)?;
+    fn gather<T: Clone + Send + Sync>(v: &mut Vec<T>, o: &[u32]) {
+        let g: Vec<T> = o.par_iter().map(|&i| v[i as usize].clone()).collect();
+        *v = g;
+    }
     rayon::scope(|s| {
         s.spawn(|_| gather(&mut records.balu, &order[chip::BALU]));
         s.spawn(|_| gather(&mut records.xalu, &order[chip::XALU]));
@@ -2431,23 +2429,20 @@ pub(crate) fn page_records(records: &mut super::executor::LfmRecords) -> f64 {
         s.spawn(|_| gather(&mut records.public, &order[chip::PUBLIC]));
         s.spawn(|_| gather(&mut records.mux, &order[chip::MUX]));
     });
-    *PAGED_BITDEC.lock().unwrap() = Some(Arc::clone(&order));
-    t.elapsed().as_secs_f64()
+    records.bitdec_page = Some(Arc::clone(page));
+    Ok(t.elapsed().as_secs_f64())
 }
 
-/// PoC: the order `LFM_BITDEC`'s values take once folded to one word a row (one 8-byte gather
+/// `values` (BITDEC's, one word a row) gathered by `page`'s BITDEC order (one 8-byte gather
 /// instead of a 66-cell one), taken by `chip_records::LfmChipValues::take`.
-static PAGED_BITDEC: Mutex<Option<Arc<Vec<Vec<u32>>>>> = Mutex::new(None);
-
-/// PoC: `values` (BITDEC's, one word a row) gathered by the kept order, if any.
-pub(crate) fn page_bitdec_values(values: Vec<u64>) -> Vec<u64> {
-    match PAGED_BITDEC.lock().unwrap().take() {
-        Some(order) if order[compiler::chip::BITDEC].len() == values.len() => order
-            [compiler::chip::BITDEC]
-            .par_iter()
-            .map(|&i| values[i as usize])
-            .collect(),
-        _ => values,
+pub(crate) fn page_bitdec_values(values: Vec<u64>, page: Option<&compiler::PageOrder>) -> Vec<u64> {
+    match page {
+        Some(page) => {
+            let o = &page.order[compiler::chip::BITDEC];
+            assert_eq!(o.len(), values.len(), "BITDEC values vs their page order");
+            o.par_iter().map(|&i| values[i as usize]).collect()
+        }
+        None => values,
     }
 }
 
@@ -5029,5 +5024,43 @@ mod release_rule_tests {
         let p = 0xffff_ffff_0000_0001u64;
         assert_eq!(run_len(&[p - 3, p - 2, p - 1]), 3);
         assert!(!aff(5, 5, 1 << 62, 4));
+    }
+
+    /// A page order that is not a permutation is refused before any scatter: a two-row swap
+    /// written as a duplicate (both rows take emission row 1) would leave row 0's slot unwritten.
+    #[test]
+    fn a_duplicate_page_row_is_refused() {
+        use compiler::chip::BALU;
+        let mut order = vec![Vec::new(); NUM_CHIPS];
+        order[BALU] = vec![1, 1];
+        let e = inverse_checked(&order).unwrap_err();
+        assert!(e.contains("placed twice"), "{e}");
+        assert!(std::panic::catch_unwind(|| inverse(&order)).is_err());
+        order[BALU] = vec![2, 0];
+        let e = inverse_checked(&order).unwrap_err();
+        assert!(e.contains("outside"), "{e}");
+        order[BALU] = vec![1, 0];
+        assert_eq!(inverse_checked(&order).unwrap()[BALU], vec![1, 0]);
+    }
+
+    /// The records gather refuses a chip whose record count is not its page order's length
+    /// (it used to skip the chip and leave it in emission order).
+    #[test]
+    fn page_records_refuses_a_count_mismatch() {
+        use compiler::chip::BALU;
+        let mut order = vec![Vec::new(); NUM_CHIPS];
+        order[BALU] = vec![1, 0];
+        let page = Arc::new(compiler::PageOrder { order, inv: None });
+        let mut records = super::super::executor::LfmRecords::default();
+        let e = page_records(&mut records, Some(&page)).unwrap_err();
+        assert!(e.contains("BALU has 0 records"), "{e}");
+        // No page: nothing to gather. An empty order on every chip: gathered, BITDEC kept.
+        assert_eq!(page_records(&mut records, None), Ok(0.0));
+        let empty = Arc::new(compiler::PageOrder {
+            order: vec![Vec::new(); NUM_CHIPS],
+            inv: None,
+        });
+        page_records(&mut records, Some(&empty)).unwrap();
+        assert!(records.bitdec_page.is_some());
     }
 }

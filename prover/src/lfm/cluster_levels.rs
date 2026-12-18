@@ -740,7 +740,7 @@ fn range_leaf_program_deferred(
     hook::MARKS.with(|m| m.borrow_mut().clear());
     DEFER_LEAF_PAGING.with(|d| d.set(true));
     LEAF_CENSUS.with(|c| c.borrow_mut().take());
-    let made = range_leaf_program(plan, leaf, clock);
+    let mut made = range_leaf_program(plan, leaf, clock);
     DEFER_LEAF_PAGING.with(|d| d.set(false));
     hook::ON.with(|o| o.set(false));
     hook::MARKS.with(|m| m.borrow_mut().clear());
@@ -808,11 +808,7 @@ pub(crate) fn prepare_range_leaf(
         let prebuild = scope.spawn(move || -> Result<WlfmPrebuild, String> {
             let t = Instant::now();
             let made = super::designb_host::order_fast(&program.instrs, census, program.num_addrs)
-                .map(|order| {
-                    let p = super::designb_host::paged_copy(program, &order);
-                    super::designb_host::set_paged(std::sync::Arc::new(order));
-                    p
-                })
+                .map(|order| super::designb_host::paged_copy(program, order))
                 .map_err(|e| format!("paged range leaf {leaf}: {e}"));
             let secs = t.elapsed().as_secs_f64();
             let _ = paged.set(made);
@@ -900,11 +896,13 @@ pub(crate) fn range_leaf_program_paged(
     let t = Instant::now();
     // The leaf's compile pages it (`whir_block::finish_leaf_program`): the order beside its
     // row pass, its join in page order, the order kept for the records gather.
-    let made = range_leaf_program(plan, leaf, clock);
+    let mut made = range_leaf_program(plan, leaf, clock);
     hook::ON.with(|o| o.set(false));
     hook::MARKS.with(|m| m.borrow_mut().clear());
     if !keep {
-        super::designb_host::clear_paged();
+        if let Ok((program, _)) = &mut made {
+            program.page = None;
+        }
     }
     eprintln!(
         "PAGED LEAF {leaf}: program (walk + paged compile) {:.3}s (keep {keep})",
@@ -925,8 +923,8 @@ fn paged_leaf_digest(
     let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
     let order = super::designb_host::order_fast(&program.instrs, &census, program.num_addrs)
         .map_err(|e| format!("paged range leaf {leaf}: {e}"))?;
-    let program = super::designb_host::paged_copy(&program, &order);
-    drop(order);
+    let mut program = super::designb_host::paged_copy(&program, order);
+    program.page = None;
     super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
     let level = levels::build_level_bound(
         program,

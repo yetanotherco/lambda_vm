@@ -167,6 +167,12 @@ pub struct LfmRecords {
     pub cap_read: Vec<CapReadRow>,
     /// One `B2L_HEAD` row: a BLAKE2b compression's chaining value, block and byte counter.
     pub b2l: Vec<super::blake2b_lean::B2lValues>,
+    /// Design B: the executor wrote every paged chip's records at its paged row (the program's
+    /// inverse page order), so only PUBLIC is left to gather.
+    pub(crate) paged_rows: bool,
+    /// Design B: the page order `LFM_BITDEC`'s folded values are gathered by (set when its
+    /// records were left in emission order).
+    pub(crate) bitdec_page: Option<Arc<super::compiler::PageOrder>>,
 }
 
 impl LfmRecords {
@@ -197,6 +203,8 @@ impl LfmRecords {
             cap: records(groups.cap.real_rows, pinned),
             cap_read: records(groups.cap_read.real_rows, pinned),
             b2l: records(groups.b2l.real_rows, pinned),
+            paged_rows: false,
+            bitdec_page: None,
         }
     }
 }
@@ -259,16 +267,12 @@ impl LfmRecords {
     }
 }
 
-/// PoC lever (b): level 1's inverse page order when `program` is level 1's paged program.
+/// Design B lever (b): `program`'s inverse page order, when it is a paged program whose records
+/// the executor writes at their paged rows. Owned by the program, so every wave of one execution
+/// sees the same one.
 #[inline]
-fn paged_inv_of(program: &LfmProgram) -> Option<Arc<Vec<Vec<u32>>>> {
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
-    return super::designb_host::paged_inv(&program.instrs);
-    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
-    {
-        let _ = program;
-        None
-    }
+fn paged_inv_of(program: &LfmProgram) -> Option<&[Vec<u32>]> {
+    program.page.as_deref().and_then(|p| p.inv.as_deref())
 }
 
 #[inline]
@@ -2014,6 +2018,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         };
         let picked = b.picked(self.landed, before);
         let inv = paged_inv_of(self.program);
+        self.records.paged_rows |= inv.is_some();
         let mut heads = vec![0usize; picked.len()];
         let (mut ran, mut hashes) = (0usize, 0usize);
         let t = Instant::now();
@@ -2301,6 +2306,7 @@ fn run_level(
     let t = Instant::now();
     ran += others.len();
     let inv = paged_inv_of(program);
+    records.paged_rows |= inv.is_some();
     for &i in others {
         let i = i as usize;
         let instr = &program.instrs[i];

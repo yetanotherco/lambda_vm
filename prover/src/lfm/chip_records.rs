@@ -213,7 +213,8 @@ impl LfmChipValues {
         let values: Vec<u64> = bitdec.iter().map(value).collect();
         drop(bitdec);
         #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
-        let values = super::designb_host::page_bitdec_values(values);
+        let values =
+            super::designb_host::page_bitdec_values(values, records.bitdec_page.take().as_deref());
         let chips = ChipKind::ALL
             .iter()
             .map(|&kind| {

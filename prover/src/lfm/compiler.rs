@@ -267,6 +267,29 @@ pub(crate) fn chip_rows_of(instr: &Instr) -> (usize, usize) {
     }
 }
 
+/// Design B: a paged program's page order (`order[chip][row]` = the emission row placed at `row`,
+/// a permutation of the chip's real rows) and, when the executor writes each record straight to
+/// its paged row, its inverse. Owned by the program it pages and captured with it for a whole
+/// execution: no other compile, prove or verify in the process can change it.
+#[derive(Debug)]
+pub(crate) struct PageOrder {
+    pub(crate) order: Vec<Vec<u32>>,
+    pub(crate) inv: Option<Vec<Vec<u32>>>,
+}
+
+impl PageOrder {
+    /// Every chip's order covers exactly its real rows (and so does its inverse): the executor
+    /// writes records at `inv[chip][row]` into slots reserved for the chip's real rows.
+    pub(crate) fn assert_covers(&self, groups: &LfmColumnGroups) {
+        for (c, g) in groups.as_array().iter().enumerate() {
+            assert_eq!(self.order[c].len(), g.real_rows, "the page order of chip {c}");
+            if let Some(inv) = &self.inv {
+                assert_eq!(inv[c].len(), g.real_rows, "the inverse page order of chip {c}");
+            }
+        }
+    }
+}
+
 /// A compiled LFM program: multiplicity-backfilled instructions plus the
 /// emitted instruction column groups.
 #[derive(Debug)]
@@ -283,6 +306,8 @@ pub struct LfmProgram {
     /// 2's level 1 ([`super::levels::level_lean_tail`]). The program's maker fixes it, on both
     /// sides; a proof never carries it.
     pub(crate) lean_tail: Option<u32>,
+    /// Design B: the page order its rows were placed by, if it is paged ([`PageOrder`]).
+    pub(crate) page: Option<std::sync::Arc<PageOrder>>,
 }
 
 impl LfmProgram {
@@ -453,6 +478,7 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
     LfmProgram {
         greedy_lean_tail: false,
         lean_tail: None,
+        page: None,
         instrs,
         num_addrs,
         arena_schema,
@@ -683,7 +709,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
     let multiplicities = t.elapsed().as_secs_f64();
     let paged_marks = PAGED_JOIN.with(|p| p.borrow_mut().take());
     let note = SPLIT_NOTE.with(|n| n.replace(false));
-    let (groups, beside) = std::thread::scope(|scope| {
+    let (groups, beside, page) = std::thread::scope(|scope| {
         let instrs = &instrs;
         let beside = beside.map(|f| scope.spawn(move || f(instrs, num_addrs)));
         // Lever (a): the schedule first, then the rows written straight to their page positions.
@@ -708,13 +734,17 @@ pub(crate) fn compile_parallel_beside<T: Send>(
         };
         if let Some((order, leaves, seg_rows)) = pre {
             let t = std::time::Instant::now();
+            // Checked: every chip's order is a permutation (the scatter below and the
+            // executor's record writes rely on it).
             let inv = super::designb_host::inverse(&order);
             let inv_secs = t.elapsed().as_secs_f64();
             let joined = rows_paged(instrs, &order, &leaves, &seg_rows, &inv);
             let rows = t.elapsed().as_secs_f64();
             std::thread::spawn(move || drop((leaves, seg_rows)));
-            super::designb_host::set_paged(std::sync::Arc::new(order));
-            super::designb_host::set_paged_inv(instrs.as_ptr() as usize, std::sync::Arc::new(inv));
+            let page = PageOrder {
+                order,
+                inv: Some(inv),
+            };
             let groups = GroupBuilders::groups_from(joined);
             if note {
                 eprintln!(
@@ -733,7 +763,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
                     t_b.elapsed().as_secs_f64()
                 );
             }
-            return (groups, beside);
+            return (groups, beside, Some(page));
         }
         let order_job = paged_marks.map(|marks| {
             scope.spawn(move || {
@@ -791,7 +821,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
                 t.elapsed().as_secs_f64()
             );
             match order {
-                Ok(order) => Some(std::sync::Arc::new(order)),
+                Ok(order) => Some(order),
                 Err(e) => {
                     eprintln!("PAGED L1: no order ({e}): emission order kept");
                     None
@@ -818,17 +848,12 @@ pub(crate) fn compile_parallel_beside<T: Send>(
             None => (join_all(), None),
         };
         let join_secs = t_join.elapsed().as_secs_f64();
-        if let Some(order) = &paged {
-            super::designb_host::set_paged(std::sync::Arc::clone(order));
-        }
-        if let Some(inv) = inv {
-            super::designb_host::set_paged_inv(instrs.as_ptr() as usize, std::sync::Arc::new(inv));
-        }
+        let page = paged.map(|order| PageOrder { order, inv });
         let groups = GroupBuilders::groups_from(joined);
         if note {
             eprintln!(
                 "PAGED L1 SPLIT: pass1 {multiplicities:.3}s rows {rows:.3}s join {join_secs:.3}s ({}) total {:.3}s",
-                if paged.is_some() { "paged" } else { "emission" },
+                if page.is_some() { "paged" } else { "emission" },
                 t.elapsed().as_secs_f64() + rows
             );
         }
@@ -844,12 +869,16 @@ pub(crate) fn compile_parallel_beside<T: Send>(
                 t_b.elapsed().as_secs_f64()
             );
         }
-        (groups, beside)
+        (groups, beside, page)
     });
+    if let Some(page) = &page {
+        page.assert_covers(&groups);
+    }
     (
         LfmProgram {
             greedy_lean_tail: false,
             lean_tail: None,
+            page: page.map(std::sync::Arc::new),
             instrs,
             num_addrs,
             arena_schema,
