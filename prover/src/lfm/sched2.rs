@@ -312,8 +312,11 @@ pub(crate) enum MemoState {
 
 /// The macro memo: shape projection -> state. Persists across blocks (the release ROM's stand-in).
 pub(crate) type Memo = Mutex<HashMap<String, MemoState>>;
-/// Structural leaf digest -> v1 body id.
-pub(crate) type DMap = Mutex<IdMap<u128, (u128, u32)>>;
+/// Structural leaf digest -> the leaves met under it: each one's whole structural stream and its
+/// v1 body (id, first value word). A hit needs the stream equal: the digest only finds the bucket.
+pub(crate) type DMap = Mutex<IdMap<u128, Vec<ShapeEntry>>>;
+/// One leaf structure of a [`DMap`] bucket: its stream ([`Sh`]) and its body (id, first value word).
+pub(crate) type ShapeEntry = (Arc<[u64]>, (u128, u32));
 
 /// Per-leaf flat output: bodies, word offsets, words.
 #[derive(Default)]
@@ -337,6 +340,20 @@ impl Flat {
     }
     fn words_of(&self, i: usize) -> &[u64] {
         &self.words[self.off[i] as usize..self.off[i + 1] as usize]
+    }
+}
+
+/// A leaf's structural digest and its whole stream: the digest (non-cryptographic) keys the
+/// caches, the stream decides a hit, so a template is never chosen by the digest alone.
+struct Sh {
+    h: Fh,
+    s: Vec<u64>,
+}
+impl Sh {
+    #[inline(always)]
+    fn u(&mut self, v: u64) {
+        self.h.u(v);
+        self.s.push(v);
     }
 }
 
@@ -441,7 +458,7 @@ struct Rel<'a> {
     lo: Option<u64>,
     absolute: &'a [bool],
     sl: Slots,
-    h: Fh,
+    h: Sh,
     vals: Vec<u64>,
 }
 
@@ -451,7 +468,10 @@ impl<'a> Rel<'a> {
             lo: None,
             absolute,
             sl: Slots::new(),
-            h: Fh(0, 0),
+            h: Sh {
+                h: Fh(0, 0),
+                s: Vec::new(),
+            },
             vals: Vec::new(),
         }
     }
@@ -460,7 +480,8 @@ impl<'a> Rel<'a> {
         self.sl.v.clear();
         self.sl.map = None;
         self.sl.ext.clear();
-        self.h = Fh(0x5eed, 0xf00d);
+        self.h.h = Fh(0x5eed, 0xf00d);
+        self.h.s.clear();
         self.vals.clear();
     }
     #[inline(always)]
@@ -739,7 +760,51 @@ fn leaf_shape(seg: &[Instr], rel: &mut Rel<'_>, b3: u64, b2: u64, out: &mut Vec<
     out.push(b2);
     out.extend_from_slice(&rel.sl.ext);
     out.extend_from_slice(&rel.vals);
-    rel.h.fin()
+    #[cfg(test)]
+    if let Some(dg) = FORCE_DIGEST.with(|f| f.get()) {
+        return dg;
+    }
+    rel.h.h.fin()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: every leaf's structural digest forced to this value (a forced collision).
+    static FORCE_DIGEST: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
+}
+
+/// The body of a leaf whose structural digest is `dg` and whose stream is `stream`: from this
+/// part's cache, else the process's, else `make` (derive), cached in both. A cached leaf is
+/// taken only if its whole stream equals `stream`.
+fn leaf_body(
+    dmap: &DMap,
+    local: &mut IdMap<u128, Vec<ShapeEntry>>,
+    dg: u128,
+    stream: &[u64],
+    new: &mut usize,
+    make: impl FnOnce() -> Result<(u128, u32), String>,
+) -> Result<(u128, u32), String> {
+    let hit = |v: &[ShapeEntry]| v.iter().find(|e| *e.0 == *stream).map(|e| e.1);
+    if let Some(b) = local.get(&dg).and_then(|v| hit(v)) {
+        return Ok(b);
+    }
+    let known = dmap.lock().unwrap().get(&dg).and_then(|v| hit(v));
+    let st: Arc<[u64]> = Arc::from(stream);
+    let b = match known {
+        Some(b) => b,
+        None => {
+            *new += 1;
+            let b = make()?;
+            dmap.lock()
+                .unwrap()
+                .entry(dg)
+                .or_default()
+                .push((st.clone(), b));
+            b
+        }
+    };
+    local.entry(dg).or_default().push((st, b));
+    Ok(b)
 }
 
 /// The leaves of a part, as v1 cuts the whole program: innermost scopes, and the gaps between
@@ -971,6 +1036,33 @@ pub(crate) struct Stats {
     pub(crate) keys: Vec<String>,
 }
 
+/// A new leaf structure's body: `derive` (which checks the body's memory premises), its words
+/// checked against the walk's (`words`), the body added to `rom`. Returns (id, first value word).
+#[allow(clippy::too_many_arguments)]
+fn derive_leaf(
+    rom: &Rom,
+    seg: &[Instr],
+    b3: u64,
+    b2: u64,
+    absolute: &[bool],
+    mask: &[Vec<bool>; NUM_CHIPS],
+    label: &'static str,
+    words: &[u64],
+) -> Result<(u128, u32), String> {
+    let (h, dwords, body) = derive(seg, b3 as usize, b2 as usize, absolute, mask, label);
+    if dwords[..] != *words {
+        return Err(format!(
+            "{label}: the structural words differ from derive's: {words:?} vs {dwords:?}"
+        ));
+    }
+    let val0 = body.val0;
+    rom.lock()
+        .unwrap()
+        .entry(h)
+        .or_insert_with(|| Some(Arc::new(body)));
+    Ok((h, val0))
+}
+
 /// Bodies of `leaves` of `instrs` (true or part-relative addresses): digest, else derive once.
 /// Returns the leaves flat (bodies, word offsets, words) and each body's first value word.
 fn bodies_of(
@@ -984,49 +1076,41 @@ fn bodies_of(
     b2_0: u64,
     new: &mut usize,
 ) -> Result<(Flat, Vec<u32>), String> {
+    let at = (b3_at, b2_at, b3_0, b2_0);
+    bodies_in(
+        ctx.rom, ctx.dmap, ctx.mask, instrs, leaves, absolute, at, new,
+    )
+}
+
+/// [`bodies_of`] on its caches: the ROM bodies are added to, the process's digest map, the mask.
+#[allow(clippy::too_many_arguments)]
+fn bodies_in(
+    rom: &Rom,
+    dmap: &DMap,
+    mask: &[Vec<bool>; NUM_CHIPS],
+    instrs: &[Instr],
+    leaves: &[(usize, usize, &'static str)],
+    absolute: &[bool],
+    (b3_at, b2_at, b3_0, b2_0): (&[u32], &[u32], u64, u64),
+    new: &mut usize,
+) -> Result<(Flat, Vec<u32>), String> {
     let mut rel = Rel::new(absolute);
     let mut out = Flat::default();
     out.bodies.reserve(leaves.len());
     out.off.reserve(leaves.len() + 1);
     out.off.push(0);
     let mut val0s = Vec::with_capacity(leaves.len());
-    let mut local: IdMap<u128, (u128, u32)> = IdMap::default();
+    let mut local: IdMap<u128, Vec<ShapeEntry>> = IdMap::default();
     for &(lo, hi, label) in leaves {
         let seg = &instrs[lo..hi];
         let b3 = b3_0 + b3_at[lo] as u64;
         let b2 = b2_0 + b2_at[lo] as u64;
         let start = out.words.len();
         let dg = leaf_shape(seg, &mut rel, b3, b2, &mut out.words);
-        let body = match local.get(&dg) {
-            Some(&b) => b,
-            None => {
-                let known = ctx.dmap.lock().unwrap().get(&dg).copied();
-                let b = match known {
-                    Some(b) => b,
-                    None => {
-                        *new += 1;
-                        let (h, dwords, body) =
-                            derive(seg, b3 as usize, b2 as usize, absolute, ctx.mask, label);
-                        if dwords[..] != out.words[start..] {
-                            return Err(format!(
-                                "{label}: the structural words differ from derive's: {:?} vs {dwords:?}",
-                                &out.words[start..]
-                            ));
-                        }
-                        let val0 = body.val0;
-                        ctx.rom
-                            .lock()
-                            .unwrap()
-                            .entry(h)
-                            .or_insert_with(|| Some(Arc::new(body)));
-                        ctx.dmap.lock().unwrap().insert(dg, (h, val0));
-                        (h, val0)
-                    }
-                };
-                local.insert(dg, b);
-                b
-            }
-        };
+        let words = &out.words[start..];
+        let body = leaf_body(dmap, &mut local, dg, &rel.h.s, new, || {
+            derive_leaf(rom, seg, b3, b2, absolute, mask, label, words)
+        })?;
         out.bodies.push(body.0);
         out.off.push(out.words.len() as u32);
         val0s.push(body.1);
@@ -1054,7 +1138,7 @@ fn bodies_fused(
     out.off.push(0);
     let mut val0s = Vec::new();
     let mut unread = Vec::new();
-    let mut local: IdMap<u128, (u128, u32)> = IdMap::default();
+    let mut local: IdMap<u128, Vec<ShapeEntry>> = IdMap::default();
     let (mut n3, mut n2) = (0u64, 0u64);
     let mut leaf = |lo: usize,
                     hi: usize,
@@ -1077,36 +1161,10 @@ fn bodies_fused(
                 _ => {}
             }
         }
-        let body = match local.get(&dg) {
-            Some(&b) => b,
-            None => {
-                let known = ctx.dmap.lock().unwrap().get(&dg).copied();
-                let b = match known {
-                    Some(b) => b,
-                    None => {
-                        *new += 1;
-                        let (h, dwords, body) =
-                            derive(seg, b3 as usize, b2 as usize, absolute, ctx.mask, label);
-                        if dwords[..] != out.words[start..] {
-                            return Err(format!(
-                                "{label}: the structural words differ from derive's: {:?} vs {dwords:?}",
-                                &out.words[start..]
-                            ));
-                        }
-                        let val0 = body.val0;
-                        ctx.rom
-                            .lock()
-                            .unwrap()
-                            .entry(h)
-                            .or_insert_with(|| Some(Arc::new(body)));
-                        ctx.dmap.lock().unwrap().insert(dg, (h, val0));
-                        (h, val0)
-                    }
-                };
-                local.insert(dg, b);
-                b
-            }
-        };
+        let words = &out.words[start..];
+        let body = leaf_body(ctx.dmap, &mut local, dg, &rel.h.s, new, || {
+            derive_leaf(ctx.rom, seg, b3, b2, absolute, ctx.mask, label, words)
+        })?;
         out.bodies.push(body.0);
         out.off.push(out.words.len() as u32);
         val0s.push(body.1);
@@ -2359,6 +2417,63 @@ pub(crate) fn schedule_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two different leaf structures forced to one structural digest get their own templates:
+    /// the walk's cache takes a cached leaf only when its whole stream is equal, never by the
+    /// (non-cryptographic) digest alone. A third leaf of the first one's structure is a hit.
+    #[test]
+    fn a_digest_collision_gets_each_leaf_its_own_template() {
+        use super::super::super::instr::BaseOp;
+        let alu = |op, out: u64, x: u64, y: u64| Instr::BaseAlu {
+            op,
+            out: Addr(out),
+            a: Addr(x),
+            b: Addr(y),
+            c: Addr(0),
+            mult: 0,
+        };
+        let instrs = vec![
+            alu(BaseOp::Add, 10, 7, 8),
+            alu(BaseOp::Mul, 11, 7, 8),
+            alu(BaseOp::Add, 12, 7, 8),
+        ];
+        let leaves = [(0, 1, "add"), (1, 2, "mul"), (2, 3, "add")];
+        let absolute = vec![false; 16];
+        let mask = mult_mask();
+        let zeros = [0u32; 3];
+        // Each leaf's template id as derive makes it, alone.
+        let own: Vec<u128> = leaves
+            .iter()
+            .map(|&(lo, hi, label)| derive(&instrs[lo..hi], 0, 0, &absolute, &mask, label).0)
+            .collect();
+        assert_ne!(own[0], own[1], "two structures, two templates");
+        assert_eq!(own[0], own[2], "one structure, one template");
+        for forced in [None, Some(0xc011_1de5_u128)] {
+            FORCE_DIGEST.with(|f| f.set(forced));
+            let rom: Rom = Mutex::new(HashMap::new());
+            let dmap: DMap = Mutex::new(IdMap::default());
+            let mut new = 0;
+            let got = bodies_in(
+                &rom,
+                &dmap,
+                &mask,
+                &instrs,
+                &leaves,
+                &absolute,
+                (&zeros, &zeros, 0, 0),
+                &mut new,
+            );
+            FORCE_DIGEST.with(|f| f.set(None));
+            let (flat, _) = got.expect("the leaves' bodies");
+            assert_eq!(flat.bodies, own, "forced digest {forced:?}");
+            assert_eq!(new, 2, "derived once per structure (forced {forced:?})");
+            if forced.is_some() {
+                let d = dmap.lock().unwrap();
+                assert_eq!(d.len(), 1, "one bucket");
+                assert_eq!(d.values().next().unwrap().len(), 2, "two structures in it");
+            }
+        }
+    }
 
     fn statement_of(path: &std::path::Path) -> crate::block_whir::OwnedBlockStatement {
         let bytes = std::fs::read(path).expect("proof file");
