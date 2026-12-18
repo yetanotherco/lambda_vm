@@ -3905,7 +3905,7 @@ pub(crate) mod tests {
         }
         let next = std::sync::atomic::AtomicU64::new(start);
         let heavy = Mutex::new(());
-        let heavy_at = env_n("DBF_HEAVY_TABLES", 100) as usize;
+        let heavy_at = env_n("DBF_HEAVY_TABLES", 30) as usize;
         let tally = Mutex::new(Tally::default());
         let miss_fam = Mutex::new(HashMap::<&'static str, (usize, u64)>::new());
         let refusals = Mutex::new(HashMap::<String, usize>::new());
@@ -3929,9 +3929,14 @@ pub(crate) mod tests {
                         super::super::whir_block::GOV_SEEN_FOR_TEST.with(|g| g.borrow_mut().take());
                         // Statements of many tables emit tens of millions of instructions: one at a
                         // time (RSS).
-                        let tables: usize = f.rows.iter().map(|x| x.2).sum::<usize>()
-                            + f.runtime.iter().sum::<u64>() as usize / 2
-                            + f.private / 2;
+                        // The emission grows with the level-1 groups (each opens its own stack):
+                        // packings of one table a group (alone, gov, runs) about one a table.
+                        let n_tab: usize = f.rows.iter().map(|x| x.2).sum();
+                        let pages = f.runtime.iter().sum::<u64>() as usize + f.private;
+                        let tables = match f.pack {
+                            "alone" | "gov" | "runs" => n_tab,
+                            _ => n_tab / 4,
+                        } + pages / 16;
                         let _heavy = (tables > heavy_at).then(|| heavy.lock().unwrap());
                         let local: Rom = Mutex::new(frozen.clone());
                         let (r, misses) = with_const_log(|| {
