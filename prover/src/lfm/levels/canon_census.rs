@@ -2112,6 +2112,16 @@ fn designb_l2_leaf_rom() {
         .filter(|c| matches!(c.tag, "primary" | "up-r16" | "up-r12"))
         .collect();
     let legs = std::sync::atomic::AtomicUsize::new(0);
+    // The chain and table-term shapes the grid emits (census notes), to name what a block's missed
+    // body needs.
+    let grid_notes: Mutex<std::collections::BTreeSet<String>> = Mutex::new(Default::default());
+    let keep_notes = || {
+        let n = crate::lfm::designb_host::last_notes();
+        grid_notes.lock().unwrap().extend(
+            n.into_iter()
+                .filter(|t| t.starts_with("shift") || t.starts_with("term")),
+        );
+    };
     std::thread::scope(|sc| {
         for _ in 0..workers {
             sc.spawn(|| {
@@ -2158,6 +2168,16 @@ fn designb_l2_leaf_rom() {
                     let (instrs, marks) = l2.prog.expect("kept");
                     schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
                         .unwrap_or_else(|e| panic!("point {i} L2: {e}"));
+                    {
+                        let n = crate::lfm::designb_host::last_notes();
+                        let r0: Vec<&String> =
+                            n.iter().filter(|t| t.starts_with("shift r0")).collect();
+                        println!(
+                            "LEAFROM POINT {i} s{si:.3} rounds{:?} t{ti:.3} ov{ov:?}: L2 {r0:?}",
+                            r
+                        );
+                    }
+                    keep_notes();
                     let rounds2 = child.artifacts.rounds;
                     let bound2 = ChainKind::after(&child.artifacts);
                     let nat2 = {
@@ -2175,6 +2195,7 @@ fn designb_l2_leaf_rom() {
                         let (instrs, marks) = l3.prog.expect("kept");
                         schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
                             .unwrap_or_else(|e| panic!("point {i} L3 natural: {e}"));
+                    keep_notes();
                     }
                     for c in &l2cands {
                         let (p2, _, _, _) = canon_plan(2, &rows2, &nat2, &refs[&2], &spec, c);
@@ -2189,6 +2210,7 @@ fn designb_l2_leaf_rom() {
                         let (instrs, marks) = l3.prog.expect("kept");
                         schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
                             .unwrap_or_else(|e| panic!("point {i} L3: {e}"));
+                    keep_notes();
                     }
                 }
                 KEEP_LEGS.with(|x| x.set(false));
@@ -2216,6 +2238,23 @@ fn designb_l2_leaf_rom() {
                     .unwrap_or_else(|e| panic!("BLAKE3 len {len}: {e}"));
             }
         }
+    }
+    {
+        let notes = grid_notes.lock().unwrap();
+        let shifts: Vec<&String> = notes.iter().filter(|t| t.starts_with("shift r")).collect();
+        let weights: Vec<&String> = notes.iter().filter(|t| t.starts_with("shiftw")).collect();
+        let wide: Vec<&String> = notes
+            .iter()
+            .filter(|t| t.starts_with("term") && (t.contains("vars21") || t.contains("vars22")))
+            .collect();
+        println!(
+            "LEAFROM grid notes: {} shift claims shapes {:?} | {} shift weight shapes {:?} | terms at 2^21-22: {:?}",
+            shifts.len(),
+            shifts,
+            weights.len(),
+            weights,
+            wide
+        );
     }
     let held: std::collections::HashSet<u128> = rom
         .lock()
@@ -2292,11 +2331,39 @@ fn designb_l2_leaf_rom() {
                     let d =
                         schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom_b, &mask, true)
                             .unwrap_or_else(|e| panic!("{name} L{level}: {e}"));
+                    {
+                        let n = crate::lfm::designb_host::last_notes();
+                        let sh: Vec<&String> =
+                            n.iter().filter(|t| t.starts_with("shift r0")).collect();
+                        println!("LEAFROM SHAPES {name} L{level}: {sh:?}");
+                    }
                     if !d.new_detail.is_empty() {
                         println!(
                             "LEAFROM NEW {name} L{level}: {}",
                             d.new_detail.join(" | ")
                         );
+                        // The release bodies of a missed table term's label and size (+-10 %).
+                        let r = rom_b.lock().unwrap();
+                        for nb in &d.new_ids {
+                            let Some(Some(b)) = r.get(nb) else { continue };
+                            if !b.label.starts_with("emit_table_term") {
+                                continue;
+                            }
+                            let near: Vec<String> = release
+                                .values()
+                                .flatten()
+                                .filter(|x| {
+                                    x.label == b.label
+                                        && x.n_instrs * 10 >= b.n_instrs * 9
+                                        && x.n_instrs * 10 <= b.n_instrs * 11
+                                })
+                                .map(|x| x.describe())
+                                .collect();
+                            println!(
+                                "LEAFROM TERMNEAR {name} L{level}: missed {} | release {near:?}",
+                                b.describe()
+                            );
+                        }
                     }
                     let r = rom_b.lock().unwrap();
                     let mut by: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
