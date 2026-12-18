@@ -334,18 +334,20 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   its 42 entries — because a write states what it stores and a read has to be
   told what was there. In logUp a 16-tuple and a 24-tuple never cancel, so the
   two live on one `BusId` as independent balances, and the model carries two
-  channels under the one name. That is a tension to settle before an ensemble
-  holds either, since `Buses/Canonical.lean` keys on the name; neither is
-  registered in `modelChannels`, so nothing forces the question yet. Note also
+  channels: the read is named `MEMW_READ` and the write `MEMW`, because an
+  ensemble holds one channel per name, and `lean_diff` maps both to
+  `BusId::Memw`. Note also
   that the read's wire order is `output ++ input`, not the other way round. The
   `circuit` carries both obligations. **Soundness** turns the six equations and
   the two `IS_HALF` pulls into `RowSpec`. On every row, padding included, at most
   one of the three relations is selected and a keep-alive produces the value it
   consumed; on an active row, the token it consumes also sits strictly before
   the one it produces and no further back than 2³².
-  **Completeness** owes the equations back from an honest row. Only `IS_HALF`
-  carries a guarantee here — `REG` and `MEMW` are balance-only buses, so
-  soundness takes nothing from them. What the proofs do **not** cover is
+  **Completeness** owes the equations back from an honest row. `IS_HALF`
+  bounds the step, and `REG` says the token consumed holds two words, which a
+  keep-alive hands on; off a keep-alive the value is the requester's, and that
+  it is two words is assumed of the row (`RequestIsWords`), the requesters not
+  being modelled. `MEMW` is a balance-only bus. What the proofs do **not** cover is
   `MAX_ROWS_TOTAL`, **a verifier constant rather than a constraint**:
   `timestamps_do_not_wrap` states it as an implication so a reader sees exactly
   what has to hold outside the circuit — the AIR has no column counting rows.
@@ -355,6 +357,83 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   a row from naming a register no REGISTER row opened is the `REG` balance. Like
   `register.toml`, **`memw_r.toml` exists only in PR #1049**; the vendored spec
   and `spec/main` describe an architecture the prover no longer has.
+- `LambdaVM/Tables/Cpu.lean`, with `Buses/Cpu32.lean`, `Buses/MemoryOp.lean`
+  and `Buses/Ecall.lean` — the CPU row of `cpu.rs`: 42 columns, the 41
+  constraints of `constraints/cpu.rs`, 24 interactions, sound and complete.
+  `RowSpec` says the row runs the program's instruction at its `pc`
+  (`fetched`, from `DECODE` and `DecodeCore.pack_inj`), what `arg2` is, that
+  `ADD`/`SUB` are the sum and difference modulo `2^64`, that an `ALU` row
+  carries `Alu.Guarantees`, that a jump's link is `pc + length`, that
+  `branch_cond` is a bit, and what `next_pc` is on both sides of it. The row
+  assumes nothing. That the values it reads are words comes from `REG`, whose
+  guarantee is that a token's value is two words on every register but the
+  `pc`'s; the row owes the same of what it writes, which is checked halves or
+  `MEMORY`'s answer. Slot 1 reads the `pc` on `AUIPC` and `JAL`, and there the
+  range of `rv1` is a fact about the chain, so `ADD`/`SUB` take it as a
+  premise. Two hypotheses on the program stand in for the decoder, which is
+  not modelled (`Shape`): a branch entry is a jump or compares through
+  `EQ`/`LT`, without which `branch_cond` is only a halfword, and a
+  conditional branch writes no register and reads no `pc`. `MEMORY` grants
+  that its answer is two words and nothing else, `CPU32` and `ECALL` nothing,
+  until their tables are modelled, so the row says nothing of a loaded value,
+  a `*W` result or a call.
+- `LambdaVM/Buses/TokenChain.lean` and `Buses/RegChain.lean` — what balance on
+  `REG` means. `TokenChain` is pure counting, with no circuit: if the tokens
+  produced are the tokens consumed, every access stays on its register and
+  moves a clock forward, and each register has one initial token, then
+  **the token an access consumes is the latest produced before it**
+  (`consumes_latest`), and a register's final token is its last
+  (`final_latest`). So a read returns the last write. `RegChain` instantiates
+  the register and the clock for `REG` messages; the clock is the timestamp
+  with the sentinel `pc` counted later, because HALT consumes and produces at
+  one timestamp. `lawful_of_step` and `lawful_bridge` are what a chip owes, and
+  `CPU.slot1_lawful`, `slot2_lawful`, `slotD_lawful` and `pc_lawful` pay it for
+  a CPU row. `RegChain.read_sees_last_write` starts from Clean's
+  `BalancedInteractions` instead of a permutation: on a bus whose
+  multiplicities are bits the two are the same (`perm_of_balanced`). What it
+  still asks for is the bus's interactions sorted into initial tokens,
+  accesses and final tokens, and each of the four tables on the bus says what
+  its rows contribute: `CPU.reg_tokens`, `HALT.reg_tokens`, and
+  `REGISTER.reg_tokens` and `MEMW_R.reg_tokens` in `Ensembles/RegTokens.lean`,
+  with `CPU.regAccesses_lawful`, `HALT.bridge_lawful` and
+  `MEMW_R.access_lawful`.
+- `LambdaVM/Ensembles/RegFile.lean` — the four tables on `REG` put together.
+  `read_sees_last_write`: in a proof whose rows meet their specs and whose
+  `REG` bus balances, every access consumes the latest token produced on its
+  register before it. It holds in any ensemble with no other table on `REG`,
+  so a larger one reuses it as is. A row's tokens are sorted into initial
+  tokens, accesses, final tokens and *loops* (tokens a row both produces and
+  consumes: REGISTER's padding, and a HALT row fed the sentinel), so nothing
+  is asked of `next_pc`. Assumed: produced timestamps are below `2^61` (CPU's
+  are a preprocessed column; MEMW_R's and HALT's are tied to it by `MEMW` and
+  `ECALL`, which have no table yet), and REGISTER's initial tokens are one a
+  register (its register column is preprocessed). `ensemble` holds the
+  four tables.
+- `LambdaVM/Tables/CpuRow.lean` and `Ensembles/Machine.lean` — the machine:
+  CPU in one ensemble with the eight static providers (`DECODE`'s among
+  them), the seven chips (LT, EQ, SHIFT, BYTEWISE, MUL, DVRM, BRANCH),
+  REGISTER, MEMW_R and HALT. `tableSoundness` holds, so
+  `cpu_rows_correct`: in a proof whose constraints hold and whose buses
+  balance, **every CPU row meets `CPU.RowSpec`**, with no register value
+  assumed. `REG` is finished one timestamp at a time: a row that reads a
+  register receives on `REG` and owes on it, and what it owes at a timestamp
+  follows from the guarantee of the token it consumed at an earlier one, which
+  a whole-channel order cannot say and a split into finitely many named
+  classes cannot either. `BRANCH` finishes last, since `branch_cond` is a bit
+  only once `ALU` has compared two values `REG` says are words; the stage
+  never needs that, because a pull that is not a count is granted nothing.
+  `CpuRow.lean` holds the row's requirements one at a time, each from the
+  constraints and the guarantees it needs, which is what the finishing order
+  consumes. `read_sees_last_write` is `RegFile`'s, read at this ensemble.
+  What the witness is assumed to satisfy is what the AIR does not check:
+  CPU's timestamps and REGISTER's columns are preprocessed, and of MEMW_R that
+  the values its requesters send are words and that a row's step does not
+  wrap the field. `MEMORY`, `CPU32`, `ECALL` and `MEMW` have no table yet, so
+  in this ensemble nothing answers on them and a balanced witness has no
+  load, store, `*W` instruction or call.
+- `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
+  interactions, so there is nothing to prove of a row. It is here for the
+  differential check and for the `pc` bridge the chain needs.
 
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
