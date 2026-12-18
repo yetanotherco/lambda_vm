@@ -73,13 +73,17 @@ fn split(raw: &[Vec<Instr>]) -> Vec<SealedPiece> {
     let mut buf = Vec::new();
     for instrs in raw {
         let mut writes = 0u64;
+        let mut past = first;
         for i in instrs {
             buf.clear();
             i.writes_into(&mut buf);
             writes += buf.len() as u64;
+            past = buf.iter().fold(past, |p, a| p.max(a.0 + 1));
         }
-        let end = first + writes;
-        let mut reads = vec![0u64; writes as usize];
+        // A front under witness multiplicities holds the sink, address 0, which no instruction
+        // writes: its addresses run to its last write.
+        let end = (first + writes).max(past);
+        let mut reads = vec![0u64; (end - first) as usize];
         let mut outside: BTreeMap<u64, u64> = BTreeMap::new();
         for i in instrs {
             buf.clear();
@@ -1554,27 +1558,16 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
     let w = whole_level1(31);
     // `whole_level1`'s statement and format: the ungoverned fixture's.
     let (elf, statement) = super::whir_block::words_tests::level_1_fixture_statement_ungoverned();
-    let entries: Vec<super::wlfm::DigestedTable<'_>> = w
-        .tables
-        .iter()
-        .zip(&w.points)
-        .zip(&w.values)
-        .map(
-            |((&(table, num_vars, _), point), values)| super::wlfm::DigestedTable {
-                table,
-                num_vars,
-                point,
-                values,
-            },
-        )
-        .collect();
-    let digest = super::wlfm::digested_columns_digest(&w.artifacts.program_id, &entries)
-        .expect("the digest");
+    // The digest the leg publishes, by the host's rule (`digest_of_values`: the send counts left
+    // out under witness multiplicities, as the leg leaves them out).
+    let digest_words =
+        super::wlfm::digest_of_values(&w.artifacts, &w.tables, &w.points, &w.values)
+            .expect("the digest");
     let top = w.plan.top_layout().total();
     let mut words: Vec<(u32, super::LfmWord)> = (0..top)
         .map(|i| (i as u32, super::word::base_word(FE::zero())))
         .collect();
-    for (k, word) in super::wlfm::digest_words(&digest).into_iter().enumerate() {
+    for (k, word) in digest_words.into_iter().enumerate() {
         words.push(((top + k) as u32, word));
     }
     let proof = super::wlfm::WlfmProof {
