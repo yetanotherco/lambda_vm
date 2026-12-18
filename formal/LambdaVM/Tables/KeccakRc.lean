@@ -39,7 +39,7 @@ the table here has all 32 rows. A puller learns `round < 32` and that the bytes 
 round`'s, which is `0` past the last round; that some other check rejects a 25th round is not
 this table's to claim.
 
-## The multiplicity is unbounded, and that is the prover's problem, not this table's
+## The multiplicity is unbounded, and that is the puller's problem, not this table's
 
 `μ` is a `BaseField` with no range check, in both specs, and `keccak_rc.rs` sends
 `Multiplicity::Column(cols::MU)` without one either. A static channel is only ever pulled, so
@@ -50,7 +50,8 @@ to whoever pulls. See README, "Counted pulls".
 
 namespace LambdaVM.KeccakRc
 
-/-- The round constants of Keccak-f[1600], `executor/src/vm/instruction/execution.rs:1315`. -/
+/-- The round constants of Keccak-f[1600]: `KECCAK_RC` in
+`executor/src/vm/instruction/execution.rs`. -/
 def rcConst : List ℕ :=
   [ 0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000
   , 0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009
@@ -109,38 +110,26 @@ def table : StaticLookupChannel (F p) Msg where
     ⟨(m.round : F p), (m.rc0 : F p), (m.rc1 : F p), (m.rc2 : F p), (m.rc3 : F p),
      (m.rc4 : F p), (m.rc5 : F p), (m.rc6 : F p), (m.rc7 : F p)⟩
   Guarantees m :=
-    ∃ r < numRows,
-      m.round.val = r ∧
-      m.rc0.val = rcByte r 0 ∧ m.rc1.val = rcByte r 1 ∧
-      m.rc2.val = rcByte r 2 ∧ m.rc3.val = rcByte r 3 ∧
-      m.rc4.val = rcByte r 4 ∧ m.rc5.val = rcByte r 5 ∧
-      m.rc6.val = rcByte r 6 ∧ m.rc7.val = rcByte r 7
+    m.round.val < numRows ∧
+      m.rc0.val = rcByte m.round.val 0 ∧ m.rc1.val = rcByte m.round.val 1 ∧
+      m.rc2.val = rcByte m.round.val 2 ∧ m.rc3.val = rcByte m.round.val 3 ∧
+      m.rc4.val = rcByte m.round.val 4 ∧ m.rc5.val = rcByte m.round.val 5 ∧
+      m.rc6.val = rcByte m.round.val 6 ∧ m.rc7.val = rcByte m.round.val 7
   guarantees_iff := by
+    have cast {x : F p} {n : ℕ} (h : x.val = n) : (n : F p) = x := h ▸ ZMod.natCast_zmod_val x
+    have val (r i : ℕ) : (((rcByte r i : ℕ) : F p)).val = rcByte r i :=
+      val_natCast_of_lt_two_pow_40 (lt_of_lt_of_le (rcByte_lt r i) (by norm_num))
     rintro ⟨round, rc0, rc1, rc2, rc3, rc4, rc5, rc6, rc7⟩
     simp only [List.mem_map, mem_rows_iff, Msg.mk.injEq]
     constructor
-    · rintro ⟨r, hr, hround, h0, h1, h2, h3, h4, h5, h6, h7⟩
-      refine ⟨rowOf r, ⟨r, hr, rfl⟩, ?_⟩
-      simp only [rowOf]
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-      · rw [← hround]; exact ZMod.natCast_zmod_val round
-      · rw [← h0]; exact ZMod.natCast_zmod_val rc0
-      · rw [← h1]; exact ZMod.natCast_zmod_val rc1
-      · rw [← h2]; exact ZMod.natCast_zmod_val rc2
-      · rw [← h3]; exact ZMod.natCast_zmod_val rc3
-      · rw [← h4]; exact ZMod.natCast_zmod_val rc4
-      · rw [← h5]; exact ZMod.natCast_zmod_val rc5
-      · rw [← h6]; exact ZMod.natCast_zmod_val rc6
-      · rw [← h7]; exact ZMod.natCast_zmod_val rc7
-    · rintro ⟨m, ⟨r, hr, rfl⟩, hround, h0, h1, h2, h3, h4, h5, h6, h7⟩
-      subst hround; subst h0; subst h1; subst h2; subst h3
-      subst h4; subst h5; subst h6; subst h7
-      refine ⟨r, hr, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-      · exact val_natCast_of_lt_two_pow_40
-          (by simp only [rowOf]; simp only [numRows] at hr; omega)
-      all_goals
-        exact val_natCast_of_lt_two_pow_40
-          (by simp only [rowOf]; exact lt_of_lt_of_le (rcByte_lt r _) (by norm_num))
+    · rintro ⟨hr, h0, h1, h2, h3, h4, h5, h6, h7⟩
+      exact ⟨rowOf round.val, ⟨_, hr, rfl⟩, cast rfl, cast h0, cast h1, cast h2, cast h3,
+        cast h4, cast h5, cast h6, cast h7⟩
+    · rintro ⟨_, ⟨r, hr, rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      have hr' : ((r : ℕ) : F p).val = r :=
+        val_natCast_of_lt_two_pow_40 (by simp only [numRows] at hr; omega)
+      simp only [rowOf, hr', val]
+      exact ⟨hr, trivial, trivial, trivial, trivial, trivial, trivial, trivial, trivial⟩
 
 /-- The channel a puller names. One bus in this namespace, so it is `KeccakRc.channel`,
 the way `Branch.channel` is -- not the `areBytesTable`/`AreBytes` pairing of
