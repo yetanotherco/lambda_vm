@@ -87,6 +87,13 @@ const GIANT_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
 } else {
     20
 };
+/// Design A7 (PoC): an evaluated fixed join of two place leaves (the Pair's two-leaf chain,
+/// `ZF_A7_TWOLEAF=1`): the giant's ordered cuts, the evaluated final's level shape.
+const TWOLEAF_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
+    22
+} else {
+    21
+};
 const CEILING_FLAG: u8 = 1;
 const COMMITTED_FLAG: u8 = 2;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
@@ -703,7 +710,9 @@ impl FixedKeyEntry {
     }
 
     pub(crate) fn version(&self) -> u8 {
-        if !self.leaf_cuts.is_empty() {
+        if !self.leaf_cuts.is_empty() && !self.committed_final() {
+            TWOLEAF_KEY_VERSION
+        } else if !self.leaf_cuts.is_empty() {
             GIANT_KEY_VERSION
         } else if self.ceiling {
             if self.committed_final() {
@@ -807,9 +816,10 @@ impl FixedKeyEntry {
         let ceiling = super::route2_fixed::INTEGRATED_FIXED_SUITE
             && matches!(version, CEILING_KEY_VERSION | EVALUATED_CEILING_KEY_VERSION);
         let giant = super::route2_fixed::INTEGRATED_FIXED_SUITE && version == GIANT_KEY_VERSION;
+        let twoleaf = super::route2_fixed::INTEGRATED_FIXED_SUITE && version == TWOLEAF_KEY_VERSION;
         let committed_exact = super::route2_fixed::INTEGRATED_FIXED_SUITE
             && (version == COMMITTED_KEY_VERSION || giant);
-        if version != KEY_VERSION && !committed_exact && !ceiling {
+        if version != KEY_VERSION && !committed_exact && !ceiling && !twoleaf {
             return Err(format!(
                 "fixed-key entry version {version}, expected {KEY_VERSION}"
             ));
@@ -926,7 +936,7 @@ impl FixedKeyEntry {
                 b => return Err(format!("a level-shape flag byte {b}")),
             }
         };
-        let leaf_cuts = if giant {
+        let leaf_cuts = if giant || twoleaf {
             let n = get_count(&mut r, MAX_GROUPS + 1, "fixed leaf cuts")?;
             let cuts = (0..n)
                 .map(|_| get_u32(&mut r).map(|cut| cut as usize))

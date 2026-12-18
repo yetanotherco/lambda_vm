@@ -250,6 +250,7 @@ fn giant_leaf_poc() -> Result<(), String> {
             .map(str::parse)
             .collect::<Result<Vec<usize>, _>>()
             .map_err(|e| e.to_string())?,
+        Err(std::env::VarError::NotPresent) if super::twoleaf::on() => Vec::new(),
         Err(std::env::VarError::NotPresent) => join::Block::from_env()?.cuts.to_vec(),
         Err(e) => return Err(e.to_string()),
     };
@@ -362,7 +363,10 @@ fn prove_block(
     cache: &mut LeafCache,
     mut resident: Option<(&session::Peer, &mut join::JoinCache)>,
 ) -> Result<(), String> {
-    if join_path.is_some() && (selection.is_some() || cuts != join::Block::from_env()?.cuts) {
+    if join_path.is_some()
+        && !super::twoleaf::on()
+        && (selection.is_some() || cuts != join::Block::from_env()?.cuts)
+    {
         return Err("the joined run requires the enrolled leaves in order".into());
     }
     let (format, options, block_options) = default_block_base()?;
@@ -461,6 +465,14 @@ fn prove_block(
         println!("GIANT CHIP ordinary={ordinary:?} fixed={fixed:?}");
     }
 
+    // Design A7: the place rule's two leaves when no cut is named.
+    let auto_cuts;
+    let cuts: &[usize] = if super::twoleaf::on() && cuts.is_empty() {
+        auto_cuts = super::twoleaf::cuts(&plan)?;
+        &auto_cuts
+    } else {
+        cuts
+    };
     let plan = plan.with_fixed_leaf_cuts(cuts)?;
     if let Some(path) = join_path {
         let base_chains = chains(&base.proof, &base.prepared);
@@ -486,6 +498,9 @@ fn prove_block(
                 timed_leaf(&plan, &snapshot.0, cuts, leaf, 0, budget, cache)
             })?
         };
+        if super::twoleaf::on() {
+            return join::prove_twoleaf(&plan, &statement, leaves, path, started, base_chains);
+        }
         join::prove(
             &plan,
             &statement,
@@ -745,6 +760,13 @@ fn prove_waves(
             let stderr = log.try_clone().map_err(|e| e.to_string())?;
             Some(
                 worker_command()?
+                    .env(
+                        "GIANT_CUTS",
+                        cuts.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )
                     .env("GIANT_WORKER", work)
                     .env("GIANT_PROVE", peer.to_string())
                     .stdout(log)

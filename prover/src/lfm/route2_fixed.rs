@@ -418,6 +418,18 @@ pub fn build_fixed_key_entry(
     let format = BlockFormat::DEFAULT;
     check_key_build_environment()?;
     let t = std::time::Instant::now();
+    // Design A7 (PoC): the two-leaf entry under its word (an evaluated file only).
+    if crate::lfm::levels::twoleaf::on() && !file.committed_final() {
+        let entry = crate::lfm::route2_key_build::build_twoleaf_entry(
+            elf,
+            &format,
+            &file.statement,
+            c,
+            block,
+        )?;
+        crate::lfm::last_level::fixed_file_body(&file.last_level, entry.compression)?;
+        return Ok(finished_key(entry, t));
+    }
     // The entry's compression is the c5w3 selector's, recomputed from S0's chain asked for the
     // requested profile (`build_entry`: a disagreement with the file's claim `c` is refused); the
     // file's inner final must name the same.

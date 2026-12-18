@@ -587,6 +587,42 @@ pub(super) fn build_giant_entry(
     Ok(entry)
 }
 
+/// Design A7 (PoC): the two-leaf entry of S0's tuple (version 21): the place cuts and the chain
+/// from [`crate::lfm::levels::twoleaf::derive`], the evaluated final.
+pub(super) fn build_twoleaf_entry(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    s0: &crate::block_whir::OwnedBlockStatement,
+    compression: crate::lfm::last_level::ProofCompression,
+    block: u64,
+) -> Result<crate::lfm::route2_key::FixedKeyEntry, String> {
+    let cuts = std::cell::RefCell::new(Vec::new());
+    let (mut entry, _) = build_entry_with_chain(
+        elf,
+        format,
+        s0,
+        Some(compression),
+        false,
+        false,
+        &[],
+        block,
+        b"cli fixed-key two-leaf",
+        || {
+            let (chain, made) = crate::lfm::levels::twoleaf::derive(
+                elf,
+                format,
+                s0.view(),
+                compression.requested(),
+            )?;
+            *cuts.borrow_mut() = made;
+            Ok(chain)
+        },
+    )?;
+    entry.leaf_cuts = cuts.into_inner();
+    super::whir_block::validate_fixed_leaf_cuts(&entry.leaf_cuts, s0.groups.len())?;
+    Ok(entry)
+}
+
 fn derive_giant_entry_chain(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
@@ -721,6 +757,17 @@ pub(crate) fn load_entry(
                 compression.requested(),
                 e.committed_final(),
             )
+        } else if !e.committed_final() {
+            // Design A7: the two-leaf chain; its place cuts are the rule's, never the entry's.
+            let (chain, cuts) =
+                levels::twoleaf::derive(elf, format, s0.view(), compression.requested())?;
+            if cuts != e.leaf_cuts {
+                return Err(format!(
+                    "the entry's leaf cuts {:?} are not the place rule's {cuts:?} (KEY MISMATCH)",
+                    e.leaf_cuts
+                ));
+            }
+            Ok(chain)
         } else {
             derive_giant_entry_chain(elf, format, s0.view(), &e.leaf_cuts, compression)
         }

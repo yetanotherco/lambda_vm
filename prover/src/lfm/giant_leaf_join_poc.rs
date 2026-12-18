@@ -37,6 +37,10 @@ impl Block {
                 height: 26622548,
                 cuts: &[0, 36, 57, 68, 79, 91],
             }),
+            _ if super::super::twoleaf::on() => Ok(Self {
+                height: 0,
+                cuts: &[],
+            }),
             _ => Err("GIANT_BLOCK must name 26617684 or 26622548".into()),
         }
     }
@@ -288,6 +292,111 @@ pub(super) fn prove(
         }
     }
     Err("the fixed join has no final wrap".into())
+}
+
+/// Design A7 (PoC): the two place leaves' fixed join at level 2, then the fixed chain from
+/// level 3 to the evaluated final ([`super::super::twoleaf`]); each stage timed, the file written.
+pub(super) fn prove_twoleaf(
+    plan: &WhirBlockPlan,
+    statement: &OwnedBlockStatement,
+    leaves: Vec<(WlfmChild, WlfmProof)>,
+    out: &Path,
+    started: Instant,
+    base_chains: usize,
+) -> Result<(), String> {
+    use super::super::twoleaf;
+    let join_started = Instant::now();
+    let before = Fallbacks::read();
+    let leaf_chains: Vec<_> = leaves
+        .iter()
+        .map(|(_, p)| chains(&p.proof, &p.prepared))
+        .collect();
+    let children: Vec<_> = leaves.iter().map(|(child, _)| child).collect();
+    let stage = Instant::now();
+    let program = twoleaf::join_program(plan, &children)?;
+    let emit_secs = stage.elapsed().as_secs_f64();
+    let stage = Instant::now();
+    let pre = twoleaf::prepare_join(plan, &program, REQUESTED)?;
+    let prepare_secs = stage.elapsed().as_secs_f64();
+    let stage = Instant::now();
+    let arenas = leaves
+        .iter()
+        .map(|(child, proof)| wlfm_leg_arena(child, proof))
+        .collect::<Result<Vec<_>, _>>()?;
+    let arena_secs = stage.elapsed().as_secs_f64();
+    let stage = Instant::now();
+    let mut level = commit_level_staged(pre, twoleaf::JOIN_LEVEL, Clock::default())?;
+    let commit_secs = stage.elapsed().as_secs_f64();
+    let stage = Instant::now();
+    let filled = wlfm::execute_and_fill(&program, &arenas, level.artifacts.hasher)?;
+    let fill_secs = stage.elapsed().as_secs_f64();
+    let stage = Instant::now();
+    let mut proof = wlfm::prove_wlfm_traces_as(&level, filled, true, WlfmProving::Streamed)?;
+    let prove_secs = stage.elapsed().as_secs_f64();
+    let join_chains = chains(&proof.proof, &proof.prepared);
+    let rows = program.instrs.len();
+    println!(
+        "A7 JOIN secs={:.3} instrs={rows} chains={join_chains} polys={:?} emit={emit_secs:.3} prepare={prepare_secs:.3} arena={arena_secs:.3} commit={commit_secs:.3} execute_fill={fill_secs:.3} prove={prove_secs:.3}",
+        join_started.elapsed().as_secs_f64(),
+        level.artifacts.sizes,
+    );
+    before.report("join");
+    drop((leaves, arenas, program));
+    let mut upper_chains = Vec::new();
+    let mut upper_secs = Vec::new();
+    for index in twoleaf::JOIN_LEVEL + 1..=MAX_LEVELS {
+        let level_started = Instant::now();
+        let before = Fallbacks::read();
+        let child = child_of_build(plan, &level, index - 1);
+        let stage = Instant::now();
+        let (program, pre) = twoleaf::prepare_upper(&child, index, REQUESTED)?;
+        let prepare_secs = stage.elapsed().as_secs_f64();
+        let arenas = [wlfm_leg_arena(&child, &proof)?];
+        drop(level);
+        let stage = Instant::now();
+        level = commit_level_staged(pre, index, Clock::default())?;
+        let commit_secs = stage.elapsed().as_secs_f64();
+        let stage = Instant::now();
+        let last_budget = LastLevelBudget::raise(level.artifacts.prep);
+        proof = execute(&program, &level, &arenas)?;
+        drop(last_budget);
+        let prove_secs = stage.elapsed().as_secs_f64();
+        let count = chains(&proof.proof, &proof.prepared);
+        upper_chains.push(count);
+        upper_secs.push(commit_secs + prove_secs);
+        println!(
+            "A7 LEVEL index={index} prep={:?} secs={:.3} prepare_emit={prepare_secs:.3} commit={commit_secs:.3} fill_prove={prove_secs:.3} chains={count}",
+            level.artifacts.prep,
+            level_started.elapsed().as_secs_f64(),
+        );
+        before.report(&format!("level={index}"));
+        if !twoleaf::more(REQUESTED, index, &level) {
+            let compression = chain_compression(REQUESTED, &level.artifacts);
+            let body = last_level::encode_wrap(plan, &level.artifacts, &proof, &[])?;
+            let file = BlockLevelsFile {
+                statement: statement.clone(),
+                last_level: last_level::fixed_file(compression, &body)?,
+            };
+            let bytes = file.to_fixed_published_bytes(compression)?;
+            write(out, &bytes)?;
+            BlockLevelsFile::from_fixed_published(&read(out)?, Some(compression))?;
+            let m = base_chains
+                + join_chains
+                + leaf_chains.iter().sum::<usize>()
+                + upper_chains.iter().sum::<usize>();
+            println!(
+                "A7 CHAIN levels={index} M={m} base={base_chains} leaves={leaf_chains:?} join={join_chains} upper={upper_chains:?} upper_secs={upper_secs:?}"
+            );
+            println!(
+                "A7 FILE compression={} bytes={} driver_secs={:.3}",
+                compression.word(),
+                bytes.len(),
+                started.elapsed().as_secs_f64(),
+            );
+            return Ok(());
+        }
+    }
+    Err("two leaves: no final level".into())
 }
 
 fn catalog_root() -> Result<crate::lfm::route2_key_catalog::CatalogDigest, String> {
