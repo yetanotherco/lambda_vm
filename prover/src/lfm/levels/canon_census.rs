@@ -2044,7 +2044,14 @@ fn designb_l2_leaf_rom() {
     let full_log = full.trailing_zeros();
     let ref_rounds = natural_build.artifacts.b3l.rounds.clone();
     let n0 = ref_rounds.iter().filter(|&&r| r == full).count();
-    let ladder = spec.scales.clone();
+    // The release grid: the up-front ladder's rungs to 8x (CANON3_TOTAL's rungs past it are a
+    // block side matter: a grid point at 2^24 x the reference is no release leg).
+    let ladder: Vec<f64> = spec
+        .scales
+        .iter()
+        .copied()
+        .filter(|&s| s <= 8.0 + 1e-9)
+        .collect();
     let q: u32 = std::env::var("ROM_Q")
         .ok()
         .map_or(15, |v| v.parse().expect("q"));
