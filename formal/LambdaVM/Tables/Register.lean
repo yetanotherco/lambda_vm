@@ -17,7 +17,7 @@ timestamp is committed.
 
 ## The AIR is empty, and that is the whole shape of this chip
 
-`table_airs.rs:239` builds REGISTER with `EmptyConstraints`. There is no polynomial to satisfy:
+`create_register_air` in `prover/src/table_airs.rs` builds REGISTER with `EmptyConstraints`. There is no polynomial to satisfy:
 what this chip does is open and close the `REG` chain. It pushes `(reg, 1, init)` -- the
 register's value at timestamp 1, before anything ran -- and pulls `(reg, t, fini)` for the
 value at the end, where `t` is the committed timestamp on every row but the PC's, and the
@@ -26,7 +26,8 @@ constant `final_pc_ts` on the PC's.
 So there is no `circuit` here, for the same reason as in `Tables/Decode.lean`: soundness over
 an empty constraint set is `True`, and writing it would assert nothing. What the model states
 is the table's shape and the three interactions, and `lean_diff_register` differentiates the
-interactions against `register.rs:279`.
+interactions against `register.rs:279`, and `traceRow` against `generate_trace`, cell by cell,
+on the register file `Export.lean` builds.
 
 ## What binds INIT and FINI
 
@@ -48,8 +49,6 @@ order of `Row` and so the column order of the export.
 -/
 
 namespace LambdaVM.REGISTER
-
-open LambdaVM.Reg (channelC)
 
 /-- The 34 logical registers: `x0`-`x31`, `x254`, `x255`. -/
 def numRegisters : ℕ := 34
@@ -77,7 +76,7 @@ theorem registerOfRow_lt {row : ℕ} (h : row < numRegisters) : registerOfRow ro
   split_ifs <;> omega
 
 /-- Distinct rows name distinct registers: the row-to-register map is injective on the table's
-own rows. Without this the three interactions of two rows could collide and cancel. -/
+own rows, so each register has one initial token and one final token in the table. -/
 theorem registerOfRow_injective {a b : ℕ} (ha : a < numRegisters) (hb : b < numRegisters)
     (h : registerOfRow a = registerOfRow b) : a = b := by
   simp only [registerOfRow, numRegisters] at *
@@ -183,7 +182,7 @@ theorem traceRow_of_ge {init fini : ℕ → ℕ} {finalTs : ℕ → Option ℕ} 
   have : ¬ row < numRegisters := by omega
   simp only [traceRow, this, reduceIte]
 
-/-- `is_pc` is a `Bit`, which `register.toml` types it and **no constraint enforces**: the
+/-- `is_pc` is a `Bit`, as `register.toml` types it, and **no constraint enforces** that: the
 column is preprocessed, and `preprocessed_columns` writes `row == 33`. The two multiplicities
 `is_pc` and `1 - is_pc` are complementary because of this, not because the AIR says so. -/
 theorem traceRow_isPc_isBool (init fini : ℕ → ℕ) (finalTs : ℕ → Option ℕ) (row : ℕ) :
@@ -204,7 +203,7 @@ theorem traceRow_isPc_eq_one_iff (init fini : ℕ → ℕ) (finalTs : ℕ → Op
     rw [hz]
     simp [hpc, (zero_ne_one : (0 : F p) ≠ 1)]
 
-/-- `reg` is a `Byte`, which `register.toml` types it and no constraint enforces either. -/
+/-- `reg` is a `Byte`, as `register.toml` types it, and no constraint enforces that either. -/
 theorem traceRow_offset_lt (init fini : ℕ → ℕ) (finalTs : ℕ → Option ℕ) (row : ℕ) :
     (traceRow init fini finalTs row).offset.val < 256 := by
   by_cases h : row < numRegisters

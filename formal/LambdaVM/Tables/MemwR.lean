@@ -136,7 +136,7 @@ def ts (r : Var Row (F p)) : Expression (F p) := r.ts0 + 4294967296 * r.ts1
 /-- `prev = T − 1 − step[0] − 2^16·step[1]`, the timestamp of the token this row consumes. -/
 def prevTs (r : Var Row (F p)) : Expression (F p) := ts r - 1 - r.d0 - 65536 * r.d1
 
-/-- The 16-element `MEMW` request a row stands for (`register_residual.rs:84`): a register
+/-- The 16-element `MEMW` request a row stands for (`register_residual.rs`'s `bus_interactions`): a register
 address, the new value in the first two of the eight words, and `write2` set because a
 register is two words wide. -/
 def req (r : Var Row (F p)) : Var Memw.Req (F p) :=
@@ -284,6 +284,17 @@ def RowSpec (r : Row (F p)) : Prop :=
   IsBool r.muRead ∧ IsBool r.muWrite ∧ IsBool r.muKeep ∧ IsBool (mu r) ∧
   (r.muKeep ≠ 0 → r.old0 = r.val0 ∧ r.old1 = r.val1) ∧
   (mu r ≠ 0 → ∃ s : ℕ, 1 ≤ s ∧ s ≤ maxStep ∧ tsVal r = prevTsVal r + (s : F p))
+
+/-- A row is a read, a write or a keep-alive and never two: the three flags, as naturals, add
+to at most one. This is the claim `RowSpec`'s docstring reads off `IsBool (mu r)`, stated. -/
+theorem flags_onehot {r : Row (F p)} (h : RowSpec r) :
+    r.muRead.val + r.muWrite.val + r.muKeep.val ≤ 1 := by
+  obtain ⟨h0, h1, h2, hs, -⟩ := h
+  refine onehot_of_isBool h0 h1 h2 ?_
+  have e : (1 - r.muRead - r.muWrite - r.muKeep : F p) = 1 - mu r := by
+    simp only [mu]; ring
+  rw [e]
+  rcases hs with hs | hs <;> rw [hs] <;> simp [IsBool]
 
 /-- **What an honest active row establishes.** The shared half of both proofs: soundness
 derives `Honest` from the equations and the two `IS_HALF` pulls and then runs this;

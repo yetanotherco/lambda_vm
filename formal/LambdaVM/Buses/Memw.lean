@@ -11,9 +11,12 @@ public import Clean.Air.CountedChannel
 # MEMW bus (`BusId::Memw`)
 
 A word-granular memory request. `prover/src/tables/register_residual.rs` is its **only**
-receiver, so modelling that chip is what gives this bus an answerer. In `main` eleven chips
+receiver, so modelling that chip is what gives this bus an answerer. Eleven modules build a
 send on it: `arith256`, `blake2b`, `bswap64`, `copy_w`, `cpu32`, `ecrec`, `fp381`, `halt`,
-`jumpdest`, `keccak_w` and `sha256`. This branch predates `blake2b`, so it has ten.
+`jumpdest`, `keccak_w` and `sha256`. More tables send through their helpers --
+`arith256_wide` and `arith256_div` through `arith256`'s, `bn254` through `fp381`'s -- and
+`ecrec` also puts non-register requests on the bus (`is_register = 0`, `write8`), which
+`ecrec_w` rewrites; the register requests are the sub-shape `register_residual.rs` answers.
 
 ## Two shapes under one tag
 
@@ -23,16 +26,23 @@ spelled the same way, and those two are the only repeated tags among the file's 
 40 distinct tags. A write states what it stores and needs nothing back; a read has to be told
 what was there.
 
-In logUp a 16-tuple and a 24-tuple can never cancel against each other, so the two shapes
-coexist on one `BusId` as two independent balances. The model therefore carries two channels,
-`readChannel` and `writeChannel`, mirroring the two signatures.
+The two shapes do not cancel against each other, but not because their lengths differ: the
+fingerprint has no length term, so a 24-tuple whose last eight elements are zero would match
+its 16-element prefix. What separates them is element 8, which is `1` on a read (the write
+message's `is_register`, behind the eight-word output) and the value's fifth word on a write.
+`PINNED_TWO_LENGTH_BUSES` in `prover/src/tables/air_index_sweep_tests.rs` pins exactly that.
+The model carries two channels, `readChannel` and `writeChannel`, mirroring the two
+signatures.
 
 An `Ensemble` holds one channel per name, so the read is named `MEMW_READ` and the write keeps
-`MEMW`. Both are the prover's `BusId::Memw`; `lean_diff.rs` maps the two names to it.
+`MEMW`. Both are the prover's `BusId::Memw`; `lean_diff.rs` maps the two names to it. The
+other way to hold both is one 24-element channel with the write padded by eight zeros, which
+by the paragraph above has the same fingerprint as the Rust's 16 elements.
 
 ## The wire order puts the output first
 
-`register_residual.rs:90` builds the read as `old[8]` and then the whole 16-element write
+`register_residual.rs`'s `bus_interactions` builds the read as `old[8]` and then the whole
+16-element write
 message. So a read is `output ++ input`, not `input ++ output`. `lean_diff.rs` matches
 interactions as multisets of fingerprints over the value vector, so a model that appended the
 output would be a different entry and the differential would fail; this is the same hazard
@@ -62,7 +72,7 @@ newest revision but the only one, as with `register.toml`; see `Tables/Register.
 
 namespace LambdaVM.Memw
 
-/-- The 16-element request, in wire order (`register_residual.rs:84`): a flag saying the
+/-- The 16-element request, in wire order (`register_residual.rs`'s `bus_interactions`): a flag saying the
 address is a register, the address as a `DWordWL`, the eight words of the value -- a register
 fills only the first two -- the timestamp, and the three width flags, of which `write2` is the
 one a register sets. -/

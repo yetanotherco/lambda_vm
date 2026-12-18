@@ -96,7 +96,7 @@ soundness theorem or global row theorem.
 
 -- DECODE. The chip has no constraints and no `circuit`, the way `KeccakRc` has none: its
 -- value columns are preprocessed from the program and its one interaction carries them
--- unchanged. So `table` is what the model asserts, and the two lines after it are the
+-- unchanged. So `table` is what the model asserts, and the three lines after it are the
 -- interface CPU and CPU32 take -- `pack_inj` is not reached by `table`, since the channel
 -- only says a message is some entry, not that the entry is unique.
 #print axioms LambdaVM.DECODE.table
@@ -108,7 +108,7 @@ soundness theorem or global row theorem.
 -- REGISTER. `table_airs.rs` builds it with `EmptyConstraints`, so there is no `circuit`: the
 -- chip's whole content is its three `REG` interactions, which `lean_diff_register` pins, and
 -- the table's shape, which these lines do. `registerOfRow_injective` is the one that matters
--- for balance -- two rows naming one register would let their tokens cancel -- and
+-- for balance -- each register has one initial and one final token in the table -- and
 -- `registerBaseAddress_injective` is its counterpart on the word addresses, where `x254` and
 -- `x255` sit apart from `x0`-`x31`.
 #print axioms LambdaVM.REGISTER.registerOfRow_injective
@@ -132,6 +132,7 @@ soundness theorem or global row theorem.
 -- stated as an implication because its hypothesis is not a constraint.
 #print axioms LambdaVM.MEMW_R.circuit
 #print axioms LambdaVM.MEMW_R.rowSpec_of_honest
+#print axioms LambdaVM.MEMW_R.flags_onehot
 #print axioms LambdaVM.MEMW_R.timestamps_do_not_wrap
 #print axioms LambdaVM.MEMW_R.step_bounds
 #print axioms LambdaVM.MEMW_R.equations_independent_of_reg
