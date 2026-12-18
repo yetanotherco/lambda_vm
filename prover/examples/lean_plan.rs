@@ -362,6 +362,125 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        Some("tierceil") | Some("tiercheck") => {
+            // `lean_plan tierceil <verifier key> <jobs.tsv> <compression> <rows> <mode> <index>
+            // <out dir>`: design B change U's tiers from level-1 rows alone, anchored on the first
+            // job's plan. <rows>: one statement a line, its rows by chip (the tierkey census's
+            // `rows [..]`). <mode>: `obs` (each line's rows) or `ceil:<rungs>:<step>` (the
+            // componentwise maximum, the rungs above it, every step-th prefix maximum below it).
+            // Builds candidate <index> alone (`count` prints how many), one process a tier so a
+            // killed build loses only itself: <out dir>/c<index>.tiers when new, c<index>.seen when
+            // a seed file (TIER_SEED, comma-separated) or an earlier c*.tiers has its tier.
+            // `lean_plan tiercheck <verifier key> <jobs.tsv> <compression> <rows> <mode> all -`:
+            // every candidate's tier under LAMBDA_DESIGNB_TIERS: covered (exact or padded) or not.
+            let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
+                .expect("a verifier key");
+            let jobs = std::fs::read_to_string(&args[3]).expect("jobs");
+            let code: u8 = args[4].parse().expect("a compression code");
+            let rows: Vec<[usize; 13]> = std::fs::read_to_string(&args[5])
+                .expect("the rows read")
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| {
+                    let v: Vec<usize> = l
+                        .trim()
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .split(',')
+                        .map(|x| x.trim().parse().expect("a row count"))
+                        .collect();
+                    v.try_into().expect("13 chips a line")
+                })
+                .collect();
+            let candidates = match args[6].as_str() {
+                "obs" => rows.clone(),
+                m => {
+                    let p: Vec<&str> = m.split(':').collect();
+                    assert!(
+                        p.len() == 3 && p[0] == "ceil",
+                        "mode obs or ceil:<rungs>:<step>"
+                    );
+                    lean_plan::TierBuilder::ceiling_candidates(
+                        &rows,
+                        p[1].parse().expect("rungs"),
+                        p[2].parse().expect("step"),
+                    )
+                }
+            };
+            if args[7] == "count" {
+                println!("CANDIDATES {}", candidates.len());
+                return;
+            }
+            let first = jobs.lines().find(|l| !l.trim().is_empty()).expect("a job");
+            let f: Vec<&str> = first.split('\t').collect();
+            let elf = std::fs::read(f[1]).expect("the ELF reads");
+            let bytes = std::fs::read(f[2]).expect("the proof reads");
+            let st = lean_plan::statement_of_published(&bytes).expect("a statement");
+            let mut builder = lean_plan::TierBuilder::new(code).expect("a tier builder");
+            builder
+                .anchor_on(&elf, st.view(), &vk)
+                .expect("the anchor's plan");
+            if args[1] == "tiercheck" {
+                let (mut ok, mut refused) = (0usize, 0usize);
+                for (i, c) in candidates.iter().enumerate() {
+                    match builder.covered_rows(*c) {
+                        Ok(r) => {
+                            ok += 1;
+                            eprintln!(
+                                "TIERCHECK {i} covered tier rows {r} rows {}",
+                                c.iter().sum::<usize>()
+                            );
+                        }
+                        Err(e) => {
+                            refused += 1;
+                            eprintln!("TIERCHECK {i} REFUSED {e}");
+                        }
+                    }
+                }
+                eprintln!("SUMMARY tiercheck covered {ok} refused {refused}");
+                return;
+            }
+            let index: usize = args[7].parse().expect("an index");
+            let c = *candidates.get(index).expect("the index is a candidate");
+            let dir = std::path::Path::new(&args[8]);
+            std::fs::create_dir_all(dir).expect("the out dir");
+            let mut seeds: Vec<std::path::PathBuf> = std::env::var("TIER_SEED")
+                .map(|s| s.split(',').map(Into::into).collect())
+                .unwrap_or_default();
+            for e in std::fs::read_dir(dir).expect("the out dir reads").flatten() {
+                if e.path().extension().is_some_and(|x| x == "tiers") {
+                    seeds.push(e.path());
+                }
+            }
+            for s in &seeds {
+                builder
+                    .seed(&std::fs::read(s).expect("a seed reads"))
+                    .expect("a seed tier file");
+            }
+            let t = std::time::Instant::now();
+            match builder.build_one(c) {
+                Ok(Some((tier_rows, file))) => {
+                    let tmp = dir.join(format!("c{index}.tiers.tmp"));
+                    std::fs::write(&tmp, &file).expect("writes");
+                    std::fs::rename(&tmp, dir.join(format!("c{index}.tiers"))).expect("renames");
+                    println!(
+                        "TIERCEIL {index} NEW tier rows {tier_rows} rows {} s {:.1}",
+                        c.iter().sum::<usize>(),
+                        t.elapsed().as_secs_f64()
+                    );
+                }
+                Ok(None) => {
+                    std::fs::write(dir.join(format!("c{index}.seen")), b"").expect("writes");
+                    println!("TIERCEIL {index} seen");
+                }
+                Err(e) => {
+                    std::fs::write(dir.join(format!("c{index}.err")), e.as_bytes())
+                        .expect("writes");
+                    println!("TIERCEIL {index} ERROR {e}");
+                }
+            }
+        }
         Some("tiertamper") => {
             // `lean_plan tiertamper <verifier key> <elf> <proof> <tiers in> <mode> <out>`: the refusal
             // tests' tier files (compression 4).

@@ -1667,6 +1667,107 @@ impl TierBuilder {
         Ok((candidates.len(), new))
     }
 
+    /// The builder anchored on `statement`'s plan for tiers built from rows alone (the plan gives
+    /// the round form; its identity enters no upper level under change U).
+    pub fn anchor_on(
+        &mut self,
+        elf: &[u8],
+        statement: BlockStatement<'_>,
+        key: &crate::lfm::verifier_key::VerifierKey,
+    ) -> Result<(), String> {
+        let (plan, _) = level1_totals(elf, statement, key)?;
+        self.anchor = Some(plan);
+        Ok(())
+    }
+
+    /// Every tier of tier file `bytes` marked as built (none entered here): the tiers a resumed
+    /// or later build skips. Returns the entries read.
+    pub fn seed(&mut self, bytes: &[u8]) -> Result<usize, String> {
+        let f = crate::lfm::designb_tier::TierFile::from_bytes(bytes)?;
+        for e in &f.entries {
+            self.seen
+                .insert(crate::lfm::designb_tier::tier_bytes(&e.l1));
+        }
+        Ok(f.entries.len())
+    }
+
+    /// The ceiling candidates of rows `totals` in build order: the componentwise maximum, `rungs`
+    /// rungs above it (each 2^(1/4) more on every chip), then every `step`-th prefix maximum below
+    /// it (statements ordered by total rows; each prefix's componentwise maximum), the largest
+    /// first.
+    pub fn ceiling_candidates(
+        totals: &[[usize; crate::lfm::compiler::NUM_CHIPS]],
+        rungs: u32,
+        step: usize,
+    ) -> Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> {
+        let mut order = totals.to_vec();
+        order.sort_by_key(|t| t.iter().sum::<usize>());
+        let mut prefix: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> = Vec::new();
+        let mut m = [0usize; crate::lfm::compiler::NUM_CHIPS];
+        for t in &order {
+            for (a, &b) in m.iter_mut().zip(t) {
+                *a = (*a).max(b);
+            }
+            if prefix.last() != Some(&m) {
+                prefix.push(m);
+            }
+        }
+        let mut out = vec![m];
+        for k in 1..=rungs {
+            let f = 2f64.powf(f64::from(k) / 4.0);
+            out.push(m.map(|x| (x as f64 * f).ceil() as usize));
+        }
+        let below = prefix.len().saturating_sub(1);
+        out.extend(
+            prefix[..below]
+                .iter()
+                .rev()
+                .enumerate()
+                .filter(|(i, _)| (i + 1) % step.max(1) == 0)
+                .map(|(_, c)| *c),
+        );
+        out
+    }
+
+    /// Rows `c`'s tier on the anchor, its chain built when new: `Ok(Some((tier rows, a tier
+    /// file of that one entry)))`, or `Ok(None)` when the tier is built already.
+    pub fn build_one(
+        &mut self,
+        c: [usize; crate::lfm::compiler::NUM_CHIPS],
+    ) -> Result<Option<(u64, Vec<u8>)>, String> {
+        let plan = self
+            .anchor
+            .take()
+            .ok_or("no anchor: no plan for the tier")?;
+        let r = self.add_totals(&plan, c);
+        self.anchor = Some(plan);
+        let (new, rows) = r?;
+        if !new {
+            return Ok(None);
+        }
+        let entry = self.entries.pop().ok_or("the new entry")?;
+        let (stop, last) = (self.compression.stop(), self.compression.last());
+        let file = crate::lfm::designb_tier::TierFile::new(
+            crate::lfm::designb_tier::TierFile::rule(stop, last),
+            vec![entry],
+        )?;
+        Ok(Some((rows, file.to_bytes())))
+    }
+
+    /// Rows `c`'s level-1 tier on the anchor under the release tier file (`LAMBDA_DESIGNB_TIERS`):
+    /// its tier rows when the file has the tier or covers it (padded), the refusal otherwise.
+    pub fn covered_rows(&self, c: [usize; crate::lfm::compiler::NUM_CHIPS]) -> Result<u64, String> {
+        let plan = self
+            .anchor
+            .as_ref()
+            .ok_or("no anchor: no plan for the tier")?;
+        let (_rows, build) =
+            super::super::levels::level1_shape_for_tiers(plan, c, self.compression)?;
+        Ok(crate::lfm::designb_tier::tier_rows(
+            &crate::lfm::designb_tier::level1_tier(&build.artifacts),
+        ))
+    }
+
     /// `statement`'s tier, its chain built when the tier is new: `(new, tier rows, seconds)`.
     pub fn add(
         &mut self,
