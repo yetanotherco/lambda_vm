@@ -1031,6 +1031,8 @@ impl Packer {
 
     fn push_const(&mut self, b: &mut LfmBuilder, bytes: &[u8]) {
         for &byte in bytes {
+            // Census (test-only mark): a byte's rows are one body, whatever the run's length.
+            let _s = super::builder::census_hook::Scope::new("pack_byte");
             match core::mem::replace(&mut self.partial, Partial::Const(Vec::new())) {
                 Partial::Const(mut v) => {
                     v.push(byte);

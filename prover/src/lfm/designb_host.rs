@@ -44,6 +44,8 @@ const NONE: u32 = u32::MAX;
 thread_local! {
     /// The last emitted plan's prepared-columns line (a report).
     static PREP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The last emitted plan's table kinds (AIR names without an index suffix).
+    static KINDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 const W_LOCAL: u32 = 0;
 const W_B3: u32 = 1;
@@ -77,9 +79,13 @@ fn gap_label(parent: &'static str, prev: &'static str) -> &'static str {
     static NAMES: Mutex<Option<HashMap<(&'static str, &'static str), &'static str>>> =
         Mutex::new(None);
     let mut g = NAMES.lock().unwrap();
-    *g.get_or_insert_with(HashMap::new)
-        .entry((parent, prev))
-        .or_insert_with(|| Box::leak(format!("{parent}>{prev}").into_boxed_str()))
+    let map = g.get_or_insert_with(HashMap::new);
+    if let Some(&n) = map.get(&(parent, prev)) {
+        return n;
+    }
+    let n: &'static str = Box::leak(format!("{parent}>{prev}").into_boxed_str());
+    map.insert((parent, prev), n);
+    n
 }
 
 /// An instruction kind histogram of `seg` (a diagnostic of new bodies).
@@ -489,6 +495,15 @@ fn emit(
     // The base proof's prepared (fixed) columns: what binding their roots costs the host.
     let split = super::whir_block::take_plan_split().unwrap_or_default();
     let names = plan.table_names();
+    KINDS.with(|k| {
+        let mut v: Vec<String> = names
+            .iter()
+            .map(|n| n.split('[').next().unwrap_or(n).to_string())
+            .collect();
+        v.sort();
+        v.dedup();
+        *k.borrow_mut() = v;
+    });
     let (mut stacks, mut dec, mut pages, mut cells, mut dec_cells) =
         (0usize, 0usize, 0usize, 0u64, 0u64);
     let mut heights: HashMap<(String, usize, usize), usize> = HashMap::new();
@@ -679,10 +694,10 @@ pub(crate) fn schedule_of(
             let e = nb.entry(label).or_default();
             e.0 += 1;
             e.1 += body.n_instrs as u64;
-            new_detail
-                .lock()
-                .unwrap()
-                .push((body.n_instrs, format!("{label}#{} [{}]", body.n_instrs, kinds(&instrs[lo..hi]))));
+            new_detail.lock().unwrap().push((
+                body.n_instrs,
+                format!("{label}#{} [{}]", body.n_instrs, kinds(&instrs[lo..hi])),
+            ));
             r.insert(h, Some(Arc::new(body)));
         }
         (lo, h, words)
@@ -1726,10 +1741,15 @@ mod tests {
         let mask = mult_mask();
         let rom: Rom = Mutex::new(HashMap::new());
         let t0 = Instant::now();
-        println!("DBH CLOSE value slots {slots}, learn {learn} of {} jobs", jobs.len());
+        println!(
+            "DBH CLOSE value slots {slots}, learn {learn} of {} jobs",
+            jobs.len()
+        );
+        let seen = Mutex::new(std::collections::BTreeSet::<String>::new());
         run_jobs(&jobs[..learn], workers, &|block, elf, path| {
             let st = statement_of(path);
             let d = schedule_of(elf, &st, &rom, &mask, true).expect("schedule_of");
+            KINDS.with(|k| seen.lock().unwrap().extend(k.borrow().iter().cloned()));
             println!(
                 "DBH LEARN {block}: instrs {} segs {} entries {} words {} new {} ({} instrs) | {}",
                 d.instrs.len(),
@@ -1766,13 +1786,24 @@ mod tests {
             let st = statement_of(path);
             let local: Rom = Mutex::new(frozen.clone());
             hook::POOL_MISSES.with(|m| m.borrow_mut().clear());
+            hook::AFFINE_ZERO.with(|a| a.set((0, 0)));
             let d = schedule_of(elf, &st, &local, &mask, true).expect("schedule_of");
             let misses = hook::POOL_MISSES.with(|m| std::mem::take(&mut *m.borrow_mut()));
+            let unseen: Vec<String> = KINDS.with(|k| {
+                let s = seen.lock().unwrap();
+                k.borrow()
+                    .iter()
+                    .filter(|x| !s.contains(*x))
+                    .cloned()
+                    .collect()
+            });
+            println!("DBH KINDS {block}: unseen in training {:?}", unseen);
             let mut mv: Vec<(String, u64)> = misses.into_iter().collect();
             mv.sort_by_key(|x| std::cmp::Reverse(x.1));
             let total: u64 = mv.iter().map(|x| x.1).sum();
+            let (az, anz) = hook::AFFINE_ZERO.with(|a| a.get());
             println!(
-                "DBH MISSES {block}: {total} | {}",
+                "DBH MISSES {block}: {total} (affines: zero constant skipped {az}, carried {anz}) | {}",
                 mv.iter()
                     .take(8)
                     .map(|(k, n)| format!("{k}={n}"))
@@ -1793,7 +1824,11 @@ mod tests {
                 by_label(&d.new_by, 8),
                 if d.new_instrs == 0 { " CLOSED" } else { "" }
             );
-            (block, d.new_instrs, d.sched.entries.len() as u64 + d.words_total)
+            (
+                block,
+                d.new_instrs,
+                d.sched.entries.len() as u64 + d.words_total,
+            )
         });
         let n = tested.len();
         let zero = tested.iter().filter(|t| t.1 == 0).count();

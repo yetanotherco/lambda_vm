@@ -163,6 +163,8 @@ pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
     }
 
     let constant = affine.constant_term();
+    #[cfg(test)]
+    super::builder::census_hook::affine_zero(accumulated.is_some() && *constant == FEE::zero());
     match accumulated {
         None => b.ext_const(constant),
         Some(acc) if *constant == FEE::zero() => acc,

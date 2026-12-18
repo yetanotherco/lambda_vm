@@ -11199,7 +11199,7 @@ fn emit_leaf_tail(
                 b.public(*cell);
             }
             let mut out = out_byte_lits(b, &plan.public_output);
-            while out.len() % 4 != 0 {
+            while !out.len().is_multiple_of(4) {
                 out.push(b.felt_const(FE::zero()));
             }
             for half in emit_out_halves(b, &out) {

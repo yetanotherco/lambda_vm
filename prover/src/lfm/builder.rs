@@ -1385,9 +1385,20 @@ pub(crate) mod census_hook {
             const { RefCell::new(Vec::new()) };
         /// Census run 3: `finish` keeps every select (the emitter's kind, never the readers').
         pub(crate) static KEEP_SELECTS: Cell<bool> = const { Cell::new(false) };
+        /// Census: `emit_affine` calls with terms whose constant is zero (skipped) and nonzero.
+        pub(crate) static AFFINE_ZERO: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
         /// Rule-2 census: per caller, the constants the closed pool lacked (fresh rows).
         pub(crate) static POOL_MISSES: RefCell<std::collections::HashMap<String, u64>> =
             RefCell::new(std::collections::HashMap::new());
+    }
+    #[cfg(test)]
+    pub(crate) fn affine_zero(zero: bool) {
+        if ON.with(|o| o.get()) {
+            AFFINE_ZERO.with(|a| {
+                let (z, n) = a.get();
+                a.set(if zero { (z + 1, n) } else { (z, n + 1) })
+            });
+        }
     }
     #[cfg(test)]
     pub(crate) fn pool_miss(at: &'static std::panic::Location<'static>) {
