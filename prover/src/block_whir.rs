@@ -7060,6 +7060,12 @@ impl<'a> Packer<'a, '_> {
             return Ok(());
         }
         self.drain_slots(true)?;
+        // Left the slot plan: the ordinary open group closes before the page group, so the page
+        // group is committed last, as under the slot plan.
+        if self.slot.as_ref().is_some_and(|slot| slot.ordinary) && !self.open_keys.is_empty() {
+            self.open_shapes.clear();
+            self.close()?;
+        }
         let slot = self.slot.as_mut().expect("slot packing");
         let at = self.start.elapsed().as_secs_f64();
         let open_at_last = slot.stream.open_groups();
