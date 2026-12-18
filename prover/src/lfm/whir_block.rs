@@ -3114,8 +3114,7 @@ impl WhirBlockPlan {
             // Design A, two F envelopes: a group at the large envelope is its own body class.
             let large_f = c == 'F'
                 && self.route2_leaf.as_ref().is_some_and(|r| {
-                    r.carried.get(g).copied().flatten()
-                        == Some(super::route2_open::F_CAP_LARGE)
+                    r.carried.get(g).copied().flatten() == Some(super::route2_open::F_CAP_LARGE)
                 });
             keys.push(if Some(g) == last_k {
                 b'k'

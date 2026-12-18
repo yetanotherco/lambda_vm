@@ -418,11 +418,13 @@ fn body_imports(
     parts: &[Part],
     rep: &Part,
 ) -> (Vec<Option<(usize, usize, Vec<Cell>)>>, Vec<u64>) {
-    let (b3, b2) = program.instrs[..rep.i0].iter().fold((0usize, 0usize), |(x, y), i| match i {
-        Instr::B3l(_) => (x + 1, y),
-        Instr::B2l(_) => (x, y + 1),
-        _ => (x, y),
-    });
+    let (b3, b2) = program.instrs[..rep.i0]
+        .iter()
+        .fold((0usize, 0usize), |(x, y), i| match i {
+            Instr::B3l(_) => (x + 1, y),
+            Instr::B2l(_) => (x, y + 1),
+            _ => (x, y),
+        });
     let cols = compiler::emit_rows(&program.instrs[rep.i0..rep.i1], b3, b2).take_groups();
     let front = parts.iter().find(|p| p.class == 'f').unwrap();
     let earlier: Vec<&Part> = parts
@@ -501,7 +503,10 @@ fn designa_imports() {
                 "A3 STAGES {height}: total {total} | {}",
                 v.iter()
                     .take(24)
-                    .map(|((k, n), c)| format!("{k}/{n} {c} ({:.1}%)", 100.0 * *c as f64 / total as f64))
+                    .map(|((k, n), c)| format!(
+                        "{k}/{n} {c} ({:.1}%)",
+                        100.0 * *c as f64 / total as f64
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -543,7 +548,11 @@ fn designa_imports() {
             );
             if reps.len() >= 2 {
                 let (a, b) = (&lists[0], &lists[1]);
-                let d: Vec<i64> = a.iter().zip(b).map(|(x, y)| *y as i64 - *x as i64).collect();
+                let d: Vec<i64> = a
+                    .iter()
+                    .zip(b)
+                    .map(|(x, y)| *y as i64 - *x as i64)
+                    .collect();
                 let mut h: HashMap<i64, usize> = HashMap::new();
                 for x in &d {
                     *h.entry(*x).or_default() += 1;
@@ -591,7 +600,11 @@ fn designa_imports() {
                 }
             }
             let same_imports = i0.len() == i1.len();
-            let d: Vec<i64> = i0.iter().zip(i1).map(|(x, y)| *y as i64 - *x as i64).collect();
+            let d: Vec<i64> = i0
+                .iter()
+                .zip(i1)
+                .map(|(x, y)| *y as i64 - *x as i64)
+                .collect();
             let mut h2: HashMap<i64, usize> = HashMap::new();
             for x in &d {
                 *h2.entry(*x).or_default() += 1;
@@ -605,7 +618,11 @@ fn designa_imports() {
                 diff[3],
                 i0.len(),
                 i1.len(),
-                if same_imports { "same count" } else { "COUNT DIFFERS" },
+                if same_imports {
+                    "same count"
+                } else {
+                    "COUNT DIFFERS"
+                },
                 h2.len()
             );
         }
