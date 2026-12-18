@@ -246,7 +246,8 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `keccak_rnd.rs:819` gives for dropping the sends, and soundness now runs
   through it rather than citing it.
   **Both directions are proven.** Soundness: a row meeting the 141 constraints
-  with its 1,011 pulls answered sends, when active, one round of Keccak-f[1600].
+  with its 1,010 pulls answered takes, when active, the state it pushes to the
+  state it pulls by one round of Keccak-f[1600].
   Completeness: an honest row meets the constraints and every pull it makes is
   legal. The Keccak arithmetic is written once, in `rowSpec_of_honest`:
   soundness derives `Honest` from the lookups and applies it, completeness
@@ -327,7 +328,8 @@ that they are the same polynomials and the same bus interactions is mechanical:
    `export/bitwise.json`: the size of the BITWISE table and of every static
    lookup channel, and a sample of the table (every `z` with edge bytes, which
    includes the last row, and 256 pseudo-random rows) with the precomputed
-   columns of each row and the message every channel serves there.
+   columns of each row and the message every channel serves there, and
+   `export/local_bytes.json`, the same for the LOCAL_BYTES table.
 2. `prover/src/tests/lean_diff.rs` is the prover test that reads them:
    `cargo test -p lambda-vm-prover lean_diff -- --nocapture`.
 
