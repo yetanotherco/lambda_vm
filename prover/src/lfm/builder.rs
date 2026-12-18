@@ -1384,12 +1384,13 @@ impl LfmBuilder {
     }
 }
 
-/// S0 census (scratch): a thread-local count of instructions pushed and the routine scopes
-/// entered and left at those counts. No-ops outside tests.
+/// S0 census (scratch, test builds only): a thread-local count of instructions pushed and the
+/// routine scopes entered and left at those counts. Outside `cfg(test)` every hook is an empty
+/// inline stub and [`census_hook::Scope`] a zero-sized value with no drop, so the production
+/// emitters carry nothing of it.
+#[cfg(test)]
 pub(crate) mod census_hook {
-    #[cfg(test)]
     use std::cell::{Cell, RefCell};
-    #[cfg(test)]
     thread_local! {
         pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
         pub(crate) static N: Cell<usize> = const { Cell::new(0) };
@@ -1400,24 +1401,19 @@ pub(crate) mod census_hook {
     }
     #[inline(always)]
     pub(crate) fn keep_selects() -> bool {
-        #[cfg(test)]
-        return KEEP_SELECTS.with(|k| k.get());
-        #[cfg(not(test))]
-        false
+        KEEP_SELECTS.with(|k| k.get())
     }
     #[inline(always)]
     pub(crate) fn bump() {
-        #[cfg(test)]
         if ON.with(|o| o.get()) {
             N.with(|n| n.set(n.get() + 1));
         }
     }
     #[inline(always)]
-    pub(crate) fn mark(_label: &'static str, _enter: bool) {
-        #[cfg(test)]
+    pub(crate) fn mark(label: &'static str, enter: bool) {
         if ON.with(|o| o.get()) {
             let at = N.with(|n| n.get());
-            MARKS.with(|m| m.borrow_mut().push((at, _label, _enter)));
+            MARKS.with(|m| m.borrow_mut().push((at, label, enter)));
         }
     }
     pub(crate) struct Scope(&'static str);
@@ -1432,6 +1428,24 @@ pub(crate) mod census_hook {
         #[inline(always)]
         fn drop(&mut self) {
             mark(self.0, false);
+        }
+    }
+}
+
+/// The census hooks outside tests: nothing.
+#[cfg(not(test))]
+pub(crate) mod census_hook {
+    #[inline(always)]
+    pub(crate) const fn keep_selects() -> bool {
+        false
+    }
+    #[inline(always)]
+    pub(crate) const fn bump() {}
+    pub(crate) struct Scope;
+    impl Scope {
+        #[inline(always)]
+        pub(crate) const fn new(_label: &'static str) -> Self {
+            Scope
         }
     }
 }
