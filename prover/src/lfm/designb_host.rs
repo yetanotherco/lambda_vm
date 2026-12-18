@@ -2643,6 +2643,15 @@ pub(crate) mod tests {
 
     fn statement_of(path: &std::path::Path) -> crate::block_whir::OwnedBlockStatement {
         let bytes = std::fs::read(path).expect("proof file");
+        // A shape-only statement (`allblocks_stm`): the statement's own rkyv bytes.
+        if path.extension().is_some_and(|e| e == "stm") {
+            let mut s = rkyv::from_bytes::<crate::block_whir::OwnedBlockStatement, rkyv::rancor::Error>(
+                &bytes,
+            )
+            .expect("a shape-only statement");
+            s.split = None;
+            return s;
+        }
         use crate::lfm::levels_file::BlockLevelsFile as F;
         let (_, f) = F::from_fixed_published(&bytes, None)
             .or_else(|_| F::from_published(&bytes, None))
@@ -2682,7 +2691,21 @@ pub(crate) mod tests {
         rom: &Rom,
         mask: &[Vec<bool>; NUM_CHIPS],
     ) -> (Vec<Derived>, String) {
-        let (st, map) = statement_and_map(path);
+        let (mut st, mut map) = statement_and_map(path);
+        // `DBH_TWO_FORM=1`: a one-card shape-only statement in its two-card form (the terminal's
+        // page-group order, the default half/half leaf map), as the release sweep's `Spec::Two`.
+        if map.is_none()
+            && std::env::var("DBH_TWO_FORM").is_ok_and(|v| v == "1")
+            && path.extension().is_some_and(|e| e == "stm")
+        {
+            let names: Vec<String> = std::fs::read_to_string(path.with_extension("names"))
+                .expect("the statement's table names")
+                .lines()
+                .map(str::to_string)
+                .collect();
+            st.groups = two_card_groups(std::mem::take(&mut st.groups), &names);
+            map = Some(two_card_map(st.groups.len()).expect("the default leaf map"));
+        }
         match map {
             None => (
                 vec![schedule_of(elf, &st, rom, mask, true).expect("schedule_of")],
@@ -3653,6 +3676,56 @@ pub(crate) mod tests {
 
     /// The default two-card leaf map of `groups` groups: the first half of the groups to leaf 0,
     /// the rest (the page group last) to leaf 1.
+    /// The release key's prepared roots and closed-pool constants beside a saved ROM: `R <hex>`
+    /// and `C <w0> <w1> <w2> <w3> <site>` lines.
+    fn save_key_side(
+        path: &str,
+        roots: &[Vec<u8>],
+        consts: &std::collections::BTreeMap<[u64; 4], String>,
+    ) {
+        let mut out = String::new();
+        for r in roots {
+            out.push_str(&format!("R {}\n", hex(r)));
+        }
+        for (w, at) in consts {
+            out.push_str(&format!("C {} {} {} {} {at}\n", w[0], w[1], w[2], w[3]));
+        }
+        std::fs::write(path, out).expect("write the key side file");
+    }
+
+    /// [`save_key_side`]'s file, or nothing when there is none.
+    fn load_key_side(
+        path: &str,
+    ) -> (Vec<Vec<u8>>, std::collections::BTreeMap<[u64; 4], String>) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            println!("DBH RELEASE no key side file {path}: roots and constants not checked");
+            return (Vec::new(), Default::default());
+        };
+        let mut roots = Vec::new();
+        let mut consts = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let f: Vec<&str> = line.splitn(6, ' ').collect();
+            match f[0] {
+                "R" => roots.push(
+                    (0..f[1].len() / 2)
+                        .map(|i| u8::from_str_radix(&f[1][2 * i..2 * i + 2], 16).unwrap())
+                        .collect(),
+                ),
+                "C" => {
+                    let w: [u64; 4] = core::array::from_fn(|i| f[1 + i].parse().unwrap());
+                    consts.insert(w, f.get(5).unwrap_or(&"").to_string());
+                }
+                _ => {}
+            }
+        }
+        println!(
+            "DBH RELEASE key side file {path}: {} roots, {} constants",
+            roots.len(),
+            consts.len()
+        );
+        (roots, consts)
+    }
+
     fn two_card_map(groups: usize) -> Result<super::super::cluster_levels::LeafMap, String> {
         let bytes: Vec<u8> = (0..groups).map(|g| u8::from(g >= groups / 2)).collect();
         super::super::cluster_levels::LeafMap::decode(&bytes, groups)
@@ -4763,7 +4836,9 @@ pub(crate) mod tests {
         let (ok, refused, roots, consts) = match std::env::var("DBH_ROM_IN") {
             Ok(path) => {
                 *rom.lock().unwrap() = load_rom(&path);
-                (0, 0, Vec::new(), Default::default())
+                // The key's roots and constants beside it (`<rom>.key`, written with the ROM).
+                let (roots, consts) = load_key_side(&format!("{path}.key"));
+                (0, 0, roots, consts)
             }
             Err(_) => build_release_rom(&elf, &rom, &mask, workers, &heights, &blocks),
         };
@@ -4832,7 +4907,8 @@ pub(crate) mod tests {
         let (dig, order) = rom_digest(&frozen);
         if let Ok(path) = std::env::var("DBH_ROM_OUT") {
             save_rom(&path, &frozen, &order);
-            println!("DBH RELEASE ROM written to {path}");
+            save_key_side(&format!("{path}.key"), &roots, &consts);
+            println!("DBH RELEASE ROM written to {path} (and its roots and constants to {path}.key)");
         }
         let t1 = Instant::now();
         let table = super::super::whir_block::lean_plan::ShapeTable::from_release(&elf)
@@ -4941,6 +5017,99 @@ pub(crate) mod tests {
             tested.iter().filter(|t| t.2).count(),
             tested.iter().filter(|t| t.3 == 0).count(),
             if zero == n { "PASS" } else { "FAIL" }
+        );
+    }
+
+    /// All blocks: shape-only statements (`block_whir::statement_host_only`: the host-only trace
+    /// build and the prover's own early statement, nothing proved). `AB_JOBS` lines
+    /// `block<TAB>input[<TAB>proof]`; `AB_ELF`; `AB_OUT` gets `<block>.stm` (the statement's rkyv
+    /// bytes) and `<block>.names` (each table's AIR name). With a proof file, every statement field
+    /// is compared with the proved one (`early_differs`, roots aside). One `AB STM` line a block.
+    #[test]
+    #[ignore = "all blocks: shape-only statements; box CPU only"]
+    fn allblocks_stm() {
+        let elf = std::fs::read(std::env::var("AB_ELF").expect("AB_ELF")).expect("elf");
+        let out = std::path::PathBuf::from(std::env::var("AB_OUT").expect("AB_OUT"));
+        std::fs::create_dir_all(&out).unwrap();
+        let jobs = std::fs::read_to_string(std::env::var("AB_JOBS").expect("AB_JOBS")).unwrap();
+        let (format, opts, options) = super::super::levels::default_block_base().unwrap();
+        let (mut n, mut ok, mut equal, mut differ) = (0usize, 0usize, 0usize, 0usize);
+        for line in jobs.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let block: u64 = f[0].parse().unwrap();
+            n += 1;
+            let input = match std::fs::read(f[1]) {
+                Ok(b) => b,
+                Err(e) => {
+                    println!("AB FAIL {block}: input {}: {e}", f[1]);
+                    continue;
+                }
+            };
+            let t = Instant::now();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::block_whir::statement_host_only(&elf, &input, &opts, &format, &options)
+            }));
+            let secs = t.elapsed().as_secs_f64();
+            let (st, roots, names, fallback, stamps) = match r {
+                Ok(Ok(x)) => x,
+                Ok(Err(e)) => {
+                    let e: String = format!("{e:?}").chars().take(300).collect();
+                    println!("AB FAIL {block}: {secs:.2}s: {e}");
+                    continue;
+                }
+                Err(_) => {
+                    println!("AB FAIL {block}: {secs:.2}s: panic");
+                    continue;
+                }
+            };
+            ok += 1;
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
+            std::fs::write(out.join(format!("{block}.stm")), &bytes).unwrap();
+            std::fs::write(out.join(format!("{block}.names")), names.join("\n")).unwrap();
+            // The shape: every field but the output's values (its length stays).
+            let mut shape = st.clone();
+            shape.public_output = vec![0; st.public_output.len()];
+            let sb = rkyv::to_bytes::<rkyv::rancor::Error>(&shape).unwrap();
+            let mut rh = blake3::Hasher::new();
+            for (g, rs) in &roots {
+                rh.update(&(*g as u64).to_le_bytes());
+                for r in rs {
+                    rh.update(r);
+                }
+            }
+            let cmp = match f.get(2).filter(|p| !p.is_empty()) {
+                None => "-".to_string(),
+                Some(p) => {
+                    let fin = statement_of(std::path::Path::new(p));
+                    match crate::block_whir::early_differs(st.view(), &[], fin.view(), &[]) {
+                        None => {
+                            equal += 1;
+                            "EQUAL".to_string()
+                        }
+                        Some(d) => {
+                            differ += 1;
+                            format!("DIFF {d}")
+                        }
+                    }
+                }
+            };
+            println!(
+                "AB STM {block}: secs {secs:.2} execute {:.2} phase_a {:.2} | tables {} groups {} fallback {} out {} \
+                 private {} ranges {} | shape {} roots {} | cmp {cmp}",
+                stamps.execute,
+                stamps.phase_a,
+                st.table_num_vars.len(),
+                st.groups.len(),
+                fallback,
+                st.public_output.len(),
+                st.num_private_input_pages,
+                st.runtime_page_ranges.len(),
+                &hex(blake3::hash(&sb).as_bytes())[..16],
+                &hex(rh.finalize().as_bytes())[..16],
+            );
+        }
+        println!(
+            "AB SUMMARY: jobs {n}, statements {ok}, compared equal {equal}, differ {differ}"
         );
     }
 }

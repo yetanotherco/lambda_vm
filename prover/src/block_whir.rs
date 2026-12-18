@@ -4821,6 +4821,95 @@ pub(crate) fn trace_block_host_only(
     }
 }
 
+/// A shape-only statement: what a block's prove would state, read off the
+/// host-only trace build ([`trace_block_host_only`]) by the prover's own early
+/// statement ([`early_statement`]: the packer's replay, the slot plan's
+/// canonical order and the prepared roots). Nothing is committed but the
+/// prepared stacks. The group-cap fallback is taken as
+/// [`prove_block_whir_body`] takes it. Returns the statement, the prepared
+/// roots, each table's AIR name in statement order, whether the fallback was
+/// taken, and the stamps.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn statement_host_only(
+    elf_bytes: &[u8],
+    private_inputs: &[u8],
+    proof_options: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+) -> Result<
+    (
+        OwnedBlockStatement,
+        Vec<PreparedRoots>,
+        Vec<String>,
+        bool,
+        BlockStamps,
+    ),
+    Error,
+> {
+    let window_log2 = options
+        .window_log2
+        .ok_or_else(|| Error::Prover("a host-only build is a streamed one".into()))?;
+    let program = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
+    let deviations = Deviations {
+        host_only: true,
+        ..Default::default()
+    };
+    let run = || {
+        let got: std::sync::Mutex<Option<(OwnedBlockStatement, Vec<PreparedRoots>)>> =
+            std::sync::Mutex::new(None);
+        let early = |st: BlockStatement<'_>, roots: &[PreparedRoots]| {
+            *got.lock().unwrap() = Some((st.to_owned(), roots.to_vec()));
+        };
+        let mut stamps = BlockStamps::default();
+        let r = prove_streamed(
+            &program,
+            elf_bytes,
+            private_inputs,
+            1usize << window_log2,
+            proof_options,
+            format,
+            options,
+            &deviations,
+            None,
+            &|_, _| {},
+            Some(&early),
+            &|_| {},
+            &mut stamps,
+        );
+        (r, got.into_inner().unwrap(), stamps)
+    };
+    let (mut r, mut got, mut stamps) = run();
+    let mut fallback = false;
+    if let Err(e) = &r
+        && slot_packing_on()
+        && e.to_string().contains(GROUP_CAP_REFUSAL)
+    {
+        SLOT_PACKING_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+        (r, got, stamps) = run();
+        SLOT_PACKING_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        fallback = true;
+    }
+    match r {
+        Err(Error::Prover(line)) if line.starts_with(HOST_ONLY) => {}
+        Err(e) => return Err(e),
+        Ok(_) => {
+            return Err(Error::Prover(
+                "a host-only build committed its groups".into(),
+            ));
+        }
+    }
+    let (statement, roots) =
+        got.ok_or_else(|| Error::Prover("the early statement sent nothing".into()))?;
+    let names = stamps
+        .layout
+        .host_only_heights
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    Ok((statement, roots, names, fallback, stamps))
+}
+
 /// [`prove_block_whir_observed_groups`] with a test's deviations and no group
 /// observer.
 #[cfg(test)]
