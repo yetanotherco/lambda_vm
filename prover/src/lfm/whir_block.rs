@@ -368,6 +368,10 @@ fn check_round_form_height(what: std::fmt::Arguments<'_>, num_vars: usize) -> Re
 /// The inputs and derived shapes for a closed first level or range leaves.
 pub struct WhirBlockPlan {
     frame: BlockFrame,
+    /// Tests only: today's leaf with today's interned literals (no uniform form), for the
+    /// pieces tests that need a constant one part interns and a later part reads.
+    #[cfg(test)]
+    pub(crate) interned_literals_for_test: bool,
     /// The statement's `append_bytes` calls replayed by the leaves.
     statement_calls: Vec<Vec<u8>>,
     pub(crate) greedy_lean_tail: bool,
@@ -2064,6 +2068,8 @@ impl WhirBlockPlan {
         let commit_labels = route2_labels;
         let mut plan = Self {
             frame,
+            #[cfg(test)]
+            interned_literals_for_test: false,
             statement_calls,
             greedy_lean_tail: false,
             // Named here, before the measuring probes below emit any program,
@@ -2177,13 +2183,24 @@ impl WhirBlockPlan {
     /// A leaf's builder: the tree's wrap hash (and under BLAKE3 the plan's
     /// compression rows).
     fn leaf_builder(&self) -> LfmBuilder {
+        // Today's leaf (no route-2 leaf) emits per-instance values as fresh rows and interns the
+        // release constants first, so its group bodies lay out the same on every block.
         let b = LfmBuilder::new()
             .with_wrap_hash(self.wrap_hash())
-            .with_b3_lean(true);
+            .with_b3_lean(true)
+            .with_uniform_literals(self.route2_leaf.is_none() && !self.interned_literals());
         match self.cap_mux {
             Some(mode) => b.with_cap_mux(mode),
             None => b,
         }
+    }
+
+    /// Tests only: whether this plan's leaf keeps today's interned literals.
+    fn interned_literals(&self) -> bool {
+        #[cfg(test)]
+        return self.interned_literals_for_test;
+        #[cfg(not(test))]
+        false
     }
 
     /// The cap check the deriver named (`derive_full`'s or
@@ -3043,6 +3060,35 @@ impl WhirBlockPlan {
     /// it as a program constant.
     pub(crate) fn commit_label(&self, g: usize) -> usize {
         self.commit_labels.as_ref().map_or(g, |labels| labels[g])
+    }
+
+    /// Test only: each group's tables `(kind, log height)` of a one-leaf plan, in its emission
+    /// order.
+    #[cfg(all(
+        test,
+        feature = "parallel",
+        feature = "tiled-p2",
+        not(feature = "blake2b-320")
+    ))]
+    pub(crate) fn leaf_group_tables_for_test(&self) -> Vec<Vec<(String, usize)>> {
+        let tables = crate::block_whir::slot_plan::frame_group_tables(&self.frame);
+        self.partition
+            .leaf(0)
+            .iter()
+            .map(|&g| tables[g].clone())
+            .collect()
+    }
+
+    /// Test only: each group's class of a one-leaf plan, in its emission order
+    /// ([`Self::emit_closed_block_parts`]), `'?'` for an unclassed group.
+    #[cfg(test)]
+    pub(crate) fn leaf_classes_for_test(&self) -> Vec<char> {
+        let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
+        self.partition
+            .leaf(0)
+            .iter()
+            .map(|&g| classes[g].unwrap_or('?'))
+            .collect()
     }
 
     /// Test only: the plan with each group's label replaced, for the
@@ -5560,10 +5606,13 @@ pub(crate) fn held_part_count(
     };
     let reads = b.read_counts();
     let unread = |a: super::instr::Addr| reads.get(a.0 as usize).is_none_or(|&n| n == 0);
+    let fresh = b.fresh_addrs();
     for instr in instrs {
         let (c, n) = super::compiler::chip_rows_of(instr);
         count.rows[c] += n;
         match instr {
+            // A fresh constant is not interned: no later part reuses it.
+            super::instr::Instr::Const { out, .. } if fresh.binary_search(&out.0).is_ok() => {}
             super::instr::Instr::Const { out, value, .. } => {
                 count.consts.push(core::array::from_fn(|i| {
                     <GoldilocksField as math::field::traits::IsPrimeField>::canonical(
@@ -5872,6 +5921,9 @@ fn emit_leaf_front(
     plan: &WhirBlockPlan,
     at: &mut u32,
 ) -> Result<LeafFront, String> {
+    if b.uniform_literals() {
+        b.intern_release(&super::l1_release::release_words());
+    }
     let first_page = first_page_index(&plan.frame.airs).map_err(|e| format!("{e:?}"))?;
     let arena = b.declare_arena(0);
     // Route 2, the front at data shape (`-chain` leaves): the descriptor's cells right after the

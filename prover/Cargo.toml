@@ -49,6 +49,8 @@ hash-metrics = ["crypto/hash-metrics"]
 # so a release binary, an integration test or a guest built with this feature is
 # still production (a compile-time assertion in `security_posture`).
 test-security = []
+# Scratch CPU proof of concept.
+tiled-p2 = ["stark/tiled-p2"]
 
 [dependencies]
 stark = { path = "../crypto/stark" }

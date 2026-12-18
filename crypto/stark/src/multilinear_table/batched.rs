@@ -3081,7 +3081,7 @@ where
         if checks.preprocessed {
             check_preprocessed(*statement, &reduced, settled)?;
         }
-        for _ in 0..statement.slot_of.len() {
+        for _ in 0..statement.num_committed_columns() {
             points.push(reduced.point.clone());
         }
         values.extend(reduced.column_values);
@@ -3296,7 +3296,7 @@ where
                     &sources,
                     factor_values,
                     at,
-                    statement.slot_of.len(),
+                    statement.num_committed_columns(),
                     transcript,
                 )?
             }
@@ -3305,7 +3305,7 @@ where
                 column_values: direct_column_values(
                     statement.kinds,
                     factor_values,
-                    statement.slot_of.len(),
+                    statement.num_committed_columns(),
                 )?,
             },
             (false, Some(_)) if !checks.reduce_shape => claim_reduce::ReducedClaim {
@@ -3313,7 +3313,7 @@ where
                 column_values: direct_column_values(
                     statement.kinds,
                     factor_values,
-                    statement.slot_of.len(),
+                    statement.num_committed_columns(),
                 )?,
             },
             _ => return Err(MlError::ArgueShapeMismatch { part: "reduction" }),
