@@ -148,7 +148,7 @@ meta def exportDecode : IO Unit := do
 
 /-- The bus IDs the verifier proofs use (`Verifier.rustBusId`), for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
-  let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "BRANCH",
+  let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "MEMW", "BRANCH",
     "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "REG", "LOCAL_ARE_BYTES",
     "LOCAL_BYTE_ALU"]
   let json := Json.mkObj (names.map fun n => (n, toJson (Verifier.rustBusId n).val))

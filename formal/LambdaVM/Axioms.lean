@@ -132,6 +132,7 @@ soundness theorem or global row theorem.
 -- stated as an implication because its hypothesis is not a constraint.
 #print axioms LambdaVM.MEMW_R.circuit
 #print axioms LambdaVM.MEMW_R.rowSpec_of_honest
+#print axioms LambdaVM.MEMW_R.flags_onehot
 #print axioms LambdaVM.MEMW_R.timestamps_do_not_wrap
 #print axioms LambdaVM.MEMW_R.step_bounds
 #print axioms LambdaVM.MEMW_R.equations_independent_of_reg

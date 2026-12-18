@@ -319,7 +319,7 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
 - `LambdaVM/Buses/Memw.lean` and `Tables/MemwR.lean` — MEMW_R, the residual
   register table (`prover/src/tables/register_residual.rs`): the chip that does
   what a CPU row cannot. It is the **only** receiver of `MEMW`, a bus eleven
-  chips send on in `main` (ten here, `blake2b` being newer), `cpu32` among them,
+  modules build a send on, `cpu32` among them,
   so it is what gives that bus an answerer. Its rows are register writes from
   outside the CPU and *keep-alives*, which advance a register's clock without
   changing its value when the CPU's step range is too small to span the gap. A
@@ -495,15 +495,16 @@ enforces, on every PR:
   checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
   `instructions_from_elf` on an ELF made in the test, and that a map with an
   instruction at `pc = 1` breaks them.
-- MEMW_R: `lean_diff_memw_r` pins the six constraints and the six interactions,
-  the two `MEMW` arities included, on a trace holding a read, a write and a
-  keep-alive. All three kinds are there deliberately: with only one, a model
-  that confused two of the multiplicities would still pass, and the test
-  asserts each kind is present rather than trusting the generator. One row
-  takes a step whose high limb is non-zero, which a model that dropped `D1`
-  would otherwise pass, and one takes the smallest step a row can take. `x0`
-  and the two high registers are included, their base addresses being the far
-  ends of the span.
+- MEMW_R: `lean_diff_memw_r` matches the six constraints and the six
+  interactions on the random rows, which is what catches a dropped `D1` or two
+  multiplicities confused, and evaluates both on an honest trace holding a read,
+  a write, a keep-alive and a padding row, which the test asserts are all there
+  rather than trusting the generator: every constraint vanishes on each kind,
+  the keep-alive's `OLD = VAL` among them. The two `MEMW` shapes are told apart
+  by a constant, element 8, not by their length (see `Buses/Memw.lean`), so the
+  differential does not pin arity as such: trailing zeros would not show. One
+  row takes a step whose high limb is non-zero and one the smallest step a row
+  can take, and `x0` and the two high registers are included.
 - REGISTER: no constraints and no circuit either. `lean_diff_register` matches
   the three `REG` interactions and their multiplicities -- `1`, `IS_PC`,
   `1 − IS_PC` -- on the random rows, as every test does, and also on the 64 rows

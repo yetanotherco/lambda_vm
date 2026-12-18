@@ -1104,8 +1104,10 @@ fn lean_diff_dvrm() {
 }
 
 /// MEMW_R, the residual register table. The model's `circuit` proves the row; this pins the
-/// six constraints and the six interactions against the Rust -- including the two shapes
-/// `MEMW` carries under one tag, which `formal/LambdaVM/Buses/Memw.lean` explains.
+/// six constraints and the six interactions against the Rust on the random rows, including the
+/// two shapes `MEMW` carries under one tag, which `formal/LambdaVM/Buses/Memw.lean` explains,
+/// and evaluates both on an honest trace with every kind of row: read, write, keep-alive and
+/// padding.
 #[test]
 fn lean_diff_memw_r() {
     use crate::tables::gpack::TraceForm;
@@ -1115,10 +1117,8 @@ fn lean_diff_memw_r() {
 
     let mut rng = SplitMix64(0xB1);
     let mut rows: Vec<RegRow> = vec![
-        // A read, a write and a keep-alive, so each of the three multiplicities is exercised
-        // and the two MEMW shapes both appear. Steps are deliberately varied: 1 is the smallest
-        // a row can take, and a step whose high limb is non-zero is what a model that dropped
-        // D1 would pass.
+        // A read, a write and a keep-alive, so the honest rows hold each kind. Steps vary: 1 is
+        // the smallest a row can take, and one step has a non-zero high limb.
         RegRow::residual(2 * 5, 1_000, [7, 0], [3, 0], 999, true),
         RegRow::residual(
             2 * 9,
@@ -1134,8 +1134,9 @@ fn lean_diff_memw_r() {
         RegRow::residual(2 * 254, 2_000, [1, 2], [3, 4], 1_500, false),
         RegRow::keep_alive(2 * 255, 3_000, [u32::MAX, u32::MAX], 2_999),
     ];
-    // Random accesses after the edges.
-    for _ in 0..10 {
+    // Random accesses after the edges: nine, so the fifteen rows pad to sixteen and the
+    // trace holds a padding row.
+    for _ in 0..9 {
         let reg = (rng.next_u64() % 32) * 2;
         let ts = 10_000_000 + rng.next_u64() % 1_000_000;
         let step = 1 + rng.next_u64() % 1_000_000;
@@ -1154,9 +1155,10 @@ fn lean_diff_memw_r() {
     let interactions = bus_interactions();
     assert_eq!(interactions.len(), 6, "[MEMW_R] six interactions");
     let honest = rows_of(&trace, cols::NUM_COLUMNS);
-    assert!(
-        honest.len() >= rows.len(),
-        "[MEMW_R] the trace is padded to a power of two"
+    assert_has_padding(
+        "MEMW_R",
+        &honest,
+        &[cols::MU_READ, cols::MU_WRITE, cols::MU_KEEP],
     );
     let report = compare(
         "MEMW_R",
@@ -1182,8 +1184,7 @@ fn lean_diff_memw_r() {
         report.rust_interacts_unmatched.is_empty(),
         "[MEMW_R] Rust-only interactions"
     );
-    // Each of the three row kinds really is in the trace: without all three, a model that
-    // confused two of the multiplicities would still pass.
+    // Each of the three row kinds really is in the trace, so the honest-row checks cover each.
     for (name, col) in [
         ("read", cols::MU_READ),
         ("write", cols::MU_WRITE),
