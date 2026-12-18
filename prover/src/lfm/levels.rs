@@ -382,6 +382,8 @@ pub(crate) fn levers_bound(
 ) -> WlfmLevers {
     let kind = kind.into();
     let levers = levers_bound_uncut(last, kind, is_last);
+    // Design B1: today's chain's digested level 1 takes its send counts as witness.
+    let witness_mult = level1_witness_mult(kind, index, is_last, levers.prep);
     #[cfg(test)]
     let statement_only = CUTS_ON_STATEMENT_ONLY.with(std::cell::Cell::get);
     #[cfg(not(test))]
@@ -397,8 +399,33 @@ pub(crate) fn levers_bound(
         } else {
             super::wlfm::ChipCuts::NONE
         },
+        witness_mult,
         ..levers
     }
+}
+
+/// ★ Design B1: today's chain's level 1 takes every `LfmMem` send count as the prover's
+/// committed column ([`super::wlfm::WlfmLevers::witness_mult`]). A verifier constant of the
+/// format; `false` is today's format, byte for byte. The leaf builder reserves the sink under the
+/// same rule ([`super::whir_block::WhirBlockPlan`]'s leaf builder). Not under `blake2b-320`: the
+/// 160 suite's `B2L_HEAD` is not covered (`validator::check_witness_mult`).
+pub(crate) const LEVEL1_WITNESS_MULT: bool = !cfg!(feature = "blake2b-320");
+
+/// Whether today's chain's level 1 is under witness multiplicities ([`LEVEL1_WITNESS_MULT`]).
+pub(crate) const fn level1_witness_mult_on() -> bool {
+    LEVEL1_WITNESS_MULT
+}
+
+/// The witness-multiplicity lever of level `index` of a chain of `kind` bound per `prep`: on for
+/// today's chain's (a statement-bound chain's) level 1 when not its last, under the digested
+/// binding ([`level1_witness_mult_on`]); off everywhere else (the fixed chain, the unbound chain,
+/// every upper level).
+fn level1_witness_mult(kind: ChainKind, index: usize, is_last: bool, prep: WlfmPrep) -> bool {
+    matches!(kind, ChainKind::Bound(_))
+        && index == 1
+        && !is_last
+        && prep == WlfmPrep::Digested
+        && level1_witness_mult_on()
 }
 
 /// The keyed per-family cuts of a bound (block) chain's level `index` (from 1): route 2's

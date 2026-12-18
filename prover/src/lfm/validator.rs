@@ -946,7 +946,9 @@ pub fn check_witness_mult(program: &LfmProgram) -> Result<(), LfmViolation> {
 /// Every chip's send-address columns, each with the column that must be 1 on a
 /// row for the slot to carry a count there (`None`: every row), mirroring
 /// `chips::*::bus_interactions` (the address columns of [`mult_columns`]).
-fn send_slots(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGroup, Vec<(usize, Option<usize>)>)> {
+fn send_slots(
+    g: &LfmColumnGroups,
+) -> Vec<(&'static str, &ColumnGroup, Vec<(usize, Option<usize>)>)> {
     use layout::{balu, bitdec, cap, cap_read, const_, hint, lanes, mux, select, xalu};
     let all = |cols: &[usize]| cols.iter().map(|&c| (c, None)).collect::<Vec<_>>();
     vec![

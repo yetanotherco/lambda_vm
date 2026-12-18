@@ -11,7 +11,7 @@ use super::builder::{Felt, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
 use super::layout;
 use super::validator::{LfmViolation, check_witness_mult, mult_columns, validate};
-use super::wlfm::{digested_columns, witness_mult_columns, whir_lfm_airs_with};
+use super::wlfm::{digested_columns, whir_lfm_airs_with, witness_mult_columns};
 
 /// A value through every send-carrying LFM chip the leaf uses: constants, a
 /// base op, an unpack and a pack (the lanes chip's both directions), a
@@ -53,13 +53,19 @@ fn the_sink_holds_only_under_the_lever() {
 fn a_second_send_slot_is_refused() {
     let mut wm = program(true);
     let g = &mut wm.groups.const_;
-    assert!(g.padded_rows > g.real_rows, "the constants have a padding row");
+    assert!(
+        g.padded_rows > g.real_rows,
+        "the constants have a padding row"
+    );
     let live = *g.at(0, layout::const_::ADDR);
     let pad = g.real_rows;
     g.set(pad, layout::const_::ADDR, live);
     assert!(matches!(
         check_witness_mult(&wm),
-        Err(LfmViolation::DoubleSendSlot { chip: "LFM_CONST", .. })
+        Err(LfmViolation::DoubleSendSlot {
+            chip: "LFM_CONST",
+            ..
+        })
     ));
 }
 
@@ -83,7 +89,10 @@ fn the_lanes_slots_follow_the_mode() {
 fn the_free_columns_are_the_send_counts() {
     let wm = program(true);
     let airs = whir_lfm_airs_with(&super::wlfm::air_options(), true);
-    let today = LfmAirs::new(&[[0u8; 32]; super::airs::NUM_LFM_CHIPS], &super::wlfm::air_options());
+    let today = LfmAirs::new(
+        &[[0u8; 32]; super::airs::NUM_LFM_CHIPS],
+        &super::wlfm::air_options(),
+    );
     let lists = mult_columns(&wm.groups);
     for (air, base) in airs.air_refs().into_iter().zip(today.air_refs()) {
         let count = air.num_precomputed_columns();

@@ -202,6 +202,7 @@ where
             slot_of: &self.slot_of,
             preprocessed,
             num_preprocessed: preprocessed.len(),
+            free: &[],
             kinds: &self.kinds,
             num_vars: self.num_vars,
         }
@@ -218,6 +219,20 @@ where
     /// table whose program columns are exactly what binds the proof to its
     /// program. Taking the count from the AIR is what makes an unsettled prefix
     /// a refusal instead of an unchecked column.
+    /// [`Self::statement_with_preprocessed`] with the prefix columns `free`
+    /// left to the argument ([`TableStatement::free`]): every other column is
+    /// compared with the verifier's copy.
+    pub fn statement_with_preprocessed_free<'s>(
+        &'s self,
+        preprocessed: &'s [Mle<F>],
+        free: &'s [usize],
+    ) -> TableStatement<'s, F, E> {
+        TableStatement {
+            free,
+            ..self.statement_with_preprocessed(preprocessed)
+        }
+    }
+
     pub fn statement_with_prepared_prefix(&self, count: usize) -> TableStatement<'_, F, E> {
         TableStatement {
             shape: &self.shape,
@@ -225,6 +240,7 @@ where
             slot_of: &self.slot_of,
             preprocessed: &[],
             num_preprocessed: count,
+            free: &[],
             kinds: &self.kinds,
             num_vars: self.num_vars,
         }
@@ -1088,6 +1104,12 @@ pub struct TableStatement<'a, F: IsFFTField + IsPrimeField, E: IsField> {
     /// every preprocessed column is either opened out of band or recomputed
     /// here, never neither.
     pub num_preprocessed: usize,
+    /// Preprocessed columns (ascending, each `< num_preprocessed`) the verifier
+    /// does NOT compare with its own copy: witness columns that sit in the
+    /// prefix (a recursion level's send counts under witness multiplicities),
+    /// settled by the argument alone. Empty: every preprocessed column is
+    /// compared (today's format).
+    pub free: &'a [usize],
     pub kinds: &'a [FactorKind],
     pub num_vars: usize,
 }
@@ -1844,8 +1866,24 @@ where
     }
     // Each unsettled column's claimed value, read through its slot; then
     // every one of them evaluated at once.
+    // ★ Free columns (witness columns in the prefix) are the argument's alone:
+    // neither claimed nor evaluated. A free list must be ascending and inside
+    // the prefix, or the table is refused.
+    let free = statement.free;
+    if free.windows(2).any(|w| w[0] >= w[1]) || free.last().is_some_and(|&c| c >= count) {
+        return Err(MlError::QueryCountMismatch {
+            expected: count,
+            got: free.last().map_or(0, |&c| c + 1),
+        });
+    }
+    let kept = |col: &usize| free.binary_search(col).is_err();
     let mut claims = Vec::new();
-    for col in (0..statement.preprocessed.len()).skip(settled_out_of_band) {
+    let mut kept_cols = Vec::new();
+    for col in (0..statement.preprocessed.len())
+        .skip(settled_out_of_band)
+        .filter(kept)
+    {
+        kept_cols.push(col);
         let factor = slot(statement.slot_of, col)?;
         // A preprocessed column is read unshifted by construction: `TableLayout`
         // registers every main column that way. Anything else means the two
@@ -1877,6 +1915,16 @@ where
         .preprocessed
         .get(settled_out_of_band..)
         .unwrap_or(&[]);
+    let kept_owned: Vec<Mle<F>>;
+    let unsettled: &[Mle<F>] = if free.is_empty() {
+        unsettled
+    } else {
+        kept_owned = kept_cols
+            .iter()
+            .map(|&c| statement.preprocessed[c].clone())
+            .collect();
+        &kept_owned
+    };
     // One claim a column, or nothing is compared past the shorter side.
     if claims.len() != unsettled.len() {
         return Err(MlError::PreprocessedClaimCount {
@@ -1897,7 +1945,7 @@ where
         .position(|(value, claimed)| value != *claimed)
     {
         return Err(MlError::PreprocessedMismatch {
-            column: settled_out_of_band + k,
+            column: kept_cols[k],
         });
     }
     Ok(())

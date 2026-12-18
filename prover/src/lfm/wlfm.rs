@@ -3995,12 +3995,14 @@ pub(crate) fn digest_of_values(
         .zip(points)
         .zip(values)
         .enumerate()
-        .map(|(k, ((&(table, num_vars, _), point), values))| DigestedTable {
-            table,
-            num_vars,
-            point,
-            values: if a.witness_mult { &kept[k] } else { values },
-        })
+        .map(
+            |(k, ((&(table, num_vars, _), point), values))| DigestedTable {
+                table,
+                num_vars,
+                point,
+                values: if a.witness_mult { &kept[k] } else { values },
+            },
+        )
         .collect();
     let digest = digested_columns_digest(&a.program_id, &entries)?;
     Ok(digest_words(&digest))
@@ -6359,6 +6361,18 @@ pub(crate) fn verify_wlfm_with(
         .map(|(air, &(width, num_vars))| layout_of(*air, width, num_vars))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("{e:?}"))?;
+    // Under witness multiplicities each table's send counts are the
+    // argument's: the native check leaves them free, as the digest does
+    // ([`digested_columns`]).
+    let free: Vec<Vec<usize>> = if artifacts.witness_mult {
+        table_layouts
+            .iter()
+            .zip(&artifacts.counts)
+            .map(|(layout, &count)| witness_mult_columns(layout.interactions(), count))
+            .collect::<Result<_, _>>()?
+    } else {
+        vec![Vec::new(); table_layouts.len()]
+    };
     let statements: Vec<TableStatement<'_, F, E>> = table_layouts
         .iter()
         .zip(&artifacts.counts)
@@ -6371,7 +6385,7 @@ pub(crate) fn verify_wlfm_with(
             // The verifier's own columns: their count is the AIR's
             // (`check_evaluated`), and each is checked at the table's point.
             WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => {
-                layout.statement_with_preprocessed(&artifacts.evaluated[t])
+                layout.statement_with_preprocessed_free(&artifacts.evaluated[t], &free[t])
             }
         })
         .collect();
@@ -6751,7 +6765,9 @@ pub fn witness_mult_columns(
 ) -> Result<Vec<usize>, String> {
     let mem = u64::from(crate::tables::types::BusId::LfmMem);
     let is_count = |i: &BusInteraction| {
-        i.bus_id == mem && i.is_sender && matches!(i.multiplicity, Multiplicity::Column(c) if c < count)
+        i.bus_id == mem
+            && i.is_sender
+            && matches!(i.multiplicity, Multiplicity::Column(c) if c < count)
     };
     let mut free: Vec<usize> = interactions
         .iter()

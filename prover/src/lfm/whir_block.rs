@@ -2180,9 +2180,17 @@ impl WhirBlockPlan {
         let b = LfmBuilder::new()
             .with_wrap_hash(self.wrap_hash())
             .with_b3_lean(true);
-        match self.cap_mux {
+        let b = match self.cap_mux {
             Some(mode) => b.with_cap_mux(mode),
             None => b,
+        };
+        // Design B1: today's chain's level 1 (not the fixed leaf) reserves the sink, address 0,
+        // for its send counts as witness (`levels::LEVEL1_WITNESS_MULT`). Last: the sink is the
+        // first address, and the other choices refuse a builder that has one.
+        if !self.r2_fixed() && super::levels::level1_witness_mult_on() {
+            b.with_witness_mult()
+        } else {
+            b
         }
     }
 
