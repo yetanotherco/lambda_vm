@@ -6303,7 +6303,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let purge_at_start = if keep {
         None
     } else {
-        crate::alloc_purge::purge_now()
+        crate::alloc_purge::purge_pair_scratch(false)
     };
     card_pad_bytes()?;
     card_budget_pct()?;
@@ -8188,7 +8188,7 @@ fn prove_levels_from_level1(
     // What the levels freed, back to the OS before the next block's base (a pair's coordinator:
     // after its file is out, by its series).
     if purge_at_end {
-        times.purges[1] = crate::alloc_purge::purge_now();
+        times.purges[1] = crate::alloc_purge::purge_pair_scratch(false);
     }
     Ok((levels, proofs, digested_points))
 }

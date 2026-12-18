@@ -548,8 +548,20 @@ pub fn purge_now() -> Option<Purge> {
     purge_all_arenas()
 }
 
+/// A/B word only (dies after the A/B): `ZF_RETAIN_AB=1` keeps freed pages between and within
+/// jobs on every path, under the committed Pair's room rule.
+pub(crate) fn retain_ab() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("ZF_RETAIN_AB").is_ok_and(|v| v == "1");
+        eprintln!("ZF RETAIN AB: {}", if on { "on" } else { "off" });
+        on
+    })
+}
+
 /// Retain faulted scratch between phases and jobs of the committed resident Pair.
 pub(crate) fn purge_pair_scratch(retain: bool) -> Option<Purge> {
+    let retain = retain || retain_ab();
     if retain
         && !PRESSURE.load(std::sync::atomic::Ordering::Relaxed)
         && crate::block_whir::room_for_pair_scratch()
