@@ -1205,8 +1205,8 @@ pub(crate) fn stream_final_block(count: usize) -> usize {
 /// parameters). A verifier constant of the entry.
 pub(crate) fn column_cap(class: char) -> Option<usize> {
     match class {
-        // Design A lever (PoC): F's carried cap sized to the three named blocks' largest F group
-        // (4,414 columns) instead of 10,240.
+        // Design A (PoC): the SMALL F envelope, sized to the three named blocks' largest F group
+        // (4,414 columns). A wider F group takes the large envelope [`F_CAP_LARGE`].
         'F' => Some(4_608),
         'W' => Some(340),
         // P holds 52 ordinary pages and nine private pages at eight columns each,
@@ -1242,6 +1242,24 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
         (4, 2) => 7_365,
         (4, 3) => 5_735,
         _ => BY_POS.get(pos).copied().unwrap_or(10_240),
+    }
+}
+
+/// Design A (PoC), two F envelopes: the LARGE F envelope's carried cap (the former single cap, so
+/// admission is unchanged). An F group whose columns exceed the small cap [`column_cap`]`('F')`, or
+/// with a member wider than twice it, takes this one; the choice is a function of the admitted
+/// frame (prover and verifier derive it alike).
+pub(crate) const F_CAP_LARGE: usize = 10_240;
+
+/// Design A (PoC): an F group's envelope from its member column counts (small cap or
+/// [`F_CAP_LARGE`]).
+pub(crate) fn f_envelope(cols: &[usize]) -> usize {
+    let small = column_cap('F').expect("the F cap");
+    let c: usize = cols.iter().sum();
+    if c > small || cols.iter().any(|&w| w > 2 * small) {
+        F_CAP_LARGE
+    } else {
+        small
     }
 }
 
@@ -1301,7 +1319,6 @@ pub(crate) fn carried_caps_at(
     group_cols: &[Vec<usize>],
     profile: super::route2_routing::R2Profile,
 ) -> Result<Vec<Option<usize>>, String> {
-    let default_f_cap = column_cap('F').expect("the F cap");
     let n_f = classes.iter().filter(|c| **c == Some('F')).count();
     let pair_six = profile == super::route2_routing::R2Profile::PairSix;
     if pair_six && n_f != PAIR_SIX_F_CAPS.len() {
@@ -1315,7 +1332,7 @@ pub(crate) fn carried_caps_at(
         let f_cap = if pair_six && class == 'F' {
             PAIR_SIX_F_CAPS[f_rank]
         } else {
-            default_f_cap
+            f_envelope(cols)
         };
         let at = if class == 'F' {
             f_rank += 1;

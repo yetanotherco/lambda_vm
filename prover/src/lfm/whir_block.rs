@@ -3111,11 +3111,23 @@ impl WhirBlockPlan {
         let mut keys = vec![b'f'];
         for &g in groups {
             let c = classes.get(g).copied().flatten().unwrap_or('?');
-            keys.push(if Some(g) == last_k { b'k' } else { c as u8 });
+            // Design A, two F envelopes: a group at the large envelope is its own body class.
+            let large_f = c == 'F'
+                && self.route2_leaf.as_ref().is_some_and(|r| {
+                    r.carried.get(g).copied().flatten()
+                        == Some(super::route2_open::F_CAP_LARGE)
+                });
+            keys.push(if Some(g) == last_k {
+                b'k'
+            } else if large_f {
+                b'G'
+            } else {
+                c as u8
+            });
         }
         keys.push(b't');
         let n = keys.len();
-        for c in [b'K', b'C', b'W', b'E', b'F', b'P'] {
+        for c in [b'K', b'C', b'W', b'E', b'F', b'G', b'P'] {
             let at: Vec<usize> = (1..n - 1).filter(|&i| keys[i] == c).collect();
             if at.len() >= 2 {
                 keys[at[0]] = c | 0x80;
