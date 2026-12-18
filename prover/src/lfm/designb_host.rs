@@ -1957,6 +1957,7 @@ pub(crate) fn page_compiled(
 /// PoC: drop a kept order (a verifier has no records to gather).
 pub(crate) fn clear_paged() {
     *PAGED.lock().unwrap() = None;
+    *PAGED_INV.write().unwrap() = None;
 }
 
 /// PoC: keep `order` for [`page_records`].
