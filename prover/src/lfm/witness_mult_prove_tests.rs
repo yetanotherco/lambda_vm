@@ -271,3 +271,124 @@ fn the_lanes_self_cancel_is_refused_and_its_gate_is_load_bearing() {
     let proof = self_cancel(true).expect("with the gates dropped the self-cancel is accepted");
     assert_eq!(proof.public_words[0].1, word(77));
 }
+
+/// ★ F4(a), level 1 as production checks it: level 2's leg digests level 1's prefix values at the
+/// file's points (`wlfm_leg`: each table's kept columns by `digested_columns` over its prove
+/// layout's interactions) and the host compares them with its own (`check_digested` /
+/// `digest_of_values`), under one mask. Each column the mask keeps (an address, a gate, a value)
+/// forged alone is refused; a free send count forged alone moves neither digest, and all of them
+/// forged at once neither. Not a proof: the values are the host's own at seeded points.
+#[test]
+fn the_digest_refuses_a_forged_pinned_column_and_leaves_the_free_counts_out() {
+    use crate::multilinear_prove::layout_of;
+    use crate::tables::types::{FEE, fee3};
+    use super::wlfm::{
+        DigestedTable, StackPlace, check_digested, derive_digest_words, digest_of_values,
+        digest_words, digested_columns, digested_columns_digest, evaluate_columns_at,
+        prepare_wlfm, witness_mult_columns,
+    };
+
+    let program = program();
+    let levers = WlfmLevers {
+        prep: WlfmPrep::Digested,
+        witness_mult: true,
+        ..WlfmLevers::DEFAULT
+    };
+    let mut pre =
+        prepare_wlfm(&program, HASHER, WlfmRate::Two, levers).expect("the digested prebuild");
+    pre.bind(core::array::from_fn(|i| i as u8 + 1))
+        .expect("bound to a statement");
+    let build = pre.commit(StackPlace::Host).expect("the digested build");
+    let a = &build.artifacts;
+    assert!(a.witness_mult && a.prep == WlfmPrep::Digested);
+    let tables = a.digested_tables();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        FE::from(state >> 1)
+    };
+    let points: Vec<Vec<FEE>> = tables
+        .iter()
+        .map(|&(_, n, _)| (0..n).map(|_| fee3([next(), next(), next()])).collect())
+        .collect();
+    let values: Vec<Vec<FEE>> = tables
+        .iter()
+        .zip(&points)
+        .map(|(&(t, _, _), p)| evaluate_columns_at(&a.evaluated[t], p).expect("the host's values"))
+        .collect();
+    let airs = a.airs();
+    let shapes = a.shapes(&airs);
+    let refs = airs.air_refs();
+    // The leg's side, by its own inputs: each table's prove layout's interactions.
+    let leg = |values: &[Vec<FEE>]| -> Vec<LfmWord> {
+        let kept: Vec<Vec<FEE>> = tables
+            .iter()
+            .zip(values)
+            .map(|(&(t, _, count), v)| {
+                let (columns, height) = shapes[t];
+                let layout = layout_of(refs[t], columns, height).expect("the table's layout");
+                digested_columns(true, layout.interactions(), count)
+                    .expect("the kept columns")
+                    .iter()
+                    .map(|&c| v[c])
+                    .collect()
+            })
+            .collect();
+        let entries: Vec<DigestedTable<'_>> = tables
+            .iter()
+            .zip(&points)
+            .zip(&kept)
+            .map(|((&(table, num_vars, _), point), values)| DigestedTable {
+                table,
+                num_vars,
+                point,
+                values,
+            })
+            .collect();
+        digest_words(&digested_columns_digest(&a.program_id, &entries).expect("the digest"))
+    };
+    let honest = leg(&values);
+    assert_eq!(
+        honest,
+        derive_digest_words(a, &points).expect("the host's words"),
+        "the leg's rule is the host's"
+    );
+    check_digested(a, &points, &honest).expect("the honest values pass");
+    let (mut pinned, mut free_total, mut const_seen) = (0usize, 0usize, false);
+    let mut all_free = values.clone();
+    for (k, &(t, _, count)) in tables.iter().enumerate() {
+        let free = witness_mult_columns(refs[t].bus_interactions(), count).expect("send counts");
+        if refs[t].name() == "LFM_CONST" {
+            // Named: the constants' address and value are pinned, their count free.
+            assert!(!free.contains(&layout::const_::ADDR) && !free.contains(&layout::const_::V0));
+            assert!(free.contains(&layout::const_::MULT));
+            const_seen = true;
+        }
+        for c in 0..count {
+            let mut forged = values.clone();
+            forged[k][c] += FEE::one();
+            let words = leg(&forged);
+            assert_eq!(
+                words,
+                digest_of_values(a, &tables, &points, &forged).expect("the host's rule"),
+                "table {t} column {c}: one mask on both sides"
+            );
+            let verdict = check_digested(a, &points, &words);
+            if free.contains(&c) {
+                assert_eq!(words, honest, "table {t}: free count {c} leaves the digest");
+                assert!(verdict.is_ok(), "table {t}: free count {c}: {verdict:?}");
+                all_free[k][c] += FEE::one();
+                free_total += 1;
+            } else {
+                assert!(verdict.is_err(), "table {t}: forged pinned column {c} accepted");
+                pinned += 1;
+            }
+        }
+    }
+    println!("WM DIGEST {pinned} pinned columns refused, {free_total} free counts left out");
+    assert!(pinned > 0 && free_total > 0 && const_seen, "both kinds exercised");
+    assert_eq!(leg(&all_free), honest, "every free count forged at once");
+    check_digested(a, &points, &leg(&all_free)).expect("every free count forged at once");
+}

@@ -1846,6 +1846,8 @@ struct Hand {
     declared: Vec<Vec<u64>>,
     b3_lean: bool,
     arena_lens: Vec<u32>,
+    /// The join under witness multiplicities' sink rule (`Joiner::require_sink`).
+    sink: bool,
 }
 
 /// A lean BLAKE3 builder, as the levels' programs are built.
@@ -1862,6 +1864,7 @@ impl Hand {
             declared: Vec::new(),
             b3_lean: b.b3_lean(),
             arena_lens: Vec::new(),
+            sink: false,
         }
     }
 
@@ -1983,6 +1986,9 @@ impl Hand {
             LevelFrame::new(tables, &counts, &points, totals, self.b3_lean).expect("the frame");
         let run = || -> Result<(), Refusal> {
             let mut join = Joiner::new();
+            if self.sink {
+                join.require_sink();
+            }
             for k in 1..pieces.len() {
                 let out = consume(pieces[k].clone(), &starts[k], &frame, &declared[k], &[])?;
                 join.add(out, &starts[k])?;
@@ -2250,6 +2256,77 @@ fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
         Some(Kind::Rows),
         "{pieces:?}"
     );
+}
+
+/// ★ F4(b) and F2: premise (Z) of witness multiplicities where the verifier joins level 1
+/// (`Joiner::require_sink`), on hand-built pieces (two hint words, each published by its own
+/// piece).
+/// - A front that writes address 0 (a builder that reserved no sink) is refused under the rule,
+///   by its text. MUTATION: the same front joined without the rule is admitted, so the refusal is
+///   the rule's and no other check holds it.
+/// - A sink-reserving builder's honest pieces are admitted under the rule.
+/// - Under the sink, a read of address 0, by the front or by a later piece, is refused as a read
+///   of an unwritten cell.
+#[test]
+fn the_join_holds_the_sink_unwritten_and_unread() {
+    use super::builder::Cell;
+    // `read_sink`: the piece (0 the front, 1 the later piece) that also publishes address 0.
+    let hand_of = |sink: bool, read_sink: Option<usize>| -> Hand {
+        let mut b = lean_builder();
+        if sink {
+            b = b.with_witness_mult();
+        }
+        let arena = b.declare_arena(2);
+        let mut hand = Hand::new(&b);
+        let l = b.hint_word(arena, 0);
+        let r = b.hint_word(arena, 1);
+        assert_eq!(l.addr().0, u64::from(sink), "the first cell, past the sink if any");
+        b.public(l);
+        if read_sink == Some(0) {
+            b.public(Cell(Addr(0)));
+        }
+        hand.cut(&mut b, &[]);
+        b.public(r);
+        if read_sink == Some(1) {
+            b.public(Cell(Addr(0)));
+        }
+        hand.cut(&mut b, &[]);
+        hand.sink = sink;
+        hand
+    };
+    // A front that writes address 0, under the rule and (the mutation) without it.
+    let mut hand = hand_of(false, None);
+    hand.sink = true;
+    let (whole, written) = hand.verdicts(|_, _| {}, None);
+    println!("SINK a front that writes address 0, under the rule: whole {whole:?} · pieces {written:?}");
+    assert!(
+        matches!(&written, Err(Refusal::Piece(why))
+            if why.contains("witness multiplicities: the front writes address 0, the sink")),
+        "{written:?}"
+    );
+    hand.sink = false;
+    let (whole, unruled) = hand.verdicts(|_, _| {}, None);
+    println!("SINK the same front without the rule: whole {whole:?} · pieces {unruled:?}");
+    assert!(
+        whole.is_none() && unruled.is_ok(),
+        "without the rule the front is admitted: {unruled:?}"
+    );
+    // A sink-reserving builder, honest.
+    let (whole, honest) = hand_of(true, None).verdicts(|_, _| {}, None);
+    println!("SINK the sink reserved, honest: whole {whole:?} · pieces {honest:?}");
+    assert!(whole.is_none() && honest.is_ok(), "{honest:?}");
+    // A read of the sink, by the front and by a later piece.
+    for k in [0usize, 1] {
+        let (whole, read) = hand_of(true, Some(k)).verdicts(|_, _| {}, None);
+        println!("SINK a read of address 0 by piece {k}: whole {whole:?} · pieces {read:?}");
+        assert!(
+            matches!(
+                read,
+                Err(Refusal::Admission(LfmViolation::ReadOfUnwritten { addr: 0 }))
+            ),
+            "piece {k}: {read:?}"
+        );
+    }
 }
 
 /// The two emitter properties the pieces' new rules rest on, on `plan`'s
