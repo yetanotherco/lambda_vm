@@ -259,6 +259,29 @@ impl LfmRecords {
     }
 }
 
+/// PoC lever (b): level 1's inverse page order when `program` is level 1's paged program.
+#[inline]
+fn paged_inv_of(program: &LfmProgram) -> Option<Arc<Vec<Vec<u32>>>> {
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    return super::designb_host::paged_inv(&program.instrs);
+    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
+    {
+        let _ = program;
+        None
+    }
+}
+
+#[inline]
+fn paged_slot(inv: &[Vec<u32>], instr: &Instr, slot: u32) -> u32 {
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    return super::designb_host::paged_slot(inv, instr, slot);
+    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
+    {
+        let _ = (inv, instr);
+        slot
+    }
+}
+
 /// Preserve per-chip program order for trace fill. The serial loop appends and the level loop
 /// writes each instruction's assigned slot.
 #[derive(Debug, Clone, Copy)]
@@ -1990,6 +2013,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             return Err(LfmExecError::Internal("an in-order wave without buckets"));
         };
         let picked = b.picked(self.landed, before);
+        let inv = paged_inv_of(self.program);
         let mut heads = vec![0usize; picked.len()];
         let (mut ran, mut hashes) = (0usize, 0usize);
         let t = Instant::now();
@@ -2024,6 +2048,10 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                 wave_trace::note_index(i);
                 let instr = &self.program.instrs[i];
                 let slot = self.levels.record_row(i);
+                let slot_p = match &inv {
+                    Some(inv) => paged_slot(inv, instr, slot),
+                    None => slot,
+                };
                 match instr {
                     Instr::B3l(_) => {
                         let out = hash_one(&self.m.memory, instr)?;
@@ -2042,7 +2070,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                         &mut self.records,
                         &mut self.public_words,
                         instr,
-                        Sink::Slot(slot),
+                        Sink::Slot(slot_p),
                     )?,
                 }
                 ran += 1;
@@ -2272,15 +2300,16 @@ fn run_level(
     // topological order, so that is enough.
     let t = Instant::now();
     ran += others.len();
+    let inv = paged_inv_of(program);
     for &i in others {
         let i = i as usize;
-        step(
-            m,
-            records,
-            public_words,
-            &program.instrs[i],
-            Sink::Slot(levels.record_row(i)),
-        )?;
+        let instr = &program.instrs[i];
+        let slot = levels.record_row(i);
+        let slot = match &inv {
+            Some(inv) => paged_slot(inv, instr, slot),
+            None => slot,
+        };
+        step(m, records, public_words, instr, Sink::Slot(slot))?;
     }
     split.residue += t.elapsed().as_secs_f64();
     Ok(ran)
