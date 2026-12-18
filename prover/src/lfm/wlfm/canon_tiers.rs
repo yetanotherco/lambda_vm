@@ -15,10 +15,12 @@
 //! The covering rule (tier-gap lane): each level takes the first tier of [`RULE`] whose shape keeps
 //! the level's natural group count, at level 1 at most two polynomials more, and does not go on
 //! past a level the natural layout ends at (the wrap line); when every tier is refused, the forced
-//! last resort [`FORCED`]. The choice is a deterministic function of the level's own prebuild
-//! (made in [`crate::lfm::levels::prepare_as_level_bound`], which every prover and verifier
-//! path goes through), so both sides reach it from the same program rows; no proof byte names it.
-//! Census rule A's level-2 +5 % leg check is not applied (it needs the next level's program).
+//! last resort [`FORCED`]. The choice is a pure function of the level's program rows and round
+//! form: each candidate's table list and groups derived from the rows alone, on the choosing
+//! thread, in [`crate::lfm::levels::prepare_as_level_bound`], which every prover and verifier path
+//! goes through (its call site names the rows, [`level_rows`]). Fixed per rows; no proof byte
+//! names it. Census rule A's level-2 +5 % leg check is not applied (it needs the next level's
+//! program).
 
 use super::{ChipCuts, ProgramRows, chip_chunk_rows_split, chip_cut, chip_split};
 use crate::lfm::b3l_tables::B3lShape;
@@ -79,45 +81,46 @@ type Key = ([usize; NUM_CHIPS], bool);
 
 /// The chosen tier of every level program seen (by its rows).
 static CHOICE: Mutex<BTreeMap<Key, usize>> = Mutex::new(BTreeMap::new());
-/// One choice at a time.
-static CHOOSING: Mutex<()> = Mutex::new(());
-/// How long a format call waits for its level's tier before taking primary.
-const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 thread_local! {
-    /// The mode under trial on this thread (a choice's shape builds), and the rows it saw.
+    /// The mode under trial on this thread (a choice's shape arithmetic).
     static TRIAL: Cell<Option<Mode>> = const { Cell::new(None) };
-    static SEEN: std::cell::RefCell<Vec<ProgramRows>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The level about to be prepared on this thread: its rows and round form (set at the call
+    /// site of [`crate::lfm::levels::prepare_as_level_bound`], read by its choice).
+    static LEVEL: Cell<Option<(ProgramRows, Option<u8>)>> = const { Cell::new(None) };
 }
 
 fn key(rows: &ProgramRows) -> Key {
     (rows.real, rows.lean_tail.is_some())
 }
 
-fn chosen_of(k: &Key) -> Option<usize> {
-    CHOICE.lock().expect("choice").get(k).copied()
-}
-
-/// The mode for `rows`: this thread's trial's (recording the rows), else its chosen tier. A
-/// format call ahead of its level's choice (a trace fill beside the prebuild) waits for it; past
-/// [`WAIT`], primary.
+/// The mode for `rows`: this thread's trial's, else its chosen tier, else primary.
 fn mode(rows: &ProgramRows) -> Mode {
     if let Some(m) = TRIAL.with(Cell::get) {
-        SEEN.with(|s| s.borrow_mut().push(*rows));
         return m;
     }
-    let k = key(rows);
-    let t0 = std::time::Instant::now();
-    loop {
-        if let Some(i) = chosen_of(&k) {
-            return Mode::Tier(i);
-        }
-        if t0.elapsed() > WAIT {
-            eprintln!("CANON-TIERS wait timeout: primary for rows {:?}", rows.real);
-            return Mode::Tier(0);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    match CHOICE.lock().expect("choice").get(&key(rows)) {
+        Some(&i) => Mode::Tier(i),
+        None => Mode::Tier(0),
     }
+}
+
+/// Names the level about to be prepared on this thread until the guard drops.
+pub(crate) struct LevelGuard(Option<(ProgramRows, Option<u8>)>);
+
+impl Drop for LevelGuard {
+    fn drop(&mut self) {
+        LEVEL.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn level_rows(rows: ProgramRows, rounds: Option<u8>) -> LevelGuard {
+    LevelGuard(LEVEL.with(|c| c.replace(Some((rows, rounds)))))
+}
+
+/// The level named on this thread, if any.
+pub(crate) fn level() -> Option<(ProgramRows, Option<u8>)> {
+    LEVEL.with(Cell::get)
 }
 
 /// Whether this thread is inside a choice (no nested choice).
@@ -125,37 +128,21 @@ pub(crate) fn in_trial() -> bool {
     TRIAL.with(Cell::get).is_some()
 }
 
-/// A guard over one level's choice: [`Choosing::trial`] runs a build on this thread under a mode
-/// and returns the program rows it cut; [`Choosing::record`] fixes the tier for those rows.
-pub(crate) struct Choosing {
-    _g: std::sync::MutexGuard<'static, ()>,
+/// The tier already fixed for `rows`, if any.
+pub(crate) fn chosen(rows: &ProgramRows) -> Option<usize> {
+    CHOICE.lock().expect("choice").get(&key(rows)).copied()
 }
 
-impl Choosing {
-    pub(crate) fn start() -> Self {
-        Self {
-            _g: CHOOSING.lock().unwrap_or_else(|e| e.into_inner()),
-        }
-    }
+/// `f` under `m` on this thread.
+pub(crate) fn trial<T>(m: Mode, f: impl FnOnce() -> T) -> T {
+    let prev = TRIAL.with(|c| c.replace(Some(m)));
+    let out = f();
+    TRIAL.with(|c| c.set(prev));
+    out
+}
 
-    pub(crate) fn trial<T>(&self, m: Mode, f: impl FnOnce() -> T) -> (T, Vec<ProgramRows>) {
-        SEEN.with(|s| s.borrow_mut().clear());
-        TRIAL.with(|c| c.set(Some(m)));
-        let out = f();
-        TRIAL.with(|c| c.set(None));
-        let mut seen = SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
-        seen.dedup();
-        (out, seen)
-    }
-
-    /// The tier already fixed for `rows`, if any.
-    pub(crate) fn chosen(&self, rows: &ProgramRows) -> Option<usize> {
-        chosen_of(&key(rows))
-    }
-
-    pub(crate) fn record(&self, rows: &ProgramRows, i: usize) {
-        CHOICE.lock().expect("choice").insert(key(rows), i);
-    }
+pub(crate) fn record(rows: &ProgramRows, i: usize) {
+    CHOICE.lock().expect("choice").insert(key(rows), i);
 }
 
 /// Whether the canonical tiers are on (the `canon-tiers` feature): a verifier constant.
