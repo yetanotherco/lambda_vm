@@ -281,8 +281,8 @@ pub fn memory_target_bytes() -> u64 {
 /// Off Linux, without a cgroup reading, or with no target, never.
 pub(crate) fn retain_room() -> bool {
     let host = HostReading::now();
-    let working = (host.raw_charged != 0)
-        .then(|| host.raw_charged.saturating_sub(host.inactive_file));
+    let working =
+        (host.raw_charged != 0).then(|| host.raw_charged.saturating_sub(host.inactive_file));
     retain_under(memlog::proc_rss_bytes(), working, memory_target_bytes())
 }
 
@@ -720,9 +720,10 @@ const PRESSURE_SHARE: (u64, u64) = (17, 20);
 fn note_pressure_past(host: u64, target: u64) -> bool {
     // Pages a boundary kept count in the reading: hand them back and read
     // again before calling the block short.
-    let short = memory_short(host, target)
-        && !(crate::alloc_purge::release_kept()
-            && !memory_short(HostReading::now().real_bytes(), target));
+    let mut short = memory_short(host, target);
+    if short && crate::alloc_purge::release_kept() {
+        short = memory_short(HostReading::now().real_bytes(), target);
+    }
     if short {
         crate::alloc_purge::note_memory_pressure();
     }

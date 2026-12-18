@@ -684,7 +684,10 @@ mod tests {
         assert!(!release_kept(), "nothing kept after a release");
         KEPT.store(true, Ordering::Release);
         purge_now().expect("the test build purges");
-        assert!(!KEPT.load(Ordering::Acquire), "a purge returns the kept pages");
+        assert!(
+            !KEPT.load(Ordering::Acquire),
+            "a purge returns the kept pages"
+        );
         assert!(!release_kept());
     }
 
