@@ -378,3 +378,24 @@ fn the_held_bytes_are_the_resident_set_less_the_allocators_dirty_pages() {
         7 * GIB as u64
     );
 }
+
+/// A resident prover keeps its freed pages between jobs only while its resident
+/// set is under half the host's target: a one-host pair's two processes then
+/// stay under the target together, and a giant block's high-water is purged.
+#[test]
+fn retention_keeps_pages_under_half_the_target_only() {
+    use super::retain_under;
+    const G: usize = 1 << 30;
+    // A 125 GB host: a 116 GiB target less the 10 GiB margin.
+    let target = 106 * GIB;
+    // Today's blocks: ~46 GiB held between jobs, kept.
+    assert!(retain_under(Some(46 * G), target));
+    // Just under and at half the target.
+    assert!(retain_under(Some(53 * G - 1), target));
+    assert!(!retain_under(Some(53 * G), target));
+    // A giant block's high-water (110-170 GiB on a large host), purged.
+    assert!(!retain_under(Some(110 * G), 250 * GIB));
+    // No reading, no target: purge, today's behaviour.
+    assert!(!retain_under(None, target));
+    assert!(!retain_under(Some(G), u64::MAX));
+}

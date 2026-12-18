@@ -268,6 +268,23 @@ pub fn memory_target_bytes() -> u64 {
     memory_target_from(limit, mem_total)
 }
 
+/// Whether this resident prover may keep its allocator's freed pages between
+/// jobs ([`crate::alloc_purge::purge_unless_retained`]): its resident set
+/// (`VmRSS`, the kept pages included) is under half the host's memory target
+/// ([`memory_target_bytes`]). Half, so the two resident processes of a one-host
+/// pair together stay under the target; a giant block's high-water (110-170
+/// GiB) is over it and goes back to the OS at the job's end. Off Linux, or with
+/// no target, never.
+pub(crate) fn retain_room() -> bool {
+    retain_under(memlog::proc_rss_bytes(), memory_target_bytes())
+}
+
+/// [`retain_room`]'s rule: a resident set read, a target known, and the first
+/// under half the second.
+fn retain_under(rss: Option<usize>, target: u64) -> bool {
+    target != u64::MAX && rss.is_some_and(|rss| (rss as u64) < target / 2)
+}
+
 /// What this process holds now that a block's base does not take back: its
 /// resident set (Linux `VmRSS`) less the allocator's freed pages still
 /// resident ([`held_from`]). 0 where the resident set is not read (off

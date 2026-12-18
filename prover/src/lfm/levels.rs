@@ -4674,8 +4674,8 @@ pub(super) fn prove_block_levels_program(
     let pool = program_pool()?;
     let pool = pool.as_ref();
     // What the process freed before this block (an earlier block, its
-    // verification) goes back to the OS first, so the peak this block's base
-    // reads starts from what is live, not from pages the allocator keeps.
+    // verification) goes back to the OS first, unless the process keeps it
+    // for this block's faults ([`crate::alloc_purge::purge_unless_retained`]).
     let keep = keep_memory();
     if keep {
         eprintln!(
@@ -4685,7 +4685,7 @@ pub(super) fn prove_block_levels_program(
     let purge_at_start = if keep {
         None
     } else {
-        crate::alloc_purge::purge_now()
+        crate::alloc_purge::purge_unless_retained()
     };
     card_pad_bytes()?;
     card_budget_pct()?;
@@ -5243,10 +5243,11 @@ pub(super) fn prove_block_levels_program(
         *stx.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *ptx.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // The base's freed pages back to the OS, on a thread of their own
-        // beside level 1: the levels' threads would not reuse them.
+        // beside level 1, unless the process keeps them
+        // ([`crate::alloc_purge::purge_unless_retained`]).
         let purge = proved
             .is_ok()
-            .then(|| scope.spawn(crate::alloc_purge::purge_now));
+            .then(|| scope.spawn(crate::alloc_purge::purge_unless_retained));
         // The card is free: level 1's stacks are committed on it now, while
         // level 1's execution finishes on the host.
         let first = match builder {
@@ -5519,10 +5520,10 @@ pub(super) fn prove_block_levels_program(
         };
         times.release = (t_release.elapsed().as_secs_f64(), free_beside_on);
         // What the execution and the program held, back to the OS on a
-        // thread of its own beside the prove.
+        // thread of its own beside the prove, unless the process keeps it.
         let purge_filled = scope.spawn(move || {
             drop(taken);
-            crate::alloc_purge::purge_now()
+            crate::alloc_purge::purge_unless_retained()
         });
         if let Some(r) = resident_now() {
             times.resident.push(("level 1 filled", r));
@@ -5905,8 +5906,9 @@ pub(super) fn prove_block_levels_program(
             .map(|l| l.build.artifacts.rounds)
             .collect::<Vec<_>>()
     );
-    // What the levels freed, back to the OS before the next block's base.
-    times.purges[1] = crate::alloc_purge::purge_now();
+    // What the levels freed, back to the OS before the next block's base,
+    // unless the process keeps it for that block (under the retention bound).
+    times.purges[1] = crate::alloc_purge::purge_unless_retained();
     Ok(LevelsRun {
         base_proof,
         base_stamps,

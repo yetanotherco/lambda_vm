@@ -548,10 +548,25 @@ pub fn purge_now() -> Option<Purge> {
     purge_all_arenas()
 }
 
-/// Reclaim the host allocations of a finished resident job. The pinned pool's
-/// arenas keep their pages, and purging leaves the CUDA context untouched.
+/// Purge at a boundary of a resident prover's jobs, unless the process may keep
+/// its freed pages for what comes next: no memory pressure in the block and its
+/// resident set, those pages included, under the retention bound
+/// ([`crate::block_whir::retain_room`]). The next job reuses the kept pages
+/// instead of faulting fresh ones (0.17 s a block on one card, 0.9 s on a
+/// two-socket pair, in the A/B); a job that grew past the bound (a giant block)
+/// gives them back here.
+pub(crate) fn purge_unless_retained() -> Option<Purge> {
+    if !PRESSURE.load(std::sync::atomic::Ordering::Relaxed) && crate::block_whir::retain_room() {
+        return None;
+    }
+    purge_now()
+}
+
+/// Reclaim the host allocations of a finished resident job, unless they are
+/// kept for the next one ([`purge_unless_retained`]). The pinned pool's arenas
+/// keep their pages, and purging leaves the CUDA context untouched.
 pub(crate) fn purge_resident_job() {
-    if let Some(purge) = purge_now() {
+    if let Some(purge) = purge_unless_retained() {
         eprintln!(
             "CLUSTER TCP: idle allocator purge {:.3}s · jemalloc resident {} to {} bytes",
             purge.secs, purge.resident_before, purge.resident_after,
