@@ -47,8 +47,8 @@ What is assumed, as in `Fixed.lean`: the values of the columns at `r` that the v
 those of the committed columns' multilinear extensions (WHIR), and the challenges are drawn
 after the columns are committed (Fiat-Shamir).
 
-What is left for the end-to-end theorem: `sound_witness` asks that no component uses Clean's
-lookups, which no ensemble of the model proves yet.
+`sound_witness` asks that no component uses Clean's lookups; `Chips.lean` proves it for
+`eqLookup` and `LtStaged`.
 -/
 
 namespace LambdaVM.Verifier.Zerocheck

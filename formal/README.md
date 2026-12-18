@@ -474,25 +474,69 @@ other four prove soundness and completeness:
   `q ≡ 1`). It is `mle_append` (`combine_holds`), and a false chunk claim
   survives for at most `ℓ/|K|` of the `s'` (`sound`).
 
+Three more files put the pieces together:
+
+- `Block.lean`: the block. A cut table's combined claim on `ℓ + (b' + n)`
+  variables is the group sumcheck's leaf claim on `(ℓ + b') + n`
+  (`combine_argue_holds`, `combine_argue_sound`); the `s'` of all the cut
+  tables of a group, drawn together, catch a false chunk claim but for
+  `L/|K|` (`chunks_stage`); a group is a sequence of stages, each with a prover
+  that sees the challenges before it, and its bounds add up
+  (`pipeline_sound`). `class_sound` is one class of buses: unbalanced leaves
+  pass the check on the claimed roots for at most `(n·L + n)/|K|` of `(α, z)`
+  when the roots are true, and a false root is caught by what follows.
+  `block_sound` is the block: `(α, z)` and `β` drawn once, the groups on their
+  own forks, the global balance once after them. If the global leaves do not
+  balance or a row breaks a constraint, the block is accepted with
+  probability at most `((n·L + n) + m + Σ_g ε_g)/|K|`, `ε_g` the bound of group
+  `g`'s stages.
+- `Static.lean`: `Fixed` and `StaticLookupChannel`. Rust commits BITWISE as
+  `2^n` rows of fixed columns and a multiplicity column; the model has one
+  row of multiplicities (`countedPushStatic`). If the verifier's own columns
+  spell the static table, the committed table's leaves add up message by
+  message to the idealized provider's, except with probability `n/|K|` over
+  the fixed-column check (`static_sound`).
+- `Chips.lean`: the facts the ensembles owe these theorems. No component of
+  `eqLookup` or `LtStaged` uses Clean's lookups (`hlookups`), and both fit
+  under the statement checks for counted pulls (`TableBound`, with `2^20 +
+  2^20 + 6` and `14` interactions per row set; `eqLookup_fitsUpTo`,
+  `ltStaged_fitsUpTo`).
+
+The model covers `verify_block_whir`, the base proof of one block. The
+recursion (`prover/src/lfm/`, the LFM machine and the chain of levels that
+`verify` checks by default; #1096 replaces it with Route 2) is not modelled.
+
 Hypotheses and gaps: WHIR (the column values at `r` are the committed
-columns' extensions) and Fiat-Shamir are assumed. Reads of a row's neighbour
-(shifted factors and `claim_reduce`) are not modelled, since Clean's
-constraints are per row; nor are the in-guest emitter or the recursion of
-#1096. #1096 (open) changes the ladder's schedule and the transcript's labels,
-not the relations of a step, and makes `DoubleC2`, which draws `c₂` in every
-step, the default; the schedule is a hypothesis of `ladder_sound` and the
-theorems count challenges without modelling the transcript, so they hold for
-both routes. The model always draws `c₂`, as `DoubleC2` does; `Double` draws
-it only in a step with a two-layer relation. A one-layer relation does not
-read it, so the bound is the same. That `N_{t,i}, D_{t,i}` are the
-interactions of `Witness.lean`, split into the global and local classes, and
-the step from `ladder_sound` and `Argue.sound` to the bus balance, are left
-for the end-to-end theorem. So is a cover of the witness by the tables:
-`sound_witness` asks that each table of the Clean witness be one table of the
-group with all its rows (`hcover`), which fails for a block with several
-groups, a chip split into several tables (`LT[0]`, `LT[1]`), a table Rust
-omits when empty, and `BITWISE` (one Rust table of `2^20` rows; one row per
-entry in the model).
+columns' extensions) and Fiat-Shamir are assumed. No production constraint
+reads a row's neighbour: `all_table_windows_match_captured_ir`
+(`prover/src/tests/ood_window_ir_tests.rs`) requires that the only next-row
+reads be the LogUp accumulator of the univariate path, so shifted factors and
+`claim_reduce` are not needed. `end_exemptions` (`RowDomain::except_last`) is
+not used in production and is not modelled. The in-guest emitter is not
+modelled. #1096 (open) changes the ladder's schedule and the transcript's
+labels, not the relations of a step, and makes `DoubleC2`, which draws `c₂` in
+every step, the default; the schedule is a hypothesis of `ladder_sound` and
+the theorems count challenges without modelling the transcript, so they hold
+for both routes. The model always draws `c₂`, as `DoubleC2` does; `Double`
+draws it in every step but one with only one-layer relations (the last step
+of a bin whose tallest tree has odd height). A one-layer relation does not
+read it, so the bound is the same. The partition of the tables into groups
+and of the trees into bins are parameters of `block_sound`, not derived from
+the packing, which #1096 changes; so is the schedule, and how each group's
+claims are those of its trees (`hgroup`). The zero-denominator rejection in
+Rust looks only at the trees' outputs; with true roots that is enough, as a
+root's denominator is the product of its leaves'.
+
+Left for the next step, joining the verifier to the Clean witness: that the
+leaves are the interactions of `Witness.lean`, split into the global and
+local classes, with their padding; one sign convention (Rust gives `+` to the
+sender, `Witness.lean` `−` to the pull, `CommitWitness` models COMMIT's sends
+as pushes); deriving `ladder_sound`'s schedule from `ladder_steps`; and a
+cover of the witness by the tables. `sound_witness` asks that each table of
+the Clean witness be one table of the group with all its rows (`hcover`),
+which fails for a block with several groups, a chip split into several
+tables (`LT[0]`, `LT[1]`), a table Rust omits when empty, and `BITWISE` (one
+Rust table of `2^20` rows; one row per entry in the model).
 
 ## What is intentionally not proven
 

@@ -98,3 +98,14 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Verifier.Argue.complete_witness
 #print axioms LambdaVM.Verifier.Chunks.combine_holds
 #print axioms LambdaVM.Verifier.Chunks.sound
+#print axioms LambdaVM.Verifier.Block.combine_argue_holds
+#print axioms LambdaVM.Verifier.Block.combine_argue_sound
+#print axioms LambdaVM.Verifier.Block.chunks_stage
+#print axioms LambdaVM.Verifier.Block.pipeline_sound
+#print axioms LambdaVM.Verifier.Block.class_sound
+#print axioms LambdaVM.Verifier.Block.block_sound
+#print axioms LambdaVM.Verifier.Static.static_sound
+#print axioms LambdaVM.Verifier.Chips.eqLookup_hlookups
+#print axioms LambdaVM.Verifier.Chips.ltStaged_hlookups
+#print axioms LambdaVM.Verifier.Chips.eqLookup_fitsUpTo
+#print axioms LambdaVM.Verifier.Chips.ltStaged_fitsUpTo
