@@ -678,7 +678,7 @@ impl GroupBuilders {
         }
     }
 
-    fn finish(self) -> LfmColumnGroups {
+    pub(crate) fn finish(self) -> LfmColumnGroups {
         LfmColumnGroups {
             const_: self.const_.finish(),
             balu: self.balu.finish(),
