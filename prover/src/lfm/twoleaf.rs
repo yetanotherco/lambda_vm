@@ -10,7 +10,7 @@ use super::giant_leaf::leaf_child;
 use super::*;
 use crate::lfm::{
     block_node::bind_fixed_leaf_join,
-    whir_block::{PartsOf, finish_program},
+    whir_block::finish_program,
     wlfm_leg::{emit_wlfm_leg_marked, wlfm_leg_builder},
 };
 
@@ -41,14 +41,15 @@ pub(crate) fn cuts(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
 fn balanced_cut(weights: Vec<u64>) -> usize {
     let n = weights.len();
     let total: u64 = weights.iter().sum();
-    // PoC (`ZF_A7_LEFT_PCT`, default 50): leaf 0's (the worker's) target share of the weights, so
-    // its leaf can land before leaf 1's prove ends. Read by the prover and the key's derivation
-    // alike.
+    // PoC (`ZF_A7_LEFT_PCT`, default 72): leaf 0's (the worker's) target share of the estimated
+    // costs. Read by the prover and the key's derivation alike. Design A11, Box B, 13 first-visit
+    // blocks: 50 / 60 / 66 / 72 / 78 = 1.43 / 1.38 / 1.34 / 1.32 / 1.36x ordinary (the worker's
+    // leaf lands at a nearly fixed time; the coordinator's leaf 1 shrinks with the share).
     let pct: u64 = std::env::var("ZF_A7_LEFT_PCT")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|p| (1..100).contains(p))
-        .unwrap_or(50);
+        .unwrap_or(72);
     let mut best = (u64::MAX, 1);
     let mut prefix = 0u64;
     for k in 1..n {

@@ -50,7 +50,7 @@ echo "designA11 $(date -u +%FT%TZ) cards 0+1 ($TAG)" > /root/zf/BUSY-designA11
 trap 'rm -f /root/zf/BUSY-designA11; echo "RELEASED $(date -u +%T)"' EXIT
 idle
 echo "TOOK CARDS $(date -u +%T)"
-TL="ZF_A7_TWOLEAF=1 ZF_A6_L3TAIL=1 ZF_A7_LEFT_PCT=${PCT:-58}"
+TL="ZF_A7_TWOLEAF=1 ZF_A6_L3TAIL=1 ZF_A7_LEFT_PCT=${PCT:-72}"
 TLB="$TL ZF_A10_XSTORE=1 ZF_A10_VALIDATE=beside ZF_A10_LAZYCUT=1"
 for a in ${ARMS:-ordinary tlB}; do
   case $a in
