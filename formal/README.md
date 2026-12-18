@@ -225,9 +225,11 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   of the column order (`8·(5x + y) + b` against `8·(x + 5y) + b`), which the
   differential check would catch at 160 of the 200 positions — they agree
   exactly when `x = y`, which `statePos_eq_stateCol_iff` proves.
-  The model is `KeccakRndForm::LeanLocal`, the form production runs:
+  The model is `KeccakRndForm::LeanLocal`, the form the block format runs by
+  default (`BlockFormat::DEFAULT`, what `cli prove` proves):
   `block_whir::format` sets `B3_BASE_LOCAL_DEFAULT = true`, so
-  `B3_BASE_KECCAK_RND` is `LeanLocal`, *"the form the levels verifier pins"*.
+  `B3_BASE_KECCAK_RND` is `LeanLocal`. `Full` is the type's `#[default]` and is
+  still what the whole-run builder uses.
   The three forms differ in the interaction list alone —
   `KeccakRndConstraints::eval` does not take the form — so the 141 constraints,
   and everything proven about them, are the chip's whatever the form.
@@ -268,10 +270,14 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   bits — not assumed, but what `unpackFlag_pack` and `unpackByte_pack` say.
   `pack_inj` proves that packing is unambiguous, which is what lets CPU and
   CPU32 unpack it with constraints and pin an instruction;
-  `unpack_of_guarantees` and `bounds_of_guarantees` are the interface they take.
-  The table is a `Program` parameter, not a constant, since it *is* the program;
-  binding it to an ELF is the verifier's job, outside the AIR, and the file says
-  so. `packed` is the one value in the whole model that passes `2^40`: it packs
+  `unpack_of_guarantees`, `bounds_of_guarantees` and `same_pc` are the interface
+  they take. The table is a `Program` parameter, not a constant, since it *is*
+  the program; binding it to an ELF is the verifier's job, outside the AIR, and
+  the file says so. `Program`'s two hypotheses, `wellFormed` and `pcFunctional`,
+  are checked on the prover's table by `lean_diff_decode_program`, and
+  `pcFunctional` holds only because no instruction sits at the padding's
+  `pc = 1`: `generate_decode_trace` does not check that, and the ELF's word
+  alignment is what keeps it true. `packed` is the one value in the whole model that passes `2^40`: it packs
   58 bits, so it needs the bound against `p` itself rather than the `2^40` helper
   every other limb uses. `decode.toml` is identical in all three spec revisions;
   PR #1049 rewrites `cpu.toml` and `cpu32.toml`, the consumers, instead.
@@ -425,20 +431,24 @@ enforces, on every PR:
   `lean_diff_keccak_round` compares against
   `bus_interactions_for(KeccakRndForm::LeanLocal)` and **not** `bus_interactions()`,
   which is `Full`: the model follows the form
-  `block_whir::format::B3_BASE_KECCAK_RND` pins, so comparing against the
-  default would check a list the prover uses only when a caller names it. The
+  `block_whir::format::B3_BASE_KECCAK_RND` pins for `BlockFormat::DEFAULT`, so
+  comparing against `Full` would check a different list. The
   interaction split (`LOCAL_BYTE_ALU` 808, `LOCAL_ARE_BYTES` 200, `KECCAK`
   twice, `KECCAK_RC` once) is what the export carries. Its honest-trace cases
   include the all-ones and all-zeros states, which the parity chain, the
   rotation carries and χ's complement each need and a random state reaches on
   no byte.
-- DECODE: no constraints and no circuit, so `lean_diff_decode` checks the one
-  thing the model asserts about shape — that `DecodeCore.pack` and
-  `ShrunkDecode::pack` agree — on 106 exported samples: all flags off, all on,
-  each flag alone, each byte field at `1`, `0x1F`, `0x7F`, `0x80` and `0xFF`,
-  and 64 pseudo-random fillings. There are no fixed rows to compare, since the
-  table is the program. The test range-checks each field itself, so a field out
-  of range is reported as an export bug and not as a packing disagreement.
+- DECODE: no constraints and no circuit. `lean_diff_decode` checks that
+  `DecodeCore.pack` and `ShrunkDecode::pack` agree on 106 exported samples: all
+  flags off, all on, each flag alone, each byte field at `1`, `0x1F`, `0x7F`,
+  `0x80` and `0xFF`, and 64 pseudo-random fillings. It also takes three messages
+  out of `DECODE.table` itself and checks them against `bus_interactions()`
+  evaluated on the row the generator writes, which pins the bus, the direction,
+  the multiplicity and the order of the five elements — the first entry's are
+  pairwise distinct, so a permuted `Msg` would show. `lean_diff_decode_program`
+  checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
+  `instructions_from_elf` on an ELF made in the test, and that a map with an
+  instruction at `pc = 1` breaks them.
 - REGISTER: no constraints and no circuit either, so `lean_diff_register`
   checks the three `REG` interactions and their multiplicities -- `1`,
   `IS_PC`, `1 − IS_PC` -- against all 64 rows of a generated trace. The
@@ -603,7 +613,7 @@ writes the ensemble that crosses them. This model hit it on ALU, on ZERO, on MSB
 IS_HALF and on BYTE_ALU, each one a separate surprise.
 
 `Buses/Canonical.lean` says it up front. `modelChannels` lists the one spelling each bus
-uses; `lt_canonical` through `branch_canonical` check the seven chips against it, and four
+uses; `lt_canonical` through `keccakRound_canonical` check the eight chips against it, and four
 more checks do the same for the `LtStaged` and `eqLookup` ensembles and the stand-alone `SIGN`
 and `NEG` templates. `DvrmStaged` needs no check of its own: its `channels` is `modelChannels`
 itself. A chip that
@@ -617,7 +627,7 @@ closes by evaluating a `String` and then by `rfl` on two syntactically equal cha
 closures of a chip with 35 interactions.
 
 It leaves `model_channels_agree` behind, which is the `tables_channels` premise of an
-ensemble over all seven chips, and `modelChannels_unique_names` is its `unique_channel_names`.
+ensemble over all eight chips, and `modelChannels_unique_names` is its `unique_channel_names`.
 
 `ARE_BYTES` and `HWSL` are the two buses on `toRaw`: the first is pulled with multiplicity
 `1` everywhere, in the model and in the prover, and the second has a single puller.
@@ -729,7 +739,7 @@ Scope limits, not bugs. Each is also noted where it applies.
   entries, with its sixteen fields and their bounds. That the program is the
   committed ELF is not stated here, because `decode.rs` does not state it
   either — the verifier binds the preprocessed columns, outside the AIR. And
-  until CPU32 pulls the channel, nothing in the model exercises it.
+  until CPU or CPU32 pulls the channel, nothing in the model exercises it.
 - **KECCAK_ROUND is in no ensemble.** The chip itself is proven: `circuit`
   carries soundness and completeness over 1,480 columns, 141 constraints and
   1,011 interactions. What it has no counterpart for is its `KECCAK` push, which
