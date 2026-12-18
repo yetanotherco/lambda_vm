@@ -6805,9 +6805,19 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         format!("{last:?}").as_bytes(),
                     ],
                 );
-                // Design A (PoC): level 1 from the body cache, never from the program cache.
+                // Design A (PoC): level 1 from the body cache, never from the program cache. The
+                // host preparation of that program (the Pair's level-1 prebuild) is kept per
+                // stamped program, as the exact key keeps it: taken from the entry checked in after
+                // the tuple's last proof, checked in again at the end of this one.
                 if super::l1_stamp::on() {
-                    return on_program_pool(pool, || level1_designa(plan, key));
+                    let made = on_program_pool(pool, || level1_designa(plan, key))?;
+                    if let Some(key) = key.filter(|_| pair) {
+                        let pre = super::program_cache::check_out(&key).and_then(|c| c.pair_prebuild);
+                        if let Ok(mut c) = l1_cache_ref.lock() {
+                            *c = Some((key, made.1.clone(), made.5.clone(), pre));
+                        }
+                    }
+                    return Ok(made);
                 }
                 if let Some(key) = key {
                     if let Some(cached) = super::program_cache::check_out(&key) {
