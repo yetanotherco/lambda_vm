@@ -120,6 +120,9 @@ pub const fn wlfm_wrap_hash() -> WrapHash {
     WrapHash::Blake3
 }
 
+/// The bus ids a W-leg interns before its front ([`emit_wlfm_leg_digesting`]): every id below.
+const LEG_BUS_IDS: u64 = 64;
+
 /// A W-leg's builder with BLAKE3 and the lean tables' compressions.
 pub fn wlfm_leg_builder() -> LfmBuilder {
     LfmBuilder::new()
@@ -321,6 +324,14 @@ fn emit_wlfm_leg_digesting(
     }
     // A root is the family's digest width in words: one, or two under BLAKE3.
     let dw = super::edsl::digest_words(b) as usize;
+    // Design B: every bus id interned up front, so no table term's body holds a fresh constant
+    // row that depends on which table first reads that bus (leg format change).
+    {
+        let _s = super::builder::census_hook::Scope::new("leg_bus_ids");
+        for id in 0..LEG_BUS_IDS {
+            let _ = b.ext_const(&crate::tables::types::FEE::from(id));
+        }
+    }
     let airs = a.airs();
     let refs = airs.air_refs();
     let shapes = a.shapes(&airs);
