@@ -150,13 +150,16 @@ pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
         let unit = *coefficient == FEE::one();
         accumulated = Some(match (accumulated, unit) {
             (None, true) => value,
+            // A coefficient may carry per-instance data (a page table's base or size): a literal
+            // under the uniform form, so whether it is a constant row never depends on its value
+            // (an interned value that happens to be a release constant would be absolute).
             (None, false) => {
-                let c = b.ext_const(coefficient);
+                let c = b.ext_lit(coefficient);
                 b.emul(c, value)
             }
             (Some(acc), true) => b.eadd(value, acc),
             (Some(acc), false) => {
-                let c = b.ext_const(coefficient);
+                let c = b.ext_lit(coefficient);
                 b.emul_add(c, value, acc)
             }
         });
@@ -166,7 +169,7 @@ pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
     #[cfg(test)]
     super::builder::census_hook::affine_zero(accumulated.is_some() && *constant == FEE::zero());
     match accumulated {
-        None => b.ext_const(constant),
+        None => b.ext_lit(constant),
         Some(acc) if *constant == FEE::zero() => acc,
         Some(acc) => {
             // A constant term carries per-instance data (a page base, an offset): a fresh row

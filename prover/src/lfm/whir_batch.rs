@@ -554,7 +554,9 @@ fn emit_counted_steps(
     let m = schedule.len();
     let cap = m + dead;
     let bits = usize::BITS as usize - cap.leading_zeros() as usize;
-    let count = b.felt_const(crate::tables::types::FE::from(m as u64));
+    // The live count is per block: a literal, never an interned value (a count that is a release
+    // constant would be read at its absolute address, so the body would depend on the count).
+    let count = b.felt_lit(crate::tables::types::FE::from(m as u64));
     let active = emit_active_bits(b, count, cap, bits);
     let zero = b.ext_const(&FEE::zero());
     let mut state = transcript
