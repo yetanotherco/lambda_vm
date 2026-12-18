@@ -58,11 +58,10 @@ enum Rc {
 
 #[derive(PartialEq, Debug, Clone)]
 pub(crate) struct GroupRec {
-    /// The leaves as affine runs ([`Run`]), in order.
-    runs: Vec<Run>,
-    /// The literal lanes (the `Rc::Slot` words), in expansion order; empty when they come from
-    /// the instance's own run (a value capture).
-    slots: Vec<u64>,
+    bodies: Vec<u128>,
+    /// Words of leaf `i`: `recipes[off[i]..off[i + 1]]`.
+    off: Vec<u32>,
+    recipes: Vec<Rc>,
     addrs: u64,
     b3: u64,
     b2: u64,
@@ -78,129 +77,10 @@ pub(crate) struct GroupRec {
     label_fixed: bool,
 }
 
-/// A run of leaves of one body whose words are affine in the repeat: leaf `q`'s word `w` is
-/// `base[w]` with its offset or value moved by `q·stride[w]` (an `Rc::Slot` word takes the
-/// record's next literal lane instead).
-#[derive(PartialEq, Eq, Debug, Clone)]
-pub(crate) struct Run {
-    body: u128,
-    count: u32,
-    base: Vec<Rc>,
-    stride: Vec<i64>,
-}
-
-/// A recipe's payload as one number (its kind aside), for the runs' strides.
-fn rc_payload(r: &Rc) -> (u8, u64) {
-    match *r {
-        Rc::Own(x) => (0, x),
-        Rc::B3(x) => (1, x),
-        Rc::B2(x) => (2, x),
-        Rc::Carried(x) => (3, x as u64),
-        Rc::Answer(x) => (4, x as u64),
-        Rc::FrontEnd(x) => (5, x),
-        Rc::Val(x) => (6, x),
-        Rc::Aff(..) => (7, 0),
-        Rc::Slot(_) => (8, 0),
-    }
-}
-
-/// `r` with its payload moved by `d` (an `Aff` or a `Slot` is never moved).
-fn rc_moved(r: &Rc, d: i64) -> Rc {
-    let m = |x: u64| x.wrapping_add(d as u64);
-    match *r {
-        Rc::Own(x) => Rc::Own(m(x)),
-        Rc::B3(x) => Rc::B3(m(x)),
-        Rc::B2(x) => Rc::B2(m(x)),
-        Rc::Carried(x) => Rc::Carried(m(x as u64) as u32),
-        Rc::Answer(x) => Rc::Answer(m(x as u64) as u32),
-        Rc::FrontEnd(x) => Rc::FrontEnd(m(x)),
-        Rc::Val(x) => Rc::Val(m(x)),
-        other => other,
-    }
-}
-
-/// The leaves (body, recipes) as runs, and the literal lanes in order.
-fn runs_of(leaves: &[(u128, Vec<Rc>)]) -> (Vec<Run>, Vec<u64>) {
-    let mut runs: Vec<Run> = Vec::new();
-    let mut slots = Vec::new();
-    // Each recipe with its slot placeholder: a `Slot`'s value goes to `slots`.
-    let shape = |w: &[Rc]| -> Vec<Rc> {
-        w.iter()
-            .map(|r| match r {
-                Rc::Slot(_) => Rc::Slot(0),
-                other => *other,
-            })
-            .collect()
-    };
-    for (body, w) in leaves {
-        for r in w {
-            if let Rc::Slot(v) = r {
-                slots.push(*v);
-            }
-        }
-        let w = shape(w);
-        if let Some(last) = runs.last_mut()
-            && last.body == *body
-            && last.base.len() == w.len()
-        {
-            let q = last.count as i64;
-            let fits = if last.count == 1 {
-                // The second leaf fixes the strides.
-                let mut stride = Vec::with_capacity(w.len());
-                let mut ok = true;
-                for (a, b) in last.base.iter().zip(&w) {
-                    let ((ka, pa), (kb, pb)) = (rc_payload(a), rc_payload(b));
-                    if ka != kb || (matches!(a, Rc::Aff(..)) && a != b) {
-                        ok = false;
-                        break;
-                    }
-                    stride.push(pb.wrapping_sub(pa) as i64);
-                }
-                if ok {
-                    last.stride = stride;
-                }
-                ok
-            } else {
-                last.base
-                    .iter()
-                    .zip(&last.stride)
-                    .zip(&w)
-                    .all(|((a, &d), b)| rc_moved(a, d.wrapping_mul(q)) == *b)
-            };
-            if fits {
-                last.count += 1;
-                continue;
-            }
-        }
-        runs.push(Run {
-            body: *body,
-            count: 1,
-            stride: vec![0; w.len()],
-            base: w,
-        });
-    }
-    (runs, slots)
-}
-
 impl GroupRec {
-    /// The leaves the record replays.
-    fn leaves(&self) -> usize {
-        self.runs.iter().map(|r| r.count as usize).sum()
-    }
-
-    /// The literal lanes a replay takes (`Rc::Slot` words), whether stored or captured.
-    fn slot_words(&self) -> usize {
-        self.runs
-            .iter()
-            .map(|r| {
-                r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count()
-            })
-            .sum()
-    }
-
     /// The record's digest, its label aside (the lean memo's first recording).
     fn digest_wo_label(&self) -> u128 {
-        let mut h = Fh(0x5ec0, self.runs.len() as u64);
+        let mut h = Fh(0x5ec0, self.bodies.len() as u64);
         let rc = |h: &mut Fh, r: &Rc| {
             let (t, a, b) = match *r {
                 Rc::Own(x) => (0u64, x, 0),
@@ -217,19 +97,17 @@ impl GroupRec {
             h.u(a);
             h.u(b);
         };
-        for r in &self.runs {
-            h.u(r.body as u64);
-            h.u((r.body >> 64) as u64);
-            h.u(r.count as u64);
-            h.u(r.base.len() as u64);
-            for (x, d) in r.base.iter().zip(&r.stride) {
-                rc(&mut h, x);
-                h.u(*d as u64);
-            }
+        for b in &self.bodies {
+            h.u(*b as u64);
+            h.u((*b >> 64) as u64);
         }
-        h.u(self.slots.len() as u64);
-        for x in &self.slots {
-            h.u(*x);
+        h.u(self.off.len() as u64);
+        for o in &self.off {
+            h.u(*o as u64);
+        }
+        h.u(self.recipes.len() as u64);
+        for r in &self.recipes {
+            rc(&mut h, r);
         }
         for x in [self.addrs, self.b3, self.b2] {
             h.u(x);
@@ -252,12 +130,9 @@ impl GroupRec {
 
     /// The record's heap bytes (its vectors' lengths).
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.runs
-            .iter()
-            .map(|r| 24 + r.base.len() * (std::mem::size_of::<Rc>() + 8))
-            .sum::<usize>()
-            + self.slots.len() * 8
-            + self.front_reads.len() * std::mem::size_of::<Rc>()
+        self.bodies.len() * 16
+            + self.off.len() * 4
+            + (self.recipes.len() + self.front_reads.len()) * std::mem::size_of::<Rc>()
             + (self.outputs.len() * 2 + self.unread.len()) * 8
     }
 }
@@ -276,13 +151,11 @@ pub(crate) fn memo_bytes(memo: &HashMap<String, MemoState>) -> (usize, usize) {
     (n, b)
 }
 
-/// The confirmed record of `a` and `b` (one key, two recordings): equal structure and words;
-/// for a value-captured group (`slots_free`) the literal lanes may differ and are dropped (the
-/// instance's own run gives them). Literal lanes that differ otherwise do not confirm (the label
-/// fit of the per-leaf form is gone: a group whose literals follow its label stays unconfirmed).
+/// The confirmed record of `a` and `b` (one key, two recordings): equal structure; words equal, or
+/// values that differ affinely in the label (a TODO guard: a third recording would check the fit).
 fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'static str> {
-    if a.runs != b.runs {
-        return Err("runs");
+    if a.bodies != b.bodies || a.off != b.off {
+        return Err("bodies");
     }
     if (a.addrs, a.b3, a.b2) != (b.addrs, b.b3, b.b2) || a.outputs != b.outputs {
         return Err("sizes");
@@ -290,16 +163,40 @@ fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'s
     if a.front_reads != b.front_reads {
         return Err("front reads");
     }
-    let differ = a.slots != b.slots;
-    if differ && !slots_free {
-        return Err("words");
+    let mut recipes = a.recipes.clone();
+    let mut differ = false;
+    for (i, (x, y)) in a.recipes.iter().zip(&b.recipes).enumerate() {
+        if x == y {
+            continue;
+        }
+        differ = true;
+        match (x, y) {
+            // A value-captured group: its literal lanes come from the instance's own run.
+            (Rc::Slot(_), Rc::Slot(_)) if slots_free => {
+                recipes[i] = Rc::Slot(0);
+            }
+            (Rc::Slot(v1), Rc::Slot(v2)) if a.label != b.label => {
+                let dl = FE::from(b.label) - FE::from(a.label);
+                let slope = (FE::from(*v2) - FE::from(*v1)) * dl.inv().map_err(|_| "label")?;
+                let base = FE::from(*v1) - slope * FE::from(a.label);
+                recipes[i] = Rc::Aff(canon(&base), canon(&slope));
+            }
+            _ => return Err("words"),
+        }
     }
-    let mut c = a.clone();
-    if slots_free {
-        c.slots.clear();
-    }
-    c.label_fixed = !slots_free && a.label == b.label;
-    Ok(c)
+    Ok(GroupRec {
+        bodies: a.bodies.clone(),
+        off: a.off.clone(),
+        recipes,
+        addrs: a.addrs,
+        b3: a.b3,
+        b2: a.b2,
+        outputs: a.outputs.clone(),
+        unread: a.unread.clone(),
+        front_reads: a.front_reads.clone(),
+        label: a.label,
+        label_fixed: !slots_free && !differ && a.label == b.label,
+    })
 }
 
 pub(crate) enum MemoState {
@@ -1293,8 +1190,9 @@ fn record_group(
     st.leaves_emitted += per.len();
     st.instrs_emitted += instrs.len();
     let mut rec = GroupRec {
-        runs: Vec::new(),
-        slots: Vec::new(),
+        bodies: Vec::with_capacity(per.len()),
+        off: Vec::with_capacity(per.len() + 1),
+        recipes: Vec::new(),
         addrs: piece.end_addr - first,
         b3: n3,
         b2: n2,
@@ -1307,11 +1205,11 @@ fn record_group(
         label: args.label,
         label_fixed: true,
     };
-    let mut leaves: Vec<(u128, Vec<Rc>)> = Vec::with_capacity(per.len());
+    rec.off.push(0);
     for k in 0..per.len() {
         let body = per.bodies[k];
         let words = per.words_of(k);
-        let mut recipes = Vec::with_capacity(words.len());
+        rec.bodies.push(body);
         // [a_lo, b3, b2, ext.., vals..]: the body's value words start at its val0.
         let val0 = val0s[k] as usize;
         for (w, &x) in words.iter().enumerate() {
@@ -1326,12 +1224,10 @@ fn record_group(
                 _ if x == 0 || absolute.get(x as usize).copied().unwrap_or(false) => Rc::Val(x),
                 _ => classify(x)?,
             };
-            recipes.push(r);
+            rec.recipes.push(r);
         }
-        leaves.push((body, recipes));
+        rec.off.push(rec.recipes.len() as u32);
     }
-    (rec.runs, rec.slots) = runs_of(&leaves);
-    drop(leaves);
     st.post_parts[4] += tp.elapsed().as_secs_f64() * 1e3;
     st.post_ms += t_post.elapsed().as_secs_f64() * 1e3;
     let piece_reads = piece.reads;
@@ -1351,40 +1247,35 @@ fn expand(
     out: &mut Flat,
 ) {
     let mut cur = 0usize;
-    let mut slot = 0usize;
-    out.bodies.reserve(rec.leaves());
+    out.bodies.reserve(rec.bodies.len());
+    out.words.reserve(rec.recipes.len());
     if out.off.is_empty() {
         out.off.push(0);
     }
-    for run in &rec.runs {
-        for q in 0..run.count as i64 {
-            for (r, &d) in run.base.iter().zip(&run.stride) {
-                out.words.push(match rc_moved(r, d.wrapping_mul(q)) {
-                    Rc::Own(o) => f + o,
-                    Rc::B3(o) => b3 + o,
-                    Rc::B2(o) => b2 + o,
-                    Rc::Carried(i) => args.carried[i as usize],
-                    Rc::Answer(i) => args.answers[i as usize],
-                    Rc::FrontEnd(o) => front_end - o,
-                    Rc::Val(v) => v,
-                    Rc::Aff(base, slope) => {
-                        canon(&(FE::from(base) + FE::from(slope) * FE::from(args.label)))
+    for (i, &body) in rec.bodies.iter().enumerate() {
+        for r in &rec.recipes[rec.off[i] as usize..rec.off[i + 1] as usize] {
+            out.words.push(match *r {
+                Rc::Own(o) => f + o,
+                Rc::B3(o) => b3 + o,
+                Rc::B2(o) => b2 + o,
+                Rc::Carried(i) => args.carried[i as usize],
+                Rc::Answer(i) => args.answers[i as usize],
+                Rc::FrontEnd(o) => front_end - o,
+                Rc::Val(v) => v,
+                Rc::Aff(base, slope) => {
+                    canon(&(FE::from(base) + FE::from(slope) * FE::from(args.label)))
+                }
+                Rc::Slot(v) => match captured {
+                    Some(c) => {
+                        cur += 1;
+                        c[cur - 1]
                     }
-                    Rc::Slot(_) => match captured {
-                        Some(c) => {
-                            cur += 1;
-                            c[cur - 1]
-                        }
-                        None => {
-                            slot += 1;
-                            rec.slots[slot - 1]
-                        }
-                    },
-                });
-            }
-            out.bodies.push(run.body);
-            out.off.push(out.words.len() as u32);
+                    None => v,
+                },
+            });
         }
+        out.bodies.push(body);
+        out.off.push(out.words.len() as u32);
     }
 }
 
@@ -1550,7 +1441,11 @@ pub(crate) fn schedule_of_v2_of(
                             let outputs = r?;
                             let addrs = b.next_addr() - first;
                             let _ = b.seal();
-                            let slots = rec.slot_words();
+                            let slots = rec
+                                .recipes
+                                .iter()
+                                .filter(|r| matches!(r, Rc::Slot(_)))
+                                .count();
                             let outs: Vec<(u64, u64)> = outputs
                                 .iter()
                                 .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
@@ -1585,7 +1480,11 @@ pub(crate) fn schedule_of_v2_of(
                         if ctx.lean {
                             let mut norm = (*rec).clone();
                             if instance {
-                                norm.slots.clear();
+                                for r in norm.recipes.iter_mut() {
+                                    if let Rc::Slot(_) = r {
+                                        *r = Rc::Slot(0);
+                                    }
+                                }
                             }
                             let d = norm.digest_wo_label();
                             let mut m = ctx.memo.lock().unwrap();
@@ -1646,16 +1545,20 @@ pub(crate) fn schedule_of_v2_of(
                                 }
                                 Err(d) => {
                                     let pos = first
-                                        .runs
+                                        .recipes
                                         .iter()
-                                        .zip(&rec.runs)
+                                        .zip(&rec.recipes)
                                         .position(|(x, y)| x != y);
                                     gst.first_diff = Some(format!(
-                                        "group {g} ({}): two recordings differ in {d}{} (labels {} {})",
+                                        "group {g} ({}): two recordings differ in {d}{}",
                                         classes_of.get(i).copied().unwrap_or('?'),
-                                        pos.map_or(String::new(), |p| format!(" at run {p}")),
-                                        first.label,
-                                        rec.label
+                                        pos.map_or(String::new(), |p| format!(
+                                            " at word {p}: {:?} vs {:?} (labels {} {})",
+                                            first.recipes[p],
+                                            rec.recipes[p],
+                                            first.label,
+                                            rec.label
+                                        ))
                                     ));
                                     m.insert(key.clone(), MemoState::Inconsistent);
                                     gst.inconsistent += 1;
@@ -1711,7 +1614,7 @@ pub(crate) fn schedule_of_v2_of(
         b2 += rec.b2;
         if *hit {
             st.hits += 1;
-            st.leaves_replayed += rec.leaves();
+            st.leaves_replayed += rec.bodies.len();
         }
         st.recorded += gst.recorded;
         st.confirmed_now += gst.confirmed_now;
@@ -1931,17 +1834,15 @@ fn record_bytes(r: &GroupRec) -> Vec<u8> {
             v.extend_from_slice(&x.to_le_bytes());
         }
     };
-    v.extend_from_slice(&(r.runs.len() as u64).to_le_bytes());
-    for run in &r.runs {
-        v.extend_from_slice(&run.body.to_le_bytes());
-        v.extend_from_slice(&run.count.to_le_bytes());
-        v.extend_from_slice(&(run.base.len() as u32).to_le_bytes());
-        for (x, d) in run.base.iter().zip(&run.stride) {
-            rc_bytes(&mut v, x);
-            v.extend_from_slice(&d.to_le_bytes());
-        }
+    v.extend_from_slice(&(r.bodies.len() as u64).to_le_bytes());
+    for b in &r.bodies {
+        v.extend_from_slice(&b.to_le_bytes());
     }
-    u64s(&mut v, &r.slots);
+    u64s(&mut v, &r.off.iter().map(|&x| x as u64).collect::<Vec<_>>());
+    v.extend_from_slice(&(r.recipes.len() as u64).to_le_bytes());
+    for x in &r.recipes {
+        rc_bytes(&mut v, x);
+    }
     for x in [r.addrs, r.b3, r.b2] {
         v.extend_from_slice(&x.to_le_bytes());
     }
@@ -2003,26 +1904,12 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
         }
     }
     let mut c = Cur { d, at: 0 };
-    let nr = c.u64()? as usize;
-    let mut runs = Vec::with_capacity(nr);
-    for _ in 0..nr {
-        let body = u128::from_le_bytes(c.take(16)?.try_into().unwrap());
-        let count = u32::from_le_bytes(c.take(4)?.try_into().unwrap());
-        let n = u32::from_le_bytes(c.take(4)?.try_into().unwrap()) as usize;
-        let mut base = Vec::with_capacity(n);
-        let mut stride = Vec::with_capacity(n);
-        for _ in 0..n {
-            base.push(c.rc()?);
-            stride.push(c.u64()? as i64);
-        }
-        runs.push(Run {
-            body,
-            count,
-            base,
-            stride,
-        });
-    }
-    let slots = c.u64s()?;
+    let nb = c.u64()? as usize;
+    let bodies: Vec<u128> = (0..nb)
+        .map(|_| Ok(u128::from_le_bytes(c.take(16)?.try_into().unwrap())))
+        .collect::<Result<_, String>>()?;
+    let off: Vec<u32> = c.u64s()?.into_iter().map(|x| x as u32).collect();
+    let recipes = c.rcs()?;
     let (addrs, b3, b2) = (c.u64()?, c.u64()?, c.u64()?);
     let flat = c.u64s()?;
     let outputs: Vec<(u64, u64)> = flat.chunks(2).map(|p| (p[0], p[1])).collect();
@@ -2034,8 +1921,9 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
         return Err("bytes after a memo record".into());
     }
     Ok(GroupRec {
-        runs,
-        slots,
+        bodies,
+        off,
+        recipes,
         addrs,
         b3,
         b2,
@@ -2096,7 +1984,7 @@ impl MemoStore {
     /// Writes the index; returns (records, bytes).
     pub(crate) fn finish(&self) -> std::io::Result<(usize, u64)> {
         let g = self.inner.lock().unwrap();
-        let mut v: Vec<u8> = b"S2MIDX02".to_vec();
+        let mut v: Vec<u8> = b"S2MIDX01".to_vec();
         v.extend_from_slice(&(g.2.len() as u64).to_le_bytes());
         for (k, at, len) in &g.2 {
             v.extend_from_slice(&(k.len() as u64).to_le_bytes());
@@ -2119,7 +2007,7 @@ pub(crate) struct MemoIndex {
 impl MemoIndex {
     pub(crate) fn open(path: &str) -> Result<Self, String> {
         let d = std::fs::read(format!("{path}.idx")).map_err(|e| format!("{path}.idx: {e}"))?;
-        if d.len() < 16 || &d[..8] != b"S2MIDX02" {
+        if d.len() < 16 || &d[..8] != b"S2MIDX01" {
             return Err(format!("{path}.idx: not a memo index"));
         }
         let u = |d: &[u8], at: usize| -> Result<u64, String> {
