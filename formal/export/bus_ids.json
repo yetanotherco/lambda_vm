@@ -2,6 +2,7 @@
  "REG": 39,
  "MSB8": 6,
  "MSB16": 7,
+ "MEMW": 14,
  "LOCAL_BYTE_ALU": 47,
  "LOCAL_ARE_BYTES": 46,
  "KECCAK_RC": 23,

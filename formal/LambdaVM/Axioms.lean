@@ -124,6 +124,20 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.REGISTER.traceRow_isPc_eq_one_iff
 #print axioms LambdaVM.REGISTER.traceRow_offset_lt
 #print axioms LambdaVM.REGISTER.padding_cancels
+-- MEMW_R, the residual register table (`ResidualConstraints` in `table_airs.rs`). The
+-- circuit carries both obligations: soundness turns the six equations and the two `IS_HALF`
+-- pulls into `RowSpec` -- at most one relation selected, the clock moving forward by a step
+-- in `[1, 2^32]`, and a keep-alive preserving its value -- and completeness owes the
+-- equations back. `timestamps_do_not_wrap` is the verifier's `MAX_ROWS_TOTAL` argument,
+-- stated as an implication because its hypothesis is not a constraint.
+#print axioms LambdaVM.MEMW_R.circuit
+#print axioms LambdaVM.MEMW_R.rowSpec_of_honest
+#print axioms LambdaVM.MEMW_R.flags_onehot
+#print axioms LambdaVM.MEMW_R.timestamps_do_not_wrap
+#print axioms LambdaVM.MEMW_R.step_bounds
+#print axioms LambdaVM.MEMW_R.equations_independent_of_reg
+#print axioms LambdaVM.MEMW_R.padding_is_inert
+#print axioms LambdaVM.MEMW_R.padding_equations
 
 -- The verifier's checks (`Verifier/`). Each line covers the lemmas below it in its file.
 #print axioms LambdaVM.Verifier.LogUp.card_bad_challenges_le

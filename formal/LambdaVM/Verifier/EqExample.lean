@@ -39,8 +39,8 @@ the fallback only matters if an ensemble uses such a name. -/
 def rustBusId (name : String) : F p :=
   match name with
   | "ARE_BYTES" => 0 | "IS_HALF" => 1 | "IS_B20" => 2 | "MSB8" => 6 | "MSB16" => 7
-  | "ZERO" => 8 | "HWSL" => 9 | "BRANCH" => 17 | "DECODE" => 18 | "COMMIT" => 21
-  | "KECCAK" => 22 | "KECCAK_RC" => 23 | "BYTE_ALU" => 24 | "ALU" => 25
+  | "ZERO" => 8 | "HWSL" => 9 | "MEMW" => 14 | "BRANCH" => 17 | "DECODE" => 18
+  | "COMMIT" => 21 | "KECCAK" => 22 | "KECCAK_RC" => 23 | "BYTE_ALU" => 24 | "ALU" => 25
   | "REG" => 39 | "LOCAL_ARE_BYTES" => 46 | "LOCAL_BYTE_ALU" => 47
   | _ => -1
 

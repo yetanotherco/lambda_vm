@@ -167,6 +167,9 @@ fn bus_id_of(channel: &str) -> u64 {
         // Not a lookup: no table and no output, four chips pushing and pulling. See
         // `formal/LambdaVM/Buses/Reg.lean`.
         "REG" => BusId::Reg,
+        // Carries two shapes under one tag -- a read is 24 elements and a write 16 -- which
+        // never cancel against each other in logUp. See `formal/LambdaVM/Buses/Memw.lean`.
+        "MEMW" => BusId::Memw,
         "COMMIT" => BusId::Commit,
         "DECODE" => BusId::Decode,
         other => panic!("unknown channel {other}"),
@@ -1098,6 +1101,100 @@ fn lean_diff_dvrm() {
         report.lean_interacts_unmatched.is_empty() && report.rust_interacts_unmatched.is_empty(),
         "[DVRM] interactions differ"
     );
+}
+
+/// MEMW_R, the residual register table. The model's `circuit` proves the row; this pins the
+/// six constraints and the six interactions against the Rust on the random rows, including the
+/// two shapes `MEMW` carries under one tag, which `formal/LambdaVM/Buses/Memw.lean` explains,
+/// and evaluates both on an honest trace with every kind of row: read, write, keep-alive and
+/// padding.
+#[test]
+fn lean_diff_memw_r() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::register_residual::{
+        RegRow, ResidualConstraints, bus_interactions, cols, generate_residual_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xB1);
+    let mut rows: Vec<RegRow> = vec![
+        // A read, a write and a keep-alive, so the honest rows hold each kind. Steps vary: 1 is
+        // the smallest a row can take, and one step has a non-zero high limb.
+        RegRow::residual(2 * 5, 1_000, [7, 0], [3, 0], 999, true),
+        RegRow::residual(
+            2 * 9,
+            5_000_000,
+            [0, 1],
+            [u32::MAX, 0],
+            5_000_000 - (1 << 20),
+            false,
+        ),
+        RegRow::keep_alive(2 * 31, 5_000, [42, 99], 4_999),
+        // x0 and the two high registers, whose base addresses are the far ends of the span.
+        RegRow::residual(0, 77, [0, 0], [0, 0], 76, true),
+        RegRow::residual(2 * 254, 2_000, [1, 2], [3, 4], 1_500, false),
+        RegRow::keep_alive(2 * 255, 3_000, [u32::MAX, u32::MAX], 2_999),
+    ];
+    // Random accesses after the edges: nine, so the fifteen rows pad to sixteen and the
+    // trace holds a padding row.
+    for _ in 0..9 {
+        let reg = (rng.next_u64() % 32) * 2;
+        let ts = 10_000_000 + rng.next_u64() % 1_000_000;
+        let step = 1 + rng.next_u64() % 1_000_000;
+        let is_read = rng.next_u64().is_multiple_of(2);
+        rows.push(RegRow::residual(
+            reg,
+            ts,
+            [rng.next_u64() as u32, rng.next_u64() as u32],
+            [rng.next_u64() as u32, rng.next_u64() as u32],
+            ts - step,
+            is_read,
+        ));
+    }
+    let trace = generate_residual_trace_segments_as(&[&rows], TraceForm::Wide);
+    let lean = load_lean("memw_r");
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 6, "[MEMW_R] six interactions");
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding(
+        "MEMW_R",
+        &honest,
+        &[cols::MU_READ, cols::MU_WRITE, cols::MU_KEEP],
+    );
+    let report = compare(
+        "MEMW_R",
+        &lean,
+        &ResidualConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty(),
+        "[MEMW_R] Lean-only constraints"
+    );
+    assert!(
+        report.rust_constraints_unmatched.is_empty(),
+        "[MEMW_R] Rust-only constraints"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty(),
+        "[MEMW_R] Lean-only interactions"
+    );
+    assert!(
+        report.rust_interacts_unmatched.is_empty(),
+        "[MEMW_R] Rust-only interactions"
+    );
+    // Each of the three row kinds really is in the trace, so the honest-row checks cover each.
+    for (name, col) in [
+        ("read", cols::MU_READ),
+        ("write", cols::MU_WRITE),
+        ("keep", cols::MU_KEEP),
+    ] {
+        assert!(
+            honest.iter().any(|r| r[col].canonical_u64() == 1),
+            "[MEMW_R] no {name} row in the trace"
+        );
+    }
 }
 
 /// REGISTER has no constraints at all -- `create_register_air` in `prover/src/table_airs.rs`
