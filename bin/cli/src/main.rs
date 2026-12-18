@@ -278,7 +278,7 @@ enum Commands {
             long,
             num_args = 0..=1,
             default_missing_value = "prefer",
-            value_parser = ["prefer", "require", "require-committed"]
+            value_parser = ["prefer", "require", "require-committed", "stamp"]
         )]
         fixed: Option<String>,
 
@@ -924,6 +924,11 @@ fn fixed_request(word: Option<&str>) -> prover::lfm::levels::FixedRequest {
     match word {
         None => FixedRequest::Off,
         Some("require") => FixedRequest::Require,
+        // Design A (PoC): require, level 1 stamped from the tuple's cached bodies.
+        Some("stamp") => {
+            prover::lfm::l1_stamp::set_on(true);
+            FixedRequest::Require
+        }
         Some("require-committed") => FixedRequest::RequireCommitted,
         Some(_) => FixedRequest::Prefer,
     }

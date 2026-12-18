@@ -2848,6 +2848,13 @@ impl WhirBlockPlan {
         )?;
         let source = b.finish();
         let walk = t.elapsed().as_secs_f64();
+        // Design A: the parts' instruction ranges (front, each group, tail) for the stamper.
+        {
+            let mut ends = vec![marks.front];
+            ends.extend_from_slice(&marks.part_ends);
+            ends.push(source.instrs.len());
+            LAST_PART_ENDS.with(|c| *c.borrow_mut() = Some(ends));
+        }
         let t = std::time::Instant::now();
         let ends = &marks.arena_ends;
         let (program, beside) = if parallel {
@@ -3092,6 +3099,29 @@ impl WhirBlockPlan {
 
     pub(crate) fn r2_classes(&self) -> Option<&str> {
         self.route2_leaf.as_ref().map(|l| l.classes.as_str())
+    }
+
+    /// Design A: the body key of each part of the closed program in emission order: `f` the
+    /// front, `t` the tail, a group its class (`k` the last K), the FIRST repeat of a class that
+    /// repeats its class with the high bit set (a body of its own).
+    pub(crate) fn l1_part_keys(&self) -> Vec<u8> {
+        let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
+        let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
+        let groups = self.partition.leaf(0);
+        let mut keys = vec![b'f'];
+        for &g in groups {
+            let c = classes.get(g).copied().flatten().unwrap_or('?');
+            keys.push(if Some(g) == last_k { b'k' } else { c as u8 });
+        }
+        keys.push(b't');
+        let n = keys.len();
+        for c in [b'K', b'C', b'W', b'E', b'F', b'P'] {
+            let at: Vec<usize> = (1..n - 1).filter(|&i| keys[i] == c).collect();
+            if at.len() >= 2 {
+                keys[at[0]] = c | 0x80;
+            }
+        }
+        keys
     }
 
     pub(super) fn root_start(&self, g: usize) -> usize {
@@ -5544,6 +5574,8 @@ fn emit_leaf(
 struct LeafMarks {
     front: usize,
     shares: usize,
+    /// Design A: where each group's instructions end.
+    part_ends: Vec<usize>,
     /// The arena's position where the front ends, then where each group's
     /// words end.
     arena_ends: Vec<u32>,
@@ -5688,10 +5720,16 @@ fn emit_leaf_over(
     mut marks: Option<&mut LeafMarks>,
 ) -> Result<(), String> {
     let mut at = 0u32;
+    let t_front = std::time::Instant::now();
     let front = emit_leaf_front(b, plan, &mut at)?;
     if let Some(m) = marks.as_deref_mut() {
         m.front = b.instrs().len();
         m.arena_ends.push(at);
+        eprintln!(
+            "R2T FRONT secs={:.4} instrs={}",
+            t_front.elapsed().as_secs_f64(),
+            m.front
+        );
     }
     super::verify_stamps::mark_part_end(b.emitted());
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
@@ -5719,13 +5757,30 @@ fn emit_leaf_over(
         }
         if let Some(m) = marks.as_deref_mut() {
             m.arena_ends.push(at);
+            m.part_ends.push(b.instrs().len());
         }
         super::verify_stamps::mark_part_end(b.emitted());
     }
+    let t_tail = std::time::Instant::now();
+    let stamping_tail = marks.is_some();
     emit_leaf_tail(
         b, plan, &front, &outputs, carrier, closed, checks, at, marks,
     );
+    if stamping_tail {
+        eprintln!("R2T TAIL secs={:.4}", t_tail.elapsed().as_secs_f64());
+    }
     Ok(())
+}
+
+thread_local! {
+    static LAST_PART_ENDS: std::cell::RefCell<Option<Vec<usize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Design A: the instruction ends of the last closed program's parts (front, each group, tail)
+/// made on this thread by [`WhirBlockPlan::closed_block_program_marked_beside`].
+pub(crate) fn take_part_ends() -> Option<Vec<usize>> {
+    LAST_PART_ENDS.with(|c| c.borrow_mut().take())
 }
 
 /// Route 2, the front at data shape: the main transcript's absorb of the commit-time answers.
@@ -9314,6 +9369,27 @@ fn emit_leaf_group(
     checks: LeafChecks,
     at: &mut u32,
 ) -> Result<Vec<(Ext, Ext)>, String> {
+    // Design A: a route-2 group's constants live in a pool of its own (call site + value), so
+    // every repeat of a class is one affine body.
+    let site = plan.route2_leaf.is_some();
+    if site {
+        b.set_site_consts(true);
+    }
+    let out = emit_leaf_group_gated(b, plan, front, g, checks, at);
+    if site {
+        b.set_site_consts(false);
+    }
+    out
+}
+
+fn emit_leaf_group_gated(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    checks: LeafChecks,
+    at: &mut u32,
+) -> Result<Vec<(Ext, Ext)>, String> {
     // Lane 134: a ceiling leaf's maskable position runs its verifier with every check gated by
     // the group's presence cell (descriptor-bound, derived by the host from the statement), and
     // its bus shares masked: `(p·n, p·d + 1 − p)`, zero over one when absent, unchanged when
@@ -9646,10 +9722,9 @@ fn emit_leaf_group_inner(
             let n = ceiling_fork_rank(b, presence, g, zero);
             fork.absorb_runtime_halves(&[n, zero]);
         }
-        // Design A census (tests only): the same eight bytes as one runtime cell, so the group's
-        // index is a value of the body and not a pooled constant the transcript lays out.
-        #[cfg(all(test, feature = "tiled-p2"))]
-        None if designa_runtime_index::on() => {
+        // Design A: the same eight bytes as one runtime cell, so the group's index is a value of
+        // the body (its own site pool's constant) and not constant bytes the transcript lays out.
+        None if plan.route2_leaf.is_some() => {
             let n = b.felt_const(FE::from(g as u64));
             let zero = b.felt_const(FE::zero());
             fork.absorb_runtime_halves(&[n, zero]);

@@ -5566,6 +5566,101 @@ fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     ))
 }
 
+/// Design A (PoC): level 1 stamped from the tuple's bodies when they are cached (stamp, read
+/// counts, the real compile and the executor's setup, all in the clock); else emitted, its bodies
+/// cut, stamped once and compared with the emitted program (`A2 STAMPEQ`), and checked in when
+/// equal.
+fn level1_designa(
+    plan: &WhirBlockPlan,
+    key: Option<super::program_cache::ProgramKey>,
+) -> Result<Programmed, String> {
+    use rayon::prelude::*;
+    let key = key.ok_or("design A: the plan has no fixed level-1 key")?;
+    if let Some(bodies) = super::l1_stamp::check_out(&key) {
+        let t = std::time::Instant::now();
+        let source = super::l1_stamp::stamp(&bodies);
+        let stamp_s = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let marks = bodies.marks.clone();
+        let (program, setup) = super::compiler::compile_parallel_beside(
+            source,
+            1 << 20,
+            Some(|instrs: &[super::instr::Instr], n: u64| {
+                super::executor::pieced_setup(instrs, n, level1_arena_pieces(&marks))
+            }),
+        );
+        let program = program
+            .with_greedy_lean_tail(plan.greedy_lean_tail)
+            .with_lean_tail(level_lean_tail(1));
+        let compiled = t.elapsed().as_secs_f64();
+        eprintln!(
+            "A2 STAMP hit {}: {} instrs stamped in {stamp_s:.3}s, compiled + setup in \
+             {compiled:.3}s | {}",
+            key.short(),
+            program.instrs.len(),
+            bodies.stats
+        );
+        return Ok((
+            program,
+            marks,
+            stamp_s,
+            compiled,
+            super::compiler::take_compile_split(),
+            setup,
+        ));
+    }
+    let made = level1_program(plan)?;
+    let ends = super::whir_block::take_part_ends().ok_or("design A: no part ends")?;
+    let keys = plan.l1_part_keys();
+    let t = std::time::Instant::now();
+    let bodies = super::l1_stamp::extract(&made.0, &ends, &keys, made.1.clone())?;
+    let extract_s = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    let source = super::l1_stamp::stamp(&bodies);
+    let stamp_s = t.elapsed().as_secs_f64();
+    let again = super::compiler::compile_parallel_sliced(source, 1 << 20)
+        .with_greedy_lean_tail(plan.greedy_lean_tail)
+        .with_lean_tail(level_lean_tail(1));
+    let differ = if again.instrs.len() == made.0.instrs.len() {
+        made.0
+            .instrs
+            .par_iter()
+            .zip(again.instrs.par_iter())
+            .filter(|(a, b)| a != b)
+            .count()
+    } else {
+        made.0.instrs.len().max(again.instrs.len())
+    };
+    let same = differ == 0
+        && again.num_addrs == made.0.num_addrs
+        && again.arena_schema.lens == made.0.arena_schema.lens
+        && again.public_len == made.0.public_len;
+    eprintln!(
+        "A2 STAMPEQ {} {}: instrs {} differ {differ} | num_addrs {} vs {} | arena {} | \
+         extract {extract_s:.3}s stamp {stamp_s:.3}s | emit walk {:.3}s compile {:.3}s | {} | keys {}",
+        key.short(),
+        if same { "EQUAL" } else { "DIFFERENT" },
+        made.0.instrs.len(),
+        again.num_addrs,
+        made.0.num_addrs,
+        again.arena_schema.lens == made.0.arena_schema.lens,
+        made.2,
+        made.3,
+        bodies.stats,
+        String::from_utf8_lossy(
+            &keys
+                .iter()
+                .map(|k| if k & 0x80 != 0 { (k & 0x7f).to_ascii_lowercase() } else { *k })
+                .collect::<Vec<u8>>()
+        )
+    );
+    drop(again);
+    if same {
+        super::l1_stamp::check_in(key, bodies);
+    }
+    Ok(made)
+}
+
 type LeanWave = Vec<(u32, super::b3l::B3lValues)>;
 type LeanFillOutcome = (
     Result<super::b3l_tables::LeanPrefilled, String>,
@@ -6654,6 +6749,10 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         format!("{last:?}").as_bytes(),
                     ],
                 );
+                // Design A (PoC): level 1 from the body cache, never from the program cache.
+                if super::l1_stamp::on() {
+                    return on_program_pool(pool, || level1_designa(plan, key));
+                }
                 if let Some(key) = key {
                     if let Some(cached) = super::program_cache::check_out(&key) {
                         // The executor's setup with it (fix 1 of the hit's tail): a copy for this

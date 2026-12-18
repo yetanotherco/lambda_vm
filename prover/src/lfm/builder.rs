@@ -432,7 +432,6 @@ impl LfmBuilder {
 
     /// Design A: from here, constants in a fresh pool keyed by call site and value (`true`; a
     /// second call starts another empty pool), or back to the program's pool (`false`).
-    #[cfg(all(test, feature = "tiled-p2"))]
     pub(crate) fn set_site_consts(&mut self, on: bool) {
         self.site_pool = on.then(HashMap::new);
     }
