@@ -215,7 +215,10 @@ be freed.
   it (`LfmBuilder::with_witness_mult`, taken by `whir_block`'s leaf builder
   for every leaf off the fixed chain while `level1_witness_mult_on()`, a
   superset of where the lever is on); the verifier's join refuses a front that
-  writes it (`pieces::Joiner::require_sink`, checked in `Joiner::finish`).
+  writes it (`pieces::Joiner::require_sink`, checked in `Joiner::finish`). The
+  lever and the sink are decided by separate conditions: a level-1 program
+  built without the sink (a hand-built test program, say) fails closed, refused
+  at prepare time (`check_witness_mult`, `SinkWritten`) and by the join.
   Check 2 (every read has a writer) and the pieces fold's refusal of a read of
   an unwritten cell then leave no receive at 0.
 - **(U′) one send slot an address.** Over every row of every group, padding
