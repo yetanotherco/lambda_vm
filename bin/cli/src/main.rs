@@ -326,6 +326,11 @@ enum Commands {
         /// match. With this option omitted, all input bytes are streamed.
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         input_dir: Option<PathBuf>,
+
+        /// Design A (PoC): level 1 stamped from the tuple's cached bodies (the coordinator's
+        /// `--fixed=stamp`)
+        #[arg(long)]
+        stamp: bool,
     },
 
     /// Verify an ethrex block proof produced by `prove`
@@ -639,6 +644,9 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Commands::Worker { stamp: true, .. } = &cli.command {
+        prover::lfm::l1_stamp::set_on(true);
+    }
     match cli.command {
         Commands::Estimate {
             elf,
@@ -767,6 +775,7 @@ fn main() -> ExitCode {
             runs,
             input_dir,
             guest: None,
+            ..
         } => report_runner(cluster_runner::worker_with_inputs(
             &topology,
             id,

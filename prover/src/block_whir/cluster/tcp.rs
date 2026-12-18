@@ -3010,7 +3010,10 @@ impl Worker<'_> {
             use crate::lfm::program_cache;
             let key = plan
                 .r2_fixed_program_key("route2-fixed-level1-pair-worker", &[key_context.as_bytes()]);
-            let cached = key.as_ref().and_then(program_cache::check_out);
+            let cached = key
+                .as_ref()
+                .filter(|_| !crate::lfm::l1_stamp::on())
+                .and_then(program_cache::check_out);
             let hit = cached.is_some();
             let mut pair_prebuild = None;
             let crate::lfm::levels::Level1Program {
@@ -3024,6 +3027,15 @@ impl Worker<'_> {
                         program: cached.program,
                         marks: cached.marks,
                         setup: cached.setup,
+                    }
+                }
+                // Design A (PoC): the worker's level 1 stamped from its cached bodies too.
+                None if crate::lfm::l1_stamp::on() => {
+                    let made = crate::lfm::levels::level1_designa(plan, key)?;
+                    crate::lfm::levels::Level1Program {
+                        program: made.0,
+                        marks: made.1,
+                        setup: made.5,
                     }
                 }
                 None => crate::lfm::levels::level1_share_program(plan)?,

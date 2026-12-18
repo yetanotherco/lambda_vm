@@ -5570,7 +5570,7 @@ fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
 /// counts, the real compile and the executor's setup, all in the clock); else emitted, its bodies
 /// cut, stamped once and compared with the emitted program (`A2 STAMPEQ`), and checked in when
 /// equal.
-fn level1_designa(
+pub(crate) fn level1_designa(
     plan: &WhirBlockPlan,
     key: Option<super::program_cache::ProgramKey>,
 ) -> Result<Programmed, String> {
