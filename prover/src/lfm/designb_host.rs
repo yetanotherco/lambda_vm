@@ -2694,15 +2694,26 @@ pub(crate) mod tests {
         let (mut st, mut map) = statement_and_map(path);
         // `DBH_TWO_FORM=1`: a one-card shape-only statement in its two-card form (the terminal's
         // page-group order, the default half/half leaf map), as the release sweep's `Spec::Two`.
-        if map.is_none()
-            && std::env::var("DBH_TWO_FORM").is_ok_and(|v| v == "1")
-            && path.extension().is_some_and(|e| e == "stm")
-        {
-            let names: Vec<String> = std::fs::read_to_string(path.with_extension("names"))
-                .expect("the statement's table names")
-                .lines()
-                .map(str::to_string)
-                .collect();
+        if map.is_none() && std::env::var("DBH_TWO_FORM").is_ok_and(|v| v == "1") {
+            // Each table's AIR name: a shape-only statement's sidecar, else the one-card plan's.
+            let names: Vec<String> = match std::fs::read_to_string(path.with_extension("names")) {
+                Ok(text) => text.lines().map(str::to_string).collect(),
+                Err(_) => {
+                    let format = crate::block_whir::BlockFormat::DEFAULT;
+                    let opts = super::super::proof::block_base_options_under(&format.zf);
+                    super::super::levels::level_plan_with(
+                        elf.into(),
+                        &opts,
+                        &format,
+                        st.view(),
+                        super::super::whir_block::PreparedRootsFrom::Commit,
+                        None,
+                        false,
+                    )
+                    .expect("the one-card plan")
+                    .table_names()
+                }
+            };
             st.groups = two_card_groups(std::mem::take(&mut st.groups), &names);
             map = Some(two_card_map(st.groups.len()).expect("the default leaf map"));
         }
@@ -4974,6 +4985,20 @@ pub(crate) mod tests {
                 println!("DBH DUMP {block}: {prep}");
             }
             let legs = ds.len();
+            {
+                // The statement's extremes (all blocks): groups, largest group, tables, pages.
+                let st = statement_of(path);
+                println!(
+                    "DBH FACTS {block}: groups {} max_group {} tables {} runtime_pages {} ranges {} private {} out {}",
+                    st.groups.len(),
+                    st.groups.iter().map(Vec::len).max().unwrap_or(0),
+                    st.table_num_vars.len(),
+                    st.runtime_page_ranges.iter().map(|r| r.count).sum::<u64>(),
+                    st.runtime_page_ranges.len(),
+                    st.num_private_input_pages,
+                    st.public_output.len()
+                );
+            }
             let d = merge_derived(ds).expect("a level-1 program");
             let outside: Vec<&([u64; 4], String)> = misses
                 .iter()
