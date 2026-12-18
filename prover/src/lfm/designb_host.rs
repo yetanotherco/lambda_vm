@@ -509,6 +509,90 @@ fn relocate(
     out
 }
 
+/// The memory argument's premises on one body (a segment of the program, before relocation),
+/// checked at ROM build: no two send slots at one address (a cell written twice), no write at
+/// address 0 (the witness-multiplicity sink), and every read either has its writer earlier in
+/// the body or is a declared argument (an outside word, address 0 or an absolute release
+/// constant; a read of a cell the body writes later has no writer the body can name).
+pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
+    let mut writer: HashMap<u64, usize> = HashMap::new();
+    let mut tmp = Vec::new();
+    for (i, ins) in seg.iter().enumerate() {
+        tmp.clear();
+        ins.writes_into(&mut tmp);
+        for a in &tmp {
+            if a.0 == 0 {
+                return Err(format!("instruction {i} writes address 0 (the sink)"));
+            }
+            if let Some(j) = writer.insert(a.0, i) {
+                return Err(format!(
+                    "address {} has two send slots (instructions {j} and {i})",
+                    a.0
+                ));
+            }
+        }
+    }
+    for (i, ins) in seg.iter().enumerate() {
+        tmp.clear();
+        ins.reads_into(&mut tmp);
+        for a in &tmp {
+            if let Some(&j) = writer.get(&a.0) {
+                if j >= i {
+                    return Err(format!(
+                        "instruction {i} reads address {} before its writer (instruction {j})",
+                        a.0
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The schedule's segments tile the program: they start at instruction 0 and follow each other,
+/// and their own write ranges (`[least, greatest]` address written) are disjoint, so two bodies
+/// placed at their write bases never write one cell.
+pub(crate) fn check_tiling(instrs: &[Instr], seg_lo: &[usize]) -> Result<(), String> {
+    if seg_lo.first().is_some_and(|&l| l != 0) {
+        return Err("the first segment does not start at instruction 0".into());
+    }
+    if let Some(w) = seg_lo.windows(2).find(|w| w[0] >= w[1]) {
+        return Err(format!("segments at {} and {} out of order", w[0], w[1]));
+    }
+    let ends: Vec<usize> = seg_lo
+        .iter()
+        .skip(1)
+        .copied()
+        .chain(std::iter::once(instrs.len()))
+        .collect();
+    let mut spans: Vec<(u64, u64, usize)> = seg_lo
+        .par_iter()
+        .zip(ends.par_iter())
+        .enumerate()
+        .filter_map(|(k, (&lo, &hi))| {
+            let mut tmp = Vec::new();
+            let (mut a, mut b) = (u64::MAX, 0u64);
+            for ins in &instrs[lo..hi] {
+                tmp.clear();
+                ins.writes_into(&mut tmp);
+                for x in &tmp {
+                    a = a.min(x.0);
+                    b = b.max(x.0);
+                }
+            }
+            (a <= b).then_some((a, b, k))
+        })
+        .collect();
+    spans.sort_unstable();
+    if let Some(w) = spans.windows(2).find(|w| w[1].0 <= w[0].1) {
+        return Err(format!(
+            "segments {} and {} write overlapping ranges [{}, {}] and [{}, {}]",
+            w[0].2, w[1].2, w[0].0, w[0].1, w[1].0, w[1].1
+        ));
+    }
+    Ok(())
+}
+
 /// A segment's body template, digest and words.
 #[allow(clippy::too_many_arguments)]
 fn derive(
@@ -519,6 +603,9 @@ fn derive(
     mask: &[Vec<bool>; NUM_CHIPS],
     label: &'static str,
 ) -> (u128, Vec<u64>, Body) {
+    if let Err(e) = check_body_premises(seg) {
+        panic!("{label}: a body breaks the memory argument's premises: {e}");
+    }
     let mut wr: Vec<u64> = Vec::new();
     let mut tmp = Vec::new();
     for ins in seg {
@@ -1237,6 +1324,7 @@ fn schedule_of_program_notes(
     );
     debug_assert!(per.windows(2).all(|w| w[0].0 < w[1].0));
     let seg_lo: Vec<usize> = per.iter().map(|p| p.0).collect();
+    check_tiling(&instrs, &seg_lo)?;
     let per: Vec<(u128, Vec<u64>)> = per.into_iter().map(|p| (p.1, p.2)).collect();
     let segs_n = per.len();
     // Each scope's leaf range and key (its leaves' bodies in order).
@@ -5062,5 +5150,55 @@ mod release_rule_tests {
         });
         page_records(&mut records, Some(&empty)).unwrap();
         assert!(records.bitdec_page.is_some());
+    }
+
+    fn add(out: u64, x: u64, y: u64) -> Instr {
+        Instr::BaseAlu {
+            op: super::super::instr::BaseOp::Add,
+            out: Addr(out),
+            a: Addr(x),
+            b: Addr(y),
+            c: Addr(0),
+            mult: 0,
+        }
+    }
+
+    /// An honest body passes; one mutant per premise of the memory argument is refused.
+    #[test]
+    fn body_premises_refuse_each_mutant() {
+        // Reads an outside cell (7), address 0 and its own earlier write.
+        let honest = vec![add(10, 7, 0), add(11, 10, 7)];
+        check_body_premises(&honest).unwrap();
+        // Two send slots at one address.
+        let e = check_body_premises(&[add(10, 7, 0), add(10, 7, 7)]).unwrap_err();
+        assert!(e.contains("two send slots"), "{e}");
+        // A write at the sink.
+        let e = check_body_premises(&[add(0, 7, 7)]).unwrap_err();
+        assert!(e.contains("address 0"), "{e}");
+        // A read whose writer comes later in the body (no writer the body can name).
+        let e = check_body_premises(&[add(11, 10, 7), add(10, 7, 7)]).unwrap_err();
+        assert!(e.contains("before its writer"), "{e}");
+        // The ROM build refuses such a body.
+        let mask = mult_mask();
+        let r = std::panic::catch_unwind(|| {
+            derive(&[add(0, 7, 7)], 0, 0, &[], &mask, "mutant")
+        });
+        assert!(r.is_err());
+    }
+
+    /// The schedule's segments tile the program; overlapping write ranges and a gap at the
+    /// start are refused.
+    #[test]
+    fn schedule_tiling_refuses_overlap() {
+        let instrs = vec![add(10, 7, 0), add(11, 10, 7), add(12, 11, 0), add(13, 12, 0)];
+        check_tiling(&instrs, &[0, 2]).unwrap();
+        // Segment 1 writes 11 again inside segment 0's range [10, 11]: overlap.
+        let bad = vec![add(10, 7, 0), add(12, 10, 7), add(11, 0, 0), add(13, 12, 0)];
+        let e = check_tiling(&bad, &[0, 2]).unwrap_err();
+        assert!(e.contains("overlapping"), "{e}");
+        let e = check_tiling(&instrs, &[1, 2]).unwrap_err();
+        assert!(e.contains("instruction 0"), "{e}");
+        let e = check_tiling(&instrs, &[0, 2, 2]).unwrap_err();
+        assert!(e.contains("out of order"), "{e}");
     }
 }
