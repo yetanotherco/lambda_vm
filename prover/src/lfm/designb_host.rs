@@ -2795,6 +2795,8 @@ pub(crate) mod tests {
             runtime: &'static [u64],
             private: usize,
         },
+        /// Every mixable kind once at `h`, packed by `gov`, at public output length `out`.
+        Out { out: usize, h: usize, gov: u8 },
         /// A block-like statement: `cpu` CPU tables at the C slot height, `krnd` KECCAK_RND at
         /// 2^16, `ecdas` ECDAS at the E slot height, every other kind once at `h`.
         Block {
@@ -2845,6 +2847,17 @@ pub(crate) mod tests {
                     Vec::new()
                 };
                 synth_rows(elf, &rows, &alone_f)
+            }
+            Spec::Out { out, h, gov } => {
+                let mut rows: Vec<(String, usize, usize)> = mix_kinds()
+                    .iter()
+                    .map(|k| (k.to_string(), kind_height(k, h), 1))
+                    .collect();
+                add_partners(&mut rows, h);
+                FUZZ_OUT.with(|c| c.set(Some(out)));
+                let st = synth_full(elf, &rows, &[], &[], 0, gov);
+                FUZZ_OUT.with(|c| c.set(None));
+                st
             }
             Spec::Pages { runtime, private } => {
                 let rows: Vec<(String, usize, usize)> =
@@ -3863,9 +3876,27 @@ pub(crate) mod tests {
                 }
             }
             Err(_) => {
-                let heights: Vec<usize> = (0..=21).collect();
+                // `DBF_HEIGHTS=lo..hi` (default r14's 0..21); `DBF_OUTS=a,b`: the sweep's All / Gov
+                // statements again at each output length (r15).
+                let (lo, hi) = std::env::var("DBF_HEIGHTS")
+                    .ok()
+                    .and_then(|v| {
+                        let (a, b) = v.split_once("..")?;
+                        Some((a.parse().ok()?, b.parse().ok()?))
+                    })
+                    .unwrap_or((0usize, 21usize));
+                let heights: Vec<usize> = (lo..=hi).collect();
+                let mut blocks = release_blocks();
+                for out in env_list("DBF_OUTS", "") {
+                    let out: usize = out.parse().expect("an output length");
+                    for h in [0usize, 4, 8, 12, 16, 21] {
+                        for gov in [0u8, 1, 2] {
+                            blocks.push(Spec::Out { out, h, gov });
+                        }
+                    }
+                }
                 let (ok, refused, roots, consts) =
-                    build_release_rom(&elf, &rom, &mask, workers, &heights, &release_blocks());
+                    build_release_rom(&elf, &rom, &mask, workers, &heights, &blocks);
                 println!(
                     "DBF ROM built: specs ok {ok} refused {refused}, roots {}, sweep constants {}",
                     roots.len(),
