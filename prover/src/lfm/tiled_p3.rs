@@ -39,6 +39,9 @@ struct Part {
     a1: u64,
     /// Seconds the part took to emit (0 where not emitted here).
     emit_s: f64,
+    /// The census's constant log range of the part ([`super::super::builder::CONST_LOG`]).
+    c0: usize,
+    c1: usize,
 }
 
 struct Emitted {
@@ -88,6 +91,9 @@ fn emit(plan: &WhirBlockPlan, local: bool) -> Emitted {
         .unwrap_or_else(|| plan.leaf_classes_for_test());
     let mut b = plan.closed_block_builder();
     let mut parts = Vec::new();
+    let log_len =
+        || super::super::builder::CONST_LOG.with(|l| l.borrow().as_ref().map_or(0, |v| v.len()));
+    let mut c = log_len();
     let (mut i, mut a) = (b.emitted(), b.next_addr());
     let mut front_pool = None;
     let mut g = 0usize;
@@ -103,6 +109,7 @@ fn emit(plan: &WhirBlockPlan, local: bool) -> Emitted {
             ClosedPart::Tail => 't',
         };
         let (i1, a1) = (b.emitted(), b.next_addr());
+        let c1 = log_len();
         parts.push(Part {
             class,
             i0: i,
@@ -110,7 +117,10 @@ fn emit(plan: &WhirBlockPlan, local: bool) -> Emitted {
             a0: a,
             a1,
             emit_s: tp.elapsed().as_secs_f64(),
+            c0: c,
+            c1,
         });
+        c = c1;
         tp = Instant::now();
         (i, a) = (i1, a1);
         if local {
@@ -713,6 +723,8 @@ fn range_columns(
             a0: 0,
             a1: 0,
             emit_s: 0.0,
+            c0: 0,
+            c1: 0,
         })
         .collect();
     repeat_columns(program, &parts)
@@ -1541,5 +1553,189 @@ fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
             }
         }
         Instr::Public { addr, .. } => f(addr),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// L1 uniform (round 3, step 5 prep): today's leaf (Ladders) census of the constant call sites and
+// of affinity per class (K, C, W, F, P), on the program as the builder emits it now.
+
+type LogEntry = (&'static std::panic::Location<'static>, [u64; 4], bool);
+
+fn site(l: &std::panic::Location<'_>) -> String {
+    format!("{}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line())
+}
+
+#[test]
+#[ignore = "l1 uniform: needs TILED_P3_FIXTURES; box CPU only"]
+fn l1u_census() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut per_class: HashMap<char, Vec<(u64, u64, Vec<Vec<FE>>)>> = HashMap::new();
+    let mut release: Option<BTreeSet<[u64; 4]>> = None;
+    for height in BLOCKS {
+        let t = Instant::now();
+        let plan = plan_with(height, PreparedRootsFrom::Commit);
+        let plan_s = t.elapsed().as_secs_f64();
+        super::super::builder::CONST_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        let e = emit(&plan, false);
+        let log: Vec<LogEntry> =
+            super::super::builder::CONST_LOG.with(|l| l.borrow_mut().take().unwrap());
+        let classes: String = e.parts.iter().map(|p| p.class).collect();
+        let rows = e.program.instrs.len();
+        let called: BTreeSet<[u64; 4]> = e
+            .parts
+            .iter()
+            .filter(|p| p.class != 'f' && p.class != 't')
+            .flat_map(|p| log[p.c0..p.c1].iter().map(|x| x.1))
+            .collect();
+        release = Some(match release.take() {
+            None => called,
+            Some(r) => r.intersection(&called).copied().collect(),
+        });
+        eprintln!(
+            "L1U EMIT {height}: plan {plan_s:.3}s emit {:.3}s compile {:.3}s instrs {rows} addrs {} parts {classes} const calls {}",
+            e.emit_s,
+            e.compile_s,
+            e.program.num_addrs,
+            log.len()
+        );
+        for p in &e.parts {
+            let consts = e.program.instrs[p.i0..p.i1]
+                .iter()
+                .filter(|i| matches!(i, Instr::Const { .. }))
+                .count();
+            eprintln!(
+                "L1U PART {height} {} instrs {} addrs {} at {} consts {} calls {} misses {}",
+                p.class,
+                p.i1 - p.i0,
+                p.a1 - p.a0,
+                p.a0,
+                consts,
+                p.c1 - p.c0,
+                log[p.c0..p.c1].iter().filter(|x| x.2).count()
+            );
+        }
+        // Constant call sites per class: a site whose value sequence differs between repeats is
+        // per-instance; a structural site's misses after the front are release candidates.
+        let mut class_set: Vec<char> = e.parts.iter().map(|p| p.class).collect();
+        class_set.sort_unstable();
+        class_set.dedup();
+        for &class in &class_set {
+            let reps: Vec<&Part> = e.parts.iter().filter(|p| p.class == class).collect();
+            let mut sites: BTreeMap<String, Vec<Vec<([u64; 4], bool)>>> = BTreeMap::new();
+            for (q, p) in reps.iter().enumerate() {
+                for (loc, v, miss) in &log[p.c0..p.c1] {
+                    let seqs = sites
+                        .entry(site(loc))
+                        .or_insert_with(|| vec![Vec::new(); reps.len()]);
+                    seqs[q].push((*v, *miss));
+                }
+            }
+            for (name, seqs) in &sites {
+                let vals: Vec<Vec<[u64; 4]>> = seqs
+                    .iter()
+                    .map(|s| s.iter().map(|x| x.0).collect())
+                    .collect();
+                let varies = vals.iter().any(|v| *v != vals[0]);
+                let misses: Vec<usize> = seqs
+                    .iter()
+                    .map(|s| s.iter().filter(|x| x.1).count())
+                    .collect();
+                let calls: Vec<usize> = seqs.iter().map(|s| s.len()).collect();
+                if varies {
+                    let mut distinct: Vec<u64> = vals.iter().flatten().map(|v| v[0]).collect();
+                    distinct.sort_unstable();
+                    distinct.dedup();
+                    let missed: Vec<Vec<u64>> = seqs
+                        .iter()
+                        .map(|s| s.iter().filter(|x| x.1).map(|x| x.0[0]).take(4).collect())
+                        .collect();
+                    // The first call whose value differs from repeat 0's, per repeat.
+                    let first_diff: Vec<Option<usize>> = vals
+                        .iter()
+                        .map(|v| v.iter().zip(vals[0].iter()).position(|(x, y)| x != y))
+                        .collect();
+                    eprintln!(
+                        "L1U SITE {height} {class} PER-INSTANCE {name}: calls {calls:?} misses {misses:?} distinct {} e.g. {:?} missed {missed:?} first diff {first_diff:?}",
+                        distinct.len(),
+                        &distinct[..distinct.len().min(6)]
+                    );
+                } else if class != 'f' && misses.iter().any(|&m| m > 0) {
+                    eprintln!(
+                        "L1U SITE {height} {class} STRUCT-MISS {name}: calls {calls:?} misses {misses:?}"
+                    );
+                }
+            }
+        }
+        for class in ['K', 'C', 'W', 'F', 'P'] {
+            if let Some((frame, norm)) = census_class(height, class, &e, false) {
+                eprintln!(
+                    "L1U DIGEST {height} {class}: {} (frame {frame})",
+                    digest(&norm)
+                );
+                per_class
+                    .entry(class)
+                    .or_default()
+                    .push((height, frame, norm));
+            }
+        }
+    }
+    let release = release.unwrap_or_default();
+    eprintln!("L1U RELEASE candidates {}", release.len());
+    if let Some(out) = std::env::var_os("L1U_RELEASE_OUT") {
+        let mut text = String::new();
+        for v in &release {
+            text.push_str(&format!(
+                "    [{:#x}, {:#x}, {:#x}, {:#x}],\n",
+                v[0], v[1], v[2], v[3]
+            ));
+        }
+        std::fs::write(out, text).unwrap();
+    }
+    for (class, v) in &per_class {
+        let (h0, f0, n0) = &v[0];
+        for (h, f, n) in &v[1..] {
+            let mut same = 0usize;
+            let mut differ = 0usize;
+            let mut by_chip = Vec::new();
+            for (c, (a, b)) in n0.iter().zip(n.iter()).enumerate() {
+                if a.len() != b.len() {
+                    by_chip.push(format!("{} len {} vs {}", CHIP_NAMES[c], a.len(), b.len()));
+                    differ += a.len().max(b.len());
+                    continue;
+                }
+                // Base deltas of the differing cells (every 4th entry is a base).
+                let mut deltas: BTreeMap<i128, usize> = BTreeMap::new();
+                let mut d = 0usize;
+                for (k, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                    if x != y {
+                        d += 1;
+                        if k % 4 == 0 {
+                            let (x, y) = (
+                                GoldilocksField::canonical(x.value()) as i128,
+                                GoldilocksField::canonical(y.value()) as i128,
+                            );
+                            *deltas.entry(y - x).or_default() += 1;
+                        }
+                    }
+                }
+                if d > 0 {
+                    let mut top: Vec<(i128, usize)> = deltas.into_iter().collect();
+                    top.sort_by_key(|x| std::cmp::Reverse(x.1));
+                    by_chip.push(format!(
+                        "{} {d} (deltas {}: {:?})",
+                        CHIP_NAMES[c],
+                        top.len(),
+                        &top[..top.len().min(5)]
+                    ));
+                }
+                differ += d;
+                same += a.len() - d;
+            }
+            eprintln!(
+                "L1U CROSS {class} {h0} vs {h}: frames {f0} / {f}; normalised terms equal {same}, differ {differ} [{}]",
+                by_chip.join(", ")
+            );
+        }
     }
 }
