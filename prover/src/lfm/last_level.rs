@@ -793,12 +793,20 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// 0x86 since design B's Pack-lane relocation rule changed level 1's committed
 /// layout (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED`]);
 /// 0x87 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
-pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 =
-    CLUSTER_FILE_VERSIONS | if super::wlfm::canon_tiers::CANON_TIERS { 7 } else { 6 };
+pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
+    | if super::wlfm::canon_tiers::CANON_TIERS {
+        7
+    } else {
+        6
+    };
 
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`] of the build with the other tier rule.
-const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_TIERS: u8 =
-    CLUSTER_FILE_VERSIONS | if super::wlfm::canon_tiers::CANON_TIERS { 6 } else { 7 };
+const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_TIERS: u8 = CLUSTER_FILE_VERSIONS
+    | if super::wlfm::canon_tiers::CANON_TIERS {
+        6
+    } else {
+        7
+    };
 
 /// The retired version of [`CLUSTER_COMPRESSION_FILE_VERSION`] (0x85): the
 /// same layout, level 1 paged before the Pack-lane relocation rule. No reader

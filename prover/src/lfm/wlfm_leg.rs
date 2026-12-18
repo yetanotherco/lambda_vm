@@ -1599,7 +1599,10 @@ mod bus_id_tests {
             .collect();
         assert!(!ids.is_empty());
         for v in ids {
-            assert!(v < super::LEG_BUS_IDS, "bus id {v} is past the leg prologue");
+            assert!(
+                v < super::LEG_BUS_IDS,
+                "bus id {v} is past the leg prologue"
+            );
         }
     }
 }

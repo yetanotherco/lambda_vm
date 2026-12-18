@@ -524,9 +524,8 @@ mod tests {
     #[test]
     fn the_header_names_the_pack_lane_and_tier_formats() {
         use crate::lfm::last_level::{
-            CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_VERSION_COMPRESSION,
-            LAST_FILE_VERSION_COMPRESSION_PACK_SHARED,
-            CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED,
+            CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED,
+            LAST_FILE_VERSION_COMPRESSION, LAST_FILE_VERSION_COMPRESSION_PACK_SHARED,
         };
         let outer = |version: u8| {
             let mut b = super::FILE_MAGIC.to_vec();
@@ -535,9 +534,10 @@ mod tests {
             b
         };
         assert_eq!(LAST_FILE_VERSION_COMPRESSION_PACK_SHARED, 9);
-        let Err(e) =
-            BlockLevelsFile::from_published(&outer(LAST_FILE_VERSION_COMPRESSION_PACK_SHARED), None)
-        else {
+        let Err(e) = BlockLevelsFile::from_published(
+            &outer(LAST_FILE_VERSION_COMPRESSION_PACK_SHARED),
+            None,
+        ) else {
             panic!("a version 9 file read");
         };
         assert!(e.contains("Pack-lane relocation rule"), "{e}");

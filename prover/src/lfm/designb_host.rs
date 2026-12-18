@@ -2449,7 +2449,9 @@ pub(crate) fn inverse_checked(order: &[Vec<u32>]) -> Result<Vec<Vec<u32>>, Strin
                         .ok_or_else(|| format!("chip {c}: row {e} outside {n} rows"))?;
                     match cell.swap(i as u32, Ordering::Relaxed) {
                         u32::MAX => Ok(()),
-                        _ => Err(format!("chip {c}: row {e} placed twice (not a permutation)")),
+                        _ => Err(format!(
+                            "chip {c}: row {e} placed twice (not a permutation)"
+                        )),
                     }
                 })?;
             Ok(inv.into_iter().map(AtomicU32::into_inner).collect())
@@ -4730,7 +4732,9 @@ pub(crate) mod tests {
                 label,
             };
             if body_id(&body) != h {
-                return Err(format!("body {pos} is stored under an id that is not its own"));
+                return Err(format!(
+                    "body {pos} is stored under an id that is not its own"
+                ));
             }
             if rom.insert(h, Some(Arc::new(body))).is_some() {
                 return Err(format!("body {pos} is stored twice"));
@@ -5016,7 +5020,11 @@ pub(crate) mod tests {
                 "DBH RELEASE TWICE: digest {} KEY {} on {w2} workers: {}",
                 hex(&dig2),
                 hex(&key2),
-                if (dig2, key2) == (dig, key) { "EQUAL" } else { "DIFFERS" }
+                if (dig2, key2) == (dig, key) {
+                    "EQUAL"
+                } else {
+                    "DIFFERS"
+                }
             );
         }
         // Closure on every job.
@@ -5240,9 +5248,7 @@ mod release_rule_tests {
         assert!(e.contains("before its writer"), "{e}");
         // The ROM build refuses such a body.
         let mask = mult_mask();
-        let r = std::panic::catch_unwind(|| {
-            derive(&[add(0, 7, 7)], 0, 0, &[], &mask, "mutant")
-        });
+        let r = std::panic::catch_unwind(|| derive(&[add(0, 7, 7)], 0, 0, &[], &mask, "mutant"));
         assert!(r.is_err());
     }
 
@@ -5322,7 +5328,12 @@ mod release_rule_tests {
     /// start are refused.
     #[test]
     fn schedule_tiling_refuses_overlap() {
-        let instrs = vec![add(10, 7, 0), add(11, 10, 7), add(12, 11, 0), add(13, 12, 0)];
+        let instrs = vec![
+            add(10, 7, 0),
+            add(11, 10, 7),
+            add(12, 11, 0),
+            add(13, 12, 0),
+        ];
         check_tiling(&instrs, &[0, 2]).unwrap();
         // Segment 1 writes 11 again inside segment 0's range [10, 11]: overlap.
         let bad = vec![add(10, 7, 0), add(12, 10, 7), add(11, 0, 0), add(13, 12, 0)];

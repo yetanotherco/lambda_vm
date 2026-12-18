@@ -6522,9 +6522,8 @@ pub(crate) fn level1_share_fill(
             })
             .transpose()?;
         let mut execution = execution;
-        let paged_s =
-            page_records(&mut execution.records, program.page.as_ref())
-                .map_err(|e| format!("level 1: {e}"))?;
+        let paged_s = page_records(&mut execution.records, program.page.as_ref())
+            .map_err(|e| format!("level 1: {e}"))?;
         eprintln!("PAGED L1: records gathered in {paged_s:.3}s");
         let filled = super::proof::lfm_fill_executed_parts(
             program,
@@ -8717,9 +8716,28 @@ mod canon_choice_tests {
         let (c1, c2) = (ProofCompression::One, ProofCompression::Two);
         let mut cases = Vec::new();
         for (index, base, tail) in [
-            (1, [9658, 1010382, 3218352, 147386, 589217, 1056928, 1079444, 52, 295464, 1341045, 0, 0, 0], Some(13)),
-            (2, [249, 186507, 444221, 42972, 50614, 144520, 212709, 54, 54900, 75663, 0, 0, 0], None),
-            (3, [249, 58797, 144129, 14324, 25065, 48777, 52638, 56, 16724, 24659, 0, 0, 0], None),
+            (
+                1,
+                [
+                    9658, 1010382, 3218352, 147386, 589217, 1056928, 1079444, 52, 295464, 1341045,
+                    0, 0, 0,
+                ],
+                Some(13),
+            ),
+            (
+                2,
+                [
+                    249, 186507, 444221, 42972, 50614, 144520, 212709, 54, 54900, 75663, 0, 0, 0,
+                ],
+                None,
+            ),
+            (
+                3,
+                [
+                    249, 58797, 144129, 14324, 25065, 48777, 52638, 56, 16724, 24659, 0, 0, 0,
+                ],
+                None,
+            ),
         ] {
             for f in [0.3, 0.5, 0.8, 1.0, 1.3, 1.7, 2.2, 3.1, 4.5, 7.0] {
                 let mut real = base;
@@ -8746,6 +8764,9 @@ mod canon_choice_tests {
             assert_eq!(pick(c1), fresh1, "level {index} rows {:?}", r.real);
             differ += usize::from(fresh1 != fresh2);
         }
-        eprintln!("CANON CHOICE TEST: {} cases, {differ} where compression 1 and 2 differ", cases.len());
+        eprintln!(
+            "CANON CHOICE TEST: {} cases, {differ} where compression 1 and 2 differ",
+            cases.len()
+        );
     }
 }

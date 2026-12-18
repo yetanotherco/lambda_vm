@@ -110,7 +110,13 @@ mod tests {
             })
         };
         assert!(reads_of(fresh[0]), "the index term reads the fresh row");
-        assert!(!reads_of(pooled3.0.0), "the index is not a pool read (base)");
-        assert!(!reads_of(pooled[3].0.0), "the index is not a pool read (bus id 3)");
+        assert!(
+            !reads_of(pooled3.0.0),
+            "the index is not a pool read (base)"
+        );
+        assert!(
+            !reads_of(pooled[3].0.0),
+            "the index is not a pool read (bus id 3)"
+        );
     }
 }
