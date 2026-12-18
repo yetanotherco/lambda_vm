@@ -473,9 +473,39 @@ fn designa_imports() {
     let mut all: Vec<(u64, Vec<(char, One)>)> = Vec::new();
     for &height in &blocks {
         let plan = plan_of(height);
+        let _ = super::super::super::whir_block::stage_marks::take();
         let e = emit_a(&plan, Lits::Site);
+        let marks = super::super::super::whir_block::stage_marks::take();
         let keys = keys_of(&e.parts);
         let front = e.parts.iter().find(|p| p.class == 'f').unwrap();
+        // Feature 4: instructions per emission stage, per class key (summed over its repeats).
+        {
+            let mut by: HashMap<(char, &'static str), usize> = HashMap::new();
+            for (p, k) in e.parts.iter().zip(&keys) {
+                let mut cur = marks
+                    .iter()
+                    .filter(|(_, a)| *a <= p.i0)
+                    .last()
+                    .map_or("start", |(n, _)| *n);
+                let mut at = p.i0;
+                for (n, a) in marks.iter().filter(|(_, a)| *a > p.i0 && *a < p.i1) {
+                    *by.entry((*k, cur)).or_default() += a - at;
+                    (cur, at) = (n, *a);
+                }
+                *by.entry((*k, cur)).or_default() += p.i1 - at;
+            }
+            let total = e.program.instrs.len();
+            let mut v: Vec<_> = by.into_iter().collect();
+            v.sort_by_key(|x| std::cmp::Reverse(x.1));
+            eprintln!(
+                "A3 STAGES {height}: total {total} | {}",
+                v.iter()
+                    .take(24)
+                    .map(|((k, n), c)| format!("{k}/{n} {c} ({:.1}%)", 100.0 * *c as f64 / total as f64))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         eprintln!(
             "A3 TUPLE {height}: {} | front instrs {} addrs {}",
             keys.iter().collect::<String>(),
