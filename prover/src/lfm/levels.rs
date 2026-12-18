@@ -423,11 +423,9 @@ pub(crate) const fn level1_witness_mult_on() -> bool {
 /// binding ([`level1_witness_mult_on`]); off everywhere else (the fixed chain, the unbound chain,
 /// every upper level).
 fn level1_witness_mult(kind: ChainKind, index: usize, is_last: bool, prep: WlfmPrep) -> bool {
-    matches!(kind, ChainKind::Bound(_))
-        && index == 1
-        && !is_last
-        && prep == WlfmPrep::Digested
-        && level1_witness_mult_on()
+    // PoC (review B2): every level of today's chain, the last included.
+    let _ = (index, is_last);
+    matches!(kind, ChainKind::Bound(_)) && prep.is_evaluated() && level1_witness_mult_on()
 }
 
 /// The keyed per-family cuts of a bound (block) chain's level `index` (from 1): route 2's
@@ -468,6 +466,8 @@ pub(crate) fn chain_lean_tail(kind: ChainKind, index: usize) -> Option<u32> {
         kind if kind.is_fixed() && index >= FIXED_DEPTH3_LEVEL => {
             Some(super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG)
         }
+        // PoC: today's chain's upper levels take the same 2^16 tail (fewer lean tables).
+        ChainKind::Bound(_) if index >= 2 => Some(super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG),
         _ => level_lean_tail(index),
     }
 }
