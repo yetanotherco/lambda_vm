@@ -624,8 +624,23 @@ fn norm_part(program: &LfmProgram, parts: &[Part], rep: &Part) -> (Vec<Instr>, V
     let mut imports: Vec<u64> = Vec::new();
     let mut seen: HashMap<u64, u64> = HashMap::new();
     let mut out = Vec::with_capacity(rep.i1 - rep.i0);
+    // Probe 3: hint indices relative to the part's first hint index in that arena; cap tags
+    // relative to the part's first cap tag.
+    let mut hint_base: HashMap<u32, u32> = HashMap::new();
+    let mut tag_base: Option<u32> = None;
     for i in &program.instrs[rep.i0..rep.i1] {
         let mut x = i.clone();
+        match &mut x {
+            Instr::Hint { arena, index, .. } => {
+                let b = *hint_base.entry(*arena).or_insert(*index);
+                *index = index.wrapping_sub(b);
+            }
+            Instr::CapTable(t) => {
+                let b = *tag_base.get_or_insert(t.tag);
+                t.tag = t.tag.wrapping_sub(b);
+            }
+            _ => {}
+        }
         for_each_addr(&mut x, &mut |a: &mut Addr| {
             let v = a.0;
             a.0 = if v >= rep.a0 && v < rep.a1 {
@@ -701,6 +716,14 @@ fn designa_imports2() {
             return format!("LENGTH {} vs {}", a.0.len(), b.0.len());
         }
         let diff: Vec<usize> = (0..a.0.len()).filter(|&j| a.0[j] != b.0[j]).collect();
+        let mut kinds: HashMap<String, usize> = HashMap::new();
+        for &j in &diff {
+            let d = format!("{:?}", a.0[j]);
+            let k: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
+            *kinds.entry(k).or_default() += 1;
+        }
+        let mut kinds: Vec<_> = kinds.into_iter().collect();
+        kinds.sort_by_key(|x| std::cmp::Reverse(x.1));
         let shown: Vec<String> = diff
             .iter()
             .take(3)
@@ -715,9 +738,10 @@ fn designa_imports2() {
         let mut top: Vec<_> = h.into_iter().collect();
         top.sort_by_key(|x| std::cmp::Reverse(x.1));
         format!(
-            "instrs {} differ {} | imports {}/{} | import shifts {} distinct, top {:?} | {}",
+            "instrs {} differ {} by kind {:?} | imports {}/{} | import shifts {} distinct, top {:?} | {}",
             a.0.len(),
             diff.len(),
+            kinds,
             a.1.len(),
             b.1.len(),
             top.len(),
