@@ -31,7 +31,9 @@ pub(crate) fn cuts(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
         return Err("two leaves need at least two groups".into());
     }
     let workers = std::thread::available_parallelism().map_or(1, |p| p.get().min(16));
-    let counts = plan.count_parts(PartsOf::Closed, workers)?;
+    // Each part held whole (the counts are the chunked pass's, `count_parts_chunked`); the
+    // chunked pass trips the test build's per-section price.
+    let counts = plan.count_parts_chunked(PartsOf::Closed, workers, None)?;
     if counts.groups.len() != n {
         return Err(format!(
             "the count pass has {} groups, the plan {n}",

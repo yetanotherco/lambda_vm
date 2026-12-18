@@ -316,7 +316,8 @@ pub(super) fn prove_twoleaf(
     let program = twoleaf::join_program(plan, &children)?;
     let emit_secs = stage.elapsed().as_secs_f64();
     let stage = Instant::now();
-    let pre = twoleaf::prepare_join(plan, &program, REQUESTED)?;
+    let sl = (REQUESTED.stop(), REQUESTED.last());
+    let pre = twoleaf::prepare_join(plan, &program, sl)?;
     let prepare_secs = stage.elapsed().as_secs_f64();
     let stage = Instant::now();
     let arenas = leaves
@@ -349,7 +350,7 @@ pub(super) fn prove_twoleaf(
         let before = Fallbacks::read();
         let child = child_of_build(plan, &level, index - 1);
         let stage = Instant::now();
-        let (program, pre) = twoleaf::prepare_upper(&child, index, REQUESTED)?;
+        let (program, pre) = twoleaf::prepare_upper(&child, index, sl)?;
         let prepare_secs = stage.elapsed().as_secs_f64();
         let arenas = [wlfm_leg_arena(&child, &proof)?];
         drop(level);
@@ -370,7 +371,7 @@ pub(super) fn prove_twoleaf(
             level_started.elapsed().as_secs_f64(),
         );
         before.report(&format!("level={index}"));
-        if !twoleaf::more(REQUESTED, index, &level) {
+        if !twoleaf::more(sl.0, index, &level) {
             let compression = chain_compression(REQUESTED, &level.artifacts);
             let body = last_level::encode_wrap(plan, &level.artifacts, &proof, &[])?;
             let file = BlockLevelsFile {
