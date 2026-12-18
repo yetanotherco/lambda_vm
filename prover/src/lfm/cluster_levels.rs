@@ -726,6 +726,7 @@ fn prepare_admitted<T, B: Send>(
     })
 }
 
+#[cfg(not(feature = "blake2b-320"))]
 /// PoC (design B piece 5 on two cards, deferred): range leaf `leaf` compiled in emission order
 /// under the census, and the census marks of its walk (its page order is derived from them).
 fn range_leaf_program_deferred(
@@ -752,7 +753,7 @@ fn range_leaf_program_deferred(
 
 /// Design B release key (test only): range leaf `leaf` in emission order and its census scopes,
 /// as the two-card prover and verifier page it ([`range_leaf_program_deferred`]).
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 pub(crate) fn range_leaf_census(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -774,6 +775,7 @@ pub(crate) fn range_file_map(
     LeafMap::decode(body.take(size)?, groups)
 }
 
+#[cfg(not(feature = "blake2b-320"))]
 /// PoC: wait for the paged program the prebuild thread derives.
 fn wait_paged(
     slot: &std::sync::OnceLock<Result<LfmProgram, String>>,
@@ -791,6 +793,21 @@ fn wait_paged(
 /// beside the execution, on the prebuild's thread, which then prepares the paged program; the
 /// records are gathered by the order and the trace filled from the paged program.
 pub(crate) fn prepare_range_leaf(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+    clock: Clock,
+    pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+) -> Result<(LeafPrebuild, LeafArena), String> {
+    // A BLAKE2b-320 build pages no leaf: the earlier preparation, emission order.
+    #[cfg(feature = "blake2b-320")]
+    return prepare_range_leaf_undeferred(plan, leaf, clock, pieces);
+    #[cfg(not(feature = "blake2b-320"))]
+    prepare_range_leaf_paged(plan, leaf, clock, pieces)
+}
+
+/// [`prepare_range_leaf`], paged (design B).
+#[cfg(not(feature = "blake2b-320"))]
+fn prepare_range_leaf_paged(
     plan: &WhirBlockPlan,
     leaf: usize,
     clock: Clock,
@@ -852,8 +869,8 @@ pub(crate) fn prepare_range_leaf(
     Ok((LeafPrebuild { program, pre }, arena))
 }
 
-/// The earlier (undeferred) range leaf preparation.
-#[allow(dead_code)]
+/// The earlier (undeferred) range leaf preparation (a BLAKE2b-320 build's).
+#[cfg_attr(not(feature = "blake2b-320"), allow(dead_code))]
 fn prepare_range_leaf_undeferred(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -917,6 +934,7 @@ pub(crate) fn range_leaf_program_paged(
     made
 }
 
+#[cfg(not(feature = "blake2b-320"))]
 /// PoC: range leaf `leaf`'s columns digest at `points` from its WHOLE program, paged as the
 /// prover pages it ([`range_leaf_program_paged`]).
 fn paged_leaf_digest(
@@ -1032,6 +1050,7 @@ fn fill_range_leaf(
     Ok(LeafArena::Streamed(Box::new(filled)))
 }
 
+#[cfg(not(feature = "blake2b-320"))]
 /// [`fill_range_leaf`] executing `program` (emission order) and filling from the paged
 /// program the prebuild thread makes ([`prepare_range_leaf`]).
 fn fill_range_leaf_deferred(
@@ -1742,12 +1761,23 @@ fn check_range_compression(
             .map_err(|error| format!("range leaf {leaf}: {error}"))?;
             // PoC (design B piece 5 on two cards): the leaf's digest from the whole PAGED leaf;
             // the pieces fold above still runs (emission order) and its values are unused.
-            let _ = (&tables, &values);
-            digests.extend(paged_leaf_digest(
-                &plan,
-                leaf,
-                bounds.leaves[leaf],
+            #[cfg(not(feature = "blake2b-320"))]
+            {
+                let _ = (&tables, &values);
+                digests.extend(paged_leaf_digest(
+                    &plan,
+                    leaf,
+                    bounds.leaves[leaf],
+                    &expanded,
+                )?);
+            }
+            // A BLAKE2b-320 build pages no leaf: the pieces fold's values are the digest's.
+            #[cfg(feature = "blake2b-320")]
+            digests.extend(digest_of_values(
+                &build.artifacts,
+                &tables,
                 &expanded,
+                &values,
             )?);
             children.push(leaf_child(&plan, &build));
             drop(build);

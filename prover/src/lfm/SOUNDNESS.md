@@ -193,12 +193,16 @@ columns digest (`wlfm::digested_columns`, one rule for the host's
 host's evaluation no longer pins them. Addresses, selectors, modes and
 `is_real` stay pinned.
 
-Where it is on (`levels::level1_witness_mult`): level 1 of the ordinary
-(statement-bound) chain, when level 1 is not the chain's last level, under
-`WlfmPrep::Digested`, and only for the BLAKE3 suite (`LEVEL1_WITNESS_MULT` is
-false under `blake2b-256` and `blake2b-320`). Off on the fixed chain (its leaf
-reserves no sink; `fold_in_pieces` refuses the lever with a fixed-chain plan),
-the giant leaf (`FixedClosingHost`), every upper level and the unbound chain.
+Where it is on (`levels::level1_witness_mult`): EVERY level of the ordinary
+(statement-bound) chain whose columns the verifier evaluates (`WlfmPrep`
+`Evaluated`, `Digested` or `EvaluatedBound`): level 1, every upper level, the
+cluster join and the last level, and only for the BLAKE3 suite
+(`LEVEL1_WITNESS_MULT` is false under `blake2b-256` and `blake2b-320`). Every
+builder of such a level reserves the sink (the leaf, the legs in
+`wlfm_leg.rs`, the cluster join), and every derived program passes
+`validator::check_witness_mult` before its build is used. Off on the fixed
+chain (its leaf reserves no sink; `fold_in_pieces` refuses the lever with a
+fixed-chain plan), the giant leaf (`FixedClosingHost`) and the unbound chain.
 The lever is a verifier constant; no proof field feeds it.
 
 **The free-column mask.** The verifier takes the free columns from its own
@@ -226,9 +230,11 @@ be freed.
   a count. It follows from (U) and the compiler's row layout
   (`compiler::emit_rows_into`): each write lands in one send address column of
   one row; absent slots (no reversed digest, a decomposition with no halves, a
-  cap table's rows after its first) and padding rows hold 0. The prover checks
-  it at prepare time (`validator::check_witness_mult`). The verifier relies on
-  the layout of the program it derives; `witness_mult_tests` guards that layout
+  cap table's rows after its first) and padding rows hold 0. Both sides check
+  it on every level program the lever is on for (level 1, the upper levels, the
+  join, the last level) before its build is used: `validator::check_witness_mult`,
+  reached from `wlfm::prepare_wlfm_built`, on the prover's program and on the
+  program the verifier derives. `witness_mult_tests` guards that layout
   for every `Instr` variant, reading the send and receive address columns from
   the AIR, and checks the validator's slot list against the AIR.
 - **The lanes gates.** `LFM_LANES` is the one chip whose address column is a

@@ -509,7 +509,33 @@ pub(crate) fn note_split() {
 /// PoC: the next [`compile_parallel_beside`] on this thread pages level 1: the page order derived
 /// from these census marks beside its row pass, and its join in that order.
 pub(crate) fn set_paged_marks(marks: Vec<(usize, &'static str, bool)>) {
+    #[cfg(feature = "parallel")]
     PAGED_JOIN.with(|p| *p.borrow_mut() = Some(marks));
+    #[cfg(not(feature = "parallel"))]
+    let _ = marks;
+}
+
+/// Level 1's paging (design B): the host's schedule, under every build that pages. A BLAKE2b-320
+/// build pages nothing (no leaf hands its census marks on), so its stand-in derives no order.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+use super::designb_host as paging;
+#[cfg(all(feature = "parallel", feature = "blake2b-320"))]
+mod paging {
+    use super::{Instr, NUM_CHIPS};
+    type Marks = [(usize, &'static str, bool)];
+    pub(super) fn order_fast_full(
+        _: &[Instr],
+        _: &Marks,
+        _: u64,
+    ) -> Result<(Vec<Vec<u32>>, Vec<(usize, usize)>, Vec<[u32; NUM_CHIPS]>), String> {
+        Err("level-1 paging is off under blake2b-320".into())
+    }
+    pub(super) fn order_fast(_: &[Instr], _: &Marks, _: u64) -> Result<Vec<Vec<u32>>, String> {
+        Err("level-1 paging is off under blake2b-320".into())
+    }
+    pub(super) fn inverse(_: &[Vec<u32>]) -> Vec<Vec<u32>> {
+        unreachable!("no page order under blake2b-320")
+    }
 }
 
 /// Lever (a): the rows emitted over slices of whole leaves, each row written straight to its
@@ -583,6 +609,7 @@ fn rows_paged(
         .collect()
 }
 
+#[cfg(feature = "parallel")]
 /// [`join_slices`] with the real rows placed by `order` (row `i` takes emission row `order[i]`):
 /// the same one copy of each cell, read through the order.
 fn join_slices_paged(slices: Vec<ColumnGroupBuilder>, order: &[u32]) -> ColumnGroup {
@@ -622,6 +649,7 @@ fn join_slices_paged(slices: Vec<ColumnGroupBuilder>, order: &[u32]) -> ColumnGr
     }
 }
 
+#[cfg(feature = "parallel")]
 fn join_slices(slices: Vec<ColumnGroupBuilder>) -> ColumnGroup {
     use rayon::prelude::*;
     let width = slices[0].width;
@@ -716,7 +744,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
         let (paged_marks, pre) = match paged_marks {
             Some(marks) => {
                 let t = std::time::Instant::now();
-                match super::designb_host::order_fast_full(instrs, &marks, num_addrs) {
+                match paging::order_fast_full(instrs, &marks, num_addrs) {
                     Ok(made) => {
                         eprintln!(
                             "PAGED L1: schedule + order {:.3}s before the row pass",
@@ -736,7 +764,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
             let t = std::time::Instant::now();
             // Checked: every chip's order is a permutation (the scatter below and the
             // executor's record writes rely on it).
-            let inv = super::designb_host::inverse(&order);
+            let inv = paging::inverse(&order);
             let inv_secs = t.elapsed().as_secs_f64();
             let joined = rows_paged(instrs, &order, &leaves, &seg_rows, &inv);
             let rows = t.elapsed().as_secs_f64();
@@ -768,7 +796,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
         let order_job = paged_marks.map(|marks| {
             scope.spawn(move || {
                 let t = std::time::Instant::now();
-                let order = super::designb_host::order_fast(instrs, &marks, num_addrs);
+                let order = paging::order_fast(instrs, &marks, num_addrs);
                 (order, t.elapsed().as_secs_f64())
             })
         });
@@ -842,7 +870,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
         // Lever (b): the inverse order made beside the join, for the executor's record rows.
         let (joined, inv) = match &paged {
             Some(order) => {
-                let (j, inv) = rayon::join(join_all, || super::designb_host::inverse(order));
+                let (j, inv) = rayon::join(join_all, || paging::inverse(order));
                 (j, Some(inv))
             }
             None => (join_all(), None),

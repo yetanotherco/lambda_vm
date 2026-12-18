@@ -404,12 +404,13 @@ pub(crate) fn levers_bound(
     }
 }
 
-/// ★ Design B1: today's chain's level 1 takes every `LfmMem` send count as the prover's
-/// committed column ([`super::wlfm::WlfmLevers::witness_mult`]). A verifier constant of the
-/// format; `false` is today's format, byte for byte. The leaf builder reserves the sink under the
-/// same rule ([`super::whir_block::WhirBlockPlan`]'s leaf builder). Not under either BLAKE2b
-/// feature (`blake2b-256`, `blake2b-320`): their `B2L_HEAD` rows are not covered
-/// (`validator::check_witness_mult`), so the lever is reviewed for the BLAKE3 suite only.
+/// ★ Design B1: every level of today's (statement-bound, evaluated) chain takes every `LfmMem`
+/// send count as the prover's committed column ([`super::wlfm::WlfmLevers::witness_mult`]): level
+/// 1, the upper levels, the join and the last level alike ([`level1_witness_mult`]). A verifier
+/// constant of the format; `false` is the format before design B, byte for byte. Every builder of
+/// such a level reserves the sink under the same rule (the leaf, the legs, the cluster join).
+/// Not under either BLAKE2b feature (`blake2b-256`, `blake2b-320`): their `B2L_HEAD` rows are not
+/// covered (`validator::check_witness_mult`), so the lever is reviewed for the BLAKE3 suite only.
 pub(crate) const LEVEL1_WITNESS_MULT: bool =
     !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"));
 
@@ -419,9 +420,10 @@ pub(crate) const fn level1_witness_mult_on() -> bool {
 }
 
 /// The witness-multiplicity lever of level `index` of a chain of `kind` bound per `prep`: on for
-/// today's chain's (a statement-bound chain's) level 1 when not its last, under the digested
-/// binding ([`level1_witness_mult_on`]); off everywhere else (the fixed chain, the unbound chain,
-/// every upper level).
+/// EVERY level of a statement-bound chain whose columns the verifier evaluates (`Evaluated`,
+/// `Digested`, `EvaluatedBound`: level 1, every upper level, the join and the last level; `index`
+/// and `is_last` do not enter), in a build where [`level1_witness_mult_on`]; off for the fixed
+/// chain, the unbound chain and a prepared-stack binding.
 fn level1_witness_mult(kind: ChainKind, index: usize, is_last: bool, prep: WlfmPrep) -> bool {
     // PoC (review B2): every level of today's chain, the last included.
     let _ = (index, is_last);
@@ -3471,6 +3473,24 @@ pub(super) fn prepare_level_program(
     })
 }
 
+/// Design B: level 1's records put in its program's page order
+/// ([`super::designb_host::page_records`]); a BLAKE2b-320 build pages no program.
+fn page_records(
+    records: &mut super::executor::LfmRecords,
+    page: Option<&std::sync::Arc<super::compiler::PageOrder>>,
+) -> Result<f64, String> {
+    #[cfg(not(feature = "blake2b-320"))]
+    return super::designb_host::page_records(records, page);
+    #[cfg(feature = "blake2b-320")]
+    {
+        let _ = records;
+        match page {
+            None => Ok(0.0),
+            Some(_) => Err("a paged program under blake2b-320".into()),
+        }
+    }
+}
+
 /// Level `k + 1`'s view of level `k`: its artifacts and the top's word count.
 /// The most pieces a streamed execution lands (one bit a piece).
 pub(super) const MAX_STREAM_PIECES: usize = 64;
@@ -6503,7 +6523,7 @@ pub(crate) fn level1_share_fill(
             .transpose()?;
         let mut execution = execution;
         let paged_s =
-            super::designb_host::page_records(&mut execution.records, program.page.as_ref())
+            page_records(&mut execution.records, program.page.as_ref())
                 .map_err(|e| format!("level 1: {e}"))?;
         eprintln!("PAGED L1: records gathered in {paged_s:.3}s");
         let filled = super::proof::lfm_fill_executed_parts(
@@ -7432,10 +7452,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 };
                 let t = std::time::Instant::now();
                 let mut execution = execution;
-                let paged_s = super::designb_host::page_records(
-                    &mut execution.records,
-                    program.page.as_ref(),
-                )
+                let paged_s = page_records(&mut execution.records, program.page.as_ref())
                 .map_err(|e| format!("level 1: {e}"))?;
                 eprintln!("PAGED L1: records gathered in {paged_s:.3}s");
                 let filled = super::proof::lfm_fill_executed_parts(
