@@ -161,11 +161,11 @@ pub(crate) struct Census {
 /// Labels whose zero reads land on a zero block laid out like the wires (run 2: dead slots).
 const ZERO_BLOCK: [&str; 1] = ["emit_counted_steps"];
 
-type Seg = (usize, usize, &'static str, bool);
+pub(crate) type Seg = (usize, usize, &'static str, bool);
 
 /// Segments `(lo, hi, label, zero_block)`: maximal runs of instructions of one innermost scope
 /// instance; `zero_block` when an enclosing scope is in [`ZERO_BLOCK`].
-fn segments(n: usize, marks: &[(usize, &'static str, bool)]) -> Vec<Seg> {
+pub(crate) fn segments(n: usize, marks: &[(usize, &'static str, bool)]) -> Vec<Seg> {
     let mut stack: Vec<&'static str> = Vec::new();
     let mut segs = Vec::new();
     let mut cur: &'static str = "root";

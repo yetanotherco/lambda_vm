@@ -27,6 +27,8 @@ pub mod block_settings;
 pub mod builder;
 #[cfg(test)]
 mod s0_census;
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+mod designb_host;
 /// The LFM chips' tables held as their records (the W-LFM prover's holding).
 pub(crate) mod chip_records;
 pub mod chips;

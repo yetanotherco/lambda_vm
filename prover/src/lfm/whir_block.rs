@@ -5930,6 +5930,9 @@ fn emit_leaf_front(
     let _cs = super::builder::census_hook::Scope::new("emit_leaf_front");
     if b.uniform_literals() {
         b.intern_release(&super::l1_release::release_words());
+        // Design B host (test only): where the release constants end, as a zero-length scope.
+        super::builder::census_hook::mark("release_end", true);
+        super::builder::census_hook::mark("release_end", false);
     }
     let first_page = first_page_index(&plan.frame.airs).map_err(|e| format!("{e:?}"))?;
     let arena = b.declare_arena(0);
