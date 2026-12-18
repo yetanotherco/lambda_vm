@@ -104,4 +104,87 @@ theorem read_sees_last_write {I : List (Interaction (F p))} (hb : BalancedIntera
       (hpush.symm.trans ((perm_of_balanced hb hbool).trans hpull)))
     hlaw hinit ha ht hreg hlt
 
+/-! ## Sorting a proof's `REG` interactions
+
+A row's tokens come in four kinds: the initial and final tokens of REGISTER, the accesses,
+and *loops*, tokens a row both produces and consumes. A loop cancels in the balance and says
+nothing: REGISTER's padding rows are loops, and so is a HALT row fed the sentinel. -/
+
+/-- The `REG` tokens of a row, a table or a proof. -/
+structure Tokens where
+  inits : List (Reg.Msg (F p)) := []
+  accs : List (Access (Reg.Msg (F p))) := []
+  finis : List (Reg.Msg (F p)) := []
+  loops : List (Reg.Msg (F p)) := []
+
+namespace Tokens
+
+def produced (T : Tokens) : List (Reg.Msg (F p)) := T.inits ++ T.accs.map (·.new) ++ T.loops
+
+def consumed (T : Tokens) : List (Reg.Msg (F p)) := T.accs.map (·.old) ++ T.finis ++ T.loops
+
+/-- The tokens of several rows together. -/
+def join (L : List Tokens) : Tokens where
+  inits := L.flatMap (·.inits)
+  accs := L.flatMap (·.accs)
+  finis := L.flatMap (·.finis)
+  loops := L.flatMap (·.loops)
+
+end Tokens
+
+/-- `T` sorts the interactions `I`: every multiplicity is a bit, the active pushes are the
+tokens `T` produces and the active pulls the ones it consumes. -/
+structure Sorted (I : List (Interaction (F p))) (T : Tokens) : Prop where
+  bool : ∀ i ∈ I, IsBool i.mult
+  push : (activeMessages I .push).Perm (T.produced.map ofMsg)
+  pull : (activeMessages I .pull).Perm (T.consumed.map ofMsg)
+
+lemma activeMessages_append (I J : List (Interaction (F p))) (d : Channel.Direction) :
+    activeMessages (I ++ J) d = activeMessages I d ++ activeMessages J d := by
+  simp [activeMessages]
+
+lemma Sorted.nil : Sorted [] ({} : Tokens) :=
+  ⟨by simp, by simp [activeMessages, Tokens.produced], by simp [activeMessages, Tokens.consumed]⟩
+
+/-- Rows sorted one by one are sorted together. -/
+theorem Sorted.flatMap {α : Type*} {l : List α} {f : α → List (Interaction (F p))}
+    {g : α → Tokens} (h : ∀ x ∈ l, Sorted (f x) (g x)) :
+    Sorted (l.flatMap f) (Tokens.join (l.map g)) := by
+  induction l with
+  | nil => exact ⟨by simp, by simp [activeMessages, Tokens.join, Tokens.produced],
+      by simp [activeMessages, Tokens.join, Tokens.consumed]⟩
+  | cons x l ih =>
+    have hx := h x (by simp)
+    have hl := ih fun y hy => h y (by simp [hy])
+    refine ⟨?_, ?_, ?_⟩
+    · intro i hi
+      rw [List.flatMap_cons, List.mem_append] at hi
+      exact hi.elim (hx.bool i) (hl.bool i)
+    · rw [List.flatMap_cons, activeMessages_append]
+      refine (hx.push.append hl.push).trans (List.perm_iff_count.mpr fun m => ?_)
+      simp only [Tokens.produced, Tokens.join, List.map_cons, List.flatMap_cons,
+        List.map_append, List.count_append]
+      omega
+    · rw [List.flatMap_cons, activeMessages_append]
+      refine (hx.pull.append hl.pull).trans (List.perm_iff_count.mpr fun m => ?_)
+      simp only [Tokens.consumed, Tokens.join, List.map_cons, List.flatMap_cons,
+        List.map_append, List.count_append]
+      omega
+
+/-- On a balanced bus the tokens produced are the tokens consumed. -/
+theorem Sorted.perm {I : List (Interaction (F p))} {T : Tokens} (hs : Sorted I T)
+    (hb : BalancedInteractions I) : T.produced.Perm T.consumed :=
+  (List.map_perm_map_iff ofMsg_injective).mp
+    (hs.push.symm.trans ((perm_of_balanced hb hs.bool).trans hs.pull))
+
+/-- **A register read sees the last write**, for a proof's sorted `REG` interactions. -/
+theorem Sorted.read_sees_last_write {I : List (Interaction (F p))} {T : Tokens}
+    (hs : Sorted I T) (hb : BalancedInteractions I)
+    (hlaw : ∀ a ∈ T.accs, Lawful reg clock a)
+    (hinit : ∀ r t, T.inits.countP (below reg clock r t) ≤ 1)
+    {a : Access (Reg.Msg (F p))} (ha : a ∈ T.accs) {t : Reg.Msg (F p)}
+    (ht : t ∈ T.inits ++ T.accs.map (·.new)) (hreg : reg t = reg a.new)
+    (hlt : clock t < clock a.new) : clock t ≤ clock a.old :=
+  consumes_latest ((List.perm_append_right_iff T.loops).mp (hs.perm hb)) hlaw hinit ha ht hreg hlt
+
 end LambdaVM.RegChain

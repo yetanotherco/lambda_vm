@@ -190,3 +190,15 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.REGISTER.reg_tokens
 #print axioms LambdaVM.MEMW_R.reg_tokens
 #print axioms LambdaVM.MEMW_R.access_lawful
+#print axioms LambdaVM.RegChain.Sorted.flatMap
+#print axioms LambdaVM.RegChain.Sorted.read_sees_last_write
+#print axioms LambdaVM.Ensembles.RegFile.witness_read_sees_last_write
+#print axioms LambdaVM.Ensembles.RegFile.registerCircuit
+#print axioms LambdaVM.Ensembles.RegFile.haltCircuit
+#print axioms LambdaVM.Ensembles.RegFile.register_sorted
+#print axioms LambdaVM.Ensembles.RegFile.cpu_sorted
+#print axioms LambdaVM.Ensembles.RegFile.memwR_sorted
+#print axioms LambdaVM.Ensembles.RegFile.halt_sorted
+#print axioms LambdaVM.Ensembles.RegFile.read_sees_last_write
+#print axioms LambdaVM.Ensembles.RegFile.ensemble
+#print axioms LambdaVM.Ensembles.RegFile.ensemble_onlyUsers

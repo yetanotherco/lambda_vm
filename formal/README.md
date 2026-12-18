@@ -383,10 +383,21 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   its rows contribute: `CPU.reg_tokens`, `HALT.reg_tokens`, and
   `REGISTER.reg_tokens` and `MEMW_R.reg_tokens` in `Ensembles/RegTokens.lean`,
   with `CPU.regAccesses_lawful`, `HALT.bridge_lawful` and
-  `MEMW_R.access_lawful`. Not done: the ensemble that holds the four tables
-  and concatenates their rows, the bound on produced timestamps, and that a
-  real `next_pc` is never the sentinel; that is where `RegistersAreWords`
-  gets discharged.
+  `MEMW_R.access_lawful`.
+- `LambdaVM/Ensembles/RegFile.lean` — the four tables on `REG` put together.
+  `read_sees_last_write`: in a proof whose rows meet their specs and whose
+  `REG` bus balances, every access consumes the latest token produced on its
+  register before it. It holds in any ensemble with no other table on `REG`,
+  so a larger one reuses it as is. A row's tokens are sorted into initial
+  tokens, accesses, final tokens and *loops* (tokens a row both produces and
+  consumes: REGISTER's padding, and a HALT row fed the sentinel), so nothing
+  is asked of `next_pc`. Assumed: produced timestamps are below `2^61` (CPU's
+  are a preprocessed column; MEMW_R's and HALT's are tied to it by `MEMW` and
+  `ECALL`, which have no table yet), and REGISTER's initial tokens are one a
+  register (its register column is preprocessed). `ensemble` holds REGISTER
+  and CPU only: MEMW_R and HALT use the two `MEMW` channels, which share a
+  name, and an ensemble's channel names are unique (`Buses/Memw.lean`). Not
+  done: `RegistersAreWords`, which needs the values on the chain to be words.
 - `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
   interactions, so there is nothing to prove of a row. It is here for the
   differential check and for the `pc` bridge the chain needs.
