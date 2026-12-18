@@ -50,6 +50,8 @@ thread_local! {
     static LAST_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The last emitted plan's prepared roots (per stack, in plan order).
     static PREP_ROOTS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The census notes of the program `schedule_of_program` is about to cut (level 1's).
+    static CUR_NOTES: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Shape fuzzer: keep the last emitted plan on this thread (`LAST_PLAN`) when set.
     static KEEP_PLAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAST_PLAN: std::cell::RefCell<Option<super::whir_block::WhirBlockPlan>> =
@@ -734,15 +736,7 @@ pub(crate) fn schedule_of(
         v.dedup();
         *l.borrow_mut() = v;
     });
-    let note_at = |lo: usize| -> String {
-        let k = notes.partition_point(|n| n.0 <= lo);
-        if k == 0 {
-            String::new()
-        } else {
-            format!(" <{}>", notes[k - 1].1)
-        }
-    };
-    let t = Instant::now();
+    CUR_NOTES.with(|c| *c.borrow_mut() = notes);
     let release_pos = marks
         .iter()
         .find(|m| m.1 == "release_end")
@@ -771,6 +765,15 @@ pub(crate) fn schedule_of_program(
     mask: &[Vec<bool>; NUM_CHIPS],
     hier: bool,
 ) -> Result<Derived, String> {
+    let notes = CUR_NOTES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let note_at = |lo: usize| -> String {
+        let k = notes.partition_point(|n| n.0 <= lo);
+        if k == 0 {
+            String::new()
+        } else {
+            format!(" <{}>", notes[k - 1].1)
+        }
+    };
     let t = Instant::now();
     let mut n_addr = 0u64;
     let mut tmp = Vec::new();
