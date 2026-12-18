@@ -25,8 +25,6 @@ pub mod block_node;
 #[cfg(feature = "parallel")]
 pub mod block_settings;
 pub mod builder;
-#[cfg(test)]
-mod s0_census;
 /// The LFM chips' tables held as their records (the W-LFM prover's holding).
 pub(crate) mod chip_records;
 pub mod chips;
@@ -96,6 +94,8 @@ pub(crate) mod route2_phase_c;
 pub(crate) mod route2_routing;
 mod route2_shape_key;
 pub(crate) mod route2_sponge;
+#[cfg(test)]
+mod s0_census;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
 #[allow(dead_code)]
 pub(crate) mod route2_b2;

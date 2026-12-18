@@ -7,15 +7,26 @@
 //! literals at two granularities: routine (innermost scope) and group (front / group / tail).
 
 use super::builder::census_hook as hook;
-use math::field::traits::IsPrimeField;
 use super::instr::Instr;
+use math::field::traits::IsPrimeField;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 const N_CHIPS: usize = 13;
 const CHIP_NAMES: [&str; N_CHIPS] = [
-    "const", "balu", "xalu", "select", "mux", "cap", "cap_read", "bitdec", "b3l", "b3l_round",
-    "lanes", "hint", "public",
+    "const",
+    "balu",
+    "xalu",
+    "select",
+    "mux",
+    "cap",
+    "cap_read",
+    "bitdec",
+    "b3l",
+    "b3l_round",
+    "lanes",
+    "hint",
+    "public",
 ];
 const CHIP_COLS: [u64; N_CHIPS] = [6, 10, 11, 8, 6, 6, 5, 134, 21, 3, 12, 2, 3];
 
@@ -72,7 +83,10 @@ struct SegOut {
     folded_n: u64,
 }
 
-struct H2(std::collections::hash_map::DefaultHasher, std::collections::hash_map::DefaultHasher);
+struct H2(
+    std::collections::hash_map::DefaultHasher,
+    std::collections::hash_map::DefaultHasher,
+);
 impl H2 {
     fn new() -> Self {
         let mut b = std::collections::hash_map::DefaultHasher::new();
@@ -203,7 +217,10 @@ fn analyse(
     segs: &[Seg],
     marks: &[(usize, &'static str, bool)],
     lines: &mut Vec<String>,
-) -> (HashMap<u128, (u64, &'static str)>, HashMap<u128, (u64, &'static str)>) {
+) -> (
+    HashMap<u128, (u64, &'static str)>,
+    HashMap<u128, (u64, &'static str)>,
+) {
     let gran = "routine";
     // Producer segment and local ordinal of every non-constant address; constants are frame cells
     // (no producer body): every constant read is an outside read.
@@ -402,7 +419,9 @@ fn analyse(
     let mut v: Vec<_> = out_by_prod.into_iter().collect();
     v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
     for (l, (c, e)) in v.iter().take(12) {
-        lines.push(format!("S0 {gran}   MULT outside-read cells produced in {l}: {c} cells, {e} edges"));
+        lines.push(format!(
+            "S0 {gran}   MULT outside-read cells produced in {l}: {c} cells, {e} edges"
+        ));
     }
     // Bodies (ROM) at shape granularity.
     let mut bodies: HashMap<u128, (u64, &'static str)> = HashMap::new();
@@ -413,7 +432,10 @@ fn analyse(
     }
     let rom: u64 = bodies.values().map(|b| b.0).sum();
     let total: u64 = outs.iter().map(|s| s.n).sum();
-    let consts_n = instrs.iter().filter(|i| matches!(i, Instr::Const { .. })).count();
+    let consts_n = instrs
+        .iter()
+        .filter(|i| matches!(i, Instr::Const { .. }))
+        .count();
     let nseg = outs.iter().filter(|s| s.n > 0).count();
     lines.push(format!(
         "S0 {gran} instrs {} (non-const {total}, const {consts_n}) segments {nseg} bodies(shape) {} ROM(shape) {rom}",
@@ -480,8 +502,7 @@ fn analyse(
             // the repeat index; one word per repeat otherwise.
             for k in 0..so.ext.len() {
                 let affine = br < 2 || {
-                    let reps: Vec<&SegOut> =
-                        (0..br).map(|r| &outs[idx[i + r * bp + j]]).collect();
+                    let reps: Vec<&SegOut> = (0..br).map(|r| &outs[idx[i + r * bp + j]]).collect();
                     let a0 = reps[0].ext[k] as i128;
                     let d = reps[1].ext[k] as i128 - a0;
                     (2..br).all(|r| reps[r].ext[k] as i128 - a0 == d * r as i128)
@@ -697,7 +718,15 @@ pub(crate) fn census_of(
 pub(crate) fn emit_with_marks(
     elf: &[u8],
     statement: &crate::block_whir::OwnedBlockStatement,
-) -> Result<(Vec<Instr>, Vec<u64>, Vec<(usize, &'static str, bool)>, usize), String> {
+) -> Result<
+    (
+        Vec<Instr>,
+        Vec<u64>,
+        Vec<(usize, &'static str, bool)>,
+        usize,
+    ),
+    String,
+> {
     use crate::block_whir::BlockFormat;
     let format = BlockFormat::DEFAULT;
     let presets = super::whir_block::verifier_presets(format);
@@ -787,7 +816,11 @@ pub(crate) fn emit_with_marks(
     let mut instrs = source.instrs;
     let mut counts = source.read_counts;
     if counts.len() as u64 != source.num_addrs {
-        return Err(format!("read counts {} != addresses {}", counts.len(), source.num_addrs));
+        return Err(format!(
+            "read counts {} != addresses {}",
+            counts.len(),
+            source.num_addrs
+        ));
     }
     let mult = counts.clone();
     let mut written = vec![false; counts.len()];
@@ -805,7 +838,10 @@ pub(crate) fn emit_with_marks(
     if counts.iter().any(|&c| c != 0) {
         return Err("read counts not drained: a read of a never-written address".into());
     }
-    let muxes = instrs.iter().filter(|i| matches!(i, Instr::Mux { .. })).count();
+    let muxes = instrs
+        .iter()
+        .filter(|i| matches!(i, Instr::Mux { .. }))
+        .count();
     eprintln!(
         "S0 finish + multiplicity backfill in {:.2}s; {} addresses; {} one-output muxes",
         t.elapsed().as_secs_f64(),
@@ -840,10 +876,18 @@ mod tests {
     fn s0_closure() {
         let elf = std::fs::read(std::env::var("S0_ELF").expect("S0_ELF")).expect("elf");
         let manifest = std::env::var("S0_MANIFEST").expect("S0_MANIFEST");
-        let dir = std::path::Path::new(&manifest).parent().unwrap().to_path_buf();
-        let learn: usize = std::env::var("S0_LEARN").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
-        let threads: usize =
-            std::env::var("S0_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let dir = std::path::Path::new(&manifest)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let learn: usize = std::env::var("S0_LEARN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
+        let threads: usize = std::env::var("S0_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
         let text = std::fs::read_to_string(&manifest).expect("manifest");
         let mut rows: Vec<(u64, String)> = text
             .lines()
@@ -855,33 +899,55 @@ mod tests {
             })
             .collect();
         rows.sort();
-        let ordinary: Vec<&(u64, String)> = rows.iter().filter(|r| r.1.starts_with("ordinary")).collect();
-        let others: Vec<&(u64, String)> = rows.iter().filter(|r| !r.1.starts_with("ordinary")).collect();
+        let ordinary: Vec<&(u64, String)> = rows
+            .iter()
+            .filter(|r| r.1.starts_with("ordinary"))
+            .collect();
+        let others: Vec<&(u64, String)> = rows
+            .iter()
+            .filter(|r| !r.1.starts_with("ordinary"))
+            .collect();
         let jobs: Vec<(u64, String, bool)> = ordinary
             .iter()
             .enumerate()
             .map(|(i, r)| (r.0, r.1.clone(), i < learn))
             .chain(others.iter().map(|r| (r.0, r.1.clone(), false)))
             .collect();
-        type Out = (u64, bool, String, HashMap<u128, (u64, &'static str)>, HashMap<u128, (u64, &'static str)>);
+        type Out = (
+            u64,
+            bool,
+            String,
+            HashMap<u128, (u64, &'static str)>,
+            HashMap<u128, (u64, &'static str)>,
+        );
         let next = std::sync::atomic::AtomicUsize::new(0);
         let outs: std::sync::Mutex<Vec<Out>> = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|sc| {
             for _ in 0..threads {
-                sc.spawn(|| loop {
-                    let k = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if k >= jobs.len() {
-                        break;
+                sc.spawn(|| {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if k >= jobs.len() {
+                            break;
+                        }
+                        let (block, file, is_learn) = &jobs[k];
+                        let st = statement_of(dir.join(file).to_str().unwrap());
+                        let (instrs, mult, marks, groups) =
+                            emit_with_marks(&elf, &st).expect("emit");
+                        let routine = segments(instrs.len(), &marks);
+                        let r3 = analyse3(&instrs, mult.len() as u64, &routine, &marks);
+                        let line =
+                            format!("groups {groups} L1 instrs {} {}", instrs.len(), r3.lines[0]);
+                        eprintln!("S3C done {block} ({k})");
+                        drop((instrs, mult, marks));
+                        outs.lock().unwrap().push((
+                            *block,
+                            *is_learn,
+                            line,
+                            r3.leaf_folded,
+                            r3.leaf,
+                        ));
                     }
-                    let (block, file, is_learn) = &jobs[k];
-                    let st = statement_of(dir.join(file).to_str().unwrap());
-                    let (instrs, mult, marks, groups) = emit_with_marks(&elf, &st).expect("emit");
-                    let routine = segments(instrs.len(), &marks);
-                    let r3 = analyse3(&instrs, mult.len() as u64, &routine, &marks);
-                    let line = format!("groups {groups} L1 instrs {} {}", instrs.len(), r3.lines[0]);
-                    eprintln!("S3C done {block} ({k})");
-                    drop((instrs, mult, marks));
-                    outs.lock().unwrap().push((*block, *is_learn, line, r3.leaf_folded, r3.leaf));
                 });
             }
         });
@@ -918,16 +984,26 @@ mod tests {
                     e.1 += v.0;
                 }
             }
-            let nr: u64 = o.4.iter().filter(|(h, _)| !learned_r.contains_key(h)).map(|(_, v)| v.0).sum();
+            let nr: u64 =
+                o.4.iter()
+                    .filter(|(h, _)| !learned_r.contains_key(h))
+                    .map(|(_, v)| v.0)
+                    .sum();
             if nf > max_f.1 {
                 max_f = (o.0, nf);
             }
             if nr > max_r.1 {
                 max_r = (o.0, nr);
             }
-            println!("S3C TEST {} NEW-FOLDED-INSTRS {nf} NEW-RAW-INSTRS {nr} {}; new folded by family {:?}", o.0, o.2, by);
+            println!(
+                "S3C TEST {} NEW-FOLDED-INSTRS {nf} NEW-RAW-INSTRS {nr} {}; new folded by family {:?}",
+                o.0, o.2, by
+            );
         }
-        println!("S3C MAX new folded instrs {} at block {}; max new raw instrs {} at block {}", max_f.1, max_f.0, max_r.1, max_r.0);
+        println!(
+            "S3C MAX new folded instrs {} at block {}; max new raw instrs {} at block {}",
+            max_f.1, max_f.0, max_r.1, max_r.0
+        );
     }
 
     /// `S0_ELF`, `S0_FILES` (comma-separated `name=path` of published files, in time order): per
@@ -1080,7 +1156,9 @@ fn hash_range3(
             Instr::Mux { .. } => 4,
             Instr::CapTable(t) => 5000 + t.nodes.len() as u64,
             Instr::CapRead { .. } => 6,
-            Instr::BitDec { bits, halves, .. } => 7000 + 2 * bits.len() as u64 + halves.is_some() as u64,
+            Instr::BitDec { bits, halves, .. } => {
+                7000 + 2 * bits.len() as u64 + halves.is_some() as u64
+            }
             Instr::Hint { .. } => 8,
             Instr::Pack { .. } => 9,
             Instr::Unpack { .. } => 10,
@@ -1129,7 +1207,9 @@ fn hash_range3(
             if p >= lo && p < hi {
                 hs.u(1);
                 hs.u((gord[a as usize] - base) as u64);
-                let d = kloc.unwrap_or(gord[a as usize] as u64).saturating_sub(gord[a as usize] as u64);
+                let d = kloc
+                    .unwrap_or(gord[a as usize] as u64)
+                    .saturating_sub(gord[a as usize] as u64);
                 (92u64, if d <= 64 { d } else { 1 << 40 }).hash(&mut ht);
             } else {
                 93u64.hash(&mut ht);
@@ -1238,7 +1318,14 @@ pub(crate) fn analyse3(
             collapsed.push((
                 lo,
                 hi,
-                Item3 { shape: ck, ext, rows, n, label, collapsed: true },
+                Item3 {
+                    shape: ck,
+                    ext,
+                    rows,
+                    n,
+                    label,
+                    collapsed: true,
+                },
             ));
             skip_until = hi;
         }
@@ -1269,8 +1356,16 @@ pub(crate) fn analyse3(
                 continue;
             }
             let mut toks = Vec::new();
-            let (sh, ext, rows, n) =
-                hash_range3(instrs, lo, hi, &wstart, &wpos, &gord, &cval, Some(&mut toks));
+            let (sh, ext, rows, n) = hash_range3(
+                instrs,
+                lo,
+                hi,
+                &wstart,
+                &wpos,
+                &gord,
+                &cval,
+                Some(&mut toks),
+            );
             if n == 0 {
                 continue;
             }
@@ -1278,7 +1373,14 @@ pub(crate) fn analyse3(
             let (fh, fnn) = fold(&toks);
             leaf_folded.entry(fh).or_insert((fnn, label));
             item_of_seg[si] = items.len() as u32;
-            items.push(Item3 { shape: sh, ext, rows, n, label, collapsed: false });
+            items.push(Item3 {
+                shape: sh,
+                ext,
+                rows,
+                n,
+                label,
+                collapsed: false,
+            });
         }
     }
     // Schedule: greedy period-1..6 runs over the item shapes.
@@ -1316,7 +1418,11 @@ pub(crate) fn analyse3(
             return u32::MAX;
         }
         let it = item_of_seg[s as usize];
-        if it == u32::MAX { u32::MAX } else { item_entry[it as usize] }
+        if it == u32::MAX {
+            u32::MAX
+        } else {
+            item_entry[it as usize]
+        }
     };
     // Anchors: per (shape, slot), the first slot of the same producer entry and its offset,
     // kept only when the same in every instance of the shape in the block.
@@ -1417,5 +1523,10 @@ pub(crate) fn analyse3(
     }
     let coll_n = items.iter().filter(|x| x.collapsed).count();
     lines.push(format!("S3 collapsed items {coll_n}"));
-    Run3 { lines, leaf, leaf_folded, comp }
+    Run3 {
+        lines,
+        leaf,
+        leaf_folded,
+        comp,
+    }
 }
