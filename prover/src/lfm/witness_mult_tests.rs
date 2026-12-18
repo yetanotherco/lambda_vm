@@ -136,6 +136,8 @@ fn the_free_columns_are_the_send_counts() {
 fn chip_airs() -> Vec<(String, Vec<BusInteraction>, usize)> {
     let options = super::wlfm::air_options();
     let fixed = whir_lfm_airs_with(&options, true);
+    // The BLAKE2b fields exist only under a BLAKE2b feature; the update fills them there.
+    #[allow(clippy::needless_update)]
     let shape = B3lShape {
         rounds: vec![16],
         heads: vec![16],
