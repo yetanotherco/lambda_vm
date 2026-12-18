@@ -5573,19 +5573,26 @@ fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
 pub(crate) fn level1_designa(
     plan: &WhirBlockPlan,
     key: Option<super::program_cache::ProgramKey>,
+    kept_setup: Option<(Vec<u32>, super::executor::PiecedSetup)>,
 ) -> Result<Programmed, String> {
     use rayon::prelude::*;
     let key = key.ok_or("design A: the plan has no fixed level-1 key")?;
     if let Some(bodies) = super::l1_stamp::check_out(&key) {
         // Instructions, then the executor's setup by parts, beside the columns: no emission,
-        // no compile.
+        // no compile. Design A4 (PoC): the setup kept with the stamped program (a function of
+        // its instructions and marks) is taken when its marks are the bodies'.
         let t = std::time::Instant::now();
         let marks = bodies.marks.clone();
+        let kept = kept_setup.and_then(|(m, s)| (m == marks).then_some(s));
+        let kept_hit = kept.is_some();
         let ((instrs, setup, stamp_s), groups) = rayon::join(
             || {
                 let t = std::time::Instant::now();
                 let instrs = super::l1_stamp::stamp_instrs(&bodies);
                 let stamp_s = t.elapsed().as_secs_f64();
+                if let Some(setup) = kept {
+                    return (instrs, setup, stamp_s);
+                }
                 let setup = super::executor::pieced_setup_by_parts(
                     &instrs,
                     bodies_num_addrs(&bodies),
@@ -5608,9 +5615,10 @@ pub(crate) fn level1_designa(
         let setup_secs = setup.secs();
         eprintln!(
             "A2 STAMP hit {}: {} instrs stamped in {stamp_s:.3}s, program + columns + setup in \
-             {built:.3}s (setup schedule {:.3}s need {:.3}s) | {}",
+             {built:.3}s (setup {} schedule {:.3}s need {:.3}s) | {}",
             key.short(),
             program.instrs.len(),
+            if kept_hit { "kept" } else { "made" },
             setup_secs.0,
             setup_secs.1,
             bodies.stats
@@ -6810,9 +6818,34 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 // stamped program, as the exact key keeps it: taken from the entry checked in after
                 // the tuple's last proof, checked in again at the end of this one.
                 if super::l1_stamp::on() {
-                    let made = on_program_pool(pool, || level1_designa(plan, key))?;
+                    // Design A4: on the Pair the entry is checked out before the stamp, its old
+                    // program dropped first (the stamp reuses its pages), its setup and prebuild
+                    // kept for this proof.
+                    let t = std::time::Instant::now();
+                    let (kept_setup, pre) = match key
+                        .filter(|_| pair)
+                        .and_then(|k| super::program_cache::check_out(&k))
+                    {
+                        Some(c) => {
+                            let super::program_cache::CachedProgram {
+                                program: old,
+                                marks,
+                                setup,
+                                pair_prebuild,
+                            } = c;
+                            drop(old);
+                            (setup.map(|s| (marks, s)), pair_prebuild)
+                        }
+                        None => (None, None),
+                    };
+                    eprintln!(
+                        "A4 KEPT setup {} prebuild {} (checked out in {:.3}s)",
+                        kept_setup.is_some(),
+                        pre.is_some(),
+                        t.elapsed().as_secs_f64()
+                    );
+                    let made = on_program_pool(pool, || level1_designa(plan, key, kept_setup))?;
                     if let Some(key) = key.filter(|_| pair) {
-                        let pre = super::program_cache::check_out(&key).and_then(|c| c.pair_prebuild);
                         if let Ok(mut c) = l1_cache_ref.lock() {
                             *c = Some((key, made.1.clone(), made.5.clone(), pre));
                         }

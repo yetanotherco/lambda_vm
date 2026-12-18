@@ -3017,14 +3017,23 @@ impl Worker<'_> {
                 .and_then(program_cache::check_out);
             let hit = cached.is_some();
             let mut pair_prebuild = None;
+            let mut kept_setup = None;
             // Design A (PoC): the stamped program is never taken from the cache, but the worker's
-            // level-1 prebuild (the host preparation of that same program) is kept per stamped
-            // program: the entry this worker checked in after its last proof of the tuple.
-            if stamp_on {
-                pair_prebuild = key
-                    .as_ref()
-                    .and_then(program_cache::check_out)
-                    .and_then(|c| c.pair_prebuild);
+            // level-1 prebuild (the host preparation of that same program) and (A4) the executor's
+            // setup are kept per stamped program: the entry this worker checked in after its last
+            // proof of the tuple. Its old program is dropped before the stamp.
+            if stamp_on
+                && let Some(c) = key.as_ref().and_then(program_cache::check_out)
+            {
+                let program_cache::CachedProgram {
+                    program: old,
+                    marks,
+                    setup,
+                    pair_prebuild: pre,
+                } = c;
+                drop(old);
+                pair_prebuild = pre;
+                kept_setup = setup.map(|s| (marks, s));
             }
             let crate::lfm::levels::Level1Program {
                 program,
@@ -3041,7 +3050,7 @@ impl Worker<'_> {
                 }
                 // Design A (PoC): the worker's level 1 stamped from its cached bodies too.
                 None if stamp_on => {
-                    let made = crate::lfm::levels::level1_designa(plan, key)?;
+                    let made = crate::lfm::levels::level1_designa(plan, key, kept_setup.take())?;
                     crate::lfm::levels::Level1Program {
                         program: made.0,
                         marks: made.1,
