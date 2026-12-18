@@ -77,6 +77,7 @@ struct SegOut {
     n: u64,
     rows: [u64; N_CHIPS],
     label: &'static str,
+    #[allow(dead_code)]
     top: usize,
 }
 
@@ -415,8 +416,8 @@ fn analyse(
         let mut rows = [0u64; N_CHIPS];
         for j in 0..bp {
             let so = &outs[idx[i + j]];
-            for c in 0..N_CHIPS {
-                rows[c] += so.rows[c];
+            for (c, r) in rows.iter_mut().enumerate() {
+                *r += so.rows[c];
             }
             *by_entry_label.entry(so.label).or_default() += 1;
             // Context words: one base per external slot per entry; literal slots varying within
@@ -526,6 +527,7 @@ pub(crate) fn census_of(instrs: &[Instr], marks: &[(usize, &'static str, bool)])
 }
 
 /// Emits the ordinary level-1 closed program of `statement` with the census on.
+#[allow(clippy::type_complexity)]
 pub(crate) fn emit_with_marks(
     elf: &[u8],
     statement: &crate::block_whir::OwnedBlockStatement,

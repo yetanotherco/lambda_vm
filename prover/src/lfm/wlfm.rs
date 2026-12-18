@@ -2982,6 +2982,7 @@ pub(crate) fn table_rows(
     let canon = test_format::canon_for(&rows.real);
     let mut tables = Vec::new();
     let mut lfm_chunks = Vec::with_capacity(lfm.len());
+    #[cfg_attr(not(test), allow(clippy::unused_enumerate_index))]
     for (_k, (source, real, width, padded_rows)) in lfm.into_iter().enumerate() {
         let chip = source.map(|(chip, _)| chip);
         let chunks = chip_chunk_rows_split(

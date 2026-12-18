@@ -369,6 +369,7 @@ fn ordinary_legs(elf: &[u8], name: &str, path: &str) -> Vec<(usize, usize, Shape
 /// 128 files; the statement is read from them).
 #[test]
 #[ignore = "PoC B step 4: derives two real ordinary chains (box only)"]
+#[allow(clippy::type_complexity)]
 fn poc_b_ordinary_leg_census() {
     let elf = elf();
     let files = std::env::var("POC_B_FILES").expect("POC_B_FILES");
