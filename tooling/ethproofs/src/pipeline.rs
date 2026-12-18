@@ -1294,10 +1294,9 @@ const STATUS_SLOTS: usize = 1;
 /// Proofs waiting for the publisher.
 const PUBLISH_SLOTS: usize = 4;
 
-/// One block's status posts, sent in this order, and where each reply goes:
-/// `Some(outcome)`, or `None` when the post failed. A post dropped from a
-/// full mailbox disconnects its receipt.
-type Announcement = (BlockRef, Vec<(Stage, Sender<Option<PostOutcome>>)>);
+/// A status post and where its reply goes: `Some(outcome)`, or `None` when
+/// the post failed. A post dropped from a full mailbox disconnects its receipt.
+type Announcement = (BlockRef, Sender<Option<PostOutcome>>);
 type Receipt = Receiver<Option<PostOutcome>>;
 
 struct Ready {
@@ -1305,7 +1304,9 @@ struct Ready {
     prepared: Prepared,
     statuses: Statuses,
     timeline: Timeline,
-    /// The queued post went out (it is held for a likely warm-up block).
+    /// The queued post went out. It is held back while a warm-up block is
+    /// expected, and a held block that turns out to be a normal one never
+    /// sends it: EthProofs accepts proving and proved without a queued row.
     queued_sent: bool,
 }
 
@@ -1317,6 +1318,7 @@ struct Published {
 /// Posts each announcement to `sink`. The reply reaches its receipt before
 /// anything is written to `log`, so a 409 is never held up by a slow log.
 fn start_announcer(
+    stage: Stage,
     mut sink: Box<dyn Sink + Send>,
     mut log: impl Write + Send + 'static,
 ) -> (Arc<Mailbox<Announcement>>, JoinHandle<()>) {
@@ -1324,51 +1326,38 @@ fn start_announcer(
     let inbox = Arc::clone(&mailbox);
     let worker = thread::spawn(move || {
         let _close = CloseOnExit(&inbox);
-        while let Some((block, posts)) = inbox.take() {
+        while let Some((block, reply)) = inbox.take() {
             let n = block.block_number;
-            for (stage, reply) in posts {
-                let mut line = Vec::new();
-                let outcome = post_status(sink.as_mut(), stage, block.clone(), &mut line);
-                let _ = reply.send(outcome.as_ref().ok().cloned());
-                let _ = log.write_all(&line);
-                if let Err(error) = outcome {
-                    let _ = writeln!(log, "Block {n}: POST {} failed: {error}", stage.path());
-                }
+            let mut line = Vec::new();
+            let outcome = post_status(sink.as_mut(), stage, block, &mut line);
+            let _ = reply.send(outcome.as_ref().ok().cloned());
+            let _ = log.write_all(&line);
+            if let Err(error) = outcome {
+                let _ = writeln!(log, "Block {n}: POST {} failed: {error}", stage.path());
             }
         }
     });
     (mailbox, worker)
 }
 
-/// Queues one block's status posts, to be sent in the order of `stages`,
-/// without waiting. `None` once the announcer stopped.
+/// Queues a status post without waiting. `None` once the announcer stopped.
 fn announce_later(
     announcer: &Mailbox<Announcement>,
-    stages: &[Stage],
+    stage: Stage,
     block: BlockRef,
-) -> Option<Vec<(Stage, Receipt)>> {
-    let (posts, receipts) = stages
-        .iter()
-        .map(|&stage| {
-            let (reply, receipt) = mpsc::channel();
-            ((stage, reply), (stage, receipt))
-        })
-        .unzip();
+) -> Option<Receipt> {
+    let (reply, receipt) = mpsc::channel();
     let n = block.block_number;
-    match announcer.put((block, posts)) {
+    match announcer.put((block, reply)) {
         Err(_) => return None,
-        Ok(Some((dropped, posts))) => {
-            for (stage, _) in posts {
-                eprintln!(
-                    "Block {}: POST {} dropped, block {n} is newer",
-                    dropped.block_number,
-                    stage.path()
-                );
-            }
-        }
+        Ok(Some((dropped, _))) => eprintln!(
+            "Block {}: POST {} dropped, block {n} is newer",
+            dropped.block_number,
+            stage.path()
+        ),
         Ok(None) => {}
     }
-    Some(receipts)
+    Some(receipt)
 }
 
 /// Every this many failed blocks in a row, one `ETHPROOFS ALERT` line.
@@ -1482,8 +1471,9 @@ pub fn start_follower(
     let fetch_tools = tools.clone();
     let prove_tools = tools.clone();
 
-    let (queued, queued_announcer) = start_announcer(queued_sink, std::io::stderr());
-    let (proving, proving_announcer) = start_announcer(proving_sink, std::io::stderr());
+    let (queued, queued_announcer) = start_announcer(Stage::Queued, queued_sink, std::io::stderr());
+    let (proving, proving_announcer) =
+        start_announcer(Stage::Proving, proving_sink, std::io::stderr());
     // Set while the prover's next block will be a fresh session's first: a
     // warm-up block, never reported, so its queued post is held back.
     let warmup_next = prover.as_ref().map(ResidentProver::warmup_next);
@@ -1499,17 +1489,17 @@ pub fn start_follower(
             let mut sequence = 0;
             while let Some((mut job, mut timeline)) = jobs.take() {
                 // Preparation overlaps the queued post.
-                let receipts = if warmup_next
+                let receipt = if warmup_next
                     .as_ref()
                     .is_some_and(|next| next.load(Ordering::SeqCst))
                 {
-                    Vec::new()
+                    None
                 } else {
-                    let Some(receipts) = announce_later(&queued, &[Stage::Queued], job.block_ref())
+                    let Some(receipt) = announce_later(&queued, Stage::Queued, job.block_ref())
                     else {
                         break;
                     };
-                    receipts
+                    Some(receipt)
                 };
                 sequence += 1;
                 timeline.artifacts = Some(BlockArtifacts {
@@ -1537,10 +1527,13 @@ pub fn start_follower(
                     Ok(prepared) => match inputs.put(Ready {
                         job,
                         prepared,
-                        queued_sent: !receipts.is_empty(),
+                        queued_sent: receipt.is_some(),
                         statuses: Statuses {
                             outcomes: Vec::new(),
-                            pending: receipts,
+                            pending: receipt
+                                .map(|receipt| (Stage::Queued, receipt))
+                                .into_iter()
+                                .collect(),
                         },
                         timeline,
                     }) {
@@ -1612,18 +1605,11 @@ pub fn start_follower(
                     }
                     continue;
                 }
-                // A queued post held back while a warm-up block was expected
-                // goes out now, on the proving announcer and strictly before
-                // the proving post (a later queued would overwrite proving).
-                let stages: &[Stage] = if queued_sent {
-                    &[Stage::Proving]
-                } else {
-                    &[Stage::Queued, Stage::Proving]
-                };
-                let Some(announced) = announce_later(&proving, stages, job.block_ref()) else {
+                let Some(announced) = announce_later(&proving, Stage::Proving, job.block_ref())
+                else {
                     break;
                 };
-                statuses.pending.extend(announced);
+                statuses.pending.push((Stage::Proving, announced));
                 let proof = prove_input(
                     &job,
                     &prove_tools,
@@ -2018,15 +2004,12 @@ sleep 5"#,
             }
         }
         let (release, stuck) = mpsc::channel();
-        let (mailbox, worker) = start_announcer(Box::new(Conflict), Stuck(stuck));
+        let (mailbox, worker) = start_announcer(Stage::Queued, Box::new(Conflict), Stuck(stuck));
         let block = BlockRef {
             block_number: 7,
             cluster_id: 1,
         };
-        let receipts = announce_later(&mailbox, &[Stage::Queued], block).unwrap();
-        let [(Stage::Queued, receipt)] = &receipts[..] else {
-            panic!("one queued receipt");
-        };
+        let receipt = announce_later(&mailbox, Stage::Queued, block).unwrap();
         assert_eq!(
             receipt.recv_timeout(Duration::from_secs(5)),
             Ok(Some(PostOutcome::AlreadyProved))

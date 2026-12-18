@@ -1667,13 +1667,14 @@ fn a_single_requested_block_is_reported() {
     }
 }
 
-/// A queued post held back for an expected warm-up block that turns out to
-/// be a normal one goes out once, before proving, on the same announcer.
-/// Reached when the replacement budget is spent: the session that lost its
-/// card is kept (warm), but the fetcher saw the next block as a warm-up
-/// candidate.
+/// A block whose queued post was held back for an expected warm-up block,
+/// but which turns out to be a normal one, sends no queued post at all: only
+/// proving and proved, as every normal block does (EthProofs creates the
+/// row on proving). Reached when the replacement budget is spent: the
+/// session that lost its card is kept (warm), but the fetcher saw the next
+/// block as a warm-up candidate.
 #[test]
-fn a_held_queued_post_goes_out_once_before_proving() {
+fn a_held_block_sends_proving_and_proved_only() {
     let dir = tempfile::tempdir().unwrap();
     let posts = Posts::default();
     let prover = resident(dir.path());
@@ -1703,22 +1704,9 @@ fn a_held_queued_post_goes_out_once_before_proving() {
     wait_published(&posts, held);
     follower.shutdown().unwrap();
     assert_eq!(starts(dir.path()), 4);
-    let of_held: Vec<String> = posts
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, b)| *b == held)
-        .map(|(path, _)| path.clone())
-        .collect();
-    assert_eq!(
-        of_held,
-        ["/proofs/queued", "/proofs/proving", "/proofs/proved"]
-    );
-    // Only the failed blocks and the held one were announced.
     let failed = [BLOCK + 1, BLOCK + 3, BLOCK + 5, BLOCK + 7];
+    assert_eq!(posts.of("/proofs/queued"), failed);
     let announced: Vec<u64> = failed.iter().copied().chain([held]).collect();
-    assert_eq!(posts.of("/proofs/queued"), announced);
     assert_eq!(posts.of("/proofs/proving"), announced);
     assert_eq!(posts.of("/proofs/proved"), [held]);
 }
