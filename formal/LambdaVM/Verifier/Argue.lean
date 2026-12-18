@@ -57,8 +57,8 @@ here, against the columns' values at `r`. What is left as hypotheses: WHIR (the 
 `r` are the committed columns' extensions) and Fiat-Shamir. The reads of a row's neighbour
 (shifted factors and their claim reduction, `claim_reduce`) are not modelled: Clean's constraints
 are on one row. The in-guest emitter and the recursion of #1096 are not modelled either. That
-`num` and `den` are the interactions of `Witness.lean`, split into the global and local classes,
-is left for the end-to-end theorem.
+`num` and `den` hold the interactions of `Witness.lean`, one slot each with `0 / 1` padding, is
+`BlockWitness.placed_leaves`.
 -/
 
 namespace LambdaVM.Verifier.Argue
@@ -474,8 +474,9 @@ fraction `(m + N + ((2k+1)T − 1) + N · (d + 1)) / |K|` of the challenges `(β
 
 `hcover` asks that each table of the witness be one of the group's, whole. It does not hold for a
 block with several groups, a chip split into several tables (`LT[0]`, `LT[1]`), a table Rust omits
-when empty, or `BITWISE` (one Rust table of `2^20` rows, one row per entry here); covering by row
-and by component is left for the end-to-end theorem. -/
+when empty, or `BITWISE` (one Rust table of `2^20` rows, one row per entry here).
+`BlockWitness.Covers` covers by row and by component instead, and `BlockWitness` joins the
+groups. -/
 theorem sound_witness [Fintype K] (witness : EnsembleWitness ens)
     (hlookups : ∀ component ∈ ens.tables, component.operations.lookups = [])
     (hcover : ∀ table ∈ witness.tables, ∃ t, tables t = table ∧

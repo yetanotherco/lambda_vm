@@ -474,8 +474,17 @@ other four prove soundness and completeness:
   `q ≡ 1`). It is `mle_append` (`combine_holds`), and a false chunk claim
   survives for at most `ℓ/|K|` of the `s'` (`sound`).
 
-Three more files put the pieces together:
+Five more files put the pieces together:
 
+- `Ladder.lean`: the ladder's schedule, `ladder_steps` in Rust. Step `i`
+  starts on layer `2i`; the active trees are those taller than `2i`, in the
+  bin's order; a tree descends two layers if it is at least `2i + 2` tall and
+  one otherwise. `state` is what the verifier holds after `i` steps (the common
+  point, each active tree's values, the claim each finished tree was left
+  with at its step's point), so `ladder_sound`'s `Good`, `hbad` and `hnext`
+  hold by construction and `ladder_steps_sound` has no hypothesis on the
+  schedule: a false root survives `L` steps with probability at most
+  `Σ_i ((2A_i − 1) + 2i·deg_i + lay_i)/|K|`.
 - `Block.lean`: the block. A cut table's combined claim on `ℓ + (b' + n)`
   variables is the group sumcheck's leaf claim on `(ℓ + b') + n`
   (`combine_argue_holds`, `combine_argue_sound`); the `s'` of all the cut
@@ -484,12 +493,24 @@ Three more files put the pieces together:
   that sees the challenges before it, and its bounds add up
   (`pipeline_sound`). `class_sound` is one class of buses: unbalanced leaves
   pass the check on the claimed roots for at most `(n·L + n)/|K|` of `(α, z)`
-  when the roots are true, and a false root is caught by what follows.
+  when the roots are true, and a false root is caught by what follows;
+  `group_sound` applies it to a group's local class, at its own `(α_g, z_g)`.
   `block_sound` is the block: `(α, z)` and `β` drawn once, the groups on their
   own forks, the global balance once after them. If the global leaves do not
-  balance or a row breaks a constraint, the block is accepted with
-  probability at most `((n·L + n) + m + Σ_g ε_g)/|K|`, `ε_g` the bound of group
-  `g`'s stages.
+  balance, a row breaks a constraint or a local class does not balance, the
+  block is accepted with probability at most `((n·L + n) + m + Σ_g ε_g)/|K|`,
+  `ε_g` the bound of group `g`'s stages.
+- `BlockWitness.lean`: the block on a Clean witness. Each interaction is in
+  the global class or one group's local class; if every class balances, the
+  witness does (`balanced_of_classes`). The trees' leaves are the group
+  sumcheck's sides, one slot per interaction and `0/1` elsewhere
+  (`placed_leaves`), so on the true roots the check on the outputs is LogUp
+  (`hglobal_of_placed`). The Rust tables cover the witness by row and by
+  component (`Covers`), which holds with several groups, split chips, tables
+  Rust omits when empty and BITWISE (no constraints). `witness_block_sound`:
+  if the witness does not satisfy `witness.Constraints` and
+  `witness.Balanced`, the block is accepted with probability at most
+  `((n·L + n) + m + Σ_g ε_g)/|K|`.
 - `Static.lean`: `Fixed` and `StaticLookupChannel`. Rust commits BITWISE as
   `2^n` rows of fixed columns and a multiplicity column; the model has one
   row of multiplicities (`countedPushStatic`). If the verifier's own columns
@@ -501,6 +522,12 @@ Three more files put the pieces together:
   under the statement checks for counted pulls (`TableBound`, with `2^20 +
   2^20 + 6` and `14` interactions per row set; `eqLookup_fitsUpTo`,
   `ltStaged_fitsUpTo`).
+
+Signs follow Rust (`multilinear_logup.rs`): `+` for a sender, `−` for a
+receiver. `lean_diff` pairs a Rust sender with a Clean pull, so a leaf's
+numerator is minus Clean's `signedMult` (`Witness.leafNum`), and COMMIT's
+counterparty is a verifier push (`CommitWitness.push`, numerator `−1`).
+Balance does not see the sign.
 
 The model covers `verify_block_whir`, the base proof of one block. The
 recursion (`prover/src/lfm/`, the LFM machine and the chain of levels that
@@ -515,28 +542,21 @@ reads be the LogUp accumulator of the univariate path, so shifted factors and
 not used in production and is not modelled. The in-guest emitter is not
 modelled. #1096 (open) changes the ladder's schedule and the transcript's
 labels, not the relations of a step, and makes `DoubleC2`, which draws `c₂` in
-every step, the default; the schedule is a hypothesis of `ladder_sound` and
-the theorems count challenges without modelling the transcript, so they hold
-for both routes. The model always draws `c₂`, as `DoubleC2` does; `Double`
-draws it in every step but one with only one-layer relations (the last step
-of a bin whose tallest tree has odd height). A one-layer relation does not
-read it, so the bound is the same. The partition of the tables into groups
-and of the trees into bins are parameters of `block_sound`, not derived from
-the packing, which #1096 changes; so is the schedule, and how each group's
-claims are those of its trees (`hgroup`). The zero-denominator rejection in
-Rust looks only at the trees' outputs; with true roots that is enough, as a
-root's denominator is the product of its leaves'.
-
-Left for the next step, joining the verifier to the Clean witness: that the
-leaves are the interactions of `Witness.lean`, split into the global and
-local classes, with their padding; one sign convention (Rust gives `+` to the
-sender, `Witness.lean` `−` to the pull, `CommitWitness` models COMMIT's sends
-as pushes); deriving `ladder_sound`'s schedule from `ladder_steps`; and a
-cover of the witness by the tables. `sound_witness` asks that each table of
-the Clean witness be one table of the group with all its rows (`hcover`),
-which fails for a block with several groups, a chip split into several
-tables (`LT[0]`, `LT[1]`), a table Rust omits when empty, and `BITWISE` (one
-Rust table of `2^20` rows; one row per entry in the model).
+every step, the default; the theorems count challenges without modelling the
+transcript, so the relations' bounds hold for both routes, and `Ladder.lean`
+follows main's `ladder_steps`. The model always draws `c₂`, as `DoubleC2`
+does; `Double` draws it in every step but one with only one-layer relations
+(the last step of a bin whose tallest tree has odd height). A one-layer
+relation does not read it, so the bound is the same. The partition of the
+tables into groups and of the trees into bins are parameters of
+`block_sound`, not derived from the packing, which #1096 changes; so is how
+each group's stages are wired to its trees (`hgroup`). The zero-denominator
+rejection in Rust looks only at the trees' outputs; with true roots that is
+enough, as a root's denominator is the product of its leaves'. LOCAL_BYTES has
+no global pair in Rust (rules `[C, N^L, D^L]`); in the model all its
+interactions are in its group's local class (`cls`), so it adds nothing to the
+global sum. `ξ` has the length of the group's tallest table, global class or
+not, which `Argue` allows (`n_t ≤ N`).
 
 ## What is intentionally not proven
 
