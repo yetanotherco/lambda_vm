@@ -32,3 +32,8 @@ public import LambdaVM.Verifier.EqExample
 public import LambdaVM.Verifier.Sumcheck
 public import LambdaVM.Verifier.Zerocheck
 public import LambdaVM.Verifier.Gkr
+public import LambdaVM.Verifier.Batch
+public import LambdaVM.Verifier.FrontLoaded
+public import LambdaVM.Verifier.GkrLockstep
+public import LambdaVM.Verifier.Argue
+public import LambdaVM.Verifier.Chunks

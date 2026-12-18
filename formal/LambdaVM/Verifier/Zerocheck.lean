@@ -14,7 +14,7 @@ table's constraints with powers of `β` that `crypto/stark/src/multilinear_air.r
 (`beta_powers`). In Rust `zerocheck::verify` is only called from tests. The block verifier
 runs the batched form (`crypto/stark/src/multilinear_table/batched.rs`): one sumcheck for all
 the tables of a group, with weights `λ`, together with their LogUp input claims. That form is
-not modelled here.
+`Argue.lean`, which reuses this file's `combine` and Clean tables.
 
 The Clean theorems assume `witness.Constraints`: on every row of every table, every constraint
 of the component evaluates to zero. The verifier never sees the rows. It checks one sum ("One

@@ -191,4 +191,25 @@ theorem fixed_columns_sound [Fintype K] [DecidableEq K] {F : Type} [Field F] [Al
   simp only [mem_filter, mem_univ, true_and] at hr ⊢
   exact hr i
 
+/-- The extension of a constant column is the constant. -/
+lemma mle_const : ∀ (n : ℕ) (a : K) (r : Fin n → K), mle n (fun _ => a) r = a
+  | 0, _, _ => rfl
+  | n + 1, a, r => by
+    simp only [mle, mle_const n]
+    ring
+
+/-- The extension is linear in the column. -/
+lemma mle_lin : ∀ (n : ℕ) (c c' : (Fin n → Bool) → K) (a b : K) (r : Fin n → K),
+    mle n (fun x => a * c x + b * c' x) r = a * mle n c r + b * mle n c' r
+  | 0, _, _, _, _, _ => rfl
+  | n + 1, c, c', a, b, r => by
+    simp only [mle, mle_lin n]
+    ring
+
+lemma boolPoint_append {b n : ℕ} (u : Fin b → Bool) (v : Fin n → Bool) :
+    boolPoint (K := K) (Fin.append u v) = Fin.append (boolPoint u) (boolPoint v) := by
+  funext j
+  refine Fin.addCases (fun i => ?_) (fun i => ?_) j <;>
+    simp [boolPoint, Fin.append_left, Fin.append_right]
+
 end LambdaVM.Verifier.Fixed
