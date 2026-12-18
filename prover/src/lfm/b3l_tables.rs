@@ -223,7 +223,10 @@ impl B3lShape {
             program.lean_tail,
         );
         if super::wlfm::canon_tiers::CANON_TIERS {
-            super::wlfm::canon_tiers::apply_lean(&super::wlfm::ProgramRows::of(program), &mut shape);
+            super::wlfm::canon_tiers::apply_lean(
+                &super::wlfm::ProgramRows::of(program),
+                &mut shape,
+            );
         }
         shape
     }

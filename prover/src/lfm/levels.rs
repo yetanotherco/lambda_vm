@@ -562,6 +562,8 @@ fn poc_plan_chain(
         let (program, _) = next_program(&child, index, greedy_lean_tail)?;
         let rounds = child.artifacts.rounds;
         let bound = ChainKind::after(&child.artifacts);
+        let _canon =
+            super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
         let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
             prepare_level_as(&program, rate, levers, rounds)
         })?;
@@ -621,6 +623,8 @@ pub(crate) fn fixed_last_from_prev(
         cap_mux,
     };
     let (program, _) = next_program(&child, index, false)?;
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
     let pre = prepare_as_level_bound(
         stop,
         index,
@@ -686,6 +690,8 @@ pub(crate) fn fixed_chain_with_final(
         )
     };
     let rounds = level_rounds(&plan);
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
     let pre = prepare_as_level_bound(stop, 1, last, ChainKind::FixedClosing, |rate, levers| {
         prepare_level_packs_as(&program, rate, levers, rounds, false, false)
     })?;
@@ -703,6 +709,8 @@ pub(crate) fn fixed_chain_with_final(
             ));
         }
         let kind = kind.with_committed_final(committed);
+        let _canon =
+            super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
         let pre = prepare_as_level_bound(stop, index, last, kind, |rate, levers| {
             prepare_level_packs_as(&program, rate, levers, rounds, false, false)
         })?;
@@ -745,6 +753,8 @@ pub(crate) fn fixed_level1_artifacts(
     let (program, _, _) = plan.closed_block_program_marked_timed(true)?;
     let (stop, last) = (compression.stop(), compression.last());
     let rounds = level_rounds(&plan);
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
     let pre = prepare_as_level_bound(stop, 1, last, ChainKind::FixedClosing, |rate, levers| {
         prepare_level_packs_as(&program, rate, levers, rounds, false, false)
     })?;
@@ -989,6 +999,111 @@ pub(crate) fn prepare_as_level(
     prepare_as_level_bound(stop, index, last, None, |_, levers| prepare(levers))
 }
 
+/// The covering rule ([`super::wlfm::canon_tiers`]): level `index`'s tier, a pure function of
+/// the level's program rows and round form (named at the call site,
+/// [`super::wlfm::canon_tiers::level_rows`]). Each tier's shape is derived from the rows alone
+/// ([`super::wlfm::prepare_wlfm_shape`]: the table list and its groups, no column, no commit), on
+/// this thread; the first that keeps the natural layout's group count, at level 1 at most two
+/// polynomials more, and does not go on past a level the natural layout ends at, is fixed for
+/// those rows; none passing, the total fallback: the least tier by (goes on past the natural
+/// layout's last level, groups, polynomials, order). The prover and the verifier run the same
+/// arithmetic on the same rows.
+fn canon_choose(
+    stop: LevelStop,
+    index: usize,
+    last: LastLevel,
+    kind: ChainKind,
+    rate: WlfmRate,
+    levers: WlfmLevers,
+) -> Result<(), String> {
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    let Some((rows, rounds)) = ct::level() else {
+        return Ok(());
+    };
+    if ct::chosen(&rows).is_some() {
+        return Ok(());
+    }
+    let t0 = std::time::Instant::now();
+    // (groups, polys, last) of the level's shape under `m`: arithmetic on the rows and each
+    // AIR kind's width ([`super::wlfm::wlfm_shape_facts`]), no table's AIR built.
+    let facts = |m: Mode| -> Result<(usize, usize, bool), String> {
+        let f = ct::trial(m, || {
+            super::wlfm::wlfm_shape_facts(&rows, rate, &levers, rounds)
+        })?;
+        let stacked = super::wlfm::stacked_shapes(levers.prep, &f.shapes, &f.counts)?;
+        let (layouts, _) = crate::multilinear_prove::stacks(&stacked, &f.sizes, &f.config)
+            .map_err(|e| format!("canon stacks: {e:?}"))?;
+        let polys = layouts.iter().map(|l| l.num_polys()).sum();
+        let is_last = match stop {
+            LevelStop::Wrap { polys } => {
+                index >= wrap_min_level(kind) && fits_wrap_shapes(&f.shapes, last.rate, polys)?
+            }
+            _ => is_last_level(stop, index, f.sizes.len()),
+        };
+        // `CANON_TIERS_CHECK=1` (PoC check): the same facts through the AIR-building prebuild.
+        if std::env::var("CANON_TIERS_CHECK").is_ok_and(|v| v == "1") {
+            let hasher = rows.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
+            let pre = ct::trial(m, || {
+                super::wlfm::prepare_wlfm_shape(&rows, hasher, rate, levers, rounds)
+            })?;
+            let a = pre.artifacts();
+            let stacked = a.stacked_shapes(&a.airs())?;
+            let (layouts, _) = crate::multilinear_prove::stacks(&stacked, &a.sizes, &a.config)
+                .map_err(|e| format!("canon stacks: {e:?}"))?;
+            let slow_polys: usize = layouts.iter().map(|l| l.num_polys()).sum();
+            let slow_last = match stop {
+                LevelStop::Wrap { polys } => {
+                    index >= wrap_min_level(kind) && fits_wrap(a, last.rate, polys)?
+                }
+                _ => is_last_level(stop, index, a.sizes.len()),
+            };
+            let (fast, slow) = (
+                (f.sizes.clone(), polys, is_last),
+                (a.sizes.clone(), slow_polys, slow_last),
+            );
+            if fast != slow {
+                return Err(format!(
+                    "CANON-TIERS CHECK level {index} {m:?}: fast {fast:?} != slow {slow:?}"
+                ));
+            }
+        }
+        Ok((f.sizes.len(), polys, is_last))
+    };
+    let (ng, np, nl) = facts(Mode::Natural)?;
+    let mut chosen = None;
+    // The least refused tier, keyed (goes on past the natural last level, groups, polys, order).
+    let mut least: Option<(bool, usize, usize, usize)> = None;
+    for i in 0..ct::RULE.len() {
+        let (g, p, l) = facts(Mode::Tier(i))?;
+        if g > ng || (index == 1 && p > np + 2) || (nl && !l) {
+            let key = (nl && !l, g, p, i);
+            if least.is_none_or(|k| key < k) {
+                least = Some(key);
+            }
+            continue;
+        }
+        chosen = Some(i);
+        break;
+    }
+    let (i, fallback) = match chosen {
+        Some(i) => (i, None),
+        None => {
+            let k = least.expect("the rule has tiers");
+            (k.3, Some(k))
+        }
+    };
+    ct::record(&rows, i);
+    eprintln!(
+        "CANON-TIERS level {index}: {}{} (natural groups {ng} polys {np} last {nl}; chosen in {:.1} ms)",
+        ct::RULE[i].tag,
+        fallback.map_or(String::new(), |(past, g, p, _)| format!(
+            " FALLBACK groups {g} polys {p} past-last {past}"
+        )),
+        t0.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(())
+}
+
 /// Level `index`'s prebuild by `prepare` under the levers it proves at: as
 /// the last level when it is known to be ([`known_last`]), else every
 /// level's, prepared again under the last level's when its group count makes
@@ -1026,6 +1141,9 @@ pub(crate) fn prepare_as_level_bound(
         (rate, levers)
     };
     let (rate, levers) = format_at(last, known_last(stop, index));
+    if super::wlfm::canon_tiers::CANON_TIERS && !super::wlfm::canon_tiers::in_trial() {
+        canon_choose(stop, index, last, kind, rate, levers)?;
+    }
     let pre = prepare(rate, levers)?;
     let a = pre.artifacts();
     // The polynomial bound a wrap was taken under (the stop's).
@@ -1113,12 +1231,21 @@ pub(crate) fn fits_wrap(
     rate: WlfmRate,
     max_polys: usize,
 ) -> Result<bool, String> {
-    use stark::multilinear_table::global_layout;
     // The FULL shapes, on purpose: the level this decides about is the last one, evaluated,
     // and an evaluated level stacks every column. `a` may be the closing prebuild, whose groups
     // leave the instruction prefix out (`stacked_shapes`); deciding on those would let a last
     // level wider than the wrap through ([`check_wrap_shape`] refuses that by name).
-    let shapes = a.shapes(&a.airs());
+    fits_wrap_shapes(&a.shapes(&a.airs()), rate, max_polys)
+}
+
+/// [`fits_wrap`] over a level's full table shapes.
+pub(crate) fn fits_wrap_shapes(
+    shapes: &[(usize, usize)],
+    rate: WlfmRate,
+    max_polys: usize,
+) -> Result<bool, String> {
+    use stark::multilinear_table::global_layout;
+    let shapes = shapes.to_vec();
     let stack = super::wlfm::wlfm_config(rate, &shapes).format.stack;
     let max_polys = max_polys.min(super::wlfm::wlfm_group_polys());
     let groups = stark::multilinear_block::block_groups(&shapes, stack, max_polys)
@@ -2289,6 +2416,8 @@ fn prepare_next(
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = ChainKind::after(&child.artifacts).with_committed_final(committed);
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
     let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
         prepare_level_as(&program, rate, levers, rounds)
     })?;
@@ -3198,6 +3327,8 @@ fn build_of_program(
     } else {
         (StackPlace::Card, super::wlfm::ColumnBuild::process())
     };
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(program), rounds);
     prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
         super::wlfm::prepare_wlfm_built(program, hasher, rate, levers, rounds, columns)
     })?
@@ -3247,6 +3378,7 @@ pub(crate) fn build_level_shape(
     bound: impl Into<ChainKind>,
 ) -> Result<WlfmBuild, String> {
     let hasher = rows.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
+    let _canon = super::wlfm::canon_tiers::level_rows(*rows, rounds);
     prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
         super::wlfm::prepare_wlfm_shape(rows, hasher, rate, levers, rounds)
     })?
@@ -3263,6 +3395,8 @@ pub(super) fn prepare_level_program(
     bound: impl Into<ChainKind>,
 ) -> Result<WlfmPrebuild, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(program), rounds);
     prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
         prepare_wlfm_rounds(program, hasher, rate, levers, rounds)
     })
@@ -3393,6 +3527,8 @@ pub(super) fn stream_next_level_beside(
     // A digested child's statement binds the next level's identity too.
     let bound = ChainKind::after(&child.artifacts).with_committed_final(committed);
     let prepare = || {
+        let _canon =
+            super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
         prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
             prepare_level_as(&program, rate, levers, rounds)
         })
@@ -6648,6 +6784,10 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     note.set(n);
                     Ok(pre)
                 };
+                let _canon = super::wlfm::canon_tiers::level_rows(
+                    super::wlfm::ProgramRows::of(program),
+                    rounds,
+                );
                 let cache = l1_cache_ref
                     .lock()
                     .ok()
@@ -7410,6 +7550,10 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         Some(built) => built?,
         None => {
             let rounds = level_rounds(&plan);
+            let _canon = super::wlfm::canon_tiers::level_rows(
+                super::wlfm::ProgramRows::of(&program),
+                rounds,
+            );
             let pre = prepare_as_level_bound(stop, 1, last, level1_kind(&plan), |rate, levers| {
                 prepare_level_as(&program, rate, levers, rounds)
             })?;

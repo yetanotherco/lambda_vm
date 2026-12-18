@@ -230,6 +230,17 @@ pub fn emit_weight_at(
         for &column in members {
             let _s = super::builder::census_hook::Scope::new("weight_column");
             let depth = prefix_len(layout, column);
+            if depth == 0 {
+                super::builder::census_hook::note(|| {
+                    format!(
+                        "weight fill: column {column} of {} (poly {poly} of {}), n_stack {}, columns in this poly {}",
+                        placements.len(),
+                        layout.num_polys(),
+                        placements[column].n_stack,
+                        columns.len()
+                    )
+                });
+            }
             // A column filling the whole stack has an empty indicator: the root, the interned `1`.
             let indicator = node(
                 depth,
