@@ -180,6 +180,9 @@ pub fn profile_today(
 use crate::block_whir::{KeyedFrame, KindFacts};
 use crate::lfm::route2_key::KindRecord;
 
+/// The largest table height (in variables) the prototype's table enumerates.
+const MAX_ENUM_VARS: usize = 26;
+
 /// One table shape of the shape table: a kind at a width and a height.
 type ShapeKey = (String, usize, usize);
 
@@ -257,17 +260,34 @@ impl ShapeTable {
                 }
                 continue;
             }
-            let one = Shapes::build(&refs, &shapes, &[t])?;
+            // Every height of this kind at this width (the release enumeration's stand-in: the
+            // kind's AIR from this statement at each height a table may state). A height whose
+            // layout the AIR refuses is left out: today's plan refuses it at `Shapes::build`.
             let name = air.name();
-            self.shapes.insert(
-                key,
-                ShapeEntry {
-                    layout: one.layouts.into_iter().next().unwrap(),
-                    buses: one.buses.into_iter().next().unwrap(),
-                    digest,
-                    family: name.split('[').next().unwrap_or(name).to_string(),
-                },
-            );
+            for h in 0..=MAX_ENUM_VARS {
+                let hk = (kind.clone(), w, h);
+                if self.shapes.contains_key(&hk) {
+                    continue;
+                }
+                let mut at = shapes.clone();
+                at[t] = (w, h);
+                let Ok(one) = Shapes::build(&refs, &at, &[t]) else {
+                    continue;
+                };
+                let digest = stark::multilinear_block::table_digest::<
+                    GoldilocksExtension,
+                    multilinear::whir_hash::WhirSponge,
+                >(h, w, preprocessed, air.bus_interactions());
+                self.shapes.insert(
+                    hk,
+                    ShapeEntry {
+                        layout: one.layouts.into_iter().next().unwrap(),
+                        buses: one.buses.into_iter().next().unwrap(),
+                        digest,
+                        family: name.split('[').next().unwrap_or(name).to_string(),
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -452,6 +472,23 @@ pub fn compare(
 ) -> (Result<(), String>, Result<(), String>, Vec<String>) {
     let format = BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
+    let lean = lean_plan(table, statement);
+    // The corpus has one prepared stack per ELF (DECODE and the ELF's PAGE_W tables): the same
+    // roots, in the group that holds DECODE.
+    let moved: Option<Vec<(usize, Vec<Commitment>)>> = match (roots, &lean) {
+        (Some([(_, r)]), Ok(l)) => {
+            let mut at = 0usize;
+            l.frame.stacks.sizes.iter().enumerate().find_map(|(g, &size)| {
+                let hit = l.frame.stacks.order[at..at + size]
+                    .iter()
+                    .any(|&t| l.frame.names[t].starts_with("DECODE"));
+                at += size;
+                hit.then(|| vec![(g, r.clone())])
+            })
+        }
+        _ => None,
+    };
+    let roots = moved.as_deref().or(roots);
     let today = super::super::levels::level_plan_with(
         elf.into(),
         &opts,
@@ -476,7 +513,6 @@ pub fn compare(
         other => other,
     };
     let _ = take_plan_split();
-    let lean = lean_plan(table, statement);
     let mut diffs = Vec::new();
     if let (Ok(p), Ok(l)) = (&today, &lean) {
         let f = &p.frame;
