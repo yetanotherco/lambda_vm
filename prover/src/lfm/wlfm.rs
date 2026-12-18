@@ -1322,6 +1322,10 @@ pub(crate) fn closing_artifacts_from_shape(
         program_id: crate::b2h::from32([0u8; 32]),
     };
     a.program_id = wlfm_program_id(&a);
+    if std::env::var_os("ZF_A5_SHAPES").is_some() {
+        eprintln!("A5 SHAPE stated closing level (from a key)");
+        a5_print_shapes(&a, &shapes);
+    }
     Ok(a)
 }
 
