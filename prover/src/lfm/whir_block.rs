@@ -1474,6 +1474,16 @@ std::thread_local! {
     /// The last plan derivation's split on this thread ([`take_plan_split`]).
     static LAST_PLAN_SPLIT: std::cell::Cell<Option<[f64; 6]>> =
         const { std::cell::Cell::new(None) };
+    /// The group-costs part of the last split, finer ([`take_costs_split`]).
+    static LAST_COSTS_SPLIT: std::cell::Cell<Option<[f64; 3]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The last plan derivation's group-costs part on this thread, in seconds: each group's shapes
+/// and local class key, the distinct keys' class splits, and the costs themselves (whose order
+/// is the closed block's group order: [`partition_groups`]). A report.
+pub fn take_costs_split() -> Option<[f64; 3]> {
+    LAST_COSTS_SPLIT.with(std::cell::Cell::take)
 }
 
 /// Take the most recent plan derivation's split ON THIS THREAD, clearing it:
@@ -1898,8 +1908,18 @@ impl WhirBlockPlan {
                 Some(start)
             })
             .collect();
+        // Schedule v2 (the design B walk): the shapes from the release shape table when one is
+        // set on the deriving thread (the walk's own source), else built.
+        #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+        let s2_table = s2::SHAPES.with(|s| s.get());
         let build_group = |g: usize| -> Result<(Shapes<'_>, Option<ClassKey>), String> {
             let list = &groups[g];
+            #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+            let owned = match s2_table {
+                Some(table) => table.shapes_for(&refs, &frame.shapes, list)?,
+                None => Shapes::build(&refs, &frame.shapes, list)?,
+            };
+            #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
             let owned = Shapes::build(&refs, &frame.shapes, list)?;
             let key = match &local {
                 Some(local)
@@ -1921,8 +1941,10 @@ impl WhirBlockPlan {
             };
             Ok((owned, key))
         };
+        let t_costs = std::time::Instant::now();
         let built: Vec<(Shapes<'_>, Option<ClassKey>)> =
             on_plan_threads(groups.len(), build_group)?;
+        let built_s = t_costs.elapsed().as_secs_f64();
         // Each distinct key, at the first group that has it.
         let mut firsts: Vec<usize> = Vec::new();
         let first_of: Vec<Option<usize>> = built
@@ -1952,6 +1974,7 @@ impl WhirBlockPlan {
             })?,
             None => Vec::new(),
         };
+        let splits_s = t_costs.elapsed().as_secs_f64() - built_s;
         let mut group_classes: Vec<Option<std::sync::Arc<GroupClasses>>> =
             Vec::with_capacity(groups.len());
         for (g, list) in groups.iter().enumerate() {
@@ -2036,6 +2059,8 @@ impl WhirBlockPlan {
             cost_parts.push([tables, opening, prepared_perms]);
         }
         drop(refs);
+        let total_s = t_costs.elapsed().as_secs_f64();
+        LAST_COSTS_SPLIT.with(|c| c.set(Some([built_s, splits_s, total_s - built_s - splits_s])));
         lap(3);
         if let Some(local) = &mut local {
             local.classes = group_classes;
@@ -2466,6 +2491,206 @@ impl WhirBlockPlan {
             None,
         );
         part(b, ClosedPart::Tail)
+    }
+
+    /// Schedule v2 (test only): the leaf's front on `b` (release constants, then the front).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn s2_emit_front(
+        &self,
+        b: &mut LfmBuilder,
+        at: &mut u32,
+    ) -> Result<LeafFront, String> {
+        self.s2_emit_front_of(PartsOf::Closed, b, at)
+    }
+
+    /// Schedule v2 (test only): [`Self::s2_emit_front`] for the program `of` names (a two-card
+    /// range leaf's front is the closed block's: [`emit_leaf_over`]).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn s2_emit_front_of(
+        &self,
+        of: PartsOf,
+        b: &mut LfmBuilder,
+        at: &mut u32,
+    ) -> Result<LeafFront, String> {
+        self.parts_of(of)?;
+        emit_leaf_front(b, self, at)
+    }
+
+    /// Schedule v2 (test only): group `g` on `b`, after the front `front`.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn s2_emit_group(
+        &self,
+        b: &mut LfmBuilder,
+        front: &LeafFront,
+        g: usize,
+        at: &mut u32,
+    ) -> Result<Vec<(Ext, Ext)>, String> {
+        emit_leaf_group(b, self, front, g, LeafChecks::ALL, at)
+    }
+
+    /// Schedule v2 (test only): the closed block's tail over the groups' fractions.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn s2_emit_tail(
+        &self,
+        b: &mut LfmBuilder,
+        front: &LeafFront,
+        outputs: &[(Ext, Ext)],
+        at: u32,
+    ) -> Result<(), String> {
+        self.s2_emit_tail_of(PartsOf::Closed, b, front, outputs, at)
+    }
+
+    /// Schedule v2 (test only): [`Self::s2_emit_tail`] for the program `of` names (a range leaf:
+    /// its carrier flag, never closed).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn s2_emit_tail_of(
+        &self,
+        of: PartsOf,
+        b: &mut LfmBuilder,
+        front: &LeafFront,
+        outputs: &[(Ext, Ext)],
+        at: u32,
+    ) -> Result<(), String> {
+        let (_, carrier, closed) = self.parts_of(of)?;
+        emit_leaf_tail(
+            b,
+            self,
+            front,
+            outputs,
+            carrier,
+            closed,
+            LeafChecks::ALL,
+            at,
+            None,
+        );
+        Ok(())
+    }
+
+    /// Schedule v2 (test only): the closed block's groups, in emission order.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn s2_groups(&self) -> Result<Vec<usize>, String> {
+        self.s2_groups_of(PartsOf::Closed)
+    }
+
+    /// Schedule v2 (test only): the groups of the program `of` names, in emission order.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn s2_groups_of(&self, of: PartsOf) -> Result<Vec<usize>, String> {
+        Ok(self.parts_of(of)?.0.to_vec())
+    }
+
+    /// Schedule v2 (test only): group `g`'s declared front arguments: its carried roots' cells,
+    /// its commit-time answers' cells, and where the front's hinted cells end (the cells after are
+    /// the front's transcript: `z`, `alpha`, `beta` and the fork's state, read relative to the
+    /// front's end). Only today's leaf (no route-2 cell).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn s2_group_args(
+        &self,
+        front: &LeafFront,
+        g: usize,
+    ) -> Result<(Vec<u64>, Vec<u64>, u64), String> {
+        if front.r2_desc.is_some()
+            || front.r2_labels.is_some()
+            || front.r2_presence.is_some()
+            || front.r2_ts.is_some()
+            || front.r2_page.is_some()
+        {
+            return Err("schedule v2: a route-2 front".into());
+        }
+        let layout = &self.frame.stack_layouts[g];
+        let dw = self.digest_words();
+        let root_at = self.root_start(g);
+        let trees = self.trees(layout).len();
+        let carried: Vec<u64> = front.front.carried[dw * root_at..dw * (root_at + trees)]
+            .iter()
+            .map(|c| c.addr().0)
+            .collect();
+        let answer_at = self.answer_start(g);
+        let answers: Vec<u64> = front.front.answers[answer_at..answer_at + self.answer_slots(g)]
+            .iter()
+            .map(|c| c.addr().0)
+            .collect();
+        let hinted_end = front
+            .front
+            .carried
+            .iter()
+            .map(|c| c.addr().0)
+            .chain(front.front.answers.iter().map(|c| c.addr().0))
+            .max()
+            .map_or(0, |a| a + 1);
+        Ok((carried, answers, hinted_end))
+    }
+
+    /// Schedule v2 (test only): group `g`'s shape projection, the memo key of its macro: every
+    /// plan datum the group's emission branches on that is not a declared argument (its tables'
+    /// kinds and shapes and page positions, its stack layout, trees, answers, ladder cap, commit
+    /// label, local classes, prepared stacks, route-2 routing; whether its first CPU table's
+    /// timestamp base is zero).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn s2_group_key(&self, g: usize) -> Result<String, String> {
+        use std::fmt::Write as _;
+        let refs = self.frame.airs.air_refs();
+        let first_page = first_page_index(&self.frame.airs).map_err(|e| format!("{e:?}"))?;
+        let mut k = String::new();
+        let mut cpu_rows = 0u64;
+        let mut first_cpu_ts: Option<u64> = None;
+        let tables = &self.groups[g];
+        for (t, air) in refs.iter().enumerate() {
+            let name = air.name();
+            if name.split('[').next() == Some("CPU") {
+                if tables.contains(&t) && first_cpu_ts.is_none() {
+                    first_cpu_ts = Some(cpu_rows);
+                }
+                cpu_rows += 1u64 << self.frame.shapes[t].1;
+            }
+        }
+        for &t in tables {
+            let name = refs[t].name();
+            let fam = name.split(['[', ':']).next().unwrap_or(name);
+            let page = t
+                .checked_sub(first_page)
+                .filter(|_| fam.starts_with("PAGE"));
+            let _ = write!(k, "{fam}/{:?}/{:?};", self.frame.shapes[t], page);
+        }
+        let layout = &self.frame.stack_layouts[g];
+        let _ = write!(
+            k,
+            "|L{layout:?}|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routed{}",
+            self.trees(layout).len(),
+            self.answer_slots(g),
+            self.digest_words(),
+            self.ladder_cap(g),
+            first_cpu_ts.map(|x| x == 0),
+            self.routed(g).is_some(),
+        );
+        match self.local_classes(g) {
+            Some(c) => {
+                for (n, cs) in [("g", &c.global), ("l", &c.local)] {
+                    let lens: Vec<usize> = cs.buses.iter().map(Vec::len).collect();
+                    let _ = write!(
+                        k,
+                        "|{n}{}:{:?}/{lens:?}/{:?}",
+                        c.tables, cs.members, cs.plan
+                    );
+                }
+            }
+            None => k.push_str("|nolocal"),
+        }
+        for p in self.prepared.iter().filter(|p| p.group == g) {
+            let slots: Vec<(usize, usize)> = p.tables.iter().map(|x| (x.0, x.2)).collect();
+            let _ = write!(k, "|prep{slots:?}/{:?}", p.vars);
+        }
+        // Each table's bus emission branches that follow its values (a unit coefficient, a zero
+        // constant, the interned bus id: `whir_bus::affine_branch_key`), from the shapes the
+        // group is emitted with.
+        let owned = match s2::SHAPES.with(|s| s.get()) {
+            Some(table) => table.shapes_for(&refs, &self.frame.shapes, tables)?,
+            None => Shapes::build(&refs, &self.frame.shapes, tables)?,
+        };
+        k.push_str("|aff");
+        for bus in &owned.buses {
+            let _ = write!(k, "{:x},", super::whir_bus::affine_branch_key(bus));
+        }
+        Ok(k)
     }
 
     /// The program `of`'s front alone, sealed: the piece the one builder of
@@ -3141,7 +3366,7 @@ impl WhirBlockPlan {
 
     /// Test only: each group's class of a one-leaf plan, in its emission order
     /// ([`Self::emit_closed_block_parts`]), `'?'` for an unclassed group.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "canon-tiers"))]
     pub(crate) fn leaf_classes_for_test(&self) -> Vec<char> {
         let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
         self.partition
@@ -4104,6 +4329,8 @@ impl<'a> Shapes<'a> {
         shapes: &[(usize, usize)],
         tables: &[usize],
     ) -> Result<Self, String> {
+        #[cfg(test)]
+        let _walk_timer = super::builder::census_hook::ShapesTimer::new();
         let mut layouts = Vec::with_capacity(tables.len());
         let mut buses = Vec::with_capacity(tables.len());
         for &t in tables {
@@ -4161,6 +4388,15 @@ impl<'a> Shapes<'a> {
             layouts: first.iter().map(|&i| built.layouts[i].clone()).collect(),
             buses: first.iter().map(|&i| built.buses[i].clone()).collect(),
         })
+    }
+
+    /// Schedule v2 (test only): shapes assembled from a release table's layouts and buses.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn from_parts(
+        layouts: Vec<TableLayout<'a, GoldilocksField, GoldilocksExtension>>,
+        buses: Vec<Vec<InteractionShape<GoldilocksExtension>>>,
+    ) -> Self {
+        Self { layouts, buses }
     }
 
     pub(crate) fn table_shapes(&self) -> Vec<TableShape<'_>> {
@@ -8157,6 +8393,15 @@ impl KindAirs {
 /// CPU (`ts_base` in its bus constants: D10, [`r2_cpu_instance_delta`]), REGISTER
 /// (`final_pc_ts` in its bus constants) and the page tables (base and size in the AIR's
 /// constants): D10 for these is piece B (8t). Named so a fixed program refuses them by name.
+/// Schedule v2 (test only): the release shape table the group emitter takes its shapes from.
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+pub(crate) mod s2 {
+    thread_local! {
+        pub(crate) static SHAPES: std::cell::Cell<Option<&'static super::lean_plan::ShapeTable>> =
+            const { std::cell::Cell::new(None) };
+    }
+}
+
 pub(crate) const R2_INSTANCE_KINDS: [&str; 5] = ["CPU", "REGISTER", "PAGE_W", "PAGE_Z", "PAGE_P"];
 
 /// [`canonical_kind_airs`]' cache key: the options and the format (Debug renderings of two
@@ -9572,7 +9817,14 @@ fn emit_leaf_group_inner(
     } = &front.front;
     let (z, alpha, beta) = (*z, *alpha, *beta);
     let tables = &plan.groups[g];
+    #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
     let owned = Shapes::build(&refs, &frame.shapes, tables)?;
+    // Schedule v2 (test only): the shapes from the release shape table when one is set.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let owned = match s2::SHAPES.with(|s| s.get()) {
+        Some(table) => table.shapes_for(&refs, &frame.shapes, tables)?,
+        None => Shapes::build(&refs, &frame.shapes, tables)?,
+    };
     let shapes = owned.table_shapes();
     let routes: Vec<Route> = tables
         .iter()
@@ -12044,23 +12296,55 @@ fn commit_prepared(
     // A trusted key's entry found by the stack's inputs: its columns are
     // never built ([`stack_inputs_digest`]). A miss takes the column digest.
     // A key with no index (version 1, or a capture) skips the hash.
-    if let KeyMode::Read(key) = &*key
-        && key.has_inputs()
-    {
+    let inputs_digest = || {
         let pages = inputs.tables.iter().map(|table| match table {
             TableInput::Decode { .. } => None,
             TableInput::Page { config, .. } => Some(config.as_ref()),
         });
-        let digest = stack_inputs_digest(
+        stack_inputs_digest(
             frame.decoded.elf_digest(),
             &inputs.tag,
             &inputs.config,
             shapes,
             pages,
-        );
+        )
+    };
+    let indexed = match &*key {
+        KeyMode::Read(key) | KeyMode::Strict(key) => Some(*key),
+        _ => None,
+    };
+    if let Some(key) = indexed
+        && key.has_inputs()
+    {
+        let digest = inputs_digest();
         if let Some(roots) = key.roots_by_inputs(&digest) {
             return Ok((roots.to_vec(), Some(PendingRoot::KeyInputs)));
         }
+    }
+    // The release key build: a stack the key already holds by its inputs is taken from it.
+    let capture_inputs = match &*key {
+        KeyMode::CaptureInputs(k) => {
+            let d = inputs_digest();
+            if let Some(roots) = k.lock().unwrap().roots_by_inputs(&d) {
+                return Ok((roots.to_vec(), Some(PendingRoot::KeyInputs)));
+            }
+            Some(d)
+        }
+        _ => None,
+    };
+    if matches!(key, KeyMode::Strict(_)) {
+        let names: Vec<String> = inputs
+            .tables
+            .iter()
+            .map(|table| match table {
+                TableInput::Decode { .. } => "DECODE".to_string(),
+                TableInput::Page { config, .. } => format!("PAGE@{:#x}", config.page_base),
+            })
+            .collect();
+        return Err(crate::Error::Prover(format!(
+            "the prepared stack [{}] (shapes {shapes:?}) is not in the release key: refused",
+            names.join(" ")
+        )));
     }
 
     let airs = frame.airs.air_refs();
@@ -12092,8 +12376,17 @@ fn commit_prepared(
             bytes,
         }))
     });
-    if let (KeyMode::Capture(entries), Some(digest)) = (key, digest) {
-        entries.insert(*digest.as_bytes(), roots.clone());
+    match (key, digest, capture_inputs) {
+        (KeyMode::Capture(entries), Some(digest), _) => {
+            entries.insert(*digest.as_bytes(), roots.clone());
+        }
+        (KeyMode::CaptureInputs(k), Some(digest), Some(by)) => {
+            k.lock()
+                .unwrap()
+                .insert_by_inputs(&by, &digest, roots.clone())
+                .map_err(crate::Error::Prover)?;
+        }
+        _ => {}
     }
     Ok((roots, pending))
 }

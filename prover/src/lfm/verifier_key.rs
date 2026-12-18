@@ -31,6 +31,13 @@ pub(crate) enum KeyMode<'a> {
     Host,
     Read(&'a VerifierKey),
     Capture(&'a mut KeyEntries),
+    /// Design B's key verifier: [`Self::Read`] by the stack's inputs alone, and a stack the
+    /// key's inputs index lacks is refused by name (no column is built, nothing committed).
+    Strict(&'a VerifierKey),
+    /// Design B's release key build: a stack the key lacks is committed on the host and
+    /// recorded in the key by its inputs and its column digest (the release sweep's statements,
+    /// whatever their page-group order).
+    CaptureInputs(&'a std::sync::Mutex<VerifierKey>),
 }
 
 /// A key file is trusted like the verifier binary and the guest ELF. A
@@ -287,6 +294,29 @@ impl VerifierKey {
 
     pub(super) fn roots(&self, digest: &blake3::Hash) -> Option<&[Commitment]> {
         self.entries.get(digest.as_bytes()).map(Vec::as_slice)
+    }
+
+    /// Records a stack committed on the host: its roots under its column digest, and its
+    /// inputs digest pointing at that entry ([`KeyMode::CaptureInputs`]).
+    pub(crate) fn insert_by_inputs(
+        &mut self,
+        inputs: &blake3::Hash,
+        stack: &blake3::Hash,
+        roots: Vec<Commitment>,
+    ) -> Result<(), String> {
+        if let Some(old) = self.entries.get(stack.as_bytes())
+            && *old != roots
+        {
+            return Err("one stack digest with two sets of roots".into());
+        }
+        if let Some(old) = self.inputs.get(inputs.as_bytes())
+            && old != stack.as_bytes()
+        {
+            return Err("one inputs digest for two stacks".into());
+        }
+        self.entries.insert(*stack.as_bytes(), roots);
+        self.inputs.insert(*inputs.as_bytes(), *stack.as_bytes());
+        Ok(())
     }
 
     /// The roots of the entry whose stack has these inputs
