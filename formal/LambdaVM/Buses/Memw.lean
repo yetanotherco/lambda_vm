@@ -24,16 +24,11 @@ spelled the same way, and those two are the only repeated tags among the file's 
 what was there.
 
 In logUp a 16-tuple and a 24-tuple can never cancel against each other, so the two shapes
-coexist on one `BusId` as two independent balances. The model therefore carries two channels
-under the one name, `memwRead` and `memwWrite`, mirroring the two signatures.
+coexist on one `BusId` as two independent balances. The model therefore carries two channels,
+`readChannel` and `writeChannel`, mirroring the two signatures.
 
-**This is a tension to settle before an ensemble holds either.** `Buses/Canonical.lean` keys
-on the name and holds one channel per name, and these two share one. Neither is registered in
-`modelChannels` yet, which is also why nothing forces the question today: this chip answers
-the bus and no modelled chip asks on it, so registering one would leave a push nothing pulls
--- the vacuity `Ensembles/DvrmStaged.lean` was built to rule out. When a sender is modelled,
-either the two fold into one message with the output tagged, or `Canonical` learns to key on
-more than the name.
+An `Ensemble` holds one channel per name, so the read is named `MEMW_READ` and the write keeps
+`MEMW`. Both are the prover's `BusId::Memw`; `lean_diff.rs` maps the two names to it.
 
 ## The wire order puts the output first
 
@@ -91,7 +86,7 @@ deriving ProvableStruct
 def Guarantees {M : Type → Type} (_m : M (F p)) : Prop := True
 
 def readChannel : Channel (F p) ReadMsg where
-  name := "MEMW"
+  name := "MEMW_READ"
   Guarantees m _ := Guarantees m
 
 def writeChannel : Channel (F p) Req where

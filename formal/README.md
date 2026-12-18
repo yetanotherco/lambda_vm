@@ -327,9 +327,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   its 42 entries — because a write states what it stores and a read has to be
   told what was there. In logUp a 16-tuple and a 24-tuple never cancel, so the
   two live on one `BusId` as independent balances, and the model carries two
-  channels under the one name. That is a tension to settle before an ensemble
-  holds either, since `Buses/Canonical.lean` keys on the name; neither is
-  registered in `modelChannels`, so nothing forces the question yet. Note also
+  channels: the read is named `MEMW_READ` and the write `MEMW`, because an
+  ensemble holds one channel per name, and `lean_diff` maps both to
+  `BusId::Memw`. Note also
   that the read's wire order is `output ++ input`, not the other way round. The
   `circuit` carries both obligations. **Soundness** turns the six equations and
   the two `IS_HALF` pulls into `RowSpec`. On every row, padding included, at most
@@ -394,9 +394,8 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   is asked of `next_pc`. Assumed: produced timestamps are below `2^61` (CPU's
   are a preprocessed column; MEMW_R's and HALT's are tied to it by `MEMW` and
   `ECALL`, which have no table yet), and REGISTER's initial tokens are one a
-  register (its register column is preprocessed). `ensemble` holds REGISTER
-  and CPU only: MEMW_R and HALT use the two `MEMW` channels, which share a
-  name, and an ensemble's channel names are unique (`Buses/Memw.lean`). Not
+  register (its register column is preprocessed). `ensemble` holds the
+  four tables. Not
   done: `RegistersAreWords`, which needs the values on the chain to be words.
 - `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
   interactions, so there is nothing to prove of a row. It is here for the

@@ -368,16 +368,13 @@ theorem read_sees_last_write {ens : Ensemble (F p) PublicIO}
     · rw [hnone _ hn]
       simp
 
-/-! ### An ensemble that exists today
+/-! ### The four tables as one ensemble -/
 
-REGISTER and CPU alone. MEMW_R and HALT cannot join yet: both use the two `MEMW` channels,
-which share a name (`Buses/Memw.lean`), and an ensemble's channels have unique names. -/
-
-/-- Every bus REGISTER and CPU touch. Only `REG` has both its ends here. -/
+/-- Every bus the four tables touch. Only `REG` has both its ends here. -/
 def channels (prog : DECODE.Program) : List (RawChannel (F p)) :=
   [ (DECODE.channel prog).counted muMax, Alu.channelC, Cpu32.channelC, MemoryOp.channelC,
     Branch.channelC, Bitwise.IsHalf.counted muMax, Ecall.channelC, Reg.channelC,
-    Bitwise.AreBytes.toRaw ]
+    Bitwise.AreBytes.toRaw, Memw.readChannelC, Memw.writeChannelC ]
 
 /-- Every channel of `l` is the one `L` holds under its name. -/
 def Canon (L l : List (RawChannel (F p))) : Prop :=
@@ -400,19 +397,22 @@ local macro "canon" : tactic =>
 
 def ensemble (prog : DECODE.Program) (hprog : CPU.BranchShape prog) (tsBase finalPcTs : F p) :
     Ensemble (F p) unit where
-  tables := [registerComponent finalPcTs, cpuComponent prog hprog tsBase]
+  tables := [registerComponent finalPcTs, cpuComponent prog hprog tsBase, memwRComponent,
+    haltComponent]
   unique_names := by
-    show (["REGISTER", "CPU"] : List String).Nodup
+    show (["REGISTER", "CPU", "MEMW_R", "HALT"] : List String).Nodup
     decide
   channels := channels prog
   unique_channel_names := by
     show (["DECODE", "ALU", "CPU32", "MEMORY", "BRANCH", "IS_HALF", "ECALL", "REG",
-      "ARE_BYTES"] : List String).Nodup
+      "ARE_BYTES", "MEMW_READ", "MEMW"] : List String).Nodup
     decide
   tables_channels := by
     intro table h
     simp only [List.mem_cons, List.not_mem_nil, or_false] at h
-    rcases h with rfl | rfl
+    rcases h with rfl | rfl | rfl | rfl
+    · canon
+    · canon
     · canon
     · canon
   verifier_channels := by simp [circuit_norm]
@@ -421,6 +421,6 @@ theorem ensemble_onlyUsers :
     OnlyUsers prog hprog tsBase finalPcTs (ensemble prog hprog tsBase finalPcTs) := by
   intro c hc
   simp only [ensemble, List.mem_cons, List.not_mem_nil, or_false] at hc
-  rcases hc with rfl | rfl <;> simp [users]
+  rcases hc with rfl | rfl | rfl | rfl <;> simp [users]
 
 end LambdaVM.Ensembles.RegFile

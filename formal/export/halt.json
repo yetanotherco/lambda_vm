@@ -225,7 +225,7 @@
      {"value": 0, "type": "const"},
      {"value": 0, "type": "const"}],
     "direction": "pull",
-    "channel": "MEMW"}},
+    "channel": "MEMW_READ"}},
   {"interact":
    {"multiplicity": {"value": 1, "type": "const"},
     "message":

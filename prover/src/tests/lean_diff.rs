@@ -166,8 +166,9 @@ fn bus_id_of(channel: &str) -> u64 {
         // `formal/LambdaVM/Buses/Reg.lean`.
         "REG" => BusId::Reg,
         // Carries two shapes under one tag -- a read is 24 elements and a write 16 -- which
-        // never cancel against each other in logUp. See `formal/LambdaVM/Buses/Memw.lean`.
-        "MEMW" => BusId::Memw,
+        // never cancel against each other in logUp. The model names the read `MEMW_READ`. See
+        // `formal/LambdaVM/Buses/Memw.lean`.
+        "MEMW" | "MEMW_READ" => BusId::Memw,
         "COMMIT" => BusId::Commit,
         "DECODE" => BusId::Decode,
         "CPU32" => BusId::Cpu32,
