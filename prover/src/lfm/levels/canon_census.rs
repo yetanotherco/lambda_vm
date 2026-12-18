@@ -73,55 +73,63 @@ struct Cand {
     tag: &'static str,
     instr: Option<Vec<f64>>,
     tail: Option<Vec<f64>>,
-    rounds: bool,
+    /// `None`: the round tables on the format's own list; `Some(q)`: full chunks and the
+    /// remainder rounded up to a multiple of 2^q in binary pieces (`Some(None)`: the spec's rule).
+    rounds: Option<Option<u32>>,
 }
 
 impl Spec {
-    /// The primary candidate: the up-front tier set (the spec's ladders, canonical rounds).
+    /// The primary candidate: the up-front set (the spec's ladders, canonical rounds).
     fn primary(&self) -> Cand {
         Cand {
             tag: "primary",
             instr: Some(self.scales.clone()),
             tail: Some(self.tail_scales.clone()),
-            rounds: true,
+            rounds: Some(None),
         }
     }
 
-    /// The candidates in preference order: the up-front set first, then finer ladders, then
-    /// racks on the format's own lists.
+    /// The candidates in preference order: the up-front ladders under finer round remainders
+    /// (`up-*`), then the finer ladder, then racks on the format's own lists.
     fn candidates(&self) -> Vec<Cand> {
         let fine = || Some(self.fine.clone());
+        let up = |tag, q| Cand {
+            tag,
+            instr: Some(self.scales.clone()),
+            tail: Some(self.tail_scales.clone()),
+            rounds: Some(Some(q)),
+        };
+        let fine_r = |tag, rounds| Cand {
+            tag,
+            instr: fine(),
+            tail: fine(),
+            rounds,
+        };
         vec![
             self.primary(),
-            Cand {
-                tag: "fine",
-                instr: fine(),
-                tail: fine(),
-                rounds: true,
-            },
-            Cand {
-                tag: "fine-rnat",
-                instr: fine(),
-                tail: fine(),
-                rounds: false,
-            },
+            up("up-r16", 16),
+            up("up-r15", 15),
+            up("up-r14", 14),
+            fine_r("fine", Some(None)),
+            fine_r("fine-r14", Some(Some(14))),
+            fine_r("fine-rnat", None),
             Cand {
                 tag: "tailnat",
                 instr: fine(),
                 tail: None,
-                rounds: true,
+                rounds: None,
             },
             Cand {
                 tag: "instrnat",
                 instr: None,
                 tail: fine(),
-                rounds: true,
+                rounds: None,
             },
             Cand {
                 tag: "natural",
                 instr: None,
                 tail: None,
-                rounds: false,
+                rounds: None,
             },
         ]
     }
@@ -378,12 +386,12 @@ fn canon_plan(
     // Round tables: full chunks, the remainder one table of at least 2^round_rem_log.
     let b3l = &natural.artifacts.b3l;
     let mut rounds_desc = String::from("-");
-    if cand.rounds && !b3l.rounds.is_empty() {
+    if let (Some(cand_q), false) = (cand.rounds, b3l.rounds.is_empty()) {
         let full = *b3l.rounds.iter().max().expect("a round chunk");
         let mut rounds: Vec<usize> = b3l.rounds.iter().copied().filter(|&r| r == full).collect();
         let rem: usize = b3l.rounds.iter().filter(|&&r| r != full).sum();
         if rem > 0 {
-            match spec.round_q {
+            match cand_q.or(spec.round_q) {
                 Some(q) => {
                     let r = rem.div_ceil(1 << q) << q;
                     if r >= full {
@@ -588,7 +596,7 @@ fn refusal(
             n.sizes.len()
         ));
     }
-    if spec.strict_polys && canon.polys() > n.polys() {
+    if spec.strict_polys && index == 1 && canon.polys() > n.polys() {
         return Some(format!("polys {} > natural {}", canon.polys(), n.polys()));
     }
     if index == 1 && canon.polys() > n.polys() + 2 {
@@ -682,6 +690,25 @@ fn chain(
                                     cand.tag, pct, spec.l2_pct
                                 );
                                 continue;
+                            }
+                            // The wrap line seen from level 1: when the natural arm stops at
+                            // level 2, level 2 on its own natural lists must stop there too.
+                            if !nat.and_then(|n| n.more.get(&(index + 1)).copied()).unwrap_or(true) {
+                                let l2 = build_level_shape(
+                                    &l.rows,
+                                    child.artifacts.rounds,
+                                    (stop, index + 1),
+                                    last,
+                                    ChainKind::after(&child.artifacts),
+                                )
+                                .unwrap_or_else(|e| panic!("{tag} level 2 natural shape: {e}"));
+                                if level_more(stop, index + 1, &l2) && !last_cand {
+                                    println!(
+                                        "CANON3 {tag} refuse {}: level 2 crosses the wrap line on its natural lists",
+                                        cand.tag
+                                    );
+                                    continue;
+                                }
                             }
                             pre_leg = Some((child, l));
                         }
@@ -878,6 +905,15 @@ fn designb_canon_census() {
         .iter()
         .filter(|(_, _, c)| c.cands.values().all(|&t| t == "primary"))
         .count();
+    // The f8 ladders under any of the up-front round forms (q = 17 .. 14).
+    let upfront = held
+        .iter()
+        .filter(|(_, _, c)| {
+            c.cands
+                .values()
+                .all(|&t| t == "primary" || t.starts_with("up-"))
+        })
+        .count();
     let mut by_cand: BTreeMap<(usize, &'static str), usize> = BTreeMap::new();
     for (_, _, c) in &held {
         for (&l, &t) in &c.cands {
@@ -885,7 +921,7 @@ fn designb_canon_census() {
         }
     }
     println!(
-        "CANON3 coverage: held-out blocks {}, all levels on the up-front tier set {covered}; candidates per level {by_cand:?}",
+        "CANON3 coverage: held-out blocks {}, all levels primary {covered}, all levels on the f8 ladders x round forms {upfront}; candidates per level {by_cand:?}",
         held.len()
     );
     // Group bodies: per level, per arm, each block's group-glue bodies against the first block's.
