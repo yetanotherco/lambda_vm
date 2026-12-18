@@ -79,6 +79,8 @@ pub(crate) mod program_cache;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+mod r3d_walk;
 pub(crate) mod route2_admit;
 pub(crate) mod route2_bin;
 pub(crate) mod route2_catalog;
