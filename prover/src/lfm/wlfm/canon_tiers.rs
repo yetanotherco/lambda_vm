@@ -416,8 +416,8 @@ const LADDER: [u64; ((TOP_OCTAVE + 3) * STEPS + 1) as usize] = [
 ];
 
 /// The tier rule's constants as one digest (its candidates, the reference rows, the ladder):
-/// what a release key carries so a key names the rule its tiers follow.
-#[cfg(test)]
+/// what a release key carries so a key names the rule its tiers follow (the verifier's ROM
+/// reader recomputes the ROM digest that holds it).
 pub(crate) fn rule_digest() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"design-b canonical tier rule v1");

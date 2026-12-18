@@ -4809,7 +4809,10 @@ pub(crate) mod tests {
 
     /// [`rom_digest_of`] over a ROM map's held bodies.
     pub(crate) fn rom_digest(rom: &HashMap<u128, Option<Arc<Body>>>) -> ([u8; 32], Vec<u128>) {
-        rom_digest_of(rom.iter().filter_map(|(h, b)| b.as_deref().map(|b| (*h, b))))
+        rom_digest_of(
+            rom.iter()
+                .filter_map(|(h, b)| b.as_deref().map(|b| (*h, b))),
+        )
     }
 
     /// Writes `rom` to `path` in positional order (`order`, from [`rom_digest`]): the digest,

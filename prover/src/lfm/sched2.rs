@@ -2855,14 +2855,17 @@ mod tests {
         // `S2_MEMO`: the release key's group records, frozen (nothing learned from the blocks).
         // `S2_MEMO=none`: no memo at all and nothing learned (every group emitted).
         let no_memo = std::env::var("S2_MEMO").is_ok_and(|v| v == "none");
-        let index = std::env::var("S2_MEMO").ok().filter(|v| v != "none").map(|path| {
-            let ix = MemoIndex::open(&path).expect("the release memo");
-            println!(
-                "S2C MEMO {} records in {path} (frozen, read on use)",
-                ix.len()
-            );
-            ix
-        });
+        let index = std::env::var("S2_MEMO")
+            .ok()
+            .filter(|v| v != "none")
+            .map(|path| {
+                let ix = MemoIndex::open(&path).expect("the release memo");
+                println!(
+                    "S2C MEMO {} records in {path} (frozen, read on use)",
+                    ix.len()
+                );
+                ix
+            });
         let memo: Memo = Mutex::new(HashMap::new());
         let (learn, disk) = match &index {
             Some(ix) => (false, Disk::Read(ix)),
