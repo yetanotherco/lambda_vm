@@ -3224,6 +3224,10 @@ impl Worker<'_> {
             .map_err(|_| "the fixed plan was never derived")?;
         let plan = plan.get().ok_or("the fixed plan")?;
         let t = Instant::now();
+        let waited = a10_wait_prewarm();
+        if waited > 0.001 {
+            eprintln!("A10 EARLY leaf 0 waited {waited:.3} s for its early program");
+        }
         // Design A10 (PoC, `ZF_A10_LAZYCUT=1`): a tuple's first visit walks leaf 0 while its cuts
         // are counted (the program cache misses on a first visit: its key holds the cuts).
         let mut lazy = None;
@@ -3633,6 +3637,11 @@ impl Worker<'_> {
         // this thread's again before anything below reads them.
         let private = self.join_early(early, replies)?;
         let bind: Bind = wire::decode(&bind_bytes).map_err(fail)?;
+        // Design A10 (oracle experiment): this block's Bind kept for an early-tuple run.
+        if let Ok(dir) = std::env::var("ZF_A10_DUMP") {
+            let n = A10_BLOCK.load(Ordering::Relaxed).saturating_sub(1);
+            let _ = std::fs::write(format!("{dir}/bind-{n}.bin"), &bind_bytes[..]);
+        }
         let mut post = multilinear::whir_hash::whir_sponge();
         if bind.plan.statement != plan.statement
             || bind.plan.groups.len() != plan.owners.len()
@@ -6073,6 +6082,127 @@ fn owner_receipts<'a>(
 /// with the leaf beside them.
 #[allow(clippy::too_many_arguments)]
 fn serve_assigned(
+    worker: &Worker<'_>,
+    job: &range::Job<'_>,
+    built: range::Built<'_>,
+    meta: range::Metadata,
+    assign: mpsc::Receiver<WireResult<AlignedVec>>,
+    topology: &Topology,
+    (program, opts, format, options): (
+        BlockProgram<'_>,
+        &ProofOptions,
+        &BlockFormat,
+        &BlockOptions,
+    ),
+    counts_check: Option<CountsCheck<'_>>,
+) -> Result<(), Error> {
+    // Design A10 (ORACLE experiment, `ZF_A10_EARLY=<dir>`): the tuple as if the coordinator sent
+    // it early: this block's Bind, dumped by an earlier run (`ZF_A10_DUMP=<dir>`), read here
+    // (before Assign) and leaf 0's cuts and program made beside the wait, into the caches the
+    // leaf reads (it waits for them).
+    let n = A10_BLOCK.fetch_add(1, Ordering::Relaxed);
+    let early = std::env::var("ZF_A10_EARLY")
+        .ok()
+        .map(|d| format!("{d}/bind-{n}.bin"))
+        .filter(|p| std::path::Path::new(p).exists());
+    let settings = witness_settings();
+    let clock = worker.clock;
+    std::thread::scope(|scope| {
+        if let Some(path) = early {
+            *A10_PREWARM.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            scope.spawn(move || {
+                clock.mark("a10-prewarm-start");
+                let r = a10_prewarm(&path, program, opts, format, settings);
+                clock.mark("a10-prewarm-done");
+                match r {
+                    Ok(secs) => eprintln!("A10 EARLY block {n}: leaf 0 made beside the wait in {secs:.3} s"),
+                    Err(e) => eprintln!("A10 EARLY block {n}: refused: {e}"),
+                }
+                *A10_PREWARM.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                A10_PREWARM.1.notify_all();
+            });
+        }
+        serve_assigned_inner(
+            worker,
+            job,
+            built,
+            meta,
+            assign,
+            topology,
+            (program, opts, format, options),
+            counts_check,
+        )
+    })
+}
+
+static A10_BLOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static A10_PREWARM: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// Design A10 (oracle): blocks until no early leaf 0 is being made.
+fn a10_wait_prewarm() -> f64 {
+    let t = Instant::now();
+    let mut busy = A10_PREWARM.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *busy {
+        busy = A10_PREWARM.1.wait(busy).unwrap_or_else(|e| e.into_inner());
+    }
+    t.elapsed().as_secs_f64()
+}
+
+/// Design A10 (oracle): leaf 0's cuts and program from a dumped Bind, into the caches.
+fn a10_prewarm(
+    path: &str,
+    program: BlockProgram<'_>,
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    settings: Option<Arc<[Option<String>]>>,
+) -> Result<f64, String> {
+    use crate::lfm::levels::twoleaf;
+    use crate::lfm::program_cache;
+    let t = Instant::now();
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut bytes = AlignedVec::new();
+    bytes.extend_from_slice(&raw);
+    let bind: Bind = wire::decode(&bytes).map_err(|e| e.to_string())?;
+    let roots: Vec<_> = bind
+        .plan
+        .groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| !group.prepared_roots.is_empty())
+        .map(|(index, group)| (index, group.prepared_roots.clone()))
+        .collect();
+    with_settings(settings, || {
+        let plan = crate::lfm::levels::pair_fixed_plan(
+            program,
+            opts,
+            format,
+            bind.leaf_statement.view(),
+            &roots,
+        )?;
+        let cuts = twoleaf::cuts_cached(&plan)?;
+        let key_context = format!("{format:?}|{opts:?}");
+        let key = plan.r2_fixed_program_key(
+            "route2-fixed-a7-leaf0-worker",
+            &[key_context.as_bytes(), format!("{cuts:?}").as_bytes()],
+        );
+        let made = twoleaf::leaf_programmed(&plan, &cuts, 0)?;
+        if let Some(key) = key {
+            program_cache::check_in(
+                key,
+                program_cache::CachedProgram {
+                    program: made.0,
+                    marks: made.1,
+                    setup: made.5,
+                    pair_prebuild: None,
+                },
+            );
+        }
+        Ok(t.elapsed().as_secs_f64())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_assigned_inner(
     worker: &Worker<'_>,
     job: &range::Job<'_>,
     mut built: range::Built<'_>,
