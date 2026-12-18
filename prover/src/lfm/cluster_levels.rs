@@ -942,6 +942,56 @@ fn paged_leaf_digest(
     words
 }
 
+/// Design B on two cards: range leaf `leaf`'s columns digest from the release key
+/// ([`super::designb_host::verify`]), as level 1's on one card: the leaf's schedule, its memory
+/// premises, the key's bodies laid out as the prover pages the leaf, each digested table at its
+/// point. `None` when no key is given.
+#[cfg(not(feature = "blake2b-320"))]
+fn range_leaf_from_key(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+    artifacts: &super::wlfm::WlfmArtifacts,
+    rows: &super::wlfm::ProgramRows,
+    tables: &[(usize, u8, usize)],
+    points: &[Vec<crate::tables::types::FEE>],
+) -> Result<Option<Vec<super::LfmWord>>, String> {
+    use super::designb_host::verify;
+    let Some(key) = verify::release_key()? else {
+        return Ok(None);
+    };
+    let t = Instant::now();
+    // Stand-in schedule: the leaf emitted as the prover pages it (the walk replaces this).
+    let (mut program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
+    let (instrs, num_addrs) = (std::mem::take(&mut program.instrs), program.num_addrs);
+    std::thread::spawn(move || drop(program));
+    let sched = verify::schedule_of_instrs(instrs, num_addrs, &census, key)?;
+    let sched_s = t.elapsed().as_secs_f64();
+    verify::check_premises(key, &sched)?;
+    let (values, st) = verify::level1_values(
+        key,
+        &sched,
+        artifacts,
+        rows,
+        plan.closed_block_builder().b3_lean(),
+        tables,
+        points,
+    )?;
+    let words = super::wlfm::digest_of_values(artifacts, tables, points, &values)?;
+    eprintln!(
+        "DBV LEAF {leaf} VERIFY: range leaf from the release key in {:.3}s (schedule \
+         {sched_s:.3}s over {} leaves; runs {:.3}s layout {:.3}s paged tables {:.3}s B3L \
+         {:.3}s fixed {:.3}s)",
+        t.elapsed().as_secs_f64(),
+        sched.ids.len(),
+        st.runs,
+        st.layout,
+        st.paged,
+        st.b3l,
+        st.fixed
+    );
+    Ok(Some(words))
+}
+
 fn range_leaf_program(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -1720,7 +1770,7 @@ fn check_range_compression(
         // columns' values at the file's points folded piece by piece.
         for (leaf, points) in points.iter().take(map.num_leaves()).enumerate() {
             let name = format!("range leaf {leaf}");
-            let ((build, tables, values), expanded) = levels::level_in_pieces(
+            let shape = levels::shape_in_pieces(
                 &plan,
                 levels::PiecesLevel {
                     of: PartsOf::Leaf(leaf),
@@ -1734,15 +1784,38 @@ fn check_range_compression(
                 &mut lap,
             )
             .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-            // PoC (design B piece 5 on two cards): the leaf's digest from the whole PAGED leaf;
-            // the pieces fold above still runs (emission order) and its values are unused.
+            let leaf_rows = shape.rows;
+            let ((build, tables, values), expanded) =
+                levels::fold_in_pieces(&plan, shape, &mut lap)
+                    .map_err(|error| format!("range leaf {leaf}: {error}"))?;
+            // Design B on two cards: the leaf's digest from the release key when one is given
+            // ([`range_leaf_from_key`]), else from the whole PAGED leaf; the pieces fold above
+            // still runs (emission order) and its values are unused.
             let _ = (&tables, &values);
-            digests.extend(paged_leaf_digest(
+            #[cfg(not(feature = "blake2b-320"))]
+            let keyed = range_leaf_from_key(
                 &plan,
                 leaf,
-                bounds.leaves[leaf],
+                &build.artifacts,
+                &leaf_rows,
+                &tables,
                 &expanded,
-            )?);
+            )
+            .map_err(|error| format!("range leaf {leaf}: {error}"))?;
+            #[cfg(feature = "blake2b-320")]
+            let keyed: Option<Vec<super::LfmWord>> = {
+                let _ = leaf_rows;
+                None
+            };
+            match keyed {
+                Some(words) => digests.extend(words),
+                None => digests.extend(paged_leaf_digest(
+                    &plan,
+                    leaf,
+                    bounds.leaves[leaf],
+                    &expanded,
+                )?),
+            }
             children.push(leaf_child(&plan, &build));
             drop(build);
             lap.stamp(&format!("range check leaf {leaf} digest"));
