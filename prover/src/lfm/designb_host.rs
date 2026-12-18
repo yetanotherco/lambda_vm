@@ -406,14 +406,6 @@ fn for_each_addr_grouped(instr: &mut Instr, f: &mut impl FnMut(&mut Addr, u32)) 
     }
 }
 
-/// Rule (a): a contiguous outside run is one word only inside one vector operand of one
-/// instruction (`DBH_MERGE=any` restores the old rule: any outside address one past one the
-/// segment already read).
-fn merge_any() -> bool {
-    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *M.get_or_init(|| std::env::var("DBH_MERGE").is_ok_and(|v| v == "any"))
-}
-
 struct H2(
     std::collections::hash_map::DefaultHasher,
     std::collections::hash_map::DefaultHasher,
@@ -436,23 +428,15 @@ impl H2 {
     }
 }
 
-/// Relocates `seg`'s addresses: own writes to `L0 + dl + (a − a_lo)`, absolute ones kept, the rest
-/// to `X0 + dx + slot·SPAN + offset`: an outside address one past an outside address the segment
-/// already read joins that address's slot at the next offset (a contiguous run read is one word);
-/// any other opens a slot whose word is the address. Slots by first appearance, recorded in `ext`
-/// on the first call; the offsets are part of the body.
-#[allow(clippy::too_many_arguments)]
 /// Keys of the Pack lanes' outside reads in [`relocate`]'s slots (above every address).
 const LANE_KEYS: u64 = u64::MAX;
 
-/// Every Pack lane its own word at every read ([`relocate`]); `DBH_LANE_SHARED=1` keeps
-/// today's rule (a lane shares the word of a cell read before it; the zero cell and release
-/// constants absolute), the A/B arm.
-fn lane_words() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("DBH_LANE_SHARED").is_ok_and(|v| v == "1"))
-}
-
+/// Relocates `seg`'s addresses: own writes to `L0 + dl + (a − a_lo)`, absolute ones kept, the rest
+/// to `X0 + dx + slot·SPAN + offset`: an outside address one past an outside address the same
+/// operand group already read joins that address's slot at the next offset (a contiguous run read
+/// is one word); any other opens a slot whose word is the address. Slots by first appearance,
+/// recorded in `ext` on the first call; the offsets are part of the body.
+#[allow(clippy::too_many_arguments)]
 fn relocate(
     seg: &[Instr],
     wr: &[u64],
@@ -463,8 +447,11 @@ fn relocate(
     dl: u64,
     dx: u64,
 ) -> Vec<Instr> {
+    // The release relocation rule is fixed: no environment word changes the row order (the
+    // verifier derives the same order). Rule (a): a contiguous outside run is one word only inside
+    // one vector operand of one instruction. Rule (b): every Pack lane read from outside the body
+    // is its own word.
     let mut out = seg.to_vec();
-    let any = merge_any();
     // A Pack lane read from outside the body is a word at every read: one word a lane, never
     // joined into a run and never shared with another lane that reads the same cell (the zero
     // cell or a release constant included), so a body is the same whichever of its lanes happen
@@ -483,7 +470,7 @@ fn relocate(
             let before = std::mem::replace(&mut prev[gi], a);
             x.0 = if wr.binary_search(&a).is_ok() {
                 L0 + dl + (a - a_lo)
-            } else if lone && lane_words() {
+            } else if lone {
                 let key = LANE_KEYS - lanes;
                 lanes += 1;
                 let (k, off) = *slots.entry(key).or_insert_with(|| {
@@ -498,7 +485,7 @@ fn relocate(
                 let (k, off) = match slots.get(&a) {
                     Some(&ko) => ko,
                     None => {
-                        let joinable = |p: u64| !lone && (any || before == p);
+                        let joinable = |p: u64| before == p;
                         let ko = match a
                             .checked_sub(1)
                             .filter(|&p| joinable(p))
@@ -4942,5 +4929,69 @@ pub(crate) mod tests {
             tested.iter().filter(|t| t.3 == 0).count(),
             if zero == n { "PASS" } else { "FAIL" }
         );
+    }
+}
+
+/// The release rules of the paged level 1, pinned (no environment word, no wrap).
+#[cfg(test)]
+mod release_rule_tests {
+    use super::*;
+
+    /// The release relocation algorithm on a fixed segment: Pack lanes are words of their own
+    /// (the zero cell included, a repeated cell twice), and an outside run joins only inside one
+    /// operand group, so `a = 100`, `b = 101` of one BaseAlu are two words. The environment words
+    /// of the old A/B arms are gone; this output is the only order the prover and the verifier
+    /// derive.
+    #[test]
+    fn relocation_rule_is_pinned() {
+        let a = Addr;
+        let add = |out, x, y, z| Instr::BaseAlu {
+            op: super::super::instr::BaseOp::Add,
+            out: a(out),
+            a: a(x),
+            b: a(y),
+            c: a(z),
+            mult: 0,
+        };
+        let seg = vec![
+            Instr::Pack {
+                lanes: [a(100), a(100), a(0), a(101)],
+                out: a(500),
+                mult: 0,
+            },
+            add(501, 100, 101, 500),
+            add(502, 102, 501, 0),
+        ];
+        let wr = [500u64, 501, 502];
+        let mut slots: HashMap<u64, (u64, u64)> = HashMap::new();
+        let mut ext = Vec::new();
+        let out = relocate(&seg, &wr, 500, &[], &mut slots, &mut ext, 0, 0);
+        let x = |k: u64| a(X0 + k * SPAN);
+        let l = |k: u64| a(L0 + k);
+        let want = vec![
+            Instr::Pack {
+                lanes: [x(0), x(1), x(2), x(3)],
+                out: l(0),
+                mult: 0,
+            },
+            Instr::BaseAlu {
+                op: super::super::instr::BaseOp::Add,
+                out: l(1),
+                a: x(4),
+                b: x(5),
+                c: l(0),
+                mult: 0,
+            },
+            Instr::BaseAlu {
+                op: super::super::instr::BaseOp::Add,
+                out: l(2),
+                a: x(6),
+                b: l(1),
+                c: a(0),
+                mult: 0,
+            },
+        ];
+        assert_eq!(out, want);
+        assert_eq!(ext, vec![100, 100, 0, 101, 100, 101, 102]);
     }
 }
