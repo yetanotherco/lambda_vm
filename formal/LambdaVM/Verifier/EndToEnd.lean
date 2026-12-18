@@ -2,6 +2,7 @@ module
 
 public import LambdaVM.Verifier.BlockWitness
 public import LambdaVM.Verifier.Group
+public import LambdaVM.Verifier.CommitWitness
 
 @[expose] public section
 
@@ -17,18 +18,19 @@ leaves within its bin's steps), besides WHIR and Fiat-Shamir.
 
 * The groups' tables are Rust's (`comp g t`, `rows g t`), and their combined constraint is
   `Zerocheck.combine` of the component's constraints on the trace (`consC`).
-* The global leaves `classNum witness cls none` sit in the global trees of all the groups
-  (`hgplaced`), each group's local leaves in its local trees (`hlplaced`).
+* The global class `classNum witness cls none` starts with the verifier's pushes of the
+  published bytes (`CommitWitness.Publishes`, `hcls`); the rest of it, the tables' global leaves
+  (`TableG`), sits in the global trees of all the groups (`hgplaced`), each group's local leaves
+  in its local trees (`hlplaced`).
 * The global check is on every group's global outputs, sent on the group's fork
-  (`globalOuts`): nonzero denominators and ratios adding up to zero.
+  (`globalOuts`): nonzero denominators and ratios adding up to `owed`, what the tables owe
+  COMMIT (`OutputCheck`, Rust's `compute_commit_bus_offset`; zero with no output).
+  `global_passes`: on the true roots, that check is the LogUp check on the global class.
 
 `block_e2e`: **if the witness does not satisfy `witness.Constraints` and `witness.Balanced
 Balance.logUp`, the block verifier accepts for at most a fraction
 `((n · L + n) + m + Σ_g ((n_g · L + n_g) + restBound_g)) / |K|` of its challenges**, `n` the
 global leaves, `n_g` group `g`'s local ones, `restBound_g` its bins' and sumcheck's bound.
-
-With COMMIT the expected balance is what the tables owe it (`CommitWitness.lean`); this theorem
-checks against zero.
 -/
 
 open LambdaVM.Verifier.Group LambdaVM.Verifier.BlockWitness
@@ -36,6 +38,75 @@ open LambdaVM.Verifier.Group LambdaVM.Verifier.BlockWitness
 namespace LambdaVM.Verifier.EndToEnd
 
 open Finset Fixed Sumcheck LogUp Air.Flat Zerocheck
+
+section Output
+
+variable {K : Type} [Field K] {F : Type} [FiniteField F] [Algebra F K] [ComputableRingChar F]
+  {PublicIO : TypeMap} [ProvableType PublicIO] {ens : Ensemble F PublicIO} {G : Type}
+
+/-- The global leaves past the verifier's: the global class without its first `mo`
+interactions, which are the verifier's pushes of the published bytes. -/
+abbrev TableG (witness : EnsembleWitness ens) (cls : Fin witness.interactions.length → Option G)
+    (mo : ℕ) : Type :=
+  { i : { k // cls k = none } // ¬ i.1.1 < mo }
+
+omit [ComputableRingChar F] in
+lemma getElem_push {witness : EnsembleWitness ens} {ch : RawChannel F} {h : ch.arity = 2}
+    {s mo : ℕ} {out : Fin mo → F} (hpub : CommitWitness.Publishes witness ch h s out)
+    (k : Fin witness.interactions.length) (hk : k.1 < mo) :
+    witness.interactions[k] = CommitWitness.push ch h (s + k.1) (out ⟨k.1, hk⟩) := by
+  have hl : k.1 < (List.ofFn fun j : Fin mo => CommitWitness.push ch h (s + j) (out j)).length := by
+    simpa using hk
+  change witness.interactions[k.1] = _
+  rw [List.getElem_of_eq (CommitWitness.interactions_eq hpub), List.getElem_append_left hl,
+    List.getElem_ofFn]
+
+/-- **The global check with COMMIT.** The verifier's pushes of the published bytes `out` are
+the first `mo` global leaves, and the tables' global leaves sit in the global trees. Then Rust's
+check, "`owed` is defined and the roots add up to it", is the LogUp check on the global class. -/
+theorem global_passes [DecidableEq K] (busId : String → F) {witness : EnsembleWitness ens}
+    {cls : Fin witness.interactions.length → Option G} {ch : RawChannel F} {h : ch.arity = 2}
+    {s mo : ℕ} {out : Fin mo → F} (hbusC : busId ch.name = 21)
+    (hpub : CommitWitness.Publishes witness ch h s out)
+    (hcls : ∀ k : Fin witness.interactions.length, k.1 < mo → cls k = none)
+    {T : Type} [Fintype T] {nv : T → ℕ} {p q : (t : T) → (Fin (nv t) → Bool) → K} {α z : K}
+    {slot : TableG witness cls mo → (t : T) × (Fin (nv t) → Bool)}
+    (hplaced : Gkr.Placed nv p q (fun i => classNum witness cls none i.1)
+      (fun i => z - compress α (classMsg busId witness cls none i.1)) slot)
+    (hc : (∀ j : Fin mo, z ≠ compress α (Commit.msg (s + j) (algebraMap F K (out j)))) ∧
+      Gkr.RootsCheck nv p q (Commit.owed s α z fun j => algebraMap F K (out j))) :
+    Passes (classNum witness cls none) (classMsg busId witness cls none) α z := by
+  obtain ⟨hout, hroots, hsum⟩ := hc
+  have hden := hplaced.root_ne_zero_iff.1 hroots
+  rw [hplaced.sum_roots hden] at hsum
+  -- the verifier's leaves, `j ↦ ` the global leaf at index `j`
+  have hlen : ∀ j : Fin mo, j.1 < witness.interactions.length := fun j => by
+    rw [CommitWitness.interactions_eq hpub]
+    simp
+    omega
+  let e : Fin mo ≃ { i : { k // cls k = none } // i.1.1 < mo } :=
+    { toFun := fun j => ⟨⟨⟨j, hlen j⟩, hcls _ j.2⟩, j.2⟩
+      invFun := fun i => ⟨i.1.1.1, i.2⟩
+      left_inv := fun _ => rfl
+      right_inv := fun _ => rfl }
+  have hnum : ∀ j : Fin mo, classNum (K := K) witness cls none (e j).1 = -1 := fun j => by
+    simp only [classNum, witnessNum, e, Equiv.coe_fn_mk, getElem_push hpub ⟨j, hlen j⟩ j.2]
+    exact CommitWitness.leafNum_push ch h _ _
+  have hmsg : ∀ j : Fin mo, classMsg (K := K) busId witness cls none (e j).1 =
+      Commit.msg (s + j) (algebraMap F K (out j)) := fun j => by
+    simp only [classMsg, witnessMsg, e, Equiv.coe_fn_mk, getElem_push hpub ⟨j, hlen j⟩ j.2]
+    exact CommitWitness.leafMsg_push busId ch h hbusC _ _
+  refine ⟨fun i => ?_, ?_⟩
+  · by_cases hi : i.1.1 < mo
+    · have := hout ⟨i.1.1, hi⟩
+      rwa [← hmsg ⟨i.1.1, hi⟩] at this
+    · exact sub_ne_zero.1 (hden ⟨i, hi⟩)
+  · rw [← Fintype.sum_subtype_add_sum_subtype (fun i : { k // cls k = none } => i.1.1 < mo),
+      hsum, ← Fintype.sum_equiv e (fun j => classNum (K := K) witness cls none (e j).1 /
+        (z - compress α (classMsg busId witness cls none (e j).1))) _ (fun _ => rfl)]
+    simp only [hnum, hmsg, Commit.owed, neg_div, sum_neg_distrib, neg_add_cancel]
+
+end Output
 
 variable {K : Type} [Field K] {F : Type} [FiniteField F] [Algebra F K] [ComputableRingChar F]
   {PublicIO : TypeMap} [ProvableType PublicIO] {ens : Ensemble F PublicIO}
@@ -59,6 +130,15 @@ abbrev GTree : Type := (g : G) × (ly g).Trees (loc g) false
 def globalOuts (αz : K × K) (β : K) (ω : (g : G) → Omega (ly g) K) (x : GTree ly loc) : K × K :=
   (pr x.1 αz β (ω x.1).1).classOuts (loc x.1) false (ω x.1).2.1 x.2
 
+/-- Rust's global check with the public output `out` (`compute_commit_bus_offset`): the
+denominators of the verifier's messages are nonzero, and the global outputs' ratios add up to
+`owed`, what the tables owe COMMIT. With no output (`mo = 0`), `owed` is zero. -/
+def OutputCheck {mo : ℕ} (s : ℕ) (out : Fin mo → F) (αz : K × K) (β : K)
+    (ω : (g : G) → Omega (ly g) K) : Prop :=
+  (∀ j : Fin mo, αz.2 ≠ compress αz.1 (Commit.msg (s + j) (algebraMap F K (out j)))) ∧
+    Group.OutCheck (globalOuts ly loc comp rows num den pr αz β ω)
+      (Commit.owed s αz.1 αz.2 fun j => algebraMap F K (out j))
+
 open scoped Classical in
 /-- **The block verifier, end to end.** The interactions of the witness are split into the
 global class and the groups' local classes (`cls`), every channel has its own bus ID and arity
@@ -66,10 +146,12 @@ below `L`, no component uses Clean's lookups, and the groups' Rust tables cover 
 row and by component with at most `m` constraints each. Each group runs the verifier of
 `Group.lean`: its tables have degree at most `d g`, every tree reaches its leaves within its
 bin's steps, the chunks not built are padding, `Lc g` bounds the chunk bits; its local leaves
-sit in its local trees, and the global leaves in the groups' global trees. Then if the witness
-does not satisfy `witness.Constraints` and `witness.Balanced Balance.logUp`, the block verifier
-accepts for at most a fraction `((n · L + n) + m + Σ_g ((n_g · L + n_g) + restBound_g)) / |K|`
-of the challenges. -/
+sit in its local trees; the ensemble's verifier pushes the published bytes `out` on COMMIT,
+those are the first global leaves, and the rest sit in the groups' global trees. The global
+check is against `owed` (`OutputCheck`). Then if the witness does not satisfy
+`witness.Constraints` and `witness.Balanced Balance.logUp`, the block verifier accepts for at
+most a fraction `((n · L + n) + m + Σ_g ((n_g · L + n_g) + restBound_g)) / |K|` of the
+challenges, `n` counting the verifier's pushes. -/
 theorem block_e2e [Fintype K] [DecidableEq K] (busId : String → F)
     (hbus : DistinctBusIds busId ens.channels) (L : ℕ) (hL : ∀ c ∈ ens.channels, c.arity + 1 ≤ L)
     (witness : EnsembleWitness ens) (cls : Fin witness.interactions.length → Option G)
@@ -93,7 +175,10 @@ theorem block_e2e [Fintype K] [DecidableEq K] (busId : String → F)
       (fun τ => (mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).leafQ τ.1 τ.2)
       (classNum witness cls (some g))
       (fun i => αzg.2 - compress αzg.1 (classMsg busId witness cls (some g) i)) (lslot g))
-    (gslot : { k // cls k = none } →
+    {ch : RawChannel F} {h : ch.arity = 2} (hbusC : busId ch.name = 21) {s mo : ℕ}
+    {out : Fin mo → F} (hpub : CommitWitness.Publishes witness ch h s out)
+    (hcls : ∀ k : Fin witness.interactions.length, k.1 < mo → cls k = none)
+    (gslot : TableG witness cls mo →
       (x : GTree ly loc) × (Fin ((ly x.1).height (loc x.1) false x.2) → Bool))
     (hgplaced : ∀ αz β (αzg : G → K × K), Gkr.Placed
       (fun x : GTree ly loc => (ly x.1).height (loc x.1) false x.2)
@@ -101,11 +186,11 @@ theorem block_e2e [Fintype K] [DecidableEq K] (busId : String → F)
         (αzg x.1)).leafP x.2.1 x.2.2)
       (fun x => (mkSides (ly x.1) (consC ly comp rows x.1) (num x.1) (den x.1) αz β
         (αzg x.1)).leafQ x.2.1 x.2.2)
-      (classNum witness cls none)
-      (fun i => αz.2 - compress αz.1 (classMsg busId witness cls none i)) gslot)
+      (fun i => classNum witness cls none i.1)
+      (fun i => αz.2 - compress αz.1 (classMsg busId witness cls none i.1)) gslot)
     (hbad : ¬ (witness.Constraints ∧ witness.Balanced Balance.logUp)) :
     (univ.filter fun c : (K × K) × K × ((g : G) → Omega (ly g) K) =>
-        Group.OutCheck (globalOuts ly loc comp rows num den pr c.1 c.2.1 c.2.2) 0 ∧
+        OutputCheck ly loc comp rows num den pr s out c.1 c.2.1 c.2.2 ∧
         ∀ g, GroupAcc (consC ly comp rows g) (num g) (den g) (loc g) (pr g) (d g) (hn g) c.1
           c.2.1 (c.2.2 g)).card * Fintype.card K ≤
       ((Fintype.card { k // cls k = none } * L + Fintype.card { k // cls k = none }) +
@@ -124,15 +209,17 @@ theorem block_e2e [Fintype K] [DecidableEq K] (busId : String → F)
       (hdeg g) (hsteps g) (hpad g) (Lc g) (hcut g) (classNum witness cls (some g))
       (classMsg busId witness cls (some g)) L (fun k => length_leafMsg_le busId L hL witness k.1)
       (fun k k' hne => msgPoly_ne hbus (hmem k.1) (hmem k'.1) hne) (lslot g) (hlplaced g) αz β)
-    (fun αz β ω => Group.OutCheck (globalOuts ly loc comp rows num den pr αz β ω) 0)
+    (fun αz β ω => OutputCheck ly loc comp rows num den pr s out αz β ω)
     (fun αz β ω hc htrue => ?_) hbad
-  -- on the true roots, the global check is LogUp on the global leaves
-  refine (Gkr.passes_iff_rootsCheck (hgplaced αz β fun g => (ω g).1)).2 ?_
+  -- on the true roots, the global check is LogUp on the global class, the verifier's pushes
+  -- of the published bytes included
+  refine global_passes busId hbusC hpub hcls (hgplaced αz β fun g => (ω g).1) ⟨hc.1, ?_⟩
   have h : ∀ x : GTree ly loc, globalOuts ly loc comp rows num den pr αz β ω x =
       Gkr.root _ ((mkSides (ly x.1) (consC ly comp rows x.1) (num x.1) (den x.1) αz β
         (ω x.1).1).leafP x.2.1 x.2.2)
         ((mkSides (ly x.1) (consC ly comp rows x.1) (num x.1) (den x.1) αz β
         (ω x.1).1).leafQ x.2.1 x.2.2) := fun x => htrue x.1 x.2
+  have hc := hc.2
   simp only [Group.OutCheck, h] at hc
   exact hc
 
