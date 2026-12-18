@@ -5038,7 +5038,18 @@ pub(crate) mod tests {
             let f: Vec<&str> = line.split('\t').collect();
             let block: u64 = f[0].parse().unwrap();
             n += 1;
-            let input = match std::fs::read(f[1]) {
+            // A `.zst` input is read through `zstd -dc` (the collector's files).
+            let read = |p: &str| -> std::io::Result<Vec<u8>> {
+                if !p.ends_with(".zst") {
+                    return std::fs::read(p);
+                }
+                let o = std::process::Command::new("zstd").args(["-dc", p]).output()?;
+                if !o.status.success() {
+                    return Err(std::io::Error::other(String::from_utf8_lossy(&o.stderr).to_string()));
+                }
+                Ok(o.stdout)
+            };
+            let input = match read(f[1]) {
                 Ok(b) => b,
                 Err(e) => {
                     println!("AB FAIL {block}: input {}: {e}", f[1]);
@@ -5046,10 +5057,13 @@ pub(crate) mod tests {
                 }
             };
             let t = Instant::now();
+            let up0 = crate::block_whir::SLOT_UP_FRONT.load(std::sync::atomic::Ordering::Relaxed);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::block_whir::statement_host_only(&elf, &input, &opts, &format, &options)
             }));
             let secs = t.elapsed().as_secs_f64();
+            let up_front =
+                crate::block_whir::SLOT_UP_FRONT.load(std::sync::atomic::Ordering::Relaxed) > up0;
             let (st, roots, names, fallback, stamps) = match r {
                 Ok(Ok(x)) => x,
                 Ok(Err(e)) => {
@@ -5093,9 +5107,33 @@ pub(crate) mod tests {
                     }
                 }
             };
+            // Route-2 governance as the derivation decides it (`AB_GOV=0` skips): a governed
+            // statement's plan carries its ladder capacities (INFERRED: empty when ungoverned).
+            let tg = Instant::now();
+            let gov = if std::env::var("AB_GOV").is_ok_and(|v| v == "0") {
+                "-".to_string()
+            } else {
+                match super::super::levels::level_plan_with(
+                    elf.as_slice().into(),
+                    &opts,
+                    &format,
+                    st.view(),
+                    super::super::whir_block::PreparedRootsFrom::Given(&roots),
+                    None,
+                    false,
+                ) {
+                    Ok(plan) if plan.ladder_caps_for_test().is_empty() => "ungoverned".to_string(),
+                    Ok(_) => "governed".to_string(),
+                    Err(e) => format!("plan-refused[{}]", e.lines().next().unwrap_or("")),
+                }
+            };
+            let gov_s = tg.elapsed().as_secs_f64();
+            let pages: u64 = st.runtime_page_ranges.iter().map(|r| r.count).sum();
+            let max_group = st.groups.iter().map(Vec::len).max().unwrap_or(0);
             println!(
-                "AB STM {block}: secs {secs:.2} execute {:.2} phase_a {:.2} | tables {} groups {} fallback {} out {} \
-                 private {} ranges {} | shape {} roots {} | cmp {cmp}",
+                "AB STM {block}: secs {secs:.2} execute {:.2} phase_a {:.2} gov_s {gov_s:.2} | tables {} groups {} \
+                 max_group {max_group} fallback_retry {} up_front {up_front} gov {gov} out {} private {} ranges {} \
+                 runtime_pages {pages} | shape {} roots {} | cmp {cmp}",
                 stamps.execute,
                 stamps.phase_a,
                 st.table_num_vars.len(),

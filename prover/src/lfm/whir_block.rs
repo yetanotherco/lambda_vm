@@ -2263,6 +2263,13 @@ impl WhirBlockPlan {
         self.groups.len()
     }
 
+    /// Route 2's ladder capacities by group (empty when governance did not
+    /// govern the statement): a test's reading.
+    #[cfg(test)]
+    pub(crate) fn ladder_caps_for_test(&self) -> &[Option<usize>] {
+        &self.ladder_caps
+    }
+
     /// Each table's AIR name, in the statement's table order (the
     /// indices a group lists).
     pub(crate) fn table_names(&self) -> Vec<String> {

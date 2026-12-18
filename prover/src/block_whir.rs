@@ -4821,6 +4821,12 @@ pub(crate) fn trace_block_host_only(
     }
 }
 
+/// Route 2's up-front group-cap choices made in this process ([`Packer::slot_past_cap`]): a
+/// test's count.
+#[cfg(test)]
+pub(crate) static SLOT_UP_FRONT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// A shape-only statement: what a block's prove would state, read off the
 /// host-only trace build ([`trace_block_host_only`]) by the prover's own early
 /// statement ([`early_statement`]: the packer's replay, the slot plan's
@@ -7102,6 +7108,8 @@ impl<'a> Packer<'a, '_> {
         let (bound, kind) = slot_plan::finish_groups_floor(&counts);
         let past = sent + bound + 1 > max;
         if past {
+            #[cfg(test)]
+            SLOT_UP_FRONT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
                 "ROUTE2 SLOT FALLBACK: up front · {sent} groups sent, {kind} alone needs {bound} \
                  finish groups, past the cap of {max} · the rest packed the ordinary way"
