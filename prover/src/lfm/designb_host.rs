@@ -488,7 +488,7 @@ fn derive(
     b2: usize,
     absolute: &[bool],
     mask: &[Vec<bool>; NUM_CHIPS],
-    pub(crate) label: &'static str,
+    label: &'static str,
 ) -> (u128, Vec<u64>, Body) {
     let mut wr: Vec<u64> = Vec::new();
     let mut tmp = Vec::new();
@@ -3662,7 +3662,8 @@ pub(crate) mod tests {
         let mut runtime = Vec::new();
         if r(2) == 0 {
             let big = r(25) == 0;
-            for _ in 0..1 + r(if r(5) == 0 { 30 } else { 6 }) {
+            let ranges = if r(5) == 0 { 30 } else { 6 };
+            for _ in 0..1 + r(ranges) {
                 let c = match r(7) {
                     0 => 1,
                     1 => 1 + r(4),
