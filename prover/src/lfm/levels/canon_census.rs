@@ -36,6 +36,14 @@ struct Spec {
     scales: Vec<f64>,
     tail_scales: Vec<f64>,
     round_rem_log: u32,
+    /// `CANON_ROUND_Q`: the round remainder rounded up to a multiple of 2^q and cut into its
+    /// binary pieces (at most two at q = 17); unset: one table of at least 2^round_rem_log.
+    round_q: Option<u32>,
+    /// `CANON_TAIL=mantissa`: each lean-tail family on its own grid of 2^k, 1.5 x 2^k
+    /// (at most two tables); else one joint scale ladder.
+    tail_mantissa: bool,
+    /// `CANON_TRAIN`: the first blocks whose bodies form the learned set (default 1).
+    train: usize,
     kinds: bool,
 }
 
@@ -54,6 +62,13 @@ fn spec() -> Spec {
         round_rem_log: std::env::var("CANON_ROUND_REM")
             .ok()
             .map_or(18, |v| v.parse().expect("a log")),
+        round_q: std::env::var("CANON_ROUND_Q")
+            .ok()
+            .map(|v| v.parse().expect("a log")),
+        tail_mantissa: std::env::var("CANON_TAIL").is_ok_and(|v| v == "mantissa"),
+        train: std::env::var("CANON_TRAIN")
+            .ok()
+            .map_or(1, |v| v.parse().expect("a count")),
         kinds: std::env::var("CANON_GROUPS").is_ok_and(|v| v == "kinds"),
     }
 }
@@ -249,11 +264,21 @@ fn canon_plan(
         let mut rounds: Vec<usize> = b3l.rounds.iter().copied().filter(|&r| r == full).collect();
         let rem: usize = b3l.rounds.iter().filter(|&&r| r != full).sum();
         if rem > 0 {
-            rounds.push(
-                rem.next_power_of_two()
-                    .max(1 << spec.round_rem_log)
-                    .min(full),
-            );
+            match spec.round_q {
+                Some(q) => {
+                    let r = rem.div_ceil(1 << q) << q;
+                    if r >= full {
+                        rounds.push(full);
+                    } else {
+                        rounds.extend(pieces(r));
+                    }
+                }
+                None => rounds.push(
+                    rem.next_power_of_two()
+                        .max(1 << spec.round_rem_log)
+                        .min(full),
+                ),
+            }
         }
         rounds_desc = format!(
             "{} x 2^{} + {:?}",
@@ -270,7 +295,48 @@ fn canon_plan(
     // The lean tail (heads, muxes, caps, cap reads): one joint tier.
     let mut tail_desc = String::from("-");
     let fams = [chip::B3L, chip::MUX, chip::CAP, chip::CAP_READ];
-    if !b3l.heads.is_empty() && fams.iter().all(|&c| rows.real[c] == 0 || reference.real[c] > 0) {
+    if spec.tail_mantissa && !b3l.heads.is_empty() {
+        use crate::lfm::b3l_tables::{CHUNK_LOG, MIN_CHUNK_LOG, MUX_CHUNK_LOG};
+        let grid = |real: usize, cap_log: u32| -> Vec<usize> {
+            if real == 0 {
+                return Vec::new();
+            }
+            let k = usize::BITS - 1 - real.leading_zeros();
+            let lo = 1usize << k;
+            let c = if real == lo {
+                lo
+            } else if k >= 1 && real <= lo + (lo >> 1) {
+                lo + (lo >> 1)
+            } else {
+                lo << 1
+            };
+            let c = c.max(1 << MIN_CHUNK_LOG);
+            let cap = 1usize << cap_log;
+            let mut out = vec![cap; c / cap];
+            out.extend(pieces(c % cap));
+            out
+        };
+        let (h, m, c, r) = (
+            grid(rows.real[chip::B3L], CHUNK_LOG),
+            grid(rows.real[chip::MUX], MUX_CHUNK_LOG),
+            grid(rows.real[chip::CAP], MUX_CHUNK_LOG),
+            grid(rows.real[chip::CAP_READ], MUX_CHUNK_LOG),
+        );
+        tail_desc = format!(
+            "mantissa heads {:?} muxes {:?} caps {:?} cap_reads {:?}",
+            logs(&h),
+            logs(&m),
+            logs(&c),
+            logs(&r)
+        );
+        // A family with no rows keeps the format's own (empty) list.
+        plan.heads = Some(h);
+        plan.muxes = (rows.real[chip::MUX] > 0).then_some(m);
+        plan.caps = (rows.real[chip::CAP] > 0).then_some(c);
+        plan.cap_reads = (rows.real[chip::CAP_READ] > 0).then_some(r);
+    } else if !b3l.heads.is_empty()
+        && fams.iter().all(|&c| rows.real[c] == 0 || reference.real[c] > 0)
+    {
         let shape_at = |s: f64| {
             let t = |c: usize| (reference.real[c] as f64 * s).ceil() as usize;
             crate::lfm::b3l_tables::B3lShape::of_rows_with_tail(
@@ -321,6 +387,15 @@ fn canon_plan(
         lfm_desc.join(", ")
     );
     (plan, desc)
+}
+
+/// `r`'s binary pieces, largest first.
+fn pieces(r: usize) -> Vec<usize> {
+    (0..usize::BITS)
+        .rev()
+        .map(|b| 1usize << b)
+        .filter(|&p| r & p != 0)
+        .collect()
 }
 
 fn logs(v: &[usize]) -> Vec<u32> {
@@ -461,10 +536,13 @@ fn designb_canon_census() {
     let files = std::env::var("CANON_FILES").expect("CANON_FILES");
     let spec = spec();
     println!(
-        "CANON spec: scales {:?} tail {:?} round_rem_log {} groups {}",
+        "CANON spec: scales {:?} tail {:?} (mantissa {}) round_rem_log {} round_q {:?} train {} groups {}",
         spec.scales,
         spec.tail_scales,
+        spec.tail_mantissa,
         spec.round_rem_log,
+        spec.round_q,
+        spec.train,
         if spec.kinds { "kinds" } else { "greedy" }
     );
     use crate::block_whir::BlockFormat;
@@ -555,6 +633,8 @@ fn designb_canon_census() {
             let mut by_label: HashMap<String, BTreeSet<u128>> = HashMap::new();
             let mut first: BTreeSet<u128> = BTreeSet::new();
             let mut all: BTreeSet<u128> = BTreeSet::new();
+            let mut new_bodies: BTreeSet<u128> = BTreeSet::new();
+            let (mut held, mut held_ok) = (0usize, 0usize);
             for (b, (name, nat, can)) in per.iter().enumerate() {
                 let a = if arm == "natural" { nat } else { can };
                 let Some(l) = a.legs.get(&level) else { continue };
@@ -573,34 +653,40 @@ fn designb_canon_census() {
                     by_label.entry(label.clone()).or_default().insert(*h);
                     all.insert(*h);
                     let known = first.contains(h);
-                    if b > 0 && !known {
+                    if b >= spec.train && !known {
                         missing += 1;
                         missing_instrs += n;
+                        new_bodies.insert(*h);
                     }
                     lines.push(format!(
                         "CANON BODIES {arm} L{level} {name} g{g}: {:032x} {n} instrs{} | {label}",
                         h,
-                        if b > 0 && !known { " NEW" } else { "" }
+                        if b >= spec.train && !known { " NEW" } else { "" }
                     ));
                 }
                 for line in lines {
                     println!("{line}");
                 }
                 println!(
-                    "CANON BODIES {arm} L{level} {name}: group segments {} (child groups {}), not in block 1's set {missing} ({missing_instrs} instrs)",
+                    "CANON BODIES {arm} L{level} {name}: group segments {} (child groups {}), not in the training set {missing} ({missing_instrs} instrs)",
                     groups.len(),
                     labels.len()
                 );
-                if b == 0 {
+                if b < spec.train {
                     first.extend(groups.iter().map(|(_, h, _)| *h));
+                } else {
+                    held += 1;
+                    held_ok += usize::from(missing == 0);
                 }
             }
             let inconsistent = by_label.values().filter(|s| s.len() > 1).count();
             println!(
-                "CANON BODIES {arm} L{level} union: {} distinct group bodies, {} distinct child-group table lists, {} lists with more than one body",
+                "CANON BODIES {arm} L{level} union: {} distinct group bodies, {} distinct child-group table lists, {} lists with more than one body; training bodies {}; held-out blocks {held}, all bodies known {held_ok}, new distinct bodies {}",
                 all.len(),
                 by_label.len(),
-                inconsistent
+                inconsistent,
+                first.len(),
+                new_bodies.len()
             );
         }
     }
