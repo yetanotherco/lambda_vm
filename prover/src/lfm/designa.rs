@@ -1560,3 +1560,558 @@ fn zero_mult(i: &mut Instr) {
         _ => {}
     }
 }
+
+/// Design A9 (cross-tuple store, step 1): over many tuples (`DESIGNA_BLOCKS`, fixed files as
+/// `exact-<block>.bin`), every repeat of the classes in `DESIGNA_CLASSES` (default `KC`, `k` the
+/// last K) normalised as [`norm_part`] does, compared with the class's first body seen (instrs
+/// differing, by kind), and its import table cut into regions: a maximal run of import ordinals
+/// whose shift against the reference body's imports is one value. One line per repeat with the
+/// group index and the plan's `root_start` / `answer_start` of that group, to fit each region's base
+/// as a function of the plan (what the cross-tuple stamp must compute without emitting).
+#[test]
+#[ignore = "design A9 probe: needs TILED_P3_FIXTURES; box CPU only"]
+fn designa_fleet_imports() {
+    let blocks: Vec<u64> = std::env::var("DESIGNA_BLOCKS")
+        .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|_| BLOCKS.to_vec());
+    let classes: Vec<char> = std::env::var("DESIGNA_CLASSES")
+        .unwrap_or_else(|_| "KC".into())
+        .chars()
+        .collect();
+    // Per class: the reference (block, group, normalised instrs, imports).
+    let mut refs: HashMap<char, (u64, usize, Vec<Instr>, Vec<u64>)> = HashMap::new();
+    for &height in &blocks {
+        let plan = plan_of(height);
+        let e = emit_a(&plan, Lits::Site);
+        let keys = keys_of(&e.parts);
+        let front = e.parts.iter().find(|p| p.class == 'f').unwrap();
+        eprintln!(
+            "A9X TUPLE {height}: {} | front instrs {} addrs {} | groups {}",
+            keys.iter().collect::<String>(),
+            front.i1 - front.i0,
+            front.a1 - front.a0,
+            plan.num_groups()
+        );
+        for (pi, (part, &key)) in e.parts.iter().zip(&keys).enumerate() {
+            if !classes.contains(&key) {
+                continue;
+            }
+            let g = pi - 1;
+            let (norm, imports) = norm_part(&e.program, &e.parts, part);
+            let (rb, rg, r_norm, r_imp) = refs
+                .entry(key)
+                .or_insert_with(|| (height, g, norm.clone(), imports.clone()));
+            let (rb, rg) = (*rb, *rg);
+            let line = if norm.len() != r_norm.len() {
+                format!("LENGTH {} vs {}", norm.len(), r_norm.len())
+            } else {
+                let mut kinds: HashMap<String, usize> = HashMap::new();
+                let mut first: Vec<String> = Vec::new();
+                for j in 0..norm.len() {
+                    if norm[j] != r_norm[j] {
+                        let d = format!("{:?}", norm[j]);
+                        let k: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
+                        *kinds.entry(k).or_default() += 1;
+                        if first.len() < 2 {
+                            first.push(format!("@{j}: {} | ref {}", short(&norm[j]), short(&r_norm[j])));
+                        }
+                    }
+                }
+                let mut kinds: Vec<_> = kinds.into_iter().collect();
+                kinds.sort();
+                format!("differ {kinds:?} {}", first.join(" ;; "))
+            };
+            // Regions: runs of import ordinals with one shift against the reference.
+            let regions = if imports.len() == r_imp.len() {
+                let mut out: Vec<(usize, usize, i64)> = Vec::new();
+                for (k, (x, y)) in imports.iter().zip(r_imp.iter()).enumerate() {
+                    let s = *x as i64 - *y as i64;
+                    match out.last_mut() {
+                        Some((_, n, s0)) if *s0 == s => *n += 1,
+                        _ => out.push((k, 1, s)),
+                    }
+                }
+                out.iter()
+                    .map(|(k, n, s)| format!("{k}+{n}:{s}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                format!("IMPORTS {} vs {}", imports.len(), r_imp.len())
+            };
+            eprintln!(
+                "A9X PART {height} g {g} {key} | instrs {} | vs {rb} g {rg}: {line} | own a0-front.a1 {} | \
+                 root_start {} answer_start {} | ref root_start/answer_start of its group n/a | imports {} \
+                 first {:?} | regions {regions}",
+                norm.len(),
+                part.a0 - front.a1,
+                plan.root_start(g),
+                plan.answer_start(g),
+                imports.len(),
+                imports.iter().take(6).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// Design A9 (cross-tuple store, step 2): can a class body's imports be named by the FRONT alone?
+/// Each import of a part (a front cell it reads) gets a name: a front cell the front records by
+/// name (`z`, `alpha`, `beta`, `state[i]`, `carried[i]`, `answers[i]`, `labels[i]`), else a hint
+/// `(arena, index)`, else a computed cell at a fixed distance from the front's start or end. Trained
+/// on the first `DESIGNA_TRAIN` blocks (default 3): per class variant (`K0` / `C0` the first K / C
+/// of a tuple, `K1` / `C1` the others) and import ordinal one name, its index fitted exactly as
+/// `c + a·x + b·T` (`x` one of none, `g`, `root_start(g)`, `answer_start(g)`; `T` one of none, the
+/// tuple's groups `n`, its roots `R`, its answers `A`). Tested on the other blocks: every part's
+/// imports PREDICTED from its tuple's front and plan against the imports its emission read; its
+/// normalised body against the variant's reference with the group-index constant patched; its own
+/// span, hints per arena and cap tags against the reference (what accumulation needs).
+#[test]
+#[ignore = "design A9 probe: needs TILED_P3_FIXTURES; box CPU only"]
+fn designa_fleet_stampeq() {
+    #[derive(Clone, Debug, PartialEq)]
+    enum Sym {
+        Ix { kind: String, idx: i64 },
+        Head { i: usize, slot: usize },
+        Tail { d: usize, slot: usize },
+        /// A computed cell `d` instructions after the writer of a named cell (operand `slot`).
+        Anch { anchor: (&'static str, usize), d: usize, slot: usize },
+        Absent,
+    }
+    #[derive(Clone, Debug)]
+    enum Model {
+        Ix { kind: String, x: u8, a: i64, t: u8, b: i64, c: i64 },
+        Fixed(Sym),
+        Unfit(String),
+    }
+    // A training point: the name, the group's x values [g, rs, as], the tuple's T values [n, R, A]
+    // and the tuple's position (to take differences within a tuple).
+    type Pt = (Sym, [i64; 3], [i64; 3], usize);
+    let blocks: Vec<u64> = std::env::var("DESIGNA_BLOCKS")
+        .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|_| BLOCKS.to_vec());
+    let train: usize = std::env::var("DESIGNA_TRAIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let classes: Vec<char> = std::env::var("DESIGNA_CLASSES")
+        .unwrap_or_else(|_| "KC".into())
+        .chars()
+        .collect();
+    let slots = |i: &Instr| -> Vec<u64> {
+        let mut x = i.clone();
+        let mut v = Vec::new();
+        for_each_addr(&mut x, &mut |a: &mut Addr| v.push(a.0));
+        v
+    };
+    let fit = |pts: &[Pt]| -> Model {
+        let s0 = &pts[0].0;
+        let Sym::Ix { kind, .. } = s0 else {
+            return if pts.iter().all(|p| &p.0 == s0) {
+                Model::Fixed(s0.clone())
+            } else {
+                Model::Unfit(format!("names differ {:?}", pts.iter().map(|p| &p.0).take(3).collect::<Vec<_>>()))
+            };
+        };
+        let mut idx = Vec::new();
+        for p in pts {
+            match &p.0 {
+                Sym::Ix { kind: k, idx: i } if k == kind => idx.push(*i),
+                other => return Model::Unfit(format!("kinds differ {kind} vs {other:?}")),
+            }
+        }
+        for x in 0..4u8 {
+            let xv = |p: &Pt| if x == 0 { 0 } else { p.1[x as usize - 1] };
+            // a from two points of one tuple with different x.
+            let mut a = None;
+            'find: for i in 0..pts.len() {
+                for j in i + 1..pts.len() {
+                    if pts[i].3 == pts[j].3 && xv(&pts[i]) != xv(&pts[j]) {
+                        let (dl, dx) = (idx[j] - idx[i], xv(&pts[j]) - xv(&pts[i]));
+                        if dl % dx == 0 {
+                            a = Some(dl / dx);
+                        }
+                        break 'find;
+                    }
+                }
+            }
+            // No two points of one tuple differ in x: a from any two points (T's term then fitted).
+            if a.is_none() {
+                if let Some((i, j)) = (0..pts.len())
+                    .flat_map(|i| (i + 1..pts.len()).map(move |j| (i, j)))
+                    .find(|&(i, j)| xv(&pts[i]) != xv(&pts[j]))
+                {
+                    let (dl, dx) = (idx[j] - idx[i], xv(&pts[j]) - xv(&pts[i]));
+                    if dl % dx == 0 {
+                        a = Some(dl / dx);
+                    }
+                }
+            }
+            let a = match (x, a) {
+                (0, _) => 0,
+                (_, Some(a)) => a,
+                (_, None) => continue,
+            };
+            let r: Vec<i64> = (0..pts.len()).map(|j| idx[j] - a * xv(&pts[j])).collect();
+            for t in 0..4u8 {
+                let tv = |p: &Pt| if t == 0 { 0 } else { p.2[t as usize - 1] };
+                let b = match (0..pts.len()).find(|&j| tv(&pts[j]) != tv(&pts[0])) {
+                    None => 0,
+                    Some(j) => {
+                        let (dr, dt) = (r[j] - r[0], tv(&pts[j]) - tv(&pts[0]));
+                        if dr % dt != 0 {
+                            continue;
+                        }
+                        dr / dt
+                    }
+                };
+                if t != 0 && b == 0 {
+                    continue;
+                }
+                let c = r[0] - b * tv(&pts[0]);
+                if (0..pts.len()).all(|j| r[j] == c + b * tv(&pts[j])) {
+                    return Model::Ix { kind: kind.clone(), x, a, t, b, c };
+                }
+            }
+        }
+        Model::Unfit(format!(
+            "{kind} idx {:?} x {:?} T {:?}",
+            idx.iter().take(6).collect::<Vec<_>>(),
+            pts.iter().map(|p| p.1).take(6).collect::<Vec<_>>(),
+            pts.iter().map(|p| p.2).take(6).collect::<Vec<_>>()
+        ))
+    };
+    let mut refs: HashMap<String, (u64, usize, Vec<Instr>, u64, Vec<(u32, u32)>, u32)> = HashMap::new();
+    let mut points: HashMap<String, Vec<Vec<Pt>>> = HashMap::new();
+    let mut models: HashMap<String, Vec<Model>> = HashMap::new();
+    let mut tally: HashMap<String, [usize; 6]> = HashMap::new();
+    // Per variant: the reference's class ordinal and, per body position, the learned step of the
+    // ordinal patch family.
+    let mut ref_ord: HashMap<String, i128> = HashMap::new();
+    let mut steps: HashMap<String, HashMap<usize, i128>> = HashMap::new();
+    let mut gpos: HashMap<String, std::collections::HashSet<usize>> = HashMap::new();
+    let mut raw_eq: HashMap<String, (usize, usize)> = HashMap::new();
+    for (bi, &height) in blocks.iter().enumerate() {
+        let testing = bi >= train;
+        if testing && models.is_empty() {
+            let mut vars: Vec<&String> = points.keys().collect();
+            vars.sort();
+            for var in vars {
+                let ms: Vec<Model> = points[var].iter().map(|pts| fit(pts)).collect();
+                let unfit = ms.iter().filter(|m| matches!(m, Model::Unfit(_))).count();
+                eprintln!("A9S MODEL {var}: imports {} unfit {unfit} | {:?}", ms.len(), ms);
+                models.insert(var.clone(), ms);
+            }
+        }
+        let plan = plan_of(height);
+        let _ = super::super::super::whir_block::front_symbols::take();
+        let e = emit_a(&plan, Lits::Site);
+        let named: HashMap<u64, (&'static str, usize)> = super::super::super::whir_block::front_symbols::take()
+            .into_iter()
+            .map(|(n, i, a)| (a, (n, i)))
+            .collect();
+        let by_name: HashMap<(&'static str, usize), u64> = named.iter().map(|(a, k)| (*k, *a)).collect();
+        let keys = keys_of(&e.parts);
+        let front = e.parts.iter().find(|p| p.class == 'f').unwrap();
+        let n = plan.num_groups();
+        let tv = [n as i64, plan.root_start(n) as i64, plan.answer_start(n) as i64];
+        // The front's writers: address -> (instr index, slot) at its first appearance; hints by (arena, index).
+        let mut writer: HashMap<u64, (usize, usize)> = HashMap::new();
+        let mut hints: HashMap<(u32, u32), u64> = HashMap::new();
+        for i in front.i0..front.i1 {
+            let ins = &e.program.instrs[i];
+            if let Instr::Hint { arena, index, out, .. } = ins {
+                hints.insert((*arena, *index), out.0);
+            }
+            for (s, v) in slots(ins).into_iter().enumerate() {
+                writer.entry(v).or_insert((i, s));
+            }
+        }
+        // Every named cell's writer (its first appearance), in program order.
+        let mut anchors: Vec<(usize, (&'static str, usize))> = named
+            .iter()
+            .filter(|(_, (n, _))| matches!(*n, "z" | "alpha" | "beta" | "state"))
+            .filter_map(|(a, k)| writer.get(a).map(|&(i, _)| (i, *k)))
+            .collect();
+        anchors.sort();
+        let anchor_at: HashMap<(&'static str, usize), usize> = anchors.iter().map(|&(i, k)| (k, i)).collect();
+        // The front's Unpack of each cell (its first).
+        let mut unpack_of: HashMap<u64, usize> = HashMap::new();
+        for i in front.i0..front.i1 {
+            if let Instr::Unpack { input, .. } = &e.program.instrs[i] {
+                unpack_of.entry(input.0).or_insert(i);
+            }
+        }
+        let name = |v: u64| -> Sym {
+            if let Some(&(n, i)) = named.get(&v) {
+                return Sym::Ix { kind: n.to_string(), idx: i as i64 };
+            }
+            let Some(&(i, slot)) = writer.get(&v) else { return Sym::Absent };
+            if let Instr::Hint { arena, index, .. } = &e.program.instrs[i] {
+                return Sym::Ix { kind: format!("hint{arena}"), idx: *index as i64 };
+            }
+            if let Instr::Unpack { input, .. } = &e.program.instrs[i]
+                && let Some(&(n, k)) = named.get(&input.0)
+            {
+                return Sym::Ix { kind: format!("unpack.{n}.{slot}"), idx: k as i64 };
+            }
+            // The latest named cell written at or before `i`.
+            let k = anchors.partition_point(|&(w, _)| w <= i);
+            if k > 0 {
+                let (w, a) = anchors[k - 1];
+                return Sym::Anch { anchor: a, d: i - w, slot };
+            }
+            if i - front.i0 < (front.i1 - front.i0) / 2 {
+                Sym::Head { i: i - front.i0, slot }
+            } else {
+                Sym::Tail { d: front.i1 - i, slot }
+            }
+        };
+        let resolve = |m: &Model, xs: [i64; 3]| -> Option<u64> {
+            match m {
+                Model::Ix { kind, x, a, t, b, c } => {
+                    let xv = if *x == 0 { 0 } else { xs[*x as usize - 1] };
+                    let t_ = if *t == 0 { 0 } else { tv[*t as usize - 1] };
+                    let ix = c + a * xv + b * t_;
+                    if let Some(arena) = kind.strip_prefix("hint") {
+                        hints.get(&(arena.parse().ok()?, ix as u32)).copied()
+                    } else if let Some(rest) = kind.strip_prefix("unpack.") {
+                        // The Unpack of the named cell: its operand slot `slot`.
+                        let (n, slot) = rest.rsplit_once('.')?;
+                        let k: &'static str = match n { "state" => "state", "z" => "z", "alpha" => "alpha", "beta" => "beta", "carried" => "carried", "answers" => "answers", "labels" => "labels", _ => return None };
+                        let cell = *by_name.get(&(k, ix as usize))?;
+                        let slot: usize = slot.parse().ok()?;
+                        unpack_of.get(&cell).and_then(|&i| slots(&e.program.instrs[i]).get(slot).copied())
+                    } else {
+                        let k: &'static str = match kind.as_str() {
+                            "z" => "z",
+                            "alpha" => "alpha",
+                            "beta" => "beta",
+                            "state" => "state",
+                            "carried" => "carried",
+                            "answers" => "answers",
+                            "labels" => "labels",
+                            _ => return None,
+                        };
+                        by_name.get(&(k, ix as usize)).copied()
+                    }
+                }
+                Model::Fixed(Sym::Head { i, slot }) => slots(&e.program.instrs[front.i0 + i]).get(*slot).copied(),
+                Model::Fixed(Sym::Tail { d, slot }) => slots(&e.program.instrs[front.i1 - d]).get(*slot).copied(),
+                Model::Fixed(Sym::Anch { anchor, d, slot }) => {
+                    let w = *anchor_at.get(anchor)?;
+                    slots(&e.program.instrs[w + d]).get(*slot).copied()
+                }
+                _ => None,
+            }
+        };
+        let first_of: HashMap<char, usize> = keys.iter().enumerate().rev().map(|(i, &k)| (k, i)).collect();
+        let mut line_vars: Vec<String> = Vec::new();
+        for (pi, (part, &key)) in e.parts.iter().zip(&keys).enumerate() {
+            if !classes.contains(&key) {
+                continue;
+            }
+            let g = pi - 1;
+            let var = format!("{key}{}", if first_of.get(&key) == Some(&pi) { 0 } else { 1 });
+            let (norm, imports) = norm_part(&e.program, &e.parts, part);
+            let mut hc: HashMap<u32, u32> = HashMap::new();
+            let mut tags = 0u32;
+            for ins in &e.program.instrs[part.i0..part.i1] {
+                match ins {
+                    Instr::Hint { arena, .. } => *hc.entry(*arena).or_default() += 1,
+                    Instr::CapTable(_) => tags += 1,
+                    _ => {}
+                }
+            }
+            let mut hcv: Vec<(u32, u32)> = hc.into_iter().collect();
+            hcv.sort();
+            let span = part.a1 - part.a0;
+            let xs = [g as i64, plan.root_start(g) as i64, plan.answer_start(g) as i64];
+            let syms: Vec<Sym> = imports.iter().map(|&o| name(front.a0 + o)).collect();
+            let r = refs.entry(var.clone()).or_insert_with(|| (height, g, norm.clone(), span, hcv.clone(), tags));
+            // The body against the reference, the group-index constant patched (a Const whose
+            // first lane is the reference's g and the part's g, the other lanes equal).
+            // The part's ordinal within its class (0 the class's first part), the reference's.
+            let ord = keys[..pi].iter().filter(|&&k| k == key).count() as i128;
+            let r_ord = *ref_ord.entry(var.clone()).or_insert(ord);
+            let (body, equal) = if norm.len() != r.2.len() {
+                (format!("LENGTH {} vs {}", norm.len(), r.2.len()), false)
+            } else {
+                let mut patched = 0usize;
+                let mut stepped = 0usize;
+                let steps = steps.entry(var.clone()).or_default();
+                let d: Vec<usize> = (0..norm.len())
+                    .filter(|&j| {
+                        if norm[j] == r.2[j] {
+                            return false;
+                        }
+                        if let (Instr::Const { out: o1, value: v1, mult: m1 }, Instr::Const { out: o2, value: v2, mult: m2 }) = (&norm[j], &r.2[j]) {
+                            if o1 == o2 && m1 == m2 && v1[1..] == v2[1..] {
+                                if v1[0] == FE::from(g as u64) && v2[0] == FE::from(r.1 as u64) {
+                                    let gp = gpos.entry(var.clone()).or_default();
+                                    if !testing {
+                                        gp.insert(j);
+                                    }
+                                    if gp.contains(&j) {
+                                        patched += 1;
+                                        return false;
+                                    }
+                                }
+                                // The second patch family: lane 0 moves by a step per class ordinal,
+                                // learned in training, checked in testing.
+                                let dv = canon(v1[0]) as i128 - canon(v2[0]) as i128;
+                                let dj = ord - r_ord;
+                                if dj != 0 && dv % dj == 0 {
+                                    let st = dv / dj;
+                                    match (testing, steps.get(&j)) {
+                                        (false, None) => {
+                                            steps.insert(j, st);
+                                            stepped += 1;
+                                            return false;
+                                        }
+                                        (_, Some(&s0)) if s0 == st => {
+                                            stepped += 1;
+                                            return false;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    })
+                    .collect();
+                let shown: Vec<String> = d.iter().take(2).map(|&j| format!("@{j} {} | ref {}", short(&norm[j]), short(&r.2[j]))).collect();
+                (format!("differ {} after {patched} g patches, {stepped} ordinal steps {}", d.len(), shown.join(" ;; ")), d.is_empty())
+            };
+            let same_shape = span == r.3 && hcv == r.4 && tags == r.5;
+            // RAW STAMPEQ (testing): the reference body denormalised for this part from its
+            // predicted imports, the learned constant patches, its first address, its first hint
+            // index per arena and its first cap tag, compared instruction by instruction with
+            // the emission.
+            if testing && let Some(ms) = models.get(&var) {
+                let pred: Vec<u64> = ms.iter().map(|m| resolve(m, xs).unwrap_or(u64::MAX)).collect();
+                let mut hb: HashMap<u32, u32> = HashMap::new();
+                let mut tb: Option<u32> = None;
+                for ins in &e.program.instrs[part.i0..part.i1] {
+                    match ins {
+                        Instr::Hint { arena, index, .. } => {
+                            hb.entry(*arena).or_insert(*index);
+                        }
+                        Instr::CapTable(t) => {
+                            tb.get_or_insert(t.tag);
+                        }
+                        _ => {}
+                    }
+                }
+                let earlier: Vec<&Part> = e.parts[..pi].iter().filter(|p| p.class != 'f' && p.class != 't').collect();
+                let gp = gpos.get(&var).cloned().unwrap_or_default();
+                let st = steps.get(&var).cloned().unwrap_or_default();
+                let mut bad = 0usize;
+                let mut first = String::new();
+                for (j, ins) in r.2.iter().enumerate() {
+                    let mut x = ins.clone();
+                    match &mut x {
+                        Instr::Hint { arena, index, .. } => *index = index.wrapping_add(*hb.get(arena).unwrap_or(&0)),
+                        Instr::CapTable(t) => t.tag = t.tag.wrapping_add(tb.unwrap_or(0)),
+                        Instr::Const { value, .. } => {
+                            if gp.contains(&j) {
+                                value[0] = FE::from(g as u64);
+                            } else if let Some(s) = st.get(&j) {
+                                value[0] = FE::from((canon(value[0]) as i128 + (ord - r_ord) * s) as u64);
+                            }
+                        }
+                        _ => {}
+                    }
+                    for_each_addr(&mut x, &mut |a: &mut Addr| {
+                        let v = a.0;
+                        a.0 = match v >> 62 {
+                            1 => part.a0 + (v & ((1 << 62) - 1)),
+                            2 => pred.get((v & ((1 << 62) - 1)) as usize).copied().unwrap_or(u64::MAX),
+                            3 => {
+                                let class = ((v >> 40) & 0xff) as u8 as char;
+                                let off = v & ((1 << 40) - 1);
+                                earlier.iter().rev().find(|p| p.class == class).map_or(u64::MAX, |p| p.a0 + off)
+                            }
+                            _ => v,
+                        };
+                    });
+                    if x != e.program.instrs[part.i0 + j] {
+                        bad += 1;
+                        if first.is_empty() {
+                            first = format!("@{j} stamped {} | emitted {}", short(&x), short(&e.program.instrs[part.i0 + j]));
+                        }
+                    }
+                }
+                let t = raw_eq.entry(var.clone()).or_default();
+                t.0 += 1;
+                if bad == 0 && norm.len() == r.2.len() {
+                    t.1 += 1;
+                } else {
+                    eprintln!("A9S RAW {height} g {g} {var}: {bad} instructions differ {first}");
+                }
+            }
+            if !testing {
+                let per = points.entry(var.clone()).or_default();
+                if per.is_empty() {
+                    per.resize(syms.len(), Vec::new());
+                }
+                if per.len() == syms.len() {
+                    for (k, s) in syms.iter().enumerate() {
+                        per[k].push((s.clone(), xs, tv, bi));
+                    }
+                }
+                line_vars.push(format!("{var}@{g}"));
+                continue;
+            }
+            let t = tally.entry(var.clone()).or_default();
+            t[0] += 1;
+            let Some(ms) = models.get(&var) else {
+                eprintln!("A9S PART {height} g {g} {var}: no model");
+                continue;
+            };
+            let mut bad: Vec<String> = Vec::new();
+            if ms.len() != imports.len() {
+                bad.push(format!("IMPORTS {} vs model {}", imports.len(), ms.len()));
+            } else {
+                for (k, (m, &o)) in ms.iter().zip(&imports).enumerate() {
+                    let p = resolve(m, xs);
+                    if p != Some(front.a0 + o) {
+                        bad.push(format!("#{k} {:?} predicted {:?} read {} ({:?})", m, p.map(|v| v as i64 - front.a0 as i64), o, syms[k]));
+                    }
+                }
+            }
+            if bad.is_empty() {
+                t[1] += 1;
+            }
+            if equal {
+                t[2] += 1;
+            }
+            if same_shape {
+                t[3] += 1;
+            }
+            if bad.is_empty() && equal && same_shape {
+                t[4] += 1;
+            }
+            eprintln!(
+                "A9S PART {height} g {g} {var} | imports {} predicted {} | body vs {} g {}: {body} | span {span} hints {hcv:?} tags {tags} same-shape {same_shape} | {}",
+                imports.len(),
+                if bad.is_empty() { "ALL".to_string() } else { format!("{} BAD", bad.len()) },
+                r.0,
+                r.1,
+                bad.iter().take(3).cloned().collect::<Vec<_>>().join(" ;; ")
+            );
+        }
+        if !testing {
+            eprintln!("A9S TRAIN {height}: n {} R {} A {} | {}", tv[0], tv[1], tv[2], line_vars.join(" "));
+        }
+    }
+    let mut rv: Vec<_> = raw_eq.iter().collect();
+    rv.sort();
+    for (var, (n, ok)) in rv {
+        eprintln!("A9S RAW STAMPEQ {var}: {ok} of {n} parts EQUAL instruction for instruction");
+    }
+    let mut vars: Vec<_> = tally.iter().collect();
+    vars.sort();
+    for (var, t) in vars {
+        eprintln!(
+            "A9S SUMMARY {var}: tested {} | imports all predicted {} | body equal (g patched) {} | same span/hints/tags {} | ALL THREE {}",
+            t[0], t[1], t[2], t[3], t[4]
+        );
+    }
+}

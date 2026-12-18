@@ -3192,7 +3192,7 @@ impl WhirBlockPlan {
         keys
     }
 
-    pub(super) fn root_start(&self, g: usize) -> usize {
+    pub(crate) fn root_start(&self, g: usize) -> usize {
         self.frame.stack_layouts[..g]
             .iter()
             .map(|layout| self.trees(layout).len())
@@ -3202,7 +3202,7 @@ impl WhirBlockPlan {
     /// Where group `g`'s first commit-time answer sits: one a stacked
     /// polynomial of every group before it (route 2's front at data shape:
     /// [`Self::answer_slots`] of every group before it).
-    fn answer_start(&self, g: usize) -> usize {
+    pub(crate) fn answer_start(&self, g: usize) -> usize {
         (0..g).map(|k| self.answer_slots(k)).sum()
     }
 
@@ -6127,6 +6127,26 @@ fn emit_leaf_front(
         }
         _ => None,
     };
+    // Design A9 (probe): the front's computed cells by name, for the cross-tuple import names.
+    #[cfg(test)]
+    {
+        let f = &front;
+        front_symbols::push("z", 0, f.z.0.0);
+        front_symbols::push("alpha", 0, f.alpha.0.0);
+        front_symbols::push("beta", 0, f.beta.0.0);
+        for (i, c) in f.state.cells().iter().enumerate() {
+            front_symbols::push("state", i, c.0.0);
+        }
+        for (i, c) in f.carried.iter().enumerate() {
+            front_symbols::push("carried", i, c.0.0);
+        }
+        for (i, c) in f.answers.iter().enumerate() {
+            front_symbols::push("answers", i, c.0.0);
+        }
+        for (i, c) in r2_labels.iter().flatten().enumerate() {
+            front_symbols::push("labels", i, c.0.0);
+        }
+    }
     Ok(LeafFront {
         front,
         arena,
@@ -14031,6 +14051,21 @@ pub(crate) mod designa_runtime_index {
     }
     pub(crate) fn on() -> bool {
         ON.with(Cell::get)
+    }
+}
+
+/// Design A9 (probe): the leaf front's named computed cells `(name, index, address)`.
+#[cfg(test)]
+pub(crate) mod front_symbols {
+    use std::cell::RefCell;
+    thread_local! {
+        static S: RefCell<Vec<(&'static str, usize, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+    pub(crate) fn push(name: &'static str, i: usize, a: u64) {
+        S.with(|s| s.borrow_mut().push((name, i, a)));
+    }
+    pub(crate) fn take() -> Vec<(&'static str, usize, u64)> {
+        S.with(|s| std::mem::take(&mut *s.borrow_mut()))
     }
 }
 
