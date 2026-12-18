@@ -32,12 +32,17 @@ use crate::tables::types::{FE, FEE, GoldilocksField};
 use math::field::traits::IsPrimeField;
 
 const NONE: u32 = u32::MAX;
+thread_local! {
+    /// The last emitted plan's prepared-columns line (a report).
+    static PREP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
 const W_LOCAL: u32 = 0;
 const W_B3: u32 = 1;
 const W_B2: u32 = 2;
 const W_EXT0: u32 = 3;
 const L0: u64 = 1 << 40;
 const X0: u64 = 1 << 42;
+const SPAN: u64 = 1 << 24;
 const CHIP_NAMES: [&str; NUM_CHIPS] = [
     "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX", "CAP",
     "CAP_READ", "B2L",
@@ -71,6 +76,8 @@ pub(crate) struct Entry {
     body: u128,
     first_seg: usize,
     count: u32,
+    /// Repeat `q` is segment `first_seg + q·seg_stride`.
+    seg_stride: u32,
     base: Vec<u64>,
     stride: Vec<i64>,
 }
@@ -83,7 +90,9 @@ pub(crate) struct Schedule {
     seg_body: Vec<u128>,
 }
 
-type Rom = Mutex<HashMap<u128, Arc<Body>>>;
+type Rom = Mutex<HashMap<u128, Option<Arc<Body>>>>;
+/// Scopes larger than this are always cut (never one body).
+const NODE_CAP: usize = 2_000_000;
 
 /// The multiplicity columns per chip (the columns the B1 change takes out of the digest).
 fn mult_mask() -> [Vec<bool>; NUM_CHIPS] {
@@ -225,13 +234,17 @@ impl H2 {
 }
 
 /// Relocates `seg`'s addresses: own writes to `L0 + dl + (a − a_lo)`, absolute ones kept, the rest
-/// to `X0 + dx + slot` (slots by first appearance, recorded in `ext` on the first call).
+/// to `X0 + dx + slot·SPAN + offset`: an outside address one past an outside address the segment
+/// already read joins that address's slot at the next offset (a contiguous run read is one word);
+/// any other opens a slot whose word is the address. Slots by first appearance, recorded in `ext`
+/// on the first call; the offsets are part of the body.
+#[allow(clippy::too_many_arguments)]
 fn relocate(
     seg: &[Instr],
     wr: &[u64],
     a_lo: u64,
     absolute: &[bool],
-    ext_map: &mut HashMap<u64, u64>,
+    slots: &mut HashMap<u64, (u64, u64)>,
     ext: &mut Vec<u64>,
     dl: u64,
     dx: u64,
@@ -245,11 +258,22 @@ fn relocate(
             } else if a == 0 || absolute.get(a as usize).copied().unwrap_or(false) {
                 a
             } else {
-                let k = *ext_map.entry(a).or_insert_with(|| {
-                    ext.push(a);
-                    (ext.len() - 1) as u64
-                });
-                X0 + dx + k
+                let (k, off) = match slots.get(&a) {
+                    Some(&ko) => ko,
+                    None => {
+                        let ko = match a.checked_sub(1).and_then(|p| slots.get(&p)) {
+                            Some(&(k, o)) if o + 1 < SPAN => (k, o + 1),
+                            _ => {
+                                ext.push(a);
+                                ((ext.len() - 1) as u64, 0)
+                            }
+                        };
+                        slots.insert(a, ko);
+                        ko
+                    }
+                };
+                assert!(k < (1 << 18), "outside slots");
+                X0 + dx + k * SPAN + off
             };
         });
     }
@@ -257,6 +281,7 @@ fn relocate(
 }
 
 /// A segment's body template, digest and words.
+#[allow(clippy::too_many_arguments)]
 fn derive(
     seg: &[Instr],
     b3: usize,
@@ -309,7 +334,7 @@ fn derive(
             let (v, wd) = match vb.wrapping_sub(va) {
                 0 => (va, NONE),
                 1 => (va - L0, W_LOCAL),
-                2 => (0, W_EXT0 + (va - X0) as u32),
+                2 => ((va - X0) % SPAN, W_EXT0 + ((va - X0) / SPAN) as u32),
                 4 => (va, W_B3),
                 8 => (va, W_B2),
                 d => panic!("{label}: chip {c} col {col}: a cell moved by {d}, not a word"),
@@ -369,6 +394,39 @@ fn emit(
         false,
     )?;
     let plan_s = t.elapsed().as_secs_f64();
+    // The base proof's prepared (fixed) columns: what binding their roots costs the host.
+    let split = super::whir_block::take_plan_split().unwrap_or_default();
+    let names = plan.table_names();
+    let (mut stacks, mut dec, mut pages, mut cells, mut dec_cells) = (0usize, 0usize, 0usize, 0u64, 0u64);
+    let mut heights: HashMap<(String, usize, usize), usize> = HashMap::new();
+    for p in plan.prepared() {
+        stacks += 1;
+        for (i, &(_, air, prefix)) in p.tables.iter().enumerate() {
+            let c = (1u64 << p.vars[i]) * prefix as u64;
+            cells += c;
+            let name = names.get(air).cloned().unwrap_or_default();
+            if name.contains("DECODE") {
+                dec += 1;
+                dec_cells += c;
+            } else {
+                pages += 1;
+            }
+            *heights.entry((name, p.vars[i], prefix)).or_default() += 1;
+        }
+    }
+    let mut hv: Vec<_> = heights.into_iter().collect();
+    hv.sort();
+    PREP.with(|x| {
+        *x.borrow_mut() = format!(
+            "base fixed columns {:.3}s (plan {plan_s:.3}s) | prepared stacks {stacks}, decode tables {dec} \
+             ({dec_cells} cells), page tables {pages}, prepared cells {cells} | (air, vars, cols) x n: {}",
+            split[2],
+            hv.iter()
+                .map(|((n, v, c), k)| format!("{n}/{v}/{c}x{k}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    });
     let t = Instant::now();
     let mut b = plan.closed_block_builder();
     if !b.uniform_literals() {
@@ -412,6 +470,7 @@ pub(crate) fn schedule_of(
     statement: &crate::block_whir::OwnedBlockStatement,
     rom: &Rom,
     mask: &[Vec<bool>; NUM_CHIPS],
+    hier: bool,
 ) -> Result<Derived, String> {
     let (instrs, marks, plan_s, emit_s) = emit(elf, statement)?;
     let t = Instant::now();
@@ -436,79 +495,281 @@ pub(crate) fn schedule_of(
             absolute[out.0 as usize] = true;
         }
     }
-    // B3L / B2L rows before each segment.
-    let mut firsts = Vec::with_capacity(segs.len());
-    let (mut b3, mut b2, mut at) = (0usize, 0usize, 0usize);
-    for &(lo, _, _, _) in &segs {
-        for ins in &instrs[at..lo] {
-            match ins {
-                Instr::B3l(_) => b3 += 1,
-                Instr::B2l(_) => b2 += 1,
-                _ => {}
-            }
+    // B3L / B2L rows before every instruction.
+    let mut pre3 = Vec::with_capacity(instrs.len() + 1);
+    let mut pre2 = Vec::with_capacity(instrs.len() + 1);
+    let (mut b3, mut b2) = (0u32, 0u32);
+    for ins in &instrs {
+        pre3.push(b3);
+        pre2.push(b2);
+        match ins {
+            Instr::B3l(_) => b3 += 1,
+            Instr::B2l(_) => b2 += 1,
+            _ => {}
         }
-        at = lo;
-        firsts.push((b3, b2));
+    }
+    pre3.push(b3);
+    pre2.push(b2);
+    // Outside reads: grouping them by producer segment was measured to split bodies (576 -> 49,588
+    // on 25481021: the offsets inside a producer vary per instance); a contiguous run is one word.
+    // The scope tree.
+    struct Node {
+        lo: usize,
+        hi: usize,
+        label: &'static str,
+        kids: Vec<usize>,
+    }
+    let mut nodes = vec![Node {
+        lo: 0,
+        hi: instrs.len(),
+        label: "root",
+        kids: Vec::new(),
+    }];
+    let mut stack = vec![0usize];
+    for &(pos, label, enter) in &marks {
+        if enter {
+            let id = nodes.len();
+            nodes.push(Node {
+                lo: pos,
+                hi: pos,
+                label,
+                kids: Vec::new(),
+            });
+            let parent = *stack.last().unwrap();
+            nodes[parent].kids.push(id);
+            stack.push(id);
+        } else {
+            let id = stack.pop().ok_or("unbalanced scopes")?;
+            nodes[id].hi = pos;
+        }
     }
     let new = Mutex::new((0usize, 0u64));
-    let per: Vec<(u128, Vec<u64>)> = segs
-        .par_iter()
-        .zip(firsts.par_iter())
-        .map(|(&(lo, hi, label, _), &(b3, b2))| {
-            let (h, words, body) = derive(&instrs[lo..hi], b3, b2, &absolute, mask, label);
+    let der = |lo: usize, hi: usize, label: &'static str| {
+        derive(
+            &instrs[lo..hi],
+            pre3[lo] as usize,
+            pre2[lo] as usize,
+            &absolute,
+            mask,
+            label,
+        )
+    };
+    let leaf = |lo: usize, hi: usize, label: &'static str| -> (usize, u128, Vec<u64>) {
+        let (h, words, body) = der(lo, hi, label);
+        let mut r = rom.lock().unwrap();
+        if !matches!(r.get(&h), Some(Some(_))) {
+            let mut n = new.lock().unwrap();
+            n.0 += 1;
+            n.1 += body.n_instrs as u64;
+            r.insert(h, Some(Arc::new(body)));
+        }
+        (lo, h, words)
+    };
+    // Hierarchical: a scope whose whole template is known (seen before, in this block or an
+    // earlier one) is one segment; otherwise it is registered and cut into its scopes and gaps.
+    fn visit<'a>(
+        id: usize,
+        nodes: &[Node],
+        hier: bool,
+        rom: &Rom,
+        der: &(dyn Fn(usize, usize, &'static str) -> (u128, Vec<u64>, Body) + Sync),
+        leaf: &(dyn Fn(usize, usize, &'static str) -> (usize, u128, Vec<u64>) + Sync),
+        new: &Mutex<(usize, u64)>,
+        _p: std::marker::PhantomData<&'a ()>,
+    ) -> Vec<(usize, u128, Vec<u64>)> {
+        let n = &nodes[id];
+        if n.hi == n.lo {
+            return Vec::new();
+        }
+        if n.kids.is_empty() {
+            return vec![leaf(n.lo, n.hi, n.label)];
+        }
+        if hier && id != 0 && n.hi - n.lo <= NODE_CAP {
+            let (h, words, body) = der(n.lo, n.hi, n.label);
             let mut r = rom.lock().unwrap();
-            if !r.contains_key(&h) {
-                let mut n = new.lock().unwrap();
-                n.0 += 1;
-                n.1 += body.n_instrs as u64;
-                r.insert(h, Arc::new(body));
-            }
-            (h, words)
-        })
-        .collect();
-    // Entries: runs of one body with affine words.
-    let mut entries = Vec::new();
-    let mut words_total = 0u64;
-    let mut s = 0usize;
-    while s < per.len() {
-        let (h, w0) = &per[s];
-        let mut count = 1usize;
-        let mut stride: Vec<i64> = vec![0; w0.len()];
-        if s + 1 < per.len() && per[s + 1].0 == *h {
-            stride = per[s + 1]
-                .1
-                .iter()
-                .zip(w0)
-                .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
-                .collect();
-            count = 2;
-            while s + count < per.len()
-                && per[s + count].0 == *h
-                && per[s + count].1.iter().zip(w0).zip(&stride).all(|((b, a), d)| {
-                    (*b as i64).wrapping_sub(*a as i64) == d.wrapping_mul(count as i64)
-                })
-            {
-                count += 1;
-            }
-            if count == 2 {
-                // Keep it; a two-run is affine by construction.
+            match r.get(&h) {
+                Some(Some(_)) => return vec![(n.lo, h, words)],
+                Some(None) => {
+                    let mut c = new.lock().unwrap();
+                    c.0 += 1;
+                    c.1 += body.n_instrs as u64;
+                    r.insert(h, Some(Arc::new(body)));
+                    return vec![(n.lo, h, words)];
+                }
+                None => {
+                    r.insert(h, None);
+                }
             }
         }
-        words_total += w0.len() as u64;
-        entries.push(Entry {
-            body: *h,
-            first_seg: s,
-            count: count as u32,
-            base: w0.clone(),
-            stride,
-        });
-        s += count;
+        let kids: Vec<Vec<(usize, u128, Vec<u64>)>> = n
+            .kids
+            .par_iter()
+            .map(|&k| visit(k, nodes, hier, rom, der, leaf, new, std::marker::PhantomData))
+            .collect();
+        let mut out = Vec::new();
+        let mut at = n.lo;
+        for (&k, ko) in n.kids.iter().zip(kids) {
+            let kn = &nodes[k];
+            if kn.hi == kn.lo {
+                continue;
+            }
+            if kn.lo > at {
+                out.push(leaf(at, kn.lo, n.label));
+            }
+            out.extend(ko);
+            at = kn.hi;
+        }
+        if n.hi > at {
+            out.push(leaf(at, n.hi, n.label));
+        }
+        out
+    }
+    // Leaves: the innermost scopes and the gaps between them (no composite bodies: measured, a
+    // composite body costs its cells at every point and most repeat only twice).
+    let per: Vec<(usize, u128, Vec<u64>)> =
+        visit(0, &nodes, false, rom, &der, &leaf, &new, std::marker::PhantomData);
+    debug_assert!(per.windows(2).all(|w| w[0].0 < w[1].0));
+    let seg_lo: Vec<usize> = per.iter().map(|p| p.0).collect();
+    let per: Vec<(u128, Vec<u64>)> = per.into_iter().map(|p| (p.1, p.2)).collect();
+    let segs_n = per.len();
+    // Each scope's leaf range and key (its leaves' bodies in order).
+    let range = |lo: usize, hi: usize| {
+        (
+            seg_lo.partition_point(|&x| x < lo),
+            seg_lo.partition_point(|&x| x < hi),
+        )
+    };
+    let keyed: Vec<(usize, usize, u128)> = nodes
+        .par_iter()
+        .map(|n| {
+            let (a, b) = range(n.lo, n.hi);
+            let mut h = H2::new();
+            for p in &per[a..b] {
+                h.u(p.0 as u64);
+                h.u((p.0 >> 64) as u64);
+            }
+            (a, b, h.fin())
+        })
+        .collect();
+    // Entries. Hierarchical (transposed): a run of sibling scopes with one key is laid out position
+    // by position, one entry per position over the run (count = run length, segment stride = the
+    // scope's leaves); everything else is cut into runs of one body with affine words.
+    let mut entries = Vec::new();
+    let mut words_total = 0u64;
+    let affine_runs = |idx: &[usize], seg_stride: usize, out: &mut Vec<Entry>, wt: &mut u64| {
+        let mut i = 0usize;
+        while i < idx.len() {
+            let (h, w0) = &per[idx[i]];
+            let mut count = 1usize;
+            let mut stride: Vec<i64> = vec![0; w0.len()];
+            if i + 1 < idx.len() && per[idx[i + 1]].0 == *h {
+                stride = per[idx[i + 1]]
+                    .1
+                    .iter()
+                    .zip(w0)
+                    .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
+                    .collect();
+                count = 2;
+                while i + count < idx.len()
+                    && per[idx[i + count]].0 == *h
+                    && per[idx[i + count]].1.iter().zip(w0).zip(&stride).all(|((b, a), d)| {
+                        (*b as i64).wrapping_sub(*a as i64) == d.wrapping_mul(count as i64)
+                    })
+                {
+                    count += 1;
+                }
+            }
+            *wt += w0.len() as u64;
+            out.push(Entry {
+                body: *h,
+                first_seg: idx[i],
+                count: count as u32,
+                seg_stride: if count > 1 { seg_stride as u32 } else { 1 },
+                base: w0.clone(),
+                stride,
+            });
+            i += count;
+        }
+    };
+    if !hier {
+        let all: Vec<usize> = (0..per.len()).collect();
+        affine_runs(&all, 1, &mut entries, &mut words_total);
+    } else {
+        // Items of a scope: its child scopes and the leaves between them, in order.
+        fn plan(
+            id: usize,
+            nodes: &[Node],
+            keyed: &[(usize, usize, u128)],
+            per: &[(u128, Vec<u64>)],
+            affine_runs: &dyn Fn(&[usize], usize, &mut Vec<Entry>, &mut u64),
+            out: &mut Vec<Entry>,
+            wt: &mut u64,
+        ) {
+            let (a, b, _) = keyed[id];
+            // (leaf lo, leaf hi, key, child scope)
+            let mut items: Vec<(usize, usize, u128, Option<usize>)> = Vec::new();
+            let mut at = a;
+            for &k in &nodes[id].kids {
+                let (ka, kb, kk) = keyed[k];
+                if kb == ka {
+                    continue;
+                }
+                for s in at..ka {
+                    items.push((s, s + 1, per[s].0, None));
+                }
+                items.push((ka, kb, kk, Some(k)));
+                at = kb;
+            }
+            for s in at..b {
+                items.push((s, s + 1, per[s].0, None));
+            }
+            let mut i = 0usize;
+            while i < items.len() {
+                let (lo, hi, key, kid) = items[i];
+                let n = hi - lo;
+                let mut j = i + 1;
+                while j < items.len() && items[j].2 == key && items[j].1 - items[j].0 == n {
+                    j += 1;
+                }
+                let r = j - i;
+                if r >= 2 && n > 1 {
+                    for pos in 0..n {
+                        let idx: Vec<usize> = (0..r).map(|q| lo + pos + q * n).collect();
+                        affine_runs(&idx, n, out, wt);
+                    }
+                } else if r >= 2 {
+                    let idx: Vec<usize> = (lo..lo + r).collect();
+                    affine_runs(&idx, 1, out, wt);
+                } else if let Some(k) = kid {
+                    plan(k, nodes, keyed, per, affine_runs, out, wt);
+                } else {
+                    affine_runs(&[lo], 1, out, wt);
+                }
+                i = j;
+            }
+        }
+        plan(0, &nodes, &keyed, &per, &affine_runs, &mut entries, &mut words_total);
+    }
+    // Every segment in exactly one entry instance.
+    {
+        let mut seen = vec![false; per.len()];
+        for e in &entries {
+            for q in 0..e.count as usize {
+                let s = e.first_seg + q * e.seg_stride as usize;
+                if std::mem::replace(&mut seen[s], true) {
+                    return Err(format!("segment {s} in two entries"));
+                }
+            }
+        }
+        if seen.iter().any(|x| !x) {
+            return Err("a segment in no entry".into());
+        }
     }
     let tpl_s = t.elapsed().as_secs_f64();
     let r = rom.lock().unwrap();
     let mut rows = [0usize; NUM_CHIPS];
     for e in &entries {
-        let b = &r[&e.body];
+        let b = r[&e.body].as_ref().expect("a used body is held");
         for c in 0..NUM_CHIPS {
             rows[c] += b.rows[c] as usize * e.count as usize;
         }
@@ -525,7 +786,7 @@ pub(crate) fn schedule_of(
         plan_s,
         emit_s,
         tpl_s,
-        segs: segs.len(),
+        segs: segs_n,
         words_total,
         new_bodies,
         new_instrs,
@@ -558,37 +819,42 @@ fn bits_desc(r: usize) -> Vec<(usize, usize)> {
 
 /// Every chip's pages, largest first (each page aligned to its size).
 fn layout(entries: &[Entry], rom: &HashMap<u128, Arc<Body>>) -> Vec<Vec<Page>> {
-    let mut out: Vec<Vec<Page>> = vec![Vec::new(); NUM_CHIPS];
-    for (ei, e) in entries.iter().enumerate() {
-        let b = &rom[&e.body];
-        for c in 0..NUM_CHIPS {
-            let r = b.rows[c] as usize;
-            if r == 0 {
-                continue;
-            }
-            for (start, d) in bits_desc(r) {
-                for (q0, k) in bits_desc(e.count as usize) {
-                    out[c].push(Page {
-                        e: ei as u32,
-                        d: d as u8,
-                        k: k as u8,
-                        start: start as u32,
-                        q0: q0 as u32,
-                        offset: 0,
-                    });
+    let bodies: Vec<&Body> = entries.iter().map(|e| &*rom[&e.body]).collect();
+    (0..NUM_CHIPS)
+        .into_par_iter()
+        .map(|c| {
+            // Largest first, stable: a bucket per page size.
+            let mut buckets: Vec<Vec<Page>> = vec![Vec::new(); 64];
+            for (ei, e) in entries.iter().enumerate() {
+                let r = bodies[ei].rows[c] as usize;
+                if r == 0 {
+                    continue;
+                }
+                for (start, d) in bits_desc(r) {
+                    for (q0, k) in bits_desc(e.count as usize) {
+                        buckets[63 - (k + d)].push(Page {
+                            e: ei as u32,
+                            d: d as u8,
+                            k: k as u8,
+                            start: start as u32,
+                            q0: q0 as u32,
+                            offset: 0,
+                        });
+                    }
                 }
             }
-        }
-    }
-    for pages in &mut out {
-        pages.sort_by_key(|p| std::cmp::Reverse(p.k as u32 + p.d as u32));
-        let mut at = 0u64;
-        for p in pages.iter_mut() {
-            p.offset = at;
-            at += 1u64 << (p.k + p.d);
-        }
-    }
-    out
+            let mut pages = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
+            let mut at = 0u64;
+            for b in buckets {
+                for mut p in b {
+                    p.offset = at;
+                    at += 1u64 << (p.k + p.d);
+                    pages.push(p);
+                }
+            }
+            pages
+        })
+        .collect()
 }
 
 fn log2_ceil(n: usize) -> usize {
@@ -683,17 +949,54 @@ fn eval_chip(
         .into_par_iter()
         .map(|d| multilinear::eq::eq_evals(&r[n - d..]))
         .collect();
-    keys.par_iter()
-        .map(|((body, start, d), pis)| {
-            let b = &rom[body];
-            let ps = piece_sums(b, c, *start as usize, *d as usize, &eqs[*d as usize]);
+    // eq(top, page) by two table lookups: the top `half` coordinates once, the rest per page size.
+    let half = n / 2;
+    let hi_tab = multilinear::eq::eq_evals(&r[..half]);
+    let tops: Vec<Vec<FEE>> = (0..=n)
+        .into_par_iter()
+        .map(|s| {
+            let h = n - s;
+            if h == 0 {
+                vec![FEE::one()]
+            } else if h <= half {
+                multilinear::eq::eq_evals(&r[..h])
+            } else {
+                multilinear::eq::eq_evals(&r[half..h])
+            }
+        })
+        .collect();
+    let top_of = |s: usize, idx: u64| -> FEE {
+        let h = n - s;
+        if h == 0 {
+            FEE::one()
+        } else if h <= half {
+            tops[s][idx as usize].clone()
+        } else {
+            let lo_bits = h - half;
+            &hi_tab[(idx >> lo_bits) as usize] * &tops[s][(idx & ((1u64 << lo_bits) - 1)) as usize]
+        }
+    };
+    let sums: Vec<PieceSums> = keys
+        .par_iter()
+        .map(|((body, start, d), _)| {
+            piece_sums(&rom[body], c, *start as usize, *d as usize, &eqs[*d as usize])
+        })
+        .collect();
+    let work: Vec<(usize, &[usize])> = keys
+        .iter()
+        .enumerate()
+        .flat_map(|(ki, (_, pis))| pis.chunks(1024).map(move |ch| (ki, ch)))
+        .collect();
+    work.par_iter()
+        .map(|&(ki, pis)| {
+            let ps = &sums[ki];
             let mut a = FEE::zero();
             let mut acc = vec![FEE::zero(); ps.pairs.len()];
             for &pi in pis {
                 let p = &pages[pi];
                 let (k, d) = (p.k as usize, p.d as usize);
                 let h = n - k - d;
-                let top = eq_bits(&r[..h], p.offset >> (k + d));
+                let top = top_of(k + d, p.offset >> (k + d));
                 let mid = &r[h..h + k];
                 let mut index = FEE::from(p.q0 as u64);
                 let mut weight = FE::one();
@@ -748,7 +1051,7 @@ fn reference_chip(
             let mut out = vec![FEE::zero(); w];
             let rows_d = 1usize << p.d;
             for q in 0..(1usize << p.k) {
-                let seg = e.first_seg + p.q0 as usize + q;
+                let seg = e.first_seg + (p.q0 as usize + q) * e.seg_stride as usize;
                 let base_row = seg_first[seg] + p.start as usize;
                 for j in 0..rows_d {
                     let i = p.offset as usize + q * rows_d + j;
@@ -832,16 +1135,17 @@ mod tests {
         mask: &[Vec<bool>; NUM_CHIPS],
         gate: &RwLock<()>,
         pools: &(rayon::ThreadPool, rayon::ThreadPool),
+        hier: bool,
     ) -> Out {
         let st = statement_of(path);
         let heavy = gate.read().unwrap();
-        let d = schedule_of(elf, &st, rom, mask).expect("schedule_of");
+        let d = schedule_of(elf, &st, rom, mask, hier).expect("schedule_of");
         let romg = rom.lock().unwrap();
         let romv: HashMap<u128, Arc<Body>> = d
             .sched
             .entries
             .iter()
-            .map(|e| (e.body, romg[&e.body].clone()))
+            .map(|e| (e.body, romg[&e.body].clone().expect("a used body is held")))
             .collect();
         drop(romg);
         let entries = &d.sched.entries;
@@ -883,6 +1187,7 @@ mod tests {
         let widths: Vec<usize> = (0..NUM_CHIPS).map(|c| real[c].width).collect();
         let eval_all = |pages: &[Vec<Page>], entries: &[Entry], romv: &HashMap<u128, Arc<Body>>| {
             (0..NUM_CHIPS)
+                .into_par_iter()
                 .map(|c| {
                     if pages[c].is_empty() {
                         vec![FEE::zero(); widths[c]]
@@ -1037,6 +1342,7 @@ mod tests {
             bad_chips.join(",")
         );
         println!("{line}");
+        println!("DBH PREPARED {block}: {}", PREP.with(|x| x.borrow().clone()));
         Out {
             block,
             line,
@@ -1066,6 +1372,8 @@ mod tests {
             })
             .collect();
         let mask = mult_mask();
+        // `DBH_FLAT=1`: the innermost-scope schedule only (no scope is one entry).
+        let hier = std::env::var("DBH_FLAT").map_or(true, |v| v != "1");
         let evaluated: Vec<String> = (0..NUM_CHIPS)
             .map(|c| {
                 format!(
@@ -1109,6 +1417,7 @@ mod tests {
                             &mask,
                             &gate,
                             &pools,
+                            hier,
                         );
                         outs.lock().unwrap().push(o);
                     }
@@ -1117,8 +1426,9 @@ mod tests {
         });
         let outs = outs.into_inner().unwrap();
         let r = rom.lock().unwrap();
-        let rom_instrs: u64 = r.values().map(|b| b.n_instrs as u64).sum();
-        let rom_cells: u64 = r.values().map(|b| b.cells() as u64).sum();
+        let held: Vec<&Arc<Body>> = r.values().flatten().collect();
+        let rom_instrs: u64 = held.iter().map(|b| b.n_instrs as u64).sum();
+        let rom_cells: u64 = held.iter().map(|b| b.cells() as u64).sum();
         let mut e12: Vec<f64> = outs.iter().map(|o| o.eval12_ms).collect();
         let mut e1: Vec<f64> = outs.iter().map(|o| o.eval1_ms).collect();
         let mut ew: Vec<f64> = outs.iter().map(|o| o.ew as f64).collect();
@@ -1143,7 +1453,7 @@ mod tests {
             pct(&mut pg, 0.5),
             pct(&mut pg, 0.9),
             pct(&mut pg, 1.0),
-            r.len(),
+            held.len(),
             rom_cells as f64 * 12.0 / 1e6,
             vm_hwm_kb() / 1024,
         );
