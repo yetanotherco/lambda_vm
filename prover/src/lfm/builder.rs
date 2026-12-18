@@ -367,6 +367,14 @@ impl LfmBuilder {
         // Walk census (r3d): a stripped builder only counts what it is asked to push.
         #[cfg(test)]
         if census_hook::strip() {
+            // Schedule v2's value capture: a stripped part's literal rows, in order.
+            if let Instr::Const { value, .. } = &instr {
+                census_hook::CAPTURE.with(|c| {
+                    if let Some(v) = c.borrow_mut().as_mut() {
+                        v.extend(value.iter().map(|x| GoldilocksField::canonical(x.value())));
+                    }
+                });
+            }
             drop(instr);
             census_hook::bump_stripped();
             return;
@@ -1497,6 +1505,8 @@ pub(crate) mod census_hook {
         /// count; the emitter's own walk and host work run as before.
         pub(crate) static STRIP: Cell<bool> = const { Cell::new(false) };
         pub(crate) static STRIPPED: Cell<usize> = const { Cell::new(0) };
+        /// Schedule v2: while set, a stripped builder appends each literal row's four lanes.
+        pub(crate) static CAPTURE: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
         /// Walk census: time every scope (innermost time, exclusive time per label).
         pub(crate) static TIMED: Cell<bool> = const { Cell::new(false) };
         /// Walk census: nanoseconds inside `Shapes::build` while set.

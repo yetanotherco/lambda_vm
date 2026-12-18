@@ -51,6 +51,9 @@ enum Rc {
     /// A value affine in the group's commit label: `base + slope·label` (fitted from two
     /// recordings with different labels).
     Aff(u64, u64),
+    /// A literal row's lane (a value slot): the recorded value, or under a value capture the
+    /// instance's own (the stripped run's literal rows, in order).
+    Slot(u64),
 }
 
 #[derive(PartialEq, Debug)]
@@ -76,7 +79,7 @@ struct GroupRec {
 
 /// The confirmed record of `a` and `b` (one key, two recordings): equal structure; words equal, or
 /// values that differ affinely in the label (a TODO guard: a third recording would check the fit).
-fn confirm(a: &GroupRec, b: &GroupRec) -> Result<GroupRec, &'static str> {
+fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'static str> {
     if a.bodies != b.bodies || a.off != b.off {
         return Err("bodies");
     }
@@ -94,7 +97,11 @@ fn confirm(a: &GroupRec, b: &GroupRec) -> Result<GroupRec, &'static str> {
         }
         differ = true;
         match (x, y) {
-            (Rc::Val(v1), Rc::Val(v2)) if a.label != b.label => {
+            // A value-captured group: its literal lanes come from the instance's own run.
+            (Rc::Slot(_), Rc::Slot(_)) if slots_free => {
+                recipes[i] = Rc::Slot(0);
+            }
+            (Rc::Slot(v1), Rc::Slot(v2)) if a.label != b.label => {
                 let dl = FE::from(b.label) - FE::from(a.label);
                 let slope = (FE::from(*v2) - FE::from(*v1)) * dl.inv().map_err(|_| "label")?;
                 let base = FE::from(*v1) - slope * FE::from(a.label);
@@ -114,7 +121,7 @@ fn confirm(a: &GroupRec, b: &GroupRec) -> Result<GroupRec, &'static str> {
         unread: a.unread.clone(),
         front_reads: a.front_reads.clone(),
         label: a.label,
-        label_fixed: !differ && a.label == b.label,
+        label_fixed: !slots_free && !differ && a.label == b.label,
     })
 }
 
@@ -742,6 +749,9 @@ pub(super) struct Stats {
     pub(super) post_ms: f64,
     /// Post parts: selects + argument check, cut, B3L/B2L prefix, leaf bodies, recipes.
     pub(super) post_parts: [f64; 5],
+    /// Instance groups replayed with captured values, and captures that did not fit the record.
+    pub(super) captured: usize,
+    pub(super) capture_mismatch: usize,
 }
 
 /// Bodies of `leaves` of `instrs` (true or part-relative addresses): digest, else derive once.
@@ -1089,7 +1099,7 @@ fn record_group(
                 0 => Rc::Own(x - first),
                 1 => Rc::B3(x),
                 2 => Rc::B2(x),
-                _ if w >= val0 => Rc::Val(x),
+                _ if w >= val0 => Rc::Slot(x),
                 _ => classify(x)?,
             };
             rec.recipes.push(r);
@@ -1104,7 +1114,17 @@ fn record_group(
 }
 
 /// Expands a group record at its true bases.
-fn expand(rec: &GroupRec, f: u64, b3: u64, b2: u64, args: &Args, front_end: u64, out: &mut Flat) {
+fn expand(
+    rec: &GroupRec,
+    f: u64,
+    b3: u64,
+    b2: u64,
+    args: &Args,
+    front_end: u64,
+    captured: Option<&[u64]>,
+    out: &mut Flat,
+) {
+    let mut cur = 0usize;
     out.bodies.reserve(rec.bodies.len());
     out.words.reserve(rec.recipes.len());
     if out.off.is_empty() {
@@ -1123,6 +1143,13 @@ fn expand(rec: &GroupRec, f: u64, b3: u64, b2: u64, args: &Args, front_end: u64,
                 Rc::Aff(base, slope) => {
                     canon(&(FE::from(base) + FE::from(slope) * FE::from(args.label)))
                 }
+                Rc::Slot(v) => match captured {
+                    Some(c) => {
+                        cur += 1;
+                        c[cur - 1]
+                    }
+                    None => v,
+                },
             });
         }
         out.bodies.push(body);
@@ -1131,7 +1158,8 @@ fn expand(rec: &GroupRec, f: u64, b3: u64, b2: u64, args: &Args, front_end: u64,
 }
 
 enum GroupOut {
-    Rec(Arc<GroupRec>, Args, bool),
+    /// The record, its arguments, whether it was a hit, the captured literal lanes.
+    Rec(Arc<GroupRec>, Args, bool, Option<Vec<u64>>),
 }
 
 /// `schedule_of_v2`: the per-leaf schedule of `plan`'s closed block, front, groups, tail.
@@ -1222,33 +1250,57 @@ pub(super) fn schedule_of_v2(
                         };
                         let key = &keys[i];
                         // A group holding an instance kind (CPU, REGISTER, PAGE_*) carries per-table
-                        // values no label fit captures (MEASURED: a C group's value 13 vs 7): never a
-                        // macro, emitted every time.
+                        // values (a C group's 13 vs 7, MEASURED): its confirmed record gives the
+                        // structure only; the values come from a stripped run of its own emitter
+                        // (literal rows captured in order, nothing stored). Any size or count
+                        // mismatch records it again.
                         let instance = key.split('|').next().unwrap_or("").split(';').any(|t| {
                             matches!(
                                 t.split('/').next(),
                                 Some("CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P")
                             )
                         });
-                        if instance {
-                            let rec = Arc::new(record_group(
-                                ctx,
-                                plan,
-                                &mut b,
-                                &front,
-                                g,
-                                &args,
-                                front_end,
-                                absolute_ref,
-                                &mut gst,
-                                &mut spare,
-                            )?);
-                            return Ok(GroupOut::Rec(rec, args, false));
+                        let confirmed = match ctx.memo.lock().unwrap().get(key) {
+                            Some(MemoState::Confirmed(rec)) => Some(rec.clone()),
+                            _ => None,
+                        };
+                        if instance && let Some(rec) = confirmed.clone() {
+                            let first = b.next_addr();
+                            if let Some((i, r)) = spare.take() {
+                                b.s2_recycle(i, r);
+                            }
+                            b.resume_at(first, 0, &[])?;
+                            hook::STRIP.with(|x| x.set(true));
+                            hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                            let mut at = 0u32;
+                            let r = plan.s2_emit_group(&mut b, &front, g, &mut at);
+                            hook::STRIP.with(|x| x.set(false));
+                            let cap = hook::CAPTURE
+                                .with(|c| c.borrow_mut().take())
+                                .unwrap_or_default();
+                            let outputs = r?;
+                            let addrs = b.next_addr() - first;
+                            let _ = b.seal();
+                            let slots = rec
+                                .recipes
+                                .iter()
+                                .filter(|r| matches!(r, Rc::Slot(_)))
+                                .count();
+                            let outs: Vec<(u64, u64)> = outputs
+                                .iter()
+                                .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
+                                .collect();
+                            if addrs == rec.addrs && outs == rec.outputs && cap.len() == slots {
+                                gst.captured += 1;
+                                return Ok(GroupOut::Rec(rec, args, true, Some(cap)));
+                            }
+                            gst.capture_mismatch += 1;
                         }
-                        if let Some(MemoState::Confirmed(rec)) = ctx.memo.lock().unwrap().get(key)
+                        if !instance
+                            && let Some(rec) = confirmed
                             && (!rec.label_fixed || rec.label == args.label)
                         {
-                            return Ok(GroupOut::Rec(rec.clone(), args, true));
+                            return Ok(GroupOut::Rec(rec, args, true, None));
                         }
                         let rec = Arc::new(record_group(
                             ctx,
@@ -1268,7 +1320,7 @@ pub(super) fn schedule_of_v2(
                                 m.insert(key.clone(), MemoState::One(rec.clone()));
                                 gst.recorded += 1;
                             }
-                            Some(MemoState::One(first)) => match confirm(&first, &rec) {
+                            Some(MemoState::One(first)) => match confirm(&first, &rec, instance) {
                                 Ok(c) => {
                                     m.insert(key.clone(), MemoState::Confirmed(Arc::new(c)));
                                     gst.confirmed_now += 1;
@@ -1300,7 +1352,7 @@ pub(super) fn schedule_of_v2(
                             }
                             Some(MemoState::Confirmed(c)) => {
                                 // A label-fixed record met another label: fit from the two.
-                                let c = match confirm(&c, &rec) {
+                                let c = match confirm(&c, &rec, instance) {
                                     Ok(n) if c.label_fixed && c.label != rec.label => {
                                         gst.confirmed_now += 1;
                                         Arc::new(n)
@@ -1310,7 +1362,7 @@ pub(super) fn schedule_of_v2(
                                 m.insert(key.clone(), MemoState::Confirmed(c));
                             }
                         }
-                        Ok(GroupOut::Rec(rec, args, false))
+                        Ok(GroupOut::Rec(rec, args, false, None))
                     })();
                     let ms = tg.elapsed().as_secs_f64() * 1e3;
                     results.lock().unwrap()[i] = Some(r.map(|o| (o, gst, ms)));
@@ -1331,7 +1383,7 @@ pub(super) fn schedule_of_v2(
     let (mut b3, mut b2) = (front_b3, front_b2);
     let mut bases = Vec::with_capacity(results.len());
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
-    for (i, (GroupOut::Rec(rec, _, hit), gst, ms)) in results.iter().enumerate() {
+    for (i, (GroupOut::Rec(rec, _, hit, _), gst, ms)) in results.iter().enumerate() {
         bases.push((f, b3, b2));
         for &(n, d) in &rec.outputs {
             outputs.push((Ext(Addr(f + n)), Ext(Addr(f + d))));
@@ -1352,6 +1404,8 @@ pub(super) fn schedule_of_v2(
         st.new_digests += gst.new_digests;
         st.emit_ms += gst.emit_ms;
         st.post_ms += gst.post_ms;
+        st.captured += gst.captured;
+        st.capture_mismatch += gst.capture_mismatch;
         for k in 0..5 {
             st.post_parts[k] += gst.post_parts[k];
         }
@@ -1386,7 +1440,7 @@ pub(super) fn schedule_of_v2(
         });
     }
     // Guard: the tail reads no select output a group decided unread.
-    for (i, (GroupOut::Rec(rec, _, _), _, _)) in results.iter().enumerate() {
+    for (i, (GroupOut::Rec(rec, _, _, _), _, _)) in results.iter().enumerate() {
         let (gf, _, _) = bases[i];
         for &(a, _) in &tail.outside {
             if a >= gf && a < gf + rec.addrs && rec.unread.binary_search(&(a - gf)).is_ok() {
@@ -1419,7 +1473,7 @@ pub(super) fn schedule_of_v2(
         .map(|x| x.0)
         .filter(|&a| a < front_end)
         .collect();
-    for (GroupOut::Rec(rec, args, _), _, _) in &results {
+    for (GroupOut::Rec(rec, args, _, _), _, _) in &results {
         for r in &rec.front_reads {
             later.insert(match *r {
                 Rc::Carried(i) => args.carried[i as usize],
@@ -1464,10 +1518,10 @@ pub(super) fn schedule_of_v2(
                     if i >= results.len() {
                         break;
                     }
-                    let (GroupOut::Rec(rec, args, _), _, _) = &results[i];
+                    let (GroupOut::Rec(rec, args, _, cap), _, _) = &results[i];
                     let (gf, g3, g2) = bases[i];
                     let mut out = Flat::default();
-                    expand(rec, gf, g3, g2, args, front_end, &mut out);
+                    expand(rec, gf, g3, g2, args, front_end, cap.as_deref(), &mut out);
                     gflats.lock().unwrap()[i] = Some(out);
                 }
             });
@@ -1819,7 +1873,7 @@ mod tests {
             });
             if let Some((ok, s)) = &first {
                 println!(
-                    "S2 FIRST {block}: ok {ok} 12thr {:.2} ms (front {:.2} groups {:.2} tail {:.2} expand {:.2}) hits {}/{} recorded {} confirmed {} inconsistent {} | leaves replayed {} emitted {} | instrs emitted {} new digests {}{}",
+                    "S2 FIRST {block}: ok {ok} 12thr {:.2} ms (front {:.2} groups {:.2} tail {:.2} expand {:.2}) hits {}/{} (captured {} mismatch {}) recorded {} confirmed {} inconsistent {} | leaves replayed {} emitted {} | instrs emitted {} new digests {}{}",
                     s.total_ms,
                     s.front_ms,
                     s.groups_ms,
@@ -1827,6 +1881,8 @@ mod tests {
                     s.expand_ms,
                     s.hits,
                     s.groups,
+                    s.captured,
+                    s.capture_mismatch,
                     s.recorded,
                     s.confirmed_now,
                     s.inconsistent,
@@ -1938,7 +1994,7 @@ mod tests {
                 .load(Ordering::Relaxed)
                 - misses0;
             println!(
-                "S2 TIME {block}: 12thr {:.2} ms (front {:.2} groups {:.2} tail {:.2} expand {:.2}) hits {}/{} leaves replayed {} emitted {} instrs emitted {} | 1thr {:.2} ms (groups {:.2}) | shape-table misses {misses} | groups ms {}",
+                "S2 TIME {block}: 12thr {:.2} ms (front {:.2} groups {:.2} tail {:.2} expand {:.2}) hits {}/{} (captured {} mismatch {}) leaves replayed {} emitted {} instrs emitted {} | 1thr {:.2} ms (groups {:.2}) | shape-table misses {misses} | groups ms {}",
                 s.total_ms,
                 s.front_ms,
                 s.groups_ms,
@@ -1946,6 +2002,8 @@ mod tests {
                 s.expand_ms,
                 s.hits,
                 s.groups,
+                s.captured,
+                s.capture_mismatch,
                 s.leaves_replayed,
                 s.leaves_emitted,
                 s.instrs_emitted,
