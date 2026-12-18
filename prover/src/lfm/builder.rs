@@ -230,6 +230,10 @@ pub struct LfmBuilder {
     /// interned and never looked up ([`Self::set_fresh_consts`]): a body's rows
     /// then do not depend on which values earlier parts interned.
     fresh_consts: bool,
+    /// Design A: while set, constants are interned in a pool of their own keyed by the emitting
+    /// call site and the value ([`Self::set_site_consts`]): a body's rows then depend only on what
+    /// the body itself emits, and a per-group value meets only the same site's values.
+    site_pool: Option<HashMap<(&'static std::panic::Location<'static>, [u64; 4]), Addr>>,
 }
 
 /// A builder's part folder ([`LfmBuilder::fold_from_here`]).
@@ -426,6 +430,12 @@ impl LfmBuilder {
         core::mem::take(&mut self.const_pool)
     }
 
+    /// Design A: from here, constants in a fresh pool keyed by call site and value (`true`; a
+    /// second call starts another empty pool), or back to the program's pool (`false`).
+    pub(crate) fn set_site_consts(&mut self, on: bool) {
+        self.site_pool = on.then(HashMap::new);
+    }
+
     /// Design A: every later constant a fresh row (`true`) or interned (`false`).
     pub(crate) fn set_fresh_consts(&mut self, on: bool) {
         self.fresh_consts = on;
@@ -547,7 +557,25 @@ impl LfmBuilder {
 
     // ---- constants (interned; one LFM_CONST row per distinct word) ----
 
+    #[track_caller]
     fn word_const(&mut self, value: LfmWord) -> Addr {
+        if let Some(pool) = &self.site_pool {
+            let key: [u64; 4] =
+                core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
+            let site = std::panic::Location::caller();
+            if let Some(&addr) = pool.get(&(site, key)) {
+                return addr;
+            }
+            let out = self.alloc();
+            self.push_instr(Instr::Const {
+                out,
+                value,
+                mult: 0,
+            });
+            self.site_pool.as_mut().unwrap().insert((site, key), out);
+            self.const_addrs.insert(out.0);
+            return out;
+        }
         if self.fresh_consts {
             let out = self.alloc();
             self.push_instr(Instr::Const {
@@ -573,18 +601,22 @@ impl LfmBuilder {
         out
     }
 
+    #[track_caller]
     pub fn felt_const(&mut self, v: FE) -> Felt {
         Felt(self.word_const(base_word(v)))
     }
 
+    #[track_caller]
     pub fn ext_const(&mut self, v: &FEE) -> Ext {
         Ext(self.word_const(ext_word(v)))
     }
 
+    #[track_caller]
     pub fn digest_const(&mut self, v: LfmWord) -> DigestVal {
         DigestVal(self.word_const(v))
     }
 
+    #[track_caller]
     pub fn bit_const(&mut self, b: bool) -> Bit {
         Bit(self.word_const(base_word(if b { FE::one() } else { FE::zero() })))
     }

@@ -7,9 +7,29 @@
 
 use super::*;
 
-/// The closed level-1 program of `plan`, part by part; with `fresh`, every constant emitted after
-/// the front and before the tail is a fresh row.
-pub(super) fn emit_a(plan: &WhirBlockPlan, fresh: bool) -> Emitted {
+/// How constants inside group bodies are emitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lits {
+    /// Today's: one pool for the whole program.
+    Today,
+    /// Every constant a fresh row.
+    Fresh,
+    /// A pool per group body, keyed by call site and value.
+    Site,
+}
+
+/// The tests' mode: `DESIGNA_LITS` = `fresh` or `site` (default).
+fn lits_mode() -> Lits {
+    match std::env::var("DESIGNA_LITS").as_deref() {
+        Ok("fresh") => Lits::Fresh,
+        Ok("today") => Lits::Today,
+        _ => Lits::Site,
+    }
+}
+
+/// The closed level-1 program of `plan`, part by part, constants inside group bodies as `lits`
+/// says.
+pub(super) fn emit_a(plan: &WhirBlockPlan, lits: Lits) -> Emitted {
     let classes: Vec<char> = plan
         .r2_classes()
         .map(|c| c.chars().collect())
@@ -40,13 +60,14 @@ pub(super) fn emit_a(plan: &WhirBlockPlan, fresh: bool) -> Emitted {
         });
         tp = Instant::now();
         (i, a) = (i1, a1);
-        if fresh {
-            match class {
-                'f' => b.set_fresh_consts(true),
-                't' => {}
-                _ if g == classes.len() => b.set_fresh_consts(false),
-                _ => {}
-            }
+        match (lits, class) {
+            (Lits::Today, _) | (_, 't') => {}
+            (Lits::Fresh, 'f') => b.set_fresh_consts(true),
+            (Lits::Fresh, _) if g == classes.len() => b.set_fresh_consts(false),
+            (Lits::Fresh, _) => {}
+            (Lits::Site, _) if g == classes.len() => b.set_site_consts(false),
+            // After the front and after every group: a new body, a new pool.
+            (Lits::Site, _) => b.set_site_consts(true),
         }
         Ok(())
     })
@@ -163,7 +184,11 @@ fn body_of(program: &LfmProgram, parts: &[Part], reps: &[&Part]) -> Body {
             })
             .collect();
         nonaffine += out.iter().filter(|(_, a)| !a).count();
-        chips.push(Some((rows[0], width, out.into_iter().map(|(c, _)| c).collect())));
+        chips.push(Some((
+            rows[0],
+            width,
+            out.into_iter().map(|(c, _)| c).collect(),
+        )));
     }
     Body {
         reps: r,
@@ -227,15 +252,23 @@ fn designa_rom_census() {
         let plan = plan_of(height);
         let plan_s = t.elapsed().as_secs_f64();
         assert!(plan.r2_classes().is_some(), "the route-2 leaf expected");
-        let today = emit_a(&plan, false);
-        let e = emit_a(&plan, true);
+        let today = emit_a(&plan, Lits::Today);
+        let fresh = emit_a(&plan, Lits::Fresh);
+        eprintln!(
+            "A EMIT {height}: fresh constants instrs {} ({:+.3} %)",
+            fresh.program.instrs.len(),
+            100.0 * (fresh.program.instrs.len() as f64 / today.program.instrs.len() as f64 - 1.0)
+        );
+        drop(fresh);
+        let e = emit_a(&plan, lits_mode());
         let keys = keys_of(&e.parts);
         let tuple: String = keys.iter().collect();
         eprintln!(
-            "A EMIT {height}: plan {plan_s:.2}s | today instrs {} (emit {:.2}s compile {:.2}s) | fresh instrs {} ({:+.3} %, emit {:.2}s compile {:.2}s) | parts {tuple}",
+            "A EMIT {height}: plan {plan_s:.2}s | today instrs {} (emit {:.2}s compile {:.2}s) | {:?} instrs {} ({:+.3} %, emit {:.2}s compile {:.2}s) | parts {tuple}",
             today.program.instrs.len(),
             today.emit_s,
             today.compile_s,
+            lits_mode(),
             e.program.instrs.len(),
             100.0 * (e.program.instrs.len() as f64 / today.program.instrs.len() as f64 - 1.0),
             e.emit_s,
@@ -258,7 +291,8 @@ fn designa_rom_census() {
                 .collect();
             let lens: Vec<usize> = reps.iter().map(|p| p.i1 - p.i0).collect();
             let frames: Vec<u64> = reps.iter().map(|p| p.a1 - p.a0).collect();
-            let uniform = lens.iter().all(|&l| l == lens[0]) && frames.iter().all(|&f| f == frames[0]);
+            let uniform =
+                lens.iter().all(|&l| l == lens[0]) && frames.iter().all(|&f| f == frames[0]);
             let t = Instant::now();
             let body = body_of(&e.program, &e.parts, &reps);
             eprintln!(
@@ -354,4 +388,787 @@ fn designa_rom_census() {
         all.len(),
         digests.join(" ")
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Design A host check: every instruction column of the route-2 leaf (fresh constants) from the
+// bodies (base + stride per cell) and the schedule (repeat counts), laid out in pages with NO
+// padding: a body's rows in a chip are cut by the binary digits of its row count (row piece
+// `2^p` from row `j0`), its repeats by the binary digits of its count (repeat piece `2^k` from
+// `q0`); page (j0, p, q0, k) holds rows `(i, j)` at `offset + i·2^p + j`, pages largest first.
+
+/// One body's chip: rows, width, per column the base (dense) and the stride (dense).
+struct BodyChip {
+    key: char,
+    chip: usize,
+    reps: usize,
+    rows: usize,
+    width: usize,
+    base: Vec<Vec<FE>>,
+    stride: Vec<Vec<FE>>,
+    /// Per column, the nonzero strides `(row, stride)` (what the host reads).
+    stride_sparse: Vec<Vec<(u32, FE)>>,
+}
+
+fn sparse(stride: &[Vec<FE>]) -> Vec<Vec<(u32, FE)>> {
+    stride
+        .iter()
+        .map(|c| {
+            c.iter()
+                .enumerate()
+                .filter(|(_, v)| **v != FE::zero())
+                .map(|(j, v)| (j as u32, *v))
+                .collect()
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct APage {
+    bc: usize,
+    j0: usize,
+    p: usize,
+    q0: usize,
+    k: usize,
+    offset: usize,
+}
+
+fn bits_of(x: usize) -> Vec<(usize, usize)> {
+    // (start, log size), largest first.
+    let mut v = Vec::new();
+    let mut at = 0usize;
+    for bit in (0..usize::BITS as usize).rev() {
+        if x & (1 << bit) != 0 {
+            v.push((at, bit));
+            at += 1 << bit;
+        }
+    }
+    v
+}
+
+fn a_layout(bcs: &[BodyChip], reps: &[usize], chip: usize) -> (Vec<APage>, usize) {
+    let mut pages = Vec::new();
+    for (i, bc) in bcs.iter().enumerate().filter(|(_, b)| b.chip == chip) {
+        for (j0, p) in bits_of(bc.rows) {
+            for (q0, k) in bits_of(reps[i]) {
+                pages.push(APage {
+                    bc: i,
+                    j0,
+                    p,
+                    q0,
+                    k,
+                    offset: 0,
+                });
+            }
+        }
+    }
+    pages.sort_by_key(|pg| std::cmp::Reverse(pg.p + pg.k));
+    let mut at = 0usize;
+    for pg in &mut pages {
+        pg.offset = at;
+        at += 1usize << (pg.p + pg.k);
+    }
+    (pages, at)
+}
+
+/// The host's value of every column of `chip` at `r`: per (body, row piece) the base and stride
+/// sums at the low `p` coordinates, then per page O(width) work.
+fn a_page_sum(
+    bcs: &[BodyChip],
+    reps: &[usize],
+    pages: &[APage],
+    r: &[FEE],
+    width: usize,
+) -> Vec<FEE> {
+    let n = r.len();
+    // Distinct (bc, j0, p): the piece sums.
+    let mut pieces: Vec<(usize, usize, usize)> =
+        pages.iter().map(|pg| (pg.bc, pg.j0, pg.p)).collect();
+    pieces.sort_unstable();
+    pieces.dedup();
+    let mut eqs: HashMap<usize, Vec<FEE>> = HashMap::new();
+    for &(_, _, p) in &pieces {
+        eqs.entry(p)
+            .or_insert_with(|| multilinear::eq::eq_evals(&r[n - p..]));
+    }
+    let work: Vec<(usize, usize)> = pieces
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &(bc, _, _))| (0..bcs[bc].width).map(move |col| (i, col)))
+        .collect();
+    let flat: Vec<(FEE, FEE)> = work
+        .par_iter()
+        .map(|&(i, col)| {
+            let (bc, j0, p) = pieces[i];
+            let b = &bcs[bc];
+            let eq = &eqs[&p];
+            let (mut sb, mut ss) = (FEE::zero(), FEE::zero());
+            let base = &b.base[col][j0..j0 + (1 << p)];
+            for j in 0..(1usize << p) {
+                if base[j] != FE::zero() {
+                    sb += &base[j] * &eq[j];
+                }
+            }
+            for (j, v) in &b.stride_sparse[col] {
+                let j = *j as usize;
+                if j >= j0 && j < j0 + (1 << p) {
+                    ss += v * &eq[j - j0];
+                }
+            }
+            (sb, ss)
+        })
+        .collect();
+    let mut sums: HashMap<(usize, usize, usize), Vec<(FEE, FEE)>> = HashMap::new();
+    for (&(i, _), v) in work.iter().zip(flat) {
+        sums.entry(pieces[i]).or_default().push(v);
+    }
+    let mut out = vec![FEE::zero(); width];
+    for pg in pages {
+        let b = &bcs[pg.bc];
+        let h = n - pg.p - pg.k;
+        let top = super::eq_bits(&r[..h], pg.offset >> (pg.p + pg.k));
+        let mid = &r[h..h + pg.k];
+        let mut index = FEE::from(pg.q0 as u64);
+        let mut weight = FEE::one();
+        for bit in mid.iter().rev() {
+            index += &weight * bit;
+            weight = &weight + &weight;
+        }
+        let _ = reps;
+        let s = &sums[&(pg.bc, pg.j0, pg.p)];
+        for (col, o) in out.iter_mut().enumerate().take(b.width) {
+            let v = &s[col].0 + &s[col].1 * &index;
+            *o += &top * &v;
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "design A host check: needs TILED_P3_FIXTURES; box CPU only"]
+fn designa_page_sum() {
+    let blocks: Vec<u64> = std::env::var("DESIGNA_BLOCKS")
+        .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|_| BLOCKS.to_vec());
+    let pool12 = rayon::ThreadPoolBuilder::new()
+        .num_threads(12)
+        .build()
+        .unwrap();
+    let pool1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    for height in blocks {
+        let plan = plan_of(height);
+        let e = emit_a(&plan, lits_mode());
+        let keys = keys_of(&e.parts);
+        let mut order: Vec<char> = Vec::new();
+        for &k in &keys {
+            if !order.contains(&k) {
+                order.push(k);
+            }
+        }
+        // Every part's columns, absolute lean-head counters (the program's own).
+        let ranges: Vec<(usize, usize)> = e.parts.iter().map(|p| (p.i0, p.i1)).collect();
+        let t = Instant::now();
+        let cols = super::range_columns(&e.program, &ranges);
+        eprintln!(
+            "A2 COLUMNS {height}: {} parts in {:.2}s",
+            cols.len(),
+            t.elapsed().as_secs_f64()
+        );
+        // The ROM of this block: per key, per chip, base (repeat 0) and stride (repeat 1 - 0).
+        let mut bcs: Vec<BodyChip> = Vec::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        let mut nonaffine_total = 0usize;
+        let mut rows_bad = Vec::new();
+        for &key in &order {
+            let idx: Vec<usize> = (0..keys.len()).filter(|&i| keys[i] == key).collect();
+            for c in 0..NUM_CHIPS {
+                let gs: Vec<&compiler::ColumnGroup> =
+                    idx.iter().map(|&i| cols[i].as_array()[c]).collect();
+                let rows = gs[0].real_rows;
+                if rows == 0 && gs.iter().all(|g| g.real_rows == 0) {
+                    continue;
+                }
+                if gs.iter().any(|g| g.real_rows != rows) {
+                    rows_bad.push(format!("{key}:{}", CHIP_NAMES[c]));
+                    continue;
+                }
+                let width = gs[0].width;
+                let mut base = vec![vec![FE::zero(); rows]; width];
+                let mut stride = vec![vec![FE::zero(); rows]; width];
+                let mut nonaffine = 0usize;
+                for j in 0..rows {
+                    for col in 0..width {
+                        let x = j * width + col;
+                        let v0 = gs[0].data[x];
+                        let s = if gs.len() >= 2 {
+                            gs[1].data[x] - v0
+                        } else {
+                            FE::zero()
+                        };
+                        for (i, g) in gs.iter().enumerate().skip(2) {
+                            if g.data[x] != v0 + s * FE::from(i as u64) {
+                                nonaffine += 1;
+                                break;
+                            }
+                        }
+                        base[col][j] = v0;
+                        stride[col][j] = s;
+                    }
+                }
+                nonaffine_total += nonaffine;
+                let stride_sparse = sparse(&stride);
+                bcs.push(BodyChip {
+                    key,
+                    chip: c,
+                    reps: idx.len(),
+                    rows,
+                    width,
+                    base,
+                    stride,
+                    stride_sparse,
+                });
+                members.push(idx.clone());
+            }
+        }
+        let reps: Vec<usize> = bcs.iter().map(|b| b.reps).collect();
+        let rom_cells: usize = bcs
+            .iter()
+            .map(|b| {
+                b.base
+                    .iter()
+                    .map(|c| c.iter().filter(|v| **v != FE::zero()).count())
+                    .sum::<usize>()
+                    + b.stride_sparse.iter().map(Vec::len).sum::<usize>()
+            })
+            .sum();
+        // Per chip: layout, point, reference (the real rows placed in the page layout).
+        let mut chips: Vec<Option<(Vec<FEE>, Vec<APage>, usize, Vec<FEE>)>> = Vec::new();
+        let mut page_terms = 0usize;
+        let mut real_rows = 0usize;
+        let mut padded_rows = 0usize;
+        let t = Instant::now();
+        for c in 0..NUM_CHIPS {
+            let (pages, total) = a_layout(&bcs, &reps, c);
+            if pages.is_empty() {
+                chips.push(None);
+                continue;
+            }
+            page_terms += pages.len();
+            real_rows += total;
+            let n = total.next_power_of_two().max(4).trailing_zeros() as usize;
+            padded_rows += 1usize << n;
+            let width = bcs
+                .iter()
+                .filter(|b| b.chip == c)
+                .map(|b| b.width)
+                .max()
+                .unwrap();
+            let r = random_point(n, height ^ ((c as u64) << 20));
+            let reference: Vec<FEE> = (0..width)
+                .map(|col| {
+                    let mut table = vec![FE::zero(); 1usize << n];
+                    for pg in &pages {
+                        let b = &bcs[pg.bc];
+                        if col >= b.width {
+                            continue;
+                        }
+                        for i in 0..(1usize << pg.k) {
+                            let part = members[pg.bc][pg.q0 + i];
+                            let g = cols[part].as_array()[c];
+                            for j in 0..(1usize << pg.p) {
+                                table[pg.offset + (i << pg.p) + j] =
+                                    g.data[(pg.j0 + j) * b.width + col];
+                            }
+                        }
+                    }
+                    eval_base(&table, &r)
+                })
+                .collect();
+            chips.push(Some((r, pages, width, reference)));
+        }
+        eprintln!(
+            "A2 REFERENCE {height}: built in {:.2}s | rows {real_rows} padded {padded_rows} | today's chip rows {} padded {}",
+            t.elapsed().as_secs_f64(),
+            e.program
+                .groups
+                .as_array()
+                .iter()
+                .map(|g| g.real_rows)
+                .sum::<usize>(),
+            e.program
+                .groups
+                .as_array()
+                .iter()
+                .map(|g| g.real_rows.next_power_of_two().max(4))
+                .sum::<usize>(),
+        );
+        let run = |bcs: &[BodyChip],
+                   reps: &[usize],
+                   chips: &[Option<(Vec<FEE>, Vec<APage>, usize, Vec<FEE>)>]|
+         -> Vec<Option<Vec<FEE>>> {
+            chips
+                .iter()
+                .map(|x| {
+                    x.as_ref()
+                        .map(|(r, pages, width, _)| a_page_sum(bcs, reps, pages, r, *width))
+                })
+                .collect()
+        };
+        let mut times = Vec::new();
+        let mut values = Vec::new();
+        for pool in [&pool12, &pool1, &pool12] {
+            let t = Instant::now();
+            values = pool.install(|| run(&bcs, &reps, &chips));
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let differ = |vals: &[Option<Vec<FEE>>]| -> (usize, usize) {
+            let mut d = (0usize, 0usize);
+            for (x, v) in chips.iter().zip(vals) {
+                if let (Some((_, _, _, reference)), Some(v)) = (x, v) {
+                    for (a, b) in reference.iter().zip(v) {
+                        d.1 += 1;
+                        if a != b {
+                            d.0 += 1;
+                        }
+                    }
+                }
+            }
+            d
+        };
+        let (bad, total) = differ(&values);
+        eprintln!(
+            "A2 PAGESUM {height}: {} of {total} columns equal | page sum 12 threads {:.2} ms (cold {:.2}), 1 thread {:.2} ms | page-terms {page_terms} | ROM nonzero cells {rom_cells} | bodies x chips {} | nonaffine cells {nonaffine_total} | rows differ {rows_bad:?}",
+            total - bad,
+            times[2],
+            times[0],
+            times[1],
+            bcs.len()
+        );
+        // Faults.
+        let k = bcs.iter().position(|b| b.key == 'K').unwrap_or(0);
+        let mut faulty: Vec<BodyChip> = bcs
+            .iter()
+            .map(|b| BodyChip {
+                key: b.key,
+                chip: b.chip,
+                reps: b.reps,
+                rows: b.rows,
+                width: b.width,
+                base: b.base.clone(),
+                stride: b.stride.clone(),
+                stride_sparse: b.stride_sparse.clone(),
+            })
+            .collect();
+        faulty[k].base[0][0] += FE::one();
+        let v = pool12.install(|| run(&faulty, &reps, &chips));
+        let (d, _) = differ(&v);
+        eprintln!(
+            "A2 FAULT {height} body-cell ({} {} col 0 row 0 +1): {d} columns differ -> {}",
+            bcs[k].key,
+            CHIP_NAMES[bcs[k].chip],
+            if d > 0 { "REFUSED" } else { "ACCEPTED" }
+        );
+        let f = bcs.iter().position(|b| b.reps >= 2).unwrap_or(0);
+        let mut reps2 = reps.clone();
+        reps2[f] -= 1;
+        let chips2: Vec<_> = chips
+            .iter()
+            .enumerate()
+            .map(|(c, x)| {
+                x.as_ref().map(|(r, _, w, reference)| {
+                    (
+                        r.clone(),
+                        a_layout(&bcs, &reps2, c).0,
+                        *w,
+                        reference.clone(),
+                    )
+                })
+            })
+            .collect();
+        let v = pool12.install(|| run(&bcs, &reps2, &chips2));
+        let (d, _) = differ(&v);
+        eprintln!(
+            "A2 FAULT {height} count ({} {} repeats {} -> {}): {d} columns differ -> {}",
+            bcs[f].key,
+            CHIP_NAMES[bcs[f].chip],
+            reps[f],
+            reps2[f],
+            if d > 0 { "REFUSED" } else { "ACCEPTED" }
+        );
+        let c = bcs[f].chip;
+        let mut chips3 = chips.clone();
+        if let Some((_, pages, _, _)) = chips3[c].as_mut() {
+            let pg = pages.iter_mut().find(|pg| pg.bc == f).unwrap();
+            pg.offset += 1usize << (pg.p + pg.k);
+        }
+        let v = pool12.install(|| run(&bcs, &reps, &chips3));
+        let (d, _) = differ(&v);
+        eprintln!(
+            "A2 FAULT {height} page-base ({} {} first page +size): {d} columns differ -> {}",
+            bcs[f].key,
+            CHIP_NAMES[c],
+            if d > 0 { "REFUSED" } else { "ACCEPTED" }
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Design A diagnosis: where a class's repeats stop being one affine body, by emission stage.
+
+fn lin_of(i: &Instr) -> (Instr, Vec<u64>) {
+    let mut x = i.clone();
+    let mut v = Vec::new();
+    super::for_each_lin(&mut x, &mut |f| {
+        v.push(*f);
+        *f = 0;
+    });
+    // A constant's value is a column too: affine across repeats is fine.
+    if let Instr::Const { value, .. } = &mut x {
+        for lane in value.iter_mut() {
+            v.push(canon(*lane));
+            *lane = FE::zero();
+        }
+    }
+    (x, v)
+}
+
+#[test]
+#[ignore = "design A diagnosis: needs TILED_P3_FIXTURES; box CPU only"]
+fn designa_diag() {
+    let blocks: Vec<u64> = std::env::var("DESIGNA_BLOCKS")
+        .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|_| vec![25481021]);
+    for height in blocks {
+        let plan = plan_of(height);
+        let _ = super::super::super::whir_block::stage_marks::take();
+        let e = emit_a(&plan, lits_mode());
+        let marks = super::super::super::whir_block::stage_marks::take();
+        let keys = keys_of(&e.parts);
+        let stage_at = |idx: usize| -> String {
+            match marks.iter().filter(|(_, a)| *a <= idx).last() {
+                Some((n, a)) => format!("{n}+{}", idx - a),
+                None => format!("?+{idx}"),
+            }
+        };
+        let stage_name = |idx: usize| -> &'static str {
+            marks
+                .iter()
+                .filter(|(_, a)| *a <= idx)
+                .last()
+                .map_or("?", |(n, _)| *n)
+        };
+        for key in ['C', 'F', 'K', 'W'] {
+            let reps: Vec<&Part> = e
+                .parts
+                .iter()
+                .zip(&keys)
+                .filter(|(_, k)| **k == key)
+                .map(|(p, _)| p)
+                .collect();
+            if reps.len() < 2 {
+                continue;
+            }
+            let body = |p: &Part| &e.program.instrs[p.i0..p.i1];
+            // First structural difference between repeat 0 and repeat 1.
+            let (b0, b1) = (body(reps[0]), body(reps[1]));
+            let first = (0..b0.len().min(b1.len())).find(|&j| lin_of(&b0[j]).0 != lin_of(&b1[j]).0);
+            match first {
+                Some(j) => {
+                    eprintln!(
+                        "A3 FIRSTDIFF {height} {key}: rep0 len {} rep1 len {} first structural difference at {j} ({})",
+                        b0.len(),
+                        b1.len(),
+                        stage_at(reps[0].i0 + j)
+                    );
+                    for d in 0..3 {
+                        if j + d < b0.len().min(b1.len()) {
+                            eprintln!("A3   r0 {} | r1 {}", short(&b0[j + d]), short(&b1[j + d]));
+                        }
+                    }
+                }
+                None => eprintln!(
+                    "A3 FIRSTDIFF {height} {key}: rep0 len {} rep1 len {}: no structural difference over the common length",
+                    b0.len(),
+                    b1.len()
+                ),
+            }
+            // From the repeats of equal length (from repeat 1 when repeat 0 differs): per stage, the
+            // instructions whose non-linear fields differ, and those whose linear fields are not affine.
+            let base = if b0.len() == b1.len() { 0 } else { 1 };
+            if reps.len() < base + 3 {
+                continue;
+            }
+            let r0: Vec<(Instr, Vec<u64>)> = body(reps[base]).par_iter().map(lin_of).collect();
+            let r1: Vec<(Instr, Vec<u64>)> = body(reps[base + 1]).par_iter().map(lin_of).collect();
+            let mut hist: HashMap<(&'static str, &'static str), usize> = HashMap::new();
+            let mut resid: Vec<HashMap<u64, usize>> = vec![HashMap::new(); reps.len()];
+            let mut shown = 0usize;
+            for m in (base + 2)..reps.len() {
+                let rm = body(reps[m]);
+                if rm.len() != r0.len() {
+                    eprintln!(
+                        "A3 {height} {key}: repeat {m} length {} != {}",
+                        rm.len(),
+                        r0.len()
+                    );
+                    continue;
+                }
+                let bad: Vec<(usize, &'static str)> = (0..rm.len())
+                    .into_par_iter()
+                    .filter_map(|j| {
+                        let (x, v) = lin_of(&rm[j]);
+                        if x != r0[j].0 {
+                            return Some((j, "value"));
+                        }
+                        let k = (m - base) as u64;
+                        let ok = v.len() == r0[j].1.len()
+                            && v.iter().zip(&r0[j].1).zip(&r1[j].1).all(|((vm, v0), v1)| {
+                                *vm == v0.wrapping_add(k.wrapping_mul(v1.wrapping_sub(*v0)))
+                            });
+                        (!ok).then_some((j, "address"))
+                    })
+                    .collect();
+                for &(j, what) in &bad {
+                    if what != "address" {
+                        continue;
+                    }
+                    let (_, v) = lin_of(&rm[j]);
+                    let k = (m - base) as u64;
+                    for ((vm, v0), v1) in v.iter().zip(&r0[j].1).zip(&r1[j].1) {
+                        let want = v0.wrapping_add(k.wrapping_mul(v1.wrapping_sub(*v0)));
+                        if *vm != want {
+                            *resid[m].entry(vm.wrapping_sub(want)).or_default() += 1;
+                        }
+                    }
+                }
+                for &(j, what) in &bad {
+                    *hist
+                        .entry((stage_name(reps[base].i0 + j), what))
+                        .or_default() += 1;
+                    if shown < 6 {
+                        shown += 1;
+                        eprintln!(
+                            "A3   {key} rep{m} {what} at {j} ({}): r{base} {} | r{m} {}",
+                            stage_at(reps[base].i0 + j),
+                            short(&body(reps[base])[j]),
+                            short(&rm[j])
+                        );
+                    }
+                }
+            }
+            for (m, r) in resid.iter().enumerate() {
+                if r.is_empty() {
+                    continue;
+                }
+                let mut top: Vec<_> = r.iter().collect();
+                top.sort_by_key(|x| std::cmp::Reverse(*x.1));
+                eprintln!(
+                    "A3 RESIDUAL {height} {key} rep{m}: {} non-affine fields, {} distinct residuals, top {}",
+                    r.values().sum::<usize>(),
+                    r.len(),
+                    top.iter()
+                        .take(5)
+                        .map(|(d, n)| format!("{}:{n}", **d as i64))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
+            let mut h: Vec<_> = hist.into_iter().collect();
+            h.sort_by_key(|x| std::cmp::Reverse(x.1));
+            eprintln!(
+                "A3 NONAFFINE {height} {key} (repeats {}..{}): {}",
+                base,
+                reps.len(),
+                h.iter()
+                    .map(|((s, w), n)| format!("{s}/{w} {n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        // Front and tail: instruction counts per stage are block-shaped; print the front's stage marks.
+        let front = e.parts.iter().find(|p| p.class == 'f').unwrap();
+        let fm: Vec<String> = marks
+            .iter()
+            .filter(|(_, a)| *a < front.i1)
+            .map(|(n, a)| format!("{n}@{a}"))
+            .collect();
+        eprintln!(
+            "A3 FRONT {height}: instrs {} marks {fm:?}",
+            front.i1 - front.i0
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Design A's prover build: level 1 stamped from the bodies (repeat 0 and the per-repeat step of
+// every linear field and constant value), against emitting it. Single-instance parts are copied.
+
+fn set_lin(i: &Instr, vals: &[u64]) -> Instr {
+    let mut x = i.clone();
+    let mut it = vals.iter();
+    super::for_each_lin(&mut x, &mut |f| *f = *it.next().unwrap());
+    if let Instr::Const { value, .. } = &mut x {
+        for lane in value.iter_mut() {
+            *lane = FE::from(*it.next().unwrap());
+        }
+    }
+    x
+}
+
+#[test]
+#[ignore = "design A stamping: needs TILED_P3_FIXTURES; box CPU only"]
+fn designa_stamp() {
+    let blocks: Vec<u64> = std::env::var("DESIGNA_BLOCKS")
+        .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|_| BLOCKS.to_vec());
+    for height in blocks {
+        let plan = plan_of(height);
+        let e = emit_a(&plan, lits_mode());
+        let keys = keys_of(&e.parts);
+        // The ROM: per key, the first repeat as its own body, and the interior body: repeat 1's
+        // instructions and per-instruction linear steps (repeat 2 - repeat 1).
+        struct Rom {
+            first: Vec<Instr>,
+            r0: Vec<Instr>,
+            v0: Vec<Vec<u64>>,
+            step: Vec<Vec<u64>>,
+        }
+        let mut roms: HashMap<char, Rom> = HashMap::new();
+        for k in keys.iter() {
+            if roms.contains_key(k) {
+                continue;
+            }
+            let reps: Vec<&Part> = e
+                .parts
+                .iter()
+                .zip(&keys)
+                .filter(|(_, kk)| *kk == k)
+                .map(|(p, _)| p)
+                .collect();
+            let first = e.program.instrs[reps[0].i0..reps[0].i1].to_vec();
+            // Interior from repeat 1 (two repeats or more); a single part is its own body.
+            let reps: Vec<&Part> = if reps.len() >= 2 {
+                reps[1..].to_vec()
+            } else {
+                reps
+            };
+            let p = reps[0];
+            let r0 = e.program.instrs[p.i0..p.i1].to_vec();
+            let l0: Vec<(Instr, Vec<u64>)> = r0.par_iter().map(lin_of).collect();
+            let step: Vec<Vec<u64>> = if reps.len() >= 2 && reps[1].i1 - reps[1].i0 == r0.len() {
+                let r1 = &e.program.instrs[reps[1].i0..reps[1].i1];
+                r1.par_iter()
+                    .zip(l0.par_iter())
+                    .map(|(x, (_, v0))| {
+                        let (_, v1) = lin_of(x);
+                        v1.iter().zip(v0).map(|(a, b)| a.wrapping_sub(*b)).collect()
+                    })
+                    .collect()
+            } else {
+                l0.iter().map(|(_, v)| vec![0; v.len()]).collect()
+            };
+            roms.insert(
+                *k,
+                Rom {
+                    first,
+                    r0,
+                    v0: l0.into_iter().map(|(_, v)| v).collect(),
+                    step,
+                },
+            );
+        }
+        // Stamp every part: repeat m of key k = r0 with v0 + m * step (single parts: a copy).
+        let mut ordinal: HashMap<char, u64> = HashMap::new();
+        let jobs: Vec<(char, u64, &Part)> = keys
+            .iter()
+            .zip(&e.parts)
+            .map(|(k, p)| {
+                let m = ordinal.entry(*k).or_default();
+                let out = (*k, *m, p);
+                *m += 1;
+                out
+            })
+            .collect();
+        let t = Instant::now();
+        let stamped: Vec<Vec<Instr>> = jobs
+            .par_iter()
+            .map(|(k, m, p)| {
+                let rom = &roms[k];
+                if *m == 0 {
+                    return rom.first.clone();
+                }
+                let m = &(*m - 1);
+                if rom.r0.len() != p.i1 - p.i0 {
+                    return Vec::new();
+                }
+                rom.r0
+                    .par_iter()
+                    .zip(rom.v0.par_iter().zip(rom.step.par_iter()))
+                    .map(|(i, (v0, st))| {
+                        if *m == 0 || st.iter().all(|s| *s == 0) {
+                            return i.clone();
+                        }
+                        let vals: Vec<u64> = v0
+                            .iter()
+                            .zip(st)
+                            .map(|(a, s)| a.wrapping_add(m.wrapping_mul(*s)))
+                            .collect();
+                        set_lin(i, &vals)
+                    })
+                    .collect()
+            })
+            .collect();
+        let stamp_s = t.elapsed().as_secs_f64();
+        // Compare with the emitted parts.
+        let mut report = Vec::new();
+        let mut bad_total = 0usize;
+        for ((k, m, p), s) in jobs.iter().zip(&stamped) {
+            let real = &e.program.instrs[p.i0..p.i1];
+            let bad = if s.len() != real.len() {
+                real.len()
+            } else {
+                s.par_iter()
+                    .zip(real.par_iter())
+                    .filter(|(a, b)| {
+                        // Multiplicities are the compiler's; compare the rest.
+                        let (mut a, mut b) = ((*a).clone(), (*b).clone());
+                        zero_mult(&mut a);
+                        zero_mult(&mut b);
+                        a != b
+                    })
+                    .count()
+            };
+            bad_total += bad;
+            if bad > 0 {
+                report.push(format!("{k}{m}:{bad}"));
+            }
+        }
+        let n: usize = stamped.iter().map(Vec::len).sum();
+        eprintln!(
+            "A4 STAMP {height} {:?}: {n} instrs stamped in {:.1} ms (emitted in {:.2} s; the emission's compile {:.2} s) | instrs differing from the emitted program {bad_total} ({:.3} %) | by part {}",
+            lits_mode(),
+            stamp_s * 1e3,
+            e.emit_s,
+            e.compile_s,
+            100.0 * bad_total as f64 / e.program.instrs.len() as f64,
+            report
+                .iter()
+                .take(20)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+}
+
+fn zero_mult(i: &mut Instr) {
+    match i {
+        Instr::Const { mult, .. } | Instr::BaseAlu { mult, .. } | Instr::ExtAlu { mult, .. } => {
+            *mult = 0
+        }
+        _ => {}
+    }
 }
