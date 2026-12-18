@@ -235,10 +235,10 @@ pub(crate) fn derive(
 // ---------------------------------------------------------------------------------------------
 
 fn cuts_cache()
--> &'static std::sync::Mutex<std::collections::HashMap<super::program_cache::ProgramKey, Vec<usize>>>
+-> &'static std::sync::Mutex<std::collections::HashMap<crate::lfm::program_cache::ProgramKey, Vec<usize>>>
 {
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<super::program_cache::ProgramKey, Vec<usize>>>,
+        std::sync::Mutex<std::collections::HashMap<crate::lfm::program_cache::ProgramKey, Vec<usize>>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(Default::default)
 }

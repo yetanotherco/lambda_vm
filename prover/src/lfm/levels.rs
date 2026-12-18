@@ -6884,8 +6884,8 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             let program_step = |plan: &WhirBlockPlan| -> Result<Programmed, String> {
                 // Design A7 (PoC): the Pair's level 1 is this coordinator's leaf (leaf 1) of the
                 // place cuts, kept per tuple as the exact key keeps level 1.
-                if pair && super::twoleaf::on() {
-                    let cuts = super::twoleaf::cuts_cached(plan)?;
+                if pair && twoleaf::on() {
+                    let cuts = twoleaf::cuts_cached(plan)?;
                     let key = plan.r2_fixed_program_key(
                         "route2-fixed-a7-leaf1",
                         &[
@@ -6910,7 +6910,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         return Ok((cached.program, cached.marks, 0.0, 0.0, None, setup));
                     }
                     let made =
-                        on_program_pool(pool, || super::twoleaf::leaf_programmed(plan, &cuts, 1))?;
+                        on_program_pool(pool, || twoleaf::leaf_programmed(plan, &cuts, 1))?;
                     if let (Some(key), Ok(mut c)) = (key, l1_cache_ref.lock()) {
                         *c = Some((key, made.1.clone(), made.5.clone(), None));
                     }
@@ -7105,8 +7105,8 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             let emitted = now();
             let plan = plan_ref.get().ok_or("the plan is set")?;
             // Design A7 (PoC): this coordinator's leaf holds the groups from the cut on.
-            let a7_k = if pair && super::twoleaf::on() {
-                Some(super::twoleaf::cuts_cached(plan)?[1])
+            let a7_k = if pair && twoleaf::on() {
+                Some(twoleaf::cuts_cached(plan)?[1])
             } else {
                 None
             };
