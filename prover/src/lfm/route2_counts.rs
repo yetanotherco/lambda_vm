@@ -120,14 +120,14 @@ pub(crate) fn mux_squeezed_state(
         .halves
         .iter()
         .zip(&new.halves)
-        .map(|(o, n)| Felt(b.select(a, o.as_cell(), n.as_cell()).0.addr()))
+        .map(|(o, n)| Felt(b.mux(a, o.as_cell(), n.as_cell()).addr()))
         .collect();
     let buf = old.buf.zip(new.buf).map(|(o, n)| {
         let cells: Vec<_> = o
             .cells()
             .iter()
             .zip(n.cells())
-            .map(|(x, y)| b.select(a, *x, *y).0)
+            .map(|(x, y)| b.mux(a, *x, *y))
             .collect();
         super::edsl::WrapDigest::from_cells(&cells)
     });

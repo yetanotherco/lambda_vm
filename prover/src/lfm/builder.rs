@@ -362,6 +362,7 @@ impl LfmBuilder {
     /// seals and counts what it holds whenever it holds a chunk's worth.
     fn push_instr(&mut self, instr: Instr) {
         self.instrs.push(instr);
+        census_hook::bump();
         #[cfg(feature = "parallel")]
         if self
             .counting
@@ -901,6 +902,31 @@ impl LfmBuilder {
         (Cell(out_l), Cell(out_r))
     }
 
+    /// `bit ? r : l` alone: the first output of [`Self::select`], chosen by the emitter. In a lean
+    /// program it is the one-output select (`Instr::Mux`) whatever reads it, so an instruction's
+    /// kind never depends on its readers; elsewhere a select whose second output nothing reads.
+    /// Both output addresses are taken either way, so the program is the one `finish`'s
+    /// one-output pass made of a read `select(..).0`.
+    pub fn mux(&mut self, bit: Bit, l: Cell, r: Cell) -> Cell {
+        if !self.b3_lean {
+            return self.select(bit, l, r).0;
+        }
+        let bit = self.gated_bit(bit);
+        self.read(bit.0);
+        self.read(l.0);
+        self.read(r.0);
+        let out = self.alloc();
+        let _unused = self.alloc();
+        self.push_instr(Instr::Mux {
+            bit: bit.0,
+            out,
+            in_l: l.0,
+            in_r: r.0,
+            mult: 0,
+        });
+        Cell(out)
+    }
+
     /// Canonical 64-bit decomposition; returns the low `nbits` bits as cells
     /// (low-to-high). Only these become memory cells; all 64 bits exist as
     /// constrained witness columns either way.
@@ -1321,6 +1347,7 @@ impl LfmBuilder {
         // (`pieces::PiecesFrame::lean_selects`), so a level built whole and
         // one a verifier folds from pieces agree on their `LEAN_MUX` rows.
         if self.b3_lean()
+            && !census_hook::keep_selects()
             && self
                 .instrs
                 .iter()
@@ -1337,6 +1364,58 @@ impl LfmBuilder {
             read_counts: self.read_counts,
             arena_schema: self.arena_schema,
             public_len: self.public_len,
+        }
+    }
+}
+
+/// S0 census (scratch): a thread-local count of instructions pushed and the routine scopes
+/// entered and left at those counts. No-ops outside tests.
+pub(crate) mod census_hook {
+    #[cfg(test)]
+    use std::cell::{Cell, RefCell};
+    #[cfg(test)]
+    thread_local! {
+        pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static N: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static MARKS: RefCell<Vec<(usize, &'static str, bool)>> =
+            const { RefCell::new(Vec::new()) };
+        /// Census run 3: `finish` keeps every select (the emitter's kind, never the readers').
+        pub(crate) static KEEP_SELECTS: Cell<bool> = const { Cell::new(false) };
+    }
+    #[inline(always)]
+    pub(crate) fn keep_selects() -> bool {
+        #[cfg(test)]
+        return KEEP_SELECTS.with(|k| k.get());
+        #[cfg(not(test))]
+        false
+    }
+    #[inline(always)]
+    pub(crate) fn bump() {
+        #[cfg(test)]
+        if ON.with(|o| o.get()) {
+            N.with(|n| n.set(n.get() + 1));
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn mark(_label: &'static str, _enter: bool) {
+        #[cfg(test)]
+        if ON.with(|o| o.get()) {
+            let at = N.with(|n| n.get());
+            MARKS.with(|m| m.borrow_mut().push((at, _label, _enter)));
+        }
+    }
+    pub(crate) struct Scope(&'static str);
+    impl Scope {
+        #[inline(always)]
+        pub(crate) fn new(label: &'static str) -> Self {
+            mark(label, true);
+            Scope(label)
+        }
+    }
+    impl Drop for Scope {
+        #[inline(always)]
+        fn drop(&mut self) {
+            mark(self.0, false);
         }
     }
 }

@@ -229,6 +229,7 @@ impl WrapHash {
         bits: &[Bit],
         siblings: &[WrapDigest],
     ) -> WrapDigest {
+        let _cs = super::builder::census_hook::Scope::new("merkle_walk");
         assert_eq!(bits.len(), siblings.len(), "one sibling per level");
         let mut current = leaf;
         for (bit, sibling) in bits.iter().zip(siblings) {
@@ -270,6 +271,7 @@ impl WrapHash {
     /// emitting duplicate-leaf padding no production commitment can reach would
     /// be dead program text.
     pub fn merkle_tree_root(self, b: &mut LfmBuilder, leaves: &[WrapDigest]) -> WrapDigest {
+        let _cs = super::builder::census_hook::Scope::new("merkle_tree_root");
         assert!(!leaves.is_empty(), "a tree has at least one leaf");
         assert!(
             leaves.len().is_power_of_two(),
