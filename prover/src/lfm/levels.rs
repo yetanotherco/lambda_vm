@@ -4497,6 +4497,7 @@ fn verify_levels_with_points(
                 &level1_rows,
                 &tables,
                 &level1_points,
+                &mut lap,
             )?;
             #[cfg(feature = "blake2b-320")]
             let keyed: Option<Vec<super::LfmWord>> = {
@@ -4598,14 +4599,19 @@ fn level1_from_key(
     rows: &super::wlfm::ProgramRows,
     tables: &[(usize, u8, usize)],
     points: &[Vec<crate::tables::types::FEE>],
+    lap: &mut Lap,
 ) -> Result<Option<Vec<super::LfmWord>>, String> {
     use super::designb_host::verify;
     let Some(key) = verify::release_key()? else {
         return Ok(None);
     };
+    lap.stamp("level 1 key: fold joined, key read");
     let t = std::time::Instant::now();
     let sched = verify::level1_schedule(plan, key)?;
     let sched_s = t.elapsed().as_secs_f64();
+    lap.stamp("level 1 key: schedule (stand-in)");
+    verify::check_premises(key, &sched)?;
+    lap.stamp("level 1 key: memory premises");
     let (mine, st) = verify::level1_values(
         key,
         &sched,
@@ -4619,6 +4625,7 @@ fn level1_from_key(
         cross_check_level1(plan, stop, last_level, tables, points, &mine)?;
     }
     let words = super::wlfm::digest_of_values(artifacts, tables, points, &mine)?;
+    lap.stamp("level 1 key: evaluation + digest");
     eprintln!(
         "DBV L1 VERIFY: level 1 from the release key in {:.3}s (schedule {sched_s:.3}s over {} \
          leaves; runs {:.3}s layout {:.3}s paged tables {:.3}s B3L {:.3}s fixed {:.3}s)",

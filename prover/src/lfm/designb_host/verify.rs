@@ -33,6 +33,8 @@ pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 /// The release key's level-1 part: every body by its template id.
 pub(crate) struct ReleaseKey {
     pub(crate) rom: HashMap<u128, Arc<Body>>,
+    /// Each body's address facts ([`Facts`]), for the schedule's memory premises.
+    pub(crate) facts: HashMap<u128, Facts>,
     /// BLAKE3 of the file as read (a report; the release digest check is the key's, G6).
     pub(crate) file_digest: [u8; 32],
     pub(crate) path: String,
@@ -47,8 +49,10 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
                 .map_err(|e| format!("the design B release key {path}: {e}"))?;
             let rom =
                 parse_rom(&bytes).map_err(|e| format!("the design B release key {path}: {e}"))?;
+            let facts = rom.par_iter().map(|(h, b)| (*h, Facts::of(b))).collect();
             Ok(Some(ReleaseKey {
                 rom,
+                facts,
                 file_digest: *blake3::hash(&bytes).as_bytes(),
                 path,
             }))
@@ -140,6 +144,102 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<HashMap<u128, Arc<Body>>, String> {
     Ok(rom)
 }
 
+/// What the memory premises read of a body: the extent of its own writes and of each outside
+/// run it reads. A body's own cells are its writes' addresses ([`super::relocate`]: an address is
+/// relocated to the write base only if the leaf writes it), so they lie in
+/// `[base, base + span)`; outside word `k`'s cells read `[word, word + ext_len[k])`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Facts {
+    pub(crate) span: u64,
+    pub(crate) ext_len: Vec<u64>,
+}
+
+impl Facts {
+    pub(crate) fn of(b: &Body) -> Self {
+        let ext = (b.val0.saturating_sub(super::W_EXT0)) as usize;
+        let mut f = Facts {
+            span: 0,
+            ext_len: vec![0; ext],
+        };
+        for c in 0..NUM_CHIPS {
+            for (cst, &w) in b.cst[c].iter().zip(&b.word[c]) {
+                if w == super::W_LOCAL {
+                    f.span = f.span.max(super::canon(cst) + 1);
+                } else if w != NONE && w >= super::W_EXT0 && w < b.val0 {
+                    let k = (w - super::W_EXT0) as usize;
+                    f.ext_len[k] = f.ext_len[k].max(super::canon(cst) + 1);
+                }
+            }
+        }
+        f
+    }
+}
+
+/// ★ The memory argument's premises on the schedule (Fable G3, the schedule's half; the bodies'
+/// half is checked when the ROM is built): with send counts as witness at every level, a cell
+/// two rows send, or a send at the sink, lets a prover pick the value a read receives.
+/// * the sink: no leaf writes address 0 (every writing leaf's base is at least 1);
+/// * one writer per address: the leaves' write extents, in program order, tile upwards without
+///   overlap (each starts at or past the previous one's end);
+/// * reads have writers: every outside run a leaf reads lies inside the extents of the leaves
+///   before it (so never at the sink, never past what is written, never in a gap).
+pub(crate) fn check_premises(key: &ReleaseKey, sched: &LeafSchedule) -> Result<(), String> {
+    use super::W_LOCAL;
+    let w0 = super::W_EXT0 as usize;
+    // The written extents so far, in address order: (start, end) merged where they touch.
+    let mut written: Vec<(u64, u64)> = Vec::new();
+    let mut end = 0u64;
+    for (i, (h, words)) in sched.ids.iter().zip(&sched.words).enumerate() {
+        let f = key
+            .facts
+            .get(h)
+            .ok_or_else(|| format!("design B verify: leaf {i}'s template {h:032x} has no facts"))?;
+        if words.len() < w0 + f.ext_len.len() {
+            return Err(format!("design B verify: leaf {i} has too few words"));
+        }
+        for (k, &len) in f.ext_len.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let (lo, hi) = (words[w0 + k], words[w0 + k].checked_add(len));
+            let covered = hi.is_some_and(|hi| {
+                let j = written.partition_point(|x| x.0 <= lo);
+                j > 0 && written[j - 1].1 >= hi
+            });
+            if lo == 0 || !covered {
+                return Err(format!(
+                    "design B verify: leaf {i} reads addresses {lo}..+{len}, which no leaf \
+                     before it writes (refused: a read needs its one writer)"
+                ));
+            }
+        }
+        if f.span == 0 {
+            continue;
+        }
+        let base = words[W_LOCAL as usize];
+        if base == 0 {
+            return Err(format!(
+                "design B verify: leaf {i} writes the sink (address 0): refused"
+            ));
+        }
+        if base < end {
+            return Err(format!(
+                "design B verify: leaf {i} writes from {base}, inside the {end} addresses the \
+                 leaves before it wrote (refused: one writer an address)"
+            ));
+        }
+        let hi = base
+            .checked_add(f.span)
+            .ok_or_else(|| format!("design B verify: leaf {i}'s writes overflow"))?;
+        match written.last_mut() {
+            Some(last) if last.1 == base => last.1 = hi,
+            _ => written.push((base, hi)),
+        }
+        end = hi;
+    }
+    Ok(())
+}
+
 /// Level 1's schedule: per leaf, in program order, its template id (the ROM key) and its words.
 pub(crate) struct LeafSchedule {
     pub(crate) ids: Vec<u128>,
@@ -161,7 +261,18 @@ fn standin_schedule(
     key: &ReleaseKey,
 ) -> Result<LeafSchedule, String> {
     let (instrs, num_addrs, marks) = plan.closed_block_source_marked()?;
-    let (leaves, absolute) = super::leaf_cut(&instrs, &marks, num_addrs)?;
+    schedule_of_instrs(instrs, num_addrs, &marks, key)
+}
+
+/// The stand-in's second half, also a two-card range leaf's: `instrs` (with their census marks)
+/// cut by the prover's leaf cut, each leaf's template derived and looked up in the key.
+pub(crate) fn schedule_of_instrs(
+    instrs: Vec<super::Instr>,
+    num_addrs: u64,
+    marks: &[(usize, &'static str, bool)],
+    key: &ReleaseKey,
+) -> Result<LeafSchedule, String> {
+    let (leaves, absolute) = super::leaf_cut(&instrs, marks, num_addrs)?;
     let mask = super::mult_mask();
     let mut per: Vec<(u128, Vec<u64>)> = leaves
         .par_iter()
@@ -317,6 +428,24 @@ pub(crate) fn level1_values(
         .collect();
     let entries: Vec<Entry> = super::affine_runs(&per, |p| p.0, |p| p.1);
     stamps.runs = t.elapsed().as_secs_f64();
+    if std::env::var("DBV_TOP").is_ok_and(|v| v == "1") {
+        // Diagnostic: the bodies this block uses most (the refusal runs mutate one of them).
+        let mut uses: HashMap<u128, u64> = HashMap::new();
+        for e in &entries {
+            *uses.entry(e.body).or_default() += u64::from(e.count);
+        }
+        let mut uses: Vec<(u128, u64)> = uses.into_iter().collect();
+        uses.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (h, n) in uses.iter().take(8) {
+            eprintln!("DBV TOP: {h:032x} x{n} rows {:?}", key.rom[h].rows);
+        }
+        let b3l = uses
+            .iter()
+            .find(|(h, _)| key.rom[h].rows[compiler::chip::B3L] > 0);
+        if let Some((h, n)) = b3l {
+            eprintln!("DBV TOP B3L: {h:032x} x{n} rows {:?}", key.rom[h].rows);
+        }
+    }
     let t = std::time::Instant::now();
     let pages = super::layout(&entries, &key.rom);
     stamps.layout = t.elapsed().as_secs_f64();
@@ -486,4 +615,198 @@ pub(crate) fn level1_values(
         })
         .collect::<Result<_, _>>()?;
     Ok((values, stamps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-chip body (chip CONST) of one row: `cells` as (constant, word), `n_words` words.
+    fn body(cells: &[(u64, u32)], n_words: u32) -> Body {
+        let mut rows = [0u32; NUM_CHIPS];
+        let mut width = [0usize; NUM_CHIPS];
+        let mut cst: [Vec<FE>; NUM_CHIPS] = Default::default();
+        let mut word: [Vec<u32>; NUM_CHIPS] = Default::default();
+        rows[0] = 1;
+        width[0] = cells.len();
+        cst[0] = cells.iter().map(|c| FE::from(c.0)).collect();
+        word[0] = cells.iter().map(|c| c.1).collect();
+        Body {
+            rows,
+            width,
+            cst,
+            word,
+            n_words,
+            val0: n_words,
+            n_instrs: 1,
+            label: "test",
+        }
+    }
+
+    const W: u128 = 1; // writes base + 0, base + 1
+    const R: u128 = 2; // reads word 3 + 0, word 3 + 1; writes base + 0
+
+    fn key() -> ReleaseKey {
+        let mut rom = HashMap::new();
+        rom.insert(W, Arc::new(body(&[(0, 0), (1, 0), (7, NONE)], 3)));
+        rom.insert(R, Arc::new(body(&[(0, 3), (1, 3), (0, 0)], 4)));
+        let facts = rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
+        ReleaseKey {
+            rom,
+            facts,
+            file_digest: [0; 32],
+            path: "test".into(),
+        }
+    }
+
+    fn sched(leaves: &[(u128, &[u64])]) -> LeafSchedule {
+        LeafSchedule {
+            ids: leaves.iter().map(|l| l.0).collect(),
+            words: leaves.iter().map(|l| l.1.to_vec()).collect(),
+        }
+    }
+
+    #[test]
+    fn facts_read_the_extents() {
+        let k = key();
+        assert_eq!(
+            k.facts[&W],
+            Facts {
+                span: 2,
+                ext_len: vec![]
+            }
+        );
+        assert_eq!(
+            k.facts[&R],
+            Facts {
+                span: 1,
+                ext_len: vec![2]
+            }
+        );
+    }
+
+    /// The honest schedule passes; each premise's mutant is refused by that premise.
+    #[test]
+    fn premises_refuse_each_mutant() {
+        let k = key();
+        let ok = sched(&[(W, &[1, 0, 0]), (R, &[3, 0, 0, 1])]);
+        check_premises(&k, &ok).expect("an honest schedule");
+        // A write at the sink.
+        let e = check_premises(&k, &sched(&[(W, &[0, 0, 0]), (R, &[3, 0, 0, 1])])).unwrap_err();
+        assert!(e.contains("writes the sink"), "{e}");
+        // Two writers at one address: the reader's base inside the writer's extent.
+        let e = check_premises(&k, &sched(&[(W, &[1, 0, 0]), (R, &[2, 0, 0, 1])])).unwrap_err();
+        assert!(e.contains("one writer an address"), "{e}");
+        // A read of the sink.
+        let e = check_premises(&k, &sched(&[(W, &[1, 0, 0]), (R, &[3, 0, 0, 0])])).unwrap_err();
+        assert!(e.contains("needs its one writer"), "{e}");
+        // A read past what the leaves before it wrote (its own write, then a later one).
+        let e = check_premises(&k, &sched(&[(W, &[1, 0, 0]), (R, &[3, 0, 0, 2])])).unwrap_err();
+        assert!(e.contains("needs its one writer"), "{e}");
+        // A read in a gap no leaf writes (addresses 3 and 4 between two writers).
+        let gap = sched(&[(W, &[1, 0, 0]), (W, &[5, 0, 0]), (R, &[7, 0, 0, 3])]);
+        let e = check_premises(&k, &gap).unwrap_err();
+        assert!(e.contains("needs its one writer"), "{e}");
+        // The same reads inside written extents pass (two writers that touch merge).
+        let touch = sched(&[(W, &[1, 0, 0]), (W, &[3, 0, 0]), (R, &[5, 0, 0, 2])]);
+        check_premises(&k, &touch).expect("reads across two touching extents");
+    }
+
+    fn rom_bytes(bodies: &[(u128, &Body)]) -> Vec<u8> {
+        let mut v = b"DBROM001".to_vec();
+        v.extend_from_slice(&(bodies.len() as u64).to_le_bytes());
+        for (h, b) in bodies {
+            v.extend_from_slice(&h.to_le_bytes());
+            v.extend_from_slice(&(b.label.len() as u32).to_le_bytes());
+            v.extend_from_slice(b.label.as_bytes());
+            v.extend_from_slice(&b.n_instrs.to_le_bytes());
+            v.extend_from_slice(&b.n_words.to_le_bytes());
+            v.extend_from_slice(&b.val0.to_le_bytes());
+            for c in 0..NUM_CHIPS {
+                v.extend_from_slice(&b.rows[c].to_le_bytes());
+                v.extend_from_slice(&(b.width[c] as u32).to_le_bytes());
+                v.extend_from_slice(&(b.cst[c].len() as u64).to_le_bytes());
+                for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
+                    v.extend_from_slice(&super::super::canon(x).to_le_bytes());
+                    v.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        v
+    }
+
+    /// The key reader takes a well-formed file and refuses each malformed one.
+    #[test]
+    fn rom_reader_refuses_malformed_keys() {
+        let (a, b) = (body(&[(0, 0), (1, 0)], 3), body(&[(0, 3), (5, NONE)], 4));
+        let good = rom_bytes(&[(W, &a), (R, &b)]);
+        let rom = parse_rom(&good).expect("a well-formed key");
+        assert_eq!(rom.len(), 2);
+        assert_eq!(Facts::of(&rom[&R]), Facts::of(&b));
+        assert!(
+            parse_rom(&good[..good.len() - 1])
+                .unwrap_err()
+                .contains("truncated")
+        );
+        let mut long = good.clone();
+        long.push(0);
+        assert!(parse_rom(&long).unwrap_err().contains("past the last body"));
+        assert!(
+            parse_rom(&rom_bytes(&[(W, &a), (W, &b)]))
+                .unwrap_err()
+                .contains("twice")
+        );
+        let wide = body(&[(0, 9)], 3);
+        assert!(
+            parse_rom(&rom_bytes(&[(W, &wide)]))
+                .unwrap_err()
+                .contains("word 9")
+        );
+        let mut magic = good.clone();
+        magic[7] = b'2';
+        assert!(parse_rom(&magic).unwrap_err().contains("DBROM001"));
+    }
+
+    /// A page that straddles two tables is cut into parts that each sit inside one table at an
+    /// offset their size divides, covering the same rows in the same order.
+    #[test]
+    fn pages_are_cut_at_table_edges() {
+        // Tables of 4 and 8 rows; a 2-repeat x 4-row page at offset 0 straddles the first edge.
+        let tabs = [(0u64, 4u64), (4, 8)];
+        let p = Page {
+            e: 0,
+            d: 2,
+            k: 1,
+            start: 0,
+            q0: 0,
+            offset: 0,
+        };
+        let mut out = vec![Vec::new(); 2];
+        place(p, &tabs, &mut out).expect("placed");
+        let rows = |t: usize, p: &Page| -> Vec<(u64, u32, u32)> {
+            let from = tabs[t].0;
+            (0..1u64 << (p.k + p.d))
+                .map(|i| {
+                    let (q, j) = (i >> p.d, i & ((1 << p.d) - 1));
+                    (from + p.offset + i, p.q0 + q as u32, p.start + j as u32)
+                })
+                .collect()
+        };
+        let mut got: Vec<(u64, u32, u32)> = Vec::new();
+        for (t, ps) in out.iter().enumerate() {
+            for p in ps {
+                assert!(p.offset + (1 << (p.k + p.d)) <= tabs[t].1);
+                assert_eq!(p.offset % (1 << (p.k + p.d)), 0);
+                got.extend(rows(t, p));
+            }
+        }
+        got.sort();
+        let want: Vec<(u64, u32, u32)> = (0..8u64)
+            .map(|i| (i, (i >> 2) as u32, (i & 3) as u32))
+            .collect();
+        assert_eq!(got, want);
+        // A page past the last table is refused.
+        let far = Page { offset: 12, ..p };
+        assert!(place(far, &tabs, &mut out).is_err());
+    }
 }
