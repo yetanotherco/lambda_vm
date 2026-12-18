@@ -407,19 +407,33 @@ fn canon_plan(
                 ladder.push(top * 2.0);
             }
             if cand.chipwise {
-                // Each chip on its own tier of the ladder (no joint scale).
+                // Each chip on its own tier of the ladder (no joint scale). The scale returned is
+                // the least a scaled chip took, so a fill's floor climbs past it.
+                let mut least = f64::INFINITY;
                 plan.lfm = (0..LFM.len())
                     .map(|k| {
                         let c = LFM[k].1?;
-                        ladder
+                        let (s, l) = ladder
                             .iter()
                             .filter(|&&s| s >= cand.instr_floor)
-                            .map(|&s| lists_at(s)[k].clone())
-                            .find(|l| l.as_ref().is_some_and(|l| rows.real[c] <= l.iter().sum()))
-                            .flatten()
+                            .map(|&s| (s, lists_at(s)[k].clone()))
+                            .find(|(_, l)| {
+                                l.as_ref().is_some_and(|l| rows.real[c] <= l.iter().sum())
+                            })?;
+                        if !small(c) {
+                            least = least.min(s);
+                        }
+                        l
                     })
                     .collect();
-                (0.0, false)
+                (
+                    if least.is_finite() {
+                        least
+                    } else {
+                        cand.instr_floor
+                    },
+                    false,
+                )
             } else {
                 let (scale, lists) = ladder
                     .iter()
@@ -477,7 +491,7 @@ fn canon_plan(
     let fams = [chip::B3L, chip::MUX, chip::CAP, chip::CAP_READ];
     if cand.tail.is_none() {
         tail_desc = String::from("natural");
-    } else if spec.tail_mantissa && !b3l.heads.is_empty() {
+    } else if let (true, false) = (spec.tail_mantissa, b3l.heads.is_empty()) {
         use crate::lfm::b3l_tables::{CHUNK_LOG, MIN_CHUNK_LOG, MUX_CHUNK_LOG};
         let grid = |real: usize, cap_log: u32| -> Vec<usize> {
             if real == 0 {
@@ -516,11 +530,12 @@ fn canon_plan(
         plan.muxes = (rows.real[chip::MUX] > 0).then_some(m);
         plan.caps = (rows.real[chip::CAP] > 0).then_some(c);
         plan.cap_reads = (rows.real[chip::CAP_READ] > 0).then_some(r);
-    } else if !b3l.heads.is_empty()
-        && fams
-            .iter()
-            .all(|&c| rows.real[c] == 0 || reference.real[c] > 0)
-    {
+    } else if let Some(tail_scales) = cand.tail.as_ref().filter(|_| {
+        !b3l.heads.is_empty()
+            && fams
+                .iter()
+                .all(|&c| rows.real[c] == 0 || reference.real[c] > 0)
+    }) {
         let shape_at = |s: f64| {
             let t = |c: usize| (reference.real[c] as f64 * s).ceil() as usize;
             crate::lfm::b3l_tables::B3lShape::of_rows_with_tail(
@@ -540,7 +555,6 @@ fn canon_plan(
                 && rows.real[chip::CAP] <= sum(&sh.caps)
                 && rows.real[chip::CAP_READ] <= sum(&sh.cap_reads)
         };
-        let tail_scales = cand.tail.as_ref().expect("a tail ladder");
         let mut tl = tail_scales.clone();
         while tl.len() < 64 {
             let top = *tl.last().expect("a scale");
@@ -822,47 +836,48 @@ fn chain(
                     let more = level_more(stop, index, &b);
                     // Level 1: level 2's program within the line of the natural arm's.
                     let nat_leg = nat.and_then(|n| n.legs.get(&(index + 1)));
-                    if spec.legcheck && index == 1 && more && index < max_level {
-                        if let Some(nl) = nat_leg {
-                            let child = child_of_build(plan, &b, index);
-                            let l = {
-                                let mut with = plans.clone();
-                                with.push(p.clone());
-                                let _g = tf::set_canon(with);
-                                leg(&child, index + 1)
-                            };
-                            let pct = 100.0 * (l.instrs as f64 / nl.instrs as f64 - 1.0);
-                            if pct > spec.l2_pct && !last_cand {
+                    if let (true, Some(nl)) = (
+                        spec.legcheck && index == 1 && more && index < max_level,
+                        nat_leg,
+                    ) {
+                        let child = child_of_build(plan, &b, index);
+                        let l = {
+                            let mut with = plans.clone();
+                            with.push(p.clone());
+                            let _g = tf::set_canon(with);
+                            leg(&child, index + 1)
+                        };
+                        let pct = 100.0 * (l.instrs as f64 / nl.instrs as f64 - 1.0);
+                        if pct > spec.l2_pct && !last_cand {
+                            println!(
+                                "CANON3 {tag} refuse {}: level 2 {:+.2} % > {} %",
+                                cand.tag, pct, spec.l2_pct
+                            );
+                            continue;
+                        }
+                        // The wrap line seen from level 1: when the natural arm stops at
+                        // level 2, level 2 on its own natural lists must stop there too.
+                        if !nat
+                            .and_then(|n| n.more.get(&(index + 1)).copied())
+                            .unwrap_or(true)
+                        {
+                            let l2 = build_level_shape(
+                                &l.rows,
+                                child.artifacts.rounds,
+                                (stop, index + 1),
+                                last,
+                                ChainKind::after(&child.artifacts),
+                            )
+                            .unwrap_or_else(|e| panic!("{tag} level 2 natural shape: {e}"));
+                            if level_more(stop, index + 1, &l2) && !last_cand {
                                 println!(
-                                    "CANON3 {tag} refuse {}: level 2 {:+.2} % > {} %",
-                                    cand.tag, pct, spec.l2_pct
+                                    "CANON3 {tag} refuse {}: level 2 crosses the wrap line on its natural lists",
+                                    cand.tag
                                 );
                                 continue;
                             }
-                            // The wrap line seen from level 1: when the natural arm stops at
-                            // level 2, level 2 on its own natural lists must stop there too.
-                            if !nat
-                                .and_then(|n| n.more.get(&(index + 1)).copied())
-                                .unwrap_or(true)
-                            {
-                                let l2 = build_level_shape(
-                                    &l.rows,
-                                    child.artifacts.rounds,
-                                    (stop, index + 1),
-                                    last,
-                                    ChainKind::after(&child.artifacts),
-                                )
-                                .unwrap_or_else(|e| panic!("{tag} level 2 natural shape: {e}"));
-                                if level_more(stop, index + 1, &l2) && !last_cand {
-                                    println!(
-                                        "CANON3 {tag} refuse {}: level 2 crosses the wrap line on its natural lists",
-                                        cand.tag
-                                    );
-                                    continue;
-                                }
-                            }
-                            pre_leg = Some((child, l));
                         }
+                        pre_leg = Some((child, l));
                     }
                     println!("CANON {tag} tier: {desc}");
                     chosen = Some((
