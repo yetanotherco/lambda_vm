@@ -225,23 +225,28 @@ fn the_memory_target_is_the_smaller_limit_less_ten_gib() {
 }
 
 /// A pair's worker leaves out of its memory target what its coordinator may
-/// keep (the coordinator's keep cap on the same host): 18 GiB on a 120 GiB
-/// host, a sixth on a small one. A one-card process or a coordinator reads the
-/// host's target, and no target stays none.
+/// keep (the coordinator's keep cap on the same host: 18 GiB on a 120 GiB
+/// host, a sixth on a small one) where its reading cannot see those pages:
+/// the BLAKE2B admission (what the process holds) and any reading on a host
+/// with no cgroup charge. A reading of the cgroup's working set already counts
+/// them, and a one-card process or a coordinator reads the host's target.
 #[test]
 fn a_pair_workers_target_leaves_out_the_coordinators_kept_pages() {
+    use super::target_for;
     let host = memory_target_from(Some(120 * GIB), Some(125 * GIB));
     assert_eq!(host, 110 * GIB);
-    assert_eq!(super::target_for(host, false), host);
-    assert_eq!(super::target_for(host, true), 92 * GIB);
+    assert_eq!(target_for(host, false, false), host);
+    assert_eq!(target_for(host, false, true), host);
+    assert_eq!(target_for(host, true, true), host, "the cgroup counts them");
+    assert_eq!(target_for(host, true, false), 92 * GIB);
     assert_eq!(
-        host - super::target_for(host, true),
+        host - target_for(host, true, false),
         crate::alloc_purge::kept_cap(host),
         "the reserve is the coordinator's cap"
     );
     let small = memory_target_from(None, Some(64 * GIB));
-    assert_eq!(super::target_for(small, true), small - small / 6);
-    assert_eq!(super::target_for(u64::MAX, true), u64::MAX);
+    assert_eq!(target_for(small, true, false), small - small / 6);
+    assert_eq!(target_for(u64::MAX, true, false), u64::MAX);
 }
 
 /// The `auto` rule wants a table out only once the host, its reserve and

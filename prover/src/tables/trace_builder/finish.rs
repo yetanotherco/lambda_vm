@@ -1445,7 +1445,7 @@ impl<'a> FinishPlan<'a> {
             };
             let target = skip
                 .blake2b_admission_target
-                .unwrap_or_else(crate::block_whir::memory_target_bytes);
+                .unwrap_or_else(crate::block_whir::admission_target_bytes);
             blake2b::admit(rounds, kept, target)?;
         }
         tables.extend([

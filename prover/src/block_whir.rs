@@ -245,29 +245,57 @@ pub fn coset_counts() -> (u64, u64) {
 /// ([`memory_target_knob`]; its old name, unregistered, refuses the prove,
 /// [`crate::env_words`]), else the smaller of the cgroup's memory limit (v2 or v1, [`cgroup_memory`])
 /// and `MemTotal`, less 10 GiB ([`memory_target_from`]) (#1013's
-/// `spill_target_bytes` @ 035aef5d6). A pair's worker leaves out the pages
-/// its coordinator may keep ([`worker_target`]).
+/// `spill_target_bytes` @ 035aef5d6). The plans, the drop rule and the
+/// pressure readings compare it with the cgroup's working set, which counts
+/// a one-host pair's coordinator, kept pages included: a pair's worker
+/// leaves those out ([`worker_target`]) only on a host with no cgroup reading.
 pub fn memory_target_bytes() -> u64 {
     target_for(
         host_memory_target_bytes(),
         PAIR_WORKER.load(std::sync::atomic::Ordering::Relaxed),
+        cgroup_charge_read(),
     )
+}
+
+/// The BLAKE2B admission's memory target: it weighs what this process
+/// holds, which never counts the coordinator's kept pages, so a pair's worker
+/// always leaves them out ([`worker_target`]).
+pub(crate) fn admission_target_bytes() -> u64 {
+    target_for(
+        host_memory_target_bytes(),
+        PAIR_WORKER.load(std::sync::atomic::Ordering::Relaxed),
+        false,
+    )
+}
+
+/// Whether this process reads its cgroup's charge (the working set every
+/// process of a one-host pair counts in).
+fn cgroup_charge_read() -> bool {
+    cgroup_memory(
+        &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
+        std::path::Path::new(CGROUP_ROOT),
+        CgroupValue::File("memory.current"),
+        CgroupValue::File("memory.usage_in_bytes"),
+    )
+    .is_some()
 }
 
 /// This process serves a pair's coordinator as its worker
 /// ([`declare_pair_worker`]).
 static PAIR_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Declares this process a pair's worker, before its first job: every memory
-/// decision then reads [`worker_target`].
+/// Declares this process a pair's worker, before its first job: its BLAKE2B
+/// admission (and, with no cgroup reading, every memory decision) then reads
+/// [`worker_target`].
 pub fn declare_pair_worker() {
     PAIR_WORKER.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The memory target of a process: the host's, or a pair worker's
-/// ([`worker_target`]).
-pub(crate) fn target_for(host: u64, pair_worker: bool) -> u64 {
-    if pair_worker {
+/// The memory target of a reading: the host's, or a pair worker's
+/// ([`worker_target`]) when the reading does not count the coordinator
+/// (`counts_coordinator`: it compares with the cgroup's working set).
+pub(crate) fn target_for(host: u64, pair_worker: bool, counts_coordinator: bool) -> u64 {
+    if pair_worker && !counts_coordinator {
         worker_target(host)
     } else {
         host

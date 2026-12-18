@@ -571,8 +571,9 @@ pub(crate) fn keep_pages(cycles: u64, headroom: Option<u64>, kept: u64, target: 
 /// The most freed pages a boundary keeps: 18 GiB, or a sixth of the memory
 /// target on a smaller host (a coordinator's job end frees 10-17 GiB on
 /// today's blocks). Pages one process keeps are invisible to another
-/// process's memory decisions: a pair's worker leaves this cap out of its
-/// own memory target ([`crate::block_whir::memory_target_bytes`]).
+/// process's own readings: a pair's worker leaves this cap out of its
+/// BLAKE2B admission's target ([`crate::block_whir::admission_target_bytes`])
+/// and, on a host with no cgroup reading, out of its memory target.
 pub(crate) fn kept_cap(target: u64) -> u64 {
     KEPT_CAP_MAX.min(target / 6)
 }
