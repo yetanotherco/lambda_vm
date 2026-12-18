@@ -114,6 +114,17 @@ pub(crate) fn statement_bytes(s: &OwnedBlockStatement) -> Result<Vec<u8>, String
     Ok(out.into_bytes())
 }
 
+/// Measurement only (the lean plan's example): the statement of an ordinary published file of
+/// any version, its proof not read (an earlier design B format's statement sets).
+pub(crate) fn statement_of_any_version(bytes: &[u8]) -> Result<OwnedBlockStatement, String> {
+    let mut reader = Reader::new(bytes);
+    if reader.take(FILE_MAGIC.len())? != FILE_MAGIC {
+        return Err("missing LVBLOCK3 header".into());
+    }
+    reader.take(2)?;
+    take_statement(&mut reader)
+}
+
 /// [`statement_bytes`]' reader: refuses trailing bytes.
 pub(crate) fn statement_from_bytes(bytes: &[u8]) -> Result<OwnedBlockStatement, String> {
     let mut r = Reader::new(bytes);

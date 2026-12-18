@@ -21,11 +21,15 @@ pub fn statement_of_published(bytes: &[u8]) -> Result<OwnedBlockStatement, Strin
         s.split = None;
         return Ok(s);
     }
-    let (_, f) = F::from_fixed_published(bytes, None)
+    let read = F::from_fixed_published(bytes, None)
         .or_else(|_| F::from_published(bytes, None))
-        .or_else(|_| F::from_range_published(bytes, None))
-        .map_err(|e| format!("not a block file: {e}"))?;
-    let mut s = f.statement;
+        .or_else(|_| F::from_range_published(bytes, None));
+    let mut s = match read {
+        Ok((_, f)) => f.statement,
+        // An earlier format's file: its statement alone.
+        Err(e) => crate::lfm::levels_file::statement_of_any_version(bytes)
+            .map_err(|e2| format!("not a block file: {e} ({e2})"))?,
+    };
     s.split = None;
     Ok(s)
 }

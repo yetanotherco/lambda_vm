@@ -940,6 +940,32 @@ mod tests {
         );
     }
 
+    /// Level 1's rows by chip from the schedule (its shape's on the key path): each leaf's body's
+    /// rows, a run of one template counted once a leaf; a template the key lacks is refused.
+    #[test]
+    fn schedule_totals_sum_each_leafs_body_and_refuse_an_unknown_template() {
+        let mut k = key();
+        let mut wide = body(&[(0, 0)], 1);
+        wide.rows[0] = 3;
+        wide.rows[2] = 5;
+        k.rom.insert(9, Arc::new(wide));
+        let s = sched(&[
+            (W, &[1, 0, 0]),
+            (W, &[4, 0, 0]),
+            (9, &[0]),
+            (R, &[3, 0, 0, 1]),
+            (9, &[0]),
+        ]);
+        let mut want = [0usize; NUM_CHIPS];
+        want[0] = 1 + 1 + 3 + 1 + 3;
+        want[2] = 5 + 5;
+        assert_eq!(s.totals(&k).expect("known templates"), want);
+        let e = sched(&[(W, &[1, 0, 0]), (77, &[0])])
+            .totals(&k)
+            .unwrap_err();
+        assert!(e.contains("does not hold"), "{e}");
+    }
+
     /// The honest schedule passes; each premise's mutant is refused by that premise.
     #[test]
     fn premises_refuse_each_mutant() {
