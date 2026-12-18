@@ -1286,7 +1286,11 @@ fn prove_range_wrap(
                     (Level { program, build }, filled)
                 } else {
                     let level = levels::build_level_bound(
-                        levels_leg_program(&child)?,
+                        // The chain's lean tail, as `levels::next_program` cuts the streamed one.
+                        levels_leg_program(&child)?.with_lean_tail(levels::chain_lean_tail(
+                            levels::ChainKind::after(&child.artifacts),
+                            index + 1,
+                        )),
                         child.artifacts.rounds,
                         false,
                         (format.stop, index + 1),
@@ -1608,7 +1612,11 @@ fn check_range_compression(
             drop(artifacts);
             lap.stamp(&format!("range check level {index} digest"));
             artifacts = levels::build_level_bound(
-                levels_leg_program(&child)?,
+                // The chain's lean tail, as the prover's `levels::next_program` cuts it.
+                levels_leg_program(&child)?.with_lean_tail(levels::chain_lean_tail(
+                    levels::ChainKind::after(&child.artifacts),
+                    index + 1,
+                )),
                 child.artifacts.rounds,
                 on_host,
                 (stop, index + 1),
