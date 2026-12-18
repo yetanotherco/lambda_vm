@@ -3373,6 +3373,13 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Census harnesses (tests only): a program emitted under the census keeps its marks for
+    /// the census; [`finish_leaf_program`] does not take them to page the program.
+    pub(crate) static CENSUS_KEEPS_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<LfmProgram, String> {
     let source = b.finish();
     clock.mark("leaf-emit-done");
@@ -3383,7 +3390,11 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
     #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
     let program = {
         use super::builder::census_hook as hook;
-        if hook::ON.with(|o| o.get()) {
+        #[cfg(test)]
+        let census_keeps = CENSUS_KEEPS_MARKS.with(|c| c.get());
+        #[cfg(not(test))]
+        let census_keeps = false;
+        if hook::ON.with(|o| o.get()) && !census_keeps {
             hook::ON.with(|o| o.set(false));
             let census = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
             if DEFER_LEAF_PAGING.with(|d| d.get()) {
