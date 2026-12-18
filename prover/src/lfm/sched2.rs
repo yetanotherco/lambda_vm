@@ -1906,12 +1906,13 @@ fn walk_parts(
         st.group_ms
             .push((groups[i], classes.get(i).copied().unwrap_or('?'), *ms));
         let GroupOut::Rec(_, _, _, cap) = &results[i].0;
-        st.group_how.push(match (*hit, cap.is_some(), gst.capture_mismatch > 0) {
-            (true, true, _) => 2,
-            (true, false, _) => 1,
-            (false, _, true) => 3,
-            _ => 0,
-        });
+        st.group_how
+            .push(match (*hit, cap.is_some(), gst.capture_mismatch > 0) {
+                (true, true, _) => 2,
+                (true, false, _) => 1,
+                (false, _, true) => 3,
+                _ => 0,
+            });
     }
     // The tail, at its true addresses.
     let t = Instant::now();
@@ -2595,7 +2596,9 @@ pub(crate) fn schedule_entries(
                     Err(e) => format!("DIFFER ({e})"),
                 }
             );
-            r.map_err(|e| format!("design B verify: the macros' entries differ from emission: {e}"))?;
+            r.map_err(|e| {
+                format!("design B verify: the macros' entries differ from emission: {e}")
+            })?;
         }
     }
     std::thread::spawn(move || drop(parts));
@@ -2960,7 +2963,10 @@ fn macro_key_class(key: &str) -> Option<char> {
         None
     } else if fams.iter().all(|f| *f == "CPU") {
         Some('C')
-    } else if fams.iter().all(|f| matches!(*f, "KECCAK_RND" | "LOCAL_BYTES")) {
+    } else if fams
+        .iter()
+        .all(|f| matches!(*f, "KECCAK_RND" | "LOCAL_BYTES"))
+    {
         Some('K')
     } else {
         None
@@ -3298,7 +3304,13 @@ mod tests {
             runs: vec![Run {
                 body: 7,
                 count: 3,
-                base: vec![Rc::Own(4), Rc::B3(0), Rc::B2(0), Rc::Carried(1), Rc::Slot(0)],
+                base: vec![
+                    Rc::Own(4),
+                    Rc::B3(0),
+                    Rc::B2(0),
+                    Rc::Carried(1),
+                    Rc::Slot(0),
+                ],
                 stride: vec![2, 1, 0, 0, 0],
             }],
             slots: Vec::new(),
@@ -3339,7 +3351,11 @@ mod tests {
         lit.slots = vec![1, 2, 3];
         assert!(refused(&macros_bytes(&[(K_KEY.into(), lit)])).contains("literal lanes"));
         // A key of another class (a page group, a mixed group).
-        for k in ["PAGE_W/(8, 12)/Some(3);|L", "CPU/(42, 21)/None;KECCAK_RND/(1480, 16)/None;|L", "|L"] {
+        for k in [
+            "PAGE_W/(8, 12)/Some(3);|L",
+            "CPU/(42, 21)/None;KECCAK_RND/(1480, 16)/None;|L",
+            "|L",
+        ] {
             assert!(refused(&macros_bytes(&[(k.into(), rec.clone())])).contains("K or C"));
         }
         // A key twice.
@@ -4374,9 +4390,13 @@ mod tests {
             }
             let mut r = ix.read(k).expect("a held key").expect("a record");
             let fitted = |x: &Rc| matches!(x, Rc::Aff(..));
-            if r.runs.iter().any(|run| run.base.iter().any(fitted)) || r.front_reads.iter().any(fitted)
+            if r.runs.iter().any(|run| run.base.iter().any(fitted))
+                || r.front_reads.iter().any(fitted)
             {
-                println!("S2X LEFT OUT {c} (a fitted word): {}", &k[..k.len().min(120)]);
+                println!(
+                    "S2X LEFT OUT {c} (a fitted word): {}",
+                    &k[..k.len().min(120)]
+                );
                 continue;
             }
             println!(
@@ -4401,17 +4421,33 @@ mod tests {
             if let Rc::Own(o) = w {
                 *o += 1;
             }
-            println!("S2X MUTANT: {}'s first Own recipe + 1", &k[..k.len().min(60)]);
+            println!(
+                "S2X MUTANT: {}'s first Own recipe + 1",
+                &k[..k.len().min(60)]
+            );
         }
         let bytes = macros_bytes(&recs);
         std::fs::write(&out, &bytes).expect("write the macros");
         let m = parse_macros(&bytes).expect("the macros read back");
         assert_eq!(m.recs.len(), recs.len());
         println!(
-            "S2X WROTE {} macros ({} bytes) to {out}",
+            "S2X WROTE {} macros ({} bytes) to {out}, digest {}",
             recs.len(),
-            bytes.len()
+            bytes.len(),
+            m.digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         );
+        // `S2_KEY_IN` + `S2_KEY_OUT`: the verifier key pinning these macros (a version-3 key).
+        if let (Ok(kin), Ok(kout)) = (std::env::var("S2_KEY_IN"), std::env::var("S2_KEY_OUT")) {
+            use super::super::super::verifier_key::VerifierKey;
+            let k = VerifierKey::from_bytes(&std::fs::read(&kin).expect("the key file"))
+                .expect("the verifier key")
+                .with_designb_macros(m.digest);
+            std::fs::write(&kout, k.to_bytes()).expect("write the pinned key");
+            println!("S2X KEY {kin} pinned to these macros -> {kout}");
+        }
     }
 
     /// The release key's group memo: the walk over the release sweep's synthetic statements

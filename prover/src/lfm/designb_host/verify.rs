@@ -34,6 +34,85 @@ pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 /// [`super::sched2::parse_macros`]). Unset: every group is emitted (the walk as before).
 pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
 
+/// The release macros [`MACROS_ENV`] names, read once a process: (path, records by key, digest).
+#[cfg(feature = "canon-tiers")]
+type LoadedMacros = (
+    String,
+    HashMap<String, Arc<super::sched2::GroupRec>>,
+    [u8; 32],
+);
+
+#[cfg(feature = "canon-tiers")]
+fn release_macros() -> Result<Option<&'static LoadedMacros>, String> {
+    static MACROS: OnceLock<Result<Option<LoadedMacros>, String>> = OnceLock::new();
+    MACROS
+        .get_or_init(|| match std::env::var(MACROS_ENV) {
+            Ok(path) => {
+                let t = std::time::Instant::now();
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("the design B release macros {path}: {e}"))?;
+                let m = super::sched2::parse_macros(&bytes)
+                    .map_err(|e| format!("the design B release macros {path}: {e}"))?;
+                eprintln!(
+                    "DBV MACROS: {} K / C macros read in {:.0} ms from {path} (digest {})",
+                    m.recs.len(),
+                    t.elapsed().as_secs_f64() * 1e3,
+                    hex32(&m.digest)
+                );
+                Ok(Some((path, m.recs, m.digest)))
+            }
+            Err(_) => Ok(None),
+        })
+        .as_ref()
+        .map(Option::as_ref)
+        .map_err(Clone::clone)
+}
+
+#[cfg(feature = "canon-tiers")]
+fn hex32(d: &[u8; 32]) -> String {
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether [`check_macros_pin`] accepted the release macros against the verifier key.
+#[cfg(feature = "canon-tiers")]
+static MACROS_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ★ The release macros ([`MACROS_ENV`]) are taken only if the verifier key pins their digest
+/// (a version-3 key, [`super::super::verifier_key::VerifierKey::designb_macros`]). A macro file
+/// with no key, under a key that pins none, or whose digest is not the pinned one is refused by
+/// name. A key's pin with no macro file given is fine (every group is emitted). Without
+/// `canon-tiers` the walk is not built and no macro is read.
+pub(crate) fn check_macros_pin(
+    key: Option<&super::super::verifier_key::VerifierKey>,
+) -> Result<(), String> {
+    #[cfg(feature = "canon-tiers")]
+    if let Some((path, _, digest)) = release_macros()? {
+        match key.and_then(|k| k.designb_macros()) {
+            Some(pin) if pin == *digest => {
+                MACROS_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Some(pin) => {
+                return Err(format!(
+                    "the design B release macros {path} (digest {}) are not the ones the verifier \
+                     key pins ({}): refused",
+                    hex32(digest),
+                    hex32(&pin)
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "the design B release macros {path} (digest {}): the verifier key pins no \
+                     release macros: refused",
+                    hex32(digest)
+                ));
+            }
+        }
+    }
+    #[cfg(not(feature = "canon-tiers"))]
+    let _ = key;
+    Ok(())
+}
+
 /// The release key's level-1 part: every body by its template id.
 pub(crate) struct ReleaseKey {
     pub(crate) rom: HashMap<u128, Arc<Body>>,
@@ -681,8 +760,8 @@ struct WalkState {
     mask: [Vec<bool>; NUM_CHIPS],
     scratch: std::sync::Mutex<Vec<(Vec<super::Instr>, Vec<u64>)>>,
     release: std::collections::HashSet<u128>,
-    /// The release macros ([`MACROS_ENV`]): (file, records, digest); `None` when unset.
-    macros: Option<(String, usize, [u8; 32])>,
+    /// Whether the release macros ([`MACROS_ENV`]) are in the memo.
+    macros: bool,
 }
 
 /// [`level1_schedule`] by the walk: its group records resolved into entries with no leaf
@@ -701,30 +780,12 @@ fn walk_schedule(
             // The release macros: each K or C record confirmed in the memo, structure only (the
             // walk takes the group's literal lanes from its own stripped emission).
             let mut memo = std::collections::HashMap::new();
-            let macros = match std::env::var(MACROS_ENV) {
-                Ok(path) => {
-                    let t = std::time::Instant::now();
-                    let bytes = std::fs::read(&path)
-                        .map_err(|e| format!("the design B release macros {path}: {e}"))?;
-                    let m = sched2::parse_macros(&bytes)
-                        .map_err(|e| format!("the design B release macros {path}: {e}"))?;
-                    eprintln!(
-                        "DBV MACROS: {} K / C macros read in {:.0} ms from {path} (digest {}..)",
-                        m.recs.len(),
-                        t.elapsed().as_secs_f64() * 1e3,
-                        m.digest[..8]
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<String>()
-                    );
-                    let n = m.recs.len();
-                    for (k, r) in m.recs {
-                        memo.insert(k, sched2::MemoState::Confirmed(r));
-                    }
-                    Some((path, n, m.digest))
+            let macros = release_macros()?;
+            if let Some((_, recs, _)) = macros {
+                for (k, r) in recs {
+                    memo.insert(k.clone(), sched2::MemoState::Confirmed(Arc::clone(r)));
                 }
-                Err(_) => None,
-            };
+            }
             Ok(WalkState {
                 rom: std::sync::Mutex::new(
                     key.rom
@@ -737,7 +798,7 @@ fn walk_schedule(
                 mask: super::mult_mask(),
                 scratch: Default::default(),
                 release: key.rom.keys().copied().collect(),
-                macros,
+                macros: macros.is_some(),
             })
         })
         .as_ref()
@@ -754,8 +815,15 @@ fn walk_schedule(
         learn: false,
         lean: false,
         disk: sched2::Disk::None,
-        capture: state.macros.is_some(),
+        capture: state.macros,
     };
+    if state.macros && !MACROS_PINNED.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(
+            "design B verify: the release macros are read but no verifier key pinned them: \
+             refused"
+                .into(),
+        );
+    }
     let state_ms = t_state.elapsed().as_secs_f64() * 1e3;
     let mut st = sched2::Stats::default();
     let workers = rayon::current_num_threads();

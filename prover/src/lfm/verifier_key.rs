@@ -19,9 +19,12 @@ use crate::genesis::genesis_stack_plan_with_count;
 use crate::tables::{decode, page::PageConfig, page_w, trace_builder::Traces};
 
 /// Version 1: entries only. Version 2 adds the inputs index
-/// ([`VerifierKey::inputs`]). Both are read.
+/// ([`VerifierKey::inputs`]). Version 3 adds, after the ELF digest, the digest
+/// of the design B release macros the key pins ([`VerifierKey::designb_macros`]);
+/// it is written only for a key that pins them. All three are read.
 const MAGIC_V1: &[u8; 8] = b"LVKEY\0\0\x01";
 const MAGIC: &[u8; 8] = b"LVKEY\0\0\x02";
+const MAGIC_V3: &[u8; 8] = b"LVKEY\0\0\x03";
 
 pub(crate) type KeyEntries = BTreeMap<[u8; 32], Vec<Commitment>>;
 
@@ -39,6 +42,17 @@ pub(crate) enum KeyMode<'a> {
     /// whatever their page-group order).
     #[cfg_attr(not(any(test, feature = "canon-tiers")), allow(dead_code))]
     CaptureInputs(&'a std::sync::Mutex<VerifierKey>),
+}
+
+impl KeyMode<'_> {
+    /// The trusted key this mode reads, if any.
+    #[cfg_attr(feature = "blake2b-320", allow(dead_code))]
+    pub(crate) fn verifier_key(&self) -> Option<&VerifierKey> {
+        match self {
+            KeyMode::Read(k) | KeyMode::Strict(k) => Some(k),
+            _ => None,
+        }
+    }
 }
 
 /// A key file is trusted like the verifier binary and the guest ELF. A
@@ -60,6 +74,9 @@ pub struct VerifierKey {
     /// each to its entry's stack digest. A verifier that finds its stack here
     /// takes the entry's roots without building the stack's columns.
     inputs: BTreeMap<[u8; 32], [u8; 32]>,
+    /// The digest of the design B release macros this key pins (a `DBMAC001` file's,
+    /// `designb_host::sched2::parse_macros`); `None`: no macro file is accepted with it.
+    designb_macros: Option<[u8; 32]>,
 }
 
 /// Both published envelopes and compression profiles use the same base
@@ -167,7 +184,23 @@ impl VerifierKey {
             elf: blake3::hash(elf),
             entries: BTreeMap::new(),
             inputs: BTreeMap::new(),
+            designb_macros: None,
         }
+    }
+
+    /// The digest of the design B release macros this key pins, if any.
+    #[cfg_attr(
+        any(not(feature = "parallel"), feature = "blake2b-320"),
+        allow(dead_code)
+    )]
+    pub(crate) fn designb_macros(&self) -> Option<[u8; 32]> {
+        self.designb_macros
+    }
+
+    /// This key pinning the design B release macros of digest `digest` (a version-3 key).
+    pub fn with_designb_macros(mut self, digest: [u8; 32]) -> Self {
+        self.designb_macros = Some(digest);
+        self
     }
 
     /// Commit the canonical prepared stacks for this ELF under the published format.
@@ -205,10 +238,12 @@ impl VerifierKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(bytes);
         let magic = reader.take(MAGIC.len())?;
-        let indexed = if magic == MAGIC {
-            true
+        let (indexed, pinned) = if magic == MAGIC {
+            (true, false)
+        } else if magic == MAGIC_V3 {
+            (true, true)
         } else if magic == MAGIC_V1 {
-            false
+            (false, false)
         } else {
             return Err("unknown verifier key magic or version".into());
         };
@@ -219,6 +254,11 @@ impl VerifierKey {
         };
         let format = digest(&mut reader)?;
         let elf = digest(&mut reader)?;
+        let designb_macros = if pinned {
+            Some(*digest(&mut reader)?.as_bytes())
+        } else {
+            None
+        };
         let mut inputs = BTreeMap::new();
         if indexed {
             let count = u32::from_le_bytes(reader.take(4)?.try_into().unwrap());
@@ -260,14 +300,21 @@ impl VerifierKey {
             elf,
             entries,
             inputs,
+            designb_macros,
         })
     }
 
     /// Encode the key, ordering the unique entries by stack digest.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = MAGIC.to_vec();
+        let mut bytes = match self.designb_macros {
+            Some(_) => MAGIC_V3.to_vec(),
+            None => MAGIC.to_vec(),
+        };
         bytes.extend_from_slice(self.format.as_bytes());
         bytes.extend_from_slice(self.elf.as_bytes());
+        if let Some(m) = &self.designb_macros {
+            bytes.extend_from_slice(m);
+        }
         let count = u32::try_from(self.inputs.len()).expect("a key's inputs count fits");
         bytes.extend_from_slice(&count.to_le_bytes());
         for (by, stack) in &self.inputs {
@@ -522,13 +569,32 @@ mod tests {
             elf: blake3::hash(b"elf"),
             entries,
             inputs: BTreeMap::from([([9u8; 32], [2u8; 32])]),
+            designb_macros: None,
         };
         let bytes = key.to_bytes();
+        assert_eq!(
+            &bytes[..8],
+            MAGIC,
+            "a key without a macro pin stays version 2"
+        );
         let back = VerifierKey::from_bytes(&bytes).expect("a written key reads back");
         assert_eq!(back.entries, key.entries);
         assert_eq!(back.inputs, key.inputs);
+        assert_eq!(back.designb_macros, None);
         assert_eq!(back.to_bytes(), bytes);
         assert!(VerifierKey::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        // A version-3 key: the macro pin after the ELF digest, the rest as version 2.
+        let pinned = VerifierKey::from_bytes(&bytes)
+            .expect("the key")
+            .with_designb_macros([7u8; 32]);
+        let v3 = pinned.to_bytes();
+        assert_eq!(&v3[..8], MAGIC_V3);
+        assert_eq!(&v3[8 + 64..8 + 96], &[7u8; 32]);
+        assert_eq!(&v3[8 + 96..], &bytes[8 + 64..]);
+        let back = VerifierKey::from_bytes(&v3).expect("a version-3 key reads back");
+        assert_eq!(back.designb_macros(), Some([7u8; 32]));
+        assert_eq!((back.entries, back.inputs), (key.entries, key.inputs));
+        assert!(VerifierKey::from_bytes(&v3[..8 + 80]).is_err());
     }
 
     /// Every input of a prepared stack's columns moves its inputs digest:

@@ -4095,6 +4095,9 @@ pub(super) fn verify_blake3_block_compression_using(
     let last = compression.last();
     check_last_level_format(last)?;
     refuse_a_panic(|| {
+        // Design B's release macros are taken only under a verifier key that pins them.
+        #[cfg(not(feature = "blake2b-320"))]
+        super::designb_host::verify::check_macros_pin(key.verifier_key())?;
         // Design B with the release key: the plan's lean parts and the walk read the release
         // shape table of the ELF (built once a process).
         let release = match level1_key(LastProof::Tight(body))? {

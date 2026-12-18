@@ -1756,6 +1756,9 @@ fn check_range_compression(
     check: FileCheck<'_>,
     key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
+    // Design B's release macros are taken only under a verifier key that pins them.
+    #[cfg(not(feature = "blake2b-320"))]
+    super::designb_host::verify::check_macros_pin(key.verifier_key())?;
     let mut lap = super::verify_stamps::Lap::start();
     let body = compression_file_parts(file, compression, CLUSTER_COMPRESSION_FILE_VERSION)?;
     let mut body = Reader::new(body);
