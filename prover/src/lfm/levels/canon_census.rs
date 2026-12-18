@@ -2139,8 +2139,12 @@ fn designb_l2_leaf_rom() {
         let (name, path) = spec_file.split_once('=').expect("name=path");
         let plan_b = plan_of(path);
         let rows_b = ProgramRows::of(&plan_b.closed_block_program().expect("level 1"));
-        let nat = chain(name, "natural", &plan_b, &rows_b, None, None, 3);
-        KEEP_LEGS.with(|x| x.set(true));
+        // `LEAFROM_ARM=natural`: schedule the natural chain's legs (today's layout at every
+        // level) against the tier-grid ROM, in place of the canonical chain's.
+        let natural_arm = std::env::var("LEAFROM_ARM").is_ok_and(|v| v == "natural");
+        KEEP_LEGS.with(|x| x.set(natural_arm));
+        let mut nat = chain(name, "natural", &plan_b, &rows_b, None, None, 3);
+        KEEP_LEGS.with(|x| x.set(!natural_arm));
         let mut can = chain(
             name,
             "canon",
@@ -2153,7 +2157,14 @@ fn designb_l2_leaf_rom() {
         KEEP_LEGS.with(|x| x.set(false));
         let mut line = Vec::new();
         let mut block_missed = 0usize;
-        for (&level, l) in can.legs.iter_mut() {
+        println!(
+            "LEAFROM {name} arm {} levels natural {} canon {}",
+            if natural_arm { "natural" } else { "canon" },
+            nat.shapes.len(),
+            can.shapes.len()
+        );
+        let arm = if natural_arm { &mut nat } else { &mut can };
+        for (&level, l) in arm.legs.iter_mut() {
             let (instrs, marks) = l.prog.take().expect("kept leg");
             let d = schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
                 .unwrap_or_else(|e| panic!("{name} L{level}: {e}"));
