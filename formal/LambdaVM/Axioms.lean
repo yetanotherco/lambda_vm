@@ -210,3 +210,41 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Ensembles.Machine.tableSoundness
 #print axioms LambdaVM.Ensembles.Machine.cpu_rows_correct
 #print axioms LambdaVM.Ensembles.Machine.read_sees_last_write
+
+-- The word memory: the six CPU load and store tables and MEMW_W.
+#print axioms LambdaVM.MEM_LOAD8.circuit
+#print axioms LambdaVM.MEM_STORE8.circuit
+#print axioms LambdaVM.MEM_LOADW.circuit
+#print axioms LambdaVM.MEMW_W.circuit
+#print axioms LambdaVM.MemWord.stepsForward
+#print axioms LambdaVM.MEM_STOREW.circuit
+#print axioms LambdaVM.MEM_LOAD2W.circuit
+#print axioms LambdaVM.MEM_STORE2W.circuit
+#print axioms LambdaVM.MemWord.next_key
+-- The page tables: a program page, a private-input block and a zero block.
+#print axioms LambdaVM.PAGE_W.circuit
+#print axioms LambdaVM.PAGE_W.privateCircuit
+#print axioms LambdaVM.PAGE_W.zeroCircuit
+#print axioms LambdaVM.PAGE_W.key_ok
+-- The memory in the machine ensemble.
+#print axioms LambdaVM.Ensembles.MemoryParts.Access.memStage
+#print axioms LambdaVM.Ensembles.MemoryParts.store2W_access
+#print axioms LambdaVM.Ensembles.Machine.access_staged
+#print axioms LambdaVM.Ensembles.Machine.pages_staged
+#print axioms LambdaVM.Ensembles.Machine.rows_correct
+-- A memory read sees the last write.
+#print axioms LambdaVM.MemChain.Sorted.read_sees_last_write
+#print axioms LambdaVM.MemChain.checkAccesses_lawful
+#print axioms LambdaVM.MEM_LOAD8.mem_tokens
+#print axioms LambdaVM.MEM_STORE8.mem_tokens
+#print axioms LambdaVM.MEM_LOADW.mem_tokens
+#print axioms LambdaVM.MEM_STOREW.mem_tokens
+#print axioms LambdaVM.MEM_LOAD2W.mem_tokens
+#print axioms LambdaVM.MEM_STORE2W.mem_tokens
+#print axioms LambdaVM.MEMW_W.mem_tokens
+#print axioms LambdaVM.PAGE_W.mem_tokens
+#print axioms LambdaVM.PAGE_W.private_mem_tokens
+#print axioms LambdaVM.PAGE_W.zero_mem_tokens
+#print axioms LambdaVM.Ensembles.MemFile.read_sees_last_write
+#print axioms LambdaVM.Ensembles.Machine.onlyMemUsers
+#print axioms LambdaVM.Ensembles.Machine.memory_read_sees_last_write
