@@ -320,7 +320,9 @@ impl LfmChipRecords {
     /// The real rows' value words.
     fn value_words(&self) -> &[u64] {
         let w = self.kind.values().words_per_row();
-        &self.values.words()[self.start * w..(self.start + self.real) * w]
+        // A canonical tier's table may start past the chip's last real row (`real` 0).
+        let start = if self.real == 0 { 0 } else { self.start };
+        &self.values.words()[start * w..(start + self.real) * w]
     }
 
     /// Every column as the host writes it, canonical: the prefix's, then the

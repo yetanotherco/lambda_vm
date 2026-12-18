@@ -1945,6 +1945,12 @@ pub(crate) mod test_hooks;
 #[cfg(all(test, not(feature = "test-security")))]
 mod base_feed_tests;
 
+#[cfg(all(test, feature = "parallel"))]
+mod poc_b_census;
+
+#[cfg(all(test, feature = "parallel"))]
+mod canon_census;
+
 /// Tests only: the first cell of the first non-empty column of `columns`
 /// moved by one.
 #[cfg(test)]

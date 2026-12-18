@@ -293,3 +293,54 @@ pub(super) fn apply(config: ChainConfig) -> ChainConfig {
     }
     config
 }
+
+/// Design B canon census (tests only): an explicit table plan for the shapes this thread builds
+/// from rows equal to `real`: each LFM group's chunk list (in [`super::table_rows`]' order, the
+/// fixed range group last), the lean families' chunk lists, and the group sizes for the shape
+/// list equal to `sizes.0`. `None` keeps the format's own function.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CanonPlan {
+    pub(crate) real: Vec<usize>,
+    pub(crate) lfm: Vec<Option<Vec<usize>>>,
+    pub(crate) rounds: Option<Vec<usize>>,
+    pub(crate) heads: Option<Vec<usize>>,
+    pub(crate) muxes: Option<Vec<usize>>,
+    pub(crate) caps: Option<Vec<usize>>,
+    pub(crate) cap_reads: Option<Vec<usize>>,
+    pub(crate) sizes: Option<(Vec<(usize, usize)>, Vec<usize>)>,
+}
+
+thread_local! {
+    static CANON: std::cell::RefCell<Vec<CanonPlan>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Every W-LFM shape on this thread from rows matching one of `plans` takes that plan until the
+/// guard drops.
+pub(crate) struct CanonOverride(Vec<CanonPlan>);
+
+impl Drop for CanonOverride {
+    fn drop(&mut self) {
+        CANON.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+pub(crate) fn set_canon(plans: Vec<CanonPlan>) -> CanonOverride {
+    CanonOverride(CANON.with(|c| std::mem::replace(&mut *c.borrow_mut(), plans)))
+}
+
+/// The plan for rows `real`, if any.
+pub(super) fn canon_for(real: &[usize]) -> Option<CanonPlan> {
+    CANON.with(|c| c.borrow().iter().find(|p| p.real == real).cloned())
+}
+
+/// The group sizes a plan names for exactly `shapes`, if any.
+pub(super) fn canon_sizes(shapes: &[(usize, usize)]) -> Option<Vec<usize>> {
+    CANON.with(|c| {
+        c.borrow().iter().find_map(|p| {
+            p.sizes
+                .as_ref()
+                .filter(|(s, _)| s.as_slice() == shapes)
+                .map(|(_, z)| z.clone())
+        })
+    })
+}

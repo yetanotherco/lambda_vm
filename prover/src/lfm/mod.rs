@@ -100,6 +100,9 @@ mod route2_shape_key;
 pub(crate) mod route2_sponge;
 #[cfg(test)]
 mod s0_census;
+// The canonical-tier census's own copy of the S0 census (zf/designB-canon3).
+#[cfg(test)]
+mod s0_census_canon;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
 #[allow(dead_code)]
 pub(crate) mod route2_b2;
