@@ -1206,7 +1206,9 @@ fn hash_range3(
         ins.reads_into(&mut r);
         for a in &r {
             let a = a.0;
-            if let Some(v) = cval.get(&a) {
+            if let Some(v) = cval.get(&a)
+                && !const_slots()
+            {
                 hs.u(4);
                 hs.u(*v);
                 (94u64, *v).hash(&mut ht);
@@ -1236,6 +1238,13 @@ fn hash_range3(
         }
     }
     (hs.fin(), ext, rows, n)
+}
+
+/// `S0_CONST_SLOTS=1`: constant reads are outside reads (per-block data at a per-block address),
+/// not values at fixed addresses: shows which new bodies only a constant's value splits.
+fn const_slots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("S0_CONST_SLOTS").is_ok_and(|v| v == "1"))
 }
 
 pub(crate) fn analyse3(
