@@ -11,7 +11,7 @@ use super::*;
 use crate::lfm::{
     block_node::bind_fixed_leaf_join,
     whir_block::{PartsOf, finish_program},
-    wlfm_leg::{emit_wlfm_leg, wlfm_leg_builder},
+    wlfm_leg::{emit_wlfm_leg_marked, wlfm_leg_builder},
 };
 
 /// The join's level in the chain: the leaves are level 1.
@@ -71,6 +71,14 @@ pub(crate) fn join_program(
     plan: &WhirBlockPlan,
     children: &[&WlfmChild],
 ) -> Result<LfmProgram, String> {
+    join_program_marked(plan, children).map(|made| made.program)
+}
+
+/// [`join_program`] with its legs' arenas and marks.
+pub(crate) fn join_program_marked(
+    plan: &WhirBlockPlan,
+    children: &[&WlfmChild],
+) -> Result<JoinMade, String> {
     if children.len() != 2
         || children.iter().any(|child| {
             child.artifacts.prep != WlfmPrep::Closing
@@ -84,14 +92,52 @@ pub(crate) fn join_program(
         builder = builder.with_cap_mux(cap);
     }
     let mut legs = Vec::with_capacity(children.len());
-    for child in children {
+    let mut marks = [Vec::new(), Vec::new()];
+    let mut arenas = [0; 2];
+    for (k, child) in children.iter().enumerate() {
         let arena = builder.declare_arena(0);
-        legs.push(emit_wlfm_leg(&mut builder, child, arena)?);
+        arenas[k] = arena;
+        legs.push(emit_wlfm_leg_marked(
+            &mut builder,
+            child,
+            arena,
+            Some(&mut marks[k]),
+        )?);
     }
     bind_fixed_leaf_join(&mut builder, &legs, &plan.child_layout());
-    finish_program(builder).map(|program| {
-        program.with_lean_tail(chain_lean_tail(ChainKind::FixedClosing, JOIN_LEVEL))
+    let program = finish_program(builder)?
+        .with_lean_tail(chain_lean_tail(ChainKind::FixedClosing, JOIN_LEVEL));
+    Ok(JoinMade {
+        program,
+        marks,
+        arenas,
     })
+}
+
+/// The join's program with each leg's arena and where its parts end (the front, each group,
+/// the closing): what its execution streams over.
+pub(crate) struct JoinMade {
+    pub(crate) program: LfmProgram,
+    pub(crate) marks: [Vec<u32>; 2],
+    pub(crate) arenas: [crate::lfm::instr::ArenaId; 2],
+}
+
+/// The join's arena pieces: leg 0's parts, then leg 1's, numbered in that order.
+fn join_pieces(made: &JoinMade) -> Vec<crate::lfm::executor::ArenaPiece> {
+    let mut pieces = Vec::new();
+    for (arena, marks) in made.arenas.iter().zip(&made.marks) {
+        let mut start = 0u32;
+        for &end in marks {
+            pieces.push(crate::lfm::executor::ArenaPiece {
+                arena: *arena,
+                start,
+                len: end - start,
+                group: pieces.len(),
+            });
+            start = end;
+        }
+    }
+    pieces
 }
 
 /// A leaf's host preparation (level 1, a non-last Closing level).
@@ -346,7 +392,13 @@ pub(crate) fn decode_handoff(
     ))
 }
 
-type JoinEntry = (LfmProgram, WlfmPrebuild);
+/// The join kept per (this machine's leaf identity, the chain's stop and last level): the peer
+/// leaf's identity it was made for, the program with its marks and its host preparation.
+struct JoinEntry {
+    peer_id: multilinear::whir_commit::Commitment,
+    made: JoinMade,
+    kept: WlfmPrebuild,
+}
 
 fn join_cache() -> &'static std::sync::Mutex<std::collections::HashMap<Vec<u8>, JoinEntry>> {
     static CACHE: std::sync::OnceLock<
@@ -389,77 +441,162 @@ pub(super) fn prove_pair_upper(
             },
         );
     }
+    let sl = (stop, last);
+    let own_child = leaf_child(plan, &levels[0].build);
+    // The join this leaf's last proof used (its program is a function of both leaves' identities,
+    // and the peer's is the tuple's): when kept, its execution streams beside this leaf's prove,
+    // leg 1 (this leaf) piece by piece as the prove opens its groups, leg 0 (the worker's) as its
+    // leaf lands.
+    let mut key = own_child.artifacts.program_id.to_vec();
+    key.extend_from_slice(format!("{stop:?}{last:?}").as_bytes());
+    let predicted = join_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    let streaming = predicted.is_some() && stream_wrap;
     let t = std::time::Instant::now();
-    let own = super::super::wlfm::prove_wlfm_traces_as(
-        &levels[0].build,
-        filled,
-        prefix_check(),
-        WlfmProving::Streamed,
-    )
-    .map_err(|e| format!("level 1 (leaf 1): {e}"))?;
-    let leaf_end = now();
+    let scoped = std::thread::scope(|scope| -> Result<_, String> {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
+        let (tx1, rx1) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
+        let mut streamer = None;
+        if streaming && let Some(p) = predicted.as_ref() {
+            let pieces = join_pieces(&p.made);
+            let program = &p.made.program;
+            let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
+            streamer = Some(scope.spawn(move || {
+                stream_level_over_arenas(
+                    program,
+                    pieces,
+                    hasher,
+                    rx.into_iter().map(Ok),
+                    t0,
+                    stream_opts,
+                    |_| {},
+                )
+            }));
+            let n0 = p.made.marks[0].len();
+            let tx = tx.clone();
+            scope.spawn(move || {
+                for (i, words) in rx1 {
+                    if tx.send((n0 + i, words)).is_err() {
+                        break;
+                    }
+                }
+            });
+        } else {
+            drop((rx, rx1));
+        }
+        let public = filled.public_words().to_vec();
+        let pieces = LevelPieces::default();
+        let own = super::super::wlfm::prove_wlfm_traces_observed(
+            &levels[0].build,
+            filled,
+            prefix_check(),
+            WlfmProving::Streamed,
+            &|opened| {
+                if streaming {
+                    pieces.send(&own_child, &public, &tx1, opened);
+                }
+            },
+        );
+        drop(tx1);
+        let own = own.map_err(|e| format!("level 1 (leaf 1): {e}"))?;
+        pieces.finish(1)?;
+        let leaf_prove = t.elapsed().as_secs_f64();
+        let leaf_end = now();
+        let tw = std::time::Instant::now();
+        let bytes = exchange.peer_leaf()?;
+        let waited = tw.elapsed().as_secs_f64();
+        let (peer_child, peer_proof) = decode_handoff(plan, &bytes)?;
+        eprintln!(
+            "A7 PAIR leaf 1 proved at {leaf_end:.3}; leaf 0 ({} B) in at {:.3} (waited {waited:.3} s){}",
+            bytes.len(),
+            now(),
+            if streaming { "; the join streams" } else { "" }
+        );
+        drop(bytes);
+        if let Some(p) = predicted.as_ref().filter(|_| streaming) {
+            if p.peer_id != peer_child.artifacts.program_id {
+                return Err("the worker's leaf is not the one the kept join was made for".into());
+            }
+            let arena = wlfm_leg_arena(&peer_child, &peer_proof)?;
+            let mut start = 0usize;
+            for (i, &end) in p.made.marks[0].iter().enumerate() {
+                let end = end as usize;
+                let _ = tx.send((i, arena[start..end].to_vec()));
+                start = end;
+            }
+        }
+        drop(tx);
+        let streamed = match streamer {
+            Some(handle) => Some(
+                handle
+                    .join()
+                    .map_err(|_| "the join's streamed execution panicked".to_string())??,
+            ),
+            None => None,
+        };
+        Ok((own, peer_child, peer_proof, streamed, leaf_prove, leaf_end))
+    });
+    let (own, peer_child, peer_proof, streamed, leaf_prove, leaf_end) = scoped?;
     times.levels.push(LevelClock {
         execute_from,
         executed,
         fill,
-        prove: t.elapsed().as_secs_f64(),
+        prove: leaf_prove,
         end: leaf_end,
     });
-    let own_child = leaf_child(plan, &levels[0].build);
     levels[0].build.release_prover_half();
+    // The join: the kept one, or made here (the first proof of this leaf).
     let t = std::time::Instant::now();
-    let bytes = exchange.peer_leaf()?;
-    let waited = t.elapsed().as_secs_f64();
-    let (peer_child, peer_proof) = decode_handoff(plan, &bytes)?;
-    let peer_at = now();
-    eprintln!(
-        "A7 PAIR leaf 1 proved at {leaf_end:.3}; leaf 0 ({} B) in at {peer_at:.3} (waited {waited:.3} s)",
-        bytes.len()
-    );
-    drop(bytes);
-    let sl = (stop, last);
-    // The join: its program and host preparation per pair of leaf identities, taken out of the
-    // cache for this proof and checked in again after its execution.
-    let t = std::time::Instant::now();
-    let mut key = peer_child.artifacts.program_id.to_vec();
-    key.extend_from_slice(&own_child.artifacts.program_id);
-    key.extend_from_slice(format!("{stop:?}{last:?}").as_bytes());
-    let cached = join_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
-    let hit = cached.is_some();
-    let (program, pre, keep) = match cached {
-        Some((program, kept)) => {
-            let pre = kept.copy_closing_prebuild();
-            (program, pre, Some(kept))
+    let hit = predicted.is_some();
+    let (made, pre, kept) = match predicted {
+        Some(p) => {
+            if p.peer_id != peer_child.artifacts.program_id {
+                return Err("the worker's leaf is not the one the kept join was made for".into());
+            }
+            let pre = p.kept.copy_closing_prebuild();
+            (p.made, pre, Some(p.kept))
         }
         None => {
-            let program = join_program(plan, &[&peer_child, &own_child])?;
-            let pre = prepare_join(plan, &program, sl)?;
-            let keep = (pre.artifacts().prep == WlfmPrep::Closing).then(|| pre.copy_closing_prebuild());
-            (program, pre, keep)
+            let made = join_program_marked(plan, &[&peer_child, &own_child])?;
+            let pre = prepare_join(plan, &made.program, sl)?;
+            let kept = (pre.artifacts().prep == WlfmPrep::Closing)
+                .then(|| pre.copy_closing_prebuild());
+            (made, pre, kept)
         }
     };
-    let mut check_in = keep.map(|kept| (key, kept));
+    let JoinMade {
+        program,
+        marks,
+        arenas: join_arenas,
+    } = made;
+    let peer_id = peer_child.artifacts.program_id;
+    let mut check_in = kept.map(|kept| (key, peer_id, marks, join_arenas, kept));
     let setup = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
-    let mut arenas: Vec<Vec<LfmWord>> = vec![
-        wlfm_leg_arena(&peer_child, &peer_proof)?,
-        wlfm_leg_arena(&own_child, &own)?,
-    ];
+    let mut streamed_in: Option<super::super::proof::LfmFilled> = None;
+    let mut arenas: Vec<Vec<LfmWord>> = match streamed {
+        Some((filled, _)) => {
+            streamed_in = Some(filled);
+            Vec::new()
+        }
+        None => vec![
+            wlfm_leg_arena(&peer_child, &peer_proof)?,
+            wlfm_leg_arena(&own_child, &own)?,
+        ],
+    };
     drop(peer_proof);
     let build = commit_level(pre, JOIN_LEVEL)?;
     let committed = t.elapsed().as_secs_f64();
     eprintln!(
-        "A7 PAIR join cache {} setup {setup:.3} s arenas+commit {committed:.3} s",
-        if hit { "hit" } else { "miss" }
+        "A7 PAIR join cache {} {} setup {setup:.3} s arenas+commit {committed:.3} s",
+        if hit { "hit" } else { "miss" },
+        if streamed_in.is_some() { "streamed beside leaf 1" } else { "executed after both leaves" },
     );
     let mut proofs = vec![own];
     let mut current = Level { program, build };
     let mut index = JOIN_LEVEL;
-    // The level's execution when it streamed beside the prove of the level below.
-    let mut streamed_in: Option<super::super::proof::LfmFilled> = None;
     loop {
         let level_from = now();
         let goes_on = more(stop, index, &current.build);
@@ -483,13 +620,24 @@ pub(super) fn prove_pair_upper(
             };
             let fill_secs = t.elapsed().as_secs_f64();
             if index == JOIN_LEVEL
-                && let Some((key, kept)) = check_in.take()
+                && let Some((key, peer_id, marks, arenas, kept)) = check_in.take()
             {
                 let whole = take_whole_program(&mut current.program, sizes);
                 join_cache()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, (whole, kept));
+                    .insert(
+                        key,
+                        JoinEntry {
+                            peer_id,
+                            made: JoinMade {
+                                program: whole,
+                                marks,
+                                arenas,
+                            },
+                            kept,
+                        },
+                    );
             }
             let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
             let next = goes_on.then(|| {
