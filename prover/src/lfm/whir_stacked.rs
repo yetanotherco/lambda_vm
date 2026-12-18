@@ -272,6 +272,8 @@ fn emit_claimed(
     let _cs = super::builder::census_hook::Scope::new("emit_claimed");
     let mut claimed: Option<Ext> = None;
     for column in run.flat_map(|poly| columns_of(layout, poly)) {
+        // Design B census (tests only): one scope per column term.
+        let _s = super::builder::census_hook::Scope::new("claimed_term");
         claimed = Some(match claimed {
             None => b.emul(weights[column], values[column]),
             Some(acc) => b.emul_add(weights[column], values[column], acc),

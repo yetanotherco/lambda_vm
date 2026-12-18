@@ -614,6 +614,8 @@ fn emit_wlfm_leg_digesting(
         // it, each column read where the host's evaluated check reads it.
         if let Some(d) = digest.as_mut() {
             while digested_at < digested.len() && tables.contains(&digested[digested_at].0) {
+                // Design B census (tests only): one scope per digested table.
+                let _s = super::builder::census_hook::Scope::new("digest_table");
                 let (t, num_vars, count) = digested[digested_at];
                 let slot = t - start;
                 let targets = super::wlfm::prefix_targets(&owned.layouts[slot], count)?;

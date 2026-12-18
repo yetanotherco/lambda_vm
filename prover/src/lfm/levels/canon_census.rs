@@ -1844,3 +1844,322 @@ fn designb_host_l2l3() {
     );
     assert!(sums.iter().all(|s| s.4), "an upper program's columns differ");
 }
+
+/// Round 3d piece 6: the L2 / L3 leaf ROM built from the tier grid alone, then checked on blocks.
+///
+/// Release side (no block but the tier reference, `ROM_REF`): level-1 canonical shapes over a
+/// grid of the up-front tiers (every instruction scale of the ladder at the reference's rounds and
+/// tail; every tail scale at the reference's instruction rack; round remainders of `ROM_Q` form at
+/// 0 ..= 3 full chunks; and the cross of `ROM_CROSS` scales), each with its level-2 leg; each
+/// level-2 program under the primary / up-r16 / up-r12 tiers with its level-3 leg; every leg cut
+/// into the design-B host's leaf bodies, their union the ROM.
+/// Block side (`CANON_FILES`): the canonical chain of each block (`CANON3` rules) and its leg
+/// programs scheduled against the ROM; a leaf body not in it is a miss (printed by label, then
+/// dropped, so the ROM stays the release one).
+#[cfg(not(feature = "blake2b-320"))]
+#[test]
+#[ignore = "Design B L2 / L3 leaf ROM: emits hundreds of legs (minutes, ~GBs)"]
+fn designb_l2_leaf_rom() {
+    use crate::lfm::designb_host::{Rom, mult_mask, schedule_of_program};
+    use crate::lfm::wlfm::chip_chunk_rows_split;
+    use std::sync::Mutex;
+    let elf = std::fs::read(std::env::var("POC_B_ELF").expect("POC_B_ELF")).expect("the ELF");
+    let spec = spec();
+    use crate::block_whir::BlockFormat;
+    let format = BlockFormat::DEFAULT;
+    let presets = crate::lfm::whir_block::verifier_presets(format);
+    let plan_of = |path: &str| {
+        let st = statement_of(path);
+        level_plan_with(
+            elf.as_slice().into(),
+            &presets.base_options,
+            &format,
+            st.view(),
+            PreparedRootsFrom::Commit,
+            None,
+            false,
+        )
+        .expect("the plan")
+    };
+    let mask = mult_mask();
+    let rom: Rom = Mutex::new(HashMap::new());
+    let compression = ProofCompression::Four;
+    let (stop, last) = (compression.stop(), compression.last());
+    // The tier reference: its chain fills the per-level reference rows.
+    let ref_path = std::env::var("ROM_REF").expect("ROM_REF");
+    let plan = plan_of(&ref_path);
+    let rows = ProgramRows::of(&plan.closed_block_program().expect("level 1"));
+    let mut refs: BTreeMap<usize, ProgramRows> = BTreeMap::new();
+    {
+        let nat = chain("ref", "natural", &plan, &rows, None, None, 3);
+        let _ = chain("ref", "canon", &plan, &rows, Some((&spec, &mut refs)), Some(&nat), 3);
+    }
+    let rounds = level_rounds(&plan);
+    let bound: ChainKind = Some(*plan.id()).into();
+    let natural_build = build_level_shape(&rows, rounds, (stop, 1), last, bound).expect("nat");
+    let padded = crate::lfm::layout::padded_rows;
+    let cuts = level_cuts(1);
+    let cut = crate::lfm::wlfm::wlfm_chunk_log();
+    let small = |c: usize| c == chip::CONST || c == chip::PUBLIC;
+    let lists_at = |s: f64| -> Vec<Option<Vec<usize>>> {
+        LFM.iter()
+            .enumerate()
+            .map(|(k, &(_, c))| {
+                c.map(|c| {
+                    if small(c) {
+                        return natural_build.artifacts.lfm_chunks[k].clone();
+                    }
+                    let target = (rows.real[c] as f64 * s).ceil() as usize;
+                    chip_chunk_rows_split(
+                        target,
+                        padded(target),
+                        cuts.log_for(Some(c), cut),
+                        cuts.1,
+                    )
+                })
+            })
+            .collect()
+    };
+    let tail_at = |s: f64| {
+        let t = |c: usize| (rows.real[c] as f64 * s).ceil() as usize;
+        crate::lfm::b3l_tables::B3lShape::of_rows_with_tail(
+            t(chip::B3L),
+            0,
+            t(chip::MUX),
+            t(chip::CAP),
+            t(chip::CAP_READ),
+            rows.greedy_lean_tail,
+            rows.lean_tail,
+        )
+    };
+    let full = *natural_build
+        .artifacts
+        .b3l
+        .rounds
+        .iter()
+        .max()
+        .expect("round chunks");
+    let full_log = full.trailing_zeros();
+    let ref_rounds = natural_build.artifacts.b3l.rounds.clone();
+    let n0 = ref_rounds.iter().filter(|&&r| r == full).count();
+    let ladder = spec.scales.clone();
+    let q: u32 = std::env::var("ROM_Q")
+        .ok()
+        .map_or(15, |v| v.parse().expect("q"));
+    // Grid points: (instruction scale, rounds, tail scale).
+    let mut points: Vec<(f64, Vec<usize>, f64)> = Vec::new();
+    for &s in &ladder {
+        points.push((s, ref_rounds.clone(), 1.0));
+        points.push((1.0, ref_rounds.clone(), s));
+    }
+    for n in 0..=3usize {
+        for k in 0..(1usize << (full_log - q)) {
+            let mut r = vec![full; n];
+            r.extend(pieces(k << q));
+            if !r.is_empty() {
+                points.push((1.0, r, 1.0));
+            }
+        }
+    }
+    let cross: Vec<f64> = std::env::var("ROM_CROSS")
+        .ok()
+        .map(|v| v.split(',').map(|x| x.parse().expect("scale")).collect())
+        .unwrap_or_default();
+    for &a in &cross {
+        for &b in &cross {
+            for n in [n0.saturating_sub(1), n0, n0 + 1] {
+                let mut r = vec![full; n];
+                r.push(full >> 1);
+                points.push((a, r, b));
+            }
+        }
+    }
+    let workers: usize = std::env::var("ROM_WORKERS")
+        .ok()
+        .map_or(24, |v| v.parse().expect("workers"));
+    println!(
+        "LEAFROM grid: {} level-1 points (q {q}, cross {cross:?}), {workers} workers",
+        points.len()
+    );
+    let t0 = std::time::Instant::now();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let l2cands: Vec<Cand> = spec
+        .candidates()
+        .into_iter()
+        .filter(|c| matches!(c.tag, "primary" | "up-r16" | "up-r12"))
+        .collect();
+    let legs = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| {
+                KEEP_LEGS.with(|x| x.set(true));
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((si, r, ti)) = points.get(i) else { break };
+                    let ts = tail_at(*ti);
+                    let p1 = CanonPlan {
+                        real: rows.real.to_vec(),
+                        lfm: lists_at(*si),
+                        rounds: Some(r.clone()),
+                        heads: Some(ts.heads.clone()),
+                        muxes: Some(ts.muxes.clone()),
+                        caps: Some(ts.caps.clone()),
+                        cap_reads: Some(ts.cap_reads.clone()),
+                        sizes: None,
+                    };
+                    let (b1, child) = {
+                        let _g = tf::set_canon(vec![p1.clone()]);
+                        let b = build_level_shape(&rows, rounds, (stop, 1), last, bound)
+                            .unwrap_or_else(|e| panic!("point {i}: {e}"));
+                        let child = child_of_build(&plan, &b, 1);
+                        (b, child)
+                    };
+                    if !level_more(stop, 1, &b1) {
+                        continue;
+                    }
+                    let l2 = {
+                        let _g = tf::set_canon(vec![p1.clone()]);
+                        leg(&child, 2)
+                    };
+                    legs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let rows2 = l2.rows;
+                    let (instrs, marks) = l2.prog.expect("kept");
+                    schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
+                        .unwrap_or_else(|e| panic!("point {i} L2: {e}"));
+                    let rounds2 = child.artifacts.rounds;
+                    let bound2 = ChainKind::after(&child.artifacts);
+                    let nat2 = {
+                        let _g = tf::set_canon(vec![p1.clone()]);
+                        build_level_shape(&rows2, rounds2, (stop, 2), last, bound2)
+                            .unwrap_or_else(|e| panic!("point {i} L2 shape: {e}"))
+                    };
+                    for c in &l2cands {
+                        let (p2, _, _, _) = canon_plan(2, &rows2, &nat2, &refs[&2], &spec, c);
+                        let _g = tf::set_canon(vec![p1.clone(), p2]);
+                        let b2 = build_level_shape(&rows2, rounds2, (stop, 2), last, bound2)
+                            .unwrap_or_else(|e| panic!("point {i} L2 canon: {e}"));
+                        if !level_more(stop, 2, &b2) {
+                            continue;
+                        }
+                        let l3 = leg(&child_of_build(&plan, &b2, 2), 3);
+                        legs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let (instrs, marks) = l3.prog.expect("kept");
+                        schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
+                            .unwrap_or_else(|e| panic!("point {i} L3: {e}"));
+                    }
+                }
+                KEEP_LEGS.with(|x| x.set(false));
+            });
+        }
+    });
+    let held: std::collections::HashSet<u128> = rom
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, b)| b.is_some())
+        .map(|(h, _)| *h)
+        .collect();
+    {
+        let r = rom.lock().unwrap();
+        let bodies: Vec<_> = r.values().flatten().collect();
+        println!(
+            "LEAFROM release ROM: {} legs in {:.1}s, {} leaf bodies, {} instrs, {} cells ({:.1} MB at 12 B a cell)",
+            legs.load(std::sync::atomic::Ordering::Relaxed),
+            t0.elapsed().as_secs_f64(),
+            bodies.len(),
+            bodies.iter().map(|b| b.n_instrs as u64).sum::<u64>(),
+            bodies.iter().map(|b| b.cells() as u64).sum::<u64>(),
+            bodies.iter().map(|b| b.cells() as f64).sum::<f64>() * 12.0 / 1e6
+        );
+    }
+    // Blocks against the release ROM.
+    let files = std::env::var("CANON_FILES").unwrap_or_default();
+    let mut clean = 0usize;
+    let mut total = 0usize;
+    let mut by_all: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
+    for spec_file in files.split(',').filter(|s| !s.is_empty()) {
+        let (name, path) = spec_file.split_once('=').expect("name=path");
+        let plan_b = plan_of(path);
+        let rows_b = ProgramRows::of(&plan_b.closed_block_program().expect("level 1"));
+        let nat = chain(name, "natural", &plan_b, &rows_b, None, None, 3);
+        KEEP_LEGS.with(|x| x.set(true));
+        let mut can = chain(
+            name,
+            "canon",
+            &plan_b,
+            &rows_b,
+            Some((&spec, &mut refs)),
+            Some(&nat),
+            3,
+        );
+        KEEP_LEGS.with(|x| x.set(false));
+        let mut line = Vec::new();
+        let mut block_missed = 0usize;
+        for (&level, l) in can.legs.iter_mut() {
+            let (instrs, marks) = l.prog.take().expect("kept leg");
+            let d = schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
+                .unwrap_or_else(|e| panic!("{name} L{level}: {e}"));
+            let mut r = rom.lock().unwrap();
+            let new: Vec<u128> = r
+                .iter()
+                .filter(|(h, b)| b.is_some() && !held.contains(h))
+                .map(|(h, _)| *h)
+                .collect();
+            // `LEAFROM_DIAG=1`: each missed body's first instance, as instruction kinds.
+            if std::env::var("LEAFROM_DIAG").is_ok_and(|v| v != "0") {
+                let mut at = 0usize;
+                let mut shown: std::collections::HashSet<u128> = std::collections::HashSet::new();
+                for h in &d.sched.seg_body {
+                    let b = r[h].as_ref().expect("held");
+                    let n = b.n_instrs as usize;
+                    if new.contains(h) && shown.insert(*h) {
+                        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+                        for ins in &d.instrs[at..at + n] {
+                            let k = format!("{ins:?}");
+                            let k = k
+                                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                                .next()
+                                .unwrap_or("")
+                                .to_string();
+                            *kinds.entry(k).or_default() += 1;
+                        }
+                        let head: Vec<String> = d.instrs[at..at + n.min(6)]
+                            .iter()
+                            .map(|i| format!("{i:?}").chars().take(90).collect())
+                            .collect();
+                        println!(
+                            "LEAFROM DIAG {name} L{level} {} at {at} n {n}: {kinds:?} | head {head:?}",
+                            b.label
+                        );
+                    }
+                    at += n;
+                }
+            }
+            let mut by: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
+            for h in &new {
+                let b = r[h].as_ref().expect("held");
+                let e = by.entry(b.label).or_default();
+                e.0 += 1;
+                e.1 += b.n_instrs as u64;
+                let a = by_all.entry(b.label).or_default();
+                a.0 += 1;
+                a.1 += b.n_instrs as u64;
+            }
+            for h in &new {
+                r.remove(h);
+            }
+            block_missed += new.len();
+            line.push(format!("L{level} missed {} {by:?}", new.len()));
+        }
+        total += 1;
+        clean += usize::from(block_missed == 0);
+        println!(
+            "LEAFROM {name} cands {:?}: {}",
+            can.cands,
+            line.join(" | ")
+        );
+    }
+    println!(
+        "LEAFROM SUMMARY blocks {total}, with no missed leaf body {clean}; missed by label over all {by_all:?}"
+    );
+}

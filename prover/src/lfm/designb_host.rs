@@ -96,7 +96,7 @@ pub(crate) struct Schedule {
     /// Rows per chip (the program's).
     rows: [usize; NUM_CHIPS],
     /// Per segment: its body and its first row per chip (for the reference only).
-    seg_body: Vec<u128>,
+    pub(crate) seg_body: Vec<u128>,
 }
 
 pub(crate) type Rom = Mutex<HashMap<u128, Option<Arc<Body>>>>;
