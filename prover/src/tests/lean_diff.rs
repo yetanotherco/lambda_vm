@@ -11,7 +11,9 @@
 //! them as multisets of functions (Schwartz–Zippel over [`TRIALS`] rows).
 //! Direction, multiplicity and fingerprint are matched separately. It also
 //! checks that the Lean constraints vanish on honest Rust traces, padding rows
-//! included. These tables read the current row only; a constraint on
+//! included, and that on each honest row the two sides send the same
+//! interactions. The random rows are the strong check; the honest rows add
+//! readable diagnostics on the cases a test builds by hand. These tables read the current row only; a constraint on
 //! another row or an aux column fails in `eval_program_roots`, it is not
 //! skipped.
 //!
@@ -174,6 +176,7 @@ fn bus_id_of(channel: &str) -> u64 {
         // The main CPU's hand-off of a `*W` instruction. See `formal/LambdaVM/Buses/Cpu32.lean`.
         "CPU32" => BusId::Cpu32,
         "COMMIT" => BusId::Commit,
+        "DECODE" => BusId::Decode,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
@@ -370,13 +373,14 @@ fn compare<CS: ConstraintSet<Gl, Gl3>>(
             )
         })
         .collect();
+    let rust_progs: Vec<_> = interactions.iter().map(capture_interaction).collect();
     let rust_ifp: Vec<InteractionKey> = interactions
         .iter()
-        .map(|i| {
-            let prog = capture_interaction(i);
+        .zip(&rust_progs)
+        .map(|(i, prog)| {
             let evals: Vec<_> = rows
                 .iter()
-                .map(|r| rust_interaction_at(&prog, r, &ch))
+                .map(|r| rust_interaction_at(prog, r, &ch))
                 .collect();
             (
                 i.bus_id,
@@ -413,6 +417,36 @@ fn compare<CS: ConstraintSet<Gl, Gl3>>(
                 "[{label}] Rust constraint {i} on honest row {r}"
             );
         }
+    }
+
+    // On the honest trace the two sides also send the same interactions, row by row: each
+    // `(bus, direction, multiplicity, fingerprint)` as a multiset. The random rows above already
+    // pin the interactions as polynomials, so this finds nothing they would miss; what it adds
+    // is that the cases a test builds by hand -- padding, edge values -- are evaluated as
+    // interactions too, and a disagreement is reported at the row that shows it.
+    for (r, row) in honest_rows.iter().enumerate() {
+        let mut lean_row: Vec<(u64, bool, [u64; 3], [u64; 3])> = lean
+            .interacts
+            .iter()
+            .map(|i| {
+                let (m, f) = lean_interaction_at(i, row, &ch);
+                (bus_id_of(&i.channel), i.pull, fp(&m), fp(&f))
+            })
+            .collect();
+        let mut rust_row: Vec<(u64, bool, [u64; 3], [u64; 3])> = interactions
+            .iter()
+            .zip(&rust_progs)
+            .map(|(i, prog)| {
+                let (m, f) = rust_interaction_at(prog, row, &ch);
+                (i.bus_id, i.is_sender, fp(&m), fp(&f))
+            })
+            .collect();
+        lean_row.sort_unstable();
+        rust_row.sort_unstable();
+        assert!(
+            lean_row == rust_row,
+            "[{label}] the interactions differ on honest row {r}"
+        );
     }
 
     println!(
@@ -1075,8 +1109,10 @@ fn lean_diff_dvrm() {
 }
 
 /// MEMW_R, the residual register table. The model's `circuit` proves the row; this pins the
-/// six constraints and the six interactions against the Rust -- including the two shapes
-/// `MEMW` carries under one tag, which `formal/LambdaVM/Buses/Memw.lean` explains.
+/// six constraints and the six interactions against the Rust on the random rows, including the
+/// two shapes `MEMW` carries under one tag, which `formal/LambdaVM/Buses/Memw.lean` explains,
+/// and evaluates both on an honest trace with every kind of row: read, write, keep-alive and
+/// padding.
 #[test]
 fn lean_diff_memw_r() {
     use crate::tables::gpack::TraceForm;
@@ -1086,10 +1122,8 @@ fn lean_diff_memw_r() {
 
     let mut rng = SplitMix64(0xB1);
     let mut rows: Vec<RegRow> = vec![
-        // A read, a write and a keep-alive, so each of the three multiplicities is exercised
-        // and the two MEMW shapes both appear. Steps are deliberately varied: 1 is the smallest
-        // a row can take, and a step whose high limb is non-zero is what a model that dropped
-        // D1 would pass.
+        // A read, a write and a keep-alive, so the honest rows hold each kind. Steps vary: 1 is
+        // the smallest a row can take, and one step has a non-zero high limb.
         RegRow::residual(2 * 5, 1_000, [7, 0], [3, 0], 999, true),
         RegRow::residual(
             2 * 9,
@@ -1105,8 +1139,9 @@ fn lean_diff_memw_r() {
         RegRow::residual(2 * 254, 2_000, [1, 2], [3, 4], 1_500, false),
         RegRow::keep_alive(2 * 255, 3_000, [u32::MAX, u32::MAX], 2_999),
     ];
-    // Random accesses after the edges.
-    for _ in 0..10 {
+    // Random accesses after the edges: nine, so the fifteen rows pad to sixteen and the
+    // trace holds a padding row.
+    for _ in 0..9 {
         let reg = (rng.next_u64() % 32) * 2;
         let ts = 10_000_000 + rng.next_u64() % 1_000_000;
         let step = 1 + rng.next_u64() % 1_000_000;
@@ -1125,9 +1160,10 @@ fn lean_diff_memw_r() {
     let interactions = bus_interactions();
     assert_eq!(interactions.len(), 6, "[MEMW_R] six interactions");
     let honest = rows_of(&trace, cols::NUM_COLUMNS);
-    assert!(
-        honest.len() >= rows.len(),
-        "[MEMW_R] the trace is padded to a power of two"
+    assert_has_padding(
+        "MEMW_R",
+        &honest,
+        &[cols::MU_READ, cols::MU_WRITE, cols::MU_KEEP],
     );
     let report = compare(
         "MEMW_R",
@@ -1153,8 +1189,7 @@ fn lean_diff_memw_r() {
         report.rust_interacts_unmatched.is_empty(),
         "[MEMW_R] Rust-only interactions"
     );
-    // Each of the three row kinds really is in the trace: without all three, a model that
-    // confused two of the multiplicities would still pass.
+    // Each of the three row kinds really is in the trace, so the honest-row checks cover each.
     for (name, col) in [
         ("read", cols::MU_READ),
         ("write", cols::MU_WRITE),
@@ -1167,12 +1202,17 @@ fn lean_diff_memw_r() {
     }
 }
 
-/// REGISTER has no constraints at all -- `table_airs.rs` builds it with `EmptyConstraints` --
-/// so what there is to compare is the three `REG` interactions and the column count. The AIR
-/// takes `final_pc_ts` as a constant that changes with every proof, so the two sides have to
-/// agree on one value: the model exports at `REGISTER.exportFinalPcTs`, repeated here. The
-/// trace is the real one, built from a register file and a `final_ts` map, so the padding
-/// rows past the 34 registers are the prover's own.
+/// REGISTER has no constraints at all -- `create_register_air` in `prover/src/table_airs.rs`
+/// builds it with `EmptyConstraints` -- so what there is to compare is the three `REG`
+/// interactions, the column count, and the trace itself. The AIR takes `final_pc_ts` as a
+/// constant that changes with every proof, so the two sides have to agree on one value: the
+/// model exports at `REGISTER.exportFinalPcTs`, repeated here.
+///
+/// The trace is `generate_trace` on the register file and `final_ts` map the export carries,
+/// and it is compared cell by cell with `REGISTER.traceRow` on the same inputs: that is what
+/// ties `padding_cancels` and the `IS_PC` lemmas, which are about `traceRow`, to the Rust. The
+/// same rows are then the honest rows of `compare`, so the three interactions are evaluated on
+/// the real rows, the PC row and the padding included.
 #[test]
 fn lean_diff_register() {
     use stark::constraints::builder::EmptyConstraints;
@@ -1184,39 +1224,94 @@ fn lean_diff_register() {
     // timestamp, so a constant equal to it would hide a swap between the two pulls.
     const FINAL_PC_TS: u64 = 1_234_567;
 
-    let mut rng = SplitMix64(0x5E);
-    let n = NUM_REGISTERS * WORDS_PER_REGISTER;
-    // Edge values on the first registers, random after: x0 zero, x1 all ones, and a word
-    // pair that differs only in its high limb, which a model that dropped `INIT_1` would pass.
-    let mut init: Vec<u32> = (0..n).map(|_| rng.next_u64() as u32).collect();
-    let mut fini: Vec<u32> = (0..n).map(|_| rng.next_u64() as u32).collect();
-    init[0] = 0;
-    init[1] = 0;
-    fini[0] = 0;
-    fini[1] = 0;
-    init[2] = u32::MAX;
-    init[3] = u32::MAX;
-    fini[4] = 0;
-    fini[5] = 1;
-    // A register never accessed takes `TS = 1`; give most of them a timestamp and leave a few
-    // without, so both branches of the `final_ts` lookup appear in the trace.
-    let final_ts = |reg: u64| -> Option<u64> {
-        if reg.is_multiple_of(5) {
-            None
-        } else {
-            Some(reg * 977 + 3)
-        }
+    let json = load_export("register_trace");
+    let as_u64s = |v: &Value| -> Vec<u64> {
+        v.as_array()
+            .expect("array")
+            .iter()
+            .map(|x| x.as_u64().expect("number"))
+            .collect()
     };
+    assert_eq!(
+        json["numRows"].as_u64(),
+        Some(NUM_ROWS as u64),
+        "[REGISTER] numRows"
+    );
+    assert_eq!(
+        json["numRegisters"].as_u64(),
+        Some(NUM_REGISTERS as u64),
+        "[REGISTER] numRegisters"
+    );
+    let pc_row = json["pcRow"].as_u64().expect("pcRow") as usize;
+    let words = NUM_REGISTERS * WORDS_PER_REGISTER;
+    let to_u32s = |v: &Value| -> Vec<u32> {
+        as_u64s(v)
+            .into_iter()
+            .map(|x| u32::try_from(x).expect("a word"))
+            .collect()
+    };
+    let init = to_u32s(&json["init"]);
+    let fini = to_u32s(&json["fini"]);
+    assert_eq!(init.len(), words, "[REGISTER] init words");
+    assert_eq!(fini.len(), words, "[REGISTER] fini words");
+    let final_ts_map: HashMap<u64, Option<u64>> = json["finalTs"]
+        .as_array()
+        .expect("finalTs")
+        .iter()
+        .map(|e| (e[0].as_u64().expect("register"), e[1].as_u64()))
+        .collect();
+    assert_eq!(
+        final_ts_map.len(),
+        NUM_REGISTERS,
+        "[REGISTER] one final_ts per register"
+    );
+    assert!(
+        final_ts_map.values().any(Option::is_none) && final_ts_map.values().any(Option::is_some),
+        "[REGISTER] both branches of the final_ts fallback"
+    );
+    let final_ts = |reg: u64| -> Option<u64> {
+        *final_ts_map
+            .get(&reg)
+            .unwrap_or_else(|| panic!("[REGISTER] no final_ts for x{reg}"))
+    };
+
     let trace = generate_trace(&init, &fini, &final_ts);
-    let lean = load_lean("register");
-    let interactions = bus_interactions(FINAL_PC_TS);
-    assert_eq!(interactions.len(), 3, "[REGISTER] three REG interactions");
     let honest = rows_of(&trace, cols::NUM_COLUMNS);
     assert_eq!(
         honest.len(),
         NUM_ROWS,
         "[REGISTER] 34 registers padded to 64"
     );
+
+    // Cell by cell against `REGISTER.traceRow`.
+    let lean_rows = json["rows"].as_array().expect("rows");
+    assert_eq!(lean_rows.len(), NUM_ROWS, "[REGISTER] exported rows");
+    for (r, (lean, rust)) in lean_rows.iter().zip(&honest).enumerate() {
+        let lean: Vec<FE> = as_u64s(lean).into_iter().map(FE::from).collect();
+        assert_eq!(
+            &lean, rust,
+            "[REGISTER] row {r}: traceRow against generate_trace"
+        );
+    }
+    // What the lemmas about `traceRow` rest on, read off the Rust trace: `IS_PC` is one on the
+    // PC's row and nowhere else, and every padding row is all zero but `TS = 1`.
+    assert_eq!(pc_row, 33, "[REGISTER] the PC's row");
+    for (r, row) in honest.iter().enumerate() {
+        let expected = u64::from(r == pc_row);
+        assert_eq!(
+            row[cols::IS_PC].canonical_u64(),
+            expected,
+            "[REGISTER] row {r}: IS_PC"
+        );
+    }
+    let padding: Vec<FE> = [0, 0, 0, 0, 0, 0, 1].into_iter().map(FE::from).collect();
+    for (r, row) in honest.iter().enumerate().skip(NUM_REGISTERS) {
+        assert_eq!(row, &padding, "[REGISTER] padding row {r}");
+    }
+
+    let lean = load_lean("register");
+    let interactions = bus_interactions(FINAL_PC_TS);
+    assert_eq!(interactions.len(), 3, "[REGISTER] three REG interactions");
     let report = compare(
         "REGISTER",
         &lean,
@@ -1241,13 +1336,6 @@ fn lean_diff_register() {
         report.rust_interacts_unmatched.is_empty(),
         "[REGISTER] Rust-only interactions"
     );
-    // The PC row is the only one whose final token carries `final_pc_ts`; without it in the
-    // trace the two pulls are indistinguishable and the `is_pc` multiplicities go untested.
-    let pc_rows = honest
-        .iter()
-        .filter(|r| r[cols::IS_PC].canonical_u64() == 1)
-        .count();
-    assert_eq!(pc_rows, 1, "[REGISTER] exactly one PC row");
 }
 
 /// KECCAK_ROUND is the largest chip modelled: 1,480 columns, 141 constraints and 1,011
@@ -1263,8 +1351,8 @@ fn lean_diff_keccak_round() {
     };
     // The model is `LeanLocal`, the form `block_whir::format::B3_BASE_KECCAK_RND` pins on the
     // BLAKE3 base: the lean list with each `AreBytes` send on `LocalAreBytes` and each
-    // `ByteAlu` send on `LocalByteAlu`. `bus_interactions()` is `Full`, which the prover uses
-    // only when a caller names it, so comparing against that would check the wrong list.
+    // `ByteAlu` send on `LocalByteAlu`, which `BlockFormat::DEFAULT` runs. `bus_interactions()`
+    // is `Full`, the whole-run builder's form, so comparing against it would check another list.
     let bus_interactions = || bus_interactions_for(KeccakRndForm::LeanLocal);
     use executor::vm::instruction::execution::keccak_f1600;
 
@@ -1314,7 +1402,7 @@ fn lean_diff_keccak_round() {
         cols::NUM_COLUMNS,
         &honest,
     );
-    // The Lean model is the `LeanLocal` form, the one the block presets pin, so both sides
+    // The Lean model is the `LeanLocal` form, the one `BlockFormat::DEFAULT` runs, so both sides
     // carry the same 1,011 interactions and agree exactly. Comparing it against `Full`'s
     // 1,031 would leave twenty Rust-only interactions here, not Lean-only ones.
     assert!(
@@ -1335,13 +1423,21 @@ fn lean_diff_keccak_round() {
     );
 }
 
+/// KECCAK_RC is a preprocessed table, not a row circuit, so there is nothing to match as
+/// constraint polynomials: the whole content is which messages the channel serves. The Lean
+/// export carries all 32 of them, padding included -- the table is small enough to go whole,
+/// unlike BITWISE, which is sampled -- and the message is exactly the nine precomputed columns,
+/// so comparing against `generate_row` compares the tables themselves. The receiver is then
+/// pinned too: its bus, its direction, the order it packs the columns in, and that it answers
+/// `MU` times, by evaluating `bus_interactions()` on every row of the trace.
 #[test]
 fn lean_diff_keccak_rc() {
     use crate::tables::keccak_rc::{
-        NUM_PRECOMPUTED_COLS, NUM_REAL_ROWS, NUM_ROWS, cols, generate_keccak_rc_trace,
-        generate_row, update_multiplicities,
+        NUM_PRECOMPUTED_COLS, NUM_REAL_ROWS, NUM_ROWS, bus_interactions, cols,
+        generate_keccak_rc_trace, generate_row, update_multiplicities,
     };
     let json = load_export("keccak_rc");
+    let challenges = Challenges::random(&mut SplitMix64(seed_of("KECCAK_RC")));
     let as_u64s = |v: &Value| -> Vec<u64> {
         v.as_array()
             .expect("array")
@@ -1432,20 +1528,82 @@ fn lean_diff_keccak_rc() {
             );
         }
     }
+    // The receiver: one interaction, on the KECCAK_RC bus, receiving. On every row of the
+    // trace it answers `MU` times with the message the Lean table exports for that row,
+    // compared as the LogUp fingerprint, so the bus and the element order are both pinned.
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 1, "[KECCAK_RC] one interaction");
+    let receiver = &interactions[0];
+    assert!(!receiver.is_sender, "[KECCAK_RC] the table receives");
+    let bus = bus_id_of("KECCAK_RC");
+    assert_eq!(receiver.bus_id, bus, "[KECCAK_RC] bus id");
+    let prog = capture_interaction(receiver);
+    for (round, (row, entry)) in rows.iter().zip(messages).enumerate() {
+        let lean: Vec<FE> = as_u64s(&entry.as_array().expect("per-row array")[0])
+            .into_iter()
+            .map(FE::from)
+            .collect();
+        let (mult, rust) = rust_interaction_at(&prog, row, &challenges);
+        assert_eq!(
+            fp(&rust),
+            fp(&challenges.fingerprint(bus, &lean)),
+            "[KECCAK_RC] row {round}: the receiver's message"
+        );
+        assert_eq!(
+            fp(&mult),
+            fp(&row[cols::MU].to_extension::<Gl3>()),
+            "[KECCAK_RC] row {round}: the receiver answers MU times"
+        );
+    }
 }
 
-/// DECODE's `packed_decode`, against `ShrunkDecode::pack`.
+/// The sixteen fields `DecodeCore.Fields` exports, in its order, as the Rust struct.
+fn shrunk_of(v: &[u64], label: &str) -> crate::tables::types::ShrunkDecode {
+    // Lean carries the flags as naturals; the Rust struct wants bools, so a flag that is
+    // neither 0 nor 1 is a bug in the export rather than a disagreement about packing.
+    let flag = |k: usize| -> bool {
+        assert!(v[k] < 2, "{label}: flag {k} is {}, not a bit", v[k]);
+        v[k] == 1
+    };
+    let byte = |k: usize| -> u8 {
+        assert!(v[k] < 256, "{label}: byte {k} is {}, over 255", v[k]);
+        v[k] as u8
+    };
+    crate::tables::types::ShrunkDecode {
+        read_register1: flag(0),
+        read_register2: flag(1),
+        write_register: flag(2),
+        word_instr: flag(3),
+        alu: flag(4),
+        add: flag(5),
+        sub: flag(6),
+        memory: flag(7),
+        branch: flag(8),
+        ecall: flag(9),
+        rs1: byte(10),
+        rs2: byte(11),
+        rd: byte(12),
+        half_instruction_length: byte(13),
+        alu_flags: byte(14),
+        mem_flags: byte(15),
+    }
+}
+
+/// DECODE's `packed_decode` against `ShrunkDecode::pack`, and its bus message against the
+/// chip's receiver.
 ///
-/// The chip itself has nothing else for a differential to hold: it has no constraints, its
-/// five value columns are preprocessed from the program rather than computed, and its one bus
-/// interaction carries them unchanged. The packing is the one piece of arithmetic it does, and
-/// the one CPU and CPU32 undo with constraints, so the Lean model is checked against it here.
-///
-/// The samples are the Lean side's: each flag alone, each byte field at its edges, all of them
-/// at once, and pseudo-random mixtures.
+/// The chip has no constraints, its five value columns are preprocessed from the program
+/// rather than computed, and its one bus interaction carries them. Two things are left to
+/// hold. The packing is the one piece of arithmetic it does, and the one CPU and CPU32 undo
+/// with constraints; the samples are the Lean side's: each flag alone, each byte field at its
+/// edges, all of them at once, and pseudo-random mixtures. And the message: for a few
+/// entries the export takes the message out of `DECODE.table` itself, and the receiver
+/// `bus_interactions()` builds must send the same one, so its bus, its direction, the order of
+/// its five elements and its multiplicity are pinned. The first entry's elements are pairwise
+/// distinct, so a permuted `Msg` shows.
 #[test]
 fn lean_diff_decode() {
-    use crate::tables::types::ShrunkDecode;
+    use crate::tables::decode::{bus_interactions, cols};
 
     let json = load_export("decode");
     let samples = json["samples"].as_array().expect("samples");
@@ -1454,63 +1612,207 @@ fn lean_diff_decode() {
         "[DECODE] expected the full sample set, got {}",
         samples.len()
     );
-
-    for (i, sample) in samples.iter().enumerate() {
-        let v: Vec<u64> = sample
-            .as_array()
-            .expect("sample is an array")
+    let as_u64s = |v: &Value| -> Vec<u64> {
+        v.as_array()
+            .expect("array")
             .iter()
             .map(|x| x.as_u64().expect("number"))
-            .collect();
+            .collect()
+    };
+
+    for (i, sample) in samples.iter().enumerate() {
+        let v = as_u64s(sample);
         assert_eq!(
             v.len(),
             17,
             "[DECODE] sample {i}: sixteen fields and the packed value"
         );
-
-        // Lean carries the flags as naturals; the Rust struct wants bools, so a flag that is
-        // neither 0 nor 1 is a bug in the export rather than a disagreement about packing.
-        let flag = |k: usize| -> bool {
-            assert!(
-                v[k] < 2,
-                "[DECODE] sample {i}: flag {k} is {}, not a bit",
-                v[k]
-            );
-            v[k] == 1
-        };
-        let byte = |k: usize| -> u8 {
-            assert!(
-                v[k] < 256,
-                "[DECODE] sample {i}: byte {k} is {}, over 255",
-                v[k]
-            );
-            v[k] as u8
-        };
-
-        let decoded = ShrunkDecode {
-            read_register1: flag(0),
-            read_register2: flag(1),
-            write_register: flag(2),
-            word_instr: flag(3),
-            alu: flag(4),
-            add: flag(5),
-            sub: flag(6),
-            memory: flag(7),
-            branch: flag(8),
-            ecall: flag(9),
-            rs1: byte(10),
-            rs2: byte(11),
-            rd: byte(12),
-            half_instruction_length: byte(13),
-            alu_flags: byte(14),
-            mem_flags: byte(15),
-        };
-
         assert_eq!(
-            decoded.pack(),
+            shrunk_of(&v, &format!("[DECODE] sample {i}")).pack(),
             v[16],
             "[DECODE] sample {i}: ShrunkDecode::pack disagrees with DecodeCore.pack"
         );
+    }
+
+    // The receiver.
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 1, "[DECODE] one interaction");
+    let receiver = &interactions[0];
+    assert!(!receiver.is_sender, "[DECODE] the table receives");
+    let bus = bus_id_of("DECODE");
+    assert_eq!(receiver.bus_id, bus, "[DECODE] bus id");
+    let prog = capture_interaction(receiver);
+    let challenges = Challenges::random(&mut SplitMix64(seed_of("DECODE")));
+
+    let entries = json["entries"].as_array().expect("entries");
+    assert!(entries.len() >= 3, "[DECODE] expected the entry samples");
+    for (i, entry) in entries.iter().enumerate() {
+        let v = as_u64s(&entry["entry"]);
+        assert_eq!(
+            v.len(),
+            20,
+            "[DECODE] entry {i}: pc, imm and sixteen fields"
+        );
+        let channel = &entry["channel"];
+        assert_eq!(
+            channel["channel"].as_str().expect("name"),
+            "DECODE",
+            "[DECODE] entry {i}: channel name"
+        );
+        let lean: Vec<FE> = as_u64s(&channel["messages"][0][0])
+            .into_iter()
+            .map(FE::from)
+            .collect();
+        assert_eq!(lean.len(), 5, "[DECODE] entry {i}: five bus elements");
+
+        // The row `generate_decode_trace` writes for this entry, answering three times.
+        let mut row = vec![FE::zero(); cols::NUM_COLUMNS];
+        row[cols::PC_0] = FE::from(v[0]);
+        row[cols::PC_1] = FE::from(v[1]);
+        row[cols::IMM_0] = FE::from(v[2]);
+        row[cols::IMM_1] = FE::from(v[3]);
+        row[cols::PACKED_DECODE] =
+            FE::from(shrunk_of(&v[4..], &format!("[DECODE] entry {i}")).pack());
+        row[cols::MU] = FE::from(3u64);
+
+        let (mult, rust) = rust_interaction_at(&prog, &row, &challenges);
+        assert_eq!(
+            fp(&rust),
+            fp(&challenges.fingerprint(bus, &lean)),
+            "[DECODE] entry {i}: the receiver's message"
+        );
+        assert_eq!(
+            fp(&mult),
+            fp(&FE::from(3u64).to_extension::<Gl3>()),
+            "[DECODE] entry {i}: the receiver answers MU times"
+        );
+    }
+}
+
+/// `DECODE.Program`'s two hypotheses, on the table the prover builds: every limb is a word
+/// and every packed value fits 58 bits (`wellFormed`), and two rows at one `pc` are the same
+/// row (`pcFunctional`). `same_pc`, `unpack_of_guarantees` and `bounds_of_guarantees` rest on
+/// them, and the model cannot check them itself, since the table is the program.
+///
+/// The map comes from `instructions_from_elf` on an ELF built here, so the test needs no
+/// compiled artifact: two executable segments, one with a nonzero high `pc` limb and a trap
+/// word, and a data segment that must not be decoded. The rows past the instructions -- the
+/// CPU padding entry and the power-of-two padding -- are all `pc = 1`, which is functional
+/// only because no instruction sits there; a map that puts one there must fail the check,
+/// and does, so the check is not vacuous.
+#[test]
+fn lean_diff_decode_program() {
+    use crate::tables::decode::{cols, generate_decode_trace, instructions_from_elf};
+    use crate::tables::types::ShrunkDecode;
+    use executor::elf::{Elf, Segment};
+    use executor::vm::instruction::decoding::Instruction;
+
+    // A spread of RV64 words: ALU, immediate, word, multiply, load, store, branch, jump,
+    // upper immediate, system.
+    let words: Vec<u32> = vec![
+        0x0000_0013, // addi x0, x0, 0
+        0x0050_0093, // addi x1, x0, 5
+        0xfff0_0493, // addi x9, x0, -1
+        0x0020_81b3, // add x3, x1, x2
+        0x4020_8233, // sub x4, x1, x2
+        0x0020_833b, // addw x6, x1, x2
+        0x0220_8433, // mul x8, x1, x2
+        0x0000_a283, // lw x5, 0(x1)
+        0x0050_a023, // sw x5, 0(x1)
+        0x0020_8463, // beq x1, x2, 8
+        0x0080_00ef, // jal x1, 8
+        0x8000_03b7, // lui x7, 0x80000
+        0x0000_0073, // ecall
+    ];
+    let elf = Elf {
+        entry_point: 0x1000,
+        data: vec![
+            Segment {
+                base_addr: 0x1000,
+                values: words.clone(),
+                is_executable: true,
+            },
+            Segment {
+                base_addr: 0x2000,
+                values: vec![0xdead_beef; 4],
+                is_executable: false,
+            },
+            Segment {
+                base_addr: 0x1_0000_0000,
+                values: [words.as_slice(), &[0x0010_0073]].concat(), // and an ebreak
+                is_executable: true,
+            },
+        ],
+    };
+    let instructions = instructions_from_elf(&elf).expect("the words decode");
+    assert!(
+        instructions.keys().all(|pc| pc % 4 == 0 && *pc != 1),
+        "[DECODE] instruction pcs are word aligned"
+    );
+    assert!(
+        instructions.keys().any(|pc| pc >> 32 != 0),
+        "[DECODE] a pc with a nonzero high limb"
+    );
+    assert!(
+        !instructions.keys().any(|pc| (0x2000..0x2010).contains(pc)),
+        "[DECODE] the data segment is not decoded"
+    );
+    assert!(
+        !instructions.contains_key(&(0x1_0000_0000 + 4 * words.len() as u64)),
+        "[DECODE] the trap word has no entry"
+    );
+
+    let (trace, _) = generate_decode_trace(&instructions);
+    let rows = rows_of(&trace, cols::NUM_COLUMNS);
+    let n = instructions.len();
+    assert!(
+        rows.len() > n + 1,
+        "[DECODE] the trace has power-of-two padding"
+    );
+    assert_eq!(program_holds(&rows), Ok(()), "[DECODE] the prover's table");
+    let padding = rows
+        .iter()
+        .filter(|r| r[cols::PC_0] == FE::from(1u64) && r[cols::PC_1] == FE::zero())
+        .count();
+    assert_eq!(
+        padding,
+        rows.len() - n,
+        "[DECODE] every row past the instructions is pc = 1"
+    );
+
+    // The negative control: an instruction at pc = 1 collides with the padding entry.
+    let mut bad = instructions.clone();
+    bad.insert(1, Instruction::parse(0x0050_0093).expect("addi"));
+    let (trace, _) = generate_decode_trace(&bad);
+    assert!(
+        program_holds(&rows_of(&trace, cols::NUM_COLUMNS)).is_err(),
+        "[DECODE] an instruction at pc = 1 must break pcFunctional"
+    );
+
+    /// `wellFormed` and `pcFunctional` of `DECODE.Program`, on the rows of a DECODE trace.
+    fn program_holds(rows: &[Vec<FE>]) -> Result<(), String> {
+        let mut at: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
+        for (i, r) in rows.iter().enumerate() {
+            let c = |k: usize| r[k].canonical();
+            for k in [cols::PC_0, cols::PC_1, cols::IMM_0, cols::IMM_1] {
+                if c(k) >= 1 << 32 {
+                    return Err(format!("row {i}: column {k} is not a word"));
+                }
+            }
+            let packed = c(cols::PACKED_DECODE);
+            if packed >= 1 << 58 || ShrunkDecode::unpack(packed).pack() != packed {
+                return Err(format!(
+                    "row {i}: packed_decode {packed:#x} is not well formed"
+                ));
+            }
+            let value = (c(cols::IMM_0), c(cols::IMM_1), packed);
+            if let Some(prev) = at.insert((c(cols::PC_0), c(cols::PC_1)), value)
+                && prev != value
+            {
+                return Err(format!("row {i}: a second entry at its pc"));
+            }
+        }
+        Ok(())
     }
 }
 
