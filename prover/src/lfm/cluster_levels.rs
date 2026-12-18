@@ -771,14 +771,20 @@ pub(crate) fn range_leaf_program_paged(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
+    let t = Instant::now();
+    // The leaf's compile pages it (`whir_block::finish_leaf_program`): the order beside its
+    // row pass, its join in page order, the order kept for the records gather.
     let made = range_leaf_program(plan, leaf, clock);
     hook::ON.with(|o| o.set(false));
-    let census = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
-    let (mut program, marks) = made?;
-    let secs = super::designb_host::page_compiled(&mut program, &census, keep)
-        .map_err(|e| format!("paged range leaf {leaf}: {e}"))?;
-    eprintln!("PAGED LEAF {leaf}: paged in {secs:.3}s (keep {keep})");
-    Ok((program, marks))
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    if !keep {
+        super::designb_host::clear_paged();
+    }
+    eprintln!(
+        "PAGED LEAF {leaf}: program (walk + paged compile) {:.3}s (keep {keep})",
+        t.elapsed().as_secs_f64()
+    );
+    made
 }
 
 /// PoC: range leaf `leaf`'s columns digest at `points` from its WHOLE program, paged as the

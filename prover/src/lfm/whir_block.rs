@@ -3368,6 +3368,22 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
     let source = b.finish();
     clock.mark("leaf-emit-done");
     let t = std::time::Instant::now();
+    // PoC (design B piece 5 on two cards): a caller that turned the census on gets the leaf
+    // paged as the one-card level 1 is: the order from this walk's scopes beside the parallel
+    // compile's row pass, the join in that order, the order kept for the records gather.
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    let program = {
+        use super::builder::census_hook as hook;
+        if hook::ON.with(|o| o.get()) {
+            hook::ON.with(|o| o.set(false));
+            let census = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+            super::compiler::set_paged_marks(census);
+            super::compiler::compile_parallel(source)
+        } else {
+            compile(source)
+        }
+    };
+    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
     let program = compile(source);
     let compiled = t.elapsed().as_secs_f64();
     clock.mark("leaf-compile-done");
