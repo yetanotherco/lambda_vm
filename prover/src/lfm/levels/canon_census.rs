@@ -61,11 +61,19 @@ struct Spec {
     fill: bool,
     /// `CANON3_EXT=1`: the extension candidates (natural round remainder, per-family tail tiers).
     ext: bool,
+    /// `CANON3_TOTAL=1`: the total rule. Every ladder runs at its own density from 2^-3 up to
+    /// 2^[`TOTAL_TOP_OCTAVE`] (no doubling past 8x), and when every candidate is refused the
+    /// level takes the least of them by (goes on past the natural arm's last level, groups,
+    /// polynomials, order), in place of the last candidate.
+    total: bool,
 }
 
-/// `2^(k / steps)` for k over eight octaves around 1 (0.125 .. 8).
-fn geometric(steps: i32) -> Vec<f64> {
-    (-3 * steps..=3 * steps)
+/// The total rule's ladder top: 2^24 times the reference's rows.
+const TOTAL_TOP_OCTAVE: i32 = 24;
+
+/// `2^(k / steps)` from 0.125 up to 2^`top` (`top` 3: eight octaves around 1, 0.125 .. 8).
+fn geometric_to(steps: i32, top: i32) -> Vec<f64> {
+    (-3 * steps..=top * steps)
         .map(|k| 2f64.powf(k as f64 / steps as f64))
         .collect()
 }
@@ -241,21 +249,25 @@ fn spec() -> Spec {
     let steps: Option<i32> = std::env::var("CANON_STEPS")
         .ok()
         .map(|v| v.parse().expect("steps"));
+    let env_bool = |k: &str, d: bool| std::env::var(k).map_or(d, |v| v != "0");
+    let total = env_bool("CANON3_TOTAL", false);
+    let top = if total { TOTAL_TOP_OCTAVE } else { 3 };
     let ladder_of = |k: &str| match steps {
-        Some(n) => geometric(n),
+        Some(n) => geometric_to(n, top),
         None => list(k, ladder),
     };
-    let env_bool = |k: &str, d: bool| std::env::var(k).map_or(d, |v| v != "0");
     Spec {
         scales: ladder_of("CANON_SCALES"),
         tail_scales: ladder_of("CANON_TAIL_SCALES"),
         canon3: env_bool("CANON3", false),
         strict_polys: std::env::var("CANON3_RULE").is_ok_and(|v| v == "polys"),
-        fine: geometric(
+        fine: geometric_to(
             std::env::var("CANON3_FINE_STEPS")
                 .ok()
                 .map_or(32, |v| v.parse().expect("steps")),
+            top,
         ),
+        total,
         legcheck: env_bool("CANON3_LEGCHECK", true),
         fill: env_bool("CANON3_FILL", false),
         ext: env_bool("CANON3_EXT", false),
@@ -882,6 +894,11 @@ fn chain(
             };
             if spec.canon3 {
                 let mut chosen = None;
+                // CANON3_TOTAL: the refused candidates, keyed (goes on past the natural arm's
+                // last level, groups, polynomials, order), for the total fallback.
+                type Refused = ((bool, usize, usize, usize), CanonPlan, String, WlfmBuild, &'static str);
+                let mut refused: Vec<Refused> = Vec::new();
+                let nat_more = nat.and_then(|n| n.more.get(&index).copied()).unwrap_or(true);
                 // Under CANON3_FILL each candidate is tried filled first (its instruction and
                 // tail scales climbed while the boundary holds), then as it is.
                 let cands: Vec<(Cand, bool)> = spec
@@ -900,9 +917,14 @@ fn chain(
                     let mut b = shape_of(&p);
                     let sh = Shape::of(&b);
                     let more = level_more(stop, index, &b);
-                    let last_cand = k + 1 == cands.len();
+                    let last_cand = !spec.total && k + 1 == cands.len();
                     if let Some(why) = refusal(spec, index, &sh, more, nat) {
                         println!("CANON3 {tag} refuse {}: {why}", cand.tag);
+                        if spec.total {
+                            let key = (more && !nat_more, sh.sizes.len(), sh.polys(), k);
+                            refused.push((key, p, desc, b, cand.tag));
+                            continue;
+                        }
                         if !last_cand {
                             continue;
                         }
@@ -1005,6 +1027,16 @@ fn chain(
                     ));
                     break;
                 }
+                if chosen.is_none() && spec.total {
+                    // The total fallback: the least refused candidate.
+                    refused.sort_by_key(|r| r.0);
+                    let (key, p, desc, b, ctag) = refused.swap_remove(0);
+                    println!(
+                        "CANON {tag} tier: TOTAL {desc} (past the natural last level {}, groups {}, polys {})",
+                        key.0, key.1, key.2
+                    );
+                    chosen = Some((p, format!("TOTAL {desc}"), b, ctag));
+                }
                 let (p, desc, b, ctag) = chosen.expect("the natural candidate always ends it");
                 out.tiers.insert(index, desc);
                 out.cands.insert(index, ctag);
@@ -1106,7 +1138,21 @@ fn designb_canon_census() {
         )
         .expect("the plan");
         let program = plan.closed_block_program().expect("level 1");
-        let rows1 = ProgramRows::of(&program);
+        let mut rows1 = ProgramRows::of(&program);
+        // `CANON_ROWS_SCALE=f` (synthetic extremes): every held-out block's level-1 rows times f
+        // (all chips but the constant-sized CONST and PUBLIC); the training blocks as they are.
+        if let Some(f) = std::env::var("CANON_ROWS_SCALE")
+            .ok()
+            .map(|v| v.parse::<f64>().expect("a scale"))
+            .filter(|_| per.len() >= spec.train)
+        {
+            for c in 0..rows1.real.len() {
+                if c != chip::CONST && c != chip::PUBLIC && rows1.real[c] > 0 {
+                    rows1.real[c] = ((rows1.real[c] as f64 * f).ceil() as usize).max(1);
+                }
+            }
+            println!("CANON {name} L1 rows scaled by {f}");
+        }
         println!(
             "CANON {name} L1 program: {} instructions, {} base groups, emitted in {:.1}s",
             program.instrs.len(),
@@ -1998,7 +2044,14 @@ fn designb_l2_leaf_rom() {
     let full_log = full.trailing_zeros();
     let ref_rounds = natural_build.artifacts.b3l.rounds.clone();
     let n0 = ref_rounds.iter().filter(|&&r| r == full).count();
-    let ladder = spec.scales.clone();
+    // The release grid: the up-front ladder's rungs to 8x (CANON3_TOTAL's rungs past it are a
+    // block side matter: a grid point at 2^24 x the reference is no release leg).
+    let ladder: Vec<f64> = spec
+        .scales
+        .iter()
+        .copied()
+        .filter(|&s| s <= 8.0 + 1e-9)
+        .collect();
     let q: u32 = std::env::var("ROM_Q")
         .ok()
         .map_or(15, |v| v.parse().expect("q"));
@@ -2130,89 +2183,96 @@ fn designb_l2_leaf_rom() {
             bodies.iter().map(|b| b.cells() as f64).sum::<f64>() * 12.0 / 1e6
         );
     }
-    // Blocks against the release ROM.
+    // Blocks against the release ROM: `LEAFROM_BLOCK_WORKERS` at once, each block scheduled against
+    // its own copy of the release ROM (a leaf body not in it is a miss).
     let files = std::env::var("CANON_FILES").unwrap_or_default();
-    let mut clean = 0usize;
-    let mut total = 0usize;
-    let mut by_all: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
-    for spec_file in files.split(',').filter(|s| !s.is_empty()) {
-        let (name, path) = spec_file.split_once('=').expect("name=path");
-        let plan_b = plan_of(path);
-        let rows_b = ProgramRows::of(&plan_b.closed_block_program().expect("level 1"));
-        let nat = chain(name, "natural", &plan_b, &rows_b, None, None, 3);
-        KEEP_LEGS.with(|x| x.set(true));
-        let mut can = chain(
-            name,
-            "canon",
-            &plan_b,
-            &rows_b,
-            Some((&spec, &mut refs)),
-            Some(&nat),
-            3,
-        );
-        KEEP_LEGS.with(|x| x.set(false));
-        let mut line = Vec::new();
-        let mut block_missed = 0usize;
-        for (&level, l) in can.legs.iter_mut() {
-            let (instrs, marks) = l.prog.take().expect("kept leg");
-            let d = schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
-                .unwrap_or_else(|e| panic!("{name} L{level}: {e}"));
-            let mut r = rom.lock().unwrap();
-            let new: Vec<u128> = r
-                .iter()
-                .filter(|(h, b)| b.is_some() && !held.contains(h))
-                .map(|(h, _)| *h)
-                .collect();
-            // `LEAFROM_DIAG=1`: each missed body's first instance, as instruction kinds.
-            if std::env::var("LEAFROM_DIAG").is_ok_and(|v| v != "0") {
-                let mut at = 0usize;
-                let mut shown: std::collections::HashSet<u128> = std::collections::HashSet::new();
-                for h in &d.sched.seg_body {
-                    let b = r[h].as_ref().expect("held");
-                    let n = b.n_instrs as usize;
-                    if new.contains(h) && shown.insert(*h) {
-                        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
-                        for ins in &d.instrs[at..at + n] {
-                            let k = format!("{ins:?}");
-                            let k = k
-                                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                                .next()
-                                .unwrap_or("")
-                                .to_string();
-                            *kinds.entry(k).or_default() += 1;
+    let files: Vec<&str> = files.split(',').filter(|s| !s.is_empty()).collect();
+    // `LEAFROM_ARM=natural`: schedule the natural chain's legs (today's layout at every level)
+    // against the tier-grid ROM, in place of the canonical chain's (not built then).
+    let natural_arm = std::env::var("LEAFROM_ARM").is_ok_and(|v| v == "natural");
+    let block_workers: usize = std::env::var("LEAFROM_BLOCK_WORKERS")
+        .ok()
+        .map_or(1, |v| v.parse().expect("workers"));
+    let release: HashMap<u128, Option<std::sync::Arc<crate::lfm::designb_host::Body>>> =
+        rom.lock().unwrap().clone();
+    let next_block = std::sync::atomic::AtomicUsize::new(0);
+    let tally: Mutex<(usize, usize, BTreeMap<&'static str, (usize, u64)>)> =
+        Mutex::new((0, 0, BTreeMap::new()));
+    std::thread::scope(|sc| {
+        for _ in 0..block_workers {
+            sc.spawn(|| loop {
+                let i = next_block.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(spec_file) = files.get(i) else {
+                    break;
+                };
+                let (name, path) = spec_file.split_once('=').expect("name=path");
+                let plan_b = plan_of(path);
+                let rows_b = ProgramRows::of(&plan_b.closed_block_program().expect("level 1"));
+                KEEP_LEGS.with(|x| x.set(natural_arm));
+                let nat = chain(name, "natural", &plan_b, &rows_b, None, None, 3);
+                KEEP_LEGS.with(|x| x.set(false));
+                let mut arm = if natural_arm {
+                    nat
+                } else {
+                    let mut refs_b = refs.clone();
+                    KEEP_LEGS.with(|x| x.set(true));
+                    let can = chain(
+                        name,
+                        "canon",
+                        &plan_b,
+                        &rows_b,
+                        Some((&spec, &mut refs_b)),
+                        Some(&nat),
+                        3,
+                    );
+                    KEEP_LEGS.with(|x| x.set(false));
+                    can
+                };
+                let rom_b: Rom = Mutex::new(release.clone());
+                let mut line = Vec::new();
+                let mut block_missed = 0usize;
+                let mut by_block: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
+                for (&level, l) in arm.legs.iter_mut() {
+                    let (instrs, marks) = l.prog.take().expect("kept leg");
+                    let n_instrs = instrs.len();
+                    schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom_b, &mask, true)
+                        .unwrap_or_else(|e| panic!("{name} L{level}: {e}"));
+                    let r = rom_b.lock().unwrap();
+                    let mut by: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
+                    let mut new = 0usize;
+                    for (h, b) in r.iter() {
+                        if let (Some(b), false) = (b, held.contains(h)) {
+                            new += 1;
+                            let e = by.entry(b.label).or_default();
+                            e.0 += 1;
+                            e.1 += b.n_instrs as u64;
                         }
-                        let head: Vec<String> = d.instrs[at..at + n.min(6)]
-                            .iter()
-                            .map(|i| format!("{i:?}").chars().take(90).collect())
-                            .collect();
-                        println!(
-                            "LEAFROM DIAG {name} L{level} {} at {at} n {n}: {kinds:?} | head {head:?}",
-                            b.label
-                        );
                     }
-                    at += n;
+                    drop(r);
+                    // The ROM copy keeps the block's earlier levels: the counts are cumulative.
+                    by_block = by.clone();
+                    block_missed = new;
+                    line.push(format!("L{level} ({n_instrs} instrs) missed so far {new} {by:?}"));
                 }
-            }
-            let mut by: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
-            for h in &new {
-                let b = r[h].as_ref().expect("held");
-                let e = by.entry(b.label).or_default();
-                e.0 += 1;
-                e.1 += b.n_instrs as u64;
-                let a = by_all.entry(b.label).or_default();
-                a.0 += 1;
-                a.1 += b.n_instrs as u64;
-            }
-            for h in &new {
-                r.remove(h);
-            }
-            block_missed += new.len();
-            line.push(format!("L{level} missed {} {by:?}", new.len()));
+                let mut t = tally.lock().unwrap();
+                t.0 += 1;
+                t.1 += usize::from(block_missed == 0);
+                for (k, v) in &by_block {
+                    let a = t.2.entry(k).or_default();
+                    a.0 += v.0;
+                    a.1 += v.1;
+                }
+                println!(
+                    "LEAFROM {name} arm {} levels {} cands {:?}: {}",
+                    if natural_arm { "natural" } else { "canon" },
+                    arm.shapes.len(),
+                    arm.cands,
+                    line.join(" | ")
+                );
+            });
         }
-        total += 1;
-        clean += usize::from(block_missed == 0);
-        println!("LEAFROM {name} cands {:?}: {}", can.cands, line.join(" | "));
-    }
+    });
+    let (total, clean, by_all) = tally.into_inner().unwrap();
     println!(
         "LEAFROM SUMMARY blocks {total}, with no missed leaf body {clean}; missed by label over all {by_all:?}"
     );

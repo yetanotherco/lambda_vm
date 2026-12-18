@@ -3141,6 +3141,92 @@ pub(crate) fn table_rows(
     (tables, lfm_chunks, b3l)
 }
 
+/// A table's AIR kind: its source's variant, and the chip of a chip table. Every table of one
+/// kind is checked under one AIR, so its trace width is the kind's.
+fn table_kind(t: &TableRows) -> (u8, usize) {
+    match t.source {
+        TableSource::Chip { chip, .. } => (0, chip),
+        TableSource::Range { .. } => (1, 0),
+        TableSource::Rounds { .. } => (2, 0),
+        TableSource::B2lRounds { .. } => (3, 0),
+        TableSource::Bytes => (4, 0),
+        TableSource::Spread => (5, 0),
+    }
+}
+
+/// Each AIR kind's trace width, filled from one AIR set ([`wlfm_shape_facts`]).
+static KIND_WIDTHS: std::sync::Mutex<std::collections::BTreeMap<(u8, usize), usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// What the canon-tiers choice reads of a level's shape: the full table shapes, the
+/// preprocessed counts, the groups and the config.
+pub(crate) struct ShapeFacts {
+    pub(crate) shapes: Vec<(usize, usize)>,
+    pub(crate) counts: Vec<usize>,
+    pub(crate) sizes: Vec<usize>,
+    pub(crate) config: ChainConfig,
+}
+
+/// [`wlfm_shape`]'s table shapes, counts, config and groups, without building a table's AIR:
+/// each table's trace width is its kind's ([`table_kind`]), learned once per process from an
+/// AIR set over one-row tables of the same kinds. The same arithmetic on the same rows as
+/// [`wlfm_shape`] (whose AIR check makes a table's width its AIR's preprocessed count), in a
+/// fraction of a millisecond for a level of hundreds of tables: the canon-tiers choice's.
+pub(crate) fn wlfm_shape_facts(
+    rows: &ProgramRows,
+    rate: WlfmRate,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+) -> Result<ShapeFacts, String> {
+    let cut = chunk_log();
+    let (tables, _, _) = table_rows(rows, cut, &levers.cuts);
+    let missing = {
+        let w = KIND_WIDTHS.lock().expect("kind widths");
+        tables.iter().any(|t| !w.contains_key(&table_kind(t)))
+    };
+    if missing {
+        // One AIR set over the same families at one row each: every kind of these tables.
+        let mut tiny = *rows;
+        for r in tiny.real.iter_mut() {
+            *r = (*r).min(1);
+        }
+        let sh = wlfm_shape(&tiny, rate, levers, rounds, cut)?;
+        let lfm = whir_lfm_airs(&air_options());
+        let airs = WlfmAirs {
+            lfm,
+            lfm_chunks: sh.lfm_chunks.clone(),
+            b3l: B3lAirs::new(&sh.b3l, &air_options()),
+        };
+        let refs = airs.air_refs();
+        let mut w = KIND_WIDTHS.lock().expect("kind widths");
+        for (air, t) in refs.iter().zip(&sh.tables) {
+            w.insert(table_kind(t), air.trace_layout().0);
+        }
+    }
+    let w = KIND_WIDTHS.lock().expect("kind widths");
+    let mut shapes = Vec::with_capacity(tables.len());
+    let mut counts = Vec::with_capacity(tables.len());
+    for t in &tables {
+        let width = *w
+            .get(&table_kind(t))
+            .ok_or_else(|| format!("no AIR kind {:?} learned", table_kind(t)))?;
+        if !t.padded.is_power_of_two() {
+            return Err(format!("{} rows, which the hypercube cannot hold", t.padded));
+        }
+        shapes.push((width, t.padded.trailing_zeros() as usize));
+        counts.push(t.width);
+    }
+    drop(w);
+    let config = wlfm_config_levers(rate, levers, rounds, &shapes)?;
+    let sizes = group_sizes(levers.prep, &shapes, &counts, config.format.stack)?;
+    Ok(ShapeFacts {
+        shapes,
+        counts,
+        sizes,
+        config,
+    })
+}
+
 /// A W-LFM program's shape: everything [`WlfmArtifacts`] holds that is not a
 /// column, a stack or an identity, with its tables' rows.
 pub(crate) struct WlfmShape {
