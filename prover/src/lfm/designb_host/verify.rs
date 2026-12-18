@@ -213,12 +213,20 @@ pub(crate) fn check_premises(key: &ReleaseKey, sched: &LeafSchedule) -> Result<(
     // The written extents so far, in address order: (start, end) merged where they touch.
     let mut written: Vec<(u64, u64)> = Vec::new();
     let mut end = 0u64;
+    // A run of one template repeats its id: the previous leaf's facts are reused then.
+    let mut last: Option<(u128, &Facts)> = None;
     for (i, h) in sched.ids.iter().enumerate() {
         let words = sched.words(i);
-        let f = key
-            .facts
-            .get(h)
-            .ok_or_else(|| format!("design B verify: leaf {i}'s template {h:032x} has no facts"))?;
+        let f = match last {
+            Some((lh, f)) if lh == *h => f,
+            _ => {
+                let f = key.facts.get(h).ok_or_else(|| {
+                    format!("design B verify: leaf {i}'s template {h:032x} has no facts")
+                })?;
+                last = Some((*h, f));
+                f
+            }
+        };
         if words.len() < w0 + f.ext_len.len() {
             return Err(format!("design B verify: leaf {i} has too few words"));
         }
@@ -384,6 +392,21 @@ fn walk_schedule(
     // The walk's split (wall ms: front, groups, tail, expand, then the flat schedule and the page
     // layout; CPU ms summed over the group threads: emission of the groups, their post-processing).
     let pp = st.post_parts;
+    // Per group (wall ms on its thread): the largest three and the sum (the critical path is at
+    // least the largest; the sum over the threads the ideal).
+    let mut gm: Vec<(f64, usize, char)> = st.group_ms.iter().map(|&(g, c, ms)| (ms, g, c)).collect();
+    gm.sort_by(|a, b| b.0.total_cmp(&a.0));
+    eprintln!(
+        "DBV WALK GROUPS: {} groups, sum {:.0} ms on {workers} threads (ideal {:.0} ms), largest {}",
+        gm.len(),
+        gm.iter().map(|g| g.0).sum::<f64>(),
+        gm.iter().map(|g| g.0).sum::<f64>() / workers.max(1) as f64,
+        gm.iter()
+            .take(4)
+            .map(|g| format!("{:.0} ms (group {} {})", g.0, g.1, g.2))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     eprintln!(
         "DBV WALK: state {state_ms:.0} ms (made once a process) | walk {walk_ms:.0} ms = front \
          {:.0} + groups {:.0} + tail {:.0} + expand {:.0} + flat {:.0} + layout {:.0} | {} groups \
@@ -518,6 +541,8 @@ fn place(p: Page, tabs: &[(u64, u64)], out: &mut [Vec<Page>]) -> Result<(), Stri
 /// Seconds of each stage of [`level1_values`] (a report).
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct Stamps {
+    /// The per-leaf checks (body, words, chip totals); `runs` includes them.
+    pub(crate) checks: f64,
     pub(crate) runs: f64,
     pub(crate) layout: f64,
     pub(crate) paged: f64,
@@ -548,28 +573,57 @@ pub(crate) fn level1_values(
     {
         return Err("the schedule's words are not one a leaf".into());
     }
-    // Every leaf's body, its words against its template, and the chips' totals against the shape.
+    // Every leaf's body, its words against its template, and the chips' totals against the shape:
+    // in parallel chunks; a run of one template repeats its id, so the previous leaf's body is
+    // reused then (one map lookup a change of template).
+    const CHUNK: usize = 1 << 14;
+    let parts: Vec<(Vec<&Body>, [usize; NUM_CHIPS])> = sched
+        .ids
+        .par_chunks(CHUNK)
+        .enumerate()
+        .map(|(ci, ids)| -> Result<(Vec<&Body>, [usize; NUM_CHIPS]), String> {
+            let mut out: Vec<&Body> = Vec::with_capacity(ids.len());
+            let mut totals = [0usize; NUM_CHIPS];
+            let mut last: Option<(u128, &Body)> = None;
+            for (j, h) in ids.iter().enumerate() {
+                let i = ci * CHUNK + j;
+                let body = match last {
+                    Some((lh, b)) if lh == *h => b,
+                    _ => {
+                        let b: &Body = key.rom.get(h).ok_or_else(|| {
+                            format!(
+                                "design B verify: level 1 leaf {i} has template {h:032x}, which \
+                                 the release key {} does not hold: refused",
+                                key.path
+                            )
+                        })?;
+                        last = Some((*h, b));
+                        b
+                    }
+                };
+                if sched.words(i).len() != body.n_words as usize {
+                    return Err(format!(
+                        "design B verify: level 1 leaf {i} has {} words; its template {h:032x} \
+                         has {}",
+                        sched.words(i).len(),
+                        body.n_words
+                    ));
+                }
+                for c in 0..NUM_CHIPS {
+                    totals[c] += body.rows[c] as usize;
+                }
+                out.push(body);
+            }
+            Ok((out, totals))
+        })
+        .collect::<Result<_, String>>()?;
     let mut bodies: Vec<&Body> = Vec::with_capacity(n);
     let mut totals = [0usize; NUM_CHIPS];
-    for (i, h) in sched.ids.iter().enumerate() {
-        let body = key.rom.get(h).ok_or_else(|| {
-            format!(
-                "design B verify: level 1 leaf {i} has template {h:032x}, which the release key \
-                 {} does not hold: refused",
-                key.path
-            )
-        })?;
-        if sched.words(i).len() != body.n_words as usize {
-            return Err(format!(
-                "design B verify: level 1 leaf {i} has {} words; its template {h:032x} has {}",
-                sched.words(i).len(),
-                body.n_words
-            ));
-        }
+    for (b, t) in parts {
+        bodies.extend(b);
         for c in 0..NUM_CHIPS {
-            totals[c] += body.rows[c] as usize;
+            totals[c] += t[c];
         }
-        bodies.push(body);
     }
     for c in 0..NUM_CHIPS {
         if totals[c] != rows.real[c] {
@@ -586,11 +640,11 @@ pub(crate) fn level1_values(
             ));
         }
     }
-    let per: Vec<(u128, &[u64])> = sched
-        .ids
-        .iter()
-        .enumerate()
-        .map(|(i, h)| (*h, sched.words(i)))
+    stamps.checks = t.elapsed().as_secs_f64();
+    let per: Vec<(u128, &[u64])> = (0..n)
+        .into_par_iter()
+        .with_min_len(1 << 12)
+        .map(|i| (sched.ids[i], sched.words(i)))
         .collect();
     let entries: Vec<Entry> = super::affine_runs(&per, |p| p.0, |p| p.1);
     stamps.runs = t.elapsed().as_secs_f64();

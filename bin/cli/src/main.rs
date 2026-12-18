@@ -411,9 +411,10 @@ enum Commands {
         #[arg(long, default_value_t = 0, requires = "fixed_verification")]
         repeat: usize,
 
-        /// With fixed verification: more fixed-chain files verified after the first under the same
-        /// loaded entry (one load, then each file's own verify and verdict).
-        #[arg(long, num_args = 1.., value_hint = ValueHint::FilePath, requires = "fixed_verification")]
+        /// More files verified after the first in the same process, each with its own verdict:
+        /// with fixed verification under the same loaded entry; else (block levels) with the
+        /// process's caches warm, as a resident verifier sees them. The first refusal stops.
+        #[arg(long, num_args = 1.., value_hint = ValueHint::FilePath, conflicts_with = "statement")]
         more_proofs: Vec<PathBuf>,
 
         /// With fixed verification: audit the entry: re-derive the chain from the ELF and the entry's
@@ -826,10 +827,12 @@ fn main() -> ExitCode {
             time,
             compression,
             verifier_key,
+            more_proofs,
             statement: None,
             ..
         } => report_block_levels(cmd_verify_block_levels(
             &proof,
+            &more_proofs,
             &elf,
             time,
             chain_config_hash,
@@ -1784,6 +1787,7 @@ fn cmd_verify_fixed(
 
 fn cmd_verify_block_levels(
     proof: &Path,
+    more: &[PathBuf],
     elf: &Path,
     time: bool,
     chain_config_hash: Option<ChainConfigHash>,
@@ -1793,43 +1797,54 @@ fn cmd_verify_block_levels(
     use prover::lfm::verify_stamps;
 
     let read = Instant::now();
-    let bytes = read_block_proof(proof)?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let key = read_verifier_key(verifier_key)?;
-    let read = read.elapsed().as_secs_f64();
-    let start = Instant::now();
-    let (range, level, file) = parse_block_proof(&bytes, expected)?;
-    // The public output's chain configuration is checked before the proof.
-    let verify = || {
-        if let Some(key) = &key {
-            key.verify_ethrex(&elf, &file, level, range, chain_config_hash)
-        } else if range {
-            file.verify_range_compression_ethrex(&elf, level, chain_config_hash)
+    let mut read = Some(read);
+    for (i, proof) in std::iter::once(proof).chain(more.iter().map(PathBuf::as_path)).enumerate() {
+        let t_read = read.take().unwrap_or_else(Instant::now);
+        let bytes = read_block_proof(proof)?;
+        let read = t_read.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let (range, level, file) = parse_block_proof(&bytes, expected)?;
+        // The public output's chain configuration is checked before the proof.
+        let verify = || {
+            if let Some(key) = &key {
+                key.verify_ethrex(&elf, &file, level, range, chain_config_hash)
+            } else if range {
+                file.verify_range_compression_ethrex(&elf, level, chain_config_hash)
+            } else {
+                file.verify_compression_ethrex(&elf, level, chain_config_hash)
+            }
+        };
+        let chains_before = prover::chains_verified();
+        let verdict = if time {
+            let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
+            print_verify_steps(read, &stamps);
+            for line in &census {
+                println!("VERIFY CENSUS: {line}");
+            }
+            verdict
         } else {
-            file.verify_compression_ethrex(&elf, level, chain_config_hash)
+            verify()
+        };
+        let output = verdict.map_err(|e| format!("Verification failed: {e}"))?;
+        eprintln!("Verification succeeded!");
+        println!(
+            "WHIR opening chains verified: {}",
+            prover::chains_verified() - chains_before
+        );
+        println!("Chain configuration hash: {}", output.chain_config_hash);
+        println!("Output: {}", hex(&file.statement.public_output));
+        if time {
+            println!("Verification time: {:.3}s", start.elapsed().as_secs_f64());
         }
-    };
-    let chains_before = prover::chains_verified();
-    let verdict = if time {
-        let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
-        print_verify_steps(read, &stamps);
-        for line in &census {
-            println!("VERIFY CENSUS: {line}");
+        if !more.is_empty() {
+            println!(
+                "VERIFY FILE {i} {}: verified in {:.3}s",
+                proof.display(),
+                start.elapsed().as_secs_f64()
+            );
         }
-        verdict
-    } else {
-        verify()
-    };
-    let output = verdict.map_err(|e| format!("Verification failed: {e}"))?;
-    eprintln!("Verification succeeded!");
-    println!(
-        "WHIR opening chains verified: {}",
-        prover::chains_verified() - chains_before
-    );
-    println!("Chain configuration hash: {}", output.chain_config_hash);
-    println!("Output: {}", hex(&file.statement.public_output));
-    if time {
-        println!("Verification time: {:.3}s", start.elapsed().as_secs_f64());
     }
     Ok(())
 }

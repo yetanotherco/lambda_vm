@@ -994,11 +994,12 @@ fn range_leaf_from_key(
     let words = super::wlfm::digest_of_values(artifacts, tables, points, &values)?;
     eprintln!(
         "DBV LEAF {leaf} VERIFY: range leaf from the release key in {:.3}s (schedule \
-         {sched_s:.3}s over {} leaves; runs {:.3}s layout {:.3}s paged tables {:.3}s B3L \
-         {:.3}s fixed {:.3}s)",
+         {sched_s:.3}s over {} leaves; runs {:.3}s (checks {:.3}s) layout {:.3}s paged tables \
+         {:.3}s B3L {:.3}s fixed {:.3}s)",
         t.elapsed().as_secs_f64(),
         sched.ids.len(),
         st.runs,
+        st.checks,
         st.layout,
         st.paged,
         st.b3l,
