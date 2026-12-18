@@ -2296,6 +2296,22 @@ fn designb_l2_leaf_rom() {
             bodies.iter().map(|b| b.cells() as u64).sum::<u64>(),
             bodies.iter().map(|b| b.cells() as f64).sum::<f64>() * 12.0 / 1e6
         );
+        // The release leaf ROM's digest (the L1 ROM's rule: bodies by position under their ids,
+        // the tier rule, the release constants) and, with `LEAFROM_OUT`, its DBROM002 file.
+        let held_rom: HashMap<u128, Option<std::sync::Arc<crate::lfm::designb_host::Body>>> = r
+            .iter()
+            .filter(|(_, b)| b.is_some())
+            .map(|(h, b)| (*h, b.clone()))
+            .collect();
+        let (dig, order) = crate::lfm::designb_host::tests::rom_digest(&held_rom);
+        println!(
+            "LEAFROM release ROM digest {}",
+            dig.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        );
+        if let Ok(path) = std::env::var("LEAFROM_OUT") {
+            crate::lfm::designb_host::tests::save_rom(&path, &held_rom, &order);
+            println!("LEAFROM release ROM written to {path}");
+        }
     }
     // Blocks against the release ROM: `LEAFROM_BLOCK_WORKERS` at once, each block scheduled against
     // its own copy of the release ROM (a leaf body not in it is a miss).
