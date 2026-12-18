@@ -39,7 +39,8 @@ the fallback only matters if an ensemble uses such a name. -/
 def rustBusId (name : String) : F p :=
   match name with
   | "ARE_BYTES" => 0 | "IS_HALF" => 1 | "IS_B20" => 2 | "MSB8" => 6 | "MSB16" => 7
-  | "ZERO" => 8 | "HWSL" => 9 | "BRANCH" => 17 | "COMMIT" => 21 | "BYTE_ALU" => 24 | "ALU" => 25
+  | "ZERO" => 8 | "HWSL" => 9 | "BRANCH" => 17 | "COMMIT" => 21 | "KECCAK_RC" => 23
+  | "BYTE_ALU" => 24 | "ALU" => 25
   | _ => -1
 
 /-- The channels of the EQ ensemble, with their arities. -/

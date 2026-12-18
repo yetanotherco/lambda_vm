@@ -58,6 +58,9 @@ soundness theorem or global row theorem.
 -- `guarantees_iff`.
 #print axioms LambdaVM.Bitwise.isB20Table
 #print axioms LambdaVM.Bitwise.msb8Table
+-- `KeccakRc.table` is in the same position as `msb8Table`: a static table no modelled
+-- chip pulls yet, so nothing else reaches it and a `sorry` in it would pass unseen.
+#print axioms LambdaVM.KeccakRc.table
 
 -- The verifier's checks (`Verifier/`). Each line covers the lemmas below it in its file.
 #print axioms LambdaVM.Verifier.LogUp.card_bad_challenges_le

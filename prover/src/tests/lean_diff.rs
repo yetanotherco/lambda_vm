@@ -154,6 +154,7 @@ fn bus_id_of(channel: &str) -> u64 {
         "BYTE_ALU" => BusId::ByteAlu,
         "ALU" => BusId::Alu,
         "BRANCH" => BusId::Branch,
+        "KECCAK_RC" => BusId::KeccakRc,
         "COMMIT" => BusId::Commit,
         other => panic!("unknown channel {other}"),
     };
@@ -1053,4 +1054,138 @@ fn lean_diff_dvrm() {
         report.lean_interacts_unmatched.is_empty() && report.rust_interacts_unmatched.is_empty(),
         "[DVRM] interactions differ"
     );
+}
+
+/// KECCAK_RC is a preprocessed table, not a row circuit, so there is nothing to match as
+/// constraint polynomials: the whole content is which messages the channel serves. The Lean
+/// export carries all 32 of them, padding included -- the table is small enough to go whole,
+/// unlike BITWISE, which is sampled -- and the message is exactly the nine precomputed columns,
+/// so comparing against `generate_row` compares the tables themselves. The receiver is then
+/// pinned too: its bus, its direction, the order it packs the columns in, and that it answers
+/// `MU` times, by evaluating `bus_interactions()` on every row of the trace.
+#[test]
+fn lean_diff_keccak_rc() {
+    use crate::tables::keccak_rc::{
+        NUM_PRECOMPUTED_COLS, NUM_REAL_ROWS, NUM_ROWS, bus_interactions, cols,
+        generate_keccak_rc_trace, generate_row, update_multiplicities,
+    };
+    let json = load_export("keccak_rc");
+    let challenges = Challenges::random(&mut SplitMix64(seed_of("KECCAK_RC")));
+    let as_u64s = |v: &Value| -> Vec<u64> {
+        v.as_array()
+            .expect("array")
+            .iter()
+            .map(|x| x.as_u64().expect("number"))
+            .collect()
+    };
+
+    // The Lean table holds all `NUM_ROWS` rows, padding included: a padding row answers through
+    // the same unconstrained `MU` column as a real one, so its message is on the bus.
+    assert_eq!(
+        json["numRows"].as_u64().expect("numRows") as usize,
+        NUM_ROWS,
+        "[KECCAK_RC] table size"
+    );
+
+    let channels = json["channels"].as_array().expect("channels");
+    assert_eq!(channels.len(), 1, "[KECCAK_RC] one channel");
+    let channel = &channels[0];
+    assert_eq!(
+        channel["channel"].as_str().expect("name"),
+        "KECCAK_RC",
+        "[KECCAK_RC] channel name"
+    );
+    assert_eq!(
+        channel["size"].as_u64().expect("size") as usize,
+        NUM_ROWS,
+        "[KECCAK_RC] one message per row"
+    );
+
+    // Every row, not a sample.
+    let messages = channel["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), NUM_ROWS, "[KECCAK_RC] one entry per row");
+    for (round, entry) in messages.iter().enumerate() {
+        let per_row = entry.as_array().expect("per-row array");
+        assert_eq!(per_row.len(), 1, "[KECCAK_RC] one message per row");
+        let lean = as_u64s(&per_row[0]);
+        assert_eq!(
+            lean.len(),
+            NUM_PRECOMPUTED_COLS,
+            "[KECCAK_RC] round {round}: message is the precomputed columns"
+        );
+        assert_eq!(
+            lean,
+            generate_row(round).to_vec(),
+            "[KECCAK_RC] round {round}"
+        );
+    }
+
+    // The padding rows are the table's too, and they hold what `generate_row` writes for them:
+    // the row index in ROUND and a zero constant. `update_multiplicities` leaves their `MU` at
+    // zero, but that is the honest generator, not a constraint -- which is why the Lean table
+    // serves them.
+    let mut trace = generate_keccak_rc_trace();
+    update_multiplicities(&mut trace, 7);
+    let rows = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_eq!(rows.len(), NUM_ROWS, "[KECCAK_RC] trace height");
+    for (i, row) in rows.iter().enumerate().skip(NUM_REAL_ROWS) {
+        assert_eq!(
+            row[cols::ROUND],
+            FE::from(i as u64),
+            "[KECCAK_RC] padding row {i}: ROUND is the row index"
+        );
+        for b in 0..8 {
+            assert_eq!(
+                row[cols::RC + b],
+                FE::zero(),
+                "[KECCAK_RC] padding row {i}, constant byte {b}"
+            );
+        }
+    }
+    // The real rows answer as many times as there were keccak ops.
+    for (round, row) in rows.iter().enumerate().take(NUM_REAL_ROWS) {
+        assert_eq!(
+            row[cols::MU],
+            FE::from(7u64),
+            "[KECCAK_RC] real row {round} carries the lookup count"
+        );
+    }
+    // And every row of the trace, padding included, is the row the Lean table exports.
+    for (round, row) in rows.iter().enumerate() {
+        let expected = generate_row(round);
+        for (col, &value) in expected.iter().enumerate() {
+            assert_eq!(
+                row[col],
+                FE::from(value),
+                "[KECCAK_RC] trace row {round}, column {col}"
+            );
+        }
+    }
+    // The receiver: one interaction, on the KECCAK_RC bus, receiving. On every row of the
+    // trace it answers `MU` times with the message the Lean table exports for that row,
+    // compared as the LogUp fingerprint, so the bus and the element order are both pinned.
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 1, "[KECCAK_RC] one interaction");
+    let receiver = &interactions[0];
+    assert!(!receiver.is_sender, "[KECCAK_RC] the table receives");
+    let bus = bus_id_of("KECCAK_RC");
+    assert_eq!(receiver.bus_id, bus, "[KECCAK_RC] bus id");
+    let prog = capture_interaction(receiver);
+    for (round, (row, entry)) in rows.iter().zip(messages).enumerate() {
+        let lean: Vec<FE> = as_u64s(&entry.as_array().expect("per-row array")[0])
+            .into_iter()
+            .map(FE::from)
+            .collect();
+        let (mult, rust) = rust_interaction_at(&prog, row, &challenges);
+        assert_eq!(
+            fp(&rust),
+            fp(&challenges.fingerprint(bus, &lean)),
+            "[KECCAK_RC] row {round}: the receiver's message"
+        );
+        assert_eq!(
+            fp(&mult),
+            fp(&row[cols::MU].to_extension::<Gl3>()),
+            "[KECCAK_RC] row {round}: the receiver answers MU times"
+        );
+    }
 }

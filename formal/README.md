@@ -163,6 +163,19 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   reach that many components; the flattened order is unchanged, so it is still
   the column order of `dvrm.rs`.
 
+- `LambdaVM/Tables/KeccakRc.lean` — the KECCAK_RC table, which is a static
+  lookup channel and not a chip: all 32 rows `keccak_rc.rs` commits, each as the
+  round index and the eight little-endian bytes `generate_row` writes — the 24
+  Keccak-f[1600] round constants, then eight padding rows with a zero constant.
+  The padding is part of the table because it answers through the same
+  unconstrained `μ` column as a real row: an honest trace leaves it at zero, but
+  nothing forces that. Like `ARE_BYTES` it has no constraints of its own, so
+  there is no `RowSpec` and no soundness theorem; its content is
+  `guarantees_iff`, and `Guarantees` gives `round < 32` and the bytes of
+  `rcOf round`, which is zero past the last round. It is in no `modelChannels` yet, for
+  the same reason as `MSB8`: no modelled chip pulls it. Its puller would be
+  KECCAK_ROUND.
+
 - `LambdaVM/Buses/Branch.lean` and `Tables/Branch.lean` — the BRANCH chip, the
   jump-target table. `BRANCH[next_pc; pc, offset, register, JALR]` is the second
   bus here that is not a static table: one `Guarantees` clause, premised on the
@@ -254,6 +267,10 @@ enforces, on every PR:
   `lt.rs`.
 - BITWISE: same size, all 2^20 rows, 656 sampled rows and 8 channels (10 Rust
   receivers), exact match.
+- KECCAK_RC: no constraints at all, one channel, 32 messages — the whole table,
+  padding included, not a sample, since it fits. Each is checked against
+  `generate_row`, and every row of `generate_keccak_rc_trace` against the
+  exported one.
 - BYTEWISE: 0 constraints and 10 interactions, over 26 columns, exact match.
   `lean_diff_bytewise` feeds repeated operations so the rows carry `μ > 1` and
   one of them crosses `MU_MAX` into two rows, which is the only way to exercise
@@ -609,6 +626,13 @@ Scope limits, not bugs. Each is also noted where it applies.
   types `μ` as a `Byte`, adds an unconditional `IS_BYTE[μ]` and drops the
   guard, which is what lets the two checks share the one `ARE_BYTES` message
   `branch.rs` sends. The model follows the branch.
+- `keccak_rc.toml` is the one file where the vendored copy and the branch agree,
+  down to everything but a `code = "KCC"`. Its neighbour `keccak_round.toml` does
+  not: the branch drops the `["-", "μ"]` sign on that chip's KECCAK_RC pull,
+  which is what makes the pair balance, adds `IS_BIT` on the multiplicity —
+  which is what makes a ROUND row pull KECCAK_RC at most once — and types the
+  `timestamp` `Word` rather than `DWordWL`. Whoever models
+  that chip has to follow the branch; this table does not care either way.
 - `dvrm.toml` lags in the same way, in two readings the model takes from
   `dvrm.rs` and the newer spec instead: the multiplicities are bytes,
   range-checked through `ARE_BYTES`, and `div_by_zero` pads to `0`, not `1`.
