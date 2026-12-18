@@ -495,6 +495,73 @@ impl LfmBuilder {
         Ok(())
     }
 
+    /// Design A12: [`Self::inject_part`] for parts walked alone, all at once and in order: part `p`
+    /// is `(instrs, own_reads, other, caps)`, its instructions moved here by `relocate(p, instr)`
+    /// on the way in, in parallel, into one reservation (no regrowth, no second pass). The same
+    /// builder state as injecting the relocated parts one by one.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn inject_parts(
+        &mut self,
+        parts: Vec<(Vec<Instr>, Vec<u64>, Vec<(u64, u64)>, u32)>,
+        relocate: impl Fn(usize, &mut Instr) + Sync,
+    ) -> Result<(), String> {
+        use rayon::prelude::*;
+        if self.base != 0 || self.sealed != 0 {
+            return Err("a sealed builder".into());
+        }
+        if self.counting.is_some() || self.folding.is_some() {
+            return Err("a counting or folding builder".into());
+        }
+        let mut a0 = self.next_addr;
+        let total: usize = parts.iter().map(|p| p.0.len()).sum();
+        let addrs: usize = parts.iter().map(|p| p.1.len()).sum();
+        self.read_counts.reserve(addrs);
+        let mut instrs = Vec::with_capacity(parts.len());
+        for (part, own_reads, other, caps) in parts {
+            for &(addr, n) in &other {
+                if addr >= a0 {
+                    return Err(format!("an earlier read at {addr} past {a0}"));
+                }
+                self.read_counts[addr as usize] += n;
+            }
+            self.read_counts.extend_from_slice(&own_reads);
+            a0 += own_reads.len() as u64;
+            self.cap_tables += caps;
+            instrs.push(part);
+        }
+        self.next_addr = a0;
+        let from = self.instrs.len();
+        self.instrs.reserve(total);
+        let mut spare = &mut self.instrs.spare_capacity_mut()[..total];
+        let mut slots = Vec::with_capacity(instrs.len());
+        for part in &instrs {
+            let (head, rest) = spare.split_at_mut(part.len());
+            slots.push(head);
+            spare = rest;
+        }
+        let consts: Vec<u64> = slots
+            .into_par_iter()
+            .zip(instrs.into_par_iter())
+            .enumerate()
+            .flat_map_iter(|(p, (slot, part))| {
+                let mut consts = Vec::new();
+                for (dst, mut x) in slot.iter_mut().zip(part) {
+                    relocate(p, &mut x);
+                    if let Instr::Const { out, .. } = &x {
+                        consts.push(out.0);
+                    }
+                    dst.write(x);
+                }
+                consts
+            })
+            .collect();
+        // SAFETY: every slot of the `total` reserved past `from` was written above (the slots
+        // partition them and each part filled its own, one instruction an element).
+        unsafe { self.instrs.set_len(from + total) };
+        self.const_addrs.extend(consts);
+        Ok(())
+    }
+
     /// The next address the builder hands out: the addresses so far.
     #[cfg(feature = "parallel")]
     pub(crate) fn next_addr(&self) -> u64 {

@@ -6321,7 +6321,6 @@ fn emit_leaf_over_parallel(
     checks: LeafChecks,
     mut marks: Option<&mut LeafMarks>,
 ) -> Result<(), String> {
-    use rayon::prelude::*;
     let mut at = 0u32;
     let t_front = std::time::Instant::now();
     let front = emit_leaf_front(b, plan, &mut at)?;
@@ -6394,23 +6393,21 @@ fn emit_leaf_over_parallel(
     let t_merge = std::time::Instant::now();
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
     let classes = crate::block_whir::slot_plan::frame_classes(&plan.frame);
+    let walked: Vec<A12Walked> = walked.into_iter().collect::<Result<_, _>>()?;
+    // Each group's place: its address shift, arena position and cap tag base, from the groups
+    // before it.
+    let (mut a0, mut tag0, mut i0) = (front_end, b.cap_tables(), b.instrs().len());
+    let mut moves = Vec::with_capacity(walked.len());
+    let mut ends = Vec::with_capacity(walked.len());
+    let mut parts = Vec::with_capacity(walked.len());
     for (&g, w) in groups.iter().zip(walked) {
-        let mut w = w?;
-        let a0 = b.next_addr();
-        let delta = a0 - front_end;
-        let (at0, tag0) = (at, b.cap_tables());
-        w.instrs
-            .par_iter_mut()
-            .with_min_len(1 << 14)
-            .for_each(|i| a12_relocate(i, front_end, delta, at0, tag0));
-        let n = w.instrs.len();
         if w.outside.iter().any(|&(a, _)| a >= front_end) {
             return Err(format!(
                 "design A12: group {g} reads a cell past the front's that is not its own"
             ));
         }
-        b.inject_part(w.instrs, &w.reads, &w.outside, w.caps)?;
-        at = at0 + w.at_adv;
+        let delta = a0 - front_end;
+        moves.push((delta, at, tag0));
         let shift = |e: Ext| {
             if e.0.0 >= front_end {
                 Ext(super::instr::Addr(e.0.0 + delta))
@@ -6418,19 +6415,35 @@ fn emit_leaf_over_parallel(
                 e
             }
         };
-        outputs.extend(w.outputs.into_iter().map(|(x, y)| (shift(x), shift(y))));
+        outputs.extend(w.outputs.iter().map(|&(x, y)| (shift(x), shift(y))));
+        a0 += w.reads.len() as u64;
+        i0 += w.instrs.len();
+        tag0 += w.caps;
+        at += w.at_adv;
         if marks.is_some() {
             eprintln!(
-                "R2T WALK g={g} class={} secs={:.4} instrs={n} in(typed,local,env)=[0, 0, 0] (A12 alone)",
+                "R2T WALK g={g} class={} secs={:.4} instrs={} in(typed,local,env)=[0, 0, 0] (A12 alone)",
                 classes.get(g).copied().flatten().unwrap_or('?'),
                 w.secs,
+                w.instrs.len(),
             );
         }
         if let Some(m) = marks.as_deref_mut() {
             m.arena_ends.push(at);
-            m.part_ends.push((b.instrs().len(), b.next_addr()));
+            m.part_ends.push((i0, a0));
         }
-        super::verify_stamps::mark_part_end(b.emitted());
+        ends.push(i0);
+        parts.push((w.instrs, w.reads, w.outside, w.caps));
+    }
+    b.inject_parts(parts, |p, i| {
+        let (delta, at0, tag0) = moves[p];
+        a12_relocate(i, front_end, delta, at0, tag0)
+    })?;
+    if (b.instrs().len(), b.next_addr()) != (i0, a0) || b.cap_tables() != tag0 {
+        return Err("design A12: the merged groups are not where their marks put them".into());
+    }
+    for end in ends {
+        super::verify_stamps::mark_part_end(end);
     }
     let merge_s = t_merge.elapsed().as_secs_f64();
     let t_tail = std::time::Instant::now();
