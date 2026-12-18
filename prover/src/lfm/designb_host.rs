@@ -128,6 +128,8 @@ pub(crate) struct Body {
     cst: [Vec<FE>; NUM_CHIPS],
     word: [Vec<u32>; NUM_CHIPS],
     n_words: u32,
+    /// The first value-slot word (rule 1); `n_words` when the body has none.
+    val0: u32,
     n_instrs: u32,
     label: &'static str,
 }
@@ -449,6 +451,7 @@ fn derive(
         cst,
         word,
         n_words: words.len() as u32,
+        val0: w_val0,
         n_instrs: seg.len() as u32,
         label,
     };
@@ -1435,6 +1438,7 @@ mod tests {
                 cst: b.cst.clone(),
                 word: b.word.clone(),
                 n_words: b.n_words,
+                val0: b.val0,
                 n_instrs: b.n_instrs,
                 label: b.label,
             };
@@ -1486,6 +1490,19 @@ mod tests {
             }
             None => "no outside word".into(),
         };
+        // (5) a value slot (rule 1): the first entry whose body has a value word, that word + 1.
+        let f_value = match entries
+            .iter()
+            .position(|e| romv[&e.body].val0 < romv[&e.body].n_words)
+        {
+            Some(i) => {
+                let mut es = entries.clone();
+                let w = romv[&es[i].body].val0 as usize;
+                es[i].base[w] = es[i].base[w].wrapping_add(1);
+                refused(&eval_all(&pages, &es, &romv))
+            }
+            None => "no value word".into(),
+        };
         drop(heavy);
         // Timing: exclusive, 12 threads then 1 thread, three runs each, best.
         let timed = gate.write().unwrap();
@@ -1518,7 +1535,7 @@ mod tests {
              bodies used {} ({used_instrs} instrs, {used_cells} cells) new {} ({} instrs) | \
              cols equal {eq} / {ncols} {} | eval 12thr {t12:.2} ms 1thr {t1:.2} ms layout {lay_ms:.2} ms | \
              derive: plan {:.2}s emit {:.2}s tpl+sched {:.2}s | faults: body-cell {f_cell}; count {f_count}; \
-             page-base {f_base}; context-word {f_word} | bad {}",
+             page-base {f_base}; context-word {f_word}; value-slot {f_value} | bad {}",
             d.instrs.len(),
             d.segs,
             entries.len(),
