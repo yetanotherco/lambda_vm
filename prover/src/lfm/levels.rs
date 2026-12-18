@@ -5577,57 +5577,45 @@ pub(crate) fn level1_designa(
     use rayon::prelude::*;
     let key = key.ok_or("design A: the plan has no fixed level-1 key")?;
     if let Some(bodies) = super::l1_stamp::check_out(&key) {
-        let t = std::time::Instant::now();
-        let source = super::l1_stamp::stamp(&bodies);
-        let stamp_s = t.elapsed().as_secs_f64();
+        // Instructions, then the executor's setup by parts, beside the columns: no emission,
+        // no compile.
         let t = std::time::Instant::now();
         let marks = bodies.marks.clone();
-        let parts = bodies.part_ends.clone();
-        let (program, setup) = super::compiler::compile_parallel_beside(
-            source,
-            1 << 20,
-            Some(|instrs: &[super::instr::Instr], n: u64| {
-                super::executor::pieced_setup_by_parts(
-                    instrs,
-                    n,
+        let ((instrs, setup, stamp_s), groups) = rayon::join(
+            || {
+                let t = std::time::Instant::now();
+                let instrs = super::l1_stamp::stamp_instrs(&bodies);
+                let stamp_s = t.elapsed().as_secs_f64();
+                let setup = super::executor::pieced_setup_by_parts(
+                    &instrs,
+                    bodies_num_addrs(&bodies),
                     level1_arena_pieces(&marks),
-                    &parts,
+                    &bodies.part_ends,
                 )
-                .map(|s| (s, true))
                 .unwrap_or_else(|| {
-                    (
-                        super::executor::pieced_setup(instrs, n, level1_arena_pieces(&marks)),
-                        false,
+                    super::executor::pieced_setup(
+                        &instrs,
+                        bodies_num_addrs(&bodies),
+                        level1_arena_pieces(&marks),
                     )
-                })
-            }),
+                });
+                (instrs, setup, stamp_s)
+            },
+            || super::l1_stamp::stamp_columns(&bodies),
         );
-        let (setup, by_parts) = match setup {
-            Some((s, p)) => (Some(s), p),
-            None => (None, false),
-        };
-        let setup_secs = setup.as_ref().map(|s| s.secs()).unwrap_or_default();
-        let program = program
-            .with_greedy_lean_tail(plan.greedy_lean_tail)
-            .with_lean_tail(level_lean_tail(1));
-        let compiled = t.elapsed().as_secs_f64();
+        let program = super::l1_stamp::assemble(&bodies, instrs, groups);
+        let built = t.elapsed().as_secs_f64();
+        let setup_secs = setup.secs();
         eprintln!(
-            "A2 STAMP hit {}: {} instrs stamped in {stamp_s:.3}s, compiled + setup in \
-             {compiled:.3}s (setup by parts {by_parts}: schedule {:.3}s need {:.3}s) | {}",
+            "A2 STAMP hit {}: {} instrs stamped in {stamp_s:.3}s, program + columns + setup in \
+             {built:.3}s (setup schedule {:.3}s need {:.3}s) | {}",
             key.short(),
             program.instrs.len(),
             setup_secs.0,
             setup_secs.1,
             bodies.stats
         );
-        return Ok((
-            program,
-            marks,
-            stamp_s,
-            compiled,
-            super::compiler::take_compile_split(),
-            setup,
-        ));
+        return Ok((program, marks, stamp_s, built, None, Some(setup)));
     }
     let made = level1_program(plan)?;
     let ends = super::whir_block::take_part_ends().ok_or("design A: no part ends")?;
@@ -5636,11 +5624,26 @@ pub(crate) fn level1_designa(
     let bodies = super::l1_stamp::extract(&made.0, &ends, &keys, made.1.clone())?;
     let extract_s = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
-    let source = super::l1_stamp::stamp(&bodies);
+    let again = super::l1_stamp::stamp_program(&bodies);
     let stamp_s = t.elapsed().as_secs_f64();
-    let again = super::compiler::compile_parallel_sliced(source, 1 << 20)
-        .with_greedy_lean_tail(plan.greedy_lean_tail)
-        .with_lean_tail(level_lean_tail(1));
+    let cols_differ: usize = made
+        .0
+        .groups
+        .as_array()
+        .iter()
+        .zip(again.groups.as_array().iter())
+        .map(|(a, b)| {
+            if a.width != b.width || a.real_rows != b.real_rows || a.data.len() != b.data.len() {
+                a.data.len().max(b.data.len()).max(1)
+            } else {
+                a.data
+                    .par_iter()
+                    .zip(b.data.par_iter())
+                    .filter(|(x, y)| x != y)
+                    .count()
+            }
+        })
+        .sum();
     let differ = if again.instrs.len() == made.0.instrs.len() {
         made.0
             .instrs
@@ -5652,11 +5655,14 @@ pub(crate) fn level1_designa(
         made.0.instrs.len().max(again.instrs.len())
     };
     let same = differ == 0
+        && cols_differ == 0
+        && again.greedy_lean_tail == made.0.greedy_lean_tail
+        && again.lean_tail == made.0.lean_tail
         && again.num_addrs == made.0.num_addrs
         && again.arena_schema.lens == made.0.arena_schema.lens
         && again.public_len == made.0.public_len;
     eprintln!(
-        "A2 STAMPEQ {} {}: instrs {} differ {differ} | num_addrs {} vs {} | arena {} | \
+        "A2 STAMPEQ {} {}: instrs {} differ {differ} | column cells differ {cols_differ} | num_addrs {} vs {} | arena {} | \
          extract {extract_s:.3}s stamp {stamp_s:.3}s | emit walk {:.3}s compile {:.3}s | {} | keys {}",
         key.short(),
         if same { "EQUAL" } else { "DIFFERENT" },
@@ -5705,6 +5711,10 @@ pub(crate) fn level1_designa(
         super::l1_stamp::check_in(key, bodies);
     }
     Ok(made)
+}
+
+fn bodies_num_addrs(b: &super::l1_stamp::L1Bodies) -> u64 {
+    b.num_addrs()
 }
 
 type LeanWave = Vec<(u32, super::b3l::B3lValues)>;

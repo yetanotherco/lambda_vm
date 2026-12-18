@@ -11,13 +11,13 @@
 
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use math::field::traits::IsPrimeField;
 use rayon::prelude::*;
 
-use super::builder::{ArenaSchema, LfmProgramSource};
+use super::builder::ArenaSchema;
 use super::compiler::LfmProgram;
 use super::instr::{Addr, B2lCv, B2lHalf, B3lBlock, B3lCv, Instr};
 use super::program_cache::ProgramKey;
@@ -62,11 +62,27 @@ enum Body {
     },
 }
 
+/// One chip's rows of a part: rows, width, the cells (row-major).
+type ChipData = (usize, usize, Vec<FE>);
+
+/// A body's columns, chip by chip.
+enum Cols {
+    /// A copied part's rows.
+    One(Vec<ChipData>),
+    /// An affine interior: repeat 0's rows and the per-cell step.
+    Affine(Vec<ChipData>, Vec<Vec<FE>>),
+    /// An interior whose rows are not affine: every repeat's.
+    PerRep(Vec<Vec<ChipData>>),
+}
+
 /// One tuple's level 1 as bodies and a schedule.
 pub(crate) struct L1Bodies {
     /// Per part in emission order: the body, the interior repeat `j`, the part's length.
     parts: Vec<(usize, u64, usize)>,
     bodies: Vec<Body>,
+    cols: Vec<Cols>,
+    greedy_lean_tail: bool,
+    lean_tail: Option<u32>,
     num_addrs: u64,
     arena_schema: ArenaSchema,
     public_len: u32,
@@ -210,16 +226,10 @@ fn for_each_lin(instr: &mut Instr, f: &mut impl FnMut(&mut u64)) {
     }
 }
 
-/// `instr` with its multiplicities zeroed (the compile writes them).
-fn zero_mults(instr: &Instr) -> Instr {
-    let mut x = instr.clone();
-    super::compiler::backfill(&mut x, &mut |_| 0);
-    x
-}
-
-/// `instr`'s linear fields, and `instr` with them and its multiplicities zeroed.
+/// `instr`'s linear fields, and `instr` with them zeroed (its multiplicities kept: a body's
+/// multiplicities must be the same in every repeat).
 fn split_lin(instr: &Instr) -> (Instr, Vec<u64>) {
-    let mut x = zero_mults(instr);
+    let mut x = instr.clone();
     let mut v = Vec::new();
     for_each_lin(&mut x, &mut |f| {
         v.push(*f);
@@ -264,13 +274,13 @@ fn learn(reps: &[&[Instr]]) -> Option<Body> {
             }
         }
     }
-    let r0: Vec<Instr> = t0.par_iter().map(zero_mults).collect();
+    let r0: Vec<Instr> = t0.to_vec();
     let body = Body::Affine { r0, start, flat };
     // Every further repeat must be the stamp of the body.
     let ok = reps.iter().enumerate().skip(2).all(|(j, r)| {
         r.par_iter()
             .enumerate()
-            .all(|(i, x)| stamp_one(&body, i, j as u64) == zero_mults(x))
+            .all(|(i, x)| stamp_one(&body, i, j as u64) == *x)
     });
     ok.then_some(body)
 }
@@ -351,7 +361,7 @@ pub(crate) fn extract(
             }
             None => {
                 for &i in at {
-                    let v: Vec<Instr> = slice(i).par_iter().map(zero_mults).collect();
+                    let v: Vec<Instr> = slice(i).to_vec();
                     rom += v.len();
                     parts[i] = (bodies.len(), 0, v.len());
                     bodies.push(Body::Copy(v));
@@ -360,14 +370,105 @@ pub(crate) fn extract(
             }
         }
     }
+    // Every part's rows per chip (the compile's rows, from the lean heads' ordinals before it).
+    let firsts: Vec<(usize, usize)> = {
+        let counts: Vec<(usize, usize)> = ranges
+            .par_iter()
+            .map(|&(a, b)| {
+                let p = &program.instrs[a..b];
+                (
+                    p.iter().filter(|i| matches!(i, Instr::B3l(_))).count(),
+                    p.iter().filter(|i| matches!(i, Instr::B2l(_))).count(),
+                )
+            })
+            .collect();
+        let mut at = (0, 0);
+        counts
+            .iter()
+            .map(|c| {
+                let f = at;
+                at.0 += c.0;
+                at.1 += c.1;
+                f
+            })
+            .collect()
+    };
+    let rows: Vec<Vec<ChipData>> = ranges
+        .par_iter()
+        .zip(firsts.par_iter())
+        .map(|(&(a, b), &(b3, b2))| {
+            let g = super::compiler::emit_rows(&program.instrs[a..b], b3, b2).take_groups();
+            g.as_array()
+                .iter()
+                .map(|c| {
+                    (
+                        c.real_rows,
+                        c.width,
+                        c.data[..c.real_rows * c.width].to_vec(),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    // Each body's columns: a copy's own rows; an affine interior's repeat 0 and step, checked on
+    // every repeat (else every repeat's rows kept).
+    let mut cols: Vec<Cols> = Vec::with_capacity(bodies.len());
+    let mut col_fallbacks = 0usize;
+    for (b, body) in bodies.iter().enumerate() {
+        let reps: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].0 == b).collect();
+        match body {
+            Body::Copy(_) => cols.push(Cols::One(rows[reps[0]].clone())),
+            Body::Affine { .. } => {
+                let r0 = &rows[reps[0]];
+                let r1 = &rows[reps[1]];
+                let same_shape = reps.iter().all(|&i| {
+                    rows[i]
+                        .iter()
+                        .zip(r0)
+                        .all(|(x, y)| x.0 == y.0 && x.1 == y.1)
+                });
+                let step: Vec<Vec<FE>> = r0
+                    .iter()
+                    .zip(r1)
+                    .map(|(x, y)| {
+                        x.2.par_iter()
+                            .zip(y.2.par_iter())
+                            .map(|(a, b)| *b - *a)
+                            .collect()
+                    })
+                    .collect();
+                let affine = same_shape
+                    && reps.iter().enumerate().skip(2).all(|(j, &i)| {
+                        let jf = FE::from(j as u64);
+                        rows[i].iter().zip(r0).zip(&step).all(|((x, y), st)| {
+                            x.2.par_iter()
+                                .zip(y.2.par_iter().zip(st.par_iter()))
+                                .all(|(v, (a, s))| *v == *a + jf * *s)
+                        })
+                    });
+                if affine {
+                    cols.push(Cols::Affine(r0.clone(), step));
+                } else {
+                    col_fallbacks += 1;
+                    cols.push(Cols::PerRep(
+                        reps.iter().map(|&i| rows[i].clone()).collect(),
+                    ));
+                }
+            }
+        }
+    }
     let stats = format!(
-        "parts {} | affine interiors {affine} | copied parts {copied} | ROM instrs {rom} of {}",
+        "parts {} | affine interiors {affine} (column fallbacks {col_fallbacks}) | copied parts \
+         {copied} | ROM instrs {rom} of {}",
         keys.len(),
         program.instrs.len()
     );
     Ok(L1Bodies {
         parts,
         bodies,
+        cols,
+        greedy_lean_tail: program.greedy_lean_tail,
+        lean_tail: program.lean_tail,
         num_addrs: program.num_addrs,
         arena_schema: program.arena_schema.clone(),
         public_len: program.public_len,
@@ -378,50 +479,146 @@ pub(crate) fn extract(
     })
 }
 
-/// Level 1's source stamped from `bodies`: every part in parallel, then the read counts.
-pub(crate) fn stamp(bodies: &L1Bodies) -> LfmProgramSource {
-    let mut instrs: Vec<Instr> = Vec::with_capacity(bodies.total);
-    {
-        let spare = &mut instrs.spare_capacity_mut()[..bodies.total];
-        let mut slots: Vec<&mut [MaybeUninit<Instr>]> = Vec::with_capacity(bodies.parts.len());
-        let mut rest = spare;
-        for &(_, _, len) in &bodies.parts {
-            let (head, tail) = rest.split_at_mut(len);
-            slots.push(head);
-            rest = tail;
-        }
-        slots
-            .into_par_iter()
-            .zip(bodies.parts.par_iter())
-            .for_each(|(slot, &(b, j, _))| {
-                let body = &bodies.bodies[b];
-                slot.par_iter_mut().enumerate().for_each(|(i, s)| {
-                    s.write(stamp_one(body, i, j));
-                });
-            });
+impl L1Bodies {
+    pub(crate) fn num_addrs(&self) -> u64 {
+        self.num_addrs
     }
-    // SAFETY: every one of the first `total` slots was written above (the parts tile them).
-    unsafe { instrs.set_len(bodies.total) };
-    let counts: Vec<AtomicU64> = (0..bodies.num_addrs)
-        .into_par_iter()
-        .map(|_| AtomicU64::new(0))
-        .collect();
-    instrs.par_chunks(1 << 14).for_each(|chunk| {
-        let mut reads = Vec::new();
-        for i in chunk {
-            reads.clear();
-            i.reads_into(&mut reads);
-            for a in &reads {
-                counts[a.0 as usize].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    });
-    let read_counts: Vec<u64> = counts.into_par_iter().map(AtomicU64::into_inner).collect();
-    LfmProgramSource {
+}
+
+/// Level 1 stamped whole from `bodies`: instructions (multiplicities included) and every chip's
+/// columns, written in place, no compile. The executor's setup is the caller's.
+pub(crate) fn stamp_program(bodies: &L1Bodies) -> LfmProgram {
+    let (instrs, groups) = rayon::join(|| stamp_instrs(bodies), || stamp_columns(bodies));
+    assemble(bodies, instrs, groups)
+}
+
+/// The program of `bodies` from its stamped instructions and columns.
+pub(crate) fn assemble(
+    bodies: &L1Bodies,
+    instrs: Vec<Instr>,
+    groups: super::compiler::LfmColumnGroups,
+) -> LfmProgram {
+    LfmProgram {
         instrs,
         num_addrs: bodies.num_addrs,
-        read_counts,
         arena_schema: bodies.arena_schema.clone(),
         public_len: bodies.public_len,
+        groups,
+        greedy_lean_tail: bodies.greedy_lean_tail,
+        lean_tail: bodies.lean_tail,
+    }
+}
+
+/// Level 1's instructions stamped from `bodies` (multiplicities included).
+pub(crate) fn stamp_instrs(bodies: &L1Bodies) -> Vec<Instr> {
+    {
+        {
+            let mut instrs: Vec<Instr> = Vec::with_capacity(bodies.total);
+            {
+                let spare = &mut instrs.spare_capacity_mut()[..bodies.total];
+                let mut slots: Vec<&mut [MaybeUninit<Instr>]> =
+                    Vec::with_capacity(bodies.parts.len());
+                let mut rest = spare;
+                for &(_, _, len) in &bodies.parts {
+                    let (head, tail) = rest.split_at_mut(len);
+                    slots.push(head);
+                    rest = tail;
+                }
+                slots.into_par_iter().zip(bodies.parts.par_iter()).for_each(
+                    |(slot, &(b, j, _))| {
+                        let body = &bodies.bodies[b];
+                        slot.par_iter_mut().enumerate().for_each(|(i, s)| {
+                            s.write(stamp_one(body, i, j));
+                        });
+                    },
+                );
+            }
+            // SAFETY: every one of the first `total` slots was written above.
+            unsafe { instrs.set_len(bodies.total) };
+            instrs
+        }
+    }
+}
+
+/// Level 1's columns stamped from `bodies`, chip by chip, written in place.
+pub(crate) fn stamp_columns(bodies: &L1Bodies) -> super::compiler::LfmColumnGroups {
+    use super::compiler::{ColumnGroup, LfmColumnGroups, NUM_CHIPS};
+    {
+        {
+            let chips: Vec<ColumnGroup> = (0..NUM_CHIPS)
+                .into_par_iter()
+                .map(|c| {
+                    // Each part's rows of chip `c`: (body cols, repeat).
+                    let of = |b: usize, j: u64| -> (usize, usize) {
+                        match &bodies.cols[b] {
+                            Cols::One(v) | Cols::Affine(v, _) => (v[c].0, v[c].1),
+                            Cols::PerRep(v) => (v[j as usize][c].0, v[j as usize][c].1),
+                        }
+                    };
+                    let width = of(bodies.parts[0].0, bodies.parts[0].1).1;
+                    let real_rows: usize = bodies.parts.iter().map(|&(b, j, _)| of(b, j).0).sum();
+                    let padded = super::layout::padded_rows(real_rows);
+                    let total = padded * width;
+                    let mut data: Vec<FE> = Vec::with_capacity(total);
+                    {
+                        let mut rest = &mut data.spare_capacity_mut()[..total];
+                        let mut jobs: Vec<(&mut [MaybeUninit<FE>], Option<(usize, u64)>)> =
+                            Vec::with_capacity(bodies.parts.len() + 1);
+                        for &(b, j, _) in &bodies.parts {
+                            let (rows, w) = of(b, j);
+                            let (head, tail) = rest.split_at_mut(rows * w);
+                            jobs.push((head, Some((b, j))));
+                            rest = tail;
+                        }
+                        jobs.push((rest, None));
+                        jobs.into_par_iter().for_each(|(dst, src)| match src {
+                            None => dst.par_chunks_mut(1 << 15).for_each(|d| {
+                                for x in d {
+                                    x.write(FE::zero());
+                                }
+                            }),
+                            Some((b, j)) => match &bodies.cols[b] {
+                                Cols::One(v) => {
+                                    for (x, y) in dst.iter_mut().zip(&v[c].2) {
+                                        x.write(*y);
+                                    }
+                                }
+                                Cols::PerRep(v) => {
+                                    for (x, y) in dst.iter_mut().zip(&v[j as usize][c].2) {
+                                        x.write(*y);
+                                    }
+                                }
+                                Cols::Affine(v, step) => {
+                                    let jf = FE::from(j);
+                                    dst.par_chunks_mut(1 << 15)
+                                        .zip(
+                                            v[c].2
+                                                .par_chunks(1 << 15)
+                                                .zip(step[c].par_chunks(1 << 15)),
+                                        )
+                                        .for_each(|(d, (a, st))| {
+                                            for ((x, a), s) in d.iter_mut().zip(a).zip(st) {
+                                                x.write(*a + jf * *s);
+                                            }
+                                        });
+                                }
+                            },
+                        });
+                    }
+                    // SAFETY: the parts' rows and the padding tile the first `total` cells.
+                    unsafe { data.set_len(total) };
+                    ColumnGroup {
+                        width,
+                        real_rows,
+                        padded_rows: padded,
+                        data,
+                    }
+                })
+                .collect();
+            let arr: [ColumnGroup; NUM_CHIPS] = chips
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("one group a chip"));
+            LfmColumnGroups::from_array(arr)
+        }
     }
 }
