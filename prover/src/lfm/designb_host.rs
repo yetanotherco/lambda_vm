@@ -52,6 +52,10 @@ thread_local! {
     static PREP_ROOTS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The last emitted plan's prepared stacks (a report, [`prep_dump`]).
     static PREP_DUMP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Shape fuzzer: keep the last emitted plan on this thread (`LAST_PLAN`) when set.
+    static KEEP_PLAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_PLAN: std::cell::RefCell<Option<super::whir_block::WhirBlockPlan>> =
+        const { std::cell::RefCell::new(None) };
 }
 const W_LOCAL: u32 = 0;
 const W_B3: u32 = 1;
@@ -927,6 +931,9 @@ fn emit(
         }
     }
     let emit_s = t.elapsed().as_secs_f64();
+    if KEEP_PLAN.with(std::cell::Cell::get) {
+        LAST_PLAN.with(|p| *p.borrow_mut() = Some(plan));
+    }
     Ok((instrs, marks, plan_s, emit_s))
 }
 
@@ -3992,6 +3999,43 @@ pub(crate) mod tests {
                             );
                             return gs.into_iter().filter(|g| !g.is_empty()).collect();
                         }
+                        if gov == 4 {
+                            // Shape fuzzer: production's streaming packer (`SlotStream`), tables in AIR
+                            // order, CPU and the walk kinds streamed.
+                            use crate::block_whir::slot_plan::{CAP, MAXP, SlotStream, WALK_KINDS, kind_of};
+                            let mut st = SlotStream::new(CAP, MAXP);
+                            let mut gs: Vec<Vec<u32>> = Vec::new();
+                            for (i, air) in refs.iter().enumerate() {
+                                let k = kind_of(air.name());
+                                let streamed = k == "CPU" || WALK_KINDS.contains(&k.as_str());
+                                for g in st.place(i, &k, shapes[i], streamed) {
+                                    gs.push(g.into_iter().map(|x| x as u32).collect());
+                                }
+                            }
+                            for g in st.finish() {
+                                gs.push(g.into_iter().map(|x| x as u32).collect());
+                            }
+                            return gs.into_iter().filter(|g| !g.is_empty()).collect();
+                        }
+                        if gov == 3 {
+                            // Shape fuzzer: the tables in AIR order cut into random runs.
+                            let mut x = FUZZ_CUT.with(std::cell::Cell::get) | 1;
+                            let mut groups: Vec<Vec<u32>> = Vec::new();
+                            let mut run: Vec<u32> = Vec::new();
+                            for i in 0..shapes.len() as u32 {
+                                run.push(i);
+                                x ^= x << 13;
+                                x ^= x >> 7;
+                                x ^= x << 17;
+                                if run.len() > (x % 7) as usize {
+                                    groups.push(std::mem::take(&mut run));
+                                }
+                            }
+                            if !run.is_empty() {
+                                groups.push(run);
+                            }
+                            return groups;
+                        }
                         if gov == 1 {
                             use crate::block_whir::slot_plan::{is_page_or_fixed, kind_of};
                             let n = shapes.len() as u32;
@@ -4069,7 +4113,7 @@ pub(crate) mod tests {
             )
         }))
         .map(|mut st| {
-            st.public_output = vec![0; out_len()];
+            st.public_output = vec![0; FUZZ_OUT.with(std::cell::Cell::get).unwrap_or_else(out_len)];
             // HALT holds one row in a proved block (the mix helper states 32).
             if let Some(i) = halt.get() {
                 st.table_num_vars[i] = 0;
@@ -4082,6 +4126,13 @@ pub(crate) mod tests {
                 .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "panic".into())
         })
+    }
+
+    thread_local! {
+        /// Shape fuzzer: the seed of `synth_full`'s random runs (`gov` 3).
+        static FUZZ_CUT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+        /// Shape fuzzer: the public output length, when set (else `out_len()`).
+        static FUZZ_OUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
 
     /// The synthetic statements' public output length: `DBH_OUT` (default 192, the corpus').
@@ -4374,6 +4425,8 @@ pub(crate) mod tests {
             runtime: &'static [u64],
             private: usize,
         },
+        /// Every mixable kind once at `h`, packed by `gov`, at public output length `out`.
+        Out { out: usize, h: usize, gov: u8 },
         /// A block-like statement: `cpu` CPU tables at the C slot height, `krnd` KECCAK_RND at
         /// 2^16, `ecdas` ECDAS at the E slot height, every other kind once at `h`.
         Block {
@@ -4430,6 +4483,17 @@ pub(crate) mod tests {
                     Vec::new()
                 };
                 synth_rows(elf, &rows, &alone_f)
+            }
+            Spec::Out { out, h, gov } => {
+                let mut rows: Vec<(String, usize, usize)> = mix_kinds()
+                    .iter()
+                    .map(|k| (k.to_string(), kind_height(k, h), 1))
+                    .collect();
+                add_partners(&mut rows, h);
+                FUZZ_OUT.with(|c| c.set(Some(out)));
+                let st = synth_full(elf, &rows, &[], &[], 0, gov);
+                FUZZ_OUT.with(|c| c.set(None));
+                st
             }
             Spec::Pages { runtime, private } => {
                 let rows: Vec<(String, usize, usize)> =
@@ -5085,6 +5149,100 @@ pub(crate) mod tests {
         assert_eq!(failed, 0, "a group-cap statement off the key or refused");
     }
 
+    /// The release sweep's block-like and page statements (r14's list).
+    fn release_blocks() -> Vec<Spec> {
+    let mut v = Vec::new();
+    for (runtime, private) in [
+        (&[][..], 1usize),
+        (&[][..], 31),
+        (&[][..], 48),
+        (&[31u64][..], 0),
+        (&[16, 3][..], 0),
+        (&[1, 2, 4, 8][..], 21),
+        (&[64][..], 64),
+    ] {
+        v.push(Spec::Pages { runtime, private });
+    }
+    for h in (2..=21).filter(|h| h % 4 != 0) {
+        v.push(Spec::Slot {
+            cpu: 13,
+            krnd: 1,
+            ecdas: 3,
+            h,
+            runtime: &[],
+            private: 0,
+        });
+    }
+    // Page-heavy statements: the page group (pages and once-a-block tables) is cut where it
+    // passes the stack, so its last part can hold a column that fills its whole stack.
+    const R16X8: [u64; 8] = [16; 8];
+    const R16X16: [u64; 16] = [16; 16];
+    const R16X26: [u64; 26] = [16; 26];
+    const R31X5: [u64; 5] = [31; 5];
+    const R1X26: [u64; 26] = [1; 26];
+    const R2X13: [u64; 13] = [2; 13];
+    for (runtime, private) in [
+        (&R16X8[..], 0usize),
+        (&R16X16[..], 64),
+        (&R16X26[..], 144),
+        (&R31X5[..], 31),
+        (&R1X26[..], 9),
+        (&R2X13[..], 0),
+        (&[][..], 144),
+        (&[][..], 100),
+    ] {
+        for h in [8, 16] {
+            v.push(Spec::Slot {
+                cpu: 13,
+                krnd: 1,
+                ecdas: 3,
+                h,
+                runtime,
+                private,
+            });
+        }
+    }
+    // The last CPU table's ts_base is 4·2^21·k; for k a power of two it is a release
+    // constant (absolute in the body), else a literal slot: both variants, every height.
+    for cpu in [1usize, 2, 4, 8, 16, 32] {
+        for h in 2..=20 {
+            v.push(Spec::Slot {
+                cpu,
+                krnd: 1,
+                ecdas: 0,
+                h,
+                runtime: &[],
+                private: 0,
+            });
+        }
+    }
+    for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14), (24, 5, 0)] {
+        for h in [4, 8, 12, 16, 20] {
+            for (runtime, private) in [(&[][..], 0usize), (&[16u64, 3][..], 21)] {
+                v.push(Spec::Slot {
+                    cpu,
+                    krnd,
+                    ecdas,
+                    h,
+                    runtime,
+                    private,
+                });
+            }
+        }
+    }
+    for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14)] {
+        for h in [6, 12, 18] {
+            v.push(Spec::Block {
+                cpu,
+                krnd,
+                ecdas,
+                h,
+            });
+        }
+    }
+    v
+    }
+
     /// Piece 7: the release ROM from synthetic statements only (`build_release_rom`), its key
     /// (one ROM digest by position, the release constant list, the prepared roots, the shape
     /// table digest), and its closure on every job in `DBH_JOBS` (no job is read to build it).
@@ -5105,96 +5263,7 @@ pub(crate) mod tests {
         let blocks: Vec<Spec> = if std::env::var("DBH_BLOCKS").is_ok_and(|v| v == "0") {
             Vec::new()
         } else {
-            let mut v = Vec::new();
-            for (runtime, private) in [
-                (&[][..], 1usize),
-                (&[][..], 31),
-                (&[][..], 48),
-                (&[31u64][..], 0),
-                (&[16, 3][..], 0),
-                (&[1, 2, 4, 8][..], 21),
-                (&[64][..], 64),
-            ] {
-                v.push(Spec::Pages { runtime, private });
-            }
-            for h in (2..=21).filter(|h| h % 4 != 0) {
-                v.push(Spec::Slot {
-                    cpu: 13,
-                    krnd: 1,
-                    ecdas: 3,
-                    h,
-                    runtime: &[],
-                    private: 0,
-                });
-            }
-            // Page-heavy statements: the page group (pages and once-a-block tables) is cut where it
-            // passes the stack, so its last part can hold a column that fills its whole stack.
-            const R16X8: [u64; 8] = [16; 8];
-            const R16X16: [u64; 16] = [16; 16];
-            const R16X26: [u64; 26] = [16; 26];
-            const R31X5: [u64; 5] = [31; 5];
-            const R1X26: [u64; 26] = [1; 26];
-            const R2X13: [u64; 13] = [2; 13];
-            for (runtime, private) in [
-                (&R16X8[..], 0usize),
-                (&R16X16[..], 64),
-                (&R16X26[..], 144),
-                (&R31X5[..], 31),
-                (&R1X26[..], 9),
-                (&R2X13[..], 0),
-                (&[][..], 144),
-                (&[][..], 100),
-            ] {
-                for h in [8, 16] {
-                    v.push(Spec::Slot {
-                        cpu: 13,
-                        krnd: 1,
-                        ecdas: 3,
-                        h,
-                        runtime,
-                        private,
-                    });
-                }
-            }
-            // The last CPU table's ts_base is 4·2^21·k; for k a power of two it is a release
-            // constant (absolute in the body), else a literal slot: both variants, every height.
-            for cpu in [1usize, 2, 4, 8, 16, 32] {
-                for h in 2..=20 {
-                    v.push(Spec::Slot {
-                        cpu,
-                        krnd: 1,
-                        ecdas: 0,
-                        h,
-                        runtime: &[],
-                        private: 0,
-                    });
-                }
-            }
-            for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14), (24, 5, 0)] {
-                for h in [4, 8, 12, 16, 20] {
-                    for (runtime, private) in [(&[][..], 0usize), (&[16u64, 3][..], 21)] {
-                        v.push(Spec::Slot {
-                            cpu,
-                            krnd,
-                            ecdas,
-                            h,
-                            runtime,
-                            private,
-                        });
-                    }
-                }
-            }
-            for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14)] {
-                for h in [6, 12, 18] {
-                    v.push(Spec::Block {
-                        cpu,
-                        krnd,
-                        ecdas,
-                        h,
-                    });
-                }
-            }
-            v
+            release_blocks()
         };
         let mask = mult_mask();
         let elf = std::fs::read(&jobs[0].1).expect("elf");
@@ -5471,5 +5540,683 @@ pub(crate) mod tests {
             tested.iter().filter(|t| t.3 == 0).count(),
             if zero == n { "PASS" } else { "FAIL" }
         );
+    }
+    /// Shape fuzzer: splitmix64.
+    fn sm64(x: &mut u64) -> u64 {
+        *x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// One fuzzed statement's recipe.
+    #[derive(Clone, Debug)]
+    struct Fz {
+        rows: Vec<(String, usize, usize)>,
+        alone: Vec<String>,
+        runtime: Vec<u64>,
+        private: usize,
+        gov: u8,
+        pack: &'static str,
+        out: usize,
+        cut: u64,
+        style: &'static str,
+    }
+
+    /// Shape fuzzer: a random statement recipe from `seed`. Styles: `real` (full tables at the
+    /// chunk height, a partial last one), `wild` (every table at an independent random height
+    /// 0..=27, clamped to its kind's cap), `sparse` (few kinds, random heights). Rare kinds are
+    /// drawn in on purpose; counts up to 9 a kind (past the class lists), CPU up to 512; runtime
+    /// pages now and then up to the cap; five packings (prover, governance-like, slot packer,
+    /// random runs, every table alone).
+    fn fuzz_recipe(seed: u64) -> Fz {
+        let mut x = seed;
+        let mut r = |n: u64| sm64(&mut x) % n.max(1);
+        // `DBF_REACH=1`: production-reachable recipes only (chunked families, the streaming packer,
+        // ethrex's 192-byte output, page counts as real blocks have them).
+        let reach = std::env::var("DBF_REACH").is_ok_and(|v| v == "1");
+        let style = if reach {
+            "real"
+        } else {
+            ["real", "wild", "sparse"][r(3) as usize]
+        };
+        let kinds = mix_kinds();
+        let p_in: u64 = match style {
+            "sparse" => 12,
+            _ => [25, 50, 90][r(3) as usize],
+        };
+        let calls = landed();
+        let rare: Vec<&str> = kinds
+            .iter()
+            .copied()
+            .filter(|k| {
+                calls.iter().any(|c| c.name() == *k)
+                    || ["KECCAK_W", "KECCAK_RND", "ECDAS", "ECSM", "ECREC_W"].contains(k)
+            })
+            .collect();
+        let mut chosen: Vec<&str> = kinds
+            .iter()
+            .copied()
+            .filter(|k| *k == "CPU" || r(100) < p_in)
+            .collect();
+        if r(2) == 0 && !rare.is_empty() {
+            for _ in 0..1 + r(4) {
+                let k = rare[r(rare.len() as u64) as usize];
+                if !chosen.contains(&k) {
+                    chosen.push(k);
+                }
+            }
+        }
+        // The two tables every block states.
+        for k in ["CPU", "MEMW_R"] {
+            if !chosen.contains(&k) {
+                chosen.push(k);
+            }
+        }
+        let mut rows: Vec<(String, usize, usize)> = Vec::new();
+        for &k in &chosen {
+            let call = calls.iter().find(|c| c.name() == k).copied();
+            let max_t = if k == "CPU" {
+                512
+            } else if k == "ECREC_W" {
+                8
+            } else {
+                call.and_then(|c| c.caps())
+                    .map_or(64, |c| c.max_tables)
+                    .clamp(1, 64)
+            };
+            let n = if reach {
+                if k == "CPU" {
+                    1 + r(64) as usize
+                } else if r(3) == 0 {
+                    1 + r(9) as usize
+                } else {
+                    1
+                }
+            } else if k == "CPU" {
+                match r(20) {
+                    0 => 128 + r(385) as usize,
+                    1..=3 => 25 + r(103) as usize,
+                    4 => 511,
+                    _ => [1usize, 1, 2, 3, 5, 6, 7, 8, 13, 24][r(10) as usize],
+                }
+            } else {
+                match r(10) {
+                    0 => max_t,
+                    1..=4 => 1 + r(max_t.min(9) as u64) as usize,
+                    _ => 1,
+                }
+            }
+            .clamp(1, max_t);
+            if style == "real" {
+                let full = kind_height(k, 21);
+                if n > 1 {
+                    rows.push((k.to_string(), full, n - 1));
+                }
+                let last = kind_height(k, r(full as u64 + 1) as usize);
+                rows.push((k.to_string(), last, 1));
+            } else {
+                for _ in 0..n {
+                    // Heights 0..=27, extra weight on 22..=27 and on 27.
+                    let h = match r(4) {
+                        0 => 22 + r(6) as usize,
+                        1 => 27,
+                        _ => r(28) as usize,
+                    };
+                    // The word families are refused past 2^21 (a statement rule).
+                    // So is MEMW_R past 2^28 rows in all: at most 2^21 a table here.
+                    let h = if k == "MEMW_R" || crate::tables::word_cpu::WORD_TABLES.contains(&k) {
+                        h.min(crate::block_whir::BLOCK_WORD_MAX_VARS)
+                    } else {
+                        h
+                    };
+                    rows.push((k.to_string(), kind_height(k, h), 1));
+                }
+            }
+        }
+        let partner_h = r(22) as usize;
+        add_partners(&mut rows, partner_h);
+        // JUMPDEST_STEP: one to as many tables as JUMPDEST holds.
+        let count = |rows: &Vec<(String, usize, usize)>, k: &str| -> usize {
+            rows.iter().filter(|x| x.0 == k).map(|x| x.2).sum()
+        };
+        let jd = count(&rows, "JUMPDEST");
+        while jd > 0 && count(&rows, "JUMPDEST_STEP") > jd {
+            let i = rows.iter().rposition(|x| x.0 == "JUMPDEST_STEP").expect("a step table");
+            if rows[i].2 > 1 {
+                rows[i].2 -= 1;
+            } else {
+                rows.remove(i);
+            }
+        }
+        let mut runtime = Vec::new();
+        if r(2) == 0 {
+            let big = !reach && r(25) == 0;
+            let ranges = if r(5) == 0 { 30 } else { 6 };
+            for _ in 0..1 + r(ranges) {
+                let c = match r(7) {
+                    0 => 1,
+                    1 => 1 + r(4),
+                    2 => 16,
+                    3 => 31 + r(40),
+                    4 => 64,
+                    5 if big => 1 + r(crate::block_whir::BLOCK_MAX_RUNTIME_PAGES),
+                    _ => 1 + r(300),
+                };
+                runtime.push(c);
+            }
+            let cap = if big {
+                crate::block_whir::BLOCK_MAX_RUNTIME_PAGES
+            } else {
+                600
+            };
+            let mut total = 0u64;
+            runtime.retain(|&c| {
+                total += c;
+                total <= cap
+            });
+        }
+        let private = match r(8) {
+            0 | 1 => 0,
+            2 => 1,
+            3 => 9 + r(15) as usize,
+            4 => 31 + r(40) as usize,
+            5 => 100 + r(60) as usize,
+            6 if !reach => crate::tables::page::max_private_input_pages().min(300),
+            7 if r(2) == 0 => [127usize, 128, 63, 64, 65, 129][r(6) as usize],
+            _ => r(64) as usize,
+        };
+        let (gov, pack) = match if reach { 4 } else { r(6) } {
+            0 => (0u8, "prover"),
+            1 => (1, "gov"),
+            2 => (2, "slot"),
+            3 => (3, "runs"),
+            4 => (4, "stream"),
+            _ => (0, "alone"),
+        };
+        let out = match if reach { 9 } else { r(10) } {
+            0 => 193,
+            1 => 4,
+            2 => 1024,
+            _ => 192,
+        };
+        let alone: Vec<String> = match pack {
+            "alone" => chosen.iter().map(|k| k.to_string()).collect(),
+            "prover" if r(3) == 0 => chosen
+                .iter()
+                .filter(|_| r(3) == 0)
+                .map(|k| k.to_string())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let cut = sm64(&mut x);
+        Fz {
+            rows,
+            alone,
+            runtime,
+            private,
+            gov,
+            pack,
+            out,
+            cut,
+            style,
+        }
+    }
+
+    fn fz_shape(f: &Fz) -> String {
+        let mut by: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+        for (k, h, n) in &f.rows {
+            by.entry(k.as_str()).or_default().push(if *n > 1 {
+                format!("{h}x{n}")
+            } else {
+                format!("{h}")
+            });
+        }
+        let rt: u64 = f.runtime.iter().sum();
+        format!(
+            "style {} pack {} out {} alone {} runtime {}r/{}p private {} | {}",
+            f.style,
+            f.pack,
+            f.out,
+            f.alone.len(),
+            f.runtime.len(),
+            rt,
+            f.private,
+            by.iter()
+                .map(|(k, v)| format!("{k}:{}", v.join(",")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    }
+
+    /// Shape fuzzer: `DBF_N` random statements (seed `DBF_SEED`, indexes from `DBF_START`), each
+    /// run through the level-1 closure against the release ROM built here from r14's sweep
+    /// (heights 0..=21, written to `DBH_ROM_OUT`; or `DBH_ROM_IN`, then no constants or roots),
+    /// plus the closed-pool constants against the sweep's enumerated list, the prepared roots
+    /// against the sweep's, the governance decision, and under `DBF_TIERS=1` (feature
+    /// `canon-tiers`) the covering rule's tier at every level (every `DBF_TIER_EVERY`-th). A
+    /// statement the plan refuses is not a legal statement: counted apart, by refusal class.
+    #[test]
+    #[ignore = "design B shape fuzzer: needs DBF_ELF; box CPU only"]
+    fn designb_shape_fuzz() {
+        let elf = std::fs::read(std::env::var("DBF_ELF").expect("DBF_ELF")).expect("elf");
+        let env_n = |k: &str, d: u64| -> u64 {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        let workers = env_n("DBH_WORKERS", 8) as usize;
+        let n = env_n("DBF_N", 1000);
+        let seed = env_n("DBF_SEED", 1);
+        let start = env_n("DBF_START", 0);
+        let tiers = std::env::var("DBF_TIERS").is_ok_and(|v| v == "1");
+        let tier_every = env_n("DBF_TIER_EVERY", 1).max(1);
+        let mask = mult_mask();
+        let rom: Rom = Mutex::new(HashMap::new());
+        let t0 = Instant::now();
+        let (roots, consts) = match std::env::var("DBH_ROM_IN") {
+            Ok(path) => {
+                *rom.lock().unwrap() = load_rom(&path);
+                // `<rom>.key`: the sweep's roots and constants, when written beside it.
+                match std::fs::read_to_string(format!("{path}.key")) {
+                    Ok(text) => {
+                        let mut roots = Vec::new();
+                        let mut consts = std::collections::BTreeMap::new();
+                        for line in text.lines() {
+                            let mut it = line.split(' ');
+                            match it.next() {
+                                Some("R") => roots.push(
+                                    it.next()
+                                        .unwrap_or("")
+                                        .as_bytes()
+                                        .chunks(2)
+                                        .map(|c| {
+                                            u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16)
+                                                .unwrap()
+                                        })
+                                        .collect::<Vec<u8>>(),
+                                ),
+                                Some("C") => {
+                                    let w: Vec<u64> = it.map(|x| x.parse().unwrap()).collect();
+                                    consts.insert([w[0], w[1], w[2], w[3]], String::new());
+                                }
+                                _ => {}
+                            }
+                        }
+                        (Some(roots), Some(consts))
+                    }
+                    Err(_) => (None, None),
+                }
+            }
+            Err(_) => {
+                // `DBF_HEIGHTS=lo..hi` (default r14's 0..21); `DBF_OUTS=a,b`: the sweep's All / Gov
+                // statements again at each output length (r15).
+                let (lo, hi) = std::env::var("DBF_HEIGHTS")
+                    .ok()
+                    .and_then(|v| {
+                        let (a, b) = v.split_once("..")?;
+                        Some((a.parse().ok()?, b.parse().ok()?))
+                    })
+                    .unwrap_or((0usize, 21usize));
+                let heights: Vec<usize> = (lo..=hi).collect();
+                let mut blocks = release_blocks();
+                for out in env_list("DBF_OUTS", "") {
+                    let out: usize = out.parse().expect("an output length");
+                    for h in [0usize, 4, 8, 12, 16, 21] {
+                        for gov in [0u8, 1, 2] {
+                            blocks.push(Spec::Out { out, h, gov });
+                        }
+                    }
+                }
+                let (ok, refused, roots, consts) =
+                    build_release_rom(&elf, &rom, &mask, workers, &heights, &blocks);
+                println!(
+                    "DBF ROM built: specs ok {ok} refused {refused}, roots {}, sweep constants {}",
+                    roots.len(),
+                    consts.len()
+                );
+                (Some(roots), Some(consts))
+            }
+        };
+        let enumerated: Option<std::collections::BTreeSet<[u64; 4]>> = consts.map(|c| {
+            super::super::l1_release::release_words()
+                .iter()
+                .map(|w| core::array::from_fn(|i| canon(&w[i])))
+                .chain(c.keys().copied())
+                .collect()
+        });
+        let frozen: HashMap<u128, Option<Arc<Body>>> = rom.lock().unwrap().clone();
+        let (nb, ni, nc) = rom_size(&frozen);
+        let (dig, order) = rom_digest(&frozen);
+        println!(
+            "DBF ROM: bodies {nb} instrs {ni} cells {nc} ({:.1} MB) digest {} in {:.1}s | constants list {:?} | roots {:?}",
+            nc as f64 * 12.0 / 1e6,
+            hex(&dig),
+            t0.elapsed().as_secs_f64(),
+            enumerated.as_ref().map(|e| e.len()),
+            roots.as_ref().map(|r| r.len())
+        );
+        if let Ok(path) = std::env::var("DBH_ROM_OUT") {
+            save_rom(&path, &frozen, &order);
+            let mut key = String::new();
+            for r in roots.iter().flatten() {
+                key.push_str(&format!("R {}\n", hex(r)));
+            }
+            for w in enumerated.iter().flatten() {
+                key.push_str(&format!("C {} {} {} {}\n", w[0], w[1], w[2], w[3]));
+            }
+            std::fs::write(format!("{path}.key"), key).expect("the key file");
+            println!("DBF ROM written to {path} (+ .key)");
+        }
+        // `DBF_EVAL_IDS=i,j,..`: the host evaluation of those statements (the same recipes), timed
+        // on 12 threads and 1 thread (`evaluate`), one statement at a time; nothing else runs.
+        if let Ok(ids) = std::env::var("DBF_EVAL_IDS") {
+            let gate = RwLock::new(());
+            let pools = (
+                rayon::ThreadPoolBuilder::new().num_threads(12).build().unwrap(),
+                rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+            );
+            for i in ids.split(',').map(|x| x.trim().parse::<u64>().unwrap()) {
+                let f = fuzz_recipe(seed.wrapping_mul(0x0100_0000_01b3) ^ (i + 1));
+                FUZZ_CUT.with(|c| c.set(f.cut));
+                FUZZ_OUT.with(|c| c.set(Some(f.out)));
+                let local: Rom = Mutex::new(frozen.clone());
+                let d = synth_full(&elf, &f.rows, &f.alone, &f.runtime, f.private, f.gov)
+                    .and_then(|st| schedule_of(&elf, &st, &local, &mask, true))
+                    .expect("a legal statement");
+                let o = evaluate(&format!("fz{i}"), i, &d, &local, &mask, &gate, &pools);
+                println!(
+                    "DBF EVAL {i}: ok {} | eval 12 thr {:.2} ms, 1 thr {:.2} ms, layout {:.2} ms | E+W {} pages {} | \
+                     segs {} words {} | L1 instrs {}",
+                    o.ok,
+                    o.eval12_ms,
+                    o.eval1_ms,
+                    o.lay_ms,
+                    o.ew,
+                    o.pages,
+                    d.segs,
+                    d.words_total,
+                    d.instrs.len()
+                );
+            }
+            return;
+        }
+        #[derive(Default)]
+        struct Tally {
+            closed: usize,
+            refused: usize,
+            missed: usize,
+            tiered: usize,
+            forced: usize,
+            tier_err: usize,
+            governed: usize,
+            ungoverned: usize,
+            ungov_missed: usize,
+            const_out: usize,
+            roots_out: usize,
+            reach: usize,
+            reach_closed: usize,
+        }
+        let next = std::sync::atomic::AtomicU64::new(start);
+        let heavy = Mutex::new(());
+        let heavy_at = env_n("DBF_HEAVY_TABLES", 30) as usize;
+        // Past this estimate a statement is not run (its emission would pass the box's memory).
+        let skip_at = env_n("DBF_SKIP_TABLES", 120) as usize;
+        let tally = Mutex::new(Tally::default());
+        let miss_fam = Mutex::new(HashMap::<&'static str, (usize, u64)>::new());
+        let refusals = Mutex::new(HashMap::<String, usize>::new());
+        let ungov = Mutex::new(HashMap::<String, usize>::new());
+        let tier_mix = Mutex::new(std::collections::BTreeMap::<String, usize>::new());
+        let t1 = Instant::now();
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if i >= start + n {
+                            break;
+                        }
+                        let t = Instant::now();
+                        let f = fuzz_recipe(seed.wrapping_mul(0x0100_0000_01b3) ^ (i + 1));
+                        FUZZ_CUT.with(|c| c.set(f.cut));
+                        FUZZ_OUT.with(|c| c.set(Some(f.out)));
+                        let do_tiers = tiers && i % tier_every == 0;
+                        KEEP_PLAN.with(|k| k.set(do_tiers));
+                        super::super::whir_block::GOV_SEEN_FOR_TEST.with(|g| g.borrow_mut().take());
+                        // Statements of many tables emit tens of millions of instructions: one at a
+                        // time (RSS).
+                        // The emission grows with the level-1 groups (each opens its own stack):
+                        // packings of one table a group (alone, gov, runs) about one a table.
+                        let n_tab: usize = f.rows.iter().map(|x| x.2).sum();
+                        let pages = f.runtime.iter().sum::<u64>() as usize + f.private;
+                        let tables = match f.pack {
+                            "alone" | "gov" | "runs" => n_tab,
+                            _ => n_tab / 4,
+                        } + pages / 16;
+                        if tables > skip_at {
+                            println!("DBF SKIPPED {i}: about {tables} level-1 groups | {}", fz_shape(&f));
+                            continue;
+                        }
+                        let _heavy = (tables > heavy_at).then(|| heavy.lock().unwrap());
+                        let local: Rom = Mutex::new(frozen.clone());
+                        let (r, misses) = with_const_log(|| {
+                            synth_full(&elf, &f.rows, &f.alone, &f.runtime, f.private, f.gov)
+                                .and_then(|st| schedule_of(&elf, &st, &local, &mask, true))
+                        });
+                        drop(local);
+                        KEEP_PLAN.with(|k| k.set(false));
+                        let plan = LAST_PLAN.with(|p| p.borrow_mut().take());
+                        let gov = super::super::whir_block::GOV_SEEN_FOR_TEST
+                            .with(|g| g.borrow_mut().take())
+                            .unwrap_or_else(|| "?".into());
+                        let shape = fz_shape(&f);
+                        // Process peak RSS (GB) since the last reset (one worker: this statement's).
+                        let hwm = std::fs::read_to_string("/proc/self/status")
+                            .ok()
+                            .and_then(|t| {
+                                t.lines()
+                                    .find(|l| l.starts_with("VmHWM"))
+                                    .and_then(|l| l.split_whitespace().nth(1))
+                                    .and_then(|v| v.parse::<f64>().ok())
+                            })
+                            .map_or(0.0, |kb| kb / 1048576.0);
+                        if workers == 1 {
+                            let _ = std::fs::write("/proc/self/clear_refs", "5");
+                        }
+                        let shape = format!("hwm {hwm:.1}G | {shape}");
+                        let d = match r {
+                            Err(e) => {
+                                drop(plan);
+                                let line: String =
+                                    e.lines().next().unwrap_or("").chars().take(160).collect();
+                                println!("DBF REFUSED {i}: {line} | {shape}");
+                                tally.lock().unwrap().refused += 1;
+                                let class: String = line
+                                    .chars()
+                                    .map(|c| if c.is_ascii_digit() { '#' } else { c })
+                                    .take(90)
+                                    .collect();
+                                *refusals.lock().unwrap().entry(class).or_default() += 1;
+                                continue;
+                            }
+                            Ok(d) => d,
+                        };
+                        let emit_s = t.elapsed().as_secs_f64();
+                        let c_out = enumerated.as_ref().map_or(0, |e| {
+                            misses.iter().filter(|m| !e.contains(&m.0)).count()
+                        });
+                        let r_out = roots.as_ref().map_or(0, |rs| {
+                            PREP_ROOTS.with(|p| p.borrow().iter().filter(|x| !rs.contains(x)).count())
+                        });
+                        let mut tier_txt = String::new();
+                        if do_tiers {
+                            let tr = plan
+                                .as_ref()
+                                .ok_or_else(|| "no plan kept".to_string())
+                                .and_then(super::super::levels::fuzz_tier_chain);
+                            tier_txt = match tr {
+                                Ok(v) => {
+                                    let forced = v.iter().any(|x| x.2);
+                                    let key = v
+                                        .iter()
+                                        .map(|x| {
+                                            format!(
+                                                "L{}:{}{}",
+                                                x.0,
+                                                x.1,
+                                                if x.2 { "!FORCED" } else { "" }
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    {
+                                        let mut tl = tally.lock().unwrap();
+                                        tl.tiered += 1;
+                                        tl.forced += usize::from(forced);
+                                    }
+                                    *tier_mix.lock().unwrap().entry(key.clone()).or_default() += 1;
+                                    format!(
+                                        " | tiers {key} groups {:?} levels {}",
+                                        v.iter().map(|x| x.3).collect::<Vec<_>>(),
+                                        v.len()
+                                    )
+                                }
+                                Err(e) => {
+                                    tally.lock().unwrap().tier_err += 1;
+                                    let line: String =
+                                        e.lines().next().unwrap_or("").chars().take(160).collect();
+                                    format!(" | tiers ERROR {line}")
+                                }
+                            };
+                        }
+                        drop(plan);
+                        let closed = d.new_instrs == 0;
+                        let is_gov = gov == "governed";
+                        // Class (i), production-reachable: chunked families (full tables and one
+                        // partial last, every height <= 21), the streaming packer, governed, 192 bytes.
+                        let reachable = f.style == "real"
+                            && f.pack == "stream"
+                            && f.out == 192
+                            && is_gov
+                            && f.rows.iter().all(|x| x.1 <= 21);
+                        {
+                            let mut tl = tally.lock().unwrap();
+                            if reachable {
+                                tl.reach += 1;
+                                tl.reach_closed += usize::from(closed);
+                            }
+                        }
+                        {
+                            let mut tl = tally.lock().unwrap();
+                            if closed {
+                                tl.closed += 1;
+                            } else {
+                                tl.missed += 1;
+                            }
+                            if is_gov {
+                                tl.governed += 1;
+                            } else {
+                                tl.ungoverned += 1;
+                                tl.ungov_missed += usize::from(!closed);
+                            }
+                            tl.const_out += usize::from(c_out > 0);
+                            tl.roots_out += usize::from(r_out > 0);
+                        }
+                        if !is_gov {
+                            let class: String = gov
+                                .chars()
+                                .map(|c| if c.is_ascii_digit() { '#' } else { c })
+                                .take(80)
+                                .collect();
+                            *ungov.lock().unwrap().entry(class).or_default() += 1;
+                        }
+                        if !closed {
+                            let mut mf = miss_fam.lock().unwrap();
+                            for &(l, b, ins) in &d.new_by {
+                                let e = mf.entry(l).or_default();
+                                e.0 += b;
+                                e.1 += ins;
+                            }
+                        }
+                        println!(
+                            "DBF STMT {i}: {} instrs, new {} ({} instrs){} | {} {} | consts out {c_out} roots out {r_out} | \
+                             eval segs {} words {} | {emit_s:.1}s/{:.1}s{tier_txt} | {shape}",
+                            d.instrs.len(),
+                            d.new_bodies,
+                            d.new_instrs,
+                            if closed { " CLOSED" } else { " MISS" },
+                            if is_gov { "governed" } else { "UNGOVERNED" },
+                            if reachable { "CLASS-I" } else { "class-ii" },
+                            d.segs,
+                            d.words_total,
+                            t.elapsed().as_secs_f64()
+                        );
+                        if !closed {
+                            println!(
+                                "DBF MISS {i}: {} || {}",
+                                by_label(&d.new_by, 8),
+                                d.new_detail.join(" | ")
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        let tl = tally.into_inner().unwrap();
+        let legal = tl.closed + tl.missed;
+        let mut mf: Vec<(&'static str, usize, u64)> = miss_fam
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|(l, (b, i))| (l, b, i))
+            .collect();
+        mf.sort_by_key(|x| std::cmp::Reverse(x.2));
+        let mut rf: Vec<(String, usize)> = refusals.into_inner().unwrap().into_iter().collect();
+        rf.sort_by_key(|x| std::cmp::Reverse(x.1));
+        for (c, k) in &rf {
+            println!("DBF REFUSAL CLASS x{k}: {c}");
+        }
+        let mut ug: Vec<(String, usize)> = ungov.into_inner().unwrap().into_iter().collect();
+        ug.sort_by_key(|x| std::cmp::Reverse(x.1));
+        for (c, k) in &ug {
+            println!("DBF UNGOVERNED CLASS x{k}: {c}");
+        }
+        for (k, c) in tier_mix.into_inner().unwrap() {
+            println!("DBF TIER MIX x{c}: {k}");
+        }
+        println!(
+            "DBF CLASS I (production-reachable): closed {} / {} | CLASS II (format-legal only): closed {} / {}",
+            tl.reach_closed,
+            tl.reach,
+            tl.closed - tl.reach_closed,
+            legal - tl.reach
+        );
+        println!(
+            "DBF SUMMARY: fuzzed {n} (seed {seed}, from {start}) | legal {legal}, refused {} | L1 closed {} / {legal} \
+             ({:.1} %), missed {} | governed {} ungoverned {} (missed {}) | constants outside the list {} | roots \
+             outside {} | miss families {} | tiers run {} forced {} errors {} | {:.1}s on {workers} workers",
+            tl.refused,
+            tl.closed,
+            100.0 * tl.closed as f64 / legal.max(1) as f64,
+            tl.missed,
+            tl.governed,
+            tl.ungoverned,
+            tl.ungov_missed,
+            tl.const_out,
+            tl.roots_out,
+            by_label(&mf, 20),
+            tl.tiered,
+            tl.forced,
+            tl.tier_err,
+            t1.elapsed().as_secs_f64()
+        );
+        if pool_audit_on() {
+            pool_audit_report();
+        }
+        if key_audit::on() {
+            key_audit::report();
+        }
     }
 }

@@ -635,6 +635,13 @@ pub(crate) fn r2_leaf_governs(
     )
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Shape fuzzer: the last governance decision on this thread ("governed" or the reason).
+    pub(crate) static GOV_SEEN_FOR_TEST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// [`r2_leaf_governs`] in a mode ([`R2GovMode`]): a pure function of (statement, mode); the
 /// prover's and the verifier's derivation call it with the same mode.
 pub(crate) fn r2_governs_in(
@@ -1695,7 +1702,16 @@ impl WhirBlockPlan {
         let gov_mode = R2GovMode::of_deriver(&prepared_roots);
         let governed = match regime {
             LabelRegime::Block => {
-                match r2_governs_in(gov_mode, program, &frame, &statement, format, proof_options) {
+                let gov =
+                    r2_governs_in(gov_mode, program, &frame, &statement, format, proof_options);
+                #[cfg(test)]
+                GOV_SEEN_FOR_TEST.with(|g| {
+                    *g.borrow_mut() = Some(match &gov {
+                        Ok(_) => "governed".to_string(),
+                        Err(r) => format!("NOT governed: {}", r.chars().take(100).collect::<String>()),
+                    })
+                });
+                match gov {
                     Ok(g) => Some(g),
                     Err(reason) => {
                         if crate::block_whir::slot_plan::route2_governs(format) {
