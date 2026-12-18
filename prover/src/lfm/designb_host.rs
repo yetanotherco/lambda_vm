@@ -1299,8 +1299,16 @@ pub(crate) fn page_order(
         .map(|_| Vec::with_capacity(seg_body.len()))
         .collect();
     let mut at = [0u32; NUM_CHIPS];
+    let mut last: Option<(u128, &Body)> = None;
     for h in seg_body {
-        let b = &rom[h];
+        let b = match last {
+            Some((lh, lb)) if lh == *h => lb,
+            _ => {
+                let b: &Body = &rom[h];
+                last = Some((*h, b));
+                b
+            }
+        };
         for c in 0..NUM_CHIPS {
             seg_first[c].push(at[c]);
             at[c] += b.rows[c];
@@ -1350,6 +1358,11 @@ pub(crate) fn order_fast(
     marks: &[(usize, &'static str, bool)],
     num_addrs: u64,
 ) -> Result<Vec<Vec<u32>>, String> {
+    let t0 = Instant::now();
+    let mut stamps: Vec<(&'static str, f64)> = Vec::new();
+    let lap = |name: &'static str, stamps: &mut Vec<(&'static str, f64)>| {
+        stamps.push((name, t0.elapsed().as_secs_f64()));
+    };
     let release_pos = marks
         .iter()
         .find(|m| m.1 == "release_end")
@@ -1361,43 +1374,40 @@ pub(crate) fn order_fast(
             absolute[out.0 as usize] = true;
         }
     }
-    let mut pre3 = Vec::with_capacity(instrs.len() + 1);
-    let mut pre2 = Vec::with_capacity(instrs.len() + 1);
-    let (mut b3, mut b2) = (0u32, 0u32);
-    for ins in instrs {
-        pre3.push(b3);
-        pre2.push(b2);
-        match ins {
-            Instr::B3l(_) => b3 += 1,
-            Instr::B2l(_) => b2 += 1,
-            _ => {}
-        }
-    }
-    struct Node {
-        lo: usize,
-        hi: usize,
-        kids: Vec<usize>,
-    }
-    let mut nodes = vec![Node {
-        lo: 0,
-        hi: instrs.len(),
-        kids: Vec::new(),
-    }];
-    let mut stack = vec![0usize];
+    lap("prefix passes", &mut stamps);
+    // The scope tree as flat arrays (no allocation a node): first child, last child, next sibling.
+    const NIL: u32 = u32::MAX;
+    let enters = marks.iter().filter(|m| m.2).count() + 1;
+    let mut lo_of: Vec<u32> = Vec::with_capacity(enters);
+    let mut hi_of: Vec<u32> = Vec::with_capacity(enters);
+    let mut first: Vec<u32> = Vec::with_capacity(enters);
+    let mut last: Vec<u32> = Vec::with_capacity(enters);
+    let mut next: Vec<u32> = Vec::with_capacity(enters);
+    lo_of.push(0);
+    hi_of.push(instrs.len() as u32);
+    first.push(NIL);
+    last.push(NIL);
+    next.push(NIL);
+    let mut stack: Vec<u32> = vec![0];
     for &(pos, _, enter) in marks {
         if enter {
-            let id = nodes.len();
-            nodes.push(Node {
-                lo: pos,
-                hi: pos,
-                kids: Vec::new(),
-            });
-            let parent = *stack.last().unwrap();
-            nodes[parent].kids.push(id);
+            let id = lo_of.len() as u32;
+            lo_of.push(pos as u32);
+            hi_of.push(pos as u32);
+            first.push(NIL);
+            last.push(NIL);
+            next.push(NIL);
+            let parent = *stack.last().unwrap() as usize;
+            if last[parent] == NIL {
+                first[parent] = id;
+            } else {
+                next[last[parent] as usize] = id;
+            }
+            last[parent] = id;
             stack.push(id);
         } else {
             let id = stack.pop().ok_or("unbalanced scopes")?;
-            nodes[id].hi = pos;
+            hi_of[id as usize] = pos as u32;
         }
     }
     let gap = |lo: usize, hi: usize, out: &mut Vec<(usize, usize)>| {
@@ -1416,54 +1426,110 @@ pub(crate) fn order_fast(
             }
         }
     };
+    struct Tree<'t> {
+        lo: &'t [u32],
+        hi: &'t [u32],
+        first: &'t [u32],
+        next: &'t [u32],
+    }
     fn cut(
         id: usize,
-        nodes: &[Node],
+        t: &Tree<'_>,
         gap: &dyn Fn(usize, usize, &mut Vec<(usize, usize)>),
         out: &mut Vec<(usize, usize)>,
     ) {
-        let n = &nodes[id];
-        if n.hi == n.lo {
+        const NIL: u32 = u32::MAX;
+        let (lo, hi) = (t.lo[id] as usize, t.hi[id] as usize);
+        if hi == lo {
             return;
         }
-        if n.kids.is_empty() {
-            out.push((n.lo, n.hi));
+        if t.first[id] == NIL {
+            out.push((lo, hi));
             return;
         }
-        let mut at = n.lo;
-        for &k in &n.kids {
-            let kn = &nodes[k];
-            if kn.hi == kn.lo {
-                continue;
+        let mut at = lo;
+        let mut k = t.first[id];
+        while k != NIL {
+            let ku = k as usize;
+            let (klo, khi) = (t.lo[ku] as usize, t.hi[ku] as usize);
+            if khi != klo {
+                if klo > at {
+                    gap(at, klo, out);
+                }
+                cut(ku, t, gap, out);
+                at = khi;
             }
-            if kn.lo > at {
-                gap(at, kn.lo, out);
-            }
-            cut(k, nodes, gap, out);
-            at = kn.hi;
+            k = t.next[ku];
         }
-        if n.hi > at {
-            gap(at, n.hi, out);
+        if hi > at {
+            gap(at, hi, out);
         }
     }
-    let mut leaves = Vec::new();
-    cut(0, &nodes, &gap, &mut leaves);
-    let mask = mult_mask();
-    let per: Vec<(u128, Vec<u64>, [u32; NUM_CHIPS])> = leaves
+    lap("tree", &mut stamps);
+    let tree = Tree {
+        lo: &lo_of,
+        hi: &hi_of,
+        first: &first,
+        next: &next,
+    };
+    // The root's children cut in parallel, stitched in order with the root's gaps.
+    let mut kids = Vec::new();
+    let mut k = first[0];
+    while k != NIL {
+        if hi_of[k as usize] != lo_of[k as usize] {
+            kids.push(k as usize);
+        }
+        k = next[k as usize];
+    }
+    let parts: Vec<Vec<(usize, usize)>> = kids
         .par_iter()
-        .with_min_len(256)
-        .map(|&(lo, hi)| {
-            derive_fast(
-                &instrs[lo..hi],
-                pre3[lo] as usize,
-                pre2[lo] as usize,
-                &absolute,
-                &mask,
-            )
+        .map(|&k| {
+            let mut out = Vec::new();
+            cut(k, &tree, &gap, &mut out);
+            out
         })
         .collect();
+    let mut leaves = Vec::with_capacity(instrs.len() / 4);
+    if first[0] == NIL {
+        leaves.push((0, instrs.len()));
+    } else {
+        let mut at = 0usize;
+        for (&k, part) in kids.iter().zip(parts) {
+            let klo = lo_of[k] as usize;
+            if klo > at {
+                gap(at, klo, &mut leaves);
+            }
+            leaves.extend(part);
+            at = hi_of[k] as usize;
+        }
+        if instrs.len() > at {
+            gap(at, instrs.len(), &mut leaves);
+        }
+    }
+    lap("leaf cut", &mut stamps);
+    let mask = mult_mask();
+    let mut per: Vec<(u128, Vec<u64>, [u32; NUM_CHIPS])> = leaves
+        .par_iter()
+        .with_min_len(256)
+        .map(|&(lo, hi)| derive_fast(&instrs[lo..hi], 0, 0, &absolute, &mask))
+        .collect();
+    // Each leaf's B3L / B2L row bases: the rows the leaves before it hold.
+    let (mut b3, mut b2) = (0u64, 0u64);
+    for p in per.iter_mut() {
+        p.1[1] = b3;
+        p.1[2] = b2;
+        b3 += p.2[compiler::chip::B3L] as u64;
+        b2 += p.2[compiler::chip::B2L] as u64;
+    }
+    lap("leaves derived", &mut stamps);
     let mut romv: HashMap<u128, Arc<Body>> = HashMap::new();
+    let mut last_h: Option<u128> = None;
     for p in &per {
+        // Runs of one body are the common case: one map visit a run.
+        if last_h == Some(p.0) {
+            continue;
+        }
+        last_h = Some(p.0);
         romv.entry(p.0).or_insert_with(|| {
             Arc::new(Body {
                 rows: p.2,
@@ -1517,10 +1583,24 @@ pub(crate) fn order_fast(
         });
         i += count;
     }
+    lap("rom + entries", &mut stamps);
     let pages = layout(&entries, &romv);
+    lap("layout", &mut stamps);
     let seg_body: Vec<u128> = per.iter().map(|p| p.0).collect();
     let mut order = page_order(&entries, &romv, &pages, &seg_body);
     order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
+    lap("page order", &mut stamps);
+    eprintln!(
+        "PAGED L1 STAGES: {} leaves {} bodies {} entries | {}",
+        per.len(),
+        romv.len(),
+        entries.len(),
+        stamps
+            .iter()
+            .map(|(n, t)| format!("{n} @{t:.3}s"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Ok(order)
 }
 
