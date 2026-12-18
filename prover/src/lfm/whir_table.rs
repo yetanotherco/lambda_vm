@@ -28,6 +28,7 @@ use super::whir_transcript::{SpongeEntry, SpongeSchedule};
 ///
 /// If exemptions exceed the number of rows, matching the host's shape refusal.
 pub fn emit_selector(b: &mut LfmBuilder, selector: Selector, point: &[Ext]) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_selector");
     let num_vars = point.len();
     let size = 1usize << num_vars;
     assert!(

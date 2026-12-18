@@ -50,6 +50,7 @@ const INTERNED_ONE: usize = 1;
 /// Evaluate the equality polynomial. Form each factor with one `MulAdd` and multiply the factors
 /// together.
 pub fn emit_eq_eval(b: &mut LfmBuilder, r: &[Ext], x: &[Ext]) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_eq_eval");
     assert_eq!(
         r.len(),
         x.len(),
@@ -152,6 +153,7 @@ pub fn emit_sumcheck_round(
     evaluations: &[Ext],
     challenge: Ext,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_sumcheck_round");
     let d = evaluations.len();
     assert!(
         d >= 1,
@@ -226,6 +228,7 @@ pub(crate) fn emit_sumcheck_round_3_or_5(
     five: super::builder::Felt,
     mutation: MixedRoundMutation,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_sumcheck_round_3_or_5");
     assert_eq!(evaluations.len(), 5, "five wired values a round");
     let mut level = Vec::with_capacity(6);
     level.push(b.esub(claim, evaluations[0]));
@@ -276,6 +279,7 @@ pub fn emit_sumcheck_rounds(
     rounds: &[Vec<Ext>],
     challenges: &[Ext],
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_sumcheck_rounds");
     assert_eq!(
         rounds.len(),
         challenges.len(),
@@ -290,6 +294,7 @@ pub fn emit_sumcheck_rounds(
 
 /// `u_j = (r − j)/(j + 1)`, one `MulAdd` against two interned constants.
 fn emit_newton_step(b: &mut LfmBuilder, r: Ext, j: usize) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_newton_step");
     let [scale, shift] = newton_step_constants(j);
     let scale = b.ext_const(&scale);
     let shift = b.ext_const(&shift);
@@ -415,6 +420,7 @@ pub fn shift_eval_rows(n: usize, k: usize) -> usize {
 /// literal `1` and costs no multiply. That specialisation is why `k = 0`
 /// collapses to exactly [`emit_eq_eval`]'s shape.
 pub fn emit_shift_eval(b: &mut LfmBuilder, x: &[Ext], y: &[Ext], k: usize) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_shift_eval");
     assert_eq!(
         x.len(),
         y.len(),
@@ -497,6 +503,7 @@ pub const fn challenge_powers_rows(count: usize) -> usize {
 
 /// Derive the verifier's batching weights as powers of the sampled challenge, starting from one.
 pub fn emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_challenge_powers");
     let mut powers = Vec::with_capacity(count);
     let mut acc = b.ext_const(&FEE::one());
     for i in 0..count {

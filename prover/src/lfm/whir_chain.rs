@@ -872,6 +872,7 @@ pub fn emit_verify_weighted(
     domain: &Domain<GoldilocksField>,
     weight_at: impl FnOnce(&mut LfmBuilder, &[Ext]) -> Ext,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_verify_weighted");
     assert_eq!(
         shape.trees, 1,
         "a chain over one polynomial; a run of several is emit_verify_grouped's"
@@ -914,6 +915,7 @@ pub fn emit_verify_grouped(
     domain: &Domain<GoldilocksField>,
     weight_at: impl FnOnce(&mut LfmBuilder, &[Ext], &[Ext]) -> Ext,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_verify_grouped");
     assert!(
         shape.trees >= 2,
         "a run of one polynomial is emit_verify_weighted's"
@@ -946,6 +948,7 @@ fn emit_chain(
     domain: &Domain<GoldilocksField>,
     weight_at: impl FnOnce(&mut LfmBuilder, &[Ext], &[Ext]) -> Ext,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_chain");
     assert_eq!(
         rounds.len(),
         shape.rounds(),
@@ -1252,6 +1255,7 @@ pub(crate) fn emit_final_poly_phase(
     current_trees: &[TreeAuth],
     rem: usize,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_final_poly_phase");
     let depth = shape.current_depth(r);
     assert!(r >= 1, "a final round folds an extension codeword");
     assert_eq!(current_trees.len(), 1, "the final round opens one tree");
@@ -1286,6 +1290,7 @@ pub(crate) fn emit_final_poly_phase(
 /// point `(y, y², y⁴, …)`: index `i`'s monomial is `y^bitrev_n(i)`. One `Sub` a
 /// value a variable (the Möbius transform).
 pub fn emit_power_coefficients(b: &mut LfmBuilder, values: &[Ext], n: usize) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_power_coefficients");
     assert_eq!(values.len(), 1usize << n, "2^{n} hypercube values");
     let mut c: Vec<Ext> = values.to_vec();
     for bit in 0..n {
@@ -1310,6 +1315,7 @@ pub fn emit_power_coefficients(b: &mut LfmBuilder, values: &[Ext], n: usize) -> 
 /// `Mle::evaluate_at(values, point)`, emitted: the first coordinate folds the
 /// halves (the index's top bit), each fold `lo + p·(hi − lo)`.
 pub fn emit_mle_eval(b: &mut LfmBuilder, values: &[Ext], point: &[Ext]) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_mle_eval");
     assert_eq!(
         values.len(),
         1usize << point.len(),
@@ -1444,6 +1450,7 @@ pub(crate) mod onechain_steps {
 /// wires and never hinted (REV-B2-JUDGE B2-5). An absent slot `p ≥ trees` has
 /// no `eq` at all. `1 − ρ_i` is emitted once a position, when a slot reads it.
 pub fn emit_eq_index(b: &mut LfmBuilder, rho: &[Ext], trees: usize, one: Ext) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_eq_index");
     let m = rho.len();
     assert_eq!(
         m,
@@ -1486,6 +1493,7 @@ pub fn emit_eq_index(b: &mut LfmBuilder, rho: &[Ext], trees: usize, one: Ext) ->
 /// by that leaf hash's `Pack`s before the lift reads them ([`super::whir_open`]'s
 /// obligation). A block not hashed by its tree has no way in.
 fn emit_combine(b: &mut LfmBuilder, eqs: &[Ext], blocks: &[QueryOpening<'_>]) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_combine");
     assert_eq!(eqs.len(), blocks.len(), "one eq(ρ, p) a tree's block");
     let felts: Vec<&[Felt]> = blocks
         .iter()
@@ -1519,6 +1527,7 @@ fn emit_spent_grind(
     bits: usize,
     nonce: Option<Felt>,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_spent_grind");
     if bits == 0 {
         return;
     }
@@ -1558,6 +1567,7 @@ pub fn emit_out_of_domain_point(
     vars: usize,
     one: Ext,
 ) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_out_of_domain_point");
     let depth = successor_domain.log_size();
     #[cfg(test)]
     chain_draws::ood_domain(depth);
@@ -1590,6 +1600,7 @@ pub fn emit_out_of_domain_point(
 /// nothing can exercise is a check that cannot fail, and the cure is to make it
 /// callable so a test can hand it the input the protocol never will.
 pub fn emit_require_out_of_domain(b: &mut LfmBuilder, raised: Ext, one: Ext) {
+    let _cs = super::builder::census_hook::Scope::new("emit_require_out_of_domain");
     let gap = b.esub(raised, one);
     let _ = b.ediv(one, gap);
 }
@@ -1606,6 +1617,7 @@ pub fn emit_require_out_of_domain(b: &mut LfmBuilder, raised: Ext, one: Ext) {
 /// replaced this with the cross-multiplied form and all four chain tests stayed
 /// green. The gap is closed by calling this directly with the degenerate input.
 pub fn emit_final_check(b: &mut LfmBuilder, claim: Ext, weight: Ext, final_value: Ext, one: Ext) {
+    let _cs = super::builder::census_hook::Scope::new("emit_final_check");
     let inv = b.ediv(one, weight);
     let required = b.emul(claim, inv);
     b.assert_eq_ext(final_value, required);
@@ -1638,6 +1650,7 @@ fn emit_query_phase(
     eqs: &[Ext],
     final_value: Ext,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_query_phase");
     let depth = shape.current_depth(r);
     let trees = shape.trees_at(r);
     assert_eq!(current_trees.len(), trees, "round {r} opens {trees} trees");
@@ -1718,6 +1731,7 @@ pub(crate) fn emit_claim_queries(
     current_trees: &[TreeAuth],
     eqs: &[Ext],
 ) -> Vec<(Vec<Bit>, Ext)> {
+    let _cs = super::builder::census_hook::Scope::new("emit_claim_queries");
     let depth = shape.current_depth(r);
     let trees = shape.trees_at(r);
     let count = shape.queries(r);
@@ -1788,6 +1802,7 @@ pub(crate) fn emit_shift_claims(
     mut claim: Ext,
     shift: &mut Vec<(Ext, Vec<Felt>, usize)>,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_shift_claims");
     let depth = shape.current_depth(r);
     assert_eq!(
         folded_domain.log_size(),
@@ -1832,6 +1847,7 @@ pub fn emit_shift_weight(
     mut weight: Ext,
     one: Ext,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_shift_weight");
     let Some(first) = shift.iter().map(|(_, _, bound)| *bound).min() else {
         return weight;
     };
@@ -1964,6 +1980,7 @@ fn folded_block(b: &mut LfmBuilder, blocks: &[QueryOpening<'_>], eqs: &[Ext]) ->
 /// `2^k0` values. The leaf hash pinned every felt of the leaf, so each block's
 /// lift is pinned as [`emit_combine`]'s is.
 fn emit_combine_joint(b: &mut LfmBuilder, eqs: &[Ext], leaf: &QueryOpening<'_>) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_combine_joint");
     let felts = match leaf.values {
         BlockValues::Base(felts) => felts,
         BlockValues::Ext(_) => panic!("a joint round 0's leaf is base-field"),

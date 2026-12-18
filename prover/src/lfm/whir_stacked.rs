@@ -77,15 +77,12 @@ pub fn weight_at_rows(layout: &StackedLayout, poly: usize, group_of: &[usize]) -
         return 1;
     }
 
-    let mut reads_a_zero = vec![false; layout.n_stack()];
-    for &column in &columns {
-        for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
-            if !bit {
-                reads_a_zero[position] = true;
-            }
-        }
-    }
-    let shared_subs = reads_a_zero.iter().filter(|seen| **seen).count();
+    // The prefix tree: per depth one `1 − at_j`, per formed parent two rows.
+    let tree_rows: usize = weight_tree_parents(layout, &columns)
+        .iter()
+        .skip(1)
+        .map(|parents| 1 + 2 * parents.len())
+        .sum();
 
     let mut seen_groups: Vec<usize> = Vec::new();
     let mut group_rows = 0;
@@ -96,12 +93,35 @@ pub fn weight_at_rows(layout: &StackedLayout, poly: usize, group_of: &[usize]) -
         }
     }
 
-    let column_rows: usize = columns
-        .iter()
-        .map(|&column| prefix_len(layout, column).max(1))
-        .sum();
+    // One fold per column: its indicator is a tree node (or the interned `1`).
+    tree_rows + group_rows + columns.len()
+}
 
-    shared_subs + group_rows + column_rows
+/// The prefix tree of a polynomial's corner indicators: entry `k` (for `k >= 1`) lists, in
+/// increasing order, the depth-`k − 1` nodes whose two depth-`k` children are formed. A node at
+/// depth `k` is the integer of a column's first `k` prefix bits (most significant first); its value
+/// is the product of `at_j` or `1 − at_j` over those bits, so a column's corner indicator is the
+/// node of its whole prefix. Entry 0 is empty (the root is the interned `1`).
+fn weight_tree_parents(layout: &StackedLayout, columns: &[usize]) -> Vec<Vec<usize>> {
+    let placements = layout.placements();
+    let depth = columns
+        .iter()
+        .map(|&column| prefix_len(layout, column))
+        .max()
+        .unwrap_or(0);
+    let mut parents: Vec<std::collections::BTreeSet<usize>> =
+        vec![std::collections::BTreeSet::new(); depth + 1];
+    for &column in columns {
+        let prefix = prefix_len(layout, column);
+        let index = placements[column].offset >> placements[column].num_vars;
+        for (k, level) in parents.iter_mut().enumerate().take(prefix + 1).skip(1) {
+            level.insert(index >> (prefix - k + 1));
+        }
+    }
+    parents
+        .into_iter()
+        .map(|level| level.into_iter().collect())
+        .collect()
 }
 
 /// `LFM_CONST` rows the leg interns, once per program: the `1`, which both
@@ -120,6 +140,7 @@ pub fn emit_weight_at(
     claims: &[ColumnClaim<'_>],
     at: &[Ext],
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_weight_at");
     assert_eq!(
         at.len(),
         layout.n_stack(),
@@ -150,11 +171,34 @@ pub fn emit_weight_at(
         }
     }
 
-    let mut not_at: Vec<Option<Ext>> = vec![None; at.len()];
-    let mut one: Option<Ext> = None;
+    // Corner indicators as a prefix tree: depth by depth, each formed parent `v` gives its children
+    // `v · (1 − at_k)` and `v − v · (1 − at_k) = v · at_k`. Columns side by side share all but
+    // their last bits, so the tree pays about two rows per column instead of one per prefix bit,
+    // and every read is at a position-fixed address (no per-bit choice of operand).
+    let one = b.ext_const(&FEE::one());
+    let parents = weight_tree_parents(layout, &columns);
+    let mut nodes: Vec<std::collections::HashMap<usize, Ext>> =
+        vec![std::collections::HashMap::new(); parents.len()];
+    nodes[0].insert(0, one);
+    for k in 1..parents.len() {
+        let not_at = {
+            let _s = super::builder::census_hook::Scope::new("weight_not_at");
+            b.esub(one, at[k - 1])
+        };
+        for &parent in &parents[k] {
+            let _s = super::builder::census_hook::Scope::new("weight_pair");
+            let value = nodes[k - 1][&parent];
+            let low = b.emul(value, not_at);
+            let high = b.esub(value, low);
+            nodes[k].insert(2 * parent, low);
+            nodes[k].insert(2 * parent + 1, high);
+        }
+    }
+
     let mut total: Option<Ext> = None;
 
     for (_, members) in &groups {
+        let _s = super::builder::census_hook::Scope::new("weight_group");
         let leader = members[0];
         let prefix = prefix_len(layout, leader);
         assert_eq!(
@@ -166,30 +210,11 @@ pub fn emit_weight_at(
 
         let mut inner: Option<Ext> = None;
         for &column in members {
-            let mut indicator: Option<Ext> = None;
-            for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
-                let factor = if *bit {
-                    at[position]
-                } else {
-                    match not_at[position] {
-                        Some(cached) => cached,
-                        None => {
-                            let unit = *one.get_or_insert_with(|| b.ext_const(&FEE::one()));
-                            let complement = b.esub(unit, at[position]);
-                            not_at[position] = Some(complement);
-                            complement
-                        }
-                    }
-                };
-                indicator = Some(match indicator {
-                    None => factor,
-                    Some(acc) => b.emul(acc, factor),
-                });
-            }
-            // A column filling the whole stack has an empty indicator, which is
-            // the interned `1` — so the fold below is one row either way.
+            let _s = super::builder::census_hook::Scope::new("weight_column");
+            let depth = prefix_len(layout, column);
+            // A column filling the whole stack has an empty indicator: the root, the interned `1`.
             let indicator =
-                indicator.unwrap_or_else(|| *one.get_or_insert_with(|| b.ext_const(&FEE::one())));
+                nodes[depth][&(placements[column].offset >> placements[column].num_vars)];
             let weight = claims[column].weight;
             inner = Some(match inner {
                 None => b.emul(indicator, weight),
@@ -244,6 +269,7 @@ fn emit_claimed(
     values: &[Ext],
     weights: &[Ext],
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_claimed");
     let mut claimed: Option<Ext> = None;
     for column in run.flat_map(|poly| columns_of(layout, poly)) {
         claimed = Some(match claimed {
@@ -277,6 +303,7 @@ pub fn emit_stacked_verify_chains(
     shape: &ChainShape,
     domain: &Domain<GoldilocksField>,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_stacked_verify_chains");
     emit_stacked_verify_chains_gamma(
         b, transcript, layout, chains, points, values, ood, shape, domain, None, None, None,
     )
@@ -328,6 +355,7 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
         Some(gamma) => gamma,
         None => {
             for value in values {
+                let _s = super::builder::census_hook::Scope::new("gamma_value_absorb");
                 transcript.absorb_ext(b, *value);
             }
             let gamma = transcript.sample_ext(b);
@@ -389,6 +417,7 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
     });
 
     for (chain, run) in chains.iter().zip(runs) {
+        let _s = super::builder::census_hook::Scope::new("gamma_run");
         #[cfg(test)]
         super::whir_chain::onechain_steps::mark(
             b,
@@ -403,7 +432,10 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
         let roots: Vec<RootLanes> = chain
             .roots
             .chunks(dw)
-            .map(|cells| RootLanes::unpack(b, WrapDigest::from_cells(cells)))
+            .map(|cells| {
+                let _s = super::builder::census_hook::Scope::new("gamma_root_unpack");
+                RootLanes::unpack(b, WrapDigest::from_cells(cells))
+            })
             .collect();
         // Route 2, B7a (`ZF_R2_LEAF=…-chain`): the composed data-shape chain on the run's own
         // wires, its claim and its layout weight from the members' data-shape shares; the
@@ -493,6 +525,7 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
         let mut claimed = emit_claimed(b, layout, run.clone(), values, &weights);
         if let Some((wires, scales)) = ood.as_ref() {
             for i in run.clone() {
+                let _s = super::builder::census_hook::Scope::new("gamma_ood_add");
                 claimed = b.emul_add(scales[i], wires.answers[i], claimed);
             }
         }
@@ -594,6 +627,7 @@ fn emit_bounded_run(
     shape: &ChainShape,
     bc: &BoundedChain<'_>,
 ) -> BoundedRunOut {
+    let _cs = super::builder::census_hook::Scope::new("emit_bounded_run");
     use super::route2_open as r2;
     use crate::tables::types::FE;
     let run_shape = if run.len() > 1 {
@@ -893,6 +927,7 @@ fn emit_one_run(
     domain: &Domain<GoldilocksField>,
     run: std::ops::Range<usize>,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_one_run");
     if run.len() == 1 {
         let i = run.start;
         emit_verify_weighted(

@@ -44,6 +44,7 @@ pub fn combine_rows(shape: &Shape) -> usize {
 /// Combine constraint roots with the supplied `β` powers. Reject shape mismatches at emission,
 /// including missing factor or selector wires.
 pub fn emit_combine(b: &mut LfmBuilder, shape: &Shape, betas: &[Ext], values: &[Ext]) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_combine");
     assert_eq!(
         betas.len(),
         shape.num_roots(),
