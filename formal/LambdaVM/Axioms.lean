@@ -71,15 +71,17 @@ soundness theorem or global row theorem.
 -- KECCAK_ROUND. `circuit` carries soundness and completeness, so it reaches `main`, `RowSpec`,
 -- `Honest` and the arithmetic those run through -- most of `KeccakRoundCore` included. The
 -- lines that follow are the pieces it does **not** reach: the two π inverses and the table
--- check, which hold the index functions to `cols::pi_src_cols`; and `laneIdx_inj` with
--- `wireToLane_inj`, which are about the push order rather than the row. Without a line each, a
--- `sorry` in them would pass the check, since this chip is in no ensemble and nothing else
--- uses them. `cxzLeft_byte_of_theta` is no longer one of them -- now that the model is
--- `LeanLocal`, soundness runs through it, which is the whole point of that form -- but its
--- line stays, the way `KeccakRc.table`'s does, so it keeps its own cover if the proof ever
--- stops reaching it.
+-- check, which hold the index functions to `cols::pi_src_cols`; `rhoPi_piDst`, which ties the
+-- chip's π to the reference's; and `laneIdx_inj`, `wireToLane_inj` and the two that tie
+-- `laneIdx` and `wireToLane` to `Buses/Keccak.lean`'s indexings, which are about the push order
+-- rather than the row. Without a line each, a `sorry` in them would pass the check, since
+-- this chip is in no ensemble and nothing else uses them. `cxzLeft_byte_of_theta` is no longer
+-- one of them -- now that the model is `LeanLocal`, soundness runs through it, which is the
+-- whole point of that form -- but its line stays, the way `KeccakRc.table`'s does, so it keeps
+-- its own cover if the proof ever stops reaching it.
 #print axioms LambdaVM.KECCAK_ROUND.circuit
 #print axioms LambdaVM.KeccakRoundCore.rho_two_steps
+#print axioms LambdaVM.KeccakRoundCore.rhoPi_piDst
 #print axioms LambdaVM.KeccakRoundCore.ofBytes_recombine_one
 #print axioms LambdaVM.KeccakRoundCore.cxzLeft_byte_of_theta
 #print axioms LambdaVM.KeccakRoundCore.piSrc_leftInverse
@@ -91,6 +93,8 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.KECCAK_ROUND.cxzIdx_surj
 #print axioms LambdaVM.KECCAK_ROUND.cxzRightIdx_surj
 #print axioms LambdaVM.KECCAK_ROUND.wireToLane_inj
+#print axioms LambdaVM.KECCAK_ROUND.laneIdx_eq_stateCol
+#print axioms LambdaVM.KECCAK_ROUND.wireToLane_statePos
 #print axioms LambdaVM.Keccak.statePos_eq_stateCol_iff
 
 

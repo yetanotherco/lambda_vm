@@ -86,7 +86,7 @@ theorem statePos_lt {x y b : ℕ} (hx : x < 5) (hy : y < 5) (hb : b < 8) : state
 theorem stateCol_lt {x y b : ℕ} (hx : x < 5) (hy : y < 5) (hb : b < 8) : stateCol x y b < 200 := by
   simp only [stateCol]; omega
 
-/-- The two indexings agree only on the diagonal and the corners: `statePos x y b = stateCol x y b`
+/-- The two indexings agree only on the diagonal: `statePos x y b = stateCol x y b`
 exactly when `x = y`, bounds or no bounds. Stated so that a reader who takes the transpose
 for a typo can check. -/
 theorem statePos_eq_stateCol_iff (x y b : ℕ) :
