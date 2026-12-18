@@ -192,9 +192,7 @@ impl GroupRec {
     fn slot_words(&self) -> usize {
         self.runs
             .iter()
-            .map(|r| {
-                r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count()
-            })
+            .map(|r| r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count())
             .sum()
     }
 
@@ -1944,7 +1942,10 @@ fn record_bytes(r: &GroupRec) -> Vec<u8> {
     }
     u64s(
         &mut v,
-        &r.outputs.iter().flat_map(|&(a, b)| [a, b]).collect::<Vec<_>>(),
+        &r.outputs
+            .iter()
+            .flat_map(|&(a, b)| [a, b])
+            .collect::<Vec<_>>(),
     );
     u64s(&mut v, &r.unread);
     v.extend_from_slice(&(r.front_reads.len() as u64).to_le_bytes());
@@ -2854,7 +2855,10 @@ mod tests {
         // `S2_MEMO`: the release key's group records, frozen (nothing learned from the blocks).
         let index = std::env::var("S2_MEMO").ok().map(|path| {
             let ix = MemoIndex::open(&path).expect("the release memo");
-            println!("S2C MEMO {} records in {path} (frozen, read on use)", ix.len());
+            println!(
+                "S2C MEMO {} records in {path} (frozen, read on use)",
+                ix.len()
+            );
             ix
         });
         let memo: Memo = Mutex::new(HashMap::new());
@@ -2912,7 +2916,9 @@ mod tests {
             let mut s = Stats::default();
             let t = Instant::now();
             let made = match &key {
-                Some(k) => schedule_keyed(&ctx, elf, &st, map.as_ref(), k, &release, workers, &mut s),
+                Some(k) => {
+                    schedule_keyed(&ctx, elf, &st, map.as_ref(), k, &release, workers, &mut s)
+                }
                 None => schedule(&ctx, elf, &st, map.as_ref(), &release, workers, &mut s),
             };
             let sch = match made {
@@ -2927,8 +2933,10 @@ mod tests {
             plan_ms.push(s.plan_ms);
             let leaves: usize = sch.iter().map(|w| w.seg_body.len()).sum();
             {
-                let mut used: Vec<u128> =
-                    sch.iter().flat_map(|w| w.seg_body.iter().copied()).collect();
+                let mut used: Vec<u128> = sch
+                    .iter()
+                    .flat_map(|w| w.seg_body.iter().copied())
+                    .collect();
                 used.sort_unstable();
                 used.dedup();
                 for b in used {
@@ -3109,13 +3117,16 @@ mod tests {
             };
             let mut keys = std::collections::HashSet::new();
             for (_, _, proof) in &jobs {
-                let (st, map) =
-                    super::super::tests::statement_and_map(std::path::Path::new(proof));
+                let (st, map) = super::super::tests::statement_and_map(std::path::Path::new(proof));
                 let mut s = Stats::default();
                 let _ = schedule(&ctx, &elf, &st, map.as_ref(), &release, 12, &mut s);
                 keys.extend(s.keys);
             }
-            println!("S2M FILTER {} jobs: {} distinct group keys", jobs.len(), keys.len());
+            println!(
+                "S2M FILTER {} jobs: {} distinct group keys",
+                jobs.len(),
+                keys.len()
+            );
             keys
         });
         let store = MemoStore::create(&out, only).expect("the memo file");
@@ -3254,8 +3265,7 @@ mod tests {
             .map(|(k, _)| k.clone());
         let same = back.len() == saved
             && stored == all_records
-            && m
-                .iter()
+            && m.iter()
                 .filter(|(_, v)| matches!(v, MemoState::Stored))
                 .filter(|(k, _)| store.only.as_ref().is_none_or(|o| o.contains(*k)))
                 .all(|(k, _)| back.has(k))
@@ -3426,7 +3436,10 @@ mod tests {
                         }
                     }
                     Err(e) => {
-                        key_line = format!(" | KEY REFUSED: {}", e.chars().take(300).collect::<String>());
+                        key_line = format!(
+                            " | KEY REFUSED: {}",
+                            e.chars().take(300).collect::<String>()
+                        );
                         break;
                     }
                 }

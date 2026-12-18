@@ -4594,7 +4594,7 @@ fn level1_from_key(
     let t = std::time::Instant::now();
     let sched = verify::level1_schedule(plan, super::whir_block::PartsOf::Closed, key)?;
     let sched_s = t.elapsed().as_secs_f64();
-    lap.stamp("level 1 key: schedule (stand-in)");
+    lap.stamp("level 1 key: schedule");
     verify::check_premises(key, &sched)?;
     lap.stamp("level 1 key: memory premises");
     let (mine, st) = verify::level1_values(

@@ -1057,9 +1057,8 @@ pub(crate) fn emit_table_term_at_with(
 ) -> Ext {
     let _cs = super::builder::census_hook::Scope::new("emit_table_term_at_with");
     super::builder::census_hook::note(|| {
-        let aff = |p: Option<PairWires<'_>>| {
-            p.map_or(0, |p| super::whir_bus::affine_branch_key(p.bus))
-        };
+        let aff =
+            |p: Option<PairWires<'_>>| p.map_or(0, |p| super::whir_bus::affine_branch_key(p.bus));
         format!(
             "term roots{} bus{} cols{} vars{} row_vars{} pad{} g{} l{} x{} aff{:x}/{:x}",
             shape.ir.num_roots(),

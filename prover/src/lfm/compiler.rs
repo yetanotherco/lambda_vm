@@ -282,9 +282,17 @@ impl PageOrder {
     /// writes records at `inv[chip][row]` into slots reserved for the chip's real rows.
     pub(crate) fn assert_covers(&self, groups: &LfmColumnGroups) {
         for (c, g) in groups.as_array().iter().enumerate() {
-            assert_eq!(self.order[c].len(), g.real_rows, "the page order of chip {c}");
+            assert_eq!(
+                self.order[c].len(),
+                g.real_rows,
+                "the page order of chip {c}"
+            );
             if let Some(inv) = &self.inv {
-                assert_eq!(inv[c].len(), g.real_rows, "the inverse page order of chip {c}");
+                assert_eq!(
+                    inv[c].len(),
+                    g.real_rows,
+                    "the inverse page order of chip {c}"
+                );
             }
         }
     }
@@ -538,7 +546,11 @@ fn rows_paged(
         }
     }
     for c in 0..NUM_CHIPS {
-        assert_eq!(at[c] as usize, order[c].len(), "leaf rows of chip {c} vs the order");
+        assert_eq!(
+            at[c] as usize,
+            order[c].len(),
+            "leaf rows of chip {c} vs the order"
+        );
     }
     let widths: Vec<usize> = emit_rows(&[], 0, 0)
         .into_array()
@@ -551,8 +563,12 @@ fn rows_paged(
     let ptrs: Vec<usize> = outs.iter_mut().map(|o| o.as_mut_ptr() as usize).collect();
     cuts.par_iter().for_each(|&(l0, l1, st)| {
         let (i0, i1) = (leaves[l0].0, leaves[l1 - 1].1);
-        let g = emit_rows(&instrs[i0..i1], st[chip::B3L] as usize, st[chip::B2L] as usize)
-            .into_array();
+        let g = emit_rows(
+            &instrs[i0..i1],
+            st[chip::B3L] as usize,
+            st[chip::B2L] as usize,
+        )
+        .into_array();
         for c in 0..NUM_CHIPS {
             let (w, r) = (widths[c], g[c].real_rows);
             let want: u32 = seg_rows[l0..l1].iter().map(|x| x[c]).sum();
