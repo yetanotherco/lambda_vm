@@ -1769,7 +1769,10 @@ pub(crate) fn order_fast_full(
     lap("layout", &mut stamps);
     let seg_rows: Vec<[u32; NUM_CHIPS]> = per.par_iter().map(|p| p.2).collect();
     let mut order = page_order_rows(&entries, &pages, &seg_rows);
-    order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
+    // B3L and B2L stay in emission order: their rows are tagged by ordinal (check 10).
+    for c in [compiler::chip::B3L, compiler::chip::B2L] {
+        order[c] = (0..order[c].len() as u32).collect();
+    }
     lap("page order", &mut stamps);
     let (n_per, n_bodies, n_entries) = (per.len(), romv.len(), entries.len());
     // Millions of small buffers: freed off the schedule's path.
@@ -1907,7 +1910,10 @@ pub(crate) fn page_program(
         .collect();
     let pages = layout(&sched.entries, &romv);
     let mut order = page_order(&sched.entries, &romv, &pages, &sched.seg_body);
-    order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
+    // B3L and B2L stay in emission order: their rows are tagged by ordinal (check 10).
+    for c in [compiler::chip::B3L, compiler::chip::B2L] {
+        order[c] = (0..order[c].len() as u32).collect();
+    }
     let order_s = t.elapsed().as_secs_f64();
     if SCHEDULE_ONLY {
         return Ok((sched_s, order_s, 0.0));
@@ -1922,7 +1928,7 @@ pub(crate) fn page_program(
         .into_par_iter()
         .enumerate()
         .map(|(c, g)| {
-            if c == compiler::chip::B3L || g.real_rows == 0 {
+            if c == compiler::chip::B3L || c == compiler::chip::B2L || g.real_rows == 0 {
                 g
             } else {
                 permute_group(&g, &order[c])
