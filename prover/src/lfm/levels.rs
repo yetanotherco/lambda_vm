@@ -4538,12 +4538,28 @@ fn verify_levels_with_points(
     // columns: they are derived beside level 1's fold pass (tests: after
     // it, on this thread, which holds a test's faults).
     let child = child_of_build(plan, shape.build(), 1);
+    // PoC (tierkey lane, change U's verify wall): `DBV_UPPER_MEMO=1` looks levels 2 on up in a
+    // process memo by level 1's id and the file's upper points (a resident verifier's second
+    // visit of the same file), in place of deriving them: what U's release-key lookup leaves.
+    let memo_key = upper_memo_on().then(|| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", &points[1..]).hash(&mut h);
+        (child.artifacts.program_id, h.finish())
+    });
+    let memo_hit = memo_key.and_then(|k| UPPER_MEMO.lock().ok()?.get(&k).cloned());
     // Design B with the release key: level 1 from the key (the memory premises on its schedule,
     // its digest at the file's points) in place of the pieces fold, beside levels 2 on.
     let level1 = |shape, lap: &mut Lap| level1_check(plan, key, stop, last_level, shape, lap);
-    let upper =
-        |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
-    let (folded, upper) = if derive_beside() {
+    let upper = |lap: &mut Lap| {
+        upper_levels(plan, stop, last_level, last, points, grouped, child, lap)
+            .map(std::sync::Arc::new)
+    };
+    let (folded, upper) = if let Some(hit) = memo_hit {
+        let folded = level1(shape, &mut lap);
+        lap.stamp("upper levels looked up (memo)");
+        (folded, (Ok(hit), Vec::new(), Vec::new()))
+    } else if derive_beside() {
         let armed = verify_stamps::armed();
         std::thread::scope(|scope| {
             let beside = scope.spawn(move || {
@@ -4619,11 +4635,14 @@ fn verify_levels_with_points(
     lap.stamp("level 1 digested check");
     drop(level1);
     verify_stamps::replay(stamps, census);
-    let UpperLevels {
-        last: build,
-        digests: upper_digests,
-    } = upper?;
-    digests.extend(upper_digests);
+    let upper = upper?;
+    if let Some(k) = memo_key
+        && let Ok(mut m) = UPPER_MEMO.lock()
+    {
+        m.entry(k).or_insert_with(|| upper.clone());
+    }
+    let build = &upper.last;
+    digests.extend(upper.digests.iter().cloned());
     let decoded;
     let last = match last {
         #[cfg(test)]
@@ -4647,10 +4666,26 @@ fn verify_levels_with_points(
         return Err("the last level does not claim this block".into());
     }
     lap.stamp("claims");
-    drop(build);
+    drop(upper);
     lap.stamp("free levels");
     Ok(())
 }
+
+/// PoC (tierkey lane): `DBV_UPPER_MEMO=1`, see [`verify_levels_with_points`].
+fn upper_memo_on() -> bool {
+    std::env::var("DBV_UPPER_MEMO").is_ok_and(|v| v == "1")
+}
+
+/// PoC (tierkey lane): levels 2 on by (level 1's id, the file's upper points' hash).
+#[allow(clippy::type_complexity)]
+static UPPER_MEMO: std::sync::LazyLock<
+    Mutex<
+        std::collections::HashMap<
+            (multilinear::whir_commit::Commitment, u64),
+            std::sync::Arc<UpperLevels>,
+        >,
+    >,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// PoC (design B piece 5): level 1's columns digest at `points` from the WHOLE program, paged as
 /// the prover pages it (the census on for its walk, so the compile joins in page order).
@@ -5153,6 +5188,49 @@ fn level_shape_of_totals(
     };
     let build = build_level_shape(&rows, level_rounds(plan), at, last, Some(bound))?;
     Ok((rows, build))
+}
+
+/// Design B change U census: the tier key of `plan`'s level 1 with rows by chip `totals` (the
+/// level-2 child, the shape everything level 2's program is a function of, with level 1's
+/// identity and bound statement cleared) and level 1's identity. With `level2`, level 2's
+/// instructions too (the same-tier diff).
+pub fn designb_tier_key(
+    plan: &WhirBlockPlan,
+    totals: [usize; super::compiler::NUM_CHIPS],
+    level2: bool,
+) -> Result<
+    (
+        String,
+        multilinear::whir_commit::Commitment,
+        Option<Vec<super::instr::Instr>>,
+    ),
+    String,
+> {
+    let (_rows, build) = level_shape_of_totals(
+        plan,
+        totals,
+        (LevelStop::DEFAULT, 1),
+        DEFAULT_BLOCK_LAST,
+        *plan.id(),
+    )?;
+    let child = child_of_build(plan, &build, 1);
+    let id = child.artifacts.program_id;
+    let instrs = if level2 {
+        Some(super::wlfm_leg::levels_leg_program(&child)?.instrs)
+    } else {
+        None
+    };
+    let mut a = child.artifacts;
+    a.program_id = Default::default();
+    a.bound = None;
+    Ok((
+        format!(
+            "{a:?} | words {} | cap {:?}",
+            child.num_public_words, child.cap_mux
+        ),
+        id,
+        instrs,
+    ))
 }
 
 /// Route-2 pricing: level 1's shape-only build from program rows `rows`, as

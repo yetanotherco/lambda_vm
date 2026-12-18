@@ -237,8 +237,90 @@ fn main() {
                 lean_ms.len()
             );
         }
+        Some("tierkey") => {
+            // `lean_plan tierkey <verifier key> <jobs.tsv> <keys out>`: design B change U census;
+            // each statement's level-1 tier key (hashed; the key texts once each to <keys out>).
+            use std::hash::{Hash, Hasher};
+            let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
+                .expect("a verifier key");
+            let jobs = std::fs::read_to_string(&args[3]).expect("jobs");
+            let mut keys: HashMap<u64, String> = HashMap::new();
+            let mut elfs: HashMap<String, Vec<u8>> = HashMap::new();
+            for line in jobs.lines().filter(|l| !l.trim().is_empty()) {
+                let f: Vec<&str> = line.split('\t').collect();
+                let (b, elf_path, proof) = (f[0], f[1], f[2]);
+                let elf = elfs
+                    .entry(elf_path.to_string())
+                    .or_insert_with(|| std::fs::read(elf_path).expect("the ELF reads"))
+                    .clone();
+                let bytes = std::fs::read(proof).expect("the proof reads");
+                let st = match lean_plan::statement_of_published(&bytes) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        println!("TIER {b} ERROR statement {e}");
+                        continue;
+                    }
+                };
+                match lean_plan::tier_key_census(&elf, st.view(), &vk, false) {
+                    Ok((key, id, totals, _, s)) => {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        key.hash(&mut h);
+                        let k = h.finish();
+                        keys.entry(k).or_insert(key);
+                        println!(
+                            "TIER {b} {k:016x} id {} s {s:.3} rows {totals:?}",
+                            id.iter()
+                                .take(8)
+                                .map(|x| format!("{x:02x}"))
+                                .collect::<String>()
+                        );
+                    }
+                    Err(e) => println!("TIER {b} ERROR {e}"),
+                }
+            }
+            let mut out = String::new();
+            for (k, v) in &keys {
+                out.push_str(&format!("{k:016x}\t{v}\n"));
+            }
+            std::fs::write(&args[4], out).expect("keys out");
+            println!("SUMMARY tierkey distinct {}", keys.len());
+        }
+        Some("l2diff") => {
+            // `lean_plan l2diff <verifier key> <elf> <proof a> <proof b>`: level 2's programs of
+            // two statements, position by position.
+            let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
+                .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let one = |p: &str| {
+                let bytes = std::fs::read(p).expect("the proof reads");
+                let st = lean_plan::statement_of_published(&bytes).expect("a statement");
+                lean_plan::tier_key_census(&elf, st.view(), &vk, true).expect("a tier key")
+            };
+            let (ka, ida, _, ia, _) = one(&args[4]);
+            let (kb, idb, _, ib, _) = one(&args[5]);
+            let (ia, ib) = (ia.unwrap(), ib.unwrap());
+            println!(
+                "L2DIFF keys equal {} ids equal {} instrs {} / {}",
+                ka == kb,
+                ida == idb,
+                ia.len(),
+                ib.len()
+            );
+            let mut diff = 0usize;
+            for (i, (x, y)) in ia.iter().zip(ib.iter()).enumerate() {
+                if format!("{x:?}") != format!("{y:?}") {
+                    diff += 1;
+                    if diff <= 12 {
+                        println!("  at {i}: {x:?} | {y:?}");
+                    }
+                }
+            }
+            println!("SUMMARY l2diff differing instrs {diff}");
+        }
         _ => {
-            eprintln!("usage: lean_plan profile|lean|keyplan ...");
+            eprintln!("usage: lean_plan profile|lean|keyplan|tierkey|l2diff ...");
             std::process::exit(2);
         }
     }

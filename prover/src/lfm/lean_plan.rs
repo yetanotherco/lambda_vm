@@ -1508,6 +1508,52 @@ pub fn compare_key_rows(
     Ok((pieces.totals.to_vec(), walk.to_vec(), count_s, walk_s))
 }
 
+/// Design B change U census: level 1's rows by chip by the count pass under the strict release
+/// verifier key `key`, then its tier key ([`super::super::levels::designb_tier_key`]):
+/// `(tier key, level 1's id, rows by chip, level 2's instructions when asked, seconds)`.
+#[cfg(not(feature = "blake2b-320"))]
+#[allow(clippy::type_complexity)]
+pub fn tier_key_census(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    key: &crate::lfm::verifier_key::VerifierKey,
+    level2: bool,
+) -> Result<
+    (
+        String,
+        multilinear::whir_commit::Commitment,
+        Vec<usize>,
+        Option<Vec<crate::lfm::instr::Instr>>,
+        f64,
+    ),
+    String,
+> {
+    let format = BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let t = Instant::now();
+    let plan = super::super::levels::level_plan_with(
+        elf.into(),
+        &opts,
+        &format,
+        statement,
+        PreparedRootsFrom::Verifier(KeyMode::Strict(key)),
+        Some(super::super::merkle_cap::CapMux::Packed),
+        false,
+    )?;
+    let _ = take_plan_split();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let counts = plan.count_parts(PartsOf::Closed, workers)?;
+    let pieces = super::super::pieces::plan_pieces(&counts, plan.closed_block_builder().b3_lean())?;
+    let (key, id, instrs) = super::super::levels::designb_tier_key(&plan, pieces.totals, level2)?;
+    Ok((
+        key,
+        id,
+        pieces.totals.to_vec(),
+        instrs,
+        t.elapsed().as_secs_f64(),
+    ))
+}
+
 /// [`compare_key_rows`] under `blake2b-320`: design B's key path is the BLAKE3 build's.
 #[cfg(feature = "blake2b-320")]
 pub fn compare_key_rows(
