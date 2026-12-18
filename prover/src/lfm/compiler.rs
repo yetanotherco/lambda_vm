@@ -466,28 +466,42 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
 #[cfg(feature = "parallel")]
 fn join_slices(slices: Vec<ColumnGroupBuilder>) -> ColumnGroup {
     use rayon::prelude::*;
+    use std::mem::MaybeUninit;
     let width = slices[0].width;
     let real_rows: usize = slices.iter().map(|b| b.real_rows).sum();
     let padded = padded_rows(real_rows);
-    let ends: Vec<usize> = slices
-        .iter()
-        .scan(0usize, |at, b| {
-            *at += b.data.len();
-            Some(*at)
-        })
-        .collect();
-    let mut data = Vec::new();
-    (0..padded * width)
-        .into_par_iter()
-        .with_min_len(1 << 14)
-        .map(|i| {
-            let k = ends.partition_point(|&end| end <= i);
-            match slices.get(k) {
-                Some(b) => b.data[i + b.data.len() - ends[k]],
-                None => FE::zero(),
-            }
-        })
-        .collect_into_vec(&mut data);
+    let total = padded * width;
+    // Each slice's cells copied in place, in parallel, then the padding zeroed: one write per cell.
+    let mut data: Vec<FE> = Vec::with_capacity(total);
+    {
+        let mut rest = &mut data.spare_capacity_mut()[..total];
+        let mut jobs: Vec<(&mut [MaybeUninit<FE>], Option<&[FE]>)> =
+            Vec::with_capacity(slices.len() + 1);
+        for b in &slices {
+            let (head, tail) = rest.split_at_mut(b.data.len());
+            jobs.push((head, Some(&b.data)));
+            rest = tail;
+        }
+        jobs.push((rest, None));
+        const CHUNK: usize = 1 << 15;
+        jobs.into_par_iter().for_each(|(dst, src)| match src {
+            Some(src) => dst
+                .par_chunks_mut(CHUNK)
+                .zip(src.par_chunks(CHUNK))
+                .for_each(|(d, s)| {
+                    for (x, y) in d.iter_mut().zip(s) {
+                        x.write(*y);
+                    }
+                }),
+            None => dst.par_chunks_mut(CHUNK).for_each(|d| {
+                for x in d {
+                    x.write(FE::zero());
+                }
+            }),
+        });
+    }
+    // SAFETY: the slices and the padding tile the first `total` cells, every one written above.
+    unsafe { data.set_len(total) };
     ColumnGroup {
         width,
         real_rows,
@@ -591,7 +605,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
                 by_chip[chip].push(builder);
             }
         }
-        let joined: Vec<ColumnGroup> = by_chip.into_iter().map(join_slices).collect();
+        let joined: Vec<ColumnGroup> = by_chip.into_par_iter().map(join_slices).collect();
         let groups = GroupBuilders::groups_from(joined);
         LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, t.elapsed().as_secs_f64()])));
         let beside = beside.map(|h| {
