@@ -38,7 +38,9 @@ global leaves, `n_g` group `g`'s local ones, `restBound_g` its bins' and sumchec
 * the witness's interactions sit at distinct leaves, so there are at most `leafCount` of them,
   the leaves of Rust's trees and the verifier's pushes (`length_le_leafCount`); fewer than
   `p / N` is Clean's `InteractionsFit` for `logUpUpTo N` (`interactionsFit_of_length`; for
-  Goldilocks, `goldilocks_leafCount`);
+  Goldilocks, `goldilocks_leafCount`). `Statement.lean` and `Chips.lean` get it from Clean's
+  heights instead (`Chips.eqLookup_fitsUpTo`), which are not Rust's (one Clean table per
+  component, several Rust tables per chip), so they are not used here;
 * the prover commits the tables' fixed columns (`committed`); if they are not the verifier's
   (`own`), the check at the group sumcheck's point (`FixedCheck`, Rust's `check_preprocessed`)
   passes for few challenges (`card_fixed_le`), and if they are, `block_e2e` applies.
@@ -275,9 +277,12 @@ variable {nf : (g : G) → Fin (T g) → ℕ}
   (committed own : (g : G) → (t : Fin (T g)) → Fin (nf g t) → (Fin ((ly g).n t) → Bool) → F)
   (hn : ∀ g t, (ly g).n t ≤ (ly g).rounds)
 
-/-- Rust's check of the fixed columns (`check_preprocessed`): in every group, every table's
-committed fixed columns agree with the verifier's own at the table's prefix of the group
-sumcheck's point `r`. -/
+/-- Rust's check of the fixed columns (`check_preprocessed` in
+`crypto/stark/src/multilinear_table.rs`): in every group, every table's committed fixed columns
+agree with the verifier's own at the table's prefix of the group sumcheck's point `r`. The
+columns are those Rust compares at `r`: the prepared ones (DECODE, the selected PAGE_W
+columns), which it skips (`settled_out_of_band`) and checks by their Merkle roots, are not
+modelled (`Fixed.lean`). -/
 def FixedCheck (ω : (g : G) → Omega (ly g) K) : Prop :=
   ∀ g t j, Fixed.mle ((ly g).n t) (fun x => algebraMap F K (committed g t j x))
       (prefixPt (hn g t) (ω g).2.2.2.2) =
@@ -408,10 +413,9 @@ theorem block_e2e [Fintype K] [DecidableEq K] (busId : String → F)
   simp only [Group.OutCheck, h] at hc
   exact hc
 
-omit [ComputableRingChar F] in
 /-- A witness with fewer than `p / N` interactions fits counted pulls up to `N`: no channel has
 more interactions than the witness. -/
-lemma interactionsFit_of_length [ComputableRingChar F] {N : ℕ} (hN : 1 ≤ N)
+lemma interactionsFit_of_length {N : ℕ} (hN : 1 ≤ N)
     (witness : EnsembleWitness ens) (hlen : witness.interactions.length * N < ringChar F) :
     ens.interactionsFit (Balance.logUpUpTo N) witness.heights = true := by
   refine List.all_eq_true.2 fun c hc => ?_

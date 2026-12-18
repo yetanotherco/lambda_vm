@@ -31,7 +31,7 @@ bins' fractions and the sumcheck's.
 
 The local class runs its own bins on its own `(α_g, z_g)` (`verify_local`) and checks that their
 outputs add up to zero; the global outputs go to the block's balance. Here a bin is local or not
-by `isLocal`, and `Block.class_sound` adds the local class' LogUp check.
+by `loc`, and `Block.class_sound` adds the local class' LogUp check.
 -/
 
 namespace LambdaVM.Verifier.Group
@@ -174,9 +174,6 @@ def ladderBound (j : ℕ) : ℕ :=
 /-! ## A bin -/
 
 variable (Lc : ℕ)
-
-lemma tree_h (j : ℕ) (a : Fin (ly.N j)) :
-    (sd.tree j a).h = ly.b' (ly.ord j a).1.1 (ly.ord j a).1.2.1 + ly.n (ly.ord j a).1.1 := rfl
 
 open scoped Classical in
 /-- **A bin.** Every tree of bin `j` reaches its leaves within its `L j` steps, the chunks not
@@ -425,9 +422,6 @@ def mkSides (αz : K × K) (β : K) (αzg : K × K) : Sides K ly := ⟨C β, num
 
 /-- Every row of the group's tables satisfies its constraints combined with `β`. -/
 def RowsAt (β : K) : Prop := ∀ t w, C β t (boolPoint w) = 0
-
-lemma ladderBound_congr (sd sd' : Sides K ly) (j : ℕ) : ladderBound sd j = ladderBound sd' j :=
-  rfl
 
 /-- The group's challenges: its own `(α_g, z_g)`, the bins' and the sumcheck's. -/
 abbrev Omega (K : Type) : Type := (K × K) × (Chals (ly.X K) ly.nb × Argue.Chal K ly.rounds)

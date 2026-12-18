@@ -122,26 +122,8 @@ theorem combine_argue_sound [Fintype K] (real : Finset (Fin ℓ → Bool)) (P : 
 /-! ## Counting over products -/
 
 open scoped Classical in
-/-- If the bad values of coordinate `t₀` are a fraction `a / q`, so are the bad points of the
-product. -/
-lemma card_coord_le {T : Type} [Fintype T] [DecidableEq T] {X : T → Type}
-    [∀ t, Fintype (X t)] (q a : ℕ) (t₀ : T) (B : X t₀ → Prop)
-    (hB : (univ.filter B).card * q ≤ a * Fintype.card (X t₀)) :
-    (univ.filter fun f : (t : T) → X t => B (f t₀)).card * q ≤
-      a * Fintype.card ((t : T) → X t) := by
-  let e := Equiv.piSplitAt t₀ X
-  have hcard : (univ.filter fun f : (t : T) → X t => B (f t₀)).card =
-      (univ.filter fun x : X t₀ × ((j : { j // j ≠ t₀ }) → X j) => B x.1).card := by
-    rw [card_filter, card_filter]
-    exact Fintype.sum_equiv e _ _ fun f => rfl
-  have h := card_prod_mul_le q a 0 (fun x : X t₀ × ((j : { j // j ≠ t₀ }) → X j) => B x.1) B hB
-    fun x hx => by rw [card_filter_none' fun _ h => hx h]; simp
-  rw [hcard, Fintype.card_congr e, Fintype.card_prod]
-  simpa using h
-
-open scoped Classical in
-/-- The same with a coordinate that may depend on the others: if, whatever the other coordinates,
-the bad values of coordinate `t₀` are a fraction `a / q`, so are the bad points. -/
+/-- If, whatever the other coordinates, the bad values of coordinate `t₀` are a fraction `a / q`,
+so are the bad points of the product. -/
 lemma card_slice_le {T : Type} [Fintype T] [DecidableEq T] {X : T → Type}
     [∀ t, Fintype (X t)] (q a : ℕ) (t₀ : T) (B : ((t : T) → X t) → Prop)
     (hB : ∀ f, (univ.filter fun x : X t₀ => B (Function.update f t₀ x)).card * q ≤
@@ -170,6 +152,16 @@ lemma card_slice_le {T : Type} [Fintype T] [DecidableEq T] {X : T → Type}
         simp
   rw [hcard, Fintype.card_congr e, Fintype.card_prod]
   simpa using h
+
+open scoped Classical in
+/-- If the bad values of coordinate `t₀` are a fraction `a / q`, so are the bad points of the
+product. -/
+lemma card_coord_le {T : Type} [Fintype T] [DecidableEq T] {X : T → Type}
+    [∀ t, Fintype (X t)] (q a : ℕ) (t₀ : T) (B : X t₀ → Prop)
+    (hB : (univ.filter B).card * q ≤ a * Fintype.card (X t₀)) :
+    (univ.filter fun f : (t : T) → X t => B (f t₀)).card * q ≤
+      a * Fintype.card ((t : T) → X t) :=
+  card_slice_le q a t₀ (fun f => B (f t₀)) fun f => by simpa using hB
 
 /-! ## The chunks of a group -/
 
@@ -262,6 +254,22 @@ theorem pipeline_sound (X : ℕ → Type) [∀ i, Fintype (X i)] (q : ℕ)
 open LogUp
 
 open scoped Classical in
+/-- Unbalanced leaves pass the LogUp check for at most a fraction `(n · L + n) / |K|` of the
+`(α, z)`. -/
+lemma card_unbalanced_le [Fintype K] [DecidableEq K] {ι : Type} [Fintype ι] (num : ι → K)
+    (msg : ι → List K) (L : ℕ) (hlen : ∀ i, (msg i).length ≤ L)
+    (hpoly : ∀ i j, msg i ≠ msg j → msgPoly (msg i) ≠ msgPoly (msg j)) :
+    (univ.filter fun αz : K × K => ¬ Balanced num msg ∧ Passes num msg αz.1 αz.2).card *
+        Fintype.card K ≤
+      (Fintype.card ι * L + Fintype.card ι) * Fintype.card (K × K) := by
+  rw [Fintype.card_prod, ← mul_assoc]
+  by_cases hb : Balanced num msg
+  · rw [card_filter_none' fun αz h => h.1 hb]
+    simp
+  · exact Nat.mul_le_mul_right _ (le_trans (card_filter_mono' fun αz h => h.2)
+      (LogUp.card_bad_challenges_le num msg L hlen hpoly hb))
+
+open scoped Classical in
 /-- **One class of buses.** The class' leaves are the fractions `num i / (z − compress α (msg
 i))` (`L` bounds the messages' length, distinct messages have distinct polynomials). The
 verifier draws `(α, z)`, then the rest `y`, and the prover's claimed roots may depend on both.
@@ -286,12 +294,8 @@ theorem class_sound [Fintype K] [DecidableEq K] {ι : Type} [Fintype ι] (num : 
     (card_prod_mul_le (Fintype.card K) _ ε (fun c : (K × K) × Y =>
       Check c.1 c.2 ∧ Acc c.1 c.2 ∧ ¬ (Ok c.1 c.2 ∧ Balanced num msg))
     (fun αz : K × K => ¬ Balanced num msg ∧ Passes num msg αz.1 αz.2) ?_ fun αz hαz => ?_)
-  · rw [Fintype.card_prod, ← mul_assoc]
-    by_cases hb : Balanced num msg
-    · rw [card_filter_none' fun αz h => h.1 hb]
-      simp
-    · exact Nat.mul_le_mul_right _ (le_trans (card_filter_mono' fun αz h => h.2)
-        (LogUp.card_bad_challenges_le num msg L hlen hpoly hb))
+  · exact le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun αz h => h))
+      (card_unbalanced_le num msg L hlen hpoly)
   · refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun y hy => ⟨hy.2.1, ?_⟩))
       (hrest αz)
     rintro ⟨hr, hok⟩
@@ -377,12 +381,8 @@ theorem block_sound [Fintype K] [DecidableEq K] {ι : Type} [Fintype ι] (num : 
       Global c.1 c.2.1 c.2.2 ∧ ∀ g, Acc g c.1 c.2.1 c.2.2)
     (fun αz : K × K => ¬ Balanced num msg ∧ Passes num msg αz.1 αz.2) ?_ fun αz hαz => ?_)
   · -- few `(α, z)` let unbalanced leaves pass
-    rw [Fintype.card_prod, ← mul_assoc]
-    by_cases hb : Balanced num msg
-    · rw [card_filter_none' fun αz h => h.1 hb]
-      simp
-    · exact Nat.mul_le_mul_right _ (le_trans (card_filter_mono' fun αz h => h.2)
-        (LogUp.card_bad_challenges_le num msg L hlen hpoly hb))
+    exact le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun αz h => h))
+      (card_unbalanced_le num msg L hlen hpoly)
   · refine le_trans (card_prod_mul_le (Fintype.card K) m (∑ g, ε g)
       (fun x : K × ((g : G) → Ω g) => Global αz x.1 x.2 ∧ ∀ g, Acc g αz x.1 x.2) B
       (Nat.mul_le_mul_right _ hB) fun β hβ => ?_) (le_of_eq (by rw [Fintype.card_prod]))

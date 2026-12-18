@@ -58,7 +58,7 @@ challenges are drawn after the prover's messages (Fiat-Shamir).
 `sound` is about the roots the prover sends and `RootsCheck` about the true ones. `Block.lean`
 joins them: outside the bad challenges of the ladder, the chunks and the group's sumcheck, the
 roots sent are the true ones, so the verifier's check on them is `RootsCheck`
-(`Block.class_sound`, `BlockWitness.hglobal_of_placed`).
+(`Block.class_sound`, `Group.passes_of_check`, `EndToEnd.global_passes`).
 -/
 
 namespace LambdaVM.Verifier.Gkr

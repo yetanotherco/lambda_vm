@@ -57,8 +57,9 @@ here, against the columns' values at `r`. What is left as hypotheses: WHIR (the 
 `r` are the committed columns' extensions) and Fiat-Shamir. The reads of a row's neighbour
 (shifted factors and their claim reduction, `claim_reduce`) are not modelled: Clean's constraints
 are on one row. The in-guest emitter and the recursion of #1096 are not modelled either. That
-`num` and `den` hold the interactions of `Witness.lean`, one slot each with `0 / 1` padding, is
-`BlockWitness.placed_leaves`.
+`num` and `den` hold the interactions of `Witness.lean`, one slot each with `0 / 1` padding, is a
+hypothesis of `EndToEnd.block_e2e` (`Gkr.Placed` on each chunk's leaves);
+`BlockWitness.placed_leaves` derives `Gkr.Placed` on the whole trees from the slots.
 -/
 
 namespace LambdaVM.Verifier.Argue
@@ -285,23 +286,13 @@ lemma card_prefix_zeros_le [Fintype K] {n N : ℕ} (h : n ≤ N) (g : (Fin n →
 
 omit [Field K] in
 lemma rules_injective {k T : ℕ} :
-    Function.Injective fun x : Fin T × Rule k => (2 * k + 1) * (x.1 : ℕ) + x.2.pow := by
-  rintro ⟨t, o⟩ ⟨t', o'⟩ h
-  simp only at h
-  have hdiv : ∀ (t : Fin T) (o : Rule k), ((2 * k + 1) * (t : ℕ) + o.pow) / (2 * k + 1) = t :=
-    fun t o => by
-      rw [add_comm, Nat.add_mul_div_left _ _ (by omega), Nat.div_eq_of_lt o.pow_lt, zero_add]
-  have htt : (t : ℕ) = t' := by rw [← hdiv t o, ← hdiv t' o', h]
-  have hoo : o.pow = o'.pow := by rw [htt] at h; omega
-  rw [Fin.ext htt, Rule.pow_injective hoo]
+    Function.Injective fun x : Fin T × Rule k => (2 * k + 1) * (x.1 : ℕ) + x.2.pow :=
+  stride_injective Rule.pow Rule.pow_injective Rule.pow_lt
 
 omit [Field K] in
 lemma rules_le {k T : ℕ} (t : Fin T) (o : Rule k) :
-    (2 * k + 1) * (t : ℕ) + o.pow ≤ (2 * k + 1) * T - 1 := by
-  have h1 := o.pow_lt
-  have h2 : (2 * k + 1) * ((t : ℕ) + 1) ≤ (2 * k + 1) * T := Nat.mul_le_mul_left _ t.2
-  rw [mul_add, mul_one] at h2
-  omega
+    (2 * k + 1) * (t : ℕ) + o.pow ≤ (2 * k + 1) * T - 1 :=
+  stride_le Rule.pow Rule.pow_lt t o
 
 /-- The group's sumcheck is the front-loaded sumcheck on the rules, one function per rule `o` of
 table `t`, with weight `λ^{(2k+1)t + o.pow}`: the padding is linear, so the batch is the same. -/

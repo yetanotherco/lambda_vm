@@ -16,10 +16,12 @@ those of a Clean witness (`Witness.lean`), the way the block verifier splits the
   are a LogUp sum checked once per block, each group's local leaves one checked with its own
   `(α_g, z_g)`. `balanced_of_classes`: if every class balances, the witness balances in Clean's
   sense, whatever the split.
-* **The padding.** The trees' leaves are `Argue.leaves` of the sides `num`, `den` the group's
-  sumcheck reads, one slot per interaction and `0 / 1` on the slots no interaction uses
-  (`placed_leaves`, a `Gkr.Placed`). On the true roots, the verifier's check that the outputs'
-  ratios add up to zero is the LogUp check on the witness's leaves (`hglobal_of_placed`).
+* **The padding.** If the sides `num`, `den` the group's sumcheck reads hold one interaction
+  per slot and `0 / 1` on the slots no interaction uses, the whole trees `Argue.leaves` hold the
+  fractions (`placed_leaves`, a `Gkr.Placed`). This is a result on its own: `EndToEnd.block_e2e`
+  takes `Gkr.Placed` on each chunk's leaves and `Chunks.Padded` as hypotheses instead, and on
+  the true roots the check on the outputs is LogUp there (`Group.passes_of_check`,
+  `EndToEnd.global_passes`).
 * **The rows.** The Rust tables of the groups cover the witness by row and by component
   (`Covers`): every row of a witness table with constraints is a row of some Rust table of the
   same component, in some group. Unlike `Argue.sound_witness`'s `hcover`, this holds with
@@ -176,22 +178,6 @@ theorem placed_leaves (num den : (t : T) → (Fin (b t) → Bool) → (Fin (n t)
     have h := hpad t (fun i => x (Fin.castAdd (n t) i)) (fun i => x (Fin.natAdd (b t) i))
       fun i hi => hx i (by rw [hi]; exact congrArg (Sigma.mk t) hsplit.symm)
     simpa [Argue.leaves] using h
-
-/-- **The check on the outputs, on the true roots.** If the trees hold the leaves `num i / (z −
-compress α (msg i))`, the verifier's check that the claimed outputs have nonzero denominators
-and ratios adding up to zero is, once the outputs are the true roots, the LogUp check. -/
-theorem hglobal_of_placed [DecidableEq K] [Fintype T] {nv : T → ℕ} {ι : Type} [Fintype ι]
-    (num : ι → K) (msg : ι → List K) (p q : K × K → (t : T) → (Fin (nv t) → Bool) → K)
-    (slot : ι → (t : T) × (Fin (nv t) → Bool))
-    (hplaced : ∀ αz, Gkr.Placed nv (p αz) (q αz) num
-      (fun i => αz.2 - compress αz.1 (msg i)) slot)
-    (αz : K × K) (out : T → K × K)
-    (hcheck : (∀ t, (out t).2 ≠ 0) ∧ ∑ t, (out t).1 / (out t).2 = 0)
-    (htrue : ∀ t, out t = Gkr.root (nv t) (p αz t) (q αz t)) :
-    Passes num msg αz.1 αz.2 := by
-  refine (Gkr.passes_iff_rootsCheck (hplaced αz)).2 ?_
-  simp only [Gkr.RootsCheck, ← htrue]
-  exact hcheck
 
 end Placed
 

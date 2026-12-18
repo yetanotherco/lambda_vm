@@ -513,10 +513,10 @@ Seven more files put the pieces together:
   (`group_sound`).
 - `BlockWitness.lean`: the block on a Clean witness. Each interaction is in
   the global class or one group's local class; if every class balances, the
-  witness does (`balanced_of_classes`). The trees' leaves are the group
-  sumcheck's sides, one slot per interaction and `0/1` elsewhere
-  (`placed_leaves`), so on the true roots the check on the outputs is LogUp
-  (`hglobal_of_placed`). The Rust tables cover the witness by row and by
+  witness does (`balanced_of_classes`). Sides with one slot per interaction
+  and `0/1` elsewhere give `Gkr.Placed` on the whole trees
+  (`placed_leaves`, on its own: `EndToEnd` takes `Placed` per chunk as a
+  hypothesis). The Rust tables cover the witness by row and by
   component (`Covers`), which holds with several groups, split chips, tables
   Rust omits when empty and BITWISE (no constraints). `witness_block_sound`:
   if the witness does not satisfy `witness.Constraints` and
@@ -550,7 +550,9 @@ Seven more files put the pieces together:
   `eqLookup` or `LtStaged` uses Clean's lookups (`hlookups`), and both fit
   under the statement checks for counted pulls (`TableBound`, with `2^20 +
   2^20 + 6` and `14` interactions per row set; `eqLookup_fitsUpTo`,
-  `ltStaged_fitsUpTo`).
+  `ltStaged_fitsUpTo`). These bound Clean's heights; `spec_e2e` bounds the
+  interactions by Rust's tree leaves instead (`leafCount`), since Clean has
+  one table per component and Rust several per chip.
 
 Signs follow Rust (`multilinear_logup.rs`): `+` for a sender, `−` for a
 receiver. `lean_diff` pairs a Rust sender with a Clean pull, so a leaf's

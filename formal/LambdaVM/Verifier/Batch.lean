@@ -85,6 +85,29 @@ theorem card_pairs_zero_le [Fintype K] {A : ℕ} (p q : Fin A → K)
     Sum.elim_inr] at hmu ⊢
   rw [← hmu, sum_add_distrib]
 
+omit [Field K] in
+/-- Table `t`'s rule `o` at the power `s · t + r o`: distinct rules of distinct tables get
+distinct powers, if the rules' offsets `r` are distinct and below the stride `s`. -/
+lemma stride_injective {T s : ℕ} {R : Type} (r : R → ℕ) (hr : Function.Injective r)
+    (hrs : ∀ o, r o < s) : Function.Injective fun x : Fin T × R => s * (x.1 : ℕ) + r x.2 := by
+  rintro ⟨t, o⟩ ⟨t', o'⟩ h
+  simp only at h
+  have hs : 0 < s := (Nat.zero_le _).trans_lt (hrs o)
+  have hdiv : ∀ (t : Fin T) (o : R), (s * (t : ℕ) + r o) / s = t := fun t o => by
+    rw [add_comm, Nat.add_mul_div_left _ _ hs, Nat.div_eq_of_lt (hrs o), zero_add]
+  have htt : (t : ℕ) = t' := by rw [← hdiv t o, ← hdiv t' o', h]
+  have hoo : r o = r o' := by rw [htt] at h; omega
+  rw [Fin.ext htt, hr hoo]
+
+omit [Field K] in
+/-- The powers of `T` tables with stride `s` are at most `sT − 1`. -/
+lemma stride_le {T s : ℕ} {R : Type} (r : R → ℕ) (hrs : ∀ o, r o < s) (t : Fin T) (o : R) :
+    s * (t : ℕ) + r o ≤ s * T - 1 := by
+  have h1 := hrs o
+  have h2 : s * ((t : ℕ) + 1) ≤ s * T := Nat.mul_le_mul_left _ t.2
+  rw [mul_add, mul_one] at h2
+  omega
+
 open scoped Classical in
 /-- **The argue combination.** `T` tables with stride `s`: each has its rules `o`, at distinct
 powers `r o < s`, and table `t`'s rule `o` has the value `v_{t,o}` (its constraints' sum or the
@@ -96,22 +119,9 @@ theorem card_rules_zero_le [Fintype K] {T s : ℕ} {R : Type} [Fintype R] (r : R
     (h : ∃ t o, v t o ≠ 0) :
     (univ.filter fun lam : K =>
       ∑ t : Fin T, ∑ o, lam ^ (s * (t : ℕ) + r o) * v t o = 0).card ≤ s * T - 1 := by
-  have he : Function.Injective fun x : Fin T × R => s * (x.1 : ℕ) + r x.2 := by
-    rintro ⟨t, o⟩ ⟨t', o'⟩ h
-    simp only at h
-    have hs : 0 < s := (Nat.zero_le _).trans_lt (hrs o)
-    have hdiv : ∀ (t : Fin T) (o : R), (s * (t : ℕ) + r o) / s = t := fun t o => by
-      rw [add_comm, Nat.add_mul_div_left _ _ hs, Nat.div_eq_of_lt (hrs o), zero_add]
-    have htt : (t : ℕ) = t' := by rw [← hdiv t o, ← hdiv t' o', h]
-    have hoo : r o = r o' := by rw [htt] at h; omega
-    rw [Fin.ext htt, hr hoo]
   obtain ⟨t, o, hv⟩ := h
-  have hbound := card_sum_pow_zero_le _ he (s * T - 1)
-    (fun x => by
-      have h1 := hrs x.2
-      have h2 : s * ((x.1 : ℕ) + 1) ≤ s * T := Nat.mul_le_mul_left _ x.1.2
-      rw [mul_add, mul_one] at h2
-      omega) (fun x => v x.1 x.2) ⟨(t, o), hv⟩
+  have hbound := card_sum_pow_zero_le _ (stride_injective r hr hrs) (s * T - 1)
+    (fun x => stride_le r hrs x.1 x.2) (fun x => v x.1 x.2) ⟨(t, o), hv⟩
   refine le_trans (card_le_card fun lam hlam => ?_) hbound
   simp only [mem_filter, mem_univ, true_and] at hlam ⊢
   rw [← hlam, Fintype.sum_prod_type]

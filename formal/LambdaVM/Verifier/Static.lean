@@ -14,7 +14,8 @@ row of multiplicities, and entry `i` of the static table `slc.table` pushed with
 and a multiplicity column. Row `x` is one leaf of the LogUp trees, with numerator `m x` and the
 message the fixed columns spell at `x` (`committedMsg`). The prover commits the fixed columns
 too; the verifier checks them against its own at the point `r` the constraint sumcheck ends at
-(`check_preprocessed` in `crypto/stark/src/multilinear_block.rs`; `Fixed.lean`).
+(`check_preprocessed` in `crypto/stark/src/multilinear_table.rs`, called from
+`multilinear_block.rs`; `Fixed.lean`).
 
 Here the verifier's own columns spell the static table: row `e i` holds entry `i`, for an
 enumeration `e` of the rows (`hown`). Then:
