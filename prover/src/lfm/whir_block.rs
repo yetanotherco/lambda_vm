@@ -1961,14 +1961,12 @@ impl WhirBlockPlan {
             #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
             let owned = Shapes::build(&refs, &frame.shapes, list)?;
             let key = match &local {
-                Some(local) if local_group => {
-                    Some(class_key(
-                        list,
-                        &refs,
-                        &owned,
-                        &local.digests[starts[g]..starts[g] + list.len()],
-                    ))
-                }
+                Some(local) if local_group => Some(class_key(
+                    list,
+                    &refs,
+                    &owned,
+                    &local.digests[starts[g]..starts[g] + list.len()],
+                )),
                 _ => None,
             };
             Ok((owned, key))
@@ -4530,6 +4528,7 @@ impl<'a> Shapes<'a> {
         planning: BatchedPlanning,
     ) -> Result<GroupClasses, String> {
         let statements = self.statements();
+        let bus_of = |id: u64| math::field::element::FieldElement::<GoldilocksExtension>::from(id);
         let class = |local: bool| -> Result<super::whir_batch::ClassShapes, String> {
             let split =
                 stark::multilinear_table::batched::ClassTables::split(&statements, buses, local);
@@ -4555,10 +4554,10 @@ impl<'a> Shapes<'a> {
                     let all = statements[t].interactions;
                     let laid = &self.buses[t];
                     if laid.len() != all.len()
-                        || laid.iter().zip(all).any(|(shape, i)| {
-                            shape.bus_id
-                                != math::field::element::FieldElement::<GoldilocksExtension>::from(i.bus_id)
-                        })
+                        || laid
+                            .iter()
+                            .zip(all)
+                            .any(|(shape, i)| shape.bus_id != bus_of(i.bus_id))
                     {
                         return Err(format!(
                             "a class's bus: table {t}'s {} laid interactions are not its {}",

@@ -1428,7 +1428,13 @@ pub fn compare_key_plans(
     elf: &[u8],
     statement: BlockStatement<'_>,
     key: &crate::lfm::verifier_key::VerifierKey,
-) -> (Result<(), String>, Result<(), String>, Vec<String>, f64, f64) {
+) -> (
+    Result<(), String>,
+    Result<(), String>,
+    Vec<String>,
+    f64,
+    f64,
+) {
     let format = BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let derive = |roots: PreparedRootsFrom<'_>| {
@@ -1455,13 +1461,7 @@ pub fn compare_key_plans(
         (Ok(a), Ok(b)) => compare_verifier_plans(a, b),
         _ => Vec::new(),
     };
-    (
-        today.map(|_| ()),
-        lean.map(|_| ()),
-        diffs,
-        today_s,
-        lean_s,
-    )
+    (today.map(|_| ()), lean.map(|_| ()), diffs, today_s, lean_s)
 }
 
 /// Level 1's rows by chip both ways on `statement` under the release verifier key `key` and the

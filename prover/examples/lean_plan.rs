@@ -157,7 +157,8 @@ fn main() {
                     .clone();
                 let bytes = std::fs::read(proof).expect("the proof reads");
                 let st = lean_plan::statement_of_published(&bytes).expect("a statement");
-                let (today, lean, diffs, ts, ls) = lean_plan::compare_key_plans(&elf, st.view(), &vk);
+                let (today, lean, diffs, ts, ls) =
+                    lean_plan::compare_key_plans(&elf, st.view(), &vk);
                 let ok = today.is_ok() == lean.is_ok() && diffs.is_empty();
                 if ok {
                     agree += 1;
@@ -171,8 +172,11 @@ fn main() {
                 println!(
                     "KEYPLAN {b} {} today {} lean {} diffs {:?} today_ms {:.1} lean_ms {:.1}",
                     if ok { "AGREE" } else { "DISAGREE" },
-                    today.as_ref().map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
-                    lean.as_ref().map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
+                    today
+                        .as_ref()
+                        .map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
+                    lean.as_ref()
+                        .map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
                     diffs,
                     ts * 1e3,
                     ls * 1e3
@@ -208,8 +212,11 @@ fn main() {
                         println!(
                             "  FAULT {b} [{name}] {} today {} lean {} diffs {:?}",
                             if ok { "AGREE" } else { "DISAGREE" },
-                            today.as_ref().map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
-                            lean.as_ref().map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
+                            today
+                                .as_ref()
+                                .map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
+                            lean.as_ref()
+                                .map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
                             diffs
                         );
                     }
