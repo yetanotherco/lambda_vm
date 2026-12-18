@@ -6,6 +6,15 @@
 //! index), and reports bodies, ROM size, schedule entries, pages, page-terms and per-instance
 //! literals at two granularities: routine (innermost scope) and group (front / group / tail).
 
+// Scratch census tool (test-only): lint relaxations for its analysis loops.
+#![allow(
+    dead_code,
+    clippy::needless_range_loop,
+    clippy::type_complexity,
+    clippy::collapsible_if,
+    clippy::items_after_test_module
+)]
+
 use super::builder::census_hook as hook;
 use super::instr::Instr;
 use math::field::traits::IsPrimeField;
