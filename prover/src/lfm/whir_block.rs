@@ -12292,6 +12292,11 @@ pub(crate) fn kept_roots_for_test() -> usize {
 #[cfg(test)]
 pub(crate) const KEPT_STACKS_FOR_TEST: usize = KEPT_STACKS;
 
+/// Round 3d piece 4: the design-B host verifier's lean plan (a child, to compare against this
+/// plan's fields).
+#[path = "lean_plan.rs"]
+pub mod lean_plan;
+
 #[cfg(test)]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 #[path = "whir_block_words_tests.rs"]
