@@ -33,7 +33,7 @@ pub fn emit_public_balance(
         let _s = super::builder::census_hook::Scope::new("public_word");
         // The index is per word: a literal, never an interned value (whether an interned index
         // is a fresh constant row depends on what the program interned before it).
-        let idx = b.felt_lit(FE::from(word.index as u64));
+        let idx = b.felt_const(FE::from(word.index as u64));
         let idx_term = b.emul_base(powers[0], idx);
         let mut linear = b.eadd(bus, idx_term);
         for (l, lane) in word.lanes.iter().enumerate() {

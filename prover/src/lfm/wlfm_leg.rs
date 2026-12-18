@@ -334,12 +334,8 @@ fn emit_wlfm_leg_digesting(
     let dw = super::edsl::digest_words(b) as usize;
     // Design B: every bus id interned up front, so no table term's body holds a fresh constant
     // row that depends on which table first reads that bus (leg format change).
-    {
-        let _s = super::builder::census_hook::Scope::new("leg_bus_ids");
-        for id in 0..LEG_BUS_IDS {
-            let _ = b.ext_const(&crate::tables::types::FEE::from(id));
-        }
-    }
+    // Bisect arm (a): the bus-id prologue off.
+    let _ = LEG_BUS_IDS;
     let airs = a.airs();
     let refs = airs.air_refs();
     let shapes = a.shapes(&airs);
