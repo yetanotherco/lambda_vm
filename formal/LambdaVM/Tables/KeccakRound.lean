@@ -2,10 +2,7 @@ module
 
 public import LambdaVM.Tables.KeccakRoundCore
 public import LambdaVM.Buses.Keccak
-public import LambdaVM.Tables.Bitwise
 public import LambdaVM.Tables.LocalBytes
-public import LambdaVM.Templates.IsBit
-public import Clean.Air.CountedChannel
 public import Clean.Circuit.Loops
 
 @[expose] public section
@@ -48,12 +45,12 @@ interactions as multisets of functions, so a column or a bus message that disagr
 there. `RowSpec` and `Honest` state what an active row establishes and what the generator
 writes, and `circuit` proves both directions between them.
 
-Soundness: a row that satisfies the 141 constraints and whose 1,011 pulls are answered sends,
-when it is active, one round of Keccak-f[1600] from the state it receives to the state it
-pushes. Completeness: an honest row satisfies the constraints and every pull it makes is
-legal. The Keccak arithmetic is written once, in `rowSpec_of_honest`: soundness derives
-`Honest` from the lookups and applies it, completeness assumes `Honest` and owes the
-constraints instead, so what the two proofs share is that structure and not the lemma.
+Soundness: a row that satisfies the 141 constraints and whose 1,011 pulls are answered takes,
+when it is active, the state it pushes to the state it pulls by one round of Keccak-f[1600].
+Completeness: an honest row satisfies the constraints and every pull it makes is legal. The
+Keccak arithmetic is written once, in `rowSpec_of_honest`: soundness derives `Honest` from the
+lookups and applies it, completeness assumes `Honest` and owes the constraints instead, so
+what the two proofs share is that structure and not the lemma.
 
 The chip is in **no ensemble**, and that is deliberate rather than pending. Its `KECCAK` push
 is answered by `keccak_w.rs`, the sponge, which is not modelled; putting this chip in an
@@ -155,9 +152,9 @@ variable (r : Var Row (F p))
 @[inline] def chiAt (x y b : ℕ) : Expression (F p) := vget r.chi (laneIdx x y b)
 @[inline] def chiAndsAt (x y b : ℕ) : Expression (F p) := vget r.chiAnds (laneIdx x y b)
 
-/-- `rotated_Cxz[x][b]`, the θ rotate-by-1 recombined (`keccak_rnd.rs:341`): the `Cxz_left`
-byte plus, on even bytes, the carry bit of halfword `(b/2 + 3) % 4`. A virtual value; no
-column holds it. -/
+/-- `rotated_Cxz[x][b]`, the θ rotate-by-1 recombined (`cols::cxz_right_bit_for_byte`): the
+`Cxz_left` byte plus, on even bytes, the carry bit of halfword `(b/2 + 3) % 4`. A virtual
+value; no column holds it. -/
 def rotatedCAt (x b : ℕ) : Expression (F p) :=
   if b % 2 = 0 then cxzLeftAt r x b + cxzRightAt r x ((b / 2 + 3) % 4) else cxzLeftAt r x b
 
@@ -283,7 +280,7 @@ def rhoShifts : Vector (Expression (F p)) 100 :=
 
 /-- `LOCAL_BYTE_ALU`, `LOCAL_ARE_BYTES` and the two chip buses, with pulls of multiplicity up to `muMax`.
 `μ` is a bit here, so `pullIf` would do; `Buses/Canonical.lean` is why it is not used. -/
-abbrev ByteAluC : RawChannel (F p) := LocalBytes.LocalByteAlu.counted muMax
+abbrev LocalByteAluC : RawChannel (F p) := LocalBytes.LocalByteAlu.counted muMax
 abbrev KeccakRcC : RawChannel (F p) := KeccakRc.channel.counted muMax
 
 def main (r : Var Row (F p)) : Circuit (F p) Unit := do
@@ -360,6 +357,17 @@ theorem wireToLane_inj {i j : ℕ} (hi : i < 200) (hj : j < 200) (h : wireToLane
   simp only [wireToLane, laneIdx] at h
   rw [hdd i, hdd j] at h
   omega
+
+/-- `laneIdx` is `Keccak.stateCol`: the row's lanes are laid out the way `Buses/Keccak.lean`
+says `cols::start` lays them. -/
+theorem laneIdx_eq_stateCol (x y b : ℕ) : laneIdx x y b = Keccak.stateCol x y b := by
+  simp only [laneIdx, Keccak.stateCol]; omega
+
+/-- `wireToLane` undoes the transpose: the byte at wire position `Keccak.statePos x y b` is
+read from the column of lane `(x, y)`, byte `b`. -/
+theorem wireToLane_statePos {x y b : ℕ} (hy : y < 5) (hb : b < 8) :
+    wireToLane (Keccak.statePos x y b) = laneIdx x y b := by
+  simp only [wireToLane, laneIdx, Keccak.statePos]; omega
 
 set_option maxRecDepth 4000 in
 /-- π's two source bytes are columns of the lane they claim, never out of range. -/
@@ -482,7 +490,9 @@ theorem byteRowIdx_lt {x b : ℕ} (hx : x < 5) (hb : b < 8) : byteRowIdx x b < 4
 theorem cxzRightIdx_lt {x hw : ℕ} (hx : x < 5) (hhw : hw < 4) : cxzRightIdx x hw < 20 := by
   simp only [cxzRightIdx]; omega
 
-/-- Eight byte XORs are one lane XOR. Seven of the nine `LOCAL_BYTE_ALU` groups end here. The
+/-- Eight byte XORs are one lane XOR. Three of the six `LOCAL_BYTE_ALU` groups end here -- the
+parity chain, θ's final XOR and ι; `D` and χ's XOR have a virtual operand (`laneOf_xor_of`), and
+χ's AND is `laneOf_and_of`. The
 byte functions are instantiated before `laneOf` is unfolded: going the other way leaves
 `(fun b => _) 0` redexes that `rw` spends its whole heartbeat budget on. -/
 theorem laneOf_xor {m n k : ℕ} {u : Vector (F p) m} {v : Vector (F p) n} {w : Vector (F p) k}
@@ -602,9 +612,9 @@ theorem dec100 {x y hw : ℕ} (_hx : x < 5) (hy : y < 5) (hhw : hw < 4) :
 
 /-! ### Reading one lookup answer
 
-`LOCAL_BYTE_ALU`'s guarantee is a three-way disjunction over the operation selector. Every pull this
-chip makes names a literal selector, so two of the three branches are refuted once here rather
-than at each of the 808 sites. -/
+`LOCAL_BYTE_ALU`'s guarantee is a two-way disjunction over the operation selector, AND or XOR.
+Every pull this chip makes names a literal selector, so the other branch is refuted once here
+rather than at each of the 808 sites. -/
 
 /-- A `LOCAL_BYTE_ALU[XOR]` answer: both operands are bytes, and the result is their XOR. -/
 theorem byteAlu_xor {a b out : F p}
@@ -647,13 +657,8 @@ theorem byteAlu_and' {a b out : F p} (ha : a.val < 2 ^ 8) (hb : b.val < 2 ^ 8)
 /-- A counted pull is never inactive: `CountUpTo` asks for a multiplicity of at least one, and
 a nonzero natural below `p` is nonzero in the field. This is what lets a padding row owe
 nothing to `KECCAK_RC`, whose answer on `round = 0` is not the zero row. -/
-theorem ne_zero_of_countUpTo {m : F p} (h : CountUpTo muMax m) : m ≠ 0 := by
-  obtain ⟨k, hk1, hk2, rfl⟩ := h
-  have hv : ((k : F p)).val = k :=
-    val_natCast_of_lt_two_pow_40 (by simp only [muMax] at hk2; omega)
-  intro hc
-  rw [hc, ZMod.val_zero] at hv
-  omega
+theorem ne_zero_of_countUpTo {m : F p} (h : CountUpTo muMax m) : m ≠ 0 :=
+  fun hc => not_countUpTo_zero (hc ▸ h)
 
 set_option maxRecDepth 4000 in
 /-- Every round constant is a lane. -/
@@ -909,10 +914,6 @@ theorem thetaBytes {r : Row (F p)} (h : Honest r) {x y : ℕ} (hx : x < 5) (hy :
     ∀ b < 8, vval r.theta (laneIdx x y 0 + b) < 2 ^ 8 := fun b hb => by
   rw [← laneIdx_add]; exact h.thetaByte _ (laneIdx_lt hx hy hb)
 
-theorem chiBytes {r : Row (F p)} (h : Honest r) {x y : ℕ} (hx : x < 5) (hy : y < 5) :
-    ∀ b < 8, vval r.chi (laneIdx x y 0 + b) < 2 ^ 8 := fun b hb => by
-  rw [← laneIdx_add]; exact h.chiByte _ (laneIdx_lt hx hy hb)
-
 theorem chiAndsBytes {r : Row (F p)} (h : Honest r) {x y : ℕ} (hx : x < 5) (hy : y < 5) :
     ∀ b < 8, vval r.chiAnds (laneIdx x y 0 + b) < 2 ^ 8 := fun b hb => by
   rw [← laneIdx_add]; exact h.chiAndsByte _ (laneIdx_lt hx hy hb)
@@ -948,10 +949,6 @@ theorem cxz_lane {r : Row (F p)} (h : Honest r) {x : ℕ} (hx : x < 5) : ∀ sta
 theorem cOf_lane {r : Row (F p)} (h : Honest r) {x : ℕ} (hx : x < 5) :
     laneOf r.cxz (cxzIdx x 3 0) = KeccakRoundCore.cOf r.inState x :=
   h.cxz_lane hx 3 (by norm_num)
-
-theorem cxzLeftBytes {r : Row (F p)} (h : Honest r) {x : ℕ} (hx : x < 5) :
-    ∀ b < 8, vval r.cxzLeft (byteRowIdx x 0 + b) < 2 ^ 8 := fun b hb => by
-  rw [← byteRowIdx_add]; exact h.cxzLeftByte _ (byteRowIdx_lt hx hb)
 
 /-- `C[x]` is a lane. -/
 theorem cOf_lt {r : Row (F p)} (h : Honest r) {x : ℕ} (hx : x < 5) :
@@ -1251,7 +1248,7 @@ end Honest
 
 /-- **What an active row establishes.** The round index is below 32 -- a conclusion, not a
 premise, because the chip pulls `KECCAK_RC[round]` and that channel has rows for no other --
-and the state it sends is one Keccak-f[1600] round of the state it receives. Rounds 24 to 31
+and the state it pulls is one Keccak-f[1600] round of the state it pushes. Rounds 24 to 31
 are `KECCAK_RC`'s padding rows, which can answer (see `Tables/KeccakRc.lean`): for them the
 round is the permutation with a zero constant, since `rcOf` is `0` there. That a 25th round
 never reaches the output is the job of whatever counts the rounds, not of this row.
@@ -1259,7 +1256,7 @@ never reaches the output is the job of whatever counts the rounds, not of this r
 Nothing is assumed of the `start` bytes. They are free witness, but every one of them enters
 a `LOCAL_BYTE_ALU[XOR]` lookup (lanes `y = 0` and `y = 1` through the parity chain's first stage,
 the rest through θ's final XOR), and `LOCAL_BYTE_ALU`'s operands are bytes, so their range is a
-conclusion too, and so is that of the `chi` and `iota` bytes the chip pushes. They are stated:
+conclusion too, and so is that of the `chi` and `iota` bytes the chip pulls. They are stated:
 `inState` and `outState` are lanes read from those bytes, so without the ranges the lane
 equation would not pin the 200 bytes on the `KECCAK` wire. That is what makes
 `Buses/Keccak.lean`'s `Guarantees = True` harmless: the chip owes nothing to its puller and
@@ -1280,7 +1277,7 @@ theorem rowSpec_of_honest {r : Row (F p)} (h : Honest r) : RowSpec r := fun hmu 
 
 /-! ## The circuit
 
-Soundness turns the fourteen hypotheses `circuit_norm` leaves into `Honest`, and
+Soundness turns the thirteen hypotheses `circuit_norm` leaves into `Honest`, and
 `rowSpec_of_honest` does the rest. The extraction is one `have` per interaction group: the
 group is walked by a raw index, so each fact is read back by instantiating that index at the
 entry the decoders above name, and `vval_eq` carries a committed column across `eval`. -/
@@ -1293,10 +1290,10 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
   Spec r _ _ := RowSpec r
   ProverAssumptions r _ _ := Honest r
   channelsWithRequirements :=
-    [Keccak.channelC, ByteAluC, KeccakRcC, LocalBytes.LocalAreBytes.toRaw]
+    [Keccak.channelC, LocalByteAluC, KeccakRcC, LocalBytes.LocalAreBytes.toRaw]
 
   requirementsChannelsLawful input_var i₀ := by
-    simp only [circuit_norm, main, Keccak.channelC, ByteAluC, KeccakRcC,
+    simp only [circuit_norm, main, Keccak.channelC, LocalByteAluC, KeccakRcC,
       LocalBytes.LocalByteAlu, LocalBytes.LocalAreBytes, LocalBytes.localAreBytes, isBit,
       Keccak.channel, KeccakRc.channel]
     intro channel h
@@ -1312,17 +1309,11 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     have hmu : IsBool (ProvableStruct.eval env input_var).mu := mul_one_sub_eq_zero_iff.mp hmub
     refine ⟨?_, fun _ => trivial, ?_⟩
     swap
-    · rcases hmu with h0 | h1
-      · exact Or.inl h0
-      · exact Or.inr (countUpTo_of_ne_zero_of_val_le (by rw [h1]; exact one_ne_zero)
-          (by rw [h1, val_one_eq]; simp only [muMax]; omega))
+    · exact eq_zero_or_countUpTo hmu
     -- the active row
     intro hne'
     have hcount : CountUpTo muMax (ProvableStruct.eval env input_var).mu :=
-      countUpTo_of_ne_zero_of_val_le hne'
-        (by rcases hmu with h | h
-            · exact absurd h hne'
-            · rw [h, val_one_eq]; simp only [muMax]; omega)
+      countUpTo_of_eq_one (hmu.resolve_left hne')
     -- each committed column, carried across `eval`
     have Est : ∀ i, vval (ProvableStruct.eval env input_var).start i
       = (Expression.eval env (vget input_var.start i)).val := fun i => vval_eq env input_var.start i
