@@ -1811,6 +1811,13 @@ pub(crate) fn emit_shift_claims(
     );
     let n_next = shape.chain_vars() - bound;
     assert!(n_next >= 1, "a successor has a variable left");
+    super::builder::census_hook::note(|| {
+        format!(
+            "shift r{r} q{} depth{depth} next{n_next} vars{}",
+            folds.len(),
+            shape.chain_vars()
+        )
+    });
     let gamma = transcript.sample_ext(b);
     #[cfg(test)]
     chain_draws::ext(gamma);
@@ -1851,6 +1858,14 @@ pub fn emit_shift_weight(
     let Some(first) = shift.iter().map(|(_, _, bound)| *bound).min() else {
         return weight;
     };
+    super::builder::census_hook::note(|| {
+        let points: Vec<usize> = shift.iter().map(|(_, p, _)| p.len()).collect();
+        format!(
+            "shiftw claims{} first{first} alphas{} points{points:?}",
+            shift.len(),
+            alphas.len()
+        )
+    });
     // `(1 − α_i, 2α_i − 1)` for every challenge a claim reads.
     let prepared: Vec<(Ext, Ext)> = alphas[first..]
         .iter()

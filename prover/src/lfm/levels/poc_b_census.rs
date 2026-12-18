@@ -246,7 +246,10 @@ pub(super) fn marked<T>(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
+    // The census keeps the leg's marks (design B's two-card leaf paging would take them).
+    crate::lfm::whir_block::CENSUS_KEEPS_MARKS.with(|c| c.set(true));
     let r = emit();
+    crate::lfm::whir_block::CENSUS_KEEPS_MARKS.with(|c| c.set(false));
     hook::ON.with(|o| o.set(false));
     let counted = hook::N.with(|n| n.get());
     let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));

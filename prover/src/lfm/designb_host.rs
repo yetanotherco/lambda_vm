@@ -50,6 +50,8 @@ thread_local! {
     static LAST_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The last emitted plan's prepared roots (per stack, in plan order).
     static PREP_ROOTS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The last emitted plan's prepared stacks (a report, [`prep_dump`]).
+    static PREP_DUMP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 const W_LOCAL: u32 = 0;
 const W_B3: u32 = 1;
@@ -141,6 +143,14 @@ pub(crate) struct Body {
 impl Body {
     pub(crate) fn cells(&self) -> usize {
         self.cst.iter().map(|c| c.len()).sum()
+    }
+
+    /// A body's size line (a census report): instructions, words, value slots, rows per chip.
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "#{} words {} (values from {}) rows {:?}",
+            self.n_instrs, self.n_words, self.val0, self.rows
+        )
     }
 }
 
@@ -432,6 +442,17 @@ impl H2 {
 /// any other opens a slot whose word is the address. Slots by first appearance, recorded in `ext`
 /// on the first call; the offsets are part of the body.
 #[allow(clippy::too_many_arguments)]
+/// Keys of the Pack lanes' outside reads in [`relocate`]'s slots (above every address).
+const LANE_KEYS: u64 = u64::MAX;
+
+/// Every Pack lane its own word at every read ([`relocate`]); `DBH_LANE_SHARED=1` keeps
+/// today's rule (a lane shares the word of a cell read before it; the zero cell and release
+/// constants absolute), the A/B arm.
+fn lane_words() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("DBH_LANE_SHARED").is_ok_and(|v| v == "1"))
+}
+
 fn relocate(
     seg: &[Instr],
     wr: &[u64],
@@ -444,6 +465,12 @@ fn relocate(
 ) -> Vec<Instr> {
     let mut out = seg.to_vec();
     let any = merge_any();
+    // A Pack lane read from outside the body is a word at every read: one word a lane, never
+    // joined into a run and never shared with another lane that reads the same cell (the zero
+    // cell or a release constant included), so a body is the same whichever of its lanes happen
+    // to read one cell (a BLAKE3 block's absorbed lanes depend on the data). Each lane's key in
+    // `slots` is its ordinal below `LANE_KEYS`, so both passes of [`derive`] give it the same word.
+    let mut lanes = 0u64;
     for ins in &mut out {
         // A pack's lanes never join a run: each lane is a word of its own, so a body does not
         // follow where its producers happened to allocate (the BLAKE2b blocks' stream lanes).
@@ -456,6 +483,15 @@ fn relocate(
             let before = std::mem::replace(&mut prev[gi], a);
             x.0 = if wr.binary_search(&a).is_ok() {
                 L0 + dl + (a - a_lo)
+            } else if lone && lane_words() {
+                let key = LANE_KEYS - lanes;
+                lanes += 1;
+                let (k, off) = *slots.entry(key).or_insert_with(|| {
+                    ext.push(a);
+                    ((ext.len() - 1) as u64, 0)
+                });
+                assert!(k < (1 << 18), "outside slots");
+                X0 + dx + k * SPAN + off
             } else if a == 0 || absolute.get(a as usize).copied().unwrap_or(false) {
                 a
             } else {
@@ -634,6 +670,7 @@ fn emit(
         false,
     )?;
     let plan_s = t.elapsed().as_secs_f64();
+    PREP_DUMP.with(|d| *d.borrow_mut() = prep_dump(&plan, statement, None));
     // The base proof's prepared (fixed) columns: what binding their roots costs the host.
     let split = super::whir_block::take_plan_split().unwrap_or_default();
     let names = plan.table_names();
@@ -752,6 +789,144 @@ pub(crate) fn schedule_of(
     )
 }
 
+#[cfg(test)]
+/// Design B release key, two cards: the schedules of a statement's range leaves under the leaf map
+/// `map` (the two-card verifier's plan, `cluster_levels::cluster_plan_from`; each leaf in emission
+/// order with its census scopes, as `cluster_levels::paged_leaf_digest` pages it), their bodies
+/// added to `rom`, the plan's prepared roots in `PREP_ROOTS`, and a dump of its prepared stacks.
+pub(crate) fn schedule_range_leaves(
+    elf: &[u8],
+    statement: &crate::block_whir::OwnedBlockStatement,
+    map: &super::cluster_levels::LeafMap,
+    rom: &Rom,
+    mask: &[Vec<bool>; NUM_CHIPS],
+) -> Result<(Vec<Derived>, String), String> {
+    use crate::block_whir::BlockFormat;
+    let format = BlockFormat::DEFAULT;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    let plan = super::cluster_levels::cluster_plan_from(
+        elf.into(),
+        &opts,
+        &format,
+        statement.view(),
+        super::whir_block::PreparedRootsFrom::Commit,
+        Some(map),
+    )?;
+    let roots: Vec<Vec<u8>> = plan
+        .prepared()
+        .iter()
+        .flat_map(|p| p.roots.iter().map(|c| c.to_vec()))
+        .collect();
+    let dump = prep_dump(&plan, statement, Some(map.as_bytes()));
+    PREP_DUMP.with(|d| *d.borrow_mut() = dump.clone());
+    let mut out = Vec::new();
+    for leaf in 0..map.num_leaves() {
+        let (program, census) = super::cluster_levels::range_leaf_census(&plan, leaf)?;
+        let release_pos = release_mark(&census)?;
+        hook::NOTES.with(|m| m.borrow_mut().clear());
+        out.push(schedule_of_program_notes(
+            program.instrs,
+            &census,
+            release_pos,
+            (0.0, 0.0),
+            rom,
+            mask,
+            true,
+            &[],
+        )?);
+    }
+    PREP_ROOTS.with(|r| *r.borrow_mut() = roots);
+    Ok((out, dump))
+}
+
+#[cfg(test)]
+/// A plan's prepared stacks: per stack its group (and leaf, under a map), its tables (name / vars
+/// / prefix) and its roots' first bytes; then the statement's group count and the map.
+pub(crate) fn prep_dump(
+    plan: &super::whir_block::WhirBlockPlan,
+    statement: &crate::block_whir::OwnedBlockStatement,
+    map: Option<&[u8]>,
+) -> String {
+    let names = plan.table_names();
+    let stacks: Vec<String> = plan
+        .prepared()
+        .iter()
+        .map(|p| {
+            let tabs: Vec<String> = p
+                .tables
+                .iter()
+                .zip(&p.vars)
+                .map(|(&(_, air, prefix), v)| {
+                    format!(
+                        "{}/{v}/{prefix}",
+                        names.get(air).map_or("?", |n| n.as_str())
+                    )
+                })
+                .collect();
+            let roots: Vec<String> = p
+                .roots
+                .iter()
+                .map(|c| c.iter().take(6).map(|b| format!("{b:02x}")).collect())
+                .collect();
+            format!(
+                "g{}{} [{}] roots {}",
+                p.group,
+                map.map_or(String::new(), |m| format!("@L{}", m[p.group])),
+                tabs.join(" "),
+                roots.join(",")
+            )
+        })
+        .collect();
+    let leaves: String = map.map_or("-".into(), |m| {
+        let mut v = vec![0usize; m.iter().map(|&x| x as usize + 1).max().unwrap_or(0)];
+        for &x in m {
+            v[x as usize] += 1;
+        }
+        format!("{v:?}")
+    });
+    let groups: Vec<String> = statement
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(g, tabs)| {
+            let t: Vec<String> = tabs
+                .iter()
+                .map(|&i| {
+                    format!(
+                        "{}/{}",
+                        names.get(i as usize).map_or("?", |n| n.as_str()),
+                        statement
+                            .table_num_vars
+                            .get(i as usize)
+                            .copied()
+                            .unwrap_or(255)
+                    )
+                })
+                .collect();
+            format!(
+                "g{g}{}[{}]",
+                map.map_or(String::new(), |m| format!("@L{}", m[g])),
+                t.join(" ")
+            )
+        })
+        .collect();
+    format!(
+        "groups {} map leaves {leaves} split {:?} | stacks {}: {} || GROUPS {}",
+        statement.groups.len(),
+        statement.split,
+        stacks.len(),
+        stacks.join(" | "),
+        groups.join(" ")
+    )
+}
+
+#[cfg(test)]
+/// The last schedule's census notes (distinct texts), for a census that collects the shapes a
+/// release grid emits.
+pub(crate) fn last_notes() -> Vec<String> {
+    LAST_NOTES.with(|l| l.borrow().clone())
+}
+
 fn release_mark(marks: &[(usize, &'static str, bool)]) -> Result<usize, String> {
     Ok(marks
         .iter()
@@ -796,6 +971,13 @@ pub(crate) fn schedule_of_program(
     mask: &[Vec<bool>; NUM_CHIPS],
     hier: bool,
 ) -> Result<Derived, String> {
+    let notes = hook::NOTES.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    LAST_NOTES.with(|l| {
+        let mut v: Vec<String> = notes.iter().map(|n| n.1.clone()).collect();
+        v.sort();
+        v.dedup();
+        *l.borrow_mut() = v;
+    });
     schedule_of_program_notes(
         instrs,
         marks,
@@ -804,7 +986,7 @@ pub(crate) fn schedule_of_program(
         rom,
         mask,
         hier,
-        &[],
+        &notes,
     )
 }
 
@@ -962,7 +1144,11 @@ fn schedule_of_program_notes(
                         v[0]
                     },
                     note_at(lo)
-                ),
+                ) + &if body.n_instrs <= 6 {
+                    format!(" INSTRS {:?}", &instrs[lo..hi])
+                } else {
+                    String::new()
+                },
             ));
             new_ids.lock().unwrap().push(h);
             r.insert(h, Some(Arc::new(body)));
@@ -2132,7 +2318,10 @@ pub(crate) fn page_compiled(
 /// PoC (two cards, deferred paging): `program` paged by `order` into a new program: its
 /// instructions copied, every chip's real rows taken through the order by
 /// `compiler::join_slices_paged`'s rule (a chip the order does not cover, or of no width, kept).
-pub(crate) fn paged_copy(program: &compiler::LfmProgram, order: &[Vec<u32>]) -> compiler::LfmProgram {
+pub(crate) fn paged_copy(
+    program: &compiler::LfmProgram,
+    order: &[Vec<u32>],
+) -> compiler::LfmProgram {
     let arr = program.groups.as_array();
     let paged: Vec<compiler::ColumnGroup> = arr
         .into_par_iter()
@@ -2182,12 +2371,15 @@ pub(crate) fn inverse(order: &[Vec<u32>]) -> Vec<Vec<u32>> {
         .map(|o| {
             let mut inv = vec![0u32; o.len()];
             let at = inv.as_mut_ptr() as usize;
-            o.par_iter().enumerate().with_min_len(1 << 14).for_each(|(i, &e)| {
-                assert!((e as usize) < o.len());
-                // SAFETY: `o` is a permutation of 0..len, so every write is in bounds and the
-                // writes are to distinct cells.
-                unsafe { *(at as *mut u32).add(e as usize) = i as u32 };
-            });
+            o.par_iter()
+                .enumerate()
+                .with_min_len(1 << 14)
+                .for_each(|(i, &e)| {
+                    assert!((e as usize) < o.len());
+                    // SAFETY: `o` is a permutation of 0..len, so every write is in bounds and the
+                    // writes are to distinct cells.
+                    unsafe { *(at as *mut u32).add(e as usize) = i as u32 };
+                });
             inv
         })
         .collect()
@@ -2465,6 +2657,45 @@ pub(crate) mod tests {
         let mut s = f.statement;
         s.split = None;
         s
+    }
+
+    /// A job file's statement and, for a two-card range file, its leaf map.
+    fn statement_and_map(
+        path: &std::path::Path,
+    ) -> (
+        crate::block_whir::OwnedBlockStatement,
+        Option<super::super::cluster_levels::LeafMap>,
+    ) {
+        let bytes = std::fs::read(path).expect("proof file");
+        use crate::lfm::levels_file::BlockLevelsFile as F;
+        if let Ok((c, f)) = F::from_range_published(&bytes, None) {
+            let map = super::super::cluster_levels::range_file_map(
+                f.statement.groups.len(),
+                &f.last_level,
+                c,
+            )
+            .expect("the range file's leaf map");
+            return (f.statement, Some(map));
+        }
+        (statement_of(path), None)
+    }
+
+    /// A job's level-1 programs scheduled against `rom`: a one-card file's closed level 1, or a
+    /// two-card range file's range leaves (its own leaf map); and the plan's prepared stacks.
+    fn close_job(
+        elf: &[u8],
+        path: &std::path::Path,
+        rom: &Rom,
+        mask: &[Vec<bool>; NUM_CHIPS],
+    ) -> (Vec<Derived>, String) {
+        let (st, map) = statement_and_map(path);
+        match map {
+            None => (
+                vec![schedule_of(elf, &st, rom, mask, true).expect("schedule_of")],
+                PREP_DUMP.with(|d| d.borrow().clone()),
+            ),
+            Some(map) => schedule_range_leaves(elf, &st, &map, rom, mask).expect("range leaves"),
+        }
     }
 
     pub(crate) struct Out {
@@ -3397,6 +3628,59 @@ pub(crate) mod tests {
         synth_full(elf, rows, alone, runtime, private, 0)
     }
 
+    thread_local! {
+        /// [`synth_full`] states the two-card form ([`two_card_groups`]).
+        static TWO_CARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Two cards: the group holding DECODE in the order the two-card files state their terminal
+    /// range's page group (every file of the fleet): the ELF's PAGE_W pages, then DECODE, then the
+    /// rest, each in AIR order. Its prepared stack (PAGE_W..., DECODE) is the two-card root; the
+    /// one-card planners put DECODE first.
+    fn two_card_groups(mut groups: Vec<Vec<u32>>, names: &[String]) -> Vec<Vec<u32>> {
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g.iter().any(|&i| names[i as usize] == "DECODE"))
+        {
+            g.sort();
+            g.sort_by_key(|&i| {
+                let n = &names[i as usize];
+                if n.starts_with("PAGE_W") {
+                    0
+                } else if n == "DECODE" {
+                    1
+                } else {
+                    2
+                }
+            });
+        }
+        groups
+    }
+
+    /// The default two-card leaf map of `groups` groups: the first half of the groups to leaf 0,
+    /// the rest (the page group last) to leaf 1.
+    fn two_card_map(groups: usize) -> Result<super::super::cluster_levels::LeafMap, String> {
+        let bytes: Vec<u8> = (0..groups).map(|g| u8::from(g >= groups / 2)).collect();
+        super::super::cluster_levels::LeafMap::decode(&bytes, groups)
+    }
+
+    /// The one level-1 program's schedule of several (a two-card statement's range leaves).
+    fn merge_derived(ds: Vec<Derived>) -> Result<Derived, String> {
+        let mut d = ds
+            .into_iter()
+            .reduce(|mut a, b| {
+                a.instrs.extend(b.instrs);
+                a.new_bodies += b.new_bodies;
+                a.new_instrs += b.new_instrs;
+                a.new_by.extend(b.new_by);
+                a.new_detail.extend(b.new_detail);
+                a
+            })
+            .ok_or("no level-1 program")?;
+        d.new_by.sort_by_key(|x| std::cmp::Reverse(x.2));
+        Ok(d)
+    }
+
     /// The synthetic statement builder. `gov`: groups the governance's slot classes admit (the
     /// page and fixed tables in one P group, every other table in an F group of its own,
     /// height-descending), instead of the prover's contiguous packing.
@@ -3451,120 +3735,137 @@ pub(crate) mod tests {
                 private,
                 &call_list,
                 |airs, shapes| {
-                    let config = format.chain_config(shapes);
-                    let refs = airs.air_refs();
-                    halt.set(refs.iter().position(|a| a.name() == "HALT"));
-                    if gov == 2 {
-                        // Route 2's slot planner: full K / C / E groups, packed tail groups, the
-                        // page group; groups in the canonical class order.
-                        use crate::block_whir::slot_plan::{
-                            CAP, CLASS_ORDER, MAXP, Tab, class_of, kind_of, pack_rest, split,
-                        };
-                        let tabs: Vec<Tab> = (0..shapes.len())
-                            .map(|i| Tab {
-                                air: i,
-                                kind: kind_of(refs[i].name()),
-                                width: shapes[i].0,
-                                vars: shapes[i].1,
-                            })
-                            .collect();
-                        let (_, rest, full_groups) = split(&tabs);
-                        let (tail, pages) = pack_rest(&rest, CAP, MAXP).expect("the slot plan");
-                        let mut gs: Vec<Vec<u32>> = full_groups
-                            .iter()
-                            .chain(tail.iter())
-                            .map(|g| g.iter().map(|t| t.air as u32).collect())
-                            .collect();
-                        let lb = (
-                            "LOCAL_BYTES".to_string(),
-                            crate::tables::local_bytes::NUM_ROWS.trailing_zeros() as usize,
-                        );
-                        gs.sort_by_key(|g| {
-                            let mut t: Vec<(String, usize)> = g
-                                .iter()
-                                .map(|&i| (kind_of(refs[i as usize].name()), shapes[i as usize].1))
+                    let names: Vec<String> = airs
+                        .air_refs()
+                        .iter()
+                        .map(|a| a.name().to_string())
+                        .collect();
+                    let groups = (|| -> Vec<Vec<u32>> {
+                        let config = format.chain_config(shapes);
+                        let refs = airs.air_refs();
+                        halt.set(refs.iter().position(|a| a.name() == "HALT"));
+                        if gov == 2 {
+                            // Route 2's slot planner: full K / C / E groups, packed tail groups, the
+                            // page group; groups in the canonical class order.
+                            use crate::block_whir::slot_plan::{
+                                CAP, CLASS_ORDER, MAXP, Tab, class_of, kind_of, pack_rest, split,
+                            };
+                            let tabs: Vec<Tab> = (0..shapes.len())
+                                .map(|i| Tab {
+                                    air: i,
+                                    kind: kind_of(refs[i].name()),
+                                    width: shapes[i].0,
+                                    vars: shapes[i].1,
+                                })
                                 .collect();
-                            if g.iter().any(|&i| {
-                                crate::tables::local_bytes::sends_local(
-                                    refs[i as usize].bus_interactions(),
-                                )
-                            }) {
-                                t.push(lb.clone());
-                            }
-                            let c = class_of(&t, 1).unwrap_or('F');
-                            CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(99)
-                        });
-                        gs.extend(
-                            pages
+                            let (_, rest, full_groups) = split(&tabs);
+                            let (tail, pages) = pack_rest(&rest, CAP, MAXP).expect("the slot plan");
+                            let mut gs: Vec<Vec<u32>> = full_groups
                                 .iter()
-                                .map(|g| g.iter().map(|t| t.air as u32).collect::<Vec<u32>>()),
-                        );
-                        return gs.into_iter().filter(|g| !g.is_empty()).collect();
-                    }
-                    if gov == 1 {
-                        use crate::block_whir::slot_plan::{is_page_or_fixed, kind_of};
-                        let n = shapes.len() as u32;
-                        let mut p: Vec<u32> = (0..n)
-                            .filter(|&i| is_page_or_fixed(&kind_of(refs[i as usize].name())))
-                            .collect();
-                        p.sort_by_key(|&i| std::cmp::Reverse(shapes[i as usize].1));
-                        // Every other table alone, its group's class as the governance reads it
-                        // (a local sender gets LOCAL_BYTES appended after this), groups in the
-                        // canonical class order (K, C, W, E, F, P), height-descending in a class.
-                        use crate::block_whir::slot_plan::{CLASS_ORDER, class_of};
-                        let lb = (
-                            "LOCAL_BYTES".to_string(),
-                            crate::tables::local_bytes::NUM_ROWS.trailing_zeros() as usize,
-                        );
-                        let mut rest: Vec<(usize, std::cmp::Reverse<usize>, u32)> = (0..n)
-                            .filter(|i| !p.contains(i))
-                            .map(|i| {
-                                let air = refs[i as usize];
-                                let mut t = vec![(kind_of(air.name()), shapes[i as usize].1)];
-                                if crate::tables::local_bytes::sends_local(air.bus_interactions()) {
+                                .chain(tail.iter())
+                                .map(|g| g.iter().map(|t| t.air as u32).collect())
+                                .collect();
+                            let lb = (
+                                "LOCAL_BYTES".to_string(),
+                                crate::tables::local_bytes::NUM_ROWS.trailing_zeros() as usize,
+                            );
+                            gs.sort_by_key(|g| {
+                                let mut t: Vec<(String, usize)> = g
+                                    .iter()
+                                    .map(|&i| {
+                                        (kind_of(refs[i as usize].name()), shapes[i as usize].1)
+                                    })
+                                    .collect();
+                                if g.iter().any(|&i| {
+                                    crate::tables::local_bytes::sends_local(
+                                        refs[i as usize].bus_interactions(),
+                                    )
+                                }) {
                                     t.push(lb.clone());
                                 }
                                 let c = class_of(&t, 1).unwrap_or('F');
-                                let rank = CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(99);
-                                (rank, std::cmp::Reverse(shapes[i as usize].1), i)
+                                CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(99)
+                            });
+                            gs.extend(
+                                pages
+                                    .iter()
+                                    .map(|g| g.iter().map(|t| t.air as u32).collect::<Vec<u32>>()),
+                            );
+                            return gs.into_iter().filter(|g| !g.is_empty()).collect();
+                        }
+                        if gov == 1 {
+                            use crate::block_whir::slot_plan::{is_page_or_fixed, kind_of};
+                            let n = shapes.len() as u32;
+                            let mut p: Vec<u32> = (0..n)
+                                .filter(|&i| is_page_or_fixed(&kind_of(refs[i as usize].name())))
+                                .collect();
+                            p.sort_by_key(|&i| std::cmp::Reverse(shapes[i as usize].1));
+                            // Every other table alone, its group's class as the governance reads it
+                            // (a local sender gets LOCAL_BYTES appended after this), groups in the
+                            // canonical class order (K, C, W, E, F, P), height-descending in a class.
+                            use crate::block_whir::slot_plan::{CLASS_ORDER, class_of};
+                            let lb = (
+                                "LOCAL_BYTES".to_string(),
+                                crate::tables::local_bytes::NUM_ROWS.trailing_zeros() as usize,
+                            );
+                            let mut rest: Vec<(usize, std::cmp::Reverse<usize>, u32)> = (0..n)
+                                .filter(|i| !p.contains(i))
+                                .map(|i| {
+                                    let air = refs[i as usize];
+                                    let mut t = vec![(kind_of(air.name()), shapes[i as usize].1)];
+                                    if crate::tables::local_bytes::sends_local(
+                                        air.bus_interactions(),
+                                    ) {
+                                        t.push(lb.clone());
+                                    }
+                                    let c = class_of(&t, 1).unwrap_or('F');
+                                    let rank =
+                                        CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(99);
+                                    (rank, std::cmp::Reverse(shapes[i as usize].1), i)
+                                })
+                                .collect();
+                            rest.sort();
+                            let mut groups: Vec<Vec<u32>> =
+                                rest.into_iter().map(|x| vec![x.2]).collect();
+                            groups.push(p);
+                            return groups;
+                        }
+                        let is_alone = |i: u32| {
+                            let n = refs[i as usize].name();
+                            let f = n.split('[').next().unwrap_or(n);
+                            alone.iter().any(|a| a == f)
+                        };
+                        let order: Vec<u32> =
+                            (0..shapes.len() as u32).filter(|&i| !is_alone(i)).collect();
+                        let ordered: Vec<(usize, usize)> =
+                            order.iter().map(|&i| shapes[i as usize]).collect();
+                        let sizes = stark::multilinear_block::block_groups(
+                            &ordered,
+                            config.format.stack,
+                            format.group_polys,
+                        )
+                        .expect("groups");
+                        let mut at = 0usize;
+                        let mut groups: Vec<Vec<u32>> = sizes
+                            .iter()
+                            .map(|&n| {
+                                let g = order[at..at + n].to_vec();
+                                at += n;
+                                g
                             })
                             .collect();
-                        rest.sort();
-                        let mut groups: Vec<Vec<u32>> =
-                            rest.into_iter().map(|x| vec![x.2]).collect();
-                        groups.push(p);
-                        return groups;
+                        groups.extend(
+                            (0..shapes.len() as u32)
+                                .filter(|&i| is_alone(i))
+                                .map(|i| vec![i]),
+                        );
+                        groups
+                    })();
+                    if TWO_CARD.with(|t| t.get()) {
+                        two_card_groups(groups, &names)
+                    } else {
+                        groups
                     }
-                    let is_alone = |i: u32| {
-                        let n = refs[i as usize].name();
-                        let f = n.split('[').next().unwrap_or(n);
-                        alone.iter().any(|a| a == f)
-                    };
-                    let order: Vec<u32> =
-                        (0..shapes.len() as u32).filter(|&i| !is_alone(i)).collect();
-                    let ordered: Vec<(usize, usize)> =
-                        order.iter().map(|&i| shapes[i as usize]).collect();
-                    let sizes = stark::multilinear_block::block_groups(
-                        &ordered,
-                        config.format.stack,
-                        format.group_polys,
-                    )
-                    .expect("groups");
-                    let mut at = 0usize;
-                    let mut groups: Vec<Vec<u32>> = sizes
-                        .iter()
-                        .map(|&n| {
-                            let g = order[at..at + n].to_vec();
-                            at += n;
-                            g
-                        })
-                        .collect();
-                    groups.extend(
-                        (0..shapes.len() as u32)
-                            .filter(|&i| is_alone(i))
-                            .map(|i| vec![i]),
-                    );
-                    groups
                 },
             )
         }))
@@ -3847,6 +4148,9 @@ pub(crate) mod tests {
     /// One synthetic statement of the release sweep.
     #[derive(Clone, Debug)]
     enum Spec {
+        /// The two-card form of a spec: its page group as the terminal range states it, the
+        /// default two-card leaf map, both range leaves emitted.
+        Two(Box<Spec>),
         /// `kind` at `h` beside the small base mix; `alone`: in a group of its own.
         Kind {
             kind: &'static str,
@@ -3903,6 +4207,12 @@ pub(crate) mod tests {
     ) -> Result<crate::block_whir::OwnedBlockStatement, String> {
         use crate::block_whir::slot_plan::{SLOT_CPU_VARS, SLOT_ECDAS_VARS};
         match *spec {
+            Spec::Two(ref inner) => {
+                TWO_CARD.with(|t| t.set(true));
+                let st = spec_statement(elf, inner);
+                TWO_CARD.with(|t| t.set(false));
+                st
+            }
             Spec::Kind { kind, h, alone } => {
                 let mut rows: Vec<(String, usize, usize)> =
                     BASE.iter().map(|&(f, r)| (f.to_string(), r, 1)).collect();
@@ -4042,6 +4352,11 @@ pub(crate) mod tests {
             }
         }
         specs.extend_from_slice(blocks);
+        // Two cards (`DBH_TWO`, default on): every spec's two-card form too.
+        if !std::env::var("DBH_TWO").is_ok_and(|v| v == "0") {
+            let one: Vec<Spec> = specs.clone();
+            specs.extend(one.into_iter().map(|s| Spec::Two(Box::new(s))));
+        }
         let (a, b, c, d, refused) = run_specs(elf, &specs, rom, mask, workers);
         // A refused all-kinds statement: each kind alone beside the base mix at that height.
         let mut again: Vec<Spec> = Vec::new();
@@ -4104,8 +4419,14 @@ pub(crate) mod tests {
                         }
                         let t = Instant::now();
                         let (r, misses) = with_const_log(|| {
-                            spec_statement(elf, &specs[i])
-                                .and_then(|st| schedule_of(elf, &st, rom, mask, true))
+                            spec_statement(elf, &specs[i]).and_then(|st| match specs[i] {
+                                Spec::Two(_) => {
+                                    let map = two_card_map(st.groups.len())?;
+                                    let (ds, _) = schedule_range_leaves(elf, &st, &map, rom, mask)?;
+                                    merge_derived(ds)
+                                }
+                                _ => schedule_of(elf, &st, rom, mask, true),
+                            })
                         });
                         if r.is_ok() {
                             notes
@@ -4575,11 +4896,15 @@ pub(crate) mod tests {
             );
         }
         // Closure on every job.
+        let dump = std::env::var("DBH_DUMP").is_ok_and(|v| v == "1");
         let tested = run_jobs(&jobs, workers, &|block, elf, path| {
             let local: Rom = Mutex::new(frozen.clone());
-            let (d, misses) = with_const_log(|| {
-                schedule_of(elf, &statement_of(path), &local, &mask, true).expect("schedule_of")
-            });
+            let ((ds, prep), misses) = with_const_log(|| close_job(elf, path, &local, &mask));
+            if dump {
+                println!("DBH DUMP {block}: {prep}");
+            }
+            let legs = ds.len();
+            let d = merge_derived(ds).expect("a level-1 program");
             let outside: Vec<&([u64; 4], String)> = misses
                 .iter()
                 .filter(|m| !enumerated.contains(&m.0))
@@ -4597,7 +4922,7 @@ pub(crate) mod tests {
             let r = PREP_ROOTS.with(|r| r.borrow().clone());
             let roots_in = r.iter().all(|x| roots.contains(x));
             println!(
-                "DBH REL {block}: instrs {} new {} ({} instrs) | roots in key {roots_in} | {}{}",
+                "DBH REL {block}: programs {legs} instrs {} new {} ({} instrs) | roots in key {roots_in} | {}{}",
                 d.instrs.len(),
                 d.new_bodies,
                 d.new_instrs,

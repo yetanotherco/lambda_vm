@@ -87,6 +87,22 @@ pub use verifier::*;
 pub(crate) const ROUTE2_SLOT_GROUPS: bool =
     !cfg!(feature = "blake2b-320") || cfg!(feature = "route2-160");
 
+/// Route 2's slot packing turned off for one prove ([`prove_block_whir_body`]'s group-cap fallback):
+/// a block whose slot plan passes [`BLOCK_MAX_GROUPS`] (SHA-256-heavy blocks: one SHA256 table a
+/// finish group) is proved again with the ordinary cell packing. The groups keep their route-2
+/// labels and canonical order (the verifier derives both from the statement); such a statement is
+/// not route 2's (governance) and takes today's leaf. The prover's choice only: no proof byte of a
+/// block that fits the slot plan moves.
+static SLOT_PACKING_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The packer's group-cap refusal, as its message words it ([`Packer::send`], `PackPlan::closed`).
+const GROUP_CAP_REFUSAL: &str = "groups; this one reached";
+
+/// Whether this prove packs by the slot plan ([`ROUTE2_SLOT_GROUPS`], unless the fallback is on).
+fn slot_packing_on() -> bool {
+    ROUTE2_SLOT_GROUPS && !SLOT_PACKING_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The prover's own choices: none of them is in the proof.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct BlockOptions {
@@ -5048,21 +5064,39 @@ fn prove_block_whir_body(
             "the block prover needs the windowed build (`window_log2`)".into(),
         ));
     };
-    let proof = prove_streamed(
-        parsed.as_ref(),
-        program.elf,
-        private_inputs,
-        1usize << window_log2,
-        proof_options,
-        format,
-        options,
-        deviations,
-        inproc,
-        on_statement,
-        early,
-        on_group,
-        &mut stamps,
-    )?;
+    let prove = |stamps: &mut BlockStamps| {
+        prove_streamed(
+            parsed.as_ref(),
+            program.elf,
+            private_inputs,
+            1usize << window_log2,
+            proof_options,
+            format,
+            options,
+            deviations,
+            inproc,
+            on_statement,
+            early,
+            on_group,
+            stamps,
+        )
+    };
+    let proof = match prove(&mut stamps) {
+        // The group-cap fallback ([`SLOT_PACKING_OFF`]): the slot plan passed the cap, the
+        // ordinary packing may not. A slow path for rare blocks; a block that fits is untouched.
+        Err(e) if slot_packing_on() && e.to_string().contains(GROUP_CAP_REFUSAL) => {
+            eprintln!(
+                "ROUTE2 SLOT FALLBACK: the slot plan passed the group cap ({e}); proving again \
+                 with the ordinary packing"
+            );
+            stamps = BlockStamps::default();
+            SLOT_PACKING_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+            let again = prove(&mut stamps);
+            SLOT_PACKING_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+            again?
+        }
+        other => other?,
+    };
     Ok((proof, stamps))
 }
 
@@ -6149,6 +6183,11 @@ struct SlotBuf<'a> {
     classes: String,
     /// Slot groups sent so far (the machine's `closed` index of the next).
     sent: usize,
+    /// The group-cap choice ([`Packer::slot_past_cap`]) was made (once the run's AIRs are set).
+    decided: bool,
+    /// The group-cap choice left the slot plan: every table but the page group's goes to the
+    /// ordinary packing; the page group stays the slot plan's (its prepared roots the key's).
+    ordinary: bool,
 }
 
 struct SlotItem<'a> {
@@ -6495,6 +6534,21 @@ impl<'a> Packer<'a, '_> {
             self.drain_slots(false)?;
             return Ok(());
         }
+        self.place_main(key, shape, table, counts, place, None)
+    }
+
+    /// The ordinary packing's placement: the main open group, closed when `shape` would take it
+    /// past its budget. `held`: the table's bytes, already in the ledger (a slot item the
+    /// group-cap choice hands back, [`Self::leave_slots`]).
+    fn place_main(
+        &mut self,
+        key: Key,
+        shape: (usize, usize),
+        table: HandoutTable<'a>,
+        counts: Option<LocalCounts>,
+        place: Option<usize>,
+        held: Option<usize>,
+    ) -> Result<(), Error> {
         self.open_shapes.push(shape);
         let polys = stark::multilinear_table::global_layout(&self.open_shapes, self.cap)
             .map_err(|e| Error::Prover(format!("{e:?}")))?
@@ -6504,7 +6558,9 @@ impl<'a> Packer<'a, '_> {
             self.open_shapes.push(shape);
             self.close()?;
         }
-        if let Some(ledger) = self.ledger {
+        if let Some(bytes) = held {
+            self.open_bytes += bytes;
+        } else if let Some(ledger) = self.ledger {
             let bytes = table.bytes();
             // A table of the run's AIR order comes from the rest's layout.
             if let Key::Air(_) = key {
@@ -6883,6 +6939,9 @@ impl<'a> Packer<'a, '_> {
     /// order, once each one's kind is known (a rest table's needs the run's
     /// AIRs); the groups that close are sent. `finish`: every kind must be known.
     fn drain_slots(&mut self, finish: bool) -> Result<(), Error> {
+        if self.slot_past_cap() {
+            self.leave_slots();
+        }
         loop {
             let slot = self.slot.as_mut().expect("slot packing");
             let Some(&id) = slot.pending.first() else {
@@ -6904,6 +6963,18 @@ impl<'a> Packer<'a, '_> {
                 Key::Local(_) => "LOCAL_BYTES".to_string(),
             };
             slot.pending.remove(0);
+            if slot.ordinary && !slot_plan::is_page_or_fixed(&kind) {
+                let item = slot.items[id].take().expect("a pending table is held");
+                self.place_main(
+                    item.key,
+                    item.shape,
+                    item.table,
+                    item.counts,
+                    item.place,
+                    Some(item.bytes),
+                )?;
+                continue;
+            }
             let streamed = matches!(key, Key::Streamed(..));
             let closed = slot.stream.place(id, &kind, shape, streamed);
             let any = !closed.is_empty();
@@ -6915,6 +6986,57 @@ impl<'a> Packer<'a, '_> {
                 self.slot.as_mut().expect("slot packing").last_close = at;
             }
         }
+    }
+
+    /// Route 2's group-cap choice, made once, when the run's AIRs (one per table) are set: whether
+    /// the slot plan must pass [`BLOCK_MAX_GROUPS`]. A lower bound on its finish groups: a finish
+    /// kind with `c` slots a group needs `ceil(n / c)` groups for its `n` tables. The groups sent
+    /// so far, that bound and the page group past the cap: the rest leaves the slot plan.
+    fn slot_past_cap(&mut self) -> bool {
+        let sent = self.group_keys.len();
+        let max = self.max_groups;
+        let Some(slot) = self.slot.as_mut() else {
+            return false;
+        };
+        if slot.decided {
+            return false;
+        }
+        let run_airs = slot.run_airs;
+        let Some(airs) = run_airs.get() else {
+            return false;
+        };
+        slot.decided = true;
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for air in airs.air_refs() {
+            *counts.entry(slot_plan::kind_of(air.name())).or_default() += 1;
+        }
+        let (bound, kind) = slot_plan::finish_groups_floor(&counts);
+        let past = sent + bound + 1 > max;
+        if past {
+            eprintln!(
+                "ROUTE2 SLOT FALLBACK: up front · {sent} groups sent, {kind} alone needs {bound} \
+                 finish groups, past the cap of {max} · the rest packed the ordinary way"
+            );
+        }
+        past
+    }
+
+    /// The rest leaves the slot plan ([`Self::slot_past_cap`]): a fresh slot machine that only
+    /// the page and once-a-block tables reach (its page group, cut at the finish as the slot
+    /// plan's), and every held table, in arrival order, given again to [`Self::drain_slots`],
+    /// which sends the others to the ordinary packing.
+    fn leave_slots(&mut self) {
+        let cap = self.cap.get();
+        let maxp = self.max_polys;
+        let Some(slot) = self.slot.as_mut() else {
+            return;
+        };
+        slot.ordinary = true;
+        slot.stream = slot_plan::SlotStream::new(cap, maxp);
+        slot.sent = 0;
+        slot.pending = (0..slot.items.len())
+            .filter(|&id| slot.items[id].is_some())
+            .collect();
     }
 
     /// Route 2: the slot groups of `ids` (the slot machine's handles), taken
@@ -9868,7 +9990,7 @@ fn prove_streamed_on_host<'a>(
                 format.local_lookups(),
                 own_groups,
             );
-            if ROUTE2_SLOT_GROUPS {
+            if slot_packing_on() {
                 plan.with_slot()
             } else {
                 plan
@@ -10865,7 +10987,7 @@ fn prove_streamed_on_host<'a>(
                                 held: Vec::new(),
                                 item_class: None,
                             }),
-                        slot: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some()))
+                        slot: (slot_packing_on() && (range.is_none() || pair_owner.is_some()))
                             .then(|| SlotBuf {
                                 run_airs,
                                 stream: {
@@ -10884,6 +11006,8 @@ fn prove_streamed_on_host<'a>(
                                 last_close: 0.0,
                                 classes: String::new(),
                                 sent: 0,
+                                decided: false,
+                                ordinary: false,
                             }),
                     };
                 // Off the inline path, the prepared columns wait until the
