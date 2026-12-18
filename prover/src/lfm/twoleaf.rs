@@ -596,10 +596,20 @@ pub(super) fn prove_pair_upper(
     if let Some(tuple) = plan.r2_fixed_program_key("a7-twoleaf-cuts-1", &[]) {
         key.extend_from_slice(&tuple.bytes());
     }
-    let predicted = join_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
+    let predicted = {
+        let mut joins = join_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let hit = joins.remove(&key);
+        // Design A12: on a miss the kept join (another tuple's) is freed now, beside, not when
+        // this proof's join is kept: one join a process is held either way.
+        let old: Vec<JoinEntry> = if hit.is_none() && !super::super::program_cache::evict_old() {
+            joins.drain().map(|(_, e)| e).collect()
+        } else {
+            Vec::new()
+        };
+        drop(joins);
+        super::super::program_cache::drop_beside(old);
+        hit
+    };
     let streaming = predicted.is_some() && stream_wrap;
     // Design A11: on a miss, the join is made beside both leaves' proves from the worker's
     // announced leaf shape, and streams as the hit's does.
@@ -925,8 +935,8 @@ pub(super) fn prove_pair_upper(
                 let whole = take_whole_program(&mut current.program, sizes);
                 let mut joins = join_cache().lock().unwrap_or_else(|e| e.into_inner());
                 // Design A11: one kept join a process (the newest tuple's), as the program cache
-                // holds one leaf program on this route.
-                joins.clear();
+                // holds one leaf program on this route. Design A12: the old one freed beside.
+                let old: Vec<JoinEntry> = joins.drain().map(|(_, e)| e).collect();
                 joins.insert(
                     key,
                     JoinEntry {
@@ -939,6 +949,8 @@ pub(super) fn prove_pair_upper(
                         kept,
                     },
                 );
+                drop(joins);
+                super::super::program_cache::drop_beside(old);
             }
             let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
             let next = goes_on.then(|| {

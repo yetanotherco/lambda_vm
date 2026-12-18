@@ -174,6 +174,24 @@ pub(crate) fn check_out(key: &ProgramKey) -> Option<CachedProgram> {
         return None;
     }
     let mut map = cache().lock().ok()?;
+    // Design A12: under a bound of one (the two-leaf route), a miss evicts the other cached
+    // program now (freed beside), not at this proof's check-in: the old leaf program no longer
+    // sits beside the new one while the new one is emitted, set up and executed (the coordinator's
+    // transient peak).
+    if max_cached() == 1
+        && !evict_old()
+        && !map.get(key).is_some_and(|e| matches!(e.slot, Slot::In(_)))
+    {
+        let others: Vec<ProgramKey> = map
+            .iter()
+            .filter(|(k, e)| *k != key && matches!(e.slot, Slot::In(_)))
+            .map(|(k, _)| *k)
+            .collect();
+        let evicted: Vec<Entry> = others.iter().filter_map(|k| map.remove(k)).collect();
+        drop(map);
+        drop_beside(evicted);
+        return None;
+    }
     let entry = map.get_mut(key)?;
     match std::mem::replace(&mut entry.slot, Slot::Out) {
         Slot::In(cached) => {
@@ -190,6 +208,7 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
     if !on() {
         return;
     }
+    let mut evicted = Vec::new();
     if let Ok(mut map) = cache().lock() {
         let entry = map.entry(key).or_insert_with(Entry::empty);
         entry.slot = Slot::In(Box::new(cached));
@@ -210,9 +229,32 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
             else {
                 break;
             };
-            map.remove(&old);
+            evicted.extend(map.remove(&old));
         }
     }
+    drop_beside(evicted);
+}
+
+/// Design A12 (A/B word, dies after its A/B): `ZF_A12_EVICT_OLD=1` keeps A11's eviction (in
+/// line, at check-in; the join's at its check-in).
+pub(crate) fn evict_old() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| std::env::var("ZF_A12_EVICT_OLD").is_ok_and(|v| v == "1"))
+}
+
+/// Design A12: what a cache evicts is freed on a thread of its own, not on the proof's line (a
+/// leaf program with its setup and prebuild is about 5.7 GiB; the cap of one cost about 0.2 s a
+/// block on Box B when freed in line, just before the leaf's prove).
+pub(crate) fn drop_beside<T: Send + 'static>(evicted: Vec<T>) {
+    if evicted.is_empty() || evict_old() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("cache-evict".into())
+        .spawn(move || drop(evicted));
+    // Never fails in practice; if it does, the evicted entries were moved into the closure and
+    // are freed with it here.
+    drop(spawned);
 }
 
 /// THE SEAM for other per-key artifacts: `value` kept with `key`'s entry (one a type `T`, e.g. an
