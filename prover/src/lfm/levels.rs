@@ -529,7 +529,7 @@ fn poc_plan_chain(
     print(1, &level1.artifacts)?;
     let mut child = child_of_build(plan, level1, 1);
     for index in 2..=MAX_LEVELS {
-        let (program, _) = next_program(&child, index, greedy_lean_tail)?;
+        let (program, _) = next_program_at(&child, index, greedy_lean_tail, stop, last)?;
         let rounds = child.artifacts.rounds;
         let bound = ChainKind::after(&child.artifacts);
         let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
@@ -590,7 +590,7 @@ pub(crate) fn fixed_last_from_prev(
         num_public_words,
         cap_mux,
     };
-    let (program, _) = next_program(&child, index, false)?;
+    let (program, _) = next_program_at(&child, index, false, stop, last)?;
     let pre = prepare_as_level_bound(
         stop,
         index,
@@ -663,7 +663,7 @@ pub(crate) fn fixed_chain_with_final(
     let mut levels = vec![record(&build)];
     for index in 2..=MAX_LEVELS {
         let child = child_of_build(&plan, &build, index - 1);
-        let (program, _) = next_program(&child, index, false)?;
+        let (program, _) = next_program_at(&child, index, false, stop, last)?;
         let rounds = child.artifacts.rounds;
         let kind = ChainKind::after(&child.artifacts);
         if kind != ChainKind::FixedClosing {
@@ -2247,7 +2247,7 @@ fn prepare_next(
     greedy_lean_tail: bool,
     committed: bool,
 ) -> Result<PreparedNext, String> {
-    let (program, marks) = next_program(&child, index, greedy_lean_tail)?;
+    let (program, marks) = next_program_at(&child, index, greedy_lean_tail, stop, last)?;
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = ChainKind::after(&child.artifacts).with_committed_final(committed);
@@ -2255,6 +2255,86 @@ fn prepare_next(
         prepare_level_as(&program, rate, levers, rounds)
     })?;
     Ok((program, pre, marks))
+}
+
+/// PoC (design A6, L2-b, `ZF_A6_L3TAIL=1`): the fixed chain's level 3 under a wrap stop takes
+/// the format's 2^12 lean tail ([`super::b3l_tables::TAIL_LOG`]) in place of the chain's 2^16 one
+/// when the 2^16 shape misses the wrap and the 2^12 shape fits it. A function of the program's
+/// rows and verifier constants (shape only), applied by every maker of a fixed level program
+/// (the prover's driver, the key build and the loader's last level), so both sides derive the
+/// same program. Everything else: [`next_program`]'s. Under `ZF_A5_SHAPES` every level above 1
+/// prints its lean rows.
+pub(super) fn next_program_at(
+    child: &WlfmChild,
+    index: usize,
+    greedy_lean_tail: bool,
+    stop: LevelStop,
+    last: LastLevel,
+) -> Result<(LfmProgram, Vec<u32>), String> {
+    let (program, marks) = next_program(child, index, greedy_lean_tail)?;
+    let kind = ChainKind::after(&child.artifacts);
+    let g = &program.groups;
+    let print = std::env::var_os("ZF_A5_SHAPES").is_some();
+    if print {
+        eprintln!(
+            "A6 LEVEL {index} kind {kind:?} compressions {} b2l {} muxes {} caps {} cap_reads {} tail {:?}",
+            g.b3l.real_rows,
+            g.b2l.real_rows,
+            g.mux.real_rows,
+            g.cap.real_rows,
+            g.cap_read.real_rows,
+            program.lean_tail,
+        );
+    }
+    let on = std::env::var("ZF_A6_L3TAIL").is_ok_and(|v| v == "1");
+    let LevelStop::Wrap { polys } = stop else {
+        return Ok((program, marks));
+    };
+    if !(on && kind.is_fixed() && index == FIXED_DEPTH3_LEVEL) {
+        return Ok((program, marks));
+    }
+    let rounds = child.artifacts.rounds;
+    let fits = |p: &LfmProgram| -> Result<bool, String> {
+        use stark::multilinear_table::global_layout;
+        // As `prepare_as_level_bound` sizes the candidate: the every-level levers (a wrap stop
+        // never knows the last level ahead), the final rate's stack ([`fits_wrap`]).
+        let levers = levers_bound(last, kind, index, false);
+        let shape = super::wlfm::wlfm_shape(
+            &super::wlfm::ProgramRows::of(p),
+            level_rate(),
+            &levers,
+            rounds,
+            super::wlfm::chunk_log(),
+        )?;
+        let shapes = super::wlfm::wlfm_shape_full_shapes(&shape);
+        let stack = super::wlfm::wlfm_config(last.rate, &shapes).format.stack;
+        let max_polys = polys.min(super::wlfm::wlfm_group_polys());
+        let groups = stark::multilinear_block::block_groups(&shapes, stack, max_polys)
+            .map_err(|e| format!("wrap groups: {e:?}"))?;
+        Ok(groups.as_slice() == [shapes.len()]
+            && global_layout(&shapes, stack)
+                .map_err(|e| format!("wrap layout: {e:?}"))?
+                .num_polys()
+                <= max_polys)
+    };
+    if fits(&program)? {
+        if print {
+            eprintln!("A6 L3TAIL level {index}: the 2^16 tail fits the wrap ({polys} polys)");
+        }
+        return Ok((program, marks));
+    }
+    let lean = program
+        .clone()
+        .with_lean_tail(Some(super::b3l_tables::TAIL_LOG));
+    let fits12 = fits(&lean)?;
+    if print {
+        eprintln!(
+            "A6 L3TAIL level {index}: the 2^16 tail misses the wrap ({polys} polys); the 2^{} tail {}",
+            super::b3l_tables::TAIL_LOG,
+            if fits12 { "fits: taken" } else { "misses too: 2^16 kept" }
+        );
+    }
+    Ok((if fits12 { lean } else { program }, marks))
 }
 
 /// The level after `child`'s, level `index`: its program and where its arena's pieces end. Its
@@ -3350,7 +3430,7 @@ pub(super) fn stream_next_level_beside(
     greedy_lean_tail: bool,
     committed: bool,
 ) -> Result<StreamedNext, String> {
-    let (program, marks) = next_program(&child, index, greedy_lean_tail)?;
+    let (program, marks) = next_program_at(&child, index, greedy_lean_tail, stop, last)?;
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = ChainKind::after(&child.artifacts).with_committed_final(committed);

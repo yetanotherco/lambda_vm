@@ -3190,6 +3190,17 @@ pub(crate) fn wlfm_shape(
     })
 }
 
+/// PoC (design A6, L2-b): `(main width, height)` per table of a program's shape
+/// ([`wlfm_shape`]), as [`WlfmArtifacts::shapes`] reads them from the prepared level.
+pub(crate) fn wlfm_shape_full_shapes(shape: &WlfmShape) -> Vec<(usize, usize)> {
+    let airs = WlfmAirs {
+        lfm: whir_lfm_airs(&air_options()),
+        lfm_chunks: shape.lfm_chunks.clone(),
+        b3l: B3lAirs::new(&shape.b3l, &air_options()),
+    };
+    table_shapes(&airs.air_refs(), &shape.table_num_vars)
+}
+
 /// ★ A bound level's prebuild from its program's rows alone
 /// ([`wlfm_shape`]): the artifacts [`prepare_wlfm_built`] derives, without
 /// columns (as [`WlfmArtifacts::without_columns`] holds them) and with no
