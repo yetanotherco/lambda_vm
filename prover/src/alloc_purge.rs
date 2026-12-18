@@ -557,9 +557,44 @@ pub fn purge_now() -> Option<Purge> {
 /// gives them back here.
 pub(crate) fn purge_unless_retained() -> Option<Purge> {
     if !PRESSURE.load(std::sync::atomic::Ordering::Relaxed) && crate::block_whir::retain_room() {
+        KEPT.store(true, std::sync::atomic::Ordering::Release);
         return None;
     }
     purge_now()
+}
+
+/// A boundary kept freed pages ([`purge_unless_retained`]) and no purge has
+/// returned them since.
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A block of at least this many cycles hands the kept pages back once its
+/// workload is known ([`release_kept`]): 2^28, above every ordinary block
+/// (30-200 M) and well under the 2^30-cycle blocks whose peaks reach
+/// 110-170 GiB.
+pub(crate) const KEPT_CYCLES_MAX: u64 = 1 << 28;
+
+/// Before a memory-constrained decision (memory pressure, a table drop, a
+/// streamed chunk refused, a walk over its plan) or once a large block's
+/// workload is known: hand back the pages a boundary kept, if any, and start
+/// the peak resident set again from what is live, so the decision is taken
+/// again on what the block itself holds. Returns whether it purged: the
+/// caller then reads the host again.
+pub(crate) fn release_kept() -> bool {
+    if !KEPT.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return false;
+    }
+    let purge = purge_now();
+    let reset = crate::lfm::levels::reset_peak_rss();
+    if let Some(p) = &purge {
+        eprintln!(
+            "ALLOC KEPT PAGES released {:.3}s · jemalloc resident {:.2} to {:.2} GiB · \
+             peak reset {reset}",
+            p.secs,
+            p.resident_before as f64 / (1u64 << 30) as f64,
+            p.resident_after as f64 / (1u64 << 30) as f64,
+        );
+    }
+    purge.is_some()
 }
 
 /// Reclaim the host allocations of a finished resident job, unless they are
@@ -581,6 +616,8 @@ fn purge_all_arenas() -> Option<Purge> {
 }
 
 fn purge_with(hooks: AllocatorHooks) -> Option<Purge> {
+    // Whatever a boundary kept goes back with this purge.
+    KEPT.store(false, std::sync::atomic::Ordering::Release);
     let resident = || (hooks.stats)().map(|s| s.resident);
     let resident_before = resident()?;
     let t = std::time::Instant::now();
@@ -635,6 +672,21 @@ fn jemalloc_purge_all() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Kept pages go back once: after a release nothing is kept, and any purge
+    /// (the test build's jemalloc) clears the mark.
+    #[test]
+    fn kept_pages_are_released_once_and_any_purge_returns_them() {
+        use std::sync::atomic::Ordering;
+        KEPT.store(true, Ordering::Release);
+        // Another test's purge may return them first: either way, once.
+        let _ = release_kept();
+        assert!(!release_kept(), "nothing kept after a release");
+        KEPT.store(true, Ordering::Release);
+        purge_now().expect("the test build purges");
+        assert!(!KEPT.load(Ordering::Acquire), "a purge returns the kept pages");
+        assert!(!release_kept());
+    }
 
     /// ★ The lib's test harness runs the CLI's compiled allocator options
     /// ([`NEVER_PURGE_CONF`], exported beside `TEST_ALLOC` in `lib.rs`): in a

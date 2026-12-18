@@ -380,22 +380,29 @@ fn the_held_bytes_are_the_resident_set_less_the_allocators_dirty_pages() {
 }
 
 /// A resident prover keeps its freed pages between jobs only while its resident
-/// set is under half the host's target: a one-host pair's two processes then
-/// stay under the target together, and a giant block's high-water is purged.
+/// set is under half the host's target and the host's working set under three
+/// quarters: a one-host pair's two processes leave the next job room, and a
+/// giant block's high-water is purged.
 #[test]
 fn retention_keeps_pages_under_half_the_target_only() {
     use super::retain_under;
     const G: usize = 1 << 30;
     // A 125 GB host: a 116 GiB target less the 10 GiB margin.
     let target = 106 * GIB;
-    // Today's blocks: ~46 GiB held between jobs, kept.
-    assert!(retain_under(Some(46 * G), target));
+    // Today's pair between jobs: ~45 GiB coordinator, ~73 GiB both, kept.
+    assert!(retain_under(Some(46 * G), Some(73 * GIB), target));
     // Just under and at half the target.
-    assert!(retain_under(Some(53 * G - 1), target));
-    assert!(!retain_under(Some(53 * G), target));
-    // A giant block's high-water (110-170 GiB on a large host), purged.
-    assert!(!retain_under(Some(110 * G), 250 * GIB));
+    assert!(retain_under(Some(53 * G - 1), Some(60 * GIB), target));
+    assert!(!retain_under(Some(53 * G), Some(60 * GIB), target));
+    // Each process under half; the host's working set under three quarters
+    // (79.5 GiB) kept, at or over it purged.
+    assert!(retain_under(Some(46 * G), Some(79 * GIB), target));
+    assert!(!retain_under(Some(46 * G), Some(80 * GIB), target));
+    assert!(!retain_under(Some(46 * G), Some(100 * GIB), target));
+    // A giant block's high-water (110-170 GiB) on the largest host (188 GiB).
+    assert!(!retain_under(Some(110 * G), Some(120 * GIB), 178 * GIB));
     // No reading, no target: purge, today's behaviour.
-    assert!(!retain_under(None, target));
-    assert!(!retain_under(Some(G), u64::MAX));
+    assert!(!retain_under(None, Some(GIB), target));
+    assert!(!retain_under(Some(G), None, target));
+    assert!(!retain_under(Some(G), Some(GIB), u64::MAX));
 }
