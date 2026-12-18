@@ -864,7 +864,8 @@ pub(crate) fn schedule_of(
                         for ins in &instrs[lo..hi] {
                             let mut i2 = ins.clone();
                             for_each_addr(&mut i2, &mut |x: &mut Addr| {
-                                if x.0 == 0 || absolute.get(x.0 as usize).copied().unwrap_or(false) {
+                                if x.0 == 0 || absolute.get(x.0 as usize).copied().unwrap_or(false)
+                                {
                                     n += 1;
                                 }
                             });
