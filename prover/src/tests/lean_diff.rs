@@ -2462,3 +2462,74 @@ fn lean_diff_mem_store2w() {
     );
     assert_same("MEM_STORE2W", &report);
 }
+
+/// The three kinds of page table against `PAGE_W.exportBase` and `PAGE_W.exportBlock`, the
+/// bases the model exports at. No constraints and no honest rows: the interactions are the
+/// whole chip.
+#[test]
+fn lean_diff_page_w() {
+    use stark::constraints::builder::EmptyConstraints;
+
+    use crate::tables::page::PageConfig;
+    use crate::tables::page_w::{
+        PageTable, PageTableKind, bus_interactions, cols, page_table_interactions, zero_cols,
+    };
+
+    let page_base = (3u64 << 32) + (1 << 32) - (1 << 18);
+    let interactions = bus_interactions(page_base, false).expect("page");
+    assert_eq!(interactions.len(), 2, "[PAGE_W] two interactions");
+    let report = compare(
+        "PAGE_W",
+        &load_lean("page_w"),
+        &EmptyConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &[],
+    );
+    assert_same("PAGE_W", &report);
+
+    let block_base = (5u64 << 32) + (1 << 32) - (1 << 19);
+    let private = PageTable {
+        kind: PageTableKind::Private,
+        base: block_base,
+        log_pages: 1,
+        first: 0,
+    };
+    let configs: Vec<PageConfig> = (0..2)
+        .map(|k| PageConfig {
+            page_base: block_base + (k << 18),
+            init_values: None,
+            is_private_input: true,
+        })
+        .collect();
+    let interactions = page_table_interactions(&private, &configs).expect("private block");
+    assert_eq!(interactions.len(), 6, "[PAGE_P] six interactions");
+    let report = compare(
+        "PAGE_P",
+        &load_lean("page_p"),
+        &EmptyConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &[],
+    );
+    assert_same("PAGE_P", &report);
+
+    let zero = PageTable {
+        kind: PageTableKind::Zero,
+        ..private
+    };
+    let configs: Vec<PageConfig> = (0..2)
+        .map(|k| PageConfig::zero_init(block_base + (k << 18)))
+        .collect();
+    let interactions = page_table_interactions(&zero, &configs).expect("zero block");
+    assert_eq!(interactions.len(), 2, "[PAGE_Z] two interactions");
+    let report = compare(
+        "PAGE_Z",
+        &load_lean("page_z"),
+        &EmptyConstraints,
+        &interactions,
+        zero_cols::NUM_COLUMNS,
+        &[],
+    );
+    assert_same("PAGE_Z", &report);
+}

@@ -1,0 +1,29 @@
+{"operations":
+ [{"interact":
+   {"multiplicity": {"value": 1, "type": "const"},
+    "message":
+    [{"type": "add",
+      "rhs":
+      {"type": "mul", "rhs": {"type": "var", "index": 0}, "lhs": {"value": 8, "type": "const"}},
+      "lhs": {"value": 4294443008, "type": "const"}},
+     {"value": 5, "type": "const"},
+     {"value": 0, "type": "const"},
+     {"value": 0, "type": "const"},
+     {"value": 0, "type": "const"}],
+    "direction": "push",
+    "channel": "MEM_WORD"}},
+  {"interact":
+   {"multiplicity": {"value": 1, "type": "const"},
+    "message":
+    [{"type": "add",
+      "rhs":
+      {"type": "mul", "rhs": {"type": "var", "index": 0}, "lhs": {"value": 8, "type": "const"}},
+      "lhs": {"value": 4294443008, "type": "const"}},
+     {"value": 5, "type": "const"},
+     {"type": "var", "index": 3},
+     {"type": "var", "index": 1},
+     {"type": "var", "index": 2}],
+    "direction": "pull",
+    "channel": "MEM_WORD"}}],
+ "name": "page_z",
+ "columns": 4}

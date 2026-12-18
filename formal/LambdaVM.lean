@@ -50,6 +50,7 @@ public import LambdaVM.Tables.MemLoadW
 public import LambdaVM.Tables.MemStoreW
 public import LambdaVM.Tables.MemLoad2W
 public import LambdaVM.Tables.MemStore2W
+public import LambdaVM.Tables.PageW
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
 public import LambdaVM.Buses.Canonical

@@ -212,6 +212,9 @@ public meta def main : IO Unit := do
   exportCircuit "mem_storew" MEM_STOREW.main
   exportCircuit "mem_load2w" MEM_LOAD2W.main
   exportCircuit "mem_store2w" MEM_STORE2W.main
+  exportCircuit "page_w" (PAGE_W.main PAGE_W.exportBase)
+  exportCircuit "page_p" (PAGE_W.mainPrivate PAGE_W.exportBlock)
+  exportCircuit "page_z" (PAGE_W.mainZero PAGE_W.exportBlock)
   exportCircuit "cpu" (CPU.main CPU.exportProgram (CPU.exportTsBase : F p))
   exportRegisterTrace
   exportBitwise

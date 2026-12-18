@@ -221,3 +221,8 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.MEM_LOAD2W.circuit
 #print axioms LambdaVM.MEM_STORE2W.circuit
 #print axioms LambdaVM.MemWord.next_key
+-- The page tables: a program page, a private-input block and a zero block.
+#print axioms LambdaVM.PAGE_W.circuit
+#print axioms LambdaVM.PAGE_W.privateCircuit
+#print axioms LambdaVM.PAGE_W.zeroCircuit
+#print axioms LambdaVM.PAGE_W.key_ok
