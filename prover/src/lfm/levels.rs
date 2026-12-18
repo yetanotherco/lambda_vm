@@ -4654,6 +4654,9 @@ pub(super) fn prove_block_levels_program(
     use super::executor::{ArenaPiece, StreamedExecution};
     use super::word::LfmWord;
 
+    // The job ends with this call, however it leaves: the cycles it saw
+    // reset ([`crate::alloc_purge::JobEnd`]).
+    let _job_end = crate::alloc_purge::JobEnd::job();
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
     check_stop(stop)?;
@@ -5909,7 +5912,6 @@ pub(super) fn prove_block_levels_program(
     // What the levels freed, back to the OS before the next block's base,
     // unless the process keeps it for that block (under the retention bound).
     times.purges[1] = crate::alloc_purge::purge_unless_retained();
-    crate::alloc_purge::job_done();
     Ok(LevelsRun {
         base_proof,
         base_stamps,

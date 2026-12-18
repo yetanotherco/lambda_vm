@@ -160,6 +160,11 @@ pub const WIDE_ROW_BYTES: u64 = 8 * super::blake2b_round::WIDTH as u64 + (ROW_BY
 /// instead: the constant is kept for every machine.
 pub const BASE_BYTES: u64 = 32 << 30;
 
+/// Rounds from which a block's round tables (1 GiB packed, [`ROW_BYTES`] a
+/// row) admit with the pages a resident prover kept returned first
+/// ([`crate::alloc_purge::purge_kept_before_admission`]): 2^20.
+pub const KEPT_PAGES_ROUNDS: u64 = 1 << 20;
+
 /// The round tables as the builder keeps them until their groups open, and
 /// what the process holds when it asks: what [`admit`] charges.
 #[derive(Clone, Copy, Debug)]

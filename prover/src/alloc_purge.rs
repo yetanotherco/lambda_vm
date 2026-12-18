@@ -603,8 +603,11 @@ fn first_crossing(seen: &std::sync::atomic::AtomicU64, cycles: u64) -> bool {
 /// block this large); that costs a rare block time, never a proof.
 pub(crate) fn note_job_cycles(cycles: u64) {
     if first_crossing(&JOB_CYCLES, cycles) {
+        CROSSING_PURGE.store(true, std::sync::atomic::Ordering::Release);
         std::thread::spawn(move || {
-            if let Some(purge) = gated_purge() {
+            let purge = gated_purge();
+            CROSSING_PURGE.store(false, std::sync::atomic::Ordering::Release);
+            if let Some(purge) = purge {
                 eprintln!(
                     "ALLOC PURGE: job past {cycles} cycles, kept pages returned in {:.3}s · \
                      jemalloc resident {} to {} bytes",
@@ -615,9 +618,69 @@ pub(crate) fn note_job_cycles(cycles: u64) {
     }
 }
 
+/// A crossing's purge is spawned and not yet done ([`note_job_cycles`]).
+static CROSSING_PURGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The job is done: the next starts with no cycles seen.
 pub(crate) fn job_done() {
     JOB_CYCLES.store(0, std::sync::atomic::Ordering::Release);
+}
+
+/// The most guest cycles the job in progress has seen, for a test.
+#[cfg(test)]
+pub(crate) fn job_cycles() -> u64 {
+    JOB_CYCLES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Sets what the job in progress has seen, for a test (no purge).
+#[cfg(test)]
+pub(crate) fn set_job_cycles(cycles: u64) {
+    JOB_CYCLES.store(cycles, std::sync::atomic::Ordering::Release);
+}
+
+/// Ends the job however it leaves (a proof, an error, an unwind): the next
+/// job's first large reading purges again.
+#[must_use]
+pub(crate) struct JobEnd<'a>(&'a std::sync::atomic::AtomicU64);
+
+impl JobEnd<'static> {
+    /// The job in progress.
+    pub(crate) fn job() -> Self {
+        JobEnd(&JOB_CYCLES)
+    }
+}
+
+impl Drop for JobEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A memory-heavy admission (the BLAKE2B round tables' share) is about to read
+/// what the process holds: it must see no kept pages, since guest cycles do
+/// not bound that memory. The job counts as large from here (its boundaries
+/// purge): if no cycle reading crossed yet, this call purges, through the same
+/// gate and on this thread; else it waits until the crossing's purge is done.
+pub(crate) fn purge_kept_before_admission() {
+    if first_crossing(&JOB_CYCLES, KEEP_CYCLES_MAX) {
+        if let Some(purge) = gated_purge() {
+            eprintln!(
+                "ALLOC PURGE: kept pages returned before an admission in {:.3}s · jemalloc \
+                 resident {} to {} bytes",
+                purge.secs, purge.resident_before, purge.resident_after,
+            );
+        }
+    } else {
+        // The crossing's thread may not hold the gate yet: wait for its flag.
+        loop {
+            let gate = KEPT_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            if !CROSSING_PURGE.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            drop(gate);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 /// Purge at a boundary of a resident prover's jobs unless the block noted
@@ -746,6 +809,24 @@ mod tests {
             );
         }
         assert!(!keep_pages(0, Some(u64::MAX), 0, u64::MAX), "no target");
+    }
+
+    /// A job that fails still ends: its guard resets what it saw, so the next
+    /// job's first large reading fires again.
+    #[test]
+    fn a_failed_job_leaves_the_gate_reset() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let seen = AtomicU64::new(0);
+        let job = |seen: &AtomicU64| -> Result<(), String> {
+            let _end = JobEnd(seen);
+            assert!(first_crossing(seen, 2 * KEEP_CYCLES_MAX));
+            let proved: Result<(), String> = Err("the block did not prove".into());
+            proved?;
+            Ok(())
+        };
+        assert!(job(&seen).is_err());
+        assert_eq!(seen.load(Ordering::Acquire), 0);
+        assert!(first_crossing(&seen, KEEP_CYCLES_MAX), "the next job fires");
     }
 
     /// A job's first reading at or past the line purges once, whatever the
