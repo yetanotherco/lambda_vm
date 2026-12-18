@@ -4668,6 +4668,16 @@ mod tests {
                 &k[..k.len().min(60)]
             );
         }
+        // `S2_MACRO_MUTATE=stream`: the first record's structural stream digest, one bit flipped
+        // (every group of its key must then be emitted: a misfit by structure).
+        if std::env::var("S2_MACRO_MUTATE").is_ok_and(|v| v == "stream") {
+            let (k, r) = recs.first_mut().expect("a record to mutate");
+            r.stream[0] ^= 1;
+            println!(
+                "S2X MUTANT: {}'s stream digest, one bit",
+                &k[..k.len().min(60)]
+            );
+        }
         let bytes = macros_bytes(&recs);
         std::fs::write(&out, &bytes).expect("write the macros");
         let m = parse_macros(&bytes).expect("the macros read back");
