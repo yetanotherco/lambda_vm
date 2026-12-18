@@ -15,7 +15,7 @@ unset CUDA_VISIBLE_DEVICES LAMBDA_VM_CARDS || true
 W=/root/zf/designA11; WT=$W/wt
 HEAD=$(git -C $WT rev-parse HEAD 2>/dev/null || cat $WT/.head)
 [ "$HEAD" = "${EXPECT_HEAD:?}" ] || { echo "VERDICT: HEAD $HEAD != $EXPECT_HEAD"; exit 8; }
-CLI=$W/cli-${EXPECT_HEAD:0:9}
+CLI=${CLI_OVERRIDE:-$W/cli-${EXPECT_HEAD:0:9}}  # CLI_OVERRIDE: an older built cli of this lane, for a same-session A/B
 if [ ! -x $CLI ]; then
   (cd $WT && CARGO_TARGET_DIR=$W/tgt-cuda cargo build --release -p cli --features cuda > $W/build-${EXPECT_HEAD:0:9}.log 2>&1) || { echo "VERDICT: build FAIL"; grep -E '^error' -A8 $W/build-${EXPECT_HEAD:0:9}.log | head -40; exit 1; }
   cp $W/tgt-cuda/release/cli $CLI
