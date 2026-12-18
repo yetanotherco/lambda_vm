@@ -775,7 +775,9 @@ pub(crate) fn range_file_map(
 }
 
 /// PoC: wait for the paged program the prebuild thread derives.
-fn wait_paged(slot: &std::sync::OnceLock<Result<LfmProgram, String>>) -> Result<&LfmProgram, String> {
+fn wait_paged(
+    slot: &std::sync::OnceLock<Result<LfmProgram, String>>,
+) -> Result<&LfmProgram, String> {
     loop {
         if let Some(made) = slot.get() {
             return made.as_ref().map_err(|e| e.clone());

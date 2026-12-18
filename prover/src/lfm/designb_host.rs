@@ -857,7 +857,10 @@ pub(crate) fn prep_dump(
                 .iter()
                 .zip(&p.vars)
                 .map(|(&(_, air, prefix), v)| {
-                    format!("{}/{v}/{prefix}", names.get(air).map_or("?", |n| n.as_str()))
+                    format!(
+                        "{}/{v}/{prefix}",
+                        names.get(air).map_or("?", |n| n.as_str())
+                    )
                 })
                 .collect();
             let roots: Vec<String> = p
@@ -892,7 +895,11 @@ pub(crate) fn prep_dump(
                     format!(
                         "{}/{}",
                         names.get(i as usize).map_or("?", |n| n.as_str()),
-                        statement.table_num_vars.get(i as usize).copied().unwrap_or(255)
+                        statement
+                            .table_num_vars
+                            .get(i as usize)
+                            .copied()
+                            .unwrap_or(255)
                     )
                 })
                 .collect();
@@ -2305,7 +2312,10 @@ pub(crate) fn page_compiled(
 /// PoC (two cards, deferred paging): `program` paged by `order` into a new program: its
 /// instructions copied, every chip's real rows taken through the order by
 /// `compiler::join_slices_paged`'s rule (a chip the order does not cover, or of no width, kept).
-pub(crate) fn paged_copy(program: &compiler::LfmProgram, order: &[Vec<u32>]) -> compiler::LfmProgram {
+pub(crate) fn paged_copy(
+    program: &compiler::LfmProgram,
+    order: &[Vec<u32>],
+) -> compiler::LfmProgram {
     let arr = program.groups.as_array();
     let paged: Vec<compiler::ColumnGroup> = arr
         .into_par_iter()
@@ -2355,12 +2365,15 @@ pub(crate) fn inverse(order: &[Vec<u32>]) -> Vec<Vec<u32>> {
         .map(|o| {
             let mut inv = vec![0u32; o.len()];
             let at = inv.as_mut_ptr() as usize;
-            o.par_iter().enumerate().with_min_len(1 << 14).for_each(|(i, &e)| {
-                assert!((e as usize) < o.len());
-                // SAFETY: `o` is a permutation of 0..len, so every write is in bounds and the
-                // writes are to distinct cells.
-                unsafe { *(at as *mut u32).add(e as usize) = i as u32 };
-            });
+            o.par_iter()
+                .enumerate()
+                .with_min_len(1 << 14)
+                .for_each(|(i, &e)| {
+                    assert!((e as usize) < o.len());
+                    // SAFETY: `o` is a permutation of 0..len, so every write is in bounds and the
+                    // writes are to distinct cells.
+                    unsafe { *(at as *mut u32).add(e as usize) = i as u32 };
+                });
             inv
         })
         .collect()
@@ -3722,120 +3735,125 @@ pub(crate) mod tests {
                         .map(|a| a.name().to_string())
                         .collect();
                     let groups = (|| -> Vec<Vec<u32>> {
-                    let config = format.chain_config(shapes);
-                    let refs = airs.air_refs();
-                    halt.set(refs.iter().position(|a| a.name() == "HALT"));
-                    if gov == 2 {
-                        // Route 2's slot planner: full K / C / E groups, packed tail groups, the
-                        // page group; groups in the canonical class order.
-                        use crate::block_whir::slot_plan::{
-                            CAP, CLASS_ORDER, MAXP, Tab, class_of, kind_of, pack_rest, split,
-                        };
-                        let tabs: Vec<Tab> = (0..shapes.len())
-                            .map(|i| Tab {
-                                air: i,
-                                kind: kind_of(refs[i].name()),
-                                width: shapes[i].0,
-                                vars: shapes[i].1,
-                            })
-                            .collect();
-                        let (_, rest, full_groups) = split(&tabs);
-                        let (tail, pages) = pack_rest(&rest, CAP, MAXP).expect("the slot plan");
-                        let mut gs: Vec<Vec<u32>> = full_groups
-                            .iter()
-                            .chain(tail.iter())
-                            .map(|g| g.iter().map(|t| t.air as u32).collect())
-                            .collect();
-                        let lb = (
-                            "LOCAL_BYTES".to_string(),
-                            crate::tables::local_bytes::NUM_ROWS.trailing_zeros() as usize,
-                        );
-                        gs.sort_by_key(|g| {
-                            let mut t: Vec<(String, usize)> = g
-                                .iter()
-                                .map(|&i| (kind_of(refs[i as usize].name()), shapes[i as usize].1))
+                        let config = format.chain_config(shapes);
+                        let refs = airs.air_refs();
+                        halt.set(refs.iter().position(|a| a.name() == "HALT"));
+                        if gov == 2 {
+                            // Route 2's slot planner: full K / C / E groups, packed tail groups, the
+                            // page group; groups in the canonical class order.
+                            use crate::block_whir::slot_plan::{
+                                CAP, CLASS_ORDER, MAXP, Tab, class_of, kind_of, pack_rest, split,
+                            };
+                            let tabs: Vec<Tab> = (0..shapes.len())
+                                .map(|i| Tab {
+                                    air: i,
+                                    kind: kind_of(refs[i].name()),
+                                    width: shapes[i].0,
+                                    vars: shapes[i].1,
+                                })
                                 .collect();
-                            if g.iter().any(|&i| {
-                                crate::tables::local_bytes::sends_local(
-                                    refs[i as usize].bus_interactions(),
-                                )
-                            }) {
-                                t.push(lb.clone());
-                            }
-                            let c = class_of(&t, 1).unwrap_or('F');
-                            CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(99)
-                        });
-                        gs.extend(
-                            pages
+                            let (_, rest, full_groups) = split(&tabs);
+                            let (tail, pages) = pack_rest(&rest, CAP, MAXP).expect("the slot plan");
+                            let mut gs: Vec<Vec<u32>> = full_groups
                                 .iter()
-                                .map(|g| g.iter().map(|t| t.air as u32).collect::<Vec<u32>>()),
-                        );
-                        return gs.into_iter().filter(|g| !g.is_empty()).collect();
-                    }
-                    if gov == 1 {
-                        use crate::block_whir::slot_plan::{is_page_or_fixed, kind_of};
-                        let n = shapes.len() as u32;
-                        let mut p: Vec<u32> = (0..n)
-                            .filter(|&i| is_page_or_fixed(&kind_of(refs[i as usize].name())))
-                            .collect();
-                        p.sort_by_key(|&i| std::cmp::Reverse(shapes[i as usize].1));
-                        // Every other table alone, its group's class as the governance reads it
-                        // (a local sender gets LOCAL_BYTES appended after this), groups in the
-                        // canonical class order (K, C, W, E, F, P), height-descending in a class.
-                        use crate::block_whir::slot_plan::{CLASS_ORDER, class_of};
-                        let lb = (
-                            "LOCAL_BYTES".to_string(),
-                            crate::tables::local_bytes::NUM_ROWS.trailing_zeros() as usize,
-                        );
-                        let mut rest: Vec<(usize, std::cmp::Reverse<usize>, u32)> = (0..n)
-                            .filter(|i| !p.contains(i))
-                            .map(|i| {
-                                let air = refs[i as usize];
-                                let mut t = vec![(kind_of(air.name()), shapes[i as usize].1)];
-                                if crate::tables::local_bytes::sends_local(air.bus_interactions()) {
+                                .chain(tail.iter())
+                                .map(|g| g.iter().map(|t| t.air as u32).collect())
+                                .collect();
+                            let lb = (
+                                "LOCAL_BYTES".to_string(),
+                                crate::tables::local_bytes::NUM_ROWS.trailing_zeros() as usize,
+                            );
+                            gs.sort_by_key(|g| {
+                                let mut t: Vec<(String, usize)> = g
+                                    .iter()
+                                    .map(|&i| {
+                                        (kind_of(refs[i as usize].name()), shapes[i as usize].1)
+                                    })
+                                    .collect();
+                                if g.iter().any(|&i| {
+                                    crate::tables::local_bytes::sends_local(
+                                        refs[i as usize].bus_interactions(),
+                                    )
+                                }) {
                                     t.push(lb.clone());
                                 }
                                 let c = class_of(&t, 1).unwrap_or('F');
-                                let rank = CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(99);
-                                (rank, std::cmp::Reverse(shapes[i as usize].1), i)
+                                CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(99)
+                            });
+                            gs.extend(
+                                pages
+                                    .iter()
+                                    .map(|g| g.iter().map(|t| t.air as u32).collect::<Vec<u32>>()),
+                            );
+                            return gs.into_iter().filter(|g| !g.is_empty()).collect();
+                        }
+                        if gov == 1 {
+                            use crate::block_whir::slot_plan::{is_page_or_fixed, kind_of};
+                            let n = shapes.len() as u32;
+                            let mut p: Vec<u32> = (0..n)
+                                .filter(|&i| is_page_or_fixed(&kind_of(refs[i as usize].name())))
+                                .collect();
+                            p.sort_by_key(|&i| std::cmp::Reverse(shapes[i as usize].1));
+                            // Every other table alone, its group's class as the governance reads it
+                            // (a local sender gets LOCAL_BYTES appended after this), groups in the
+                            // canonical class order (K, C, W, E, F, P), height-descending in a class.
+                            use crate::block_whir::slot_plan::{CLASS_ORDER, class_of};
+                            let lb = (
+                                "LOCAL_BYTES".to_string(),
+                                crate::tables::local_bytes::NUM_ROWS.trailing_zeros() as usize,
+                            );
+                            let mut rest: Vec<(usize, std::cmp::Reverse<usize>, u32)> = (0..n)
+                                .filter(|i| !p.contains(i))
+                                .map(|i| {
+                                    let air = refs[i as usize];
+                                    let mut t = vec![(kind_of(air.name()), shapes[i as usize].1)];
+                                    if crate::tables::local_bytes::sends_local(
+                                        air.bus_interactions(),
+                                    ) {
+                                        t.push(lb.clone());
+                                    }
+                                    let c = class_of(&t, 1).unwrap_or('F');
+                                    let rank =
+                                        CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(99);
+                                    (rank, std::cmp::Reverse(shapes[i as usize].1), i)
+                                })
+                                .collect();
+                            rest.sort();
+                            let mut groups: Vec<Vec<u32>> =
+                                rest.into_iter().map(|x| vec![x.2]).collect();
+                            groups.push(p);
+                            return groups;
+                        }
+                        let is_alone = |i: u32| {
+                            let n = refs[i as usize].name();
+                            let f = n.split('[').next().unwrap_or(n);
+                            alone.iter().any(|a| a == f)
+                        };
+                        let order: Vec<u32> =
+                            (0..shapes.len() as u32).filter(|&i| !is_alone(i)).collect();
+                        let ordered: Vec<(usize, usize)> =
+                            order.iter().map(|&i| shapes[i as usize]).collect();
+                        let sizes = stark::multilinear_block::block_groups(
+                            &ordered,
+                            config.format.stack,
+                            format.group_polys,
+                        )
+                        .expect("groups");
+                        let mut at = 0usize;
+                        let mut groups: Vec<Vec<u32>> = sizes
+                            .iter()
+                            .map(|&n| {
+                                let g = order[at..at + n].to_vec();
+                                at += n;
+                                g
                             })
                             .collect();
-                        rest.sort();
-                        let mut groups: Vec<Vec<u32>> =
-                            rest.into_iter().map(|x| vec![x.2]).collect();
-                        groups.push(p);
-                        return groups;
-                    }
-                    let is_alone = |i: u32| {
-                        let n = refs[i as usize].name();
-                        let f = n.split('[').next().unwrap_or(n);
-                        alone.iter().any(|a| a == f)
-                    };
-                    let order: Vec<u32> =
-                        (0..shapes.len() as u32).filter(|&i| !is_alone(i)).collect();
-                    let ordered: Vec<(usize, usize)> =
-                        order.iter().map(|&i| shapes[i as usize]).collect();
-                    let sizes = stark::multilinear_block::block_groups(
-                        &ordered,
-                        config.format.stack,
-                        format.group_polys,
-                    )
-                    .expect("groups");
-                    let mut at = 0usize;
-                    let mut groups: Vec<Vec<u32>> = sizes
-                        .iter()
-                        .map(|&n| {
-                            let g = order[at..at + n].to_vec();
-                            at += n;
-                            g
-                        })
-                        .collect();
-                    groups.extend(
-                        (0..shapes.len() as u32)
-                            .filter(|&i| is_alone(i))
-                            .map(|i| vec![i]),
-                    );
-                    groups
+                        groups.extend(
+                            (0..shapes.len() as u32)
+                                .filter(|&i| is_alone(i))
+                                .map(|i| vec![i]),
+                        );
+                        groups
                     })();
                     if TWO_CARD.with(|t| t.get()) {
                         two_card_groups(groups, &names)

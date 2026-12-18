@@ -896,9 +896,17 @@ fn chain(
                 let mut chosen = None;
                 // CANON3_TOTAL: the refused candidates, keyed (goes on past the natural arm's
                 // last level, groups, polynomials, order), for the total fallback.
-                type Refused = ((bool, usize, usize, usize), CanonPlan, String, WlfmBuild, &'static str);
+                type Refused = (
+                    (bool, usize, usize, usize),
+                    CanonPlan,
+                    String,
+                    WlfmBuild,
+                    &'static str,
+                );
                 let mut refused: Vec<Refused> = Vec::new();
-                let nat_more = nat.and_then(|n| n.more.get(&index).copied()).unwrap_or(true);
+                let nat_more = nat
+                    .and_then(|n| n.more.get(&index).copied())
+                    .unwrap_or(true);
                 // Under CANON3_FILL each candidate is tried filled first (its instruction and
                 // tail scales climbed while the boundary holds), then as it is.
                 let cands: Vec<(Cand, bool)> = spec
@@ -2207,7 +2215,7 @@ fn designb_l2_leaf_rom() {
                         let (instrs, marks) = l3.prog.expect("kept");
                         schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
                             .unwrap_or_else(|e| panic!("point {i} L3 natural: {e}"));
-                    keep_notes();
+                        keep_notes();
                     }
                     for c in &l2cands {
                         let (p2, _, _, _) = canon_plan(2, &rows2, &nat2, &refs[&2], &spec, c);
@@ -2222,7 +2230,7 @@ fn designb_l2_leaf_rom() {
                         let (instrs, marks) = l3.prog.expect("kept");
                         schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
                             .unwrap_or_else(|e| panic!("point {i} L3: {e}"));
-                    keep_notes();
+                        keep_notes();
                     }
                 }
                 KEEP_LEGS.with(|x| x.set(false));
@@ -2234,18 +2242,19 @@ fn designb_l2_leaf_rom() {
     if std::env::var("ROM_B3").map_or(true, |v| v != "0") {
         for len in 1..=192usize {
             for rev in [false, true] {
-                let (instrs, marks, _) = marked(|| -> Result<Vec<crate::lfm::instr::Instr>, String> {
-                    let mut b = crate::lfm::wlfm_leg::wlfm_leg_builder();
-                    let n = crate::lfm::keccak_host::num_stream_halves(len) as u32;
-                    let arena = b.declare_arena(n);
-                    let stream: Vec<_> = (0..n).map(|i| b.hint_felt(arena, i)).collect();
-                    if rev {
-                        let _ = crate::lfm::edsl::blake3_256_with_rev(&mut b, &stream, len);
-                    } else {
-                        let _ = crate::lfm::edsl::blake3_256(&mut b, &stream, len);
-                    }
-                    Ok(b.finish().instrs)
-                });
+                let (instrs, marks, _) =
+                    marked(|| -> Result<Vec<crate::lfm::instr::Instr>, String> {
+                        let mut b = crate::lfm::wlfm_leg::wlfm_leg_builder();
+                        let n = crate::lfm::keccak_host::num_stream_halves(len) as u32;
+                        let arena = b.declare_arena(n);
+                        let stream: Vec<_> = (0..n).map(|i| b.hint_felt(arena, i)).collect();
+                        if rev {
+                            let _ = crate::lfm::edsl::blake3_256_with_rev(&mut b, &stream, len);
+                        } else {
+                            let _ = crate::lfm::edsl::blake3_256(&mut b, &stream, len);
+                        }
+                        Ok(b.finish().instrs)
+                    });
                 schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
                     .unwrap_or_else(|e| panic!("BLAKE3 len {len}: {e}"));
             }
