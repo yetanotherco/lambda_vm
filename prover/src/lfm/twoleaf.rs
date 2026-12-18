@@ -355,17 +355,39 @@ pub(crate) fn leaf0_programmed_lazy(
     });
     let (program, marks, cuts) = made?;
     let emitted = t.elapsed().as_secs_f64();
-    let setup = super::super::executor::pieced_setup(
-        &program.instrs,
-        program.num_addrs,
-        level1_arena_pieces(&marks),
-    );
+    let setup = a12_setup_or(&program, &marks);
     eprintln!(
         "A10 LAZYCUT leaf 0 emitted {} instrs in {emitted:.3} s beside its cuts {cuts:?} (setup {:.3} s)",
         program.instrs.len(),
         t.elapsed().as_secs_f64() - emitted
     );
     Ok(((program, marks, emitted, 0.0, None, Some(setup)), cuts))
+}
+
+/// The executor's setup for a leaf's pieces: the one made beside its compile (design A12), else
+/// made now.
+fn a12_setup_or(program: &LfmProgram, marks: &[u32]) -> crate::lfm::executor::PiecedSetup {
+    #[cfg(feature = "parallel")]
+    if let Some(setup) = crate::lfm::whir_block::take_a12_setup() {
+        if crate::lfm::whir_block::a12_pwalk() == "check" {
+            let whole = super::super::executor::pieced_setup(
+                &program.instrs,
+                program.num_addrs,
+                level1_arena_pieces(marks),
+            );
+            eprintln!(
+                "A12 SETUPEQ: {}",
+                if whole.same_as(&setup) { "EQUAL" } else { "DIFFER" }
+            );
+            return whole;
+        }
+        return setup;
+    }
+    super::super::executor::pieced_setup(
+        &program.instrs,
+        program.num_addrs,
+        level1_arena_pieces(marks),
+    )
 }
 
 /// Leaf `k`'s program with its marks and the executor's setup for its pieces (a [`Programmed`]).
@@ -377,11 +399,7 @@ pub(crate) fn leaf_programmed(
     let t = std::time::Instant::now();
     let (program, marks) = plan.fixed_cut_leaf_marked(cuts, k)?;
     let emitted = t.elapsed().as_secs_f64();
-    let setup = super::super::executor::pieced_setup(
-        &program.instrs,
-        program.num_addrs,
-        level1_arena_pieces(&marks),
-    );
+    let setup = a12_setup_or(&program, &marks);
     eprintln!(
         "A7 LEAF {k} emitted {} instrs in {emitted:.3} s (setup {:.3} s)",
         program.instrs.len(),

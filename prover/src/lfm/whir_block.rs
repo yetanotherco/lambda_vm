@@ -3081,6 +3081,9 @@ impl WhirBlockPlan {
             return Err("a fixed leaf partition needs a fixed plan".into());
         }
         let all: Vec<usize> = (first..self.groups.len()).collect();
+        // Design A12: no setup of an earlier leaf survives into this one's.
+        #[cfg(feature = "parallel")]
+        drop(take_a12_setup());
         let t_walk = std::time::Instant::now();
         let mut b = self.leaf_builder();
         let mut marks = LeafMarks::default();
@@ -3093,21 +3096,29 @@ impl WhirBlockPlan {
         let bound = (first..self.groups.len())
             .find(|&g| !matches!(classes.get(g).copied().flatten(), Some('K' | 'C')))
             .unwrap_or(self.groups.len());
-        // Design A12: a non-carrier leaf whose cuts are known walks its groups at once.
+        // Design A12: a leaf whose cuts are known walks its groups at once (the carrier waits for
+        // its cuts: estimated from the plan's costs, they come at once).
         #[cfg(feature = "parallel")]
-        let pwalk = (k != CARRIER && a12_pwalk() != "0")
-            .then(|| peek())
-            .flatten()
-            .filter(|c| k + 1 < c.len() && c[k] == first);
+        let pwalk = match a12_pwalk() {
+            "0" => None,
+            "leaf1" if k == CARRIER => None,
+            _ => match peek() {
+                Some(c) => Some(c),
+                None if k == CARRIER => Some(wait()?),
+                None => None,
+            },
+        }
+        .filter(|c| k + 1 < c.len() && c[k] == first);
         #[cfg(not(feature = "parallel"))]
         let pwalk: Option<Vec<usize>> = None;
+        let pwalked = pwalk.is_some();
         if let Some(c) = pwalk {
             #[cfg(feature = "parallel")]
             emit_leaf_over_parallel(
                 &mut b,
                 self,
                 &(c[k]..c[k + 1]).collect::<Vec<_>>(),
-                false,
+                k == CARRIER,
                 false,
                 LeafChecks::ALL,
                 Some(&mut marks),
@@ -3172,19 +3183,20 @@ impl WhirBlockPlan {
         let mut source = b.finish();
         let walk_s = t_walk.elapsed().as_secs_f64();
         // Design A12 (`ZF_A12_PWALK=check`): the serial walk beside, compared; the serial one
-        // kept when they differ.
+        // kept when they differ. The carrier's is a whole walk (no marks: the store is not
+        // entered twice), so it checks the stamped groups too.
         #[cfg(feature = "parallel")]
-        if k != CARRIER && a12_pwalk() == "check" {
+        if pwalked && a12_pwalk() == "check" {
             let mut b2 = self.leaf_builder();
             let mut marks2 = LeafMarks::default();
             emit_leaf_over(
                 &mut b2,
                 self,
                 &groups,
-                false,
+                k == CARRIER,
                 false,
                 LeafChecks::ALL,
-                Some(&mut marks2),
+                (k != CARRIER).then_some(&mut marks2),
             )?;
             let s2 = b2.finish();
             let first_diff = source
@@ -3198,8 +3210,9 @@ impl WhirBlockPlan {
                 && source.read_counts == s2.read_counts
                 && source.arena_schema.lens == s2.arena_schema.lens
                 && source.public_len == s2.public_len
-                && marks.arena_ends == marks2.arena_ends
-                && marks.part_ends == marks2.part_ends;
+                && (k == CARRIER
+                    || (marks.arena_ends == marks2.arena_ends
+                        && marks.part_ends == marks2.part_ends));
             eprintln!(
                 "A12 PWALKEQ leaf {k}: {} | instrs {} / {} first diff {:?} | addrs {} / {} | reads {} | arena {:?} / {:?} | marks {}",
                 if equal { "EQUAL" } else { "DIFFER" },
@@ -3214,24 +3227,58 @@ impl WhirBlockPlan {
                 marks.arena_ends == marks2.arena_ends && marks.part_ends == marks2.part_ends
             );
             if !equal {
+                if k == CARRIER {
+                    return Err(format!(
+                        "design A12: leaf {k} walked at once is not the serial walk"
+                    ));
+                }
                 source = s2;
                 marks = marks2;
             }
         }
-        {
+        let ends = {
             let mut ends = vec![(marks.front, marks.front_addr)];
             ends.extend_from_slice(&marks.part_ends);
             ends.push((source.instrs.len(), source.num_addrs));
-            LAST_PART_ENDS.with(|c| *c.borrow_mut() = Some(ends));
-        }
+            LAST_PART_ENDS.with(|c| *c.borrow_mut() = Some(ends.clone()));
+            ends
+        };
         let t_compile = std::time::Instant::now();
         // Design A11: the cut leaf compiled in parallel (the same program row for row,
         // [`super::compiler::compile_parallel`]). Box B, 13 first-visit blocks, ABAB: leaf 1's
         // compile median 0.58 / 0.66 -> 0.27 / 0.26 s, the sum -3.2 / -6.4 s. (A10 measured a
         // regression on a 28-thread host, 0.57 -> 0.73 s: a small host may want it off.)
+        // Design A12: a leaf walked at once also has its executor setup made beside the compile's
+        // rows (by parts when its groups are independent), taken by the caller
+        // ([`take_a12_setup`]).
         #[cfg(feature = "parallel")]
         #[allow(unused_mut)]
-        let mut program = super::compiler::compile_parallel(source);
+        let mut program = if pwalked && a12_setup_beside() && !super::xstore::check() {
+            let pieces = super::levels::level1_arena_pieces(&marks.arena_ends);
+            let (program, setup) = super::compiler::compile_parallel_beside(
+                source,
+                1 << 20,
+                Some(move |instrs: &[super::instr::Instr], n: u64| {
+                    let t = std::time::Instant::now();
+                    let by_parts =
+                        super::executor::pieced_setup_by_parts(instrs, n, pieces.clone(), &ends);
+                    let parts = by_parts.is_some();
+                    let setup = by_parts
+                        .unwrap_or_else(|| super::executor::pieced_setup(instrs, n, pieces));
+                    (setup, parts, t.elapsed().as_secs_f64())
+                }),
+            );
+            if let Some((setup, parts, secs)) = setup {
+                eprintln!(
+                    "A12 SETUP leaf {k}: beside the compile in {secs:.3} s ({})",
+                    if parts { "by parts" } else { "whole" }
+                );
+                A12_SETUP.with(|c| *c.borrow_mut() = Some(setup));
+            }
+            program
+        } else {
+            super::compiler::compile_parallel(source)
+        };
         #[cfg(not(feature = "parallel"))]
         let program = compile(source);
         let compile_s = t_compile.elapsed().as_secs_f64();
@@ -6301,15 +6348,17 @@ pub(crate) fn a12_pwalk() -> &'static str {
     MODE.get_or_init(|| std::env::var("ZF_A12_PWALK").unwrap_or_else(|_| "1".into()))
 }
 
-/// ★ Design A12: [`emit_leaf_over`] with every group walked at once, each on a builder of its own:
+/// ★ Design A12: [`emit_leaf_over`] with its groups walked at once, each on a builder of its own:
 /// the front emitted again there (the same cells), sealed, the builder resumed at the front's end
-/// with no cap table before it, the group's hints from [`A12_PROV_AT`]. The groups are then
-/// taken in emission order onto `b` ([`LfmBuilder::inject_part`]), each moved to where the serial
-/// walk puts it ([`a12_relocate`]), and the tail emitted on `b` over their moved bus fractions.
+/// with no cap table before it, the group's hints from [`A12_PROV_AT`]. The groups are then taken
+/// in emission order onto `b` ([`LfmBuilder::inject_parts`]), each moved to where the serial walk
+/// puts it ([`a12_relocate`]), and the tail emitted on `b` over their moved bus fractions. The
+/// carrier under the K/C store (the worker's leaf 0) keeps the store's groups in its serial loop
+/// (stamped, or walked there, while the other groups walk), and the rest are moved in between.
 /// Sound to do because a route-2 group reads only the front's cells and its own (its constants
 /// live in a pool of its own, [`LfmBuilder::set_site_consts`]); the program is the serial walk's
-/// instruction for instruction, which `ZF_A12_PWALK=check` compares. Refused (the caller walks
-/// serially) when a group publishes, declares an arena or the front differs on a group's builder.
+/// instruction for instruction, which `ZF_A12_PWALK=check` compares. Refused when a group
+/// publishes, declares an arena or the front differs on a group's builder.
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]
 fn emit_leaf_over_parallel(
@@ -6323,7 +6372,15 @@ fn emit_leaf_over_parallel(
 ) -> Result<(), String> {
     let mut at = 0u32;
     let t_front = std::time::Instant::now();
+    let xs = marks.is_some() && super::xstore::on() && carrier;
+    let classes = crate::block_whir::slot_plan::frame_classes(&plan.frame);
+    if xs {
+        super::xstore::begin(b, classes.clone());
+    }
     let front = emit_leaf_front(b, plan, &mut at)?;
+    if xs {
+        super::xstore::front_done(b, front.named_cells());
+    }
     if let Some(m) = marks.as_deref_mut() {
         m.front = b.instrs().len();
         m.front_addr = b.next_addr();
@@ -6340,112 +6397,161 @@ fn emit_leaf_over_parallel(
     let front_caps = b.cap_tables();
     let front_pub = b.public_count();
     let front_lens = b.arena_schema().lens.clone();
-    let t_walk = std::time::Instant::now();
-    let walked: Vec<Result<A12Walked, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = groups
-            .iter()
-            .map(|&g| {
-                let front_lens = &front_lens;
-                scope.spawn(move || -> Result<A12Walked, String> {
-                    let t = std::time::Instant::now();
-                    let mut bg = plan.leaf_builder();
-                    let mut at_g = 0u32;
-                    let front_g = emit_leaf_front(&mut bg, plan, &mut at_g)?;
-                    if bg.next_addr() != front_end
-                        || at_g != front_at
-                        || bg.cap_tables() != front_caps
-                        || bg.public_count() != front_pub
-                    {
-                        return Err(format!("design A12: group {g}'s front is not the leaf's"));
-                    }
-                    drop(bg.seal());
-                    bg.resume_at(front_end, 0, &[])?;
-                    let mut at_rel = A12_PROV_AT;
-                    let outputs = emit_leaf_group(&mut bg, plan, &front_g, g, checks, &mut at_rel)?;
-                    if bg.public_count() != front_pub || &bg.arena_schema().lens != front_lens {
-                        return Err(format!(
-                            "design A12: group {g} publishes or declares an arena"
-                        ));
-                    }
-                    let caps = bg.cap_tables();
-                    let piece = bg.seal();
-                    Ok(A12Walked {
-                        instrs: piece.instrs,
-                        reads: piece.reads,
-                        outside: piece.outside,
-                        outputs,
-                        at_adv: at_rel - A12_PROV_AT,
-                        caps,
-                        secs: t.elapsed().as_secs_f64(),
-                    })
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err("design A12: a group's walk panicked".into()))
-            })
-            .collect()
-    });
-    let walk_s = t_walk.elapsed().as_secs_f64();
-    let t_merge = std::time::Instant::now();
-    let mut outputs: Vec<(Ext, Ext)> = Vec::new();
-    let classes = crate::block_whir::slot_plan::frame_classes(&plan.frame);
-    let walked: Vec<A12Walked> = walked.into_iter().collect::<Result<_, _>>()?;
-    // Each group's place: its address shift, arena position and cap tag base, from the groups
-    // before it.
-    let (mut a0, mut tag0, mut i0) = (front_end, b.cap_tables(), b.instrs().len());
-    let mut moves = Vec::with_capacity(walked.len());
-    let mut ends = Vec::with_capacity(walked.len());
-    let mut parts = Vec::with_capacity(walked.len());
-    for (&g, w) in groups.iter().zip(walked) {
-        if w.outside.iter().any(|&(a, _)| a >= front_end) {
+    let class_of = |g: usize| classes.get(g).copied().flatten();
+    // The groups walked alone: all, or (the carrier under the store) all the store does not stamp.
+    let alone: Vec<usize> = groups
+        .iter()
+        .copied()
+        .filter(|&g| !xs || !super::xstore::stamps(class_of(g)))
+        .collect();
+    let walk_one = &|g: usize| -> Result<A12Walked, String> {
+        let t = std::time::Instant::now();
+        let mut bg = plan.leaf_builder();
+        let mut at_g = 0u32;
+        let front_g = emit_leaf_front(&mut bg, plan, &mut at_g)?;
+        if bg.next_addr() != front_end
+            || at_g != front_at
+            || bg.cap_tables() != front_caps
+            || bg.public_count() != front_pub
+        {
+            return Err(format!("design A12: group {g}'s front is not the leaf's"));
+        }
+        drop(bg.seal());
+        bg.resume_at(front_end, 0, &[])?;
+        let mut at_rel = A12_PROV_AT;
+        let outputs = emit_leaf_group(&mut bg, plan, &front_g, g, checks, &mut at_rel)?;
+        if bg.public_count() != front_pub || bg.arena_schema().lens != front_lens {
+            return Err(format!(
+                "design A12: group {g} publishes or declares an arena"
+            ));
+        }
+        let caps = bg.cap_tables();
+        let piece = bg.seal();
+        if piece.outside.iter().any(|&(a, _)| a >= front_end) {
             return Err(format!(
                 "design A12: group {g} reads a cell past the front's that is not its own"
             ));
         }
-        let delta = a0 - front_end;
-        moves.push((delta, at, tag0));
-        let shift = |e: Ext| {
-            if e.0.0 >= front_end {
-                Ext(super::instr::Addr(e.0.0 + delta))
-            } else {
-                e
-            }
+        Ok(A12Walked {
+            instrs: piece.instrs,
+            reads: piece.reads,
+            outside: piece.outside,
+            outputs,
+            at_adv: at_rel - A12_PROV_AT,
+            caps,
+            secs: t.elapsed().as_secs_f64(),
+        })
+    };
+    let walk_log = |g: usize, w: &A12Walked| {
+        eprintln!(
+            "R2T WALK g={g} class={} secs={:.4} instrs={} in(typed,local,env)=[0, 0, 0] (A12 alone)",
+            class_of(g).unwrap_or('?'),
+            w.secs,
+            w.instrs.len()
+        );
+    };
+    let t_walk = std::time::Instant::now();
+    let mut outputs: Vec<(Ext, Ext)> = Vec::new();
+    let mut inline_s = 0.0;
+    let mut waited_s = 0.0;
+    std::thread::scope(|scope| -> Result<(), String> {
+        let mut handles: std::collections::HashMap<usize, _> = alone
+            .iter()
+            .map(|&g| (g, scope.spawn(move || walk_one(g))))
+            .collect();
+        let mut join = |g: usize| -> Option<Result<A12Walked, String>> {
+            let t = std::time::Instant::now();
+            let r = handles.remove(&g).map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("design A12: a group's walk panicked".into()))
+            });
+            waited_s += t.elapsed().as_secs_f64();
+            r
         };
-        outputs.extend(w.outputs.iter().map(|&(x, y)| (shift(x), shift(y))));
-        a0 += w.reads.len() as u64;
-        i0 += w.instrs.len();
-        tag0 += w.caps;
-        at += w.at_adv;
-        if marks.is_some() {
-            eprintln!(
-                "R2T WALK g={g} class={} secs={:.4} instrs={} in(typed,local,env)=[0, 0, 0] (A12 alone)",
-                classes.get(g).copied().flatten().unwrap_or('?'),
-                w.secs,
-                w.instrs.len(),
-            );
+        if alone.len() == groups.len() {
+            // Every group walked alone: one reservation for all of them, each group's place (its
+            // address shift, arena position and cap tag base) from the groups before it.
+            let (mut a0, mut tag0, mut i0) = (front_end, b.cap_tables(), b.instrs().len());
+            let mut moves = Vec::with_capacity(groups.len());
+            let mut ends = Vec::with_capacity(groups.len());
+            let mut parts = Vec::with_capacity(groups.len());
+            for &g in groups {
+                let w = join(g).ok_or("design A12: a group was not walked")??;
+                walk_log(g, &w);
+                let delta = a0 - front_end;
+                moves.push((delta, at, tag0));
+                outputs.extend(w.outputs.iter().map(|&(x, y)| {
+                    (a12_shift(x, front_end, delta), a12_shift(y, front_end, delta))
+                }));
+                a0 += w.reads.len() as u64;
+                i0 += w.instrs.len();
+                tag0 += w.caps;
+                at += w.at_adv;
+                if let Some(m) = marks.as_deref_mut() {
+                    m.arena_ends.push(at);
+                    m.part_ends.push((i0, a0));
+                }
+                ends.push(i0);
+                parts.push((w.instrs, w.reads, w.outside, w.caps));
+            }
+            b.inject_parts(parts, |p, i| {
+                let (delta, at0, tag0) = moves[p];
+                a12_relocate(i, front_end, delta, at0, tag0)
+            })?;
+            if (b.instrs().len(), b.next_addr()) != (i0, a0) || b.cap_tables() != tag0 {
+                return Err(
+                    "design A12: the merged groups are not where their marks put them".into(),
+                );
+            }
+            for end in ends {
+                super::verify_stamps::mark_part_end(end);
+            }
+            return Ok(());
         }
-        if let Some(m) = marks.as_deref_mut() {
-            m.arena_ends.push(at);
-            m.part_ends.push((i0, a0));
+        // The carrier under the store: the groups in order; a walked one moved here, any other
+        // stamped or walked here, as the serial walk does (the store records each).
+        for &g in groups {
+            let start = (b.emitted(), b.next_addr(), at, b.cap_tables());
+            let group_out = if let Some(w) = join(g) {
+                let w = w?;
+                walk_log(g, &w);
+                let (delta, at0, tag0) = (b.next_addr() - front_end, at, b.cap_tables());
+                b.inject_parts(vec![(w.instrs, w.reads, w.outside, w.caps)], |_, i| {
+                    a12_relocate(i, front_end, delta, at0, tag0)
+                })?;
+                at += w.at_adv;
+                let outs: Vec<(Ext, Ext)> = w
+                    .outputs
+                    .iter()
+                    .map(|&(x, y)| {
+                        (a12_shift(x, front_end, delta), a12_shift(y, front_end, delta))
+                    })
+                    .collect();
+                super::xstore::group_walked(b, g, start, at, &outs);
+                outs
+            } else {
+                let t_g = std::time::Instant::now();
+                let outs = match super::xstore::try_stamp(b, plan, g, &mut at) {
+                    Some(outs) => outs,
+                    None => {
+                        let outs = emit_leaf_group(b, plan, &front, g, checks, &mut at)?;
+                        super::xstore::group_walked(b, g, start, at, &outs);
+                        outs
+                    }
+                };
+                inline_s += t_g.elapsed().as_secs_f64();
+                outs
+            };
+            outputs.extend(group_out);
+            if let Some(m) = marks.as_deref_mut() {
+                m.arena_ends.push(at);
+                m.part_ends.push((b.instrs().len(), b.next_addr()));
+            }
+            super::verify_stamps::mark_part_end(b.emitted());
         }
-        ends.push(i0);
-        parts.push((w.instrs, w.reads, w.outside, w.caps));
-    }
-    b.inject_parts(parts, |p, i| {
-        let (delta, at0, tag0) = moves[p];
-        a12_relocate(i, front_end, delta, at0, tag0)
+        Ok(())
     })?;
-    if (b.instrs().len(), b.next_addr()) != (i0, a0) || b.cap_tables() != tag0 {
-        return Err("design A12: the merged groups are not where their marks put them".into());
-    }
-    for end in ends {
-        super::verify_stamps::mark_part_end(end);
-    }
-    let merge_s = t_merge.elapsed().as_secs_f64();
+    let groups_s = t_walk.elapsed().as_secs_f64();
     let t_tail = std::time::Instant::now();
     let stamping_tail = marks.is_some();
     emit_leaf_tail(
@@ -6453,17 +6559,48 @@ fn emit_leaf_over_parallel(
     );
     if stamping_tail {
         eprintln!(
-            "R2T TAIL secs={:.4} | A12 PWALK {} groups walked at once in {walk_s:.3} s, merged in {merge_s:.3} s",
+            "R2T TAIL secs={:.4} | A12 PWALK {} of {} groups walked at once; groups done in {groups_s:.3} s (in line {inline_s:.3} s, waited for walks {waited_s:.3} s)",
             t_tail.elapsed().as_secs_f64(),
+            alone.len(),
             groups.len()
         );
     }
     Ok(())
 }
 
+/// Design A12: a group's cell `e` moved by `delta` when it is the group's own (past the front).
+#[cfg(feature = "parallel")]
+fn a12_shift(e: Ext, front_end: u64, delta: u64) -> Ext {
+    if e.0.0 >= front_end {
+        Ext(super::instr::Addr(e.0.0 + delta))
+    } else {
+        e
+    }
+}
+
 thread_local! {
     static LAST_PART_ENDS: std::cell::RefCell<Option<Vec<(usize, u64)>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "parallel")]
+thread_local! {
+    static A12_SETUP: std::cell::RefCell<Option<super::executor::PiecedSetup>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Design A12: the executor setup made beside the last cut leaf's compile on this thread, if any
+/// ([`WhirBlockPlan::fixed_cut_leaf_marked_lazy`]).
+#[cfg(feature = "parallel")]
+pub(crate) fn take_a12_setup() -> Option<super::executor::PiecedSetup> {
+    A12_SETUP.with(|c| c.borrow_mut().take())
+}
+
+/// Design A12 (A/B word, dies after its A/B): `ZF_A12_SETUP=0` makes the setup after the compile.
+#[cfg(feature = "parallel")]
+fn a12_setup_beside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZF_A12_SETUP").map_or(true, |v| v != "0"))
 }
 
 /// Design A: the instruction ends of the last closed program's parts (front, each group, tail)

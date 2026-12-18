@@ -5573,7 +5573,7 @@ pub fn default_block_base() -> Result<
 /// streamed execution's 64). Returns each piece's arena range and its groups.
 /// [`level1_pieces`] as the streamed execution's pieces: arena 0's spans, piece `i` landing as
 /// group `i`.
-fn level1_arena_pieces(marks: &[u32]) -> Vec<super::executor::ArenaPiece> {
+pub(crate) fn level1_arena_pieces(marks: &[u32]) -> Vec<super::executor::ArenaPiece> {
     level1_pieces(marks)
         .iter()
         .enumerate()

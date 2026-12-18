@@ -62,6 +62,12 @@ fn classes() -> &'static [char] {
     })
 }
 
+/// Design A12: whether the store stamps groups of `class` (the carrier leaf's walk keeps those in
+/// its serial loop and walks the others at once).
+pub(crate) fn stamps(class: Option<char>) -> bool {
+    on() && class.is_some_and(|c| classes().contains(&c))
+}
+
 thread_local! {
     static VALIDATE_BESIDE: StdCell<bool> = const { StdCell::new(false) };
     static SUPPRESS: StdCell<bool> = const { StdCell::new(false) };
