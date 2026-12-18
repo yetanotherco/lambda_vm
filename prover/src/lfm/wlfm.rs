@@ -3074,6 +3074,11 @@ pub(crate) fn table_rows(
             set(&mut b3l.muxes, &p.muxes);
             set(&mut b3l.caps, &p.caps);
             set(&mut b3l.cap_reads, &p.cap_reads);
+            #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+            {
+                set(&mut b3l.b2l_rounds, &p.b2l_rounds);
+                set(&mut b3l.b2l_heads, &p.b2l_heads);
+            }
         }
         b3l
     };

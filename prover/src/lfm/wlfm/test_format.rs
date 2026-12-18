@@ -307,6 +307,9 @@ pub(crate) struct CanonPlan {
     pub(crate) muxes: Option<Vec<usize>>,
     pub(crate) caps: Option<Vec<usize>>,
     pub(crate) cap_reads: Option<Vec<usize>>,
+    /// The `B2L_ROUND` / `B2L_HEAD` chunk lists (applied only under a BLAKE2b hash).
+    pub(crate) b2l_rounds: Option<Vec<usize>>,
+    pub(crate) b2l_heads: Option<Vec<usize>>,
     pub(crate) sizes: Option<(Vec<(usize, usize)>, Vec<usize>)>,
 }
 
