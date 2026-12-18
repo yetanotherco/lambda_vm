@@ -471,10 +471,90 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+std::thread_local! {
+    static SPLIT_NOTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// PoC: the next [`compile_parallel_beside`] on this thread prints its split (level 1's).
+pub(crate) fn note_split() {
+    SPLIT_NOTE.with(|n| n.set(true));
+}
+
 /// PoC: the next [`compile_parallel_beside`] on this thread pages level 1: the page order derived
 /// from these census marks beside its row pass, and its join in that order.
 pub(crate) fn set_paged_marks(marks: Vec<(usize, &'static str, bool)>) {
     PAGED_JOIN.with(|p| *p.borrow_mut() = Some(marks));
+}
+
+/// Lever (a): the rows emitted over slices of whole leaves, each row written straight to its
+/// page position (`inv[c][emission row]`): no join. `seg_rows` = each leaf's rows per chip.
+#[cfg(feature = "parallel")]
+fn rows_paged(
+    instrs: &[Instr],
+    order: &[Vec<u32>],
+    leaves: &[(usize, usize)],
+    seg_rows: &[[u32; NUM_CHIPS]],
+    inv: &[Vec<u32>],
+) -> Vec<ColumnGroup> {
+    use rayon::prelude::*;
+    const SLICE: usize = 1 << 16;
+    let mut cuts: Vec<(usize, usize, [u32; NUM_CHIPS])> = Vec::new();
+    let mut at = [0u32; NUM_CHIPS];
+    let (mut lo, mut start, mut n) = (0usize, at, 0usize);
+    for (i, (&(a, b), r)) in leaves.iter().zip(seg_rows).enumerate() {
+        n += b - a;
+        for c in 0..NUM_CHIPS {
+            at[c] += r[c];
+        }
+        if n >= SLICE || i + 1 == leaves.len() {
+            cuts.push((lo, i + 1, start));
+            (lo, start, n) = (i + 1, at, 0);
+        }
+    }
+    for c in 0..NUM_CHIPS {
+        assert_eq!(at[c] as usize, order[c].len(), "leaf rows of chip {c} vs the order");
+    }
+    let widths: Vec<usize> = emit_rows(&[], 0, 0)
+        .into_array()
+        .iter()
+        .map(|g| g.width)
+        .collect();
+    let mut outs: Vec<Vec<FE>> = (0..NUM_CHIPS)
+        .map(|c| vec![FE::zero(); padded_rows(order[c].len()) * widths[c]])
+        .collect();
+    let ptrs: Vec<usize> = outs.iter_mut().map(|o| o.as_mut_ptr() as usize).collect();
+    cuts.par_iter().for_each(|&(l0, l1, st)| {
+        let (i0, i1) = (leaves[l0].0, leaves[l1 - 1].1);
+        let g = emit_rows(&instrs[i0..i1], st[chip::B3L] as usize, st[chip::B2L] as usize)
+            .into_array();
+        for c in 0..NUM_CHIPS {
+            let (w, r) = (widths[c], g[c].real_rows);
+            let want: u32 = seg_rows[l0..l1].iter().map(|x| x[c]).sum();
+            assert_eq!(r, want as usize, "slice rows of chip {c}");
+            if w == 0 {
+                continue;
+            }
+            let base = st[c] as usize;
+            let out = ptrs[c] as *mut FE;
+            let src = g[c].data.as_ptr();
+            for k in 0..r {
+                let dst = inv[c][base + k] as usize;
+                // SAFETY: `inv[c]` is a permutation of the chip's real rows, so each slice writes
+                // its own rows of `outs[c]`, inside its real part.
+                unsafe { std::ptr::copy_nonoverlapping(src.add(k * w), out.add(dst * w), w) };
+            }
+        }
+    });
+    outs.into_iter()
+        .zip(order)
+        .zip(widths)
+        .map(|((data, o), width)| ColumnGroup {
+            width,
+            real_rows: o.len(),
+            padded_rows: padded_rows(o.len()),
+            data,
+        })
+        .collect()
 }
 
 /// [`join_slices`] with the real rows placed by `order` (row `i` takes emission row `order[i]`):
@@ -602,9 +682,60 @@ pub(crate) fn compile_parallel_beside<T: Send>(
     drop(read_counts);
     let multiplicities = t.elapsed().as_secs_f64();
     let paged_marks = PAGED_JOIN.with(|p| p.borrow_mut().take());
+    let note = SPLIT_NOTE.with(|n| n.replace(false));
     let (groups, beside) = std::thread::scope(|scope| {
         let instrs = &instrs;
         let beside = beside.map(|f| scope.spawn(move || f(instrs, num_addrs)));
+        // Lever (a): the schedule first, then the rows written straight to their page positions.
+        let lever_a = std::env::var("ZF_PAGED_A").map_or(true, |v| v != "0");
+        let (paged_marks, pre) = match paged_marks {
+            Some(marks) if lever_a => {
+                let t = std::time::Instant::now();
+                match super::designb_host::order_fast_full(instrs, &marks, num_addrs) {
+                    Ok(made) => {
+                        eprintln!(
+                            "PAGED L1: schedule + order {:.3}s before the row pass",
+                            t.elapsed().as_secs_f64()
+                        );
+                        (None, Some(made))
+                    }
+                    Err(e) => {
+                        eprintln!("PAGED L1: no order ({e}): emission order kept");
+                        (None, None)
+                    }
+                }
+            }
+            other => (other, None),
+        };
+        if let Some((order, leaves, seg_rows)) = pre {
+            let t = std::time::Instant::now();
+            let inv = super::designb_host::inverse(&order);
+            let inv_secs = t.elapsed().as_secs_f64();
+            let joined = rows_paged(instrs, &order, &leaves, &seg_rows, &inv);
+            let rows = t.elapsed().as_secs_f64();
+            std::thread::spawn(move || drop((leaves, seg_rows)));
+            super::designb_host::set_paged(std::sync::Arc::new(order));
+            super::designb_host::set_paged_inv(instrs.as_ptr() as usize, std::sync::Arc::new(inv));
+            let groups = GroupBuilders::groups_from(joined);
+            if note {
+                eprintln!(
+                    "PAGED L1 SPLIT: pass1 {multiplicities:.3}s inverse {inv_secs:.3}s rows straight to pages {rows:.3}s (lever a)"
+                );
+            }
+            LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, 0.0])));
+            let t_b = std::time::Instant::now();
+            let beside = beside.map(|h| {
+                h.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            });
+            if note {
+                eprintln!(
+                    "PAGED L1 SPLIT: beside waited {:.3}s after the rows",
+                    t_b.elapsed().as_secs_f64()
+                );
+            }
+            return (groups, beside);
+        }
         let order_job = paged_marks.map(|marks| {
             scope.spawn(move || {
                 let t = std::time::Instant::now();
@@ -669,27 +800,51 @@ pub(crate) fn compile_parallel_beside<T: Send>(
             }
         });
         let t_join = std::time::Instant::now();
-        let joined: Vec<ColumnGroup> = by_chip
-            .into_iter()
-            .enumerate()
-            .map(|(c, slices)| match &paged {
-                Some(order) => join_slices_paged(slices, &order[c]),
-                None => join_slices(slices),
-            })
-            .collect();
+        let join_all = || -> Vec<ColumnGroup> {
+            by_chip
+                .into_iter()
+                .enumerate()
+                .map(|(c, slices)| match &paged {
+                    Some(order) => join_slices_paged(slices, &order[c]),
+                    None => join_slices(slices),
+                })
+                .collect()
+        };
+        // Lever (b): the inverse order made beside the join, for the executor's record rows.
+        let (joined, inv) = match &paged {
+            Some(order) => {
+                let (j, inv) = rayon::join(join_all, || super::designb_host::inverse(order));
+                (j, Some(inv))
+            }
+            None => (join_all(), None),
+        };
+        let join_secs = t_join.elapsed().as_secs_f64();
         if let Some(order) = &paged {
-            eprintln!(
-                "PAGED L1: paged join {:.3}s",
-                t_join.elapsed().as_secs_f64()
-            );
             super::designb_host::set_paged(std::sync::Arc::clone(order));
         }
+        if let Some(inv) = inv {
+            super::designb_host::set_paged_inv(instrs.as_ptr() as usize, std::sync::Arc::new(inv));
+        }
         let groups = GroupBuilders::groups_from(joined);
+        if note {
+            eprintln!(
+                "PAGED L1 SPLIT: pass1 {multiplicities:.3}s rows {rows:.3}s join {join_secs:.3}s ({}) total {:.3}s",
+                if paged.is_some() { "paged" } else { "emission" },
+                t.elapsed().as_secs_f64() + rows
+            );
+        }
         LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, t.elapsed().as_secs_f64()])));
+        let t_b = std::time::Instant::now();
         let beside = beside.map(|h| {
             h.join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         });
+        if note {
+            eprintln!(
+                "PAGED L1 SPLIT: beside waited {:.3}s after the join",
+                t_b.elapsed().as_secs_f64()
+            );
+        }
         (groups, beside)
     });
     (

@@ -4314,6 +4314,12 @@ fn verify_levels_with_points(
         }
         #[cfg(test)]
         LastProof::Legacy(_) => {}
+        LastProof::Tight(_) if !paged_on() => digests.extend(super::wlfm::digest_of_values(
+            &level1.artifacts,
+            &tables,
+            &level1_points,
+            &values,
+        )?),
         LastProof::Tight(_) => {
             // PoC (design B piece 5): level 1's digest from the whole PAGED program; the
             // pieces fold above still runs (its values are in emission order) and is unused.
@@ -4360,6 +4366,11 @@ fn verify_levels_with_points(
     drop(build);
     lap.stamp("free levels");
     Ok(())
+}
+
+/// PoC A/B diagnosis: `ZF_PAGED=0` turns paging off in prover and verifier alike.
+fn paged_on() -> bool {
+    std::env::var("ZF_PAGED").map_or(true, |v| v != "0")
 }
 
 /// PoC (design B piece 5): level 1's columns digest at `points` from the WHOLE program, paged as
@@ -5649,10 +5660,14 @@ pub(crate) fn fixed_level_plan(
 /// lands its arena.
 fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     use super::builder::census_hook as hook;
-    // PoC (design B piece 5): the walk records its census scopes, and the program is paged.
-    hook::ON.with(|o| o.set(true));
-    hook::N.with(|n| n.set(0));
-    hook::MARKS.with(|m| m.borrow_mut().clear());
+    // PoC (design B piece 5): the walk records its census scopes, and the program is paged
+    // (A/B diagnosis: ZF_PAGED=0 keeps emission order).
+    if paged_on() {
+        hook::ON.with(|o| o.set(true));
+        hook::N.with(|n| n.set(0));
+        hook::MARKS.with(|m| m.borrow_mut().clear());
+    }
+    super::compiler::note_split();
     let made = plan.closed_block_program_marked_beside(
         true,
         Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {

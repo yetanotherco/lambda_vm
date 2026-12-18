@@ -1446,6 +1446,47 @@ pub(crate) fn page_order(
         .collect()
 }
 
+/// [`page_order`] with each segment's rows per chip given (no body lookups), each chip's segment
+/// starts made inside its own task.
+pub(crate) fn page_order_rows(
+    entries: &[Entry],
+    pages: &[Vec<Page>],
+    seg_rows: &[[u32; NUM_CHIPS]],
+) -> Vec<Vec<u32>> {
+    (0..NUM_CHIPS)
+        .into_par_iter()
+        .map(|c| {
+            let mut seg_first: Vec<u32> = Vec::with_capacity(seg_rows.len());
+            let mut at = 0u32;
+            for r in seg_rows {
+                seg_first.push(at);
+                at += r[c];
+            }
+            let mut order = vec![u32::MAX; at as usize];
+            let mut slices: Vec<(&Page, &mut [u32])> = Vec::with_capacity(pages[c].len());
+            let mut rest: &mut [u32] = &mut order;
+            for p in &pages[c] {
+                let len = 1usize << (p.k + p.d);
+                let (s, tail) = rest.split_at_mut(len);
+                slices.push((p, s));
+                rest = tail;
+            }
+            slices.into_par_iter().with_min_len(64).for_each(|(p, s)| {
+                let e = &entries[p.e as usize];
+                let rows_d = 1usize << p.d;
+                for q in 0..(1usize << p.k) {
+                    let seg = e.first_seg + (p.q0 as usize + q) * e.seg_stride as usize;
+                    let base = seg_first[seg] + p.start;
+                    for (j, o) in s[q * rows_d..(q + 1) * rows_d].iter_mut().enumerate() {
+                        *o = base + j as u32;
+                    }
+                }
+            });
+            order
+        })
+        .collect()
+}
+
 /// Prover's schedule (piece 5, feature 1): the leaves cut as [`schedule_from`] cuts them (the
 /// innermost census scopes, the gaps between them, a gap's hints one a leaf), each leaf relocated
 /// ONCE (copy a of [`derive`]) and compiled once into unpadded rows, its body id a digest of those
@@ -1457,6 +1498,21 @@ pub(crate) fn order_fast(
     marks: &[(usize, &'static str, bool)],
     num_addrs: u64,
 ) -> Result<Vec<Vec<u32>>, String> {
+    let (order, leaves, seg_rows) = order_fast_full(instrs, marks, num_addrs)?;
+    std::thread::spawn(move || drop((leaves, seg_rows)));
+    Ok(order)
+}
+
+/// The leaves (instruction ranges, a partition of the program in order) and each leaf's rows per
+/// chip, beside the page order: what lever (a)'s row pass needs to place each row.
+pub(crate) type LeafRows = (Vec<(usize, usize)>, Vec<[u32; NUM_CHIPS]>);
+
+/// [`order_fast`] with the leaves and their rows per chip.
+pub(crate) fn order_fast_full(
+    instrs: &[Instr],
+    marks: &[(usize, &'static str, bool)],
+    num_addrs: u64,
+) -> Result<(Vec<Vec<u32>>, Vec<(usize, usize)>, Vec<[u32; NUM_CHIPS]>), String> {
     let t0 = Instant::now();
     let mut stamps: Vec<(&'static str, f64)> = Vec::new();
     let lap = |name: &'static str, stamps: &mut Vec<(&'static str, f64)>| {
@@ -1621,86 +1677,115 @@ pub(crate) fn order_fast(
         b2 += p.2[compiler::chip::B2L] as u64;
     }
     lap("leaves derived", &mut stamps);
-    let mut romv: HashMap<u128, Arc<Body>> = HashMap::new();
-    let mut last_h: Option<u128> = None;
-    for p in &per {
-        // Runs of one body are the common case: one map visit a run.
-        if last_h == Some(p.0) {
-            continue;
+    // Lever (c): the entries cut in parallel. Chunks start where the body changes, so no run
+    // crosses a chunk edge: the same entries as one serial pass.
+    let n = per.len();
+    let mut cuts: Vec<usize> = vec![0];
+    let parts = 128usize;
+    for k in 1..parts {
+        let mut c = (k * n / parts).max(*cuts.last().unwrap());
+        while c > 0 && c < n && per[c].0 == per[c - 1].0 {
+            c += 1;
         }
-        last_h = Some(p.0);
-        romv.entry(p.0).or_insert_with(|| {
-            Arc::new(Body {
-                rows: p.2,
-                width: [0; NUM_CHIPS],
-                cst: Default::default(),
-                word: Default::default(),
-                n_words: 0,
-                val0: 0,
-                n_instrs: 0,
-                label: "",
-            })
-        });
+        if c < n && c > *cuts.last().unwrap() {
+            cuts.push(c);
+        }
     }
-    let mut entries = Vec::new();
-    let mut i = 0usize;
-    while i < per.len() {
-        let (h, w0, _) = &per[i];
-        let mut count = 1usize;
-        let mut stride: Vec<i64> = vec![0; w0.len()];
-        if i + 1 < per.len() && per[i + 1].0 == *h {
-            let d: Vec<i64> = per[i + 1]
-                .1
-                .iter()
-                .zip(w0)
-                .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
-                .collect();
-            let fits = |q: usize, ws: &[u64]| {
-                ws.iter()
-                    .zip(w0)
-                    .zip(&d)
-                    .all(|((b, a), d)| aff(*a, *b, *d, q as i64))
-            };
-            if fits(1, &per[i + 1].1) {
-                stride = d.clone();
-                count = 2;
-                while i + count < per.len()
-                    && per[i + count].0 == *h
-                    && fits(count, &per[i + count].1)
-                {
-                    count += 1;
+    cuts.push(n);
+    let chunks: Vec<(Vec<Entry>, HashMap<u128, [u32; NUM_CHIPS]>)> = cuts
+        .par_windows(2)
+        .map(|w| {
+            let (lo, hi) = (w[0], w[1]);
+            let mut bodies: HashMap<u128, [u32; NUM_CHIPS]> = HashMap::new();
+            let mut entries = Vec::new();
+            let mut i = lo;
+            let mut last_h: Option<u128> = None;
+            while i < hi {
+                let (h, w0, rows) = &per[i];
+                if last_h != Some(*h) {
+                    bodies.entry(*h).or_insert(*rows);
+                    last_h = Some(*h);
                 }
+                let mut count = 1usize;
+                let mut stride: Vec<i64> = vec![0; w0.len()];
+                if i + 1 < hi && per[i + 1].0 == *h {
+                    let d: Vec<i64> = per[i + 1]
+                        .1
+                        .iter()
+                        .zip(w0)
+                        .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
+                        .collect();
+                    let fits = |q: usize, ws: &[u64]| {
+                        ws.iter()
+                            .zip(w0)
+                            .zip(&d)
+                            .all(|((b, a), d)| aff(*a, *b, *d, q as i64))
+                    };
+                    if fits(1, &per[i + 1].1) {
+                        stride = d.clone();
+                        count = 2;
+                        while i + count < hi
+                            && per[i + count].0 == *h
+                            && fits(count, &per[i + count].1)
+                        {
+                            count += 1;
+                        }
+                    }
+                }
+                entries.push(Entry {
+                    body: *h,
+                    first_seg: i,
+                    count: count as u32,
+                    seg_stride: 1,
+                    base: w0.clone(),
+                    stride,
+                });
+                i += count;
             }
+            (entries, bodies)
+        })
+        .collect();
+    let mut romv: HashMap<u128, Arc<Body>> = HashMap::new();
+    let mut entries = Vec::with_capacity(chunks.iter().map(|c| c.0.len()).sum());
+    for (es, bodies) in chunks {
+        entries.extend(es);
+        for (h, rows) in bodies {
+            romv.entry(h).or_insert_with(|| {
+                Arc::new(Body {
+                    rows,
+                    width: [0; NUM_CHIPS],
+                    cst: Default::default(),
+                    word: Default::default(),
+                    n_words: 0,
+                    val0: 0,
+                    n_instrs: 0,
+                    label: "",
+                })
+            });
         }
-        entries.push(Entry {
-            body: *h,
-            first_seg: i,
-            count: count as u32,
-            seg_stride: 1,
-            base: w0.clone(),
-            stride,
-        });
-        i += count;
     }
     lap("rom + entries", &mut stamps);
     let pages = layout(&entries, &romv);
     lap("layout", &mut stamps);
-    let seg_body: Vec<u128> = per.iter().map(|p| p.0).collect();
-    let mut order = page_order(&entries, &romv, &pages, &seg_body);
+    let seg_rows: Vec<[u32; NUM_CHIPS]> = per.par_iter().map(|p| p.2).collect();
+    let mut order = page_order_rows(&entries, &pages, &seg_rows);
     order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
     lap("page order", &mut stamps);
+    let (n_per, n_bodies, n_entries) = (per.len(), romv.len(), entries.len());
+    // Millions of small buffers: freed off the schedule's path.
+    std::thread::spawn(move || drop((per, entries, romv, pages)));
     eprintln!(
         "PAGED L1 STAGES: {} leaves {} bodies {} entries | {}",
-        per.len(),
-        romv.len(),
-        entries.len(),
+        n_per,
+        n_bodies,
+        n_entries,
         stamps
             .iter()
             .map(|(n, t)| format!("{n} @{t:.3}s"))
             .collect::<Vec<_>>()
             .join(", ")
     );
-    Ok(order)
+    Ok((order, leaves, seg_rows))
 }
 
 /// [`derive`]'s copy a only: the leaf relocated once and compiled once (unpadded), digested over
@@ -1879,12 +1964,79 @@ pub(crate) fn set_paged(order: Arc<Vec<Vec<u32>>>) {
     *PAGED.lock().unwrap() = Some(order);
 }
 
+/// PoC lever (b): level 1's inverse page order (`inv[c][emission row]` = its paged row), keyed by
+/// the address of the program's instruction buffer; the executor writes each record at its paged
+/// row through it, so no gather follows the execution.
+static PAGED_INV: RwLock<Option<(usize, Arc<Vec<Vec<u32>>>)>> = RwLock::new(None);
+static INV_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// PoC: `order`'s inverse per chip (`order` is a permutation of each chip's real rows).
+pub(crate) fn inverse(order: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    order
+        .par_iter()
+        .map(|o| {
+            let mut inv = vec![0u32; o.len()];
+            let at = inv.as_mut_ptr() as usize;
+            o.par_iter().enumerate().with_min_len(1 << 14).for_each(|(i, &e)| {
+                assert!((e as usize) < o.len());
+                // SAFETY: `o` is a permutation of 0..len, so every write is in bounds and the
+                // writes are to distinct cells.
+                unsafe { *(at as *mut u32).add(e as usize) = i as u32 };
+            });
+            inv
+        })
+        .collect()
+}
+
+/// PoC: keep `inv` for the execution of the program whose instructions start at `key`.
+pub(crate) fn set_paged_inv(key: usize, inv: Arc<Vec<Vec<u32>>>) {
+    *PAGED_INV.write().unwrap() = Some((key, inv));
+}
+
+/// PoC: the inverse page order for `instrs`' program, if it is level 1's paged program.
+pub(crate) fn paged_inv(instrs: &[Instr]) -> Option<Arc<Vec<Vec<u32>>>> {
+    let g = PAGED_INV.read().unwrap();
+    match &*g {
+        Some((k, inv)) if *k == instrs.as_ptr() as usize => {
+            INV_USED.store(true, std::sync::atomic::Ordering::Relaxed);
+            Some(Arc::clone(inv))
+        }
+        _ => None,
+    }
+}
+
+/// PoC: the record row `slot` of `instr` moved to its paged row (B3L and PUBLIC stay put).
+#[inline]
+pub(crate) fn paged_slot(inv: &[Vec<u32>], instr: &Instr, slot: u32) -> u32 {
+    use compiler::chip;
+    let c = match instr {
+        Instr::BaseAlu { .. } => chip::BALU,
+        Instr::ExtAlu { .. } => chip::XALU,
+        Instr::Select { .. } => chip::SELECT,
+        Instr::BitDec { .. } => chip::BITDEC,
+        Instr::Mux { .. } => chip::MUX,
+        Instr::Hint { .. } => chip::HINT,
+        Instr::Pack { .. } | Instr::Unpack { .. } => chip::LANES,
+        _ => return slot,
+    };
+    inv[c][slot as usize]
+}
+
 /// PoC: level 1's records gathered by the order [`page_program`] kept (taken: once a prove).
 pub(crate) fn page_records(records: &mut super::executor::LfmRecords) -> f64 {
     let Some(order) = PAGED.lock().unwrap().take() else {
         return 0.0;
     };
     let t = Instant::now();
+    *PAGED_INV.write().unwrap() = None;
+    if INV_USED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        // The executor wrote every paged chip's records at its paged row; PUBLIC (52 rows) only.
+        let o = &order[compiler::chip::PUBLIC];
+        if !o.is_empty() && records.public.len() == o.len() {
+            records.public = o.iter().map(|&i| records.public[i as usize]).collect();
+        }
+        return t.elapsed().as_secs_f64();
+    }
     fn gather<T: Clone + Send + Sync>(v: &mut Vec<T>, o: &[u32]) {
         if !o.is_empty() && v.len() == o.len() {
             let g: Vec<T> = o.par_iter().map(|&i| v[i as usize].clone()).collect();
