@@ -3155,15 +3155,13 @@ impl WhirBlockPlan {
             LAST_PART_ENDS.with(|c| *c.borrow_mut() = Some(ends));
         }
         let t_compile = std::time::Instant::now();
-        // Design A10 (PoC, `ZF_A10_PCOMPILE=1`): the leaf compiled in parallel (the same program
-        // row for row, [`super::compiler::compile_parallel`]).
+        // Design A11: the cut leaf compiled in parallel (the same program row for row,
+        // [`super::compiler::compile_parallel`]). Box B, 13 first-visit blocks, ABAB: leaf 1's
+        // compile median 0.58 / 0.66 -> 0.27 / 0.26 s, the sum -3.2 / -6.4 s. (A10 measured a
+        // regression on a 28-thread host, 0.57 -> 0.73 s: a small host may want it off.)
         #[cfg(feature = "parallel")]
         #[allow(unused_mut)]
-        let mut program = if std::env::var("ZF_A10_PCOMPILE").as_deref() == Ok("1") {
-            super::compiler::compile_parallel(source)
-        } else {
-            compile(source)
-        };
+        let mut program = super::compiler::compile_parallel(source);
         #[cfg(not(feature = "parallel"))]
         let program = compile(source);
         let compile_s = t_compile.elapsed().as_secs_f64();
