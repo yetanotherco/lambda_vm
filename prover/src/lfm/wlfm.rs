@@ -6078,7 +6078,47 @@ fn prove_closing_stack(
         t_open.elapsed().as_secs_f64(),
         t.elapsed().as_secs_f64(),
     );
+    if std::env::var_os("ZF_A5_SHAPES").is_some() {
+        a5_print_shapes(artifacts, shapes);
+    }
     Ok(proof)
+}
+
+/// PoC (design A5): every table's chip, width, instruction prefix and height, with the
+/// prefix cells (the closing stack's) and the stacked cells (its group's), per level.
+fn a5_print_shapes(artifacts: &WlfmArtifacts, shapes: &[(usize, usize)]) {
+    let mut kind: Vec<String> = Vec::new();
+    for (c, chunks) in artifacts.lfm_chunks.iter().enumerate() {
+        for (i, _) in chunks.iter().enumerate() {
+            kind.push(format!("chip{c}.{i}"));
+        }
+    }
+    let (mut pre, mut st) = (0usize, 0usize);
+    let sizes = artifacts.sizes.clone();
+    let mut group_of = Vec::new();
+    for (g, &n) in sizes.iter().enumerate() {
+        group_of.extend(std::iter::repeat_n(g, n));
+    }
+    for (t, &(width, nv)) in shapes.iter().enumerate() {
+        let count = artifacts.counts.get(t).copied().unwrap_or(0);
+        let p = count << nv;
+        let s = width.saturating_sub(count) << nv;
+        pre += p;
+        st += s;
+        eprintln!(
+            "A5 SHAPE t {t} {} g {} width {width} prefix {count} nv {nv} prefix_cells {p} stacked_cells {s}",
+            kind.get(t).map_or("b3l", String::as_str),
+            group_of.get(t).copied().unwrap_or(usize::MAX),
+        );
+    }
+    eprintln!(
+        "A5 SHAPE total tables {} groups {:?} prefix_cells {pre} ({:.3} x 2^27) stacked_cells {st} ({:.3} x 2^27) lfm_chunks {:?}",
+        shapes.len(),
+        sizes,
+        pre as f64 / (1u64 << 27) as f64,
+        st as f64 / (1u64 << 27) as f64,
+        artifacts.lfm_chunks,
+    );
 }
 
 /// PoC (G2): whether a retired closing stack goes up once as a narrow store
