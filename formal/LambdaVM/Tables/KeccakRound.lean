@@ -1570,7 +1570,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       exact ⟨by rw [Erc]; exact h2, by rw [Eio, h3]; exact BytewiseCore.xor_lt h1 h2,
         by rw [Eio, Ech, Erc]; exact h3⟩
     -- the round constant, from `KECCAK_RC`
-    obtain ⟨rr, hrr, hround, hr0, hr1, hr2, hr3, hr4, hr5, hr6, hr7⟩ := hrc hcount
+    obtain ⟨hrr, hr0, hr1, hr2, hr3, hr4, hr5, hr6, hr7⟩ := hrc hcount
     -- the two shift groups, read on naturals
     have Hs1 : ∀ x < 5, ∀ hw < 4,
         hwVal (vval r.cxz (cxzIdx x 3 (2 * hw))) (vval r.cxz (cxzIdx x 3 (2 * hw + 1))) * 2
@@ -1649,9 +1649,9 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
         shiftRho := Hsr
         chiAndsOf := fun x hx y hy b hb => (Hand x hx y hy b hb).2
         chiOf := fun x hx y hy b hb => (Hxor x hx y hy b hb).2
-        roundLt := fun _ => by rw [hround]; exact hrr
+        roundLt := fun _ => hrr
         rcOf := fun _ => by
-          simp only [laneOf, Erc, hr0, hr1, hr2, hr3, hr4, hr5, hr6, hr7, hround]
+          simp only [laneOf, Erc, hr0, hr1, hr2, hr3, hr4, hr5, hr6, hr7]
           exact ofBytes_rcByte hrr
         iotaOf := fun b hb => (Hio b hb).2.2 }
   completeness := by
@@ -1727,7 +1727,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     · intro hcount
       have hne := ne_zero_of_countUpTo hcount
       have hbytes := rcByte_of_lane h.rcByte (h.rcOf hne)
-      exact ⟨(ProvableStruct.eval env.toEnvironment input_var).round.val, h.roundLt hne, rfl,
+      exact ⟨h.roundLt hne,
         by rw [← Erc]; exact hbytes 0 (by norm_num),
         by rw [← Erc]; exact hbytes 1 (by norm_num), by rw [← Erc]; exact hbytes 2 (by norm_num),
         by rw [← Erc]; exact hbytes 3 (by norm_num), by rw [← Erc]; exact hbytes 4 (by norm_num),
