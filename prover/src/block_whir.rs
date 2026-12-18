@@ -6185,9 +6185,9 @@ struct SlotBuf<'a> {
     sent: usize,
     /// The group-cap choice ([`Packer::slot_past_cap`]) was made (once the run's AIRs are set).
     decided: bool,
-    /// The prepared run the slot packing did not reserve, for the ordinary packing if the
-    /// choice leaves the slot plan.
-    prepared: Option<PreparedRun>,
+    /// The group-cap choice left the slot plan: every table but the page group's goes to the
+    /// ordinary packing; the page group stays the slot plan's (its prepared roots the key's).
+    ordinary: bool,
 }
 
 struct SlotItem<'a> {
@@ -6414,9 +6414,8 @@ struct OwnGroups<'a, 'p> {
 
 impl<'a> Packer<'a, '_> {
     fn reserve_prepared(&mut self, prepared: PreparedRun) -> Result<(), Error> {
-        if let Some(slot) = self.slot.as_mut() {
+        if self.slot.is_some() {
             // The page group holds every prepared table.
-            slot.prepared = Some(prepared);
             return Ok(());
         }
         if let Some(range) = &mut self.range {
@@ -6941,7 +6940,7 @@ impl<'a> Packer<'a, '_> {
     /// AIRs); the groups that close are sent. `finish`: every kind must be known.
     fn drain_slots(&mut self, finish: bool) -> Result<(), Error> {
         if self.slot_past_cap() {
-            return self.leave_slots();
+            self.leave_slots();
         }
         loop {
             let slot = self.slot.as_mut().expect("slot packing");
@@ -6964,6 +6963,18 @@ impl<'a> Packer<'a, '_> {
                 Key::Local(_) => "LOCAL_BYTES".to_string(),
             };
             slot.pending.remove(0);
+            if slot.ordinary && !slot_plan::is_page_or_fixed(&kind) {
+                let item = slot.items[id].take().expect("a pending table is held");
+                self.place_main(
+                    item.key,
+                    item.shape,
+                    item.table,
+                    item.counts,
+                    item.place,
+                    Some(item.bytes),
+                )?;
+                continue;
+            }
             let streamed = matches!(key, Key::Streamed(..));
             let closed = slot.stream.place(id, &kind, shape, streamed);
             let any = !closed.is_empty();
@@ -7010,32 +7021,22 @@ impl<'a> Packer<'a, '_> {
         past
     }
 
-    /// The rest leaves the slot plan ([`Self::slot_past_cap`]): every held table, in arrival
-    /// order, goes to the ordinary packing; the prepared run is reserved where it begins.
-    fn leave_slots(&mut self) -> Result<(), Error> {
-        let Some(mut slot) = self.slot.take() else {
-            return Ok(());
+    /// The rest leaves the slot plan ([`Self::slot_past_cap`]): a fresh slot machine that only
+    /// the page and once-a-block tables reach (its page group, cut at the finish as the slot
+    /// plan's), and every held table, in arrival order, given again to [`Self::drain_slots`],
+    /// which sends the others to the ordinary packing.
+    fn leave_slots(&mut self) {
+        let cap = self.cap.get();
+        let maxp = self.max_polys;
+        let Some(slot) = self.slot.as_mut() else {
+            return;
         };
-        let mut prepared = slot.prepared.take();
-        for item in slot.items.into_iter().flatten() {
-            if let (Key::Air(i), Some(run)) = (item.key, prepared.as_ref())
-                && i == run.first
-            {
-                self.reserve_prepared(prepared.take().expect("the prepared run"))?;
-            }
-            self.place_main(
-                item.key,
-                item.shape,
-                item.table,
-                item.counts,
-                item.place,
-                Some(item.bytes),
-            )?;
-        }
-        if let Some(run) = prepared {
-            self.reserve_prepared(run)?;
-        }
-        Ok(())
+        slot.ordinary = true;
+        slot.stream = slot_plan::SlotStream::new(cap, maxp);
+        slot.sent = 0;
+        slot.pending = (0..slot.items.len())
+            .filter(|&id| slot.items[id].is_some())
+            .collect();
     }
 
     /// Route 2: the slot groups of `ids` (the slot machine's handles), taken
@@ -11006,7 +11007,7 @@ fn prove_streamed_on_host<'a>(
                                 classes: String::new(),
                                 sent: 0,
                                 decided: false,
-                                prepared: None,
+                                ordinary: false,
                             }),
                     };
                 // Off the inline path, the prepared columns wait until the
