@@ -3,6 +3,7 @@ module
 public import LambdaVM.Verifier.BlockWitness
 public import LambdaVM.Verifier.Group
 public import LambdaVM.Verifier.CommitWitness
+public import LambdaVM.Verifier.Statement
 
 @[expose] public section
 
@@ -31,6 +32,11 @@ leaves within its bin's steps), besides WHIR and Fiat-Shamir.
 Balance.logUp`, the block verifier accepts for at most a fraction
 `((n · L + n) + m + Σ_g ((n_g · L + n_g) + restBound_g)) / |K|` of its challenges**, `n` the
 global leaves, `n_g` group `g`'s local ones, `restBound_g` its bins' and sumcheck's bound.
+
+`spec_e2e` takes it to Clean's statement: for an ensemble sound for `logUpUpTo N`
+(`Ensemble.Soundness`) whose heights pass the statement's checks (`Statement.lean`), **if the
+public input fails the ensemble's `Spec`, the block verifier accepts for at most that fraction**
+(`not_valid_of_not_spec`).
 -/
 
 open LambdaVM.Verifier.Group LambdaVM.Verifier.BlockWitness
@@ -222,5 +228,84 @@ theorem block_e2e [Fintype K] [DecidableEq K] (busId : String → F)
   have hc := hc.2
   simp only [Group.OutCheck, h] at hc
   exact hc
+
+/-- **Spec failure is caught by the statement.** The statement's checks on the heights give
+Clean's `InteractionsFit` for counted pulls (`Statement.interactionsFit_upTo_of_checks`), and
+balance under `logUpUpTo N` is balance under `logUp`. So if an ensemble that is sound for
+`logUpUpTo N` under `Assumptions` and `Spec` (Clean's `Ensemble.Soundness`) has a witness whose
+public input fails `Spec`, the witness does not satisfy its constraints and balance. -/
+theorem not_valid_of_not_spec {N : ℕ}
+    {Assumptions : PublicIO F → List ℕ → Prop} {Spec : PublicIO F → Prop}
+    (hsound : ens.Soundness (Balance.logUpUpTo N) Assumptions Spec) {numVars : List ℕ}
+    (hchk : Statement.HeightChecks numVars) {b : Component F → ℕ} {V : ℕ}
+    (hrow : Statement.TableBound ens b V) (hN : 1 ≤ N)
+    (hp : (V + 2 ^ Statement.maxTableVars * (ens.tables.map b).sum) * N < ringChar F)
+    (witness : EnsembleWitness ens) (hheights : witness.heights = Statement.heightsOf numVars)
+    (hassm : Assumptions witness.publicInput witness.heights) (hspec : ¬ Spec witness.publicInput) :
+    ¬ (witness.Constraints ∧ witness.Balanced Balance.logUp) := fun ⟨hc, hb⟩ =>
+  hspec (hsound _ _ hassm ⟨hheights ▸ Statement.interactionsFit_upTo_of_checks hchk hrow hN hp,
+    witness, rfl, rfl, hc, (balanced_upTo_iff witness N).2 hb⟩)
+
+open scoped Classical in
+/-- **The block verifier, up to the ensemble's spec.** `block_e2e` for an ensemble that is sound
+in Clean's sense for counted pulls (`logUpUpTo N`, every ensemble since counted pulls), with
+heights that pass the statement's checks (`Statement.lean`): if the public input fails the
+ensemble's `Spec` (and its heights meet `Assumptions`), the block verifier accepts for at most
+the fraction of `block_e2e` of its challenges. -/
+theorem spec_e2e [Fintype K] [DecidableEq K] (busId : String → F)
+    (hbus : DistinctBusIds busId ens.channels) (L : ℕ) (hL : ∀ c ∈ ens.channels, c.arity + 1 ≤ L)
+    (witness : EnsembleWitness ens) (cls : Fin witness.interactions.length → Option G)
+    (hlookups : ∀ component ∈ ens.tables, component.operations.lookups = [])
+    (hcover : Covers comp rows witness) (m : ℕ)
+    (hm : ∀ g t, (comp g t).operations.constraints.length ≤ m)
+    (d : G → ℕ) (hn : ∀ g t, (ly g).n t ≤ (ly g).rounds)
+    (hdeg : ∀ g αz β αzg t,
+      ((mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).table t).DegreeBound (d g))
+    (hsteps : ∀ g j (x : { x : (t : Fin (T g)) × (i : Fin (k g)) × (Fin ((ly g).cut t i) → Bool) //
+      (ly g).bin x.1 x.2.1 = some j ∧ x.2.2 ∈ (ly g).real x.1 x.2.1 }),
+      (ly g).b' x.1.1 x.1.2.1 + (ly g).n x.1.1 ≤ 2 * (ly g).L j)
+    (hpad : ∀ g αz β αzg t i, Chunks.Padded ((ly g).real t i)
+      ((mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).numL t i)
+      ((mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).denL t i))
+    (Lc : G → ℕ) (hcut : ∀ g t i, (ly g).cut t i ≤ Lc g)
+    (lslot : (g : G) → { k // cls k = some g } →
+      (τ : (ly g).Trees (loc g) true) × (Fin ((ly g).height (loc g) true τ) → Bool))
+    (hlplaced : ∀ g αz β αzg, Gkr.Placed ((ly g).height (loc g) true)
+      (fun τ => (mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).leafP τ.1 τ.2)
+      (fun τ => (mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).leafQ τ.1 τ.2)
+      (classNum witness cls (some g))
+      (fun i => αzg.2 - compress αzg.1 (classMsg busId witness cls (some g) i)) (lslot g))
+    {ch : RawChannel F} {h : ch.arity = 2} (hbusC : busId ch.name = 21) {s mo : ℕ}
+    {out : Fin mo → F} (hpub : CommitWitness.Publishes witness ch h s out)
+    (hcls : ∀ k : Fin witness.interactions.length, k.1 < mo → cls k = none)
+    (gslot : TableG witness cls mo →
+      (x : GTree ly loc) × (Fin ((ly x.1).height (loc x.1) false x.2) → Bool))
+    (hgplaced : ∀ αz β (αzg : G → K × K), Gkr.Placed
+      (fun x : GTree ly loc => (ly x.1).height (loc x.1) false x.2)
+      (fun x => (mkSides (ly x.1) (consC ly comp rows x.1) (num x.1) (den x.1) αz β
+        (αzg x.1)).leafP x.2.1 x.2.2)
+      (fun x => (mkSides (ly x.1) (consC ly comp rows x.1) (num x.1) (den x.1) αz β
+        (αzg x.1)).leafQ x.2.1 x.2.2)
+      (fun i => classNum witness cls none i.1)
+      (fun i => αz.2 - compress αz.1 (classMsg busId witness cls none i.1)) gslot)
+    {N : ℕ} {Assumptions : PublicIO F → List ℕ → Prop} {Spec : PublicIO F → Prop}
+    (hsound : ens.Soundness (Balance.logUpUpTo N) Assumptions Spec) {numVars : List ℕ}
+    (hchk : Statement.HeightChecks numVars) {b : Component F → ℕ} {V : ℕ}
+    (hrow : Statement.TableBound ens b V) (hN : 1 ≤ N)
+    (hp : (V + 2 ^ Statement.maxTableVars * (ens.tables.map b).sum) * N < ringChar F)
+    (hheights : witness.heights = Statement.heightsOf numVars)
+    (hassm : Assumptions witness.publicInput witness.heights) (hspec : ¬ Spec witness.publicInput) :
+    (univ.filter fun c : (K × K) × K × ((g : G) → Omega (ly g) K) =>
+        OutputCheck ly loc comp rows num den pr s out c.1 c.2.1 c.2.2 ∧
+        ∀ g, GroupAcc (consC ly comp rows g) (num g) (den g) (loc g) (pr g) (d g) (hn g) c.1
+          c.2.1 (c.2.2 g)).card * Fintype.card K ≤
+      ((Fintype.card { k // cls k = none } * L + Fintype.card { k // cls k = none }) +
+          (m + ∑ g, ((Fintype.card { k // cls k = some g } * L +
+            Fintype.card { k // cls k = some g }) +
+            restBound (ly g) (consC ly comp rows g) (num g) (den g) (d g) (Lc g)))) *
+        (Fintype.card (K × K) * (Fintype.card K * Fintype.card ((g : G) → Omega (ly g) K))) :=
+  block_e2e ly loc comp rows num den pr busId hbus L hL witness cls hlookups hcover m hm d hn hdeg
+    hsteps hpad Lc hcut lslot hlplaced hbusC hpub hcls gslot hgplaced
+    (not_valid_of_not_spec hsound hchk hrow hN hp witness hheights hassm hspec)
 
 end LambdaVM.Verifier.EndToEnd

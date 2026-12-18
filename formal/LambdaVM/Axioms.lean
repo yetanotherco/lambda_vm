@@ -125,3 +125,5 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Verifier.Group.group_sound
 #print axioms LambdaVM.Verifier.EndToEnd.global_passes
 #print axioms LambdaVM.Verifier.EndToEnd.block_e2e
+#print axioms LambdaVM.Verifier.EndToEnd.not_valid_of_not_spec
+#print axioms LambdaVM.Verifier.EndToEnd.spec_e2e

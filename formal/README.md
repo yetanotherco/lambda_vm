@@ -531,7 +531,10 @@ Seven more files put the pieces together:
   are: the sides on the cube are the witness's interactions at their slots
   with `0/1` padding (`Gkr.Placed`, `Chunks.Padded`), the tables' degree,
   every tree fits in its bin's steps, the verifier publishes `out`
-  (`Publishes`); and WHIR and Fiat-Shamir.
+  (`Publishes`); and WHIR and Fiat-Shamir. `spec_e2e` ends at Clean: for
+  an ensemble sound for `logUpUpTo N` whose heights pass the statement's
+  checks, a public input that fails the ensemble's `Spec` is accepted with
+  at most the same probability (`not_valid_of_not_spec`).
 - `Static.lean`: `Fixed` and `StaticLookupChannel`. Rust commits BITWISE as
   `2^n` rows of fixed columns and a multiplicity column; the model has one
   row of multiplicities (`countedPushStatic`). If the verifier's own columns
