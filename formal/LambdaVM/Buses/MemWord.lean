@@ -182,4 +182,55 @@ lemma offset_of_key {addr : F p} {o : ℕ} (ho : o < 8)
     exact val_natCast_of_lt_two_pow_40 (by omega)
   omega
 
+/-- Three bits that add to one: exactly one is set. -/
+lemma onehot3 {a b c : F p} (ha : IsBool a) (hb : IsBool b) (hc : IsBool c) (hs : a + b + c = 1) :
+    (a = 1 ∧ b = 0 ∧ c = 0) ∨ (a = 0 ∧ b = 1 ∧ c = 0) ∨ (a = 0 ∧ b = 0 ∧ c = 1) := by
+  have b0 := IsBool.val_lt_two ha
+  have b1 := IsBool.val_lt_two hb
+  have b2 := IsBool.val_lt_two hc
+  have hc' : ((a.val + b.val + c.val : ℕ) : F p) = ((1 : ℕ) : F p) := by
+    push_cast
+    simp only [ZMod.natCast_zmod_val]
+    exact hs
+  have hsum : a.val + b.val + c.val = 1 :=
+    natCast_inj_of_lt (lt_p_of_lt_two_pow_40 (by omega)) (lt_p_of_lt_two_pow_40 (by norm_num)) hc'
+  simp only [← val_eq_one_iff, ← ZMod.val_eq_zero]
+  omega
+
+/-- Three bits that add to zero are zero. -/
+lemma zero3 {a b c : F p} (ha : IsBool a) (hb : IsBool b) (hc : IsBool c) (hs : a + b + c = 0) :
+    a = 0 ∧ b = 0 ∧ c = 0 := by
+  have b0 := IsBool.val_lt_two ha
+  have b1 := IsBool.val_lt_two hb
+  have b2 := IsBool.val_lt_two hc
+  have hc' : ((a.val + b.val + c.val : ℕ) : F p) = ((0 : ℕ) : F p) := by
+    push_cast
+    simp only [ZMod.natCast_zmod_val]
+    exact hs
+  have hsum : a.val + b.val + c.val = 0 :=
+    natCast_inj_of_lt (lt_p_of_lt_two_pow_40 (by omega)) (lt_p_of_lt_two_pow_40 (by norm_num)) hc'
+  simp only [← ZMod.val_eq_zero]
+  omega
+
+/-- The second word of a crossing access is the next word: its key is the first key plus 8,
+with the carry taken into the high half only from the last word of a low range. -/
+lemma next_key {k hi c : F p} (hk : k.val < 2^32) (hhi : hi.val < 2^32) (hc : IsBool c)
+    (hcar : c * (k - 4294967288) = 0) (h2 : (k + 8 - 4294967296 * c).val < 2^32) :
+    (k + 8 - 4294967296 * c).val + 2^32 * (hi + c).val = k.val + 2^32 * hi.val + 8 := by
+  rcases hc with rfl | rfl
+  · have e : k + 8 = ((k.val + 8 : ℕ) : F p) := by push_cast; rw [ZMod.natCast_zmod_val]
+    have hv : (k + 8).val = k.val + 8 := by
+      rw [e]; exact val_natCast_of_lt_two_pow_40 (by omega)
+    simp only [mul_zero, sub_zero, add_zero]
+    omega
+  · have hk' : k = 4294967288 := sub_eq_zero.mp (by simpa using hcar)
+    subst hk'
+    have e : hi + 1 = ((hi.val + 1 : ℕ) : F p) := by push_cast; rw [ZMod.natCast_zmod_val]
+    have hv : (hi + 1).val = hi.val + 1 := by
+      rw [e]; exact val_natCast_of_lt_two_pow_40 (by omega)
+    have h0 : (4294967288 + 8 - 4294967296 * 1 : F p) = 0 := by norm_num
+    rw [h0, hv, val_ofNat 4294967288 (by norm_num)]
+    simp
+    omega
+
 end LambdaVM.MemWord

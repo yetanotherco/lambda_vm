@@ -211,9 +211,13 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Ensembles.Machine.cpu_rows_correct
 #print axioms LambdaVM.Ensembles.Machine.read_sees_last_write
 
--- The word memory: MEM_LOAD8, MEM_STORE8, MEM_LOADW and MEMW_W.
+-- The word memory: the six CPU load and store tables and MEMW_W.
 #print axioms LambdaVM.MEM_LOAD8.circuit
 #print axioms LambdaVM.MEM_STORE8.circuit
 #print axioms LambdaVM.MEM_LOADW.circuit
 #print axioms LambdaVM.MEMW_W.circuit
 #print axioms LambdaVM.MemWord.stepsForward
+#print axioms LambdaVM.MEM_STOREW.circuit
+#print axioms LambdaVM.MEM_LOAD2W.circuit
+#print axioms LambdaVM.MEM_STORE2W.circuit
+#print axioms LambdaVM.MemWord.next_key

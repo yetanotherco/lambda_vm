@@ -2308,3 +2308,157 @@ fn lean_diff_mem_loadw() {
     );
     assert_same("MEM_LOADW", &report);
 }
+
+#[test]
+fn lean_diff_mem_storew() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::mem_storew::{
+        MemStoreWConstraints, StoreWRow, bus_interactions, cols,
+        generate_mem_storew_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xC5);
+    let mut rows: Vec<StoreWRow> = Vec::new();
+    // Every width at every offset that keeps it inside the word.
+    for (i, address) in word_addresses(&mut rng, 5).into_iter().enumerate() {
+        for width in [1u8, 2, 4] {
+            for offset in 0..=(8 - u64::from(width)) {
+                let (ts, old_ts) = word_steps(&mut rng, i + offset as usize);
+                rows.push(
+                    StoreWRow::new(
+                        address + offset,
+                        ts,
+                        old_ts,
+                        width,
+                        rng.next_u64(),
+                        rng.next_u64(),
+                    )
+                    .expect("row"),
+                );
+            }
+        }
+    }
+    let trace = generate_mem_storew_trace_segments_as(&[&rows], TraceForm::Wide);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MEM_STOREW", &honest, &[cols::MU]);
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 11, "[MEM_STOREW] eleven interactions");
+    let report = compare(
+        "MEM_STOREW",
+        &load_lean("mem_storew"),
+        &MemStoreWConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert_same("MEM_STOREW", &report);
+}
+
+#[test]
+fn lean_diff_mem_load2w() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::mem_load2w::{
+        Load2WRow, MemLoad2WConstraints, bus_interactions, cols,
+        generate_mem_load2w_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xC6);
+    let mut rows: Vec<Load2WRow> = Vec::new();
+    // Every width at every offset that crosses, signed and not; the address list holds the
+    // last word of a low range, where the second key carries.
+    let bases = [0u64, 8, (1 << 32) - 8, 1 << 32, 0x7_FFFF_FFF8];
+    for (i, base) in bases.into_iter().enumerate() {
+        for width in [2u8, 4, 8] {
+            for offset in (9 - u64::from(width))..8 {
+                let (ts, old_ts) = word_steps(&mut rng, i + offset as usize);
+                let old_ts2 = ts - 1 - rng.next_u64() % (1 << 20);
+                let words = if i == 0 {
+                    [0x80_7F_FF_01_80_7F_FF_01, 0x7F_80_01_FF_7F_80_01_FF]
+                } else {
+                    [rng.next_u64(), rng.next_u64()]
+                };
+                for signed in [false, true] {
+                    rows.push(
+                        Load2WRow::new(base + offset, ts, [old_ts, old_ts2], width, signed, words)
+                            .expect("row"),
+                    );
+                }
+            }
+        }
+    }
+    rows.pop();
+    let trace = generate_mem_load2w_trace_segments_as(&[&rows], TraceForm::Wide);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MEM_LOAD2W", &honest, &[cols::MU]);
+    assert!(
+        honest.iter().any(|r| r[cols::CARRY] == FE::one()),
+        "[MEM_LOAD2W] no carrying row in the trace"
+    );
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 19, "[MEM_LOAD2W] nineteen interactions");
+    let report = compare(
+        "MEM_LOAD2W",
+        &load_lean("mem_load2w"),
+        &MemLoad2WConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert_same("MEM_LOAD2W", &report);
+}
+
+#[test]
+fn lean_diff_mem_store2w() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::mem_store2w::{
+        MemStore2WConstraints, Store2WRow, bus_interactions, cols,
+        generate_mem_store2w_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xC7);
+    let mut rows: Vec<Store2WRow> = Vec::new();
+    // Every width at every offset that crosses; the address list holds the last word of a
+    // low range, where the second key carries.
+    let bases = [0u64, 8, (1 << 32) - 8, 1 << 32, 0x7_FFFF_FFF8];
+    for (i, base) in bases.into_iter().enumerate() {
+        for width in [2u8, 4, 8] {
+            for offset in (9 - u64::from(width))..8 {
+                let (ts, old_ts) = word_steps(&mut rng, i + offset as usize);
+                let old_ts2 = ts - 1 - rng.next_u64() % (1 << 20);
+                rows.push(
+                    Store2WRow::new(
+                        base + offset,
+                        ts,
+                        [old_ts, old_ts2],
+                        width,
+                        rng.next_u64(),
+                        [rng.next_u64(), rng.next_u64()],
+                    )
+                    .expect("row"),
+                );
+            }
+        }
+    }
+    let trace = generate_mem_store2w_trace_segments_as(&[&rows], TraceForm::Wide);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MEM_STORE2W", &honest, &[cols::MU]);
+    assert!(
+        honest.iter().any(|r| r[cols::CARRY] == FE::one()),
+        "[MEM_STORE2W] no carrying row in the trace"
+    );
+    let interactions = bus_interactions();
+    assert_eq!(
+        interactions.len(),
+        21,
+        "[MEM_STORE2W] twenty-one interactions"
+    );
+    let report = compare(
+        "MEM_STORE2W",
+        &load_lean("mem_store2w"),
+        &MemStore2WConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert_same("MEM_STORE2W", &report);
+}
