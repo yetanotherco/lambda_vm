@@ -130,9 +130,17 @@ pub fn wlfm_leg_builder() -> LfmBuilder {
 /// [`wlfm_leg_builder`] for `child`, with the cap check its deriver named.
 fn child_leg_builder(child: &WlfmChild) -> LfmBuilder {
     let b = wlfm_leg_builder();
-    match child.cap_mux {
+    let b = match child.cap_mux {
         Some(mode) => b.with_cap_mux(mode),
         None => b,
+    };
+    // PoC (review B2): a leg of today's chain (a statement-bound child) reserves the sink, as
+    // its level takes witness multiplicities ([`super::levels::levers_bound`]). Last option:
+    // it allocates address 0.
+    if child.artifacts.bound.is_some() && super::levels::level1_witness_mult_on() {
+        b.with_witness_mult()
+    } else {
+        b
     }
 }
 
