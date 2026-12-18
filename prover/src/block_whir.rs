@@ -339,11 +339,28 @@ fn mem_available() -> Option<u64> {
 
 /// What this process holds now that a block's base does not take back: its
 /// resident set (Linux `VmRSS`) less the allocator's freed pages still
-/// resident ([`held_from`]). 0 where the resident set is not read (off
-/// Linux). The BLAKE2B_ROUND admission's base is at least this
-/// (`tables::blake2b::admit`).
-pub(crate) fn held_bytes() -> u64 {
-    held_from(memlog::proc_rss_bytes(), crate::alloc_purge::stats())
+/// resident ([`held_from`]) when the kept pages are back (`kept_returned`),
+/// else the whole resident set: freed pages an admission could not return
+/// count as held, not as room
+/// ([`crate::alloc_purge::purge_kept_before_admission`]). 0 where the
+/// resident set is not read (off Linux). The BLAKE2B_ROUND admission's base
+/// is at least this (`tables::blake2b::admit`).
+pub(crate) fn held_bytes_after(kept_returned: bool) -> u64 {
+    held_for(
+        memlog::proc_rss_bytes(),
+        crate::alloc_purge::stats(),
+        kept_returned,
+    )
+}
+
+/// [`held_from`], the allocator's freed pages left in `rss` unless
+/// `kept_returned`.
+fn held_for(
+    rss: Option<usize>,
+    stats: Option<crate::alloc_purge::AllocStats>,
+    kept_returned: bool,
+) -> u64 {
+    held_from(rss, stats.filter(|_| kept_returned))
 }
 
 /// `rss` less the allocator's resident bytes past its active ones (its dirty

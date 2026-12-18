@@ -181,7 +181,7 @@ pub struct Kept {
     /// Whether the builder packs each table as it is generated
     /// (`StreamSkip::pack`); else it stays at eight bytes a cell.
     pub packed: bool,
-    /// The process's held bytes now (`block_whir::held_bytes`): a resident
+    /// The process's held bytes now (`block_whir::held_bytes_after`): a resident
     /// coordinator's caches make it more than a fresh process's.
     pub held: u64,
 }

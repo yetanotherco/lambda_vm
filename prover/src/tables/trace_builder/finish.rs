@@ -1434,14 +1434,14 @@ impl<'a> FinishPlan<'a> {
         // reads the target.
         let rounds = blake2b::round_count(&word_rows.blake2b);
         if rounds > 0 {
-            // The admission weighs what the process holds: no kept pages.
-            if blake2b::purges_kept_pages(rounds) {
-                crate::alloc_purge::purge_kept_before_admission();
-            }
+            // The admission weighs what the process holds: no kept pages,
+            // or, when they could not go back, all of them as held.
+            let kept_returned = !blake2b::purges_kept_pages(rounds)
+                || crate::alloc_purge::purge_kept_before_admission();
             let kept = blake2b::Kept {
                 cut: skip.blake2b_round_cut(),
                 packed: skip.pack,
-                held: crate::block_whir::held_bytes(),
+                held: crate::block_whir::held_bytes_after(kept_returned),
             };
             let target = skip
                 .blake2b_admission_target

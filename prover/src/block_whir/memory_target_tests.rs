@@ -398,3 +398,22 @@ fn the_held_bytes_are_the_resident_set_less_the_allocators_dirty_pages() {
         7 * GIB as u64
     );
 }
+
+/// Freed pages an admission could not return (its wait timed out, its purge
+/// failed) count as held: the resident set whole, not less them.
+#[test]
+fn freed_pages_not_returned_count_as_held() {
+    use super::held_for;
+    use crate::alloc_purge::AllocStats;
+    const GIB: usize = 1 << 30;
+    let stats = Some(AllocStats {
+        allocated: 9 * GIB,
+        active: 9 * GIB,
+        resident: 30 * GIB,
+        mapped: 30 * GIB,
+        retained: 0,
+    });
+    assert_eq!(held_for(Some(60 * GIB), stats, true), 39 * GIB as u64);
+    assert_eq!(held_for(Some(60 * GIB), stats, false), 60 * GIB as u64);
+    assert_eq!(held_for(None, stats, false), 0);
+}

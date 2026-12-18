@@ -663,19 +663,28 @@ fn crossing_purge(
 const CROSSING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Waits, through the gate, until `in_flight` clears or `limit` passes;
-/// whether it cleared.
+/// whether it cleared. The gate is only tried, never waited on, so a purge
+/// that stalls holding it cannot hold the admission past `limit`.
 fn wait_for_crossing(
     in_flight: &std::sync::atomic::AtomicBool,
     gate: &std::sync::Mutex<()>,
     limit: std::time::Duration,
 ) -> bool {
+    use std::sync::TryLockError;
+    let cleared = || !in_flight.load(std::sync::atomic::Ordering::Acquire);
     let start = std::time::Instant::now();
     loop {
-        let held = gate.lock().unwrap_or_else(|e| e.into_inner());
-        if !in_flight.load(std::sync::atomic::Ordering::Acquire) {
+        let done = match gate.try_lock() {
+            Ok(_held) => cleared(),
+            Err(TryLockError::Poisoned(held)) => {
+                let _held = held.into_inner();
+                cleared()
+            }
+            Err(TryLockError::WouldBlock) => false,
+        };
+        if done {
             return true;
         }
-        drop(held);
         if start.elapsed() >= limit {
             return false;
         }
@@ -726,29 +735,38 @@ impl Drop for JobEnd<'_> {
 /// not bound that memory. The job counts as large from here (its boundaries
 /// purge): if no cycle reading crossed yet, this call purges, through the same
 /// gate and on this thread; else it waits until the crossing's purge is done.
-pub(crate) fn purge_kept_before_admission() {
+/// Whether the kept pages are back (or there were none to speak of): when
+/// not (the wait timed out, the purge failed), the admission counts the
+/// allocator's freed pages as held, not as room
+/// ([`crate::block_whir::held_bytes_after`]).
+pub(crate) fn purge_kept_before_admission() -> bool {
     let crossed = first_crossing(&JOB_CYCLES, KEEP_CYCLES_MAX);
     match admission_step(crossed, stats().map(|s| purgeable(&s))) {
-        AdmissionStep::Go => {}
-        AdmissionStep::Purge => {
-            if let Some(purge) = gated_purge() {
+        AdmissionStep::Go => true,
+        AdmissionStep::Purge => match gated_purge() {
+            Some(purge) => {
                 eprintln!(
                     "ALLOC PURGE: kept pages returned before an admission in {:.3}s · \
                      jemalloc resident {} to {} bytes",
                     purge.secs, purge.resident_before, purge.resident_after,
                 );
+                true
             }
-        }
+            None => {
+                eprintln!("ALLOC PURGE: no purge before an admission: freed pages count as held");
+                false
+            }
+        },
         AdmissionStep::Wait => {
-            if !wait_for_crossing(&CROSSING_PURGE, &KEPT_GATE, CROSSING_WAIT) {
-                // The crossing's thread may not hold the gate yet: it had its
-                // time.
+            let waited = wait_for_crossing(&CROSSING_PURGE, &KEPT_GATE, CROSSING_WAIT);
+            if !waited {
                 eprintln!(
                     "ALLOC PURGE: an admission went ahead after {}s without the crossing's \
-                     purge",
+                     purge: freed pages count as held",
                     CROSSING_WAIT.as_secs()
                 );
             }
+            waited
         }
     }
 }
@@ -987,6 +1005,17 @@ mod tests {
         assert!(!wait_for_crossing(&stuck, &gate, limit), "it went ahead");
         assert!(start.elapsed() >= limit);
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        // A purge that stalls holding the gate: the wait still ends at its
+        // limit, even with the flag already clear.
+        let held = gate.lock().unwrap();
+        let start = std::time::Instant::now();
+        assert!(
+            !wait_for_crossing(&in_flight, &gate, limit),
+            "it went ahead"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
+        assert!(wait_for_crossing(&in_flight, &gate, limit));
     }
 
     /// A job that fails still ends: its guard resets what it saw, so the next
