@@ -327,6 +327,263 @@ fn kc_gate_rejects_readable_channels() {
     );
 }
 
+/// The crate's traits by role. The builder and the transcript follow [`op_violations`]; an input
+/// trait ([`INPUT_TRAITS`]: the shapes the host hands in) takes `&self` and never names the
+/// builder; every other trait is a probe and follows [`probe_violations`]. A trait in none of the
+/// lists fails [`kc_traits_are_classified`]: a new trait is classified before it lands.
+const BUILDER_TRAITS: [&str; 2] = ["KcBuild", "Transcript"];
+const INPUT_TRAITS: [&str; 3] = ["TableIn", "BusIn", "AffineIn"];
+const PROBE_TRAITS: [&str; 3] = ["ArgueProbe", "ChainProbe", "BodyProbe"];
+
+/// Every `pub trait` of `srcs`: its name and its header (the declaration up to its `{`).
+fn pub_traits(srcs: &[(String, String)]) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for (file, src) in srcs {
+        for line in src.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("pub trait ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let header = line.trim_start().split('{').next().unwrap_or("").trim_end();
+            out.push((file.clone(), name, header.to_string()));
+        }
+    }
+    out
+}
+
+/// An operation's signature split: its name, whether it is generic, its parameters (top-level
+/// commas) and its return type (`None`: no `->`).
+fn split_sig(line: &str) -> (String, bool, Vec<String>, Option<String>) {
+    let name = line["fn ".len()..]
+        .split(['(', '<'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let generic = line["fn ".len()..]
+        .trim_start_matches(name.as_str())
+        .starts_with('<');
+    let open = line.find('(').expect("a parameter list");
+    let mut depth = 0i32;
+    let mut close = open;
+    let mut params = Vec::new();
+    let mut at = open + 1;
+    for (i, c) in line[open..].char_indices().map(|(i, c)| (open + i, c)) {
+        match c {
+            '(' | '[' | '<' => depth += 1,
+            ')' | ']' | '>' if !(c == '>' && line[..i].ends_with('-')) => depth -= 1,
+            _ => {}
+        }
+        if depth == 1 && c == ',' {
+            params.push(line[at..i].trim().to_string());
+            at = i + 1;
+        }
+        if depth == 0 {
+            close = i;
+            params.push(line[at..i].trim().to_string());
+            break;
+        }
+    }
+    params.retain(|p| !p.is_empty());
+    let ret = line[close + 1..]
+        .trim()
+        .strip_prefix("->")
+        .map(|r| r.split(" where ").next().unwrap_or(r).trim().to_string());
+    (name, generic, params, ret)
+}
+
+/// Every way a probe operation could feed something back into the body: a return (a probe
+/// returns `()`: not even an opaque wire, which the body would then wire in), a generic
+/// operation, a mutable reference parameter other than its own `&mut self` (the builder included:
+/// a probe reads `&B`, it never emits through it), and a callback parameter. What a probe
+/// receives (`&B`, wires, plan counts, the host's own read-only shapes) flows one way.
+fn probe_violations(ops: &[String]) -> Vec<String> {
+    let mut bad = Vec::new();
+    for line in ops {
+        let (_, generic, params, ret) = split_sig(line);
+        if generic {
+            bad.push(format!("generic probe: {line}"));
+        }
+        for param in &params {
+            if ["&mut self", "&self"].contains(&param.as_str()) {
+                continue;
+            }
+            let ty = param
+                .split_once(':')
+                .map_or(param.as_str(), |(_, t)| t.trim());
+            if ["impl ", "dyn ", "Fn(", "FnMut(", "FnOnce("]
+                .iter()
+                .any(|c| ty.contains(c))
+            {
+                bad.push(format!("callback parameter `{param}`: {line}"));
+            } else if ty.contains("&mut") || param.starts_with("mut ") || param == "self" {
+                bad.push(format!("mutable parameter `{param}`: {line}"));
+            }
+        }
+        if let Some(ret) = ret
+            && ret != "()"
+        {
+            bad.push(format!("returns `{ret}`: {line}"));
+        }
+    }
+    bad
+}
+
+/// Every way an input trait could depend on the builder: an operation not on `&self`, or one
+/// that names the builder (`B` / `KcBuild`) or takes a mutable reference.
+fn input_violations(ops: &[String]) -> Vec<String> {
+    let mut bad = Vec::new();
+    for line in ops {
+        let (_, _, params, ret) = split_sig(line);
+        if params.first().map(String::as_str) != Some("&self") {
+            bad.push(format!("not on `&self`: {line}"));
+        }
+        let names_builder = |t: &str| {
+            t.contains("KcBuild")
+                || t.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|w| w == "B")
+        };
+        for param in params.iter().skip(1) {
+            if param.contains("&mut") || names_builder(param) {
+                bad.push(format!("parameter `{param}`: {line}"));
+            }
+        }
+        if ret.as_deref().is_some_and(names_builder) {
+            bad.push(format!("returns the builder's type: {line}"));
+        }
+    }
+    bad
+}
+
+/// The role rules over `srcs`' traits: an unclassified trait, a probe that can feed the body, an
+/// input trait that can read the builder.
+fn trait_role_violations(srcs: &[(String, String)]) -> Vec<String> {
+    let mut bad = Vec::new();
+    for (file, name, header) in pub_traits(srcs) {
+        let src = &srcs.iter().find(|(f, _)| *f == file).expect("its file").1;
+        if PROBE_TRAITS.contains(&name.as_str()) {
+            bad.extend(
+                probe_violations(&trait_ops(src, &header))
+                    .into_iter()
+                    .map(|v| format!("{file} {name}: {v}")),
+            );
+        } else if INPUT_TRAITS.contains(&name.as_str()) {
+            bad.extend(
+                input_violations(&trait_ops(src, &header))
+                    .into_iter()
+                    .map(|v| format!("{file} {name}: {v}")),
+            );
+        } else if !BUILDER_TRAITS.contains(&name.as_str()) {
+            bad.push(format!(
+                "{file}: trait `{name}` has no role (builder, input or probe)"
+            ));
+        }
+    }
+    bad
+}
+
+/// ★ The probe gate: every trait of the body crate has a role, every probe (each of
+/// [`PROBE_TRAITS`], today the argue's, the chain's and the body's stage marks) receives the
+/// builder as `&B` and returns nothing, and every input trait is `&self` without the builder. A
+/// probe cannot feed anything back into the body.
+#[test]
+fn kc_traits_are_classified() {
+    let srcs = sources();
+    let found: Vec<String> = pub_traits(&srcs).into_iter().map(|t| t.1).collect();
+    for name in PROBE_TRAITS
+        .iter()
+        .chain(&INPUT_TRAITS)
+        .chain(&BUILDER_TRAITS)
+    {
+        assert!(
+            found.iter().any(|f| f == name),
+            "trait {name} is gone: {found:?}"
+        );
+    }
+    let bad = trait_role_violations(&srcs);
+    assert!(bad.is_empty(), "trait role violations:\n{}", bad.join("\n"));
+}
+
+/// The probe gate is load-bearing: each way a probe could feed the body, each way an input trait
+/// could read the builder, and an unclassified trait are refused.
+#[test]
+fn kc_probe_gate_rejects_feedback() {
+    let probe = "pub trait BodyProbe<B: KcBuild> {
+    /// fn in a doc line.
+    fn ok(&mut self, b: &B);
+    fn ok_plan(&mut self, b: &B, round: usize, padded: bool, global: Option<&U>);
+    fn ok_wires(&mut self, e: B::Ext, bits: &[B::Bit]);
+    fn ok_unit(&self) -> ();
+    fn wire_back(&mut self, b: &B) -> B::Ext;
+    fn flag_back(&mut self) -> bool;
+    fn emits(&mut self, b: &mut B);
+    fn out(&mut self, n: &mut usize);
+    fn cb(&mut self, f: impl FnMut(u64));
+    fn cb_dyn(&mut self, f: &dyn Fn(u64));
+    fn generic<T>(&mut self, t: T);
+    fn by_value(self);
+}";
+    let ops = trait_ops(probe, "pub trait BodyProbe<B: KcBuild>");
+    assert_eq!(ops.len(), 12, "{ops:?}");
+    let bad = probe_violations(&ops);
+    let flagged = |op: &str| {
+        bad.iter()
+            .any(|b| b.contains(&format!("fn {op}(")) || b.contains(&format!("fn {op}<")))
+    };
+    for op in ["ok", "ok_plan", "ok_wires", "ok_unit"] {
+        assert!(!flagged(op), "{op} is fine: {bad:?}");
+    }
+    for op in [
+        "wire_back",
+        "flag_back",
+        "emits",
+        "out",
+        "cb",
+        "cb_dyn",
+        "generic",
+        "by_value",
+    ] {
+        assert!(flagged(op), "{op} must be refused: {bad:?}");
+    }
+    let input = "pub trait TableIn<L> {
+    fn ok(&self) -> usize;
+    fn ok_iter(&self, j: usize) -> impl Iterator<Item = L>;
+    fn reads(&self, b: &B) -> usize;
+    fn wire(&self) -> B::Ext;
+    fn mutates(&mut self) -> usize;
+    fn out(&self, n: &mut usize);
+}";
+    let bad = input_violations(&trait_ops(input, "pub trait TableIn<L>"));
+    for op in ["ok", "ok_iter"] {
+        assert!(
+            !bad.iter().any(|b| b.contains(&format!("fn {op}("))),
+            "{op}: {bad:?}"
+        );
+    }
+    for op in ["reads", "wire", "mutates", "out"] {
+        assert!(
+            bad.iter().any(|b| b.contains(&format!("fn {op}("))),
+            "{op}: {bad:?}"
+        );
+    }
+    let srcs = vec![
+        ("a.rs".to_string(), probe.to_string()),
+        (
+            "b.rs".to_string(),
+            "pub trait Sneak<B: KcBuild> {\n    fn give(&mut self) -> B::Ext;\n}".to_string(),
+        ),
+    ];
+    let bad = trait_role_violations(&srcs);
+    assert!(
+        bad.iter().any(|b| b.contains("trait `Sneak` has no role")),
+        "{bad:?}"
+    );
+    assert!(bad.iter().any(|b| b.contains("fn wire_back(")), "{bad:?}");
+}
+
 /// The builder operations whose lowering asks a literal itself (one pooled zero each), every one
 /// a [`kc_body::KcBuild`] op: a request made inside one is the op's, declared here.
 const DECLARED_BUILDER_OPS: [&str; 3] = ["assert_eq", "assert_eq_ext", "pack_ext"];

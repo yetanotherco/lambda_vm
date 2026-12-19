@@ -137,17 +137,32 @@ block.rs: pub z: B::Ext,
 block.rs: pub alpha: B::Ext,
 block.rs: pub claims: Vec<Option<crate::ladder::Claim<B::Ext>>>,
 block.rs: pub fn emit_local_argue<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
-block.rs: pub enum CommitPoint<'a, B: KcBuild, T> {
 block.rs: pub trait BodyProbe<B: KcBuild> {
+block.rs: fn routed(&mut self, b: &B);
+block.rs: fn local_argued(&mut self, b: &B);
 block.rs: fn walked(&mut self, b: &B);
 block.rs: fn ood_point(&mut self, b: &B);
-block.rs: pub enum KcWalk<'a, B: KcBuild, U> {
-block.rs: pub struct KcBody<'a, B: KcBuild, I, U> {
+block.rs: pub struct KcLocal<'a, B: KcBuild, D, U> {
+block.rs: pub plan: LocalPlan<B::LitFelt>,
+block.rs: pub label: &'a [B::LitByte],
+block.rs: pub digests: &'a [D],
+block.rs: pub global: &'a [Option<(usize, U)>],
+block.rs: pub buses: &'a [Option<U>],
+block.rs: pub powers: usize,
+block.rs: pub enum KcWalk<'a, B: KcBuild, D, U> {
+block.rs: pub struct KcEntry<'a, B: KcBuild> {
+block.rs: pub alpha: B::Ext,
+block.rs: pub ladder_len: usize,
+block.rs: pub index: &'a [B::LitByte; 8],
+block.rs: pub prefix: &'a [B::LitByte],
+block.rs: pub n_stack: usize,
+block.rs: pub log_size: usize,
+block.rs: pub struct KcBody<'a, B: KcBuild, I, D, U> {
+block.rs: pub entry: KcEntry<'a, B>,
 block.rs: pub words: crate::argue::SegmentWords,
 block.rs: pub argue: crate::argue::SegmentArgue<'a, B, I>,
-block.rs: pub walk: KcWalk<'a, B, U>,
+block.rs: pub walk: KcWalk<'a, B, D, U>,
 block.rs: pub z: B::Ext,
-block.rs: pub alpha_powers: &'a [B::Ext],
 block.rs: pub opening: crate::stacked::OpeningPlan<B::LitFelt>,
 block.rs: pub roots: &'a [B::Cell],
 block.rs: pub answers: &'a [B::Ext],
