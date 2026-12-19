@@ -1098,9 +1098,13 @@ impl kc_body::chain::ChainProbe<LfmBuilder> for ChainHooks {
             use kc_body::chain::Step as S;
             use onechain_steps::Step;
             match _step {
-                S::Opening { tree: 0, .. } => qtime::start(),
+                S::Opening { tree: 0, .. } => {
+                    qtime::start();
+                    super::builder::census_hook::ptime::query_start();
+                }
                 S::QueryEnd { .. } => {
                     qtime::end();
+                    super::builder::census_hook::ptime::query_end();
                     return;
                 }
                 _ => {}

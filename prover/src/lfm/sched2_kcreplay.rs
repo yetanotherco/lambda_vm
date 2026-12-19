@@ -2038,6 +2038,10 @@ fn kcreplay() {
                 // class -> [groups, leaves, runs, strip ms, full ms, emit ms, post: reads, cut, fused, runs]
                 let mut by: std::collections::BTreeMap<char, [f64; 10]> = Default::default();
                 let mut byq: std::collections::BTreeMap<char, (f64, u64)> = Default::default();
+                let (mut pt_t0, mut pt_t1) = (0f64, 0f64);
+                let mut pt_ms: Vec<f64> = Vec::new();
+                let mut pt_calls: Vec<u64> = Vec::new();
+                let mut pt_runs: Vec<u64> = Vec::new();
                 for i in 0..ng {
                     let c = pclass.get(i).copied().unwrap_or('?');
                     if !matches!(c, 'F' | 'W' | 'P' | 'K' | 'C') {
@@ -2046,9 +2050,10 @@ fn kcreplay() {
                     let g = o.groups[i];
                     let (mut bs, mut bf) = (f64::MAX, f64::MAX);
                     let mut bq = (0f64, 0u64);
+                    let mut bpt: (f64, Vec<f64>, Vec<u64>, Vec<u64>) = (f64::MAX, vec![], vec![], vec![]);
                     let mut parts = [0f64; 6];
                     for _ in 0..3 {
-                        let (s_ms, f_ms, pp, q) = pool1.install(|| {
+                        let (s_ms, f_ms, pp, q, pt) = pool1.install(|| {
                             SHAPES.with(|s| s.set(Some(o.table)));
                             let mut b = o.plan.closed_block_builder();
                             let mut at = 0u32;
@@ -2077,6 +2082,30 @@ fn kcreplay() {
                             let _ = b.seal();
                             let s_ms = t.elapsed().as_secs_f64() * 1e3;
                             let (q_ms, q_n) = crate::lfm::whir_chain::qtime::take();
+                            // The same stripped run again under the piece timer.
+                            let mut b = o.plan.closed_block_builder();
+                            let mut at = 0u32;
+                            let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                            let _ = b.seal();
+                            let first = b.next_addr();
+                            b.resume_at(first, 0, &[]).unwrap();
+                            hook::STRIP.with(|x| x.set(true));
+                            hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                            hook::ptime::start();
+                            let t = Instant::now();
+                            let c0 = hook::ptime::now();
+                            let mut at2 = 0u32;
+                            let r = o.plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+                            let c1 = hook::ptime::now();
+                            let t1_ms = t.elapsed().as_secs_f64() * 1e3;
+                            let pt = hook::ptime::stop();
+                            hook::STRIP.with(|x| x.set(false));
+                            let _ = hook::CAPTURE.with(|c| c.borrow_mut().take());
+                            assert!(r.is_ok());
+                            let _ = b.seal();
+                            let ms_per_cyc = t1_ms / (c1 - c0).max(1) as f64;
+                            let pms: Vec<f64> = pt.0.iter().map(|&c| c as f64 * ms_per_cyc).collect();
+                            let ptimed = (t1_ms, pms, pt.1, pt.2);
                             // Full emission and record.
                             let mut b = o.plan.closed_block_builder();
                             let mut at = 0u32;
@@ -2103,10 +2132,14 @@ fn kcreplay() {
                                     rec.runs.len() as f64,
                                 ],
                                 (q_ms, q_n),
+                                ptimed,
                             )
                         });
                         if s_ms < bs {
                             bq = q;
+                        }
+                        if pt.0 < bpt.0 {
+                            bpt = pt;
                         }
                         bs = bs.min(s_ms);
                         if f_ms < bf {
@@ -2117,6 +2150,21 @@ fn kcreplay() {
                     let qe = byq.entry(c).or_default();
                     qe.0 += bq.0;
                     qe.1 += bq.1;
+                    if matches!(c, 'F' | 'W' | 'P') {
+                        let nl = hook::ptime::LABELS.len();
+                        if pt_ms.is_empty() {
+                            pt_ms = vec![0.0; nl];
+                            pt_calls = vec![0; nl];
+                            pt_runs = vec![0; nl];
+                        }
+                        pt_t1 += bpt.0;
+                        pt_t0 += bs;
+                        for k in 0..nl {
+                            pt_ms[k] += bpt.1[k];
+                            pt_calls[k] += bpt.2[k];
+                            pt_runs[k] += bpt.3[k];
+                        }
+                    }
                     let e = by.entry(c).or_default();
                     e[0] += 1.0;
                     e[1] += o.flats[i + 1].len() as f64;
@@ -2126,6 +2174,32 @@ fn kcreplay() {
                     e[5] += parts[0];
                     for k in 0..4 {
                         e[6 + k] += parts[1 + k];
+                    }
+                }
+                if !pt_ms.is_empty() {
+                    let sum: f64 = pt_ms.iter().sum();
+                    let runs: u64 = pt_runs.iter().sum();
+                    let calls: u64 = pt_calls.iter().sum();
+                    let floor_hi = pt_t1 - sum;
+                    let floor_lo = floor_hi - (pt_t1 - pt_t0).max(0.0);
+                    println!(
+                        "KC {block} PTIME F+W+P: stripped {pt_t0:.1} ms (no timer, best of 3 per group) | timed run {pt_t1:.1} ms, inside pieces {sum:.1} ms, outside {floor_hi:.1} ms | FLOOR (every piece replayed free) {floor_lo:.1}-{floor_hi:.1} ms | calls {calls}, with hint runs as one {runs} | MODEL at 0.2-0.5 us a call: {:.1}-{:.1} ms",
+                        floor_lo + runs as f64 * 0.2e-3,
+                        floor_hi + runs as f64 * 0.5e-3
+                    );
+                    let mut ord: Vec<usize> = (0..pt_ms.len()).collect();
+                    ord.sort_by(|a, b| pt_ms[*b].partial_cmp(&pt_ms[*a]).unwrap());
+                    for k in ord {
+                        if pt_calls[k] == 0 {
+                            continue;
+                        }
+                        println!(
+                            "KC {block} PTIME label {:<26} {:>6.2} ms {:>8} calls {:>7} runs",
+                            hook::ptime::LABELS[k],
+                            pt_ms[k],
+                            pt_calls[k],
+                            pt_runs[k]
+                        );
                     }
                 }
                 let mut tot = [0f64; 10];

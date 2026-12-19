@@ -866,6 +866,7 @@ pub(super) fn hybrid(
         let (mut emit_ms, mut cut_ms, mut straddle, mut skipped) = (0f64, 0f64, 0usize, 0usize);
         let mut n_gcalls = 0usize;
         let mut glue_leaves = 0usize;
+        let mut sstat: HashMap<&'static str, [u64; 13]> = HashMap::new();
         let mut all_leaves = 0usize;
         let t_cut = Instant::now();
         for m in &mixed {
@@ -897,6 +898,16 @@ pub(super) fn hybrid(
             }
             emit_ms += pc.emit_ms;
             all_leaves += fl.len();
+            for (sp, st) in pc.spans.iter().zip(&pc.stats) {
+                let e = sstat.entry(sp.2).or_insert([0u64; 13]);
+                for x in 0..9 {
+                    e[x] += st[x];
+                }
+                e[9] += 1;
+                e[10] += (st[2] > 0) as u64;
+                e[11] += (st[3] > 0) as u64;
+                e[12] += (st[7] > 0) as u64;
+            }
             cut_ms += pc.cut_ms;
             straddle += pc.straddle;
             tot += pc.instrs;
@@ -1161,6 +1172,14 @@ pub(super) fn hybrid(
                 "KC {block} PIECE: label {l:<26} hit {hc:>7} calls {:>6.2} % | miss {mc:>6} calls {:>6.2} %",
                 pct(hi),
                 pct(mi)
+            );
+        }
+        let mut sv: Vec<(&'static str, [u64; 13])> = sstat.into_iter().collect();
+        sv.sort_by_key(|x| std::cmp::Reverse(x.1[0]));
+        for (l, e) in &sv {
+            println!(
+                "KC {block} PSTATE {l:<26} spans {:>7} instrs {:>8} | consts {:>7} | earlier-const reads {:>7} (spans {:>6}) | consts read after {:>6} (spans {:>6}) | front reads {:>7} | port reads {:>8} | out-wires {:>7} | selects unread inside {:>6} (spans {:>6}) | hints {:>7}",
+                e[9], e[0], e[1], e[2], e[10], e[3], e[11], e[4], e[5], e[6], e[7], e[12], e[8]
             );
         }
         let mut gl: Vec<(&'static str, usize)> = glue.into_iter().collect();
@@ -1619,6 +1638,11 @@ struct PCut {
     straddle: usize,
     emit_ms: f64,
     cut_ms: f64,
+    /// Per span the builder state a replay must reproduce: instructions, constants, reads of
+    /// earlier constants (pool hits or constant ports), constants read after the span, front
+    /// reads, other port reads, out-wires (writes read after), selects with an output not read
+    /// inside the span (their unread decision lies outside), hints.
+    stats: Vec<[u64; 9]>,
 }
 
 /// Group `g` emitted after the front with its scope marks and the chain probes' steps, cut into
@@ -1708,6 +1732,80 @@ fn piece_cut(
             _ => kept.push(s),
         }
     }
+    let end = piece.end_addr;
+    let na = end.saturating_sub(first) as usize;
+    let mut first_read = vec![u32::MAX; na];
+    let mut last_read = vec![0u32; na];
+    let mut wpos = vec![u32::MAX; na];
+    let mut wconst = vec![false; na];
+    let (mut rv, mut wv) = (Vec::new(), Vec::new());
+    for (i, ins) in piece.instrs.iter().enumerate() {
+        rv.clear();
+        ins.reads_into(&mut rv);
+        for a in &rv {
+            if a.0 >= first && a.0 < end {
+                let k = (a.0 - first) as usize;
+                if first_read[k] == u32::MAX {
+                    first_read[k] = i as u32;
+                }
+                last_read[k] = i as u32;
+            }
+        }
+        wv.clear();
+        ins.writes_into(&mut wv);
+        for a in &wv {
+            if a.0 >= first && a.0 < end {
+                let k = (a.0 - first) as usize;
+                wpos[k] = i as u32;
+                wconst[k] = matches!(ins, Instr::Const { .. });
+            }
+        }
+    }
+    let mut stats = Vec::with_capacity(kept.len());
+    for &(lo, hi, _) in &kept {
+        let mut st = [0u64; 9];
+        let read_after = |k: usize| first_read[k] != u32::MAX && last_read[k] as usize >= hi;
+        let unread_in = |k: usize| first_read[k] == u32::MAX || first_read[k] as usize >= hi;
+        for ins in &piece.instrs[lo..hi] {
+            st[0] += 1;
+            rv.clear();
+            ins.reads_into(&mut rv);
+            for a in &rv {
+                if a.0 < first {
+                    st[4] += 1;
+                } else if a.0 < end {
+                    let k = (a.0 - first) as usize;
+                    if (wpos[k] as usize) < lo {
+                        if wconst[k] {
+                            st[2] += 1;
+                        } else {
+                            st[5] += 1;
+                        }
+                    }
+                }
+            }
+            wv.clear();
+            ins.writes_into(&mut wv);
+            let ks: Vec<usize> = wv
+                .iter()
+                .filter(|a| a.0 >= first && a.0 < end)
+                .map(|a| (a.0 - first) as usize)
+                .collect();
+            match ins {
+                Instr::Const { .. } => {
+                    st[1] += 1;
+                    st[3] += ks.iter().filter(|&&k| read_after(k)).count() as u64;
+                }
+                Instr::Select { .. } => {
+                    st[7] += ks.iter().any(|&k| unread_in(k)) as u64;
+                }
+                Instr::Hint { .. } => st[8] += 1,
+                _ => {}
+            }
+            st[6] += ks.iter().filter(|&&k| read_after(k)).count() as u64;
+        }
+        stats.push(st);
+    }
     let mut of = Vec::with_capacity(leaves.len());
     let mut j = 0usize;
     for &(lo, _, _) in &leaves {
@@ -1724,6 +1822,7 @@ fn piece_cut(
         straddle,
         emit_ms,
         cut_ms,
+        stats,
     })
 }
 

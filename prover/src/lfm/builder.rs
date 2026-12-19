@@ -1761,8 +1761,155 @@ pub(crate) mod census_hook {
             N.with(|n| n.set(n.get() + 1));
         }
     }
+    /// piece (test only): the stripped run's time inside each outermost piece span (a labelled
+    /// scope, or a query body from the chain probes), by the time-stamp counter; hint runs counted
+    /// as one call each. The floor of a replay of every piece is the time outside them.
+    #[cfg(test)]
+    pub(crate) mod ptime {
+        use std::cell::RefCell;
+        pub(crate) const LABELS: &[&str] = &[
+            "query_body",
+            "hint",
+            "emit_shift_claims",
+            "emit_shift_weight",
+            "emit_sumcheck_round",
+            "counted_round",
+            "counted_half",
+            "counted_rel",
+            "counted_pad_sel",
+            "emit_table_term_at_with",
+            "gamma_value_absorb",
+            "xi_factor_absorb",
+            "power_step",
+            "emit_eq_eval",
+            "weight_pair",
+            "weight_column",
+            "claimed_term",
+            "emit_power_coefficients",
+            "xi_round",
+            "emit_combine",
+            "emit_fraction",
+            "emit_line",
+            "emit_newton_step",
+            "emit_verify_opening_at",
+            "merkle_walk",
+            "emit_fold_coset_lean",
+            "emit_joint_block_leaf",
+            "emit_block_leaf",
+            "wrap_block",
+        ];
+        const HINT: usize = 1;
+        #[derive(Default)]
+        pub(crate) struct St {
+            on: bool,
+            depth: u32,
+            cur: usize,
+            t0: u64,
+            new_run: bool,
+            last_hint: bool,
+            in_query: bool,
+            tq: u64,
+            pub(crate) cyc: Vec<u64>,
+            pub(crate) calls: Vec<u64>,
+            pub(crate) runs: Vec<u64>,
+        }
+        std::thread_local! {
+            static ST: RefCell<St> = RefCell::new(St::default());
+            static EPOCH: std::time::Instant = std::time::Instant::now();
+        }
+        #[inline(always)]
+        pub(crate) fn now() -> u64 {
+            #[cfg(target_arch = "x86_64")]
+            {
+                // SAFETY: rdtsc has no preconditions on x86_64.
+                unsafe { core::arch::x86_64::_rdtsc() }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                EPOCH.with(|e| e.elapsed().as_nanos() as u64)
+            }
+        }
+        pub(crate) fn start() {
+            ST.with(|s| {
+                *s.borrow_mut() = St {
+                    on: true,
+                    cyc: vec![0; LABELS.len()],
+                    calls: vec![0; LABELS.len()],
+                    runs: vec![0; LABELS.len()],
+                    ..St::default()
+                }
+            });
+        }
+        /// (cycles, calls, calls with hint runs as one) per label; stops.
+        pub(crate) fn stop() -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+            ST.with(|s| {
+                let s = std::mem::take(&mut *s.borrow_mut());
+                (s.cyc, s.calls, s.runs)
+            })
+        }
+        #[inline(always)]
+        pub(crate) fn mark(label: &'static str, enter: bool) {
+            ST.with(|s| {
+                let mut s = s.borrow_mut();
+                if !s.on || s.in_query {
+                    return;
+                }
+                if s.depth > 0 {
+                    if enter {
+                        s.depth += 1;
+                        return;
+                    }
+                    s.depth -= 1;
+                    if s.depth == 0 {
+                        let c = now() - s.t0;
+                        let i = s.cur;
+                        s.cyc[i] += c;
+                        s.calls[i] += 1;
+                        if i != HINT || s.new_run {
+                            s.runs[i] += 1;
+                        }
+                        s.last_hint = i == HINT;
+                    }
+                    return;
+                }
+                if enter && let Some(i) = LABELS.iter().position(|l| *l == label) {
+                    s.depth = 1;
+                    s.cur = i;
+                    s.new_run = !(i == HINT && s.last_hint);
+                    s.t0 = now();
+                    return;
+                }
+                s.last_hint = false;
+            });
+        }
+        pub(crate) fn query_start() {
+            ST.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.on && !s.in_query && s.depth == 0 {
+                    s.in_query = true;
+                    s.last_hint = false;
+                    s.tq = now();
+                }
+            });
+        }
+        pub(crate) fn query_end() {
+            ST.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.in_query {
+                    let c = now() - s.tq;
+                    s.cyc[0] += c;
+                    s.calls[0] += 1;
+                    s.runs[0] += 1;
+                    s.in_query = false;
+                }
+            });
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn mark(label: &'static str, enter: bool) {
+        #[cfg(test)]
+        ptime::mark(label, enter);
         if ON.with(|o| o.get()) {
             let at = N.with(|n| n.get());
             MARKS.with(|m| m.borrow_mut().push((at, label, enter)));
