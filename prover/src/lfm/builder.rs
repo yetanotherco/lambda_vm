@@ -1943,7 +1943,11 @@ pub(crate) mod census_hook {
                 EPOCH.with(|e| e.elapsed().as_nanos() as u64)
             }
         }
+        /// Whether a timed census runs ([`start`] to [`stop`], any thread).
+        pub(crate) static ON: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         pub(crate) fn start() {
+            ON.store(true, std::sync::atomic::Ordering::Relaxed);
             ST.with(|s| {
                 *s.borrow_mut() = St {
                     on: true,
@@ -1956,6 +1960,7 @@ pub(crate) mod census_hook {
         }
         /// (cycles, calls, calls with hint runs as one) per label; stops.
         pub(crate) fn stop() -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+            ON.store(false, std::sync::atomic::Ordering::Relaxed);
             ST.with(|s| {
                 let s = std::mem::take(&mut *s.borrow_mut());
                 (s.cyc, s.calls, s.runs)
@@ -2022,8 +2027,12 @@ pub(crate) mod census_hook {
 
     #[inline(always)]
     pub(crate) fn mark(label: &'static str, enter: bool) {
+        // The piece timer only while a timed census runs: an idle check per mark costs the
+        // stripped runs this harness times (a thread-local borrow a mark, about 4 ms a block).
         #[cfg(test)]
-        ptime::mark(label, enter);
+        if ptime::ON.load(std::sync::atomic::Ordering::Relaxed) {
+            ptime::mark(label, enter);
+        }
         if ON.with(|o| o.get()) {
             let at = N.with(|n| n.get());
             MARKS.with(|m| m.borrow_mut().push((at, label, enter)));

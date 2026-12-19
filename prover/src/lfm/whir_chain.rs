@@ -1100,11 +1100,19 @@ impl kc_body::chain::ChainProbe<LfmBuilder> for ChainHooks {
             match _step {
                 S::Opening { tree: 0, .. } => {
                     qtime::start();
-                    super::builder::census_hook::ptime::query_start();
+                    if super::builder::census_hook::ptime::ON
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        super::builder::census_hook::ptime::query_start();
+                    }
                 }
                 S::QueryEnd { .. } => {
                     qtime::end();
-                    super::builder::census_hook::ptime::query_end();
+                    if super::builder::census_hook::ptime::ON
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        super::builder::census_hook::ptime::query_end();
+                    }
                     return;
                 }
                 _ => {}
