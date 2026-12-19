@@ -602,11 +602,13 @@ pub(crate) fn decode_rows(section: &[u8]) -> Option<super::KcRows> {
     let fixed = (0..n)
         .map(|_| {
             let digest: [u8; 32] = r.bytes()?.try_into().ok()?;
-            let rows = KC_FIXED_ROWS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&digest)
-                .cloned()?;
+            let rows = super::super::kc_bundle::fixed_rows(&digest, &|d| {
+                KC_FIXED_ROWS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(d)
+                    .cloned()
+            })?;
             Some(rows.to_vec())
         })
         .collect::<Option<Vec<_>>>()?;
@@ -752,14 +754,44 @@ fn get_affine(r: &mut KeyR<'_>) -> Option<KeyAffine> {
 /// it, decoded; a digest no classifier took is refused.
 fn get_bus_by_digest(r: &mut KeyR<'_>) -> Option<Vec<KeyShape>> {
     let digest: [u8; 32] = r.bytes()?.try_into().ok()?;
-    let bytes = KC_BUS_BYTES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&digest)
-        .cloned()?;
-    let mut br = KeyR::new(&bytes);
+    let bytes = super::super::kc_bundle::bus_bytes(&digest, &|d| {
+        KC_BUS_BYTES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(d)
+            .cloned()
+    })?;
+    decode_bus_bytes(&bytes)
+}
+
+/// One bus's decision bytes (tag 8's form: [`bus_bytes_digest`]'s bytes after the domain),
+/// decoded; `None` when malformed or overlong (the K / C bundle's check of a bus entry).
+pub(crate) fn decode_bus_bytes(bytes: &[u8]) -> Option<Vec<KeyShape>> {
+    let mut br = KeyR::new(bytes);
     let bus = get_bus_list_of(&mut br, 1)?.pop()?;
     br.done().then_some(bus)
+}
+
+/// A table's fixed rows as the K / C bundle stores them: [`fixed_rows_digest`]'s bytes after the
+/// domain (tag 14, then [`put_row_list`]).
+pub(crate) fn fixed_rows_bytes(rows: &[Option<u64>]) -> Vec<u8> {
+    let mut w = KeyW::new();
+    w.tag(14);
+    put_row_list(&mut w, rows);
+    w.finish().as_bytes()[kc_shape::KC_SHAPE_DOMAIN.len()..].to_vec()
+}
+
+/// [`fixed_rows_bytes`]'s inverse (`None` when malformed or overlong).
+pub(crate) fn decode_fixed_rows_bytes(bytes: &[u8]) -> Option<Vec<Option<u64>>> {
+    let mut r = KeyR::new(bytes);
+    if r.tag()? != 14 {
+        return None;
+    }
+    let n = r.usize()?;
+    let rows = (0..n)
+        .map(|_| Some(if r.bool()? { Some(r.u64()?) } else { None }))
+        .collect::<Option<Vec<_>>>()?;
+    r.done().then_some(rows)
 }
 
 /// A list of buses by digest ([`get_bus_by_digest`]), after its count.
@@ -952,7 +984,6 @@ pub(crate) fn decode_entry(key: &[u8]) -> Option<KcEntry> {
 
 /// A fork entry transcript's structure, as a key would hold it ([`KcEntry`] without its
 /// prologue): the front's transcript checked against its key's.
-#[cfg(test)]
 pub(crate) fn entry_transcript_of(
     t: &super::super::whir_transcript::WhirTranscript,
 ) -> Option<(usize, usize, Vec<(u8, usize)>, Option<Vec<bool>>, [bool; 3])> {
@@ -981,7 +1012,6 @@ pub(crate) fn decode_irs(section: &[u8]) -> Option<Vec<[u8; 32]>> {
 /// the body runs on): the head (tags 1-6), the tables' DAG digests (12), the pooled-request rows
 /// (13) and the format and frame inputs (11). The K / C arm takes them under
 /// [`super::KC_DECODED`].
-#[cfg(test)]
 pub(crate) struct KcDecodedIn {
     pub(crate) label: u64,
     pub(crate) head: KcHead,
@@ -1574,7 +1604,6 @@ impl WhirBlockPlan {
     }
 }
 
-#[cfg(test)]
 impl WhirBlockPlan {
     /// Group `g`'s body inputs decoded from its key ([`KcDecodedIn`]): `None` for a group the
     /// classifier does not admit; `Err` when an admitted key does not decode.
@@ -1597,8 +1626,11 @@ impl WhirBlockPlan {
         };
         let key = &call.shape;
         let bad = |what: &str| format!("group {g}: its key's {what} does not decode");
+        #[cfg_attr(not(test), allow(unused_mut))]
         let mut entry = decode_entry(key.as_bytes()).ok_or_else(|| bad("fork entry"))?;
+        #[cfg_attr(not(test), allow(unused_mut))]
         let mut label = call.label;
+        #[cfg(test)]
         match super::KC_ENTRY_FLIP.with(std::cell::Cell::get) {
             1 => entry.prologue[0] ^= 1,
             2 => entry.out_pos ^= 1,
@@ -1623,16 +1655,20 @@ impl WhirBlockPlan {
         {
             return Err(format!("group {g}: the fork entry differs from its key's"));
         }
+        #[cfg_attr(not(test), allow(unused_mut))]
         let mut irs = key
             .irs_section()
             .and_then(decode_irs)
             .ok_or_else(|| bad("table digests"))?;
+        #[cfg(test)]
         if super::KC_IR_FLIP.with(std::cell::Cell::get)
             && let Some(d) = irs.first_mut()
         {
             d[0] ^= 1;
         }
+        #[cfg_attr(not(test), allow(unused_mut))]
         let mut buses = decode_buses(key.as_bytes()).ok_or_else(|| bad("buses"))?;
+        #[cfg(test)]
         if super::KC_AFF_FLIP.with(std::cell::Cell::get)
             && let Some(term) = buses
                 .own
@@ -1731,6 +1767,7 @@ impl WhirBlockPlan {
 
     /// Test only: group `g`'s stacked layout, digest words, ladder capacity and table count, as the
     /// K / C arm reads them off the plan (what its key's head must decode to).
+    #[cfg(test)]
     pub(crate) fn kc_head_expect(
         &self,
         g: usize,

@@ -799,9 +799,10 @@ impl LfmBuilder {
         out
     }
 
-    /// Test only (the K / C key's tag 10, decoded): the closed pool as `(address, canonical word)`,
-    /// by address: the release prologue every pooled request of a K / C body resolves against.
-    #[cfg(test)]
+    /// The K / C key's tag 10, decoded (tests and the walk's shadow mode): the closed pool as
+    /// `(address, canonical word)`, by address: the release prologue every pooled request of a
+    /// K / C body resolves against.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn closed_prologue(&self) -> Option<Vec<(u64, [u64; 4])>> {
         self.pool_closed.then(|| {
             let mut entries: Vec<(u64, [u64; 4])> =

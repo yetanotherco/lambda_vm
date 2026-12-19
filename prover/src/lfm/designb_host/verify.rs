@@ -43,7 +43,7 @@ type LoadedMacros = (
 );
 
 #[cfg(feature = "canon-tiers")]
-fn release_macros() -> Result<Option<&'static LoadedMacros>, String> {
+pub(crate) fn release_macros() -> Result<Option<&'static LoadedMacros>, String> {
     static MACROS: OnceLock<Result<Option<LoadedMacros>, String>> = OnceLock::new();
     MACROS
         .get_or_init(|| match std::env::var(MACROS_ENV) {
@@ -149,6 +149,70 @@ fn rom_pin_holds(path: &str, digest: &[u8; 32], pin: Option<[u8; 32]>) -> Result
             hex(digest)
         )),
     }
+}
+
+/// ★ kcsound stage 3: the K / C bundle ([`super::super::kc_bundle::KC_BUNDLE_ENV`]) is taken only
+/// under a version-7 verifier key that pins the digest of the bytes this process parsed
+/// ([`super::super::verifier_key::VerifierKey::designb_kc_bundle`]); a key that pins one needs the
+/// bundle given. A bundle under a key that pins none (a version-6 key), a pin with no bundle, a
+/// bundle whose parsed bytes are not the pinned ones, or one made for another release (its ELF,
+/// ROM or macros ids against the key's own pins) is refused by name. Accepted, the walk runs its
+/// shadow mode ([`super::sched2`]). Without the walk (no `canon-tiers`) nothing is read.
+pub(crate) fn check_kc_pin(
+    key: Option<&super::super::verifier_key::VerifierKey>,
+) -> Result<(), String> {
+    #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
+    {
+        use super::super::kc_bundle::{KC_BUNDLE_ENV, KC_PINNED, hex, release_bundle};
+        let pin = key.and_then(|k| k.designb_kc_bundle());
+        match (release_bundle()?, pin) {
+            (None, None) => {}
+            (Some((path, b)), None) => {
+                return Err(format!(
+                    "the design B K / C bundle {path} (digest {}): the verifier key pins no K / C \
+                     bundle (a version-6 key): refused",
+                    hex(&b.file_digest)
+                ));
+            }
+            (None, Some(pin)) => {
+                return Err(format!(
+                    "the verifier key pins a design B K / C bundle ({}) but none is given \
+                     ({KC_BUNDLE_ENV}): refused",
+                    hex(&pin)
+                ));
+            }
+            (Some((path, b)), Some(pin)) => {
+                if pin != b.file_digest {
+                    return Err(format!(
+                        "the design B K / C bundle {path} (digest {}) is not the one the verifier \
+                         key pins ({}): refused",
+                        hex(&b.file_digest),
+                        hex(&pin)
+                    ));
+                }
+                let key = key.expect("a pin has a key");
+                let ids = [
+                    ("ELF", Some(*key.elf_digest().as_bytes()), b.ids.elf),
+                    ("ROM", key.designb_rom(), b.ids.rom),
+                    ("release macros", key.designb_macros(), b.ids.macros),
+                ];
+                for (what, keyed, made) in ids {
+                    if keyed != Some(made) {
+                        return Err(format!(
+                            "the design B K / C bundle {path} was made for another {what} ({}; \
+                             the verifier key's {}): refused",
+                            hex(&made),
+                            keyed.map_or("none".into(), |k| hex(&k))
+                        ));
+                    }
+                }
+                KC_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
+    let _ = key;
+    Ok(())
 }
 
 /// The release key's level-1 part: every body by its template id.
@@ -1085,6 +1149,19 @@ fn walk_schedule(
         .map_err(Clone::clone)?;
     // The release shape table of the plan's ELF, the plan's own (kept a process, by ELF).
     let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
+    // Shadow mode: the pinned K / C bundle was made for this release shape table.
+    #[cfg(feature = "parallel")]
+    if let Some(super::super::kc_bundle::DecodeFrom::Bundle(b)) =
+        super::super::kc_bundle::shadow_source()
+        && b.ids.shape_table != table.digest()
+    {
+        return Err(format!(
+            "design B verify: the K / C bundle was made for another release shape table ({}, \
+             this ELF's {}): refused",
+            super::super::kc_bundle::hex(&b.ids.shape_table),
+            super::super::kc_bundle::hex(&table.digest())
+        ));
+    }
     let ctx = sched2::Ctx {
         rom: &state.rom,
         dmap: &state.dmap,
@@ -1165,6 +1242,20 @@ fn walk_schedule(
     );
     for line in &st.class_lines {
         eprintln!("DBV WALK CLASSES: {line}");
+    }
+    #[cfg(feature = "parallel")]
+    if let Some(src) = super::super::kc_bundle::shadow_source() {
+        eprintln!(
+            "DBV KC SHADOW: {} K / C groups captured: {} equal on the decoded-key arm ({}), {} not \
+             decodable (capture alone), 0 differ",
+            st.kc_shadow_equal + st.kc_shadow_uncovered,
+            st.kc_shadow_equal,
+            match src {
+                super::super::kc_bundle::DecodeFrom::Bundle(_) => "the pinned bundle",
+                super::super::kc_bundle::DecodeFrom::Process => "the generation's process maps",
+            },
+            st.kc_shadow_uncovered
+        );
     }
     if let Some(h) = ws.missing.first() {
         return Err(format!(

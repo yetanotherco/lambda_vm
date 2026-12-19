@@ -1844,6 +1844,9 @@ fn check_range_compression(
     // The level-1 ROM likewise (the digest of the bytes parsed).
     #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::verify::check_rom_pin(key.verifier_key())?;
+    // The K / C bundle likewise (a version-7 key; the walk's shadow mode).
+    #[cfg(not(feature = "blake2b-320"))]
+    super::designb_host::verify::check_kc_pin(key.verifier_key())?;
     let mut lap = super::verify_stamps::Lap::start();
     let body = compression_file_parts(file, compression, CLUSTER_COMPRESSION_FILE_VERSION)?;
     let mut body = Reader::new(body);

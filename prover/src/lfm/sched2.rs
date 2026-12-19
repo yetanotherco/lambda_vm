@@ -1196,6 +1196,10 @@ pub(crate) struct Stats {
     /// (they take the full emission).
     pub(crate) kc_eligible: usize,
     pub(crate) kc_ineligible: usize,
+    /// kcsound stage 3, shadow mode: captured K / C groups whose decoded-key arm reproduced
+    /// capture, and those it could not decode (not admitted, or a digest the bundle lacks).
+    pub(crate) kc_shadow_equal: usize,
+    pub(crate) kc_shadow_uncovered: usize,
     /// Test census (`S2_STRIP_ALL=1`): this group's stripped run, ms, without its stream digest
     /// (the second, warm run), with it, with its encoding but no hash, with no instruction
     /// encoded; then the encoding's bytes, the instructions and the scope marks; per group in
@@ -1703,7 +1707,7 @@ pub(crate) fn prologue_digest(instrs: &[Instr]) -> [u8; 32] {
 
 /// [`prologue_digest`] over the release constants as `(address, canonical lanes)`, in program
 /// order (a closed pool by address: [`super::super::builder::LfmBuilder::closed_prologue`]).
-#[cfg(test)]
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"KCPROLOG");
@@ -1716,6 +1720,99 @@ pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> [u8; 32] {
         }
     }
     *h.finalize().as_bytes()
+}
+
+/// What a group's capture produced: its literal lanes, its structural stream digest, its address
+/// count and its bus outputs (own offsets).
+type CaptureOut<'a> = (&'a [u64], Option<&'a [u8; 32]>, u64, &'a [(u64, u64)]);
+
+/// ★ kcsound stage 3, shadow mode ([`super::super::kc_bundle`]): a K or C group the release macros
+/// captured runs again, stripped, on the decoded-key arm (its key from the shared classifier, the
+/// key's bus decisions and fixed rows from `src`: the pinned bundle, or the process maps while the
+/// release generation collects). Its literal lanes, structural stream, address count and outputs
+/// must be the capture's; capture's output is the one used. `Ok(true)`: equal; `Ok(false)`: not
+/// decodable (the classifier did not admit it, or its key names a digest the bundle lacks: the
+/// group keeps capture alone); `Err`: a difference, which refuses the proof.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn kc_shadow(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &super::super::whir_block::LeafFront,
+    g: usize,
+    args: &Args,
+    front_end: u64,
+    absolute: &Arc<[bool]>,
+    src: super::super::kc_bundle::DecodeFrom,
+    (cap, stream, addrs, outs): CaptureOut<'_>,
+) -> Result<bool, String> {
+    use super::super::kc_bundle::{BUNDLE_MISS, DECODE_FROM, DECODED_TOOK};
+    use super::super::whir_block::KC_DECODED;
+    let first = b.next_addr();
+    b.resume_at(first, 0, &[])?;
+    hook::STRIP.with(|x| x.set(true));
+    hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    hook::STREAM.with(|s| {
+        *s.borrow_mut() = Some(Box::new(hook::StreamDigest::new(
+            first,
+            front_end,
+            args.hinted_end,
+            &args.carried,
+            &args.answers,
+            absolute.clone(),
+        )))
+    });
+    KC_DECODED.with(|d| d.set(true));
+    DECODE_FROM.with(|d| d.set(Some(src)));
+    BUNDLE_MISS.with(|m| m.set(false));
+    DECODED_TOOK.with(|t| t.set(false));
+    let mut at = 0u32;
+    let r = plan.s2_emit_group(b, front, g, &mut at);
+    KC_DECODED.with(|d| d.set(false));
+    DECODE_FROM.with(|d| d.set(None));
+    hook::STRIP.with(|x| x.set(false));
+    let cap2 = hook::CAPTURE
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_default();
+    let stream2 = hook::STREAM.with(|s| s.borrow_mut().take());
+    let missed = BUNDLE_MISS.with(|m| m.replace(false));
+    let took = DECODED_TOOK.with(|t| t.replace(false));
+    let addrs2 = b.next_addr() - first;
+    let _ = b.seal();
+    let outputs = match r {
+        Ok(o) => o,
+        Err(_) if missed => return Ok(false),
+        Err(e) => return Err(format!("its decoded arm: {e}")),
+    };
+    if !took {
+        return Ok(false);
+    }
+    let outs2: Vec<(u64, u64)> = outputs
+        .iter()
+        .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
+        .collect();
+    let stream2 = stream2.map(|d| d.finish(addrs2, &outs2));
+    if addrs2 != addrs {
+        return Err(format!(
+            "its decoded arm emits {addrs2} addresses, capture {addrs}"
+        ));
+    }
+    if outs2 != outs {
+        return Err("its decoded arm's bus outputs differ from capture's".into());
+    }
+    if stream2.as_ref() != stream {
+        return Err("its decoded arm's structural stream differs from capture's".into());
+    }
+    if cap2 != cap {
+        let at = cap2.iter().zip(cap).position(|(a, b)| a != b);
+        return Err(format!(
+            "its decoded arm's literal lanes differ from capture's ({} vs {} lanes, first \
+             difference at {at:?})",
+            cap2.len(),
+            cap.len()
+        ));
+    }
+    Ok(true)
 }
 
 /// ★ Change L: whether a stripped run of a group fits the record it would take: the record has a
@@ -2109,6 +2206,38 @@ fn walk_parts(
                             match capture_fits(&rec, addrs, &outs, cap.len(), stream.as_ref()) {
                                 Ok(()) => {
                                     gst.captured += 1;
+                                    // kcsound stage 3: shadow mode under a version-7 key (and while
+                                    // the release generation collects): the decoded-key arm must
+                                    // reproduce capture, else the proof is refused.
+                                    #[cfg(feature = "parallel")]
+                                    if let Some(src) = super::super::kc_bundle::shadow_source()
+                                        && matches!(classes_of.get(i).copied(), Some('K' | 'C'))
+                                    {
+                                        let equal = kc_shadow(
+                                            &mut b,
+                                            plan,
+                                            &front,
+                                            g,
+                                            &args,
+                                            front_end,
+                                            absolute_ref,
+                                            src,
+                                            (&cap, stream.as_ref(), addrs, &outs),
+                                        )
+                                        .map_err(|e| {
+                                            format!(
+                                                "design B verify: K / C shadow: group {g} (class \
+                                                 {}, key {}): {e}: refused",
+                                                classes_of[i],
+                                                &blake3::hash(key.as_bytes()).to_hex()[..16]
+                                            )
+                                        })?;
+                                        if equal {
+                                            gst.kc_shadow_equal += 1;
+                                        } else {
+                                            gst.kc_shadow_uncovered += 1;
+                                        }
+                                    }
                                     return Ok(GroupOut::Rec(rec, args, true, Some(cap)));
                                 }
                                 Err(why) => {
@@ -2307,6 +2436,8 @@ fn walk_parts(
         st.stream_mismatch += gst.stream_mismatch;
         st.kc_eligible += gst.kc_eligible;
         st.kc_ineligible += gst.kc_ineligible;
+        st.kc_shadow_equal += gst.kc_shadow_equal;
+        st.kc_shadow_uncovered += gst.kc_shadow_uncovered;
         st.group_strip.push(gst.strip_ms);
         st.segs.extend(gst.segs.iter().copied());
         for k in 0..5 {

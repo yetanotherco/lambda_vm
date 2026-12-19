@@ -37,6 +37,11 @@ const MAGIC_V5: &[u8; 8] = b"LVKEY\0\0\x05";
 /// pin, [`VerifierKey::designb_rom`]) set and the ROM file's digest after the range tier file's;
 /// bits 0 to 2 as version 5's, each optional. Written only for a key that pins a ROM.
 const MAGIC_V6: &[u8; 8] = b"LVKEY\0\0\x06";
+/// Version 7 (design B's K / C bundle pinned, kcsound stage 3): version 6's layout, its flags byte
+/// with bit 4 (a K / C bundle pin, [`VerifierKey::designb_kc_bundle`]) set and the bundle file's
+/// digest after the ROM's; bits 0 to 3 as version 6's, each optional. Written only for a key that
+/// pins a bundle.
+const MAGIC_V7: &[u8; 8] = b"LVKEY\0\0\x07";
 
 pub(crate) type KeyEntries = BTreeMap<[u8; 32], Vec<Commitment>>;
 
@@ -99,6 +104,10 @@ pub struct VerifierKey {
     /// the bytes the verifier parses are held to it
     /// ([`super::designb_host::verify::check_rom_pin`]); `None`: no ROM is accepted with it.
     designb_rom: Option<[u8; 32]>,
+    /// BLAKE3 of the design B K / C bundle file (`LVKCB1`, `LAMBDA_DESIGNB_KC_BUNDLE`) this key
+    /// pins: the bytes the verifier parses are held to it
+    /// ([`super::designb_host::verify::check_kc_pin`]); `None`: no bundle is accepted with it.
+    designb_kc_bundle: Option<[u8; 32]>,
 }
 
 /// Both published envelopes and compression profiles use the same base
@@ -210,7 +219,24 @@ impl VerifierKey {
             designb_tiers: None,
             designb_range_tiers: None,
             designb_rom: None,
+            designb_kc_bundle: None,
         }
+    }
+
+    /// The digest of the design B K / C bundle file this key pins, if any.
+    pub fn designb_kc_bundle(&self) -> Option<[u8; 32]> {
+        self.designb_kc_bundle
+    }
+
+    /// This key pinning the design B K / C bundle file of BLAKE3 digest `digest` (a version-7 key).
+    pub fn with_designb_kc_bundle(mut self, digest: [u8; 32]) -> Self {
+        self.designb_kc_bundle = Some(digest);
+        self
+    }
+
+    /// The ELF digest this key was made for.
+    pub fn elf_digest(&self) -> blake3::Hash {
+        self.elf
     }
 
     /// The digest of the design B level-1 ROM file this key pins, if any.
@@ -292,7 +318,7 @@ impl VerifierKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(bytes);
         let magic = reader.take(MAGIC.len())?;
-        // `flagged`: the flags byte's version (4, 5 or 6); 0: none.
+        // `flagged`: the flags byte's version (4 to 7); 0: none.
         let (indexed, pinned, flagged) = if magic == MAGIC {
             (true, false, 0)
         } else if magic == MAGIC_V3 {
@@ -303,6 +329,8 @@ impl VerifierKey {
             (true, false, 5)
         } else if magic == MAGIC_V6 {
             (true, false, 6)
+        } else if magic == MAGIC_V7 {
+            (true, false, 7)
         } else if magic == MAGIC_V1 {
             (false, false, 0)
         } else {
@@ -337,6 +365,13 @@ impl VerifierKey {
                 }
                 f
             }
+            7 => {
+                let f = reader.take(1)?[0];
+                if f & !31 != 0 || f & 16 == 0 {
+                    return Err(format!("a version-7 verifier key's flags byte {f:#x}"));
+                }
+                f
+            }
             _ => u8::from(pinned),
         };
         let designb_macros = if flags & 1 != 0 {
@@ -355,6 +390,11 @@ impl VerifierKey {
             None
         };
         let designb_rom = if flags & 8 != 0 {
+            Some(*digest(&mut reader)?.as_bytes())
+        } else {
+            None
+        };
+        let designb_kc_bundle = if flags & 16 != 0 {
             Some(*digest(&mut reader)?.as_bytes())
         } else {
             None
@@ -404,6 +444,7 @@ impl VerifierKey {
             designb_tiers,
             designb_range_tiers,
             designb_rom,
+            designb_kc_bundle,
         })
     }
 
@@ -415,6 +456,7 @@ impl VerifierKey {
             self.designb_range_tiers,
             self.designb_rom,
         ) {
+            _ if self.designb_kc_bundle.is_some() => MAGIC_V7.to_vec(),
             (_, _, _, Some(_)) => MAGIC_V6.to_vec(),
             (_, _, Some(_), None) => MAGIC_V5.to_vec(),
             (_, Some(_), None, None) => MAGIC_V4.to_vec(),
@@ -426,12 +468,14 @@ impl VerifierKey {
         if self.designb_tiers.is_some()
             || self.designb_range_tiers.is_some()
             || self.designb_rom.is_some()
+            || self.designb_kc_bundle.is_some()
         {
             bytes.push(
                 u8::from(self.designb_macros.is_some())
                     | (u8::from(self.designb_tiers.is_some()) << 1)
                     | (u8::from(self.designb_range_tiers.is_some()) << 2)
-                    | (u8::from(self.designb_rom.is_some()) << 3),
+                    | (u8::from(self.designb_rom.is_some()) << 3)
+                    | (u8::from(self.designb_kc_bundle.is_some()) << 4),
             );
         }
         if let Some(m) = &self.designb_macros {
@@ -445,6 +489,9 @@ impl VerifierKey {
         }
         if let Some(r) = &self.designb_rom {
             bytes.extend_from_slice(r);
+        }
+        if let Some(k) = &self.designb_kc_bundle {
+            bytes.extend_from_slice(k);
         }
         let count = u32::try_from(self.inputs.len()).expect("a key's inputs count fits");
         bytes.extend_from_slice(&count.to_le_bytes());
@@ -704,6 +751,7 @@ mod tests {
             designb_tiers: None,
             designb_range_tiers: None,
             designb_rom: None,
+            designb_kc_bundle: None,
         };
         let bytes = key.to_bytes();
         assert_eq!(
@@ -827,6 +875,40 @@ mod tests {
             bad[8 + 64] = f;
             assert!(VerifierKey::from_bytes(&bad).is_err(), "v6 flags {f}");
         }
+        // A version-7 key: the K / C bundle pin after the ROM pin (flags bit 4); a version-7
+        // flags byte without bit 4, or with an unknown bit, is refused; a version-6 key reads no
+        // bundle pin (and one with bit 4 set is refused above).
+        let v7 = VerifierKey::from_bytes(&v6)
+            .expect("the key")
+            .with_designb_kc_bundle([6u8; 32])
+            .to_bytes();
+        assert_eq!(&v7[..8], MAGIC_V7);
+        assert_eq!(v7[8 + 64], 31);
+        assert_eq!(&v7[8 + 161..8 + 193], &[3u8; 32]);
+        assert_eq!(&v7[8 + 193..8 + 225], &[6u8; 32]);
+        assert_eq!(&v7[8 + 225..], &bytes[8 + 64..]);
+        let back = VerifierKey::from_bytes(&v7).expect("a version-7 key reads back");
+        assert_eq!(
+            (back.designb_rom(), back.designb_kc_bundle()),
+            (Some([3u8; 32]), Some([6u8; 32]))
+        );
+        assert_eq!(back.to_bytes(), v7);
+        assert_eq!(
+            VerifierKey::from_bytes(&v6).unwrap().designb_kc_bundle(),
+            None
+        );
+        for f in [15u8, 32, 47] {
+            let mut bad = v7.clone();
+            bad[8 + 64] = f;
+            assert!(VerifierKey::from_bytes(&bad).is_err(), "v7 flags {f}");
+        }
+        // A version-6 key relabelled version 7 (its flags byte lacks bit 4): refused.
+        let mut mix = v6.clone();
+        mix[..8].copy_from_slice(MAGIC_V7);
+        assert!(
+            VerifierKey::from_bytes(&mix).is_err(),
+            "a v6 body under the v7 magic"
+        );
     }
 
     /// Every input of a prepared stack's columns moves its inputs digest:

@@ -1439,9 +1439,6 @@ thread_local! {
     /// Test only (kcsound item 3): the classifier takes no cached digest on this thread (every
     /// digest computed from the shapes and the pool), the oracle of its caches.
     pub(crate) static KC_CACHE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Test only (kcsound stage 2): the K / C arm takes its format and frame inputs encoded into
-    /// its key, decoded ([`kc::KcDecodedIn`]: head, tables, rows, config) on this thread.
-    pub(crate) static KC_DECODED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test only (kcsound stage 2): each K / C arm's group and the rows its body took
     /// ([`KcRows`]), in emission order.
     pub(crate) static KC_ROWS_TAKEN: std::cell::RefCell<Vec<(usize, KcRows)>> =
@@ -1464,6 +1461,14 @@ thread_local! {
     /// transcript's cursor (2) or its commit label (3) on this thread: refused (1, 2) or a moved
     /// body (3).
     pub(crate) static KC_ENTRY_FLIP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+thread_local! {
+    /// The K / C arm takes its format and frame inputs encoded into its key, decoded
+    /// ([`kc::KcDecodedIn`]: head, tables, rows, config, buses) on this thread: the stage-2 tests'
+    /// arm, and the walk's shadow run under a version-7 key ([`super::kc_bundle`]).
+    pub(crate) static KC_DECODED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether this thread asks the pre-port forms ([`KC_LEGACY`]); never outside tests.
@@ -10642,20 +10647,23 @@ fn emit_kc_group(
     let (dw, cap) = (plan.digest_words(), plan.ladder_cap(g));
     // Test only: the arm on its key's bytes, decoded (head, tables, rows, config); each table from
     // the release's AIR of its keyed kind, checked against its keyed DAG digest (else refused).
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let decoded = if KC_DECODED.with(std::cell::Cell::get) {
-        plan.kc_decoded_in(front, g, b)?
+        let d = plan.kc_decoded_in(front, g, b)?;
+        // The walk's shadow run reads whether its group took the decoded arm.
+        super::kc_bundle::DECODED_TOOK.with(|t| t.set(d.is_some()));
+        d
     } else {
         None
     };
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let rebuilt = decoded
         .as_ref()
         .map(|d| plan.kc_shapes_from_key(d))
         .transpose()?;
     // The bus values are ports (the key holds their decisions, the lanes their values): each
     // table keeps its own bus; its DAG, factors and dimensions are the release's.
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let rebuilt_shapes = rebuilt.as_ref().map(|o| {
         o.table_shapes()
             .into_iter()
@@ -10666,7 +10674,7 @@ fn emit_kc_group(
             })
             .collect::<Vec<_>>()
     });
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let (owned, shapes, layout, cfg, dw, cap) = match (&decoded, &rebuilt, &rebuilt_shapes) {
         (Some(d), Some(o), Some(s)) => (
             o,
@@ -10682,17 +10690,17 @@ fn emit_kc_group(
     let local: Option<&GroupClasses> = plan.local_classes(g).map(|c| &**c);
     // Test only: the decoded arm's local classes (members and plans from the key, interaction
     // values the group's own) and its buses' decisions (tags 7 and 8).
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let decoded_classes = match &decoded {
         Some(d) => WhirBlockPlan::kc_classes_from_key(d, local)?,
         None => None,
     };
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let local = match &decoded {
         Some(_) => decoded_classes.as_ref(),
         None => local,
     };
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let keyed = decoded.as_ref().map(|d| super::whir_bus::KeyBuses {
         own: d.buses.own.clone(),
         global: d
@@ -10706,7 +10714,7 @@ fn emit_kc_group(
             .as_ref()
             .map_or(Vec::new(), |(_, _, local)| local.buses.clone()),
     });
-    #[cfg(not(all(test, feature = "parallel")))]
+    #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
     let keyed: Option<super::whir_bus::KeyBuses> = None;
     if front.r2_presence.is_some()
         || plan.route2_leaf.is_some()
@@ -10727,14 +10735,14 @@ fn emit_kc_group(
         return Ok(None);
     };
     // Test only: the decoded arm's label is its classifier's (the emitter's own function).
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let label = decoded.as_ref().map_or(label, |d| d.label);
     let planning = cfg.planning;
     let Some(legs) = super::whir_batch::segment_legs(true, plans, slots, shapes) else {
         return Ok(None);
     };
     // Test only: the decoded arm's legs from its keyed routes over its rebuilt tables.
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let legs = match (&decoded, &rebuilt) {
         (Some(d), Some(o)) => WhirBlockPlan::kc_legs_from_key(d, o, shapes)?,
         _ => legs,
@@ -10790,7 +10798,7 @@ fn emit_kc_group(
     );
     let rows = KcRows::of(b, shapes, local, &opening.stacked.runs, &totals, true)
         .filter(|r| r.admit().is_ok());
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let rows = match &decoded {
         Some(d) => Some(d.rows.clone()),
         None => rows,
