@@ -12,7 +12,7 @@ use crate::tables::types::FEE;
 
 use super::builder::{Ext, LfmBuilder};
 use super::whir_air::{combine_rows, emit_combine};
-use super::whir_bus::{BusInputs, Cost, claim_statements_cost, emit_eq_evals, eq_evals_cost};
+use super::whir_bus::{BusInputs, Cost, claim_statements_cost, eq_evals_cost};
 use super::whir_poly::{
     challenge_powers_rows, emit_challenge_powers, emit_eq_eval, emit_sumcheck_rounds,
     eq_eval_rows_again, sumcheck_round_rows,
@@ -64,6 +64,7 @@ pub struct BatchedVerdictWires {
 /// one, `(N_a, Q_a)` a one-layer tree's half's fraction (3 rows) or a
 /// two-layer tree's `(N₀D₁ + N₁D₀, D₀D₁)` over its two halves (9 rows): the
 /// host's `step_relation`. Each tree adds two rows to fold, the first one.
+#[cfg(test)]
 pub(crate) fn emit_relation(
     b: &mut LfmBuilder,
     weights: &[Ext],
@@ -111,6 +112,7 @@ fn descend_rows(relations: &[(usize, Relation)]) -> usize {
 }
 
 /// `lo + c·(hi − lo)`.
+#[cfg(test)]
 pub(crate) fn emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
     kc_body::ladder::emit_line(b, lo, hi, c)
 }
@@ -120,6 +122,7 @@ pub(crate) fn emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
 /// `combine_chunk_claims`: `p̃ = Σ_{j<c} eq(s', j)·p̃_j` and
 /// `q̃ = Σ_{j<c} eq(s', j)·q̃_j + Σ_{c≤j<2^ℓ} eq(s', j)`. `c + 1 + ℓ + 2·(2^ℓ − 1)
 /// + c + 2^ℓ − c` rows (the eq table's seed is a constant).
+#[cfg(test)]
 pub(crate) fn emit_combine_chunks(
     b: &mut LfmBuilder,
     chunks: &[(Vec<Ext>, Ext, Ext)],
@@ -252,7 +255,7 @@ pub(crate) fn emit_ladders(
 /// The ladders' plan ([`kc_body::ladder::LadderPlan`]): each bin's trees, their input
 /// variables and the host's step schedule (from the heights and the format alone), the bounded
 /// form's inert slots and live count, and each table's trees.
-fn ladder_plan(
+pub(crate) fn ladder_plan(
     plan: &ArguePlan,
     form: GkrLadder,
     cap: Option<usize>,
@@ -339,6 +342,7 @@ fn bounded_dead_steps() -> Option<usize> {
 
 /// The ladders' messages a class carries: every tree's output and one
 /// ladder a bin.
+#[cfg(test)]
 struct LadderWires<'a> {
     bus_outputs: &'a [(Ext, Ext)],
     gkr: &'a [Vec<LadderStepWires>],
@@ -1382,7 +1386,10 @@ pub(crate) fn hint_batched_classed(
 
 /// Each bin's ladder steps as the body's arena layout ([`kc_body::hint::LadderWords`]), from the
 /// plan alone.
-fn ladder_words(plan: &ArguePlan, ladder: GkrLadder) -> Vec<Vec<kc_body::hint::LadderWords>> {
+pub(crate) fn ladder_words(
+    plan: &ArguePlan,
+    ladder: GkrLadder,
+) -> Vec<Vec<kc_body::hint::LadderWords>> {
     plan.bins
         .iter()
         .map(|bin| {
@@ -1935,6 +1942,7 @@ pub(crate) fn emit_batched_walk(
 /// The pre-port ladders and their leaves (the port test's oracles).
 #[cfg(test)]
 pub(crate) mod legacy_ladders {
+    use super::super::whir_bus::emit_eq_evals;
     use super::*;
 
     /// One half's fraction, `(p_lo q_hi + p_hi q_lo, q_lo q_hi)`: three rows.

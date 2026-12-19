@@ -495,7 +495,7 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
                 relations: (0..heights.len()).map(|a| (a, Relation::Double)).collect(),
             }
         };
-        let (sumcheck, halves): (Vec<Vec<B::Ext>>, Vec<[B::Ext; 4]>) = if live {
+        let (sumcheck, halves) = if live {
             (wires[k].sumcheck.clone(), wires[k].halves.clone())
         } else {
             (
