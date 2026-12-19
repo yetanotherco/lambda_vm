@@ -537,11 +537,13 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
             (drawn, t.squeezed())
         });
         rounds.extend(drawn.into_iter().map(|OutExt(r)| r));
-        // The slot's tail as one piece: the halves absorbed and `c₁, c₂` drawn, the claim, the
-        // rounds' residual, the gated check, each relation's lines and running claims, the
-        // transcript state and the padded point selected by the activity bit. Its ports are every
-        // wire it reads (each tree's running claims once, in first-use order); its key the
-        // step's degree and width, each relation's layers and running slot, and the padding.
+        // The slot's tail as pieces whose keys never carry the slot's index, and where the work
+        // repeats, never the step's relation list: the halves absorbed and `c₁, c₂` drawn (key: the
+        // halves count); the weights and the claim (key: each relation's running slot); the rounds'
+        // residual and eq (their own pieces, one a round and one eq); the relation and the gated
+        // check (key: each relation's layers); each relation's lines and running muxes (key: its
+        // layers); the transcript state and the padded point selected by the activity bit (key:
+        // the two widths). Each piece's ports are every wire it reads.
         let mut trees: Vec<usize> = Vec::new();
         let slot_of: Vec<usize> = step
             .relations
@@ -554,64 +556,74 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
                 }
             })
             .collect();
-        let mut words = vec![
-            step.degree as u64,
-            step.parent as u64,
-            padded.len() as u64,
-            step.relations.len() as u64,
-        ];
-        for (&(_, relation), &slot) in step.relations.iter().zip(&slot_of) {
-            words.push(relation.layers() as u64);
-            words.push(slot as u64);
-        }
-        let key = PieceKey {
-            label: "counted_tail",
-            words,
-            lits: Vec::new(),
-        };
+        let at_slot: Vec<(usize, Relation)> = step
+            .relations
+            .iter()
+            .zip(&slot_of)
+            .map(|(&(_, relation), &slot)| (slot, relation))
+            .collect();
         let olds: Vec<B::Ext> = trees
             .iter()
             .flat_map(|&a| [running[a].0, running[a].1])
             .collect();
+        let tail_key = |label: &'static str, words: Vec<u64>| PieceKey {
+            label,
+            words,
+            lits: Vec::new(),
+        };
+        // Every slot draws `c₁, c₂`, live or dead, whatever its relations.
         let mut ports = Ports::<B>::new();
         exit.put(&mut ports);
-        state.put(&mut ports);
-        ports.ext_run(&[mu, zero]);
         for h in &halves {
             ports.ext_run(h);
         }
-        for evaluations in &sumcheck {
-            ports.ext_run(evaluations);
-        }
-        ports.ext_run(&rounds);
-        ports.ext_run(&olds);
-        ports.ext_run(&padded);
-        ports.bit_run(&[a_k]);
-        type Tail<E, S> = ((Vec<OutExt<E>>, Vec<OutExt<E>>), (S, Vec<OutExt<E>>));
-        let ((drawn, news), (next, sel)): Tail<B::Ext, T::State> = b.piece(&key, &ports, |b, _| {
-            let mut t = T::resumed(exit);
-            for h in &halves {
-                b.enter("counted_half");
-                for v in h {
-                    t.absorb_ext(b, *v);
+        let key = tail_key("counted_head", vec![halves.len() as u64]);
+        let ((OutExt(c1), OutExt(c2)), fresh): ((OutExt<B::Ext>, OutExt<B::Ext>), T::State) = b
+            .piece(&key, &ports, |b, _| {
+                let mut t = T::resumed(exit);
+                for h in &halves {
+                    b.enter("counted_half");
+                    for v in h {
+                        t.absorb_ext(b, *v);
+                    }
+                    b.leave("counted_half");
                 }
-                b.leave("counted_half");
-            }
-            // Every slot draws `c₁, c₂`, live or dead, whatever its relations.
-            let c1 = t.sample_ext(b);
-            let c2 = t.sample_ext(b);
-            let mut local: Vec<(B::Ext, B::Ext)> =
-                olds.chunks(2).map(|pq| (pq[0], pq[1])).collect();
-            let at_slot: Vec<(usize, Relation)> = step
-                .relations
+                let c1 = t.sample_ext(b);
+                let c2 = t.sample_ext(b);
+                ((OutExt(c1), OutExt(c2)), t.squeezed())
+            });
+        let mut words = vec![at_slot.len() as u64];
+        words.extend(slot_of.iter().map(|&s| s as u64));
+        let key = tail_key("counted_claim", words);
+        let mut ports = Ports::<B>::new();
+        ports.ext_run(&[mu]);
+        ports.ext_run(&olds);
+        let (weights, OutExt(claimed)): (Vec<OutExt<B::Ext>>, OutExt<B::Ext>) =
+            b.piece(&key, &ports, |b, _| {
+                let local: Vec<(B::Ext, B::Ext)> =
+                    olds.chunks(2).map(|pq| (pq[0], pq[1])).collect();
+                let weights = emit_challenge_powers(b, mu, 2 * at_slot.len());
+                let claimed = step_claim(b, &weights, &at_slot, &local, "counted_claim");
+                (weights.into_iter().map(OutExt).collect(), OutExt(claimed))
+            });
+        let weights: Vec<B::Ext> = weights.into_iter().map(|OutExt(w)| w).collect();
+        let residual = emit_sumcheck_rounds(b, claimed, &sumcheck, &rounds);
+        let eq_at = emit_eq_eval(b, &padded[..step.parent], &rounds);
+        let mut words = vec![at_slot.len() as u64];
+        words.extend(
+            at_slot
                 .iter()
-                .zip(&slot_of)
-                .map(|(&(_, relation), &slot)| (slot, relation))
-                .collect();
-            let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
-            let claimed = step_claim(b, &weights, &at_slot, &local, "counted_claim");
-            let residual = emit_sumcheck_rounds(b, claimed, &sumcheck, &rounds);
-            let eq_at = emit_eq_eval(b, &padded[..step.parent], &rounds);
+                .map(|&(_, relation)| relation.layers() as u64),
+        );
+        let key = tail_key("counted_check", words);
+        let mut ports = Ports::<B>::new();
+        ports.ext_run(&weights);
+        for h in &halves {
+            ports.ext_run(h);
+        }
+        ports.ext_run(&[eq_at, residual, zero]);
+        ports.bit_run(&[a_k]);
+        let () = b.piece(&key, &ports, |b, _| {
             let relation = emit_relation(b, &weights, &at_slot, &halves);
             let expected = b.emul(eq_at, relation);
             // Gated: a dead slot's residual is the prover's garbage, a live one must vanish.
@@ -619,17 +631,29 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
             let gate = b.bit_felt(a_k);
             let gated = b.emul_base(diff, gate);
             b.assert_eq_ext(gated, zero);
-            let fresh_point: Vec<B::Ext> = [c1, c2].into_iter().chain(rounds.clone()).collect();
-            let mut news = Vec::with_capacity(2 * at_slot.len());
-            let mut at = 0;
-            for &(slot, relation) in &at_slot {
+        });
+        let mut local: Vec<(B::Ext, B::Ext)> = olds.chunks(2).map(|pq| (pq[0], pq[1])).collect();
+        let mut news = Vec::with_capacity(at_slot.len());
+        let mut at = 0;
+        for &(slot, relation) in &at_slot {
+            let layers = relation.layers();
+            let mine = &halves[at..at + layers];
+            let (old_p, old_q) = local[slot];
+            let key = tail_key("counted_rel", vec![layers as u64]);
+            let mut ports = Ports::<B>::new();
+            for h in mine {
+                ports.ext_run(h);
+            }
+            ports.ext_run(&[c1, c2, old_p, old_q]);
+            ports.bit_run(&[a_k]);
+            let (OutExt(p), OutExt(q)) = b.piece(&key, &ports, |b, _| {
                 b.enter("counted_rel");
                 // A two-layer tree's four lines at `c₁` first, then `p` and `q` at `c₂`.
                 let (p, q) = match relation {
-                    Relation::Single => descend(b, relation, &halves, at, c1, None),
+                    Relation::Single => descend(b, relation, mine, 0, c1, None),
                     Relation::Double => {
-                        let [p0_lo, p0_hi, q0_lo, q0_hi] = halves[at];
-                        let [p1_lo, p1_hi, q1_lo, q1_hi] = halves[at + 1];
+                        let [p0_lo, p0_hi, q0_lo, q0_hi] = mine[0];
+                        let [p1_lo, p1_hi, q1_lo, q1_hi] = mine[1];
                         let p0 = emit_line(b, p0_lo, p0_hi, c1);
                         let p1 = emit_line(b, p1_lo, p1_hi, c1);
                         let q0 = emit_line(b, q0_lo, q0_hi, c1);
@@ -637,8 +661,6 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
                         (emit_line(b, p0, p1, c2), emit_line(b, q0, q1, c2))
                     }
                 };
-                at += relation.layers();
-                let (old_p, old_q) = local[slot];
                 let (old_p, old_q, p, q) = (
                     b.ext_cell(old_p),
                     b.ext_cell(old_q),
@@ -647,12 +669,26 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
                 );
                 let p = b.mux(a_k, old_p, p);
                 let q = b.mux(a_k, old_q, q);
-                local[slot] = (b.cell_ext(p), b.cell_ext(q));
-                news.push(OutExt(local[slot].0));
-                news.push(OutExt(local[slot].1));
+                let out = (OutExt(b.cell_ext(p)), OutExt(b.cell_ext(q)));
                 b.leave("counted_rel");
-            }
-            let fresh = t.squeezed();
+                out
+            });
+            at += layers;
+            local[slot] = (p, q);
+            news.push((p, q));
+        }
+        let fresh_point: Vec<B::Ext> = [c1, c2].into_iter().chain(rounds).collect();
+        let key = tail_key(
+            "counted_select",
+            vec![padded.len() as u64, fresh_point.len() as u64],
+        );
+        let mut ports = Ports::<B>::new();
+        state.put(&mut ports);
+        fresh.put(&mut ports);
+        ports.ext_run(&padded);
+        ports.ext_run(&fresh_point);
+        ports.bit_run(&[a_k]);
+        let (next, sel): (T::State, Vec<OutExt<B::Ext>>) = b.piece(&key, &ports, |b, _| {
             let next = T::mux_state(b, a_k, &state, &fresh);
             let mut sel = Vec::with_capacity(padded.len());
             for (i, x) in padded.iter().enumerate() {
@@ -667,12 +703,10 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
                     None => sel.push(OutExt(*x)),
                 }
             }
-            ((vec![OutExt(c1), OutExt(c2)], news), (next, sel))
+            (next, sel)
         });
-        let (c1, c2) = (drawn[0].0, drawn[1].0);
-        let fresh_point: Vec<B::Ext> = [c1, c2].into_iter().chain(rounds).collect();
         for (k, &(a, relation)) in step.relations.iter().enumerate() {
-            running[a] = (news[2 * k].0, news[2 * k + 1].0);
+            running[a] = news[k];
             if live && heights[a] == step.parent + relation.layers() {
                 let reached: Vec<B::Ext> = match relation {
                     Relation::Single => core::iter::once(c1)
