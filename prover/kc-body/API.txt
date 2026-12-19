@@ -21,6 +21,22 @@ block.rs: pub fn emit_commit_ood<B: KcBuild, T: Transcript<B>>(
 block.rs: pub fn emit_local_absorbs<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
 block.rs: pub fn emit_local_balance<B: KcBuild>(b: &mut B, outputs: &[(B::Ext, B::Ext)]) {
 block.rs: pub fn absorb_fork_index<B: KcBuild, T: Transcript<B>>(
+block.rs: pub struct LocalPlan<L> {
+block.rs: pub n_stack: usize,
+block.rs: pub log_size: usize,
+block.rs: pub answers: usize,
+block.rs: pub trees: usize,
+block.rs: pub hints: Vec<Vec<crate::hint::LadderWords>>,
+block.rs: pub ladders: crate::ladder::LadderPlan<L>,
+block.rs: pub members: Vec<usize>,
+block.rs: pub tables: usize,
+block.rs: pub struct LocalLeaf<B: KcBuild> {
+block.rs: pub point: Vec<B::Ext>,
+block.rs: pub state: B::Digest,
+block.rs: pub z: B::Ext,
+block.rs: pub alpha: B::Ext,
+block.rs: pub claims: Vec<Option<crate::ladder::Claim<B::Ext>>>,
+block.rs: pub fn emit_local_argue<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
 bus.rs: pub enum Term<L> {
 bus.rs: pub enum Tail<L> {
 bus.rs: pub struct Affine<L> {
@@ -338,6 +354,7 @@ tr.rs: fn absorb_root(&mut self, b: &mut B, root: &B::Digest);
 tr.rs: fn sample_ext(&mut self, b: &mut B) -> B::Ext;
 tr.rs: fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
 tr.rs: fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
+tr.rs: fn state_digest_wide(&mut self, b: &mut B) -> B::Digest;
 tr.rs: type State: Clone;
 tr.rs: fn squeezed(&self) -> Self::State;
 tr.rs: fn resumed(state: Self::State) -> Self

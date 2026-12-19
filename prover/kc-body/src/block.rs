@@ -91,3 +91,71 @@ pub fn absorb_fork_index<B: KcBuild, T: Transcript<B>>(
 ) {
     fork.absorb_const_bytes(b, index);
 }
+
+/// A local group's plan: its stack's variables and domain, its commit-time answers' count, the
+/// local argue's trees and ladder layout (the hints), its ladders, and which of the group's
+/// tables are the local class's members.
+pub struct LocalPlan<L> {
+    pub n_stack: usize,
+    pub log_size: usize,
+    pub answers: usize,
+    pub trees: usize,
+    pub hints: Vec<Vec<crate::hint::LadderWords>>,
+    pub ladders: crate::ladder::LadderPlan<L>,
+    pub members: Vec<usize>,
+    pub tables: usize,
+}
+
+/// A local group's leaf: its commit-time point, its local transcript's binding state (the fork
+/// absorbs it), `(z, α)`, and each table's local claim (`None` off the local class).
+pub struct LocalLeaf<B: KcBuild> {
+    pub point: Vec<B::Ext>,
+    pub state: B::Digest,
+    pub z: B::Ext,
+    pub alpha: B::Ext,
+    pub claims: Vec<Option<crate::ladder::Claim<B::Ext>>>,
+}
+
+/// A local group's own transcript and argue (the prover's `emit_local_argue`): the commit-time
+/// point from the prefix and the group's roots, the answers, the LogUp label and every table's
+/// digest absorbed, `z` and `α` drawn; the local argue's words hinted from `at`, its ladders, the
+/// local balance, and the transcript's binding state. `own` is fresh.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_local_argue<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
+    b: &mut B,
+    own: &mut T,
+    at: &mut B::Cursor,
+    plan: &LocalPlan<B::LitFelt>,
+    prefix: &[B::LitByte],
+    label: &[B::LitByte],
+    digests: &[D],
+    roots: &[B::Cell],
+    answers: &[B::Ext],
+) -> LocalLeaf<B> {
+    b.enter("emit_local_argue");
+    b.enter("emit_local_challenges");
+    b.enter("emit_commit_ood_transcript_labelled");
+    let point = emit_commit_ood(b, own, prefix, roots, plan.n_stack, plan.log_size);
+    b.leave("emit_commit_ood_transcript_labelled");
+    let answers = &answers[..plan.answers.min(answers.len())];
+    emit_local_absorbs(b, own, answers, label, digests);
+    let z = own.sample_ext(b);
+    let alpha = own.sample_ext(b);
+    b.leave("emit_local_challenges");
+    let (outputs, gkr) = crate::hint::hint_ladders(b, at, plan.trees, &plan.hints);
+    let (member_claims, _) = crate::ladder::emit_ladders(b, own, &plan.ladders, &outputs, &gkr);
+    emit_local_balance(b, &outputs);
+    let state = own.state_digest_wide(b);
+    let mut claims: Vec<Option<crate::ladder::Claim<B::Ext>>> = alloc::vec![None; plan.tables];
+    for (&t, claim) in plan.members.iter().zip(member_claims) {
+        claims[t] = Some(claim);
+    }
+    b.leave("emit_local_argue");
+    LocalLeaf {
+        point,
+        state,
+        z,
+        alpha,
+        claims,
+    }
+}

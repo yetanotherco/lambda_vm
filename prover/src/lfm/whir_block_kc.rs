@@ -230,6 +230,51 @@ impl WhirBlockPlan {
 }
 
 impl WhirBlockPlan {
+    /// Test only (the stage-2 port tests): each admitted K / C group of this plan's closed block,
+    /// emitted after the front as the walk emits it: its class, its instructions and its scope
+    /// marks.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn kc_bodies(
+        &self,
+    ) -> Result<
+        Vec<(
+            char,
+            u32,
+            Vec<super::super::instr::Instr>,
+            Vec<(usize, &'static str, bool)>,
+        )>,
+        String,
+    > {
+        use super::super::builder::census_hook;
+        let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
+        let mut b = self.closed_block_builder();
+        let mut at = 0u32;
+        let front = self.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+        let _ = b.seal();
+        let mut out = Vec::new();
+        for g in 0..self.groups.len() {
+            let facts = self.kc_facts(&front, g, &b, classes.get(g).copied().flatten())?;
+            let Ok(class) = kc_shape::kc_admit(&facts) else {
+                continue;
+            };
+            let first = b.next_addr();
+            b.resume_at(first, 0, &[])?;
+            let before = b.instrs().len();
+            census_hook::ON.with(|o| o.set(true));
+            census_hook::N.with(|n| n.set(0));
+            census_hook::MARKS.with(|m| m.borrow_mut().clear());
+            let mut at = 0u32;
+            let body = self.s2_emit_group(&mut b, &front, g, &mut at);
+            census_hook::ON.with(|o| o.set(false));
+            let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+            body?;
+            out.push((class, at, b.instrs()[before..].to_vec(), marks));
+            let _ = b.seal();
+        }
+        Ok(out)
+    }
+
     /// Test only (the census tripwire, `lfm::kc_gates_tests`): each admitted K / C group of this
     /// plan's closed block, emitted after the front as the walk emits it, with every literal or
     /// pooled-constant request's call site ([`super::super::builder::census_hook::LIT_SITES`]).

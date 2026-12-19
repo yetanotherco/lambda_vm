@@ -1419,6 +1419,37 @@ macro_rules! local_fault {
     }};
 }
 
+/// Whether a test's local mutant is on (it keeps the pre-port local argue).
+fn local_fault_any() -> bool {
+    #[cfg(test)]
+    {
+        local_faults::get() != local_faults::Fault::None
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only (kcsound stage 2): the K / C path's ported pieces that dispatch take their
+    /// pre-port form on this thread (the port tests' oracle).
+    pub(crate) static KC_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread asks the pre-port forms ([`KC_LEGACY`]); never outside tests.
+fn kc_legacy() -> bool {
+    #[cfg(test)]
+    {
+        KC_LEGACY.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Whether a local group's fork absorbs its local state right after the
 /// group index: always, but under a test's mutant.
 fn local_state_first() -> bool {
@@ -6005,6 +6036,65 @@ fn emit_local_argue(
     r2_digests: Option<&R2LocalDigests>,
     label: super::route2_open::CommitLabel,
 ) -> Result<LocalLeaf, String> {
+    // The value-blind body's ([`kc_body::block::emit_local_argue`]): a constant label, no route-2
+    // entry or digests, a local tree, BLAKE3; a test's mutant keeps the pre-port form.
+    if let super::route2_open::CommitLabel::Const(c) = label
+        && !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && r2_entry.is_none()
+        && r2_digests.is_none()
+        && plan.route2_leaf.is_none()
+        && classes.local.plan.trees() > 0
+        && !local_fault_any()
+        && !kc_legacy()
+    {
+        let config = &plan.frame.config;
+        let layout = &plan.frame.stack_layouts[g];
+        let ladder = planning.ladder();
+        let local_plan = kc_body::block::LocalPlan {
+            n_stack: layout.n_stack(),
+            log_size: layout.n_stack() + config.log_blowup,
+            answers: layout.num_polys(),
+            trees: classes.local.plan.trees(),
+            hints: super::whir_batch::ladder_words(&classes.local.plan, ladder),
+            ladders: super::whir_batch::ladder_plan(
+                &classes.local.plan,
+                ladder,
+                plan.ladder_cap(g),
+            ),
+            members: classes.local.members.clone(),
+            tables: plan.groups[g].len(),
+        };
+        let prefix = stark::multilinear_block::commit_ood_prefix(
+            super::builder::census_hook::absorbed_label(c) as usize,
+            layout,
+            config,
+        );
+        let start = plan.group_start(g);
+        let digests = &local.digests[start..start + plan.groups[g].len()];
+        let mut own = WhirTranscript::for_builder(b);
+        let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+        let leaf = kc_body::block::emit_local_argue(
+            b,
+            &mut own,
+            &mut cur,
+            &local_plan,
+            &prefix,
+            stark::multilinear_block::local_logup_label(config),
+            digests,
+            roots,
+            answers,
+        );
+        *at = cur.at;
+        return Ok(LocalLeaf {
+            point: leaf.point,
+            state: leaf.state,
+            z: leaf.z,
+            alpha: leaf.alpha,
+            claims: leaf.claims,
+            classes,
+            r2_tap: None,
+        });
+    }
     let _cs = super::builder::census_hook::Scope::new("emit_local_argue");
     // A test's mutant reads the local transcript's roots and answers from
     // hints of its own instead of the front's cells.

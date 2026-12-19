@@ -321,3 +321,46 @@ fn kc_fixture_plan() -> super::whir_block::WhirBlockPlan {
     )
     .expect("the tripwire's plan derives from its hand-built statement")
 }
+
+/// kcsound stage 2: every admitted K / C body of the hand-built default plans' closed blocks,
+/// emitted through the value-blind pieces that dispatch (the local argue), is the pre-port
+/// emission instruction for instruction and scope mark for scope mark.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_bodies_match_the_legacy_ones() {
+    use super::whir_block::{KC_LEGACY, words_tests};
+    let mut classes = Vec::new();
+    for plan in [
+        kc_fixture_plan(),
+        words_tests::default_level_1_fixture_plan(),
+    ] {
+        let run = |legacy: bool| {
+            KC_LEGACY.with(|l| l.set(legacy));
+            let bodies = plan.kc_bodies().expect("the closed block emits");
+            KC_LEGACY.with(|l| l.set(false));
+            bodies
+        };
+        let (old, new) = (run(true), run(false));
+        classes.extend(old.iter().map(|body| body.0));
+        assert_eq!(old.len(), new.len(), "the same admitted groups");
+        for (a, b) in old.iter().zip(&new) {
+            assert!(
+                a.1 == b.1 && a.3 == b.3,
+                "a {} body's arena words or scope marks differ from its pre-port emission",
+                a.0
+            );
+            assert!(
+                a.2 == b.2,
+                "a {} body's instructions differ from its pre-port emission ({} vs {}; first at {:?})",
+                a.0,
+                a.2.len(),
+                b.2.len(),
+                a.2.iter().zip(&b.2).position(|(x, y)| x != y)
+            );
+        }
+    }
+    assert!(
+        classes.contains(&'K') && classes.contains(&'C'),
+        "an admitted K and C body each: {classes:?}"
+    );
+}
