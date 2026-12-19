@@ -736,7 +736,10 @@ mod tests {
             (Some([7u8; 32]), Some([9u8; 32]), Some([5u8; 32]))
         );
         assert_eq!(back.to_bytes(), v5);
-        assert_eq!(VerifierKey::from_bytes(&v4).unwrap().designb_range_tiers(), None);
+        assert_eq!(
+            VerifierKey::from_bytes(&v4).unwrap().designb_range_tiers(),
+            None
+        );
         for f in [3u8, 8, 15] {
             let mut bad = v5.clone();
             bad[8 + 64] = f;

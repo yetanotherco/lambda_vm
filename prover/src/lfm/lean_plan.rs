@@ -1932,7 +1932,9 @@ pub fn range_tier_build(
             "join tier rows {} levels {} new {} s {:.3}",
             tier_rows(&built.tier),
             entry.levels,
-            !entries.iter().any(|e: &crate::lfm::designb_tier::TierEntry| e.l1 == entry.l1),
+            !entries
+                .iter()
+                .any(|e: &crate::lfm::designb_tier::TierEntry| e.l1 == entry.l1),
             t.elapsed().as_secs_f64()
         ));
         entries.push(entry);
