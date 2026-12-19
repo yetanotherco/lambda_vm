@@ -3985,7 +3985,9 @@ impl Worker<'_> {
                             build,
                             (&wchild, &leaf_proof),
                             clock,
+                            None,
                         )
+                        .map(|(proof, _)| proof)
                         .map_err(fail);
                         (
                             sent.join()
