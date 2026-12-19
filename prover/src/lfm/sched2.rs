@@ -3721,7 +3721,11 @@ mod tests {
         let emit = |b: &mut LfmBuilder| {
             let _s = hook::Scope::new("toy");
             let x = b.felt_lit(FE::from(v));
-            if v % 2 == 0 { b.add(x, x) } else { b.mul(x, x) }
+            if v.is_multiple_of(2) {
+                b.add(x, x)
+            } else {
+                b.mul(x, x)
+            }
         };
         if strip {
             hook::STRIP.with(|x| x.set(true));
