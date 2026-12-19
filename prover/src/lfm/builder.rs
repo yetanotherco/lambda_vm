@@ -723,6 +723,11 @@ impl LfmBuilder {
         addr
     }
 
+    /// Called for every operand of every emitted instruction (about 44M calls in one block's
+    /// verify): kept inline at every call site. When it is left to LLVM, growth elsewhere in the
+    /// crate can flip it to an out-of-line call (each call then pays the call and the strip check
+    /// apart), which cost about 20 ms a block at one thread (MEASURED, 12-19).
+    #[inline(always)]
     fn read(&mut self, addr: Addr) {
         #[cfg(any(test, feature = "canon-tiers"))]
         if census_hook::strip() {
