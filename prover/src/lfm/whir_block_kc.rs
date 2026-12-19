@@ -79,12 +79,14 @@ fn put_argue_plan(w: &mut KeyW, p: &stark::multilinear_table::ArguePlan) {
 
 impl WhirBlockPlan {
     /// Group `g`'s admission facts ([`KcFacts`]), on the builder as its body would find it and
-    /// the front it forks from: the classifier's first half, cheap (no shape is built).
+    /// the front it forks from: the classifier's first half, cheap (no shape is built). `class` is
+    /// the plan's own class of `g` (`slot_plan::frame_classes`), which a walk holds already.
     pub(crate) fn kc_facts(
         &self,
         front: &LeafFront,
         g: usize,
         b: &LfmBuilder,
+        class: Option<char>,
     ) -> Result<KcFacts, String> {
         let frame = &self.frame;
         let tables = self
@@ -92,10 +94,6 @@ impl WhirBlockPlan {
             .get(g)
             .ok_or_else(|| format!("group {g}: no such group"))?;
         let refs = frame.airs.air_refs();
-        let class = crate::block_whir::slot_plan::frame_classes(frame)
-            .get(g)
-            .copied()
-            .flatten();
         let kinds: Vec<String> = tables
             .iter()
             .map(|&t| crate::block_whir::slot_plan::kind_of(refs[t].name()))
@@ -134,7 +132,11 @@ impl WhirBlockPlan {
         b: &LfmBuilder,
         prologue: &[u8; 32],
     ) -> Result<KcVerdict, String> {
-        let facts = self.kc_facts(front, g, b)?;
+        let class = crate::block_whir::slot_plan::frame_classes(&self.frame)
+            .get(g)
+            .copied()
+            .flatten();
+        let facts = self.kc_facts(front, g, b, class)?;
         let class = match kc_shape::kc_admit(&facts) {
             Ok(c) => c,
             Err(why) => return Ok(KcVerdict::NotEligible(why)),

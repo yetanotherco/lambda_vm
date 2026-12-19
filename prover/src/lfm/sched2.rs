@@ -2015,8 +2015,8 @@ fn walk_parts(
                         // classifier's admission accepts it ([`kc_shape::kc_admit`], no shape
                         // built); any other takes the full emission below.
                         let kc_admitted = match classes_of.get(i).copied() {
-                            Some('K' | 'C') if macro_class => {
-                                let facts = plan.kc_facts(&front, g, &b)?;
+                            Some(c @ ('K' | 'C')) if macro_class => {
+                                let facts = plan.kc_facts(&front, g, &b, Some(c))?;
                                 if super::super::kc_shape::kc_admit(&facts).is_ok() {
                                     gst.kc_eligible += 1;
                                     true
