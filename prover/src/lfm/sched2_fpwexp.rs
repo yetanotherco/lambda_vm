@@ -865,6 +865,8 @@ pub(super) fn hybrid(
         let mut glue: HashMap<&'static str, usize> = HashMap::new();
         let (mut emit_ms, mut cut_ms, mut straddle, mut skipped) = (0f64, 0f64, 0usize, 0usize);
         let mut n_gcalls = 0usize;
+        let mut glue_leaves = 0usize;
+        let mut all_leaves = 0usize;
         let t_cut = Instant::now();
         for m in &mixed {
             if m.e & UNIT_BIT == 0 {
@@ -894,6 +896,7 @@ pub(super) fn hybrid(
                 continue;
             }
             emit_ms += pc.emit_ms;
+            all_leaves += fl.len();
             cut_ms += pc.cut_ms;
             straddle += pc.straddle;
             tot += pc.instrs;
@@ -960,6 +963,7 @@ pub(super) fn hybrid(
                             h.0 += 1;
                             h.1 += ins;
                             tc[2] += ins;
+                            glue_leaves += e - k;
                         }
                     }
                     None => {
@@ -967,6 +971,7 @@ pub(super) fn hybrid(
                             *glue.entry(pc.leaves[x].2).or_default() +=
                                 pc.leaves[x].1 - pc.leaves[x].0;
                         }
+                        glue_leaves += e - k;
                         tc[3] += ins;
                     }
                 }
@@ -1129,6 +1134,9 @@ pub(super) fn hybrid(
             p_tmpls.len(),
             piece_t.len(),
             PIECE_LIB.lock().unwrap().len()
+        );
+        println!(
+            "KC {block} PIECE: glue + miss leaves {glue_leaves} of {all_leaves} F / W / P leaves"
         );
         println!(
             "KC {block} PIECE: TIMED ASSEMBLY, 1 thread best of {reps}: {asm_best:.2} ms (MEASURED: piece calls alone {:.2} ms over {n_gcalls} calls, hint runs one call each; glue's affine runs alone {:.2} ms) + glue cut + identify {:.2}-{:.2} ms (MODEL: {} glue + miss instructions at 60-80 ns)",
