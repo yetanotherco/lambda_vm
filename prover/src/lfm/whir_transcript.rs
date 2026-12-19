@@ -531,6 +531,9 @@ impl kc_body::tr::Transcript<LfmBuilder> for WhirTranscript {
     fn grind(&mut self, b: &mut LfmBuilder, bits: u8, nonce: Felt) {
         emit_grind_check(b, self, bits, nonce)
     }
+    fn state_digest_wide(&mut self, b: &mut LfmBuilder) -> WrapDigest {
+        WhirTranscript::state_digest_wide(self, b)
+    }
     type State = super::transcript_replay::SqueezedState;
     fn squeezed(&self) -> Self::State {
         self.squeezed_state()

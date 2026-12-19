@@ -24,6 +24,8 @@ pub trait Transcript<B: KcBuild> {
     fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
     /// A spent grind (`bits ≥ 1`): the nonce checked against the state, then absorbed.
     fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
+    /// The transcript's binding state, wide (a node).
+    fn state_digest_wide(&mut self, b: &mut B) -> B::Digest;
     /// The carried cells of a transcript standing just after a draw.
     type State: Clone;
     /// This transcript's state; it stands just after a draw (refused anywhere else).
