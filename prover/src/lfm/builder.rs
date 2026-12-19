@@ -784,6 +784,7 @@ impl LfmBuilder {
     }
 
     /// Whether the constant pool is closed ([`Self::close_pool`]).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn pool_closed(&self) -> bool {
         self.pool_closed
     }
@@ -791,6 +792,7 @@ impl LfmBuilder {
     /// The pool's row of the canonical word `key`, when it holds one: where a pooled request
     /// ([`Self::word_const`]) of that word reads, read-only (the K / C classifier's
     /// [`super::kc_shape::ConstUse`]).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn pool_lookup(&self, key: &[u64; 4]) -> Option<u64> {
         self.const_pool.get(key).map(|a| a.0)
     }
