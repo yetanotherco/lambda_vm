@@ -10765,6 +10765,9 @@ fn emit_leaf_group_inner(
             local.as_ref().map(|l| &l.state),
         ),
         // The port test's KC_LEGACY arm: the pre-port absorb (the K / C body's oracle).
+        None if kc_legacy() => fork.absorb_const_bytes(
+            &super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes(),
+        ),
         // The value-blind body's ([`kc_body::block::absorb_fork_index`]).
         None => kc_body::block::absorb_fork_index(
             b,
