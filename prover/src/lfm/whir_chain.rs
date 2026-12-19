@@ -2122,10 +2122,14 @@ impl RoundStorage {
         let mut next_caps: Vec<Vec<WrapDigest>> = Vec::new();
         let mut sent: Vec<Vec<Ext>> = Vec::new();
 
+        // desc1t stage 1: the chain's words are one run of hints (the walk below emits nothing
+        // between them), hinted up front and served in the same order.
+        let mut hat = base;
+        let pre: Vec<Ext> = b.hint_run(arena, &mut hat, Self::words(shape) as usize);
         let mut at = base;
         for r in 0..shape.rounds() {
-            let next_word = |b: &mut LfmBuilder, at: &mut u32| {
-                let cell = b.hint_word(arena, *at);
+            let next_word = |_b: &mut LfmBuilder, at: &mut u32| {
+                let cell = super::builder::Cell(pre[(*at - base) as usize].0);
                 *at += 1;
                 cell
             };
@@ -2146,7 +2150,7 @@ impl RoundStorage {
             // slot the layout carries, in slot order.
             let [folding, ood_nonce, query] = shape.carries(r).map(|carried| {
                 carried.then(|| {
-                    let felt = b.hint_felt(arena, at);
+                    let felt = Felt(pre[(at - base) as usize].0);
                     at += 1;
                     felt
                 })
@@ -2183,7 +2187,7 @@ impl RoundStorage {
                     let values = if r == 0 {
                         let felts: Vec<Felt> = (0..block)
                             .map(|_| {
-                                let f = b.hint_felt(arena, at);
+                                let f = Felt(pre[(at - base) as usize].0);
                                 at += 1;
                                 f
                             })

@@ -1405,10 +1405,20 @@ impl LfmBuilder {
     /// the reading chip; the arena rule (transitively hash-authenticate
     /// everything hinted; never derive challenges from arenas) is what makes
     /// this sound.
+    #[track_caller]
     pub fn hint_word(&mut self, arena: ArenaId, index: u32) -> Cell {
         // Design B census (tests only): one scope per hinted word, so a run of hints is a run of
         // one body, not a body whose size is the run's length.
         let _s = census_hook::Scope::new("hint");
+        #[cfg(test)]
+        {
+            let l = std::panic::Location::caller();
+            census_hook::HINT_AT.with(|h| {
+                if let Some(m) = h.borrow_mut().as_mut() {
+                    *m.entry((l.file(), l.line())).or_default() += 1;
+                }
+            });
+        }
         let out = self.alloc();
         self.push_instr(Instr::Hint {
             arena,
@@ -1419,6 +1429,66 @@ impl LfmBuilder {
         Cell(out)
     }
 
+    /// `count` hints of `arena` from index `*at`, one after the other (`*at` advances by
+    /// `count`): the same instructions as `count` calls of [`Self::hint_word`]. desc1t (tests
+    /// only): with the census flag `DESC` on a stripped builder, the run is ONE repeat node
+    /// (arena, first index, first cell, count). Its arguments are affine by construction: the
+    /// API takes no per-repeat argument (index and cell both advance by one), so no repeat can
+    /// differ.
+    pub(crate) fn hint_run(&mut self, arena: ArenaId, at: &mut u32, count: usize) -> Vec<Ext> {
+        #[cfg(test)]
+        if census_hook::DESC.with(|d| d.get()) && census_hook::strip() {
+            let first = self.next_addr;
+            // The check run: the node's expansion fed to the structural stream digest.
+            census_hook::STREAM.with(|s| {
+                if let Some(d) = s.borrow_mut().as_mut() {
+                    for i in 0..count {
+                        d.mark("hint", true);
+                        d.instr(&Instr::Hint {
+                            arena,
+                            index: *at + i as u32,
+                            out: Addr(first + i as u64),
+                            mult: 0,
+                        });
+                        d.mark("hint", false);
+                    }
+                }
+            });
+            // Consecutive runs merge into one node when they continue it exactly (checked at
+            // run time): same arena, the next index, the next cell, and no instruction pushed
+            // since the node's end.
+            let pushed = census_hook::STRIPPED.with(|n| n.get());
+            let cont = census_hook::LAST.with(|l| {
+                l.get().is_some_and(|(a, ix, cell, p)| {
+                    a == arena && ix == *at && cell == first && p == pushed
+                })
+            });
+            census_hook::REPEATS.with(|r| {
+                let (n, k) = r.get();
+                r.set((n + u64::from(!cont), k + count as u64))
+            });
+            self.next_addr += count as u64;
+            census_hook::LAST.with(|l| {
+                l.set(Some((
+                    arena,
+                    *at + count as u32,
+                    first + count as u64,
+                    pushed,
+                )))
+            });
+            *at += count as u32;
+            return (0..count as u64).map(|i| Ext(Addr(first + i))).collect();
+        }
+        (0..count)
+            .map(|_| {
+                let w = self.hint_word(arena, *at).as_ext();
+                *at += 1;
+                w
+            })
+            .collect()
+    }
+
+    #[track_caller]
     pub fn hint_felt(&mut self, arena: ArenaId, index: u32) -> Felt {
         Felt(self.hint_word(arena, index).0)
     }
@@ -2344,6 +2414,19 @@ pub(crate) mod census_hook {
         pub(crate) static BRANCHES: RefCell<
             Option<std::collections::HashMap<(&'static str, &'static str, bool), u64>>,
         > = const { RefCell::new(None) };
+    }
+    #[cfg(test)]
+    thread_local! {
+        /// desc1t: a stripped builder records a declared repeat ([`super::LfmBuilder::hint_run`])
+        /// as one node; (nodes, repeats in them).
+        pub(crate) static DESC: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static REPEATS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        /// desc1t: hints by caller (file, line), while set.
+        pub(crate) static HINT_AT: RefCell<
+            Option<std::collections::HashMap<(&'static str, u32), u64>>,
+        > = const { RefCell::new(None) };
+        /// The open node: (arena, next index, next cell, instructions pushed at its end).
+        pub(crate) static LAST: Cell<Option<(u32, u32, u64, usize)>> = const { Cell::new(None) };
     }
     #[cfg(test)]
     pub(crate) fn branch(kind: &'static str, fired: bool) {

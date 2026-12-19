@@ -1706,15 +1706,7 @@ pub(crate) fn hint_batched_classed(
     ladders: &ArguePlan,
     ladder: GkrLadder,
 ) -> BatchedStore {
-    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> {
-        (0..count)
-            .map(|_| {
-                let wire = b.hint_word(arena, *at).as_ext();
-                *at += 1;
-                wire
-            })
-            .collect()
-    };
+    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> { b.hint_run(arena, at, count) };
     let bus_outputs = (0..ladders.trees())
         .map(|_| {
             let pq = take(b, 2);
@@ -1784,15 +1776,7 @@ pub(crate) fn hint_batched_after_g_stream(
     rounds_at: Option<(usize, usize)>,
     stream_cells: Option<usize>,
 ) -> BatchedStore {
-    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> {
-        (0..count)
-            .map(|_| {
-                let wire = b.hint_word(arena, *at).as_ext();
-                *at += 1;
-                wire
-            })
-            .collect()
-    };
+    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> { b.hint_run(arena, at, count) };
     let bus_outputs = Vec::new();
     let gkr = Vec::new();
     let constraint = match rounds_at {
@@ -2010,15 +1994,7 @@ pub(crate) fn hint_local_shaped(
     plan: &ArguePlan,
     ladder: GkrLadder,
 ) -> LocalStore {
-    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> {
-        (0..count)
-            .map(|_| {
-                let wire = b.hint_word(arena, *at).as_ext();
-                *at += 1;
-                wire
-            })
-            .collect()
-    };
+    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> { b.hint_run(arena, at, count) };
     let bus_outputs = (0..plan.trees())
         .map(|_| {
             let pq = take(b, 2);

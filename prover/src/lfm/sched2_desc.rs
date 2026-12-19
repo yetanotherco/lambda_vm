@@ -2084,14 +2084,36 @@ fn desc_kflow() {
             let t = Instant::now();
             let mut b = plan.closed_block_builder();
             let mut at = 0u32;
+            hk::ON.with(|o| o.set(true));
+            hk::N.with(|n| n.set(0));
+            hk::MARKS.with(|m| m.borrow_mut().clear());
             let front = plan
                 .s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)
                 .expect("front");
-            let _ = b.seal();
+            hk::ON.with(|o| o.set(false));
+            let front_marks = hk::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+            let front_piece = b.seal();
+            let front_end = front_piece.end_addr;
+            let release_pos = front_marks
+                .iter()
+                .find(|m| m.1 == "release_end")
+                .map(|m| m.0)
+                .expect("release mark");
+            let mut absolute = vec![false; front_end as usize + 1];
+            for ins in &front_piece.instrs[..release_pos] {
+                if let Instr::Const { out, .. } = ins {
+                    absolute[out.0 as usize] = true;
+                }
+            }
+            let absolute: Arc<[bool]> = absolute.into();
             let front_ms = t.elapsed().as_secs_f64() * 1e3;
             // Per class: groups, args ms, stripped ms, timed ms, inner ms, inner calls, literal words.
             let mut sums: HashMap<char, [f64; 7]> = HashMap::new();
             let mut labels: HashMap<&'static str, walk::LabelTime> = HashMap::new();
+            // desc1t stage 1 per class: node-run ms, nodes, repeats in nodes, groups EQUAL.
+            let mut desc_sums: HashMap<char, [f64; 4]> = HashMap::new();
+            let mut digest_bad = 0usize;
+            let mut hint_at: HashMap<(&'static str, u32), u64> = HashMap::new();
             // Per class, per cut depth: template calls, instructions inside them, all instructions.
             let mut depth: HashMap<char, Vec<[u64; 3]>> = HashMap::new();
             const SIZES: [usize; 11] = [1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 1 << 20, usize::MAX];
@@ -2130,6 +2152,60 @@ fn desc_kflow() {
                     best = best.min(ms);
                     lits = l;
                 }
+                // desc1t stage 1: the same stripped run with the declared repeats as nodes.
+                let mut best_d = f64::MAX;
+                let mut nodes = (0u64, 0u64);
+                for _ in 0..reps {
+                    hk::DESC.with(|d| d.set(true));
+                    hk::REPEATS.with(|r| r.set((0, 0)));
+                    hk::LAST.with(|l| l.set(None));
+                    let (ms, _) = run(&mut b, g);
+                    hk::DESC.with(|d| d.set(false));
+                    nodes = hk::REPEATS.with(|r| r.get());
+                    best_d = best_d.min(ms);
+                }
+                // Exactness: the structural stream digest of the plain stripped run against the
+                // node run's (each node's expansion fed to the digest).
+                let digest_of = |b: &mut LfmBuilder, desc: bool| -> [u8; 32] {
+                    let (carried, answers, hinted_end) = plan.s2_group_args(&front, g).expect("args");
+                    let first = b.next_addr();
+                    b.resume_at(first, 0, &[]).expect("resume");
+                    hk::STRIP.with(|x| x.set(true));
+                    hk::DESC.with(|d| d.set(desc));
+                    hk::LAST.with(|l| l.set(None));
+                    hk::STREAM.with(|s| {
+                        *s.borrow_mut() = Some(Box::new(hk::StreamDigest::new(
+                            first,
+                            front_end,
+                            hinted_end,
+                            &carried,
+                            &answers,
+                            absolute.clone(),
+                        )))
+                    });
+                    let mut at = 0u32;
+                    let r = plan.s2_emit_group(b, &front, g, &mut at);
+                    hk::STRIP.with(|x| x.set(false));
+                    hk::DESC.with(|d| d.set(false));
+                    let d = hk::STREAM.with(|s| s.borrow_mut().take()).expect("digest");
+                    let outputs = r.expect("group");
+                    let addrs = b.next_addr() - first;
+                    let _ = b.seal();
+                    let outs: Vec<(u64, u64)> = outputs
+                        .iter()
+                        .map(|(n, dd)| (n.addr().0 - first, dd.addr().0 - first))
+                        .collect();
+                    d.finish(addrs, &outs)
+                };
+                let same = digest_of(&mut b, false) == digest_of(&mut b, true);
+                if !same {
+                    digest_bad += 1;
+                }
+                let e2 = desc_sums.entry(c).or_default();
+                e2[0] += best_d;
+                e2[1] += nodes.0 as f64;
+                e2[2] += nodes.1 as f64;
+                e2[3] += u64::from(same) as f64;
                 // The timed run.
                 let _ = walk::take();
                 hk::ON.with(|o| o.set(true));
@@ -2137,7 +2213,11 @@ fn desc_kflow() {
                 hk::MARKS.with(|m| m.borrow_mut().clear());
                 hk::TIMED.with(|o| o.set(true));
                 hk::BRANCHES.with(|x| *x.borrow_mut() = Some(HashMap::new()));
+                hk::HINT_AT.with(|x| *x.borrow_mut() = Some(HashMap::new()));
                 let (tms, _) = run(&mut b, g);
+                for (k, n) in hk::HINT_AT.with(|x| x.borrow_mut().take()).unwrap_or_default() {
+                    *hint_at.entry(k).or_default() += n;
+                }
                 hk::TIMED.with(|o| o.set(false));
                 hk::ON.with(|o| o.set(false));
                 let marks = hk::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
@@ -2241,6 +2321,28 @@ fn desc_kflow() {
                 }
             }
             println!("D1 KFLOW {block}: front {front_ms:.1} ms (1 thread, once a block)");
+            for c in &cls {
+                let (Some(e), Some(d)) = (sums.get(c), desc_sums.get(c)) else { continue };
+                println!(
+                    "D1 STAGE1 {block} {c}: stripped run {:.1} ms -> with hint runs as repeat nodes {:.1} ms | hints {} in {} nodes | innermost calls {} -> {} | structural digest EQUAL {} of {} groups",
+                    e[2],
+                    d[0],
+                    d[2],
+                    d[1],
+                    e[5],
+                    e[5] - d[2] + d[1],
+                    d[3],
+                    e[0]
+                );
+            }
+            let mut hv: Vec<_> = hint_at.iter().collect();
+            hv.sort_by(|a, b| b.1.cmp(a.1));
+            for ((f, l), n) in hv.iter().take(12) {
+                println!("D1 STAGE1 {block} hints from {f}:{l}: {n}");
+            }
+            if digest_bad > 0 {
+                println!("D1 STAGE1 {block}: {digest_bad} groups DIFFER");
+            }
             for c in &cls {
                 let Some(e) = sums.get(c) else { continue };
                 println!(
