@@ -1449,6 +1449,9 @@ thread_local! {
     /// Test only (kcsound stage 2): the decoded arm flips one bit of its first table's keyed DAG
     /// digest on this thread: its table must be refused.
     pub(crate) static KC_IR_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound stage 2): the decoded arm flips its first keyed affine term's unit flag
+    /// on this thread: the body must follow the key, not the values.
+    pub(crate) static KC_AFF_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether this thread asks the pre-port forms ([`KC_LEGACY`]); never outside tests.
@@ -10504,7 +10507,35 @@ fn emit_kc_group(
         _ => (owned, shapes, layout, cfg, dw, cap),
     };
     let chain = &cfg.chain;
-    let local = plan.local_classes(g);
+    let local: Option<&GroupClasses> = plan.local_classes(g).map(|c| &**c);
+    // Test only: the decoded arm's local classes (members and plans from the key, interaction
+    // values the group's own) and its buses' decisions (tags 7 and 8).
+    #[cfg(all(test, feature = "parallel"))]
+    let decoded_classes = match &decoded {
+        Some(d) => WhirBlockPlan::kc_classes_from_key(d, local)?,
+        None => None,
+    };
+    #[cfg(all(test, feature = "parallel"))]
+    let local = match &decoded {
+        Some(_) => decoded_classes.as_ref(),
+        None => local,
+    };
+    #[cfg(all(test, feature = "parallel"))]
+    let keyed = decoded.as_ref().map(|d| super::whir_bus::KeyBuses {
+        own: d.buses.own.clone(),
+        global: d
+            .buses
+            .local
+            .as_ref()
+            .map_or(Vec::new(), |(_, global, _)| global.buses.clone()),
+        local: d
+            .buses
+            .local
+            .as_ref()
+            .map_or(Vec::new(), |(_, _, local)| local.buses.clone()),
+    });
+    #[cfg(not(all(test, feature = "parallel")))]
+    let keyed: Option<super::whir_bus::KeyBuses> = None;
     if front.r2_presence.is_some()
         || plan.route2_leaf.is_some()
         || plan.routed(g).is_some()
@@ -10567,7 +10598,7 @@ fn emit_kc_group(
     );
     // Every pooled request of the body, decided now over the closed pool (key tag 13); none
     // under an open pool, where the group is not replay-eligible and the pool resolves them.
-    let rows = KcRows::of(b, shapes, local.map(|c| &**c), &opening.stacked.runs);
+    let rows = KcRows::of(b, shapes, local, &opening.stacked.runs);
     #[cfg(all(test, feature = "parallel"))]
     let rows = match &decoded {
         Some(d) => Some(d.rows.clone()),
@@ -10632,6 +10663,7 @@ fn emit_kc_group(
         opening,
         (roots, answers),
         rows.as_ref(),
+        keyed.as_ref(),
         &mut KcStages,
     );
     // The point keys' derivation, checked against the walk's claimed points (fail closed).

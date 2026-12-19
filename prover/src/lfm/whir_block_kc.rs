@@ -19,6 +19,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::super::kc_shape::{self, AffId, KcFacts, KcShape, KeyR, KeyW, RouteTag};
+use super::super::whir_bus::{KeyAffine, KeyShape};
 use super::*;
 
 /// An admitted K or C group: its key and the values its literal lanes are built from.
@@ -502,6 +503,11 @@ pub(crate) struct KcHead {
 /// ★ A key's head ([`KcHead`]), decoded from its first bytes; `None` for a malformed head (a
 /// layout its heights do not rebuild included).
 pub(crate) fn decode_head(key: &[u8]) -> Option<KcHead> {
+    decode_head_at(key).map(|(head, _)| head)
+}
+
+/// [`decode_head`] and where its tag 7 starts.
+fn decode_head_at(key: &[u8]) -> Option<(KcHead, usize)> {
     use multilinear::stacking::{Placement, StackedLayout};
     let mut r = KeyR::new(key);
     if r.raw(super::super::kc_shape::KC_SHAPE_DOMAIN.len())?
@@ -562,8 +568,9 @@ pub(crate) fn decode_head(key: &[u8]) -> Option<KcHead> {
     let digest_words = r.usize()?;
     let ladder_cap = r.opt_usize()?;
     // Tag 7 (the local classes) follows.
+    let at = r.at();
     tag(&mut r, 7)?;
-    Some(KcHead {
+    let head = KcHead {
         class,
         settings,
         from_table,
@@ -573,7 +580,132 @@ pub(crate) fn decode_head(key: &[u8]) -> Option<KcHead> {
         answer_slots,
         digest_words,
         ladder_cap,
+    };
+    Some((head, at))
+}
+
+fn get_affine(r: &mut KeyR<'_>) -> Option<KeyAffine> {
+    let n = r.usize()?;
+    let mut terms = Vec::new();
+    for _ in 0..n {
+        terms.push((r.usize()?, r.bool()?));
+    }
+    let tail = r.tag()?;
+    (tail <= 2).then_some(KeyAffine { terms, tail })
+}
+
+fn get_bus_list(r: &mut KeyR<'_>) -> Option<Vec<Vec<KeyShape>>> {
+    let n = r.usize()?;
+    let mut buses = Vec::new();
+    for _ in 0..n {
+        let m = r.usize()?;
+        let mut bus = Vec::new();
+        for _ in 0..m {
+            let id = match r.tag()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                _ => return None,
+            };
+            let numerator = get_affine(r)?;
+            let e = r.usize()?;
+            let mut elements = Vec::new();
+            for _ in 0..e {
+                elements.push(get_affine(r)?);
+            }
+            bus.push(KeyShape {
+                id,
+                numerator,
+                elements,
+            });
+        }
+        buses.push(bus);
+    }
+    Some(buses)
+}
+
+fn get_argue_plan(r: &mut KeyR<'_>) -> Option<stark::multilinear_table::ArguePlan> {
+    use stark::multilinear_table::{ArgueShape, Chunking};
+    let n = r.usize()?;
+    let mut shapes = Vec::new();
+    for _ in 0..n {
+        shapes.push(ArgueShape {
+            num_vars: r.usize()?,
+            input_vars: r.usize()?,
+            degree: r.usize()?,
+            shifted: r.bool()?,
+            interactions: r.usize()?,
+        });
+    }
+    let n = r.usize()?;
+    let mut chunks = Vec::new();
+    for _ in 0..n {
+        chunks.push(Chunking {
+            slot_vars: r.usize()?,
+            count: r.usize()?,
+        });
+    }
+    let n = r.usize()?;
+    let mut bins = Vec::new();
+    for _ in 0..n {
+        bins.push(get_list(r)?);
+    }
+    Some(stark::multilinear_table::ArguePlan {
+        shapes,
+        chunks,
+        bins,
+        num_vars: r.usize()?,
+        degree: r.usize()?,
     })
+}
+
+/// A local class as its key holds it (tag 7): its members, its argue plan and its buses'
+/// decisions.
+#[derive(Clone, Debug)]
+pub(crate) struct KeyClass {
+    pub(crate) members: Vec<usize>,
+    pub(crate) plan: stark::multilinear_table::ArguePlan,
+    pub(crate) buses: Vec<Vec<KeyShape>>,
+}
+
+/// ★ A K / C group's buses as its key holds them (tags 7 and 8), decoded: under local lookups the
+/// table count and the global and local classes, and each table's own bus's decisions.
+#[derive(Clone, Debug)]
+pub(crate) struct KcBusesIn {
+    pub(crate) local: Option<(usize, KeyClass, KeyClass)>,
+    pub(crate) own: Vec<Vec<KeyShape>>,
+}
+
+/// ★ A key's buses ([`KcBusesIn`], tags 7 and 8, after the head), decoded; `None` when malformed.
+pub(crate) fn decode_buses(key: &[u8]) -> Option<KcBusesIn> {
+    let (_, at) = decode_head_at(key)?;
+    let mut r = KeyR::new(key.get(at..)?);
+    if r.tag()? != 7 {
+        return None;
+    }
+    let local = if r.bool()? {
+        let tables = r.usize()?;
+        let mut class = || -> Option<KeyClass> {
+            let members = get_list(&mut r)?;
+            let plan = get_argue_plan(&mut r)?;
+            let buses = get_bus_list(&mut r)?;
+            Some(KeyClass {
+                members,
+                plan,
+                buses,
+            })
+        };
+        let global = class()?;
+        let local = class()?;
+        Some((tables, global, local))
+    } else {
+        None
+    };
+    if r.tag()? != 8 {
+        return None;
+    }
+    let own = get_bus_list(&mut r)?;
+    // Tag 9 (the entry transcript) follows.
+    (r.tag()? == 9).then_some(KcBusesIn { local, own })
 }
 
 /// A key's tables' DAG digests ([`KcShape::irs_section`]), decoded (`None` when malformed).
@@ -596,6 +728,7 @@ pub(crate) fn decode_irs(section: &[u8]) -> Option<Vec<[u8; 32]>> {
 #[cfg(test)]
 pub(crate) struct KcDecodedIn {
     pub(crate) head: KcHead,
+    pub(crate) buses: KcBusesIn,
     pub(crate) irs: Vec<[u8; 32]>,
     pub(crate) rows: super::KcRows,
     pub(crate) config: super::KcConfigIn,
@@ -767,9 +900,12 @@ impl WhirBlockPlan {
             &config_in.chain,
             &config_in.domain,
         );
-        let Some(rows) =
-            super::KcRows::of(b, &table_shapes, self.local_classes(g).map(|c| &**c), &runs)
-        else {
+        let Some(rows) = super::KcRows::of(
+            b,
+            &table_shapes,
+            self.local_classes(g).map(|c| &**c),
+            &runs,
+        ) else {
             return Ok(KcVerdict::NotEligible("an open pool"));
         };
         let rows_at = w.written();
@@ -966,8 +1102,21 @@ impl WhirBlockPlan {
         {
             d[0] ^= 1;
         }
+        let mut buses = decode_buses(key.as_bytes()).ok_or_else(|| bad("buses"))?;
+        if super::KC_AFF_FLIP.with(std::cell::Cell::get)
+            && let Some(term) = buses
+                .own
+                .iter_mut()
+                .flatten()
+                .flat_map(|s| core::iter::once(&mut s.numerator).chain(&mut s.elements))
+                .flat_map(|a| a.terms.iter_mut())
+                .next()
+        {
+            term.1 = !term.1;
+        }
         Ok(Some(KcDecodedIn {
             head: decode_head(key.as_bytes()).ok_or_else(|| bad("head"))?,
+            buses,
             irs,
             rows: key
                 .rows_section()
@@ -980,17 +1129,39 @@ impl WhirBlockPlan {
         }))
     }
 
+    /// The local classes of a decoded key: each class's members and argue plan the key's, its
+    /// interactions' values (ports) the group's own `classes`; a key and a group that disagree on
+    /// local lookups are refused.
+    pub(crate) fn kc_classes_from_key(
+        d: &KcDecodedIn,
+        classes: Option<&GroupClasses>,
+    ) -> Result<Option<GroupClasses>, String> {
+        match (&d.buses.local, classes) {
+            (None, None) => Ok(None),
+            (Some((tables, global, local)), Some(c)) => {
+                let class = |k: &KeyClass, real: &super::super::whir_batch::ClassShapes| {
+                    super::super::whir_batch::ClassShapes {
+                        members: k.members.clone(),
+                        buses: real.buses.clone(),
+                        plan: k.plan.clone(),
+                    }
+                };
+                Ok(Some(GroupClasses {
+                    tables: *tables,
+                    global: class(global, &c.global),
+                    local: class(local, &c.local),
+                }))
+            }
+            _ => Err("a key and its group disagree on local lookups".into()),
+        }
+    }
+
     /// Test only: group `g`'s stacked layout, digest words, ladder capacity and table count, as the
     /// K / C arm reads them off the plan (what its key's head must decode to).
     pub(crate) fn kc_head_expect(
         &self,
         g: usize,
-    ) -> (
-        multilinear::stacking::StackedLayout,
-        usize,
-        Option<usize>,
-        usize,
-    ) {
+    ) -> (multilinear::stacking::StackedLayout, usize, Option<usize>, usize) {
         (
             self.frame.stack_layouts[g].clone(),
             self.digest_words(),
