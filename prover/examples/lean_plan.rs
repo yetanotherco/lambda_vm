@@ -581,7 +581,7 @@ fn main() {
             // also built from rows (the release census's leaves, one a line: the corpus census's
             // `leaf<k>=` value or 13 rows by chip) on the anchor block's plan, and the ceiling
             // tiers above them (one-card U's rule: the componentwise maximum, <rungs> rungs of
-            // 2^(1/4) above it, every <step>-th prefix maximum below it; 0 none). Writes <out>
+            // 2^(1/4) above it, every <step>-th prefix maximum below it, 0 or 1 every one). Writes <out>
             // and <out>.wlist.
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
                 &std::fs::read(&args[2]).expect("the verifier key reads"),
@@ -626,6 +626,26 @@ fn main() {
                 range.len(),
                 blake3::hash(range).to_hex(),
                 t.elapsed().as_secs_f64()
+            );
+        }
+        Some("wlistcheck") => {
+            // `lean_plan wlistcheck <W list>`: each entry's check as the verifier runs it on a
+            // used entry (its wrap identity rebuilt from its shape and roots), timed.
+            let list = std::fs::read(&args[2]).expect("the W list reads");
+            let times = lean_plan::w_list_check_times(&list).unwrap_or_else(|e| {
+                eprintln!("wlistcheck: {e}");
+                std::process::exit(1)
+            });
+            let mut s: Vec<f64> = times.iter().map(|t| t.1 * 1e3).collect();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "WLISTCHECK entries {} ms min {:.3} median {:.3} max {:.3} (wrap tier rows {}..{})",
+                s.len(),
+                s[0],
+                s[s.len() / 2],
+                s[s.len() - 1],
+                times.iter().map(|t| t.0).min().unwrap_or(0),
+                times.iter().map(|t| t.0).max().unwrap_or(0)
             );
         }
         Some("wleaftiers") => {
