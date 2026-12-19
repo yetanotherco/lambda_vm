@@ -976,23 +976,27 @@ fn paged_leaf_digest(
 /// premises, the key's bodies laid out as the prover pages the leaf, each digested table at its
 /// point. `None` when no key is given.
 #[cfg(not(feature = "blake2b-320"))]
-fn range_leaf_from_key(
+fn range_leaf_from_keyed(
     plan: &WhirBlockPlan,
     key: &super::designb_host::verify::ReleaseKey,
     leaf: usize,
-    artifacts: &super::wlfm::WlfmArtifacts,
-    rows: &super::wlfm::ProgramRows,
-    tables: &[(usize, u8, usize)],
-    points: &[Vec<crate::tables::types::FEE>],
+    keyed: &levels::KeyedShape<'_>,
 ) -> Result<Vec<super::LfmWord>, String> {
     use super::designb_host::verify;
+    let levels::KeyedShape {
+        build,
+        points,
+        tables,
+        rows,
+        sched,
+        sched_s,
+    } = keyed;
+    let artifacts = &build.artifacts;
     let t = Instant::now();
-    let sched = verify::level1_schedule(plan, PartsOf::Leaf(leaf), key)?;
-    let sched_s = t.elapsed().as_secs_f64();
-    verify::check_premises(key, &sched)?;
+    verify::check_premises(key, sched)?;
     let (values, st) = verify::level1_values(
         key,
-        &sched,
+        sched,
         artifacts,
         rows,
         plan.closed_block_builder().b3_lean(),
@@ -1004,7 +1008,7 @@ fn range_leaf_from_key(
         "DBV LEAF {leaf} VERIFY: range leaf from the release key in {:.3}s (schedule \
          {sched_s:.3}s over {} leaves; runs {:.3}s (checks {:.3}s) layout {:.3}s paged tables \
          {:.3}s B3L {:.3}s fixed {:.3}s)",
-        t.elapsed().as_secs_f64(),
+        sched_s + t.elapsed().as_secs_f64(),
         sched.leaves,
         st.runs,
         st.checks,
@@ -1865,57 +1869,66 @@ fn check_range_compression(
         // Each leaf derived in pieces, as level 1 is: never the whole
         // program, never its columns; its shape as the whole build's, its
         // columns' values at the file's points folded piece by piece.
+        #[cfg(not(feature = "blake2b-320"))]
+        let key = super::designb_host::verify::release_key()?;
+        #[cfg(feature = "blake2b-320")]
+        let key: Option<std::convert::Infallible> = None;
         for (leaf, points) in points.iter().take(map.num_leaves()).enumerate() {
             let name = format!("range leaf {leaf}");
-            let shape = levels::shape_in_pieces(
-                &plan,
-                levels::PiecesLevel {
-                    of: PartsOf::Leaf(leaf),
-                    name: &name,
-                    at: (LevelStop::DEFAULT, 1),
-                    last: LastLevel::pinned(),
-                    bound: bounds.leaves[leaf],
-                },
-                points,
-                true,
-                &mut lap,
-            )
-            .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-            // Design B on two cards: with the release key the leaf's digest comes from the key
-            // ([`range_leaf_from_key`]: its schedule, the memory premises, the bodies at the
-            // file's points) and the pieces fold is not run; else the fold runs (its checks) and
-            // the digest comes from the whole PAGED leaf.
-            #[cfg(not(feature = "blake2b-320"))]
-            let key = super::designb_host::verify::release_key()?;
-            #[cfg(feature = "blake2b-320")]
-            let key: Option<std::convert::Infallible> = None;
+            let level = levels::PiecesLevel {
+                of: PartsOf::Leaf(leaf),
+                name: &name,
+                at: (LevelStop::DEFAULT, 1),
+                last: LastLevel::pinned(),
+                bound: bounds.leaves[leaf],
+            };
+            // Design B on two cards: with the release key the leaf's shape comes from the walk's
+            // schedule (its rows by chip, as level 1's on one card: [`levels::keyed_shape`], no
+            // count pass) and its digest from the key ([`range_leaf_from_keyed`]: the memory
+            // premises, the bodies at the file's points); the pieces fold is not run. Else the
+            // count pass and the fold run (their checks) and the digest comes from the whole
+            // PAGED leaf.
             let build = match key {
                 #[cfg(not(feature = "blake2b-320"))]
                 Some(key) => {
-                    let levels::PiecesShape {
-                        build,
-                        points: expanded,
-                        tables,
-                        rows,
-                        ..
-                    } = shape;
-                    digests.extend(
-                        range_leaf_from_key(
+                    let keyed = levels::keyed_shape(&plan, key, level, points, true, &mut lap)
+                        .map_err(|error| format!("range leaf {leaf}: {error}"))?;
+                    // `DBV_RANGE_COUNT=check` (gate diagnostic): the count pass run too, its rows
+                    // by chip held to the schedule's.
+                    if std::env::var("DBV_RANGE_COUNT").is_ok_and(|v| v == "check") {
+                        let counted = levels::shape_in_pieces(
                             &plan,
-                            key,
-                            leaf,
-                            &build.artifacts,
-                            &rows,
-                            &tables,
-                            &expanded,
-                        )
-                        .map_err(|error| format!("range leaf {leaf}: {error}"))?,
+                            levels::PiecesLevel {
+                                of: PartsOf::Leaf(leaf),
+                                name: &name,
+                                at: (LevelStop::DEFAULT, 1),
+                                last: LastLevel::pinned(),
+                                bound: bounds.leaves[leaf],
+                            },
+                            points,
+                            true,
+                            &mut lap,
+                        )?;
+                        if counted.rows.real != keyed.rows.real {
+                            return Err(format!(
+                                "range leaf {leaf}: the schedule's rows by chip {:?} are not the \
+                                 count pass's {:?}",
+                                keyed.rows.real, counted.rows.real
+                            ));
+                        }
+                        eprintln!("DBV RANGE COUNT leaf {leaf}: EQUAL {:?}", keyed.rows.real);
+                    }
+                    digests.extend(
+                        range_leaf_from_keyed(&plan, key, leaf, &keyed)
+                            .map_err(|error| format!("range leaf {leaf}: {error}"))?,
                     );
-                    build
+                    keyed.build
                 }
                 #[cfg(feature = "blake2b-320")]
                 Some(never) => match never {},
                 None => {
+                    let shape = levels::shape_in_pieces(&plan, level, points, true, &mut lap)
+                        .map_err(|error| format!("range leaf {leaf}: {error}"))?;
                     let ((build, tables, values), expanded) =
                         levels::fold_in_pieces(&plan, shape, &mut lap)
                             .map_err(|error| format!("range leaf {leaf}: {error}"))?;
