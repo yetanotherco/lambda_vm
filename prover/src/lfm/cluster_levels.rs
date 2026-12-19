@@ -4175,6 +4175,21 @@ impl WList {
         if file.entries.is_empty() || file.entries.iter().any(|e| e.levels != 2) {
             return Err("a W list entry states no single wrap: refused".into());
         }
+        // One wrap identity, one wrap: entries (of two leaf tiers) that share a wrap identity
+        // state the same shape and closing roots.
+        let mut by_id: std::collections::BTreeMap<[u8; 32], &super::designb_tier::TierEntry> =
+            Default::default();
+        for e in &file.entries {
+            if let Some(p) = by_id.insert(e.upper_ids[0], e)
+                && (p.last != e.last || p.last_roots != e.last_roots)
+            {
+                return Err(
+                    "two W list entries state one wrap identity with another shape or closing \
+                     roots: refused"
+                        .into(),
+                );
+            }
+        }
         let leaves: Vec<[u8; 32]> = file
             .entries
             .iter()
@@ -5299,6 +5314,33 @@ pub(crate) fn w_prove_streamed_wrap(
 #[cfg(test)]
 mod w_tests {
     use super::*;
+
+    /// Design W: entries of two leaf tiers may share a wrap (one identity, one shape and roots);
+    /// two entries that state one wrap identity with another closing root or shape are refused.
+    #[test]
+    fn a_w_list_refuses_one_wrap_identity_with_two_wraps() {
+        use super::super::designb_tier::TierEntry;
+        let shape = |x: u32| crate::lfm::route2_key::LastShape {
+            lfm_chunks: vec![vec![x]],
+            b3l: Default::default(),
+            rounds: Some(3),
+        };
+        let entry = |leaf: u32, id: u8, wrap: u32, root: u8| TierEntry {
+            l1: shape(leaf),
+            levels: 2,
+            upper_ids: vec![[id; 32]],
+            last: shape(wrap),
+            last_roots: vec![[root; 32]],
+        };
+        WList::new(vec![entry(64, 1, 8, 7), entry(128, 1, 8, 7), entry(256, 2, 16, 9)])
+            .expect("two leaf tiers of one wrap");
+        for (other, what) in [(entry(128, 1, 8, 6), "root"), (entry(128, 1, 16, 7), "shape")] {
+            let e = WList::new(vec![entry(64, 1, 8, 7), other])
+                .err()
+                .unwrap_or_else(|| panic!("one identity, another {what}: accepted"));
+            assert!(e.contains("one wrap identity"), "{e}");
+        }
+    }
 
     /// ★ Design W's ceiling tiers (completeness): a range leaf above every observed list entry is
     /// padded to the least ceiling tier that holds it (one-card U's rule above the observed
