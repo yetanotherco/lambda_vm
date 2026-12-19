@@ -693,6 +693,11 @@ pub(crate) struct KcBusesIn {
 
 /// ★ A key's buses ([`KcBusesIn`], tags 7 and 8, after the head), decoded; `None` when malformed.
 pub(crate) fn decode_buses(key: &[u8]) -> Option<KcBusesIn> {
+    decode_buses_at(key).map(|(buses, _)| buses)
+}
+
+/// [`decode_buses`] and where tag 9's payload starts.
+fn decode_buses_at(key: &[u8]) -> Option<(KcBusesIn, usize)> {
     let (_, at) = decode_head_at(key)?;
     let mut r = KeyR::new(key.get(at..)?);
     if r.tag()? != 7 {
@@ -721,7 +726,83 @@ pub(crate) fn decode_buses(key: &[u8]) -> Option<KcBusesIn> {
     }
     let own = get_bus_list(&mut r)?;
     // Tag 9 (the entry transcript) follows.
-    (r.tag()? == 9).then_some(KcBusesIn { local, own })
+    (r.tag()? == 9).then_some((KcBusesIn { local, own }, at + r.at()))
+}
+
+/// ★ A K / C group's fork entry as its key holds it (tags 9 and 10): the entry transcript's
+/// structure ([`super::super::transcript_replay::TranscriptReplay::kc_shape`]: the pending
+/// segment's length, the cursor, each append's kind and length, the buffer and its cached
+/// unpacks, the bounded tail, live cell and front seed flags) and the release prologue's digest.
+/// The transcript's wires and the constant bytes' values are ports (the front's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KcEntry {
+    pub(crate) segment_len: usize,
+    pub(crate) out_pos: usize,
+    pub(crate) appends: Vec<(u8, usize)>,
+    pub(crate) buf: Option<Vec<bool>>,
+    pub(crate) flags: [bool; 3],
+    pub(crate) prologue: [u8; 32],
+}
+
+/// The entry transcript's structure (tag 9's payload) from `r`.
+fn get_entry_transcript(
+    r: &mut KeyR<'_>,
+) -> Option<(usize, usize, Vec<(u8, usize)>, Option<Vec<bool>>, [bool; 3])> {
+    let segment_len = r.usize()?;
+    let out_pos = r.usize()?;
+    let n = r.usize()?;
+    let appends = (0..n)
+        .map(|_| {
+            let kind = r.tag()?;
+            (kind <= 2).then_some(())?;
+            Some((kind, r.usize()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let buf = if r.bool()? {
+        Some(
+            (0..super::super::layout::b3l::DIGEST_WORDS)
+                .map(|_| r.bool())
+                .collect::<Option<Vec<_>>>()?,
+        )
+    } else {
+        None
+    };
+    let flags = [r.bool()?, r.bool()?, r.bool()?];
+    Some((segment_len, out_pos, appends, buf, flags))
+}
+
+/// ★ A key's fork entry ([`KcEntry`], tags 9 and 10), decoded; `None` when malformed.
+pub(crate) fn decode_entry(key: &[u8]) -> Option<KcEntry> {
+    let (_, at) = decode_buses_at(key)?;
+    let mut r = KeyR::new(key.get(at..)?);
+    let (segment_len, out_pos, appends, buf, flags) = get_entry_transcript(&mut r)?;
+    if r.tag()? != 10 {
+        return None;
+    }
+    let prologue: [u8; 32] = r.bytes()?.try_into().ok()?;
+    // The DAG digests (tag 12) follow.
+    (r.tag()? == 12).then_some(KcEntry {
+        segment_len,
+        out_pos,
+        appends,
+        buf,
+        flags,
+        prologue,
+    })
+}
+
+/// A fork entry transcript's structure, as a key would hold it ([`KcEntry`] without its
+/// prologue): the front's transcript checked against its key's.
+#[cfg(test)]
+pub(crate) fn entry_transcript_of(
+    t: &super::super::whir_transcript::WhirTranscript,
+) -> Option<(usize, usize, Vec<(u8, usize)>, Option<Vec<bool>>, [bool; 3])> {
+    let mut w = KeyW::new();
+    t.kc_shape(&mut w);
+    let bytes = w.finish();
+    let mut r = KeyR::new(&bytes.as_bytes()[super::super::kc_shape::KC_SHAPE_DOMAIN.len()..]);
+    let out = get_entry_transcript(&mut r)?;
+    r.done().then_some(out)
 }
 
 /// A key's tables' DAG digests ([`KcShape::irs_section`]), decoded (`None` when malformed).
@@ -743,6 +824,7 @@ pub(crate) fn decode_irs(section: &[u8]) -> Option<Vec<[u8; 32]>> {
 /// [`super::KC_DECODED`].
 #[cfg(test)]
 pub(crate) struct KcDecodedIn {
+    pub(crate) label: u64,
     pub(crate) head: KcHead,
     pub(crate) buses: KcBusesIn,
     pub(crate) irs: Vec<[u8; 32]>,
@@ -942,10 +1024,16 @@ impl WhirBlockPlan {
         // The trailer: the section's length ([`KcShape::config_section`]).
         let len = w.written() - section;
         w.usize(len);
+        // The commit label as the emitter takes it ([`super::group_commit_label`]): a constant.
+        let Ok(super::super::route2_open::CommitLabel::Const(label)) =
+            super::group_commit_label(self, Some(front), g)
+        else {
+            return Ok(KcVerdict::NotEligible("a commit label cell"));
+        };
         Ok(KcVerdict::Eligible(Box::new(KcCall {
             class,
             shape: w.finish(),
-            label: self.commit_label(g) as u64,
+            label,
             fork: g as u64,
             lanes,
         })))
@@ -1111,11 +1199,45 @@ impl WhirBlockPlan {
         g: usize,
         b: &LfmBuilder,
     ) -> Result<Option<KcDecodedIn>, String> {
-        let KcVerdict::Eligible(call) = self.kc_classify(front, g, b, &[0; 32])? else {
+        // The release prologue as the builder holds it (tag 10's digest).
+        #[cfg(not(feature = "blake2b-320"))]
+        let prologue = super::super::designb_host::sched2::prologue_digest_of(
+            &b.closed_prologue()
+                .ok_or_else(|| format!("group {g}: an open pool"))?,
+        );
+        #[cfg(feature = "blake2b-320")]
+        let prologue = [0u8; 32];
+        let KcVerdict::Eligible(call) = self.kc_classify(front, g, b, &prologue)? else {
             return Ok(None);
         };
         let key = &call.shape;
         let bad = |what: &str| format!("group {g}: its key's {what} does not decode");
+        let mut entry = decode_entry(key.as_bytes()).ok_or_else(|| bad("fork entry"))?;
+        let mut label = call.label;
+        match super::KC_ENTRY_FLIP.with(std::cell::Cell::get) {
+            1 => entry.prologue[0] ^= 1,
+            2 => entry.out_pos ^= 1,
+            3 => label ^= 1,
+            _ => {}
+        }
+        // The key's prologue and entry transcript are the builder's and the front's (else
+        // refused): the transcript's wires are ports, its structure the key's.
+        if entry.prologue != prologue {
+            return Err(format!("group {g}: the prologue differs from its key's"));
+        }
+        let front_entry = entry_transcript_of(&front.front.transcript)
+            .ok_or_else(|| format!("group {g}: the front's transcript has no key form"))?;
+        if front_entry
+            != (
+                entry.segment_len,
+                entry.out_pos,
+                entry.appends.clone(),
+                entry.buf.clone(),
+                entry.flags,
+            )
+        {
+            return Err(format!("group {g}: the fork entry differs from its key's"));
+        }
         let mut irs = key
             .irs_section()
             .and_then(decode_irs)
@@ -1138,6 +1260,7 @@ impl WhirBlockPlan {
             term.1 = !term.1;
         }
         Ok(Some(KcDecodedIn {
+            label,
             head: decode_head(key.as_bytes()).ok_or_else(|| bad("head"))?,
             buses,
             irs,
