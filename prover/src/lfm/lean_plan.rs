@@ -1961,9 +1961,6 @@ pub fn range_tier_build(
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     use crate::lfm::designb_tier::{TierFile, tier_rows};
     use crate::lfm::levels_file::BlockLevelsFile;
-    if crate::lfm::cluster_levels::w_poc() {
-        return w_range_tier_build(elf, proofs, key);
-    }
     let mut entries = Vec::new();
     let mut rule: Option<Vec<u8>> = None;
     let mut lines = Vec::new();
@@ -2000,18 +1997,21 @@ pub fn range_tier_build(
     Ok((file.to_bytes(), lines))
 }
 
-/// The W PoC's release (`ZF_W_POC=1`): from the published range files `proofs`, the W list (each
-/// leaf tier's wrap built on the host, keyed by the leaf tier) and then the range tier file (the
-/// join of catalog legs over the list's wraps and the levels above it, one entry a pair of wrap
-/// shapes, its rule naming the list's digest). Returns the range tier file then the list after
-/// it, the list's length in the last 8 bytes (the `rangetier` example writes the list beside the
-/// range file); each proof's line: its wrap-pair entry's levels and whether it was new.
-fn w_range_tier_build(
+/// Design W's release (the `wrangetier` example; this process is a W release build from here on,
+/// [`crate::lfm::cluster_levels::set_w_release`]): from the published range files `proofs` (U or
+/// W files of the same blocks: only their leaves are read), the W list (each leaf tier's wrap
+/// built on the host, keyed by the leaf tier) and then the range tier file (the join of catalog
+/// legs over the list's wraps and the levels above it, one entry a pair of wrap shapes, its rule
+/// naming the list's digest). Returns the range tier file then the list after it, the list's
+/// length in the last 8 bytes (the example writes the list beside the range file); each proof's
+/// line: its wrap-pair entry's levels and whether it was new.
+pub fn w_range_tier_build(
     elf: &[u8],
     proofs: &[Vec<u8>],
     key: &crate::lfm::verifier_key::VerifierKey,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     use crate::lfm::cluster_levels::{WList, w_release_join, w_release_wrap, w_rule};
+    crate::lfm::cluster_levels::set_w_release();
     use crate::lfm::designb_tier::{TierFile, tier_bytes};
     use crate::lfm::levels_file::BlockLevelsFile;
     let mut blocks = Vec::new();
@@ -2127,7 +2127,7 @@ fn w_range_tier_build(
     Ok((out, lines))
 }
 
-/// The W PoC's refusal fixtures: the W list `list` with the entry of the published range file
+/// Design W's refusal fixtures: the W list `list` with the entry of the published range file
 /// `proof`'s leaf 0 changed by `mode` (`id`: its wrap identity's first byte; `root`: its first
 /// closing root's; `swap`: another entry's wrap), and the range tier file `range` with its rule
 /// naming the changed list (so the list's digest check passes and the next check is the one
@@ -2140,6 +2140,7 @@ pub fn w_list_tamper(
     range: &[u8],
     mode: &str,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
+    crate::lfm::cluster_levels::set_w_release();
     use crate::lfm::cluster_levels::{WList, w_rule};
     use crate::lfm::designb_tier::TierFile;
     use crate::lfm::levels_file::BlockLevelsFile;
