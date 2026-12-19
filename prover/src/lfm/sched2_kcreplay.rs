@@ -2250,6 +2250,16 @@ fn kcreplay() {
                             plib = l;
                             bp = bp.min(ms);
                         }
+                        // One more replaying run, its builder-side lookups and replays timed.
+                        if let Some(l) = plib.as_mut() {
+                            l.timed = true;
+                        }
+                        let lib = plib.take();
+                        let (l, ..) = pool1.install(|| srun(lib, PieceMode::Replay, g, false));
+                        plib = l;
+                        if let Some(l) = plib.as_mut() {
+                            l.timed = false;
+                        }
                         let e = pby.entry(c).or_default();
                         e[0] += bp;
                         e[1] += calls as f64;
@@ -2357,6 +2367,26 @@ fn kcreplay() {
                     println!(
                         "KC {block} PIECE FWP F+W+P: stripped {today:.1} ms today, {with:.1} ms with pieces (each best of 5, interleaved)"
                     );
+                    // The timer pair's own cost, then each label's builder-side replay cost.
+                    let pair = pool1.install(|| {
+                        let t = Instant::now();
+                        let mut x = 0u128;
+                        for _ in 0..100_000 {
+                            x += Instant::now().elapsed().as_nanos();
+                        }
+                        std::hint::black_box(x);
+                        t.elapsed().as_nanos() as f64 / 100_000.0
+                    });
+                    if let Some(l) = plib.as_mut() {
+                        let mut cost: Vec<_> = l.cost.drain().collect();
+                        cost.sort();
+                        for (label, (n, ns)) in cost {
+                            println!(
+                                "KC {block} PIECE COST {label}: {n} replays, {:.0} ns a replay in the builder (lookup + apply + out-wires; timer pair {pair:.0} ns subtracted)",
+                                ns as f64 / n as f64 - pair
+                            );
+                        }
+                    }
                 }
                 if pmode == "2"
                     && let Some(mut lib) = plib.take()

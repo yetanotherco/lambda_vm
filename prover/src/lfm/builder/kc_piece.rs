@@ -106,6 +106,12 @@ pub(crate) struct PieceLib {
     pub(crate) unstable: Vec<String>,
     /// Refusal reasons by label (count).
     pub(crate) refusals: HashMap<(&'static str, &'static str), u64>,
+    /// Test census: while `timed`, per label, replayed calls and the nanoseconds their lookup and
+    /// replay took in the builder (the timer pair included).
+    #[cfg(test)]
+    pub(crate) timed: bool,
+    #[cfg(test)]
+    pub(crate) cost: HashMap<&'static str, (u64, u64)>,
 }
 
 impl PieceLib {
@@ -124,6 +130,10 @@ impl PieceLib {
             stats: PieceStats::default(),
             unstable: Vec::new(),
             refusals: HashMap::new(),
+            #[cfg(test)]
+            timed: false,
+            #[cfg(test)]
+            cost: HashMap::new(),
         }
     }
 
@@ -370,6 +380,8 @@ impl LfmBuilder {
         let Some(mut lib) = self.pieces.take() else {
             return body(self, ports);
         };
+        #[cfg(test)]
+        let (t0, label) = (lib.timed.then(std::time::Instant::now), key.label);
         lib.stats.calls += 1;
         let strip = census_hook::strip();
         let h = lib.lookup_key(key, ports, self.pool_closed, self.uniform);
@@ -411,6 +423,12 @@ impl LfmBuilder {
             outs.shape.extend_from_slice(&t.out_shape);
             let out = O::take(outs);
             stats.replayed += 1;
+            #[cfg(test)]
+            if let Some(t0) = t0 {
+                let e = lib.cost.entry(label).or_default();
+                e.0 += 1;
+                e.1 += t0.elapsed().as_nanos() as u64;
+            }
             self.pieces = Some(lib);
             return out;
         }
