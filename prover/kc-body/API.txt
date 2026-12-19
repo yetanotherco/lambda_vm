@@ -59,6 +59,7 @@ argue.rs: pub fn emit_table_term_at_with<B: KcBuild, I: TableIn<B::LitExt>, U: B
 argue.rs: pub fn emit_direct_columns<B: KcBuild>(
 argue.rs: pub const REDUCE_DEGREE: usize = 2;
 argue.rs: pub fn emit_claim_reduce<B: KcBuild, T: Transcript<B>>(
+argue.rs: pub fn emit_xi_rounds<B: KcBuild, T: Transcript<B>>(
 argue.rs: pub fn emit_argue_rest<
 argue.rs: pub struct Walk<E> {
 argue.rs: pub outputs: Vec<(E, E)>,
@@ -477,6 +478,7 @@ piece.rs: pub trait PieceOut<B: KcBuild>: Sized {
 piece.rs: fn put(&self, w: &mut Wires<B>);
 piece.rs: fn take(w: &mut Wires<B>) -> Self;
 piece.rs: pub struct OutExt<E>(pub E);
+piece.rs: pub struct OutFelt<F>(pub F);
 poly.rs: pub fn emit_challenge_powers<B: KcBuild>(b: &mut B, gamma: B::Ext, count: usize) -> Vec<B::Ext> {
 poly.rs: pub fn emit_eq_eval<B: KcBuild>(b: &mut B, r: &[B::Ext], x: &[B::Ext]) -> B::Ext {
 poly.rs: pub fn emit_newton_step<B: KcBuild>(b: &mut B, r: B::Ext, j: usize) -> B::Ext {

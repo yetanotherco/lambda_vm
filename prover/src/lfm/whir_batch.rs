@@ -482,15 +482,8 @@ pub(crate) fn emit_argue_rest_xi(
     }
     let lambda = transcript.sample_ext(b);
     assert_eq!(proof.constraint.len(), plan.num_vars, "n_max rounds");
-    let mut r: Vec<Ext> = Vec::with_capacity(plan.num_vars);
-    for evaluations in proof.constraint {
-        let _s = super::builder::census_hook::Scope::new("xi_round");
-        assert_eq!(evaluations.len(), plan.degree, "D_max evaluations a round");
-        for e in evaluations {
-            transcript.absorb_ext(b, *e);
-        }
-        r.push(transcript.sample_ext(b));
-    }
+    // The rounds as the body crate's piece (its `xi_round` scopes inside).
+    let r = kc_body::argue::emit_xi_rounds(b, transcript, proof.constraint, plan.degree);
 
     let lambda2 = b.emul(lambda, lambda);
     let lambda3 = b.emul(lambda2, lambda);

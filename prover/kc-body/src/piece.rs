@@ -178,6 +178,18 @@ impl<B: KcBuild> PieceOut<B> for OutExt<B::Ext> {
     }
 }
 
+/// A base wire.
+pub struct OutFelt<F>(pub F);
+
+impl<B: KcBuild> PieceOut<B> for OutFelt<B::Felt> {
+    fn put(&self, w: &mut Wires<B>) {
+        w.felts.push(self.0);
+    }
+    fn take(w: &mut Wires<B>) -> Self {
+        OutFelt(w.take_felt())
+    }
+}
+
 /// A run of outputs: its length is a structure word (the count the body's plan fixed).
 impl<B: KcBuild, X: PieceOut<B>> PieceOut<B> for Vec<X> {
     fn put(&self, w: &mut Wires<B>) {

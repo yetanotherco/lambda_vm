@@ -16,6 +16,7 @@ use crate::hint::{
     AfterGWords, LadderStepWires, LadderWords, ReduceParts, hint_after_g, hint_ladders,
 };
 use crate::ladder::{Claim, LadderPlan, emit_ladders, emit_sumcheck_rounds};
+use crate::piece::{OutExt, PieceKey, PieceOut, Ports};
 use crate::poly::{emit_challenge_powers, emit_eq_eval};
 use crate::pre::{Leg, emit_leg};
 use crate::tr::Transcript;
@@ -656,6 +657,45 @@ pub fn emit_claim_reduce<B: KcBuild, T: Transcript<B>>(
     (point, column_values.to_vec())
 }
 
+/// The constraint sumcheck's rounds (each its `degree` evaluations absorbed, its challenge
+/// drawn), one piece: its ports are the transcript's state (standing after the draw of `λ`) and
+/// every round's evaluations; it hands back the challenges, and the transcript resumes from the
+/// state after the last draw.
+pub fn emit_xi_rounds<B: KcBuild, T: Transcript<B>>(
+    b: &mut B,
+    t: &mut T,
+    constraint: &[Vec<B::Ext>],
+    degree: usize,
+) -> Vec<B::Ext> {
+    let key = PieceKey {
+        label: "xi_rounds",
+        words: vec![degree as u64, constraint.len() as u64],
+        lits: Vec::new(),
+    };
+    let entry = t.squeezed();
+    let mut ports = Ports::<B>::new();
+    entry.put(&mut ports);
+    for evaluations in constraint {
+        ports.ext_run(evaluations);
+    }
+    let (drawn, exit): (Vec<OutExt<B::Ext>>, T::State) = b.piece(&key, &ports, |b, _| {
+        let mut t = T::resumed(entry);
+        let mut drawn = Vec::with_capacity(constraint.len());
+        for evaluations in constraint {
+            b.enter("xi_round");
+            assert_eq!(evaluations.len(), degree, "D_max evaluations a round");
+            for e in evaluations {
+                t.absorb_ext(b, *e);
+            }
+            drawn.push(OutExt(t.sample_ext(b)));
+            b.leave("xi_round");
+        }
+        (drawn, t.squeezed())
+    });
+    *t = T::resumed(exit);
+    drawn.into_iter().map(|OutExt(r)| r).collect()
+}
+
 /// The batched argue after its ladders: draw `ξ`, absorb the global and then local claims in table
 /// order, draw `λ`, verify the constraint sumcheck, rebuild every table's term at its point
 /// (batched with `λ^{st}`, stride 3, or 5 in a group that argues local lookups), absorb the factor
@@ -715,16 +755,7 @@ pub fn emit_argue_rest<
     }
     let lambda = t.sample_ext(b);
     assert_eq!(proof.constraint.len(), plan.num_vars, "n_max rounds");
-    let mut r: Vec<B::Ext> = Vec::with_capacity(plan.num_vars);
-    for evaluations in proof.constraint {
-        b.enter("xi_round");
-        assert_eq!(evaluations.len(), plan.degree, "D_max evaluations a round");
-        for e in evaluations {
-            t.absorb_ext(b, *e);
-        }
-        r.push(t.sample_ext(b));
-        b.leave("xi_round");
-    }
+    let r = emit_xi_rounds(b, t, proof.constraint, plan.degree);
     let lambda2 = b.emul(lambda, lambda);
     let lambda3 = b.emul(lambda2, lambda);
     // A table's share `λ^{st}`: stride 3 (`C, N, D`), or 5 in a group that argues local lookups.
