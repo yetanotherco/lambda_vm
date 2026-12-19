@@ -243,14 +243,14 @@ pub fn felts_resumed<B: KcBuild>(
 pub fn pow_bits<B: KcBuild>(
     b: &mut B,
     bits: &[B::Bit],
-    factors: &[ConstUse<B::LitFelt>],
+    factors: impl ExactSizeIterator<Item = ConstUse<B::LitFelt>>,
     scale: ConstUse<B::LitFelt>,
 ) -> B::Felt {
     assert_eq!(bits.len(), factors.len());
     let mut acc = b.felt_const_use(scale);
     for (bit, factor) in bits.iter().zip(factors) {
         let one = b.felt_code(Code::One);
-        let f = b.felt_const_use(*factor);
+        let f = b.felt_const_use(factor);
         let (one, f) = (b.felt_cell(one), b.felt_cell(f));
         let [chosen, _] = b.select(*bit, one, f);
         let chosen = b.cell_felt(chosen);

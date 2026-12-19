@@ -21,12 +21,11 @@ bus.rs: pub enum Tail<L> {
 bus.rs: pub struct Affine<L> {
 bus.rs: pub terms: Vec<Term<L>>,
 bus.rs: pub tail: Tail<L>,
-bus.rs: pub struct Interaction<L> {
-bus.rs: pub numerator: Affine<L>,
-bus.rs: pub bus_id: ConstUse<L>,
-bus.rs: pub elements: Vec<Affine<L>>,
-bus.rs: pub fn emit_affine<B: KcBuild>(b: &mut B, affine: &Affine<B::LitExt>, values: &[B::Ext]) -> B::Ext {
-bus.rs: pub fn emit_interaction<B: KcBuild>(
+bus.rs: pub trait AffineIn<L> {
+bus.rs: fn terms(&self) -> impl Iterator<Item = Term<L>>;
+bus.rs: fn tail(&self) -> Tail<L>;
+bus.rs: pub fn emit_affine<B: KcBuild, A: AffineIn<B::LitExt>>(
+bus.rs: pub fn emit_interaction<B: KcBuild, A: AffineIn<B::LitExt>>(
 bus.rs: pub fn emit_eq_evals<B: KcBuild>(b: &mut B, point: &[B::Ext]) -> Vec<B::Ext> {
 cap.rs: pub fn pack_digest<B: KcBuild>(b: &mut B, d: &[B::Cell]) -> B::Cell {
 fold.rs: pub fn prepare_lean_alphas<B: KcBuild>(b: &mut B, alphas: &[B::Ext]) -> (Vec<B::Ext>, B::Felt) {

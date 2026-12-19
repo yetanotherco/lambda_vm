@@ -33,12 +33,23 @@ pub struct Affine<L> {
     pub tail: Tail<L>,
 }
 
-/// One interaction: its numerator, its bus id's pooled request, its elements in fingerprint order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Interaction<L> {
-    pub numerator: Affine<L>,
-    pub bus_id: ConstUse<L>,
-    pub elements: Vec<Affine<L>>,
+/// A decided affine expression as the body reads it: its terms in fold order, then its tail. An
+/// [`Affine`] holds one; a caller outside K / C may decide each term as it is read (the decision
+/// is a function of the expression alone, never of the builder).
+pub trait AffineIn<L> {
+    /// The terms, in fold order.
+    fn terms(&self) -> impl Iterator<Item = Term<L>>;
+    /// The tail, read after the terms.
+    fn tail(&self) -> Tail<L>;
+}
+
+impl<L: Copy> AffineIn<L> for &Affine<L> {
+    fn terms(&self) -> impl Iterator<Item = Term<L>> {
+        self.terms.iter().copied()
+    }
+    fn tail(&self) -> Tail<L> {
+        self.tail
+    }
 }
 
 fn read<E: Copy>(values: &[E], slot: usize) -> E {
@@ -53,10 +64,14 @@ fn read<E: Copy>(values: &[E], slot: usize) -> E {
 
 /// Fold the affine expression as the host does: a unit coefficient needs no literal and a
 /// leading term no multiply; a skipped tail emits nothing.
-pub fn emit_affine<B: KcBuild>(b: &mut B, affine: &Affine<B::LitExt>, values: &[B::Ext]) -> B::Ext {
+pub fn emit_affine<B: KcBuild, A: AffineIn<B::LitExt>>(
+    b: &mut B,
+    affine: A,
+    values: &[B::Ext],
+) -> B::Ext {
     let mut accumulated: Option<B::Ext> = None;
-    for term in &affine.terms {
-        accumulated = Some(match (accumulated, *term) {
+    for term in affine.terms() {
+        accumulated = Some(match (accumulated, term) {
             (None, Term::Unit(slot)) => read(values, slot),
             (None, Term::Scaled(slot, c)) => {
                 let value = read(values, slot);
@@ -74,7 +89,7 @@ pub fn emit_affine<B: KcBuild>(b: &mut B, affine: &Affine<B::LitExt>, values: &[
             }
         });
     }
-    match (accumulated, affine.tail) {
+    match (accumulated, affine.tail()) {
         (None, Tail::Literal(k)) => b.ext_lit(k),
         (Some(acc), Tail::Skip) => acc,
         (Some(acc), Tail::Add(k)) => {
@@ -86,18 +101,21 @@ pub fn emit_affine<B: KcBuild>(b: &mut B, affine: &Affine<B::LitExt>, values: &[
     }
 }
 
-/// The signed multiplicity and `z − fingerprint`: `α⁰` for the bus id and `α^{p+1}` for
+/// One interaction's signed multiplicity and `z − fingerprint`: its numerator, its bus id's
+/// pooled request, its elements in fingerprint order; `α⁰` for the bus id and `α^{p+1}` for
 /// element `p`.
-pub fn emit_interaction<B: KcBuild>(
+pub fn emit_interaction<B: KcBuild, A: AffineIn<B::LitExt>>(
     b: &mut B,
-    shape: &Interaction<B::LitExt>,
+    numerator: A,
+    bus_id: ConstUse<B::LitExt>,
+    elements: impl IntoIterator<Item = A>,
     z: B::Ext,
     alpha_powers: &[B::Ext],
     values: &[B::Ext],
 ) -> (B::Ext, B::Ext) {
-    let numerator = emit_affine(b, &shape.numerator, values);
-    let mut fingerprint = b.ext_const_use(shape.bus_id);
-    for (index, element) in shape.elements.iter().enumerate() {
+    let numerator = emit_affine(b, numerator, values);
+    let mut fingerprint = b.ext_const_use(bus_id);
+    for (index, element) in elements.into_iter().enumerate() {
         let value = emit_affine(b, element, values);
         let power = match alpha_powers.get(index + 1) {
             Some(p) => *p,

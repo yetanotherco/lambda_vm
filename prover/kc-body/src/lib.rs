@@ -39,15 +39,18 @@ pub enum Code {
     TwoInv,
 }
 
-/// A pooled constant request, resolved before the body runs.
+/// A pooled constant request. A K / C key resolves it before the body runs (`Release` or
+/// `Fresh`); a caller outside K / C leaves it to the builder's pool (`Pool`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConstUse<L> {
     /// The closed prologue holds the value: its row at this address.
     Release(u64, L),
     /// The closed pool lacks it: a fresh row.
     Fresh(L),
-    /// An open pool (a program outside the closed level 1): interned by value.
-    Interned(L),
+    /// Not decided here: the builder's pool resolves it at the request (an open pool interns it,
+    /// a closed one reads its row or makes a fresh one). The legacy emitters outside K / C pass
+    /// this; a K / C key never holds it.
+    Pool(L),
 }
 
 /// The builder a body emits through. Wires and literals are opaque; every operation returns a

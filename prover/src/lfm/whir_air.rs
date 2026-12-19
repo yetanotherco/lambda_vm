@@ -49,15 +49,21 @@ pub fn emit_combine(b: &mut LfmBuilder, shape: &Shape, betas: &[Ext], values: &[
         shape.num_roots(),
         "one beta power per batched root — the host's `beta_powers` length check"
     );
-    let steps = super::whir_program::decide_steps(b, &shape.steps_as_ops());
-    let roots: Vec<(u32, Option<usize>)> = shape
+    let ops = shape.steps_as_ops();
+    let roots = shape
         .root_steps()
         .iter()
         .copied()
         .zip(shape.selector_of_root().iter().copied())
-        .take(betas.len())
-        .collect();
-    kc_body::air::emit_combine(b, &steps, &roots, &betas[..roots.len()], values)
+        .take(betas.len());
+    let betas = &betas[..roots.len()];
+    kc_body::air::emit_combine(
+        b,
+        ops.iter().map(super::whir_program::step_in),
+        roots,
+        betas,
+        values,
+    )
 }
 
 /// The pre-port emitter, kept as the stage-2 test oracle.

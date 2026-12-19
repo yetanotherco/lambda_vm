@@ -53,8 +53,12 @@ pub fn emit_program(
     program: &Program<GoldilocksExtension>,
     values: &[Ext],
 ) -> Ext {
-    let steps = decide_steps(b, program.steps());
-    kc_body::air::emit_program(b, &steps, program.root(), values)
+    kc_body::air::emit_program(
+        b,
+        program.steps().iter().map(step_in),
+        program.root(),
+        values,
+    )
 }
 
 /// Every step's value as a wire, in step order.
@@ -67,28 +71,22 @@ pub fn emit_steps(
     steps: &[Op<GoldilocksExtension>],
     values: &[Ext],
 ) -> Vec<Ext> {
-    let steps = decide_steps(b, steps);
-    kc_body::air::emit_steps(b, &steps, values)
+    kc_body::air::emit_steps(b, steps.iter().map(step_in), values)
 }
 
-/// `steps` with each constant's pooled request resolved against `b`'s pool (the body's input,
-/// [`kc_body::air::Step`]).
-pub(crate) fn decide_steps(
-    b: &LfmBuilder,
-    steps: &[Op<GoldilocksExtension>],
-) -> Vec<kc_body::air::Step<FEE>> {
+/// One DAG step as the body reads it ([`kc_body::air::Step`]): a constant is left to the pool
+/// ([`kc_body::ConstUse::Pool`]), as the emitter always asked for it. Mapped as the body reads
+/// the steps, so no copy of the DAG is built.
+pub(crate) fn step_in(step: &Op<GoldilocksExtension>) -> kc_body::air::Step<FEE> {
     use kc_body::air::Step;
-    steps
-        .iter()
-        .map(|step| match *step {
-            Op::Fixed(value) => Step::Fixed(super::whir_bus::decide_const(b, value)),
-            Op::Var(s) => Step::Var(s),
-            Op::Add(a, c) => Step::Add(a, c),
-            Op::Sub(a, c) => Step::Sub(a, c),
-            Op::Mul(a, c) => Step::Mul(a, c),
-            Op::Neg(a) => Step::Neg(a),
-        })
-        .collect()
+    match *step {
+        Op::Fixed(value) => Step::Fixed(kc_body::ConstUse::Pool(value)),
+        Op::Var(s) => Step::Var(s),
+        Op::Add(a, c) => Step::Add(a, c),
+        Op::Sub(a, c) => Step::Sub(a, c),
+        Op::Mul(a, c) => Step::Mul(a, c),
+        Op::Neg(a) => Step::Neg(a),
+    }
 }
 
 /// The pre-port emitter, kept as the stage-2 test oracle.

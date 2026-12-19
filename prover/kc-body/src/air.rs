@@ -17,17 +17,18 @@ pub enum Step<L> {
     Neg(u32),
 }
 
-/// Every step's wire, in order; a `Neg` subtracts from one pooled zero, asked for once.
+/// Every step's wire, in order; a `Neg` subtracts from one pooled zero, asked for once. The
+/// steps are read once, in order (a caller outside K / C maps its DAG as it is read).
 pub fn emit_steps<B: KcBuild>(
     b: &mut B,
-    steps: &[Step<B::LitExt>],
+    steps: impl ExactSizeIterator<Item = Step<B::LitExt>>,
     values: &[B::Ext],
 ) -> Vec<B::Ext> {
     b.enter("emit_steps");
     let mut wires: Vec<B::Ext> = Vec::with_capacity(steps.len());
     let mut zero: Option<B::Ext> = None;
-    for (index, step) in steps.iter().enumerate() {
-        let wire = match *step {
+    for (index, step) in steps.enumerate() {
+        let wire = match step {
             Step::Fixed(c) => b.ext_const_use(c),
             Step::Var(slot) => match values.get(slot as usize) {
                 Some(v) => *v,
@@ -60,7 +61,7 @@ pub fn emit_steps<B: KcBuild>(
 /// A program's root step's wire.
 pub fn emit_program<B: KcBuild>(
     b: &mut B,
-    steps: &[Step<B::LitExt>],
+    steps: impl ExactSizeIterator<Item = Step<B::LitExt>>,
     root: u32,
     values: &[B::Ext],
 ) -> B::Ext {
@@ -75,8 +76,8 @@ pub fn emit_program<B: KcBuild>(
 /// batched with its `β` power; no root folds to one pooled zero.
 pub fn emit_combine<B: KcBuild>(
     b: &mut B,
-    steps: &[Step<B::LitExt>],
-    roots: &[(u32, Option<usize>)],
+    steps: impl ExactSizeIterator<Item = Step<B::LitExt>>,
+    roots: impl ExactSizeIterator<Item = (u32, Option<usize>)>,
     betas: &[B::Ext],
     values: &[B::Ext],
 ) -> B::Ext {
@@ -88,7 +89,7 @@ pub fn emit_combine<B: KcBuild>(
     );
     let nodes = emit_steps(b, steps, values);
     let mut batched: Option<B::Ext> = None;
-    for (&(root, selector), &beta) in roots.iter().zip(betas) {
+    for ((root, selector), &beta) in roots.zip(betas) {
         let mut term = nodes[root as usize];
         if let Some(slot) = selector {
             let gate = match values.get(slot) {

@@ -334,12 +334,9 @@ pub fn assert_word_eq_lanes(b: &mut LfmBuilder, x: Cell, y_lanes: &[Felt; 4]) {
 /// derive domain points (and their inverses) from query-index bits; the
 /// factors are program constants, so nothing here touches an arena.
 pub fn pow_bits(b: &mut LfmBuilder, bits: &[Bit], factors: &[FE], scale: FE) -> Felt {
-    let fs: Vec<_> = factors
-        .iter()
-        .map(|f| super::whir_bus::decide_felt_const(b, *f))
-        .collect();
-    let scale = super::whir_bus::decide_felt_const(b, scale);
-    kc_body::b3::pow_bits(b, bits, &fs, scale)
+    // The factors and the scale are left to the pool ([`kc_body::ConstUse::Pool`]), as before.
+    use kc_body::ConstUse::Pool;
+    kc_body::b3::pow_bits(b, bits, factors.iter().map(|f| Pool(*f)), Pool(scale))
 }
 
 /// `Σ_i coeffs[i]·α^i` over ext, coeffs given low-to-high (base cells are

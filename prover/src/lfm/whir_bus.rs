@@ -175,69 +175,34 @@ pub(crate) fn affine_branch_key(shapes: &[Shape]) -> u64 {
     h
 }
 
-/// `affine` with its value-dependent branches decided: the K / C body's input
-/// ([`kc_body::bus::Affine`]). A unit coefficient is read directly; a termless affine's constant
-/// is its literal, a zero constant after a term is skipped, any other is added.
-pub(crate) fn decide_affine(affine: &Aff) -> kc_body::bus::Affine<FEE> {
-    use kc_body::bus::{Tail, Term};
-    let terms = affine
-        .terms()
-        .iter()
-        .map(|(slot, c)| {
+/// `affine` as the body reads it ([`kc_body::bus::AffineIn`]), each branch decided from the
+/// expression alone as the body reads it: a unit coefficient is read directly; a termless
+/// affine's constant is its literal, a zero constant after a term is skipped, any other is added.
+/// No copy is built: the emitters outside K / C run through it on every block.
+#[derive(Clone, Copy)]
+pub(crate) struct Decided<'a>(pub(crate) &'a Aff);
+
+impl kc_body::bus::AffineIn<FEE> for Decided<'_> {
+    fn terms(&self) -> impl Iterator<Item = kc_body::bus::Term<FEE>> {
+        use kc_body::bus::Term;
+        self.0.terms().iter().map(|(slot, c)| {
             if *c == FEE::one() {
                 Term::Unit(*slot)
             } else {
                 Term::Scaled(*slot, *c)
             }
         })
-        .collect();
-    let k = *affine.constant_term();
-    let tail = if affine.terms().is_empty() {
-        Tail::Literal(k)
-    } else if k == FEE::zero() {
-        Tail::Skip
-    } else {
-        Tail::Add(k)
-    };
-    kc_body::bus::Affine { terms, tail }
-}
-
-/// A pooled extension constant's request resolved against `b`'s pool: the prologue's row, a fresh
-/// row (closed pool) or interned (open pool).
-pub(crate) fn decide_const(b: &LfmBuilder, v: FEE) -> kc_body::ConstUse<FEE> {
-    use kc_body::ConstUse;
-    let word = ext_word(&v);
-    let key: [u64; 4] = core::array::from_fn(|i| word[i].canonical());
-    match b.pool_lookup(&key) {
-        Some(addr) => ConstUse::Release(addr, v),
-        None if b.pool_closed() => ConstUse::Fresh(v),
-        None => ConstUse::Interned(v),
     }
-}
-
-/// [`decide_const`] for a base constant.
-pub(crate) fn decide_felt_const(
-    b: &LfmBuilder,
-    v: crate::tables::types::FE,
-) -> kc_body::ConstUse<crate::tables::types::FE> {
-    use kc_body::ConstUse;
-    let word = super::word::base_word(v);
-    let key: [u64; 4] = core::array::from_fn(|i| word[i].canonical());
-    match b.pool_lookup(&key) {
-        Some(addr) => ConstUse::Release(addr, v),
-        None if b.pool_closed() => ConstUse::Fresh(v),
-        None => ConstUse::Interned(v),
-    }
-}
-
-/// `shape` decided ([`decide_affine`]), its bus id's pooled request resolved against `b`'s pool:
-/// the prologue's row, a fresh row (closed pool) or interned (open pool).
-pub(crate) fn decide_interaction(b: &LfmBuilder, shape: &Shape) -> kc_body::bus::Interaction<FEE> {
-    let bus_id = decide_const(b, shape.bus_id);
-    kc_body::bus::Interaction {
-        numerator: decide_affine(&shape.numerator),
-        bus_id,
-        elements: shape.elements.iter().map(decide_affine).collect(),
+    fn tail(&self) -> kc_body::bus::Tail<FEE> {
+        use kc_body::bus::Tail;
+        let k = *self.0.constant_term();
+        if self.0.terms().is_empty() {
+            Tail::Literal(k)
+        } else if k == FEE::zero() {
+            Tail::Skip
+        } else {
+            Tail::Add(k)
+        }
     }
 }
 
@@ -260,7 +225,7 @@ fn census_affine(affine: &Aff) {
 pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
     #[cfg(test)]
     census_affine(affine);
-    kc_body::bus::emit_affine(b, &decide_affine(affine), values)
+    kc_body::bus::emit_affine(b, Decided(affine), values)
 }
 
 /// INSTRUCTIONS [`emit_affine`] emits, added to `cost`.
@@ -295,7 +260,7 @@ pub fn affine_cost(affine: &Aff, cost: &mut Cost) {
 
 /// Emit the signed multiplicity and `z − fingerprint`. Use `α⁰` for the bus ID and `α^{p+1}` for
 /// element `p`. The supplied powers must come from the sampled `α`. The value-blind body's
-/// ([`kc_body::bus::emit_interaction`]) over the decided interaction.
+/// ([`kc_body::bus::emit_interaction`]) over the decided interaction ([`Decided`]).
 pub fn emit_interaction(
     b: &mut LfmBuilder,
     shape: &Shape,
@@ -308,8 +273,16 @@ pub fn emit_interaction(
         census_affine(&shape.numerator);
         shape.elements.iter().for_each(census_affine);
     }
-    let decided = decide_interaction(b, shape);
-    kc_body::bus::emit_interaction(b, &decided, z, alpha_powers, values)
+    // The bus id is left to the pool ([`kc_body::ConstUse::Pool`]): one lookup, as before.
+    kc_body::bus::emit_interaction(
+        b,
+        Decided(&shape.numerator),
+        kc_body::ConstUse::Pool(shape.bus_id),
+        shape.elements.iter().map(Decided),
+        z,
+        alpha_powers,
+        values,
+    )
 }
 
 /// INSTRUCTIONS [`emit_interaction`] emits, added to `cost`.

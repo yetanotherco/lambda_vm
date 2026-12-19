@@ -93,7 +93,7 @@ impl KcBuild for LfmBuilder {
                 );
                 e
             }
-            ConstUse::Interned(v) => self.ext_const(&v),
+            ConstUse::Pool(v) => self.ext_const(&v),
         }
     }
     #[track_caller]
@@ -125,7 +125,7 @@ impl KcBuild for LfmBuilder {
                 );
                 f
             }
-            ConstUse::Interned(v) => self.felt_const(v),
+            ConstUse::Pool(v) => self.felt_const(v),
         }
     }
     #[track_caller]
@@ -184,5 +184,51 @@ impl KcBuild for LfmBuilder {
     }
     fn leave(&mut self, label: &'static str) {
         super::builder::census_hook::mark(label, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kc_body::{ConstUse, KcBuild};
+
+    use super::super::builder::LfmBuilder;
+    use super::super::word::ext_word;
+    use crate::tables::types::{FE, FEE, GoldilocksExtension};
+
+    fn fee(x: u64) -> FEE {
+        FE::from(x).to_extension::<GoldilocksExtension>()
+    }
+
+    /// A closed pool holding 11, and 11's release row.
+    fn closed() -> (LfmBuilder, u64) {
+        let mut b = LfmBuilder::new().with_uniform_literals(true);
+        b.intern_release(&[ext_word(&fee(11))]);
+        b.close_pool();
+        let addr = b.ext_const(&fee(11)).addr().0;
+        (b, addr)
+    }
+
+    /// A decided pooled request lowers where the pool reads it (the release row, a fresh row);
+    /// the undecided form is the pool's own request; a decision the pool contradicts is refused.
+    #[test]
+    fn const_use_lowers_as_decided_or_refuses() {
+        let (mut b, addr) = closed();
+        let r = KcBuild::ext_const_use(&mut b, ConstUse::Release(addr, fee(11)));
+        assert_eq!(r.addr().0, addr);
+        let first = b.next_addr();
+        let f = KcBuild::ext_const_use(&mut b, ConstUse::Fresh(fee(12)));
+        assert!(f.addr().0 >= first);
+        let p = KcBuild::ext_const_use(&mut b, ConstUse::Pool(fee(11)));
+        assert_eq!(p.addr().0, addr);
+        for (wrong, why) in [
+            (ConstUse::Release(addr + 1, fee(11)), "release row"),
+            (ConstUse::Fresh(fee(11)), "fresh row"),
+        ] {
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (mut b, _) = closed();
+                let _ = KcBuild::ext_const_use(&mut b, wrong);
+            }));
+            assert!(refused.is_err(), "a wrong {why} decision was lowered");
+        }
     }
 }
