@@ -849,7 +849,10 @@ fn kc_key_holds_the_body_config() {
             assert_eq!(head.layout.n_stack(), layout.n_stack());
             assert_eq!((head.digest_words, head.ladder_cap), (dw, cap));
             assert_eq!(head.tables.len(), tables);
-            assert!(decode_head(&key.as_bytes()[..64]).is_none(), "a cut head decodes");
+            assert!(
+                decode_head(&key.as_bytes()[..64]).is_none(),
+                "a cut head decodes"
+            );
             // A malformed section is refused: cut short, or with a byte too many.
             assert!(decode_config_in(&section[..section.len() - 1]).is_none());
             assert!(decode_config_in(&[section, &[0]].concat()).is_none());
@@ -1039,8 +1042,13 @@ fn kc_bodies_take_their_keys_pool_rows() {
         words_tests::default_level_1_fixture_plan(),
     ] {
         for (g, class, asks) in plan.kc_body_asks().expect("the closed block emits") {
-            println!("KC ASKS group {g} {class}: pool / release / fresh / code held / code lacked {asks:?}");
-            assert_eq!(asks[0], 0, "group {g}: a {class} body left a request to the pool");
+            println!(
+                "KC ASKS group {g} {class}: pool / release / fresh / code held / code lacked {asks:?}"
+            );
+            assert_eq!(
+                asks[0], 0,
+                "group {g}: a {class} body left a request to the pool"
+            );
             decided += asks[1] + asks[2];
             release += asks[1];
         }
@@ -1083,5 +1091,8 @@ fn kc_bodies_take_their_keys_pool_rows() {
         );
     }
     assert!(seen >= 2, "admitted K / C groups: {seen}");
-    assert!(decided > 0 && release > 0, "decided requests {decided}, release rows {release}");
+    assert!(
+        decided > 0 && release > 0,
+        "decided requests {decided}, release rows {release}"
+    );
 }
