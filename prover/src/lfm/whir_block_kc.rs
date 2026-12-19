@@ -491,7 +491,9 @@ fn bus_bytes_digest(
 /// digest by table, entry and pool identity, [`LfmBuilder::closed_pool_digest`]).
 ///
 /// `classes`: per closed-pool identity, per split source ([`ClassSrc`]: its buses its release
-/// entries'), the classes' bus decision digests and literal lanes ([`KcClassBuses`]).
+/// entries'), the classes' bus decision digests and literal lanes ([`KcClassBuses`]). `lanes`: per
+/// release entry whose bus a table takes (`holds_bus`), that bus's literal lanes
+/// ([`kc_shape::affine_lanes`], set 0, kept at table 0; a function of the bus alone).
 #[derive(Default)]
 struct KcEntryCache {
     irs: std::collections::HashMap<(usize, String, usize, usize), [u8; 32]>,
@@ -500,6 +502,10 @@ struct KcEntryCache {
     classes: std::collections::HashMap<
         [u8; 32],
         std::collections::HashMap<ClassSrc, std::sync::Arc<KcClassBuses>>,
+    >,
+    lanes: std::collections::HashMap<
+        (usize, String, usize, usize),
+        std::sync::Arc<Vec<(AffId, [u64; 4])>>,
     >,
 }
 
@@ -1040,10 +1046,7 @@ impl WhirBlockPlan {
         b: &LfmBuilder,
         prologue: &[u8; 32],
     ) -> Result<KcVerdict, String> {
-        let class = crate::block_whir::slot_plan::frame_classes(&self.frame)
-            .get(g)
-            .copied()
-            .flatten();
+        let class = crate::block_whir::slot_plan::frame_class(&self.frame, g);
         let facts = self.kc_facts(front, g, b, class)?;
         let class = match kc_shape::kc_admit(&facts) {
             Ok(c) => c,
@@ -1198,11 +1201,16 @@ impl WhirBlockPlan {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (i, &bus) in own_buses.iter().enumerate() {
+                // The table's entry when its bus is the entry's (not an instance kind's).
+                let own =
+                    entries
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .filter(|(_, kind, width, height)| {
+                            release.is_some_and(|t| t.holds_bus(kind, *width, *height))
+                        });
                 let key = pool_id
-                    .zip(entries.get(i).and_then(Option::as_ref))
-                    .filter(|(_, (_, kind, width, height))| {
-                        release.is_some_and(|t| t.holds_bus(kind, *width, *height))
-                    })
+                    .zip(own)
                     .map(|(p, (at, kind, width, height))| (p, *at, kind.clone(), *width, *height));
                 let digest = match key.as_ref().and_then(|k| cache.buses.get(k)) {
                     Some(digest) => *digest,
@@ -1215,7 +1223,31 @@ impl WhirBlockPlan {
                     }
                 };
                 w.bytes(&digest);
-                kc_shape::affine_lanes(0, i as u32, bus, &mut lanes);
+                // Its literal lanes: an entry's bus's from the cache (kept at table 0, set to the
+                // table's position here), else read off the bus.
+                let own = own.filter(|_| cache_on);
+                match own.and_then(|e| cache.lanes.get(e)) {
+                    Some(held) => lanes.extend(held.iter().map(|&(id, lane)| {
+                        (
+                            AffId {
+                                table: i as u32,
+                                ..id
+                            },
+                            lane,
+                        )
+                    })),
+                    None => {
+                        let at = lanes.len();
+                        kc_shape::affine_lanes(0, i as u32, bus, &mut lanes);
+                        if let Some(e) = own {
+                            let held = lanes[at..]
+                                .iter()
+                                .map(|&(id, lane)| (AffId { table: 0, ..id }, lane))
+                                .collect();
+                            cache.lanes.insert(e.clone(), std::sync::Arc::new(held));
+                        }
+                    }
+                }
             }
         }
         w.tag(9);
@@ -1399,41 +1431,44 @@ impl WhirBlockPlan {
         Ok(out)
     }
 
-    /// Test only (`lfm::kc_gates_tests`): each split's first local group, whether the split names
-    /// its source ([`ClassSrc`]), checked against the rule: a source exactly when the release
-    /// table on this thread holds every table's bus (`holds_bus`) and the source is those entries.
+    /// Test only (`lfm::kc_gates_tests`): each split's first local group and whether its split
+    /// names a source, which must be [`ClassSrc::of`] its tables under the release table on this
+    /// thread; and every group holding an instance-kind table whose shape that table holds (so
+    /// only the instance rule keeps it out), with [`ClassSrc::of`] of its tables (`None` by the
+    /// rule).
     #[cfg(test)]
-    pub(crate) fn kc_class_sources(&self) -> Vec<(usize, bool)> {
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn kc_class_sources(&self) -> (Vec<(usize, bool)>, Vec<(usize, Option<ClassSrc>)>) {
         let refs = self.frame.airs.air_refs();
         let release = s2::SHAPES.with(|s| s.get());
+        let buses = crate::tables::local_bytes::LOCAL_BUSES;
+        let src_of =
+            |g: usize| ClassSrc::of(release, &refs, &self.frame.shapes, &self.groups[g], &buses);
         let mut seen: Vec<*const GroupClasses> = Vec::new();
-        (0..self.groups.len())
+        let splits = (0..self.groups.len())
             .filter_map(|g| {
                 let c = self.local_classes(g)?;
                 if seen.contains(&std::sync::Arc::as_ptr(c)) {
                     return None;
                 }
                 seen.push(std::sync::Arc::as_ptr(c));
-                let entries: Option<Vec<(String, usize, usize)>> = self.groups[g]
-                    .iter()
-                    .map(|&t| {
-                        let name = refs[t].name();
-                        let kind = name.split(['[', ':']).next().unwrap_or(name);
-                        let (w, h) = self.frame.shapes[t];
-                        release?
-                            .holds_bus(kind, w, h)
-                            .then(|| (kind.to_string(), w, h))
-                    })
-                    .collect();
-                let expect = entries.map(|entries| ClassSrc {
-                    table: release.map_or(0, |t| t.id()),
-                    entries,
-                    buses: crate::tables::local_bytes::LOCAL_BUSES.to_vec(),
-                });
-                assert_eq!(c.src, expect, "group {g}: its split's source");
+                assert_eq!(c.src, src_of(g), "group {g}: its split's source");
                 Some((g, c.src.is_some()))
             })
-            .collect()
+            .collect();
+        let instances = (0..self.groups.len())
+            .filter(|&g| {
+                self.groups[g].iter().any(|&t| {
+                    let name = refs[t].name();
+                    let kind = name.split(['[', ':']).next().unwrap_or(name);
+                    let (w, h) = self.frame.shapes[t];
+                    R2_INSTANCE_KINDS.contains(&kind)
+                        && release.is_some_and(|r| r.holds(kind, w, h))
+                })
+            })
+            .map(|g| (g, src_of(g)))
+            .collect();
+        (splits, instances)
     }
 
     /// Test only (`lfm::kc_gates_tests`): [`Self::kc_keys`] with each group's literal lanes.

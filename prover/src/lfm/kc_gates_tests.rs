@@ -830,7 +830,8 @@ fn kc_bodies_match_the_legacy_ones() {
 /// buses are its release entries' names its source ([`super::whir_block::ClassSrc`]), and every
 /// admitted K / C group's key and literal lanes, taken twice with the caches (the second from
 /// them), are the ones taken with every digest computed (`KC_CACHE_OFF`): the class buses' (tag
-/// 7), the own buses' (8), the DAGs' (12) and the fixed rows' (13).
+/// 7), the own buses' (8), the DAGs' (12) and the fixed rows' (13). A group with an instance-kind
+/// table (the C group's CPU tables, held by the release table) names no source.
 #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
 #[test]
 fn kc_cached_keys_are_the_computed_ones() {
@@ -840,7 +841,7 @@ fn kc_cached_keys_are_the_computed_ones() {
     let table = super::whir_block::lean_plan::release_table(elf).expect("the release table");
     SHAPES.with(|s| s.set(Some(table)));
     let plan = kc_fixture_plan();
-    let sources = plan.kc_class_sources();
+    let (sources, instances) = plan.kc_class_sources();
     let calls = |off: bool| {
         KC_CACHE_OFF.with(|c| c.set(off));
         let calls = plan.kc_calls();
@@ -853,6 +854,17 @@ fn kc_cached_keys_are_the_computed_ones() {
         sources.iter().any(|&(_, src)| src),
         "no local split names its source: {sources:?}"
     );
+    // An instance kind's bus is its block's: a group with one, its shape held, names no source.
+    assert!(
+        !instances.is_empty(),
+        "a group with a held instance-kind table"
+    );
+    for (g, src) in &instances {
+        assert!(
+            src.is_none(),
+            "group {g} (an instance kind) names a source: {src:?}"
+        );
+    }
     assert!(!computed.is_empty(), "an admitted K / C group");
     for taken in [&first, &second] {
         assert_eq!(taken.len(), computed.len(), "the same admitted groups");

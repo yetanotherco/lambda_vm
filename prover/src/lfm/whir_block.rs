@@ -2051,26 +2051,10 @@ impl WhirBlockPlan {
             })
             .collect();
         // A split's bus source ([`ClassSrc`]): every table of its first group takes its bus from
-        // its release entry (`shapes_for`'s rule: an entry the table holds, not an instance kind).
+        // its release entry ([`ClassSrc::of`]).
         #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
-        let class_src = |list: &[usize], buses: &[u64]| -> Option<ClassSrc> {
-            let table = s2_table.filter(|t| t.id() != 0)?;
-            let entries = list
-                .iter()
-                .map(|&t| {
-                    let name = refs[t].name();
-                    let kind = name.split(['[', ':']).next().unwrap_or(name);
-                    let (w, h) = frame.shapes[t];
-                    table
-                        .holds_bus(kind, w, h)
-                        .then(|| (kind.to_string(), w, h))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            Some(ClassSrc {
-                table: table.id(),
-                entries,
-                buses: buses.to_vec(),
-            })
+        let class_src = |list: &[usize], buses: &[u64]| {
+            ClassSrc::of(s2_table, &refs, &frame.shapes, list, buses)
         };
         #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
         let class_src = |_: &[usize], _: &[u64]| -> Option<ClassSrc> { None };
@@ -4856,7 +4840,7 @@ pub(crate) struct GroupClasses {
 
 /// The source of a split's buses when every table's bus is its release entry's (the release
 /// shape table's `holds_bus`, the table taken by its process identity
-/// [`super::lean_plan::ShapeTable::id`]): the shape table, each table's (kind, width, height)
+/// [`lean_plan::ShapeTable::id`]): the shape table, each table's (kind, width, height)
 /// entry in group order, and the local bus ids the split filters on. Each class's members, plan
 /// and buses are a function of these alone (the members' statements and buses are the entries'),
 /// so the classifier caches the classes' bus decisions on it.
@@ -4865,6 +4849,40 @@ pub(crate) struct ClassSrc {
     pub(crate) table: u64,
     pub(crate) entries: Vec<(String, usize, usize)>,
     pub(crate) buses: Vec<u64>,
+}
+
+impl ClassSrc {
+    /// The bus source of a split over the tables `list` (AIR indices, group order) under the
+    /// local bus ids `buses`: `Some` exactly when the shape table `table` (an identified one)
+    /// gives every table its bus from its entry, [`lean_plan::ShapeTable::shapes_for`]'s
+    /// rule (an entry it holds, of a kind that is not an instance kind: `holds_bus`); an instance
+    /// kind's bus carries its own block's constants, so a split with one names no source.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn of(
+        table: Option<&lean_plan::ShapeTable>,
+        refs: &[&DynAir<'_>],
+        shapes: &[(usize, usize)],
+        list: &[usize],
+        buses: &[u64],
+    ) -> Option<Self> {
+        let table = table.filter(|t| t.id() != 0)?;
+        let entries = list
+            .iter()
+            .map(|&t| {
+                let name = refs[t].name();
+                let kind = name.split(['[', ':']).next().unwrap_or(name);
+                let (w, h) = shapes[t];
+                table
+                    .holds_bus(kind, w, h)
+                    .then(|| (kind.to_string(), w, h))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            table: table.id(),
+            entries,
+            buses: buses.to_vec(),
+        })
+    }
 }
 
 impl GroupClasses {

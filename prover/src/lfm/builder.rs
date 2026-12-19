@@ -319,6 +319,10 @@ pub struct LfmBuilder {
     /// address. Empty when the pool is sparse; dropped on any pool change after the close.
     closed_words: Vec<[u64; 4]>,
     closed_lo: u64,
+    /// [`Self::closed_pool_digest`] of the index as [`Self::index_closed_pool`] built it (read only
+    /// while the index is held).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    closed_digest: [u8; 32],
 }
 
 /// A slot of [`LfmBuilder::closed_words`] that holds no word: no canonical lane reaches `u64::MAX`.
@@ -1052,19 +1056,23 @@ impl LfmBuilder {
     /// `None` without an index (an open pool, a sparse one, or one changed after the close).
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn closed_pool_digest(&self) -> Option<[u8; 32]> {
-        if !self.pool_closed || self.closed_words.is_empty() {
-            return None;
-        }
-        let mut h = blake3::Hasher::new();
-        h.update(b"KCPOOL01");
-        h.update(&self.closed_lo.to_le_bytes());
-        h.update(&(self.closed_words.len() as u64).to_le_bytes());
-        for word in &self.closed_words {
+        (self.pool_closed && !self.closed_words.is_empty()).then_some(self.closed_digest)
+    }
+
+    /// The index's digest ([`Self::closed_pool_digest`]): BLAKE3 of its first address, its length
+    /// and its word at every address, taken once when the index is built.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    fn closed_index_digest(lo: u64, words: &[[u64; 4]]) -> [u8; 32] {
+        let mut bytes = Vec::with_capacity(24 + 32 * words.len());
+        bytes.extend_from_slice(b"KCPOOL01");
+        bytes.extend_from_slice(&lo.to_le_bytes());
+        bytes.extend_from_slice(&(words.len() as u64).to_le_bytes());
+        for word in words {
             for lane in word {
-                h.update(&lane.to_le_bytes());
+                bytes.extend_from_slice(&lane.to_le_bytes());
             }
         }
-        Some(*h.finalize().as_bytes())
+        *blake3::hash(&bytes).as_bytes()
     }
 
     /// [`Self::closed_words`] from the pool: every word at its address, when the addresses are
@@ -1089,6 +1097,10 @@ impl LfmBuilder {
                 return;
             }
             *slot = *word;
+        }
+        #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+        {
+            self.closed_digest = Self::closed_index_digest(lo, &words);
         }
         self.closed_words = words;
         self.closed_lo = lo;
