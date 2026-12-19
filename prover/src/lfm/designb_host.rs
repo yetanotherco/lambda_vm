@@ -4258,6 +4258,9 @@ pub(crate) mod tests {
     thread_local! {
         /// [`synth_full`] states the two-card form ([`two_card_groups`]).
         static TWO_CARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// [`synth_full`]'s slot planner closes the KECCAK_RND tables past its full K groups as
+        /// one short K group, as the prover's stream does ([`Spec::StreamK`]).
+        static STREAM_K: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Two cards: the group holding DECODE in the order the two-card files state their terminal
@@ -4377,7 +4380,8 @@ pub(crate) mod tests {
                             // Route 2's slot planner: full K / C / E groups, packed tail groups, the
                             // page group; groups in the canonical class order.
                             use crate::block_whir::slot_plan::{
-                                CAP, CLASS_ORDER, MAXP, Tab, class_of, kind_of, pack_rest, split,
+                                CAP, CLASS_ORDER, FULL, MAXP, Tab, class_of, kind_of, pack_rest,
+                                split,
                             };
                             let tabs: Vec<Tab> = (0..shapes.len())
                                 .map(|i| Tab {
@@ -4387,7 +4391,22 @@ pub(crate) mod tests {
                                     vars: shapes[i].1,
                                 })
                                 .collect();
-                            let (_, rest, full_groups) = split(&tabs);
+                            let (_, mut rest, mut full_groups) = split(&tabs);
+                            if STREAM_K.with(|t| t.get()) {
+                                // The prover's stream: KECCAK_RND tables in statement order, five a
+                                // K group, the last one short (1 to 4 tables, its closer after).
+                                let short: Vec<Tab> = rest
+                                    .iter()
+                                    .filter(|t| t.kind == "KECCAK_RND" && t.vars == FULL[0].2)
+                                    .cloned()
+                                    .collect();
+                                if !short.is_empty() {
+                                    rest.retain(|t| {
+                                        !(t.kind == "KECCAK_RND" && t.vars == FULL[0].2)
+                                    });
+                                    full_groups.push(short);
+                                }
+                            }
                             let (tail, pages) = pack_rest(&rest, CAP, MAXP).expect("the slot plan");
                             let mut gs: Vec<Vec<u32>> = full_groups
                                 .iter()
@@ -4780,6 +4799,9 @@ pub(crate) mod tests {
         /// The two-card form of a spec: its page group as the terminal range states it, the
         /// default two-card leaf map, both range leaves emitted.
         Two(Box<Spec>),
+        /// A [`Spec::Slot`] whose KECCAK_RND tables past the full K groups close as one short K
+        /// group (the prover's stream), not packed into tail groups.
+        StreamK(Box<Spec>),
         /// `kind` at `h` beside the small base mix; `alone`: in a group of its own.
         Kind {
             kind: &'static str,
@@ -4840,6 +4862,12 @@ pub(crate) mod tests {
                 TWO_CARD.with(|t| t.set(true));
                 let st = spec_statement(elf, inner);
                 TWO_CARD.with(|t| t.set(false));
+                st
+            }
+            Spec::StreamK(ref inner) => {
+                STREAM_K.with(|t| t.set(true));
+                let st = spec_statement(elf, inner);
+                STREAM_K.with(|t| t.set(false));
                 st
             }
             Spec::Kind { kind, h, alone } => {
@@ -5051,6 +5079,28 @@ pub(crate) mod tests {
                             runtime,
                             private,
                         });
+                    }
+                }
+            }
+        }
+        // The short K group as the prover's stream closes it (the manifest, not seen blocks):
+        // every short count 1..K (K = a full group's tables; the closer LOCAL_BYTES is one fixed
+        // shape), after 0, 1 or 2 full groups, both release prologues.
+        let k_full = crate::block_whir::slot_plan::FULL[0].1;
+        for short in 1..k_full {
+            for full in 0..=2 {
+                for (cpu, ecdas) in [(24, 0), (13, 3)] {
+                    for h in [8, 20] {
+                        for (runtime, private) in [(&[][..], 0usize), (&[16u64, 3][..], 21)] {
+                            v.push(Spec::StreamK(Box::new(Spec::Slot {
+                                cpu,
+                                krnd: full * k_full + short,
+                                ecdas,
+                                h,
+                                runtime,
+                                private,
+                            })));
+                        }
                     }
                 }
             }
