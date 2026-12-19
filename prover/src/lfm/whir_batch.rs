@@ -781,7 +781,7 @@ fn emit_argue_rest_body(
     fn body_pair(p: Option<PairWires<'_>>) -> Option<Pair<'_, LfmBuilder, BusShapes<'_>>> {
         p.map(|p| Pair {
             claim: p.claim,
-            bus: BusShapes(p.bus, None),
+            bus: BusShapes(p.bus, None, None),
             z: p.z,
             alpha_powers: p.alpha_powers,
         })
@@ -1949,18 +1949,14 @@ pub(crate) fn emit_batched_walk_classed(
         let (body_plan, body_reduces) = body_argue_parts(plan, true, &reduces);
         let ladder_plan = ladder_plan(&global.plan, ladder, cap);
         let globals: Vec<Option<(usize, BusShapes<'_>)>> = (0..n)
-            .map(|t| {
-                global
-                    .member(t)
-                    .map(|k| (k, BusShapes(&global.buses[k], None)))
-            })
+            .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k], None, None))))
             .collect();
         let local_buses: Vec<Option<BusShapes<'_>>> = (0..n)
             .map(|t| {
                 local
                     .class
                     .member(t)
-                    .map(|k| BusShapes(&local.class.buses[k], None))
+                    .map(|k| BusShapes(&local.class.buses[k], None, None))
             })
             .collect();
         let walk = kc_body::argue::emit_batched_walk_classed(
@@ -2111,7 +2107,7 @@ pub(crate) fn emit_batched_walk(
         let reduces = store.reduces();
         let (body_plan, body_reduces) = body_argue_parts(plan, false, &reduces);
         let ladder_plan = ladder_plan(plan, ladder, cap);
-        let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus, None)).collect();
+        let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus, None, None)).collect();
         let walk = kc_body::argue::emit_batched_walk(
             b,
             transcript,
@@ -2306,18 +2302,14 @@ pub(crate) fn emit_walk_segment_classed(
     let argue_plan = body_plan(plan, true);
     let ladder_plan = ladder_plan(&global.plan, ladder, cap);
     let globals: Vec<Option<(usize, BusShapes<'_>)>> = (0..n)
-        .map(|t| {
-            global
-                .member(t)
-                .map(|k| (k, BusShapes(&global.buses[k], None)))
-        })
+        .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k], None, None))))
         .collect();
     let local_buses: Vec<Option<BusShapes<'_>>> = (0..n)
         .map(|t| {
             local
                 .class
                 .member(t)
-                .map(|k| BusShapes(&local.class.buses[k], None))
+                .map(|k| BusShapes(&local.class.buses[k], None, None))
         })
         .collect();
     let powers = local
@@ -2381,7 +2373,7 @@ pub(crate) fn emit_walk_segment(
     let words = segment_words(shapes, plan, plan, ladder);
     let argue_plan = body_plan(plan, false);
     let ladder_plan = ladder_plan(plan, ladder, cap);
-    let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus, None)).collect();
+    let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus, None, None)).collect();
     let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
     let walk = kc_body::argue::emit_walk_segment(
         b,
@@ -2440,6 +2432,7 @@ pub(crate) fn emit_kc_body(
     opening: kc_body::stacked::OpeningPlan<crate::tables::types::FE>,
     (roots, answers): (&[super::builder::Cell], &[Ext]),
     rows: Option<&super::whir_block::KcRows>,
+    keyed: Option<&super::whir_bus::KeyBuses>,
     stages: &mut impl kc_body::block::BodyProbe<LfmBuilder>,
 ) -> (super::whir_epoch::TableWalk, Ext) {
     use super::whir_bus::BusShapes;
@@ -2467,7 +2460,13 @@ pub(crate) fn emit_kc_body(
             buses = shapes
                 .iter()
                 .enumerate()
-                .map(|(t, s)| BusShapes(s.bus, rows.map(|r| &r.own[t][..])))
+                .map(|(t, s)| {
+                    BusShapes(
+                        s.bus,
+                        rows.map(|r| &r.own[t][..]),
+                        keyed.map(|k| &k.own[t][..]),
+                    )
+                })
                 .collect();
             kc_body::block::KcWalk::Plain { buses: &buses }
         }
@@ -2484,7 +2483,11 @@ pub(crate) fn emit_kc_body(
                     global.member(t).map(|k| {
                         (
                             k,
-                            BusShapes(&global.buses[k], rows.map(|r| &r.global[k][..])),
+                            BusShapes(
+                                &global.buses[k],
+                                rows.map(|r| &r.global[k][..]),
+                                keyed.map(|x| &x.global[k][..]),
+                            ),
                         )
                     })
                 })
@@ -2493,7 +2496,13 @@ pub(crate) fn emit_kc_body(
                 .map(|t| {
                     local
                         .member(t)
-                        .map(|k| BusShapes(&local.buses[k], rows.map(|r| &r.local[k][..])))
+                        .map(|k| {
+                            BusShapes(
+                                &local.buses[k],
+                                rows.map(|r| &r.local[k][..]),
+                                keyed.map(|x| &x.local[k][..]),
+                            )
+                        })
                 })
                 .collect();
             kc_body::block::KcWalk::Local(Box::new(kc_body::block::KcLocal {

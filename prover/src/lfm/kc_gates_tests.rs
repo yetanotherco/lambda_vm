@@ -731,7 +731,7 @@ fn kc_fixture_plan() -> super::whir_block::WhirBlockPlan {
 #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
 #[test]
 fn kc_bodies_match_the_legacy_ones() {
-    use super::whir_block::{KC_DECODED, KC_LEGACY, words_tests};
+    use super::whir_block::{KC_AFF_FLIP, KC_DECODED, KC_LEGACY, words_tests};
     let mut classes = Vec::new();
     for plan in [
         kc_fixture_plan(),
@@ -765,6 +765,18 @@ fn kc_bodies_match_the_legacy_ones() {
                 a.2.len(),
                 b.2.len(),
                 first.map(|i| (&a.2[i], &b.2[i]))
+            );
+        }
+        // The decoded arm's affine branches are its key's: one flipped unit flag moves its body.
+        if !new.is_empty() {
+            KC_DECODED.with(|d| d.set(true));
+            KC_AFF_FLIP.with(|f| f.set(true));
+            let flipped = plan.kc_bodies();
+            KC_AFF_FLIP.with(|f| f.set(false));
+            KC_DECODED.with(|d| d.set(false));
+            assert!(
+                flipped.as_ref() != Ok(&new),
+                "a K / C body ignores its key's affine decisions"
             );
         }
         classes.extend(old.iter().map(|body| body.0));
@@ -837,10 +849,7 @@ fn kc_key_holds_the_body_config() {
             assert_eq!(head.layout.n_stack(), layout.n_stack());
             assert_eq!((head.digest_words, head.ladder_cap), (dw, cap));
             assert_eq!(head.tables.len(), tables);
-            assert!(
-                decode_head(&key.as_bytes()[..64]).is_none(),
-                "a cut head decodes"
-            );
+            assert!(decode_head(&key.as_bytes()[..64]).is_none(), "a cut head decodes");
             // A malformed section is refused: cut short, or with a byte too many.
             assert!(decode_config_in(&section[..section.len() - 1]).is_none());
             assert!(decode_config_in(&[section, &[0]].concat()).is_none());
@@ -1030,13 +1039,8 @@ fn kc_bodies_take_their_keys_pool_rows() {
         words_tests::default_level_1_fixture_plan(),
     ] {
         for (g, class, asks) in plan.kc_body_asks().expect("the closed block emits") {
-            println!(
-                "KC ASKS group {g} {class}: pool / release / fresh / code held / code lacked {asks:?}"
-            );
-            assert_eq!(
-                asks[0], 0,
-                "group {g}: a {class} body left a request to the pool"
-            );
+            println!("KC ASKS group {g} {class}: pool / release / fresh / code held / code lacked {asks:?}");
+            assert_eq!(asks[0], 0, "group {g}: a {class} body left a request to the pool");
             decided += asks[1] + asks[2];
             release += asks[1];
         }
@@ -1079,8 +1083,5 @@ fn kc_bodies_take_their_keys_pool_rows() {
         );
     }
     assert!(seen >= 2, "admitted K / C groups: {seen}");
-    assert!(
-        decided > 0 && release > 0,
-        "decided requests {decided}, release rows {release}"
-    );
+    assert!(decided > 0 && release > 0, "decided requests {decided}, release rows {release}");
 }
