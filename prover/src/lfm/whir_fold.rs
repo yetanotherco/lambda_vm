@@ -73,16 +73,7 @@ pub fn emit_fold_coset_lean(
     use kc_body::ConstUse::Pool;
     // `x_0⁻¹ = g^(−p)`, from the index's bits against the inverse factors `g^(−2^i)` (by
     // squaring the one before: one squaring a bit, not a power each).
-    let generator_inv = domain
-        .generator()
-        .inv()
-        .expect("a domain generator is nonzero");
-    let mut factors: Vec<FE> = Vec::with_capacity(index_bits.len());
-    let mut f = generator_inv;
-    for _ in 0..index_bits.len() {
-        factors.push(f);
-        f = f.square();
-    }
+    let factors = fold_point_factors(domain, index_bits.len());
     let levels = prepared.half_alphas.len();
     kc_body::fold::emit_fold_coset_lean(
         b,
@@ -94,6 +85,22 @@ pub fn emit_fold_coset_lean(
         prepared.half,
         coset_strides(domain, levels).map(Pool),
     )
+}
+
+/// The lean fold's point factors `g^(−2^i)`, `i < bits`, by squaring the one before (one
+/// squaring a bit, not a power each): program constants of the domain.
+pub(crate) fn fold_point_factors(domain: &Domain<GoldilocksField>, bits: usize) -> Vec<FE> {
+    let generator_inv = domain
+        .generator()
+        .inv()
+        .expect("a domain generator is nonzero");
+    let mut factors: Vec<FE> = Vec::with_capacity(bits);
+    let mut f = generator_inv;
+    for _ in 0..bits {
+        factors.push(f);
+        f = f.square();
+    }
+    factors
 }
 
 /// [`emit_fold_coset_lean`] from its point `x_0⁻¹` already computed (a cell): the levels'
@@ -120,7 +127,10 @@ pub(crate) fn emit_fold_coset_lean_at(
 /// The lean fold's slot constants `η^(−t)` (`t ≥ 1`), level by level: each level's stride is
 /// its domain's generator to the domain's size over the level's values, inverted, and a level's
 /// domain is the one before squared. Program constants, computed as the body reads them.
-fn coset_strides(domain: &Domain<GoldilocksField>, levels: usize) -> impl Iterator<Item = FE> {
+pub(crate) fn coset_strides(
+    domain: &Domain<GoldilocksField>,
+    levels: usize,
+) -> impl Iterator<Item = FE> {
     let mut d = domain.clone();
     (0..levels).flat_map(move |level| {
         if level > 0 {

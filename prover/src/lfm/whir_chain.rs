@@ -109,54 +109,23 @@ use super::word::{LfmWord, ext_word};
 pub(crate) const SUMCHECK_DEGREE: usize = 2;
 
 /// One query's opening against one tree: the block, and its authentication
-/// path.
-pub struct QueryOpening<'a> {
-    pub values: BlockValues<'a>,
-    pub siblings: Siblings<'a>,
-}
+/// path ([`kc_body::open::QueryOpening`]).
+pub type QueryOpening<'a> = kc_body::open::QueryOpening<'a, LfmBuilder>;
 
 /// A round's nonce wires, one per slot the arena carries
 /// ([`ChainShape::carries`]). A slot is read only when its grind spends bits,
 /// and every such slot is carried, so `None` is a slot nothing reads. Under
 /// [`NonceLayout::Three`] all three are hinted and the unspent ones (zero bits,
 /// and the out-of-domain one on the last round) are not read.
-#[derive(Clone, Copy)]
-pub struct RoundNonces {
-    pub folding: Option<Felt>,
-    pub ood: Option<Felt>,
-    pub query: Option<Felt>,
-}
+/// ([`kc_body::chain::RoundNonces`]).
+pub type RoundNonces = kc_body::chain::RoundNonces<Felt>;
 
-/// One round of the chain, as wires.
-pub struct ChainRoundWires<'a> {
-    /// `k_r` sumcheck rounds, each carrying `SUMCHECK_DEGREE` evaluations.
-    pub sumcheck: &'a [Vec<Ext>],
-    /// The successor's root, in the builder's digest width. `None` on the
-    /// last round, where the folded message is a constant and `final_value` is
-    /// sent instead.
-    pub next_root: Option<WrapDigest>,
-    /// The successor's value at the out-of-domain point. `None` on the last
-    /// round.
-    pub ood_value: Option<Ext>,
-    pub nonces: RoundNonces,
-    /// Per query: the block of the current codeword that folds onto the query.
-    /// A grouped round 0 holds one block a tree, query-major
-    /// (`num_queries · trees`, [`ChainShape::trees_at`]).
-    pub current: &'a [QueryOpening<'a>],
-    /// Per query: the successor block holding the folded value. Empty on the
-    /// last round.
-    pub next: &'a [QueryOpening<'a>],
-    /// The current tree's Merkle cap, when this round OWNS it: round 0 with
-    /// `caps[0] > 0` — a grouped round 0's trees' caps, in tree order. Empty
-    /// otherwise (W1; a later round's current tree was authenticated as the
-    /// round before's successor).
-    pub current_cap: &'a [WrapDigest],
-    /// The successor tree's Merkle cap, when it has one (`caps[r + 1] > 0`).
-    pub next_cap: &'a [WrapDigest],
-    /// The final-polynomial round's sent polynomial, its `2^rem` hypercube
-    /// values ([`ChainShape::final_at`]); empty at every other round.
-    pub final_poly: &'a [Ext],
-}
+/// One round of the chain, as wires ([`kc_body::chain::ChainRoundWires`]): its sumcheck
+/// messages, the successor's root and out-of-domain value (none on the last round), its nonces,
+/// each query's current block (a grouped round 0: one a tree, query-major), the successor blocks
+/// (never read under the round form), the caps this round owns (round 0's trees', or the
+/// successor's when it has one) and the final round's sent polynomial.
+pub type ChainRoundWires<'a> = kc_body::chain::ChainRoundWires<'a, LfmBuilder>;
 
 /// The shape of one chain: everything the closed forms below are a function of.
 ///
@@ -935,9 +904,267 @@ pub fn emit_verify_grouped(
 
 /// [`emit_verify_weighted`] and [`emit_verify_grouped`]: one chain over
 /// `roots.len() = shape.trees` polynomials. At one polynomial every row it
-/// emits, and their order, are [`emit_verify_weighted`]'s as they were.
+/// emits, and their order, are [`emit_verify_weighted`]'s as they were. The
+/// value-blind body's ([`kc_body::chain::emit_chain`]) over the chain's plan
+/// ([`chain_plan`]: its structure and domain constants, left to the pool);
+/// the 160-bit suite (BLAKE2b) keeps the emitter's own form.
 #[allow(clippy::too_many_arguments)]
 fn emit_chain(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    rounds: &[ChainRoundWires<'_>],
+    roots: &[RootLanes],
+    final_value: Ext,
+    y: Ext,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    weight_at: impl FnOnce(&mut LfmBuilder, &[Ext], &[Ext]) -> Ext,
+) {
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    return legacy_emit_chain(
+        b,
+        transcript,
+        rounds,
+        roots,
+        final_value,
+        y,
+        shape,
+        domain,
+        weight_at,
+    );
+    #[allow(unreachable_code)]
+    {
+        let plan = chain_plan(b, shape, domain);
+        let roots: Vec<kc_body::open::RootLanes<Felt>> = roots.iter().map(root_words).collect();
+        kc_body::chain::emit_chain(
+            b,
+            transcript,
+            &mut ChainHooks,
+            &plan,
+            rounds,
+            &roots,
+            final_value,
+            y,
+            weight_at,
+        );
+    }
+}
+
+/// A BLAKE3 root's two words of lanes.
+fn root_words(root: &RootLanes) -> kc_body::open::RootLanes<Felt> {
+    let w = root.words();
+    assert_eq!(w.len(), 2, "a BLAKE3 root is two words");
+    [w[0], w[1]]
+}
+
+/// The value-blind chain's plan ([`kc_body::chain::ChainPlan`]): each round's structure from
+/// `shape`, and its domain constants from `domain` stepped as the host steps it (folded `k`
+/// times, or shrunk into the successor's), each constant left to the pool. The cap check's
+/// lowering and the joint leaf's prefix are the builder's and the shape's.
+pub(crate) fn chain_plan(
+    b: &LfmBuilder,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+) -> kc_body::chain::ChainPlan<FE> {
+    use kc_body::ConstUse::Pool;
+    use kc_body::chain::{RoundConsts, RoundPlan};
+    let n = shape.rounds();
+    let mut rounds = Vec::with_capacity(n);
+    let mut consts = Vec::with_capacity(n);
+    let mut current = domain.clone();
+    for r in 0..n {
+        let k = shape.schedule[r];
+        let mut next = current.clone();
+        for _ in 0..k {
+            next = next
+                .squared()
+                .expect("the schedule never folds past the domain");
+        }
+        let successor = {
+            let mut d = current.clone();
+            for _ in 0..shape.shrink(r) {
+                d = d
+                    .squared()
+                    .expect("the schedule never shrinks past the domain");
+            }
+            d
+        };
+        let depth = shape.current_depth(r);
+        let queried = shape.queried(r);
+        let final_vars = shape.final_vars_at(r);
+        let has_next = shape.next_depth(r).is_some();
+        rounds.push(RoundPlan {
+            k,
+            messages: shape.messages(r),
+            queried,
+            final_vars,
+            has_next,
+            depth,
+            trees: shape.trees_at(r),
+            queries: shape.queries(r),
+            cap: shape.caps[r],
+            reversed_walk: r == 0 && shape.leaves == LeafOrder::Coset,
+        });
+        let points = has_next || final_vars.is_some();
+        if queried && has_next {
+            assert_eq!(
+                next.log_size(),
+                depth,
+                "round {r}: the queries' points live on the folded domain"
+            );
+        }
+        consts.push(if queried {
+            RoundConsts {
+                fold_factors: super::whir_fold::fold_point_factors(&current, depth)
+                    .into_iter()
+                    .map(Pool)
+                    .collect(),
+                fold_strides: super::whir_fold::coset_strides(&current, k)
+                    .map(Pool)
+                    .collect(),
+                point_factors: if points {
+                    let omega = *next.generator();
+                    (0..depth).map(|i| Pool(omega.pow(1u64 << i))).collect()
+                } else {
+                    Vec::new()
+                },
+                successor_log: successor.log_size(),
+            }
+        } else {
+            RoundConsts {
+                fold_factors: Vec::new(),
+                fold_strides: Vec::new(),
+                point_factors: Vec::new(),
+                successor_log: successor.log_size(),
+            }
+        });
+        current = if !queried || final_vars.is_some() {
+            next
+        } else {
+            successor
+        };
+    }
+    let joint = shape.joint().then(|| {
+        assert_eq!(
+            b.wrap_hash(),
+            WrapHash::Blake3,
+            "a joint leaf hashes under the BLAKE3 leaf"
+        );
+        let per_block = 1usize << shape.schedule[0];
+        kc_body::open::JointLeaf {
+            blocks: shape.trees,
+            per_block,
+            midstate: crypto::merkle_tree::backends::blake3_joint::joint_leaf_midstate(
+                shape.trees as u64,
+                per_block as u64,
+                super::whir_open::BYTES_PER_BASE as u64,
+            ),
+        }
+    });
+    kc_body::chain::ChainPlan {
+        rounds,
+        consts,
+        trees: shape.trees,
+        index_vars: shape.index_vars(),
+        chain_vars: shape.chain_vars(),
+        grind: shape.grind,
+        ext_degree: crate::tables::types::EXT_DEGREE,
+        cap_mode: match super::merkle_cap::mode(b) {
+            super::merkle_cap::CapMux::Plain => kc_body::open::CapMode::Plain,
+            super::merkle_cap::CapMux::Packed => kc_body::open::CapMode::Packed,
+            super::merkle_cap::CapMux::Indexed => kc_body::open::CapMode::Indexed,
+        },
+        joint,
+        one: Pool(FE::one()),
+    }
+}
+
+/// The chain's test hooks at their places in the value-blind body
+/// ([`kc_body::chain::ChainProbe`]): [`onechain_steps`], [`chain_draws`] and the census notes,
+/// recording only, nothing outside test builds.
+pub(crate) struct ChainHooks;
+
+impl kc_body::chain::ChainProbe<LfmBuilder> for ChainHooks {
+    #[inline(always)]
+    fn step(&mut self, _b: &LfmBuilder, _step: kc_body::chain::Step) {
+        #[cfg(test)]
+        {
+            use kc_body::chain::Step as S;
+            use onechain_steps::Step;
+            let step = match _step {
+                S::RootCaps => Step::RootCaps,
+                S::Sumcheck { round } => Step::Sumcheck { round },
+                S::Ood { round } => Step::Ood { round },
+                S::Opening { round, query, tree } => Step::Opening { round, query, tree },
+                S::Fold { round, query } => Step::Fold { round, query },
+                S::Final => Step::Final,
+            };
+            onechain_steps::mark(_b, step);
+        }
+    }
+    #[inline(always)]
+    fn ext(&mut self, _e: Ext) {
+        #[cfg(test)]
+        chain_draws::ext(_e);
+    }
+    #[inline(always)]
+    fn index(&mut self, _bits: &[Bit]) {
+        #[cfg(test)]
+        chain_draws::index(_bits);
+    }
+    #[inline(always)]
+    fn ood_domain(&mut self, _log_size: usize) {
+        #[cfg(test)]
+        chain_draws::ood_domain(_log_size);
+    }
+    #[inline(always)]
+    fn closing(&mut self, _claim: Ext, _weight: Ext) {
+        #[cfg(test)]
+        chain_draws::closing(_claim, _weight);
+    }
+    #[inline(always)]
+    fn shift_claims(&mut self, r: usize, queries: usize, depth: usize, next: usize, vars: usize) {
+        super::builder::census_hook::note(|| {
+            format!("shift r{r} q{queries} depth{depth} next{next} vars{vars}")
+        });
+    }
+    #[inline(always)]
+    fn shift_weight(&mut self, shift: &[(Ext, Vec<Felt>, usize)], alphas: usize) {
+        if let Some(first) = shift.iter().map(|(_, _, bound)| *bound).min() {
+            super::builder::census_hook::note(|| {
+                let points: Vec<usize> = shift.iter().map(|(_, p, _)| p.len()).collect();
+                format!(
+                    "shiftw claims{} first{first} alphas{alphas} points{points:?}",
+                    shift.len()
+                )
+            });
+        }
+    }
+}
+
+/// The chain's transcript is the WHIR transcript as it stands (forked or live).
+impl kc_body::chain::ChainTranscript<LfmBuilder> for WhirTranscript {
+    fn absorb_ext(&mut self, b: &mut LfmBuilder, value: Ext) {
+        WhirTranscript::absorb_ext(self, b, value)
+    }
+    fn sample_ext(&mut self, b: &mut LfmBuilder) -> Ext {
+        WhirTranscript::sample_ext(self, b)
+    }
+    fn absorb_digest_lanes(&mut self, b: &mut LfmBuilder, lanes: &[[Felt; 4]]) {
+        WhirTranscript::absorb_digest_lanes(self, b, lanes)
+    }
+    fn sample_index(&mut self, b: &mut LfmBuilder, nbits: usize) -> Vec<Bit> {
+        self.sample_u64_pow2(b, nbits)
+    }
+    fn grind(&mut self, b: &mut LfmBuilder, bits: u8, nonce: Felt) {
+        emit_grind_check(b, self, bits, nonce)
+    }
+}
+
+/// The pre-port emitter: the 160-bit suite's (BLAKE2b) form, and the stage-2 test oracle.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+#[allow(clippy::too_many_arguments)]
+fn legacy_emit_chain(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
     rounds: &[ChainRoundWires<'_>],
@@ -1479,6 +1706,7 @@ fn emit_combine(b: &mut LfmBuilder, eqs: &[Ext], blocks: &[QueryOpening<'_>]) ->
 /// carries every slot of nonzero bits under either layout; a missing one is a
 /// wire walk that disagrees with the shape it was built from, refused here at
 /// emit time rather than emitted as a grind that checks nothing.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 fn emit_spent_grind(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -1497,6 +1725,7 @@ fn emit_spent_grind(
 /// height is 0 (today's emission, unchanged), else against its cap, hinted as
 /// `cap` and authenticated against the root lanes HERE — the one place a
 /// tree's [`CapCells`] are made.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 fn tree_auth(
     b: &mut LfmBuilder,
     cap_height: usize,
@@ -1578,6 +1807,7 @@ pub fn emit_final_check(b: &mut LfmBuilder, claim: Ext, weight: Ext, final_value
 /// wire to arrive on. The trees' blocks are combined with `eqs` and folded as
 /// one block.
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 fn emit_query_phase(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -2815,6 +3045,124 @@ fn legacy_emit_shift_weight(
 mod kc_port_tests {
     use super::*;
     use crate::tables::types::{FE, GoldilocksExtension};
+
+    /// One chain's emission on a lean BLAKE3 builder under the cap lowering `mux`: its hinted
+    /// inputs (`z` over every chain variable, `y`, each round-0 root, the final value, the
+    /// rounds), then the chain, the legacy emitter's or the value-blind body's. Its instructions,
+    /// scope marks, check marks and draws.
+    fn emit_chain_as(
+        shape: &ChainShape,
+        mux: super::super::merkle_cap::CapMux,
+        legacy: bool,
+    ) -> String {
+        use super::super::builder::census_hook;
+        census_hook::ON.with(|o| o.set(true));
+        census_hook::N.with(|n| n.set(0));
+        census_hook::MARKS.with(|m| m.borrow_mut().clear());
+        super::super::merkle_cap::CAP_MUX_OVERRIDE.with(|o| o.set(Some(mux)));
+        let mut b = LfmBuilder::new()
+            .with_wrap_hash(WrapHash::Blake3)
+            .with_b3_lean(true);
+        let vars = shape.chain_vars();
+        let trees = shape.trees_at(0);
+        let head = (vars + 2 + 2 * trees) as u32;
+        let total = head
+            + (0..shape.rounds())
+                .map(|r| round_words(shape, r))
+                .sum::<u32>();
+        let arena = b.declare_arena(total);
+        let mut transcript = WhirTranscript::for_builder(&mut b);
+        let z: Vec<Ext> = (0..vars)
+            .map(|i| b.hint_word(arena, i as u32).as_ext())
+            .collect();
+        let mut at = vars as u32;
+        let y = b.hint_word(arena, at).as_ext();
+        at += 1;
+        let roots: Vec<RootLanes> = (0..trees)
+            .map(|_| {
+                let r0 = b.hint_word(arena, at);
+                let r1 = b.hint_word(arena, at + 1);
+                at += 2;
+                RootLanes::unpack(&mut b, WrapDigest::from_pair(r0, r1))
+            })
+            .collect();
+        let final_value = b.hint_word(arena, at).as_ext();
+        let storage = RoundStorage::hint(&mut b, arena, head, shape);
+        let (current, next) = storage.openings();
+        let wires = storage.wires(&current, &next);
+        let domain = Domain::<GoldilocksField>::new(shape.domain_log[0]).expect("the first domain");
+        let weight_at = |b: &mut LfmBuilder, alphas: &[Ext], eqs: &[Ext]| {
+            let w = super::super::whir_poly::emit_eq_eval(b, &z, alphas);
+            eqs.iter().fold(w, |acc, e| b.emul(acc, *e))
+        };
+        let (((), draws), steps) = onechain_steps::record(|| {
+            chain_draws::record(|| {
+                if legacy {
+                    legacy_emit_chain(
+                        &mut b,
+                        &mut transcript,
+                        &wires,
+                        &roots,
+                        final_value,
+                        y,
+                        shape,
+                        &domain,
+                        weight_at,
+                    )
+                } else {
+                    emit_chain(
+                        &mut b,
+                        &mut transcript,
+                        &wires,
+                        &roots,
+                        final_value,
+                        y,
+                        shape,
+                        &domain,
+                        weight_at,
+                    )
+                }
+            })
+        });
+        super::super::merkle_cap::CAP_MUX_OVERRIDE.with(|o| o.set(None));
+        census_hook::ON.with(|o| o.set(false));
+        let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        format!("{:?} {marks:?} {steps:?} {draws:?}", b.instrs())
+    }
+
+    /// ★ The ported chain (its sumchecks, out-of-domain claims, queries, openings, caps, joint
+    /// leaves, shift claims, final polynomial and closing) is the pre-port one instruction for
+    /// instruction, scope mark for scope mark, with its check marks and draws at the same
+    /// places: over the round-form cases (caps, coset leaves, a final polynomial, grinds), each
+    /// also as a grouped run of three (one tree a polynomial, and joint), under each cap
+    /// lowering.
+    #[test]
+    fn ported_chain_matches_the_legacy_one() {
+        use super::super::merkle_cap::CapMux;
+        use super::super::whir_b3_tests::round_form;
+        let mut shapes = Vec::new();
+        for case in round_form::cases() {
+            let cfg = round_form::config(&case);
+            shapes.push(ChainShape::for_hash(&cfg, case.n, WrapHash::Blake3));
+            for round0 in [Round0Trees::Each, Round0Trees::One] {
+                let mut grouped = cfg;
+                grouped.format.group = GroupFold::Indexed;
+                grouped.format.round0 = round0;
+                shapes.push(ChainShape::for_hash(&grouped, case.n, WrapHash::Blake3).run(3));
+            }
+        }
+        assert!(shapes.iter().any(|s| s.joint()) && shapes.iter().any(|s| s.final_at.is_some()));
+        assert!(shapes.iter().any(|s| s.caps.iter().any(|&c| c > 0)));
+        for shape in &shapes {
+            for mux in [CapMux::Plain, CapMux::Packed, CapMux::Indexed] {
+                assert_eq!(
+                    emit_chain_as(shape, mux, true),
+                    emit_chain_as(shape, mux, false),
+                    "{shape:?} under {mux:?}"
+                );
+            }
+        }
+    }
 
     /// The ported closed-form chain pieces are the pre-port ones instruction for instruction
     /// and scope mark for scope mark: the multilinear evaluation, the index `eq`s at two to five

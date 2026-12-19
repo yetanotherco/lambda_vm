@@ -9,7 +9,7 @@
 //! BLAKE3 uses binary trees and two digest words. A joint opening starts from the constant prefix
 //! midstate, derived from the chain's shape by [`emit_joint_block_leaf`].
 
-use super::builder::{Bit, Ext, Felt, LfmBuilder};
+use super::builder::{Bit, Felt, LfmBuilder};
 use super::edsl::{self, MAX_DIGEST_CELLS, WrapDigest, WrapHash};
 
 /// A tree's root, unpacked once and compared against every opening of the
@@ -80,37 +80,9 @@ const RATE_FELTS: usize = 8;
 const FELTS_PER_WORD: usize = 4;
 
 /// Preserve whether a block is base or extension. A base leaf absorbs one felt per value and an
-/// extension leaf absorbs three.
-#[derive(Clone, Copy)]
-pub enum BlockValues<'a> {
-    /// Round 0's current codeword, before any extension challenge has touched
-    /// it — `RoundOpenings::Base` on the host.
-    Base(&'a [Felt]),
-    /// Every successor block, and every current block after round 0.
-    Ext(&'a [Ext]),
-}
-
-impl BlockValues<'_> {
-    /// Values in the block: `2^k` for a fold of `k` variables.
-    pub fn len(&self) -> usize {
-        match self {
-            BlockValues::Base(v) => v.len(),
-            BlockValues::Ext(v) => v.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Base felts the leaf hashes.
-    pub fn felts(&self) -> usize {
-        match self {
-            BlockValues::Base(v) => v.len(),
-            BlockValues::Ext(v) => FELTS_PER_EXT * v.len(),
-        }
-    }
-}
+/// extension leaf absorbs three: round 0's current codeword (`RoundOpenings::Base` on the host),
+/// or every later block. The value-blind body's type ([`kc_body::open::BlockValues`]).
+pub type BlockValues<'a> = kc_body::open::BlockValues<'a, LfmBuilder>;
 
 /// INSTRUCTIONS [`emit_block_leaf`] emits over a block of `felts` felts reached
 /// through `unpacks` `Unpack` rows.
@@ -272,7 +244,7 @@ pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize)
 }
 
 /// Bytes a base value streams as in a leaf: its canonical `u64`, big-endian.
-const BYTES_PER_BASE: usize = 8;
+pub(crate) const BYTES_PER_BASE: usize = 8;
 
 /// Verify a WHIR opening using the transcript's low-to-high leaf bits and the caller's shared root
 /// lanes, in the builder's digest width. `assert_digest_eq_lanes` makes root equality a
@@ -300,12 +272,9 @@ pub fn emit_verify_opening_at(
 /// the tree's root, and its one entry point walks, muxes and compares.
 pub use super::merkle_cap::CapCells;
 
-/// An opening's authentication path as the leaf takes it.
-#[derive(Clone, Copy)]
-pub enum Siblings<'a> {
-    /// Hinted with the round's other wires, in the proof's order.
-    Child(&'a [WrapDigest]),
-}
+/// An opening's authentication path as the leaf takes it: hinted with the round's other wires,
+/// in the proof's order ([`kc_body::open::Siblings`]).
+pub type Siblings<'a> = kc_body::open::Siblings<'a, LfmBuilder>;
 
 /// How one tree's openings are authenticated in-guest: against its root
 /// lanes (no cap — today's emission, instruction for instruction), or

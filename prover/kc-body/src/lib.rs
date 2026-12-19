@@ -1,7 +1,8 @@
 //! Design B's K / C group body, value-blind by construction.
 //!
 //! Every emitter here is generic over a builder `B:` [`KcBuild`]. A wire (`B::Felt`, `B::Ext`)
-//! and a literal (`B::LitExt`) are associated types with no bound but `Copy`: generic code can
+//! and a literal (`B::LitExt`) are associated types with no bound but `Copy` (a node,
+//! `B::Digest`, also lends its words as wires): generic code can
 //! neither compare, print, convert nor read them, so a body cannot branch on an instance value,
 //! a concrete address or a pool's contents. Every structural decision the emitter used to take
 //! from a value is an input here, computed before the body runs (the classifier's key), and
@@ -22,6 +23,7 @@ pub mod cap;
 pub mod chain;
 pub mod epoch;
 pub mod fold;
+pub mod open;
 pub mod poly;
 pub mod pre;
 pub mod stacked;
@@ -75,6 +77,10 @@ pub trait KcBuild {
     /// One byte of a constant byte run (a domain tag, a label, a fork index): passed through,
     /// never read; [`KcBuild::lit_le`] packs a literal from a few of them.
     type LitByte: Copy;
+    /// A Merkle node (two words under BLAKE3): passed through; it lends its words, as wires.
+    type Digest: Copy + AsRef<[Self::Cell]>;
+    /// A lookup table of authenticated cap nodes (the lean tables' indexed read).
+    type CapTable: Copy;
 
     fn eadd(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
     fn esub(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
@@ -131,6 +137,17 @@ pub trait KcBuild {
     fn felt_ext(&mut self, f: Self::Felt) -> Self::Ext;
     /// A word cell as a base wire (no instruction).
     fn cell_felt(&mut self, c: Self::Cell) -> Self::Felt;
+    /// An extension wire as a word cell (no instruction).
+    fn ext_cell(&mut self, e: Self::Ext) -> Self::Cell;
+    /// Two words as a node (no instruction).
+    fn digest_of(&mut self, words: [Self::Cell; 2]) -> Self::Digest;
+    /// An extension wire from its coordinates (the cubic's: three, its fourth lane the shared
+    /// pooled zero).
+    fn pack_ext(&mut self, coords: &[Self::Felt]) -> Self::Ext;
+    /// A lookup table over the packed cap nodes `words` (one row a node).
+    fn cap_table(&mut self, words: &[Self::Cell]) -> Self::CapTable;
+    /// The table's node at the index `bits` (low first): one read.
+    fn cap_read(&mut self, table: Self::CapTable, bits: &[Self::Bit]) -> Self::Cell;
     /// `(bit ? r : l, bit ? l : r)`.
     fn select(&mut self, bit: Self::Bit, l: Self::Cell, r: Self::Cell) -> [Self::Cell; 2];
     /// One BLAKE3 compression on the lean tables: the digest's two words.

@@ -121,6 +121,12 @@ impl WrapDigest {
     }
 }
 
+impl AsRef<[Cell]> for WrapDigest {
+    fn as_ref(&self) -> &[Cell] {
+        self.cells()
+    }
+}
+
 impl core::ops::Deref for WrapDigest {
     type Target = [Cell];
     fn deref(&self) -> &[Cell] {

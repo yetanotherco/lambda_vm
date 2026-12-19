@@ -75,7 +75,7 @@ thread_local! {
 /// packed check (`3·(2^c − 1)` selects and three word compares against `2·(2^c − 1)` selects, a
 /// seven-row pack of the walked node and two word compares); per tree it saves the `7·2^c` rows
 /// that packed the cap's nodes.
-fn mode(b: &LfmBuilder) -> CapMux {
+pub(crate) fn mode(b: &LfmBuilder) -> CapMux {
     let named = || b.cap_mux().unwrap_or(CapMux::Packed);
     #[cfg(test)]
     let chosen = CAP_MUX_OVERRIDE

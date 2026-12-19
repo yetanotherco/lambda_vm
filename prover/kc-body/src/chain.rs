@@ -1,10 +1,15 @@
-//! The WHIR chain's closed-form pieces (the prover's `lfm::whir_chain`): the multilinear
-//! evaluation, the index `eq`s, the out-of-domain point, the shift weight and the final check.
+//! The WHIR chain (the prover's `lfm::whir_chain`): its closed-form pieces (the multilinear
+//! evaluation, the index `eq`s, the out-of-domain point, the shift weight, the final check) and
+//! the chain itself over a transcript trait ([`ChainTranscript`]): the sumchecks, the successors'
+//! out-of-domain claims, the queries' openings and folds, the shift claims and the closing.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::KcBuild;
+use crate::open::{
+    BlockValues, CapCells, CapMode, JointLeaf, QueryOpening, RootLanes, TreeAuth, words,
+};
+use crate::{Code, ConstUse, KcBuild};
 
 /// A multilinear extension's value at `point` from its `2^n` values, folding the first variable
 /// first.
@@ -171,3 +176,819 @@ pub fn emit_shift_weight<B: KcBuild>(
     b.leave("emit_shift_weight");
     weight
 }
+
+// ============================================================================
+// The chain (the prover's `whir_chain::emit_chain` and its queries)
+// ============================================================================
+
+/// The chain's view of the WHIR transcript (the caller's sponge, forked or live): every draw and
+/// absorb the chain makes, in its order.
+pub trait ChainTranscript<B: KcBuild> {
+    /// An extension value's coordinates, big-endian, in order.
+    fn absorb_ext(&mut self, b: &mut B, value: B::Ext);
+    /// One extension challenge.
+    fn sample_ext(&mut self, b: &mut B) -> B::Ext;
+    /// A node's lanes (one `[felt; 4]` a word).
+    fn absorb_digest_lanes(&mut self, b: &mut B, lanes: &[[B::Felt; 4]]);
+    /// A query index's low `nbits` bits, low first.
+    fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
+    /// A spent grind (`bits ≥ 1`): the nonce checked against the state, then absorbed.
+    fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
+}
+
+/// A check of the emitted chain, in emission order (the caller's test hooks name a refusal by
+/// it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    RootCaps,
+    Sumcheck {
+        round: usize,
+    },
+    Ood {
+        round: usize,
+    },
+    Opening {
+        round: usize,
+        query: usize,
+        tree: usize,
+    },
+    Fold {
+        round: usize,
+        query: usize,
+    },
+    Final,
+}
+
+/// The caller's recording hooks, at their places in the chain: each returns nothing and reads the
+/// builder only, so the emission is the same with or without them.
+pub trait ChainProbe<B: KcBuild> {
+    fn step(&mut self, b: &B, step: Step);
+    fn ext(&mut self, e: B::Ext);
+    fn index(&mut self, bits: &[B::Bit]);
+    fn ood_domain(&mut self, log_size: usize);
+    fn closing(&mut self, claim: B::Ext, weight: B::Ext);
+    fn shift_claims(
+        &mut self,
+        round: usize,
+        queries: usize,
+        depth: usize,
+        next: usize,
+        vars: usize,
+    );
+    fn shift_weight(&mut self, shift: &[ShiftClaim<B::Ext, B::Felt>], alphas: usize);
+}
+
+/// A round's nonce wires (`None`: a slot nothing reads).
+pub struct RoundNonces<F> {
+    pub folding: Option<F>,
+    pub ood: Option<F>,
+    pub query: Option<F>,
+}
+
+impl<F: Copy> Clone for RoundNonces<F> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F: Copy> Copy for RoundNonces<F> {}
+
+/// One round of the chain, as wires.
+pub struct ChainRoundWires<'a, B: KcBuild> {
+    /// The round's sumcheck messages, each its evaluations.
+    pub sumcheck: &'a [Vec<B::Ext>],
+    /// The successor's root (`None` on a round with no successor).
+    pub next_root: Option<B::Digest>,
+    /// The successor's value at the out-of-domain point.
+    pub ood_value: Option<B::Ext>,
+    pub nonces: RoundNonces<B::Felt>,
+    /// Per query (a grouped round 0: per query per tree), the current block and its path.
+    pub current: &'a [QueryOpening<'a, B>],
+    /// Successor blocks: never read under the round form.
+    pub next: &'a [QueryOpening<'a, B>],
+    /// The current trees' caps, when this round owns them.
+    pub current_cap: &'a [B::Digest],
+    /// The successor's cap (empty under the round form).
+    pub next_cap: &'a [B::Digest],
+    /// The final round's sent polynomial (its hypercube values).
+    pub final_poly: &'a [B::Ext],
+}
+
+/// One round's domain constants, resolved by the caller (program constants of the chain's shape):
+/// the fold's point factors `g^(−2^i)` (`i < depth`) and slot strides, the folded domain's
+/// `ω^(2^i)` (`i < depth`), and `log2` of the successor's domain.
+pub struct RoundConsts<L> {
+    pub fold_factors: Vec<ConstUse<L>>,
+    pub fold_strides: Vec<ConstUse<L>>,
+    pub point_factors: Vec<ConstUse<L>>,
+    pub successor_log: usize,
+}
+
+/// One round's structure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoundPlan {
+    /// Variables folded.
+    pub k: usize,
+    /// Sumcheck messages (`k`, and at round 0 the index variables after them).
+    pub messages: usize,
+    /// Whether the round opens its current tree at queries.
+    pub queried: bool,
+    /// The final-polynomial round's remaining variables.
+    pub final_vars: Option<usize>,
+    /// Whether the round commits a successor.
+    pub has_next: bool,
+    /// The current tree's depth (the index bits).
+    pub depth: usize,
+    /// Trees opened at a query position.
+    pub trees: usize,
+    /// Query count.
+    pub queries: usize,
+    /// The current tree's cap height.
+    pub cap: usize,
+    /// Whether the trees are walked at the index's reversed bits (round 0's coset order).
+    pub reversed_walk: bool,
+}
+
+/// One chain's structure and constants: everything the body reads that is not a wire.
+pub struct ChainPlan<L> {
+    pub rounds: Vec<RoundPlan>,
+    pub consts: Vec<RoundConsts<L>>,
+    /// Polynomials the chain opens.
+    pub trees: usize,
+    /// Index variables round 0 binds after its data ones.
+    pub index_vars: usize,
+    /// Variables the chain binds in all.
+    pub chain_vars: usize,
+    /// Grind bits: folding, out-of-domain, query.
+    pub grind: (usize, usize, usize),
+    /// Coordinates a leaf hashes an extension value as.
+    pub ext_degree: usize,
+    pub cap_mode: CapMode,
+    /// A joint round 0's leaf.
+    pub joint: Option<JointLeaf>,
+    /// `1`, the point products' scale.
+    pub one: ConstUse<L>,
+}
+
+/// A spent grind; nothing when the slot spends no bits.
+pub fn emit_spent_grind<B: KcBuild, T: ChainTranscript<B>>(
+    b: &mut B,
+    t: &mut T,
+    bits: usize,
+    nonce: Option<B::Felt>,
+) {
+    b.enter("emit_spent_grind");
+    if bits != 0 {
+        let nonce = match nonce {
+            Some(n) => n,
+            None => panic!("a grind of nonzero bits has its nonce wire under every layout"),
+        };
+        t.grind(b, bits as u8, nonce);
+    }
+    b.leave("emit_spent_grind");
+}
+
+/// A tree's authentication: its root lanes uncapped, else its cap bound to them here.
+pub fn tree_auth<B: KcBuild>(
+    b: &mut B,
+    cap_height: usize,
+    cap: &[B::Digest],
+    root: &RootLanes<B::Felt>,
+    mode: CapMode,
+) -> TreeAuth<B> {
+    if cap_height == 0 {
+        assert!(cap.is_empty(), "an uncapped tree carries no cap wires");
+        TreeAuth::Root(*root)
+    } else {
+        assert_eq!(cap.len(), 1usize << cap_height, "a cap is 2^c digests");
+        TreeAuth::Cap(CapCells::authenticate(b, cap, root, mode))
+    }
+}
+
+/// A block as extension wires (a base value lifts for free: its leaf pinned its lanes).
+pub fn block_ext<B: KcBuild>(b: &mut B, values: BlockValues<'_, B>) -> Vec<B::Ext> {
+    match values {
+        BlockValues::Base(felts) => felts.iter().map(|f| b.felt_ext(*f)).collect(),
+        BlockValues::Ext(cells) => cells.to_vec(),
+    }
+}
+
+/// `Σ_p eqs[p]·block_p`, value by value, over a grouped round 0's trees' base blocks.
+pub fn emit_combine<B: KcBuild>(
+    b: &mut B,
+    eqs: &[B::Ext],
+    blocks: &[QueryOpening<'_, B>],
+) -> Vec<B::Ext> {
+    b.enter("emit_combine");
+    assert_eq!(eqs.len(), blocks.len(), "one eq(ρ, p) a tree's block");
+    let felts: Vec<&[B::Felt]> = blocks
+        .iter()
+        .map(|block| match block.values {
+            BlockValues::Base(felts) => felts,
+            BlockValues::Ext(_) => panic!("a grouped round 0's blocks are base-field"),
+        })
+        .collect();
+    let width = felts[0].len();
+    let out = (0..width)
+        .map(|t| {
+            let mut acc = b.emul_base(eqs[0], felts[0][t]);
+            for (eq, block) in eqs.iter().zip(&felts).skip(1) {
+                let v = b.felt_ext(block[t]);
+                acc = b.emul_add(*eq, v, acc);
+            }
+            acc
+        })
+        .collect();
+    b.leave("emit_combine");
+    out
+}
+
+/// [`emit_combine`] over a joint leaf: block `p` is the leaf's `p`-th run of values.
+pub fn emit_combine_joint<B: KcBuild>(
+    b: &mut B,
+    eqs: &[B::Ext],
+    leaf: &QueryOpening<'_, B>,
+) -> Vec<B::Ext> {
+    b.enter("emit_combine_joint");
+    let felts = match leaf.values {
+        BlockValues::Base(felts) => felts,
+        BlockValues::Ext(_) => panic!("a joint round 0's leaf is base-field"),
+    };
+    assert_eq!(
+        felts.len() % eqs.len(),
+        0,
+        "a joint leaf is one block a polynomial"
+    );
+    let width = felts.len() / eqs.len();
+    let out = (0..width)
+        .map(|t| {
+            let mut acc = b.emul_base(eqs[0], felts[t]);
+            for (p, eq) in eqs.iter().enumerate().skip(1) {
+                let v = b.felt_ext(felts[p * width + t]);
+                acc = b.emul_add(*eq, v, acc);
+            }
+            acc
+        })
+        .collect();
+    b.leave("emit_combine_joint");
+    out
+}
+
+/// The block a query folds: its one opening's values, or a grouped / joint round 0's blocks
+/// combined.
+pub fn folded_block<B: KcBuild>(
+    b: &mut B,
+    blocks: &[QueryOpening<'_, B>],
+    eqs: &[B::Ext],
+) -> Vec<B::Ext> {
+    match blocks {
+        [one] if eqs.is_empty() => block_ext(b, one.values),
+        [one] => emit_combine_joint(b, eqs, one),
+        _ => emit_combine(b, eqs, blocks),
+    }
+}
+
+/// The monomial coefficients of the multilinear polynomial with hypercube values `values` (`2^n`),
+/// coefficient `e` that of `y^e` on the power point.
+pub fn emit_power_coefficients<B: KcBuild>(b: &mut B, values: &[B::Ext], n: usize) -> Vec<B::Ext> {
+    b.enter("emit_power_coefficients");
+    assert_eq!(values.len(), 1usize << n, "2^{n} hypercube values");
+    let mut c: Vec<B::Ext> = values.to_vec();
+    for bit in 0..n {
+        for i in 0..c.len() {
+            if i & (1 << bit) != 0 {
+                c[i] = b.esub(c[i], c[i ^ (1 << bit)]);
+            }
+        }
+    }
+    let mut by_power = c.clone();
+    for (i, coefficient) in c.into_iter().enumerate() {
+        let e = if n == 0 {
+            0
+        } else {
+            i.reverse_bits() >> (usize::BITS as usize - n)
+        };
+        by_power[e] = coefficient;
+    }
+    b.leave("emit_power_coefficients");
+    by_power
+}
+
+/// `Σ_i coeffs[i]·α^i`, coefficients low to high: one `MulAdd` each (Horner).
+pub fn horner_ext<B: KcBuild>(b: &mut B, alpha: B::Ext, coeffs_low_to_high: &[B::Ext]) -> B::Ext {
+    let mut iter = coeffs_low_to_high.iter().rev();
+    let mut acc = match iter.next() {
+        Some(c) => *c,
+        None => panic!("at least one coefficient"),
+    };
+    for c in iter {
+        acc = b.emul_add(acc, alpha, *c);
+    }
+    acc
+}
+
+/// A query's fold at the round's prepared `½·α`.
+fn fold_at<B: KcBuild>(
+    b: &mut B,
+    values: &[B::Ext],
+    bits: &[B::Bit],
+    consts: &RoundConsts<B::LitFelt>,
+    one: ConstUse<B::LitFelt>,
+    prepared: &(Vec<B::Ext>, B::Felt),
+) -> B::Ext {
+    crate::fold::emit_fold_coset_lean(
+        b,
+        values,
+        bits,
+        consts.fold_factors.iter().copied(),
+        one,
+        &prepared.0,
+        prepared.1,
+        consts.fold_strides.iter().copied(),
+    )
+}
+
+/// Round `r`'s current trees opened at every query (each tree's walk at the walk bits; a joint
+/// round 0's one leaf), each query's block folded at the round's challenges: `(bits, fold)` per
+/// query, after the `Q` draws.
+#[allow(clippy::too_many_arguments)]
+fn open_and_fold<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    plan: &ChainPlan<B::LitFelt>,
+    r: usize,
+    round: &ChainRoundWires<'_, B>,
+    alphas: &[B::Ext],
+    current_trees: &[TreeAuth<B>],
+    eqs: &[B::Ext],
+    mut each: impl FnMut(&mut B, Vec<B::Bit>, B::Ext),
+) {
+    let rp = &plan.rounds[r];
+    let consts = &plan.consts[r];
+    let trees = rp.trees;
+    let joint = r == 0 && plan.joint.is_some();
+    let queries: Vec<Vec<B::Bit>> = (0..rp.queries)
+        .map(|_| t.sample_index(b, rp.depth))
+        .collect();
+    queries.iter().for_each(|bits| probe.index(bits));
+    let walks: Vec<Vec<B::Bit>> = if rp.reversed_walk {
+        queries
+            .iter()
+            .map(|bits| bits.iter().rev().copied().collect())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let prepared = crate::fold::prepare_lean_alphas(b, alphas);
+    for (q, bits) in queries.into_iter().enumerate() {
+        let walk: &[B::Bit] = if rp.reversed_walk { &walks[q] } else { &bits };
+        let blocks = &round.current[q * trees..(q + 1) * trees];
+        for (p, current) in blocks.iter().enumerate() {
+            probe.step(
+                b,
+                Step::Opening {
+                    round: r,
+                    query: q,
+                    tree: p,
+                },
+            );
+            match &plan.joint {
+                Some(leaf) if joint => current_trees[p].verify_joint_opening(
+                    b,
+                    current.values,
+                    leaf,
+                    walk,
+                    current.siblings,
+                ),
+                _ => current_trees[p].verify_opening(
+                    b,
+                    current.values,
+                    walk,
+                    current.siblings,
+                    plan.ext_degree,
+                ),
+            }
+        }
+        probe.step(b, Step::Fold { round: r, query: q });
+        let block = folded_block(b, blocks, eqs);
+        let folded = fold_at(b, &block, &bits, consts, plan.one, &prepared);
+        each(b, bits, folded);
+    }
+}
+
+/// `whir_round::verify`: every query drawn, then every opening checked and folded onto the final
+/// value.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_query_phase<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    plan: &ChainPlan<B::LitFelt>,
+    r: usize,
+    round: &ChainRoundWires<'_, B>,
+    alphas: &[B::Ext],
+    current_trees: &[TreeAuth<B>],
+    eqs: &[B::Ext],
+    final_value: B::Ext,
+) {
+    b.enter("emit_query_phase");
+    let rp = &plan.rounds[r];
+    assert_eq!(
+        current_trees.len(),
+        rp.trees,
+        "round {r} opens {} trees",
+        rp.trees
+    );
+    debug_assert!(current_trees.iter().all(|tree| tree.cap_height() == rp.cap));
+    assert_eq!(round.current.len(), rp.queries * rp.trees);
+    assert_eq!(
+        eqs.len(),
+        if r == 0 && plan.trees >= 2 {
+            plan.trees
+        } else {
+            0
+        },
+        "one eq(ρ, p) a polynomial of the run"
+    );
+    open_and_fold(
+        b,
+        t,
+        probe,
+        plan,
+        r,
+        round,
+        alphas,
+        current_trees,
+        eqs,
+        |b, _, folded| b.assert_eq_ext(folded, final_value),
+    );
+    b.leave("emit_query_phase");
+}
+
+/// The round form's queries of a round with a successor: each query's `(bits, fold)` for
+/// [`emit_shift_claims`]; no successor block is read.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_claim_queries<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    plan: &ChainPlan<B::LitFelt>,
+    r: usize,
+    round: &ChainRoundWires<'_, B>,
+    alphas: &[B::Ext],
+    current_trees: &[TreeAuth<B>],
+    eqs: &[B::Ext],
+) -> Vec<(Vec<B::Bit>, B::Ext)> {
+    b.enter("emit_claim_queries");
+    let rp = &plan.rounds[r];
+    assert_eq!(
+        current_trees.len(),
+        rp.trees,
+        "round {r} opens {} trees",
+        rp.trees
+    );
+    assert_eq!(round.current.len(), rp.queries * rp.trees);
+    assert!(
+        round.next.is_empty(),
+        "round {r} opens no successor block under the round form"
+    );
+    let mut folds = Vec::with_capacity(rp.queries);
+    open_and_fold(
+        b,
+        t,
+        probe,
+        plan,
+        r,
+        round,
+        alphas,
+        current_trees,
+        eqs,
+        |_, bits, folded| folds.push((bits, folded)),
+    );
+    b.leave("emit_claim_queries");
+    folds
+}
+
+/// The round form's shift claims of round `r`: `γ` drawn after every position, then per query
+/// `claim += γ^{j+1}·v_j` and `(γ^{j+1}, pow(y_j), bound)` kept, `y_j = ω^{q_j}` on the folded
+/// domain. Returns the claim.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_shift_claims<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    plan: &ChainPlan<B::LitFelt>,
+    r: usize,
+    folds: &[(Vec<B::Bit>, B::Ext)],
+    bound: usize,
+    mut claim: B::Ext,
+    shift: &mut Vec<ShiftClaim<B::Ext, B::Felt>>,
+) -> B::Ext {
+    b.enter("emit_shift_claims");
+    let depth = plan.rounds[r].depth;
+    let consts = &plan.consts[r];
+    assert_eq!(
+        consts.point_factors.len(),
+        depth,
+        "one point factor an index bit"
+    );
+    let n_next = plan.chain_vars - bound;
+    assert!(n_next >= 1, "a successor has a variable left");
+    probe.shift_claims(r, folds.len(), depth, n_next, plan.chain_vars);
+    let gamma = t.sample_ext(b);
+    probe.ext(gamma);
+    let mut power = gamma;
+    for (j, (bits, value)) in folds.iter().enumerate() {
+        if j > 0 {
+            power = b.emul(power, gamma);
+        }
+        let y = crate::b3::pow_bits(b, bits, consts.point_factors.iter().copied(), plan.one);
+        let mut point = Vec::with_capacity(n_next);
+        point.push(y);
+        for i in 1..n_next {
+            let squared = b.mul(point[i - 1], point[i - 1]);
+            point.push(squared);
+        }
+        claim = b.emul_add(power, *value, claim);
+        shift.push((power, point, bound));
+    }
+    b.leave("emit_shift_claims");
+    claim
+}
+
+/// The final-polynomial round's queries: per query the current tree's opening and its block's
+/// fold, which must equal the sent polynomial's encoding at the folded position.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_final_poly_phase<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    plan: &ChainPlan<B::LitFelt>,
+    r: usize,
+    round: &ChainRoundWires<'_, B>,
+    alphas: &[B::Ext],
+    current_trees: &[TreeAuth<B>],
+    rem: usize,
+) {
+    b.enter("emit_final_poly_phase");
+    let rp = &plan.rounds[r];
+    let consts = &plan.consts[r];
+    let depth = rp.depth;
+    assert!(r >= 1, "a final round folds an extension codeword");
+    assert_eq!(current_trees.len(), 1, "the final round opens one tree");
+    assert_eq!(round.current.len(), rp.queries);
+    assert!(round.next.is_empty(), "the final round opens no successor");
+    assert_eq!(
+        consts.point_factors.len(),
+        depth,
+        "one point factor an index bit"
+    );
+    let queries: Vec<Vec<B::Bit>> = (0..rp.queries).map(|_| t.sample_index(b, depth)).collect();
+    queries.iter().for_each(|bits| probe.index(bits));
+    let prepared = crate::fold::prepare_lean_alphas(b, alphas);
+    let coefficients = emit_power_coefficients(b, round.final_poly, rem);
+    for (q, bits) in queries.iter().enumerate() {
+        let current = &round.current[q];
+        probe.step(
+            b,
+            Step::Opening {
+                round: r,
+                query: q,
+                tree: 0,
+            },
+        );
+        current_trees[0].verify_opening(b, current.values, bits, current.siblings, plan.ext_degree);
+        probe.step(b, Step::Fold { round: r, query: q });
+        let block = block_ext(b, current.values);
+        let folded = fold_at(b, &block, bits, consts, plan.one, &prepared);
+        let y = crate::b3::pow_bits(b, bits, consts.point_factors.iter().copied(), plan.one);
+        let y = b.felt_ext(y);
+        let encoding = horner_ext(b, y, &coefficients);
+        b.assert_eq_ext(folded, encoding);
+    }
+    b.leave("emit_final_poly_phase");
+}
+
+/// ★ One WHIR chain over `roots.len()` polynomials: per round the folding grind and the
+/// interleaved sumcheck, then (a queried round) the successor's root, out-of-domain point and
+/// grinds, the queries and their folds; at the end the accumulated weight and the final check.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_chain<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    plan: &ChainPlan<B::LitFelt>,
+    rounds: &[ChainRoundWires<'_, B>],
+    roots: &[RootLanes<B::Felt>],
+    final_value: B::Ext,
+    y: B::Ext,
+    weight_at: impl FnOnce(&mut B, &[B::Ext], &[B::Ext]) -> B::Ext,
+) {
+    b.enter("emit_chain");
+    assert_eq!(
+        rounds.len(),
+        plan.rounds.len(),
+        "one set of wires per scheduled round"
+    );
+    assert_eq!(
+        plan.consts.len(),
+        plan.rounds.len(),
+        "one set of constants a round"
+    );
+    assert_eq!(
+        roots.len(),
+        plan.rounds[0].trees,
+        "one root per round-0 tree"
+    );
+    let one = b.ext_code(Code::One);
+    let (grind_folding, grind_ood, grind_query) = plan.grind;
+
+    let mut claim = y;
+    let mut alphas: Vec<B::Ext> = Vec::with_capacity(plan.chain_vars);
+    let cap0 = plan.rounds[0].cap;
+    let cap_words = if cap0 == 0 { 0 } else { 1usize << cap0 };
+    assert_eq!(
+        rounds[0].current_cap.len(),
+        plan.rounds[0].trees * cap_words,
+        "one cap a round-0 tree"
+    );
+    probe.step(b, Step::RootCaps);
+    let mut current_trees: Vec<TreeAuth<B>> = roots
+        .iter()
+        .enumerate()
+        .map(|(p, lanes)| {
+            tree_auth(
+                b,
+                cap0,
+                &rounds[0].current_cap[p * cap_words..(p + 1) * cap_words],
+                lanes,
+                plan.cap_mode,
+            )
+        })
+        .collect();
+    let mut ood: Vec<(B::Ext, Vec<B::Ext>, usize)> = Vec::new();
+    let mut eqs: Vec<B::Ext> = Vec::new();
+    let mut final_sent: Option<&[B::Ext]> = None;
+    let mut tail_alphas: Vec<B::Ext> = Vec::new();
+    let mut shift: Vec<ShiftClaim<B::Ext, B::Felt>> = Vec::new();
+
+    for (r, round) in rounds.iter().enumerate() {
+        let rp = &plan.rounds[r];
+        let k = rp.k;
+        let sent = rp.messages;
+        assert_eq!(
+            round.sumcheck.len(),
+            sent,
+            "round {r} carries {sent} sumcheck messages"
+        );
+
+        probe.step(b, Step::Sumcheck { round: r });
+        emit_spent_grind(b, t, grind_folding, round.nonces.folding);
+
+        let mut point = Vec::with_capacity(sent);
+        for evaluations in round.sumcheck {
+            assert_eq!(evaluations.len(), crate::chain::SUMCHECK_DEGREE);
+            for e in evaluations {
+                t.absorb_ext(b, *e);
+            }
+            let challenge = t.sample_ext(b);
+            probe.ext(challenge);
+            claim = crate::poly::emit_sumcheck_round(b, claim, evaluations, challenge);
+            point.push(challenge);
+        }
+        let (data, rho) = point.split_at(k);
+        if !rho.is_empty() {
+            assert_eq!(
+                rho.len(),
+                plan.index_vars,
+                "{} slots bind {} index variables",
+                plan.trees,
+                rho.len()
+            );
+            eqs = emit_eq_index(b, rho, plan.trees, one);
+        }
+        let bound = alphas.len() + sent;
+
+        probe.step(b, Step::Ood { round: r });
+        if !rp.queried {
+            assert!(
+                round.next_root.is_none() && round.current.is_empty() && round.next.is_empty(),
+                "round {r} after the final round carries no commitment and no opening"
+            );
+            tail_alphas.extend(point.iter().copied());
+            alphas.extend(point);
+            continue;
+        }
+        if let Some(rem) = rp.final_vars {
+            assert!(
+                round.next_root.is_none() && round.ood_value.is_none() && round.next_cap.is_empty(),
+                "the final round commits no successor"
+            );
+            assert_eq!(
+                round.final_poly.len(),
+                1usize << rem,
+                "the final round sends 2^{rem} values"
+            );
+            for value in round.final_poly {
+                t.absorb_ext(b, *value);
+            }
+            emit_spent_grind(b, t, grind_query, round.nonces.query);
+            emit_final_poly_phase(b, t, probe, plan, r, round, data, &current_trees, rem);
+            final_sent = Some(round.final_poly);
+            alphas.extend(point);
+            continue;
+        }
+        let next_tree = match (round.next_root, round.ood_value, rp.has_next) {
+            (Some(next_root), Some(y0), true) => {
+                let w = words::<B>(&next_root);
+                let lanes: RootLanes<B::Felt> = [b.unpack(w[0]), b.unpack(w[1])];
+                t.absorb_digest_lanes(b, &lanes);
+
+                let z0 = t.sample_ext(b);
+                probe.ext(z0);
+                let depth = plan.consts[r].successor_log;
+                probe.ood_domain(depth);
+                let ood_point =
+                    emit_out_of_domain_point(b, z0, depth, plan.chain_vars - bound, one);
+
+                t.absorb_ext(b, y0);
+                emit_spent_grind(b, t, grind_ood, round.nonces.ood);
+                let gamma = t.sample_ext(b);
+                probe.ext(gamma);
+                claim = b.emul_add(gamma, y0, claim);
+                ood.push((gamma, ood_point, bound));
+
+                emit_spent_grind(b, t, grind_query, round.nonces.query);
+                assert!(
+                    round.next_cap.is_empty(),
+                    "round {r} opens no successor under the round form"
+                );
+                let next_cap = rounds[r + 1].current_cap;
+                Some(tree_auth(
+                    b,
+                    plan.rounds[r + 1].cap,
+                    next_cap,
+                    &lanes,
+                    plan.cap_mode,
+                ))
+            }
+            (None, None, false) => {
+                assert!(round.next_cap.is_empty(), "the last round has no successor");
+                t.absorb_ext(b, final_value);
+                emit_spent_grind(b, t, grind_query, round.nonces.query);
+                None
+            }
+            _ => panic!(
+                "round {r}: a successor root and an out-of-domain value exist together, and \
+                 exactly on the rounds the schedule gives a successor"
+            ),
+        };
+
+        let round_eqs: &[B::Ext] = if r == 0 { &eqs } else { &[] };
+        if next_tree.is_some() {
+            let folds =
+                emit_claim_queries(b, t, probe, plan, r, round, data, &current_trees, round_eqs);
+            claim = emit_shift_claims(b, t, probe, plan, r, &folds, bound, claim, &mut shift);
+        } else {
+            emit_query_phase(
+                b,
+                t,
+                probe,
+                plan,
+                r,
+                round,
+                data,
+                &current_trees,
+                round_eqs,
+                final_value,
+            );
+        }
+
+        if let Some(tree) = next_tree {
+            current_trees = alloc::vec![tree];
+        }
+        alphas.extend(point);
+    }
+
+    probe.step(b, Step::Final);
+    let mut weight = weight_at(b, &alphas, &eqs);
+    for (gamma, point, bound) in &ood {
+        let eq = crate::poly::emit_eq_eval(b, point, &alphas[*bound..]);
+        weight = b.emul_add(*gamma, eq, weight);
+    }
+    probe.shift_weight(&shift, alphas.len());
+    weight = emit_shift_weight(b, &shift, &alphas, weight, one);
+    probe.closing(claim, weight);
+
+    emit_final_check(b, claim, weight, final_value, one);
+    if let Some(sent) = final_sent {
+        let value = emit_mle_eval(b, sent, &tail_alphas);
+        b.assert_eq_ext(final_value, value);
+    }
+    b.leave("emit_chain");
+}
+
+/// The degree the weight raises the plain `f` term to: each sumcheck message carries this many
+/// evaluations.
+pub const SUMCHECK_DEGREE: usize = 2;

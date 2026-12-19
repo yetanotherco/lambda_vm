@@ -7,7 +7,8 @@ use kc_body::{Code, ConstUse, KcBuild};
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension};
 
-use super::builder::{B3Block, B3Cv, Bit, Cell, Ext, Felt, LfmBuilder};
+use super::builder::{B3Block, B3Cv, Bit, CapHandle, Cell, Ext, Felt, LfmBuilder};
+use super::edsl::WrapDigest;
 
 fn code_fee(c: Code) -> FEE {
     match c {
@@ -54,6 +55,8 @@ impl KcBuild for LfmBuilder {
     type LitFelt = FE;
     type LitExt = FEE;
     type LitByte = u8;
+    type Digest = WrapDigest;
+    type CapTable = CapHandle;
 
     fn eadd(&mut self, a: Ext, b: Ext) -> Ext {
         LfmBuilder::eadd(self, a, b)
@@ -185,6 +188,24 @@ impl KcBuild for LfmBuilder {
     }
     fn cell_felt(&mut self, c: Cell) -> Felt {
         Felt(c.addr())
+    }
+    fn ext_cell(&mut self, e: Ext) -> Cell {
+        e.as_cell()
+    }
+    fn digest_of(&mut self, words: [Cell; 2]) -> WrapDigest {
+        WrapDigest::from_pair(words[0], words[1])
+    }
+    fn pack_ext(&mut self, coords: &[Felt]) -> Ext {
+        let coords: [Felt; crate::tables::types::EXT_DEGREE] = coords
+            .try_into()
+            .expect("an extension wire has the field's coordinates");
+        LfmBuilder::pack_ext(self, coords)
+    }
+    fn cap_table(&mut self, words: &[Cell]) -> CapHandle {
+        LfmBuilder::cap_table(self, words)
+    }
+    fn cap_read(&mut self, table: CapHandle, bits: &[Bit]) -> Cell {
+        LfmBuilder::cap_read(self, table, bits)
     }
     fn select(&mut self, bit: Bit, l: Cell, r: Cell) -> [Cell; 2] {
         let (a, b) = LfmBuilder::select(self, bit, l, r);

@@ -2089,7 +2089,7 @@ fn the_packed_cap_compare_admits_the_node_and_its_partners_only() {
 // The WHIR round form's in-guest verifier, against the host.
 // ---------------------------------------------------------------------------
 
-mod round_form;
+pub(crate) mod round_form;
 
 // ---------------------------------------------------------------------------
 // Route-2 piece 8c′: one routed word (D-ROUTE2-PIECE8-astra, "Repricing after 8b").
