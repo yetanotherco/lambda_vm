@@ -1042,7 +1042,11 @@ fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
     let mut theirs: Vec<Entry> = (10..15).map(fake).collect();
     theirs[2] = mine.clone();
     let cat_b = catalog_of(&theirs);
-    assert_eq!(cat.depth(), cat_b.depth(), "the same depth: one join program");
+    assert_eq!(
+        cat.depth(),
+        cat_b.depth(),
+        "the same depth: one join program"
+    );
     assert_ne!(cat.root(), cat_b.root());
     assert!(
         run(at(&mine, 1), leg_catalog_arena(&mine, 2, &cat_b.path(2))).is_err(),

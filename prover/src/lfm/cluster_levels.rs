@@ -5332,9 +5332,16 @@ mod w_tests {
             last: shape(wrap),
             last_roots: vec![[root; 32]],
         };
-        WList::new(vec![entry(64, 1, 8, 7), entry(128, 1, 8, 7), entry(256, 2, 16, 9)])
-            .expect("two leaf tiers of one wrap");
-        for (other, what) in [(entry(128, 1, 8, 6), "root"), (entry(128, 1, 16, 7), "shape")] {
+        WList::new(vec![
+            entry(64, 1, 8, 7),
+            entry(128, 1, 8, 7),
+            entry(256, 2, 16, 9),
+        ])
+        .expect("two leaf tiers of one wrap");
+        for (other, what) in [
+            (entry(128, 1, 8, 6), "root"),
+            (entry(128, 1, 16, 7), "shape"),
+        ] {
             let e = WList::new(vec![entry(64, 1, 8, 7), other])
                 .err()
                 .unwrap_or_else(|| panic!("one identity, another {what}: accepted"));
@@ -5379,7 +5386,8 @@ mod w_tests {
         let observed = leaf(a).expect("the observed leaf");
         // The list: the observed leaf and the ceilings above it (rungs to 4x), one entry a tier.
         let mut entries: std::collections::BTreeMap<Vec<u8>, TierEntry> = Default::default();
-        for rows in super::super::whir_block::lean_plan::TierBuilder::ceiling_candidates(&[a], 8, 0) {
+        for rows in super::super::whir_block::lean_plan::TierBuilder::ceiling_candidates(&[a], 8, 0)
+        {
             let t = leaf(rows).expect("a ceiling leaf");
             entries.entry(tier_bytes(&t)).or_insert_with(|| TierEntry {
                 l1: t.clone(),
@@ -5389,8 +5397,14 @@ mod w_tests {
                 last_roots: Vec::new(),
             });
         }
-        assert!(entries.contains_key(&tier_bytes(&observed)), "rung 0 is the observed leaf");
-        assert!(entries.len() >= 3, "the ceilings add tiers above the observed leaf");
+        assert!(
+            entries.contains_key(&tier_bytes(&observed)),
+            "rung 0 is the observed leaf"
+        );
+        assert!(
+            entries.len() >= 3,
+            "the ceilings add tiers above the observed leaf"
+        );
         // (A level's tier choice is cached by its rows: the leaves below are built under the
         // list only, never naturally first.)
         let file: &'static TierFile = Box::leak(Box::new(
@@ -5401,9 +5415,15 @@ mod w_tests {
         let refused = leaf(scaled(5.0));
         W_TEST_LIST.with(|l| l.set(None));
         let padded = padded.expect("a leaf above the observed one pads to a ceiling");
-        assert!(file.lookup(&padded).is_ok(), "the padded leaf takes a list tier");
+        assert!(
+            file.lookup(&padded).is_ok(),
+            "the padded leaf takes a list tier"
+        );
         // The observed tier is the list's least: the cover passed it, so it holds no larger leaf.
-        assert_ne!(padded, observed, "the observed tier does not hold the larger leaf");
+        assert_ne!(
+            padded, observed,
+            "the observed tier does not hold the larger leaf"
+        );
         assert!(tier_rows(&padded) > tier_rows(&observed));
         let e = refused.expect_err("a leaf above every ceiling");
         assert!(
