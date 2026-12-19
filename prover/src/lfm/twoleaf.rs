@@ -439,14 +439,6 @@ pub(crate) fn leaf_designa(
     Ok(made)
 }
 
-/// Design A14 (A/B word `ZF_A14_LEGSTREAM=1`, both processes): the worker streams its leaf's
-/// leg-0 pieces to the coordinator as its prove opens each group, so the join's leg 0 executes
-/// beside the worker's prove instead of after its leaf lands.
-pub(crate) fn legstream_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZF_A14_LEGSTREAM").as_deref() == Ok("1"))
-}
-
 /// Design A14: the worker's leaf proved, each of its leg-0 pieces (the words the join's leg 0
 /// reads, as [`LevelPieces`] makes them for this end's leaf 1) handed to `send` from a thread of
 /// its own as the prove opens its group. The same proof.
@@ -688,7 +680,6 @@ pub(super) fn prove_pair_upper(
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
         let (tx1, rx1) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
         let (shape_tx, shape_rx) = std::sync::mpsc::channel::<WlfmChild>();
-        let (marks_tx, marks_rx) = std::sync::mpsc::channel::<Vec<u32>>();
         let (n0_tx, n0_rx) = std::sync::mpsc::channel::<usize>();
         let mut streamer = None;
         let mut maker = None;
@@ -728,7 +719,6 @@ pub(super) fn prove_pair_upper(
                 let from = now();
                 let made = join_program_marked(plan, &[&shape, own_child])?;
                 let _ = n0_tx.send(made.marks[0].len());
-                let _ = marks_tx.send(made.marks[0].clone());
                 let programmed = now();
                 let (pre, streamed) = std::thread::scope(|inner| -> Result<_, String> {
                     let program = &made.program;
@@ -797,62 +787,33 @@ pub(super) fn prove_pair_upper(
                     id
                 };
                 drop(shape_tx);
-                // Design A14: the worker's leg-0 pieces as its prove opens them, then its leaf.
-                let leg_streamed = legstream_on();
+                // Design A14: the worker's leg-0 pieces as its prove opens them (the join's leg 0
+                // executes beside that prove), then its leaf. A piece the kept or early join does
+                // not read as the worker's leaf makes it is refused by the join's execution.
                 let mut leg_pieces = 0usize;
-                let bytes = if leg_streamed {
-                    loop {
-                        match exchange.peer_leg_piece_or_leaf()? {
-                            super::super::wlfm::PeerLegOrLeaf::Piece(i, words) => {
-                                leg_pieces += 1;
-                                let _ = tx0.send((i, words));
-                            }
-                            super::super::wlfm::PeerLegOrLeaf::Leaf(bytes) => break bytes,
+                let bytes = loop {
+                    match exchange.peer_leg_piece_or_leaf()? {
+                        super::super::wlfm::PeerLegOrLeaf::Piece(i, words) => {
+                            leg_pieces += 1;
+                            let _ = tx0.send((i, words));
                         }
+                        super::super::wlfm::PeerLegOrLeaf::Leaf(bytes) => break bytes,
                     }
-                } else {
-                    exchange.peer_leaf()?
                 };
-                if leg_streamed {
-                    eprintln!(
-                        "A14 LEGSTREAM {leg_pieces} leg-0 pieces streamed; leaf in at {:.3}",
-                        now()
-                    );
-                }
                 let n = bytes.len();
                 let (peer_child, peer_proof) = decode_handoff(plan, &bytes)?;
                 drop(bytes);
                 let at = now();
-                if let Some(p) = predicted_ref {
-                    if p.peer_id != peer_child.artifacts.program_id {
-                        return Err(
-                            "the worker's leaf is not the one the kept join was made for".into(),
-                        );
-                    }
-                }
-                if let Some(p) = predicted_ref.filter(|_| !leg_streamed) {
-                    let arena = wlfm_leg_arena(&peer_child, &peer_proof)?;
-                    let mut start = 0usize;
-                    for (i, &end) in p.made.marks[0].iter().enumerate() {
-                        let end = end as usize;
-                        let _ = tx0.send((i, arena[start..end].to_vec()));
-                        start = end;
-                    }
+                eprintln!("A14 LEGSTREAM {leg_pieces} leg-0 pieces streamed; leaf in at {at:.3}");
+                if let Some(p) = predicted_ref
+                    && p.peer_id != peer_child.artifacts.program_id
+                {
+                    return Err(
+                        "the worker's leaf is not the one the kept join was made for".into(),
+                    );
                 }
                 if announced != peer_child.artifacts.program_id {
                     return Err("the worker's leaf is not the one its shape announced".into());
-                }
-                if early && stream_wrap && !leg_streamed {
-                    let marks = marks_rx
-                        .recv()
-                        .map_err(|_| "the early join was never made".to_string())?;
-                    let arena = wlfm_leg_arena(&peer_child, &peer_proof)?;
-                    let mut start = 0usize;
-                    for (i, &end) in marks.iter().enumerate() {
-                        let end = end as usize;
-                        let _ = tx0.send((i, arena[start..end].to_vec()));
-                        start = end;
-                    }
                 }
                 drop(tx0);
                 Ok((peer_child, peer_proof, n, at))

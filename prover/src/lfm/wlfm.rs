@@ -4544,18 +4544,14 @@ pub(crate) enum PeerLegOrLeaf {
 }
 
 pub(crate) trait GroupExchange: Send {
-    /// Design A7 (PoC): the peer's level-1 leaf hand-off bytes (the two-leaf route,
-    /// [`crate::lfm::levels::twoleaf`]). The default carries none.
-    fn peer_leaf(&mut self) -> Result<Vec<u8>, String> {
-        Err("this exchange carries no level-1 leaf".into())
-    }
     /// Design A11 (PoC): the peer's level-1 leaf shape, announced before its leaf
     /// ([`crate::lfm::levels::twoleaf::encode_shape`]). The default carries none.
     fn peer_leaf_shape(&mut self) -> Result<Vec<u8>, String> {
         Err("this exchange carries no level-1 leaf shape".into())
     }
-    /// Design A14: the peer's next streamed leg-0 piece (its index and words), or its leaf's
-    /// hand-off bytes once every piece is in. The default carries none.
+    /// Design A7 / A14: the peer's next streamed leg-0 piece (its index and words), or its
+    /// level-1 leaf's hand-off bytes once every piece is in (the two-leaf route,
+    /// [`crate::lfm::levels::twoleaf`]). The default carries none.
     fn peer_leg_piece_or_leaf(&mut self) -> Result<PeerLegOrLeaf, String> {
         Err("this exchange carries no streamed leg pieces".into())
     }

@@ -1475,10 +1475,6 @@ fn program_pool() -> Result<Option<rayon::ThreadPool>, String> {
 /// ([`program_pool`]); `None` when that pool is off.
 fn builder_pool() -> Result<Option<rayon::ThreadPool>, String> {
     let threads = knob_word(PROGRAM_POOL_ENV, parse_program_pool)?;
-    let threads = match std::env::var("ZF_A14_BPOOL").ok().and_then(|w| w.parse().ok()) {
-        Some(n) if threads > 0 => n,
-        _ => threads,
-    };
     if threads == 0 {
         return Ok(None);
     }
@@ -6797,7 +6793,9 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         rounds,
                         base_returned_ref.clone(),
                         builder_pool,
-                        pair && std::env::var("ZF_A14_BCOLS").as_deref() == Ok("1"),
+                        // Design A14: a pair's builder makes each table's columns on its pool
+                        // (columns 0.41-0.50 -> 0.12-0.20 s on Box B; the same columns).
+                        pair,
                     )?;
                     note.set(n);
                     Ok(pre)

@@ -3397,25 +3397,16 @@ impl Worker<'_> {
         let (filled, at) = filled?.ok_or("leaf 0's fill was aborted")?;
         let (build, prepared, committed) = built.map_err(|_| "leaf 0's build panicked")??;
         let proved = multilinear::gpu::on_indexed_card(card, false, || {
-            if twoleaf::legstream_on() {
-                // Design A14: each leg-0 piece to the coordinator as this prove opens it.
-                let (socket, open, attempt) = (&self.socket, self.open, self.attempt);
-                twoleaf::prove_leaf_streaming(plan, &build, filled, &|index, words| {
-                    let _ = socket.send(
-                        Instant::now() + open,
-                        attempt,
-                        Kind::L1LegPiece,
-                        &super::l1split::L1PieceMsg::new(digest, index, &words),
-                    );
-                })
-            } else {
-                crate::lfm::wlfm::prove_wlfm_traces_as(
-                    &build,
-                    filled,
-                    crate::lfm::levels::prefix_check(),
-                    crate::lfm::wlfm::WlfmProving::Streamed,
-                )
-            }
+            // Design A14: each leg-0 piece to the coordinator as this prove opens it.
+            let (socket, open, attempt) = (&self.socket, self.open, self.attempt);
+            twoleaf::prove_leaf_streaming(plan, &build, filled, &|index, words| {
+                let _ = socket.send(
+                    Instant::now() + open,
+                    attempt,
+                    Kind::L1LegPiece,
+                    &super::l1split::L1PieceMsg::new(digest, index, &words),
+                );
+            })
         })?;
         let proved_at = t.elapsed().as_secs_f64();
         let bytes = twoleaf::encode_handoff(&build, proved)?;
