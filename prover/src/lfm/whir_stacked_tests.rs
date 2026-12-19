@@ -253,3 +253,50 @@ fn challenge_powers_is_reachable_and_starts_at_one() {
 // The weight above is one closure inside it. What follows gates the wrapper:
 // the column values absorbed, the batching draw, and one chain per stacked
 // polynomial with the transcript THREADED through them.
+
+// ───────────────────────── the body's point keys ─────────────────────────────
+
+/// The body's opening groups its columns by [`PointKey`](super::whir_stacked::PointKey)s from the
+/// shapes; [`assert_point_keys`](super::whir_stacked::assert_point_keys) accepts keys that group
+/// the columns as their claimed points' wires do, and refuses keys that merge two distinct points,
+/// split one point, or size a point wrong.
+#[test]
+fn point_keys_are_checked_against_the_claimed_points() {
+    use super::whir_stacked::{PointKey, assert_point_keys, point_keys};
+    // Three tables of two columns at 2^3 rows: tables 0 and 1 unshifted (claimed at one prefix of
+    // the constraint point), table 2 shifted (its own reduction's point).
+    let layout = StackedLayout::build(&[3; 6], 6).expect("the layout packs");
+    let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
+    let arena = b.declare_arena(16);
+    let mut idx = 0u32;
+    let mut point = |b: &mut LfmBuilder| -> Vec<Ext> {
+        (0..3)
+            .map(|_| {
+                let cell = b.hint_word(arena, idx).as_ext();
+                idx += 1;
+                cell
+            })
+            .collect()
+    };
+    let (r, own) = (point(&mut b), point(&mut b));
+    let points: Vec<&[Ext]> = vec![&r, &r, &r, &r, &own, &own];
+    let (keys, vars) = point_keys(&[false, false, true], &[3, 3, 3], &[2, 2, 2]);
+    assert_point_keys(&layout, &keys, &vars, &points);
+    let refused = |keys: Vec<PointKey>, vars: Vec<usize>| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_point_keys(&layout, &keys, &vars, &points)
+        }))
+        .is_err()
+    };
+    // Table 1 keyed as its own point: one wire point split in two.
+    let (split, v) = point_keys(&[false, true, true], &[3, 3, 3], &[2, 2, 2]);
+    assert!(refused(split, v), "a split point must be refused");
+    // Table 2 keyed at the shared prefix: two wire points merged.
+    let (merged, v) = point_keys(&[false, false, false], &[3, 3, 3], &[2, 2, 2]);
+    assert!(refused(merged, v), "merged points must be refused");
+    // A point of the wrong size.
+    assert!(
+        refused(keys.clone(), vec![2; 6]),
+        "a mis-sized point must be refused"
+    );
+}

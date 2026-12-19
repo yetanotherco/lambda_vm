@@ -11346,6 +11346,19 @@ fn emit_leaf_group_inner(
             && carried_gamma.is_none(),
         &chain,
     );
+    // The body's opening groups its columns by their claimed points as the argue forms them, from
+    // the shapes alone.
+    let point_keys = opening_body.then(|| {
+        super::whir_stacked::point_keys(
+            &argue_plan
+                .shapes
+                .iter()
+                .map(|s| s.shifted)
+                .collect::<Vec<_>>(),
+            &shapes.iter().map(|s| s.num_vars).collect::<Vec<_>>(),
+            &shapes.iter().map(|s| s.num_columns).collect::<Vec<_>>(),
+        )
+    });
     let held = match (&r2_envelope, opening_body) {
         (_, true) => super::whir_epoch::GroupChains {
             finals: Vec::new(),
@@ -11560,7 +11573,7 @@ fn emit_leaf_group_inner(
             layout.num_polys()
         );
     }
-    if opening_body {
+    if let Some((keys, vars)) = &point_keys {
         native_gamma = Some(super::whir_epoch::emit_group_opening(
             b,
             &mut fork,
@@ -11578,6 +11591,7 @@ fn emit_leaf_group_inner(
             },
             &trees,
             group_roots,
+            (keys, vars),
             &walk,
         ));
     } else if verify_opening {
