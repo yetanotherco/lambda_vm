@@ -656,7 +656,7 @@ struct Part {
 
 /// `eq(mid, x)·scale` for every `x` (`eq_evals`' order).
 fn eq_table(mid: &[FEE], scale: &FEE) -> Vec<FEE> {
-    let mut t = vec![scale.clone()];
+    let mut t = vec![*scale];
     for m in mid {
         let one_m = &FEE::one() - m;
         t = t.iter().flat_map(|e| [e * &one_m, e * m]).collect();
@@ -704,7 +704,7 @@ fn accumulate(
         } else {
             eq_at(&rl[..d - s_], pos)
         };
-        a_top += topf.clone();
+        a_top += topf;
         let (_, _, r0, r1) = p.bruns[q.e as usize];
         let mid = &rl[d - dd - kk..d - dd];
         // Σ x·eq(mid, x) over the whole block.
@@ -729,7 +729,7 @@ fn accumulate(
                 continue;
             }
             let (e0, e1) = if a == b0 && b == b1 {
-                (FEE::one(), full1.clone())
+                (FEE::one(), full1)
             } else {
                 range_sums(mid, u64::from(a - b0), u64::from(b - b0))
             };
@@ -757,20 +757,20 @@ fn accumulate(
                 let lin = |p: u64| &(&FE::from(p) * &e0) + &(&fe_i64(dw) * &t1);
                 match x {
                     Rc::Own(o) => {
-                        l.base[V_F] += e0.clone();
+                        l.base[V_F] += e0;
                         l.c0 += lin(o);
                     }
                     Rc::B3(o) => {
-                        l.base[V_B3] += e0.clone();
+                        l.base[V_B3] += e0;
                         l.c0 += lin(o);
                     }
                     Rc::B2(o) => {
-                        l.base[V_B2] += e0.clone();
+                        l.base[V_B2] += e0;
                         l.c0 += lin(o);
                     }
                     Rc::Val(v) => l.c0 += lin(v),
                     Rc::FrontEnd(o) => {
-                        l.base[V_FRONT] += e0.clone();
+                        l.base[V_FRONT] += e0;
                         l.c0 = &l.c0 - &lin(o);
                     }
                     Rc::Aff(base, slope) => {
@@ -784,14 +784,13 @@ fn accumulate(
                             V0 + p.n_carried
                         };
                         if dw == 0 {
-                            l.args.push(((off + ix as usize) as u32, e0.clone()));
+                            l.args.push(((off + ix as usize) as u32, e0));
                         } else {
                             let t = eqt.get_or_insert_with(|| eq_table(mid, &topf));
                             for qq in a..b {
                                 let tq = i128::from(qq - at);
                                 let idx = (i128::from(ix) + i128::from(dw) * tq) as usize;
-                                l.args
-                                    .push(((off + idx) as u32, t[(qq - b0) as usize].clone()));
+                                l.args.push(((off + idx) as u32, t[(qq - b0) as usize]));
                             }
                         }
                     }
@@ -800,7 +799,7 @@ fn accumulate(
                         for qq in a..b {
                             let lane =
                                 slot0 + (qq - at) as usize * spl as usize + ranks[w] as usize;
-                            l.lanes.push((lane as u32, t[(qq - b0) as usize].clone()));
+                            l.lanes.push((lane as u32, t[(qq - b0) as usize]));
                         }
                     }
                 }
@@ -839,10 +838,7 @@ fn accumulate(
             part.groups.push(Group {
                 args,
                 lanes: l.lanes,
-                cols: pairs
-                    .iter()
-                    .map(|&(_, col, ref s)| (col, s.clone()))
-                    .collect(),
+                cols: pairs.iter().map(|&(_, col, ref s)| (col, *s)).collect(),
             });
         }
     }
@@ -916,50 +912,65 @@ impl V2 {
             .filter(|e| has(&e.body))
             .map(copy)
             .collect();
+        // Every unit's B3L leaves, units in parallel (each from its first leaf).
+        let mut firsts: Vec<usize> = Vec::with_capacity(self.preps.len());
         let mut leaf = parts.front.len();
-        let (mut base, mut stride) = (Vec::new(), Vec::new());
-        for (g, p) in parts.groups.iter().zip(&self.preps) {
-            let slots = g.slots();
-            let mut at = leaf;
-            for (ri, run) in g.rec.runs.iter().enumerate() {
-                if has(&run.body) {
-                    if resolve_run(run, g, parts.front_end, &mut base, &mut stride)? {
-                        out.push(Entry {
-                            body: run.body,
-                            first_seg: at,
-                            count: run.count,
-                            seg_stride: 1,
-                            base: base.clone(),
-                            stride: stride.clone(),
-                        });
-                    } else {
-                        let (_, slot0, spl) = p.rinfo[ri];
-                        for q in 0..run.count {
-                            let mut cur = slot0 + q as usize * spl as usize;
-                            let mut w = Vec::with_capacity(run.base.len());
-                            leaf_words(
-                                run,
-                                i64::from(q),
-                                g,
-                                parts.front_end,
-                                slots,
-                                &mut cur,
-                                &mut w,
-                            )?;
+        for p in &self.preps {
+            firsts.push(leaf);
+            leaf += p.leaves;
+        }
+        let per: Vec<Vec<Entry>> = parts
+            .groups
+            .par_iter()
+            .zip(self.preps.par_iter().zip(&firsts))
+            .map(|(g, (p, &first))| -> Result<Vec<Entry>, String> {
+                let mut out = Vec::new();
+                let slots = g.slots();
+                let (mut base, mut stride) = (Vec::new(), Vec::new());
+                let mut at = first;
+                for (ri, run) in g.rec.runs.iter().enumerate() {
+                    if has(&run.body) {
+                        if resolve_run(run, g, parts.front_end, &mut base, &mut stride)? {
                             out.push(Entry {
                                 body: run.body,
-                                first_seg: at + q as usize,
-                                count: 1,
+                                first_seg: at,
+                                count: run.count,
                                 seg_stride: 1,
-                                stride: vec![0; w.len()],
-                                base: w,
+                                base: base.clone(),
+                                stride: stride.clone(),
                             });
+                        } else {
+                            let (_, slot0, spl) = p.rinfo[ri];
+                            for q in 0..run.count {
+                                let mut cur = slot0 + q as usize * spl as usize;
+                                let mut w = Vec::with_capacity(run.base.len());
+                                leaf_words(
+                                    run,
+                                    i64::from(q),
+                                    g,
+                                    parts.front_end,
+                                    slots,
+                                    &mut cur,
+                                    &mut w,
+                                )?;
+                                out.push(Entry {
+                                    body: run.body,
+                                    first_seg: at + q as usize,
+                                    count: 1,
+                                    seg_stride: 1,
+                                    stride: vec![0; w.len()],
+                                    base: w,
+                                });
+                            }
                         }
                     }
+                    at += run.count as usize;
                 }
-                at += run.count as usize;
-            }
-            leaf += p.leaves;
+                Ok(out)
+            })
+            .collect::<Result<_, String>>()?;
+        for v in per {
+            out.extend(v);
         }
         out.extend(
             self.entries[self.n_front..]
@@ -1827,7 +1838,7 @@ mod tests {
                 let mut w0 = FEE::zero();
                 let mut w1 = FEE::zero();
                 for x in a..b {
-                    w0 += t[x as usize].clone();
+                    w0 += t[x as usize];
                     w1 += &FE::from(x) * &t[x as usize];
                 }
                 assert_eq!(e0, w0, "{a}..{b}");
