@@ -2218,12 +2218,14 @@ pub fn wrap_tier_census(
         lines.insert(tag.to_string(), v.to_string());
     }
     let build = |tag: &str,
-                     wraps: &mut HashMap<String, crate::lfm::wlfm::WlfmArtifacts>|
+                 wraps: &mut HashMap<String, crate::lfm::wlfm::WlfmArtifacts>|
      -> Result<(), String> {
         if wraps.contains_key(tag) {
             return Ok(());
         }
-        let v = lines.get(tag).ok_or_else(|| format!("no leaf line {tag}"))?;
+        let v = lines
+            .get(tag)
+            .ok_or_else(|| format!("no leaf line {tag}"))?;
         let parts: Vec<&str> = v.split('/').collect();
         if parts.len() != 4 {
             return Err(format!("leaf {tag}: <hex>/<lfm>/<lean>/<rounds>"));

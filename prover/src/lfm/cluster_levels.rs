@@ -3478,7 +3478,10 @@ pub(crate) fn wrap_join_census(
             levels::ChainKind::after(&child.artifacts),
         )?;
     }
-    Err(format!("the wrap join has no last level in {}", levels::MAX_LEVELS))
+    Err(format!(
+        "the wrap join has no last level in {}",
+        levels::MAX_LEVELS
+    ))
 }
 
 #[cfg(test)]
