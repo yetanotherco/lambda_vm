@@ -3958,7 +3958,9 @@ impl Worker<'_> {
                 clock.mark("leaf-send-start");
                 let w_wrap = match w_wrap {
                     // The wrap's leaf (for the unstreamed fallback): this leaf's proof, kept.
-                    Some((wchild, streamed, build)) => Some((wchild, streamed, build, proof.clone())),
+                    Some((wchild, streamed, build)) => {
+                        Some((wchild, streamed, build, proof.clone()))
+                    }
                     None => None,
                 };
                 let send_leaf = move || {
@@ -3978,14 +3980,13 @@ impl Worker<'_> {
                 let proof_bytes = if let Some((wchild, streamed, build, leaf_proof)) = w_wrap {
                     let (sent, wrap) = std::thread::scope(|scope| {
                         let sent = scope.spawn(send_leaf);
-                        let wrap =
-                            cluster_levels::w_prove_streamed_wrap(
-                                streamed,
-                                build,
-                                (&wchild, &leaf_proof),
-                                clock,
-                            )
-                            .map_err(fail);
+                        let wrap = cluster_levels::w_prove_streamed_wrap(
+                            streamed,
+                            build,
+                            (&wchild, &leaf_proof),
+                            clock,
+                        )
+                        .map_err(fail);
                         (
                             sent.join()
                                 .unwrap_or_else(|_| Err(fail("the leaf sender panicked"))),
