@@ -4986,6 +4986,43 @@ mod tests {
                         segs.join(" "),
                         key.split('|').next().unwrap_or("")
                     );
+                    // The key census of a K / C group no macro holds: the held key of its class
+                    // nearest by equal segments, and each segment where the two differ.
+                    let Some(m) = macros.as_ref() else { continue };
+                    if !(c == 'K' || c == 'C') || m.recs.contains_key(key) {
+                        continue;
+                    }
+                    let mine: Vec<&str> = key.split('|').collect();
+                    let near = m
+                        .recs
+                        .keys()
+                        .filter(|h| macro_key_class(h) == Some(c))
+                        .map(|h| {
+                            let theirs: Vec<&str> = h.split('|').collect();
+                            let eq = mine.iter().zip(&theirs).filter(|(a, b)| a == b).count();
+                            (eq, theirs)
+                        })
+                        .max_by_key(|x| x.0);
+                    let Some((eq, theirs)) = near else {
+                        println!("S2C MISS {block} {g} {c}: no held key of the class");
+                        continue;
+                    };
+                    println!(
+                        "S2C MISS {block} {g} {c}: {} segments, nearest held key {eq} equal ({} segments)",
+                        mine.len(),
+                        theirs.len()
+                    );
+                    let cut = |t: &str| t.chars().take(600).collect::<String>();
+                    for i in 0..mine.len().max(theirs.len()) {
+                        let (a, b) = (mine.get(i).copied(), theirs.get(i).copied());
+                        if a != b {
+                            println!(
+                                "S2C MISS {block} {g} seg {i}: mine {:?} | held {:?}",
+                                a.map(cut),
+                                b.map(cut)
+                            );
+                        }
+                    }
                 }
             }
             walk_ms.push(s.total_ms);
