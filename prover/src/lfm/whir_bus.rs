@@ -182,6 +182,8 @@ pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
     for (slot, coefficient) in affine.terms() {
         let value = read(values, *slot);
         let unit = *coefficient == FEE::one();
+        #[cfg(test)]
+        super::builder::census_hook::branch("coef1", unit);
         accumulated = Some(match (accumulated, unit) {
             (None, true) => value,
             // A coefficient may carry per-instance data (a page table's base or size): a literal
@@ -202,6 +204,10 @@ pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
     let constant = affine.constant_term();
     #[cfg(test)]
     super::builder::census_hook::affine_zero(accumulated.is_some() && *constant == FEE::zero());
+    #[cfg(test)]
+    if accumulated.is_some() {
+        super::builder::census_hook::branch("const0", *constant == FEE::zero());
+    }
     match accumulated {
         None => b.ext_lit(constant),
         Some(acc) if *constant == FEE::zero() => acc,

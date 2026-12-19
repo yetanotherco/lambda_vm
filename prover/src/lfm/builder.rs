@@ -453,6 +453,8 @@ impl LfmBuilder {
         if census_hook::strip() {
             // Schedule v2's value capture: a stripped part's literal rows, in order.
             if let Instr::Const { value, .. } = &instr {
+                #[cfg(test)]
+                census_hook::branch("lit", true);
                 census_hook::CAPTURE.with(|c| {
                     if let Some(v) = c.borrow_mut().as_mut() {
                         v.extend(value.iter().map(|x| GoldilocksField::canonical(x.value())));
@@ -727,10 +729,14 @@ impl LfmBuilder {
         if let Some(&addr) = self.const_pool.get(&key) {
             #[cfg(test)]
             const_log(key, false);
+            #[cfg(test)]
+            census_hook::branch("pool", true);
             return addr;
         }
         #[cfg(test)]
         const_log(key, true);
+        #[cfg(test)]
+        census_hook::branch("pool", false);
         if self.pool_closed {
             // Rule 2: the pool is the release constants; any other value is a literal slot, so
             // which part asks for a value first never moves a row.
@@ -2327,6 +2333,24 @@ pub(crate) mod census_hook {
         bump();
     }
 
+    /// desc1t census (test only): value-dependent branch outcomes keyed by (kind, the scope on
+    /// top of the timed walk's stack, fired), while set.
+    #[cfg(test)]
+    thread_local! {
+        pub(crate) static BRANCHES: RefCell<
+            Option<std::collections::HashMap<(&'static str, &'static str, bool), u64>>,
+        > = const { RefCell::new(None) };
+    }
+    #[cfg(test)]
+    pub(crate) fn branch(kind: &'static str, fired: bool) {
+        BRANCHES.with(|b| {
+            if let Some(m) = b.borrow_mut().as_mut() {
+                let top = walk::STATE.with(|s| s.borrow().stack.last().map_or("-", |f| f.label));
+                *m.entry((kind, top, fired)).or_default() += 1;
+            }
+        });
+    }
+
     /// Walk census: `Shapes::build`'s time, summed while the timer lives.
     #[cfg(test)]
     pub(crate) struct ShapesTimer(std::time::Instant);
@@ -2354,7 +2378,7 @@ pub(crate) mod census_hook {
         use std::collections::HashMap;
         use std::time::Instant;
         pub(crate) struct Frame {
-            label: &'static str,
+            pub(crate) label: &'static str,
             t0: Instant,
             kids_ns: u64,
             has_kid: bool,
