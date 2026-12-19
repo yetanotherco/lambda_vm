@@ -9212,6 +9212,41 @@ pub(crate) fn prove_range_reference(
         .map(|(proof, roots, owners, _)| (proof, roots, owners))
 }
 
+/// ★ Design B change U on two cards, the corpus census: the range statement, the leaf owners and
+/// the cycles of a range attempt over `cuts`, nothing committed or proved
+/// ([`cluster::range::statement_local`]).
+pub(crate) fn range_statement_program(
+    program: BlockProgram<'_>,
+    input: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+    cuts: &[usize],
+) -> Result<
+    (
+        OwnedBlockStatement,
+        crate::lfm::cluster_levels::LeafOwners,
+        u64,
+    ),
+    Error,
+> {
+    let window =
+        cluster::tcp::validate_options(options).map_err(|e| Error::Prover(e.to_string()))?;
+    check_memory_format(format)?;
+    let parsed = program.parse()?;
+    lock_block_pool();
+    cluster::range::statement_local(
+        cuts,
+        parsed.as_ref(),
+        program.elf,
+        input,
+        window,
+        opts,
+        format,
+        options,
+    )
+}
+
 pub(crate) fn prove_range_reference_program(
     program: BlockProgram<'_>,
     input: &[u8],

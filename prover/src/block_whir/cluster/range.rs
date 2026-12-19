@@ -1961,6 +1961,88 @@ pub(in crate::block_whir) fn configured() -> Result<Option<Vec<usize>>, Error> {
     }
 }
 
+/// ★ Design B change U on two cards, the corpus census: the range statement and leaf owners a
+/// range attempt over `cuts` assembles ([`prove_local`]'s ranges built and described, then
+/// [`assemble`] by owner), with nothing committed or proved. The statement is a function of the
+/// ranges' table shapes and groups alone (no root), so it is the one the coordinator's attempt
+/// over the same cuts publishes.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::block_whir) fn statement_local(
+    cuts: &[usize],
+    program: &Elf,
+    elf: &[u8],
+    input: &[u8],
+    window: usize,
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+) -> Result<(OwnedBlockStatement, crate::lfm::cluster_levels::LeafOwners, u64), Error> {
+    validate_cuts(cuts, window, options.max_rows.cpu)?;
+    let seed = seed()?;
+    let jobs: Vec<_> = (0..=cuts.len()).map(|id| Job::new(cuts, id, None)).collect();
+    let airs: Vec<_> = jobs
+        .iter()
+        .map(|job| airs(job, window, seed, opts, format, options))
+        .collect();
+    checked_base_only(&format.zf.base)?;
+    let mut built: Vec<_> = jobs
+        .iter()
+        .zip(&airs)
+        .map(|(job, airs)| {
+            build(
+                job, airs, program, elf, input, window, opts, format, options,
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    let mut metas = Vec::with_capacity(built.len());
+    let mut counts = Vec::new();
+    for (id, (range, job)) in built.iter_mut().zip(&jobs).enumerate() {
+        let (meta, owned_counts) = range.describe(job)?;
+        if !job.terminal() {
+            sha256_count_agrees(id, states_sha256_calls(&meta), &owned_counts)?;
+        }
+        metas.push(meta);
+        if !owned_counts.bitwise.is_empty() {
+            counts.push(owned_counts);
+        }
+    }
+    if let Some((terminal, earlier)) = metas.split_last_mut() {
+        with_block_sha256_k(terminal, earlier);
+    }
+    let sha256_k = airs
+        .last()
+        .ok_or_else(|| invalid("missing terminal range"))?
+        .sha256_k_air(opts)?;
+    let terminal = built
+        .last_mut()
+        .ok_or_else(|| invalid("missing terminal range"))?;
+    for counts in &counts {
+        terminal.add_counts(counts, Some(sha256_k))?;
+    }
+    let (laid, plan) = assemble(
+        &metas,
+        cuts,
+        window,
+        &terminal.laid,
+        elf,
+        program,
+        opts,
+        format,
+        true,
+        false,
+    )?;
+    let cycles = metas[cuts.len()].end as u64;
+    let owners = crate::lfm::cluster_levels::LeafMap::from_owners(&plan.owners, cuts.len() + 1)
+        .map_err(|e| invalid(&e))?;
+    let heights = laid
+        .shapes
+        .iter()
+        .map(|&(_, n)| n as u8)
+        .collect::<Vec<_>>();
+    let statement = laid.statement(&heights).to_owned();
+    Ok((statement, owners, cycles))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::block_whir) fn prove_local(
     cuts: &[usize],
