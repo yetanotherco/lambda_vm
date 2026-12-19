@@ -10192,6 +10192,108 @@ impl kc_body::block::BodyProbe<LfmBuilder> for KcStages {
     }
 }
 
+/// ★ A K / C group's body inputs from the format and the frame, beyond its shapes, layout and
+/// classes (key tag 11): the batched planning; the code's `log_blowup` and the chain's fold word
+/// (with the label lane and the layout, every word of its commit prefix,
+/// [`stark::multilinear_block::commit_ood_prefix_of`]); its chain shape, every field; its
+/// evaluation domain (log size and generator); its round-0 trees' ranges; the local LogUp label
+/// and, under local lookups, its tables' digests. The K / C arm ([`super::emit_kc_group`]) reads
+/// the format and the frame through this alone, and the classifier writes all of it into the key
+/// ([`kc::put_config_in`]), so two groups with equal keys take equal inputs.
+#[derive(Clone, Debug)]
+pub(crate) struct KcConfigIn {
+    pub(crate) planning: BatchedPlanning,
+    pub(crate) log_blowup: usize,
+    pub(crate) fold_word: u64,
+    pub(crate) chain: ChainShape,
+    pub(crate) domain: Domain<GoldilocksField>,
+    pub(crate) trees: Vec<std::ops::Range<usize>>,
+    pub(crate) logup_label: &'static [u8; 32],
+    pub(crate) digests: Vec<stark::multilinear_block::TableDigest>,
+}
+
+impl WhirBlockPlan {
+    /// Group `g`'s [`KcConfigIn`]. `Err` under a per-table argue (no batched planning).
+    pub(crate) fn kc_config_in(&self, g: usize) -> Result<KcConfigIn, String> {
+        let frame = &self.frame;
+        let config = &frame.config;
+        let layout = &frame.stack_layouts[g];
+        let digests = match (&self.local, self.local_classes(g)) {
+            (Some(local), Some(_)) => {
+                let start = self.group_start(g);
+                local.digests[start..start + self.groups[g].len()].to_vec()
+            }
+            _ => Vec::new(),
+        };
+        Ok(KcConfigIn {
+            planning: batched_cap(config)?,
+            log_blowup: config.log_blowup,
+            fold_word: config.fold_word(),
+            chain: self.chain_shape(layout.n_stack()),
+            domain: frame.domains[g].clone(),
+            trees: self.trees(layout),
+            logup_label: stark::multilinear_block::local_logup_label(config),
+            digests,
+        })
+    }
+}
+
+/// Test only (`lfm::kc_gates_tests`): `c` with one field changed, for each field (planning, blowup,
+/// fold word, chain shape fields, domain, trees, label, digests), named.
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) fn kc_config_variants(c: &KcConfigIn) -> Vec<(&'static str, KcConfigIn)> {
+    use multilinear::whir_chain::{GkrLadder, GkrPack};
+    let mut out = Vec::new();
+    let mut with = |name: &'static str, f: &dyn Fn(&mut KcConfigIn)| {
+        let mut v = c.clone();
+        f(&mut v);
+        out.push((name, v));
+    };
+    with("bin_log_cells", &|v| v.planning.bin_log_cells ^= 1);
+    with("pack", &|v| {
+        v.planning.pack = match v.planning.pack {
+            GkrPack::Off => GkrPack::PRODUCTION,
+            GkrPack::Chunks { .. } => GkrPack::Off,
+        }
+    });
+    with("ladder", &|v| {
+        v.planning.ladder = match v.planning.ladder {
+            GkrLadder::Single => GkrLadder::Double,
+            _ => GkrLadder::Single,
+        }
+    });
+    with("log_blowup", &|v| v.log_blowup += 1);
+    with("fold_word", &|v| v.fold_word ^= 1);
+    with("query", &|v| {
+        v.chain.query = match v.chain.query {
+            LeafQuery::V1 => LeafQuery::Lean,
+            LeafQuery::Lean => LeafQuery::V1,
+        }
+    });
+    with("schedule", &|v| v.chain.schedule.push(1));
+    with("domain_log", &|v| v.chain.domain_log.push(1));
+    with("num_vars", &|v| v.chain.num_vars += 1);
+    with("num_queries", &|v| v.chain.num_queries += 1);
+    with("round_queries", &|v| v.chain.round_queries.push(1));
+    with("grind", &|v| v.chain.grind.1 += 1);
+    with("caps", &|v| v.chain.caps.push(1));
+    with("trees", &|v| v.chain.trees += 1);
+    with("digest_words", &|v| v.chain.digest_words += 1);
+    with("final_at", &|v| {
+        v.chain.final_at = match v.chain.final_at {
+            None => Some((0, 0)),
+            Some(_) => None,
+        }
+    });
+    with("domain", &|v| {
+        v.domain = Domain::new(v.domain.log_size() + 1).expect("a smaller two-adic domain");
+    });
+    with("tree_ranges", &|v| v.trees.push(0..1));
+    with("logup_label", &|v| v.logup_label = &[7; 32]);
+    with("digests", &|v| v.digests.push([0; 32]));
+    out
+}
+
 /// ★ A K / C group's body ([`super::whir_batch::emit_kc_body`]: the ladder powers, the local
 /// argue, the fork's entry, the walk segment, the commit-time point and the opening, value-blind)
 /// for a group with no route-2 piece of any kind (no route-2 leaf: no routing cells, no
@@ -10215,14 +10317,13 @@ fn emit_kc_group(
         &[&[usize]],
     ),
 ) -> Option<Vec<(Ext, Ext)>> {
-    let frame = &plan.frame;
-    let config = &frame.config;
-    let layout = &frame.stack_layouts[g];
-    let chain = plan.chain_shape(layout.n_stack());
-    let local = match (&plan.local, plan.local_classes(g)) {
-        (Some(local), Some(classes)) => Some((local, classes)),
-        _ => None,
+    let layout = &plan.frame.stack_layouts[g];
+    // The format and the frame, through the key's own inputs alone.
+    let Ok(cfg) = plan.kc_config_in(g) else {
+        return None;
     };
+    let chain = &cfg.chain;
+    let local = plan.local_classes(g);
     if front.r2_presence.is_some()
         || plan.route2_leaf.is_some()
         || plan.routed(g).is_some()
@@ -10230,8 +10331,8 @@ fn emit_kc_group(
         || kc_legacy()
         || cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
         || plan.prepared.iter().any(|p| p.group == g)
-        || local.is_some_and(|(_, classes)| classes.local.plan.trees() == 0)
-        || !super::whir_epoch::opening_in_body(opening, &chain)
+        || local.is_some_and(|classes| classes.local.plan.trees() == 0)
+        || !super::whir_epoch::opening_in_body(opening, chain)
     {
         return None;
     }
@@ -10241,7 +10342,7 @@ fn emit_kc_group(
     else {
         return None;
     };
-    let planning = batched_cap(config).ok()?;
+    let planning = cfg.planning;
     let legs = super::whir_batch::segment_legs(true, plans, slots, shapes)?;
     let ladder_len = shapes
         .iter()
@@ -10270,46 +10371,46 @@ fn emit_kc_group(
     let dw = plan.digest_words();
     let root_at = plan.root_start(g);
     let answer_at = plan.answer_start(g);
-    let trees = plan.trees(layout);
+    let trees = &cfg.trees;
     let roots = &carried[dw * root_at..dw * (root_at + trees.len())];
     let answers = &answers[answer_at..answer_at + layout.num_polys()];
     let opening = super::whir_epoch::opening_plan(
         b,
         layout,
-        &chain,
-        &frame.domains[g],
-        &trees,
+        chain,
+        &cfg.domain,
+        trees,
         roots.len(),
         (&keys, &vars),
     );
-    let prefix = stark::multilinear_block::commit_ood_prefix(
+    let prefix = stark::multilinear_block::commit_ood_prefix_of(
         super::builder::census_hook::absorbed_label(label) as usize,
-        layout,
-        config,
+        layout.n_stack(),
+        layout.num_polys(),
+        cfg.log_blowup,
+        cfg.fold_word,
     );
+    let log_size = layout.n_stack() + cfg.log_blowup;
     let ladder = planning.ladder();
-    let local = local.map(|(plan_local, classes)| {
-        let start = plan.group_start(g);
-        super::whir_batch::KcLocalIn {
-            global: &classes.global,
-            local: &classes.local,
-            plan: kc_body::block::LocalPlan {
-                n_stack: layout.n_stack(),
-                log_size: layout.n_stack() + config.log_blowup,
-                answers: layout.num_polys(),
-                trees: classes.local.plan.trees(),
-                hints: super::whir_batch::ladder_words(&classes.local.plan, ladder),
-                ladders: super::whir_batch::ladder_plan(
-                    &classes.local.plan,
-                    ladder,
-                    plan.ladder_cap(g),
-                ),
-                members: classes.local.members.clone(),
-                tables: plan.groups[g].len(),
-            },
-            label: stark::multilinear_block::local_logup_label(config),
-            digests: &plan_local.digests[start..start + plan.groups[g].len()],
-        }
+    let local = local.map(|classes| super::whir_batch::KcLocalIn {
+        global: &classes.global,
+        local: &classes.local,
+        plan: kc_body::block::LocalPlan {
+            n_stack: layout.n_stack(),
+            log_size,
+            answers: layout.num_polys(),
+            trees: classes.local.plan.trees(),
+            hints: super::whir_batch::ladder_words(&classes.local.plan, ladder),
+            ladders: super::whir_batch::ladder_plan(
+                &classes.local.plan,
+                ladder,
+                plan.ladder_cap(g),
+            ),
+            members: classes.local.members.clone(),
+            tables: plan.groups[g].len(),
+        },
+        label: cfg.logup_label,
+        digests: &cfg.digests,
     });
     let mut fork = transcript.clone();
     let index = super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes();
@@ -10325,12 +10426,7 @@ fn emit_kc_group(
         &legs,
         (*z, *alpha, *beta, ladder_len),
         plan.ladder_cap(g),
-        (
-            &index,
-            &prefix,
-            layout.n_stack(),
-            layout.n_stack() + config.log_blowup,
-        ),
+        (&index, &prefix, layout.n_stack(), log_size),
         opening,
         (roots, answers),
         &mut KcStages,

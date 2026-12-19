@@ -9,8 +9,9 @@
 //! table or the AIRs); each table's kind, shape and route; the stack layout; the tree, answer and
 //! digest counts and the ladder cap; the local classes (members, argue plan, every class bus's
 //! decisions); every own bus's decisions ([`kc_shape::put_shape`]); the fork's entry transcript
-//! structure ([`super::super::whir_transcript::WhirTranscript::kc_shape`]); and the release
-//! prologue's digest. Values never enter it: they are literal lanes.
+//! structure ([`super::super::whir_transcript::WhirTranscript::kc_shape`]); the release
+//! prologue's digest; and the body's inputs from the format and the frame ([`super::KcConfigIn`]).
+//! Values never enter it: they are literal lanes.
 
 // Stage 1: the walk reads the admission ([`WhirBlockPlan::kc_facts`]); the key is the harness's
 // until the replay (stage 4) reads it.
@@ -77,6 +78,136 @@ fn put_argue_plan(w: &mut KeyW, p: &stark::multilinear_table::ArguePlan) {
     w.usize(p.degree);
 }
 
+fn put_list(w: &mut KeyW, xs: &[usize]) {
+    w.usize(xs.len());
+    for &x in xs {
+        w.usize(x);
+    }
+}
+
+/// A chain shape, every field (an exhaustive pattern: a new field fails to compile here until it
+/// is keyed).
+fn put_chain_shape(w: &mut KeyW, s: &ChainShape) {
+    use multilinear::whir_chain::{NonceLayout, Round0Trees, RoundForm};
+    use multilinear::whir_commit::LeafOrder;
+    let ChainShape {
+        query,
+        schedule,
+        domain_log,
+        num_vars,
+        num_queries,
+        form,
+        round_queries,
+        grind,
+        caps,
+        nonces,
+        group,
+        trees,
+        leaves,
+        round0,
+        digest_words,
+        final_at,
+    } = s;
+    w.tag(match query {
+        LeafQuery::V1 => 0,
+        LeafQuery::Lean => 1,
+    });
+    put_list(w, schedule);
+    put_list(w, domain_log);
+    w.usize(*num_vars);
+    w.usize(*num_queries);
+    match form {
+        RoundForm::Unset => w.tag(0),
+        RoundForm::Whir(r) => {
+            w.tag(1);
+            w.usize(r.shrink());
+            w.u64(u64::from(r.security_bits()));
+            w.usize(r.union_rounds());
+            w.bool(r.caps_by_queries());
+            w.opt_usize(r.max_vars());
+        }
+    }
+    put_list(w, round_queries);
+    w.usize(grind.0);
+    w.usize(grind.1);
+    w.usize(grind.2);
+    put_list(w, caps);
+    w.tag(match nonces {
+        NonceLayout::Three => 0,
+        NonceLayout::Spent => 1,
+    });
+    w.tag(match group {
+        multilinear::whir_chain::GroupFold::PerPoly => 0,
+        multilinear::whir_chain::GroupFold::Indexed => 1,
+    });
+    w.usize(*trees);
+    w.tag(match leaves {
+        LeafOrder::Natural => 0,
+        LeafOrder::Coset => 1,
+    });
+    w.tag(match round0 {
+        Round0Trees::Each => 0,
+        Round0Trees::One => 1,
+    });
+    w.usize(*digest_words);
+    match final_at {
+        None => w.bool(false),
+        Some((at, left)) => {
+            w.bool(true);
+            w.usize(*at);
+            w.usize(*left);
+        }
+    }
+}
+
+/// [`super::KcConfigIn`], every field (an exhaustive pattern, as [`put_chain_shape`]).
+pub(crate) fn put_config_in(w: &mut KeyW, c: &super::KcConfigIn) {
+    use multilinear::whir_chain::{GkrLadder, GkrPack};
+    let super::KcConfigIn {
+        planning,
+        log_blowup,
+        fold_word,
+        chain,
+        domain,
+        trees,
+        logup_label,
+        digests,
+    } = c;
+    let BatchedPlanning {
+        bin_log_cells,
+        pack,
+        ladder,
+    } = planning;
+    w.u64(u64::from(*bin_log_cells));
+    match pack {
+        GkrPack::Off => w.tag(0),
+        GkrPack::Chunks { tree_log_cells } => {
+            w.tag(1);
+            w.u64(u64::from(*tree_log_cells));
+        }
+    }
+    w.tag(match ladder {
+        GkrLadder::Single => 0,
+        GkrLadder::Double => 1,
+        GkrLadder::DoubleC2 => 2,
+    });
+    w.usize(*log_blowup);
+    w.u64(*fold_word);
+    put_chain_shape(w, chain);
+    w.usize(domain.log_size());
+    w.u64(domain.generator().canonical());
+    w.usize(trees.len());
+    for r in trees {
+        w.usize(r.start);
+        w.usize(r.end);
+    }
+    w.bytes(logup_label.as_slice());
+    w.usize(digests.len());
+    for d in digests {
+        w.bytes(d.as_slice());
+    }
+}
+
 impl WhirBlockPlan {
     /// Group `g`'s admission facts ([`KcFacts`]), on the builder as its body would find it and
     /// the front it forks from: the classifier's first half, cheap (no shape is built). `class` is
@@ -140,6 +271,11 @@ impl WhirBlockPlan {
         let class = match kc_shape::kc_admit(&facts) {
             Ok(c) => c,
             Err(why) => return Ok(KcVerdict::NotEligible(why)),
+        };
+        let Ok(config_in) = self.kc_config_in(g) else {
+            return Ok(KcVerdict::NotEligible(
+                "a per-table argue (no batched planning)",
+            ));
         };
         let frame = &self.frame;
         let tables = &self.groups[g];
@@ -219,6 +355,8 @@ impl WhirBlockPlan {
         front.front.transcript.kc_shape(&mut w);
         w.tag(10);
         w.bytes(prologue);
+        w.tag(11);
+        put_config_in(&mut w, &config_in);
         Ok(KcVerdict::Eligible(Box::new(KcCall {
             class,
             shape: w.finish(),
@@ -271,6 +409,23 @@ impl WhirBlockPlan {
             body?;
             out.push((class, at, b.instrs()[before..].to_vec(), marks));
             let _ = b.seal();
+        }
+        Ok(out)
+    }
+
+    /// Test only (`lfm::kc_gates_tests`): each admitted K / C group of this plan's closed block,
+    /// its index and its key (the classifier on the builder after the front; a zero prologue).
+    #[cfg(test)]
+    pub(crate) fn kc_keys(&self) -> Result<Vec<(usize, KcShape)>, String> {
+        let mut b = self.closed_block_builder();
+        let mut at = 0u32;
+        let front = self.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+        let _ = b.seal();
+        let mut out = Vec::new();
+        for g in 0..self.groups.len() {
+            if let KcVerdict::Eligible(call) = self.kc_classify(&front, g, &b, &[0; 32])? {
+                out.push((g, call.shape));
+            }
         }
         Ok(out)
     }

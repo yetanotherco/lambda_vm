@@ -216,7 +216,7 @@ pub struct KcLocal<'a, B: KcBuild, D, U> {
 /// sponge; its point is the group's; then each table's global pair and its local pair).
 pub enum KcWalk<'a, B: KcBuild, D, U> {
     Plain { buses: &'a [U] },
-    Local(KcLocal<'a, B, D, U>),
+    Local(alloc::boxed::Box<KcLocal<'a, B, D, U>>),
 }
 
 /// A K / C group's entry: the ladder's `α` and its powers' count, the fork's native index, and
