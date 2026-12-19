@@ -275,6 +275,14 @@ impl KcBuild for LfmBuilder {
     fn cell_ext(&mut self, c: Cell) -> Ext {
         c.as_ext()
     }
+    fn mux(&mut self, bit: Bit, l: Cell, r: Cell) -> Cell {
+        LfmBuilder::mux(self, bit, l, r)
+    }
+    fn bit_dec(&mut self, x: Felt, n: usize) -> Vec<Bit> {
+        let bits = LfmBuilder::bit_dec(self, x, n);
+        assert_eq!(bits.len(), n, "a decomposition is its count's bits");
+        bits
+    }
     fn enter(&mut self, label: &'static str) {
         super::builder::census_hook::mark(label, true);
     }

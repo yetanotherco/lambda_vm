@@ -138,13 +138,18 @@ fn kc_body_crate_gates() {
         })
         .collect();
     for line in items.iter().map(String::as_str) {
-        // The one exception, and it is length-preserving: a run of hinted words is exactly as
-        // many opaque wires as the count the body passed in (the adapter asserts
-        // `len == count`), and that count is the plan's (the shapes and the format, never the
-        // builder or instance data), so the length carries nothing the body did not hold and
-        // nothing but wires flows back. Named exactly, so no other op may return a sized
-        // collection.
-        if line == "fn hint_run(&mut self, at: &mut Self::Cursor, count: usize) -> Vec<Self::Ext>" {
+        // The two exceptions, both length-preserving: a run of hinted words and a bit
+        // decomposition are exactly as many opaque wires as the count the body passed in (the
+        // adapter asserts `len == count`), and that count is the plan's (the shapes and the
+        // format, never the builder or instance data), so the length carries nothing the body
+        // did not hold and nothing but wires flows back. Named exactly, so no other op may
+        // return a sized collection.
+        if [
+            "fn hint_run(&mut self, at: &mut Self::Cursor, count: usize) -> Vec<Self::Ext>",
+            "fn bit_dec(&mut self, x: Self::Felt, n: usize) -> Vec<Self::Bit>",
+        ]
+        .contains(&line)
+        {
             continue;
         }
         let Some(ret) = line.split("->").nth(1).map(str::trim) else {
