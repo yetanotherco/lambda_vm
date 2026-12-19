@@ -2431,13 +2431,16 @@ fn build_join_from_artifacts(
 /// What the coordinator's join thread returns: today's early join, or the W PoC's proved join
 /// ([`cluster_levels::w_prove`]).
 enum JoinOut {
-    Built(BuiltJoin),
-    W(
-        WlfmProof,
-        cluster_levels::JoinPoints,
-        cluster_levels::JoinLevel,
-    ),
+    Built(Box<BuiltJoin>),
+    W(Box<WJoined>),
 }
+
+/// The W PoC's join: its proof, the leaves' points, the level kept for the wrap loop.
+type WJoined = (
+    WlfmProof,
+    cluster_levels::JoinPoints,
+    cluster_levels::JoinLevel,
+);
 
 /// PoC, design W ([`cluster_levels::w_poc`]): the leaves' children as the early join takes them,
 /// then each leaf's wrap, the join over the wraps and the level above it
@@ -2487,7 +2490,7 @@ fn build_w_join(
         local_free,
     )
     .map_err(fail)?;
-    Ok(JoinOut::W(proof, points, level))
+    Ok(JoinOut::W(Box::new((proof, points, level))))
 }
 
 /// Test hook: the early join build panics or returns an error once every leaf's
@@ -2568,7 +2571,7 @@ fn open_levels(
                         proof_rx,
                         free_rx,
                     )
-                    .map(JoinOut::Built)
+                    .map(|built| JoinOut::Built(Box::new(built)))
                 }))
                 .unwrap_or_else(|_| Err(fail("join build thread panicked")))
             })
@@ -2800,7 +2803,8 @@ fn open_levels(
             .prove_streamed(clock, retained)
             .map(|(proof, points)| (proof, points, Some(Box::new(plan))))
             .map_err(fail),
-        JoinOut::W(proof, points, level) => {
+        JoinOut::W(w) => {
+            let (proof, points, level) = *w;
             *retained = Some(level);
             Ok((proof, points, Some(Box::new(plan))))
         }
@@ -3956,13 +3960,9 @@ impl Worker<'_> {
                     proof
                 };
                 clock.mark("leaf-send-start");
-                let w_wrap = match w_wrap {
-                    // The wrap's leaf (for the unstreamed fallback): this leaf's proof, kept.
-                    Some((wchild, streamed, build)) => {
-                        Some((wchild, streamed, build, proof.clone()))
-                    }
-                    None => None,
-                };
+                // The wrap's leaf (for the unstreamed fallback): this leaf's proof, kept.
+                let w_wrap = w_wrap
+                    .map(|(wchild, streamed, build)| (wchild, streamed, build, proof.clone()));
                 let send_leaf = move || {
                     socket
                         .send_sized_marked(
