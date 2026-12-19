@@ -16,7 +16,6 @@ use multilinear::whir::Domain;
 use crate::tables::types::{FE, GoldilocksField};
 
 use super::builder::{Bit, Ext, LfmBuilder};
-use super::edsl::pow_bits;
 use super::word::{LfmWord, base_word};
 
 // ============================================================================
@@ -71,31 +70,30 @@ pub fn emit_fold_coset_lean(
     index_bits: &[Bit],
     prepared: &LeanAlphas,
 ) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_fold_coset_lean");
-    let levels = prepared.half_alphas.len();
-    assert_eq!(
-        values.len(),
-        1usize << levels,
-        "a block holds one value per folded variable"
-    );
-    if levels == 0 {
-        return values[0];
-    }
-
-    // `x_0⁻¹ = g^(−p)`, from the index's bits against the inverse factors.
+    use kc_body::ConstUse::Pool;
+    // `x_0⁻¹ = g^(−p)`, from the index's bits against the inverse factors `g^(−2^i)` (by
+    // squaring the one before: one squaring a bit, not a power each).
     let generator_inv = domain
         .generator()
         .inv()
         .expect("a domain generator is nonzero");
-    // `g^(−2^i)` by squaring the one before (one squaring a bit, not a power each).
     let mut factors: Vec<FE> = Vec::with_capacity(index_bits.len());
     let mut f = generator_inv;
     for _ in 0..index_bits.len() {
         factors.push(f);
         f = f.square();
     }
-    let x_inv = pow_bits(b, index_bits, &factors, FE::one());
-    emit_fold_coset_lean_at(b, values, domain, x_inv, prepared)
+    let levels = prepared.half_alphas.len();
+    kc_body::fold::emit_fold_coset_lean(
+        b,
+        values,
+        index_bits,
+        factors.iter().map(|f| Pool(*f)),
+        Pool(FE::one()),
+        &prepared.half_alphas,
+        prepared.half,
+        coset_strides(domain, levels).map(Pool),
+    )
 }
 
 /// [`emit_fold_coset_lean`] from its point `x_0⁻¹` already computed (a cell): the levels'
@@ -108,50 +106,39 @@ pub(crate) fn emit_fold_coset_lean_at(
     x_inv: super::builder::Felt,
     prepared: &LeanAlphas,
 ) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_fold_coset_lean_at");
     let levels = prepared.half_alphas.len();
-    assert_eq!(values.len(), 1usize << levels);
-    let mut x_inv = x_inv;
-    let half = prepared.half.as_ext();
+    kc_body::fold::emit_fold_coset_lean_at(
+        b,
+        values,
+        x_inv,
+        &prepared.half_alphas,
+        prepared.half,
+        coset_strides(domain, levels).map(kc_body::ConstUse::Pool),
+    )
+}
 
-    let mut current: Vec<Ext> = values.to_vec();
-    let mut current_domain = domain.clone();
-    for (level, half_alpha) in prepared.half_alphas.iter().enumerate() {
+/// The lean fold's slot constants `η^(−t)` (`t ≥ 1`), level by level: each level's stride is
+/// its domain's generator to the domain's size over the level's values, inverted, and a level's
+/// domain is the one before squared. Program constants, computed as the body reads them.
+fn coset_strides(domain: &Domain<GoldilocksField>, levels: usize) -> impl Iterator<Item = FE> {
+    let mut d = domain.clone();
+    (0..levels).flat_map(move |level| {
         if level > 0 {
-            x_inv = b.mul(x_inv, x_inv);
+            d = d
+                .squared()
+                .expect("a domain of at least two points squares");
         }
-        let pairs = current.len() / 2;
-        // This level's stride `η`, inverted: `η^(−t)` is a program constant per
-        // slot, so the point never steps at run time.
-        let eta_inv = current_domain
+        let len = 1usize << (levels - level);
+        let eta_inv = d
             .generator()
-            .pow((current_domain.size() / current.len()) as u64)
+            .pow((d.size() / len) as u64)
             .inv()
             .expect("a coset stride is nonzero");
-        let u = b.emul_base(*half_alpha, x_inv);
-
-        let mut next = Vec::with_capacity(pairs);
-        // `η^(−t)`, one product a slot.
-        let mut eta_t = FE::one();
-        for t in 0..pairs {
-            let (a, c) = (current[t], current[t + pairs]);
-            let w = if t == 0 {
-                b.eadd(u, half)
-            } else {
-                eta_t *= eta_inv;
-                let step = b.felt_const(eta_t);
-                b.emul_add(u, step.as_ext(), half)
-            };
-            let difference = b.esub(a, c);
-            next.push(b.emul_add(difference, w, c));
-        }
-        current = next;
-        current_domain = current_domain
-            .squared()
-            .expect("a domain of at least two points squares");
-    }
-
-    current[0]
+        (1..len / 2).scan(FE::one(), move |eta_t, _| {
+            *eta_t *= eta_inv;
+            Some(*eta_t)
+        })
+    })
 }
 
 /// INSTRUCTIONS [`emit_fold_coset_lean`] emits for a block of `block` values
@@ -284,6 +271,165 @@ mod kc_port_tests {
                 format!("{:?} {:?} {:?}", b.instrs(), l.half_alphas, l.half)
             };
             assert_eq!(run(true), run(false), "uniform {uniform}");
+        }
+    }
+}
+
+/// The pre-port emitters, kept as the stage-2 test oracle.
+#[cfg(test)]
+mod legacy_coset {
+    use super::*;
+
+    pub(super) fn legacy_emit_fold_coset_lean(
+        b: &mut LfmBuilder,
+        values: &[Ext],
+        domain: &Domain<GoldilocksField>,
+        index_bits: &[Bit],
+        prepared: &LeanAlphas,
+    ) -> Ext {
+        let _cs = super::super::builder::census_hook::Scope::new("emit_fold_coset_lean");
+        let levels = prepared.half_alphas.len();
+        assert_eq!(
+            values.len(),
+            1usize << levels,
+            "a block holds one value per folded variable"
+        );
+        if levels == 0 {
+            return values[0];
+        }
+
+        // `x_0⁻¹ = g^(−p)`, from the index's bits against the inverse factors.
+        let generator_inv = domain
+            .generator()
+            .inv()
+            .expect("a domain generator is nonzero");
+        // `g^(−2^i)` by squaring the one before (one squaring a bit, not a power each).
+        let mut factors: Vec<FE> = Vec::with_capacity(index_bits.len());
+        let mut f = generator_inv;
+        for _ in 0..index_bits.len() {
+            factors.push(f);
+            f = f.square();
+        }
+        let x_inv = super::super::edsl::pow_bits(b, index_bits, &factors, FE::one());
+        legacy_emit_fold_coset_lean_at(b, values, domain, x_inv, prepared)
+    }
+
+    /// [`emit_fold_coset_lean`] from its point `x_0⁻¹` already computed (a cell): the levels'
+    /// strides `η^(−t)` are `domain`'s `2^levels`-th roots, the same for every domain of at least
+    /// `2^levels` points, so a caller whose domain is data (route 2) passes any such one.
+    pub(super) fn legacy_emit_fold_coset_lean_at(
+        b: &mut LfmBuilder,
+        values: &[Ext],
+        domain: &Domain<GoldilocksField>,
+        x_inv: super::super::builder::Felt,
+        prepared: &LeanAlphas,
+    ) -> Ext {
+        let _cs = super::super::builder::census_hook::Scope::new("emit_fold_coset_lean_at");
+        let levels = prepared.half_alphas.len();
+        assert_eq!(values.len(), 1usize << levels);
+        let mut x_inv = x_inv;
+        let half = prepared.half.as_ext();
+
+        let mut current: Vec<Ext> = values.to_vec();
+        let mut current_domain = domain.clone();
+        for (level, half_alpha) in prepared.half_alphas.iter().enumerate() {
+            if level > 0 {
+                x_inv = b.mul(x_inv, x_inv);
+            }
+            let pairs = current.len() / 2;
+            // This level's stride `η`, inverted: `η^(−t)` is a program constant per
+            // slot, so the point never steps at run time.
+            let eta_inv = current_domain
+                .generator()
+                .pow((current_domain.size() / current.len()) as u64)
+                .inv()
+                .expect("a coset stride is nonzero");
+            let u = b.emul_base(*half_alpha, x_inv);
+
+            let mut next = Vec::with_capacity(pairs);
+            // `η^(−t)`, one product a slot.
+            let mut eta_t = FE::one();
+            for t in 0..pairs {
+                let (a, c) = (current[t], current[t + pairs]);
+                let w = if t == 0 {
+                    b.eadd(u, half)
+                } else {
+                    eta_t *= eta_inv;
+                    let step = b.felt_const(eta_t);
+                    b.emul_add(u, step.as_ext(), half)
+                };
+                let difference = b.esub(a, c);
+                next.push(b.emul_add(difference, w, c));
+            }
+            current = next;
+            current_domain = current_domain
+                .squared()
+                .expect("a domain of at least two points squares");
+        }
+
+        current[0]
+    }
+}
+
+#[cfg(test)]
+mod kc_port_tests_coset {
+    use super::*;
+    use crate::tables::types::GoldilocksExtension;
+
+    /// The ported lean coset fold (from the bits and from a point) is the pre-port one
+    /// instruction for instruction and scope mark for scope mark, over zero to three levels and
+    /// two domains, on interned and uniform builders with an open and a closed pool.
+    #[test]
+    fn ported_coset_fold_matches_the_legacy_one() {
+        use super::super::builder::census_hook;
+        let fee = |x: u64| FE::from(x).to_extension::<GoldilocksExtension>();
+        for (uniform, closed) in [(false, false), (true, false), (true, true)] {
+            for k in [4usize, 7] {
+                let domain = Domain::<GoldilocksField>::new(k).expect("a two-adic domain");
+                for levels in 0..=3usize {
+                    let run = |legacy: bool| {
+                        census_hook::ON.with(|o| o.set(true));
+                        census_hook::N.with(|n| n.set(0));
+                        census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                        let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                        b.intern_release(&fold_coset_constants_lean(&domain, levels, 3));
+                        if closed {
+                            b.close_pool();
+                        }
+                        let values: Vec<Ext> = (0..1u64 << levels)
+                            .map(|i| b.ext_lit(&fee(10 + i)))
+                            .collect();
+                        let alphas: Vec<Ext> = (0..levels as u64)
+                            .map(|i| b.ext_lit(&fee(50 + i)))
+                            .collect();
+                        let prepared = prepare_lean_alphas(&mut b, &alphas);
+                        let bits: Vec<Bit> = (0..3).map(|i| b.bit_const(i % 2 == 0)).collect();
+                        let x_inv = b.felt_lit(FE::from(77u64));
+                        if legacy {
+                            let _ = legacy_coset::legacy_emit_fold_coset_lean(
+                                &mut b, &values, &domain, &bits, &prepared,
+                            );
+                            let _ = legacy_coset::legacy_emit_fold_coset_lean_at(
+                                &mut b, &values, &domain, x_inv, &prepared,
+                            );
+                        } else {
+                            let _ =
+                                emit_fold_coset_lean(&mut b, &values, &domain, &bits, &prepared);
+                            let _ =
+                                emit_fold_coset_lean_at(&mut b, &values, &domain, x_inv, &prepared);
+                        }
+                        census_hook::ON.with(|o| o.set(false));
+                        let marks =
+                            census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                        format!("{:?} {:?}", b.instrs(), marks)
+                    };
+                    assert_eq!(
+                        run(true),
+                        run(false),
+                        "uniform {uniform} closed {closed} k {k} levels {levels}"
+                    );
+                }
+            }
         }
     }
 }

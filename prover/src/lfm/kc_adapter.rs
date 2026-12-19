@@ -136,6 +136,9 @@ impl KcBuild for LfmBuilder {
     fn felt_cell(&mut self, f: Felt) -> Cell {
         f.as_cell()
     }
+    fn felt_ext(&mut self, f: Felt) -> Ext {
+        f.as_ext()
+    }
     fn cell_felt(&mut self, c: Cell) -> Felt {
         Felt(c.addr())
     }

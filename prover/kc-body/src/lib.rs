@@ -22,6 +22,7 @@ pub mod cap;
 pub mod fold;
 pub mod poly;
 pub mod pre;
+pub mod stacked;
 
 /// A constant the code itself fixes (never instance data): its pool resolution is a function of
 /// the value and the release prologue alone.
@@ -94,6 +95,8 @@ pub trait KcBuild {
     fn word_code(&mut self, lanes: [u64; 4]) -> Self::Cell;
     /// A base wire as a word cell (no instruction).
     fn felt_cell(&mut self, f: Self::Felt) -> Self::Cell;
+    /// A base wire read as an extension wire (no instruction).
+    fn felt_ext(&mut self, f: Self::Felt) -> Self::Ext;
     /// A word cell as a base wire (no instruction).
     fn cell_felt(&mut self, c: Self::Cell) -> Self::Felt;
     /// `(bit ? r : l, bit ? l : r)`.

@@ -43,11 +43,7 @@ use super::whir_transcript::{
 
 /// Use the caller's shared `γ` powers as column weights. They must come from the challenge drawn
 /// after the column-value absorbs.
-#[derive(Clone, Copy)]
-pub struct ColumnClaim<'a> {
-    pub point: &'a [Ext],
-    pub weight: Ext,
-}
+pub type ColumnClaim<'a> = kc_body::stacked::ColumnClaim<'a, Ext>;
 
 /// INSTRUCTIONS [`emit_weight_at`] emits for one stacked polynomial, given
 /// which columns share a claimed point.
@@ -144,7 +140,6 @@ pub fn emit_weight_at(
     claims: &[ColumnClaim<'_>],
     at: &[Ext],
 ) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_weight_at");
     assert_eq!(
         at.len(),
         layout.n_stack(),
@@ -155,17 +150,25 @@ pub fn emit_weight_at(
         layout.placements().len(),
         "one claim per column of the layout"
     );
+    let plan = weight_plan(layout, poly, claims);
+    kc_body::stacked::emit_weight_at(b, plan.as_ref(), claims, at)
+}
 
+/// [`emit_weight_at`]'s plan ([`kc_body::stacked::WeightPlan`]): the polynomial's columns, the
+/// corner-indicator tree over them, and the columns grouped by their claimed point's wires (the
+/// key is the point's addresses, in order). `None` when the polynomial has no column.
+fn weight_plan(
+    layout: &StackedLayout,
+    poly: usize,
+    claims: &[ColumnClaim<'_>],
+) -> Option<kc_body::stacked::WeightPlan> {
     let placements = layout.placements();
     let columns: Vec<usize> = (0..placements.len())
         .filter(|&column| placements[column].poly == poly)
         .collect();
     if columns.is_empty() {
-        return b.ext_const(&FEE::zero());
+        return None;
     }
-
-    // Columns sharing a claimed point share its `eq`. The key is the point's
-    // wires, in order.
     let mut groups: Vec<(Vec<Addr>, Vec<usize>)> = Vec::new();
     for &column in &columns {
         let key: Vec<Addr> = claims[column].point.iter().map(Ext::addr).collect();
@@ -174,92 +177,48 @@ pub fn emit_weight_at(
             None => groups.push((key, vec![column])),
         }
     }
-
-    // Corner indicators as a prefix tree: depth by depth, each formed parent `v` gives its children
-    // `v · (1 − at_k)` and `v − v · (1 − at_k) = v · at_k`. Columns side by side share all but
-    // their last bits, so the tree pays about two rows per column instead of one per prefix bit,
-    // and every read is at a position-fixed address (no per-bit choice of operand).
-    let one = b.ext_const(&FEE::one());
-    let parents = weight_tree_parents(layout, &columns);
-    // `nodes[k]`: the formed depth-`k` nodes as (index, value), in increasing index order.
-    let mut nodes: Vec<Vec<(usize, Ext)>> = Vec::with_capacity(parents.len());
-    nodes.push(vec![(0, one)]);
-    for k in 1..parents.len() {
-        let not_at = {
-            let _s = super::builder::census_hook::Scope::new("weight_not_at");
-            b.esub(one, at[k - 1])
-        };
-        let above = &nodes[k - 1];
-        let mut level = Vec::with_capacity(2 * parents[k].len());
-        let mut at_above = 0usize;
-        for &parent in &parents[k] {
-            let _s = super::builder::census_hook::Scope::new("weight_pair");
-            while above[at_above].0 != parent {
-                at_above += 1;
-            }
-            let value = above[at_above].1;
-            let low = b.emul(value, not_at);
-            let high = b.esub(value, low);
-            level.push((2 * parent, low));
-            level.push((2 * parent + 1, high));
-        }
-        nodes.push(level);
-    }
-    let node = |depth: usize, index: usize| -> Ext {
-        let level = &nodes[depth];
-        let at = level
-            .binary_search_by_key(&index, |&(i, _)| i)
-            .expect("every column's prefix is a formed node");
-        level[at].1
-    };
-
-    let mut total: Option<Ext> = None;
-
-    for (_, members) in &groups {
-        let _s = super::builder::census_hook::Scope::new("weight_group");
-        let leader = members[0];
-        let prefix = prefix_len(layout, leader);
-        assert_eq!(
-            claims[leader].point.len(),
-            placements[leader].num_vars,
-            "a column is claimed on its own cube"
-        );
-        let eq_low = emit_eq_eval(b, claims[leader].point, &at[prefix..]);
-
-        let mut inner: Option<Ext> = None;
-        for &column in members {
-            let _s = super::builder::census_hook::Scope::new("weight_column");
-            let depth = prefix_len(layout, column);
-            if depth == 0 {
-                super::builder::census_hook::note(|| {
-                    format!(
-                        "weight fill: column {column} of {} (poly {poly} of {}), n_stack {}, columns in this poly {}",
-                        placements.len(),
-                        layout.num_polys(),
-                        placements[column].n_stack,
-                        columns.len()
-                    )
-                });
-            }
-            // A column filling the whole stack has an empty indicator: the root, the interned `1`.
-            let indicator = node(
-                depth,
-                placements[column].offset >> placements[column].num_vars,
+    let groups = groups
+        .into_iter()
+        .map(|(_, members)| {
+            let leader = members[0];
+            assert_eq!(
+                claims[leader].point.len(),
+                placements[leader].num_vars,
+                "a column is claimed on its own cube"
             );
-            let weight = claims[column].weight;
-            inner = Some(match inner {
-                None => b.emul(indicator, weight),
-                Some(acc) => b.emul_add(indicator, weight, acc),
-            });
-        }
-        let inner = inner.expect("a group holds at least one column");
-        total = Some(match total {
-            None => b.emul(eq_low, inner),
-            Some(acc) => b.emul_add(eq_low, inner, acc),
-        });
-    }
-
-    total.expect("a non-empty polynomial has at least one group")
+            let members = members
+                .into_iter()
+                .map(|column| {
+                    let depth = prefix_len(layout, column);
+                    if depth == 0 {
+                        super::builder::census_hook::note(|| {
+                            format!(
+                                "weight fill: column {column} of {} (poly {poly} of {}), n_stack {}, columns in this poly {}",
+                                placements.len(),
+                                layout.num_polys(),
+                                placements[column].n_stack,
+                                columns.len()
+                            )
+                        });
+                    }
+                    (
+                        column,
+                        depth,
+                        placements[column].offset >> placements[column].num_vars,
+                    )
+                })
+                .collect();
+            kc_body::stacked::WeightGroup {
+                leader,
+                prefix: prefix_len(layout, leader),
+                members,
+            }
+        })
+        .collect();
+    Some(kc_body::stacked::WeightPlan {
+        parents: weight_tree_parents(layout, &columns),
+        groups,
+    })
 }
 
 /// How many high variables of the stack a column's prefix selects.
@@ -1225,5 +1184,193 @@ pub(crate) mod bounded_debug {
     }
     pub(crate) fn set(on: bool) {
         ON.with(|c| c.set(on));
+    }
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_weight_at(
+    b: &mut LfmBuilder,
+    layout: &StackedLayout,
+    poly: usize,
+    claims: &[ColumnClaim<'_>],
+    at: &[Ext],
+) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_weight_at");
+    assert_eq!(
+        at.len(),
+        layout.n_stack(),
+        "the weight is evaluated on the stacked cube"
+    );
+    assert_eq!(
+        claims.len(),
+        layout.placements().len(),
+        "one claim per column of the layout"
+    );
+
+    let placements = layout.placements();
+    let columns: Vec<usize> = (0..placements.len())
+        .filter(|&column| placements[column].poly == poly)
+        .collect();
+    if columns.is_empty() {
+        return b.ext_const(&FEE::zero());
+    }
+
+    // Columns sharing a claimed point share its `eq`. The key is the point's
+    // wires, in order.
+    let mut groups: Vec<(Vec<Addr>, Vec<usize>)> = Vec::new();
+    for &column in &columns {
+        let key: Vec<Addr> = claims[column].point.iter().map(Ext::addr).collect();
+        match groups.iter_mut().find(|(seen, _)| *seen == key) {
+            Some((_, members)) => members.push(column),
+            None => groups.push((key, vec![column])),
+        }
+    }
+
+    // Corner indicators as a prefix tree: depth by depth, each formed parent `v` gives its children
+    // `v · (1 − at_k)` and `v − v · (1 − at_k) = v · at_k`. Columns side by side share all but
+    // their last bits, so the tree pays about two rows per column instead of one per prefix bit,
+    // and every read is at a position-fixed address (no per-bit choice of operand).
+    let one = b.ext_const(&FEE::one());
+    let parents = weight_tree_parents(layout, &columns);
+    // `nodes[k]`: the formed depth-`k` nodes as (index, value), in increasing index order.
+    let mut nodes: Vec<Vec<(usize, Ext)>> = Vec::with_capacity(parents.len());
+    nodes.push(vec![(0, one)]);
+    for k in 1..parents.len() {
+        let not_at = {
+            let _s = super::builder::census_hook::Scope::new("weight_not_at");
+            b.esub(one, at[k - 1])
+        };
+        let above = &nodes[k - 1];
+        let mut level = Vec::with_capacity(2 * parents[k].len());
+        let mut at_above = 0usize;
+        for &parent in &parents[k] {
+            let _s = super::builder::census_hook::Scope::new("weight_pair");
+            while above[at_above].0 != parent {
+                at_above += 1;
+            }
+            let value = above[at_above].1;
+            let low = b.emul(value, not_at);
+            let high = b.esub(value, low);
+            level.push((2 * parent, low));
+            level.push((2 * parent + 1, high));
+        }
+        nodes.push(level);
+    }
+    let node = |depth: usize, index: usize| -> Ext {
+        let level = &nodes[depth];
+        let at = level
+            .binary_search_by_key(&index, |&(i, _)| i)
+            .expect("every column's prefix is a formed node");
+        level[at].1
+    };
+
+    let mut total: Option<Ext> = None;
+
+    for (_, members) in &groups {
+        let _s = super::builder::census_hook::Scope::new("weight_group");
+        let leader = members[0];
+        let prefix = prefix_len(layout, leader);
+        assert_eq!(
+            claims[leader].point.len(),
+            placements[leader].num_vars,
+            "a column is claimed on its own cube"
+        );
+        let eq_low = super::whir_poly::emit_eq_eval(b, claims[leader].point, &at[prefix..]);
+
+        let mut inner: Option<Ext> = None;
+        for &column in members {
+            let _s = super::builder::census_hook::Scope::new("weight_column");
+            let depth = prefix_len(layout, column);
+            if depth == 0 {
+                super::builder::census_hook::note(|| {
+                    format!(
+                        "weight fill: column {column} of {} (poly {poly} of {}), n_stack {}, columns in this poly {}",
+                        placements.len(),
+                        layout.num_polys(),
+                        placements[column].n_stack,
+                        columns.len()
+                    )
+                });
+            }
+            // A column filling the whole stack has an empty indicator: the root, the interned `1`.
+            let indicator = node(
+                depth,
+                placements[column].offset >> placements[column].num_vars,
+            );
+            let weight = claims[column].weight;
+            inner = Some(match inner {
+                None => b.emul(indicator, weight),
+                Some(acc) => b.emul_add(indicator, weight, acc),
+            });
+        }
+        let inner = inner.expect("a group holds at least one column");
+        total = Some(match total {
+            None => b.emul(eq_low, inner),
+            Some(acc) => b.emul_add(eq_low, inner, acc),
+        });
+    }
+
+    total.expect("a non-empty polynomial has at least one group")
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+    use crate::tables::types::{FE, GoldilocksExtension};
+
+    /// The ported weight is the pre-port one instruction for instruction and scope mark for
+    /// scope mark: equal and mixed heights, shared and distinct points, a spill into a second
+    /// polynomial, a full-stack column, and a polynomial with no column.
+    #[test]
+    fn ported_weight_matches_the_legacy_one() {
+        use super::super::builder::census_hook;
+        let fee = |x: u64| FE::from(x).to_extension::<GoldilocksExtension>();
+        let cases: Vec<(Vec<usize>, usize, Vec<usize>)> = vec![
+            (vec![3; 8], 6, (0..8).map(|c| c % 2).collect()),
+            (vec![4, 3, 3, 2, 2, 5], 6, vec![0, 1, 1, 2, 2, 3]),
+            (vec![3; 12], 6, (0..12).map(|c| c % 3).collect()),
+            (vec![5, 5], 5, vec![0, 1]),
+        ];
+        for (heights, n_stack, group_of) in cases {
+            let layout = StackedLayout::build(&heights, n_stack).expect("the layout packs");
+            for poly in 0..=layout.num_polys() {
+                let run = |legacy: bool| {
+                    census_hook::ON.with(|o| o.set(true));
+                    census_hook::N.with(|n| n.set(0));
+                    census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                    let mut b = LfmBuilder::new().with_uniform_literals(true);
+                    let at: Vec<Ext> = (0..n_stack)
+                        .map(|i| b.ext_lit(&fee(100 + i as u64)))
+                        .collect();
+                    let groups = group_of.iter().max().map_or(0, |g| g + 1);
+                    let points: Vec<Vec<Ext>> = (0..groups)
+                        .map(|g| {
+                            let c = group_of.iter().position(|&x| x == g).unwrap();
+                            (0..layout.placements()[c].num_vars)
+                                .map(|i| b.ext_lit(&fee(200 + 10 * g as u64 + i as u64)))
+                                .collect()
+                        })
+                        .collect();
+                    let claims: Vec<ColumnClaim<'_>> = group_of
+                        .iter()
+                        .enumerate()
+                        .map(|(column, &group)| ColumnClaim {
+                            point: &points[group],
+                            weight: b.ext_lit(&fee(300 + column as u64)),
+                        })
+                        .collect();
+                    let _ = if legacy {
+                        legacy_emit_weight_at(&mut b, &layout, poly, &claims, &at)
+                    } else {
+                        emit_weight_at(&mut b, &layout, poly, &claims, &at)
+                    };
+                    census_hook::ON.with(|o| o.set(false));
+                    let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                    format!("{:?} {:?}", b.instrs(), marks)
+                };
+                assert_eq!(run(true), run(false), "{heights:?} poly {poly}");
+            }
+        }
     }
 }
