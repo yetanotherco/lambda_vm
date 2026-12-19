@@ -501,6 +501,19 @@ pub(crate) fn stacked_plan(
     })
 }
 
+/// The runs of a stacked opening's plan ([`stacked_plan_keyed`]'s, its chains' constants
+/// undecided): what a K / C group's key reads of its opening's pooled requests
+/// ([`super::whir_block::KcRows`]).
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+pub(crate) fn stacked_runs(
+    b: &LfmBuilder,
+    layout: &StackedLayout,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+) -> Vec<kc_body::stacked::RunPlan<crate::tables::types::FE>> {
+    stacked_plan_with(b, layout, shape, domain, |_| None).runs
+}
+
 /// [`stacked_plan`] with each polynomial's weight plan from `weights`.
 fn stacked_plan_with(
     b: &LfmBuilder,

@@ -432,6 +432,67 @@ pub(crate) fn decode_config_in(section: &[u8]) -> Option<super::KcConfigIn> {
     })
 }
 
+/// A group's pooled-request rows ([`super::KcRows`]) in the key's grammar (tag 13): each list its
+/// count, then each row a presence byte and the row.
+pub(crate) fn put_rows(w: &mut KeyW, rows: &super::KcRows) {
+    let row = |w: &mut KeyW, r: &Option<u64>| match *r {
+        None => w.bool(false),
+        Some(addr) => {
+            w.bool(true);
+            w.u64(addr);
+        }
+    };
+    let list = |w: &mut KeyW, rs: &[Option<u64>]| {
+        w.usize(rs.len());
+        rs.iter().for_each(|r| row(w, r));
+    };
+    for lists in [&rows.fixed, &rows.own, &rows.global, &rows.local] {
+        w.usize(lists.len());
+        lists.iter().for_each(|rs| list(w, rs));
+    }
+    list(w, &rows.chain);
+}
+
+/// ★ A key's pooled-request rows ([`KcShape::rows_section`]), decoded: [`put_rows`]'s inverse
+/// (`None` for a malformed section, trailing bytes included).
+pub(crate) fn decode_rows(section: &[u8]) -> Option<super::KcRows> {
+    let mut r = KeyR::new(section);
+    if r.tag()? != 13 {
+        return None;
+    }
+    fn list(r: &mut KeyR<'_>) -> Option<Vec<Option<u64>>> {
+        let n = r.usize()?;
+        (0..n)
+            .map(|_| Some(if r.bool()? { Some(r.u64()?) } else { None }))
+            .collect()
+    }
+    let mut lists = || -> Option<Vec<Vec<Option<u64>>>> {
+        let n = r.usize()?;
+        (0..n).map(|_| list(&mut r)).collect()
+    };
+    let (fixed, own, global, local) = (lists()?, lists()?, lists()?, lists()?);
+    let chain = list(&mut r)?;
+    r.done().then_some(super::KcRows {
+        fixed,
+        own,
+        global,
+        local,
+        chain,
+    })
+}
+
+/// Test only: `rows` encoded ([`put_rows`]) and decoded back ([`decode_rows`]); the K / C arm
+/// takes them under [`super::KC_DECODED`].
+#[cfg(test)]
+pub(crate) fn rows_roundtrip(rows: &super::KcRows) -> super::KcRows {
+    let mut w = KeyW::new();
+    w.tag(13);
+    put_rows(&mut w, rows);
+    let key = w.finish();
+    decode_rows(&key.as_bytes()[super::super::kc_shape::KC_SHAPE_DOMAIN.len()..])
+        .expect("written rows decode")
+}
+
 /// Test only: `c` encoded ([`put_config_in`]) and decoded back ([`decode_config_in`]); the K / C
 /// arm takes it under [`super::KC_DECODED`].
 #[cfg(test)]
@@ -599,6 +660,27 @@ impl WhirBlockPlan {
         for shape in &table_shapes {
             w.bytes(&table_in_digest(shape));
         }
+        // Every pooled request of the body, decided over the closed pool (tag 13; the admission
+        // holds only a closed pool), then the section's length ([`KcShape::rows_section`]).
+        let runs = super::super::whir_stacked::stacked_runs(
+            b,
+            layout,
+            &config_in.chain,
+            &config_in.domain,
+        );
+        let Some(rows) = super::KcRows::of(
+            b,
+            &table_shapes,
+            self.local_classes(g).map(|c| &**c),
+            &runs,
+        ) else {
+            return Ok(KcVerdict::NotEligible("an open pool"));
+        };
+        let rows_at = w.written();
+        w.tag(13);
+        put_rows(&mut w, &rows);
+        let rows_len = w.written() - rows_at;
+        w.usize(rows_len);
         let section = w.written();
         w.tag(11);
         put_config_in(&mut w, &config_in);
@@ -692,6 +774,36 @@ impl WhirBlockPlan {
                 Ok((g, key, digests))
             })
             .collect()
+    }
+
+    /// Test only (`lfm::kc_gates_tests`): each admitted K / C group of this plan's closed block,
+    /// emitted after the front as the walk emits it, with its body's pooled requests by form
+    /// ([`super::super::kc_adapter::CONST_ASKS`]).
+    #[cfg(test)]
+    pub(crate) fn kc_body_asks(&self) -> Result<Vec<(usize, char, [u64; 5])>, String> {
+        use super::super::kc_adapter::CONST_ASKS;
+        let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
+        let mut b = self.closed_block_builder();
+        let mut at = 0u32;
+        let front = self.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+        let _ = b.seal();
+        let mut out = Vec::new();
+        for g in 0..self.groups.len() {
+            let facts = self.kc_facts(&front, g, &b, classes.get(g).copied().flatten())?;
+            let Ok(class) = kc_shape::kc_admit(&facts) else {
+                continue;
+            };
+            let first = b.next_addr();
+            b.resume_at(first, 0, &[])?;
+            CONST_ASKS.with(|c| c.set([0; 5]));
+            let mut at = 0u32;
+            let body = self.s2_emit_group(&mut b, &front, g, &mut at);
+            let asks = CONST_ASKS.with(std::cell::Cell::get);
+            body?;
+            let _ = b.seal();
+            out.push((g, class, asks));
+        }
+        Ok(out)
     }
 
     /// Test only (the census tripwire, `lfm::kc_gates_tests`): each admitted K / C group of this
