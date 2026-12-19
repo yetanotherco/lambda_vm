@@ -120,11 +120,15 @@ pub fn emit_final_check<B: KcBuild>(
     b.leave("emit_final_check");
 }
 
+/// A round-form shift claim: its scale `γ^{j+1}`, its point (base felts) and how many variables
+/// were bound when it entered.
+pub type ShiftClaim<E, F> = (E, Vec<F>, usize);
+
 /// The round form's shift claims added to `weight`: each `scale · eq(point, α_{bound..})`, the
 /// point base felts, every challenge's `(1 − α, 2α − 1)` formed once from the first bound on.
 pub fn emit_shift_weight<B: KcBuild>(
     b: &mut B,
-    shift: &[(B::Ext, Vec<B::Felt>, usize)],
+    shift: &[ShiftClaim<B::Ext, B::Felt>],
     alphas: &[B::Ext],
     mut weight: B::Ext,
     one: B::Ext,

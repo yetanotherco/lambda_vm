@@ -518,6 +518,51 @@ fn legacy_emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) ->
     powers
 }
 
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_sumcheck_round(
+    b: &mut LfmBuilder,
+    claim: Ext,
+    evaluations: &[Ext],
+    challenge: Ext,
+) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_sumcheck_round");
+    let d = evaluations.len();
+    assert!(
+        d >= 1,
+        "a sumcheck round sends at least one evaluation; the host clamps the degree to 1"
+    );
+
+    // `g(0)` is recovered, not sent.
+    let mut level = Vec::with_capacity(d + 1);
+    level.push(b.esub(claim, evaluations[0]));
+    level.extend_from_slice(evaluations);
+
+    // The difference triangle, keeping `Δ^k y_0` — the head of every level.
+    let mut deltas = Vec::with_capacity(d + 1);
+    deltas.push(level[0]);
+    while level.len() > 1 {
+        let next: Vec<Ext> = level
+            .windows(2)
+            .map(|pair| b.esub(pair[1], pair[0]))
+            .collect();
+        deltas.push(next[0]);
+        level = next;
+    }
+
+    // The nest, from the innermost level out.
+    let mut acc = deltas[d];
+    for k in (0..d).rev() {
+        let u = if k == 0 {
+            challenge
+        } else {
+            emit_newton_step(b, challenge, k)
+        };
+        acc = b.emul_add(u, acc, deltas[k]);
+    }
+    acc
+}
+
 #[cfg(test)]
 mod kc_port_tests {
     use super::*;
@@ -573,47 +618,3 @@ mod kc_port_tests {
     }
 }
 
-/// The pre-port emitter, kept as the stage-2 test oracle.
-#[cfg(test)]
-fn legacy_emit_sumcheck_round(
-    b: &mut LfmBuilder,
-    claim: Ext,
-    evaluations: &[Ext],
-    challenge: Ext,
-) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_sumcheck_round");
-    let d = evaluations.len();
-    assert!(
-        d >= 1,
-        "a sumcheck round sends at least one evaluation; the host clamps the degree to 1"
-    );
-
-    // `g(0)` is recovered, not sent.
-    let mut level = Vec::with_capacity(d + 1);
-    level.push(b.esub(claim, evaluations[0]));
-    level.extend_from_slice(evaluations);
-
-    // The difference triangle, keeping `Δ^k y_0` — the head of every level.
-    let mut deltas = Vec::with_capacity(d + 1);
-    deltas.push(level[0]);
-    while level.len() > 1 {
-        let next: Vec<Ext> = level
-            .windows(2)
-            .map(|pair| b.esub(pair[1], pair[0]))
-            .collect();
-        deltas.push(next[0]);
-        level = next;
-    }
-
-    // The nest, from the innermost level out.
-    let mut acc = deltas[d];
-    for k in (0..d).rev() {
-        let u = if k == 0 {
-            challenge
-        } else {
-            emit_newton_step(b, challenge, k)
-        };
-        acc = b.emul_add(u, acc, deltas[k]);
-    }
-    acc
-}

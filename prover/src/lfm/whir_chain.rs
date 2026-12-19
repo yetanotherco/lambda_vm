@@ -2859,7 +2859,7 @@ mod kc_port_tests {
                 } else {
                     emit_final_check(&mut b, v[2], v[3], v[4], one);
                 }
-                let shift = vec![(v[5], f[..2].to_vec(), 2usize), (v[6], f[..3].to_vec(), 1)];
+                let shift = [(v[5], f[..2].to_vec(), 2usize), (v[6], f[..3].to_vec(), 1)];
                 for claims in [&shift[..0], &shift[..]] {
                     let _ = if legacy {
                         legacy_emit_shift_weight(&mut b, claims, &v[..4], v[7], one)

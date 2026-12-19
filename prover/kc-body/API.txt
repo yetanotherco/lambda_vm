@@ -33,6 +33,7 @@ chain.rs: pub fn emit_eq_index<B: KcBuild>(
 chain.rs: pub fn emit_require_out_of_domain<B: KcBuild>(b: &mut B, raised: B::Ext, one: B::Ext) {
 chain.rs: pub fn emit_out_of_domain_point<B: KcBuild>(
 chain.rs: pub fn emit_final_check<B: KcBuild>(
+chain.rs: pub type ShiftClaim<E, F> = (E, Vec<F>, usize);
 chain.rs: pub fn emit_shift_weight<B: KcBuild>(
 epoch.rs: pub fn emit_grinding_check<B: KcBuild>(
 fold.rs: pub fn prepare_lean_alphas<B: KcBuild>(b: &mut B, alphas: &[B::Ext]) -> (Vec<B::Ext>, B::Felt) {
