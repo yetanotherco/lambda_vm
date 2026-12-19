@@ -900,12 +900,17 @@ pub(super) fn hybrid(
         let pcls0 = plan.leaf_classes_for_test();
         let groups = plan.s2_groups_of(PartsOf::Closed).expect("groups");
         assert_eq!(groups.len(), parts.groups.len(), "one walk part a group");
-        let train = if piece_rest() {
+        // KC_PIECE_TRAIN=none (test switch): no job trains, the library is the preloaded file's
+        // (KC_PIECE_LIB) alone, so every job is out of sample.
+        let train = if std::env::var("KC_PIECE_TRAIN").is_ok_and(|v| v == "none") {
+            false
+        } else if piece_rest() {
             !PIECE_HELD.contains(&block)
         } else {
             PIECE_TRAIN.contains(&block)
         };
         let mut piece_t: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut same_body: HashMap<(Vec<u128>, Vec<u32>), usize> = HashMap::new();
         let mut body_t: HashMap<u128, usize> = HashMap::new();
         let mut p_units: Vec<(usize, Vec<GCall>, Vec<u8>, Vec<[u8; 32]>)> = Vec::new();
         let mut tot = 0usize;
@@ -1076,10 +1081,23 @@ pub(super) fn hybrid(
                             continue;
                         }
                         if known {
-                            let ti = *piece_t.entry(key).or_insert_with(|| {
-                                p_tmpls.push(piece_tmpl(fl, k, e, rom));
-                                p_tmpls.len() - 1
-                            });
+                            // A key's template, shared with every earlier key whose calls are the
+                            // same leaf bodies (keys that differ only in their port pattern or a
+                            // literal): the library's key -> template map, built once.
+                            let ti = match piece_t.get(&key) {
+                                Some(&ti) => ti,
+                                None => {
+                                    let t = piece_tmpl(fl, k, e, rom);
+                                    let ti = *same_body
+                                        .entry((t.bodies.clone(), t.woff.clone()))
+                                        .or_insert_with(|| {
+                                            p_tmpls.push(t);
+                                            p_tmpls.len() - 1
+                                        });
+                                    piece_t.insert(key, ti);
+                                    ti
+                                }
+                            };
                             let h = hit.entry(label).or_default();
                             h.0 += 1;
                             h.1 += ins;

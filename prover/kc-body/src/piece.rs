@@ -193,6 +193,18 @@ impl<B: KcBuild> PieceOut<B> for OutFelt<B::Felt> {
     }
 }
 
+/// A word cell.
+pub struct OutWord<C>(pub C);
+
+impl<B: KcBuild> PieceOut<B> for OutWord<B::Cell> {
+    fn put(&self, w: &mut Wires<B>) {
+        w.cells.push(self.0);
+    }
+    fn take(w: &mut Wires<B>) -> Self {
+        OutWord(w.take_cell())
+    }
+}
+
 /// A run of outputs: its length is a structure word (the count the body's plan fixed).
 impl<B: KcBuild, X: PieceOut<B>> PieceOut<B> for Vec<X> {
     fn put(&self, w: &mut Wires<B>) {

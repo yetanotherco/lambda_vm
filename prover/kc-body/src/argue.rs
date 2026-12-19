@@ -503,27 +503,24 @@ pub fn emit_table_term_at_with<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::Li
     let (weight_r, weight_z) = (factors, factors + 1);
     let values = weave(kinds, factor_values, public);
     let num_roots = table.roots().len();
-    let present: Vec<(usize, Pair<'_, B, U>, (B::Ext, B::Ext))> =
-        [(1usize, pair.global), (3, pair.local)]
-            .into_iter()
-            .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
-            .map(|(first, pair)| {
-                let powers = match first {
-                    1 => (lambda, lambda2),
-                    _ => (lambda3, ctx.lambda4.expect("a local pair in a local group")),
-                };
-                (first, pair, powers)
-            })
-            .collect();
+    type Powered<'p, B, U, E> = (usize, Pair<'p, B, U>, (E, E));
+    let present: Vec<Powered<'_, B, U, B::Ext>> = [(1usize, pair.global), (3, pair.local)]
+        .into_iter()
+        .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
+        .map(|(first, pair)| {
+            let powers = match first {
+                1 => (lambda, lambda2),
+                _ => (lambda3, ctx.lambda4.expect("a local pair in a local group")),
+            };
+            (first, pair, powers)
+        })
+        .collect();
     // A piece: its key the table's constraint program and each present pair's bus (their
-    // literals by value), the factor count, the row variables and the padding and extras flags;
-    // its ports the woven factors, the `β` powers, each pair's `λ` powers, `z`, claim point,
-    // `α` powers and extras, and the padding.
-    let mut words = vec![
-        factors as u64,
-        row_vars as u64,
-        u64::from(padding.is_some()),
-    ];
+    // literals by value), the factor count and the padding and extras flags; its ports the woven
+    // factors, the `β` powers, each pair's `λ` powers, `z`, claim point's interaction part (the
+    // body reads nothing past it, so the table's row count is not key), `α` powers and extras,
+    // and the padding.
+    let mut words = vec![factors as u64, u64::from(padding.is_some())];
     let mut elits = Vec::new();
     put_table_key(table, &mut words, &mut elits);
     for (first, pair, _) in &present {
@@ -541,8 +538,14 @@ pub fn emit_table_term_at_with<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::Li
     ports.ext_run(&values);
     ports.ext_run(&ctx.betas[..num_roots]);
     for (first, pair, (ln, ld)) in &present {
+        let point = &pair.claim.0;
+        assert_eq!(
+            point.len(),
+            claim_point_vars(pair.bus.interactions(), row_vars),
+            "the claim point spans the interaction bits and the rows"
+        );
         ports.ext_run(&[*ln, *ld, pair.z]);
-        ports.ext_run(&pair.claim.0);
+        ports.ext_run(&point[..point.len() - row_vars]);
         ports.ext_run(pair.alpha_powers);
         if let Some(e) = extras[usize::from(*first == 3)] {
             ports.ext_run(e);

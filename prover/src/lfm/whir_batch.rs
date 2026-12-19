@@ -954,14 +954,11 @@ pub(crate) fn emit_table_term_at_with(
     let values = weave(shape.kinds, factor_values, public);
     let num_roots = shape.ir.num_roots();
     // A piece: its key the table's constraint program and each present pair's bus (their
-    // literals by value), the factor count, the row variables and the padding and extras flags;
-    // its ports the woven factors, the `β` powers, each pair's `λ` powers, `z`, claim point,
-    // `α` powers and extras, and the padding.
-    let mut words = vec![
-        shape.kinds.len() as u64,
-        row_vars as u64,
-        u64::from(padding.is_some()),
-    ];
+    // literals by value), the factor count and the padding and extras flags; its ports the woven
+    // factors, the `β` powers, each pair's `λ` powers, `z`, claim point's interaction part (the
+    // body reads nothing past it, so the table's row count is not key), `α` powers and extras,
+    // and the padding.
+    let mut words = vec![shape.kinds.len() as u64, u64::from(padding.is_some())];
     let mut elits = Vec::new();
     kc_body::argue::put_table_key(shape, &mut words, &mut elits);
     for (first, pair) in &present {
@@ -980,8 +977,14 @@ pub(crate) fn emit_table_term_at_with(
     ports.ext_run(&betas[..num_roots]);
     for (first, pair) in &present {
         let (ln, ld) = pair_powers(*first);
+        let point = &pair.claim.0;
+        assert_eq!(
+            point.len(),
+            super::whir_bus::claim_point_vars(pair.bus.len(), row_vars),
+            "the claim point spans the interaction bits and the rows"
+        );
         ports.ext_run(&[ln, ld, pair.z]);
-        ports.ext_run(&pair.claim.0);
+        ports.ext_run(&point[..point.len() - row_vars]);
         ports.ext_run(pair.alpha_powers);
         if let Some(e) = extras[usize::from(*first == 3)] {
             ports.ext_run(e);

@@ -505,38 +505,39 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
             )
         };
         assert_eq!(step.parent, 2 * k, "a double-ladder step over layer 2k");
-        let mut t = T::resumed(state.clone());
-        let mu = t.sample_ext(b);
         let mut rounds = Vec::with_capacity(step.parent);
-        // The slot's rounds, each its evaluations absorbed and its challenge drawn: one piece.
-        // Its ports are the transcript's state (standing after the draw of `mu`) and every
-        // round's evaluations; it hands back the challenges and the state after the last draw.
+        // The slot's `mu` and rounds (each round's evaluations absorbed and its challenge drawn):
+        // one piece. Its ports are the transcript's state (the previous slot's, selected) and
+        // every round's evaluations; it hands back `mu`, the challenges and the state after the
+        // last draw.
         let key = PieceKey {
             label: "counted_rounds",
             words: vec![step.degree as u64, sumcheck.len() as u64],
             lits: Vec::new(),
             elits: Vec::new(),
         };
-        let entry = t.squeezed();
         let mut ports = Ports::<B>::new();
-        entry.put(&mut ports);
+        state.put(&mut ports);
         for evaluations in &sumcheck {
             ports.ext_run(evaluations);
         }
-        let (drawn, exit): (Vec<OutExt<B::Ext>>, T::State) = b.piece(&key, &ports, |b, _| {
-            let mut t = T::resumed(entry);
-            let mut drawn = Vec::with_capacity(sumcheck.len());
-            for evaluations in &sumcheck {
-                b.enter("counted_round");
-                assert_eq!(evaluations.len(), step.degree, "the step's degree");
-                for e in evaluations {
-                    t.absorb_ext(b, *e);
+        type Rounds<E, S> = (OutExt<E>, (Vec<OutExt<E>>, S));
+        let (OutExt(mu), (drawn, exit)): Rounds<B::Ext, T::State> =
+            b.piece(&key, &ports, |b, _| {
+                let mut t = T::resumed(state.clone());
+                let mu = t.sample_ext(b);
+                let mut drawn = Vec::with_capacity(sumcheck.len());
+                for evaluations in &sumcheck {
+                    b.enter("counted_round");
+                    assert_eq!(evaluations.len(), step.degree, "the step's degree");
+                    for e in evaluations {
+                        t.absorb_ext(b, *e);
+                    }
+                    drawn.push(OutExt(t.sample_ext(b)));
+                    b.leave("counted_round");
                 }
-                drawn.push(OutExt(t.sample_ext(b)));
-                b.leave("counted_round");
-            }
-            (drawn, t.squeezed())
-        });
+                (OutExt(mu), (drawn, t.squeezed()))
+            });
         rounds.extend(drawn.into_iter().map(|OutExt(r)| r));
         // The slot's tail as pieces whose keys never carry the slot's index, and where the work
         // repeats, never the step's relation list: the halves absorbed and `c₁, c₂` drawn (key: the
@@ -580,8 +581,9 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
             ports.ext_run(h);
         }
         let key = tail_key("counted_head", vec![halves.len() as u64]);
-        let ((OutExt(c1), OutExt(c2)), fresh): ((OutExt<B::Ext>, OutExt<B::Ext>), T::State) = b
-            .piece(&key, &ports, |b, _| {
+        type Head<E, S> = ((OutExt<E>, OutExt<E>), S);
+        let ((OutExt(c1), OutExt(c2)), fresh): Head<B::Ext, T::State> =
+            b.piece(&key, &ports, |b, _| {
                 let mut t = T::resumed(exit);
                 for h in &halves {
                     b.enter("counted_half");
