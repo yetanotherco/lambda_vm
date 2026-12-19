@@ -6416,6 +6416,20 @@ fn emit_leaf_over_parallel(
         .copied()
         .filter(|&g| !xs || !super::xstore::stamps(class_of(g)))
         .collect();
+    // Design A13: the carrier under a ready store stamps its store groups at once
+    // ([`super::xstore::stamp_set`]); the ones it does not stamp (the last K) walk alone beside
+    // the others. `None`: the serial loop below, as A12.
+    let mut stamp = if xs && alone.len() < groups.len() && a13_pstamp() {
+        let store: Vec<usize> = groups
+            .iter()
+            .copied()
+            .filter(|g| !alone.contains(g))
+            .collect();
+        super::xstore::stamp_set(b, plan, groups, &store)
+    } else {
+        None
+    };
+    let extra: Vec<usize> = stamp.as_ref().map(|s| s.1.clone()).unwrap_or_default();
     let walk_one = &|g: usize| -> Result<A12Walked, String> {
         let t = std::time::Instant::now();
         let mut bg = plan.leaf_builder();
@@ -6469,6 +6483,7 @@ fn emit_leaf_over_parallel(
     std::thread::scope(|scope| -> Result<(), String> {
         let mut handles: std::collections::HashMap<usize, _> = alone
             .iter()
+            .chain(&extra)
             .map(|&g| (g, scope.spawn(move || walk_one(g))))
             .collect();
         let mut join = |g: usize| -> Option<Result<A12Walked, String>> {
@@ -6523,11 +6538,159 @@ fn emit_leaf_over_parallel(
             }
             return Ok(());
         }
+        // Design A13: the carrier under a ready store, every group at once: the walks joined in
+        // order, the leaf laid out (a stamped part's size is its variant's), then every part
+        // moved or stamped into one reservation, in parallel. Falls back to the serial loop
+        // when a group the set leaves out does not walk alone.
+        let mut taken: std::collections::HashMap<usize, A12Walked> =
+            std::collections::HashMap::new();
+        if let Some((set, _)) = stamp.take() {
+            let t_lay = std::time::Instant::now();
+            let mut walked: Vec<Option<A12Walked>> = Vec::with_capacity(groups.len());
+            let mut refused = None;
+            for &g in groups {
+                if set.index_of(g).is_some() {
+                    walked.push(None);
+                    continue;
+                }
+                match join(g) {
+                    Some(Ok(w)) => walked.push(Some(w)),
+                    Some(Err(e)) if extra.contains(&g) => {
+                        refused = Some(format!("group {g}: {e}"));
+                        break;
+                    }
+                    Some(Err(e)) => return Err(e),
+                    None => return Err(format!("design A13: group {g} was not walked")),
+                }
+            }
+            if let Some(why) = refused {
+                eprintln!("A13 PSTAMP refused ({why}): the serial loop");
+                drop(set);
+                // The alone groups' walks taken here are moved in by the loop below.
+                for (i, w) in walked.into_iter().enumerate() {
+                    if let Some(w) = w
+                        && alone.contains(&groups[i])
+                    {
+                        taken.insert(groups[i], w);
+                    }
+                }
+            } else {
+                enum Fix {
+                    Walked(u64, u32, u32),
+                    Stamped(usize, super::xstore::Place),
+                }
+                let (mut a0, mut tag0, mut i0) = (front_end, b.cap_tables(), b.instrs().len());
+                let mut latest: std::collections::HashMap<char, u64> =
+                    std::collections::HashMap::new();
+                let mut fixes = Vec::with_capacity(groups.len());
+                let mut parts: Vec<super::builder::FromPart<'_>> =
+                    Vec::with_capacity(groups.len());
+                let mut ends = Vec::with_capacity(groups.len());
+                let mut stamped = 0usize;
+                for (&g, w) in groups.iter().zip(walked) {
+                    let key = set.key(g);
+                    let (start_a, start_t, start_at) = (a0, tag0, at);
+                    let is_stamped = w.is_none();
+                    let (len, outs) = if let Some(w) = w {
+                        walk_log(g, &w);
+                        let delta = a0 - front_end;
+                        fixes.push(Fix::Walked(delta, at, tag0));
+                        let outs: Vec<(Ext, Ext)> = w
+                            .outputs
+                            .iter()
+                            .map(|&(x, y)| {
+                                (
+                                    a12_shift(x, front_end, delta),
+                                    a12_shift(y, front_end, delta),
+                                )
+                            })
+                            .collect();
+                        let len = w.instrs.len();
+                        a0 += w.reads.len() as u64;
+                        tag0 += w.caps;
+                        at += w.at_adv;
+                        parts.push((
+                            super::builder::PartBody::Owned(w.instrs),
+                            std::borrow::Cow::Owned(w.reads),
+                            w.outside,
+                            w.caps,
+                        ));
+                        (len, outs)
+                    } else {
+                        let k = set
+                            .index_of(g)
+                            .ok_or("design A13: a stamped group not in the set")?;
+                        let (own, tags, at_adv) = set.size(k);
+                        let (place, other, outs) = set.place(k, a0, tag0, at, &latest);
+                        fixes.push(Fix::Stamped(k, place));
+                        let body = set.body(k);
+                        a0 += own.len() as u64;
+                        tag0 += tags;
+                        at += at_adv;
+                        parts.push((
+                            super::builder::PartBody::Body(body),
+                            std::borrow::Cow::Borrowed(own),
+                            other,
+                            tags,
+                        ));
+                        stamped += 1;
+                        (body.len(), outs)
+                    };
+                    super::xstore::part_placed(
+                        g,
+                        key,
+                        (i0, i0 + len),
+                        (start_a, a0),
+                        start_at,
+                        at,
+                        start_t,
+                        &outs,
+                        is_stamped.then_some(0.0),
+                    );
+                    latest.insert(key, start_a);
+                    i0 += len;
+                    outputs.extend(outs);
+                    if let Some(m) = marks.as_deref_mut() {
+                        m.arena_ends.push(at);
+                        m.part_ends.push((i0, a0));
+                    }
+                    ends.push(i0);
+                }
+                let lay_s = t_lay.elapsed().as_secs_f64();
+                let t_in = std::time::Instant::now();
+                b.inject_parts_from(parts, |p, j, x| match &fixes[p] {
+                    Fix::Walked(delta, at0, t0) => a12_relocate(x, front_end, *delta, *at0, *t0),
+                    Fix::Stamped(k, place) => set.fix(*k, place, j, x),
+                })?;
+                if (b.instrs().len(), b.next_addr()) != (i0, a0) || b.cap_tables() != tag0 {
+                    return Err(
+                        "design A13: the merged groups are not where their marks put them".into(),
+                    );
+                }
+                for end in ends {
+                    super::verify_stamps::mark_part_end(end);
+                }
+                inline_s = t_lay.elapsed().as_secs_f64();
+                eprintln!(
+                    "A13 PSTAMP {stamped} of {} groups stamped at once, {} walked: prepared {:.3} s, laid out {lay_s:.3} s (walks joined), injected {:.3} s",
+                    groups.len(),
+                    groups.len() - stamped,
+                    set.prep_secs(),
+                    t_in.elapsed().as_secs_f64()
+                );
+                return Ok(());
+            }
+        }
         // The carrier under the store: the groups in order; a walked one moved here, any other
         // stamped or walked here, as the serial walk does (the store records each).
         for &g in groups {
             let start = (b.emitted(), b.next_addr(), at, b.cap_tables());
-            let group_out = if let Some(w) = join(g) {
+            let got = if alone.contains(&g) {
+                taken.remove(&g).map(Ok).or_else(|| join(g))
+            } else {
+                None
+            };
+            let group_out = if let Some(w) = got {
                 let w = w?;
                 walk_log(g, &w);
                 let (delta, at0, tag0) = (b.next_addr() - front_end, at, b.cap_tables());
@@ -6584,6 +6747,14 @@ fn emit_leaf_over_parallel(
         );
     }
     Ok(())
+}
+
+/// Design A13 (A/B word, `ZF_A13_PSTAMP=0` is A12's serial loop): the carrier's store groups
+/// stamped at once.
+#[cfg(feature = "parallel")]
+fn a13_pstamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZF_A13_PSTAMP").as_deref() != Ok("0"))
 }
 
 /// Design A12: a group's cell `e` moved by `delta` when it is the group's own (past the front).

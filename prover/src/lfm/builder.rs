@@ -283,6 +283,24 @@ pub(crate) fn one_output_selects(instrs: &mut [Instr], unread: impl Fn(Addr) -> 
 #[cfg(feature = "parallel")]
 pub(crate) type InjectPart = (Vec<Instr>, Vec<u64>, Vec<(u64, u64)>, u32);
 
+/// Design A13: a part's instructions for [`LfmBuilder::inject_parts_from`]: its own (a group
+/// walked alone) or a body cloned on the way in (a stamped group).
+#[cfg(feature = "parallel")]
+pub(crate) enum PartBody<'s> {
+    Owned(Vec<Instr>),
+    Body(&'s [Instr]),
+}
+
+/// Design A13: a part as [`LfmBuilder::inject_parts_from`] takes it: its instructions, its own
+/// cells' read counts, its reads of cells before it, and its cap tables.
+#[cfg(feature = "parallel")]
+pub(crate) type FromPart<'s> = (
+    PartBody<'s>,
+    std::borrow::Cow<'s, [u64]>,
+    Vec<(u64, u64)>,
+    u32,
+);
+
 impl LfmBuilder {
     pub fn new() -> Self {
         Self::default()
@@ -562,6 +580,91 @@ impl LfmBuilder {
             .collect();
         // SAFETY: every slot of the `total` reserved past `from` was written above (the slots
         // partition them and each part filled its own, one instruction an element).
+        unsafe { self.instrs.set_len(from + total) };
+        self.const_addrs.extend(consts);
+        Ok(())
+    }
+
+    /// Design A13: [`Self::inject_parts`] over parts of either kind ([`PartBody`]), each
+    /// instruction `j` of part `p` patched by `fix(p, j, instr)` on the way in, every part's
+    /// instructions in parallel, into one reservation. The same builder state as injecting the
+    /// patched parts one by one ([`Self::inject_part`]).
+    #[cfg(feature = "parallel")]
+    pub(crate) fn inject_parts_from(
+        &mut self,
+        parts: Vec<FromPart<'_>>,
+        fix: impl Fn(usize, usize, &mut Instr) + Sync,
+    ) -> Result<(), String> {
+        use rayon::prelude::*;
+        if self.base != 0 || self.sealed != 0 {
+            return Err("a sealed builder".into());
+        }
+        if self.counting.is_some() || self.folding.is_some() {
+            return Err("a counting or folding builder".into());
+        }
+        let mut a0 = self.next_addr;
+        let lens: Vec<usize> = parts
+            .iter()
+            .map(|p| match &p.0 {
+                PartBody::Owned(v) => v.len(),
+                PartBody::Body(s) => s.len(),
+            })
+            .collect();
+        let total: usize = lens.iter().sum();
+        let addrs: usize = parts.iter().map(|p| p.1.len()).sum();
+        self.read_counts.reserve(addrs);
+        let mut bodies = Vec::with_capacity(parts.len());
+        for (body, own_reads, other, caps) in parts {
+            for &(addr, n) in &other {
+                if addr >= a0 {
+                    return Err(format!("an earlier read at {addr} past {a0}"));
+                }
+                self.read_counts[addr as usize] += n;
+            }
+            self.read_counts.extend_from_slice(&own_reads);
+            a0 += own_reads.len() as u64;
+            self.cap_tables += caps;
+            bodies.push(body);
+        }
+        self.next_addr = a0;
+        let from = self.instrs.len();
+        self.instrs.reserve(total);
+        let mut spare = &mut self.instrs.spare_capacity_mut()[..total];
+        let mut consts: Vec<u64> = Vec::new();
+        for (p, body) in bodies.into_iter().enumerate() {
+            let (slot, rest) = spare.split_at_mut(lens[p]);
+            spare = rest;
+            let fix = &fix;
+            let put = move |(j, (dst, mut x)): (
+                usize,
+                (&mut std::mem::MaybeUninit<Instr>, Instr),
+            )| {
+                fix(p, j, &mut x);
+                let c = match &x {
+                    Instr::Const { out, .. } => Some(out.0),
+                    _ => None,
+                };
+                dst.write(x);
+                c
+            };
+            let part_consts: Vec<u64> = match body {
+                PartBody::Owned(v) => slot
+                    .par_iter_mut()
+                    .zip(v.into_par_iter())
+                    .enumerate()
+                    .filter_map(put)
+                    .collect(),
+                PartBody::Body(s) => slot
+                    .par_iter_mut()
+                    .zip(s.par_iter().cloned())
+                    .enumerate()
+                    .filter_map(put)
+                    .collect(),
+            };
+            consts.extend(part_consts);
+        }
+        // SAFETY: every slot of the `total` reserved past `from` was written above (the parts'
+        // slots partition them and each part's zip wrote each of its slots once).
         unsafe { self.instrs.set_len(from + total) };
         self.const_addrs.extend(consts);
         Ok(())
