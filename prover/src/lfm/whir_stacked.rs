@@ -242,8 +242,10 @@ fn group_columns<K: PartialEq>(columns: &[usize], key_of: impl Fn(usize) -> K) -
 }
 
 /// The point keys' derivation checked at emission against the walk's claimed `points` (one per
-/// column): each polynomial's columns grouped by key equal those grouped by the points' wires,
-/// and each column's point of `vars` variables. A mismatch refuses the emission.
+/// column): two columns' keys are equal exactly when their points are the same wires, and each
+/// column's point has `vars` variables. Then every polynomial's columns group by key as they do by
+/// the points' wires (the grouping [`weight_plan`] reads). One pass over the columns, against one
+/// representative point per key. A mismatch refuses the emission.
 pub(crate) fn assert_point_keys(
     layout: &StackedLayout,
     keys: &[PointKey],
@@ -251,22 +253,35 @@ pub(crate) fn assert_point_keys(
     points: &[&[Ext]],
 ) {
     assert_eq!(keys.len(), points.len(), "a point key per claimed column");
-    for (column, point) in points.iter().enumerate() {
+    assert_eq!(
+        keys.len(),
+        layout.placements().len(),
+        "a point key per column of the layout"
+    );
+    let same = |a: &[Ext], b: &[Ext]| {
+        a.len() == b.len()
+            && (std::ptr::eq(a, b) || a.iter().zip(b).all(|(x, y)| x.addr() == y.addr()))
+    };
+    let mut reps: Vec<(PointKey, &[Ext])> = Vec::new();
+    for (column, (&key, &point)) in keys.iter().zip(points).enumerate() {
         assert_eq!(
             point.len(),
             vars[column],
             "column {column}: its point's size"
         );
-    }
-    for poly in 0..layout.num_polys() {
-        let columns = columns_of(layout, poly);
-        assert_eq!(
-            group_columns(&columns, |column| keys[column]),
-            group_columns(&columns, |column| {
-                points[column].iter().map(Ext::addr).collect::<Vec<Addr>>()
-            }),
-            "polynomial {poly}: the point keys group its columns as their claimed points do"
-        );
+        match reps.iter().find(|(seen, _)| *seen == key) {
+            Some(&(_, rep)) => assert!(
+                same(rep, point),
+                "column {column}: its key is shared with a point of other wires"
+            ),
+            None => {
+                assert!(
+                    reps.iter().all(|&(_, rep)| !same(rep, point)),
+                    "column {column}: its point's wires carry another key"
+                );
+                reps.push((key, point));
+            }
+        }
     }
 }
 
