@@ -4989,6 +4989,14 @@ pub(crate) fn route_for_air(air: &DynAir<'_>, table: usize) -> Result<Route, Str
     {
         return Ok(Route::LocalBytes);
     }
+    // BITWISE is checked by its closed form, by name and with its AIR's declared columns: never
+    // materialised (2^20 rows of 11 columns, which the match below would only test for being
+    // non-empty). The verifier builds the AIR, its columns with it (`lib.rs`).
+    if air.name() == BITWISE_NAME
+        && air.num_precomputed_columns() == crate::tables::bitwise::NUM_PRECOMPUTED_COLS
+    {
+        return Ok(Route::Bitwise);
+    }
     let columns = air.precomputed_columns();
     if columns.is_empty() {
         return Ok(Route::None);
