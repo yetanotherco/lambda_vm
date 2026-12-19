@@ -733,6 +733,44 @@ pub(crate) fn opening_in_body(native: bool, shape: &ChainShape) -> bool {
         && !super::whir_block::kc_legacy()
 }
 
+/// A block group's opening plan ([`kc_body::stacked::OpeningPlan`]), from its layout, chain shape
+/// and domain, its round-0 trees (`roots` root cells: two words a tree) and its columns' point
+/// keys: each run's arena layout ([`hint_group_chains_shaped`]'s) and root slice, and the keyed
+/// stacked plan.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn opening_plan(
+    b: &LfmBuilder,
+    layout: &StackedLayout,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    trees: &[std::ops::Range<usize>],
+    roots: usize,
+    keys: (&[super::whir_stacked::PointKey], &[usize]),
+) -> kc_body::stacked::OpeningPlan<FE> {
+    assert_eq!(
+        shape.num_vars,
+        layout.n_stack(),
+        "every stacked polynomial has the stack's variables"
+    );
+    let dw = kc_body::hint::NODE_WORDS;
+    assert_eq!(roots, dw * trees.len(), "a two-word root per round-0 tree");
+    let runs = shape.chains(layout.num_polys());
+    kc_body::stacked::OpeningPlan {
+        runs: runs
+            .iter()
+            .map(|run| super::whir_chain::round_layout(&shape.run(run.len())))
+            .collect(),
+        run_roots: runs
+            .iter()
+            .map(|run| {
+                let at = super::whir_block::run_trees(trees, run);
+                dw * at.start..dw * at.end
+            })
+            .collect(),
+        stacked: super::whir_stacked::stacked_plan_keyed(b, layout, shape, domain, keys.0, keys.1),
+    }
+}
+
 /// ★ A block group's opening through the value-blind body
 /// ([`kc_body::stacked::emit_group_opening`]): its chains hinted from `arena` at `at`
 /// ([`hint_group_chains_shaped`]'s layout), each run against its round-0 trees' slice of the
@@ -764,39 +802,7 @@ pub(crate) fn emit_group_opening(
         "one claimed value per column of the layout"
     );
     super::whir_stacked::assert_point_keys(layout, keys.0, keys.1, &points);
-    assert_eq!(
-        shape.num_vars,
-        layout.n_stack(),
-        "every stacked polynomial has the stack's variables"
-    );
-    let dw = kc_body::hint::NODE_WORDS;
-    assert_eq!(
-        roots.len(),
-        dw * trees.len(),
-        "a two-word root per round-0 tree"
-    );
-    let runs = shape.chains(layout.num_polys());
-    let plan = kc_body::stacked::OpeningPlan {
-        runs: runs
-            .iter()
-            .map(|run| super::whir_chain::round_layout(&shape.run(run.len())))
-            .collect(),
-        run_roots: runs
-            .iter()
-            .map(|run| {
-                let at = super::whir_block::run_trees(trees, run);
-                dw * at.start..dw * at.end
-            })
-            .collect(),
-        stacked: super::whir_stacked::stacked_plan_keyed(
-            b,
-            layout,
-            shape,
-            group.domain,
-            keys.0,
-            keys.1,
-        ),
-    };
+    let plan = opening_plan(b, layout, shape, group.domain, trees, roots.len(), keys);
     let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
     let gamma = kc_body::stacked::emit_group_opening(
         b,

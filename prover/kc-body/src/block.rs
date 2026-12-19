@@ -187,3 +187,122 @@ pub fn emit_local_argue<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
         claims,
     }
 }
+
+/// A K / C group's commit-time point: a local group's (its local argue drew it), or the group's
+/// own on the fresh sponge `fresh` from its prefix (its label's bytes) and domain.
+pub enum CommitPoint<'a, B: KcBuild, T> {
+    Local(&'a [B::Ext]),
+    Own {
+        fresh: T,
+        prefix: &'a [B::LitByte],
+        n_stack: usize,
+        log_size: usize,
+    },
+}
+
+/// The prover's test marks at the K / C body's stages: after the walk, after the commit-time
+/// point. No instruction depends on them.
+pub trait BodyProbe<B: KcBuild> {
+    fn walked(&mut self, b: &B);
+    fn ood_point(&mut self, b: &B);
+}
+
+/// A K / C group's walk: its tables on one class (`Plain`: each table's whole bus) or on two
+/// (`Classed`: each table's global pair, then its local pair from the group's own ladders).
+pub enum KcWalk<'a, B: KcBuild, U> {
+    Plain {
+        buses: &'a [U],
+    },
+    Classed {
+        global: &'a [Option<(usize, U)>],
+        local: crate::argue::SegmentLocal<'a, B, U>,
+    },
+}
+
+/// A K / C group's body from its fork's entry on: the walk segment's layout and argue, its
+/// classes, `z` and `α^p`, then its opening's plan, its root cells and its commit-time answers.
+pub struct KcBody<'a, B: KcBuild, I, U> {
+    pub words: crate::argue::SegmentWords,
+    pub argue: crate::argue::SegmentArgue<'a, B, I>,
+    pub walk: KcWalk<'a, B, U>,
+    pub z: B::Ext,
+    pub alpha_powers: &'a [B::Ext],
+    pub opening: crate::stacked::OpeningPlan<B::LitFelt>,
+    pub roots: &'a [B::Cell],
+    pub answers: &'a [B::Ext],
+}
+
+/// ★ A K / C group's straight path from its fork's entry on: the walk segment on the fork, the
+/// group's commit-time point, then its opening on the fork. The walk and the group's `γ`.
+#[allow(clippy::type_complexity)]
+pub fn emit_kc_body<
+    B: KcBuild,
+    T: Transcript<B>,
+    I: crate::argue::TableIn<B::LitExt>,
+    U: crate::argue::BusIn<B::LitExt> + Copy,
+    P: crate::argue::ArgueProbe<B, U>,
+    C: crate::chain::ChainProbe<B>,
+    S: BodyProbe<B>,
+>(
+    b: &mut B,
+    fork: &mut T,
+    at: &mut B::Cursor,
+    probes: (&mut P, &mut C, &mut S),
+    body: KcBody<'_, B, I, U>,
+    point: CommitPoint<'_, B, T>,
+) -> (crate::argue::Walk<B::Ext>, B::Ext) {
+    let (argue_probe, chain_probe, stages) = probes;
+    let walk = match &body.walk {
+        KcWalk::Plain { buses } => crate::argue::emit_walk_segment(
+            b,
+            at,
+            fork,
+            argue_probe,
+            &body.words,
+            &body.argue,
+            buses,
+            body.z,
+            body.alpha_powers,
+        ),
+        KcWalk::Classed { global, local } => crate::argue::emit_walk_segment_classed(
+            b,
+            at,
+            fork,
+            argue_probe,
+            &body.words,
+            &body.argue,
+            global,
+            body.z,
+            body.alpha_powers,
+            local,
+        ),
+    };
+    stages.walked(b);
+    let own;
+    let point: &[B::Ext] = match point {
+        CommitPoint::Local(point) => point,
+        CommitPoint::Own {
+            mut fresh,
+            prefix,
+            n_stack,
+            log_size,
+        } => {
+            own = emit_commit_ood_labelled(b, &mut fresh, prefix, body.roots, n_stack, log_size);
+            &own
+        }
+    };
+    stages.ood_point(b);
+    let gamma = crate::stacked::emit_group_opening(
+        b,
+        fork,
+        at,
+        chain_probe,
+        body.opening,
+        body.roots,
+        (point, body.answers),
+        &walk.widths,
+        &walk.points,
+        &walk.values,
+    );
+    (walk, gamma)
+}
