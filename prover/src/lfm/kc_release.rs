@@ -3,7 +3,6 @@
 //! its source) over the release's census proofs, and holds every digest some K / C key of those
 //! proofs named ([`super::kc_bundle`]).
 
-use super::levels_file::BlockLevelsFile;
 use super::verifier_key::VerifierKey;
 
 /// The K / C bundle of `proofs` (published block proofs of `elf`), each verified under `key` (a
@@ -23,6 +22,7 @@ pub fn kc_bundle_of_proofs(
     {
         use super::designb_host::verify::{release_key, release_macros};
         use super::kc_bundle::{ReleaseIds, collect_begin, collect_finish};
+        use super::levels_file::BlockLevelsFile;
         collect_begin();
         for (i, bytes) in proofs.iter().enumerate() {
             let range = BlockLevelsFile::is_range_published(bytes);

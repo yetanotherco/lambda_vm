@@ -22,10 +22,22 @@
 //! ([`super::designb_host::sched2`]). A group whose key names a digest the bundle lacks is not
 //! decodable: it takes capture alone (completeness, never soundness).
 
+// The generation (`collect_*`) and the source field are read by `kc_release` (canon-tiers).
+#![cfg_attr(
+    not(all(feature = "canon-tiers", not(feature = "blake2b-320"))),
+    allow(dead_code)
+)]
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::kc_shape::KC_SHAPE_DOMAIN;
+
+/// A process map's lookup by digest (the decoded arm's source outside a bundle).
+type Lookup<'a, T> = &'a dyn Fn(&[u8; 32]) -> Option<Arc<T>>;
+
+/// A section's entries as parsed: each digest and its bytes.
+type Entries<'a> = Vec<([u8; 32], &'a [u8])>;
 
 /// The bundle's magic and its format version.
 pub(crate) const KC_BUNDLE_MAGIC: &[u8; 8] = b"LVKCB1\0\0";
@@ -169,7 +181,7 @@ impl KcBundle {
             rom: r.d32("ROM id")?,
             macros: r.d32("macros id")?,
         };
-        let mut section = |name: &str| -> Result<Vec<([u8; 32], &[u8])>, String> {
+        let mut section = |name: &str| -> Result<Entries<'_>, String> {
             let n = r.u32(name)? as usize;
             let mut out: Vec<([u8; 32], &[u8])> = Vec::with_capacity(n.min(1 << 20));
             for _ in 0..n {
@@ -317,10 +329,7 @@ pub(crate) fn shadow_source() -> Option<DecodeFrom> {
 }
 
 /// One bus's decision bytes by digest from this thread's source (a bundle miss is recorded).
-pub(crate) fn bus_bytes(
-    digest: &[u8; 32],
-    process: &dyn Fn(&[u8; 32]) -> Option<Arc<Vec<u8>>>,
-) -> Option<Arc<Vec<u8>>> {
+pub(crate) fn bus_bytes(digest: &[u8; 32], process: Lookup<'_, Vec<u8>>) -> Option<Arc<Vec<u8>>> {
     match DECODE_FROM.with(std::cell::Cell::get) {
         Some(DecodeFrom::Bundle(b)) => {
             let got = b.buses.get(digest).cloned();
@@ -347,7 +356,7 @@ pub(crate) fn bus_bytes(
 /// One table's fixed rows by digest from this thread's source (a bundle miss is recorded).
 pub(crate) fn fixed_rows(
     digest: &[u8; 32],
-    process: &dyn Fn(&[u8; 32]) -> Option<Arc<Vec<Option<u64>>>>,
+    process: Lookup<'_, Vec<Option<u64>>>,
 ) -> Option<Arc<Vec<Option<u64>>>> {
     match DECODE_FROM.with(std::cell::Cell::get) {
         Some(DecodeFrom::Bundle(b)) => {
@@ -398,6 +407,7 @@ pub(crate) fn collect_finish(ids: &ReleaseIds) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    #[allow(clippy::type_complexity)]
     fn sample() -> (
         ReleaseIds,
         BTreeMap<[u8; 32], Vec<u8>>,
