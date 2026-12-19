@@ -1259,9 +1259,7 @@ where
             // fallback does. The host re-encode is the last rung.
             Err(declined) => match self.card_stackwise_top_paths(&stacks, top, indices, &wanted) {
                 Some(done) => done?,
-                None => {
-                    self.host_reencoded_top_paths(&stacks, top, indices, &wanted, declined)?
-                }
+                None => self.host_reencoded_top_paths(&stacks, top, indices, &wanted, declined)?,
             },
         };
         sources[0].keep(wanted.into_iter().zip(values).collect());
