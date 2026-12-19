@@ -1922,55 +1922,58 @@ pub(crate) fn emit_batched_walk_classed(
     // The value-blind body's ([`kc_body::argue::emit_batched_walk_classed`]) when no route-2
     // stream or tap is on, no local mutant, not KC_LEGACY, and every table's leg is one the body
     // covers; anything else keeps the pre-port form below.
-    if routed.is_none() && tap.is_none() && !argue_fault() && !super::whir_block::kc_legacy() {
-        if let Some(legs) = body_legs(plans, slots, shapes) {
-            use super::whir_bus::BusShapes;
-            let reduces = store.reduces();
-            let (body_plan, body_reduces) = body_argue_parts(plan, true, &reduces);
-            let ladder_plan = ladder_plan(&global.plan, ladder, cap);
-            let globals: Vec<Option<(usize, BusShapes<'_>)>> = (0..n)
-                .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k]))))
-                .collect();
-            let local_buses: Vec<Option<BusShapes<'_>>> = (0..n)
-                .map(|t| {
-                    local
-                        .class
-                        .member(t)
-                        .map(|k| BusShapes(&local.class.buses[k]))
-                })
-                .collect();
-            let walk = kc_body::argue::emit_batched_walk_classed(
-                b,
-                transcript,
-                &mut ArgueHooks { shapes },
-                &kc_body::argue::WalkLadders {
-                    plan: &ladder_plan,
-                    bus_outputs: &store.bus_outputs,
-                    gkr: &store.gkr,
+    if routed.is_none()
+        && tap.is_none()
+        && !argue_fault()
+        && !super::whir_block::kc_legacy()
+        && let Some(legs) = body_legs(plans, slots, shapes)
+    {
+        use super::whir_bus::BusShapes;
+        let reduces = store.reduces();
+        let (body_plan, body_reduces) = body_argue_parts(plan, true, &reduces);
+        let ladder_plan = ladder_plan(&global.plan, ladder, cap);
+        let globals: Vec<Option<(usize, BusShapes<'_>)>> = (0..n)
+            .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k]))))
+            .collect();
+        let local_buses: Vec<Option<BusShapes<'_>>> = (0..n)
+            .map(|t| {
+                local
+                    .class
+                    .member(t)
+                    .map(|k| BusShapes(&local.class.buses[k]))
+            })
+            .collect();
+        let walk = kc_body::argue::emit_batched_walk_classed(
+            b,
+            transcript,
+            &mut ArgueHooks { shapes },
+            &kc_body::argue::WalkLadders {
+                plan: &ladder_plan,
+                bus_outputs: &store.bus_outputs,
+                gkr: &store.gkr,
+            },
+            &globals,
+            z,
+            alpha_powers,
+            &kc_body::argue::WalkLocal {
+                claims: local.claims,
+                buses: &local_buses,
+                z: local.z,
+                alpha_powers: local.alpha_powers,
+            },
+            &kc_body::argue::WalkArgue {
+                plan: &body_plan,
+                proof: &kc_body::argue::ArgueWires {
+                    constraint: &store.constraint,
+                    factor_values: &store.factor_values,
+                    reduces: &body_reduces,
                 },
-                &globals,
-                z,
-                alpha_powers,
-                &kc_body::argue::WalkLocal {
-                    claims: local.claims,
-                    buses: &local_buses,
-                    z: local.z,
-                    alpha_powers: local.alpha_powers,
-                },
-                &kc_body::argue::WalkArgue {
-                    plan: &body_plan,
-                    proof: &kc_body::argue::ArgueWires {
-                        constraint: &store.constraint,
-                        factor_values: &store.factor_values,
-                        reduces: &body_reduces,
-                    },
-                    tables: shapes,
-                    beta,
-                    legs: &legs,
-                },
-            );
-            return table_walk(walk);
-        }
+                tables: shapes,
+                beta,
+                legs: &legs,
+            },
+        );
+        return table_walk(walk);
     }
     let _cs = super::builder::census_hook::Scope::new("emit_batched_walk_classed");
     let (claims, outputs, xi) = match routed {
@@ -2078,39 +2081,42 @@ pub(crate) fn emit_batched_walk(
     assert_eq!(shapes.len(), slots.len(), "one slot map per table");
     // The value-blind body's ([`kc_body::argue::emit_batched_walk`]) under the same conditions as
     // the classed walk's.
-    if routed.is_none() && tap.is_none() && !argue_fault() && !super::whir_block::kc_legacy() {
-        if let Some(legs) = body_legs(plans, slots, shapes) {
-            use super::whir_bus::BusShapes;
-            let reduces = store.reduces();
-            let (body_plan, body_reduces) = body_argue_parts(plan, false, &reduces);
-            let ladder_plan = ladder_plan(plan, ladder, cap);
-            let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus)).collect();
-            let walk = kc_body::argue::emit_batched_walk(
-                b,
-                transcript,
-                &mut ArgueHooks { shapes },
-                &kc_body::argue::WalkLadders {
-                    plan: &ladder_plan,
-                    bus_outputs: &store.bus_outputs,
-                    gkr: &store.gkr,
+    if routed.is_none()
+        && tap.is_none()
+        && !argue_fault()
+        && !super::whir_block::kc_legacy()
+        && let Some(legs) = body_legs(plans, slots, shapes)
+    {
+        use super::whir_bus::BusShapes;
+        let reduces = store.reduces();
+        let (body_plan, body_reduces) = body_argue_parts(plan, false, &reduces);
+        let ladder_plan = ladder_plan(plan, ladder, cap);
+        let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus)).collect();
+        let walk = kc_body::argue::emit_batched_walk(
+            b,
+            transcript,
+            &mut ArgueHooks { shapes },
+            &kc_body::argue::WalkLadders {
+                plan: &ladder_plan,
+                bus_outputs: &store.bus_outputs,
+                gkr: &store.gkr,
+            },
+            &buses,
+            z,
+            alpha_powers,
+            &kc_body::argue::WalkArgue {
+                plan: &body_plan,
+                proof: &kc_body::argue::ArgueWires {
+                    constraint: &store.constraint,
+                    factor_values: &store.factor_values,
+                    reduces: &body_reduces,
                 },
-                &buses,
-                z,
-                alpha_powers,
-                &kc_body::argue::WalkArgue {
-                    plan: &body_plan,
-                    proof: &kc_body::argue::ArgueWires {
-                        constraint: &store.constraint,
-                        factor_values: &store.factor_values,
-                        reduces: &body_reduces,
-                    },
-                    tables: shapes,
-                    beta,
-                    legs: &legs,
-                },
-            );
-            return table_walk(walk);
-        }
+                tables: shapes,
+                beta,
+                legs: &legs,
+            },
+        );
+        return table_walk(walk);
     }
     let _cs = super::builder::census_hook::Scope::new("emit_batched_walk");
     let reduces = store.reduces();
