@@ -178,11 +178,79 @@ thread_local! {
         const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
+/// The builder's maps' hasher: a folded multiply (`foldhash`'s mix) under a seed drawn once a
+/// process, so a proof cannot aim its values at one bucket. No map of the builder is iterated in
+/// an order that reaches the program (`outside` is sorted at the seal), so the hasher moves no
+/// row; it replaces SipHash, which was most of a constant lookup's cost.
+#[derive(Clone, Copy)]
+pub(crate) struct WordState(u64);
+
+impl Default for WordState {
+    fn default() -> Self {
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        WordState(*SEED.get_or_init(|| {
+            use std::hash::BuildHasher;
+            std::collections::hash_map::RandomState::new().hash_one(0x5eed_u64) | 1
+        }))
+    }
+}
+
+impl std::hash::BuildHasher for WordState {
+    type Hasher = WordH;
+    #[inline(always)]
+    fn build_hasher(&self) -> WordH {
+        WordH(self.0)
+    }
+}
+
+/// [`WordState`]'s hasher.
+pub(crate) struct WordH(u64);
+
+impl WordH {
+    #[inline(always)]
+    fn mix(&mut self, v: u64) {
+        let p = u128::from(self.0 ^ v) * u128::from(0x9E37_79B9_7F4A_7C15_u64);
+        self.0 = (p as u64) ^ ((p >> 64) as u64);
+    }
+}
+
+impl std::hash::Hasher for WordH {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let p = u128::from(self.0) * u128::from(0xA076_1D64_78BD_642F_u64);
+        (p as u64) ^ ((p >> 64) as u64)
+    }
+    #[inline(always)]
+    fn write(&mut self, b: &[u8]) {
+        let mut c = b.chunks_exact(8);
+        for w in &mut c {
+            self.mix(u64::from_le_bytes(w.try_into().unwrap()));
+        }
+        let r = c.remainder();
+        if !r.is_empty() {
+            let mut w = [0u8; 8];
+            w[..r.len()].copy_from_slice(r);
+            self.mix(u64::from_le_bytes(w) ^ (r.len() as u64) << 59);
+        }
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, v: u64) {
+        self.mix(v);
+    }
+    #[inline(always)]
+    fn write_usize(&mut self, v: usize) {
+        self.mix(v as u64);
+    }
+}
+
+pub(crate) type WordMap<K, V> = HashMap<K, V, WordState>;
+pub(crate) type WordSet<K> = std::collections::HashSet<K, WordState>;
+
 #[derive(Default)]
 pub struct LfmBuilder {
     instrs: Vec<Instr>,
     next_addr: u64,
-    const_pool: HashMap<[u64; 4], Addr>,
+    const_pool: WordMap<[u64; 4], Addr>,
     /// Parallel to the address space; see [`LfmProgramSource::read_counts`].
     read_counts: Vec<u64>,
     arena_schema: ArenaSchema,
@@ -204,7 +272,7 @@ pub struct LfmBuilder {
     /// [`Self::seal`] left off. Reads below it are counted in `outside`.
     base: u64,
     /// Reads, since the last seal, of addresses below `base`, by address.
-    outside: HashMap<u64, u64>,
+    outside: WordMap<u64, u64>,
     /// Instructions handed over by seals so far.
     sealed: usize,
     /// A count pass's counter, when the builder counts instead of holding
@@ -223,9 +291,9 @@ pub struct LfmBuilder {
     gate: Option<(Felt, Felt, Ext)>,
     /// Lane 134: under a gate, the cells known boolean whatever the witness (bit decompositions'
     /// bits): a select or cap read on them needs no gating.
-    gate_bits: std::collections::HashSet<u64>,
+    gate_bits: WordSet<u64>,
     /// Lane 134: every interned constant's address.
-    const_addrs: std::collections::HashSet<u64>,
+    const_addrs: WordSet<u64>,
     /// Per-instance values are fresh rows ([`Self::with_uniform_literals`]).
     uniform: bool,
     /// The fresh constants' addresses since the last seal, ascending.
@@ -494,7 +562,7 @@ impl LfmBuilder {
         feature = "tiled-p2",
         not(feature = "blake2b-320")
     ))]
-    pub(crate) fn take_const_pool(&mut self) -> HashMap<[u64; 4], Addr> {
+    pub(crate) fn take_const_pool(&mut self) -> WordMap<[u64; 4], Addr> {
         core::mem::take(&mut self.const_pool)
     }
 
@@ -505,7 +573,7 @@ impl LfmBuilder {
         feature = "tiled-p2",
         not(feature = "blake2b-320")
     ))]
-    pub(crate) fn set_const_pool(&mut self, pool: HashMap<[u64; 4], Addr>) {
+    pub(crate) fn set_const_pool(&mut self, pool: WordMap<[u64; 4], Addr>) {
         self.const_pool = pool;
     }
 
