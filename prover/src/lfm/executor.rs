@@ -376,9 +376,7 @@ impl WriteOnceMemory {
         // SAFETY: `UnsafeCell<T>` is `repr(transparent)` over `T`: the same layout, the same
         // (uninitialized) contents.
         let words = unsafe {
-            Box::from_raw(
-                Box::into_raw(words) as *mut [std::cell::UnsafeCell<MaybeUninit<LfmWord>>]
-            )
+            Box::from_raw(Box::into_raw(words) as *mut [std::cell::UnsafeCell<MaybeUninit<LfmWord>>])
         };
         WriteOnceMemory {
             words,
@@ -1333,11 +1331,15 @@ pub struct StreamedExecution<'p, 'a> {
     /// Design A13: the program's independent parts and each instruction's groups, when its setup
     /// was made by parts ([`pieced_setup_by_parts`]); `defer` once [`Self::defer_parts`] took
     /// them, and the group pieces landed and kept for [`Self::run_deferred`] (`deferred`).
-    parts: Option<(Arc<Vec<exec_schedule::PartRange>>, Arc<Vec<u64>>)>,
+    parts: Option<PartsAndNeed>,
     defer: bool,
     deferred: u64,
     tail_ran: bool,
 }
+
+/// Design A13: a program's independent parts and each instruction's groups
+/// ([`StreamedExecution::defer_parts`]).
+type PartsAndNeed = (Arc<Vec<exec_schedule::PartRange>>, Arc<Vec<u64>>);
 
 /// Group instructions by required arena mask as positions in each level. Merge the newly ready
 /// positions back into schedule order for each wave.
@@ -2233,12 +2235,16 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             return Err(LfmExecError::Internal("kept pieces with no parts"));
         };
         if self.landed & 1 == 0 {
-            return Err(LfmExecError::Internal("the parts run before the front landed"));
+            return Err(LfmExecError::Internal(
+                "the parts run before the front landed",
+            ));
         }
         let t = Instant::now();
         let n = parts.len();
         let deferred = self.deferred;
-        let run: Vec<usize> = (1..n - 1).filter(|&p| deferred & (1u64 << p) != 0).collect();
+        let run: Vec<usize> = (1..n - 1)
+            .filter(|&p| deferred & (1u64 << p) != 0)
+            .collect();
         let program = self.program;
         let levels = &*self.levels;
         let lean = self.lean_tap.is_some();
@@ -2253,7 +2259,12 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             .collect();
         let mem = self.m.mem();
         let (arenas, pieces, caps0) = (&self.m.arenas, &self.m.pieces, &self.m.caps);
-        type PartOut = (usize, usize, Vec<Vec<LfmWord>>, Option<Vec<(u32, B3lValues)>>);
+        type PartOut = (
+            usize,
+            usize,
+            Vec<Vec<LfmWord>>,
+            Option<Vec<(u32, B3lValues)>>,
+        );
         let outs: Vec<Result<PartOut, LfmExecError>> = std::thread::scope(|scope| {
             let handles: Vec<_> = run
                 .iter()
@@ -2288,13 +2299,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                                         &out,
                                     )?;
                                 }
-                                _ => step(
-                                    &mut vm,
-                                    &mut recs,
-                                    &mut public,
-                                    instr,
-                                    Sink::Slot(slot),
-                                )?,
+                                _ => {
+                                    step(&mut vm, &mut recs, &mut public, instr, Sink::Slot(slot))?
+                                }
                             }
                             ran += 1;
                         }
