@@ -1442,14 +1442,24 @@ fn range_compression_header(compression: ProofCompression, map: &LeafMap) -> Vec
     out.into_bytes()
 }
 
-/// The whole block's words and the digests already verified by the parent.
-/// The next leg republishes them in order and appends this child's digest.
-fn range_wrap_child(plan: &WhirBlockPlan, artifacts: &WlfmArtifacts, digests: usize) -> WlfmChild {
+/// The whole block's words and the digests already verified by the parent
+/// (`words` in all). The next leg republishes them in order and appends this
+/// child's digest (and, under design B change U, a digested child's identity).
+fn range_wrap_child(plan: &WhirBlockPlan, artifacts: &WlfmArtifacts, words: usize) -> WlfmChild {
     WlfmChild {
         artifacts: artifacts.without_columns(),
-        num_public_words: plan.top_layout().total() + DIGEST_PUBLIC_WORDS * digests,
+        num_public_words: words,
         cap_mux: plan.cap_mux(),
     }
+}
+
+/// ★ Design B change U on two cards: the words of range level `index` (2: the join) of a map of
+/// `leaves` leaves. The join publishes the block's words, each leaf's columns digest, then each
+/// leaf's identity; the first level above it adds the join's columns digest and identity, and
+/// every closing level above republishes those words.
+fn range_tier_words(plan: &WhirBlockPlan, leaves: usize, index: usize) -> usize {
+    plan.top_layout().total()
+        + (DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS) * (leaves + usize::from(index > 2))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1464,15 +1474,24 @@ fn prove_range_wrap(
     clock: Clock,
 ) -> Result<(Vec<u8>, Instant), String> {
     let format = JoinFormat::compression(compression);
+    // Design B change U ([`super::designb_tier`]): the levels above the join are closing levels
+    // (no point set, no digest), the join's identity a published word after its digest.
+    let tier = super::designb_tier::TIER_KEY;
     for index in 2..=levels::MAX_LEVELS {
         let top = plan.top_layout().total();
-        if proof.public_words.len() != top + DIGEST_PUBLIC_WORDS * points.sets.len() {
+        let words = if tier {
+            range_tier_words(plan, map.num_leaves(), index)
+        } else {
+            top + DIGEST_PUBLIC_WORDS * points.sets.len()
+        };
+        if proof.public_words.len() != words {
             return Err(format!(
                 "range level {index} has the wrong carried digest count"
             ));
         }
         let artifacts = &level.build.artifacts;
-        if artifacts.prep != WlfmPrep::Digested {
+        let digested = artifacts.prep == WlfmPrep::Digested;
+        if !digested && !(tier && artifacts.prep == WlfmPrep::Closing) {
             let digests: Vec<_> = proof.public_words[top..]
                 .iter()
                 .map(|(_, word)| *word)
@@ -1511,24 +1530,46 @@ fn prove_range_wrap(
             file.extend_from_slice(&body);
             return Ok((file, proved_at));
         }
+        // Design B change U: the join's tier must be the release's, or the verifier refuses the
+        // file (the range tier file, when this process reads one).
+        if tier && index == 2 {
+            match super::designb_tier::release_range_tiers()? {
+                Some(file) => {
+                    file.lookup(&super::designb_tier::level1_tier(artifacts))
+                        .map_err(|e| format!("the range join (design B change U): {e}"))?;
+                }
+                None => eprintln!(
+                    "DESIGNB RANGE TIERS: LAMBDA_DESIGNB_RANGE_TIERS unset; the join's tier is not \
+                     checked against the release's range tier file"
+                ),
+            }
+        }
         // The level's reduced claims, their check against its columns, its
         // points and its digest: nothing the next level's prove reads, so
         // they are made beside it, on threads of their own
         // ([`beside_the_prove`]), and checked before the next level is taken.
+        // A closing level (design B change U) has none: its next level republishes its words.
         let derive = || {
+            if !digested {
+                return Ok::<_, String>(None);
+            }
             let claims = super::wlfm::wlfm_reduced_claims(artifacts, &proof)?;
             super::wlfm::check_claims_against_columns(artifacts, &artifacts.evaluated, &claims)?;
             let (table_points, values): (Vec<_>, Vec<_>) = claims.into_iter().unzip();
             let grouped = compress_group_points(artifacts, &table_points)?;
-            let digest = super::wlfm::digest_of_values(
+            let mut digest = super::wlfm::digest_of_values(
                 artifacts,
                 &artifacts.digested_tables(),
                 &table_points,
                 &values,
             )?;
-            Ok::<_, String>((grouped, digest))
+            // Design B change U: the join's identity after its digest.
+            if tier {
+                digest.extend(super::designb_tier::id_words(&artifacts.program_id));
+            }
+            Ok::<_, String>(Some((grouped, digest)))
         };
-        let child = range_wrap_child(plan, artifacts, points.sets.len());
+        let child = range_wrap_child(plan, artifacts, words);
         let (derived, proved) = std::thread::scope(|scope| {
             let derived = scope.spawn(|| beside_the_prove(derive));
             let proved = (|| {
@@ -1561,7 +1602,8 @@ fn prove_range_wrap(
                         false,
                         (format.stop, index + 1),
                         format.last,
-                        child.artifacts.bound,
+                        // The child's statement when it is bound; under change U the tier chain.
+                        levels::ChainKind::after(&child.artifacts),
                     )?;
                     (level, None)
                 };
@@ -1579,10 +1621,14 @@ fn prove_range_wrap(
             (derived, proved)
         });
         // The claims' refusal first, as when they were made before the prove.
-        let (grouped, digest) = derived?;
+        let derived = derived?;
         let (next, next_proof) = proved?;
         let child_words = child.num_public_words;
-        if next_proof.public_words.len() != child_words + DIGEST_PUBLIC_WORDS
+        let (grouped, digest) = match derived {
+            Some((grouped, digest)) => (Some(grouped), digest),
+            None => (None, Vec::new()),
+        };
+        if next_proof.public_words.len() != child_words + digest.len()
             || next_proof.public_words[..child_words] != proof.public_words
             || !next_proof.public_words[child_words..]
                 .iter()
@@ -1594,7 +1640,7 @@ fn prove_range_wrap(
                 index + 1
             ));
         }
-        points.sets.push(grouped);
+        points.sets.extend(grouped);
         level = next;
         proof = next_proof;
     }
@@ -1764,12 +1810,10 @@ fn check_range_compression(
     check: FileCheck<'_>,
     key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
-    if super::designb_tier::TIER_KEY {
-        return Err(
-            "design B change U (feature tier-key): the two-card range file is not built under \
-             change U yet; prove and verify on one card"
-                .into(),
-        );
+    // Design B change U on two cards: the range tier file is taken only under a verifier key that
+    // pins it (a tier build reads none: it writes the entry the file will hold).
+    if !matches!(check, FileCheck::TierBuild { .. }) {
+        super::designb_tier::check_range_tiers_pin(key.verifier_key())?;
     }
     // Design B's release macros are taken only under a verifier key that pins them.
     #[cfg(not(feature = "blake2b-320"))]
@@ -1787,6 +1831,10 @@ fn check_range_compression(
     {
         return Err("the range file's leaf map disagrees with the coordinator's map".into());
     }
+    let tier_build = match check {
+        FileCheck::TierBuild { out, chain } => Some((out, chain)),
+        FileCheck::Public | FileCheck::Shipment { .. } => None,
+    };
     // Every program of a check is derived on the host, the coordinator's as
     // the public verifier's: no verifier reaches the card.
     let on_host = true;
@@ -1912,6 +1960,85 @@ fn check_range_compression(
         .build
         .artifacts;
         lap.stamp("range derive join");
+        // ★ Design B change U on two cards: the leaves and the join derived as above (the join's
+        // identity its own), the levels above the join looked up by the JOIN's tier in the
+        // release's range tier file ([`super::designb_tier::TierFile::range_rule`]), the last
+        // level rebuilt from its entry (or, under `tier-eval`, derived from it).
+        if super::designb_tier::TIER_KEY {
+            let leaves = map.num_leaves();
+            let join_child = range_wrap_child(&plan, &artifacts, range_tier_words(&plan, leaves, 2));
+            if let Some((out, chain)) = tier_build {
+                if artifacts.prep != WlfmPrep::Digested {
+                    return Err("the range join is the last level: no tier chain above it".into());
+                }
+                let tier = super::designb_tier::level1_tier(&artifacts);
+                let entry = if chain {
+                    Some(levels::tier_chain_from(
+                        &plan, join_child, 2, false, stop, last,
+                    )?)
+                } else {
+                    None
+                };
+                *out = Some(RangeTierBuilt {
+                    tier,
+                    leaves,
+                    entry,
+                });
+                return Ok(());
+            }
+            // The join publishes each leaf's identity after the leaves' digests.
+            for child in &children {
+                digests.extend(super::designb_tier::id_words(&child.artifacts.program_id));
+            }
+            let final_artifacts = if artifacts.prep == WlfmPrep::Digested {
+                if points.len() != leaves + 1 {
+                    return Err(format!(
+                        "a tier range file carries each leaf's points and the join's, not {} sets",
+                        points.len()
+                    ));
+                }
+                let expanded = expand_group_points(&artifacts, &points[leaves])?;
+                digests.extend(derive_digest_words(&artifacts, &expanded)?);
+                digests.extend(super::designb_tier::id_words(&artifacts.program_id));
+                drop(artifacts);
+                lap.stamp("range check join digest");
+                let file = super::designb_tier::required_range_tiers()?;
+                let last_artifacts = levels::tier_upper_last(
+                    &plan,
+                    &join_child,
+                    levels::TierBase {
+                        file,
+                        rule: super::designb_tier::TierFile::range_rule(stop, last, leaves),
+                        greedy_lean_tail: false,
+                    },
+                    stop,
+                    last,
+                )?;
+                lap.stamp("range tier lookup");
+                last_artifacts
+            } else {
+                if points.len() != leaves {
+                    return Err("the range file has extra ordinary level points".into());
+                }
+                artifacts
+            };
+            drop(join_child);
+            let (words, state) = tight_public_words(&plan, &digests);
+            let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
+            lap.stamp("range decode final proof");
+            verify_wlfm(&final_artifacts, &proof, &proof.public_words)
+                .map_err(|error| format!("the range wrap does not verify: {error}"))?;
+            lap.stamp("range check final proof");
+            if !top_claims(&plan, &proof.public_words[..plan.top_layout().total()]) {
+                return Err("the range wrap does not claim this block".into());
+            }
+            lap.stamp("range check claims");
+            plan.keep_verified_roots();
+            return Ok(());
+        }
+        if tier_build.is_some() {
+            return Err("a range tier build needs design B change U (feature tier-key)".into());
+        }
         let mut remaining = points[map.num_leaves()..].iter();
         for index in 2..=levels::MAX_LEVELS {
             if artifacts.prep != WlfmPrep::Digested {
@@ -1934,7 +2061,7 @@ fn check_range_compression(
             let points = remaining
                 .next()
                 .ok_or_else(|| format!("the range file has no points for level {index}"))?;
-            let child = range_wrap_child(&plan, &artifacts, digests.len() / DIGEST_PUBLIC_WORDS);
+            let child = range_wrap_child(&plan, &artifacts, plan.top_layout().total() + digests.len());
             let expanded = expand_group_points(&artifacts, points)?;
             digests.extend(derive_digest_words(&artifacts, &expanded)?);
             drop(artifacts);
@@ -1949,7 +2076,7 @@ fn check_range_compression(
                 on_host,
                 (stop, index + 1),
                 last,
-                child.artifacts.bound,
+                levels::ChainKind::after(&child.artifacts),
             )?
             .build
             .artifacts;
@@ -2735,7 +2862,52 @@ fn build_join_program(
 
 enum FileCheck<'a> {
     Public,
-    Shipment { map: &'a LeafMap },
+    Shipment {
+        map: &'a LeafMap,
+    },
+    /// ★ Design B change U on two cards, the release's range tier build: the file's leaves and
+    /// join derived as the verifier derives them, the join's tier and leaf count written here,
+    /// and with `chain` the chain above the join built on the host
+    /// ([`levels::tier_chain_from`]) and its entry too; no proof is checked.
+    TierBuild {
+        out: &'a mut Option<RangeTierBuilt>,
+        chain: bool,
+    },
+}
+
+/// What a range tier build ([`FileCheck::TierBuild`]) writes.
+pub(crate) struct RangeTierBuilt {
+    /// The join's tier: the range tier file's key.
+    pub(crate) tier: super::route2_key::LastShape,
+    pub(crate) leaves: usize,
+    /// The chain above the join, when built.
+    pub(crate) entry: Option<super::designb_tier::TierEntry>,
+}
+
+/// ★ Design B change U on two cards: the range tier build of a published range file's body
+/// `file` (its leaf map, its points) for `statement` under `compression`, the leaves and the join
+/// derived as the verifier derives them under `key` ([`FileCheck::TierBuild`]).
+pub(crate) fn range_tier_built(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    file: &[u8],
+    compression: ProofCompression,
+    key: super::verifier_key::KeyMode<'_>,
+    chain: bool,
+) -> Result<RangeTierBuilt, String> {
+    let mut out = None;
+    check_range_compression(
+        elf.into(),
+        statement,
+        file,
+        compression,
+        FileCheck::TierBuild {
+            out: &mut out,
+            chain,
+        },
+        key,
+    )?;
+    out.ok_or_else(|| "the range tier build wrote nothing".to_string())
 }
 
 #[cfg(test)]
@@ -3047,13 +3219,6 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     topology: &Topology,
     compression: ProofCompression,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
-    if super::designb_tier::TIER_KEY {
-        return Err(
-            "design B change U (feature tier-key): the two-card range file is not built under \
-             change U yet; prove and verify on one card"
-                .into(),
-        );
-    }
     let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;

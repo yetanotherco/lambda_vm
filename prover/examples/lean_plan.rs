@@ -515,6 +515,65 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        Some("rangetier") => {
+            // `lean_plan rangetier <verifier key> <elf> <out> <range proof>...`: design B change U's
+            // RANGE tier file (two cards: the chain above each proof's join, keyed by the join's
+            // tier; a change-U build, feature tier-key).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let proofs: Vec<Vec<u8>> = args[5..]
+                .iter()
+                .map(|p| std::fs::read(p).expect("a range proof reads"))
+                .collect();
+            let (out, lines) =
+                lean_plan::range_tier_build(&elf, &proofs, &vk).expect("the range tier file");
+            for (p, l) in args[5..].iter().zip(&lines) {
+                println!("RANGETIER {p} {l}");
+            }
+            std::fs::write(&args[4], &out).expect("the range tier file writes");
+            println!(
+                "SUMMARY rangetier proofs {} bytes {} blake3 {}",
+                proofs.len(),
+                out.len(),
+                blake3::hash(&out).to_hex()
+            );
+        }
+        Some("rangetamper") => {
+            // `lean_plan rangetamper <verifier key> <elf> <range proof> <range tiers in> <mode> <out>`.
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let proof = std::fs::read(&args[4]).expect("the proof reads");
+            let file = std::fs::read(&args[5]).expect("the range tier file reads");
+            let out = lean_plan::range_tier_tamper(&elf, &proof, &vk, &file, &args[6])
+                .expect("the tampered file");
+            std::fs::write(&args[7], &out).expect("writes");
+            println!("RANGETAMPER {} -> {} bytes", args[6], out.len());
+        }
+        Some("rangepin") => {
+            // `lean_plan rangepin <key in> <range tier file> <key out>`: the verifier key pinning
+            // the range tier file too (a version-5 key; its other pins kept).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the key reads"),
+            )
+            .expect("a verifier key");
+            let tiers = std::fs::read(&args[3]).expect("the range tier file reads");
+            let out = vk
+                .with_designb_range_tiers(*blake3::hash(&tiers).as_bytes())
+                .to_bytes();
+            std::fs::write(&args[4], &out).expect("the key writes");
+            println!(
+                "RANGEPIN range tiers {} -> key {} bytes, blake3 {}",
+                blake3::hash(&tiers).to_hex(),
+                out.len(),
+                blake3::hash(&out).to_hex()
+            );
+        }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <in>...`: one tier file of shards' files.
             let files: Vec<Vec<u8>> = args[3..]
