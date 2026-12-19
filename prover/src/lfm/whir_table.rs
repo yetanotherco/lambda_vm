@@ -218,6 +218,49 @@ impl kc_body::argue::TableIn<FEE> for TableShape<'_> {
     }
 }
 
+/// A K / C group's table as its body reads it: the table's [`kc_body::argue::TableIn`] with each
+/// DAG constant as its row says (`rows`, one per constant in step order, decided before the body
+/// over a closed pool: [`super::whir_block::KcRows`]); with no rows, as the table reads (the pool
+/// resolves each constant).
+pub(crate) struct KcTable<'s, 'a> {
+    pub(crate) shape: &'s TableShape<'a>,
+    pub(crate) rows: Option<&'s [Option<u64>]>,
+}
+
+impl kc_body::argue::TableIn<FEE> for KcTable<'_, '_> {
+    fn num_vars(&self) -> usize {
+        self.shape.num_vars
+    }
+    fn num_columns(&self) -> usize {
+        self.shape.num_columns
+    }
+    fn steps(&self) -> impl ExactSizeIterator<Item = kc_body::air::Step<FEE>> {
+        let rows = self.rows;
+        let mut at = 0usize;
+        self.shape
+            .ir
+            .steps_as_ops()
+            .into_iter()
+            .map(move |op| match (&op, rows) {
+                (multilinear::program::Op::Fixed(value), Some(rows)) => {
+                    let row = rows[at];
+                    at += 1;
+                    kc_body::air::Step::Fixed(super::whir_block::decided(row, *value))
+                }
+                _ => super::whir_program::step_in(&op),
+            })
+    }
+    fn roots(&self) -> impl ExactSizeIterator<Item = (u32, Option<usize>)> {
+        kc_body::argue::TableIn::<FEE>::roots(self.shape)
+    }
+    fn selectors(&self) -> impl ExactSizeIterator<Item = usize> {
+        kc_body::argue::TableIn::<FEE>::selectors(self.shape)
+    }
+    fn kinds(&self) -> impl ExactSizeIterator<Item = Option<kc_body::argue::Source>> + Clone {
+        kc_body::argue::TableIn::<FEE>::kinds(self.shape)
+    }
+}
+
 /// What a table's verify leaves for the caller.
 pub struct TableVerdictWires {
     /// The table's share of the bus, for the caller to sum.

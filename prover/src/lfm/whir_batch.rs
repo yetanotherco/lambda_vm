@@ -781,7 +781,7 @@ fn emit_argue_rest_body(
     fn body_pair(p: Option<PairWires<'_>>) -> Option<Pair<'_, LfmBuilder, BusShapes<'_>>> {
         p.map(|p| Pair {
             claim: p.claim,
-            bus: BusShapes(p.bus),
+            bus: BusShapes(p.bus, None),
             z: p.z,
             alpha_powers: p.alpha_powers,
         })
@@ -1949,14 +1949,14 @@ pub(crate) fn emit_batched_walk_classed(
         let (body_plan, body_reduces) = body_argue_parts(plan, true, &reduces);
         let ladder_plan = ladder_plan(&global.plan, ladder, cap);
         let globals: Vec<Option<(usize, BusShapes<'_>)>> = (0..n)
-            .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k]))))
+            .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k], None))))
             .collect();
         let local_buses: Vec<Option<BusShapes<'_>>> = (0..n)
             .map(|t| {
                 local
                     .class
                     .member(t)
-                    .map(|k| BusShapes(&local.class.buses[k]))
+                    .map(|k| BusShapes(&local.class.buses[k], None))
             })
             .collect();
         let walk = kc_body::argue::emit_batched_walk_classed(
@@ -2107,7 +2107,7 @@ pub(crate) fn emit_batched_walk(
         let reduces = store.reduces();
         let (body_plan, body_reduces) = body_argue_parts(plan, false, &reduces);
         let ladder_plan = ladder_plan(plan, ladder, cap);
-        let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus)).collect();
+        let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus, None)).collect();
         let walk = kc_body::argue::emit_batched_walk(
             b,
             transcript,
@@ -2302,14 +2302,14 @@ pub(crate) fn emit_walk_segment_classed(
     let argue_plan = body_plan(plan, true);
     let ladder_plan = ladder_plan(&global.plan, ladder, cap);
     let globals: Vec<Option<(usize, BusShapes<'_>)>> = (0..n)
-        .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k]))))
+        .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k], None))))
         .collect();
     let local_buses: Vec<Option<BusShapes<'_>>> = (0..n)
         .map(|t| {
             local
                 .class
                 .member(t)
-                .map(|k| BusShapes(&local.class.buses[k]))
+                .map(|k| BusShapes(&local.class.buses[k], None))
         })
         .collect();
     let powers = local
@@ -2373,7 +2373,7 @@ pub(crate) fn emit_walk_segment(
     let words = segment_words(shapes, plan, plan, ladder);
     let argue_plan = body_plan(plan, false);
     let ladder_plan = ladder_plan(plan, ladder, cap);
-    let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus)).collect();
+    let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus, None)).collect();
     let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
     let walk = kc_body::argue::emit_walk_segment(
         b,
@@ -2431,10 +2431,21 @@ pub(crate) fn emit_kc_body(
     entry: (&[u8; 8], &[u8], usize, usize),
     opening: kc_body::stacked::OpeningPlan<crate::tables::types::FE>,
     (roots, answers): (&[super::builder::Cell], &[Ext]),
+    rows: Option<&super::whir_block::KcRows>,
     stages: &mut impl kc_body::block::BodyProbe<LfmBuilder>,
 ) -> (super::whir_epoch::TableWalk, Ext) {
     use super::whir_bus::BusShapes;
     let n = shapes.len();
+    // Each pooled request as `rows` decides it (none: left to the pool).
+    let fixed = |t: usize| rows.map(|r| &r.fixed[t][..]);
+    let tables: Vec<super::whir_table::KcTable<'_, '_>> = shapes
+        .iter()
+        .enumerate()
+        .map(|(t, shape)| super::whir_table::KcTable {
+            shape,
+            rows: fixed(t),
+        })
+        .collect();
     assert_eq!(legs.len(), n, "one preprocessed leg per table");
     let ladders = local.as_ref().map_or(plan, |l| &l.global.plan);
     let words = segment_words(shapes, plan, ladders, ladder);
@@ -2445,7 +2456,11 @@ pub(crate) fn emit_kc_body(
     let local_buses: Vec<Option<BusShapes<'_>>>;
     let walk = match local {
         None => {
-            buses = shapes.iter().map(|s| BusShapes(s.bus)).collect();
+            buses = shapes
+                .iter()
+                .enumerate()
+                .map(|(t, s)| BusShapes(s.bus, rows.map(|r| &r.own[t][..])))
+                .collect();
             kc_body::block::KcWalk::Plain { buses: &buses }
         }
         Some(KcLocalIn {
@@ -2457,10 +2472,21 @@ pub(crate) fn emit_kc_body(
         }) => {
             assert_eq!(local_plan.tables, n, "a local claim slot per table");
             globals = (0..n)
-                .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k]))))
+                .map(|t| {
+                    global.member(t).map(|k| {
+                        (
+                            k,
+                            BusShapes(&global.buses[k], rows.map(|r| &r.global[k][..])),
+                        )
+                    })
+                })
                 .collect();
             local_buses = (0..n)
-                .map(|t| local.member(t).map(|k| BusShapes(&local.buses[k])))
+                .map(|t| {
+                    local
+                        .member(t)
+                        .map(|k| BusShapes(&local.buses[k], rows.map(|r| &r.local[k][..])))
+                })
                 .collect();
             kc_body::block::KcWalk::Local(Box::new(kc_body::block::KcLocal {
                 plan: local_plan,
@@ -2503,7 +2529,7 @@ pub(crate) fn emit_kc_body(
             argue: kc_body::argue::SegmentArgue {
                 ladders: &ladder_plan,
                 plan: &argue_plan,
-                tables: shapes,
+                tables: &tables,
                 beta,
                 legs,
             },

@@ -806,6 +806,20 @@ impl LfmBuilder {
         self.const_pool.get(key).map(|a| a.0)
     }
 
+    /// A K / C body's pooled request of `value`, decided before the body runs
+    /// ([`kc_body::ConstUse`]): under a closed pool `Some(Some(row))` when the pool holds the word
+    /// (its row) and `Some(None)` when it lacks it (a fresh row, rule 2), whatever was asked
+    /// before; `None` under an open pool, where a request's row depends on the requests before it
+    /// and nothing is decided ahead (such a group is not replay-eligible and keeps the pool's own
+    /// resolution).
+    pub(crate) fn closed_row(&self, value: LfmWord) -> Option<Option<u64>> {
+        self.pool_closed.then(|| {
+            let key: [u64; 4] =
+                core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
+            self.const_pool.get(&key).map(|a| a.0)
+        })
+    }
+
     /// The settings a body reads back from the builder, into a K / C key: the wrap hash, the
     /// literal form, the pool, the lean tables, the cap check, a gate.
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]

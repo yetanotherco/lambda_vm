@@ -937,3 +937,71 @@ fn kc_key_holds_the_table_irs() {
     }
     assert!(seen >= 2, "admitted K / C groups: {seen}");
 }
+
+/// ★ A K / C body leaves no pooled request to the pool (item 3(b)): for every admitted K / C group
+/// of the hand-built default plans' closed blocks (a closed pool, as the admission requires) the
+/// body asks every bus id, DAG constant and opening constant as a decided row (`Release` /
+/// `Fresh`, the builder asserting each), none as `Pool`; the rows it takes are its key's tag-13
+/// section ([`super::kc_shape::KcShape::rows_section`]) and decode back from it (a malformed
+/// section is refused); and a body on one flipped row is refused.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_bodies_take_their_keys_pool_rows() {
+    use super::kc_shape::{KC_SHAPE_DOMAIN, KeyW};
+    use super::whir_block::kc::{decode_rows, put_rows};
+    use super::whir_block::{KC_ROW_FLIP, KC_ROWS_TAKEN, KcRows, words_tests};
+    let enc = |r: &KcRows| {
+        let mut w = KeyW::new();
+        w.tag(13);
+        put_rows(&mut w, r);
+        w.finish().as_bytes()[KC_SHAPE_DOMAIN.len()..].to_vec()
+    };
+    let (mut seen, mut decided, mut release) = (0, 0u64, 0u64);
+    for plan in [
+        kc_fixture_plan(),
+        words_tests::default_level_1_fixture_plan(),
+    ] {
+        for (g, class, asks) in plan.kc_body_asks().expect("the closed block emits") {
+            println!("KC ASKS group {g} {class}: pool / release / fresh / code held / code lacked {asks:?}");
+            assert_eq!(asks[0], 0, "group {g}: a {class} body left a request to the pool");
+            decided += asks[1] + asks[2];
+            release += asks[1];
+        }
+        KC_ROWS_TAKEN.with(|t| t.borrow_mut().clear());
+        let bodies = plan.kc_bodies().expect("the closed block emits");
+        let taken = KC_ROWS_TAKEN.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        let keys = plan.kc_keys().expect("the closed block classifies");
+        assert_eq!(keys.len(), bodies.len(), "a key per admitted body");
+        assert_eq!(taken.len(), keys.len(), "every admitted body takes rows");
+        for ((g, key), (tg, rows)) in keys.iter().zip(&taken) {
+            assert_eq!(g, tg, "the same group");
+            let section = key.rows_section().expect("a rows section");
+            assert_eq!(
+                section,
+                enc(rows),
+                "group {g}: its key's rows are not the ones its body took"
+            );
+            assert_eq!(
+                decode_rows(section).as_ref(),
+                Some(rows),
+                "group {g}: the rows do not decode back"
+            );
+            assert!(decode_rows(&section[..section.len() - 1]).is_none());
+            assert!(decode_rows(&[section, &[0]].concat()).is_none());
+            assert!(
+                rows.fixed.iter().flatten().next().is_some(),
+                "group {g}: no DAG constant"
+            );
+            seen += 1;
+        }
+        KC_ROW_FLIP.with(|f| f.set(true));
+        let flipped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan.kc_bodies()));
+        KC_ROW_FLIP.with(|f| f.set(false));
+        assert!(
+            !matches!(flipped, Ok(Ok(_))),
+            "a K / C body on a flipped row was emitted"
+        );
+    }
+    assert!(seen >= 2, "admitted K / C groups: {seen}");
+    assert!(decided > 0 && release > 0, "decided requests {decided}, release rows {release}");
+}

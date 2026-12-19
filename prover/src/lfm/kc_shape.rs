@@ -155,6 +155,20 @@ impl KcShape {
         let section = self.0.get(n.checked_sub(len)?..n)?;
         (section.first() == Some(&11)).then_some(section)
     }
+    /// The key's pooled-request rows (tag 13 first), found by its length, which the classifier
+    /// writes right after it, ahead of the last section ([`Self::config_section`]).
+    pub(crate) fn rows_section(&self) -> Option<&[u8]> {
+        let end = self
+            .0
+            .len()
+            .checked_sub(8 + self.config_section()?.len() + 8)?;
+        let len = usize::try_from(u64::from_le_bytes(
+            self.0.get(end..end + 8)?.try_into().ok()?,
+        ))
+        .ok()?;
+        let section = self.0.get(end.checked_sub(len)?..end)?;
+        (section.first() == Some(&13)).then_some(section)
+    }
     /// BLAKE3 of the key (a report and a name; equality is on the bytes).
     pub(crate) fn digest(&self) -> [u8; 32] {
         *blake3::hash(&self.0).as_bytes()

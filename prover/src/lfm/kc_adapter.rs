@@ -48,6 +48,31 @@ impl ArenaAt {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only (`lfm::kc_gates_tests`): the pooled requests lowered on this thread, by form:
+    /// `Pool`, `Release`, `Fresh`, then the code constants the pool held and lacked (closed pool).
+    pub(crate) static CONST_ASKS: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+}
+
+#[cfg(test)]
+fn note_ask(form: usize) {
+    CONST_ASKS.with(|c| {
+        let mut n = c.get();
+        n[form] += 1;
+        c.set(n);
+    });
+}
+
+#[cfg(test)]
+fn note_code(b: &LfmBuilder, word: super::word::LfmWord) {
+    match b.closed_row(word) {
+        Some(Some(_)) => note_ask(3),
+        Some(None) => note_ask(4),
+        None => {}
+    }
+}
+
 fn code_fe(c: Code) -> FE {
     match c {
         Code::Zero => FE::zero(),
@@ -98,6 +123,12 @@ impl KcBuild for LfmBuilder {
     /// decision the pool contradicts is an internal error, not an accepted program.
     #[track_caller]
     fn ext_const_use(&mut self, c: ConstUse<FEE>) -> Ext {
+        #[cfg(test)]
+        note_ask(match c {
+            ConstUse::Pool(_) => 0,
+            ConstUse::Release(..) => 1,
+            ConstUse::Fresh(_) => 2,
+        });
         match c {
             ConstUse::Release(addr, v) => {
                 let e = self.ext_const(&v);
@@ -122,6 +153,8 @@ impl KcBuild for LfmBuilder {
     }
     #[track_caller]
     fn ext_code(&mut self, c: Code) -> Ext {
+        #[cfg(test)]
+        note_code(self, super::word::ext_word(&code_fee(c)));
         self.ext_const(&code_fee(c))
     }
     fn mul(&mut self, a: Felt, b: Felt) -> Felt {
@@ -130,6 +163,12 @@ impl KcBuild for LfmBuilder {
     /// As [`KcBuild::ext_const_use`], in the base field.
     #[track_caller]
     fn felt_const_use(&mut self, c: ConstUse<FE>) -> Felt {
+        #[cfg(test)]
+        note_ask(match c {
+            ConstUse::Pool(_) => 0,
+            ConstUse::Release(..) => 1,
+            ConstUse::Fresh(_) => 2,
+        });
         match c {
             ConstUse::Release(addr, v) => {
                 let f = self.felt_const(v);
@@ -154,6 +193,8 @@ impl KcBuild for LfmBuilder {
     }
     #[track_caller]
     fn word_code(&mut self, lanes: [u64; 4]) -> Cell {
+        #[cfg(test)]
+        note_code(self, core::array::from_fn(|l| FE::from(lanes[l])));
         self.digest_const(core::array::from_fn(|l| FE::from(lanes[l])))
             .as_cell()
     }
@@ -253,6 +294,8 @@ impl KcBuild for LfmBuilder {
     }
     #[track_caller]
     fn felt_code(&mut self, c: Code) -> Felt {
+        #[cfg(test)]
+        note_code(self, super::word::base_word(code_fe(c)));
         self.felt_const(code_fe(c))
     }
     fn unpack(&mut self, w: Cell) -> [Felt; 4] {

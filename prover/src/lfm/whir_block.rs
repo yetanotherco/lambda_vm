@@ -1439,6 +1439,13 @@ thread_local! {
     /// Test only (kcsound stage 2): the K / C arm takes its format and frame inputs encoded into
     /// the key's grammar and decoded back ([`kc::config_in_roundtrip`]) on this thread.
     pub(crate) static KC_DECODED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound stage 2): each K / C arm's group and the rows its body took
+    /// ([`KcRows`]), in emission order.
+    pub(crate) static KC_ROWS_TAKEN: std::cell::RefCell<Vec<(usize, KcRows)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Test only (kcsound stage 2): the K / C arm flips its first DAG constant's row (a release
+    /// row taken as fresh, a fresh one as row 0) on this thread: the body must be refused.
+    pub(crate) static KC_ROW_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether this thread asks the pre-port forms ([`KC_LEGACY`]); never outside tests.
@@ -10241,6 +10248,135 @@ impl WhirBlockPlan {
     }
 }
 
+/// A pooled request as its row says ([`KcRows`]): the closed prologue's row (`Release`) or a fresh
+/// row (`Fresh`).
+pub(crate) fn decided<L>(row: Option<u64>, value: L) -> kc_body::ConstUse<L> {
+    match row {
+        Some(addr) => kc_body::ConstUse::Release(addr, value),
+        None => kc_body::ConstUse::Fresh(value),
+    }
+}
+
+/// ★ A K / C group's pooled constant requests, each decided before its body runs over a closed
+/// pool (key tag 13): every request's row in the closed pool (`Some`) or a fresh row (`None`), in
+/// the order its body takes them. `fixed[t]`: table `t`'s DAG constants in step order; `own[t]`:
+/// its own bus's ids; `global[k]` / `local[k]`: the local classes' buses' ids (empty off local
+/// lookups); `chain`: the opening's chain constants run by run (each round's fold factors, slot
+/// strides and point factors, then the run's `1`). The body passes each as
+/// [`kc_body::ConstUse::Release`] / [`kc_body::ConstUse::Fresh`] and the builder asserts the pool
+/// agrees ([`super::kc_adapter`]); no request of the body is left to the pool. Under an open pool
+/// there are no rows: such a group is not replay-eligible (the admission refuses it) and its
+/// requests stay the pool's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KcRows {
+    pub(crate) fixed: Vec<Vec<Option<u64>>>,
+    pub(crate) own: Vec<Vec<Option<u64>>>,
+    pub(crate) global: Vec<Vec<Option<u64>>>,
+    pub(crate) local: Vec<Vec<Option<u64>>>,
+    pub(crate) chain: Vec<Option<u64>>,
+}
+
+impl KcRows {
+    /// The rows of a group's requests on `b`'s pool: its tables `shapes`, its local classes and
+    /// its opening's runs (their constants still undecided). `None` under an open pool.
+    pub(crate) fn of(
+        b: &LfmBuilder,
+        shapes: &[TableShape<'_>],
+        classes: Option<&GroupClasses>,
+        runs: &[kc_body::stacked::RunPlan<FE>],
+    ) -> Option<Self> {
+        use super::word::{base_word, ext_word};
+        b.closed_row(base_word(FE::zero()))?;
+        let row = |v: &FEE| b.closed_row(ext_word(v)).expect("a closed pool");
+        let bus = |bus: &[stark::multilinear_logup::InteractionShape<GoldilocksExtension>]| {
+            bus.iter().map(|s| row(&s.bus_id)).collect::<Vec<_>>()
+        };
+        let fixed = shapes
+            .iter()
+            .map(|shape| {
+                shape
+                    .ir
+                    .steps_as_ops()
+                    .iter()
+                    .filter_map(|op| match op {
+                        multilinear::program::Op::Fixed(v) => Some(row(v)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        let (global, local) = classes.map_or((Vec::new(), Vec::new()), |c| {
+            (
+                c.global.buses.iter().map(|b| bus(b)).collect(),
+                c.local.buses.iter().map(|b| bus(b)).collect(),
+            )
+        });
+        let mut chain = Vec::new();
+        for_each_chain_const(runs, |c| {
+            let v = match *c {
+                kc_body::ConstUse::Pool(v) => v,
+                _ => panic!("an opening constant decided twice"),
+            };
+            chain.push(b.closed_row(base_word(v)).expect("a closed pool"));
+        });
+        Some(Self {
+            fixed,
+            own: shapes.iter().map(|s| bus(s.bus)).collect(),
+            global,
+            local,
+            chain,
+        })
+    }
+
+    /// `runs`' constants as `self.chain` decides them, in its order (each must still be undecided).
+    pub(crate) fn decide_runs(&self, runs: &mut [kc_body::stacked::RunPlan<FE>]) {
+        let mut rows = self.chain.iter();
+        for_each_chain_const_mut(runs, |c| {
+            let kc_body::ConstUse::Pool(v) = *c else {
+                panic!("an opening constant decided twice");
+            };
+            *c = decided(*rows.next().expect("a row per opening constant"), v);
+        });
+        assert!(rows.next().is_none(), "a row per opening constant");
+    }
+}
+
+/// Every pooled constant of `runs`' chains, in [`KcRows::chain`]'s order.
+fn for_each_chain_const(
+    runs: &[kc_body::stacked::RunPlan<FE>],
+    mut f: impl FnMut(&kc_body::ConstUse<FE>),
+) {
+    for run in runs {
+        for consts in &run.chain.consts {
+            consts
+                .fold_factors
+                .iter()
+                .chain(&consts.fold_strides)
+                .chain(&consts.point_factors)
+                .for_each(&mut f);
+        }
+        f(&run.chain.one);
+    }
+}
+
+/// [`for_each_chain_const`], each constant replaceable.
+fn for_each_chain_const_mut(
+    runs: &mut [kc_body::stacked::RunPlan<FE>],
+    mut f: impl FnMut(&mut kc_body::ConstUse<FE>),
+) {
+    for run in runs {
+        for consts in &mut run.chain.consts {
+            consts
+                .fold_factors
+                .iter_mut()
+                .chain(&mut consts.fold_strides)
+                .chain(&mut consts.point_factors)
+                .for_each(&mut f);
+        }
+        f(&mut run.chain.one);
+    }
+}
+
 /// Test only (`lfm::kc_gates_tests`): `c` with one field changed, for each field (planning, blowup,
 /// fold word, chain shape fields, domain, trees, label, digests), named.
 #[cfg(all(test, feature = "parallel"))]
@@ -10383,7 +10519,7 @@ fn emit_kc_group(
     let trees = &cfg.trees;
     let roots = &carried[dw * root_at..dw * (root_at + trees.len())];
     let answers = &answers[answer_at..answer_at + layout.num_polys()];
-    let opening = super::whir_epoch::opening_plan(
+    let mut opening = super::whir_epoch::opening_plan(
         b,
         layout,
         chain,
@@ -10392,6 +10528,31 @@ fn emit_kc_group(
         roots.len(),
         (&keys, &vars),
     );
+    // Every pooled request of the body, decided now over the closed pool (key tag 13); none
+    // under an open pool, where the group is not replay-eligible and the pool resolves them.
+    let rows = KcRows::of(b, shapes, local.map(|c| &**c), &opening.stacked.runs);
+    #[cfg(all(test, feature = "parallel"))]
+    let rows = if KC_DECODED.with(std::cell::Cell::get) {
+        rows.map(|r| kc::rows_roundtrip(&r))
+    } else {
+        rows
+    };
+    #[cfg(test)]
+    let rows = rows.map(|mut r| {
+        if KC_ROW_FLIP.with(std::cell::Cell::get)
+            && let Some(row) = r.fixed.iter_mut().flatten().next()
+        {
+            *row = match *row {
+                Some(_) => None,
+                None => Some(0),
+            };
+        }
+        KC_ROWS_TAKEN.with(|t| t.borrow_mut().push((g, r.clone())));
+        r
+    });
+    if let Some(r) = &rows {
+        r.decide_runs(&mut opening.stacked.runs);
+    }
     let prefix = stark::multilinear_block::commit_ood_prefix_of(
         super::builder::census_hook::absorbed_label(label) as usize,
         layout.n_stack(),
@@ -10438,6 +10599,7 @@ fn emit_kc_group(
         (&index, &prefix, layout.n_stack(), log_size),
         opening,
         (roots, answers),
+        rows.as_ref(),
         &mut KcStages,
     );
     // The point keys' derivation, checked against the walk's claimed points (fail closed).

@@ -207,10 +207,12 @@ impl kc_body::bus::AffineIn<FEE> for Decided<'_> {
 }
 
 /// One class's interactions of a table as the value-blind argue reads them
-/// ([`kc_body::argue::BusIn`]): each affine form [`Decided`], the bus id left to the pool
-/// ([`kc_body::ConstUse::Pool`], as [`emit_interaction`] does). No copy is built.
+/// ([`kc_body::argue::BusIn`]): each affine form [`Decided`]; each bus id as its row says (a K /
+/// C group's, decided before its body over a closed pool: [`super::whir_block::KcRows`]), or with
+/// no rows left to the pool ([`kc_body::ConstUse::Pool`], as [`emit_interaction`] does). No copy
+/// is built.
 #[derive(Clone, Copy)]
-pub(crate) struct BusShapes<'a>(pub(crate) &'a [Shape]);
+pub(crate) struct BusShapes<'a>(pub(crate) &'a [Shape], pub(crate) Option<&'a [Option<u64>]>);
 
 impl kc_body::argue::BusIn<FEE> for BusShapes<'_> {
     type Affine<'s>
@@ -232,7 +234,11 @@ impl kc_body::argue::BusIn<FEE> for BusShapes<'_> {
         Decided(&shape.numerator)
     }
     fn bus_id(&self, j: usize) -> kc_body::ConstUse<FEE> {
-        kc_body::ConstUse::Pool(self.0[j].bus_id)
+        let id = self.0[j].bus_id;
+        match self.1 {
+            None => kc_body::ConstUse::Pool(id),
+            Some(rows) => super::whir_block::decided(rows[j], id),
+        }
     }
     fn elements(&self, j: usize) -> impl Iterator<Item = Decided<'_>> {
         self.0[j].elements.iter().map(Decided)
