@@ -960,8 +960,92 @@ fn cut(
 }
 
 /// [`cut`] without reading the instructions: innermost scopes, and whole gaps (flagged), split at
-/// their hints by the fused pass.
+/// their hints by the fused pass. One pass over the marks with a stack of the open scopes (no
+/// tree): a scope's own run before a child is output when the child's first range is (an empty
+/// child cuts nothing), so the ranges come in the tree's order.
 fn cut_raw(
+    n_instrs: usize,
+    marks: &[(usize, &'static str, bool)],
+) -> Result<Vec<(usize, usize, &'static str, bool)>, String> {
+    // A scope open: its label, start, whether it has a child, where its own instructions
+    // resume, and whether its run before its open child is out already.
+    struct F {
+        label: &'static str,
+        lo: usize,
+        kid: bool,
+        at: usize,
+        flushed: bool,
+    }
+    type Out = Vec<(usize, usize, &'static str, bool)>;
+    fn flush(stack: &mut [F], child_lo: usize, out: &mut Out) {
+        for k in 0..stack.len() {
+            if stack[k].flushed {
+                continue;
+            }
+            let lo = stack.get(k + 1).map_or(child_lo, |c| c.lo);
+            if lo > stack[k].at {
+                out.push((stack[k].at, lo, stack[k].label, true));
+            }
+            stack[k].flushed = true;
+        }
+    }
+    fn close(f: &F, hi: usize, out: &mut Out) {
+        if !f.kid {
+            out.push((f.lo, hi, f.label, false));
+        } else if hi > f.at {
+            out.push((f.at, hi, f.label, true));
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![F {
+        label: "root",
+        lo: 0,
+        kid: false,
+        at: 0,
+        flushed: false,
+    }];
+    for &(pos, label, enter) in marks {
+        if enter {
+            if let Some(p) = stack.last_mut() {
+                p.kid = true;
+            }
+            stack.push(F {
+                label,
+                lo: pos,
+                kid: false,
+                at: pos,
+                flushed: false,
+            });
+        } else {
+            if stack.len() == 1 {
+                return Err("unbalanced scopes".into());
+            }
+            let Some(f) = stack.pop() else {
+                return Err("unbalanced scopes".into());
+            };
+            if pos == f.lo {
+                continue;
+            }
+            flush(&mut stack, f.lo, &mut out);
+            close(&f, pos, &mut out);
+            if let Some(p) = stack.last_mut() {
+                p.at = pos;
+                p.flushed = false;
+            }
+        }
+    }
+    if stack.len() != 1 {
+        return Err("unclosed scopes".into());
+    }
+    if n_instrs > 0 {
+        close(&stack[0], n_instrs, &mut out);
+    }
+    Ok(out)
+}
+
+/// [`cut_raw`] as a tree of the scopes (the form it had; tests compare the two).
+#[cfg(test)]
+fn cut_raw_tree(
     n_instrs: usize,
     marks: &[(usize, &'static str, bool)],
 ) -> Result<Vec<(usize, usize, &'static str, bool)>, String> {
@@ -3712,6 +3796,49 @@ mod tests {
         out
     }
     use super::*;
+
+    /// The one-pass cut equals the tree's on random scope nests: empty scopes, scopes holding
+    /// only empty scopes, runs before, between and after children, the root's own run.
+    #[test]
+    fn cut_raw_streams_as_the_tree() {
+        let labels = ["a", "b", "c", "d"];
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let mut next = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for _ in 0..3000 {
+            let mut marks = Vec::new();
+            let mut pos = 0usize;
+            let mut depth = 0usize;
+            let steps = next(40) as usize;
+            for _ in 0..steps {
+                match next(4) {
+                    0 => pos += next(3) as usize,
+                    1 if depth < 5 => {
+                        marks.push((pos, labels[next(4) as usize], true));
+                        depth += 1;
+                    }
+                    _ if depth > 0 => {
+                        marks.push((pos, "x", false));
+                        depth -= 1;
+                    }
+                    _ => pos += 1,
+                }
+            }
+            while depth > 0 {
+                pos += next(2) as usize;
+                marks.push((pos, "x", false));
+                depth -= 1;
+            }
+            let n = pos + next(3) as usize;
+            assert_eq!(cut_raw(n, &marks), cut_raw_tree(n, &marks), "marks {marks:?} n {n}");
+        }
+        assert!(cut_raw(1, &[(0, "a", false)]).is_err());
+        assert!(cut_raw(1, &[(0, "a", true)]).is_err());
+    }
 
     /// A small record for the macro file's tests.
     fn macro_rec() -> GroupRec {
