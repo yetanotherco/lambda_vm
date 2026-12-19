@@ -2672,6 +2672,26 @@ fn levels_split_acts() -> bool {
         && multilinear::gpu::two_card_split_ready()
 }
 
+/// Design W's census (E1, a tool): a level's full cells (every table's columns times its height,
+/// as [`fits_wrap`] sizes a last level), its stacked polynomials at `last`'s final rate and that
+/// rate's stack variables, and whether it fits a wrap of `max_polys` polynomials there.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn wrap_fit_census(
+    a: &WlfmArtifacts,
+    last: LastLevel,
+    max_polys: usize,
+) -> Result<(u64, usize, usize, bool), String> {
+    use stark::multilinear_table::global_layout;
+    let shapes = a.shapes(&a.airs());
+    let cells: u64 = shapes.iter().map(|&(c, v)| (c as u64) << v).sum();
+    let stack = super::wlfm::wlfm_config(last.rate, &shapes).format.stack;
+    let polys = global_layout(&shapes, stack)
+        .map_err(|e| format!("wrap layout: {e:?}"))?
+        .num_polys();
+    let fits = fits_wrap_shapes(&shapes, last.rate, max_polys)?;
+    Ok((cells, polys, stack.get(), fits))
+}
+
 /// [`level_more`] for design W's census (E1, a tool): whether a chain goes on past `last`.
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) fn level_goes_on(stop: LevelStop, count: usize, last: &WlfmBuild) -> bool {

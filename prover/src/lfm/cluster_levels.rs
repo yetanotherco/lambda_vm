@@ -3284,6 +3284,8 @@ pub(crate) struct WrapCensus {
     pub(crate) build_s: f64,
     /// The wrap level's opening chains ([`levels::chain_census`]).
     pub(crate) chains: String,
+    /// The wrap's fit as a final ([`levels::wrap_fit_census`]).
+    pub(crate) fit: (u64, usize, usize, bool),
 }
 
 /// ★ Design W's census (E1): the range leaf of real rows by chip `rows` on `plan` (its shape-only
@@ -3335,7 +3337,9 @@ pub(crate) fn wrap_census(
     )?;
     let build_s = t.elapsed().as_secs_f64();
     let chains = levels::chain_census(&level.build.artifacts)?;
+    let fit = levels::wrap_fit_census(&level.build.artifacts, last, 2)?;
     Ok(WrapCensus {
+        fit,
         leaf_tier,
         wrap: level.build.artifacts.without_columns(),
         wrap_rows,
@@ -3353,6 +3357,9 @@ pub(crate) struct WrapJoinLevel {
     pub(crate) rows: [usize; super::compiler::NUM_CHIPS],
     pub(crate) tier: super::route2_key::LastShape,
     pub(crate) chains: String,
+    /// Full cells, polynomials at the final's rate and stack, whether it fits the final
+    /// ([`levels::wrap_fit_census`]).
+    pub(crate) fit: (u64, usize, usize, bool),
     pub(crate) secs: f64,
 }
 
@@ -3425,6 +3432,7 @@ pub(crate) fn wrap_join_census(
             rows: super::wlfm::ProgramRows::of(&level.program).real,
             tier: super::designb_tier::level1_tier(a),
             chains: levels::chain_census(a)?,
+            fit: levels::wrap_fit_census(a, last, 2)?,
             secs: t.elapsed().as_secs_f64(),
         });
         if !levels::level_goes_on(stop, index, &level.build) {

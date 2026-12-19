@@ -2248,13 +2248,17 @@ pub fn wrap_tier_census(
         let wt = crate::lfm::designb_tier::level1_tier(&w.wrap);
         println!(
             "WRAPTIER {tag} leaf_ok={leaf_ok} leaf_tier_rows={} wrap_tier_rows={} prep={:?} \
-             emit_s={:.2} build_s={:.2} s={:.2} wrap_rows={} chains=[{}] wrap={}",
+             emit_s={:.2} build_s={:.2} s={:.2} final_fit={}:{}:{}:{} wrap_rows={} chains=[{}] wrap={}",
             tier_rows(&w.leaf_tier),
             tier_rows(&wt),
             w.wrap.prep,
             w.emit_s,
             w.build_s,
             t.elapsed().as_secs_f64(),
+            w.fit.0,
+            w.fit.1,
+            w.fit.2,
+            w.fit.3,
             list(&w.wrap_rows),
             w.chains,
             hex(&tier_bytes(&wt)),
@@ -2289,11 +2293,15 @@ pub fn wrap_tier_census(
                     .iter()
                     .map(|l| {
                         format!(
-                            "L{}:{:?}:rows={}:tier_rows={}:chains=[{}]:t={:.2}",
+                            "L{}:{:?}:rows={}:tier_rows={}:cells={}:final_polys={}:stack={}:fits={}:chains=[{}]:t={:.2}",
                             l.index,
                             l.prep,
                             list(&l.rows),
                             tier_rows(&l.tier),
+                            l.fit.0,
+                            l.fit.1,
+                            l.fit.2,
+                            l.fit.3,
                             l.chains,
                             l.secs
                         )
