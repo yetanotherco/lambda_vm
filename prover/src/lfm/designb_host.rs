@@ -30,9 +30,9 @@
 
 use std::collections::HashMap;
 
-pub(crate) use verify::FactsMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+pub(crate) use verify::FactsMap;
 
 use rayon::prelude::*;
 

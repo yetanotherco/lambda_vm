@@ -24,7 +24,7 @@ use rayon::prelude::*;
 
 use super::super::pieces::{LevelFrame, fixed_sums};
 use super::super::wlfm::{ProgramRows, TableRows, TableSource, WlfmArtifacts};
-use super::{Body, Entry, RomMap, NONE, NUM_CHIPS, Page, compiler};
+use super::{Body, Entry, NONE, NUM_CHIPS, Page, RomMap, compiler};
 use crate::tables::types::{FE, FEE};
 
 /// The environment variable that names the release key's level-1 ROM file (`DBROM002`).

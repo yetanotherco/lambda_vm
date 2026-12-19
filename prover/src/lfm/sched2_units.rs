@@ -13,8 +13,6 @@
 //! product. Exactness: every recipe's integer value lies in `[0, 2^64)` (checked per record and
 //! per instance), so the field value of each word is the integer one, as the flat evaluator's.
 
-use crate::lfm::builder::WordMap;
-use crate::lfm::designb_host::{FactsMap, RomMap};
 #[cfg(test)]
 use super::super::verify::Facts;
 use super::super::verify::{Prog, covers, prog};
@@ -22,6 +20,8 @@ use super::super::{
     Item, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip, piece_sums,
 };
 use super::*;
+use crate::lfm::builder::WordMap;
+use crate::lfm::designb_host::{FactsMap, RomMap};
 
 /// Interface word indices: first address, B3L rows, B2L rows, front end, label; then the
 /// carried cells, the answer cells.
@@ -67,11 +67,7 @@ fn payload_range(x: u64, d: i64, count: u32) -> Option<(u64, u64)> {
 impl Prep {
     /// `rec`'s structure under the ROM `rom`: every template held, its word count the run's; its
     /// memory premises by `facts` ([`PremPlan::of`]).
-    pub(crate) fn of(
-        rec: &GroupRec,
-        rom: &RomMap,
-        facts: &FactsMap,
-    ) -> Result<Self, String> {
+    pub(crate) fn of(rec: &GroupRec, rom: &RomMap, facts: &FactsMap) -> Result<Self, String> {
         let br = body_runs(
             rec.runs
                 .iter()

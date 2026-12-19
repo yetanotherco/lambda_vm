@@ -2965,11 +2965,7 @@ pub(crate) fn schedule_entries(
     release: &std::collections::HashSet<u128>,
     workers: usize,
     st: &mut Stats,
-    units_with: Option<(
-        &RomMap,
-        &FactsMap,
-        &units::PrepCache,
-    )>,
+    units_with: Option<(&RomMap, &FactsMap, &units::PrepCache)>,
 ) -> Result<EntryWalk, String> {
     let t_all = Instant::now();
     let parts = walk_parts(ctx, plan, of, workers, st)?;
