@@ -74,7 +74,7 @@ pub struct VerifierKey {
     /// each to its entry's stack digest. A verifier that finds its stack here
     /// takes the entry's roots without building the stack's columns.
     inputs: BTreeMap<[u8; 32], [u8; 32]>,
-    /// The digest of the design B release macros this key pins (a `DBMAC002` file's,
+    /// The digest of the design B release macros this key pins (a `DBMAC003` file's,
     /// `designb_host::sched2::parse_macros`); `None`: no macro file is accepted with it.
     designb_macros: Option<[u8; 32]>,
 }

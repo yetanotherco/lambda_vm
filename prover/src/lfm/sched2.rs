@@ -1048,10 +1048,13 @@ pub(crate) struct Stats {
     pub(crate) capture_mismatch: usize,
     /// Change L: captures that fit the record's counts but not its structural stream digest.
     pub(crate) stream_mismatch: usize,
-    /// Test census (`S2_STRIP_ALL=1`): this group's stripped run, ms, without and with its stream
-    /// digest; per group in `group_ms` order.
-    pub(crate) strip_ms: [f64; 2],
-    pub(crate) group_strip: Vec<[f64; 2]>,
+    /// Test census (`S2_STRIP_ALL=1`): this group's stripped run, ms, without its stream digest
+    /// (the second, warm run), with it, with its encoding but no hash, with no instruction
+    /// encoded; then the encoding's bytes, the instructions and the scope marks; per group in
+    /// `group_ms` order. `strip_total`: all the census runs' ms.
+    pub(crate) strip_ms: [f64; 7],
+    pub(crate) group_strip: Vec<[f64; 7]>,
+    pub(crate) strip_total: f64,
     /// Per group, in `group_ms` order: 0 emitted, 1 replayed whole, 2 captured, 3 a capture that
     /// did not fit (emitted).
     pub(crate) group_how: Vec<u8>,
@@ -1738,11 +1741,14 @@ fn walk_parts(
                             hinted_end,
                         };
                         // Test census (`S2_STRIP_ALL=1`): the group's stripped run, timed without
-                        // and with its stream digest (the capture's floor by class and the digest's
-                        // cost), before the walk proper (whose ms leave these out).
+                        // its stream digest (twice: the second, warm, is kept), with it, with its
+                        // encoding but no hash, and with no instruction encoded (the capture's floor
+                        // by class and the digest's cost by part), before the walk proper (whose ms
+                        // leave these out).
                         #[cfg(test)]
                         if std::env::var("S2_STRIP_ALL").is_ok_and(|v| v == "1") {
-                            for digest in [false, true] {
+                            for mode in [0u8, 0, 1, 2, 3] {
+                                let digest = mode > 0;
                                 let t = Instant::now();
                                 let first = b.next_addr();
                                 if let Some((i, r)) = spare.take() {
@@ -1753,14 +1759,16 @@ fn walk_parts(
                                 hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
                                 if digest {
                                     hook::STREAM.with(|s| {
-                                        *s.borrow_mut() = Some(Box::new(hook::StreamDigest::new(
+                                        let mut d = hook::StreamDigest::new(
                                             first,
                                             front_end,
                                             args.hinted_end,
                                             &args.carried,
                                             &args.answers,
                                             absolute_ref.clone(),
-                                        )))
+                                        );
+                                        d.prof = mode - 1;
+                                        *s.borrow_mut() = Some(Box::new(d))
                                     });
                                 }
                                 let mut at = 0u32;
@@ -1776,9 +1784,22 @@ fn walk_parts(
                                         .iter()
                                         .map(|(n, dd)| (n.addr().0 - first, dd.addr().0 - first))
                                         .collect();
+                                    if mode == 1 {
+                                        gst.strip_ms[4] += d.encoded() as f64;
+                                        gst.strip_ms[5] += d.count() as f64;
+                                        gst.strip_ms[6] += d.marks as f64;
+                                    }
                                     let _ = d.finish(addrs, &outs);
                                 }
-                                gst.strip_ms[digest as usize] += t.elapsed().as_secs_f64() * 1e3;
+                                let ms = t.elapsed().as_secs_f64() * 1e3;
+                                match mode {
+                                    0 => gst.strip_ms[0] = ms,
+                                    1 => gst.strip_ms[1] += ms,
+                                    2 => gst.strip_ms[2] += ms,
+                                    3 => gst.strip_ms[3] += ms,
+                                    _ => {}
+                                }
+                                gst.strip_total += ms;
                             }
                         }
                         let key = &keys[i];
@@ -1983,7 +2004,7 @@ fn walk_parts(
                         }
                         Ok(GroupOut::Rec(rec, args, false, None))
                     })();
-                    let ms = tg.elapsed().as_secs_f64() * 1e3 - gst.strip_ms[0] - gst.strip_ms[1];
+                    let ms = tg.elapsed().as_secs_f64() * 1e3 - gst.strip_total;
                     results.lock().unwrap()[i] = Some(r.map(|o| (o, gst, ms)));
                 }
             });
@@ -3006,7 +3027,7 @@ impl MemoStore {
     /// Writes the index; returns (records, bytes).
     pub(crate) fn finish(&self) -> std::io::Result<(usize, u64)> {
         let g = self.inner.lock().unwrap();
-        let mut v: Vec<u8> = b"S2MIDX03".to_vec();
+        let mut v: Vec<u8> = b"S2MIDX04".to_vec();
         v.extend_from_slice(&(g.2.len() as u64).to_le_bytes());
         for (k, at, len) in &g.2 {
             v.extend_from_slice(&(k.len() as u64).to_le_bytes());
@@ -3029,7 +3050,7 @@ pub(crate) struct MemoIndex {
 impl MemoIndex {
     pub(crate) fn open(path: &str) -> Result<Self, String> {
         let d = std::fs::read(format!("{path}.idx")).map_err(|e| format!("{path}.idx: {e}"))?;
-        if d.len() < 16 || &d[..8] != b"S2MIDX03" {
+        if d.len() < 16 || &d[..8] != b"S2MIDX04" {
             return Err(format!("{path}.idx: not a memo index"));
         }
         let u = |d: &[u8], at: usize| -> Result<u64, String> {
@@ -3128,13 +3149,13 @@ pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
         body.extend_from_slice(&(b.len() as u64).to_le_bytes());
         body.extend_from_slice(&b);
     }
-    let mut v = b"DBMAC002".to_vec();
+    let mut v = b"DBMAC003".to_vec();
     v.extend_from_slice(blake3::hash(&body).as_bytes());
     v.extend_from_slice(&body);
     v
 }
 
-/// ★ Reads a release macro file (`DBMAC002`, little endian): BLAKE3 of the rest (32 bytes), the
+/// ★ Reads a release macro file (`DBMAC003`, little endian): BLAKE3 of the rest (32 bytes), the
 /// record count, then per record its key (length, bytes) and its record ([`record_bytes`]: length,
 /// bytes). Every word of a macro is derived per block: its recipes resolve at the group's own
 /// bases and arguments, and its literal lanes come from the group's own stripped emission. So it
@@ -3144,8 +3165,8 @@ pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
 /// group's ([`macro_key_class`]), a key twice, a malformed or truncated record, bytes after the
 /// last record, and a digest that differs from its header.
 pub(crate) fn parse_macros(d: &[u8]) -> Result<Macros, String> {
-    if d.len() < 48 || &d[..8] != b"DBMAC002" {
-        return Err("not a DBMAC002 file".into());
+    if d.len() < 48 || &d[..8] != b"DBMAC003" {
+        return Err("not a DBMAC003 file".into());
     }
     let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
     let digest = *blake3::hash(&d[40..]).as_bytes();
@@ -3437,6 +3458,7 @@ pub(crate) fn schedule_from(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     /// A small record for the macro file's tests.
@@ -3523,9 +3545,9 @@ mod tests {
         assert!(refused(&d).contains("digest"));
         let mut d = good.clone();
         d[0] = b'X';
-        assert!(refused(&d).contains("DBMAC002"));
+        assert!(refused(&d).contains("DBMAC003"));
         let rehash = |body: &[u8]| {
-            let mut v = b"DBMAC002".to_vec();
+            let mut v = b"DBMAC003".to_vec();
             v.extend_from_slice(blake3::hash(body).as_bytes());
             v.extend_from_slice(body);
             v
@@ -4371,7 +4393,7 @@ mod tests {
                 );
                 ix
             });
-        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC002` file), the verifier's
+        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC003` file), the verifier's
         // walk with them: frozen, K and C groups captured on a hit.
         let macros = std::env::var("S2_MACROS").ok().map(|path| {
             let m = parse_macros(&std::fs::read(&path).expect("the macro file"))
@@ -4513,19 +4535,20 @@ mod tests {
             {
                 // Per class: groups, emitted, replayed whole, captured, capture misfits, CPU ms
                 // (emitted groups' ms apart from the others').
-                let mut by: Vec<(char, [f64; 9])> = Vec::new();
+                let mut by: Vec<(char, [f64; 14])> = Vec::new();
                 for (k, &(_, c, gms)) in s.group_ms.iter().enumerate() {
                     let how = s.group_how.get(k).copied().unwrap_or(0) as usize;
                     let e = match by.iter_mut().position(|x| x.0 == c) {
                         Some(p) => &mut by[p].1,
                         None => {
-                            by.push((c, [0.0; 9]));
+                            by.push((c, [0.0; 14]));
                             &mut by.last_mut().unwrap().1
                         }
                     };
-                    let sm = s.group_strip.get(k).copied().unwrap_or([0.0; 2]);
-                    e[7] += sm[0];
-                    e[8] += sm[1];
+                    let sm = s.group_strip.get(k).copied().unwrap_or([0.0; 7]);
+                    for (j, x) in sm.iter().enumerate() {
+                        e[7 + j] += x;
+                    }
                     e[0] += 1.0;
                     e[1 + how] += 1.0;
                     if how == 0 || how == 3 {
@@ -4538,8 +4561,8 @@ mod tests {
                     "S2C CLASSES {block}: {}",
                     by.iter()
                         .map(|(c, v)| format!(
-                            "{c}: {} groups, emitted {} replayed {} captured {} misfit {} | ms emitted {:.1} hit {:.1} | stripped {:.1} with digest {:.1}",
-                            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]
+                            "{c}: {} groups, emitted {} replayed {} captured {} misfit {} | ms emitted {:.1} hit {:.1} | stripped {:.1} with digest {:.1} | encoded no hash {:.1} nothing encoded {:.1} | {:.1} MB encoded, {:.0} instructions, {:.0} marks",
+                            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11] / 1e6, v[12], v[13]
                         ))
                         .collect::<Vec<_>>()
                         .join(" | ")

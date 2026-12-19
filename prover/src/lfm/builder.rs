@@ -1579,40 +1579,215 @@ pub(crate) mod census_hook {
         pub(crate) static STREAM: RefCell<Option<Box<StreamDigest>>> = const { RefCell::new(None) };
     }
 
-    /// ★ Change L: a group part's structural stream digest (BLAKE3). It covers, in emission
-    /// order, every instruction's kind and every field the record is derived from (operation,
-    /// arena, hint index, tags, lengths, flags, B3L / B2L immediates), each operand by what the
-    /// record names it (an own offset, a release constant or the zero cell by address, a carried
-    /// root, an answer or a front cell by index), a vector operand's adjacent reads (the outside
-    /// runs join them), every scope mark (label, enter or leave: the leaf cut), and at the end the
-    /// part's address count and bus outputs. It leaves out the literal rows' values (the group's
-    /// literal lanes) and the multiplicities. So two parts with one digest have one record but
-    /// for their literal lanes: a macro taken by a block's stripped run is the block's structure,
-    /// whatever its values did to the emitter's branches or to the constant pool.
+    /// ★ Change L: a group part's structural stream digest (BLAKE3, domain `DBSTREAM02`). It
+    /// covers, in emission order, every instruction's kind and every field the record is derived
+    /// from (operation, arena, hint index, tags, lengths, flags, B3L / B2L immediates), each
+    /// operand by what the record names it (an own offset, a release constant or the zero cell by
+    /// address, a carried root, an answer or a front cell by index), a vector operand's adjacent
+    /// reads (the outside runs join them), every scope mark (label, enter or leave: the leaf cut),
+    /// and at the end the part's instruction and address counts and bus outputs. It leaves out
+    /// the literal rows' values (the group's literal lanes) and the multiplicities. So two parts
+    /// with one digest have one record but for their literal lanes: a macro taken by a block's
+    /// stripped run is the block's structure, whatever its values did to the emitter's branches
+    /// or to the constant pool.
+    ///
+    /// The encoding is injective and prefix-free: every item (an instruction, a scope mark, the
+    /// end) opens with its kind byte, which fixes the fields that follow; a list carries its
+    /// length; numbers are LEB128 varints. An operand is its name's payload above its rule
+    /// (3 bits) and its adjacency bit, in four bytes below 2^31, else escaped to a 128-bit
+    /// varint ([`Self::op`]). A scope mark is its kind byte (enter, leave) and its label's index in
+    /// the part's label table; a label's first use (by text) takes the next index and is
+    /// followed by its length and bytes. A mark's position is the count of instruction items
+    /// before it.
     #[cfg(any(test, feature = "canon-tiers"))]
     pub(crate) struct StreamDigest {
         first: u64,
         front_end: u64,
         hinted_end: u64,
-        carried: std::collections::HashMap<u64, u32>,
-        answers: std::collections::HashMap<u64, u32>,
+        carried: Names,
+        answers: Names,
         absolute: std::sync::Arc<[bool]>,
-        buf: Vec<u8>,
+        /// The encoding not hashed yet: hashed once `BUF` bytes are held.
+        buf: Box<[u8; StreamDigest::CAP]>,
+        pos: usize,
         h: blake3::Hasher,
         n: u64,
         undeclared: u64,
+        /// The part's label table (texts by index), and a label's index by its pointer.
+        labels: Vec<Box<[u8]>>,
+        label_cache: Box<[(usize, usize, u32); 256]>,
+        /// Test census: 0 the digest, 1 its encoding without the hash, 2 no instruction encoded;
+        /// bytes encoded, marks.
+        #[cfg(test)]
+        pub(crate) prof: u8,
+        #[cfg(test)]
+        pub(crate) bytes: u64,
+        #[cfg(test)]
+        pub(crate) marks: u64,
+    }
+
+    /// Declared cells by index, the index of a cell named twice its last: a dense table over the
+    /// cells' span when it is at most a few times their count (the front's carried roots and
+    /// answers are runs), else the cells sorted.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    enum Names {
+        Dense { lo: u64, idx: Vec<u32> },
+        Sorted(Vec<(u64, u32)>),
+    }
+
+    #[cfg(any(test, feature = "canon-tiers"))]
+    impl Names {
+        fn new(cells: &[u64]) -> Self {
+            let (Some(&lo), Some(&hi)) = (cells.iter().min(), cells.iter().max()) else {
+                return Names::Sorted(Vec::new());
+            };
+            let span = hi - lo + 1;
+            if span <= 4 * cells.len() as u64 + 64 {
+                let mut idx = vec![u32::MAX; span as usize];
+                for (i, &a) in cells.iter().enumerate() {
+                    idx[(a - lo) as usize] = i as u32;
+                }
+                Names::Dense { lo, idx }
+            } else {
+                // Sorted by cell, then index: the last of a cell's run is its last index.
+                let mut v: Vec<(u64, u32)> = cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &a)| (a, i as u32))
+                    .collect();
+                v.sort_unstable();
+                v.reverse();
+                v.dedup_by_key(|x| x.0);
+                v.reverse();
+                Names::Sorted(v)
+            }
+        }
+
+        #[inline]
+        fn get(&self, a: u64) -> Option<u32> {
+            match self {
+                Names::Dense { lo, idx } => a
+                    .checked_sub(*lo)
+                    .and_then(|k| idx.get(k as usize))
+                    .copied()
+                    .filter(|&i| i != u32::MAX),
+                Names::Sorted(v) => v.binary_search_by_key(&a, |x| x.0).ok().map(|k| v[k].1),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod names_tests {
+        use super::super::{Addr, Instr};
+        use super::{Names, StreamDigest};
+        use std::collections::HashMap;
+
+        fn digest(marks: &[&'static str], outs: &[u64]) -> [u8; 32] {
+            let mut d = StreamDigest::new(100, 0, 0, &[], &[], vec![false; 100].into());
+            for (i, m) in marks.iter().enumerate() {
+                d.mark(m, i % 2 == 0);
+            }
+            for &o in outs {
+                d.instr(&Instr::Public {
+                    addr: Addr(o),
+                    index: 0,
+                });
+            }
+            d.finish(0, &[])
+        }
+
+        /// A label is named by its text, whatever its pointer (a label table entry, its bytes
+        /// at its first use only).
+        #[test]
+        fn the_stream_digest_names_a_label_by_its_text() {
+            let (a, b) = (
+                String::from("emit_steps").leak(),
+                String::from("emit_steps").leak(),
+            );
+            assert_eq!(
+                digest(&["emit_steps", "emit_steps", "hint"], &[]),
+                digest(&[a, b, "hint"], &[])
+            );
+            assert_ne!(
+                digest(&["emit_steps", "emit_steps"], &[]),
+                digest(&["emit_steps", "emit_stepz"], &[])
+            );
+            assert_ne!(
+                digest(&["emit_steps", "hint"], &[]),
+                digest(&["hint", "emit_steps"], &[])
+            );
+        }
+
+        /// Short (four bytes) and escaped operands: no two payloads, rules or adjacency bits
+        /// share an encoding, across the 2^27 and 2^60 edges.
+        #[test]
+        fn the_stream_digest_encodes_every_payload_apart() {
+            let own = |p: u64| digest(&[], &[100 + p]);
+            let set = [
+                own(0),
+                own(1),
+                own((1 << 27) - 1),
+                own(1 << 27),
+                own((1 << 27) + 1),
+                own((1 << 60) - 1),
+                own(1 << 60),
+                own((1 << 60) + 1),
+                own(u64::MAX - 100),
+                digest(&[], &[0]),
+                digest(&[], &[5]),
+            ];
+            for i in 0..set.len() {
+                for j in 0..i {
+                    assert_ne!(set[i], set[j], "{i} and {j}");
+                }
+            }
+        }
+
+        /// The tables name every cell as the map they replace did: its last index, nothing for
+        /// a cell they do not hold.
+        #[test]
+        fn names_give_a_cell_its_last_index() {
+            let cases: Vec<Vec<u64>> = vec![
+                vec![],
+                vec![7],
+                (100..400).collect(),
+                vec![5, 6, 5, 9, 6, 6],
+                vec![3, 1 << 30, 3, 70, 1 << 40, 70],
+                (0..50).map(|i| 1000 + 37 * i).chain([1000, 1037]).collect(),
+            ];
+            for cells in cases {
+                let n = Names::new(&cells);
+                let m: HashMap<u64, u32> = cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (*a, i as u32))
+                    .collect();
+                let probe = cells
+                    .iter()
+                    .flat_map(|&a| [a.wrapping_sub(1), a, a + 1])
+                    .chain([0, 2, u64::MAX >> 4]);
+                for a in probe {
+                    assert_eq!(n.get(a), m.get(&a).copied(), "cell {a} of {cells:?}");
+                }
+            }
+        }
     }
 
     #[cfg(any(test, feature = "canon-tiers"))]
     impl StreamDigest {
-        const OWN: u64 = 1 << 60;
-        const ABS: u64 = 2 << 60;
-        const CARRIED: u64 = 3 << 60;
-        const ANSWER: u64 = 4 << 60;
-        const FRONT_END: u64 = 5 << 60;
-        const UNDECLARED: u64 = 6 << 60;
-        /// A vector operand's read at the address after its previous one.
-        const ADJ: u64 = 1 << 59;
+        const OWN: u64 = 1;
+        const ABS: u64 = 2;
+        const CARRIED: u64 = 3;
+        const ANSWER: u64 = 4;
+        const FRONT_END: u64 = 5;
+        const UNDECLARED: u64 = 6;
+        /// Hashed once this many bytes are held; the buffer has room for one more varint.
+        const BUF: usize = 1 << 16;
+        const CAP: usize = Self::BUF + 32;
+        /// Kind bytes of the items that are not instructions.
+        const ENTER: u8 = 15;
+        const END: u8 = 16;
+        const LEAVE: u8 = 17;
 
         /// A part from address `first` on, after a front ending at `front_end` whose cells from
         /// `hinted_end` on are transcript cells, with the declared `carried` roots and `answers`
@@ -1627,63 +1802,128 @@ pub(crate) mod census_hook {
             absolute: std::sync::Arc<[bool]>,
         ) -> Self {
             let mut h = blake3::Hasher::new();
-            h.update(b"DBSTREAM01");
+            h.update(b"DBSTREAM02");
             StreamDigest {
                 first,
                 front_end,
                 hinted_end,
-                carried: carried
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| (*a, i as u32))
-                    .collect(),
-                answers: answers
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| (*a, i as u32))
-                    .collect(),
+                carried: Names::new(carried),
+                answers: Names::new(answers),
                 absolute,
-                buf: Vec::with_capacity(1 << 16),
+                buf: Box::new([0; Self::CAP]),
+                pos: 0,
                 h,
                 n: 0,
                 undeclared: 0,
+                labels: Vec::new(),
+                label_cache: Box::new([(0, 0, u32::MAX); 256]),
+                #[cfg(test)]
+                prof: 0,
+                #[cfg(test)]
+                bytes: 0,
+                #[cfg(test)]
+                marks: 0,
             }
         }
 
-        #[inline(always)]
-        fn put(&mut self, v: u64) {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-            if self.buf.len() >= 1 << 16 {
-                self.h.update(&self.buf);
-                self.buf.clear();
+        #[cold]
+        #[inline(never)]
+        fn flush(&mut self) {
+            #[cfg(test)]
+            {
+                self.bytes += self.pos as u64;
+                if self.prof != 0 {
+                    self.pos = 0;
+                    return;
+                }
             }
+            self.h.update(&self.buf[..self.pos]);
+            self.pos = 0;
+        }
+
+        #[inline(always)]
+        fn byte(&mut self, x: u8) {
+            self.buf[self.pos] = x;
+            self.pos += 1;
+            if self.pos >= Self::BUF {
+                self.flush();
+            }
+        }
+
+        /// A LEB128 varint.
+        #[inline(always)]
+        fn v(&mut self, mut x: u64) {
+            let p = self.pos;
+            let b = &mut self.buf[p..p + 10];
+            let mut i = 0;
+            while x >= 0x80 {
+                b[i] = x as u8 | 0x80;
+                x >>= 7;
+                i += 1;
+            }
+            b[i] = x as u8;
+            self.pos = p + i + 1;
+            if self.pos >= Self::BUF {
+                self.flush();
+            }
+        }
+
+        /// An operand, `w = payload * 16 + rule * 2 + adj`: below 2^31 the four little-endian
+        /// bytes of `2 w`, else the byte 1 and the varint of `w` (128-bit). The first byte's low bit
+        /// tells the two forms apart.
+        #[inline(always)]
+        fn op(&mut self, rule: u64, payload: u64, adj: bool) {
+            let low = rule << 1 | adj as u64;
+            if payload < 1 << 27 {
+                let p = self.pos;
+                let w = ((payload << 4 | low) as u32) << 1;
+                self.buf[p..p + 4].copy_from_slice(&w.to_le_bytes());
+                self.pos = p + 4;
+                if self.pos >= Self::BUF {
+                    self.flush();
+                }
+            } else {
+                self.op_wide(payload, low);
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn op_wide(&mut self, payload: u64, low: u64) {
+            self.byte(1);
+            let mut x = (payload as u128) << 4 | low as u128;
+            while x >= 0x80 {
+                self.byte(x as u8 | 0x80);
+                x >>= 7;
+            }
+            self.byte(x as u8);
         }
 
         /// An address as the record names it, in the record's order of rules: own, then the
         /// zero cell or a release constant, then a carried root, an answer, a front cell.
         #[inline(always)]
-        fn code(&mut self, a: super::Addr) -> u64 {
+        fn name(&mut self, a: super::Addr) -> (u64, u64) {
             let a = a.0;
             if a >= self.first {
-                Self::OWN | (a - self.first)
+                (Self::OWN, a - self.first)
             } else if a == 0 || self.absolute.get(a as usize).copied().unwrap_or(false) {
-                Self::ABS | a
-            } else if let Some(&i) = self.carried.get(&a) {
-                Self::CARRIED | i as u64
-            } else if let Some(&i) = self.answers.get(&a) {
-                Self::ANSWER | i as u64
+                (Self::ABS, a)
+            } else if let Some(i) = self.carried.get(a) {
+                (Self::CARRIED, i as u64)
+            } else if let Some(i) = self.answers.get(a) {
+                (Self::ANSWER, i as u64)
             } else if a >= self.hinted_end && a < self.front_end {
-                Self::FRONT_END | (self.front_end - a)
+                (Self::FRONT_END, self.front_end - a)
             } else {
                 self.undeclared += 1;
-                Self::UNDECLARED | a
+                (Self::UNDECLARED, a)
             }
         }
 
         #[inline(always)]
         fn r(&mut self, a: super::Addr) {
-            let c = self.code(a);
-            self.put(c);
+            let (rule, p) = self.name(a);
+            self.op(rule, p, false);
         }
 
         /// The reads of one vector operand, each with whether it follows its previous one.
@@ -1691,38 +1931,40 @@ pub(crate) mod census_hook {
         fn rv(&mut self, v: &[super::Addr]) {
             let mut before = u64::MAX;
             for x in v {
-                let mut c = self.code(*x);
-                if before != u64::MAX && x.0 == before + 1 {
-                    c |= Self::ADJ;
-                }
-                self.put(c);
+                let (rule, p) = self.name(*x);
+                self.op(rule, p, before != u64::MAX && x.0 == before + 1);
                 before = x.0;
             }
         }
 
         /// One instruction (emission order).
+        #[inline]
         pub(crate) fn instr(&mut self, ins: &super::Instr) {
             use super::super::instr::{B2lCv, B2lHalf, B3lBlock, B3lCv};
             use super::Instr;
+            #[cfg(test)]
+            if self.prof == 2 {
+                return;
+            }
             self.n += 1;
             match ins {
                 Instr::Const { out, .. } => {
-                    self.put(1);
+                    self.byte(1);
                     self.r(*out);
                 }
                 Instr::Hint {
                     arena, index, out, ..
                 } => {
-                    self.put(2);
-                    self.put(*arena as u64);
-                    self.put(*index as u64);
+                    self.byte(2);
+                    self.v(*arena as u64);
+                    self.v(*index as u64);
                     self.r(*out);
                 }
                 Instr::BaseAlu {
                     op, out, a, b, c, ..
                 } => {
-                    self.put(3);
-                    self.put(*op as u64);
+                    self.byte(3);
+                    self.v(*op as u64);
                     for x in [out, a, b, c] {
                         self.r(*x);
                     }
@@ -1730,8 +1972,8 @@ pub(crate) mod census_hook {
                 Instr::ExtAlu {
                     op, out, a, b, c, ..
                 } => {
-                    self.put(4);
-                    self.put(*op as u64);
+                    self.byte(4);
+                    self.v(*op as u64);
                     for x in [out, a, b, c] {
                         self.r(*x);
                     }
@@ -1744,7 +1986,7 @@ pub(crate) mod census_hook {
                     in_r,
                     ..
                 } => {
-                    self.put(5);
+                    self.byte(5);
                     for x in [bit, out_l, out_r, in_l, in_r] {
                         self.r(*x);
                     }
@@ -1756,15 +1998,15 @@ pub(crate) mod census_hook {
                     in_r,
                     ..
                 } => {
-                    self.put(6);
+                    self.byte(6);
                     for x in [bit, out, in_l, in_r] {
                         self.r(*x);
                     }
                 }
                 Instr::CapTable(t) => {
-                    self.put(7);
-                    self.put(t.tag as u64);
-                    self.put(t.nodes.len() as u64);
+                    self.byte(7);
+                    self.v(t.tag as u64);
+                    self.v(t.nodes.len() as u64);
                     for x in &t.nodes {
                         self.r(*x);
                     }
@@ -1773,7 +2015,7 @@ pub(crate) mod census_hook {
                 Instr::CapRead {
                     handle, index, out, ..
                 } => {
-                    self.put(8);
+                    self.byte(8);
                     for x in [handle, index, out] {
                         self.r(*x);
                     }
@@ -1783,9 +2025,9 @@ pub(crate) mod census_hook {
                     bits,
                     halves,
                 } => {
-                    self.put(9);
-                    self.put(bits.len() as u64);
-                    self.put(halves.is_some() as u64);
+                    self.byte(9);
+                    self.v(bits.len() as u64);
+                    self.byte(halves.is_some() as u8);
                     self.r(*input);
                     for (a, _) in bits {
                         self.r(*a);
@@ -1797,44 +2039,44 @@ pub(crate) mod census_hook {
                     }
                 }
                 Instr::Pack { lanes, out, .. } => {
-                    self.put(10);
+                    self.byte(10);
                     for x in lanes {
                         self.r(*x);
                     }
                     self.r(*out);
                 }
                 Instr::Unpack { input, outs, .. } => {
-                    self.put(11);
+                    self.byte(11);
                     self.r(*input);
                     for x in outs {
                         self.r(*x);
                     }
                 }
                 Instr::B3l(k) => {
-                    self.put(12);
-                    self.put(k.block_len as u64);
-                    self.put(k.flags as u64);
+                    self.byte(12);
+                    self.v(k.block_len as u64);
+                    self.v(k.flags as u64);
                     match &k.cv {
                         B3lCv::Words(w) => {
-                            self.put(1);
+                            self.byte(1);
                             self.rv(&w[..]);
                         }
-                        B3lCv::Iv => self.put(0),
+                        B3lCv::Iv => self.byte(0),
                     }
                     match &k.block {
                         B3lBlock::Lanes(w) => {
-                            self.put(2);
+                            self.byte(2);
                             self.rv(&w[..]);
                         }
                         B3lBlock::Felts(w) => {
-                            self.put(3);
+                            self.byte(3);
                             self.rv(&w[..]);
                         }
                     }
                     for x in &k.outs {
                         self.r(*x);
                     }
-                    self.put(k.rev.is_some() as u64);
+                    self.byte(k.rev.is_some() as u8);
                     if let Some(rev) = &k.rev {
                         for x in &rev.outs {
                             self.r(*x);
@@ -1842,26 +2084,26 @@ pub(crate) mod census_hook {
                     }
                 }
                 Instr::B2l(k) => {
-                    self.put(13);
-                    self.put(k.outlen as u64);
-                    self.put(k.t);
-                    self.put(k.last as u64);
-                    self.put(k.ctr.is_some() as u64);
+                    self.byte(13);
+                    self.v(k.outlen as u64);
+                    self.v(k.t);
+                    self.byte(k.last as u8);
+                    self.byte(k.ctr.is_some() as u8);
                     match &k.cv {
                         B2lCv::Words(w) => {
-                            self.put(1);
+                            self.byte(1);
                             self.rv(&w[..]);
                         }
-                        B2lCv::Iv => self.put(0),
+                        B2lCv::Iv => self.byte(0),
                     }
                     for half in &k.halves {
                         match half {
                             B2lHalf::Lanes(w) => {
-                                self.put(2);
+                                self.byte(2);
                                 self.rv(&w[..]);
                             }
                             B2lHalf::Felts(w) => {
-                                self.put(3);
+                                self.byte(3);
                                 self.rv(&w[..]);
                             }
                         }
@@ -1872,11 +2114,11 @@ pub(crate) mod census_hook {
                     for x in &k.outs {
                         self.r(*x);
                     }
-                    self.put(k.tail.is_some() as u64);
+                    self.byte(k.tail.is_some() as u8);
                     if let Some((a, _)) = &k.tail {
                         self.r(*a);
                     }
-                    self.put(k.rev.is_some() as u64);
+                    self.byte(k.rev.is_some() as u8);
                     if let Some(rev) = &k.rev {
                         for x in &rev.outs {
                             self.r(*x);
@@ -1884,39 +2126,79 @@ pub(crate) mod census_hook {
                     }
                 }
                 Instr::Public { addr, index } => {
-                    self.put(14);
-                    self.put(*index as u64);
+                    self.byte(14);
+                    self.v(*index as u64);
                     self.r(*addr);
                 }
             }
         }
 
-        /// One scope mark, at the instructions digested so far.
-        pub(crate) fn mark(&mut self, label: &str, enter: bool) {
-            self.put(15);
-            self.put(self.n);
-            self.put(enter as u64);
-            self.put(label.len() as u64);
-            for c in label.as_bytes().chunks(8) {
-                let mut w = [0u8; 8];
-                w[..c.len()].copy_from_slice(c);
-                self.put(u64::from_le_bytes(w));
+        /// One scope mark, after the instructions digested so far. Labels are static, so a
+        /// pointer names one text for the digest's life.
+        #[inline]
+        pub(crate) fn mark(&mut self, label: &'static str, enter: bool) {
+            #[cfg(test)]
+            {
+                self.marks += 1;
+            }
+            self.byte(if enter { Self::ENTER } else { Self::LEAVE });
+            let key = (label.as_ptr() as usize, label.len());
+            let slot = ((key.0 >> 3) ^ (key.0 >> 11)) & 255;
+            let c = self.label_cache[slot];
+            if (c.0, c.1) == key && c.2 != u32::MAX {
+                self.v(c.2 as u64);
+            } else {
+                self.new_label(label, slot);
             }
         }
 
-        /// The digest, with the part's address count and bus outputs (own offsets, in order).
-        pub(crate) fn finish(mut self, addrs: u64, outputs: &[(u64, u64)]) -> [u8; 32] {
-            self.put(16);
-            self.put(self.n);
-            self.put(addrs);
-            self.put(outputs.len() as u64);
-            for &(a, b) in outputs {
-                self.put(a);
-                self.put(b);
+        /// A label not under its pointer in the cache: its index by text, the text after a
+        /// first use.
+        #[cold]
+        #[inline(never)]
+        fn new_label(&mut self, label: &'static str, slot: usize) {
+            let at = self.labels.iter().position(|t| **t == *label.as_bytes());
+            let id = at.unwrap_or(self.labels.len()) as u32;
+            self.v(id as u64);
+            if at.is_none() {
+                self.labels.push(label.as_bytes().into());
+                self.v(label.len() as u64);
+                for &c in label.as_bytes() {
+                    self.byte(c);
+                }
             }
-            self.put(self.undeclared);
-            self.h.update(&self.buf);
+            self.label_cache[slot] = (label.as_ptr() as usize, label.len(), id);
+        }
+
+        /// The digest, with the part's instruction and address counts and bus outputs (own
+        /// offsets, in order).
+        pub(crate) fn finish(mut self, addrs: u64, outputs: &[(u64, u64)]) -> [u8; 32] {
+            self.byte(Self::END);
+            self.v(self.n);
+            self.v(addrs);
+            self.v(outputs.len() as u64);
+            for &(a, b) in outputs {
+                self.v(a);
+                self.v(b);
+            }
+            self.v(self.undeclared);
+            #[cfg(test)]
+            {
+                self.bytes += self.pos as u64;
+            }
+            self.h.update(&self.buf[..self.pos]);
             *self.h.finalize().as_bytes()
+        }
+
+        /// The encoding's bytes so far (test census).
+        #[cfg(test)]
+        pub(crate) fn encoded(&self) -> u64 {
+            self.bytes + self.pos as u64
+        }
+
+        #[cfg(test)]
+        pub(crate) fn count(&self) -> u64 {
+            self.n
         }
 
         /// The same digest of a whole emission: its instructions with its scope marks at their

@@ -30,7 +30,7 @@ use crate::tables::types::{FE, FEE};
 /// The environment variable that names the release key's level-1 ROM file (`DBROM002`).
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
-/// The environment variable that names the release macros of K and C groups (`DBMAC002`,
+/// The environment variable that names the release macros of K and C groups (`DBMAC003`,
 /// [`super::sched2::parse_macros`]). Unset: every group is emitted (the walk as before).
 pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
 
