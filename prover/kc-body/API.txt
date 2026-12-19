@@ -116,6 +116,7 @@ b3.rs: pub fn felts_resumed<B: KcBuild>(
 b3.rs: pub fn pow_bits<B: KcBuild>(
 block.rs: pub fn emit_share<B: KcBuild>(b: &mut B, p: B::Ext, q: B::Ext) -> B::Ext {
 block.rs: pub fn emit_commit_ood<B: KcBuild, T: Transcript<B>>(
+block.rs: pub fn emit_commit_ood_labelled<B: KcBuild, T: Transcript<B>>(
 block.rs: pub fn emit_local_absorbs<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
 block.rs: pub fn emit_local_balance<B: KcBuild>(b: &mut B, outputs: &[(B::Ext, B::Ext)]) {
 block.rs: pub fn absorb_fork_index<B: KcBuild, T: Transcript<B>>(
@@ -453,6 +454,11 @@ stacked.rs: pub plan: StackedPlan<B::LitFelt>,
 stacked.rs: pub chains: &'a [StackedChain<'a, B>],
 stacked.rs: pub ood: Option<OodAnswers<'a, B::Ext>>,
 stacked.rs: pub fn emit_group_walk<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+stacked.rs: pub struct OpeningPlan<L> {
+stacked.rs: pub runs: Vec<Vec<RoundWords>>,
+stacked.rs: pub run_roots: Vec<Range<usize>>,
+stacked.rs: pub stacked: StackedPlan<L>,
+stacked.rs: pub fn emit_group_opening<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
 tr.rs: pub trait Transcript<B: KcBuild> {
 tr.rs: fn absorb_const_bytes(&mut self, b: &mut B, bytes: &[B::LitByte]);
 tr.rs: fn absorb_ext(&mut self, b: &mut B, value: B::Ext);

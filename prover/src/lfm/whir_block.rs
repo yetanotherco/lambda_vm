@@ -5566,8 +5566,30 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
     config: &multilinear::whir_chain::ChainConfig,
     roots: &[Cell],
 ) -> (Vec<Ext>, WhirTranscript) {
-    let _cs = super::builder::census_hook::Scope::new("emit_commit_ood_transcript_labelled");
     let (n_stack, log_size) = (layout.n_stack(), layout.n_stack() + config.log_blowup);
+    // The value-blind body's ([`kc_body::block::emit_commit_ood_labelled`]) for a constant label;
+    // a label cell (route 2) and the 160-bit suite (BLAKE2b) keep the form below.
+    if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && !kc_legacy()
+        && let super::route2_open::CommitLabel::Const(c) = label
+    {
+        let prefix = stark::multilinear_block::commit_ood_prefix(
+            super::builder::census_hook::absorbed_label(c) as usize,
+            layout,
+            config,
+        );
+        let mut transcript = WhirTranscript::for_builder(b);
+        let point = kc_body::block::emit_commit_ood_labelled(
+            b,
+            &mut transcript,
+            &prefix,
+            roots,
+            n_stack,
+            log_size,
+        );
+        return (point, transcript);
+    }
+    let _cs = super::builder::census_hook::Scope::new("emit_commit_ood_transcript_labelled");
     let super::route2_open::CommitLabel::Cell(_) = label else {
         let super::route2_open::CommitLabel::Const(c) = label else {
             unreachable!()
@@ -5577,6 +5599,11 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
             layout,
             config,
         );
+        // KC_LEGACY: the pre-port emitter, the port test's oracle for the body's form above.
+        #[cfg(test)]
+        if kc_legacy() {
+            return legacy_emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size);
+        }
         return emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size);
     };
     assert!(n_stack <= log_size, "the stack lies inside its domain");
@@ -11305,13 +11332,32 @@ fn emit_leaf_group_inner(
         );
         super::route2_open::hint_envelope(b, arena, at, &env)
     });
-    let held = match r2_envelope {
-        Some(_) => super::whir_epoch::GroupChains {
+    #[cfg(test)]
+    let verify_opening = checks.opening;
+    #[cfg(not(test))]
+    let verify_opening = true;
+    // The value-blind opening ([`super::whir_epoch::emit_group_opening`]: the chains hinted, then
+    // the walk) for a verified native opening (no envelope, route-2 leaf or carried `γ`): decided
+    // here, BEFORE the chains are hinted; its chains are the body's, none are hinted here.
+    let opening_body = super::whir_epoch::opening_in_body(
+        verify_opening
+            && r2_envelope.is_none()
+            && plan.route2_leaf.is_none()
+            && carried_gamma.is_none(),
+        &chain,
+    );
+    let held = match (&r2_envelope, opening_body) {
+        (_, true) => super::whir_epoch::GroupChains {
+            finals: Vec::new(),
+            storage: Vec::new(),
+            runs: Vec::new(),
+        },
+        (Some(_), false) => super::whir_epoch::GroupChains {
             finals: vec![b.ext_const(&FEE::zero())],
             storage: Vec::new(),
             runs: chain.chains(layout.num_polys()),
         },
-        None => hint_group_chains_shaped(b, arena, at, layout.num_polys(), &chain),
+        (None, false) => hint_group_chains_shaped(b, arena, at, layout.num_polys(), &chain),
     };
     if r2_envelope.is_some() && held.runs.len() != 1 {
         return Err(format!(
@@ -11347,10 +11393,6 @@ fn emit_leaf_group_inner(
             }
         })
         .collect();
-    #[cfg(test)]
-    let verify_opening = checks.opening;
-    #[cfg(not(test))]
-    let verify_opening = true;
     let mut native_gamma = None;
     // The differential's checkpoints beyond `γ` start from the native transcript right after its
     // `γ` draw.
@@ -11518,7 +11560,27 @@ fn emit_leaf_group_inner(
             layout.num_polys()
         );
     }
-    if verify_opening {
+    if opening_body {
+        native_gamma = Some(super::whir_epoch::emit_group_opening(
+            b,
+            &mut fork,
+            arena,
+            at,
+            &GroupChainWires {
+                layout,
+                chains: &[],
+                shape: &chain,
+                domain: &frame.domains[g],
+                ood: Some(OodWires {
+                    point: &point,
+                    answers: group_answers,
+                }),
+            },
+            &trees,
+            group_roots,
+            &walk,
+        ));
+    } else if verify_opening {
         native_gamma = super::whir_epoch::emit_group_walk_chains_gamma(
             b,
             &mut fork,
