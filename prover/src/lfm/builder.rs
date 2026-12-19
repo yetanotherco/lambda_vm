@@ -301,6 +301,13 @@ pub struct LfmBuilder {
     /// Rule 2 of the closed level 1 ([`Self::close_pool`]): past the release constants, a
     /// constant the pool lacks is a fresh row (a literal slot), never interned.
     pool_closed: bool,
+    /// Option S (design B walk): under a stripped run, a bit a cell from `base` on, set once the
+    /// cell is read, and the reads below `base` counted in `outside` as unstripped; every
+    /// instruction goes to the thread's leaf sink ([`census_hook::SINK`]) and is not held.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    sleaf: bool,
+    #[cfg(any(test, feature = "canon-tiers"))]
+    sreads: Vec<u64>,
 }
 
 /// Census: one constant request, its caller, its canonical word and whether it made a row.
@@ -451,6 +458,11 @@ impl LfmBuilder {
         // Walk census (r3d): a stripped builder only counts what it is asked to push.
         #[cfg(any(test, feature = "canon-tiers"))]
         if census_hook::strip() {
+            // Option S: the instruction goes to the leaf sink, with the part's reads so far.
+            if self.sleaf {
+                self.sleaf_push(instr);
+                return;
+            }
             // Schedule v2's value capture: a stripped part's literal rows, in order.
             if let Instr::Const { value, .. } = &instr {
                 census_hook::CAPTURE.with(|c| {
@@ -630,6 +642,35 @@ impl LfmBuilder {
         }
     }
 
+    /// Option S: one instruction to the thread's leaf sink (out of line: the stripped capture's
+    /// `push_instr` stays as small as it was).
+    #[cfg(any(test, feature = "canon-tiers"))]
+    #[inline(never)]
+    fn sleaf_push(&mut self, instr: Instr) {
+        let reads = &self.sreads;
+        census_hook::SINK.with(|s| {
+            if let Some(k) = s.borrow_mut().as_mut() {
+                k.instr(instr, reads);
+            }
+        });
+    }
+
+    /// Option S: a read below the part, counted as an unstripped builder counts it.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    #[inline(never)]
+    fn sleaf_outside(&mut self, a: u64) {
+        *self.outside.entry(a).or_insert(0) += 1;
+    }
+
+    /// Option S: from here (a resumed, stripped builder) the cells' reads are kept as bits and
+    /// every instruction goes to the thread's leaf sink; `false` ends it and hands back the
+    /// read bits (a bit a cell from the part's first address on).
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pub(crate) fn set_sleaf(&mut self, on: bool) -> Vec<u64> {
+        self.sleaf = on;
+        std::mem::take(&mut self.sreads)
+    }
+
     /// Schedule v2 (test only): hand the builder emptied buffers to fill again (their capacity
     /// kept), so a worker's parts reuse memory instead of growing fresh vectors.
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
@@ -700,6 +741,9 @@ impl LfmBuilder {
         self.next_addr += 1;
         #[cfg(any(test, feature = "canon-tiers"))]
         if census_hook::strip() {
+            if self.sleaf && (addr.0 - self.base).is_multiple_of(64) {
+                self.sreads.push(0);
+            }
             return addr;
         }
         // Keeps `read_counts` exactly as long as the address space, which is
@@ -711,6 +755,12 @@ impl LfmBuilder {
     fn read(&mut self, addr: Addr) {
         #[cfg(any(test, feature = "canon-tiers"))]
         if census_hook::strip() {
+            if self.sleaf {
+                match addr.0.checked_sub(self.base) {
+                    Some(k) => self.sreads[(k / 64) as usize] |= 1 << (k % 64),
+                    None => self.sleaf_outside(addr.0),
+                }
+            }
             return;
         }
         match addr.0.checked_sub(self.base) {
@@ -1612,6 +1662,10 @@ pub(crate) mod census_hook {
                 d.mark(label, enter);
             }
         });
+        #[cfg(any(test, feature = "canon-tiers"))]
+        if SINK_ON.with(|o| o.get()) {
+            sink_mark(label, enter);
+        }
         #[cfg(test)]
         if TIMED.with(|o| o.get()) {
             walk::scope(label, enter);
@@ -1645,7 +1699,25 @@ pub(crate) mod census_hook {
         /// Change L: while set, a stripped builder digests every instruction and scope mark it
         /// is asked for ([`StreamDigest`]).
         pub(crate) static STREAM: RefCell<Option<Box<StreamDigest>>> = const { RefCell::new(None) };
+        /// Option S: while set, a stripped builder under [`super::LfmBuilder::set_sleaf`] hands
+        /// every instruction here, and every scope mark comes here too.
+        pub(crate) static SINK: RefCell<Option<Box<super::super::designb_host::sched2::SLeaf>>> =
+            const { RefCell::new(None) };
+        /// Option S: whether [`SINK`] is set (a plain flag, so a mark outside option S pays one
+        /// load).
+        pub(crate) static SINK_ON: Cell<bool> = const { Cell::new(false) };
     }
+
+    #[cfg(any(test, feature = "canon-tiers"))]
+    #[inline(never)]
+    fn sink_mark(label: &'static str, enter: bool) {
+        SINK.with(|s| {
+            if let Some(k) = s.borrow_mut().as_mut() {
+                k.mark(label, enter);
+            }
+        });
+    }
+
 
     /// ★ Change L: a group part's structural stream digest (BLAKE3, domain `DBSTREAM02`). It
     /// covers, in emission order, every instruction's kind and every field the record is derived

@@ -19,6 +19,8 @@ pub mod b3l_tables;
 pub mod blake2b_lean;
 #[cfg(test)]
 mod blake2b_lean_tests;
+#[cfg(test)]
+pub(crate) mod sprof;
 pub mod blake3;
 pub mod blake3_lean;
 pub mod block_node;

@@ -1048,6 +1048,10 @@ pub(crate) struct Stats {
     pub(crate) leaves_replayed: usize,
     pub(crate) instrs_emitted: usize,
     pub(crate) new_digests: usize,
+    /// Option S: leaves finished at the part's end (a select output not read when made).
+    pub(crate) s_deferred: usize,
+    /// Option S check: emitted groups made both ways and found equal.
+    pub(crate) s_checked: usize,
     pub(crate) group_ms: Vec<(usize, char, f64)>,
     pub(crate) front_ms: f64,
     pub(crate) groups_ms: f64,
@@ -1326,6 +1330,8 @@ fn record_group(
     st: &mut Stats,
     spare: &mut Option<(Vec<Instr>, Vec<u64>)>,
 ) -> Result<GroupRec, String> {
+    #[cfg(test)]
+    crate::lfm::sprof::tag(b'o');
     let t_emit = Instant::now();
     let first = b.next_addr();
     if let Some((i, r)) = spare.take() {
@@ -1486,7 +1492,534 @@ fn record_group(
     st.post_ms += t_post.elapsed().as_secs_f64() * 1e3;
     let piece_reads = piece.reads;
     *spare = Some((instrs, piece_reads));
+    #[cfg(test)]
+    crate::lfm::sprof::tag(0);
     Ok(rec)
+}
+
+/// Option S: one leaf the stripped run finished, waiting for its select decisions (the part's
+/// reads) or for the part's end.
+struct SPending {
+    instrs: Vec<Instr>,
+    label: &'static str,
+    b3: u64,
+    b2: u64,
+    ord: usize,
+}
+
+/// Option S: a stripped part's leaves made as the run meets them (the thread's [`hook::SINK`]): the cut of
+/// [`cut_raw`] (innermost scopes; a scope's own instructions between its non-empty children as
+/// gaps, a gap's hints one leaf each; an empty child cuts nothing), each leaf's select pass, its
+/// structural digest and words ([`leaf_shape`]) and its recipes, in a buffer of one leaf. Nothing
+/// of the part is stored but a leaf with a select output not read yet when it is made (finished
+/// at the part's end, with every read) and the first leaf of each (digest, stream) of the part
+/// (its body comes from the digest map at the part's end, [`leaf_body`]).
+pub(crate) struct SLeaf {
+    // The cut: open scopes (label, has a child), the current range's owner (a scope's depth and
+    // its serial) and mode, and its instructions.
+    stack: Vec<(&'static str, bool, u64)>,
+    serial: u64,
+    cur_owner: Option<(usize, u64)>,
+    /// No mark since the current range's owner was last checked (it is still the top scope).
+    cur_live: bool,
+    cur_gap: bool,
+    cur: Vec<Instr>,
+    cur_label: &'static str,
+    // Leaves finished by a mark, made at the next instruction (when the reads are at hand).
+    ready: Vec<SPending>,
+    pool: Vec<Vec<Instr>>,
+    deferred: Vec<SPending>,
+    n3: u64,
+    n2: u64,
+    leaves: usize,
+    instrs: usize,
+    // The leaves made: (local shape index, recipes), by ordinal; a deferred leaf's slot is filled
+    // at the end.
+    made: Vec<(u32, u32, u32)>,
+    /// The leaves' recipes, flat (a leaf's are `made`'s offset and count).
+    flat: Vec<Rc>,
+    // The part's (digest, stream) -> local index; per local index what its body needs.
+    local: IdMap<u128, Vec<(Vec<u64>, u32)>>,
+    shapes: Vec<SShape>,
+    unread: Vec<u64>,
+    err: Option<String>,
+    // Leaf making.
+    absolute: Arc<[bool]>,
+    first: u64,
+    carried: IdMap<u64, u32>,
+    answers: IdMap<u64, u32>,
+    hinted_end: u64,
+    front_end: u64,
+    sl: Option<Slots>,
+    hs: Vec<u64>,
+    vals: Vec<u64>,
+    words: Vec<u64>,
+}
+
+/// Option S: a (digest, stream) first met in the part, kept for its body at the part's end.
+struct SShape {
+    dg: u128,
+    stream: Vec<u64>,
+    seg: Vec<Instr>,
+    label: &'static str,
+    b3: u64,
+    b2: u64,
+    words: Vec<u64>,
+    /// Its leaves' first value word (`derive`'s: past the write base, B3L and B2L bases and the
+    /// outside runs), checked against the body's at the end.
+    val0: u32,
+}
+
+impl SLeaf {
+    fn new(args: &Args, first: u64, front_end: u64, absolute: Arc<[bool]>) -> Self {
+        SLeaf {
+            stack: vec![("root", false, 0)],
+            serial: 1,
+            cur_owner: None,
+            cur_live: false,
+            cur_gap: false,
+            cur: Vec::new(),
+            cur_label: "root",
+            ready: Vec::new(),
+            pool: Vec::new(),
+            deferred: Vec::new(),
+            n3: 0,
+            n2: 0,
+            leaves: 0,
+            instrs: 0,
+            made: Vec::new(),
+            flat: Vec::new(),
+            local: IdMap::default(),
+            shapes: Vec::new(),
+            unread: Vec::new(),
+            err: None,
+            absolute,
+            first,
+            carried: args
+                .carried
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (*a, i as u32))
+                .collect(),
+            answers: args
+                .answers
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (*a, i as u32))
+                .collect(),
+            hinted_end: args.hinted_end,
+            front_end,
+            sl: Some(Slots::new()),
+            hs: Vec::new(),
+            vals: Vec::new(),
+            words: Vec::new(),
+        }
+    }
+
+    fn buf(&mut self) -> Vec<Instr> {
+        self.pool.pop().unwrap_or_default()
+    }
+
+    /// The current range's instructions so far as a finished leaf (`label`), in order.
+    fn finish_leaf(&mut self, instrs: Vec<Instr>, label: &'static str) {
+        let (b3, b2) = (self.n3, self.n2);
+        for ins in &instrs {
+            match ins {
+                Instr::B3l(_) => self.n3 += 1,
+                Instr::B2l(_) => self.n2 += 1,
+                _ => {}
+            }
+        }
+        let ord = self.leaves;
+        self.leaves += 1;
+        self.made.push((u32::MAX, 0, 0));
+        self.ready.push(SPending {
+            instrs,
+            label,
+            b3,
+            b2,
+            ord,
+        });
+    }
+
+    /// Flushes the current range: a gap's last run (no hint in it) or a scope's whole range.
+    fn flush_cur(&mut self) {
+        if self.cur.is_empty() {
+            return;
+        }
+        let fresh = self.buf();
+        let instrs = std::mem::replace(&mut self.cur, fresh);
+        let label = self.cur_label;
+        self.finish_leaf(instrs, label);
+    }
+
+    /// The current range turns gap: its hints are leaves of their own, the runs between them
+    /// leaves; the run after the last hint stays current.
+    fn to_gap(&mut self) {
+        self.cur_gap = true;
+        if !self.cur.iter().any(|i| matches!(i, Instr::Hint { .. })) {
+            return;
+        }
+        let all = std::mem::take(&mut self.cur);
+        let label = self.cur_label;
+        let mut run = self.buf();
+        for ins in all {
+            if matches!(ins, Instr::Hint { .. }) {
+                if !run.is_empty() {
+                    let next = self.buf();
+                    self.finish_leaf(std::mem::replace(&mut run, next), label);
+                }
+                let mut h = self.buf();
+                h.push(ins);
+                self.finish_leaf(h, "hint");
+            } else {
+                run.push(ins);
+            }
+        }
+        self.cur = run;
+    }
+
+    #[inline]
+    fn read(reads: &[u64], first: u64, a: Addr) -> bool {
+        a.0.checked_sub(first)
+            .and_then(|k| reads.get((k / 64) as usize).map(|w| w >> (k % 64) & 1 == 1))
+            .unwrap_or(false)
+    }
+
+    /// Makes the finished leaves: each now, unless a select output in it is not read yet.
+    fn make_ready(&mut self, reads: &[u64]) {
+        let mut ready = std::mem::take(&mut self.ready);
+        for p in ready.drain(..) {
+            let undecided = p.instrs.iter().any(|ins| {
+                matches!(ins, Instr::Select { out_l, out_r, .. }
+                    if !Self::read(reads, self.first, *out_l) || !Self::read(reads, self.first, *out_r))
+            });
+            if undecided {
+                self.deferred.push(p);
+                continue;
+            }
+            if let Err(e) = self.make(&p.instrs, p.label, p.b3, p.b2, p.ord) {
+                self.err.get_or_insert(e);
+            }
+            let mut b = p.instrs;
+            b.clear();
+            self.pool.push(b);
+        }
+        self.ready = ready;
+    }
+
+    /// One leaf whose selects are decided: its digest, words and recipes (body by local index).
+    fn make(
+        &mut self,
+        seg: &[Instr],
+        label: &'static str,
+        b3: u64,
+        b2: u64,
+        ord: usize,
+    ) -> Result<(), String> {
+        if seg.iter().any(|i| matches!(i, Instr::CapTable(_))) {
+            return Err("schedule v2: a cap table".into());
+        }
+        let SLeaf {
+            absolute,
+            local,
+            shapes,
+            made,
+            flat,
+            sl,
+            hs,
+            vals,
+            words,
+            first,
+            carried,
+            answers,
+            hinted_end,
+            front_end,
+            ..
+        } = self;
+        let absolute: &[bool] = absolute;
+        let mut rel = Rel::new(absolute);
+        rel.sl = sl.take().unwrap_or_else(Slots::new);
+        rel.h.s = std::mem::take(hs);
+        rel.vals = std::mem::take(vals);
+        words.clear();
+        let dg = leaf_shape(seg, &mut rel, b3, b2, words);
+        let val0 = (3 + rel.sl.ext.len()) as u32;
+        let stream = &rel.h.s;
+        let k = match local
+            .get(&dg)
+            .and_then(|v| v.iter().find(|e| e.0 == *stream).map(|e| e.1))
+        {
+            Some(k) => k,
+            None => {
+                let k = shapes.len() as u32;
+                local.entry(dg).or_default().push((stream.clone(), k));
+                shapes.push(SShape {
+                    dg,
+                    stream: stream.clone(),
+                    seg: seg.to_vec(),
+                    label,
+                    b3,
+                    b2,
+                    words: words.clone(),
+                    val0,
+                });
+                k
+            }
+        };
+        let first = *first;
+        let off = flat.len();
+        for (w, &x) in words.iter().enumerate() {
+            let r = match w {
+                0 if x == 0 => Rc::Val(0),
+                0 => Rc::Own(x - first),
+                1 => Rc::B3(x),
+                2 => Rc::B2(x),
+                _ if w >= val0 as usize => Rc::Slot(x),
+                _ if x == 0 || absolute.get(x as usize).copied().unwrap_or(false) => Rc::Val(x),
+                _ => s_classify(x, first, carried, answers, *hinted_end, *front_end)?,
+            };
+            flat.push(r);
+        }
+        made[ord] = (k, off as u32, (flat.len() - off) as u32);
+        *sl = Some(std::mem::replace(&mut rel.sl, Slots::new()));
+        *hs = std::mem::take(&mut rel.h.s);
+        *vals = std::mem::take(&mut rel.vals);
+        Ok(())
+    }
+
+    fn classify(&self, a: u64) -> Result<Rc, String> {
+        s_classify(
+            a,
+            self.first,
+            &self.carried,
+            &self.answers,
+            self.hinted_end,
+            self.front_end,
+        )
+    }
+}
+
+/// Option S: a read below the part as its record names it ([`record_group`]'s `classify`).
+fn s_classify(
+    a: u64,
+    first: u64,
+    carried: &IdMap<u64, u32>,
+    answers: &IdMap<u64, u32>,
+    hinted_end: u64,
+    front_end: u64,
+) -> Result<Rc, String> {
+    if a >= first {
+        Ok(Rc::Own(a - first))
+    } else if let Some(&i) = carried.get(&a) {
+        Ok(Rc::Carried(i))
+    } else if let Some(&i) = answers.get(&a) {
+        Ok(Rc::Answer(i))
+    } else if a >= hinted_end && a < front_end {
+        Ok(Rc::FrontEnd(front_end - a))
+    } else {
+        Err(format!("an outside read at {a} is not a declared argument"))
+    }
+}
+
+impl SLeaf {
+    /// One instruction of the stripped run, with the part's reads so far.
+    #[inline]
+    pub(crate) fn instr(&mut self, ins: Instr, reads: &[u64]) {
+        if !self.ready.is_empty() {
+            self.make_ready(reads);
+        }
+        self.instrs += 1;
+        if !self.cur_live {
+            let depth = self.stack.len() - 1;
+            let serial = self.stack[depth].2;
+            if self.cur_owner != Some((depth, serial)) {
+                // A child's first instruction ends its ancestor's gap run.
+                self.flush_cur();
+                self.cur_owner = Some((depth, serial));
+                self.cur_gap = self.stack[depth].1;
+                self.cur_label = self.stack[depth].0;
+            }
+            self.cur_live = true;
+        }
+        if self.cur_gap && matches!(ins, Instr::Hint { .. }) {
+            self.flush_cur();
+            let mut h = self.buf();
+            h.push(ins);
+            self.finish_leaf(h, "hint");
+            self.make_ready(reads);
+            return;
+        }
+        self.cur.push(ins);
+    }
+
+    /// One scope mark, after the instructions handed so far.
+    pub(crate) fn mark(&mut self, label: &'static str, enter: bool) {
+        self.cur_live = false;
+        if enter {
+            let depth = self.stack.len() - 1;
+            self.stack[depth].1 = true;
+            if self.cur_owner == Some((depth, self.stack[depth].2)) && !self.cur_gap {
+                self.to_gap();
+            }
+            self.serial += 1;
+            self.stack.push((label, false, self.serial));
+        } else {
+            if self.stack.len() <= 1 {
+                self.err.get_or_insert("unbalanced scopes".into());
+                return;
+            }
+            let depth = self.stack.len() - 1;
+            if self.cur_owner == Some((depth, self.stack[depth].2)) {
+                self.flush_cur();
+                self.cur_owner = None;
+            }
+            self.stack.pop();
+        }
+    }
+}
+
+/// Option S: [`record_group`] on a stripped run, the leaves made as the run meets them; the same
+/// record (`DBV_SLEAF=check` compares the two on every emitted group).
+fn record_group_s(
+    ctx: &Ctx<'_>,
+    plan: &WhirBlockPlan,
+    b: &mut LfmBuilder,
+    front: &super::super::whir_block::LeafFront,
+    g: usize,
+    args: &Args,
+    front_end: u64,
+    absolute: &Arc<[bool]>,
+    st: &mut Stats,
+    spare: &mut Option<(Vec<Instr>, Vec<u64>)>,
+) -> Result<GroupRec, String> {
+    let t_emit = Instant::now();
+    let first = b.next_addr();
+    if let Some((i, r)) = spare.take() {
+        b.s2_recycle(i, r);
+    }
+    b.resume_at(first, 0, &[])?;
+    hook::STRIP.with(|x| x.set(true));
+    let _ = b.set_sleaf(true);
+    hook::SINK.with(|s| {
+        *s.borrow_mut() = Some(Box::new(SLeaf::new(args, first, front_end, absolute.clone())))
+    });
+    hook::SINK_ON.with(|o| o.set(true));
+    #[cfg(test)]
+    crate::lfm::sprof::tag(b's');
+    let mut at = 0u32;
+    let r = plan.s2_emit_group(b, front, g, &mut at);
+    hook::STRIP.with(|x| x.set(false));
+    let reads = b.set_sleaf(false);
+    hook::SINK_ON.with(|o| o.set(false));
+    let sink = hook::SINK.with(|s| s.borrow_mut().take());
+    let piece = b.seal();
+    let outputs = r?;
+    let mut sk: Box<SLeaf> = sink.ok_or("option S: no leaf sink")?;
+    st.emit_ms += t_emit.elapsed().as_secs_f64() * 1e3;
+    let t_post = Instant::now();
+    if sk.stack.len() != 1 {
+        return Err("unclosed scopes".into());
+    }
+    sk.flush_cur();
+    sk.make_ready(&reads);
+    if let Some(e) = sk.err.take() {
+        return Err(e);
+    }
+    // The leaves left for the part's end: the select pass with every read, then as above.
+    let unread_of = |a: Addr| !SLeaf::read(&reads, first, a);
+    let deferred = std::mem::take(&mut sk.deferred);
+    st.s_deferred += deferred.len();
+    for mut p in deferred {
+        for ins in p.instrs.iter() {
+            if let Instr::Select { out_l, out_r, .. } = ins {
+                for o in [out_l, out_r] {
+                    if unread_of(*o) {
+                        sk.unread.push(o.0.wrapping_sub(first));
+                    }
+                }
+            }
+        }
+        one_output_selects(&mut p.instrs, unread_of);
+        sk.make(&p.instrs, p.label, p.b3, p.b2, p.ord)?;
+    }
+    sk.unread.sort_unstable();
+    // The declared-argument check of the reads below the part, as `record_group`.
+    let mut front_reads = Vec::new();
+    for &(a, _) in &piece.outside {
+        if a == 0 || absolute.get(a as usize).copied().unwrap_or(false) {
+            continue;
+        }
+        match sk.classify(a) {
+            Ok(r) => front_reads.push(r),
+            Err(e) => {
+                st.undeclared += 1;
+                return Err(format!("group {g}: {e}"));
+            }
+        }
+    }
+    // The bodies of the part's (digest, stream) shapes: the digest map, else derive once.
+    let mut new = 0usize;
+    let mut bodies = Vec::with_capacity(sk.shapes.len());
+    let mut local: IdMap<u128, Vec<ShapeEntry>> = IdMap::default();
+    for sh in &sk.shapes {
+        let body = leaf_body(ctx.dmap, &mut local, sh.dg, &sh.stream, &mut new, || {
+            derive_leaf(
+                ctx.rom, &sh.seg, sh.b3, sh.b2, absolute, ctx.mask, sh.label, &sh.words,
+            )
+        })?;
+        if body.1 != sh.val0 {
+            return Err(format!(
+                "option S: a {} leaf's value words start at {}, its body's at {}",
+                sh.label, sh.val0, body.1
+            ));
+        }
+        bodies.push(body.0);
+    }
+    st.new_digests += new;
+    st.leaves_emitted += sk.leaves;
+    st.instrs_emitted += sk.instrs;
+    let mut rb = RunsBuilder::default();
+    for &(k, off, n) in &sk.made {
+        let body = *bodies
+            .get(k as usize)
+            .ok_or("option S: a leaf was never made")?;
+        rb.push(body, &sk.flat[off as usize..(off + n) as usize]);
+    }
+    let outputs: Vec<(u64, u64)> = outputs
+        .iter()
+        .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
+        .collect();
+    let mut rec = GroupRec {
+        runs: Vec::new(),
+        slots: Vec::new(),
+        addrs: piece.end_addr - first,
+        b3: sk.n3,
+        b2: sk.n2,
+        outputs,
+        unread: std::mem::take(&mut sk.unread),
+        front_reads,
+        label: args.label,
+        label_fixed: true,
+        stream: [0; 32],
+    };
+    (rec.runs, rec.slots) = (rb.runs, rb.slots);
+    st.post_ms += t_post.elapsed().as_secs_f64() * 1e3;
+    *spare = Some((piece.instrs, piece.reads));
+    #[cfg(test)]
+    crate::lfm::sprof::tag(0);
+    Ok(rec)
+}
+
+/// Option S on the walk's emitted groups (not while learning): on unless `DBV_SLEAF=0`;
+/// `DBV_SLEAF=check` makes each emitted group both ways and refuses a difference.
+fn sleaf_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DBV_SLEAF").as_deref() {
+        Ok("0") => 0,
+        Ok("check") => 2,
+        _ => 1,
+    })
 }
 
 /// Expands a group record at its true bases.
@@ -1784,7 +2317,20 @@ fn walk_parts(
                         // leave these out).
                         #[cfg(test)]
                         if std::env::var("S2_STRIP_ALL").is_ok_and(|v| v == "1") {
-                            for mode in [0u8, 0, 1, 2, 3] {
+                            let reps: usize = std::env::var("S2_PROF_REPS")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0);
+                            let mut modes = vec![0u8, 0, 1, 2, 3];
+                            if reps > 0 {
+                                modes = vec![0u8];
+                                modes.extend(std::iter::repeat_n(1u8, reps));
+                            }
+                            let ptag = classes_of.get(i).copied().unwrap_or('?') as u8;
+                            for mode in modes {
+                                if reps > 0 && mode == 1 {
+                                    crate::lfm::sprof::tag(ptag);
+                                }
                                 let digest = mode > 0;
                                 let t = Instant::now();
                                 let first = b.next_addr();
@@ -1837,6 +2383,7 @@ fn walk_parts(
                                     _ => {}
                                 }
                                 gst.strip_total += ms;
+                                crate::lfm::sprof::tag(0);
                             }
                         }
                         let key = &keys[i];
@@ -1928,18 +2475,58 @@ fn walk_parts(
                         }
                         #[cfg(test)]
                         SEG_CLASS.with(|c| c.set(classes_of.get(i).copied().unwrap_or('?')));
-                        let rec = Arc::new(record_group(
-                            ctx,
-                            plan,
-                            &mut b,
-                            &front,
-                            g,
-                            &args,
-                            front_end,
-                            absolute_ref,
-                            &mut gst,
-                            &mut spare,
-                        )?);
+                        let sl = if ctx.learn { 0 } else { sleaf_mode() };
+                        let rec = if sl == 0 {
+                            record_group(
+                                ctx,
+                                plan,
+                                &mut b,
+                                &front,
+                                g,
+                                &args,
+                                front_end,
+                                absolute_ref,
+                                &mut gst,
+                                &mut spare,
+                            )?
+                        } else {
+                            let rec = record_group_s(
+                                ctx,
+                                plan,
+                                &mut b,
+                                &front,
+                                g,
+                                &args,
+                                front_end,
+                                absolute_ref,
+                                &mut gst,
+                                &mut spare,
+                            )?;
+                            if sl == 2 {
+                                let mut sink = Stats::default();
+                                let old = record_group(
+                                    ctx,
+                                    plan,
+                                    &mut b,
+                                    &front,
+                                    g,
+                                    &args,
+                                    front_end,
+                                    absolute_ref,
+                                    &mut sink,
+                                    &mut spare,
+                                )?;
+                                if old != rec {
+                                    return Err(format!(
+                                        "DBV SLEAF CHECK: group {g}: the inline leaves' record \
+                                         differs from the emission's"
+                                    ));
+                                }
+                                gst.s_checked += 1;
+                            }
+                            rec
+                        };
+                        let rec = Arc::new(rec);
                         if !ctx.learn {
                             return Ok(GroupOut::Rec(rec, args, false, None));
                         }
@@ -2081,6 +2668,8 @@ fn walk_parts(
         st.leaves_emitted += gst.leaves_emitted;
         st.instrs_emitted += gst.instrs_emitted;
         st.new_digests += gst.new_digests;
+        st.s_deferred += gst.s_deferred;
+        st.s_checked += gst.s_checked;
         st.emit_ms += gst.emit_ms;
         st.post_ms += gst.post_ms;
         st.captured += gst.captured;
@@ -4572,6 +5161,9 @@ mod tests {
     #[test]
     #[ignore = "design B closure by the schedule walk: needs S2_JOBS and S2_ROM; box CPU only"]
     fn sched2_close() {
+        if std::env::var("S2_PROF_REPS").is_ok() {
+            crate::lfm::sprof::start(200);
+        }
         let tests =
             super::super::tests::read_jobs_from(&std::env::var("S2_JOBS").expect("S2_JOBS"));
         let workers: usize = std::env::var("S2_WORKERS")
@@ -4786,6 +5378,10 @@ mod tests {
                     println!("S2SEGA {block} {c} {d} {label} {h:032x} {k} {n}");
                 }
                 println!(
+                    "S2C SLEAF {block}: {} emitted leaves, {} finished at their part's end, {} groups checked equal | emit ms {:.1} post ms {:.1}",
+                    s.leaves_emitted, s.s_deferred, s.s_checked, s.emit_ms, s.post_ms
+                );
+                println!(
                     "S2C CLASSES {block}: {}",
                     by.iter()
                         .map(|(c, v)| format!(
@@ -4918,6 +5514,9 @@ mod tests {
             dmap.lock().unwrap().len(),
             rom.lock().unwrap().len(),
         );
+        if let Ok(out) = std::env::var("S2_PROF_OUT") {
+            crate::lfm::sprof::dump(&out);
+        }
     }
 
     /// Change L: the release macros of K and C groups from a release memo (`S2_MEMO`, the release

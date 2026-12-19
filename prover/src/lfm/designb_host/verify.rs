@@ -1121,6 +1121,10 @@ fn walk_schedule(
         pp[3],
         pp[4]
     );
+    eprintln!(
+        "DBV SLEAF: {} emitted leaves, {} finished at their part's end; {} groups checked equal",
+        st.leaves_emitted, st.s_deferred, st.s_checked
+    );
     for line in &st.class_lines {
         eprintln!("DBV WALK CLASSES: {line}");
     }
