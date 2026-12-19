@@ -26,6 +26,9 @@ pub trait Transcript<B: KcBuild> {
     fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
     /// The transcript's binding state, wide (a node).
     fn state_digest_wide(&mut self, b: &mut B) -> B::Digest;
+    /// Another transcript's binding state (a node from [`Transcript::state_digest_wide`]), its
+    /// words unpacked: a group's fork absorbs its local argue's state.
+    fn absorb_state(&mut self, b: &mut B, state: &B::Digest);
     /// The carried cells of a transcript standing just after a draw.
     type State: Clone;
     /// This transcript's state; it stands just after a draw (refused anywhere else).

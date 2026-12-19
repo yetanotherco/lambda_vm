@@ -92,6 +92,20 @@ pub fn absorb_fork_index<B: KcBuild, T: Transcript<B>>(
     fork.absorb_const_bytes(b, index);
 }
 
+/// A group's fork entry: its native index, then, for a group under local lookups, its local
+/// argue's binding state.
+pub fn emit_fork_entry<B: KcBuild, T: Transcript<B>>(
+    b: &mut B,
+    fork: &mut T,
+    index: &[B::LitByte; 8],
+    local_state: Option<&B::Digest>,
+) {
+    absorb_fork_index(b, fork, index);
+    if let Some(state) = local_state {
+        fork.absorb_state(b, state);
+    }
+}
+
 /// A local group's plan: its stack's variables and domain, its commit-time answers' count, the
 /// local argue's trees and ladder layout (the hints), its ladders, and which of the group's
 /// tables are the local class's members.
