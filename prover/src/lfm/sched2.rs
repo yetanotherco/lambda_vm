@@ -37,6 +37,11 @@ use super::*;
 #[path = "sched2_units.rs"]
 pub(crate) mod units;
 
+/// desc1t: feasibility harness for a compact level-1 descriptor (test only, `#[ignore]`d).
+#[cfg(test)]
+#[path = "sched2_desc.rs"]
+mod desc;
+
 /// One word's recipe in a group record.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Rc {
