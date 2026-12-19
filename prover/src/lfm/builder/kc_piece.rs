@@ -106,6 +106,11 @@ pub(crate) struct PieceLib {
     pub(crate) unstable: Vec<String>,
     /// Refusal reasons by label (count).
     pub(crate) refusals: HashMap<(&'static str, &'static str), u64>,
+    /// [`PieceMode::Itemize`], a full run: each call as one item, in call order: its instruction
+    /// range in the builder (first, end), its label and its exact key's id ([`Self::key_ids`]).
+    pub(crate) calls: Vec<(usize, usize, &'static str, u32)>,
+    /// The exact keys the itemized calls took, each its id (first-seen order).
+    pub(crate) key_ids: HashMap<Box<[u64]>, u32>,
     /// Test census: while `timed`, per label, replayed calls and the nanoseconds their lookup and
     /// replay took in the builder (the timer pair included).
     #[cfg(test)]
@@ -130,6 +135,8 @@ impl PieceLib {
             stats: PieceStats::default(),
             unstable: Vec::new(),
             refusals: HashMap::new(),
+            calls: Vec::new(),
+            key_ids: HashMap::new(),
             #[cfg(test)]
             timed: false,
             #[cfg(test)]
@@ -465,7 +472,21 @@ impl LfmBuilder {
             }
         });
         if lib.mode == PieceMode::Itemize || miss {
-            lib.stats.items += u64::from(!miss);
+            if !miss {
+                lib.stats.items += 1;
+                // A full run's call: its instruction range and its exact key, by id.
+                if !strip {
+                    let next = lib.key_ids.len() as u32;
+                    let id = match lib.key_ids.get(lib.key.as_slice()) {
+                        Some(&id) => id,
+                        None => {
+                            lib.key_ids.insert(lib.key.clone().into_boxed_slice(), next);
+                            next
+                        }
+                    };
+                    lib.calls.push((i0, self.instrs.len(), key.label, id));
+                }
+            }
             self.pieces = Some(lib);
             return out;
         }

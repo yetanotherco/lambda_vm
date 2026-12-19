@@ -845,7 +845,13 @@ pub(super) fn hybrid(
         g_tmpls.len()
     );
     // piece: every F / W / P unit cut at its pieces; the other units keep the FULL list's items.
-    let piece_on = std::env::var("KC_PIECE").is_ok_and(|v| v == "1");
+    // KC_PIECE=1: spans from the scope marks (the oracle cut); KC_PIECE=2: the live piece calls
+    // (the builder's itemized calls, keyed by their exact lookup keys) plus the hint calls.
+    let piece_mode = std::env::var("KC_PIECE").unwrap_or_default();
+    let piece_on = piece_mode == "1" || piece_mode == "2";
+    let live = piece_mode == "2";
+    let mut live_bodies: HashMap<[u8; 32], Vec<u128>> = HashMap::new();
+    let (mut live_splits, mut live_calls, mut live_partial) = (0usize, 0usize, 0usize);
     let mut plist: Vec<Item> = Vec::new();
     let mut p_items: Vec<It> = Vec::new();
     let mut p_tmpls: Vec<Tmpl> = Vec::new();
@@ -879,7 +885,7 @@ pub(super) fn hybrid(
                 continue;
             }
             let fl = &flats[u + 1];
-            let pc = match piece_cut(plan, table, groups[u], PIECE_LABELS) {
+            let pc = match piece_cut(plan, table, groups[u], PIECE_LABELS, live) {
                 Ok(pc) => pc,
                 Err(e) => {
                     println!("KC {block} PIECE: unit {u} ({cls}) cut failed: {e}: greedy items");
@@ -898,6 +904,7 @@ pub(super) fn hybrid(
             }
             emit_ms += pc.emit_ms;
             all_leaves += fl.len();
+            live_partial += pc.partial;
             for (sp, st) in pc.spans.iter().zip(&pc.stats) {
                 let e = sstat.entry(sp.2).or_insert([0u64; 13]);
                 for x in 0..9 {
@@ -930,7 +937,23 @@ pub(super) fn hybrid(
                 match pc.of[k] {
                     Some(si) => {
                         let label = pc.spans[si as usize].2;
-                        let key = piece_key(label, fl, &kinds, k, e);
+                        let key = match pc.keys[si as usize] {
+                            Some(key) => {
+                                // A live call: its template is its exact key's; every call of
+                                // one key must hold the same leaves (else a split).
+                                live_calls += 1;
+                                let bodies: Vec<u128> = fl.bodies[k..e].to_vec();
+                                match live_bodies.get(&key) {
+                                    Some(b0) if *b0 != bodies => live_splits += 1,
+                                    Some(_) => {}
+                                    None => {
+                                        live_bodies.insert(key, bodies);
+                                    }
+                                }
+                                key
+                            }
+                            None => piece_key(label, fl, &kinds, k, e),
+                        };
                         let known = {
                             let mut lib = PIECE_LIB.lock().unwrap();
                             if train {
@@ -950,7 +973,17 @@ pub(super) fn hybrid(
                             pend = Some(match pend {
                                 Some((a, b)) if b == k => (a, e),
                                 Some((a, b)) => {
-                                    hint_runs(fl, &kinds, a, b, rom, &mut piece_t, &mut p_tmpls, &mut calls, &mut keys);
+                                    hint_runs(
+                                        fl,
+                                        &kinds,
+                                        a,
+                                        b,
+                                        rom,
+                                        &mut piece_t,
+                                        &mut p_tmpls,
+                                        &mut calls,
+                                        &mut keys,
+                                    );
                                     (k, e)
                                 }
                                 None => (k, e),
@@ -987,7 +1020,17 @@ pub(super) fn hybrid(
                     }
                 }
                 if let Some((a, b)) = pend.take() {
-                    hint_runs(fl, &kinds, a, b, rom, &mut piece_t, &mut p_tmpls, &mut calls, &mut keys);
+                    hint_runs(
+                        fl,
+                        &kinds,
+                        a,
+                        b,
+                        rom,
+                        &mut piece_t,
+                        &mut p_tmpls,
+                        &mut calls,
+                        &mut keys,
+                    );
                 }
                 match (tmpl, calls.last_mut()) {
                     (None, Some(last)) if last.tmpl.is_none() && last.hi == k => last.hi = e,
@@ -1001,7 +1044,17 @@ pub(super) fn hybrid(
                 k = e;
             }
             if let Some((a, b)) = pend.take() {
-                hint_runs(fl, &kinds, a, b, rom, &mut piece_t, &mut p_tmpls, &mut calls, &mut keys);
+                hint_runs(
+                    fl,
+                    &kinds,
+                    a,
+                    b,
+                    rom,
+                    &mut piece_t,
+                    &mut p_tmpls,
+                    &mut calls,
+                    &mut keys,
+                );
             }
             n_gcalls += calls.iter().filter(|c| c.tmpl.is_some()).count();
             for c in calls.iter().filter(|c| c.tmpl.is_none()) {
@@ -1033,7 +1086,15 @@ pub(super) fn hybrid(
         let mut p_range: HashMap<usize, (usize, usize)> = HashMap::new();
         for (u, calls, kinds4, _) in &p_units {
             let first = p_items.len();
-            assemble(&flats[u + 1], kinds4, calls, leaf_at[u + 1], &body_t, &mut p_items, 0);
+            assemble(
+                &flats[u + 1],
+                kinds4,
+                calls,
+                leaf_at[u + 1],
+                &body_t,
+                &mut p_items,
+                0,
+            );
             p_range.insert(*u, (first, p_items.len()));
         }
         // The two halves alone (best of `reps`): the piece calls (bind + rule M), the glue's runs.
@@ -1050,7 +1111,15 @@ pub(super) fn hybrid(
                                 found += piece_t.get(key).is_some() as usize;
                             }
                         }
-                        assemble(&flats[u + 1], kinds4, calls, leaf_at[u + 1], &body_t, &mut sc, mode);
+                        assemble(
+                            &flats[u + 1],
+                            kinds4,
+                            calls,
+                            leaf_at[u + 1],
+                            &body_t,
+                            &mut sc,
+                            mode,
+                        );
                     }
                     std::hint::black_box(found);
                     t.elapsed().as_secs_f64() * 1e3
@@ -1070,7 +1139,15 @@ pub(super) fn hybrid(
                     for key in keys {
                         found += piece_t.get(key).is_some() as usize;
                     }
-                    assemble(&flats[u + 1], kinds4, calls, leaf_at[u + 1], &body_t, &mut scratch, 0);
+                    assemble(
+                        &flats[u + 1],
+                        kinds4,
+                        calls,
+                        leaf_at[u + 1],
+                        &body_t,
+                        &mut scratch,
+                        0,
+                    );
                 }
                 std::hint::black_box(found);
                 t.elapsed().as_secs_f64() * 1e3
@@ -1111,15 +1188,21 @@ pub(super) fn hybrid(
             assert_eq!(a, b, "chip {c}: the piece list's rows");
         }
         p_reds = reductions(&mut p_items, &p_tmpls);
-        let s = |m: &HashMap<&'static str, (usize, usize)>| -> usize { m.values().map(|x| x.1).sum() };
+        let s =
+            |m: &HashMap<&'static str, (usize, usize)>| -> usize { m.values().map(|x| x.1).sum() };
         let (h, mi) = (s(&hit), s(&miss));
         let g: usize = glue.values().sum();
         let pct = |x: usize| 100.0 * x as f64 / tot.max(1) as f64;
-        let ncalls: usize = hit.values().map(|x| x.0).sum::<usize>() + miss.values().map(|x| x.0).sum::<usize>();
+        let ncalls: usize =
+            hit.values().map(|x| x.0).sum::<usize>() + miss.values().map(|x| x.0).sum::<usize>();
         let npiece_items = p_range.values().map(|r| r.1 - r.0).sum::<usize>();
         println!(
             "KC {block} PIECE: {} | F / W / P instructions {tot} over {} units ({skipped} skipped); piece hits {h} ({:.2} %), misses {mi} ({:.2} %), glue {g} ({:.2} %); GLUE + MISSES {:.2} %",
-            if train { "LIBRARY block (in sample)" } else { "OUT OF SAMPLE" },
+            if train {
+                "LIBRARY block (in sample)"
+            } else {
+                "OUT OF SAMPLE"
+            },
             p_units.len(),
             pct(h),
             pct(mi),
@@ -1149,6 +1232,12 @@ pub(super) fn hybrid(
         println!(
             "KC {block} PIECE: glue + miss leaves {glue_leaves} of {all_leaves} F / W / P leaves"
         );
+        if live {
+            println!(
+                "KC {block} PIECE LIVE: {live_calls} live piece calls over {} exact keys, KEY SPLITS {live_splits} (calls of one key holding other leaves); {live_partial} leaves straddle a call's edge (glue)",
+                live_bodies.len()
+            );
+        }
         println!(
             "KC {block} PIECE: TIMED ASSEMBLY, 1 thread best of {reps}: {asm_best:.2} ms (MEASURED: piece calls alone {:.2} ms over {n_gcalls} calls, hint runs one call each; glue's affine runs alone {:.2} ms) + glue cut + identify {:.2}-{:.2} ms (MODEL: {} glue + miss instructions at 60-80 ns)",
             half[0],
@@ -1634,6 +1723,10 @@ struct PCut {
     leaves: Vec<(usize, usize, &'static str)>,
     of: Vec<Option<u32>>,
     spans: Vec<(usize, usize, &'static str)>,
+    /// Per span its live key (the builder's exact lookup key, digested), or none (a scope span).
+    keys: Vec<Option<[u8; 32]>>,
+    /// Leaves straddling a live call's edge (given to glue).
+    partial: usize,
     instrs: usize,
     straddle: usize,
     emit_ms: f64,
@@ -1652,7 +1745,9 @@ fn piece_cut(
     table: &'static ShapeTable,
     g: usize,
     labels: &[&str],
+    live: bool,
 ) -> Result<PCut, String> {
+    use crate::lfm::builder::kc_piece::{PieceLib, PieceMode};
     use crate::lfm::whir_block::s2::SHAPES;
     use crate::lfm::whir_chain::onechain_steps::{self, Step};
     SHAPES.with(|s| s.set(Some(table)));
@@ -1667,10 +1762,14 @@ fn piece_cut(
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
     let mut at2 = 0u32;
+    if live {
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Itemize))));
+    }
     let (r, steps) = onechain_steps::record(|| plan.s2_emit_group(&mut b, &fr, g, &mut at2));
     hook::ON.with(|o| o.set(false));
     SHAPES.with(|s| s.set(None));
     r?;
+    let lib = b.take_pieces();
     let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     let piece = b.seal();
     let emit_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -1687,11 +1786,37 @@ fn piece_cut(
             inst.push((s, pos, lab));
         }
     }
-    let mut spans: Vec<(usize, usize, &'static str)> = inst
-        .iter()
-        .copied()
-        .filter(|s| s.1 > s.0 && labels.contains(&s.2))
-        .collect();
+    // Live: the builder's itemized calls (each its exact key) and the hint calls; else every
+    // scope instance of a piece label and the query bodies below.
+    let mut live_key: HashMap<(usize, usize), [u8; 32]> = HashMap::new();
+    let mut spans: Vec<(usize, usize, &'static str)> = if let Some(lib) = &lib {
+        let mut words: Vec<&[u64]> = vec![&[]; lib.key_ids.len()];
+        for (k, &id) in &lib.key_ids {
+            words[id as usize] = k;
+        }
+        let mut v: Vec<(usize, usize, &'static str)> = inst
+            .iter()
+            .copied()
+            .filter(|s| s.1 > s.0 && s.2 == "hint")
+            .collect();
+        for &(lo, hi, label, id) in &lib.calls {
+            if hi > lo {
+                let mut h = blake3::Hasher::new();
+                h.update(label.as_bytes());
+                for w in words[id as usize] {
+                    h.update(&w.to_le_bytes());
+                }
+                live_key.insert((lo, hi), *h.finalize().as_bytes());
+                v.push((lo, hi, label));
+            }
+        }
+        v
+    } else {
+        inst.iter()
+            .copied()
+            .filter(|s| s.1 > s.0 && labels.contains(&s.2))
+            .collect()
+    };
     // Query bodies: tree 0's opening of query q to the next query's; the last to the end of the
     // innermost scope holding its start.
     let opens: Vec<(usize, usize, usize)> = steps
@@ -1705,7 +1830,7 @@ fn piece_cut(
             _ => None,
         })
         .collect();
-    for (i, &(r, q, p)) in opens.iter().enumerate() {
+    for (i, &(r, q, p)) in opens.iter().enumerate().filter(|_| !live) {
         let end = match opens.get(i + 1) {
             Some(&(r2, q2, p2)) if r2 == r && q2 == q + 1 => p2,
             _ => inst
@@ -1806,17 +1931,38 @@ fn piece_cut(
         }
         stats.push(st);
     }
+    // A leaf goes to the outermost span holding its first instruction; a live call takes only
+    // the leaves wholly inside it (a leaf over its edge is glue).
     let mut of = Vec::with_capacity(leaves.len());
+    let mut partial = 0usize;
     let mut j = 0usize;
-    for &(lo, _, _) in &leaves {
+    for &(lo, hi, _) in &leaves {
         while j < kept.len() && kept[j].1 <= lo {
             j += 1;
         }
-        of.push((j < kept.len() && kept[j].0 <= lo).then_some(j as u32));
+        let inside = j < kept.len() && kept[j].0 <= lo;
+        let whole = inside && (!live_key.contains_key(&(kept[j].0, kept[j].1)) || hi <= kept[j].1);
+        if inside && !whole {
+            partial += 1;
+        } else if live
+            && !inside
+            && j < kept.len()
+            && kept[j].0 < hi
+            && live_key.contains_key(&(kept[j].0, kept[j].1))
+        {
+            partial += 1;
+        }
+        of.push(whole.then_some(j as u32));
     }
+    let keys = kept
+        .iter()
+        .map(|s| live_key.get(&(s.0, s.1)).copied())
+        .collect();
     Ok(PCut {
         leaves,
         of,
+        keys,
+        partial,
         spans: kept,
         instrs: n,
         straddle,
@@ -2050,8 +2196,9 @@ fn assemble(
             }
             None => {
                 open = None;
-                let per: Vec<(u128, &[u64])> =
-                    (c.lo..c.hi).map(|k| (fl.bodies[k], fl.words_of(k))).collect();
+                let per: Vec<(u128, &[u64])> = (c.lo..c.hi)
+                    .map(|k| (fl.bodies[k], fl.words_of(k)))
+                    .collect();
                 for e in affine_runs(&per, |p| p.0, |p| p.1) {
                     let l = c.lo + e.first_seg;
                     let a = fl.off[l] as usize;
