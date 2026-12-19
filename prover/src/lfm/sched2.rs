@@ -21,6 +21,8 @@
 #![allow(dead_code, clippy::type_complexity, clippy::too_many_arguments)]
 
 use std::collections::HashMap;
+
+use crate::lfm::designb_host::{FactsMap, RomMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -2964,8 +2966,8 @@ pub(crate) fn schedule_entries(
     workers: usize,
     st: &mut Stats,
     units_with: Option<(
-        &HashMap<u128, Arc<Body>>,
-        &HashMap<u128, super::verify::Facts>,
+        &RomMap,
+        &FactsMap,
         &units::PrepCache,
     )>,
 ) -> Result<EntryWalk, String> {
@@ -3636,9 +3638,9 @@ pub(crate) fn schedule_plan(
     let (entries, pages) = if with_pages {
         let t = Instant::now();
         let (entries, _, _) = entries_of(&flats);
-        let romv: HashMap<u128, Arc<Body>> = {
+        let romv: RomMap = {
             let r = ctx.rom.lock().unwrap();
-            let mut m = HashMap::new();
+            let mut m = RomMap::default();
             for e in &entries {
                 if let std::collections::hash_map::Entry::Vacant(v) = m.entry(e.body) {
                     v.insert(r[&e.body].clone().ok_or("a used body is not held")?);
@@ -4481,7 +4483,7 @@ mod tests {
     ) -> (usize, usize, String) {
         let (entries, seg_body, _) = entries_of(v2);
         let romg = rom.lock().unwrap();
-        let romv: HashMap<u128, Arc<Body>> = entries
+        let romv: RomMap = entries
             .iter()
             .map(|e| (e.body, romg[&e.body].clone().expect("a used body is held")))
             .collect();
@@ -4525,7 +4527,7 @@ mod tests {
             })
             .collect();
         let widths: Vec<usize> = (0..NUM_CHIPS).map(|c| real[c].width).collect();
-        let eval_all = |pages: &[Vec<Page>], entries: &[Entry], romv: &HashMap<u128, Arc<Body>>| {
+        let eval_all = |pages: &[Vec<Page>], entries: &[Entry], romv: &RomMap| {
             (0..NUM_CHIPS)
                 .into_par_iter()
                 .map(|c| {

@@ -29,6 +29,8 @@
 )]
 
 use std::collections::HashMap;
+
+pub(crate) use verify::FactsMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -128,6 +130,10 @@ fn kinds(seg: &[Instr]) -> String {
 fn canon(x: &FE) -> u64 {
     GoldilocksField::canonical(x.value())
 }
+
+/// The ROM by template digest. Probed per entry; any walk over it is in hash order, which was
+/// already random per process, so the seeded folded multiply moves no output.
+pub(crate) type RomMap = crate::lfm::builder::WordMap<u128, Arc<Body>>;
 
 /// One body of the ROM: per chip, its rows' template (row-major), a constant per cell and the word
 /// the cell adds (`NONE` for a constant cell).
@@ -1619,7 +1625,7 @@ fn bits_desc(r: usize) -> Vec<(usize, usize)> {
 }
 
 /// Every chip's pages, largest first (each page aligned to its size).
-fn layout(entries: &[Entry], rom: &HashMap<u128, Arc<Body>>) -> Vec<Vec<Page>> {
+fn layout(entries: &[Entry], rom: &RomMap) -> Vec<Vec<Page>> {
     let bodies: Vec<&Body> = entries.iter().map(|e| &*rom[&e.body]).collect();
     (0..NUM_CHIPS)
         .into_par_iter()
@@ -1961,7 +1967,7 @@ pub(crate) fn affine_runs_v2<T: Sync>(
 pub(crate) fn layout_v2_entries(
     entries: &[Entry],
     units: &[(usize, usize)],
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
 ) -> Result<Vec<Vec<Page>>, String> {
     // Each unit's entries `ea..eb`; the outer items in program order.
     let rows_of = |e: &Entry| -> Result<[u64; NUM_CHIPS], String> {
@@ -2174,13 +2180,14 @@ fn eval_chip(
     c: usize,
     entries: &[Entry],
     pages: &[Page],
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     r: &[FEE],
     width: usize,
 ) -> Vec<FEE> {
     let n = r.len();
     // Group pages by piece (body, start, d).
-    let mut keys: HashMap<(u128, u32, u8), Vec<usize>> = HashMap::new();
+    // The pieces' order is free: each one's sum is added into `out` (field addition commutes).
+    let mut keys: crate::lfm::builder::WordMap<(u128, u32, u8), Vec<usize>> = Default::default();
     for (pi, p) in pages.iter().enumerate() {
         keys.entry((entries[p.e as usize].body, p.start, p.d))
             .or_default()
@@ -2335,7 +2342,7 @@ fn reference_chip(
 /// them). Real rows only; padding rows stay where they are.
 pub(crate) fn page_order(
     entries: &[Entry],
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     pages: &[Vec<Page>],
     seg_body: &[u128],
 ) -> Vec<Vec<u32>> {
@@ -2846,7 +2853,7 @@ pub(crate) fn page_program(
     program.instrs = instrs;
     let sched_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let romv: HashMap<u128, Arc<Body>> = rom
+    let romv: RomMap = rom
         .into_inner()
         .unwrap()
         .into_iter()
@@ -3176,7 +3183,7 @@ fn pct(v: &mut [f64], q: f64) -> f64 {
 /// A level's evaluation, prepared: the bodies it uses, its entries, its pages and one point per
 /// chip ([`eval_job`]); [`eval_jobs`] evaluates several levels at once on the caller's pool.
 pub(crate) struct EvalJob {
-    romv: HashMap<u128, Arc<Body>>,
+    romv: RomMap,
     entries: Vec<Entry>,
     pages: Vec<Vec<Page>>,
     points: Vec<Vec<FEE>>,
@@ -3185,7 +3192,7 @@ pub(crate) struct EvalJob {
 
 pub(crate) fn eval_job(d: &Derived, rom: &Rom, seed: u64) -> EvalJob {
     let romg = rom.lock().unwrap();
-    let romv: HashMap<u128, Arc<Body>> = d
+    let romv: RomMap = d
         .sched
         .entries
         .iter()
@@ -3364,7 +3371,7 @@ pub(crate) mod tests {
     ) -> Out {
         let heavy = gate.read().unwrap();
         let romg = rom.lock().unwrap();
-        let romv: HashMap<u128, Arc<Body>> = d
+        let romv: RomMap = d
             .sched
             .entries
             .iter()
@@ -3409,7 +3416,7 @@ pub(crate) mod tests {
             })
             .collect();
         let widths: Vec<usize> = (0..NUM_CHIPS).map(|c| real[c].width).collect();
-        let eval_all = |pages: &[Vec<Page>], entries: &[Entry], romv: &HashMap<u128, Arc<Body>>| {
+        let eval_all = |pages: &[Vec<Page>], entries: &[Entry], romv: &RomMap| {
             (0..NUM_CHIPS)
                 .into_par_iter()
                 .map(|c| {
@@ -3740,7 +3747,7 @@ pub(crate) mod tests {
             let st = statement_of(std::path::Path::new(proof));
             let d = schedule_of(&elf, &st, &rom, &mask, false).expect("schedule_of");
             let romg = rom.lock().unwrap();
-            let romv: HashMap<u128, Arc<Body>> = d
+            let romv: RomMap = d
                 .sched
                 .seg_body
                 .iter()
@@ -5802,7 +5809,7 @@ mod release_rule_tests {
             }
             let seg_rows: Vec<[u32; NUM_CHIPS]> =
                 per.iter().map(|p| tpl_rows[(p.0 - 100) as usize]).collect();
-            let rom: HashMap<u128, Arc<Body>> = (0..n_tpl)
+            let rom: RomMap = (0..n_tpl)
                 .map(|i| (100 + i as u128, Arc::new(Body::rows_only(tpl_rows[i]))))
                 .collect();
             let want = page_order_v2(&per, |p| p.0, |p| &p.1, &seg_rows, &units).unwrap();

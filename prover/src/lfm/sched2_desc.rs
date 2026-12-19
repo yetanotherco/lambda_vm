@@ -422,7 +422,7 @@ fn tmpl_leaves(ar: &Arena, i: u32, lane_at: u32, extra: &mut Vec<i64>, t: &mut T
 }
 
 /// The template of a unit (`kids`), its rows per chip from the ROM.
-fn tmpl_of(ar: &Arena, kids: &[u32], rom: &HashMap<u128, Arc<Body>>) -> Tmpl {
+fn tmpl_of(ar: &Arena, kids: &[u32], rom: &RomMap) -> Tmpl {
     let nl: usize = kids.iter().map(|k| ar.nodes[*k as usize].nl).sum();
     let mut t = Tmpl {
         bodies: Vec::new(),
@@ -580,7 +580,7 @@ struct TSums {
 /// Template `t`'s piece (`start`, `d`) of chip `c` at `eqd` (the low `d` coordinates' eq table).
 fn tmpl_sums(
     t: &Tmpl,
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     c: usize,
     start: usize,
     d: usize,
@@ -637,7 +637,7 @@ fn eval_desc(
     items: &[It],
     tmpls: &[Tmpl],
     pages: &[super::super::Page],
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     r: &[FEE],
     w: usize,
     ph: &mut [f64; 3],
@@ -746,7 +746,7 @@ fn eval_rel(
     tmpls: &[Tmpl],
     reds: &[Red],
     pages: &[super::super::Page],
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     r: &[FEE],
     w: usize,
     ph: &mut [f64; 3],
@@ -900,7 +900,7 @@ fn reference(
     tmpls: &[Tmpl],
     pages: &[super::super::Page],
     per: &[(u128, &[u64])],
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     r: &[FEE],
     w: usize,
 ) -> Vec<FEE> {
@@ -1075,7 +1075,7 @@ fn desc1t() {
             let flats = expand_parts(&parts, workers, &mut st2);
             (parts, flats, st.keys)
         });
-        let romv: HashMap<u128, Arc<Body>> = rom
+        let romv: RomMap = rom
             .lock()
             .unwrap()
             .iter()

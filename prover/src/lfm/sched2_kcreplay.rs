@@ -189,7 +189,7 @@ fn fit(vals: &[(u64, [i128; 4])]) -> LitR {
 fn freeze(
     rec: &Arc<GroupRec>,
     slot_rec: &[LitR],
-    romv: &HashMap<u128, Arc<Body>>,
+    romv: &RomMap,
     pmax: usize,
 ) -> Result<RawMacro, String> {
     // Leaves in recipe form.
@@ -1182,7 +1182,7 @@ fn kcreplay() {
         );
     }
     // 2. Freeze every K / C macro whose key the training saw (outside the timer).
-    let romv: HashMap<u128, Arc<Body>> = rom
+    let romv: RomMap = rom
         .lock()
         .unwrap()
         .iter()

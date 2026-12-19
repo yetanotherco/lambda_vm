@@ -13,7 +13,11 @@
 //! product. Exactness: every recipe's integer value lies in `[0, 2^64)` (checked per record and
 //! per instance), so the field value of each word is the integer one, as the flat evaluator's.
 
-use super::super::verify::{Facts, Prog, covers, prog};
+use crate::lfm::builder::WordMap;
+use crate::lfm::designb_host::{FactsMap, RomMap};
+#[cfg(test)]
+use super::super::verify::Facts;
+use super::super::verify::{Prog, covers, prog};
 use super::super::{
     Item, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip, piece_sums,
 };
@@ -65,8 +69,8 @@ impl Prep {
     /// memory premises by `facts` ([`PremPlan::of`]).
     pub(crate) fn of(
         rec: &GroupRec,
-        rom: &HashMap<u128, Arc<Body>>,
-        facts: &HashMap<u128, Facts>,
+        rom: &RomMap,
+        facts: &FactsMap,
     ) -> Result<Self, String> {
         let br = body_runs(
             rec.runs
@@ -223,7 +227,7 @@ fn push_prog(progs: &mut Vec<Prog>, p: Prog) {
 
 impl PremPlan {
     /// The record's own premises, refused by name (leaf indices inside the record).
-    pub(crate) fn of(rec: &GroupRec, facts: &HashMap<u128, Facts>) -> Result<Self, String> {
+    pub(crate) fn of(rec: &GroupRec, facts: &FactsMap) -> Result<Self, String> {
         let w0 = super::super::W_EXT0 as usize;
         let wl = super::super::W_LOCAL as usize;
         let mut progs: Vec<Prog> = Vec::new();
@@ -895,7 +899,7 @@ impl V2 {
     /// as they are; each unit's runs of such a template at its interface, a run whose recipes
     /// all resolve affinely as one entry ([`super::resolve_run`]), else leaf by leaf
     /// ([`super::leaf_words`], its literal lanes from the run's first lane).
-    pub(crate) fn b3l_entries(&self, rom: &HashMap<u128, Arc<Body>>) -> Result<Vec<Entry>, String> {
+    pub(crate) fn b3l_entries(&self, rom: &RomMap) -> Result<Vec<Entry>, String> {
         let parts = self.parts.as_ref().ok_or("the units hold no walk")?;
         let b3 = compiler::chip::B3L;
         let has = |h: &u128| rom.get(h).is_some_and(|b| b.rows[b3] > 0);
@@ -1038,8 +1042,8 @@ pub(crate) type PrepCache = Mutex<HashMap<usize, (Arc<GroupRec>, Arc<Prep>)>>;
 /// every instance); an emitted group's record is its own and is not cached.
 pub(crate) fn v2_of(
     parts: &WalkParts,
-    rom: &HashMap<u128, Arc<Body>>,
-    facts: &HashMap<u128, Facts>,
+    rom: &RomMap,
+    facts: &FactsMap,
     cache: &PrepCache,
 ) -> Result<V2, String> {
     let preps: Vec<Arc<Prep>> = parts
@@ -1146,7 +1150,7 @@ fn phase(i: usize, t0: Instant) {
 /// record and piece, at this point).
 pub(crate) fn eval_v2(
     v: &V2,
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     c: usize,
     pages: &[Page],
     r: &[FEE],
@@ -1160,7 +1164,7 @@ pub(crate) fn eval_v2(
     phase(0, t0);
     let t0 = Instant::now();
     // The distinct (record, piece) keys and each one's inner pages.
-    let mut keys: HashMap<(usize, u32, u8), usize> = HashMap::new();
+    let mut keys: WordMap<(usize, u32, u8), usize> = WordMap::default();
     let mut key_list: Vec<(usize, u32, u8, usize)> = Vec::new();
     let mut of_page: Vec<usize> = Vec::with_capacity(unit_pages.len());
     for p in &unit_pages {
@@ -1197,11 +1201,11 @@ pub(crate) fn eval_v2(
     let mut dds: Vec<usize> = pk.iter().map(|k| k.2 as usize).collect();
     dds.sort_unstable();
     dds.dedup();
-    let eqd: HashMap<usize, Vec<FEE>> = dds
+    let eqd: WordMap<usize, Vec<FEE>> = dds
         .par_iter()
         .map(|&dd| (dd, multilinear::eq::eq_evals(&r[n - dd..])))
         .collect();
-    let ps: HashMap<(u128, u32, u8), PieceSums> = pk
+    let ps: WordMap<(u128, u32, u8), PieceSums> = pk
         .par_iter()
         .map(|&(body, st, dd)| {
             (
@@ -1336,7 +1340,7 @@ mod tests {
         let with_ref = !std::env::var("L3_REF").is_ok_and(|v| v == "0");
         let mask = mult_mask();
         let loaded = load_rom(&std::env::var("L3_ROM").expect("L3_ROM")).expect("the ROM");
-        let romv: HashMap<u128, Arc<Body>> = loaded
+        let romv: RomMap = loaded
             .iter()
             .filter_map(|(h, b)| b.as_ref().map(|b| (*h, Arc::clone(b))))
             .collect();
@@ -1356,7 +1360,7 @@ mod tests {
         let memo: Memo = Mutex::new(held);
         let scratch = Mutex::new(Vec::new());
         let cache: PrepCache = Mutex::new(HashMap::new());
-        let facts: HashMap<u128, Facts> = romv.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
+        let facts: FactsMap = romv.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
@@ -1639,7 +1643,7 @@ mod tests {
     const RB: u128 = 12; // reads word 3 for 2 cells, writes [base, base + 1)
 
     fn key2() -> super::super::super::verify::ReleaseKey {
-        let mut rom = HashMap::new();
+        let mut rom = RomMap::default();
         rom.insert(WB, Arc::new(body1(&[(0, 0), (1, 0)], 3)));
         rom.insert(RB, Arc::new(body1(&[(0, 3), (1, 3), (0, 0)], 4)));
         let facts = rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();

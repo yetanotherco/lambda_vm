@@ -24,7 +24,7 @@ use rayon::prelude::*;
 
 use super::super::pieces::{LevelFrame, fixed_sums};
 use super::super::wlfm::{ProgramRows, TableRows, TableSource, WlfmArtifacts};
-use super::{Body, Entry, NONE, NUM_CHIPS, Page, compiler};
+use super::{Body, Entry, RomMap, NONE, NUM_CHIPS, Page, compiler};
 use crate::tables::types::{FE, FEE};
 
 /// The environment variable that names the release key's level-1 ROM file (`DBROM002`).
@@ -153,9 +153,9 @@ fn rom_pin_holds(path: &str, digest: &[u8; 32], pin: Option<[u8; 32]>) -> Result
 
 /// The release key's level-1 part: every body by its template id.
 pub(crate) struct ReleaseKey {
-    pub(crate) rom: HashMap<u128, Arc<Body>>,
+    pub(crate) rom: RomMap,
     /// Each body's address facts ([`Facts`]), for the schedule's memory premises.
-    pub(crate) facts: HashMap<u128, Facts>,
+    pub(crate) facts: FactsMap,
     /// BLAKE3 of the file as read and parsed: the verifier key's ROM pin is held to it
     /// ([`check_rom_pin`]).
     pub(crate) file_digest: [u8; 32],
@@ -200,7 +200,7 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
 /// not rows times width, a cell whose word is past the body's words, a body stored under an id
 /// that is not its template's ([`super::body_id`]), bodies out of positional order and a digest
 /// that differs from the one recomputed ([`super::rom_digest_of`]).
-pub(crate) fn parse_rom(d: &[u8]) -> Result<HashMap<u128, Arc<Body>>, String> {
+pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> {
         let s = d
@@ -216,7 +216,7 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<HashMap<u128, Arc<Body>>, String> {
     let u32_ = |s: &[u8]| u32::from_le_bytes(s.try_into().expect("4 bytes"));
     let u64_ = |s: &[u8]| u64::from_le_bytes(s.try_into().expect("8 bytes"));
     let n = u64_(take(8)?) as usize;
-    let mut rom = HashMap::with_capacity(n.min(1 << 20));
+    let mut rom = RomMap::with_capacity_and_hasher(n.min(1 << 20), Default::default());
     let mut order = Vec::with_capacity(n.min(1 << 20));
     for b in 0..n {
         let h = u128::from_le_bytes(take(16)?.try_into().expect("16 bytes"));
@@ -289,6 +289,9 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<HashMap<u128, Arc<Body>>, String> {
     }
     Ok(rom)
 }
+
+/// [`Facts`] by template digest (probed only).
+pub(crate) type FactsMap = crate::lfm::builder::WordMap<u128, Facts>;
 
 /// What the memory premises read of a body: the extent of its own writes and of each outside
 /// run it reads. A body's own cells are its writes' addresses ([`super::relocate`]: an address is
@@ -980,7 +983,7 @@ fn units_items(v: &Units) -> &[super::Item] {
 #[cfg(feature = "canon-tiers")]
 fn units_eval(
     v: &Units,
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     c: usize,
     pages: &[Page],
     r: &[FEE],
@@ -991,7 +994,7 @@ fn units_eval(
 #[cfg(not(feature = "canon-tiers"))]
 fn units_eval(
     v: &Units,
-    _: &HashMap<u128, Arc<Body>>,
+    _: &RomMap,
     _: usize,
     _: &[Page],
     _: &[FEE],
@@ -1002,11 +1005,11 @@ fn units_eval(
 
 /// The leaves holding B3L rows, in program order, as entries.
 #[cfg(feature = "canon-tiers")]
-fn units_b3l(v: &Units, rom: &HashMap<u128, Arc<Body>>) -> Result<Vec<Entry>, String> {
+fn units_b3l(v: &Units, rom: &RomMap) -> Result<Vec<Entry>, String> {
     v.b3l_entries(rom)
 }
 #[cfg(not(feature = "canon-tiers"))]
-fn units_b3l(v: &Units, _: &HashMap<u128, Arc<Body>>) -> Result<Vec<Entry>, String> {
+fn units_b3l(v: &Units, _: &RomMap) -> Result<Vec<Entry>, String> {
     match *v {}
 }
 
@@ -2155,7 +2158,7 @@ mod tests {
     const R: u128 = 2; // reads word 3 + 0, word 3 + 1; writes base + 0
 
     fn key() -> ReleaseKey {
-        let mut rom = HashMap::new();
+        let mut rom = RomMap::default();
         rom.insert(W, Arc::new(body(&[(0, 0), (1, 0), (7, NONE)], 3)));
         rom.insert(R, Arc::new(body(&[(0, 3), (1, 3), (0, 0)], 4)));
         let facts = rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
