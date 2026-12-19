@@ -1882,7 +1882,14 @@ fn check_range_compression(
         let key = super::designb_host::verify::release_key()?;
         #[cfg(feature = "blake2b-320")]
         let key: Option<std::convert::Infallible> = None;
-        for (leaf, points) in points.iter().take(map.num_leaves()).enumerate() {
+        // One leaf: its shape, its digest words and its child. With the release key the leaves are
+        // derived concurrently, each on a thread of its own (its stamps replayed in leaf order); else
+        // one after another.
+        let derive_leaf = |leaf: usize,
+                           points: &[Vec<crate::tables::types::FEE>],
+                           lap: &mut super::verify_stamps::Lap|
+         -> Result<(Vec<super::LfmWord>, WlfmChild), String> {
+            let mut words = Vec::new();
             let name = format!("range leaf {leaf}");
             let level = levels::PiecesLevel {
                 of: PartsOf::Leaf(leaf),
@@ -1900,7 +1907,7 @@ fn check_range_compression(
             let build = match key {
                 #[cfg(not(feature = "blake2b-320"))]
                 Some(key) => {
-                    let keyed = levels::keyed_shape(&plan, key, level, points, true, &mut lap)
+                    let keyed = levels::keyed_shape(&plan, key, level, points, true, lap)
                         .map_err(|error| format!("range leaf {leaf}: {error}"))?;
                     // `DBV_RANGE_COUNT=check` (gate diagnostic): the count pass run too, its rows
                     // by chip held to the schedule's.
@@ -1916,18 +1923,18 @@ fn check_range_compression(
                             },
                             points,
                             true,
-                            &mut lap,
+                            lap,
                         )?;
                         if counted.rows.real != keyed.rows.real {
                             return Err(format!(
                                 "range leaf {leaf}: the schedule's rows by chip {:?} are not the \
-                                 count pass's {:?}",
+                                     count pass's {:?}",
                                 keyed.rows.real, counted.rows.real
                             ));
                         }
                         eprintln!("DBV RANGE COUNT leaf {leaf}: EQUAL {:?}", keyed.rows.real);
                     }
-                    digests.extend(
+                    words.extend(
                         range_leaf_from_keyed(&plan, key, leaf, &keyed)
                             .map_err(|error| format!("range leaf {leaf}: {error}"))?,
                     );
@@ -1936,17 +1943,17 @@ fn check_range_compression(
                 #[cfg(feature = "blake2b-320")]
                 Some(never) => match never {},
                 None => {
-                    let shape = levels::shape_in_pieces(&plan, level, points, true, &mut lap)
+                    let shape = levels::shape_in_pieces(&plan, level, points, true, lap)
                         .map_err(|error| format!("range leaf {leaf}: {error}"))?;
                     let ((build, tables, values), expanded) =
-                        levels::fold_in_pieces(&plan, shape, &mut lap)
+                        levels::fold_in_pieces(&plan, shape, lap)
                             .map_err(|error| format!("range leaf {leaf}: {error}"))?;
                     // The leaf's digest from the whole PAGED leaf; the pieces fold above runs
                     // for its checks and its values are unused.
                     #[cfg(not(feature = "blake2b-320"))]
                     {
                         let _ = (&tables, &values);
-                        digests.extend(paged_leaf_digest(
+                        words.extend(paged_leaf_digest(
                             &plan,
                             leaf,
                             bounds.leaves[leaf],
@@ -1955,7 +1962,7 @@ fn check_range_compression(
                     }
                     // A BLAKE2b-320 build pages no leaf: the pieces fold's values are the digest's.
                     #[cfg(feature = "blake2b-320")]
-                    digests.extend(super::wlfm::digest_of_values(
+                    words.extend(super::wlfm::digest_of_values(
                         &build.artifacts,
                         &tables,
                         &expanded,
@@ -1964,9 +1971,68 @@ fn check_range_compression(
                     build
                 }
             };
-            children.push(leaf_child(&plan, &build));
+            let child = leaf_child(&plan, &build);
             drop(build);
             lap.stamp(&format!("range check leaf {leaf} digest"));
+            Ok((words, child))
+        };
+        let leaf_points: Vec<_> = points.iter().take(map.num_leaves()).enumerate().collect();
+        let derived: Vec<Result<(Vec<super::LfmWord>, WlfmChild), String>> =
+            if key.is_some() && leaf_points.len() > 1 {
+                let armed = super::verify_stamps::armed();
+                let t = Instant::now();
+                let out: Vec<_> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = leaf_points
+                        .iter()
+                        .map(|&(leaf, points)| {
+                            let derive_leaf = &derive_leaf;
+                            scope.spawn(move || {
+                                let run = || {
+                                    let mut lap = super::verify_stamps::Lap::start();
+                                    derive_leaf(leaf, points, &mut lap)
+                                };
+                                if armed {
+                                    super::verify_stamps::record_with_census(run)
+                                } else {
+                                    (run(), Vec::new(), Vec::new())
+                                }
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                (
+                                    Err("a range leaf's derivation panicked".to_string()),
+                                    Vec::new(),
+                                    Vec::new(),
+                                )
+                            })
+                        })
+                        .collect()
+                });
+                let mut results = Vec::with_capacity(out.len());
+                for (verdict, stamps, census) in out {
+                    super::verify_stamps::replay(stamps, census);
+                    results.push(verdict);
+                }
+                lap.take();
+                super::verify_stamps::stamp_part(
+                    "range leaves concurrently (wall)",
+                    t.elapsed().as_secs_f64(),
+                );
+                results
+            } else {
+                leaf_points
+                    .iter()
+                    .map(|&(leaf, points)| derive_leaf(leaf, points, &mut lap))
+                    .collect()
+            };
+        for d in derived {
+            let (words, child) = d?;
+            digests.extend(words);
+            children.push(child);
         }
         let last = compression.last();
         let stop = compression.stop();
