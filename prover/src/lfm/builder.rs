@@ -725,6 +725,8 @@ impl LfmBuilder {
 
     #[track_caller]
     fn word_const(&mut self, value: LfmWord) -> Addr {
+        #[cfg(test)]
+        census_hook::lit_site(std::panic::Location::caller(), 0);
         let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
         if let Some(&addr) = self.const_pool.get(&key) {
             #[cfg(test)]
@@ -796,7 +798,10 @@ impl LfmBuilder {
 
     /// One fresh constant row of `value`, outside the pool (two rows may hold
     /// one value; addresses are what is unique).
+    #[cfg_attr(test, track_caller)]
     fn word_fresh(&mut self, value: LfmWord) -> Addr {
+        #[cfg(test)]
+        census_hook::lit_site(std::panic::Location::caller(), 1);
         let out = self.alloc();
         // Noted before the push: a counting or folding builder may hand the
         // chunk this row closes over at once.
@@ -1641,6 +1646,23 @@ pub(crate) mod census_hook {
             RefCell::new(std::collections::HashMap::new());
         /// Census notes: (instruction position, text), e.g. a table term's shape.
         pub(crate) static NOTES: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+    }
+    /// kcsound probe: per literal call site, while set, its requests: (file, line, kind) with
+    /// kind 0 a pooled constant request, 1 a fresh literal row, 2 absorbed constant bytes.
+    #[cfg(test)]
+    pub(crate) type LitSites = std::collections::HashMap<(&'static str, u32, u8), u64>;
+    #[cfg(test)]
+    thread_local! {
+        pub(crate) static LIT_SITES: RefCell<Option<LitSites>> = const { RefCell::new(None) };
+    }
+    /// kcsound probe: one literal request at `at` ([`LIT_SITES`]).
+    #[cfg(test)]
+    pub(crate) fn lit_site(at: &'static std::panic::Location<'static>, kind: u8) {
+        LIT_SITES.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut() {
+                *m.entry((at.file(), at.line(), kind)).or_default() += 1;
+            }
+        });
     }
     #[inline(always)]
     pub(crate) fn note(_f: impl FnOnce() -> String) {

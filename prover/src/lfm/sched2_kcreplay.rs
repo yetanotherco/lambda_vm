@@ -599,6 +599,16 @@ fn kcreplay() {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
+    // Stage 0's capture arm: today's verifier path (each K / C / E group whose key a release macro
+    // holds takes a stripped run of its own emitter, its literal lanes captured, its structural
+    // stream digest held to the macro's: `capture_fits`), on a memo holding the macros only.
+    let memo_cap: Memo = Mutex::new(
+        macros
+            .recs
+            .iter()
+            .map(|(k, r)| (k.clone(), MemoState::Confirmed(Arc::clone(r))))
+            .collect(),
+    );
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build()
@@ -619,6 +629,10 @@ fn kcreplay() {
         keys: Vec<String>,
         classes: Vec<char>,
         groups: Vec<usize>,
+        /// The capture arm's walk and its leaves (stage 0), its captured / misfit / stream misfit counts.
+        cap_parts: WalkParts,
+        cap_flats: Vec<Flat>,
+        cap_st: [usize; 3],
     }
     let relabel_leaf: Option<usize> = std::env::var("KC_RELABEL").ok().and_then(|v| v.parse().ok());
     let train_leaf: Option<usize> =
@@ -702,6 +716,26 @@ fn kcreplay() {
                 let flats = expand_parts(&parts, workers, &mut st2);
                 (parts, flats, st.keys)
             });
+            let ctx_cap = Ctx {
+                rom: &rom,
+                dmap: &dmap,
+                memo: &memo_cap,
+                mask: &mask,
+                table,
+                scratch: &scratch,
+                learn: false,
+                lean: false,
+                disk: Disk::None,
+                capture: true,
+            };
+            let (cap_parts, cap_flats, cap_st) = pool.install(|| {
+                SHAPES.with(|s| s.set(Some(table)));
+                let mut st = Stats::default();
+                let parts = walk_parts(&ctx_cap, &plan, of, workers, &mut st).expect("capture walk");
+                let mut st2 = Stats::default();
+                let flats = expand_parts(&parts, workers, &mut st2);
+                (parts, flats, [st.captured, st.capture_mismatch, st.stream_mismatch])
+            });
             // Classes by the key's table families (K: KECCAK_RND / LOCAL_BYTES only, C: CPU only);
             // on a closed block held to the plan's own classes.
             let classes: Vec<char> = keys
@@ -739,6 +773,9 @@ fn kcreplay() {
                 keys,
                 classes,
                 groups,
+                cap_parts,
+                cap_flats,
+                cap_st,
             });
         }
         v
@@ -780,6 +817,7 @@ fn kcreplay() {
     let derive = std::env::var("KC_DERIVE").is_ok_and(|v| v == "1");
     let mut dlits: Vec<DLit> = Vec::new();
     let mut derived_rec: HashMap<String, Vec<LitR>> = HashMap::new();
+    let mut lit_sites: HashMap<char, hook::LitSites> = HashMap::new();
     if derive {
         const M: u64 = 0x8877_6655_4433_2211;
         const ADD: u64 = 1 << 12;
@@ -795,7 +833,7 @@ fn kcreplay() {
                         continue;
                     }
                     let g = o.groups[i];
-                    let cap = |plan: &WhirBlockPlan, ol: Option<u64>, of_: Option<u64>| -> Vec<u64> {
+                    let cap_s = |plan: &WhirBlockPlan, ol: Option<u64>, of_: Option<u64>| -> (Vec<u64>, hook::LitSites) {
                         pool1.install(|| {
                             use super::super::super::super::whir_block::s2::SHAPES;
                             SHAPES.with(|s| s.set(Some(o.table)));
@@ -809,6 +847,8 @@ fn kcreplay() {
                             b.resume_at(first, 0, &[]).unwrap();
                             hook::STRIP.with(|x| x.set(true));
                             hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                            // The probe: only the group's own body (the front is not the template's).
+                            hook::LIT_SITES.with(|m| *m.borrow_mut() = Some(Default::default()));
                             let mut at2 = 0u32;
                             let r = plan.s2_emit_group(&mut b, &fr, g, &mut at2);
                             hook::STRIP.with(|x| x.set(false));
@@ -817,10 +857,19 @@ fn kcreplay() {
                             hook::OVR_FORK.with(|x| x.set(None));
                             r.expect("stripped run");
                             let _ = b.seal();
-                            v
+                            let sites = hook::LIT_SITES.with(|m| m.borrow_mut().take()).unwrap_or_default();
+                            (v, sites)
                         })
                     };
-                    let v0 = cap(&o.plan, None, None);
+                    let cap = |plan: &WhirBlockPlan, ol: Option<u64>, of_: Option<u64>| cap_s(plan, ol, of_).0;
+                    let (v0, sites0) = cap_s(&o.plan, None, None);
+                    // The stage-2 probe: the literal call sites this K / C key's body reaches.
+                    {
+                        let e = lit_sites.entry(o.classes[i]).or_default();
+                        for (k, n) in sites0 {
+                            *e.entry(k).or_default() += n;
+                        }
+                    }
                     let n = macros.recs[&o.keys[i]].slot_words();
                     assert_eq!(v0.len(), n, "the stripped run's literal lanes are the macro's");
                     let (l1, l0) = (cap(&o.plan, Some(M), None), cap(&o.plan, Some(0), None));
@@ -971,6 +1020,24 @@ fn kcreplay() {
             }
             std::fs::write(&path, out).expect("write the derived table");
             println!("KC derive: table written to {path}");
+        }
+        // The stage-2 probe's dynamic half: every literal call site a K / C body reached, by file.
+        for (c, m) in &lit_sites {
+            let mut by_file: std::collections::BTreeMap<&str, (usize, u64)> = Default::default();
+            let mut all: Vec<_> = m.iter().collect();
+            all.sort();
+            for ((f, l, kind), n) in &all {
+                let e = by_file.entry(f).or_default();
+                e.0 += 1;
+                e.1 += **n;
+                println!("KC LITSITE {c} {f}:{l} kind {kind} requests {n}");
+            }
+            let lines: std::collections::BTreeSet<(&str, u32)> = m.keys().map(|(f, l, _)| (*f, *l)).collect();
+            println!(
+                "KC LITSITES {c}: {} distinct call sites (file:line), by file {:?}",
+                lines.len(),
+                by_file
+            );
         }
         println!(
             "KC derive: {} keys, {} derived recipes in {:.0} ms (outside the timer; no training)",
@@ -1330,6 +1397,8 @@ fn kcreplay() {
         }
         let mut first_bad: Vec<String> = Vec::new();
         let mut oi = 0usize;
+        // Stage 0: each replayed group's expanded leaves, for the premises arm.
+        let mut replay_leaves: HashMap<usize, Vec<(u128, Vec<u64>)>> = HashMap::new();
         for &(i, first, cnt, f, b3, b2) in &out.gitems {
             let og = &o.parts.groups[i];
             let fz = &frozen[&o.keys[i]];
@@ -1369,6 +1438,7 @@ fn kcreplay() {
                 expand_item(t, &freds[it.tmpl], it.n, &it.red, &it.delta, &mut ex);
             }
             let fl = &o.flats[i + 1];
+            replay_leaves.insert(i, ex.clone());
             // The oracle's literal positions (Slot recipes) per word.
             let mut lit_pos: Vec<bool> = Vec::with_capacity(fl.words.len());
             for r in &og.rec.runs {
@@ -1437,6 +1507,163 @@ fn kcreplay() {
         );
         for s in first_bad.iter().take(20) {
             println!("KC {block} BAD {s}");
+        }
+        // Stage 0, the capture arm (today's verifier path) against the oracle, per K / C group:
+        // captured or not, structure (bodies, every non-literal word), literal lanes, ordered
+        // outputs, bases and sizes, compared separately.
+        {
+            let (mut hit, mut miss, mut st_eq, mut st_df, mut li_eq, mut li_df) =
+                (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+            let (mut out_eq, mut out_df, mut sz_eq, mut sz_df, mut cr_eq, mut cr_df) =
+                (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+            let mut bad: Vec<String> = Vec::new();
+            for i in 0..ng {
+                if !is_kc[i] {
+                    continue;
+                }
+                let og = &o.parts.groups[i];
+                let cg = &o.cap_parts.groups[i];
+                if cg.cap.is_some() {
+                    hit += 1;
+                } else {
+                    miss += 1;
+                }
+                if (cg.f, cg.b3, cg.b2, cg.rec.addrs, cg.rec.b3, cg.rec.b2)
+                    == (og.f, og.b3, og.b2, og.rec.addrs, og.rec.b3, og.rec.b2)
+                {
+                    sz_eq += 1;
+                } else {
+                    sz_df += 1;
+                    bad.push(format!("group {i}: capture bases or sizes differ"));
+                }
+                let co: Vec<(u64, u64)> =
+                    cg.rec.outputs.iter().map(|&(n, d)| (cg.f + n, cg.f + d)).collect();
+                let oo: Vec<(u64, u64)> =
+                    og.rec.outputs.iter().map(|&(n, d)| (og.f + n, og.f + d)).collect();
+                if co == oo {
+                    out_eq += 1;
+                } else {
+                    out_df += 1;
+                    bad.push(format!("group {i}: capture outputs differ"));
+                }
+                if cg.rec.runs == og.rec.runs
+                    && cg.rec.unread == og.rec.unread
+                    && cg.rec.front_reads == og.rec.front_reads
+                {
+                    cr_eq += 1;
+                } else {
+                    cr_df += 1;
+                }
+                let (cf, fl) = (&o.cap_flats[i + 1], &o.flats[i + 1]);
+                let mut lit_pos: Vec<bool> = Vec::with_capacity(fl.words.len());
+                for r in &og.rec.runs {
+                    for _ in 0..r.count {
+                        for x in &r.base {
+                            lit_pos.push(matches!(x, Rc::Slot(_)));
+                        }
+                    }
+                }
+                if cf.len() != fl.len() {
+                    st_df += 1;
+                    bad.push(format!("group {i}: capture {} leaves vs {}", cf.len(), fl.len()));
+                    continue;
+                }
+                let mut sbad = false;
+                let mut wi = 0usize;
+                'leaf: for k in 0..fl.len() {
+                    let (cw, ow) = (cf.words_of(k), fl.words_of(k));
+                    if cf.bodies[k] != fl.bodies[k] || cw.len() != ow.len() {
+                        sbad = true;
+                        break 'leaf;
+                    }
+                    for (x, y) in cw.iter().zip(ow) {
+                        if lit_pos.get(wi).copied().unwrap_or(false) {
+                            if x == y {
+                                li_eq += 1;
+                            } else {
+                                li_df += 1;
+                                if bad.len() < 10 {
+                                    bad.push(format!("group {i}: capture literal at leaf {k} = {x}, emitted {y}"));
+                                }
+                            }
+                        } else if x != y {
+                            sbad = true;
+                        }
+                        wi += 1;
+                    }
+                }
+                if sbad {
+                    st_df += 1;
+                    bad.push(format!("group {i}: capture structure differs"));
+                } else {
+                    st_eq += 1;
+                }
+            }
+            println!(
+                "KC {block} {sample}: CAPTURE ARM captured {hit} / not {miss} K/C groups (walk: captured {}, misfits {}, stream misfits {}) | structure EQUAL {st_eq} / DIFFER {st_df} | literal lanes EQUAL {li_eq} / DIFFER {li_df} | ordered outputs EQUAL {out_eq} / DIFFER {out_df} | bases + sizes EQUAL {sz_eq} / DIFFER {sz_df} | capture record = emitted record {cr_eq} / {}",
+                o.cap_st[0],
+                o.cap_st[1],
+                o.cap_st[2],
+                cr_eq + cr_df
+            );
+            for s in bad.iter().take(10) {
+                println!("KC {block} CAPTURE BAD {s}");
+            }
+        }
+        // Stage 0, the premises arm: the leaf-by-leaf memory premises (the sink, one writer an
+        // address, every read below a writer) on each arm's whole program, verdicts compared.
+        {
+            use super::super::super::verify::{Facts, LeafSchedule, ReleaseKey, check_premises_leaves};
+            let key = ReleaseKey {
+                rom: romv.clone(),
+                facts: romv.iter().map(|(h, b)| (*h, Facts::of(b))).collect(),
+                file_digest: [0; 32],
+                path: String::new(),
+            };
+            let all = |fls: &[Flat], sub: Option<&HashMap<usize, Vec<(u128, Vec<u64>)>>>| {
+                let mut per: Vec<(u128, Vec<u64>)> = Vec::new();
+                for (pi, fl) in fls.iter().enumerate() {
+                    if pi >= 1
+                        && let Some(r) = sub.and_then(|m| m.get(&(pi - 1)))
+                    {
+                        per.extend(r.iter().cloned());
+                        continue;
+                    }
+                    for k in 0..fl.len() {
+                        per.push((fl.bodies[k], fl.words_of(k).to_vec()));
+                    }
+                }
+                check_premises_leaves(&key, &LeafSchedule::of(per))
+            };
+            let v = |r: Result<(), String>| match r {
+                Ok(()) => "OK".to_string(),
+                Err(e) => format!("REFUSED ({})", &e[..e.len().min(120)]),
+            };
+            // `KC_MUTATE=prem`: the first replayed group's first writing leaf moved to write the
+            // sink, to show this arm refuses (a negative control).
+            if std::env::var("KC_MUTATE").as_deref() == Ok("prem")
+                && let Some(&(i0, ..)) = out.gitems.first()
+                && let Some(ls) = replay_leaves.get_mut(&i0)
+                && let Some(l) = ls
+                    .iter_mut()
+                    .find(|(h, _)| key.facts.get(h).is_some_and(|f| f.span > 0))
+            {
+                l.1[super::super::super::W_LOCAL as usize] = 0;
+                println!("KC MUTATE: group {i0}'s first writing leaf writes the sink");
+            }
+            let (po, pc, pr) = (
+                all(&o.flats, None),
+                all(&o.cap_flats, None),
+                all(&o.flats, Some(&replay_leaves)),
+            );
+            let same = po.is_ok() == pc.is_ok() && po.is_ok() == pr.is_ok();
+            println!(
+                "KC {block} {sample}: PREMISES (leaf by leaf, whole program) oracle {} | capture {} | replay {} | {}",
+                v(po),
+                v(pc),
+                v(pr),
+                if same { "SAME VERDICT" } else { "VERDICTS DIFFER" }
+            );
         }
         // The fallback an uncovered group takes today (no macro: emitted and recorded), 1 thread,
         // best of 3.

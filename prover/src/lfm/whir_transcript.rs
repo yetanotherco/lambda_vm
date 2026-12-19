@@ -59,7 +59,10 @@ impl WhirTranscript {
     }
 
     /// Append a constant byte run.
+    #[cfg_attr(test, track_caller)]
     pub fn absorb_const_bytes(&mut self, bytes: &[u8]) {
+        #[cfg(test)]
+        super::builder::census_hook::lit_site(std::panic::Location::caller(), 2);
         self.t.append_const_bytes(bytes);
     }
 
