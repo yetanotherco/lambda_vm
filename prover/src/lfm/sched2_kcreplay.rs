@@ -2638,6 +2638,7 @@ fn kcreplay() {
                 "KC {block} {sample}: EVAL K+C replayed items, 1 thread best of {reps}: {best_e:.2} ms | reference: EQUAL {eq} / DIFFER {df} tables"
             );
             // fpwexp E-b: the hybrid layout on the proof's own points and cuts.
+            #[cfg(feature = "canon-tiers")]
             if std::env::var("KC_HYBRID").is_ok_and(|v| v == "1") && o.of == PartsOf::Closed {
                 let widths: Vec<usize> = (0..NUM_CHIPS).map(|c| mask[c].len()).collect();
                 fpwexp::hybrid(
@@ -2664,6 +2665,8 @@ fn kcreplay() {
     }
 }
 
-/// fpwexp: the F / W / P census export and the hybrid layout on real points and cuts.
+/// fpwexp: the F / W / P census export and the hybrid layout on real points and cuts (it reads
+/// the walk's units, a `canon-tiers` field).
+#[cfg(feature = "canon-tiers")]
 #[path = "sched2_fpwexp.rs"]
 mod fpwexp;
