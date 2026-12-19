@@ -35,6 +35,19 @@ fn b3_block(block: kc_body::b3::Block<Cell>) -> B3Block {
     }
 }
 
+/// An arena read position: the arena and its next word's index ([`KcBuild::Cursor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaAt {
+    pub(crate) arena: super::instr::ArenaId,
+    pub(crate) at: u32,
+}
+
+impl ArenaAt {
+    pub(crate) fn new(arena: super::instr::ArenaId, at: u32) -> Self {
+        Self { arena, at }
+    }
+}
+
 fn code_fe(c: Code) -> FE {
     match c {
         Code::Zero => FE::zero(),
@@ -57,6 +70,7 @@ impl KcBuild for LfmBuilder {
     type LitByte = u8;
     type Digest = WrapDigest;
     type CapTable = CapHandle;
+    type Cursor = ArenaAt;
 
     fn eadd(&mut self, a: Ext, b: Ext) -> Ext {
         LfmBuilder::eadd(self, a, b)
@@ -246,6 +260,20 @@ impl KcBuild for LfmBuilder {
     }
     fn pack_word(&mut self, lanes: [Felt; 4]) -> Cell {
         LfmBuilder::pack_word(self, lanes)
+    }
+    fn hint_run(&mut self, at: &mut ArenaAt, count: usize) -> Vec<Ext> {
+        let run = LfmBuilder::hint_run(self, at.arena, &mut at.at, count);
+        assert_eq!(run.len(), count, "a run is its count's words");
+        run
+    }
+    #[track_caller]
+    fn hint_word(&mut self, at: &mut ArenaAt) -> Cell {
+        let c = LfmBuilder::hint_word(self, at.arena, at.at);
+        at.at += 1;
+        c
+    }
+    fn cell_ext(&mut self, c: Cell) -> Ext {
+        c.as_ext()
     }
     fn enter(&mut self, label: &'static str) {
         super::builder::census_hook::mark(label, true);

@@ -573,6 +573,37 @@ pub(crate) fn hint_group_chains_shaped(
     polys: usize,
     shape: &ChainShape,
 ) -> GroupChains {
+    if shape.digest_words != kc_body::hint::NODE_WORDS {
+        return hint_group_chains_any_width(b, arena, at, polys, shape);
+    }
+    let runs = shape.chains(polys);
+    let layouts: Vec<_> = runs
+        .iter()
+        .map(|run| super::whir_chain::round_layout(&shape.run(run.len())))
+        .collect();
+    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let (finals, storage) = kc_body::hint::hint_group_chains(b, &mut cur, &layouts);
+    *at = cur.at;
+    GroupChains {
+        finals,
+        storage: storage
+            .into_iter()
+            .map(super::whir_chain::RoundStorage)
+            .collect(),
+        runs,
+    }
+}
+
+/// [`hint_group_chains_shaped`] at any digest width (the pre-port walk; the port test's
+/// oracle at two words).
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn hint_group_chains_any_width(
+    b: &mut LfmBuilder,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+    polys: usize,
+    shape: &ChainShape,
+) -> GroupChains {
     let runs = shape.chains(polys);
     let mut finals = Vec::with_capacity(runs.len());
     let mut storage = Vec::with_capacity(runs.len());
@@ -580,7 +611,9 @@ pub(crate) fn hint_group_chains_shaped(
         let shape = shape.run(run.len());
         finals.push(b.hint_word(arena, *at).as_ext());
         *at += 1;
-        storage.push(super::whir_chain::RoundStorage::hint(b, arena, *at, &shape));
+        storage.push(super::whir_chain::RoundStorage::hint_any_width(
+            b, arena, *at, &shape,
+        ));
         *at += super::whir_chain::RoundStorage::words(&shape);
     }
     GroupChains {

@@ -16,6 +16,8 @@
 
 extern crate alloc;
 
+use alloc::vec::Vec;
+
 pub mod air;
 pub mod b3;
 pub mod block;
@@ -24,6 +26,7 @@ pub mod cap;
 pub mod chain;
 pub mod epoch;
 pub mod fold;
+pub mod hint;
 pub mod open;
 pub mod poly;
 pub mod pre;
@@ -82,6 +85,9 @@ pub trait KcBuild {
     type Digest: Copy + AsRef<[Self::Cell]>;
     /// A lookup table of authenticated cap nodes (the lean tables' indexed read).
     type CapTable: Copy;
+    /// An arena read position (the arena and its next word). A body advances it by counts the
+    /// plan fixes and never reads it.
+    type Cursor: Copy;
 
     fn eadd(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
     fn esub(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
@@ -171,6 +177,12 @@ pub trait KcBuild {
     fn unpack(&mut self, w: Self::Cell) -> [Self::Felt; 4];
     /// Four lanes as one word.
     fn pack_word(&mut self, lanes: [Self::Felt; 4]) -> Self::Cell;
+    /// `count` arena words from `*at`, in order, as extension wires (`*at` advances by `count`).
+    fn hint_run(&mut self, at: &mut Self::Cursor, count: usize) -> Vec<Self::Ext>;
+    /// One arena word at `*at` (`*at` advances by one).
+    fn hint_word(&mut self, at: &mut Self::Cursor) -> Self::Cell;
+    /// A word cell as an extension wire (no instruction).
+    fn cell_ext(&mut self, c: Self::Cell) -> Self::Ext;
     /// Enter the scope `label`. The design B walk cuts leaves at scope marks, so a scope is
     /// structure; it returns nothing.
     fn enter(&mut self, label: &'static str);
