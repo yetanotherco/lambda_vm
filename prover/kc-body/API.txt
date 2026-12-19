@@ -160,6 +160,38 @@ hint.rs: pub factor_values: Vec<Vec<B::Ext>>,
 hint.rs: pub stream_tail: Option<Vec<B::Ext>>,
 hint.rs: pub reduce_parts: Vec<Option<ReduceParts<B::Ext>>>,
 hint.rs: pub fn hint_after_g<B: KcBuild>(b: &mut B, at: &mut B::Cursor, w: &AfterGWords) -> AfterGWires<B> {
+ladder.rs: pub enum Relation {
+ladder.rs: pub const fn layers(self) -> usize {
+ladder.rs: pub struct StepPlan {
+ladder.rs: pub parent: usize,
+ladder.rs: pub degree: usize,
+ladder.rs: pub relations: Vec<(usize, Relation)>,
+ladder.rs: pub fn halves(&self) -> usize {
+ladder.rs: pub fn draws_second(&self) -> bool {
+ladder.rs: pub struct BinPlan<L> {
+ladder.rs: pub tables: Vec<usize>,
+ladder.rs: pub members: Vec<(usize, usize)>,
+ladder.rs: pub heights: Vec<usize>,
+ladder.rs: pub schedule: Vec<StepPlan>,
+ladder.rs: pub counted: Option<(usize, L)>,
+ladder.rs: pub struct TableTrees {
+ladder.rs: pub count: usize,
+ladder.rs: pub first: usize,
+ladder.rs: pub combine_vars: usize,
+ladder.rs: pub struct LadderPlan<L> {
+ladder.rs: pub bins: Vec<BinPlan<L>>,
+ladder.rs: pub tables: Vec<TableTrees>,
+ladder.rs: pub trees: usize,
+ladder.rs: pub c2_every_step: bool,
+ladder.rs: pub double_degree: usize,
+ladder.rs: pub type Claim<E> = (Vec<E>, E, E);
+ladder.rs: pub fn emit_relation<B: KcBuild>(
+ladder.rs: pub fn emit_line<B: KcBuild>(b: &mut B, lo: B::Ext, hi: B::Ext, c: B::Ext) -> B::Ext {
+ladder.rs: pub fn emit_combine_chunks<B: KcBuild>(
+ladder.rs: pub fn emit_add_fractions<B: KcBuild>(b: &mut B, outputs: &[(B::Ext, B::Ext)]) -> (B::Ext, B::Ext) {
+ladder.rs: pub fn emit_sumcheck_rounds<B: KcBuild>(
+ladder.rs: pub fn emit_active_bits<B: KcBuild>(b: &mut B, m: B::Felt, cap: usize, bits: usize) -> Vec<B::Bit> {
+ladder.rs: pub fn emit_ladders<B: KcBuild, T: Transcript<B>>(
 lib.rs: pub mod air;
 lib.rs: pub mod b3;
 lib.rs: pub mod block;
@@ -169,6 +201,7 @@ lib.rs: pub mod chain;
 lib.rs: pub mod epoch;
 lib.rs: pub mod fold;
 lib.rs: pub mod hint;
+lib.rs: pub mod ladder;
 lib.rs: pub mod open;
 lib.rs: pub mod poly;
 lib.rs: pub mod pre;
@@ -228,6 +261,8 @@ lib.rs: fn pack_word(&mut self, lanes: [Self::Felt; 4]) -> Self::Cell;
 lib.rs: fn hint_run(&mut self, at: &mut Self::Cursor, count: usize) -> Vec<Self::Ext>;
 lib.rs: fn hint_word(&mut self, at: &mut Self::Cursor) -> Self::Cell;
 lib.rs: fn cell_ext(&mut self, c: Self::Cell) -> Self::Ext;
+lib.rs: fn mux(&mut self, bit: Self::Bit, l: Self::Cell, r: Self::Cell) -> Self::Cell;
+lib.rs: fn bit_dec(&mut self, x: Self::Felt, n: usize) -> Vec<Self::Bit>;
 lib.rs: fn enter(&mut self, label: &'static str);
 lib.rs: fn leave(&mut self, label: &'static str);
 open.rs: pub type RootLanes<F> = [[F; 4]; 2];
@@ -303,6 +338,10 @@ tr.rs: fn absorb_root(&mut self, b: &mut B, root: &B::Digest);
 tr.rs: fn sample_ext(&mut self, b: &mut B) -> B::Ext;
 tr.rs: fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
 tr.rs: fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
+tr.rs: type State: Clone;
+tr.rs: fn squeezed(&self) -> Self::State;
+tr.rs: fn resumed(state: Self::State) -> Self
+tr.rs: fn mux_state(b: &mut B, bit: B::Bit, old: &Self::State, new: &Self::State) -> Self::State
 tr.rs: pub const BYTES_PER_HALF: usize = 4;
 tr.rs: pub struct Candidate<F> {
 tr.rs: pub lo: F,

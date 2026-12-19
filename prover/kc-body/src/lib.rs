@@ -27,6 +27,7 @@ pub mod chain;
 pub mod epoch;
 pub mod fold;
 pub mod hint;
+pub mod ladder;
 pub mod open;
 pub mod poly;
 pub mod pre;
@@ -183,6 +184,10 @@ pub trait KcBuild {
     fn hint_word(&mut self, at: &mut Self::Cursor) -> Self::Cell;
     /// A word cell as an extension wire (no instruction).
     fn cell_ext(&mut self, c: Self::Cell) -> Self::Ext;
+    /// `bit ? r : l`, one cell.
+    fn mux(&mut self, bit: Self::Bit, l: Self::Cell, r: Self::Cell) -> Self::Cell;
+    /// `x`'s low `n` bits, low first (`x < 2^n` enforced).
+    fn bit_dec(&mut self, x: Self::Felt, n: usize) -> Vec<Self::Bit>;
     /// Enter the scope `label`. The design B walk cuts leaves at scope marks, so a scope is
     /// structure; it returns nothing.
     fn enter(&mut self, label: &'static str);

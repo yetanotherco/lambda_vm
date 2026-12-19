@@ -1246,6 +1246,77 @@ fn ported_argue_hints_match_the_legacy_ones() {
     }
 }
 
+/// kcsound batch 14: the ladders through the value-blind body ([`kc_body::ladder`]) are the
+/// pre-port ones, instruction for instruction and scope mark for scope mark, with the same
+/// claims, outputs and outgoing draw: under each ladder, packed (cut tables combined), and the
+/// bounded form's counted slots (`DoubleC2`, no and two inert slots).
+#[test]
+fn ported_ladders_match_the_legacy_ones() {
+    use super::builder::census_hook;
+    use super::whir_batch::legacy_ladders::legacy_emit_ladders;
+    use super::whir_batch::{BOUNDED_DEAD_STEPS, emit_ladders, hint_batched_classed};
+    let fixtures = [
+        Fixture::new(),
+        Fixture::new().on(GkrLadder::Double),
+        Fixture::new().on(GkrLadder::DoubleC2),
+        Fixture::packed(),
+        Fixture::packed().on(GkrLadder::DoubleC2),
+    ];
+    for fixture in fixtures {
+        let ladder = fixture.ladder;
+        with_run_on(
+            fixture,
+            27,
+            |_| {},
+            |run| {
+                for dead in [None, Some(0), Some(2)] {
+                    let go = |legacy: bool| {
+                        BOUNDED_DEAD_STEPS.with(|d| d.set(dead));
+                        census_hook::ON.with(|o| o.set(true));
+                        census_hook::N.with(|n| n.set(0));
+                        census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                        let mut b = LfmBuilder::new();
+                        let arena = b.declare_arena(1 << 20);
+                        let mut at = 0u32;
+                        let store = hint_batched_classed(
+                            &mut b, arena, &mut at, run.shapes, run.plan, run.plan, ladder,
+                        );
+                        let mut t = WhirTranscript::for_builder(&mut b);
+                        let (claims, outputs) = if legacy {
+                            legacy_emit_ladders(
+                                &mut b,
+                                &mut t,
+                                &store.bus_outputs,
+                                &store.gkr,
+                                run.plan,
+                                ladder,
+                                None,
+                            )
+                        } else {
+                            emit_ladders(
+                                &mut b,
+                                &mut t,
+                                &store.bus_outputs,
+                                &store.gkr,
+                                run.plan,
+                                ladder,
+                                None,
+                            )
+                        };
+                        let next = t.sample_ext(&mut b);
+                        census_hook::ON.with(|o| o.set(false));
+                        BOUNDED_DEAD_STEPS.with(|d| d.set(None));
+                        let marks =
+                            census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                        format!("{:?} {marks:?} {claims:?} {outputs:?} {next:?}", b.instrs())
+                    };
+                    assert_eq!(go(true), go(false), "{ladder:?} dead {dead:?}");
+                }
+            },
+        );
+    }
+}
+
 /// A one-value edit of a batched argue, named by its site.
 type ArgueTamper = Box<dyn Fn(&mut BatchedArgue<E>)>;
 

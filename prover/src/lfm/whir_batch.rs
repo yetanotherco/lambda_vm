@@ -60,16 +60,6 @@ pub struct BatchedVerdictWires {
     pub tables: Vec<(Vec<Ext>, Vec<Ext>)>,
 }
 
-/// One half's fraction, `(p_lo q_hi + p_hi q_lo, q_lo q_hi)`: three rows.
-fn emit_fraction(b: &mut LfmBuilder, h: [Ext; 4]) -> (Ext, Ext) {
-    let _cs = super::builder::census_hook::Scope::new("emit_fraction");
-    let [p_lo, p_hi, q_lo, q_hi] = h;
-    let cross = b.emul(p_lo, q_hi);
-    let numerator = b.emul_add(p_hi, q_lo, cross);
-    let denominator = b.emul(q_lo, q_hi);
-    (numerator, denominator)
-}
-
 /// `Σ_a w_{2a}·N_a + w_{2a+1}·Q_a` over a step's trees with `w_0` the literal
 /// one, `(N_a, Q_a)` a one-layer tree's half's fraction (3 rows) or a
 /// two-layer tree's `(N₀D₁ + N₁D₀, D₀D₁)` over its two halves (9 rows): the
@@ -80,29 +70,19 @@ pub(crate) fn emit_relation(
     relations: &[(usize, Relation)],
     halves: &[[Ext; 4]],
 ) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_relation");
-    let mut acc: Option<Ext> = None;
-    let mut at = 0;
-    for (a, &(_, relation)) in relations.iter().enumerate() {
-        let (numerator, denominator) = match relation {
-            Relation::Single => emit_fraction(b, halves[at]),
-            Relation::Double => {
-                let (n0, d0) = emit_fraction(b, halves[at]);
-                let (n1, d1) = emit_fraction(b, halves[at + 1]);
-                let cross = b.emul(n0, d1);
-                let numerator = b.emul_add(n1, d0, cross);
-                let denominator = b.emul(d0, d1);
-                (numerator, denominator)
-            }
-        };
-        at += relation.halves();
-        let with_numerator = match acc {
-            None => numerator,
-            Some(running) => b.emul_add(weights[2 * a], numerator, running),
-        };
-        acc = Some(b.emul_add(weights[2 * a + 1], denominator, with_numerator));
+    let relations: Vec<(usize, kc_body::ladder::Relation)> = relations
+        .iter()
+        .map(|&(a, r)| (a, kc_relation(r)))
+        .collect();
+    kc_body::ladder::emit_relation(b, weights, &relations, halves)
+}
+
+/// A relation as the body's ([`kc_body::ladder::Relation`]).
+fn kc_relation(r: Relation) -> kc_body::ladder::Relation {
+    match r {
+        Relation::Single => kc_body::ladder::Relation::Single,
+        Relation::Double => kc_body::ladder::Relation::Double,
     }
-    acc.expect("a ladder step has an active tree")
 }
 
 /// Rows [`emit_relation`] emits for a step's relations.
@@ -132,9 +112,7 @@ fn descend_rows(relations: &[(usize, Relation)]) -> usize {
 
 /// `lo + c·(hi − lo)`.
 pub(crate) fn emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_line");
-    let spread = b.esub(hi, lo);
-    b.emul_add(c, spread, lo)
+    kc_body::ladder::emit_line(b, lo, hi, c)
 }
 
 /// A cut table's chunk claims, all at one point `P`, combined at `s'` into
@@ -147,50 +125,19 @@ pub(crate) fn emit_combine_chunks(
     chunks: &[(Vec<Ext>, Ext, Ext)],
     combine: &[Ext],
 ) -> (Vec<Ext>, Ext, Ext) {
-    let _cs = super::builder::census_hook::Scope::new("emit_combine_chunks");
-    let weights = emit_eq_evals(b, combine);
-    assert!(
-        chunks.len() <= weights.len(),
-        "the chunks fit the combination"
-    );
     // One height in one bin: the ladder left every chunk at the same wires.
     assert!(
         chunks.iter().all(|(at, _, _)| at.len() == chunks[0].0.len()
             && at.iter().zip(&chunks[0].0).all(|(x, y)| x.0 == y.0)),
         "a cut table's chunks end at one point"
     );
-    let mut p: Option<Ext> = None;
-    let mut q: Option<Ext> = None;
-    for ((_, pj, qj), w) in chunks.iter().zip(&weights) {
-        p = Some(match p {
-            None => b.emul(*w, *pj),
-            Some(acc) => b.emul_add(*w, *pj, acc),
-        });
-        q = Some(match q {
-            None => b.emul(*w, *qj),
-            Some(acc) => b.emul_add(*w, *qj, acc),
-        });
-    }
-    let p = p.expect("a cut table has chunks");
-    let mut q = q.expect("a cut table has chunks");
-    for w in &weights[chunks.len()..] {
-        q = b.eadd(q, *w);
-    }
-    let point = combine.iter().chain(&chunks[0].0).copied().collect();
-    (point, p, q)
+    kc_body::ladder::emit_combine_chunks(b, chunks, combine)
 }
 
 /// A cut table's chunk outputs as one fraction: `p/q = Σ_j p_j/q_j`, three rows
 /// a chunk after the first.
 pub(crate) fn emit_add_fractions(b: &mut LfmBuilder, outputs: &[(Ext, Ext)]) -> (Ext, Ext) {
-    let _cs = super::builder::census_hook::Scope::new("emit_add_fractions");
-    let (mut p, mut q) = outputs[0];
-    for &(pj, qj) in &outputs[1..] {
-        let scaled = b.emul(p, qj);
-        p = b.emul_add(pj, q, scaled);
-        q = b.emul(q, qj);
-    }
-    (p, q)
+    kc_body::ladder::emit_add_fractions(b, outputs)
 }
 
 /// Emit `verify_argue` using the shared challenges drawn by the roots block and the host plan over
@@ -287,7 +234,7 @@ pub(crate) type ClassClaim = (Vec<Ext>, Ext, Ext);
 
 /// For each bin, absorb its tree outputs, verify the ladder and combine each cut table's chunk
 /// claims at its own `s'`. Return each plan entry's point, claim and output. `cap`: route 2's
-/// bounded form, each bin's steps in `cap` counted slots ([`emit_counted_steps`], the ladder
+/// bounded form, each bin's steps in `cap` counted slots ([`kc_body::ladder`], the ladder
 /// [`GkrLadder::DoubleC2`] only); `None`, the straight ladder.
 pub(crate) fn emit_ladders(
     b: &mut LfmBuilder,
@@ -298,215 +245,83 @@ pub(crate) fn emit_ladders(
     ladder: GkrLadder,
     cap: Option<usize>,
 ) -> (Vec<ClassClaim>, Vec<(Ext, Ext)>) {
-    let _cs = super::builder::census_hook::Scope::new("emit_ladders");
-    let n = plan.shapes.len();
-    assert_eq!(bus_outputs.len(), plan.trees(), "one bus output per tree");
-    assert_eq!(gkr.len(), plan.bins.len(), "one ladder per bin");
-    let proof = LadderWires { bus_outputs, gkr };
+    let plan = ladder_plan(plan, ladder, cap);
+    kc_body::ladder::emit_ladders(b, transcript, &plan, bus_outputs, gkr)
+}
 
-    // ── G: per bin, its trees' outputs, then its ladder, then each cut
-    // table's chunks combined ──
-    let mut claims: Vec<Option<(Vec<Ext>, Ext, Ext)>> = vec![None; n];
-    let mut outputs: Vec<Option<(Ext, Ext)>> = vec![None; n];
-    let form = ladder;
-    for (bin, ladder) in plan.bins.iter().zip(proof.gkr) {
-        let _s = super::builder::census_hook::Scope::new("ladder_bin");
-        // The bin's trees: each table's chunks, in order, as `(table, tree)`.
-        let members: Vec<(usize, usize)> = bin
-            .iter()
-            .flat_map(|&t| {
-                let first = plan.first_tree(t);
-                (0..plan.chunks[t].count).map(move |j| (t, first + j))
-            })
-            .collect();
-        for &(_, tree) in &members {
-            let _s = super::builder::census_hook::Scope::new("ladder_tree_absorb");
-            transcript.absorb_ext(b, proof.bus_outputs[tree].0);
-            transcript.absorb_ext(b, proof.bus_outputs[tree].1);
-        }
-        let heights: Vec<usize> = members.iter().map(|&(t, _)| plan.tree_vars(t)).collect();
-        // Every step's relations, degree and counts: the host's own schedule,
-        // from the heights and the format alone.
-        let schedule = ladder_steps(&heights, form);
-        assert_eq!(
-            ladder.len(),
-            schedule.len(),
-            "the ladder runs to the tallest tree"
-        );
-        let mut running: Vec<(Ext, Ext)> = members
-            .iter()
-            .map(|&(_, tree)| proof.bus_outputs[tree])
-            .collect();
-        let mut leaves: Vec<Option<(Vec<Ext>, Ext, Ext)>> = vec![None; members.len()];
-        for a in 0..members.len() {
-            if heights[a] == 0 {
-                leaves[a] = Some((Vec::new(), running[a].0, running[a].1));
-            }
-        }
-        let mut point: Vec<Ext> = Vec::new();
-        // Route 2: the bin's steps after its first as counted slots, `dead` inert slots past them;
-        // the first step stays straight. Every step draws `c₂` (`DoubleC2`), so a closing
-        // one-layer step (odd tallest tree) is a slot like any other: one exit cursor.
-        let m = schedule.len();
-        let counted: Option<usize> = (form.c2_every_step() && m >= 1)
-            .then(|| match cap {
-                Some(cap) => {
-                    assert!(m <= cap, "the plan admits only bins within the capacity");
-                    Some(cap - m)
-                }
-                None => bounded_dead_steps(),
-            })
-            .flatten();
-        assert!(
-            counted.is_none() || form.c2_every_step(),
-            "the bounded form needs every step to draw c₂"
-        );
-        for (k, (wires, step)) in ladder.iter().zip(&schedule).enumerate() {
-            if counted.is_some() && k >= 1 {
-                continue;
-            }
-            let _s = super::builder::census_hook::Scope::new("ladder_step");
-            let i = step.parent;
-            assert_eq!(
-                wires.halves.len(),
-                step.halves(),
-                "the step's halves, as its relations send them"
-            );
-            assert_eq!(wires.sumcheck.len(), i, "a step over layer i has i rounds");
-            let mu = transcript.sample_ext(b);
-            let mut rounds = Vec::with_capacity(i);
-            for evaluations in &wires.sumcheck {
-                let _s = super::builder::census_hook::Scope::new("ladder_round");
-                assert_eq!(evaluations.len(), step.degree, "the step's degree");
-                for e in evaluations {
-                    transcript.absorb_ext(b, *e);
-                }
-                rounds.push(transcript.sample_ext(b));
-            }
-            for h in &wires.halves {
-                let _s = super::builder::census_hook::Scope::new("ladder_half");
-                for v in h {
-                    transcript.absorb_ext(b, *v);
-                }
-            }
-            // `c₁`, then `c₂` — its own draw, never `c₁` again — when a tree
-            // of the step descends two layers: on the diagonal `c₂ = c₁` the
-            // plane cannot see `p₀₁ + δ, p₁₀ − δ`. Under `DoubleC2` every step
-            // draws `c₂` and uses it only then (the native rule).
-            let c1 = transcript.sample_ext(b);
-            let used = step.draws_second_challenge();
-            let c2 = (used || form.c2_every_step())
-                .then(|| transcript.sample_ext(b))
-                .filter(|_| used);
-
-            let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
-            let mut claimed: Option<Ext> = None;
-            for (k, &(a, _)) in step.relations.iter().enumerate() {
-                let _s = super::builder::census_hook::Scope::new("ladder_claim");
-                let (p, q) = running[a];
-                let with_p = match claimed {
-                    None => p,
-                    Some(acc) => b.emul_add(weights[2 * k], p, acc),
-                };
-                claimed = Some(b.emul_add(weights[2 * k + 1], q, with_p));
-            }
-            let claimed = claimed.expect("a step has an active tree");
-            let residual = emit_sumcheck_rounds(b, claimed, &wires.sumcheck, &rounds);
-            let eq_at = emit_eq_eval(b, &point, &rounds);
-            let relation = emit_relation(b, &weights, &step.relations, &wires.halves);
-            let expected = b.emul(eq_at, relation);
-            b.assert_eq_ext(expected, residual);
-
-            let single_point: Vec<Ext> =
-                std::iter::once(c1).chain(rounds.iter().copied()).collect();
-            let double_point: Option<Vec<Ext>> =
-                c2.map(|c2| [c1, c2].into_iter().chain(rounds.iter().copied()).collect());
-            let mut at = 0;
-            for &(a, relation) in &step.relations {
-                let _s = super::builder::census_hook::Scope::new("ladder_rel");
-                let reached = match relation {
-                    Relation::Single => {
-                        let [p_lo, p_hi, q_lo, q_hi] = wires.halves[at];
-                        running[a] = (emit_line(b, p_lo, p_hi, c1), emit_line(b, q_lo, q_hi, c1));
-                        &single_point
-                    }
-                    Relation::Double => {
-                        let c2 = c2.expect("a two-layer step draws c₂");
-                        let [p0_lo, p0_hi, q0_lo, q0_hi] = wires.halves[at];
-                        let [p1_lo, p1_hi, q1_lo, q1_hi] = wires.halves[at + 1];
-                        let p0 = emit_line(b, p0_lo, p0_hi, c1);
-                        let p1 = emit_line(b, p1_lo, p1_hi, c1);
-                        let p = emit_line(b, p0, p1, c2);
-                        let q0 = emit_line(b, q0_lo, q0_hi, c1);
-                        let q1 = emit_line(b, q1_lo, q1_hi, c1);
-                        let q = emit_line(b, q0, q1, c2);
-                        running[a] = (p, q);
-                        double_point.as_ref().expect("a two-layer step's point")
-                    }
-                };
-                at += relation.halves();
-                if heights[a] == i + relation.layers() {
-                    leaves[a] = Some((reached.clone(), running[a].0, running[a].1));
-                }
-            }
-            point = double_point.unwrap_or(single_point);
-            if k == 0
-                && let Some(dead) = counted
-            {
-                emit_counted_steps(
-                    b,
-                    transcript,
-                    ladder,
-                    &schedule,
-                    dead,
-                    &heights,
-                    &mut running,
-                    &mut leaves,
-                    &point,
-                );
-            }
-        }
-        // Each table's claim and output: its one tree's, or its chunks'
-        // combined at `s'`, drawn after the bin's ladder (the host's
-        // `table_claim`).
-        let mut at_tree = 0;
-        for &t in bin {
-            let _s = super::builder::census_hook::Scope::new("ladder_table");
-            let count = plan.chunks[t].count;
-            let chunks: Vec<(Vec<Ext>, Ext, Ext)> = leaves[at_tree..at_tree + count]
+/// The ladders' plan ([`kc_body::ladder::LadderPlan`]): each bin's trees, their input
+/// variables and the host's step schedule (from the heights and the format alone), the bounded
+/// form's inert slots and live count, and each table's trees.
+fn ladder_plan(
+    plan: &ArguePlan,
+    form: GkrLadder,
+    cap: Option<usize>,
+) -> kc_body::ladder::LadderPlan<crate::tables::types::FE> {
+    use kc_body::ladder::{BinPlan, LadderPlan, StepPlan, TableTrees};
+    let bins = plan
+        .bins
+        .iter()
+        .map(|bin| {
+            let members: Vec<(usize, usize)> = bin
                 .iter()
-                .map(|c| c.clone().expect("every tree reaches its input layer"))
+                .flat_map(|&t| {
+                    let first = plan.first_tree(t);
+                    (0..plan.chunks[t].count).map(move |j| (t, first + j))
+                })
                 .collect();
-            let first = plan.first_tree(t);
-            let tree_outputs = &proof.bus_outputs[first..first + count];
-            at_tree += count;
-            if count == 1 {
-                claims[t] = chunks.into_iter().next();
-                outputs[t] = Some(tree_outputs[0]);
-                continue;
+            let heights: Vec<usize> = members.iter().map(|&(t, _)| plan.tree_vars(t)).collect();
+            let schedule: Vec<StepPlan> = ladder_steps(&heights, form)
+                .into_iter()
+                .map(|step| StepPlan {
+                    parent: step.parent,
+                    degree: step.degree,
+                    relations: step
+                        .relations
+                        .iter()
+                        .map(|&(a, r)| (a, kc_relation(r)))
+                        .collect(),
+                })
+                .collect();
+            // Route 2: the bin's steps after its first as counted slots, `dead` inert slots past
+            // them; every step draws `c₂` (`DoubleC2`).
+            let m = schedule.len();
+            let counted: Option<usize> = (form.c2_every_step() && m >= 1)
+                .then(|| match cap {
+                    Some(cap) => {
+                        assert!(m <= cap, "the plan admits only bins within the capacity");
+                        Some(cap - m)
+                    }
+                    None => bounded_dead_steps(),
+                })
+                .flatten();
+            BinPlan {
+                tables: bin.clone(),
+                members,
+                heights,
+                schedule,
+                counted: counted.map(|dead| (dead, crate::tables::types::FE::from(m as u64))),
             }
-            let combine: Vec<Ext> = (0..plan.chunks[t].combine_vars())
-                .map(|_| transcript.sample_ext(b))
-                .collect();
-            claims[t] = Some(emit_combine_chunks(b, &chunks, &combine));
-            outputs[t] = Some(emit_add_fractions(b, tree_outputs));
-        }
+        })
+        .collect();
+    LadderPlan {
+        bins,
+        tables: (0..plan.shapes.len())
+            .map(|t| TableTrees {
+                count: plan.chunks[t].count,
+                first: plan.first_tree(t),
+                combine_vars: plan.chunks[t].combine_vars(),
+            })
+            .collect(),
+        trees: plan.trees(),
+        c2_every_step: form.c2_every_step(),
+        double_degree: Relation::Double.degree(),
     }
-    let claims: Vec<(Vec<Ext>, Ext, Ext)> = claims
-        .into_iter()
-        .map(|c| c.expect("every table's tree reaches its input layer"))
-        .collect();
-    let outputs: Vec<(Ext, Ext)> = outputs
-        .into_iter()
-        .map(|o| o.expect("every table has its output"))
-        .collect();
-    (claims, outputs)
 }
 
 #[cfg(test)]
 thread_local! {
     /// Test only (route 2, R3): on this thread, each bin's two-layer ladder runs its steps after
-    /// the first as the bounded counted form ([`emit_counted_steps`]) with this many dead slots.
+    /// the first as the bounded counted form ([`kc_body::ladder`]) with this many dead slots.
     pub(crate) static BOUNDED_DEAD_STEPS: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
@@ -520,153 +335,6 @@ fn bounded_dead_steps() -> Option<usize> {
     {
         None
     }
-}
-
-/// ★ Route 2 (R3, parity option b): a bin's steps `1..m` as the bounded form, under
-/// [`GkrLadder::DoubleC2`] (every step draws `c₂`, so every step exits at one sponge position).
-/// `schedule` is the bin's whole ladder (`m` steps: the two-layer ones, then a closing one-layer
-/// or mixed step when the tallest tree is odd); step 0 has run straight, so the transcript is
-/// post-squeeze at its `c₂` and `point` is step 0's point. The routine runs `m − 1 + dead` slots;
-/// slot `k` is live iff `a_k = [m > k]`, the bits derived from the count `m`, a verifier constant
-/// (the program the verifier derives from the admitted statement). Every slot draws `μ`, `2k`
-/// rounds, absorbs its halves and draws `c₁, c₂` from the carried state; a live slot is the real
-/// step (its relations, degree and halves, the proof's wires; a one-layer tree continues at
-/// `(c₁, ρ)`), a dead slot a nominal one (every tree two layers, zero payloads). The step's
-/// residual check is gated by `a_k`; the sponge state (pending halves and buffer), the running
-/// claims and the zero-padded point are carried through one MUX each. A tree's leaf is read at
-/// the live slot that reaches its input layer.
-#[allow(clippy::too_many_arguments)]
-fn emit_counted_steps(
-    b: &mut LfmBuilder,
-    transcript: &mut WhirTranscript,
-    wires: &[LadderStepWires],
-    schedule: &[LadderStep],
-    dead: usize,
-    heights: &[usize],
-    running: &mut [(Ext, Ext)],
-    leaves: &mut [Option<(Vec<Ext>, Ext, Ext)>],
-    point: &[Ext],
-) {
-    let _cs = super::builder::census_hook::Scope::new("emit_counted_steps");
-    use super::route2_counts::{emit_active_bits, mux_squeezed_state};
-    let m = schedule.len();
-    let cap = m + dead;
-    let bits = usize::BITS as usize - cap.leading_zeros() as usize;
-    // The live count is per block: a literal, never an interned value (a count that is a release
-    // constant would be read at its absolute address, so the body would depend on the count).
-    let count = b.felt_lit(crate::tables::types::FE::from(m as u64));
-    let active = emit_active_bits(b, count, cap, bits);
-    let zero = b.ext_const(&FEE::zero());
-    let mut state = transcript
-        .squeezed_state()
-        .expect("the first step ends just after a draw");
-    let mut padded: Vec<Ext> = point.to_vec();
-    padded.resize(2 * cap, zero);
-    let nominal = |k: usize| LadderStep {
-        parent: 2 * k,
-        degree: Relation::Double.degree(),
-        relations: (0..heights.len()).map(|a| (a, Relation::Double)).collect(),
-    };
-    for (k, &a_k) in active.iter().enumerate().skip(1) {
-        let _s = super::builder::census_hook::Scope::new("counted_slot");
-        let live = k < m;
-        let step = if live {
-            schedule[k].clone()
-        } else {
-            nominal(k)
-        };
-        let (sumcheck, halves): (Vec<Vec<Ext>>, Vec<[Ext; 4]>) = if live {
-            (wires[k].sumcheck.clone(), wires[k].halves.clone())
-        } else {
-            (
-                vec![vec![zero; step.degree]; step.parent],
-                vec![[zero; 4]; step.halves()],
-            )
-        };
-        assert_eq!(step.parent, 2 * k, "a double-ladder step over layer 2k");
-        let mut t = WhirTranscript::from_squeezed_state(state.clone());
-        let mu = t.sample_ext(b);
-        let mut rounds = Vec::with_capacity(step.parent);
-        for evaluations in &sumcheck {
-            let _s = super::builder::census_hook::Scope::new("counted_round");
-            assert_eq!(evaluations.len(), step.degree, "the step's degree");
-            for e in evaluations {
-                t.absorb_ext(b, *e);
-            }
-            rounds.push(t.sample_ext(b));
-        }
-        for h in &halves {
-            let _s = super::builder::census_hook::Scope::new("counted_half");
-            for v in h {
-                t.absorb_ext(b, *v);
-            }
-        }
-        // Every slot draws `c₁, c₂` (`DoubleC2`), live or dead, whatever its relations.
-        let c1 = t.sample_ext(b);
-        let c2 = t.sample_ext(b);
-        let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
-        let mut claimed: Option<Ext> = None;
-        for (j, &(a, _)) in step.relations.iter().enumerate() {
-            let _s = super::builder::census_hook::Scope::new("counted_claim");
-            let (p, q) = running[a];
-            let with_p = match claimed {
-                None => p,
-                Some(acc) => b.emul_add(weights[2 * j], p, acc),
-            };
-            claimed = Some(b.emul_add(weights[2 * j + 1], q, with_p));
-        }
-        let claimed = claimed.expect("a step has a tree");
-        let residual = emit_sumcheck_rounds(b, claimed, &sumcheck, &rounds);
-        let eq_at = emit_eq_eval(b, &padded[..step.parent], &rounds);
-        let relation = emit_relation(b, &weights, &step.relations, &halves);
-        let expected = b.emul(eq_at, relation);
-        // Gated: a dead slot's residual is the prover's garbage, a live one must vanish.
-        let diff = b.esub(expected, residual);
-        let gated = b.emul_base(diff, a_k.as_felt());
-        b.assert_eq_ext(gated, zero);
-        let fresh_point: Vec<Ext> = [c1, c2].into_iter().chain(rounds).collect();
-        let mut at = 0;
-        for &(a, relation) in &step.relations {
-            let _s = super::builder::census_hook::Scope::new("counted_rel");
-            let (p, q) = match relation {
-                Relation::Single => {
-                    let [p_lo, p_hi, q_lo, q_hi] = halves[at];
-                    (emit_line(b, p_lo, p_hi, c1), emit_line(b, q_lo, q_hi, c1))
-                }
-                Relation::Double => {
-                    let [p0_lo, p0_hi, q0_lo, q0_hi] = halves[at];
-                    let [p1_lo, p1_hi, q1_lo, q1_hi] = halves[at + 1];
-                    let p0 = emit_line(b, p0_lo, p0_hi, c1);
-                    let p1 = emit_line(b, p1_lo, p1_hi, c1);
-                    let q0 = emit_line(b, q0_lo, q0_hi, c1);
-                    let q1 = emit_line(b, q1_lo, q1_hi, c1);
-                    (emit_line(b, p0, p1, c2), emit_line(b, q0, q1, c2))
-                }
-            };
-            at += relation.halves();
-            let (old_p, old_q) = running[a];
-            running[a] = (
-                b.mux(a_k, old_p.as_cell(), p.as_cell()).as_ext(),
-                b.mux(a_k, old_q.as_cell(), q.as_cell()).as_ext(),
-            );
-            if live && heights[a] == step.parent + relation.layers() {
-                let reached: Vec<Ext> = match relation {
-                    Relation::Single => std::iter::once(c1)
-                        .chain(fresh_point[2..].iter().copied())
-                        .collect(),
-                    Relation::Double => fresh_point.clone(),
-                };
-                leaves[a] = Some((reached, running[a].0, running[a].1));
-            }
-        }
-        let fresh = t.squeezed_state().expect("a slot ends just after c₂");
-        state = mux_squeezed_state(b, a_k, &state, &fresh);
-        for (x, f) in padded.iter_mut().zip(fresh_point) {
-            let _s = super::builder::census_hook::Scope::new("counted_pad_sel");
-            *x = b.mux(a_k, x.as_cell(), f.as_cell()).as_ext();
-        }
-    }
-    *transcript = WhirTranscript::from_squeezed_state(state);
 }
 
 /// The ladders' messages a class carries: every tree's output and one
@@ -1299,7 +967,7 @@ fn ladders_cost(
         absorb_ext(leg, schedule, 2 * heights.len());
         let steps = ladder_steps(&heights, ladder);
         let m = steps.len();
-        // Route 2's bounded form ([`emit_counted_steps`]): the steps after the first as `cap`
+        // Route 2's bounded form ([`kc_body::ladder`]): the steps after the first as `cap`
         // slots, the live ones on the schedule, the dead ones (nominal: every tree two layers)
         // each on a copy of the carried state, their compressions charged.
         let counted = cap.filter(|_| ladder.c2_every_step() && m >= 1);
@@ -2262,6 +1930,481 @@ pub(crate) fn emit_batched_walk(
         walk.points.push(table.point);
     }
     walk
+}
+
+/// The pre-port ladders and their leaves (the port test's oracles).
+#[cfg(test)]
+pub(crate) mod legacy_ladders {
+    use super::*;
+
+    /// One half's fraction, `(p_lo q_hi + p_hi q_lo, q_lo q_hi)`: three rows.
+    fn legacy_emit_fraction(b: &mut LfmBuilder, h: [Ext; 4]) -> (Ext, Ext) {
+        let _cs = super::super::builder::census_hook::Scope::new("emit_fraction");
+        let [p_lo, p_hi, q_lo, q_hi] = h;
+        let cross = b.emul(p_lo, q_hi);
+        let numerator = b.emul_add(p_hi, q_lo, cross);
+        let denominator = b.emul(q_lo, q_hi);
+        (numerator, denominator)
+    }
+
+    pub(crate) fn legacy_emit_relation(
+        b: &mut LfmBuilder,
+        weights: &[Ext],
+        relations: &[(usize, Relation)],
+        halves: &[[Ext; 4]],
+    ) -> Ext {
+        let _cs = super::super::builder::census_hook::Scope::new("emit_relation");
+        let mut acc: Option<Ext> = None;
+        let mut at = 0;
+        for (a, &(_, relation)) in relations.iter().enumerate() {
+            let (numerator, denominator) = match relation {
+                Relation::Single => legacy_emit_fraction(b, halves[at]),
+                Relation::Double => {
+                    let (n0, d0) = legacy_emit_fraction(b, halves[at]);
+                    let (n1, d1) = legacy_emit_fraction(b, halves[at + 1]);
+                    let cross = b.emul(n0, d1);
+                    let numerator = b.emul_add(n1, d0, cross);
+                    let denominator = b.emul(d0, d1);
+                    (numerator, denominator)
+                }
+            };
+            at += relation.halves();
+            let with_numerator = match acc {
+                None => numerator,
+                Some(running) => b.emul_add(weights[2 * a], numerator, running),
+            };
+            acc = Some(b.emul_add(weights[2 * a + 1], denominator, with_numerator));
+        }
+        acc.expect("a ladder step has an active tree")
+    }
+
+    pub(crate) fn legacy_emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
+        let _cs = super::super::builder::census_hook::Scope::new("emit_line");
+        let spread = b.esub(hi, lo);
+        b.emul_add(c, spread, lo)
+    }
+
+    pub(crate) fn legacy_emit_combine_chunks(
+        b: &mut LfmBuilder,
+        chunks: &[(Vec<Ext>, Ext, Ext)],
+        combine: &[Ext],
+    ) -> (Vec<Ext>, Ext, Ext) {
+        let _cs = super::super::builder::census_hook::Scope::new("emit_combine_chunks");
+        let weights = emit_eq_evals(b, combine);
+        assert!(
+            chunks.len() <= weights.len(),
+            "the chunks fit the combination"
+        );
+        // One height in one bin: the ladder left every chunk at the same wires.
+        assert!(
+            chunks.iter().all(|(at, _, _)| at.len() == chunks[0].0.len()
+                && at.iter().zip(&chunks[0].0).all(|(x, y)| x.0 == y.0)),
+            "a cut table's chunks end at one point"
+        );
+        let mut p: Option<Ext> = None;
+        let mut q: Option<Ext> = None;
+        for ((_, pj, qj), w) in chunks.iter().zip(&weights) {
+            p = Some(match p {
+                None => b.emul(*w, *pj),
+                Some(acc) => b.emul_add(*w, *pj, acc),
+            });
+            q = Some(match q {
+                None => b.emul(*w, *qj),
+                Some(acc) => b.emul_add(*w, *qj, acc),
+            });
+        }
+        let p = p.expect("a cut table has chunks");
+        let mut q = q.expect("a cut table has chunks");
+        for w in &weights[chunks.len()..] {
+            q = b.eadd(q, *w);
+        }
+        let point = combine.iter().chain(&chunks[0].0).copied().collect();
+        (point, p, q)
+    }
+
+    pub(crate) fn legacy_emit_add_fractions(
+        b: &mut LfmBuilder,
+        outputs: &[(Ext, Ext)],
+    ) -> (Ext, Ext) {
+        let _cs = super::super::builder::census_hook::Scope::new("emit_add_fractions");
+        let (mut p, mut q) = outputs[0];
+        for &(pj, qj) in &outputs[1..] {
+            let scaled = b.emul(p, qj);
+            p = b.emul_add(pj, q, scaled);
+            q = b.emul(q, qj);
+        }
+        (p, q)
+    }
+
+    pub(crate) fn legacy_emit_ladders(
+        b: &mut LfmBuilder,
+        transcript: &mut WhirTranscript,
+        bus_outputs: &[(Ext, Ext)],
+        gkr: &[Vec<LadderStepWires>],
+        plan: &ArguePlan,
+        ladder: GkrLadder,
+        cap: Option<usize>,
+    ) -> (Vec<ClassClaim>, Vec<(Ext, Ext)>) {
+        let _cs = super::super::builder::census_hook::Scope::new("emit_ladders");
+        let n = plan.shapes.len();
+        assert_eq!(bus_outputs.len(), plan.trees(), "one bus output per tree");
+        assert_eq!(gkr.len(), plan.bins.len(), "one ladder per bin");
+        let proof = LadderWires { bus_outputs, gkr };
+
+        // ── G: per bin, its trees' outputs, then its ladder, then each cut
+        // table's chunks combined ──
+        let mut claims: Vec<Option<(Vec<Ext>, Ext, Ext)>> = vec![None; n];
+        let mut outputs: Vec<Option<(Ext, Ext)>> = vec![None; n];
+        let form = ladder;
+        for (bin, ladder) in plan.bins.iter().zip(proof.gkr) {
+            let _s = super::super::builder::census_hook::Scope::new("ladder_bin");
+            // The bin's trees: each table's chunks, in order, as `(table, tree)`.
+            let members: Vec<(usize, usize)> = bin
+                .iter()
+                .flat_map(|&t| {
+                    let first = plan.first_tree(t);
+                    (0..plan.chunks[t].count).map(move |j| (t, first + j))
+                })
+                .collect();
+            for &(_, tree) in &members {
+                let _s = super::super::builder::census_hook::Scope::new("ladder_tree_absorb");
+                transcript.absorb_ext(b, proof.bus_outputs[tree].0);
+                transcript.absorb_ext(b, proof.bus_outputs[tree].1);
+            }
+            let heights: Vec<usize> = members.iter().map(|&(t, _)| plan.tree_vars(t)).collect();
+            // Every step's relations, degree and counts: the host's own schedule,
+            // from the heights and the format alone.
+            let schedule = ladder_steps(&heights, form);
+            assert_eq!(
+                ladder.len(),
+                schedule.len(),
+                "the ladder runs to the tallest tree"
+            );
+            let mut running: Vec<(Ext, Ext)> = members
+                .iter()
+                .map(|&(_, tree)| proof.bus_outputs[tree])
+                .collect();
+            let mut leaves: Vec<Option<(Vec<Ext>, Ext, Ext)>> = vec![None; members.len()];
+            for a in 0..members.len() {
+                if heights[a] == 0 {
+                    leaves[a] = Some((Vec::new(), running[a].0, running[a].1));
+                }
+            }
+            let mut point: Vec<Ext> = Vec::new();
+            // Route 2: the bin's steps after its first as counted slots, `dead` inert slots past them;
+            // the first step stays straight. Every step draws `c₂` (`DoubleC2`), so a closing
+            // one-layer step (odd tallest tree) is a slot like any other: one exit cursor.
+            let m = schedule.len();
+            let counted: Option<usize> = (form.c2_every_step() && m >= 1)
+                .then(|| match cap {
+                    Some(cap) => {
+                        assert!(m <= cap, "the plan admits only bins within the capacity");
+                        Some(cap - m)
+                    }
+                    None => bounded_dead_steps(),
+                })
+                .flatten();
+            assert!(
+                counted.is_none() || form.c2_every_step(),
+                "the bounded form needs every step to draw c₂"
+            );
+            for (k, (wires, step)) in ladder.iter().zip(&schedule).enumerate() {
+                if counted.is_some() && k >= 1 {
+                    continue;
+                }
+                let _s = super::super::builder::census_hook::Scope::new("ladder_step");
+                let i = step.parent;
+                assert_eq!(
+                    wires.halves.len(),
+                    step.halves(),
+                    "the step's halves, as its relations send them"
+                );
+                assert_eq!(wires.sumcheck.len(), i, "a step over layer i has i rounds");
+                let mu = transcript.sample_ext(b);
+                let mut rounds = Vec::with_capacity(i);
+                for evaluations in &wires.sumcheck {
+                    let _s = super::super::builder::census_hook::Scope::new("ladder_round");
+                    assert_eq!(evaluations.len(), step.degree, "the step's degree");
+                    for e in evaluations {
+                        transcript.absorb_ext(b, *e);
+                    }
+                    rounds.push(transcript.sample_ext(b));
+                }
+                for h in &wires.halves {
+                    let _s = super::super::builder::census_hook::Scope::new("ladder_half");
+                    for v in h {
+                        transcript.absorb_ext(b, *v);
+                    }
+                }
+                // `c₁`, then `c₂` — its own draw, never `c₁` again — when a tree
+                // of the step descends two layers: on the diagonal `c₂ = c₁` the
+                // plane cannot see `p₀₁ + δ, p₁₀ − δ`. Under `DoubleC2` every step
+                // draws `c₂` and uses it only then (the native rule).
+                let c1 = transcript.sample_ext(b);
+                let used = step.draws_second_challenge();
+                let c2 = (used || form.c2_every_step())
+                    .then(|| transcript.sample_ext(b))
+                    .filter(|_| used);
+
+                let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
+                let mut claimed: Option<Ext> = None;
+                for (k, &(a, _)) in step.relations.iter().enumerate() {
+                    let _s = super::super::builder::census_hook::Scope::new("ladder_claim");
+                    let (p, q) = running[a];
+                    let with_p = match claimed {
+                        None => p,
+                        Some(acc) => b.emul_add(weights[2 * k], p, acc),
+                    };
+                    claimed = Some(b.emul_add(weights[2 * k + 1], q, with_p));
+                }
+                let claimed = claimed.expect("a step has an active tree");
+                let residual = emit_sumcheck_rounds(b, claimed, &wires.sumcheck, &rounds);
+                let eq_at = emit_eq_eval(b, &point, &rounds);
+                let relation = legacy_emit_relation(b, &weights, &step.relations, &wires.halves);
+                let expected = b.emul(eq_at, relation);
+                b.assert_eq_ext(expected, residual);
+
+                let single_point: Vec<Ext> =
+                    std::iter::once(c1).chain(rounds.iter().copied()).collect();
+                let double_point: Option<Vec<Ext>> =
+                    c2.map(|c2| [c1, c2].into_iter().chain(rounds.iter().copied()).collect());
+                let mut at = 0;
+                for &(a, relation) in &step.relations {
+                    let _s = super::super::builder::census_hook::Scope::new("ladder_rel");
+                    let reached = match relation {
+                        Relation::Single => {
+                            let [p_lo, p_hi, q_lo, q_hi] = wires.halves[at];
+                            running[a] = (
+                                legacy_emit_line(b, p_lo, p_hi, c1),
+                                legacy_emit_line(b, q_lo, q_hi, c1),
+                            );
+                            &single_point
+                        }
+                        Relation::Double => {
+                            let c2 = c2.expect("a two-layer step draws c₂");
+                            let [p0_lo, p0_hi, q0_lo, q0_hi] = wires.halves[at];
+                            let [p1_lo, p1_hi, q1_lo, q1_hi] = wires.halves[at + 1];
+                            let p0 = legacy_emit_line(b, p0_lo, p0_hi, c1);
+                            let p1 = legacy_emit_line(b, p1_lo, p1_hi, c1);
+                            let p = legacy_emit_line(b, p0, p1, c2);
+                            let q0 = legacy_emit_line(b, q0_lo, q0_hi, c1);
+                            let q1 = legacy_emit_line(b, q1_lo, q1_hi, c1);
+                            let q = legacy_emit_line(b, q0, q1, c2);
+                            running[a] = (p, q);
+                            double_point.as_ref().expect("a two-layer step's point")
+                        }
+                    };
+                    at += relation.halves();
+                    if heights[a] == i + relation.layers() {
+                        leaves[a] = Some((reached.clone(), running[a].0, running[a].1));
+                    }
+                }
+                point = double_point.unwrap_or(single_point);
+                if k == 0
+                    && let Some(dead) = counted
+                {
+                    legacy_emit_counted_steps(
+                        b,
+                        transcript,
+                        ladder,
+                        &schedule,
+                        dead,
+                        &heights,
+                        &mut running,
+                        &mut leaves,
+                        &point,
+                    );
+                }
+            }
+            // Each table's claim and output: its one tree's, or its chunks'
+            // combined at `s'`, drawn after the bin's ladder (the host's
+            // `table_claim`).
+            let mut at_tree = 0;
+            for &t in bin {
+                let _s = super::super::builder::census_hook::Scope::new("ladder_table");
+                let count = plan.chunks[t].count;
+                let chunks: Vec<(Vec<Ext>, Ext, Ext)> = leaves[at_tree..at_tree + count]
+                    .iter()
+                    .map(|c| c.clone().expect("every tree reaches its input layer"))
+                    .collect();
+                let first = plan.first_tree(t);
+                let tree_outputs = &proof.bus_outputs[first..first + count];
+                at_tree += count;
+                if count == 1 {
+                    claims[t] = chunks.into_iter().next();
+                    outputs[t] = Some(tree_outputs[0]);
+                    continue;
+                }
+                let combine: Vec<Ext> = (0..plan.chunks[t].combine_vars())
+                    .map(|_| transcript.sample_ext(b))
+                    .collect();
+                claims[t] = Some(legacy_emit_combine_chunks(b, &chunks, &combine));
+                outputs[t] = Some(legacy_emit_add_fractions(b, tree_outputs));
+            }
+        }
+        let claims: Vec<(Vec<Ext>, Ext, Ext)> = claims
+            .into_iter()
+            .map(|c| c.expect("every table's tree reaches its input layer"))
+            .collect();
+        let outputs: Vec<(Ext, Ext)> = outputs
+            .into_iter()
+            .map(|o| o.expect("every table has its output"))
+            .collect();
+        (claims, outputs)
+    }
+
+    /// ★ Route 2 (R3, parity option b): a bin's steps `1..m` as the bounded form, under
+    /// [`GkrLadder::DoubleC2`] (every step draws `c₂`, so every step exits at one sponge position).
+    /// `schedule` is the bin's whole ladder (`m` steps: the two-layer ones, then a closing one-layer
+    /// or mixed step when the tallest tree is odd); step 0 has run straight, so the transcript is
+    /// post-squeeze at its `c₂` and `point` is step 0's point. The routine runs `m − 1 + dead` slots;
+    /// slot `k` is live iff `a_k = [m > k]`, the bits derived from the count `m`, a verifier constant
+    /// (the program the verifier derives from the admitted statement). Every slot draws `μ`, `2k`
+    /// rounds, absorbs its halves and draws `c₁, c₂` from the carried state; a live slot is the real
+    /// step (its relations, degree and halves, the proof's wires; a one-layer tree continues at
+    /// `(c₁, ρ)`), a dead slot a nominal one (every tree two layers, zero payloads). The step's
+    /// residual check is gated by `a_k`; the sponge state (pending halves and buffer), the running
+    /// claims and the zero-padded point are carried through one MUX each. A tree's leaf is read at
+    /// the live slot that reaches its input layer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn legacy_emit_counted_steps(
+        b: &mut LfmBuilder,
+        transcript: &mut WhirTranscript,
+        wires: &[LadderStepWires],
+        schedule: &[LadderStep],
+        dead: usize,
+        heights: &[usize],
+        running: &mut [(Ext, Ext)],
+        leaves: &mut [Option<(Vec<Ext>, Ext, Ext)>],
+        point: &[Ext],
+    ) {
+        let _cs = super::super::builder::census_hook::Scope::new("emit_counted_steps");
+        use super::super::route2_counts::{emit_active_bits, mux_squeezed_state};
+        let m = schedule.len();
+        let cap = m + dead;
+        let bits = usize::BITS as usize - cap.leading_zeros() as usize;
+        // The live count is per block: a literal, never an interned value (a count that is a release
+        // constant would be read at its absolute address, so the body would depend on the count).
+        let count = b.felt_lit(crate::tables::types::FE::from(m as u64));
+        let active = emit_active_bits(b, count, cap, bits);
+        let zero = b.ext_const(&FEE::zero());
+        let mut state = transcript
+            .squeezed_state()
+            .expect("the first step ends just after a draw");
+        let mut padded: Vec<Ext> = point.to_vec();
+        padded.resize(2 * cap, zero);
+        let nominal = |k: usize| LadderStep {
+            parent: 2 * k,
+            degree: Relation::Double.degree(),
+            relations: (0..heights.len()).map(|a| (a, Relation::Double)).collect(),
+        };
+        for (k, &a_k) in active.iter().enumerate().skip(1) {
+            let _s = super::super::builder::census_hook::Scope::new("counted_slot");
+            let live = k < m;
+            let step = if live {
+                schedule[k].clone()
+            } else {
+                nominal(k)
+            };
+            let (sumcheck, halves): (Vec<Vec<Ext>>, Vec<[Ext; 4]>) = if live {
+                (wires[k].sumcheck.clone(), wires[k].halves.clone())
+            } else {
+                (
+                    vec![vec![zero; step.degree]; step.parent],
+                    vec![[zero; 4]; step.halves()],
+                )
+            };
+            assert_eq!(step.parent, 2 * k, "a double-ladder step over layer 2k");
+            let mut t = WhirTranscript::from_squeezed_state(state.clone());
+            let mu = t.sample_ext(b);
+            let mut rounds = Vec::with_capacity(step.parent);
+            for evaluations in &sumcheck {
+                let _s = super::super::builder::census_hook::Scope::new("counted_round");
+                assert_eq!(evaluations.len(), step.degree, "the step's degree");
+                for e in evaluations {
+                    t.absorb_ext(b, *e);
+                }
+                rounds.push(t.sample_ext(b));
+            }
+            for h in &halves {
+                let _s = super::super::builder::census_hook::Scope::new("counted_half");
+                for v in h {
+                    t.absorb_ext(b, *v);
+                }
+            }
+            // Every slot draws `c₁, c₂` (`DoubleC2`), live or dead, whatever its relations.
+            let c1 = t.sample_ext(b);
+            let c2 = t.sample_ext(b);
+            let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
+            let mut claimed: Option<Ext> = None;
+            for (j, &(a, _)) in step.relations.iter().enumerate() {
+                let _s = super::super::builder::census_hook::Scope::new("counted_claim");
+                let (p, q) = running[a];
+                let with_p = match claimed {
+                    None => p,
+                    Some(acc) => b.emul_add(weights[2 * j], p, acc),
+                };
+                claimed = Some(b.emul_add(weights[2 * j + 1], q, with_p));
+            }
+            let claimed = claimed.expect("a step has a tree");
+            let residual = emit_sumcheck_rounds(b, claimed, &sumcheck, &rounds);
+            let eq_at = emit_eq_eval(b, &padded[..step.parent], &rounds);
+            let relation = legacy_emit_relation(b, &weights, &step.relations, &halves);
+            let expected = b.emul(eq_at, relation);
+            // Gated: a dead slot's residual is the prover's garbage, a live one must vanish.
+            let diff = b.esub(expected, residual);
+            let gated = b.emul_base(diff, a_k.as_felt());
+            b.assert_eq_ext(gated, zero);
+            let fresh_point: Vec<Ext> = [c1, c2].into_iter().chain(rounds).collect();
+            let mut at = 0;
+            for &(a, relation) in &step.relations {
+                let _s = super::super::builder::census_hook::Scope::new("counted_rel");
+                let (p, q) = match relation {
+                    Relation::Single => {
+                        let [p_lo, p_hi, q_lo, q_hi] = halves[at];
+                        (
+                            legacy_emit_line(b, p_lo, p_hi, c1),
+                            legacy_emit_line(b, q_lo, q_hi, c1),
+                        )
+                    }
+                    Relation::Double => {
+                        let [p0_lo, p0_hi, q0_lo, q0_hi] = halves[at];
+                        let [p1_lo, p1_hi, q1_lo, q1_hi] = halves[at + 1];
+                        let p0 = legacy_emit_line(b, p0_lo, p0_hi, c1);
+                        let p1 = legacy_emit_line(b, p1_lo, p1_hi, c1);
+                        let q0 = legacy_emit_line(b, q0_lo, q0_hi, c1);
+                        let q1 = legacy_emit_line(b, q1_lo, q1_hi, c1);
+                        (
+                            legacy_emit_line(b, p0, p1, c2),
+                            legacy_emit_line(b, q0, q1, c2),
+                        )
+                    }
+                };
+                at += relation.halves();
+                let (old_p, old_q) = running[a];
+                running[a] = (
+                    b.mux(a_k, old_p.as_cell(), p.as_cell()).as_ext(),
+                    b.mux(a_k, old_q.as_cell(), q.as_cell()).as_ext(),
+                );
+                if live && heights[a] == step.parent + relation.layers() {
+                    let reached: Vec<Ext> = match relation {
+                        Relation::Single => std::iter::once(c1)
+                            .chain(fresh_point[2..].iter().copied())
+                            .collect(),
+                        Relation::Double => fresh_point.clone(),
+                    };
+                    leaves[a] = Some((reached, running[a].0, running[a].1));
+                }
+            }
+            let fresh = t.squeezed_state().expect("a slot ends just after c₂");
+            state = mux_squeezed_state(b, a_k, &state, &fresh);
+            for (x, f) in padded.iter_mut().zip(fresh_point) {
+                let _s = super::super::builder::census_hook::Scope::new("counted_pad_sel");
+                *x = b.mux(a_k, x.as_cell(), f.as_cell()).as_ext();
+            }
+        }
+        *transcript = WhirTranscript::from_squeezed_state(state);
+    }
 }
 
 /// The pre-port arena hints (the port test's oracles).
