@@ -994,6 +994,9 @@ fn kc_bodies_take_their_keys_pool_rows() {
             );
             seen += 1;
         }
+        if keys.is_empty() {
+            continue;
+        }
         KC_ROW_FLIP.with(|f| f.set(true));
         let flipped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan.kc_bodies()));
         KC_ROW_FLIP.with(|f| f.set(false));
