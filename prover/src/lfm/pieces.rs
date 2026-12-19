@@ -705,10 +705,10 @@ fn affine_periodic_of(
         .zip(&alpha[0])
         .map(|(b, a)| b.wrapping_sub(*a))
         .collect();
-    for s in 0..m {
+    for (s, base) in alpha.iter().enumerate() {
         for q in 1..3u64 {
             let row = prep(q as usize * m + s, 3);
-            let model = alpha[s].iter().zip(&beta).map(|(a, b)| a + q * b);
+            let model = base.iter().zip(&beta).map(|(a, b)| a + q * b);
             assert!(
                 row.iter().copied().eq(model),
                 "a round table's row {s} + {q}·{m} is not its affine model"
@@ -752,7 +752,7 @@ pub(crate) fn fold_affine_periodic(
         let mut s = vec![FEE::zero(); m];
         let mut quot = FEE::zero();
         for (l, w) in lw.iter().enumerate() {
-            s[l % m] += w.clone();
+            s[l % m] += *w;
             let a = (l / m) as u64;
             if a != 0 {
                 quot += FE::from(a) * w;
@@ -761,7 +761,7 @@ pub(crate) fn fold_affine_periodic(
         let s_all: FEE = s.iter().fold(FEE::zero(), |acc, x| acc + x);
         // Per block offset c: the residue part of each column, and the quotient's carry part.
         let mut g = vec![vec![FEE::zero(); width]; m];
-        let mut carry = vec![quot.clone(); m];
+        let mut carry = vec![quot; m];
         for c in 0..m {
             for (r, sr) in s.iter().enumerate() {
                 let row = &alpha[(c + r) % m];
@@ -771,7 +771,7 @@ pub(crate) fn fold_affine_periodic(
                     }
                 }
                 if c + r >= m {
-                    carry[c] += sr.clone();
+                    carry[c] += *sr;
                 }
             }
         }
@@ -781,7 +781,7 @@ pub(crate) fn fold_affine_periodic(
             let quotient = FE::from(q as u64) * &s_all + &carry[c];
             for ((out, gk), &b) in sum.iter_mut().zip(&g[c]).zip(beta) {
                 let v = if b == 0 {
-                    gk.clone()
+                    *gk
                 } else {
                     gk + FE::from(b) * &quotient
                 };
@@ -820,7 +820,7 @@ pub(crate) fn byte_table_sums(weights: &Weights) -> Option<Vec<FEE>> {
     let mut by_top = vec![FEE::zero(); 16];
     for (l, w) in lw.iter().enumerate() {
         let (l_lo, l_hi) = (l & 0xFF, l >> 8);
-        s += w.clone();
+        s += *w;
         if l_lo != 0 {
             a0 += FE::from(l_lo as u64) * w;
         }
@@ -831,7 +831,7 @@ pub(crate) fn byte_table_sums(weights: &Weights) -> Option<Vec<FEE>> {
         if lo != 0 {
             lo0 += FE::from(lo as u64) * w;
         }
-        by_top[l_lo >> 4] += w.clone();
+        by_top[l_lo >> 4] += *w;
     }
     let mut out = vec![FEE::zero(); 5];
     for (h, hw) in high.iter().enumerate() {

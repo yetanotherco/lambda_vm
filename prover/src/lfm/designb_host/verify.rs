@@ -1495,7 +1495,7 @@ fn b3l_values(
                             acc.on[v] = true;
                             acc.live.push(v);
                         }
-                        acc.low[v] += lwt.clone();
+                        acc.low[v] += *lwt;
                         for &(wd, v) in &rc.words {
                             let word = word_at(e, wd as usize, q);
                             if word == 0 {
@@ -1569,7 +1569,7 @@ fn b3l_values(
                             if wd != NONE {
                                 let v =
                                     rc.words.iter().find(|x| x.0 == wd).expect("a row's word").1;
-                                *out += vs[v].clone();
+                                *out += vs[v];
                             }
                         }
                     }
