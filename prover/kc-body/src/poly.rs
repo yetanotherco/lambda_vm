@@ -31,15 +31,27 @@ pub fn emit_eq_eval<B: KcBuild>(b: &mut B, r: &[B::Ext], x: &[B::Ext]) -> B::Ext
         x.len(),
         "eq's two points must have the same number of variables"
     );
-    let one = b.ext_code(Code::One);
-    let mut acc = one;
-    for (i, (&ri, &xi)) in r.iter().zip(x).enumerate() {
-        let rx = b.emul(ri, xi);
-        let not_r = b.esub(one, ri);
-        let not_x = b.esub(one, xi);
-        let term = b.emul_add(not_r, not_x, rx);
-        acc = if i == 0 { term } else { b.emul(acc, term) };
-    }
+    // A piece: its ports are the two points; its key the number of variables.
+    let key = PieceKey {
+        label: "emit_eq_eval",
+        words: vec![r.len() as u64],
+        lits: Vec::new(),
+    };
+    let mut ports = Ports::<B>::new();
+    ports.ext_run(r);
+    ports.ext_run(x);
+    let OutExt(acc) = b.piece(&key, &ports, |b, _| {
+        let one = b.ext_code(Code::One);
+        let mut acc = one;
+        for (i, (&ri, &xi)) in r.iter().zip(x).enumerate() {
+            let rx = b.emul(ri, xi);
+            let not_r = b.esub(one, ri);
+            let not_x = b.esub(one, xi);
+            let term = b.emul_add(not_r, not_x, rx);
+            acc = if i == 0 { term } else { b.emul(acc, term) };
+        }
+        OutExt(acc)
+    });
     b.leave("emit_eq_eval");
     acc
 }
