@@ -985,6 +985,33 @@ fn walk_schedule(
                     memo.insert(k.clone(), sched2::MemoState::Confirmed(Arc::clone(r)));
                 }
             }
+            // Each release macro's structure and own premises, once a process at the key's load
+            // (a resident and a one-shot verifier alike): page order v2's inner layout and the
+            // record's premises ([`super::sched2::units::Prep`]).
+            let t = std::time::Instant::now();
+            let preps: super::sched2::units::PrepCache = Default::default();
+            if let Some((_, recs, _)) = macros
+                && l3_mode() != "flat"
+            {
+                let made: Vec<(usize, (Arc<sched2::GroupRec>, Arc<super::sched2::units::Prep>))> =
+                    recs.values()
+                        .collect::<Vec<_>>()
+                        .par_iter()
+                        .map(|r| {
+                            super::sched2::units::Prep::of(r, &key.rom, &key.facts)
+                                .map(|p| (Arc::as_ptr(r) as usize, (Arc::clone(r), Arc::new(p))))
+                                .map_err(|e| {
+                                    format!("design B verify: a release macro's structure: {e}")
+                                })
+                        })
+                        .collect::<Result<_, String>>()?;
+                eprintln!(
+                    "DBV MACROS: {} macro structures and premises made at load in {:.0} ms",
+                    made.len(),
+                    t.elapsed().as_secs_f64() * 1e3
+                );
+                preps.lock().unwrap().extend(made);
+            }
             Ok(WalkState {
                 rom: std::sync::Mutex::new(
                     key.rom
@@ -998,7 +1025,7 @@ fn walk_schedule(
                 scratch: Default::default(),
                 release: key.rom.keys().copied().collect(),
                 macros: macros.is_some(),
-                preps: Default::default(),
+                preps,
             })
         })
         .as_ref()

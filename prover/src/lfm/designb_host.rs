@@ -5693,6 +5693,75 @@ mod release_rule_tests {
         n
     }
 
+    /// ★ Change L3: the verifier's flat v2 pages ([`layout_v2_entries`] over [`affine_runs_v2`])
+    /// name, page by page, exactly the rows the prover's [`page_order_v2`] places, chip by chip,
+    /// on random programs (templates of fixed rows per chip, affine and literal words, units of
+    /// random extents, empty stretches between some).
+    #[test]
+    fn flat_v2_pages_are_the_provers_order() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for trial in 0..200 {
+            let n_tpl = 1 + rnd(4) as usize;
+            let tpl_rows: Vec<[u32; NUM_CHIPS]> = (0..n_tpl)
+                .map(|_| core::array::from_fn(|c| if c < 3 { rnd(5) as u32 } else { 0 }))
+                .collect();
+            let n = 1 + rnd(60) as usize;
+            let mut per: Vec<(u128, Vec<u64>)> = Vec::with_capacity(n);
+            let mut t = 0usize;
+            let mut base = 0u64;
+            for _ in 0..n {
+                if rnd(3) == 0 {
+                    t = rnd(n_tpl as u64) as usize;
+                }
+                base += if rnd(4) == 0 { rnd(9) } else { 2 };
+                per.push((100 + t as u128, vec![base, rnd(3)]));
+            }
+            let mut units = Vec::new();
+            let mut at = rnd(4) as usize;
+            while at < n {
+                let len = 1 + rnd(12) as usize;
+                let hi = (at + len).min(n);
+                units.push((at, hi));
+                at = hi + rnd(3) as usize;
+            }
+            let seg_rows: Vec<[u32; NUM_CHIPS]> =
+                per.iter().map(|p| tpl_rows[(p.0 - 100) as usize]).collect();
+            let rom: HashMap<u128, Arc<Body>> = (0..n_tpl)
+                .map(|i| (100 + i as u128, Arc::new(Body::rows_only(tpl_rows[i]))))
+                .collect();
+            let want = page_order_v2(&per, |p| p.0, |p| &p.1, &seg_rows, &units).unwrap();
+            let entries = affine_runs_v2(&per, |p| p.0, |p| &p.1, &units).unwrap();
+            let pages = layout_v2_entries(&entries, &units, &rom).unwrap();
+            for c in 0..NUM_CHIPS {
+                let mut first = Vec::with_capacity(n);
+                let mut a = 0u32;
+                for r in &seg_rows {
+                    first.push(a);
+                    a += r[c];
+                }
+                let mut ps = pages[c].clone();
+                ps.sort_by_key(|p| p.offset);
+                let mut got: Vec<u32> = Vec::new();
+                for p in &ps {
+                    assert_eq!(p.offset, got.len() as u64, "trial {trial} chip {c}");
+                    let e = &entries[p.e as usize];
+                    for q in 0..(1usize << p.k) {
+                        let leaf = e.first_seg + (p.q0 as usize + q) * e.seg_stride as usize;
+                        let b = first[leaf] + p.start;
+                        got.extend(b..b + (1u32 << p.d));
+                    }
+                }
+                assert_eq!(got, want[c], "trial {trial} chip {c}");
+            }
+        }
+    }
+
     /// A run never wraps 2^64: 5, 5 + 2^62, 5 + 2^63, 5 + 3·2^62, 5 passed the old rule (the
     /// fourth repeat's 4·2^62 wrapped to 0 and the field test was skipped below 2^62), and the
     /// evaluator would have computed 5 + 2^64 = 5 + 2^32 − 1 in the field.

@@ -5073,9 +5073,6 @@ fn level1_from_key(
     } = keyed;
     let (artifacts, sched_s) = (&build.artifacts, *sched_s);
     let t = std::time::Instant::now();
-    // Under the walk's units the entries are made here, beside the upper levels.
-    sched.entries()?;
-    lap.stamp("level 1 key: entries");
     let one_by_one = verify::check_premises(key, sched)?;
     lap.stamp("level 1 key: memory premises");
     let (mine, st) = verify::level1_values(
@@ -5098,7 +5095,7 @@ fn level1_from_key(
          {:.3}s) layout {:.3}s paged tables {:.3}s B3L {:.3}s fixed {:.3}s)",
         sched_s + t.elapsed().as_secs_f64(),
         sched.leaves,
-        sched.entries().map_or(0, <[_]>::len),
+        sched.entries.len(),
         st.runs,
         st.checks,
         st.layout,
