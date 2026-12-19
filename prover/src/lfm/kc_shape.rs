@@ -155,7 +155,8 @@ impl KcShape {
     /// tail section's length after it), when it starts with `tag`: the section and its start.
     fn section_before(&self, end: usize, tag: u8) -> Option<(&[u8], usize)> {
         let at = end.checked_sub(8)?;
-        let len = usize::try_from(u64::from_le_bytes(self.0.get(at..end)?.try_into().ok()?)).ok()?;
+        let len =
+            usize::try_from(u64::from_le_bytes(self.0.get(at..end)?.try_into().ok()?)).ok()?;
         let start = at.checked_sub(len)?;
         let section = self.0.get(start..at)?;
         (section.first() == Some(&tag)).then_some((section, start))
