@@ -4268,9 +4268,14 @@ pub(super) fn verify_blake3_block_compression_using(
             verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key, release)?;
         stamp_plan(lap.take());
         // The process never returns freed pages on its own (the prover's
-        // allocator posture). Hand back what the plan freed before level 1's
-        // workers grow, so the two do not add up in the peak.
-        let _ = crate::alloc_purge::purge_now();
+        // allocator posture). Pages kept across blocks are reused by the next
+        // plan and level 1 without faulting them in again, so hand them back
+        // only past a cap on the process's resident memory: a resident
+        // verifier then purges every few blocks, not on every one, and its
+        // resident set stays bounded.
+        if resident_bytes().is_none_or(|r| r > VERIFY_PURGE_CAP) {
+            let _ = crate::alloc_purge::purge_now();
+        }
         lap.stamp("purge after the plan");
         let verdict = verify_levels_with_points(
             &plan,
@@ -4403,6 +4408,23 @@ fn verifier_level_plan_with(
     )
 }
 
+/// The verifier's resident cap: past it, after a block's plan, the allocator hands back its
+/// free pages ([`verify_blake3_block_compression_using`]); below it they are kept for the next
+/// block. 3 GiB: a resident verifier at one thread then purges about every 12 blocks and peaks
+/// at the cap plus one block's growth (measured 3.1 GiB at one thread, 3.35 at 12).
+const VERIFY_PURGE_CAP: u64 = 3 << 30;
+
+/// The process's resident set (Linux `VmRSS`), `None` where it cannot be read (then the
+/// verifier purges every block, as before the cap).
+fn resident_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        .map(|kib| kib << 10)
+}
+
 /// The ELF parsed once a process for the verifier's plans: kept with its bytes, and parsed
 /// again only when a call's bytes differ (another guest). The parse of the same bytes is the
 /// same program; a block's plan otherwise parses the ELF anew (about 5 ms at one thread).
@@ -4419,6 +4441,22 @@ fn parsed_elf(elf: &[u8]) -> Result<std::sync::Arc<executor::elf::Elf>, crate::E
         Arc::new(executor::elf::Elf::load(elf).map_err(|e| crate::Error::ElfLoad(e.to_string()))?);
     *kept = Some((elf.to_vec(), Arc::clone(&parsed)));
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod resident_cap_tests {
+    /// The resident set the purge cap is held against is read where the process can read it
+    /// (Linux): a positive size, below the cap for a test process.
+    #[test]
+    fn the_resident_set_is_read_on_linux() {
+        let r = super::resident_bytes();
+        if cfg!(target_os = "linux") {
+            let r = r.expect("VmRSS on Linux");
+            assert!(r > 0 && r < super::VERIFY_PURGE_CAP);
+        } else {
+            assert!(r.is_none());
+        }
+    }
 }
 
 #[cfg(test)]
