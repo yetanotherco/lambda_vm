@@ -2009,6 +2009,7 @@ pub fn w_range_tier_build(
     elf: &[u8],
     proofs: &[Vec<u8>],
     key: &crate::lfm::verifier_key::VerifierKey,
+    rows: Option<&WRows<'_>>,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     use crate::lfm::cluster_levels::{WList, w_release_join, w_release_wrap, w_rule};
     crate::lfm::cluster_levels::set_w_release();
@@ -2044,30 +2045,99 @@ pub fn w_range_tier_build(
         blocks.push((bits, leaves));
     }
     let (compression, nleaves) = rule_of.ok_or("no range file")?;
-    // The list: one wrap a leaf tier.
+    let bits = bits_of.ok_or("no range file")?;
+    // The list's leaves: one a leaf tier, the range files' first, then (from rows) the release
+    // census's leaves and the ceiling tiers above them.
+    let mut todo: std::collections::BTreeMap<Vec<u8>, crate::lfm::wlfm_leg::WlfmChild> =
+        Default::default();
+    for (_, leaves) in &blocks {
+        for leaf in leaves {
+            let tier = tier_bytes(&crate::lfm::designb_tier::level1_tier(&leaf.artifacts));
+            todo.entry(tier).or_insert_with(|| leaf.clone());
+        }
+    }
+    let from_files = todo.len();
+    // A tier both a range file and a rows line give: its rows leaf's wrap must be the file's (a
+    // check that a leaf of rows alone stands for the block's leaf).
+    let mut twins: Vec<(Vec<u8>, crate::lfm::wlfm_leg::WlfmChild)> = Vec::new();
+    let mut ceilings = 0usize;
+    if let Some(spec) = rows {
+        #[cfg(feature = "blake2b-320")]
+        {
+            let _ = spec;
+            return Err("design W's release from rows is the BLAKE3 build's".into());
+        }
+        #[cfg(not(feature = "blake2b-320"))]
+        {
+            let (census, ceil) = w_rows_leaves(elf, key, spec, &bits, nleaves)?;
+            for (tier, child) in census {
+                if todo.contains_key(&tier) {
+                    twins.push((tier, child));
+                } else {
+                    todo.insert(tier, child);
+                }
+            }
+            for (tier, child) in ceil {
+                if !todo.contains_key(&tier) {
+                    ceilings += 1;
+                    todo.insert(tier, child);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "W LIST leaves {} ({from_files} from the range files, {} more from rows, {ceilings} of \
+         them ceiling tiers; {} rows tiers also in the files)",
+        todo.len(),
+        todo.len() - from_files,
+        twins.len()
+    );
+    // The list: one wrap a leaf tier, built in parallel.
+    let t = Instant::now();
+    // (tier, leaf, a twin's check only)
+    let jobs: Vec<(Vec<u8>, crate::lfm::wlfm_leg::WlfmChild, bool)> = todo
+        .iter()
+        .map(|(t, c)| (t.clone(), c.clone(), false))
+        .chain(twins.iter().map(|(t, c)| (t.clone(), c.clone(), true)))
+        .collect();
+    let built = par_map(&jobs, |(_, leaf, _)| w_release_wrap(&bits, leaf))?;
     let mut wraps: std::collections::BTreeMap<Vec<u8>, crate::lfm::wlfm::WlfmArtifacts> =
         Default::default();
     let mut list_entries = Vec::new();
-    for (bits, leaves) in &blocks {
-        for leaf in leaves {
-            let tier = tier_bytes(&crate::lfm::designb_tier::level1_tier(&leaf.artifacts));
-            if wraps.contains_key(&tier) {
-                continue;
-            }
-            let t = Instant::now();
-            let (entry, wrap) = w_release_wrap(bits, leaf)?;
-            eprintln!("W LIST wrap built in {:.3} s", t.elapsed().as_secs_f64());
-            wraps.insert(tier, wrap);
-            list_entries.push(entry);
+    let mut twin_entries = Vec::new();
+    for ((tier, _, twin), (entry, wrap)) in jobs.into_iter().zip(built) {
+        if twin {
+            twin_entries.push((tier, entry));
+            continue;
+        }
+        wraps.insert(tier, wrap);
+        list_entries.push(entry);
+    }
+    for (tier, entry) in &twin_entries {
+        let file = list_entries
+            .iter()
+            .find(|e| tier_bytes(&e.l1) == *tier)
+            .ok_or("a twin tier without its file entry")?;
+        if file != entry {
+            return Err(
+                "a leaf of rows alone gives another wrap than the range file's leaf of its tier: \
+                 refused"
+                    .into(),
+            );
         }
     }
+    eprintln!(
+        "W LIST {} wraps built in {:.1} s ({} twins equal)",
+        list_entries.len(),
+        t.elapsed().as_secs_f64(),
+        twin_entries.len()
+    );
     let list = WList::new(list_entries)?;
     let list_bytes = list.to_bytes();
     // The joins: the cross product of the list's wrap shapes (every ordered pair, built from the
     // list, not from the pairs observed), so every pair of covered leaves has its join. A join is
     // a function of its wraps' shapes, the plan bits (one for the file) and the list's depth: one
     // wrap of each shape stands for its shape.
-    let bits = bits_of.ok_or("no range file")?;
     let mut shapes: std::collections::BTreeMap<Vec<u8>, crate::lfm::wlfm::WlfmArtifacts> =
         Default::default();
     for wrap in wraps.values() {
@@ -2093,40 +2163,13 @@ pub fn w_range_tier_build(
         }
     }
     let t = Instant::now();
-    let workers = std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let built: Vec<Result<Vec<(usize, crate::lfm::designb_tier::TierEntry)>, String>> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut out = Vec::new();
-                        loop {
-                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(pair) = pairs.get(k) else { break };
-                            out.push((k, w_release_join(&bits, pair, &list, compression)?));
-                        }
-                        Ok(out)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err("a W join build panicked".into()))
-                })
-                .collect()
-        });
-    let mut entries = Vec::with_capacity(pairs.len());
-    for part in built {
-        entries.extend(part?);
-    }
-    entries.sort_by_key(|(k, _)| *k);
-    let entries: Vec<_> = entries.into_iter().map(|(_, e)| e).collect();
+    let entries = par_map(&pairs, |pair| {
+        w_release_join(&bits, pair, &list, compression)
+    })?;
     eprintln!(
-        "W TABLE built in {:.1} s ({workers} workers)",
-        t.elapsed().as_secs_f64()
+        "W TABLE built in {:.1} s ({} workers)",
+        t.elapsed().as_secs_f64(),
+        release_workers()
     );
     // Each proof's line: its wrap pair's entry (in the table by construction).
     let mut lines = Vec::new();
@@ -2166,6 +2209,210 @@ pub fn w_range_tier_build(
     out.extend_from_slice(&list_bytes);
     out.extend_from_slice(&n.to_le_bytes());
     Ok((out, lines))
+}
+
+/// Design W's release from rows ([`w_range_tier_build`]): the census plan of an anchor block, the
+/// release census's leaves (one a line: `[<tag> ]<tier hex>/<9 LFM needs>/<7 lean needs>/<rounds>`,
+/// the corpus census's `leaf<k>=` value, or 13 rows by chip `a,b,..`) and the ceiling tiers above
+/// them (one-card U's rule, [`TierBuilder::ceiling_candidates`]: the componentwise maximum,
+/// `rungs` rungs of 2^(1/4) above it, every `step`-th prefix maximum below it; 0 none).
+pub struct WRows<'a> {
+    pub anchor: &'a [u8],
+    pub topology: &'a std::path::Path,
+    pub lines: &'a str,
+    pub rungs: u32,
+    pub step: usize,
+}
+
+/// The workers a release build runs its builds on: a quarter of this process's cores.
+fn release_workers() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).max(1))
+}
+
+/// `f` over `items` on [`release_workers`] threads, the results in item order.
+fn par_map<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Result<R, String> + Sync,
+) -> Result<Vec<R>, String> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<Result<Vec<(usize, R)>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..release_workers().min(items.len().max(1)))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(k) else { break };
+                        out.push((k, f(item)?));
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("a release build panicked".into()))
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(items.len());
+    for part in parts {
+        out.extend(part?);
+    }
+    out.sort_by_key(|(k, _)| *k);
+    Ok(out.into_iter().map(|(_, r)| r).collect())
+}
+
+/// One rows line of [`WRows`]: the census's tier hex when given, and the rows by chip (LFM chips
+/// 0-7 the first eight LFM needs, B3L / MUX / CAP / CAP_READ the lean needs 1-4: the census's
+/// needs are those chips' rows; the ninth LFM need is the fixed range group's).
+#[cfg(not(feature = "blake2b-320"))]
+fn w_rows_line(
+    line: &str,
+) -> Result<(Option<String>, [usize; crate::lfm::compiler::NUM_CHIPS]), String> {
+    let v = line
+        .split_whitespace()
+        .last()
+        .ok_or("an empty rows line")?;
+    let nums = |s: &str| -> Result<Vec<usize>, String> {
+        s.split(',')
+            .map(|x| x.parse::<usize>().map_err(|e| format!("a rows line {v}: {e}")))
+            .collect()
+    };
+    let mut rows = [0usize; crate::lfm::compiler::NUM_CHIPS];
+    let parts: Vec<&str> = v.split('/').collect();
+    match parts.len() {
+        1 => {
+            let r = nums(parts[0])?;
+            if r.len() != rows.len() {
+                return Err(format!("a rows line of {} chips, not {}", r.len(), rows.len()));
+            }
+            rows.copy_from_slice(&r);
+            Ok((None, rows))
+        }
+        4 => {
+            let (lfm, lean) = (nums(parts[1])?, nums(parts[2])?);
+            if lfm.len() != 9 || lean.len() != 7 {
+                return Err(format!("a rows line {v}: 9 LFM needs and 7 lean needs"));
+            }
+            rows[..8].copy_from_slice(&lfm[..8]);
+            rows[8..12].copy_from_slice(&lean[1..5]);
+            Ok((Some(parts[0].to_string()), rows))
+        }
+        _ => Err(format!("a rows line {v}: <hex>/<lfm>/<lean>/<rounds> or 13 rows")),
+    }
+}
+
+/// [`WRows`]' leaves on the anchor's plan, held to the range files' plan bits `bits` and leaf
+/// count `nleaves`: the census's (each rebuilt tier equal to the census's hex when given), then
+/// the ceilings', each keyed by its tier bytes. A ceiling that does not build is skipped, by name.
+#[cfg(not(feature = "blake2b-320"))]
+#[allow(clippy::type_complexity)]
+fn w_rows_leaves(
+    elf: &[u8],
+    key: &crate::lfm::verifier_key::VerifierKey,
+    spec: &WRows<'_>,
+    bits: &crate::lfm::cluster_levels::WPlanBits,
+    nleaves: usize,
+) -> Result<
+    (
+        Vec<(Vec<u8>, crate::lfm::wlfm_leg::WlfmChild)>,
+        Vec<(Vec<u8>, crate::lfm::wlfm_leg::WlfmChild)>,
+    ),
+    String,
+> {
+    use crate::lfm::cluster_levels::w_release_leaf_of_rows;
+    use crate::lfm::designb_tier::{level1_tier, tier_bytes, tier_rows};
+    let (plan, leaves, anchor_bits) =
+        crate::lfm::cluster_levels::w_release_anchor(elf, spec.anchor, spec.topology, key)?;
+    if anchor_bits != *bits || leaves != nleaves {
+        return Err("the anchor's W plan bits or leaf count are not the range files': refused".into());
+    }
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut lines = Vec::new();
+    for line in spec.lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let l = w_rows_line(line)?;
+        if !lines.contains(&l) {
+            lines.push(l);
+        }
+    }
+    let census = par_map(&lines, |(want, rows)| {
+        let child = w_release_leaf_of_rows(&plan, *rows)?;
+        let tier = tier_bytes(&level1_tier(&child.artifacts));
+        if let Some(want) = want
+            && hex(&tier) != *want
+        {
+            return Err(format!(
+                "a rows line's rebuilt leaf tier is not its census tier (rows {rows:?}): refused"
+            ));
+        }
+        Ok((tier, child))
+    })?;
+    let all: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> = lines.iter().map(|(_, r)| *r).collect();
+    let candidates = TierBuilder::ceiling_candidates(&all, spec.rungs, spec.step);
+    let ceil = par_map(&candidates, |rows| {
+        Ok(w_release_leaf_of_rows(&plan, *rows)
+            .map_err(|e| eprintln!("W CEILING rows {rows:?} ERROR {e}"))
+            .ok())
+    })?;
+    let mut out = Vec::new();
+    for (k, (rows, child)) in candidates.iter().zip(ceil).enumerate() {
+        let Some(child) = child else { continue };
+        let t = level1_tier(&child.artifacts);
+        eprintln!(
+            "W CEILING {k} rows {} tier rows {} tier {}",
+            rows.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
+            tier_rows(&t),
+            hex(&tier_bytes(&t))
+        );
+        out.push((tier_bytes(&t), child));
+    }
+    eprintln!(
+        "W ROWS {} census lines ({} distinct tiers), {} ceiling candidates ({} built)",
+        lines.len(),
+        census
+            .iter()
+            .map(|(t, _)| t)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        candidates.len(),
+        out.len()
+    );
+    Ok((census, out))
+}
+
+/// Design W's leaf tiers of rows (the coverage census's ceilings, nothing built above them): each
+/// rows line of `lines` ([`WRows`]' format) on the anchor's plan, its tier hex or its error.
+#[cfg(not(feature = "blake2b-320"))]
+pub fn w_leaf_tiers_of_rows(
+    elf: &[u8],
+    key: &crate::lfm::verifier_key::VerifierKey,
+    anchor: &[u8],
+    topology: &std::path::Path,
+    lines: &str,
+) -> Result<Vec<Result<(u64, String), String>>, String> {
+    use crate::lfm::designb_tier::{level1_tier, tier_bytes, tier_rows};
+    crate::lfm::cluster_levels::set_w_release();
+    let (plan, _, _) = crate::lfm::cluster_levels::w_release_anchor(elf, anchor, topology, key)?;
+    let rows: Vec<_> = lines
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(w_rows_line)
+        .collect::<Result<_, _>>()?;
+    par_map(&rows, |(_, r)| {
+        Ok(
+            crate::lfm::cluster_levels::w_release_leaf_of_rows(&plan, *r).map(|c| {
+                let t = level1_tier(&c.artifacts);
+                (
+                    tier_rows(&t),
+                    tier_bytes(&t).iter().map(|x| format!("{x:02x}")).collect(),
+                )
+            }),
+        )
+    })
 }
 
 /// Design W's refusal fixtures: the W list `list` with the entry of the published range file

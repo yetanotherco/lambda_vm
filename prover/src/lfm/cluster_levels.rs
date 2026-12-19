@@ -4035,6 +4035,10 @@ mod production_pin;
 /// worker and the verifier read the same pinned file.
 pub(crate) fn w_on() -> bool {
     static FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if W_TEST_LIST.with(|l| l.get().is_some()) {
+        return super::designb_tier::TIER_KEY;
+    }
     super::designb_tier::TIER_KEY
         && (W_RELEASE.load(std::sync::atomic::Ordering::Relaxed)
             || *FILE.get_or_init(|| {
@@ -4043,6 +4047,14 @@ pub(crate) fn w_on() -> bool {
                     .flatten()
                     .is_some_and(|f| is_w_rule(&f.rule))
             }))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: this thread's W list file (W on for this thread, its range leaves covered on
+    /// the file), so a unit test reads no environment and leaves other threads untouched.
+    pub(crate) static W_TEST_LIST: std::cell::Cell<Option<&'static super::designb_tier::TierFile>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A W release build (the `wrangetier` / `wlisttamper` tools): W is on before any W file exists.
@@ -4309,6 +4321,10 @@ pub(crate) fn w_list() -> Result<&'static WList, String> {
 /// none in a W release build that reads no list yet (its leaves on natural tiers); else refused by
 /// name.
 pub(crate) fn w_list_file() -> Result<Option<&'static super::designb_tier::TierFile>, String> {
+    #[cfg(test)]
+    if let Some(file) = W_TEST_LIST.with(|l| l.get()) {
+        return Ok(Some(file));
+    }
     match w_list() {
         Ok(list) => Ok(Some(&list.file)),
         Err(_)
@@ -5017,6 +5033,50 @@ pub(crate) fn w_release_wrap(
     Ok((entry, a))
 }
 
+/// Design W's release, a range leaf of rows by chip `rows` on the anchor plan `plan`: the
+/// shape-only build the verifier derives a leaf with (the canonical tier of those rows, natural
+/// in a W release build that reads no list yet), as the child a wrap is built over. The list's
+/// leaves of the release census and its ceiling tiers (no block has them yet) are built so.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn w_release_leaf_of_rows(
+    plan: &WhirBlockPlan,
+    rows: [usize; super::compiler::NUM_CHIPS],
+) -> Result<WlfmChild, String> {
+    let width = super::compiler::emit_rows(&[], 0, 0)
+        .into_array()
+        .map(|b| b.width);
+    let leaf_rows = super::wlfm::ProgramRows {
+        greedy_lean_tail: plan.greedy_lean_tail,
+        lean_tail: levels::level_lean_tail(1),
+        real: rows,
+        width,
+    };
+    let bounds = cluster_bounds(plan)?;
+    let build = levels::build_level_shape(
+        &leaf_rows,
+        level_rounds(plan),
+        (LevelStop::DEFAULT, 1),
+        LastLevel::pinned(),
+        Some(bounds.leaves[0]),
+    )?;
+    Ok(leaf_child(plan, &build))
+}
+
+/// Design W's release from rows: the plan of block `input` (two or more ranges under
+/// `topology`), its leaf count, and its W plan bits (the release holds them equal to its range
+/// files').
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn w_release_anchor(
+    elf: &[u8],
+    input: &[u8],
+    topology: &std::path::Path,
+    key: &super::verifier_key::VerifierKey,
+) -> Result<(WhirBlockPlan, usize, WPlanBits), String> {
+    let (plan, leaves) = anchor_plan(elf, input, topology, key)?;
+    let bits = WPlanBits::of(&plan);
+    Ok((plan, leaves, bits))
+}
+
 /// Design W's range tier file entry over the wraps `wraps` (leaf order; their list `list`): the
 /// join of catalog legs and the levels above it built on the host as the prover's, keyed by the
 /// wraps' shapes.
@@ -5239,6 +5299,75 @@ pub(crate) fn w_prove_streamed_wrap(
 #[cfg(test)]
 mod w_tests {
     use super::*;
+
+    /// ★ Design W's ceiling tiers (completeness): a range leaf above every observed list entry is
+    /// padded to the least ceiling tier that holds it (one-card U's rule above the observed
+    /// leaf's rows), and a leaf above every ceiling is refused by name. The leaves are built from
+    /// rows as the release builds its list ([`w_release_leaf_of_rows`]'s shape-only build, the
+    /// verifier's derivation of a leaf), on this thread's test list.
+    #[cfg(all(feature = "tier-key", not(feature = "blake2b-320")))]
+    #[test]
+    fn a_w_leaf_above_the_list_pads_to_a_ceiling_and_above_every_ceiling_is_refused() {
+        use super::super::designb_tier::{TierEntry, TierFile, level1_tier, tier_bytes, tier_rows};
+        let width = super::super::compiler::emit_rows(&[], 0, 0)
+            .into_array()
+            .map(|b| b.width);
+        let leaf = |rows: [usize; super::super::compiler::NUM_CHIPS]| {
+            let r = super::super::wlfm::ProgramRows {
+                greedy_lean_tail: false,
+                lean_tail: levels::level_lean_tail(1),
+                real: rows,
+                width,
+            };
+            levels::build_level_shape(
+                &r,
+                Some(3),
+                (LevelStop::DEFAULT, 1),
+                LastLevel::pinned(),
+                Some([7u8; 32]),
+            )
+            .map(|b| level1_tier(&b.artifacts))
+        };
+        // A census leaf's rows by chip (block 25348477's leaf 0: LFM chips 0-7, then B3L, MUX,
+        // CAP, CAP_READ).
+        let a = [
+            30721, 336211, 1237439, 49640, 240763, 392724, 383346, 53, 106264, 444727, 0, 0, 0,
+        ];
+        let scaled = |f: f64| a.map(|x| (x as f64 * f).ceil() as usize);
+        let observed = leaf(a).expect("the observed leaf");
+        // The list: the observed leaf and the ceilings above it (rungs to 4x), one entry a tier.
+        let mut entries: std::collections::BTreeMap<Vec<u8>, TierEntry> = Default::default();
+        for rows in super::super::lean_plan::TierBuilder::ceiling_candidates(&[a], 8, 0) {
+            let t = leaf(rows).expect("a ceiling leaf");
+            entries.entry(tier_bytes(&t)).or_insert_with(|| TierEntry {
+                l1: t.clone(),
+                levels: 2,
+                upper_ids: vec![*blake3::hash(&tier_bytes(&t)).as_bytes()],
+                last: t,
+                last_roots: Vec::new(),
+            });
+        }
+        assert!(entries.contains_key(&tier_bytes(&observed)), "rung 0 is the observed leaf");
+        assert!(entries.len() >= 3, "the ceilings add tiers above the observed leaf");
+        let above = leaf(scaled(1.3)).expect("the natural tier of a larger leaf");
+        assert!(!entries.contains_key(&tier_bytes(&above)), "the larger leaf's tier is a new one");
+        let file: &'static TierFile = Box::leak(Box::new(
+            TierFile::new(b"test W list".to_vec(), entries.into_values().collect()).unwrap(),
+        ));
+        W_TEST_LIST.with(|l| l.set(Some(file)));
+        let padded = leaf(scaled(1.3));
+        let refused = leaf(scaled(5.0));
+        W_TEST_LIST.with(|l| l.set(None));
+        let padded = padded.expect("a leaf above the observed one pads to a ceiling");
+        assert!(file.lookup(&padded).is_ok(), "the padded leaf takes a list tier");
+        assert_ne!(padded, observed, "the observed tier does not hold the larger leaf");
+        assert!(tier_rows(&padded) >= tier_rows(&above));
+        let e = refused.expect_err("a leaf above every ceiling");
+        assert!(
+            e.contains("range leaf") && e.contains("the release needs a ceiling tier above it"),
+            "{e}"
+        );
+    }
 
     /// Design W: the range tier file's key holds every wrap's whole shape, its round form included
     /// (two wrap pairs that differ only in wrap 1's round form have two keys), and the W rule states

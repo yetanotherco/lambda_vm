@@ -539,12 +539,12 @@ fn main() {
                     })
                 })
                 .collect();
-            let build = if w {
-                lean_plan::w_range_tier_build
+            let built = if w {
+                lean_plan::w_range_tier_build(&elf, &proofs, &vk, None)
             } else {
-                lean_plan::range_tier_build
+                lean_plan::range_tier_build(&elf, &proofs, &vk)
             };
-            let (out, lines) = build(&elf, &proofs, &vk).unwrap_or_else(|e| {
+            let (out, lines) = built.unwrap_or_else(|e| {
                 eprintln!("{cmd}: {e}");
                 std::process::exit(1)
             });
@@ -574,6 +574,88 @@ fn main() {
                 out.len(),
                 blake3::hash(&out).to_hex()
             );
+        }
+        Some("wrangetierrows") => {
+            // `lean_plan wrangetierrows <verifier key> <elf> <out> <topology> <anchor input>
+            // <rows file> <rungs> <step> <range proof>...`: `wrangetier` with the W list's leaves
+            // also built from rows (the release census's leaves, one a line: the corpus census's
+            // `leaf<k>=` value or 13 rows by chip) on the anchor block's plan, and the ceiling
+            // tiers above them (one-card U's rule: the componentwise maximum, <rungs> rungs of
+            // 2^(1/4) above it, every <step>-th prefix maximum below it; 0 none). Writes <out>
+            // and <out>.wlist.
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let anchor = std::fs::read(&args[6]).expect("the anchor input reads");
+            let lines = std::fs::read_to_string(&args[7]).expect("the rows file reads");
+            let rows = lean_plan::WRows {
+                anchor: &anchor,
+                topology: std::path::Path::new(&args[5]),
+                lines: &lines,
+                rungs: args[8].parse().expect("rungs"),
+                step: args[9].parse().expect("step"),
+            };
+            if args.len() < 11 {
+                eprintln!("wrangetierrows: no range proof given (the plan bits and leaf count)");
+                std::process::exit(2);
+            }
+            let proofs: Vec<Vec<u8>> = args[10..]
+                .iter()
+                .map(|p| std::fs::read(p).expect("the range proof reads"))
+                .collect();
+            let t = std::time::Instant::now();
+            let (out, lines) = lean_plan::w_range_tier_build(&elf, &proofs, &vk, Some(&rows))
+                .unwrap_or_else(|e| {
+                    eprintln!("wrangetierrows: {e}");
+                    std::process::exit(1)
+                });
+            for (p, l) in args[10..].iter().zip(&lines) {
+                println!("RANGETIER {p} {l}");
+            }
+            let (body, n) = out.split_at(out.len() - 8);
+            let n = u64::from_le_bytes(n.try_into().expect("8 bytes")) as usize;
+            let (range, list) = body.split_at(body.len() - n);
+            std::fs::write(format!("{}.wlist", args[4]), list).expect("the W list writes");
+            std::fs::write(&args[4], range).expect("the range tier file writes");
+            println!(
+                "SUMMARY wrangetierrows list {} bytes blake3 {} range file {} bytes blake3 {} in {:.1} s",
+                list.len(),
+                blake3::hash(list).to_hex(),
+                range.len(),
+                blake3::hash(range).to_hex(),
+                t.elapsed().as_secs_f64()
+            );
+        }
+        Some("wleaftiers") => {
+            // `lean_plan wleaftiers <verifier key> <elf> <topology> <anchor input> <rows file>`:
+            // each rows line's range leaf tier on the anchor's plan (design W's coverage census
+            // of built ceilings; nothing built above the leaf).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let anchor = std::fs::read(&args[5]).expect("the anchor input reads");
+            let lines = std::fs::read_to_string(&args[6]).expect("the rows file reads");
+            let out = lean_plan::w_leaf_tiers_of_rows(
+                &elf,
+                &vk,
+                &anchor,
+                std::path::Path::new(&args[4]),
+                &lines,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("wleaftiers: {e}");
+                std::process::exit(1)
+            });
+            for (i, r) in out.iter().enumerate() {
+                match r {
+                    Ok((rows, hex)) => println!("WLEAFTIER {i} tier_rows={rows} tier={hex}"),
+                    Err(e) => println!("WLEAFTIER {i} ERROR {e}"),
+                }
+            }
         }
         Some("rangecensus") => {
             // `lean_plan rangecensus <verifier key> <elf> <topology> <compression> <input>...`:
