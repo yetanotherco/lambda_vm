@@ -121,10 +121,12 @@ hint.rs: pub next: bool,
 hint.rs: pub sent: usize,
 hint.rs: pub fn words(&self) -> usize {
 hint.rs: pub enum CurrentBlock<B: KcBuild> {
+hint.rs: pub type CurrentOpening<B> = (CurrentBlock<B>, Vec<<B as KcBuild>::Digest>);
+hint.rs: pub type NextOpening<B> = (Vec<<B as KcBuild>::Ext>, Vec<<B as KcBuild>::Digest>);
 hint.rs: pub struct RoundStorage<B: KcBuild> {
 hint.rs: pub sumchecks: Vec<Vec<Vec<B::Ext>>>,
-hint.rs: pub currents: Vec<Vec<(CurrentBlock<B>, Vec<B::Digest>)>>,
-hint.rs: pub nexts: Vec<Vec<(Vec<B::Ext>, Vec<B::Digest>)>>,
+hint.rs: pub currents: Vec<Vec<CurrentOpening<B>>>,
+hint.rs: pub nexts: Vec<Vec<NextOpening<B>>>,
 hint.rs: pub roots: Vec<Option<B::Digest>>,
 hint.rs: pub oods: Vec<Option<B::Ext>>,
 hint.rs: pub nonces: Vec<RoundNonces<B::Felt>>,
