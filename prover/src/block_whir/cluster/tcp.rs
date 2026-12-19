@@ -3317,11 +3317,9 @@ impl Worker<'_> {
             let pair_prebuild = &mut pair_prebuild;
             let (socket, open, attempt) = (&self.socket, self.open, self.attempt);
             let commit = scope.spawn(move || {
-                // Design A13 (A/B word, `ZF_A13_COLPAR=0` is A12's): the leaf's columns with
-                // each table's on the whole pool too (this worker's base has ended).
-                crate::lfm::wlfm::set_columns_on_pool(
-                    std::env::var("ZF_A13_COLPAR").as_deref() != Ok("0"),
-                );
+                // Design A13: the leaf's columns with each table's on the whole pool too (this
+                // worker's base has ended or is ending): its prepare 0.15-0.4 s shorter on Box B.
+                crate::lfm::wlfm::set_columns_on_pool(true);
                 let pre = crate::lfm::levels::level1_share_prebuild(
                     plan,
                     program,

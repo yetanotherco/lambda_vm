@@ -6313,13 +6313,6 @@ fn prepare_pair_level1(
     Ok(pre)
 }
 
-/// Design A13 (A/B word, `ZF_A13_PEXEC=0` is A12's waves): the worker's level-1 parts executed
-/// at once ([`super::executor::StreamedExecution::defer_parts`]).
-fn a13_pexec() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZF_A13_PEXEC").as_deref() != Ok("0"))
-}
-
 /// The worker's level 1 executed as its arena lands, beside its base openings: the front from
 /// Bind's roots and answers first, then every base group's words in any order (its own as it
 /// opens them, the coordinator's as they arrive), then filled. `Ok(None)` when `abort` says so
@@ -6371,8 +6364,9 @@ pub(crate) fn level1_share_fill(
         )
         .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
         // Design A13: the parts (each base group's) kept as they land and executed at once at
-        // the end, each on a thread of its own, when the setup made them independent.
-        let at_once = a13_pexec() && ex.defer_parts();
+        // the end, each on a thread of its own, when the setup made them independent. Box B, 13
+        // first-visit blocks, both leaves: 1.189x -> 1.151 / 1.155x ordinary (out-designA13.md).
+        let at_once = ex.defer_parts();
         hand_on_lean(&mut ex, lean_tx.as_ref());
         held[0].set(front).map_err(|_| "the front landed twice")?;
         ex.land_piece(0, held[0].get().ok_or("the front")?)
@@ -7263,7 +7257,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             let (lean_tx, lean_fill) = spawn_level1_lean_fill(scope, program, pool, lean_beside);
             // Design A13: the parts kept as they land, and run at once whenever no word is
             // waiting (and at the end), when the setup made them independent.
-            let at_once = beside && a13_pexec() && ex.defer_parts();
+            let at_once = beside && ex.defer_parts();
             hand_on_lean(&mut ex, lean_tx.as_ref());
             let mut landed = vec![false; npieces];
             let (mut waves_before, mut wave_secs_before) = (0usize, 0.0f64);
