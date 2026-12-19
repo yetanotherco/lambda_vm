@@ -113,12 +113,51 @@ pub(crate) fn check_macros_pin(
     Ok(())
 }
 
+/// ★ The level-1 ROM ([`KEY_ENV`]) is taken only if the verifier key pins the digest of the bytes
+/// this process parsed (a version-6 key, [`super::super::verifier_key::VerifierKey::designb_rom`]):
+/// a ROM under no key, under a key that pins none, or whose parsed bytes are not the pinned ones is
+/// refused by name. The path is never read again: the digest is [`ReleaseKey::file_digest`], of the
+/// bytes [`parse_rom`] read. No ROM given: nothing (the key's pin, if any, names no file in use).
+pub(crate) fn check_rom_pin(
+    key: Option<&super::super::verifier_key::VerifierKey>,
+) -> Result<(), String> {
+    match release_key()? {
+        Some(rom) => rom_pin_holds(
+            &rom.path,
+            &rom.file_digest,
+            key.and_then(|k| k.designb_rom()),
+        ),
+        None => Ok(()),
+    }
+}
+
+/// [`check_rom_pin`]'s rule: the parsed ROM's digest `digest` (of the file at `path`) against the
+/// key's `pin`.
+fn rom_pin_holds(path: &str, digest: &[u8; 32], pin: Option<[u8; 32]>) -> Result<(), String> {
+    let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    match pin {
+        Some(pin) if pin == *digest => Ok(()),
+        Some(pin) => Err(format!(
+            "the design B level-1 ROM {path} (digest {}) is not the one the verifier key pins \
+             ({}): refused",
+            hex(digest),
+            hex(&pin)
+        )),
+        None => Err(format!(
+            "the design B level-1 ROM {path} (digest {}): the verifier key pins no ROM (a \
+             version-6 key): refused",
+            hex(digest)
+        )),
+    }
+}
+
 /// The release key's level-1 part: every body by its template id.
 pub(crate) struct ReleaseKey {
     pub(crate) rom: HashMap<u128, Arc<Body>>,
     /// Each body's address facts ([`Facts`]), for the schedule's memory premises.
     pub(crate) facts: HashMap<u128, Facts>,
-    /// BLAKE3 of the file as read (a report; the release digest check is the key's, G6).
+    /// BLAKE3 of the file as read and parsed: the verifier key's ROM pin is held to it
+    /// ([`check_rom_pin`]).
     pub(crate) file_digest: [u8; 32],
     pub(crate) path: String,
 }
@@ -1953,6 +1992,19 @@ pub(crate) fn level1_values(
 mod tests {
     use super::super::{body_id, rom_digest_of};
     use super::*;
+
+    /// ★ The ROM is held to the key's pin on the digest of the bytes parsed: a key that pins no
+    /// ROM, or another ROM, is refused by name; the pinned digest is accepted.
+    #[test]
+    fn an_unpinned_or_substituted_rom_is_refused() {
+        let parsed = *blake3::hash(b"the ROM bytes parsed").as_bytes();
+        let other = *blake3::hash(b"a substituted ROM").as_bytes();
+        let e = rom_pin_holds("rom.bin", &parsed, None).unwrap_err();
+        assert!(e.contains("pins no ROM"), "{e}");
+        let e = rom_pin_holds("rom.bin", &parsed, Some(other)).unwrap_err();
+        assert!(e.contains("is not the one the verifier key pins"), "{e}");
+        assert!(rom_pin_holds("rom.bin", &parsed, Some(parsed)).is_ok());
+    }
 
     /// A one-chip body (chip CONST) of one row: `cells` as (constant, word), `n_words` words.
     fn body(cells: &[(u64, u32)], n_words: u32) -> Body {

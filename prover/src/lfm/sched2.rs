@@ -1249,10 +1249,25 @@ fn derive_leaf(
         ));
     }
     let val0 = body.val0;
-    rom.lock()
-        .unwrap()
-        .entry(h)
-        .or_insert_with(|| Some(Arc::new(body)));
+    // A body already held under `h` (the release ROM's on the verifier) must agree with the one
+    // derived here on what its template id does not hash: the first value word (which words are
+    // outside reads, the memory premises' facts) and the word count.
+    match rom.lock().unwrap().entry(h) {
+        std::collections::hash_map::Entry::Occupied(held) => {
+            if let Some(held) = held.get()
+                && (held.val0, held.n_words) != (body.val0, body.n_words)
+            {
+                return Err(format!(
+                    "{label}: template {h:032x} is held with first value word {} of {} words; \
+                     the leaf derives {} of {}: refused",
+                    held.val0, held.n_words, body.val0, body.n_words
+                ));
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(Some(Arc::new(body)));
+        }
+    }
     Ok((h, val0))
 }
 
@@ -4238,6 +4253,52 @@ mod tests {
                 assert_eq!(d.values().next().unwrap().len(), 2, "two structures in it");
             }
         }
+    }
+
+    /// ★ A template held with another first value word or word count than the leaf derives (a
+    /// substituted ROM body under an honest id) is refused at the leaf; the honest body passes.
+    #[test]
+    fn a_held_body_with_another_val0_or_word_count_is_refused() {
+        use super::super::super::instr::BaseOp;
+        let instrs = vec![Instr::BaseAlu {
+            op: BaseOp::Add,
+            out: Addr(10),
+            a: Addr(7),
+            b: Addr(8),
+            c: Addr(0),
+            mult: 0,
+        }];
+        let leaves = [(0, 1, "add")];
+        let absolute = vec![false; 16];
+        let mask = mult_mask();
+        let zeros = [0u32; 1];
+        let h = derive(&instrs, 0, 0, &absolute, &mask, "add").0;
+        let fresh = || derive(&instrs, 0, 0, &absolute, &mask, "add").2;
+        let run = |held: Body| {
+            let rom: Rom = Mutex::new(HashMap::from([(h, Some(Arc::new(held)))]));
+            let dmap: DMap = Mutex::new(IdMap::default());
+            let mut new = 0;
+            bodies_in(
+                &rom,
+                &dmap,
+                &mask,
+                &instrs,
+                &leaves,
+                &absolute,
+                (&zeros, &zeros, 0, 0),
+                &mut new,
+            )
+            .map(|(flat, _)| flat.bodies)
+        };
+        assert_eq!(run(fresh()).expect("the honest body"), vec![h]);
+        let mut val0 = fresh();
+        val0.val0 += 1;
+        let e = run(val0).unwrap_err();
+        assert!(e.contains("first value word"), "{e}");
+        let mut words = fresh();
+        words.n_words += 1;
+        let e = run(words).unwrap_err();
+        assert!(e.contains("first value word"), "{e}");
     }
 
     /// The merge of pieces gives [`super::super::affine_runs`]'s entries over the same leaves

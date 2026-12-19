@@ -694,6 +694,25 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        Some("rompin") => {
+            // `lean_plan rompin <key in> <ROM file> <key out>`: the verifier key pinning the design
+            // B level-1 ROM file (`LAMBDA_DESIGNB_KEY`, a version-6 key; its other pins kept).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the key reads"),
+            )
+            .expect("a verifier key");
+            let rom = std::fs::read(&args[3]).expect("the ROM file reads");
+            let out = vk
+                .with_designb_rom(*blake3::hash(&rom).as_bytes())
+                .to_bytes();
+            std::fs::write(&args[4], &out).expect("the key writes");
+            println!(
+                "ROMPIN rom {} -> key {} bytes, blake3 {}",
+                blake3::hash(&rom).to_hex(),
+                out.len(),
+                blake3::hash(&out).to_hex()
+            );
+        }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <in>...`: one tier file of shards' files.
             let files: Vec<Vec<u8>> = args[3..]
