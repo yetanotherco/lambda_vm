@@ -36,6 +36,36 @@ enum LitR {
     LabelBytes(u64, u8, u8, u8),
     /// No recipe fits the training instances (or one instance only and they vary later).
     None,
+    /// A derived recipe ([`DLit`], by index): no training.
+    Derived(u32),
+}
+
+/// A literal lane derived from the emitter at release (no training): its value is `k` plus the
+/// commit label's little-endian bytes `i` placed at byte `pos` (`lab`), the fork's native index's
+/// bytes likewise (`fork`), and the timestamp base of the group's `ts`-th CPU table. The byte
+/// places and the table come from emitter runs at release with the absorbed label / fork index /
+/// one CPU base moved (`census_hook::OVR_*`); the values at replay from the plan's own functions
+/// (`commit_label`, the group index, `cpu::timestamp_bases`).
+#[derive(Clone, Debug)]
+struct DLit {
+    k: u64,
+    lab: Vec<(u8, u8)>,
+    fork: Vec<(u8, u8)>,
+    ts: Option<u8>,
+}
+
+fn dlit_value(d: &DLit, label: u64, g: u64, ts: &[u64]) -> u64 {
+    let mut v = d.k;
+    for &(pos, i) in &d.lab {
+        v = v.wrapping_add(((label >> (8 * i as u32)) & 0xff) << (8 * pos as u32));
+    }
+    for &(pos, i) in &d.fork {
+        v = v.wrapping_add(((g >> (8 * i as u32)) & 0xff) << (8 * pos as u32));
+    }
+    if let Some(t) = d.ts {
+        v = v.wrapping_add(ts[t as usize]);
+    }
+    v
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,6 +125,7 @@ fn x_of(r: &LitR, x: &[i128; 4]) -> Option<u64> {
         }
         LitR::LabelBytes(c, j, m, t) => Some(label_bytes(c, j, m, t, x[0])),
         LitR::None => None,
+        LitR::Derived(_) => None,
     }
 }
 
@@ -741,6 +772,176 @@ fn kcreplay() {
         }
         println!("KC train {block}: {} keys so far", train.len());
     }
+    // 1b. `KC_DERIVE=1`: each K / C key's literal recipes derived from the emitter, no training:
+    // one stripped run per key on the first job holding it (its constants), runs with the absorbed
+    // label / fork index set to 0 and to a byte marker (each literal's label / fork bytes and their
+    // places), and for C keys one run per CPU table of the group on a plan whose table's base moved
+    // (which literals carry which table's base).
+    let derive = std::env::var("KC_DERIVE").is_ok_and(|v| v == "1");
+    let mut dlits: Vec<DLit> = Vec::new();
+    let mut derived_rec: HashMap<String, Vec<LitR>> = HashMap::new();
+    if derive {
+        const M: u64 = 0x8877_6655_4433_2211;
+        const ADD: u64 = 1 << 12;
+        let t_d = Instant::now();
+        for (block, elf_path, proof) in jobs.iter().take(ntrain) {
+            let progs = oracle_of(*block, elf_path, proof, None);
+            for o in &progs {
+                for i in 0..o.groups.len() {
+                    if !matches!(o.classes.get(i), Some('K' | 'C'))
+                        || derived_rec.contains_key(&o.keys[i])
+                        || !macros.recs.contains_key(&o.keys[i])
+                    {
+                        continue;
+                    }
+                    let g = o.groups[i];
+                    let cap = |plan: &WhirBlockPlan, ol: Option<u64>, of_: Option<u64>| -> Vec<u64> {
+                        pool1.install(|| {
+                            use super::super::super::super::whir_block::s2::SHAPES;
+                            SHAPES.with(|s| s.set(Some(o.table)));
+                            hook::OVR_LABEL.with(|x| x.set(ol));
+                            hook::OVR_FORK.with(|x| x.set(of_));
+                            let mut b = plan.closed_block_builder();
+                            let mut at = 0u32;
+                            let fr = plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                            let _ = b.seal();
+                            let first = b.next_addr();
+                            b.resume_at(first, 0, &[]).unwrap();
+                            hook::STRIP.with(|x| x.set(true));
+                            hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                            let mut at2 = 0u32;
+                            let r = plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+                            hook::STRIP.with(|x| x.set(false));
+                            let v = hook::CAPTURE.with(|c| c.borrow_mut().take()).unwrap();
+                            hook::OVR_LABEL.with(|x| x.set(None));
+                            hook::OVR_FORK.with(|x| x.set(None));
+                            r.expect("stripped run");
+                            let _ = b.seal();
+                            v
+                        })
+                    };
+                    let v0 = cap(&o.plan, None, None);
+                    let n = macros.recs[&o.keys[i]].slot_words();
+                    assert_eq!(v0.len(), n, "the stripped run's literal lanes are the macro's");
+                    let (l1, l0) = (cap(&o.plan, Some(M), None), cap(&o.plan, Some(0), None));
+                    let (f1, f0) = (cap(&o.plan, None, Some(M)), cap(&o.plan, None, Some(0)));
+                    let mut bad = Vec::new();
+                    if [l1.len(), l0.len(), f1.len(), f0.len()].iter().any(|&x| x != n) {
+                        bad.push("the literal count follows the label or the fork index".to_string());
+                    }
+                    let decode = |d: u64| -> Option<Vec<(u8, u8)>> {
+                        let mut m = Vec::new();
+                        for pos in 0..8u8 {
+                            let byte = (d >> (8 * pos as u32)) & 0xff;
+                            if byte == 0 {
+                                continue;
+                            }
+                            let i = (0..8u8).find(|&i| (M >> (8 * i as u32)) & 0xff == byte)?;
+                            m.push((pos, i));
+                        }
+                        Some(m)
+                    };
+                    let label = o.plan.commit_label(g) as u64;
+                    let mut ds: Vec<DLit> = (0..n)
+                        .map(|j| {
+                            let lab = decode(l1[j].wrapping_sub(l0[j])).unwrap_or_else(|| {
+                                bad.push(format!("slot {j}: label bytes not byte-placed"));
+                                Vec::new()
+                            });
+                            let fork = decode(f1[j].wrapping_sub(f0[j])).unwrap_or_else(|| {
+                                bad.push(format!("slot {j}: fork bytes not byte-placed"));
+                                Vec::new()
+                            });
+                            let mut d = DLit {
+                                k: 0,
+                                lab,
+                                fork,
+                                ts: None,
+                            };
+                            d.k = v0[j].wrapping_sub(dlit_value(&d, label, g as u64, &[]));
+                            d
+                        })
+                        .collect();
+                    // The CPU bases: one plan per CPU table of the group, its base moved by ADD.
+                    let tsb = o.plan.kc_cpu_ts_bases(g);
+                    let mut ts_runs = 0usize;
+                    if !tsb.is_empty() {
+                        let elf = std::fs::read(elf_path).expect("elf");
+                        let (stm, _) = statement_and_map(std::path::Path::new(proof));
+                        for (ti, &base) in tsb.iter().enumerate() {
+                            if base == 0 {
+                                continue;
+                            }
+                            let plan2 = pool1.install(|| {
+                                use super::super::super::super::whir_block::s2::SHAPES;
+                                SHAPES.with(|s| s.set(Some(o.table)));
+                                hook::OVR_TS.with(|x| x.set(Some((base, ADD))));
+                                let format = crate::block_whir::BlockFormat::DEFAULT;
+                                let opts = super::super::super::super::proof::block_base_options_under(&format.zf);
+                                let p = super::super::super::super::levels::level_plan_with(
+                                    elf.as_slice().into(),
+                                    &opts,
+                                    &format,
+                                    stm.view(),
+                                    super::super::super::super::whir_block::PreparedRootsFrom::Commit,
+                                    None,
+                                    false,
+                                )
+                                .expect("plan");
+                                hook::OVR_TS.with(|x| x.set(None));
+                                p
+                            });
+                            assert_eq!(plan2.kc_cpu_ts_bases(g), tsb, "heights unchanged");
+                            let vt = cap(&plan2, None, None);
+                            ts_runs += 1;
+                            if vt.len() != n {
+                                bad.push(format!("CPU table {ti}: the literal count follows its base"));
+                                continue;
+                            }
+                            for j in 0..n {
+                                let d = vt[j].wrapping_sub(v0[j]);
+                                if d == ADD {
+                                    if ds[j].ts.is_some() {
+                                        bad.push(format!("slot {j}: two CPU bases"));
+                                    }
+                                    ds[j].ts = Some(ti as u8);
+                                    ds[j].k = ds[j].k.wrapping_sub(base);
+                                } else if d != 0 {
+                                    bad.push(format!("slot {j}: moves by {d} with CPU table {ti}'s base"));
+                                }
+                            }
+                        }
+                    }
+                    let recs: Vec<LitR> = ds
+                        .into_iter()
+                        .enumerate()
+                        .map(|(j, d)| {
+                            if d.lab.is_empty() && d.fork.is_empty() && d.ts.is_none() {
+                                LitR::Const(v0[j])
+                            } else {
+                                dlits.push(d);
+                                LitR::Derived(dlits.len() as u32 - 1)
+                            }
+                        })
+                        .collect();
+                    let nd = recs.iter().filter(|r| matches!(r, LitR::Derived(_))).count();
+                    println!(
+                        "KC derive {block} group {i} ({}): {n} literal lanes, {nd} derived ({} CPU-base runs); problems: {}",
+                        o.classes[i],
+                        ts_runs,
+                        if bad.is_empty() { "none".to_string() } else { bad[..bad.len().min(5)].join("; ") }
+                    );
+                    derived_rec.insert(o.keys[i].clone(), recs);
+                }
+            }
+        }
+        println!(
+            "KC derive: {} keys, {} derived recipes in {:.0} ms (outside the timer; no training)",
+            derived_rec.len(),
+            dlits.len(),
+            t_d.elapsed().as_secs_f64() * 1e3
+        );
+    }
     // 2. Freeze every K / C macro whose key the training saw (outside the timer).
     let romv: HashMap<u128, Arc<Body>> = rom
         .lock()
@@ -759,7 +960,13 @@ fn kcreplay() {
             continue;
         }
         let nslots = rec.slot_words();
-        let slot_rec: Vec<LitR> = match train.get(key) {
+        let slot_rec: Vec<LitR> = match (derive, derived_rec.get(key), train.get(key)) {
+            (true, Some(r), _) => r.clone(),
+            (true, None, _) => {
+                *recipe_census.entry("macro key not met".into()).or_default() += 1;
+                continue;
+            }
+            (false, _, t) => match t {
             Some(ins) if ins.iter().all(|t| t.slots.len() == nslots) => (0..nslots)
                 .map(|j| {
                     let vals: Vec<(u64, [i128; 4])> =
@@ -775,6 +982,7 @@ fn kcreplay() {
                 *recipe_census.entry("macro key not in training".into()).or_default() += 1;
                 continue;
             }
+            },
         };
         for r in &slot_rec {
             let k = match r {
@@ -782,10 +990,19 @@ fn kcreplay() {
                 LitR::Aff(x, _, s) => format!("aff {x:?} slope {s}"),
                 LitR::LabelBytes(_, j, m, t) => format!("label bytes {j}..{} at byte {t}", j + m),
                 LitR::None => "NO RECIPE".into(),
+                LitR::Derived(i) => {
+                    let d = &dlits[*i as usize];
+                    format!(
+                        "derived:{}{}{}",
+                        if d.lab.is_empty() { "" } else { " label bytes" },
+                        if d.fork.is_empty() { "" } else { " fork bytes" },
+                        if d.ts.is_some() { " cpu ts_base" } else { "" }
+                    )
+                }
             };
             *recipe_census.entry(k).or_default() += 1;
         }
-        let ntrain_inst = train[key].len();
+        let ntrain_inst = train.get(key).map_or(0, |v| v.len());
         match freeze(rec, &slot_rec, &romv, pmax) {
             Ok(f) => {
                 println!(
@@ -969,8 +1186,18 @@ fn kcreplay() {
                     let cord = o.classes[..i].iter().filter(|c| **c == 'C').count() as i128;
                     let x = [label, i as i128, g as i128, cord];
                     vals.clear();
+                    let tsb = if o.classes[i] == 'C' {
+                        o.plan.kc_cpu_ts_bases(g)
+                    } else {
+                        Vec::new()
+                    };
                     for r in &fz.vars {
-                        vals.push(x_of(r, &x).unwrap_or(u64::MAX));
+                        vals.push(match r {
+                            LitR::Derived(d) => {
+                                dlit_value(&dlits[*d as usize], label as u64, g as u64, &tsb)
+                            }
+                            r => x_of(r, &x).unwrap_or(u64::MAX),
+                        });
                     }
                     let first = items.len();
                     let base = [f, b3, b2];
@@ -1232,6 +1459,126 @@ fn kcreplay() {
                     o.flats[*i + 1].len()
                 );
             }
+        }
+        // `KC_FWP=1`: what today's emitter costs per F / W / P group at 1 thread (best of 3): the
+        // stripped run (instructions counted, literal rows captured) and the full emission with its
+        // record (leaves cut, bodies identified, affine runs), by part.
+        if std::env::var("KC_FWP").is_ok_and(|v| v == "1") && o.of == PartsOf::Closed {
+            let pclass = o.plan.leaf_classes_for_test();
+            let mut absolute = vec![false; front_end as usize + 1];
+            for ins in &front_piece.instrs[..release_pos] {
+                if let Instr::Const { out, .. } = ins {
+                    absolute[out.0 as usize] = true;
+                }
+            }
+            let absolute: Arc<[bool]> = absolute.into();
+            let ctx = Ctx {
+                rom: &rom,
+                dmap: &dmap,
+                memo: &memo,
+                mask: &mask,
+                table: o.table,
+                scratch: &scratch,
+                learn: false,
+                lean: false,
+                disk: Disk::None,
+                capture: false,
+            };
+            // class -> [groups, leaves, runs, strip ms, full ms, emit ms, post: reads, cut, fused, runs]
+            let mut by: std::collections::BTreeMap<char, [f64; 10]> = Default::default();
+            for i in 0..ng {
+                let c = pclass.get(i).copied().unwrap_or('?');
+                if !matches!(c, 'F' | 'W' | 'P') {
+                    continue;
+                }
+                let g = o.groups[i];
+                let (mut bs, mut bf) = (f64::MAX, f64::MAX);
+                let mut parts = [0f64; 6];
+                for _ in 0..3 {
+                    let (s_ms, f_ms, pp) = pool1.install(|| {
+                        SHAPES.with(|s| s.set(Some(o.table)));
+                        let mut b = o.plan.closed_block_builder();
+                        let mut at = 0u32;
+                        let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                        let _ = b.seal();
+                        let (carried, answers, hinted_end) = o.plan.s2_group_args(&fr, g).unwrap();
+                        let args = Args {
+                            label: o.plan.commit_label(g) as u64,
+                            carried,
+                            answers,
+                            hinted_end,
+                        };
+                        // Stripped.
+                        let t = Instant::now();
+                        let first = b.next_addr();
+                        b.resume_at(first, 0, &[]).unwrap();
+                        hook::STRIP.with(|x| x.set(true));
+                        hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                        let mut at2 = 0u32;
+                        let r = o.plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+                        hook::STRIP.with(|x| x.set(false));
+                        let _ = hook::CAPTURE.with(|c| c.borrow_mut().take());
+                        assert!(r.is_ok());
+                        let _ = b.seal();
+                        let s_ms = t.elapsed().as_secs_f64() * 1e3;
+                        // Full emission and record.
+                        let mut b = o.plan.closed_block_builder();
+                        let mut at = 0u32;
+                        let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                        let _ = b.seal();
+                        let mut st = Stats::default();
+                        let mut spare = None;
+                        let t = Instant::now();
+                        let r = record_group(
+                            &ctx, &*o.plan, &mut b, &fr, g, &args, front_end, &absolute, &mut st,
+                            &mut spare,
+                        );
+                        let f_ms = t.elapsed().as_secs_f64() * 1e3;
+                        let rec = r.expect("record");
+                        (
+                            s_ms,
+                            f_ms,
+                            [
+                                st.emit_ms,
+                                st.post_parts[0],
+                                st.post_parts[1],
+                                st.post_parts[3],
+                                st.post_parts[4],
+                                rec.runs.len() as f64,
+                            ],
+                        )
+                    });
+                    bs = bs.min(s_ms);
+                    if f_ms < bf {
+                        bf = f_ms;
+                        parts = pp;
+                    }
+                }
+                let e = by.entry(c).or_default();
+                e[0] += 1.0;
+                e[1] += o.flats[i + 1].len() as f64;
+                e[2] += parts[5];
+                e[3] += bs;
+                e[4] += bf;
+                e[5] += parts[0];
+                for k in 0..4 {
+                    e[6 + k] += parts[1 + k];
+                }
+            }
+            let mut tot = [0f64; 10];
+            for (c, e) in &by {
+                for k in 0..10 {
+                    tot[k] += e[k];
+                }
+                println!(
+                    "KC {block} FWP {c}: {} groups, {} leaves, {} runs | stripped {:.1} ms | emit + record {:.1} ms = emit {:.1} + reads {:.1} + cut {:.1} + bodies {:.1} + runs {:.1}",
+                    e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9]
+                );
+            }
+            println!(
+                "KC {block} FWP ALL: {} groups, {} leaves, {} runs | stripped {:.1} ms | emit + record {:.1} ms = emit {:.1} + reads {:.1} + cut {:.1} + bodies {:.1} + runs {:.1}",
+                tot[0], tot[1], tot[2], tot[3], tot[4], tot[5], tot[6], tot[7], tot[8], tot[9]
+            );
         }
         if !do_eval || out.items.is_empty() {
             continue;

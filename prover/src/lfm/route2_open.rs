@@ -4991,7 +4991,9 @@ impl CommitLabel {
         match self {
             CommitLabel::Const(label) => {
                 let mut head = stark::multilinear_block::COMMIT_OOD_LABEL.to_vec();
-                head.extend_from_slice(&label.to_le_bytes());
+                head.extend_from_slice(
+                    &super::builder::census_hook::absorbed_label(label).to_le_bytes(),
+                );
                 tr.absorb_const_bytes(&head);
             }
             CommitLabel::Cell(label) => {

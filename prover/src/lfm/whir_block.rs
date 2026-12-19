@@ -3529,6 +3529,23 @@ impl WhirBlockPlan {
             .collect()
     }
 
+    /// kcreplay (test only): group `g`'s CPU tables' timestamp bases, in its table order, from
+    /// [`crate::tables::cpu::timestamp_bases`] over every CPU table's height in table order (the
+    /// frame's own rule).
+    #[cfg(test)]
+    pub(crate) fn kc_cpu_ts_bases(&self, g: usize) -> Vec<u64> {
+        let refs = self.frame.airs.air_refs();
+        let cpu: Vec<usize> = (0..refs.len())
+            .filter(|&t| refs[t].name().split('[').next() == Some("CPU"))
+            .collect();
+        let heights: Vec<usize> = cpu.iter().map(|&t| 1usize << self.frame.shapes[t].1).collect();
+        let bases = crate::tables::cpu::timestamp_bases(&heights);
+        self.groups[g]
+            .iter()
+            .filter_map(|t| cpu.iter().position(|c| c == t).map(|k| bases[k]))
+            .collect()
+    }
+
     /// kcreplay (test only): each group's label replaced, as a range map would label it.
     #[cfg(test)]
     pub(crate) fn kc_relabel(&mut self, labels: Vec<usize>) {
@@ -5401,7 +5418,7 @@ pub(crate) fn front_program(plan: &WhirBlockPlan, g: usize) -> LfmProgram {
         b.public(e.as_cell());
     }
     let mut fork = front.transcript.clone();
-    fork.absorb_const_bytes(&(g as u64).to_le_bytes());
+    fork.absorb_const_bytes(&super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes());
     let first = fork.sample_ext(&mut b);
     b.public(first.as_cell());
     // Group `g`'s commit-time point, from the front's root cells.
@@ -5486,7 +5503,11 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
         let super::route2_open::CommitLabel::Const(c) = label else {
             unreachable!()
         };
-        let prefix = stark::multilinear_block::commit_ood_prefix(c as usize, layout, config);
+        let prefix = stark::multilinear_block::commit_ood_prefix(
+            super::builder::census_hook::absorbed_label(c) as usize,
+            layout,
+            config,
+        );
         return emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size);
     };
     assert!(n_stack <= log_size, "the stack lies inside its domain");
@@ -10257,7 +10278,9 @@ fn emit_leaf_group_inner(
             let n = ceiling_fork_rank(b, presence, g, zero);
             fork.absorb_runtime_halves(&[n, zero]);
         }
-        None => fork.absorb_const_bytes(&(g as u64).to_le_bytes()),
+        None => fork.absorb_const_bytes(
+            &super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes(),
+        ),
     }
     // The local argue's state, before anything else on the fork: it binds
     // the local argue into the group's global one.

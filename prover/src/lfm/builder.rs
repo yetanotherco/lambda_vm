@@ -1665,6 +1665,33 @@ pub(crate) mod census_hook {
             });
         }
     }
+    /// kcreplay (test only): a CPU timestamp base under [`OVR_TS`].
+    #[cfg(test)]
+    pub(crate) fn moved_ts(ts: u64) -> u64 {
+        match OVR_TS.with(|o| o.get()) {
+            Some((b, add)) if b == ts => ts + add,
+            _ => ts,
+        }
+    }
+    /// kcreplay: the commit label as its bytes are absorbed (the plan's, or a test override).
+    #[inline(always)]
+    pub(crate) fn absorbed_label(label: u64) -> u64 {
+        #[cfg(test)]
+        if let Some(v) = OVR_LABEL.with(|o| o.get()) {
+            return v;
+        }
+        label
+    }
+    /// kcreplay: the fork's native index as its bytes are absorbed (the plan's, or a test
+    /// override).
+    #[inline(always)]
+    pub(crate) fn absorbed_fork(g: u64) -> u64 {
+        #[cfg(test)]
+        if let Some(v) = OVR_FORK.with(|o| o.get()) {
+            return v;
+        }
+        g
+    }
     #[inline(always)]
     pub(crate) fn keep_selects() -> bool {
         KEEP_SELECTS.with(|k| k.get())
@@ -1718,6 +1745,16 @@ pub(crate) mod census_hook {
         pub(crate) static STRIPPED: Cell<usize> = const { Cell::new(0) };
         /// Schedule v2: while set, a stripped builder appends each literal row's four lanes.
         pub(crate) static CAPTURE: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+        /// kcreplay (test only): the value the commit label's / the fork index's absorbed bytes
+        /// take instead of the plan's, to locate each literal's bytes at release.
+        #[cfg(test)]
+        pub(crate) static OVR_LABEL: Cell<Option<u64>> = const { Cell::new(None) };
+        #[cfg(test)]
+        pub(crate) static OVR_FORK: Cell<Option<u64>> = const { Cell::new(None) };
+        /// kcreplay (test only): `(base, add)`: a CPU table whose timestamp base is `base` takes
+        /// `base + add` when its interactions are built.
+        #[cfg(test)]
+        pub(crate) static OVR_TS: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
         /// Change L: while set, a stripped builder digests every instruction and scope mark it
         /// is asked for ([`StreamDigest`]).
         pub(crate) static STREAM: RefCell<Option<Box<StreamDigest>>> = const { RefCell::new(None) };
