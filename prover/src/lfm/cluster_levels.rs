@@ -4068,14 +4068,26 @@ impl WPlanBits {
     }
 
     /// The join's (and every closing level's above it) words for `leaves` leaves: the block's,
-    /// each leaf's columns digest, each leaf's identity, then each wrap's identity.
+    /// each leaf's columns digest, each leaf's identity, each wrap's identity, then the W list's
+    /// catalog root ([`W_ROOT_WORDS`]).
     fn join_words(&self, leaves: usize) -> usize {
-        self.top + (DIGEST_PUBLIC_WORDS + 2 * super::designb_tier::ID_WORDS) * leaves
+        self.leaf_words(leaves) + super::designb_tier::ID_WORDS * leaves + W_ROOT_WORDS
+    }
+
+    /// The join's words up to the leaves' (the block's, each leaf's columns digest and identity):
+    /// the ones the leaf points are computed from.
+    fn leaf_words(&self, leaves: usize) -> usize {
+        self.top + (DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS) * leaves
     }
 }
 
 /// The W list's catalog class tag (its leaves' domain word).
 const W_LIST_CLASS_TAG: u64 = 0x5717;
+
+/// The words of the W list's catalog root the join publishes last (a 32-byte digest, as an
+/// identity): the root both catalog legs walked to, which the verifier supplies from the pinned
+/// list, so the list the verifier reads is the catalog the circuit enforces.
+const W_ROOT_WORDS: usize = super::designb_tier::ID_WORDS;
 
 /// The W PoC's leaf list: each covered leaf tier's closing wrap (level 2 over that one leaf: its
 /// shape, identity and closing roots), a tier file keyed by the leaf tier (two levels, the wrap's
@@ -4189,13 +4201,20 @@ impl WList {
         Ok(())
     }
 
-    /// The join's catalog legs' catalog.
+    /// The join's catalog legs' catalog: no root constant (the legs' walked root is the join's
+    /// last published word, [`w_bind_catalog_root`]), so the join's program depends on the list's
+    /// depth alone, never on its contents.
     fn leg_catalog(&self) -> super::wlfm_leg::LegCatalog {
         super::wlfm_leg::LegCatalog {
             class_tag: W_LIST_CLASS_TAG,
-            r1: self.catalog.root(),
+            r1: None,
             depth: self.catalog.depth(),
         }
+    }
+
+    /// The catalog root's words the verifier supplies as the join's last published word.
+    fn root_words(&self) -> Vec<super::LfmWord> {
+        super::designb_tier::id_words(&self.catalog.root())
     }
 
     /// The entry (and its index) of the leaf `leaf`'s tier, or a refusal by name.
@@ -4277,12 +4296,28 @@ fn w_wrap_child(bits: &WPlanBits, wrap: &WlfmArtifacts) -> WlfmChild {
     }
 }
 
+/// The one catalog root every catalog leg of a W join walked to (`roots`, leaf order): each held
+/// equal to the first, which the caller publishes.
+pub(crate) fn w_bind_catalog_root(
+    b: &mut super::builder::LfmBuilder,
+    roots: &[super::edsl::WrapDigest],
+) -> Result<super::edsl::WrapDigest, String> {
+    let (first, rest) = roots.split_first().ok_or("a W join walks no catalog root")?;
+    for root in rest {
+        for (got, want) in root.cells().iter().zip(first.cells()) {
+            super::edsl::assert_word_eq(b, *got, *want);
+        }
+    }
+    Ok(*first)
+}
+
 /// W's level-3 join over the closing wraps `wraps` (leaf order), each by a catalog leg of
 /// `catalog` (its identity and closing roots hinted cells of an entry arena declared right after
-/// its leg's arena, proved members of the catalog root): the block's words bound and the bus
-/// closed, then each leaf's columns digest, each leaf's identity, and each wrap's identity (the
-/// entry's id cells, the ones its statement absorbed). Its arenas: each wrap's leg, then its
-/// entry ([`WList::entry_arena`]).
+/// its leg's arena, walked up its hinted path): the block's words bound and the bus closed, then
+/// each leaf's columns digest, each leaf's identity, each wrap's identity (the entry's id cells,
+/// the ones its statement absorbed), and the one catalog root every leg walked to (the verifier
+/// supplies the pinned list's). Its arenas: each wrap's leg, then its entry
+/// ([`WList::entry_arena`]).
 fn w_join_program(
     bits: &WPlanBits,
     wraps: &[WlfmChild],
@@ -4301,15 +4336,18 @@ fn w_join_program(
     let mut legs = Vec::with_capacity(wraps.len());
     let mut carried = Vec::with_capacity(wraps.len());
     let mut ids = Vec::with_capacity(wraps.len());
+    let mut roots = Vec::with_capacity(wraps.len());
     for (k, child) in wraps.iter().enumerate() {
         let arena = b.declare_arena(0);
         if arena as usize != 2 * k {
             return Err("the W join's arenas are not each wrap's leg then its entry".into());
         }
-        let (mut leg, id) = super::wlfm_leg::emit_wlfm_leg_catalog(&mut b, child, arena, catalog)?;
+        let (mut leg, (id, root)) =
+            super::wlfm_leg::emit_wlfm_leg_catalog(&mut b, child, arena, catalog)?;
         carried.push(leg.publics.split_off(n));
         legs.push(leg);
         ids.push(id);
+        roots.push(root.ok_or("the W join's catalog states no root: its legs walk one")?);
     }
     bind_and_publish(&mut b, &legs, &layout, true);
     // Each leaf's columns digest in leaf order, then each leaf's identity (the range join's order).
@@ -4324,8 +4362,10 @@ fn w_join_program(
             }
         }
     }
-    // Each wrap's identity, leaf order: compared with the W list's entry of its leaf's tier.
-    for id in &ids {
+    // Each wrap's identity, leaf order: compared with the W list's entry of its leaf's tier. Then
+    // the catalog root both legs walked to: compared with the pinned list's.
+    let root = w_bind_catalog_root(&mut b, &roots)?;
+    for id in ids.iter().chain([&root]) {
         for &cell in id.cells() {
             b.public(cell);
         }
@@ -4711,6 +4751,8 @@ pub(crate) fn w_prove(
         let points = {
             let children = leaves.to_vec();
             let words = words.clone();
+            // The leaves' digests and identities end where the wraps' identities start.
+            let cut = bits.leaf_words(n);
             JoinPoints {
                 sets: vec![Vec::new(); n],
                 beside: Some(std::thread::spawn(move || {
@@ -4721,8 +4763,6 @@ pub(crate) fn w_prove(
                             super::wlfm::wlfm_reduced_claims(&child.artifacts, proof)
                         })
                         .collect::<Result<Vec<_>, String>>()?;
-                    // The leaves' digests and identities end where the wraps' identities start.
-                    let cut = words.len() - super::designb_tier::ID_WORDS * children.len();
                     leaf_points(&children, claims, &words[..cut])
                 })),
             }
@@ -5049,6 +5089,9 @@ fn check_w_range(
         WList::check_entry(entry)?;
         digests.extend(super::designb_tier::id_words(&entry.upper_ids[0]));
     }
+    // The catalog root the join's legs walked to: the pinned list's, computed here from its
+    // entries (the list's digest is named by the pinned range file's rule, checked below).
+    digests.extend(list.root_words());
     let file = super::designb_tier::required_range_tiers()?;
     if file.first != 2 || file.rule != w_rule(stop, last, leaves, &list.digest, &WPlanBits::of(plan))
     {

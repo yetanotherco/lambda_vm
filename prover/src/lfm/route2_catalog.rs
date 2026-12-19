@@ -153,6 +153,25 @@ pub(crate) fn emit_membership(
     siblings: &[WrapDigest],
     r1: &[u8; 32],
 ) {
+    let root = emit_membership_root(b, class_tag, id, roots, bits, siblings);
+    let want: [Cell; 2] =
+        digest_lanes(r1).map(|w| b.digest_const(w.map(|l| FE::from(u64::from(l)))).as_cell());
+    for (got, want) in root.cells().iter().zip(want) {
+        edsl::assert_word_eq(b, *got, want);
+    }
+}
+
+/// [`emit_membership`]'s walk without its constant: the root the leaf of (`id`, `roots`) under
+/// `class_tag` reaches up `siblings` by `bits`, for the caller to bind (design W publishes it and
+/// the verifier supplies the catalog's root as that word).
+pub(crate) fn emit_membership_root(
+    b: &mut LfmBuilder,
+    class_tag: u64,
+    id: WrapDigest,
+    roots: &[WrapDigest],
+    bits: &[Bit],
+    siblings: &[WrapDigest],
+) -> WrapDigest {
     let prefix = leaf_prefix(class_tag, roots.len());
     let midstate = prefix_midstate(&prefix);
     let mut halves: Vec<Felt> = Vec::with_capacity(8 * (1 + roots.len()));
@@ -163,12 +182,7 @@ pub(crate) fn emit_membership(
     }
     let len = 64 + 32 * (1 + roots.len());
     let leaf = edsl::blake3_256_resumed(b, &midstate, 1, &halves, len);
-    let root = edsl::wrap_merkle_walk(b, leaf, bits, siblings);
-    let want: [Cell; 2] =
-        digest_lanes(r1).map(|w| b.digest_const(w.map(|l| FE::from(u64::from(l)))).as_cell());
-    for (got, want) in root.cells().iter().zip(want) {
-        edsl::assert_word_eq(b, *got, want);
-    }
+    edsl::wrap_merkle_walk(b, leaf, bits, siblings)
 }
 
 #[cfg(all(test, not(feature = "blake2b-320")))]
