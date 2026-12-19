@@ -2280,6 +2280,27 @@ fn kcreplay() {
             println!(
                 "KC {block} {sample}: EVAL K+C replayed items, 1 thread best of {reps}: {best_e:.2} ms | reference: EQUAL {eq} / DIFFER {df} tables"
             );
+            // fpwexp E-b: the hybrid layout on the proof's own points and cuts.
+            if std::env::var("KC_HYBRID").is_ok_and(|v| v == "1") && o.of == PartsOf::Closed {
+                let widths: Vec<usize> = (0..NUM_CHIPS).map(|c| mask[c].len()).collect();
+                fpwexp::hybrid(
+                    *block,
+                    elf,
+                    proof,
+                    &o.plan,
+                    &o.classes,
+                    &o.flats,
+                    &out.items,
+                    &out.gitems,
+                    &ftmpls,
+                    &freds,
+                    &romv,
+                    &widths,
+                    &pool1,
+                    &pool,
+                    reps,
+                );
+            }
         }
     }
 }

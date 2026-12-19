@@ -2746,7 +2746,9 @@ impl WhirBlockPlan {
             .map(|&t| {
                 let name = refs[t].name();
                 let fam = name.split(['[', ':']).next().unwrap_or(name).to_string();
-                let page = t.checked_sub(first_page).filter(|_| fam.starts_with("PAGE"));
+                let page = t
+                    .checked_sub(first_page)
+                    .filter(|_| fam.starts_with("PAGE"));
                 let (w, v) = self.frame.shapes[t];
                 let cell = (widths == place.len())
                     .then(|| place[col])
