@@ -2219,7 +2219,7 @@ pub fn w_range_tier_build(
 /// release census's leaves (one a line: `[<tag> ]<tier hex>/<9 LFM needs>/<7 lean needs>/<rounds>`,
 /// the corpus census's `leaf<k>=` value, or 13 rows by chip `a,b,..`) and the ceiling tiers above
 /// them (one-card U's rule, [`TierBuilder::ceiling_candidates`]: the componentwise maximum,
-/// `rungs` rungs of 2^(1/4) above it, every `step`-th prefix maximum below it; 0 none).
+/// `rungs` rungs of 2^(1/4) above it, every `step`-th prefix maximum below it, 0 or 1 every one).
 pub struct WRows<'a> {
     pub anchor: &'a [u8],
     pub topology: &'a std::path::Path,
@@ -2431,6 +2431,24 @@ pub fn w_leaf_tiers_of_rows(
             }),
         )
     })
+}
+
+/// Design W's list check cost: each entry of the W list `list` held to its shape and roots as the
+/// verifier holds each used entry ([`crate::lfm::cluster_levels::WList::check_entry`]), timed
+/// on this thread. Returns each entry's (tier rows of its wrap, seconds).
+pub fn w_list_check_times(list: &[u8]) -> Result<Vec<(u64, f64)>, String> {
+    let list = crate::lfm::cluster_levels::WList::from_bytes(list)?;
+    list.entries()
+        .iter()
+        .map(|e| {
+            let t = Instant::now();
+            crate::lfm::cluster_levels::WList::check_entry(e)?;
+            Ok((
+                crate::lfm::designb_tier::tier_rows(&e.last),
+                t.elapsed().as_secs_f64(),
+            ))
+        })
+        .collect()
 }
 
 /// Design W's refusal fixtures: the W list `list` with the entry of the published range file
