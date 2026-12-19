@@ -108,10 +108,9 @@ pub(crate) const STATE_WORDS: usize = super::edsl::NODE_WORDS;
 /// `q · inv = 1` has no assignment for any `q = 0`, whatever `p` is — the
 /// host's `contribution() = None` refusal. Never `ediv(p, q)`: XALU division
 /// constrains `q · out = p`, which leaves `out` free at `p = q = 0`.
+/// The value-blind body's ([`kc_body::block::emit_share`]).
 pub fn emit_share(b: &mut LfmBuilder, p: Ext, q: Ext) -> Ext {
-    let one = b.ext_const(&FEE::one());
-    let inv = b.ediv(one, q);
-    b.emul(p, inv)
+    kc_body::block::emit_share(b, p, q)
 }
 
 /// Which groups each leaf verifies: lists of group indices that together cover
@@ -5484,6 +5483,28 @@ pub(crate) fn emit_commit_ood_transcript(
     n_stack: usize,
     log_size: usize,
 ) -> (Vec<Ext>, WhirTranscript) {
+    // The 160-bit suite (BLAKE2b, three-word nodes) keeps the emitter's own form; the
+    // value-blind body is BLAKE3's.
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    return legacy_emit_commit_ood_transcript(b, prefix, roots, n_stack, log_size);
+    #[allow(unreachable_code)]
+    {
+        let mut transcript = WhirTranscript::for_builder(b);
+        let point =
+            kc_body::block::emit_commit_ood(b, &mut transcript, prefix, roots, n_stack, log_size);
+        (point, transcript)
+    }
+}
+
+/// The pre-port emitter: the 160-bit suite's (BLAKE2b) form, and the stage-2 test oracle.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+fn legacy_emit_commit_ood_transcript(
+    b: &mut LfmBuilder,
+    prefix: &[u8],
+    roots: &[Cell],
+    n_stack: usize,
+    log_size: usize,
+) -> (Vec<Ext>, WhirTranscript) {
     assert!(n_stack <= log_size, "the stack lies inside its domain");
     let mut transcript = WhirTranscript::for_builder(b);
     transcript.absorb_const_bytes(prefix);
@@ -5745,16 +5766,24 @@ fn emit_local_challenges(
         }
     } else {
         let t = layout.num_polys();
-        if !local_fault!(NoLocalAnswers) {
-            for answer in &answers[..t.min(answers.len())] {
-                own.absorb_ext(b, *answer);
+        let answers = &answers[..t.min(answers.len())];
+        let label = stark::multilinear_block::local_logup_label(config);
+        if local_fault!(NoLocalAnswers) || local_fault!(NoLocalDigests) {
+            // A test's mutant keeps the pre-port form.
+            if !local_fault!(NoLocalAnswers) {
+                for answer in answers {
+                    own.absorb_ext(b, *answer);
+                }
             }
-        }
-        if !local_fault!(NoLocalDigests) {
-            own.absorb_const_bytes(stark::multilinear_block::local_logup_label(config));
-            for digest in digests {
-                own.absorb_const_bytes(digest);
+            if !local_fault!(NoLocalDigests) {
+                own.absorb_const_bytes(label);
+                for digest in digests {
+                    own.absorb_const_bytes(digest);
+                }
             }
+        } else {
+            // The value-blind body's ([`kc_body::block::emit_local_absorbs`]).
+            kc_body::block::emit_local_absorbs(b, &mut own, answers, label, digests);
         }
     }
     let (z, alpha) = match early {
@@ -6012,19 +6041,23 @@ fn emit_local_argue(
     // The local balance, over every local tree's output (a cut table's chunks
     // each), as the host sums them, in an accumulator of its own (never the
     // leaf's published share). Each share is `p · (1/q)` ([`emit_share`]).
-    let mut sum: Option<Ext> = None;
-    for (p, q) in &store.bus_outputs {
-        let _s = super::builder::census_hook::Scope::new("local_share");
-        let share = emit_share(b, *p, *q);
-        sum = Some(match sum {
-            None => share,
-            Some(running) => b.eadd(running, share),
-        });
+    if store.bus_outputs.is_empty() {
+        return Err(format!("group {g} argues local lookups with no local tree"));
     }
-    let sum = sum.ok_or_else(|| format!("group {g} argues local lookups with no local tree"))?;
-    if !local_fault!(NoLocalBalance) {
-        let zero = b.ext_const(&FEE::zero());
-        b.assert_eq_ext(sum, zero);
+    if local_fault!(NoLocalBalance) {
+        // A test's mutant keeps the pre-port sum, unasserted.
+        let mut sum: Option<Ext> = None;
+        for (p, q) in &store.bus_outputs {
+            let _s = super::builder::census_hook::Scope::new("local_share");
+            let share = emit_share(b, *p, *q);
+            sum = Some(match sum {
+                None => share,
+                Some(running) => b.eadd(running, share),
+            });
+        }
+    } else {
+        // The value-blind body's ([`kc_body::block::emit_local_balance`]).
+        kc_body::block::emit_local_balance(b, &store.bus_outputs);
     }
     // The local argue's binding state, which the group's fork absorbs whole
     // (`own.binding_state()` on the host: 40 bytes under `blake2b-320`).
@@ -10295,7 +10328,10 @@ fn emit_leaf_group_inner(
             let n = ceiling_fork_rank(b, presence, g, zero);
             fork.absorb_runtime_halves(&[n, zero]);
         }
-        None => fork.absorb_const_bytes(
+        // The value-blind body's ([`kc_body::block::absorb_fork_index`]).
+        None => kc_body::block::absorb_fork_index(
+            b,
+            &mut fork,
             &super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes(),
         ),
     }
@@ -15407,4 +15443,106 @@ pub(crate) fn r2_chain_envelope(
     let r = r2_chain_envelope_inner(plan, g);
     r2t_probe_add(2, t.elapsed().as_secs_f64());
     r
+}
+
+/// The pre-port share, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_share(b: &mut LfmBuilder, p: Ext, q: Ext) -> Ext {
+    let one = b.ext_const(&FEE::one());
+    let inv = b.ediv(one, q);
+    b.emul(p, inv)
+}
+
+/// The pre-port local absorbs ([`emit_local_challenges`]), kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_local_absorbs(
+    b: &mut LfmBuilder,
+    own: &mut WhirTranscript,
+    answers: &[Ext],
+    label: &[u8],
+    digests: &[[u8; 32]],
+) {
+    for answer in answers {
+        own.absorb_ext(b, *answer);
+    }
+    own.absorb_const_bytes(label);
+    for digest in digests {
+        own.absorb_const_bytes(digest);
+    }
+}
+
+/// The pre-port local balance ([`emit_local_argue`]), kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_local_balance(b: &mut LfmBuilder, outputs: &[(Ext, Ext)]) {
+    let mut sum: Option<Ext> = None;
+    for (p, q) in outputs {
+        let _s = super::builder::census_hook::Scope::new("local_share");
+        let share = legacy_emit_share(b, *p, *q);
+        sum = Some(match sum {
+            None => share,
+            Some(running) => b.eadd(running, share),
+        });
+    }
+    let zero = b.ext_const(&FEE::zero());
+    b.assert_eq_ext(sum.expect("a local tree"), zero);
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+    use crate::tables::types::GoldilocksExtension;
+
+    /// The ported block pieces are the pre-port ones instruction for instruction and scope mark
+    /// for scope mark: a share, the commit-time point and its sponge, the local absorbs, the
+    /// fork's index (the sponge's next draw after them) and the local balance.
+    #[test]
+    fn ported_block_pieces_match_the_legacy_ones() {
+        use super::super::builder::census_hook;
+        let fee = |x: u64| FE::from(x).to_extension::<GoldilocksExtension>();
+        for uniform in [false, true] {
+            let run = |legacy: bool| {
+                census_hook::ON.with(|o| o.set(true));
+                census_hook::N.with(|n| n.set(0));
+                census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                let mut b = LfmBuilder::new()
+                    .with_wrap_hash(super::super::edsl::WrapHash::Blake3)
+                    .with_uniform_literals(uniform);
+                let v: Vec<Ext> = (0..6).map(|i| b.ext_lit(&fee(10 + i))).collect();
+                let roots: Vec<Cell> = (0..4)
+                    .map(|i| b.felt_lit(FE::from(90 + i)).as_cell())
+                    .collect();
+                let _ = if legacy {
+                    legacy_emit_share(&mut b, v[0], v[1])
+                } else {
+                    emit_share(&mut b, v[0], v[1])
+                };
+                let prefix = [7u8; 41];
+                let (_, mut t) = if legacy {
+                    legacy_emit_commit_ood_transcript(&mut b, &prefix, &roots, 3, 5)
+                } else {
+                    emit_commit_ood_transcript(&mut b, &prefix, &roots, 3, 5)
+                };
+                let (label, digests) = ([3u8; 32], [[1u8; 32], [2u8; 32]]);
+                let index = 5u64.to_le_bytes();
+                if legacy {
+                    legacy_local_absorbs(&mut b, &mut t, &v[..2], &label, &digests);
+                    t.absorb_const_bytes(&index);
+                } else {
+                    kc_body::block::emit_local_absorbs(&mut b, &mut t, &v[..2], &label, &digests);
+                    kc_body::block::absorb_fork_index(&mut b, &mut t, &index);
+                }
+                let _ = t.sample_ext(&mut b);
+                let outputs = [(v[2], v[3]), (v[4], v[5])];
+                if legacy {
+                    legacy_local_balance(&mut b, &outputs);
+                } else {
+                    kc_body::block::emit_local_balance(&mut b, &outputs);
+                }
+                census_hook::ON.with(|o| o.set(false));
+                let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                format!("{:?} {:?}", b.instrs(), marks)
+            };
+            assert_eq!(run(true), run(false), "uniform {uniform}");
+        }
+    }
 }

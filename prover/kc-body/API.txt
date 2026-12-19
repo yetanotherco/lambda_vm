@@ -16,6 +16,11 @@ b3.rs: pub fn felt_chain<B: KcBuild>(
 b3.rs: pub fn resumed<B: KcBuild>(
 b3.rs: pub fn felts_resumed<B: KcBuild>(
 b3.rs: pub fn pow_bits<B: KcBuild>(
+block.rs: pub fn emit_share<B: KcBuild>(b: &mut B, p: B::Ext, q: B::Ext) -> B::Ext {
+block.rs: pub fn emit_commit_ood<B: KcBuild, T: Transcript<B>>(
+block.rs: pub fn emit_local_absorbs<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
+block.rs: pub fn emit_local_balance<B: KcBuild>(b: &mut B, outputs: &[(B::Ext, B::Ext)]) {
+block.rs: pub fn absorb_fork_index<B: KcBuild, T: Transcript<B>>(
 bus.rs: pub enum Term<L> {
 bus.rs: pub enum Tail<L> {
 bus.rs: pub struct Affine<L> {
@@ -35,12 +40,6 @@ chain.rs: pub fn emit_out_of_domain_point<B: KcBuild>(
 chain.rs: pub fn emit_final_check<B: KcBuild>(
 chain.rs: pub type ShiftClaim<E, F> = (E, Vec<F>, usize);
 chain.rs: pub fn emit_shift_weight<B: KcBuild>(
-chain.rs: pub trait ChainTranscript<B: KcBuild> {
-chain.rs: fn absorb_ext(&mut self, b: &mut B, value: B::Ext);
-chain.rs: fn sample_ext(&mut self, b: &mut B) -> B::Ext;
-chain.rs: fn absorb_digest_lanes(&mut self, b: &mut B, lanes: &[[B::Felt; 4]]);
-chain.rs: fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
-chain.rs: fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
 chain.rs: pub enum Step {
 chain.rs: pub trait ChainProbe<B: KcBuild> {
 chain.rs: fn step(&mut self, b: &B, step: Step);
@@ -91,7 +90,7 @@ chain.rs: pub ext_degree: usize,
 chain.rs: pub cap_mode: CapMode,
 chain.rs: pub joint: Option<JointLeaf>,
 chain.rs: pub one: ConstUse<L>,
-chain.rs: pub fn emit_spent_grind<B: KcBuild, T: ChainTranscript<B>>(
+chain.rs: pub fn emit_spent_grind<B: KcBuild, T: Transcript<B>>(
 chain.rs: pub fn tree_auth<B: KcBuild>(
 chain.rs: pub fn block_ext<B: KcBuild>(b: &mut B, values: BlockValues<'_, B>) -> Vec<B::Ext> {
 chain.rs: pub fn emit_combine<B: KcBuild>(
@@ -99,11 +98,11 @@ chain.rs: pub fn emit_combine_joint<B: KcBuild>(
 chain.rs: pub fn folded_block<B: KcBuild>(
 chain.rs: pub fn emit_power_coefficients<B: KcBuild>(b: &mut B, values: &[B::Ext], n: usize) -> Vec<B::Ext> {
 chain.rs: pub fn horner_ext<B: KcBuild>(b: &mut B, alpha: B::Ext, coeffs_low_to_high: &[B::Ext]) -> B::Ext {
-chain.rs: pub fn emit_query_phase<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
-chain.rs: pub fn emit_claim_queries<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
-chain.rs: pub fn emit_shift_claims<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
-chain.rs: pub fn emit_final_poly_phase<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
-chain.rs: pub fn emit_chain<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+chain.rs: pub fn emit_query_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+chain.rs: pub fn emit_claim_queries<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+chain.rs: pub fn emit_shift_claims<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+chain.rs: pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+chain.rs: pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
 chain.rs: pub const SUMCHECK_DEGREE: usize = 2;
 epoch.rs: pub fn emit_grinding_check<B: KcBuild>(
 fold.rs: pub fn prepare_lean_alphas<B: KcBuild>(b: &mut B, alphas: &[B::Ext]) -> (Vec<B::Ext>, B::Felt) {
@@ -111,6 +110,7 @@ fold.rs: pub fn emit_fold_coset_lean_at<B: KcBuild>(
 fold.rs: pub fn emit_fold_coset_lean<B: KcBuild>(
 lib.rs: pub mod air;
 lib.rs: pub mod b3;
+lib.rs: pub mod block;
 lib.rs: pub mod bus;
 lib.rs: pub mod cap;
 lib.rs: pub mod chain;
@@ -223,6 +223,14 @@ stacked.rs: pub leader: usize,
 stacked.rs: pub prefix: usize,
 stacked.rs: pub members: Vec<(usize, usize, usize)>,
 stacked.rs: pub fn emit_weight_at<B: KcBuild>(
+tr.rs: pub trait Transcript<B: KcBuild> {
+tr.rs: fn absorb_const_bytes(&mut self, b: &mut B, bytes: &[B::LitByte]);
+tr.rs: fn absorb_ext(&mut self, b: &mut B, value: B::Ext);
+tr.rs: fn absorb_digest_lanes(&mut self, b: &mut B, lanes: &[[B::Felt; 4]]);
+tr.rs: fn absorb_root(&mut self, b: &mut B, root: &B::Digest);
+tr.rs: fn sample_ext(&mut self, b: &mut B) -> B::Ext;
+tr.rs: fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
+tr.rs: fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
 tr.rs: pub const BYTES_PER_HALF: usize = 4;
 tr.rs: pub struct Candidate<F> {
 tr.rs: pub lo: F,

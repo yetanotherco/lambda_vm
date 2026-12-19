@@ -6,6 +6,26 @@ use alloc::vec::Vec;
 
 use crate::{Code, KcBuild};
 
+/// The WHIR transcript as a body sees it (the caller's sponge, fresh, forked or live): every
+/// absorb and draw, in its order. A draw returns wires; the transcript is an input, not a builder
+/// operation.
+pub trait Transcript<B: KcBuild> {
+    /// A constant byte run (a domain prefix, a label, a digest, a fork index), passed through.
+    fn absorb_const_bytes(&mut self, b: &mut B, bytes: &[B::LitByte]);
+    /// An extension value's coordinates, big-endian, in order.
+    fn absorb_ext(&mut self, b: &mut B, value: B::Ext);
+    /// A node's lanes (one `[felt; 4]` a word).
+    fn absorb_digest_lanes(&mut self, b: &mut B, lanes: &[[B::Felt; 4]]);
+    /// A node, its words unpacked.
+    fn absorb_root(&mut self, b: &mut B, root: &B::Digest);
+    /// One extension challenge.
+    fn sample_ext(&mut self, b: &mut B) -> B::Ext;
+    /// A query index's low `nbits` bits, low first.
+    fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
+    /// A spent grind (`bits ≥ 1`): the nonce checked against the state, then absorbed.
+    fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
+}
+
 /// Bytes in one `u32` half.
 pub const BYTES_PER_HALF: usize = 4;
 /// `2^32 − 1`: the only `hi` half that can put a candidate at or above `p`.

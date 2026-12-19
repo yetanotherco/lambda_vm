@@ -18,6 +18,7 @@ extern crate alloc;
 
 pub mod air;
 pub mod b3;
+pub mod block;
 pub mod bus;
 pub mod cap;
 pub mod chain;

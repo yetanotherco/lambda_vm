@@ -1,6 +1,6 @@
 //! The WHIR chain (the prover's `lfm::whir_chain`): its closed-form pieces (the multilinear
 //! evaluation, the index `eq`s, the out-of-domain point, the shift weight, the final check) and
-//! the chain itself over a transcript trait ([`ChainTranscript`]): the sumchecks, the successors'
+//! the chain itself over a transcript trait ([`crate::tr::Transcript`]): the sumchecks, the successors'
 //! out-of-domain claims, the queries' openings and folds, the shift claims and the closing.
 
 use alloc::vec;
@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use crate::open::{
     BlockValues, CapCells, CapMode, JointLeaf, QueryOpening, RootLanes, TreeAuth, words,
 };
+use crate::tr::Transcript;
 use crate::{Code, ConstUse, KcBuild};
 
 /// A multilinear extension's value at `point` from its `2^n` values, folding the first variable
@@ -181,21 +182,6 @@ pub fn emit_shift_weight<B: KcBuild>(
 // The chain (the prover's `whir_chain::emit_chain` and its queries)
 // ============================================================================
 
-/// The chain's view of the WHIR transcript (the caller's sponge, forked or live): every draw and
-/// absorb the chain makes, in its order.
-pub trait ChainTranscript<B: KcBuild> {
-    /// An extension value's coordinates, big-endian, in order.
-    fn absorb_ext(&mut self, b: &mut B, value: B::Ext);
-    /// One extension challenge.
-    fn sample_ext(&mut self, b: &mut B) -> B::Ext;
-    /// A node's lanes (one `[felt; 4]` a word).
-    fn absorb_digest_lanes(&mut self, b: &mut B, lanes: &[[B::Felt; 4]]);
-    /// A query index's low `nbits` bits, low first.
-    fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
-    /// A spent grind (`bits ≥ 1`): the nonce checked against the state, then absorbed.
-    fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
-}
-
 /// A check of the emitted chain, in emission order (the caller's test hooks name a refusal by
 /// it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,7 +317,7 @@ pub struct ChainPlan<L> {
 }
 
 /// A spent grind; nothing when the slot spends no bits.
-pub fn emit_spent_grind<B: KcBuild, T: ChainTranscript<B>>(
+pub fn emit_spent_grind<B: KcBuild, T: Transcript<B>>(
     b: &mut B,
     t: &mut T,
     bits: usize,
@@ -512,7 +498,7 @@ fn fold_at<B: KcBuild>(
 /// round 0's one leaf), each query's block folded at the round's challenges: `(bits, fold)` per
 /// query, after the `Q` draws.
 #[allow(clippy::too_many_arguments)]
-fn open_and_fold<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+fn open_and_fold<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
     t: &mut T,
     probe: &mut P,
@@ -580,7 +566,7 @@ fn open_and_fold<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
 /// `whir_round::verify`: every query drawn, then every opening checked and folded onto the final
 /// value.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_query_phase<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+pub fn emit_query_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
     t: &mut T,
     probe: &mut P,
@@ -629,7 +615,7 @@ pub fn emit_query_phase<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
 /// The round form's queries of a round with a successor: each query's `(bits, fold)` for
 /// [`emit_shift_claims`]; no successor block is read.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_claim_queries<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+pub fn emit_claim_queries<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
     t: &mut T,
     probe: &mut P,
@@ -674,7 +660,7 @@ pub fn emit_claim_queries<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
 /// `claim += γ^{j+1}·v_j` and `(γ^{j+1}, pow(y_j), bound)` kept, `y_j = ω^{q_j}` on the folded
 /// domain. Returns the claim.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_shift_claims<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+pub fn emit_shift_claims<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
     t: &mut T,
     probe: &mut P,
@@ -720,7 +706,7 @@ pub fn emit_shift_claims<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
 /// The final-polynomial round's queries: per query the current tree's opening and its block's
 /// fold, which must equal the sent polynomial's encoding at the folded position.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_final_poly_phase<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
     t: &mut T,
     probe: &mut P,
@@ -774,7 +760,7 @@ pub fn emit_final_poly_phase<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>
 /// interleaved sumcheck, then (a queried round) the successor's root, out-of-domain point and
 /// grinds, the queries and their folds; at the end the accumulated weight and the final check.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_chain<B: KcBuild, T: ChainTranscript<B>, P: ChainProbe<B>>(
+pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
     t: &mut T,
     probe: &mut P,

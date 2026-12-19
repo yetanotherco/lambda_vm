@@ -506,6 +506,33 @@ impl SpongeSchedule {
     }
 }
 
+/// A body's transcript ([`kc_body::tr::Transcript`]) is the WHIR transcript as it stands (fresh,
+/// forked or live): each operation forwards.
+impl kc_body::tr::Transcript<LfmBuilder> for WhirTranscript {
+    #[cfg_attr(test, track_caller)]
+    fn absorb_const_bytes(&mut self, _b: &mut LfmBuilder, bytes: &[u8]) {
+        WhirTranscript::absorb_const_bytes(self, bytes)
+    }
+    fn absorb_ext(&mut self, b: &mut LfmBuilder, value: Ext) {
+        WhirTranscript::absorb_ext(self, b, value)
+    }
+    fn absorb_digest_lanes(&mut self, b: &mut LfmBuilder, lanes: &[[Felt; 4]]) {
+        WhirTranscript::absorb_digest_lanes(self, b, lanes)
+    }
+    fn absorb_root(&mut self, b: &mut LfmBuilder, root: &WrapDigest) {
+        WhirTranscript::absorb_root(self, b, *root)
+    }
+    fn sample_ext(&mut self, b: &mut LfmBuilder) -> Ext {
+        WhirTranscript::sample_ext(self, b)
+    }
+    fn sample_index(&mut self, b: &mut LfmBuilder, nbits: usize) -> Vec<Bit> {
+        self.sample_u64_pow2(b, nbits)
+    }
+    fn grind(&mut self, b: &mut LfmBuilder, bits: u8, nonce: Felt) {
+        emit_grind_check(b, self, bits, nonce)
+    }
+}
+
 /// Felts the grind's nonce occupies: `nonce.to_be_bytes()` is eight.
 const NONCE_FELTS: usize = 1;
 

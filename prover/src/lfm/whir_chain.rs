@@ -1148,25 +1148,6 @@ impl kc_body::chain::ChainProbe<LfmBuilder> for ChainHooks {
     }
 }
 
-/// The chain's transcript is the WHIR transcript as it stands (forked or live).
-impl kc_body::chain::ChainTranscript<LfmBuilder> for WhirTranscript {
-    fn absorb_ext(&mut self, b: &mut LfmBuilder, value: Ext) {
-        WhirTranscript::absorb_ext(self, b, value)
-    }
-    fn sample_ext(&mut self, b: &mut LfmBuilder) -> Ext {
-        WhirTranscript::sample_ext(self, b)
-    }
-    fn absorb_digest_lanes(&mut self, b: &mut LfmBuilder, lanes: &[[Felt; 4]]) {
-        WhirTranscript::absorb_digest_lanes(self, b, lanes)
-    }
-    fn sample_index(&mut self, b: &mut LfmBuilder, nbits: usize) -> Vec<Bit> {
-        self.sample_u64_pow2(b, nbits)
-    }
-    fn grind(&mut self, b: &mut LfmBuilder, bits: u8, nonce: Felt) {
-        emit_grind_check(b, self, bits, nonce)
-    }
-}
-
 /// The pre-port emitter: the 160-bit suite's (BLAKE2b) form, and the stage-2 test oracle.
 #[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 #[allow(clippy::too_many_arguments)]
