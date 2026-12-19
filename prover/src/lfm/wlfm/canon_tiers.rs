@@ -108,15 +108,18 @@ fn stated(i: usize) -> std::sync::Arc<Stated> {
 
 type Key = ([usize; NUM_CHIPS], bool);
 
-/// A choice: the level configuration it was made under and its mode.
-type Choice = (String, Mode);
+/// A choice: its mode and the order it was published in (the latest for a read with no
+/// configuration named, [`mode`]).
+type Choice = (Mode, u64);
 
-/// The chosen tier of every level program seen, by its rows, with the complete level
-/// configuration it was chosen under ([`crate::lfm::levels`]' `canon_choose`: stop, index, chain
-/// kind, rate, levers with their cuts, round form, lean tail). The same rows prepared under
-/// another configuration are chosen again (the entry replaced), so a long-lived process picks
-/// what a fresh one does.
-static CHOICE: Mutex<BTreeMap<Key, Choice>> = Mutex::new(BTreeMap::new());
+/// The chosen tier of every level program seen, by its rows and the complete level configuration
+/// it was chosen under ([`crate::lfm::levels`]' `canon_choose`: stop, index, chain kind, rate,
+/// levers with their cuts, round form, lean tail). The same rows under another configuration get
+/// their own entry, so a long-lived process picks what a fresh one does, and two levels of equal
+/// rows under two configurations (two verifies at once) each read their own.
+static CHOICE: Mutex<BTreeMap<Key, BTreeMap<String, Choice>>> = Mutex::new(BTreeMap::new());
+/// The publication counter of [`CHOICE`].
+static CHOICE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Signalled on every [`record`] (a shape read waiting for its level's choice).
 static CHOSEN: Condvar = Condvar::new();
 /// How long a shape read waits for its level's choice before it refuses.
@@ -131,25 +134,44 @@ thread_local! {
     /// The level about to be prepared on this thread: its rows and round form (set at the call
     /// site of [`crate::lfm::levels::prepare_as_level_bound`], read by its choice).
     static LEVEL: Cell<Option<(ProgramRows, Option<u8>)>> = const { Cell::new(None) };
+    /// The configuration the level named on this thread is chosen under ([`bind_config`], by
+    /// `canon_choose`): this thread's shape reads take that configuration's choice.
+    static LEVEL_CONFIG: std::cell::RefCell<Option<(Key, String)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn key(rows: &ProgramRows) -> Key {
     (rows.real, rows.lean_tail.is_some())
 }
 
-/// The mode for `rows`: this thread's trial's, else its published tier. A read before its level's
-/// choice is published (a fill on another thread) waits for it; none published is refused, never
-/// a silent default tier.
+/// The mode for `rows`: this thread's trial's, else its published tier under the configuration
+/// this thread's level is chosen under ([`bind_config`]); a read on a thread with no level of
+/// these rows bound (a fill on another thread) takes the latest choice for the rows. A read before
+/// its level's choice is published waits for it; none published is refused, never a silent
+/// default tier.
 fn mode(rows: &ProgramRows) -> Mode {
     if let Some(m) = TRIAL.with(Cell::get) {
         return m;
     }
     let k = key(rows);
+    let config = LEVEL_CONFIG.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(bound, _)| *bound == k)
+            .map(|(_, config)| config.clone())
+    });
+    let pick = |m: &BTreeMap<Key, BTreeMap<String, Choice>>| -> Option<Mode> {
+        let by = m.get(&k)?;
+        match &config {
+            Some(c) => by.get(c).map(|&(m, _)| m),
+            None => by.values().max_by_key(|&&(_, seq)| seq).map(|&(m, _)| m),
+        }
+    };
     let g = CHOICE.lock().expect("choice");
     let (g, _) = CHOSEN
-        .wait_timeout_while(g, CHOICE_WAIT, |m| !m.contains_key(&k))
+        .wait_timeout_while(g, CHOICE_WAIT, |m| pick(m).is_none())
         .expect("choice");
-    let found = g.get(&k).map(|&(_, m)| m);
+    let found = pick(&g);
     // Released before a refusal, so the panic does not poison the choices.
     drop(g);
     match found {
@@ -160,17 +182,28 @@ fn mode(rows: &ProgramRows) -> Mode {
     }
 }
 
-/// Names the level about to be prepared on this thread until the guard drops.
-pub(crate) struct LevelGuard(Option<(ProgramRows, Option<u8>)>);
+/// Names the level about to be prepared on this thread until the guard drops (its configuration,
+/// once bound, with it).
+pub(crate) struct LevelGuard(Option<(ProgramRows, Option<u8>)>, Option<(Key, String)>);
 
 impl Drop for LevelGuard {
     fn drop(&mut self) {
         LEVEL.with(|c| c.set(self.0));
+        LEVEL_CONFIG.with(|c| *c.borrow_mut() = self.1.take());
     }
 }
 
 pub(crate) fn level_rows(rows: ProgramRows, rounds: Option<u8>) -> LevelGuard {
-    LevelGuard(LEVEL.with(|c| c.replace(Some((rows, rounds)))))
+    LevelGuard(
+        LEVEL.with(|c| c.replace(Some((rows, rounds)))),
+        LEVEL_CONFIG.with(|c| c.borrow_mut().take()),
+    )
+}
+
+/// The level named on this thread is chosen under `config`: this thread's shape reads of `rows`
+/// take that configuration's choice until the level's guard drops.
+pub(crate) fn bind_config(rows: &ProgramRows, config: &str) {
+    LEVEL_CONFIG.with(|c| *c.borrow_mut() = Some((key(rows), config.to_string())));
 }
 
 /// The level named on this thread, if any.
@@ -186,18 +219,20 @@ pub(crate) fn in_trial() -> bool {
 /// The tier already fixed for `rows` under the level configuration `config`, if any.
 #[cfg(test)]
 pub(crate) fn chosen(rows: &ProgramRows, config: &str) -> Option<usize> {
-    match CHOICE.lock().expect("choice").get(&key(rows)) {
-        Some((c, Mode::Tier(i))) if c == config => Some(*i),
+    match chosen_mode(rows, config) {
+        Some(Mode::Tier(i)) => Some(i),
         _ => None,
     }
 }
 
 /// The mode already fixed for `rows` under `config`, if any (a tier or a stated shape).
 pub(crate) fn chosen_mode(rows: &ProgramRows, config: &str) -> Option<Mode> {
-    match CHOICE.lock().expect("choice").get(&key(rows)) {
-        Some((c, m)) if c == config => Some(*m),
-        _ => None,
-    }
+    CHOICE
+        .lock()
+        .expect("choice")
+        .get(&key(rows))
+        .and_then(|by| by.get(config))
+        .map(|&(m, _)| m)
 }
 
 /// `f` under `m` on this thread.
@@ -208,7 +243,7 @@ pub(crate) fn trial<T>(m: Mode, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Publishes tier `i` for `rows` under `config` (replacing a choice made under another).
+/// Publishes tier `i` for `rows` under `config`.
 #[cfg(test)]
 pub(crate) fn record(rows: &ProgramRows, config: String, i: usize) {
     record_mode(rows, config, Mode::Tier(i));
@@ -217,10 +252,13 @@ pub(crate) fn record(rows: &ProgramRows, config: String, i: usize) {
 /// Publishes mode `m` for `rows` under `config` (a tier, or under design B change U a stated
 /// shape).
 pub(crate) fn record_mode(rows: &ProgramRows, config: String, m: Mode) {
+    let seq = CHOICE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     CHOICE
         .lock()
         .expect("choice")
-        .insert(key(rows), (config, m));
+        .entry(key(rows))
+        .or_default()
+        .insert(config, (m, seq));
     CHOSEN.notify_all();
 }
 
@@ -758,5 +796,49 @@ mod tests {
         assert!(matches!(mode(&rows), Mode::Tier(3)));
         assert_eq!(chosen(&rows, "c"), Some(3));
         assert_eq!(chosen(&rows, "d"), None);
+    }
+
+    /// ★ Two configurations with equal rows in one process each keep their own choice: a level
+    /// bound to its configuration reads that one's, on threads running at once, whichever was
+    /// published last.
+    #[test]
+    fn equal_rows_under_two_configs_read_their_own_choice() {
+        let mut real = [0usize; NUM_CHIPS];
+        real[chip::XALU] = 6_543_211;
+        let rows = ProgramRows {
+            real,
+            width: [0; NUM_CHIPS],
+            greedy_lean_tail: false,
+            lean_tail: None,
+        };
+        record(&rows, "one card".into(), 1);
+        record(&rows, "range leaf".into(), 2);
+        assert_eq!(chosen(&rows, "one card"), Some(1));
+        assert_eq!(chosen(&rows, "range leaf"), Some(2));
+        std::thread::scope(|s| {
+            for (config, want) in [("one card", 1), ("range leaf", 2)] {
+                s.spawn(move || {
+                    let _level = level_rows(rows, None);
+                    bind_config(&rows, config);
+                    for _ in 0..100 {
+                        assert!(
+                            matches!(mode(&rows), Mode::Tier(i) if i == want),
+                            "{config}"
+                        );
+                    }
+                });
+            }
+        });
+        // A read with no level bound takes the latest choice for the rows.
+        assert!(matches!(mode(&rows), Mode::Tier(2)));
+        record(&rows, "one card".into(), 1);
+        assert!(matches!(mode(&rows), Mode::Tier(1)));
+        // The guard ends the binding.
+        {
+            let _level = level_rows(rows, None);
+            bind_config(&rows, "range leaf");
+            assert!(matches!(mode(&rows), Mode::Tier(2)));
+        }
+        assert!(matches!(mode(&rows), Mode::Tier(1)));
     }
 }

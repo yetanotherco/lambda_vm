@@ -1060,6 +1060,9 @@ fn canon_choose(
     };
     // The choice reads every one of these: the cache is keyed by all of them.
     let config = canon_config(stop, index, last, kind, rate, levers, rounds, &rows);
+    // This thread's shape reads of the level take this configuration's choice (not another
+    // level's of equal rows, chosen at once under another configuration).
+    ct::bind_config(&rows, &config);
     if ct::chosen_mode(&rows, &config).is_some() {
         return Ok(());
     }
