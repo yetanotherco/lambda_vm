@@ -380,61 +380,92 @@ const TIERS_ENV: &str = "LAMBDA_DESIGNB_TIERS";
 /// above the range join, keyed by the join's tier, [`TierFile::range_rule`]).
 const RANGE_TIERS_ENV: &str = "LAMBDA_DESIGNB_RANGE_TIERS";
 
-/// The tier file at `env`, keyed by level `first`, read once a process; `None` when unset.
-fn tiers_at(
-    cell: &'static std::sync::OnceLock<Result<Option<TierFile>, String>>,
+/// A tier file as this process parsed it: the file, the digest of the bytes parsed and its path.
+pub(crate) struct LoadedTiers {
+    pub(crate) file: TierFile,
+    digest: [u8; 32],
+    path: String,
+}
+
+/// The tier file at `path` (from `env`), keyed by level `first`; `None` when unset.
+fn load_tiers(
+    path: Option<std::ffi::OsString>,
     env: &str,
     first: u8,
-) -> Result<Option<&'static TierFile>, String> {
-    cell.get_or_init(|| {
-        let Some(path) = std::env::var_os(env) else {
-            return Ok(None);
-        };
-        let bytes = std::fs::read(&path)
-            .map_err(|e| format!("the tier file {}: {e}", path.to_string_lossy()))?;
-        let file = TierFile::from_bytes(&bytes)?;
-        if file.first != first {
-            return Err(format!(
-                "{env} names a tier file keyed by level {}, not level {first}: refused",
-                file.first
-            ));
-        }
-        eprintln!(
-            "DESIGNB TIERS ({env}): {} entries, digest {}",
-            file.entries.len(),
-            TierFile::digest(&bytes)
-                .iter()
-                .take(8)
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
-        Ok(Some(file))
-    })
-    .as_ref()
-    .map(Option::as_ref)
-    .map_err(Clone::clone)
+) -> Result<Option<LoadedTiers>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let path = path.to_string_lossy().into_owned();
+    let bytes = std::fs::read(&path).map_err(|e| format!("the tier file {path}: {e}"))?;
+    let file = TierFile::from_bytes(&bytes)?;
+    if file.first != first {
+        return Err(format!(
+            "{env} names a tier file keyed by level {}, not level {first}: refused",
+            file.first
+        ));
+    }
+    let digest = TierFile::digest(&bytes);
+    eprintln!(
+        "DESIGNB TIERS ({env}): {} entries, digest {}",
+        file.entries.len(),
+        digest
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    Ok(Some(LoadedTiers { file, digest, path }))
+}
+
+/// The tier file at `env`, keyed by level `first`, read once a process; `None` when unset.
+fn tiers_at(
+    cell: &'static std::sync::OnceLock<Result<Option<LoadedTiers>, String>>,
+    env: &str,
+    first: u8,
+) -> Result<Option<&'static LoadedTiers>, String> {
+    cell.get_or_init(|| load_tiers(std::env::var_os(env), env, first))
+        .as_ref()
+        .map(Option::as_ref)
+        .map_err(Clone::clone)
+}
+
+/// The one-card tier file as parsed (`LAMBDA_DESIGNB_TIERS`), read once a process.
+fn loaded_tiers() -> Result<Option<&'static LoadedTiers>, String> {
+    static FILE: std::sync::OnceLock<Result<Option<LoadedTiers>, String>> =
+        std::sync::OnceLock::new();
+    tiers_at(&FILE, TIERS_ENV, 1)
+}
+
+/// The range tier file as parsed (`LAMBDA_DESIGNB_RANGE_TIERS`), read once a process.
+fn loaded_range_tiers() -> Result<Option<&'static LoadedTiers>, String> {
+    static FILE: std::sync::OnceLock<Result<Option<LoadedTiers>, String>> =
+        std::sync::OnceLock::new();
+    tiers_at(&FILE, RANGE_TIERS_ENV, 2)
 }
 
 /// The release's tier file (`LAMBDA_DESIGNB_TIERS`), read once a process; `None` when unset.
 pub(crate) fn release_tiers() -> Result<Option<&'static TierFile>, String> {
-    static FILE: std::sync::OnceLock<Result<Option<TierFile>, String>> = std::sync::OnceLock::new();
-    tiers_at(&FILE, TIERS_ENV, 1)
+    Ok(loaded_tiers()?.map(|l| &l.file))
 }
 
 /// ★ The release's RANGE tier file (`LAMBDA_DESIGNB_RANGE_TIERS`), read once a process; `None`
 /// when unset.
 pub(crate) fn release_range_tiers() -> Result<Option<&'static TierFile>, String> {
-    static FILE: std::sync::OnceLock<Result<Option<TierFile>, String>> = std::sync::OnceLock::new();
-    tiers_at(&FILE, RANGE_TIERS_ENV, 2)
+    Ok(loaded_range_tiers()?.map(|l| &l.file))
 }
 
-/// The file at `env` held to the key's `pin` (refused by name: unset, no pin, another file).
-fn check_pin(env: &str, pin: Option<[u8; 32]>, needs: &str) -> Result<(), String> {
-    let path = std::env::var_os(env)
+/// The tier file in use (`loaded`, from `env`) held to the key's `pin` (refused by name: unset, no
+/// pin, another file). The pin is compared with the digest of the bytes parsed, the ones every
+/// lookup reads; the path is never read again.
+fn check_pin(
+    env: &str,
+    loaded: Option<&LoadedTiers>,
+    pin: Option<[u8; 32]>,
+    needs: &str,
+) -> Result<(), String> {
+    let loaded = loaded
         .ok_or_else(|| format!("design B change U reads the release's tier file: set {env}"))?;
-    let bytes = std::fs::read(&path)
-        .map_err(|e| format!("the tier file {}: {e}", path.to_string_lossy()))?;
-    let digest = TierFile::digest(&bytes);
     let hex = |d: &[u8; 32]| {
         d.iter()
             .take(8)
@@ -442,18 +473,19 @@ fn check_pin(env: &str, pin: Option<[u8; 32]>, needs: &str) -> Result<(), String
             .collect::<String>()
     };
     match pin {
-        Some(pin) if pin == digest => Ok(()),
+        Some(pin) if pin == loaded.digest => Ok(()),
         Some(pin) => Err(format!(
-            "the tier file {} (digest {}..) is not the one the verifier key pins ({}..): refused",
-            path.to_string_lossy(),
-            hex(&digest),
+            "the tier file {} as parsed (digest {}..) is not the one the verifier key pins \
+             ({}..): refused",
+            loaded.path,
+            hex(&loaded.digest),
             hex(&pin)
         )),
         None => Err(format!(
             "the tier file {} (digest {}..): the verifier key pins no such tier file (design B \
              change U needs {needs}): refused",
-            path.to_string_lossy(),
-            hex(&digest)
+            loaded.path,
+            hex(&loaded.digest)
         )),
     }
 }
@@ -469,6 +501,7 @@ pub(crate) fn check_tiers_pin(
     }
     check_pin(
         TIERS_ENV,
+        loaded_tiers()?,
         key.and_then(|k| k.designb_tiers()),
         "a version-4 key",
     )
@@ -483,6 +516,7 @@ pub(crate) fn check_range_tiers_pin(
     }
     check_pin(
         RANGE_TIERS_ENV,
+        loaded_range_tiers()?,
         key.and_then(|k| k.designb_range_tiers()),
         "a version-5 key that pins the range tier file",
     )
@@ -545,6 +579,34 @@ mod tests {
         let mut other = entry(16);
         other.last_roots = vec![[8; 32]];
         assert!(TierFile::new(b"r".to_vec(), vec![entry(16), other]).is_err());
+    }
+
+    /// ★ The pin is held to the bytes parsed, not to a re-read of the path: a file swapped on
+    /// disk after the parse is refused under a key that pins the new file, and the parsed file
+    /// stays accepted under the key that pins it.
+    #[test]
+    fn a_tier_file_swapped_after_the_parse_is_held_to_the_parsed_bytes() {
+        let a = TierFile::new(b"rule".to_vec(), vec![entry(16)])
+            .unwrap()
+            .to_bytes();
+        let b = TierFile::new(b"rule".to_vec(), vec![entry(32)])
+            .unwrap()
+            .to_bytes();
+        let dir = std::env::temp_dir().join(format!("dbtiers-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("u.tiers");
+        std::fs::write(&path, &a).unwrap();
+        let loaded = load_tiers(Some(path.clone().into()), "T", 1)
+            .unwrap()
+            .expect("the file");
+        std::fs::write(&path, &b).unwrap();
+        let e = check_pin("T", Some(&loaded), Some(TierFile::digest(&b)), "v4").unwrap_err();
+        assert!(e.contains("as parsed"), "{e}");
+        check_pin("T", Some(&loaded), Some(TierFile::digest(&a)), "v4").expect("the parsed file");
+        assert!(loaded.file.lookup(&shape(16)).is_ok());
+        assert!(check_pin("T", Some(&loaded), None, "v4").is_err());
+        assert!(check_pin("T", None, Some(TierFile::digest(&a)), "v4").is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A two-level entry under `tier-eval` (its last level stands on level 1: no level below
