@@ -2441,3 +2441,7 @@ fn desc_kflow() {
         });
     }
 }
+
+/// kcreplay: K / C groups from the plan and the release macros, no emitter body call.
+#[path = "sched2_kcreplay.rs"]
+mod kcreplay;
