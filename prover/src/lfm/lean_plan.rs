@@ -2082,9 +2082,9 @@ pub fn w_range_tier_build(
                 }
             }
             for (tier, child) in ceil {
-                if !todo.contains_key(&tier) {
+                if let std::collections::btree_map::Entry::Vacant(slot) = todo.entry(tier) {
                     ceilings += 1;
-                    todo.insert(tier, child);
+                    slot.insert(child);
                 }
             }
         }
