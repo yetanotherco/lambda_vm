@@ -534,6 +534,9 @@ impl kc_body::tr::Transcript<LfmBuilder> for WhirTranscript {
     fn state_digest_wide(&mut self, b: &mut LfmBuilder) -> WrapDigest {
         WhirTranscript::state_digest_wide(self, b)
     }
+    fn absorb_state(&mut self, b: &mut LfmBuilder, state: &WrapDigest) {
+        WhirTranscript::absorb_state(self, b, *state)
+    }
     type State = super::transcript_replay::SqueezedState;
     fn squeezed(&self) -> Self::State {
         self.squeezed_state()

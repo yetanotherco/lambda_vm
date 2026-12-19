@@ -10415,6 +10415,11 @@ fn emit_leaf_group_inner(
     #[cfg(test)]
     stage_marks::mark("local-argue", b.emitted());
     let mut fork = front.front.transcript.clone();
+    // The value-blind body's fork entry ([`kc_body::block::emit_fork_entry`]: the index, then the
+    // local state) when no route-2 presence or data-shape local argue is on, no local mutant, not
+    // KC_LEGACY; anything else keeps the pre-port sequence (the local state absorbed below).
+    let native_fork =
+        front.r2_presence.is_none() && r2_units.is_none() && !local_fault_any() && !kc_legacy();
     match &front.r2_presence {
         // Lane 134: a ceiling fork absorbs the group's NATIVE index, its rank among the present
         // positions (`Σ_{q<g} p_q`, eight little-endian bytes: the halves `[n, 0]`), as B's
@@ -10424,6 +10429,13 @@ fn emit_leaf_group_inner(
             let n = ceiling_fork_rank(b, presence, g, zero);
             fork.absorb_runtime_halves(&[n, zero]);
         }
+        // The value-blind body's ([`kc_body::block::emit_fork_entry`]).
+        None if native_fork => kc_body::block::emit_fork_entry(
+            b,
+            &mut fork,
+            &super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes(),
+            local.as_ref().map(|l| &l.state),
+        ),
         // The value-blind body's ([`kc_body::block::absorb_fork_index`]).
         None => kc_body::block::absorb_fork_index(
             b,
@@ -10496,6 +10508,7 @@ fn emit_leaf_group_inner(
     if let Some(local) = &local
         && state_first
         && r2_prefix.is_none()
+        && !native_fork
     {
         fork.absorb_state(b, local.state);
     }

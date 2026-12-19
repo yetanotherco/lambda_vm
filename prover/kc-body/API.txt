@@ -101,6 +101,7 @@ block.rs: pub fn emit_commit_ood<B: KcBuild, T: Transcript<B>>(
 block.rs: pub fn emit_local_absorbs<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
 block.rs: pub fn emit_local_balance<B: KcBuild>(b: &mut B, outputs: &[(B::Ext, B::Ext)]) {
 block.rs: pub fn absorb_fork_index<B: KcBuild, T: Transcript<B>>(
+block.rs: pub fn emit_fork_entry<B: KcBuild, T: Transcript<B>>(
 block.rs: pub struct LocalPlan<L> {
 block.rs: pub n_stack: usize,
 block.rs: pub log_size: usize,
@@ -443,6 +444,7 @@ tr.rs: fn sample_ext(&mut self, b: &mut B) -> B::Ext;
 tr.rs: fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
 tr.rs: fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
 tr.rs: fn state_digest_wide(&mut self, b: &mut B) -> B::Digest;
+tr.rs: fn absorb_state(&mut self, b: &mut B, state: &B::Digest);
 tr.rs: type State: Clone;
 tr.rs: fn squeezed(&self) -> Self::State;
 tr.rs: fn resumed(state: Self::State) -> Self
