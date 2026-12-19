@@ -416,13 +416,28 @@ fn join_level(
     check_leaf_stop(stop, children.iter().map(|c| c.artifacts.sizes.len()).sum())?;
     let bound = join_bound(children, bound)?;
     if on_host {
-        // The verifier's join: admitted beside its build.
-        let program = super::whir_block::finish_program_unadmitted(join_builder(
-            children,
-            layout,
-            |b, legs, layout| bind_and_publish(b, legs, layout, true),
-        )?);
-        return levels::build_level_admitting(program, rounds, (stop, 2), last, bound);
+        // The verifier's join: admitted beside its build. Its emission, compile and build are
+        // reported apart (the verifier's census).
+        let t = Instant::now();
+        let builder = join_builder(children, layout, |b, legs, layout| {
+            bind_and_publish(b, legs, layout, true)
+        })?;
+        let emit_s = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let program = super::whir_block::finish_program_unadmitted(builder);
+        let compile_s = t.elapsed().as_secs_f64();
+        let instrs = program.instrs.len();
+        let rows = super::wlfm::ProgramRows::of(&program).real;
+        let t = Instant::now();
+        let level = levels::build_level_admitting(program, rounds, (stop, 2), last, bound)?;
+        super::verify_stamps::census(|| {
+            format!(
+                "range join derived: emit {emit_s:.3}s compile {compile_s:.3}s build + admission \
+                 {:.3}s · {instrs} instrs · rows by chip {rows:?}",
+                t.elapsed().as_secs_f64()
+            )
+        });
+        return Ok(level);
     }
     levels::build_level_bound(
         join_program(children, layout)?,
