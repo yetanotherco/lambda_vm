@@ -844,8 +844,8 @@ const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_TIERS: u8 = CLUSTER_FILE_VERSIONS
     };
 
 /// The retired versions of [`CLUSTER_COMPRESSION_FILE_VERSION`] (0x86, 0x87,
-/// 0x94 under change U): the same layouts, level 1 paged in page order version
-/// 1. No reader reads them; they are refused at the header by name
+/// 0x94 under change U): the same layouts, level 1 paged in page order v1. No
+/// reader reads them; they are refused at the header by name
 /// ([`earlier_format_refusal`]) and named so no new file takes their numbers.
 pub const CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1: [u8; 3] = [
     CLUSTER_FILE_VERSIONS | 6,
