@@ -3322,10 +3322,14 @@ pub(crate) fn wrap_census(
     let wrap_rows = super::wlfm::ProgramRows::of(&program).real;
     let emit_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
+    // Never the last level: under compression 4 a lone range leaf's level 2 already fits the wrap
+    // (it would close the chain); design W joins the two wraps at level 3, so the wrap is built
+    // as a non-last closing level (a stop of three levels: the same program and non-last levers).
+    let _ = stop;
     let level = levels::build_level_admitting(
         program,
         rounds,
-        (stop, 2),
+        (LevelStop::Levels(3), 2),
         last,
         levels::ChainKind::after(&child.artifacts),
     )?;
