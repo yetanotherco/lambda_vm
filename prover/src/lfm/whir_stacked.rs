@@ -162,6 +162,121 @@ fn weight_plan<'a>(
     poly: usize,
     point_of: impl Fn(usize) -> &'a [Ext],
 ) -> Option<kc_body::stacked::WeightPlan> {
+    weight_plan_by(
+        layout,
+        poly,
+        |column| {
+            point_of(column)
+                .iter()
+                .map(Ext::addr)
+                .collect::<Vec<Addr>>()
+        },
+        |column| point_of(column).len(),
+    )
+}
+
+/// Which claimed point a block group's column is opened at, from the shapes and the argue's plan
+/// alone ([`point_keys`]): an unshifted table's columns at the constraint point's first `num_vars`
+/// variables (ONE point per height: the same wires), a shifted table's at its own reduction's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointKey {
+    Prefix(usize),
+    Own(usize),
+}
+
+/// Each column's [`PointKey`] and its point's variables, in table order: table `t` holds
+/// `columns[t]` columns at 2^`vars[t]` rows, `shifted[t]` when its claims are reduced.
+pub(crate) fn point_keys(
+    shifted: &[bool],
+    vars: &[usize],
+    columns: &[usize],
+) -> (Vec<PointKey>, Vec<usize>) {
+    assert_eq!(shifted.len(), vars.len(), "a height per table");
+    assert_eq!(shifted.len(), columns.len(), "a width per table");
+    let mut keys = Vec::new();
+    let mut column_vars = Vec::new();
+    for (t, ((&shift, &v), &width)) in shifted.iter().zip(vars).zip(columns).enumerate() {
+        let key = if shift {
+            PointKey::Own(t)
+        } else {
+            PointKey::Prefix(v)
+        };
+        keys.extend(std::iter::repeat_n(key, width));
+        column_vars.extend(std::iter::repeat_n(v, width));
+    }
+    (keys, column_vars)
+}
+
+/// [`stacked_plan`] with the columns grouped by their [`PointKey`]s (`keys`, `vars`: per column),
+/// a function of the shapes, so the plan exists before the walk that claims the points.
+pub(crate) fn stacked_plan_keyed(
+    b: &LfmBuilder,
+    layout: &StackedLayout,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    keys: &[PointKey],
+    vars: &[usize],
+) -> kc_body::stacked::StackedPlan<crate::tables::types::FE> {
+    assert_eq!(
+        keys.len(),
+        layout.placements().len(),
+        "a point key per column of the layout"
+    );
+    assert_eq!(keys.len(), vars.len(), "a point size per column");
+    stacked_plan_with(b, layout, shape, domain, |poly| {
+        weight_plan_by(layout, poly, |column| keys[column], |column| vars[column])
+    })
+}
+
+/// `columns` grouped by equal keys, in first-seen order (each group in column order).
+fn group_columns<K: PartialEq>(columns: &[usize], key_of: impl Fn(usize) -> K) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(K, Vec<usize>)> = Vec::new();
+    for &column in columns {
+        let key = key_of(column);
+        match groups.iter_mut().find(|(seen, _)| *seen == key) {
+            Some((_, members)) => members.push(column),
+            None => groups.push((key, vec![column])),
+        }
+    }
+    groups.into_iter().map(|(_, members)| members).collect()
+}
+
+/// The point keys' derivation checked at emission against the walk's claimed `points` (one per
+/// column): each polynomial's columns grouped by key equal those grouped by the points' wires,
+/// and each column's point of `vars` variables. A mismatch refuses the emission.
+pub(crate) fn assert_point_keys(
+    layout: &StackedLayout,
+    keys: &[PointKey],
+    vars: &[usize],
+    points: &[&[Ext]],
+) {
+    assert_eq!(keys.len(), points.len(), "a point key per claimed column");
+    for (column, point) in points.iter().enumerate() {
+        assert_eq!(
+            point.len(),
+            vars[column],
+            "column {column}: its point's size"
+        );
+    }
+    for poly in 0..layout.num_polys() {
+        let columns = columns_of(layout, poly);
+        assert_eq!(
+            group_columns(&columns, |column| keys[column]),
+            group_columns(&columns, |column| {
+                points[column].iter().map(Ext::addr).collect::<Vec<Addr>>()
+            }),
+            "polynomial {poly}: the point keys group its columns as their claimed points do"
+        );
+    }
+}
+
+/// [`weight_plan`] over any point key: columns with equal keys share one claimed point.
+fn weight_plan_by<K: PartialEq>(
+    layout: &StackedLayout,
+    poly: usize,
+    key_of: impl Fn(usize) -> K,
+    vars_of: impl Fn(usize) -> usize,
+) -> Option<kc_body::stacked::WeightPlan> {
     let placements = layout.placements();
     let columns: Vec<usize> = (0..placements.len())
         .filter(|&column| placements[column].poly == poly)
@@ -169,20 +284,12 @@ fn weight_plan<'a>(
     if columns.is_empty() {
         return None;
     }
-    let mut groups: Vec<(Vec<Addr>, Vec<usize>)> = Vec::new();
-    for &column in &columns {
-        let key: Vec<Addr> = point_of(column).iter().map(Ext::addr).collect();
-        match groups.iter_mut().find(|(seen, _)| *seen == key) {
-            Some((_, members)) => members.push(column),
-            None => groups.push((key, vec![column])),
-        }
-    }
-    let groups = groups
+    let groups = group_columns(&columns, key_of)
         .into_iter()
-        .map(|(_, members)| {
+        .map(|members| {
             let leader = members[0];
             assert_eq!(
-                point_of(leader).len(),
+                vars_of(leader),
                 placements[leader].num_vars,
                 "a column is claimed on its own cube"
             );
@@ -374,6 +481,19 @@ pub(crate) fn stacked_plan(
     domain: &Domain<GoldilocksField>,
     points: &[&[Ext]],
 ) -> kc_body::stacked::StackedPlan<crate::tables::types::FE> {
+    stacked_plan_with(b, layout, shape, domain, |poly| {
+        weight_plan(layout, poly, |column| points[column])
+    })
+}
+
+/// [`stacked_plan`] with each polynomial's weight plan from `weights`.
+fn stacked_plan_with(
+    b: &LfmBuilder,
+    layout: &StackedLayout,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    weights: impl Fn(usize) -> Option<kc_body::stacked::WeightPlan>,
+) -> kc_body::stacked::StackedPlan<crate::tables::types::FE> {
     let runs = shape
         .chains(layout.num_polys())
         .into_iter()
@@ -398,9 +518,7 @@ pub(crate) fn stacked_plan(
     kc_body::stacked::StackedPlan {
         runs,
         columns: (0..polys).map(|poly| columns_of(layout, poly)).collect(),
-        weights: (0..polys)
-            .map(|poly| weight_plan(layout, poly, |column| points[column]))
-            .collect(),
+        weights: (0..polys).map(weights).collect(),
         n_stack: layout.n_stack(),
     }
 }

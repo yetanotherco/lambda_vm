@@ -737,7 +737,9 @@ pub(crate) fn opening_in_body(native: bool, shape: &ChainShape) -> bool {
 /// ([`kc_body::stacked::emit_group_opening`]): its chains hinted from `arena` at `at`
 /// ([`hint_group_chains_shaped`]'s layout), each run against its round-0 trees' slice of the
 /// group's root cells `roots`, then the commitment-group walk over `walk` with the group's
-/// commit-time point and answers. Only for an opening [`opening_in_body`] admitted.
+/// commit-time point and answers. Its columns are grouped by `keys` (each column's
+/// [`super::whir_stacked::PointKey`] and point size, from the shapes), checked against the walk's
+/// points. Only for an opening [`opening_in_body`] admitted.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) fn emit_group_opening(
     b: &mut LfmBuilder,
@@ -747,6 +749,7 @@ pub(crate) fn emit_group_opening(
     group: &GroupChainWires<'_>,
     trees: &[std::ops::Range<usize>],
     roots: &[Cell],
+    keys: (&[super::whir_stacked::PointKey], &[usize]),
     walk: &TableWalk,
 ) -> Ext {
     let (layout, shape) = (group.layout, group.shape);
@@ -760,6 +763,7 @@ pub(crate) fn emit_group_opening(
         layout.placements().len(),
         "one claimed value per column of the layout"
     );
+    super::whir_stacked::assert_point_keys(layout, keys.0, keys.1, &points);
     assert_eq!(
         shape.num_vars,
         layout.n_stack(),
@@ -784,7 +788,14 @@ pub(crate) fn emit_group_opening(
                 dw * at.start..dw * at.end
             })
             .collect(),
-        stacked: super::whir_stacked::stacked_plan(b, layout, shape, group.domain, &points),
+        stacked: super::whir_stacked::stacked_plan_keyed(
+            b,
+            layout,
+            shape,
+            group.domain,
+            keys.0,
+            keys.1,
+        ),
     };
     let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
     let gamma = kc_body::stacked::emit_group_opening(
