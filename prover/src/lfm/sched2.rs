@@ -130,26 +130,39 @@ fn rc_moved(r: &Rc, d: i64) -> Rc {
 
 /// The leaves (body, recipes) as runs, and the literal lanes in order.
 fn runs_of(leaves: &[(u128, Vec<Rc>)]) -> (Vec<Run>, Vec<u64>) {
-    let mut runs: Vec<Run> = Vec::new();
-    let mut slots = Vec::new();
-    // Each recipe with its slot placeholder: a `Slot`'s value goes to `slots`.
-    let shape = |w: &[Rc]| -> Vec<Rc> {
-        w.iter()
-            .map(|r| match r {
-                Rc::Slot(_) => Rc::Slot(0),
-                other => *other,
-            })
-            .collect()
-    };
+    let mut rb = RunsBuilder::default();
     for (body, w) in leaves {
+        rb.push(*body, w);
+    }
+    (rb.runs, rb.slots)
+}
+
+/// [`runs_of`] one leaf at a time, a leaf's recipes borrowed: a vector is made only for a run
+/// that starts (its recipes with each slot's placeholder, its strides).
+#[derive(Default)]
+struct RunsBuilder {
+    runs: Vec<Run>,
+    slots: Vec<u64>,
+}
+
+impl RunsBuilder {
+    /// A recipe with its slot placeholder: a `Slot`'s value goes to `slots`.
+    #[inline(always)]
+    fn norm(r: &Rc) -> Rc {
+        match r {
+            Rc::Slot(_) => Rc::Slot(0),
+            other => *other,
+        }
+    }
+
+    fn push(&mut self, body: u128, w: &[Rc]) {
         for r in w {
             if let Rc::Slot(v) = r {
-                slots.push(*v);
+                self.slots.push(*v);
             }
         }
-        let w = shape(w);
-        if let Some(last) = runs.last_mut()
-            && last.body == *body
+        if let Some(last) = self.runs.last_mut()
+            && last.body == body
             && last.base.len() == w.len()
         {
             let q = last.count as i64;
@@ -157,9 +170,10 @@ fn runs_of(leaves: &[(u128, Vec<Rc>)]) -> (Vec<Run>, Vec<u64>) {
                 // The second leaf fixes the strides.
                 let mut stride = Vec::with_capacity(w.len());
                 let mut ok = true;
-                for (a, b) in last.base.iter().zip(&w) {
-                    let ((ka, pa), (kb, pb)) = (rc_payload(a), rc_payload(b));
-                    if ka != kb || (matches!(a, Rc::Aff(..)) && a != b) {
+                for (a, b) in last.base.iter().zip(w) {
+                    let b = Self::norm(b);
+                    let ((ka, pa), (kb, pb)) = (rc_payload(a), rc_payload(&b));
+                    if ka != kb || (matches!(a, Rc::Aff(..)) && *a != b) {
                         ok = false;
                         break;
                     }
@@ -173,22 +187,21 @@ fn runs_of(leaves: &[(u128, Vec<Rc>)]) -> (Vec<Run>, Vec<u64>) {
                 last.base
                     .iter()
                     .zip(&last.stride)
-                    .zip(&w)
-                    .all(|((a, &d), b)| rc_moved(a, d.wrapping_mul(q)) == *b)
+                    .zip(w)
+                    .all(|((a, &d), b)| rc_moved(a, d.wrapping_mul(q)) == Self::norm(b))
             };
             if fits {
                 last.count += 1;
-                continue;
+                return;
             }
         }
-        runs.push(Run {
-            body: *body,
+        self.runs.push(Run {
+            body,
             count: 1,
             stride: vec![0; w.len()],
-            base: w,
+            base: w.iter().map(Self::norm).collect(),
         });
     }
-    (runs, slots)
 }
 
 impl GroupRec {
@@ -1444,11 +1457,12 @@ fn record_group(
         label_fixed: true,
         stream,
     };
-    let mut leaves: Vec<(u128, Vec<Rc>)> = Vec::with_capacity(per.len());
+    let mut rb = RunsBuilder::default();
+    let mut recipes: Vec<Rc> = Vec::new();
     for k in 0..per.len() {
         let body = per.bodies[k];
         let words = per.words_of(k);
-        let mut recipes = Vec::with_capacity(words.len());
+        recipes.clear();
         // [a_lo, b3, b2, ext.., vals..]: the body's value words start at its val0.
         let val0 = val0s[k] as usize;
         for (w, &x) in words.iter().enumerate() {
@@ -1465,10 +1479,9 @@ fn record_group(
             };
             recipes.push(r);
         }
-        leaves.push((body, recipes));
+        rb.push(body, &recipes);
     }
-    (rec.runs, rec.slots) = runs_of(&leaves);
-    drop(leaves);
+    (rec.runs, rec.slots) = (rb.runs, rb.slots);
     st.post_parts[4] += tp.elapsed().as_secs_f64() * 1e3;
     st.post_ms += t_post.elapsed().as_secs_f64() * 1e3;
     let piece_reads = piece.reads;
