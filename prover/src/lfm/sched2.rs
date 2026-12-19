@@ -4966,18 +4966,34 @@ mod tests {
             r.slots.clear();
             recs.push((k.clone(), r));
         }
-        // `S2_MACRO_MUTATE`: mutants for the refusal runs. `1` / `1-all`: the first record's (every
-        // record's) first Own recipe + 1 (the walk takes it: the premises refuse two writers of one
-        // address). `stream` / `stream-all`: the first record's (every record's) structural stream
-        // digest, one bit flipped (no block's run fits it: every group of its key is emitted).
+        // `S2_MACRO_MUTATE`: mutants for the refusal runs. `1` / `1-all` / `1-<classes>`: the first
+        // record's (every record's, the first record's of each named class, e.g. `1-K`) first Own
+        // recipe + 1 (the premises refuse two writers of one address, at load). `stream` /
+        // `stream-all` / `stream-<classes>`: the first record's (every record's, every record's
+        // of the named classes, e.g. `stream-K`) structural stream digest, one bit flipped (no
+        // block's run fits it: every group of its key is emitted). The first record alone is a
+        // CPU group of 2^10 rows, which few blocks hold: a gate takes `stream-K` or `stream-all`.
         let mutate = std::env::var("S2_MACRO_MUTATE").unwrap_or_default();
-        let n_mut = if mutate.ends_with("-all") {
-            recs.len()
-        } else {
-            1
-        };
-        for (k, r) in recs.iter_mut().take(n_mut) {
-            match mutate.trim_end_matches("-all") {
+        let (kind, scope) = mutate.split_once('-').unwrap_or((mutate.as_str(), ""));
+        let mut seen_class = String::new();
+        let picked: Vec<bool> = recs
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| match scope {
+                "" => i == 0,
+                "all" => true,
+                classes => {
+                    let c = macro_key_class(k).unwrap_or('?');
+                    let hit = classes.contains(c) && (kind == "stream" || !seen_class.contains(c));
+                    if hit {
+                        seen_class.push(c);
+                    }
+                    hit
+                }
+            })
+            .collect();
+        for ((k, r), _) in recs.iter_mut().zip(&picked).filter(|(_, p)| **p) {
+            match kind {
                 "1" => {
                     let w = r.runs[0]
                         .base
