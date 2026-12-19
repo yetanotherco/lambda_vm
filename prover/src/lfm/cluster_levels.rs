@@ -2097,6 +2097,7 @@ fn check_range_compression(
                     tier,
                     leaves,
                     entry,
+                    w: None,
                 });
                 return Ok(());
             }
@@ -3042,6 +3043,8 @@ pub(crate) struct RangeTierBuilt {
     pub(crate) leaves: usize,
     /// The chain above the join, when built.
     pub(crate) entry: Option<super::designb_tier::TierEntry>,
+    /// The W PoC: the plan's bits and the leaves (the release builds the W list and the joins).
+    pub(crate) w: Option<(WPlanBits, Vec<WlfmChild>)>,
 }
 
 /// ★ Design B change U on two cards: the range tier build of a published range file's body
@@ -4054,10 +4057,138 @@ impl WPlanBits {
         self.child_layout.total() + DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS
     }
 
-    /// The join's (and every closing level's above it) words for `leaves` leaves.
+    /// The join's (and every closing level's above it) words for `leaves` leaves: the block's,
+    /// each leaf's columns digest, each leaf's identity, then each wrap's identity.
     fn join_words(&self, leaves: usize) -> usize {
-        self.top + (DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS) * leaves
+        self.top + (DIGEST_PUBLIC_WORDS + 2 * super::designb_tier::ID_WORDS) * leaves
     }
+}
+
+/// The W list's catalog class tag (its leaves' domain word).
+const W_LIST_CLASS_TAG: u64 = 0x5717;
+
+/// The W PoC's leaf list: each covered leaf tier's closing wrap (level 2 over that one leaf: its
+/// shape, identity and closing roots), a tier file keyed by the leaf tier (two levels, the wrap's
+/// identity its one upper identity), and the catalog its entries make in file order (each entry
+/// a leaf of [`super::route2_catalog`] under [`W_LIST_CLASS_TAG`]). The join's catalog legs prove
+/// each wrap's identity and closing roots members of the catalog's root, a constant of the join's
+/// program; the join publishes each wrap's identity and the verifier compares it with the list's
+/// entry of that leaf's tier. The range tier file's rule names the list's digest, so the key's pin
+/// of the range tier file pins the list.
+pub(crate) struct WList {
+    file: super::designb_tier::TierFile,
+    digest: [u8; 32],
+    catalog: super::route2_catalog::Catalog,
+}
+
+impl WList {
+    /// The list's rule: the tier rule of a wrap's chain (a three-level stop, so level 2 is never
+    /// the last) and the W words.
+    pub(crate) fn rule() -> Vec<u8> {
+        let mut rule = super::designb_tier::TierFile::rule(
+            LevelStop::Levels(3),
+            ProofCompression::Four.last(),
+        );
+        rule.extend_from_slice(b" | design W leaf list: each leaf tier's closing wrap at level 2");
+        rule
+    }
+
+    pub(crate) fn new(entries: Vec<super::designb_tier::TierEntry>) -> Result<Self, String> {
+        let file = super::designb_tier::TierFile::new_at(1, Self::rule(), entries)?;
+        Self::from_bytes(&file.to_bytes())
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let file = super::designb_tier::TierFile::from_bytes(bytes)?;
+        if file.first != 1 || file.rule != Self::rule() {
+            return Err("the W list is not a W leaf list: refused".into());
+        }
+        if file.entries.is_empty() || file.entries.iter().any(|e| e.levels != 2) {
+            return Err("a W list entry states no single wrap: refused".into());
+        }
+        let leaves: Vec<[u8; 32]> = file
+            .entries
+            .iter()
+            .map(|e| super::route2_catalog::leaf_of(W_LIST_CLASS_TAG, &Self::entry_of(e)))
+            .collect();
+        Ok(Self {
+            digest: super::designb_tier::TierFile::digest(bytes),
+            catalog: super::route2_catalog::Catalog::build(&leaves),
+            file,
+        })
+    }
+
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        self.file.to_bytes()
+    }
+
+    fn entry_of(e: &super::designb_tier::TierEntry) -> super::route2_catalog::Entry {
+        super::route2_catalog::Entry {
+            id: e.upper_ids[0],
+            roots: e.last_roots.clone(),
+        }
+    }
+
+    /// The join's catalog legs' catalog.
+    fn leg_catalog(&self) -> super::wlfm_leg::LegCatalog {
+        super::wlfm_leg::LegCatalog {
+            class_tag: W_LIST_CLASS_TAG,
+            r1: self.catalog.root(),
+            depth: self.catalog.depth(),
+        }
+    }
+
+    /// The entry (and its index) of the leaf `leaf`'s tier, or a refusal by name.
+    fn lookup(
+        &self,
+        leaf: &WlfmArtifacts,
+    ) -> Result<(usize, &super::designb_tier::TierEntry), String> {
+        let tier = super::designb_tier::level1_tier(leaf);
+        let entry = self
+            .file
+            .lookup(&tier)
+            .map_err(|e| format!("the leaf's tier is not in the W list: {e}"))?;
+        let index = self
+            .file
+            .entries
+            .iter()
+            .position(|e| std::ptr::eq(e, entry))
+            .ok_or("the W list entry has no index")?;
+        Ok((index, entry))
+    }
+
+    /// The entry arena of the catalog leg over the wrap of list entry `index`.
+    fn entry_arena(&self, index: usize) -> Vec<super::LfmWord> {
+        super::wlfm_leg::leg_catalog_arena(
+            &Self::entry_of(&self.file.entries[index]),
+            index,
+            &self.catalog.path(index),
+        )
+    }
+
+    /// The range tier file's key for leaves `leaves`: their wraps' shapes (the list's entries of
+    /// their tiers), leaf order.
+    fn pair_key(&self, leaves: &[WlfmChild]) -> Result<super::route2_key::LastShape, String> {
+        let shapes = leaves
+            .iter()
+            .map(|c| self.lookup(&c.artifacts).map(|(_, e)| e.last.clone()))
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(w_pair_key(&shapes))
+    }
+}
+
+/// The W list the prover and the verifier read (`LAMBDA_DESIGNB_W_LIST`), refused by name.
+pub(crate) fn w_list() -> Result<&'static WList, String> {
+    static LIST: std::sync::OnceLock<Result<WList, String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let path = std::env::var("LAMBDA_DESIGNB_W_LIST")
+            .map_err(|_| "design W reads the release's W list: set LAMBDA_DESIGNB_W_LIST")?;
+        let bytes =
+            std::fs::read(&path).map_err(|e| format!("the W list {path} does not read: {e}"))?;
+        WList::from_bytes(&bytes)
+    })
+    .as_ref()
+    .map_err(Clone::clone)
 }
 
 /// W's level 2 over range leaf `child`: its program and host prebuild, a tier-closing level that
@@ -4086,8 +4217,17 @@ fn w_wrap_child(bits: &WPlanBits, wrap: &WlfmArtifacts) -> WlfmChild {
     }
 }
 
-/// W's level-3 join over the closing wraps `wraps` (leaf order).
-fn w_join_program(bits: &WPlanBits, wraps: &[WlfmChild]) -> Result<LfmProgram, String> {
+/// W's level-3 join over the closing wraps `wraps` (leaf order), each by a catalog leg of
+/// `catalog` (its identity and closing roots hinted cells of an entry arena declared right after
+/// its leg's arena, proved members of the catalog root): the block's words bound and the bus
+/// closed, then each leaf's columns digest, each leaf's identity, and each wrap's identity (the
+/// entry's id cells, the ones its statement absorbed). Its arenas: each wrap's leg, then its
+/// entry ([`WList::entry_arena`]).
+fn w_join_program(
+    bits: &WPlanBits,
+    wraps: &[WlfmChild],
+    catalog: &super::wlfm_leg::LegCatalog,
+) -> Result<LfmProgram, String> {
     let layout = bits.child_layout;
     let n = layout.total();
     if wraps.len() < 2
@@ -4100,11 +4240,16 @@ fn w_join_program(bits: &WPlanBits, wraps: &[WlfmChild]) -> Result<LfmProgram, S
     let mut b = wlfm_leg_builder().with_cap_mux(CapMux::Packed);
     let mut legs = Vec::with_capacity(wraps.len());
     let mut carried = Vec::with_capacity(wraps.len());
-    for child in wraps {
+    let mut ids = Vec::with_capacity(wraps.len());
+    for (k, child) in wraps.iter().enumerate() {
         let arena = b.declare_arena(0);
-        let mut leg = emit_wlfm_leg(&mut b, child, arena)?;
+        if arena as usize != 2 * k {
+            return Err("the W join's arenas are not each wrap's leg then its entry".into());
+        }
+        let (mut leg, id) = super::wlfm_leg::emit_wlfm_leg_catalog(&mut b, child, arena, catalog)?;
         carried.push(leg.publics.split_off(n));
         legs.push(leg);
+        ids.push(id);
     }
     bind_and_publish(&mut b, &legs, &layout, true);
     // Each leaf's columns digest in leaf order, then each leaf's identity (the range join's order).
@@ -4119,7 +4264,17 @@ fn w_join_program(bits: &WPlanBits, wraps: &[WlfmChild]) -> Result<LfmProgram, S
             }
         }
     }
-    finish_program(b)
+    // Each wrap's identity, leaf order: compared with the W list's entry of its leaf's tier.
+    for id in &ids {
+        for &cell in id.cells() {
+            b.public(cell);
+        }
+    }
+    let program = finish_program(b)?;
+    if program.arena_schema.lens.len() != 2 * wraps.len() {
+        return Err("the W join's arenas are not each wrap's leg then its entry".into());
+    }
+    Ok(program)
 }
 
 /// The W coordinator: its own wrap prepared and committed on this card beside the leaves (the
@@ -4227,18 +4382,37 @@ pub(crate) fn w_prove(
             .map(|a| a.as_ref().map(|a| w_wrap_child(bits, a)))
             .collect::<Option<Vec<_>>>()
             .ok_or("missing wrap artifacts")?;
-        // The join's arena pieces: each wrap's leg in its arena marks' pieces (each wrap whole
-        // when they are more than a streamed execution lands), leaf order.
-        let mut marks = wraps
+        // Each wrap's W list entry (the list's wrap of its leaf's tier: the one this card built)
+        // and the catalog the join's legs prove those entries members of.
+        let list = w_list()?;
+        let catalog = list.leg_catalog();
+        let mut entry_words = Vec::with_capacity(n);
+        for (leaf, wrap) in wraps.iter().enumerate() {
+            let (index, entry) = list.lookup(&leaves[leaf].artifacts)?;
+            let roots: Vec<_> = wrap
+                .artifacts
+                .stacks
+                .iter()
+                .flat_map(|s| s.roots.iter().copied())
+                .collect();
+            if entry.upper_ids[0] != wrap.artifacts.program_id || entry.last_roots != roots {
+                return Err(format!("leaf {leaf}'s wrap is not the W list's of its tier"));
+            }
+            entry_words.push(list.entry_arena(index));
+        }
+        // The join's arena pieces, arena order (each wrap's leg, then its entry): a leg in its
+        // arena marks' pieces (each leg whole when they are more than a streamed execution
+        // lands), an entry whole.
+        let leg_marks = wraps
             .iter()
             .map(super::wlfm_leg::leg_arena_marks)
             .collect::<Result<Vec<_>, String>>()?;
-        let split = marks.iter().map(Vec::len).sum::<usize>() <= levels::MAX_STREAM_PIECES;
-        if !split {
-            marks = marks
-                .iter()
-                .map(|m| m.last().map(|&len| vec![len]).ok_or("a wrap leg without marks"))
-                .collect::<Result<Vec<_>, _>>()?;
+        let split = leg_marks.iter().map(Vec::len).sum::<usize>() + n <= levels::MAX_STREAM_PIECES;
+        let mut marks = Vec::with_capacity(2 * n);
+        for (m, e) in leg_marks.iter().zip(&entry_words) {
+            let last = *m.last().ok_or("a wrap leg without marks")?;
+            marks.push(if split { m.clone() } else { vec![last] });
+            marks.push(vec![e.len() as u32]);
         }
         let first: Vec<usize> = marks
             .iter()
@@ -4255,7 +4429,7 @@ pub(crate) fn w_prove(
         let join_build = {
             let wraps = wraps.clone();
             scope.spawn(move || {
-                let program = std::sync::Arc::new(w_join_program(bits, &wraps)?);
+                let program = std::sync::Arc::new(w_join_program(bits, &wraps, &catalog)?);
                 clock.mark("w-join-compiled");
                 let _ = program_tx.send(program.clone());
                 let build = levels::prepare_level_program(
@@ -4278,24 +4452,27 @@ pub(crate) fn w_prove(
             let program = program_rx
                 .recv()
                 .map_err(|_| "the W join's program never came".to_string())?;
-            for (leaf, m) in marks.iter().enumerate() {
-                if m.last() != program.arena_schema.lens.get(leaf) {
+            if marks.len() != program.arena_schema.lens.len() {
+                return Err("the W join's arenas are not each wrap's leg then its entry".into());
+            }
+            for (arena, m) in marks.iter().enumerate() {
+                if m.last() != program.arena_schema.lens.get(arena) {
                     return Err(format!(
-                        "wrap {leaf}'s leg arena marks end at {:?}, its join arena at {:?}",
+                        "the W join's arena {arena} marks end at {:?}, the arena at {:?}",
                         m.last(),
-                        program.arena_schema.lens.get(leaf)
+                        program.arena_schema.lens.get(arena)
                     ));
                 }
             }
             let mut arenas = Vec::new();
-            for (leaf, m) in marks.iter().enumerate() {
+            for (arena, m) in marks.iter().enumerate() {
                 let mut start = 0;
                 for (k, &end) in m.iter().enumerate() {
                     arenas.push(super::executor::ArenaPiece {
-                        arena: leaf as u32,
+                        arena: arena as u32,
                         start,
                         len: end - start,
-                        group: first[leaf] + k,
+                        group: first[arena] + k,
                     });
                     start = end;
                 }
@@ -4322,15 +4499,20 @@ pub(crate) fn w_prove(
             );
             Ok::<_, String>(filled)
         });
+        // Each wrap's entry lands at once.
+        for (leaf, words) in entry_words.into_iter().enumerate() {
+            let _ = join_tx.send((first[2 * leaf + 1], words));
+        }
         // A wrap landed whole from its proof.
         let land_whole = |leaf: usize, proof: &WlfmProof| -> Result<(), String> {
             let words = wlfm_leg_arena(&wraps[leaf], proof)?;
-            if marks[leaf].last().map(|&len| len as usize) != Some(words.len()) {
+            let leg = 2 * leaf;
+            if marks[leg].last().map(|&len| len as usize) != Some(words.len()) {
                 return Err(format!("wrap {leaf}'s proof is not its leg arena's length"));
             }
             let mut start = 0;
-            for (k, &end) in marks[leaf].iter().enumerate() {
-                let _ = join_tx.send((first[leaf] + k, words[start..end as usize].to_vec()));
+            for (k, &end) in marks[leg].iter().enumerate() {
+                let _ = join_tx.send((first[leg] + k, words[start..end as usize].to_vec()));
                 start = end as usize;
             }
             clock.mark(format_args!("w-join-wrap-landed-{leaf}"));
@@ -4380,7 +4562,7 @@ pub(crate) fn w_prove(
         let local_wrap_proof = {
             let (piece_tx, piece_rx) = mpsc::channel::<(usize, Vec<super::LfmWord>)>();
             let forward_tx = join_tx.clone();
-            let at = first[local_leaf];
+            let at = first[2 * local_leaf];
             let forward = scope.spawn(move || {
                 for (k, words) in piece_rx {
                     let _ = forward_tx.send((at + k, words));
@@ -4439,7 +4621,9 @@ pub(crate) fn w_prove(
                             super::wlfm::wlfm_reduced_claims(&child.artifacts, proof)
                         })
                         .collect::<Result<Vec<_>, String>>()?;
-                    leaf_points(&children, claims, &words)
+                    // The leaves' digests and identities end where the wraps' identities start.
+                    let cut = words.len() - super::designb_tier::ID_WORDS * children.len();
+                    leaf_points(&children, claims, &words[..cut])
                 })),
             }
         };
@@ -4543,19 +4727,15 @@ pub(crate) fn w_worker_compression() -> ProofCompression {
     }
 }
 
-/// The W PoC's release key of a block: its leaves' tiers in leaf order, one shape (each list of
-/// leaf 0 then a separator then leaf 1's: a range tier file entry's key).
-fn w_pair_key(children: &[WlfmChild]) -> super::route2_key::LastShape {
-    let tiers: Vec<_> = children
-        .iter()
-        .map(|c| super::designb_tier::level1_tier(&c.artifacts))
-        .collect();
+/// The W PoC's range tier file key: the wraps' shapes `shapes` in leaf order, one shape (each list
+/// of wrap 0 then a separator then wrap 1's).
+fn w_pair_key(shapes: &[super::route2_key::LastShape]) -> super::route2_key::LastShape {
     let mut key = super::route2_key::LastShape {
         lfm_chunks: Vec::new(),
         b3l: Default::default(),
-        rounds: tiers[0].rounds,
+        rounds: shapes[0].rounds,
     };
-    for (k, t) in tiers.iter().enumerate() {
+    for (k, t) in shapes.iter().enumerate() {
         if k > 0 {
             key.lfm_chunks.push(vec![u32::MAX]);
         }
@@ -4570,11 +4750,28 @@ fn w_pair_key(children: &[WlfmChild]) -> super::route2_key::LastShape {
     key
 }
 
-/// The W PoC's chain rule: the range rule plus the W words (the wrap at level 2, the join at 3).
-pub(crate) fn w_rule(stop: LevelStop, last: LastLevel, leaves: usize) -> Vec<u8> {
+/// The W PoC's range tier file key of the wraps `wraps` (leaf order): their shapes.
+pub(crate) fn w_wraps_key(wraps: &[WlfmArtifacts]) -> super::route2_key::LastShape {
+    w_pair_key(
+        &wraps
+            .iter()
+            .map(super::route2_key::LastShape::of)
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The W PoC's chain rule: the range rule plus the W words (the wrap at level 2, the join of the
+/// wraps by catalog legs at 3, keyed by the wraps' shapes) and the digest of the W list `list`
+/// the join's catalog is made of (the key's pin of the range tier file pins the list).
+pub(crate) fn w_rule(stop: LevelStop, last: LastLevel, leaves: usize, list: &[u8; 32]) -> Vec<u8> {
     let mut rule = super::designb_tier::TierFile::range_rule(stop, last, leaves);
     rule.extend_from_slice(
-        b" | design W PoC: a closing wrap a leaf at level 2 (never last), the join of the wraps at level 3, keyed by the leaves' tier pair",
+        format!(
+            " | design W PoC: a closing wrap a leaf at level 2 (never last), the join of the wraps \
+             by catalog legs at level 3, keyed by the wraps' shapes | W list {}",
+            list.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        )
+        .as_bytes(),
     );
     rule
 }
@@ -4595,35 +4792,46 @@ fn w_level4_program(
     Ok((child, program))
 }
 
-/// The W PoC's release entry for the leaves `children` (a host build of each wrap, the join and
-/// the levels above, as the prover's).
-fn w_release_entry(
+/// The W PoC's wrap over leaf `child` built on the host as the prover's: its list entry (keyed
+/// by the leaf's tier) and its artifacts.
+pub(crate) fn w_release_wrap(
     bits: &WPlanBits,
-    children: &[WlfmChild],
+    child: &WlfmChild,
+) -> Result<(super::designb_tier::TierEntry, WlfmArtifacts), String> {
+    let (program, _) = levels::next_program(child, 2, bits.greedy_lean_tail)?;
+    let level = levels::build_level_admitting(
+        program,
+        bits.rounds,
+        (LevelStop::Levels(3), 2),
+        ProofCompression::Four.last(),
+        levels::ChainKind::after(&child.artifacts),
+    )?;
+    let a = level.build.artifacts.without_columns();
+    eprintln!("W RELEASE wrap: {}", levels::chain_census(&a)?);
+    let entry = super::designb_tier::TierEntry {
+        l1: super::designb_tier::level1_tier(&child.artifacts),
+        levels: 2,
+        upper_ids: vec![a.program_id],
+        last: super::route2_key::LastShape::of(&a),
+        last_roots: a.stacks.iter().flat_map(|s| s.roots.iter().copied()).collect(),
+    };
+    Ok((entry, a))
+}
+
+/// The W PoC's range tier file entry over the wraps `wraps` (leaf order; their list `list`): the
+/// join of catalog legs and the levels above it built on the host as the prover's, keyed by the
+/// wraps' shapes.
+pub(crate) fn w_release_join(
+    bits: &WPlanBits,
+    wraps: &[WlfmArtifacts],
+    list: &WList,
     compression: ProofCompression,
-    key: super::route2_key::LastShape,
 ) -> Result<super::designb_tier::TierEntry, String> {
     let (stop, last) = (compression.stop(), compression.last());
-    let wraps = children
-        .iter()
-        .map(|c| {
-            let (program, _) = levels::next_program(c, 2, bits.greedy_lean_tail)?;
-            let level = levels::build_level_admitting(
-                program,
-                bits.rounds,
-                (LevelStop::Levels(3), 2),
-                last,
-                levels::ChainKind::after(&c.artifacts),
-            )?;
-            eprintln!(
-                "W RELEASE wrap: {}",
-                levels::chain_census(&level.build.artifacts)?
-            );
-            Ok(w_wrap_child(bits, &level.build.artifacts))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let children: Vec<WlfmChild> = wraps.iter().map(|a| w_wrap_child(bits, a)).collect();
+    let key = w_wraps_key(wraps);
     let join = levels::build_level_admitting(
-        w_join_program(bits, &wraps)?,
+        w_join_program(bits, &children, &list.leg_catalog())?,
         bits.rounds,
         (stop, 3),
         last,
@@ -4638,7 +4846,7 @@ fn w_release_entry(
     drop(join);
     let mut levels_n = 3u8;
     if top.prep == WlfmPrep::Closing {
-        let (child, program) = w_level4_program(bits, &top, children.len())?;
+        let (child, program) = w_level4_program(bits, &top, wraps.len())?;
         let level = levels::build_level_admitting(
             program,
             bits.rounds,
@@ -4689,22 +4897,24 @@ fn check_w_range(
 ) -> Result<(), String> {
     let leaves = children.len();
     let (stop, last) = (compression.stop(), compression.last());
-    let key = w_pair_key(children);
-    if let Some((out, chain)) = tier_build {
-        let entry = if chain {
-            Some(w_release_entry(
-                &WPlanBits::of(plan),
-                children,
-                compression,
-                key.clone(),
-            )?)
-        } else {
-            None
+    if let Some((out, _)) = tier_build {
+        // The release builds the W list, then the range tier file, from these leaves
+        // ([`super::lean_plan::range_tier_build`]); the key is the wraps' shapes when a W list is
+        // set (a tamper's lookup), else the leaves' tiers.
+        let tier = match w_list() {
+            Ok(list) => list.pair_key(children)?,
+            Err(_) => w_pair_key(
+                &children
+                    .iter()
+                    .map(|c| super::designb_tier::level1_tier(&c.artifacts))
+                    .collect::<Vec<_>>(),
+            ),
         };
         *out = Some(RangeTierBuilt {
-            tier: key,
+            tier,
             leaves,
-            entry,
+            entry: None,
+            w: Some((WPlanBits::of(plan), children.to_vec())),
         });
         return Ok(());
     }
@@ -4717,13 +4927,21 @@ fn check_w_range(
     for child in children {
         digests.extend(super::designb_tier::id_words(&child.artifacts.program_id));
     }
-    let file = super::designb_tier::required_range_tiers()?;
-    if file.first != 2 || file.rule != w_rule(stop, last, leaves) {
-        return Err("the range tier file is not the W chain rule's: refused".into());
+    // Each wrap's identity: the W list's entry of its leaf's tier (the join publishes the
+    // identity its catalog leg proved a member, the words decoded here are the list's).
+    let list = w_list()?;
+    for child in children {
+        let (_, entry) = list.lookup(&child.artifacts)?;
+        digests.extend(super::designb_tier::id_words(&entry.upper_ids[0]));
     }
+    let file = super::designb_tier::required_range_tiers()?;
+    if file.first != 2 || file.rule != w_rule(stop, last, leaves, &list.digest) {
+        return Err("the range tier file is not the W chain rule's of this W list: refused".into());
+    }
+    let key = list.pair_key(children)?;
     let entry = file
         .lookup(&key)
-        .map_err(|e| format!("the range leaves' tier pair is not in the release's W file: {e}"))?;
+        .map_err(|e| format!("the range wraps' shape pair is not in the release's W file: {e}"))?;
     let final_artifacts = levels::tier_last_artifacts(entry, last)?;
     lap.stamp("range W lookup");
     let (words, state) = tight_public_words(plan, &digests);

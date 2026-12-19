@@ -323,9 +323,21 @@ fn emit_wlfm_leg_digesting(
     b: &mut LfmBuilder,
     child: &WlfmChild,
     arena: ArenaId,
-    mut marks: Option<&mut Vec<u32>>,
+    marks: Option<&mut Vec<u32>>,
     catalog: Option<&LegCatalog>,
 ) -> Result<LegEmitted, String> {
+    emit_wlfm_leg_entry(b, child, arena, marks, catalog).map(|(emitted, _)| emitted)
+}
+
+/// [`emit_wlfm_leg_digesting`], with a catalog leg's entry id cells (the very cells its statement
+/// absorbs; `None` without a catalog).
+fn emit_wlfm_leg_entry(
+    b: &mut LfmBuilder,
+    child: &WlfmChild,
+    arena: ArenaId,
+    mut marks: Option<&mut Vec<u32>>,
+    catalog: Option<&LegCatalog>,
+) -> Result<(LegEmitted, Option<super::edsl::WrapDigest>), String> {
     let a = &child.artifacts;
     // PoC B census (tests only): the leg's front, each group and the tail as scopes.
     let census_front = super::builder::census_hook::Scope::new("emit_leaf_front");
@@ -984,12 +996,15 @@ fn emit_wlfm_leg_digesting(
         b.set_arena_len(fresh, fresh_at);
     }
     Ok((
-        LegCells {
-            publics,
-            z_alpha: (z, alpha),
-        },
-        digest,
-        id_cells,
+        (
+            LegCells {
+                publics,
+                z_alpha: (z, alpha),
+            },
+            digest,
+            id_cells,
+        ),
+        entry.map(|e| e.id),
     ))
 }
 
@@ -1335,6 +1350,21 @@ pub(crate) fn leg_entry_of(a: &WlfmArtifacts) -> super::route2_catalog::Entry {
             .flat_map(|s| s.roots.iter().copied())
             .collect(),
     }
+}
+
+/// Design W (PoC, `ZF_W_POC=1`): a catalog leg over the closing child `child` emitted into the
+/// caller's builder over `arena`, its entry arena declared right after it ([`leg_catalog_arena`]'s
+/// words); returns the leg's cells and the entry's id cells: the child's identity, the very cells
+/// its statement head absorbed and its entry's leaf hashed, for the caller to publish.
+pub(crate) fn emit_wlfm_leg_catalog(
+    b: &mut LfmBuilder,
+    child: &WlfmChild,
+    arena: ArenaId,
+    catalog: &LegCatalog,
+) -> Result<(LegCells, super::edsl::WrapDigest), String> {
+    refuse_digested(child)?;
+    let ((leg, _, _), id) = emit_wlfm_leg_entry(b, child, arena, None, Some(catalog))?;
+    Ok((leg, id.ok_or("a catalog leg without its entry")?))
 }
 
 /// The catalog leg's program over `child` ([`LegCatalog`]): [`wlfm_leg_program`]
