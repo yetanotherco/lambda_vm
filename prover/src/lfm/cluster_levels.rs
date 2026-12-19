@@ -3041,24 +3041,24 @@ pub(crate) fn range_tier_built(
 
 /// ★ Design B change U on two cards, the corpus census ([`range_join_census`]): one block's cut,
 /// its leaves' rows and its range join's tier and rows by chip, nothing proved.
-pub struct RangeJoinCensus {
+pub(crate) struct RangeJoinCensus {
     /// The cut the topology's rule gives (window ids).
-    pub cuts: Vec<usize>,
-    pub cycles: u64,
+    pub(crate) cuts: Vec<usize>,
+    pub(crate) cycles: u64,
     /// `None`: one range (the block proves on the one-card path).
-    pub join: Option<RangeJoinShape>,
+    pub(crate) join: Option<RangeJoinShape>,
 }
 
 /// The range join of [`RangeJoinCensus`].
-pub struct RangeJoinShape {
-    pub leaves: usize,
+pub(crate) struct RangeJoinShape {
+    pub(crate) leaves: usize,
     /// Each leaf's level-1 tier rows (committed rows of its canonical tier).
-    pub leaf_tier_rows: Vec<u64>,
+    pub(crate) leaf_tier_rows: Vec<u64>,
     /// The join's tier (the range tier file's key) under the process's range tier file: natural
     /// when `LAMBDA_DESIGNB_RANGE_TIERS` is unset, else the covered one (padded) or a refusal.
-    pub tier: super::route2_key::LastShape,
+    pub(crate) tier: super::route2_key::LastShape,
     /// The join program's rows by chip (a ceiling's input).
-    pub rows: [usize; super::compiler::NUM_CHIPS],
+    pub(crate) rows: [usize; super::compiler::NUM_CHIPS],
 }
 
 /// ★ Design B change U on two cards: the census of one block `input` under the release topology
@@ -3067,7 +3067,7 @@ pub struct RangeJoinShape {
 /// assemble ([`crate::block_whir::range_statement_program`], no commit), each leaf's program and
 /// shape and the join's as the verifier derives them (shape-only builds, the canonical tier rule).
 #[cfg(not(feature = "blake2b-320"))]
-pub fn range_join_census(
+pub(crate) fn range_join_census(
     elf: &[u8],
     input: &[u8],
     topology: &std::path::Path,
@@ -3154,7 +3154,7 @@ pub fn range_join_census(
 /// [`range_join_census`]; the plan gives the round form, and under change U no upper level reads
 /// the join's identity or its bound statement).
 #[cfg(not(feature = "blake2b-320"))]
-pub fn range_join_ceiling(
+pub(crate) fn range_join_ceiling(
     elf: &[u8],
     anchor: &[u8],
     topology: &std::path::Path,
