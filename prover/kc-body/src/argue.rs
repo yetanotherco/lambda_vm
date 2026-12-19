@@ -125,6 +125,9 @@ pub struct ArguePlan {
 /// A shifted table's reduction wires: its sumcheck rounds and its column values.
 pub type Reduce<'a, E> = (&'a [Vec<E>], &'a [E]);
 
+/// A table's column claims: the point they are claimed at and their values.
+pub type ColumnClaims<E> = (Vec<E>, Vec<E>);
+
 /// The proof's C-phase wires: `n_max` rounds of `D_max` evaluations, each table's committed
 /// factors' values, and each table's reduction (present exactly for a shifted table).
 pub struct ArgueWires<'a, E> {
@@ -558,7 +561,7 @@ pub fn emit_claim_reduce<B: KcBuild, T: Transcript<B>>(
     factor_values: &[B::Ext],
     alpha: &[B::Ext],
     num_columns: usize,
-) -> (Vec<B::Ext>, Vec<B::Ext>) {
+) -> ColumnClaims<B::Ext> {
     b.enter("emit_claim_reduce_verify");
     assert_eq!(
         sources.len(),
@@ -658,7 +661,7 @@ pub fn emit_argue_rest<
     plan: &ArguePlan,
     pairs: &[TablePair<'_, B, U>],
     beta: B::Ext,
-) -> Vec<(Vec<B::Ext>, Vec<B::Ext>)> {
+) -> Vec<ColumnClaims<B::Ext>> {
     b.enter("emit_argue_rest_xi");
     let n = tables.len();
     let local = plan.local;

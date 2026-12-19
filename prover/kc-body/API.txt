@@ -43,6 +43,7 @@ argue.rs: pub degree: usize,
 argue.rs: pub local: bool,
 argue.rs: pub shifted: Vec<bool>,
 argue.rs: pub type Reduce<'a, E> = (&'a [Vec<E>], &'a [E]);
+argue.rs: pub type ColumnClaims<E> = (Vec<E>, Vec<E>);
 argue.rs: pub struct ArgueWires<'a, E> {
 argue.rs: pub constraint: &'a [Vec<E>],
 argue.rs: pub factor_values: &'a [Vec<E>],
