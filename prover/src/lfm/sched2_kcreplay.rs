@@ -2037,6 +2037,7 @@ fn kcreplay() {
                 };
                 // class -> [groups, leaves, runs, strip ms, full ms, emit ms, post: reads, cut, fused, runs]
                 let mut by: std::collections::BTreeMap<char, [f64; 10]> = Default::default();
+                let mut byq: std::collections::BTreeMap<char, (f64, u64)> = Default::default();
                 for i in 0..ng {
                     let c = pclass.get(i).copied().unwrap_or('?');
                     if !matches!(c, 'F' | 'W' | 'P' | 'K' | 'C') {
@@ -2044,9 +2045,10 @@ fn kcreplay() {
                     }
                     let g = o.groups[i];
                     let (mut bs, mut bf) = (f64::MAX, f64::MAX);
+                    let mut bq = (0f64, 0u64);
                     let mut parts = [0f64; 6];
                     for _ in 0..3 {
-                        let (s_ms, f_ms, pp) = pool1.install(|| {
+                        let (s_ms, f_ms, pp, q) = pool1.install(|| {
                             SHAPES.with(|s| s.set(Some(o.table)));
                             let mut b = o.plan.closed_block_builder();
                             let mut at = 0u32;
@@ -2061,6 +2063,7 @@ fn kcreplay() {
                                 hinted_end,
                             };
                             // Stripped.
+                            let _ = crate::lfm::whir_chain::qtime::take();
                             let t = Instant::now();
                             let first = b.next_addr();
                             b.resume_at(first, 0, &[]).unwrap();
@@ -2073,6 +2076,7 @@ fn kcreplay() {
                             assert!(r.is_ok());
                             let _ = b.seal();
                             let s_ms = t.elapsed().as_secs_f64() * 1e3;
+                            let (q_ms, q_n) = crate::lfm::whir_chain::qtime::take();
                             // Full emission and record.
                             let mut b = o.plan.closed_block_builder();
                             let mut at = 0u32;
@@ -2098,14 +2102,21 @@ fn kcreplay() {
                                     st.post_parts[4],
                                     rec.runs.len() as f64,
                                 ],
+                                (q_ms, q_n),
                             )
                         });
+                        if s_ms < bs {
+                            bq = q;
+                        }
                         bs = bs.min(s_ms);
                         if f_ms < bf {
                             bf = f_ms;
                             parts = pp;
                         }
                     }
+                    let qe = byq.entry(c).or_default();
+                    qe.0 += bq.0;
+                    qe.1 += bq.1;
                     let e = by.entry(c).or_default();
                     e[0] += 1.0;
                     e[1] += o.flats[i + 1].len() as f64;
@@ -2118,6 +2129,12 @@ fn kcreplay() {
                     }
                 }
                 let mut tot = [0f64; 10];
+                for (c, q) in &byq {
+                    println!(
+                        "KC {block} FWP {c}: stripped run's query bodies (tree 0's opening to the query's end, its best run): {:.1} ms over {} bodies",
+                        q.0, q.1
+                    );
+                }
                 for (c, e) in &by {
                     for k in 0..10 {
                         tot[k] += e[k];
@@ -2288,6 +2305,7 @@ fn kcreplay() {
                     elf,
                     proof,
                     &o.plan,
+                    o.table,
                     &o.classes,
                     &o.flats,
                     &o.parts,

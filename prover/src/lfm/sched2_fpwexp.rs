@@ -665,6 +665,7 @@ pub(super) fn hybrid(
     elf_path: &str,
     proof: &str,
     plan: &WhirBlockPlan,
+    table: &'static ShapeTable,
     walk_classes: &[char],
     flats: &[Flat],
     parts: &WalkParts,
@@ -798,6 +799,7 @@ pub(super) fn hybrid(
     let mut g_tmpls: Vec<Tmpl> = Vec::new();
     let mut g_items: Vec<It> = Vec::new();
     let mut full: Vec<Item> = Vec::with_capacity(mixed.len() * 4);
+    let mut g_range: HashMap<usize, (usize, usize)> = HashMap::new();
     let t_g = Instant::now();
     for m in &mixed {
         if m.e & UNIT_BIT == 0 {
@@ -820,6 +822,7 @@ pub(super) fn hybrid(
             &mut g_tmpls,
             &mut g_items,
         );
+        g_range.insert(u, (first, g_items.len()));
         for (j, gi) in g_items.iter().enumerate().skip(first) {
             full.push(Item {
                 rows: g_tmpls[gi.tmpl].rows,
@@ -841,13 +844,336 @@ pub(super) fn hybrid(
         g_items.len(),
         g_tmpls.len()
     );
+    // piece: every F / W / P unit cut at its pieces; the other units keep the FULL list's items.
+    let piece_on = std::env::var("KC_PIECE").is_ok_and(|v| v == "1");
+    let mut plist: Vec<Item> = Vec::new();
+    let mut p_items: Vec<It> = Vec::new();
+    let mut p_tmpls: Vec<Tmpl> = Vec::new();
+    let mut p_reds: Vec<Red> = Vec::new();
+    if piece_on {
+        let pcls0 = plan.leaf_classes_for_test();
+        let groups = plan.s2_groups_of(PartsOf::Closed).expect("groups");
+        assert_eq!(groups.len(), parts.groups.len(), "one walk part a group");
+        let train = PIECE_TRAIN.contains(&block);
+        let mut piece_t: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut body_t: HashMap<u128, usize> = HashMap::new();
+        let mut p_units: Vec<(usize, Vec<GCall>, Vec<u8>, Vec<[u8; 32]>)> = Vec::new();
+        let mut tot = 0usize;
+        let mut tot_cls: HashMap<char, [usize; 4]> = HashMap::new();
+        let mut hit: HashMap<&'static str, (usize, usize)> = HashMap::new();
+        let mut miss: HashMap<&'static str, (usize, usize)> = HashMap::new();
+        let mut glue: HashMap<&'static str, usize> = HashMap::new();
+        let (mut emit_ms, mut cut_ms, mut straddle, mut skipped) = (0f64, 0f64, 0usize, 0usize);
+        let mut n_gcalls = 0usize;
+        let t_cut = Instant::now();
+        for m in &mixed {
+            if m.e & UNIT_BIT == 0 {
+                continue;
+            }
+            let u = (m.e & !UNIT_BIT) as usize;
+            let cls = pcls0.get(u).copied().unwrap_or('?');
+            if !matches!(cls, 'F' | 'W' | 'P') {
+                continue;
+            }
+            let fl = &flats[u + 1];
+            let pc = match piece_cut(plan, table, groups[u], PIECE_LABELS) {
+                Ok(pc) => pc,
+                Err(e) => {
+                    println!("KC {block} PIECE: unit {u} ({cls}) cut failed: {e}: greedy items");
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if pc.leaves.len() != fl.len() {
+                println!(
+                    "KC {block} PIECE: unit {u} ({cls}): the cut's {} leaves vs the walk's {}: greedy items",
+                    pc.leaves.len(),
+                    fl.len()
+                );
+                skipped += 1;
+                continue;
+            }
+            emit_ms += pc.emit_ms;
+            cut_ms += pc.cut_ms;
+            straddle += pc.straddle;
+            tot += pc.instrs;
+            let tc = tot_cls.entry(cls).or_default();
+            tc[0] += pc.instrs;
+            let kinds = word_kinds(&parts.groups[u].rec);
+            assert_eq!(kinds.len(), fl.words.len(), "kinds of a part");
+            let kinds4: Vec<u8> = kinds.iter().map(|&k| if k == 6 { 4 } else { k }).collect();
+            let mut calls: Vec<GCall> = Vec::new();
+            let mut keys: Vec<[u8; 32]> = Vec::new();
+            let mut pend: Option<(usize, usize)> = None;
+            let mut k = 0usize;
+            while k < fl.len() {
+                let mut e = k + 1;
+                while e < fl.len() && pc.of[e] == pc.of[k] {
+                    e += 1;
+                }
+                let ins: usize = (k..e).map(|x| pc.leaves[x].1 - pc.leaves[x].0).sum();
+                let mut tmpl = None;
+                match pc.of[k] {
+                    Some(si) => {
+                        let label = pc.spans[si as usize].2;
+                        let key = piece_key(label, fl, &kinds, k, e);
+                        let known = {
+                            let mut lib = PIECE_LIB.lock().unwrap();
+                            if train {
+                                let en = lib.entry(key).or_insert((label, 0, 0));
+                                en.1 += 1;
+                                en.2 += ins as u64;
+                                true
+                            } else {
+                                lib.contains_key(&key)
+                            }
+                        };
+                        if known && label == "hint" {
+                            let h = hit.entry(label).or_default();
+                            h.0 += 1;
+                            h.1 += ins;
+                            tc[1] += ins;
+                            pend = Some(match pend {
+                                Some((a, b)) if b == k => (a, e),
+                                Some((a, b)) => {
+                                    hint_runs(fl, &kinds, a, b, rom, &mut piece_t, &mut p_tmpls, &mut calls, &mut keys);
+                                    (k, e)
+                                }
+                                None => (k, e),
+                            });
+                            k = e;
+                            continue;
+                        }
+                        if known {
+                            let ti = *piece_t.entry(key).or_insert_with(|| {
+                                p_tmpls.push(piece_tmpl(fl, k, e, rom));
+                                p_tmpls.len() - 1
+                            });
+                            let h = hit.entry(label).or_default();
+                            h.0 += 1;
+                            h.1 += ins;
+                            tc[1] += ins;
+                            tmpl = Some(ti);
+                            keys.push(key);
+                        } else {
+                            let h = miss.entry(label).or_default();
+                            h.0 += 1;
+                            h.1 += ins;
+                            tc[2] += ins;
+                        }
+                    }
+                    None => {
+                        for x in k..e {
+                            *glue.entry(pc.leaves[x].2).or_default() +=
+                                pc.leaves[x].1 - pc.leaves[x].0;
+                        }
+                        tc[3] += ins;
+                    }
+                }
+                if let Some((a, b)) = pend.take() {
+                    hint_runs(fl, &kinds, a, b, rom, &mut piece_t, &mut p_tmpls, &mut calls, &mut keys);
+                }
+                match (tmpl, calls.last_mut()) {
+                    (None, Some(last)) if last.tmpl.is_none() && last.hi == k => last.hi = e,
+                    _ => calls.push(GCall {
+                        lo: k,
+                        hi: e,
+                        tmpl,
+                        run: None,
+                    }),
+                }
+                k = e;
+            }
+            if let Some((a, b)) = pend.take() {
+                hint_runs(fl, &kinds, a, b, rom, &mut piece_t, &mut p_tmpls, &mut calls, &mut keys);
+            }
+            n_gcalls += calls.iter().filter(|c| c.tmpl.is_some()).count();
+            for c in calls.iter().filter(|c| c.tmpl.is_none()) {
+                for x in c.lo..c.hi {
+                    let body = fl.bodies[x];
+                    let nl = fl.words_of(x).len();
+                    body_t.entry(body).or_insert_with(|| {
+                        let r = rom[&body].rows;
+                        let mut t = Tmpl {
+                            bodies: vec![body],
+                            woff: vec![0, nl as u32],
+                            lane: (0..nl as u32).collect(),
+                            cst_off: vec![0; nl],
+                            first: vec![[0; NUM_CHIPS], r],
+                            rows: [0; NUM_CHIPS],
+                            nl,
+                        };
+                        for c in 0..NUM_CHIPS {
+                            t.rows[c] = r[c] as u64;
+                        }
+                        p_tmpls.push(t);
+                        p_tmpls.len() - 1
+                    });
+                }
+            }
+            p_units.push((u, calls, kinds4, keys));
+        }
+        let cut_wall = t_cut.elapsed().as_secs_f64() * 1e3;
+        let mut p_range: HashMap<usize, (usize, usize)> = HashMap::new();
+        for (u, calls, kinds4, _) in &p_units {
+            let first = p_items.len();
+            assemble(&flats[u + 1], kinds4, calls, leaf_at[u + 1], &body_t, &mut p_items, 0);
+            p_range.insert(*u, (first, p_items.len()));
+        }
+        // The two halves alone (best of `reps`): the piece calls (bind + rule M), the glue's runs.
+        let mut half = [f64::MAX; 2];
+        for _ in 0..reps {
+            for (hi_, mode) in [(0usize, 1u8), (1, 2)] {
+                let ms = pool1.install(|| {
+                    let mut sc: Vec<It> = Vec::with_capacity(p_items.len());
+                    let t = Instant::now();
+                    let mut found = 0usize;
+                    for (u, calls, kinds4, keys) in &p_units {
+                        if mode == 1 {
+                            for key in keys {
+                                found += piece_t.get(key).is_some() as usize;
+                            }
+                        }
+                        assemble(&flats[u + 1], kinds4, calls, leaf_at[u + 1], &body_t, &mut sc, mode);
+                    }
+                    std::hint::black_box(found);
+                    t.elapsed().as_secs_f64() * 1e3
+                });
+                half[hi_] = half[hi_].min(ms);
+            }
+        }
+        // Timed: bind (the key's template lookup) + rule M over the calls, and the glue's runs.
+        let mut asm_best = f64::MAX;
+        let mut scratch: Vec<It> = Vec::with_capacity(p_items.len());
+        for _ in 0..reps {
+            let ms = pool1.install(|| {
+                scratch.clear();
+                let t = Instant::now();
+                let mut found = 0usize;
+                for (u, calls, kinds4, keys) in &p_units {
+                    for key in keys {
+                        found += piece_t.get(key).is_some() as usize;
+                    }
+                    assemble(&flats[u + 1], kinds4, calls, leaf_at[u + 1], &body_t, &mut scratch, 0);
+                }
+                std::hint::black_box(found);
+                t.elapsed().as_secs_f64() * 1e3
+            });
+            asm_best = asm_best.min(ms);
+        }
+        assert_eq!(scratch.len(), p_items.len(), "the timed assembly's items");
+        for m in &mixed {
+            if m.e & UNIT_BIT != 0 {
+                let u = (m.e & !UNIT_BIT) as usize;
+                let (src, (a, b), bit) = match p_range.get(&u) {
+                    Some(&r) => (&p_items, r, PBIT),
+                    None => (&g_items, g_range[&u], GBIT),
+                };
+                for (j, it) in src.iter().enumerate().take(b).skip(a) {
+                    let rows = if bit == PBIT {
+                        p_tmpls[it.tmpl].rows
+                    } else {
+                        g_tmpls[it.tmpl].rows
+                    };
+                    plist.push(Item {
+                        rows,
+                        count: it.n,
+                        e: bit | j as u32,
+                    });
+                }
+                continue;
+            }
+            plist.push(Item {
+                rows: m.rows,
+                count: m.count,
+                e: m.e,
+            });
+        }
+        for c in 0..NUM_CHIPS {
+            let a: u64 = mixed.iter().map(|i| i.rows[c] * i.count as u64).sum();
+            let b: u64 = plist.iter().map(|i| i.rows[c] * i.count as u64).sum();
+            assert_eq!(a, b, "chip {c}: the piece list's rows");
+        }
+        p_reds = reductions(&mut p_items, &p_tmpls);
+        let s = |m: &HashMap<&'static str, (usize, usize)>| -> usize { m.values().map(|x| x.1).sum() };
+        let (h, mi) = (s(&hit), s(&miss));
+        let g: usize = glue.values().sum();
+        let pct = |x: usize| 100.0 * x as f64 / tot.max(1) as f64;
+        let ncalls: usize = hit.values().map(|x| x.0).sum::<usize>() + miss.values().map(|x| x.0).sum::<usize>();
+        let npiece_items = p_range.values().map(|r| r.1 - r.0).sum::<usize>();
+        println!(
+            "KC {block} PIECE: {} | F / W / P instructions {tot} over {} units ({skipped} skipped); piece hits {h} ({:.2} %), misses {mi} ({:.2} %), glue {g} ({:.2} %); GLUE + MISSES {:.2} %",
+            if train { "LIBRARY block (in sample)" } else { "OUT OF SAMPLE" },
+            p_units.len(),
+            pct(h),
+            pct(mi),
+            pct(g),
+            pct(g + mi)
+        );
+        for (cls, tc) in {
+            let mut v: Vec<_> = tot_cls.iter().collect();
+            v.sort();
+            v
+        } {
+            let q = |x: usize| 100.0 * x as f64 / tc[0].max(1) as f64;
+            println!(
+                "KC {block} PIECE: class {cls}: instructions {} hits {:.2} % misses {:.2} % glue {:.2} %",
+                tc[0],
+                q(tc[1]),
+                q(tc[2]),
+                q(tc[3])
+            );
+        }
+        println!(
+            "KC {block} PIECE: {ncalls} piece calls -> {npiece_items} items ({} templates, {} piece keys this block, library {} keys); straddling spans {straddle}; emission {emit_ms:.0} ms + cut {cut_ms:.0} ms (untimed; cut pass wall {cut_wall:.0} ms)",
+            p_tmpls.len(),
+            piece_t.len(),
+            PIECE_LIB.lock().unwrap().len()
+        );
+        println!(
+            "KC {block} PIECE: TIMED ASSEMBLY, 1 thread best of {reps}: {asm_best:.2} ms (MEASURED: piece calls alone {:.2} ms over {n_gcalls} calls, hint runs one call each; glue's affine runs alone {:.2} ms) + glue cut + identify {:.2}-{:.2} ms (MODEL: {} glue + miss instructions at 60-80 ns)",
+            half[0],
+            half[1],
+            (g + mi) as f64 * 60e-6,
+            (g + mi) as f64 * 80e-6,
+            g + mi
+        );
+        let mut lab: Vec<(&'static str, usize, usize, usize, usize)> = Vec::new();
+        let mut names: Vec<&'static str> = hit.keys().chain(miss.keys()).copied().collect();
+        names.sort();
+        names.dedup();
+        for l in names {
+            let a = hit.get(l).copied().unwrap_or_default();
+            let b = miss.get(l).copied().unwrap_or_default();
+            lab.push((l, a.0, a.1, b.0, b.1));
+        }
+        lab.sort_by_key(|x| std::cmp::Reverse(x.2 + x.4));
+        for (l, hc, hi, mc, mi) in lab {
+            println!(
+                "KC {block} PIECE: label {l:<26} hit {hc:>7} calls {:>6.2} % | miss {mc:>6} calls {:>6.2} %",
+                pct(hi),
+                pct(mi)
+            );
+        }
+        let mut gl: Vec<(&'static str, usize)> = glue.into_iter().collect();
+        gl.sort_by_key(|x| std::cmp::Reverse(x.1));
+        for (l, n) in gl.iter().take(30) {
+            println!("KC {block} PIECE: glue under {l:<26} {:>6.2} %", pct(*n));
+        }
+    }
     // The reference's sources, by the page's `e` mapped to a dense index.
     let mut dense: HashMap<u32, u32> = HashMap::new();
-    for m in mixed.iter().chain(full.iter()) {
+    for m in mixed.iter().chain(full.iter()).chain(plist.iter()) {
         if dense.contains_key(&m.e) {
             continue;
         }
-        let src = if m.e & GBIT != 0 && m.e & (UNIT_BIT | HYB_BIT) == 0 {
+        let src = if m.e & PBIT != 0 && m.e & (UNIT_BIT | HYB_BIT | GBIT) == 0 {
+            let pi = &p_items[(m.e & !PBIT) as usize];
+            Src::Rep {
+                leaf0: pi.leaf0,
+                per: pi.per,
+            }
+        } else if m.e & GBIT != 0 && m.e & (UNIT_BIT | HYB_BIT) == 0 {
             let gi = &g_items[(m.e & !GBIT) as usize];
             Src::Rep {
                 leaf0: gi.leaf0,
@@ -938,8 +1264,31 @@ pub(super) fn hybrid(
             } else {
                 (Vec::new(), ps.clone())
             };
+            // Piece items (mode 3) by eval_rel over their own templates, timed in slot 7.
+            let (pp3, rest): (Vec<Page>, Vec<Page>) = if mode == 3 {
+                rest.iter()
+                    .copied()
+                    .partition(|p| p.e & PBIT != 0 && p.e & (UNIT_BIT | HYB_BIT | GBIT) == 0)
+            } else {
+                (Vec::new(), rest)
+            };
+            if !pp3.is_empty() {
+                let t1 = Instant::now();
+                let gp: Vec<Page> = pp3
+                    .iter()
+                    .map(|p| Page {
+                        e: p.e & !PBIT,
+                        ..*p
+                    })
+                    .collect();
+                let (x, _) = eval_rel(c, &p_items, &p_tmpls, &p_reds, &gp, rom, &points[k], w, ph);
+                split[7] += t1.elapsed().as_secs_f64() * 1e3;
+                for (a, b) in v.iter_mut().zip(x) {
+                    *a += b;
+                }
+            }
             // Greedy F / W / P items (mode 2) by eval_rel over their own templates, timed in slot 7.
-            let (gp, rest): (Vec<Page>, Vec<Page>) = if mode == 2 {
+            let (gp, rest): (Vec<Page>, Vec<Page>) = if mode >= 2 {
                 rest.iter()
                     .copied()
                     .partition(|p| p.e & GBIT != 0 && p.e & (UNIT_BIT | HYB_BIT) == 0)
@@ -995,15 +1344,18 @@ pub(super) fn hybrid(
         }
         (lay_ms, t.elapsed().as_secs_f64() * 1e3, vals)
     };
-    let mut best = [[f64::MAX; 3]; 3];
-    let mut best_split = [[0f64; 8]; 3];
+    let mut best = [[f64::MAX; 3]; 4];
+    let mut best_split = [[0f64; 8]; 4];
     let mut keep: Option<Vec<(usize, Vec<FEE>, Vec<Page>)>> = None;
+    let mut keep3: Option<Vec<(usize, Vec<FEE>, Vec<Page>)>> = None;
+    let narms = if piece_on { 4 } else { 3 };
     for _ in 0..reps {
-        for arm in 0..3usize {
+        for arm in 0..narms {
             let list: &[Item] = match arm {
                 0 => &v2.items,
                 1 => &mixed,
-                _ => &full,
+                2 => &full,
+                _ => &plist,
             };
             let mut ph = [0f64; 3];
             let mut split = [0f64; 8];
@@ -1014,6 +1366,8 @@ pub(super) fn hybrid(
             }
             if arm == 2 {
                 keep = Some(vals);
+            } else if arm == 3 {
+                keep3 = Some(vals);
             }
         }
     }
@@ -1035,6 +1389,17 @@ pub(super) fn hybrid(
         best_split[2][7],
         best[2][2]
     );
+    if piece_on {
+        println!(
+            "KC {block} PIECE: paged chips, 1 thread best of {reps}: PIECE layout {:.2} + eval {:.2} = {:.2} ms (piece / greedy items {:.2} ms; replay template sums + pages {:.2} ms) | FULL (greedy) {:.2} ms",
+            best[3][0],
+            best[3][1],
+            best[3][0] + best[3][1],
+            best_split[3][7],
+            best[3][2],
+            best[2][0] + best[2][1]
+        );
+    }
     for (arm, name) in [(0usize, "TODAY"), (1usize, "HYBRID"), (2usize, "FULL")] {
         let x = &best_split[arm];
         println!(
@@ -1159,4 +1524,442 @@ pub(super) fn hybrid(
     println!(
         "KC {block} HYB: reference (direct MLE of the FULL layout's rows at the proof's points): EQUAL {eq} / DIFFER {df} paged tables"
     );
+    if let Some(vals3) = keep3 {
+        let (mut eq3, mut df3) = (0usize, 0usize);
+        pool.install(|| {
+            for (tt, v, ps) in &vals3 {
+                let k = point_of[*tt].unwrap();
+                let c = match trows[*tt].source {
+                    TableSource::Chip { chip, .. } => chip,
+                    _ => unreachable!(),
+                };
+                let dps: Vec<Page> = ps
+                    .iter()
+                    .map(|p| Page {
+                        e: dense[&p.e],
+                        ..*p
+                    })
+                    .collect();
+                let want = ref_mixed(c, &srcs, &umap, &dps, &per_all, rom, &points[k], widths[c]);
+                if &want == v {
+                    eq3 += 1;
+                } else {
+                    df3 += 1;
+                }
+            }
+        });
+        println!(
+            "KC {block} PIECE: reference (direct MLE of the PIECE layout's rows at the proof's points): EQUAL {eq3} / DIFFER {df3} paged tables"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// piece (D-DESIGNB-FPW-DIRECT-fable.md section 5): F / W / P items cut at the pieces' scope
+// instances (the query body between the chain probes), keyed by (label, structure, port
+// pattern), the library from the three named blocks, repeats by rule M, the rest glue.
+
+/// A piece-cut item tag in the piece list.
+const PBIT: u32 = 1 << 28;
+
+/// The library's blocks (every other block is out of sample).
+const PIECE_TRAIN: [u64; 3] = [25475471, 25481021, 26427147];
+
+/// The piece labels (outermost wins; the query body comes from the chain probes).
+const PIECE_LABELS: &[&str] = &[
+    "hint",
+    "emit_shift_claims",
+    "emit_shift_weight",
+    "emit_sumcheck_round",
+    "counted_round",
+    "counted_half",
+    "counted_rel",
+    "counted_pad_sel",
+    "emit_table_term_at_with",
+    "gamma_value_absorb",
+    "xi_factor_absorb",
+    "power_step",
+    "emit_eq_eval",
+    "weight_pair",
+    "weight_column",
+    "claimed_term",
+    "emit_power_coefficients",
+    "xi_round",
+    "emit_combine",
+    "emit_fraction",
+    "emit_line",
+    "emit_newton_step",
+    "emit_verify_opening_at",
+    "merkle_walk",
+    "emit_fold_coset_lean",
+    "emit_joint_block_leaf",
+    "emit_block_leaf",
+    "wrap_block",
+];
+
+/// The library: piece key -> (label, calls, instructions) over the named blocks.
+static PIECE_LIB: std::sync::LazyLock<Mutex<HashMap<[u8; 32], (&'static str, u64, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One group's piece cut: its leaves (instruction range, innermost label), per leaf the
+/// outermost piece span holding its first instruction (or none: glue), the spans.
+struct PCut {
+    leaves: Vec<(usize, usize, &'static str)>,
+    of: Vec<Option<u32>>,
+    spans: Vec<(usize, usize, &'static str)>,
+    instrs: usize,
+    straddle: usize,
+    emit_ms: f64,
+    cut_ms: f64,
+}
+
+/// Group `g` emitted after the front with its scope marks and the chain probes' steps, cut into
+/// leaves as the walk cuts it, each leaf given to its outermost piece span.
+fn piece_cut(
+    plan: &WhirBlockPlan,
+    table: &'static ShapeTable,
+    g: usize,
+    labels: &[&str],
+) -> Result<PCut, String> {
+    use crate::lfm::whir_block::s2::SHAPES;
+    use crate::lfm::whir_chain::onechain_steps::{self, Step};
+    SHAPES.with(|s| s.set(Some(table)));
+    let mut b = plan.closed_block_builder();
+    let mut at = 0u32;
+    let fr = plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+    let _ = b.seal();
+    let first = b.next_addr();
+    b.resume_at(first, 0, &[])?;
+    let t = Instant::now();
+    hook::ON.with(|o| o.set(true));
+    hook::N.with(|n| n.set(0));
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    let mut at2 = 0u32;
+    let (r, steps) = onechain_steps::record(|| plan.s2_emit_group(&mut b, &fr, g, &mut at2));
+    hook::ON.with(|o| o.set(false));
+    SHAPES.with(|s| s.set(None));
+    r?;
+    let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    let piece = b.seal();
+    let emit_ms = t.elapsed().as_secs_f64() * 1e3;
+    let n = piece.instrs.len();
+    let t = Instant::now();
+    let leaves = cut(&piece.instrs, &marks)?;
+    let cut_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut inst: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut stack: Vec<(usize, &'static str)> = Vec::new();
+    for &(pos, l, enter) in &marks {
+        if enter {
+            stack.push((pos, l));
+        } else if let Some((s, lab)) = stack.pop() {
+            inst.push((s, pos, lab));
+        }
+    }
+    let mut spans: Vec<(usize, usize, &'static str)> = inst
+        .iter()
+        .copied()
+        .filter(|s| s.1 > s.0 && labels.contains(&s.2))
+        .collect();
+    // Query bodies: tree 0's opening of query q to the next query's; the last to the end of the
+    // innermost scope holding its start.
+    let opens: Vec<(usize, usize, usize)> = steps
+        .iter()
+        .filter_map(|(s, p)| match s {
+            Step::Opening {
+                round,
+                query,
+                tree: 0,
+            } => Some((*round, *query, *p)),
+            _ => None,
+        })
+        .collect();
+    for (i, &(r, q, p)) in opens.iter().enumerate() {
+        let end = match opens.get(i + 1) {
+            Some(&(r2, q2, p2)) if r2 == r && q2 == q + 1 => p2,
+            _ => inst
+                .iter()
+                .filter(|s| s.0 < p && p < s.1)
+                .map(|s| s.1)
+                .min()
+                .unwrap_or(n),
+        };
+        if end > p {
+            spans.push((p, end, "query_body"));
+        }
+    }
+    spans.sort_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
+    let mut kept: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut straddle = 0usize;
+    for s in spans {
+        match kept.last() {
+            Some(k) if s.0 < k.1 => {
+                if s.1 > k.1 {
+                    straddle += 1;
+                }
+            }
+            _ => kept.push(s),
+        }
+    }
+    let mut of = Vec::with_capacity(leaves.len());
+    let mut j = 0usize;
+    for &(lo, _, _) in &leaves {
+        while j < kept.len() && kept[j].1 <= lo {
+            j += 1;
+        }
+        of.push((j < kept.len() && kept[j].0 <= lo).then_some(j as u32));
+    }
+    Ok(PCut {
+        leaves,
+        of,
+        spans: kept,
+        instrs: n,
+        straddle,
+        emit_ms,
+        cut_ms,
+    })
+}
+
+/// Per word of a group's leaves its recipe kind: 0 own, 1 B3, 2 B2, 3 outside cell (carried,
+/// answer, front), 4 value, 5 literal lane, 6 label-affine value.
+fn word_kinds(rec: &GroupRec) -> Vec<u8> {
+    let mut k = Vec::new();
+    for r in &rec.runs {
+        for _ in 0..r.count {
+            for x in &r.base {
+                k.push(match x {
+                    Rc::Own(_) => 0,
+                    Rc::B3(_) => 1,
+                    Rc::B2(_) => 2,
+                    Rc::Carried(_) | Rc::Answer(_) | Rc::FrontEnd(_) => 3,
+                    Rc::Val(_) => 4,
+                    Rc::Slot(_) => 5,
+                    Rc::Aff(..) => 6,
+                });
+            }
+        }
+    }
+    k
+}
+
+/// A piece call's key: its label, its leaves' bodies, every word's structure (own and B3 / B2
+/// words relative to the piece's anchors, values by value, literal lanes not at all) and the
+/// port pattern (outside reads by first-seen rank, and which distinct ports are adjacent).
+fn piece_key(label: &str, fl: &Flat, kinds: &[u8], lo: usize, hi: usize) -> [u8; 32] {
+    let mut v: Vec<u8> = Vec::with_capacity(64 + 40 * (hi - lo));
+    v.extend_from_slice(b"piece key v1");
+    v.extend_from_slice(label.as_bytes());
+    v.push(0);
+    v.extend_from_slice(&((hi - lo) as u32).to_le_bytes());
+    let anchor = (lo..hi)
+        .find(|&k| kinds[fl.off[k] as usize] == 0)
+        .map(|k| fl.words_of(k)[0])
+        .unwrap_or(u64::MAX);
+    let w0 = fl.words_of(lo);
+    let (b3a, b2a) = (w0[1], w0[2]);
+    let mut ports: Vec<u64> = Vec::new();
+    let mut rank: HashMap<u64, u32> = HashMap::new();
+    for k in lo..hi {
+        v.extend_from_slice(&fl.bodies[k].to_le_bytes());
+        let o = fl.off[k] as usize;
+        for (j, &x) in fl.words_of(k).iter().enumerate() {
+            let kd = kinds[o + j];
+            let (c, p): (u8, i128) = match kd {
+                5 | 6 => (kd, 0),
+                4 => (4, x as i128),
+                1 => (1, x as i128 - b3a as i128),
+                2 => (2, x as i128 - b2a as i128),
+                0 if x >= anchor => (0, x as i128 - anchor as i128),
+                _ => {
+                    let nr = rank.len() as u32;
+                    let r = *rank.entry(x).or_insert_with(|| {
+                        ports.push(x);
+                        nr
+                    });
+                    (3, r as i128)
+                }
+            };
+            v.push(c);
+            v.extend_from_slice(&(p as i64).to_le_bytes());
+        }
+    }
+    for w in ports.windows(2) {
+        v.push((w[1] == w[0].wrapping_add(1)) as u8);
+    }
+    *blake3::hash(&v).as_bytes()
+}
+
+/// A group's call: a piece call with its template (leaves `lo..hi`), or glue (a miss included).
+struct GCall {
+    lo: usize,
+    hi: usize,
+    tmpl: Option<usize>,
+    /// A hint run (the crate's one call for `hi - lo` hints): its per-hint stride.
+    run: Option<Vec<i64>>,
+}
+
+/// A run of hint calls as the crate's hint-run calls: one call per affine run of one body
+/// (template: one hint; `n` = its count, delta = its stride), each with its key.
+#[allow(clippy::too_many_arguments)]
+fn hint_runs(
+    fl: &Flat,
+    kinds: &[u8],
+    lo: usize,
+    hi: usize,
+    rom: &HashMap<u128, Arc<Body>>,
+    piece_t: &mut HashMap<[u8; 32], usize>,
+    p_tmpls: &mut Vec<Tmpl>,
+    calls: &mut Vec<GCall>,
+    keys: &mut Vec<[u8; 32]>,
+) {
+    let per: Vec<(u128, &[u64])> = (lo..hi).map(|k| (fl.bodies[k], fl.words_of(k))).collect();
+    for e in affine_runs(&per, |p| p.0, |p| p.1) {
+        let l = lo + e.first_seg;
+        let key = piece_key("hint", fl, kinds, l, l + 1);
+        let ti = *piece_t.entry(key).or_insert_with(|| {
+            p_tmpls.push(piece_tmpl(fl, l, l + 1, rom));
+            p_tmpls.len() - 1
+        });
+        calls.push(GCall {
+            lo: l,
+            hi: l + e.count as usize,
+            tmpl: Some(ti),
+            run: Some(e.stride.clone()),
+        });
+        keys.push(key);
+    }
+}
+
+/// A piece template: the call's leaves, every word its own lane.
+fn piece_tmpl(fl: &Flat, lo: usize, hi: usize, rom: &HashMap<u128, Arc<Body>>) -> Tmpl {
+    let mut t = Tmpl {
+        bodies: Vec::new(),
+        woff: Vec::new(),
+        lane: Vec::new(),
+        cst_off: Vec::new(),
+        first: Vec::new(),
+        rows: [0; NUM_CHIPS],
+        nl: 0,
+    };
+    let mut acc = [0u32; NUM_CHIPS];
+    for k in lo..hi {
+        t.bodies.push(fl.bodies[k]);
+        t.woff.push(t.lane.len() as u32);
+        for _ in fl.words_of(k) {
+            t.lane.push(t.nl as u32);
+            t.cst_off.push(0);
+            t.nl += 1;
+        }
+        t.first.push(acc);
+        let r = &rom[&fl.bodies[k]].rows;
+        for c in 0..NUM_CHIPS {
+            acc[c] += r[c];
+        }
+    }
+    t.woff.push(t.lane.len() as u32);
+    t.first.push(acc);
+    for c in 0..NUM_CHIPS {
+        t.rows[c] = acc[c] as u64;
+    }
+    t
+}
+
+/// Rule M: the call joins the open item iff its lanes are repeat 0's + n x delta, exactly in the
+/// integers (the second repeat sets the delta).
+fn rule_m(it: &mut It, lanes: &[u64]) -> bool {
+    if it.n == 1 {
+        let mut d = Vec::with_capacity(lanes.len());
+        for (a, b) in it.lanes.iter().zip(lanes) {
+            match diff(*a, *b) {
+                Some(x) => d.push(x),
+                None => return false,
+            }
+        }
+        it.delta = d;
+        it.n = 2;
+        return true;
+    }
+    let n = it.n as i128;
+    for ((a, b), d) in it.lanes.iter().zip(lanes).zip(&it.delta) {
+        if *a as i128 + n * *d as i128 != *b as i128 {
+            return false;
+        }
+    }
+    it.n += 1;
+    true
+}
+
+/// One group's items from its calls: piece calls by rule M, glue by its leaves' affine runs.
+fn assemble(
+    fl: &Flat,
+    kinds4: &[u8],
+    calls: &[GCall],
+    leaf0: usize,
+    body_t: &HashMap<u128, usize>,
+    items: &mut Vec<It>,
+    mode: u8,
+) {
+    let mut open: Option<usize> = None;
+    for c in calls {
+        if (mode == 1 && c.tmpl.is_none()) || (mode == 2 && c.tmpl.is_some()) {
+            open = None;
+            continue;
+        }
+        match c.tmpl {
+            Some(ti) if c.run.is_some() => {
+                open = None;
+                let a = fl.off[c.lo] as usize;
+                let b = fl.off[c.lo + 1] as usize;
+                items.push(It {
+                    tmpl: ti,
+                    n: (c.hi - c.lo) as u32,
+                    lanes: fl.words[a..b].to_vec(),
+                    delta: c.run.clone().unwrap(),
+                    leaf0: leaf0 + c.lo,
+                    per: 1,
+                    kinds: kinds4[a..b].to_vec(),
+                    red: Vec::new(),
+                });
+            }
+            Some(ti) => {
+                let (a, b) = (fl.off[c.lo] as usize, fl.off[c.hi] as usize);
+                let lanes = &fl.words[a..b];
+                if let Some(oi) = open
+                    && items[oi].tmpl == ti
+                    && rule_m(&mut items[oi], lanes)
+                {
+                    continue;
+                }
+                items.push(It {
+                    tmpl: ti,
+                    n: 1,
+                    lanes: lanes.to_vec(),
+                    delta: vec![0; lanes.len()],
+                    leaf0: leaf0 + c.lo,
+                    per: c.hi - c.lo,
+                    kinds: kinds4[a..b].to_vec(),
+                    red: Vec::new(),
+                });
+                open = Some(items.len() - 1);
+            }
+            None => {
+                open = None;
+                let per: Vec<(u128, &[u64])> =
+                    (c.lo..c.hi).map(|k| (fl.bodies[k], fl.words_of(k))).collect();
+                for e in affine_runs(&per, |p| p.0, |p| p.1) {
+                    let l = c.lo + e.first_seg;
+                    let a = fl.off[l] as usize;
+                    items.push(It {
+                        tmpl: body_t[&e.body],
+                        n: e.count,
+                        lanes: e.base.clone(),
+                        delta: e.stride.clone(),
+                        leaf0: leaf0 + l,
+                        per: 1,
+                        kinds: kinds4[a..fl.off[l + 1] as usize].to_vec(),
+                        red: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
 }
