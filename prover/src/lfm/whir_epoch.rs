@@ -722,6 +722,87 @@ pub(crate) fn hint_group_chains_shaped(
     }
 }
 
+/// Whether a block group's opening takes the value-blind body ([`emit_group_opening`]): a native
+/// opening (`native`: verified, no route-2 envelope, leaf or carried `γ`), two-word digests,
+/// BLAKE3, not KC_LEGACY. Decided BEFORE the group's chains are hinted.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn opening_in_body(native: bool, shape: &ChainShape) -> bool {
+    native
+        && !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && shape.digest_words == kc_body::hint::NODE_WORDS
+        && !super::whir_block::kc_legacy()
+}
+
+/// ★ A block group's opening through the value-blind body
+/// ([`kc_body::stacked::emit_group_opening`]): its chains hinted from `arena` at `at`
+/// ([`hint_group_chains_shaped`]'s layout), each run against its round-0 trees' slice of the
+/// group's root cells `roots`, then the commitment-group walk over `walk` with the group's
+/// commit-time point and answers. Only for an opening [`opening_in_body`] admitted.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn emit_group_opening(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+    group: &GroupChainWires<'_>,
+    trees: &[std::ops::Range<usize>],
+    roots: &[Cell],
+    walk: &TableWalk,
+) -> Ext {
+    let (layout, shape) = (group.layout, group.shape);
+    let ood = group
+        .ood
+        .as_ref()
+        .expect("a block group carries its answers");
+    let points = walk.column_points();
+    assert_eq!(
+        points.len(),
+        layout.placements().len(),
+        "one claimed value per column of the layout"
+    );
+    assert_eq!(
+        shape.num_vars,
+        layout.n_stack(),
+        "every stacked polynomial has the stack's variables"
+    );
+    let dw = kc_body::hint::NODE_WORDS;
+    assert_eq!(
+        roots.len(),
+        dw * trees.len(),
+        "a two-word root per round-0 tree"
+    );
+    let runs = shape.chains(layout.num_polys());
+    let plan = kc_body::stacked::OpeningPlan {
+        runs: runs
+            .iter()
+            .map(|run| super::whir_chain::round_layout(&shape.run(run.len())))
+            .collect(),
+        run_roots: runs
+            .iter()
+            .map(|run| {
+                let at = super::whir_block::run_trees(trees, run);
+                dw * at.start..dw * at.end
+            })
+            .collect(),
+        stacked: super::whir_stacked::stacked_plan(b, layout, shape, group.domain, &points),
+    };
+    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let gamma = kc_body::stacked::emit_group_opening(
+        b,
+        transcript,
+        &mut cur,
+        &mut super::whir_chain::ChainHooks,
+        plan,
+        roots,
+        (ood.point, ood.answers),
+        &walk.widths,
+        &walk.points,
+        &walk.values,
+    );
+    *at = cur.at;
+    gamma
+}
+
 /// [`hint_group_chains_shaped`] at any digest width (the pre-port walk; the port test's
 /// oracle at two words).
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]

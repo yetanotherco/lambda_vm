@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::chain::{ChainPlan, ChainProbe, ChainRoundWires, Step, emit_chain};
-use crate::hint::NODE_WORDS;
+use crate::hint::{NODE_WORDS, RoundStorage, RoundWords, hint_group_chains};
 use crate::open::RootLanes;
 use crate::poly::{emit_challenge_powers, emit_eq_eval};
 use crate::tr::Transcript;
@@ -417,4 +417,76 @@ pub fn emit_group_walk<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     }
     b.leave("emit_group_walk_chains_gamma");
     gammas
+}
+
+/// A block group's opening plan: each chain run's arena layout and its slice of the group's root
+/// cells, and the group's stacked opening.
+pub struct OpeningPlan<L> {
+    pub runs: Vec<Vec<RoundWords>>,
+    pub run_roots: Vec<Range<usize>>,
+    pub stacked: StackedPlan<L>,
+}
+
+/// A block group's opening after its commit-time point (the prover's `emit_leaf_group_inner`
+/// tail): its chains hinted at `at` (per run its final value, then its rounds), each run against
+/// its slice of `roots`, then [`emit_group_walk`] over the walk's column claims (`widths`,
+/// `points` and `values` in table order) with the group's commit-time `point` and `answers`.
+/// The group's `γ`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_group_opening<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    at: &mut B::Cursor,
+    probe: &mut P,
+    plan: OpeningPlan<B::LitFelt>,
+    roots: &[B::Cell],
+    ood: OodAnswers<'_, B::Ext>,
+    widths: &[usize],
+    points: &[Vec<B::Ext>],
+    values: &[B::Ext],
+) -> B::Ext {
+    assert_eq!(
+        plan.runs.len(),
+        plan.run_roots.len(),
+        "a root range per run"
+    );
+    assert_eq!(points.len(), widths.len(), "a point per table");
+    let (finals, storage) = hint_group_chains(b, at, &plan.runs);
+    let openings: Vec<_> = storage.iter().map(RoundStorage::openings).collect();
+    let rounds: Vec<Vec<ChainRoundWires<'_, B>>> = storage
+        .iter()
+        .zip(&openings)
+        .map(|(chain, (current, next))| chain.wires(current, next))
+        .collect();
+    let chains: Vec<StackedChain<'_, B>> = plan
+        .run_roots
+        .iter()
+        .zip(&rounds)
+        .zip(&finals)
+        .map(|((at, rounds), &final_value)| StackedChain {
+            rounds,
+            roots: &roots[at.clone()],
+            final_value,
+        })
+        .collect();
+    let column_points: Vec<&[B::Ext]> = points
+        .iter()
+        .zip(widths)
+        .flat_map(|(point, &width)| core::iter::repeat_n(point.as_slice(), width))
+        .collect();
+    let gammas = emit_group_walk(
+        b,
+        t,
+        probe,
+        &[WalkGroup {
+            plan: plan.stacked,
+            chains: &chains,
+            ood: Some(ood),
+        }],
+        &[widths.len()],
+        widths,
+        &column_points,
+        values,
+    );
+    gammas[0]
 }

@@ -46,6 +46,22 @@ pub fn emit_commit_ood<B: KcBuild, T: Transcript<B>>(
     powers
 }
 
+/// [`emit_commit_ood`] under the prover's `emit_commit_ood_transcript_labelled` scope: the
+/// group's commit-time point from its prefix (its label's bytes included) and its roots.
+pub fn emit_commit_ood_labelled<B: KcBuild, T: Transcript<B>>(
+    b: &mut B,
+    t: &mut T,
+    prefix: &[B::LitByte],
+    roots: &[B::Cell],
+    n_stack: usize,
+    log_size: usize,
+) -> Vec<B::Ext> {
+    b.enter("emit_commit_ood_transcript_labelled");
+    let point = emit_commit_ood(b, t, prefix, roots, n_stack, log_size);
+    b.leave("emit_commit_ood_transcript_labelled");
+    point
+}
+
 /// A local group's transcript after its commit-time point: its answers, the local LogUp label,
 /// then each table's digest (constant runs).
 pub fn emit_local_absorbs<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
@@ -148,9 +164,7 @@ pub fn emit_local_argue<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
 ) -> LocalLeaf<B> {
     b.enter("emit_local_argue");
     b.enter("emit_local_challenges");
-    b.enter("emit_commit_ood_transcript_labelled");
-    let point = emit_commit_ood(b, own, prefix, roots, plan.n_stack, plan.log_size);
-    b.leave("emit_commit_ood_transcript_labelled");
+    let point = emit_commit_ood_labelled(b, own, prefix, roots, plan.n_stack, plan.log_size);
     let answers = &answers[..plan.answers.min(answers.len())];
     emit_local_absorbs(b, own, answers, label, digests);
     let z = own.sample_ext(b);
