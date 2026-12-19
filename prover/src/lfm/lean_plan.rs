@@ -1975,7 +1975,12 @@ pub fn range_tier_build(
             key.read_mode(),
             true,
         )?;
-        let r = TierFile::range_rule(compression.stop(), compression.last(), built.leaves);
+        // The W PoC's file states the W chain rule.
+        let r = if crate::lfm::cluster_levels::w_poc() {
+            crate::lfm::cluster_levels::w_rule(compression.stop(), compression.last(), built.leaves)
+        } else {
+            TierFile::range_rule(compression.stop(), compression.last(), built.leaves)
+        };
         match &rule {
             None => rule = Some(r),
             Some(x) if *x != r => return Err("range files of two chain rules".into()),
