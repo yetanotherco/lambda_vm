@@ -3800,7 +3800,7 @@ impl Worker<'_> {
                             .recv()
                             .map_err(|_| "the W wrap's leaf never built".to_string())?;
                         let t = Instant::now();
-                        let built = cluster_levels::w_wrap_prebuild(&child, &w_bits, compression);
+                        let built = cluster_levels::w_wrap_level(&child, &w_bits, compression);
                         clock.mark_with(
                             "w-wrap-prebuild-done",
                             format_args!(" secs={:.6}", t.elapsed().as_secs_f64()),
@@ -3934,9 +3934,8 @@ impl Worker<'_> {
                 };
                 clock.mark("leaf-send-start");
                 let w_wrap = match w_wrap {
-                    Some((program, pre)) => Some((
-                        program,
-                        pre,
+                    Some(level) => Some((
+                        level,
                         cluster_levels::w_leaf_arena(&_child, &proof).map_err(fail)?,
                     )),
                     None => None,
@@ -3955,11 +3954,11 @@ impl Worker<'_> {
                         )
                         .map_err(fail)
                 };
-                let proof_bytes = if let Some((program, pre, arena)) = w_wrap {
+                let proof_bytes = if let Some((level, arena)) = w_wrap {
                     let (sent, wrap) = std::thread::scope(|scope| {
                         let sent = scope.spawn(send_leaf);
                         let wrap =
-                            cluster_levels::w_prove_wrap(program, pre, arena, clock).map_err(fail);
+                            cluster_levels::w_prove_wrap(level, arena, clock).map_err(fail);
                         (
                             sent.join()
                                 .unwrap_or_else(|_| Err(fail("the leaf sender panicked"))),
