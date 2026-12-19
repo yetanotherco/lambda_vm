@@ -73,3 +73,39 @@ pub fn emit_local_bytes_preprocessed<B: KcBuild>(
     }
     [x, y, and, xor]
 }
+
+/// One table's preprocessed leg as the body checks it: nothing, LOCAL_BYTES' four closed-form
+/// columns, or a CPU table's TIMESTAMP ramp (`stride`), each against the column values at their
+/// factor slots (`targets`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Leg {
+    None,
+    LocalBytes {
+        log_rows: usize,
+        targets: Vec<usize>,
+    },
+    Timestamp {
+        stride: u64,
+        target: usize,
+    },
+}
+
+/// A table's preprocessed columns checked against the values its own argument settled on (the
+/// prover's `emit_preprocessed_leg_at`), at its reduced `point`.
+pub fn emit_leg<B: KcBuild>(b: &mut B, leg: &Leg, point: &[B::Ext], column_values: &[B::Ext]) {
+    b.enter("emit_preprocessed_leg_at");
+    match leg {
+        Leg::None => {}
+        Leg::LocalBytes { log_rows, targets } => {
+            let values = emit_local_bytes_preprocessed(b, point, *log_rows);
+            for (value, &target) in values.iter().zip(targets) {
+                b.assert_eq_ext(*value, column_values[target]);
+            }
+        }
+        Leg::Timestamp { stride, target } => {
+            let timestamp = emit_timestamp_ramp(b, point, *stride);
+            b.assert_eq_ext(timestamp, column_values[*target]);
+        }
+    }
+    b.leave("emit_preprocessed_leg_at");
+}

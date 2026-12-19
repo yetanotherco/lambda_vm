@@ -320,6 +320,8 @@ poly.rs: pub fn emit_sumcheck_round<B: KcBuild>(
 pre.rs: pub fn emit_offset_ramp<B: KcBuild>(b: &mut B, point: &[B::Ext]) -> B::Ext {
 pre.rs: pub fn emit_timestamp_ramp<B: KcBuild>(b: &mut B, point: &[B::Ext], stride: u64) -> B::Ext {
 pre.rs: pub fn emit_local_bytes_preprocessed<B: KcBuild>(
+pre.rs: pub enum Leg {
+pre.rs: pub fn emit_leg<B: KcBuild>(b: &mut B, leg: &Leg, point: &[B::Ext], column_values: &[B::Ext]) {
 stacked.rs: pub struct ColumnClaim<'a, E> {
 stacked.rs: pub point: &'a [E],
 stacked.rs: pub weight: E,
