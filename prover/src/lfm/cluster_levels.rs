@@ -1500,9 +1500,15 @@ fn prove_range_wrap(
     // Design B change U ([`super::designb_tier`]): the levels above the join are closing levels
     // (no point set, no digest), the join's identity a published word after its digest.
     let tier = super::designb_tier::TIER_KEY;
-    for index in 2..=levels::MAX_LEVELS {
+    // The W PoC ([`w_poc`]): the join is level 3 and closing, so every level from it on carries
+    // the join's words.
+    let w = w_poc();
+    let first = if w { 3 } else { 2 };
+    for index in first..=levels::MAX_LEVELS {
         let top = plan.top_layout().total();
-        let words = if tier {
+        let words = if w {
+            range_tier_words(plan, map.num_leaves(), 2)
+        } else if tier {
             range_tier_words(plan, map.num_leaves(), index)
         } else {
             top + DIGEST_PUBLIC_WORDS * points.sets.len()
@@ -1525,6 +1531,10 @@ fn prove_range_wrap(
             let proved_at = Instant::now();
             clock.mark("file-encode-start");
             let mut file = range_compression_header(compression, map);
+            if w {
+                // The inner version byte follows the magic.
+                file[LAST_FILE_MAGIC.len()] = CLUSTER_COMPRESSION_FILE_VERSION_W;
+            }
             let header_and_map = file.len();
             put_group_point_sets(&mut file, &points)?;
             let point_bytes = file.len() - header_and_map;
@@ -1555,7 +1565,7 @@ fn prove_range_wrap(
         }
         // Design B change U: the join's tier must be the release's, or the verifier refuses the
         // file (the range tier file, when this process reads one).
-        if tier && index == 2 {
+        if tier && index == 2 && !w {
             match super::designb_tier::release_range_tiers()? {
                 Some(file) => {
                     file.lookup(&super::designb_tier::level1_tier(artifacts))
@@ -3977,3 +3987,318 @@ mod tests;
 #[cfg(all(test, not(feature = "test-security")))]
 #[path = "cluster_levels_pin_tests.rs"]
 mod production_pin;
+
+// ---------------------------------------------------------------------------------------------
+// ★ PoC, design W (D-DESIGNB-TWOCARD-VERIFY-fable, "wrap each leaf on its own card, join the two
+// wraps"). Test-only A/B word `ZF_W_POC=1` under design B change U; it dies after the A/B. Level 2
+// is a closing wrap over ONE range leaf, proved on that leaf's card and never the last level;
+// level 3 is the join over the two closing wraps (each a plain W-leg, roots constants), the block's
+// words bound and the bus closed as the range join does, then each leaf's columns digest and
+// identity republished in leaf order (the range join's word order); the levels above are closing
+// levels that republish the join's words. The inner range header is version
+// [`CLUSTER_COMPRESSION_FILE_VERSION_W`]; the default path is unchanged.
+// ---------------------------------------------------------------------------------------------
+
+/// The W PoC word (`ZF_W_POC=1`, design B change U builds only).
+pub(crate) fn w_poc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        super::designb_tier::TIER_KEY && std::env::var("ZF_W_POC").is_ok_and(|v| v == "1")
+    })
+}
+
+/// The inner range header version of a design W file.
+pub(crate) const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = 0x97;
+
+/// What a W level needs of the block's plan (the join thread holds no plan).
+#[derive(Clone, Copy)]
+pub(crate) struct WPlanBits {
+    top: usize,
+    child_layout: BlockLayout,
+    cap_mux: Option<CapMux>,
+    greedy_lean_tail: bool,
+    rounds: Option<u8>,
+}
+
+impl WPlanBits {
+    pub(crate) fn of(plan: &WhirBlockPlan) -> Self {
+        Self {
+            top: plan.top_layout().total(),
+            child_layout: plan.child_layout(),
+            cap_mux: plan.cap_mux(),
+            greedy_lean_tail: plan.greedy_lean_tail,
+            rounds: level_rounds(plan),
+        }
+    }
+
+    /// A wrap's words: its leaf's, then the leaf's columns digest and identity.
+    fn wrap_words(&self) -> usize {
+        self.child_layout.total() + DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS
+    }
+
+    /// The join's (and every closing level's above it) words for `leaves` leaves.
+    fn join_words(&self, leaves: usize) -> usize {
+        self.top + (DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS) * leaves
+    }
+}
+
+/// W's level 2 over range leaf `child`: its program and host prebuild, a tier-closing level that
+/// is never the last (a three-level stop at level 2).
+pub(crate) fn w_wrap_prebuild(
+    child: &WlfmChild,
+    bits: &WPlanBits,
+    compression: ProofCompression,
+) -> Result<(LfmProgram, WlfmPrebuild), String> {
+    let (program, _) = levels::next_program(child, 2, bits.greedy_lean_tail)?;
+    let pre = levels::prepare_level_program(
+        &program,
+        bits.rounds,
+        (LevelStop::Levels(3), 2),
+        compression.last(),
+        levels::ChainKind::after(&child.artifacts),
+    )?;
+    Ok((program, pre))
+}
+
+/// A closing prebuild's artifacts, committed on the host from a copy (the prebuild itself is kept
+/// for the card): the identity a parent's program reads early.
+fn w_artifacts_early(pre: &WlfmPrebuild) -> Result<WlfmArtifacts, String> {
+    Ok(pre
+        .copy_closing_prebuild()
+        .commit(StackPlace::Host)?
+        .artifacts
+        .without_columns())
+}
+
+fn w_wrap_child(bits: &WPlanBits, wrap: &WlfmArtifacts) -> WlfmChild {
+    WlfmChild {
+        artifacts: wrap.without_columns(),
+        num_public_words: bits.wrap_words(),
+        cap_mux: bits.cap_mux,
+    }
+}
+
+/// W's level-3 join over the closing wraps `wraps` (leaf order).
+fn w_join_program(bits: &WPlanBits, wraps: &[WlfmChild]) -> Result<LfmProgram, String> {
+    let layout = bits.child_layout;
+    let n = layout.total();
+    if wraps.len() < 2 || wraps.iter().any(|w| w.num_public_words != bits.wrap_words()) {
+        return Err("the W join takes at least two wraps of the wrap word count".into());
+    }
+    let mut b = wlfm_leg_builder().with_cap_mux(CapMux::Packed);
+    let mut legs = Vec::with_capacity(wraps.len());
+    let mut carried = Vec::with_capacity(wraps.len());
+    for child in wraps {
+        let arena = b.declare_arena(0);
+        let mut leg = emit_wlfm_leg(&mut b, child, arena)?;
+        carried.push(leg.publics.split_off(n));
+        legs.push(leg);
+    }
+    bind_and_publish(&mut b, &legs, &layout, true);
+    // Each leaf's columns digest in leaf order, then each leaf's identity (the range join's order).
+    for range in [
+        0..DIGEST_PUBLIC_WORDS,
+        DIGEST_PUBLIC_WORDS..DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS,
+    ] {
+        for words in &carried {
+            for w in &words[range.clone()] {
+                let packed = b.pack_word([w.lanes[0], w.lanes[1], w.lanes[2], w.lanes[3]]);
+                b.public(packed);
+            }
+        }
+    }
+    finish_program(b)
+}
+
+/// The W coordinator: both wraps' and the join's levels prepared while the leaves prove, then
+/// the local wrap proved on this card, the join over the local wrap and the worker's, and the
+/// level above the join prepared for the wrap loop ([`prove_range_wrap`]). `inputs`: each leaf's
+/// proof as `Proof(leaf, _)`, a worker's wrap proof as `Proof(W_WRAP_TAG + leaf, _)`; pieces are
+/// ignored.
+pub(crate) fn w_prove(
+    leaves: Vec<WlfmChild>,
+    local_leaf: usize,
+    bits: WPlanBits,
+    compression: ProofCompression,
+    clock: Clock,
+    inputs: mpsc::Receiver<JoinInput>,
+    local_free: mpsc::Receiver<()>,
+) -> Result<(WlfmProof, JoinPoints, JoinLevel), String> {
+    let n = leaves.len();
+    clock.mark("w-wraps-prebuild-start");
+    // Every wrap prepared on the host; the local one kept for the card, the others' identities only.
+    let prebuilt: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = leaves
+            .iter()
+            .map(|child| {
+                scope.spawn(move || {
+                    let (program, pre) = w_wrap_prebuild(child, &bits, compression)?;
+                    let artifacts = w_artifacts_early(&pre)?;
+                    Ok::<_, String>((program, pre, artifacts))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("W wrap prebuild panicked".into())))
+            .collect::<Result<Vec<_>, String>>()
+    })?;
+    clock.mark("w-wraps-prebuild-done");
+    let wraps: Vec<WlfmChild> = prebuilt
+        .iter()
+        .map(|(_, _, a)| w_wrap_child(&bits, a))
+        .collect();
+    let mut local_wrap = None;
+    for (leaf, (program, pre, _)) in prebuilt.into_iter().enumerate() {
+        if leaf == local_leaf {
+            local_wrap = Some((program, pre));
+        }
+    }
+    let (local_program, local_pre) = local_wrap.ok_or("missing local wrap")?;
+    let join_program = w_join_program(&bits, &wraps)?;
+    let (stop, last) = (compression.stop(), compression.last());
+    let join_pre = levels::prepare_level_program(
+        &join_program,
+        bits.rounds,
+        (stop, 3),
+        last,
+        levels::ChainKind::TierClosing,
+    )?;
+    clock.mark("w-join-prebuild-done");
+    // The level above a closing join: prepared now from the join's early identity.
+    let next = if join_pre_is_closing(&join_pre) {
+        let join_artifacts = w_artifacts_early(&join_pre)?;
+        let child = WlfmChild {
+            artifacts: join_artifacts,
+            num_public_words: bits.join_words(n),
+            cap_mux: bits.cap_mux,
+        };
+        let kind = levels::ChainKind::after(&child.artifacts);
+        let program =
+            levels_leg_program(&child)?.with_lean_tail(levels::chain_lean_tail(kind, 4));
+        let pre = levels::prepare_level_program(&program, bits.rounds, (stop, 4), last, kind)?;
+        clock.mark("w-level4-prebuild-done");
+        Some((program, Some(pre), None))
+    } else {
+        None
+    };
+    local_free
+        .recv()
+        .map_err(|_| "the coordinator's leaf ended before its prove returned")?;
+    clock.mark("w-local-card-free");
+    let local_level = Level {
+        program: local_program,
+        build: local_pre.commit(StackPlace::Card)?,
+    };
+    let mut leaf_proofs: Vec<Option<WlfmProof>> = (0..n).map(|_| None).collect();
+    let mut wrap_proofs: Vec<Option<WlfmProof>> = (0..n).map(|_| None).collect();
+    let recv = |leaf_proofs: &mut Vec<Option<WlfmProof>>,
+                wrap_proofs: &mut Vec<Option<WlfmProof>>|
+     -> Result<(), String> {
+        match inputs.recv() {
+            Ok(JoinInput::Proof(tag, proof)) if tag >= W_WRAP_TAG && tag - W_WRAP_TAG < n => {
+                wrap_proofs[tag - W_WRAP_TAG] = Some(proof);
+            }
+            Ok(JoinInput::Proof(leaf, proof)) if leaf < n => leaf_proofs[leaf] = Some(proof),
+            Ok(JoinInput::Proof(..)) => return Err("a W proof for no leaf".to_string()),
+            Ok(JoinInput::Piece(..)) => {}
+            Err(_) => return Err("the W inputs ended before every proof".to_string()),
+        }
+        Ok(())
+    };
+    while leaf_proofs[local_leaf].is_none() {
+        recv(&mut leaf_proofs, &mut wrap_proofs)?;
+    }
+    let local_proof = leaf_proofs[local_leaf]
+        .as_ref()
+        .ok_or("missing local leaf proof")?;
+    let arena = wlfm_leg_arena(&leaves[local_leaf], local_proof)?;
+    let local_wrap_proof = prove_level_staged(&local_level, &[arena], clock, "wrap")?;
+    drop(local_level);
+    clock.mark("w-local-wrap-proved");
+    wrap_proofs[local_leaf] = Some(local_wrap_proof);
+    let join_level = Level {
+        program: join_program,
+        build: join_pre.commit(StackPlace::Card)?,
+    };
+    while !(leaf_proofs.iter().all(Option::is_some) && wrap_proofs.iter().all(Option::is_some)) {
+        recv(&mut leaf_proofs, &mut wrap_proofs)?;
+    }
+    let wrap_all: Vec<WlfmProof> = wrap_proofs.into_iter().flatten().collect();
+    let leaf_all: Vec<WlfmProof> = leaf_proofs.into_iter().flatten().collect();
+    clock.mark("w-wraps-in");
+    let arenas = wraps
+        .iter()
+        .zip(&wrap_all)
+        .map(|(child, proof)| wlfm_leg_arena(child, proof))
+        .collect::<Result<Vec<_>, _>>()?;
+    // The leaves' points beside the join's prove.
+    let (join_proof, claims) = std::thread::scope(|scope| {
+        let claims = scope.spawn(|| {
+            leaves
+                .iter()
+                .zip(&leaf_all)
+                .map(|(child, proof)| super::wlfm::wlfm_reduced_claims(&child.artifacts, proof))
+                .collect::<Result<Vec<_>, String>>()
+        });
+        let proved = prove_level_staged(&join_level, &arenas, clock, "join");
+        let claims = claims
+            .join()
+            .unwrap_or_else(|_| Err("the W leaf claims panicked".into()));
+        (proved, claims)
+    });
+    let join_proof = join_proof?;
+    clock.mark("w-join-proved");
+    if join_proof.public_words.len() != bits.join_words(n) {
+        return Err("the W join publishes the wrong word count".into());
+    }
+    let points = leaf_points(&leaves, claims?, &join_proof.public_words)?;
+    let retained = JoinLevel {
+        level: Some(Box::new(join_level)),
+        clock,
+        streamed_wrap: next.map(Box::new),
+    };
+    Ok((join_proof, JoinPoints::ready(points), retained))
+}
+
+fn join_pre_is_closing(pre: &WlfmPrebuild) -> bool {
+    pre.artifacts().prep == WlfmPrep::Closing
+}
+
+/// The tag a worker's wrap proof takes in [`JoinInput::Proof`] under the W PoC (leaf + tag).
+pub(crate) const W_WRAP_TAG: usize = 1 << 20;
+
+/// The W PoC's worker side: the wrap's leg arena over this card's leaf proof.
+pub(crate) fn w_leaf_arena(
+    child: &WlfmChild,
+    proof: &WlfmProof,
+) -> Result<Vec<super::LfmWord>, String> {
+    wlfm_leg_arena(child, proof)
+}
+
+/// The W PoC's worker side: the wrap prebuilt beside the leaf, committed on this card now that
+/// the leaf is done, proved over the leaf's arena.
+pub(crate) fn w_prove_wrap(
+    program: LfmProgram,
+    pre: WlfmPrebuild,
+    arena: Vec<super::LfmWord>,
+    clock: Clock,
+) -> Result<WlfmProof, String> {
+    let level = Level {
+        program,
+        build: pre.commit(StackPlace::Card)?,
+    };
+    let proof = prove_level_staged(&level, &[arena], clock, "wrap")?;
+    clock.mark("w-wrap-proved");
+    Ok(proof)
+}
+
+/// The W PoC's worker: the profile its wrap is prepared under (a worker is not told the
+/// published profile; `ZF_W_COMPRESSION=3` for compression 3, else 4). Only the last level's
+/// format reads it, and a wrap is never the last level.
+pub(crate) fn w_worker_compression() -> ProofCompression {
+    match std::env::var("ZF_W_COMPRESSION").as_deref() {
+        Ok("3") => ProofCompression::Three,
+        _ => ProofCompression::Four,
+    }
+}
