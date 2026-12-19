@@ -219,7 +219,11 @@ impl kc_body::bus::AffineIn<FEE> for Decided<'_> {
         use kc_body::bus::Term;
         let keyed = self.1;
         if let Some(k) = keyed {
-            assert_eq!(k.terms.len(), self.0.terms().len(), "a keyed affine's terms");
+            assert_eq!(
+                k.terms.len(),
+                self.0.terms().len(),
+                "a keyed affine's terms"
+            );
         }
         self.0
             .terms()
@@ -291,7 +295,11 @@ impl kc_body::argue::BusIn<FEE> for BusShapes<'_> {
     fn elements(&self, j: usize) -> impl Iterator<Item = Decided<'_>> {
         let keyed = self.2.map(|k| &k[j].elements);
         if let Some(k) = keyed {
-            assert_eq!(k.len(), self.0[j].elements.len(), "a keyed interaction's elements");
+            assert_eq!(
+                k.len(),
+                self.0[j].elements.len(),
+                "a keyed interaction's elements"
+            );
         }
         self.0[j]
             .elements

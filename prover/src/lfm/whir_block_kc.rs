@@ -900,12 +900,9 @@ impl WhirBlockPlan {
             &config_in.chain,
             &config_in.domain,
         );
-        let Some(rows) = super::KcRows::of(
-            b,
-            &table_shapes,
-            self.local_classes(g).map(|c| &**c),
-            &runs,
-        ) else {
+        let Some(rows) =
+            super::KcRows::of(b, &table_shapes, self.local_classes(g).map(|c| &**c), &runs)
+        else {
             return Ok(KcVerdict::NotEligible("an open pool"));
         };
         let rows_at = w.written();
@@ -1161,7 +1158,12 @@ impl WhirBlockPlan {
     pub(crate) fn kc_head_expect(
         &self,
         g: usize,
-    ) -> (multilinear::stacking::StackedLayout, usize, Option<usize>, usize) {
+    ) -> (
+        multilinear::stacking::StackedLayout,
+        usize,
+        Option<usize>,
+        usize,
+    ) {
         (
             self.frame.stack_layouts[g].clone(),
             self.digest_words(),
