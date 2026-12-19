@@ -5037,6 +5037,24 @@ pub(crate) mod tests {
                 }
             }
         }
+        // The block's last K group: 1 to 4 KECCAK_RND tables after the slot planner's full
+        // groups of 5 (a full group, then the partial one), both release prologues.
+        for (cpu, ecdas) in [(24, 0), (13, 3)] {
+            for krnd in [6, 7, 8, 9] {
+                for h in [8, 16, 20] {
+                    for (runtime, private) in [(&[][..], 0usize), (&[16u64, 3][..], 21)] {
+                        v.push(Spec::Slot {
+                            cpu,
+                            krnd,
+                            ecdas,
+                            h,
+                            runtime,
+                            private,
+                        });
+                    }
+                }
+            }
+        }
         for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14)] {
             for h in [6, 12, 18] {
                 v.push(Spec::Block {
