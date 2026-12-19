@@ -935,6 +935,43 @@ fn kcreplay() {
                 }
             }
         }
+        // `KC_DLIT_OUT`: the derived table for a measurement verifier build (`DBV_KCREPLAY`).
+        if let Ok(path) = std::env::var("KC_DLIT_OUT") {
+            use std::fmt::Write as _;
+            let mut out = String::new();
+            let mut keys: Vec<&String> = derived_rec.keys().collect();
+            keys.sort();
+            for k in keys {
+                let recs = &derived_rec[k];
+                let _ = writeln!(out, "K {k}");
+                let cs: Vec<String> = recs
+                    .iter()
+                    .map(|r| match r {
+                        LitR::Const(v) => v.to_string(),
+                        _ => "0".into(),
+                    })
+                    .collect();
+                let _ = writeln!(out, "C {}", cs.join(" "));
+                for (j, r) in recs.iter().enumerate() {
+                    if let LitR::Derived(d) = r {
+                        let d = &dlits[*d as usize];
+                        let pr = |v: &[(u8, u8)]| {
+                            v.iter().map(|(a, b)| format!("{a}:{b}")).collect::<Vec<_>>().join(",")
+                        };
+                        let _ = writeln!(
+                            out,
+                            "D {j} {} L{} F{} {}",
+                            d.k,
+                            pr(&d.lab),
+                            pr(&d.fork),
+                            d.ts.map_or("-".to_string(), |t| t.to_string())
+                        );
+                    }
+                }
+            }
+            std::fs::write(&path, out).expect("write the derived table");
+            println!("KC derive: table written to {path}");
+        }
         println!(
             "KC derive: {} keys, {} derived recipes in {:.0} ms (outside the timer; no training)",
             derived_rec.len(),
