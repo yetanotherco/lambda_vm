@@ -10165,10 +10165,21 @@ pub(crate) fn mask_shares(
 }
 
 /// The K / C body's stage marks ([`kc_body::block::BodyProbe`]): the test-only stage marks the
-/// pre-port sequence takes after the walk and after the commit-time point.
+/// pre-port sequence takes after the ladder powers, the local argue, the walk and the commit-time
+/// point.
 struct KcStages;
 
 impl kc_body::block::BodyProbe<LfmBuilder> for KcStages {
+    #[inline(always)]
+    fn routed(&mut self, _b: &LfmBuilder) {
+        #[cfg(test)]
+        stage_marks::mark("routed-cells", _b.emitted());
+    }
+    #[inline(always)]
+    fn local_argued(&mut self, _b: &LfmBuilder) {
+        #[cfg(test)]
+        stage_marks::mark("local-argue", _b.emitted());
+    }
     #[inline(always)]
     fn walked(&mut self, _b: &LfmBuilder) {
         #[cfg(test)]
@@ -10179,6 +10190,158 @@ impl kc_body::block::BodyProbe<LfmBuilder> for KcStages {
         #[cfg(test)]
         stage_marks::mark("ood-point", _b.emitted());
     }
+}
+
+/// ★ A K / C group's body ([`super::whir_batch::emit_kc_body`]: the ladder powers, the local
+/// argue, the fork's entry, the walk segment, the commit-time point and the opening, value-blind)
+/// for a group with no route-2 piece of any kind (no route-2 leaf: no routing cells, no
+/// slot-iterated ladder, no bounded opening entry, no data-shape local digests or local argue; no
+/// presence fork), no prepared stack, a constant commit label, no test fault, not KC_LEGACY, a
+/// local argue (if any) over a local tree, BLAKE3, every leg covered and a native opening
+/// (`opening`). Decided before anything is emitted; `None` (nothing emitted) for any other group,
+/// which keeps the pre-port sequence. Its outputs are the walk's.
+#[allow(clippy::type_complexity)]
+fn emit_kc_group(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    at: &mut u32,
+    opening: bool,
+    (owned, shapes, plans, slots): (
+        &Shapes,
+        &[TableShape<'_>],
+        &[PreprocessedPlan<'_>],
+        &[&[usize]],
+    ),
+) -> Option<Vec<(Ext, Ext)>> {
+    let frame = &plan.frame;
+    let config = &frame.config;
+    let layout = &frame.stack_layouts[g];
+    let chain = plan.chain_shape(layout.n_stack());
+    let local = match (&plan.local, plan.local_classes(g)) {
+        (Some(local), Some(classes)) => Some((local, classes)),
+        _ => None,
+    };
+    if front.r2_presence.is_some()
+        || plan.route2_leaf.is_some()
+        || plan.routed(g).is_some()
+        || local_fault_any()
+        || kc_legacy()
+        || cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        || plan.prepared.iter().any(|p| p.group == g)
+        || local.is_some_and(|(_, classes)| classes.local.plan.trees() == 0)
+        || !super::whir_epoch::opening_in_body(opening, &chain)
+    {
+        return None;
+    }
+    // A label or cap the pre-port sequence would refuse is refused there.
+    let Ok(super::route2_open::CommitLabel::Const(label)) =
+        group_commit_label(plan, Some(front), g)
+    else {
+        return None;
+    };
+    let planning = batched_cap(config).ok()?;
+    let legs = super::whir_batch::segment_legs(true, plans, slots, shapes)?;
+    let ladder_len = shapes
+        .iter()
+        .map(|shape| super::whir_bus::alpha_powers_read(shape.bus))
+        .max()
+        .unwrap_or(1);
+    let argue_plan = owned.argue_plan(planning);
+    let (keys, vars) = super::whir_stacked::point_keys(
+        &argue_plan
+            .shapes
+            .iter()
+            .map(|s| s.shifted)
+            .collect::<Vec<_>>(),
+        &shapes.iter().map(|s| s.num_vars).collect::<Vec<_>>(),
+        &shapes.iter().map(|s| s.num_columns).collect::<Vec<_>>(),
+    );
+    let Front {
+        carried,
+        answers,
+        transcript,
+        z,
+        alpha,
+        beta,
+        ..
+    } = &front.front;
+    let dw = plan.digest_words();
+    let root_at = plan.root_start(g);
+    let answer_at = plan.answer_start(g);
+    let trees = plan.trees(layout);
+    let roots = &carried[dw * root_at..dw * (root_at + trees.len())];
+    let answers = &answers[answer_at..answer_at + layout.num_polys()];
+    let opening = super::whir_epoch::opening_plan(
+        b,
+        layout,
+        &chain,
+        &frame.domains[g],
+        &trees,
+        roots.len(),
+        (&keys, &vars),
+    );
+    let prefix = stark::multilinear_block::commit_ood_prefix(
+        super::builder::census_hook::absorbed_label(label) as usize,
+        layout,
+        config,
+    );
+    let ladder = planning.ladder();
+    let local = local.map(|(plan_local, classes)| {
+        let start = plan.group_start(g);
+        super::whir_batch::KcLocalIn {
+            global: &classes.global,
+            local: &classes.local,
+            plan: kc_body::block::LocalPlan {
+                n_stack: layout.n_stack(),
+                log_size: layout.n_stack() + config.log_blowup,
+                answers: layout.num_polys(),
+                trees: classes.local.plan.trees(),
+                hints: super::whir_batch::ladder_words(&classes.local.plan, ladder),
+                ladders: super::whir_batch::ladder_plan(
+                    &classes.local.plan,
+                    ladder,
+                    plan.ladder_cap(g),
+                ),
+                members: classes.local.members.clone(),
+                tables: plan.groups[g].len(),
+            },
+            label: stark::multilinear_block::local_logup_label(config),
+            digests: &plan_local.digests[start..start + plan.groups[g].len()],
+        }
+    });
+    let mut fork = transcript.clone();
+    let index = super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes();
+    let (walk, _gamma) = super::whir_batch::emit_kc_body(
+        b,
+        &mut fork,
+        front.arena,
+        at,
+        shapes,
+        &argue_plan,
+        local,
+        ladder,
+        &legs,
+        (*z, *alpha, *beta, ladder_len),
+        plan.ladder_cap(g),
+        (
+            &index,
+            &prefix,
+            layout.n_stack(),
+            layout.n_stack() + config.log_blowup,
+        ),
+        opening,
+        (roots, answers),
+        &mut KcStages,
+    );
+    // The point keys' derivation, checked against the walk's claimed points (fail closed).
+    super::whir_stacked::assert_point_keys(layout, &keys, &vars, &walk.column_points());
+    #[cfg(test)]
+    for stage in ["opening", "prepared", "carried-entry"] {
+        stage_marks::mark(stage, b.emitted());
+    }
+    Some(walk.outputs)
 }
 
 fn emit_leaf_group_inner(
@@ -10274,6 +10437,22 @@ fn emit_leaf_group_inner(
         .map(|(index, (route, view))| preprocessed_plan(route, view, shapes[index].num_vars))
         .collect();
     let slots: Vec<&[usize]> = owned.layouts.iter().map(|l| l.slot_of()).collect();
+    // ★ The K / C body ([`emit_kc_group`]), decided before anything is emitted.
+    #[cfg(test)]
+    let kc_opening = checks.opening && ood_faults::get() == ood_faults::Fault::None;
+    #[cfg(not(test))]
+    let kc_opening = true;
+    if let Some(outputs) = emit_kc_group(
+        b,
+        plan,
+        front,
+        g,
+        at,
+        kc_opening,
+        (&owned, &shapes, &plans, &slots),
+    ) {
+        return Ok(outputs);
+    }
     let mut ladder_len = shapes
         .iter()
         .map(|shape| super::whir_bus::alpha_powers_read(shape.bus))
@@ -10480,6 +10659,10 @@ fn emit_leaf_group_inner(
             &super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes(),
             local.as_ref().map(|l| &l.state),
         ),
+        // The port test's KC_LEGACY arm: the pre-port absorb (the K / C body's oracle).
+        None if kc_legacy() => fork.absorb_const_bytes(
+            &super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes(),
+        ),
         // The value-blind body's ([`kc_body::block::absorb_fork_index`]).
         None => kc_body::block::absorb_fork_index(
             b,
@@ -10557,104 +10740,6 @@ fn emit_leaf_group_inner(
         fork.absorb_state(b, local.state);
     }
     let argue_plan = owned.argue_plan(planning);
-    // ★ The K / C body ([`super::whir_batch::emit_kc_body`]: the walk segment, the commit-time
-    // point and the opening, value-blind) for a group with no route-2 piece of any kind, no
-    // prepared stack, a constant commit label, no test fault, every leg covered and a native
-    // opening: decided here, before anything past the fork's entry is emitted. Anything else keeps
-    // the pre-port sequence below.
-    #[cfg(test)]
-    let kc_opening = checks.opening && ood_faults::get() == ood_faults::Fault::None;
-    #[cfg(not(test))]
-    let kc_opening = true;
-    let kc_chain = plan.chain_shape(layout.n_stack());
-    let kc_label = match &local {
-        Some(_) => None,
-        None => Some(group_commit_label(plan, Some(front), g)?),
-    };
-    if native_fork
-        && plan.route2_leaf.is_none()
-        && plan.routed(g).is_none()
-        && plan.prepared.iter().all(|p| p.group != g)
-        && !matches!(kc_label, Some(super::route2_open::CommitLabel::Cell(_)))
-        && super::whir_epoch::opening_in_body(kc_opening, &kc_chain)
-        && let Some(legs) = super::whir_batch::segment_legs(true, &plans, &slots, &shapes)
-    {
-        let (keys, vars) = super::whir_stacked::point_keys(
-            &argue_plan
-                .shapes
-                .iter()
-                .map(|s| s.shifted)
-                .collect::<Vec<_>>(),
-            &shapes.iter().map(|s| s.num_vars).collect::<Vec<_>>(),
-            &shapes.iter().map(|s| s.num_columns).collect::<Vec<_>>(),
-        );
-        let opening = super::whir_epoch::opening_plan(
-            b,
-            layout,
-            &kc_chain,
-            &frame.domains[g],
-            &trees,
-            group_roots.len(),
-            (&keys, &vars),
-        );
-        let prefix = match kc_label {
-            Some(super::route2_open::CommitLabel::Const(c)) => {
-                stark::multilinear_block::commit_ood_prefix(
-                    super::builder::census_hook::absorbed_label(c) as usize,
-                    layout,
-                    config,
-                )
-            }
-            _ => Vec::new(),
-        };
-        let point = match &local {
-            Some(local) => kc_body::block::CommitPoint::Local(&local.point),
-            None => kc_body::block::CommitPoint::Own {
-                fresh: WhirTranscript::for_builder(b),
-                prefix: &prefix,
-                n_stack: layout.n_stack(),
-                log_size: layout.n_stack() + config.log_blowup,
-            },
-        };
-        let local_segment = local.as_ref().map(|local| {
-            (
-                &local.classes.global,
-                super::whir_batch::LocalSegment {
-                    claims: &local.claims,
-                    class: &local.classes.local,
-                    z: local.z,
-                    alpha: local.alpha,
-                },
-            )
-        });
-        let (walk, _gamma) = super::whir_batch::emit_kc_body(
-            b,
-            &mut fork,
-            arena,
-            at,
-            &shapes,
-            &argue_plan,
-            local_segment.as_ref().map(|(global, l)| (*global, l)),
-            planning.ladder(),
-            &legs,
-            (z, &ladder, beta),
-            plan.ladder_cap(g),
-            opening,
-            (
-                group_roots,
-                &answers[answer_at..answer_at + layout.num_polys()],
-            ),
-            point,
-            &mut KcStages,
-        );
-        // The point keys' derivation, checked against the walk's claimed points (fail closed).
-        super::whir_stacked::assert_point_keys(layout, &keys, &vars, &walk.column_points());
-        #[cfg(test)]
-        for stage in ["opening", "prepared", "carried-entry"] {
-            stage_marks::mark(stage, b.emitted());
-        }
-        return Ok(walk.outputs);
-    }
     // Route 2, piece 10 (B7a): the group's class and, in the REPLACING mode, whether its carried
     // absorb replaces the native one (D8: F, W, P and the last K; a full K, C and E keep native).
     let r2_class = crate::block_whir::slot_plan::frame_classes(frame)[g].unwrap_or('?');

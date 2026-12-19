@@ -2396,12 +2396,24 @@ pub(crate) fn emit_walk_segment(
     table_walk(walk)
 }
 
-/// ★ A K / C group's straight path from its fork's entry on, through the value-blind body
-/// ([`kc_body::block::emit_kc_body`]): the walk segment ([`emit_walk_segment_classed`] when
-/// `classes` holds the group's global class and local pairs, else [`emit_walk_segment`]), the
-/// commit-time `point`, then the group's `opening` against its root cells `roots` with its
-/// `answers`. The walk and the group's `γ`. Only for a group the caller admitted (`legs` from
-/// [`segment_legs`], the opening's from [`super::whir_epoch::opening_in_body`]).
+/// A K / C group's local argue as its body takes it: the group's global and local classes, the
+/// local argue's plan, the local LogUp label and the group's tables' digests.
+pub(crate) struct KcLocalIn<'a> {
+    pub(crate) global: &'a ClassShapes,
+    pub(crate) local: &'a ClassShapes,
+    pub(crate) plan: kc_body::block::LocalPlan<crate::tables::types::FE>,
+    pub(crate) label: &'a [u8],
+    pub(crate) digests: &'a [stark::multilinear_block::TableDigest],
+}
+
+/// ★ A K / C group's straight path through the value-blind body
+/// ([`kc_body::block::emit_kc_body`]): the ladder's `α` powers (`ladder_len` of them), the local
+/// argue on a fresh sponge (`local`), the fork's entry (`entry`'s index, then the local argue's
+/// state), the walk segment (two classes under `local`, else one), the commit-time point (the
+/// local argue's, or the group's own from `entry`'s prefix and domain), then the group's `opening`
+/// against its root cells `roots` with its `answers`. The walk and the group's `γ`. Only for a
+/// group the caller admitted (`legs` from [`segment_legs`], the opening's from
+/// [`super::whir_epoch::opening_in_body`]).
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_kc_body(
@@ -2411,66 +2423,67 @@ pub(crate) fn emit_kc_body(
     at: &mut u32,
     shapes: &[TableShape<'_>],
     plan: &ArguePlan,
-    classes: Option<(&ClassShapes, &LocalSegment<'_>)>,
+    local: Option<KcLocalIn<'_>>,
     ladder: GkrLadder,
     legs: &[kc_body::pre::Leg],
-    (z, alpha_powers, beta): (Ext, &[Ext], Ext),
+    (z, alpha, beta, ladder_len): (Ext, Ext, Ext, usize),
     cap: Option<usize>,
+    entry: (&[u8; 8], &[u8], usize, usize),
     opening: kc_body::stacked::OpeningPlan<crate::tables::types::FE>,
     (roots, answers): (&[super::builder::Cell], &[Ext]),
-    point: kc_body::block::CommitPoint<'_, LfmBuilder, WhirTranscript>,
     stages: &mut impl kc_body::block::BodyProbe<LfmBuilder>,
 ) -> (super::whir_epoch::TableWalk, Ext) {
     use super::whir_bus::BusShapes;
     let n = shapes.len();
     assert_eq!(legs.len(), n, "one preprocessed leg per table");
-    let ladders = classes.map_or(plan, |(global, _)| &global.plan);
+    let ladders = local.as_ref().map_or(plan, |l| &l.global.plan);
     let words = segment_words(shapes, plan, ladders, ladder);
-    let argue_plan = body_plan(plan, classes.is_some());
+    let argue_plan = body_plan(plan, local.is_some());
     let ladder_plan = ladder_plan(ladders, ladder, cap);
     let buses: Vec<BusShapes<'_>>;
     let globals: Vec<Option<(usize, BusShapes<'_>)>>;
     let local_buses: Vec<Option<BusShapes<'_>>>;
-    let walk = match classes {
+    let walk = match local {
         None => {
             buses = shapes.iter().map(|s| BusShapes(s.bus)).collect();
             kc_body::block::KcWalk::Plain { buses: &buses }
         }
-        Some((global, local)) => {
-            assert_eq!(local.claims.len(), n, "a local claim slot per table");
+        Some(KcLocalIn {
+            global,
+            local,
+            plan: local_plan,
+            label,
+            digests,
+        }) => {
+            assert_eq!(local_plan.tables, n, "a local claim slot per table");
             globals = (0..n)
                 .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k]))))
                 .collect();
             local_buses = (0..n)
-                .map(|t| {
-                    local
-                        .class
-                        .member(t)
-                        .map(|k| BusShapes(&local.class.buses[k]))
-                })
+                .map(|t| local.member(t).map(|k| BusShapes(&local.buses[k])))
                 .collect();
-            kc_body::block::KcWalk::Classed {
+            kc_body::block::KcWalk::Local(kc_body::block::KcLocal {
+                plan: local_plan,
+                label,
+                digests,
                 global: &globals,
-                local: kc_body::argue::SegmentLocal {
-                    claims: local.claims,
-                    buses: &local_buses,
-                    z: local.z,
-                    alpha: local.alpha,
-                    powers: local
-                        .class
-                        .buses
-                        .iter()
-                        .map(|bus| super::whir_bus::alpha_powers_read(bus))
-                        .max()
-                        .unwrap_or(1),
-                },
-            }
+                buses: &local_buses,
+                powers: local
+                    .buses
+                    .iter()
+                    .map(|bus| super::whir_bus::alpha_powers_read(bus))
+                    .max()
+                    .unwrap_or(1),
+            })
         }
     };
+    let (index, prefix, n_stack, log_size) = entry;
     let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let fresh = WhirTranscript::for_builder(b);
     let (walk, gamma) = kc_body::block::emit_kc_body(
         b,
         fork,
+        fresh,
         &mut cur,
         (
             &mut ArgueHooks { shapes },
@@ -2478,6 +2491,14 @@ pub(crate) fn emit_kc_body(
             stages,
         ),
         kc_body::block::KcBody {
+            entry: kc_body::block::KcEntry {
+                alpha,
+                ladder_len,
+                index,
+                prefix,
+                n_stack,
+                log_size,
+            },
             words,
             argue: kc_body::argue::SegmentArgue {
                 ladders: &ladder_plan,
@@ -2488,12 +2509,10 @@ pub(crate) fn emit_kc_body(
             },
             walk,
             z,
-            alpha_powers,
             opening,
             roots,
             answers,
         },
-        point,
     );
     *at = cur.at;
     (table_walk(walk), gamma)
