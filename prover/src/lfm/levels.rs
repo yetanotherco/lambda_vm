@@ -4391,8 +4391,9 @@ fn verifier_level_plan_with(
         Some(table) => PreparedRootsFrom::VerifierLean(key, table),
         None => PreparedRootsFrom::Verifier(key),
     };
+    let parsed = parsed_elf(elf).map_err(|e| format!("statement: {e:?}"))?;
     level_plan_with(
-        elf.into(),
+        crate::block_whir::BlockProgram::loaded(elf, &parsed),
         proof_options,
         format,
         statement,
@@ -4400,6 +4401,54 @@ fn verifier_level_plan_with(
         Some(cap_mux),
         false,
     )
+}
+
+/// The ELF parsed once a process for the verifier's plans: kept with its bytes, and parsed
+/// again only when a call's bytes differ (another guest). The parse of the same bytes is the
+/// same program; a block's plan otherwise parses the ELF anew (about 5 ms at one thread).
+fn parsed_elf(elf: &[u8]) -> Result<std::sync::Arc<executor::elf::Elf>, crate::Error> {
+    use std::sync::{Arc, Mutex};
+    static KEPT: Mutex<Option<(Vec<u8>, Arc<executor::elf::Elf>)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((bytes, parsed)) = kept.as_ref()
+        && bytes.as_slice() == elf
+    {
+        return Ok(Arc::clone(parsed));
+    }
+    let parsed = Arc::new(
+        executor::elf::Elf::load(elf).map_err(|e| crate::Error::ElfLoad(e.to_string()))?,
+    );
+    *kept = Some((elf.to_vec(), Arc::clone(&parsed)));
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod parsed_elf_tests {
+    /// The kept parse is the same bytes' parse: a second call with the same bytes returns the
+    /// kept program, other bytes are parsed anew (and kept), bytes that are no ELF are refused
+    /// as the plan refused them (an ELF load error) and leave the kept program alone.
+    #[test]
+    fn the_kept_elf_is_the_same_bytes_parse() {
+        let a: &[u8] = include_bytes!("testdata/basic-program.elf");
+        let b: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+        let first = super::parsed_elf(a).unwrap();
+        let again = super::parsed_elf(a).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        let same = |x: &executor::elf::Elf, y: &executor::elf::Elf| {
+            x.entry_point == y.entry_point
+                && x.data.len() == y.data.len()
+                && x.data.iter().zip(&y.data).all(|(s, t)| format!("{s:?}") == format!("{t:?}"))
+        };
+        assert!(same(&first, &executor::elf::Elf::load(a).unwrap()));
+        let other = super::parsed_elf(b).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &other));
+        assert!(same(&other, &executor::elf::Elf::load(b).unwrap()));
+        assert!(matches!(
+            super::parsed_elf(b"not an elf"),
+            Err(crate::Error::ElfLoad(_))
+        ));
+        assert!(std::sync::Arc::ptr_eq(&other, &super::parsed_elf(b).unwrap()));
+    }
 }
 
 /// `derive`'s verdict, or a refusal naming its panic: what the public
