@@ -1055,6 +1055,9 @@ pub(crate) struct Stats {
     pub(crate) strip_ms: [f64; 7],
     pub(crate) group_strip: Vec<[f64; 7]>,
     pub(crate) strip_total: f64,
+    /// Segment census (`S2_SEGS=1`, test only): per F / W / P group recorded, its segments
+    /// (class, cut depth (9: the leaf cut), label, digest, instructions).
+    pub(crate) segs: Vec<(char, u8, &'static str, u128, u32)>,
     /// Per group, in `group_ms` order: 0 emitted, 1 replayed whole, 2 captured, 3 a capture that
     /// did not fit (emitted).
     pub(crate) group_how: Vec<u8>,
@@ -1285,6 +1288,12 @@ struct Args {
     hinted_end: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Segment census: the class of the group `record_group` records next.
+    static SEG_CLASS: std::cell::Cell<char> = const { std::cell::Cell::new('?') };
+}
+
 /// A missed group, emitted on `b` (just sealed) and recorded.
 fn record_group(
     ctx: &Ctx<'_>,
@@ -1316,6 +1325,15 @@ fn record_group(
     st.emit_ms += t_emit.elapsed().as_secs_f64() * 1e3;
     let t_post = Instant::now();
     let mut instrs = piece.instrs;
+    #[cfg(test)]
+    {
+        let class = SEG_CLASS.with(|c| c.get());
+        if matches!(class, 'F' | 'W' | 'P' | 'E')
+            && std::env::var("S2_SEGS").is_ok_and(|v| v == "1")
+        {
+            st.segs = tests::seg_census(class, &instrs, &marks, absolute);
+        }
+    }
     // The readers' one-output selects, from the group's own reads (no later part but the tail
     // reads a group's cell; the tail's guard checks it): in the fused pass below.
     let reads = &piece.reads;
@@ -1889,6 +1907,8 @@ fn walk_parts(
                         {
                             return Ok(GroupOut::Rec(rec, args, true, None));
                         }
+                        #[cfg(test)]
+                        SEG_CLASS.with(|c| c.set(classes_of.get(i).copied().unwrap_or('?')));
                         let rec = Arc::new(record_group(
                             ctx,
                             plan,
@@ -2048,6 +2068,7 @@ fn walk_parts(
         st.capture_mismatch += gst.capture_mismatch;
         st.stream_mismatch += gst.stream_mismatch;
         st.group_strip.push(gst.strip_ms);
+        st.segs.extend(gst.segs.iter().copied());
         for k in 0..5 {
             st.post_parts[k] += gst.post_parts[k];
         }
@@ -3459,6 +3480,121 @@ pub(crate) fn schedule_from(
 #[cfg(test)]
 mod tests {
 
+    /// Segment census: one line's worth per distinct segment (count, instructions summed).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn seg_agg(
+        segs: &[(char, u8, &'static str, u128, u32)],
+    ) -> Vec<((char, u8, &'static str, u128), (u64, u64))> {
+        let mut m: HashMap<(char, u8, &'static str, u128), (u64, u64)> = HashMap::new();
+        for &(c, d, l, h, n) in segs {
+            let e = m.entry((c, d, l, h)).or_default();
+            e.0 += 1;
+            e.1 += n as u64;
+        }
+        let mut v: Vec<_> = m.into_iter().collect();
+        v.sort_by_key(|x| (x.0.1, x.0.3));
+        v
+    }
+
+    /// Segment census (change L step 2, measurement only): a recorded group's stream cut at
+    /// scope marks of depth 1, 2 and 3 under the group's scope (each child's whole span, and the
+    /// gaps between children) and at the record's leaf cut (depth 9). Each segment is named by
+    /// a segment-relative stream digest: own offsets from its lowest written address, every other
+    /// outside read (front cell or an earlier segment's) an import by first-seen index with the
+    /// adjacency bit, release constants by address, hint indices from the segment's first per
+    /// arena, deeper scope marks at their relative positions; label and gap flag in front.
+    pub(crate) fn seg_census(
+        class: char,
+        instrs: &[Instr],
+        marks: &[(usize, &'static str, bool)],
+        absolute: &Arc<[bool]>,
+    ) -> Vec<(char, u8, &'static str, u128, u32)> {
+        let mut out = Vec::new();
+        let digest = |lo: usize,
+                      hi: usize,
+                      inner: &[(usize, &'static str, bool)],
+                      label: &'static str,
+                      gap: bool|
+         -> u128 {
+            let mut seg: Vec<Instr> = instrs[lo..hi].to_vec();
+            let mut w = Vec::new();
+            let mut first = u64::MAX;
+            let mut last = 0u64;
+            let mut bases: HashMap<u64, u32> = HashMap::new();
+            for ins in seg.iter_mut() {
+                w.clear();
+                ins.writes_into(&mut w);
+                for a in &w {
+                    first = first.min(a.0);
+                    last = last.max(a.0);
+                }
+                if let Instr::Hint { arena, index, .. } = ins {
+                    let base = *bases.entry(*arena as u64).or_insert(*index);
+                    *index -= base;
+                }
+            }
+            let addrs = if first == u64::MAX {
+                0
+            } else {
+                last + 1 - first
+            };
+            let rel: Vec<(usize, &'static str, bool)> =
+                inner.iter().map(|&(p, l, e)| (p - lo, l, e)).collect();
+            let mut d = hook::StreamDigest::new(first, 0, 0, &[], &[], absolute.clone());
+            d.imports = Some(HashMap::new());
+            let body = d.of_emission(&seg, &rel, addrs, &[]);
+            let mut h = blake3::Hasher::new();
+            h.update(b"DBSEGCENSUS");
+            h.update(label.as_bytes());
+            h.update(&[gap as u8]);
+            h.update(&body);
+            u128::from_le_bytes(h.finalize().as_bytes()[..16].try_into().unwrap())
+        };
+        for depth in [1usize, 2, 3] {
+            let mut stack: Vec<&'static str> = Vec::new();
+            let mut start = 0usize;
+            let mut label = "top";
+            let mut gap = true;
+            let mut inner: Vec<(usize, &'static str, bool)> = Vec::new();
+            for &(pos, l, enter) in marks {
+                let k = if enter {
+                    stack.len()
+                } else {
+                    stack.len().saturating_sub(1)
+                };
+                if k <= depth {
+                    if pos > start {
+                        let h = digest(start, pos, &inner, label, gap);
+                        out.push((class, depth as u8, label, h, (pos - start) as u32));
+                    }
+                    inner.clear();
+                    start = pos;
+                } else {
+                    inner.push((pos, l, enter));
+                }
+                if enter {
+                    stack.push(l);
+                } else {
+                    stack.pop();
+                }
+                if k <= depth {
+                    label = stack.last().copied().unwrap_or("top");
+                    gap = !enter;
+                }
+            }
+            if instrs.len() > start {
+                let h = digest(start, instrs.len(), &inner, label, gap);
+                out.push((class, depth as u8, label, h, (instrs.len() - start) as u32));
+            }
+        }
+        if let Ok(raw) = cut_raw(instrs.len(), marks) {
+            for (lo, hi, label, gap) in raw {
+                let h = digest(lo, hi, &[], label, gap);
+                out.push((class, 9, label, h, (hi - lo) as u32));
+            }
+        }
+        out
+    }
     use super::*;
 
     /// A small record for the macro file's tests.
@@ -4557,6 +4693,9 @@ mod tests {
                         e[6] += gms;
                     }
                 }
+                for ((c, d, label, h), (k, n)) in seg_agg(&s.segs) {
+                    println!("S2SEGA {block} {c} {d} {label} {h:032x} {k} {n}");
+                }
                 println!(
                     "S2C CLASSES {block}: {}",
                     by.iter()
@@ -4934,6 +5073,11 @@ mod tests {
                             let mut a = acc.lock().unwrap();
                             match r {
                                 Ok(ws) => {
+                                    for ((c, d, label, h), (k, n)) in seg_agg(&s.segs) {
+                                        println!(
+                                            "S2SEGA sweep{i} {c} {d} {label} {h:032x} {k} {n}"
+                                        );
+                                    }
                                     a.0 += 1;
                                     a.2 += s.groups;
                                     a.3 += s.hits;

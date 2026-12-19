@@ -1616,6 +1616,10 @@ pub(crate) mod census_hook {
         /// The part's label table (texts by index), and a label's index by its pointer.
         labels: Vec<Box<[u8]>>,
         label_cache: Box<[(usize, usize, u32); 256]>,
+        /// Segment census (test only): an outside read none of the rules names is an import,
+        /// named by its first-seen index.
+        #[cfg(test)]
+        pub(crate) imports: Option<std::collections::HashMap<u64, u32>>,
         /// Test census: 0 the digest, 1 its encoding without the hash, 2 no instruction encoded;
         /// bytes encoded, marks.
         #[cfg(test)]
@@ -1781,6 +1785,9 @@ pub(crate) mod census_hook {
         const ANSWER: u64 = 4;
         const FRONT_END: u64 = 5;
         const UNDECLARED: u64 = 6;
+        /// Segment census only: an import by first-seen index.
+        #[cfg(test)]
+        const IMPORT: u64 = 7;
         /// Hashed once this many bytes are held; the buffer has room for one more varint.
         const BUF: usize = 1 << 16;
         const CAP: usize = Self::BUF + 32;
@@ -1817,6 +1824,8 @@ pub(crate) mod census_hook {
                 undeclared: 0,
                 labels: Vec::new(),
                 label_cache: Box::new([(0, 0, u32::MAX); 256]),
+                #[cfg(test)]
+                imports: None,
                 #[cfg(test)]
                 prof: 0,
                 #[cfg(test)]
@@ -1915,6 +1924,11 @@ pub(crate) mod census_hook {
             } else if a >= self.hinted_end && a < self.front_end {
                 (Self::FRONT_END, self.front_end - a)
             } else {
+                #[cfg(test)]
+                if let Some(m) = self.imports.as_mut() {
+                    let k = m.len() as u32;
+                    return (Self::IMPORT, *m.entry(a).or_insert(k) as u64);
+                }
                 self.undeclared += 1;
                 (Self::UNDECLARED, a)
             }
