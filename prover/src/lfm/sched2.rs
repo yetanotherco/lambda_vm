@@ -2569,7 +2569,11 @@ pub(crate) fn schedule_entries(
     release: &std::collections::HashSet<u128>,
     workers: usize,
     st: &mut Stats,
-    units_with: Option<(&HashMap<u128, Arc<Body>>, &units::PrepCache)>,
+    units_with: Option<(
+        &HashMap<u128, Arc<Body>>,
+        &HashMap<u128, super::verify::Facts>,
+        &units::PrepCache,
+    )>,
 ) -> Result<EntryWalk, String> {
     let t_all = Instant::now();
     let parts = walk_parts(ctx, plan, of, workers, st)?;
@@ -2657,8 +2661,8 @@ pub(crate) fn schedule_entries(
     let units = units_of_parts(&parts);
     let t = Instant::now();
     let v2 = match units_with {
-        Some((rom, cache)) if missing.is_empty() => {
-            let mut v = units::v2_of(&parts, rom, cache)?;
+        Some((rom, facts, cache)) if missing.is_empty() => {
+            let mut v = units::v2_of(&parts, rom, facts, cache)?;
             v.parts = Some(parts);
             Some(v)
         }
