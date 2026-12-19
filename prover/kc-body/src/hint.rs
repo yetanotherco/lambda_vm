@@ -61,11 +61,16 @@ impl<B: KcBuild> CurrentBlock<B> {
     }
 }
 
+/// One current opening: the block and its path.
+pub type CurrentOpening<B> = (CurrentBlock<B>, Vec<<B as KcBuild>::Digest>);
+/// One successor opening: the block and its path.
+pub type NextOpening<B> = (Vec<<B as KcBuild>::Ext>, Vec<<B as KcBuild>::Digest>);
+
 /// One chain's round wires, hinted and owned (a [`ChainRoundWires`] borrows them).
 pub struct RoundStorage<B: KcBuild> {
     pub sumchecks: Vec<Vec<Vec<B::Ext>>>,
-    pub currents: Vec<Vec<(CurrentBlock<B>, Vec<B::Digest>)>>,
-    pub nexts: Vec<Vec<(Vec<B::Ext>, Vec<B::Digest>)>>,
+    pub currents: Vec<Vec<CurrentOpening<B>>>,
+    pub nexts: Vec<Vec<NextOpening<B>>>,
     pub roots: Vec<Option<B::Digest>>,
     pub oods: Vec<Option<B::Ext>>,
     pub nonces: Vec<RoundNonces<B::Felt>>,
@@ -132,7 +137,7 @@ impl<B: KcBuild> RoundStorage<B> {
                 .collect();
             let [folding, ood, query] = r.carries.map(|c| c.then(|| felt(b, &mut w)));
             let current_cap: Vec<B::Digest> = (0..r.cap_nodes).map(|_| node(b, &mut w)).collect();
-            let current: Vec<(CurrentBlock<B>, Vec<B::Digest>)> = (0..r.openings)
+            let current: Vec<CurrentOpening<B>> = (0..r.openings)
                 .map(|_| {
                     let values = if r.base_block {
                         CurrentBlock::Base((0..r.block).map(|_| felt(b, &mut w)).collect())

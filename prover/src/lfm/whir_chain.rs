@@ -97,12 +97,12 @@ use super::edsl::{WrapDigest, WrapHash};
 #[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 use super::whir_fold::RoundFold;
 use super::whir_fold::{fold_coset_rows_lean, lean_prepare_rows};
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+use super::whir_open::{BlockValues, CapCells, TreeAuth};
 use super::whir_open::{
-    BlockValues, RootLanes, cap_check_perms, cap_check_rows, verify_opening_perms_capped,
+    RootLanes, cap_check_perms, cap_check_rows, verify_opening_perms_capped,
     verify_opening_rows_capped,
 };
-#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
-use super::whir_open::{CapCells, TreeAuth};
 #[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 use super::whir_poly::{emit_eq_eval, emit_sumcheck_round};
 use super::whir_poly::{eq_eval_rows_again, sumcheck_round_rows};
@@ -2262,8 +2262,8 @@ impl RoundStorage {
         shape: &ChainShape,
     ) -> Self {
         let mut sumchecks: Vec<Vec<Vec<Ext>>> = Vec::new();
-        let mut currents: Vec<Vec<(CurrentBlock, Vec<WrapDigest>)>> = Vec::new();
-        let mut nexts: Vec<Vec<(Vec<Ext>, Vec<WrapDigest>)>> = Vec::new();
+        let mut currents: Vec<Vec<kc_body::hint::CurrentOpening<LfmBuilder>>> = Vec::new();
+        let mut nexts: Vec<Vec<kc_body::hint::NextOpening<LfmBuilder>>> = Vec::new();
         let mut roots: Vec<Option<WrapDigest>> = Vec::new();
         let mut oods: Vec<Option<Ext>> = Vec::new();
         let mut nonces: Vec<RoundNonces> = Vec::new();
@@ -2331,7 +2331,7 @@ impl RoundStorage {
             } else {
                 shape.queries(r) * shape.trees_at(r)
             };
-            let current: Vec<(CurrentBlock, Vec<WrapDigest>)> = (0..openings)
+            let current: Vec<kc_body::hint::CurrentOpening<LfmBuilder>> = (0..openings)
                 .map(|_| {
                     let values = if r == 0 {
                         let felts: Vec<Felt> = (0..block)
