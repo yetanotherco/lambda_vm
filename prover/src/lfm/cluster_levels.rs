@@ -4137,6 +4137,48 @@ impl WList {
         }
     }
 
+    /// The list entry of the wrap `a` over a leaf of tier `l1`: two levels, the wrap's identity
+    /// its one upper identity, its shape and its closing roots.
+    pub(crate) fn entry_of_wrap(
+        l1: super::route2_key::LastShape,
+        a: &WlfmArtifacts,
+    ) -> super::designb_tier::TierEntry {
+        super::designb_tier::TierEntry {
+            l1,
+            levels: 2,
+            upper_ids: vec![a.program_id],
+            last: super::route2_key::LastShape::of(a),
+            last_roots: a
+                .stacks
+                .iter()
+                .flat_map(|s| s.roots.iter().copied())
+                .collect(),
+        }
+    }
+
+    /// A list entry the verifier uses: its wrap identity must be the one its stated shape and
+    /// closing roots give under this verifier's own levers for the wrap (level 2 of a three-level
+    /// stop, never the last), as the last level's is ([`levels::tier_last_artifacts`]).
+    pub(crate) fn check_entry(e: &super::designb_tier::TierEntry) -> Result<(), String> {
+        let id = e
+            .upper_ids
+            .first()
+            .ok_or("a W list entry states no wrap identity: refused")?;
+        let a = levels::tier_closing_artifacts(
+            &e.last,
+            e.last_roots.clone(),
+            ProofCompression::Four.last(),
+            2,
+        )?;
+        if &a.program_id != id {
+            return Err(
+                "a W list entry's wrap identity is not the one its shape and roots give: refused"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// The join's catalog legs' catalog.
     fn leg_catalog(&self) -> super::wlfm_leg::LegCatalog {
         super::wlfm_leg::LegCatalog {
@@ -4864,17 +4906,7 @@ pub(crate) fn w_release_wrap(
     )?;
     let a = level.build.artifacts.without_columns();
     eprintln!("W RELEASE wrap: {}", levels::chain_census(&a)?);
-    let entry = super::designb_tier::TierEntry {
-        l1: super::designb_tier::level1_tier(&child.artifacts),
-        levels: 2,
-        upper_ids: vec![a.program_id],
-        last: super::route2_key::LastShape::of(&a),
-        last_roots: a
-            .stacks
-            .iter()
-            .flat_map(|s| s.roots.iter().copied())
-            .collect(),
-    };
+    let entry = WList::entry_of_wrap(super::designb_tier::level1_tier(&child.artifacts), &a);
     Ok((entry, a))
 }
 
@@ -4992,6 +5024,7 @@ fn check_w_range(
     let list = w_list()?;
     for child in children {
         let (_, entry) = list.lookup(&child.artifacts)?;
+        WList::check_entry(entry)?;
         digests.extend(super::designb_tier::id_words(&entry.upper_ids[0]));
     }
     let file = super::designb_tier::required_range_tiers()?;

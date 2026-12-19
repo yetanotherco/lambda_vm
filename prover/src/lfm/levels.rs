@@ -5138,32 +5138,11 @@ fn tier_evaluated_last(
     if index < first + 2 {
         return Err("an evaluated tier chain states a closing level below its last".into());
     }
-    let levers = levers_bound(last_level, ChainKind::TierClosing, index - 1, false);
-    let s = &entry.last;
-    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-    if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
-        return Err("a tier entry states BLAKE2b tables: refused".into());
-    }
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
-    let b3l = super::b3l_tables::B3lShape {
-        rounds: u(&s.b3l[0]),
-        heads: u(&s.b3l[1]),
-        muxes: u(&s.b3l[2]),
-        caps: u(&s.b3l[3]),
-        cap_reads: u(&s.b3l[4]),
-        ..Default::default()
-    };
-    let below = super::wlfm::closing_artifacts_from_shape(
-        s.lfm_chunks.iter().map(|c| u(c)).collect(),
-        b3l,
-        level_rate(),
-        levers,
-        s.rounds,
+    let below = tier_closing_artifacts(
+        &entry.last,
         entry.last_roots.clone(),
+        last_level,
+        index - 1,
     )?;
     if below.program_id != entry.upper_ids[index - first - 2] {
         return Err(
@@ -5182,6 +5161,43 @@ fn tier_evaluated_last(
         cap_mux: plan.cap_mux(),
     };
     derive_last(&child)
+}
+
+/// A non-last tier-closing level `index`'s artifacts in a chain ending in `last_level`, from its
+/// stated shape `s` and closing roots `roots` under this verifier's own levers at the levels' rate
+/// (the level's identity recomputed from them; the caller holds it to the one it was told).
+pub(crate) fn tier_closing_artifacts(
+    s: &super::route2_key::LastShape,
+    roots: Vec<multilinear::whir_commit::Commitment>,
+    last_level: LastLevel,
+    index: usize,
+) -> Result<WlfmArtifacts, String> {
+    let levers = levers_bound(last_level, ChainKind::TierClosing, index, false);
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
+        return Err("a tier entry states BLAKE2b tables: refused".into());
+    }
+    // The BLAKE2b suites' shape has two more fields (empty here).
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    let b3l = super::b3l_tables::B3lShape {
+        rounds: u(&s.b3l[0]),
+        heads: u(&s.b3l[1]),
+        muxes: u(&s.b3l[2]),
+        caps: u(&s.b3l[3]),
+        cap_reads: u(&s.b3l[4]),
+        ..Default::default()
+    };
+    super::wlfm::closing_artifacts_from_shape(
+        s.lfm_chunks.iter().map(|c| u(c)).collect(),
+        b3l,
+        level_rate(),
+        levers,
+        s.rounds,
+        roots,
+    )
 }
 
 /// The last level of a tier entry: its stated shape and closing roots under this verifier's own

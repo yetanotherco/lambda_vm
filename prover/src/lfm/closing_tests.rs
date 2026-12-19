@@ -916,7 +916,7 @@ fn f4_level1_on_real_shapes_cuts_on_stacked_widths_and_refuses_the_old_cut() {
 /// ids; a wrong closing root under the honest r1, a changed id, and another member with its own
 /// valid path (for leg 0 and for leg 1) are refused.
 #[test]
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
 fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
     use super::route2_catalog::{Catalog, Entry, leaf_of};
     use super::wlfm_leg::{LegCatalog, emit_wlfm_leg_catalog, leg_catalog_arena, leg_entry_of};
@@ -1011,5 +1011,61 @@ fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
     assert!(
         run(at(&mine, 1), at(&entries[4], 4)).is_err(),
         "another member for leg 1 accepted"
+    );
+}
+
+/// Design W: a W list entry is used only when its wrap identity is the one its stated shape and
+/// closing roots give under the verifier's own levers for the wrap (level 2 of a three-level stop).
+/// The closing fixture's wrap built as the release builds one: its entry accepted; a changed
+/// closing root, a changed identity and a changed shape refused. (The fixture builds outside the
+/// levels' canonical tier choice, so it runs without `canon-tiers`, as the closing tests do.)
+#[test]
+#[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
+fn a_w_list_entry_is_held_to_its_shape_and_roots() {
+    use super::cluster_levels::WList;
+    use super::last_level::ProofCompression;
+    use super::levels::{ChainKind, LevelStop, build_level_admitting, next_program};
+    let _fast = test_format::set(Some(2));
+    let program = super::b3l_wlfm_tests::honest();
+    let build = build_wlfm_under(
+        &program,
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        WlfmLevers::with_prep(WlfmPrep::Closing),
+        true,
+    )
+    .expect("the lean fixture builds");
+    let proof = prove_wlfm(&program, &build, &[]).expect("proves");
+    let child = WlfmChild {
+        artifacts: build.artifacts.without_columns(),
+        num_public_words: proof.public_words.len(),
+        cap_mux: None,
+    };
+    let (wrap, _) = next_program(&child, 2, false).expect("the wrap's program");
+    let level = build_level_admitting(
+        wrap,
+        None,
+        (LevelStop::Levels(3), 2),
+        ProofCompression::Four.last(),
+        ChainKind::TierClosing,
+    )
+    .expect("the wrap builds");
+    let a = level.build.artifacts.without_columns();
+    let honest = WList::entry_of_wrap(super::designb_tier::level1_tier(&build.artifacts), &a);
+    WList::check_entry(&honest).expect("the honest entry is accepted");
+    let mut root = honest.clone();
+    root.last_roots[0][0] ^= 1;
+    assert!(
+        WList::check_entry(&root).is_err(),
+        "a changed closing root accepted"
+    );
+    let mut id = honest.clone();
+    id.upper_ids[0][0] ^= 1;
+    assert!(WList::check_entry(&id).is_err(), "a changed identity accepted");
+    let mut shape = honest.clone();
+    shape.last.lfm_chunks[0][0] += 1;
+    assert!(
+        WList::check_entry(&shape).is_err(),
+        "a changed shape accepted"
     );
 }
