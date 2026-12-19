@@ -1507,7 +1507,7 @@ fn prove_range_wrap(
     for index in first..=levels::MAX_LEVELS {
         let top = plan.top_layout().total();
         let words = if w {
-            range_tier_words(plan, map.num_leaves(), 2)
+            WPlanBits::of(plan).join_words(map.num_leaves())
         } else if tier {
             range_tier_words(plan, map.num_leaves(), index)
         } else {
