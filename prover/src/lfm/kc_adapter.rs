@@ -438,4 +438,42 @@ mod tests {
             assert!(refused.is_err(), "a wrong {why} decision was lowered");
         }
     }
+
+    /// A release row is checked by address while the closed pool is unchanged (its index) and by
+    /// the pool after a change: either way a row of another pooled word is refused.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn release_row_refuses_another_words_row() {
+        let pooled = || {
+            let mut b = LfmBuilder::new().with_uniform_literals(true);
+            b.intern_release(&[11, 12, 13].map(|x| ext_word(&fee(x))));
+            b.close_pool();
+            let rows = [11, 12, 13].map(|x| b.ext_const(&fee(x)).addr().0);
+            (b, rows)
+        };
+        for changed in [false, true] {
+            // The pool changed after the close: a part's constant taken in (`resume_at`).
+            let take = |b: &mut LfmBuilder| {
+                if changed {
+                    let _ = b.seal();
+                    let at = b.next_addr() + 10;
+                    b.resume_at(at, 0, &[([7, 0, 0, 0], at - 5)]).unwrap();
+                }
+            };
+            let (mut b, rows) = pooled();
+            take(&mut b);
+            for (i, &row) in rows.iter().enumerate() {
+                let r = KcBuild::ext_const_use(&mut b, ConstUse::Release(row, fee(11 + i as u64)));
+                assert_eq!(r.addr().0, row);
+            }
+            for (row, x) in [(rows[2], 11), (rows[0], 12), (rows[1], 13)] {
+                let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let (mut b, _) = pooled();
+                    take(&mut b);
+                    let _ = KcBuild::ext_const_use(&mut b, ConstUse::Release(row, fee(x)));
+                }));
+                assert!(refused.is_err(), "{x}'s request lowered on another word's row");
+            }
+        }
+    }
 }

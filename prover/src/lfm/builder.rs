@@ -313,7 +313,24 @@ pub struct LfmBuilder {
     /// While an admitted K / C body runs: each code constant's canonical word and its row as the
     /// body's key decides it ([`Self::set_kc_codes`], each checked against the pool there); the
     /// body's code requests read these, none the pool.
-    kc_codes: Option<WordMap<[u64; 4], u64>>,
+    kc_codes: Option<KcCodes>,
+    /// The closed pool by address ([`Self::close_pool`]): the canonical word at each address from
+    /// `closed_lo` on ([`NO_WORD`] where none), so [`Self::release_row`] checks a decided row by
+    /// address. Empty when the pool is sparse; dropped on any pool change after the close.
+    closed_words: Vec<[u64; 4]>,
+    closed_lo: u64,
+}
+
+/// A slot of [`LfmBuilder::closed_words`] that holds no word: no canonical lane reaches `u64::MAX`.
+const NO_WORD: [u64; 4] = [u64::MAX; 4];
+
+/// An admitted K / C body's code rows ([`LfmBuilder::set_kc_codes`]): by word, and the rows of
+/// zero and one (most code requests) apart, read without a lookup.
+#[derive(Default)]
+struct KcCodes {
+    rows: WordMap<[u64; 4], u64>,
+    zero: Option<u64>,
+    one: Option<u64>,
 }
 
 /// Census: one constant request, its caller, its canonical word and whether it made a row.
@@ -578,6 +595,7 @@ impl LfmBuilder {
         not(feature = "blake2b-320")
     ))]
     pub(crate) fn take_const_pool(&mut self) -> WordMap<[u64; 4], Addr> {
+        self.closed_words = Vec::new();
         core::mem::take(&mut self.const_pool)
     }
 
@@ -589,6 +607,7 @@ impl LfmBuilder {
         not(feature = "blake2b-320")
     ))]
     pub(crate) fn set_const_pool(&mut self, pool: WordMap<[u64; 4], Addr>) {
+        self.closed_words = Vec::new();
         self.const_pool = pool;
     }
 
@@ -697,6 +716,7 @@ impl LfmBuilder {
                 ));
             }
             self.const_addrs.insert(addr);
+            self.closed_words = Vec::new();
             if self.const_pool.insert(value, Addr(addr)).is_some() {
                 return Err(format!("the constant at {addr} is in the pool twice"));
             }
@@ -795,7 +815,8 @@ impl LfmBuilder {
     pub(crate) fn set_kc_codes(&mut self, rows: Option<&[([u64; 4], u64)]>) {
         self.kc_codes = rows.map(|rows| {
             assert!(self.pool_closed, "code rows over an open pool");
-            rows.iter()
+            let rows: WordMap<[u64; 4], u64> = rows
+                .iter()
                 .map(|&(word, row)| {
                     assert_eq!(
                         self.const_pool.get(&word),
@@ -804,7 +825,12 @@ impl LfmBuilder {
                     );
                     (word, row)
                 })
-                .collect()
+                .collect();
+            KcCodes {
+                zero: rows.get(&[0; 4]).copied(),
+                one: rows.get(&[1, 0, 0, 0]).copied(),
+                rows,
+            }
         });
     }
 
@@ -818,9 +844,14 @@ impl LfmBuilder {
         #[cfg(test)]
         census_hook::lit_site(std::panic::Location::caller(), 0);
         let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
-        let row = *rows
-            .get(&key)
-            .unwrap_or_else(|| panic!("a code constant {key:?} outside its key's table"));
+        let held = match key {
+            [0, 0, 0, 0] => rows.zero,
+            [1, 0, 0, 0] => rows.one,
+            _ => None,
+        };
+        let row = held.or_else(|| rows.rows.get(&key).copied()).unwrap_or_else(|| {
+            panic!("a code constant {key:?} outside its key's table");
+        });
         #[cfg(test)]
         const_log(key, false);
         #[cfg(test)]
@@ -838,9 +869,17 @@ impl LfmBuilder {
         census_hook::lit_site(std::panic::Location::caller(), 0);
         let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
         assert!(self.pool_closed, "a release row over an open pool");
-        assert_eq!(
-            self.const_pool.get(&key),
-            Some(&Addr(addr)),
+        // The pool holds `key` at `addr` exactly when the closed pool's word at `addr` is `key`
+        // (one word an address, the index taken from the pool unchanged since).
+        let held = match addr
+            .checked_sub(self.closed_lo)
+            .and_then(|k| self.closed_words.get(k as usize))
+        {
+            Some(word) => *word == key,
+            None => self.const_pool.get(&key) == Some(&Addr(addr)),
+        };
+        assert!(
+            held,
             "a pooled request resolved off its decision (release row)"
         );
         #[cfg(test)]
@@ -1003,6 +1042,34 @@ impl LfmBuilder {
     pub(crate) fn close_pool(&mut self) {
         assert!(self.uniform, "a closed pool is the uniform literal form's");
         self.pool_closed = true;
+        self.index_closed_pool();
+    }
+
+    /// [`Self::closed_words`] from the pool: every word at its address, when the addresses are
+    /// dense and each holds one word; else empty (every check then reads the pool).
+    fn index_closed_pool(&mut self) {
+        self.closed_words = Vec::new();
+        self.closed_lo = 0;
+        let (Some(lo), Some(hi)) = (
+            self.const_pool.values().map(|a| a.0).min(),
+            self.const_pool.values().map(|a| a.0).max(),
+        ) else {
+            return;
+        };
+        let span = hi - lo + 1;
+        if span > 4 * self.const_pool.len() as u64 + 64 {
+            return;
+        }
+        let mut words = vec![NO_WORD; span as usize];
+        for (word, addr) in &self.const_pool {
+            let slot = &mut words[(addr.0 - lo) as usize];
+            if *slot != NO_WORD {
+                return;
+            }
+            *slot = *word;
+        }
+        self.closed_words = words;
+        self.closed_lo = lo;
     }
 
     /// A per-instance digest word (a statement id word): a fresh row under
