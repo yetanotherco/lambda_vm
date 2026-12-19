@@ -5044,6 +5044,9 @@ pub(crate) fn w_stream_wrap(
     .map(WStreamedWrap)
 }
 
+/// Where a streamed wrap's leg pieces go (each its index in the leg's arena marks).
+pub(crate) type WPieces = mpsc::Sender<(usize, Vec<super::LfmWord>)>;
+
 /// The streamed wrap proved on `build` (its early-committed prebuild): its streamed execution, or,
 /// when it did not stream, an execution over the leaf's arena. With `observed` (the wrap as a
 /// child, and where its leg's pieces go), a streamed wrap's leg pieces are sent as its prove opens
@@ -5053,7 +5056,7 @@ pub(crate) fn w_prove_streamed_wrap(
     build: Option<WlfmBuild>,
     leaf: (&WlfmChild, &WlfmProof),
     clock: Clock,
-    observed: Option<(&WlfmChild, mpsc::Sender<(usize, Vec<super::LfmWord>)>)>,
+    observed: Option<(&WlfmChild, WPieces)>,
 ) -> Result<(WlfmProof, bool), String> {
     let (program, prebuild, execution) = streamed.0;
     let build = match (build, prebuild) {
