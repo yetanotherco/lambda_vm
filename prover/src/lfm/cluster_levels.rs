@@ -14,9 +14,10 @@ use super::{
     compiler::LfmProgram,
     executor::ArenaPiece,
     last_level::{
-        CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_W, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION,
-        LastLevel, ProofCompression, TIGHT_WIRE_CODE, compression_file, compression_file_parts,
-        encode_wrap, put_group_point_sets, take_group_point_sets, wrap_stream_setting,
+        CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_W, LAST_FILE_MAGIC,
+        LAST_FILE_VERSION_COMPRESSION, LastLevel, ProofCompression, TIGHT_WIRE_CODE,
+        compression_file, compression_file_parts, encode_wrap, put_group_point_sets,
+        take_group_point_sets, wrap_stream_setting,
     },
     levels::{self, Level, LevelStop, is_last_level, level_rounds},
     merkle_cap::CapMux,
@@ -1861,8 +1862,7 @@ fn check_range_compression(
     let version = match check {
         FileCheck::TierBuild { .. }
             if w_on()
-                && file.get(LAST_FILE_MAGIC.len())
-                    == Some(&CLUSTER_COMPRESSION_FILE_VERSION_W) =>
+                && file.get(LAST_FILE_MAGIC.len()) == Some(&CLUSTER_COMPRESSION_FILE_VERSION_W) =>
         {
             CLUSTER_COMPRESSION_FILE_VERSION_W
         }
@@ -4353,7 +4353,9 @@ pub(crate) fn w_bind_catalog_root(
     b: &mut super::builder::LfmBuilder,
     roots: &[super::edsl::WrapDigest],
 ) -> Result<super::edsl::WrapDigest, String> {
-    let (first, rest) = roots.split_first().ok_or("a W join walks no catalog root")?;
+    let (first, rest) = roots
+        .split_first()
+        .ok_or("a W join walks no catalog root")?;
     for root in rest {
         for (got, want) in root.cells().iter().zip(first.cells()) {
             super::edsl::assert_word_eq(b, *got, *want);
@@ -4477,11 +4479,10 @@ pub(crate) fn w_prove(
         });
         let (early_tx, early_rx) = mpsc::sync_channel::<WlfmPrebuild>(1);
         let local_child = leaves[local_leaf].clone();
-        let mut stream = Some(
-            scope.spawn(move || {
+        let mut stream =
+            Some(scope.spawn(move || {
                 w_stream_wrap(local_child, bits, W_WRAP_PROFILE, piece_rx, early_tx)
-            }),
-        );
+            }));
         let others = scope.spawn(move || {
             (0..n)
                 .filter(|&leaf| leaf != local_leaf)
@@ -5137,7 +5138,8 @@ fn check_w_range(
     // entries (the list's digest is named by the pinned range file's rule, checked below).
     digests.extend(list.root_words());
     let file = super::designb_tier::required_range_tiers()?;
-    if file.first != 2 || file.rule != w_rule(stop, last, leaves, &list.digest, &WPlanBits::of(plan))
+    if file.first != 2
+        || file.rule != w_rule(stop, last, leaves, &list.digest, &WPlanBits::of(plan))
     {
         return Err("the range tier file is not the W chain rule's of this W list: refused".into());
     }
@@ -5254,7 +5256,11 @@ mod w_tests {
         assert_ne!(a, b, "wrap 1's round form is not in the key");
         assert_ne!(a, c, "wrap 1's absent round form is not in the key");
         assert_ne!(b, c, "two round forms of wrap 1 share a key");
-        assert_eq!(a, w_pair_key(&[shape(Some(3)), shape(Some(3))]), "the key is a function");
+        assert_eq!(
+            a,
+            w_pair_key(&[shape(Some(3)), shape(Some(3))]),
+            "the key is a function"
+        );
         let bits = WPlanBits {
             top: 12,
             child_layout: BlockLayout {
@@ -5268,15 +5274,29 @@ mod w_tests {
             rounds: Some(3),
         };
         let list = [7u8; 32];
-        let rule = |bits: &WPlanBits| w_rule(LevelStop::Levels(3), LastLevel::pinned(), 2, &list, bits);
+        let rule =
+            |bits: &WPlanBits| w_rule(LevelStop::Levels(3), LastLevel::pinned(), 2, &list, bits);
         assert_eq!(rule(&bits), rule(&bits), "the rule is a function");
         for other in [
-            WPlanBits { rounds: None, ..bits },
-            WPlanBits { greedy_lean_tail: true, ..bits },
+            WPlanBits {
+                rounds: None,
+                ..bits
+            },
+            WPlanBits {
+                greedy_lean_tail: true,
+                ..bits
+            },
             WPlanBits { top: 13, ..bits },
-            WPlanBits { cap_mux: Some(CapMux::Packed), ..bits },
+            WPlanBits {
+                cap_mux: Some(CapMux::Packed),
+                ..bits
+            },
         ] {
-            assert_ne!(rule(&bits), rule(&other), "the rule does not state {other:?}");
+            assert_ne!(
+                rule(&bits),
+                rule(&other),
+                "the rule does not state {other:?}"
+            );
         }
     }
 
@@ -5285,7 +5305,9 @@ mod w_tests {
     /// version (0x97) is refused at the header by name.
     #[test]
     fn w_is_chosen_by_the_rule_and_the_poc_version_is_refused_by_name() {
-        use crate::lfm::last_level::{CLUSTER_COMPRESSION_FILE_VERSION_W_POC, earlier_format_refusal};
+        use crate::lfm::last_level::{
+            CLUSTER_COMPRESSION_FILE_VERSION_W_POC, earlier_format_refusal,
+        };
         let bits = WPlanBits {
             top: 12,
             child_layout: BlockLayout {
@@ -5301,10 +5323,21 @@ mod w_tests {
         let stop = LevelStop::Levels(3);
         let last = LastLevel::pinned();
         assert!(is_w_rule(&w_rule(stop, last, 2, &[1u8; 32], &bits)));
-        assert!(!is_w_rule(&super::super::designb_tier::TierFile::range_rule(stop, last, 2)));
-        assert!(!is_w_rule(&WList::rule()), "the W list's rule is not a range W rule");
-        assert_ne!(CLUSTER_COMPRESSION_FILE_VERSION_W, CLUSTER_COMPRESSION_FILE_VERSION);
-        assert_ne!(CLUSTER_COMPRESSION_FILE_VERSION_W, CLUSTER_COMPRESSION_FILE_VERSION_W_POC);
+        assert!(!is_w_rule(
+            &super::super::designb_tier::TierFile::range_rule(stop, last, 2)
+        ));
+        assert!(
+            !is_w_rule(&WList::rule()),
+            "the W list's rule is not a range W rule"
+        );
+        assert_ne!(
+            CLUSTER_COMPRESSION_FILE_VERSION_W,
+            CLUSTER_COMPRESSION_FILE_VERSION
+        );
+        assert_ne!(
+            CLUSTER_COMPRESSION_FILE_VERSION_W,
+            CLUSTER_COMPRESSION_FILE_VERSION_W_POC
+        );
         assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION_W_POC, 0x97);
         assert!(earlier_format_refusal(CLUSTER_COMPRESSION_FILE_VERSION_W).is_none());
         let refusal = earlier_format_refusal(0x97).expect("the PoC version is refused by name");
