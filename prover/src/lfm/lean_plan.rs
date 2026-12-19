@@ -2064,7 +2064,9 @@ fn w_range_tier_build(
             .iter()
             .map(|leaf| {
                 wraps
-                    .get(&tier_bytes(&crate::lfm::designb_tier::level1_tier(&leaf.artifacts)))
+                    .get(&tier_bytes(&crate::lfm::designb_tier::level1_tier(
+                        &leaf.artifacts,
+                    )))
                     .cloned()
                     .ok_or("a leaf without its wrap")
             })
