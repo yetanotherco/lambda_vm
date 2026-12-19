@@ -3088,10 +3088,9 @@ pub fn range_join_census(
             join: None,
         });
     }
-    let (statement, (map, _owners), cycles) = crate::block_whir::range_statement_program(
-        program, input, &opts, &format, &options, &cuts,
-    )
-    .map_err(|e| e.to_string())?;
+    let (statement, (map, _owners), cycles) =
+        crate::block_whir::range_statement_program(program, input, &opts, &format, &options, &cuts)
+            .map_err(|e| e.to_string())?;
     let Some(map) = map else {
         return Ok(RangeJoinCensus {
             cuts,
@@ -3163,7 +3162,13 @@ pub fn range_join_ceiling(
     rows: [usize; super::compiler::NUM_CHIPS],
     chain: bool,
     key: &super::verifier_key::VerifierKey,
-) -> Result<(super::route2_key::LastShape, Option<super::designb_tier::TierEntry>), String> {
+) -> Result<
+    (
+        super::route2_key::LastShape,
+        Option<super::designb_tier::TierEntry>,
+    ),
+    String,
+> {
     let (plan, leaves) = anchor_plan(elf, anchor, topology, key)?;
     let bounds = cluster_bounds(&plan)?;
     let width = super::compiler::emit_rows(&[], 0, 0)
@@ -3187,11 +3192,7 @@ pub fn range_join_ceiling(
     if !chain {
         return Ok((tier, None));
     }
-    let child = range_wrap_child(
-        &plan,
-        &build.artifacts,
-        range_tier_words(&plan, leaves, 2),
-    );
+    let child = range_wrap_child(&plan, &build.artifacts, range_tier_words(&plan, leaves, 2));
     let entry = levels::tier_chain_from(&plan, child, 2, false, stop, last)?;
     if entry.l1 != tier {
         return Err("the ceiling chain's join tier is not the shape's".into());
@@ -3214,10 +3215,9 @@ fn anchor_plan(
     let options = BlockOptions::production();
     let program: BlockProgram<'_> = elf.into();
     let cuts = topology.resolved_cuts(program, input, &options)?;
-    let (statement, (map, _), _) = crate::block_whir::range_statement_program(
-        program, input, &opts, &format, &options, &cuts,
-    )
-    .map_err(|e| e.to_string())?;
+    let (statement, (map, _), _) =
+        crate::block_whir::range_statement_program(program, input, &opts, &format, &options, &cuts)
+            .map_err(|e| e.to_string())?;
     let map = map.ok_or("the anchor block proves as one range")?;
     let leaves = map.num_leaves();
     Ok((

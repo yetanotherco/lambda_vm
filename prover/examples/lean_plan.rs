@@ -569,12 +569,11 @@ fn main() {
                 let t = std::time::Instant::now();
                 let line = std::fs::read(input)
                     .map_err(|e| e.to_string())
-                    .and_then(|bytes| lean_plan::range_census_line(&elf, &bytes, topology, code, &vk));
+                    .and_then(|bytes| {
+                        lean_plan::range_census_line(&elf, &bytes, topology, code, &vk)
+                    });
                 match line {
-                    Ok(l) => println!(
-                        "RANGECENSUS {input} {l} s={:.2}",
-                        t.elapsed().as_secs_f64()
-                    ),
+                    Ok(l) => println!("RANGECENSUS {input} {l} s={:.2}", t.elapsed().as_secs_f64()),
                     Err(e) => println!("RANGECENSUS {input} ERROR {e}"),
                 }
             }
@@ -590,7 +589,10 @@ fn main() {
             ) {
                 println!(
                     "{}",
-                    c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
+                    c.iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
                 );
             }
         }
