@@ -3035,6 +3035,183 @@ pub(crate) fn range_tier_built(
     out.ok_or_else(|| "the range tier build wrote nothing".to_string())
 }
 
+/// ★ Design B change U on two cards, the corpus census ([`range_join_census`]): one block's cut,
+/// its leaves' rows and its range join's tier and rows by chip, nothing proved.
+pub struct RangeJoinCensus {
+    /// The cut the topology's rule gives (window ids).
+    pub cuts: Vec<usize>,
+    pub cycles: u64,
+    /// `None`: one range (the block proves on the one-card path).
+    pub join: Option<RangeJoinShape>,
+}
+
+/// The range join of [`RangeJoinCensus`].
+pub struct RangeJoinShape {
+    pub leaves: usize,
+    /// Each leaf's level-1 tier rows (committed rows of its canonical tier).
+    pub leaf_tier_rows: Vec<u64>,
+    /// The join's tier (the range tier file's key) under the process's range tier file: natural
+    /// when `LAMBDA_DESIGNB_RANGE_TIERS` is unset, else the covered one (padded) or a refusal.
+    pub tier: super::route2_key::LastShape,
+    /// The join program's rows by chip (a ceiling's input).
+    pub rows: [usize; super::compiler::NUM_CHIPS],
+}
+
+/// ★ Design B change U on two cards: the census of one block `input` under the release topology
+/// `topology` (its cut rule, window size and machine count) and `compression`: the cut the
+/// coordinator takes ([`Topology::resolved_cuts`]), the range statement and leaf map its ranges
+/// assemble ([`crate::block_whir::range_statement_program`], no commit), each leaf's program and
+/// shape and the join's as the verifier derives them (shape-only builds, the canonical tier rule).
+#[cfg(not(feature = "blake2b-320"))]
+pub fn range_join_census(
+    elf: &[u8],
+    input: &[u8],
+    topology: &std::path::Path,
+    compression: ProofCompression,
+) -> Result<RangeJoinCensus, String> {
+    let topology = Topology::read(topology).map_err(|e| e.to_string())?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    crate::zf_format::ZfFormat::install(format.zf)?;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    let options = BlockOptions::production();
+    let program: BlockProgram<'_> = elf.into();
+    let cuts = topology.resolved_cuts(program, input, &options)?;
+    if cuts.is_empty() {
+        return Ok(RangeJoinCensus {
+            cuts,
+            cycles: 0,
+            join: None,
+        });
+    }
+    let (statement, (map, _owners), cycles) = crate::block_whir::range_statement_program(
+        program, input, &opts, &format, &options, &cuts,
+    )
+    .map_err(|e| e.to_string())?;
+    let Some(map) = map else {
+        return Ok(RangeJoinCensus {
+            cuts,
+            cycles,
+            join: None,
+        });
+    };
+    let plan = cluster_plan(elf, &opts, &format, statement.view(), None, Some(&map))?;
+    let bounds = cluster_bounds(&plan)?;
+    let rounds = level_rounds(&plan);
+    let mut children = Vec::with_capacity(map.num_leaves());
+    let mut leaf_tier_rows = Vec::with_capacity(map.num_leaves());
+    for leaf in 0..map.num_leaves() {
+        let program = plan.leaf_program(leaf)?;
+        let rows = super::wlfm::ProgramRows::of(&program);
+        drop(program);
+        let build = levels::build_level_shape(
+            &rows,
+            rounds,
+            (LevelStop::DEFAULT, 1),
+            LastLevel::pinned(),
+            Some(bounds.leaves[leaf]),
+        )?;
+        leaf_tier_rows.push(super::designb_tier::tier_rows(
+            &super::designb_tier::level1_tier(&build.artifacts),
+        ));
+        children.push(leaf_child(&plan, &build));
+    }
+    let program = join_program(&children, &plan.child_layout())?;
+    let rows = super::wlfm::ProgramRows::of(&program);
+    drop(program);
+    let build = levels::build_level_shape(
+        &rows,
+        rounds,
+        (compression.stop(), 2),
+        compression.last(),
+        Some(bounds.join),
+    )?;
+    Ok(RangeJoinCensus {
+        cuts,
+        cycles,
+        join: Some(RangeJoinShape {
+            leaves: map.num_leaves(),
+            leaf_tier_rows,
+            tier: super::designb_tier::level1_tier(&build.artifacts),
+            rows: rows.real,
+        }),
+    })
+}
+
+/// ★ Design B change U on two cards, a ceiling of the range tier file: the entry (the chain above
+/// the join, built on the host as [`range_tier_built`] builds it) of a join with rows by chip
+/// `rows` over `leaves` leaves, its shape on `anchor`'s plan (the census block of
+/// [`range_join_census`]; the plan gives the round form, and under change U no upper level reads
+/// the join's identity or its bound statement).
+#[cfg(not(feature = "blake2b-320"))]
+pub fn range_join_ceiling(
+    elf: &[u8],
+    anchor: &[u8],
+    topology: &std::path::Path,
+    compression: ProofCompression,
+    rows: [usize; super::compiler::NUM_CHIPS],
+    chain: bool,
+) -> Result<(super::route2_key::LastShape, Option<super::designb_tier::TierEntry>), String> {
+    let (plan, leaves) = anchor_plan(elf, anchor, topology)?;
+    let bounds = cluster_bounds(&plan)?;
+    let width = super::compiler::emit_rows(&[], 0, 0)
+        .into_array()
+        .map(|b| b.width);
+    let program_rows = super::wlfm::ProgramRows {
+        greedy_lean_tail: false,
+        lean_tail: levels::level_lean_tail(2),
+        real: rows,
+        width,
+    };
+    let (stop, last) = (compression.stop(), compression.last());
+    let build = levels::build_level_shape(
+        &program_rows,
+        level_rounds(&plan),
+        (stop, 2),
+        last,
+        Some(bounds.join),
+    )?;
+    let tier = super::designb_tier::level1_tier(&build.artifacts);
+    if !chain {
+        return Ok((tier, None));
+    }
+    let child = range_wrap_child(
+        &plan,
+        &build.artifacts,
+        range_tier_words(&plan, leaves, 2),
+    );
+    let entry = levels::tier_chain_from(&plan, child, 2, false, stop, last)?;
+    if entry.l1 != tier {
+        return Err("the ceiling chain's join tier is not the shape's".into());
+    }
+    Ok((tier, Some(entry)))
+}
+
+/// The census plan of block `input` (a block of two or more ranges) and its leaf count.
+#[cfg(not(feature = "blake2b-320"))]
+fn anchor_plan(
+    elf: &[u8],
+    input: &[u8],
+    topology: &std::path::Path,
+) -> Result<(WhirBlockPlan, usize), String> {
+    let topology = Topology::read(topology).map_err(|e| e.to_string())?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    crate::zf_format::ZfFormat::install(format.zf)?;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    let options = BlockOptions::production();
+    let program: BlockProgram<'_> = elf.into();
+    let cuts = topology.resolved_cuts(program, input, &options)?;
+    let (statement, (map, _), _) = crate::block_whir::range_statement_program(
+        program, input, &opts, &format, &options, &cuts,
+    )
+    .map_err(|e| e.to_string())?;
+    let map = map.ok_or("the anchor block proves as one range")?;
+    let leaves = map.num_leaves();
+    Ok((
+        cluster_plan(elf, &opts, &format, statement.view(), None, Some(&map))?,
+        leaves,
+    ))
+}
+
 #[cfg(test)]
 thread_local! {
     /// Join chains this thread derived for the verifier.

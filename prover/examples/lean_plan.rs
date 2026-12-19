@@ -553,6 +553,102 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        Some("rangecensus") => {
+            // `lean_plan rangecensus <elf> <topology> <compression> <input>...`: design B change U on
+            // two cards, each block's cut, leaves and range join tier under the release topology,
+            // nothing proved (a change-U build, feature tier-key).
+            let elf = std::fs::read(&args[2]).expect("the ELF reads");
+            let topology = std::path::Path::new(&args[3]);
+            let code: u8 = args[4].parse().expect("a compression code");
+            for input in &args[5..] {
+                let t = std::time::Instant::now();
+                let line = std::fs::read(input)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| lean_plan::range_census_line(&elf, &bytes, topology, code));
+                match line {
+                    Ok(l) => println!(
+                        "RANGECENSUS {input} {l} s={:.2}",
+                        t.elapsed().as_secs_f64()
+                    ),
+                    Err(e) => println!("RANGECENSUS {input} ERROR {e}"),
+                }
+            }
+        }
+        Some("rangeceilrows") => {
+            // `lean_plan rangeceilrows <rungs> <step> <rows file>`: the ceiling candidates (rows by
+            // chip, one a line) of the join rows in <rows file> (one `a,b,..` a line).
+            let rows = read_rows(&args[4]);
+            for c in lean_plan::TierBuilder::ceiling_candidates(
+                &rows,
+                args[2].parse().expect("rungs"),
+                args[3].parse().expect("step"),
+            ) {
+                println!(
+                    "{}",
+                    c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
+                );
+            }
+        }
+        Some("rangerows") => {
+            // `lean_plan rangerows <elf> <topology> <anchor input> <compression> <leaves> <rows file>
+            // all -`: each line's join tier on the anchor's plan, under LAMBDA_DESIGNB_RANGE_TIERS
+            // when set (covered or refused). `... <index> <out dir>`: line <index>'s chain built, a
+            // one-entry range tier file <out dir>/c<index>.tiers.
+            let elf = std::fs::read(&args[2]).expect("the ELF reads");
+            let topology = std::path::Path::new(&args[3]);
+            let anchor = std::fs::read(&args[4]).expect("the anchor input reads");
+            let code: u8 = args[5].parse().expect("a compression code");
+            let leaves: usize = args[6].parse().expect("a leaf count");
+            let rows = read_rows(&args[7]);
+            let one = |i: usize, chain: bool| {
+                lean_plan::range_join_tier_of_rows(
+                    &elf, &anchor, topology, code, rows[i], leaves, chain,
+                )
+            };
+            if args[8] == "all" {
+                for i in 0..rows.len() {
+                    match one(i, false) {
+                        Ok((r, hex, _)) => println!("RANGEROWS {i} tier_rows={r} tier={hex}"),
+                        Err(e) => println!("RANGEROWS {i} REFUSED {e}"),
+                    }
+                }
+                return;
+            }
+            let i: usize = args[8].parse().expect("an index");
+            let t = std::time::Instant::now();
+            match one(i, true) {
+                Ok((r, _, Some(file))) => {
+                    let dir = std::path::Path::new(&args[9]);
+                    std::fs::create_dir_all(dir).expect("the out dir");
+                    std::fs::write(dir.join(format!("c{i}.tiers")), &file).expect("writes");
+                    println!(
+                        "RANGECEIL {i} tier_rows={r} s={:.1}",
+                        t.elapsed().as_secs_f64()
+                    );
+                }
+                Ok(_) => println!("RANGECEIL {i} ERROR no chain"),
+                Err(e) => println!("RANGECEIL {i} ERROR {e}"),
+            }
+        }
+        Some("rangecovfile") => {
+            // `lean_plan rangecovfile <compression> <leaves> <out> <tier hex file>`: a COVERAGE-ONLY
+            // range tier file (placeholder chains; never pinned) for the census's cover check.
+            let tiers: Vec<String> = std::fs::read_to_string(&args[5])
+                .expect("the tiers read")
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect();
+            let out = lean_plan::range_coverage_file(
+                &tiers,
+                args[3].parse().expect("a leaf count"),
+                args[2].parse().expect("a compression code"),
+            )
+            .expect("the coverage file");
+            std::fs::write(&args[4], &out).expect("writes");
+            println!("RANGECOVFILE tiers {} bytes {}", tiers.len(), out.len());
+        }
         Some("rangetamper") => {
             // `lean_plan rangetamper <verifier key> <elf> <range proof> <range tiers in> <mode> <out>`.
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
@@ -638,4 +734,23 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// Rows by chip, one `a,b,..` (or `[a, b, ..]`) a line.
+fn read_rows(path: &str) -> Vec<[usize; 13]> {
+    std::fs::read_to_string(path)
+        .expect("the rows read")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v: Vec<usize> = l
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(',')
+                .map(|x| x.trim().parse().expect("a row count"))
+                .collect();
+            v.try_into().expect("13 chips a line")
+        })
+        .collect()
 }
