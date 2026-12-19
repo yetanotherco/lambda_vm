@@ -16,6 +16,7 @@
 use super::super::{
     Item, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip, piece_sums,
 };
+use super::super::verify::{Facts, Prog, covers, prog};
 use super::*;
 
 /// Interface word indices: first address, B3L rows, B2L rows, front end, label; then the
@@ -45,6 +46,8 @@ pub(crate) struct Prep {
     max_b2: u64,
     max_front: u64,
     pub(crate) leaves: usize,
+    /// The record's memory premises: its own structure checked, what each instance checks.
+    prem: PremPlan,
 }
 
 /// A recipe's payload range over a run of `count` repeats, or `None` when it leaves `[0, 2^64)`
@@ -58,8 +61,13 @@ fn payload_range(x: u64, d: i64, count: u32) -> Option<(u64, u64)> {
 }
 
 impl Prep {
-    /// `rec`'s structure under the ROM `rom`: every template held, its word count the run's.
-    pub(crate) fn of(rec: &GroupRec, rom: &HashMap<u128, Arc<Body>>) -> Result<Self, String> {
+    /// `rec`'s structure under the ROM `rom`: every template held, its word count the run's; its
+    /// memory premises by `facts` ([`PremPlan::of`]).
+    pub(crate) fn of(
+        rec: &GroupRec,
+        rom: &HashMap<u128, Arc<Body>>,
+        facts: &HashMap<u128, Facts>,
+    ) -> Result<Self, String> {
         let br = body_runs(
             rec.runs
                 .iter()
@@ -166,7 +174,294 @@ impl Prep {
             max_b2,
             max_front,
             leaves,
+            prem: PremPlan::of(rec, facts)?,
         })
+    }
+}
+
+/// ★ A record's memory premises (Fable G3: with send counts as witness, a cell two rows send, a
+/// send at the sink, or a read with no writer lets a prover pick the value a read receives),
+/// split by what decides them. Every address a leaf writes is `Own` (the group's first address
+/// `f` plus an offset), so the record decides, once:
+/// * one writer an address INSIDE the group: its leaves' write extents, in leaf order, tile
+///   upwards without overlap (relative to `f`);
+/// * every `Own` read (an address at or past `f`) lies inside the writes of the record's leaves
+///   before it (an address at or past `f` has no other writer: the writes before the group end at
+///   or below `f`);
+/// * no leaf writes from a base that is not `Own` (`Val(0)` = the sink), no read takes a literal
+///   lane.
+///
+/// Each instance then checks, at its interface ([`check_premises_v2`]): its first write at or
+/// past the frontier of the writes before it and not at the sink (`f + first`), and each of its
+/// outside reads (`Carried` / `Answer` cells, `FrontEnd`, `Val`, `B3` / `B2`, `Aff` words),
+/// resolved: not at the sink, below `f`, inside the writes before the group.
+pub(crate) struct PremPlan {
+    /// The first write's offset and the end of the last write, relative to `f`; `None`: the
+    /// record writes nothing.
+    span: Option<(u64, u64)>,
+    /// The record's writes, relative to `f`, touching single intervals joined.
+    progs: Vec<Prog>,
+    /// Reads below the group: (leaf in the record, recipe, stride, repeats, length).
+    outside: Vec<(u32, Rc, i64, u32, u64)>,
+    /// `Own` reads checked repeat by repeat (a report).
+    pub(crate) one_by_one: usize,
+}
+
+/// `p` after `progs`, joined to the last one when both are single intervals that touch.
+fn push_prog(progs: &mut Vec<Prog>, p: Prog) {
+    if let Some(last) = progs.last_mut()
+        && last.3 == 1
+        && p.3 == 1
+        && last.0 + last.1 == p.0
+    {
+        last.1 += p.1;
+        last.2 += p.2;
+        return;
+    }
+    progs.push(p);
+}
+
+impl PremPlan {
+    /// The record's own premises, refused by name (leaf indices inside the record).
+    pub(crate) fn of(rec: &GroupRec, facts: &HashMap<u128, Facts>) -> Result<Self, String> {
+        let w0 = super::super::W_EXT0 as usize;
+        let wl = super::super::W_LOCAL as usize;
+        let mut progs: Vec<Prog> = Vec::new();
+        let mut end = 0u64;
+        let mut first: Option<u64> = None;
+        let mut outside = Vec::new();
+        let mut one = 0usize;
+        let mut leaf = 0u32;
+        for run in &rec.runs {
+            let f = facts
+                .get(&run.body)
+                .ok_or_else(|| format!("record leaf {leaf}'s template {:032x} has no facts", run.body))?;
+            if run.base.len() < w0 + f.ext_len.len() || run.stride.len() != run.base.len() {
+                return Err(format!("record leaf {leaf} has too few words"));
+            }
+            let n = u64::from(run.count);
+            if n == 0 {
+                return Err(format!("record leaf {leaf}: a run of no leaves"));
+            }
+            // The run's writes: leaf q writes [o + q·d, + span).
+            let own: Option<(u64, u64)> = if f.span > 0 {
+                match (run.base[wl], run.stride[wl]) {
+                    (Rc::Own(o), d) => {
+                        if n > 1 && (d < 0 || (d as u64) < f.span) {
+                            return Err(format!(
+                                "record leaf {}: its writes overlap the previous leaf's (one \
+                                 writer an address)",
+                                leaf + 1
+                            ));
+                        }
+                        Some((o, if n > 1 { d as u64 } else { f.span }))
+                    }
+                    (Rc::Val(0), _) => {
+                        return Err(format!("record leaf {leaf} writes the sink (address 0)"));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "record leaf {leaf}'s write base is not the group's own address"
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            // Repeat q's own writes before it, from the run's base (`own_end`, as the entries'
+            // premises): contiguous `[o, o + q·span)`, else q intervals.
+            let own_end = |q: u64, lo: u64| -> Option<u64> {
+                let (o, d) = own?;
+                if q == 0 || lo < o {
+                    return None;
+                }
+                if d == f.span {
+                    let e = o + q * f.span;
+                    return (lo < e).then_some(e);
+                }
+                let p = (lo - o) / d;
+                let at = o + p * d;
+                (p < q && lo < at + f.span).then_some(at + f.span)
+            };
+            let covered = |q: u64, lo: u64, hi: u64| -> bool {
+                match own {
+                    Some((o, _)) if q > 0 && hi > o => {
+                        if lo >= o {
+                            own_end(q, lo).is_some_and(|e| hi <= e)
+                        } else {
+                            covers(&progs, lo, o) && own_end(q, o).is_some_and(|e| hi <= e)
+                        }
+                    }
+                    _ => covers(&progs, lo, hi),
+                }
+            };
+            // The reads, before each leaf's own writes.
+            for (k, &len) in f.ext_len.iter().enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                let (x, d) = (run.base[w0 + k], run.stride[w0 + k]);
+                match x {
+                    Rc::Own(o) => {
+                        let (lo, top) = payload_range(o, d, run.count).ok_or_else(|| {
+                            format!("record leaf {leaf}: a read leaves [0, 2^64)")
+                        })?;
+                        // Every repeat inside the writes before the run: one check.
+                        if top.checked_add(len).is_some_and(|t| covers(&progs, lo, t)) {
+                            continue;
+                        }
+                        one += run.count as usize;
+                        for q in 0..n {
+                            let a = (i128::from(o) + i128::from(d) * i128::from(q)) as u64;
+                            if !a.checked_add(len).is_some_and(|hi| covered(q, a, hi)) {
+                                return Err(format!(
+                                    "record leaf {} reads its group's +{a}..+{len}, which no \
+                                     leaf before it writes (a read needs its one writer)",
+                                    leaf as u64 + q
+                                ));
+                            }
+                        }
+                    }
+                    Rc::Slot(_) => {
+                        return Err(format!("record leaf {leaf} reads at a literal lane"));
+                    }
+                    other => outside.push((leaf, other, d, run.count, len)),
+                }
+            }
+            if let Some((o, d)) = own {
+                if o < end {
+                    return Err(format!(
+                        "record leaf {leaf} writes from +{o}, inside the +{end} its group's leaves \
+                         before it wrote (one writer an address)"
+                    ));
+                }
+                end = (n - 1)
+                    .checked_mul(d)
+                    .and_then(|x| x.checked_add(o))
+                    .and_then(|x| x.checked_add(f.span))
+                    .ok_or_else(|| format!("record leaf {leaf}'s writes overflow"))?;
+                first.get_or_insert(o);
+                push_prog(&mut progs, prog(o, d, f.span, n));
+            }
+            leaf += run.count;
+        }
+        Ok(PremPlan {
+            span: first.map(|a| (a, end)),
+            progs,
+            outside,
+            one_by_one: one,
+        })
+    }
+}
+
+/// ★ Level 1's memory premises under the units: the front's entries, every unit at its
+/// interface (its record's own premises were checked when its structure was made,
+/// [`PremPlan`]), the tail's entries, in program order against the writes before each.
+/// Returns the reads checked repeat by repeat (entries' and records').
+pub(crate) fn check_premises_v2(key: &super::super::verify::ReleaseKey, v: &V2) -> Result<usize, String> {
+    let parts = v.parts.as_ref().ok_or("the units hold no walk")?;
+    let mut progs: Vec<Prog> = Vec::new();
+    let mut end = 0u64;
+    let mut one = super::super::verify::premises_entries(
+        key,
+        &v.entries[..v.n_front],
+        &mut progs,
+        &mut end,
+    )?;
+    // The units' writes, in program order (each its record's, moved by its first address).
+    let mut before: Vec<usize> = Vec::with_capacity(v.preps.len());
+    let mut first_leaf: Vec<usize> = Vec::with_capacity(v.preps.len());
+    let mut at = parts.front.len();
+    for (g, p) in parts.groups.iter().zip(&v.preps) {
+        before.push(progs.len());
+        first_leaf.push(at);
+        at += p.leaves;
+        let Some((first, rel_end)) = p.prem.span else {
+            continue;
+        };
+        let base = g.f.checked_add(first).ok_or("design B verify: a unit's writes overflow")?;
+        let i = first_leaf.last().copied().unwrap_or(0);
+        if base == 0 {
+            return Err(format!(
+                "design B verify: unit at leaf {i} writes the sink (address 0): refused"
+            ));
+        }
+        if base < end {
+            return Err(format!(
+                "design B verify: unit at leaf {i} writes from {base}, inside the {end} addresses \
+                 the leaves before it wrote (refused: one writer an address)"
+            ));
+        }
+        end = g
+            .f
+            .checked_add(rel_end)
+            .ok_or("design B verify: a unit's writes overflow")?;
+        for &(a, st, sp, c) in &p.prem.progs {
+            push_prog(&mut progs, (a + g.f, st, sp, c));
+        }
+    }
+    // The units' outside reads, at their interfaces, every unit in parallel.
+    let front_end = parts.front_end;
+    let progs_ref: &[Prog] = &progs;
+    let reads: usize = parts
+        .groups
+        .par_iter()
+        .zip(&v.preps)
+        .zip(before.par_iter().zip(&first_leaf))
+        .map(|((g, p), (&k, &i0))| -> Result<usize, String> {
+            let pre = &progs_ref[..k];
+            let mut n_reads = 0usize;
+            for &(leaf, x, d, count, len) in &p.prem.outside {
+                let reps = if d == 0 { 1 } else { count };
+                n_reads += reps as usize;
+                for q in 0..reps {
+                    let i = i0 + leaf as usize + q as usize;
+                    let a = outside_addr(g, front_end, x, d, q).ok_or_else(|| {
+                        format!("design B verify: leaf {i}'s read does not resolve: refused")
+                    })?;
+                    let ok = a != 0
+                        && a.checked_add(len)
+                            .is_some_and(|hi| hi <= g.f && covers(pre, a, hi));
+                    if !ok {
+                        return Err(format!(
+                            "design B verify: leaf {i} reads addresses {a}..+{len}, which no leaf \
+                             before it writes (refused: a read needs its one writer)"
+                        ));
+                    }
+                }
+            }
+            Ok(n_reads)
+        })
+        .try_reduce(|| 0, |a, b| Ok(a + b))?;
+    let _ = reads;
+    one += v.preps.iter().map(|p| p.prem.one_by_one).sum::<usize>();
+    one += super::super::verify::premises_entries(
+        key,
+        &v.entries[v.n_front..],
+        &mut progs,
+        &mut end,
+    )?;
+    Ok(one)
+}
+
+/// The address an outside read word `x` (stride `d`) names at repeat `q` of a group at its
+/// interface, exact in `[0, 2^64)`; `None` when it does not resolve.
+fn outside_addr(g: &GroupPart, front_end: u64, x: Rc, d: i64, q: u32) -> Option<u64> {
+    let step = i128::from(d) * i128::from(q);
+    let word = |v: i128| u64::try_from(v).ok();
+    let arg = |v: &[u64], i: u32| -> Option<u64> {
+        let ix = usize::try_from(i128::from(i) + step).ok()?;
+        v.get(ix).copied()
+    };
+    match x {
+        Rc::Carried(i) => arg(&g.args.carried, i),
+        Rc::Answer(i) => arg(&g.args.answers, i),
+        Rc::FrontEnd(o) => word(i128::from(front_end) - (i128::from(o) + step)),
+        Rc::Val(v) => word(i128::from(v) + step),
+        Rc::B3(o) => word(i128::from(g.b3) + i128::from(o) + step),
+        Rc::B2(o) => word(i128::from(g.b2) + i128::from(o) + step),
+        Rc::Aff(b, sl) if d == 0 => Some(canon(&(FE::from(b) + FE::from(sl) * FE::from(g.args.label)))),
+        _ => None,
     }
 }
 
@@ -558,7 +853,10 @@ fn accumulate(
 pub(crate) struct V2 {
     /// Per unit: its record.
     pub(crate) recs: Vec<Arc<GroupRec>>,
+    /// The front's entries, then the tail's.
     pub(crate) entries: Vec<Entry>,
+    /// How many of `entries` are the front's.
+    pub(crate) n_front: usize,
     pub(crate) items: Vec<Item>,
     /// Per unit: its record's structure (shared by the instances of one record).
     pub(crate) preps: Vec<Arc<Prep>>,
@@ -574,6 +872,88 @@ impl V2 {
     pub(crate) fn walk_entries(&self, workers: usize) -> Result<Vec<Entry>, String> {
         let parts = self.parts.as_ref().ok_or("the units hold no walk")?;
         super::entries_of_parts(parts, workers).map(|x| x.0)
+    }
+
+    /// The units' rows by chip and leaves, and their records' templates (each record's once).
+    pub(crate) fn unit_totals(&self) -> ([u64; NUM_CHIPS], usize, Vec<u128>) {
+        let mut t = [0u64; NUM_CHIPS];
+        let mut n = 0usize;
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut ids: Vec<u128> = Vec::new();
+        for p in &self.preps {
+            for c in 0..NUM_CHIPS {
+                t[c] = t[c].saturating_add(p.rows[c]);
+            }
+            n += p.leaves;
+            if seen.insert(Arc::as_ptr(p) as usize) {
+                ids.extend(p.bruns.iter().map(|b| b.0));
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        (t, n, ids)
+    }
+
+    /// The leaves holding B3L rows, in program order, as entries: the front's and the tail's
+    /// as they are; each unit's runs of such a template at its interface, a run whose recipes
+    /// all resolve affinely as one entry ([`super::resolve_run`]), else leaf by leaf
+    /// ([`super::leaf_words`], its literal lanes from the run's first lane).
+    pub(crate) fn b3l_entries(&self, rom: &HashMap<u128, Arc<Body>>) -> Result<Vec<Entry>, String> {
+        let parts = self.parts.as_ref().ok_or("the units hold no walk")?;
+        let b3 = compiler::chip::B3L;
+        let has = |h: &u128| rom.get(h).is_some_and(|b| b.rows[b3] > 0);
+        let copy = |e: &Entry| Entry {
+            body: e.body,
+            first_seg: e.first_seg,
+            count: e.count,
+            seg_stride: e.seg_stride,
+            base: e.base.clone(),
+            stride: e.stride.clone(),
+        };
+        let mut out: Vec<Entry> = self.entries[..self.n_front]
+            .iter()
+            .filter(|e| has(&e.body))
+            .map(copy)
+            .collect();
+        let mut leaf = parts.front.len();
+        let (mut base, mut stride) = (Vec::new(), Vec::new());
+        for (g, p) in parts.groups.iter().zip(&self.preps) {
+            let slots = g.slots();
+            let mut at = leaf;
+            for (ri, run) in g.rec.runs.iter().enumerate() {
+                if has(&run.body) {
+                    if resolve_run(run, g, parts.front_end, &mut base, &mut stride)? {
+                        out.push(Entry {
+                            body: run.body,
+                            first_seg: at,
+                            count: run.count,
+                            seg_stride: 1,
+                            base: base.clone(),
+                            stride: stride.clone(),
+                        });
+                    } else {
+                        let (_, slot0, spl) = p.rinfo[ri];
+                        for q in 0..run.count {
+                            let mut cur = slot0 + q as usize * spl as usize;
+                            let mut w = Vec::with_capacity(run.base.len());
+                            leaf_words(run, i64::from(q), g, parts.front_end, slots, &mut cur, &mut w)?;
+                            out.push(Entry {
+                                body: run.body,
+                                first_seg: at + q as usize,
+                                count: 1,
+                                seg_stride: 1,
+                                stride: vec![0; w.len()],
+                                base: w,
+                            });
+                        }
+                    }
+                }
+                at += run.count as usize;
+            }
+            leaf += p.leaves;
+        }
+        out.extend(self.entries[self.n_front..].iter().filter(|e| has(&e.body)).map(copy));
+        Ok(out)
     }
 
     /// Level 1's rows by chip over the units and the front's and tail's entries (checked).
@@ -632,6 +1012,7 @@ pub(crate) type PrepCache = Mutex<HashMap<usize, (Arc<GroupRec>, Arc<Prep>)>>;
 pub(crate) fn v2_of(
     parts: &WalkParts,
     rom: &HashMap<u128, Arc<Body>>,
+    facts: &HashMap<u128, Facts>,
     cache: &PrepCache,
 ) -> Result<V2, String> {
     let preps: Vec<Arc<Prep>> = parts
@@ -645,7 +1026,7 @@ pub(crate) fn v2_of(
             {
                 return Ok(Arc::clone(p));
             }
-            let p = Arc::new(Prep::of(&g.rec, rom)?);
+            let p = Arc::new(Prep::of(&g.rec, rom, facts)?);
             Ok(p)
         })
         .collect::<Result<_, String>>()?;
@@ -678,6 +1059,7 @@ pub(crate) fn v2_of(
         }
         items.push(item_of(e, i));
     }
+    let n_front = entries.len();
     let mut leaves = parts.front.len();
     for (u, p) in preps.iter().enumerate() {
         items.push(Item {
@@ -711,6 +1093,7 @@ pub(crate) fn v2_of(
     Ok(V2 {
         recs: parts.groups.iter().map(|g| Arc::clone(&g.rec)).collect(),
         entries,
+        n_front,
         items,
         preps,
         ifaces,
@@ -946,6 +1329,7 @@ mod tests {
         let memo: Memo = Mutex::new(held);
         let scratch = Mutex::new(Vec::new());
         let cache: PrepCache = Mutex::new(HashMap::new());
+        let facts: HashMap<u128, Facts> = romv.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
@@ -1006,7 +1390,7 @@ mod tests {
                     let lay1_ms = t.elapsed().as_secs_f64() * 1e3;
                     // Version 2: units, the layout, the unit evaluation.
                     let t = Instant::now();
-                    let v = v2_of(&parts, &romv, &cache).expect("v2");
+                    let v = v2_of(&parts, &romv, &facts, &cache).expect("v2");
                     let units_ms = t.elapsed().as_secs_f64() * 1e3;
                     let t = Instant::now();
                     let pages2: Vec<Vec<Page>> = (0..NUM_CHIPS)
@@ -1200,6 +1584,194 @@ mod tests {
             "L3 VERDICT: {eq_n} chips EQUAL, {diff_n} DIFFER, {unit_bad} blocks with units differing"
         );
         assert_eq!(diff_n + unit_bad, 0);
+    }
+
+    /// A one-row body of chip 0 with `cells` (constant, word), `n_words` words, no value slot.
+    fn body1(cells: &[(u64, u32)], n_words: u32) -> Body {
+        let mut rows = [0u32; NUM_CHIPS];
+        let mut width = [0usize; NUM_CHIPS];
+        let mut cst: [Vec<FE>; NUM_CHIPS] = Default::default();
+        let mut word: [Vec<u32>; NUM_CHIPS] = Default::default();
+        rows[0] = 1;
+        width[0] = cells.len();
+        cst[0] = cells.iter().map(|c| FE::from(c.0)).collect();
+        word[0] = cells.iter().map(|c| c.1).collect();
+        Body {
+            rows,
+            width,
+            cst,
+            word,
+            n_words,
+            val0: n_words,
+            n_instrs: 1,
+            label: "test",
+        }
+    }
+
+    const WB: u128 = 11; // writes [base, base + 2)
+    const RB: u128 = 12; // reads word 3 for 2 cells, writes [base, base + 1)
+
+    fn key2() -> super::super::super::verify::ReleaseKey {
+        let mut rom = HashMap::new();
+        rom.insert(WB, Arc::new(body1(&[(0, 0), (1, 0)], 3)));
+        rom.insert(RB, Arc::new(body1(&[(0, 3), (1, 3), (0, 0)], 4)));
+        let facts = rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
+        super::super::super::verify::ReleaseKey {
+            rom,
+            facts,
+            file_digest: [0; 32],
+            path: "test".into(),
+        }
+    }
+
+    fn run(body: u128, count: u32, base: Vec<Rc>, stride: Vec<i64>) -> Run {
+        Run {
+            body,
+            count,
+            base,
+            stride,
+        }
+    }
+
+    fn rec(runs: Vec<Run>) -> GroupRec {
+        GroupRec {
+            runs,
+            slots: Vec::new(),
+            addrs: 0,
+            b3: 0,
+            b2: 0,
+            outputs: Vec::new(),
+            unread: Vec::new(),
+            front_reads: Vec::new(),
+            label: 0,
+            label_fixed: true,
+        }
+    }
+
+    /// A walk: the front writes [1, 3) (one WB leaf); one group of `rec` at `f` reading the
+    /// carried cells `carried`; no tail.
+    fn walk(rec: GroupRec, f: u64, carried: Vec<u64>) -> WalkParts {
+        let mut front = Flat::default();
+        front.push(WB, &[1, 0, 0]);
+        WalkParts {
+            front,
+            groups: vec![GroupPart {
+                rec: Arc::new(rec),
+                args: Args {
+                    label: 0,
+                    carried,
+                    answers: Vec::new(),
+                    hinted_end: 0,
+                },
+                cap: None,
+                f,
+                b3: 0,
+                b2: 0,
+            }],
+            tail: Flat::default(),
+            front_end: 3,
+        }
+    }
+
+    fn premises(rec: GroupRec, f: u64, carried: Vec<u64>) -> Result<usize, String> {
+        let k = key2();
+        let parts = walk(rec, f, carried);
+        let cache: PrepCache = Mutex::new(HashMap::new());
+        let mut v = v2_of(&parts, &k.rom, &k.facts, &cache)?;
+        v.parts = Some(parts);
+        check_premises_v2(&k, &v)
+    }
+
+    /// An honest group: WB x2 at +0 stride 2 (writes [f, f + 4)), then RB reading its own +0..+2
+    /// and RB reading the carried cell (the front's [1, 3)).
+    fn honest() -> GroupRec {
+        rec(vec![
+            run(WB, 2, vec![Rc::Own(0), Rc::B3(0), Rc::B2(0)], vec![2, 0, 0]),
+            run(RB, 1, vec![Rc::Own(4), Rc::B3(0), Rc::B2(0), Rc::Own(0)], vec![0; 4]),
+            run(RB, 1, vec![Rc::Own(5), Rc::B3(0), Rc::B2(0), Rc::Carried(0)], vec![0; 4]),
+        ])
+    }
+
+    /// Change L3, item 5a: the units' premises (a record's own structure once, each instance at
+    /// its interface) accept an honest walk and refuse each fault by name.
+    #[test]
+    fn unit_premises_refuse_each_fault() {
+        premises(honest(), 3, vec![1]).expect("an honest walk");
+        // Instance: the group's first write inside the front's writes (f = 2 < 3).
+        let e = premises(honest(), 2, vec![1]).unwrap_err();
+        assert!(e.contains("one writer an address"), "{e}");
+        // Instance: at the sink (the front then writes past it: one writer refuses first, so
+        // a group with no front writes before it).
+        let e = premises(honest(), 0, vec![1]).unwrap_err();
+        assert!(e.contains("sink") || e.contains("one writer"), "{e}");
+        // Instance: a carried read past what the front wrote ([2, 4): 3 is the group's own).
+        let e = premises(honest(), 3, vec![2]).unwrap_err();
+        assert!(e.contains("which no leaf before it writes"), "{e}");
+        // Instance: a carried read at the sink.
+        let e = premises(honest(), 3, vec![0]).unwrap_err();
+        assert!(e.contains("which no leaf before it writes"), "{e}");
+        // Instance: a carried cell the arguments do not hold.
+        let e = premises(honest(), 3, Vec::new()).unwrap_err();
+        assert!(e.contains("argument") || e.contains("does not resolve"), "{e}");
+        // Record: an own read before its writer (+4..+6 read first).
+        let mut r = honest();
+        r.runs.swap(0, 1);
+        let e = premises(r, 3, vec![1]).unwrap_err();
+        assert!(e.contains("which no leaf before it writes"), "{e}");
+        // Record: overlapping writes (stride 1 under a span of 2).
+        let mut r = honest();
+        r.runs[0].stride[0] = 1;
+        let e = premises(r, 3, vec![1]).unwrap_err();
+        assert!(e.contains("one writer an address"), "{e}");
+        // Record: a write at the sink.
+        let mut r = honest();
+        r.runs[0].base[0] = Rc::Val(0);
+        let e = premises(r, 3, vec![1]).unwrap_err();
+        assert!(e.contains("sink"), "{e}");
+        // Record: a read at a literal lane.
+        let mut r = honest();
+        r.runs[2].base[3] = Rc::Slot(0);
+        assert!(premises(r, 3, vec![1]).is_err());
+    }
+
+    /// The units' premises agree with the leaf-by-leaf reference on every small walk of the
+    /// honest record moved and faulted (f, the carried cell, one recipe offset).
+    #[test]
+    fn unit_premises_match_leaf_by_leaf() {
+        use super::super::super::verify::{LeafSchedule, check_premises_leaves};
+        let k = key2();
+        let mut n = 0;
+        for f in 0..8u64 {
+            for c in 0..6u64 {
+                for o in 0..7u64 {
+                    let mut r = honest();
+                    r.runs[1].base[3] = Rc::Own(o);
+                    let parts = walk(r, f, vec![c]);
+                    let flats = expand_parts(&parts, 1, &mut Stats::default());
+                    let mut per: Vec<(u128, Vec<u64>)> = Vec::new();
+                    for fl in &flats {
+                        for i in 0..fl.len() {
+                            per.push((fl.bodies[i], fl.words_of(i).to_vec()));
+                        }
+                    }
+                    let want = check_premises_leaves(&k, &LeafSchedule::of(per)).is_ok();
+                    let cache: PrepCache = Mutex::new(HashMap::new());
+                    let got = v2_of(&parts, &k.rom, &k.facts, &cache).and_then(|mut v| {
+                        v.parts = Some(parts);
+                        check_premises_v2(&k, &v)
+                    });
+                    // Stricter than leaf by leaf only where an outside read reaches the group's
+                    // own addresses (c + 2 > f): completeness, never an acceptance it refuses.
+                    if got.is_ok() {
+                        assert!(want, "f {f} c {c} o {o}: units accept, leaves refuse");
+                    } else if c + 2 <= f {
+                        assert!(!want, "f {f} c {c} o {o}: units refuse ({:?})", got.err());
+                    }
+                    n += 1;
+                }
+            }
+        }
+        assert_eq!(n, 8 * 6 * 7);
     }
 
     fn pt(n: usize, seed: u64) -> Vec<FEE> {

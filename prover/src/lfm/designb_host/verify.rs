@@ -303,9 +303,9 @@ pub(crate) fn exact(e: &Entry) -> bool {
 /// One entry's writes: `count` intervals `[start + p·stride, + span)`; a contiguous one (one
 /// interval, or `stride = span`) is kept as one interval of `span·count`. In program order they
 /// tile upwards, so a list of them is in address order.
-type Prog = (u64, u64, u64, u64);
+pub(crate) type Prog = (u64, u64, u64, u64);
 
-fn prog(start: u64, stride: u64, span: u64, count: u64) -> Prog {
+pub(crate) fn prog(start: u64, stride: u64, span: u64, count: u64) -> Prog {
     if count == 1 || stride == span {
         (start, span * count, span * count, 1)
     } else {
@@ -314,7 +314,7 @@ fn prog(start: u64, stride: u64, span: u64, count: u64) -> Prog {
 }
 
 /// `[lo, hi)` lies inside the addresses `progs` write (intervals that touch are one).
-fn covers(progs: &[Prog], lo: u64, hi: u64) -> bool {
+pub(crate) fn covers(progs: &[Prog], lo: u64, hi: u64) -> bool {
     let mut i = progs.partition_point(|p| p.0 <= lo);
     if i == 0 {
         return false;
@@ -355,11 +355,45 @@ fn covers(progs: &[Prog], lo: u64, hi: u64) -> bool {
 /// parallel, against the progressions before it and its own earlier repeats: a read whose
 /// repeats all lie in one written interval before the entry is one check, any other is checked
 /// repeat by repeat. Returns the reads checked repeat by repeat.
+///
+/// Under the walk's units (page order v2) the units' premises are checked from their records
+/// ([`super::sched2::units::check_premises_v2`]: a record's own structure once, each instance at
+/// its interface), the front's and the tail's entries here; `DBV_PREM=entries` takes every
+/// leaf's entries instead, `DBV_PREM=check` both, refused unless their verdicts agree.
 pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<usize, String> {
+    #[cfg(feature = "canon-tiers")]
+    if let Some(v) = &sched.v2 {
+        let mode = std::env::var("DBV_PREM").unwrap_or_default();
+        if mode != "entries" {
+            let units = super::sched2::units::check_premises_v2(key, v);
+            if mode == "check" {
+                let flat = premises_entries(key, sched.entries()?, &mut Vec::new(), &mut 0);
+                eprintln!(
+                    "DBV PREM CHECK: the units' premises {} / the entries' {}",
+                    units.as_ref().map_or_else(|e| format!("REFUSE ({e})"), |_| "ACCEPT".into()),
+                    flat.as_ref().map_or_else(|e| format!("REFUSE ({e})"), |_| "ACCEPT".into())
+                );
+                if units.is_ok() != flat.is_ok() {
+                    return Err("design B verify: the units' and the entries' premises disagree".into());
+                }
+            }
+            return units;
+        }
+    }
+    premises_entries(key, sched.entries()?, &mut Vec::new(), &mut 0)
+}
+
+/// [`check_premises`] on `entries` (in program order) after the writes `progs` (their frontier
+/// `end`), which it extends with theirs. Returns the reads checked repeat by repeat.
+pub(crate) fn premises_entries(
+    key: &ReleaseKey,
+    entries: &[Entry],
+    progs: &mut Vec<Prog>,
+    end: &mut u64,
+) -> Result<usize, String> {
     use super::W_LOCAL;
     let w0 = super::W_EXT0 as usize;
     let wl = W_LOCAL as usize;
-    let entries = sched.entries()?;
     // Each entry's facts (a change of template is one map lookup), its exactness and words.
     const CHUNK: usize = 1 << 12;
     let facts: Vec<&Facts> = entries
@@ -394,9 +428,7 @@ pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<
         .collect::<Result<Vec<_>, String>>()?
         .concat();
     // The writes, in program order: leaf q of an entry writes [b + q·s, + span).
-    let mut progs: Vec<Prog> = Vec::new();
     let mut before: Vec<u32> = Vec::with_capacity(entries.len());
-    let mut end = 0u64;
     for (e, f) in entries.iter().zip(&facts) {
         before.push(progs.len() as u32);
         if f.span == 0 {
@@ -410,7 +442,7 @@ pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<
                 "design B verify: leaf {i} writes the sink (address 0): refused"
             ));
         }
-        if b < end {
+        if b < *end {
             return Err(format!(
                 "design B verify: leaf {i} writes from {b}, inside the {end} addresses the \
                  leaves before it wrote (refused: one writer an address)"
@@ -425,12 +457,13 @@ pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<
                 b + f.span
             ));
         }
-        end = word_at(e, wl, n - 1)
+        *end = word_at(e, wl, n - 1)
             .checked_add(f.span)
             .ok_or_else(|| format!("design B verify: leaf {i}'s writes overflow"))?;
         progs.push(prog(b, s as u64, f.span, n));
     }
     // The reads, every entry in parallel.
+    let progs: &[Prog] = progs;
     let one_by_one = entries
         .par_iter()
         .zip(&facts)
@@ -813,6 +846,123 @@ fn l3_mode() -> &'static str {
     MODE.get_or_init(|| std::env::var("DBV_L3").unwrap_or_else(|_| "units".into()))
 }
 
+/// The walk's units of a schedule (page order v2 from the records), when it has them.
+#[cfg(feature = "canon-tiers")]
+type Units = super::sched2::units::V2;
+#[cfg(not(feature = "canon-tiers"))]
+type Units = std::convert::Infallible;
+
+#[cfg(feature = "canon-tiers")]
+fn units_of(sched: &EntrySchedule) -> Option<&Units> {
+    sched.v2.as_ref()
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn units_of(_: &EntrySchedule) -> Option<&Units> {
+    None
+}
+
+#[cfg(feature = "canon-tiers")]
+fn l3_check() -> bool {
+    l3_mode() == "check"
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn l3_check() -> bool {
+    false
+}
+
+/// The front's and the tail's entries.
+#[cfg(feature = "canon-tiers")]
+fn units_flat(v: &Units) -> &[Entry] {
+    &v.entries
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn units_flat(v: &Units) -> &[Entry] {
+    match *v {}
+}
+
+/// The front's entries, the tail's, and the tail's first leaf.
+#[cfg(feature = "canon-tiers")]
+fn units_front_tail(v: &Units) -> (&[Entry], &[Entry], usize) {
+    let tail_from = v.leaves - v.entries[v.n_front..].iter().map(|e| e.count as usize).sum::<usize>();
+    (&v.entries[..v.n_front], &v.entries[v.n_front..], tail_from)
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn units_front_tail(v: &Units) -> (&[Entry], &[Entry], usize) {
+    match *v {}
+}
+
+/// The units' rows by chip, their leaves and their records' bodies (each record's once).
+#[cfg(feature = "canon-tiers")]
+fn units_totals<'k>(
+    key: &'k ReleaseKey,
+    v: &Units,
+) -> Result<([usize; NUM_CHIPS], usize, Vec<&'k Body>), String> {
+    let (t, n, ids) = v.unit_totals();
+    let bodies = ids
+        .iter()
+        .map(|h| {
+            key.rom
+                .get(h)
+                .map(|b| &**b)
+                .ok_or_else(|| format!("design B verify: a unit's template {h:032x} is not held"))
+        })
+        .collect::<Result<_, String>>()?;
+    let mut tu = [0usize; NUM_CHIPS];
+    for c in 0..NUM_CHIPS {
+        tu[c] = usize::try_from(t[c]).map_err(|_| "design B verify: level 1's rows overflow")?;
+    }
+    Ok((tu, n, bodies))
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn units_totals<'k>(
+    _: &'k ReleaseKey,
+    v: &Units,
+) -> Result<([usize; NUM_CHIPS], usize, Vec<&'k Body>), String> {
+    match *v {}
+}
+
+#[cfg(feature = "canon-tiers")]
+fn units_items(v: &Units) -> &[super::Item] {
+    &v.items
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn units_items(v: &Units) -> &[super::Item] {
+    match *v {}
+}
+
+#[cfg(feature = "canon-tiers")]
+fn units_eval(
+    v: &Units,
+    rom: &HashMap<u128, Arc<Body>>,
+    c: usize,
+    pages: &[Page],
+    r: &[FEE],
+    width: usize,
+) -> Result<Vec<FEE>, String> {
+    super::sched2::units::eval_v2(v, rom, c, pages, r, width)
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn units_eval(
+    v: &Units,
+    _: &HashMap<u128, Arc<Body>>,
+    _: usize,
+    _: &[Page],
+    _: &[FEE],
+    _: usize,
+) -> Result<Vec<FEE>, String> {
+    match *v {}
+}
+
+/// The leaves holding B3L rows, in program order, as entries.
+#[cfg(feature = "canon-tiers")]
+fn units_b3l(v: &Units, rom: &HashMap<u128, Arc<Body>>) -> Result<Vec<Entry>, String> {
+    v.b3l_entries(rom)
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn units_b3l(v: &Units, _: &HashMap<u128, Arc<Body>>) -> Result<Vec<Entry>, String> {
+    match *v {}
+}
+
 /// [`level1_schedule`] by the walk: its group records resolved into entries with no leaf
 /// expanded ([`super::sched2::schedule_entries`]).
 #[cfg(feature = "canon-tiers")]
@@ -879,7 +1029,7 @@ fn walk_schedule(
     let workers = rayon::current_num_threads();
     let t_walk = std::time::Instant::now();
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
-    let with_units = (l3_mode() != "flat").then_some((&key.rom, &state.preps));
+    let with_units = (l3_mode() != "flat").then_some((&key.rom, &key.facts, &state.preps));
     let ws = sched2::schedule_entries(
         &ctx,
         plan,
@@ -1129,16 +1279,32 @@ pub(crate) fn level1_values(
     use compiler::chip;
     let mut stamps = Stamps::default();
     let t = std::time::Instant::now();
-    let entries = sched.entries()?;
+    // Under the walk's units (page order v2 evaluated from the records) no leaf of a unit is an
+    // entry: the front's and the tail's entries are checked as entries, each unit by its record
+    // (`Prep`: every template held, its word count the run's) and its interface (`Iface`: every
+    // word it resolves in [0, 2^64), every argument and literal lane it reads held). Else (or the
+    // A/B `DBV_L3=check`) every leaf's entries.
+    let units = units_of(sched);
+    let both = units.is_some() && l3_check();
+    let entries: Option<&[Entry]> = if units.is_none() || both {
+        Some(sched.entries()?)
+    } else {
+        None
+    };
     // Every entry's body, its words against its template, the chips' totals against the shape,
-    // the entries one after the other over the leaves: in parallel chunks; a change of template
-    // is one map lookup.
+    // the entries one after the other over their leaves: in parallel chunks; a change of
+    // template is one map lookup.
+    let checked: &[Entry] = match (entries, units) {
+        (Some(e), _) => e,
+        (None, Some(v)) => units_flat(v),
+        (None, None) => unreachable!("entries or units"),
+    };
     const CHUNK: usize = 1 << 12;
-    let parts: Vec<(Vec<&Body>, [usize; NUM_CHIPS], usize)> = entries
+    let parts: Vec<(Vec<&Body>, [usize; NUM_CHIPS], usize)> = checked
         .par_chunks(CHUNK)
         .map(|es| check_entries(key, es))
         .collect::<Result<_, String>>()?;
-    let mut bodies: Vec<&Body> = Vec::with_capacity(entries.len());
+    let mut bodies: Vec<&Body> = Vec::with_capacity(checked.len());
     let mut totals = [0usize; NUM_CHIPS];
     let mut leaves = 0usize;
     for (b, t, n) in parts {
@@ -1148,16 +1314,30 @@ pub(crate) fn level1_values(
         }
         leaves += n;
     }
-    if leaves != sched.leaves
-        || entries
-            .iter()
-            .scan(0usize, |at, e| {
+    let follow = |es: &[Entry], from: usize| {
+        es.iter()
+            .scan(from, |at, e| {
                 let ok = e.first_seg == *at;
                 *at += e.count as usize;
                 Some(ok)
             })
-            .any(|ok| !ok)
-    {
+            .all(|ok| ok)
+    };
+    let in_order = match (entries, units) {
+        (Some(e), _) => follow(e, 0),
+        (None, Some(v)) => {
+            let (ut, ul, ub) = units_totals(key, v)?;
+            for c in 0..NUM_CHIPS {
+                totals[c] += ut[c];
+            }
+            leaves += ul;
+            bodies.extend(ub);
+            let (front, tail, tail_from) = units_front_tail(v);
+            follow(front, 0) && follow(tail, tail_from)
+        }
+        (None, None) => unreachable!("entries or units"),
+    };
+    if leaves != sched.leaves || !in_order {
         return Err("design B verify: the schedule's entries do not follow its leaves".into());
     }
     for c in 0..NUM_CHIPS {
@@ -1180,7 +1360,7 @@ pub(crate) fn level1_values(
     if std::env::var("DBV_TOP").is_ok_and(|v| v == "1") {
         // Diagnostic: the bodies this block uses most (the refusal runs mutate one of them).
         let mut uses: HashMap<u128, u64> = HashMap::new();
-        for e in entries {
+        for e in checked {
             *uses.entry(e.body).or_default() += u64::from(e.count);
         }
         let mut uses: Vec<(u128, u64)> = uses.into_iter().collect();
@@ -1199,30 +1379,18 @@ pub(crate) fn level1_values(
     // [`super::sched2::units::eval_v2`] sums each record's inner pages once); else (or for the
     // A/B) the entries' pages through each unit's inner layout ([`super::layout_v2_entries`]).
     let t = std::time::Instant::now();
-    #[cfg(feature = "canon-tiers")]
-    let v2 = sched.v2.as_ref();
-    #[cfg(not(feature = "canon-tiers"))]
-    let v2: Option<&()> = None;
-    #[cfg(feature = "canon-tiers")]
-    let both = l3_mode() == "check";
-    #[cfg(not(feature = "canon-tiers"))]
-    let both = false;
-    #[cfg(feature = "canon-tiers")]
-    let unit_pages: Option<Vec<Vec<Page>>> = v2.map(|v| {
+    let unit_pages: Option<Vec<Vec<Page>>> = units.map(|v| {
         (0..NUM_CHIPS)
             .into_par_iter()
-            .map(|c| super::layout_items_chip(&v.items, c))
+            .map(|c| super::layout_items_chip(units_items(v), c))
             .collect()
     });
-    #[cfg(not(feature = "canon-tiers"))]
-    let unit_pages: Option<Vec<Vec<Page>>> = None;
-    let flat_pages: Option<Vec<Vec<Page>>> = if v2.is_none() || both {
-        Some(
-            super::layout_v2_entries(entries, &sched.units, &key.rom)
+    let flat_pages: Option<Vec<Vec<Page>>> = match entries {
+        Some(e) => Some(
+            super::layout_v2_entries(e, &sched.units, &key.rom)
                 .map_err(|e| format!("design B verify: level 1's page order v2: {e}"))?,
-        )
-    } else {
-        None
+        ),
+        None => None,
     };
     stamps.layout = t.elapsed().as_secs_f64();
 
@@ -1285,8 +1453,8 @@ pub(crate) fn level1_values(
         }
         Ok(jobs)
     };
-    let flat_values: Option<Vec<(usize, Vec<FEE>)>> = match &flat_pages {
-        Some(pages) => Some(
+    let flat_values: Option<Vec<(usize, Vec<FEE>)>> = match (&flat_pages, entries) {
+        (Some(pages), Some(entries)) => Some(
             jobs_of(pages)?
                 .par_iter()
                 .map(|(c, t, ps)| {
@@ -1299,28 +1467,22 @@ pub(crate) fn level1_values(
                 })
                 .collect(),
         ),
-        None => None,
+        _ => None,
     };
-    #[cfg(feature = "canon-tiers")]
-    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = match (&unit_pages, v2) {
+    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = match (&unit_pages, units) {
         (Some(pages), Some(v)) => Some(
             jobs_of(pages)?
                 .par_iter()
                 .map(|(c, t, ps)| {
                     let k = point_of[*t].expect("a digested table");
                     let width = rows.width[*c];
-                    super::sched2::units::eval_v2(v, &key.rom, *c, ps, &points[k], width)
+                    units_eval(v, &key.rom, *c, ps, &points[k], width)
                         .map(|v| (*t, v))
                         .map_err(|e| format!("design B verify: level 1's units: {e}"))
                 })
                 .collect::<Result<_, String>>()?,
         ),
         _ => None,
-    };
-    #[cfg(not(feature = "canon-tiers"))]
-    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = {
-        let _ = &unit_pages;
-        None
     };
     if let (Some(f), Some(u)) = (&flat_values, &unit_values) {
         let bad = f
@@ -1363,6 +1525,26 @@ pub(crate) fn level1_values(
         let mut slices: Vec<(usize, u64, u64, &mut [FE])> = Vec::new();
         let mut rest: &mut [FE] = &mut data;
         let mut at = 0u64;
+        // The leaves holding B3L rows, in program order: under the units each unit's runs at its
+        // interface ([`units_b3l`]), else the entries.
+        let b3_owned: Vec<Entry>;
+        let b3_entries: &[Entry] = match entries {
+            Some(e) => e,
+            None => {
+                b3_owned = units_b3l(units.expect("entries or units"), &key.rom)?;
+                &b3_owned
+            }
+        };
+        let entries = b3_entries;
+        let bodies: Vec<&Body> = entries
+            .iter()
+            .map(|e| {
+                key.rom
+                    .get(&e.body)
+                    .map(|b| &**b)
+                    .ok_or_else(|| format!("design B verify: template {:032x} not held", e.body))
+            })
+            .collect::<Result<_, String>>()?;
         for (ei, (e, body)) in entries.iter().zip(&bodies).enumerate() {
             let r = body.rows[c] as usize;
             if r == 0 {
