@@ -472,7 +472,10 @@ mod tests {
                     take(&mut b);
                     let _ = KcBuild::ext_const_use(&mut b, ConstUse::Release(row, fee(x)));
                 }));
-                assert!(refused.is_err(), "{x}'s request lowered on another word's row");
+                assert!(
+                    refused.is_err(),
+                    "{x}'s request lowered on another word's row"
+                );
             }
         }
     }

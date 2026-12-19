@@ -849,9 +849,11 @@ impl LfmBuilder {
             [1, 0, 0, 0] => rows.one,
             _ => None,
         };
-        let row = held.or_else(|| rows.rows.get(&key).copied()).unwrap_or_else(|| {
-            panic!("a code constant {key:?} outside its key's table");
-        });
+        let row = held
+            .or_else(|| rows.rows.get(&key).copied())
+            .unwrap_or_else(|| {
+                panic!("a code constant {key:?} outside its key's table");
+            });
         #[cfg(test)]
         const_log(key, false);
         #[cfg(test)]
