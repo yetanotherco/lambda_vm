@@ -228,3 +228,44 @@ impl WhirBlockPlan {
         })))
     }
 }
+
+impl WhirBlockPlan {
+    /// Test only (the census tripwire, `lfm::kc_gates_tests`): each admitted K / C group of this
+    /// plan's closed block, emitted after the front as the walk emits it, with every literal or
+    /// pooled-constant request's call site ([`super::super::builder::census_hook::LIT_SITES`]).
+    #[cfg(test)]
+    pub(crate) fn kc_literal_sites(
+        &self,
+    ) -> Result<Vec<(char, super::super::builder::census_hook::LitSites)>, String> {
+        use super::super::builder::census_hook::LIT_SITES;
+        let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
+        let mut b = self.closed_block_builder();
+        let mut at = 0u32;
+        let front = self.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+        let _ = b.seal();
+        let mut out = Vec::new();
+        for g in 0..self.groups.len() {
+            let facts = self.kc_facts(&front, g, &b, classes.get(g).copied().flatten())?;
+            let verdict = kc_shape::kc_admit(&facts);
+            println!(
+                "KC TRIPWIRE group {g}: kinds {:?} class {:?} -> {verdict:?}",
+                facts.kinds, facts.class
+            );
+            let Ok(class) = verdict else {
+                continue;
+            };
+            let first = b.next_addr();
+            b.resume_at(first, 0, &[])?;
+            LIT_SITES.with(|m| *m.borrow_mut() = Some(Default::default()));
+            let mut at = 0u32;
+            let body = self.s2_emit_group(&mut b, &front, g, &mut at);
+            let sites = LIT_SITES
+                .with(|m| m.borrow_mut().take())
+                .unwrap_or_default();
+            body?;
+            let _ = b.seal();
+            out.push((class, sites));
+        }
+        Ok(out)
+    }
+}

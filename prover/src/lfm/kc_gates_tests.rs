@@ -166,3 +166,144 @@ fn kc_body_crate_gates() {
         "kc-body's public API moved: review it, then make kc-body/API.txt exactly this:\n{got}"
     );
 }
+
+/// The builder operations whose lowering asks a literal itself (one pooled zero each), every one
+/// a [`kc_body::KcBuild`] op: a request made inside one is the op's, declared here.
+const DECLARED_BUILDER_OPS: [&str; 3] = ["assert_eq", "assert_eq_ext", "pack_ext"];
+
+/// The builder function holding line `line` of `builder.rs` (its innermost `fn` at or above it).
+fn builder_fn_at(src: &str, line: u32) -> Option<String> {
+    src.lines()
+        .take(line as usize)
+        .collect::<Vec<_>>()
+        .iter()
+        .rev()
+        .find_map(|l| {
+            let t = l.trim_start();
+            let t = t.strip_prefix("pub ").unwrap_or(t);
+            let t = t.strip_prefix("pub(crate) ").unwrap_or(t);
+            t.strip_prefix("fn ")
+                .map(|rest| rest.split(['(', '<']).next().unwrap_or("").to_string())
+        })
+}
+
+/// ★ The census tripwire: every literal or pooled-constant request a K / C group body makes is
+/// asked from the body crate (`kc-body/src`) or inside a declared builder operation
+/// ([`DECLARED_BUILDER_OPS`]), so a new literal site on the K / C path outside the crate fails
+/// here. Over every admitted K and C group of the hand-built default plans' closed blocks.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_literal_sites_are_declared() {
+    use super::whir_block::words_tests;
+    let builder = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lfm/builder.rs"),
+    )
+    .expect("builder.rs");
+    let mut groups: std::collections::BTreeMap<char, usize> = Default::default();
+    let mut undeclared = Vec::new();
+    for plan in [
+        kc_fixture_plan(),
+        words_tests::default_level_1_fixture_plan(),
+    ] {
+        for (class, sites) in plan.kc_literal_sites().expect("the closed block emits") {
+            *groups.entry(class).or_default() += 1;
+            assert!(
+                !sites.is_empty(),
+                "a {class} body asks no literal: the census is off"
+            );
+            for &(file, line, kind) in sites.keys() {
+                let declared = if file.contains("kc-body/src/") {
+                    true
+                } else if file.ends_with("lfm/builder.rs") {
+                    builder_fn_at(&builder, line)
+                        .is_some_and(|f| DECLARED_BUILDER_OPS.contains(&f.as_str()))
+                } else {
+                    false
+                };
+                if !declared {
+                    undeclared.push(format!("{class} {file}:{line} kind {kind}"));
+                }
+            }
+        }
+    }
+    println!("KC TRIPWIRE groups by class {groups:?}");
+    assert!(
+        groups.contains_key(&'C') && groups.contains_key(&'K'),
+        "an admitted K and C group each: {groups:?}"
+    );
+    undeclared.sort();
+    undeclared.dedup();
+    assert!(
+        undeclared.is_empty(),
+        "literal sites on the K / C path outside kc-body (port them, or declare a builder op):\n{}",
+        undeclared.join("\n")
+    );
+}
+
+/// The tripwire's plan: a hand-built default statement with one full C group (the slot's CPU
+/// tables at its height) and one K group (KECCAK_RND tables at their height, closed by
+/// LOCAL_BYTES), every other table packed as the prover packs.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+fn kc_fixture_plan() -> super::whir_block::WhirBlockPlan {
+    use crate::block_whir::slot_plan::{SLOT_CPU_GROUP, SLOT_CPU_VARS, kind_of};
+    let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    let cpu: &[(usize, usize)] = &[(1 << SLOT_CPU_VARS, SLOT_CPU_GROUP)];
+    let rnd: &[(usize, usize)] = &[(1 << 16, 2)];
+    let one: &[(usize, usize)] = &[(1 << 4, 1)];
+    let mix: Vec<(&str, &[(usize, usize)])> = vec![
+        ("CPU", cpu),
+        ("LT", &[(1 << 10, 1)]),
+        ("BRANCH", &[(1 << 9, 1)]),
+        ("MEMW_R", &[(1 << 10, 1)]),
+        ("MEMW_W", &[(1 << 9, 1)]),
+        (crate::tables::keccak_w::NAME, one),
+        ("KECCAK_RND", rnd),
+    ];
+    let owned = super::whir_block::words_tests::mix_statement_with_groups(
+        elf,
+        &opts,
+        &format,
+        &mix,
+        Vec::new(),
+        1,
+        &[],
+        |airs, shapes| {
+            let refs = airs.air_refs();
+            let of = |kind: &str| -> Vec<usize> {
+                (0..shapes.len())
+                    .filter(|&i| kind_of(refs[i].name()) == kind)
+                    .collect()
+            };
+            let (cpus, rnds) = (of("CPU"), of("KECCAK_RND"));
+            let rest: Vec<usize> = (0..shapes.len())
+                .filter(|i| !cpus.contains(i) && !rnds.contains(i))
+                .collect();
+            let rest_shapes: Vec<(usize, usize)> = rest.iter().map(|&i| shapes[i]).collect();
+            let config = format.chain_config(shapes);
+            let sizes = stark::multilinear_block::block_groups(
+                &rest_shapes,
+                config.format.stack,
+                format.group_polys,
+            )
+            .expect("the rest packs");
+            let mut groups: Vec<Vec<u32>> = Vec::new();
+            let mut at = 0;
+            for size in sizes {
+                groups.push(rest[at..at + size].iter().map(|&i| i as u32).collect());
+                at += size;
+            }
+            groups.push(cpus.iter().map(|&i| i as u32).collect());
+            groups.push(rnds.iter().map(|&i| i as u32).collect());
+            groups
+        },
+    );
+    super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the tripwire's plan derives from its hand-built statement")
+}

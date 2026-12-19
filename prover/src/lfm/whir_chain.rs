@@ -106,9 +106,9 @@ use super::whir_open::{CapCells, TreeAuth};
 #[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 use super::whir_poly::{emit_eq_eval, emit_sumcheck_round};
 use super::whir_poly::{eq_eval_rows_again, sumcheck_round_rows};
-use super::whir_transcript::{
-    COORDINATES_PER_EXT, SpongeEntry, SpongeSchedule, WhirTranscript, emit_grind_check,
-};
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+use super::whir_transcript::emit_grind_check;
+use super::whir_transcript::{COORDINATES_PER_EXT, SpongeEntry, SpongeSchedule, WhirTranscript};
 use super::word::{LfmWord, ext_word};
 
 /// The degree the weight raises the plain `f` term to (`whir_chain.rs:991`).

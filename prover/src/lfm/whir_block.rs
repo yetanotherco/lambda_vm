@@ -5768,7 +5768,13 @@ fn emit_local_challenges(
         let t = layout.num_polys();
         let answers = &answers[..t.min(answers.len())];
         let label = stark::multilinear_block::local_logup_label(config);
-        if local_fault!(NoLocalAnswers) || local_fault!(NoLocalDigests) {
+        #[allow(
+            clippy::nonminimal_bool,
+            clippy::eq_op,
+            reason = "fault macros fold to constants; one clause per fault"
+        )]
+        let mutant = local_fault!(NoLocalAnswers) || local_fault!(NoLocalDigests);
+        if mutant {
             // A test's mutant keeps the pre-port form.
             if !local_fault!(NoLocalAnswers) {
                 for answer in answers {
