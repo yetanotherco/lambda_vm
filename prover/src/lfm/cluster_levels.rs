@@ -1909,31 +1909,6 @@ fn check_range_compression(
                 Some(key) => {
                     let keyed = levels::keyed_shape(&plan, key, level, points, true, lap)
                         .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-                    // `DBV_RANGE_COUNT=check` (gate diagnostic): the count pass run too, its rows
-                    // by chip held to the schedule's.
-                    if std::env::var("DBV_RANGE_COUNT").is_ok_and(|v| v == "check") {
-                        let counted = levels::shape_in_pieces(
-                            &plan,
-                            levels::PiecesLevel {
-                                of: PartsOf::Leaf(leaf),
-                                name: &name,
-                                at: (LevelStop::DEFAULT, 1),
-                                last: LastLevel::pinned(),
-                                bound: bounds.leaves[leaf],
-                            },
-                            points,
-                            true,
-                            lap,
-                        )?;
-                        if counted.rows.real != keyed.rows.real {
-                            return Err(format!(
-                                "range leaf {leaf}: the schedule's rows by chip {:?} are not the \
-                                     count pass's {:?}",
-                                keyed.rows.real, counted.rows.real
-                            ));
-                        }
-                        eprintln!("DBV RANGE COUNT leaf {leaf}: EQUAL {:?}", keyed.rows.real);
-                    }
                     words.extend(
                         range_leaf_from_keyed(&plan, key, leaf, &keyed)
                             .map_err(|error| format!("range leaf {leaf}: {error}"))?,

@@ -340,57 +340,6 @@ pub(crate) enum MemoState {
 
 /// The macro memo: shape projection -> state. Persists across blocks (the release ROM's stand-in).
 pub(crate) type Memo = Mutex<HashMap<String, MemoState>>;
-
-/// Diagnostic (`DBV_WALK_KEYS=1`): group `i` (class `class`) whose key `key` no confirmed macro
-/// has: the macro keys with the same tables (the field before the first `|`), and the first such
-/// key's differing `|` fields; or, when none has those tables, the nearest by shared fields.
-pub(crate) fn walk_key_miss(
-    i: usize,
-    class: Option<char>,
-    key: &str,
-    memo: &HashMap<String, MemoState>,
-) {
-    let fields: Vec<&str> = key.split('|').collect();
-    let confirmed: Vec<&String> = memo
-        .iter()
-        .filter(|(_, v)| matches!(v, MemoState::Confirmed(_)))
-        .map(|(k, _)| k)
-        .collect();
-    let same_tables: Vec<&&String> = confirmed
-        .iter()
-        .filter(|k| k.split('|').next() == fields.first().copied())
-        .collect();
-    let diff = |other: &str| -> String {
-        let of: Vec<&str> = other.split('|').collect();
-        (0..fields.len().max(of.len()))
-            .filter(|&f| fields.get(f) != of.get(f))
-            .map(|f| {
-                format!(
-                    "[{f}] {} vs {}",
-                    fields.get(f).map_or("-", |x| &x[..x.len().min(120)]),
-                    of.get(f).map_or("-", |x| &x[..x.len().min(120)])
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ; ")
-    };
-    let nearest = if let Some(k) = same_tables.first() {
-        format!("{} macro(s) with the same tables; first differs: {}", same_tables.len(), diff(k))
-    } else {
-        let best = confirmed.iter().max_by_key(|k| {
-            let of: Vec<&str> = k.split('|').collect();
-            (0..fields.len()).filter(|&f| fields.get(f) == of.get(f)).count()
-        });
-        match best {
-            Some(k) => format!("no macro with these tables; nearest differs: {}", diff(k)),
-            None => "no confirmed macro".to_string(),
-        }
-    };
-    eprintln!(
-        "DBV WALK KEY MISS group {i} class {class:?}: tables {} | {nearest}",
-        &fields.first().map_or("", |x| &x[..x.len().min(200)])
-    );
-}
 /// Structural leaf digest -> the leaves met under it: each one's whole structural stream and its
 /// v1 body (id, first value word). A hit needs the stream equal: the digest only finds the bucket.
 pub(crate) type DMap = Mutex<IdMap<u128, Vec<ShapeEntry>>>;
@@ -1913,19 +1862,6 @@ fn walk_parts(
                             Some(MemoState::Confirmed(rec)) => Some(rec.clone()),
                             _ => None,
                         };
-                        // Diagnostic (`DBV_WALK_KEYS=1`): a K, C or E group the release macros
-                        // miss, its key against the nearest macro key.
-                        if macro_class
-                            && confirmed.is_none()
-                            && std::env::var("DBV_WALK_KEYS").is_ok_and(|v| v == "1")
-                        {
-                            walk_key_miss(
-                                i,
-                                classes_of.get(i).copied(),
-                                key,
-                                &ctx.memo.lock().unwrap(),
-                            );
-                        }
                         if confirmed.is_none()
                             && let Disk::Read(ix) = ctx.disk
                             && let Some(r) = ix.read(key)
