@@ -138,6 +138,12 @@ fn kc_body_crate_gates() {
         })
         .collect();
     for line in items.iter().map(String::as_str) {
+        // A run of hinted words: as many opaque wires as the count the body passed (the
+        // adapter asserts the length), so nothing but wires flows back. Named exactly, so no
+        // other op may return a sized collection.
+        if line == "fn hint_run(&mut self, at: &mut Self::Cursor, count: usize) -> Vec<Self::Ext>" {
+            continue;
+        }
         let Some(ret) = line.split("->").nth(1).map(str::trim) else {
             // No return: nothing flows back to the body.
             continue;

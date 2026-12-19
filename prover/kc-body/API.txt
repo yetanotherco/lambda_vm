@@ -108,6 +108,56 @@ epoch.rs: pub fn emit_grinding_check<B: KcBuild>(
 fold.rs: pub fn prepare_lean_alphas<B: KcBuild>(b: &mut B, alphas: &[B::Ext]) -> (Vec<B::Ext>, B::Felt) {
 fold.rs: pub fn emit_fold_coset_lean_at<B: KcBuild>(
 fold.rs: pub fn emit_fold_coset_lean<B: KcBuild>(
+hint.rs: pub const NODE_WORDS: usize = 2;
+hint.rs: pub struct RoundWords {
+hint.rs: pub messages: usize,
+hint.rs: pub carries: [bool; 3],
+hint.rs: pub cap_nodes: usize,
+hint.rs: pub openings: usize,
+hint.rs: pub block: usize,
+hint.rs: pub base_block: bool,
+hint.rs: pub path: usize,
+hint.rs: pub next: bool,
+hint.rs: pub sent: usize,
+hint.rs: pub fn words(&self) -> usize {
+hint.rs: pub enum CurrentBlock<B: KcBuild> {
+hint.rs: pub struct RoundStorage<B: KcBuild> {
+hint.rs: pub sumchecks: Vec<Vec<Vec<B::Ext>>>,
+hint.rs: pub currents: Vec<Vec<(CurrentBlock<B>, Vec<B::Digest>)>>,
+hint.rs: pub nexts: Vec<Vec<(Vec<B::Ext>, Vec<B::Digest>)>>,
+hint.rs: pub roots: Vec<Option<B::Digest>>,
+hint.rs: pub oods: Vec<Option<B::Ext>>,
+hint.rs: pub nonces: Vec<RoundNonces<B::Felt>>,
+hint.rs: pub current_caps: Vec<Vec<B::Digest>>,
+hint.rs: pub next_caps: Vec<Vec<B::Digest>>,
+hint.rs: pub sent: Vec<Vec<B::Ext>>,
+hint.rs: pub fn chain_words(rounds: &[RoundWords]) -> usize {
+hint.rs: pub fn hint(b: &mut B, at: &mut B::Cursor, rounds: &[RoundWords]) -> Self {
+hint.rs: pub fn openings(&self) -> (Vec<Vec<QueryOpening<'_, B>>>, Vec<Vec<QueryOpening<'_, B>>>) {
+hint.rs: pub fn wires<'a>(
+hint.rs: pub fn hint_group_chains<B: KcBuild>(
+hint.rs: pub struct LadderWords {
+hint.rs: pub parent: usize,
+hint.rs: pub degree: usize,
+hint.rs: pub halves: usize,
+hint.rs: pub struct LadderStepWires<B: KcBuild> {
+hint.rs: pub sumcheck: Vec<Vec<B::Ext>>,
+hint.rs: pub halves: Vec<[B::Ext; 4]>,
+hint.rs: pub fn hint_ladders<B: KcBuild>(
+hint.rs: pub struct TableWords {
+hint.rs: pub sources: usize,
+hint.rs: pub reduce: Option<(usize, usize, usize)>,
+hint.rs: pub struct AfterGWords {
+hint.rs: pub constraint: (usize, usize),
+hint.rs: pub tables: Vec<TableWords>,
+hint.rs: pub stream_cells: Option<usize>,
+hint.rs: pub type ReduceParts<E> = (Vec<Vec<E>>, Vec<E>);
+hint.rs: pub struct AfterGWires<B: KcBuild> {
+hint.rs: pub constraint: Vec<Vec<B::Ext>>,
+hint.rs: pub factor_values: Vec<Vec<B::Ext>>,
+hint.rs: pub stream_tail: Option<Vec<B::Ext>>,
+hint.rs: pub reduce_parts: Vec<Option<ReduceParts<B::Ext>>>,
+hint.rs: pub fn hint_after_g<B: KcBuild>(b: &mut B, at: &mut B::Cursor, w: &AfterGWords) -> AfterGWires<B> {
 lib.rs: pub mod air;
 lib.rs: pub mod b3;
 lib.rs: pub mod block;
@@ -116,6 +166,7 @@ lib.rs: pub mod cap;
 lib.rs: pub mod chain;
 lib.rs: pub mod epoch;
 lib.rs: pub mod fold;
+lib.rs: pub mod hint;
 lib.rs: pub mod open;
 lib.rs: pub mod poly;
 lib.rs: pub mod pre;
@@ -133,6 +184,7 @@ lib.rs: type LitExt: Copy;
 lib.rs: type LitByte: Copy;
 lib.rs: type Digest: Copy + AsRef<[Self::Cell]>;
 lib.rs: type CapTable: Copy;
+lib.rs: type Cursor: Copy;
 lib.rs: fn eadd(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
 lib.rs: fn esub(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
 lib.rs: fn emul(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
@@ -171,6 +223,9 @@ lib.rs: fn b3_compress(
 lib.rs: fn b3_compress_rev(
 lib.rs: fn unpack(&mut self, w: Self::Cell) -> [Self::Felt; 4];
 lib.rs: fn pack_word(&mut self, lanes: [Self::Felt; 4]) -> Self::Cell;
+lib.rs: fn hint_run(&mut self, at: &mut Self::Cursor, count: usize) -> Vec<Self::Ext>;
+lib.rs: fn hint_word(&mut self, at: &mut Self::Cursor) -> Self::Cell;
+lib.rs: fn cell_ext(&mut self, c: Self::Cell) -> Self::Ext;
 lib.rs: fn enter(&mut self, label: &'static str);
 lib.rs: fn leave(&mut self, label: &'static str);
 open.rs: pub type RootLanes<F> = [[F; 4]; 2];

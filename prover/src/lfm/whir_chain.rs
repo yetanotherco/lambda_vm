@@ -98,7 +98,7 @@ use super::edsl::{WrapDigest, WrapHash};
 use super::whir_fold::RoundFold;
 use super::whir_fold::{fold_coset_rows_lean, lean_prepare_rows};
 use super::whir_open::{
-    BlockValues, RootLanes, Siblings, cap_check_perms, cap_check_rows, verify_opening_perms_capped,
+    BlockValues, RootLanes, cap_check_perms, cap_check_rows, verify_opening_perms_capped,
     verify_opening_rows_capped,
 };
 #[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
@@ -2185,30 +2185,8 @@ pub fn chain_shape_rows(shape: &ChainShape) -> usize {
 // Nothing about them changed but their visibility and `round_words` losing an
 // `impl` block: the chain suite is the control that says so.
 
-/// An opening's path as [`RoundStorage`] holds it: hinted with the round's
-/// other wires, in the proof's order.
-struct PathStore(Vec<WrapDigest>);
-
-impl PathStore {
-    fn siblings(&self) -> Siblings<'_> {
-        Siblings::Child(&self.0)
-    }
-}
-
 /// A current block's wires, in the field its round holds them in.
-pub enum CurrentBlock {
-    Base(Vec<Felt>),
-    Ext(Vec<Ext>),
-}
-
-impl CurrentBlock {
-    fn as_block(&self) -> BlockValues<'_> {
-        match self {
-            CurrentBlock::Base(v) => BlockValues::Base(v),
-            CurrentBlock::Ext(v) => BlockValues::Ext(v),
-        }
-    }
-}
+pub type CurrentBlock = kc_body::hint::CurrentBlock<LfmBuilder>;
 
 /// ★ One chain's round wires, hinted and OWNED — because `ChainRoundWires`
 /// borrows them.
@@ -2216,21 +2194,35 @@ impl CurrentBlock {
 /// Extracted from the chain suite's one-chain program so a caller that emits
 /// SEVERAL chains in one program — `stacked_eval`'s wrapper, one chain per stacked polynomial — builds
 /// them from this walk rather than from a second copy of it. The chain suite is
-/// the control that the extraction moved nothing.
-pub struct RoundStorage {
-    shape: ChainShape,
-    sumchecks: Vec<Vec<Vec<Ext>>>,
-    currents: Vec<Vec<(CurrentBlock, PathStore)>>,
-    nexts: Vec<Vec<(Vec<Ext>, PathStore)>>,
-    roots: Vec<Option<WrapDigest>>,
-    oods: Vec<Option<Ext>>,
-    nonces: Vec<RoundNonces>,
-    /// Per round: the current tree's cap when the round owns it (round 0),
-    /// and the successor's cap. Empty where the tree is uncapped.
-    current_caps: Vec<Vec<WrapDigest>>,
-    next_caps: Vec<Vec<WrapDigest>>,
-    /// Per round: the final-polynomial round's sent values (empty elsewhere).
-    sent: Vec<Vec<Ext>>,
+/// the control that the extraction moved nothing. The storage is the value-blind body's
+/// ([`kc_body::hint::RoundStorage`]); a two-word digest is hinted by the body, any other width by
+/// [`Self::hint_any_width`].
+pub struct RoundStorage(pub(crate) kc_body::hint::RoundStorage<LfmBuilder>);
+
+/// One chain's rounds as the body's arena layout ([`kc_body::hint::RoundWords`]): the counts
+/// [`round_words`] sums, from the shape alone.
+pub(crate) fn round_layout(shape: &ChainShape) -> Vec<kc_body::hint::RoundWords> {
+    (0..shape.rounds())
+        .map(|r| kc_body::hint::RoundWords {
+            messages: shape.messages(r),
+            carries: shape.carries(r),
+            cap_nodes: if shape.owns_current(r) {
+                shape.trees_at(r) * shape.cap_words(shape.current_depth(r), shape.caps[r])
+            } else {
+                0
+            },
+            openings: if shape.queried(r) {
+                shape.queries(r) * shape.trees_at(r)
+            } else {
+                0
+            },
+            block: shape.current_block(r),
+            base_block: r == 0,
+            path: shape.current_path(r),
+            next: shape.next_depth(r).is_some(),
+            sent: shape.final_vars_at(r).map_or(0, |rem| 1usize << rem),
+        })
+        .collect()
 }
 
 impl RoundStorage {
@@ -2248,9 +2240,30 @@ impl RoundStorage {
         base: u32,
         shape: &ChainShape,
     ) -> Self {
+        if shape.digest_words != kc_body::hint::NODE_WORDS {
+            return Self::hint_any_width(b, arena, base, shape);
+        }
+        let mut at = super::kc_adapter::ArenaAt::new(arena, base);
+        let storage = kc_body::hint::RoundStorage::hint(b, &mut at, &round_layout(shape));
+        assert_eq!(
+            at.at - base,
+            Self::words(shape),
+            "the round walk and the word count are one derivation"
+        );
+        Self(storage)
+    }
+
+    /// [`Self::hint`] at any digest width (the pre-port walk; a byte hash's two-word digest goes
+    /// through the body).
+    pub(crate) fn hint_any_width(
+        b: &mut LfmBuilder,
+        arena: super::instr::ArenaId,
+        base: u32,
+        shape: &ChainShape,
+    ) -> Self {
         let mut sumchecks: Vec<Vec<Vec<Ext>>> = Vec::new();
-        let mut currents: Vec<Vec<(CurrentBlock, PathStore)>> = Vec::new();
-        let mut nexts: Vec<Vec<(Vec<Ext>, PathStore)>> = Vec::new();
+        let mut currents: Vec<Vec<(CurrentBlock, Vec<WrapDigest>)>> = Vec::new();
+        let mut nexts: Vec<Vec<(Vec<Ext>, Vec<WrapDigest>)>> = Vec::new();
         let mut roots: Vec<Option<WrapDigest>> = Vec::new();
         let mut oods: Vec<Option<Ext>> = Vec::new();
         let mut nonces: Vec<RoundNonces> = Vec::new();
@@ -2276,7 +2289,7 @@ impl RoundStorage {
             };
             // A path of `words` siblings, hinted now.
             let next_path = |b: &mut LfmBuilder, at: &mut u32, words: usize| {
-                PathStore((0..words).map(|_| next_digest(b, at)).collect())
+                (0..words).map(|_| next_digest(b, at)).collect::<Vec<_>>()
             };
             let sumcheck: Vec<Vec<Ext>> = (0..shape.messages(r))
                 .map(|_| (0..2).map(|_| next_word(b, &mut at).as_ext()).collect())
@@ -2318,7 +2331,7 @@ impl RoundStorage {
             } else {
                 shape.queries(r) * shape.trees_at(r)
             };
-            let current: Vec<(CurrentBlock, PathStore)> = (0..openings)
+            let current: Vec<(CurrentBlock, Vec<WrapDigest>)> = (0..openings)
                 .map(|_| {
                     let values = if r == 0 {
                         let felts: Vec<Felt> = (0..block)
@@ -2378,8 +2391,7 @@ impl RoundStorage {
             "the round walk and the word count are one derivation"
         );
 
-        Self {
-            shape: shape.clone(),
+        Self(kc_body::hint::RoundStorage {
             sumchecks,
             currents,
             nexts,
@@ -2389,39 +2401,13 @@ impl RoundStorage {
             current_caps,
             next_caps,
             sent,
-        }
+        })
     }
 
     /// The query openings, current and successor, borrowing this storage.
     #[allow(clippy::type_complexity)]
     pub fn openings(&self) -> (Vec<Vec<QueryOpening<'_>>>, Vec<Vec<QueryOpening<'_>>>) {
-        let current: Vec<Vec<QueryOpening<'_>>> = self
-            .currents
-            .iter()
-            .map(|round| {
-                round
-                    .iter()
-                    .map(|(values, path)| QueryOpening {
-                        values: values.as_block(),
-                        siblings: path.siblings(),
-                    })
-                    .collect()
-            })
-            .collect();
-        let next: Vec<Vec<QueryOpening<'_>>> = self
-            .nexts
-            .iter()
-            .map(|round| {
-                round
-                    .iter()
-                    .map(|(values, path)| QueryOpening {
-                        values: BlockValues::Ext(values),
-                        siblings: path.siblings(),
-                    })
-                    .collect()
-            })
-            .collect();
-        (current, next)
+        self.0.openings()
     }
 
     /// The wires `emit_verify_weighted` takes, borrowing this storage and the
@@ -2431,19 +2417,7 @@ impl RoundStorage {
         current: &'a [Vec<QueryOpening<'a>>],
         next: &'a [Vec<QueryOpening<'a>>],
     ) -> Vec<ChainRoundWires<'a>> {
-        (0..self.shape.rounds())
-            .map(|r| ChainRoundWires {
-                sumcheck: &self.sumchecks[r],
-                next_root: self.roots[r],
-                ood_value: self.oods[r],
-                nonces: self.nonces[r],
-                current: &current[r],
-                next: &next[r],
-                current_cap: &self.current_caps[r],
-                next_cap: &self.next_caps[r],
-                final_poly: &self.sent[r],
-            })
-            .collect()
+        self.0.wires(current, next)
     }
 }
 
@@ -3156,6 +3130,113 @@ mod kc_port_tests {
                     "{shape:?} under {mux:?}"
                 );
             }
+        }
+    }
+
+    /// A chain's storage as text: every wire's cell, each node by its own cells.
+    fn storage_text(s: &RoundStorage) -> String {
+        let nodes = |d: &[WrapDigest]| {
+            d.iter()
+                .map(|n| format!("{:?}", n.cells()))
+                .collect::<Vec<_>>()
+        };
+        let s = &s.0;
+        let currents: Vec<Vec<String>> = s
+            .currents
+            .iter()
+            .map(|round| {
+                round
+                    .iter()
+                    .map(|(values, path)| {
+                        let v = match values {
+                            CurrentBlock::Base(f) => format!("B{f:?}"),
+                            CurrentBlock::Ext(e) => format!("E{e:?}"),
+                        };
+                        format!("{v} {:?}", nodes(path))
+                    })
+                    .collect()
+            })
+            .collect();
+        let nonces: Vec<_> = s
+            .nonces
+            .iter()
+            .map(|n| (n.folding, n.ood, n.query))
+            .collect();
+        let roots: Vec<_> = s
+            .roots
+            .iter()
+            .map(|r| r.map(|n| format!("{:?}", n.cells())))
+            .collect();
+        format!(
+            "{:?} {currents:?} {} {roots:?} {:?} {nonces:?} {:?} {:?} {:?}",
+            s.sumchecks,
+            s.nexts.len(),
+            s.oods,
+            s.current_caps.iter().map(|c| nodes(c)).collect::<Vec<_>>(),
+            s.next_caps.iter().map(|c| nodes(c)).collect::<Vec<_>>(),
+            s.sent
+        )
+    }
+
+    /// kcsound batch 12: a chain's round wires and a group's chains hinted through the
+    /// value-blind body ([`kc_body::hint`]) are the pre-port walk's, instruction for
+    /// instruction, scope mark for scope mark and wire for wire: over the round-form cases (caps,
+    /// coset leaves, a final polynomial, grinds), each also as a grouped run of three (one tree a
+    /// polynomial, and joint).
+    #[test]
+    fn ported_round_storage_matches_the_legacy_one() {
+        use super::super::builder::census_hook;
+        use super::super::whir_b3_tests::round_form;
+        use super::super::whir_epoch::{hint_group_chains_any_width, hint_group_chains_shaped};
+        // (the chain's own shape, the per-polynomial shape its group is cut from)
+        let mut shapes = Vec::new();
+        for case in round_form::cases() {
+            let cfg = round_form::config(&case);
+            let one = ChainShape::for_hash(&cfg, case.n, WrapHash::Blake3);
+            shapes.push((one.clone(), one));
+            for round0 in [Round0Trees::Each, Round0Trees::One] {
+                let mut grouped = cfg;
+                grouped.format.group = GroupFold::Indexed;
+                grouped.format.round0 = round0;
+                let per = ChainShape::for_hash(&grouped, case.n, WrapHash::Blake3);
+                shapes.push((per.run(3), per));
+            }
+        }
+        assert!(shapes.iter().any(|(s, _)| s.joint()));
+        assert!(shapes.iter().any(|(s, _)| s.final_at.is_some()));
+        assert!(shapes.iter().any(|(s, _)| s.caps.iter().any(|&c| c > 0)));
+        for (shape, per) in &shapes {
+            let go = |legacy: bool| {
+                census_hook::ON.with(|o| o.set(true));
+                census_hook::N.with(|n| n.set(0));
+                census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                let mut b = LfmBuilder::new()
+                    .with_wrap_hash(WrapHash::Blake3)
+                    .with_b3_lean(true);
+                let arena = b.declare_arena(1 << 24);
+                let s = if legacy {
+                    RoundStorage::hint_any_width(&mut b, arena, 5, shape)
+                } else {
+                    RoundStorage::hint(&mut b, arena, 5, shape)
+                };
+                let mut at = 9 + RoundStorage::words(shape);
+                let g = if legacy {
+                    hint_group_chains_any_width(&mut b, arena, &mut at, 3, per)
+                } else {
+                    hint_group_chains_shaped(&mut b, arena, &mut at, 3, per)
+                };
+                census_hook::ON.with(|o| o.set(false));
+                let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                let chains: Vec<String> = g.storage.iter().map(storage_text).collect();
+                format!(
+                    "{at} {:?} {marks:?} {} {:?} {:?} {chains:?}",
+                    b.instrs(),
+                    storage_text(&s),
+                    g.finals,
+                    g.runs
+                )
+            };
+            assert_eq!(go(true), go(false), "{shape:?}");
         }
     }
 

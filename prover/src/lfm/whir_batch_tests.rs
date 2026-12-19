@@ -1176,6 +1176,76 @@ fn the_two_layer_legs_words_are_its_own() {
     }
 }
 
+/// kcsound batch 12: the batched and local argue hints through the value-blind body
+/// ([`kc_body::hint`]) are the pre-port ones, instruction for instruction and wire for wire,
+/// under each ladder, packed, with the constraint rounds at the block's shape and at a data
+/// shape, and with a stream tail.
+#[test]
+fn ported_argue_hints_match_the_legacy_ones() {
+    use super::whir_batch::legacy_hints::{
+        legacy_hint_batched_after_g_stream, legacy_hint_batched_classed, legacy_hint_local_shaped,
+        local_text, store_text,
+    };
+    use super::whir_batch::{hint_batched_after_g_stream, hint_batched_classed, hint_local_shaped};
+    let fixtures = [
+        Fixture::new(),
+        Fixture::new().on(GkrLadder::Double),
+        Fixture::new().on(GkrLadder::DoubleC2),
+        Fixture::packed(),
+    ];
+    for fixture in fixtures {
+        let ladder = fixture.ladder;
+        with_run_on(
+            fixture,
+            27,
+            |_| {},
+            |run| {
+                let sources: usize = run.shapes.iter().map(|s| s.sources().len()).sum();
+                for (rounds_at, stream) in [
+                    (None, None),
+                    (Some((3, 5)), None),
+                    (None, Some(sources + 3)),
+                ] {
+                    let go = |legacy: bool| {
+                        let mut b = LfmBuilder::new();
+                        let arena = b.declare_arena(1 << 20);
+                        let mut at = 7u32;
+                        let (s1, s2, l) = if legacy {
+                            (
+                                legacy_hint_batched_classed(
+                                    &mut b, arena, &mut at, run.shapes, run.plan, run.plan, ladder,
+                                ),
+                                legacy_hint_batched_after_g_stream(
+                                    &mut b, arena, &mut at, run.shapes, run.plan, rounds_at, stream,
+                                ),
+                                legacy_hint_local_shaped(&mut b, arena, &mut at, run.plan, ladder),
+                            )
+                        } else {
+                            (
+                                hint_batched_classed(
+                                    &mut b, arena, &mut at, run.shapes, run.plan, run.plan, ladder,
+                                ),
+                                hint_batched_after_g_stream(
+                                    &mut b, arena, &mut at, run.shapes, run.plan, rounds_at, stream,
+                                ),
+                                hint_local_shaped(&mut b, arena, &mut at, run.plan, ladder),
+                            )
+                        };
+                        format!(
+                            "{at} {:?} {} {} {}",
+                            b.instrs(),
+                            store_text(&s1),
+                            store_text(&s2),
+                            local_text(&l)
+                        )
+                    };
+                    assert_eq!(go(true), go(false), "{ladder:?} {rounds_at:?} {stream:?}");
+                }
+            },
+        );
+    }
+}
+
 /// A one-value edit of a batched argue, named by its site.
 type ArgueTamper = Box<dyn Fn(&mut BatchedArgue<E>)>;
 

@@ -34,11 +34,7 @@ const ASSERT_ROWS: usize = 2;
 /// evaluations) and every active tree's halves — one under a one-layer
 /// relation, `h₀` then `h₁` under a two-layer one
 /// ([`multilinear::gkr_lockstep::ladder_steps`]).
-pub struct LadderStepWires {
-    pub sumcheck: Vec<Vec<Ext>>,
-    /// `[p_lo, p_hi, q_lo, q_hi]` per half, the active trees in table order.
-    pub halves: Vec<[Ext; 4]>,
-}
+pub type LadderStepWires = kc_body::hint::LadderStepWires<LfmBuilder>;
 
 /// The `BatchedArgue` as wires. Every field is proof data.
 pub struct BatchedArgueWires<'a> {
@@ -1706,35 +1702,32 @@ pub(crate) fn hint_batched_classed(
     ladders: &ArguePlan,
     ladder: GkrLadder,
 ) -> BatchedStore {
-    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> { b.hint_run(arena, at, count) };
-    let bus_outputs = (0..ladders.trees())
-        .map(|_| {
-            let pq = take(b, 2);
-            (pq[0], pq[1])
-        })
-        .collect();
-    let gkr = ladders
-        .bins
-        .iter()
-        .map(|bin| {
-            ladder_steps(&tree_heights(ladders, bin), ladder)
-                .iter()
-                .map(|step| LadderStepWires {
-                    sumcheck: (0..step.parent).map(|_| take(b, step.degree)).collect(),
-                    halves: (0..step.halves())
-                        .map(|_| {
-                            let h = take(b, 4);
-                            [h[0], h[1], h[2], h[3]]
-                        })
-                        .collect(),
-                })
-                .collect()
-        })
-        .collect();
+    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let (bus_outputs, gkr) =
+        kc_body::hint::hint_ladders(b, &mut cur, ladders.trees(), &ladder_words(ladders, ladder));
+    *at = cur.at;
     let mut store = hint_batched_after_g(b, arena, at, shapes, plan);
     store.bus_outputs = bus_outputs;
     store.gkr = gkr;
     store
+}
+
+/// Each bin's ladder steps as the body's arena layout ([`kc_body::hint::LadderWords`]), from the
+/// plan alone.
+fn ladder_words(plan: &ArguePlan, ladder: GkrLadder) -> Vec<Vec<kc_body::hint::LadderWords>> {
+    plan.bins
+        .iter()
+        .map(|bin| {
+            ladder_steps(&tree_heights(plan, bin), ladder)
+                .iter()
+                .map(|step| kc_body::hint::LadderWords {
+                    parent: step.parent,
+                    degree: step.degree,
+                    halves: step.halves(),
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Route 2, B7a: a batched argue's wires after phase G ([`push_batched_words_after_g`]'s order);
@@ -1776,37 +1769,32 @@ pub(crate) fn hint_batched_after_g_stream(
     rounds_at: Option<(usize, usize)>,
     stream_cells: Option<usize>,
 ) -> BatchedStore {
-    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> { b.hint_run(arena, at, count) };
-    let bus_outputs = Vec::new();
-    let gkr = Vec::new();
-    let constraint = match rounds_at {
-        Some((k, d_cap)) => (0..k).map(|_| take(b, d_cap)).collect(),
-        None => (0..plan.num_vars).map(|_| take(b, plan.degree)).collect(),
-    };
-    let factor_values: Vec<Vec<Ext>> = shapes.iter().map(|s| take(b, s.sources().len())).collect();
-    let stream_tail = stream_cells.map(|total| {
-        let c: usize = factor_values.iter().map(Vec::len).sum();
-        take(b, total.saturating_sub(c))
-    });
-    let reduce_parts = shapes
-        .iter()
-        .enumerate()
-        .map(|(t, shape)| {
-            plan.shapes[t].shifted.then(|| {
-                let rounds = (0..shape.num_vars)
-                    .map(|_| take(b, REDUCE_DEGREE))
-                    .collect();
-                (rounds, take(b, shape.num_columns))
+    let words = kc_body::hint::AfterGWords {
+        constraint: rounds_at.unwrap_or((plan.num_vars, plan.degree)),
+        tables: shapes
+            .iter()
+            .enumerate()
+            .map(|(t, shape)| kc_body::hint::TableWords {
+                sources: shape.sources().len(),
+                reduce: plan.shapes[t].shifted.then_some((
+                    shape.num_vars,
+                    REDUCE_DEGREE,
+                    shape.num_columns,
+                )),
             })
-        })
-        .collect();
+            .collect(),
+        stream_cells,
+    };
+    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let w = kc_body::hint::hint_after_g(b, &mut cur, &words);
+    *at = cur.at;
     BatchedStore {
-        bus_outputs,
-        gkr,
-        constraint,
-        factor_values,
-        reduce_parts,
-        stream_tail,
+        bus_outputs: Vec::new(),
+        gkr: Vec::new(),
+        constraint: w.constraint,
+        factor_values: w.factor_values,
+        reduce_parts: w.reduce_parts,
+        stream_tail: w.stream_tail,
     }
 }
 
@@ -1994,31 +1982,10 @@ pub(crate) fn hint_local_shaped(
     plan: &ArguePlan,
     ladder: GkrLadder,
 ) -> LocalStore {
-    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> { b.hint_run(arena, at, count) };
-    let bus_outputs = (0..plan.trees())
-        .map(|_| {
-            let pq = take(b, 2);
-            (pq[0], pq[1])
-        })
-        .collect();
-    let gkr = plan
-        .bins
-        .iter()
-        .map(|bin| {
-            ladder_steps(&tree_heights(plan, bin), ladder)
-                .iter()
-                .map(|step| LadderStepWires {
-                    sumcheck: (0..step.parent).map(|_| take(b, step.degree)).collect(),
-                    halves: (0..step.halves())
-                        .map(|_| {
-                            let h = take(b, 4);
-                            [h[0], h[1], h[2], h[3]]
-                        })
-                        .collect(),
-                })
-                .collect()
-        })
-        .collect();
+    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let (bus_outputs, gkr) =
+        kc_body::hint::hint_ladders(b, &mut cur, plan.trees(), &ladder_words(plan, ladder));
+    *at = cur.at;
     LocalStore { bus_outputs, gkr }
 }
 
@@ -2295,6 +2262,168 @@ pub(crate) fn emit_batched_walk(
         walk.points.push(table.point);
     }
     walk
+}
+
+/// The pre-port arena hints (the port test's oracles).
+#[cfg(test)]
+pub(crate) mod legacy_hints {
+    use super::*;
+
+    /// One ladder's wires as text (the port test's comparison).
+    fn ladders_text(gkr: &[Vec<LadderStepWires>]) -> String {
+        gkr.iter()
+            .map(|bin| {
+                bin.iter()
+                    .map(|step| format!("{:?} {:?}", step.sumcheck, step.halves))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    /// A batched store's wires as text (the port test's comparison).
+    pub(crate) fn store_text(s: &BatchedStore) -> String {
+        format!(
+            "{:?} [{}] {:?} {:?} {:?} {:?}",
+            s.bus_outputs,
+            ladders_text(&s.gkr),
+            s.constraint,
+            s.factor_values,
+            s.reduce_parts,
+            s.stream_tail
+        )
+    }
+
+    /// A local store's wires as text (the port test's comparison).
+    pub(crate) fn local_text(s: &LocalStore) -> String {
+        format!("{:?} [{}]", s.bus_outputs, ladders_text(&s.gkr))
+    }
+
+    /// The pre-port [`super::hint_batched_classed`].
+    pub(crate) fn legacy_hint_batched_classed(
+        b: &mut LfmBuilder,
+        arena: super::super::instr::ArenaId,
+        at: &mut u32,
+        shapes: &[TableShape<'_>],
+        plan: &ArguePlan,
+        ladders: &ArguePlan,
+        ladder: GkrLadder,
+    ) -> BatchedStore {
+        let mut take =
+            |b: &mut LfmBuilder, count: usize| -> Vec<Ext> { b.hint_run(arena, at, count) };
+        let bus_outputs = (0..ladders.trees())
+            .map(|_| {
+                let pq = take(b, 2);
+                (pq[0], pq[1])
+            })
+            .collect();
+        let gkr = ladders
+            .bins
+            .iter()
+            .map(|bin| {
+                ladder_steps(&tree_heights(ladders, bin), ladder)
+                    .iter()
+                    .map(|step| LadderStepWires {
+                        sumcheck: (0..step.parent).map(|_| take(b, step.degree)).collect(),
+                        halves: (0..step.halves())
+                            .map(|_| {
+                                let h = take(b, 4);
+                                [h[0], h[1], h[2], h[3]]
+                            })
+                            .collect(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut store = legacy_hint_batched_after_g_stream(b, arena, at, shapes, plan, None, None);
+        store.bus_outputs = bus_outputs;
+        store.gkr = gkr;
+        store
+    }
+
+    /// The pre-port [`super::hint_batched_after_g_stream`].
+    pub(crate) fn legacy_hint_batched_after_g_stream(
+        b: &mut LfmBuilder,
+        arena: super::super::instr::ArenaId,
+        at: &mut u32,
+        shapes: &[TableShape<'_>],
+        plan: &ArguePlan,
+        rounds_at: Option<(usize, usize)>,
+        stream_cells: Option<usize>,
+    ) -> BatchedStore {
+        let mut take =
+            |b: &mut LfmBuilder, count: usize| -> Vec<Ext> { b.hint_run(arena, at, count) };
+        let bus_outputs = Vec::new();
+        let gkr = Vec::new();
+        let constraint = match rounds_at {
+            Some((k, d_cap)) => (0..k).map(|_| take(b, d_cap)).collect(),
+            None => (0..plan.num_vars).map(|_| take(b, plan.degree)).collect(),
+        };
+        let factor_values: Vec<Vec<Ext>> =
+            shapes.iter().map(|s| take(b, s.sources().len())).collect();
+        let stream_tail = stream_cells.map(|total| {
+            let c: usize = factor_values.iter().map(Vec::len).sum();
+            take(b, total.saturating_sub(c))
+        });
+        let reduce_parts = shapes
+            .iter()
+            .enumerate()
+            .map(|(t, shape)| {
+                plan.shapes[t].shifted.then(|| {
+                    let rounds = (0..shape.num_vars)
+                        .map(|_| take(b, REDUCE_DEGREE))
+                        .collect();
+                    (rounds, take(b, shape.num_columns))
+                })
+            })
+            .collect();
+        BatchedStore {
+            bus_outputs,
+            gkr,
+            constraint,
+            factor_values,
+            reduce_parts,
+            stream_tail,
+        }
+    }
+
+    /// The pre-port [`super::hint_local_shaped`].
+    pub(crate) fn legacy_hint_local_shaped(
+        b: &mut LfmBuilder,
+        arena: super::super::instr::ArenaId,
+        at: &mut u32,
+        plan: &ArguePlan,
+        ladder: GkrLadder,
+    ) -> LocalStore {
+        let mut take =
+            |b: &mut LfmBuilder, count: usize| -> Vec<Ext> { b.hint_run(arena, at, count) };
+        let bus_outputs = (0..plan.trees())
+            .map(|_| {
+                let pq = take(b, 2);
+                (pq[0], pq[1])
+            })
+            .collect();
+        let gkr = plan
+            .bins
+            .iter()
+            .map(|bin| {
+                ladder_steps(&tree_heights(plan, bin), ladder)
+                    .iter()
+                    .map(|step| LadderStepWires {
+                        sumcheck: (0..step.parent).map(|_| take(b, step.degree)).collect(),
+                        halves: (0..step.halves())
+                            .map(|_| {
+                                let h = take(b, 4);
+                                [h[0], h[1], h[2], h[3]]
+                            })
+                            .collect(),
+                    })
+                    .collect()
+            })
+            .collect();
+        LocalStore { bus_outputs, gkr }
+    }
 }
 
 #[cfg(test)]
