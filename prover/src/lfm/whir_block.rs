@@ -1678,13 +1678,10 @@ impl WhirBlockPlan {
             check_round_form_height(format_args!("table {table}"), usize::from(num_vars))?;
         }
         // Design B's key path: the release shape table the lean parts read (one leaf, the block's
-        // labels); every other deriver derives every part.
+        // labels; or a two-card range plan, whose partition its leaf map gives, so no cost is
+        // read either); every other deriver derives every part.
         let lean = match &prepared_roots {
-            PreparedRootsFrom::VerifierLean(_, table)
-                if num_leaves == 1 && matches!(regime, LabelRegime::Block) =>
-            {
-                Some(*table)
-            }
+            PreparedRootsFrom::VerifierLean(_, table) if num_leaves == 1 => Some(*table),
             _ => None,
         };
         let frame = block_frame_laps(statement, program, proof_options, format, None)
