@@ -4,9 +4,13 @@
 
 use crate::tables::types::FE;
 
-use super::builder::{Bit, Felt, LfmBuilder};
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+use super::builder::Bit;
+use super::builder::{Felt, LfmBuilder};
 use super::layout::b3l::DIGEST_WORDS;
-use super::transcript_replay::{ByteString, TranscriptReplay};
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+use super::transcript_replay::ByteString;
+use super::transcript_replay::TranscriptReplay;
 
 /// The grinding prefix, `crypto/stark/src/grinding.rs`'s `PREFIX`.
 const GRINDING_PREFIX: [u8; 8] = 0x0123_4567_89ab_cded_u64.to_be_bytes();
@@ -161,6 +165,7 @@ pub(super) fn emit_grinding_check_live(
 
 /// Encode the nonce as big-endian bytes using `felt_be_halves`. The transcript reads each half
 /// little-endian, so the high word comes first and both words are byte-swapped.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 pub(super) fn nonce_halves(b: &mut LfmBuilder, nonce: Felt) -> [Felt; 2] {
     super::transcript_replay::felt_be_halves(b, nonce)
 }

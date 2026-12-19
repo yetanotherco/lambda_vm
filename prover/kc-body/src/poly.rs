@@ -51,3 +51,43 @@ pub fn emit_newton_step<B: KcBuild>(b: &mut B, r: B::Ext, j: usize) -> B::Ext {
     b.leave("emit_newton_step");
     out
 }
+
+/// One sumcheck round's next claim: `g(0) = claim − g(1)` recovered, the difference triangle's
+/// heads, and the Newton nest at the challenge (`u_0 = r`, `u_k` by [`emit_newton_step`]).
+pub fn emit_sumcheck_round<B: KcBuild>(
+    b: &mut B,
+    claim: B::Ext,
+    evaluations: &[B::Ext],
+    challenge: B::Ext,
+) -> B::Ext {
+    b.enter("emit_sumcheck_round");
+    let d = evaluations.len();
+    assert!(
+        d >= 1,
+        "a sumcheck round sends at least one evaluation; the host clamps the degree to 1"
+    );
+    let mut level = Vec::with_capacity(d + 1);
+    level.push(b.esub(claim, evaluations[0]));
+    level.extend_from_slice(evaluations);
+    let mut deltas = Vec::with_capacity(d + 1);
+    deltas.push(level[0]);
+    while level.len() > 1 {
+        let next: Vec<B::Ext> = level
+            .windows(2)
+            .map(|pair| b.esub(pair[1], pair[0]))
+            .collect();
+        deltas.push(next[0]);
+        level = next;
+    }
+    let mut acc = deltas[d];
+    for k in (0..d).rev() {
+        let u = if k == 0 {
+            challenge
+        } else {
+            emit_newton_step(b, challenge, k)
+        };
+        acc = b.emul_add(u, acc, deltas[k]);
+    }
+    b.leave("emit_sumcheck_round");
+    acc
+}

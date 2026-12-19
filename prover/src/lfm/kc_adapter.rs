@@ -67,6 +67,12 @@ impl KcBuild for LfmBuilder {
     fn emul_add(&mut self, a: Ext, b: Ext, c: Ext) -> Ext {
         LfmBuilder::emul_add(self, a, b, c)
     }
+    fn ediv(&mut self, a: Ext, b: Ext) -> Ext {
+        LfmBuilder::ediv(self, a, b)
+    }
+    fn assert_eq_ext(&mut self, a: Ext, b: Ext) {
+        LfmBuilder::assert_eq_ext(self, a, b)
+    }
     #[track_caller]
     fn ext_lit(&mut self, v: FEE) -> Ext {
         LfmBuilder::ext_lit(self, &v)

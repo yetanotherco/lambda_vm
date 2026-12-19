@@ -19,6 +19,7 @@ pub mod air;
 pub mod b3;
 pub mod bus;
 pub mod cap;
+pub mod chain;
 pub mod epoch;
 pub mod fold;
 pub mod poly;
@@ -80,6 +81,10 @@ pub trait KcBuild {
     fn emul(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
     /// `a·b + c`.
     fn emul_add(&mut self, a: Self::Ext, b: Self::Ext, c: Self::Ext) -> Self::Ext;
+    /// `a / b` in the extension, constrained as `b·out = a`.
+    fn ediv(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
+    /// `a = b` in the extension, asserted (nothing flows back).
+    fn assert_eq_ext(&mut self, a: Self::Ext, b: Self::Ext);
     /// A per-instance extension value as its literal row (fresh under the uniform literal form).
     fn ext_lit(&mut self, v: Self::LitExt) -> Self::Ext;
     /// A pooled extension constant, resolved as `c` says.

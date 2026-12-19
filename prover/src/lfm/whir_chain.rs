@@ -1315,24 +1315,7 @@ pub fn emit_power_coefficients(b: &mut LfmBuilder, values: &[Ext], n: usize) -> 
 /// `Mle::evaluate_at(values, point)`, emitted: the first coordinate folds the
 /// halves (the index's top bit), each fold `lo + p·(hi − lo)`.
 pub fn emit_mle_eval(b: &mut LfmBuilder, values: &[Ext], point: &[Ext]) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_mle_eval");
-    assert_eq!(
-        values.len(),
-        1usize << point.len(),
-        "2^{} values",
-        point.len()
-    );
-    let mut current: Vec<Ext> = values.to_vec();
-    for p in point {
-        let half = current.len() / 2;
-        current = (0..half)
-            .map(|j| {
-                let gap = b.esub(current[j + half], current[j]);
-                b.emul_add(*p, gap, current[j])
-            })
-            .collect();
-    }
-    current[0]
+    kc_body::chain::emit_mle_eval(b, values, point)
 }
 
 /// Test only: where each check of a chain's emission begins, as the builder's
@@ -1450,38 +1433,13 @@ pub(crate) mod onechain_steps {
 /// wires and never hinted (REV-B2-JUDGE B2-5). An absent slot `p ≥ trees` has
 /// no `eq` at all. `1 − ρ_i` is emitted once a position, when a slot reads it.
 pub fn emit_eq_index(b: &mut LfmBuilder, rho: &[Ext], trees: usize, one: Ext) -> Vec<Ext> {
-    let _cs = super::builder::census_hook::Scope::new("emit_eq_index");
     let m = rho.len();
     assert_eq!(
         m,
         index_vars(trees),
         "{trees} slots bind {m} index variables"
     );
-    let mut complement: Vec<Option<Ext>> = vec![None; m];
-    let mut eqs = Vec::with_capacity(trees);
-    for p in 0..trees {
-        let mut acc: Option<Ext> = None;
-        for (i, &r) in rho.iter().enumerate() {
-            let factor = if (p >> (m - 1 - i)) & 1 == 1 {
-                r
-            } else {
-                match complement[i] {
-                    Some(c) => c,
-                    None => {
-                        let c = b.esub(one, r);
-                        complement[i] = Some(c);
-                        c
-                    }
-                }
-            };
-            acc = Some(match acc {
-                None => factor,
-                Some(a) => b.emul(a, factor),
-            });
-        }
-        eqs.push(acc.expect("a run of two or more binds an index variable"));
-    }
-    eqs
+    kc_body::chain::emit_eq_index(b, rho, trees, one)
 }
 
 /// `Σ_p eqs[p]·block_p`, value by value: the one `2^k0` block a grouped round
@@ -1567,23 +1525,10 @@ pub fn emit_out_of_domain_point(
     vars: usize,
     one: Ext,
 ) -> Vec<Ext> {
-    let _cs = super::builder::census_hook::Scope::new("emit_out_of_domain_point");
     let depth = successor_domain.log_size();
     #[cfg(test)]
     chain_draws::ood_domain(depth);
-    assert!(
-        vars <= depth + 1,
-        "the point is a prefix of the domain's squarings"
-    );
-    let mut powers = Vec::with_capacity(depth + 1);
-    powers.push(z0);
-    for j in 0..depth {
-        let squared = b.emul(powers[j], powers[j]);
-        powers.push(squared);
-    }
-    emit_require_out_of_domain(b, powers[depth], one);
-    powers.truncate(vars);
-    powers
+    kc_body::chain::emit_out_of_domain_point(b, z0, depth, vars, one)
 }
 
 /// ★ `require_out_of_domain` (`whir_chain.rs:88-101`), emitted as a REFUSAL.
@@ -1600,9 +1545,7 @@ pub fn emit_out_of_domain_point(
 /// nothing can exercise is a check that cannot fail, and the cure is to make it
 /// callable so a test can hand it the input the protocol never will.
 pub fn emit_require_out_of_domain(b: &mut LfmBuilder, raised: Ext, one: Ext) {
-    let _cs = super::builder::census_hook::Scope::new("emit_require_out_of_domain");
-    let gap = b.esub(raised, one);
-    let _ = b.ediv(one, gap);
+    kc_body::chain::emit_require_out_of_domain(b, raised, one)
 }
 
 /// ★ The chain's last check: `final_value == claim · weight⁻¹`.
@@ -1617,10 +1560,7 @@ pub fn emit_require_out_of_domain(b: &mut LfmBuilder, raised: Ext, one: Ext) {
 /// replaced this with the cross-multiplied form and all four chain tests stayed
 /// green. The gap is closed by calling this directly with the degenerate input.
 pub fn emit_final_check(b: &mut LfmBuilder, claim: Ext, weight: Ext, final_value: Ext, one: Ext) {
-    let _cs = super::builder::census_hook::Scope::new("emit_final_check");
-    let inv = b.ediv(one, weight);
-    let required = b.emul(claim, inv);
-    b.assert_eq_ext(final_value, required);
+    kc_body::chain::emit_final_check(b, claim, weight, final_value, one)
 }
 
 /// `whir_round::verify` and `verify_final`: draw every query position, then
@@ -1851,49 +1791,20 @@ pub fn emit_shift_weight(
     b: &mut LfmBuilder,
     shift: &[(Ext, Vec<Felt>, usize)],
     alphas: &[Ext],
-    mut weight: Ext,
+    weight: Ext,
     one: Ext,
 ) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_shift_weight");
-    let Some(first) = shift.iter().map(|(_, _, bound)| *bound).min() else {
-        return weight;
-    };
-    super::builder::census_hook::note(|| {
-        let points: Vec<usize> = shift.iter().map(|(_, p, _)| p.len()).collect();
-        format!(
-            "shiftw claims{} first{first} alphas{} points{points:?}",
-            shift.len(),
-            alphas.len()
-        )
-    });
-    // `(1 − α_i, 2α_i − 1)` for every challenge a claim reads.
-    let prepared: Vec<(Ext, Ext)> = alphas[first..]
-        .iter()
-        .map(|&alpha| {
-            let low = b.esub(one, alpha);
-            let slope = b.esub(alpha, low);
-            (low, slope)
-        })
-        .collect();
-    for (scale, point, bound) in shift {
-        assert_eq!(
-            point.len(),
-            alphas.len() - bound,
-            "a shift claim's point has the successor's variables"
-        );
-        let mut eq: Option<Ext> = None;
-        for (i, y) in point.iter().enumerate() {
-            let (low, slope) = prepared[bound - first + i];
-            let factor = b.emul_add(slope, y.as_ext(), low);
-            eq = Some(match eq {
-                None => factor,
-                Some(acc) => b.emul(acc, factor),
-            });
-        }
-        let eq = eq.expect("a shift claim has a variable");
-        weight = b.emul_add(*scale, eq, weight);
+    if let Some(first) = shift.iter().map(|(_, _, bound)| *bound).min() {
+        super::builder::census_hook::note(|| {
+            let points: Vec<usize> = shift.iter().map(|(_, p, _)| p.len()).collect();
+            format!(
+                "shiftw claims{} first{first} alphas{} points{points:?}",
+                shift.len(),
+                alphas.len()
+            )
+        });
     }
-    weight
+    kc_body::chain::emit_shift_weight(b, shift, alphas, weight, one)
 }
 
 /// Test only: every value the emitted chain draws from its transcript, in
@@ -2742,5 +2653,225 @@ impl ChipRows {
     /// The rows by chip of a compiled program.
     pub fn of(program: &super::compiler::LfmProgram) -> Self {
         Self::of_instrs(&program.instrs)
+    }
+}
+
+// The pre-port emitters, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_mle_eval(b: &mut LfmBuilder, values: &[Ext], point: &[Ext]) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_mle_eval");
+    assert_eq!(
+        values.len(),
+        1usize << point.len(),
+        "2^{} values",
+        point.len()
+    );
+    let mut current: Vec<Ext> = values.to_vec();
+    for p in point {
+        let half = current.len() / 2;
+        current = (0..half)
+            .map(|j| {
+                let gap = b.esub(current[j + half], current[j]);
+                b.emul_add(*p, gap, current[j])
+            })
+            .collect();
+    }
+    current[0]
+}
+
+#[cfg(test)]
+fn legacy_emit_eq_index(b: &mut LfmBuilder, rho: &[Ext], trees: usize, one: Ext) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_eq_index");
+    let m = rho.len();
+    assert_eq!(
+        m,
+        index_vars(trees),
+        "{trees} slots bind {m} index variables"
+    );
+    let mut complement: Vec<Option<Ext>> = vec![None; m];
+    let mut eqs = Vec::with_capacity(trees);
+    for p in 0..trees {
+        let mut acc: Option<Ext> = None;
+        for (i, &r) in rho.iter().enumerate() {
+            let factor = if (p >> (m - 1 - i)) & 1 == 1 {
+                r
+            } else {
+                match complement[i] {
+                    Some(c) => c,
+                    None => {
+                        let c = b.esub(one, r);
+                        complement[i] = Some(c);
+                        c
+                    }
+                }
+            };
+            acc = Some(match acc {
+                None => factor,
+                Some(a) => b.emul(a, factor),
+            });
+        }
+        eqs.push(acc.expect("a run of two or more binds an index variable"));
+    }
+    eqs
+}
+
+#[cfg(test)]
+fn legacy_emit_out_of_domain_point(
+    b: &mut LfmBuilder,
+    z0: Ext,
+    successor_domain: &Domain<GoldilocksField>,
+    vars: usize,
+    one: Ext,
+) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_out_of_domain_point");
+    let depth = successor_domain.log_size();
+    assert!(
+        vars <= depth + 1,
+        "the point is a prefix of the domain's squarings"
+    );
+    let mut powers = Vec::with_capacity(depth + 1);
+    powers.push(z0);
+    for j in 0..depth {
+        let squared = b.emul(powers[j], powers[j]);
+        powers.push(squared);
+    }
+    legacy_emit_require_out_of_domain(b, powers[depth], one);
+    powers.truncate(vars);
+    powers
+}
+
+#[cfg(test)]
+fn legacy_emit_require_out_of_domain(b: &mut LfmBuilder, raised: Ext, one: Ext) {
+    let _cs = super::builder::census_hook::Scope::new("emit_require_out_of_domain");
+    let gap = b.esub(raised, one);
+    let _ = b.ediv(one, gap);
+}
+
+#[cfg(test)]
+fn legacy_emit_final_check(
+    b: &mut LfmBuilder,
+    claim: Ext,
+    weight: Ext,
+    final_value: Ext,
+    one: Ext,
+) {
+    let _cs = super::builder::census_hook::Scope::new("emit_final_check");
+    let inv = b.ediv(one, weight);
+    let required = b.emul(claim, inv);
+    b.assert_eq_ext(final_value, required);
+}
+
+#[cfg(test)]
+fn legacy_emit_shift_weight(
+    b: &mut LfmBuilder,
+    shift: &[(Ext, Vec<Felt>, usize)],
+    alphas: &[Ext],
+    mut weight: Ext,
+    one: Ext,
+) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_shift_weight");
+    let Some(first) = shift.iter().map(|(_, _, bound)| *bound).min() else {
+        return weight;
+    };
+    super::builder::census_hook::note(|| {
+        let points: Vec<usize> = shift.iter().map(|(_, p, _)| p.len()).collect();
+        format!(
+            "shiftw claims{} first{first} alphas{} points{points:?}",
+            shift.len(),
+            alphas.len()
+        )
+    });
+    // `(1 − α_i, 2α_i − 1)` for every challenge a claim reads.
+    let prepared: Vec<(Ext, Ext)> = alphas[first..]
+        .iter()
+        .map(|&alpha| {
+            let low = b.esub(one, alpha);
+            let slope = b.esub(alpha, low);
+            (low, slope)
+        })
+        .collect();
+    for (scale, point, bound) in shift {
+        assert_eq!(
+            point.len(),
+            alphas.len() - bound,
+            "a shift claim's point has the successor's variables"
+        );
+        let mut eq: Option<Ext> = None;
+        for (i, y) in point.iter().enumerate() {
+            let (low, slope) = prepared[bound - first + i];
+            let factor = b.emul_add(slope, y.as_ext(), low);
+            eq = Some(match eq {
+                None => factor,
+                Some(acc) => b.emul(acc, factor),
+            });
+        }
+        let eq = eq.expect("a shift claim has a variable");
+        weight = b.emul_add(*scale, eq, weight);
+    }
+    weight
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+    use crate::tables::types::{FE, GoldilocksExtension};
+
+    /// The ported closed-form chain pieces are the pre-port ones instruction for instruction
+    /// and scope mark for scope mark: the multilinear evaluation, the index `eq`s at two to five
+    /// slots, the out-of-domain point, the final check, and the shift weight with and without
+    /// claims.
+    #[test]
+    fn ported_chain_pieces_match_the_legacy_ones() {
+        use super::super::builder::census_hook;
+        let fee = |x: u64| FE::from(x).to_extension::<GoldilocksExtension>();
+        for uniform in [false, true] {
+            let run = |legacy: bool| {
+                census_hook::ON.with(|o| o.set(true));
+                census_hook::N.with(|n| n.set(0));
+                census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                let v: Vec<Ext> = (0..8).map(|i| b.ext_lit(&fee(10 + i))).collect();
+                let f: Vec<Felt> = (0..4).map(|i| b.felt_lit(FE::from(70 + i))).collect();
+                let one = b.ext_const(&FEE::one());
+                for n in 0..=3 {
+                    let _ = if legacy {
+                        legacy_emit_mle_eval(&mut b, &v[..1 << n], &v[..n])
+                    } else {
+                        emit_mle_eval(&mut b, &v[..1 << n], &v[..n])
+                    };
+                }
+                for trees in 2..=5 {
+                    let m = index_vars(trees);
+                    let _ = if legacy {
+                        legacy_emit_eq_index(&mut b, &v[..m], trees, one)
+                    } else {
+                        emit_eq_index(&mut b, &v[..m], trees, one)
+                    };
+                }
+                let domain = Domain::<GoldilocksField>::new(4).expect("a two-adic domain");
+                let _ = if legacy {
+                    legacy_emit_out_of_domain_point(&mut b, v[1], &domain, 3, one)
+                } else {
+                    emit_out_of_domain_point(&mut b, v[1], &domain, 3, one)
+                };
+                if legacy {
+                    legacy_emit_final_check(&mut b, v[2], v[3], v[4], one);
+                } else {
+                    emit_final_check(&mut b, v[2], v[3], v[4], one);
+                }
+                let shift = vec![(v[5], f[..2].to_vec(), 2usize), (v[6], f[..3].to_vec(), 1)];
+                for claims in [&shift[..0], &shift[..]] {
+                    let _ = if legacy {
+                        legacy_emit_shift_weight(&mut b, claims, &v[..4], v[7], one)
+                    } else {
+                        emit_shift_weight(&mut b, claims, &v[..4], v[7], one)
+                    };
+                }
+                census_hook::ON.with(|o| o.set(false));
+                let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                format!("{:?} {:?}", b.instrs(), marks)
+            };
+            assert_eq!(run(true), run(false), "uniform {uniform}");
+        }
     }
 }
