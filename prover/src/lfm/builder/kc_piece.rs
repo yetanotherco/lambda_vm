@@ -33,7 +33,8 @@ use crate::tables::types::{FE, GoldilocksField};
 pub(crate) enum PieceMode {
     /// Run every body and record its template (checked against an earlier record of its key).
     Full,
-    /// A stripped run takes a recorded, checked template; a miss runs (and records) the body.
+    /// A stripped run takes a recorded, checked template; a miss runs the body (unrecorded). A
+    /// full run records, as [`PieceMode::Full`].
     Replay,
     /// Run every body; each call is one item (no template).
     Itemize,
@@ -413,11 +414,16 @@ impl LfmBuilder {
             self.pieces = Some(lib);
             return out;
         }
-        if strip && lib.mode == PieceMode::Replay {
+        // A stripped miss runs the body unrecorded (a stripped record is unchecked: never
+        // replayed).
+        let miss = strip && lib.mode == PieceMode::Replay;
+        if miss {
             lib.stats.misses += 1;
         }
         // Run the body: the stream digest takes the piece as one item, not its instructions.
-        lib.ensure_table();
+        if !miss {
+            lib.ensure_table();
+        }
         let anchor = self.next_addr;
         let i0 = self.instrs.len();
         let s0 = census_hook::STRIPPED.with(|c| c.get());
@@ -437,8 +443,8 @@ impl LfmBuilder {
                 d.piece(&lib.key, &lib.ports);
             }
         });
-        if lib.mode == PieceMode::Itemize {
-            lib.stats.items += 1;
+        if lib.mode == PieceMode::Itemize || miss {
+            lib.stats.items += u64::from(!miss);
             self.pieces = Some(lib);
             return out;
         }

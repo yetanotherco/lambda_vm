@@ -171,6 +171,20 @@ impl<B: KcBuild> PieceOut<B> for OutExt<B::Ext> {
     }
 }
 
+/// A run of outputs: its length is a structure word (the count the body's plan fixed).
+impl<B: KcBuild, X: PieceOut<B>> PieceOut<B> for Vec<X> {
+    fn put(&self, w: &mut Wires<B>) {
+        w.tag(self.len() as u64);
+        for x in self {
+            x.put(w);
+        }
+    }
+    fn take(w: &mut Wires<B>) -> Self {
+        let n = w.take_tag() as usize;
+        (0..n).map(|_| X::take(w)).collect()
+    }
+}
+
 impl<B: KcBuild, X: PieceOut<B>, Y: PieceOut<B>> PieceOut<B> for (X, Y) {
     fn put(&self, w: &mut Wires<B>) {
         self.0.put(w);
