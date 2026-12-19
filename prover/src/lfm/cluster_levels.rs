@@ -4031,8 +4031,9 @@ pub(crate) fn w_poc() -> bool {
 /// The inner range header version of a design W file.
 pub(crate) const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = 0x97;
 
-/// What a W level needs of the block's plan (the join thread holds no plan).
-#[derive(Clone, Copy)]
+/// What a W level needs of the block's plan (the join thread holds no plan). Every field enters
+/// the wraps' and the join's programs, so the W rule states them ([`WPlanBits::rule_words`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WPlanBits {
     top: usize,
     child_layout: BlockLayout,
@@ -4050,6 +4051,15 @@ impl WPlanBits {
             greedy_lean_tail: plan.greedy_lean_tail,
             rounds: level_rounds(plan),
         }
+    }
+
+    /// The plan bits as the W rule states them: a release built under other bits is refused by
+    /// the rule's comparison, by name, before any lookup.
+    fn rule_words(&self) -> String {
+        format!(
+            "plan bits: top {} child layout {:?} cap mux {:?} greedy lean tail {} rounds {:?}",
+            self.top, self.child_layout, self.cap_mux, self.greedy_lean_tail, self.rounds
+        )
     }
 
     /// A wrap's words: its leaf's, then the leaf's columns digest and identity.
@@ -4826,8 +4836,10 @@ pub(crate) fn w_worker_compression() -> ProofCompression {
 }
 
 /// The W PoC's range tier file key: the wraps' shapes `shapes` in leaf order, one shape (each list
-/// of wrap 0 then a separator then wrap 1's).
-fn w_pair_key(shapes: &[super::route2_key::LastShape]) -> super::route2_key::LastShape {
+/// of wrap 0 then a separator then wrap 1's). The key's round form is wrap 0's; each later wrap's
+/// round form is the second word of the LFM separator before its chunks (`u32::MAX` for none), so
+/// every wrap's whole shape is in the key.
+pub(crate) fn w_pair_key(shapes: &[super::route2_key::LastShape]) -> super::route2_key::LastShape {
     let mut key = super::route2_key::LastShape {
         lfm_chunks: Vec::new(),
         b3l: Default::default(),
@@ -4835,7 +4847,8 @@ fn w_pair_key(shapes: &[super::route2_key::LastShape]) -> super::route2_key::Las
     };
     for (k, t) in shapes.iter().enumerate() {
         if k > 0 {
-            key.lfm_chunks.push(vec![u32::MAX]);
+            key.lfm_chunks
+                .push(vec![u32::MAX, t.rounds.map_or(u32::MAX, u32::from)]);
         }
         key.lfm_chunks.extend(t.lfm_chunks.iter().cloned());
         for (list, part) in key.b3l.iter_mut().zip(&t.b3l) {
@@ -4859,14 +4872,23 @@ pub(crate) fn w_wraps_key(wraps: &[WlfmArtifacts]) -> super::route2_key::LastSha
 }
 
 /// The W PoC's chain rule: the range rule plus the W words (the wrap at level 2, the join of the
-/// wraps by catalog legs at 3, keyed by the wraps' shapes) and the digest of the W list `list`
-/// the join's catalog is made of (the key's pin of the range tier file pins the list).
-pub(crate) fn w_rule(stop: LevelStop, last: LastLevel, leaves: usize, list: &[u8; 32]) -> Vec<u8> {
+/// wraps by catalog legs at 3, keyed by the wraps' shapes, every wrap's round form included), the
+/// plan bits every W level is built under (`bits`), and the digest of the W list `list` the join's
+/// catalog is made of (the key's pin of the range tier file pins the list).
+pub(crate) fn w_rule(
+    stop: LevelStop,
+    last: LastLevel,
+    leaves: usize,
+    list: &[u8; 32],
+    bits: &WPlanBits,
+) -> Vec<u8> {
     let mut rule = super::designb_tier::TierFile::range_rule(stop, last, leaves);
     rule.extend_from_slice(
         format!(
             " | design W PoC: a closing wrap a leaf at level 2 (never last), the join of the wraps \
-             by catalog legs at level 3, keyed by the wraps' shapes | W list {}",
+             by catalog legs at level 3, keyed by the wraps' shapes (every wrap's round form) | {} \
+             | W list {}",
+            bits.rule_words(),
             list.iter().map(|b| format!("{b:02x}")).collect::<String>()
         )
         .as_bytes(),
@@ -5028,7 +5050,8 @@ fn check_w_range(
         digests.extend(super::designb_tier::id_words(&entry.upper_ids[0]));
     }
     let file = super::designb_tier::required_range_tiers()?;
-    if file.first != 2 || file.rule != w_rule(stop, last, leaves, &list.digest) {
+    if file.first != 2 || file.rule != w_rule(stop, last, leaves, &list.digest, &WPlanBits::of(plan))
+    {
         return Err("the range tier file is not the W chain rule's of this W list: refused".into());
     }
     let key = list.pair_key(children)?;
@@ -5122,4 +5145,51 @@ pub(crate) fn w_prove_streamed_wrap(
     };
     clock.mark("w-wrap-proved");
     Ok((proof, sent))
+}
+
+#[cfg(test)]
+mod w_tests {
+    use super::*;
+
+    /// Design W: the range tier file's key holds every wrap's whole shape, its round form included
+    /// (two wrap pairs that differ only in wrap 1's round form have two keys), and the W rule states
+    /// the plan bits every W level is built under (other bits, another rule).
+    #[test]
+    fn the_w_key_holds_every_wraps_rounds_and_the_rule_its_plan_bits() {
+        let shape = |rounds: Option<u8>| crate::lfm::route2_key::LastShape {
+            lfm_chunks: vec![vec![64], vec![32, 16]],
+            b3l: [vec![8], vec![], vec![], vec![], vec![], vec![], vec![]],
+            rounds,
+        };
+        let a = w_pair_key(&[shape(Some(3)), shape(Some(3))]);
+        let b = w_pair_key(&[shape(Some(3)), shape(Some(4))]);
+        let c = w_pair_key(&[shape(Some(3)), shape(None)]);
+        assert_ne!(a, b, "wrap 1's round form is not in the key");
+        assert_ne!(a, c, "wrap 1's absent round form is not in the key");
+        assert_ne!(b, c, "two round forms of wrap 1 share a key");
+        assert_eq!(a, w_pair_key(&[shape(Some(3)), shape(Some(3))]), "the key is a function");
+        let bits = WPlanBits {
+            top: 12,
+            child_layout: BlockLayout {
+                state_words: 2,
+                out_halves: 4,
+                desc_words: 0,
+                has_sum: true,
+            },
+            cap_mux: None,
+            greedy_lean_tail: false,
+            rounds: Some(3),
+        };
+        let list = [7u8; 32];
+        let rule = |bits: &WPlanBits| w_rule(LevelStop::Levels(3), LastLevel::pinned(), 2, &list, bits);
+        assert_eq!(rule(&bits), rule(&bits), "the rule is a function");
+        for other in [
+            WPlanBits { rounds: None, ..bits },
+            WPlanBits { greedy_lean_tail: true, ..bits },
+            WPlanBits { top: 13, ..bits },
+            WPlanBits { cap_mux: Some(CapMux::Packed), ..bits },
+        ] {
+            assert_ne!(rule(&bits), rule(&other), "the rule does not state {other:?}");
+        }
+    }
 }

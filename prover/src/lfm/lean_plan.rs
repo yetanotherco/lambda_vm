@@ -2016,6 +2016,7 @@ fn w_range_tier_build(
     use crate::lfm::levels_file::BlockLevelsFile;
     let mut blocks = Vec::new();
     let mut rule_of = None;
+    let mut bits_of = None;
     for bytes in proofs {
         let (compression, file) = BlockLevelsFile::from_range_published(bytes, None)?;
         let built = crate::lfm::cluster_levels::range_tier_built(
@@ -2027,6 +2028,12 @@ fn w_range_tier_build(
             false,
         )?;
         let (bits, leaves) = built.w.ok_or("a W build without its leaves")?;
+        // Every W level is built under one set of plan bits, the ones the rule states.
+        match bits_of {
+            None => bits_of = Some(bits),
+            Some(b) if b != bits => return Err("range files of two W plan bits: refused".into()),
+            _ => {}
+        }
         match rule_of {
             None => rule_of = Some((compression, built.leaves)),
             Some((c, n)) if c != compression || n != built.leaves => {
@@ -2058,6 +2065,7 @@ fn w_range_tier_build(
     let list_bytes = list.to_bytes();
     // The joins: one a pair of wrap shapes.
     let mut entries = Vec::new();
+    let mut keyed = Vec::new();
     let mut lines = Vec::new();
     for (bits, leaves) in &blocks {
         let pair = leaves
@@ -2073,16 +2081,26 @@ fn w_range_tier_build(
             .collect::<Result<Vec<_>, _>>()?;
         let t = Instant::now();
         let key = crate::lfm::cluster_levels::w_wraps_key(&pair);
-        let entry = match entries
+        // A repeated key is taken only for the same wrap shapes (the join is a function of the
+        // wraps' shapes, the plan bits, one for the file, and the catalog): one key, two joins
+        // is refused.
+        let shapes: Vec<_> = pair
             .iter()
-            .find(|e: &&crate::lfm::designb_tier::TierEntry| e.l1 == key)
-        {
-            Some(e) => {
-                lines.push(format!("W pair levels {} new false s 0", e.levels));
-                continue;
+            .map(crate::lfm::route2_key::LastShape::of)
+            .collect();
+        if let Some((_, seen)) = keyed.iter().find(|(k, _)| *k == key) {
+            if *seen != shapes {
+                return Err("one W key, two joins: refused".into());
             }
-            None => w_release_join(bits, &pair, &list, compression)?,
-        };
+            let e = entries
+                .iter()
+                .find(|e: &&crate::lfm::designb_tier::TierEntry| e.l1 == key)
+                .ok_or("a W key without its entry")?;
+            lines.push(format!("W pair levels {} new false s 0", e.levels));
+            continue;
+        }
+        keyed.push((key.clone(), shapes));
+        let entry = w_release_join(bits, &pair, &list, compression)?;
         lines.push(format!(
             "W pair levels {} new true s {:.3}",
             entry.levels,
@@ -2093,7 +2111,13 @@ fn w_range_tier_build(
     let digest = TierFile::digest(&list_bytes);
     let file = TierFile::new_at(
         2,
-        w_rule(compression.stop(), compression.last(), nleaves, &digest),
+        w_rule(
+            compression.stop(),
+            compression.last(),
+            nleaves,
+            &digest,
+            &bits_of.ok_or("no range file")?,
+        ),
         entries,
     )?;
     let mut out = file.to_bytes();
@@ -2128,7 +2152,7 @@ pub fn w_list_tamper(
         key.read_mode(),
         false,
     )?;
-    let (_, leaves) = built.w.ok_or("not a W range file")?;
+    let (bits, leaves) = built.w.ok_or("not a W range file")?;
     let list = WList::from_bytes(list)?;
     let (i, _) = list.lookup(&leaves[0].artifacts)?;
     let mut entries = list.entries().to_vec();
@@ -2151,6 +2175,7 @@ pub fn w_list_tamper(
         compression.last(),
         built.leaves,
         &changed.digest(),
+        &bits,
     );
     Ok((changed.to_bytes(), f.to_bytes()))
 }
