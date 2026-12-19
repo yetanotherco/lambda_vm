@@ -767,3 +767,46 @@ fn kc_bodies_match_the_legacy_ones() {
         "an admitted K and C body each: {classes:?}"
     );
 }
+
+/// ★ The K / C body's inputs from the format and the frame are in its key (key tag 11): for every
+/// admitted K / C group of the hand-built default plans' closed blocks the key ends with tag 11 and
+/// [`super::whir_block::kc::put_config_in`] of the group's [`super::whir_block::KcConfigIn`], the one
+/// the K / C arm reads; and the encoding separates a change of any field.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_key_holds_the_body_config() {
+    use super::kc_shape::{KC_SHAPE_DOMAIN, KeyW};
+    use super::whir_block::kc::put_config_in;
+    use super::whir_block::{KcConfigIn, kc_config_variants, words_tests};
+    let enc = |c: &KcConfigIn| {
+        let mut w = KeyW::new();
+        w.tag(11);
+        put_config_in(&mut w, c);
+        w.finish().as_bytes()[KC_SHAPE_DOMAIN.len()..].to_vec()
+    };
+    let mut seen = 0;
+    for plan in [
+        kc_fixture_plan(),
+        words_tests::default_level_1_fixture_plan(),
+    ] {
+        for (g, key) in plan.kc_keys().expect("the closed block classifies") {
+            let config = plan.kc_config_in(g).expect("a batched argue");
+            let tail = enc(&config);
+            assert!(
+                key.as_bytes().ends_with(&tail),
+                "group {g}: its key does not end with its body's config inputs"
+            );
+            let variants = kc_config_variants(&config);
+            assert_eq!(variants.len(), 20);
+            for (name, v) in variants {
+                assert_ne!(
+                    enc(&v),
+                    tail,
+                    "group {g}: a change of `{name}` leaves the key"
+                );
+            }
+            seen += 1;
+        }
+    }
+    assert!(seen >= 2, "admitted K / C groups: {seen}");
+}

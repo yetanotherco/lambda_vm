@@ -2462,7 +2462,7 @@ pub(crate) fn emit_kc_body(
             local_buses = (0..n)
                 .map(|t| local.member(t).map(|k| BusShapes(&local.buses[k])))
                 .collect();
-            kc_body::block::KcWalk::Local(kc_body::block::KcLocal {
+            kc_body::block::KcWalk::Local(Box::new(kc_body::block::KcLocal {
                 plan: local_plan,
                 label,
                 digests,
@@ -2474,7 +2474,7 @@ pub(crate) fn emit_kc_body(
                     .map(|bus| super::whir_bus::alpha_powers_read(bus))
                     .max()
                     .unwrap_or(1),
-            })
+            }))
         }
     };
     let (index, prefix, n_stack, log_size) = entry;
