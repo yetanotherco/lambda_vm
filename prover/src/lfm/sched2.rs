@@ -1775,7 +1775,8 @@ fn walk_parts(
         .map(|&g| plan.s2_group_key(g).map(|k| format!("{k}|rel{rel:x}")))
         .collect::<Result<_, _>>()?;
     st.keys.extend(keys.iter().cloned());
-    let classes_of = plan.leaf_classes_for_test();
+    // Each walked group's class, by its own index (a range leaf's groups are not leaf 0's).
+    let classes_of = plan.group_classes_of(&groups);
     let classes_of = &classes_of;
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Result<(GroupOut, Stats, f64), String>>>> =
@@ -2107,7 +2108,7 @@ fn walk_parts(
         .map(|r| r.unwrap_or_else(|| Err("a group without a result".into())))
         .collect::<Result<_, _>>()?;
     st.groups_ms = t.elapsed().as_secs_f64() * 1e3;
-    let classes = plan.leaf_classes_for_test();
+    let classes = classes_of;
     // True bases.
     let mut f = front_end;
     let (mut b3, mut b2) = (front_b3, front_b2);

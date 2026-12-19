@@ -3416,6 +3416,17 @@ impl WhirBlockPlan {
             .collect()
     }
 
+    /// Each of `groups`' class (`'?'` for an unclassed group), in that order: the walk's own
+    /// groups (a range leaf's are not leaf 0's, [`Self::leaf_classes_for_test`]).
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pub(crate) fn group_classes_of(&self, groups: &[usize]) -> Vec<char> {
+        let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
+        groups
+            .iter()
+            .map(|&g| classes.get(g).copied().flatten().unwrap_or('?'))
+            .collect()
+    }
+
     /// Test only: the plan with each group's label replaced, for the
     /// programs of a prover that committed under other labels.
     #[cfg(all(test, feature = "test-security"))]
