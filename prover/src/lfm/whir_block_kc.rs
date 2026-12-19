@@ -10,7 +10,8 @@
 //! digest counts and the ladder cap; the local classes (members, argue plan, every class bus's
 //! decisions); every own bus's decisions ([`kc_shape::put_shape`]); the fork's entry transcript
 //! structure ([`super::super::whir_transcript::WhirTranscript::kc_shape`]); the release
-//! prologue's digest; and the body's inputs from the format and the frame ([`super::KcConfigIn`]).
+//! prologue's digest; each table's constraint DAG digest; and the body's inputs from the format
+//! and the frame ([`super::KcConfigIn`]).
 //! Values never enter it: they are literal lanes.
 
 // Stage 1: the walk reads the admission ([`WhirBlockPlan::kc_facts`]); the key is the harness's
@@ -293,6 +294,90 @@ fn get_chain_shape(r: &mut KeyR<'_>) -> Option<ChainShape> {
     })
 }
 
+/// A table's constraint DAG as the body reads it ([`kc_body::argue::TableIn`]: its variables and
+/// columns, every step with each pooled constant's value, the batched roots, the public selectors'
+/// exempt tails and the factor list), in the key's grammar.
+fn put_table_in<T: kc_body::argue::TableIn<FEE>>(w: &mut KeyW, t: &T) {
+    use kc_body::air::Step;
+    w.usize(t.num_vars());
+    w.usize(t.num_columns());
+    let steps = t.steps();
+    w.usize(steps.len());
+    for step in steps {
+        match step {
+            Step::Fixed(c) => {
+                w.tag(0);
+                let v = match c {
+                    kc_body::ConstUse::Release(addr, v) => {
+                        w.tag(0);
+                        w.u64(addr);
+                        v
+                    }
+                    kc_body::ConstUse::Fresh(v) => {
+                        w.tag(1);
+                        v
+                    }
+                    kc_body::ConstUse::Pool(v) => {
+                        w.tag(2);
+                        v
+                    }
+                };
+                for lane in super::super::word::ext_word(&v) {
+                    w.u64(lane.canonical());
+                }
+            }
+            Step::Var(s) => {
+                w.tag(1);
+                w.u64(u64::from(s));
+            }
+            Step::Add(a, c) | Step::Sub(a, c) | Step::Mul(a, c) => {
+                w.tag(match step {
+                    Step::Add(..) => 2,
+                    Step::Sub(..) => 3,
+                    _ => 4,
+                });
+                w.u64(u64::from(a));
+                w.u64(u64::from(c));
+            }
+            Step::Neg(a) => {
+                w.tag(5);
+                w.u64(u64::from(a));
+            }
+        }
+    }
+    let roots = t.roots();
+    w.usize(roots.len());
+    for (step, selector) in roots {
+        w.u64(u64::from(step));
+        w.opt_usize(selector);
+    }
+    let selectors = t.selectors();
+    w.usize(selectors.len());
+    for tail in selectors {
+        w.usize(tail);
+    }
+    let kinds = t.kinds();
+    w.usize(kinds.len());
+    for kind in kinds {
+        match kind {
+            None => w.bool(false),
+            Some(source) => {
+                w.bool(true);
+                w.usize(source.column);
+                w.usize(source.offset);
+            }
+        }
+    }
+}
+
+/// A table's constraint DAG digest: BLAKE3 of [`put_table_in`]'s bytes (the key holds the digest,
+/// not the DAG: a K group's DAG runs to thousands of steps).
+pub(crate) fn table_in_digest<T: kc_body::argue::TableIn<FEE>>(t: &T) -> [u8; 32] {
+    let mut w = KeyW::new();
+    put_table_in(&mut w, t);
+    w.finish().digest()
+}
+
 /// ★ A key's format and frame inputs ([`KcShape::config_section`]), decoded: [`put_config_in`]'s
 /// inverse (`None` for a malformed section, trailing bytes included).
 pub(crate) fn decode_config_in(section: &[u8]) -> Option<super::KcConfigIn> {
@@ -506,6 +591,14 @@ impl WhirBlockPlan {
         front.front.transcript.kc_shape(&mut w);
         w.tag(10);
         w.bytes(prologue);
+        // Each table's constraint DAG as the body reads it (tag 12; before tag 11, which ends the
+        // key ahead of its trailer).
+        w.tag(12);
+        let table_shapes = owned.table_shapes();
+        w.usize(table_shapes.len());
+        for shape in &table_shapes {
+            w.bytes(&table_in_digest(shape));
+        }
         let section = w.written();
         w.tag(11);
         put_config_in(&mut w, &config_in);
@@ -583,6 +676,22 @@ impl WhirBlockPlan {
             }
         }
         Ok(out)
+    }
+
+    /// Test only (`lfm::kc_gates_tests`): [`Self::kc_keys`] with each table's constraint DAG
+    /// digest ([`table_in_digest`]) from the shapes the body takes.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn kc_keys_with_irs(&self) -> Result<Vec<(usize, KcShape, Vec<[u8; 32]>)>, String> {
+        let refs = self.frame.airs.air_refs();
+        self.kc_keys()?
+            .into_iter()
+            .map(|(g, key)| {
+                let owned = Shapes::build(&refs, &self.frame.shapes, &self.groups[g])?;
+                let digests = owned.table_shapes().iter().map(table_in_digest).collect();
+                Ok((g, key, digests))
+            })
+            .collect()
     }
 
     /// Test only (the census tripwire, `lfm::kc_gates_tests`): each admitted K / C group of this
