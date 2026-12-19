@@ -394,7 +394,12 @@ impl Sh {
             0xA076_1D64_78BD_642F,
             0xE703_7ED1_A0B4_28DB,
         ];
-        let mut l = [0x5eed_u64, 0xf00d, 0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+        let mut l = [
+            0x5eed_u64,
+            0xf00d,
+            0x0123_4567_89ab_cdef,
+            0xfedc_ba98_7654_3210,
+        ];
         let mut c = self.s.chunks_exact(4);
         for w in &mut c {
             for i in 0..4 {
@@ -3834,7 +3839,11 @@ mod tests {
                 depth -= 1;
             }
             let n = pos + next(3) as usize;
-            assert_eq!(cut_raw(n, &marks), cut_raw_tree(n, &marks), "marks {marks:?} n {n}");
+            assert_eq!(
+                cut_raw(n, &marks),
+                cut_raw_tree(n, &marks),
+                "marks {marks:?} n {n}"
+            );
         }
         assert!(cut_raw(1, &[(0, "a", false)]).is_err());
         assert!(cut_raw(1, &[(0, "a", true)]).is_err());
