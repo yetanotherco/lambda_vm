@@ -3328,13 +3328,22 @@ pub(crate) fn wrap_census(
     // (it would close the chain); design W joins the two wraps at level 3, so the wrap is built
     // as a non-last closing level (a stop of three levels: the same program and non-last levers).
     let _ = stop;
+    // `WRAPTIER_WRAP_BLOWUP` (4, 8 or 16; census only): the wrap at that blowup, the levels below
+    // and above it at the levels' own.
+    let blowup: u8 = std::env::var("WRAPTIER_WRAP_BLOWUP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    levels::WRAP_CENSUS_BLOWUP.store(blowup, std::sync::atomic::Ordering::Relaxed);
     let level = levels::build_level_admitting(
         program,
         rounds,
         (LevelStop::Levels(3), 2),
         last,
         levels::ChainKind::after(&child.artifacts),
-    )?;
+    );
+    levels::WRAP_CENSUS_BLOWUP.store(0, std::sync::atomic::Ordering::Relaxed);
+    let level = level?;
     let build_s = t.elapsed().as_secs_f64();
     let chains = levels::chain_census(&level.build.artifacts)?;
     let fit = levels::wrap_fit_census(&level.build.artifacts, last, 2)?;

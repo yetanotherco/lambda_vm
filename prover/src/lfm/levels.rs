@@ -75,8 +75,22 @@ pub const LEVEL_RATE: WlfmRate = WlfmRate::Two;
 pub(crate) static LEVEL_RATE_FOUR_FOR_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Design W's census (E1, a tool; `lean_plan wraptier` alone sets it, around one wrap's build):
+/// the blowup of the levels this process builds while set (0: [`LEVEL_RATE`]). Never set on a
+/// proving or verifying path.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) static WRAP_CENSUS_BLOWUP: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
 /// [`LEVEL_RATE`], or under a test's override blowup 4.
 fn level_rate() -> WlfmRate {
+    #[cfg(not(feature = "blake2b-320"))]
+    match WRAP_CENSUS_BLOWUP.load(std::sync::atomic::Ordering::Relaxed) {
+        4 => return WlfmRate::Four,
+        8 => return WlfmRate::Eight,
+        16 => return WlfmRate::Sixteen,
+        _ => {}
+    }
     #[cfg(test)]
     if LEVEL_RATE_FOUR_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
         return WlfmRate::Four;
