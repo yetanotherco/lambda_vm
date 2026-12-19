@@ -711,6 +711,16 @@ impl<'s> kc_body::argue::ArgueProbe<LfmBuilder, super::whir_bus::BusShapes<'s>>
     }
 }
 
+/// The body's argue plan ([`kc_body::argue::ArguePlan`]) for these tables.
+fn body_plan(plan: &ArguePlan, local: bool) -> kc_body::argue::ArguePlan {
+    kc_body::argue::ArguePlan {
+        num_vars: plan.num_vars,
+        degree: plan.degree,
+        local,
+        shifted: plan.shapes.iter().map(|s| s.shifted).collect(),
+    }
+}
+
 /// The body's argue plan and reduction wires for these tables.
 fn body_argue_parts<'p>(
     plan: &ArguePlan,
@@ -721,12 +731,7 @@ fn body_argue_parts<'p>(
     Vec<Option<kc_body::argue::Reduce<'p, Ext>>>,
 ) {
     (
-        kc_body::argue::ArguePlan {
-            num_vars: plan.num_vars,
-            degree: plan.degree,
-            local,
-            shifted: plan.shapes.iter().map(|s| s.shifted).collect(),
-        },
+        body_plan(plan, local),
         reduces
             .iter()
             .map(|r| r.as_ref().map(|r| (r.sumcheck, r.column_values)))
@@ -1623,7 +1628,29 @@ pub(crate) fn hint_batched_after_g_stream(
     rounds_at: Option<(usize, usize)>,
     stream_cells: Option<usize>,
 ) -> BatchedStore {
-    let words = kc_body::hint::AfterGWords {
+    let words = after_g_words(shapes, plan, rounds_at, stream_cells);
+    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let w = kc_body::hint::hint_after_g(b, &mut cur, &words);
+    *at = cur.at;
+    BatchedStore {
+        bus_outputs: Vec::new(),
+        gkr: Vec::new(),
+        constraint: w.constraint,
+        factor_values: w.factor_values,
+        reduce_parts: w.reduce_parts,
+        stream_tail: w.stream_tail,
+    }
+}
+
+/// A batched argue's arena layout after phase G ([`kc_body::hint::AfterGWords`]), from the shapes
+/// and the plan: [`hint_batched_after_g_stream`]'s counts.
+fn after_g_words(
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+    rounds_at: Option<(usize, usize)>,
+    stream_cells: Option<usize>,
+) -> kc_body::hint::AfterGWords {
+    kc_body::hint::AfterGWords {
         constraint: rounds_at.unwrap_or((plan.num_vars, plan.degree)),
         tables: shapes
             .iter()
@@ -1638,17 +1665,6 @@ pub(crate) fn hint_batched_after_g_stream(
             })
             .collect(),
         stream_cells,
-    };
-    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
-    let w = kc_body::hint::hint_after_g(b, &mut cur, &words);
-    *at = cur.at;
-    BatchedStore {
-        bus_outputs: Vec::new(),
-        gkr: Vec::new(),
-        constraint: w.constraint,
-        factor_values: w.factor_values,
-        reduce_parts: w.reduce_parts,
-        stream_tail: w.stream_tail,
     }
 }
 
@@ -2211,6 +2227,173 @@ pub(crate) fn emit_batched_walk(
         walk.points.push(table.point);
     }
     walk
+}
+
+/// Each table's preprocessed leg as the value-blind walk segment checks it, when the segment
+/// takes the group: no route-2 stream, store or tap (`native`), no local mutant, not KC_LEGACY,
+/// and every table's leg one the body covers. Decided BEFORE the argue's words are hinted.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn segment_legs(
+    native: bool,
+    plans: &[super::whir_epoch::PreprocessedPlan<'_>],
+    slots: &[&[usize]],
+    shapes: &[TableShape<'_>],
+) -> Option<Vec<kc_body::pre::Leg>> {
+    if !native || argue_fault() || super::whir_block::kc_legacy() {
+        return None;
+    }
+    assert_eq!(shapes.len(), plans.len(), "one preprocessed plan per table");
+    assert_eq!(shapes.len(), slots.len(), "one slot map per table");
+    body_legs(plans, slots, shapes)
+}
+
+/// A walk segment's arena layout ([`kc_body::argue::SegmentWords`]): the ladders of `ladders`
+/// (a class's plan, or the whole argue's), then the words after phase G over every table, in
+/// [`hint_batched_classed`]'s order; from the shapes and the plans alone.
+fn segment_words(
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+    ladders: &ArguePlan,
+    ladder: GkrLadder,
+) -> kc_body::argue::SegmentWords {
+    kc_body::argue::SegmentWords {
+        trees: ladders.trees(),
+        bins: ladder_words(ladders, ladder),
+        after_g: after_g_words(shapes, plan, None, None),
+    }
+}
+
+/// A group's local class as its walk segment reads it: per table its local claim (`None` off the
+/// class), the class's shapes and `(z_g, α_g)`.
+pub(crate) struct LocalSegment<'a> {
+    pub(crate) claims: &'a [Option<(Vec<Ext>, Ext, Ext)>],
+    pub(crate) class: &'a ClassShapes,
+    pub(crate) z: Ext,
+    pub(crate) alpha: Ext,
+}
+
+/// ★ A two-class group's walk segment through the value-blind body
+/// ([`kc_body::argue::emit_walk_segment_classed`]): its argue's words hinted from `arena` at
+/// `at` ([`hint_batched_classed`]'s layout), the local class's `α` powers, then
+/// [`emit_batched_walk_classed`]'s body. Only for a group [`segment_legs`] admitted (`legs`).
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_walk_segment_classed(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+    global: &ClassShapes,
+    local: &LocalSegment<'_>,
+    ladder: GkrLadder,
+    legs: &[kc_body::pre::Leg],
+    z: Ext,
+    alpha_powers: &[Ext],
+    beta: Ext,
+    cap: Option<usize>,
+) -> super::whir_epoch::TableWalk {
+    use super::whir_bus::BusShapes;
+    let n = shapes.len();
+    assert_eq!(legs.len(), n, "one preprocessed leg per table");
+    assert_eq!(local.claims.len(), n, "a local claim slot per table");
+    let words = segment_words(shapes, plan, &global.plan, ladder);
+    let argue_plan = body_plan(plan, true);
+    let ladder_plan = ladder_plan(&global.plan, ladder, cap);
+    let globals: Vec<Option<(usize, BusShapes<'_>)>> = (0..n)
+        .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k]))))
+        .collect();
+    let local_buses: Vec<Option<BusShapes<'_>>> = (0..n)
+        .map(|t| {
+            local
+                .class
+                .member(t)
+                .map(|k| BusShapes(&local.class.buses[k]))
+        })
+        .collect();
+    let powers = local
+        .class
+        .buses
+        .iter()
+        .map(|bus| super::whir_bus::alpha_powers_read(bus))
+        .max()
+        .unwrap_or(1);
+    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let walk = kc_body::argue::emit_walk_segment_classed(
+        b,
+        &mut cur,
+        transcript,
+        &mut ArgueHooks { shapes },
+        &words,
+        &kc_body::argue::SegmentArgue {
+            ladders: &ladder_plan,
+            plan: &argue_plan,
+            tables: shapes,
+            beta,
+            legs,
+        },
+        &globals,
+        z,
+        alpha_powers,
+        &kc_body::argue::SegmentLocal {
+            claims: local.claims,
+            buses: &local_buses,
+            z: local.z,
+            alpha: local.alpha,
+            powers,
+        },
+    );
+    *at = cur.at;
+    table_walk(walk)
+}
+
+/// ★ A one-class group's walk segment through the value-blind body
+/// ([`kc_body::argue::emit_walk_segment`]): its argue's words hinted from `arena` at `at`
+/// ([`hint_batched_shaped`]'s layout), then [`emit_batched_walk`]'s body. Only for a group
+/// [`segment_legs`] admitted (`legs`).
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_walk_segment(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+    ladder: GkrLadder,
+    legs: &[kc_body::pre::Leg],
+    z: Ext,
+    alpha_powers: &[Ext],
+    beta: Ext,
+    cap: Option<usize>,
+) -> super::whir_epoch::TableWalk {
+    use super::whir_bus::BusShapes;
+    assert_eq!(legs.len(), shapes.len(), "one preprocessed leg per table");
+    let words = segment_words(shapes, plan, plan, ladder);
+    let argue_plan = body_plan(plan, false);
+    let ladder_plan = ladder_plan(plan, ladder, cap);
+    let buses: Vec<BusShapes<'_>> = shapes.iter().map(|s| BusShapes(s.bus)).collect();
+    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let walk = kc_body::argue::emit_walk_segment(
+        b,
+        &mut cur,
+        transcript,
+        &mut ArgueHooks { shapes },
+        &words,
+        &kc_body::argue::SegmentArgue {
+            ladders: &ladder_plan,
+            plan: &argue_plan,
+            tables: shapes,
+            beta,
+            legs,
+        },
+        &buses,
+        z,
+        alpha_powers,
+    );
+    *at = cur.at;
+    table_walk(walk)
 }
 
 /// The pre-port ladders and their leaves (the port test's oracles).

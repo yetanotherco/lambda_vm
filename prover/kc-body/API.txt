@@ -82,6 +82,24 @@ argue.rs: pub buses: &'a [Option<U>],
 argue.rs: pub z: B::Ext,
 argue.rs: pub alpha_powers: &'a [B::Ext],
 argue.rs: pub fn emit_batched_walk_classed<
+argue.rs: pub struct SegmentWords {
+argue.rs: pub trees: usize,
+argue.rs: pub bins: Vec<Vec<LadderWords>>,
+argue.rs: pub after_g: AfterGWords,
+argue.rs: pub struct SegmentArgue<'a, B: KcBuild, I> {
+argue.rs: pub ladders: &'a LadderPlan<B::LitFelt>,
+argue.rs: pub plan: &'a ArguePlan,
+argue.rs: pub tables: &'a [I],
+argue.rs: pub beta: B::Ext,
+argue.rs: pub legs: &'a [Leg],
+argue.rs: pub struct SegmentLocal<'a, B: KcBuild, U> {
+argue.rs: pub claims: &'a [Option<Claim<B::Ext>>],
+argue.rs: pub buses: &'a [Option<U>],
+argue.rs: pub z: B::Ext,
+argue.rs: pub alpha: B::Ext,
+argue.rs: pub powers: usize,
+argue.rs: pub fn emit_walk_segment<
+argue.rs: pub fn emit_walk_segment_classed<
 b3.rs: pub const BLOCK_LEN: usize = 64;
 b3.rs: pub const fn num_blocks(len_bytes: usize) -> usize {
 b3.rs: pub const fn block_flags(index: usize, num_blocks: usize) -> u32 {
