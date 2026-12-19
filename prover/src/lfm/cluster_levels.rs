@@ -396,6 +396,27 @@ fn join_bound(
     }
 }
 
+/// PoC (design D-DESIGNB-RANGE-PAIRKEY, prover gate only): `ZF_U2_CLOSING_JOIN=1` under design B
+/// change U proves the range join as a closing level of the tier chain
+/// ([`levels::ChainKind::TierClosing`]: its own closing roots, no bound statement, no evaluated
+/// columns). The verifier does not take such a file yet; this measures the prover's cost.
+fn closing_join_poc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        super::designb_tier::TIER_KEY && std::env::var("ZF_U2_CLOSING_JOIN").is_ok_and(|v| v == "1")
+    })
+}
+
+/// The chain kind a join over statement-bound leaves is built under: bound to the join statement
+/// (today), or the closing-join PoC's ([`closing_join_poc`]). A join of stacked leaves (no bound)
+/// keeps its unbound kind.
+fn join_kind(bound: Option<Commitment>) -> levels::ChainKind {
+    match bound {
+        Some(_) if closing_join_poc() => levels::ChainKind::TierClosing,
+        bound => bound.into(),
+    }
+}
+
 fn join_program(children: &[WlfmChild], layout: &BlockLayout) -> Result<LfmProgram, String> {
     emit_join(children, layout, |b, legs, layout| {
         bind_and_publish(b, legs, layout, true)
@@ -422,7 +443,7 @@ fn join_level(
             layout,
             |b, legs, layout| bind_and_publish(b, legs, layout, true),
         )?);
-        return levels::build_level_admitting(program, rounds, (stop, 2), last, bound);
+        return levels::build_level_admitting(program, rounds, (stop, 2), last, join_kind(bound));
     }
     levels::build_level_bound(
         join_program(children, layout)?,
@@ -430,7 +451,7 @@ fn join_level(
         on_host,
         (stop, 2),
         last,
-        bound,
+        join_kind(bound),
     )
 }
 
@@ -712,7 +733,11 @@ fn prepare_admitted<T, B: Send>(
                 rounds,
                 (format.stop, index),
                 format.last,
-                bound,
+                if index == 2 {
+                    join_kind(bound)
+                } else {
+                    bound.into()
+                },
             )
             .and_then(|mut pre| {
                 hold_prefixes_in_prebuild(&mut pre)?;
@@ -1481,9 +1506,13 @@ fn prove_range_wrap(
     // Design B change U ([`super::designb_tier`]): the levels above the join are closing levels
     // (no point set, no digest), the join's identity a published word after its digest.
     let tier = super::designb_tier::TIER_KEY;
+    // The closing-join PoC: the join is a closing level, so no level above it adds its digest or id.
+    let closing_join = tier && level.build.artifacts.prep == WlfmPrep::Closing;
     for index in 2..=levels::MAX_LEVELS {
         let top = plan.top_layout().total();
-        let words = if tier {
+        let words = if closing_join {
+            range_tier_words(plan, map.num_leaves(), 2)
+        } else if tier {
             range_tier_words(plan, map.num_leaves(), index)
         } else {
             top + DIGEST_PUBLIC_WORDS * points.sets.len()
@@ -2370,7 +2399,9 @@ fn prove_filled_join(
     format: JoinFormat,
 ) -> Result<(WlfmProof, Option<levels::StreamedNext>), String> {
     let a = &level.build.artifacts;
-    if a.prep != WlfmPrep::Digested || !wrap_stream_setting()? {
+    // A digested join, or the closing-join PoC's closing join ([`closing_join_poc`]: the streamed
+    // pieces carry a closing child's words as one card's level 3 over level 2).
+    if !(a.prep == WlfmPrep::Digested || a.prep == WlfmPrep::Closing) || !wrap_stream_setting()? {
         return prove_filled_level(level, filled, clock, "join").map(|proof| (proof, None));
     }
     let public = filled.public_words().to_vec();
@@ -2988,8 +3019,14 @@ fn build_join_program(
     let program = program()?;
     clock.mark("join-compile-end");
     clock.mark("join-build-start");
-    let mut level =
-        levels::build_level_bound(program, rounds, false, (format.stop, 2), format.last, bound)?;
+    let mut level = levels::build_level_bound(
+        program,
+        rounds,
+        false,
+        (format.stop, 2),
+        format.last,
+        join_kind(bound),
+    )?;
     format.mark_build(&mut level.build, clock);
     clock.mark("join-build-end");
     Ok(level)
