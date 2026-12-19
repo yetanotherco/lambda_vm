@@ -367,7 +367,7 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
 /// The value-blind stacked opening's plan ([`kc_body::stacked::StackedPlan`]): the host's chain
 /// split with each run's chain plan, each polynomial's columns, and each polynomial's weight
 /// plan (its columns grouped by their claimed point's wires).
-fn stacked_plan(
+pub(crate) fn stacked_plan(
     b: &LfmBuilder,
     layout: &StackedLayout,
     shape: &ChainShape,

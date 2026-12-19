@@ -346,6 +346,11 @@ stacked.rs: pub weights: Vec<Option<WeightPlan>>,
 stacked.rs: pub n_stack: usize,
 stacked.rs: pub type OodAnswers<'a, E> = (&'a [E], &'a [E]);
 stacked.rs: pub fn emit_stacked_chains<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+stacked.rs: pub struct WalkGroup<'a, B: KcBuild> {
+stacked.rs: pub plan: StackedPlan<B::LitFelt>,
+stacked.rs: pub chains: &'a [StackedChain<'a, B>],
+stacked.rs: pub ood: Option<OodAnswers<'a, B::Ext>>,
+stacked.rs: pub fn emit_group_walk<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
 tr.rs: pub trait Transcript<B: KcBuild> {
 tr.rs: fn absorb_const_bytes(&mut self, b: &mut B, bytes: &[B::LitByte]);
 tr.rs: fn absorb_ext(&mut self, b: &mut B, value: B::Ext);
