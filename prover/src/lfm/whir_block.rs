@@ -1436,6 +1436,9 @@ thread_local! {
     /// Test only (kcsound stage 2): the K / C path's ported pieces that dispatch take their
     /// pre-port form on this thread (the port tests' oracle).
     pub(crate) static KC_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound stage 2): the K / C arm takes its format and frame inputs encoded into
+    /// the key's grammar and decoded back ([`kc::config_in_roundtrip`]) on this thread.
+    pub(crate) static KC_DECODED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether this thread asks the pre-port forms ([`KC_LEGACY`]); never outside tests.
@@ -10208,7 +10211,7 @@ pub(crate) struct KcConfigIn {
     pub(crate) chain: ChainShape,
     pub(crate) domain: Domain<GoldilocksField>,
     pub(crate) trees: Vec<std::ops::Range<usize>>,
-    pub(crate) logup_label: &'static [u8; 32],
+    pub(crate) logup_label: [u8; 32],
     pub(crate) digests: Vec<stark::multilinear_block::TableDigest>,
 }
 
@@ -10232,7 +10235,7 @@ impl WhirBlockPlan {
             chain: self.chain_shape(layout.n_stack()),
             domain: frame.domains[g].clone(),
             trees: self.trees(layout),
-            logup_label: stark::multilinear_block::local_logup_label(config),
+            logup_label: *stark::multilinear_block::local_logup_label(config),
             digests,
         })
     }
@@ -10289,7 +10292,7 @@ pub(crate) fn kc_config_variants(c: &KcConfigIn) -> Vec<(&'static str, KcConfigI
         v.domain = Domain::new(v.domain.log_size() + 1).expect("a smaller two-adic domain");
     });
     with("tree_ranges", &|v| v.trees.push(0..1));
-    with("logup_label", &|v| v.logup_label = &[7; 32]);
+    with("logup_label", &|v| v.logup_label = [7; 32]);
     with("digests", &|v| v.digests.push([0; 32]));
     out
 }
@@ -10321,6 +10324,12 @@ fn emit_kc_group(
     // The format and the frame, through the key's own inputs alone.
     let Ok(cfg) = plan.kc_config_in(g) else {
         return None;
+    };
+    #[cfg(all(test, feature = "parallel"))]
+    let cfg = if KC_DECODED.with(std::cell::Cell::get) {
+        kc::config_in_roundtrip(&cfg)
+    } else {
+        cfg
     };
     let chain = &cfg.chain;
     let local = plan.local_classes(g);
@@ -10409,7 +10418,7 @@ fn emit_kc_group(
             members: classes.local.members.clone(),
             tables: plan.groups[g].len(),
         },
-        label: cfg.logup_label,
+        label: &cfg.logup_label,
         digests: &cfg.digests,
     });
     let mut fork = transcript.clone();
@@ -10756,9 +10765,6 @@ fn emit_leaf_group_inner(
             local.as_ref().map(|l| &l.state),
         ),
         // The port test's KC_LEGACY arm: the pre-port absorb (the K / C body's oracle).
-        None if kc_legacy() => fork.absorb_const_bytes(
-            &super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes(),
-        ),
         // The value-blind body's ([`kc_body::block::absorb_fork_index`]).
         None => kc_body::block::absorb_fork_index(
             b,

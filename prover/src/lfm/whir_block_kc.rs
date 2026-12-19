@@ -17,7 +17,7 @@
 // until the replay (stage 4) reads it.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use super::super::kc_shape::{self, AffId, KcFacts, KcShape, KeyW, RouteTag};
+use super::super::kc_shape::{self, AffId, KcFacts, KcShape, KeyR, KeyW, RouteTag};
 use super::*;
 
 /// An admitted K or C group: its key and the values its literal lanes are built from.
@@ -208,6 +208,157 @@ pub(crate) fn put_config_in(w: &mut KeyW, c: &super::KcConfigIn) {
     }
 }
 
+fn get_list(r: &mut KeyR<'_>) -> Option<Vec<usize>> {
+    let n = r.usize()?;
+    (0..n).map(|_| r.usize()).collect()
+}
+
+/// [`put_chain_shape`]'s inverse.
+fn get_chain_shape(r: &mut KeyR<'_>) -> Option<ChainShape> {
+    use multilinear::whir_chain::{GroupFold, NonceLayout, Round0Trees, RoundForm, WhirRounds};
+    use multilinear::whir_commit::LeafOrder;
+    let query = match r.tag()? {
+        0 => LeafQuery::V1,
+        1 => LeafQuery::Lean,
+        _ => return None,
+    };
+    let schedule = get_list(r)?;
+    let domain_log = get_list(r)?;
+    let num_vars = r.usize()?;
+    let num_queries = r.usize()?;
+    let form = match r.tag()? {
+        0 => RoundForm::Unset,
+        1 => {
+            let shrink = r.usize()?;
+            let security_bits = u8::try_from(r.u64()?).ok()?;
+            let union_rounds = r.usize()?;
+            let mut rounds = WhirRounds::new(shrink, security_bits, union_rounds)?;
+            if r.bool()? {
+                rounds = rounds.with_caps_by_queries();
+            }
+            if let Some(vars) = r.opt_usize()? {
+                rounds = rounds.with_max_vars(vars)?;
+            }
+            RoundForm::Whir(rounds)
+        }
+        _ => return None,
+    };
+    let round_queries = get_list(r)?;
+    let grind = (r.usize()?, r.usize()?, r.usize()?);
+    let caps = get_list(r)?;
+    let nonces = match r.tag()? {
+        0 => NonceLayout::Three,
+        1 => NonceLayout::Spent,
+        _ => return None,
+    };
+    let group = match r.tag()? {
+        0 => GroupFold::PerPoly,
+        1 => GroupFold::Indexed,
+        _ => return None,
+    };
+    let trees = r.usize()?;
+    let leaves = match r.tag()? {
+        0 => LeafOrder::Natural,
+        1 => LeafOrder::Coset,
+        _ => return None,
+    };
+    let round0 = match r.tag()? {
+        0 => Round0Trees::Each,
+        1 => Round0Trees::One,
+        _ => return None,
+    };
+    let digest_words = r.usize()?;
+    let final_at = if r.bool()? {
+        Some((r.usize()?, r.usize()?))
+    } else {
+        None
+    };
+    Some(ChainShape {
+        query,
+        schedule,
+        domain_log,
+        num_vars,
+        num_queries,
+        form,
+        round_queries,
+        grind,
+        caps,
+        nonces,
+        group,
+        trees,
+        leaves,
+        round0,
+        digest_words,
+        final_at,
+    })
+}
+
+/// ★ A key's format and frame inputs ([`KcShape::config_section`]), decoded: [`put_config_in`]'s
+/// inverse (`None` for a malformed section, trailing bytes included).
+pub(crate) fn decode_config_in(section: &[u8]) -> Option<super::KcConfigIn> {
+    use multilinear::whir_chain::{GkrLadder, GkrPack};
+    let mut r = KeyR::new(section);
+    if r.tag()? != 11 {
+        return None;
+    }
+    let bin_log_cells = u8::try_from(r.u64()?).ok()?;
+    let pack = match r.tag()? {
+        0 => GkrPack::Off,
+        1 => GkrPack::Chunks {
+            tree_log_cells: u8::try_from(r.u64()?).ok()?,
+        },
+        _ => return None,
+    };
+    let ladder = match r.tag()? {
+        0 => GkrLadder::Single,
+        1 => GkrLadder::Double,
+        2 => GkrLadder::DoubleC2,
+        _ => return None,
+    };
+    let log_blowup = r.usize()?;
+    let fold_word = r.u64()?;
+    let chain = get_chain_shape(&mut r)?;
+    let domain = Domain::<GoldilocksField>::new(r.usize()?).ok()?;
+    if domain.generator().canonical() != r.u64()? {
+        return None;
+    }
+    let n = r.usize()?;
+    let trees = (0..n)
+        .map(|_| Some(r.usize()?..r.usize()?))
+        .collect::<Option<Vec<_>>>()?;
+    let logup_label: [u8; 32] = r.bytes()?.try_into().ok()?;
+    let n = r.usize()?;
+    let digests = (0..n)
+        .map(|_| r.bytes()?.try_into().ok())
+        .collect::<Option<Vec<_>>>()?;
+    r.done().then_some(super::KcConfigIn {
+        planning: BatchedPlanning {
+            bin_log_cells,
+            pack,
+            ladder,
+        },
+        log_blowup,
+        fold_word,
+        chain,
+        domain,
+        trees,
+        logup_label,
+        digests,
+    })
+}
+
+/// Test only: `c` encoded ([`put_config_in`]) and decoded back ([`decode_config_in`]); the K / C
+/// arm takes it under [`super::KC_DECODED`].
+#[cfg(test)]
+pub(crate) fn config_in_roundtrip(c: &super::KcConfigIn) -> super::KcConfigIn {
+    let mut w = KeyW::new();
+    w.tag(11);
+    put_config_in(&mut w, c);
+    let key = w.finish();
+    decode_config_in(&key.as_bytes()[super::super::kc_shape::KC_SHAPE_DOMAIN.len()..])
+        .expect("a written section decodes")
+}
+
 impl WhirBlockPlan {
     /// Group `g`'s admission facts ([`KcFacts`]), on the builder as its body would find it and
     /// the front it forks from: the classifier's first half, cheap (no shape is built). `class` is
@@ -355,8 +506,12 @@ impl WhirBlockPlan {
         front.front.transcript.kc_shape(&mut w);
         w.tag(10);
         w.bytes(prologue);
+        let section = w.written();
         w.tag(11);
         put_config_in(&mut w, &config_in);
+        // The trailer: the section's length ([`KcShape::config_section`]).
+        let len = w.written() - section;
+        w.usize(len);
         Ok(KcVerdict::Eligible(Box::new(KcCall {
             class,
             shape: w.finish(),

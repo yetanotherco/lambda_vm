@@ -731,7 +731,7 @@ fn kc_fixture_plan() -> super::whir_block::WhirBlockPlan {
 #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
 #[test]
 fn kc_bodies_match_the_legacy_ones() {
-    use super::whir_block::{KC_LEGACY, words_tests};
+    use super::whir_block::{KC_DECODED, KC_LEGACY, words_tests};
     let mut classes = Vec::new();
     for plan in [
         kc_fixture_plan(),
@@ -744,6 +744,14 @@ fn kc_bodies_match_the_legacy_ones() {
             bodies
         };
         let (old, new) = (run(true), run(false));
+        // The K / C arm on its format and frame inputs decoded from the key's grammar emits the same.
+        KC_DECODED.with(|d| d.set(true));
+        let decoded = plan.kc_bodies().expect("the closed block emits");
+        KC_DECODED.with(|d| d.set(false));
+        assert!(
+            decoded == new,
+            "a K / C body differs on its decoded format and frame inputs"
+        );
         classes.extend(old.iter().map(|body| body.0));
         assert_eq!(old.len(), new.len(), "the same admitted groups");
         for (a, b) in old.iter().zip(&new) {
@@ -769,14 +777,15 @@ fn kc_bodies_match_the_legacy_ones() {
 }
 
 /// ★ The K / C body's inputs from the format and the frame are in its key (key tag 11): for every
-/// admitted K / C group of the hand-built default plans' closed blocks the key ends with tag 11 and
-/// [`super::whir_block::kc::put_config_in`] of the group's [`super::whir_block::KcConfigIn`], the one
-/// the K / C arm reads; and the encoding separates a change of any field.
+/// admitted K / C group of the hand-built default plans' closed blocks the key's last section
+/// ([`super::kc_shape::KcShape::config_section`]) is [`super::whir_block::kc::put_config_in`] of the
+/// group's [`super::whir_block::KcConfigIn`], the one the K / C arm reads, and decodes back to it
+/// ([`super::whir_block::kc::decode_config_in`]); the encoding separates a change of any field.
 #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
 #[test]
 fn kc_key_holds_the_body_config() {
     use super::kc_shape::{KC_SHAPE_DOMAIN, KeyW};
-    use super::whir_block::kc::put_config_in;
+    use super::whir_block::kc::{decode_config_in, put_config_in};
     use super::whir_block::{KcConfigIn, kc_config_variants, words_tests};
     let enc = |c: &KcConfigIn| {
         let mut w = KeyW::new();
@@ -792,10 +801,22 @@ fn kc_key_holds_the_body_config() {
         for (g, key) in plan.kc_keys().expect("the closed block classifies") {
             let config = plan.kc_config_in(g).expect("a batched argue");
             let tail = enc(&config);
-            assert!(
-                key.as_bytes().ends_with(&tail),
-                "group {g}: its key does not end with its body's config inputs"
+            let section = key.config_section().expect("a config section");
+            assert_eq!(
+                section, tail,
+                "group {g}: its key's last section is not its body's config inputs"
             );
+            // The section decodes to the same inputs (the encoding is canonical, so equal bytes).
+            let decoded = decode_config_in(section).expect("the section decodes");
+            assert_eq!(
+                enc(&decoded),
+                tail,
+                "group {g}: decode is not encode's inverse"
+            );
+            assert_eq!(decoded.chain, config.chain);
+            // A malformed section is refused: cut short, or with a byte too many.
+            assert!(decode_config_in(&section[..section.len() - 1]).is_none());
+            assert!(decode_config_in(&[section, &[0]].concat()).is_none());
             let variants = kc_config_variants(&config);
             assert_eq!(variants.len(), 20);
             for (name, v) in variants {

@@ -84,6 +84,59 @@ impl KeyW {
     pub(crate) fn finish(self) -> KcShape {
         KcShape(self.buf)
     }
+    /// Bytes written so far (the domain tag included).
+    pub(crate) fn written(&self) -> usize {
+        self.buf.len()
+    }
+}
+
+/// A reader over [`KeyW`]'s grammar. Every read is `None` past the end.
+pub(crate) struct KeyR<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> KeyR<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let out = self.bytes.get(self.at..self.at.checked_add(n)?)?;
+        self.at += n;
+        Some(out)
+    }
+    pub(crate) fn tag(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    pub(crate) fn u64(&mut self) -> Option<u64> {
+        self.take(8)
+            .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
+    }
+    pub(crate) fn usize(&mut self) -> Option<usize> {
+        usize::try_from(self.u64()?).ok()
+    }
+    pub(crate) fn bool(&mut self) -> Option<bool> {
+        match self.tag()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    pub(crate) fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = self.usize()?;
+        self.take(n)
+    }
+    pub(crate) fn opt_usize(&mut self) -> Option<Option<usize>> {
+        Some(if self.bool()? {
+            Some(self.usize()?)
+        } else {
+            None
+        })
+    }
+    /// Whether every byte was read.
+    pub(crate) fn done(&self) -> bool {
+        self.at == self.bytes.len()
+    }
 }
 
 /// A K or C group's canonical structural key ([`KeyW`]'s bytes).
@@ -93,6 +146,14 @@ pub(crate) struct KcShape(Vec<u8>);
 impl KcShape {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+    /// The key's last section (its body's format and frame inputs, tag 11 first), found by the
+    /// trailer the classifier writes after it: the section's length, eight little-endian bytes.
+    pub(crate) fn config_section(&self) -> Option<&[u8]> {
+        let n = self.0.len().checked_sub(8)?;
+        let len = usize::try_from(u64::from_le_bytes(self.0[n..].try_into().ok()?)).ok()?;
+        let section = self.0.get(n.checked_sub(len)?..n)?;
+        (section.first() == Some(&11)).then_some(section)
     }
     /// BLAKE3 of the key (a report and a name; equality is on the bytes).
     pub(crate) fn digest(&self) -> [u8; 32] {
