@@ -2029,7 +2029,9 @@ fn indexed_level_assignment(
     pipeline: &[WlfmPrepared],
     cards: &[usize],
 ) -> Result<Vec<usize>, String> {
-    if artifacts.prep == WlfmPrep::Closing {
+    // Both closing preps: a host-verified last level (`ClosingHost`, design B change U's tier
+    // chain on the range path) carries the same closing stack after its groups.
+    if artifacts.prep.is_closing() {
         if cards.len() != 1 {
             return Err("a closing level (PoC) is one card's, not indexed cards'".into());
         }
