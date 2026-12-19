@@ -4143,7 +4143,7 @@ pub(crate) fn w_prove(
     clock.mark("w-wraps-prebuild-start");
     let leaves = &leaves;
     let bits = &bits;
-    let (join_level, join_proof, leaf_all, next) = std::thread::scope(|scope| {
+    let (join_level, join_proof, points, next) = std::thread::scope(|scope| {
         // The router: the local leaf's arena pieces to the local wrap's streamed execution (the
         // stream ends with the local leaf's proof), every proof to this thread.
         let (piece_tx, piece_rx) = mpsc::channel::<(usize, Vec<super::LfmWord>)>();
@@ -4227,10 +4227,37 @@ pub(crate) fn w_prove(
             .map(|a| a.as_ref().map(|a| w_wrap_child(bits, a)))
             .collect::<Option<Vec<_>>>()
             .ok_or("missing wrap artifacts")?;
+        // The join's arena pieces: each wrap's leg in its arena marks' pieces (each wrap whole
+        // when they are more than a streamed execution lands), leaf order.
+        let mut marks = wraps
+            .iter()
+            .map(super::wlfm_leg::leg_arena_marks)
+            .collect::<Result<Vec<_>, String>>()?;
+        let split = marks.iter().map(Vec::len).sum::<usize>() <= levels::MAX_STREAM_PIECES;
+        if !split {
+            marks = marks
+                .iter()
+                .map(|m| m.last().map(|&len| vec![len]).ok_or("a wrap leg without marks"))
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        let first: Vec<usize> = marks
+            .iter()
+            .scan(0, |at, m| {
+                let here = *at;
+                *at += m.len();
+                Some(here)
+            })
+            .collect();
+        let (stream_marks, stream_first) = (marks.clone(), first.clone());
+        // The join's program compiled once: handed to its streamed execution, then prepared
+        // and committed on this card beside it.
+        let (program_tx, program_rx) = mpsc::sync_channel::<std::sync::Arc<LfmProgram>>(1);
         let join_build = {
             let wraps = wraps.clone();
             scope.spawn(move || {
-                let program = w_join_program(bits, &wraps)?;
+                let program = std::sync::Arc::new(w_join_program(bits, &wraps)?);
+                clock.mark("w-join-compiled");
+                let _ = program_tx.send(program.clone());
                 let build = levels::prepare_level_program(
                     &program,
                     bits.rounds,
@@ -4240,8 +4267,74 @@ pub(crate) fn w_prove(
                 )?
                 .commit(StackPlace::Card)?;
                 clock.mark("w-join-prebuild-done");
-                Ok::<_, String>(Level { program, build })
+                Ok::<_, String>((program, build))
             })
+        };
+        // The join's execution streamed over the wraps' pieces as they land: the worker's wrap
+        // whole as its proof arrives, the local wrap's as its prove opens them.
+        let (join_tx, join_rx) = mpsc::channel::<(usize, Vec<super::LfmWord>)>();
+        let join_stream = scope.spawn(move || {
+            let (marks, first) = (stream_marks, stream_first);
+            let program = program_rx
+                .recv()
+                .map_err(|_| "the W join's program never came".to_string())?;
+            for (leaf, m) in marks.iter().enumerate() {
+                if m.last() != program.arena_schema.lens.get(leaf) {
+                    return Err(format!(
+                        "wrap {leaf}'s leg arena marks end at {:?}, its join arena at {:?}",
+                        m.last(),
+                        program.arena_schema.lens.get(leaf)
+                    ));
+                }
+            }
+            let mut arenas = Vec::new();
+            for (leaf, m) in marks.iter().enumerate() {
+                let mut start = 0;
+                for (k, &end) in m.iter().enumerate() {
+                    arenas.push(super::executor::ArenaPiece {
+                        arena: leaf as u32,
+                        start,
+                        len: end - start,
+                        group: first[leaf] + k,
+                    });
+                    start = end;
+                }
+            }
+            clock.mark_with(
+                "w-join-stream-ready",
+                format_args!(" pieces={} split={split}", arenas.len()),
+            );
+            let (filled, times) = levels::stream_level_over_arenas(
+                &program,
+                arenas,
+                program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
+                join_rx.into_iter().map(Ok),
+                Instant::now(),
+                stream_opts(),
+                |piece| clock.mark(format_args!("w-join-piece-landed-{piece}")),
+            )?;
+            clock.mark_with(
+                "w-join-stream-done",
+                format_args!(
+                    " pieces={} setup={:.6} first={:.6} last={:.6} execute_end={:.6} fill={:.6}",
+                    times.pieces, times.setup, times.first, times.last, times.executed, times.fill
+                ),
+            );
+            Ok::<_, String>(filled)
+        });
+        // A wrap landed whole from its proof.
+        let land_whole = |leaf: usize, proof: &WlfmProof| -> Result<(), String> {
+            let words = wlfm_leg_arena(&wraps[leaf], proof)?;
+            if marks[leaf].last().map(|&len| len as usize) != Some(words.len()) {
+                return Err(format!("wrap {leaf}'s proof is not its leg arena's length"));
+            }
+            let mut start = 0;
+            for (k, &end) in marks[leaf].iter().enumerate() {
+                let _ = join_tx.send((first[leaf] + k, words[start..end as usize].to_vec()));
+                start = end as usize;
+            }
+            clock.mark(format_args!("w-join-wrap-landed-{leaf}"));
+            Ok(())
         };
         let mut leaf_proofs: Vec<Option<WlfmProof>> = (0..n).map(|_| None).collect();
         let mut wrap_proofs: Vec<Option<WlfmProof>> = (0..n).map(|_| None).collect();
@@ -4249,8 +4342,15 @@ pub(crate) fn w_prove(
                     wrap_proofs: &mut Vec<Option<WlfmProof>>|
          -> Result<(), String> {
             match proof_rx.recv() {
-                Ok(JoinInput::Proof(tag, proof)) if tag >= W_WRAP_TAG && tag - W_WRAP_TAG < n => {
-                    wrap_proofs[tag - W_WRAP_TAG] = Some(proof);
+                Ok(JoinInput::Proof(tag, proof))
+                    if tag >= W_WRAP_TAG && tag - W_WRAP_TAG < n && tag - W_WRAP_TAG != local_leaf =>
+                {
+                    let leaf = tag - W_WRAP_TAG;
+                    if wrap_proofs[leaf].is_some() {
+                        return Err("a W wrap proof arrived twice".to_string());
+                    }
+                    land_whole(leaf, &proof)?;
+                    wrap_proofs[leaf] = Some(proof);
                 }
                 Ok(JoinInput::Proof(leaf, proof)) if leaf < n => leaf_proofs[leaf] = Some(proof),
                 Ok(_) => return Err("a W proof for no leaf".to_string()),
@@ -4276,36 +4376,73 @@ pub(crate) fn w_prove(
         let local_proof = leaf_proofs[local_leaf]
             .as_ref()
             .ok_or("missing local leaf proof")?;
-        let local_wrap_proof = w_prove_streamed_wrap(
-            streamed,
-            local_build,
-            (&leaves[local_leaf], local_proof),
-            clock,
-        )?;
+        // The local wrap's pieces to the join as its prove opens them (offset to its arena's).
+        let local_wrap_proof = {
+            let (piece_tx, piece_rx) = mpsc::channel::<(usize, Vec<super::LfmWord>)>();
+            let forward_tx = join_tx.clone();
+            let at = first[local_leaf];
+            let forward = scope.spawn(move || {
+                for (k, words) in piece_rx {
+                    let _ = forward_tx.send((at + k, words));
+                }
+            });
+            let observed = split.then(|| (&wraps[local_leaf], piece_tx));
+            let proved = w_prove_streamed_wrap(
+                streamed,
+                local_build,
+                (&leaves[local_leaf], local_proof),
+                clock,
+                observed,
+            );
+            let _ = forward.join();
+            let (proof, streamed_pieces) = proved?;
+            if !streamed_pieces {
+                land_whole(local_leaf, &proof)?;
+            }
+            proof
+        };
         clock.mark("w-local-wrap-proved");
         wrap_proofs[local_leaf] = Some(local_wrap_proof);
         while !(leaf_proofs.iter().all(Option::is_some) && wrap_proofs.iter().all(Option::is_some))
         {
             recv(&mut leaf_proofs, &mut wrap_proofs)?;
         }
-        let wrap_all: Vec<WlfmProof> = wrap_proofs.into_iter().flatten().collect();
+        drop(join_tx);
         let leaf_all: Vec<WlfmProof> = leaf_proofs.into_iter().flatten().collect();
         clock.mark("w-wraps-in");
-        let arenas = wraps
-            .iter()
-            .zip(&wrap_all)
-            .map(|(child, proof)| wlfm_leg_arena(child, proof))
-            .collect::<Result<Vec<_>, _>>()?;
-        let join_level = join_build
+        let filled = join_stream
+            .join()
+            .unwrap_or_else(|_| Err("the W join's streamed execution panicked".into()))?;
+        let (program, build) = join_build
             .join()
             .unwrap_or_else(|_| Err("the W join build panicked".into()))?;
+        let program = std::sync::Arc::try_unwrap(program)
+            .map_err(|_| "the W join's program is still shared")?;
+        let join_level = Level { program, build };
         clock.mark("w-join-ready");
-        let filled = super::wlfm::execute_and_fill(
-            &join_level.program,
-            &arenas,
-            join_level.build.artifacts.hasher,
-        )?;
         mark_filled_level(&filled, clock, "join");
+        // The leaf points beside the join's prove, from the words its execution published.
+        let words = filled.public_words().to_vec();
+        if words.len() != bits.join_words(n) {
+            return Err("the W join publishes the wrong word count".into());
+        }
+        let points = {
+            let children = leaves.to_vec();
+            let words = words.clone();
+            JoinPoints {
+                sets: vec![Vec::new(); n],
+                beside: Some(std::thread::spawn(move || {
+                    let claims = children
+                        .iter()
+                        .zip(&leaf_all)
+                        .map(|(child, proof)| {
+                            super::wlfm::wlfm_reduced_claims(&child.artifacts, proof)
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    leaf_points(&children, claims, &words)
+                })),
+            }
+        };
         let (join_proof, next) = if join_level.build.artifacts.prep == WlfmPrep::Closing {
             let (proof, next) =
                 w_prove_join_streaming(&join_level, filled, clock, format, n, bits)?;
@@ -4316,25 +4453,18 @@ pub(crate) fn w_prove(
                 None,
             )
         };
+        if join_proof.public_words != words {
+            return Err("the W join's proof publishes other words than its execution".into());
+        }
         clock.mark("w-join-proved");
-        Ok::<_, String>((join_level, join_proof, leaf_all, next))
+        Ok::<_, String>((join_level, join_proof, points, next))
     })?;
-    if join_proof.public_words.len() != bits.join_words(n) {
-        return Err("the W join publishes the wrong word count".into());
-    }
-    let claims = leaves
-        .iter()
-        .zip(&leaf_all)
-        .map(|(child, proof)| super::wlfm::wlfm_reduced_claims(&child.artifacts, proof))
-        .collect::<Result<Vec<_>, String>>()?;
-    let points = leaf_points(leaves, claims, &join_proof.public_words)?;
-    clock.mark("w-points-done");
     let retained = JoinLevel {
         level: Some(Box::new(join_level)),
         clock,
         streamed_wrap: next.map(Box::new),
     };
-    Ok((join_proof, JoinPoints::ready(points), retained))
+    Ok((join_proof, points, retained))
 }
 
 /// W under compression 4: the closing join proved with level 4 streamed beside it, as
@@ -4637,13 +4767,16 @@ pub(crate) fn w_stream_wrap(
 }
 
 /// The streamed wrap proved on `build` (its early-committed prebuild): its streamed execution, or,
-/// when it did not stream, an execution over the leaf's arena.
+/// when it did not stream, an execution over the leaf's arena. With `observed` (the wrap as a
+/// child, and where its leg's pieces go), a streamed wrap's leg pieces are sent as its prove opens
+/// them (the next level's streamed pieces); the flag says they were.
 pub(crate) fn w_prove_streamed_wrap(
     streamed: WStreamedWrap,
     build: Option<WlfmBuild>,
     leaf: (&WlfmChild, &WlfmProof),
     clock: Clock,
-) -> Result<WlfmProof, String> {
+    observed: Option<(&WlfmChild, mpsc::Sender<(usize, Vec<super::LfmWord>)>)>,
+) -> Result<(WlfmProof, bool), String> {
     let (program, prebuild, execution) = streamed.0;
     let build = match (build, prebuild) {
         (Some(build), _) => build,
@@ -4651,17 +4784,28 @@ pub(crate) fn w_prove_streamed_wrap(
         (None, None) => return Err("the W wrap has no build".into()),
     };
     let level = Level { program, build };
-    let proof = match execution {
-        Some((filled, _)) => {
+    let (proof, sent) = match (execution, observed) {
+        (Some((filled, _)), Some((child, tx))) => {
             mark_filled_level(&filled, clock, "wrap");
-            prove_filled_level(&level, filled, clock, "wrap")?
+            let public = filled.public_words().to_vec();
+            let pieces = levels::LevelPieces::default();
+            let proof = prove_filled_level_observed(&level, filled, clock, "wrap", &|opened| {
+                pieces.send(child, &public, &tx, opened);
+            })?;
+            drop(tx);
+            pieces.finish(3)?;
+            (proof, true)
         }
-        None => {
+        (Some((filled, _)), None) => {
+            mark_filled_level(&filled, clock, "wrap");
+            (prove_filled_level(&level, filled, clock, "wrap")?, false)
+        }
+        (None, _) => {
             clock.mark("w-wrap-not-streamed");
             let arena = wlfm_leg_arena(leaf.0, leaf.1)?;
-            prove_level_staged(&level, &[arena], clock, "wrap")?
+            (prove_level_staged(&level, &[arena], clock, "wrap")?, false)
         }
     };
     clock.mark("w-wrap-proved");
-    Ok(proof)
+    Ok((proof, sent))
 }
