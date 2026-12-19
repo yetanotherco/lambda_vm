@@ -1949,7 +1949,11 @@ pub(crate) fn emit_batched_walk_classed(
         let (body_plan, body_reduces) = body_argue_parts(plan, true, &reduces);
         let ladder_plan = ladder_plan(&global.plan, ladder, cap);
         let globals: Vec<Option<(usize, BusShapes<'_>)>> = (0..n)
-            .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k], None))))
+            .map(|t| {
+                global
+                    .member(t)
+                    .map(|k| (k, BusShapes(&global.buses[k], None)))
+            })
             .collect();
         let local_buses: Vec<Option<BusShapes<'_>>> = (0..n)
             .map(|t| {
@@ -2302,7 +2306,11 @@ pub(crate) fn emit_walk_segment_classed(
     let argue_plan = body_plan(plan, true);
     let ladder_plan = ladder_plan(&global.plan, ladder, cap);
     let globals: Vec<Option<(usize, BusShapes<'_>)>> = (0..n)
-        .map(|t| global.member(t).map(|k| (k, BusShapes(&global.buses[k], None))))
+        .map(|t| {
+            global
+                .member(t)
+                .map(|k| (k, BusShapes(&global.buses[k], None)))
+        })
         .collect();
     let local_buses: Vec<Option<BusShapes<'_>>> = (0..n)
         .map(|t| {
