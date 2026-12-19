@@ -1855,7 +1855,13 @@ fn check_range_compression(
     #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::verify::check_rom_pin(key.verifier_key())?;
     let mut lap = super::verify_stamps::Lap::start();
-    let body = compression_file_parts(file, compression, CLUSTER_COMPRESSION_FILE_VERSION)?;
+    // The W PoC ([`w_poc`]): the verifier's own word picks the inner version it takes.
+    let version = if w_poc() {
+        CLUSTER_COMPRESSION_FILE_VERSION_W
+    } else {
+        CLUSTER_COMPRESSION_FILE_VERSION
+    };
+    let body = compression_file_parts(file, compression, version)?;
     let mut body = Reader::new(body);
     let size = body.length(statement.groups.len())?;
     if size == 0 {
@@ -2040,6 +2046,18 @@ fn check_range_compression(
             let (words, child) = d?;
             digests.extend(words);
             children.push(child);
+        }
+        if w_poc() {
+            return check_w_range(
+                &mut plan,
+                &children,
+                digests,
+                &points,
+                wire,
+                compression,
+                tier_build,
+                &mut lap,
+            );
         }
         let last = compression.last();
         let stop = compression.stop();
@@ -4168,14 +4186,8 @@ pub(crate) fn w_prove(
     // The level above a closing join: prepared now from the join's early identity.
     let next = if join_pre_is_closing(&join_pre) {
         let join_artifacts = w_artifacts_early(&join_pre)?;
-        let child = WlfmChild {
-            artifacts: join_artifacts,
-            num_public_words: bits.join_words(n),
-            cap_mux: bits.cap_mux,
-        };
+        let (child, program) = w_level4_program(&bits, &join_artifacts, n)?;
         let kind = levels::ChainKind::after(&child.artifacts);
-        let program =
-            levels_leg_program(&child)?.with_lean_tail(levels::chain_lean_tail(kind, 4));
         let pre = levels::prepare_level_program(&program, bits.rounds, (stop, 4), last, kind)?;
         clock.mark("w-level4-prebuild-done");
         Some((program, Some(pre), None))
@@ -4301,4 +4313,183 @@ pub(crate) fn w_worker_compression() -> ProofCompression {
         Ok("3") => ProofCompression::Three,
         _ => ProofCompression::Four,
     }
+}
+
+/// The W PoC's release key of a block: its leaves' tiers in leaf order, one shape (each list of
+/// leaf 0 then a separator then leaf 1's: a range tier file entry's key).
+fn w_pair_key(children: &[WlfmChild]) -> super::route2_key::LastShape {
+    let tiers: Vec<_> = children
+        .iter()
+        .map(|c| super::designb_tier::level1_tier(&c.artifacts))
+        .collect();
+    let mut key = super::route2_key::LastShape {
+        lfm_chunks: Vec::new(),
+        b3l: Default::default(),
+        rounds: tiers[0].rounds,
+    };
+    for (k, t) in tiers.iter().enumerate() {
+        if k > 0 {
+            key.lfm_chunks.push(vec![u32::MAX]);
+        }
+        key.lfm_chunks.extend(t.lfm_chunks.iter().cloned());
+        for (list, part) in key.b3l.iter_mut().zip(&t.b3l) {
+            if k > 0 {
+                list.push(u32::MAX);
+            }
+            list.extend_from_slice(part);
+        }
+    }
+    key
+}
+
+/// The W PoC's chain rule: the range rule plus the W words (the wrap at level 2, the join at 3).
+pub(crate) fn w_rule(stop: LevelStop, last: LastLevel, leaves: usize) -> Vec<u8> {
+    let mut rule = super::designb_tier::TierFile::range_rule(stop, last, leaves);
+    rule.extend_from_slice(
+        b" | design W PoC: a closing wrap a leaf at level 2 (never last), the join of the wraps at level 3, keyed by the leaves' tier pair",
+    );
+    rule
+}
+
+/// W's level above a closing join: its program, as the prover's prepared level 4 ([`w_prove`]).
+fn w_level4_program(bits: &WPlanBits, join: &WlfmArtifacts, leaves: usize) -> Result<(WlfmChild, LfmProgram), String> {
+    let child = WlfmChild {
+        artifacts: join.without_columns(),
+        num_public_words: bits.join_words(leaves),
+        cap_mux: bits.cap_mux,
+    };
+    let kind = levels::ChainKind::after(&child.artifacts);
+    let program = levels_leg_program(&child)?.with_lean_tail(levels::chain_lean_tail(kind, 4));
+    Ok((child, program))
+}
+
+/// The W PoC's release entry for the leaves `children` (a host build of each wrap, the join and
+/// the levels above, as the prover's).
+fn w_release_entry(
+    bits: &WPlanBits,
+    children: &[WlfmChild],
+    compression: ProofCompression,
+    key: super::route2_key::LastShape,
+) -> Result<super::designb_tier::TierEntry, String> {
+    let (stop, last) = (compression.stop(), compression.last());
+    let wraps = children
+        .iter()
+        .map(|c| {
+            let (program, _) = levels::next_program(c, 2, bits.greedy_lean_tail)?;
+            let level = levels::build_level_admitting(
+                program,
+                bits.rounds,
+                (LevelStop::Levels(3), 2),
+                last,
+                levels::ChainKind::after(&c.artifacts),
+            )?;
+            eprintln!("W RELEASE wrap: {}", levels::chain_census(&level.build.artifacts)?);
+            Ok(w_wrap_child(bits, &level.build.artifacts))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let join = levels::build_level_admitting(
+        w_join_program(bits, &wraps)?,
+        bits.rounds,
+        (stop, 3),
+        last,
+        levels::ChainKind::TierClosing,
+    )?;
+    eprintln!("W RELEASE join: {}", levels::chain_census(&join.build.artifacts)?);
+    let mut upper_ids = vec![join.build.artifacts.program_id];
+    let mut top = join.build.artifacts.without_columns();
+    drop(join);
+    let mut levels_n = 3u8;
+    if top.prep == WlfmPrep::Closing {
+        let (child, program) = w_level4_program(bits, &top, children.len())?;
+        let level = levels::build_level_admitting(
+            program,
+            bits.rounds,
+            (stop, 4),
+            last,
+            levels::ChainKind::after(&child.artifacts),
+        )?;
+        eprintln!("W RELEASE level 4: {}", levels::chain_census(&level.build.artifacts)?);
+        upper_ids.push(level.build.artifacts.program_id);
+        top = level.build.artifacts.without_columns();
+        levels_n = 4;
+    }
+    if top.prep != WlfmPrep::ClosingHost {
+        return Err(format!(
+            "the W chain's level {levels_n} is under {:?}, not host-verified on its roots",
+            top.prep
+        ));
+    }
+    Ok(super::designb_tier::TierEntry {
+        l1: key,
+        levels: levels_n,
+        upper_ids,
+        last: super::route2_key::LastShape::of(&top),
+        last_roots: top
+            .stacks
+            .iter()
+            .flat_map(|s| s.roots.iter().copied())
+            .collect(),
+    })
+}
+
+/// The W PoC's verifier after the leaves: each leaf's identity after the leaves' digests (as the
+/// W join publishes them), the last level looked up by the leaves' tier pair in the pinned range
+/// tier file (no join program, no join digest derived), the final proof decoded and verified.
+#[allow(clippy::too_many_arguments)]
+fn check_w_range(
+    plan: &mut WhirBlockPlan,
+    children: &[WlfmChild],
+    mut digests: Vec<super::LfmWord>,
+    points: &LeafPoints,
+    wire: &[u8],
+    compression: ProofCompression,
+    tier_build: Option<(&mut Option<RangeTierBuilt>, bool)>,
+    lap: &mut super::verify_stamps::Lap,
+) -> Result<(), String> {
+    let leaves = children.len();
+    let (stop, last) = (compression.stop(), compression.last());
+    let key = w_pair_key(children);
+    if let Some((out, chain)) = tier_build {
+        let entry = if chain {
+            Some(w_release_entry(&WPlanBits::of(plan), children, compression, key.clone())?)
+        } else {
+            None
+        };
+        *out = Some(RangeTierBuilt {
+            tier: key,
+            leaves,
+            entry,
+        });
+        return Ok(());
+    }
+    if points.len() != leaves {
+        return Err(format!(
+            "a W range file carries each leaf's points only, not {} sets",
+            points.len()
+        ));
+    }
+    for child in children {
+        digests.extend(super::designb_tier::id_words(&child.artifacts.program_id));
+    }
+    let file = super::designb_tier::required_range_tiers()?;
+    if file.first != 2 || file.rule != w_rule(stop, last, leaves) {
+        return Err("the range tier file is not the W chain rule's: refused".into());
+    }
+    let entry = file.lookup(&key).map_err(|e| {
+        format!("the range leaves' tier pair is not in the release's W file: {e}")
+    })?;
+    let final_artifacts = levels::tier_last_artifacts(entry, last)?;
+    lap.stamp("range W lookup");
+    let (words, state) = tight_public_words(plan, &digests);
+    let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
+    lap.stamp("range decode final proof");
+    verify_wlfm(&final_artifacts, &proof, &proof.public_words)
+        .map_err(|error| format!("the range wrap does not verify: {error}"))?;
+    lap.stamp("range check final proof");
+    if !top_claims(plan, &proof.public_words[..plan.top_layout().total()]) {
+        return Err("the range wrap does not claim this block".into());
+    }
+    lap.stamp("range check claims");
+    plan.keep_verified_roots();
+    Ok(())
 }
