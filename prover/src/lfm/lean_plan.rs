@@ -2070,11 +2070,14 @@ pub fn w_range_tier_build(
         #[cfg(not(feature = "blake2b-320"))]
         {
             let (census, ceil) = w_rows_leaves(elf, key, spec, &bits, nleaves)?;
+            let files: std::collections::BTreeSet<Vec<u8>> = todo.keys().cloned().collect();
             for (tier, child) in census {
-                if todo.contains_key(&tier) {
-                    twins.push((tier, child));
+                if files.contains(&tier) {
+                    if !twins.iter().any(|(t, _)| *t == tier) {
+                        twins.push((tier, child));
+                    }
                 } else {
-                    todo.insert(tier, child);
+                    todo.entry(tier).or_insert(child);
                 }
             }
             for (tier, child) in ceil {
