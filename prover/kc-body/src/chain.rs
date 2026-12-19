@@ -165,6 +165,7 @@ pub fn emit_shift_weight<B: KcBuild>(
         label: "emit_shift_weight",
         words,
         lits: Vec::new(),
+        elits: Vec::new(),
     };
     let OutExt(weight) = b.piece(&key, &ports, |b, _| {
         let prepared: Vec<(B::Ext, B::Ext)> = alphas[first..]
@@ -473,6 +474,7 @@ pub fn emit_power_coefficients<B: KcBuild>(b: &mut B, values: &[B::Ext], n: usiz
         label: "emit_power_coefficients",
         words: vec![n as u64],
         lits: Vec::new(),
+        elits: Vec::new(),
     };
     let mut ports = Ports::<B>::new();
     ports.ext_run(values);
@@ -633,13 +635,13 @@ fn open_and_fold<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
 /// Round `r`'s query-body key: every plan field the body reads (the round's walk, the trees'
 /// count and cap, the joint leaf, the leaf hashing, the eq and alpha counts) and its pooled
 /// constants (fold factors and strides, `1`).
-fn query_body_key<L: Copy>(
+fn query_body_key<L: Copy, E>(
     plan: &ChainPlan<L>,
     r: usize,
     joint: bool,
     eqs: usize,
     alphas: usize,
-) -> PieceKey<L> {
+) -> PieceKey<L, E> {
     let rp = &plan.rounds[r];
     let consts = &plan.consts[r];
     let mut words = vec![
@@ -674,17 +676,18 @@ fn query_body_key<L: Copy>(
         label: "query_body",
         words,
         lits,
+        elits: Vec::new(),
     }
 }
 
 /// Round `r`'s final-polynomial query key: the query body's (no joint leaf, no eqs) with the
 /// coefficient count and the point factors.
-fn final_query_key<L: Copy>(
+fn final_query_key<L: Copy, E>(
     plan: &ChainPlan<L>,
     r: usize,
     alphas: usize,
     coefficients: usize,
-) -> PieceKey<L> {
+) -> PieceKey<L, E> {
     let mut key = query_body_key(plan, r, false, 0, alphas);
     key.label = "final_query";
     let consts = &plan.consts[r];
@@ -830,6 +833,7 @@ pub fn emit_shift_claims<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
             .copied()
             .chain(core::iter::once(plan.one))
             .collect(),
+        elits: Vec::new(),
     };
     let mut ports = Ports::<B>::new();
     ports.ext_run(&[gamma, claim]);

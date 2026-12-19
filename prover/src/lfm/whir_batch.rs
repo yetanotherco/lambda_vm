@@ -952,32 +952,73 @@ pub(crate) fn emit_table_term_at_with(
         .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
         .collect();
     let values = weave(shape.kinds, factor_values, public);
-    let combined = emit_combine(b, shape.ir, &betas[..shape.ir.num_roots()], &values);
-    let zerocheck = b.emul(values[weight_r], combined);
-    let mut value = zerocheck;
-    for (k, (first, pair)) in present.iter().enumerate() {
-        let (claim_point, _, _) = pair.claim;
-        let bus = super::whir_bus::emit_claim_statements_with(
-            b,
-            pair.bus,
-            &BusInputs {
-                claim_point,
-                num_row_vars: row_vars,
-                z: pair.z,
-                alpha_powers: pair.alpha_powers,
-                values: &values,
-                weight: weight_z + k,
-            },
-            extras[usize::from(*first == 3)],
-        );
+    let num_roots = shape.ir.num_roots();
+    // A piece: its key the table's constraint program and each present pair's bus (their
+    // literals by value), the factor count, the row variables and the padding and extras flags;
+    // its ports the woven factors, the `β` powers, each pair's `λ` powers, `z`, claim point,
+    // `α` powers and extras, and the padding.
+    let mut words = vec![
+        shape.kinds.len() as u64,
+        row_vars as u64,
+        u64::from(padding.is_some()),
+    ];
+    let mut elits = Vec::new();
+    kc_body::argue::put_table_key(shape, &mut words, &mut elits);
+    for (first, pair) in &present {
+        let extra = extras[usize::from(*first == 3)];
+        words.extend([*first as u64, extra.map_or(0, |e| e.len() as u64 + 1)]);
+        super::whir_bus::put_bus_key(pair.bus, &mut words, &mut elits);
+    }
+    let key = kc_body::piece::PieceKey {
+        label: "table_term",
+        words,
+        lits: Vec::new(),
+        elits,
+    };
+    let mut ports = kc_body::piece::Ports::<LfmBuilder>::new();
+    ports.ext_run(&values);
+    ports.ext_run(&betas[..num_roots]);
+    for (first, pair) in &present {
         let (ln, ld) = pair_powers(*first);
-        value = b.emul_add(ln, bus.numerator, value);
-        value = b.emul_add(ld, bus.denominator, value);
+        ports.ext_run(&[ln, ld, pair.z]);
+        ports.ext_run(&pair.claim.0);
+        ports.ext_run(pair.alpha_powers);
+        if let Some(e) = extras[usize::from(*first == 3)] {
+            ports.ext_run(e);
+        }
     }
-    match padding {
-        Some(padding) => b.emul(value, padding),
-        None => value,
+    if let Some(p) = padding {
+        ports.ext_run(&[p]);
     }
+    let kc_body::piece::OutExt(out) = kc_body::KcBuild::piece(b, &key, &ports, |b, _| {
+        let combined = emit_combine(b, shape.ir, &betas[..num_roots], &values);
+        let zerocheck = b.emul(values[weight_r], combined);
+        let mut value = zerocheck;
+        for (k, (first, pair)) in present.iter().enumerate() {
+            let (claim_point, _, _) = pair.claim;
+            let bus = super::whir_bus::emit_claim_statements_with(
+                b,
+                pair.bus,
+                &BusInputs {
+                    claim_point,
+                    num_row_vars: row_vars,
+                    z: pair.z,
+                    alpha_powers: pair.alpha_powers,
+                    values: &values,
+                    weight: weight_z + k,
+                },
+                extras[usize::from(*first == 3)],
+            );
+            let (ln, ld) = pair_powers(*first);
+            value = b.emul_add(ln, bus.numerator, value);
+            value = b.emul_add(ld, bus.denominator, value);
+        }
+        kc_body::piece::OutExt(match padding {
+            Some(padding) => b.emul(value, padding),
+            None => value,
+        })
+    });
+    out
 }
 
 /// A table's column claims when every committed factor reads its column

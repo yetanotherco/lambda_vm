@@ -502,39 +502,137 @@ pub fn emit_table_term_at_with<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::Li
     let factors = kinds.len();
     let (weight_r, weight_z) = (factors, factors + 1);
     let values = weave(kinds, factor_values, public);
-    let roots = table.roots();
-    let num_roots = roots.len();
-    let combined = air::emit_combine(b, table.steps(), roots, &ctx.betas[..num_roots], &values);
-    let zerocheck = b.emul(values[weight_r], combined);
-    let mut value = zerocheck;
-    let present = [(1usize, pair.global), (3, pair.local)]
-        .into_iter()
-        .filter_map(|(first, pair)| pair.map(|pair| (first, pair)));
-    for (k, (first, pair)) in present.enumerate() {
-        let (num, den) = emit_claim_statements(
-            b,
-            &pair.bus,
-            &pair.claim.0,
-            row_vars,
-            pair.z,
-            pair.alpha_powers,
-            &values,
-            weight_z + k,
-            extras[usize::from(first == 3)],
-        );
-        let (ln, ld) = match first {
-            1 => (lambda, lambda2),
-            _ => (lambda3, ctx.lambda4.expect("a local pair in a local group")),
-        };
-        value = b.emul_add(ln, num, value);
-        value = b.emul_add(ld, den, value);
+    let num_roots = table.roots().len();
+    let present: Vec<(usize, Pair<'_, B, U>, (B::Ext, B::Ext))> =
+        [(1usize, pair.global), (3, pair.local)]
+            .into_iter()
+            .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
+            .map(|(first, pair)| {
+                let powers = match first {
+                    1 => (lambda, lambda2),
+                    _ => (lambda3, ctx.lambda4.expect("a local pair in a local group")),
+                };
+                (first, pair, powers)
+            })
+            .collect();
+    // A piece: its key the table's constraint program and each present pair's bus (their
+    // literals by value), the factor count, the row variables and the padding and extras flags;
+    // its ports the woven factors, the `β` powers, each pair's `λ` powers, `z`, claim point,
+    // `α` powers and extras, and the padding.
+    let mut words = vec![
+        factors as u64,
+        row_vars as u64,
+        u64::from(padding.is_some()),
+    ];
+    let mut elits = Vec::new();
+    put_table_key(table, &mut words, &mut elits);
+    for (first, pair, _) in &present {
+        let extra = extras[usize::from(*first == 3)];
+        words.extend([*first as u64, extra.map_or(0, |e| e.len() as u64 + 1)]);
+        put_bus_key(&pair.bus, &mut words, &mut elits);
     }
-    let out = match padding {
-        Some(padding) => b.emul(value, padding),
-        None => value,
+    let key = PieceKey {
+        label: "table_term",
+        words,
+        lits: Vec::new(),
+        elits,
     };
+    let mut ports = Ports::<B>::new();
+    ports.ext_run(&values);
+    ports.ext_run(&ctx.betas[..num_roots]);
+    for (first, pair, (ln, ld)) in &present {
+        ports.ext_run(&[*ln, *ld, pair.z]);
+        ports.ext_run(&pair.claim.0);
+        ports.ext_run(pair.alpha_powers);
+        if let Some(e) = extras[usize::from(*first == 3)] {
+            ports.ext_run(e);
+        }
+    }
+    if let Some(p) = padding {
+        ports.ext_run(&[p]);
+    }
+    let OutExt(out) = b.piece(&key, &ports, |b, _| {
+        let combined = air::emit_combine(
+            b,
+            table.steps(),
+            table.roots(),
+            &ctx.betas[..num_roots],
+            &values,
+        );
+        let zerocheck = b.emul(values[weight_r], combined);
+        let mut value = zerocheck;
+        for (k, (first, pair, (ln, ld))) in present.iter().enumerate() {
+            let (num, den) = emit_claim_statements(
+                b,
+                &pair.bus,
+                &pair.claim.0,
+                row_vars,
+                pair.z,
+                pair.alpha_powers,
+                &values,
+                weight_z + k,
+                extras[usize::from(*first == 3)],
+            );
+            value = b.emul_add(*ln, num, value);
+            value = b.emul_add(*ld, den, value);
+        }
+        OutExt(match padding {
+            Some(padding) => b.emul(value, padding),
+            None => value,
+        })
+    });
     b.leave("emit_table_term_at_with");
     out
+}
+
+/// A table's constraint program into a piece key ([`PieceKey`]): each step's tag and operands (a
+/// fixed step's constant, as decided, to the extension literals), then each root and its
+/// selector.
+pub fn put_table_key<L: Copy, I: TableIn<L>>(
+    table: &I,
+    words: &mut Vec<u64>,
+    elits: &mut Vec<ConstUse<L>>,
+) {
+    let steps = table.steps();
+    words.push(steps.len() as u64);
+    for step in steps {
+        match step {
+            Step::Fixed(c) => {
+                words.push(0);
+                elits.push(c);
+            }
+            Step::Var(s) => words.extend([1, u64::from(s)]),
+            Step::Add(a, c) => words.extend([2, u64::from(a), u64::from(c)]),
+            Step::Sub(a, c) => words.extend([3, u64::from(a), u64::from(c)]),
+            Step::Mul(a, c) => words.extend([4, u64::from(a), u64::from(c)]),
+            Step::Neg(a) => words.extend([5, u64::from(a)]),
+        }
+    }
+    let roots = table.roots();
+    words.push(roots.len() as u64);
+    for (root, selector) in roots {
+        words.extend([u64::from(root), selector.map_or(0, |s| s as u64 + 1)]);
+    }
+}
+
+/// A bus into a piece key: per interaction its numerator, its bus id (an extension literal, as
+/// decided) and its elements, each element after a marker ([`bus::put_affine_key`]).
+pub fn put_bus_key<L: Copy, U: BusIn<L>>(
+    bus: &U,
+    words: &mut Vec<u64>,
+    elits: &mut Vec<ConstUse<L>>,
+) {
+    let count = bus.interactions();
+    words.push(count as u64);
+    for j in 0..count {
+        bus::put_affine_key(bus.numerator(j), words, elits);
+        elits.push(bus.bus_id(j));
+        for element in bus.elements(j) {
+            words.push(6);
+            bus::put_affine_key(element, words, elits);
+        }
+        words.push(7);
+    }
 }
 
 /// A table's column claims when every committed factor reads its column unshifted: each column's
@@ -671,6 +769,7 @@ pub fn emit_xi_rounds<B: KcBuild, T: Transcript<B>>(
         label: "xi_rounds",
         words: vec![degree as u64, constraint.len() as u64],
         lits: Vec::new(),
+        elits: Vec::new(),
     };
     let entry = t.squeezed();
     let mut ports = Ports::<B>::new();

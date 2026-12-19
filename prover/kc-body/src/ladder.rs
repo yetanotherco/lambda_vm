@@ -515,6 +515,7 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
             label: "counted_rounds",
             words: vec![step.degree as u64, sumcheck.len() as u64],
             lits: Vec::new(),
+            elits: Vec::new(),
         };
         let entry = t.squeezed();
         let mut ports = Ports::<B>::new();
@@ -570,6 +571,7 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
             label,
             words,
             lits: Vec::new(),
+            elits: Vec::new(),
         };
         // Every slot draws `c₁, c₂`, live or dead, whatever its relations.
         let mut ports = Ports::<B>::new();

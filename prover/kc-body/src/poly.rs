@@ -36,6 +36,7 @@ pub fn emit_eq_eval<B: KcBuild>(b: &mut B, r: &[B::Ext], x: &[B::Ext]) -> B::Ext
         label: "emit_eq_eval",
         words: vec![r.len() as u64],
         lits: Vec::new(),
+        elits: Vec::new(),
     };
     let mut ports = Ports::<B>::new();
     ports.ext_run(r);
@@ -85,6 +86,7 @@ pub fn emit_sumcheck_round<B: KcBuild>(
         label: "emit_sumcheck_round",
         words: vec![d as u64],
         lits: Vec::new(),
+        elits: Vec::new(),
     };
     let mut ports = Ports::<B>::new();
     ports.ext_run(&[claim, challenge]);

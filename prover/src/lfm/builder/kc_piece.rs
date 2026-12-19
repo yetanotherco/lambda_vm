@@ -25,8 +25,9 @@ use kc_body::ConstUse;
 use kc_body::piece::{PieceKey, PieceOut, Ports, Wires};
 use math::field::traits::IsPrimeField;
 
+use super::super::word::ext_word;
 use super::{Addr, Bit, Cell, Ext, Felt, Instr, LfmBuilder, census_hook};
-use crate::tables::types::{FE, GoldilocksField};
+use crate::tables::types::{FE, FEE, GoldilocksField};
 
 /// How a builder takes its pieces: the release library's choice, never an environment word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +65,11 @@ pub(crate) struct Template {
     abs_reads: Vec<u64>,
     /// Ports the body reads, one bit a port (a checked record only).
     port_reads: Vec<u64>,
+    /// The body's fresh literal rows (a closed pool's constants it lacks), in emission order: each
+    /// its offset from the first address and its word's canonical lanes. The key holds every
+    /// literal by value, so a key's fresh rows are its own; a replay notes them as the body would
+    /// (the builder's fresh rows, the value capture).
+    fresh: Vec<(u64, [u64; 4])>,
     /// Why the template may not be replayed (`None`: it may, once checked).
     refuse: Option<&'static str>,
     /// Recorded by a full run, with the read check.
@@ -206,7 +212,7 @@ impl PieceLib {
     /// returns the key's bucket hash.
     fn lookup_key(
         &mut self,
-        key: &PieceKey<FE>,
+        key: &PieceKey<FE, FEE>,
         ports: &Ports<LfmBuilder>,
         pool_closed: bool,
         uniform: bool,
@@ -235,6 +241,16 @@ impl PieceLib {
                 ConstUse::Fresh(v) => k.extend([2, canon(v)]),
                 ConstUse::Pool(v) => k.extend([3, canon(v)]),
             }
+        }
+        k.push(key.elits.len() as u64);
+        for c in &key.elits {
+            let (tag, addr, v) = match *c {
+                ConstUse::Release(addr, v) => (1, addr, v),
+                ConstUse::Fresh(v) => (2, 0, v),
+                ConstUse::Pool(v) => (3, 0, v),
+            };
+            k.extend([tag, addr]);
+            k.extend(ext_word(&v).iter().map(|x| canon(*x)));
         }
         k.push(ports.shape.len() as u64);
         k.extend_from_slice(&ports.shape);
@@ -402,7 +418,7 @@ impl LfmBuilder {
     /// [`PieceMode::Replay`] with a checked template of this key), else run the body and record.
     pub(crate) fn kc_piece<O: PieceOut<LfmBuilder>>(
         &mut self,
-        key: &PieceKey<FE>,
+        key: &PieceKey<FE, FEE>,
         ports: &Ports<LfmBuilder>,
         body: impl FnOnce(&mut LfmBuilder, &Ports<LfmBuilder>) -> O,
     ) -> O {
@@ -448,6 +464,20 @@ impl LfmBuilder {
             }
             let n = t.n_instrs as usize;
             census_hook::STRIPPED.with(|c| c.set(c.get() + n));
+            for &(off, w) in &t.fresh {
+                let a = anchor + off;
+                self.fresh.push(a);
+                if !self.uniform {
+                    self.const_addrs.insert(a);
+                }
+                if strip {
+                    census_hook::CAPTURE.with(|c| {
+                        if let Some(v) = c.borrow_mut().as_mut() {
+                            v.extend_from_slice(&w);
+                        }
+                    });
+                }
+            }
             census_hook::STREAM.with(|s| {
                 if let Some(d) = s.borrow_mut().as_mut() {
                     d.piece(key, ports);
@@ -531,8 +561,8 @@ impl LfmBuilder {
         let mut refuse = None;
         if self.sealed != sealed0 {
             refuse = Some("a seal inside the body");
-        } else if self.fresh.len() != fresh0 || self.const_pool.len() != pool0 {
-            refuse = Some("a fresh or interned constant");
+        } else if self.const_pool.len() != pool0 {
+            refuse = Some("an interned constant");
         } else if self.public_len != pub0 {
             refuse = Some("a public output");
         }
@@ -583,12 +613,24 @@ impl LfmBuilder {
         // or a release constant; no literal, hint or public row.
         let mut abs_reads = Vec::new();
         let mut port_reads = vec![0u64; lib.ports.len().div_ceil(64)];
+        let mut fresh = Vec::new();
         let checked = !strip && refuse.is_none();
         if checked {
             let mut reads = std::mem::take(&mut lib.reads);
+            let mut rows = self.fresh[fresh0..].iter();
             for ins in &self.instrs[i0..] {
                 match ins {
-                    Instr::Const { .. } => refuse = Some("a literal row"),
+                    // A literal row only as the body's own fresh row, in order.
+                    Instr::Const { out, value, .. } => {
+                        if rows.next() == Some(&out.0) && out.0 >= anchor {
+                            let w = core::array::from_fn(|i| {
+                                GoldilocksField::canonical(value[i].value())
+                            });
+                            fresh.push((out.0 - anchor, w));
+                        } else {
+                            refuse = Some("a literal row that is not the body's fresh row");
+                        }
+                    }
                     Instr::Hint { .. } => refuse = Some("a hint row"),
                     Instr::Public { .. } => refuse = Some("a public row"),
                     _ => {}
@@ -608,6 +650,9 @@ impl LfmBuilder {
                     }
                 }
             }
+            if rows.next().is_some() {
+                refuse = Some("a fresh row without its literal");
+            }
             lib.reads = reads;
             abs_reads.sort_unstable();
             abs_reads.dedup();
@@ -620,6 +665,7 @@ impl LfmBuilder {
             out_shape: wires.shape,
             abs_reads,
             port_reads,
+            fresh,
             refuse,
             checked,
         };
@@ -636,13 +682,17 @@ mod tests {
 
     use super::super::{Ext, LfmBuilder, census_hook};
     use super::{PieceLib, PieceMode};
-    use crate::tables::types::FE;
+    use crate::lfm::word::ext_word;
+    use crate::tables::types::{FE, FEE, GoldilocksField};
+    use kc_body::ConstUse;
+    use math::field::traits::IsPrimeField;
 
-    fn key() -> PieceKey<FE> {
+    fn key() -> PieceKey<FE, FEE> {
         PieceKey {
             label: "piece_test",
             words: vec![7],
             lits: Vec::new(),
+            elits: Vec::new(),
         }
     }
 
@@ -709,6 +759,62 @@ mod tests {
         assert_eq!((e_live.0.0 - n1, e_rep.0.0 - n2), (off, off));
     }
 
+    /// `v·x` with `v` a bare extension literal (a fresh row on a uniform builder), keyed by `v`.
+    fn lit_call(b: &mut LfmBuilder, x: Ext, v: FEE) -> Ext {
+        let mut p = Ports::<LfmBuilder>::new();
+        p.ext_run(&[x]);
+        let k = PieceKey {
+            label: "piece_lit",
+            words: vec![2],
+            lits: Vec::new(),
+            elits: vec![ConstUse::Pool(v)],
+        };
+        let OutExt(e) = b.piece(&k, &p, |b, _| {
+            let c = KcBuild::ext_lit(b, v);
+            OutExt(b.emul(c, x))
+        });
+        e
+    }
+
+    /// A fresh literal row inside a piece: the template keeps its offset and value, and a stripped
+    /// replay notes the row (the builder's fresh rows, the value capture) exactly as the body
+    /// does. The literal is key: a call with another value is another key (a miss, never this
+    /// template's replay).
+    #[test]
+    fn a_fresh_literal_row_replays_with_its_value() {
+        let mut b = LfmBuilder::new().with_uniform_literals(true);
+        let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
+        let x = KcBuild::felt_ext(&mut b, x);
+        let (v1, v2) = (FEE::from(11u64), FEE::from(12u64));
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        lit_call(&mut b, x, v1);
+        let mut lib = b.take_pieces().unwrap();
+        assert_eq!(lib.sizes(), (1, 1), "{:?}", lib.refusals);
+        let capture = |b: &mut LfmBuilder, v: FEE| {
+            census_hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+            let n = b.next_addr();
+            let f = b.fresh_addrs().len();
+            let (e, rows) = stripped(|| lit_call(b, x, v));
+            let cap = census_hook::CAPTURE.with(|c| c.borrow_mut().take().unwrap());
+            let fresh: Vec<u64> = b.fresh_addrs()[f..].iter().map(|a| a - n).collect();
+            (e.0.0 - n, rows, cap, fresh)
+        };
+        let live = capture(&mut b, v1);
+        let want: Vec<u64> = ext_word(&v1)
+            .iter()
+            .map(|x| GoldilocksField::canonical(x.value()))
+            .collect();
+        assert_eq!(live.2, want);
+        lib.mode = PieceMode::Replay;
+        b.set_pieces(Some(lib));
+        let rep = capture(&mut b, v1);
+        assert_eq!(rep, live);
+        let other = capture(&mut b, v2);
+        let lib = b.take_pieces().unwrap();
+        assert_eq!((lib.stats.replayed, lib.stats.misses), (1, 1));
+        assert_ne!(other.2, live.2);
+    }
+
     /// The read check is load-bearing: a body reading a wire it did not declare as a port is
     /// refused and never replayed.
     #[test]
@@ -766,6 +872,7 @@ mod tests {
                 label,
                 words: vec![1],
                 lits: Vec::new(),
+                elits: Vec::new(),
             };
             let _ = b.piece(&k, &p, |b, _| OutExt(b.emul(x, y)));
             census_hook::ON.with(|o| o.set(false));

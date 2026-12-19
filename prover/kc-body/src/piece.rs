@@ -16,13 +16,16 @@ use alloc::vec::Vec;
 
 use crate::{ConstUse, KcBuild};
 
-/// A piece's structure: its label, its plan words and its pooled constants (opaque literals the
-/// builder keys by value). Never a wire, never an instance value.
+/// A piece's structure: its label, its plan words, its pooled constants and its extension
+/// literals (opaque literals the builder keys by value: a constraint's constants, a bus id, an
+/// affine coefficient; a bare literal, [`KcBuild::ext_lit`], as [`ConstUse::Pool`]). Never a
+/// wire, never an instance value.
 #[derive(Clone, Debug)]
-pub struct PieceKey<L> {
+pub struct PieceKey<L, E> {
     pub label: &'static str,
     pub words: Vec<u64>,
     pub lits: Vec<ConstUse<L>>,
+    pub elits: Vec<ConstUse<E>>,
 }
 
 /// A typed list of wires (a piece's ports, or its outputs) with the structure words that shape

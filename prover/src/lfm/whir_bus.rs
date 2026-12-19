@@ -388,6 +388,26 @@ pub fn emit_interaction(
     )
 }
 
+/// A bus into a piece key ([`kc_body::piece::PieceKey`]), as [`emit_interaction`] reads it: per
+/// interaction its numerator and elements decided as the body decides them (each element after a
+/// marker), its bus id left to the pool.
+pub(crate) fn put_bus_key(
+    shapes: &[Shape],
+    words: &mut Vec<u64>,
+    elits: &mut Vec<kc_body::ConstUse<FEE>>,
+) {
+    words.push(shapes.len() as u64);
+    for shape in shapes {
+        kc_body::bus::put_affine_key(Decided(&shape.numerator, None), words, elits);
+        elits.push(kc_body::ConstUse::Pool(shape.bus_id));
+        for element in &shape.elements {
+            words.push(6);
+            kc_body::bus::put_affine_key(Decided(element, None), words, elits);
+        }
+        words.push(7);
+    }
+}
+
 /// INSTRUCTIONS [`emit_interaction`] emits, added to `cost`.
 pub fn interaction_cost(shape: &Shape, cost: &mut Cost) {
     affine_cost(&shape.numerator, cost);

@@ -56,6 +56,8 @@ argue.rs: pub fn emit_claim_statements<B: KcBuild, U: BusIn<B::LitExt>>(
 argue.rs: pub fn weave<E: Copy, K: Iterator<Item = Option<Source>> + Clone>(
 argue.rs: pub fn emit_table_term<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::LitExt> + Copy>(
 argue.rs: pub fn emit_table_term_at_with<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::LitExt> + Copy>(
+argue.rs: pub fn put_table_key<L: Copy, I: TableIn<L>>(
+argue.rs: pub fn put_bus_key<L: Copy, U: BusIn<L>>(
 argue.rs: pub fn emit_direct_columns<B: KcBuild>(
 argue.rs: pub const REDUCE_DEGREE: usize = 2;
 argue.rs: pub fn emit_claim_reduce<B: KcBuild, T: Transcript<B>>(
@@ -176,6 +178,7 @@ bus.rs: pub tail: Tail<L>,
 bus.rs: pub trait AffineIn<L> {
 bus.rs: fn terms(&self) -> impl Iterator<Item = Term<L>>;
 bus.rs: fn tail(&self) -> Tail<L>;
+bus.rs: pub fn put_affine_key<L: Copy, A: AffineIn<L>>(
 bus.rs: pub fn emit_affine<B: KcBuild, A: AffineIn<B::LitExt>>(
 bus.rs: pub fn emit_interaction<B: KcBuild, A: AffineIn<B::LitExt>>(
 bus.rs: pub fn emit_eq_evals<B: KcBuild>(b: &mut B, point: &[B::Ext]) -> Vec<B::Ext> {
@@ -448,10 +451,11 @@ open.rs: pub fn put_ports(&self, w: &mut crate::piece::Wires<B>) {
 open.rs: pub fn cap_height(&self) -> usize {
 open.rs: pub fn verify_opening(
 open.rs: pub fn verify_joint_opening(
-piece.rs: pub struct PieceKey<L> {
+piece.rs: pub struct PieceKey<L, E> {
 piece.rs: pub label: &'static str,
 piece.rs: pub words: Vec<u64>,
 piece.rs: pub lits: Vec<ConstUse<L>>,
+piece.rs: pub elits: Vec<ConstUse<E>>,
 piece.rs: pub struct Wires<B: KcBuild> {
 piece.rs: pub felts: Vec<B::Felt>,
 piece.rs: pub exts: Vec<B::Ext>,

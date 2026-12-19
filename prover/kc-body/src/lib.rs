@@ -200,7 +200,7 @@ pub trait KcBuild {
     /// but its ports (the builder's recorder refuses a template that does).
     fn piece<O: piece::PieceOut<Self>>(
         &mut self,
-        key: &piece::PieceKey<Self::LitFelt>,
+        key: &piece::PieceKey<Self::LitFelt, Self::LitExt>,
         ports: &piece::Ports<Self>,
         body: impl FnOnce(&mut Self, &piece::Ports<Self>) -> O,
     ) -> O

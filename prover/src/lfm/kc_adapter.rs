@@ -396,7 +396,7 @@ impl KcBuild for LfmBuilder {
     /// the body (today's emission).
     fn piece<O: kc_body::piece::PieceOut<Self>>(
         &mut self,
-        key: &kc_body::piece::PieceKey<FE>,
+        key: &kc_body::piece::PieceKey<FE, FEE>,
         ports: &kc_body::piece::Ports<Self>,
         body: impl FnOnce(&mut Self, &kc_body::piece::Ports<Self>) -> O,
     ) -> O {
