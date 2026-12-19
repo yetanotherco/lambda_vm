@@ -915,8 +915,9 @@ fn f4_level1_on_real_shapes_cuts_on_stacked_widths_and_refuses_the_old_cut() {
 /// `cluster_levels::w_join_program` lays them out) on the closing fixture: the honest entries
 /// accept and the published words are the entries' ids and the catalog's root (the word the
 /// verifier supplies from the pinned list); a wrong closing root, a changed id, and another member
-/// with its own valid path (for leg 0 and for leg 1) are refused; legs walked to another catalog
-/// that holds the honest entry publish that catalog's root, which is not the list's.
+/// with its own valid path (for leg 0 and for leg 1) are refused; leg 1 alone walked to another
+/// catalog holding the honest entry is refused (the legs' root equality); legs both walked to
+/// another catalog that holds the honest entry publish that catalog's root, which is not the list's.
 #[test]
 #[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
 fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
@@ -1034,6 +1035,18 @@ fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
     assert!(
         run(at(&mine, 1), at(&entries[4], 4)).is_err(),
         "another member for leg 1 accepted"
+    );
+    // Leg 0 on the list's catalog, leg 1 on another catalog of the same depth that also holds the
+    // honest entry: only the legs' root equality (`w_bind_catalog_root`) ties leg 1 to the catalog
+    // the verifier supplies (the published root is leg 0's), and it refuses.
+    let mut theirs: Vec<Entry> = (10..15).map(fake).collect();
+    theirs[2] = mine.clone();
+    let cat_b = catalog_of(&theirs);
+    assert_eq!(cat.depth(), cat_b.depth(), "the same depth: one join program");
+    assert_ne!(cat.root(), cat_b.root());
+    assert!(
+        run(at(&mine, 1), leg_catalog_arena(&mine, 2, &cat_b.path(2))).is_err(),
+        "leg 1 on another catalog accepted"
     );
     // Both legs walked to another catalog holding the honest entry: the execution publishes that
     // catalog's root, which the verifier's word (the pinned list's root) refuses.
