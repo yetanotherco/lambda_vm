@@ -1,7 +1,9 @@
 //! Polynomial helpers of the leaf verifier (the prover's `lfm::whir_poly`).
 
+use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::piece::{OutExt, PieceKey, Ports};
 use crate::{Code, KcBuild};
 
 /// The powers `γ⁰ .. γ^{count−1}`: one interned one, then one multiply each.
@@ -66,28 +68,40 @@ pub fn emit_sumcheck_round<B: KcBuild>(
         d >= 1,
         "a sumcheck round sends at least one evaluation; the host clamps the degree to 1"
     );
-    let mut level = Vec::with_capacity(d + 1);
-    level.push(b.esub(claim, evaluations[0]));
-    level.extend_from_slice(evaluations);
-    let mut deltas = Vec::with_capacity(d + 1);
-    deltas.push(level[0]);
-    while level.len() > 1 {
-        let next: Vec<B::Ext> = level
-            .windows(2)
-            .map(|pair| b.esub(pair[1], pair[0]))
-            .collect();
-        deltas.push(next[0]);
-        level = next;
-    }
-    let mut acc = deltas[d];
-    for k in (0..d).rev() {
-        let u = if k == 0 {
-            challenge
-        } else {
-            emit_newton_step(b, challenge, k)
-        };
-        acc = b.emul_add(u, acc, deltas[k]);
-    }
+    // A piece: its ports are the claim, the challenge and the evaluations; its key the degree.
+    let key = PieceKey {
+        label: "emit_sumcheck_round",
+        words: vec![d as u64],
+        lits: Vec::new(),
+    };
+    let mut ports = Ports::<B>::new();
+    ports.ext_run(&[claim, challenge]);
+    ports.ext_run(evaluations);
+    let OutExt(acc) = b.piece(&key, &ports, |b, _| {
+        let mut level = Vec::with_capacity(d + 1);
+        level.push(b.esub(claim, evaluations[0]));
+        level.extend_from_slice(evaluations);
+        let mut deltas = Vec::with_capacity(d + 1);
+        deltas.push(level[0]);
+        while level.len() > 1 {
+            let next: Vec<B::Ext> = level
+                .windows(2)
+                .map(|pair| b.esub(pair[1], pair[0]))
+                .collect();
+            deltas.push(next[0]);
+            level = next;
+        }
+        let mut acc = deltas[d];
+        for k in (0..d).rev() {
+            let u = if k == 0 {
+                challenge
+            } else {
+                emit_newton_step(b, challenge, k)
+            };
+            acc = b.emul_add(u, acc, deltas[k]);
+        }
+        OutExt(acc)
+    });
     b.leave("emit_sumcheck_round");
     acc
 }

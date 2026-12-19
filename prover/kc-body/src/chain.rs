@@ -677,6 +677,23 @@ fn query_body_key<L: Copy>(
     }
 }
 
+/// Round `r`'s final-polynomial query key: the query body's (no joint leaf, no eqs) with the
+/// coefficient count and the point factors.
+fn final_query_key<L: Copy>(
+    plan: &ChainPlan<L>,
+    r: usize,
+    alphas: usize,
+    coefficients: usize,
+) -> PieceKey<L> {
+    let mut key = query_body_key(plan, r, false, 0, alphas);
+    key.label = "final_query";
+    let consts = &plan.consts[r];
+    key.words
+        .extend([coefficients as u64, consts.point_factors.len() as u64]);
+    key.lits.extend(consts.point_factors.iter().copied());
+    key
+}
+
 /// `whir_round::verify`: every query drawn, then every opening checked and folded onto the final
 /// value.
 #[allow(clippy::too_many_arguments)]
@@ -800,7 +817,10 @@ pub fn emit_shift_claims<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     probe.ext(gamma);
     // A piece after the draw: its ports are `γ`, the claim, each query's bits and folded value;
     // its key the depth, the successor's variables, the query count and the point factors (with
-    // `1`). It hands back the claim and each query's `(γ^{j+1}, point)`.
+    // `1`). It hands back the claim and each query's `(γ^{j+1}, point)`. (The draw stays outside:
+    // the chain's transcript after the queries' draws holds more than its squeezed state, so a
+    // draw inside reads cells the state does not carry, and a resumed transcript draws from a
+    // carried buffer, which emits differently.)
     let key = PieceKey {
         label: "emit_shift_claims",
         words: vec![depth as u64, n_next as u64, folds.len() as u64],
@@ -880,24 +900,54 @@ pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     queries.iter().for_each(|bits| probe.index(bits));
     let prepared = crate::fold::prepare_lean_alphas(b, alphas);
     let coefficients = emit_power_coefficients(b, round.final_poly, rem);
+    // Each query a piece: its ports are the bits, the tree's block, path and authentication, the
+    // prepared alphas and the coefficients; its key the round's walk and constants.
+    let key = final_query_key(plan, r, alphas.len(), coefficients.len());
+    let mut ports = Ports::<B>::new();
     for (q, bits) in queries.iter().enumerate() {
         let current = &round.current[q];
-        probe.step(
-            b,
-            Step::Opening {
-                round: r,
-                query: q,
-                tree: 0,
-            },
-        );
-        current_trees[0].verify_opening(b, current.values, bits, current.siblings, plan.ext_degree);
-        probe.step(b, Step::Fold { round: r, query: q });
-        let block = block_ext(b, current.values);
-        let folded = fold_at(b, &block, bits, consts, plan.one, &prepared);
-        let y = crate::b3::pow_bits(b, bits, consts.point_factors.iter().copied(), plan.one);
-        let y = b.felt_ext(y);
-        let encoding = horner_ext(b, y, &coefficients);
-        b.assert_eq_ext(folded, encoding);
+        ports.clear();
+        ports.bit_run(bits);
+        match current.values {
+            BlockValues::Base(v) => {
+                ports.tag(0);
+                ports.felt_run(v);
+            }
+            BlockValues::Ext(v) => {
+                ports.tag(1);
+                ports.ext_run(v);
+            }
+        }
+        let Siblings::Child(sib) = current.siblings;
+        ports.digest_run(sib);
+        current_trees[0].put_ports(&mut ports);
+        ports.ext_run(&prepared.0);
+        ports.felt_run(&[prepared.1]);
+        ports.ext_run(&coefficients);
+        b.piece(&key, &ports, |b, _| {
+            probe.step(
+                b,
+                Step::Opening {
+                    round: r,
+                    query: q,
+                    tree: 0,
+                },
+            );
+            current_trees[0].verify_opening(
+                b,
+                current.values,
+                bits,
+                current.siblings,
+                plan.ext_degree,
+            );
+            probe.step(b, Step::Fold { round: r, query: q });
+            let block = block_ext(b, current.values);
+            let folded = fold_at(b, &block, bits, consts, plan.one, &prepared);
+            let y = crate::b3::pow_bits(b, bits, consts.point_factors.iter().copied(), plan.one);
+            let y = b.felt_ext(y);
+            let encoding = horner_ext(b, y, &coefficients);
+            b.assert_eq_ext(folded, encoding);
+        });
         probe.step(b, Step::QueryEnd { round: r, query: q });
     }
     b.leave("emit_final_poly_phase");
