@@ -2344,7 +2344,10 @@ impl Drop for JoinPoints {
 
 /// Each digested leaf's points from its reduced claims, once the claims'
 /// columns digest (as the join's leg digests them) is the one the join
-/// published for that leaf: the last `2·N` words, leaf `k`'s at `2k`.
+/// published for that leaf: the last `2·N` words, leaf `k`'s at `2k`. Under
+/// design B change U the join publishes each leaf's identity after the
+/// digests: the digests are then before the last `N` identities, and each
+/// identity must be its leaf's.
 fn leaf_points(
     children: &[WlfmChild],
     claims: Vec<Vec<super::wlfm::ReducedPrefix>>,
@@ -2354,10 +2357,16 @@ fn leaf_points(
     if claims.is_empty() {
         return Ok(Vec::new());
     }
+    let id_words = if super::designb_tier::TIER_KEY {
+        super::designb_tier::ID_WORDS
+    } else {
+        0
+    };
     let top = words
         .len()
-        .checked_sub(DIGEST_PUBLIC_WORDS * children.len())
+        .checked_sub((DIGEST_PUBLIC_WORDS + id_words) * children.len())
         .ok_or("the join publishes fewer words than its leaves' digests")?;
+    let ids_at = top + DIGEST_PUBLIC_WORDS * children.len();
     children
         .iter()
         .zip(claims)
@@ -2386,6 +2395,19 @@ fn leaf_points(
                     "the join's columns digest for leaf {k} is not the one its proof gives: the \
                      file would be refused"
                 ));
+            }
+            if id_words > 0 {
+                let at = ids_at + id_words * k;
+                if !words[at..at + id_words]
+                    .iter()
+                    .map(|(_, w)| *w)
+                    .eq(super::designb_tier::id_words(&a.program_id))
+                {
+                    return Err(format!(
+                        "the join's identity words for leaf {k} are not its leaf's: the file \
+                         would be refused"
+                    ));
+                }
             }
             let points: Vec<_> = claims.into_iter().map(|(point, _)| point).collect();
             compress_group_points(a, &points)
