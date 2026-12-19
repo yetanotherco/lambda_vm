@@ -226,6 +226,11 @@ pub enum Step {
         round: usize,
         query: usize,
     },
+    /// A query's body is done (its fold compared or handed on).
+    QueryEnd {
+        round: usize,
+        query: usize,
+    },
     Final,
 }
 
@@ -621,6 +626,7 @@ fn open_and_fold<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
             OutExt(fold_at(b, &block, &bits, consts, plan.one, &prepared))
         });
         each(b, bits, folded);
+        probe.step(b, Step::QueryEnd { round: r, query: q });
     }
 }
 
@@ -892,6 +898,7 @@ pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
         let y = b.felt_ext(y);
         let encoding = horner_ext(b, y, &coefficients);
         b.assert_eq_ext(folded, encoding);
+        probe.step(b, Step::QueryEnd { round: r, query: q });
     }
     b.leave("emit_final_poly_phase");
 }
