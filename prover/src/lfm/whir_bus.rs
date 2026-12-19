@@ -202,17 +202,23 @@ pub(crate) fn decide_affine(affine: &Aff) -> kc_body::bus::Affine<FEE> {
     kc_body::bus::Affine { terms, tail }
 }
 
+/// A pooled extension constant's request resolved against `b`'s pool: the prologue's row, a fresh
+/// row (closed pool) or interned (open pool).
+pub(crate) fn decide_const(b: &LfmBuilder, v: FEE) -> kc_body::ConstUse<FEE> {
+    use kc_body::ConstUse;
+    let word = ext_word(&v);
+    let key: [u64; 4] = core::array::from_fn(|i| word[i].canonical());
+    match b.pool_lookup(&key) {
+        Some(addr) => ConstUse::Release(addr, v),
+        None if b.pool_closed() => ConstUse::Fresh(v),
+        None => ConstUse::Interned(v),
+    }
+}
+
 /// `shape` decided ([`decide_affine`]), its bus id's pooled request resolved against `b`'s pool:
 /// the prologue's row, a fresh row (closed pool) or interned (open pool).
 pub(crate) fn decide_interaction(b: &LfmBuilder, shape: &Shape) -> kc_body::bus::Interaction<FEE> {
-    use kc_body::ConstUse;
-    let word = ext_word(&shape.bus_id);
-    let key: [u64; 4] = core::array::from_fn(|i| word[i].canonical());
-    let bus_id = match b.pool_lookup(&key) {
-        Some(addr) => ConstUse::Release(addr, shape.bus_id),
-        None if b.pool_closed() => ConstUse::Fresh(shape.bus_id),
-        None => ConstUse::Interned(shape.bus_id),
-    };
+    let bus_id = decide_const(b, shape.bus_id);
     kc_body::bus::Interaction {
         numerator: decide_affine(&shape.numerator),
         bus_id,

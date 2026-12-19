@@ -7,7 +7,7 @@ use kc_body::{Code, ConstUse, KcBuild};
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension};
 
-use super::builder::{Ext, Felt, LfmBuilder};
+use super::builder::{Cell, Ext, Felt, LfmBuilder};
 
 fn code_fee(c: Code) -> FEE {
     match c {
@@ -16,12 +16,26 @@ fn code_fee(c: Code) -> FEE {
         Code::Value(v) => FE::from(v).to_extension::<GoldilocksExtension>(),
         Code::NewtonScale(j) => super::whir_poly::newton_step_constants(j as usize)[0],
         Code::NewtonShift(j) => super::whir_poly::newton_step_constants(j as usize)[1],
+        Code::TwoInv => code_fe(Code::TwoInv).to_extension::<GoldilocksExtension>(),
+    }
+}
+
+fn code_fe(c: Code) -> FE {
+    match c {
+        Code::Zero => FE::zero(),
+        Code::One => FE::one(),
+        Code::Value(v) => FE::from(v),
+        Code::TwoInv => super::whir_fold::two_inv(),
+        Code::NewtonScale(_) | Code::NewtonShift(_) => {
+            panic!("a Newton constant is an extension constant")
+        }
     }
 }
 
 impl KcBuild for LfmBuilder {
     type Felt = Felt;
     type Ext = Ext;
+    type Cell = Cell;
     type LitExt = FEE;
 
     fn eadd(&mut self, a: Ext, b: Ext) -> Ext {
@@ -69,6 +83,22 @@ impl KcBuild for LfmBuilder {
     #[track_caller]
     fn ext_code(&mut self, c: Code) -> Ext {
         self.ext_const(&code_fee(c))
+    }
+    fn mul_add(&mut self, a: Felt, b: Felt, c: Felt) -> Felt {
+        LfmBuilder::mul_add(self, a, b, c)
+    }
+    fn emul_base(&mut self, a: Ext, b: Felt) -> Ext {
+        LfmBuilder::emul_base(self, a, b)
+    }
+    #[track_caller]
+    fn felt_code(&mut self, c: Code) -> Felt {
+        self.felt_const(code_fe(c))
+    }
+    fn unpack(&mut self, w: Cell) -> [Felt; 4] {
+        LfmBuilder::unpack(self, w)
+    }
+    fn pack_word(&mut self, lanes: [Felt; 4]) -> Cell {
+        LfmBuilder::pack_word(self, lanes)
     }
     fn enter(&mut self, label: &'static str) {
         super::builder::census_hook::mark(label, true);

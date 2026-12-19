@@ -121,8 +121,20 @@ fn kc_body_crate_gates() {
             // No return: nothing flows back to the body.
             continue;
         };
+        // An array of the trait's own wires is as opaque as one.
+        let ret = ret.trim_end_matches(';');
+        let inner = ret
+            .strip_prefix('[')
+            .and_then(|r| r.split_once(';'))
+            .map_or(ret, |(t, n)| {
+                assert!(
+                    n.trim().trim_end_matches(']').parse::<usize>().is_ok(),
+                    "{line}"
+                );
+                t.trim()
+            });
         assert!(
-            ret.starts_with("Self::") && !ret.contains(['(', '<', '[', ',']),
+            inner.starts_with("Self::") && !inner.contains(['(', '<', '[', ',']),
             "a builder operation returns `{ret}`: {line}"
         );
     }

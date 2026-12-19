@@ -32,14 +32,11 @@ pub struct LeanAlphas {
 
 /// [`LeanAlphas`] for one round: one `MulBase` a level.
 pub fn prepare_lean_alphas(b: &mut LfmBuilder, alphas: &[Ext]) -> LeanAlphas {
-    let half = b.felt_const(two_inv());
-    LeanAlphas {
-        half_alphas: alphas.iter().map(|a| b.emul_base(*a, half)).collect(),
-        half,
-    }
+    let (half_alphas, half) = kc_body::fold::prepare_lean_alphas(b, alphas);
+    LeanAlphas { half_alphas, half }
 }
 
-fn two_inv() -> FE {
+pub(crate) fn two_inv() -> FE {
     (FE::one() + FE::one())
         .inv()
         .expect("2 is invertible in Goldilocks")
@@ -252,5 +249,41 @@ impl RoundFold {
         x_inv: super::builder::Felt,
     ) -> Ext {
         emit_fold_coset_lean_at(b, values, domain, x_inv, &self.0)
+    }
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_prepare_lean_alphas(b: &mut LfmBuilder, alphas: &[Ext]) -> LeanAlphas {
+    let half = b.felt_const(two_inv());
+    LeanAlphas {
+        half_alphas: alphas.iter().map(|a| b.emul_base(*a, half)).collect(),
+        half,
+    }
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+
+    /// The ported preparation is the pre-port one instruction for instruction.
+    #[test]
+    fn ported_prepare_lean_alphas_matches_the_legacy_one() {
+        use crate::tables::types::{FE, GoldilocksExtension};
+        for uniform in [false, true] {
+            let run = |legacy: bool| {
+                let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                let a: Vec<Ext> = (0..3u64)
+                    .map(|i| b.ext_lit(&FE::from(7 + i).to_extension::<GoldilocksExtension>()))
+                    .collect();
+                let l = if legacy {
+                    legacy_prepare_lean_alphas(&mut b, &a)
+                } else {
+                    prepare_lean_alphas(&mut b, &a)
+                };
+                format!("{:?} {:?} {:?}", b.instrs(), l.half_alphas, l.half)
+            };
+            assert_eq!(run(true), run(false), "uniform {uniform}");
+        }
     }
 }

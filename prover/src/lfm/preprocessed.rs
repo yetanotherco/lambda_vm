@@ -48,66 +48,15 @@ pub fn emit_local_bytes_preprocessed(
     b: &mut LfmBuilder,
     point: &[Ext],
 ) -> [Ext; crate::tables::local_bytes::NUM_PRECOMPUTED_COLS] {
-    use crate::tables::local_bytes::LOG_ROWS;
-    assert_eq!(
-        point.len(),
-        LOG_ROWS,
-        "the point must have one coordinate per LOCAL_BYTES row-index bit"
-    );
-    // The variable carried by index bit k.
-    let v: Vec<Ext> = (0..LOG_ROWS).map(|k| point[LOG_ROWS - 1 - k]).collect();
-    let one = b.ext_const(&FEE::one());
-    let mut pow2 = Vec::with_capacity(8);
-    pow2.push(one);
-    for i in 1..8 {
-        let prev = pow2[i - 1];
-        pow2.push(b.eadd(prev, prev));
-    }
-    let mut linear = [one; 2];
-    for (slot, lo) in [0usize, 8].into_iter().enumerate() {
-        let mut acc = v[lo];
-        for i in 1..8 {
-            acc = b.emul_add(pow2[i], v[lo + i], acc);
-        }
-        linear[slot] = acc;
-    }
-    let [x, y] = linear;
-    let mut and = one;
-    let mut xor = one;
-    for i in 0..8 {
-        let (a, c) = (v[i], v[8 + i]);
-        let ab = b.emul(a, c);
-        let sum = b.eadd(a, c);
-        let or_bit = b.esub(sum, ab);
-        let xor_bit = b.esub(or_bit, ab);
-        if i == 0 {
-            and = ab;
-            xor = xor_bit;
-        } else {
-            and = b.emul_add(pow2[i], ab, and);
-            xor = b.emul_add(pow2[i], xor_bit, xor);
-        }
-    }
+    // The value-blind body's ([`kc_body::pre::emit_local_bytes_preprocessed`]); the test mutant
+    // keeps the pre-port form.
     #[cfg(test)]
     if super::whir_block::local_faults::get()
         == super::whir_block::local_faults::Fault::LocalBytesXorAsOr
     {
-        // A mutant closed form: OR's column in XOR's place.
-        let mut or = one;
-        for i in 0..8 {
-            let (a, c) = (v[i], v[8 + i]);
-            let ab = b.emul(a, c);
-            let sum = b.eadd(a, c);
-            let or_bit = b.esub(sum, ab);
-            or = if i == 0 {
-                or_bit
-            } else {
-                b.emul_add(pow2[i], or_bit, or)
-            };
-        }
-        return [x, y, and, or];
+        return legacy_emit_local_bytes_preprocessed(b, point);
     }
-    [x, y, and, xor]
+    kc_body::pre::emit_local_bytes_preprocessed(b, point, crate::tables::local_bytes::LOG_ROWS)
 }
 
 /// ★ JUMPDEST_STEP's four preprocessed columns' multilinear extensions at one
@@ -493,18 +442,7 @@ pub fn emit_const_mle_at(b: &mut LfmBuilder, columns: &[&[FE]], point: &[Ext]) -
 /// `Mle::evaluate_in` over the real column is what says so — a reversed
 /// convention is a different number at every point but the symmetric ones.
 pub fn emit_offset_ramp(b: &mut LfmBuilder, point: &[Ext]) -> Ext {
-    assert!(
-        !point.is_empty(),
-        "a ramp over 2^0 rows is the constant zero, and no page is that shape"
-    );
-    let two = b.ext_const(&FEE::from(2u64));
-    // `point[0]` carries 2^(n-1); each step doubles what is held and adds the
-    // next coordinate, so the last one lands at 2^0.
-    let mut acc = point[0];
-    for coordinate in &point[1..] {
-        acc = b.emul_add(two, acc, *coordinate);
-    }
-    acc
+    kc_body::pre::emit_offset_ramp(b, point)
 }
 
 /// INSTRUCTIONS [`emit_offset_ramp`] emits, CONST-FREE.
@@ -523,9 +461,7 @@ pub fn offset_ramp_constants() -> Vec<LfmWord> {
 /// The CPU timestamp column is `4·(i + 1)`. Its MLE is four times the offset ramp plus four. The
 /// per-table timestamp base belongs to the AIR bus expressions.
 pub fn emit_timestamp_ramp(b: &mut LfmBuilder, point: &[Ext]) -> Ext {
-    let ramp = emit_offset_ramp(b, point);
-    let stride = b.ext_const(&FEE::from(crate::tables::cpu::TIMESTAMP_STRIDE));
-    b.emul_add(stride, ramp, stride)
+    kc_body::pre::emit_timestamp_ramp(b, point, crate::tables::cpu::TIMESTAMP_STRIDE)
 }
 
 /// INSTRUCTIONS [`emit_timestamp_ramp`] emits, CONST-FREE: the ramp's and one
@@ -740,4 +676,136 @@ pub fn sparse_mle_at(column: &[FE], point: &[FEE]) -> FEE {
         acc = &acc + &(&eq * &value.to_extension::<GoldilocksExtension>());
     }
     acc
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_local_bytes_preprocessed(
+    b: &mut LfmBuilder,
+    point: &[Ext],
+) -> [Ext; crate::tables::local_bytes::NUM_PRECOMPUTED_COLS] {
+    use crate::tables::local_bytes::LOG_ROWS;
+    assert_eq!(
+        point.len(),
+        LOG_ROWS,
+        "the point must have one coordinate per LOCAL_BYTES row-index bit"
+    );
+    // The variable carried by index bit k.
+    let v: Vec<Ext> = (0..LOG_ROWS).map(|k| point[LOG_ROWS - 1 - k]).collect();
+    let one = b.ext_const(&FEE::one());
+    let mut pow2 = Vec::with_capacity(8);
+    pow2.push(one);
+    for i in 1..8 {
+        let prev = pow2[i - 1];
+        pow2.push(b.eadd(prev, prev));
+    }
+    let mut linear = [one; 2];
+    for (slot, lo) in [0usize, 8].into_iter().enumerate() {
+        let mut acc = v[lo];
+        for i in 1..8 {
+            acc = b.emul_add(pow2[i], v[lo + i], acc);
+        }
+        linear[slot] = acc;
+    }
+    let [x, y] = linear;
+    let mut and = one;
+    let mut xor = one;
+    for i in 0..8 {
+        let (a, c) = (v[i], v[8 + i]);
+        let ab = b.emul(a, c);
+        let sum = b.eadd(a, c);
+        let or_bit = b.esub(sum, ab);
+        let xor_bit = b.esub(or_bit, ab);
+        if i == 0 {
+            and = ab;
+            xor = xor_bit;
+        } else {
+            and = b.emul_add(pow2[i], ab, and);
+            xor = b.emul_add(pow2[i], xor_bit, xor);
+        }
+    }
+    #[cfg(test)]
+    if super::whir_block::local_faults::get()
+        == super::whir_block::local_faults::Fault::LocalBytesXorAsOr
+    {
+        // A mutant closed form: OR's column in XOR's place.
+        let mut or = one;
+        for i in 0..8 {
+            let (a, c) = (v[i], v[8 + i]);
+            let ab = b.emul(a, c);
+            let sum = b.eadd(a, c);
+            let or_bit = b.esub(sum, ab);
+            or = if i == 0 {
+                or_bit
+            } else {
+                b.emul_add(pow2[i], or_bit, or)
+            };
+        }
+        return [x, y, and, or];
+    }
+    [x, y, and, xor]
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_offset_ramp(b: &mut LfmBuilder, point: &[Ext]) -> Ext {
+    assert!(
+        !point.is_empty(),
+        "a ramp over 2^0 rows is the constant zero, and no page is that shape"
+    );
+    let two = b.ext_const(&FEE::from(2u64));
+    // `point[0]` carries 2^(n-1); each step doubles what is held and adds the
+    // next coordinate, so the last one lands at 2^0.
+    let mut acc = point[0];
+    for coordinate in &point[1..] {
+        acc = b.emul_add(two, acc, *coordinate);
+    }
+    acc
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_timestamp_ramp(b: &mut LfmBuilder, point: &[Ext]) -> Ext {
+    let ramp = legacy_emit_offset_ramp(b, point);
+    let stride = b.ext_const(&FEE::from(crate::tables::cpu::TIMESTAMP_STRIDE));
+    b.emul_add(stride, ramp, stride)
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+    use crate::tables::types::{FE, GoldilocksExtension};
+
+    /// The ported closed forms are the pre-port ones instruction for instruction.
+    #[test]
+    fn ported_preprocessed_emitters_match_the_legacy_ones() {
+        let fee = |x: u64| FE::from(x).to_extension::<GoldilocksExtension>();
+        for uniform in [false, true] {
+            let run = |legacy: bool| {
+                let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                let n = crate::tables::local_bytes::LOG_ROWS;
+                let v: Vec<Ext> = (0..n as u64).map(|i| b.ext_lit(&fee(100 + i))).collect();
+                for k in [1usize, 2, 5] {
+                    let _ = if legacy {
+                        (
+                            legacy_emit_offset_ramp(&mut b, &v[..k]),
+                            legacy_emit_timestamp_ramp(&mut b, &v[..k]),
+                        )
+                    } else {
+                        (
+                            emit_offset_ramp(&mut b, &v[..k]),
+                            emit_timestamp_ramp(&mut b, &v[..k]),
+                        )
+                    };
+                }
+                let _ = if legacy {
+                    legacy_emit_local_bytes_preprocessed(&mut b, &v)
+                } else {
+                    emit_local_bytes_preprocessed(&mut b, &v)
+                };
+                format!("{:?}", b.instrs())
+            };
+            assert_eq!(run(true), run(false), "uniform {uniform}");
+        }
+    }
 }

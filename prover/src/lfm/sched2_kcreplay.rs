@@ -1482,6 +1482,30 @@ fn kcreplay() {
                 });
                 s2_keys_ms = s2_keys_ms.min(ms);
             }
+            // The walk's stage-1 admission alone (kc_facts + kc_admit over every K / C group), best of
+            // `reps`, 1 thread.
+            let mut admit_ms = f64::MAX;
+            for _ in 0..reps {
+                let ms = pool1.install(|| {
+                    let t = Instant::now();
+                    for i in 0..ng {
+                        if is_kc[i] {
+                            let f = o
+                                .plan
+                                .kc_facts(&front, o.groups[i], &bf, o.classes.get(i).copied())
+                                .expect("facts");
+                            let _ = std::hint::black_box(
+                                super::super::super::super::kc_shape::kc_admit(&f).is_ok(),
+                            );
+                        }
+                    }
+                    t.elapsed().as_secs_f64() * 1e3
+                });
+                admit_ms = admit_ms.min(ms);
+            }
+            println!(
+                "KC {block}: WALK ADMISSION (kc_facts + kc_admit, every K/C group) 1 thread best of {reps}: {admit_ms:.3} ms"
+            );
             for _rep in 0..reps {
                 let (o2, ph) = pool1.install(|| {
                     SHAPES.with(|s| s.set(Some(o.table)));

@@ -317,3 +317,36 @@ fn each_root_carries_its_own_beta() {
         );
     }
 }
+
+/// Stage 2: the ported `emit_combine` (the value-blind body over decided steps) is the pre-port
+/// emitter instruction for instruction and scope mark for scope mark, on every test and word
+/// shape, on an interned and a uniform builder.
+#[test]
+fn ported_combine_matches_the_legacy_one() {
+    use super::builder::census_hook;
+    let all: Vec<(&'static str, Shape)> = shapes().into_iter().chain(word_shapes()).collect();
+    for uniform in [false, true] {
+        for (name, shape) in &all {
+            let vals = factor_values(shape, 7);
+            let run = |legacy: bool| {
+                census_hook::ON.with(|o| o.set(true));
+                census_hook::N.with(|n| n.set(0));
+                census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                let betas: Vec<_> = (0..shape.num_roots())
+                    .map(|i| b.ext_lit(&pseudo(i as u64 + 1, 1)[0]))
+                    .collect();
+                let values: Vec<_> = vals.iter().map(|v| b.ext_lit(v)).collect();
+                let _ = if legacy {
+                    super::whir_air::legacy_emit_combine(&mut b, shape, &betas, &values)
+                } else {
+                    emit_combine(&mut b, shape, &betas, &values)
+                };
+                census_hook::ON.with(|o| o.set(false));
+                let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                format!("{:?} {:?}", b.instrs(), marks)
+            };
+            assert_eq!(run(true), run(false), "{name} uniform {uniform}");
+        }
+    }
+}

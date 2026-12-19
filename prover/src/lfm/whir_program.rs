@@ -53,9 +53,8 @@ pub fn emit_program(
     program: &Program<GoldilocksExtension>,
     values: &[Ext],
 ) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_program");
-    let wires = emit_steps(b, program.steps(), values);
-    wires[program.root() as usize]
+    let steps = decide_steps(b, program.steps());
+    kc_body::air::emit_program(b, &steps, program.root(), values)
 }
 
 /// Every step's value as a wire, in step order.
@@ -64,6 +63,49 @@ pub fn emit_program(
 /// whole vector, because it reads one node per constraint root out of a single
 /// DAG and batches them.
 pub fn emit_steps(
+    b: &mut LfmBuilder,
+    steps: &[Op<GoldilocksExtension>],
+    values: &[Ext],
+) -> Vec<Ext> {
+    let steps = decide_steps(b, steps);
+    kc_body::air::emit_steps(b, &steps, values)
+}
+
+/// `steps` with each constant's pooled request resolved against `b`'s pool (the body's input,
+/// [`kc_body::air::Step`]).
+pub(crate) fn decide_steps(
+    b: &LfmBuilder,
+    steps: &[Op<GoldilocksExtension>],
+) -> Vec<kc_body::air::Step<FEE>> {
+    use kc_body::air::Step;
+    steps
+        .iter()
+        .map(|step| match *step {
+            Op::Fixed(value) => Step::Fixed(super::whir_bus::decide_const(b, value)),
+            Op::Var(s) => Step::Var(s),
+            Op::Add(a, c) => Step::Add(a, c),
+            Op::Sub(a, c) => Step::Sub(a, c),
+            Op::Mul(a, c) => Step::Mul(a, c),
+            Op::Neg(a) => Step::Neg(a),
+        })
+        .collect()
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_program(
+    b: &mut LfmBuilder,
+    program: &Program<GoldilocksExtension>,
+    values: &[Ext],
+) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_program");
+    let wires = legacy_emit_steps(b, program.steps(), values);
+    wires[program.root() as usize]
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_steps(
     b: &mut LfmBuilder,
     steps: &[Op<GoldilocksExtension>],
     values: &[Ext],
@@ -91,4 +133,76 @@ pub fn emit_steps(
         wires.push(wire);
     }
     wires
+}
+
+/// The legacy steps, for [`super::whir_air`]'s oracle.
+#[cfg(test)]
+pub(crate) fn legacy_emit_steps_for_air(
+    b: &mut LfmBuilder,
+    steps: &[Op<GoldilocksExtension>],
+    values: &[Ext],
+) -> Vec<Ext> {
+    legacy_emit_steps(b, steps, values)
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+    use crate::tables::types::{FE, GoldilocksExtension as GE};
+
+    /// The ported DAG emission is the pre-port one instruction for instruction and scope mark for
+    /// scope mark: constants pooled (a repeat, a zero, a release value), factors, every operation,
+    /// a `Neg` with and without a zero constant before it.
+    #[test]
+    fn ported_steps_match_the_legacy_ones() {
+        use super::super::builder::census_hook;
+        let fee = |x: u64| FE::from(x).to_extension::<GE>();
+        let progs: Vec<Vec<Op<GE>>> = vec![
+            vec![
+                Op::Var(0),
+                Op::Neg(0),
+                Op::Fixed(fee(3)),
+                Op::Mul(1, 2),
+                Op::Neg(3),
+            ],
+            vec![
+                Op::Fixed(FEE::zero()),
+                Op::Var(1),
+                Op::Neg(1),
+                Op::Add(0, 2),
+                Op::Fixed(fee(3)),
+                Op::Sub(3, 4),
+            ],
+            vec![
+                Op::Fixed(fee(11)),
+                Op::Fixed(fee(11)),
+                Op::Var(2),
+                Op::Mul(0, 2),
+            ],
+        ];
+        for (uniform, closed) in [(false, false), (true, false), (true, true)] {
+            let run = |legacy: bool| {
+                census_hook::ON.with(|o| o.set(true));
+                census_hook::N.with(|n| n.set(0));
+                census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                b.intern_release(&[super::super::word::ext_word(&fee(11))]);
+                if closed {
+                    b.close_pool();
+                }
+                let v: Vec<Ext> = (0..3).map(|i| b.ext_lit(&fee(100 + i))).collect();
+                for p in &progs {
+                    let _ = if legacy {
+                        legacy_emit_steps(&mut b, p, &v)
+                    } else {
+                        emit_steps(&mut b, p, &v)
+                    };
+                }
+                census_hook::ON.with(|o| o.set(false));
+                let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                format!("{:?} {:?}", b.instrs(), marks)
+            };
+            assert_eq!(run(true), run(false), "uniform {uniform} closed {closed}");
+        }
+    }
 }

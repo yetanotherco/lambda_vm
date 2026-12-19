@@ -15,8 +15,12 @@
 
 extern crate alloc;
 
+pub mod air;
 pub mod bus;
+pub mod cap;
+pub mod fold;
 pub mod poly;
+pub mod pre;
 
 /// A constant the code itself fixes (never instance data): its pool resolution is a function of
 /// the value and the release prologue alone.
@@ -30,6 +34,8 @@ pub enum Code {
     NewtonScale(u64),
     /// A Newton step's shift `−j / (j + 1)`.
     NewtonShift(u64),
+    /// `1 / 2` in the base field.
+    TwoInv,
 }
 
 /// A pooled constant request, resolved before the body runs.
@@ -50,6 +56,8 @@ pub trait KcBuild {
     type Felt: Copy;
     /// An extension-field wire.
     type Ext: Copy;
+    /// A word cell (four lanes).
+    type Cell: Copy;
     /// An extension literal: an instance value the body passes through, never reads.
     type LitExt: Copy;
 
@@ -64,6 +72,16 @@ pub trait KcBuild {
     fn ext_const_use(&mut self, c: ConstUse<Self::LitExt>) -> Self::Ext;
     /// A code constant as an extension element (pooled).
     fn ext_code(&mut self, c: Code) -> Self::Ext;
+    /// `a·b + c` in the base field.
+    fn mul_add(&mut self, a: Self::Felt, b: Self::Felt, c: Self::Felt) -> Self::Felt;
+    /// An extension wire times a base wire.
+    fn emul_base(&mut self, a: Self::Ext, b: Self::Felt) -> Self::Ext;
+    /// A code constant as a base element (pooled).
+    fn felt_code(&mut self, c: Code) -> Self::Felt;
+    /// A word's four lanes.
+    fn unpack(&mut self, w: Self::Cell) -> [Self::Felt; 4];
+    /// Four lanes as one word.
+    fn pack_word(&mut self, lanes: [Self::Felt; 4]) -> Self::Cell;
     /// Enter the scope `label`. The design B walk cuts leaves at scope marks, so a scope is
     /// structure; it returns nothing.
     fn enter(&mut self, label: &'static str);

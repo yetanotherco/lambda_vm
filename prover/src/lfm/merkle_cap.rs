@@ -95,14 +95,7 @@ fn mode(b: &LfmBuilder) -> CapMux {
 /// the two underlying integers differ by `p`. One cap node can therefore match at most sixteen
 /// digests; the Merkle walk and its index still use unpacked values.
 pub fn pack_digest(b: &mut LfmBuilder, d: WrapDigest) -> Cell {
-    assert_eq!(d.len(), 2, "a BLAKE3 digest is two words");
-    let two32 = b.felt_const(crate::tables::types::FE::from(1u64 << 32));
-    let w0 = b.unpack(d[0]);
-    let w1 = b.unpack(d[1]);
-    let lanes = [w0[0], w0[1], w0[2], w0[3], w1[0], w1[1], w1[2], w1[3]];
-    let felts: [Felt; 4] =
-        core::array::from_fn(|i| b.mul_add(lanes[2 * i + 1], two32, lanes[2 * i]));
-    b.pack_word(felts)
+    kc_body::cap::pack_digest(b, &d)
 }
 
 /// One tree's authenticated Merkle cap.
@@ -504,4 +497,45 @@ pub fn child_path_to_cap(
     let (siblings, cap) = crypto::merkle_tree::cap::split_owner_path(path, depth, c)
         .ok_or("the owner path is the path to the cap, then the cap")?;
     Ok((siblings.to_vec(), Some(cap.to_vec())))
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_pack_digest(b: &mut LfmBuilder, d: WrapDigest) -> Cell {
+    assert_eq!(d.len(), 2, "a BLAKE3 digest is two words");
+    let two32 = b.felt_const(crate::tables::types::FE::from(1u64 << 32));
+    let w0 = b.unpack(d[0]);
+    let w1 = b.unpack(d[1]);
+    let lanes = [w0[0], w0[1], w0[2], w0[3], w1[0], w1[1], w1[2], w1[3]];
+    let felts: [Felt; 4] =
+        core::array::from_fn(|i| b.mul_add(lanes[2 * i + 1], two32, lanes[2 * i]));
+    b.pack_word(felts)
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+
+    /// The ported packing is the pre-port one instruction for instruction.
+    #[test]
+    fn ported_pack_digest_matches_the_legacy_one() {
+        let run = |legacy: bool| {
+            let mut b = LfmBuilder::new();
+            let d = WrapDigest::from_pair(
+                b.digest_lit([crate::tables::types::FE::from(3u64); 4])
+                    .as_cell(),
+                b.digest_lit([crate::tables::types::FE::from(5u64); 4])
+                    .as_cell(),
+            );
+            for _ in 0..2 {
+                let _ = if legacy {
+                    legacy_pack_digest(&mut b, d)
+                } else {
+                    pack_digest(&mut b, d)
+                };
+            }
+            format!("{:?}", b.instrs())
+        };
+        assert_eq!(run(true), run(false));
+    }
 }

@@ -7,10 +7,10 @@
 
 use stark::multilinear_air::IrShape;
 
-use crate::tables::types::{FEE, GoldilocksExtension, GoldilocksField};
+use crate::tables::types::{GoldilocksExtension, GoldilocksField};
 
 use super::builder::{Ext, LfmBuilder};
-use super::whir_program::{emit_steps, steps_rows};
+use super::whir_program::steps_rows;
 
 type Shape = IrShape<GoldilocksField, GoldilocksExtension>;
 
@@ -44,6 +44,30 @@ pub fn combine_rows(shape: &Shape) -> usize {
 /// Combine constraint roots with the supplied `β` powers. Reject shape mismatches at emission,
 /// including missing factor or selector wires.
 pub fn emit_combine(b: &mut LfmBuilder, shape: &Shape, betas: &[Ext], values: &[Ext]) -> Ext {
+    assert_eq!(
+        betas.len(),
+        shape.num_roots(),
+        "one beta power per batched root — the host's `beta_powers` length check"
+    );
+    let steps = super::whir_program::decide_steps(b, &shape.steps_as_ops());
+    let roots: Vec<(u32, Option<usize>)> = shape
+        .root_steps()
+        .iter()
+        .copied()
+        .zip(shape.selector_of_root().iter().copied())
+        .take(betas.len())
+        .collect();
+    kc_body::air::emit_combine(b, &steps, &roots, &betas[..roots.len()], values)
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+pub(crate) fn legacy_emit_combine(
+    b: &mut LfmBuilder,
+    shape: &Shape,
+    betas: &[Ext],
+    values: &[Ext],
+) -> Ext {
     let _cs = super::builder::census_hook::Scope::new("emit_combine");
     assert_eq!(
         betas.len(),
@@ -51,7 +75,7 @@ pub fn emit_combine(b: &mut LfmBuilder, shape: &Shape, betas: &[Ext], values: &[
         "one beta power per batched root — the host's `beta_powers` length check"
     );
     let ops = shape.steps_as_ops();
-    let nodes = emit_steps(b, &ops, values);
+    let nodes = super::whir_program::legacy_emit_steps_for_air(b, &ops, values);
 
     let mut batched: Option<Ext> = None;
     for ((&root, &beta), selector) in shape
@@ -76,5 +100,5 @@ pub fn emit_combine(b: &mut LfmBuilder, shape: &Shape, betas: &[Ext], values: &[
         });
     }
 
-    batched.unwrap_or_else(|| b.ext_const(&FEE::zero()))
+    batched.unwrap_or_else(|| b.ext_const(&crate::tables::types::FEE::zero()))
 }
