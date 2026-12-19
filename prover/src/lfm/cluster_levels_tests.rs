@@ -2579,6 +2579,7 @@ fn two_leaf_program_ids_are_pinned() {
         level_rounds(&f.plan),
         true,
         Some(cluster_bounds(&f.plan).unwrap().join),
+        false,
     )
     .unwrap();
     let ids = children
@@ -2656,6 +2657,7 @@ fn calls_blocks_statements_programs_and_files_are_pinned() {
             level_rounds(&plan),
             true,
             Some(cluster_bounds(&plan).unwrap().join),
+            false,
         )
         .unwrap();
         observed.push(digest(
