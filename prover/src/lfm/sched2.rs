@@ -371,8 +371,9 @@ impl Flat {
     }
 }
 
-/// A leaf's structural digest and its whole stream: the digest (non-cryptographic) keys the
-/// caches, the stream decides a hit, so a template is never chosen by the digest alone.
+/// A leaf's whole stream, and from it its structural digest ([`Sh::digest`]): the digest
+/// (non-cryptographic) keys the caches, the stream decides a hit, so a template is never chosen
+/// by the digest alone.
 struct Sh {
     h: Fh,
     s: Vec<u64>,
@@ -380,8 +381,37 @@ struct Sh {
 impl Sh {
     #[inline(always)]
     fn u(&mut self, v: u64) {
-        self.h.u(v);
         self.s.push(v);
+    }
+
+    /// The stream's digest, four words a step on four independent lanes (a word's lane is its
+    /// position mod 4), then the length. It keys only this process's leaf caches (the digest
+    /// map and a part's local map), never a file: a hit is still a whole-stream compare.
+    fn digest(&self) -> u128 {
+        const K: [u64; 4] = [
+            0x9E37_79B9_7F4A_7C15,
+            0xD6E8_FEB8_6659_FD93,
+            0xA076_1D64_78BD_642F,
+            0xE703_7ED1_A0B4_28DB,
+        ];
+        let mut l = [0x5eed_u64, 0xf00d, 0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+        let mut c = self.s.chunks_exact(4);
+        for w in &mut c {
+            for i in 0..4 {
+                l[i] = (l[i] ^ w[i]).wrapping_mul(K[i]);
+                l[i] ^= l[i] >> 29;
+            }
+        }
+        for (i, &w) in c.remainder().iter().enumerate() {
+            l[i] = (l[i] ^ w).wrapping_mul(K[i]);
+            l[i] ^= l[i] >> 29;
+        }
+        let n = self.s.len() as u64;
+        let mut a = Fh(l[0] ^ n, l[1]);
+        a.u(l[2]);
+        a.u(l[3]);
+        a.u(n);
+        a.fin()
     }
 }
 
@@ -792,7 +822,7 @@ fn leaf_shape(seg: &[Instr], rel: &mut Rel<'_>, b3: u64, b2: u64, out: &mut Vec<
     if let Some(dg) = FORCE_DIGEST.with(|f| f.get()) {
         return dg;
     }
-    rel.h.h.fin()
+    rel.h.digest()
 }
 
 #[cfg(test)]
