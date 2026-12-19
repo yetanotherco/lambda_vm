@@ -1671,21 +1671,30 @@ fn expand(
 /// prologue every pooled request resolves against).
 #[cfg(test)]
 pub(crate) fn prologue_digest(instrs: &[Instr]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"KCPROLOG");
-    let consts: Vec<_> = instrs
+    let consts: Vec<(u64, [u64; 4])> = instrs
         .iter()
         .filter_map(|ins| match ins {
-            Instr::Const { out, value, .. } => Some((out.0, value)),
+            Instr::Const { out, value, .. } => {
+                Some((out.0, core::array::from_fn(|i| canon(&value[i]))))
+            }
             _ => None,
         })
         .collect();
+    prologue_digest_of(&consts)
+}
+
+/// [`prologue_digest`] over the release constants as `(address, canonical lanes)`, in program
+/// order (a closed pool by address: [`super::super::builder::LfmBuilder::closed_prologue`]).
+#[cfg(test)]
+pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"KCPROLOG");
     h.update(&(consts.len() as u64).to_le_bytes());
     for (addr, value) in consts {
         h.update(&addr.to_le_bytes());
         h.update(&(value.len() as u64).to_le_bytes());
         for v in value {
-            h.update(&canon(v).to_le_bytes());
+            h.update(&v.to_le_bytes());
         }
     }
     *h.finalize().as_bytes()

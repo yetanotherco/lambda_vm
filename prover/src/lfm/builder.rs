@@ -302,9 +302,9 @@ pub struct LfmBuilder {
     /// constant the pool lacks is a fresh row (a literal slot), never interned.
     pool_closed: bool,
     /// While an admitted K / C body runs: each code constant's canonical word and its row as the
-    /// body's key decides it, ascending by word ([`Self::set_kc_codes`]); the body's code requests
-    /// read these, none the pool.
-    kc_codes: Option<Vec<([u64; 4], u64)>>,
+    /// body's key decides it ([`Self::set_kc_codes`], each checked against the pool there); the
+    /// body's code requests read these, none the pool.
+    kc_codes: Option<WordMap<[u64; 4], u64>>,
 }
 
 /// Census: one constant request, its caller, its canonical word and whether it made a row.
@@ -761,25 +761,57 @@ impl LfmBuilder {
         out
     }
 
+    /// Test only (the K / C key's tag 10, decoded): the closed pool as `(address, canonical word)`,
+    /// by address: the release prologue every pooled request of a K / C body resolves against.
+    #[cfg(test)]
+    pub(crate) fn closed_prologue(&self) -> Option<Vec<(u64, [u64; 4])>> {
+        self.pool_closed.then(|| {
+            let mut entries: Vec<(u64, [u64; 4])> =
+                self.const_pool.iter().map(|(k, a)| (a.0, *k)).collect();
+            entries.sort_unstable();
+            entries
+        })
+    }
+
     /// Set the code constants' rows an admitted K / C body takes ([`Self::kc_codes`]; `None`
-    /// outside such a body), returning the previous setting.
-    pub(crate) fn set_kc_codes(
-        &mut self,
-        rows: Option<Vec<([u64; 4], u64)>>,
-    ) -> Option<Vec<([u64; 4], u64)>> {
-        core::mem::replace(&mut self.kc_codes, rows)
+    /// outside such a body). Each decided row is checked to be the pool's row of its word here,
+    /// once per word (the pool does not change while closed, and the body finds a code's row by
+    /// its word, so this is the per-request check of [`Self::release_row`] taken once); a row the
+    /// pool contradicts is an internal error, never an accepted program.
+    pub(crate) fn set_kc_codes(&mut self, rows: Option<&[([u64; 4], u64)]>) {
+        self.kc_codes = rows.map(|rows| {
+            assert!(self.pool_closed, "code rows over an open pool");
+            rows.iter()
+                .map(|&(word, row)| {
+                    assert_eq!(
+                        self.const_pool.get(&word),
+                        Some(&Addr(row)),
+                        "a code constant's decided row is not the pool's"
+                    );
+                    (word, row)
+                })
+                .collect()
+        });
     }
 
     /// The decided row of the code constant `value` inside an admitted K / C body (`None`
-    /// outside one). A code constant the catalog lacks is an internal error there: the admission
-    /// held every catalog word in the closed prologue, so the body cannot fall back to the pool.
-    pub(crate) fn kc_code_row(&self, value: LfmWord) -> Option<u64> {
+    /// outside one): its key's row ([`Self::set_kc_codes`]), read as the pool hit it is. A code
+    /// constant the key's table lacks is an internal error there: the admission held every code
+    /// word in the closed prologue, so the body cannot fall back to the pool.
+    #[track_caller]
+    pub(crate) fn kc_code(&mut self, value: LfmWord) -> Option<Addr> {
         let rows = self.kc_codes.as_ref()?;
+        #[cfg(test)]
+        census_hook::lit_site(std::panic::Location::caller(), 0);
         let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
-        let at = rows
-            .binary_search_by(|(word, _)| word.cmp(&key))
-            .unwrap_or_else(|_| panic!("a code constant {key:?} outside its key's catalog"));
-        Some(rows[at].1)
+        let row = *rows
+            .get(&key)
+            .unwrap_or_else(|| panic!("a code constant {key:?} outside its key's table"));
+        #[cfg(test)]
+        const_log(key, false);
+        #[cfg(test)]
+        census_hook::branch("pool", true);
+        Some(Addr(row))
     }
 
     /// A K / C body's decided release row ([`kc_body::ConstUse::Release`]): `addr`, checked to be

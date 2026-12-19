@@ -1454,8 +1454,13 @@ thread_local! {
     pub(crate) static KC_AFF_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test only (kcsound9): [`KcRows::of`] takes its first code constant (1) or its first own bus
     /// id (2) as fresh on this thread, as if the closed prologue lacked it: the group must not be
-    /// admitted (0: off).
+    /// admitted; or moves its first code constant's row by one (3): its body must be refused
+    /// (0: off).
     pub(crate) static KC_PROLOGUE_DROP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Test only (kcsound9): the decoded arm flips its key's prologue digest (1), its entry
+    /// transcript's cursor (2) or its commit label (3) on this thread: refused (1, 2) or a moved
+    /// body (3).
+    pub(crate) static KC_ENTRY_FLIP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether this thread asks the pre-port forms ([`KC_LEGACY`]); never outside tests.
@@ -10351,6 +10356,7 @@ impl KcRows {
         #[cfg(test)]
         match KC_PROLOGUE_DROP.with(std::cell::Cell::get) {
             1 => rows.codes[0].1 = None,
+            3 => rows.codes[0].1 = rows.codes[0].1.map(|r| r + 1),
             2 => {
                 if let Some(id) = rows.own.iter_mut().flatten().next() {
                     *id = None;
@@ -10406,7 +10412,10 @@ impl KcRows {
 /// ([`super::kc_adapter::kc_code_catalog`]); each run's joint leaf midstate (its two words); each
 /// counted bin's slot-count bits (`2^i` below its bit length) and activity shifts
 /// (`2^bits − 1 − j` for `j` up to its slot count, `kc_body::ladder::emit_active_bits`).
-pub(crate) fn kc_code_words(runs: &[kc_body::stacked::RunPlan<FE>], totals: &[usize]) -> Vec<[u64; 4]> {
+pub(crate) fn kc_code_words(
+    runs: &[kc_body::stacked::RunPlan<FE>],
+    totals: &[usize],
+) -> Vec<[u64; 4]> {
     let mut words = super::kc_adapter::kc_code_catalog().to_vec();
     for run in runs {
         if let Some(joint) = &run.chain.joint {
@@ -10629,6 +10638,9 @@ fn emit_kc_group(
     else {
         return Ok(None);
     };
+    // Test only: the decoded arm's label is its classifier's (the emitter's own function).
+    #[cfg(all(test, feature = "parallel"))]
+    let label = decoded.as_ref().map_or(label, |d| d.label);
     let planning = cfg.planning;
     let Some(legs) = super::whir_batch::segment_legs(true, plans, slots, shapes) else {
         return Ok(None);
@@ -10688,8 +10700,8 @@ fn emit_kc_group(
         planning.ladder(),
         cap,
     );
-    let rows = KcRows::of(b, shapes, local, &opening.stacked.runs, &totals)
-        .filter(|r| r.admit().is_ok());
+    let rows =
+        KcRows::of(b, shapes, local, &opening.stacked.runs, &totals).filter(|r| r.admit().is_ok());
     #[cfg(all(test, feature = "parallel"))]
     let rows = match &decoded {
         Some(d) => Some(d.rows.clone()),
@@ -10739,7 +10751,7 @@ fn emit_kc_group(
     let mut fork = transcript.clone();
     let index = super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes();
     // The body's code constants from its rows (none: the pool's).
-    let outer = b.set_kc_codes(rows.as_ref().map(KcRows::code_rows));
+    b.set_kc_codes(rows.as_ref().map(KcRows::code_rows).as_deref());
     let (walk, _gamma) = super::whir_batch::emit_kc_body(
         b,
         &mut fork,
@@ -10759,7 +10771,7 @@ fn emit_kc_group(
         keyed.as_ref(),
         &mut KcStages,
     );
-    b.set_kc_codes(outer);
+    b.set_kc_codes(None);
     // The point keys' derivation, checked against the walk's claimed points (fail closed).
     super::whir_stacked::assert_point_keys(layout, &keys, &vars, &walk.column_points());
     #[cfg(test)]

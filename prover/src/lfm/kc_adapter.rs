@@ -28,7 +28,7 @@ fn code_fee(c: Code) -> FEE {
 /// ([`KcBuild::word_code`], [`super::whir_block::kc_code_words`]) they are every code constant of
 /// the body. The admission takes a K / C group only when the closed prologue holds every one
 /// ([`super::whir_block::KcRows::admit`]), and its body then reads each from its key's rows; a code
-/// outside them inside such a body is an internal error ([`LfmBuilder::kc_code_row`]). Every word
+/// outside them inside such a body is an internal error ([`LfmBuilder::kc_code`]). Every word
 /// here is a release constant (checked by `kc_code_catalog_is_released`).
 pub(crate) fn kc_code_catalog() -> &'static [[u64; 4]] {
     static CATALOG: std::sync::OnceLock<Vec<[u64; 4]>> = std::sync::OnceLock::new();
@@ -190,19 +190,19 @@ impl KcBuild for LfmBuilder {
             ConstUse::Pool(v) => self.ext_const(&v),
         }
     }
-    /// Inside an admitted K / C body the code's row is its key's ([`LfmBuilder::kc_code_row`]),
-    /// checked against the pool; elsewhere the pool resolves it.
+    /// Inside an admitted K / C body the code's row is its key's ([`LfmBuilder::kc_code`], each
+    /// row checked against the pool when the body starts); elsewhere the pool resolves it.
     #[track_caller]
     fn ext_code(&mut self, c: Code) -> Ext {
         let v = code_fee(c);
         let word = super::word::ext_word(&v);
         #[cfg(test)]
         note_code(self, word);
-        match self.kc_code_row(word) {
+        match self.kc_code(word) {
             Some(addr) => {
                 #[cfg(test)]
                 note_ask(5);
-                Ext(self.release_row(addr, word))
+                Ext(addr)
             }
             None => self.ext_const(&v),
         }
@@ -239,11 +239,11 @@ impl KcBuild for LfmBuilder {
         let word = core::array::from_fn(|l| FE::from(lanes[l]));
         #[cfg(test)]
         note_code(self, word);
-        match self.kc_code_row(word) {
+        match self.kc_code(word) {
             Some(addr) => {
                 #[cfg(test)]
                 note_ask(5);
-                super::builder::DigestVal(self.release_row(addr, word)).as_cell()
+                super::builder::DigestVal(addr).as_cell()
             }
             None => self.digest_const(word).as_cell(),
         }
@@ -349,11 +349,11 @@ impl KcBuild for LfmBuilder {
         let word = super::word::base_word(v);
         #[cfg(test)]
         note_code(self, word);
-        match self.kc_code_row(word) {
+        match self.kc_code(word) {
             Some(addr) => {
                 #[cfg(test)]
                 note_ask(5);
-                Felt(self.release_row(addr, word))
+                Felt(addr)
             }
             None => self.felt_const(v),
         }

@@ -731,7 +731,7 @@ fn kc_fixture_plan() -> super::whir_block::WhirBlockPlan {
 #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
 #[test]
 fn kc_bodies_match_the_legacy_ones() {
-    use super::whir_block::{KC_AFF_FLIP, KC_DECODED, KC_LEGACY, words_tests};
+    use super::whir_block::{KC_AFF_FLIP, KC_DECODED, KC_ENTRY_FLIP, KC_LEGACY, words_tests};
     let mut classes = Vec::new();
     for plan in [
         kc_fixture_plan(),
@@ -777,6 +777,28 @@ fn kc_bodies_match_the_legacy_ones() {
             assert!(
                 flipped.as_ref() != Ok(&new),
                 "a K / C body ignores its key's affine decisions"
+            );
+            // Its fork entry is its key's: a prologue digest or an entry transcript the builder
+            // and the front do not hold is refused; its commit label moves its body.
+            for (flip, what) in [(1u8, "prologue"), (2, "entry transcript")] {
+                KC_DECODED.with(|d| d.set(true));
+                KC_ENTRY_FLIP.with(|f| f.set(flip));
+                let flipped = plan.kc_bodies();
+                KC_ENTRY_FLIP.with(|f| f.set(0));
+                KC_DECODED.with(|d| d.set(false));
+                assert!(
+                    flipped.is_err(),
+                    "a K / C body on a key whose {what} differs was emitted"
+                );
+            }
+            KC_DECODED.with(|d| d.set(true));
+            KC_ENTRY_FLIP.with(|f| f.set(3));
+            let flipped = plan.kc_bodies();
+            KC_ENTRY_FLIP.with(|f| f.set(0));
+            KC_DECODED.with(|d| d.set(false));
+            assert!(
+                flipped.as_ref() != Ok(&new),
+                "a K / C body ignores its key's commit label"
             );
         }
         classes.extend(old.iter().map(|body| body.0));
@@ -1106,6 +1128,14 @@ fn kc_bodies_take_their_keys_pool_rows() {
             !matches!(flipped, Ok(Ok(_))),
             "a K / C body on a flipped row was emitted"
         );
+        // A code constant's row off the pool's: the body is refused.
+        KC_PROLOGUE_DROP.with(|d| d.set(3));
+        let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan.kc_bodies()));
+        KC_PROLOGUE_DROP.with(|d| d.set(0));
+        assert!(
+            !matches!(moved, Ok(Ok(_))),
+            "a K / C body on a moved code row was emitted"
+        );
         // A prologue lacking one code constant or one bus id: no group is replay-eligible, and
         // each body takes today's emission (its requests the pool's).
         for drop in [1u8, 2] {
@@ -1144,8 +1174,46 @@ fn kc_code_catalog_is_released() {
         .collect();
     let catalog = kc_code_catalog();
     assert!(catalog.len() >= 16, "the catalog: {}", catalog.len());
-    assert!(catalog.windows(2).all(|w| w[0] < w[1]), "ascending, distinct");
+    assert!(
+        catalog.windows(2).all(|w| w[0] < w[1]),
+        "ascending, distinct"
+    );
     for w in catalog {
-        assert!(release.contains(w), "a code constant {w:?} is not a release constant");
+        assert!(
+            release.contains(w),
+            "a code constant {w:?} is not a release constant"
+        );
     }
+}
+
+/// kcsound9: the K / C key's prologue (tag 10) as the decoded arm reads it, from the builder's
+/// closed pool, is the harness's: the release constants' digest in program order.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_key_prologue_is_the_closed_pool() {
+    use super::builder::census_hook as hook;
+    use super::designb_host::sched2::{prologue_digest, prologue_digest_of};
+    let plan = kc_fixture_plan();
+    let mut b = plan.closed_block_builder();
+    let mut at = 0u32;
+    hook::ON.with(|x| x.set(true));
+    hook::N.with(|n| n.set(0));
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    let front = plan.s2_emit_front_of(super::whir_block::PartsOf::Closed, &mut b, &mut at);
+    hook::ON.with(|x| x.set(false));
+    let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    front.expect("the front emits");
+    let piece = b.seal();
+    let end = marks
+        .iter()
+        .find(|m| m.1 == "release_end")
+        .map(|m| m.0)
+        .expect("the release prologue's end");
+    let pool = b.closed_prologue().expect("a closed pool");
+    assert!(pool.len() >= 500, "the release prologue: {}", pool.len());
+    assert_eq!(
+        prologue_digest_of(&pool),
+        prologue_digest(&piece.instrs[..end]),
+        "the closed pool is not the release prologue"
+    );
 }
