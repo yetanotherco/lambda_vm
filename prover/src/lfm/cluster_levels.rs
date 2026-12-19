@@ -719,6 +719,10 @@ fn prepare_admitted<T, B: Send>(
 ) -> Result<(B, T), String> {
     let (rounds, index, format, bound) = at;
     let stage = if index == 1 { "leaf" } else { "join" };
+    // The level's canonical tier chosen here, before the fill below reads it on another thread: a
+    // refused choice (design B change U: a range join no range-file entry covers) is then this
+    // call's error, not a fill left waiting for a choice that never comes.
+    levels::publish_canon_tier(program, rounds, (format.stop, index), format.last, bound)?;
     std::thread::scope(|scope| {
         let prebuild = scope.spawn(move || {
             let validator = levels::spawn_validation(scope, program);
