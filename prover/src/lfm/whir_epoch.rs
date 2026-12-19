@@ -314,11 +314,12 @@ pub(crate) fn emit_preprocessed_leg_at(
     // The value-blind body's ([`kc_body::pre::emit_leg`]) for the routes K / C groups reach (no
     // route, LOCAL_BYTES, a CPU table's TIMESTAMP); every other route, a local mutant and
     // KC_LEGACY keep the pre-port form.
-    if !local_fault_any() && !super::whir_block::kc_legacy() {
-        if let Some(leg) = kc_leg(plan, slot_of, shape, point.len()) {
-            kc_body::pre::emit_leg(b, &leg, point, column_values);
-            return;
-        }
+    if !local_fault_any()
+        && !super::whir_block::kc_legacy()
+        && let Some(leg) = kc_leg(plan, slot_of, shape, point.len())
+    {
+        kc_body::pre::emit_leg(b, &leg, point, column_values);
+        return;
     }
     let _cs = super::builder::census_hook::Scope::new("emit_preprocessed_leg_at");
     let verdict = PointValues {
