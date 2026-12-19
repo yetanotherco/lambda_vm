@@ -577,12 +577,14 @@ fn main() {
         }
         Some("wrangetierrows") => {
             // `lean_plan wrangetierrows <verifier key> <elf> <out> <topology> <anchor input>
-            // <rows file> <rungs> <step> <range proof>...`: `wrangetier` with the W list's leaves
+            // <rows file> <rungs> <step> <files|bits> <range proof>...`: `wrangetier` with the W
+            // list's leaves
             // also built from rows (the release census's leaves, one a line: the corpus census's
             // `leaf<k>=` value or 13 rows by chip) on the anchor block's plan, and the ceiling
             // tiers above them (one-card U's rule: the componentwise maximum, <rungs> rungs of
-            // 2^(1/4) above it, every <step>-th prefix maximum below it, 0 or 1 every one). Writes <out>
-            // and <out>.wlist.
+            // 2^(1/4) above it, every <step>-th prefix maximum below it, 0 or 1 every one). <files>:
+            // the range files' leaves are listed too; <bits>: they give the plan bits only (a test
+            // release whose list is the rows' alone). Writes <out> and <out>.wlist.
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
                 &std::fs::read(&args[2]).expect("the verifier key reads"),
             )
@@ -596,12 +598,17 @@ fn main() {
                 lines: &lines,
                 rungs: args[8].parse().expect("rungs"),
                 step: args[9].parse().expect("step"),
+                files_leaves: match args[10].as_str() {
+                    "files" => true,
+                    "bits" => false,
+                    m => panic!("<files|bits>, not {m}"),
+                },
             };
-            if args.len() < 11 {
+            if args.len() < 12 {
                 eprintln!("wrangetierrows: no range proof given (the plan bits and leaf count)");
                 std::process::exit(2);
             }
-            let proofs: Vec<Vec<u8>> = args[10..]
+            let proofs: Vec<Vec<u8>> = args[11..]
                 .iter()
                 .map(|p| std::fs::read(p).expect("the range proof reads"))
                 .collect();
@@ -611,7 +618,7 @@ fn main() {
                     eprintln!("wrangetierrows: {e}");
                     std::process::exit(1)
                 });
-            for (p, l) in args[10..].iter().zip(&lines) {
+            for (p, l) in args[11..].iter().zip(&lines) {
                 println!("RANGETIER {p} {l}");
             }
             let (body, n) = out.split_at(out.len() - 8);

@@ -2051,7 +2051,8 @@ pub fn w_range_tier_build(
     // census's leaves and the ceiling tiers above them.
     let mut todo: std::collections::BTreeMap<Vec<u8>, crate::lfm::wlfm_leg::WlfmChild> =
         Default::default();
-    for (_, leaves) in &blocks {
+    let files_leaves = rows.is_none_or(|r| r.files_leaves);
+    for (_, leaves) in blocks.iter().filter(|_| files_leaves) {
         for leaf in leaves {
             let tier = tier_bytes(&crate::lfm::designb_tier::level1_tier(&leaf.artifacts));
             todo.entry(tier).or_insert_with(|| leaf.clone());
@@ -2177,7 +2178,14 @@ pub fn w_range_tier_build(
     );
     // Each proof's line: its wrap pair's entry (in the table by construction).
     let mut lines = Vec::new();
-    for (_, leaves) in &blocks {
+    if !files_leaves {
+        lines.extend(
+            blocks
+                .iter()
+                .map(|_| "the plan bits only (leaves not listed)".to_string()),
+        );
+    }
+    for (_, leaves) in blocks.iter().filter(|_| files_leaves) {
         let pair = leaves
             .iter()
             .map(|leaf| {
@@ -2226,6 +2234,9 @@ pub struct WRows<'a> {
     pub lines: &'a str,
     pub rungs: u32,
     pub step: usize,
+    /// Whether the range files' leaves are listed too (else they give the plan bits, the
+    /// compression and the leaf count only: a test release whose list is the rows' alone).
+    pub files_leaves: bool,
 }
 
 /// A W release build makes its list: a W list set in the environment would pad its leaves to that
