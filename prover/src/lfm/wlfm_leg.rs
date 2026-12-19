@@ -329,15 +329,19 @@ fn emit_wlfm_leg_digesting(
     emit_wlfm_leg_entry(b, child, arena, marks, catalog).map(|(emitted, _)| emitted)
 }
 
-/// [`emit_wlfm_leg_digesting`], with a catalog leg's entry id cells (the very cells its statement
-/// absorbs; `None` without a catalog).
+/// A catalog leg's entry cells its caller reads: the id (the very cells the child's statement
+/// absorbs) and the walked catalog root when the catalog's root is not a constant.
+type LegEntryCells = (super::edsl::WrapDigest, Option<super::edsl::WrapDigest>);
+
+/// [`emit_wlfm_leg_digesting`], with a catalog leg's entry cells ([`LegEntryCells`]; `None`
+/// without a catalog).
 fn emit_wlfm_leg_entry(
     b: &mut LfmBuilder,
     child: &WlfmChild,
     arena: ArenaId,
     mut marks: Option<&mut Vec<u32>>,
     catalog: Option<&LegCatalog>,
-) -> Result<(LegEmitted, Option<super::edsl::WrapDigest>), String> {
+) -> Result<(LegEmitted, Option<LegEntryCells>), String> {
     let a = &child.artifacts;
     // PoC B census (tests only): the leg's front, each group and the tail as scopes.
     let census_front = super::builder::census_hook::Scope::new("emit_leaf_front");
@@ -1004,7 +1008,7 @@ fn emit_wlfm_leg_entry(
             digest,
             id_cells,
         ),
-        entry.map(|e| e.id),
+        entry.map(|e| (e.id, e.root)),
     ))
 }
 
@@ -1240,8 +1244,10 @@ pub(crate) fn levels_leg_program_marked(
 pub(crate) struct LegCatalog {
     /// The level-1 class tag of the catalog's leaves.
     pub class_tag: u64,
-    /// The catalog root.
-    pub r1: [u8; 32],
+    /// The catalog root as the program's constant, or `None`: the walked root is handed to the
+    /// caller, who binds it (design W's join publishes it and the verifier supplies the root of
+    /// the pinned list as that word, so the program does not depend on the list).
+    pub r1: Option<[u8; 32]>,
     /// The catalog's depth (path length).
     pub depth: usize,
 }
@@ -1249,6 +1255,8 @@ pub(crate) struct LegCatalog {
 /// The entry's cells a catalog leg reads ([`emit_leg_entry`]).
 struct LegEntry {
     id: super::edsl::WrapDigest,
+    /// The walked catalog root when the catalog's root is not a constant ([`LegCatalog::r1`]).
+    root: Option<super::edsl::WrapDigest>,
     /// Every stack's roots in stack order, `dw` cells a root.
     roots: Vec<Cell>,
 }
@@ -1300,9 +1308,31 @@ fn emit_leg_entry(
         .collect();
     let siblings: Vec<super::edsl::WrapDigest> =
         (0..c.depth).map(|_| digest(b, &mut word)).collect();
-    super::route2_catalog::emit_membership(b, c.class_tag, id, &roots, &bits, &siblings, &c.r1);
+    let root = match &c.r1 {
+        Some(r1) => {
+            super::route2_catalog::emit_membership(
+                b,
+                c.class_tag,
+                id,
+                &roots,
+                &bits,
+                &siblings,
+                r1,
+            );
+            None
+        }
+        None => Some(super::route2_catalog::emit_membership_root(
+            b,
+            c.class_tag,
+            id,
+            &roots,
+            &bits,
+            &siblings,
+        )),
+    };
     Ok(LegEntry {
         id,
+        root,
         roots: roots.iter().flat_map(|r| r.cells().to_vec()).collect(),
     })
 }
@@ -1352,19 +1382,20 @@ pub(crate) fn leg_entry_of(a: &WlfmArtifacts) -> super::route2_catalog::Entry {
     }
 }
 
-/// Design W (PoC, `ZF_W_POC=1`): a catalog leg over the closing child `child` emitted into the
-/// caller's builder over `arena`, its entry arena declared right after it ([`leg_catalog_arena`]'s
-/// words); returns the leg's cells and the entry's id cells: the child's identity, the very cells
-/// its statement head absorbed and its entry's leaf hashed, for the caller to publish.
+/// Design W: a catalog leg over the closing child `child` emitted into the caller's builder over
+/// `arena`, its entry arena declared right after it ([`leg_catalog_arena`]'s words); returns the
+/// leg's cells and the entry's cells ([`LegEntryCells`]): the child's identity, the very cells its
+/// statement head absorbed and its entry's leaf hashed, for the caller to publish, and the walked
+/// catalog root when `catalog` states none, for the caller to bind.
 pub(crate) fn emit_wlfm_leg_catalog(
     b: &mut LfmBuilder,
     child: &WlfmChild,
     arena: ArenaId,
     catalog: &LegCatalog,
-) -> Result<(LegCells, super::edsl::WrapDigest), String> {
+) -> Result<(LegCells, LegEntryCells), String> {
     refuse_digested(child)?;
-    let ((leg, _, _), id) = emit_wlfm_leg_entry(b, child, arena, None, Some(catalog))?;
-    Ok((leg, id.ok_or("a catalog leg without its entry")?))
+    let ((leg, _, _), entry) = emit_wlfm_leg_entry(b, child, arena, None, Some(catalog))?;
+    Ok((leg, entry.ok_or("a catalog leg without its entry")?))
 }
 
 /// The catalog leg's program over `child` ([`LegCatalog`]): [`wlfm_leg_program`]
@@ -1375,6 +1406,9 @@ pub(crate) fn wlfm_leg_program_catalog(
     child: &WlfmChild,
     catalog: &LegCatalog,
 ) -> Result<LfmProgram, String> {
+    if catalog.r1.is_none() {
+        return Err("a catalog leg's own program binds a constant catalog root".into());
+    }
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
     let (leg, digest, id) = emit_wlfm_leg_digesting(&mut b, child, arena, None, Some(catalog))?;

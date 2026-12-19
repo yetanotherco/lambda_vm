@@ -210,7 +210,7 @@ fn catalog_leg_case(prep: WlfmPrep) {
     let (entries, cat) = catalog_with(mine.clone());
     let lc = LegCatalog {
         class_tag: TAG,
-        r1: cat.root(),
+        r1: Some(cat.root()),
         depth: cat.depth(),
     };
     let leg = wlfm_leg_program_catalog(&child, &lc).expect("the catalog leg emits");
@@ -289,7 +289,7 @@ fn catalog_leg_case(prep: WlfmPrep) {
         let (_, cat2) = catalog_with(alt.clone());
         let lc2 = LegCatalog {
             class_tag: TAG,
-            r1: cat2.root(),
+            r1: Some(cat2.root()),
             depth: cat2.depth(),
         };
         let leg_alt = wlfm_leg_program_catalog(&child, &lc2).expect("emits");
@@ -911,10 +911,12 @@ fn f4_level1_on_real_shapes_cuts_on_stacked_widths_and_refuses_the_old_cut() {
 }
 
 /// Design W's join composition of catalog legs (each wrap's leg arena then its entry arena, the
-/// entry's id cells published after the legs, as `cluster_levels::w_join_program` lays them out)
-/// on the closing fixture: the honest entries accept and the published words are the entries'
-/// ids; a wrong closing root under the honest r1, a changed id, and another member with its own
-/// valid path (for leg 0 and for leg 1) are refused.
+/// entry's id cells published after the legs, then the one catalog root both legs walked to, as
+/// `cluster_levels::w_join_program` lays them out) on the closing fixture: the honest entries
+/// accept and the published words are the entries' ids and the catalog's root (the word the
+/// verifier supplies from the pinned list); a wrong closing root, a changed id, and another member
+/// with its own valid path (for leg 0 and for leg 1) are refused; legs walked to another catalog
+/// that holds the honest entry publish that catalog's root, which is not the list's.
 #[test]
 #[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
 fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
@@ -949,22 +951,28 @@ fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
     let mut entries: Vec<Entry> = (0..5).map(fake).collect();
     entries[1] = mine.clone();
     entries[3] = mine.clone();
-    let leaves: Vec<[u8; 32]> = entries.iter().map(|e| leaf_of(TAG, e)).collect();
-    let cat = Catalog::build(&leaves);
+    let catalog_of = |entries: &[Entry]| {
+        Catalog::build(&entries.iter().map(|e| leaf_of(TAG, e)).collect::<Vec<_>>())
+    };
+    let cat = catalog_of(&entries);
+    // The join's catalog states no root: the legs' walked root is a published word.
     let lc = LegCatalog {
         class_tag: TAG,
-        r1: cat.root(),
+        r1: None,
         depth: cat.depth(),
     };
     let mut b = super::wlfm_leg::wlfm_leg_builder();
     let mut ids = Vec::new();
+    let mut roots = Vec::new();
     for k in 0..2 {
         let arena = b.declare_arena(0);
         assert_eq!(arena as usize, 2 * k, "leg k's arena");
-        let (_leg, id) = emit_wlfm_leg_catalog(&mut b, &child, arena, &lc).expect("emits");
+        let (_leg, (id, root)) = emit_wlfm_leg_catalog(&mut b, &child, arena, &lc).expect("emits");
         ids.push(id);
+        roots.push(root.expect("a walked root"));
     }
-    for id in &ids {
+    let root = super::cluster_levels::w_bind_catalog_root(&mut b, &roots).expect("one root");
+    for id in ids.iter().chain([&root]) {
         for &cell in id.cells() {
             b.public(cell);
         }
@@ -976,24 +984,31 @@ fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
     let run = |e0: Vec<super::word::LfmWord>, e1: Vec<super::word::LfmWord>| {
         execute(&join, &[arena.clone(), e0, arena.clone(), e1])
     };
+    let words = |r: &super::executor::LfmExecution| -> Vec<super::word::LfmWord> {
+        r.public_words.iter().map(|(_, w)| *w).collect()
+    };
+    let wrap = super::edsl::WrapHash::Blake3;
     let honest = run(at(&mine, 1), at(&mine, 3)).expect("the honest entries accept");
-    let want = super::proof_arena::commitment_words_for(&mine.id, super::edsl::WrapHash::Blake3);
-    let got: Vec<super::word::LfmWord> = honest.public_words.iter().map(|(_, w)| *w).collect();
-    assert_eq!(got.len(), 2 * want.len(), "two ids published");
-    assert_eq!(&got[..want.len()], &want[..], "leg 0 publishes its entry's id");
-    assert_eq!(&got[want.len()..], &want[..], "leg 1 publishes its entry's id");
+    let want = super::proof_arena::commitment_words_for(&mine.id, wrap);
+    let want_root = super::proof_arena::commitment_words_for(&cat.root(), wrap);
+    let got = words(&honest);
+    let n = want.len();
+    assert_eq!(got.len(), 2 * n + want_root.len(), "two ids and the root published");
+    assert_eq!(&got[..n], &want[..], "leg 0 publishes its entry's id");
+    assert_eq!(&got[n..2 * n], &want[..], "leg 1 publishes its entry's id");
+    assert_eq!(&got[2 * n..], &want_root[..], "the catalog's root is published");
     eprintln!(
         "W join composition: {} instructions, depth {}, published {} words",
         join.instrs.len(),
         cat.depth(),
         got.len()
     );
-    // A wrong closing root under the honest r1 (no member): refused at the membership walk.
+    // A wrong closing root (no member): its walk reaches another root than leg 0's.
     let mut alt_root = mine.clone();
     alt_root.roots[0][0] ^= 1;
     assert!(
         run(at(&mine, 1), leg_catalog_arena(&alt_root, 3, &cat.path(3))).is_err(),
-        "a wrong root under the honest r1 accepted"
+        "a wrong root accepted"
     );
     // A changed id (no member): refused.
     let mut alt_id = mine.clone();
@@ -1011,6 +1026,18 @@ fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
     assert!(
         run(at(&mine, 1), at(&entries[4], 4)).is_err(),
         "another member for leg 1 accepted"
+    );
+    // Both legs walked to another catalog holding the honest entry: the execution publishes that
+    // catalog's root, which the verifier's word (the pinned list's root) refuses.
+    let mut other = entries.clone();
+    other[0] = fake(9);
+    let cat2 = catalog_of(&other);
+    let at2 = |e: &Entry, i: usize| leg_catalog_arena(e, i, &cat2.path(i));
+    let moved = run(at2(&mine, 1), at2(&mine, 3)).expect("another catalog walks");
+    assert_ne!(
+        &words(&moved)[2 * n..],
+        &want_root[..],
+        "another catalog published the list's root"
     );
 }
 
