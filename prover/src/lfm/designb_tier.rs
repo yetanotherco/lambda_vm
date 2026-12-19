@@ -605,7 +605,10 @@ mod tests {
         use crate::lfm::last_level::{LastLevel, ProofCompression};
         // Design B change U: a range leaf is told from a one-card level 1 by its last-level format
         // (levels::is_range_leaf_format); no published profile's may equal it.
-        for c in ProofCompression::ALL.into_iter().chain(ProofCompression::WIDE) {
+        for c in ProofCompression::ALL
+            .into_iter()
+            .chain(ProofCompression::WIDE)
+        {
             assert!(
                 !crate::lfm::levels::is_range_leaf_format(c.last()),
                 "{c:?}'s last level is the range leaf format"
