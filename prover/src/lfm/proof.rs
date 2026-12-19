@@ -190,7 +190,9 @@ pub(crate) fn lfm_fill_executed_parts(
     at_once: bool,
 ) -> LfmFilled {
     if at_once {
-        return lfm_fill_parts_at_once(program, execution, hasher, execute_secs, hold_chips, lean);
+        return lfm_fill_parts_at_once(program, execution, hasher, execute_secs, hold_chips, || {
+            lean
+        });
     }
     let LfmExecution {
         mut records,
@@ -271,6 +273,20 @@ pub(crate) fn lfm_fill_executed_parts(
     }
 }
 
+/// Design A15: [`lfm_fill_executed_parts`]' parts at once with the lean prefill handed in
+/// late: `lean` runs on the lean part's thread (a join of the prefill made beside the
+/// execution), so its wait overlaps the chips' traces. The same tables from the same records.
+pub(crate) fn lfm_fill_executed_parts_lean_late(
+    program: &LfmProgram,
+    execution: LfmExecution,
+    hasher: HasherKind,
+    execute_secs: f64,
+    hold_chips: bool,
+    lean: impl FnOnce() -> Option<super::b3l_tables::LeanPrefilled> + Send,
+) -> LfmFilled {
+    lfm_fill_parts_at_once(program, execution, hasher, execute_secs, hold_chips, lean)
+}
+
 /// [`lfm_fill_executed_parts`]' three parts at once. The lean records are
 /// taken before the chips' traces are built (they read none of them); the
 /// holding the lean tables take is read on this thread, where a test's
@@ -281,7 +297,7 @@ fn lfm_fill_parts_at_once(
     hasher: HasherKind,
     execute_secs: f64,
     hold_chips: bool,
-    lean: Option<super::b3l_tables::LeanPrefilled>,
+    lean: impl FnOnce() -> Option<super::b3l_tables::LeanPrefilled> + Send,
 ) -> LfmFilled {
     use super::b3l_tables::{
         build_b3l_traces_held, build_b3l_traces_prefilled, build_cap_tables, build_mux_tables,
@@ -317,7 +333,7 @@ fn lfm_fill_parts_at_once(
             let lean_part = scope.spawn(move || {
                 let t = Instant::now();
                 let prefilled =
-                    lean.and_then(|p| build_b3l_traces_prefilled(program, &b3l_records, p));
+                    lean().and_then(|p| build_b3l_traces_prefilled(program, &b3l_records, p));
                 let lean_prefilled = prefilled.is_some();
                 let b3l = prefilled.or_else(|| build_b3l_traces_held(program, &b3l_records, hold));
                 drop(b3l_records);
