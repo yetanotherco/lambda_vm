@@ -460,6 +460,7 @@ piece.rs: pub caps: Vec<B::CapTable>,
 piece.rs: pub shape: Vec<u64>,
 piece.rs: pub type Ports<B> = Wires<B>;
 piece.rs: pub fn new() -> Self {
+piece.rs: pub fn clear(&mut self) {
 piece.rs: pub fn felt_run(&mut self, xs: &[B::Felt]) {
 piece.rs: pub fn ext_run(&mut self, xs: &[B::Ext]) {
 piece.rs: pub fn bit_run(&mut self, xs: &[B::Bit]) {
