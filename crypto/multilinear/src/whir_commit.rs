@@ -1288,10 +1288,14 @@ where
         let mut leaf_values: Vec<Vec<FieldElement<F>>> = vec![Vec::new(); positions.len()];
         let mut values: Vec<Vec<FieldElement<F>>> = vec![Vec::new(); wanted.len()];
         for stack in stacks {
-            let device = stack.encode()?;
-            let leaf_blocks = device.cosets::<F>(&positions, self.num_leaves(), block)?;
-            let value_blocks = device.cosets::<F>(wanted, self.num_leaves(), block)?;
-            drop(device);
+            // One codeword on the card at a time: it is freed at the end of this block.
+            let (leaf_blocks, value_blocks) = {
+                let device = stack.encode()?;
+                (
+                    device.cosets::<F>(&positions, self.num_leaves(), block)?,
+                    device.cosets::<F>(wanted, self.num_leaves(), block)?,
+                )
+            };
             if leaf_blocks.len() != positions.len() || value_blocks.len() != wanted.len() {
                 return Some(Err(Error::DeviceFailed {
                     stage: "a stackwise re-encode's blocks came back the wrong length",
