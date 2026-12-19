@@ -87,19 +87,25 @@ use multilinear::whir_chain::{
     Round0Trees, RoundForm, RoundOpenings, check_round_form, check_round_form_union, index_vars,
 };
 
-use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+use crate::tables::types::FEE;
+use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField};
 use stark::config::Commitment;
 
 use super::builder::{Bit, Ext, Felt, LfmBuilder};
 use super::edsl::{WrapDigest, WrapHash};
-use super::whir_fold::{RoundFold, fold_coset_rows_lean, lean_prepare_rows};
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+use super::whir_fold::RoundFold;
+use super::whir_fold::{fold_coset_rows_lean, lean_prepare_rows};
 use super::whir_open::{
-    BlockValues, CapCells, RootLanes, Siblings, TreeAuth, cap_check_perms, cap_check_rows,
-    verify_opening_perms_capped, verify_opening_rows_capped,
+    BlockValues, RootLanes, Siblings, cap_check_perms, cap_check_rows, verify_opening_perms_capped,
+    verify_opening_rows_capped,
 };
-use super::whir_poly::{
-    emit_eq_eval, emit_sumcheck_round, eq_eval_rows_again, sumcheck_round_rows,
-};
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+use super::whir_open::{CapCells, TreeAuth};
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+use super::whir_poly::{emit_eq_eval, emit_sumcheck_round};
+use super::whir_poly::{eq_eval_rows_again, sumcheck_round_rows};
 use super::whir_transcript::{
     COORDINATES_PER_EXT, SpongeEntry, SpongeSchedule, WhirTranscript, emit_grind_check,
 };
@@ -1469,6 +1475,7 @@ fn legacy_emit_chain(
 /// first coordinate the index's top bit, the monomial of index `i` is
 /// `y^bitrev(i)`. So each query is the position's power (one `Select` and one
 /// `Mul` a bit) and one Horner step a coefficient.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_final_poly_phase(
     b: &mut LfmBuilder,
@@ -1677,6 +1684,7 @@ pub fn emit_eq_index(b: &mut LfmBuilder, rho: &[Ext], trees: usize, one: Ext) ->
 /// caller hands both the same [`QueryOpening`] — so its upper lanes are pinned
 /// by that leaf hash's `Pack`s before the lift reads them ([`super::whir_open`]'s
 /// obligation). A block not hashed by its tree has no way in.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 fn emit_combine(b: &mut LfmBuilder, eqs: &[Ext], blocks: &[QueryOpening<'_>]) -> Vec<Ext> {
     let _cs = super::builder::census_hook::Scope::new("emit_combine");
     assert_eq!(eqs.len(), blocks.len(), "one eq(ρ, p) a tree's block");
@@ -1889,6 +1897,7 @@ fn emit_query_phase(
 /// run's blocks combined — folded at the round's challenges. NO successor
 /// block is read: each `(position bits, fold value)` comes back, in query
 /// order, for [`emit_shift_claims`].
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_claim_queries(
     b: &mut LfmBuilder,
@@ -1960,6 +1969,7 @@ pub(crate) fn emit_claim_queries(
 ///
 /// `y_j` is a base felt: one `Select` and one `Mul` a position bit, then one
 /// `Mul` a squaring. `γ^{j+1}` is one `Mul` a query after the first.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_shift_claims(
     b: &mut LfmBuilder,
@@ -2114,6 +2124,7 @@ pub(crate) mod chain_draws {
 /// [`LeafOrder::Coset`] the position the order puts the block at, the index
 /// bits reversed (`LeafOrder::position`) — the same wires in the other order,
 /// no row.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 fn walk_bits<'a>(shape: &ChainShape, r: usize, bits: &'a [Bit]) -> std::borrow::Cow<'a, [Bit]> {
     match (r, shape.leaves) {
         (0, LeafOrder::Coset) => std::borrow::Cow::Owned(bits.iter().rev().copied().collect()),
@@ -2123,6 +2134,7 @@ fn walk_bits<'a>(shape: &ChainShape, r: usize, bits: &'a [Bit]) -> std::borrow::
 
 /// The block a query folds: its one opening's values, or a grouped round 0's
 /// trees' blocks combined with `eqs` ([`emit_combine`]).
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 fn folded_block(b: &mut LfmBuilder, blocks: &[QueryOpening<'_>], eqs: &[Ext]) -> Vec<Ext> {
     match blocks {
         [one] if eqs.is_empty() => block_ext(one.values),
@@ -2135,6 +2147,7 @@ fn folded_block(b: &mut LfmBuilder, blocks: &[QueryOpening<'_>], eqs: &[Ext]) ->
 /// [`emit_combine`] over a joint leaf: block `p` is the leaf's `p`-th run of
 /// `2^k0` values. The leaf hash pinned every felt of the leaf, so each block's
 /// lift is pinned as [`emit_combine`]'s is.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 fn emit_combine_joint(b: &mut LfmBuilder, eqs: &[Ext], leaf: &QueryOpening<'_>) -> Vec<Ext> {
     let _cs = super::builder::census_hook::Scope::new("emit_combine_joint");
     let felts = match leaf.values {
@@ -2161,6 +2174,7 @@ fn emit_combine_joint(b: &mut LfmBuilder, eqs: &[Ext], leaf: &QueryOpening<'_>) 
 /// A block as extension wires. A base block's values lift for free — a base
 /// cell is `(v, 0, 0, 0)` — and the lift is sound because the leaf hash pinned
 /// those lanes; [`super::whir_open`]'s module doc carries that obligation.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 fn block_ext(values: BlockValues<'_>) -> Vec<Ext> {
     match values {
         BlockValues::Base(felts) => felts.iter().map(|f| f.as_ext()).collect(),
