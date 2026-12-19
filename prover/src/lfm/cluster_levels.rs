@@ -1987,9 +1987,29 @@ fn check_range_compression(
                 });
                 return Ok(());
             }
+            // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the
+            // expected leaf-0 or join identity with one bit flipped (the mutation test of the
+            // identity words' binding: an honest range proof must then be refused).
+            #[cfg(feature = "r2-fault")]
+            let fault = super::route2_open::r2_fault_word();
+            #[cfg(not(feature = "r2-fault"))]
+            let fault: Option<String> = None;
+            let flipped = |what: &str, id: &Commitment| -> Commitment {
+                let mut id = *id;
+                if fault.as_deref() == Some(what) {
+                    id[0] ^= 1;
+                    eprintln!("R2FAULT {what}: the verifier expects a flipped identity");
+                }
+                id
+            };
             // The join publishes each leaf's identity after the leaves' digests.
-            for child in &children {
-                digests.extend(super::designb_tier::id_words(&child.artifacts.program_id));
+            for (k, child) in children.iter().enumerate() {
+                let id = if k == 0 {
+                    flipped("range-leaf-id-flip", &child.artifacts.program_id)
+                } else {
+                    child.artifacts.program_id
+                };
+                digests.extend(super::designb_tier::id_words(&id));
             }
             let final_artifacts = if artifacts.prep == WlfmPrep::Digested {
                 if points.len() != leaves + 1 {
@@ -2000,7 +2020,10 @@ fn check_range_compression(
                 }
                 let expanded = expand_group_points(&artifacts, &points[leaves])?;
                 digests.extend(derive_digest_words(&artifacts, &expanded)?);
-                digests.extend(super::designb_tier::id_words(&artifacts.program_id));
+                digests.extend(super::designb_tier::id_words(&flipped(
+                    "range-join-id-flip",
+                    &artifacts.program_id,
+                )));
                 drop(artifacts);
                 lap.stamp("range check join digest");
                 let file = super::designb_tier::required_range_tiers()?;
