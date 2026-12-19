@@ -2146,7 +2146,7 @@ pub fn range_coverage_file(tiers: &[String], leaves: usize, code: u8) -> Result<
             Ok(TierEntry {
                 l1,
                 levels: 3,
-                upper_ids: vec![[0u8; 32].into()],
+                upper_ids: vec![[0u8; 32]],
                 last: LastShape {
                     lfm_chunks: Vec::new(),
                     b3l: Default::default(),
