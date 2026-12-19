@@ -831,3 +831,109 @@ fn kc_key_holds_the_body_config() {
     }
     assert!(seen >= 2, "admitted K / C groups: {seen}");
 }
+
+/// ★ Each table's constraint DAG, as the body reads it, is in its group's key (tag 12, a digest):
+/// for every admitted K / C group of the hand-built default plans' closed blocks the key holds each
+/// table's [`super::whir_block::kc::table_in_digest`]; and the digest separates a change of one
+/// step, one root, one selector tail or one factor.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_key_holds_the_table_irs() {
+    use kc_body::air::Step;
+    use kc_body::argue::{Source, TableIn};
+
+    use super::whir_block::kc::table_in_digest;
+    use super::whir_block::words_tests;
+    use crate::tables::types::FEE;
+
+    #[derive(Clone)]
+    struct Fake {
+        steps: Vec<Step<FEE>>,
+        roots: Vec<(u32, Option<usize>)>,
+        selectors: Vec<usize>,
+        kinds: Vec<Option<Source>>,
+    }
+    impl TableIn<FEE> for Fake {
+        fn num_vars(&self) -> usize {
+            4
+        }
+        fn num_columns(&self) -> usize {
+            2
+        }
+        fn steps(&self) -> impl ExactSizeIterator<Item = Step<FEE>> {
+            self.steps.clone().into_iter()
+        }
+        fn roots(&self) -> impl ExactSizeIterator<Item = (u32, Option<usize>)> {
+            self.roots.clone().into_iter()
+        }
+        fn selectors(&self) -> impl ExactSizeIterator<Item = usize> {
+            self.selectors.clone().into_iter()
+        }
+        fn kinds(&self) -> impl ExactSizeIterator<Item = Option<Source>> + Clone {
+            self.kinds.clone().into_iter()
+        }
+    }
+    let base = Fake {
+        steps: vec![
+            Step::Var(0),
+            Step::Fixed(kc_body::ConstUse::Pool(FEE::from(3u64))),
+            Step::Mul(0, 1),
+            Step::Neg(2),
+        ],
+        roots: vec![(3, Some(0))],
+        selectors: vec![1],
+        kinds: vec![
+            Some(Source {
+                column: 0,
+                offset: 0,
+            }),
+            None,
+        ],
+    };
+    let d = table_in_digest(&base);
+    let mut variants = Vec::new();
+    let mut v = base.clone();
+    v.steps[1] = Step::Fixed(kc_body::ConstUse::Pool(FEE::from(4u64)));
+    variants.push(("constant", v));
+    let mut v = base.clone();
+    v.steps[2] = Step::Add(0, 1);
+    variants.push(("op", v));
+    let mut v = base.clone();
+    v.roots[0].1 = None;
+    variants.push(("root selector", v));
+    let mut v = base.clone();
+    v.selectors[0] = 2;
+    variants.push(("selector tail", v));
+    let mut v = base.clone();
+    v.kinds[0] = Some(Source {
+        column: 0,
+        offset: 1,
+    });
+    variants.push(("factor offset", v));
+    for (name, v) in variants {
+        assert_ne!(
+            table_in_digest(&v),
+            d,
+            "a change of the {name} leaves the digest"
+        );
+    }
+    let mut seen = 0;
+    for plan in [
+        kc_fixture_plan(),
+        words_tests::default_level_1_fixture_plan(),
+    ] {
+        for (g, key, digests) in plan
+            .kc_keys_with_irs()
+            .expect("the closed block classifies")
+        {
+            for d in digests {
+                assert!(
+                    key.as_bytes().windows(32).any(|w| w == d),
+                    "group {g}: a table's DAG digest is not in its key"
+                );
+            }
+            seen += 1;
+        }
+    }
+    assert!(seen >= 2, "admitted K / C groups: {seen}");
+}
