@@ -7261,6 +7261,9 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 ..Level1Landing::default()
             };
             let (lean_tx, lean_fill) = spawn_level1_lean_fill(scope, program, pool, lean_beside);
+            // Design A13: the parts kept as they land, and run at once whenever no word is
+            // waiting (and at the end), when the setup made them independent.
+            let at_once = beside && a13_pexec() && ex.defer_parts();
             hand_on_lean(&mut ex, lean_tx.as_ref());
             let mut landed = vec![false; npieces];
             let (mut waves_before, mut wave_secs_before) = (0usize, 0.0f64);
@@ -7278,7 +7281,36 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     *c = !placement.presence[p];
                 }
             }
-            for worded in parts {
+            let mut parts = parts;
+            loop {
+                let worded = if at_once {
+                    match wrx.try_recv() {
+                        Ok(w) => w,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            if ex.parts_waiting() && landed[0] {
+                                let t = std::time::Instant::now();
+                                on_program_pool(pool, || ex.run_landed_parts())
+                                    .map_err(|e| level1_refusal(program, "parts at once", &e))?;
+                                hand_on_lean(&mut ex, lean_tx.as_ref());
+                                eprintln!(
+                                    "A13 PEXEC parts run at once at {:.4} in {:.4} s",
+                                    now() - t.elapsed().as_secs_f64(),
+                                    t.elapsed().as_secs_f64()
+                                );
+                            }
+                            match wrx.recv() {
+                                Ok(w) => w,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                } else {
+                    match parts.next() {
+                        Some(w) => w,
+                        None => break,
+                    }
+                };
                 let Worded {
                     group,
                     front,
@@ -7407,6 +7439,19 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             }
             if !landed.iter().all(|&l| l) {
                 return Err("phase B ended before level 1 had every group".into());
+            }
+            if at_once {
+                let t = std::time::Instant::now();
+                on_program_pool(pool, || ex.run_deferred())
+                    .map_err(|e| level1_refusal(program, "parts at once", &e))?;
+                hand_on_lean(&mut ex, lean_tx.as_ref());
+                if let Some((n, parts_s, all_s)) = ex.split().parts_at_once {
+                    eprintln!(
+                        "A13 PEXEC level 1: {n} parts at once in {parts_s:.3} s, the rest by {all_s:.3} s; last run ended {:.4} ({:.4} s)",
+                        now(),
+                        t.elapsed().as_secs_f64()
+                    );
+                }
             }
             // Tests only (route 2 pair stage 2 probe): level 1's arena kept whole.
             #[cfg(test)]

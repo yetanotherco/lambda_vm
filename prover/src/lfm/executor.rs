@@ -1336,6 +1336,7 @@ pub struct StreamedExecution<'p, 'a> {
     parts: Option<(Arc<Vec<exec_schedule::PartRange>>, Arc<Vec<u64>>)>,
     defer: bool,
     deferred: u64,
+    tail_ran: bool,
 }
 
 /// Group instructions by required arena mask as positions in each level. Merge the newly ready
@@ -2076,6 +2077,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             parts: None,
             defer: false,
             deferred: 0,
+            tail_ran: false,
         };
         streamed.split.bucket_build = bucket_build;
         let t = Instant::now();
@@ -2158,21 +2160,80 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         ok
     }
 
-    /// Design A13: the kept parts ([`Self::defer_parts`]) executed at once, each on a thread of
-    /// its own over the execution's memory and record rows, then every instruction after them
-    /// that waits on a group, in program order. Needs every group landed. The lean taps of the
-    /// parts' compressions are taken with [`Self::take_lean_tap`] as a wave's are.
+    /// Design A13: every kept part ([`Self::defer_parts`]) run ([`Self::run_landed_parts`]),
+    /// then every instruction after the parts that waits on a group, in program order (once).
+    /// Needs every group landed. The lean taps of the compressions are taken with
+    /// [`Self::take_lean_tap`] as a wave's are.
     pub fn run_deferred(&mut self) -> Result<(), LfmExecError> {
+        if !self.defer || self.tail_ran {
+            return Ok(());
+        }
+        self.run_landed_parts()?;
+        let Some((parts, need)) = self.parts.clone() else {
+            return Err(LfmExecError::Internal("kept pieces with no parts"));
+        };
+        if self.landed != self.groups {
+            return Err(LfmExecError::Internal(
+                "the parts' tail run before every group landed",
+            ));
+        }
+        let t = Instant::now();
+        let n = parts.len();
+        let program = self.program;
+        let mut ran = 0usize;
+        // The instructions after the parts that wait on a group (the tail's), in program order:
+        // every group has landed and run.
+        let ((tail, _), _) = parts[n - 1];
+        for i in tail..program.instrs.len() {
+            if need[i] & !1 == 0 {
+                continue;
+            }
+            let instr = &program.instrs[i];
+            let slot = self.levels.record_row(i);
+            match instr {
+                Instr::B3l(_) => {
+                    let out = hash_one(self.m.mem(), instr)?;
+                    apply_hash_out(
+                        &mut self.m,
+                        &mut self.records,
+                        self.lean_tap.as_mut(),
+                        instr,
+                        slot,
+                        &out,
+                    )?;
+                }
+                _ => step(
+                    &mut self.m,
+                    &mut self.records,
+                    &mut self.public_words,
+                    instr,
+                    Sink::Slot(slot),
+                )?,
+            }
+            ran += 1;
+        }
+        self.ran += ran;
+        self.tail_ran = true;
+        let secs = t.elapsed().as_secs_f64();
+        self.split.residue += secs;
+        if let Some(x) = self.split.parts_at_once.as_mut() {
+            x.2 = x.1 + secs;
+        }
+        Ok(())
+    }
+
+    /// Design A13: the kept parts that have landed ([`Self::defer_parts`]) executed at once, each
+    /// on a thread of its own over the execution's memory and record rows (a caller with nothing
+    /// to land meanwhile runs them while it waits). Needs the front landed.
+    pub fn run_landed_parts(&mut self) -> Result<(), LfmExecError> {
         if self.deferred == 0 {
             return Ok(());
         }
         let Some((parts, need)) = self.parts.clone() else {
             return Err(LfmExecError::Internal("kept pieces with no parts"));
         };
-        if self.landed | self.deferred != self.groups {
-            return Err(LfmExecError::Internal(
-                "the kept parts run before every group landed",
-            ));
+        if self.landed & 1 == 0 {
+            return Err(LfmExecError::Internal("the parts run before the front landed"));
         }
         let t = Instant::now();
         let n = parts.len();
@@ -2272,42 +2333,19 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         }
         self.landed |= deferred;
         self.deferred = 0;
-        let parts_s = t.elapsed().as_secs_f64();
-        // The instructions after the parts that wait on a group (the tail's), in program order:
-        // every group has landed and run.
-        let ((tail, _), _) = parts[n - 1];
-        for i in tail..program.instrs.len() {
-            if need[i] & !1 == 0 {
-                continue;
-            }
-            let instr = &program.instrs[i];
-            let slot = self.levels.record_row(i);
-            match instr {
-                Instr::B3l(_) => {
-                    let out = hash_one(self.m.mem(), instr)?;
-                    apply_hash_out(
-                        &mut self.m,
-                        &mut self.records,
-                        self.lean_tap.as_mut(),
-                        instr,
-                        slot,
-                        &out,
-                    )?;
-                }
-                _ => step(
-                    &mut self.m,
-                    &mut self.records,
-                    &mut self.public_words,
-                    instr,
-                    Sink::Slot(slot),
-                )?,
-            }
-            ran += 1;
-        }
         self.ran += ran;
-        self.split.residue += t.elapsed().as_secs_f64();
-        self.split.parts_at_once = Some((run.len(), parts_s, t.elapsed().as_secs_f64()));
+        let secs = t.elapsed().as_secs_f64();
+        self.split.residue += secs;
+        let x = self.split.parts_at_once.get_or_insert((0, 0.0, 0.0));
+        x.0 += run.len();
+        x.1 += secs;
+        x.2 = x.1;
         Ok(())
+    }
+
+    /// Design A13: whether parts are kept ([`Self::defer_parts`]) and some wait to run.
+    pub fn parts_waiting(&self) -> bool {
+        self.deferred != 0
     }
 
     /// Group `group` has landed with `arenas` (its arenas, in arena order): runs
