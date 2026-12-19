@@ -1475,6 +1475,10 @@ fn program_pool() -> Result<Option<rayon::ThreadPool>, String> {
 /// ([`program_pool`]); `None` when that pool is off.
 fn builder_pool() -> Result<Option<rayon::ThreadPool>, String> {
     let threads = knob_word(PROGRAM_POOL_ENV, parse_program_pool)?;
+    let threads = match std::env::var("ZF_A14_BPOOL").ok().and_then(|w| w.parse().ok()) {
+        Some(n) if threads > 0 => n,
+        _ => threads,
+    };
     if threads == 0 {
         return Ok(None);
     }
@@ -1763,7 +1767,8 @@ pub(crate) fn prepare_level_beside_as(
     levers: WlfmLevers,
     rounds: Option<u8>,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_level_watching(program, level_rate(), levers, rounds, None, None).map(|(pre, _)| pre)
+    prepare_level_watching(program, level_rate(), levers, rounds, None, None, false)
+        .map(|(pre, _)| pre)
 }
 
 /// [`prepare_level_beside_as`], watching `base_returned` when given
@@ -1777,6 +1782,7 @@ fn prepare_level_watching(
     rounds: Option<u8>,
     base_returned: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     program_pool: Option<&rayon::ThreadPool>,
+    whole_columns: bool,
 ) -> Result<(WlfmPrebuild, Option<super::wlfm::WholePoolNote>), String> {
     // On the thread that runs the prepare (a pool's worker under the beside
     // pool): the watch and its note are that thread's.
@@ -1785,6 +1791,11 @@ fn prepare_level_watching(
         let queued = called.elapsed().as_secs_f64();
         let _watch = base_returned.map(super::wlfm::watch_base);
         let _ = super::wlfm::take_whole_pool_note();
+        // Design A14: each table's columns on the pool this prepare runs on (the pair builder's),
+        // so the largest table is not one thread's. The same columns.
+        if whole_columns {
+            super::wlfm::set_columns_on_pool(true);
+        }
         let pre = prepare_level_packs_as(
             program,
             rate,
@@ -1792,7 +1803,11 @@ fn prepare_level_watching(
             rounds,
             packs_beside(),
             program_pool.is_some(),
-        )?;
+        );
+        if whole_columns {
+            super::wlfm::set_columns_on_pool(false);
+        }
+        let pre = pre?;
         eprintln!(
             "R2T BUILD queued={queued:.4} run={:.4}",
             called.elapsed().as_secs_f64() - queued
@@ -6782,6 +6797,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         rounds,
                         base_returned_ref.clone(),
                         builder_pool,
+                        pair && std::env::var("ZF_A14_BCOLS").as_deref() == Ok("1"),
                     )?;
                     note.set(n);
                     Ok(pre)
