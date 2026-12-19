@@ -617,4 +617,3 @@ mod kc_port_tests {
         }
     }
 }
-
