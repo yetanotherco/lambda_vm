@@ -1100,6 +1100,14 @@ fn kc_bodies_take_their_keys_pool_rows() {
             );
             assert!(decode_rows(&section[..section.len() - 1]).is_none());
             assert!(decode_rows(&[section, &[0]].concat()).is_none());
+            // The first table's fixed-rows digest (after the tag, the table count and the digest's
+            // length), one bit off: a digest no classifier took names no rows.
+            let mut unknown = section.to_vec();
+            unknown[1 + 8 + 8] ^= 1;
+            assert!(
+                decode_rows(&unknown).is_none(),
+                "group {g}: an unknown fixed-rows digest decoded"
+            );
             assert!(
                 rows.fixed.iter().flatten().next().is_some(),
                 "group {g}: no DAG constant"

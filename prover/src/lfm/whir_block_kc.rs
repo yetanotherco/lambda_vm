@@ -433,21 +433,103 @@ pub(crate) fn decode_config_in(section: &[u8]) -> Option<super::KcConfigIn> {
     })
 }
 
-/// A group's pooled-request rows ([`super::KcRows`]) in the key's grammar (tag 13): each list its
-/// count, then each row a presence byte and the row.
-pub(crate) fn put_rows(w: &mut KeyW, rows: &super::KcRows) {
-    let row = |w: &mut KeyW, r: &Option<u64>| match *r {
-        None => w.bool(false),
-        Some(addr) => {
-            w.bool(true);
-            w.u64(addr);
+/// One row list in the key's grammar: its count, then each row a presence byte and the row.
+fn put_row_list(w: &mut KeyW, rs: &[Option<u64>]) {
+    w.usize(rs.len());
+    for r in rs {
+        match *r {
+            None => w.bool(false),
+            Some(addr) => {
+                w.bool(true);
+                w.u64(addr);
+            }
         }
-    };
-    let list = |w: &mut KeyW, rs: &[Option<u64>]| {
-        w.usize(rs.len());
-        rs.iter().for_each(|r| row(w, r));
-    };
-    for lists in [&rows.fixed, &rows.own, &rows.global, &rows.local] {
+    }
+}
+
+/// ★ Item 3: the decoded arm's map from a table's fixed-rows digest ([`fixed_rows_digest`]) to the
+/// rows it names, filled wherever a digest is taken (a process).
+static KC_FIXED_ROWS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<[u8; 32], std::sync::Arc<Vec<Option<u64>>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// ★ Item 3: the decoded arm's map from a table's bus-decisions digest ([`bus_bytes_digest`]) to
+/// the decision bytes it names (tag 8's form of one bus), filled wherever a digest is taken.
+static KC_BUS_BYTES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<[u8; 32], std::sync::Arc<Vec<u8>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A table's own bus decisions (its interaction count, then each [`kc_shape::put_shape`] on the
+/// closed prologue `pool`) as the key names them: BLAKE3 of those bytes. The digest and the bytes
+/// go into [`KC_BUS_BYTES`].
+fn bus_bytes_digest(
+    bus: &[stark::multilinear_logup::InteractionShape<crate::tables::types::GoldilocksExtension>],
+    pool: &dyn Fn(&[u64; 4]) -> Option<u64>,
+) -> [u8; 32] {
+    let mut w = KeyW::new();
+    w.usize(bus.len());
+    for s in bus {
+        kc_shape::put_shape(&mut w, s, pool);
+    }
+    let bytes = w.finish();
+    let digest = bytes.digest();
+    KC_BUS_BYTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(digest)
+        .or_insert_with(|| {
+            std::sync::Arc::new(bytes.as_bytes()[kc_shape::KC_SHAPE_DOMAIN.len()..].to_vec())
+        });
+    digest
+}
+
+/// ★ Item 3: per release entry, kept a process. A table whose shape is its release entry's
+/// (`(kind, width, height)` in the release shape table, [`super::lean_plan::ShapeTable::holds`])
+/// has the entry's DAG, so its tag-12 digest ([`table_in_digest`]) is the entry's (`irs`, by table
+/// and entry) and its fixed rows on a closed pool are the entry's on that pool (`fixed`, their
+/// digest by table, entry and pool identity, [`LfmBuilder::closed_pool_digest`]).
+#[derive(Default)]
+struct KcEntryCache {
+    irs: std::collections::HashMap<(usize, String, usize, usize), [u8; 32]>,
+    buses: std::collections::HashMap<([u8; 32], usize, String, usize, usize), [u8; 32]>,
+    fixed: std::collections::HashMap<([u8; 32], usize, String, usize, usize), [u8; 32]>,
+}
+
+static KC_ENTRY_CACHE: std::sync::LazyLock<std::sync::Mutex<KcEntryCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A table's fixed rows (its DAG constants' rows, [`super::KcRows::fixed`]) as the key names them:
+/// BLAKE3 of their list ([`put_row_list`] under tag 14). The digest and its rows go into
+/// [`KC_FIXED_ROWS`].
+pub(crate) fn fixed_rows_digest(rows: &[Option<u64>]) -> [u8; 32] {
+    let mut w = KeyW::new();
+    w.tag(14);
+    put_row_list(&mut w, rows);
+    let digest = w.finish().digest();
+    KC_FIXED_ROWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(digest)
+        .or_insert_with(|| std::sync::Arc::new(rows.to_vec()));
+    digest
+}
+
+/// A group's pooled-request rows ([`super::KcRows`]) in the key's grammar (tag 13): each table's
+/// fixed rows by digest ([`fixed_rows_digest`]), then the bus ids', the chain's and the codes'
+/// rows, each list its count, then each row a presence byte and the row.
+pub(crate) fn put_rows(w: &mut KeyW, rows: &super::KcRows) {
+    let fixed: Vec<[u8; 32]> = rows.fixed.iter().map(|r| fixed_rows_digest(r)).collect();
+    put_rows_keyed(w, &fixed, rows);
+}
+
+/// [`put_rows`] with the tables' fixed-rows digests given (`fixed`; `rows.fixed` unread).
+pub(crate) fn put_rows_keyed(w: &mut KeyW, fixed: &[[u8; 32]], rows: &super::KcRows) {
+    let list = put_row_list;
+    w.usize(fixed.len());
+    for digest in fixed {
+        w.bytes(digest);
+    }
+    for lists in [&rows.own, &rows.global, &rows.local] {
         w.usize(lists.len());
         lists.iter().for_each(|rs| list(w, rs));
     }
@@ -455,7 +537,13 @@ pub(crate) fn put_rows(w: &mut KeyW, rows: &super::KcRows) {
     w.usize(rows.codes.len());
     for (word, r) in &rows.codes {
         word.iter().for_each(|&lane| w.u64(lane));
-        row(w, r);
+        match *r {
+            None => w.bool(false),
+            Some(addr) => {
+                w.bool(true);
+                w.u64(addr);
+            }
+        }
     }
 }
 
@@ -472,11 +560,24 @@ pub(crate) fn decode_rows(section: &[u8]) -> Option<super::KcRows> {
             .map(|_| Some(if r.bool()? { Some(r.u64()?) } else { None }))
             .collect()
     }
+    // Each table's fixed rows from their digest (a digest no classifier took is refused).
+    let n = r.usize()?;
+    let fixed = (0..n)
+        .map(|_| {
+            let digest: [u8; 32] = r.bytes()?.try_into().ok()?;
+            let rows = KC_FIXED_ROWS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&digest)
+                .cloned()?;
+            Some(rows.to_vec())
+        })
+        .collect::<Option<Vec<_>>>()?;
     let mut lists = || -> Option<Vec<Vec<Option<u64>>>> {
         let n = r.usize()?;
         (0..n).map(|_| list(&mut r)).collect()
     };
-    let (fixed, own, global, local) = (lists()?, lists()?, lists()?, lists()?);
+    let (own, global, local) = (lists()?, lists()?, lists()?);
     let chain = list(&mut r)?;
     let n = r.usize()?;
     let codes = (0..n)
@@ -612,6 +713,11 @@ fn get_affine(r: &mut KeyR<'_>) -> Option<KeyAffine> {
 
 fn get_bus_list(r: &mut KeyR<'_>) -> Option<Vec<Vec<KeyShape>>> {
     let n = r.usize()?;
+    get_bus_list_of(r, n)
+}
+
+/// `n` buses of [`get_bus_list`]'s form, after its count.
+fn get_bus_list_of(r: &mut KeyR<'_>, n: usize) -> Option<Vec<Vec<KeyShape>>> {
     let mut buses = Vec::new();
     for _ in 0..n {
         let m = r.usize()?;
@@ -724,7 +830,21 @@ fn decode_buses_at(key: &[u8]) -> Option<(KcBusesIn, usize)> {
     if r.tag()? != 8 {
         return None;
     }
-    let own = get_bus_list(&mut r)?;
+    // Each table's own bus from its decisions' digest (a digest no classifier took is refused).
+    let n = r.usize()?;
+    let own = (0..n)
+        .map(|_| {
+            let digest: [u8; 32] = r.bytes()?.try_into().ok()?;
+            let bytes = KC_BUS_BYTES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&digest)
+                .cloned()?;
+            let mut br = KeyR::new(&bytes);
+            let bus = get_bus_list_of(&mut br, 1)?.pop()?;
+            br.done().then_some(bus)
+        })
+        .collect::<Option<Vec<_>>>()?;
     // Tag 9 (the entry transcript) follows.
     (r.tag()? == 9).then_some((KcBusesIn { local, own }, at + r.at()))
 }
@@ -905,11 +1025,27 @@ impl WhirBlockPlan {
         let tables = &self.groups[g];
         let refs = frame.airs.air_refs();
         // The shapes as the body takes them (`emit_leaf_group_inner`).
-        let (owned, from_table) = match s2::SHAPES.with(|s| s.get()) {
+        let release = s2::SHAPES.with(|s| s.get());
+        let (owned, from_table) = match release {
             Some(table) => (table.shapes_for(&refs, &frame.shapes, tables)?, true),
             None => (Shapes::build(&refs, &frame.shapes, tables)?, false),
         };
+        // Each table's release entry, when its shape is the entry's (the table by address: one
+        // kept a process per release and ELF): the key of its cached facts ([`KcEntryCache`]).
+        let entries: Vec<Option<(usize, String, usize, usize)>> = tables
+            .iter()
+            .map(|&t| {
+                let table = release?;
+                let name = refs[t].name();
+                let kind = name.split(['[', ':']).next().unwrap_or(name);
+                let (w, h) = frame.shapes[t];
+                table
+                    .holds(kind, w, h)
+                    .then(|| (core::ptr::from_ref(table) as usize, kind.to_string(), w, h))
+            })
+            .collect();
         let pool = |k: &[u64; 4]| b.pool_lookup(k);
+        let pool_id = b.closed_pool_digest();
         let mut w = KeyW::new();
         w.tag(1);
         w.tag(class as u8);
@@ -966,14 +1102,34 @@ impl WhirBlockPlan {
                 }
             }
         }
+        // Each table's own bus by its decisions' digest: an entry's (its bus the entry's) on this
+        // pool from the cache, else written and digested.
         w.tag(8);
         w.usize(owned.buses.len());
-        for (i, bus) in owned.buses.iter().enumerate() {
-            w.usize(bus.len());
-            for s in bus {
-                kc_shape::put_shape(&mut w, s, &pool);
+        {
+            let mut cache = KC_ENTRY_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (i, bus) in owned.buses.iter().enumerate() {
+                let key = pool_id
+                    .zip(entries.get(i).and_then(Option::as_ref))
+                    .filter(|(_, (_, kind, width, height))| {
+                        release.is_some_and(|t| t.holds_bus(kind, *width, *height))
+                    })
+                    .map(|(p, (at, kind, width, height))| (p, *at, kind.clone(), *width, *height));
+                let digest = match key.as_ref().and_then(|k| cache.buses.get(k)) {
+                    Some(digest) => *digest,
+                    None => {
+                        let digest = bus_bytes_digest(bus, &pool);
+                        if let Some(k) = key {
+                            cache.buses.insert(k, digest);
+                        }
+                        digest
+                    }
+                };
+                w.bytes(&digest);
+                kc_shape::affine_lanes(0, i as u32, bus, &mut lanes);
             }
-            kc_shape::affine_lanes(0, i as u32, bus, &mut lanes);
         }
         w.tag(9);
         front.front.transcript.kc_shape(&mut w);
@@ -985,8 +1141,22 @@ impl WhirBlockPlan {
         w.tag(12);
         let table_shapes = owned.table_shapes();
         w.usize(table_shapes.len());
-        for shape in &table_shapes {
-            w.bytes(&table_in_digest(shape));
+        {
+            let mut cache = KC_ENTRY_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (shape, entry) in table_shapes.iter().zip(&entries) {
+                let digest = match entry.as_ref().map(|e| (e, cache.irs.get(e).copied())) {
+                    Some((_, Some(digest))) => digest,
+                    Some((e, None)) => {
+                        let digest = table_in_digest(shape);
+                        cache.irs.insert(e.clone(), digest);
+                        digest
+                    }
+                    None => table_in_digest(shape),
+                };
+                w.bytes(&digest);
+            }
         }
         let irs_len = w.written() - irs_at;
         w.usize(irs_len);
@@ -1007,15 +1177,49 @@ impl WhirBlockPlan {
             config_in.planning.ladder(),
             self.ladder_cap(g),
         );
-        let Some(rows) = super::KcRows::of(b, &table_shapes, local, &runs, &totals) else {
+        let Some(rows) = super::KcRows::of(b, &table_shapes, local, &runs, &totals, false) else {
             return Ok(KcVerdict::NotEligible("an open pool"));
         };
         if let Err(why) = rows.admit() {
             return Ok(KcVerdict::NotEligible(why));
         }
+        // Each table's fixed rows by digest: an entry's on this pool from the cache, else taken
+        // from the pool (as `KcRows::of` takes them) and digested.
+        let fixed: Vec<[u8; 32]> = {
+            let mut cache = KC_ENTRY_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            table_shapes
+                .iter()
+                .zip(&entries)
+                .map(|(shape, entry)| {
+                    let key = pool_id
+                        .zip(entry.as_ref())
+                        .map(|(p, (at, kind, width, height))| {
+                            (p, *at, kind.clone(), *width, *height)
+                        });
+                    if let Some(digest) = key.as_ref().and_then(|k| cache.fixed.get(k)) {
+                        return *digest;
+                    }
+                    let rows: Vec<Option<u64>> = shape
+                        .ir
+                        .fixed_values()
+                        .map(|v| {
+                            b.closed_row(super::super::word::ext_word(v))
+                                .expect("a closed pool")
+                        })
+                        .collect();
+                    let digest = fixed_rows_digest(&rows);
+                    if let Some(k) = key {
+                        cache.fixed.insert(k, digest);
+                    }
+                    digest
+                })
+                .collect()
+        };
         let rows_at = w.written();
         w.tag(13);
-        put_rows(&mut w, &rows);
+        put_rows_keyed(&mut w, &fixed, &rows);
         let rows_len = w.written() - rows_at;
         w.usize(rows_len);
         let section = w.written();

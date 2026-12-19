@@ -1047,6 +1047,26 @@ impl LfmBuilder {
         self.index_closed_pool();
     }
 
+    /// The closed pool's identity while it is indexed ([`Self::closed_words`]): BLAKE3 of its
+    /// first address and its word at every address from there (the whole pool, word by address);
+    /// `None` without an index (an open pool, a sparse one, or one changed after the close).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn closed_pool_digest(&self) -> Option<[u8; 32]> {
+        if !self.pool_closed || self.closed_words.is_empty() {
+            return None;
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(b"KCPOOL01");
+        h.update(&self.closed_lo.to_le_bytes());
+        h.update(&(self.closed_words.len() as u64).to_le_bytes());
+        for word in &self.closed_words {
+            for lane in word {
+                h.update(&lane.to_le_bytes());
+            }
+        }
+        Some(*h.finalize().as_bytes())
+    }
+
     /// [`Self::closed_words`] from the pool: every word at its address, when the addresses are
     /// dense and each holds one word; else empty (every check then reads the pool).
     fn index_closed_pool(&mut self) {

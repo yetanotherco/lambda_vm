@@ -10298,13 +10298,16 @@ pub(crate) struct KcRows {
 impl KcRows {
     /// The rows of a group's requests on `b`'s pool: its tables `shapes`, its local classes, its
     /// opening's runs (their constants still undecided) and its ladders' counted slot counts
-    /// (`totals`, [`super::whir_batch::counted_totals`]). `None` under an open pool.
+    /// (`totals`, [`super::whir_batch::counted_totals`]). `None` under an open pool. Without
+    /// `with_fixed` the tables' DAG constants are left out (`fixed` empty: the classifier keys
+    /// them by digest, `kc::put_rows_keyed`).
     pub(crate) fn of(
         b: &LfmBuilder,
         shapes: &[TableShape<'_>],
         classes: Option<&GroupClasses>,
         runs: &[kc_body::stacked::RunPlan<FE>],
         totals: &[usize],
+        with_fixed: bool,
     ) -> Option<Self> {
         use super::word::{base_word, ext_word};
         b.closed_row(base_word(FE::zero()))?;
@@ -10315,7 +10318,7 @@ impl KcRows {
         // Tables of one DAG (same-kind slots) share their rows: compared value by value, cheaper
         // than a pool lookup per constant.
         let mut fixed: Vec<Vec<Option<u64>>> = Vec::with_capacity(shapes.len());
-        for (t, shape) in shapes.iter().enumerate() {
+        for (t, shape) in shapes.iter().enumerate().filter(|_| with_fixed) {
             let same = (0..t).find(|&u| shapes[u].ir.fixed_values().eq(shape.ir.fixed_values()));
             let rows = match same {
                 Some(u) => fixed[u].clone(),
@@ -10700,8 +10703,8 @@ fn emit_kc_group(
         planning.ladder(),
         cap,
     );
-    let rows =
-        KcRows::of(b, shapes, local, &opening.stacked.runs, &totals).filter(|r| r.admit().is_ok());
+    let rows = KcRows::of(b, shapes, local, &opening.stacked.runs, &totals, true)
+        .filter(|r| r.admit().is_ok());
     #[cfg(all(test, feature = "parallel"))]
     let rows = match &decoded {
         Some(d) => Some(d.rows.clone()),

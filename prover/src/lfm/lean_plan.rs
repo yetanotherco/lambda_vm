@@ -363,6 +363,21 @@ impl ShapeTable {
         })
     }
 
+    /// Whether this table holds the (kind, width, height) entry [`Self::shapes_for`] takes a
+    /// table's layout (its DAG included) from.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn holds(&self, kind: &str, width: usize, height: usize) -> bool {
+        self.shapes.contains_key(&(kind.to_string(), width, height))
+    }
+
+    /// Whether [`Self::shapes_for`] takes a table's bus shapes from its (kind, width, height)
+    /// entry too: an entry this table holds, of a kind that is not an instance kind (an instance
+    /// kind's buses are the table's own interactions).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn holds_bus(&self, kind: &str, width: usize, height: usize) -> bool {
+        !R2_INSTANCE_KINDS.contains(&kind) && self.holds(kind, width, height)
+    }
+
     /// Schedule v2 (test only): `tables`' shapes from this table, as [`Shapes::build`] gives them:
     /// each table's layout and buses from its (kind, width, height) entry; an instance kind's buses
     /// from the table's own interactions laid out on the entry's slots (as [`member`] does). A
