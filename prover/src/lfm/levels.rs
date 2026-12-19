@@ -5163,12 +5163,8 @@ fn tier_evaluated_last(
     if index < first + 2 {
         return Err("an evaluated tier chain states a closing level below its last".into());
     }
-    let below = tier_closing_artifacts(
-        &entry.last,
-        entry.last_roots.clone(),
-        last_level,
-        index - 1,
-    )?;
+    let below =
+        tier_closing_artifacts(&entry.last, entry.last_roots.clone(), last_level, index - 1)?;
     if below.program_id != entry.upper_ids[index - first - 2] {
         return Err(
             "the tier entry's level below the last is not the one its shape and roots give: \
