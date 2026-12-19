@@ -2012,6 +2012,7 @@ pub fn w_range_tier_build(
     rows: Option<&WRows<'_>>,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     use crate::lfm::cluster_levels::{WList, w_release_join, w_release_wrap, w_rule};
+    w_release_reads_no_list()?;
     crate::lfm::cluster_levels::set_w_release();
     use crate::lfm::designb_tier::{TierFile, tier_bytes};
     use crate::lfm::levels_file::BlockLevelsFile;
@@ -2227,6 +2228,19 @@ pub struct WRows<'a> {
     pub step: usize,
 }
 
+/// A W release build makes its list: a W list set in the environment would pad its leaves to that
+/// list's tiers (the levels' least-cover rule), so it is refused by name.
+fn w_release_reads_no_list() -> Result<(), String> {
+    if std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_some() {
+        return Err(
+            "a W release builds its own list, its leaves on their own tiers: unset \
+             LAMBDA_DESIGNB_W_LIST (refused)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// The workers a release build runs its builds on: a quarter of this process's cores.
 fn release_workers() -> usize {
     std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).max(1))
@@ -2397,6 +2411,7 @@ pub fn w_leaf_tiers_of_rows(
     lines: &str,
 ) -> Result<Vec<Result<(u64, String), String>>, String> {
     use crate::lfm::designb_tier::{level1_tier, tier_bytes, tier_rows};
+    w_release_reads_no_list()?;
     crate::lfm::cluster_levels::set_w_release();
     let (plan, _, _) = crate::lfm::cluster_levels::w_release_anchor(elf, anchor, topology, key)?;
     let rows: Vec<_> = lines
