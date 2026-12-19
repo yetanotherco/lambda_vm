@@ -9442,6 +9442,9 @@ pub enum CosetDecline {
     Openings,
     /// The coset openings and the card re-encode: the host does it.
     Everything,
+    /// The coset openings and the card's re-encode of every stack at once: the card re-encodes
+    /// one stack at a time (a card with room for one codeword, not all).
+    AllAtOnce,
 }
 
 /// Test only: [`CosetDecline`] as a `u8` (0 off, 1 openings, 2 everything).
@@ -9455,8 +9458,22 @@ fn coset_decline() -> CosetDecline {
     match test_setting!(DECLINE_FOR_TEST.load(Ordering::Relaxed), 0) {
         1 => CosetDecline::Openings,
         2 => CosetDecline::Everything,
+        3 => CosetDecline::AllAtOnce,
         _ => CosetDecline::Off,
     }
+}
+
+/// Whether a test asked the card to decline re-encoding every stack of a tree at once
+/// ([`CosetDecline::AllAtOnce`]).
+#[cfg(feature = "cuda")]
+pub(crate) fn declines_all_at_once() -> bool {
+    coset_decline() == CosetDecline::AllAtOnce
+}
+
+/// No device: nothing to decline.
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn declines_all_at_once() -> bool {
+    false
 }
 
 /// Puts the previous [`CosetDecline`] back when dropped, so a test that
@@ -9484,6 +9501,7 @@ fn store_coset_decline(mode: CosetDecline) {
         CosetDecline::Off => 0,
         CosetDecline::Openings => 1,
         CosetDecline::Everything => 2,
+        CosetDecline::AllAtOnce => 3,
     };
     DECLINE_FOR_TEST.store(raw, Ordering::Relaxed);
 }
