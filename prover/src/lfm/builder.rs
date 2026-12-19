@@ -310,6 +310,10 @@ pub struct LfmBuilder {
     /// Rule 2 of the closed level 1 ([`Self::close_pool`]): past the release constants, a
     /// constant the pool lacks is a fresh row (a literal slot), never interned.
     pool_closed: bool,
+    /// While an admitted K / C body runs: each code constant's canonical word and its row as the
+    /// body's key decides it, ascending by word ([`Self::set_kc_codes`]); the body's code requests
+    /// read these, none the pool.
+    kc_codes: Option<Vec<([u64; 4], u64)>>,
 }
 
 /// Census: one constant request, its caller, its canonical word and whether it made a row.
@@ -764,6 +768,49 @@ impl LfmBuilder {
         self.const_pool.insert(key, out);
         self.const_addrs.insert(out.0);
         out
+    }
+
+    /// Set the code constants' rows an admitted K / C body takes ([`Self::kc_codes`]; `None`
+    /// outside such a body), returning the previous setting.
+    pub(crate) fn set_kc_codes(
+        &mut self,
+        rows: Option<Vec<([u64; 4], u64)>>,
+    ) -> Option<Vec<([u64; 4], u64)>> {
+        core::mem::replace(&mut self.kc_codes, rows)
+    }
+
+    /// The decided row of the code constant `value` inside an admitted K / C body (`None`
+    /// outside one). A code constant the catalog lacks is an internal error there: the admission
+    /// held every catalog word in the closed prologue, so the body cannot fall back to the pool.
+    pub(crate) fn kc_code_row(&self, value: LfmWord) -> Option<u64> {
+        let rows = self.kc_codes.as_ref()?;
+        let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
+        let at = rows
+            .binary_search_by(|(word, _)| word.cmp(&key))
+            .unwrap_or_else(|_| panic!("a code constant {key:?} outside its key's catalog"));
+        Some(rows[at].1)
+    }
+
+    /// A K / C body's decided release row ([`kc_body::ConstUse::Release`]): `addr`, checked to be
+    /// the pool's row of `value` (a mismatch is an internal error, never an accepted program; a
+    /// lacked value makes no fresh row here). Only over a closed pool. The census sees the request
+    /// as the pool hit it is.
+    #[track_caller]
+    pub(crate) fn release_row(&mut self, addr: u64, value: LfmWord) -> Addr {
+        #[cfg(test)]
+        census_hook::lit_site(std::panic::Location::caller(), 0);
+        let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
+        assert!(self.pool_closed, "a release row over an open pool");
+        assert_eq!(
+            self.const_pool.get(&key),
+            Some(&Addr(addr)),
+            "a pooled request resolved off its decision (release row)"
+        );
+        #[cfg(test)]
+        const_log(key, false);
+        #[cfg(test)]
+        census_hook::branch("pool", true);
+        Addr(addr)
     }
 
     #[track_caller]

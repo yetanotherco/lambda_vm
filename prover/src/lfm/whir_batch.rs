@@ -252,6 +252,25 @@ pub(crate) fn emit_ladders(
     kc_body::ladder::emit_ladders(b, transcript, &plan, bus_outputs, gkr)
 }
 
+/// Each counted bin's slot count (its steps and inert slots) of `plans`' ladders under `form` and
+/// `cap` ([`ladder_plan`]): what fixes the counted form's code constants
+/// ([`super::whir_block::kc_code_words`]).
+pub(crate) fn counted_totals(
+    plans: &[&ArguePlan],
+    form: GkrLadder,
+    cap: Option<usize>,
+) -> Vec<usize> {
+    plans
+        .iter()
+        .flat_map(|plan| {
+            ladder_plan(plan, form, cap)
+                .bins
+                .into_iter()
+                .filter_map(|bin| bin.counted.map(|(dead, _)| bin.schedule.len() + dead))
+        })
+        .collect()
+}
+
 /// The ladders' plan ([`kc_body::ladder::LadderPlan`]): each bin's trees, their input
 /// variables and the host's step schedule (from the heights and the format alone), the bounded
 /// form's inert slots and live count, and each table's trees.
