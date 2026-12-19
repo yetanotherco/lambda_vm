@@ -578,6 +578,35 @@ fn main() {
                 }
             }
         }
+        Some("wraptier") => {
+            // `lean_plan wraptier <verifier key> <elf> <topology> <anchor> <compression> <leaves>
+            // [<joins>]`: design W's census (E1): each leaf tier's closing wrap (level 2), then
+            // each join line's level-3 join over two wraps and its chain (a change-U build,
+            // feature tier-key). <anchor>: a published range proof or a block input.
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let anchor = std::fs::read(&args[5]).expect("the anchor reads");
+            let leaves = std::fs::read_to_string(&args[7]).expect("the leaves read");
+            let joins = args
+                .get(8)
+                .map(|p| std::fs::read_to_string(p).expect("the joins read"))
+                .unwrap_or_default();
+            if let Err(e) = lean_plan::wrap_tier_census(
+                &elf,
+                &anchor,
+                std::path::Path::new(&args[4]),
+                args[6].parse().expect("a compression code"),
+                &leaves,
+                &joins,
+                &vk,
+            ) {
+                eprintln!("wraptier: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("rangeceilrows") => {
             // `lean_plan rangeceilrows <rungs> <step> <rows file>`: the ceiling candidates (rows by
             // chip, one a line) of the join rows in <rows file> (one `a,b,..` a line).

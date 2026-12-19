@@ -3233,6 +3233,216 @@ fn anchor_plan(
     ))
 }
 
+/// ★ Design B two cards, design W's census (E1, a tool; nothing proved): the plan of `anchor`, a
+/// published range proof (its statement and leaf map) or else a block input under `topology`
+/// ([`anchor_plan`]). The census reads the plan's round form, leaf layout and lean-tail rule.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn wrap_census_plan(
+    elf: &[u8],
+    anchor: &[u8],
+    topology: &std::path::Path,
+    key: &super::verifier_key::VerifierKey,
+) -> Result<WhirBlockPlan, String> {
+    let Ok((compression, file)) =
+        super::levels_file::BlockLevelsFile::from_range_published(anchor, None)
+    else {
+        return anchor_plan(elf, anchor, topology, key).map(|(plan, _)| plan);
+    };
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    crate::zf_format::ZfFormat::install(format.zf)?;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    let statement = file.statement.view();
+    let body = compression_file_parts(
+        &file.last_level,
+        compression,
+        CLUSTER_COMPRESSION_FILE_VERSION,
+    )?;
+    let mut body = Reader::new(body);
+    let size = body.length(statement.groups.len())?;
+    let map = LeafMap::decode(body.take(size)?, statement.groups.len())?;
+    cluster_plan_from(
+        elf.into(),
+        &opts,
+        &format,
+        statement,
+        super::whir_block::PreparedRootsFrom::Verifier(key.read_mode()),
+        Some(&map),
+    )
+}
+
+/// What [`wrap_census`] builds: a range leaf rebuilt from its rows and the closing wrap above it.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) struct WrapCensus {
+    /// The rebuilt leaf's tier (the census compares it with the corpus census's).
+    pub(crate) leaf_tier: super::route2_key::LastShape,
+    /// The wrap level's artifacts, without columns.
+    pub(crate) wrap: WlfmArtifacts,
+    /// The wrap program's rows by chip.
+    pub(crate) wrap_rows: [usize; super::compiler::NUM_CHIPS],
+    /// The wrap program's emission and compile, then its admitted host build (the release entry).
+    pub(crate) emit_s: f64,
+    pub(crate) build_s: f64,
+    /// The wrap level's opening chains ([`levels::chain_census`]).
+    pub(crate) chains: String,
+}
+
+/// ★ Design W's census (E1): the range leaf of real rows by chip `rows` on `plan` (its shape-only
+/// build, as the corpus census builds a leaf) and the closing wrap above it: level 2 over that one
+/// leaf as a tier chain's level 2 ([`levels::next_program`], admitted and built on the host as
+/// [`levels::tier_chain_from`] builds each level).
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn wrap_census(
+    plan: &WhirBlockPlan,
+    compression: ProofCompression,
+    rows: [usize; super::compiler::NUM_CHIPS],
+) -> Result<WrapCensus, String> {
+    let width = super::compiler::emit_rows(&[], 0, 0)
+        .into_array()
+        .map(|b| b.width);
+    let leaf_rows = super::wlfm::ProgramRows {
+        greedy_lean_tail: plan.greedy_lean_tail,
+        lean_tail: levels::level_lean_tail(1),
+        real: rows,
+        width,
+    };
+    let rounds = level_rounds(plan);
+    let bounds = cluster_bounds(plan)?;
+    let leaf = levels::build_level_shape(
+        &leaf_rows,
+        rounds,
+        (LevelStop::DEFAULT, 1),
+        LastLevel::pinned(),
+        Some(bounds.leaves[0]),
+    )?;
+    let leaf_tier = super::designb_tier::level1_tier(&leaf.artifacts);
+    let child = leaf_child(plan, &leaf);
+    let (stop, last) = (compression.stop(), compression.last());
+    let t = Instant::now();
+    let (program, _) = levels::next_program(&child, 2, plan.greedy_lean_tail)?;
+    let wrap_rows = super::wlfm::ProgramRows::of(&program).real;
+    let emit_s = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let level = levels::build_level_admitting(
+        program,
+        rounds,
+        (stop, 2),
+        last,
+        levels::ChainKind::after(&child.artifacts),
+    )?;
+    let build_s = t.elapsed().as_secs_f64();
+    let chains = levels::chain_census(&level.build.artifacts)?;
+    Ok(WrapCensus {
+        leaf_tier,
+        wrap: level.build.artifacts.without_columns(),
+        wrap_rows,
+        emit_s,
+        build_s,
+        chains,
+    })
+}
+
+/// One level of [`wrap_join_census`]'s chain.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) struct WrapJoinLevel {
+    pub(crate) index: usize,
+    pub(crate) prep: WlfmPrep,
+    pub(crate) rows: [usize; super::compiler::NUM_CHIPS],
+    pub(crate) tier: super::route2_key::LastShape,
+    pub(crate) chains: String,
+    pub(crate) secs: f64,
+}
+
+/// ★ Design W's census (E1): the level-3 join over the closing wraps `wraps` (leaf order) and the
+/// chain above it to its last level. MODEL of design W's join: each wrap verified by a plain
+/// W-leg with its roots and identity as constants (design W's catalog legs hint them and add each
+/// wrap's membership path: a few compressions a leg), the block's words bound and the bus closed
+/// as the range join binds them, then each wrap's carried words (its leaf's columns digest and
+/// identity) republished in leaf order.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn wrap_join_census(
+    plan: &WhirBlockPlan,
+    compression: ProofCompression,
+    wraps: &[&WlfmArtifacts],
+) -> Result<Vec<WrapJoinLevel>, String> {
+    let layout = plan.child_layout();
+    let n = layout.total();
+    let words = n + DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS;
+    let children: Vec<WlfmChild> = wraps
+        .iter()
+        .map(|a| WlfmChild {
+            artifacts: a.without_columns(),
+            num_public_words: words,
+            cap_mux: plan.cap_mux(),
+        })
+        .collect();
+    let rounds = level_rounds(plan);
+    let (stop, last) = (compression.stop(), compression.last());
+    let t = Instant::now();
+    let b = wlfm_leg_builder().with_cap_mux(CapMux::Packed);
+    let mut b = if children.iter().all(|c| c.artifacts.bound.is_some())
+        && levels::level1_witness_mult_on()
+    {
+        b.with_witness_mult()
+    } else {
+        b
+    };
+    let mut legs = Vec::with_capacity(children.len());
+    let mut carried = Vec::with_capacity(children.len());
+    for child in &children {
+        let arena = b.declare_arena(0);
+        let mut leg = emit_wlfm_leg(&mut b, child, arena)?;
+        carried.push(leg.publics.split_off(n));
+        legs.push(leg);
+    }
+    bind_and_publish(&mut b, &legs, &layout, true);
+    for words in &carried {
+        for w in words {
+            let packed = b.pack_word([w.lanes[0], w.lanes[1], w.lanes[2], w.lanes[3]]);
+            b.public(packed);
+        }
+    }
+    let program = finish_program(b)?;
+    let mut out = Vec::new();
+    let mut level = levels::build_level_admitting(
+        program,
+        rounds,
+        (stop, 3),
+        last,
+        levels::ChainKind::after(&children[0].artifacts),
+    )?;
+    // The join's words: the top's, then each leaf's columns digest and identity.
+    let join_words = plan.top_layout().total()
+        + (DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS) * children.len();
+    for index in 3..=levels::MAX_LEVELS {
+        let a = &level.build.artifacts;
+        out.push(WrapJoinLevel {
+            index,
+            prep: a.prep,
+            rows: super::wlfm::ProgramRows::of(&level.program).real,
+            tier: super::designb_tier::level1_tier(a),
+            chains: levels::chain_census(a)?,
+            secs: t.elapsed().as_secs_f64(),
+        });
+        if !levels::level_goes_on(stop, index, &level.build) {
+            return Ok(out);
+        }
+        let child = WlfmChild {
+            artifacts: a.without_columns(),
+            num_public_words: join_words,
+            cap_mux: plan.cap_mux(),
+        };
+        let (program, _) = levels::next_program(&child, index + 1, plan.greedy_lean_tail)?;
+        level = levels::build_level_admitting(
+            program,
+            rounds,
+            (stop, index + 1),
+            last,
+            levels::ChainKind::after(&child.artifacts),
+        )?;
+    }
+    Err(format!("the wrap join has no last level in {}", levels::MAX_LEVELS))
+}
+
 #[cfg(test)]
 thread_local! {
     /// Join chains this thread derived for the verifier.

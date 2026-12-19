@@ -2672,6 +2672,12 @@ fn levels_split_acts() -> bool {
         && multilinear::gpu::two_card_split_ready()
 }
 
+/// [`level_more`] for design W's census (E1, a tool): whether a chain goes on past `last`.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn level_goes_on(stop: LevelStop, count: usize, last: &WlfmBuild) -> bool {
+    level_more(stop, count, last)
+}
+
 /// Whether a chain whose last level (its `count`-th) built `last` goes on.
 fn level_more(stop: LevelStop, count: usize, last: &WlfmBuild) -> bool {
     match stop {

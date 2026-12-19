@@ -2176,6 +2176,143 @@ pub fn range_join_tier_of_rows(
     Ok((tier_rows(&tier), hex, file))
 }
 
+/// ★ Design B two cards, design W's census (E1, a tool; nothing proved): each leaf line of
+/// `leaves` (`<tag> <tier hex>/<lfm needs>/<lean needs>/<rounds>`, the corpus census's
+/// `leaf<k>=` value) rebuilt from its real rows by chip (the needs: every LFM chip's and every
+/// lean chip's rows) on the plan of `anchor`, and the closing wrap above it (level 2,
+/// [`crate::lfm::cluster_levels::wrap_census`]); then each join line of `joins` (`<tag> <tag>`):
+/// the level-3 join over those two wraps and the chain above it
+/// ([`crate::lfm::cluster_levels::wrap_join_census`]). Prints one line a leaf and a join.
+#[cfg(not(feature = "blake2b-320"))]
+pub fn wrap_tier_census(
+    elf: &[u8],
+    anchor: &[u8],
+    topology: &std::path::Path,
+    code: u8,
+    leaves: &str,
+    joins: &str,
+    key: &crate::lfm::verifier_key::VerifierKey,
+) -> Result<(), String> {
+    use crate::lfm::designb_tier::{tier_bytes, tier_rows};
+    let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
+    let t = Instant::now();
+    let plan = crate::lfm::cluster_levels::wrap_census_plan(elf, anchor, topology, key)?;
+    println!(
+        "WRAPPLAN s={:.2} child_words={} top_words={} greedy_lean_tail={}",
+        t.elapsed().as_secs_f64(),
+        plan.child_layout().total(),
+        plan.top_layout().total(),
+        plan.greedy_lean_tail
+    );
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let list = |v: &[usize]| {
+        v.iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut wraps: HashMap<String, crate::lfm::wlfm::WlfmArtifacts> = HashMap::new();
+    let mut lines: HashMap<String, String> = HashMap::new();
+    for line in leaves.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (tag, v) = line.split_once(' ').ok_or("a leaf line: <tag> <value>")?;
+        lines.insert(tag.to_string(), v.to_string());
+    }
+    let build = |tag: &str,
+                     wraps: &mut HashMap<String, crate::lfm::wlfm::WlfmArtifacts>|
+     -> Result<(), String> {
+        if wraps.contains_key(tag) {
+            return Ok(());
+        }
+        let v = lines.get(tag).ok_or_else(|| format!("no leaf line {tag}"))?;
+        let parts: Vec<&str> = v.split('/').collect();
+        if parts.len() != 4 {
+            return Err(format!("leaf {tag}: <hex>/<lfm>/<lean>/<rounds>"));
+        }
+        let nums = |s: &str| -> Result<Vec<usize>, String> {
+            s.split(',')
+                .map(|x| x.parse::<usize>().map_err(|e| format!("leaf {tag}: {e}")))
+                .collect()
+        };
+        let (lfm, lean) = (nums(parts[1])?, nums(parts[2])?);
+        if lfm.len() != 9 || lean.len() != 7 {
+            return Err(format!("leaf {tag}: 9 LFM needs and 7 lean needs"));
+        }
+        // Every LFM chip's rows (the ninth need is the fixed range group's), then B3L, MUX, CAP,
+        // CAP_READ and B2L (the lean needs' heads, muxes, caps and cap reads).
+        let mut rows = [0usize; crate::lfm::compiler::NUM_CHIPS];
+        rows[..8].copy_from_slice(&lfm[..8]);
+        rows[8..12].copy_from_slice(&lean[1..5]);
+        let t = Instant::now();
+        let w = crate::lfm::cluster_levels::wrap_census(&plan, compression, rows)?;
+        let leaf_ok = hex(&tier_bytes(&w.leaf_tier)) == parts[0];
+        let wt = crate::lfm::designb_tier::level1_tier(&w.wrap);
+        println!(
+            "WRAPTIER {tag} leaf_ok={leaf_ok} leaf_tier_rows={} wrap_tier_rows={} prep={:?} \
+             emit_s={:.2} build_s={:.2} s={:.2} wrap_rows={} chains=[{}] wrap={}",
+            tier_rows(&w.leaf_tier),
+            tier_rows(&wt),
+            w.wrap.prep,
+            w.emit_s,
+            w.build_s,
+            t.elapsed().as_secs_f64(),
+            list(&w.wrap_rows),
+            w.chains,
+            hex(&tier_bytes(&wt)),
+        );
+        wraps.insert(tag.to_string(), w.wrap);
+        Ok(())
+    };
+    let mut leaf_tags: Vec<&String> = lines.keys().collect();
+    leaf_tags.sort();
+    if joins.trim().is_empty() {
+        for tag in leaf_tags {
+            if let Err(e) = build(tag, &mut wraps) {
+                println!("WRAPTIER {tag} ERROR {e}");
+            }
+        }
+        return Ok(());
+    }
+    for line in joins.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let tags: Vec<&str> = line.split_whitespace().collect();
+        let r = (|| {
+            for tag in &tags {
+                build(tag, &mut wraps)?;
+            }
+            let ws: Vec<&crate::lfm::wlfm::WlfmArtifacts> =
+                tags.iter().map(|t| &wraps[*t]).collect();
+            crate::lfm::cluster_levels::wrap_join_census(&plan, compression, &ws)
+        })();
+        match r {
+            Ok(levels) => {
+                let last = levels.last().ok_or("no level")?;
+                let detail = levels
+                    .iter()
+                    .map(|l| {
+                        format!(
+                            "L{}:{:?}:rows={}:tier_rows={}:chains=[{}]:t={:.2}",
+                            l.index,
+                            l.prep,
+                            list(&l.rows),
+                            tier_rows(&l.tier),
+                            l.chains,
+                            l.secs
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!(
+                    "WRAPJOIN {} levels={} last_prep={:?} {detail}",
+                    tags.join(","),
+                    last.index,
+                    last.prep
+                );
+            }
+            Err(e) => println!("WRAPJOIN {} ERROR {e}", tags.join(",")),
+        }
+    }
+    Ok(())
+}
+
 /// ★ A COVERAGE-ONLY range tier file (never pinned, never a release file): the join tiers `tiers`
 /// (hex, [`range_census_line`]'s `tier=`) as entries whose chains are placeholders, for the
 /// census's cover check alone (the prover's and verifier's cover reads the entries' join tiers;
