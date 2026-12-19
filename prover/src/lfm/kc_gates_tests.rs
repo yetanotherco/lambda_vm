@@ -136,11 +136,21 @@ fn kc_body_crate_gates() {
 /// never the builder or instance data), so the length carries nothing the body did not hold and
 /// nothing but wires flows back; the arena cursor is the builder's own opaque type, advanced by
 /// the count the body passed (an out-parameter of an opaque type is as opaque as its return).
-const KCBUILD_EXCEPTIONS: [&str; 4] = [
+///
+/// `piece` (generic, a callback, a generic return) hands the body nothing it did not hold: the
+/// callback is the body itself, called with the builder (whose operations these rules hold) and
+/// the ports the body built (unchanged); the return is the body's own output or, replayed, the
+/// template's out-wires rebuilt by the body crate's [`kc_body::piece::PieceOut::take`] in the
+/// shape the body's own output had (opaque wires and the structure words a record of the same
+/// key wrote). The type parameter is bound to `PieceOut`, a carrier trait (below).
+const KCBUILD_EXCEPTIONS: [&str; 7] = [
     "hint_run: -> Vec<Self::Ext>",
     "bit_dec: -> Vec<Self::Bit>",
     "hint_run: at: &mut Self::Cursor",
     "hint_word: at: &mut Self::Cursor",
+    "piece: <generic>",
+    "piece: body: impl FnOnce(&mut Self, &piece::Ports<Self>) -> O",
+    "piece: -> O",
 ];
 
 /// The transcript's: every operation takes the builder it emits through (`b: &mut B`, whose own
@@ -199,6 +209,7 @@ fn op_violations(ops: &[String], exceptions: &[&str]) -> Vec<String> {
         if line["fn ".len()..]
             .trim_start_matches(name)
             .starts_with('<')
+            && !exceptions.contains(&format!("{name}: <generic>").as_str())
         {
             bad.push(format!("generic operation: {line}"));
         }
@@ -233,7 +244,7 @@ fn op_violations(ops: &[String], exceptions: &[&str]) -> Vec<String> {
             let callback = ["impl ", "dyn ", "Fn(", "FnMut(", "FnOnce("]
                 .iter()
                 .any(|c| ty.contains(c));
-            if callback {
+            if callback && !named {
                 bad.push(format!("callback parameter `{param}`: {line}"));
             } else if ty.contains("&mut") && !named && param != "b: &mut B" {
                 bad.push(format!("out-parameter `{param}`: {line}"));
@@ -327,11 +338,42 @@ fn kc_gate_rejects_readable_channels() {
     );
 }
 
+/// The piece op passes only under its three names: without them it is refused as a generic
+/// operation, a callback parameter and a non-opaque return.
+#[test]
+fn kc_gate_refuses_an_unnamed_piece() {
+    let lib = &sources()
+        .into_iter()
+        .find(|(n, _)| n == "lib.rs")
+        .unwrap()
+        .1;
+    let ops = trait_ops(lib, "pub trait KcBuild");
+    let piece: Vec<String> = ops
+        .iter()
+        .filter(|o| o.starts_with("fn piece<"))
+        .cloned()
+        .collect();
+    assert_eq!(piece.len(), 1, "{ops:?}");
+    assert!(op_violations(&piece, &KCBUILD_EXCEPTIONS).is_empty());
+    let bare = op_violations(&piece, &[]);
+    assert_eq!(bare.len(), 3, "{bare:?}");
+    for want in ["generic operation", "callback parameter", "returns `O`"] {
+        assert!(bare.iter().any(|b| b.starts_with(want)), "{want}: {bare:?}");
+    }
+}
+
 /// The crate's traits by role. The builder and the transcript follow [`op_violations`]; an input
 /// trait ([`INPUT_TRAITS`]: the shapes the host hands in) takes `&self` and never names the
 /// builder; every other trait is a probe and follows [`probe_violations`]. A trait in none of the
 /// lists fails [`kc_traits_are_classified`]: a new trait is classified before it lands.
 const BUILDER_TRAITS: [&str; 2] = ["KcBuild", "Transcript"];
+/// A carrier moves wires across a piece boundary and nothing else: exactly `put` (its wires and
+/// structure words appended) and `take` (rebuilt from them).
+const CARRIER_TRAITS: [&str; 1] = ["PieceOut"];
+const CARRIER_OPS: [&str; 2] = [
+    "fn put(&self, w: &mut Wires<B>)",
+    "fn take(w: &mut Wires<B>) -> Self",
+];
 const INPUT_TRAITS: [&str; 3] = ["TableIn", "BusIn", "AffineIn"];
 const PROBE_TRAITS: [&str; 3] = ["ArgueProbe", "ChainProbe", "BodyProbe"];
 
@@ -476,6 +518,14 @@ fn trait_role_violations(srcs: &[(String, String)]) -> Vec<String> {
                     .into_iter()
                     .map(|v| format!("{file} {name}: {v}")),
             );
+        } else if CARRIER_TRAITS.contains(&name.as_str()) {
+            for op in trait_ops(src, &header) {
+                if !CARRIER_OPS.contains(&op.as_str()) {
+                    bad.push(format!(
+                        "{file} {name}: a carrier op other than put / take: {op}"
+                    ));
+                }
+            }
         } else if !BUILDER_TRAITS.contains(&name.as_str()) {
             bad.push(format!(
                 "{file}: trait `{name}` has no role (builder, input or probe)"
@@ -497,6 +547,7 @@ fn kc_traits_are_classified() {
         .iter()
         .chain(&INPUT_TRAITS)
         .chain(&BUILDER_TRAITS)
+        .chain(&CARRIER_TRAITS)
     {
         assert!(
             found.iter().any(|f| f == name),
@@ -1144,8 +1195,14 @@ fn kc_code_catalog_is_released() {
         .collect();
     let catalog = kc_code_catalog();
     assert!(catalog.len() >= 16, "the catalog: {}", catalog.len());
-    assert!(catalog.windows(2).all(|w| w[0] < w[1]), "ascending, distinct");
+    assert!(
+        catalog.windows(2).all(|w| w[0] < w[1]),
+        "ascending, distinct"
+    );
     for w in catalog {
-        assert!(release.contains(w), "a code constant {w:?} is not a release constant");
+        assert!(
+            release.contains(w),
+            "a code constant {w:?} is not a release constant"
+        );
     }
 }

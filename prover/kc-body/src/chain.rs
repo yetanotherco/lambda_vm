@@ -7,8 +7,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::open::{
-    BlockValues, CapCells, CapMode, JointLeaf, QueryOpening, RootLanes, TreeAuth, words,
+    BlockValues, CapCells, CapMode, JointLeaf, QueryOpening, RootLanes, Siblings, TreeAuth, words,
 };
+use crate::piece::{OutExt, PieceKey, Ports};
 use crate::tr::Transcript;
 use crate::{Code, ConstUse, KcBuild};
 
@@ -531,39 +532,111 @@ fn open_and_fold<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
         Vec::new()
     };
     let prepared = crate::fold::prepare_lean_alphas(b, alphas);
+    let key = query_body_key(plan, r, joint, eqs.len(), alphas.len());
     for (q, bits) in queries.into_iter().enumerate() {
         let walk: &[B::Bit] = if rp.reversed_walk { &walks[q] } else { &bits };
         let blocks = &round.current[q * trees..(q + 1) * trees];
+        // The query body: every tree's opening, the block folded. A piece: its ports are the
+        // bits, each tree's block, path and authentication, the eqs and the prepared alphas.
+        let mut ports = Ports::<B>::new();
+        ports.bit_run(&bits);
         for (p, current) in blocks.iter().enumerate() {
-            probe.step(
-                b,
-                Step::Opening {
-                    round: r,
-                    query: q,
-                    tree: p,
-                },
-            );
-            match &plan.joint {
-                Some(leaf) if joint => current_trees[p].verify_joint_opening(
-                    b,
-                    current.values,
-                    leaf,
-                    walk,
-                    current.siblings,
-                ),
-                _ => current_trees[p].verify_opening(
-                    b,
-                    current.values,
-                    walk,
-                    current.siblings,
-                    plan.ext_degree,
-                ),
+            match current.values {
+                BlockValues::Base(v) => {
+                    ports.tag(0);
+                    ports.felt_run(v);
+                }
+                BlockValues::Ext(v) => {
+                    ports.tag(1);
+                    ports.ext_run(v);
+                }
             }
+            let Siblings::Child(sib) = current.siblings;
+            ports.digest_run(sib);
+            current_trees[p].put_ports(&mut ports);
         }
-        probe.step(b, Step::Fold { round: r, query: q });
-        let block = folded_block(b, blocks, eqs);
-        let folded = fold_at(b, &block, &bits, consts, plan.one, &prepared);
+        ports.ext_run(eqs);
+        ports.ext_run(&prepared.0);
+        ports.felt_run(&[prepared.1]);
+        let OutExt(folded) = b.piece(&key, &ports, |b, _| {
+            for (p, current) in blocks.iter().enumerate() {
+                probe.step(
+                    b,
+                    Step::Opening {
+                        round: r,
+                        query: q,
+                        tree: p,
+                    },
+                );
+                match &plan.joint {
+                    Some(leaf) if joint => current_trees[p].verify_joint_opening(
+                        b,
+                        current.values,
+                        leaf,
+                        walk,
+                        current.siblings,
+                    ),
+                    _ => current_trees[p].verify_opening(
+                        b,
+                        current.values,
+                        walk,
+                        current.siblings,
+                        plan.ext_degree,
+                    ),
+                }
+            }
+            probe.step(b, Step::Fold { round: r, query: q });
+            let block = folded_block(b, blocks, eqs);
+            OutExt(fold_at(b, &block, &bits, consts, plan.one, &prepared))
+        });
         each(b, bits, folded);
+    }
+}
+
+/// Round `r`'s query-body key: every plan field the body reads (the round's walk, the trees'
+/// count and cap, the joint leaf, the leaf hashing, the eq and alpha counts) and its pooled
+/// constants (fold factors and strides, `1`).
+fn query_body_key<L: Copy>(
+    plan: &ChainPlan<L>,
+    r: usize,
+    joint: bool,
+    eqs: usize,
+    alphas: usize,
+) -> PieceKey<L> {
+    let rp = &plan.rounds[r];
+    let consts = &plan.consts[r];
+    let mut words = vec![
+        r as u64,
+        rp.k as u64,
+        rp.depth as u64,
+        rp.trees as u64,
+        rp.cap as u64,
+        u64::from(rp.reversed_walk),
+        plan.ext_degree as u64,
+        plan.cap_mode as u64,
+        eqs as u64,
+        alphas as u64,
+        consts.fold_factors.len() as u64,
+        consts.fold_strides.len() as u64,
+    ];
+    match &plan.joint {
+        Some(leaf) if joint => {
+            words.extend([1, leaf.blocks as u64, leaf.per_block as u64]);
+            words.extend(leaf.midstate.iter().map(|&w| u64::from(w)));
+        }
+        _ => words.push(0),
+    }
+    let lits = consts
+        .fold_factors
+        .iter()
+        .chain(&consts.fold_strides)
+        .copied()
+        .chain(core::iter::once(plan.one))
+        .collect();
+    PieceKey {
+        label: "query_body",
+        words,
+        lits,
     }
 }
 

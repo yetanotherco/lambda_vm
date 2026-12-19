@@ -305,7 +305,13 @@ pub struct LfmBuilder {
     /// body's key decides it, ascending by word ([`Self::set_kc_codes`]); the body's code requests
     /// read these, none the pool.
     kc_codes: Option<Vec<([u64; 4], u64)>>,
+    /// The body crate's pieces ([`kc_piece`]): `None` runs every piece's body as today.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pieces: Option<Box<kc_piece::PieceLib>>,
 }
+
+#[cfg(any(test, feature = "canon-tiers"))]
+pub(crate) mod kc_piece;
 
 /// Census: one constant request, its caller, its canonical word and whether it made a row.
 #[cfg(test)]
@@ -2096,6 +2102,7 @@ pub(crate) mod census_hook {
         const ENTER: u8 = 15;
         const END: u8 = 16;
         const LEAVE: u8 = 17;
+        const PIECE: u8 = 18;
 
         /// A part from address `first` on, after a front ending at `front_end` whose cells from
         /// `hinted_end` on are transcript cells, with the declared `carried` roots and `answers`
@@ -2445,6 +2452,25 @@ pub(crate) mod census_hook {
                     self.v(*index as u64);
                     self.r(*addr);
                 }
+            }
+        }
+
+        /// A piece ([`super::LfmBuilder::kc_piece`], only on a builder that takes pieces) in place
+        /// of its body's instructions and marks: its lookup key's words and its ports, each named
+        /// as an operand (with its adjacency). One instruction item.
+        pub(crate) fn piece(&mut self, key: &[u64], ports: &[u64]) {
+            self.n += 1;
+            self.byte(Self::PIECE);
+            self.v(key.len() as u64);
+            for &w in key {
+                self.v(w);
+            }
+            self.v(ports.len() as u64);
+            let mut before = u64::MAX;
+            for &a in ports {
+                let (rule, p) = self.name(super::Addr(a));
+                self.op(rule, p, before != u64::MAX && a == before + 1);
+                before = a;
             }
         }
 
