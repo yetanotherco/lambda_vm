@@ -19,6 +19,7 @@
 //!   front reads (the premises' inputs), and the evaluator on the replayed items EQUAL to the MLE
 //!   of the emitted rows.
 
+use super::super::super::super::builder::kc_piece::{PieceLib, PieceMode};
 use super::super::super::super::kc_shape::{AffId, KcShape};
 use super::super::super::super::whir_block::kc::KcVerdict;
 use super::*;
@@ -1329,6 +1330,8 @@ fn kcreplay() {
     let mut kc_to_s2: HashMap<KcShape, String> = HashMap::new();
     let mut kc_to_rec: HashMap<KcShape, [u8; 32]> = HashMap::new();
     let mut s2_to_kc: HashMap<String, std::collections::HashSet<KcShape>> = HashMap::new();
+    // KC_PIECES=2: the piece library the earlier jobs recorded (each later job out of sample).
+    let mut piece_carry: Option<Box<PieceLib>> = None;
     // 3. Every job: replay (timed) and checks (outside the timer).
     for (ji, (block, elf, proof)) in jobs.iter().enumerate() {
         for o in oracle_of(
@@ -2037,12 +2040,219 @@ fn kcreplay() {
                 };
                 // class -> [groups, leaves, runs, strip ms, full ms, emit ms, post: reads, cut, fused, runs]
                 let mut by: std::collections::BTreeMap<char, [f64; 10]> = Default::default();
+                // KC_PIECES (a test-only harness switch): "1" records a piece library from this
+                // job's F / W / P groups (full runs, read-checked) and times their stripped runs
+                // replaying it beside today's; "2" replays what the earlier jobs recorded (this
+                // job out of sample), then records this job's groups for the next. Every F / W / P
+                // group's replayed stripped run is checked against its recording stripped run
+                // (addresses, instructions, capture, outputs, stream digest) and against today's
+                // (all but the stream, whose form a library changes).
+                let pmode = std::env::var("KC_PIECES").unwrap_or_default();
+                let fwp: Vec<usize> = (0..ng)
+                    .filter(|&i| matches!(pclass.get(i).copied(), Some('F' | 'W' | 'P')))
+                    .collect();
+                // A full run of group `g` (census marks on) under `lib` (None: today's): its
+                // instructions and marks, and the library back.
+                type FRun = (
+                    (Vec<Instr>, Vec<u64>, Vec<(u64, u64)>),
+                    Vec<(usize, &'static str, bool)>,
+                    Option<Box<PieceLib>>,
+                );
+                let frun = |lib: Option<Box<PieceLib>>, g: usize| -> FRun {
+                    SHAPES.with(|s| s.set(Some(o.table)));
+                    let mut b = o.plan.closed_block_builder();
+                    let mut at = 0u32;
+                    let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                    let _ = b.seal();
+                    let first = b.next_addr();
+                    b.resume_at(first, 0, &[]).unwrap();
+                    b.set_pieces(lib.map(|mut l| {
+                        l.mode = PieceMode::Full;
+                        l
+                    }));
+                    hook::ON.with(|x| x.set(true));
+                    hook::N.with(|n| n.set(0));
+                    hook::MARKS.with(|m| m.borrow_mut().clear());
+                    let mut at2 = 0u32;
+                    let r = o.plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+                    hook::ON.with(|x| x.set(false));
+                    assert!(r.is_ok());
+                    let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                    let lib = b.take_pieces();
+                    let p = b.seal();
+                    ((p.instrs, p.reads, p.outside), marks, lib)
+                };
+                // Full mode emits today's instructions and marks, instruction for instruction.
+                let full_eq = std::sync::Mutex::new((0usize, 0usize));
+                let record_into = |lib: Box<PieceLib>, g: usize| -> Box<PieceLib> {
+                    let (i0, m0, _) = frun(None, g);
+                    let (i1, m1, lib) = frun(Some(lib), g);
+                    let mut fe = full_eq.lock().unwrap();
+                    fe.0 += 1;
+                    fe.1 += usize::from(i0 == i1 && m0 == m1);
+                    lib.expect("the library")
+                };
+                // A stripped run of group `g` under `lib` in `mode` (None: today's): the library
+                // back, addresses, instructions, capture, stream digest, outputs, ms.
+                type SRun = (
+                    Option<Box<PieceLib>>,
+                    u64,
+                    usize,
+                    Vec<u64>,
+                    Option<[u8; 32]>,
+                    Vec<(u64, u64)>,
+                    f64,
+                );
+                let srun =
+                    |lib: Option<Box<PieceLib>>, mode: PieceMode, g: usize, stream: bool| -> SRun {
+                        SHAPES.with(|s| s.set(Some(o.table)));
+                        let mut b = o.plan.closed_block_builder();
+                        let mut at = 0u32;
+                        let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                        let _ = b.seal();
+                        let (carried, answers, hinted_end) = o.plan.s2_group_args(&fr, g).unwrap();
+                        let first = b.next_addr();
+                        b.resume_at(first, 0, &[]).unwrap();
+                        b.set_pieces(lib.map(|mut l| {
+                            l.mode = mode;
+                            l
+                        }));
+                        hook::STRIPPED.with(|n| n.set(0));
+                        hook::STRIP.with(|x| x.set(true));
+                        hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                        if stream {
+                            hook::STREAM.with(|s| {
+                                *s.borrow_mut() = Some(Box::new(hook::StreamDigest::new(
+                                    first,
+                                    front_end,
+                                    hinted_end,
+                                    &carried,
+                                    &answers,
+                                    absolute.clone(),
+                                )))
+                            });
+                        }
+                        let t = Instant::now();
+                        let mut at2 = 0u32;
+                        let r = o.plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+                        let ms = t.elapsed().as_secs_f64() * 1e3;
+                        hook::STRIP.with(|x| x.set(false));
+                        let cap = hook::CAPTURE
+                            .with(|c| c.borrow_mut().take())
+                            .unwrap_or_default();
+                        let st = hook::STREAM.with(|s| s.borrow_mut().take());
+                        let outputs = r.expect("a stripped run");
+                        let addrs = b.next_addr() - first;
+                        let n = hook::STRIPPED.with(|n| n.get());
+                        let outs: Vec<(u64, u64)> = outputs
+                            .iter()
+                            .map(|(x, d)| (x.addr().0 - first, d.addr().0 - first))
+                            .collect();
+                        let digest = st.map(|d| d.finish(addrs, &outs));
+                        let lib = b.take_pieces();
+                        let _ = b.seal();
+                        (lib, addrs, n, cap, digest, outs, ms)
+                    };
+                let mut plib: Option<Box<PieceLib>> = None;
+                if pmode == "1" || pmode == "2" {
+                    let mut lib = if pmode == "2" {
+                        piece_carry.take()
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| Box::new(PieceLib::new(PieceMode::Full)));
+                    if pmode == "1" {
+                        for &i in &fwp {
+                            lib = pool1.install(|| record_into(lib, o.groups[i]));
+                        }
+                    }
+                    let (keys, ok) = lib.sizes();
+                    let s0 = lib.stats;
+                    let mut eq = 0;
+                    for &i in &fwp {
+                        let g = o.groups[i];
+                        let c = pclass[i];
+                        let (l, a_addrs, a_n, a_cap, a_dig, a_outs, _) =
+                            pool1.install(|| srun(Some(lib), PieceMode::Full, g, true));
+                        let (l, b_addrs, b_n, b_cap, b_dig, b_outs, _) =
+                            pool1.install(|| srun(l, PieceMode::Replay, g, true));
+                        let (_, c_addrs, c_n, c_cap, _, c_outs, _) =
+                            pool1.install(|| srun(None, PieceMode::Full, g, false));
+                        lib = l.expect("the library");
+                        let same = a_addrs == b_addrs
+                            && a_n == b_n
+                            && a_cap == b_cap
+                            && a_outs == b_outs
+                            && a_dig == b_dig
+                            && b_addrs == c_addrs
+                            && b_n == c_n
+                            && b_cap == c_cap
+                            && b_outs == c_outs;
+                        eq += usize::from(same);
+                        if !same {
+                            println!(
+                                "KC {block} PIECE MISMATCH group {i} ({c}): addrs {a_addrs} / {b_addrs} / {c_addrs}, instrs {a_n} / {b_n} / {c_n}, capture {} / {} / {}, outs equal {} / {}, stream equal {}",
+                                a_cap.len(),
+                                b_cap.len(),
+                                c_cap.len(),
+                                a_outs == b_outs,
+                                b_outs == c_outs,
+                                a_dig == b_dig
+                            );
+                        }
+                    }
+                    let st = lib.stats;
+                    let (fn_, fk) = *full_eq.lock().unwrap();
+                    println!(
+                        "KC {block} PIECE FULL: {fk} / {fn_} full runs under the library emit today's instructions, read counts, outside reads and marks"
+                    );
+                    println!(
+                        "KC {block} PIECE EQ: {eq} / {} F / W / P groups equal (record vs replay vs today) | library {keys} keys, {ok} replayable | check runs: calls {}, replayed {}, misses {}, agreed {}, refused {} | unstable {}",
+                        fwp.len(),
+                        st.calls - s0.calls,
+                        st.replayed - s0.replayed,
+                        st.misses - s0.misses,
+                        st.agreed - s0.agreed,
+                        st.refused - s0.refused,
+                        lib.unstable.len()
+                    );
+                    for u in lib.unstable.iter().take(3) {
+                        println!("KC {block} PIECE UNSTABLE {}", &u[..u.len().min(400)]);
+                    }
+                    let mut why: Vec<_> = lib.refusals.iter().collect();
+                    why.sort();
+                    for ((label, r), n) in why {
+                        println!("KC {block} PIECE REFUSED {label}: {r} x {n}");
+                    }
+                    plib = Some(lib);
+                }
+                // class -> (stripped ms with pieces replayed, calls, replayed)
+                let mut pby: std::collections::BTreeMap<char, [f64; 3]> = Default::default();
                 for i in 0..ng {
                     let c = pclass.get(i).copied().unwrap_or('?');
                     if !matches!(c, 'F' | 'W' | 'P' | 'K' | 'C') {
                         continue;
                     }
                     let g = o.groups[i];
+                    if plib.is_some() && fwp.contains(&i) {
+                        let mut bp = f64::MAX;
+                        let (mut calls, mut replayed) = (0, 0);
+                        for _ in 0..5 {
+                            let lib = plib.take();
+                            let s0 = lib.as_ref().map(|l| l.stats).unwrap_or_default();
+                            let (l, .., ms) =
+                                pool1.install(|| srun(lib, PieceMode::Replay, g, false));
+                            let st = l.as_ref().map(|l| l.stats).unwrap_or_default();
+                            calls = st.calls - s0.calls;
+                            replayed = st.replayed - s0.replayed;
+                            plib = l;
+                            bp = bp.min(ms);
+                        }
+                        let e = pby.entry(c).or_default();
+                        e[0] += bp;
+                        e[1] += calls as f64;
+                        e[2] += replayed as f64;
+                    }
                     let (mut bs, mut bf) = (f64::MAX, f64::MAX);
                     let mut parts = [0f64; 6];
                     for _ in 0..3 {
@@ -2131,6 +2341,29 @@ fn kcreplay() {
                     "KC {block} FWP ALL: {} groups, {} leaves, {} runs | stripped {:.1} ms | emit + record {:.1} ms = emit {:.1} + reads {:.1} + cut {:.1} + bodies {:.1} + runs {:.1}",
                     tot[0], tot[1], tot[2], tot[3], tot[4], tot[5], tot[6], tot[7], tot[8], tot[9]
                 );
+                if !pby.is_empty() {
+                    let (mut today, mut with) = (0.0, 0.0);
+                    for (c, e) in &pby {
+                        let t = by.get(c).map_or(0.0, |b| b[3]);
+                        today += t;
+                        with += e[0];
+                        println!(
+                            "KC {block} PIECE FWP {c}: stripped {t:.1} ms today, {:.1} ms with pieces (best of 5) | piece calls {}, replayed {}",
+                            e[0], e[1], e[2]
+                        );
+                    }
+                    println!(
+                        "KC {block} PIECE FWP F+W+P: stripped {today:.1} ms today (best of 3), {with:.1} ms with pieces (best of 5)"
+                    );
+                }
+                if pmode == "2"
+                    && let Some(mut lib) = plib.take()
+                {
+                    for &i in &fwp {
+                        lib = pool1.install(|| record_into(lib, o.groups[i]));
+                    }
+                    piece_carry = Some(lib);
+                }
             }
             if !do_eval || out.items.is_empty() {
                 continue;

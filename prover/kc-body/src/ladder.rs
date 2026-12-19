@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use crate::bus::emit_eq_evals;
 use crate::hint::LadderStepWires;
+use crate::piece::{OutExt, PieceKey, PieceOut, Ports};
 use crate::poly::{emit_challenge_powers, emit_eq_eval, emit_sumcheck_round};
 use crate::tr::Transcript;
 use crate::{Code, KcBuild};
@@ -507,14 +508,31 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
         let mut t = T::resumed(state.clone());
         let mu = t.sample_ext(b);
         let mut rounds = Vec::with_capacity(step.parent);
+        // A round: its evaluations absorbed and its challenge drawn. A piece: its ports are the
+        // transcript's state (standing after a draw) and the evaluations.
+        let key = PieceKey {
+            label: "counted_round",
+            words: vec![step.degree as u64],
+            lits: Vec::new(),
+        };
         for evaluations in &sumcheck {
-            b.enter("counted_round");
-            assert_eq!(evaluations.len(), step.degree, "the step's degree");
-            for e in evaluations {
-                t.absorb_ext(b, *e);
-            }
-            rounds.push(t.sample_ext(b));
-            b.leave("counted_round");
+            let entry = t.squeezed();
+            let mut ports = Ports::<B>::new();
+            entry.put(&mut ports);
+            ports.ext_run(evaluations);
+            let (OutExt(round), exit) = b.piece(&key, &ports, |b, _| {
+                b.enter("counted_round");
+                assert_eq!(evaluations.len(), step.degree, "the step's degree");
+                let mut t = T::resumed(entry);
+                for e in evaluations {
+                    t.absorb_ext(b, *e);
+                }
+                let round = t.sample_ext(b);
+                b.leave("counted_round");
+                (OutExt(round), t.squeezed())
+            });
+            t = T::resumed(exit);
+            rounds.push(round);
         }
         for h in &halves {
             b.enter("counted_half");

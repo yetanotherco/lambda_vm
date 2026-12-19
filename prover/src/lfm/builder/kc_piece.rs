@@ -1,0 +1,610 @@
+//! The builder side of the body crate's pieces ([`kc_body::piece`]): a pinned body run and
+//! recorded as a template, or (in a stripped run) replayed from one.
+//!
+//! A builder takes pieces only once a release library is set on it ([`LfmBuilder::set_pieces`]);
+//! without one every piece runs its body as before and nothing of this module is reached, so the
+//! default emission, its stream digest and every pin are unchanged.
+//!
+//! The lookup key of a call is exact (no hash decides a hit): the piece's label, plan words and
+//! pooled constants by value, its ports' structure words and per-kind counts, the pattern of its
+//! port addresses (which port repeats an earlier one, which follows its predecessor), and the
+//! builder's pool mode. A template holds what a stripped run of the body does to the builder: its
+//! address and instruction counts, its cap tables, and its out-wires as own offsets, ports or
+//! release constants. A template is replayed only when a full (not stripped) run recorded it and
+//! checked it: no literal, hint or public row, no fresh or interned constant, no seal inside, and
+//! every read below its own rows a port, the zero cell or a release constant. Two records of one
+//! key must agree; a key whose records differ is never replayed.
+//!
+//! Under a library the structural stream digest takes a piece as one item (its key and its ports
+//! named as operands) in place of its body's instructions and marks, on the recording run as on
+//! the replay: a format change of the digest that only a builder with a library makes.
+
+use std::collections::HashMap;
+
+use kc_body::ConstUse;
+use kc_body::piece::{PieceKey, PieceOut, Ports, Wires};
+use math::field::traits::IsPrimeField;
+
+use super::{Addr, Bit, Cell, Ext, Felt, Instr, LfmBuilder, census_hook};
+use crate::tables::types::{FE, GoldilocksField};
+
+/// How a builder takes its pieces: the release library's choice, never an environment word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PieceMode {
+    /// Run every body and record its template (checked against an earlier record of its key).
+    Full,
+    /// A stripped run takes a recorded, checked template; a miss runs (and records) the body.
+    Replay,
+    /// Run every body; each call is one item (no template).
+    Itemize,
+}
+
+/// An out-wire of a template.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Out {
+    /// The body's own row at this offset from its first address.
+    Own(u64),
+    /// A port, by its index in the flattened port list.
+    Port(u32),
+    /// A release constant or the zero cell, by address.
+    Abs(u64),
+}
+
+/// What one call of a key did to the builder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Template {
+    n_addrs: u64,
+    n_instrs: u64,
+    cap_tables: u32,
+    /// Out-wires by kind: base, extension, boolean, word.
+    outs: [Vec<Out>; 4],
+    out_shape: Vec<u64>,
+    /// Release constants (and the zero cell) the body reads, ascending (a checked record only).
+    abs_reads: Vec<u64>,
+    /// Ports the body reads, one bit a port (a checked record only).
+    port_reads: Vec<u64>,
+    /// Why the template may not be replayed (`None`: it may, once checked).
+    refuse: Option<&'static str>,
+    /// Recorded by a full run, with the read check.
+    checked: bool,
+}
+
+/// Counts of what a library did.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PieceStats {
+    pub(crate) calls: u64,
+    pub(crate) replayed: u64,
+    pub(crate) recorded: u64,
+    pub(crate) agreed: u64,
+    pub(crate) misses: u64,
+    pub(crate) refused: u64,
+    pub(crate) items: u64,
+}
+
+/// A release library of piece templates, and the builder's scratch for its lookups.
+pub(crate) struct PieceLib {
+    pub(crate) mode: PieceMode,
+    map: HashMap<u64, Vec<(Box<[u64]>, Template)>>,
+    key: Vec<u64>,
+    ports: Vec<u64>,
+    /// Open addressing over the port addresses of one call: (address, first index, stamp).
+    slots: Vec<(u64, u32, u32)>,
+    stamp: u32,
+    reads: Vec<Addr>,
+    pub(crate) stats: PieceStats,
+    /// Keys whose two records differ (their label and the first difference).
+    pub(crate) unstable: Vec<String>,
+    /// Refusal reasons by label (count).
+    pub(crate) refusals: HashMap<(&'static str, &'static str), u64>,
+}
+
+impl PieceLib {
+    pub(crate) fn new(mode: PieceMode) -> Self {
+        PieceLib {
+            mode,
+            map: HashMap::new(),
+            key: Vec::new(),
+            ports: Vec::new(),
+            slots: Vec::new(),
+            stamp: 0,
+            reads: Vec::new(),
+            stats: PieceStats::default(),
+            unstable: Vec::new(),
+            refusals: HashMap::new(),
+        }
+    }
+
+    /// Distinct keys held, and how many of them may be replayed.
+    pub(crate) fn sizes(&self) -> (usize, usize) {
+        let all = self.map.values().map(Vec::len).sum();
+        let ok = self
+            .map
+            .values()
+            .flatten()
+            .filter(|(_, t)| t.refuse.is_none() && t.checked)
+            .count();
+        (all, ok)
+    }
+
+    /// The first index of each port address (`u32::MAX` for a first occurrence), by open
+    /// addressing over this call's ports.
+    fn first_of(&mut self, i: usize) -> u32 {
+        let a = self.ports[i];
+        let mask = self.slots.len() - 1;
+        let mut h = (a.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
+        loop {
+            let s = &mut self.slots[h];
+            if s.2 != self.stamp {
+                *s = (a, i as u32, self.stamp);
+                return u32::MAX;
+            }
+            if s.0 == a {
+                return s.1;
+            }
+            h = (h + 1) & mask;
+        }
+    }
+
+    /// The port index of an address among this call's ports (after [`Self::lookup_key`]).
+    fn port_of(&self, a: u64) -> Option<u32> {
+        let mask = self.slots.len() - 1;
+        let mut h = (a.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
+        loop {
+            let s = &self.slots[h];
+            if s.2 != self.stamp {
+                return None;
+            }
+            if s.0 == a {
+                return Some(s.1);
+            }
+            h = (h + 1) & mask;
+        }
+    }
+
+    /// Fill `key` (the exact lookup key) and `ports` (the flattened port addresses) for one call;
+    /// returns the key's bucket hash.
+    fn lookup_key(
+        &mut self,
+        key: &PieceKey<FE>,
+        ports: &Ports<LfmBuilder>,
+        pool_closed: bool,
+        uniform: bool,
+    ) -> u64 {
+        self.ports.clear();
+        self.ports.extend(ports.felts.iter().map(|x| x.0.0));
+        self.ports.extend(ports.exts.iter().map(|x| x.0.0));
+        self.ports.extend(ports.bits.iter().map(|x| x.0.0));
+        self.ports.extend(ports.cells.iter().map(|x| x.0.0));
+        self.ports.extend(ports.caps.iter().map(|x| x.cell.0.0));
+        let k = &mut self.key;
+        k.clear();
+        let label = key.label.as_bytes();
+        k.push(label.len() as u64);
+        k.extend(label.chunks(8).map(|c| {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            u64::from_le_bytes(w)
+        }));
+        k.push(key.words.len() as u64);
+        k.extend_from_slice(&key.words);
+        k.push(key.lits.len() as u64);
+        for c in &key.lits {
+            match *c {
+                ConstUse::Release(addr, v) => k.extend([1, addr, canon(v)]),
+                ConstUse::Fresh(v) => k.extend([2, canon(v)]),
+                ConstUse::Pool(v) => k.extend([3, canon(v)]),
+            }
+        }
+        k.push(ports.shape.len() as u64);
+        k.extend_from_slice(&ports.shape);
+        k.extend([
+            ports.felts.len() as u64,
+            ports.exts.len() as u64,
+            ports.bits.len() as u64,
+            ports.cells.len() as u64,
+            ports.caps.len() as u64,
+        ]);
+        k.extend(ports.caps.iter().map(|c| c.nodes as u64));
+        k.push(u64::from(pool_closed) | u64::from(uniform) << 1);
+        // The port pattern: a port repeating an earlier one names it; else whether it follows
+        // its predecessor.
+        let n = self.ports.len();
+        let cap = (2 * n).next_power_of_two().max(16);
+        if self.slots.len() < cap {
+            self.slots = vec![(0, 0, 0); cap];
+            self.stamp = 0;
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.slots.iter_mut().for_each(|s| s.2 = 0);
+            self.stamp = 1;
+        }
+        for i in 0..n {
+            let first = self.first_of(i);
+            let w = if first != u32::MAX {
+                2 | u64::from(first) << 2
+            } else {
+                u64::from(i > 0 && self.ports[i] == self.ports[i - 1].wrapping_add(1))
+            };
+            self.key.push(w);
+        }
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for &w in &self.key {
+            h = (h ^ w).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+        }
+        h
+    }
+
+    fn find(&self, h: u64) -> Option<&Template> {
+        self.map
+            .get(&h)?
+            .iter()
+            .find(|(k, _)| **k == *self.key)
+            .map(|(_, t)| t)
+    }
+
+    /// Store `t` under the current key, or check it against the record already there.
+    fn store(&mut self, h: u64, label: &'static str, t: Template) {
+        if let Some(r) = t.refuse {
+            *self.refusals.entry((label, r)).or_insert(0) += 1;
+            self.stats.refused += 1;
+        }
+        let bucket = self.map.entry(h).or_default();
+        match bucket.iter_mut().find(|(k, _)| **k == *self.key) {
+            None => {
+                self.stats.recorded += 1;
+                bucket.push((self.key.clone().into_boxed_slice(), t));
+            }
+            Some((_, old)) => {
+                let same = old.n_addrs == t.n_addrs
+                    && old.n_instrs == t.n_instrs
+                    && old.cap_tables == t.cap_tables
+                    && old.outs == t.outs
+                    && old.out_shape == t.out_shape
+                    && old.refuse == t.refuse
+                    && (!old.checked
+                        || !t.checked
+                        || (old.abs_reads == t.abs_reads && old.port_reads == t.port_reads));
+                if same {
+                    self.stats.agreed += 1;
+                    if t.checked && !old.checked {
+                        *old = t;
+                    }
+                } else {
+                    self.unstable.push(format!(
+                        "{label}: two records of one key differ: {old:?} vs {t:?}"
+                    ));
+                    old.refuse = Some("two records of one key differ");
+                }
+            }
+        }
+    }
+}
+
+fn canon(v: FE) -> u64 {
+    GoldilocksField::canonical(v.value())
+}
+
+impl LfmBuilder {
+    /// Take pieces under `lib` from here on (the release library chooses the mode).
+    pub(crate) fn set_pieces(&mut self, lib: Option<Box<PieceLib>>) {
+        self.pieces = lib;
+    }
+
+    /// The library, handed back (with its templates and counts).
+    pub(crate) fn take_pieces(&mut self) -> Option<Box<PieceLib>> {
+        self.pieces.take()
+    }
+
+    /// [`kc_body::KcBuild::piece`] on a builder with a library: replay (a stripped run in
+    /// [`PieceMode::Replay`] with a checked template of this key), else run the body and record.
+    pub(crate) fn kc_piece<O: PieceOut<LfmBuilder>>(
+        &mut self,
+        key: &PieceKey<FE>,
+        ports: &Ports<LfmBuilder>,
+        body: impl FnOnce(&mut LfmBuilder, &Ports<LfmBuilder>) -> O,
+    ) -> O {
+        // A gated builder (whole-group masks) emits its divisions under the presence cell, read
+        // by every body: no template stands for it.
+        if self.gate.is_some() || self.pieces.is_none() {
+            return body(self, ports);
+        }
+        let Some(mut lib) = self.pieces.take() else {
+            return body(self, ports);
+        };
+        lib.stats.calls += 1;
+        let strip = census_hook::strip();
+        let h = lib.lookup_key(key, ports, self.pool_closed, self.uniform);
+        if strip
+            && lib.mode == PieceMode::Replay
+            && let Some(t) = lib.find(h).filter(|t| t.refuse.is_none() && t.checked)
+        {
+            let anchor = self.next_addr;
+            self.next_addr += t.n_addrs;
+            self.cap_tables += t.cap_tables;
+            let n = t.n_instrs as usize;
+            census_hook::STRIPPED.with(|c| c.set(c.get() + n));
+            census_hook::STREAM.with(|s| {
+                if let Some(d) = s.borrow_mut().as_mut() {
+                    d.piece(&lib.key, &lib.ports);
+                }
+            });
+            let at = |o: &Out| {
+                Addr(match *o {
+                    Out::Own(k) => anchor + k,
+                    Out::Port(i) => lib.ports[i as usize],
+                    Out::Abs(a) => a,
+                })
+            };
+            let mut w = Wires::<LfmBuilder>::new();
+            w.felts.extend(t.outs[0].iter().map(|o| Felt(at(o))));
+            w.exts.extend(t.outs[1].iter().map(|o| Ext(at(o))));
+            w.bits.extend(t.outs[2].iter().map(|o| Bit(at(o))));
+            w.cells.extend(t.outs[3].iter().map(|o| Cell(at(o))));
+            w.shape.extend_from_slice(&t.out_shape);
+            lib.stats.replayed += 1;
+            self.pieces = Some(lib);
+            return O::take(&mut w);
+        }
+        if strip && lib.mode == PieceMode::Replay {
+            lib.stats.misses += 1;
+        }
+        // Run the body: the stream digest takes the piece as one item, not its instructions.
+        let anchor = self.next_addr;
+        let i0 = self.instrs.len();
+        let s0 = census_hook::STRIPPED.with(|c| c.get());
+        let (cap0, fresh0, pool0, pub0, sealed0) = (
+            self.cap_tables,
+            self.fresh.len(),
+            self.const_pool.len(),
+            self.public_len,
+            self.sealed,
+        );
+        let stream = census_hook::STREAM.with(|s| s.borrow_mut().take());
+        let out = body(self, ports);
+        census_hook::STREAM.with(|s| {
+            let mut s = s.borrow_mut();
+            *s = stream;
+            if let Some(d) = s.as_mut() {
+                d.piece(&lib.key, &lib.ports);
+            }
+        });
+        if lib.mode == PieceMode::Itemize {
+            lib.stats.items += 1;
+            self.pieces = Some(lib);
+            return out;
+        }
+        let mut refuse = None;
+        if self.sealed != sealed0 {
+            refuse = Some("a seal inside the body");
+        } else if self.fresh.len() != fresh0 || self.const_pool.len() != pool0 {
+            refuse = Some("a fresh or interned constant");
+        } else if self.public_len != pub0 {
+            refuse = Some("a public output");
+        }
+        let n_instrs = if strip {
+            census_hook::STRIPPED.with(|c| c.get()) - s0
+        } else {
+            self.instrs.len() - i0
+        };
+        let mut wires = Wires::<LfmBuilder>::new();
+        out.put(&mut wires);
+        let base = self.base;
+        let release = |b: &LfmBuilder, a: u64| a == 0 || (a < base && b.const_addrs.contains(&a));
+        let classify = |a: Addr, refuse: &mut Option<&'static str>| {
+            if a.0 >= anchor {
+                Out::Own(a.0 - anchor)
+            } else if let Some(i) = lib.port_of(a.0) {
+                Out::Port(i)
+            } else {
+                if !release(self, a.0) {
+                    *refuse = Some("an out-wire that is not its own, a port or a release constant");
+                }
+                Out::Abs(a.0)
+            }
+        };
+        let outs = [
+            wires
+                .felts
+                .iter()
+                .map(|x| classify(x.0, &mut refuse))
+                .collect(),
+            wires
+                .exts
+                .iter()
+                .map(|x| classify(x.0, &mut refuse))
+                .collect(),
+            wires
+                .bits
+                .iter()
+                .map(|x| classify(x.0, &mut refuse))
+                .collect(),
+            wires
+                .cells
+                .iter()
+                .map(|x| classify(x.0, &mut refuse))
+                .collect(),
+        ];
+        // The read check, on a full run: every read below the body's rows a port, the zero cell
+        // or a release constant; no literal, hint or public row.
+        let mut abs_reads = Vec::new();
+        let mut port_reads = vec![0u64; lib.ports.len().div_ceil(64)];
+        let checked = !strip && refuse.is_none();
+        if checked {
+            let mut reads = std::mem::take(&mut lib.reads);
+            for ins in &self.instrs[i0..] {
+                match ins {
+                    Instr::Const { .. } => refuse = Some("a literal row"),
+                    Instr::Hint { .. } => refuse = Some("a hint row"),
+                    Instr::Public { .. } => refuse = Some("a public row"),
+                    _ => {}
+                }
+                reads.clear();
+                ins.reads_into(&mut reads);
+                for a in &reads {
+                    if a.0 >= anchor {
+                        continue;
+                    }
+                    if let Some(i) = lib.port_of(a.0) {
+                        port_reads[i as usize / 64] |= 1 << (i % 64);
+                    } else if release(self, a.0) {
+                        abs_reads.push(a.0);
+                    } else {
+                        refuse = Some("a read that is not its own, a port or a release constant");
+                    }
+                }
+            }
+            lib.reads = reads;
+            abs_reads.sort_unstable();
+            abs_reads.dedup();
+        }
+        let t = Template {
+            n_addrs: self.next_addr - anchor,
+            n_instrs: n_instrs as u64,
+            cap_tables: self.cap_tables - cap0,
+            outs,
+            out_shape: wires.shape,
+            abs_reads,
+            port_reads,
+            refuse,
+            checked,
+        };
+        lib.store(h, key.label, t);
+        self.pieces = Some(lib);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kc_body::KcBuild;
+    use kc_body::piece::{OutExt, PieceKey, Ports};
+
+    use super::super::{Ext, LfmBuilder, census_hook};
+    use super::{PieceLib, PieceMode};
+    use crate::tables::types::FE;
+
+    fn key() -> PieceKey<FE> {
+        PieceKey {
+            label: "piece_test",
+            words: vec![7],
+            lits: Vec::new(),
+        }
+    }
+
+    /// `x·y + x` (and `+ c` when `extra` reads a wire that is not a port), as a piece over `x, y`.
+    fn call(b: &mut LfmBuilder, x: Ext, y: Ext, extra: Option<Ext>, longer: bool) -> Ext {
+        let mut p = Ports::<LfmBuilder>::new();
+        p.ext_run(&[x, y]);
+        let OutExt(e) = b.piece(&key(), &p, |b, _| {
+            let mut m = b.emul(x, y);
+            if let Some(c) = extra {
+                m = b.eadd(m, c);
+            }
+            if longer {
+                m = b.emul(m, m);
+            }
+            OutExt(b.eadd(m, x))
+        });
+        e
+    }
+
+    fn setup() -> (LfmBuilder, Ext, Ext, Ext) {
+        let mut b = LfmBuilder::new();
+        let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
+        let y = KcBuild::felt_lit(&mut b, FE::from(5u64));
+        let c = KcBuild::felt_lit(&mut b, FE::from(9u64));
+        let (x, y, c) = (
+            KcBuild::felt_ext(&mut b, x),
+            KcBuild::felt_ext(&mut b, y),
+            KcBuild::felt_ext(&mut b, c),
+        );
+        (b, x, y, c)
+    }
+
+    fn stripped<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        census_hook::STRIPPED.with(|n| n.set(0));
+        census_hook::STRIP.with(|s| s.set(true));
+        let r = f();
+        census_hook::STRIP.with(|s| s.set(false));
+        (r, census_hook::STRIPPED.with(|n| n.get()))
+    }
+
+    /// A stripped replay advances the builder as the body would and returns the body's out-wire.
+    #[test]
+    fn a_replayed_piece_matches_its_body() {
+        let (mut b, x, y, _) = setup();
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        let n0 = b.next_addr();
+        let e = call(&mut b, x, y, None, false);
+        let (rows, instrs) = (b.next_addr() - n0, b.instrs().len());
+        let off = e.0.0 - n0;
+        let mut lib = b.take_pieces().unwrap();
+        assert_eq!(lib.sizes(), (1, 1));
+        // Today's stripped body, then the replay.
+        let n1 = b.next_addr();
+        let (e_live, live) = stripped(|| call(&mut b, x, y, None, false));
+        lib.mode = PieceMode::Replay;
+        b.set_pieces(Some(lib));
+        let n2 = b.next_addr();
+        let (e_rep, rep) = stripped(|| call(&mut b, x, y, None, false));
+        let lib = b.take_pieces().unwrap();
+        assert_eq!(lib.stats.replayed, 1);
+        assert_eq!((live, rep), (instrs - 3, instrs - 3), "{instrs}");
+        assert_eq!(b.next_addr() - n2, rows);
+        assert_eq!((e_live.0.0 - n1, e_rep.0.0 - n2), (off, off));
+    }
+
+    /// The read check is load-bearing: a body reading a wire it did not declare as a port is
+    /// refused and never replayed.
+    #[test]
+    fn a_piece_reading_an_undeclared_wire_is_refused() {
+        let (mut b, x, y, c) = setup();
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        call(&mut b, x, y, Some(c), false);
+        let mut lib = b.take_pieces().unwrap();
+        assert_eq!(lib.sizes(), (1, 0));
+        assert!(
+            lib.refusals
+                .keys()
+                .any(|(l, r)| *l == "piece_test" && r.starts_with("a read that is not")),
+            "{:?}",
+            lib.refusals
+        );
+        lib.mode = PieceMode::Replay;
+        b.set_pieces(Some(lib));
+        stripped(|| call(&mut b, x, y, Some(c), false));
+        let lib = b.take_pieces().unwrap();
+        assert_eq!((lib.stats.replayed, lib.stats.misses), (0, 1));
+    }
+
+    /// Two records of one key must agree: a body that emits differently under the same key (the
+    /// key does not determine it) marks the key unstable and refuses it.
+    #[test]
+    fn two_records_of_one_key_must_agree() {
+        let (mut b, x, y, _) = setup();
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        call(&mut b, x, y, None, false);
+        call(&mut b, x, y, None, true);
+        let mut lib = b.take_pieces().unwrap();
+        assert_eq!(lib.unstable.len(), 1, "{:?}", lib.unstable);
+        assert_eq!(lib.sizes(), (1, 0));
+        lib.mode = PieceMode::Replay;
+        b.set_pieces(Some(lib));
+        stripped(|| call(&mut b, x, y, None, false));
+        assert_eq!(b.take_pieces().unwrap().stats.replayed, 0);
+    }
+
+    /// Without a library a piece is its body: the same instructions as the body alone.
+    #[test]
+    fn without_a_library_a_piece_is_its_body() {
+        let (mut b, x, y, _) = setup();
+        let n = b.instrs().len();
+        call(&mut b, x, y, None, false);
+        let with: Vec<_> = b.instrs()[n..].to_vec();
+        let (mut b2, x2, y2, _) = setup();
+        let m = b2.emul(x2, y2);
+        b2.eadd(m, x2);
+        assert_eq!(with, b2.instrs()[n..].to_vec());
+    }
+}

@@ -107,6 +107,37 @@ pub struct SqueezedState {
     pub out_pos: usize,
 }
 
+/// A piece's port and output ([`kc_body::piece`]): the halves and the buffer's cells as wires,
+/// their counts, the buffer's presence and the cursor as structure words.
+impl kc_body::piece::PieceOut<LfmBuilder> for SqueezedState {
+    fn put(&self, w: &mut kc_body::piece::Wires<LfmBuilder>) {
+        w.felt_run(&self.halves);
+        match &self.buf {
+            Some(d) => {
+                w.tag(1);
+                w.cell_run(d.cells());
+            }
+            None => w.tag(0),
+        }
+        w.tag(self.out_pos as u64);
+    }
+    fn take(w: &mut kc_body::piece::Wires<LfmBuilder>) -> Self {
+        let n = w.take_tag() as usize;
+        let halves = (0..n).map(|_| w.take_felt()).collect();
+        let buf = (w.take_tag() == 1).then(|| {
+            let n = w.take_tag() as usize;
+            let cells: Vec<Cell> = (0..n).map(|_| w.take_cell()).collect();
+            edsl::WrapDigest::from_cells(&cells)
+        });
+        let out_pos = w.take_tag() as usize;
+        SqueezedState {
+            halves,
+            buf,
+            out_pos,
+        }
+    }
+}
+
 /// A bounded tail of the pending segment (route 2, B2): up to `halves.len()` runtime halves of
 /// which the first `len` bytes are absorbed, `len` a cell equal to one of `reachable`. It ends the
 /// segment: nothing is appended after it before the squeeze or state read that hashes it.
