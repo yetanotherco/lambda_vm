@@ -2762,9 +2762,37 @@ impl WhirBlockPlan {
         laps[0] += t0.elapsed().as_nanos() as f64;
         let t1 = std::time::Instant::now();
         let layout = &self.frame.stack_layouts[g];
+        // With `cache`: the layout's Debug text from a process cache, found by equality of every
+        // field the derived Debug prints (stack size, polynomial count, placements).
+        type LKey = (usize, usize, Vec<multilinear::stacking::Placement>, String);
+        static LCACHE: std::sync::OnceLock<std::sync::Mutex<Vec<LKey>>> = std::sync::OnceLock::new();
+        let ltext = if cache {
+            let c = LCACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+            let mut c = c.lock().unwrap();
+            let hit = c.iter().find(|e| {
+                e.0 == layout.n_stack()
+                    && e.1 == layout.num_polys()
+                    && e.2.as_slice() == layout.placements()
+            });
+            match hit {
+                Some(e) => e.3.clone(),
+                None => {
+                    let t = format!("{layout:?}");
+                    c.push((
+                        layout.n_stack(),
+                        layout.num_polys(),
+                        layout.placements().to_vec(),
+                        t.clone(),
+                    ));
+                    t
+                }
+            }
+        } else {
+            format!("{layout:?}")
+        };
         let _ = write!(
             k,
-            "|L{layout:?}|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routed{}",
+            "|L{ltext}|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routed{}",
             self.trees(layout).len(),
             self.answer_slots(g),
             self.digest_words(),
@@ -3507,6 +3535,13 @@ impl WhirBlockPlan {
             .iter()
             .map(|&g| classes.get(g).copied().flatten().unwrap_or('?'))
             .collect()
+    }
+
+    /// kcreplay (test only): each group's label replaced, as a range map would label it.
+    #[cfg(test)]
+    pub(crate) fn kc_relabel(&mut self, labels: Vec<usize>) {
+        assert_eq!(labels.len(), self.groups.len());
+        self.commit_labels = Some(labels);
     }
 
     /// Test only: the plan with each group's label replaced, for the

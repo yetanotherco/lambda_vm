@@ -31,6 +31,9 @@ enum LitR {
     Const(u64),
     /// `c + s·x`, x by `XOf`, exact in the integers.
     Aff(XOf, i128, i128),
+    /// `c + ((label >> 8j) mod 2^(8m)) << 8t` (wrapping): `m` of the label's little-endian bytes
+    /// from byte `j`, placed at byte `t` of a word (the commit label absorbed as bytes).
+    LabelBytes(u64, u8, u8, u8),
     /// No recipe fits the training instances (or one instance only and they vary later).
     None,
 }
@@ -90,8 +93,15 @@ fn x_of(r: &LitR, x: &[i128; 4]) -> Option<u64> {
             let xi = x[k as usize];
             u64::try_from(c + s * xi).ok()
         }
+        LitR::LabelBytes(c, j, m, t) => Some(label_bytes(c, j, m, t, x[0])),
         LitR::None => None,
     }
+}
+
+fn label_bytes(c: u64, j: u8, m: u8, t: u8, label: i128) -> u64 {
+    let l = label as u64;
+    let mask = if m >= 8 { u64::MAX } else { (1u64 << (8 * m as u32)) - 1 };
+    c.wrapping_add(((l >> (8 * j as u32)) & mask) << (8 * t as u32))
 }
 
 /// Fits one literal position over the training instances.
@@ -99,6 +109,20 @@ fn fit(vals: &[(u64, [i128; 4])]) -> LitR {
     let v0 = vals[0].0;
     if vals.iter().all(|v| v.0 == v0) {
         return LitR::Const(v0);
+    }
+    // The label's bytes in a word: the widest window first.
+    for m in (1u8..=4).rev() {
+        for t in 0..=(4 - m) {
+            for j in 0..=(8 - m) {
+                let c = v0.wrapping_sub(label_bytes(0, j, m, t, vals[0].1[0]));
+                if vals
+                    .iter()
+                    .all(|v| label_bytes(c, j, m, t, v.1[0]) == v.0)
+                {
+                    return LitR::LabelBytes(c, j, m, t);
+                }
+            }
+        }
     }
     for k in [XOf::Label, XOf::Walk, XOf::Plan, XOf::COrd] {
         let ki = k as usize;
@@ -552,10 +576,12 @@ fn kcreplay() {
         .num_threads(1)
         .build()
         .unwrap();
-    // One oracle walk (every group emitted) of a job.
+    // One oracle walk (every group emitted) per program of a job: the closed block, or each
+    // range leaf of a two-card file.
     struct Oracle {
         block: u64,
-        plan: WhirBlockPlan,
+        of: PartsOf,
+        plan: Arc<WhirBlockPlan>,
         table: &'static ShapeTable,
         parts: WalkParts,
         flats: Vec<Flat>,
@@ -563,16 +589,15 @@ fn kcreplay() {
         classes: Vec<char>,
         groups: Vec<usize>,
     }
-    let oracle_of = |block: u64, elf_path: &str, proof: &str| -> Option<Oracle> {
+    let relabel_leaf: Option<usize> = std::env::var("KC_RELABEL").ok().and_then(|v| v.parse().ok());
+    let train_leaf: Option<usize> =
+        std::env::var("KC_TRAIN_RELABEL").ok().and_then(|v| v.parse().ok());
+    let oracle_of = |block: u64, elf_path: &str, proof: &str, relabel: Option<usize>| -> Vec<Oracle> {
         let elf = std::fs::read(elf_path).expect("elf");
         let table: &'static ShapeTable = Box::leak(Box::new(
             ShapeTable::from_release(&elf).expect("shape table"),
         ));
         let (stm, map) = statement_and_map(std::path::Path::new(proof));
-        if map.is_some() {
-            println!("KC {block}: a range file, skipped (closed programs only in this build)");
-            return None;
-        }
         let ctx = Ctx {
             rom: &rom,
             dmap: &dmap,
@@ -589,36 +614,103 @@ fn kcreplay() {
         SHAPES.with(|s| s.set(Some(table)));
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = super::super::super::super::proof::block_base_options_under(&format.zf);
-        let plan = super::super::super::super::levels::level_plan_with(
-            elf.as_slice().into(),
-            &opts,
-            &format,
-            stm.view(),
-            super::super::super::super::whir_block::PreparedRootsFrom::Commit,
-            None,
-            false,
-        )
-        .expect("plan");
+        let (plan, n) = match &map {
+            None => (
+                super::super::super::super::levels::level_plan_with(
+                    elf.as_slice().into(),
+                    &opts,
+                    &format,
+                    stm.view(),
+                    super::super::super::super::whir_block::PreparedRootsFrom::Commit,
+                    None,
+                    false,
+                )
+                .expect("plan"),
+                1,
+            ),
+            Some(m) => (
+                super::super::super::super::cluster_levels::cluster_plan_from(
+                    elf.as_slice().into(),
+                    &opts,
+                    &format,
+                    stm.view(),
+                    super::super::super::super::whir_block::PreparedRootsFrom::Commit,
+                    Some(m),
+                )
+                .expect("range plan"),
+                m.num_leaves(),
+            ),
+        };
         SHAPES.with(|s| s.set(None));
-        let classes = plan.leaf_classes_for_test();
-        let groups = plan.s2_groups_of(PartsOf::Closed).expect("groups");
-        let (parts, flats, keys) = pool.install(|| {
-            let mut st = Stats::default();
-            let parts = walk_parts(&ctx, &plan, PartsOf::Closed, workers, &mut st).expect("walk");
-            let mut st2 = Stats::default();
-            let flats = expand_parts(&parts, workers, &mut st2);
-            (parts, flats, st.keys)
-        });
-        Some(Oracle {
-            block,
-            plan,
-            table,
-            parts,
-            flats,
-            keys,
-            classes,
-            groups,
-        })
+        let mut plan = plan;
+        // `KC_RELABEL=<leaf>` (closed test blocks only): every group labelled as range leaf
+        // `leaf`'s `local`-th group would be (`group_label(leaf, local)`, local = its walk
+        // position), the program emitted under those labels.
+        if let (Some(leaf), None) = (relabel, &map) {
+            let order = plan.s2_groups_of(PartsOf::Closed).expect("groups");
+            let mut labels = vec![0usize; order.len()];
+            for (local, &g) in order.iter().enumerate() {
+                labels[g] = stark::multilinear_block::group_label(leaf, local).expect("label");
+            }
+            plan.kc_relabel(labels);
+            println!("KC {block}: RELABELLED as range leaf {leaf}");
+        }
+        let plan = Arc::new(plan);
+        let mut v = Vec::new();
+        for k in 0..n {
+            let of = if map.is_none() || n == 1 {
+                PartsOf::Closed
+            } else {
+                PartsOf::Leaf(k)
+            };
+            let groups = plan.s2_groups_of(of).expect("groups");
+            let (parts, flats, keys) = pool.install(|| {
+                let mut st = Stats::default();
+                let parts = walk_parts(&ctx, &plan, of, workers, &mut st).expect("walk");
+                let mut st2 = Stats::default();
+                let flats = expand_parts(&parts, workers, &mut st2);
+                (parts, flats, st.keys)
+            });
+            // Classes by the key's table families (K: KECCAK_RND / LOCAL_BYTES only, C: CPU only);
+            // on a closed block held to the plan's own classes.
+            let classes: Vec<char> = keys
+                .iter()
+                .map(|k| match macro_key_class(k) {
+                    Some(c @ ('K' | 'C')) => c,
+                    _ => '-',
+                })
+                .collect();
+            if of == PartsOf::Closed {
+                let pc = plan.leaf_classes_for_test();
+                let bad = (0..classes.len())
+                    .filter(|&i| {
+                        matches!(classes[i], 'K' | 'C')
+                            != matches!(pc.get(i), Some('K' | 'C'))
+                    })
+                    .count();
+                println!("KC {block}: K / C classes by key vs the plan's: {bad} differ");
+            }
+            println!(
+                "KC {block}: program {of:?}, {} groups, labels {:?}",
+                groups.len(),
+                groups
+                    .iter()
+                    .map(|&g| plan.commit_label(g))
+                    .collect::<Vec<_>>()
+            );
+            v.push(Oracle {
+                block,
+                of,
+                plan: plan.clone(),
+                table,
+                parts,
+                flats,
+                keys,
+                classes,
+                groups,
+            });
+        }
+        v
     };
     let xs_of = |o: &Oracle, i: usize| -> [i128; 4] {
         let cord = o.classes[..i].iter().filter(|c| **c == 'C').count();
@@ -632,9 +724,11 @@ fn kcreplay() {
     // 1. Training: the literal lanes of every K / C instance in the first `ntrain` jobs.
     let mut train: HashMap<String, Vec<TInst>> = HashMap::new();
     for (block, elf, proof) in jobs.iter().take(ntrain) {
-        let Some(o) = oracle_of(*block, elf, proof) else {
-            continue;
-        };
+        let mut progs = oracle_of(*block, elf, proof, None);
+        if train_leaf.is_some() {
+            progs.extend(oracle_of(*block, elf, proof, train_leaf));
+        }
+        for o in progs {
         for (i, g) in o.parts.groups.iter().enumerate() {
             if !matches!(o.classes.get(i), Some('K' | 'C')) {
                 continue;
@@ -643,6 +737,7 @@ fn kcreplay() {
                 slots: g.rec.slots.clone(),
                 x: xs_of(&o, i),
             });
+        }
         }
         println!("KC train {block}: {} keys so far", train.len());
     }
@@ -685,6 +780,7 @@ fn kcreplay() {
             let k = match r {
                 LitR::Const(_) => "const".to_string(),
                 LitR::Aff(x, _, s) => format!("aff {x:?} slope {s}"),
+                LitR::LabelBytes(_, j, m, t) => format!("label bytes {j}..{} at byte {t}", j + m),
                 LitR::None => "NO RECIPE".into(),
             };
             *recipe_census.entry(k).or_default() += 1;
@@ -706,7 +802,33 @@ fn kcreplay() {
             Err(e) => println!("KC freeze {key}: REFUSED {e}"),
         }
     }
-    let (ftmpls, freds, frozen) = reduce_frozen(raws);
+    #[allow(unused_mut)]
+    let (ftmpls, mut freds, mut frozen) = reduce_frozen(raws);
+    // `KC_MUTATE`: one frozen datum moved, to show the checks see it. `const`: the first constant
+    // lane of the first template holding one, + 1. `var`: every macro's first plan-function
+    // literal recipe's constant + 1.
+    match std::env::var("KC_MUTATE").as_deref() {
+        Ok("const") => {
+            'm: for r in freds.iter_mut() {
+                for x in r.map.iter_mut() {
+                    if let RL::Const(v) = x {
+                        *v += 1;
+                        break 'm;
+                    }
+                }
+            }
+            println!("KC MUTATE: the first constant lane + 1");
+        }
+        Ok("var") => {
+            for f in frozen.values_mut() {
+                if let Some(LitR::Aff(_, c, _)) = f.vars.first_mut() {
+                    *c += 1;
+                }
+            }
+            println!("KC MUTATE: each macro's first plan-function literal + 1");
+        }
+        _ => {}
+    }
     {
         let nred: usize = frozen.values().flat_map(|f| f.items.iter()).map(|i| i.srcs.len()).sum();
         let unf = frozen.values().flat_map(|f| f.items.iter()).filter(|i| i.delta.is_some()).count();
@@ -723,9 +845,7 @@ fn kcreplay() {
     );
     // 3. Every job: replay (timed) and checks (outside the timer).
     for (ji, (block, elf, proof)) in jobs.iter().enumerate() {
-        let Some(o) = oracle_of(*block, elf, proof) else {
-            continue;
-        };
+        for o in oracle_of(*block, elf, proof, if ji >= ntrain { relabel_leaf } else { None }) {
         let sample = if ji < ntrain { "IN-SAMPLE" } else { "OUT-OF-SAMPLE" };
         use super::super::super::super::whir_block::s2::SHAPES;
         SHAPES.with(|s| s.set(Some(o.table)));
@@ -738,7 +858,7 @@ fn kcreplay() {
         hook::MARKS.with(|m| m.borrow_mut().clear());
         let front = o
             .plan
-            .s2_emit_front_of(PartsOf::Closed, &mut bf, &mut at0)
+            .s2_emit_front_of(o.of, &mut bf, &mut at0)
             .expect("front");
         hook::ON.with(|x| x.set(false));
         let front_marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
@@ -1084,7 +1204,7 @@ fn kcreplay() {
                         SHAPES.with(|s| s.set(Some(o.table)));
                         let mut b = o.plan.closed_block_builder();
                         let mut at = 0u32;
-                        let fr = o.plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at).unwrap();
+                        let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
                         let _ = b.seal();
                         let (carried, answers, hinted_end) = o.plan.s2_group_args(&fr, g).unwrap();
                         let args = Args {
@@ -1097,7 +1217,7 @@ fn kcreplay() {
                         let mut spare = None;
                         let t = Instant::now();
                         let r = record_group(
-                            &ctx, &o.plan, &mut b, &fr, g, &args, front_end, &absolute, &mut st,
+                            &ctx, &*o.plan, &mut b, &fr, g, &args, front_end, &absolute, &mut st,
                             &mut spare,
                         );
                         let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -1261,5 +1381,6 @@ fn kcreplay() {
         println!(
             "KC {block} {sample}: EVAL K+C replayed items, 1 thread best of {reps}: {best_e:.2} ms | reference: EQUAL {eq} / DIFFER {df} tables"
         );
+        }
     }
 }
