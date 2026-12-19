@@ -4075,7 +4075,6 @@ pub(crate) fn w_wrap_prebuild(
     Ok((program, pre))
 }
 
-
 fn w_wrap_child(bits: &WPlanBits, wrap: &WlfmArtifacts) -> WlfmChild {
     WlfmChild {
         artifacts: wrap.without_columns(),
@@ -4088,7 +4087,11 @@ fn w_wrap_child(bits: &WPlanBits, wrap: &WlfmArtifacts) -> WlfmChild {
 fn w_join_program(bits: &WPlanBits, wraps: &[WlfmChild]) -> Result<LfmProgram, String> {
     let layout = bits.child_layout;
     let n = layout.total();
-    if wraps.len() < 2 || wraps.iter().any(|w| w.num_public_words != bits.wrap_words()) {
+    if wraps.len() < 2
+        || wraps
+            .iter()
+            .any(|w| w.num_public_words != bits.wrap_words())
+    {
         return Err("the W join takes at least two wraps of the wrap word count".into());
     }
     let mut b = wlfm_leg_builder().with_cap_mux(CapMux::Packed);
@@ -4165,9 +4168,9 @@ pub(crate) fn w_prove(
         });
         let (early_tx, early_rx) = mpsc::sync_channel::<WlfmPrebuild>(1);
         let local_child = leaves[local_leaf].clone();
-        let mut stream = Some(scope.spawn(move || {
-            w_stream_wrap(local_child, bits, compression, piece_rx, early_tx)
-        }));
+        let mut stream = Some(
+            scope.spawn(move || w_stream_wrap(local_child, bits, compression, piece_rx, early_tx)),
+        );
         let others = scope.spawn(move || {
             (0..n)
                 .filter(|&leaf| leaf != local_leaf)
@@ -4198,7 +4201,11 @@ pub(crate) fn w_prove(
                     .ok_or("the W wrap stream was taken")?
                     .join()
                     .unwrap_or_else(|_| Err("the W wrap stream panicked".into()))?;
-                let pre = streamed.0 .1.take().ok_or("the W wrap stream has no prebuild")?;
+                let pre = streamed
+                    .0
+                    .1
+                    .take()
+                    .ok_or("the W wrap stream has no prebuild")?;
                 let build = pre.commit(StackPlace::Card)?;
                 wrap_artifacts[local_leaf] = Some(build.artifacts.without_columns());
                 stream_out = Some(streamed);
@@ -4297,10 +4304,14 @@ pub(crate) fn w_prove(
         )?;
         mark_filled_level(&filled, clock, "join");
         let (join_proof, next) = if join_level.build.artifacts.prep == WlfmPrep::Closing {
-            let (proof, next) = w_prove_join_streaming(&join_level, filled, clock, format, n, bits)?;
+            let (proof, next) =
+                w_prove_join_streaming(&join_level, filled, clock, format, n, bits)?;
             (proof, Some(next))
         } else {
-            (prove_filled_level(&join_level, filled, clock, "join")?, None)
+            (
+                prove_filled_level(&join_level, filled, clock, "join")?,
+                None,
+            )
         };
         clock.mark("w-join-proved");
         Ok::<_, String>((join_level, join_proof, leaf_all, next))
@@ -4368,16 +4379,13 @@ fn w_prove_join_streaming(
         });
         drop(tx);
         pieces.finish(4)?;
-        let streamed = next
-            .join()
-            .map_err(|_| "the streamed level 4 panicked")??;
+        let streamed = next.join().map_err(|_| "the streamed level 4 panicked")??;
         Ok((proof?, streamed))
     })
 }
 
 /// The tag a worker's wrap proof takes in [`JoinInput::Proof`] under the W PoC (leaf + tag).
 pub(crate) const W_WRAP_TAG: usize = 1 << 20;
-
 
 /// The W PoC's worker side: the wrap prepared and committed on this card beside the leaf.
 pub(crate) fn w_wrap_level(
@@ -4391,7 +4399,6 @@ pub(crate) fn w_wrap_level(
         build: pre.commit(StackPlace::Card)?,
     })
 }
-
 
 /// The W PoC's worker: the profile its wrap is prepared under (a worker is not told the
 /// published profile; `ZF_W_COMPRESSION=3` for compression 3, else 4). Only the last level's
@@ -4440,7 +4447,11 @@ pub(crate) fn w_rule(stop: LevelStop, last: LastLevel, leaves: usize) -> Vec<u8>
 }
 
 /// W's level above a closing join: its program, as the prover's prepared level 4 ([`w_prove`]).
-fn w_level4_program(bits: &WPlanBits, join: &WlfmArtifacts, leaves: usize) -> Result<(WlfmChild, LfmProgram), String> {
+fn w_level4_program(
+    bits: &WPlanBits,
+    join: &WlfmArtifacts,
+    leaves: usize,
+) -> Result<(WlfmChild, LfmProgram), String> {
     let child = WlfmChild {
         artifacts: join.without_columns(),
         num_public_words: bits.join_words(leaves),
@@ -4471,7 +4482,10 @@ fn w_release_entry(
                 last,
                 levels::ChainKind::after(&c.artifacts),
             )?;
-            eprintln!("W RELEASE wrap: {}", levels::chain_census(&level.build.artifacts)?);
+            eprintln!(
+                "W RELEASE wrap: {}",
+                levels::chain_census(&level.build.artifacts)?
+            );
             Ok(w_wrap_child(bits, &level.build.artifacts))
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -4482,7 +4496,10 @@ fn w_release_entry(
         last,
         levels::ChainKind::TierClosing,
     )?;
-    eprintln!("W RELEASE join: {}", levels::chain_census(&join.build.artifacts)?);
+    eprintln!(
+        "W RELEASE join: {}",
+        levels::chain_census(&join.build.artifacts)?
+    );
     let mut upper_ids = vec![join.build.artifacts.program_id];
     let mut top = join.build.artifacts.without_columns();
     drop(join);
@@ -4496,7 +4513,10 @@ fn w_release_entry(
             last,
             levels::ChainKind::after(&child.artifacts),
         )?;
-        eprintln!("W RELEASE level 4: {}", levels::chain_census(&level.build.artifacts)?);
+        eprintln!(
+            "W RELEASE level 4: {}",
+            levels::chain_census(&level.build.artifacts)?
+        );
         upper_ids.push(level.build.artifacts.program_id);
         top = level.build.artifacts.without_columns();
         levels_n = 4;
@@ -4539,7 +4559,12 @@ fn check_w_range(
     let key = w_pair_key(children);
     if let Some((out, chain)) = tier_build {
         let entry = if chain {
-            Some(w_release_entry(&WPlanBits::of(plan), children, compression, key.clone())?)
+            Some(w_release_entry(
+                &WPlanBits::of(plan),
+                children,
+                compression,
+                key.clone(),
+            )?)
         } else {
             None
         };
@@ -4563,9 +4588,9 @@ fn check_w_range(
     if file.first != 2 || file.rule != w_rule(stop, last, leaves) {
         return Err("the range tier file is not the W chain rule's: refused".into());
     }
-    let entry = file.lookup(&key).map_err(|e| {
-        format!("the range leaves' tier pair is not in the release's W file: {e}")
-    })?;
+    let entry = file
+        .lookup(&key)
+        .map_err(|e| format!("the range leaves' tier pair is not in the release's W file: {e}"))?;
     let final_artifacts = levels::tier_last_artifacts(entry, last)?;
     lap.stamp("range W lookup");
     let (words, state) = tight_public_words(plan, &digests);
