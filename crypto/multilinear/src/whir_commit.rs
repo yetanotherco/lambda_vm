@@ -1224,6 +1224,9 @@ where
         // `Err` is a card that declined, naming the rung; an inner error is a
         // real one (a mismatch).
         let on_card = || -> Result<Result<PathsAndValues<F>, Error>, &'static str> {
+            if crate::gpu::declines_all_at_once() {
+                return Err(DECLINED_REENCODE);
+            }
             let devices = stacks
                 .iter()
                 .map(|stack| stack.encode())

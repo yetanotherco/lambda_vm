@@ -1138,7 +1138,12 @@ fn canon_choose(
     // level (its natural layout ends the chain, and so does every tier the rule may choose for
     // it): no level above it is looked up, so it takes no entry and is never padded.
     let m = match (super::designb_tier::TIER_KEY, index, kind) {
-        (true, 1, ChainKind::Bound(_)) => tier_cover(&rows, &levers, rounds, i)?,
+        // A range leaf (two cards) is level 1 bound by evaluation too, but it is derived by the
+        // verifier itself and keyed by no tier file: never padded to a one-card tier, so a
+        // two-card release can name the one-card file for its one-range blocks.
+        (true, 1, ChainKind::Bound(_)) if !is_range_leaf_format(last) => {
+            tier_cover(&rows, &levers, rounds, i)?
+        }
         (true, 2, ChainKind::Bound(_)) if !nl => range_join_cover(&rows, &levers, rounds, i)?,
         _ => Mode::Tier(i),
     };
@@ -1152,6 +1157,15 @@ fn canon_choose(
         t0.elapsed().as_secs_f64() * 1e3
     );
     Ok(())
+}
+
+/// ★ Design B change U on two cards: whether a level-1 build under `last` is a range leaf. Range
+/// leaves are built under the pinned last-level format on the prover and the verifier alike
+/// ([`super::cluster_levels`]'s leaf format, the verifier's pieces level); a one-card level 1 is
+/// built under its compression profile's last level, which is never the pinned one (unit test
+/// `no_compression_profile_takes_the_range_leaf_format`).
+pub(crate) fn is_range_leaf_format(last: LastLevel) -> bool {
+    last == LastLevel::pinned()
 }
 
 /// ★ Design B change U: level 1's mode on the release's tier file. Its tier under the canonical
