@@ -1961,6 +1961,9 @@ pub fn range_tier_build(
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     use crate::lfm::designb_tier::{TierFile, tier_rows};
     use crate::lfm::levels_file::BlockLevelsFile;
+    if crate::lfm::cluster_levels::w_poc() {
+        return w_range_tier_build(elf, proofs, key);
+    }
     let mut entries = Vec::new();
     let mut rule: Option<Vec<u8>> = None;
     let mut lines = Vec::new();
@@ -1975,12 +1978,7 @@ pub fn range_tier_build(
             key.read_mode(),
             true,
         )?;
-        // The W PoC's file states the W chain rule.
-        let r = if crate::lfm::cluster_levels::w_poc() {
-            crate::lfm::cluster_levels::w_rule(compression.stop(), compression.last(), built.leaves)
-        } else {
-            TierFile::range_rule(compression.stop(), compression.last(), built.leaves)
-        };
+        let r = TierFile::range_rule(compression.stop(), compression.last(), built.leaves);
         match &rule {
             None => rule = Some(r),
             Some(x) if *x != r => return Err("range files of two chain rules".into()),
@@ -2000,6 +1998,107 @@ pub fn range_tier_build(
     }
     let file = TierFile::new_at(2, rule.ok_or("no range file")?, entries)?;
     Ok((file.to_bytes(), lines))
+}
+
+/// The W PoC's release (`ZF_W_POC=1`): from the published range files `proofs`, the W list (each
+/// leaf tier's wrap built on the host, keyed by the leaf tier) and then the range tier file (the
+/// join of catalog legs over the list's wraps and the levels above it, one entry a pair of wrap
+/// shapes, its rule naming the list's digest). Returns the range tier file then the list after
+/// it, the list's length in the last 8 bytes (the `rangetier` example writes the list beside the
+/// range file); each proof's line: its wrap-pair entry's levels and whether it was new.
+fn w_range_tier_build(
+    elf: &[u8],
+    proofs: &[Vec<u8>],
+    key: &crate::lfm::verifier_key::VerifierKey,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    use crate::lfm::cluster_levels::{WList, w_release_join, w_release_wrap, w_rule};
+    use crate::lfm::designb_tier::{TierFile, tier_bytes};
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let mut blocks = Vec::new();
+    let mut rule_of = None;
+    for bytes in proofs {
+        let (compression, file) = BlockLevelsFile::from_range_published(bytes, None)?;
+        let built = crate::lfm::cluster_levels::range_tier_built(
+            elf,
+            file.statement.view(),
+            &file.last_level,
+            compression,
+            key.read_mode(),
+            false,
+        )?;
+        let (bits, leaves) = built.w.ok_or("a W build without its leaves")?;
+        match rule_of {
+            None => rule_of = Some((compression, built.leaves)),
+            Some((c, n)) if c != compression || n != built.leaves => {
+                return Err("range files of two chain rules".into());
+            }
+            _ => {}
+        }
+        blocks.push((bits, leaves));
+    }
+    let (compression, nleaves) = rule_of.ok_or("no range file")?;
+    // The list: one wrap a leaf tier.
+    let mut wraps: std::collections::BTreeMap<Vec<u8>, crate::lfm::wlfm::WlfmArtifacts> =
+        Default::default();
+    let mut list_entries = Vec::new();
+    for (bits, leaves) in &blocks {
+        for leaf in leaves {
+            let tier = tier_bytes(&crate::lfm::designb_tier::level1_tier(&leaf.artifacts));
+            if wraps.contains_key(&tier) {
+                continue;
+            }
+            let t = Instant::now();
+            let (entry, wrap) = w_release_wrap(bits, leaf)?;
+            eprintln!("W LIST wrap built in {:.3} s", t.elapsed().as_secs_f64());
+            wraps.insert(tier, wrap);
+            list_entries.push(entry);
+        }
+    }
+    let list = WList::new(list_entries)?;
+    let list_bytes = list.to_bytes();
+    // The joins: one a pair of wrap shapes.
+    let mut entries = Vec::new();
+    let mut lines = Vec::new();
+    for (bits, leaves) in &blocks {
+        let pair = leaves
+            .iter()
+            .map(|leaf| {
+                wraps
+                    .get(&tier_bytes(&crate::lfm::designb_tier::level1_tier(&leaf.artifacts)))
+                    .cloned()
+                    .ok_or("a leaf without its wrap")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let t = Instant::now();
+        let key = crate::lfm::cluster_levels::w_wraps_key(&pair);
+        let entry = match entries
+            .iter()
+            .find(|e: &&crate::lfm::designb_tier::TierEntry| e.l1 == key)
+        {
+            Some(e) => {
+                lines.push(format!("W pair levels {} new false s 0", e.levels));
+                continue;
+            }
+            None => w_release_join(bits, &pair, &list, compression)?,
+        };
+        lines.push(format!(
+            "W pair levels {} new true s {:.3}",
+            entry.levels,
+            t.elapsed().as_secs_f64()
+        ));
+        entries.push(entry);
+    }
+    let digest = TierFile::digest(&list_bytes);
+    let file = TierFile::new_at(
+        2,
+        w_rule(compression.stop(), compression.last(), nleaves, &digest),
+        entries,
+    )?;
+    let mut out = file.to_bytes();
+    let n = list_bytes.len() as u64;
+    out.extend_from_slice(&list_bytes);
+    out.extend_from_slice(&n.to_le_bytes());
+    Ok((out, lines))
 }
 
 /// ★ [`tier_tamper`] for a RANGE tier file: the entry of the published range file `proof`'s join

@@ -545,6 +545,22 @@ fn main() {
             for (p, l) in args[5..].iter().zip(&lines) {
                 println!("RANGETIER {p} {l}");
             }
+            // The W PoC (`ZF_W_POC=1`): the W list after the range tier file, its length last;
+            // written beside it (`<out>.wlist`).
+            let out = if std::env::var("ZF_W_POC").is_ok_and(|v| v == "1") {
+                let (body, n) = out.split_at(out.len() - 8);
+                let n = u64::from_le_bytes(n.try_into().expect("8 bytes")) as usize;
+                let (range, list) = body.split_at(body.len() - n);
+                std::fs::write(format!("{}.wlist", args[4]), list).expect("the W list writes");
+                println!(
+                    "W LIST {} bytes, blake3 {}",
+                    list.len(),
+                    blake3::hash(list).to_hex()
+                );
+                range.to_vec()
+            } else {
+                out
+            };
             std::fs::write(&args[4], &out).expect("the range tier file writes");
             println!(
                 "SUMMARY rangetier proofs {} bytes {} blake3 {}",
