@@ -165,6 +165,9 @@ impl KcBuild for LfmBuilder {
         let bits = LfmBuilder::bit_dec(self, x, 32);
         bits.try_into().expect("a 32-bit decomposition")
     }
+    fn be_halves(&mut self, v: Felt) -> [Felt; 2] {
+        LfmBuilder::bit_dec_be_halves(self, v)
+    }
     fn bit_felt(&mut self, bit: Bit) -> Felt {
         bit.as_felt()
     }

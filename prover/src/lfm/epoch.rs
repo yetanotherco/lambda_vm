@@ -148,6 +148,32 @@ pub(super) fn emit_grinding_check_live(
     factor: u8,
     live: Option<Felt>,
 ) {
+    // The 160-bit suite (BLAKE2b) keeps the emitter's own form; the value-blind body is BLAKE3.
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    return legacy_emit_grinding_check_live(b, seed, nonce, factor, live);
+    #[allow(unreachable_code)]
+    {
+        assert_eq!(seed.len(), 2, "a BLAKE3 digest is two words");
+        let words: [super::builder::Cell; 2] = core::array::from_fn(|i| seed[i]);
+        kc_body::epoch::emit_grinding_check(b, &GRINDING_PREFIX, words, nonce, factor, factor, live)
+    }
+}
+
+/// Encode the nonce as big-endian bytes using `felt_be_halves`. The transcript reads each half
+/// little-endian, so the high word comes first and both words are byte-swapped.
+pub(super) fn nonce_halves(b: &mut LfmBuilder, nonce: Felt) -> [Felt; 2] {
+    super::transcript_replay::felt_be_halves(b, nonce)
+}
+
+/// The pre-port emitter: the 160-bit suite's (BLAKE2b) form, and the stage-2 test oracle.
+#[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
+fn legacy_emit_grinding_check_live(
+    b: &mut LfmBuilder,
+    seed: super::edsl::WrapDigest,
+    nonce: Felt,
+    factor: u8,
+    live: Option<Felt>,
+) {
     assert!(
         (1..=64).contains(&factor),
         "a grinding factor is in 1..=64 (grinding.rs:22-25), got {factor}"
@@ -205,8 +231,47 @@ pub(super) fn emit_grinding_check_live(
     }
 }
 
-/// Encode the nonce as big-endian bytes using `felt_be_halves`. The transcript reads each half
-/// little-endian, so the high word comes first and both words are byte-swapped.
-pub(super) fn nonce_halves(b: &mut LfmBuilder, nonce: Felt) -> [Felt; 2] {
-    super::transcript_replay::felt_be_halves(b, nonce)
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+
+    /// The ported grinding check is the pre-port one instruction for instruction and scope mark
+    /// for scope mark, at whole-byte and partial-byte factors, with and without a liveness cell,
+    /// on interned and uniform builders.
+    #[test]
+    fn ported_grinding_check_matches_the_legacy_one() {
+        use super::super::builder::census_hook;
+        for uniform in [false, true] {
+            for factor in [1u8, 8, 13, 40] {
+                for live in [false, true] {
+                    let run = |legacy: bool| {
+                        census_hook::ON.with(|o| o.set(true));
+                        census_hook::N.with(|n| n.set(0));
+                        census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                        let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                        let w: Vec<super::super::builder::Cell> = (0..2u64)
+                            .map(|i| b.digest_lit([FE::from(3 + i); 4]).as_cell())
+                            .collect();
+                        let seed = super::super::edsl::WrapDigest::from_cells(&w);
+                        let nonce = b.felt_lit(FE::from(99u64));
+                        let l = live.then(|| b.felt_lit(FE::from(1u64)));
+                        if legacy {
+                            legacy_emit_grinding_check_live(&mut b, seed, nonce, factor, l);
+                        } else {
+                            emit_grinding_check_live(&mut b, seed, nonce, factor, l);
+                        }
+                        census_hook::ON.with(|o| o.set(false));
+                        let marks =
+                            census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                        format!("{:?} {:?}", b.instrs(), marks)
+                    };
+                    assert_eq!(
+                        run(true),
+                        run(false),
+                        "uniform {uniform} factor {factor} live {live}"
+                    );
+                }
+            }
+        }
+    }
 }

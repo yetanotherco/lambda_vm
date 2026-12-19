@@ -28,6 +28,7 @@ bus.rs: pub fn emit_affine<B: KcBuild, A: AffineIn<B::LitExt>>(
 bus.rs: pub fn emit_interaction<B: KcBuild, A: AffineIn<B::LitExt>>(
 bus.rs: pub fn emit_eq_evals<B: KcBuild>(b: &mut B, point: &[B::Ext]) -> Vec<B::Ext> {
 cap.rs: pub fn pack_digest<B: KcBuild>(b: &mut B, d: &[B::Cell]) -> B::Cell {
+epoch.rs: pub fn emit_grinding_check<B: KcBuild>(
 fold.rs: pub fn prepare_lean_alphas<B: KcBuild>(b: &mut B, alphas: &[B::Ext]) -> (Vec<B::Ext>, B::Felt) {
 fold.rs: pub fn emit_fold_coset_lean_at<B: KcBuild>(
 fold.rs: pub fn emit_fold_coset_lean<B: KcBuild>(
@@ -35,6 +36,7 @@ lib.rs: pub mod air;
 lib.rs: pub mod b3;
 lib.rs: pub mod bus;
 lib.rs: pub mod cap;
+lib.rs: pub mod epoch;
 lib.rs: pub mod fold;
 lib.rs: pub mod poly;
 lib.rs: pub mod pre;
@@ -70,6 +72,7 @@ lib.rs: fn assert_eq(&mut self, a: Self::Felt, b: Self::Felt);
 lib.rs: fn felt_lit(&mut self, v: Self::LitFelt) -> Self::Felt;
 lib.rs: fn lit_le(&mut self, bytes: &[Self::LitByte], shift: u32) -> Self::LitFelt;
 lib.rs: fn bit_dec32(&mut self, x: Self::Felt) -> [Self::Bit; 32];
+lib.rs: fn be_halves(&mut self, v: Self::Felt) -> [Self::Felt; 2];
 lib.rs: fn bit_felt(&mut self, bit: Self::Bit) -> Self::Felt;
 lib.rs: fn felt_bit(&mut self, f: Self::Felt) -> Self::Bit;
 lib.rs: fn felt_cell(&mut self, f: Self::Felt) -> Self::Cell;

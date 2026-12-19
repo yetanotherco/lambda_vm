@@ -19,6 +19,7 @@ pub mod air;
 pub mod b3;
 pub mod bus;
 pub mod cap;
+pub mod epoch;
 pub mod fold;
 pub mod poly;
 pub mod pre;
@@ -112,6 +113,9 @@ pub trait KcBuild {
     fn lit_le(&mut self, bytes: &[Self::LitByte], shift: u32) -> Self::LitFelt;
     /// A base wire's 32 bits, low to high (one decomposition).
     fn bit_dec32(&mut self, x: Self::Felt) -> [Self::Bit; 32];
+    /// A felt's canonical eight big-endian bytes as the transcript's two little-endian halves
+    /// (one decomposition).
+    fn be_halves(&mut self, v: Self::Felt) -> [Self::Felt; 2];
     /// A boolean wire read as a base wire (no instruction).
     fn bit_felt(&mut self, bit: Self::Bit) -> Self::Felt;
     /// A base wire read as a boolean wire (no instruction).
