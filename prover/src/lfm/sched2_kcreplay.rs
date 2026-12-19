@@ -2039,7 +2039,7 @@ fn kcreplay() {
                 let mut by: std::collections::BTreeMap<char, [f64; 10]> = Default::default();
                 for i in 0..ng {
                     let c = pclass.get(i).copied().unwrap_or('?');
-                    if !matches!(c, 'F' | 'W' | 'P') {
+                    if !matches!(c, 'F' | 'W' | 'P' | 'K' | 'C') {
                         continue;
                     }
                     let g = o.groups[i];
