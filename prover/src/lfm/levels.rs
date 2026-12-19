@@ -1147,6 +1147,10 @@ fn canon_choose(
         (true, 1, ChainKind::Bound(_)) if !is_range_leaf_format(last) => {
             tier_cover(&rows, &levers, rounds, i)?
         }
+        // Design W: a range leaf on the W list's tier, else padded to its least covering entry.
+        (true, 1, ChainKind::Bound(_)) if super::cluster_levels::w_on() => {
+            w_leaf_cover(&rows, &levers, rounds, i)?
+        }
         (true, 2, ChainKind::Bound(_)) if !nl => range_join_cover(&rows, &levers, rounds, i)?,
         _ => Mode::Tier(i),
     };
@@ -1204,6 +1208,23 @@ fn range_join_cover(
         return Ok(super::wlfm::canon_tiers::Mode::Tier(i));
     };
     cover_in(file, "range join", rows, levers, rounds, i)
+}
+
+/// ★ Design W: a range leaf's mode on the release's W list (each entry a leaf tier and its wrap),
+/// by [`tier_cover`]'s rule: its tier when the list has it, else the least covering entry as a
+/// stated shape (the prover pads; the verifier, deriving the same rows, makes the same choice, so
+/// the padded tier is a function of the block), else refused by name. A W release build before its
+/// list reads natural tiers.
+fn w_leaf_cover(
+    rows: &super::wlfm::ProgramRows,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+    i: usize,
+) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    match super::cluster_levels::w_list_file()? {
+        None => Ok(super::wlfm::canon_tiers::Mode::Tier(i)),
+        Some(file) => cover_in(file, "range leaf", rows, levers, rounds, i),
+    }
 }
 
 /// [`tier_cover`]'s rule on `file` for the level named `what`.
@@ -1276,14 +1297,18 @@ fn cover_in(
         rounds,
     };
     // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the range join
-    // padded to the largest covering entry (the mutation test of the least-cover rule).
+    // (or, design W, a range leaf) padded to the largest covering entry (the mutation test of the
+    // least-cover rule).
     #[cfg(feature = "r2-fault")]
-    let larger = what == "range join"
-        && super::route2_open::r2_fault_word().as_deref() == Some("range-join-pad-larger");
+    let larger = match super::route2_open::r2_fault_word().as_deref() {
+        Some("range-join-pad-larger") => what == "range join",
+        Some("range-leaf-pad-larger") => what == "range leaf",
+        _ => false,
+    };
     #[cfg(not(feature = "r2-fault"))]
     let larger = false;
     let entry = if larger {
-        eprintln!("R2FAULT range-join-pad-larger: the prover pads the join to the largest cover");
+        eprintln!("R2FAULT pad-larger: the prover pads the {what} to the largest cover");
         file.entries
             .iter()
             .filter(|e| needs.fits(&e.l1))
