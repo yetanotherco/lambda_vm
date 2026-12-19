@@ -95,13 +95,20 @@ impl<B: KcBuild> Wires<B> {
         self.cells.extend_from_slice(xs);
     }
 
-    /// A run of nodes: their words (each node's word count is structure).
+    /// A run of nodes: their words. Structure: the count, then the nodes' common word count, or
+    /// `u64::MAX` and each node's word count when they differ.
     pub fn digest_run(&mut self, xs: &[B::Digest]) {
         self.shape.push(xs.len() as u64);
+        let first = xs.first().map_or(0, |d| d.as_ref().len());
+        if xs.iter().all(|d| d.as_ref().len() == first) {
+            self.shape.push(first as u64);
+        } else {
+            self.shape.push(u64::MAX);
+            self.shape
+                .extend(xs.iter().map(|d| d.as_ref().len() as u64));
+        }
         for d in xs {
-            let words = d.as_ref();
-            self.shape.push(words.len() as u64);
-            self.cells.extend_from_slice(words);
+            self.cells.extend_from_slice(d.as_ref());
         }
     }
 

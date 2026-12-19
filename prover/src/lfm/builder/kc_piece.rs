@@ -111,7 +111,7 @@ pub(crate) struct PieceLib {
     #[cfg(test)]
     pub(crate) timed: bool,
     #[cfg(test)]
-    pub(crate) cost: HashMap<&'static str, (u64, u64)>,
+    pub(crate) cost: HashMap<&'static str, (u64, u64, u64)>,
 }
 
 impl PieceLib {
@@ -229,9 +229,9 @@ impl PieceLib {
         ]);
         k.extend(ports.caps.iter().map(|c| c.nodes as u64));
         k.push(u64::from(pool_closed) | u64::from(uniform) << 1);
-        // The bucket: the key's words so far (the pattern below is compared exactly, not hashed).
-        let mut h = 0xCBF2_9CE4_8422_2325u64;
-        for &w in &self.key {
+        // The bucket: the key's first words and its length so far (the rest is compared exactly).
+        let mut h = 0xCBF2_9CE4_8422_2325u64 ^ self.key.len() as u64;
+        for &w in &self.key[..self.key.len().min(32)] {
             h = (h ^ w).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
         }
         // The port pattern. The ports as maximal runs of adjacent addresses (each one past its
@@ -425,9 +425,12 @@ impl LfmBuilder {
             stats.replayed += 1;
             #[cfg(test)]
             if let Some(t0) = t0 {
+                let ns = t0.elapsed().as_nanos() as u64;
+                let n = lib.ports.len() as u64;
                 let e = lib.cost.entry(label).or_default();
                 e.0 += 1;
-                e.1 += t0.elapsed().as_nanos() as u64;
+                e.1 += ns;
+                e.2 += n;
             }
             self.pieces = Some(lib);
             return out;

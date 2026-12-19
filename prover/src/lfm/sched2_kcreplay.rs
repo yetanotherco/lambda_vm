@@ -2380,10 +2380,11 @@ fn kcreplay() {
                     if let Some(l) = plib.as_mut() {
                         let mut cost: Vec<_> = l.cost.drain().collect();
                         cost.sort();
-                        for (label, (n, ns)) in cost {
+                        for (label, (n, ns, ports)) in cost {
                             println!(
-                                "KC {block} PIECE COST {label}: {n} replays, {:.0} ns a replay in the builder (lookup + apply + out-wires; timer pair {pair:.0} ns subtracted)",
-                                ns as f64 / n as f64 - pair
+                                "KC {block} PIECE COST {label}: {n} replays, {:.0} ns a replay in the builder (lookup + apply + out-wires; timer pair {pair:.0} ns subtracted), {:.0} ports a call",
+                                ns as f64 / n as f64 - pair,
+                                ports as f64 / n as f64
                             );
                         }
                     }
