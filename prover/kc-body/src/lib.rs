@@ -16,6 +16,7 @@
 extern crate alloc;
 
 pub mod air;
+pub mod b3;
 pub mod bus;
 pub mod cap;
 pub mod fold;
@@ -58,6 +59,10 @@ pub trait KcBuild {
     type Ext: Copy;
     /// A word cell (four lanes).
     type Cell: Copy;
+    /// A boolean wire.
+    type Bit: Copy;
+    /// A base literal: a value the body passes through, never reads.
+    type LitFelt: Copy;
     /// An extension literal: an instance value the body passes through, never reads.
     type LitExt: Copy;
 
@@ -72,12 +77,40 @@ pub trait KcBuild {
     fn ext_const_use(&mut self, c: ConstUse<Self::LitExt>) -> Self::Ext;
     /// A code constant as an extension element (pooled).
     fn ext_code(&mut self, c: Code) -> Self::Ext;
+    /// `a·b` in the base field.
+    fn mul(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
     /// `a·b + c` in the base field.
     fn mul_add(&mut self, a: Self::Felt, b: Self::Felt, c: Self::Felt) -> Self::Felt;
     /// An extension wire times a base wire.
     fn emul_base(&mut self, a: Self::Ext, b: Self::Felt) -> Self::Ext;
     /// A code constant as a base element (pooled).
     fn felt_code(&mut self, c: Code) -> Self::Felt;
+    /// A pooled base constant, resolved as `c` says.
+    fn felt_const_use(&mut self, c: ConstUse<Self::LitFelt>) -> Self::Felt;
+    /// A pooled word constant whose four lanes the code fixes (a midstate).
+    fn word_code(&mut self, lanes: [u64; 4]) -> Self::Cell;
+    /// A base wire as a word cell (no instruction).
+    fn felt_cell(&mut self, f: Self::Felt) -> Self::Cell;
+    /// A word cell as a base wire (no instruction).
+    fn cell_felt(&mut self, c: Self::Cell) -> Self::Felt;
+    /// `(bit ? r : l, bit ? l : r)`.
+    fn select(&mut self, bit: Self::Bit, l: Self::Cell, r: Self::Cell) -> [Self::Cell; 2];
+    /// One BLAKE3 compression on the lean tables: the digest's two words.
+    fn b3_compress(
+        &mut self,
+        cv: b3::Cv<Self::Cell>,
+        block: b3::Block<Self::Cell>,
+        block_len: u8,
+        flags: u8,
+    ) -> [Self::Cell; 2];
+    /// [`KcBuild::b3_compress`] with the byte-reversed digest after it (four words).
+    fn b3_compress_rev(
+        &mut self,
+        cv: b3::Cv<Self::Cell>,
+        block: b3::Block<Self::Cell>,
+        block_len: u8,
+        flags: u8,
+    ) -> [Self::Cell; 4];
     /// A word's four lanes.
     fn unpack(&mut self, w: Self::Cell) -> [Self::Felt; 4];
     /// Four lanes as one word.

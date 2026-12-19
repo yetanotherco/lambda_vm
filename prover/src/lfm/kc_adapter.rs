@@ -7,7 +7,7 @@ use kc_body::{Code, ConstUse, KcBuild};
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension};
 
-use super::builder::{Cell, Ext, Felt, LfmBuilder};
+use super::builder::{B3Block, B3Cv, Bit, Cell, Ext, Felt, LfmBuilder};
 
 fn code_fee(c: Code) -> FEE {
     match c {
@@ -17,6 +17,20 @@ fn code_fee(c: Code) -> FEE {
         Code::NewtonScale(j) => super::whir_poly::newton_step_constants(j as usize)[0],
         Code::NewtonShift(j) => super::whir_poly::newton_step_constants(j as usize)[1],
         Code::TwoInv => code_fe(Code::TwoInv).to_extension::<GoldilocksExtension>(),
+    }
+}
+
+fn b3_cv(cv: kc_body::b3::Cv<Cell>) -> B3Cv {
+    match cv {
+        kc_body::b3::Cv::Iv => B3Cv::Iv,
+        kc_body::b3::Cv::Words(w) => B3Cv::Words(w),
+    }
+}
+
+fn b3_block(block: kc_body::b3::Block<Cell>) -> B3Block {
+    match block {
+        kc_body::b3::Block::Lanes(w) => B3Block::Lanes(w),
+        kc_body::b3::Block::Felts(w) => B3Block::Felts(w),
     }
 }
 
@@ -36,6 +50,8 @@ impl KcBuild for LfmBuilder {
     type Felt = Felt;
     type Ext = Ext;
     type Cell = Cell;
+    type Bit = Bit;
+    type LitFelt = FE;
     type LitExt = FEE;
 
     fn eadd(&mut self, a: Ext, b: Ext) -> Ext {
@@ -83,6 +99,69 @@ impl KcBuild for LfmBuilder {
     #[track_caller]
     fn ext_code(&mut self, c: Code) -> Ext {
         self.ext_const(&code_fee(c))
+    }
+    fn mul(&mut self, a: Felt, b: Felt) -> Felt {
+        LfmBuilder::mul(self, a, b)
+    }
+    /// As [`KcBuild::ext_const_use`], in the base field.
+    #[track_caller]
+    fn felt_const_use(&mut self, c: ConstUse<FE>) -> Felt {
+        match c {
+            ConstUse::Release(addr, v) => {
+                let f = self.felt_const(v);
+                assert_eq!(
+                    f.addr().0,
+                    addr,
+                    "a pooled request resolved off its decision (release row)"
+                );
+                f
+            }
+            ConstUse::Fresh(v) => {
+                let first = self.next_addr();
+                let f = self.felt_const(v);
+                assert!(
+                    f.addr().0 >= first,
+                    "a pooled request resolved off its decision (fresh row)"
+                );
+                f
+            }
+            ConstUse::Interned(v) => self.felt_const(v),
+        }
+    }
+    #[track_caller]
+    fn word_code(&mut self, lanes: [u64; 4]) -> Cell {
+        self.digest_const(core::array::from_fn(|l| FE::from(lanes[l])))
+            .as_cell()
+    }
+    fn felt_cell(&mut self, f: Felt) -> Cell {
+        f.as_cell()
+    }
+    fn cell_felt(&mut self, c: Cell) -> Felt {
+        Felt(c.addr())
+    }
+    fn select(&mut self, bit: Bit, l: Cell, r: Cell) -> [Cell; 2] {
+        let (a, b) = LfmBuilder::select(self, bit, l, r);
+        [a, b]
+    }
+    fn b3_compress(
+        &mut self,
+        cv: kc_body::b3::Cv<Cell>,
+        block: kc_body::b3::Block<Cell>,
+        block_len: u8,
+        flags: u8,
+    ) -> [Cell; 2] {
+        LfmBuilder::b3_compress(self, b3_cv(cv), b3_block(block), block_len, flags)
+    }
+    fn b3_compress_rev(
+        &mut self,
+        cv: kc_body::b3::Cv<Cell>,
+        block: kc_body::b3::Block<Cell>,
+        block_len: u8,
+        flags: u8,
+    ) -> [Cell; 4] {
+        let ([d0, d1], [r0, r1]) =
+            LfmBuilder::b3_compress_rev(self, b3_cv(cv), b3_block(block), block_len, flags);
+        [d0, d1, r0, r1]
     }
     fn mul_add(&mut self, a: Felt, b: Felt, c: Felt) -> Felt {
         LfmBuilder::mul_add(self, a, b, c)

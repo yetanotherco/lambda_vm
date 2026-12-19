@@ -2,6 +2,20 @@ air.rs: pub enum Step<L> {
 air.rs: pub fn emit_steps<B: KcBuild>(
 air.rs: pub fn emit_program<B: KcBuild>(
 air.rs: pub fn emit_combine<B: KcBuild>(
+b3.rs: pub const BLOCK_LEN: usize = 64;
+b3.rs: pub const fn num_blocks(len_bytes: usize) -> usize {
+b3.rs: pub const fn block_flags(index: usize, num_blocks: usize) -> u32 {
+b3.rs: pub const fn block_len_of(index: usize, len_bytes: usize) -> u32 {
+b3.rs: pub enum Cv<C> {
+b3.rs: pub enum Block<C> {
+b3.rs: pub fn chain_from<B: KcBuild>(
+b3.rs: pub fn hash_pair<B: KcBuild>(
+b3.rs: pub fn absorb_all<B: KcBuild>(
+b3.rs: pub fn midstate_words<B: KcBuild>(b: &mut B, cv: &[u32; 8]) -> [B::Cell; 2] {
+b3.rs: pub fn felt_chain<B: KcBuild>(
+b3.rs: pub fn resumed<B: KcBuild>(
+b3.rs: pub fn felts_resumed<B: KcBuild>(
+b3.rs: pub fn pow_bits<B: KcBuild>(
 bus.rs: pub enum Term<L> {
 bus.rs: pub enum Tail<L> {
 bus.rs: pub struct Affine<L> {
@@ -17,6 +31,7 @@ bus.rs: pub fn emit_eq_evals<B: KcBuild>(b: &mut B, point: &[B::Ext]) -> Vec<B::
 cap.rs: pub fn pack_digest<B: KcBuild>(b: &mut B, d: &[B::Cell]) -> B::Cell {
 fold.rs: pub fn prepare_lean_alphas<B: KcBuild>(b: &mut B, alphas: &[B::Ext]) -> (Vec<B::Ext>, B::Felt) {
 lib.rs: pub mod air;
+lib.rs: pub mod b3;
 lib.rs: pub mod bus;
 lib.rs: pub mod cap;
 lib.rs: pub mod fold;
@@ -28,6 +43,8 @@ lib.rs: pub trait KcBuild {
 lib.rs: type Felt: Copy;
 lib.rs: type Ext: Copy;
 lib.rs: type Cell: Copy;
+lib.rs: type Bit: Copy;
+lib.rs: type LitFelt: Copy;
 lib.rs: type LitExt: Copy;
 lib.rs: fn eadd(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
 lib.rs: fn esub(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
@@ -36,9 +53,17 @@ lib.rs: fn emul_add(&mut self, a: Self::Ext, b: Self::Ext, c: Self::Ext) -> Self
 lib.rs: fn ext_lit(&mut self, v: Self::LitExt) -> Self::Ext;
 lib.rs: fn ext_const_use(&mut self, c: ConstUse<Self::LitExt>) -> Self::Ext;
 lib.rs: fn ext_code(&mut self, c: Code) -> Self::Ext;
+lib.rs: fn mul(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
 lib.rs: fn mul_add(&mut self, a: Self::Felt, b: Self::Felt, c: Self::Felt) -> Self::Felt;
 lib.rs: fn emul_base(&mut self, a: Self::Ext, b: Self::Felt) -> Self::Ext;
 lib.rs: fn felt_code(&mut self, c: Code) -> Self::Felt;
+lib.rs: fn felt_const_use(&mut self, c: ConstUse<Self::LitFelt>) -> Self::Felt;
+lib.rs: fn word_code(&mut self, lanes: [u64; 4]) -> Self::Cell;
+lib.rs: fn felt_cell(&mut self, f: Self::Felt) -> Self::Cell;
+lib.rs: fn cell_felt(&mut self, c: Self::Cell) -> Self::Felt;
+lib.rs: fn select(&mut self, bit: Self::Bit, l: Self::Cell, r: Self::Cell) -> [Self::Cell; 2];
+lib.rs: fn b3_compress(
+lib.rs: fn b3_compress_rev(
 lib.rs: fn unpack(&mut self, w: Self::Cell) -> [Self::Felt; 4];
 lib.rs: fn pack_word(&mut self, lanes: [Self::Felt; 4]) -> Self::Cell;
 lib.rs: fn enter(&mut self, label: &'static str);

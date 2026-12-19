@@ -178,7 +178,10 @@ impl WrapHash {
             return b2_digest(&o);
         }
         #[allow(unreachable_code)]
-        b3_felt_chain(b, ChainStart::Iv, 0, values, 8 * values.len())
+        {
+            let d = kc_body::b3::felt_chain(b, kc_body::b3::Cv::Iv, 0, values, 8 * values.len());
+            WrapDigest::from_pair(d[0], d[1])
+        }
     }
 
     /// The production Merkle PARENT hash: `hash(left ‖ right)`.
@@ -199,13 +202,11 @@ impl WrapHash {
         // or `Pack`, the head range-checks every lane.
         #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
         {
-            let (out, _) = b3_lean_compress(
+            let out = kc_body::b3::hash_pair(
                 b,
-                ChainStart::Iv,
-                super::builder::B3Block::Lanes([left[0], left[1], right[0], right[1]]),
+                [left[0], left[1]],
+                [right[0], right[1]],
                 (2 * COMMITMENT_BYTES) as u32,
-                super::blake3::chain::FLAGS_ONE_BLOCK,
-                false,
             );
             WrapDigest::from_pair(out[0], out[1])
         }
@@ -333,15 +334,12 @@ pub fn assert_word_eq_lanes(b: &mut LfmBuilder, x: Cell, y_lanes: &[Felt; 4]) {
 /// derive domain points (and their inverses) from query-index bits; the
 /// factors are program constants, so nothing here touches an arena.
 pub fn pow_bits(b: &mut LfmBuilder, bits: &[Bit], factors: &[FE], scale: FE) -> Felt {
-    assert_eq!(bits.len(), factors.len());
-    let mut acc = b.felt_const(scale);
-    for (bit, factor) in bits.iter().zip(factors) {
-        let one = b.felt_const(FE::one());
-        let f = b.felt_const(*factor);
-        let (chosen, _) = b.select(*bit, one.as_cell(), f.as_cell());
-        acc = b.mul(acc, Felt(chosen.0));
-    }
-    acc
+    let fs: Vec<_> = factors
+        .iter()
+        .map(|f| super::whir_bus::decide_felt_const(b, *f))
+        .collect();
+    let scale = super::whir_bus::decide_felt_const(b, scale);
+    kc_body::b3::pow_bits(b, bits, &fs, scale)
 }
 
 /// `Σ_i coeffs[i]·α^i` over ext, coeffs given low-to-high (base cells are
@@ -507,21 +505,14 @@ pub fn bits_to_felt(b: &mut LfmBuilder, bits: &[Bit]) -> Felt {
 /// is read from [`crypto::hash::blake3::chain`] rather than restated here — see
 /// [`blake3_absorb_all`].
 pub fn blake3_256(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> Blake3Digest {
-    blake3_absorb_all(b, stream, len_bytes, false).0
+    let (d, _) = kc_body::b3::absorb_all(b, stream, len_bytes, false);
+    WrapDigest::from_pair(d[0], d[1])
 }
 
-/// `Blake3Std` over `prefix ‖ rest`, where the `skip` 64-byte blocks of
-/// `prefix` are already compressed into the chaining value `midstate`: the
-/// chain resumes at block `skip`, and `stream` holds the halves of `rest` alone.
-/// `len_bytes` is the WHOLE message's length, prefix included, because the flag
-/// schedule (`CHUNK_START` on block 0 only, `CHUNK_END | ROOT` and the true
-/// `block_len` on the last) is the whole message's.
-///
-/// The same function as [`blake3_256`] over the whole message, by the chain's
-/// definition: every block after the first reads only the chaining value, its
-/// own words and its own flags (`blake3_joint`'s midstate note). The midstate
-/// must be a pure function of program constants: a chaining value the prover
-/// could choose would free the chain's start.
+/// `Blake3Std` over `prefix ‖ rest`, where the `skip` 64-byte blocks of `prefix` are already
+/// compressed into the chaining value `midstate` (a pure function of program constants), and
+/// `stream` holds the halves of `rest` alone; `len_bytes` is the whole message's length. The
+/// value-blind body's ([`kc_body::b3::resumed`]).
 pub fn blake3_256_resumed(
     b: &mut LfmBuilder,
     midstate: &[u32; 8],
@@ -529,237 +520,31 @@ pub fn blake3_256_resumed(
     stream: &[Felt],
     len_bytes: usize,
 ) -> Blake3Digest {
-    use super::blake3::chain::BLOCK_LEN;
-    assert!(
-        skip >= 1 && len_bytes > skip * BLOCK_LEN,
-        "a resumed chain skips at least one block and leaves at least one"
-    );
-    let _ = b.felt_const(FE::zero());
-    let h = midstate_words(b, midstate);
-    blake3_chain_from(b, ChainStart::Words(h), skip, stream, len_bytes, false).0
+    let d = kc_body::b3::resumed(b, midstate, skip, stream, len_bytes);
+    WrapDigest::from_pair(d[0], d[1])
 }
 
-/// A chaining value of program constants as its two interned words.
-fn midstate_words(b: &mut LfmBuilder, cv: &[u32; 8]) -> [Cell; 2] {
-    core::array::from_fn(|w| {
-        b.digest_const(core::array::from_fn(|l| FE::from(u64::from(cv[4 * w + l]))))
-            .as_cell()
-    })
-}
-
-/// [`blake3_256_resumed`] over FELTS rather than their halves: `Blake3Std(
-/// prefix ‖ values)`, each value its canonical eight big-endian bytes, the
-/// prefix's `skip` blocks already the chaining value `midstate`. The values
-/// enter as `Felts` blocks (no `BitDec` a value).
+/// [`blake3_256_resumed`] over FELTS rather than their halves: each value its canonical eight
+/// big-endian bytes, entering as `Felts` blocks ([`kc_body::b3::felts_resumed`]).
 pub fn blake3_felts_resumed(
     b: &mut LfmBuilder,
     midstate: &[u32; 8],
     skip: usize,
     values: &[Felt],
 ) -> Blake3Digest {
-    use super::blake3::chain::BLOCK_LEN;
-    let _ = b.felt_const(FE::zero());
-    let h = midstate_words(b, midstate);
-    b3_felt_chain(
-        b,
-        ChainStart::Words(h),
-        skip,
-        values,
-        skip * BLOCK_LEN + 8 * values.len(),
-    )
+    let d = kc_body::b3::felts_resumed(b, midstate, skip, values);
+    WrapDigest::from_pair(d[0], d[1])
 }
 
-/// Where a BLAKE3 chain starts: BLAKE3's IV (the lean head reads none), or a
-/// chaining value held in two words (a digest, or a prefix's midstate).
-#[derive(Clone, Copy)]
-enum ChainStart {
-    Iv,
-    Words([Cell; 2]),
-}
-
-/// The lean tables' one compression of the chain: the chaining value (the IV
-/// row reads none), the block, and the framing's `block_len` and flags.
-fn b3_lean_compress(
-    b: &mut LfmBuilder,
-    cv: ChainStart,
-    block: super::builder::B3Block,
-    block_len: u32,
-    flags: u32,
-    want_rev: bool,
-) -> ([Cell; 2], Option<[Cell; 2]>) {
-    use super::builder::B3Cv;
-    let cv = match cv {
-        ChainStart::Iv => B3Cv::Iv,
-        ChainStart::Words(w) => B3Cv::Words(w),
-    };
-    let block_len = u8::try_from(block_len).expect("a block is at most 64 bytes");
-    let flags = u8::try_from(flags).expect("BLAKE3's flags are one byte");
-    if want_rev {
-        let (d, rev) = b.b3_compress_rev(cv, block, block_len, flags);
-        (d, Some(rev))
-    } else {
-        (b.b3_compress(cv, block, block_len, flags), None)
-    }
-}
-
-/// `Blake3Std` over `values`' canonical big-endian bytes from block `first`
-/// of a `len_bytes`-byte message (the blocks before it already `start`), each
-/// block eight felts as two `Felts` words on the lean tables — the head
-/// renders and range-checks the bytes, so no `BitDec` is emitted. A block past
-/// the values is zero felts: zero bytes, BLAKE3's own padding, under the
-/// block's true `block_len`. Each felt is packed into its word by a `Pack`,
-/// which receives it as a base token: a hinted value's upper lanes are pinned
-/// to zero there.
-fn b3_felt_chain(
-    b: &mut LfmBuilder,
-    start: ChainStart,
-    first: usize,
-    values: &[Felt],
-    len_bytes: usize,
-) -> Blake3Digest {
-    use super::blake3::chain::{BLOCK_LEN, block_flags, block_len_of, num_blocks};
-    use super::builder::B3Block;
-    const FELTS_PER_BLOCK: usize = BLOCK_LEN / 8;
-    assert_eq!(
-        len_bytes - first * BLOCK_LEN,
-        8 * values.len(),
-        "the values are the message past the skipped blocks"
-    );
-    let zero = b.felt_const(FE::zero());
-    let blocks = num_blocks(len_bytes);
-    let mut cv = start;
-    for block in first..blocks {
-        let at = (block - first) * FELTS_PER_BLOCK;
-        let felt = |k: usize| values.get(at + k).copied().unwrap_or(zero);
-        let w0 = b.pack_word([felt(0), felt(1), felt(2), felt(3)]);
-        let w1 = b.pack_word([felt(4), felt(5), felt(6), felt(7)]);
-        let (out, _) = b3_lean_compress(
-            b,
-            cv,
-            B3Block::Felts([w0, w1]),
-            block_len_of(block, len_bytes),
-            block_flags(block, blocks),
-            false,
-        );
-        cv = ChainStart::Words(out);
-    }
-    match cv {
-        ChainStart::Words([d0, d1]) => WrapDigest::from_pair(d0, d1),
-        ChainStart::Iv => unreachable!("a chain compresses at least one block"),
-    }
-}
-
-/// [`blake3_256`] returning BOTH digests — plain and byte-reversed — off the one
-/// compression that produces them.
+/// [`blake3_256`] returning BOTH digests, plain and byte-reversed, off the one compression that
+/// produces them.
 pub fn blake3_256_with_rev(
     b: &mut LfmBuilder,
     stream: &[Felt],
     len_bytes: usize,
 ) -> (Blake3Digest, [Cell; 2]) {
-    let (digest, rev) = blake3_absorb_all(b, stream, len_bytes, true);
-    (digest, rev.expect("requested"))
-}
-
-/// The `Blake3Chain` framing, emitted.
-///
-/// Three properties, each a place a port goes wrong silently, so each is
-/// named:
-///
-/// - **No padding constants.** BLAKE3 zero-pads: a half past the message is
-///   the shared zero cell, full stop.
-/// - **`block_len` is data, not shape-implied.** The final block carries the
-///   true byte count. Compile-time known, so it is an interned constant — but it
-///   must be *emitted*.
-/// - **Flags are a three-value schedule, not a constant.** First / interior /
-///   last, with a single-block message carrying both ends at once
-///   (`CHUNK_START | CHUNK_END | ROOT`), which is exactly the parent form.
-///
-/// ★ The schedule is [`chain::block_flags`] / [`chain::block_len_of`] /
-/// [`chain::num_blocks`] — the host hasher's own, hoisted into `crypto` for
-/// this caller. A second statement of "which block carries `CHUNK_START`" is the
-/// single most likely way for an in-machine hash to differ from the host's by
-/// one compression's flags, and that difference is a valid proof of the wrong
-/// digest.
-fn blake3_absorb_all(
-    b: &mut LfmBuilder,
-    stream: &[Felt],
-    len_bytes: usize,
-    want_rev: bool,
-) -> (Blake3Digest, Option<[Cell; 2]>) {
-    // The zero cell first: interning emits a `Const` at first use, so this
-    // order is the program's (the chain's own lookup below is a hit). The lean
-    // IV row reads no chaining value: nothing to intern.
-    let _ = b.felt_const(FE::zero());
-    blake3_chain_from(b, ChainStart::Iv, 0, stream, len_bytes, want_rev)
-}
-
-/// The chain of [`blake3_absorb_all`] from chaining value `h` at block
-/// `first`: blocks `first..` of a `len_bytes`-byte message whose halves from
-/// byte `64 · first` on are `stream`. At `first = 0` from the IV it is the
-/// whole message's chain, row for row.
-fn blake3_chain_from(
-    b: &mut LfmBuilder,
-    start: ChainStart,
-    first: usize,
-    stream: &[Felt],
-    len_bytes: usize,
-    want_rev: bool,
-) -> (Blake3Digest, Option<[Cell; 2]>) {
-    use super::blake3::chain::{BLOCK_LEN, block_flags, block_len_of, num_blocks};
-    use super::keccak_host::{BYTES_PER_HALF, num_stream_halves};
-
-    assert_eq!(
-        stream.len(),
-        num_stream_halves(len_bytes - first * BLOCK_LEN),
-        "stream must hold exactly ceil(len_bytes / 4) halves past the skipped blocks"
-    );
-
-    /// `u32` halves in one 64-byte BLAKE3 block: the message words `m[0..16]`.
-    const HALVES_PER_BLOCK: usize = BLOCK_LEN / BYTES_PER_HALF; // 16
-    /// Machine words the message occupies, four `u32` lanes each.
-    const MESSAGE_WORDS: usize = HALVES_PER_BLOCK / 4; // 4
-
-    let zero = b.felt_const(FE::zero());
-    let blocks = num_blocks(len_bytes);
-    let mut rev: Option<[Cell; 2]> = None;
-    let mut cv = start;
-
-    for block in first..blocks {
-        // Design B: one compression is one body, whatever the message length.
-        let _s = super::builder::census_hook::Scope::new("wrap_block");
-        // Half `h` of this block is half `(block − first) * 16 + h` of the
-        // stream; both a block (64 bytes) and a half (4 bytes) divide evenly, so
-        // the two indexings line up with no straddling. Halves past the message
-        // are the zero cell — the zero padding, with nothing to splice.
-        let message: [Cell; MESSAGE_WORDS] = core::array::from_fn(|w| {
-            let lane = |l: usize| {
-                let g = (block - first) * HALVES_PER_BLOCK + 4 * w + l;
-                if g < stream.len() { stream[g] } else { zero }
-            };
-            b.pack_word([lane(0), lane(1), lane(2), lane(3)])
-        });
-
-        let last = block + 1 == blocks;
-        // The lean tables' row: `block_len` and the flags are the row's
-        // constants, the chaining value the IV or the last digest.
-        let (out, rev_words) = b3_lean_compress(
-            b,
-            cv,
-            super::builder::B3Block::Lanes(message),
-            block_len_of(block, len_bytes),
-            block_flags(block, blocks),
-            last && want_rev,
-        );
-        if rev_words.is_some() {
-            rev = rev_words;
-        }
-        cv = ChainStart::Words(out);
-    }
-
-    match cv {
-        ChainStart::Words([d0, d1]) => (WrapDigest::from_pair(d0, d1), rev),
-        ChainStart::Iv => unreachable!("a chain compresses at least one block"),
-    }
+    let (d, rev) = kc_body::b3::absorb_all(b, stream, len_bytes, true);
+    (WrapDigest::from_pair(d[0], d[1]), rev.expect("requested"))
 }
 
 // ============================== BLAKE2b (lean B2L) ==============================
@@ -968,4 +753,364 @@ pub fn blake2b_pair40(b: &mut LfmBuilder, left: &[Cell], right: &[Cell]) -> Wrap
         false,
     );
     b2_digest(&o)
+}
+
+/// The pre-port BLAKE3 core and `pow_bits`, kept as the stage-2 test oracle.
+#[cfg(test)]
+mod legacy_b3 {
+    #![allow(dead_code)]
+    use super::super::builder::{Bit, Cell, Felt, LfmBuilder};
+    use super::{Blake3Digest, WrapDigest};
+    use crate::tables::types::FE;
+
+    pub fn blake3_256(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> Blake3Digest {
+        blake3_absorb_all(b, stream, len_bytes, false).0
+    }
+
+    /// `Blake3Std` over `prefix ‖ rest`, where the `skip` 64-byte blocks of
+    /// `prefix` are already compressed into the chaining value `midstate`: the
+    /// chain resumes at block `skip`, and `stream` holds the halves of `rest` alone.
+    /// `len_bytes` is the WHOLE message's length, prefix included, because the flag
+    /// schedule (`CHUNK_START` on block 0 only, `CHUNK_END | ROOT` and the true
+    /// `block_len` on the last) is the whole message's.
+    ///
+    /// The same function as [`blake3_256`] over the whole message, by the chain's
+    /// definition: every block after the first reads only the chaining value, its
+    /// own words and its own flags (`blake3_joint`'s midstate note). The midstate
+    /// must be a pure function of program constants: a chaining value the prover
+    /// could choose would free the chain's start.
+    pub fn blake3_256_resumed(
+        b: &mut LfmBuilder,
+        midstate: &[u32; 8],
+        skip: usize,
+        stream: &[Felt],
+        len_bytes: usize,
+    ) -> Blake3Digest {
+        use super::super::blake3::chain::BLOCK_LEN;
+        assert!(
+            skip >= 1 && len_bytes > skip * BLOCK_LEN,
+            "a resumed chain skips at least one block and leaves at least one"
+        );
+        let _ = b.felt_const(FE::zero());
+        let h = midstate_words(b, midstate);
+        blake3_chain_from(b, ChainStart::Words(h), skip, stream, len_bytes, false).0
+    }
+
+    /// A chaining value of program constants as its two interned words.
+    fn midstate_words(b: &mut LfmBuilder, cv: &[u32; 8]) -> [Cell; 2] {
+        core::array::from_fn(|w| {
+            b.digest_const(core::array::from_fn(|l| FE::from(u64::from(cv[4 * w + l]))))
+                .as_cell()
+        })
+    }
+
+    /// [`blake3_256_resumed`] over FELTS rather than their halves: `Blake3Std(
+    /// prefix ‖ values)`, each value its canonical eight big-endian bytes, the
+    /// prefix's `skip` blocks already the chaining value `midstate`. The values
+    /// enter as `Felts` blocks (no `BitDec` a value).
+    pub fn blake3_felts_resumed(
+        b: &mut LfmBuilder,
+        midstate: &[u32; 8],
+        skip: usize,
+        values: &[Felt],
+    ) -> Blake3Digest {
+        use super::super::blake3::chain::BLOCK_LEN;
+        let _ = b.felt_const(FE::zero());
+        let h = midstate_words(b, midstate);
+        b3_felt_chain(
+            b,
+            ChainStart::Words(h),
+            skip,
+            values,
+            skip * BLOCK_LEN + 8 * values.len(),
+        )
+    }
+
+    /// Where a BLAKE3 chain starts: BLAKE3's IV (the lean head reads none), or a
+    /// chaining value held in two words (a digest, or a prefix's midstate).
+    #[derive(Clone, Copy)]
+    enum ChainStart {
+        Iv,
+        Words([Cell; 2]),
+    }
+
+    /// The lean tables' one compression of the chain: the chaining value (the IV
+    /// row reads none), the block, and the framing's `block_len` and flags.
+    fn b3_lean_compress(
+        b: &mut LfmBuilder,
+        cv: ChainStart,
+        block: super::super::builder::B3Block,
+        block_len: u32,
+        flags: u32,
+        want_rev: bool,
+    ) -> ([Cell; 2], Option<[Cell; 2]>) {
+        use super::super::builder::B3Cv;
+        let cv = match cv {
+            ChainStart::Iv => B3Cv::Iv,
+            ChainStart::Words(w) => B3Cv::Words(w),
+        };
+        let block_len = u8::try_from(block_len).expect("a block is at most 64 bytes");
+        let flags = u8::try_from(flags).expect("BLAKE3's flags are one byte");
+        if want_rev {
+            let (d, rev) = b.b3_compress_rev(cv, block, block_len, flags);
+            (d, Some(rev))
+        } else {
+            (b.b3_compress(cv, block, block_len, flags), None)
+        }
+    }
+
+    /// `Blake3Std` over `values`' canonical big-endian bytes from block `first`
+    /// of a `len_bytes`-byte message (the blocks before it already `start`), each
+    /// block eight felts as two `Felts` words on the lean tables — the head
+    /// renders and range-checks the bytes, so no `BitDec` is emitted. A block past
+    /// the values is zero felts: zero bytes, BLAKE3's own padding, under the
+    /// block's true `block_len`. Each felt is packed into its word by a `Pack`,
+    /// which receives it as a base token: a hinted value's upper lanes are pinned
+    /// to zero there.
+    fn b3_felt_chain(
+        b: &mut LfmBuilder,
+        start: ChainStart,
+        first: usize,
+        values: &[Felt],
+        len_bytes: usize,
+    ) -> Blake3Digest {
+        use super::super::blake3::chain::{BLOCK_LEN, block_flags, block_len_of, num_blocks};
+        use super::super::builder::B3Block;
+        const FELTS_PER_BLOCK: usize = BLOCK_LEN / 8;
+        assert_eq!(
+            len_bytes - first * BLOCK_LEN,
+            8 * values.len(),
+            "the values are the message past the skipped blocks"
+        );
+        let zero = b.felt_const(FE::zero());
+        let blocks = num_blocks(len_bytes);
+        let mut cv = start;
+        for block in first..blocks {
+            let at = (block - first) * FELTS_PER_BLOCK;
+            let felt = |k: usize| values.get(at + k).copied().unwrap_or(zero);
+            let w0 = b.pack_word([felt(0), felt(1), felt(2), felt(3)]);
+            let w1 = b.pack_word([felt(4), felt(5), felt(6), felt(7)]);
+            let (out, _) = b3_lean_compress(
+                b,
+                cv,
+                B3Block::Felts([w0, w1]),
+                block_len_of(block, len_bytes),
+                block_flags(block, blocks),
+                false,
+            );
+            cv = ChainStart::Words(out);
+        }
+        match cv {
+            ChainStart::Words([d0, d1]) => WrapDigest::from_pair(d0, d1),
+            ChainStart::Iv => unreachable!("a chain compresses at least one block"),
+        }
+    }
+
+    /// [`blake3_256`] returning BOTH digests — plain and byte-reversed — off the one
+    /// compression that produces them.
+    pub fn blake3_256_with_rev(
+        b: &mut LfmBuilder,
+        stream: &[Felt],
+        len_bytes: usize,
+    ) -> (Blake3Digest, [Cell; 2]) {
+        let (digest, rev) = blake3_absorb_all(b, stream, len_bytes, true);
+        (digest, rev.expect("requested"))
+    }
+
+    /// The `Blake3Chain` framing, emitted.
+    ///
+    /// Three properties, each a place a port goes wrong silently, so each is
+    /// named:
+    ///
+    /// - **No padding constants.** BLAKE3 zero-pads: a half past the message is
+    ///   the shared zero cell, full stop.
+    /// - **`block_len` is data, not shape-implied.** The final block carries the
+    ///   true byte count. Compile-time known, so it is an interned constant — but it
+    ///   must be *emitted*.
+    /// - **Flags are a three-value schedule, not a constant.** First / interior /
+    ///   last, with a single-block message carrying both ends at once
+    ///   (`CHUNK_START | CHUNK_END | ROOT`), which is exactly the parent form.
+    ///
+    /// ★ The schedule is [`chain::block_flags`] / [`chain::block_len_of`] /
+    /// [`chain::num_blocks`] — the host hasher's own, hoisted into `crypto` for
+    /// this caller. A second statement of "which block carries `CHUNK_START`" is the
+    /// single most likely way for an in-machine hash to differ from the host's by
+    /// one compression's flags, and that difference is a valid proof of the wrong
+    /// digest.
+    fn blake3_absorb_all(
+        b: &mut LfmBuilder,
+        stream: &[Felt],
+        len_bytes: usize,
+        want_rev: bool,
+    ) -> (Blake3Digest, Option<[Cell; 2]>) {
+        // The zero cell first: interning emits a `Const` at first use, so this
+        // order is the program's (the chain's own lookup below is a hit). The lean
+        // IV row reads no chaining value: nothing to intern.
+        let _ = b.felt_const(FE::zero());
+        blake3_chain_from(b, ChainStart::Iv, 0, stream, len_bytes, want_rev)
+    }
+
+    /// The chain of [`blake3_absorb_all`] from chaining value `h` at block
+    /// `first`: blocks `first..` of a `len_bytes`-byte message whose halves from
+    /// byte `64 · first` on are `stream`. At `first = 0` from the IV it is the
+    /// whole message's chain, row for row.
+    fn blake3_chain_from(
+        b: &mut LfmBuilder,
+        start: ChainStart,
+        first: usize,
+        stream: &[Felt],
+        len_bytes: usize,
+        want_rev: bool,
+    ) -> (Blake3Digest, Option<[Cell; 2]>) {
+        use super::super::blake3::chain::{BLOCK_LEN, block_flags, block_len_of, num_blocks};
+        use super::super::keccak_host::{BYTES_PER_HALF, num_stream_halves};
+
+        assert_eq!(
+            stream.len(),
+            num_stream_halves(len_bytes - first * BLOCK_LEN),
+            "stream must hold exactly ceil(len_bytes / 4) halves past the skipped blocks"
+        );
+
+        /// `u32` halves in one 64-byte BLAKE3 block: the message words `m[0..16]`.
+        const HALVES_PER_BLOCK: usize = BLOCK_LEN / BYTES_PER_HALF; // 16
+        /// Machine words the message occupies, four `u32` lanes each.
+        const MESSAGE_WORDS: usize = HALVES_PER_BLOCK / 4; // 4
+
+        let zero = b.felt_const(FE::zero());
+        let blocks = num_blocks(len_bytes);
+        let mut rev: Option<[Cell; 2]> = None;
+        let mut cv = start;
+
+        for block in first..blocks {
+            // Design B: one compression is one body, whatever the message length.
+            let _s = super::super::builder::census_hook::Scope::new("wrap_block");
+            // Half `h` of this block is half `(block − first) * 16 + h` of the
+            // stream; both a block (64 bytes) and a half (4 bytes) divide evenly, so
+            // the two indexings line up with no straddling. Halves past the message
+            // are the zero cell — the zero padding, with nothing to splice.
+            let message: [Cell; MESSAGE_WORDS] = core::array::from_fn(|w| {
+                let lane = |l: usize| {
+                    let g = (block - first) * HALVES_PER_BLOCK + 4 * w + l;
+                    if g < stream.len() { stream[g] } else { zero }
+                };
+                b.pack_word([lane(0), lane(1), lane(2), lane(3)])
+            });
+
+            let last = block + 1 == blocks;
+            // The lean tables' row: `block_len` and the flags are the row's
+            // constants, the chaining value the IV or the last digest.
+            let (out, rev_words) = b3_lean_compress(
+                b,
+                cv,
+                super::super::builder::B3Block::Lanes(message),
+                block_len_of(block, len_bytes),
+                block_flags(block, blocks),
+                last && want_rev,
+            );
+            if rev_words.is_some() {
+                rev = rev_words;
+            }
+            cv = ChainStart::Words(out);
+        }
+
+        match cv {
+            ChainStart::Words([d0, d1]) => (WrapDigest::from_pair(d0, d1), rev),
+            ChainStart::Iv => unreachable!("a chain compresses at least one block"),
+        }
+    }
+
+    pub fn pow_bits(b: &mut LfmBuilder, bits: &[Bit], factors: &[FE], scale: FE) -> Felt {
+        assert_eq!(bits.len(), factors.len());
+        let mut acc = b.felt_const(scale);
+        for (bit, factor) in bits.iter().zip(factors) {
+            let one = b.felt_const(FE::one());
+            let f = b.felt_const(*factor);
+            let (chosen, _) = b.select(*bit, one.as_cell(), f.as_cell());
+            acc = b.mul(acc, Felt(chosen.0));
+        }
+        acc
+    }
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+
+    /// The ported BLAKE3 core and `pow_bits` are the pre-port ones instruction for instruction
+    /// and scope mark for scope mark, over message lengths across block edges, resumed chains,
+    /// felt chains and the reversed digest; and the body crate's chain schedule is the host's.
+    #[test]
+    fn ported_b3_core_matches_the_legacy_one() {
+        use super::super::blake3::chain;
+        use super::super::builder::census_hook;
+        for len in 0..1100usize {
+            assert_eq!(
+                kc_body::b3::num_blocks(len),
+                chain::num_blocks(len),
+                "{len}"
+            );
+            for i in 0..chain::num_blocks(len) {
+                assert_eq!(
+                    kc_body::b3::block_len_of(i, len),
+                    chain::block_len_of(i, len)
+                );
+                assert_eq!(
+                    kc_body::b3::block_flags(i, chain::num_blocks(len)),
+                    chain::block_flags(i, chain::num_blocks(len))
+                );
+            }
+        }
+        let mid: [u32; 8] = core::array::from_fn(|i| 0x0101_0101 * (i as u32 + 1));
+        let run = |legacy: bool| {
+            census_hook::ON.with(|o| o.set(true));
+            census_hook::N.with(|n| n.set(0));
+            census_hook::MARKS.with(|m| m.borrow_mut().clear());
+            let mut b = LfmBuilder::new().with_uniform_literals(true);
+            let halves: Vec<Felt> = (0..80u64)
+                .map(|i| b.felt_lit(FE::from(i * 7 + 1)))
+                .collect();
+            for len in [0usize, 1, 4, 63, 64, 65, 128, 200, 300] {
+                let h = &halves[..len.div_ceil(4)];
+                let d = if legacy {
+                    legacy_b3::blake3_256(&mut b, h, len)
+                } else {
+                    blake3_256(&mut b, h, len)
+                };
+                let (r, rv) = if legacy {
+                    legacy_b3::blake3_256_with_rev(&mut b, h, len)
+                } else {
+                    blake3_256_with_rev(&mut b, h, len)
+                };
+                let _ = (d, r, rv);
+            }
+            for (skip, len) in [(1usize, 65usize), (1, 130), (2, 200)] {
+                let h = &halves[..(len - 64 * skip).div_ceil(4)];
+                let _ = if legacy {
+                    legacy_b3::blake3_256_resumed(&mut b, &mid, skip, h, len)
+                } else {
+                    blake3_256_resumed(&mut b, &mid, skip, h, len)
+                };
+            }
+            for (skip, n) in [(1usize, 1usize), (1, 9), (2, 16)] {
+                let _ = if legacy {
+                    legacy_b3::blake3_felts_resumed(&mut b, &mid, skip, &halves[..n])
+                } else {
+                    blake3_felts_resumed(&mut b, &mid, skip, &halves[..n])
+                };
+            }
+            let bits: Vec<Bit> = (0..4).map(|i| b.bit_dec(halves[i], 1)[0]).collect();
+            let fs: Vec<FE> = (0..4u64).map(|i| FE::from(3 + i)).collect();
+            for scale in [FE::one(), FE::from(5u64)] {
+                let _ = if legacy {
+                    legacy_b3::pow_bits(&mut b, &bits, &fs, scale)
+                } else {
+                    pow_bits(&mut b, &bits, &fs, scale)
+                };
+            }
+            census_hook::ON.with(|o| o.set(false));
+            let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+            format!("{:?} {:?}", b.instrs(), marks)
+        };
+        assert_eq!(run(true), run(false));
+    }
 }

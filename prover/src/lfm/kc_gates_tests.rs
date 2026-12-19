@@ -116,7 +116,28 @@ fn kc_body_crate_gates() {
         .nth(1)
         .expect("the builder trait");
     let tr = &tr[..tr.find("\n}").expect("trait end")];
-    for line in tr.lines().map(str::trim).filter(|l| l.starts_with("fn ")) {
+    let items: Vec<String> = tr
+        .split("fn ")
+        .skip(1)
+        .map(|it| {
+            // The signature ends at the first `;` outside brackets (an array type holds one).
+            let mut depth = 0i32;
+            let end = it
+                .char_indices()
+                .find(|&(_, c)| {
+                    match c {
+                        '(' | '[' => depth += 1,
+                        ')' | ']' => depth -= 1,
+                        _ => {}
+                    }
+                    c == ';' && depth == 0
+                })
+                .map_or(it.len(), |(i, _)| i);
+            let it = &it[..end];
+            format!("fn {}", it.split_whitespace().collect::<Vec<_>>().join(" "))
+        })
+        .collect();
+    for line in items.iter().map(String::as_str) {
         let Some(ret) = line.split("->").nth(1).map(str::trim) else {
             // No return: nothing flows back to the body.
             continue;

@@ -215,6 +215,21 @@ pub(crate) fn decide_const(b: &LfmBuilder, v: FEE) -> kc_body::ConstUse<FEE> {
     }
 }
 
+/// [`decide_const`] for a base constant.
+pub(crate) fn decide_felt_const(
+    b: &LfmBuilder,
+    v: crate::tables::types::FE,
+) -> kc_body::ConstUse<crate::tables::types::FE> {
+    use kc_body::ConstUse;
+    let word = super::word::base_word(v);
+    let key: [u64; 4] = core::array::from_fn(|i| word[i].canonical());
+    match b.pool_lookup(&key) {
+        Some(addr) => ConstUse::Release(addr, v),
+        None if b.pool_closed() => ConstUse::Fresh(v),
+        None => ConstUse::Interned(v),
+    }
+}
+
 /// `shape` decided ([`decide_affine`]), its bus id's pooled request resolved against `b`'s pool:
 /// the prologue's row, a fresh row (closed pool) or interned (open pool).
 pub(crate) fn decide_interaction(b: &LfmBuilder, shape: &Shape) -> kc_body::bus::Interaction<FEE> {
