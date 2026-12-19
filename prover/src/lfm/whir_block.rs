@@ -2727,6 +2727,36 @@ impl WhirBlockPlan {
         Ok(k)
     }
 
+    /// fpwexp census (test only): group `g`'s tables in group order as
+    /// (family, width, log height, page position, AIR index, first column's stack cell), the
+    /// cell being `poly << n_stack | offset` when the layout's columns follow the tables' widths.
+    #[cfg(all(test, feature = "parallel"))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn fpwexp_tables(
+        &self,
+        g: usize,
+    ) -> Result<Vec<(String, usize, usize, Option<usize>, usize, Option<u64>)>, String> {
+        let refs = self.frame.airs.air_refs();
+        let first_page = first_page_index(&self.frame.airs).map_err(|e| format!("{e:?}"))?;
+        let place = self.frame.stack_layouts[g].placements();
+        let widths: usize = self.groups[g].iter().map(|&t| self.frame.shapes[t].0).sum();
+        let mut col = 0usize;
+        Ok(self.groups[g]
+            .iter()
+            .map(|&t| {
+                let name = refs[t].name();
+                let fam = name.split(['[', ':']).next().unwrap_or(name).to_string();
+                let page = t.checked_sub(first_page).filter(|_| fam.starts_with("PAGE"));
+                let (w, v) = self.frame.shapes[t];
+                let cell = (widths == place.len())
+                    .then(|| place[col])
+                    .map(|p| ((p.poly as u64) << p.n_stack) | p.offset as u64);
+                col += w;
+                (fam, w, v, page, t, cell)
+            })
+            .collect())
+    }
+
     /// kcreplay (test only): [`Self::s2_group_key`]'s string, its bus branch keys taken per
     /// table without cloning the shapes ([`lean_plan::ShapeTable::branch_key_for`]; `cache`: an
     /// entry's key cached per process). Laps (ns): tables, layout..routed, local classes,

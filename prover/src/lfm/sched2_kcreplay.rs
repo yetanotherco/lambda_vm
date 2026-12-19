@@ -2283,3 +2283,7 @@ fn kcreplay() {
         }
     }
 }
+
+/// fpwexp: the F / W / P census export and the hybrid layout on real points and cuts.
+#[path = "sched2_fpwexp.rs"]
+mod fpwexp;
