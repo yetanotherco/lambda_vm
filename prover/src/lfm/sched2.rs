@@ -2065,7 +2065,12 @@ fn walk_parts(
                         }
                         if ctx.lean {
                             let mut norm = (*rec).clone();
-                            if instance {
+                            // A K, C or E group's stored macro is its structure only (its literal
+                            // lanes are dropped, `sched2_macros_out`; the verifier takes them from
+                            // its own stripped run): two recordings agree on the structure.
+                            if instance
+                                || matches!(classes_of.get(i).copied(), Some('K' | 'C' | 'E'))
+                            {
                                 norm.slots.clear();
                             }
                             let d = norm.digest_wo_label();
@@ -2107,7 +2112,21 @@ fn walk_parts(
                                     };
                                     m.insert(key.clone(), MemoState::Confirmed(c));
                                 }
-                                Some(_) => {
+                                Some(prev) => {
+                                    #[cfg(test)]
+                                    if let MemoState::Seen(_, l0) = &prev
+                                        && std::env::var("S2_SPLITS").is_ok_and(|v| v == "1")
+                                    {
+                                        println!(
+                                            "S2M SPLIT {} labels {l0:x} {:x} runs {} addrs {} | {}",
+                                            classes_of.get(i).copied().unwrap_or('?'),
+                                            rec.label,
+                                            rec.runs.len(),
+                                            rec.addrs,
+                                            key.split('|').next().unwrap_or("")
+                                        );
+                                    }
+                                    let _ = prev;
                                     m.insert(key.clone(), MemoState::Inconsistent);
                                     gst.inconsistent += 1;
                                 }
