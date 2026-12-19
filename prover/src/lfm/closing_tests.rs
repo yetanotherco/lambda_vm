@@ -909,3 +909,107 @@ fn f4_level1_on_real_shapes_cuts_on_stacked_widths_and_refuses_the_old_cut() {
         "the old cut's identity is not the key's"
     );
 }
+
+/// Design W's join composition of catalog legs (each wrap's leg arena then its entry arena, the
+/// entry's id cells published after the legs, as `cluster_levels::w_join_program` lays them out)
+/// on the closing fixture: the honest entries accept and the published words are the entries'
+/// ids; a wrong closing root under the honest r1, a changed id, and another member with its own
+/// valid path (for leg 0 and for leg 1) are refused.
+#[test]
+#[cfg(not(feature = "blake2b-320"))]
+fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
+    use super::route2_catalog::{Catalog, Entry, leaf_of};
+    use super::wlfm_leg::{LegCatalog, emit_wlfm_leg_catalog, leg_catalog_arena, leg_entry_of};
+    let _fast = test_format::set(Some(2));
+    let program = super::b3l_wlfm_tests::honest();
+    let build = build_wlfm_under(
+        &program,
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        WlfmLevers::with_prep(WlfmPrep::Closing),
+        true,
+    )
+    .expect("the lean fixture builds");
+    let a = &build.artifacts;
+    let proof = prove_wlfm(&program, &build, &[]).expect("proves");
+    let child = WlfmChild {
+        artifacts: a.without_columns(),
+        num_public_words: proof.public_words.len(),
+        cap_mux: None,
+    };
+    const TAG: u64 = 0x5717;
+    let mine = leg_entry_of(a);
+    let fake = |i: usize| Entry {
+        id: core::array::from_fn(|j| (i * 37 + j) as u8),
+        roots: (0..mine.roots.len())
+            .map(|r| core::array::from_fn(|j| (i * 11 + r * 5 + j) as u8 ^ 0xA5))
+            .collect(),
+    };
+    // Five list entries: the honest wrap under two leaf tiers (indices 1 and 3), fakes elsewhere.
+    let mut entries: Vec<Entry> = (0..5).map(fake).collect();
+    entries[1] = mine.clone();
+    entries[3] = mine.clone();
+    let leaves: Vec<[u8; 32]> = entries.iter().map(|e| leaf_of(TAG, e)).collect();
+    let cat = Catalog::build(&leaves);
+    let lc = LegCatalog {
+        class_tag: TAG,
+        r1: cat.root(),
+        depth: cat.depth(),
+    };
+    let mut b = super::wlfm_leg::wlfm_leg_builder();
+    let mut ids = Vec::new();
+    for k in 0..2 {
+        let arena = b.declare_arena(0);
+        assert_eq!(arena as usize, 2 * k, "leg k's arena");
+        let (_leg, id) = emit_wlfm_leg_catalog(&mut b, &child, arena, &lc).expect("emits");
+        ids.push(id);
+    }
+    for id in &ids {
+        for &cell in id.cells() {
+            b.public(cell);
+        }
+    }
+    let join = super::whir_block::finish_program(b).expect("admits");
+    assert_eq!(join.arena_schema.lens.len(), 4, "leg, entry, leg, entry");
+    let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
+    let at = |e: &Entry, i: usize| leg_catalog_arena(e, i, &cat.path(i));
+    let run = |e0: Vec<super::word::LfmWord>, e1: Vec<super::word::LfmWord>| {
+        execute(&join, &[arena.clone(), e0, arena.clone(), e1])
+    };
+    let honest = run(at(&mine, 1), at(&mine, 3)).expect("the honest entries accept");
+    let want = super::proof_arena::commitment_words_for(&mine.id, super::edsl::WrapHash::Blake3);
+    let got: Vec<super::word::LfmWord> = honest.public_words.iter().map(|(_, w)| *w).collect();
+    assert_eq!(got.len(), 2 * want.len(), "two ids published");
+    assert_eq!(&got[..want.len()], &want[..], "leg 0 publishes its entry's id");
+    assert_eq!(&got[want.len()..], &want[..], "leg 1 publishes its entry's id");
+    eprintln!(
+        "W join composition: {} instructions, depth {}, published {} words",
+        join.instrs.len(),
+        cat.depth(),
+        got.len()
+    );
+    // A wrong closing root under the honest r1 (no member): refused at the membership walk.
+    let mut alt_root = mine.clone();
+    alt_root.roots[0][0] ^= 1;
+    assert!(
+        run(at(&mine, 1), leg_catalog_arena(&alt_root, 3, &cat.path(3))).is_err(),
+        "a wrong root under the honest r1 accepted"
+    );
+    // A changed id (no member): refused.
+    let mut alt_id = mine.clone();
+    alt_id.id[0] ^= 1;
+    assert!(
+        run(leg_catalog_arena(&alt_id, 1, &cat.path(1)), at(&mine, 3)).is_err(),
+        "a changed id accepted"
+    );
+    // Another member with its own valid path in place of the honest wrap: refused (the wrap's
+    // proof does not verify under that member's id and roots).
+    assert!(
+        run(at(&entries[0], 0), at(&mine, 3)).is_err(),
+        "another member for leg 0 accepted"
+    );
+    assert!(
+        run(at(&mine, 1), at(&entries[4], 4)).is_err(),
+        "another member for leg 1 accepted"
+    );
+}
