@@ -993,10 +993,18 @@ fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
     let want_root = super::proof_arena::commitment_words_for(&cat.root(), wrap);
     let got = words(&honest);
     let n = want.len();
-    assert_eq!(got.len(), 2 * n + want_root.len(), "two ids and the root published");
+    assert_eq!(
+        got.len(),
+        2 * n + want_root.len(),
+        "two ids and the root published"
+    );
     assert_eq!(&got[..n], &want[..], "leg 0 publishes its entry's id");
     assert_eq!(&got[n..2 * n], &want[..], "leg 1 publishes its entry's id");
-    assert_eq!(&got[2 * n..], &want_root[..], "the catalog's root is published");
+    assert_eq!(
+        &got[2 * n..],
+        &want_root[..],
+        "the catalog's root is published"
+    );
     eprintln!(
         "W join composition: {} instructions, depth {}, published {} words",
         join.instrs.len(),
@@ -1088,7 +1096,10 @@ fn a_w_list_entry_is_held_to_its_shape_and_roots() {
     );
     let mut id = honest.clone();
     id.upper_ids[0][0] ^= 1;
-    assert!(WList::check_entry(&id).is_err(), "a changed identity accepted");
+    assert!(
+        WList::check_entry(&id).is_err(),
+        "a changed identity accepted"
+    );
     let mut shape = honest.clone();
     shape.last.lfm_chunks[0][0] += 1;
     assert!(
