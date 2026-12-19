@@ -599,6 +599,24 @@ mod tests {
         assert!(TierFile::new_at(3, b"r".to_vec(), Vec::new()).is_err());
     }
 
+    /// A range leaf's last-level format is no published profile's (the range leaf test).
+    #[test]
+    fn no_compression_profile_takes_the_range_leaf_format() {
+        use crate::lfm::last_level::{LastLevel, ProofCompression};
+        // Design B change U: a range leaf is told from a one-card level 1 by its last-level format
+        // (levels::is_range_leaf_format); no published profile's may equal it.
+        for c in ProofCompression::ALL
+            .into_iter()
+            .chain(ProofCompression::WIDE)
+        {
+            assert!(
+                !crate::lfm::levels::is_range_leaf_format(c.last()),
+                "{c:?}'s last level is the range leaf format"
+            );
+        }
+        assert!(crate::lfm::levels::is_range_leaf_format(LastLevel::pinned()));
+    }
+
     /// The cover is the least entry with room for every chip and family, under the same round
     /// form; none when no entry has room.
     #[test]

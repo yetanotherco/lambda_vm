@@ -1985,7 +1985,13 @@ pub fn merge_tier_files(files: &[Vec<u8>]) -> Result<(Vec<u8>, usize), String> {
         entries.extend(f.entries);
     }
     let all = entries.len();
-    let f = TierFile::new(rule.ok_or("no tier file")?, entries)?;
+    // A range tier file (keyed by level 2) merges as one.
+    let first = files
+        .first()
+        .map(|b| TierFile::from_bytes(b).map(|f| f.first))
+        .transpose()?
+        .unwrap_or(1);
+    let f = TierFile::new_at(first, rule.ok_or("no tier file")?, entries)?;
     let _ = all;
     let n = f.entries.len();
     Ok((f.to_bytes(), n))
@@ -2025,4 +2031,135 @@ pub fn compare_key_rows(
     _: &crate::lfm::verifier_key::VerifierKey,
 ) -> Result<(Vec<usize>, Vec<usize>, f64, f64), String> {
     Err("design B's key path is the BLAKE3 build's".into())
+}
+
+/// ★ Design B change U on two cards, the corpus census line of block `input` under `topology` and
+/// compression `code` ([`crate::lfm::cluster_levels::range_join_census`]): `cuts=.. cycles=..
+/// leaves=.. leaf_tier_rows=a,b tier_rows=.. tier=<hex> rows=<13 by chip> synth=<the join's tier
+/// rebuilt from its rows alone equals it>`, or `one-range`.
+#[cfg(not(feature = "blake2b-320"))]
+pub fn range_census_line(
+    elf: &[u8],
+    input: &[u8],
+    topology: &std::path::Path,
+    code: u8,
+    key: &crate::lfm::verifier_key::VerifierKey,
+) -> Result<String, String> {
+    use crate::lfm::designb_tier::{tier_bytes, tier_rows};
+    let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
+    let c = crate::lfm::cluster_levels::range_join_census(elf, input, topology, compression, key)?;
+    let list = |v: &[usize]| {
+        v.iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let Some(j) = c.join else {
+        return Ok(format!(
+            "cuts={} cycles={} one-range",
+            list(&c.cuts),
+            c.cycles
+        ));
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    Ok(format!(
+        "cuts={} cycles={} leaves={} leaf_tier_rows={} tier_rows={} tier={} rows={}",
+        list(&c.cuts),
+        c.cycles,
+        j.leaves,
+        j.leaf_tier_rows
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        tier_rows(&j.tier),
+        hex(&tier_bytes(&j.tier)),
+        list(&j.rows),
+    ))
+}
+
+/// ★ The range join tier of rows by chip `rows` on the census plan of block `anchor`
+/// ([`crate::lfm::cluster_levels::range_join_ceiling`]): under this process's range tier file
+/// (`LAMBDA_DESIGNB_RANGE_TIERS`), the covered tier or the refusal; unset, the natural tier.
+/// With `chain`, a range tier file of that one entry (its chain built). Returns `(tier rows, tier
+/// hex, file)`.
+#[cfg(not(feature = "blake2b-320"))]
+pub fn range_join_tier_of_rows(
+    elf: &[u8],
+    anchor: &[u8],
+    topology: &std::path::Path,
+    code: u8,
+    rows: [usize; crate::lfm::compiler::NUM_CHIPS],
+    leaves: usize,
+    chain: bool,
+    key: &crate::lfm::verifier_key::VerifierKey,
+) -> Result<(u64, String, Option<Vec<u8>>), String> {
+    use crate::lfm::designb_tier::{TierFile, tier_bytes, tier_rows};
+    let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
+    let (tier, entry) = crate::lfm::cluster_levels::range_join_ceiling(
+        elf,
+        anchor,
+        topology,
+        compression,
+        rows,
+        chain,
+        key,
+    )?;
+    let hex = tier_bytes(&tier)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<String>();
+    let file = entry
+        .map(|e| {
+            TierFile::new_at(
+                2,
+                TierFile::range_rule(compression.stop(), compression.last(), leaves),
+                vec![e],
+            )
+            .map(|f| f.to_bytes())
+        })
+        .transpose()?;
+    Ok((tier_rows(&tier), hex, file))
+}
+
+/// ★ A COVERAGE-ONLY range tier file (never pinned, never a release file): the join tiers `tiers`
+/// (hex, [`range_census_line`]'s `tier=`) as entries whose chains are placeholders, for the
+/// census's cover check alone (the prover's and verifier's cover reads the entries' join tiers;
+/// nothing here can verify a proof).
+#[cfg(not(feature = "blake2b-320"))]
+pub fn range_coverage_file(tiers: &[String], leaves: usize, code: u8) -> Result<Vec<u8>, String> {
+    use crate::lfm::designb_tier::{TierEntry, TierFile};
+    use crate::lfm::route2_key::LastShape;
+    let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
+    let entries = tiers
+        .iter()
+        .map(|h| {
+            let bytes = (0..h.len() / 2)
+                .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16))
+                .collect::<Result<Vec<u8>, _>>()
+                .map_err(|e| format!("a tier's hex: {e}"))?;
+            let mut r = crate::lfm::wire::Reader::new(&bytes);
+            let l1 = LastShape::get(&mut r)?;
+            if r.left() != 0 {
+                return Err("bytes after a tier".to_string());
+            }
+            Ok(TierEntry {
+                l1,
+                levels: 3,
+                upper_ids: vec![[0u8; 32]],
+                last: LastShape {
+                    lfm_chunks: Vec::new(),
+                    b3l: Default::default(),
+                    rounds: None,
+                },
+                last_roots: Vec::new(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(TierFile::new_at(
+        2,
+        TierFile::range_rule(compression.stop(), compression.last(), leaves),
+        entries,
+    )?
+    .to_bytes())
 }

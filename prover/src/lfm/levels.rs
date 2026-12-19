@@ -1132,11 +1132,20 @@ fn canon_choose(
             (k.3, Some(k))
         }
     };
-    // Design B change U: level 1 on a covered tier, else padded to the least covering one.
-    let m = if super::designb_tier::TIER_KEY && index == 1 && matches!(kind, ChainKind::Bound(_)) {
-        tier_cover(&rows, &levers, rounds, i)?
-    } else {
-        Mode::Tier(i)
+    // Design B change U: level 1 on a covered tier, else padded to the least covering one. On two
+    // cards the range join (level 2, the only level 2 bound to a statement: a one-card level 2
+    // under U is `TierClosing`) likewise, on the range tier file, unless the join is the last
+    // level (its natural layout ends the chain, and so does every tier the rule may choose for
+    // it): no level above it is looked up, so it takes no entry and is never padded.
+    let m = match (super::designb_tier::TIER_KEY, index, kind) {
+        // A range leaf (two cards) is level 1 bound by evaluation too, but it is derived by the
+        // verifier itself and keyed by no tier file: never padded to a one-card tier, so a
+        // two-card release can name the one-card file for its one-range blocks.
+        (true, 1, ChainKind::Bound(_)) if !is_range_leaf_format(last) => {
+            tier_cover(&rows, &levers, rounds, i)?
+        }
+        (true, 2, ChainKind::Bound(_)) if !nl => range_join_cover(&rows, &levers, rounds, i)?,
+        _ => Mode::Tier(i),
     };
     ct::record_mode(&rows, config, m);
     eprintln!(
@@ -1148,6 +1157,15 @@ fn canon_choose(
         t0.elapsed().as_secs_f64() * 1e3
     );
     Ok(())
+}
+
+/// ★ Design B change U on two cards: whether a level-1 build under `last` is a range leaf. Range
+/// leaves are built under the pinned last-level format on the prover and the verifier alike
+/// ([`super::cluster_levels`]'s leaf format, the verifier's pieces level); a one-card level 1 is
+/// built under its compression profile's last level, which is never the pinned one (unit test
+/// `no_compression_profile_takes_the_range_leaf_format`).
+pub(crate) fn is_range_leaf_format(last: LastLevel) -> bool {
+    last == LastLevel::pinned()
 }
 
 /// ★ Design B change U: level 1's mode on the release's tier file. Its tier under the canonical
@@ -1162,12 +1180,41 @@ fn tier_cover(
     rounds: Option<u8>,
     i: usize,
 ) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    let Some(file) = super::designb_tier::release_tiers()? else {
+        return Ok(super::wlfm::canon_tiers::Mode::Tier(i));
+    };
+    cover_in(file, "level 1", rows, levers, rounds, i)
+}
+
+/// ★ Design B change U on two cards: the range join's mode on the release's RANGE tier file
+/// (`LAMBDA_DESIGNB_RANGE_TIERS`), by [`tier_cover`]'s rule: its tier when the file has it (or no
+/// file is set: the release's range builder reads natural join tiers), else the least covering
+/// entry as a stated shape, else refused by name. The verifier derives the same join rows and
+/// makes the same choice, so the padded tier is a function of the block, not the prover's pick.
+fn range_join_cover(
+    rows: &super::wlfm::ProgramRows,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+    i: usize,
+) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    let Some(file) = super::designb_tier::release_range_tiers()? else {
+        return Ok(super::wlfm::canon_tiers::Mode::Tier(i));
+    };
+    cover_in(file, "range join", rows, levers, rounds, i)
+}
+
+/// [`tier_cover`]'s rule on `file` for the level named `what`.
+fn cover_in(
+    file: &super::designb_tier::TierFile,
+    what: &str,
+    rows: &super::wlfm::ProgramRows,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+    i: usize,
+) -> Result<super::wlfm::canon_tiers::Mode, String> {
     use super::compiler::chip;
     use super::designb_tier::{TierNeeds, tier_bytes};
     use super::wlfm::canon_tiers::{self as ct, Mode};
-    let Some(file) = super::designb_tier::release_tiers()? else {
-        return Ok(Mode::Tier(i));
-    };
     let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts);
     let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
     let tier = super::route2_key::LastShape {
@@ -1202,7 +1249,7 @@ fn tier_cover(
     ];
     if natural_lfm.len() != groups.len() {
         return Err(format!(
-            "a level-1 program of {} LFM groups, the tier rule's {}",
+            "a {what} program of {} LFM groups, the tier rule's {}",
             natural_lfm.len(),
             groups.len()
         ));
@@ -1225,9 +1272,25 @@ fn tier_cover(
         ],
         rounds,
     };
-    let entry = file.cover(&needs).ok_or_else(|| {
+    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the range join
+    // padded to the largest covering entry (the mutation test of the least-cover rule).
+    #[cfg(feature = "r2-fault")]
+    let larger = what == "range join"
+        && super::route2_open::r2_fault_word().as_deref() == Some("range-join-pad-larger");
+    #[cfg(not(feature = "r2-fault"))]
+    let larger = false;
+    let entry = if larger {
+        eprintln!("R2FAULT range-join-pad-larger: the prover pads the join to the largest cover");
+        file.entries
+            .iter()
+            .filter(|e| needs.fits(&e.l1))
+            .max_by_key(|e| (super::designb_tier::tier_rows(&e.l1), tier_bytes(&e.l1)))
+    } else {
+        file.cover(&needs)
+    };
+    let entry = entry.ok_or_else(|| {
         format!(
-            "level 1's tier is not in the release's tier file and no entry covers its rows \
+            "{what}'s tier is not in the release's tier file and no entry covers its rows \
              ({} entries; tier rows {}): refused, the release needs a ceiling tier above it",
             file.entries.len(),
             super::designb_tier::tier_rows(&tier)
@@ -1251,7 +1314,7 @@ fn tier_cover(
         },
     };
     eprintln!(
-        "DESIGNB TIER PAD level 1: tier rows {} not in the file; padded to an entry of {} rows \
+        "DESIGNB TIER PAD {what}: tier rows {} not in the file; padded to an entry of {} rows \
          (tier {:02x?})",
         super::designb_tier::tier_rows(&tier),
         super::designb_tier::tier_rows(&entry.l1),
