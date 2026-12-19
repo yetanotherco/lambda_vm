@@ -12,8 +12,10 @@ use alloc::vec::Vec;
 
 use crate::air::{self, Step};
 use crate::bus::{self, AffineIn};
-use crate::ladder::{Claim, emit_sumcheck_rounds};
+use crate::hint::LadderStepWires;
+use crate::ladder::{Claim, LadderPlan, emit_ladders, emit_sumcheck_rounds};
 use crate::poly::{emit_challenge_powers, emit_eq_eval};
+use crate::pre::{Leg, emit_leg};
 use crate::tr::Transcript;
 use crate::{Code, ConstUse, KcBuild};
 
@@ -101,13 +103,23 @@ pub struct TermContext<'a, E> {
 
 /// The places the caller may record at (tests): each returns nothing and reads the builder only,
 /// so the emission is the same with or without them.
-pub trait ArgueProbe<B: KcBuild> {
+pub trait ArgueProbe<B: KcBuild, U> {
+    /// A batched walk's ladders are verified.
+    fn gkr(&mut self, b: &B);
     /// The constraint rounds are folded (`num_vars` of them).
     fn rounds(&mut self, b: &B, num_vars: usize);
     /// Table `t`'s term is built.
     fn term(&mut self, b: &B, t: usize);
-    /// Table `t`'s term starts after its public factors.
-    fn term_at(&mut self, t: usize, row_vars: usize, padded: bool, extras: bool);
+    /// Table `t`'s term starts after its public factors (each present pair's interactions).
+    fn term_at(
+        &mut self,
+        t: usize,
+        row_vars: usize,
+        padded: bool,
+        extras: bool,
+        global: Option<&U>,
+        local: Option<&U>,
+    );
     /// Every table's column claims are settled.
     fn reduced(&mut self, b: &B);
 }
@@ -412,7 +424,7 @@ pub fn weave<E: Copy, K: Iterator<Item = Option<Source>> + Clone>(
 #[allow(clippy::too_many_arguments)]
 pub fn emit_table_term<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::LitExt> + Copy>(
     b: &mut B,
-    probe: &mut impl ArgueProbe<B>,
+    probe: &mut impl ArgueProbe<B, U>,
     t: usize,
     table: &I,
     pair: TablePair<'_, B, U>,
@@ -462,7 +474,7 @@ pub fn emit_table_term<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::LitExt> + 
 #[allow(clippy::too_many_arguments)]
 pub fn emit_table_term_at_with<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::LitExt> + Copy>(
     b: &mut B,
-    probe: &mut impl ArgueProbe<B>,
+    probe: &mut impl ArgueProbe<B, U>,
     t: usize,
     table: &I,
     pair: TablePair<'_, B, U>,
@@ -479,6 +491,8 @@ pub fn emit_table_term_at_with<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::Li
         row_vars,
         padding.is_some(),
         extras.iter().any(Option::is_some),
+        pair.global.as_ref().map(|p| &p.bus),
+        pair.local.as_ref().map(|p| &p.bus),
     );
     let [lambda, lambda2, lambda3] = ctx.lambdas;
     let kinds = table.kinds();
@@ -651,7 +665,7 @@ pub fn emit_argue_rest<
     T: Transcript<B>,
     I: TableIn<B::LitExt>,
     U: BusIn<B::LitExt> + Copy,
-    P: ArgueProbe<B>,
+    P: ArgueProbe<B, U>,
 >(
     b: &mut B,
     t: &mut T,
@@ -835,4 +849,184 @@ pub fn emit_argue_rest<
     probe.reduced(b);
     b.leave("emit_argue_rest_xi");
     out
+}
+
+/// What a batched walk leaves, per table in order: its bus output, the point its columns are
+/// claimed at and their count, and every column value (table order).
+pub struct Walk<E> {
+    pub outputs: Vec<(E, E)>,
+    pub points: Vec<Vec<E>>,
+    pub widths: Vec<usize>,
+    pub values: Vec<E>,
+}
+
+/// A walk's ladders: their plan, each tree's bus output and each bin's step wires.
+pub struct WalkLadders<'a, B: KcBuild> {
+    pub plan: &'a LadderPlan<B::LitFelt>,
+    pub bus_outputs: &'a [(B::Ext, B::Ext)],
+    pub gkr: &'a [Vec<LadderStepWires<B>>],
+}
+
+/// A walk's argue: its plan, its wires, its tables, `β`, and each table's preprocessed leg.
+pub struct WalkArgue<'a, B: KcBuild, I> {
+    pub plan: &'a ArguePlan,
+    pub proof: &'a ArgueWires<'a, B::Ext>,
+    pub tables: &'a [I],
+    pub beta: B::Ext,
+    pub legs: &'a [Leg],
+}
+
+/// A block group's tables batched on one class: the ladders, the argue with each table's whole bus
+/// as its global pair (`buses`, under `z` and `α^p`), then each table's preprocessed leg at its
+/// column claims.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_batched_walk<
+    B: KcBuild,
+    T: Transcript<B>,
+    I: TableIn<B::LitExt>,
+    U: BusIn<B::LitExt> + Copy,
+    P: ArgueProbe<B, U>,
+>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    ladders: &WalkLadders<'_, B>,
+    buses: &[U],
+    z: B::Ext,
+    alpha_powers: &[B::Ext],
+    argue: &WalkArgue<'_, B, I>,
+) -> Walk<B::Ext> {
+    b.enter("emit_batched_walk");
+    let n = argue.tables.len();
+    assert_eq!(argue.legs.len(), n, "one preprocessed leg per table");
+    assert_eq!(buses.len(), n, "one bus per table");
+    assert!(
+        !argue.plan.local,
+        "a one-class walk argues no local lookups"
+    );
+    b.enter("emit_batched_argue");
+    let (claims, outputs) = emit_ladders(b, t, ladders.plan, ladders.bus_outputs, ladders.gkr);
+    probe.gkr(b);
+    let pairs: Vec<TablePair<'_, B, U>> = buses
+        .iter()
+        .zip(&claims)
+        .map(|(bus, claim)| TablePair {
+            global: Some(Pair {
+                claim,
+                bus: *bus,
+                z,
+                alpha_powers,
+            }),
+            local: None,
+        })
+        .collect();
+    let tables = emit_argue_rest(
+        b,
+        t,
+        probe,
+        argue.proof,
+        argue.tables,
+        argue.plan,
+        &pairs,
+        argue.beta,
+    );
+    b.leave("emit_batched_argue");
+    let mut walk = Walk {
+        outputs: Vec::with_capacity(n),
+        points: Vec::with_capacity(n),
+        widths: Vec::with_capacity(n),
+        values: Vec::new(),
+    };
+    for (ti, ((point, columns), output)) in tables.into_iter().zip(outputs).enumerate() {
+        b.enter("emit_preprocessed_leg");
+        emit_leg(b, &argue.legs[ti], &point, &columns);
+        b.leave("emit_preprocessed_leg");
+        walk.outputs.push(output);
+        walk.widths.push(columns.len());
+        walk.values.extend(columns.iter().copied());
+        walk.points.push(point);
+    }
+    b.leave("emit_batched_walk");
+    walk
+}
+
+/// A group's local class as its walk reads it: per table its local claim (`None` off the class)
+/// and its local interactions, and the class's `(z, α^p)`.
+pub struct WalkLocal<'a, B: KcBuild, U> {
+    pub claims: &'a [Option<Claim<B::Ext>>],
+    pub buses: &'a [Option<U>],
+    pub z: B::Ext,
+    pub alpha_powers: &'a [B::Ext],
+}
+
+/// A group's tables batched on two classes: the global ladders, the argue with each table's global
+/// pair (`global[t]`: its tree's index among the ladders' claims and its global interactions,
+/// under `z` and `α^p`) and its local pair from the group's own ladders, then each table's
+/// preprocessed leg at its column claims.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_batched_walk_classed<
+    B: KcBuild,
+    T: Transcript<B>,
+    I: TableIn<B::LitExt>,
+    U: BusIn<B::LitExt> + Copy,
+    P: ArgueProbe<B, U>,
+>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    ladders: &WalkLadders<'_, B>,
+    global: &[Option<(usize, U)>],
+    z: B::Ext,
+    alpha_powers: &[B::Ext],
+    local: &WalkLocal<'_, B, U>,
+    argue: &WalkArgue<'_, B, I>,
+) -> Walk<B::Ext> {
+    b.enter("emit_batched_walk_classed");
+    let n = argue.tables.len();
+    assert_eq!(argue.legs.len(), n, "one preprocessed leg per table");
+    assert_eq!(global.len(), n, "a global slot per table");
+    assert_eq!(local.claims.len(), n, "a local claim slot per table");
+    assert_eq!(local.buses.len(), n, "a local bus slot per table");
+    assert!(argue.plan.local, "a classed walk argues local lookups");
+    let (claims, outputs) = emit_ladders(b, t, ladders.plan, ladders.bus_outputs, ladders.gkr);
+    let pairs: Vec<TablePair<'_, B, U>> = (0..n)
+        .map(|ti| TablePair {
+            global: global[ti].map(|(k, bus)| Pair {
+                claim: &claims[k],
+                bus,
+                z,
+                alpha_powers,
+            }),
+            local: local.claims[ti].as_ref().map(|claim| Pair {
+                claim,
+                bus: local.buses[ti].expect("a table with a local claim is a local member"),
+                z: local.z,
+                alpha_powers: local.alpha_powers,
+            }),
+        })
+        .collect();
+    let tables = emit_argue_rest(
+        b,
+        t,
+        probe,
+        argue.proof,
+        argue.tables,
+        argue.plan,
+        &pairs,
+        argue.beta,
+    );
+    let mut walk = Walk {
+        outputs,
+        points: Vec::with_capacity(n),
+        widths: Vec::with_capacity(n),
+        values: Vec::new(),
+    };
+    for (ti, (point, columns)) in tables.into_iter().enumerate() {
+        emit_leg(b, &argue.legs[ti], &point, &columns);
+        walk.widths.push(columns.len());
+        walk.values.extend(columns.iter().copied());
+        walk.points.push(point);
+    }
+    b.leave("emit_batched_walk_classed");
+    walk
 }

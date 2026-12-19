@@ -254,6 +254,53 @@ pub(crate) fn emit_preprocessed_leg(
     );
 }
 
+/// A table's preprocessed leg as the value-blind body checks it ([`kc_body::pre::Leg`]), for the
+/// routes K / C groups reach (no route, LOCAL_BYTES, a CPU table's TIMESTAMP) at a point of
+/// `point_len` variables; `None` for every other route (the pre-port form checks it).
+pub(crate) fn kc_leg(
+    plan: &PreprocessedPlan<'_>,
+    slot_of: &[usize],
+    shape: &TableShape<'_>,
+    point_len: usize,
+) -> Option<kc_body::pre::Leg> {
+    match &plan.route {
+        PreprocessedRoute::None => Some(kc_body::pre::Leg::None),
+        PreprocessedRoute::LocalBytes => {
+            assert_eq!(
+                plan.settled, 0,
+                "LOCAL_BYTES' columns are covered by the closed form, not by an opening"
+            );
+            Some(kc_body::pre::Leg::LocalBytes {
+                log_rows: crate::tables::local_bytes::LOG_ROWS,
+                targets: preprocessed_targets(
+                    slot_of,
+                    shape.kinds,
+                    crate::tables::local_bytes::NUM_PRECOMPUTED_COLS,
+                ),
+            })
+        }
+        PreprocessedRoute::Timestamp { num_vars } => {
+            assert_eq!(
+                plan.settled, 0,
+                "a CPU table's TIMESTAMP is checked by its closed form, not settled by an opening"
+            );
+            assert_eq!(
+                *num_vars, point_len,
+                "the TIMESTAMP column is as tall as its table"
+            );
+            Some(kc_body::pre::Leg::Timestamp {
+                stride: crate::tables::cpu::TIMESTAMP_STRIDE,
+                target: preprocessed_targets(
+                    slot_of,
+                    shape.kinds,
+                    crate::tables::cpu::NUM_PRECOMPUTED_COLS,
+                )[0],
+            })
+        }
+        _ => None,
+    }
+}
+
 /// [`emit_preprocessed_leg`] at a table's reduced `point` and `column_values`,
 /// whatever bus the table argued on.
 pub(crate) fn emit_preprocessed_leg_at(
@@ -268,44 +315,7 @@ pub(crate) fn emit_preprocessed_leg_at(
     // route, LOCAL_BYTES, a CPU table's TIMESTAMP); every other route, a local mutant and
     // KC_LEGACY keep the pre-port form.
     if !local_fault_any() && !super::whir_block::kc_legacy() {
-        let leg = match &plan.route {
-            PreprocessedRoute::None => Some(kc_body::pre::Leg::None),
-            PreprocessedRoute::LocalBytes => {
-                assert_eq!(
-                    plan.settled, 0,
-                    "LOCAL_BYTES' columns are covered by the closed form, not by an opening"
-                );
-                Some(kc_body::pre::Leg::LocalBytes {
-                    log_rows: crate::tables::local_bytes::LOG_ROWS,
-                    targets: preprocessed_targets(
-                        slot_of,
-                        shape.kinds,
-                        crate::tables::local_bytes::NUM_PRECOMPUTED_COLS,
-                    ),
-                })
-            }
-            PreprocessedRoute::Timestamp { num_vars } => {
-                assert_eq!(
-                    plan.settled, 0,
-                    "a CPU table's TIMESTAMP is checked by its closed form, not settled by an opening"
-                );
-                assert_eq!(
-                    *num_vars,
-                    point.len(),
-                    "the TIMESTAMP column is as tall as its table"
-                );
-                Some(kc_body::pre::Leg::Timestamp {
-                    stride: crate::tables::cpu::TIMESTAMP_STRIDE,
-                    target: preprocessed_targets(
-                        slot_of,
-                        shape.kinds,
-                        crate::tables::cpu::NUM_PRECOMPUTED_COLS,
-                    )[0],
-                })
-            }
-            _ => None,
-        };
-        if let Some(leg) = leg {
+        if let Some(leg) = kc_leg(plan, slot_of, shape, point.len()) {
             kc_body::pre::emit_leg(b, &leg, point, column_values);
             return;
         }

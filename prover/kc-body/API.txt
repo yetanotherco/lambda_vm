@@ -32,10 +32,11 @@ argue.rs: pub xi: &'a [E],
 argue.rs: pub betas: &'a [E],
 argue.rs: pub lambdas: [E; 3],
 argue.rs: pub lambda4: Option<E>,
-argue.rs: pub trait ArgueProbe<B: KcBuild> {
+argue.rs: pub trait ArgueProbe<B: KcBuild, U> {
+argue.rs: fn gkr(&mut self, b: &B);
 argue.rs: fn rounds(&mut self, b: &B, num_vars: usize);
 argue.rs: fn term(&mut self, b: &B, t: usize);
-argue.rs: fn term_at(&mut self, t: usize, row_vars: usize, padded: bool, extras: bool);
+argue.rs: fn term_at(
 argue.rs: fn reduced(&mut self, b: &B);
 argue.rs: pub struct ArguePlan {
 argue.rs: pub num_vars: usize,
@@ -59,6 +60,28 @@ argue.rs: pub fn emit_direct_columns<B: KcBuild>(
 argue.rs: pub const REDUCE_DEGREE: usize = 2;
 argue.rs: pub fn emit_claim_reduce<B: KcBuild, T: Transcript<B>>(
 argue.rs: pub fn emit_argue_rest<
+argue.rs: pub struct Walk<E> {
+argue.rs: pub outputs: Vec<(E, E)>,
+argue.rs: pub points: Vec<Vec<E>>,
+argue.rs: pub widths: Vec<usize>,
+argue.rs: pub values: Vec<E>,
+argue.rs: pub struct WalkLadders<'a, B: KcBuild> {
+argue.rs: pub plan: &'a LadderPlan<B::LitFelt>,
+argue.rs: pub bus_outputs: &'a [(B::Ext, B::Ext)],
+argue.rs: pub gkr: &'a [Vec<LadderStepWires<B>>],
+argue.rs: pub struct WalkArgue<'a, B: KcBuild, I> {
+argue.rs: pub plan: &'a ArguePlan,
+argue.rs: pub proof: &'a ArgueWires<'a, B::Ext>,
+argue.rs: pub tables: &'a [I],
+argue.rs: pub beta: B::Ext,
+argue.rs: pub legs: &'a [Leg],
+argue.rs: pub fn emit_batched_walk<
+argue.rs: pub struct WalkLocal<'a, B: KcBuild, U> {
+argue.rs: pub claims: &'a [Option<Claim<B::Ext>>],
+argue.rs: pub buses: &'a [Option<U>],
+argue.rs: pub z: B::Ext,
+argue.rs: pub alpha_powers: &'a [B::Ext],
+argue.rs: pub fn emit_batched_walk_classed<
 b3.rs: pub const BLOCK_LEN: usize = 64;
 b3.rs: pub const fn num_blocks(len_bytes: usize) -> usize {
 b3.rs: pub const fn block_flags(index: usize, num_blocks: usize) -> u32 {
