@@ -1134,10 +1134,12 @@ fn canon_choose(
     };
     // Design B change U: level 1 on a covered tier, else padded to the least covering one. On two
     // cards the range join (level 2, the only level 2 bound to a statement: a one-card level 2
-    // under U is `TierClosing`) likewise, on the range tier file.
+    // under U is `TierClosing`) likewise, on the range tier file, unless the join is the last
+    // level (its natural layout ends the chain, and so does every tier the rule may choose for
+    // it): no level above it is looked up, so it takes no entry and is never padded.
     let m = match (super::designb_tier::TIER_KEY, index, kind) {
         (true, 1, ChainKind::Bound(_)) => tier_cover(&rows, &levers, rounds, i)?,
-        (true, 2, ChainKind::Bound(_)) => range_join_cover(&rows, &levers, rounds, i)?,
+        (true, 2, ChainKind::Bound(_)) if !nl => range_join_cover(&rows, &levers, rounds, i)?,
         _ => Mode::Tier(i),
     };
     ct::record_mode(&rows, config, m);
