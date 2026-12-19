@@ -2101,6 +2101,58 @@ fn w_range_tier_build(
     Ok((out, lines))
 }
 
+/// The W PoC's refusal fixtures: the W list `list` with the entry of the published range file
+/// `proof`'s leaf 0 changed by `mode` (`id`: its wrap identity's first byte; `root`: its first
+/// closing root's; `swap`: another entry's wrap), and the range tier file `range` with its rule
+/// naming the changed list (so the list's digest check passes and the next check is the one
+/// tested). Returns (list, range).
+pub fn w_list_tamper(
+    elf: &[u8],
+    proof: &[u8],
+    key: &crate::lfm::verifier_key::VerifierKey,
+    list: &[u8],
+    range: &[u8],
+    mode: &str,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use crate::lfm::cluster_levels::{WList, w_rule};
+    use crate::lfm::designb_tier::TierFile;
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let (compression, published) = BlockLevelsFile::from_range_published(proof, None)?;
+    let built = crate::lfm::cluster_levels::range_tier_built(
+        elf,
+        published.statement.view(),
+        &published.last_level,
+        compression,
+        key.read_mode(),
+        false,
+    )?;
+    let (_, leaves) = built.w.ok_or("not a W range file")?;
+    let list = WList::from_bytes(list)?;
+    let (i, _) = list.lookup(&leaves[0].artifacts)?;
+    let mut entries = list.entries().to_vec();
+    match mode {
+        "id" => entries[i].upper_ids[0][0] ^= 1,
+        "root" => entries[i].last_roots[0][0] ^= 1,
+        "swap" => {
+            let j = if i == 0 { 1 } else { i - 1 };
+            let other = entries.get(j).cloned().ok_or("a one-entry list")?;
+            entries[i].upper_ids = other.upper_ids;
+            entries[i].last = other.last;
+            entries[i].last_roots = other.last_roots;
+        }
+        m => return Err(format!("unknown W list tamper mode {m}")),
+    }
+    let changed = WList::new(entries)?;
+    let mut f = TierFile::from_bytes(range)?;
+    f.rule = w_rule(
+        compression.stop(),
+        compression.last(),
+        built.leaves,
+        &changed.digest(),
+    );
+    Ok((changed.to_bytes(), f.to_bytes()))
+}
+
 /// ★ [`tier_tamper`] for a RANGE tier file: the entry of the published range file `proof`'s join
 /// tier changed by `mode` (`drop`, `root`, `rootid`, `swap`).
 pub fn range_tier_tamper(

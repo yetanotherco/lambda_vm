@@ -691,6 +691,30 @@ fn main() {
             std::fs::write(&args[7], &out).expect("writes");
             println!("RANGETAMPER {} -> {} bytes", args[6], out.len());
         }
+        Some("wlisttamper") => {
+            // `lean_plan wlisttamper <key> <elf> <proof> <W list> <range tier file> <mode> <out>`:
+            // the W PoC's refusal fixtures (`<out>.wlist`, `<out>.tiers`; modes id, root, swap).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let read = |i: usize| std::fs::read(&args[i]).expect("an input reads");
+            let (list, range) = lean_plan::w_list_tamper(
+                &read(3),
+                &read(4),
+                &vk,
+                &read(5),
+                &read(6),
+                &args[7],
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("wlisttamper: {e}");
+                std::process::exit(1)
+            });
+            std::fs::write(format!("{}.wlist", args[8]), list).expect("the list writes");
+            std::fs::write(format!("{}.tiers", args[8]), range).expect("the range file writes");
+            println!("WLISTTAMPER {} -> {}.wlist / {}.tiers", args[7], args[8], args[8]);
+        }
         Some("rangepin") => {
             // `lean_plan rangepin <key in> <range tier file> <key out>`: the verifier key pinning
             // the range tier file too (a version-5 key; its other pins kept).
