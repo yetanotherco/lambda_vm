@@ -17,12 +17,12 @@ use multilinear::whir::Domain;
 
 use crate::tables::types::{FEE, GoldilocksField};
 
-use super::builder::{Cell, Ext, LfmBuilder};
+use super::builder::{Ext, LfmBuilder};
 use super::edsl::WrapDigest;
 use super::instr::Addr;
 use super::whir_chain::{
-    ChainRoundWires, ChainShape, chain_grind_perms, chain_opening_perms, chain_shape_rows,
-    chain_sponge, emit_verify_grouped, emit_verify_weighted,
+    ChainShape, chain_grind_perms, chain_opening_perms, chain_shape_rows, chain_sponge,
+    emit_verify_grouped, emit_verify_weighted,
 };
 use super::whir_open::RootLanes;
 use super::whir_poly::{
@@ -150,17 +150,17 @@ pub fn emit_weight_at(
         layout.placements().len(),
         "one claim per column of the layout"
     );
-    let plan = weight_plan(layout, poly, claims);
+    let plan = weight_plan(layout, poly, |column| claims[column].point);
     kc_body::stacked::emit_weight_at(b, plan.as_ref(), claims, at)
 }
 
 /// [`emit_weight_at`]'s plan ([`kc_body::stacked::WeightPlan`]): the polynomial's columns, the
 /// corner-indicator tree over them, and the columns grouped by their claimed point's wires (the
 /// key is the point's addresses, in order). `None` when the polynomial has no column.
-fn weight_plan(
+fn weight_plan<'a>(
     layout: &StackedLayout,
     poly: usize,
-    claims: &[ColumnClaim<'_>],
+    point_of: impl Fn(usize) -> &'a [Ext],
 ) -> Option<kc_body::stacked::WeightPlan> {
     let placements = layout.placements();
     let columns: Vec<usize> = (0..placements.len())
@@ -171,7 +171,7 @@ fn weight_plan(
     }
     let mut groups: Vec<(Vec<Addr>, Vec<usize>)> = Vec::new();
     for &column in &columns {
-        let key: Vec<Addr> = claims[column].point.iter().map(Ext::addr).collect();
+        let key: Vec<Addr> = point_of(column).iter().map(Ext::addr).collect();
         match groups.iter_mut().find(|(seen, _)| *seen == key) {
             Some((_, members)) => members.push(column),
             None => groups.push((key, vec![column])),
@@ -182,7 +182,7 @@ fn weight_plan(
         .map(|(_, members)| {
             let leader = members[0];
             assert_eq!(
-                claims[leader].point.len(),
+                point_of(leader).len(),
                 placements[leader].num_vars,
                 "a column is claimed on its own cube"
             );
@@ -240,15 +240,7 @@ fn columns_of(layout: &StackedLayout, poly: usize) -> Vec<usize> {
 /// One chain of a stacked opening, as wires: per polynomial under
 /// [`multilinear::whir_chain::GroupFold::PerPoly`], or per run of
 /// [`ChainShape::chains`] under `Indexed` (D-ONECHAIN).
-pub struct StackedChainWires<'a> {
-    /// Its rounds, one entry per scheduled round of the run's shape.
-    pub rounds: &'a [ChainRoundWires<'a>],
-    /// Polynomials authenticate against the group's previously absorbed roots in program-fixed slot
-    /// order. Each root spans `shape.digest_words` cells.
-    pub roots: &'a [Cell],
-    /// The value its chain folds down to.
-    pub final_value: Ext,
-}
+pub type StackedChainWires<'a> = kc_body::stacked::StackedChain<'a, LfmBuilder>;
 
 /// Batch the run's columns with one sequence of `γ` powers. Count a multiply for the first column
 /// too: its weight is a wire, and a later run need not start at `γ⁰`.
@@ -307,6 +299,116 @@ pub fn emit_stacked_verify_chains(
 /// left there: the caller's checkpoints beyond `γ` (`γ′`, a next append) start from it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_stacked_verify_chains_gamma(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    layout: &StackedLayout,
+    chains: &[StackedChainWires<'_>],
+    points: &[&[Ext]],
+    values: &[Ext],
+    ood: Option<OodWires<'_>>,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    gamma: Option<Ext>,
+    after_gamma: Option<&mut Option<WhirTranscript>>,
+    bounded: Option<&BoundedChain<'_>>,
+) -> Ext {
+    // The value-blind body's ([`kc_body::stacked::emit_stacked_chains`]) for a native opening
+    // (route 2's carried `γ`, its transcript after `γ` and its bounded run keep the pre-port
+    // form, as does the 160-bit suite).
+    let typed = !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && gamma.is_none()
+        && after_gamma.is_none()
+        && bounded.is_none()
+        && shape.digest_words == kc_body::hint::NODE_WORDS;
+    if !typed {
+        return emit_stacked_verify_chains_any(
+            b,
+            transcript,
+            layout,
+            chains,
+            points,
+            values,
+            ood,
+            shape,
+            domain,
+            gamma,
+            after_gamma,
+            bounded,
+        );
+    }
+    assert_eq!(
+        values.len(),
+        layout.placements().len(),
+        "one claimed value per column of the layout"
+    );
+    assert_eq!(
+        points.len(),
+        layout.placements().len(),
+        "one claimed point per column of the layout"
+    );
+    assert_eq!(
+        shape.num_vars,
+        layout.n_stack(),
+        "every stacked polynomial has the stack's variables"
+    );
+    let plan = stacked_plan(b, layout, shape, domain, points);
+    kc_body::stacked::emit_stacked_chains(
+        b,
+        transcript,
+        &mut super::whir_chain::ChainHooks,
+        &plan,
+        chains,
+        points,
+        values,
+        ood.map(|o| (o.point, o.answers)),
+    )
+}
+
+/// The value-blind stacked opening's plan ([`kc_body::stacked::StackedPlan`]): the host's chain
+/// split with each run's chain plan, each polynomial's columns, and each polynomial's weight
+/// plan (its columns grouped by their claimed point's wires).
+fn stacked_plan(
+    b: &LfmBuilder,
+    layout: &StackedLayout,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    points: &[&[Ext]],
+) -> kc_body::stacked::StackedPlan<crate::tables::types::FE> {
+    let runs = shape
+        .chains(layout.num_polys())
+        .into_iter()
+        .map(|polys| {
+            if polys.len() == 1 {
+                kc_body::stacked::RunPlan {
+                    chain: super::whir_chain::chain_plan(b, shape, domain),
+                    polys,
+                    index_at: (0, 0),
+                }
+            } else {
+                let run = shape.run(polys.len());
+                kc_body::stacked::RunPlan {
+                    chain: super::whir_chain::chain_plan(b, &run, domain),
+                    index_at: (run.schedule[0], run.index_vars()),
+                    polys,
+                }
+            }
+        })
+        .collect();
+    let polys = layout.num_polys();
+    kc_body::stacked::StackedPlan {
+        runs,
+        columns: (0..polys).map(|poly| columns_of(layout, poly)).collect(),
+        weights: (0..polys)
+            .map(|poly| weight_plan(layout, poly, |column| points[column]))
+            .collect(),
+        n_stack: layout.n_stack(),
+    }
+}
+
+/// [`emit_stacked_verify_chains_gamma`] in every mode (the pre-port form; the port test's oracle
+/// for a native opening).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_stacked_verify_chains_any(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
     layout: &StackedLayout,

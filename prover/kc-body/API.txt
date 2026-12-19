@@ -280,6 +280,21 @@ stacked.rs: pub leader: usize,
 stacked.rs: pub prefix: usize,
 stacked.rs: pub members: Vec<(usize, usize, usize)>,
 stacked.rs: pub fn emit_weight_at<B: KcBuild>(
+stacked.rs: pub struct StackedChain<'a, B: KcBuild> {
+stacked.rs: pub rounds: &'a [ChainRoundWires<'a, B>],
+stacked.rs: pub roots: &'a [B::Cell],
+stacked.rs: pub final_value: B::Ext,
+stacked.rs: pub struct RunPlan<L> {
+stacked.rs: pub polys: Range<usize>,
+stacked.rs: pub chain: ChainPlan<L>,
+stacked.rs: pub index_at: (usize, usize),
+stacked.rs: pub struct StackedPlan<L> {
+stacked.rs: pub runs: Vec<RunPlan<L>>,
+stacked.rs: pub columns: Vec<Vec<usize>>,
+stacked.rs: pub weights: Vec<Option<WeightPlan>>,
+stacked.rs: pub n_stack: usize,
+stacked.rs: pub type OodAnswers<'a, E> = (&'a [E], &'a [E]);
+stacked.rs: pub fn emit_stacked_chains<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
 tr.rs: pub trait Transcript<B: KcBuild> {
 tr.rs: fn absorb_const_bytes(&mut self, b: &mut B, bytes: &[B::LitByte]);
 tr.rs: fn absorb_ext(&mut self, b: &mut B, value: B::Ext);

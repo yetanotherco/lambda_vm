@@ -1098,6 +1098,7 @@ impl kc_body::chain::ChainProbe<LfmBuilder> for ChainHooks {
             use kc_body::chain::Step as S;
             use onechain_steps::Step;
             let step = match _step {
+                S::Chain { poly } => Step::Chain(poly),
                 S::RootCaps => Step::RootCaps,
                 S::Sumcheck { round } => Step::Sumcheck { round },
                 S::Ood { round } => Step::Ood { round },

@@ -2,7 +2,13 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
+use crate::chain::{ChainPlan, ChainProbe, ChainRoundWires, Step, emit_chain};
+use crate::hint::NODE_WORDS;
+use crate::open::RootLanes;
+use crate::poly::{emit_challenge_powers, emit_eq_eval};
+use crate::tr::Transcript;
 use crate::{Code, KcBuild};
 
 /// One column's claim: its point (on its own cube) and its weight.
@@ -109,4 +115,254 @@ pub fn emit_weight_at<B: KcBuild>(
     };
     b.leave("emit_weight_at");
     out
+}
+
+/// One chain of a stacked opening, as wires: its rounds, its round-0 trees' roots (the group's
+/// absorbed roots, a node a tree), and the value it folds down to.
+pub struct StackedChain<'a, B: KcBuild> {
+    pub rounds: &'a [ChainRoundWires<'a, B>],
+    pub roots: &'a [B::Cell],
+    pub final_value: B::Ext,
+}
+
+/// One run of a stacked opening: its polynomials and its chain's plan. A run of two or more also
+/// names round 0's data rounds before the index and the index's variables `(k0, m)`.
+pub struct RunPlan<L> {
+    pub polys: Range<usize>,
+    pub chain: ChainPlan<L>,
+    pub index_at: (usize, usize),
+}
+
+/// A stacked opening's plan: the runs (the host's chain split), each polynomial's columns and
+/// weight plan, and the stack's variables.
+pub struct StackedPlan<L> {
+    pub runs: Vec<RunPlan<L>>,
+    pub columns: Vec<Vec<usize>>,
+    pub weights: Vec<Option<WeightPlan>>,
+    pub n_stack: usize,
+}
+
+/// The commitment-time answers: their point and one answer a polynomial.
+pub type OodAnswers<'a, E> = (&'a [E], &'a [E]);
+
+/// The answers with each polynomial's scale `γ'^(i+1)`.
+type Scaled<'a, E> = (&'a [E], &'a [E], Vec<E>);
+
+/// A stacked opening's chains (the prover's `emit_stacked_verify_chains`): absorb every column
+/// value, draw `γ`, batch each run's columns with its powers (and the answers with `γ'` powers,
+/// drawn after), then each run's chain. Returns `γ`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_stacked_chains<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    plan: &StackedPlan<B::LitFelt>,
+    chains: &[StackedChain<'_, B>],
+    points: &[&[B::Ext]],
+    values: &[B::Ext],
+    ood: Option<OodAnswers<'_, B::Ext>>,
+) -> B::Ext {
+    assert_eq!(points.len(), values.len(), "one claimed point per column");
+    assert_eq!(
+        chains.len(),
+        plan.runs.len(),
+        "one chain per run of the verifier's split"
+    );
+    for value in values {
+        b.enter("gamma_value_absorb");
+        t.absorb_ext(b, *value);
+        b.leave("gamma_value_absorb");
+    }
+    let gamma = t.sample_ext(b);
+    let weights = emit_challenge_powers(b, gamma, values.len());
+    let claims: Vec<ColumnClaim<'_, B::Ext>> = weights
+        .iter()
+        .zip(points)
+        .map(|(&weight, &point)| ColumnClaim { point, weight })
+        .collect();
+    let ood: Option<Scaled<'_, B::Ext>> = ood.map(|(point, answers)| {
+        assert_eq!(
+            answers.len(),
+            plan.columns.len(),
+            "one answer per stacked polynomial"
+        );
+        assert_eq!(point.len(), plan.n_stack, "the point spans the stack");
+        let gamma = t.sample_ext(b);
+        let mut scales = emit_challenge_powers(b, gamma, plan.columns.len() + 1);
+        scales.remove(0);
+        (point, answers, scales)
+    });
+    for (chain, run) in chains.iter().zip(&plan.runs) {
+        b.enter("gamma_run");
+        probe.step(
+            b,
+            Step::Chain {
+                poly: run.polys.start,
+            },
+        );
+        assert_eq!(
+            chain.roots.len(),
+            NODE_WORDS * run.chain.rounds[0].trees,
+            "one root per round-0 tree of the run, a node each"
+        );
+        let roots: Vec<RootLanes<B::Felt>> = chain
+            .roots
+            .chunks(NODE_WORDS)
+            .map(|w| {
+                b.enter("gamma_root_unpack");
+                let lanes = [b.unpack(w[0]), b.unpack(w[1])];
+                b.leave("gamma_root_unpack");
+                lanes
+            })
+            .collect();
+        let mut claimed = emit_claimed(b, plan, run.polys.clone(), values, &weights);
+        if let Some((_, answers, scales)) = &ood {
+            for i in run.polys.clone() {
+                b.enter("gamma_ood_add");
+                claimed = b.emul_add(scales[i], answers[i], claimed);
+                b.leave("gamma_ood_add");
+            }
+        }
+        emit_one_run(
+            b,
+            t,
+            probe,
+            plan,
+            run,
+            chain,
+            &roots,
+            claimed,
+            &claims,
+            ood.as_ref(),
+        );
+        b.leave("gamma_run");
+    }
+    gamma
+}
+
+/// A run's columns batched with one sequence of `γ` powers (a multiply for the first column too:
+/// a later run need not start at `γ⁰`); no column is one pooled zero.
+fn emit_claimed<B: KcBuild, L>(
+    b: &mut B,
+    plan: &StackedPlan<L>,
+    run: Range<usize>,
+    values: &[B::Ext],
+    weights: &[B::Ext],
+) -> B::Ext {
+    b.enter("emit_claimed");
+    let mut claimed: Option<B::Ext> = None;
+    for column in run.flat_map(|poly| plan.columns[poly].iter().copied()) {
+        b.enter("claimed_term");
+        claimed = Some(match claimed {
+            None => b.emul(weights[column], values[column]),
+            Some(acc) => b.emul_add(weights[column], values[column], acc),
+        });
+        b.leave("claimed_term");
+    }
+    let claimed = match claimed {
+        Some(c) => c,
+        None => b.ext_code(Code::Zero),
+    };
+    b.leave("emit_claimed");
+    claimed
+}
+
+/// Polynomial `poly`'s weight at `at` (the stacked cube).
+fn poly_weight<B: KcBuild, L>(
+    b: &mut B,
+    plan: &StackedPlan<L>,
+    poly: usize,
+    claims: &[ColumnClaim<'_, B::Ext>],
+    at: &[B::Ext],
+) -> B::Ext {
+    assert_eq!(
+        at.len(),
+        plan.n_stack,
+        "the weight is evaluated on the stacked cube"
+    );
+    emit_weight_at(b, plan.weights[poly].as_ref(), claims, at)
+}
+
+/// One run's chain: a weighted chain for one polynomial, a grouped one for two or more (its
+/// weight each polynomial's at the data coordinates, by round 0's index `eq`s).
+#[allow(clippy::too_many_arguments)]
+fn emit_one_run<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    plan: &StackedPlan<B::LitFelt>,
+    run: &RunPlan<B::LitFelt>,
+    chain: &StackedChain<'_, B>,
+    roots: &[RootLanes<B::Felt>],
+    claimed: B::Ext,
+    claims: &[ColumnClaim<'_, B::Ext>],
+    ood: Option<&Scaled<'_, B::Ext>>,
+) {
+    b.enter("emit_one_run");
+    if run.polys.len() == 1 {
+        let i = run.polys.start;
+        b.enter("emit_verify_weighted");
+        emit_chain(
+            b,
+            t,
+            probe,
+            &run.chain,
+            chain.rounds,
+            roots,
+            chain.final_value,
+            claimed,
+            |b, at, _| {
+                let weight = poly_weight(b, plan, i, claims, at);
+                match ood {
+                    Some((point, _, scales)) => {
+                        let eq = emit_eq_eval(b, point, at);
+                        b.emul_add(scales[i], eq, weight)
+                    }
+                    None => weight,
+                }
+            },
+        );
+        b.leave("emit_verify_weighted");
+        b.leave("emit_one_run");
+        return;
+    }
+    b.enter("emit_verify_grouped");
+    let (k0, m) = run.index_at;
+    emit_chain(
+        b,
+        t,
+        probe,
+        &run.chain,
+        chain.rounds,
+        roots,
+        chain.final_value,
+        claimed,
+        |b, at, eqs| {
+            let data: Vec<B::Ext> = at[..k0].iter().chain(&at[k0 + m..]).copied().collect();
+            let mut total: Option<B::Ext> = None;
+            for (eq, poly) in eqs.iter().zip(run.polys.clone()) {
+                let weight = poly_weight(b, plan, poly, claims, &data);
+                total = Some(match total {
+                    None => b.emul(*eq, weight),
+                    Some(acc) => b.emul_add(*eq, weight, acc),
+                });
+            }
+            let mut total = total.expect("a run of two or more");
+            if let Some((point, _, scales)) = ood {
+                let eq = emit_eq_eval(b, point, &data);
+                let mut scale: Option<B::Ext> = None;
+                for (index, poly) in eqs.iter().zip(run.polys.clone()) {
+                    scale = Some(match scale {
+                        None => b.emul(*index, scales[poly]),
+                        Some(acc) => b.emul_add(*index, scales[poly], acc),
+                    });
+                }
+                let scale = scale.expect("a run of two or more");
+                total = b.emul_add(scale, eq, total);
+            }
+            total
+        },
+    );
+    b.leave("emit_verify_grouped");
+    b.leave("emit_one_run");
 }
