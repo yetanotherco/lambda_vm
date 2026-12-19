@@ -2413,6 +2413,38 @@ fn walk_parts(
                                 .insert(key.clone(), MemoState::Confirmed(rec.clone()));
                             confirmed = Some(rec);
                         }
+                        // MEASUREMENT ONLY (kcsound lane 13, never to land): the fast replay
+                        // alone under the pinned bundle; no capture, no comparison.
+                        #[cfg(feature = "parallel")]
+                        if instance
+                            && kc_admitted
+                            && matches!(classes_of.get(i).copied(), Some('K' | 'C'))
+                            && let Some(rec) = confirmed.clone()
+                            && let Some(super::super::kc_bundle::DecodeFrom::Bundle(bundle)) =
+                                super::super::kc_bundle::shadow_source()
+                        {
+                            let prologue = match kc_prologue {
+                                Some(p) => p,
+                                None => {
+                                    let p = prologue_digest_of(
+                                        &b.closed_prologue().ok_or("an open pool")?,
+                                    );
+                                    kc_prologue = Some(p);
+                                    p
+                                }
+                            };
+                            if let Some((r, lanes)) =
+                                kc_replay(plan, &front, g, &b, &prologue, bundle)?
+                                && r.stream == rec.stream
+                                && r.addrs == rec.addrs
+                                && r.outputs == rec.outputs
+                                && lanes.len() == rec.slot_words()
+                            {
+                                gst.captured += 1;
+                                gst.kc_shadow_equal += 1;
+                                return Ok(GroupOut::Rec(rec, args, true, Some(lanes)));
+                            }
+                        }
                         if instance
                             && kc_admitted
                             && let Some(rec) = confirmed.clone()
