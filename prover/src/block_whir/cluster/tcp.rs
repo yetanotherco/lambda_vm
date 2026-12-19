@@ -3794,18 +3794,38 @@ impl Worker<'_> {
             let compression = cluster_levels::w_worker_compression();
             let (_child, proof, (pieces, piece_bytes), w_wrap) = std::thread::scope(|scope| {
                 let (wrap_tx, wrap_rx) = mpsc::channel::<crate::lfm::wlfm_leg::WlfmChild>();
+                // The W wrap streamed over this leaf's arena pieces beside the leaf's prove, its
+                // prebuild committed on this card as soon as it exists.
+                let (wpiece_tx, wpiece_rx) = mpsc::channel::<(usize, Vec<crate::lfm::LfmWord>)>();
                 let wrap_pre = w.then(|| {
                     scope.spawn(move || {
                         let child = wrap_rx
                             .recv()
                             .map_err(|_| "the W wrap's leaf never built".to_string())?;
-                        let t = Instant::now();
-                        let built = cluster_levels::w_wrap_level(&child, &w_bits, compression);
-                        clock.mark_with(
-                            "w-wrap-prebuild-done",
-                            format_args!(" secs={:.6}", t.elapsed().as_secs_f64()),
-                        );
-                        built
+                        let (early_tx, early_rx) = mpsc::sync_channel(1);
+                        std::thread::scope(|inner| {
+                            let committer = inner.spawn(move || {
+                                early_rx
+                                    .recv()
+                                    .ok()
+                                    .map(|pre: crate::lfm::wlfm::WlfmPrebuild| {
+                                        pre.commit(crate::lfm::wlfm::StackPlace::Card)
+                                    })
+                                    .transpose()
+                            });
+                            let streamed = cluster_levels::w_stream_wrap(
+                                child.clone(),
+                                &w_bits,
+                                compression,
+                                wpiece_rx,
+                                early_tx,
+                            );
+                            let build = committer
+                                .join()
+                                .unwrap_or_else(|_| Err("the W wrap commit panicked".into()));
+                            clock.mark("w-wrap-stream-done");
+                            Ok::<_, String>((child, streamed?, build?))
+                        })
                     })
                 });
                 let (out_tx, out_rx) = mpsc::channel::<(usize, Vec<crate::lfm::LfmWord>)>();
@@ -3840,6 +3860,7 @@ impl Worker<'_> {
                         return;
                     }
                     if w {
+                        let _ = wpiece_tx.send((index, words));
                         return;
                     }
                     let _ = out_tx.send((index, words));
@@ -3908,6 +3929,8 @@ impl Worker<'_> {
                 )
                 .map_err(fail);
                 drop(out_tx);
+                drop(wpiece_tx);
+                drop(wrap_tx);
                 let stats = sender
                     .join()
                     .map_err(|_| fail("leaf piece sender panicked"))??;
@@ -3934,10 +3957,8 @@ impl Worker<'_> {
                 };
                 clock.mark("leaf-send-start");
                 let w_wrap = match w_wrap {
-                    Some(level) => Some((
-                        level,
-                        cluster_levels::w_leaf_arena(&_child, &proof).map_err(fail)?,
-                    )),
+                    // The wrap's leaf (for the unstreamed fallback): this leaf's proof, kept.
+                    Some((wchild, streamed, build)) => Some((wchild, streamed, build, proof.clone())),
                     None => None,
                 };
                 let send_leaf = move || {
@@ -3954,11 +3975,17 @@ impl Worker<'_> {
                         )
                         .map_err(fail)
                 };
-                let proof_bytes = if let Some((level, arena)) = w_wrap {
+                let proof_bytes = if let Some((wchild, streamed, build, leaf_proof)) = w_wrap {
                     let (sent, wrap) = std::thread::scope(|scope| {
                         let sent = scope.spawn(send_leaf);
                         let wrap =
-                            cluster_levels::w_prove_wrap(level, arena, clock).map_err(fail);
+                            cluster_levels::w_prove_streamed_wrap(
+                                streamed,
+                                build,
+                                (&wchild, &leaf_proof),
+                                clock,
+                            )
+                            .map_err(fail);
                         (
                             sent.join()
                                 .unwrap_or_else(|_| Err(fail("the leaf sender panicked"))),
