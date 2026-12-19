@@ -2728,6 +2728,88 @@ impl WhirBlockPlan {
         Ok(k)
     }
 
+    /// kcreplay (test only): [`Self::s2_group_key`]'s string, its bus branch keys taken per
+    /// table without cloning the shapes ([`lean_plan::ShapeTable::branch_key_for`]; `cache`: an
+    /// entry's key cached per process). Laps (ns): tables, layout..routed, local classes,
+    /// prepared, branch keys.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn s2_group_key_fast(&self, g: usize, cache: bool, laps: &mut [f64; 5]) -> Result<String, String> {
+        use std::fmt::Write as _;
+        let t0 = std::time::Instant::now();
+        let refs = self.frame.airs.air_refs();
+        let first_page = first_page_index(&self.frame.airs).map_err(|e| format!("{e:?}"))?;
+        let mut k = String::new();
+        let mut cpu_rows = 0u64;
+        let mut first_cpu_ts: Option<u64> = None;
+        let tables = &self.groups[g];
+        for (t, air) in refs.iter().enumerate() {
+            let name = air.name();
+            if name.split('[').next() == Some("CPU") {
+                if tables.contains(&t) && first_cpu_ts.is_none() {
+                    first_cpu_ts = Some(cpu_rows);
+                }
+                cpu_rows += 1u64 << self.frame.shapes[t].1;
+            }
+        }
+        for &t in tables {
+            let name = refs[t].name();
+            let fam = name.split(['[', ':']).next().unwrap_or(name);
+            let page = t
+                .checked_sub(first_page)
+                .filter(|_| fam.starts_with("PAGE"));
+            let _ = write!(k, "{fam}/{:?}/{:?};", self.frame.shapes[t], page);
+        }
+        laps[0] += t0.elapsed().as_nanos() as f64;
+        let t1 = std::time::Instant::now();
+        let layout = &self.frame.stack_layouts[g];
+        let _ = write!(
+            k,
+            "|L{layout:?}|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routed{}",
+            self.trees(layout).len(),
+            self.answer_slots(g),
+            self.digest_words(),
+            self.ladder_cap(g),
+            first_cpu_ts.map(|x| x == 0),
+            self.routed(g).is_some(),
+        );
+        laps[1] += t1.elapsed().as_nanos() as f64;
+        let t2 = std::time::Instant::now();
+        match self.local_classes(g) {
+            Some(c) => {
+                for (n, cs) in [("g", &c.global), ("l", &c.local)] {
+                    let lens: Vec<usize> = cs.buses.iter().map(Vec::len).collect();
+                    let _ = write!(
+                        k,
+                        "|{n}{}:{:?}/{lens:?}/{:?}",
+                        c.tables, cs.members, cs.plan
+                    );
+                }
+            }
+            None => k.push_str("|nolocal"),
+        }
+        laps[2] += t2.elapsed().as_nanos() as f64;
+        let t3 = std::time::Instant::now();
+        for p in self.prepared.iter().filter(|p| p.group == g) {
+            let slots: Vec<(usize, usize)> = p.tables.iter().map(|x| (x.0, x.2)).collect();
+            let _ = write!(k, "|prep{slots:?}/{:?}", p.vars);
+        }
+        laps[3] += t3.elapsed().as_nanos() as f64;
+        let t4 = std::time::Instant::now();
+        let table = s2::SHAPES
+            .with(|s| s.get())
+            .ok_or("kcreplay: no release shape table")?;
+        k.push_str("|aff");
+        for &t in tables {
+            let _ = write!(
+                k,
+                "{:x},",
+                table.branch_key_for(&refs, &self.frame.shapes, t, cache)?
+            );
+        }
+        laps[4] += t4.elapsed().as_nanos() as f64;
+        Ok(k)
+    }
+
     /// The program `of`'s front alone, sealed: the piece the one builder of
     /// [`Self::emit_parts`] seals first, and the arena words it hints.
     pub(crate) fn emit_front_alone(

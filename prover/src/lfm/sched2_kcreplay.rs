@@ -58,6 +58,8 @@ enum Src {
     Imp(u8, u64),
     /// The group's j-th plan-function literal.
     Var(u32),
+    /// A per-item constant (a value its template does not share).
+    Val(u64),
 }
 
 /// One frozen item of a macro: template, repeats, its per-item value sources.
@@ -67,6 +69,8 @@ struct FItem {
     srcs: Vec<Src>,
     /// Leaves per repeat (for the reference only).
     per: usize,
+    /// The item's deltas when its template does not fold them.
+    delta: Option<Vec<i64>>,
 }
 
 /// A frozen macro: its items, its record (sizes, outputs), its plan-function literal recipes.
@@ -122,11 +126,8 @@ fn freeze(
     rec: &Arc<GroupRec>,
     slot_rec: &[LitR],
     romv: &HashMap<u128, Arc<Body>>,
-    tmpls: &mut Vec<Tmpl>,
-    reds: &mut Vec<Red>,
-    tix: &mut HashMap<[u8; 32], usize>,
     pmax: usize,
-) -> Result<Frozen, String> {
+) -> Result<RawMacro, String> {
     // Leaves in recipe form.
     let mut leaves: Vec<(u128, Vec<Kd>, Vec<u64>)> = Vec::with_capacity(rec.leaves());
     let mut slot = 0usize;
@@ -220,7 +221,7 @@ fn freeze(
             return Err("the frozen expansion differs from the record".into());
         }
     }
-    let mut items = Vec::with_capacity(top.len());
+    let mut raw = Vec::with_capacity(top.len());
     for (&tn, &o) in top.iter().zip(&offs) {
         let node = &ar.nodes[tn as usize];
         let (kids, n, delta): (Option<Vec<u32>>, u32, Vec<i64>) = match &node.kind {
@@ -275,38 +276,51 @@ fn freeze(
                 *d = -*d;
             }
         }
-        // The reduction, frozen from the kinds: an anchor per base kind (its first lane), every
-        // other lane of that kind relative to it; values and constant literals constants;
-        // imports and plan-function literals per item.
-        let mut map = Vec::with_capacity(lanes.len());
-        let mut srcs: Vec<Src> = Vec::new();
-        let mut anchor: [Option<(u64, u32)>; 3] = [None; 3];
-        for (l, &k) in kinds.iter().enumerate() {
-            let p = lanes[l];
-            map.push(match k {
-                0..=2 => match anchor[k as usize] {
-                    None => {
-                        anchor[k as usize] = Some((p, srcs.len() as u32));
-                        srcs.push(Src::Anchor(k as u8, p));
-                        RL::Expl(srcs.len() as u32 - 1)
-                    }
-                    Some((pa, ra)) => {
-                        RL::Rel(ra, diff(pa, p).ok_or("an anchor offset past i64")?)
-                    }
-                },
-                3..=5 => {
-                    srcs.push(Src::Imp(k as u8, p));
-                    RL::Expl(srcs.len() as u32 - 1)
-                }
-                6 | 7 => RL::Const(p),
-                j => {
-                    srcs.push(Src::Var(j - 8));
-                    RL::Expl(srcs.len() as u32 - 1)
-                }
-            });
-        }
-        // Dedup: the template's leaves, offsets, rows, reduction and deltas.
-        let mut v = b"kcreplay frozen template v1".to_vec();
+        raw.push(RawItem {
+            t,
+            kinds,
+            lanes,
+            delta,
+            n,
+        });
+    }
+    Ok(RawMacro {
+        items: raw,
+        rec: rec.clone(),
+        vars,
+        slot_rec: slot_rec.to_vec(),
+        nodes: ar.nodes.len(),
+    })
+}
+
+/// One item of a macro before the release-wide reduction.
+struct RawItem {
+    t: Tmpl,
+    kinds: Vec<Kd>,
+    lanes: Vec<u64>,
+    delta: Vec<i64>,
+    n: u32,
+}
+
+struct RawMacro {
+    items: Vec<RawItem>,
+    rec: Arc<GroupRec>,
+    vars: Vec<LitR>,
+    slot_rec: Vec<LitR>,
+    nodes: usize,
+}
+
+/// The release-wide reduction (outside the timer): items of every frozen macro grouped by their
+/// template's structure (leaves, offsets, lane kinds with every plan-function literal one kind);
+/// per template and lane, over all its items: an own / B3L / B2L lane is its kind's anchor plus a
+/// constant when that holds for every item, a value or constant literal a constant when equal in
+/// every item, else a per-item value (its source frozen per item); the deltas folded when shared.
+fn reduce_frozen(raws: Vec<(String, RawMacro)>) -> (Vec<Tmpl>, Vec<Red>, HashMap<String, Frozen>) {
+    let norm = |k: Kd| if k >= 8 { 8 } else { k };
+    let sid = |it: &RawItem| -> [u8; 32] {
+        let mut v = b"kcreplay template structure v1".to_vec();
+        let t = &it.t;
+        v.extend_from_slice(&(t.bodies.len() as u64).to_le_bytes());
         for b in &t.bodies {
             v.extend_from_slice(&b.to_le_bytes());
         }
@@ -319,60 +333,161 @@ fn freeze(
         for x in &t.cst_off {
             v.extend_from_slice(&x.to_le_bytes());
         }
-        for r in &map {
-            match r {
-                RL::Const(c) => {
-                    v.push(0);
-                    v.extend_from_slice(&c.to_le_bytes());
+        v.extend_from_slice(&(it.kinds.len() as u64).to_le_bytes());
+        for k in &it.kinds {
+            v.extend_from_slice(&norm(*k).to_le_bytes());
+        }
+        *blake3::hash(&v).as_bytes()
+    };
+    // Group items: (macro index, item index) per structure.
+    let mut of: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
+    for (mi, (_, m)) in raws.iter().enumerate() {
+        for (ii, it) in m.items.iter().enumerate() {
+            let id = sid(it);
+            let gi = *of.entry(id).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[gi].push((mi, ii));
+        }
+    }
+    let mut tmpls = Vec::with_capacity(groups.len());
+    let mut reds = Vec::with_capacity(groups.len());
+    // Per (macro, item): (template, sources, delta when not folded).
+    let mut placed: Vec<Vec<Option<(usize, Vec<Src>, Option<Vec<i64>>)>>> =
+        raws.iter().map(|(_, m)| m.items.iter().map(|_| None).collect()).collect();
+    for its in &groups {
+        let f = &raws[its[0].0].1.items[its[0].1];
+        let at = |x: &(usize, usize)| &raws[x.0].1.items[x.1];
+        let nl = f.kinds.len();
+        let mut map = Vec::with_capacity(nl);
+        // Per lane: how each item's source is made (None: no per-item value).
+        let mut rule: Vec<Option<u8>> = Vec::with_capacity(nl);
+        let mut nred = 0u32;
+        let mut anchor: [Option<(usize, u32)>; 3] = [None; 3];
+        for l in 0..nl {
+            let k = norm(f.kinds[l]);
+            let (m, r) = match k {
+                0..=2 => match anchor[k as usize] {
+                    None => {
+                        anchor[k as usize] = Some((l, nred));
+                        nred += 1;
+                        (RL::Expl(nred - 1), Some(0u8))
+                    }
+                    Some((a, ra)) => {
+                        let c = diff(f.lanes[a], f.lanes[l]);
+                        match c {
+                            Some(c)
+                                if its.iter().all(|x| {
+                                    let it = at(x);
+                                    diff(it.lanes[a], it.lanes[l]) == Some(c)
+                                }) =>
+                            {
+                                (RL::Rel(ra, c), None)
+                            }
+                            _ => {
+                                nred += 1;
+                                (RL::Expl(nred - 1), Some(0))
+                            }
+                        }
+                    }
+                },
+                3..=5 => {
+                    nred += 1;
+                    (RL::Expl(nred - 1), Some(1))
                 }
-                RL::Rel(a, c) => {
-                    v.push(1);
-                    v.extend_from_slice(&a.to_le_bytes());
-                    v.extend_from_slice(&c.to_le_bytes());
+                6 | 7 => {
+                    if its.iter().all(|x| at(x).lanes[l] == f.lanes[l]) {
+                        (RL::Const(f.lanes[l]), None)
+                    } else {
+                        nred += 1;
+                        (RL::Expl(nred - 1), Some(2))
+                    }
                 }
-                RL::Expl(x) => {
-                    v.push(2);
-                    v.extend_from_slice(&x.to_le_bytes());
+                _ => {
+                    nred += 1;
+                    (RL::Expl(nred - 1), Some(3))
+                }
+            };
+            map.push(m);
+            rule.push(r);
+        }
+        let dfold = its.iter().all(|x| at(x).delta == f.delta);
+        let ti = tmpls.len();
+        for x in its {
+            let it = at(x);
+            let mut srcs = Vec::with_capacity(nred as usize);
+            for l in 0..nl {
+                let k = it.kinds[l];
+                match rule[l] {
+                    None => {}
+                    Some(0) => srcs.push(Src::Anchor(k as u8, it.lanes[l])),
+                    Some(1) => srcs.push(Src::Imp(k as u8, it.lanes[l])),
+                    Some(2) => srcs.push(Src::Val(it.lanes[l])),
+                    _ => srcs.push(Src::Var(k - 8)),
                 }
             }
+            placed[x.0][x.1] = Some((ti, srcs, (!dfold).then(|| it.delta.clone())));
         }
-        for d in &delta {
-            v.extend_from_slice(&d.to_le_bytes());
-        }
-        let id = *blake3::hash(&v).as_bytes();
-        let per = t.bodies.len();
-        let ti = match tix.get(&id) {
-            Some(&i) => i,
-            None => {
-                tmpls.push(t);
-                reds.push(Red {
-                    map,
-                    nred: srcs.len(),
-                    dfold: true,
-                    delta,
-                });
-                tix.insert(id, tmpls.len() - 1);
-                tmpls.len() - 1
-            }
-        };
-        items.push(FItem {
-            tmpl: ti,
-            n,
-            srcs,
-            per,
+        let t = &f.t;
+        tmpls.push(Tmpl {
+            bodies: t.bodies.clone(),
+            woff: t.woff.clone(),
+            lane: t.lane.clone(),
+            cst_off: t.cst_off.clone(),
+            first: t.first.clone(),
+            rows: t.rows,
+            nl: t.nl,
+        });
+        reds.push(Red {
+            map,
+            nred: nred as usize,
+            dfold,
+            delta: if dfold { f.delta.clone() } else { vec![0; nl] },
         });
     }
-    Ok(Frozen {
-        items,
-        rec: rec.clone(),
-        vars,
-        slot_rec: slot_rec.to_vec(),
-        nodes: ar.nodes.len(),
-    })
+    let mut out = HashMap::new();
+    for ((key, m), pl) in raws.into_iter().zip(placed) {
+        let items = m
+            .items
+            .iter()
+            .zip(pl)
+            .map(|(it, p)| {
+                let (tmpl, srcs, delta) = p.expect("placed");
+                FItem {
+                    tmpl,
+                    n: it.n,
+                    srcs,
+                    per: it.t.bodies.len(),
+                    delta,
+                }
+            })
+            .collect();
+        out.insert(
+            key,
+            Frozen {
+                items,
+                rec: m.rec,
+                vars: m.vars,
+                slot_rec: m.slot_rec,
+                nodes: m.nodes,
+            },
+        );
+    }
+    (tmpls, reds, out)
 }
 
 /// The expansion of a replayed item (template, reduction, per-item values) as (body, words).
-fn expand_item(t: &Tmpl, r: &Red, n: u32, red: &[u64], out: &mut Vec<(u128, Vec<u64>)>) {
+fn expand_item(
+    t: &Tmpl,
+    r: &Red,
+    n: u32,
+    red: &[u64],
+    item_delta: &[i64],
+    out: &mut Vec<(u128, Vec<u64>)>,
+) {
+    let delta: &[i64] = if r.dfold { &r.delta } else { item_delta };
     let lane_v = |l: usize| -> u64 {
         match r.map[l] {
             RL::Const(v) => v,
@@ -388,7 +503,7 @@ fn expand_item(t: &Tmpl, r: &Red, n: u32, red: &[u64], out: &mut Vec<(u128, Vec<
                     let l = t.lane[li] as usize;
                     lane_v(l)
                         .wrapping_add(t.cst_off[li] as u64)
-                        .wrapping_add((r.delta[l].wrapping_mul(q)) as u64)
+                        .wrapping_add((delta[l].wrapping_mul(q)) as u64)
                 })
                 .collect();
             out.push((*b, words));
@@ -539,10 +654,7 @@ fn kcreplay() {
         .filter_map(|(h, b)| b.as_ref().map(|b| (*h, Arc::clone(b))))
         .collect();
     let t_fr = Instant::now();
-    let mut ftmpls: Vec<Tmpl> = Vec::new();
-    let mut freds: Vec<Red> = Vec::new();
-    let mut tix: HashMap<[u8; 32], usize> = HashMap::new();
-    let mut frozen: HashMap<String, Frozen> = HashMap::new();
+    let mut raws: Vec<(String, RawMacro)> = Vec::new();
     let mut recipe_census: HashMap<String, usize> = HashMap::new();
     let mut mkeys: Vec<&String> = macros.recs.keys().collect();
     mkeys.sort();
@@ -578,7 +690,7 @@ fn kcreplay() {
             *recipe_census.entry(k).or_default() += 1;
         }
         let ntrain_inst = train[key].len();
-        match freeze(rec, &slot_rec, &romv, &mut ftmpls, &mut freds, &mut tix, pmax) {
+        match freeze(rec, &slot_rec, &romv, pmax) {
             Ok(f) => {
                 println!(
                     "KC freeze {}: {} leaves -> {} items ({} nodes), {} plan-function literals, {} training instances",
@@ -589,10 +701,17 @@ fn kcreplay() {
                     f.vars.len(),
                     ntrain_inst
                 );
-                frozen.insert(key.clone(), f);
+                raws.push((key.clone(), f));
             }
             Err(e) => println!("KC freeze {key}: REFUSED {e}"),
         }
+    }
+    let (ftmpls, freds, frozen) = reduce_frozen(raws);
+    {
+        let nred: usize = frozen.values().flat_map(|f| f.items.iter()).map(|i| i.srcs.len()).sum();
+        let unf = frozen.values().flat_map(|f| f.items.iter()).filter(|i| i.delta.is_some()).count();
+        let ni: usize = frozen.values().map(|f| f.items.len()).sum();
+        println!("KC frozen items {ni}: per-item sources {nred}, items with unfolded deltas {unf}");
     }
     let mut rc: Vec<_> = recipe_census.into_iter().collect();
     rc.sort();
@@ -667,7 +786,25 @@ fn kcreplay() {
         }
         let mut best = [f64::MAX; 4];
         let mut out: Option<Out> = None;
-        for _ in 0..reps {
+        // Key modes: 0 the plan's s2_group_key, 1 the same string without cloning the shapes,
+        // 2 that with the release entries' branch keys cached; each best of `reps`.
+        let mut by_mode = [[f64::MAX; 4]; 3];
+        let mut laps_best = [0f64; 5];
+        // Outside the timer: the fast keys equal the plan's.
+        for i in 0..ng {
+            if !is_kc[i] {
+                continue;
+            }
+            let g = o.groups[i];
+            let mut l = [0f64; 5];
+            SHAPES.with(|s| s.set(Some(o.table)));
+            let a = o.plan.s2_group_key(g).unwrap();
+            assert_eq!(a, o.plan.s2_group_key_fast(g, false, &mut l).unwrap(), "fast key");
+            assert_eq!(a, o.plan.s2_group_key_fast(g, true, &mut l).unwrap(), "cached key");
+        }
+        for (kmode, rep) in (0..3usize).flat_map(|m| (0..reps).map(move |r| (m, r))) {
+            let _ = rep;
+            let mut klaps = [0f64; 5];
             let (o2, ph) = pool1.install(|| {
                 SHAPES.with(|s| s.set(Some(o.table)));
                 let mut ph = [0f64; 4];
@@ -688,7 +825,13 @@ fn kcreplay() {
                         continue;
                     }
                     let tk = Instant::now();
-                    let key = format!("{}|rel{rel:x}", o.plan.s2_group_key(g).expect("key"));
+                    let key = match kmode {
+                        0 => format!("{}|rel{rel:x}", o.plan.s2_group_key(g).expect("key")),
+                        m => format!(
+                            "{}|rel{rel:x}",
+                            o.plan.s2_group_key_fast(g, m == 2, &mut klaps).expect("key")
+                        ),
+                    };
                     ph[1] += tk.elapsed().as_secs_f64() * 1e3;
                     let Some(fz) = frozen.get(&key) else {
                         uncovered.push((i, key));
@@ -721,13 +864,14 @@ fn kcreplay() {
                                 Src::Imp(4, p) => answers[p as usize],
                                 Src::Imp(_, p) => front_end - p,
                                 Src::Var(j) => vals[j as usize],
+                                Src::Val(v) => v,
                             })
                             .collect();
                         items.push(It {
                             tmpl: fi.tmpl,
                             n: fi.n,
                             lanes: Vec::new(),
-                            delta: Vec::new(),
+                            delta: fi.delta.clone().unwrap_or_default(),
                             leaf0: 0,
                             per: fi.per,
                             kinds: Vec::new(),
@@ -753,17 +897,28 @@ fn kcreplay() {
                     ph,
                 )
             });
-            if ph[0] < best[0] {
+            if ph[0] < by_mode[kmode][0] {
+                by_mode[kmode] = ph;
+                if kmode == 2 {
+                    laps_best = klaps;
+                }
+            }
+            if kmode == 2 && ph[0] < best[0] {
                 best = ph;
             }
             out = Some(o2);
         }
+        println!(
+            "KC {block}: REPLAY by key mode, best of {reps}: plan key {:.3} ms (keys {:.3}) | no-clone key {:.3} (keys {:.3}) | cached entry keys {:.3} (keys {:.3}; laps us: tables {:.0}, layout..routed {:.0}, local classes {:.0}, prepared {:.0}, branch keys {:.0})",
+            by_mode[0][0], by_mode[0][1], by_mode[1][0], by_mode[1][1], by_mode[2][0], by_mode[2][1],
+            laps_best[0] / 1e3, laps_best[1] / 1e3, laps_best[2] / 1e3, laps_best[3] / 1e3, laps_best[4] / 1e3
+        );
         SHAPES.with(|s| s.set(None));
         let mut out = out.unwrap();
         let nkc = is_kc.iter().filter(|x| **x).count();
         let kc_leaves: usize = (0..ng).filter(|&i| is_kc[i]).map(|i| o.flats[i + 1].len()).sum();
         println!(
-            "KC {block} {sample}: REPLAY 1 thread best of {reps}: {:.3} ms (keys {:.3}, args {:.3}) | {} K/C groups, {} replayed, {} uncovered | {} items, {} leaves | front {:.1} ms (outside)",
+            "KC {block} {sample}: REPLAY (cached entry keys) 1 thread best of {reps}: {:.3} ms (keys {:.3}, args {:.3}) | {} K/C groups, {} replayed, {} uncovered | {} items, {} leaves | front {:.1} ms (outside)",
             best[0],
             best[1],
             best[2],
@@ -827,7 +982,7 @@ fn kcreplay() {
             let mut ex: Vec<(u128, Vec<u64>)> = Vec::new();
             for it in &mut out.items[first..first + cnt] {
                 let t = &ftmpls[it.tmpl];
-                expand_item(t, &freds[it.tmpl], it.n, &it.red, &mut ex);
+                expand_item(t, &freds[it.tmpl], it.n, &it.red, &it.delta, &mut ex);
             }
             let fl = &o.flats[i + 1];
             // The oracle's literal positions (Slot recipes) per word.
@@ -898,6 +1053,65 @@ fn kcreplay() {
         );
         for s in first_bad.iter().take(20) {
             println!("KC {block} BAD {s}");
+        }
+        // The fallback an uncovered group takes today (no macro: emitted and recorded), 1 thread,
+        // best of 3.
+        if !out.uncovered.is_empty() {
+            let mut absolute = vec![false; front_end as usize + 1];
+            for ins in &front_piece.instrs[..release_pos] {
+                if let Instr::Const { out, .. } = ins {
+                    absolute[out.0 as usize] = true;
+                }
+            }
+            let absolute: Arc<[bool]> = absolute.into();
+            let ctx = Ctx {
+                rom: &rom,
+                dmap: &dmap,
+                memo: &memo,
+                mask: &mask,
+                table: o.table,
+                scratch: &scratch,
+                learn: false,
+                lean: false,
+                disk: Disk::None,
+                capture: false,
+            };
+            for (i, _) in &out.uncovered {
+                let g = o.groups[*i];
+                let mut bestf = f64::MAX;
+                for _ in 0..3 {
+                    let ms = pool1.install(|| {
+                        SHAPES.with(|s| s.set(Some(o.table)));
+                        let mut b = o.plan.closed_block_builder();
+                        let mut at = 0u32;
+                        let fr = o.plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at).unwrap();
+                        let _ = b.seal();
+                        let (carried, answers, hinted_end) = o.plan.s2_group_args(&fr, g).unwrap();
+                        let args = Args {
+                            label: o.plan.commit_label(g) as u64,
+                            carried,
+                            answers,
+                            hinted_end,
+                        };
+                        let mut st = Stats::default();
+                        let mut spare = None;
+                        let t = Instant::now();
+                        let r = record_group(
+                            &ctx, &o.plan, &mut b, &fr, g, &args, front_end, &absolute, &mut st,
+                            &mut spare,
+                        );
+                        let ms = t.elapsed().as_secs_f64() * 1e3;
+                        assert!(r.is_ok());
+                        ms
+                    });
+                    bestf = bestf.min(ms);
+                }
+                println!(
+                    "KC {block}: FALLBACK uncovered group {i} ({}, {} leaves): emitted and recorded at 1 thread, best of 3: {bestf:.1} ms",
+                    o.classes[*i],
+                    o.flats[*i + 1].len()
+                );
+            }
         }
         if !do_eval || out.items.is_empty() {
             continue;

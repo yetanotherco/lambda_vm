@@ -413,6 +413,59 @@ impl ShapeTable {
         Ok(Shapes::from_parts(layouts, buses))
     }
 
+    /// kcreplay (test only): table `t`'s bus branch key, `whir_bus::affine_branch_key` of its
+    /// buses as [`Self::shapes_for`] gives them, without cloning the entry. With `cache`, a kind
+    /// that is not an instance kind takes its entry's key from a process cache (a function of the
+    /// release table's entry alone).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn branch_key_for<'a>(
+        &'static self,
+        refs: &[&'a DynAir<'a>],
+        shapes: &[(usize, usize)],
+        t: usize,
+        cache: bool,
+    ) -> Result<u64, String> {
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<(usize, String, usize, usize), u64>>> = OnceLock::new();
+        let air = refs[t];
+        let name = air.name();
+        let kind = name.split(['[', ':']).next().unwrap_or(name);
+        let (w, h) = shapes[t];
+        let Some(entry) = self.shapes.get(&(kind.to_string(), w, h)) else {
+            let one = Shapes::build(refs, shapes, &[t])?;
+            return Ok(crate::lfm::whir_bus::affine_branch_key(&one.buses[0]));
+        };
+        if R2_INSTANCE_KINDS.contains(&kind) {
+            let slots = entry.layout.slot_of();
+            let bus = stark::multilinear_logup::interaction_shapes(
+                air.bus_interactions(),
+                slots.len(),
+                |column| {
+                    slots
+                        .get(column)
+                        .copied()
+                        .ok_or(multilinear::Error::UnknownPolynomial {
+                            index: column,
+                            len: slots.len(),
+                        })
+                },
+            )
+            .map_err(|e| format!("{name}: bus: {e:?}"))?;
+            return Ok(crate::lfm::whir_bus::affine_branch_key(&bus));
+        }
+        if !cache {
+            return Ok(crate::lfm::whir_bus::affine_branch_key(&entry.buses));
+        }
+        let ck = (self as *const Self as usize, kind.to_string(), w, h);
+        let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(&v) = c.lock().unwrap().get(&ck) {
+            return Ok(v);
+        }
+        let v = crate::lfm::whir_bus::affine_branch_key(&entry.buses);
+        c.lock().unwrap().insert(ck, v);
+        Ok(v)
+    }
+
     /// Entries, kinds.
     pub fn size(&self) -> (usize, usize) {
         (self.shapes.len(), self.kinds.len())
