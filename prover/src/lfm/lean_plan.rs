@@ -1823,10 +1823,21 @@ pub fn tier_tamper(
     let (_rows, build) = super::super::levels::level1_shape_for_tiers(&plan, totals, compression)?;
     let tier = level1_tier(&build.artifacts);
     let mut f = TierFile::from_bytes(file)?;
+    tamper_entry(&mut f, &tier, mode, compression)?;
+    Ok(TierFile::new_at(f.first, f.rule, f.entries)?.to_bytes())
+}
+
+/// [`tier_tamper`]'s edit of `f`'s entry of `tier` by `mode`.
+fn tamper_entry(
+    f: &mut crate::lfm::designb_tier::TierFile,
+    tier: &crate::lfm::route2_key::LastShape,
+    mode: &str,
+    compression: crate::lfm::last_level::ProofCompression,
+) -> Result<(), String> {
     let i = f
         .entries
         .iter()
-        .position(|e| e.l1 == tier)
+        .position(|e| e.l1 == *tier)
         .ok_or("the statement's tier is not in the file")?;
     match mode {
         "drop" => {
@@ -1882,7 +1893,77 @@ pub fn tier_tamper(
         }
         m => return Err(format!("unknown tamper mode {m}")),
     }
-    Ok(TierFile::new(f.rule, f.entries)?.to_bytes())
+    Ok(())
+}
+
+/// ★ Design B change U on two cards: the RANGE tier file of the published range files `proofs`
+/// (one entry a join tier: the chain above the join built on the host, the leaves and the join
+/// derived as the verifier derives them under `key`), under the range rule of their leaf count.
+/// Each proof's line: its join tier's rows and whether it was new.
+pub fn range_tier_build(
+    elf: &[u8],
+    proofs: &[Vec<u8>],
+    key: &crate::lfm::verifier_key::VerifierKey,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    use crate::lfm::designb_tier::{TierFile, tier_rows};
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let mut entries = Vec::new();
+    let mut rule: Option<Vec<u8>> = None;
+    let mut lines = Vec::new();
+    for bytes in proofs {
+        let (compression, file) = BlockLevelsFile::from_range_published(bytes, None)?;
+        let t = Instant::now();
+        let built = crate::lfm::cluster_levels::range_tier_built(
+            elf,
+            file.statement.view(),
+            &file.last_level,
+            compression,
+            key.read_mode(),
+            true,
+        )?;
+        let r = TierFile::range_rule(compression.stop(), compression.last(), built.leaves);
+        match &rule {
+            None => rule = Some(r),
+            Some(x) if *x != r => return Err("range files of two chain rules".into()),
+            _ => {}
+        }
+        let entry = built.entry.ok_or("no chain built")?;
+        lines.push(format!(
+            "join tier rows {} levels {} new {} s {:.3}",
+            tier_rows(&built.tier),
+            entry.levels,
+            !entries.iter().any(|e: &crate::lfm::designb_tier::TierEntry| e.l1 == entry.l1),
+            t.elapsed().as_secs_f64()
+        ));
+        entries.push(entry);
+    }
+    let file = TierFile::new_at(2, rule.ok_or("no range file")?, entries)?;
+    Ok((file.to_bytes(), lines))
+}
+
+/// ★ [`tier_tamper`] for a RANGE tier file: the entry of the published range file `proof`'s join
+/// tier changed by `mode` (`drop`, `root`, `rootid`, `swap`).
+pub fn range_tier_tamper(
+    elf: &[u8],
+    proof: &[u8],
+    key: &crate::lfm::verifier_key::VerifierKey,
+    file: &[u8],
+    mode: &str,
+) -> Result<Vec<u8>, String> {
+    use crate::lfm::designb_tier::TierFile;
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let (compression, published) = BlockLevelsFile::from_range_published(proof, None)?;
+    let built = crate::lfm::cluster_levels::range_tier_built(
+        elf,
+        published.statement.view(),
+        &published.last_level,
+        compression,
+        key.read_mode(),
+        false,
+    )?;
+    let mut f = TierFile::from_bytes(file)?;
+    tamper_entry(&mut f, &built.tier, mode, compression)?;
+    Ok(TierFile::new_at(f.first, f.rule, f.entries)?.to_bytes())
 }
 
 /// Merges tier files built in shards: one entry a tier, a tier built twice must have the same

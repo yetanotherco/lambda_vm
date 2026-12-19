@@ -129,13 +129,17 @@ impl TierEntry {
         put_nodes(out, &self.last_roots);
     }
 
-    fn get(r: &mut Reader<'_>) -> Result<Self, String> {
+    /// An entry of a file whose key level is level `first` (1: level 1's tier; 2: a range join's,
+    /// [`TierFile::first`]): its upper identities are levels `first + 1` to its last.
+    fn get(r: &mut Reader<'_>, first: u8) -> Result<Self, String> {
         let l1 = LastShape::get(r)?;
         let levels = r.take(1)?[0];
         let upper_ids = get_nodes(r)?;
         let last = LastShape::get(r)?;
         let last_roots = get_nodes(r)?;
-        if usize::from(levels) != upper_ids.len() + 1 || !(2..=8).contains(&levels) {
+        if usize::from(levels) != upper_ids.len() + usize::from(first)
+            || !(first + 1..=8).contains(&levels)
+        {
             return Err(format!(
                 "a tier entry of {levels} levels states {} upper identities",
                 upper_ids.len()
@@ -153,6 +157,9 @@ impl TierEntry {
 
 /// The tier file's magic and version.
 const MAGIC: &[u8; 8] = b"DBTIER01";
+/// ★ Design B change U on two cards: the RANGE tier file's magic. Its entries are keyed by the
+/// range join's tier (level 2, [`TierFile::first`] = 2) and state the chain above the join.
+const MAGIC_RANGE: &[u8; 8] = b"DBTIERR1";
 /// The most entries a tier file holds.
 const MAX_ENTRIES: usize = 1 << 20;
 /// The most roots or identities a list holds.
@@ -162,6 +169,9 @@ const MAX_NODES: usize = 4096;
 /// entry a tier, under the chain rule the verifier holds ([`TierFile::rule`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TierFile {
+    /// The level the entries are keyed by: 1 (level 1's tier, one card) or 2 (the range join's
+    /// tier, two cards: [`TierFile::range_rule`]). Set by the file's magic.
+    pub first: u8,
     /// The chain rule the entries were built under (the compression's stop and last level, the
     /// canonical tier rule's digest, this module's version): compared with the verifier's own.
     pub rule: Vec<u8>,
@@ -190,9 +200,23 @@ impl TierFile {
         .into_bytes()
     }
 
+    /// ★ The chain rule of the RANGE tier file (design B change U on two cards): the levels above
+    /// a range join of `leaves` leaves (the join is level 2; its words are the block's, then each
+    /// leaf's columns digest and identity), stopping under `stop` with last level `last`. The
+    /// leaf count is part of the rule: the join's words, which level 3 reads, depend on it.
+    pub fn range_rule(
+        stop: super::levels::LevelStop,
+        last: super::last_level::LastLevel,
+        leaves: usize,
+    ) -> Vec<u8> {
+        let mut rule = Self::rule(stop, last);
+        rule.extend_from_slice(format!(" | range join level 2 | leaves {leaves}").as_bytes());
+        rule
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(if self.first == 2 { MAGIC_RANGE } else { MAGIC });
         out.extend_from_slice(&(self.rule.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.rule);
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
@@ -212,9 +236,14 @@ impl TierFile {
     /// Reads a tier file: its magic, its trailing digest, every entry, the order (strictly
     /// increasing tiers) and nothing after the digest. Every refusal is an error.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < MAGIC.len() + 32 || &bytes[..MAGIC.len()] != MAGIC {
+        if bytes.len() < MAGIC.len() + 32 {
             return Err("not a design B tier file (magic)".into());
         }
+        let first = match &bytes[..MAGIC.len()] {
+            m if m == MAGIC => 1,
+            m if m == MAGIC_RANGE => 2,
+            _ => return Err("not a design B tier file (magic)".into()),
+        };
         let (body, trailer) = bytes.split_at(bytes.len() - 32);
         if blake3::hash(body).as_bytes() != trailer {
             return Err("the tier file's digest is not its contents'".into());
@@ -230,7 +259,7 @@ impl TierFile {
             return Err(format!("{n} tier entries, past the limit {MAX_ENTRIES}"));
         }
         let entries = (0..n)
-            .map(|_| TierEntry::get(&mut r))
+            .map(|_| TierEntry::get(&mut r, first))
             .collect::<Result<Vec<_>, _>>()?;
         if r.left() != 0 {
             return Err("bytes after the tier file's last entry".into());
@@ -240,11 +269,24 @@ impl TierFile {
                 return Err("the tier file's entries are not in strictly increasing order".into());
             }
         }
-        Ok(Self { rule, entries })
+        Ok(Self {
+            first,
+            rule,
+            entries,
+        })
     }
 
-    /// A file of `entries` (sorted, one a tier: a repeated tier must state the same chain).
-    pub fn new(rule: Vec<u8>, mut entries: Vec<TierEntry>) -> Result<Self, String> {
+    /// A one-card file of `entries` ([`Self::new_at`] level 1).
+    pub fn new(rule: Vec<u8>, entries: Vec<TierEntry>) -> Result<Self, String> {
+        Self::new_at(1, rule, entries)
+    }
+
+    /// A file keyed by level `first` (1 or 2) of `entries` (sorted, one a tier: a repeated tier
+    /// must state the same chain).
+    pub fn new_at(first: u8, rule: Vec<u8>, mut entries: Vec<TierEntry>) -> Result<Self, String> {
+        if !(1..=2).contains(&first) {
+            return Err(format!("a tier file keyed by level {first}"));
+        }
         entries.sort_by_key(|e| tier_bytes(&e.l1));
         let mut out: Vec<TierEntry> = Vec::with_capacity(entries.len());
         for e in entries {
@@ -257,7 +299,11 @@ impl TierFile {
                 _ => out.push(e),
             }
         }
-        Ok(Self { rule, entries: out })
+        Ok(Self {
+            first,
+            rule,
+            entries: out,
+        })
     }
 
     /// The entry of tier `t`, or a refusal by name.
@@ -328,18 +374,33 @@ fn get_nodes(r: &mut Reader<'_>) -> Result<Vec<Commitment>, String> {
         .collect()
 }
 
-/// The release's tier file (`LAMBDA_DESIGNB_TIERS`), read once a process; `None` when unset.
-pub(crate) fn release_tiers() -> Result<Option<&'static TierFile>, String> {
-    static FILE: std::sync::OnceLock<Result<Option<TierFile>, String>> = std::sync::OnceLock::new();
-    FILE.get_or_init(|| {
-        let Some(path) = std::env::var_os("LAMBDA_DESIGNB_TIERS") else {
+/// The environment word naming the one-card tier file.
+const TIERS_ENV: &str = "LAMBDA_DESIGNB_TIERS";
+/// ★ The environment word naming the RANGE tier file (design B change U on two cards: the chain
+/// above the range join, keyed by the join's tier, [`TierFile::range_rule`]).
+const RANGE_TIERS_ENV: &str = "LAMBDA_DESIGNB_RANGE_TIERS";
+
+/// The tier file at `env`, keyed by level `first`, read once a process; `None` when unset.
+fn tiers_at(
+    cell: &'static std::sync::OnceLock<Result<Option<TierFile>, String>>,
+    env: &str,
+    first: u8,
+) -> Result<Option<&'static TierFile>, String> {
+    cell.get_or_init(|| {
+        let Some(path) = std::env::var_os(env) else {
             return Ok(None);
         };
         let bytes = std::fs::read(&path)
             .map_err(|e| format!("the tier file {}: {e}", path.to_string_lossy()))?;
         let file = TierFile::from_bytes(&bytes)?;
+        if file.first != first {
+            return Err(format!(
+                "{env} names a tier file keyed by level {}, not level {first}: refused",
+                file.first
+            ));
+        }
         eprintln!(
-            "DESIGNB TIERS: {} entries, digest {}",
+            "DESIGNB TIERS ({env}): {} entries, digest {}",
             file.entries.len(),
             TierFile::digest(&bytes)
                 .iter()
@@ -354,17 +415,23 @@ pub(crate) fn release_tiers() -> Result<Option<&'static TierFile>, String> {
     .map_err(Clone::clone)
 }
 
-/// ★ Under U, the tier file is trusted only as the verifier key pins it (the release's digest,
-/// as the macros are pinned): a verifier with no key, a key that pins no tier file or a key that
-/// pins another file is refused by name. Outside U, nothing.
-pub(crate) fn check_tiers_pin(
-    key: Option<&super::verifier_key::VerifierKey>,
-) -> Result<(), String> {
-    if !TIER_KEY {
-        return Ok(());
-    }
-    let path = std::env::var_os("LAMBDA_DESIGNB_TIERS")
-        .ok_or("design B change U reads the release's tier file: set LAMBDA_DESIGNB_TIERS")?;
+/// The release's tier file (`LAMBDA_DESIGNB_TIERS`), read once a process; `None` when unset.
+pub(crate) fn release_tiers() -> Result<Option<&'static TierFile>, String> {
+    static FILE: std::sync::OnceLock<Result<Option<TierFile>, String>> = std::sync::OnceLock::new();
+    tiers_at(&FILE, TIERS_ENV, 1)
+}
+
+/// ★ The release's RANGE tier file (`LAMBDA_DESIGNB_RANGE_TIERS`), read once a process; `None`
+/// when unset.
+pub(crate) fn release_range_tiers() -> Result<Option<&'static TierFile>, String> {
+    static FILE: std::sync::OnceLock<Result<Option<TierFile>, String>> = std::sync::OnceLock::new();
+    tiers_at(&FILE, RANGE_TIERS_ENV, 2)
+}
+
+/// The file at `env` held to the key's `pin` (refused by name: unset, no pin, another file).
+fn check_pin(env: &str, pin: Option<[u8; 32]>, needs: &str) -> Result<(), String> {
+    let path = std::env::var_os(env)
+        .ok_or_else(|| format!("design B change U reads the release's tier file: set {env}"))?;
     let bytes = std::fs::read(&path)
         .map_err(|e| format!("the tier file {}: {e}", path.to_string_lossy()))?;
     let digest = TierFile::digest(&bytes);
@@ -374,7 +441,7 @@ pub(crate) fn check_tiers_pin(
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
-    match key.and_then(|k| k.designb_tiers()) {
+    match pin {
         Some(pin) if pin == digest => Ok(()),
         Some(pin) => Err(format!(
             "the tier file {} (digest {}..) is not the one the verifier key pins ({}..): refused",
@@ -383,18 +450,57 @@ pub(crate) fn check_tiers_pin(
             hex(&pin)
         )),
         None => Err(format!(
-            "the tier file {} (digest {}..): the verifier key pins no tier file (design B change U \
-             needs a version-4 key): refused",
+            "the tier file {} (digest {}..): the verifier key pins no such tier file (design B \
+             change U needs {needs}): refused",
             path.to_string_lossy(),
             hex(&digest)
         )),
     }
 }
 
+/// ★ Under U, the tier file is trusted only as the verifier key pins it (the release's digest,
+/// as the macros are pinned): a verifier with no key, a key that pins no tier file or a key that
+/// pins another file is refused by name. Outside U, nothing.
+pub(crate) fn check_tiers_pin(
+    key: Option<&super::verifier_key::VerifierKey>,
+) -> Result<(), String> {
+    if !TIER_KEY {
+        return Ok(());
+    }
+    check_pin(
+        TIERS_ENV,
+        key.and_then(|k| k.designb_tiers()),
+        "a version-4 key",
+    )
+}
+
+/// ★ Under U on two cards, the RANGE tier file likewise: pinned by a version-5 verifier key.
+pub(crate) fn check_range_tiers_pin(
+    key: Option<&super::verifier_key::VerifierKey>,
+) -> Result<(), String> {
+    if !TIER_KEY {
+        return Ok(());
+    }
+    check_pin(
+        RANGE_TIERS_ENV,
+        key.and_then(|k| k.designb_range_tiers()),
+        "a version-5 key that pins the range tier file",
+    )
+}
+
 /// The tier file the verifier and the prover read under U: refused by name when unset.
 pub(crate) fn required_tiers() -> Result<&'static TierFile, String> {
     release_tiers()?.ok_or_else(|| {
         "design B change U reads the release's tier file: set LAMBDA_DESIGNB_TIERS".to_string()
+    })
+}
+
+/// The range tier file the two-card verifier reads under U: refused by name when unset.
+pub(crate) fn required_range_tiers() -> Result<&'static TierFile, String> {
+    release_range_tiers()?.ok_or_else(|| {
+        "design B change U on two cards reads the release's range tier file: set \
+         LAMBDA_DESIGNB_RANGE_TIERS"
+            .to_string()
     })
 }
 
@@ -467,6 +573,30 @@ mod tests {
             .to_bytes();
         let e = TierFile::from_bytes(&bytes).unwrap_err();
         assert!(e.contains("2 levels states 2 upper identities"), "{e}");
+    }
+
+    /// ★ A range tier file (keyed by the join, level 2): its entries' upper identities start at
+    /// level 3; it reads back under its own magic with `first` 2, a one-card entry's count is
+    /// refused in it, and the two files never read as each other.
+    #[test]
+    fn a_range_file_round_trips_keyed_by_the_join() {
+        let mut e = entry(16);
+        e.levels = 4;
+        let f = TierFile::new_at(2, b"range rule".to_vec(), vec![e.clone()]).unwrap();
+        let bytes = f.to_bytes();
+        assert_eq!(&bytes[..8], MAGIC_RANGE);
+        let back = TierFile::from_bytes(&bytes).unwrap();
+        assert_eq!((back.first, back.lookup(&shape(16)).unwrap()), (2, &e));
+        // The same entry counted as a one-card chain (levels = ids + 1) is refused here.
+        let wrong = TierFile::new_at(2, b"r".to_vec(), vec![entry(16)])
+            .unwrap()
+            .to_bytes();
+        let err = TierFile::from_bytes(&wrong).unwrap_err();
+        assert!(err.contains("3 levels states 2 upper identities"), "{err}");
+        // A one-card file with the range entry is refused the same way.
+        let one = TierFile::new(b"r".to_vec(), vec![e]).unwrap().to_bytes();
+        assert!(TierFile::from_bytes(&one).is_err());
+        assert!(TierFile::new_at(3, b"r".to_vec(), Vec::new()).is_err());
     }
 
     /// The cover is the least entry with room for every chip and family, under the same round
