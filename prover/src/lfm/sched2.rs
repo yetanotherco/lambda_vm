@@ -1657,6 +1657,98 @@ fn expand(
     }
 }
 
+/// kcreplay MEASUREMENT BUILD ONLY (never to land: it drops the per-block structural stream
+/// check): a K / C group's literal lanes from release-derived recipes instead of a stripped run of
+/// its emitter. `DBV_KCREPLAY=<file>` (written by the kcreplay harness, `KC_DLIT_OUT`): per macro
+/// key its constant lanes and its derived lanes (the commit label's bytes, the fork index's bytes,
+/// a CPU table's timestamp base, each placed as the emitter places it).
+struct KcLits {
+    consts: Vec<u64>,
+    /// (slot, constant, label bytes (place, index), fork bytes (place, index), CPU table)
+    derived: Vec<(usize, u64, Vec<(u8, u8)>, Vec<(u8, u8)>, Option<u8>)>,
+    ts: bool,
+}
+
+fn kc_table() -> Option<&'static HashMap<String, KcLits>> {
+    static T: std::sync::OnceLock<Option<HashMap<String, KcLits>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let path = std::env::var("DBV_KCREPLAY").ok()?;
+        let text = std::fs::read_to_string(&path).expect("the kcreplay table");
+        let mut m: HashMap<String, KcLits> = HashMap::new();
+        let mut cur: Option<String> = None;
+        let pairs = |t: &str| -> Vec<(u8, u8)> {
+            t.split(',')
+                .filter(|x| !x.is_empty())
+                .map(|x| {
+                    let (a, b) = x.split_once(':').expect("pos:idx");
+                    (a.parse().unwrap(), b.parse().unwrap())
+                })
+                .collect()
+        };
+        for line in text.lines() {
+            let (tag, rest) = line.split_at(2);
+            match tag {
+                "K " => {
+                    cur = Some(rest.to_string());
+                    m.insert(
+                        rest.to_string(),
+                        KcLits {
+                            consts: Vec::new(),
+                            derived: Vec::new(),
+                            ts: false,
+                        },
+                    );
+                }
+                "C " => {
+                    let e = m.get_mut(cur.as_ref().unwrap()).unwrap();
+                    e.consts = rest.split(' ').map(|x| x.parse().unwrap()).collect();
+                }
+                "D " => {
+                    let f: Vec<&str> = rest.split(' ').collect();
+                    let e = m.get_mut(cur.as_ref().unwrap()).unwrap();
+                    let ts: Option<u8> = (f[4] != "-").then(|| f[4].parse().unwrap());
+                    e.ts |= ts.is_some();
+                    e.derived.push((
+                        f[0].parse().unwrap(),
+                        f[1].parse().unwrap(),
+                        pairs(f[2].trim_start_matches('L')),
+                        pairs(f[3].trim_start_matches('F')),
+                        ts,
+                    ));
+                }
+                _ => panic!("kcreplay table: a bad line"),
+            }
+        }
+        eprintln!("DBV KCREPLAY: {} keys from {path} (measurement build: no stream check)", m.len());
+        Some(m)
+    })
+    .as_ref()
+}
+
+fn kc_lits(t: &KcLits, plan: &WhirBlockPlan, g: usize, label: u64) -> Vec<u64> {
+    let tsb = if t.ts {
+        plan.kc_cpu_ts_bases(g)
+    } else {
+        Vec::new()
+    };
+    let gi = g as u64;
+    let mut cap = t.consts.clone();
+    for (slot, k, lab, fork, ts) in &t.derived {
+        let mut v = *k;
+        for &(pos, i) in lab {
+            v = v.wrapping_add(((label >> (8 * i as u32)) & 0xff) << (8 * pos as u32));
+        }
+        for &(pos, i) in fork {
+            v = v.wrapping_add(((gi >> (8 * i as u32)) & 0xff) << (8 * pos as u32));
+        }
+        if let Some(t) = ts {
+            v = v.wrapping_add(tsb[*t as usize]);
+        }
+        cap[*slot] = v;
+    }
+    cap
+}
+
 /// ★ Change L: whether a stripped run of a group fits the record it would take: the record has a
 /// structural stream digest, and the run's address count, bus outputs (own offsets), literal lane
 /// count and structural stream digest ([`hook::StreamDigest`]) are the record's. The counts alone
@@ -1991,6 +2083,15 @@ fn walk_parts(
                                 .unwrap()
                                 .insert(key.clone(), MemoState::Confirmed(rec.clone()));
                             confirmed = Some(rec);
+                        }
+                        if instance
+                            && let Some(rec) = confirmed.clone()
+                            && let Some(t) = kc_table().and_then(|m| m.get(key))
+                            && t.consts.len() == rec.slot_words()
+                        {
+                            let cap = kc_lits(t, plan, g, args.label);
+                            gst.captured += 1;
+                            return Ok(GroupOut::Rec(rec, args, true, Some(cap)));
                         }
                         if instance && let Some(rec) = confirmed.clone() {
                             let first = b.next_addr();

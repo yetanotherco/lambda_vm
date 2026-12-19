@@ -3427,6 +3427,22 @@ impl WhirBlockPlan {
             .collect()
     }
 
+    /// kcreplay (measurement): group `g`'s CPU tables' timestamp bases, in its table order, from
+    /// [`crate::tables::cpu::timestamp_bases`] over every CPU table's height in table order.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pub(crate) fn kc_cpu_ts_bases(&self, g: usize) -> Vec<u64> {
+        let refs = self.frame.airs.air_refs();
+        let cpu: Vec<usize> = (0..refs.len())
+            .filter(|&t| refs[t].name().split('[').next() == Some("CPU"))
+            .collect();
+        let heights: Vec<usize> = cpu.iter().map(|&t| 1usize << self.frame.shapes[t].1).collect();
+        let bases = crate::tables::cpu::timestamp_bases(&heights);
+        self.groups[g]
+            .iter()
+            .filter_map(|t| cpu.iter().position(|c| c == t).map(|k| bases[k]))
+            .collect()
+    }
+
     /// Test only: the plan with each group's label replaced, for the
     /// programs of a prover that committed under other labels.
     #[cfg(all(test, feature = "test-security"))]
