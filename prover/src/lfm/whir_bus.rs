@@ -206,6 +206,39 @@ impl kc_body::bus::AffineIn<FEE> for Decided<'_> {
     }
 }
 
+/// One class's interactions of a table as the value-blind argue reads them
+/// ([`kc_body::argue::BusIn`]): each affine form [`Decided`], the bus id left to the pool
+/// ([`kc_body::ConstUse::Pool`], as [`emit_interaction`] does). No copy is built.
+#[derive(Clone, Copy)]
+pub(crate) struct BusShapes<'a>(pub(crate) &'a [Shape]);
+
+impl kc_body::argue::BusIn<FEE> for BusShapes<'_> {
+    type Affine<'s>
+        = Decided<'s>
+    where
+        Self: 's;
+    fn interactions(&self) -> usize {
+        self.0.len()
+    }
+    /// Interaction `j`'s numerator; the census of its branches is taken here, where
+    /// [`emit_interaction`] takes it (just before the interaction's first instruction).
+    fn numerator(&self, j: usize) -> Decided<'_> {
+        let shape = &self.0[j];
+        #[cfg(test)]
+        {
+            census_affine(&shape.numerator);
+            shape.elements.iter().for_each(census_affine);
+        }
+        Decided(&shape.numerator)
+    }
+    fn bus_id(&self, j: usize) -> kc_body::ConstUse<FEE> {
+        kc_body::ConstUse::Pool(self.0[j].bus_id)
+    }
+    fn elements(&self, j: usize) -> impl Iterator<Item = Decided<'_>> {
+        self.0[j].elements.iter().map(Decided)
+    }
+}
+
 /// Census (tests only): the branches [`emit_affine`] takes, as the emitter used to record them.
 #[cfg(test)]
 fn census_affine(affine: &Aff) {
