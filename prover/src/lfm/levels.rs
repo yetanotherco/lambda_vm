@@ -2007,13 +2007,29 @@ pub(crate) fn spawn_validation<'scope, 'env>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     program: &'env LfmProgram,
 ) -> std::thread::ScopedJoinHandle<'scope, Result<f64, String>> {
+    spawn_validation_as(scope, program, false)
+}
+
+/// [`spawn_validation`], its five checks at once under `at_once` (each on a thread of its own,
+/// [`super::validator::validate_at_once`]: every check runs, the same verdict) whatever
+/// [`VALIDATE_AT_ONCE_ENV`] says. Design A14: a two-leaf coordinator's leaf 1, whose serial
+/// validator (≈ 0.65 s from its program) held the fill 0.1-0.35 s past the execution's end.
+pub(crate) fn spawn_validation_as<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    program: &'env LfmProgram,
+    at_once: bool,
+) -> std::thread::ScopedJoinHandle<'scope, Result<f64, String>> {
     scope.spawn(move || {
         if beside_nice() {
             super::block_settings::lower_this_threads_priority(BESIDE_NICE);
         }
         let t = std::time::Instant::now();
-        validate_level(program)
-            .map_err(|e| format!("level 1's program is not admissible: {e:?}"))?;
+        let verdict = if at_once {
+            super::validator::validate_at_once(program)
+        } else {
+            validate_level(program)
+        };
+        verdict.map_err(|e| format!("level 1's program is not admissible: {e:?}"))?;
         Ok(t.elapsed().as_secs_f64())
     })
 }
@@ -7194,7 +7210,11 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             let _ = btx.send(());
             // The admission validator runs beside the execution; level 1 is
             // refused at the execution's end if it fails.
-            let checker = Some(spawn_validation(scope, program));
+            let checker = Some(spawn_validation_as(
+                scope,
+                program,
+                pair && twoleaf::on(),
+            ));
             let pieces = level1_pieces(&marks);
             let npieces = pieces.len();
             let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
