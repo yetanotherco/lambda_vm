@@ -90,9 +90,13 @@ pub fn emit_fold_coset_lean(
         .generator()
         .inv()
         .expect("a domain generator is nonzero");
-    let factors: Vec<FE> = (0..index_bits.len())
-        .map(|i| generator_inv.pow(1u64 << i))
-        .collect();
+    // `g^(−2^i)` by squaring the one before (one squaring a bit, not a power each).
+    let mut factors: Vec<FE> = Vec::with_capacity(index_bits.len());
+    let mut f = generator_inv;
+    for _ in 0..index_bits.len() {
+        factors.push(f);
+        f = f.square();
+    }
     let x_inv = pow_bits(b, index_bits, &factors, FE::one());
     emit_fold_coset_lean_at(b, values, domain, x_inv, prepared)
 }
@@ -130,12 +134,15 @@ pub(crate) fn emit_fold_coset_lean_at(
         let u = b.emul_base(*half_alpha, x_inv);
 
         let mut next = Vec::with_capacity(pairs);
+        // `η^(−t)`, one product a slot.
+        let mut eta_t = FE::one();
         for t in 0..pairs {
             let (a, c) = (current[t], current[t + pairs]);
             let w = if t == 0 {
                 b.eadd(u, half)
             } else {
-                let step = b.felt_const(eta_inv.pow(t as u64));
+                eta_t *= eta_inv;
+                let step = b.felt_const(eta_t);
                 b.emul_add(u, step.as_ext(), half)
             };
             let difference = b.esub(a, c);

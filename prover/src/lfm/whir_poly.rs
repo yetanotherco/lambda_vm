@@ -124,9 +124,23 @@ pub fn sumcheck_round_constants(degree: usize) -> Vec<LfmWord> {
 /// Share this Newton pair derivation with [`emit_newton_step`] so the predicted constant pool
 /// matches emission.
 fn newton_step_constants(j: usize) -> [FEE; 2] {
-    let inv = FE::from((j + 1) as u64)
-        .inv()
-        .expect("j + 1 is a small nonzero Goldilocks element");
+    // `1 / (j + 1)` for the small `j` every round takes, inverted once a process.
+    static SMALL: std::sync::OnceLock<Vec<FE>> = std::sync::OnceLock::new();
+    let small = SMALL.get_or_init(|| {
+        (0..32u64)
+            .map(|j| {
+                FE::from(j + 1)
+                    .inv()
+                    .expect("j + 1 is a small nonzero Goldilocks element")
+            })
+            .collect()
+    });
+    let inv = match small.get(j) {
+        Some(v) => *v,
+        None => FE::from((j + 1) as u64)
+            .inv()
+            .expect("j + 1 is a small nonzero Goldilocks element"),
+    };
     [
         inv.to_extension(),
         (FE::zero() - FE::from(j as u64) * inv).to_extension(),
