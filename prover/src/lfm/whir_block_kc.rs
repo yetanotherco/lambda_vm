@@ -452,6 +452,11 @@ pub(crate) fn put_rows(w: &mut KeyW, rows: &super::KcRows) {
         lists.iter().for_each(|rs| list(w, rs));
     }
     list(w, &rows.chain);
+    w.usize(rows.codes.len());
+    for (word, r) in &rows.codes {
+        word.iter().for_each(|&lane| w.u64(lane));
+        row(w, r);
+    }
 }
 
 /// ★ A key's pooled-request rows ([`KcShape::rows_section`]), decoded: [`put_rows`]'s inverse
@@ -473,12 +478,23 @@ pub(crate) fn decode_rows(section: &[u8]) -> Option<super::KcRows> {
     };
     let (fixed, own, global, local) = (lists()?, lists()?, lists()?, lists()?);
     let chain = list(&mut r)?;
+    let n = r.usize()?;
+    let codes = (0..n)
+        .map(|_| {
+            let mut word = [0u64; 4];
+            for lane in &mut word {
+                *lane = r.u64()?;
+            }
+            Some((word, if r.bool()? { Some(r.u64()?) } else { None }))
+        })
+        .collect::<Option<Vec<_>>>()?;
     r.done().then_some(super::KcRows {
         fixed,
         own,
         global,
         local,
         chain,
+        codes,
     })
 }
 
@@ -900,11 +916,21 @@ impl WhirBlockPlan {
             &config_in.chain,
             &config_in.domain,
         );
-        let Some(rows) =
-            super::KcRows::of(b, &table_shapes, self.local_classes(g).map(|c| &**c), &runs)
-        else {
+        let local = self.local_classes(g).map(|c| &**c);
+        let argue_plan = owned.argue_plan(config_in.planning);
+        let totals = super::super::whir_batch::counted_totals(
+            &core::iter::once(local.map_or(&argue_plan, |c| &c.global.plan))
+                .chain(local.map(|c| &c.local.plan))
+                .collect::<Vec<_>>(),
+            config_in.planning.ladder(),
+            self.ladder_cap(g),
+        );
+        let Some(rows) = super::KcRows::of(b, &table_shapes, local, &runs, &totals) else {
             return Ok(KcVerdict::NotEligible("an open pool"));
         };
+        if let Err(why) = rows.admit() {
+            return Ok(KcVerdict::NotEligible(why));
+        }
         let rows_at = w.written();
         w.tag(13);
         put_rows(&mut w, &rows);
@@ -1009,7 +1035,7 @@ impl WhirBlockPlan {
     /// emitted after the front as the walk emits it, with its body's pooled requests by form
     /// ([`super::super::kc_adapter::CONST_ASKS`]).
     #[cfg(test)]
-    pub(crate) fn kc_body_asks(&self) -> Result<Vec<(usize, char, [u64; 5])>, String> {
+    pub(crate) fn kc_body_asks(&self) -> Result<Vec<(usize, char, [u64; 6])>, String> {
         use super::super::kc_adapter::CONST_ASKS;
         let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
         let mut b = self.closed_block_builder();
@@ -1024,7 +1050,7 @@ impl WhirBlockPlan {
             };
             let first = b.next_addr();
             b.resume_at(first, 0, &[])?;
-            CONST_ASKS.with(|c| c.set([0; 5]));
+            CONST_ASKS.with(|c| c.set([0; 6]));
             let mut at = 0u32;
             let body = self.s2_emit_group(&mut b, &front, g, &mut at);
             let asks = CONST_ASKS.with(std::cell::Cell::get);

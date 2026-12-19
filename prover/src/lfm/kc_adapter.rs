@@ -21,6 +21,50 @@ fn code_fee(c: Code) -> FEE {
     }
 }
 
+/// ★ The fixed code constants a K / C body takes ([`KcBuild::ext_code`], [`KcBuild::felt_code`]),
+/// as canonical words, ascending and distinct: the codes of the crate's sites (zero, one, a half,
+/// two, the timestamp stride, the byte and half-word shifts, the high half's maximum, and the
+/// Newton nest's constants for the round degrees up to 5). With the joint leaves' midstates
+/// ([`KcBuild::word_code`], [`super::whir_block::kc_code_words`]) they are every code constant of
+/// the body. The admission takes a K / C group only when the closed prologue holds every one
+/// ([`super::whir_block::KcRows::admit`]), and its body then reads each from its key's rows; a code
+/// outside them inside such a body is an internal error ([`LfmBuilder::kc_code_row`]). Every word
+/// here is a release constant (checked by `kc_code_catalog_is_released`).
+pub(crate) fn kc_code_catalog() -> &'static [[u64; 4]] {
+    static CATALOG: std::sync::OnceLock<Vec<[u64; 4]>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut codes = vec![
+            Code::Zero,
+            Code::One,
+            Code::TwoInv,
+            Code::Value(2),
+            Code::Value(crate::tables::cpu::TIMESTAMP_STRIDE),
+            Code::Value(1 << 8),
+            Code::Value(1 << 16),
+            Code::Value(1 << 24),
+            Code::Value(1 << 32),
+            Code::Value(0xFFFF_FFFF),
+        ];
+        for j in 1..=4 {
+            codes.push(Code::NewtonScale(j));
+            codes.push(Code::NewtonShift(j));
+        }
+        let mut words: Vec<[u64; 4]> = codes
+            .into_iter()
+            .map(|c| canonical(super::word::ext_word(&code_fee(c))))
+            .collect();
+        words.sort_unstable();
+        words.dedup();
+        words
+    })
+}
+
+/// A word's canonical lanes.
+pub(crate) fn canonical(w: super::word::LfmWord) -> [u64; 4] {
+    use math::field::traits::IsPrimeField;
+    core::array::from_fn(|i| crate::tables::types::GoldilocksField::canonical(w[i].value()))
+}
+
 fn b3_cv(cv: kc_body::b3::Cv<Cell>) -> B3Cv {
     match cv {
         kc_body::b3::Cv::Iv => B3Cv::Iv,
@@ -51,8 +95,9 @@ impl ArenaAt {
 #[cfg(test)]
 thread_local! {
     /// Test only (`lfm::kc_gates_tests`): the pooled requests lowered on this thread, by form:
-    /// `Pool`, `Release`, `Fresh`, then the code constants the pool held and lacked (closed pool).
-    pub(crate) static CONST_ASKS: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+    /// `Pool`, `Release`, `Fresh`, then the code constants the pool held and lacked (closed pool),
+    /// then the code constants taken from a key's rows.
+    pub(crate) static CONST_ASKS: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
 }
 
 #[cfg(test)]
@@ -119,8 +164,10 @@ impl KcBuild for LfmBuilder {
     fn ext_lit(&mut self, v: FEE) -> Ext {
         LfmBuilder::ext_lit(self, &v)
     }
-    /// The request goes through the pool as before (its census and its layout unchanged); a
-    /// decision the pool contradicts is an internal error, not an accepted program.
+    /// A release row is read at its decided address, checked to hold the value
+    /// ([`LfmBuilder::release_row`]); a fresh or undecided request goes through the pool as before
+    /// (its census and its layout unchanged). A decision the pool contradicts is an internal
+    /// error, not an accepted program.
     #[track_caller]
     fn ext_const_use(&mut self, c: ConstUse<FEE>) -> Ext {
         #[cfg(test)]
@@ -130,15 +177,7 @@ impl KcBuild for LfmBuilder {
             ConstUse::Fresh(_) => 2,
         });
         match c {
-            ConstUse::Release(addr, v) => {
-                let e = self.ext_const(&v);
-                assert_eq!(
-                    e.addr().0,
-                    addr,
-                    "a pooled request resolved off its decision (release row)"
-                );
-                e
-            }
+            ConstUse::Release(addr, v) => Ext(self.release_row(addr, super::word::ext_word(&v))),
             ConstUse::Fresh(v) => {
                 let first = self.next_addr();
                 let e = self.ext_const(&v);
@@ -151,11 +190,22 @@ impl KcBuild for LfmBuilder {
             ConstUse::Pool(v) => self.ext_const(&v),
         }
     }
+    /// Inside an admitted K / C body the code's row is its key's ([`LfmBuilder::kc_code_row`]),
+    /// checked against the pool; elsewhere the pool resolves it.
     #[track_caller]
     fn ext_code(&mut self, c: Code) -> Ext {
+        let v = code_fee(c);
+        let word = super::word::ext_word(&v);
         #[cfg(test)]
-        note_code(self, super::word::ext_word(&code_fee(c)));
-        self.ext_const(&code_fee(c))
+        note_code(self, word);
+        match self.kc_code_row(word) {
+            Some(addr) => {
+                #[cfg(test)]
+                note_ask(5);
+                Ext(self.release_row(addr, word))
+            }
+            None => self.ext_const(&v),
+        }
     }
     fn mul(&mut self, a: Felt, b: Felt) -> Felt {
         LfmBuilder::mul(self, a, b)
@@ -170,15 +220,7 @@ impl KcBuild for LfmBuilder {
             ConstUse::Fresh(_) => 2,
         });
         match c {
-            ConstUse::Release(addr, v) => {
-                let f = self.felt_const(v);
-                assert_eq!(
-                    f.addr().0,
-                    addr,
-                    "a pooled request resolved off its decision (release row)"
-                );
-                f
-            }
+            ConstUse::Release(addr, v) => Felt(self.release_row(addr, super::word::base_word(v))),
             ConstUse::Fresh(v) => {
                 let first = self.next_addr();
                 let f = self.felt_const(v);
@@ -191,12 +233,20 @@ impl KcBuild for LfmBuilder {
             ConstUse::Pool(v) => self.felt_const(v),
         }
     }
+    /// As [`KcBuild::ext_code`].
     #[track_caller]
     fn word_code(&mut self, lanes: [u64; 4]) -> Cell {
+        let word = core::array::from_fn(|l| FE::from(lanes[l]));
         #[cfg(test)]
-        note_code(self, core::array::from_fn(|l| FE::from(lanes[l])));
-        self.digest_const(core::array::from_fn(|l| FE::from(lanes[l])))
-            .as_cell()
+        note_code(self, word);
+        match self.kc_code_row(word) {
+            Some(addr) => {
+                #[cfg(test)]
+                note_ask(5);
+                super::builder::DigestVal(self.release_row(addr, word)).as_cell()
+            }
+            None => self.digest_const(word).as_cell(),
+        }
     }
     fn felt_cell(&mut self, f: Felt) -> Cell {
         f.as_cell()
@@ -292,11 +342,21 @@ impl KcBuild for LfmBuilder {
     fn emul_base(&mut self, a: Ext, b: Felt) -> Ext {
         LfmBuilder::emul_base(self, a, b)
     }
+    /// As [`KcBuild::ext_code`].
     #[track_caller]
     fn felt_code(&mut self, c: Code) -> Felt {
+        let v = code_fe(c);
+        let word = super::word::base_word(v);
         #[cfg(test)]
-        note_code(self, super::word::base_word(code_fe(c)));
-        self.felt_const(code_fe(c))
+        note_code(self, word);
+        match self.kc_code_row(word) {
+            Some(addr) => {
+                #[cfg(test)]
+                note_ask(5);
+                Felt(self.release_row(addr, word))
+            }
+            None => self.felt_const(v),
+        }
     }
     fn unpack(&mut self, w: Cell) -> [Felt; 4] {
         LfmBuilder::unpack(self, w)

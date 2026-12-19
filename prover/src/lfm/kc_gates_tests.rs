@@ -1029,7 +1029,7 @@ fn kc_key_holds_the_table_irs() {
 fn kc_bodies_take_their_keys_pool_rows() {
     use super::kc_shape::{KC_SHAPE_DOMAIN, KeyW};
     use super::whir_block::kc::{decode_rows, put_rows};
-    use super::whir_block::{KC_ROW_FLIP, KC_ROWS_TAKEN, KcRows, words_tests};
+    use super::whir_block::{KC_PROLOGUE_DROP, KC_ROW_FLIP, KC_ROWS_TAKEN, KcRows, words_tests};
     let enc = |r: &KcRows| {
         let mut w = KeyW::new();
         w.tag(13);
@@ -1043,13 +1043,18 @@ fn kc_bodies_take_their_keys_pool_rows() {
     ] {
         for (g, class, asks) in plan.kc_body_asks().expect("the closed block emits") {
             println!(
-                "KC ASKS group {g} {class}: pool / release / fresh / code held / code lacked {asks:?}"
+                "KC ASKS group {g} {class}: pool / release / fresh / code held / code lacked / code keyed {asks:?}"
             );
             assert_eq!(
                 asks[0], 0,
                 "group {g}: a {class} body left a request to the pool"
             );
-            decided += asks[1] + asks[2];
+            assert_eq!(
+                (asks[4], asks[5]),
+                (0, asks[3]),
+                "group {g}: a {class} body's code constants are not all its key's prologue rows"
+            );
+            decided += asks[1] + asks[2] + asks[5];
             release += asks[1];
         }
         KC_ROWS_TAKEN.with(|t| t.borrow_mut().clear());
@@ -1077,6 +1082,18 @@ fn kc_bodies_take_their_keys_pool_rows() {
                 rows.fixed.iter().flatten().next().is_some(),
                 "group {g}: no DAG constant"
             );
+            assert_eq!(rows.admit(), Ok(()), "group {g}: admitted rows");
+            let mut fresh = rows.clone();
+            fresh.codes[0].1 = None;
+            assert!(fresh.admit().is_err(), "group {g}: a fresh code admitted");
+            let mut fresh = rows.clone();
+            *fresh
+                .own
+                .iter_mut()
+                .flatten()
+                .next()
+                .expect("an own bus id") = None;
+            assert!(fresh.admit().is_err(), "group {g}: a fresh bus id admitted");
             seen += 1;
         }
         if keys.is_empty() {
@@ -1089,10 +1106,46 @@ fn kc_bodies_take_their_keys_pool_rows() {
             !matches!(flipped, Ok(Ok(_))),
             "a K / C body on a flipped row was emitted"
         );
+        // A prologue lacking one code constant or one bus id: no group is replay-eligible, and
+        // each body takes today's emission (its requests the pool's).
+        for drop in [1u8, 2] {
+            KC_PROLOGUE_DROP.with(|d| d.set(drop));
+            let keys = plan.kc_keys();
+            let asks = plan.kc_body_asks();
+            KC_PROLOGUE_DROP.with(|d| d.set(0));
+            assert!(
+                keys.expect("the closed block classifies").is_empty(),
+                "drop {drop}: a group admitted over a prologue lacking its constant"
+            );
+            for (g, class, asks) in asks.expect("the closed block emits") {
+                assert!(
+                    asks[0] > 0 && asks[1] + asks[2] + asks[5] == 0,
+                    "drop {drop}: group {g} {class} took decided rows: {asks:?}"
+                );
+            }
+        }
     }
     assert!(seen >= 2, "admitted K / C groups: {seen}");
     assert!(
         decided > 0 && release > 0,
         "decided requests {decided}, release rows {release}"
     );
+}
+
+/// kcsound9: every code constant a K / C body can take is a release constant, so the admission's
+/// prologue fact ([`super::whir_block::KcRows::admit`]) holds on every closed block whose prologue
+/// is the release's.
+#[test]
+fn kc_code_catalog_is_released() {
+    use super::kc_adapter::{canonical, kc_code_catalog};
+    let release: std::collections::HashSet<[u64; 4]> = super::l1_release::release_words()
+        .into_iter()
+        .map(canonical)
+        .collect();
+    let catalog = kc_code_catalog();
+    assert!(catalog.len() >= 16, "the catalog: {}", catalog.len());
+    assert!(catalog.windows(2).all(|w| w[0] < w[1]), "ascending, distinct");
+    for w in catalog {
+        assert!(release.contains(w), "a code constant {w:?} is not a release constant");
+    }
 }

@@ -1452,6 +1452,10 @@ thread_local! {
     /// Test only (kcsound stage 2): the decoded arm flips its first keyed affine term's unit flag
     /// on this thread: the body must follow the key, not the values.
     pub(crate) static KC_AFF_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound9): [`KcRows::of`] takes its first code constant (1) or its first own bus
+    /// id (2) as fresh on this thread, as if the closed prologue lacked it: the group must not be
+    /// admitted (0: off).
+    pub(crate) static KC_PROLOGUE_DROP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether this thread asks the pre-port forms ([`KC_LEGACY`]); never outside tests.
@@ -10268,11 +10272,14 @@ pub(crate) fn decided<L>(row: Option<u64>, value: L) -> kc_body::ConstUse<L> {
 /// the order its body takes them. `fixed[t]`: table `t`'s DAG constants in step order; `own[t]`:
 /// its own bus's ids; `global[k]` / `local[k]`: the local classes' buses' ids (empty off local
 /// lookups); `chain`: the opening's chain constants run by run (each round's fold factors, slot
-/// strides and point factors, then the run's `1`). The body passes each as
+/// strides and point factors, then the run's `1`); `codes`: each code constant's word
+/// ([`kc_code_words`]) and row. The body passes each as
 /// [`kc_body::ConstUse::Release`] / [`kc_body::ConstUse::Fresh`] and the builder asserts the pool
 /// agrees ([`super::kc_adapter`]); no request of the body is left to the pool. Under an open pool
 /// there are no rows: such a group is not replay-eligible (the admission refuses it) and its
-/// requests stay the pool's.
+/// requests stay the pool's. A group is admitted only when the closed prologue holds every bus id
+/// and every code constant ([`Self::admit`]); its DAG and chain constants may still take fresh
+/// rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KcRows {
     pub(crate) fixed: Vec<Vec<Option<u64>>>,
@@ -10280,16 +10287,19 @@ pub(crate) struct KcRows {
     pub(crate) global: Vec<Vec<Option<u64>>>,
     pub(crate) local: Vec<Vec<Option<u64>>>,
     pub(crate) chain: Vec<Option<u64>>,
+    pub(crate) codes: Vec<([u64; 4], Option<u64>)>,
 }
 
 impl KcRows {
-    /// The rows of a group's requests on `b`'s pool: its tables `shapes`, its local classes and
-    /// its opening's runs (their constants still undecided). `None` under an open pool.
+    /// The rows of a group's requests on `b`'s pool: its tables `shapes`, its local classes, its
+    /// opening's runs (their constants still undecided) and its ladders' counted slot counts
+    /// (`totals`, [`super::whir_batch::counted_totals`]). `None` under an open pool.
     pub(crate) fn of(
         b: &LfmBuilder,
         shapes: &[TableShape<'_>],
         classes: Option<&GroupClasses>,
         runs: &[kc_body::stacked::RunPlan<FE>],
+        totals: &[usize],
     ) -> Option<Self> {
         use super::word::{base_word, ext_word};
         b.closed_row(base_word(FE::zero()))?;
@@ -10297,10 +10307,17 @@ impl KcRows {
         let bus = |bus: &[stark::multilinear_logup::InteractionShape<GoldilocksExtension>]| {
             bus.iter().map(|s| row(&s.bus_id)).collect::<Vec<_>>()
         };
-        let fixed = shapes
-            .iter()
-            .map(|shape| shape.ir.fixed_values().map(&row).collect())
-            .collect();
+        // Tables of one DAG (same-kind slots) share their rows: compared value by value, cheaper
+        // than a pool lookup per constant.
+        let mut fixed: Vec<Vec<Option<u64>>> = Vec::with_capacity(shapes.len());
+        for (t, shape) in shapes.iter().enumerate() {
+            let same = (0..t).find(|&u| shapes[u].ir.fixed_values().eq(shape.ir.fixed_values()));
+            let rows = match same {
+                Some(u) => fixed[u].clone(),
+                None => shape.ir.fixed_values().map(&row).collect(),
+            };
+            fixed.push(rows);
+        }
         let (global, local) = classes.map_or((Vec::new(), Vec::new()), |c| {
             (
                 c.global.buses.iter().map(|b| bus(b)).collect(),
@@ -10315,13 +10332,60 @@ impl KcRows {
             };
             chain.push(b.closed_row(base_word(v)).expect("a closed pool"));
         });
-        Some(Self {
+        let codes = kc_code_words(runs, totals)
+            .into_iter()
+            .map(|w| {
+                let row = b.closed_row(core::array::from_fn(|i| FE::from(w[i])));
+                (w, row.expect("a closed pool"))
+            })
+            .collect();
+        #[allow(unused_mut, reason = "the prologue-drop test hook")]
+        let mut rows = Self {
             fixed,
             own: shapes.iter().map(|s| bus(s.bus)).collect(),
             global,
             local,
             chain,
-        })
+            codes,
+        };
+        #[cfg(test)]
+        match KC_PROLOGUE_DROP.with(std::cell::Cell::get) {
+            1 => rows.codes[0].1 = None,
+            2 => {
+                if let Some(id) = rows.own.iter_mut().flatten().next() {
+                    *id = None;
+                }
+            }
+            _ => {}
+        }
+        Some(rows)
+    }
+
+    /// ★ The replay admission's prologue fact: every bus id (own, global and local) and every
+    /// code constant sits in the closed prologue, so no such request of the body is fresh.
+    /// Otherwise the group is not replay-eligible and takes today's emission.
+    pub(crate) fn admit(&self) -> Result<(), &'static str> {
+        let held = |rows: &[Vec<Option<u64>>]| rows.iter().flatten().all(Option::is_some);
+        if !(held(&self.own) && held(&self.global) && held(&self.local)) {
+            return Err("a bus id outside the closed prologue");
+        }
+        if self.codes.iter().any(|(_, row)| row.is_none()) {
+            return Err("a code constant outside the closed prologue");
+        }
+        Ok(())
+    }
+
+    /// An admitted group's code constants ([`Self::admit`]) as its body reads them: each word with
+    /// its row, ascending by word.
+    pub(crate) fn code_rows(&self) -> Vec<([u64; 4], u64)> {
+        let mut rows: Vec<([u64; 4], u64)> = self
+            .codes
+            .iter()
+            .map(|(w, r)| (*w, r.expect("an admitted group's code rows are held")))
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
     }
 
     /// `runs`' constants as `self.chain` decides them, in its order (each must still be undecided).
@@ -10335,6 +10399,27 @@ impl KcRows {
         });
         assert!(rows.next().is_none(), "a row per opening constant");
     }
+}
+
+/// ★ Every code constant of a K / C body whose opening runs `runs` and whose ladders' counted
+/// bins hold `totals` slots, as canonical words: the fixed catalog
+/// ([`super::kc_adapter::kc_code_catalog`]); each run's joint leaf midstate (its two words); each
+/// counted bin's slot-count bits (`2^i` below its bit length) and activity shifts
+/// (`2^bits − 1 − j` for `j` up to its slot count, `kc_body::ladder::emit_active_bits`).
+pub(crate) fn kc_code_words(runs: &[kc_body::stacked::RunPlan<FE>], totals: &[usize]) -> Vec<[u64; 4]> {
+    let mut words = super::kc_adapter::kc_code_catalog().to_vec();
+    for run in runs {
+        if let Some(joint) = &run.chain.joint {
+            let cv = joint.midstate;
+            words.extend((0..2).map(|w| core::array::from_fn(|l| u64::from(cv[4 * w + l]))));
+        }
+    }
+    for &cap in totals {
+        let bits = usize::BITS as usize - cap.leading_zeros() as usize;
+        words.extend((0..bits).map(|i| [1u64 << i, 0, 0, 0]));
+        words.extend((0..=cap).map(|j| [(1u64 << bits) - 1 - j as u64, 0, 0, 0]));
+    }
+    words
 }
 
 /// Every pooled constant of `runs`' chains, in [`KcRows::chain`]'s order.
@@ -10594,7 +10679,17 @@ fn emit_kc_group(
     );
     // Every pooled request of the body, decided now over the closed pool (key tag 13); none
     // under an open pool, where the group is not replay-eligible and the pool resolves them.
-    let rows = KcRows::of(b, shapes, local, &opening.stacked.runs);
+    // Admitted only when the closed prologue holds every bus id and code constant
+    // ([`KcRows::admit`]); otherwise the body takes today's emission (the pool's).
+    let totals = super::whir_batch::counted_totals(
+        &core::iter::once(local.map_or(&argue_plan, |c| &c.global.plan))
+            .chain(local.map(|c| &c.local.plan))
+            .collect::<Vec<_>>(),
+        planning.ladder(),
+        cap,
+    );
+    let rows = KcRows::of(b, shapes, local, &opening.stacked.runs, &totals)
+        .filter(|r| r.admit().is_ok());
     #[cfg(all(test, feature = "parallel"))]
     let rows = match &decoded {
         Some(d) => Some(d.rows.clone()),
@@ -10643,6 +10738,8 @@ fn emit_kc_group(
     });
     let mut fork = transcript.clone();
     let index = super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes();
+    // The body's code constants from its rows (none: the pool's).
+    let outer = b.set_kc_codes(rows.as_ref().map(KcRows::code_rows));
     let (walk, _gamma) = super::whir_batch::emit_kc_body(
         b,
         &mut fork,
@@ -10662,6 +10759,7 @@ fn emit_kc_group(
         keyed.as_ref(),
         &mut KcStages,
     );
+    b.set_kc_codes(outer);
     // The point keys' derivation, checked against the walk's claimed points (fail closed).
     super::whir_stacked::assert_point_keys(layout, &keys, &vars, &walk.column_points());
     #[cfg(test)]
