@@ -4075,15 +4075,6 @@ pub(crate) fn w_wrap_prebuild(
     Ok((program, pre))
 }
 
-/// A closing prebuild's artifacts, committed on the host from a copy (the prebuild itself is kept
-/// for the card): the identity a parent's program reads early.
-fn w_artifacts_early(pre: &WlfmPrebuild) -> Result<WlfmArtifacts, String> {
-    Ok(pre
-        .copy_closing_prebuild()
-        .commit(StackPlace::Host)?
-        .artifacts
-        .without_columns())
-}
 
 fn w_wrap_child(bits: &WPlanBits, wrap: &WlfmArtifacts) -> WlfmChild {
     WlfmChild {
@@ -4141,15 +4132,20 @@ pub(crate) fn w_prove(
 ) -> Result<(WlfmProof, JoinPoints, JoinLevel), String> {
     let n = leaves.len();
     clock.mark("w-wraps-prebuild-start");
-    // Every wrap prepared on the host; the local one kept for the card, the others' identities only.
-    let prebuilt: Vec<_> = std::thread::scope(|scope| {
+    // Every wrap prepared on the host and committed on this card beside the leaves (as the early
+    // join is): the local one kept to prove, the others for their identities only (a PoC cost:
+    // the release list states them).
+    let built: Vec<_> = std::thread::scope(|scope| {
         let handles: Vec<_> = leaves
             .iter()
-            .map(|child| {
+            .enumerate()
+            .map(|(leaf, child)| {
                 scope.spawn(move || {
                     let (program, pre) = w_wrap_prebuild(child, &bits, compression)?;
-                    let artifacts = w_artifacts_early(&pre)?;
-                    Ok::<_, String>((program, pre, artifacts))
+                    let build = pre.commit(StackPlace::Card)?;
+                    let artifacts = build.artifacts.without_columns();
+                    let level = (leaf == local_leaf).then_some(Level { program, build });
+                    Ok::<_, String>((level, artifacts))
                 })
             })
             .collect();
@@ -4159,31 +4155,25 @@ pub(crate) fn w_prove(
             .collect::<Result<Vec<_>, String>>()
     })?;
     clock.mark("w-wraps-prebuild-done");
-    let wraps: Vec<WlfmChild> = prebuilt
-        .iter()
-        .map(|(_, _, a)| w_wrap_child(&bits, a))
-        .collect();
-    let mut local_wrap = None;
-    for (leaf, (program, pre, _)) in prebuilt.into_iter().enumerate() {
-        if leaf == local_leaf {
-            local_wrap = Some((program, pre));
-        }
-    }
-    let (local_program, local_pre) = local_wrap.ok_or("missing local wrap")?;
+    let wraps: Vec<WlfmChild> = built.iter().map(|(_, a)| w_wrap_child(&bits, a)).collect();
+    let local_level = built
+        .into_iter()
+        .find_map(|(level, _)| level)
+        .ok_or("missing local wrap")?;
     let join_program = w_join_program(&bits, &wraps)?;
     let (stop, last) = (compression.stop(), compression.last());
-    let join_pre = levels::prepare_level_program(
+    let join_build = levels::prepare_level_program(
         &join_program,
         bits.rounds,
         (stop, 3),
         last,
         levels::ChainKind::TierClosing,
-    )?;
+    )?
+    .commit(StackPlace::Card)?;
     clock.mark("w-join-prebuild-done");
-    // The level above a closing join: prepared now from the join's early identity.
-    let next = if join_pre_is_closing(&join_pre) {
-        let join_artifacts = w_artifacts_early(&join_pre)?;
-        let (child, program) = w_level4_program(&bits, &join_artifacts, n)?;
+    // The level above a closing join: prepared now from the join's identity.
+    let next = if join_build.artifacts.prep == WlfmPrep::Closing {
+        let (child, program) = w_level4_program(&bits, &join_build.artifacts, n)?;
         let kind = levels::ChainKind::after(&child.artifacts);
         let pre = levels::prepare_level_program(&program, bits.rounds, (stop, 4), last, kind)?;
         clock.mark("w-level4-prebuild-done");
@@ -4195,10 +4185,6 @@ pub(crate) fn w_prove(
         .recv()
         .map_err(|_| "the coordinator's leaf ended before its prove returned")?;
     clock.mark("w-local-card-free");
-    let local_level = Level {
-        program: local_program,
-        build: local_pre.commit(StackPlace::Card)?,
-    };
     let mut leaf_proofs: Vec<Option<WlfmProof>> = (0..n).map(|_| None).collect();
     let mut wrap_proofs: Vec<Option<WlfmProof>> = (0..n).map(|_| None).collect();
     let recv = |leaf_proofs: &mut Vec<Option<WlfmProof>>,
@@ -4228,7 +4214,7 @@ pub(crate) fn w_prove(
     wrap_proofs[local_leaf] = Some(local_wrap_proof);
     let join_level = Level {
         program: join_program,
-        build: join_pre.commit(StackPlace::Card)?,
+        build: join_build,
     };
     while !(leaf_proofs.iter().all(Option::is_some) && wrap_proofs.iter().all(Option::is_some)) {
         recv(&mut leaf_proofs, &mut wrap_proofs)?;
@@ -4270,9 +4256,6 @@ pub(crate) fn w_prove(
     Ok((join_proof, JoinPoints::ready(points), retained))
 }
 
-fn join_pre_is_closing(pre: &WlfmPrebuild) -> bool {
-    pre.artifacts().prep == WlfmPrep::Closing
-}
 
 /// The tag a worker's wrap proof takes in [`JoinInput::Proof`] under the W PoC (leaf + tag).
 pub(crate) const W_WRAP_TAG: usize = 1 << 20;
@@ -4285,18 +4268,25 @@ pub(crate) fn w_leaf_arena(
     wlfm_leg_arena(child, proof)
 }
 
-/// The W PoC's worker side: the wrap prebuilt beside the leaf, committed on this card now that
-/// the leaf is done, proved over the leaf's arena.
+/// The W PoC's worker side: the wrap prepared and committed on this card beside the leaf.
+pub(crate) fn w_wrap_level(
+    child: &WlfmChild,
+    bits: &WPlanBits,
+    compression: ProofCompression,
+) -> Result<Level, String> {
+    let (program, pre) = w_wrap_prebuild(child, bits, compression)?;
+    Ok(Level {
+        program,
+        build: pre.commit(StackPlace::Card)?,
+    })
+}
+
+/// The W PoC's worker side: the wrap proved over the leaf's arena.
 pub(crate) fn w_prove_wrap(
-    program: LfmProgram,
-    pre: WlfmPrebuild,
+    level: Level,
     arena: Vec<super::LfmWord>,
     clock: Clock,
 ) -> Result<WlfmProof, String> {
-    let level = Level {
-        program,
-        build: pre.commit(StackPlace::Card)?,
-    };
     let proof = prove_level_staged(&level, &[arena], clock, "wrap")?;
     clock.mark("w-wrap-proved");
     Ok(proof)
