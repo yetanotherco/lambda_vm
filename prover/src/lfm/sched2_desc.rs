@@ -2121,7 +2121,7 @@ fn desc_kflow() {
             let mut where_calls: HashMap<(char, &'static str, &'static str), u64> = HashMap::new();
             let mut branches: HashMap<(char, &'static str, &'static str, bool), u64> =
                 HashMap::new();
-            let mut run = |b: &mut LfmBuilder, g: usize| -> (f64, usize) {
+            let run = |b: &mut LfmBuilder, g: usize| -> (f64, usize) {
                 let t = Instant::now();
                 let first = b.next_addr();
                 b.resume_at(first, 0, &[]).expect("resume");

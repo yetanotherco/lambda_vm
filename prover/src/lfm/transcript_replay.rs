@@ -190,6 +190,46 @@ pub(crate) enum SeedRule {
 }
 
 impl TranscriptReplay {
+    /// The replay state's structure, into a K / C key ([`super::kc_shape`]): what a fork's
+    /// emission follows. The pending segment's appends (kind and length: constant bytes' values
+    /// are literal lanes, packed by position alone), its byte length, the cursor (`out_pos`, an
+    /// emit-time constant), whether a buffer is held and which of its unpacks are cached, and
+    /// whether a bounded tail, a live cell or a front seed is set.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn kc_shape(&self, w: &mut super::kc_shape::KeyW) {
+        w.usize(self.segment_len);
+        w.usize(self.out_pos);
+        w.usize(self.segment.len());
+        for a in &self.segment {
+            match a {
+                Append::Const(bytes) => {
+                    w.tag(0);
+                    w.usize(bytes.len());
+                }
+                Append::Bytes { halves } => {
+                    w.tag(1);
+                    w.usize(halves.len());
+                }
+                Append::Cond { halves, .. } => {
+                    w.tag(2);
+                    w.usize(halves.len());
+                }
+            }
+        }
+        match &self.buf {
+            None => w.bool(false),
+            Some(sb) => {
+                w.bool(true);
+                for lane in &sb.lanes {
+                    w.bool(lane.is_some());
+                }
+            }
+        }
+        w.bool(self.bounded.is_some());
+        w.bool(self.live.is_some());
+        w.bool(self.seed.is_some());
+    }
+
     /// `DefaultTranscript::new(seed)` — an empty sponge with `seed` absorbed.
     ///
     /// The seed is a program constant, interned by the builder. Anything the

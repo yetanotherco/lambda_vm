@@ -1189,6 +1189,10 @@ pub(crate) struct Stats {
     pub(crate) capture_mismatch: usize,
     /// Change L: captures that fit the record's counts but not its structural stream digest.
     pub(crate) stream_mismatch: usize,
+    /// K / C replay stage 1: K and C groups the shared classifier admitted, and those it did not
+    /// (they take the full emission).
+    pub(crate) kc_eligible: usize,
+    pub(crate) kc_ineligible: usize,
     /// Test census (`S2_STRIP_ALL=1`): this group's stripped run, ms, without its stream digest
     /// (the second, warm run), with it, with its encoding but no hash, with no instruction
     /// encoded; then the encoding's bytes, the instructions and the scope marks; per group in
@@ -1662,6 +1666,31 @@ fn expand(
     }
 }
 
+/// The release prologue's digest: BLAKE3 over a domain tag, the constant count, then each
+/// release constant's address and canonical lanes, in program order (the K / C key's pin of the
+/// prologue every pooled request resolves against).
+#[cfg(test)]
+pub(crate) fn prologue_digest(instrs: &[Instr]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"KCPROLOG");
+    let consts: Vec<_> = instrs
+        .iter()
+        .filter_map(|ins| match ins {
+            Instr::Const { out, value, .. } => Some((out.0, value)),
+            _ => None,
+        })
+        .collect();
+    h.update(&(consts.len() as u64).to_le_bytes());
+    for (addr, value) in consts {
+        h.update(&addr.to_le_bytes());
+        h.update(&(value.len() as u64).to_le_bytes());
+        for v in value {
+            h.update(&canon(v).to_le_bytes());
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
 /// ★ Change L: whether a stripped run of a group fits the record it would take: the record has a
 /// structural stream digest, and the run's address count, bus outputs (own offsets), literal lane
 /// count and structural stream digest ([`hook::StreamDigest`]) are the record's. The counts alone
@@ -1982,6 +2011,22 @@ fn walk_parts(
                                     Some("CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P")
                                 )
                             });
+                        // K / C replay stage 1: a K or C group takes its macro only when the shared
+                        // classifier's admission accepts it ([`kc_shape::kc_admit`], no shape
+                        // built); any other takes the full emission below.
+                        let kc_admitted = match classes_of.get(i).copied() {
+                            Some('K' | 'C') if macro_class => {
+                                let facts = plan.kc_facts(&front, g, &b)?;
+                                if super::super::kc_shape::kc_admit(&facts).is_ok() {
+                                    gst.kc_eligible += 1;
+                                    true
+                                } else {
+                                    gst.kc_ineligible += 1;
+                                    false
+                                }
+                            }
+                            _ => true,
+                        };
                         let mut confirmed = match ctx.memo.lock().unwrap().get(key) {
                             Some(MemoState::Confirmed(rec)) => Some(rec.clone()),
                             _ => None,
@@ -1997,7 +2042,10 @@ fn walk_parts(
                                 .insert(key.clone(), MemoState::Confirmed(rec.clone()));
                             confirmed = Some(rec);
                         }
-                        if instance && let Some(rec) = confirmed.clone() {
+                        if instance
+                            && kc_admitted
+                            && let Some(rec) = confirmed.clone()
+                        {
                             let first = b.next_addr();
                             if let Some((i, r)) = spare.take() {
                                 b.s2_recycle(i, r);
@@ -2230,6 +2278,8 @@ fn walk_parts(
         st.captured += gst.captured;
         st.capture_mismatch += gst.capture_mismatch;
         st.stream_mismatch += gst.stream_mismatch;
+        st.kc_eligible += gst.kc_eligible;
+        st.kc_ineligible += gst.kc_ineligible;
         st.group_strip.push(gst.strip_ms);
         st.segs.extend(gst.segs.iter().copied());
         for k in 0..5 {

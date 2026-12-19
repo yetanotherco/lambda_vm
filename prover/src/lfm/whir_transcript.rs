@@ -30,6 +30,12 @@ pub struct WhirTranscript {
 }
 
 impl WhirTranscript {
+    /// The replay state's structure, into a K / C key ([`TranscriptReplay::kc_shape`]).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn kc_shape(&self, w: &mut super::kc_shape::KeyW) {
+        self.t.kc_shape(w);
+    }
+
     /// Start the configured WHIR transcript empty, matching the host's
     /// `multilinear::whir_hash::whir_sponge` (`DefaultTranscript::new(&[])`).
     pub fn for_builder(_b: &mut LfmBuilder) -> Self {

@@ -2733,7 +2733,12 @@ impl WhirBlockPlan {
     /// entry's key cached per process). Laps (ns): tables, layout..routed, local classes,
     /// prepared, branch keys.
     #[cfg(all(test, feature = "parallel"))]
-    pub(crate) fn s2_group_key_fast(&self, g: usize, cache: bool, laps: &mut [f64; 5]) -> Result<String, String> {
+    pub(crate) fn s2_group_key_fast(
+        &self,
+        g: usize,
+        cache: bool,
+        laps: &mut [f64; 5],
+    ) -> Result<String, String> {
         use std::fmt::Write as _;
         let t0 = std::time::Instant::now();
         let refs = self.frame.airs.air_refs();
@@ -2765,7 +2770,8 @@ impl WhirBlockPlan {
         // With `cache`: the layout's Debug text from a process cache, found by equality of every
         // field the derived Debug prints (stack size, polynomial count, placements).
         type LKey = (usize, usize, Vec<multilinear::stacking::Placement>, String);
-        static LCACHE: std::sync::OnceLock<std::sync::Mutex<Vec<LKey>>> = std::sync::OnceLock::new();
+        static LCACHE: std::sync::OnceLock<std::sync::Mutex<Vec<LKey>>> =
+            std::sync::OnceLock::new();
         let ltext = if cache {
             let c = LCACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
             let mut c = c.lock().unwrap();
@@ -3546,7 +3552,10 @@ impl WhirBlockPlan {
         let cpu: Vec<usize> = (0..refs.len())
             .filter(|&t| refs[t].name().split('[').next() == Some("CPU"))
             .collect();
-        let heights: Vec<usize> = cpu.iter().map(|&t| 1usize << self.frame.shapes[t].1).collect();
+        let heights: Vec<usize> = cpu
+            .iter()
+            .map(|&t| 1usize << self.frame.shapes[t].1)
+            .collect();
         let bases = crate::tables::cpu::timestamp_bases(&heights);
         self.groups[g]
             .iter()
@@ -12908,6 +12917,11 @@ pub(crate) const KEPT_STACKS_FOR_TEST: usize = KEPT_STACKS;
 /// plan's fields).
 #[path = "lean_plan.rs"]
 pub mod lean_plan;
+
+/// Design B's K / C replay, stage 1: the shared classifier and its canonical key.
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+#[path = "whir_block_kc.rs"]
+pub(crate) mod kc;
 
 #[cfg(test)]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test

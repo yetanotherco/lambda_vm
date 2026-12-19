@@ -426,7 +426,8 @@ impl ShapeTable {
         cache: bool,
     ) -> Result<u64, String> {
         use std::sync::{Mutex, OnceLock};
-        static CACHE: OnceLock<Mutex<HashMap<(usize, String, usize, usize), u64>>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<HashMap<(usize, String, usize, usize), u64>>> =
+            OnceLock::new();
         let air = refs[t];
         let name = air.name();
         let kind = name.split(['[', ':']).next().unwrap_or(name);

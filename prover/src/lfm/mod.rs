@@ -107,6 +107,8 @@ mod s0_census;
 #[cfg(test)]
 mod s0_census_canon;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+pub(crate) mod kc_shape;
 #[allow(dead_code)]
 pub(crate) mod route2_b2;
 pub mod statement;

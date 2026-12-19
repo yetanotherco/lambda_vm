@@ -783,6 +783,39 @@ impl LfmBuilder {
         self.uniform
     }
 
+    /// Whether the constant pool is closed ([`Self::close_pool`]).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn pool_closed(&self) -> bool {
+        self.pool_closed
+    }
+
+    /// The pool's row of the canonical word `key`, when it holds one: where a pooled request
+    /// ([`Self::word_const`]) of that word reads, read-only (the K / C classifier's
+    /// [`super::kc_shape::ConstUse`]).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn pool_lookup(&self, key: &[u64; 4]) -> Option<u64> {
+        self.const_pool.get(key).map(|a| a.0)
+    }
+
+    /// The settings a body reads back from the builder, into a K / C key: the wrap hash, the
+    /// literal form, the pool, the lean tables, the cap check, a gate.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn kc_settings(&self, w: &mut super::kc_shape::KeyW) {
+        w.tag(match self.wrap_hash {
+            WrapHash::Blake3 => 0,
+        });
+        w.bool(self.uniform);
+        w.bool(self.pool_closed);
+        w.bool(self.b3_lean);
+        w.tag(match self.cap_mux {
+            None => 0,
+            Some(super::merkle_cap::CapMux::Plain) => 1,
+            Some(super::merkle_cap::CapMux::Packed) => 2,
+            Some(super::merkle_cap::CapMux::Indexed) => 3,
+        });
+        w.bool(self.gate.is_some());
+    }
+
     /// Emit per-instance values ([`Self::felt_lit`], [`Self::ext_lit`]) as
     /// fresh constant rows, never interned, and nothing else: the program's
     /// own-cell layout then follows its code, not which values collide in the
@@ -2467,12 +2500,14 @@ pub(crate) mod census_hook {
     }
 
     /// desc1t census (test only): value-dependent branch outcomes keyed by (kind, the scope on
-    /// top of the timed walk's stack, fired), while set.
+    /// top of the timed walk's stack, fired).
+    #[cfg(test)]
+    pub(crate) type BranchCounts =
+        std::collections::HashMap<(&'static str, &'static str, bool), u64>;
+    // desc1t census (test only): the branch outcomes ([`BranchCounts`]), while set.
     #[cfg(test)]
     thread_local! {
-        pub(crate) static BRANCHES: RefCell<
-            Option<std::collections::HashMap<(&'static str, &'static str, bool), u64>>,
-        > = const { RefCell::new(None) };
+        pub(crate) static BRANCHES: RefCell<Option<BranchCounts>> = const { RefCell::new(None) };
     }
     #[cfg(test)]
     thread_local! {
