@@ -795,7 +795,11 @@ impl LfmBuilder {
         // Noted before the push: a counting or folding builder may hand the
         // chunk this row closes over at once.
         self.fresh.push(out.0);
-        self.const_addrs.insert(out.0);
+        // `const_addrs` is read only under a gate, and a uniform builder never takes one
+        // ([`Self::set_gate`]): its literal rows (a block's worth) are not kept there.
+        if !self.uniform {
+            self.const_addrs.insert(out.0);
+        }
         self.push_instr(Instr::Const {
             out,
             value,
