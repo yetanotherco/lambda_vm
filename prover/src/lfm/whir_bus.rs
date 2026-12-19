@@ -175,49 +175,71 @@ pub(crate) fn affine_branch_key(shapes: &[Shape]) -> u64 {
     h
 }
 
-/// Fold the affine expression as the host does. Coefficient one needs no constant and its leading
-/// term needs no multiply.
-pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
-    let mut accumulated: Option<Ext> = None;
-    for (slot, coefficient) in affine.terms() {
-        let value = read(values, *slot);
-        let unit = *coefficient == FEE::one();
-        #[cfg(test)]
-        super::builder::census_hook::branch("coef1", unit);
-        accumulated = Some(match (accumulated, unit) {
-            (None, true) => value,
-            // A coefficient may carry per-instance data (a page table's base or size): a literal
-            // under the uniform form, so whether it is a constant row never depends on its value
-            // (an interned value that happens to be a release constant would be absolute).
-            (None, false) => {
-                let c = b.ext_lit(coefficient);
-                b.emul(c, value)
+/// `affine` with its value-dependent branches decided: the K / C body's input
+/// ([`kc_body::bus::Affine`]). A unit coefficient is read directly; a termless affine's constant
+/// is its literal, a zero constant after a term is skipped, any other is added.
+pub(crate) fn decide_affine(affine: &Aff) -> kc_body::bus::Affine<FEE> {
+    use kc_body::bus::{Tail, Term};
+    let terms = affine
+        .terms()
+        .iter()
+        .map(|(slot, c)| {
+            if *c == FEE::one() {
+                Term::Unit(*slot)
+            } else {
+                Term::Scaled(*slot, *c)
             }
-            (Some(acc), true) => b.eadd(value, acc),
-            (Some(acc), false) => {
-                let c = b.ext_lit(coefficient);
-                b.emul_add(c, value, acc)
-            }
-        });
-    }
+        })
+        .collect();
+    let k = *affine.constant_term();
+    let tail = if affine.terms().is_empty() {
+        Tail::Literal(k)
+    } else if k == FEE::zero() {
+        Tail::Skip
+    } else {
+        Tail::Add(k)
+    };
+    kc_body::bus::Affine { terms, tail }
+}
 
-    let constant = affine.constant_term();
-    #[cfg(test)]
-    super::builder::census_hook::affine_zero(accumulated.is_some() && *constant == FEE::zero());
-    #[cfg(test)]
-    if accumulated.is_some() {
-        super::builder::census_hook::branch("const0", *constant == FEE::zero());
+/// `shape` decided ([`decide_affine`]), its bus id's pooled request resolved against `b`'s pool:
+/// the prologue's row, a fresh row (closed pool) or interned (open pool).
+pub(crate) fn decide_interaction(b: &LfmBuilder, shape: &Shape) -> kc_body::bus::Interaction<FEE> {
+    use kc_body::ConstUse;
+    let word = ext_word(&shape.bus_id);
+    let key: [u64; 4] = core::array::from_fn(|i| word[i].canonical());
+    let bus_id = match b.pool_lookup(&key) {
+        Some(addr) => ConstUse::Release(addr, shape.bus_id),
+        None if b.pool_closed() => ConstUse::Fresh(shape.bus_id),
+        None => ConstUse::Interned(shape.bus_id),
+    };
+    kc_body::bus::Interaction {
+        numerator: decide_affine(&shape.numerator),
+        bus_id,
+        elements: shape.elements.iter().map(decide_affine).collect(),
     }
-    match accumulated {
-        None => b.ext_lit(constant),
-        Some(acc) if *constant == FEE::zero() => acc,
-        Some(acc) => {
-            // A constant term carries per-instance data (a page base, an offset): a fresh row
-            // under the uniform literal form.
-            let k = b.ext_lit(constant);
-            b.eadd(acc, k)
-        }
+}
+
+/// Census (tests only): the branches [`emit_affine`] takes, as the emitter used to record them.
+#[cfg(test)]
+fn census_affine(affine: &Aff) {
+    for (_, coefficient) in affine.terms() {
+        super::builder::census_hook::branch("coef1", *coefficient == FEE::one());
     }
+    let zero = *affine.constant_term() == FEE::zero();
+    super::builder::census_hook::affine_zero(!affine.terms().is_empty() && zero);
+    if !affine.terms().is_empty() {
+        super::builder::census_hook::branch("const0", zero);
+    }
+}
+
+/// Fold the affine expression as the host does. Coefficient one needs no constant and its leading
+/// term needs no multiply. The value-blind body's ([`kc_body::bus::emit_affine`]) over the decided
+/// expression.
+pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
+    #[cfg(test)]
+    census_affine(affine);
+    kc_body::bus::emit_affine(b, &decide_affine(affine), values)
 }
 
 /// INSTRUCTIONS [`emit_affine`] emits, added to `cost`.
@@ -251,7 +273,8 @@ pub fn affine_cost(affine: &Aff, cost: &mut Cost) {
 }
 
 /// Emit the signed multiplicity and `z − fingerprint`. Use `α⁰` for the bus ID and `α^{p+1}` for
-/// element `p`. The supplied powers must come from the sampled `α`.
+/// element `p`. The supplied powers must come from the sampled `α`. The value-blind body's
+/// ([`kc_body::bus::emit_interaction`]) over the decided interaction.
 pub fn emit_interaction(
     b: &mut LfmBuilder,
     shape: &Shape,
@@ -259,23 +282,13 @@ pub fn emit_interaction(
     alpha_powers: &[Ext],
     values: &[Ext],
 ) -> (Ext, Ext) {
-    let numerator = emit_affine(b, &shape.numerator, values);
-
-    let mut fingerprint = b.ext_const(&shape.bus_id);
-    for (index, element) in shape.elements.iter().enumerate() {
-        let value = emit_affine(b, element, values);
-        let power = *alpha_powers.get(index + 1).unwrap_or_else(|| {
-            panic!(
-                "bus element {index} rides alpha^{}, but only {} powers were supplied",
-                index + 1,
-                alpha_powers.len()
-            )
-        });
-        fingerprint = b.emul_add(power, value, fingerprint);
+    #[cfg(test)]
+    {
+        census_affine(&shape.numerator);
+        shape.elements.iter().for_each(census_affine);
     }
-    let denominator = b.esub(z, fingerprint);
-
-    (numerator, denominator)
+    let decided = decide_interaction(b, shape);
+    kc_body::bus::emit_interaction(b, &decided, z, alpha_powers, values)
 }
 
 /// INSTRUCTIONS [`emit_interaction`] emits, added to `cost`.
@@ -303,20 +316,10 @@ pub fn alpha_powers_read(shapes: &[Shape]) -> usize {
 }
 
 /// Match `eq_evals`: extend the table in reverse variable order, assigning each parent to branches
-/// weighted by `1 − r_i` and `r_i`. Include padded interaction slots.
+/// weighted by `1 − r_i` and `r_i`. Include padded interaction slots. The value-blind body's
+/// ([`kc_body::bus::emit_eq_evals`]).
 pub fn emit_eq_evals(b: &mut LfmBuilder, point: &[Ext]) -> Vec<Ext> {
-    let one = b.ext_const(&FEE::one());
-    let mut table = vec![one; 1usize << point.len()];
-    for (level, r) in point.iter().rev().enumerate() {
-        let one_minus = b.esub(one, *r);
-        let half = 1usize << level;
-        for index in 0..half {
-            let live = table[index];
-            table[half + index] = b.emul(live, *r);
-            table[index] = b.emul(live, one_minus);
-        }
-    }
-    table
+    kc_body::bus::emit_eq_evals(b, point)
 }
 
 /// INSTRUCTIONS [`emit_eq_evals`] emits over `n` variables, added to `cost`.
@@ -492,4 +495,158 @@ pub fn claim_statements_cost(shapes: &[Shape], num_row_vars: usize) -> Cost {
     cost.ops(2);
 
     cost
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+/// Fold the affine expression as the host does. Coefficient one needs no constant and its leading
+/// term needs no multiply.
+fn legacy_emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
+    let mut accumulated: Option<Ext> = None;
+    for (slot, coefficient) in affine.terms() {
+        let value = read(values, *slot);
+        let unit = *coefficient == FEE::one();
+        accumulated = Some(match (accumulated, unit) {
+            (None, true) => value,
+            // A coefficient may carry per-instance data (a page table's base or size): a literal
+            // under the uniform form, so whether it is a constant row never depends on its value
+            // (an interned value that happens to be a release constant would be absolute).
+            (None, false) => {
+                let c = b.ext_lit(coefficient);
+                b.emul(c, value)
+            }
+            (Some(acc), true) => b.eadd(value, acc),
+            (Some(acc), false) => {
+                let c = b.ext_lit(coefficient);
+                b.emul_add(c, value, acc)
+            }
+        });
+    }
+
+    let constant = affine.constant_term();
+    match accumulated {
+        None => b.ext_lit(constant),
+        Some(acc) if *constant == FEE::zero() => acc,
+        Some(acc) => {
+            // A constant term carries per-instance data (a page base, an offset): a fresh row
+            // under the uniform literal form.
+            let k = b.ext_lit(constant);
+            b.eadd(acc, k)
+        }
+    }
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+/// Emit the signed multiplicity and `z − fingerprint`. Use `α⁰` for the bus ID and `α^{p+1}` for
+/// element `p`. The supplied powers must come from the sampled `α`.
+fn legacy_emit_interaction(
+    b: &mut LfmBuilder,
+    shape: &Shape,
+    z: Ext,
+    alpha_powers: &[Ext],
+    values: &[Ext],
+) -> (Ext, Ext) {
+    let numerator = legacy_emit_affine(b, &shape.numerator, values);
+
+    let mut fingerprint = b.ext_const(&shape.bus_id);
+    for (index, element) in shape.elements.iter().enumerate() {
+        let value = legacy_emit_affine(b, element, values);
+        let power = *alpha_powers.get(index + 1).unwrap_or_else(|| {
+            panic!(
+                "bus element {index} rides alpha^{}, but only {} powers were supplied",
+                index + 1,
+                alpha_powers.len()
+            )
+        });
+        fingerprint = b.emul_add(power, value, fingerprint);
+    }
+    let denominator = b.esub(z, fingerprint);
+
+    (numerator, denominator)
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+/// Match `eq_evals`: extend the table in reverse variable order, assigning each parent to branches
+/// weighted by `1 − r_i` and `r_i`. Include padded interaction slots.
+fn legacy_emit_eq_evals(b: &mut LfmBuilder, point: &[Ext]) -> Vec<Ext> {
+    let one = b.ext_const(&FEE::one());
+    let mut table = vec![one; 1usize << point.len()];
+    for (level, r) in point.iter().rev().enumerate() {
+        let one_minus = b.esub(one, *r);
+        let half = 1usize << level;
+        for index in 0..half {
+            let live = table[index];
+            table[half + index] = b.emul(live, *r);
+            table[index] = b.emul(live, one_minus);
+        }
+    }
+    table
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+    use crate::tables::types::FE;
+
+    fn fee(x: u64) -> FEE {
+        FE::from(x).to_extension::<GoldilocksExtension>()
+    }
+
+    /// The ported emitters are the pre-port ones instruction for instruction, over unit and
+    /// scaled coefficients, zero and nonzero constants, termless affines, a pooled and a fresh
+    /// bus id, on interned and uniform builders with an open and a closed pool.
+    #[test]
+    fn ported_bus_emitters_match_the_legacy_ones() {
+        let affs = vec![
+            Aff::constant(FEE::zero()),
+            Aff::constant(fee(7)),
+            Aff::factor(0),
+            Aff::new(vec![(0, FEE::one()), (1, fee(3))], FEE::zero()),
+            Aff::new(vec![(1, fee(3)), (0, FEE::one())], fee(5)),
+            Aff::new(vec![(2, fee(2))], FEE::zero()),
+            Aff::new(vec![(0, FEE::one()), (2, FEE::one())], fee(1)),
+        ];
+        let shapes: Vec<Shape> = (0..affs.len())
+            .map(|i| Shape {
+                numerator: affs[i].clone(),
+                bus_id: fee(if i % 2 == 0 { 11 } else { 40 + i as u64 }),
+                elements: affs[..=i].to_vec(),
+            })
+            .collect();
+        for (uniform, closed) in [(false, false), (true, false), (true, true)] {
+            let run = |legacy: bool| {
+                let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                b.intern_release(&[ext_word(&fee(11)), ext_word(&FEE::one())]);
+                if closed {
+                    b.close_pool();
+                }
+                let vals: Vec<Ext> = (0..3).map(|i| b.ext_lit(&fee(100 + i))).collect();
+                let z = b.ext_lit(&fee(9));
+                let pw: Vec<Ext> = (0..9).map(|i| b.ext_lit(&fee(200 + i))).collect();
+                for a in &affs {
+                    let _ = if legacy {
+                        legacy_emit_affine(&mut b, a, &vals)
+                    } else {
+                        emit_affine(&mut b, a, &vals)
+                    };
+                }
+                for s in &shapes {
+                    let _ = if legacy {
+                        legacy_emit_interaction(&mut b, s, z, &pw, &vals)
+                    } else {
+                        emit_interaction(&mut b, s, z, &pw, &vals)
+                    };
+                }
+                let _ = if legacy {
+                    legacy_emit_eq_evals(&mut b, &vals)
+                } else {
+                    emit_eq_evals(&mut b, &vals)
+                };
+                format!("{:?}", b.instrs())
+            };
+            assert_eq!(run(true), run(false), "uniform {uniform} closed {closed}");
+        }
+    }
 }

@@ -107,6 +107,10 @@ mod s0_census;
 #[cfg(test)]
 mod s0_census_canon;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
+/// The concrete lowering of the value-blind K / C body ([`kc_body::KcBuild`] for [`builder::LfmBuilder`]).
+pub(crate) mod kc_adapter;
+#[cfg(test)]
+mod kc_gates_tests;
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) mod kc_shape;
 #[allow(dead_code)]

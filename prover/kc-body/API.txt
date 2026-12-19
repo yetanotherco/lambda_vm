@@ -1,0 +1,32 @@
+bus.rs: pub enum Term<L> {
+bus.rs: pub enum Tail<L> {
+bus.rs: pub struct Affine<L> {
+bus.rs: pub terms: Vec<Term<L>>,
+bus.rs: pub tail: Tail<L>,
+bus.rs: pub struct Interaction<L> {
+bus.rs: pub numerator: Affine<L>,
+bus.rs: pub bus_id: ConstUse<L>,
+bus.rs: pub elements: Vec<Affine<L>>,
+bus.rs: pub fn emit_affine<B: KcBuild>(b: &mut B, affine: &Affine<B::LitExt>, values: &[B::Ext]) -> B::Ext {
+bus.rs: pub fn emit_interaction<B: KcBuild>(
+bus.rs: pub fn emit_eq_evals<B: KcBuild>(b: &mut B, point: &[B::Ext]) -> Vec<B::Ext> {
+lib.rs: pub mod bus;
+lib.rs: pub mod poly;
+lib.rs: pub enum Code {
+lib.rs: pub enum ConstUse<L> {
+lib.rs: pub trait KcBuild {
+lib.rs: type Felt: Copy;
+lib.rs: type Ext: Copy;
+lib.rs: type LitExt: Copy;
+lib.rs: fn eadd(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
+lib.rs: fn esub(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
+lib.rs: fn emul(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
+lib.rs: fn emul_add(&mut self, a: Self::Ext, b: Self::Ext, c: Self::Ext) -> Self::Ext;
+lib.rs: fn ext_lit(&mut self, v: Self::LitExt) -> Self::Ext;
+lib.rs: fn ext_const_use(&mut self, c: ConstUse<Self::LitExt>) -> Self::Ext;
+lib.rs: fn ext_code(&mut self, c: Code) -> Self::Ext;
+lib.rs: fn enter(&mut self, label: &'static str);
+lib.rs: fn leave(&mut self, label: &'static str);
+poly.rs: pub fn emit_challenge_powers<B: KcBuild>(b: &mut B, gamma: B::Ext, count: usize) -> Vec<B::Ext> {
+poly.rs: pub fn emit_eq_eval<B: KcBuild>(b: &mut B, r: &[B::Ext], x: &[B::Ext]) -> B::Ext {
+poly.rs: pub fn emit_newton_step<B: KcBuild>(b: &mut B, r: B::Ext, j: usize) -> B::Ext {

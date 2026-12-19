@@ -63,6 +63,8 @@ tiled-p2 = ["stark/tiled-p2"]
 
 [dependencies]
 stark = { path = "../crypto/stark" }
+# Design B's K / C group body, value-blind by construction (no features, no dependencies).
+kc-body = { path = "kc-body" }
 # The multilinear argument: the WHIR proving path (`multilinear_prove`).
 multilinear = { path = "../crypto/multilinear" }
 crypto = { path = "../crypto/crypto" }

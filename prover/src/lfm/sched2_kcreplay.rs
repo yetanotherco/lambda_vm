@@ -1342,6 +1342,36 @@ fn kcreplay() {
             } else {
                 "OUT-OF-SAMPLE"
             };
+            // Stage 2's legacy-equality gate: every leaf of the full emission (every group, every
+            // word, literals included) and of the capture arm, digested; equal to the pre-port
+            // binary's line on the same block.
+            {
+                let dig = |fls: &[Flat]| {
+                    let mut h = blake3::Hasher::new();
+                    for fl in fls {
+                        h.update(&(fl.len() as u64).to_le_bytes());
+                        for k in 0..fl.len() {
+                            h.update(&fl.bodies[k].to_le_bytes());
+                            let w = fl.words_of(k);
+                            h.update(&(w.len() as u64).to_le_bytes());
+                            for x in w {
+                                h.update(&x.to_le_bytes());
+                            }
+                        }
+                    }
+                    h.finalize().as_bytes()[..8]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                };
+                println!(
+                    "KC {block}: FLATS emission {} capture {} ({} programs, {} leaves)",
+                    dig(&o.flats),
+                    dig(&o.cap_flats),
+                    o.flats.len(),
+                    o.flats.iter().map(|f| f.len()).sum::<usize>()
+                );
+            }
             use super::super::super::super::whir_block::s2::SHAPES;
             SHAPES.with(|s| s.set(Some(o.table)));
             // The front (outside the timer: the reserve's share), its release hash.

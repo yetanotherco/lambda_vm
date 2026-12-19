@@ -48,24 +48,9 @@ pub const fn eq_eval_rows_again(n: usize) -> usize {
 const INTERNED_ONE: usize = 1;
 
 /// Evaluate the equality polynomial. Form each factor with one `MulAdd` and multiply the factors
-/// together.
+/// together. The value-blind body's ([`kc_body::poly::emit_eq_eval`]).
 pub fn emit_eq_eval(b: &mut LfmBuilder, r: &[Ext], x: &[Ext]) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_eq_eval");
-    assert_eq!(
-        r.len(),
-        x.len(),
-        "eq's two points must have the same number of variables"
-    );
-    let one = b.ext_const(&FEE::one());
-    let mut acc = one;
-    for (i, (&ri, &xi)) in r.iter().zip(x).enumerate() {
-        let rx = b.emul(ri, xi);
-        let not_r = b.esub(one, ri);
-        let not_x = b.esub(one, xi);
-        let term = b.emul_add(not_r, not_x, rx);
-        acc = if i == 0 { term } else { b.emul(acc, term) };
-    }
-    acc
+    kc_body::poly::emit_eq_eval(b, r, x)
 }
 
 /// INSTRUCTIONS one [`emit_sumcheck_round`] emits at degree `d`, once the
@@ -123,7 +108,7 @@ pub fn sumcheck_round_constants(degree: usize) -> Vec<LfmWord> {
 
 /// Share this Newton pair derivation with [`emit_newton_step`] so the predicted constant pool
 /// matches emission.
-fn newton_step_constants(j: usize) -> [FEE; 2] {
+pub(crate) fn newton_step_constants(j: usize) -> [FEE; 2] {
     // `1 / (j + 1)` for the small `j` every round takes, inverted once a process.
     static SMALL: std::sync::OnceLock<Vec<FE>> = std::sync::OnceLock::new();
     let small = SMALL.get_or_init(|| {
@@ -306,13 +291,10 @@ pub fn emit_sumcheck_rounds(
     current
 }
 
-/// `u_j = (r − j)/(j + 1)`, one `MulAdd` against two interned constants.
+/// `u_j = (r − j)/(j + 1)`, one `MulAdd` against two interned constants. The value-blind body's
+/// ([`kc_body::poly::emit_newton_step`]).
 fn emit_newton_step(b: &mut LfmBuilder, r: Ext, j: usize) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_newton_step");
-    let [scale, shift] = newton_step_constants(j);
-    let scale = b.ext_const(&scale);
-    let shift = b.ext_const(&shift);
-    b.emul_add(r, scale, shift)
+    kc_body::poly::emit_newton_step(b, r, j)
 }
 
 /// The three kernels a shift step can read.
@@ -517,6 +499,46 @@ pub const fn challenge_powers_rows(count: usize) -> usize {
 
 /// Derive the verifier's batching weights as powers of the sampled challenge, starting from one.
 pub fn emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) -> Vec<Ext> {
+    kc_body::poly::emit_challenge_powers(b, gamma, count)
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+/// Evaluate the equality polynomial. Form each factor with one `MulAdd` and multiply the factors
+/// together.
+fn legacy_emit_eq_eval(b: &mut LfmBuilder, r: &[Ext], x: &[Ext]) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_eq_eval");
+    assert_eq!(
+        r.len(),
+        x.len(),
+        "eq's two points must have the same number of variables"
+    );
+    let one = b.ext_const(&FEE::one());
+    let mut acc = one;
+    for (i, (&ri, &xi)) in r.iter().zip(x).enumerate() {
+        let rx = b.emul(ri, xi);
+        let not_r = b.esub(one, ri);
+        let not_x = b.esub(one, xi);
+        let term = b.emul_add(not_r, not_x, rx);
+        acc = if i == 0 { term } else { b.emul(acc, term) };
+    }
+    acc
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+/// `u_j = (r − j)/(j + 1)`, one `MulAdd` against two interned constants.
+fn legacy_emit_newton_step(b: &mut LfmBuilder, r: Ext, j: usize) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_newton_step");
+    let [scale, shift] = newton_step_constants(j);
+    let scale = b.ext_const(&scale);
+    let shift = b.ext_const(&shift);
+    b.emul_add(r, scale, shift)
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) -> Vec<Ext> {
     let _cs = super::builder::census_hook::Scope::new("emit_challenge_powers");
     let mut powers = Vec::with_capacity(count);
     let mut acc = b.ext_const(&FEE::one());
@@ -528,4 +550,52 @@ pub fn emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) -> Ve
         powers.push(acc);
     }
     powers
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+    use crate::tables::types::{FE, GoldilocksExtension};
+
+    /// The ported polynomial emitters are the pre-port ones instruction for instruction and
+    /// scope mark for scope mark, on interned and uniform builders.
+    #[test]
+    fn ported_poly_emitters_match_the_legacy_ones() {
+        use super::super::builder::census_hook;
+        let fee = |x: u64| FE::from(x).to_extension::<GoldilocksExtension>();
+        for uniform in [false, true] {
+            let run = |legacy: bool| {
+                census_hook::ON.with(|o| o.set(true));
+                census_hook::N.with(|n| n.set(0));
+                census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                let v: Vec<Ext> = (0..6).map(|i| b.ext_lit(&fee(100 + i))).collect();
+                for count in [0usize, 1, 5] {
+                    let _ = if legacy {
+                        legacy_emit_challenge_powers(&mut b, v[0], count)
+                    } else {
+                        emit_challenge_powers(&mut b, v[0], count)
+                    };
+                }
+                for n in [0usize, 1, 3] {
+                    let _ = if legacy {
+                        legacy_emit_eq_eval(&mut b, &v[..n], &v[3..3 + n])
+                    } else {
+                        emit_eq_eval(&mut b, &v[..n], &v[3..3 + n])
+                    };
+                }
+                for j in [0usize, 1, 4, 40] {
+                    let _ = if legacy {
+                        legacy_emit_newton_step(&mut b, v[1], j)
+                    } else {
+                        emit_newton_step(&mut b, v[1], j)
+                    };
+                }
+                census_hook::ON.with(|o| o.set(false));
+                let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                format!("{:?} {:?}", b.instrs(), marks)
+            };
+            assert_eq!(run(true), run(false), "uniform {uniform}");
+        }
+    }
 }
