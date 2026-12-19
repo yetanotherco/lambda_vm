@@ -2428,6 +2428,68 @@ fn build_join_from_artifacts(
     Ok(level)
 }
 
+/// What the coordinator's join thread returns: today's early join, or the W PoC's proved join
+/// ([`cluster_levels::w_prove`]).
+enum JoinOut {
+    Built(BuiltJoin),
+    W(
+        WlfmProof,
+        cluster_levels::JoinPoints,
+        cluster_levels::JoinLevel,
+    ),
+}
+
+/// PoC, design W ([`cluster_levels::w_poc`]): the leaves' children as the early join takes them,
+/// then each leaf's wrap, the join over the wraps and the level above it
+/// ([`cluster_levels::w_prove`]).
+#[allow(clippy::too_many_arguments)]
+fn build_w_join(
+    artifacts: mpsc::Receiver<JoinArtifact>,
+    owners: &[usize],
+    local_leaf: usize,
+    workers: usize,
+    compression: ProofCompression,
+    clock: Clock,
+    proofs: mpsc::Receiver<cluster_levels::JoinInput>,
+    local_free: mpsc::Receiver<()>,
+    bits: mpsc::Receiver<cluster_levels::WPlanBits>,
+) -> Result<JoinOut, Error> {
+    let mut local = None;
+    let mut remote: Vec<_> = (0..workers).map(|_| None).collect();
+    for artifact in artifacts.iter().take(owners.len()) {
+        match artifact {
+            JoinArtifact::Local(child, layout, rounds, groups, bounds) => {
+                local = Some((*child, layout, rounds, groups, bounds));
+            }
+            JoinArtifact::Worker(id, artifacts) => remote[id] = Some(artifacts),
+        }
+    }
+    let (local, layout, rounds, groups, bounds) =
+        local.ok_or_else(|| fail("missing local leaf artifacts"))?;
+    let children = leaves_in_order(owners, local_leaf, local, &mut remote, |leaf, artifacts| {
+        worker_child(
+            artifacts,
+            groups[leaf],
+            &layout,
+            rounds,
+            bounds.leaves[leaf],
+        )
+    })?;
+    clock.mark("leaf-artifacts-ready");
+    let bits = bits.recv().map_err(|_| fail("missing the W plan bits"))?;
+    let (proof, points, level) = cluster_levels::w_prove(
+        children,
+        local_leaf,
+        bits,
+        compression,
+        clock,
+        proofs,
+        local_free,
+    )
+    .map_err(fail)?;
+    Ok(JoinOut::W(proof, points, level))
+}
+
 /// Test hook: the early join build panics or returns an error once every leaf's
 /// artifacts are in, so the tests can show either one ends in the fallback.
 #[cfg(test)]
@@ -2478,9 +2540,24 @@ fn open_levels(
         let local_proofs = proof_tx.clone();
         // A panic in the join build is an error of this attempt: the fallback
         // runs, the process does not unwind.
+        let w = cluster_levels::w_poc();
+        let (bits_tx, bits_rx) = mpsc::channel();
         let join = (!closed).then(|| {
             scope.spawn(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if w {
+                        return build_w_join(
+                            artifacts_rx,
+                            owners,
+                            local_leaf,
+                            local,
+                            coordinator.compression,
+                            clock,
+                            proof_rx,
+                            free_rx,
+                            bits_rx,
+                        );
+                    }
                     build_join_from_artifacts(
                         artifacts_rx,
                         owners,
@@ -2491,6 +2568,7 @@ fn open_levels(
                         proof_rx,
                         free_rx,
                     )
+                    .map(JoinOut::Built)
                 }))
                 .unwrap_or_else(|_| Err(fail("join build thread panicked")))
             })
@@ -2522,6 +2600,9 @@ fn open_levels(
                     arena,
                     clock,
                     |child| {
+                        if w {
+                            let _ = bits_tx.send(cluster_levels::WPlanBits::of(&plan));
+                        }
                         if let Some(tx) = local_artifacts.as_ref() {
                             clock.mark("leaf-artifacts-local");
                             let artifact = JoinArtifact::Local(
@@ -2633,6 +2714,24 @@ fn open_levels(
                     let Some(artifact_bytes) = received_artifacts[id] else {
                         return Err(wire::invalid("leaf proof arrived before its artifacts"));
                     };
+                    // The W PoC: a worker's second leaf frame is its wrap's proof.
+                    if w && streamed_proofs[id].is_some() {
+                        let reply: LeafProofReply = wire::decode(bytes)?;
+                        if reply.plan != bind.digest {
+                            return Err(wire::invalid("a W wrap proof for another plan"));
+                        }
+                        let leaf = owners
+                            .iter()
+                            .position(|&owner| owner == id)
+                            .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
+                        clock.mark(format_args!("w-wrap-received-W{id}"));
+                        handoff(format_args!(" target=w-join leaf={leaf}"));
+                        let _ = tx.send(cluster_levels::JoinInput::Proof(
+                            cluster_levels::W_WRAP_TAG + leaf,
+                            reply.proof,
+                        ));
+                        return Ok(());
+                    }
                     if artifact_bytes + bytes.len() > Kind::Leaf.limit() {
                         return Err(wire::invalid("leaf exceeds its combined byte limit"));
                     }
@@ -2696,11 +2795,16 @@ fn open_levels(
     if let Some(proof) = closed_proof {
         return Ok((proof, cluster_levels::JoinPoints::ready(Vec::new()), None));
     }
-    built_join
-        .ok_or_else(|| fail("missing early join"))?
-        .prove_streamed(clock, retained)
-        .map(|(proof, points)| (proof, points, Some(Box::new(plan))))
-        .map_err(fail)
+    match built_join.ok_or_else(|| fail("missing early join"))? {
+        JoinOut::Built(built) => built
+            .prove_streamed(clock, retained)
+            .map(|(proof, points)| (proof, points, Some(Box::new(plan))))
+            .map_err(fail),
+        JoinOut::W(proof, points, level) => {
+            *retained = Some(level);
+            Ok((proof, points, Some(Box::new(plan))))
+        }
+    }
 }
 
 // An empty range uses the regular frame. Nonempty counts use the compact
@@ -3683,7 +3787,27 @@ impl Worker<'_> {
             // the complete proof, after the leaf level and its card are released.
             let (socket, attempt, clock, id) = (self.socket, self.attempt, self.clock, self.id);
             let plan_digest = bind.digest;
-            let (_child, proof, (pieces, piece_bytes)) = std::thread::scope(|scope| {
+            // The W PoC ([`cluster_levels::w_poc`]): this card proves its leaf's wrap too; no
+            // leaf pieces stream (the join takes the wrap's proof whole).
+            let w = cluster_levels::w_poc();
+            let w_bits = cluster_levels::WPlanBits::of(&plan);
+            let compression = cluster_levels::w_worker_compression();
+            let (_child, proof, (pieces, piece_bytes), w_wrap) = std::thread::scope(|scope| {
+                let (wrap_tx, wrap_rx) = mpsc::channel::<crate::lfm::wlfm_leg::WlfmChild>();
+                let wrap_pre = w.then(|| {
+                    scope.spawn(move || {
+                        let child = wrap_rx
+                            .recv()
+                            .map_err(|_| "the W wrap's leaf never built".to_string())?;
+                        let t = Instant::now();
+                        let built = cluster_levels::w_wrap_prebuild(&child, &w_bits, compression);
+                        clock.mark_with(
+                            "w-wrap-prebuild-done",
+                            format_args!(" secs={:.6}", t.elapsed().as_secs_f64()),
+                        );
+                        built
+                    })
+                });
                 let (out_tx, out_rx) = mpsc::channel::<(usize, Vec<crate::lfm::LfmWord>)>();
                 let sender = scope.spawn(move || -> Result<_, Error> {
                     let (mut pieces, mut piece_bytes) = (0usize, 0usize);
@@ -3715,6 +3839,9 @@ impl Worker<'_> {
                     if fault_is("early-proof-first") {
                         return;
                     }
+                    if w {
+                        return;
+                    }
                     let _ = out_tx.send((index, words));
                 };
                 let proved = cluster_levels::prove_leaf_with_artifacts(
@@ -3724,6 +3851,9 @@ impl Worker<'_> {
                     arena,
                     self.clock,
                     |child| {
+                        if w {
+                            let _ = wrap_tx.send(child.clone());
+                        }
                         #[cfg(test)]
                         if fault_is("early-proof-first") {
                             return Ok(());
@@ -3782,7 +3912,16 @@ impl Worker<'_> {
                     .join()
                     .map_err(|_| fail("leaf piece sender panicked"))??;
                 let (child, proof) = proved?;
-                Ok::<_, Error>((child, proof, stats))
+                let w_wrap = match wrap_pre {
+                    Some(handle) => Some(
+                        handle
+                            .join()
+                            .map_err(|_| fail("the W wrap prebuild panicked"))?
+                            .map_err(fail)?,
+                    ),
+                    None => None,
+                };
+                Ok::<_, Error>((child, proof, stats, w_wrap))
             })?;
             if !skip_proof {
                 #[cfg(any(test, feature = "test-faults"))]
@@ -3794,19 +3933,61 @@ impl Worker<'_> {
                     proof
                 };
                 clock.mark("leaf-send-start");
-                let proof_bytes = socket
-                    .send_sized_marked(
-                        deadline,
-                        attempt,
-                        Kind::Leaf,
-                        &LeafProofReply {
-                            plan: plan_digest,
-                            proof,
-                        },
-                        Some((clock, &"leaf-proof")),
-                    )
-                    .map_err(fail)?;
-                clock.mark("leaf-sent");
+                let w_wrap = match w_wrap {
+                    Some((program, pre)) => Some((
+                        program,
+                        pre,
+                        cluster_levels::w_leaf_arena(&_child, &proof).map_err(fail)?,
+                    )),
+                    None => None,
+                };
+                let send_leaf = move || {
+                    socket
+                        .send_sized_marked(
+                            deadline,
+                            attempt,
+                            Kind::Leaf,
+                            &LeafProofReply {
+                                plan: plan_digest,
+                                proof,
+                            },
+                            Some((clock, &"leaf-proof")),
+                        )
+                        .map_err(fail)
+                };
+                let proof_bytes = if let Some((program, pre, arena)) = w_wrap {
+                    let (sent, wrap) = std::thread::scope(|scope| {
+                        let sent = scope.spawn(send_leaf);
+                        let wrap =
+                            cluster_levels::w_prove_wrap(program, pre, arena, clock).map_err(fail);
+                        (
+                            sent.join()
+                                .unwrap_or_else(|_| Err(fail("the leaf sender panicked"))),
+                            wrap,
+                        )
+                    });
+                    let sent = sent?;
+                    let wrap = wrap?;
+                    clock.mark("leaf-sent");
+                    let wrap_bytes = socket
+                        .send_sized_marked(
+                            deadline,
+                            attempt,
+                            Kind::Leaf,
+                            &LeafProofReply {
+                                plan: plan_digest,
+                                proof: wrap,
+                            },
+                            Some((clock, &"w-wrap-proof")),
+                        )
+                        .map_err(fail)?;
+                    clock.mark_with("w-wrap-sent", format_args!(" bytes={wrap_bytes}"));
+                    sent
+                } else {
+                    let sent = send_leaf()?;
+                    clock.mark("leaf-sent");
+                    sent
+                };
                 eprintln!(
                     "CLUSTER TCP: worker {id} leaf: {pieces} pieces {piece_bytes} bytes, then the whole proof {proof_bytes} bytes"
                 );
