@@ -19,6 +19,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub mod air;
+pub mod argue;
 pub mod b3;
 pub mod block;
 pub mod bus;

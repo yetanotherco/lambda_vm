@@ -178,6 +178,46 @@ impl TableShape<'_> {
     }
 }
 
+/// The table as the value-blind argue reads it ([`kc_body::argue::TableIn`]): its DAG mapped as it
+/// is read (the pool resolves its constants), its roots, its public selectors' exempt tails and its
+/// factor list.
+impl kc_body::argue::TableIn<FEE> for TableShape<'_> {
+    fn num_vars(&self) -> usize {
+        self.num_vars
+    }
+    fn num_columns(&self) -> usize {
+        self.num_columns
+    }
+    fn steps(&self) -> impl ExactSizeIterator<Item = kc_body::air::Step<FEE>> {
+        self.ir
+            .steps_as_ops()
+            .into_iter()
+            .map(|op| super::whir_program::step_in(&op))
+    }
+    fn roots(&self) -> impl ExactSizeIterator<Item = (u32, Option<usize>)> {
+        self.ir
+            .root_steps()
+            .iter()
+            .copied()
+            .zip(self.ir.selector_of_root().iter().copied())
+            .take(self.ir.num_roots())
+    }
+    fn selectors(&self) -> impl ExactSizeIterator<Item = usize> {
+        self.ir
+            .public_selectors()
+            .iter()
+            .map(|selector| selector.end_exemptions)
+    }
+    fn kinds(&self) -> impl ExactSizeIterator<Item = Option<kc_body::argue::Source>> + Clone {
+        self.kinds.iter().map(|kind| {
+            kind.source().map(|s| kc_body::argue::Source {
+                column: s.column,
+                offset: s.offset,
+            })
+        })
+    }
+}
+
 /// What a table's verify leaves for the caller.
 pub struct TableVerdictWires {
     /// The table's share of the bus, for the caller to sum.

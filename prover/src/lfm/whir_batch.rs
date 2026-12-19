@@ -415,6 +415,12 @@ pub(crate) fn emit_argue_rest_xi(
     xi: Option<Vec<Ext>>,
     entry: Option<Tap<'_>>,
 ) -> Vec<(Vec<Ext>, Vec<Ext>)> {
+    // The value-blind body's ([`kc_body::argue::emit_argue_rest`]) when this group draws its own
+    // `ξ` and taps nothing; route 2 (a routed `ξ`, a tap), a local mutant and KC_LEGACY keep the
+    // pre-port form below.
+    if xi.is_none() && entry.is_none() && !argue_fault() && !super::whir_block::kc_legacy() {
+        return emit_argue_rest_body(b, transcript, proof, shapes, plan, pairs, local, beta);
+    }
     let _cs = super::builder::census_hook::Scope::new("emit_argue_rest_xi");
     let n = shapes.len();
     assert_eq!(plan.shapes.len(), n, "the plan is over these tables");
@@ -624,6 +630,129 @@ pub(crate) fn emit_argue_rest_xi(
     #[cfg(test)]
     super::verify_stamps::poc_mark(|| "reduce".into(), b.emitted());
     tables
+}
+
+/// Whether a test's local mutant is on (the argue keeps its pre-port form under one).
+fn argue_fault() -> bool {
+    #[cfg(test)]
+    {
+        super::whir_block::local_faults::get() != super::whir_block::local_faults::Fault::None
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// The argue's recording places (tests: the PoC B marks and the term census notes), at the
+/// positions the pre-port form records them.
+struct ArgueHooks<'a, 'b> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    shapes: &'b [TableShape<'a>],
+    #[cfg_attr(not(test), allow(dead_code))]
+    pairs: &'b [TablePairWires<'a>],
+}
+
+impl kc_body::argue::ArgueProbe<LfmBuilder> for ArgueHooks<'_, '_> {
+    #[inline(always)]
+    fn rounds(&mut self, _b: &LfmBuilder, _num_vars: usize) {
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| format!("rounds nmax{_num_vars}"), _b.emitted());
+    }
+    #[inline(always)]
+    fn term(&mut self, _b: &LfmBuilder, _t: usize) {
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(
+            || format!("term t{_t} nv{}", self.shapes[_t].num_vars),
+            _b.emitted(),
+        );
+    }
+    #[inline(always)]
+    fn term_at(&mut self, _t: usize, _row_vars: usize, _padded: bool, _extras: bool) {
+        #[cfg(test)]
+        super::builder::census_hook::note(|| {
+            let (shape, pair) = (&self.shapes[_t], self.pairs[_t]);
+            let aff = |p: Option<PairWires<'_>>| {
+                p.map_or(0, |p| super::whir_bus::affine_branch_key(p.bus))
+            };
+            format!(
+                "term roots{} bus{} cols{} vars{} row_vars{} pad{} g{} l{} x{} aff{:x}/{:x}",
+                shape.ir.num_roots(),
+                shape.bus.len(),
+                shape.num_columns,
+                shape.num_vars,
+                _row_vars,
+                u8::from(_padded),
+                u8::from(pair.global.is_some()),
+                u8::from(pair.local.is_some()),
+                u8::from(_extras),
+                aff(pair.global),
+                aff(pair.local)
+            )
+        });
+    }
+    #[inline(always)]
+    fn reduced(&mut self, _b: &LfmBuilder) {
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| "reduce".into(), _b.emitted());
+    }
+}
+
+/// [`emit_argue_rest_xi`] through the value-blind body: the tables as
+/// [`kc_body::argue::TableIn`], each pair's interactions as [`super::whir_bus::BusShapes`].
+#[allow(clippy::too_many_arguments)]
+fn emit_argue_rest_body(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    proof: &BatchedArgueWires<'_>,
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+    pairs: &[TablePairWires<'_>],
+    local: bool,
+    beta: Ext,
+) -> Vec<(Vec<Ext>, Vec<Ext>)> {
+    use super::whir_bus::BusShapes;
+    use kc_body::argue::{ArgueWires, Pair, Reduce, TablePair};
+    fn body_pair(p: Option<PairWires<'_>>) -> Option<Pair<'_, LfmBuilder, BusShapes<'_>>> {
+        p.map(|p| Pair {
+            claim: p.claim,
+            bus: BusShapes(p.bus),
+            z: p.z,
+            alpha_powers: p.alpha_powers,
+        })
+    }
+    let body_pairs: Vec<TablePair<'_, LfmBuilder, BusShapes<'_>>> = pairs
+        .iter()
+        .map(|p| TablePair {
+            global: body_pair(p.global),
+            local: body_pair(p.local),
+        })
+        .collect();
+    let reduces: Vec<Option<Reduce<'_, Ext>>> = proof
+        .reduces
+        .iter()
+        .map(|r| r.as_ref().map(|r| (r.sumcheck, r.column_values)))
+        .collect();
+    let body_plan = kc_body::argue::ArguePlan {
+        num_vars: plan.num_vars,
+        degree: plan.degree,
+        local,
+        shifted: plan.shapes.iter().map(|s| s.shifted).collect(),
+    };
+    kc_body::argue::emit_argue_rest(
+        b,
+        transcript,
+        &mut ArgueHooks { shapes, pairs },
+        &ArgueWires {
+            constraint: proof.constraint,
+            factor_values: proof.factor_values,
+            reduces: &reduces,
+        },
+        shapes,
+        &body_plan,
+        &body_pairs,
+        beta,
+    )
 }
 
 /// The C phase's challenges a table's term reads: the constraint point `r` (its first `n_T`
