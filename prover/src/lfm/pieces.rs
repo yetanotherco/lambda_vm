@@ -650,7 +650,9 @@ pub(crate) fn fixed_sums(frame: &LevelFrame) -> Result<Vec<(usize, Vec<FEE>)>, R
                 let data = super::blake2b_lean::spread_prep_data();
                 let width = super::blake2b_lean::spread::PREP_WIDTH;
                 let mut sum = vec![FEE::zero(); width];
-                weights.fold_rows(0, &data, width, &mut sum).map_err(refuse)?;
+                weights
+                    .fold_rows(0, &data, width, &mut sum)
+                    .map_err(refuse)?;
                 out.push((t, sum));
             }
             TableSource::Rounds { from, compressions } => {
@@ -2651,7 +2653,13 @@ mod fixed_closed_form_tests {
 
     fn point(vars: usize, seed: &mut u64) -> Vec<FEE> {
         (0..vars)
-            .map(|_| FEE::new([FE::from(rng(seed)), FE::from(rng(seed)), FE::from(rng(seed))]))
+            .map(|_| {
+                FEE::new([
+                    FE::from(rng(seed)),
+                    FE::from(rng(seed)),
+                    FE::from(rng(seed)),
+                ])
+            })
             .collect()
     }
 
@@ -2673,20 +2681,62 @@ mod fixed_closed_form_tests {
         use super::super::blake2b_lean::round::PREP_WIDTH as B2W;
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let mut tables = vec![
-            table(TableSource::Range { from: 0, real: 1 << 16 }, 1, 16),
-            table(TableSource::Range { from: 1000, real: 3000 }, 1, 12),
+            table(
+                TableSource::Range {
+                    from: 0,
+                    real: 1 << 16,
+                },
+                1,
+                16,
+            ),
+            table(
+                TableSource::Range {
+                    from: 1000,
+                    real: 3000,
+                },
+                1,
+                12,
+            ),
             table(TableSource::Range { from: 7, real: 5 }, 1, 3),
-            table(TableSource::Range { from: 4096, real: 4097 }, 1, 13),
+            table(
+                TableSource::Range {
+                    from: 4096,
+                    real: 4097,
+                },
+                1,
+                13,
+            ),
             table(TableSource::Bytes, 5, 16),
             table(TableSource::Bytes, 5, 17),
         ];
         for vars in [2usize, 3, 12, 13, 16] {
             let rows = 1usize << vars;
-            for n in [0usize, 1, 2, 63, 64, 65, rows / 7, rows / 7 + 1, rows / 12, rows] {
+            for n in [
+                0usize,
+                1,
+                2,
+                63,
+                64,
+                65,
+                rows / 7,
+                rows / 7 + 1,
+                rows / 12,
+                rows,
+            ] {
                 for from in [0usize, 3, 7 * 5, 7 * (n / 2) + 4, rows / 2 + 1] {
-                    tables.push(table(TableSource::Rounds { from, compressions: n }, 3, vars));
                     tables.push(table(
-                        TableSource::B2lRounds { from, compressions: n },
+                        TableSource::Rounds {
+                            from,
+                            compressions: n,
+                        },
+                        3,
+                        vars,
+                    ));
+                    tables.push(table(
+                        TableSource::B2lRounds {
+                            from,
+                            compressions: n,
+                        },
                         B2W,
                         vars,
                     ));
@@ -2713,7 +2763,14 @@ mod fixed_closed_form_tests {
     #[test]
     fn a_range_table_past_its_group_is_refused() {
         let mut seed = 5u64;
-        let tables = vec![table(TableSource::Range { from: 1, real: 1 << 16 }, 1, 17)];
+        let tables = vec![table(
+            TableSource::Range {
+                from: 1,
+                real: 1 << 16,
+            },
+            1,
+            17,
+        )];
         let points = vec![point(17, &mut seed)];
         let frame = LevelFrame::new(tables, &[1], &points, [0; NUM_CHIPS], false).unwrap();
         assert!(fixed_sums(&frame).is_err());

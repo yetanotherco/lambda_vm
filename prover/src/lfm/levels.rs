@@ -4415,9 +4415,8 @@ fn parsed_elf(elf: &[u8]) -> Result<std::sync::Arc<executor::elf::Elf>, crate::E
     {
         return Ok(Arc::clone(parsed));
     }
-    let parsed = Arc::new(
-        executor::elf::Elf::load(elf).map_err(|e| crate::Error::ElfLoad(e.to_string()))?,
-    );
+    let parsed =
+        Arc::new(executor::elf::Elf::load(elf).map_err(|e| crate::Error::ElfLoad(e.to_string()))?);
     *kept = Some((elf.to_vec(), Arc::clone(&parsed)));
     Ok(parsed)
 }
@@ -4437,7 +4436,10 @@ mod parsed_elf_tests {
         let same = |x: &executor::elf::Elf, y: &executor::elf::Elf| {
             x.entry_point == y.entry_point
                 && x.data.len() == y.data.len()
-                && x.data.iter().zip(&y.data).all(|(s, t)| format!("{s:?}") == format!("{t:?}"))
+                && x.data
+                    .iter()
+                    .zip(&y.data)
+                    .all(|(s, t)| format!("{s:?}") == format!("{t:?}"))
         };
         assert!(same(&first, &executor::elf::Elf::load(a).unwrap()));
         let other = super::parsed_elf(b).unwrap();
@@ -4447,7 +4449,10 @@ mod parsed_elf_tests {
             super::parsed_elf(b"not an elf"),
             Err(crate::Error::ElfLoad(_))
         ));
-        assert!(std::sync::Arc::ptr_eq(&other, &super::parsed_elf(b).unwrap()));
+        assert!(std::sync::Arc::ptr_eq(
+            &other,
+            &super::parsed_elf(b).unwrap()
+        ));
     }
 }
 

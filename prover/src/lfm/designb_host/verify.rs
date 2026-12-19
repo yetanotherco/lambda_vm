@@ -1298,7 +1298,11 @@ fn check_entries<'k>(key: &'k ReleaseKey, es: &[Entry]) -> Result<EntryChecks<'k
 /// rows of one repeat; refused otherwise. Returns the work in chunks of at most 1,024 repeats
 /// (entry, first repeat, end repeat, the chunk's first row) and the rows in all.
 type B3lChunk = (usize, u64, u64, usize);
-fn b3l_chunks(entries: &[Entry], bodies: &[&Body], w: usize) -> Result<(Vec<B3lChunk>, usize), String> {
+fn b3l_chunks(
+    entries: &[Entry],
+    bodies: &[&Body],
+    w: usize,
+) -> Result<(Vec<B3lChunk>, usize), String> {
     let c = compiler::chip::B3L;
     let mut chunks = Vec::new();
     let mut at = 0u64;
@@ -1372,9 +1376,13 @@ fn b3l_values(
             continue;
         }
         if from + n > real {
-            return Err(format!("design B verify: B3L table {t} past the chip's rows"));
+            return Err(format!(
+                "design B verify: B3L table {t} past the chip's rows"
+            ));
         }
-        let weights = frame.weights[t].as_ref().expect("a digested table's weights");
+        let weights = frame.weights[t]
+            .as_ref()
+            .expect("a digested table's weights");
         if n > weights.rows() {
             return Err(format!(
                 "design B verify: B3L table {t}: {:?}",
@@ -1460,7 +1468,9 @@ fn b3l_values(
                     if lo >= hi {
                         continue;
                     }
-                    let weights = frame.weights[t].as_ref().expect("a digested table's weights");
+                    let weights = frame.weights[t]
+                        .as_ref()
+                        .expect("a digested table's weights");
                     let (lowbits, high, lw) = weights.parts();
                     let mask = (1usize << lowbits) - 1;
                     let acc = accs[ti].get_or_insert_with(|| Acc {
@@ -1557,7 +1567,8 @@ fn b3l_values(
                                 *out += *cst * weight;
                             }
                             if wd != NONE {
-                                let v = rc.words.iter().find(|x| x.0 == wd).expect("a row's word").1;
+                                let v =
+                                    rc.words.iter().find(|x| x.0 == wd).expect("a row's word").1;
                                 *out += vs[v].clone();
                             }
                         }
@@ -1600,7 +1611,9 @@ fn b3l_values_by_rows(
     tables
         .iter()
         .map(|&(t, from, n)| {
-            let weights = frame.weights[t].as_ref().expect("a digested table's weights");
+            let weights = frame.weights[t]
+                .as_ref()
+                .expect("a digested table's weights");
             let mut sum = vec![FEE::zero(); w];
             if n == 0 {
                 return Ok((t, sum));
@@ -2052,7 +2065,11 @@ mod tests {
         for (t, &(from, n, vars)) in cuts.iter().enumerate() {
             let vars = vars.max((n.max(1)).next_power_of_two().trailing_zeros() as usize);
             trows.push(TableRows {
-                source: TableSource::Chip { chip: c, from, real: n },
+                source: TableSource::Chip {
+                    chip: c,
+                    from,
+                    real: n,
+                },
                 width: w,
                 padded: 1 << vars,
             });
