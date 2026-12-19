@@ -699,21 +699,18 @@ fn main() {
             )
             .expect("a verifier key");
             let read = |i: usize| std::fs::read(&args[i]).expect("an input reads");
-            let (list, range) = lean_plan::w_list_tamper(
-                &read(3),
-                &read(4),
-                &vk,
-                &read(5),
-                &read(6),
-                &args[7],
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("wlisttamper: {e}");
-                std::process::exit(1)
-            });
+            let (list, range) =
+                lean_plan::w_list_tamper(&read(3), &read(4), &vk, &read(5), &read(6), &args[7])
+                    .unwrap_or_else(|e| {
+                        eprintln!("wlisttamper: {e}");
+                        std::process::exit(1)
+                    });
             std::fs::write(format!("{}.wlist", args[8]), list).expect("the list writes");
             std::fs::write(format!("{}.tiers", args[8]), range).expect("the range file writes");
-            println!("WLISTTAMPER {} -> {}.wlist / {}.tiers", args[7], args[8], args[8]);
+            println!(
+                "WLISTTAMPER {} -> {}.wlist / {}.tiers",
+                args[7], args[8], args[8]
+            );
         }
         Some("rangepin") => {
             // `lean_plan rangepin <key in> <range tier file> <key out>`: the verifier key pinning

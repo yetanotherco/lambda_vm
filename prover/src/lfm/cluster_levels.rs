@@ -4404,7 +4404,9 @@ pub(crate) fn w_prove(
                 .flat_map(|s| s.roots.iter().copied())
                 .collect();
             if entry.upper_ids[0] != wrap.artifacts.program_id || entry.last_roots != roots {
-                return Err(format!("leaf {leaf}'s wrap is not the W list's of its tier"));
+                return Err(format!(
+                    "leaf {leaf}'s wrap is not the W list's of its tier"
+                ));
             }
             entry_words.push(list.entry_arena(index));
         }
@@ -4571,7 +4573,9 @@ pub(crate) fn w_prove(
          -> Result<(), String> {
             match proof_rx.recv() {
                 Ok(JoinInput::Proof(tag, proof))
-                    if tag >= W_WRAP_TAG && tag - W_WRAP_TAG < n && tag - W_WRAP_TAG != local_leaf =>
+                    if tag >= W_WRAP_TAG
+                        && tag - W_WRAP_TAG < n
+                        && tag - W_WRAP_TAG != local_leaf =>
                 {
                     let leaf = tag - W_WRAP_TAG;
                     if std::mem::replace(&mut wraps_in[leaf], true) {
@@ -4865,7 +4869,11 @@ pub(crate) fn w_release_wrap(
         levels: 2,
         upper_ids: vec![a.program_id],
         last: super::route2_key::LastShape::of(&a),
-        last_roots: a.stacks.iter().flat_map(|s| s.roots.iter().copied()).collect(),
+        last_roots: a
+            .stacks
+            .iter()
+            .flat_map(|s| s.roots.iter().copied())
+            .collect(),
     };
     Ok((entry, a))
 }
