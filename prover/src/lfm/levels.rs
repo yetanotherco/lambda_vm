@@ -7567,14 +7567,20 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     fill_parts_on,
                 );
                 let fill = t.elapsed().as_secs_f64();
+                let fill_split = super::proof::take_fill_split().unwrap_or_default();
+                let lean_parts = super::proof::take_lean_parts().unwrap_or_default();
                 eprintln!(
-                    "A14 L1 TAIL executed {executed:.3} validated {a14_validated:.3} lean {a14_lean:.3} filled {:.3} (fill {fill:.3})",
-                    now()
+                    "A14 L1 TAIL executed {executed:.3} validated {a14_validated:.3} lean {a14_lean:.3} filled {:.3} (fill {fill:.3}: chips {:.3} rest {:.3} lean tables {:.3} selects {:.3})",
+                    now(),
+                    fill_split.0,
+                    fill_split.1,
+                    lean_parts.0,
+                    lean_parts.1
                 );
                 Level1Out::Filled {
                     lean_prefilled: filled.lean_prefilled(),
-                    fill_split: super::proof::take_fill_split().unwrap_or_default(),
-                    lean_parts: super::proof::take_lean_parts().unwrap_or_default(),
+                    fill_split,
+                    lean_parts,
                     filled,
                     split,
                     lean,
