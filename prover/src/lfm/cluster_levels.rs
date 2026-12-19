@@ -4141,6 +4141,36 @@ pub(crate) fn w_prove(
     let leaves = &leaves;
     let bits = &bits;
     let (join_level, join_proof, leaf_all, next) = std::thread::scope(|scope| {
+        // The router: the local leaf's arena pieces to the local wrap's streamed execution (the
+        // stream ends with the local leaf's proof), every proof to this thread.
+        let (piece_tx, piece_rx) = mpsc::channel::<(usize, Vec<super::LfmWord>)>();
+        let (proof_tx, proof_rx) = mpsc::channel::<JoinInput>();
+        scope.spawn(move || {
+            let mut piece_tx = Some(piece_tx);
+            for input in inputs.iter() {
+                match input {
+                    JoinInput::Piece(leaf, index, words) if leaf == local_leaf => {
+                        if let Some(tx) = piece_tx.as_ref() {
+                            let _ = tx.send((index, words));
+                        }
+                    }
+                    JoinInput::Piece(..) => {}
+                    JoinInput::Proof(leaf, proof) => {
+                        if leaf == local_leaf {
+                            piece_tx = None;
+                        }
+                        if proof_tx.send(JoinInput::Proof(leaf, proof)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let (early_tx, early_rx) = mpsc::sync_channel::<WlfmPrebuild>(1);
+        let local_child = leaves[local_leaf].clone();
+        let mut stream = Some(scope.spawn(move || {
+            w_stream_wrap(local_child, bits, compression, piece_rx, early_tx)
+        }));
         let others = scope.spawn(move || {
             (0..n)
                 .filter(|&leaf| leaf != local_leaf)
@@ -4150,10 +4180,34 @@ pub(crate) fn w_prove(
                 })
                 .collect::<Result<Vec<_>, String>>()
         });
-        let local_level = w_wrap_level(&leaves[local_leaf], bits, compression)?;
+        // The local wrap's prebuild committed on this card as soon as it exists (its identity
+        // the join's program reads); none when the stream ended first (committed after it).
+        let local_build = match early_rx.recv() {
+            Ok(pre) => Some(pre.commit(StackPlace::Card)?),
+            Err(_) => None,
+        };
         clock.mark("w-local-wrap-built");
         let mut wrap_artifacts: Vec<Option<WlfmArtifacts>> = (0..n).map(|_| None).collect();
-        wrap_artifacts[local_leaf] = Some(local_level.build.artifacts.without_columns());
+        let mut stream_out = None;
+        let local_build = match local_build {
+            Some(build) => {
+                wrap_artifacts[local_leaf] = Some(build.artifacts.without_columns());
+                Some(build)
+            }
+            None => {
+                // No early prebuild: the stream's own, committed now.
+                let mut streamed = stream
+                    .take()
+                    .ok_or("the W wrap stream was taken")?
+                    .join()
+                    .unwrap_or_else(|_| Err("the W wrap stream panicked".into()))?;
+                let pre = streamed.0 .1.take().ok_or("the W wrap stream has no prebuild")?;
+                let build = pre.commit(StackPlace::Card)?;
+                wrap_artifacts[local_leaf] = Some(build.artifacts.without_columns());
+                stream_out = Some(streamed);
+                Some(build)
+            }
+        };
         for (leaf, a) in others
             .join()
             .unwrap_or_else(|_| Err("W wrap prebuild panicked".into()))?
@@ -4182,22 +4236,17 @@ pub(crate) fn w_prove(
                 Ok::<_, String>(Level { program, build })
             })
         };
-        local_free
-            .recv()
-            .map_err(|_| "the coordinator's leaf ended before its prove returned")?;
-        clock.mark("w-local-card-free");
         let mut leaf_proofs: Vec<Option<WlfmProof>> = (0..n).map(|_| None).collect();
         let mut wrap_proofs: Vec<Option<WlfmProof>> = (0..n).map(|_| None).collect();
         let recv = |leaf_proofs: &mut Vec<Option<WlfmProof>>,
                     wrap_proofs: &mut Vec<Option<WlfmProof>>|
          -> Result<(), String> {
-            match inputs.recv() {
+            match proof_rx.recv() {
                 Ok(JoinInput::Proof(tag, proof)) if tag >= W_WRAP_TAG && tag - W_WRAP_TAG < n => {
                     wrap_proofs[tag - W_WRAP_TAG] = Some(proof);
                 }
                 Ok(JoinInput::Proof(leaf, proof)) if leaf < n => leaf_proofs[leaf] = Some(proof),
-                Ok(JoinInput::Proof(..)) => return Err("a W proof for no leaf".to_string()),
-                Ok(JoinInput::Piece(..)) => {}
+                Ok(_) => return Err("a W proof for no leaf".to_string()),
                 Err(_) => return Err("the W inputs ended before every proof".to_string()),
             }
             Ok(())
@@ -4205,12 +4254,27 @@ pub(crate) fn w_prove(
         while leaf_proofs[local_leaf].is_none() {
             recv(&mut leaf_proofs, &mut wrap_proofs)?;
         }
+        local_free
+            .recv()
+            .map_err(|_| "the coordinator's leaf ended before its prove returned")?;
+        clock.mark("w-local-card-free");
+        let streamed = match stream_out {
+            Some(streamed) => streamed,
+            None => stream
+                .take()
+                .ok_or("the W wrap stream was taken")?
+                .join()
+                .unwrap_or_else(|_| Err("the W wrap stream panicked".into()))?,
+        };
         let local_proof = leaf_proofs[local_leaf]
             .as_ref()
             .ok_or("missing local leaf proof")?;
-        let arena = wlfm_leg_arena(&leaves[local_leaf], local_proof)?;
-        let local_wrap_proof = prove_level_staged(&local_level, &[arena], clock, "wrap")?;
-        drop(local_level);
+        let local_wrap_proof = w_prove_streamed_wrap(
+            streamed,
+            local_build,
+            (&leaves[local_leaf], local_proof),
+            clock,
+        )?;
         clock.mark("w-local-wrap-proved");
         wrap_proofs[local_leaf] = Some(local_wrap_proof);
         while !(leaf_proofs.iter().all(Option::is_some) && wrap_proofs.iter().all(Option::is_some))
@@ -4317,13 +4381,6 @@ fn w_prove_join_streaming(
 /// The tag a worker's wrap proof takes in [`JoinInput::Proof`] under the W PoC (leaf + tag).
 pub(crate) const W_WRAP_TAG: usize = 1 << 20;
 
-/// The W PoC's worker side: the wrap's leg arena over this card's leaf proof.
-pub(crate) fn w_leaf_arena(
-    child: &WlfmChild,
-    proof: &WlfmProof,
-) -> Result<Vec<super::LfmWord>, String> {
-    wlfm_leg_arena(child, proof)
-}
 
 /// The W PoC's worker side: the wrap prepared and committed on this card beside the leaf.
 pub(crate) fn w_wrap_level(
@@ -4338,16 +4395,6 @@ pub(crate) fn w_wrap_level(
     })
 }
 
-/// The W PoC's worker side: the wrap proved over the leaf's arena.
-pub(crate) fn w_prove_wrap(
-    level: Level,
-    arena: Vec<super::LfmWord>,
-    clock: Clock,
-) -> Result<WlfmProof, String> {
-    let proof = prove_level_staged(&level, &[arena], clock, "wrap")?;
-    clock.mark("w-wrap-proved");
-    Ok(proof)
-}
 
 /// The W PoC's worker: the profile its wrap is prepared under (a worker is not told the
 /// published profile; `ZF_W_COMPRESSION=3` for compression 3, else 4). Only the last level's
@@ -4536,4 +4583,60 @@ fn check_w_range(
     lap.stamp("range check claims");
     plan.keep_verified_roots();
     Ok(())
+}
+
+/// The W PoC: a wrap's execution streamed over its leaf's arena pieces beside the leaf's prove,
+/// its prebuild handed to `early` as soon as it exists (to be committed on the card at once).
+pub(crate) struct WStreamedWrap(levels::StreamedNext);
+
+pub(crate) fn w_stream_wrap(
+    child: WlfmChild,
+    bits: &WPlanBits,
+    compression: ProofCompression,
+    pieces: mpsc::Receiver<(usize, Vec<super::LfmWord>)>,
+    early: mpsc::SyncSender<WlfmPrebuild>,
+) -> Result<WStreamedWrap, String> {
+    levels::stream_next_level_beside(
+        child,
+        LevelStop::Levels(3),
+        2,
+        compression.last(),
+        pieces,
+        Instant::now(),
+        stream_opts(),
+        Some(early),
+        bits.greedy_lean_tail,
+        false,
+    )
+    .map(WStreamedWrap)
+}
+
+/// The streamed wrap proved on `build` (its early-committed prebuild): its streamed execution, or,
+/// when it did not stream, an execution over the leaf's arena.
+pub(crate) fn w_prove_streamed_wrap(
+    streamed: WStreamedWrap,
+    build: Option<WlfmBuild>,
+    leaf: (&WlfmChild, &WlfmProof),
+    clock: Clock,
+) -> Result<WlfmProof, String> {
+    let (program, prebuild, execution) = streamed.0;
+    let build = match (build, prebuild) {
+        (Some(build), _) => build,
+        (None, Some(pre)) => pre.commit(StackPlace::Card)?,
+        (None, None) => return Err("the W wrap has no build".into()),
+    };
+    let level = Level { program, build };
+    let proof = match execution {
+        Some((filled, _)) => {
+            mark_filled_level(&filled, clock, "wrap");
+            prove_filled_level(&level, filled, clock, "wrap")?
+        }
+        None => {
+            clock.mark("w-wrap-not-streamed");
+            let arena = wlfm_leg_arena(leaf.0, leaf.1)?;
+            prove_level_staged(&level, &[arena], clock, "wrap")?
+        }
+    };
+    clock.mark("w-wrap-proved");
+    Ok(proof)
 }
