@@ -3413,6 +3413,23 @@ pub(crate) fn wrap_join_census(
         }
     }
     let program = finish_program(b)?;
+    // Every canonical tier mode of the join (does any make it the last level?).
+    let options = levels::wrap_tier_options(
+        &super::wlfm::ProgramRows::of(&program),
+        rounds,
+        stop,
+        3,
+        last,
+        levels::ChainKind::after(&children[0].artifacts),
+    )?;
+    eprintln!(
+        "WRAPJOIN TIER OPTIONS {}",
+        options
+            .iter()
+            .map(|(t, g, c, f)| format!("{t}:groups={g}:cells={c}:fits={f}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     let mut out = Vec::new();
     let mut level = levels::build_level_admitting(
         program,

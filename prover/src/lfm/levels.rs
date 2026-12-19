@@ -2692,6 +2692,41 @@ pub(crate) fn wrap_fit_census(
     Ok((cells, polys, stack.get(), fits))
 }
 
+/// Design W's census (E1, a tool): level `index` of program rows `rows` under every canonical
+/// tier mode (natural, then each rule tier), as [`canon_choose`]'s facts read it: the mode's tag,
+/// its group count, its full cells and whether it fits the final as the last level.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn wrap_tier_options(
+    rows: &super::wlfm::ProgramRows,
+    rounds: Option<u8>,
+    stop: LevelStop,
+    index: usize,
+    last: LastLevel,
+    kind: ChainKind,
+) -> Result<Vec<(String, usize, u64, bool)>, String> {
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    let LevelStop::Wrap { polys } = stop else {
+        return Err("tier options read a wrap stop".into());
+    };
+    let (rate, levers) = level_format(index, last, kind, false);
+    let modes = std::iter::once(("natural".to_string(), Mode::Natural)).chain(
+        ct::RULE
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.tag.to_string(), Mode::Tier(i))),
+    );
+    let mut out = Vec::new();
+    for (tag, m) in modes {
+        let f = ct::trial(m, || {
+            super::wlfm::wlfm_shape_facts(rows, rate, &levers, rounds)
+        })?;
+        let cells: u64 = f.shapes.iter().map(|&(c, v)| (c as u64) << v).sum();
+        let fits = index >= wrap_min_level(kind) && fits_wrap_shapes(&f.shapes, last.rate, polys)?;
+        out.push((tag, f.sizes.len(), cells, fits));
+    }
+    Ok(out)
+}
+
 /// [`level_more`] for design W's census (E1, a tool): whether a chain goes on past `last`.
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) fn level_goes_on(stop: LevelStop, count: usize, last: &WlfmBuild) -> bool {
