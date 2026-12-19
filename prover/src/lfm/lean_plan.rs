@@ -2063,11 +2063,71 @@ pub fn w_range_tier_build(
     }
     let list = WList::new(list_entries)?;
     let list_bytes = list.to_bytes();
-    // The joins: one a pair of wrap shapes.
-    let mut entries = Vec::new();
-    let mut keyed = Vec::new();
+    // The joins: the cross product of the list's wrap shapes (every ordered pair, built from the
+    // list, not from the pairs observed), so every pair of covered leaves has its join. A join is
+    // a function of its wraps' shapes, the plan bits (one for the file) and the list's depth: one
+    // wrap of each shape stands for its shape.
+    let bits = bits_of.ok_or("no range file")?;
+    let mut shapes: std::collections::BTreeMap<Vec<u8>, crate::lfm::wlfm::WlfmArtifacts> =
+        Default::default();
+    for wrap in wraps.values() {
+        shapes
+            .entry(tier_bytes(&crate::lfm::route2_key::LastShape::of(wrap)))
+            .or_insert_with(|| wrap.clone());
+    }
+    let reps: Vec<&crate::lfm::wlfm::WlfmArtifacts> = shapes.values().collect();
+    let pairs: Vec<[crate::lfm::wlfm::WlfmArtifacts; 2]> = reps
+        .iter()
+        .flat_map(|a| reps.iter().map(move |b| [(*a).clone(), (*b).clone()]))
+        .collect();
+    eprintln!(
+        "W TABLE {} list entries, {} wrap shapes, {} joins (the cross product)",
+        list.entries().len(),
+        reps.len(),
+        pairs.len()
+    );
+    let mut keys = std::collections::BTreeSet::new();
+    for pair in &pairs {
+        if !keys.insert(tier_bytes(&crate::lfm::cluster_levels::w_wraps_key(pair))) {
+            return Err("one W key, two joins: refused".into());
+        }
+    }
+    let t = Instant::now();
+    let workers = std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let built: Vec<Result<Vec<(usize, crate::lfm::designb_tier::TierEntry)>, String>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(pair) = pairs.get(k) else { break };
+                            out.push((k, w_release_join(&bits, pair, &list, compression)?));
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("a W join build panicked".into())))
+                .collect()
+        });
+    let mut entries = Vec::with_capacity(pairs.len());
+    for part in built {
+        entries.extend(part?);
+    }
+    entries.sort_by_key(|(k, _)| *k);
+    let entries: Vec<_> = entries.into_iter().map(|(_, e)| e).collect();
+    eprintln!(
+        "W TABLE built in {:.1} s ({workers} workers)",
+        t.elapsed().as_secs_f64()
+    );
+    // Each proof's line: its wrap pair's entry (in the table by construction).
     let mut lines = Vec::new();
-    for (bits, leaves) in &blocks {
+    for (_, leaves) in &blocks {
         let pair = leaves
             .iter()
             .map(|leaf| {
@@ -2079,34 +2139,12 @@ pub fn w_range_tier_build(
                     .ok_or("a leaf without its wrap")
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let t = Instant::now();
         let key = crate::lfm::cluster_levels::w_wraps_key(&pair);
-        // A repeated key is taken only for the same wrap shapes (the join is a function of the
-        // wraps' shapes, the plan bits, one for the file, and the catalog): one key, two joins
-        // is refused.
-        let shapes: Vec<_> = pair
+        let e = entries
             .iter()
-            .map(crate::lfm::route2_key::LastShape::of)
-            .collect();
-        if let Some((_, seen)) = keyed.iter().find(|(k, _)| *k == key) {
-            if *seen != shapes {
-                return Err("one W key, two joins: refused".into());
-            }
-            let e = entries
-                .iter()
-                .find(|e: &&crate::lfm::designb_tier::TierEntry| e.l1 == key)
-                .ok_or("a W key without its entry")?;
-            lines.push(format!("W pair levels {} new false s 0", e.levels));
-            continue;
-        }
-        keyed.push((key.clone(), shapes));
-        let entry = w_release_join(bits, &pair, &list, compression)?;
-        lines.push(format!(
-            "W pair levels {} new true s {:.3}",
-            entry.levels,
-            t.elapsed().as_secs_f64()
-        ));
-        entries.push(entry);
+            .find(|e| e.l1 == key)
+            .ok_or("a block's wrap pair is not in the cross product")?;
+        lines.push(format!("W pair levels {} in table true", e.levels));
     }
     let digest = TierFile::digest(&list_bytes);
     let file = TierFile::new_at(
@@ -2116,7 +2154,7 @@ pub fn w_range_tier_build(
             compression.last(),
             nleaves,
             &digest,
-            &bits_of.ok_or("no range file")?,
+            &bits,
         ),
         entries,
     )?;

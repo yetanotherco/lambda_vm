@@ -4305,6 +4305,22 @@ pub(crate) fn w_list() -> Result<&'static WList, String> {
     .map_err(Clone::clone)
 }
 
+/// The W list's tier file a range leaf is covered on ([`levels`]' least-cover rule): the list's;
+/// none in a W release build that reads no list yet (its leaves on natural tiers); else refused by
+/// name.
+pub(crate) fn w_list_file() -> Result<Option<&'static super::designb_tier::TierFile>, String> {
+    match w_list() {
+        Ok(list) => Ok(Some(&list.file)),
+        Err(_)
+            if W_RELEASE.load(std::sync::atomic::Ordering::Relaxed)
+                && std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// W's level 2 over range leaf `child`: its program and host prebuild, a tier-closing level that
 /// is never the last (a three-level stop at level 2).
 pub(crate) fn w_wrap_prebuild(
