@@ -407,6 +407,134 @@ fn place_real(p: Page, tabs: &[(u64, u64)], out: &mut [Vec<Page>]) {
     place_real(b, tabs, out);
 }
 
+/// E-b follow-up: a greedy oracle F / W / P item tag in the mixed item list.
+const GBIT: u32 = 1 << 29;
+
+/// The desc1t descriptor (greedy period search, pmax 256) of one walked group's leaves: its top
+/// items into `items` (templates deduplicated in `tmpls` by `tmpl_ix`), `leaf0` the group's
+/// first leaf in the block's leaf order, the lane kinds from the group's record (own / B3 / B2
+/// / import / value / literal) for the base-relative reduction.
+#[allow(clippy::too_many_arguments)]
+fn greedy_items(
+    ar: &mut Arena,
+    fl: &Flat,
+    rec: &GroupRec,
+    leaf0: usize,
+    rom: &HashMap<u128, Arc<Body>>,
+    tmpl_ix: &mut HashMap<[u8; 32], usize>,
+    tmpls: &mut Vec<Tmpl>,
+    items: &mut Vec<It>,
+) -> usize {
+    let per: Vec<(u128, &[u64])> = (0..fl.len())
+        .map(|k| (fl.bodies[k], fl.words_of(k)))
+        .collect();
+    let mut kinds_of: Vec<u8> = Vec::with_capacity(fl.words.len());
+    for r in &rec.runs {
+        for _ in 0..r.count {
+            for x in &r.base {
+                kinds_of.push(match x {
+                    Rc::Own(_) => 0,
+                    Rc::B3(_) => 1,
+                    Rc::B2(_) => 2,
+                    Rc::Carried(_) | Rc::Answer(_) | Rc::FrontEnd(_) => 3,
+                    Rc::Val(_) | Rc::Aff(..) => 4,
+                    Rc::Slot(_) => 5,
+                });
+            }
+        }
+    }
+    assert_eq!(kinds_of.len(), fl.words.len(), "kinds of a part");
+    let ents = affine_runs(&per, |p| p.0, |p| p.1);
+    let seq: Vec<u32> = ents.iter().map(|e| ar.tok(e)).collect();
+    let (top, offs) = compress(ar, &seq, &[], 256);
+    let first = items.len();
+    let mut leaf = leaf0;
+    for (&tn, &o) in top.iter().zip(&offs) {
+        let node = &ar.nodes[tn as usize];
+        let (key, kids_tmpl, n, delta, per_inst) = match &node.kind {
+            Kind::Tok {
+                body,
+                count,
+                stride,
+            } => (
+                tmpl_id(ar, None, None, *body),
+                None,
+                *count,
+                stride.clone(),
+                1usize,
+            ),
+            Kind::Rep {
+                kids,
+                off,
+                n,
+                delta,
+            } => {
+                let pi: u64 = kids.iter().map(|k| ar.nodes[*k as usize].leaves).sum();
+                (
+                    tmpl_id(ar, Some(kids), Some(off), 0),
+                    Some(kids.clone()),
+                    *n,
+                    delta.clone(),
+                    pi as usize,
+                )
+            }
+        };
+        let lanes = ar.lanes_of(tn).to_vec();
+        let ti = match tmpl_ix.get(&key) {
+            Some(&t) => t,
+            None => {
+                let t = match &kids_tmpl {
+                    None => {
+                        let Kind::Tok { body, .. } = &node.kind else {
+                            unreachable!()
+                        };
+                        let nl = node.nl;
+                        let r = rom[body].rows;
+                        let mut t = Tmpl {
+                            bodies: vec![*body],
+                            woff: vec![0, nl as u32],
+                            lane: (0..nl as u32).collect(),
+                            cst_off: vec![0; nl],
+                            first: vec![[0; NUM_CHIPS], r],
+                            rows: [0; NUM_CHIPS],
+                            nl,
+                        };
+                        for c in 0..NUM_CHIPS {
+                            t.rows[c] = r[c] as u64;
+                        }
+                        t
+                    }
+                    Some(k) => tmpl_of(ar, k, rom),
+                };
+                tmpls.push(t);
+                tmpl_ix.insert(key, tmpls.len() - 1);
+                tmpls.len() - 1
+            }
+        };
+        let mut pos = Vec::new();
+        lane_positions(ar, tn, o as usize, &mut pos);
+        let mut kinds = Vec::with_capacity(lanes.len());
+        for t in pos {
+            let l = ents[t].first_seg;
+            kinds.extend_from_slice(&kinds_of[fl.off[l] as usize..fl.off[l + 1] as usize]);
+        }
+        assert_eq!(kinds.len(), lanes.len(), "lane kinds");
+        items.push(It {
+            tmpl: ti,
+            n,
+            lanes,
+            delta,
+            leaf0: leaf,
+            per: per_inst,
+            kinds,
+            red: Vec::new(),
+        });
+        leaf += per_inst * n as usize;
+    }
+    assert_eq!(leaf, leaf0 + fl.len(), "the items cover the group's leaves");
+    items.len() - first
+}
+
 /// Where a mixed item's rows come from, for the reference: a replay item (its oracle leaves), a
 /// unit (its group's leaves), an entry (one leaf a repeat).
 #[derive(Clone, Copy)]
@@ -539,6 +667,7 @@ pub(super) fn hybrid(
     plan: &WhirBlockPlan,
     walk_classes: &[char],
     flats: &[Flat],
+    parts: &WalkParts,
     items: &[It],
     gitems: &[(usize, usize, usize, u64, u64, u64)],
     tmpls: &[Tmpl],
@@ -662,10 +791,69 @@ pub(super) fn hybrid(
             e: it.e,
         });
     }
+    // The full list (E-b follow-up): every unit left in the mixed list (F / W / P / E, a K group
+    // no replay macro holds) replaced by its greedy oracle descriptor items; entries stay.
+    let mut gar = Arena::default();
+    let mut g_ix: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut g_tmpls: Vec<Tmpl> = Vec::new();
+    let mut g_items: Vec<It> = Vec::new();
+    let mut full: Vec<Item> = Vec::with_capacity(mixed.len() * 4);
+    let t_g = Instant::now();
+    for m in &mixed {
+        if m.e & UNIT_BIT == 0 {
+            full.push(Item {
+                rows: m.rows,
+                count: m.count,
+                e: m.e,
+            });
+            continue;
+        }
+        let u = (m.e & !UNIT_BIT) as usize;
+        let first = g_items.len();
+        greedy_items(
+            &mut gar,
+            &flats[u + 1],
+            &parts.groups[u].rec,
+            leaf_at[u + 1],
+            rom,
+            &mut g_ix,
+            &mut g_tmpls,
+            &mut g_items,
+        );
+        for (j, gi) in g_items.iter().enumerate().skip(first) {
+            full.push(Item {
+                rows: g_tmpls[gi.tmpl].rows,
+                count: gi.n,
+                e: GBIT | j as u32,
+            });
+        }
+    }
+    let g_reds = reductions(&mut g_items, &g_tmpls);
+    let g_ms = t_g.elapsed().as_secs_f64() * 1e3;
+    for c in 0..NUM_CHIPS {
+        let a: u64 = mixed.iter().map(|i| i.rows[c] * i.count as u64).sum();
+        let b: u64 = full.iter().map(|i| i.rows[c] * i.count as u64).sum();
+        assert_eq!(a, b, "chip {c}: the full list's rows");
+    }
+    println!(
+        "KC {block} HYB: full list {} items = replay items + {} greedy F / W / P / E items ({} templates; built from the oracle in {g_ms:.0} ms, not timed) + entries",
+        full.len(),
+        g_items.len(),
+        g_tmpls.len()
+    );
     // The reference's sources, by the page's `e` mapped to a dense index.
     let mut dense: HashMap<u32, u32> = HashMap::new();
-    for m in &mixed {
-        let src = if m.e & HYB_BIT != 0 && m.e & UNIT_BIT == 0 {
+    for m in mixed.iter().chain(full.iter()) {
+        if dense.contains_key(&m.e) {
+            continue;
+        }
+        let src = if m.e & GBIT != 0 && m.e & (UNIT_BIT | HYB_BIT) == 0 {
+            let gi = &g_items[(m.e & !GBIT) as usize];
+            Src::Rep {
+                leaf0: gi.leaf0,
+                per: gi.per,
+            }
+        } else if m.e & HYB_BIT != 0 && m.e & UNIT_BIT == 0 {
             let ri = &items[(m.e & !HYB_BIT) as usize];
             Src::Rep {
                 leaf0: ri.leaf0,
@@ -713,10 +901,11 @@ pub(super) fn hybrid(
         }
     };
     let run = |list: &[Item],
-               hyb: bool,
+               mode: u8,
                ph: &mut [f64; 3],
                split: &mut [f64; 8]|
      -> (f64, f64, Vec<(usize, Vec<FEE>, Vec<Page>)>) {
+        let hyb = mode >= 1;
         let t = Instant::now();
         let pages: Vec<Vec<Page>> = (0..NUM_CHIPS).map(|c| layout_items_chip(list, c)).collect();
         let mut jobs: Vec<(usize, usize, Vec<Page>)> = Vec::new();
@@ -749,6 +938,29 @@ pub(super) fn hybrid(
             } else {
                 (Vec::new(), ps.clone())
             };
+            // Greedy F / W / P items (mode 2) by eval_rel over their own templates, timed in slot 7.
+            let (gp, rest): (Vec<Page>, Vec<Page>) = if mode == 2 {
+                rest.iter()
+                    .copied()
+                    .partition(|p| p.e & GBIT != 0 && p.e & (UNIT_BIT | HYB_BIT) == 0)
+            } else {
+                (Vec::new(), rest)
+            };
+            if !gp.is_empty() {
+                let t1 = Instant::now();
+                let gp: Vec<Page> = gp
+                    .iter()
+                    .map(|p| Page {
+                        e: p.e & !GBIT,
+                        ..*p
+                    })
+                    .collect();
+                let (x, _) = eval_rel(c, &g_items, &g_tmpls, &g_reds, &gp, rom, &points[k], w, ph);
+                split[7] += t1.elapsed().as_secs_f64() * 1e3;
+                for (a, b) in v.iter_mut().zip(x) {
+                    *a += b;
+                }
+            }
             if !rep.is_empty() {
                 let rep: Vec<Page> = rep
                     .iter()
@@ -783,26 +995,24 @@ pub(super) fn hybrid(
         }
         (lay_ms, t.elapsed().as_secs_f64() * 1e3, vals)
     };
-    let mut best = [[f64::MAX; 3]; 2];
-    let mut best_split = [[0f64; 8]; 2];
+    let mut best = [[f64::MAX; 3]; 3];
+    let mut best_split = [[0f64; 8]; 3];
     let mut keep: Option<Vec<(usize, Vec<FEE>, Vec<Page>)>> = None;
     for _ in 0..reps {
-        for (arm, hyb) in [(0usize, false), (1usize, true)] {
+        for arm in 0..3usize {
+            let list: &[Item] = match arm {
+                0 => &v2.items,
+                1 => &mixed,
+                _ => &full,
+            };
             let mut ph = [0f64; 3];
             let mut split = [0f64; 8];
-            let (lay, ev, vals) = pool1.install(|| {
-                run(
-                    if hyb { &mixed } else { &v2.items },
-                    hyb,
-                    &mut ph,
-                    &mut split,
-                )
-            });
+            let (lay, ev, vals) = pool1.install(|| run(list, arm as u8, &mut ph, &mut split));
             if lay + ev < best[arm][0] + best[arm][1] {
                 best[arm] = [lay, ev, ph[1] / 1e6 + ph[2] / 1e6];
                 best_split[arm] = split;
             }
-            if hyb {
+            if arm == 2 {
                 keep = Some(vals);
             }
         }
@@ -817,10 +1027,18 @@ pub(super) fn hybrid(
         best[1][0] + best[1][1],
         best[1][2]
     );
-    for (arm, name) in [(0usize, "TODAY"), (1usize, "HYBRID")] {
+    println!(
+        "KC {block} HYB: FULL (replay K / C + greedy F / W / P / E items + entries), 1 thread best of {reps}: layout {:.2} + eval {:.2} = {:.2} ms (greedy items {:.2} ms; replay template sums + pages {:.2} ms)",
+        best[2][0],
+        best[2][1],
+        best[2][0] + best[2][1],
+        best_split[2][7],
+        best[2][2]
+    );
+    for (arm, name) in [(0usize, "TODAY"), (1usize, "HYBRID"), (2usize, "FULL")] {
         let x = &best_split[arm];
         println!(
-            "KC {block} HYB: {name} eval_v2 split (ms, its best run): units F {:.2} W {:.2} P {:.2} E {:.2} K {:.2} C {:.2} | front / tail entries {:.2} | other units {:.2}",
+            "KC {block} HYB: {name} eval_v2 split (ms, its best run): units F {:.2} W {:.2} P {:.2} E {:.2} K {:.2} C {:.2} | front / tail entries {:.2} | other units (FULL: greedy items) {:.2}",
             x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]
         );
     }
@@ -939,6 +1157,6 @@ pub(super) fn hybrid(
         }
     });
     println!(
-        "KC {block} HYB: reference (direct MLE of the mixed layout's rows at the proof's points): EQUAL {eq} / DIFFER {df} paged tables"
+        "KC {block} HYB: reference (direct MLE of the FULL layout's rows at the proof's points): EQUAL {eq} / DIFFER {df} paged tables"
     );
 }

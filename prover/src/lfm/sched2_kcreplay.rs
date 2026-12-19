@@ -2290,6 +2290,7 @@ fn kcreplay() {
                     &o.plan,
                     &o.classes,
                     &o.flats,
+                    &o.parts,
                     &out.items,
                     &out.gitems,
                     &ftmpls,
