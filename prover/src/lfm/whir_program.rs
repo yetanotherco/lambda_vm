@@ -93,18 +93,6 @@ pub(crate) fn decide_steps(
 
 /// The pre-port emitter, kept as the stage-2 test oracle.
 #[cfg(test)]
-fn legacy_emit_program(
-    b: &mut LfmBuilder,
-    program: &Program<GoldilocksExtension>,
-    values: &[Ext],
-) -> Ext {
-    let _cs = super::builder::census_hook::Scope::new("emit_program");
-    let wires = legacy_emit_steps(b, program.steps(), values);
-    wires[program.root() as usize]
-}
-
-/// The pre-port emitter, kept as the stage-2 test oracle.
-#[cfg(test)]
 fn legacy_emit_steps(
     b: &mut LfmBuilder,
     steps: &[Op<GoldilocksExtension>],
