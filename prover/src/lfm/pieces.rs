@@ -607,7 +607,253 @@ fn fold_chip(
 
 /// The fixed tables' columns at their points: `LFM_RANGE`, the lean round
 /// rows (a function of the compression count) and the lean byte table.
+///
+/// By closed form, not row by row: the range and round tables by
+/// [`fold_affine_periodic`] (each column a function of the row's residue plus
+/// a multiple of its quotient), the byte table by [`byte_table_sums`]. The
+/// same sums as the row fold ([`fixed_sums_by_rows`], the reference the tests
+/// hold them to): the field is exact, the terms only regrouped.
 pub(crate) fn fixed_sums(frame: &LevelFrame) -> Result<Vec<(usize, Vec<FEE>)>, Refusal> {
+    let mut out = Vec::new();
+    for (t, table) in frame.tables.iter().enumerate() {
+        let Some(weights) = &frame.weights[t] else {
+            continue;
+        };
+        let refuse = |e: multilinear::Error| Refusal::Piece(format!("table {t}'s fold: {e:?}"));
+        match table.source {
+            TableSource::Chip { .. } => {}
+            TableSource::Range { from, real } => {
+                if from + real > super::layout::range::NUM_ROWS {
+                    return piece_err(format!("table {t}'s rows are past the range group"));
+                }
+                // Row `i` holds `i`: residue 0 of 1, its quotient once.
+                let v = fold_affine_periodic(weights, from, real, 1, &[vec![0]], &[1]);
+                out.push((t, v.map_err(refuse)?));
+            }
+            TableSource::Bytes => match byte_table_sums(weights) {
+                Some(v) => out.push((t, v)),
+                None => {
+                    let cols = super::blake3_lean::table_prep_columns();
+                    let rows = super::blake3_lean::table::ROWS;
+                    let mut data = Vec::with_capacity(rows * cols.len());
+                    for r in 0..rows {
+                        data.extend(cols.iter().map(|c| c[r]));
+                    }
+                    let mut sum = vec![FEE::zero(); cols.len()];
+                    weights
+                        .fold_rows(0, &data, cols.len(), &mut sum)
+                        .map_err(refuse)?;
+                    out.push((t, sum));
+                }
+            },
+            TableSource::Spread => {
+                let data = super::blake2b_lean::spread_prep_data();
+                let width = super::blake2b_lean::spread::PREP_WIDTH;
+                let mut sum = vec![FEE::zero(); width];
+                weights.fold_rows(0, &data, width, &mut sum).map_err(refuse)?;
+                out.push((t, sum));
+            }
+            TableSource::Rounds { from, compressions } => {
+                let v = round_table_sums(weights, from, compressions, table.padded, false);
+                out.push((t, v.map_err(refuse)?));
+            }
+            TableSource::B2lRounds { from, compressions } => {
+                let v = round_table_sums(weights, from, compressions, table.padded, true);
+                out.push((t, v.map_err(refuse)?));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The lean round rows `[from, from + padded)` of a program of `compressions` compressions
+/// (BLAKE3's, or BLAKE2b's when `b2`) at the weights' point: the rows below the last round by
+/// [`fold_affine_periodic`], the rest zero.
+pub(crate) fn round_table_sums(
+    weights: &Weights,
+    from: usize,
+    compressions: usize,
+    padded: usize,
+    b2: bool,
+) -> Result<Vec<FEE>, multilinear::Error> {
+    let (m, prep): (usize, &dyn Fn(usize, usize) -> Vec<u64>) = if b2 {
+        (super::blake2b_lean::ROUNDS, &|i, n| {
+            super::b3l_tables::b2l_round_prep(i, n).to_vec()
+        })
+    } else {
+        (super::layout::b3l::ROUNDS, &|i, n| {
+            super::b3l_tables::round_prep(i, n).to_vec()
+        })
+    };
+    let (alpha, beta) = affine_periodic_of(m, prep);
+    let count = (m * compressions).saturating_sub(from).min(padded);
+    fold_affine_periodic(weights, from, count, m, &alpha, &beta)
+}
+
+/// A round table's rows as `prep(i, n)` makes them below its last round, `alpha[i mod m] +
+/// beta · (i div m)` per column: `alpha` from the first `m` rows, `beta` the step one
+/// compression later (the tag's 1). Checked on the second and third compressions' rows.
+fn affine_periodic_of(
+    m: usize,
+    prep: &dyn Fn(usize, usize) -> Vec<u64>,
+) -> (Vec<Vec<u64>>, Vec<u64>) {
+    let alpha: Vec<Vec<u64>> = (0..m).map(|s| prep(s, 1)).collect();
+    let beta: Vec<u64> = prep(m, 2)
+        .iter()
+        .zip(&alpha[0])
+        .map(|(b, a)| b.wrapping_sub(*a))
+        .collect();
+    for s in 0..m {
+        for q in 1..3u64 {
+            let row = prep(q as usize * m + s, 3);
+            let model = alpha[s].iter().zip(&beta).map(|(a, b)| a + q * b);
+            assert!(
+                row.iter().copied().eq(model),
+                "a round table's row {s} + {q}·{m} is not its affine model"
+            );
+        }
+    }
+    (alpha, beta)
+}
+
+/// `Σ_{j < count} weight(j) · v(from + j)` per column, where row `i`'s cells are
+/// `alpha[i mod m][k] + beta[k] · (i div m)` (the rest of the table zero): by blocks of the
+/// weights' low table (`2^low` rows), each whole block from the low weights summed by residue
+/// once (`S_r`, and `T` the low weights times their row's quotient), the last part block row by
+/// row. For a block starting at `from + h·2^low = m·Q + c`, row `l` of it has residue
+/// `(c + l) mod m` and quotient `Q + (c + l) div m`; with `l = m·a + r`, `(c + l) div m = a +
+/// [c + r ≥ m]`. Refused as the row fold refuses it when the rows run past the table.
+pub(crate) fn fold_affine_periodic(
+    weights: &Weights,
+    from: usize,
+    count: usize,
+    m: usize,
+    alpha: &[Vec<u64>],
+    beta: &[u64],
+) -> Result<Vec<FEE>, multilinear::Error> {
+    let width = beta.len();
+    let mut sum = vec![FEE::zero(); width];
+    if count == 0 {
+        return Ok(sum);
+    }
+    if count > weights.rows() {
+        return Err(multilinear::Error::VariableCountMismatch {
+            expected: weights.rows(),
+            got: count,
+        });
+    }
+    let (low, high, lw) = weights.parts();
+    let block = 1usize << low;
+    let whole = count >> low;
+    if whole > 0 {
+        // Per residue of the row within a block: its low weights' sum.
+        let mut s = vec![FEE::zero(); m];
+        let mut quot = FEE::zero();
+        for (l, w) in lw.iter().enumerate() {
+            s[l % m] += w.clone();
+            let a = (l / m) as u64;
+            if a != 0 {
+                quot += FE::from(a) * w;
+            }
+        }
+        let s_all: FEE = s.iter().fold(FEE::zero(), |acc, x| acc + x);
+        // Per block offset c: the residue part of each column, and the quotient's carry part.
+        let mut g = vec![vec![FEE::zero(); width]; m];
+        let mut carry = vec![quot.clone(); m];
+        for c in 0..m {
+            for (r, sr) in s.iter().enumerate() {
+                let row = &alpha[(c + r) % m];
+                for (gk, &a) in g[c].iter_mut().zip(row) {
+                    if a != 0 {
+                        *gk += FE::from(a) * sr;
+                    }
+                }
+                if c + r >= m {
+                    carry[c] += sr.clone();
+                }
+            }
+        }
+        for (h, hw) in high.iter().enumerate().take(whole) {
+            let start = from + h * block;
+            let (q, c) = (start / m, start % m);
+            let quotient = FE::from(q as u64) * &s_all + &carry[c];
+            for ((out, gk), &b) in sum.iter_mut().zip(&g[c]).zip(beta) {
+                let v = if b == 0 {
+                    gk.clone()
+                } else {
+                    gk + FE::from(b) * &quotient
+                };
+                *out += hw * &v;
+            }
+        }
+    }
+    let first = whole << low;
+    if first < count {
+        let mut data = Vec::with_capacity((count - first) * width);
+        for i in from + first..from + count {
+            let (q, r) = ((i / m) as u64, i % m);
+            data.extend(
+                alpha[r]
+                    .iter()
+                    .zip(beta)
+                    .map(|(&a, &b)| FE::from(a) + FE::from(q) * FE::from(b)),
+            );
+        }
+        weights.fold_rows(first, &data, width, &mut sum)?;
+    }
+    Ok(sum)
+}
+
+/// The lean byte table's five columns at the weights' point by closed form, when the table is
+/// its `2^16` rows under a low table of `2^12` (else `None`: the row fold). Row `h·2^12 + l`,
+/// `l = 2^8·l_hi + l_lo`, holds `A = l_lo`, `B = 2^4·h + l_hi`, `X = A xor B = LO + 2^4·HI`,
+/// `LO = (l_lo mod 2^4) xor l_hi`, `HI = (l_lo div 2^4) xor h` ([`super::blake3_lean::table_prep_columns`]).
+pub(crate) fn byte_table_sums(weights: &Weights) -> Option<Vec<FEE>> {
+    use super::blake3_lean::table;
+    let (low, high, lw) = weights.parts();
+    if low != 12 || high.len() << low != table::ROWS || table::PREP_WIDTH != 5 {
+        return None;
+    }
+    let (mut s, mut a0, mut b0, mut lo0) = (FEE::zero(), FEE::zero(), FEE::zero(), FEE::zero());
+    let mut by_top = vec![FEE::zero(); 16];
+    for (l, w) in lw.iter().enumerate() {
+        let (l_lo, l_hi) = (l & 0xFF, l >> 8);
+        s += w.clone();
+        if l_lo != 0 {
+            a0 += FE::from(l_lo as u64) * w;
+        }
+        if l_hi != 0 {
+            b0 += FE::from(l_hi as u64) * w;
+        }
+        let lo = (l_lo & 15) ^ l_hi;
+        if lo != 0 {
+            lo0 += FE::from(lo as u64) * w;
+        }
+        by_top[l_lo >> 4] += w.clone();
+    }
+    let mut out = vec![FEE::zero(); 5];
+    for (h, hw) in high.iter().enumerate() {
+        let hi = by_top
+            .iter()
+            .enumerate()
+            .fold(FEE::zero(), |acc, (v, u)| match v ^ h {
+                0 => acc,
+                x => acc + FE::from(x as u64) * u,
+            });
+        let b = &b0 + FE::from(16 * h as u64) * &s;
+        let x = &lo0 + FE::from(16) * &hi;
+        out[table::A] += hw * &a0;
+        out[table::B] += hw * &b;
+        out[table::X] += hw * &x;
+        out[table::LO] += hw * &lo0;
+        out[table::HI] += hw * &hi;
+    }
+    Some(out)
+}
+
+/// [`fixed_sums`] row by row, as it was made before its closed forms: the reference.
+#[cfg(test)]
+pub(crate) fn fixed_sums_by_rows(frame: &LevelFrame) -> Result<Vec<(usize, Vec<FEE>)>, Refusal> {
     let mut out = Vec::new();
     for (t, table) in frame.tables.iter().enumerate() {
         let Some(weights) = &frame.weights[t] else {
@@ -2388,5 +2634,89 @@ pub(crate) mod consume_timing {
     /// This thread's totals, cleared.
     pub(crate) fn take() -> [f64; 8] {
         TOTALS.with(|t| t.replace([0.0; 8]))
+    }
+}
+
+#[cfg(test)]
+mod fixed_closed_form_tests {
+    use super::*;
+    use crate::tables::types::FE;
+
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    fn point(vars: usize, seed: &mut u64) -> Vec<FEE> {
+        (0..vars)
+            .map(|_| FEE::new([FE::from(rng(seed)), FE::from(rng(seed)), FE::from(rng(seed))]))
+            .collect()
+    }
+
+    fn table(source: TableSource, width: usize, vars: usize) -> TableRows {
+        TableRows {
+            source,
+            width,
+            padded: 1 << vars,
+        }
+    }
+
+    /// The closed forms against the row fold, table by table and at a random point each: the
+    /// range table (whole and in part), the byte table (its own height and one above, the
+    /// fallback), the round tables at the boundary compression counts (none, one, a power of
+    /// two, one below, one above), from row 0 and from rows inside a compression, under heights
+    /// below, at and above the low table's 2^12 rows.
+    #[test]
+    fn the_fixed_tables_closed_forms_are_the_row_fold() {
+        use super::super::blake2b_lean::round::PREP_WIDTH as B2W;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut tables = vec![
+            table(TableSource::Range { from: 0, real: 1 << 16 }, 1, 16),
+            table(TableSource::Range { from: 1000, real: 3000 }, 1, 12),
+            table(TableSource::Range { from: 7, real: 5 }, 1, 3),
+            table(TableSource::Range { from: 4096, real: 4097 }, 1, 13),
+            table(TableSource::Bytes, 5, 16),
+            table(TableSource::Bytes, 5, 17),
+        ];
+        for vars in [2usize, 3, 12, 13, 16] {
+            let rows = 1usize << vars;
+            for n in [0usize, 1, 2, 63, 64, 65, rows / 7, rows / 7 + 1, rows / 12, rows] {
+                for from in [0usize, 3, 7 * 5, 7 * (n / 2) + 4, rows / 2 + 1] {
+                    tables.push(table(TableSource::Rounds { from, compressions: n }, 3, vars));
+                    tables.push(table(
+                        TableSource::B2lRounds { from, compressions: n },
+                        B2W,
+                        vars,
+                    ));
+                }
+            }
+        }
+        let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
+        let points: Vec<Vec<FEE>> = tables
+            .iter()
+            .map(|t| point(t.padded.trailing_zeros() as usize, &mut seed))
+            .collect();
+        let frame = LevelFrame::new(tables, &counts, &points, [0; NUM_CHIPS], false).unwrap();
+        let closed = fixed_sums(&frame).unwrap();
+        let rows = fixed_sums_by_rows(&frame).unwrap();
+        assert_eq!(closed.len(), frame.tables.len());
+        assert_eq!(closed.len(), rows.len());
+        for ((t, a), (u, b)) in closed.iter().zip(&rows) {
+            assert_eq!(t, u);
+            assert_eq!(a, b, "table {t} ({:?})", frame.tables[*t].source);
+        }
+    }
+
+    /// The range table past its group is refused, as the row fold refuses it.
+    #[test]
+    fn a_range_table_past_its_group_is_refused() {
+        let mut seed = 5u64;
+        let tables = vec![table(TableSource::Range { from: 1, real: 1 << 16 }, 1, 17)];
+        let points = vec![point(17, &mut seed)];
+        let frame = LevelFrame::new(tables, &[1], &points, [0; NUM_CHIPS], false).unwrap();
+        assert!(fixed_sums(&frame).is_err());
+        assert!(fixed_sums_by_rows(&frame).is_err());
     }
 }
