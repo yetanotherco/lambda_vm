@@ -2112,7 +2112,10 @@ pub fn w_range_tier_build(
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err("a W join build panicked".into())))
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("a W join build panicked".into()))
+                })
                 .collect()
         });
     let mut entries = Vec::with_capacity(pairs.len());
