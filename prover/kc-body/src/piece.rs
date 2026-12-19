@@ -60,6 +60,17 @@ impl<B: KcBuild> Wires<B> {
         }
     }
 
+    /// Empty again (its buffers kept), the take cursors back at the start.
+    pub fn clear(&mut self) {
+        self.felts.clear();
+        self.exts.clear();
+        self.bits.clear();
+        self.cells.clear();
+        self.caps.clear();
+        self.shape.clear();
+        self.at = [0; 6];
+    }
+
     /// A run of base wires (its length is structure).
     pub fn felt_run(&mut self, xs: &[B::Felt]) {
         self.shape.push(xs.len() as u64);

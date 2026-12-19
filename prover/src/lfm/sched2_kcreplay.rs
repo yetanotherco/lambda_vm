@@ -2226,8 +2226,8 @@ fn kcreplay() {
                     }
                     plib = Some(lib);
                 }
-                // class -> (stripped ms with pieces replayed, calls, replayed)
-                let mut pby: std::collections::BTreeMap<char, [f64; 3]> = Default::default();
+                // class -> (stripped ms with pieces replayed, calls, replayed, stripped ms today)
+                let mut pby: std::collections::BTreeMap<char, [f64; 4]> = Default::default();
                 for i in 0..ng {
                     let c = pclass.get(i).copied().unwrap_or('?');
                     if !matches!(c, 'F' | 'W' | 'P' | 'K' | 'C') {
@@ -2235,9 +2235,11 @@ fn kcreplay() {
                     }
                     let g = o.groups[i];
                     if plib.is_some() && fwp.contains(&i) {
-                        let mut bp = f64::MAX;
+                        let (mut bp, mut bt) = (f64::MAX, f64::MAX);
                         let (mut calls, mut replayed) = (0, 0);
                         for _ in 0..5 {
+                            let (.., ms) = pool1.install(|| srun(None, PieceMode::Full, g, false));
+                            bt = bt.min(ms);
                             let lib = plib.take();
                             let s0 = lib.as_ref().map(|l| l.stats).unwrap_or_default();
                             let (l, .., ms) =
@@ -2252,6 +2254,7 @@ fn kcreplay() {
                         e[0] += bp;
                         e[1] += calls as f64;
                         e[2] += replayed as f64;
+                        e[3] += bt;
                     }
                     let (mut bs, mut bf) = (f64::MAX, f64::MAX);
                     let mut parts = [0f64; 6];
@@ -2344,16 +2347,15 @@ fn kcreplay() {
                 if !pby.is_empty() {
                     let (mut today, mut with) = (0.0, 0.0);
                     for (c, e) in &pby {
-                        let t = by.get(c).map_or(0.0, |b| b[3]);
-                        today += t;
+                        today += e[3];
                         with += e[0];
                         println!(
-                            "KC {block} PIECE FWP {c}: stripped {t:.1} ms today, {:.1} ms with pieces (best of 5) | piece calls {}, replayed {}",
-                            e[0], e[1], e[2]
+                            "KC {block} PIECE FWP {c}: stripped {:.1} ms today, {:.1} ms with pieces (each best of 5, interleaved) | piece calls {}, replayed {}",
+                            e[3], e[0], e[1], e[2]
                         );
                     }
                     println!(
-                        "KC {block} PIECE FWP F+W+P: stripped {today:.1} ms today (best of 3), {with:.1} ms with pieces (best of 5)"
+                        "KC {block} PIECE FWP F+W+P: stripped {today:.1} ms today, {with:.1} ms with pieces (each best of 5, interleaved)"
                     );
                 }
                 if pmode == "2"

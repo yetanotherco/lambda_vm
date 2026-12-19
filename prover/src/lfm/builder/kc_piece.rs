@@ -81,16 +81,25 @@ pub(crate) struct PieceStats {
     pub(crate) items: u64,
 }
 
+/// The templates of one bucket, each with its exact key.
+type Bucket = Vec<(Box<[u64]>, Template)>;
+
 /// A release library of piece templates, and the builder's scratch for its lookups.
 pub(crate) struct PieceLib {
     pub(crate) mode: PieceMode,
-    map: HashMap<u64, Vec<(Box<[u64]>, Template)>>,
+    map: HashMap<u64, Bucket>,
     key: Vec<u64>,
     ports: Vec<u64>,
     /// Open addressing over the port addresses of one call: (address, first index, stamp).
     slots: Vec<(u64, u32, u32)>,
     stamp: u32,
+    /// Whether `slots` holds this call's ports.
+    table: bool,
+    /// This call's runs of adjacent ports (first, last address).
+    runs: Vec<(u64, u64)>,
     reads: Vec<Addr>,
+    /// A replay's out-wires (buffers kept between calls).
+    outs: Wires<LfmBuilder>,
     pub(crate) stats: PieceStats,
     /// Keys whose two records differ (their label and the first difference).
     pub(crate) unstable: Vec<String>,
@@ -107,7 +116,10 @@ impl PieceLib {
             ports: Vec::new(),
             slots: Vec::new(),
             stamp: 0,
+            table: false,
+            runs: Vec::new(),
             reads: Vec::new(),
+            outs: Wires::new(),
             stats: PieceStats::default(),
             unstable: Vec::new(),
             refusals: HashMap::new(),
@@ -206,10 +218,58 @@ impl PieceLib {
         ]);
         k.extend(ports.caps.iter().map(|c| c.nodes as u64));
         k.push(u64::from(pool_closed) | u64::from(uniform) << 1);
-        // The port pattern: a port repeating an earlier one names it; else whether it follows
-        // its predecessor.
+        // The bucket: the key's words so far (the pattern below is compared exactly, not hashed).
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for &w in &self.key {
+            h = (h ^ w).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+        }
+        // The port pattern. The ports as maximal runs of adjacent addresses (each one past its
+        // predecessor); when no two runs overlap no address repeats, and the run lengths are the
+        // whole pattern (word 0). Else (word 1) each port: the earlier port it repeats, or
+        // whether it follows its predecessor.
+        self.table = false;
+        self.runs.clear();
         let n = self.ports.len();
-        let cap = (2 * n).next_power_of_two().max(16);
+        let mut start = 0;
+        for i in 1..=n {
+            if i == n || self.ports[i] != self.ports[i - 1].wrapping_add(1) {
+                self.runs.push((self.ports[start], self.ports[i - 1]));
+                start = i;
+            }
+        }
+        let lens: usize = self.key.len();
+        self.key.push(0);
+        self.key.push(self.runs.len() as u64);
+        let mut lo = 0;
+        for &(a, b) in &self.runs {
+            let len = b.wrapping_sub(a) + 1;
+            self.key.push(len);
+            lo += len as usize;
+        }
+        debug_assert_eq!(lo, n);
+        self.runs.sort_unstable();
+        let overlap =
+            self.runs.windows(2).any(|w| w[1].0 <= w[0].1) || self.runs.iter().any(|&(a, b)| b < a);
+        if overlap {
+            self.key.truncate(lens);
+            self.key.push(1);
+            self.fill_table();
+            for i in 0..n {
+                let first = self.first_of(i);
+                let w = if first != u32::MAX {
+                    2 | u64::from(first) << 2
+                } else {
+                    u64::from(i > 0 && self.ports[i] == self.ports[i - 1].wrapping_add(1))
+                };
+                self.key.push(w);
+            }
+        }
+        h
+    }
+
+    /// A fresh open-addressing table for this call's ports (filled by [`Self::first_of`]).
+    fn fill_table(&mut self) {
+        let cap = (2 * self.ports.len()).next_power_of_two().max(16);
         if self.slots.len() < cap {
             self.slots = vec![(0, 0, 0); cap];
             self.stamp = 0;
@@ -219,28 +279,25 @@ impl PieceLib {
             self.slots.iter_mut().for_each(|s| s.2 = 0);
             self.stamp = 1;
         }
-        for i in 0..n {
-            let first = self.first_of(i);
-            let w = if first != u32::MAX {
-                2 | u64::from(first) << 2
-            } else {
-                u64::from(i > 0 && self.ports[i] == self.ports[i - 1].wrapping_add(1))
-            };
-            self.key.push(w);
-        }
-        let mut h = 0xCBF2_9CE4_8422_2325u64;
-        for &w in &self.key {
-            h = (h ^ w).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
-        }
-        h
+        self.table = true;
     }
 
-    fn find(&self, h: u64) -> Option<&Template> {
+    /// The port table for [`Self::port_of`] (a record's classification), filled once a call.
+    fn ensure_table(&mut self) {
+        if !self.table {
+            self.fill_table();
+            for i in 0..self.ports.len() {
+                self.first_of(i);
+            }
+        }
+    }
+
+    /// The current key's template in bucket `h`, by its index there, when it may be replayed.
+    fn find(&self, h: u64) -> Option<usize> {
         self.map
             .get(&h)?
             .iter()
-            .find(|(k, _)| **k == *self.key)
-            .map(|(_, t)| t)
+            .position(|(k, t)| **k == *self.key && t.refuse.is_none() && t.checked)
     }
 
     /// Store `t` under the current key, or check it against the record already there.
@@ -317,8 +374,17 @@ impl LfmBuilder {
         let h = lib.lookup_key(key, ports, self.pool_closed, self.uniform);
         if strip
             && lib.mode == PieceMode::Replay
-            && let Some(t) = lib.find(h).filter(|t| t.refuse.is_none() && t.checked)
+            && let Some(ix) = lib.find(h)
         {
+            let PieceLib {
+                map,
+                key,
+                ports,
+                outs,
+                stats,
+                ..
+            } = &mut *lib;
+            let t = &map[&h][ix].1;
             let anchor = self.next_addr;
             self.next_addr += t.n_addrs;
             self.cap_tables += t.cap_tables;
@@ -326,30 +392,32 @@ impl LfmBuilder {
             census_hook::STRIPPED.with(|c| c.set(c.get() + n));
             census_hook::STREAM.with(|s| {
                 if let Some(d) = s.borrow_mut().as_mut() {
-                    d.piece(&lib.key, &lib.ports);
+                    d.piece(key, ports);
                 }
             });
             let at = |o: &Out| {
                 Addr(match *o {
                     Out::Own(k) => anchor + k,
-                    Out::Port(i) => lib.ports[i as usize],
+                    Out::Port(i) => ports[i as usize],
                     Out::Abs(a) => a,
                 })
             };
-            let mut w = Wires::<LfmBuilder>::new();
-            w.felts.extend(t.outs[0].iter().map(|o| Felt(at(o))));
-            w.exts.extend(t.outs[1].iter().map(|o| Ext(at(o))));
-            w.bits.extend(t.outs[2].iter().map(|o| Bit(at(o))));
-            w.cells.extend(t.outs[3].iter().map(|o| Cell(at(o))));
-            w.shape.extend_from_slice(&t.out_shape);
-            lib.stats.replayed += 1;
+            outs.clear();
+            outs.felts.extend(t.outs[0].iter().map(|o| Felt(at(o))));
+            outs.exts.extend(t.outs[1].iter().map(|o| Ext(at(o))));
+            outs.bits.extend(t.outs[2].iter().map(|o| Bit(at(o))));
+            outs.cells.extend(t.outs[3].iter().map(|o| Cell(at(o))));
+            outs.shape.extend_from_slice(&t.out_shape);
+            let out = O::take(outs);
+            stats.replayed += 1;
             self.pieces = Some(lib);
-            return O::take(&mut w);
+            return out;
         }
         if strip && lib.mode == PieceMode::Replay {
             lib.stats.misses += 1;
         }
         // Run the body: the stream digest takes the piece as one item, not its instructions.
+        lib.ensure_table();
         let anchor = self.next_addr;
         let i0 = self.instrs.len();
         let s0 = census_hook::STRIPPED.with(|c| c.get());

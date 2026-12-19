@@ -533,12 +533,13 @@ fn open_and_fold<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     };
     let prepared = crate::fold::prepare_lean_alphas(b, alphas);
     let key = query_body_key(plan, r, joint, eqs.len(), alphas.len());
+    let mut ports = Ports::<B>::new();
     for (q, bits) in queries.into_iter().enumerate() {
         let walk: &[B::Bit] = if rp.reversed_walk { &walks[q] } else { &bits };
         let blocks = &round.current[q * trees..(q + 1) * trees];
         // The query body: every tree's opening, the block folded. A piece: its ports are the
         // bits, each tree's block, path and authentication, the eqs and the prepared alphas.
-        let mut ports = Ports::<B>::new();
+        ports.clear();
         ports.bit_run(&bits);
         for (p, current) in blocks.iter().enumerate() {
             match current.values {

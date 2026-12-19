@@ -515,9 +515,10 @@ fn emit_counted_steps<B: KcBuild, T: Transcript<B>>(
             words: vec![step.degree as u64],
             lits: Vec::new(),
         };
+        let mut ports = Ports::<B>::new();
         for evaluations in &sumcheck {
             let entry = t.squeezed();
-            let mut ports = Ports::<B>::new();
+            ports.clear();
             entry.put(&mut ports);
             ports.ext_run(evaluations);
             let (OutExt(round), exit) = b.piece(&key, &ports, |b, _| {
