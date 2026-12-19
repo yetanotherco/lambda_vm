@@ -1976,10 +1976,19 @@ pub(in crate::block_whir) fn statement_local(
     opts: &ProofOptions,
     format: &BlockFormat,
     options: &BlockOptions,
-) -> Result<(OwnedBlockStatement, crate::lfm::cluster_levels::LeafOwners, u64), Error> {
+) -> Result<
+    (
+        OwnedBlockStatement,
+        crate::lfm::cluster_levels::LeafOwners,
+        u64,
+    ),
+    Error,
+> {
     validate_cuts(cuts, window, options.max_rows.cpu)?;
     let seed = seed()?;
-    let jobs: Vec<_> = (0..=cuts.len()).map(|id| Job::new(cuts, id, None)).collect();
+    let jobs: Vec<_> = (0..=cuts.len())
+        .map(|id| Job::new(cuts, id, None))
+        .collect();
     let airs: Vec<_> = jobs
         .iter()
         .map(|job| airs(job, window, seed, opts, format, options))
