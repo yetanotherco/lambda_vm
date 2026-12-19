@@ -201,7 +201,46 @@ impl LfmRecords {
     }
 }
 
+/// Design A13: a view of `v`'s buffer: the same allocation, length zero, never to be dropped
+/// or grown.
+///
+/// # Safety
+///
+/// The view is written only at rows (within the capacity) no other view or borrow touches
+/// while it lives, and is never dropped ([`std::mem::ManuallyDrop`]) nor grown.
+unsafe fn alias_vec<T>(v: &mut Vec<T>) -> std::mem::ManuallyDrop<Vec<T>> {
+    // SAFETY: the caller's; the view frees nothing (never dropped).
+    std::mem::ManuallyDrop::new(unsafe { Vec::from_raw_parts(v.as_mut_ptr(), 0, v.capacity()) })
+}
+
 impl LfmRecords {
+    /// Design A13: a view of every chip's buffer ([`alias_vec`]), its constant count at zero.
+    ///
+    /// # Safety
+    ///
+    /// [`alias_vec`]'s, for every chip.
+    unsafe fn alias(&mut self) -> std::mem::ManuallyDrop<LfmRecords> {
+        use std::mem::ManuallyDrop as M;
+        // SAFETY: the caller's.
+        unsafe {
+            M::new(LfmRecords {
+                num_consts: 0,
+                balu: M::into_inner(alias_vec(&mut self.balu)),
+                xalu: M::into_inner(alias_vec(&mut self.xalu)),
+                select: M::into_inner(alias_vec(&mut self.select)),
+                bitdec: M::into_inner(alias_vec(&mut self.bitdec)),
+                lanes: M::into_inner(alias_vec(&mut self.lanes)),
+                hint: M::into_inner(alias_vec(&mut self.hint)),
+                public: M::into_inner(alias_vec(&mut self.public)),
+                b3l: M::into_inner(alias_vec(&mut self.b3l)),
+                mux: M::into_inner(alias_vec(&mut self.mux)),
+                cap: M::into_inner(alias_vec(&mut self.cap)),
+                cap_read: M::into_inner(alias_vec(&mut self.cap_read)),
+                b2l: M::into_inner(alias_vec(&mut self.b2l)),
+            })
+        }
+    }
+
     /// Publish every slot the level walk wrote.
     ///
     /// # Safety
@@ -319,17 +358,63 @@ impl Sink {
 /// an error before its value is read.
 #[derive(Debug)]
 pub struct WriteOnceMemory {
-    words: Box<[MaybeUninit<LfmWord>]>,
+    /// Design A13: each slot in a cell of its own, so a part executed on a thread of its own
+    /// ([`Self::write_shared`]) writes its cells through a shared borrow.
+    words: Box<[std::cell::UnsafeCell<MaybeUninit<LfmWord>>]>,
     /// Bit `i % 64` of word `i / 64` is "address `i` has been written".
-    written: Vec<u64>,
+    written: Box<[std::sync::atomic::AtomicU64]>,
 }
+
+// SAFETY: a shared borrow writes only through `write_shared`, whose callers write disjoint
+// cells that no other thread reads meanwhile (one part's own cells a thread, the parts checked
+// independent); its occupancy bits are atomic. Every other write takes `&mut self`.
+unsafe impl Sync for WriteOnceMemory {}
 
 impl WriteOnceMemory {
     fn new(num_addrs: usize) -> Self {
+        let words: Box<[MaybeUninit<LfmWord>]> = Box::new_uninit_slice(num_addrs);
+        // SAFETY: `UnsafeCell<T>` is `repr(transparent)` over `T`: the same layout, the same
+        // (uninitialized) contents.
+        let words = unsafe {
+            Box::from_raw(
+                Box::into_raw(words) as *mut [std::cell::UnsafeCell<MaybeUninit<LfmWord>>]
+            )
+        };
         WriteOnceMemory {
-            words: Box::new_uninit_slice(num_addrs),
-            written: vec![0u64; num_addrs.div_ceil(64)],
+            words,
+            written: (0..num_addrs.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
         }
+    }
+
+    /// Design A13: [`Self::write`] through a shared borrow, for a part executed on a thread of
+    /// its own.
+    ///
+    /// # Safety
+    ///
+    /// No other thread reads or writes `addr` while this runs (each thread writes only its own
+    /// part's cells, and reads only those and cells written before the threads started).
+    #[inline]
+    unsafe fn write_shared(&self, addr: Addr, w: LfmWord) -> Result<(), LfmExecError> {
+        use std::sync::atomic::Ordering;
+        let i = addr.0 as usize;
+        let slot = self
+            .words
+            .get(i)
+            .ok_or(LfmExecError::Internal("address out of range"))?;
+        let bits = self
+            .written
+            .get(i >> 6)
+            .ok_or(LfmExecError::Internal("address out of range"))?;
+        let mask = 1u64 << (i & 63);
+        if bits.load(Ordering::Relaxed) & mask != 0 {
+            return Err(LfmExecError::DoubleWrite(addr.0));
+        }
+        // SAFETY: the caller's: no other thread touches this slot meanwhile.
+        unsafe { (*slot.get()).write(w) };
+        bits.fetch_or(mask, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The final value at `addr`, or `None` if no instruction wrote it (which
@@ -345,13 +430,17 @@ impl WriteOnceMemory {
             .words
             .get(i)
             .ok_or(LfmExecError::ReadBeforeWrite(addr.0))?;
-        let bits = self.written.get(i >> 6).copied().unwrap_or(0);
+        let bits = self
+            .written
+            .get(i >> 6)
+            .map_or(0, |b| b.load(std::sync::atomic::Ordering::Relaxed));
         if (bits >> (i & 63)) & 1 == 0 {
             return Err(LfmExecError::ReadBeforeWrite(addr.0));
         }
         // SAFETY: write initializes the slot before publishing its bit. The
-        // parallel hash workers can only read this memory through a shared borrow.
-        Ok(unsafe { *word.assume_init_ref() })
+        // parallel hash workers can only read this memory through a shared borrow; a part's
+        // thread ([`Self::write_shared`]) writes no cell another thread reads.
+        Ok(unsafe { (*word.get()).assume_init_read() })
     }
 
     #[inline]
@@ -360,11 +449,13 @@ impl WriteOnceMemory {
         let slot = self
             .words
             .get_mut(i)
-            .ok_or(LfmExecError::Internal("address out of range"))?;
+            .ok_or(LfmExecError::Internal("address out of range"))?
+            .get_mut();
         let bits = self
             .written
             .get_mut(i >> 6)
-            .ok_or(LfmExecError::Internal("address out of range"))?;
+            .ok_or(LfmExecError::Internal("address out of range"))?
+            .get_mut();
         let mask = 1u64 << (i & 63);
         if *bits & mask != 0 {
             return Err(LfmExecError::DoubleWrite(addr.0));
@@ -388,8 +479,15 @@ pub struct LfmExecution {
     pub split: ExecSplit,
 }
 
+/// A machine's memory: its own, or (design A13, a part executed on a thread of its own) the
+/// execution's, written through [`WriteOnceMemory::write_shared`].
+enum MemRef<'a> {
+    Own(WriteOnceMemory),
+    Shared(&'a WriteOnceMemory),
+}
+
 struct Machine<'a> {
-    memory: WriteOnceMemory,
+    memory: MemRef<'a>,
     /// The arenas by id. A streamed execution ([`StreamedExecution`]) leaves an
     /// arena empty until its group lands, so a read of it before then is
     /// `ArenaOutOfBounds` — an error, never a value.
@@ -442,12 +540,34 @@ impl Machine<'_> {
 
     #[inline]
     fn write(&mut self, addr: Addr, w: LfmWord) -> Result<(), LfmExecError> {
-        self.memory.write(addr, w)
+        match &mut self.memory {
+            MemRef::Own(m) => m.write(addr, w),
+            // SAFETY: a shared machine runs one part of a checked-independent execution on its
+            // thread ([`StreamedExecution::run_deferred`]): it writes only its part's cells.
+            MemRef::Shared(m) => unsafe { m.write_shared(addr, w) },
+        }
+    }
+
+    /// The memory, for reads.
+    #[inline]
+    fn mem(&self) -> &WriteOnceMemory {
+        match &self.memory {
+            MemRef::Own(m) => m,
+            MemRef::Shared(m) => m,
+        }
+    }
+
+    /// The machine's own memory, taken (a shared machine's is not its own).
+    fn take_memory(self) -> Result<WriteOnceMemory, LfmExecError> {
+        match self.memory {
+            MemRef::Own(m) => Ok(m),
+            MemRef::Shared(_) => Err(LfmExecError::Internal("a part's machine owns no memory")),
+        }
     }
 
     #[inline]
     fn read_word(&self, addr: Addr) -> Result<LfmWord, LfmExecError> {
-        self.memory.read(addr)
+        self.mem().read(addr)
     }
 
     fn read_base(&self, addr: Addr) -> Result<FE, LfmExecError> {
@@ -578,7 +698,7 @@ fn b2l_compute(
 /// A lean BLAKE3 compression's writes: the digest's two words, and the
 /// reversed digest's when the row has them.
 fn b3l_apply(
-    memory: &mut WriteOnceMemory,
+    memory: &mut Machine<'_>,
     op: &super::instr::B3lOperands,
     digest: &[u32; 8],
 ) -> Result<(), LfmExecError> {
@@ -856,23 +976,23 @@ fn step(
                 );
             }
             Instr::B3l(op) => {
-                let (values, digest) = b3l_compute(&m.memory, op)?;
-                b3l_apply(&mut m.memory, op, &digest)?;
+                let (values, digest) = b3l_compute(m.mem(), op)?;
+                b3l_apply(m, op, &digest)?;
                 sink.put(&mut records.b3l, values);
             }
             Instr::B2l(op) => {
-                let values = b2l_compute(&m.memory, op)?;
+                let values = b2l_compute(m.mem(), op)?;
                 let out = values.output(op.last);
                 for (cell, word) in op.outs.iter().zip(super::blake2b_lean::out_words(&out)) {
-                    m.memory.write(*cell, word)?;
+                    m.write(*cell, word)?;
                 }
                 if let Some((cell, _)) = op.tail {
-                    m.memory.write(cell, super::blake2b_lean::tail_word(&out))?;
+                    m.write(cell, super::blake2b_lean::tail_word(&out))?;
                 }
                 if let Some(rev) = &op.rev {
                     let words = super::blake2b_lean::reversed_words(&out);
                     for (cell, word) in rev.outs.iter().zip(words) {
-                        m.memory.write(*cell, word)?;
+                        m.write(*cell, word)?;
                     }
                 }
                 sink.put(&mut records.b2l, values);
@@ -961,6 +1081,9 @@ pub struct ExecSplit {
     pub need_pass: f64,
     pub bucket_build: f64,
     pub first_wave: f64,
+    /// Design A13: the parts run at once ([`StreamedExecution::run_deferred`]): how many, the
+    /// seconds to their end, and to the end of the instructions after them.
+    pub parts_at_once: Option<(usize, f64, f64)>,
 }
 
 impl ExecSplit {
@@ -1077,7 +1200,7 @@ fn execute_inner(
     // writes assigned spare-capacity slots and publishes them after every slot is initialized.
     let t = Instant::now();
     let mut m = Machine {
-        memory: WriteOnceMemory::new(program.num_addrs as usize),
+        memory: MemRef::Own(WriteOnceMemory::new(program.num_addrs as usize)),
         arenas: arenas.iter().map(Vec::as_slice).collect(),
         pieces: Vec::new(),
         caps: Vec::new(),
@@ -1152,7 +1275,7 @@ fn execute_inner(
     Ok(LfmExecution {
         records,
         public_words,
-        memory: m.memory,
+        memory: m.take_memory()?,
         split,
     })
 }
@@ -1207,6 +1330,12 @@ pub struct StreamedExecution<'p, 'a> {
     /// landing completes, not the whole program. `None`: every wave filters
     /// every instruction.
     buckets: Option<Arc<WaveBuckets>>,
+    /// Design A13: the program's independent parts and each instruction's groups, when its setup
+    /// was made by parts ([`pieced_setup_by_parts`]); `defer` once [`Self::defer_parts`] took
+    /// them, and the group pieces landed and kept for [`Self::run_deferred`] (`deferred`).
+    parts: Option<(Arc<Vec<exec_schedule::PartRange>>, Arc<Vec<u64>>)>,
+    defer: bool,
+    deferred: u64,
 }
 
 /// Group instructions by required arena mask as positions in each level. Merge the newly ready
@@ -1541,6 +1670,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             }
         };
         let beside = beside.filter(|b| b.pieces == pieces && b.need.len() == program.instrs.len());
+        let parts = beside
+            .as_ref()
+            .and_then(|b| b.parts.clone().map(|p| (p, Arc::clone(&b.need))));
         let (need, need_pass, prebuilt, in_order_buckets) = if let Some(b) = beside {
             let schedule = b.schedule.finish_shared(program);
             let buckets = (bucketed && in_order && setup_fast).then(|| {
@@ -1592,6 +1724,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             pinned_records,
         )?;
         streamed.split.need_pass = need_pass;
+        streamed.parts = parts;
         streamed.m.pieces = by_arena
             .iter()
             .map(|ps| {
@@ -1639,6 +1772,8 @@ pub struct PiecedSetup {
     schedule: exec_schedule::ScheduleBeside,
     schedule_secs: f64,
     in_order_buckets: Arc<OnceLock<Arc<WaveBuckets>>>,
+    /// Design A13: the program's parts, when they were checked independent (the setup by parts).
+    parts: Option<Arc<Vec<exec_schedule::PartRange>>>,
 }
 
 /// [`StreamedExecution`]'s pieced setup (the schedule on a thread of its own beside the need
@@ -1688,6 +1823,7 @@ pub fn pieced_setup(instrs: &[Instr], num_addrs: u64, pieces: Vec<ArenaPiece>) -
             schedule,
             schedule_secs,
             in_order_buckets: Arc::default(),
+            parts: None,
         }
     })
 }
@@ -1745,6 +1881,7 @@ pub fn pieced_setup_by_parts(
         schedule,
         schedule_secs,
         in_order_buckets: Arc::default(),
+        parts: Some(Arc::new(ranges)),
     })
 }
 
@@ -1912,7 +2049,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         };
         let t = Instant::now();
         let m = Machine {
-            memory: WriteOnceMemory::new(program.num_addrs as usize),
+            memory: MemRef::Own(WriteOnceMemory::new(program.num_addrs as usize)),
             arenas: vec![&[]; schema.len()],
             pieces: Vec::new(),
             caps: Vec::new(),
@@ -1936,6 +2073,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             split,
             lean_tap: lean_tap.then(Vec::new),
             buckets,
+            parts: None,
+            defer: false,
+            deferred: 0,
         };
         streamed.split.bucket_build = bucket_build;
         let t = Instant::now();
@@ -1947,7 +2087,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
     /// Group `group`'s piece has landed with `words`: runs every instruction
     /// whose last group it is. Only for a pieced execution.
     pub fn land_piece(&mut self, group: usize, words: &'a [LfmWord]) -> Result<(), LfmExecError> {
-        if group >= 64 || self.landed & (1u64 << group) != 0 {
+        if group >= 64 || (self.landed | self.deferred) & (1u64 << group) != 0 {
             return Err(LfmExecError::Internal(
                 "a group landed twice, or is out of range",
             ));
@@ -1971,9 +2111,203 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             .and_then(|ps| ps.iter_mut().find(|p| p.0 == piece.start))
             .ok_or(LfmExecError::Internal("a piece the machine does not hold"))?;
         slot.2 = words;
+        // Design A13: a part's own piece is kept, its part run at once with the others
+        // ([`Self::run_deferred`]); the waves never pick its instructions meanwhile (they read
+        // `landed`, which it is not in yet).
+        if self.defer && group != 0 {
+            self.deferred |= 1u64 << group;
+            return Ok(());
+        }
         let before = self.landed;
         self.landed |= 1u64 << group;
         self.wave(Some(before))
+    }
+
+    /// ★ Design A13: from now on each independent part's own piece is kept as it lands, and the
+    /// parts are executed at once, each on a thread of its own, by [`Self::run_deferred`] (then
+    /// the instructions after them that wait on their groups, in program order). The same
+    /// instructions run, each once, into the same record rows (a record's row is its schedule
+    /// slot either way) and the same memory: a part reads only the front's cells and its own and
+    /// writes only its own ([`exec_schedule::independent_parts`]), and every instruction of the
+    /// front and of part `p` is checked to wait on the front's piece and `p`'s alone, so the
+    /// front's waves have run all the parts read before they start. `false` (nothing changes)
+    /// unless the setup was made by parts, the waves are in order, no group has landed yet and
+    /// that check holds.
+    pub fn defer_parts(&mut self) -> bool {
+        use rayon::prelude::*;
+        let Some((parts, need)) = &self.parts else {
+            return false;
+        };
+        let n = parts.len();
+        if n < 3
+            || n - 1 > 64
+            || self.landed & !1 != 0
+            || self.deferred != 0
+            || !self.buckets.as_deref().is_some_and(WaveBuckets::in_order)
+            || self.pieces.len() != n - 1
+            || need.len() != self.program.instrs.len()
+        {
+            return false;
+        }
+        let ok = (0..n - 1).into_par_iter().all(|p| {
+            let ((s, e), _) = parts[p];
+            let allowed = if p == 0 { 1u64 } else { 1u64 | (1u64 << p) };
+            need[s..e].iter().all(|&m| m & !allowed == 0)
+        });
+        self.defer = ok;
+        ok
+    }
+
+    /// Design A13: the kept parts ([`Self::defer_parts`]) executed at once, each on a thread of
+    /// its own over the execution's memory and record rows, then every instruction after them
+    /// that waits on a group, in program order. Needs every group landed. The lean taps of the
+    /// parts' compressions are taken with [`Self::take_lean_tap`] as a wave's are.
+    pub fn run_deferred(&mut self) -> Result<(), LfmExecError> {
+        if self.deferred == 0 {
+            return Ok(());
+        }
+        let Some((parts, need)) = self.parts.clone() else {
+            return Err(LfmExecError::Internal("kept pieces with no parts"));
+        };
+        if self.landed | self.deferred != self.groups {
+            return Err(LfmExecError::Internal(
+                "the kept parts run before every group landed",
+            ));
+        }
+        let t = Instant::now();
+        let n = parts.len();
+        let deferred = self.deferred;
+        let run: Vec<usize> = (1..n - 1).filter(|&p| deferred & (1u64 << p) != 0).collect();
+        let program = self.program;
+        let levels = &*self.levels;
+        let lean = self.lean_tap.is_some();
+        // Each part's thread writes its own records' rows through a view of the buffers (never
+        // dropped, never grown), and the execution's memory through a shared borrow.
+        let views: Vec<_> = run
+            .iter()
+            // SAFETY: each view is written only at the rows of its part's instructions, which no
+            // other view writes; none is dropped or grown; the records are not touched otherwise
+            // until every view is gone (the scope below ends first).
+            .map(|_| unsafe { (self.records.alias(), alias_vec(&mut self.public_words)) })
+            .collect();
+        let mem = self.m.mem();
+        let (arenas, pieces, caps0) = (&self.m.arenas, &self.m.pieces, &self.m.caps);
+        type PartOut = (usize, usize, Vec<Vec<LfmWord>>, Option<Vec<(u32, B3lValues)>>);
+        let outs: Vec<Result<PartOut, LfmExecError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = run
+                .iter()
+                .zip(views)
+                .map(|(&p, (mut recs, mut public))| {
+                    let need = &need;
+                    let ((s, e), _) = parts[p];
+                    scope.spawn(move || -> Result<PartOut, LfmExecError> {
+                        let mut vm = Machine {
+                            memory: MemRef::Shared(mem),
+                            arenas: arenas.clone(),
+                            pieces: pieces.clone(),
+                            caps: caps0.clone(),
+                        };
+                        let mut tap = lean.then(Vec::new);
+                        let mut ran = 0usize;
+                        for i in s..e {
+                            if need[i] & !1 == 0 {
+                                continue;
+                            }
+                            let instr = &program.instrs[i];
+                            let slot = levels.record_row(i);
+                            match instr {
+                                Instr::B3l(_) => {
+                                    let out = hash_one(vm.mem(), instr)?;
+                                    apply_hash_out(
+                                        &mut vm,
+                                        &mut recs,
+                                        tap.as_mut(),
+                                        instr,
+                                        slot,
+                                        &out,
+                                    )?;
+                                }
+                                _ => step(
+                                    &mut vm,
+                                    &mut recs,
+                                    &mut public,
+                                    instr,
+                                    Sink::Slot(slot),
+                                )?,
+                            }
+                            ran += 1;
+                        }
+                        Ok((ran, recs.num_consts, vm.caps, tap))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or(Err(LfmExecError::Internal("a part's thread panicked")))
+                })
+                .collect()
+        });
+        let mut ran = 0usize;
+        for out in outs {
+            let (r, consts, caps, tap) = out?;
+            ran += r;
+            self.records.num_consts += consts;
+            for (tag, words) in caps.into_iter().enumerate() {
+                if words.is_empty() || self.m.caps.get(tag).is_some_and(|c| !c.is_empty()) {
+                    if !words.is_empty() && self.m.caps.get(tag) != Some(&words) {
+                        return Err(LfmExecError::Internal("two cap tables share a tag"));
+                    }
+                    continue;
+                }
+                if self.m.caps.len() <= tag {
+                    self.m.caps.resize_with(tag + 1, Vec::new);
+                }
+                self.m.caps[tag] = words;
+            }
+            if let (Some(main), Some(tap)) = (self.lean_tap.as_mut(), tap) {
+                main.extend(tap);
+            }
+        }
+        self.landed |= deferred;
+        self.deferred = 0;
+        let parts_s = t.elapsed().as_secs_f64();
+        // The instructions after the parts that wait on a group (the tail's), in program order:
+        // every group has landed and run.
+        let ((tail, _), _) = parts[n - 1];
+        for i in tail..program.instrs.len() {
+            if need[i] & !1 == 0 {
+                continue;
+            }
+            let instr = &program.instrs[i];
+            let slot = self.levels.record_row(i);
+            match instr {
+                Instr::B3l(_) => {
+                    let out = hash_one(self.m.mem(), instr)?;
+                    apply_hash_out(
+                        &mut self.m,
+                        &mut self.records,
+                        self.lean_tap.as_mut(),
+                        instr,
+                        slot,
+                        &out,
+                    )?;
+                }
+                _ => step(
+                    &mut self.m,
+                    &mut self.records,
+                    &mut self.public_words,
+                    instr,
+                    Sink::Slot(slot),
+                )?,
+            }
+            ran += 1;
+        }
+        self.ran += ran;
+        self.split.residue += t.elapsed().as_secs_f64();
+        self.split.parts_at_once = Some((run.len(), parts_s, t.elapsed().as_secs_f64()));
+        Ok(())
     }
 
     /// Group `group` has landed with `arenas` (its arenas, in arena order): runs
@@ -2169,7 +2503,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                 let slot = self.levels.record_row(i);
                 match instr {
                     Instr::B3l(_) => {
-                        let out = hash_one(&self.m.memory, instr)?;
+                        let out = hash_one(self.m.mem(), instr)?;
                         apply_hash_out(
                             &mut self.m,
                             &mut self.records,
@@ -2256,6 +2590,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
 
     /// The execution, once every group has landed: [`execute`]'s, word for word.
     pub fn finish(mut self) -> Result<LfmExecution, LfmExecError> {
+        self.run_deferred()?;
         if self.landed != self.groups {
             return Err(LfmExecError::Internal(
                 "a streamed execution finished before every group landed",
@@ -2280,7 +2615,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         Ok(LfmExecution {
             records: self.records,
             public_words: self.public_words,
-            memory: self.m.memory,
+            memory: self.m.take_memory()?,
             split: self.split,
         })
     }
@@ -2381,13 +2716,13 @@ fn run_level(
         computed.clear();
         for &row in rows {
             let instr = &program.instrs[levels.instr_of_row(row)];
-            computed.push(hash_one(&m.memory, instr));
+            computed.push(hash_one(m.mem(), instr));
         }
         // Time the hashes evaluated on this thread as a serial reference for the parallel phase.
         split.serial_hashes += rows.len();
         split.serial_hash_secs += t.elapsed().as_secs_f64();
     } else {
-        compute_level(&m.memory, program, levels, rows, computed);
+        compute_level(m.mem(), program, levels, rows, computed);
         split.parallel_levels += 1;
         split.parallel_hashes += rows.len();
     }
@@ -2444,7 +2779,7 @@ fn apply_hash_out(
     // chip's row: the vector's length is zero until `commit_slots`.
     match (instr, out) {
         (Instr::B3l(op), HashOut::Lean(values, digest)) => {
-            b3l_apply(&mut m.memory, op, digest)?;
+            b3l_apply(m, op, digest)?;
             if let Some(tap) = lean_tap {
                 tap.push((slot, *values));
             }
