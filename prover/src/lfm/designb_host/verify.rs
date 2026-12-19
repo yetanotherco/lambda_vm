@@ -1438,7 +1438,7 @@ fn b3l_values(
         weight: usize,
         words: Vec<(u32, usize)>,
     }
-    let mut body_of: HashMap<*const Body, usize> = HashMap::new();
+    let mut body_of: crate::lfm::builder::WordMap<*const Body, usize> = Default::default();
     let mut plans: Vec<(&Body, Vec<RowCols>)> = Vec::new();
     let mut entry_plan: Vec<usize> = vec![usize::MAX; entries.len()];
     let mut vcols = 0usize;

@@ -691,7 +691,7 @@ fn derive(
     wr.sort_unstable();
     wr.dedup();
     let a_lo = wr.first().copied().unwrap_or(0);
-    let mut ext_map = HashMap::new();
+    let mut ext_map: crate::lfm::builder::WordMap<u64, (u64, u64)> = Default::default();
     let mut ext = Vec::new();
     let mut na = relocate(seg, &wr, a_lo, absolute, &mut ext_map, &mut ext, 0, 0);
     let mut nb = relocate(seg, &wr, a_lo, absolute, &mut ext_map, &mut ext, 1, 2);
@@ -2147,7 +2147,8 @@ struct PieceSums {
 fn piece_sums(b: &Body, c: usize, start: usize, d: usize, eqd: &[FEE]) -> PieceSums {
     let w = b.width[c];
     let mut s0 = vec![FEE::zero(); w];
-    let mut pairs: HashMap<(u32, u32), FEE> = HashMap::new();
+    // Probed per cell and sorted below, so the order is not the hasher's.
+    let mut pairs: crate::lfm::builder::WordMap<(u32, u32), FEE> = Default::default();
     for j in 0..(1usize << d) {
         let row = start + j;
         let e = &eqd[j];

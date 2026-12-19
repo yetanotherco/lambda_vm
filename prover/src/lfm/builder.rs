@@ -241,6 +241,15 @@ impl std::hash::Hasher for WordH {
     fn write_usize(&mut self, v: usize) {
         self.mix(v as u64);
     }
+    #[inline(always)]
+    fn write_u32(&mut self, v: u32) {
+        self.mix(u64::from(v));
+    }
+    #[inline(always)]
+    fn write_u128(&mut self, v: u128) {
+        self.mix(v as u64);
+        self.mix((v >> 64) as u64);
+    }
 }
 
 pub(crate) type WordMap<K, V> = HashMap<K, V, WordState>;
