@@ -132,6 +132,9 @@ pub(super) enum Kind {
     L1Leaf,
     /// Design A11 (PoC): the worker's level-1 leaf shape, sent once its build is committed.
     L1LeafShape,
+    /// Design A14: one piece of the worker's leaf as the join's leg 0 reads it, sent as its
+    /// prove opens the group (before [`Kind::L1Leaf`]).
+    L1LegPiece,
 }
 
 impl Kind {
@@ -172,6 +175,7 @@ impl Kind {
             L1Go,
             L1Leaf,
             L1LeafShape,
+            L1LegPiece,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -190,7 +194,7 @@ impl Kind {
             Self::Assign | Self::Bind | Self::RangeReady | Self::LeafArtifacts => 8 << 20,
             Self::RangeCounts | Self::CompactRangeCounts => 96 << 20,
             Self::StreamClosed | Self::IndexBase => 8,
-            Self::Result | Self::LeafPiece | Self::L1Piece => 16 << 20,
+            Self::Result | Self::LeafPiece | Self::L1Piece | Self::L1LegPiece => 16 << 20,
             Self::L1Receipts | Self::L1Claims => 8 << 20,
             Self::L1Ready | Self::L1Go => 64,
             Self::L1Parts => 128 << 20,

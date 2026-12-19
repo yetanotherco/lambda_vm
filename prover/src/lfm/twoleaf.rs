@@ -439,6 +439,49 @@ pub(crate) fn leaf_designa(
     Ok(made)
 }
 
+/// Design A14 (A/B word `ZF_A14_LEGSTREAM=1`, both processes): the worker streams its leaf's
+/// leg-0 pieces to the coordinator as its prove opens each group, so the join's leg 0 executes
+/// beside the worker's prove instead of after its leaf lands.
+pub(crate) fn legstream_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZF_A14_LEGSTREAM").as_deref() == Ok("1"))
+}
+
+/// Design A14: the worker's leaf proved, each of its leg-0 pieces (the words the join's leg 0
+/// reads, as [`LevelPieces`] makes them for this end's leaf 1) handed to `send` from a thread of
+/// its own as the prove opens its group. The same proof.
+pub(crate) fn prove_leaf_streaming(
+    plan: &WhirBlockPlan,
+    build: &WlfmBuild,
+    filled: super::super::proof::LfmFilled,
+    send: &(dyn Fn(usize, Vec<LfmWord>) + Sync),
+) -> Result<WlfmProof, String> {
+    let child = leaf_child(plan, build);
+    let public = filled.public_words().to_vec();
+    let pieces = LevelPieces::default();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
+    let proof = std::thread::scope(|scope| {
+        let forward = scope.spawn(move || {
+            for (i, words) in rx {
+                send(i, words);
+            }
+        });
+        let proof = super::super::wlfm::prove_wlfm_traces_observed(
+            build,
+            filled,
+            prefix_check(),
+            WlfmProving::Streamed,
+            &|opened| pieces.send(&child, &public, &tx, opened),
+        );
+        drop(tx);
+        let _ = forward.join();
+        proof
+    });
+    let proof = proof.map_err(|e| format!("level 1 (leaf 0): {e}"))?;
+    pieces.finish(1)?;
+    Ok(proof)
+}
+
 /// What the worker hands the coordinator: its leaf's proof and the shape its identity is
 /// rebuilt from (the coordinator checks the rebuilt identity against the one sent).
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -593,6 +636,7 @@ pub(super) fn prove_pair_upper(
     (stream_opts, stream_wrap): (StreamOpts, bool),
 ) -> Result<(Vec<Level>, Vec<WlfmProof>, Vec<TablePoints>), String> {
     let now = || t0.elapsed().as_secs_f64();
+    let a14_in = now();
     // The leaf's program back into the cache, whole.
     if let Some((key, marks, setup, pair_prebuild)) = l1_cached {
         let program = take_whole_program(&mut levels[0].program, &mut times.sizes);
@@ -638,6 +682,7 @@ pub(super) fn prove_pair_upper(
     // announced leaf shape, and streams as the hit's does.
     let early = predicted.is_none();
     let streams = streaming || (early && stream_wrap);
+    eprintln!("A14 UPPER in {a14_in:.3} prove from {:.3}", now());
     let t = std::time::Instant::now();
     let scoped = std::thread::scope(|scope| -> Result<_, String> {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
@@ -752,7 +797,28 @@ pub(super) fn prove_pair_upper(
                     id
                 };
                 drop(shape_tx);
-                let bytes = exchange.peer_leaf()?;
+                // Design A14: the worker's leg-0 pieces as its prove opens them, then its leaf.
+                let leg_streamed = legstream_on();
+                let mut leg_pieces = 0usize;
+                let bytes = if leg_streamed {
+                    loop {
+                        match exchange.peer_leg_piece_or_leaf()? {
+                            super::super::wlfm::PeerLegOrLeaf::Piece(i, words) => {
+                                leg_pieces += 1;
+                                let _ = tx0.send((i, words));
+                            }
+                            super::super::wlfm::PeerLegOrLeaf::Leaf(bytes) => break bytes,
+                        }
+                    }
+                } else {
+                    exchange.peer_leaf()?
+                };
+                if leg_streamed {
+                    eprintln!(
+                        "A14 LEGSTREAM {leg_pieces} leg-0 pieces streamed; leaf in at {:.3}",
+                        now()
+                    );
+                }
                 let n = bytes.len();
                 let (peer_child, peer_proof) = decode_handoff(plan, &bytes)?;
                 drop(bytes);
@@ -763,6 +829,8 @@ pub(super) fn prove_pair_upper(
                             "the worker's leaf is not the one the kept join was made for".into(),
                         );
                     }
+                }
+                if let Some(p) = predicted_ref.filter(|_| !leg_streamed) {
                     let arena = wlfm_leg_arena(&peer_child, &peer_proof)?;
                     let mut start = 0usize;
                     for (i, &end) in p.made.marks[0].iter().enumerate() {
@@ -774,7 +842,7 @@ pub(super) fn prove_pair_upper(
                 if announced != peer_child.artifacts.program_id {
                     return Err("the worker's leaf is not the one its shape announced".into());
                 }
-                if early && stream_wrap {
+                if early && stream_wrap && !leg_streamed {
                     let marks = marks_rx
                         .recv()
                         .map_err(|_| "the early join was never made".to_string())?;
@@ -856,6 +924,7 @@ pub(super) fn prove_pair_upper(
         ))
     });
     let (own, peer_child, peer_proof, streamed, leaf_prove, leaf_end, early_made) = scoped?;
+    let a14_scoped = now();
     times.levels.push(LevelClock {
         execute_from,
         executed,
@@ -864,6 +933,7 @@ pub(super) fn prove_pair_upper(
         end: leaf_end,
     });
     levels[0].build.release_prover_half();
+    let a14_released = now();
     // The join: the kept one, or made here (the first proof of this leaf).
     let t = std::time::Instant::now();
     let hit = predicted.is_some();
@@ -1004,6 +1074,12 @@ pub(super) fn prove_pair_upper(
             let child = child_of_build(plan, &current.build, index);
             let public = filled.public_words().to_vec();
             let pieces = LevelPieces::default();
+            if index == JOIN_LEVEL {
+                eprintln!(
+                    "A14 JOIN scoped {a14_scoped:.3} released {a14_released:.3} level from {level_from:.3} prove from {:.3}",
+                    now()
+                );
+            }
             let t = std::time::Instant::now();
             let budget = LastLevelBudget::raise(current.build.artifacts.prep);
             let proof = super::super::wlfm::prove_wlfm_traces_observed(

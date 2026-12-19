@@ -359,6 +359,27 @@ impl GroupExchange for CoordinatorL1Split<'_> {
         Ok(msg.bytes)
     }
 
+    fn peer_leg_piece_or_leaf(&mut self) -> Result<crate::lfm::wlfm::PeerLegOrLeaf, String> {
+        let plan = self.plan()?;
+        let (kind, bytes) = self.read(&[Kind::L1LegPiece, Kind::L1Leaf])?;
+        if kind == Kind::L1LegPiece {
+            let msg: L1PieceMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
+            if msg.plan != plan {
+                return Err("the worker's leg piece names another plan".into());
+            }
+            let words = msg.words().map_err(|e| e.to_string())?;
+            return Ok(crate::lfm::wlfm::PeerLegOrLeaf::Piece(
+                msg.index as usize,
+                words,
+            ));
+        }
+        let msg: L1LeafMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
+        if msg.plan != plan {
+            return Err("the worker's level-1 leaf names another plan".into());
+        }
+        Ok(crate::lfm::wlfm::PeerLegOrLeaf::Leaf(msg.bytes))
+    }
+
     fn own(&self, groups: usize) -> Vec<usize> {
         (0..groups).filter(|g| !self.worker.contains(g)).collect()
     }

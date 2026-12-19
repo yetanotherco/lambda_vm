@@ -7514,6 +7514,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 }
                 other => (None, other),
             };
+            let a14_validated = now();
             drop(lean_tx);
             let lean = match lean_fill {
                 Some(fill) => {
@@ -7524,6 +7525,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 }
                 None => None,
             };
+            let a14_lean = now();
             // Level 1 filled here, beside the stacks' commit
             // the driver makes at the base's end. Phase B has closed the
             // parts channel, so this final fill can use the global pool.
@@ -7547,6 +7549,10 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     fill_parts_on,
                 );
                 let fill = t.elapsed().as_secs_f64();
+                eprintln!(
+                    "A14 L1 TAIL executed {executed:.3} validated {a14_validated:.3} lean {a14_lean:.3} filled {:.3} (fill {fill:.3})",
+                    now()
+                );
                 Level1Out::Filled {
                     lean_prefilled: filled.lean_prefilled(),
                     fill_split: super::proof::take_fill_split().unwrap_or_default(),
@@ -7627,8 +7633,13 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     }
                     let (settled, settle_secs, trimmed) = settle_base_end(late);
                     activate_levels_memory(&mut levels_memory, settled.map(|c| c.total))?;
+                    let a14_commit = now();
                     let build = commit_level(pre, 1)?;
                     let committed = card_settle_levels("level 1 committed");
+                    eprintln!(
+                        "A14 L1 BUILT builder end {builder_end:.3} commit from {a14_commit:.3} built {:.3}",
+                        now()
+                    );
                     Ok((
                         build,
                         prepare,
@@ -7715,6 +7726,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     times.waves_before_base = waves;
     times.wave_secs_before_base = wave_secs;
     times.execute_tail = (executed - times.base).max(0.0);
+    eprintln!("A14 L1 JOINED at {:.3}", t0.elapsed().as_secs_f64());
     let plan = plan_cell.into_inner().ok_or("no plan")?;
 
     // Level 1's build: its stacks committed on the card at the base's end

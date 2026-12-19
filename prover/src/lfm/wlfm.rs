@@ -4535,6 +4535,14 @@ pub(crate) fn prove_wlfm_traces_split(
 /// does. The exchange only transports: [`prove_split`] places what it
 /// returns, each group once, and checks its own groups' receipts in the
 /// front.
+/// Design A14: what [`GroupExchange::peer_leg_piece_or_leaf`] reads.
+pub(crate) enum PeerLegOrLeaf {
+    /// A leg-0 piece of the peer's leaf: its index (the front 0, group `g` at `g + 1`).
+    Piece(usize, Vec<crate::lfm::LfmWord>),
+    /// The peer's leaf hand-off bytes (after every piece).
+    Leaf(Vec<u8>),
+}
+
 pub(crate) trait GroupExchange: Send {
     /// Design A7 (PoC): the peer's level-1 leaf hand-off bytes (the two-leaf route,
     /// [`crate::lfm::levels::twoleaf`]). The default carries none.
@@ -4545,6 +4553,11 @@ pub(crate) trait GroupExchange: Send {
     /// ([`crate::lfm::levels::twoleaf::encode_shape`]). The default carries none.
     fn peer_leaf_shape(&mut self) -> Result<Vec<u8>, String> {
         Err("this exchange carries no level-1 leaf shape".into())
+    }
+    /// Design A14: the peer's next streamed leg-0 piece (its index and words), or its leaf's
+    /// hand-off bytes once every piece is in. The default carries none.
+    fn peer_leg_piece_or_leaf(&mut self) -> Result<PeerLegOrLeaf, String> {
+        Err("this exchange carries no streamed leg pieces".into())
     }
     /// This process's groups of the level's `groups`, ascending, each once.
     fn own(&self, groups: usize) -> Vec<usize>;
