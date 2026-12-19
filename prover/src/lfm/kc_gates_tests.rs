@@ -138,9 +138,12 @@ fn kc_body_crate_gates() {
         })
         .collect();
     for line in items.iter().map(String::as_str) {
-        // A run of hinted words: as many opaque wires as the count the body passed (the
-        // adapter asserts the length), so nothing but wires flows back. Named exactly, so no
-        // other op may return a sized collection.
+        // The one exception, and it is length-preserving: a run of hinted words is exactly as
+        // many opaque wires as the count the body passed in (the adapter asserts
+        // `len == count`), and that count is the plan's (the shapes and the format, never the
+        // builder or instance data), so the length carries nothing the body did not hold and
+        // nothing but wires flows back. Named exactly, so no other op may return a sized
+        // collection.
         if line == "fn hint_run(&mut self, at: &mut Self::Cursor, count: usize) -> Vec<Self::Ext>" {
             continue;
         }
