@@ -1293,6 +1293,329 @@ fn check_entries<'k>(key: &'k ReleaseKey, es: &[Entry]) -> Result<EntryChecks<'k
     Ok((out, totals, leaves))
 }
 
+/// The B3L chip's rows by leaf, in program order: each leaf's B3L rows at its B3L base word (the
+/// rows of the leaves before it), an entry's first repeat at the rows before it, its stride the
+/// rows of one repeat; refused otherwise. Returns the work in chunks of at most 1,024 repeats
+/// (entry, first repeat, end repeat, the chunk's first row) and the rows in all.
+type B3lChunk = (usize, u64, u64, usize);
+fn b3l_chunks(entries: &[Entry], bodies: &[&Body], w: usize) -> Result<(Vec<B3lChunk>, usize), String> {
+    let c = compiler::chip::B3L;
+    let mut chunks = Vec::new();
+    let mut at = 0u64;
+    for (ei, (e, body)) in entries.iter().zip(bodies).enumerate() {
+        let r = body.rows[c] as usize;
+        if r == 0 {
+            continue;
+        }
+        if body.cst[c].len() != r * w || body.word[c].len() != r * w {
+            return Err(format!(
+                "design B verify: template {:032x}'s B3L cells are not its {r} rows of {w}",
+                e.body
+            ));
+        }
+        let (b, d) = (e.base[super::W_B3 as usize], e.stride[super::W_B3 as usize]);
+        if b != at || (e.count > 1 && d != r as i64) {
+            let i = if b != at {
+                e.first_seg
+            } else {
+                e.first_seg + 1
+            };
+            return Err(format!(
+                "design B verify: leaf {i}'s B3L base {} is not the {} rows before it",
+                if b != at {
+                    b
+                } else {
+                    word_at(e, super::W_B3 as usize, 1)
+                },
+                if b != at { at } else { at + r as u64 }
+            ));
+        }
+        let n = u64::from(e.count);
+        let mut q = 0u64;
+        while q < n {
+            let q1 = (q + 1024).min(n);
+            chunks.push((ei, q, q1, (at + q * r as u64) as usize));
+            q = q1;
+        }
+        at += r as u64 * n;
+    }
+    Ok((chunks, at as usize))
+}
+
+/// ★ The B3L chip's tables (`tables`: (table, first row, real rows), each with weights in
+/// `frame`) at their points, from the leaves' bodies with no row matrix. A B3L cell is its
+/// body's constant, or the constant plus one of the leaf's words; by linearity each table's
+/// column `j` is `Σ_(body, row) cst_j · Σ weight + Σ_(body, row) Σ weight · word_j`: per row,
+/// its weight added once into its (body, inner row)'s weight sum and once times each distinct
+/// word of that inner row (about 5 products a row, not 21), the constants and the words
+/// distributed to their columns once per table at the end. The same sums as the matrix fold
+/// ([`b3l_values_by_rows`], the reference the tests hold it to): the field is exact, the terms
+/// only regrouped. Rows past every table are not counted (as the fold, which reads only the
+/// tables' rows); a table past the chip's `real` rows is refused.
+fn b3l_values(
+    entries: &[Entry],
+    bodies: &[&Body],
+    w: usize,
+    real: usize,
+    tables: &[(usize, usize, usize)],
+    frame: &LevelFrame,
+) -> Result<Vec<(usize, Vec<FEE>)>, String> {
+    let c = compiler::chip::B3L;
+    let (chunks, total) = b3l_chunks(entries, bodies, w)?;
+    if total > real {
+        return Err(format!(
+            "design B verify: the leaves hold {total} B3L rows, past the chip's {real}"
+        ));
+    }
+    for &(t, from, n) in tables {
+        if n == 0 {
+            continue;
+        }
+        if from + n > real {
+            return Err(format!("design B verify: B3L table {t} past the chip's rows"));
+        }
+        let weights = frame.weights[t].as_ref().expect("a digested table's weights");
+        if n > weights.rows() {
+            return Err(format!(
+                "design B verify: B3L table {t}: {:?}",
+                multilinear::Error::VariableCountMismatch {
+                    expected: weights.rows(),
+                    got: n,
+                }
+            ));
+        }
+    }
+    // Each distinct body (by address) its virtual columns: per inner row, one for the row's
+    // weight, then one per distinct word.
+    struct RowCols {
+        weight: usize,
+        words: Vec<(u32, usize)>,
+    }
+    let mut body_of: HashMap<*const Body, usize> = HashMap::new();
+    let mut plans: Vec<(&Body, Vec<RowCols>)> = Vec::new();
+    let mut entry_plan: Vec<usize> = vec![usize::MAX; entries.len()];
+    let mut vcols = 0usize;
+    for (ei, body) in bodies.iter().enumerate() {
+        let r = body.rows[c] as usize;
+        if r == 0 {
+            continue;
+        }
+        let id = *body as *const Body;
+        let p = *body_of.entry(id).or_insert_with(|| {
+            let rows = (0..r)
+                .map(|k| {
+                    let weight = vcols;
+                    vcols += 1;
+                    let mut words: Vec<(u32, usize)> = Vec::new();
+                    for &wd in &body.word[c][k * w..(k + 1) * w] {
+                        if wd != NONE && !words.iter().any(|x| x.0 == wd) {
+                            words.push((wd, vcols));
+                            vcols += 1;
+                        }
+                    }
+                    RowCols { weight, words }
+                })
+                .collect();
+            plans.push((body, rows));
+            plans.len() - 1
+        });
+        entry_plan[ei] = p;
+    }
+    // The tables in row order, for the walk over each chunk's rows.
+    let mut order: Vec<usize> = (0..tables.len()).filter(|&i| tables[i].2 > 0).collect();
+    order.sort_by_key(|&i| tables[i].1);
+    // One table's running sums in one task: the low weights' sums of the current block, the
+    // virtual columns it touched, and the whole sums.
+    struct Acc {
+        block: usize,
+        low: Vec<FEE>,
+        live: Vec<usize>,
+        on: Vec<bool>,
+        sums: Vec<FEE>,
+    }
+    let flush = |acc: &mut Acc, high: &[FEE]| {
+        let h = &high[acc.block];
+        for v in acc.live.drain(..) {
+            acc.sums[v] += h * &acc.low[v];
+            acc.low[v] = FEE::zero();
+            acc.on[v] = false;
+        }
+    };
+    let per_task = chunks
+        .par_iter()
+        .fold(
+            || -> Vec<Option<Acc>> { (0..tables.len()).map(|_| None).collect() },
+            |mut accs, &(ei, q0, q1, row0)| {
+                let (e, (_, rows)) = (&entries[ei], &plans[entry_plan[ei]]);
+                let r = rows.len();
+                let end = row0 + (q1 - q0) as usize * r;
+                let mut oi = order.partition_point(|&i| tables[i].1 + tables[i].2 <= row0);
+                while let Some(&ti) = order.get(oi) {
+                    let (t, from, n) = tables[ti];
+                    if from >= end {
+                        break;
+                    }
+                    oi += 1;
+                    let (lo, hi) = (row0.max(from), end.min(from + n));
+                    if lo >= hi {
+                        continue;
+                    }
+                    let weights = frame.weights[t].as_ref().expect("a digested table's weights");
+                    let (lowbits, high, lw) = weights.parts();
+                    let mask = (1usize << lowbits) - 1;
+                    let acc = accs[ti].get_or_insert_with(|| Acc {
+                        block: 0,
+                        low: vec![FEE::zero(); vcols],
+                        live: Vec::new(),
+                        on: vec![false; vcols],
+                        sums: vec![FEE::zero(); vcols],
+                    });
+                    let off = lo - row0;
+                    let (mut q, mut k) = (q0 + (off / r) as u64, off % r);
+                    for local in lo - from..hi - from {
+                        let block = local >> lowbits;
+                        if block != acc.block {
+                            flush(acc, high);
+                            acc.block = block;
+                        }
+                        let lwt = &lw[local & mask];
+                        let rc = &rows[k];
+                        let v = rc.weight;
+                        if !acc.on[v] {
+                            acc.on[v] = true;
+                            acc.live.push(v);
+                        }
+                        acc.low[v] += lwt.clone();
+                        for &(wd, v) in &rc.words {
+                            let word = word_at(e, wd as usize, q);
+                            if word == 0 {
+                                continue;
+                            }
+                            if !acc.on[v] {
+                                acc.on[v] = true;
+                                acc.live.push(v);
+                            }
+                            acc.low[v] += FE::from(word) * lwt;
+                        }
+                        k += 1;
+                        if k == r {
+                            k = 0;
+                            q += 1;
+                        }
+                    }
+                }
+                accs
+            },
+        )
+        .map(|mut accs| {
+            for (ti, acc) in accs.iter_mut().enumerate() {
+                if let Some(acc) = acc {
+                    let weights = frame.weights[tables[ti].0]
+                        .as_ref()
+                        .expect("a digested table's weights");
+                    flush(acc, weights.parts().1);
+                }
+            }
+            accs.into_iter()
+                .map(|a| a.map(|a| a.sums))
+                .collect::<Vec<Option<Vec<FEE>>>>()
+        })
+        .reduce(
+            || (0..tables.len()).map(|_| None).collect(),
+            |mut a, b| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    match (x.as_mut(), y) {
+                        (Some(x), Some(y)) => {
+                            for (p, q) in x.iter_mut().zip(y) {
+                                *p += q;
+                            }
+                        }
+                        (None, Some(y)) => *x = Some(y),
+                        (_, None) => {}
+                    }
+                }
+                a
+            },
+        );
+    // Each table's columns: the virtual columns distributed by the bodies' cells.
+    Ok(tables
+        .iter()
+        .zip(per_task)
+        .map(|(&(t, _, _), vs)| {
+            let mut sum = vec![FEE::zero(); w];
+            if let Some(vs) = vs {
+                for (body, rows) in &plans {
+                    for (k, rc) in rows.iter().enumerate() {
+                        let weight = &vs[rc.weight];
+                        let cells = k * w..(k + 1) * w;
+                        for ((out, cst), &wd) in sum
+                            .iter_mut()
+                            .zip(&body.cst[c][cells.clone()])
+                            .zip(&body.word[c][cells])
+                        {
+                            if *cst != FE::zero() {
+                                *out += *cst * weight;
+                            }
+                            if wd != NONE {
+                                let v = rc.words.iter().find(|x| x.0 == wd).expect("a row's word").1;
+                                *out += vs[v].clone();
+                            }
+                        }
+                    }
+                }
+            }
+            (t, sum)
+        })
+        .collect())
+}
+
+/// [`b3l_values`] as it was made before: every B3L row filled into a matrix of the chip's width,
+/// each table folded from its rows. The reference.
+#[cfg(test)]
+fn b3l_values_by_rows(
+    entries: &[Entry],
+    bodies: &[&Body],
+    w: usize,
+    real: usize,
+    tables: &[(usize, usize, usize)],
+    frame: &LevelFrame,
+) -> Result<Vec<(usize, Vec<FEE>)>, String> {
+    let c = compiler::chip::B3L;
+    let (chunks, _) = b3l_chunks(entries, bodies, w)?;
+    let mut data = vec![FE::zero(); real * w];
+    for (ei, q0, q1, row0) in chunks {
+        let (e, body) = (&entries[ei], bodies[ei]);
+        let cells = body.cst[c].len();
+        let out = &mut data[row0 * w..row0 * w + (q1 - q0) as usize * cells];
+        for (q, out) in (q0..q1).zip(out.chunks_exact_mut(cells)) {
+            for ((o, cst), wd) in out.iter_mut().zip(&body.cst[c]).zip(&body.word[c]) {
+                *o = if *wd == NONE {
+                    *cst
+                } else {
+                    *cst + FE::from(word_at(e, *wd as usize, q))
+                };
+            }
+        }
+    }
+    tables
+        .iter()
+        .map(|&(t, from, n)| {
+            let weights = frame.weights[t].as_ref().expect("a digested table's weights");
+            let mut sum = vec![FEE::zero(); w];
+            if n == 0 {
+                return Ok((t, sum));
+            }
+            let rows = data
+                .get(from * w..(from + n) * w)
+                .ok_or_else(|| format!("design B verify: B3L table {t} past the chip's rows"))?;
+            weights
+                .fold_rows(0, rows, w, &mut sum)
+                .map_err(|e| format!("design B verify: B3L table {t}: {e:?}"))?;
+            Ok((t, sum))
+        })
+        .collect()
+}
+
 /// ★ Level 1's digested values from the key and `sched`: for each table of `tables` (the
 /// level's tables with instruction columns, `(table, height, count)` in table order), its
 /// columns at its point (`points`, in the same order). `a` and `rows` are the level's shape
@@ -1549,14 +1872,6 @@ pub(crate) fn level1_values(
     let t = std::time::Instant::now();
     if !super::B3L_PAGED && rows.real[chip::B3L] > 0 {
         let c = chip::B3L;
-        let w = rows.width[c];
-        let mut data = vec![FE::zero(); rows.real[c] * w];
-        // Each leaf's B3L rows at its B3L base word (the rows of the leaves before it): an
-        // entry's first repeat at the rows before it, its stride the rows of one repeat; filled
-        // in chunks of repeats.
-        let mut slices: Vec<(usize, u64, u64, &mut [FE])> = Vec::new();
-        let mut rest: &mut [FE] = &mut data;
-        let mut at = 0u64;
         // The leaves holding B3L rows, in program order: under the units each unit's runs at its
         // interface ([`units_b3l`]), else the entries.
         let b3_owned: Vec<Entry>;
@@ -1567,8 +1882,7 @@ pub(crate) fn level1_values(
                 &b3_owned
             }
         };
-        let entries = b3_entries;
-        let bodies: Vec<&Body> = entries
+        let bodies: Vec<&Body> = b3_entries
             .iter()
             .map(|e| {
                 key.rom
@@ -1577,53 +1891,7 @@ pub(crate) fn level1_values(
                     .ok_or_else(|| format!("design B verify: template {:032x} not held", e.body))
             })
             .collect::<Result<_, String>>()?;
-        for (ei, (e, body)) in entries.iter().zip(&bodies).enumerate() {
-            let r = body.rows[c] as usize;
-            if r == 0 {
-                continue;
-            }
-            let (b, d) = (e.base[super::W_B3 as usize], e.stride[super::W_B3 as usize]);
-            if b != at || (e.count > 1 && d != r as i64) {
-                let i = if b != at {
-                    e.first_seg
-                } else {
-                    e.first_seg + 1
-                };
-                return Err(format!(
-                    "design B verify: leaf {i}'s B3L base {} is not the {} rows before it",
-                    if b != at {
-                        b
-                    } else {
-                        word_at(e, super::W_B3 as usize, 1)
-                    },
-                    if b != at { at } else { at + r as u64 }
-                ));
-            }
-            let n = u64::from(e.count);
-            let mut q = 0u64;
-            while q < n {
-                let q1 = (q + 1024).min(n);
-                let (s, tail) = rest.split_at_mut((q1 - q) as usize * r * w);
-                slices.push((ei, q, q1, s));
-                rest = tail;
-                q = q1;
-            }
-            at += r as u64 * n;
-        }
-        slices.into_par_iter().for_each(|(ei, q0, q1, s)| {
-            let (e, body) = (&entries[ei], bodies[ei]);
-            let cells = body.cst[c].len();
-            for (q, out) in (q0..q1).zip(s.chunks_exact_mut(cells)) {
-                for ((o, cst), wd) in out.iter_mut().zip(&body.cst[c]).zip(&body.word[c]) {
-                    *o = if *wd == NONE {
-                        *cst
-                    } else {
-                        *cst + FE::from(word_at(e, *wd as usize, q))
-                    };
-                }
-            }
-        });
-        let b3l: Vec<(usize, Vec<FEE>)> = trows
+        let b3_tables: Vec<(usize, usize, usize)> = trows
             .iter()
             .enumerate()
             .filter_map(|(t, tr)| match tr.source {
@@ -1632,26 +1900,15 @@ pub(crate) fn level1_values(
                 }
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map(|(t, from, real)| {
-                let weights = frame.weights[t]
-                    .as_ref()
-                    .expect("a digested table's weights");
-                let mut sum = vec![FEE::zero(); w];
-                if real == 0 {
-                    // A table past the chip's last real row (the tier's padding table).
-                    return Ok((t, sum));
-                }
-                let rows = data.get(from * w..(from + real) * w).ok_or_else(|| {
-                    format!("design B verify: B3L table {t} past the chip's rows")
-                })?;
-                weights
-                    .fold_rows(0, rows, w, &mut sum)
-                    .map_err(|e| format!("design B verify: B3L table {t}: {e:?}"))?;
-                Ok((t, sum))
-            })
-            .collect::<Result<_, String>>()?;
+            .collect();
+        let b3l = b3l_values(
+            b3_entries,
+            &bodies,
+            rows.width[c],
+            rows.real[c],
+            &b3_tables,
+            &frame,
+        )?;
         for (t, v) in b3l {
             values[point_of[t].expect("a digested table")] = Some(v);
         }
@@ -1704,6 +1961,125 @@ mod tests {
             n_instrs: 1,
             label: "test",
         }
+    }
+
+    /// ★ The B3L tables folded with no row matrix are the matrix fold's: random leaves of
+    /// four B3L bodies (one row and three, words shared between cells and cells with a constant
+    /// and a word, zero words), repeated and strided, over tables cut inside a repeat and inside
+    /// a body, under heights below, at and above the low table's 2^12 rows, one table past the
+    /// last row (zero) and one with no rows.
+    #[test]
+    fn b3l_without_the_row_matrix_is_the_matrix_fold() {
+        use super::super::super::wlfm::TableRows;
+        let c = compiler::chip::B3L;
+        let w = 21usize;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // A body of `r` B3L rows: each cell a constant, a word (of 1..5) or both.
+        let mut b3_body = |r: usize, n_words: u32| -> Body {
+            let mut b = body(&[], n_words);
+            b.rows = [0; NUM_CHIPS];
+            b.rows[c] = r as u32;
+            b.width[c] = w;
+            for _ in 0..r * w {
+                let (cst, wd) = match rng() % 4 {
+                    0 => (0, NONE),
+                    1 => (rng() % 1000, NONE),
+                    2 => (0, 1 + (rng() % (u64::from(n_words) - 1)) as u32),
+                    _ => (rng() % 50, 1 + (rng() % (u64::from(n_words) - 1)) as u32),
+                };
+                b.cst[c].push(FE::from(cst));
+                b.word[c].push(wd);
+            }
+            b
+        };
+        let bodies_owned = [b3_body(1, 4), b3_body(3, 6), b3_body(2, 3), b3_body(1, 2)];
+        let mut rng = {
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+            move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            }
+        };
+        let mut entries = Vec::new();
+        let mut bodies: Vec<&Body> = Vec::new();
+        let mut at = 0u64;
+        while at < 9000 {
+            let bi = (rng() % 4) as usize;
+            let body = &bodies_owned[bi];
+            let r = u64::from(body.rows[c]);
+            let count = 1 + (rng() % 40) as u32;
+            let n = body.n_words as usize;
+            // Every repeat's word at or above zero: bases from 200, strides in -3..=3, 40
+            // repeats at most.
+            let mut base: Vec<u64> = (0..n).map(|_| 200 + rng() % 3_000_000).collect();
+            let mut stride: Vec<i64> = (0..n).map(|_| (rng() % 7) as i64 - 3).collect();
+            if rng() % 5 == 0 {
+                base[n - 1] = 0;
+                stride[n - 1] = 0;
+            }
+            base[super::super::W_B3 as usize] = at;
+            stride[super::super::W_B3 as usize] = r as i64;
+            entries.push(Entry {
+                body: bi as u128,
+                first_seg: entries.len(),
+                count,
+                seg_stride: 1,
+                base,
+                stride,
+            });
+            bodies.push(body);
+            at += r * u64::from(count);
+        }
+        let real = at as usize;
+        let cuts = [
+            (0usize, 3usize, 2usize),
+            (3, 4093, 12),
+            (4096, 4100, 13),
+            (8196, real - 8196 - 5, 10),
+            (real, 0, 2),
+        ];
+        let mut trows = Vec::new();
+        let mut tables = Vec::new();
+        let mut points = Vec::new();
+        for (t, &(from, n, vars)) in cuts.iter().enumerate() {
+            let vars = vars.max((n.max(1)).next_power_of_two().trailing_zeros() as usize);
+            trows.push(TableRows {
+                source: TableSource::Chip { chip: c, from, real: n },
+                width: w,
+                padded: 1 << vars,
+            });
+            points.push(
+                (0..vars)
+                    .map(|_| FEE::new([FE::from(rng()), FE::from(rng()), FE::from(rng())]))
+                    .collect::<Vec<FEE>>(),
+            );
+            tables.push((t, from, n));
+        }
+        let mut totals = [0usize; NUM_CHIPS];
+        totals[c] = real;
+        let counts = vec![w; trows.len()];
+        let frame = LevelFrame::new(trows, &counts, &points, totals, false).unwrap();
+        let new = b3l_values(&entries, &bodies, w, real, &tables, &frame).unwrap();
+        let old = b3l_values_by_rows(&entries, &bodies, w, real, &tables, &frame).unwrap();
+        assert_eq!(new.len(), old.len());
+        for ((t, a), (u, b)) in new.iter().zip(&old) {
+            assert_eq!(t, u);
+            assert_eq!(a, b, "B3L table {t}");
+        }
+        assert!(new[0].1.iter().any(|v| *v != FEE::zero()));
+        // A leaf whose B3L base is not the rows before it is refused by both.
+        let mut bad = entries.clone();
+        bad[1].base[super::super::W_B3 as usize] += 1;
+        assert!(b3l_values(&bad, &bodies, w, real, &tables, &frame).is_err());
+        assert!(b3l_values_by_rows(&bad, &bodies, w, real, &tables, &frame).is_err());
     }
 
     const W: u128 = 1; // writes base + 0, base + 1

@@ -418,6 +418,13 @@ impl<E: IsField> PointWeights<E> {
         self.eq_high.len() << self.low
     }
 
+    /// The split behind [`Self::weight`]: row `j`'s weight is
+    /// `high[j >> low] · low_table[j & (2^low - 1)]`, as `(low, high, low_table)`.
+    /// For closed forms of structured columns (sums by block of `2^low` rows).
+    pub fn parts(&self) -> (usize, &[FieldElement<E>], &[FieldElement<E>]) {
+        (self.low, &self.eq_high, &self.eq_low)
+    }
+
     /// Row `j`'s weight, zero past the table's last row.
     pub fn weight(&self, j: usize) -> FieldElement<E> {
         match self.eq_high.get(j >> self.low) {
