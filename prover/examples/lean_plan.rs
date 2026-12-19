@@ -524,12 +524,23 @@ fn main() {
             )
             .expect("a verifier key");
             let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            if args.len() < 6 {
+                eprintln!("rangetier: no range proof given");
+                std::process::exit(2);
+            }
             let proofs: Vec<Vec<u8>> = args[5..]
                 .iter()
-                .map(|p| std::fs::read(p).expect("a range proof reads"))
+                .map(|p| {
+                    std::fs::read(p).unwrap_or_else(|e| {
+                        eprintln!("rangetier: the range proof {p}: {e}");
+                        std::process::exit(2)
+                    })
+                })
                 .collect();
-            let (out, lines) =
-                lean_plan::range_tier_build(&elf, &proofs, &vk).expect("the range tier file");
+            let (out, lines) = lean_plan::range_tier_build(&elf, &proofs, &vk).unwrap_or_else(|e| {
+                eprintln!("rangetier: {e}");
+                std::process::exit(1)
+            });
             for (p, l) in args[5..].iter().zip(&lines) {
                 println!("RANGETIER {p} {l}");
             }
