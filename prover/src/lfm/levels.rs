@@ -5800,7 +5800,10 @@ pub(crate) fn tier_chain_from(
         + super::wlfm_leg::DIGEST_PUBLIC_WORDS
         + super::designb_tier::ID_WORDS;
     let l1 = super::designb_tier::level1_tier(&child.artifacts);
-    eprintln!("TIER CHAINS level {first}: {}", chain_census(&child.artifacts)?);
+    eprintln!(
+        "TIER CHAINS level {first}: {}",
+        chain_census(&child.artifacts)?
+    );
     let mut upper_ids = Vec::new();
     // The level below the current one (feature `tier-eval`: the entry states it).
     let mut below: Option<WlfmArtifacts> = None;

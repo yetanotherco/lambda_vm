@@ -1966,7 +1966,8 @@ fn check_range_compression(
         // level rebuilt from its entry (or, under `tier-eval`, derived from it).
         if super::designb_tier::TIER_KEY {
             let leaves = map.num_leaves();
-            let join_child = range_wrap_child(&plan, &artifacts, range_tier_words(&plan, leaves, 2));
+            let join_child =
+                range_wrap_child(&plan, &artifacts, range_tier_words(&plan, leaves, 2));
             if let Some((out, chain)) = tier_build {
                 if artifacts.prep != WlfmPrep::Digested {
                     return Err("the range join is the last level: no tier chain above it".into());
@@ -2061,7 +2062,8 @@ fn check_range_compression(
             let points = remaining
                 .next()
                 .ok_or_else(|| format!("the range file has no points for level {index}"))?;
-            let child = range_wrap_child(&plan, &artifacts, plan.top_layout().total() + digests.len());
+            let child =
+                range_wrap_child(&plan, &artifacts, plan.top_layout().total() + digests.len());
             let expanded = expand_group_points(&artifacts, points)?;
             digests.extend(derive_digest_words(&artifacts, &expanded)?);
             drop(artifacts);
