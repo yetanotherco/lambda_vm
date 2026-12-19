@@ -3,7 +3,7 @@
 # process pair per arm; then every proof verified (CPU, cards idle): ordinary by `verify`, two-leaf arms against the
 # fixed key of their (block, cut share), derived once per pair under keys/<share>/ (keys/72 is A12's, so an A13 proof
 # is checked against a key no A13 code made).
-# Env: EXPECT_HEAD, TAG, ARMS, ARMENV_<arm> (extra words), ARMCLI_<arm> (cli path), ARMPCT_<arm> (share, default 72).
+# Env: EXPECT_HEAD, TAG, ARMS, ARMENV_<arm> (extra words), ARMCLI_<arm> (cli path), ARMPCT_<arm> (share, default 66).
 set -uo pipefail
 W=/root/zf/designA13
 export VERIFY=0 RAYON=${RAYON:-120}
@@ -25,6 +25,6 @@ done
     done; wait
   done )
 specs=()
-for a in $ARMS; do case $a in ordinary*) continue;; esac; p=ARMPCT_$a; specs+=("$O/$a:${!p:-72}"); done
+for a in $ARMS; do case $a in ordinary*) continue;; esac; p=ARMPCT_$a; specs+=("$O/$a:${!p:-66}"); done
 [ ${#specs[@]} -gt 0 ] && bash $W/wt/thoughts/zf/box/designa13-verifyall.sh $CLI 12 "${specs[@]}"
 echo "VERDICT: designA13 fleet $TAG done $(date -u +%T)"

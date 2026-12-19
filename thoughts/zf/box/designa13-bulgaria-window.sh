@@ -17,6 +17,6 @@ apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -c . || 
 echo "APPS after pause: $apps"
 [ "$apps" -eq 0 ] || { echo "VERDICT: cards not idle after pause"; exit 9; }
 echo "designA13 $(date -u +%FT%TZ) cards 0+1 (lead window: resident series)" > /root/zf/BUSY-designA13
-cd $W && SHA=${SHA:?} CLI_SHA256=${CLI_SHA256:?} PCT=${PCT:-66} TAG=${TAG:-res} timeout 900 bash $W/designa13-bulgaria-res.sh
+cd $W && SHA=${SHA:?} CLI_SHA256=${CLI_SHA256:?} PCT=${PCT:-66} TAG=${TAG:-res} timeout ${LIMIT:-900} bash $W/designa13-bulgaria-res.sh
 echo "SERIES rc=$?"
 grep -h "oom" /sys/fs/cgroup/memory.events 2>/dev/null | tr '\n' ' '; echo

@@ -39,11 +39,16 @@ arm() { # $1 tag, $2 fixed word or none, $3 env words
 }
 echo "START $(date -u +%T) threads $T rayon $RAYON_NUM_THREADS"
 idle
-arm ordinary none ""
-arm designA require "$TLB"
-arm ordinary2 none ""
-arm designA2 require "$TLB"
-for a in ordinary designA ordinary2 designA2; do
+# ARMS (default "ordinary designA ordinary2 designA2"): an arm named ordinary* proves without --fixed; any other is
+# design A at share ARMPCT_<arm> (default PCT) with extra words ARMENV_<arm>.
+ARMS=${ARMS:-ordinary designA ordinary2 designA2}
+for a in $ARMS; do
+  case $a in
+    ordinary*) arm $a none "";;
+    *) p=ARMPCT_$a; e=ARMENV_$a; arm $a require "$TLB ZF_A7_LEFT_PCT=${!p:-${PCT:-66}} ${!e:-}";;
+  esac
+done
+for a in $ARMS; do
   echo "$a sum: $(grep -a -o '^BLOCK SERIES [0-9]*/6: [^ ]* · levels [0-9.]*' $O/$a/coord.log | awk '{s+=$NF; n++} END{printf "%.2f over %d", s, n}')"
 done
 echo "VERDICT: designA13 bulgaria resident done $(date -u +%T)"

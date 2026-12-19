@@ -41,15 +41,16 @@ pub(crate) fn cuts(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
 fn balanced_cut(weights: Vec<u64>) -> usize {
     let n = weights.len();
     let total: u64 = weights.iter().sum();
-    // PoC (`ZF_A7_LEFT_PCT`, default 72): leaf 0's (the worker's) target share of the estimated
-    // costs. Read by the prover and the key's derivation alike. Design A11, Box B, 13 first-visit
-    // blocks: 50 / 60 / 66 / 72 / 78 = 1.43 / 1.38 / 1.34 / 1.32 / 1.36x ordinary (the worker's
-    // leaf lands at a nearly fixed time; the coordinator's leaf 1 shrinks with the share).
+    // PoC (`ZF_A7_LEFT_PCT`, default 66): leaf 0's (the worker's) target share of the estimated
+    // costs. Read by the prover and the key's derivation alike, so a key parameter. Design A11,
+    // Box B, 13 first-visit blocks: 50 / 60 / 66 / 72 / 78 = 1.43 / 1.38 / 1.34 / 1.32 / 1.36x
+    // ordinary. Design A13 (parts executed at once): Bulgaria (the live 2x class, 6 blocks, two
+    // runs each) 72 / 66 / 60 = 1.21-1.22 / 1.175-1.18 / 1.17-1.18x; Box B 66 = 72 within noise.
     let pct: u64 = std::env::var("ZF_A7_LEFT_PCT")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|p| (1..100).contains(p))
-        .unwrap_or(72);
+        .unwrap_or(66);
     let mut best = (u64::MAX, 1);
     let mut prefix = 0u64;
     for k in 1..n {
