@@ -1466,11 +1466,11 @@ mod kc_port_tests {
                         };
                     }
                 }
-                for k in 1..4 {
+                for (k, &hk) in h.iter().enumerate().take(4).skip(1) {
                     let _ = if legacy {
-                        legacy_tr::split_half(&mut b, h[k], k)
+                        legacy_tr::split_half(&mut b, hk, k)
                     } else {
-                        split_half(&mut b, h[k], k)
+                        split_half(&mut b, hk, k)
                     };
                 }
                 if legacy {
