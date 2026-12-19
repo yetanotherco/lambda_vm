@@ -1153,6 +1153,45 @@ impl WhirBlockPlan {
         }
     }
 
+    /// The preprocessed legs of a decoded key: each table's from its keyed route (tag 4: none,
+    /// LOCAL_BYTES or the CPU timestamp; any other route, or a LOCAL_BYTES table off its height, is
+    /// refused) over its rebuilt layout's slots and factor list.
+    pub(crate) fn kc_legs_from_key(
+        d: &KcDecodedIn,
+        rebuilt: &Shapes<'_>,
+        shapes: &[TableShape<'_>],
+    ) -> Result<Vec<kc_body::pre::Leg>, String> {
+        use kc_body::pre::Leg;
+        let targets = |t: usize, columns: usize| {
+            super::super::whir_epoch::preprocessed_targets(
+                rebuilt.layouts[t].slot_of(),
+                shapes[t].kinds,
+                columns,
+            )
+        };
+        d.head
+            .tables
+            .iter()
+            .enumerate()
+            .map(|(t, (kind, _, route))| match *route {
+                r if r == RouteTag::None.byte() => Ok(Leg::None),
+                r if r == RouteTag::LocalBytes.byte()
+                    && shapes[t].num_vars == crate::tables::local_bytes::LOG_ROWS =>
+                {
+                    Ok(Leg::LocalBytes {
+                        log_rows: crate::tables::local_bytes::LOG_ROWS,
+                        targets: targets(t, crate::tables::local_bytes::NUM_PRECOMPUTED_COLS),
+                    })
+                }
+                r if r == RouteTag::Timestamp.byte() => Ok(Leg::Timestamp {
+                    stride: crate::tables::cpu::TIMESTAMP_STRIDE,
+                    target: targets(t, crate::tables::cpu::NUM_PRECOMPUTED_COLS)[0],
+                }),
+                r => Err(format!("table {t} ({kind}): a keyed route {r} outside replay")),
+            })
+            .collect()
+    }
+
     /// Test only: group `g`'s stacked layout, digest words, ladder capacity and table count, as the
     /// K / C arm reads them off the plan (what its key's head must decode to).
     pub(crate) fn kc_head_expect(

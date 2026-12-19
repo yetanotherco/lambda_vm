@@ -10299,17 +10299,7 @@ impl KcRows {
         };
         let fixed = shapes
             .iter()
-            .map(|shape| {
-                shape
-                    .ir
-                    .steps_as_ops()
-                    .iter()
-                    .filter_map(|op| match op {
-                        multilinear::program::Op::Fixed(v) => Some(row(v)),
-                        _ => None,
-                    })
-                    .collect()
-            })
+            .map(|shape| shape.ir.fixed_values().map(&row).collect())
             .collect();
         let (global, local) = classes.map_or((Vec::new(), Vec::new()), |c| {
             (
@@ -10557,6 +10547,12 @@ fn emit_kc_group(
     let planning = cfg.planning;
     let Some(legs) = super::whir_batch::segment_legs(true, plans, slots, shapes) else {
         return Ok(None);
+    };
+    // Test only: the decoded arm's legs from its keyed routes over its rebuilt tables.
+    #[cfg(all(test, feature = "parallel"))]
+    let legs = match (&decoded, &rebuilt) {
+        (Some(d), Some(o)) => WhirBlockPlan::kc_legs_from_key(d, o, shapes)?,
+        _ => legs,
     };
     let ladder_len = shapes
         .iter()

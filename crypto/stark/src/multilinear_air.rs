@@ -994,6 +994,15 @@ where
             .collect()
     }
 
+    /// The DAG's constants (its `Fixed` steps' values) in step order, without
+    /// building the program form [`steps_as_ops`](Self::steps_as_ops) builds.
+    pub fn fixed_values(&self) -> impl Iterator<Item = &FieldElement<E>> + '_ {
+        self.steps.iter().filter_map(|step| match step {
+            Step::Fixed(c) => Some(c),
+            _ => None,
+        })
+    }
+
     /// Each batched root's step index, in `roots` order — the steps
     /// [`combine`](Self::combine) reads out of the DAG.
     pub fn root_steps(&self) -> &[u32] {
