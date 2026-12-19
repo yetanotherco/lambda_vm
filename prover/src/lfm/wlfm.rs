@@ -3482,14 +3482,26 @@ pub(crate) fn prepare_wlfm_built(
     } else {
         // Table-parallel on the caller's pool (level 1's program pool): each
         // table's columns made as on one thread, the tables in their order.
-        // The same columns, cell for cell.
+        // The same columns, cell for cell. Design A13: under
+        // [`set_columns_on_pool`] (a two-leaf worker's leaf, its base done) each table's
+        // columns on the whole pool too, so the largest table is not one thread's.
         use rayon::prelude::*;
+        let whole = COLUMNS_ON_POOL.with(std::cell::Cell::get);
         groups
             .par_iter()
             .zip(&counts)
             .enumerate()
             .filter(|&(_, (_, &count))| count > 0)
-            .map(|(table, (group, _))| (table, group.columns(tiled)))
+            .map(|(table, (group, _))| {
+                (
+                    table,
+                    if whole {
+                        group.columns_on_pool(tiled)
+                    } else {
+                        group.columns(tiled)
+                    },
+                )
+            })
             .collect()
     };
     let columns_secs = columns_from.elapsed().as_secs_f64();
@@ -7156,6 +7168,17 @@ pub fn overlap_next_columns() -> bool {
 /// table, one column, at a time. The same columns. Off by default (and for any
 /// word but `1`); read once a process.
 pub const PREPARE_PAR_ENV: &str = "LAMBDA_VM_LEVELS_PREPARE_PAR";
+
+thread_local! {
+    static COLUMNS_ON_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Design A13: while set on this thread, a build's table-parallel columns are made with each
+/// table's on the whole pool as well ([`PrepTable::columns_on_pool`]): the same columns. For a
+/// two-leaf worker's leaf, whose base has ended when its program comes.
+pub(crate) fn set_columns_on_pool(on: bool) {
+    COLUMNS_ON_POOL.with(|c| c.set(on));
+}
 
 /// Whether [`PREPARE_PAR_ENV`] is on.
 pub fn prepare_par() -> bool {
