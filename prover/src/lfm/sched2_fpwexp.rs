@@ -268,6 +268,36 @@ fn fpwexp_census() {
         };
         let groups = plan.s2_groups_of(PartsOf::Closed).expect("groups");
         let classes = plan.group_classes_of(&groups);
+        // FP_PIECE_LIB (test switch): every F / W / P group's live piece calls, each its exact
+        // key, appended to the file (the harness's KC_PIECE_LIB library, from statements).
+        if let Ok(path) = std::env::var("FP_PIECE_LIB") {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .expect("FP_PIECE_LIB file");
+            let (mut n, mut units) = (0usize, 0usize);
+            for (&g, &c) in groups.iter().zip(&classes) {
+                if !matches!(c, 'F' | 'W' | 'P') {
+                    continue;
+                }
+                let Ok(pc) = piece_cut(&plan, table, g, PIECE_LABELS, true, false) else {
+                    continue;
+                };
+                units += 1;
+                for (si, key) in pc.keys.iter().enumerate() {
+                    if let Some(k) = key {
+                        let sp = pc.spans[si];
+                        let hex: String = k.iter().map(|x| format!("{x:02x}")).collect();
+                        writeln!(f, "{hex} {} {}", sp.2, sp.1 - sp.0).expect("write");
+                        n += 1;
+                    }
+                }
+            }
+            println!("FP {block}: PIECE LIB {n} live calls over {units} F / W / P units");
+            SHAPES.with(|s| s.set(None));
+            continue;
+        }
         // The front once (its release constants name the absolute cells), then each F / W / P
         // group on a fresh builder after it.
         let (absolute, blind) = if segs {
@@ -692,6 +722,12 @@ pub(super) fn hybrid(
         );
     }
     let widths: &[usize] = &body_w;
+    piece_lib_load();
+    // KC_PIECE_TRAIN=rest (test switch): every job but the held-out blocks trains the library
+    // (the piece arm below); with KC_PIECE_LIB_OUT its keys are also written out.
+    if piece_rest() && !PIECE_HELD.contains(&block) && std::env::var("KC_PIECE_LIB_OUT").is_ok() {
+        piece_train(block, plan, table, flats, parts);
+    }
     let elf = std::fs::read(elf_path).expect("elf");
     let bytes = std::fs::read(proof).expect("proof file");
     let (comp, file) = BlockLevelsFile::from_published(&bytes, None).expect("a one-card file");
@@ -848,8 +884,12 @@ pub(super) fn hybrid(
     // KC_PIECE=1: spans from the scope marks (the oracle cut); KC_PIECE=2: the live piece calls
     // (the builder's itemized calls, keyed by their exact lookup keys) plus the hint calls.
     let piece_mode = std::env::var("KC_PIECE").unwrap_or_default();
-    let piece_on = piece_mode == "1" || piece_mode == "2";
-    let live = piece_mode == "2";
+    // KC_PIECE=3: as 2, and each unit's v3 cut (boundary marks at the shift claims) checked
+    // against the v2 cut split at those calls' edges; the instructions it recovers counted.
+    let piece_on = matches!(piece_mode.as_str(), "1" | "2" | "3");
+    let live = matches!(piece_mode.as_str(), "2" | "3");
+    let v3 = piece_mode == "3";
+    let (mut v3_calls, mut v3_differ, mut v3_rec) = (0usize, 0usize, 0usize);
     let mut live_bodies: HashMap<[u8; 32], Vec<u128>> = HashMap::new();
     let (mut live_splits, mut live_calls, mut live_partial) = (0usize, 0usize, 0usize);
     let mut plist: Vec<Item> = Vec::new();
@@ -860,7 +900,11 @@ pub(super) fn hybrid(
         let pcls0 = plan.leaf_classes_for_test();
         let groups = plan.s2_groups_of(PartsOf::Closed).expect("groups");
         assert_eq!(groups.len(), parts.groups.len(), "one walk part a group");
-        let train = PIECE_TRAIN.contains(&block);
+        let train = if piece_rest() {
+            !PIECE_HELD.contains(&block)
+        } else {
+            PIECE_TRAIN.contains(&block)
+        };
         let mut piece_t: HashMap<[u8; 32], usize> = HashMap::new();
         let mut body_t: HashMap<u128, usize> = HashMap::new();
         let mut p_units: Vec<(usize, Vec<GCall>, Vec<u8>, Vec<[u8; 32]>)> = Vec::new();
@@ -885,7 +929,7 @@ pub(super) fn hybrid(
                 continue;
             }
             let fl = &flats[u + 1];
-            let pc = match piece_cut(plan, table, groups[u], PIECE_LABELS, live) {
+            let pc = match piece_cut(plan, table, groups[u], PIECE_LABELS, live, false) {
                 Ok(pc) => pc,
                 Err(e) => {
                     println!("KC {block} PIECE: unit {u} ({cls}) cut failed: {e}: greedy items");
@@ -901,6 +945,46 @@ pub(super) fn hybrid(
                 );
                 skipped += 1;
                 continue;
+            }
+            if v3 {
+                let pc3 = piece_cut(plan, table, groups[u], PIECE_LABELS, true, true)
+                    .expect("the v3 cut");
+                let n = pc.instrs;
+                let mut want: std::collections::BTreeSet<usize> =
+                    pc.leaves.iter().map(|l| l.0).collect();
+                want.insert(n);
+                for (si, sp) in pc.spans.iter().enumerate() {
+                    if !crate::lfm::builder::kc_piece::BOUNDARY.contains(&sp.2) {
+                        continue;
+                    }
+                    let Some(key) = pc.keys[si] else { continue };
+                    v3_calls += 1;
+                    want.insert(sp.0);
+                    want.insert(sp.1);
+                    // A training block's boundary calls join the library (under v2 they own no
+                    // leaf, so the leaf loop never trains them).
+                    let known = {
+                        let mut lib = PIECE_LIB.lock().unwrap();
+                        if train {
+                            let en = lib.entry(key).or_insert((sp.2, 0, 0));
+                            en.1 += 1;
+                            en.2 += (sp.1 - sp.0) as u64;
+                        }
+                        lib.contains_key(&key)
+                    };
+                    if !known {
+                        continue;
+                    }
+                    for (x, l) in pc.leaves.iter().enumerate() {
+                        if pc.of[x].is_none() && l.0 < sp.1 && l.1 > sp.0 {
+                            v3_rec += l.1.min(sp.1) - l.0.max(sp.0);
+                        }
+                    }
+                }
+                let mut got: std::collections::BTreeSet<usize> =
+                    pc3.leaves.iter().map(|l| l.0).collect();
+                got.insert(pc3.instrs);
+                v3_differ += want.symmetric_difference(&got).count();
             }
             emit_ms += pc.emit_ms;
             all_leaves += fl.len();
@@ -1232,6 +1316,14 @@ pub(super) fn hybrid(
         println!(
             "KC {block} PIECE: glue + miss leaves {glue_leaves} of {all_leaves} F / W / P leaves"
         );
+        if v3 {
+            println!(
+                "KC {block} PIECE V3: {v3_calls} boundary calls; the v3 cut vs the v2 cut split at their edges: {v3_differ} leaf boundaries differ; the v3 cut gives the calls {v3_rec} glue instructions ({:.2} %): COVERAGE v2 {:.2} % -> v3 {:.2} %",
+                pct(v3_rec),
+                pct(h),
+                pct(h + v3_rec)
+            );
+        }
         if live {
             println!(
                 "KC {block} PIECE LIVE: {live_calls} live piece calls over {} exact keys, KEY SPLITS {live_splits} (calls of one key holding other leaves); {live_partial} leaves straddle a call's edge (glue)",
@@ -1681,6 +1773,130 @@ const PBIT: u32 = 1 << 28;
 /// The library's blocks (every other block is out of sample).
 const PIECE_TRAIN: [u64; 3] = [25475471, 25481021, 26427147];
 
+/// The held-out blocks under `KC_PIECE_TRAIN=rest`: every other job of the run trains.
+const PIECE_HELD: [u64; 4] = [26655060, 25475471, 25481021, 26427147];
+
+/// `KC_PIECE_LIB=<file>` (test switch): the census's live piece keys (FP_PIECE_LIB, from
+/// statements) added to the library once, before the first job.
+fn piece_lib_load() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        let Ok(path) = std::env::var("KC_PIECE_LIB") else {
+            return;
+        };
+        let text = std::fs::read_to_string(&path).expect("KC_PIECE_LIB file");
+        let mut lib = PIECE_LIB.lock().unwrap();
+        let mut labels: HashMap<String, &'static str> = HashMap::new();
+        let mut n = 0usize;
+        for line in text.lines() {
+            let mut w = line.split(' ');
+            let (Some(hex), Some(label), Some(ins)) = (w.next(), w.next(), w.next()) else {
+                continue;
+            };
+            let mut key = [0u8; 32];
+            for (i, b) in key.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex");
+            }
+            let label: &'static str = labels
+                .entry(label.to_string())
+                .or_insert_with(|| Box::leak(label.to_string().into_boxed_str()));
+            let en = lib.entry(key).or_insert((label, 0, 0));
+            en.1 += 1;
+            en.2 += ins.parse::<u64>().unwrap_or(0);
+            n += 1;
+        }
+        println!("KC PIECE LIB: {n} census calls, library {} keys", lib.len());
+    });
+}
+
+/// Whether the library trains on every job but [`PIECE_HELD`] (`KC_PIECE_TRAIN=rest`).
+fn piece_rest() -> bool {
+    std::env::var("KC_PIECE_TRAIN").is_ok_and(|v| v == "rest")
+}
+
+/// A training job under `KC_PIECE_TRAIN=rest`: every F / W / P unit's live piece calls (and its
+/// hint spans) added to the library by key, as the full harness's training does.
+fn piece_train(
+    block: u64,
+    plan: &WhirBlockPlan,
+    table: &'static ShapeTable,
+    flats: &[Flat],
+    parts: &WalkParts,
+) {
+    let t = Instant::now();
+    let pcls0 = plan.leaf_classes_for_test();
+    let groups = plan.s2_groups_of(PartsOf::Closed).expect("groups");
+    let (mut units, mut calls, mut skipped) = (0usize, 0usize, 0usize);
+    // KC_PIECE_LIB_OUT=<file> (test switch): this job's keys appended, in KC_PIECE_LIB's form.
+    let mut out = std::env::var("KC_PIECE_LIB_OUT").ok().map(|path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("KC_PIECE_LIB_OUT file")
+    });
+    for (u, &g) in groups.iter().enumerate() {
+        if !matches!(pcls0.get(u).copied().unwrap_or('?'), 'F' | 'W' | 'P') {
+            continue;
+        }
+        let fl = &flats[u + 1];
+        let pc = match piece_cut(plan, table, g, PIECE_LABELS, true, false) {
+            Ok(pc) if pc.leaves.len() == fl.len() => pc,
+            _ => {
+                skipped += 1;
+                continue;
+            }
+        };
+        units += 1;
+        let kinds = word_kinds(&parts.groups[u].rec);
+        let mut lib = PIECE_LIB.lock().unwrap();
+        // The boundary calls (a v3 cut's; under v2 they own no leaf).
+        for (si, sp) in pc.spans.iter().enumerate() {
+            if let (Some(key), true) = (
+                pc.keys[si],
+                crate::lfm::builder::kc_piece::BOUNDARY.contains(&sp.2),
+            ) {
+                let en = lib.entry(key).or_insert((sp.2, 0, 0));
+                en.1 += 1;
+                en.2 += (sp.1 - sp.0) as u64;
+                if let Some(f) = out.as_mut() {
+                    use std::io::Write as _;
+                    let hex: String = key.iter().map(|x| format!("{x:02x}")).collect();
+                    writeln!(f, "{hex} {} {}", sp.2, sp.1 - sp.0).expect("write");
+                }
+            }
+        }
+        let mut k = 0usize;
+        while k < fl.len() {
+            let mut e = k + 1;
+            while e < fl.len() && pc.of[e] == pc.of[k] {
+                e += 1;
+            }
+            if let Some(si) = pc.of[k] {
+                let label = pc.spans[si as usize].2;
+                let key =
+                    pc.keys[si as usize].unwrap_or_else(|| piece_key(label, fl, &kinds, k, e));
+                let ins: usize = (k..e).map(|x| pc.leaves[x].1 - pc.leaves[x].0).sum();
+                let en = lib.entry(key).or_insert((label, 0, 0));
+                en.1 += 1;
+                en.2 += ins as u64;
+                calls += 1;
+                if let Some(f) = out.as_mut() {
+                    use std::io::Write as _;
+                    let hex: String = key.iter().map(|x| format!("{x:02x}")).collect();
+                    writeln!(f, "{hex} {label} {ins}").expect("write");
+                }
+            }
+            k = e;
+        }
+    }
+    println!(
+        "KC {block} PIECE TRAIN: {units} F / W / P units ({skipped} skipped), {calls} calls; library {} keys ({:.0} ms)",
+        PIECE_LIB.lock().unwrap().len(),
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
+
 /// The piece labels (outermost wins; the query body comes from the chain probes).
 const PIECE_LABELS: &[&str] = &[
     "hint",
@@ -1746,6 +1962,7 @@ fn piece_cut(
     g: usize,
     labels: &[&str],
     live: bool,
+    marks: bool,
 ) -> Result<PCut, String> {
     use crate::lfm::builder::kc_piece::{PieceLib, PieceMode};
     use crate::lfm::whir_block::s2::SHAPES;
@@ -1763,7 +1980,9 @@ fn piece_cut(
     hook::MARKS.with(|m| m.borrow_mut().clear());
     let mut at2 = 0u32;
     if live {
-        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Itemize))));
+        let mut lib = PieceLib::new(PieceMode::Itemize);
+        lib.marks = marks;
+        b.set_pieces(Some(Box::new(lib)));
     }
     let (r, steps) = onechain_steps::record(|| plan.s2_emit_group(&mut b, &fr, g, &mut at2));
     hook::ON.with(|o| o.set(false));

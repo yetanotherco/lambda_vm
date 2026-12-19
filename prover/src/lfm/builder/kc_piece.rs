@@ -88,6 +88,10 @@ type Bucket = Vec<(Box<[u64]>, Template)>;
 /// A release library of piece templates, and the builder's scratch for its lookups.
 pub(crate) struct PieceLib {
     pub(crate) mode: PieceMode,
+    /// Level 1's page order v3 (the item layer's choice, never an environment word): a piece
+    /// whose label is in [`BOUNDARY`] runs inside a boundary scope, so the walk cuts its leaves
+    /// at the call's edges. Off: today's v2 walk, marks and digests.
+    pub(crate) marks: bool,
     map: HashMap<u64, Bucket>,
     key: Vec<u64>,
     ports: Vec<u64>,
@@ -117,12 +121,17 @@ pub(crate) struct PieceLib {
     pub(crate) timed: bool,
     #[cfg(test)]
     pub(crate) cost: HashMap<&'static str, (u64, u64, u64)>,
+    /// Test census: replay in a full (not stripped) run too, so only the glue between the
+    /// replayed calls is materialized (its cut and identification timed by the caller).
+    #[cfg(test)]
+    pub(crate) glue: bool,
 }
 
 impl PieceLib {
     pub(crate) fn new(mode: PieceMode) -> Self {
         PieceLib {
             mode,
+            marks: false,
             map: HashMap::new(),
             key: Vec::new(),
             ports: Vec::new(),
@@ -141,6 +150,8 @@ impl PieceLib {
             timed: false,
             #[cfg(test)]
             cost: HashMap::new(),
+            #[cfg(test)]
+            glue: false,
         }
     }
 
@@ -360,7 +371,23 @@ fn canon(v: FE) -> u64 {
     GoldilocksField::canonical(v.value())
 }
 
+/// The pieces a v3 walk cuts at ([`PieceLib::marks`]): the shift claims, whose call starts after
+/// the group's `γ` draw inside one scope's own instructions (a v2 leaf straddles its edge).
+pub(crate) const BOUNDARY: &[&str] = &["emit_shift_claims"];
+
+/// The boundary scope's label.
+pub(crate) const BOUNDARY_LABEL: &str = "piece_boundary";
+
 impl LfmBuilder {
+    /// Whether a call of `label` runs inside a boundary scope (a v3 library, an ungated builder).
+    pub(crate) fn piece_boundary(&self, label: &str) -> bool {
+        self.gate.is_none()
+            && self
+                .pieces
+                .as_ref()
+                .is_some_and(|l| l.marks && BOUNDARY.contains(&label))
+    }
+
     /// Take pieces under `lib` from here on (the release library chooses the mode).
     pub(crate) fn set_pieces(&mut self, lib: Option<Box<PieceLib>>) {
         self.pieces = lib;
@@ -391,8 +418,13 @@ impl LfmBuilder {
         let (t0, label) = (lib.timed.then(std::time::Instant::now), key.label);
         lib.stats.calls += 1;
         let strip = census_hook::strip();
+        // A replay takes the place of a stripped run's body (or, in the glue census, a full one).
+        #[cfg(test)]
+        let take = strip || lib.glue;
+        #[cfg(not(test))]
+        let take = strip;
         let h = lib.lookup_key(key, ports, self.pool_closed, self.uniform);
-        if strip
+        if take
             && lib.mode == PieceMode::Replay
             && let Some(ix) = lib.find(h)
         {
@@ -408,6 +440,12 @@ impl LfmBuilder {
             let anchor = self.next_addr;
             self.next_addr += t.n_addrs;
             self.cap_tables += t.cap_tables;
+            // The glue census replays in a full run: its read counts span the address space.
+            #[cfg(test)]
+            if !strip {
+                let n = self.read_counts.len() + t.n_addrs as usize;
+                self.read_counts.resize(n, 0);
+            }
             let n = t.n_instrs as usize;
             census_hook::STRIPPED.with(|c| c.set(c.get() + n));
             census_hook::STREAM.with(|s| {
@@ -444,7 +482,7 @@ impl LfmBuilder {
         }
         // A stripped miss runs the body unrecorded (a stripped record is unchecked: never
         // replayed).
-        let miss = strip && lib.mode == PieceMode::Replay;
+        let miss = take && lib.mode == PieceMode::Replay;
         if miss {
             lib.stats.misses += 1;
         }
@@ -709,6 +747,45 @@ mod tests {
         b.set_pieces(Some(lib));
         stripped(|| call(&mut b, x, y, None, false));
         assert_eq!(b.take_pieces().unwrap().stats.replayed, 0);
+    }
+
+    /// A boundary piece runs inside a boundary scope only under a v3 library (`marks`): today's
+    /// libraries, and other labels, add no mark.
+    #[test]
+    fn a_boundary_scope_only_under_a_v3_library() {
+        let marks_of = |marks: bool, label: &'static str| {
+            let (mut b, x, y, _) = setup();
+            let mut lib = PieceLib::new(PieceMode::Full);
+            lib.marks = marks;
+            b.set_pieces(Some(Box::new(lib)));
+            census_hook::ON.with(|o| o.set(true));
+            census_hook::MARKS.with(|m| m.borrow_mut().clear());
+            let mut p = Ports::<LfmBuilder>::new();
+            p.ext_run(&[x, y]);
+            let k = PieceKey {
+                label,
+                words: vec![1],
+                lits: Vec::new(),
+            };
+            let _ = b.piece(&k, &p, |b, _| OutExt(b.emul(x, y)));
+            census_hook::ON.with(|o| o.set(false));
+            census_hook::MARKS.with(|m| {
+                m.borrow()
+                    .iter()
+                    .map(|&(_, l, e)| (l, e))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let boundary = super::BOUNDARY[0];
+        assert_eq!(
+            marks_of(true, boundary),
+            vec![
+                (super::BOUNDARY_LABEL, true),
+                (super::BOUNDARY_LABEL, false)
+            ]
+        );
+        assert!(marks_of(false, boundary).is_empty());
+        assert!(marks_of(true, "piece_test").is_empty());
     }
 
     /// Without a library a piece is its body: the same instructions as the body alone.

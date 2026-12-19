@@ -2227,7 +2227,7 @@ fn kcreplay() {
                     plib = Some(lib);
                 }
                 // class -> (stripped ms with pieces replayed, calls, replayed, stripped ms today)
-                let mut pby: std::collections::BTreeMap<char, [f64; 4]> = Default::default();
+                let mut pby: std::collections::BTreeMap<char, [f64; 11]> = Default::default();
                 let mut byq: std::collections::BTreeMap<char, (f64, u64)> = Default::default();
                 let (mut pt_t0, mut pt_t1) = (0f64, 0f64);
                 let mut pt_ms: Vec<f64> = Vec::new();
@@ -2265,15 +2265,94 @@ fn kcreplay() {
                         if let Some(l) = plib.as_mut() {
                             l.timed = false;
                         }
+                        // Glue census: the pieces replayed in a full run, so only the glue is
+                        // materialized; then today's cut (`cut_raw`) and each leaf's structural
+                        // digest (`leaf_shape`) looked up in a set (warm after the first run: no
+                        // derive). Best of 3; the parts: emit, cut, identify.
+                        let mut bg = (f64::MAX, [0f64; 5], 0usize);
+                        let mut seen: std::collections::HashSet<u128> = Default::default();
+                        for _ in 0..3 {
+                            let lib = plib.take().map(|mut l| {
+                                l.mode = PieceMode::Replay;
+                                l.glue = true;
+                                l
+                            });
+                            let (l, ms, pp, n) = pool1.install(|| {
+                                SHAPES.with(|s| s.set(Some(o.table)));
+                                let mut b = o.plan.closed_block_builder();
+                                let mut at = 0u32;
+                                let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                                let _ = b.seal();
+                                let t = Instant::now();
+                                let first = b.next_addr();
+                                b.resume_at(first, 0, &[]).unwrap();
+                                b.set_pieces(lib);
+                                hook::ON.with(|x| x.set(true));
+                                hook::N.with(|x| x.set(0));
+                                hook::MARKS.with(|m| m.borrow_mut().clear());
+                                let mut at2 = 0u32;
+                                let r = o.plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+                                hook::ON.with(|x| x.set(false));
+                                assert!(r.is_ok(), "the glue census emission");
+                                let marks =
+                                    hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                                let l = b.take_pieces();
+                                let piece = b.seal();
+                                let emit = t.elapsed().as_secs_f64() * 1e3;
+                                let t = Instant::now();
+                                let raw = cut_raw(piece.instrs.len(), &marks).expect("cut");
+                                let cut = t.elapsed().as_secs_f64() * 1e3;
+                                let t = Instant::now();
+                                let (p3, p2) = b_prefix(&piece.instrs);
+                                let mut rel = Rel::new(&absolute[..]);
+                                let mut words: Vec<u64> = Vec::new();
+                                let mut hits = 0usize;
+                                for &(lo, hi, _, _) in &raw {
+                                    if hi <= lo {
+                                        continue;
+                                    }
+                                    words.clear();
+                                    let dg = leaf_shape(
+                                        &piece.instrs[lo..hi],
+                                        &mut rel,
+                                        p3[lo] as u64,
+                                        p2[lo] as u64,
+                                        &mut words,
+                                    );
+                                    hits += usize::from(!seen.insert(dg));
+                                }
+                                std::hint::black_box(hits);
+                                let ident = t.elapsed().as_secs_f64() * 1e3;
+                                (
+                                    l,
+                                    emit + cut + ident,
+                                    [emit, cut, ident, raw.len() as f64, 0.0],
+                                    piece.instrs.len(),
+                                )
+                            });
+                            plib = l.map(|mut l| {
+                                l.glue = false;
+                                l
+                            });
+                            if ms < bg.0 {
+                                bg = (ms, pp, n);
+                            }
+                        }
                         let e = pby.entry(c).or_default();
                         e[0] += bp;
                         e[1] += calls as f64;
                         e[2] += replayed as f64;
                         e[3] += bt;
+                        e[4] += bg.0;
+                        for k in 0..5 {
+                            e[5 + k] += bg.1[k];
+                        }
+                        e[10] += bg.2 as f64;
                     }
                     let (mut bs, mut bf) = (f64::MAX, f64::MAX);
                     let mut bq = (0f64, 0u64);
-                    let mut bpt: (f64, Vec<f64>, Vec<u64>, Vec<u64>) = (f64::MAX, vec![], vec![], vec![]);
+                    let mut bpt: (f64, Vec<f64>, Vec<u64>, Vec<u64>) =
+                        (f64::MAX, vec![], vec![], vec![]);
                     let mut parts = [0f64; 6];
                     for _ in 0..3 {
                         let (s_ms, f_ms, pp, q, pt) = pool1.install(|| {
@@ -2327,7 +2406,8 @@ fn kcreplay() {
                             assert!(r.is_ok());
                             let _ = b.seal();
                             let ms_per_cyc = t1_ms / (c1 - c0).max(1) as f64;
-                            let pms: Vec<f64> = pt.0.iter().map(|&c| c as f64 * ms_per_cyc).collect();
+                            let pms: Vec<f64> =
+                                pt.0.iter().map(|&c| c as f64 * ms_per_cyc).collect();
                             let ptimed = (t1_ms, pms, pt.1, pt.2);
                             // Full emission and record.
                             let mut b = o.plan.closed_block_builder();
@@ -2457,6 +2537,27 @@ fn kcreplay() {
                     }
                     println!(
                         "KC {block} PIECE FWP F+W+P: stripped {today:.1} ms today, {with:.1} ms with pieces (each best of 5, interleaved)"
+                    );
+                    let mut gt = [0f64; 8];
+                    for e in pby.values() {
+                        gt[0] += e[4];
+                        for k in 0..5 {
+                            gt[1 + k] += e[5 + k];
+                        }
+                        gt[6] += e[10];
+                        gt[7] += e[0];
+                    }
+                    println!(
+                        "KC {block} PIECE GLUE F+W+P (MEASURED): pieces replayed + glue materialized {:.1} ms (emit {:.1} + cut {:.1} + identify {:.1}, each group best of 3) over {} glue instructions in {} leaves | minus the stripped run with pieces {:.1} ms: GLUE COST {:.1} ms (cut + identify alone {:.1} ms)",
+                        gt[0],
+                        gt[1],
+                        gt[2],
+                        gt[3],
+                        gt[6] as u64,
+                        gt[4] as u64,
+                        gt[7],
+                        gt[0] - gt[7],
+                        gt[2] + gt[3]
                     );
                     // The timer pair's own cost, then each label's builder-side replay cost.
                     let pair = pool1.install(|| {

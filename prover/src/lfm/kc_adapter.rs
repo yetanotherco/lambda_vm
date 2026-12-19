@@ -402,7 +402,16 @@ impl KcBuild for LfmBuilder {
     ) -> O {
         #[cfg(any(test, feature = "canon-tiers"))]
         {
-            self.kc_piece(key, ports, body)
+            use super::builder::kc_piece::BOUNDARY_LABEL;
+            let mark = self.piece_boundary(key.label);
+            if mark {
+                super::builder::census_hook::mark(BOUNDARY_LABEL, true);
+            }
+            let out = self.kc_piece(key, ports, body);
+            if mark {
+                super::builder::census_hook::mark(BOUNDARY_LABEL, false);
+            }
+            out
         }
         #[cfg(not(any(test, feature = "canon-tiers")))]
         {

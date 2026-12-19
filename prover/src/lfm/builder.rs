@@ -1575,14 +1575,23 @@ impl LfmBuilder {
     pub(crate) fn hint_run(&mut self, arena: ArenaId, at: &mut u32, count: usize) -> Vec<Ext> {
         // A stripped run on a builder that takes pieces ([`kc_piece`]): the run is one call (its
         // rows are a function of the arena, the first index and the count), one stream item.
+        // The glue census (tests): the run is one call in a full run too (its rows unmaterialized).
+        #[cfg(test)]
+        let glue = self.pieces.as_ref().is_some_and(|l| l.glue);
+        #[cfg(all(not(test), feature = "canon-tiers"))]
+        let glue = false;
         #[cfg(any(test, feature = "canon-tiers"))]
-        if self.pieces.is_some() && self.gate.is_none() && census_hook::strip() {
+        if self.pieces.is_some() && self.gate.is_none() && (census_hook::strip() || glue) {
             let first = self.next_addr;
             census_hook::STREAM.with(|s| {
                 if let Some(d) = s.borrow_mut().as_mut() {
                     d.hint_run(arena, *at, count, first);
                 }
             });
+            if !census_hook::strip() {
+                let n = self.read_counts.len() + count;
+                self.read_counts.resize(n, 0);
+            }
             self.next_addr += count as u64;
             census_hook::STRIPPED.with(|n| n.set(n.get() + count));
             *at += count as u32;
