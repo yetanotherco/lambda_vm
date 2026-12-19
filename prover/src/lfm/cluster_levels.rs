@@ -4122,6 +4122,14 @@ impl WList {
         self.file.to_bytes()
     }
 
+    pub(crate) fn entries(&self) -> &[super::designb_tier::TierEntry] {
+        &self.file.entries
+    }
+
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
     fn entry_of(e: &super::designb_tier::TierEntry) -> super::route2_catalog::Entry {
         super::route2_catalog::Entry {
             id: e.upper_ids[0],
@@ -4139,7 +4147,7 @@ impl WList {
     }
 
     /// The entry (and its index) of the leaf `leaf`'s tier, or a refusal by name.
-    fn lookup(
+    pub(crate) fn lookup(
         &self,
         leaf: &WlfmArtifacts,
     ) -> Result<(usize, &super::designb_tier::TierEntry), String> {
