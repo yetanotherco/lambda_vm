@@ -3068,6 +3068,7 @@ pub fn range_join_census(
     input: &[u8],
     topology: &std::path::Path,
     compression: ProofCompression,
+    key: &super::verifier_key::VerifierKey,
 ) -> Result<RangeJoinCensus, String> {
     let topology = Topology::read(topology).map_err(|e| e.to_string())?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
@@ -3094,7 +3095,14 @@ pub fn range_join_census(
             join: None,
         });
     };
-    let plan = cluster_plan(elf, &opts, &format, statement.view(), None, Some(&map))?;
+    let plan = cluster_plan_from(
+        program,
+        &opts,
+        &format,
+        statement.view(),
+        super::whir_block::PreparedRootsFrom::Verifier(key.read_mode()),
+        Some(&map),
+    )?;
     let bounds = cluster_bounds(&plan)?;
     let rounds = level_rounds(&plan);
     let mut children = Vec::with_capacity(map.num_leaves());
@@ -3150,8 +3158,9 @@ pub fn range_join_ceiling(
     compression: ProofCompression,
     rows: [usize; super::compiler::NUM_CHIPS],
     chain: bool,
+    key: &super::verifier_key::VerifierKey,
 ) -> Result<(super::route2_key::LastShape, Option<super::designb_tier::TierEntry>), String> {
-    let (plan, leaves) = anchor_plan(elf, anchor, topology)?;
+    let (plan, leaves) = anchor_plan(elf, anchor, topology, key)?;
     let bounds = cluster_bounds(&plan)?;
     let width = super::compiler::emit_rows(&[], 0, 0)
         .into_array()
@@ -3192,6 +3201,7 @@ fn anchor_plan(
     elf: &[u8],
     input: &[u8],
     topology: &std::path::Path,
+    key: &super::verifier_key::VerifierKey,
 ) -> Result<(WhirBlockPlan, usize), String> {
     let topology = Topology::read(topology).map_err(|e| e.to_string())?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
@@ -3207,7 +3217,14 @@ fn anchor_plan(
     let map = map.ok_or("the anchor block proves as one range")?;
     let leaves = map.num_leaves();
     Ok((
-        cluster_plan(elf, &opts, &format, statement.view(), None, Some(&map))?,
+        cluster_plan_from(
+            program,
+            &opts,
+            &format,
+            statement.view(),
+            super::whir_block::PreparedRootsFrom::Verifier(key.read_mode()),
+            Some(&map),
+        )?,
         leaves,
     ))
 }

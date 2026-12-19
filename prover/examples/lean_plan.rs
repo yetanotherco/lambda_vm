@@ -554,9 +554,14 @@ fn main() {
             );
         }
         Some("rangecensus") => {
-            // `lean_plan rangecensus <elf> <topology> <compression> <input>...`: design B change U on
-            // two cards, each block's cut, leaves and range join tier under the release topology,
-            // nothing proved (a change-U build, feature tier-key).
+            // `lean_plan rangecensus <verifier key> <elf> <topology> <compression> <input>...`:
+            // design B change U on two cards, each block's cut, leaves and range join tier under
+            // the release topology, nothing proved (a change-U build, feature tier-key).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let args = &args[1..];
             let elf = std::fs::read(&args[2]).expect("the ELF reads");
             let topology = std::path::Path::new(&args[3]);
             let code: u8 = args[4].parse().expect("a compression code");
@@ -564,7 +569,7 @@ fn main() {
                 let t = std::time::Instant::now();
                 let line = std::fs::read(input)
                     .map_err(|e| e.to_string())
-                    .and_then(|bytes| lean_plan::range_census_line(&elf, &bytes, topology, code));
+                    .and_then(|bytes| lean_plan::range_census_line(&elf, &bytes, topology, code, &vk));
                 match line {
                     Ok(l) => println!(
                         "RANGECENSUS {input} {l} s={:.2}",
@@ -590,10 +595,15 @@ fn main() {
             }
         }
         Some("rangerows") => {
-            // `lean_plan rangerows <elf> <topology> <anchor input> <compression> <leaves> <rows file>
-            // all -`: each line's join tier on the anchor's plan, under LAMBDA_DESIGNB_RANGE_TIERS
-            // when set (covered or refused). `... <index> <out dir>`: line <index>'s chain built, a
-            // one-entry range tier file <out dir>/c<index>.tiers.
+            // `lean_plan rangerows <verifier key> <elf> <topology> <anchor input> <compression>
+            // <leaves> <rows file> all -`: each line's join tier on the anchor's plan, under
+            // LAMBDA_DESIGNB_RANGE_TIERS when set (covered or refused). `... <index> <out dir>`:
+            // line <index>'s chain built, a one-entry range tier file <out dir>/c<index>.tiers.
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let args = &args[1..];
             let elf = std::fs::read(&args[2]).expect("the ELF reads");
             let topology = std::path::Path::new(&args[3]);
             let anchor = std::fs::read(&args[4]).expect("the anchor input reads");
@@ -602,7 +612,7 @@ fn main() {
             let rows = read_rows(&args[7]);
             let one = |i: usize, chain: bool| {
                 lean_plan::range_join_tier_of_rows(
-                    &elf, &anchor, topology, code, rows[i], leaves, chain,
+                    &elf, &anchor, topology, code, rows[i], leaves, chain, &vk,
                 )
             };
             if args[8] == "all" {

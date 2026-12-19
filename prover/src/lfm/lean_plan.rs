@@ -2043,10 +2043,11 @@ pub fn range_census_line(
     input: &[u8],
     topology: &std::path::Path,
     code: u8,
+    key: &crate::lfm::verifier_key::VerifierKey,
 ) -> Result<String, String> {
     use crate::lfm::designb_tier::{tier_bytes, tier_rows};
     let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
-    let c = crate::lfm::cluster_levels::range_join_census(elf, input, topology, compression)?;
+    let c = crate::lfm::cluster_levels::range_join_census(elf, input, topology, compression, key)?;
     let list = |v: &[usize]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
     let Some(j) = c.join else {
         return Ok(format!(
@@ -2086,6 +2087,7 @@ pub fn range_join_tier_of_rows(
     rows: [usize; crate::lfm::compiler::NUM_CHIPS],
     leaves: usize,
     chain: bool,
+    key: &crate::lfm::verifier_key::VerifierKey,
 ) -> Result<(u64, String, Option<Vec<u8>>), String> {
     use crate::lfm::designb_tier::{TierFile, tier_bytes, tier_rows};
     let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
@@ -2096,6 +2098,7 @@ pub fn range_join_tier_of_rows(
         compression,
         rows,
         chain,
+        key,
     )?;
     let hex = tier_bytes(&tier)
         .iter()
