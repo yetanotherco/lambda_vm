@@ -39,6 +39,7 @@ lib.rs: pub mod fold;
 lib.rs: pub mod poly;
 lib.rs: pub mod pre;
 lib.rs: pub mod stacked;
+lib.rs: pub mod tr;
 lib.rs: pub enum Code {
 lib.rs: pub enum ConstUse<L> {
 lib.rs: pub trait KcBuild {
@@ -48,6 +49,7 @@ lib.rs: type Cell: Copy;
 lib.rs: type Bit: Copy;
 lib.rs: type LitFelt: Copy;
 lib.rs: type LitExt: Copy;
+lib.rs: type LitByte: Copy;
 lib.rs: fn eadd(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
 lib.rs: fn esub(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
 lib.rs: fn emul(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
@@ -61,6 +63,15 @@ lib.rs: fn emul_base(&mut self, a: Self::Ext, b: Self::Felt) -> Self::Ext;
 lib.rs: fn felt_code(&mut self, c: Code) -> Self::Felt;
 lib.rs: fn felt_const_use(&mut self, c: ConstUse<Self::LitFelt>) -> Self::Felt;
 lib.rs: fn word_code(&mut self, lanes: [u64; 4]) -> Self::Cell;
+lib.rs: fn add(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
+lib.rs: fn sub(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
+lib.rs: fn div(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
+lib.rs: fn assert_eq(&mut self, a: Self::Felt, b: Self::Felt);
+lib.rs: fn felt_lit(&mut self, v: Self::LitFelt) -> Self::Felt;
+lib.rs: fn lit_le(&mut self, bytes: &[Self::LitByte], shift: u32) -> Self::LitFelt;
+lib.rs: fn bit_dec32(&mut self, x: Self::Felt) -> [Self::Bit; 32];
+lib.rs: fn bit_felt(&mut self, bit: Self::Bit) -> Self::Felt;
+lib.rs: fn felt_bit(&mut self, f: Self::Felt) -> Self::Bit;
 lib.rs: fn felt_cell(&mut self, f: Self::Felt) -> Self::Cell;
 lib.rs: fn felt_ext(&mut self, f: Self::Felt) -> Self::Ext;
 lib.rs: fn cell_felt(&mut self, c: Self::Cell) -> Self::Felt;
@@ -88,3 +99,16 @@ stacked.rs: pub leader: usize,
 stacked.rs: pub prefix: usize,
 stacked.rs: pub members: Vec<(usize, usize, usize)>,
 stacked.rs: pub fn emit_weight_at<B: KcBuild>(
+tr.rs: pub const BYTES_PER_HALF: usize = 4;
+tr.rs: pub struct Candidate<F> {
+tr.rs: pub lo: F,
+tr.rs: pub hi: F,
+tr.rs: pub fn assert_canonical<B: KcBuild>(b: &mut B, c: Candidate<B::Felt>) {
+tr.rs: pub fn candidate_to_felt<B: KcBuild>(b: &mut B, c: Candidate<B::Felt>) -> B::Felt {
+tr.rs: pub fn is_nonzero<B: KcBuild>(b: &mut B, x: B::Felt) -> B::Bit {
+tr.rs: pub fn candidate_out_of_range<B: KcBuild>(b: &mut B, c: Candidate<B::Felt>) -> B::Bit {
+tr.rs: pub fn felt_of_candidates_live<B: KcBuild>(
+tr.rs: pub fn bits_to_felt<B: KcBuild>(b: &mut B, bits: &[B::Bit]) -> B::Felt {
+tr.rs: pub fn split_half<B: KcBuild>(b: &mut B, d: B::Felt, k: usize) -> (B::Felt, B::Felt) {
+tr.rs: pub enum Piece<'a, L, F> {
+tr.rs: pub fn pack_pieces<'a, B: KcBuild>(

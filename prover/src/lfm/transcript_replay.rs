@@ -38,6 +38,7 @@ const CANDIDATE_BYTES: usize = 8;
 const CANDIDATES_PER_SQUEEZE: usize = SQUEEZE_LEN / CANDIDATE_BYTES;
 
 /// `2^32 − 1` — the only `hi` half that can put a candidate at or above `p`.
+#[cfg(test)]
 const HI_MAX: u64 = 0xFFFF_FFFF;
 
 /// One host `append_bytes` call; the byte stream concatenates them.
@@ -84,11 +85,7 @@ enum SegPiece {
 
 /// A 64-bit candidate as the two `u32` halves the machine actually holds:
 /// `value = hi·2^32 + lo`.
-#[derive(Debug, Clone, Copy)]
-pub struct Candidate {
-    pub lo: Felt,
-    pub hi: Felt,
-}
+pub type Candidate = kc_body::tr::Candidate<Felt>;
 
 /// Cache the plain digest's unpacks. The first two candidates read word 1 and the next two read
 /// word 0.
@@ -974,11 +971,9 @@ impl TranscriptReplay {
 /// The hash chip supplies the half bounds through byte recomposition: BITWISE for the wide
 /// BLAKE3 chip, and feed-forward XOR for the lean head. Selection preserves that bound. A hinted half
 /// needs its own check at the consumer, or the field predicate need not represent the integer
-/// comparison.
+/// comparison. The value-blind body's ([`kc_body::tr::assert_canonical`]).
 pub fn assert_canonical(b: &mut LfmBuilder, c: Candidate) {
-    let hi_max = b.felt_const(FE::from(HI_MAX));
-    let g = b.sub(hi_max, c.hi);
-    let _ = b.div(c.lo, g);
+    kc_body::tr::assert_canonical(b, c)
 }
 
 /// Select the first in-range candidate in the fixed draw group. If all miss, return the last
@@ -990,201 +985,26 @@ pub fn felt_of_candidates(b: &mut LfmBuilder, candidates: &[Candidate]) -> Felt 
 /// [`felt_of_candidates`] under a liveness cell: where `live` is zero the chosen candidate is
 /// replaced by the zero candidate before [`assert_canonical`] (two `Select` rows), so an
 /// inactive draw has an execution whatever its candidates; where it is one (or `None`) the
-/// selection and its refusal are the native ones.
+/// selection and its refusal are the native ones ([`kc_body::tr::felt_of_candidates_live`]).
 pub fn felt_of_candidates_live(
     b: &mut LfmBuilder,
     candidates: &[Candidate],
     live: Option<Felt>,
 ) -> Felt {
-    let n = candidates.len();
-    // Preserve the last candidate on a total miss so canonicity fails.
-    let mut chosen = *candidates.last().expect("at least one candidate");
-    for candidate in candidates[..n - 1].iter().rev() {
-        let out_of_range = candidate_out_of_range(b, *candidate);
-        // `select(bit, l, r)` yields `l` first when the bit is 0 and `r`
-        // first when it is 1, so `l = candidate`, `r = chosen` gives
-        // "this candidate if it is in range, else what we had".
-        let (lo, _) = b.select(out_of_range, candidate.lo.as_cell(), chosen.lo.as_cell());
-        let (hi, _) = b.select(out_of_range, candidate.hi.as_cell(), chosen.hi.as_cell());
-        // Both halves are `Select` outputs of `u32` cells, so they are the
-        // `u32`s the hash chip range-checked — which is what
-        // `assert_canonical`'s derivation needs.
-        chosen = Candidate {
-            lo: Felt(lo.addr()),
-            hi: Felt(hi.addr()),
-        };
-    }
-    if let Some(live) = live {
-        let zero = b.felt_const(FE::zero());
-        let bit = Bit(live.addr());
-        let (lo, _) = b.select(bit, zero.as_cell(), chosen.lo.as_cell());
-        let (hi, _) = b.select(bit, zero.as_cell(), chosen.hi.as_cell());
-        chosen = Candidate {
-            lo: Felt(lo.addr()),
-            hi: Felt(hi.addr()),
-        };
-    }
-    assert_canonical(b, chosen);
-    candidate_to_felt(b, chosen)
+    kc_body::tr::felt_of_candidates_live(b, candidates, live)
 }
 
 /// Recombine after [`assert_canonical`]. Without the bound the integer can wrap in the field, for
-/// example `p` becomes zero.
+/// example `p` becomes zero ([`kc_body::tr::candidate_to_felt`]).
 pub fn candidate_to_felt(b: &mut LfmBuilder, c: Candidate) -> Felt {
-    let two32 = b.felt_const(FE::from(1u64 << 32));
-    b.mul_add(c.hi, two32, c.lo)
-}
-
-// =============================== the packer ===============================
-
-/// The half currently under construction.
-enum Partial {
-    /// Its bytes so far, all compile-time. Always fewer than four.
-    Const(Vec<u8>),
-    /// A machine value occupying the LOW `filled` bytes of the half, with
-    /// `filled` in `1..4`. Its unfilled high bytes are zero, so completing it is
-    /// an addition rather than an or.
-    Mixed(Felt, usize),
-}
-
-/// Emits a segment's `u32` halves from a byte-granular walk of its pieces.
-struct Packer {
-    out: Vec<Felt>,
-    partial: Partial,
-}
-
-/// The little-endian value of up to four bytes.
-fn le_value(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .enumerate()
-        .fold(0u64, |acc, (i, &v)| acc | (u64::from(v) << (8 * i)))
-}
-
-impl Packer {
-    fn filled(&self) -> usize {
-        match &self.partial {
-            Partial::Const(v) => v.len(),
-            Partial::Mixed(_, f) => *f,
-        }
-    }
-
-    fn push_const(&mut self, b: &mut LfmBuilder, bytes: &[u8]) {
-        for &byte in bytes {
-            // Census (test-only mark): a byte's rows are one body, whatever the run's length.
-            let _s = super::builder::census_hook::Scope::new("pack_byte");
-            match core::mem::replace(&mut self.partial, Partial::Const(Vec::new())) {
-                Partial::Const(mut v) => {
-                    v.push(byte);
-                    if v.len() == BYTES_PER_HALF {
-                        // A label's bytes differ per instance (a group's index): a fresh row
-                        // under the uniform literal form, so the count does not hang on the pool.
-                        let c = b.felt_lit(FE::from(le_value(&v)));
-                        self.out.push(c);
-                        v.clear();
-                    }
-                    self.partial = Partial::Const(v);
-                }
-                Partial::Mixed(m, filled) => {
-                    // The byte lands above what is already there, and the high
-                    // bytes are zero, so `add` is exactly an or.
-                    // A statement byte: a literal slot under the uniform literal form.
-                    let w = b.felt_lit(FE::from(u64::from(byte) << (8 * filled)));
-                    let m = b.add(m, w);
-                    if filled + 1 == BYTES_PER_HALF {
-                        self.out.push(m);
-                        self.partial = Partial::Const(Vec::new());
-                    } else {
-                        self.partial = Partial::Mixed(m, filled + 1);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Merges `v` into the half under construction at byte offset `filled`.
-    /// The destination's higher bytes are zero, so `mul_add` is exactly an or.
-    fn merge(&mut self, b: &mut LfmBuilder, v: Felt, filled: usize) -> Felt {
-        let shift = b.felt_const(FE::from(1u64 << (8 * filled)));
-        match core::mem::replace(&mut self.partial, Partial::Const(Vec::new())) {
-            Partial::Const(c) => {
-                let base = b.felt_lit(FE::from(le_value(&c)));
-                b.mul_add(v, shift, base)
-            }
-            Partial::Mixed(m, _) => b.mul_add(v, shift, m),
-        }
-    }
-
-    /// Places a machine value carrying `nbytes` live bytes at the cursor.
-    ///
-    /// One routine covers both a whole half (`nbytes == 4`) and the masked tail
-    /// of an odd-length byte string, because they differ only in width.
-    fn push_partial(&mut self, b: &mut LfmBuilder, v: Felt, nbytes: usize) {
-        debug_assert!((1..=BYTES_PER_HALF).contains(&nbytes));
-        let filled = self.filled();
-        if filled == 0 {
-            // Nothing to merge with: `v` already sits in the low bytes of a
-            // fresh half and its high bytes are zero. No instructions — the path
-            // every aligned program takes, which must stay free or every
-            // registered digest moves.
-            if nbytes == BYTES_PER_HALF {
-                self.out.push(v);
-            } else {
-                self.partial = Partial::Mixed(v, nbytes);
-            }
-            return;
-        }
-        let room = BYTES_PER_HALF - filled;
-        if nbytes < room {
-            let merged = self.merge(b, v, filled);
-            self.partial = Partial::Mixed(merged, filled + nbytes);
-        } else if nbytes == room {
-            let merged = self.merge(b, v, filled);
-            self.out.push(merged);
-            self.partial = Partial::Const(Vec::new());
-        } else {
-            // Crosses the boundary: the low `room` bytes finish this half and
-            // the rest opens the next.
-            let (lo, hi) = split_half(b, v, room);
-            let merged = self.merge(b, lo, filled);
-            self.out.push(merged);
-            self.partial = Partial::Mixed(hi, nbytes - room);
-        }
-    }
-
-    fn push_half(&mut self, b: &mut LfmBuilder, d: Felt) {
-        self.push_partial(b, d, BYTES_PER_HALF);
-    }
-
-    fn finish(mut self, b: &mut LfmBuilder) -> Vec<Felt> {
-        match self.partial {
-            // A trailing partial half's unused high bytes are zero either way.
-            Partial::Const(v) if v.is_empty() => {}
-            Partial::Const(v) => {
-                let c = b.felt_lit(FE::from(le_value(&v)));
-                self.out.push(c);
-            }
-            Partial::Mixed(m, _) => self.out.push(m),
-        }
-        self.out
-    }
+    kc_body::tr::candidate_to_felt(b, c)
 }
 
 /// Split at a byte boundary with disjoint weighted sums of canonical bits. Keep recomposition:
 /// `BitDec` allows values up to `p − 1`, so only equality to the two pieces proves that the input
-/// fits four bytes.
+/// fits four bytes ([`kc_body::tr::split_half`]).
 pub fn split_half(b: &mut LfmBuilder, d: Felt, k: usize) -> (Felt, Felt) {
-    assert!(
-        (1..BYTES_PER_HALF).contains(&k),
-        "split_half: k must be in 1..4, got {k}"
-    );
-    let bits = b.bit_dec(d, 8 * BYTES_PER_HALF);
-    let lo = edsl::bits_to_felt(b, &bits[..8 * k]);
-    let hi = edsl::bits_to_felt(b, &bits[8 * k..]);
-    let shift = b.felt_const(FE::from(1u64 << (8 * k)));
-    let recomposed = b.mul_add(hi, shift, lo);
-    b.assert_eq(d, recomposed);
-    (lo, hi)
+    kc_body::tr::split_half(b, d, k)
 }
 
 /// Render a felt as the transcript's two little-endian halves of its big-endian byte string:
@@ -1207,24 +1027,16 @@ pub fn reject_probability_per_proof(base_draws: usize) -> f64 {
 }
 
 /// Pack at the byte cursor. Aligned runtime halves pass through without instructions and unaligned
-/// halves are spliced.
+/// halves are spliced ([`kc_body::tr::pack_pieces`]: constant bytes cross as opaque literal bytes).
 fn pack_pieces(pieces: &[SegPiece], b: &mut LfmBuilder) -> Vec<Felt> {
-    let mut p = Packer {
-        out: Vec::new(),
-        partial: Partial::Const(Vec::new()),
-    };
-    for piece in pieces {
-        let _s = super::builder::census_hook::Scope::new("pack_piece");
-        match piece {
-            SegPiece::Const(bytes) => p.push_const(b, bytes),
-            SegPiece::Halves(halves) => {
-                for h in halves {
-                    p.push_half(b, *h);
-                }
-            }
-        }
-    }
-    p.finish(b)
+    use kc_body::tr::Piece;
+    kc_body::tr::pack_pieces(
+        b,
+        pieces.iter().map(|piece| match piece {
+            SegPiece::Const(bytes) => Piece::Const(&bytes[..]),
+            SegPiece::Halves(halves) => Piece::Halves(&halves[..]),
+        }),
+    )
 }
 
 /// Hash a structured byte string directly with the same cursor-aware packer as transcript segments.
@@ -1301,13 +1113,380 @@ const _: () = {
 
 /// Return the reject bit for two `u32` halves. [`edsl::is_nonzero`] detects a zero gap from maximal
 /// `hi`, then tests `lo` masked by that equality. With the half bounds from [`assert_canonical`],
-/// this is the host's integer comparison.
+/// this is the host's integer comparison ([`kc_body::tr::candidate_out_of_range`]).
 pub fn candidate_out_of_range(b: &mut LfmBuilder, c: Candidate) -> Bit {
-    let hi_max = b.felt_const(FE::from(HI_MAX));
-    let one = b.felt_const(FE::one());
-    let g = b.sub(hi_max, c.hi);
-    let hi_not_max = edsl::is_nonzero(b, g);
-    let hi_is_max = b.sub(one, hi_not_max.as_felt());
-    let witness = b.mul(hi_is_max, c.lo);
-    edsl::is_nonzero(b, witness)
+    kc_body::tr::candidate_out_of_range(b, c)
+}
+
+/// The pre-port packer and draw helpers, kept as the stage-2 test oracle.
+#[cfg(test)]
+#[allow(dead_code)]
+mod legacy_tr {
+    use super::super::builder::{Bit, Felt, LfmBuilder};
+    use super::{BYTES_PER_HALF, Candidate, HI_MAX, SegPiece};
+    use crate::tables::types::FE;
+
+    /// Require a canonical candidate. For `u32` halves, `hi·2^32 + lo ≥ p` iff `hi` is maximal and `lo`
+    /// is nonzero. `LFM_BALU` enforces `B·OUT = A`, so dividing `lo` by the gap from maximal `hi`
+    /// forces `lo = 0` exactly when the gap vanishes.
+    ///
+    /// The hash chip supplies the half bounds through byte recomposition: BITWISE for the wide
+    /// BLAKE3 chip, and feed-forward XOR for the lean head. Selection preserves that bound. A hinted half
+    /// needs its own check at the consumer, or the field predicate need not represent the integer
+    /// comparison.
+    pub(super) fn assert_canonical(b: &mut LfmBuilder, c: Candidate) {
+        let hi_max = b.felt_const(FE::from(HI_MAX));
+        let g = b.sub(hi_max, c.hi);
+        let _ = b.div(c.lo, g);
+    }
+
+    /// Select the first in-range candidate in the fixed draw group. If all miss, return the last
+    /// candidate to [`assert_canonical`] so the machine rejects a group the host would redraw.
+    pub(super) fn felt_of_candidates(b: &mut LfmBuilder, candidates: &[Candidate]) -> Felt {
+        felt_of_candidates_live(b, candidates, None)
+    }
+
+    /// [`felt_of_candidates`] under a liveness cell: where `live` is zero the chosen candidate is
+    /// replaced by the zero candidate before [`assert_canonical`] (two `Select` rows), so an
+    /// inactive draw has an execution whatever its candidates; where it is one (or `None`) the
+    /// selection and its refusal are the native ones.
+    pub(super) fn felt_of_candidates_live(
+        b: &mut LfmBuilder,
+        candidates: &[Candidate],
+        live: Option<Felt>,
+    ) -> Felt {
+        let n = candidates.len();
+        // Preserve the last candidate on a total miss so canonicity fails.
+        let mut chosen = *candidates.last().expect("at least one candidate");
+        for candidate in candidates[..n - 1].iter().rev() {
+            let out_of_range = candidate_out_of_range(b, *candidate);
+            // `select(bit, l, r)` yields `l` first when the bit is 0 and `r`
+            // first when it is 1, so `l = candidate`, `r = chosen` gives
+            // "this candidate if it is in range, else what we had".
+            let (lo, _) = b.select(out_of_range, candidate.lo.as_cell(), chosen.lo.as_cell());
+            let (hi, _) = b.select(out_of_range, candidate.hi.as_cell(), chosen.hi.as_cell());
+            // Both halves are `Select` outputs of `u32` cells, so they are the
+            // `u32`s the hash chip range-checked — which is what
+            // `assert_canonical`'s derivation needs.
+            chosen = Candidate {
+                lo: Felt(lo.addr()),
+                hi: Felt(hi.addr()),
+            };
+        }
+        if let Some(live) = live {
+            let zero = b.felt_const(FE::zero());
+            let bit = Bit(live.addr());
+            let (lo, _) = b.select(bit, zero.as_cell(), chosen.lo.as_cell());
+            let (hi, _) = b.select(bit, zero.as_cell(), chosen.hi.as_cell());
+            chosen = Candidate {
+                lo: Felt(lo.addr()),
+                hi: Felt(hi.addr()),
+            };
+        }
+        assert_canonical(b, chosen);
+        candidate_to_felt(b, chosen)
+    }
+
+    /// Recombine after [`assert_canonical`]. Without the bound the integer can wrap in the field, for
+    /// example `p` becomes zero.
+    pub(super) fn candidate_to_felt(b: &mut LfmBuilder, c: Candidate) -> Felt {
+        let two32 = b.felt_const(FE::from(1u64 << 32));
+        b.mul_add(c.hi, two32, c.lo)
+    }
+
+    // =============================== the packer ===============================
+
+    /// The half currently under construction.
+    enum Partial {
+        /// Its bytes so far, all compile-time. Always fewer than four.
+        Const(Vec<u8>),
+        /// A machine value occupying the LOW `filled` bytes of the half, with
+        /// `filled` in `1..4`. Its unfilled high bytes are zero, so completing it is
+        /// an addition rather than an or.
+        Mixed(Felt, usize),
+    }
+
+    /// Emits a segment's `u32` halves from a byte-granular walk of its pieces.
+    struct Packer {
+        out: Vec<Felt>,
+        partial: Partial,
+    }
+
+    /// The little-endian value of up to four bytes.
+    fn le_value(bytes: &[u8]) -> u64 {
+        bytes
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (i, &v)| acc | (u64::from(v) << (8 * i)))
+    }
+
+    impl Packer {
+        fn filled(&self) -> usize {
+            match &self.partial {
+                Partial::Const(v) => v.len(),
+                Partial::Mixed(_, f) => *f,
+            }
+        }
+
+        fn push_const(&mut self, b: &mut LfmBuilder, bytes: &[u8]) {
+            for &byte in bytes {
+                // Census (test-only mark): a byte's rows are one body, whatever the run's length.
+                let _s = super::super::builder::census_hook::Scope::new("pack_byte");
+                match core::mem::replace(&mut self.partial, Partial::Const(Vec::new())) {
+                    Partial::Const(mut v) => {
+                        v.push(byte);
+                        if v.len() == BYTES_PER_HALF {
+                            // A label's bytes differ per instance (a group's index): a fresh row
+                            // under the uniform literal form, so the count does not hang on the pool.
+                            let c = b.felt_lit(FE::from(le_value(&v)));
+                            self.out.push(c);
+                            v.clear();
+                        }
+                        self.partial = Partial::Const(v);
+                    }
+                    Partial::Mixed(m, filled) => {
+                        // The byte lands above what is already there, and the high
+                        // bytes are zero, so `add` is exactly an or.
+                        // A statement byte: a literal slot under the uniform literal form.
+                        let w = b.felt_lit(FE::from(u64::from(byte) << (8 * filled)));
+                        let m = b.add(m, w);
+                        if filled + 1 == BYTES_PER_HALF {
+                            self.out.push(m);
+                            self.partial = Partial::Const(Vec::new());
+                        } else {
+                            self.partial = Partial::Mixed(m, filled + 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Merges `v` into the half under construction at byte offset `filled`.
+        /// The destination's higher bytes are zero, so `mul_add` is exactly an or.
+        fn merge(&mut self, b: &mut LfmBuilder, v: Felt, filled: usize) -> Felt {
+            let shift = b.felt_const(FE::from(1u64 << (8 * filled)));
+            match core::mem::replace(&mut self.partial, Partial::Const(Vec::new())) {
+                Partial::Const(c) => {
+                    let base = b.felt_lit(FE::from(le_value(&c)));
+                    b.mul_add(v, shift, base)
+                }
+                Partial::Mixed(m, _) => b.mul_add(v, shift, m),
+            }
+        }
+
+        /// Places a machine value carrying `nbytes` live bytes at the cursor.
+        ///
+        /// One routine covers both a whole half (`nbytes == 4`) and the masked tail
+        /// of an odd-length byte string, because they differ only in width.
+        fn push_partial(&mut self, b: &mut LfmBuilder, v: Felt, nbytes: usize) {
+            debug_assert!((1..=BYTES_PER_HALF).contains(&nbytes));
+            let filled = self.filled();
+            if filled == 0 {
+                // Nothing to merge with: `v` already sits in the low bytes of a
+                // fresh half and its high bytes are zero. No instructions — the path
+                // every aligned program takes, which must stay free or every
+                // registered digest moves.
+                if nbytes == BYTES_PER_HALF {
+                    self.out.push(v);
+                } else {
+                    self.partial = Partial::Mixed(v, nbytes);
+                }
+                return;
+            }
+            let room = BYTES_PER_HALF - filled;
+            if nbytes < room {
+                let merged = self.merge(b, v, filled);
+                self.partial = Partial::Mixed(merged, filled + nbytes);
+            } else if nbytes == room {
+                let merged = self.merge(b, v, filled);
+                self.out.push(merged);
+                self.partial = Partial::Const(Vec::new());
+            } else {
+                // Crosses the boundary: the low `room` bytes finish this half and
+                // the rest opens the next.
+                let (lo, hi) = split_half(b, v, room);
+                let merged = self.merge(b, lo, filled);
+                self.out.push(merged);
+                self.partial = Partial::Mixed(hi, nbytes - room);
+            }
+        }
+
+        fn push_half(&mut self, b: &mut LfmBuilder, d: Felt) {
+            self.push_partial(b, d, BYTES_PER_HALF);
+        }
+
+        fn finish(mut self, b: &mut LfmBuilder) -> Vec<Felt> {
+            match self.partial {
+                // A trailing partial half's unused high bytes are zero either way.
+                Partial::Const(v) if v.is_empty() => {}
+                Partial::Const(v) => {
+                    let c = b.felt_lit(FE::from(le_value(&v)));
+                    self.out.push(c);
+                }
+                Partial::Mixed(m, _) => self.out.push(m),
+            }
+            self.out
+        }
+    }
+
+    /// Split at a byte boundary with disjoint weighted sums of canonical bits. Keep recomposition:
+    /// `BitDec` allows values up to `p − 1`, so only equality to the two pieces proves that the input
+    /// fits four bytes.
+    pub(super) fn split_half(b: &mut LfmBuilder, d: Felt, k: usize) -> (Felt, Felt) {
+        assert!(
+            (1..BYTES_PER_HALF).contains(&k),
+            "split_half: k must be in 1..4, got {k}"
+        );
+        let bits = b.bit_dec(d, 8 * BYTES_PER_HALF);
+        let lo = legacy_bits_to_felt(b, &bits[..8 * k]);
+        let hi = legacy_bits_to_felt(b, &bits[8 * k..]);
+        let shift = b.felt_const(FE::from(1u64 << (8 * k)));
+        let recomposed = b.mul_add(hi, shift, lo);
+        b.assert_eq(d, recomposed);
+        (lo, hi)
+    }
+
+    /// Pack at the byte cursor. Aligned runtime halves pass through without instructions and unaligned
+    /// halves are spliced.
+    pub(super) fn pack_pieces(pieces: &[SegPiece], b: &mut LfmBuilder) -> Vec<Felt> {
+        let mut p = Packer {
+            out: Vec::new(),
+            partial: Partial::Const(Vec::new()),
+        };
+        for piece in pieces {
+            let _s = super::super::builder::census_hook::Scope::new("pack_piece");
+            match piece {
+                SegPiece::Const(bytes) => p.push_const(b, bytes),
+                SegPiece::Halves(halves) => {
+                    for h in halves {
+                        p.push_half(b, *h);
+                    }
+                }
+            }
+        }
+        p.finish(b)
+    }
+
+    /// Return the reject bit for two `u32` halves. [`edsl::is_nonzero`] detects a zero gap from maximal
+    /// `hi`, then tests `lo` masked by that equality. With the half bounds from [`assert_canonical`],
+    /// this is the host's integer comparison.
+    pub(super) fn candidate_out_of_range(b: &mut LfmBuilder, c: Candidate) -> Bit {
+        let hi_max = b.felt_const(FE::from(HI_MAX));
+        let one = b.felt_const(FE::one());
+        let g = b.sub(hi_max, c.hi);
+        let hi_not_max = legacy_is_nonzero(b, g);
+        let hi_is_max = b.sub(one, hi_not_max.as_felt());
+        let witness = b.mul(hi_is_max, c.lo);
+        legacy_is_nonzero(b, witness)
+    }
+
+    fn legacy_is_nonzero(b: &mut LfmBuilder, x: Felt) -> Bit {
+        let s = b.mul(x, x);
+        let q = b.div(x, s);
+        Bit(b.mul(x, q).0)
+    }
+
+    fn legacy_bits_to_felt(b: &mut LfmBuilder, bits: &[Bit]) -> Felt {
+        let two = b.felt_const(FE::from(2u64));
+        let mut iter = bits.iter().rev();
+        let mut acc = iter.next().expect("at least one bit").as_felt();
+        for bit in iter {
+            acc = b.mul_add(acc, two, bit.as_felt());
+        }
+        acc
+    }
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::super::builder::census_hook;
+    use super::*;
+
+    fn halves(b: &mut LfmBuilder, n: usize, base: u64) -> Vec<Felt> {
+        (0..n)
+            .map(|i| b.felt_lit(FE::from(base + i as u64)))
+            .collect()
+    }
+
+    /// The ported packer and draw helpers are the pre-port ones instruction for instruction and
+    /// scope mark for scope mark: constant runs of every length and alignment, aligned and
+    /// spliced halves, a trailing partial half; one to three candidates with and without a
+    /// liveness cell; a split at each byte; on interned and uniform builders, open and closed.
+    #[test]
+    fn ported_packer_and_draws_match_the_legacy_ones() {
+        for (uniform, closed) in [(false, false), (true, false), (true, true)] {
+            let run = |legacy: bool| {
+                census_hook::ON.with(|o| o.set(true));
+                census_hook::N.with(|n| n.set(0));
+                census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                b.intern_release(&[super::super::word::base_word(FE::from(HI_MAX))]);
+                if closed {
+                    b.close_pool();
+                }
+                let h = halves(&mut b, 6, 1000);
+                let layouts: Vec<Vec<SegPiece>> = vec![
+                    vec![SegPiece::Halves(h[..2].to_vec())],
+                    vec![SegPiece::Const(vec![1, 2, 3, 4, 5])],
+                    vec![
+                        SegPiece::Const(vec![7]),
+                        SegPiece::Halves(h[..3].to_vec()),
+                        SegPiece::Const(vec![8, 9]),
+                    ],
+                    vec![
+                        SegPiece::Const(vec![1, 2, 3]),
+                        SegPiece::Halves(h[2..4].to_vec()),
+                        SegPiece::Const(vec![4, 5, 6, 7, 8, 9, 10]),
+                        SegPiece::Halves(h[4..].to_vec()),
+                    ],
+                    vec![
+                        SegPiece::Const(vec![1, 2]),
+                        SegPiece::Halves(h[..1].to_vec()),
+                    ],
+                ];
+                for pieces in &layouts {
+                    let _ = if legacy {
+                        legacy_tr::pack_pieces(pieces, &mut b)
+                    } else {
+                        pack_pieces(pieces, &mut b)
+                    };
+                }
+                let c: Vec<Candidate> = (0..3)
+                    .map(|i| Candidate {
+                        lo: h[2 * i],
+                        hi: h[2 * i + 1],
+                    })
+                    .collect();
+                for n in 1..=3 {
+                    for live in [None, Some(h[5])] {
+                        let _ = if legacy {
+                            legacy_tr::felt_of_candidates_live(&mut b, &c[..n], live)
+                        } else {
+                            felt_of_candidates_live(&mut b, &c[..n], live)
+                        };
+                    }
+                }
+                for k in 1..4 {
+                    let _ = if legacy {
+                        legacy_tr::split_half(&mut b, h[k], k)
+                    } else {
+                        split_half(&mut b, h[k], k)
+                    };
+                }
+                if legacy {
+                    legacy_tr::assert_canonical(&mut b, c[0]);
+                    let _ = legacy_tr::candidate_to_felt(&mut b, c[1]);
+                    let _ = legacy_tr::candidate_out_of_range(&mut b, c[2]);
+                } else {
+                    assert_canonical(&mut b, c[0]);
+                    let _ = candidate_to_felt(&mut b, c[1]);
+                    let _ = candidate_out_of_range(&mut b, c[2]);
+                }
+                census_hook::ON.with(|o| o.set(false));
+                let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                format!("{:?} {:?}", b.instrs(), marks)
+            };
+            assert_eq!(run(true), run(false), "uniform {uniform} closed {closed}");
+        }
+    }
 }

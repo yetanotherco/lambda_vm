@@ -468,21 +468,13 @@ pub fn wrap_merkle_tree_root(b: &mut LfmBuilder, leaves: &[WrapDigest]) -> WrapD
 /// not returned. The executor writes `0/0 = 1` there and never errors, because
 /// numerator and denominator vanish together.
 pub fn is_nonzero(b: &mut LfmBuilder, x: Felt) -> Bit {
-    let s = b.mul(x, x);
-    let q = b.div(x, s);
-    Bit(b.mul(x, q).0)
+    kc_body::tr::is_nonzero(b, x)
 }
 
 /// `Σ_i 2^i · bits[i]`, bits low-to-high — the value a bit decomposition stands
 /// for. Horner from the top: one `MulAdd` per bit after the first.
 pub fn bits_to_felt(b: &mut LfmBuilder, bits: &[Bit]) -> Felt {
-    let two = b.felt_const(FE::from(2u64));
-    let mut iter = bits.iter().rev();
-    let mut acc = iter.next().expect("at least one bit").as_felt();
-    for bit in iter {
-        acc = b.mul_add(acc, two, bit.as_felt());
-    }
-    acc
+    kc_body::tr::bits_to_felt(b, bits)
 }
 
 // ============================== Blake3Chain ==============================

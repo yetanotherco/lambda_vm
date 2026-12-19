@@ -53,6 +53,7 @@ impl KcBuild for LfmBuilder {
     type Bit = Bit;
     type LitFelt = FE;
     type LitExt = FEE;
+    type LitByte = u8;
 
     fn eadd(&mut self, a: Ext, b: Ext) -> Ext {
         LfmBuilder::eadd(self, a, b)
@@ -135,6 +136,40 @@ impl KcBuild for LfmBuilder {
     }
     fn felt_cell(&mut self, f: Felt) -> Cell {
         f.as_cell()
+    }
+    fn add(&mut self, a: Felt, b: Felt) -> Felt {
+        LfmBuilder::add(self, a, b)
+    }
+    fn sub(&mut self, a: Felt, b: Felt) -> Felt {
+        LfmBuilder::sub(self, a, b)
+    }
+    fn div(&mut self, a: Felt, b: Felt) -> Felt {
+        LfmBuilder::div(self, a, b)
+    }
+    fn assert_eq(&mut self, a: Felt, b: Felt) {
+        LfmBuilder::assert_eq(self, a, b)
+    }
+    #[track_caller]
+    fn felt_lit(&mut self, v: FE) -> Felt {
+        LfmBuilder::felt_lit(self, v)
+    }
+    fn lit_le(&mut self, bytes: &[u8], shift: u32) -> FE {
+        assert!(bytes.len() <= 4, "a literal half holds at most four bytes");
+        let v = bytes
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (i, &v)| acc | (u64::from(v) << (8 * i)));
+        FE::from(v << (8 * shift))
+    }
+    fn bit_dec32(&mut self, x: Felt) -> [Bit; 32] {
+        let bits = LfmBuilder::bit_dec(self, x, 32);
+        bits.try_into().expect("a 32-bit decomposition")
+    }
+    fn bit_felt(&mut self, bit: Bit) -> Felt {
+        bit.as_felt()
+    }
+    fn felt_bit(&mut self, f: Felt) -> Bit {
+        Bit(f.addr())
     }
     fn felt_ext(&mut self, f: Felt) -> Ext {
         f.as_ext()

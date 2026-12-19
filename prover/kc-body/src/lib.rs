@@ -23,6 +23,7 @@ pub mod fold;
 pub mod poly;
 pub mod pre;
 pub mod stacked;
+pub mod tr;
 
 /// A constant the code itself fixes (never instance data): its pool resolution is a function of
 /// the value and the release prologue alone.
@@ -69,6 +70,9 @@ pub trait KcBuild {
     type LitFelt: Copy;
     /// An extension literal: an instance value the body passes through, never reads.
     type LitExt: Copy;
+    /// One byte of a constant byte run (a domain tag, a label, a fork index): passed through,
+    /// never read; [`KcBuild::lit_le`] packs a literal from a few of them.
+    type LitByte: Copy;
 
     fn eadd(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
     fn esub(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
@@ -93,6 +97,25 @@ pub trait KcBuild {
     fn felt_const_use(&mut self, c: ConstUse<Self::LitFelt>) -> Self::Felt;
     /// A pooled word constant whose four lanes the code fixes (a midstate).
     fn word_code(&mut self, lanes: [u64; 4]) -> Self::Cell;
+    /// `a + b` in the base field.
+    fn add(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
+    /// `a − b` in the base field.
+    fn sub(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
+    /// `a / b`, constrained as `b·out = a`.
+    fn div(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
+    /// `a = b`, asserted (nothing flows back).
+    fn assert_eq(&mut self, a: Self::Felt, b: Self::Felt);
+    /// A per-instance base value as its literal row (fresh under the uniform literal form).
+    fn felt_lit(&mut self, v: Self::LitFelt) -> Self::Felt;
+    /// The little-endian value of up to four literal bytes, shifted up by `shift` bytes: a
+    /// literal (the body never sees the value).
+    fn lit_le(&mut self, bytes: &[Self::LitByte], shift: u32) -> Self::LitFelt;
+    /// A base wire's 32 bits, low to high (one decomposition).
+    fn bit_dec32(&mut self, x: Self::Felt) -> [Self::Bit; 32];
+    /// A boolean wire read as a base wire (no instruction).
+    fn bit_felt(&mut self, bit: Self::Bit) -> Self::Felt;
+    /// A base wire read as a boolean wire (no instruction).
+    fn felt_bit(&mut self, f: Self::Felt) -> Self::Bit;
     /// A base wire as a word cell (no instruction).
     fn felt_cell(&mut self, f: Self::Felt) -> Self::Cell;
     /// A base wire read as an extension wire (no instruction).
