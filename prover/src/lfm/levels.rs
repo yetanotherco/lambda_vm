@@ -1256,7 +1256,23 @@ fn cover_in(
         ],
         rounds,
     };
-    let entry = file.cover(&needs).ok_or_else(|| {
+    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the range join
+    // padded to the largest covering entry (the mutation test of the least-cover rule).
+    #[cfg(feature = "r2-fault")]
+    let larger = what == "range join"
+        && super::route2_open::r2_fault_word().as_deref() == Some("range-join-pad-larger");
+    #[cfg(not(feature = "r2-fault"))]
+    let larger = false;
+    let entry = if larger {
+        eprintln!("R2FAULT range-join-pad-larger: the prover pads the join to the largest cover");
+        file.entries
+            .iter()
+            .filter(|e| needs.fits(&e.l1))
+            .max_by_key(|e| (super::designb_tier::tier_rows(&e.l1), tier_bytes(&e.l1)))
+    } else {
+        file.cover(&needs)
+    };
+    let entry = entry.ok_or_else(|| {
         format!(
             "{what}'s tier is not in the release's tier file and no entry covers its rows \
              ({} entries; tier rows {}): refused, the release needs a ceiling tier above it",
