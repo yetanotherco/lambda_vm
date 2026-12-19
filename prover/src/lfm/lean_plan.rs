@@ -2289,13 +2289,13 @@ fn par_map<T: Sync, R: Send>(
 fn w_rows_line(
     line: &str,
 ) -> Result<(Option<String>, [usize; crate::lfm::compiler::NUM_CHIPS]), String> {
-    let v = line
-        .split_whitespace()
-        .last()
-        .ok_or("an empty rows line")?;
+    let v = line.split_whitespace().last().ok_or("an empty rows line")?;
     let nums = |s: &str| -> Result<Vec<usize>, String> {
         s.split(',')
-            .map(|x| x.parse::<usize>().map_err(|e| format!("a rows line {v}: {e}")))
+            .map(|x| {
+                x.parse::<usize>()
+                    .map_err(|e| format!("a rows line {v}: {e}"))
+            })
             .collect()
     };
     let mut rows = [0usize; crate::lfm::compiler::NUM_CHIPS];
@@ -2304,7 +2304,11 @@ fn w_rows_line(
         1 => {
             let r = nums(parts[0])?;
             if r.len() != rows.len() {
-                return Err(format!("a rows line of {} chips, not {}", r.len(), rows.len()));
+                return Err(format!(
+                    "a rows line of {} chips, not {}",
+                    r.len(),
+                    rows.len()
+                ));
             }
             rows.copy_from_slice(&r);
             Ok((None, rows))
@@ -2318,7 +2322,9 @@ fn w_rows_line(
             rows[8..12].copy_from_slice(&lean[1..5]);
             Ok((Some(parts[0].to_string()), rows))
         }
-        _ => Err(format!("a rows line {v}: <hex>/<lfm>/<lean>/<rounds> or 13 rows")),
+        _ => Err(format!(
+            "a rows line {v}: <hex>/<lfm>/<lean>/<rounds> or 13 rows"
+        )),
     }
 }
 
@@ -2345,7 +2351,9 @@ fn w_rows_leaves(
     let (plan, leaves, anchor_bits) =
         crate::lfm::cluster_levels::w_release_anchor(elf, spec.anchor, spec.topology, key)?;
     if anchor_bits != *bits || leaves != nleaves {
-        return Err("the anchor's W plan bits or leaf count are not the range files': refused".into());
+        return Err(
+            "the anchor's W plan bits or leaf count are not the range files': refused".into(),
+        );
     }
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let mut lines = Vec::new();
@@ -2367,7 +2375,8 @@ fn w_rows_leaves(
         }
         Ok((tier, child))
     })?;
-    let all: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> = lines.iter().map(|(_, r)| *r).collect();
+    let all: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> =
+        lines.iter().map(|(_, r)| *r).collect();
     let candidates = TierBuilder::ceiling_candidates(&all, spec.rungs, spec.step);
     let ceil = par_map(&candidates, |rows| {
         Ok(w_release_leaf_of_rows(&plan, *rows)
@@ -2380,7 +2389,10 @@ fn w_rows_leaves(
         let t = level1_tier(&child.artifacts);
         eprintln!(
             "W CEILING {k} rows {} tier rows {} tier {}",
-            rows.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
+            rows.iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
             tier_rows(&t),
             hex(&tier_bytes(&t))
         );
