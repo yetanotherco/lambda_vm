@@ -167,25 +167,11 @@ const GRID_CYCLES: usize = 12 << 20;
 /// The grid in windows: 1 (no grid) off a route-2 pair attempt (`grid` false: the attempt's
 /// [`super::range::LateCut::grid`]), or when the window does not divide it.
 fn grid_windows(window: usize, grid: bool) -> usize {
-    let cycles = grid_cycles();
-    if grid && window > 0 && cycles.is_multiple_of(window) {
-        cycles / window
+    if grid && window > 0 && GRID_CYCLES.is_multiple_of(window) {
+        GRID_CYCLES / window
     } else {
         1
     }
-}
-
-/// Design A15 experiment (A/B word, goes after the A/B): the pair grid in 2^20-cycle windows
-/// (`ZF_A15_GRID`, default 12).
-fn grid_cycles() -> usize {
-    static CYCLES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CYCLES.get_or_init(|| {
-        std::env::var("ZF_A15_GRID")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&w| w > 0)
-            .map_or(GRID_CYCLES, |w| w << 20)
-    })
 }
 
 /// The most cycles a count runs: the block's clock limit, past which no block
@@ -1001,15 +987,14 @@ fn placed_cuts(
     rule: &CutRule,
     seconds: f64,
     g: usize,
-    pair: bool,
 ) -> Vec<usize> {
     let placed = match rule.placement() {
         // A grid cut is a route-2 pair-fixed attempt's: its worker sends no leaf.
-        Placement::Sum(w) if pair => place_on(counts, workers, window, &w.pair_fixed(), g),
+        Placement::Sum(w) if g > 1 => place_on(counts, workers, window, &w.pair_fixed(), g),
         Placement::Sum(w) => place_on(counts, workers, window, w, g),
         Placement::Staged(m) => place_staged_on(counts, workers, window, m, g),
     };
-    let weights = if pair {
+    let weights = if g > 1 {
         format!("{} (pair-fixed grid of {g} windows)", rule.id())
     } else {
         rule.id().to_string()
@@ -1038,7 +1023,6 @@ pub(crate) fn rule_cuts(
             rule,
             t.elapsed().as_secs_f64(),
             1,
-            false,
         )),
         Err(CountEnd::Refused(refused)) => {
             even_cuts(program, input, window, workers, &refused, stop)
@@ -1208,7 +1192,6 @@ pub(super) fn place_late(
             rule,
             t.elapsed().as_secs_f64(),
             grid_windows(window, late.grid()),
-            late.grid() && (grid_windows(window, true) > 1 || grid_cycles() != GRID_CYCLES),
         )),
         Err(CountEnd::Refused(refused)) => {
             even_cuts(program, input, window, workers, &refused, stop)

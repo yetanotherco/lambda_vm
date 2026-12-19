@@ -5868,13 +5868,6 @@ type LeanFillOutcome = (
 );
 
 /// Fill each wave's lean records while the next base groups land.
-/// Design A15 A/B word (goes after the A/B): `ZF_A15_LEANLATE=1` joins level 1's lean prefill on
-/// the fill's lean part.
-fn a15_lean_late() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZF_A15_LEANLATE").is_ok_and(|v| v == "1"))
-}
-
 fn spawn_level1_lean_fill<'scope, 'env>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     program: &'env LfmProgram,
@@ -7541,13 +7534,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             };
             let a14_validated = now();
             drop(lean_tx);
-            // Design A15 (A/B word ZF_A15_LEANLATE): the lean prefill joined on the fill's lean part,
-            // so its wait overlaps the chips' traces.
-            let (lean_fill, late_fill) = if fill_parts_on && a15_lean_late() {
-                (None, lean_fill)
-            } else {
-                (lean_fill, None)
-            };
             let lean = match lean_fill {
                 Some(fill) => {
                     let (prefilled, stats) = fill
@@ -7563,7 +7549,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             // parts channel, so this final fill can use the global pool.
             let execution = {
                 let split = execution.split;
-                let (prefilled, mut lean) = match lean {
+                let (prefilled, lean) = match lean {
                     Some((prefilled, stats, done)) => (
                         Some(prefilled.map_err(|e| format!("level 1: {e}"))?),
                         Some((stats, done)),
@@ -7571,50 +7557,15 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     None => (None, None),
                 };
                 let t = std::time::Instant::now();
-                let late_err = std::sync::Mutex::new(None::<String>);
-                let late_done = std::sync::Mutex::new(None);
-                let filled = match late_fill {
-                    Some(handle) => super::proof::lfm_fill_executed_parts_lean_late(
-                        program,
-                        execution,
-                        hasher,
-                        executed - execute_from,
-                        super::wlfm::chip_records(),
-                        || match handle.join() {
-                            Ok((prefilled, stats)) => {
-                                *late_done.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some((stats, now()));
-                                prefilled
-                                    .map_err(|e| {
-                                        *late_err.lock().unwrap_or_else(|e| e.into_inner()) =
-                                            Some(format!("level 1: {e}"));
-                                    })
-                                    .ok()
-                            }
-                            Err(_) => {
-                                *late_err.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some("level 1's lean fill thread panicked".to_string());
-                                None
-                            }
-                        },
-                    ),
-                    None => super::proof::lfm_fill_executed_parts(
-                        program,
-                        execution,
-                        hasher,
-                        executed - execute_from,
-                        super::wlfm::chip_records(),
-                        prefilled,
-                        fill_parts_on,
-                    ),
-                };
-                if let Some(e) = late_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    return Err(e);
-                }
-                if let Some(done) = late_done.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    eprintln!("A15 LEANLATE lean joined at {:.3}", done.1);
-                    lean = Some(done);
-                }
+                let filled = super::proof::lfm_fill_executed_parts(
+                    program,
+                    execution,
+                    hasher,
+                    executed - execute_from,
+                    super::wlfm::chip_records(),
+                    prefilled,
+                    fill_parts_on,
+                );
                 let fill = t.elapsed().as_secs_f64();
                 let fill_split = super::proof::take_fill_split().unwrap_or_default();
                 let lean_parts = super::proof::take_lean_parts().unwrap_or_default();
