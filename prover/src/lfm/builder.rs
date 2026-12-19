@@ -1944,7 +1944,7 @@ pub(crate) mod census_hook {
     /// kcreplay: the commit label as its bytes are absorbed (the plan's, or a test override).
     #[inline(always)]
     pub(crate) fn absorbed_label(label: u64) -> u64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "canon-tiers"))]
         if let Some(v) = OVR_LABEL.with(|o| o.get()) {
             return v;
         }
@@ -1954,7 +1954,7 @@ pub(crate) mod census_hook {
     /// override).
     #[inline(always)]
     pub(crate) fn absorbed_fork(g: u64) -> u64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "canon-tiers"))]
         if let Some(v) = OVR_FORK.with(|o| o.get()) {
             return v;
         }
@@ -2013,11 +2013,10 @@ pub(crate) mod census_hook {
         pub(crate) static STRIPPED: Cell<usize> = const { Cell::new(0) };
         /// Schedule v2: while set, a stripped builder appends each literal row's four lanes.
         pub(crate) static CAPTURE: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
-        /// kcreplay (test only): the value the commit label's / the fork index's absorbed bytes
-        /// take instead of the plan's, to locate each literal's bytes at release.
-        #[cfg(test)]
+        /// The value the commit label's / the fork index's absorbed bytes take instead of the
+        /// plan's, to locate each literal's bytes at release (tests, and the K / C bundle's
+        /// generation, `kc_bundle::collect_record`; set by code only, never by a proof or env).
         pub(crate) static OVR_LABEL: Cell<Option<u64>> = const { Cell::new(None) };
-        #[cfg(test)]
         pub(crate) static OVR_FORK: Cell<Option<u64>> = const { Cell::new(None) };
         /// kcreplay (test only): `(base, add)`: a CPU table whose timestamp base is `base` takes
         /// `base + add` when its interactions are built.

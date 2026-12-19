@@ -40,8 +40,9 @@ fn main() {
 }
 
 /// kcsound stage 3: `LAMBDA_VM_KC_SOURCE`, BLAKE3 of the K / C body's sources (every file of the
-/// kc-body crate's `src/`, and the prover's classifier, key grammar, adapter, builder and bundle
-/// loader), sorted paths and bytes; no features (one bundle for every verifier build). A K / C
+/// kc-body crate's `src/`, and the prover's classifier, key grammar, adapter, builder, bundle
+/// loader and `whir_block.rs`, where the K / C arm `emit_kc_group` and its rows live), sorted
+/// paths and bytes; no features (one bundle for every verifier build). A K / C
 /// bundle stores the digest of the build that made it and a verifier refuses another
 /// (`lfm::kc_bundle::KC_SOURCE_DIGEST`). Any read error fails the build.
 fn kc_source(ws: &std::path::Path, manifest: &std::path::Path) {
@@ -53,6 +54,7 @@ fn kc_source(ws: &std::path::Path, manifest: &std::path::Path) {
         "kc_adapter.rs",
         "builder.rs",
         "kc_bundle.rs",
+        "whir_block.rs",
     ] {
         paths.push(manifest.join("src/lfm").join(f));
     }

@@ -1746,6 +1746,51 @@ fn kc_shadow(
     src: super::super::kc_bundle::DecodeFrom,
     (cap, stream, addrs, outs): CaptureOut<'_>,
 ) -> Result<bool, String> {
+    let Some((cap2, stream2, addrs2, outs2)) =
+        kc_decoded_run(b, plan, front, g, args, front_end, absolute, src)?
+    else {
+        return Ok(false);
+    };
+    if addrs2 != addrs {
+        return Err(format!(
+            "its decoded arm emits {addrs2} addresses, capture {addrs}"
+        ));
+    }
+    if outs2 != outs {
+        return Err("its decoded arm's bus outputs differ from capture's".into());
+    }
+    if stream2.as_ref() != stream {
+        return Err("its decoded arm's structural stream differs from capture's".into());
+    }
+    if cap2 != cap {
+        let at = cap2.iter().zip(cap).position(|(a, b)| a != b);
+        return Err(format!(
+            "its decoded arm's literal lanes differ from capture's ({} vs {} lanes, first \
+             difference at {at:?})",
+            cap2.len(),
+            cap.len()
+        ));
+    }
+    Ok(true)
+}
+
+/// A decoded-arm run's literal lanes, structural stream digest, address count and outputs.
+type DecodedRun = (Vec<u64>, Option<[u8; 32]>, u64, Vec<(u64, u64)>);
+
+/// One stripped run of group `g` on the decoded-key arm ([`kc_shadow`]): `None` when it is not
+/// decodable (not admitted, or a digest its source lacks).
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn kc_decoded_run(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &super::super::whir_block::LeafFront,
+    g: usize,
+    args: &Args,
+    front_end: u64,
+    absolute: &Arc<[bool]>,
+    src: super::super::kc_bundle::DecodeFrom,
+) -> Result<Option<DecodedRun>, String> {
     use super::super::kc_bundle::{BUNDLE_MISS, DECODE_FROM, DECODED_TOOK};
     use super::super::whir_block::KC_DECODED;
     let first = b.next_addr();
@@ -1781,38 +1826,237 @@ fn kc_shadow(
     let _ = b.seal();
     let outputs = match r {
         Ok(o) => o,
-        Err(_) if missed => return Ok(false),
+        Err(_) if missed => return Ok(None),
         Err(e) => return Err(format!("its decoded arm: {e}")),
     };
     if !took {
-        return Ok(false);
+        return Ok(None);
     }
     let outs2: Vec<(u64, u64)> = outputs
         .iter()
         .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
         .collect();
     let stream2 = stream2.map(|d| d.finish(addrs2, &outs2));
-    if addrs2 != addrs {
+    Ok(Some((cap2, stream2, addrs2, outs2)))
+}
+
+/// ★ kcsound stage 3, the fast replay: group `g`'s record from the pinned bundle by its key's
+/// digest (the shared classifier on the builder as the body finds it, `prologue` the release
+/// prologue's digest), and its literal lanes from the record's recipes over the classifier's plan
+/// values (the commit label, the fork index, the affine lanes). Nothing is emitted. `None`: not
+/// replayable (the classifier does not admit the group, or the bundle has no record for its key).
+#[cfg(feature = "parallel")]
+pub(crate) fn kc_replay(
+    plan: &WhirBlockPlan,
+    front: &super::super::whir_block::LeafFront,
+    g: usize,
+    b: &LfmBuilder,
+    prologue: &[u8; 32],
+    bundle: &'static super::super::kc_bundle::KcBundle,
+) -> Result<Option<(&'static super::super::kc_bundle::KcRecord, Vec<u64>)>, String> {
+    use super::super::whir_block::kc::KcVerdict;
+    let KcVerdict::Eligible(call) = plan.kc_classify(front, g, b, prologue)? else {
+        return Ok(None);
+    };
+    let Some(rec) = bundle.records.get(&call.shape.digest()) else {
+        return Ok(None);
+    };
+    let lanes = rec.lanes_of(call.label, call.fork, &call.lanes)?;
+    Ok(Some((rec, lanes)))
+}
+
+/// Whether a replayed record and its lanes are a capture's: its stream digest, address count,
+/// outputs and every literal lane. Returns which part differs.
+#[cfg(feature = "parallel")]
+fn kc_replay_fits(
+    rec: &super::super::kc_bundle::KcRecord,
+    lanes: &[u64],
+    (cap, stream, addrs, outs): CaptureOut<'_>,
+) -> Result<(), String> {
+    if stream != Some(&rec.stream) {
+        return Err("its record's structural stream differs from capture's".into());
+    }
+    if rec.addrs != addrs {
         return Err(format!(
-            "its decoded arm emits {addrs2} addresses, capture {addrs}"
+            "its record has {} addresses, capture {addrs}",
+            rec.addrs
         ));
     }
-    if outs2 != outs {
-        return Err("its decoded arm's bus outputs differ from capture's".into());
+    if rec.outputs != outs {
+        return Err("its record's bus outputs differ from capture's".into());
     }
-    if stream2.as_ref() != stream {
-        return Err("its decoded arm's structural stream differs from capture's".into());
-    }
-    if cap2 != cap {
-        let at = cap2.iter().zip(cap).position(|(a, b)| a != b);
+    if lanes != cap {
+        let at = lanes.iter().zip(cap).position(|(a, b)| a != b);
         return Err(format!(
-            "its decoded arm's literal lanes differ from capture's ({} vs {} lanes, first \
-             difference at {at:?})",
-            cap2.len(),
+            "its replayed literal lanes differ from capture's ({} vs {} lanes, first difference \
+             at {at:?})",
+            lanes.len(),
             cap.len()
         ));
     }
-    Ok(true)
+    Ok(())
+}
+
+/// The release generation (`lean_plan kcbundle`, the process maps as the decoded arm's source):
+/// group `g`, whose decoded arm reproduced its capture, adds to its key's record. The key's first
+/// group runs the decoded arm four more times with the absorbed commit label / fork index moved
+/// (`census_hook::OVR_*`: each literal's label and fork bytes and their places); every group
+/// narrows the affine candidates ([`super::super::kc_bundle::GenRec`]).
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn kc_collect_record(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &super::super::whir_block::LeafFront,
+    g: usize,
+    args: &Args,
+    front_end: u64,
+    absolute: &Arc<[bool]>,
+    prologue: &[u8; 32],
+    (cap, stream, addrs, outs): CaptureOut<'_>,
+) -> Result<(), String> {
+    use super::super::kc_bundle::{COLLECT, DecodeFrom, GenRec};
+    use super::super::whir_block::kc::KcVerdict;
+    use std::collections::BTreeMap;
+    let KcVerdict::Eligible(call) = plan.kc_classify(front, g, b, prologue)? else {
+        return Ok(());
+    };
+    let digest = call.shape.digest();
+    let narrow = |rec: &mut GenRec| {
+        if Some(&rec.stream) != stream || rec.addrs != addrs || rec.outputs != outs {
+            rec.bad = Some("two groups of the key differ in structure".into());
+        }
+        rec.narrow(cap, call.label, call.fork, &call.lanes);
+    };
+    {
+        let mut c = COLLECT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(c) = c.as_mut() else {
+            return Ok(());
+        };
+        if let Some(rec) = c.records.get_mut(&digest) {
+            narrow(rec);
+            return Ok(());
+        }
+    }
+    // The key's first group: the label's and the fork index's byte places.
+    const M: u64 = 0x8877_6655_4433_2211;
+    let mut moved = |label: Option<u64>, fork: Option<u64>| -> Result<Vec<u64>, String> {
+        hook::OVR_LABEL.with(|x| x.set(label));
+        hook::OVR_FORK.with(|x| x.set(fork));
+        let r = kc_decoded_run(
+            b,
+            plan,
+            front,
+            g,
+            args,
+            front_end,
+            absolute,
+            DecodeFrom::Process,
+        );
+        hook::OVR_LABEL.with(|x| x.set(None));
+        hook::OVR_FORK.with(|x| x.set(None));
+        match r? {
+            Some((v, s, a, o)) if s.as_ref() == stream && a == addrs && o == outs => Ok(v),
+            Some(_) => Err("a moved label or fork index changes its structure".into()),
+            None => Err("not decodable with a moved label or fork index".into()),
+        }
+    };
+    let (l1, l0) = (moved(Some(M), None)?, moved(Some(0), None)?);
+    let (f1, f0) = (moved(None, Some(M))?, moved(None, Some(0))?);
+    let decode = |d: u64| -> Option<Vec<(u8, u8)>> {
+        let mut m = Vec::new();
+        for pos in 0..8u8 {
+            let byte = (d >> (8 * pos as u32)) & 0xff;
+            if byte == 0 {
+                continue;
+            }
+            let i = (0..8u8).find(|&i| (M >> (8 * i as u32)) & 0xff == byte)?;
+            m.push((pos, i));
+        }
+        Some(m)
+    };
+    let mut bad: Option<String> = None;
+    let mut places = BTreeMap::new();
+    for j in 0..cap.len() {
+        if [l1.len(), l0.len(), f1.len(), f0.len()]
+            .iter()
+            .any(|&n| n != cap.len())
+        {
+            bad = Some("the literal count follows the label or the fork index".into());
+            break;
+        }
+        let (Some(lab), Some(fork)) = (
+            decode(l1[j].wrapping_sub(l0[j])),
+            decode(f1[j].wrapping_sub(f0[j])),
+        ) else {
+            bad = Some(format!(
+                "literal lane {j}: label or fork bytes not byte-placed"
+            ));
+            break;
+        };
+        if !lab.is_empty() || !fork.is_empty() {
+            places.insert(j as u32, (lab, fork));
+        }
+    }
+    // Affine candidates: an instance-kind table's own lanes (set 0), by value (zero and values
+    // more than 64 lanes share left out: those stay constants).
+    let kinds = plan.kc_facts(front, g, b, None)?.kinds;
+    let mut by_value: HashMap<u64, Vec<(u32, super::super::kc_shape::AffId, u8)>> = HashMap::new();
+    for (a, (id, lane)) in call.lanes.iter().enumerate() {
+        let instance = id.set == 0
+            && kinds.get(id.table as usize).is_some_and(|k| {
+                matches!(
+                    k.as_str(),
+                    "CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P"
+                )
+            });
+        if !instance {
+            continue;
+        }
+        for (c, &v) in lane.iter().enumerate() {
+            if v != 0 {
+                by_value
+                    .entry(v)
+                    .or_default()
+                    .push((a as u32, *id, c as u8));
+            }
+        }
+    }
+    let mut rec = GenRec {
+        stream: stream.copied().unwrap_or([0; 32]),
+        addrs,
+        outputs: outs.to_vec(),
+        cap0: cap.to_vec(),
+        label0: call.label,
+        fork0: call.fork,
+        places,
+        cands: BTreeMap::new(),
+        varies: Default::default(),
+        groups: 1,
+        bad: bad.or_else(|| stream.is_none().then(|| "no stream digest".to_string())),
+    };
+    for (j, &v) in cap.iter().enumerate() {
+        let r = rec.rest(j as u32, v, call.label, call.fork);
+        if let Some(list) = by_value.get(&r)
+            && list.len() <= 64
+        {
+            rec.cands.insert(j as u32, list.clone());
+        }
+    }
+    let mut c = COLLECT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(c) = c.as_mut() {
+        match c.records.get_mut(&digest) {
+            Some(prev) => narrow(prev),
+            None => {
+                c.records.insert(digest, rec);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// ★ Change L: whether a stripped run of a group fits the record it would take: the record has a
@@ -2036,6 +2280,9 @@ fn walk_parts(
                 };
                 let _ = b.seal();
                 let mut spare = ctx.scratch.lock().unwrap().pop();
+                // The release prologue's digest (the K / C classifier's), once a worker.
+                #[cfg(feature = "parallel")]
+                let mut kc_prologue: Option<[u8; 32]> = None;
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     if i >= groups.len() {
@@ -2209,29 +2456,78 @@ fn walk_parts(
                                     // kcsound stage 3: shadow mode under a version-7 key (and while
                                     // the release generation collects): the decoded-key arm must
                                     // reproduce capture, else the proof is refused.
+                                    // Under the pinned bundle the fast replay (the key's
+                                    // record and its recipes, no emission); while the release
+                                    // generation collects, the decoded arm, then the record.
                                     #[cfg(feature = "parallel")]
                                     if let Some(src) = super::super::kc_bundle::shadow_source()
                                         && matches!(classes_of.get(i).copied(), Some('K' | 'C'))
                                     {
-                                        let equal = kc_shadow(
-                                            &mut b,
-                                            plan,
-                                            &front,
-                                            g,
-                                            &args,
-                                            front_end,
-                                            absolute_ref,
-                                            src,
-                                            (&cap, stream.as_ref(), addrs, &outs),
-                                        )
-                                        .map_err(|e| {
+                                        use super::super::kc_bundle::DecodeFrom;
+                                        let refuse = |e: String| {
                                             format!(
                                                 "design B verify: K / C shadow: group {g} (class \
                                                  {}, key {}): {e}: refused",
                                                 classes_of[i],
                                                 &blake3::hash(key.as_bytes()).to_hex()[..16]
                                             )
-                                        })?;
+                                        };
+                                        let prologue = match kc_prologue {
+                                            Some(p) => p,
+                                            None => {
+                                                let p = prologue_digest_of(
+                                                    &b.closed_prologue().ok_or_else(|| {
+                                                        refuse("an open pool".into())
+                                                    })?,
+                                                );
+                                                kc_prologue = Some(p);
+                                                p
+                                            }
+                                        };
+                                        let captured = (&cap[..], stream.as_ref(), addrs, &outs[..]);
+                                        let equal = match src {
+                                            DecodeFrom::Bundle(bundle) => {
+                                                match kc_replay(plan, &front, g, &b, &prologue, bundle)
+                                                    .map_err(refuse)?
+                                                {
+                                                    Some((r, lanes)) => {
+                                                        kc_replay_fits(r, &lanes, captured)
+                                                            .map_err(refuse)?;
+                                                        true
+                                                    }
+                                                    None => false,
+                                                }
+                                            }
+                                            DecodeFrom::Process => {
+                                                let equal = kc_shadow(
+                                                    &mut b,
+                                                    plan,
+                                                    &front,
+                                                    g,
+                                                    &args,
+                                                    front_end,
+                                                    absolute_ref,
+                                                    src,
+                                                    captured,
+                                                )
+                                                .map_err(refuse)?;
+                                                if equal {
+                                                    kc_collect_record(
+                                                        &mut b,
+                                                        plan,
+                                                        &front,
+                                                        g,
+                                                        &args,
+                                                        front_end,
+                                                        absolute_ref,
+                                                        &prologue,
+                                                        captured,
+                                                    )
+                                                    .map_err(refuse)?;
+                                                }
+                                                equal
+                                            }
+                                        };
                                         if equal {
                                             gst.kc_shadow_equal += 1;
                                         } else {

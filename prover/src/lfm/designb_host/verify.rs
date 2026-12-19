@@ -1246,8 +1246,8 @@ fn walk_schedule(
     #[cfg(feature = "parallel")]
     if let Some(src) = super::super::kc_bundle::shadow_source() {
         eprintln!(
-            "DBV KC SHADOW: {} K / C groups captured: {} equal on the decoded-key arm ({}), {} not \
-             decodable (capture alone), 0 differ",
+            "DBV KC SHADOW: {} K / C groups captured: {} equal on the replay ({}), {} not \
+             replayable (capture alone), 0 differ",
             st.kc_shadow_equal + st.kc_shadow_uncovered,
             st.kc_shadow_equal,
             match src {
