@@ -1928,7 +1928,9 @@ pub(crate) fn affine_runs_v2<T: Sync>(
     let mut at = 0usize;
     for &(lo, hi) in units {
         if lo < at || hi < lo || hi > per.len() {
-            return Err(format!("a unit ({lo}..{hi}) is not after the leaves before it"));
+            return Err(format!(
+                "a unit ({lo}..{hi}) is not after the leaves before it"
+            ));
         }
         cuts.push((at, lo));
         cuts.push((lo, hi));
@@ -2021,7 +2023,11 @@ pub(crate) fn layout_v2_entries(
         i += 1;
     }
     if u != units.len() {
-        return Err(format!("{} units of {} hold no entry", units.len() - u, units.len()));
+        return Err(format!(
+            "{} units of {} hold no entry",
+            units.len() - u,
+            units.len()
+        ));
     }
     // Each unit's body runs: (first entry, entries end, inner item).
     let inner: Vec<(Vec<(usize, usize)>, Vec<Item>)> = uent
@@ -2062,9 +2068,7 @@ pub(crate) fn layout_v2_entries(
                 }
                 let u = (p.e & !UNIT_BIT) as usize;
                 let (runs, its) = &inner[u];
-                let ipages = cached
-                    .entry(u)
-                    .or_insert_with(|| layout_items_chip(its, c));
+                let ipages = cached.entry(u).or_insert_with(|| layout_items_chip(its, c));
                 let (start, end) = (u64::from(p.start), u64::from(p.start) + (1u64 << p.d));
                 let size = |q: &Page| 1u64 << (q.k + q.d);
                 let mut j = ipages.partition_point(|q| q.offset < start);
@@ -2079,11 +2083,8 @@ pub(crate) fn layout_v2_entries(
                     let (ra, rb) = runs[q.e as usize];
                     let first = entries[ra].first_seg;
                     // (block's first leaf, log repeats, offset in the chip).
-                    let mut stack = vec![(
-                        first + q.q0 as usize,
-                        q.k,
-                        p.offset + (q.offset - start),
-                    )];
+                    let mut stack =
+                        vec![(first + q.q0 as usize, q.k, p.offset + (q.offset - start))];
                     while let Some((l0, k, off)) = stack.pop() {
                         let x = ra + entries[ra..rb].partition_point(|e| e.first_seg <= l0) - 1;
                         let e = &entries[x];

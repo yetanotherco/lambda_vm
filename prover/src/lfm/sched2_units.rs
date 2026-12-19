@@ -13,10 +13,10 @@
 //! product. Exactness: every recipe's integer value lies in `[0, 2^64)` (checked per record and
 //! per instance), so the field value of each word is the integer one, as the flat evaluator's.
 
+use super::super::verify::{Facts, Prog, covers, prog};
 use super::super::{
     Item, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip, piece_sums,
 };
-use super::super::verify::{Facts, Prog, covers, prog};
 use super::*;
 
 /// Interface word indices: first address, B3L rows, B2L rows, front end, label; then the
@@ -233,9 +233,12 @@ impl PremPlan {
         let mut one = 0usize;
         let mut leaf = 0u32;
         for run in &rec.runs {
-            let f = facts
-                .get(&run.body)
-                .ok_or_else(|| format!("record leaf {leaf}'s template {:032x} has no facts", run.body))?;
+            let f = facts.get(&run.body).ok_or_else(|| {
+                format!(
+                    "record leaf {leaf}'s template {:032x} has no facts",
+                    run.body
+                )
+            })?;
             if run.base.len() < w0 + f.ext_len.len() || run.stride.len() != run.base.len() {
                 return Err(format!("record leaf {leaf} has too few words"));
             }
@@ -358,16 +361,15 @@ impl PremPlan {
 /// interface (its record's own premises were checked when its structure was made,
 /// [`PremPlan`]), the tail's entries, in program order against the writes before each.
 /// Returns the reads checked repeat by repeat (entries' and records').
-pub(crate) fn check_premises_v2(key: &super::super::verify::ReleaseKey, v: &V2) -> Result<usize, String> {
+pub(crate) fn check_premises_v2(
+    key: &super::super::verify::ReleaseKey,
+    v: &V2,
+) -> Result<usize, String> {
     let parts = v.parts.as_ref().ok_or("the units hold no walk")?;
     let mut progs: Vec<Prog> = Vec::new();
     let mut end = 0u64;
-    let mut one = super::super::verify::premises_entries(
-        key,
-        &v.entries[..v.n_front],
-        &mut progs,
-        &mut end,
-    )?;
+    let mut one =
+        super::super::verify::premises_entries(key, &v.entries[..v.n_front], &mut progs, &mut end)?;
     // The units' writes, in program order (each its record's, moved by its first address).
     let mut before: Vec<usize> = Vec::with_capacity(v.preps.len());
     let mut first_leaf: Vec<usize> = Vec::with_capacity(v.preps.len());
@@ -379,7 +381,9 @@ pub(crate) fn check_premises_v2(key: &super::super::verify::ReleaseKey, v: &V2) 
         let Some((first, rel_end)) = p.prem.span else {
             continue;
         };
-        let base = g.f.checked_add(first).ok_or("design B verify: a unit's writes overflow")?;
+        let base =
+            g.f.checked_add(first)
+                .ok_or("design B verify: a unit's writes overflow")?;
         let i = first_leaf.last().copied().unwrap_or(0);
         if base == 0 {
             return Err(format!(
@@ -392,10 +396,9 @@ pub(crate) fn check_premises_v2(key: &super::super::verify::ReleaseKey, v: &V2) 
                  the leaves before it wrote (refused: one writer an address)"
             ));
         }
-        end = g
-            .f
-            .checked_add(rel_end)
-            .ok_or("design B verify: a unit's writes overflow")?;
+        end =
+            g.f.checked_add(rel_end)
+                .ok_or("design B verify: a unit's writes overflow")?;
         for &(a, st, sp, c) in &p.prem.progs {
             push_prog(&mut progs, (a + g.f, st, sp, c));
         }
@@ -435,12 +438,8 @@ pub(crate) fn check_premises_v2(key: &super::super::verify::ReleaseKey, v: &V2) 
         .try_reduce(|| 0, |a, b| Ok(a + b))?;
     let _ = reads;
     one += v.preps.iter().map(|p| p.prem.one_by_one).sum::<usize>();
-    one += super::super::verify::premises_entries(
-        key,
-        &v.entries[v.n_front..],
-        &mut progs,
-        &mut end,
-    )?;
+    one +=
+        super::super::verify::premises_entries(key, &v.entries[v.n_front..], &mut progs, &mut end)?;
     Ok(one)
 }
 
@@ -460,7 +459,9 @@ fn outside_addr(g: &GroupPart, front_end: u64, x: Rc, d: i64, q: u32) -> Option<
         Rc::Val(v) => word(i128::from(v) + step),
         Rc::B3(o) => word(i128::from(g.b3) + i128::from(o) + step),
         Rc::B2(o) => word(i128::from(g.b2) + i128::from(o) + step),
-        Rc::Aff(b, sl) if d == 0 => Some(canon(&(FE::from(b) + FE::from(sl) * FE::from(g.args.label)))),
+        Rc::Aff(b, sl) if d == 0 => Some(canon(
+            &(FE::from(b) + FE::from(sl) * FE::from(g.args.label)),
+        )),
         _ => None,
     }
 }
@@ -936,7 +937,15 @@ impl V2 {
                         for q in 0..run.count {
                             let mut cur = slot0 + q as usize * spl as usize;
                             let mut w = Vec::with_capacity(run.base.len());
-                            leaf_words(run, i64::from(q), g, parts.front_end, slots, &mut cur, &mut w)?;
+                            leaf_words(
+                                run,
+                                i64::from(q),
+                                g,
+                                parts.front_end,
+                                slots,
+                                &mut cur,
+                                &mut w,
+                            )?;
                             out.push(Entry {
                                 body: run.body,
                                 first_seg: at + q as usize,
@@ -952,7 +961,12 @@ impl V2 {
             }
             leaf += p.leaves;
         }
-        out.extend(self.entries[self.n_front..].iter().filter(|e| has(&e.body)).map(copy));
+        out.extend(
+            self.entries[self.n_front..]
+                .iter()
+                .filter(|e| has(&e.body))
+                .map(copy),
+        );
         Ok(out)
     }
 
@@ -974,7 +988,9 @@ impl V2 {
 
 /// The leaves of a walk: the front's, every group's, the tail's.
 pub(crate) fn leaves_of(parts: &WalkParts) -> usize {
-    parts.front.len() + parts.groups.iter().map(|g| g.rec.leaves()).sum::<usize>() + parts.tail.len()
+    parts.front.len()
+        + parts.groups.iter().map(|g| g.rec.leaves()).sum::<usize>()
+        + parts.tail.len()
 }
 
 /// Every template a walk uses (each record's once).
@@ -1645,6 +1661,7 @@ mod tests {
             front_reads: Vec::new(),
             label: 0,
             label_fixed: true,
+            stream: [0; 32],
         }
     }
 
@@ -1687,8 +1704,18 @@ mod tests {
     fn honest() -> GroupRec {
         rec(vec![
             run(WB, 2, vec![Rc::Own(0), Rc::B3(0), Rc::B2(0)], vec![2, 0, 0]),
-            run(RB, 1, vec![Rc::Own(4), Rc::B3(0), Rc::B2(0), Rc::Own(0)], vec![0; 4]),
-            run(RB, 1, vec![Rc::Own(5), Rc::B3(0), Rc::B2(0), Rc::Carried(0)], vec![0; 4]),
+            run(
+                RB,
+                1,
+                vec![Rc::Own(4), Rc::B3(0), Rc::B2(0), Rc::Own(0)],
+                vec![0; 4],
+            ),
+            run(
+                RB,
+                1,
+                vec![Rc::Own(5), Rc::B3(0), Rc::B2(0), Rc::Carried(0)],
+                vec![0; 4],
+            ),
         ])
     }
 
@@ -1712,7 +1739,10 @@ mod tests {
         assert!(e.contains("which no leaf before it writes"), "{e}");
         // Instance: a carried cell the arguments do not hold.
         let e = premises(honest(), 3, Vec::new()).unwrap_err();
-        assert!(e.contains("argument") || e.contains("does not resolve"), "{e}");
+        assert!(
+            e.contains("argument") || e.contains("does not resolve"),
+            "{e}"
+        );
         // Record: an own read before its writer (+4..+6 read first).
         let mut r = honest();
         r.runs.swap(0, 1);

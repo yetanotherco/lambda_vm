@@ -370,11 +370,16 @@ pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<
                 let flat = premises_entries(key, sched.entries()?, &mut Vec::new(), &mut 0);
                 eprintln!(
                     "DBV PREM CHECK: the units' premises {} / the entries' {}",
-                    units.as_ref().map_or_else(|e| format!("REFUSE ({e})"), |_| "ACCEPT".into()),
-                    flat.as_ref().map_or_else(|e| format!("REFUSE ({e})"), |_| "ACCEPT".into())
+                    units
+                        .as_ref()
+                        .map_or_else(|e| format!("REFUSE ({e})"), |_| "ACCEPT".into()),
+                    flat.as_ref()
+                        .map_or_else(|e| format!("REFUSE ({e})"), |_| "ACCEPT".into())
                 );
                 if units.is_ok() != flat.is_ok() {
-                    return Err("design B verify: the units' and the entries' premises disagree".into());
+                    return Err(
+                        "design B verify: the units' and the entries' premises disagree".into(),
+                    );
                 }
             }
             return units;
@@ -883,7 +888,11 @@ fn units_flat(v: &Units) -> &[Entry] {
 /// The front's entries, the tail's, and the tail's first leaf.
 #[cfg(feature = "canon-tiers")]
 fn units_front_tail(v: &Units) -> (&[Entry], &[Entry], usize) {
-    let tail_from = v.leaves - v.entries[v.n_front..].iter().map(|e| e.count as usize).sum::<usize>();
+    let tail_from = v.leaves
+        - v.entries[v.n_front..]
+            .iter()
+            .map(|e| e.count as usize)
+            .sum::<usize>();
     (&v.entries[..v.n_front], &v.entries[v.n_front..], tail_from)
 }
 #[cfg(not(feature = "canon-tiers"))]
@@ -898,15 +907,14 @@ fn units_totals<'k>(
     v: &Units,
 ) -> Result<([usize; NUM_CHIPS], usize, Vec<&'k Body>), String> {
     let (t, n, ids) = v.unit_totals();
-    let bodies = ids
-        .iter()
-        .map(|h| {
-            key.rom
-                .get(h)
-                .map(|b| &**b)
-                .ok_or_else(|| format!("design B verify: a unit's template {h:032x} is not held"))
-        })
-        .collect::<Result<_, String>>()?;
+    let bodies =
+        ids.iter()
+            .map(|h| {
+                key.rom.get(h).map(|b| &**b).ok_or_else(|| {
+                    format!("design B verify: a unit's template {h:032x} is not held")
+                })
+            })
+            .collect::<Result<_, String>>()?;
     let mut tu = [0usize; NUM_CHIPS];
     for c in 0..NUM_CHIPS {
         tu[c] = usize::try_from(t[c]).map_err(|_| "design B verify: level 1's rows overflow")?;
@@ -993,18 +1001,21 @@ fn walk_schedule(
             if let Some((_, recs, _)) = macros
                 && l3_mode() != "flat"
             {
-                let made: Vec<(usize, (Arc<sched2::GroupRec>, Arc<super::sched2::units::Prep>))> =
-                    recs.values()
-                        .collect::<Vec<_>>()
-                        .par_iter()
-                        .map(|r| {
-                            super::sched2::units::Prep::of(r, &key.rom, &key.facts)
-                                .map(|p| (Arc::as_ptr(r) as usize, (Arc::clone(r), Arc::new(p))))
-                                .map_err(|e| {
-                                    format!("design B verify: a release macro's structure: {e}")
-                                })
-                        })
-                        .collect::<Result<_, String>>()?;
+                let made: Vec<(
+                    usize,
+                    (Arc<sched2::GroupRec>, Arc<super::sched2::units::Prep>),
+                )> = recs
+                    .values()
+                    .collect::<Vec<_>>()
+                    .par_iter()
+                    .map(|r| {
+                        super::sched2::units::Prep::of(r, &key.rom, &key.facts)
+                            .map(|p| (Arc::as_ptr(r) as usize, (Arc::clone(r), Arc::new(p))))
+                            .map_err(|e| {
+                                format!("design B verify: a release macro's structure: {e}")
+                            })
+                    })
+                    .collect::<Result<_, String>>()?;
                 eprintln!(
                     "DBV MACROS: {} macro structures and premises made at load in {:.0} ms",
                     made.len(),
@@ -1057,15 +1068,8 @@ fn walk_schedule(
     let t_walk = std::time::Instant::now();
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
     let with_units = (l3_mode() != "flat").then_some((&key.rom, &key.facts, &state.preps));
-    let ws = sched2::schedule_entries(
-        &ctx,
-        plan,
-        of,
-        &state.release,
-        workers,
-        &mut st,
-        with_units,
-    )?;
+    let ws =
+        sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units)?;
     let walk_ms = t_walk.elapsed().as_secs_f64() * 1e3;
     // The walk's split (wall ms: front, groups, tail, expand, then the flat schedule and the page
     // layout; CPU ms summed over the group threads: emission of the groups, their post-processing).
@@ -1824,7 +1828,8 @@ mod tests {
             }
             let refs: Vec<(u128, &[u64])> = leaves.iter().map(|l| (l.0, l.1.as_slice())).collect();
             let by_leaf = check_premises_leaves(&k, &leaf_sched(&refs)).is_ok();
-            let es = EntrySchedule::of_leaves(&k, &leaf_sched(&refs), Vec::new()).expect("words fit");
+            let es =
+                EntrySchedule::of_leaves(&k, &leaf_sched(&refs), Vec::new()).expect("words fit");
             let by_entry = check_premises(&k, &es).is_ok();
             assert_eq!(by_leaf, by_entry, "verdicts differ on {leaves:?}");
             agree += 1;
