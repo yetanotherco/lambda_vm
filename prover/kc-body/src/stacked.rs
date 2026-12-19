@@ -366,3 +366,55 @@ fn emit_one_run<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b.leave("emit_verify_grouped");
     b.leave("emit_one_run");
 }
+
+/// One commitment group of a walk: its stacked opening's plan, its chains, and its answers.
+pub struct WalkGroup<'a, B: KcBuild> {
+    pub plan: StackedPlan<B::LitFelt>,
+    pub chains: &'a [StackedChain<'a, B>],
+    pub ood: Option<OodAnswers<'a, B::Ext>>,
+}
+
+/// The commitment-group walk (the prover's `emit_group_walk_chains`): each group's stacked
+/// opening over its tables' columns, `sizes[k]` tables a group, a table's columns `widths[t]`
+/// (its points and values in table order). Each group's `γ`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_group_walk<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    groups: &[WalkGroup<'_, B>],
+    sizes: &[usize],
+    widths: &[usize],
+    points: &[&[B::Ext]],
+    values: &[B::Ext],
+) -> Vec<B::Ext> {
+    b.enter("emit_group_walk_chains_gamma");
+    assert_eq!(groups.len(), sizes.len(), "one size per commitment group");
+    assert_eq!(
+        sizes.iter().sum::<usize>(),
+        widths.len(),
+        "the groups' sizes must cover every table exactly once"
+    );
+    let mut statement_at = 0usize;
+    let mut column_at = 0usize;
+    let mut gammas = Vec::with_capacity(groups.len());
+    for (group, &size) in groups.iter().zip(sizes) {
+        b.enter("gamma_group");
+        let width: usize = widths[statement_at..statement_at + size].iter().sum();
+        gammas.push(emit_stacked_chains(
+            b,
+            t,
+            probe,
+            &group.plan,
+            group.chains,
+            &points[column_at..column_at + width],
+            &values[column_at..column_at + width],
+            group.ood,
+        ));
+        statement_at += size;
+        column_at += width;
+        b.leave("gamma_group");
+    }
+    b.leave("emit_group_walk_chains_gamma");
+    gammas
+}

@@ -1439,7 +1439,7 @@ thread_local! {
 }
 
 /// Whether this thread asks the pre-port forms ([`KC_LEGACY`]); never outside tests.
-fn kc_legacy() -> bool {
+pub(crate) fn kc_legacy() -> bool {
     #[cfg(test)]
     {
         KC_LEGACY.with(std::cell::Cell::get)

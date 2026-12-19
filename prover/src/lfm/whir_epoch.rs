@@ -429,6 +429,65 @@ pub(crate) fn emit_group_walk_chains_gamma(
     mut after_gamma: Option<&mut Option<WhirTranscript>>,
     bounded: Option<&super::whir_stacked::BoundedChain<'_>>,
 ) -> Vec<Ext> {
+    // The value-blind body's ([`kc_body::stacked::emit_group_walk`]) for native openings (route
+    // 2's carried `γ`, its transcript after `γ` and its bounded run keep the pre-port walk, as
+    // does the 160-bit suite).
+    if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && gamma.is_none()
+        && after_gamma.is_none()
+        && bounded.is_none()
+        && groups
+            .iter()
+            .all(|g| g.shape.digest_words == kc_body::hint::NODE_WORDS)
+        && !super::whir_block::kc_legacy()
+    {
+        assert_eq!(groups.len(), sizes.len(), "one size per commitment group");
+        assert_eq!(
+            sizes.iter().sum::<usize>(),
+            walk.widths.len(),
+            "the groups' sizes must cover every table exactly once"
+        );
+        let points = walk.column_points();
+        let mut statement_at = 0usize;
+        let mut column_at = 0usize;
+        let mut walk_groups = Vec::with_capacity(groups.len());
+        for (group, &size) in groups.iter().zip(sizes) {
+            let width: usize = walk.widths[statement_at..statement_at + size].iter().sum();
+            assert_eq!(
+                width,
+                group.layout.placements().len(),
+                "one claimed value per column of the layout"
+            );
+            assert_eq!(
+                group.shape.num_vars,
+                group.layout.n_stack(),
+                "every stacked polynomial has the stack's variables"
+            );
+            walk_groups.push(kc_body::stacked::WalkGroup {
+                plan: super::whir_stacked::stacked_plan(
+                    b,
+                    group.layout,
+                    group.shape,
+                    group.domain,
+                    &points[column_at..column_at + width],
+                ),
+                chains: group.chains,
+                ood: group.ood.map(|o| (o.point, o.answers)),
+            });
+            statement_at += size;
+            column_at += width;
+        }
+        return kc_body::stacked::emit_group_walk(
+            b,
+            transcript,
+            &mut super::whir_chain::ChainHooks,
+            &walk_groups,
+            sizes,
+            &walk.widths,
+            &points,
+            &walk.values,
+        );
+    }
     let _cs = super::builder::census_hook::Scope::new("emit_group_walk_chains_gamma");
     assert!(
         gamma.is_none() || groups.len() == 1,
