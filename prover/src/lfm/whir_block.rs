@@ -10930,9 +10930,58 @@ fn emit_leaf_group_inner(
         }
     }
     let r2_phase_c_replaced = r2_walk.is_some();
-    let walk = match (r2_walk.take(), &local) {
-        (Some(walk), _) => walk,
-        (None, local) => match local {
+    // The value-blind walk segment ([`super::whir_batch::emit_walk_segment_classed`] /
+    // [`super::whir_batch::emit_walk_segment`]: the argue's words hinted, the local `α` powers,
+    // the walk) when no route-2 walk, store, routed phase G or leaf is on, no local mutant, not
+    // KC_LEGACY and every table's leg is covered: decided here, BEFORE anything is hinted;
+    // anything else keeps the pre-port sequence below.
+    let segment = super::whir_batch::segment_legs(
+        r2_walk.is_none()
+            && routed_store.is_none()
+            && routed_g.is_none()
+            && plan.route2_leaf.is_none(),
+        &plans,
+        &slots,
+        &shapes,
+    );
+    let walk = match (r2_walk.take(), &local, segment) {
+        (Some(walk), ..) => walk,
+        (None, Some(local), Some(legs)) => super::whir_batch::emit_walk_segment_classed(
+            b,
+            &mut fork,
+            arena,
+            at,
+            &shapes,
+            &argue_plan,
+            &local.classes.global,
+            &super::whir_batch::LocalSegment {
+                claims: &local.claims,
+                class: &local.classes.local,
+                z: local.z,
+                alpha: local.alpha,
+            },
+            planning.ladder(),
+            &legs,
+            z,
+            &ladder,
+            beta,
+            plan.ladder_cap(g),
+        ),
+        (None, None, Some(legs)) => super::whir_batch::emit_walk_segment(
+            b,
+            &mut fork,
+            arena,
+            at,
+            &shapes,
+            &argue_plan,
+            planning.ladder(),
+            &legs,
+            z,
+            &ladder,
+            beta,
+            plan.ladder_cap(g),
+        ),
+        (None, local, None) => match local {
             Some(local) => {
                 let store = match routed_store.take() {
                     Some(store) => store,

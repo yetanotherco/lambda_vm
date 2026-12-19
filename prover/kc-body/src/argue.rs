@@ -12,7 +12,9 @@ use alloc::vec::Vec;
 
 use crate::air::{self, Step};
 use crate::bus::{self, AffineIn};
-use crate::hint::LadderStepWires;
+use crate::hint::{
+    AfterGWords, LadderStepWires, LadderWords, ReduceParts, hint_after_g, hint_ladders,
+};
 use crate::ladder::{Claim, LadderPlan, emit_ladders, emit_sumcheck_rounds};
 use crate::poly::{emit_challenge_powers, emit_eq_eval};
 use crate::pre::{Leg, emit_leg};
@@ -1029,4 +1031,150 @@ pub fn emit_batched_walk_classed<
     }
     b.leave("emit_batched_walk_classed");
     walk
+}
+
+/// A walk segment's arena layout: the ladders' bus outputs (`trees` pairs) and each bin's steps,
+/// then the argue's words after phase G. Every count is the plan's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentWords {
+    pub trees: usize,
+    pub bins: Vec<Vec<LadderWords>>,
+    pub after_g: AfterGWords,
+}
+
+/// A walk segment's argue without its wires (the segment hints them): the ladders' and the
+/// argue's plans, the tables, `β`, and each table's preprocessed leg.
+pub struct SegmentArgue<'a, B: KcBuild, I> {
+    pub ladders: &'a LadderPlan<B::LitFelt>,
+    pub plan: &'a ArguePlan,
+    pub tables: &'a [I],
+    pub beta: B::Ext,
+    pub legs: &'a [Leg],
+}
+
+/// A segment's local class: per table its local claim and local interactions, the class's `z`,
+/// and `α` with how many of its powers the class's buses read.
+pub struct SegmentLocal<'a, B: KcBuild, U> {
+    pub claims: &'a [Option<Claim<B::Ext>>],
+    pub buses: &'a [Option<U>],
+    pub z: B::Ext,
+    pub alpha: B::Ext,
+    pub powers: usize,
+}
+
+/// The reductions as slices, one slot per table.
+fn reduce_slices<E>(parts: &[Option<ReduceParts<E>>]) -> Vec<Option<Reduce<'_, E>>> {
+    parts
+        .iter()
+        .map(|r| {
+            r.as_ref()
+                .map(|(rounds, columns)| (rounds.as_slice(), columns.as_slice()))
+        })
+        .collect()
+}
+
+/// A one-class group's walk segment: its argue's wires hinted at `at` (the ladders, then the words
+/// after phase G), then [`emit_batched_walk`] over them.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_walk_segment<
+    B: KcBuild,
+    T: Transcript<B>,
+    I: TableIn<B::LitExt>,
+    U: BusIn<B::LitExt> + Copy,
+    P: ArgueProbe<B, U>,
+>(
+    b: &mut B,
+    at: &mut B::Cursor,
+    t: &mut T,
+    probe: &mut P,
+    words: &SegmentWords,
+    argue: &SegmentArgue<'_, B, I>,
+    buses: &[U],
+    z: B::Ext,
+    alpha_powers: &[B::Ext],
+) -> Walk<B::Ext> {
+    let (bus_outputs, gkr) = hint_ladders(b, at, words.trees, &words.bins);
+    let w = hint_after_g(b, at, &words.after_g);
+    let reduces = reduce_slices(&w.reduce_parts);
+    emit_batched_walk(
+        b,
+        t,
+        probe,
+        &WalkLadders {
+            plan: argue.ladders,
+            bus_outputs: &bus_outputs,
+            gkr: &gkr,
+        },
+        buses,
+        z,
+        alpha_powers,
+        &WalkArgue {
+            plan: argue.plan,
+            proof: &ArgueWires {
+                constraint: &w.constraint,
+                factor_values: &w.factor_values,
+                reduces: &reduces,
+            },
+            tables: argue.tables,
+            beta: argue.beta,
+            legs: argue.legs,
+        },
+    )
+}
+
+/// A two-class group's walk segment: its argue's wires hinted at `at`, the local class's `α`
+/// powers, then [`emit_batched_walk_classed`] over them.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_walk_segment_classed<
+    B: KcBuild,
+    T: Transcript<B>,
+    I: TableIn<B::LitExt>,
+    U: BusIn<B::LitExt> + Copy,
+    P: ArgueProbe<B, U>,
+>(
+    b: &mut B,
+    at: &mut B::Cursor,
+    t: &mut T,
+    probe: &mut P,
+    words: &SegmentWords,
+    argue: &SegmentArgue<'_, B, I>,
+    global: &[Option<(usize, U)>],
+    z: B::Ext,
+    alpha_powers: &[B::Ext],
+    local: &SegmentLocal<'_, B, U>,
+) -> Walk<B::Ext> {
+    let (bus_outputs, gkr) = hint_ladders(b, at, words.trees, &words.bins);
+    let w = hint_after_g(b, at, &words.after_g);
+    let reduces = reduce_slices(&w.reduce_parts);
+    let local_powers = emit_challenge_powers(b, local.alpha, local.powers);
+    emit_batched_walk_classed(
+        b,
+        t,
+        probe,
+        &WalkLadders {
+            plan: argue.ladders,
+            bus_outputs: &bus_outputs,
+            gkr: &gkr,
+        },
+        global,
+        z,
+        alpha_powers,
+        &WalkLocal {
+            claims: local.claims,
+            buses: local.buses,
+            z: local.z,
+            alpha_powers: &local_powers,
+        },
+        &WalkArgue {
+            plan: argue.plan,
+            proof: &ArgueWires {
+                constraint: &w.constraint,
+                factor_values: &w.factor_values,
+                reduces: &reduces,
+            },
+            tables: argue.tables,
+            beta: argue.beta,
+            legs: argue.legs,
+        },
+    )
 }
