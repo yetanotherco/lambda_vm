@@ -5978,8 +5978,6 @@ pub(crate) struct PiecesShape<'a> {
     pub(crate) points: PointsForTables<'a>,
     pub(crate) tables: Vec<(usize, u8, usize)>,
     frame: super::pieces::LevelFrame,
-    /// The level's rows by chip and widths (the count pass's): its shape.
-    pub(crate) rows: super::wlfm::ProgramRows,
 }
 
 /// [`level_in_pieces`]'s first half: the count pass, the shape and its
@@ -6057,7 +6055,6 @@ pub(crate) fn shape_in_pieces<'a>(
         points,
         tables,
         frame,
-        rows,
     })
 }
 
@@ -6081,7 +6078,6 @@ pub(crate) fn fold_in_pieces<'a>(
         points,
         tables,
         frame,
-        rows: _,
     } = shape;
     #[cfg(test)]
     let fault = test_hooks::get().pieces;

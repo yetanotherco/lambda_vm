@@ -1510,7 +1510,7 @@ fn prove_range_wrap(
         }
         let artifacts = &level.build.artifacts;
         let digested = artifacts.prep == WlfmPrep::Digested;
-        if !digested && !(tier && artifacts.prep == WlfmPrep::Closing) {
+        if !(digested || (tier && artifacts.prep == WlfmPrep::Closing)) {
             let digests: Vec<_> = proof.public_words[top..]
                 .iter()
                 .map(|(_, word)| *word)
