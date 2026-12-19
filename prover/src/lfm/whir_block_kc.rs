@@ -481,28 +481,124 @@ pub(crate) fn decode_rows(section: &[u8]) -> Option<super::KcRows> {
     })
 }
 
-/// Test only: `rows` encoded ([`put_rows`]) and decoded back ([`decode_rows`]); the K / C arm
-/// takes them under [`super::KC_DECODED`].
-#[cfg(test)]
-pub(crate) fn rows_roundtrip(rows: &super::KcRows) -> super::KcRows {
-    let mut w = KeyW::new();
-    w.tag(13);
-    put_rows(&mut w, rows);
-    let key = w.finish();
-    decode_rows(&key.as_bytes()[super::super::kc_shape::KC_SHAPE_DOMAIN.len()..])
-        .expect("written rows decode")
+/// ★ A K / C group's head (key tags 1-6), decoded: its class, builder settings (wrap hash,
+/// literal form, pool, lean tables, cap check, gate), shape source, each table's kind, shape
+/// `(width, variables)` and route, its stacked layout (rebuilt from its columns' heights and
+/// checked against every placement) and its counts (round-0 trees, answer slots, digest words,
+/// ladder capacity).
+#[derive(Clone, Debug)]
+pub(crate) struct KcHead {
+    pub(crate) class: u8,
+    pub(crate) settings: [u8; 6],
+    pub(crate) from_table: bool,
+    pub(crate) tables: Vec<(String, (usize, usize), u8)>,
+    pub(crate) layout: multilinear::stacking::StackedLayout,
+    pub(crate) trees: usize,
+    pub(crate) answer_slots: usize,
+    pub(crate) digest_words: usize,
+    pub(crate) ladder_cap: Option<usize>,
 }
 
-/// Test only: `c` encoded ([`put_config_in`]) and decoded back ([`decode_config_in`]); the K / C
-/// arm takes it under [`super::KC_DECODED`].
+/// ★ A key's head ([`KcHead`]), decoded from its first bytes; `None` for a malformed head (a
+/// layout its heights do not rebuild included).
+pub(crate) fn decode_head(key: &[u8]) -> Option<KcHead> {
+    use multilinear::stacking::{Placement, StackedLayout};
+    let mut r = KeyR::new(key);
+    if r.raw(super::super::kc_shape::KC_SHAPE_DOMAIN.len())?
+        != super::super::kc_shape::KC_SHAPE_DOMAIN
+    {
+        return None;
+    }
+    let tag = |r: &mut KeyR<'_>, t: u8| (r.tag()? == t).then_some(());
+    tag(&mut r, 1)?;
+    let class = r.tag()?;
+    tag(&mut r, 2)?;
+    let wrap = r.tag()?;
+    let (uniform, closed, lean) = (r.bool()?, r.bool()?, r.bool()?);
+    let mux = r.tag()?;
+    let gated = r.bool()?;
+    if wrap != 0 || mux > 3 {
+        return None;
+    }
+    let settings = [
+        wrap,
+        u8::from(uniform),
+        u8::from(closed),
+        u8::from(lean),
+        mux,
+        u8::from(gated),
+    ];
+    tag(&mut r, 3)?;
+    let from_table = r.bool()?;
+    tag(&mut r, 4)?;
+    let n = r.usize()?;
+    let mut tables = Vec::new();
+    for _ in 0..n {
+        let kind = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+        let shape = (r.usize()?, r.usize()?);
+        tables.push((kind, shape, r.tag()?));
+    }
+    tag(&mut r, 5)?;
+    let n_stack = r.usize()?;
+    let num_polys = r.usize()?;
+    let n = r.usize()?;
+    let mut placements = Vec::new();
+    for _ in 0..n {
+        placements.push(Placement {
+            poly: r.usize()?,
+            offset: r.usize()?,
+            num_vars: r.usize()?,
+            n_stack: r.usize()?,
+        });
+    }
+    let heights: Vec<usize> = placements.iter().map(|p| p.num_vars).collect();
+    let layout = StackedLayout::build(&heights, n_stack).ok()?;
+    if layout.placements() != placements || layout.num_polys() != num_polys {
+        return None;
+    }
+    tag(&mut r, 6)?;
+    let trees = r.usize()?;
+    let answer_slots = r.usize()?;
+    let digest_words = r.usize()?;
+    let ladder_cap = r.opt_usize()?;
+    // Tag 7 (the local classes) follows.
+    tag(&mut r, 7)?;
+    Some(KcHead {
+        class,
+        settings,
+        from_table,
+        tables,
+        layout,
+        trees,
+        answer_slots,
+        digest_words,
+        ladder_cap,
+    })
+}
+
+/// A key's tables' DAG digests ([`KcShape::irs_section`]), decoded (`None` when malformed).
+pub(crate) fn decode_irs(section: &[u8]) -> Option<Vec<[u8; 32]>> {
+    let mut r = KeyR::new(section);
+    if r.tag()? != 12 {
+        return None;
+    }
+    let n = r.usize()?;
+    let irs = (0..n)
+        .map(|_| r.bytes()?.try_into().ok())
+        .collect::<Option<Vec<[u8; 32]>>>()?;
+    r.done().then_some(irs)
+}
+
+/// Test only: a K / C group's body inputs decoded from its key (the classifier's, on the builder
+/// the body runs on): the head (tags 1-6), the tables' DAG digests (12), the pooled-request rows
+/// (13) and the format and frame inputs (11). The K / C arm takes them under
+/// [`super::KC_DECODED`].
 #[cfg(test)]
-pub(crate) fn config_in_roundtrip(c: &super::KcConfigIn) -> super::KcConfigIn {
-    let mut w = KeyW::new();
-    w.tag(11);
-    put_config_in(&mut w, c);
-    let key = w.finish();
-    decode_config_in(&key.as_bytes()[super::super::kc_shape::KC_SHAPE_DOMAIN.len()..])
-        .expect("a written section decodes")
+pub(crate) struct KcDecodedIn {
+    pub(crate) head: KcHead,
+    pub(crate) irs: Vec<[u8; 32]>,
+    pub(crate) rows: super::KcRows,
+    pub(crate) config: super::KcConfigIn,
 }
 
 impl WhirBlockPlan {
@@ -654,12 +750,15 @@ impl WhirBlockPlan {
         w.bytes(prologue);
         // Each table's constraint DAG as the body reads it (tag 12; before tag 11, which ends the
         // key ahead of its trailer).
+        let irs_at = w.written();
         w.tag(12);
         let table_shapes = owned.table_shapes();
         w.usize(table_shapes.len());
         for shape in &table_shapes {
             w.bytes(&table_in_digest(shape));
         }
+        let irs_len = w.written() - irs_at;
+        w.usize(irs_len);
         // Every pooled request of the body, decided over the closed pool (tag 13; the admission
         // holds only a closed pool), then the section's length ([`KcShape::rows_section`]).
         let runs = super::super::whir_stacked::stacked_runs(
@@ -843,5 +942,89 @@ impl WhirBlockPlan {
             out.push((class, sites));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+impl WhirBlockPlan {
+    /// Group `g`'s body inputs decoded from its key ([`KcDecodedIn`]): `None` for a group the
+    /// classifier does not admit; `Err` when an admitted key does not decode.
+    pub(crate) fn kc_decoded_in(
+        &self,
+        front: &LeafFront,
+        g: usize,
+        b: &LfmBuilder,
+    ) -> Result<Option<KcDecodedIn>, String> {
+        let KcVerdict::Eligible(call) = self.kc_classify(front, g, b, &[0; 32])? else {
+            return Ok(None);
+        };
+        let key = &call.shape;
+        let bad = |what: &str| format!("group {g}: its key's {what} does not decode");
+        let mut irs = key
+            .irs_section()
+            .and_then(decode_irs)
+            .ok_or_else(|| bad("table digests"))?;
+        if super::KC_IR_FLIP.with(std::cell::Cell::get)
+            && let Some(d) = irs.first_mut()
+        {
+            d[0] ^= 1;
+        }
+        Ok(Some(KcDecodedIn {
+            head: decode_head(key.as_bytes()).ok_or_else(|| bad("head"))?,
+            irs,
+            rows: key
+                .rows_section()
+                .and_then(decode_rows)
+                .ok_or_else(|| bad("rows"))?,
+            config: key
+                .config_section()
+                .and_then(decode_config_in)
+                .ok_or_else(|| bad("config"))?,
+        }))
+    }
+
+    /// Test only: group `g`'s stacked layout, digest words, ladder capacity and table count, as the
+    /// K / C arm reads them off the plan (what its key's head must decode to).
+    pub(crate) fn kc_head_expect(
+        &self,
+        g: usize,
+    ) -> (multilinear::stacking::StackedLayout, usize, Option<usize>, usize) {
+        (
+            self.frame.stack_layouts[g].clone(),
+            self.digest_words(),
+            self.ladder_cap(g),
+            self.groups[g].len(),
+        )
+    }
+
+    /// The tables of a decoded key, each built from the release's AIR of its kind at its keyed
+    /// shape and checked against its keyed DAG digest: a table whose DAG differs is refused
+    /// (`Err`), never taken from elsewhere.
+    pub(crate) fn kc_shapes_from_key(&self, d: &KcDecodedIn) -> Result<Shapes<'_>, String> {
+        let refs = self.frame.airs.air_refs();
+        let mut airs = Vec::with_capacity(d.head.tables.len());
+        let mut dims = Vec::with_capacity(d.head.tables.len());
+        for (kind, dim, _) in &d.head.tables {
+            let air = refs
+                .iter()
+                .find(|a| crate::block_whir::slot_plan::kind_of(a.name()) == *kind)
+                .ok_or_else(|| format!("a keyed kind {kind} is not in the release"))?;
+            airs.push(*air);
+            dims.push(*dim);
+        }
+        let tables: Vec<usize> = (0..airs.len()).collect();
+        let shapes = Shapes::build(&airs, &dims, &tables)?;
+        if d.irs.len() != airs.len() {
+            return Err("a DAG digest per keyed table".into());
+        }
+        for (t, shape) in shapes.table_shapes().iter().enumerate() {
+            if table_in_digest(shape) != d.irs[t] {
+                return Err(format!(
+                    "table {t} ({}): its DAG differs from its key's digest",
+                    d.head.tables[t].0
+                ));
+            }
+        }
+        Ok(shapes)
     }
 }
