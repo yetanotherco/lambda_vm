@@ -20,7 +20,7 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6", default-features = false }
 # `prove --digest`: the proof bytes' blake3, the digest the box gates
 # compare (the prover's tests print the same).
-blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }
+blake3 = { version = "1.8.5", default-features = false, features = ["std"] }
 env_logger = "0.11"
 
 [features]

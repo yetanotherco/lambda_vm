@@ -30,7 +30,7 @@ use crate::tables::types::{FE, FEE};
 /// The environment variable that names the release key's level-1 ROM file (`DBROM002`).
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
-/// The environment variable that names the release macros of K and C groups (`DBMAC001`,
+/// The environment variable that names the release macros of K and C groups (`DBMAC003`,
 /// [`super::sched2::parse_macros`]). Unset: every group is emitted (the walk as before).
 pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
 
@@ -54,7 +54,7 @@ fn release_macros() -> Result<Option<&'static LoadedMacros>, String> {
                 let m = super::sched2::parse_macros(&bytes)
                     .map_err(|e| format!("the design B release macros {path}: {e}"))?;
                 eprintln!(
-                    "DBV MACROS: {} K / C macros read in {:.0} ms from {path} (digest {})",
+                    "DBV MACROS: {} K / C / E macros read in {:.0} ms from {path} (digest {})",
                     m.recs.len(),
                     t.elapsed().as_secs_f64() * 1e3,
                     hex32(&m.digest)
@@ -976,7 +976,7 @@ fn walk_schedule(
     let t_state = std::time::Instant::now();
     let state = STATE
         .get_or_init(|| {
-            // The release macros: each K or C record confirmed in the memo, structure only (the
+            // The release macros: each K, C or E record confirmed in the memo, structure only (the
             // walk takes the group's literal lanes from its own stripped emission).
             let mut memo = std::collections::HashMap::new();
             let macros = release_macros()?;
@@ -1090,7 +1090,7 @@ fn walk_schedule(
         "DBV WALK: state {state_ms:.0} ms (made once a process) | walk {walk_ms:.0} ms = front \
          {:.0} + groups {:.0} + tail {:.0} + entries {:.0} (no leaf expanded: {} entries over {} \
          leaves, {} leaves one by one) + ids {:.0} + units {:.0} | {} groups: {} emitted, {} captured by the \
-         release macros ({} misfits), {} leaves emitted, {} instrs, {} new shapes | CPU ms: emit \
+         release macros ({} misfits, {} by structure), {} leaves emitted, {} instrs, {} new shapes | CPU ms: emit \
          {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0})",
         st.front_ms,
         st.groups_ms,
@@ -1105,6 +1105,7 @@ fn walk_schedule(
         st.groups - st.captured,
         st.captured,
         st.capture_mismatch,
+        st.stream_mismatch,
         st.leaves_emitted,
         st.instrs_emitted,
         st.new_digests,
