@@ -14,7 +14,7 @@ use super::{
     compiler::LfmProgram,
     executor::ArenaPiece,
     last_level::{
-        CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION,
+        CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_W, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION,
         LastLevel, ProofCompression, TIGHT_WIRE_CODE, compression_file, compression_file_parts,
         encode_wrap, put_group_point_sets, take_group_point_sets, wrap_stream_setting,
     },
@@ -1500,9 +1500,9 @@ fn prove_range_wrap(
     // Design B change U ([`super::designb_tier`]): the levels above the join are closing levels
     // (no point set, no digest), the join's identity a published word after its digest.
     let tier = super::designb_tier::TIER_KEY;
-    // The W PoC ([`w_poc`]): the join is level 3 and closing, so every level from it on carries
-    // the join's words.
-    let w = w_poc();
+    // Design W ([`w_on`]): the join is level 3 and closing, so every level from it on carries the
+    // join's words.
+    let w = w_on();
     let first = if w { 3 } else { 2 };
     for index in first..=levels::MAX_LEVELS {
         let top = plan.top_layout().total();
@@ -1855,11 +1855,20 @@ fn check_range_compression(
     #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::verify::check_rom_pin(key.verifier_key())?;
     let mut lap = super::verify_stamps::Lap::start();
-    // The W PoC ([`w_poc`]): the verifier's own word picks the inner version it takes.
-    let version = if w_poc() {
-        CLUSTER_COMPRESSION_FILE_VERSION_W
-    } else {
-        CLUSTER_COMPRESSION_FILE_VERSION
+    // Design W ([`w_on`]): the range tier file the key pins picks the inner version taken (a
+    // verifier-side setting, never read from the file). A W release build reads U or W files of
+    // the same blocks: it derives their leaves only and verifies nothing.
+    let version = match check {
+        FileCheck::TierBuild { .. }
+            if w_on()
+                && file.get(LAST_FILE_MAGIC.len())
+                    == Some(&CLUSTER_COMPRESSION_FILE_VERSION_W) =>
+        {
+            CLUSTER_COMPRESSION_FILE_VERSION_W
+        }
+        FileCheck::TierBuild { .. } => CLUSTER_COMPRESSION_FILE_VERSION,
+        _ if w_on() => CLUSTER_COMPRESSION_FILE_VERSION_W,
+        _ => CLUSTER_COMPRESSION_FILE_VERSION,
     };
     let body = compression_file_parts(file, compression, version)?;
     let mut body = Reader::new(body);
@@ -2047,7 +2056,7 @@ fn check_range_compression(
             digests.extend(words);
             children.push(child);
         }
-        if w_poc() {
+        if w_on() {
             return check_w_range(
                 &mut plan,
                 &children,
@@ -3043,7 +3052,7 @@ pub(crate) struct RangeTierBuilt {
     pub(crate) leaves: usize,
     /// The chain above the join, when built.
     pub(crate) entry: Option<super::designb_tier::TierEntry>,
-    /// The W PoC: the plan's bits and the leaves (the release builds the W list and the joins).
+    /// Design W: the plan's bits and the leaves (the release builds the W list and the joins).
     pub(crate) w: Option<(WPlanBits, Vec<WlfmChild>)>,
 }
 
@@ -4010,26 +4019,52 @@ mod tests;
 mod production_pin;
 
 // ---------------------------------------------------------------------------------------------
-// ★ PoC, design W (D-DESIGNB-TWOCARD-VERIFY-fable, "wrap each leaf on its own card, join the two
-// wraps"). Test-only A/B word `ZF_W_POC=1` under design B change U; it dies after the A/B. Level 2
+// ★ Design W (D-DESIGNB-TWOCARD-VERIFY-fable, "wrap each leaf on its own card, join the two
+// wraps"), under design B change U, on when the range tier file states the W rule ([`w_on`]). Level 2
 // is a closing wrap over ONE range leaf, proved on that leaf's card and never the last level;
 // level 3 is the join over the two closing wraps (each a plain W-leg, roots constants), the block's
 // words bound and the bus closed as the range join does, then each leaf's columns digest and
 // identity republished in leaf order (the range join's word order); the levels above are closing
 // levels that republish the join's words. The inner range header is version
-// [`CLUSTER_COMPRESSION_FILE_VERSION_W`]; the default path is unchanged.
+// [`CLUSTER_COMPRESSION_FILE_VERSION_W`]; the default path (no W rule) is unchanged.
 // ---------------------------------------------------------------------------------------------
 
-/// The W PoC word (`ZF_W_POC=1`, design B change U builds only).
-pub(crate) fn w_poc() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        super::designb_tier::TIER_KEY && std::env::var("ZF_W_POC").is_ok_and(|v| v == "1")
-    })
+/// Whether design W is on (design B change U builds only): the release's range tier file (the one
+/// the verifier key pins, `LAMBDA_DESIGNB_RANGE_TIERS`) states the W rule ([`is_w_rule`]), or this
+/// process builds a W release ([`set_w_release`]). Never an environment word: the prover, the
+/// worker and the verifier read the same pinned file.
+pub(crate) fn w_on() -> bool {
+    static FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::designb_tier::TIER_KEY
+        && (W_RELEASE.load(std::sync::atomic::Ordering::Relaxed)
+            || *FILE.get_or_init(|| {
+                super::designb_tier::release_range_tiers()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|f| is_w_rule(&f.rule))
+            }))
 }
 
-/// The inner range header version of a design W file.
-pub(crate) const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = 0x97;
+/// A W release build (the `wrangetier` / `wlisttamper` tools): W is on before any W file exists.
+static W_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process builds a W release ([`w_on`]); release tools only, never a prover or verifier.
+pub fn set_w_release() {
+    W_RELEASE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The words every W rule holds and no other rule does ([`w_rule`]); the verifier then holds the
+/// file to the whole rule of its own W list and plan bits.
+const W_RULE_MARK: &[u8] = b" | design W: ";
+
+/// Whether the tier file rule `rule` is a W rule.
+pub(crate) fn is_w_rule(rule: &[u8]) -> bool {
+    rule.windows(W_RULE_MARK.len()).any(|w| w == W_RULE_MARK)
+}
+
+/// The profile every W wrap is built under, on every card and in the release: a wrap is level 2 of
+/// a three-level stop, never the last level, and the W list's rule names this profile's last.
+pub(crate) const W_WRAP_PROFILE: ProofCompression = ProofCompression::Four;
 
 /// What a W level needs of the block's plan (the join thread holds no plan). Every field enters
 /// the wraps' and the join's programs, so the W rule states them ([`WPlanBits::rule_words`]).
@@ -4089,7 +4124,7 @@ const W_LIST_CLASS_TAG: u64 = 0x5717;
 /// list, so the list the verifier reads is the catalog the circuit enforces.
 const W_ROOT_WORDS: usize = super::designb_tier::ID_WORDS;
 
-/// The W PoC's leaf list: each covered leaf tier's closing wrap (level 2 over that one leaf: its
+/// Design W's leaf list: each covered leaf tier's closing wrap (level 2 over that one leaf: its
 /// shape, identity and closing roots), a tier file keyed by the leaf tier (two levels, the wrap's
 /// identity its one upper identity), and the catalog its entries make in file order (each entry
 /// a leaf of [`super::route2_catalog`] under [`W_LIST_CLASS_TAG`]). The join's catalog legs prove
@@ -4427,13 +4462,15 @@ pub(crate) fn w_prove(
         let (early_tx, early_rx) = mpsc::sync_channel::<WlfmPrebuild>(1);
         let local_child = leaves[local_leaf].clone();
         let mut stream = Some(
-            scope.spawn(move || w_stream_wrap(local_child, bits, compression, piece_rx, early_tx)),
+            scope.spawn(move || {
+                w_stream_wrap(local_child, bits, W_WRAP_PROFILE, piece_rx, early_tx)
+            }),
         );
         let others = scope.spawn(move || {
             (0..n)
                 .filter(|&leaf| leaf != local_leaf)
                 .map(|leaf| {
-                    let level = w_wrap_level(&leaves[leaf], bits, compression)?;
+                    let level = w_wrap_level(&leaves[leaf], bits, W_WRAP_PROFILE)?;
                     Ok::<_, String>((leaf, level.build.artifacts.without_columns()))
                 })
                 .collect::<Result<Vec<_>, String>>()
@@ -4849,10 +4886,10 @@ enum WFeed {
     Wrap(usize, WlfmProof),
 }
 
-/// The tag a worker's wrap proof takes in [`JoinInput::Proof`] under the W PoC (leaf + tag).
+/// The tag a worker's wrap proof takes in [`JoinInput::Proof`] under design W (leaf + tag).
 pub(crate) const W_WRAP_TAG: usize = 1 << 20;
 
-/// The W PoC's worker side: the wrap prepared and committed on this card beside the leaf.
+/// Design W's worker side: the wrap prepared and committed on this card beside the leaf.
 pub(crate) fn w_wrap_level(
     child: &WlfmChild,
     bits: &WPlanBits,
@@ -4865,17 +4902,7 @@ pub(crate) fn w_wrap_level(
     })
 }
 
-/// The W PoC's worker: the profile its wrap is prepared under (a worker is not told the
-/// published profile; `ZF_W_COMPRESSION=3` for compression 3, else 4). Only the last level's
-/// format reads it, and a wrap is never the last level.
-pub(crate) fn w_worker_compression() -> ProofCompression {
-    match std::env::var("ZF_W_COMPRESSION").as_deref() {
-        Ok("3") => ProofCompression::Three,
-        _ => ProofCompression::Four,
-    }
-}
-
-/// The W PoC's range tier file key: the wraps' shapes `shapes` in leaf order, one shape (each list
+/// Design W's range tier file key: the wraps' shapes `shapes` in leaf order, one shape (each list
 /// of wrap 0 then a separator then wrap 1's). The key's round form is wrap 0's; each later wrap's
 /// round form is the second word of the LFM separator before its chunks (`u32::MAX` for none), so
 /// every wrap's whole shape is in the key.
@@ -4901,7 +4928,7 @@ pub(crate) fn w_pair_key(shapes: &[super::route2_key::LastShape]) -> super::rout
     key
 }
 
-/// The W PoC's range tier file key of the wraps `wraps` (leaf order): their shapes.
+/// Design W's range tier file key of the wraps `wraps` (leaf order): their shapes.
 pub(crate) fn w_wraps_key(wraps: &[WlfmArtifacts]) -> super::route2_key::LastShape {
     w_pair_key(
         &wraps
@@ -4911,7 +4938,7 @@ pub(crate) fn w_wraps_key(wraps: &[WlfmArtifacts]) -> super::route2_key::LastSha
     )
 }
 
-/// The W PoC's chain rule: the range rule plus the W words (the wrap at level 2, the join of the
+/// Design W's chain rule: the range rule plus the W words (the wrap at level 2, the join of the
 /// wraps by catalog legs at 3, keyed by the wraps' shapes, every wrap's round form included), the
 /// plan bits every W level is built under (`bits`), and the digest of the W list `list` the join's
 /// catalog is made of (the key's pin of the range tier file pins the list).
@@ -4925,9 +4952,10 @@ pub(crate) fn w_rule(
     let mut rule = super::designb_tier::TierFile::range_rule(stop, last, leaves);
     rule.extend_from_slice(
         format!(
-            " | design W PoC: a closing wrap a leaf at level 2 (never last), the join of the wraps \
+            "{}a closing wrap a leaf at level 2 (never last), the join of the wraps \
              by catalog legs at level 3, keyed by the wraps' shapes (every wrap's round form) | {} \
              | W list {}",
+            String::from_utf8_lossy(W_RULE_MARK),
             bits.rule_words(),
             list.iter().map(|b| format!("{b:02x}")).collect::<String>()
         )
@@ -4952,7 +4980,7 @@ fn w_level4_program(
     Ok((child, program))
 }
 
-/// The W PoC's wrap over leaf `child` built on the host as the prover's: its list entry (keyed
+/// Design W's wrap over leaf `child` built on the host as the prover's: its list entry (keyed
 /// by the leaf's tier) and its artifacts.
 pub(crate) fn w_release_wrap(
     bits: &WPlanBits,
@@ -4972,7 +5000,7 @@ pub(crate) fn w_release_wrap(
     Ok((entry, a))
 }
 
-/// The W PoC's range tier file entry over the wraps `wraps` (leaf order; their list `list`): the
+/// Design W's range tier file entry over the wraps `wraps` (leaf order; their list `list`): the
 /// join of catalog legs and the levels above it built on the host as the prover's, keyed by the
 /// wraps' shapes.
 pub(crate) fn w_release_join(
@@ -5035,7 +5063,7 @@ pub(crate) fn w_release_join(
     })
 }
 
-/// The W PoC's verifier after the leaves: each leaf's identity after the leaves' digests (as the
+/// Design W's verifier after the leaves: each leaf's identity after the leaves' digests (as the
 /// W join publishes them), the last level looked up by the leaves' tier pair in the pinned range
 /// tier file (no join program, no join digest derived), the final proof decoded and verified.
 #[allow(clippy::too_many_arguments)]
@@ -5117,7 +5145,7 @@ fn check_w_range(
     Ok(())
 }
 
-/// The W PoC: a wrap's execution streamed over its leaf's arena pieces beside the leaf's prove,
+/// Design W: a wrap's execution streamed over its leaf's arena pieces beside the leaf's prove,
 /// its prebuild handed to `early` as soon as it exists (to be committed on the card at once).
 pub(crate) struct WStreamedWrap(levels::StreamedNext);
 
@@ -5234,5 +5262,36 @@ mod w_tests {
         ] {
             assert_ne!(rule(&bits), rule(&other), "the rule does not state {other:?}");
         }
+    }
+
+    /// Design W is chosen by the pinned range tier file's rule, never by an environment word: a W rule
+    /// is one, a U range rule is not; the W file's inner version is its own, and the retired PoC
+    /// version (0x97) is refused at the header by name.
+    #[test]
+    fn w_is_chosen_by_the_rule_and_the_poc_version_is_refused_by_name() {
+        use crate::lfm::last_level::{CLUSTER_COMPRESSION_FILE_VERSION_W_POC, earlier_format_refusal};
+        let bits = WPlanBits {
+            top: 12,
+            child_layout: BlockLayout {
+                state_words: 2,
+                out_halves: 4,
+                desc_words: 0,
+                has_sum: true,
+            },
+            cap_mux: None,
+            greedy_lean_tail: false,
+            rounds: Some(3),
+        };
+        let stop = LevelStop::Levels(3);
+        let last = LastLevel::pinned();
+        assert!(is_w_rule(&w_rule(stop, last, 2, &[1u8; 32], &bits)));
+        assert!(!is_w_rule(&super::super::designb_tier::TierFile::range_rule(stop, last, 2)));
+        assert!(!is_w_rule(&WList::rule()), "the W list's rule is not a range W rule");
+        assert_ne!(CLUSTER_COMPRESSION_FILE_VERSION_W, CLUSTER_COMPRESSION_FILE_VERSION);
+        assert_ne!(CLUSTER_COMPRESSION_FILE_VERSION_W, CLUSTER_COMPRESSION_FILE_VERSION_W_POC);
+        assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION_W_POC, 0x97);
+        assert!(earlier_format_refusal(CLUSTER_COMPRESSION_FILE_VERSION_W).is_none());
+        let refusal = earlier_format_refusal(0x97).expect("the PoC version is refused by name");
+        assert!(refusal.contains("design W PoC"), "{refusal}");
     }
 }

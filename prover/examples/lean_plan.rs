@@ -515,10 +515,12 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
-        Some("rangetier") => {
+        Some(cmd @ ("rangetier" | "wrangetier")) => {
             // `lean_plan rangetier <verifier key> <elf> <out> <range proof>...`: design B change U's
             // RANGE tier file (two cards: the chain above each proof's join, keyed by the join's
-            // tier; a change-U build, feature tier-key).
+            // tier; a change-U build, feature tier-key). `wrangetier`, same arguments: design W's
+            // range tier file and its W list (`<out>.wlist`), from U or W range files.
+            let w = cmd == "wrangetier";
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
                 &std::fs::read(&args[2]).expect("the verifier key reads"),
             )
@@ -537,17 +539,21 @@ fn main() {
                     })
                 })
                 .collect();
-            let (out, lines) =
-                lean_plan::range_tier_build(&elf, &proofs, &vk).unwrap_or_else(|e| {
-                    eprintln!("rangetier: {e}");
-                    std::process::exit(1)
-                });
+            let build = if w {
+                lean_plan::w_range_tier_build
+            } else {
+                lean_plan::range_tier_build
+            };
+            let (out, lines) = build(&elf, &proofs, &vk).unwrap_or_else(|e| {
+                eprintln!("{cmd}: {e}");
+                std::process::exit(1)
+            });
             for (p, l) in args[5..].iter().zip(&lines) {
                 println!("RANGETIER {p} {l}");
             }
-            // The W PoC (`ZF_W_POC=1`): the W list after the range tier file, its length last;
-            // written beside it (`<out>.wlist`).
-            let out = if std::env::var("ZF_W_POC").is_ok_and(|v| v == "1") {
+            // Design W: the W list after the range tier file, its length last; written beside it
+            // (`<out>.wlist`).
+            let out = if w {
                 let (body, n) = out.split_at(out.len() - 8);
                 let n = u64::from_le_bytes(n.try_into().expect("8 bytes")) as usize;
                 let (range, list) = body.split_at(body.len() - n);
@@ -693,7 +699,7 @@ fn main() {
         }
         Some("wlisttamper") => {
             // `lean_plan wlisttamper <key> <elf> <proof> <W list> <range tier file> <mode> <out>`:
-            // the W PoC's refusal fixtures (`<out>.wlist`, `<out>.tiers`; modes id, root, swap).
+            // design W's refusal fixtures (`<out>.wlist`, `<out>.tiers`; modes id, root, swap).
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
                 &std::fs::read(&args[2]).expect("the verifier key reads"),
             )

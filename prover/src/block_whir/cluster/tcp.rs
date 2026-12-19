@@ -2428,14 +2428,14 @@ fn build_join_from_artifacts(
     Ok(level)
 }
 
-/// What the coordinator's join thread returns: today's early join, or the W PoC's proved join
+/// What the coordinator's join thread returns: today's early join, or design W's proved join
 /// ([`cluster_levels::w_prove`]).
 enum JoinOut {
     Built(Box<BuiltJoin>),
     W(Box<WJoined>),
 }
 
-/// The W PoC's join: its proof, the leaves' points, the level kept for the wrap loop.
+/// Design W's join: its proof, the leaves' points, the level kept for the wrap loop.
 type WJoined = (
     WlfmProof,
     cluster_levels::JoinPoints,
@@ -2543,7 +2543,7 @@ fn open_levels(
         let local_proofs = proof_tx.clone();
         // A panic in the join build is an error of this attempt: the fallback
         // runs, the process does not unwind.
-        let w = cluster_levels::w_poc();
+        let w = cluster_levels::w_on();
         let (bits_tx, bits_rx) = mpsc::channel();
         let join = (!closed).then(|| {
             scope.spawn(move || {
@@ -2717,7 +2717,7 @@ fn open_levels(
                     let Some(artifact_bytes) = received_artifacts[id] else {
                         return Err(wire::invalid("leaf proof arrived before its artifacts"));
                     };
-                    // The W PoC: a worker's second leaf frame is its wrap's proof.
+                    // Design W: a worker's second leaf frame is its wrap's proof.
                     if w && streamed_proofs[id].is_some() {
                         let reply: LeafProofReply = wire::decode(bytes)?;
                         if reply.plan != bind.digest {
@@ -3791,11 +3791,11 @@ impl Worker<'_> {
             // the complete proof, after the leaf level and its card are released.
             let (socket, attempt, clock, id) = (self.socket, self.attempt, self.clock, self.id);
             let plan_digest = bind.digest;
-            // The W PoC ([`cluster_levels::w_poc`]): this card proves its leaf's wrap too; no
-            // leaf pieces stream (the join takes the wrap's proof whole).
-            let w = cluster_levels::w_poc();
+            // Design W ([`cluster_levels::w_on`]: the range tier file states the W rule): this
+            // card proves its leaf's wrap too; no leaf pieces stream (the join takes the wrap's
+            // proof whole).
+            let w = cluster_levels::w_on();
             let w_bits = cluster_levels::WPlanBits::of(&plan);
-            let compression = cluster_levels::w_worker_compression();
             let (_child, proof, (pieces, piece_bytes), w_wrap) = std::thread::scope(|scope| {
                 let (wrap_tx, wrap_rx) = mpsc::channel::<crate::lfm::wlfm_leg::WlfmChild>();
                 // The W wrap streamed over this leaf's arena pieces beside the leaf's prove, its
@@ -3820,7 +3820,7 @@ impl Worker<'_> {
                             let streamed = cluster_levels::w_stream_wrap(
                                 child.clone(),
                                 &w_bits,
-                                compression,
+                                cluster_levels::W_WRAP_PROFILE,
                                 wpiece_rx,
                                 early_tx,
                             );

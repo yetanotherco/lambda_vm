@@ -872,6 +872,18 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION_SLOT_GROUPS: u8 = CLUSTER_FILE_VERSIO
 /// ([`earlier_format_refusal`]) and named so no new file takes its number.
 pub const CLUSTER_COMPRESSION_FILE_VERSION_EARLIER: u8 = CLUSTER_FILE_VERSIONS | 3;
 
+/// The retired design W PoC range file (0x97): the W join's words before the catalog root word,
+/// the range key before every wrap's round form, and earlier word layouts under the same number.
+/// No reader reads it; it is refused at the header by name ([`earlier_format_refusal`]) and named
+/// so no new file takes its number.
+pub const CLUSTER_COMPRESSION_FILE_VERSION_W_POC: u8 = CLUSTER_FILE_VERSIONS | 23;
+
+/// The design W range file (two cards, each range leaf wrapped on its own card, the join of the
+/// wraps by catalog legs): the range file's layout, each leaf's points only, the join's words
+/// ending in each wrap's identity and the W list's catalog root. A verifier takes it when, and
+/// only when, the range tier file its key pins states the W rule.
+pub const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = CLUSTER_FILE_VERSIONS | 24;
+
 /// The refusal of a file whose version is one of the formats before the
 /// current one (the cutovers at [`LAST_FILE_VERSION_COMPRESSION`] and
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`]): its layout parses, its proof does
@@ -940,6 +952,12 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
         return Some(format!(
             "block proof version {version:#x}: made {made} design B change U (levels 2 on by \
              tier key); this verifier is built {this} it"
+        ));
+    }
+    if version == CLUSTER_COMPRESSION_FILE_VERSION_W_POC {
+        return Some(format!(
+            "block proof version {version:#x}: a design W PoC range file (retired: the join's \
+             words before the catalog root word); verify it with the release that made it"
         ));
     }
     if matches!(
