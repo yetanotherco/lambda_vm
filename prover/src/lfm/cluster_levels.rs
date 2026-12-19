@@ -5337,7 +5337,7 @@ mod w_tests {
         let observed = leaf(a).expect("the observed leaf");
         // The list: the observed leaf and the ceilings above it (rungs to 4x), one entry a tier.
         let mut entries: std::collections::BTreeMap<Vec<u8>, TierEntry> = Default::default();
-        for rows in super::super::lean_plan::TierBuilder::ceiling_candidates(&[a], 8, 0) {
+        for rows in super::super::whir_block::lean_plan::TierBuilder::ceiling_candidates(&[a], 8, 0) {
             let t = leaf(rows).expect("a ceiling leaf");
             entries.entry(tier_bytes(&t)).or_insert_with(|| TierEntry {
                 l1: t.clone(),
@@ -5349,8 +5349,8 @@ mod w_tests {
         }
         assert!(entries.contains_key(&tier_bytes(&observed)), "rung 0 is the observed leaf");
         assert!(entries.len() >= 3, "the ceilings add tiers above the observed leaf");
-        let above = leaf(scaled(1.3)).expect("the natural tier of a larger leaf");
-        assert!(!entries.contains_key(&tier_bytes(&above)), "the larger leaf's tier is a new one");
+        // (A level's tier choice is cached by its rows: the leaves below are built under the
+        // list only, never naturally first.)
         let file: &'static TierFile = Box::leak(Box::new(
             TierFile::new(b"test W list".to_vec(), entries.into_values().collect()).unwrap(),
         ));
@@ -5360,8 +5360,9 @@ mod w_tests {
         W_TEST_LIST.with(|l| l.set(None));
         let padded = padded.expect("a leaf above the observed one pads to a ceiling");
         assert!(file.lookup(&padded).is_ok(), "the padded leaf takes a list tier");
+        // The observed tier is the list's least: the cover passed it, so it holds no larger leaf.
         assert_ne!(padded, observed, "the observed tier does not hold the larger leaf");
-        assert!(tier_rows(&padded) >= tier_rows(&above));
+        assert!(tier_rows(&padded) > tier_rows(&observed));
         let e = refused.expect_err("a leaf above every ceiling");
         assert!(
             e.contains("range leaf") && e.contains("the release needs a ceiling tier above it"),
