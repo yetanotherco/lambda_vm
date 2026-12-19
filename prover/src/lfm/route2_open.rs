@@ -1463,6 +1463,9 @@ pub(crate) const R2_FAULT_WORDS: &[&str] = &[
     // covering entry of the range tier file, not the least (the verifier, deriving the least, must
     // refuse the proof: the padded tier is the block's, not the prover's pick).
     "range-join-pad-larger",
+    // ★ The pair-keyed range join's release build over a flipped join identity (the mutation test
+    // of the join identity's binding through the chain).
+    "pair-join-id-flip",
     // D13 piece 4 (lane r2e2e-26): the `-chain` front's sponge reads a SECOND hinted seed (25 arena
     // words after the descriptor), not descriptor v5's hashed FRONT cells. `front-shadow-seed`: the
     // shadow is the honest seed with cv[0] + 1 (the bound digest unchanged; must FAIL at level 1:
