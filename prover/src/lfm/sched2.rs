@@ -21,13 +21,14 @@
 #![allow(dead_code, clippy::type_complexity, clippy::too_many_arguments)]
 
 use std::collections::HashMap;
-
-use crate::lfm::designb_host::{FactsMap, RomMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rayon::prelude::*;
+
+use crate::lfm::designb_host::RomMap;
+use crate::lfm::designb_host::verify::FactsMap;
 
 use super::super::builder::{Ext, LfmBuilder, census_hook as hook, one_output_selects};
 use super::super::instr::{Addr, Instr};

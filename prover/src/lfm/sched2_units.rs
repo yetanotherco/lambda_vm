@@ -21,7 +21,8 @@ use super::super::{
 };
 use super::*;
 use crate::lfm::builder::WordMap;
-use crate::lfm::designb_host::{FactsMap, RomMap};
+use crate::lfm::designb_host::RomMap;
+use crate::lfm::designb_host::verify::FactsMap;
 
 /// Interface word indices: first address, B3L rows, B2L rows, front end, label; then the
 /// carried cells, the answer cells.
