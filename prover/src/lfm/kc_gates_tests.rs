@@ -744,14 +744,29 @@ fn kc_bodies_match_the_legacy_ones() {
             bodies
         };
         let (old, new) = (run(true), run(false));
-        // The K / C arm on its format and frame inputs decoded from the key's grammar emits the same.
+        // The K / C arm on its key's bytes, decoded (head, tables from the release by kind and
+        // checked against their digests, rows, config), emits the same.
         KC_DECODED.with(|d| d.set(true));
-        let decoded = plan.kc_bodies().expect("the closed block emits");
+        let decoded = plan.kc_bodies();
         KC_DECODED.with(|d| d.set(false));
-        assert!(
-            decoded == new,
-            "a K / C body differs on its decoded format and frame inputs"
-        );
+        let decoded = decoded.expect("the closed block emits on its decoded keys");
+        assert_eq!(decoded.len(), new.len(), "the same admitted groups");
+        for (a, b) in decoded.iter().zip(&new) {
+            assert!(
+                a.1 == b.1 && a.3 == b.3,
+                "a {} body's arena words or scope marks differ on its decoded key",
+                a.0
+            );
+            let first = a.2.iter().zip(&b.2).position(|(x, y)| x != y);
+            assert!(
+                a.2 == b.2,
+                "a {} body's instructions differ on its decoded key ({} vs {}; first at {first:?}: {:?})",
+                a.0,
+                a.2.len(),
+                b.2.len(),
+                first.map(|i| (&a.2[i], &b.2[i]))
+            );
+        }
         classes.extend(old.iter().map(|body| body.0));
         assert_eq!(old.len(), new.len(), "the same admitted groups");
         for (a, b) in old.iter().zip(&new) {
@@ -785,7 +800,7 @@ fn kc_bodies_match_the_legacy_ones() {
 #[test]
 fn kc_key_holds_the_body_config() {
     use super::kc_shape::{KC_SHAPE_DOMAIN, KeyW};
-    use super::whir_block::kc::{decode_config_in, put_config_in};
+    use super::whir_block::kc::{decode_config_in, decode_head, put_config_in};
     use super::whir_block::{KcConfigIn, kc_config_variants, words_tests};
     let enc = |c: &KcConfigIn| {
         let mut w = KeyW::new();
@@ -814,6 +829,15 @@ fn kc_key_holds_the_body_config() {
                 "group {g}: decode is not encode's inverse"
             );
             assert_eq!(decoded.chain, config.chain);
+            // The head (tags 1-6) decodes to the arm's layout, counts and table count.
+            let head = decode_head(key.as_bytes()).expect("the head decodes");
+            let (layout, dw, cap, tables) = plan.kc_head_expect(g);
+            assert_eq!(head.layout.placements(), layout.placements());
+            assert_eq!(head.layout.num_polys(), layout.num_polys());
+            assert_eq!(head.layout.n_stack(), layout.n_stack());
+            assert_eq!((head.digest_words, head.ladder_cap), (dw, cap));
+            assert_eq!(head.tables.len(), tables);
+            assert!(decode_head(&key.as_bytes()[..64]).is_none(), "a cut head decodes");
             // A malformed section is refused: cut short, or with a byte too many.
             assert!(decode_config_in(&section[..section.len() - 1]).is_none());
             assert!(decode_config_in(&[section, &[0]].concat()).is_none());
@@ -830,6 +854,33 @@ fn kc_key_holds_the_body_config() {
         }
     }
     assert!(seen >= 2, "admitted K / C groups: {seen}");
+    // A head whose layout its columns' heights do not rebuild is refused.
+    let head = |offset: usize| {
+        let mut w = KeyW::new();
+        w.tag(1);
+        w.tag(b'K');
+        w.tag(2);
+        for byte in [0, 1, 1, 1, 0, 0] {
+            w.tag(byte);
+        }
+        w.tag(3);
+        w.bool(false);
+        w.tag(4);
+        w.usize(0);
+        w.tag(5);
+        for x in [4, 1, 2, 0, 0, 3, 4, 0, offset, 3, 4] {
+            w.usize(x);
+        }
+        w.tag(6);
+        for x in [1, 1, 2] {
+            w.usize(x);
+        }
+        w.opt_usize(None);
+        w.tag(7);
+        w.finish()
+    };
+    assert!(decode_head(head(8).as_bytes()).is_some());
+    assert!(decode_head(head(9).as_bytes()).is_none());
 }
 
 /// ★ Each table's constraint DAG, as the body reads it, is in its group's key (tag 12, a digest):
@@ -843,7 +894,7 @@ fn kc_key_holds_the_table_irs() {
     use kc_body::argue::{Source, TableIn};
 
     use super::whir_block::kc::table_in_digest;
-    use super::whir_block::words_tests;
+    use super::whir_block::{KC_DECODED, KC_IR_FLIP, words_tests};
     use crate::tables::types::FEE;
 
     #[derive(Clone)]
@@ -935,6 +986,20 @@ fn kc_key_holds_the_table_irs() {
             seen += 1;
         }
     }
+    // The arm on its decoded key refuses a table whose DAG differs from its keyed digest.
+    let plan = kc_fixture_plan();
+    KC_DECODED.with(|d| d.set(true));
+    KC_IR_FLIP.with(|f| f.set(true));
+    let refused = plan.kc_bodies();
+    KC_IR_FLIP.with(|f| f.set(false));
+    KC_DECODED.with(|d| d.set(false));
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("differs from its key's digest")),
+        "a table off its keyed DAG digest was taken: {:?}",
+        refused.map(|b| b.len())
+    );
     assert!(seen >= 2, "admitted K / C groups: {seen}");
 }
 

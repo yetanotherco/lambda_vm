@@ -108,6 +108,10 @@ impl<'a> KeyR<'a> {
     pub(crate) fn tag(&mut self) -> Option<u8> {
         self.take(1).map(|b| b[0])
     }
+    /// `n` raw bytes (the domain tag).
+    pub(crate) fn raw(&mut self, n: usize) -> Option<&'a [u8]> {
+        self.take(n)
+    }
     pub(crate) fn u64(&mut self) -> Option<u64> {
         self.take(8)
             .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
@@ -147,27 +151,31 @@ impl KcShape {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
     }
-    /// The key's last section (its body's format and frame inputs, tag 11 first), found by the
-    /// trailer the classifier writes after it: the section's length, eight little-endian bytes.
-    pub(crate) fn config_section(&self) -> Option<&[u8]> {
-        let n = self.0.len().checked_sub(8)?;
-        let len = usize::try_from(u64::from_le_bytes(self.0[n..].try_into().ok()?)).ok()?;
-        let section = self.0.get(n.checked_sub(len)?..n)?;
-        (section.first() == Some(&11)).then_some(section)
+    /// The section ending right before the eight-byte length at `end` (the classifier writes each
+    /// tail section's length after it), when it starts with `tag`: the section and its start.
+    fn section_before(&self, end: usize, tag: u8) -> Option<(&[u8], usize)> {
+        let at = end.checked_sub(8)?;
+        let len = usize::try_from(u64::from_le_bytes(self.0.get(at..end)?.try_into().ok()?)).ok()?;
+        let start = at.checked_sub(len)?;
+        let section = self.0.get(start..at)?;
+        (section.first() == Some(&tag)).then_some((section, start))
     }
-    /// The key's pooled-request rows (tag 13 first), found by its length, which the classifier
-    /// writes right after it, ahead of the last section ([`Self::config_section`]).
+    /// The key's last section (its body's format and frame inputs, tag 11 first). The key's tail
+    /// is three sections, each followed by its length (eight little-endian bytes): the tables' DAG
+    /// digests (tag 12), the pooled-request rows (tag 13), then this one.
+    pub(crate) fn config_section(&self) -> Option<&[u8]> {
+        self.section_before(self.0.len(), 11).map(|(s, _)| s)
+    }
+    /// The key's pooled-request rows (tag 13 first), ahead of [`Self::config_section`].
     pub(crate) fn rows_section(&self) -> Option<&[u8]> {
-        let end = self
-            .0
-            .len()
-            .checked_sub(8 + self.config_section()?.len() + 8)?;
-        let len = usize::try_from(u64::from_le_bytes(
-            self.0.get(end..end + 8)?.try_into().ok()?,
-        ))
-        .ok()?;
-        let section = self.0.get(end.checked_sub(len)?..end)?;
-        (section.first() == Some(&13)).then_some(section)
+        let (_, config) = self.section_before(self.0.len(), 11)?;
+        self.section_before(config, 13).map(|(s, _)| s)
+    }
+    /// The key's tables' DAG digests (tag 12 first), ahead of [`Self::rows_section`].
+    pub(crate) fn irs_section(&self) -> Option<&[u8]> {
+        let (_, config) = self.section_before(self.0.len(), 11)?;
+        let (_, rows) = self.section_before(config, 13)?;
+        self.section_before(rows, 12).map(|(s, _)| s)
     }
     /// BLAKE3 of the key (a report and a name; equality is on the bytes).
     pub(crate) fn digest(&self) -> [u8; 32] {

@@ -1437,7 +1437,7 @@ thread_local! {
     /// pre-port form on this thread (the port tests' oracle).
     pub(crate) static KC_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test only (kcsound stage 2): the K / C arm takes its format and frame inputs encoded into
-    /// the key's grammar and decoded back ([`kc::config_in_roundtrip`]) on this thread.
+    /// its key, decoded ([`kc::KcDecodedIn`]: head, tables, rows, config) on this thread.
     pub(crate) static KC_DECODED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test only (kcsound stage 2): each K / C arm's group and the rows its body took
     /// ([`KcRows`]), in emission order.
@@ -1446,6 +1446,9 @@ thread_local! {
     /// Test only (kcsound stage 2): the K / C arm flips its first DAG constant's row (a release
     /// row taken as fresh, a fresh one as row 0) on this thread: the body must be refused.
     pub(crate) static KC_ROW_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound stage 2): the decoded arm flips one bit of its first table's keyed DAG
+    /// digest on this thread: its table must be refused.
+    pub(crate) static KC_IR_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether this thread asks the pre-port forms ([`KC_LEGACY`]); never outside tests.
@@ -10455,17 +10458,50 @@ fn emit_kc_group(
         &[PreprocessedPlan<'_>],
         &[&[usize]],
     ),
-) -> Option<Vec<(Ext, Ext)>> {
+) -> Result<Option<Vec<(Ext, Ext)>>, String> {
     let layout = &plan.frame.stack_layouts[g];
     // The format and the frame, through the key's own inputs alone.
     let Ok(cfg) = plan.kc_config_in(g) else {
-        return None;
+        return Ok(None);
+    };
+    let (dw, cap) = (plan.digest_words(), plan.ladder_cap(g));
+    // Test only: the arm on its key's bytes, decoded (head, tables, rows, config); each table from
+    // the release's AIR of its keyed kind, checked against its keyed DAG digest (else refused).
+    #[cfg(all(test, feature = "parallel"))]
+    let decoded = if KC_DECODED.with(std::cell::Cell::get) {
+        plan.kc_decoded_in(front, g, b)?
+    } else {
+        None
     };
     #[cfg(all(test, feature = "parallel"))]
-    let cfg = if KC_DECODED.with(std::cell::Cell::get) {
-        kc::config_in_roundtrip(&cfg)
-    } else {
-        cfg
+    let rebuilt = decoded
+        .as_ref()
+        .map(|d| plan.kc_shapes_from_key(d))
+        .transpose()?;
+    // The bus values are ports (the key holds their decisions, the lanes their values): each
+    // table keeps its own bus; its DAG, factors and dimensions are the release's.
+    #[cfg(all(test, feature = "parallel"))]
+    let rebuilt_shapes = rebuilt.as_ref().map(|o| {
+        o.table_shapes()
+            .into_iter()
+            .zip(shapes)
+            .map(|(mut r, s)| {
+                r.bus = s.bus;
+                r
+            })
+            .collect::<Vec<_>>()
+    });
+    #[cfg(all(test, feature = "parallel"))]
+    let (owned, shapes, layout, cfg, dw, cap) = match (&decoded, &rebuilt, &rebuilt_shapes) {
+        (Some(d), Some(o), Some(s)) => (
+            o,
+            &s[..],
+            &d.head.layout,
+            d.config.clone(),
+            d.head.digest_words,
+            d.head.ladder_cap,
+        ),
+        _ => (owned, shapes, layout, cfg, dw, cap),
     };
     let chain = &cfg.chain;
     let local = plan.local_classes(g);
@@ -10479,16 +10515,18 @@ fn emit_kc_group(
         || local.is_some_and(|classes| classes.local.plan.trees() == 0)
         || !super::whir_epoch::opening_in_body(opening, chain)
     {
-        return None;
+        return Ok(None);
     }
     // A label or cap the pre-port sequence would refuse is refused there.
     let Ok(super::route2_open::CommitLabel::Const(label)) =
         group_commit_label(plan, Some(front), g)
     else {
-        return None;
+        return Ok(None);
     };
     let planning = cfg.planning;
-    let legs = super::whir_batch::segment_legs(true, plans, slots, shapes)?;
+    let Some(legs) = super::whir_batch::segment_legs(true, plans, slots, shapes) else {
+        return Ok(None);
+    };
     let ladder_len = shapes
         .iter()
         .map(|shape| super::whir_bus::alpha_powers_read(shape.bus))
@@ -10513,7 +10551,6 @@ fn emit_kc_group(
         beta,
         ..
     } = &front.front;
-    let dw = plan.digest_words();
     let root_at = plan.root_start(g);
     let answer_at = plan.answer_start(g);
     let trees = &cfg.trees;
@@ -10532,10 +10569,9 @@ fn emit_kc_group(
     // under an open pool, where the group is not replay-eligible and the pool resolves them.
     let rows = KcRows::of(b, shapes, local.map(|c| &**c), &opening.stacked.runs);
     #[cfg(all(test, feature = "parallel"))]
-    let rows = if KC_DECODED.with(std::cell::Cell::get) {
-        rows.map(|r| kc::rows_roundtrip(&r))
-    } else {
-        rows
+    let rows = match &decoded {
+        Some(d) => Some(d.rows.clone()),
+        None => rows,
     };
     #[cfg(test)]
     let rows = rows.map(|mut r| {
@@ -10571,13 +10607,9 @@ fn emit_kc_group(
             answers: layout.num_polys(),
             trees: classes.local.plan.trees(),
             hints: super::whir_batch::ladder_words(&classes.local.plan, ladder),
-            ladders: super::whir_batch::ladder_plan(
-                &classes.local.plan,
-                ladder,
-                plan.ladder_cap(g),
-            ),
+            ladders: super::whir_batch::ladder_plan(&classes.local.plan, ladder, cap),
             members: classes.local.members.clone(),
-            tables: plan.groups[g].len(),
+            tables: shapes.len(),
         },
         label: &cfg.logup_label,
         digests: &cfg.digests,
@@ -10595,7 +10627,7 @@ fn emit_kc_group(
         ladder,
         &legs,
         (*z, *alpha, *beta, ladder_len),
-        plan.ladder_cap(g),
+        cap,
         (&index, &prefix, layout.n_stack(), log_size),
         opening,
         (roots, answers),
@@ -10608,7 +10640,7 @@ fn emit_kc_group(
     for stage in ["opening", "prepared", "carried-entry"] {
         stage_marks::mark(stage, b.emitted());
     }
-    Some(walk.outputs)
+    Ok(Some(walk.outputs))
 }
 
 fn emit_leaf_group_inner(
@@ -10717,7 +10749,7 @@ fn emit_leaf_group_inner(
         at,
         kc_opening,
         (&owned, &shapes, &plans, &slots),
-    ) {
+    )? {
         return Ok(outputs);
     }
     let mut ladder_len = shapes
