@@ -827,6 +827,36 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
         8
     };
 
+/// ★ The range file of design B change U on two cards with the CLOSING range join (its chain
+/// looked up by the range leaves' tier pair, [`super::designb_tier::TierFile::pair_rule`]; a
+/// version-6 verifier key states it): the range header's own version, independent of one-card
+/// U's ([`LAST_FILE_VERSION_TIER_KEY`]) and of the join-keyed two-card file's
+/// ([`CLUSTER_COMPRESSION_FILE_VERSION`] under U, a version-5 key's). The leaves' points alone
+/// (L sets), no join digest or identity words.
+pub const CLUSTER_COMPRESSION_FILE_VERSION_PAIR: u8 = CLUSTER_FILE_VERSIONS | 22;
+
+/// ★ The refusal by name of a two-card file of the other range format under U: the verifier key
+/// states the format ([`super::designb_tier::RangeFormat`]), so a join-keyed file under a
+/// version-6 key and a pair-keyed file under a version-5 key are refused at the header.
+pub(crate) fn range_format_refusal(found: u8, pair_expected: bool) -> Option<String> {
+    if !super::designb_tier::TIER_KEY {
+        return None;
+    }
+    match (found, pair_expected) {
+        (CLUSTER_COMPRESSION_FILE_VERSION, true) => Some(format!(
+            "block proof version {found:#x}: a two-card proof with the range join derived per \
+             block (a version-5 verifier key's format); this verifier key (version 6) states the \
+             closing join keyed by its leaves' tier pair: refused"
+        )),
+        (CLUSTER_COMPRESSION_FILE_VERSION_PAIR, false) => Some(format!(
+            "block proof version {found:#x}: a two-card proof with the closing range join keyed \
+             by its leaves' tier pair (a version-6 verifier key's format); this verifier key \
+             states the join derived per block: refused"
+        )),
+        _ => None,
+    }
+}
+
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`] of the build on the other side of design B change U.
 const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_U: u8 = CLUSTER_FILE_VERSIONS
     | if super::designb_tier::TIER_KEY {
@@ -940,6 +970,16 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
         return Some(format!(
             "block proof version {version:#x}: made {made} design B change U (levels 2 on by \
              tier key); this verifier is built {this} it"
+        ));
+    }
+    // ★ A build without change U refuses the two-card closing-join file by name too.
+    if super::wlfm::canon_tiers::CANON_TIERS
+        && !super::designb_tier::TIER_KEY
+        && version == CLUSTER_COMPRESSION_FILE_VERSION_PAIR
+    {
+        return Some(format!(
+            "block proof version {version:#x}: made with design B change U (the closing range \
+             join keyed by its leaves' tier pair); this verifier is built without it"
         ));
     }
     if matches!(

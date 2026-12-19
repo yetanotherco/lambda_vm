@@ -33,6 +33,11 @@ const MAGIC_V4: &[u8; 8] = b"LVKEY\0\0\x04";
 /// RANGE tier-file pin, [`super::designb_tier::TierFile::range_rule`]) set and that file's digest
 /// after the tier file's. Written only for a key that pins a range tier file.
 const MAGIC_V5: &[u8; 8] = b"LVKEY\0\0\x05";
+/// Version 6 (design B change U on two cards, the closing range join): version 5's layout, its range
+/// pin a PAIR-keyed range tier file's ([`super::designb_tier::TierFile::pair_rule`], `DBTIERR2`).
+/// The version states the two-card format ([`super::designb_tier::RangeFormat`]): a version-5
+/// key's range pin is a join-keyed file's. Written only for a key that pins a pair-keyed file.
+const MAGIC_V6: &[u8; 8] = b"LVKEY\0\0\x06";
 
 pub(crate) type KeyEntries = BTreeMap<[u8; 32], Vec<Commitment>>;
 
@@ -91,6 +96,9 @@ pub struct VerifierKey {
     /// The digest of the design B change-U RANGE tier file this key pins (a `DBTIERR1` file's:
     /// the chain above a two-card range join); `None`: no range tier file is accepted with it.
     designb_range_tiers: Option<[u8; 32]>,
+    /// Whether the range pin is a version-6 key's (a pair-keyed range tier file, the closing range
+    /// join) rather than a version-5 key's (a join-keyed file).
+    designb_range_pair: bool,
 }
 
 /// Both published envelopes and compression profiles use the same base
@@ -201,6 +209,7 @@ impl VerifierKey {
             designb_macros: None,
             designb_tiers: None,
             designb_range_tiers: None,
+            designb_range_pair: false,
         }
     }
 
@@ -212,7 +221,29 @@ impl VerifierKey {
     /// This key pinning the design B range tier file of digest `digest` (a version-5 key).
     pub fn with_designb_range_tiers(mut self, digest: [u8; 32]) -> Self {
         self.designb_range_tiers = Some(digest);
+        self.designb_range_pair = false;
         self
+    }
+
+    /// ★ This key pinning the design B PAIR-keyed range tier file of digest `digest` (a version-6
+    /// key: the closing range join).
+    pub fn with_designb_range_pair_tiers(mut self, digest: [u8; 32]) -> Self {
+        self.designb_range_tiers = Some(digest);
+        self.designb_range_pair = true;
+        self
+    }
+
+    /// ★ The two-card format this key states: none without a range pin; a version-5 key's
+    /// join-keyed file, a version-6 key's pair-keyed file.
+    pub(crate) fn designb_range_format(&self) -> Option<super::designb_tier::RangeFormat> {
+        use super::designb_tier::RangeFormat;
+        self.designb_range_tiers.map(|_| {
+            if self.designb_range_pair {
+                RangeFormat::PairKeyed
+            } else {
+                RangeFormat::JoinKeyed
+            }
+        })
     }
 
     /// The digest of the design B change-U tier file this key pins, if any.
@@ -281,6 +312,8 @@ impl VerifierKey {
             (true, false, 4)
         } else if magic == MAGIC_V5 {
             (true, false, 5)
+        } else if magic == MAGIC_V6 {
+            (true, false, 6)
         } else if magic == MAGIC_V1 {
             (false, false, 0)
         } else {
@@ -301,10 +334,12 @@ impl VerifierKey {
                 }
                 f
             }
-            5 => {
+            5 | 6 => {
                 let f = reader.take(1)?[0];
                 if f & !7 != 0 || f & 4 == 0 {
-                    return Err(format!("a version-5 verifier key's flags byte {f:#x}"));
+                    return Err(format!(
+                        "a version-{flagged} verifier key's flags byte {f:#x}"
+                    ));
                 }
                 f
             }
@@ -369,6 +404,7 @@ impl VerifierKey {
             designb_macros,
             designb_tiers,
             designb_range_tiers,
+            designb_range_pair: flagged == 6,
         })
     }
 
@@ -379,6 +415,7 @@ impl VerifierKey {
             self.designb_tiers,
             self.designb_range_tiers,
         ) {
+            (_, _, Some(_)) if self.designb_range_pair => MAGIC_V6.to_vec(),
             (_, _, Some(_)) => MAGIC_V5.to_vec(),
             (_, Some(_), None) => MAGIC_V4.to_vec(),
             (Some(_), None, None) => MAGIC_V3.to_vec(),
@@ -659,6 +696,7 @@ mod tests {
             designb_macros: None,
             designb_tiers: None,
             designb_range_tiers: None,
+            designb_range_pair: false,
         };
         let bytes = key.to_bytes();
         assert_eq!(
@@ -744,6 +782,39 @@ mod tests {
             let mut bad = v5.clone();
             bad[8 + 64] = f;
             assert!(VerifierKey::from_bytes(&bad).is_err(), "v5 flags {f}");
+        }
+        // ★ A version-6 key (the pair-keyed range file): version 5's layout under its own magic;
+        // the version states the two-card format, both ways.
+        use crate::lfm::designb_tier::RangeFormat;
+        assert_eq!(back.designb_range_format(), Some(RangeFormat::JoinKeyed));
+        let v6 = VerifierKey::from_bytes(&v5)
+            .expect("the key")
+            .with_designb_range_pair_tiers([6u8; 32])
+            .to_bytes();
+        assert_eq!(&v6[..8], MAGIC_V6);
+        assert_eq!(&v6[8..8 + 129], &v5[8..8 + 129]);
+        assert_eq!(&v6[8 + 129..8 + 161], &[6u8; 32]);
+        assert_eq!(&v6[8 + 161..], &v5[8 + 161..]);
+        let back6 = VerifierKey::from_bytes(&v6).expect("a version-6 key reads back");
+        assert_eq!(back6.designb_range_format(), Some(RangeFormat::PairKeyed));
+        assert_eq!(back6.to_bytes(), v6);
+        // The same bytes under the version-5 magic state the join-keyed format.
+        let mut as_v5 = v6.clone();
+        as_v5[7] = 5;
+        assert_eq!(
+            VerifierKey::from_bytes(&as_v5)
+                .unwrap()
+                .designb_range_format(),
+            Some(RangeFormat::JoinKeyed)
+        );
+        assert_eq!(
+            VerifierKey::from_bytes(&v4).unwrap().designb_range_format(),
+            None
+        );
+        for f in [3u8, 8, 15] {
+            let mut bad = v6.clone();
+            bad[8 + 64] = f;
+            assert!(VerifierKey::from_bytes(&bad).is_err(), "v6 flags {f}");
         }
     }
 

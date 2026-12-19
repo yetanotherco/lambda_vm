@@ -694,6 +694,70 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        Some("pairtier") => {
+            // `lean_plan pairtier <verifier key> <elf> <out> <range proof>...`: design B change U's
+            // PAIR-keyed range tier file (two cards, the closing range join: the join and the
+            // chain above it per pair of leaf tiers; the proofs made with the closing join).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let proofs: Vec<Vec<u8>> = args[5..]
+                .iter()
+                .map(|p| std::fs::read(p).expect("a range proof reads"))
+                .collect();
+            let (out, lines) = lean_plan::pair_tier_build(&elf, &proofs, &vk).unwrap_or_else(|e| {
+                eprintln!("pairtier: {e}");
+                std::process::exit(1)
+            });
+            for (p, l) in args[5..].iter().zip(&lines) {
+                println!("PAIRTIER {p} {l}");
+            }
+            std::fs::write(&args[4], &out).expect("the pair tier file writes");
+            println!(
+                "SUMMARY pairtier proofs {} bytes {} blake3 {}",
+                proofs.len(),
+                out.len(),
+                blake3::hash(&out).to_hex()
+            );
+        }
+        Some("pairtamper") => {
+            // `lean_plan pairtamper <verifier key> <elf> <range proof> <pair tiers in> <mode> <out>`.
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let proof = std::fs::read(&args[4]).expect("the proof reads");
+            let file = std::fs::read(&args[5]).expect("the pair tier file reads");
+            let out = lean_plan::pair_tier_tamper(&elf, &proof, &vk, &file, &args[6])
+                .unwrap_or_else(|e| {
+                    eprintln!("pairtamper: {e}");
+                    std::process::exit(1)
+                });
+            std::fs::write(&args[7], &out).expect("writes");
+            println!("PAIRTAMPER {} -> {} bytes", args[6], out.len());
+        }
+        Some("pairpin") => {
+            // `lean_plan pairpin <key in> <pair tier file> <key out>`: the verifier key pinning the
+            // pair-keyed range tier file (a version-6 key; its other pins kept).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the key reads"),
+            )
+            .expect("a verifier key");
+            let tiers = std::fs::read(&args[3]).expect("the pair tier file reads");
+            let out = vk
+                .with_designb_range_pair_tiers(*blake3::hash(&tiers).as_bytes())
+                .to_bytes();
+            std::fs::write(&args[4], &out).expect("the key writes");
+            println!(
+                "PAIRPIN pair tiers {} -> key {} bytes, blake3 {}",
+                blake3::hash(&tiers).to_hex(),
+                out.len(),
+                blake3::hash(&out).to_hex()
+            );
+        }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <in>...`: one tier file of shards' files.
             let files: Vec<Vec<u8>> = args[3..]

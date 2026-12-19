@@ -5881,7 +5881,7 @@ pub(crate) fn tier_chain(
 /// programs cut with `greedy_lean_tail` as the range wrap cuts them), keyed by the base's tier.
 pub(crate) fn tier_chain_from(
     plan: &WhirBlockPlan,
-    mut child: WlfmChild,
+    child: WlfmChild,
     first: usize,
     greedy_lean_tail: bool,
     stop: LevelStop,
@@ -5898,7 +5898,100 @@ pub(crate) fn tier_chain_from(
         "TIER CHAINS level {first}: {}",
         chain_census(&child.artifacts)?
     );
-    let mut upper_ids = Vec::new();
+    tier_chain_above(
+        plan,
+        child,
+        first,
+        carried,
+        (l1, Vec::new()),
+        Vec::new(),
+        greedy_lean_tail,
+        stop,
+        last,
+    )
+}
+
+/// ★ Design B change U on two cards, the PAIR-keyed format: the chain whose level 2 is the CLOSING
+/// range join `join` (its artifacts without columns, publishing `words`: the block's, each leaf's
+/// columns digest, each leaf's identity), keyed by the ordered leaf tiers `leaf_tiers`. Its upper
+/// identities start at the join's (level 2). A join that is the last level (host-verified on its
+/// closing roots) is a two-level entry stating the join itself; else every closing level above it
+/// republishes the join's words (a closing level adds no digest or identity word), cut as the range
+/// wrap cuts them (no greedy lean tail). Not under `tier-eval` (refused by name).
+pub(crate) fn tier_pair_chain(
+    plan: &WhirBlockPlan,
+    join: WlfmArtifacts,
+    words: usize,
+    leaf_tiers: Vec<super::route2_key::LastShape>,
+    stop: LevelStop,
+    last: LastLevel,
+) -> Result<super::designb_tier::TierEntry, String> {
+    if super::designb_tier::TIER_LAST_EVALUATED {
+        return Err("the closing range join is not a tier-eval format: refused".into());
+    }
+    let mut tiers = leaf_tiers.into_iter();
+    let l1 = tiers.next().ok_or("a pair-keyed entry with no leaf tier")?;
+    let more: Vec<_> = tiers.collect();
+    eprintln!(
+        "TIER CHAINS level 2 (closing join): {}",
+        chain_census(&join)?
+    );
+    match join.prep {
+        WlfmPrep::ClosingHost => Ok(super::designb_tier::TierEntry {
+            l1,
+            more,
+            levels: 2,
+            upper_ids: vec![join.program_id],
+            last: super::route2_key::LastShape::of(&join),
+            last_roots: join
+                .stacks
+                .iter()
+                .flat_map(|s| s.roots.iter().copied())
+                .collect(),
+        }),
+        WlfmPrep::Closing => {
+            let id = join.program_id;
+            let child = WlfmChild {
+                artifacts: join,
+                num_public_words: words,
+                cap_mux: plan.cap_mux(),
+            };
+            tier_chain_above(
+                plan,
+                child,
+                2,
+                words,
+                (l1, more),
+                vec![id],
+                false,
+                stop,
+                last,
+            )
+        }
+        prep => Err(format!(
+            "the pair-keyed format's join is under {prep:?}, not a closing level"
+        )),
+    }
+}
+
+/// The chain above `child` (level `first`), its levels' identities appended to `upper_ids`, keyed
+/// by `key` (level 1's tier and, in a pair-keyed entry, the other leaves'), every closing level
+/// republishing `carried` words.
+#[allow(clippy::too_many_arguments)]
+fn tier_chain_above(
+    plan: &WhirBlockPlan,
+    mut child: WlfmChild,
+    first: usize,
+    carried: usize,
+    (l1, more): (
+        super::route2_key::LastShape,
+        Vec<super::route2_key::LastShape>,
+    ),
+    mut upper_ids: Vec<multilinear::whir_commit::Commitment>,
+    greedy_lean_tail: bool,
+    stop: LevelStop,
+    last: LastLevel,
+) -> Result<super::designb_tier::TierEntry, String> {
     // The level below the current one (feature `tier-eval`: the entry states it).
     let mut below: Option<WlfmArtifacts> = None;
     for index in first + 1..=MAX_LEVELS {
@@ -5933,6 +6026,7 @@ pub(crate) fn tier_chain_from(
                     }
                     return Ok(super::designb_tier::TierEntry {
                         l1,
+                        more,
                         levels: u8::try_from(index).map_err(|_| "levels")?,
                         upper_ids,
                         last: super::route2_key::LastShape {
@@ -5957,6 +6051,7 @@ pub(crate) fn tier_chain_from(
             };
             return Ok(super::designb_tier::TierEntry {
                 l1,
+                more,
                 levels: u8::try_from(index).map_err(|_| "levels")?,
                 upper_ids,
                 last: super::route2_key::LastShape::of(&stated),

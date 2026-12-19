@@ -1943,6 +1943,133 @@ pub fn range_tier_build(
     Ok((file.to_bytes(), lines))
 }
 
+/// ★ Design B change U on two cards, the PAIR-keyed range tier file of the published range files
+/// `proofs` (made with the closing range join): one entry a pair of leaf tiers (the closing join
+/// built on the host from the leaves the verifier derives under `key`, then its chain), under the
+/// pair rule the verifier holds. Each proof's line: its leaf tier rows, levels, whether new.
+pub fn pair_tier_build(
+    elf: &[u8],
+    proofs: &[Vec<u8>],
+    key: &crate::lfm::verifier_key::VerifierKey,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    use crate::lfm::designb_tier::{TierFile, tier_rows};
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let mut entries: Vec<crate::lfm::designb_tier::TierEntry> = Vec::new();
+    let mut rule: Option<Vec<u8>> = None;
+    let mut lines = Vec::new();
+    for bytes in proofs {
+        let (compression, file) = BlockLevelsFile::from_range_published(bytes, None)?;
+        let t = Instant::now();
+        let built = crate::lfm::cluster_levels::range_tier_built_as(
+            elf,
+            file.statement.view(),
+            &file.last_level,
+            compression,
+            key.read_mode(),
+            true,
+            true,
+        )?;
+        match &rule {
+            None => rule = Some(built.rule.clone()),
+            Some(x) if *x != built.rule => return Err("range files of two pair rules".into()),
+            _ => {}
+        }
+        let entry = built.entry.ok_or("no chain built")?;
+        lines.push(format!(
+            "leaf tier rows {} levels {} new {} s {:.3}",
+            built
+                .leaf_tiers
+                .iter()
+                .map(|t| tier_rows(t).to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            entry.levels,
+            !entries.iter().any(|e| e.key_bytes() == entry.key_bytes()),
+            t.elapsed().as_secs_f64()
+        ));
+        entries.push(entry);
+    }
+    let file = TierFile::new_pair(rule.ok_or("no range file")?, entries)?;
+    Ok((file.to_bytes(), lines))
+}
+
+/// ★ A PAIR-keyed range tier file with the entry of the published range file `proof`'s leaf pair
+/// changed by `mode`: `drop`, `root` (a last root flipped), `rootid` (and its identity recomputed),
+/// `swap` (another entry's chain of the same depth), `order` (the entry keyed by the leaves in the
+/// other order).
+pub fn pair_tier_tamper(
+    elf: &[u8],
+    proof: &[u8],
+    key: &crate::lfm::verifier_key::VerifierKey,
+    file: &[u8],
+    mode: &str,
+) -> Result<Vec<u8>, String> {
+    use crate::lfm::designb_tier::{TierFile, pair_key_bytes};
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let (compression, published) = BlockLevelsFile::from_range_published(proof, None)?;
+    let built = crate::lfm::cluster_levels::range_tier_built_as(
+        elf,
+        published.statement.view(),
+        &published.last_level,
+        compression,
+        key.read_mode(),
+        false,
+        true,
+    )?;
+    let mut f = TierFile::from_bytes(file)?;
+    let at = pair_key_bytes(built.leaf_tiers.iter());
+    let i = f
+        .entries
+        .iter()
+        .position(|e| e.key_bytes() == at)
+        .ok_or("the statement's leaf pair is not in the file")?;
+    match mode {
+        "order" => {
+            let e = &mut f.entries[i];
+            let mut tiers: Vec<_> = e.key_tiers().cloned().collect();
+            tiers.reverse();
+            if tiers.first() == tiers.last() {
+                return Err("the two leaf tiers are equal: the order cannot be told".into());
+            }
+            e.l1 = tiers.remove(0);
+            e.more = tiers;
+        }
+        "drop" => {
+            f.entries.remove(i);
+        }
+        "swap" => {
+            let j = (0..f.entries.len())
+                .filter(|&j| j != i && f.entries[j].levels == f.entries[i].levels)
+                .min_by_key(|&j| i.abs_diff(j))
+                .ok_or("no other entry of the same depth")?;
+            let other = f.entries[j].clone();
+            let e = &mut f.entries[i];
+            e.upper_ids = other.upper_ids;
+            e.last = other.last;
+            e.last_roots = other.last_roots;
+        }
+        "root" | "rootid" => {
+            // The one-tier edit on a lone copy of the entry, copied back.
+            let mut lone = f.entries[i].clone();
+            lone.more.clear();
+            let l1 = lone.l1.clone();
+            let mut one = TierFile {
+                first: 1,
+                pair: false,
+                rule: Vec::new(),
+                entries: vec![lone],
+            };
+            tamper_entry(&mut one, &l1, mode, compression)?;
+            let edited = one.entries.remove(0);
+            let e = &mut f.entries[i];
+            e.upper_ids = edited.upper_ids;
+            e.last_roots = edited.last_roots;
+        }
+        m => return Err(format!("unknown tamper mode {m}")),
+    }
+    Ok(TierFile::new_pair(f.rule, f.entries)?.to_bytes())
+}
+
 /// ★ [`tier_tamper`] for a RANGE tier file: the entry of the published range file `proof`'s join
 /// tier changed by `mode` (`drop`, `root`, `rootid`, `swap`).
 pub fn range_tier_tamper(
@@ -2172,6 +2299,7 @@ pub fn range_coverage_file(tiers: &[String], leaves: usize, code: u8) -> Result<
             }
             Ok(TierEntry {
                 l1,
+                more: Vec::new(),
                 levels: 3,
                 upper_ids: vec![[0u8; 32]],
                 last: LastShape {

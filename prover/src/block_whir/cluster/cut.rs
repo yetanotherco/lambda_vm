@@ -768,6 +768,21 @@ impl CutRule {
     }
 }
 
+/// ★ The release's cut rule as the pair-keyed range tier file states it (design B change U on two
+/// cards, [`crate::lfm::designb_tier::TierFile::pair_rule`]): the window size, the `windows auto`
+/// rule's id, the digest of its weights and the fallback when the count pass refuses
+/// ([`even_cuts`]). The pairs a file covers are those these cuts give; not a soundness input (a
+/// verifier accepts any valid partition).
+pub(crate) fn release_cut_words() -> String {
+    let weights = blake3::hash(format!("{:?}", Weights::FITTED).as_bytes());
+    format!(
+        "cut window 2^{} | rule {} | weights {} | fallback even cut of the interpreter's windows",
+        crate::block_whir::BLOCK_WINDOW_LOG2,
+        CutRule::Sum.id(),
+        &weights.to_hex()[..16]
+    )
+}
+
 enum Placement<'a> {
     Sum(&'a Weights),
     Staged(&'a Staged),

@@ -403,7 +403,9 @@ fn join_bound(
 fn closing_join_poc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        super::designb_tier::TIER_KEY && std::env::var("ZF_U2_CLOSING_JOIN").is_ok_and(|v| v == "1")
+        super::designb_tier::TIER_KEY
+            && !super::designb_tier::TIER_LAST_EVALUATED
+            && std::env::var("ZF_U2_CLOSING_JOIN").is_ok_and(|v| v == "1")
     })
 }
 
@@ -425,6 +427,11 @@ fn join_program(children: &[WlfmChild], layout: &BlockLayout) -> Result<LfmProgr
 
 /// A group-count stop reads the sum of the leaves' W-LFM group counts at
 /// level 1 and the single proof's group count at each higher level.
+///
+/// `closing`: the range join as a closing level of the tier chain ([`levels::ChainKind::TierClosing`],
+/// the pair-keyed format's release build); else bound to its statement. A verifier's choice of the
+/// format, never the prover's PoC word ([`closing_join_poc`]).
+#[allow(clippy::too_many_arguments)]
 fn join_level(
     children: &[WlfmChild],
     layout: &BlockLayout,
@@ -433,9 +440,14 @@ fn join_level(
     rounds: Option<u8>,
     on_host: bool,
     bound: Option<Commitment>,
+    closing: bool,
 ) -> Result<Level, String> {
     check_leaf_stop(stop, children.iter().map(|c| c.artifacts.sizes.len()).sum())?;
     let bound = join_bound(children, bound)?;
+    let kind = match bound {
+        Some(_) if closing => levels::ChainKind::TierClosing,
+        bound => bound.into(),
+    };
     if on_host {
         // The verifier's join: admitted beside its build. Its emission, compile and build are
         // reported apart (the verifier's census).
@@ -450,8 +462,7 @@ fn join_level(
         let instrs = program.instrs.len();
         let rows = super::wlfm::ProgramRows::of(&program).real;
         let t = Instant::now();
-        let level =
-            levels::build_level_admitting(program, rounds, (stop, 2), last, join_kind(bound))?;
+        let level = levels::build_level_admitting(program, rounds, (stop, 2), last, kind)?;
         super::verify_stamps::census(|| {
             format!(
                 "range join derived: emit {emit_s:.3}s compile {compile_s:.3}s build + admission \
@@ -467,7 +478,7 @@ fn join_level(
         on_host,
         (stop, 2),
         last,
-        join_kind(bound),
+        kind,
     )
 }
 
@@ -1476,15 +1487,22 @@ fn range_file_with_edited_points(
     (leaves, points, verdicts)
 }
 
+#[cfg(test)]
 fn range_compression_header(compression: ProofCompression, map: &LeafMap) -> Vec<u8> {
+    range_compression_header_at(compression, map, CLUSTER_COMPRESSION_FILE_VERSION)
+}
+
+/// [`range_compression_header`] under the range file version `version` (the closing range join's
+/// own, [`super::last_level::CLUSTER_COMPRESSION_FILE_VERSION_PAIR`]).
+fn range_compression_header_at(
+    compression: ProofCompression,
+    map: &LeafMap,
+    version: u8,
+) -> Vec<u8> {
     use super::wire::{Out, Wire};
     let mut out = Out::new(false);
     out.extend_from_slice(&LAST_FILE_MAGIC);
-    out.extend_from_slice(&[
-        CLUSTER_COMPRESSION_FILE_VERSION,
-        compression.code(),
-        TIGHT_WIRE_CODE,
-    ]);
+    out.extend_from_slice(&[version, compression.code(), TIGHT_WIRE_CODE]);
     let map = map.as_bytes();
     (map.len() as u64).put(&mut out);
     out.extend_from_slice(map);
@@ -1554,7 +1572,16 @@ fn prove_range_wrap(
             // The proof is in memory: proving ends here, before the encoding.
             let proved_at = Instant::now();
             clock.mark("file-encode-start");
-            let mut file = range_compression_header(compression, map);
+            // The closing-join PoC writes the pair-keyed format's own range version.
+            let mut file = range_compression_header_at(
+                compression,
+                map,
+                if tier && closing_join_poc() {
+                    super::last_level::CLUSTER_COMPRESSION_FILE_VERSION_PAIR
+                } else {
+                    CLUSTER_COMPRESSION_FILE_VERSION
+                },
+            );
             let header_and_map = file.len();
             put_group_point_sets(&mut file, &points)?;
             let point_bytes = file.len() - header_and_map;
@@ -1585,7 +1612,12 @@ fn prove_range_wrap(
         }
         // Design B change U: the join's tier must be the release's, or the verifier refuses the
         // file (the range tier file, when this process reads one).
-        if tier && index == 2 {
+        if tier && index == 2 && closing_join {
+            eprintln!(
+                "DESIGNB RANGE TIERS: the closing join's leaf pair is checked by the verifier \
+                 (the pair-keyed range tier file), not here"
+            );
+        } else if tier && index == 2 {
             match super::designb_tier::release_range_tiers()? {
                 Some(file) => {
                     file.lookup(&super::designb_tier::level1_tier(artifacts))
@@ -1863,16 +1895,45 @@ fn check_range_compression(
     check: FileCheck<'_>,
     key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
+    use super::designb_tier::RangeFormat;
     // Design B change U on two cards: the range tier file is taken only under a verifier key that
-    // pins it (a tier build reads none: it writes the entry the file will hold).
-    if !matches!(check, FileCheck::TierBuild { .. }) {
-        super::designb_tier::check_range_tiers_pin(key.verifier_key())?;
+    // pins it (a tier build reads none: it writes the entry the file will hold). The key states the
+    // two-card format: the join derived per block (version 5, a join-keyed file) or the CLOSING join
+    // and its chain looked up by the leaves' tier pair (version 6, a pair-keyed file).
+    let range_format = match &check {
+        FileCheck::TierBuild { pair, .. } => super::designb_tier::TIER_KEY.then_some(if *pair {
+            RangeFormat::PairKeyed
+        } else {
+            RangeFormat::JoinKeyed
+        }),
+        FileCheck::Public | FileCheck::Shipment { .. } => {
+            super::designb_tier::check_range_tiers_pin(key.verifier_key())?
+        }
+    };
+    let pair = range_format == Some(RangeFormat::PairKeyed);
+    if pair && super::designb_tier::TIER_LAST_EVALUATED {
+        return Err(
+            "the closing range join keyed by its leaves' tier pair is not a tier-eval format: \
+             refused"
+                .into(),
+        );
     }
     // Design B's release macros are taken only under a verifier key that pins them.
     #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::verify::check_macros_pin(key.verifier_key())?;
     let mut lap = super::verify_stamps::Lap::start();
-    let body = compression_file_parts(file, compression, CLUSTER_COMPRESSION_FILE_VERSION)?;
+    let version = if pair {
+        super::last_level::CLUSTER_COMPRESSION_FILE_VERSION_PAIR
+    } else {
+        CLUSTER_COMPRESSION_FILE_VERSION
+    };
+    if let Some(refusal) = file
+        .get(4)
+        .and_then(|&found| super::last_level::range_format_refusal(found, pair))
+    {
+        return Err(refusal);
+    }
+    let body = compression_file_parts(file, compression, version)?;
     let mut body = Reader::new(body);
     let size = body.length(statement.groups.len())?;
     if size == 0 {
@@ -1885,16 +1946,21 @@ fn check_range_compression(
         return Err("the range file's leaf map disagrees with the coordinator's map".into());
     }
     let tier_build = match check {
-        FileCheck::TierBuild { out, chain } => Some((out, chain)),
+        FileCheck::TierBuild { out, chain, .. } => Some((out, chain)),
         FileCheck::Public | FileCheck::Shipment { .. } => None,
     };
     // Every program of a check is derived on the host, the coordinator's as
     // the public verifier's: no verifier reaches the card.
     let on_host = true;
+    // The pair-keyed format carries the leaves' points alone: exactly L sets.
     let (points, wire) = take_group_point_sets(
         body.rest(),
         map.num_leaves(),
-        map.num_leaves() + levels::MAX_LEVELS - 2,
+        if pair {
+            map.num_leaves()
+        } else {
+            map.num_leaves() + levels::MAX_LEVELS - 2
+        },
     )?;
     lap.stamp("range decode leaf map and points");
     let format = crate::block_whir::BlockFormat::DEFAULT;
@@ -2060,6 +2126,18 @@ fn check_range_compression(
         }
         let last = compression.last();
         let stop = compression.stop();
+        if pair {
+            return check_pair_keyed_range(
+                &mut plan,
+                &children,
+                digests,
+                &points,
+                wire,
+                (stop, last),
+                tier_build,
+                &mut lap,
+            );
+        }
         let mut artifacts = join_level(
             &children,
             &plan.child_layout(),
@@ -2068,6 +2146,7 @@ fn check_range_compression(
             level_rounds(&plan),
             on_host,
             Some(bounds.join),
+            false,
         )?
         .build
         .artifacts;
@@ -2095,6 +2174,8 @@ fn check_range_compression(
                 *out = Some(RangeTierBuilt {
                     tier,
                     leaves,
+                    leaf_tiers: Vec::new(),
+                    rule: Vec::new(),
                     entry,
                 });
                 return Ok(());
@@ -2221,6 +2302,142 @@ fn check_range_compression(
         }
         Err("the range chain did not reach a wrap".into())
     })
+}
+
+/// ★ Design B change U on two cards, the PAIR-keyed format (a version-6 key, the closing range
+/// join): the leaves derived by the caller (each one's columns digest in `digests`, in leaf order,
+/// and its child), then each leaf's identity appended in leaf order, and NOTHING of the join derived:
+/// the entry of the ordered leaf tiers `(L, T0, T1)` in the pinned pair-keyed range tier file (its
+/// rule held to the verifier's own: the chain rule, the leaf count, the child layout the join's legs
+/// read and the release's cut rule), the last level rebuilt from the entry's stated shape and
+/// closing roots (the join itself when the entry's chain ends at level 2), the final proof decoded
+/// against the derived words (the block's, each leaf's digest, each leaf's identity: no join words)
+/// and verified, the block's claims checked. With `tier_build` (the release's build) the closing
+/// join is built on the host from the leaves and its chain above it written as the entry instead.
+///
+/// Binding: each leaf's identity binds the plan, the canonical map and its index (its statement);
+/// the join's legs hint the leaf identities as cells that enter both transcripts and the final
+/// proof publishes, so the join's program is a function of the leaf tiers and the layout alone,
+/// and the last level's closing roots commit to it through the chain. The published identities
+/// and digests are compared with the derived ones in leaf order.
+#[allow(clippy::too_many_arguments)]
+fn check_pair_keyed_range(
+    plan: &mut WhirBlockPlan,
+    children: &[WlfmChild],
+    mut digests: Vec<super::LfmWord>,
+    points: &[Vec<Vec<crate::tables::types::FEE>>],
+    wire: &[u8],
+    (stop, last): (LevelStop, LastLevel),
+    tier_build: Option<(&mut Option<RangeTierBuilt>, bool)>,
+    lap: &mut super::verify_stamps::Lap,
+) -> Result<(), String> {
+    use super::designb_tier::{PAIR_LEAVES, TierFile, id_words, level1_tier};
+    let leaves = children.len();
+    if leaves != PAIR_LEAVES {
+        return Err(format!(
+            "a range of {leaves} leaves: the pair-keyed format keys {PAIR_LEAVES}"
+        ));
+    }
+    if points.len() != leaves {
+        return Err(format!(
+            "a pair-keyed range file carries each leaf's points alone, not {} sets",
+            points.len()
+        ));
+    }
+    let tiers: Vec<_> = children.iter().map(|c| level1_tier(&c.artifacts)).collect();
+    let words = range_tier_words(plan, leaves, 2);
+    let rule = TierFile::pair_rule(
+        stop,
+        last,
+        leaves,
+        &plan.child_layout(),
+        &crate::block_whir::cluster::cut::release_cut_words(),
+    );
+    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the expected
+    // leaf-0 identity flipped at verification (`range-leaf-id-flip`), or the release's chain built
+    // over the join with its identity flipped (`pair-join-id-flip`): the mutation tests of the
+    // identity words' and the join identity's binding.
+    #[cfg(feature = "r2-fault")]
+    let fault = super::route2_open::r2_fault_word();
+    #[cfg(not(feature = "r2-fault"))]
+    let fault: Option<String> = None;
+    if let Some((out, chain)) = tier_build {
+        // The release's build: the closing join built on the host from the leaves (admitted), then
+        // the chain above it, keyed by the ordered leaf tiers.
+        let join = join_level(
+            children,
+            &plan.child_layout(),
+            stop,
+            last,
+            level_rounds(plan),
+            true,
+            Some(cluster_bounds(plan)?.join),
+            true,
+        )?
+        .build
+        .artifacts
+        .without_columns();
+        let mut join = join;
+        if fault.as_deref() == Some("pair-join-id-flip") {
+            join.program_id[0] ^= 1;
+            eprintln!("R2FAULT pair-join-id-flip: the chain is built over a flipped join identity");
+        }
+        let tier = level1_tier(&join);
+        let entry = if chain {
+            Some(levels::tier_pair_chain(
+                plan,
+                join,
+                words,
+                tiers.clone(),
+                stop,
+                last,
+            )?)
+        } else {
+            None
+        };
+        *out = Some(RangeTierBuilt {
+            tier,
+            leaves,
+            leaf_tiers: tiers,
+            rule,
+            entry,
+        });
+        return Ok(());
+    }
+    for (k, child) in children.iter().enumerate() {
+        let mut id = child.artifacts.program_id;
+        if k == 0 && fault.as_deref() == Some("range-leaf-id-flip") {
+            id[0] ^= 1;
+            eprintln!("R2FAULT range-leaf-id-flip: the verifier expects a flipped identity");
+        }
+        digests.extend(id_words(&id));
+    }
+    let file = super::designb_tier::required_range_tiers()?;
+    if file.rule != rule {
+        return Err(
+            "the pair-keyed range tier file was built under another rule (compression, stop, \
+             last level, levers, tier rule, leaf count, layout or cut rule): refused"
+                .into(),
+        );
+    }
+    let entry = file.lookup_pair(&tiers)?;
+    let final_artifacts = levels::tier_last_artifacts(entry, last)?;
+    lap.stamp("range pair tier lookup");
+    let (words_now, state) = tight_public_words(plan, &digests);
+    if words_now.len() != words {
+        return Err("the pair-keyed range wrap's word count is not the join's".into());
+    }
+    let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words_now, state)?;
+    lap.stamp("range decode final proof");
+    verify_wlfm(&final_artifacts, &proof, &proof.public_words)
+        .map_err(|error| format!("the range wrap does not verify: {error}"))?;
+    lap.stamp("range check final proof");
+    if !top_claims(plan, &proof.public_words[..plan.top_layout().total()]) {
+        return Err("the range wrap does not claim this block".into());
+    }
+    lap.stamp("range check claims");
+    plan.keep_verified_roots();
+    Ok(())
 }
 
 /// A range join's level, held by its shipment until publication when requested.
@@ -3039,14 +3256,21 @@ enum FileCheck<'a> {
     TierBuild {
         out: &'a mut Option<RangeTierBuilt>,
         chain: bool,
+        /// ★ The pair-keyed format's build (the closing join and its chain, keyed by the leaves'
+        /// tier pair); else the join-keyed format's.
+        pair: bool,
     },
 }
 
 /// What a range tier build ([`FileCheck::TierBuild`]) writes.
 pub(crate) struct RangeTierBuilt {
-    /// The join's tier: the range tier file's key.
+    /// The join's tier: the range tier file's key (the join-keyed format).
     pub(crate) tier: super::route2_key::LastShape,
     pub(crate) leaves: usize,
+    /// ★ Each leaf's tier in leaf order: the pair-keyed format's key (empty otherwise).
+    pub(crate) leaf_tiers: Vec<super::route2_key::LastShape>,
+    /// ★ The pair-keyed file's rule the verifier holds for this statement (empty otherwise).
+    pub(crate) rule: Vec<u8>,
     /// The chain above the join, when built.
     pub(crate) entry: Option<super::designb_tier::TierEntry>,
 }
@@ -3062,6 +3286,19 @@ pub(crate) fn range_tier_built(
     key: super::verifier_key::KeyMode<'_>,
     chain: bool,
 ) -> Result<RangeTierBuilt, String> {
+    range_tier_built_as(elf, statement, file, compression, key, chain, false)
+}
+
+/// [`range_tier_built`] for the join-keyed format or, with `pair`, the pair-keyed one.
+pub(crate) fn range_tier_built_as(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    file: &[u8],
+    compression: ProofCompression,
+    key: super::verifier_key::KeyMode<'_>,
+    chain: bool,
+    pair: bool,
+) -> Result<RangeTierBuilt, String> {
     let mut out = None;
     check_range_compression(
         elf.into(),
@@ -3071,6 +3308,7 @@ pub(crate) fn range_tier_built(
         FileCheck::TierBuild {
             out: &mut out,
             chain,
+            pair,
         },
         key,
     )?;
@@ -3094,7 +3332,8 @@ pub(crate) struct RangeJoinShape {
     pub(crate) leaf_tier_rows: Vec<u64>,
     /// Each leaf's natural tier and covering needs (the pair key's padding census), when the
     /// canonical choice recorded them ([`levels::RANGE_LEAF_CENSUS`]).
-    pub(crate) leaf_tiers: Vec<Option<(super::route2_key::LastShape, super::designb_tier::TierNeeds)>>,
+    pub(crate) leaf_tiers:
+        Vec<Option<(super::route2_key::LastShape, super::designb_tier::TierNeeds)>>,
     /// The join's tier (the range tier file's key) under the process's range tier file: natural
     /// when `LAMBDA_DESIGNB_RANGE_TIERS` is unset, else the covered one (padded) or a refusal.
     pub(crate) tier: super::route2_key::LastShape,
@@ -3311,6 +3550,7 @@ fn derive_join(
         level_rounds(&plan),
         on_host,
         Some(bounds.join),
+        false,
     )?;
     Ok((plan, children, join.build.artifacts))
 }
