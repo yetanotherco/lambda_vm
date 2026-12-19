@@ -1573,6 +1573,21 @@ impl LfmBuilder {
     /// API takes no per-repeat argument (index and cell both advance by one), so no repeat can
     /// differ.
     pub(crate) fn hint_run(&mut self, arena: ArenaId, at: &mut u32, count: usize) -> Vec<Ext> {
+        // A stripped run on a builder that takes pieces ([`kc_piece`]): the run is one call (its
+        // rows are a function of the arena, the first index and the count), one stream item.
+        #[cfg(any(test, feature = "canon-tiers"))]
+        if self.pieces.is_some() && self.gate.is_none() && census_hook::strip() {
+            let first = self.next_addr;
+            census_hook::STREAM.with(|s| {
+                if let Some(d) = s.borrow_mut().as_mut() {
+                    d.hint_run(arena, *at, count, first);
+                }
+            });
+            self.next_addr += count as u64;
+            census_hook::STRIPPED.with(|n| n.set(n.get() + count));
+            *at += count as u32;
+            return (0..count as u64).map(|i| Ext(Addr(first + i))).collect();
+        }
         #[cfg(test)]
         if census_hook::DESC.with(|d| d.get()) && census_hook::strip() {
             let first = self.next_addr;
@@ -2135,6 +2150,7 @@ pub(crate) mod census_hook {
         const END: u8 = 16;
         const LEAVE: u8 = 17;
         const PIECE: u8 = 18;
+        const HINT_RUN: u8 = 19;
 
         /// A part from address `first` on, after a front ending at `front_end` whose cells from
         /// `hinted_end` on are transcript cells, with the declared `carried` roots and `answers`
@@ -2504,6 +2520,23 @@ pub(crate) mod census_hook {
                 self.op(rule, p, before != u64::MAX && a == before + 1);
                 before = a;
             }
+        }
+
+        /// A hint run taken as one call ([`super::LfmBuilder::hint_run`], only on a builder that
+        /// takes pieces): its arena, first index, count and first cell. One instruction item.
+        pub(crate) fn hint_run(
+            &mut self,
+            arena: super::ArenaId,
+            index: u32,
+            count: usize,
+            first: u64,
+        ) {
+            self.n += 1;
+            self.byte(Self::HINT_RUN);
+            self.v(arena as u64);
+            self.v(index as u64);
+            self.v(count as u64);
+            self.r(super::Addr(first));
         }
 
         /// One scope mark, after the instructions digested so far. Labels are static, so a
