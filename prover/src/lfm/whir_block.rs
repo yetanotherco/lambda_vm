@@ -1436,6 +1436,9 @@ thread_local! {
     /// Test only (kcsound stage 2): the K / C path's ported pieces that dispatch take their
     /// pre-port form on this thread (the port tests' oracle).
     pub(crate) static KC_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound item 3): the classifier takes no cached digest on this thread (every
+    /// digest computed from the shapes and the pool), the oracle of its caches.
+    pub(crate) static KC_CACHE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test only (kcsound stage 2): the K / C arm takes its format and frame inputs encoded into
     /// its key, decoded ([`kc::KcDecodedIn`]: head, tables, rows, config) on this thread.
     pub(crate) static KC_DECODED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2047,11 +2050,39 @@ impl WhirBlockPlan {
                 })
             })
             .collect();
+        // A split's bus source ([`ClassSrc`]): every table of its first group takes its bus from
+        // its release entry (`shapes_for`'s rule: an entry the table holds, not an instance kind).
+        #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+        let class_src = |list: &[usize], buses: &[u64]| -> Option<ClassSrc> {
+            let table = s2_table.filter(|t| t.id() != 0)?;
+            let entries = list
+                .iter()
+                .map(|&t| {
+                    let name = refs[t].name();
+                    let kind = name.split(['[', ':']).next().unwrap_or(name);
+                    let (w, h) = frame.shapes[t];
+                    table
+                        .holds_bus(kind, w, h)
+                        .then(|| (kind.to_string(), w, h))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(ClassSrc {
+                table: table.id(),
+                entries,
+                buses: buses.to_vec(),
+            })
+        };
+        #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
+        let class_src = |_: &[usize], _: &[u64]| -> Option<ClassSrc> { None };
         let splits: Vec<std::sync::Arc<GroupClasses>> = match &local {
             Some(local) => on_plan_threads(firsts.len(), |k| {
                 built[firsts[k]]
                     .0
                     .classes(&local.buses, planning)
+                    .map(|c| GroupClasses {
+                        src: class_src(&groups[firsts[k]], &local.buses),
+                        ..c
+                    })
                     .map(std::sync::Arc::new)
             })?,
             None => Vec::new(),
@@ -4652,14 +4683,27 @@ impl<'a> Shapes<'a> {
         self.layouts
             .iter()
             .zip(&self.buses)
-            .map(|(layout, bus)| TableShape {
-                ir: layout.shape(),
-                bus,
-                kinds: layout.kinds(),
-                num_columns: layout.num_columns(),
-                num_vars: layout.num_vars(),
-            })
+            .map(|(layout, bus)| Self::table_shape(layout, bus))
             .collect()
+    }
+
+    /// One table's [`TableShape`]: its layout's DAG, factors and sizes, and its bus.
+    pub(crate) fn table_shape<'s>(
+        layout: &'s TableLayout<'_, GoldilocksField, GoldilocksExtension>,
+        bus: &'s [InteractionShape<GoldilocksExtension>],
+    ) -> TableShape<'s> {
+        TableShape {
+            ir: layout.shape(),
+            bus,
+            kinds: layout.kinds(),
+            num_columns: layout.num_columns(),
+            num_vars: layout.num_vars(),
+        }
+    }
+
+    /// Each table's bus, by reference.
+    pub(crate) fn buses_ref(&self) -> Vec<&[InteractionShape<GoldilocksExtension>]> {
+        self.buses.iter().map(Vec::as_slice).collect()
     }
 
     /// The batched argue's plan over these tables, the host's own
@@ -4669,9 +4713,15 @@ impl<'a> Shapes<'a> {
         &self,
         planning: BatchedPlanning,
     ) -> stark::multilinear_table::ArguePlan {
-        let shapes: Vec<stark::multilinear_table::ArgueShape> = self
-            .layouts
-            .iter()
+        Self::argue_plan_of(self.layouts.iter(), planning)
+    }
+
+    /// [`Self::argue_plan`] over `layouts`.
+    pub(crate) fn argue_plan_of<'l>(
+        layouts: impl Iterator<Item = &'l TableLayout<'l, GoldilocksField, GoldilocksExtension>>,
+        planning: BatchedPlanning,
+    ) -> stark::multilinear_table::ArguePlan {
+        let shapes: Vec<stark::multilinear_table::ArgueShape> = layouts
             .map(|layout| stark::multilinear_table::ArgueShape::of(&layout.statement()))
             .collect();
         stark::multilinear_table::argue_plan_packed(&shapes, planning.bin_log_cells, planning.pack)
@@ -4789,6 +4839,7 @@ impl<'a> Shapes<'a> {
             tables: self.layouts.len(),
             global: class(false)?,
             local: class(true)?,
+            src: None,
         })
     }
 }
@@ -4798,6 +4849,22 @@ pub(crate) struct GroupClasses {
     tables: usize,
     pub(crate) global: super::whir_batch::ClassShapes,
     pub(crate) local: super::whir_batch::ClassShapes,
+    /// Where the classes' buses come from, when that is release entries alone ([`ClassSrc`]);
+    /// `None` otherwise (an instance kind's bus, a built shape): nothing is cached on it.
+    pub(crate) src: Option<ClassSrc>,
+}
+
+/// The source of a split's buses when every table's bus is its release entry's (the release
+/// shape table's `holds_bus`, the table taken by its process identity
+/// [`super::lean_plan::ShapeTable::id`]): the shape table, each table's (kind, width, height)
+/// entry in group order, and the local bus ids the split filters on. Each class's members, plan
+/// and buses are a function of these alone (the members' statements and buses are the entries'),
+/// so the classifier caches the classes' bus decisions on it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ClassSrc {
+    pub(crate) table: u64,
+    pub(crate) entries: Vec<(String, usize, usize)>,
+    pub(crate) buses: Vec<u64>,
 }
 
 impl GroupClasses {

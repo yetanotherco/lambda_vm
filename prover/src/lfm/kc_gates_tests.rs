@@ -825,6 +825,48 @@ fn kc_bodies_match_the_legacy_ones() {
     );
 }
 
+/// ★ The classifier's cached digests are the computed ones (kcsound item 3): on the hand-built
+/// default plan derived and classified under its release shape table, every local split whose
+/// buses are its release entries' names its source ([`super::whir_block::ClassSrc`]), and every
+/// admitted K / C group's key and literal lanes, taken twice with the caches (the second from
+/// them), are the ones taken with every digest computed (`KC_CACHE_OFF`): the class buses' (tag
+/// 7), the own buses' (8), the DAGs' (12) and the fixed rows' (13).
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_cached_keys_are_the_computed_ones() {
+    use super::whir_block::KC_CACHE_OFF;
+    use super::whir_block::s2::SHAPES;
+    let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let table = super::whir_block::lean_plan::release_table(elf).expect("the release table");
+    SHAPES.with(|s| s.set(Some(table)));
+    let plan = kc_fixture_plan();
+    let sources = plan.kc_class_sources();
+    let calls = |off: bool| {
+        KC_CACHE_OFF.with(|c| c.set(off));
+        let calls = plan.kc_calls();
+        KC_CACHE_OFF.with(|c| c.set(false));
+        calls.expect("the closed block classifies")
+    };
+    let (computed, first, second) = (calls(true), calls(false), calls(false));
+    SHAPES.with(|s| s.set(None));
+    assert!(
+        sources.iter().any(|&(_, src)| src),
+        "no local split names its source: {sources:?}"
+    );
+    assert!(!computed.is_empty(), "an admitted K / C group");
+    for taken in [&first, &second] {
+        assert_eq!(taken.len(), computed.len(), "the same admitted groups");
+        for (a, b) in taken.iter().zip(&computed) {
+            assert!(
+                a.0 == b.0 && a.1 == b.1,
+                "group {}: a cached key differs",
+                a.0
+            );
+            assert!(a.2 == b.2, "group {}: cached literal lanes differ", a.0);
+        }
+    }
+}
+
 /// ★ The K / C body's inputs from the format and the frame are in its key (key tag 11): for every
 /// admitted K / C group of the hand-built default plans' closed blocks the key's last section
 /// ([`super::kc_shape::KcShape::config_section`]) is [`super::whir_block::kc::put_config_in`] of the

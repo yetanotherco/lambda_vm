@@ -8,7 +8,8 @@
 //! form, pool, lean tables, cap check, gate); which shape source the body takes (the release shape
 //! table or the AIRs); each table's kind, shape and route; the stack layout; the tree, answer and
 //! digest counts and the ladder cap; the local classes (members, argue plan, every class bus's
-//! decisions); every own bus's decisions ([`kc_shape::put_shape`]); the fork's entry transcript
+//! decisions by digest); every own bus's decisions by digest ([`kc_shape::put_shape`]'s bytes,
+//! BLAKE3); the fork's entry transcript
 //! structure ([`super::super::whir_transcript::WhirTranscript::kc_shape`]); the release
 //! prologue's digest; each table's constraint DAG digest; and the body's inputs from the format
 //! and the frame ([`super::KcConfigIn`]).
@@ -488,11 +489,41 @@ fn bus_bytes_digest(
 /// has the entry's DAG, so its tag-12 digest ([`table_in_digest`]) is the entry's (`irs`, by table
 /// and entry) and its fixed rows on a closed pool are the entry's on that pool (`fixed`, their
 /// digest by table, entry and pool identity, [`LfmBuilder::closed_pool_digest`]).
+///
+/// `classes`: per closed-pool identity, per split source ([`ClassSrc`]: its buses its release
+/// entries'), the classes' bus decision digests and literal lanes ([`KcClassBuses`]).
 #[derive(Default)]
 struct KcEntryCache {
     irs: std::collections::HashMap<(usize, String, usize, usize), [u8; 32]>,
     buses: std::collections::HashMap<([u8; 32], usize, String, usize, usize), [u8; 32]>,
     fixed: std::collections::HashMap<([u8; 32], usize, String, usize, usize), [u8; 32]>,
+    classes: std::collections::HashMap<
+        [u8; 32],
+        std::collections::HashMap<ClassSrc, std::sync::Arc<KcClassBuses>>,
+    >,
+}
+
+/// A group's local classes' buses as its key takes them (tag 7): each class bus's decisions
+/// digest ([`bus_bytes_digest`]; the global class's buses, then the local class's) and their
+/// literal lanes ([`kc_shape::affine_lanes`], sets 1 and 2, in that order).
+struct KcClassBuses {
+    digests: Vec<[u8; 32]>,
+    lanes: Vec<(AffId, [u64; 4])>,
+}
+
+impl KcClassBuses {
+    /// `c`'s class buses' digests on the closed prologue `pool` and their lanes, computed.
+    fn of(c: &GroupClasses, pool: &dyn Fn(&[u64; 4]) -> Option<u64>) -> Self {
+        let mut digests = Vec::new();
+        let mut lanes = Vec::new();
+        for (set, cs) in [(1u8, &c.global), (2u8, &c.local)] {
+            for (k, bus) in cs.buses.iter().enumerate() {
+                digests.push(bus_bytes_digest(bus, pool));
+                kc_shape::affine_lanes(set, k as u32, bus, &mut lanes);
+            }
+        }
+        Self { digests, lanes }
+    }
 }
 
 static KC_ENTRY_CACHE: std::sync::LazyLock<std::sync::Mutex<KcEntryCache>> =
@@ -711,12 +742,27 @@ fn get_affine(r: &mut KeyR<'_>) -> Option<KeyAffine> {
     (tail <= 2).then_some(KeyAffine { terms, tail })
 }
 
-fn get_bus_list(r: &mut KeyR<'_>) -> Option<Vec<Vec<KeyShape>>> {
-    let n = r.usize()?;
-    get_bus_list_of(r, n)
+/// One bus by its decisions' digest ([`bus_bytes_digest`]): the bytes [`KC_BUS_BYTES`] holds for
+/// it, decoded; a digest no classifier took is refused.
+fn get_bus_by_digest(r: &mut KeyR<'_>) -> Option<Vec<KeyShape>> {
+    let digest: [u8; 32] = r.bytes()?.try_into().ok()?;
+    let bytes = KC_BUS_BYTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&digest)
+        .cloned()?;
+    let mut br = KeyR::new(&bytes);
+    let bus = get_bus_list_of(&mut br, 1)?.pop()?;
+    br.done().then_some(bus)
 }
 
-/// `n` buses of [`get_bus_list`]'s form, after its count.
+/// A list of buses by digest ([`get_bus_by_digest`]), after its count.
+fn get_bus_list(r: &mut KeyR<'_>) -> Option<Vec<Vec<KeyShape>>> {
+    let n = r.usize()?;
+    (0..n).map(|_| get_bus_by_digest(r)).collect()
+}
+
+/// `n` buses in full ([`bus_bytes_digest`]'s bytes), after their count.
 fn get_bus_list_of(r: &mut KeyR<'_>, n: usize) -> Option<Vec<Vec<KeyShape>>> {
     let mut buses = Vec::new();
     for _ in 0..n {
@@ -831,20 +877,7 @@ fn decode_buses_at(key: &[u8]) -> Option<(KcBusesIn, usize)> {
         return None;
     }
     // Each table's own bus from its decisions' digest (a digest no classifier took is refused).
-    let n = r.usize()?;
-    let own = (0..n)
-        .map(|_| {
-            let digest: [u8; 32] = r.bytes()?.try_into().ok()?;
-            let bytes = KC_BUS_BYTES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&digest)
-                .cloned()?;
-            let mut br = KeyR::new(&bytes);
-            let bus = get_bus_list_of(&mut br, 1)?.pop()?;
-            br.done().then_some(bus)
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let own = get_bus_list(&mut r)?;
     // Tag 9 (the entry transcript) follows.
     (r.tag()? == 9).then_some((KcBusesIn { local, own }, at + r.at()))
 }
@@ -1024,11 +1057,29 @@ impl WhirBlockPlan {
         let frame = &self.frame;
         let tables = &self.groups[g];
         let refs = frame.airs.air_refs();
-        // The shapes as the body takes them (`emit_leaf_group_inner`).
+        // The shapes as the body takes them (`emit_leaf_group_inner`): by reference into the
+        // release table when it holds every table's shape (`shape_refs`, nothing cloned), else
+        // built as the body builds them (`shapes_for`, `Shapes::build`).
         let release = s2::SHAPES.with(|s| s.get());
-        let (owned, from_table) = match release {
-            Some(table) => (table.shapes_for(&refs, &frame.shapes, tables)?, true),
-            None => (Shapes::build(&refs, &frame.shapes, tables)?, false),
+        let from_table = release.is_some();
+        let held = match release {
+            Some(table) => table.shape_refs(&refs, &frame.shapes, tables)?,
+            None => None,
+        };
+        let built = match (&held, release) {
+            (Some(_), _) => None,
+            (None, Some(table)) => Some(table.shapes_for(&refs, &frame.shapes, tables)?),
+            (None, None) => Some(Shapes::build(&refs, &frame.shapes, tables)?),
+        };
+        let (layouts, own_buses): (
+            Vec<&TableLayout<'_, _, _>>,
+            Vec<&[InteractionShape<GoldilocksExtension>]>,
+        ) = match &held {
+            Some(parts) => parts.iter().map(|(l, b)| (*l, &**b)).unzip(),
+            None => {
+                let built = built.as_ref().expect("a built shape");
+                (built.layouts.iter().collect(), built.buses_ref())
+            }
         };
         // Each table's release entry, when its shape is the entry's (the table by address: one
         // kept a process per release and ELF): the key of its cached facts ([`KcEntryCache`]).
@@ -1045,6 +1096,13 @@ impl WhirBlockPlan {
             })
             .collect();
         let pool = |k: &[u64; 4]| b.pool_lookup(k);
+        // The caches below key on the closed pool's identity; none is read or filled without it
+        // (or, in a test, under `KC_CACHE_OFF`).
+        #[cfg(test)]
+        let pool_id = b
+            .closed_pool_digest()
+            .filter(|_| !super::KC_CACHE_OFF.with(std::cell::Cell::get));
+        #[cfg(not(test))]
         let pool_id = b.closed_pool_digest();
         let mut w = KeyW::new();
         w.tag(1);
@@ -1078,6 +1136,10 @@ impl WhirBlockPlan {
         w.usize(self.answer_slots(g));
         w.usize(self.digest_words());
         w.opt_usize(self.ladder_cap(g));
+        #[cfg(test)]
+        let cache_on = !super::KC_CACHE_OFF.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let cache_on = true;
         let mut lanes = Vec::new();
         w.tag(7);
         match self.local_classes(g) {
@@ -1085,32 +1147,57 @@ impl WhirBlockPlan {
             Some(c) => {
                 w.bool(true);
                 w.usize(c.tables);
-                for (set, cs) in [(1u8, &c.global), (2u8, &c.local)] {
+                // Each class bus by its decisions' digest: a split whose buses are its release
+                // entries' ([`ClassSrc`]) on this pool from the cache, else written and digested.
+                let n = c.global.buses.len() + c.local.buses.len();
+                let key = pool_id.zip(c.src.as_ref());
+                let cached = key.and_then(|(p, src)| {
+                    KC_ENTRY_CACHE
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .classes
+                        .get(&p)
+                        .and_then(|m| m.get(src))
+                        .filter(|b| b.digests.len() == n)
+                        .cloned()
+                });
+                let buses = cached.unwrap_or_else(|| {
+                    let b = std::sync::Arc::new(KcClassBuses::of(c, &pool));
+                    if let Some((p, src)) = key {
+                        KC_ENTRY_CACHE
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .classes
+                            .entry(p)
+                            .or_default()
+                            .insert(src.clone(), b.clone());
+                    }
+                    b
+                });
+                let mut digests = buses.digests.iter();
+                for cs in [&c.global, &c.local] {
                     w.usize(cs.members.len());
                     for &m in &cs.members {
                         w.usize(m);
                     }
                     put_argue_plan(&mut w, &cs.plan);
                     w.usize(cs.buses.len());
-                    for (k, bus) in cs.buses.iter().enumerate() {
-                        w.usize(bus.len());
-                        for s in bus {
-                            kc_shape::put_shape(&mut w, s, &pool);
-                        }
-                        kc_shape::affine_lanes(set, k as u32, bus, &mut lanes);
+                    for digest in digests.by_ref().take(cs.buses.len()) {
+                        w.bytes(digest);
                     }
                 }
+                lanes.extend_from_slice(&buses.lanes);
             }
         }
         // Each table's own bus by its decisions' digest: an entry's (its bus the entry's) on this
         // pool from the cache, else written and digested.
         w.tag(8);
-        w.usize(owned.buses.len());
+        w.usize(own_buses.len());
         {
             let mut cache = KC_ENTRY_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (i, bus) in owned.buses.iter().enumerate() {
+            for (i, &bus) in own_buses.iter().enumerate() {
                 let key = pool_id
                     .zip(entries.get(i).and_then(Option::as_ref))
                     .filter(|(_, (_, kind, width, height))| {
@@ -1139,14 +1226,19 @@ impl WhirBlockPlan {
         // key ahead of its trailer).
         let irs_at = w.written();
         w.tag(12);
-        let table_shapes = owned.table_shapes();
+        let table_shapes: Vec<TableShape<'_>> = layouts
+            .iter()
+            .zip(&own_buses)
+            .map(|(layout, bus)| Shapes::table_shape(layout, bus))
+            .collect();
         w.usize(table_shapes.len());
         {
             let mut cache = KC_ENTRY_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (shape, entry) in table_shapes.iter().zip(&entries) {
-                let digest = match entry.as_ref().map(|e| (e, cache.irs.get(e).copied())) {
+                let entry = entry.as_ref().filter(|_| cache_on);
+                let digest = match entry.map(|e| (e, cache.irs.get(e).copied())) {
                     Some((_, Some(digest))) => digest,
                     Some((e, None)) => {
                         let digest = table_in_digest(shape);
@@ -1169,7 +1261,7 @@ impl WhirBlockPlan {
             &config_in.domain,
         );
         let local = self.local_classes(g).map(|c| &**c);
-        let argue_plan = owned.argue_plan(config_in.planning);
+        let argue_plan = Shapes::argue_plan_of(layouts.iter().copied(), config_in.planning);
         let totals = super::super::whir_batch::counted_totals(
             &core::iter::once(local.map_or(&argue_plan, |c| &c.global.plan))
                 .chain(local.map(|c| &c.local.plan))
@@ -1302,6 +1394,60 @@ impl WhirBlockPlan {
         for g in 0..self.groups.len() {
             if let KcVerdict::Eligible(call) = self.kc_classify(&front, g, &b, &[0; 32])? {
                 out.push((g, call.shape));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Test only (`lfm::kc_gates_tests`): each split's first local group, whether the split names
+    /// its source ([`ClassSrc`]), checked against the rule: a source exactly when the release
+    /// table on this thread holds every table's bus (`holds_bus`) and the source is those entries.
+    #[cfg(test)]
+    pub(crate) fn kc_class_sources(&self) -> Vec<(usize, bool)> {
+        let refs = self.frame.airs.air_refs();
+        let release = s2::SHAPES.with(|s| s.get());
+        let mut seen: Vec<*const GroupClasses> = Vec::new();
+        (0..self.groups.len())
+            .filter_map(|g| {
+                let c = self.local_classes(g)?;
+                if seen.contains(&std::sync::Arc::as_ptr(c)) {
+                    return None;
+                }
+                seen.push(std::sync::Arc::as_ptr(c));
+                let entries: Option<Vec<(String, usize, usize)>> = self.groups[g]
+                    .iter()
+                    .map(|&t| {
+                        let name = refs[t].name();
+                        let kind = name.split(['[', ':']).next().unwrap_or(name);
+                        let (w, h) = self.frame.shapes[t];
+                        release?
+                            .holds_bus(kind, w, h)
+                            .then(|| (kind.to_string(), w, h))
+                    })
+                    .collect();
+                let expect = entries.map(|entries| ClassSrc {
+                    table: release.map_or(0, |t| t.id()),
+                    entries,
+                    buses: crate::tables::local_bytes::LOCAL_BUSES.to_vec(),
+                });
+                assert_eq!(c.src, expect, "group {g}: its split's source");
+                Some((g, c.src.is_some()))
+            })
+            .collect()
+    }
+
+    /// Test only (`lfm::kc_gates_tests`): [`Self::kc_keys`] with each group's literal lanes.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn kc_calls(&self) -> Result<Vec<(usize, KcShape, Vec<(AffId, [u64; 4])>)>, String> {
+        let mut b = self.closed_block_builder();
+        let mut at = 0u32;
+        let front = self.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+        let _ = b.seal();
+        let mut out = Vec::new();
+        for g in 0..self.groups.len() {
+            if let KcVerdict::Eligible(call) = self.kc_classify(&front, g, &b, &[0; 32])? {
+                out.push((g, call.shape, call.lanes));
             }
         }
         Ok(out)
@@ -1500,6 +1646,7 @@ impl WhirBlockPlan {
                     tables: *tables,
                     global: class(global, &c.global),
                     local: class(local, &c.local),
+                    src: None,
                 }))
             }
             _ => Err("a key and its group disagree on local lookups".into()),
