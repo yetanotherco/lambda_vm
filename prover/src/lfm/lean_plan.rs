@@ -2062,8 +2062,35 @@ pub fn range_census_line(
         ));
     };
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    // Each leaf's natural tier and its covering needs (the pair key's padding census):
+    // ` leaf<k>=<tier hex>/<lfm needs>/<lean needs>/<rounds>`.
+    let leaf_tiers = j
+        .leaf_tiers
+        .iter()
+        .enumerate()
+        .map(|(k, t)| match t {
+            Some((tier, needs)) => format!(
+                " leaf{k}={}/{}/{}/{}",
+                hex(&tier_bytes(tier)),
+                needs
+                    .lfm
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                needs
+                    .lean
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                needs.rounds.map_or("-".to_string(), |r| r.to_string()),
+            ),
+            None => format!(" leaf{k}=none"),
+        })
+        .collect::<String>();
     Ok(format!(
-        "cuts={} cycles={} leaves={} leaf_tier_rows={} tier_rows={} tier={} rows={}",
+        "cuts={} cycles={} leaves={} leaf_tier_rows={} tier_rows={} tier={} rows={}{leaf_tiers}",
         list(&c.cuts),
         c.cycles,
         j.leaves,

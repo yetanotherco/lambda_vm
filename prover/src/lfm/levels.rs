@@ -1145,6 +1145,15 @@ fn canon_choose(
             tier_cover(&rows, &levers, rounds, i)?
         }
         (true, 2, ChainKind::Bound(_)) if !nl => range_join_cover(&rows, &levers, rounds, i)?,
+        (true, 1, ChainKind::Bound(_)) => {
+            // The corpus census of range leaves ([`RANGE_LEAF_CENSUS`]): the leaf's natural tier
+            // and what a covering tier must hold.
+            if RANGE_LEAF_CENSUS.with(|c| c.borrow().is_some()) {
+                let got = tier_and_needs(&rows, &levers, rounds, i)?;
+                RANGE_LEAF_CENSUS.with(|c| *c.borrow_mut() = Some(Some(got)));
+            }
+            Mode::Tier(i)
+        }
         _ => Mode::Tier(i),
     };
     ct::record_mode(&rows, config, m);
@@ -1203,18 +1212,27 @@ fn range_join_cover(
     cover_in(file, "range join", rows, levers, rounds, i)
 }
 
-/// [`tier_cover`]'s rule on `file` for the level named `what`.
-fn cover_in(
-    file: &super::designb_tier::TierFile,
-    what: &str,
+std::thread_local! {
+    /// Census only (the range corpus census, [`super::cluster_levels::range_join_census`]): armed
+    /// with `Some(None)`, the next range leaf's canonical choice on this thread records its natural
+    /// tier and its covering needs ([`tier_and_needs`]). Never armed on a proving or verifying path.
+    pub(crate) static RANGE_LEAF_CENSUS: std::cell::RefCell<
+        Option<Option<(super::route2_key::LastShape, super::designb_tier::TierNeeds)>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// A level's tier under the canonical rule's choice `i` and what a covering tier must hold: each
+/// LFM group's rows (the range group's natural chunks) and each lean family's (the round rows as
+/// the natural shape cuts them), under the same round form ([`tier_cover`]'s rule).
+fn tier_and_needs(
     rows: &super::wlfm::ProgramRows,
     levers: &WlfmLevers,
     rounds: Option<u8>,
     i: usize,
-) -> Result<super::wlfm::canon_tiers::Mode, String> {
+) -> Result<(super::route2_key::LastShape, super::designb_tier::TierNeeds), String> {
     use super::compiler::chip;
-    use super::designb_tier::{TierNeeds, tier_bytes};
-    use super::wlfm::canon_tiers::{self as ct, Mode};
+    use super::designb_tier::TierNeeds;
+    use super::wlfm::canon_tiers::Mode;
     let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts);
     let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
     let tier = super::route2_key::LastShape {
@@ -1230,11 +1248,6 @@ fn cover_in(
         ],
         rounds,
     };
-    if file.lookup(&tier).is_ok() {
-        return Ok(Mode::Tier(i));
-    }
-    // What a covering tier must hold: each LFM group's rows (the range group's natural chunks)
-    // and each lean family's (the round rows as the natural shape cuts them).
     let (natural_lfm, natural_b3l) = super::wlfm::chunks_under(Mode::Natural, rows, &levers.cuts);
     let groups = [
         Some(chip::CONST),
@@ -1249,7 +1262,7 @@ fn cover_in(
     ];
     if natural_lfm.len() != groups.len() {
         return Err(format!(
-            "a {what} program of {} LFM groups, the tier rule's {}",
+            "a program of {} LFM groups, the tier rule's {}",
             natural_lfm.len(),
             groups.len()
         ));
@@ -1272,6 +1285,24 @@ fn cover_in(
         ],
         rounds,
     };
+    Ok((tier, needs))
+}
+
+/// [`tier_cover`]'s rule on `file` for the level named `what`.
+fn cover_in(
+    file: &super::designb_tier::TierFile,
+    what: &str,
+    rows: &super::wlfm::ProgramRows,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+    i: usize,
+) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    use super::designb_tier::tier_bytes;
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    let (tier, needs) = tier_and_needs(rows, levers, rounds, i)?;
+    if file.lookup(&tier).is_ok() {
+        return Ok(Mode::Tier(i));
+    }
     // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the range join
     // padded to the largest covering entry (the mutation test of the least-cover rule).
     #[cfg(feature = "r2-fault")]

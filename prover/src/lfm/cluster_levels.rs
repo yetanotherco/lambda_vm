@@ -3092,6 +3092,9 @@ pub(crate) struct RangeJoinShape {
     pub(crate) leaves: usize,
     /// Each leaf's level-1 tier rows (committed rows of its canonical tier).
     pub(crate) leaf_tier_rows: Vec<u64>,
+    /// Each leaf's natural tier and covering needs (the pair key's padding census), when the
+    /// canonical choice recorded them ([`levels::RANGE_LEAF_CENSUS`]).
+    pub(crate) leaf_tiers: Vec<Option<(super::route2_key::LastShape, super::designb_tier::TierNeeds)>>,
     /// The join's tier (the range tier file's key) under the process's range tier file: natural
     /// when `LAMBDA_DESIGNB_RANGE_TIERS` is unset, else the covered one (padded) or a refusal.
     pub(crate) tier: super::route2_key::LastShape,
@@ -3148,17 +3151,21 @@ pub(crate) fn range_join_census(
     let rounds = level_rounds(&plan);
     let mut children = Vec::with_capacity(map.num_leaves());
     let mut leaf_tier_rows = Vec::with_capacity(map.num_leaves());
+    let mut leaf_tiers = Vec::with_capacity(map.num_leaves());
     for leaf in 0..map.num_leaves() {
         let program = plan.leaf_program(leaf)?;
         let rows = super::wlfm::ProgramRows::of(&program);
         drop(program);
+        levels::RANGE_LEAF_CENSUS.with(|c| *c.borrow_mut() = Some(None));
         let build = levels::build_level_shape(
             &rows,
             rounds,
             (LevelStop::DEFAULT, 1),
             LastLevel::pinned(),
             Some(bounds.leaves[leaf]),
-        )?;
+        );
+        leaf_tiers.push(levels::RANGE_LEAF_CENSUS.with(|c| c.borrow_mut().take().flatten()));
+        let build = build?;
         leaf_tier_rows.push(super::designb_tier::tier_rows(
             &super::designb_tier::level1_tier(&build.artifacts),
         ));
@@ -3180,6 +3187,7 @@ pub(crate) fn range_join_census(
         join: Some(RangeJoinShape {
             leaves: map.num_leaves(),
             leaf_tier_rows,
+            leaf_tiers,
             tier: super::designb_tier::level1_tier(&build.artifacts),
             rows: rows.real,
         }),
