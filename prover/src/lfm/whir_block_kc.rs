@@ -1187,7 +1187,9 @@ impl WhirBlockPlan {
                     stride: crate::tables::cpu::TIMESTAMP_STRIDE,
                     target: targets(t, crate::tables::cpu::NUM_PRECOMPUTED_COLS)[0],
                 }),
-                r => Err(format!("table {t} ({kind}): a keyed route {r} outside replay")),
+                r => Err(format!(
+                    "table {t} ({kind}): a keyed route {r} outside replay"
+                )),
             })
             .collect()
     }
