@@ -537,10 +537,11 @@ fn main() {
                     })
                 })
                 .collect();
-            let (out, lines) = lean_plan::range_tier_build(&elf, &proofs, &vk).unwrap_or_else(|e| {
-                eprintln!("rangetier: {e}");
-                std::process::exit(1)
-            });
+            let (out, lines) =
+                lean_plan::range_tier_build(&elf, &proofs, &vk).unwrap_or_else(|e| {
+                    eprintln!("rangetier: {e}");
+                    std::process::exit(1)
+                });
             for (p, l) in args[5..].iter().zip(&lines) {
                 println!("RANGETIER {p} {l}");
             }
