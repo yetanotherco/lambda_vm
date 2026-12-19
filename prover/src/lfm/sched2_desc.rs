@@ -98,6 +98,64 @@ fn unit_sig(ar: &Arena, kids: &[u32], off: &[u32]) -> u128 {
     h.fin()
 }
 
+/// A node's canonical encoding (the template library's identity, hashed with BLAKE3).
+fn node_bytes(ar: &Arena, i: u32, out: &mut Vec<u8>) {
+    match &ar.nodes[i as usize].kind {
+        Kind::Tok {
+            body,
+            count,
+            stride,
+        } => {
+            out.push(0);
+            out.extend_from_slice(&body.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&(stride.len() as u32).to_le_bytes());
+            for s in stride {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        Kind::Rep {
+            kids,
+            off,
+            n,
+            delta,
+        } => {
+            out.push(1);
+            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(&(kids.len() as u32).to_le_bytes());
+            for (k, o) in kids.iter().zip(off) {
+                out.extend_from_slice(&o.to_le_bytes());
+                node_bytes(ar, *k, out);
+            }
+            out.extend_from_slice(&(delta.len() as u32).to_le_bytes());
+            for d in delta {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// A template's id: BLAKE3 over its unit's canonical encoding (a single-leaf template: its
+/// body id), domain separated.
+fn tmpl_id(ar: &Arena, kids: Option<&[u32]>, offs: Option<&[u32]>, body: u128) -> [u8; 32] {
+    let mut v = b"desc1t template v1".to_vec();
+    match (kids, offs) {
+        (Some(k), Some(o)) => {
+            v.push(1);
+            v.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            for (k, o) in k.iter().zip(o) {
+                v.extend_from_slice(&o.to_le_bytes());
+                node_bytes(ar, *k, &mut v);
+            }
+        }
+        _ => {
+            v.push(0);
+            v.extend_from_slice(&body.to_le_bytes());
+        }
+    }
+    *blake3::hash(&v).as_bytes()
+}
+
 /// `b - a` as an exact i64, if it is one.
 #[inline(always)]
 fn diff(a: u64, b: u64) -> Option<i64> {
@@ -406,6 +464,111 @@ struct It {
     delta: Vec<i64>,
     leaf0: usize,
     per: usize,
+    kinds: Vec<u8>,
+    /// The base-relative reduction's per-item values (anchors, then explicit lanes).
+    red: Vec<u64>,
+}
+
+/// A lane under the base-relative reduction.
+#[derive(Clone, Copy)]
+enum RL {
+    /// The same value in every item of the template.
+    Const(u64),
+    /// An anchor's value (reduced index) plus a template constant.
+    Rel(u32, i64),
+    /// A per-item value (reduced index).
+    Expl(u32),
+}
+
+/// A template's base-relative reduction: per lane its rule, the reduced length, and the delta
+/// vector when every repeated item shares it (then folded into the template).
+struct Red {
+    map: Vec<RL>,
+    nred: usize,
+    dfold: bool,
+    delta: Vec<i64>,
+}
+
+/// The reduction of every template from its items (in this block).
+fn reductions(items: &mut [It], tmpls: &[Tmpl]) -> Vec<Red> {
+    let mut of: Vec<Vec<usize>> = vec![Vec::new(); tmpls.len()];
+    for (i, it) in items.iter().enumerate() {
+        of[it.tmpl].push(i);
+    }
+    let mut reds = Vec::with_capacity(tmpls.len());
+    for (ti, its) in of.iter().enumerate() {
+        let nl = tmpls[ti].nl;
+        if its.is_empty() {
+            reds.push(Red {
+                map: vec![RL::Const(0); nl],
+                nred: 0,
+                dfold: true,
+                delta: vec![0; nl],
+            });
+            continue;
+        }
+        let f = &items[its[0]];
+        let mut map = Vec::with_capacity(nl);
+        let mut nred = 0u32;
+        let mut anchor: [Option<(usize, u32)>; 3] = [None; 3];
+        for l in 0..nl {
+            let k = f.kinds[l];
+            let same_kind = its.iter().all(|&i| items[i].kinds[l] == k);
+            let rule = if !same_kind || k == 3 {
+                None
+            } else if k <= 2 {
+                match anchor[k as usize] {
+                    None => {
+                        anchor[k as usize] = Some((l, nred));
+                        None
+                    }
+                    Some((a, ra)) => {
+                        let c = diff(f.lanes[a], f.lanes[l]);
+                        match c {
+                            Some(c)
+                                if its.iter().all(|&i| {
+                                    diff(items[i].lanes[a], items[i].lanes[l]) == Some(c)
+                                }) =>
+                            {
+                                Some(RL::Rel(ra, c))
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+            } else if its.iter().all(|&i| items[i].lanes[l] == f.lanes[l]) {
+                Some(RL::Const(f.lanes[l]))
+            } else {
+                None
+            };
+            map.push(match rule {
+                Some(r) => r,
+                None => {
+                    nred += 1;
+                    RL::Expl(nred - 1)
+                }
+            });
+        }
+        let rep: Vec<usize> = its.iter().copied().filter(|&i| items[i].n >= 2).collect();
+        let delta = rep.first().map_or(vec![0; nl], |&i| items[i].delta.clone());
+        let dfold = rep.iter().all(|&i| items[i].delta == delta);
+        for &i in its {
+            let mut red = vec![0u64; nred as usize];
+            for (l, r) in map.iter().enumerate() {
+                if let RL::Expl(x) = r {
+                    red[*x as usize] = items[i].lanes[l];
+                }
+            }
+            items[i].red = red;
+        }
+        reds.push(Red {
+            map,
+            nred: nred as usize,
+            dfold,
+            delta,
+        });
+    }
+    reds
 }
 
 /// A template piece at its low point: the constant per column, one sum per (lane, column).
@@ -574,6 +737,162 @@ fn eval_desc(
     (out, cells, pairs_work)
 }
 
+/// [`eval_desc`] under the base-relative reduction: per template piece the lanes' sums folded
+/// into the constant (constant lanes, the relative lanes' offsets, the folded deltas) and onto the
+/// anchors and explicit lanes; per page one product per (reduced lane, column).
+fn eval_rel(
+    c: usize,
+    items: &[It],
+    tmpls: &[Tmpl],
+    reds: &[Red],
+    pages: &[super::super::Page],
+    rom: &HashMap<u128, Arc<Body>>,
+    r: &[FEE],
+    w: usize,
+    ph: &mut [f64; 3],
+) -> (Vec<FEE>, usize) {
+    let t0 = Instant::now();
+    let n = r.len();
+    let mut keys: HashMap<(usize, u32, u8), Vec<usize>> = HashMap::new();
+    for (pi, p) in pages.iter().enumerate() {
+        keys.entry((items[p.e as usize].tmpl, p.start, p.d))
+            .or_default()
+            .push(pi);
+    }
+    let keys: Vec<((usize, u32, u8), Vec<usize>)> = keys.into_iter().collect();
+    let max_d = pages.iter().map(|p| p.d as usize).max().unwrap_or(0);
+    let eqs: Vec<Vec<FEE>> = (0..=max_d)
+        .map(|d| multilinear::eq::eq_evals(&r[n - d..]))
+        .collect();
+    let half = n / 2;
+    let hi_tab = multilinear::eq::eq_evals(&r[..half]);
+    let tops: Vec<Vec<FEE>> = (0..=n)
+        .map(|s| {
+            let h = n - s;
+            if h == 0 {
+                vec![FEE::one()]
+            } else if h <= half {
+                multilinear::eq::eq_evals(&r[..h])
+            } else {
+                multilinear::eq::eq_evals(&r[half..h])
+            }
+        })
+        .collect();
+    let top_of = |s: usize, idx: u64| -> FEE {
+        let h = n - s;
+        if h == 0 {
+            FEE::one()
+        } else if h <= half {
+            tops[s][idx as usize]
+        } else {
+            let lo_bits = h - half;
+            &hi_tab[(idx >> lo_bits) as usize] * &tops[s][(idx & ((1u64 << lo_bits) - 1)) as usize]
+        }
+    };
+    ph[0] += t0.elapsed().as_nanos() as f64;
+    let t1 = Instant::now();
+    // (s0, d0, reduced pairs, delta pairs when not folded)
+    type RS = (
+        Vec<FEE>,
+        Vec<FEE>,
+        Vec<(u32, u32, FEE)>,
+        Vec<(u32, u32, FEE)>,
+    );
+    let sums: Vec<RS> = keys
+        .iter()
+        .map(|((ti, start, d), _)| {
+            let ts = tmpl_sums(
+                &tmpls[*ti],
+                rom,
+                c,
+                *start as usize,
+                *d as usize,
+                &eqs[*d as usize],
+                w,
+            );
+            let red = &reds[*ti];
+            let mut s0 = ts.s0;
+            let mut d0 = vec![FEE::zero(); w];
+            let mut rp: HashMap<(u32, u32), FEE> = HashMap::new();
+            let mut dp = Vec::new();
+            for (l, col, coef) in ts.pairs {
+                match red.map[l as usize] {
+                    RL::Const(v) => s0[col as usize] += &FE::from(v) * &coef,
+                    RL::Rel(a, k) => {
+                        s0[col as usize] += &fe_i64(k) * &coef;
+                        *rp.entry((a, col)).or_insert_with(FEE::zero) += coef;
+                    }
+                    RL::Expl(x) => *rp.entry((x, col)).or_insert_with(FEE::zero) += coef,
+                }
+                if red.dfold {
+                    d0[col as usize] += &fe_i64(red.delta[l as usize]) * &coef;
+                } else {
+                    dp.push((l, col, coef));
+                }
+            }
+            let mut rp: Vec<(u32, u32, FEE)> =
+                rp.into_iter().map(|((a, b), v)| (a, b, v)).collect();
+            rp.sort_by_key(|p| (p.0, p.1));
+            (s0, d0, rp, dp)
+        })
+        .collect();
+    ph[1] += t1.elapsed().as_nanos() as f64;
+    let t2 = Instant::now();
+    let mut out = vec![FEE::zero(); w];
+    let mut work = 0usize;
+    for (ki, ((ti, _, _), pis)) in keys.iter().enumerate() {
+        let (s0, d0, rp, dp) = &sums[ki];
+        let fold = reds[*ti].dfold;
+        let mut a = FEE::zero();
+        let mut bsum = FEE::zero();
+        let mut acc = vec![FEE::zero(); rp.len()];
+        let mut accd = vec![FEE::zero(); dp.len()];
+        for &pi in pis {
+            let p = &pages[pi];
+            let (k, d) = (p.k as usize, p.d as usize);
+            let h = n - k - d;
+            let top = top_of(k + d, p.offset >> (k + d));
+            let it = &items[p.e as usize];
+            for (slot, (x, _, _)) in acc.iter_mut().zip(rp) {
+                *slot += &FE::from(it.red[*x as usize]) * &top;
+            }
+            work += rp.len();
+            a += top;
+            if k == 0 && p.q0 == 0 {
+                continue;
+            }
+            let mid = &r[h..h + k];
+            let mut index = FEE::from(p.q0 as u64);
+            let mut weight = FE::one();
+            for bit in mid.iter().rev() {
+                index += &weight * bit;
+                weight = &weight + &weight;
+            }
+            let ti = &top * &index;
+            if fold {
+                bsum += ti;
+            } else {
+                for (slot, (l, _, _)) in accd.iter_mut().zip(dp) {
+                    *slot += &fe_i64(it.delta[*l as usize]) * &ti;
+                }
+                work += dp.len();
+            }
+        }
+        for col in 0..w {
+            out[col] += &s0[col] * &a;
+            out[col] += &d0[col] * &bsum;
+        }
+        for ((_, col, s), v) in rp.iter().zip(&acc) {
+            out[*col as usize] += s * v;
+        }
+        for ((_, col, s), v) in dp.iter().zip(&accd) {
+            out[*col as usize] += s * v;
+        }
+    }
+    ph[2] += t2.elapsed().as_nanos() as f64;
+    (out, work)
+}
+
 /// The reference: the oracle's rows of chip `c` placed by `pages`, the MLE at `r` row by row.
 fn reference(
     c: usize,
@@ -702,8 +1021,11 @@ fn desc1t() {
         .num_threads(workers)
         .build()
         .unwrap();
+    // Literal-lane census: per group key, every instance's literal lanes (across the run).
+    let mut lit: HashMap<String, Vec<LitInst>> = HashMap::new();
+    let mut lit_meta: HashMap<String, Vec<(&'static str, u32, u32)>> = HashMap::new();
     // Template keys seen in earlier blocks of this run (out-of-sample reuse).
-    let mut seen_keys: HashMap<u128, ()> = HashMap::new();
+    let mut seen_keys: HashMap<[u8; 32], ()> = HashMap::new();
     let pool1 = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
@@ -746,12 +1068,12 @@ fn desc1t() {
         .expect("plan");
         SHAPES.with(|s| s.set(None));
         let classes = plan.leaf_classes_for_test();
-        let (parts, flats) = pool.install(|| {
+        let (parts, flats, gkeys) = pool.install(|| {
             let mut st = Stats::default();
             let parts = walk_parts(&ctx, &plan, PartsOf::Closed, workers, &mut st).expect("walk");
             let mut st2 = Stats::default();
             let flats = expand_parts(&parts, workers, &mut st2);
-            (parts, flats)
+            (parts, flats, st.keys)
         });
         let romv: HashMap<u128, Arc<Body>> = rom
             .lock()
@@ -806,6 +1128,33 @@ fn desc1t() {
                 );
             }
         }
+        for (i, g) in parts.groups.iter().enumerate() {
+            let key = gkeys[i].clone();
+            if !lit_meta.contains_key(&key) {
+                let mut meta = Vec::new();
+                for r in &g.rec.runs {
+                    let lab = romv[&r.body].label;
+                    for q in 0..r.count {
+                        for x in &r.base {
+                            if matches!(x, Rc::Slot(_)) {
+                                meta.push((lab, q, r.count));
+                            }
+                        }
+                    }
+                }
+                lit_meta.insert(key.clone(), meta);
+            }
+            lit.entry(key).or_default().push(LitInst {
+                block: *block,
+                class: classes.get(i).copied().unwrap_or('?'),
+                f: g.f,
+                b3: g.b3,
+                b2: g.b2,
+                label: g.args.label,
+                gi: i,
+                slots: g.rec.slots.clone(),
+            });
+        }
         // Census + descriptor, one part at a time, 1 thread.
         let order = ['f', 'F', 'W', 'P', 'K', 'C', 'E', 't', '?'];
         let mut cn: HashMap<char, Cn> = HashMap::new();
@@ -815,6 +1164,33 @@ fn desc1t() {
         let mut lossless = true;
         let mut leaf_base = 0usize;
         let mut part_leaf0 = Vec::new();
+        // Per part, each word's recipe kind (0 own, 1 B3, 2 B2, 3 import, 4 value, 5 literal
+        // lane, 9 front / tail), aligned with the part's words.
+        let mut kinds_of: Vec<Vec<u8>> = Vec::new();
+        for (pi, f) in flats.iter().enumerate() {
+            if pi == 0 || pi == flats.len() - 1 {
+                kinds_of.push(vec![9; f.words.len()]);
+                continue;
+            }
+            let g = &parts.groups[pi - 1];
+            let mut k = Vec::with_capacity(f.words.len());
+            for r in &g.rec.runs {
+                for _ in 0..r.count {
+                    for x in &r.base {
+                        k.push(match x {
+                            Rc::Own(_) => 0,
+                            Rc::B3(_) => 1,
+                            Rc::B2(_) => 2,
+                            Rc::Carried(_) | Rc::Answer(_) | Rc::FrontEnd(_) => 3,
+                            Rc::Val(_) | Rc::Aff(..) => 4,
+                            Rc::Slot(_) => 5,
+                        });
+                    }
+                }
+            }
+            assert_eq!(k.len(), f.words.len(), "kinds of part {pi}");
+            kinds_of.push(k);
+        }
         for (pi, f) in flats.iter().enumerate() {
             let per: Vec<(u128, &[u64])> =
                 (0..f.len()).map(|k| (f.bodies[k], f.words_of(k))).collect();
@@ -886,7 +1262,7 @@ fn desc1t() {
             }
         }
         // Items + templates (all parts), per class index lists.
-        let mut tmpl_ix: HashMap<u128, usize> = HashMap::new();
+        let mut tmpl_ix: HashMap<[u8; 32], usize> = HashMap::new();
         let mut tmpls: Vec<Tmpl> = Vec::new();
         let mut items: Vec<It> = Vec::new();
         let mut item_class: Vec<char> = Vec::new();
@@ -896,7 +1272,7 @@ fn desc1t() {
                 per_all.push((f.bodies[k], f.words_of(k)));
             }
         }
-        let mut item_keys: Vec<(u128, u64)> = Vec::new();
+        let mut item_keys: Vec<([u8; 32], u64)> = Vec::new();
         let t_items = Instant::now();
         for (pi, (top, offs, ents)) in tops.iter().enumerate() {
             let x = cn.get_mut(&pclass[pi]).unwrap();
@@ -908,7 +1284,7 @@ fn desc1t() {
                 x.reps += b;
                 let node = &ar.nodes[tn as usize];
                 let (key, kids_tmpl, n, lanes, delta, per_inst): (
-                    u128,
+                    [u8; 32],
                     Option<Vec<u32>>,
                     u32,
                     Vec<u64>,
@@ -919,19 +1295,14 @@ fn desc1t() {
                         body,
                         count,
                         stride,
-                    } => {
-                        let mut h = Fh(0x1eaf, 1);
-                        h.u(*body as u64);
-                        h.u((*body >> 64) as u64);
-                        (
-                            h.fin(),
-                            None,
-                            *count,
-                            ar.lanes_of(tn).to_vec(),
-                            stride.clone(),
-                            1,
-                        )
-                    }
+                    } => (
+                        tmpl_id(&ar, None, None, *body),
+                        None,
+                        *count,
+                        ar.lanes_of(tn).to_vec(),
+                        stride.clone(),
+                        1,
+                    ),
                     Kind::Rep {
                         kids,
                         off,
@@ -940,7 +1311,7 @@ fn desc1t() {
                     } => {
                         let per_inst: u64 = kids.iter().map(|k| ar.nodes[*k as usize].leaves).sum();
                         (
-                            unit_sig(&ar, kids, off),
+                            tmpl_id(&ar, Some(kids), Some(off), 0),
                             Some(kids.clone()),
                             *n,
                             ar.lanes_of(tn).to_vec(),
@@ -1003,6 +1374,20 @@ fn desc1t() {
                 }
                 x.items += 1;
                 x.lanes += lanes.len() as u64;
+                let kinds: Vec<u8> = {
+                    let mut pos = Vec::new();
+                    lane_positions(&ar, tn, o as usize, &mut pos);
+                    let f = &flats[pi];
+                    let mut k = Vec::with_capacity(lanes.len());
+                    for t in pos {
+                        let l = ents[t].first_seg;
+                        k.extend_from_slice(
+                            &kinds_of[pi][f.off[l] as usize..f.off[l + 1] as usize],
+                        );
+                    }
+                    k
+                };
+                assert_eq!(kinds.len(), lanes.len(), "lane kinds");
                 items.push(It {
                     tmpl: ti,
                     n,
@@ -1010,6 +1395,8 @@ fn desc1t() {
                     delta,
                     leaf0: leaf,
                     per: per_inst,
+                    kinds,
+                    red: Vec::new(),
                 });
                 item_class.push(pclass[pi]);
                 leaf += per_inst * n as usize;
@@ -1022,6 +1409,40 @@ fn desc1t() {
             }
         }
         let items_ms = t_items.elapsed().as_secs_f64() * 1e3;
+        let reds = reductions(&mut items, &tmpls);
+        {
+            let mut by: HashMap<char, [u64; 4]> = HashMap::new();
+            let mut nper: HashMap<usize, u64> = HashMap::new();
+            for it in &items {
+                *nper.entry(it.tmpl).or_default() += 1;
+            }
+            for (it, c) in items.iter().zip(&item_class) {
+                let e = by.entry(*c).or_default();
+                e[0] += it.lanes.len() as u64;
+                e[1] += it.red.len() as u64;
+                if nper[&it.tmpl] == 1 {
+                    e[2] += 1;
+                }
+                e[3] += 1;
+            }
+            let fold = reds.iter().filter(|r| r.dfold).count();
+            for k in ['f', 'F', 'W', 'P', 'K', 'C', 'E', 't'] {
+                if let Some(e) = by.get(&k) {
+                    println!(
+                        "D1 {block} {k}: base-relative lanes: {} lanes -> {} per-item values ({:.1} %) | items alone in their template (this block) {} of {}",
+                        e[0],
+                        e[1],
+                        100.0 * e[1] as f64 / e[0].max(1) as f64,
+                        e[2],
+                        e[3]
+                    );
+                }
+            }
+            println!(
+                "D1 {block}: templates with deltas folded {fold} of {}",
+                reds.len()
+            );
+        }
         {
             let tot: u64 = item_keys.iter().map(|x| x.1).sum();
             let old: u64 = item_keys
@@ -1029,11 +1450,11 @@ fn desc1t() {
                 .filter(|x| seen_keys.contains_key(&x.0))
                 .map(|x| x.1)
                 .sum();
-            let mut mine: HashMap<u128, ()> = HashMap::new();
+            let mut mine: HashMap<[u8; 32], ()> = HashMap::new();
             for (k, _) in &item_keys {
                 mine.insert(*k, ());
             }
-            let new_t = mine.keys().filter(|k| !seen_keys.contains_key(k)).count();
+            let new_t = mine.keys().filter(|k| !seen_keys.contains_key(*k)).count();
             println!(
                 "D1 {block}: templates seen in an earlier block of this run: {} of {} new; instructions in items of earlier templates {:.1} % ({} blocks before)",
                 new_t,
@@ -1162,6 +1583,8 @@ fn desc1t() {
                         delta: it.delta.clone(),
                         leaf0: it.leaf0,
                         per: it.per,
+                        kinds: Vec::new(),
+                        red: it.red.clone(),
                     }
                 })
                 .collect();
@@ -1282,6 +1705,47 @@ fn desc1t() {
                 npages = np;
                 ntabs = nt;
             }
+            // The base-relative reduction, same layout, same points.
+            let mut best_r = [f64::MAX; 5];
+            let mut vals_r: Vec<Vec<FEE>> = Vec::new();
+            let mut work_r = 0usize;
+            for _ in 0..reps {
+                let mut ph = [0f64; 3];
+                let (lay_ms, v, wk) = pool1.install(|| {
+                    let t = Instant::now();
+                    let pages: Vec<Vec<super::super::Page>> = (0..NUM_CHIPS)
+                        .map(|c| layout_items_chip(&lay_items, c))
+                        .collect();
+                    let jobs = jobs_of(&pages);
+                    let lay_ms = t.elapsed().as_secs_f64() * 1e3;
+                    let pts: Vec<Vec<FEE>> =
+                        jobs.iter().map(|(c, t, _)| point_of(*c, *t)).collect();
+                    let mut v = Vec::new();
+                    let mut wk = 0usize;
+                    for ((c, _, ps), pt) in jobs.iter().zip(&pts) {
+                        let (o, w) = eval_rel(
+                            *c,
+                            &sub,
+                            &tmpls,
+                            &reds,
+                            ps,
+                            &romv,
+                            pt,
+                            mask[*c].len(),
+                            &mut ph,
+                        );
+                        wk += w;
+                        v.push(o);
+                    }
+                    (lay_ms, v, wk)
+                });
+                let tot_ms = lay_ms + (ph[0] + ph[1] + ph[2]) / 1e6;
+                if tot_ms < best_r[0] {
+                    best_r = [tot_ms, lay_ms, ph[0] / 1e6, ph[1] / 1e6, ph[2] / 1e6];
+                }
+                vals_r = v;
+                work_r = wk;
+            }
             let b3 = compiler::chip::B3L;
             let mut verdict = String::from("not checked");
             if do_ref {
@@ -1303,7 +1767,7 @@ fn desc1t() {
                             &point_of(*c, *t),
                             mask[*c].len(),
                         );
-                        if want == vals[ji] {
+                        if want == vals[ji] && want == vals_r[ji] {
                             eq += 1;
                         } else {
                             df += 1;
@@ -1331,7 +1795,547 @@ fn desc1t() {
                 pairs_t,
                 rows_c
             );
+            println!(
+                "D1 {block} EVAL-REL {k}: 1 thread best of {reps}: {:.2} ms = layout {:.2} + setup {:.2} + template sums {:.2} + pages {:.2} | products per page work {} | reference (both evaluators): {verdict}",
+                best_r[0], best_r[1], best_r[2], best_r[3], best_r[4], work_r
+            );
             let _ = b3;
         }
+    }
+    lit_report(&lit, &lit_meta);
+}
+
+/// One group instance's literal lanes and bases.
+struct LitInst {
+    block: u64,
+    class: char,
+    f: u64,
+    b3: u64,
+    b2: u64,
+    label: u64,
+    gi: usize,
+    slots: Vec<u64>,
+}
+
+/// The literal-lane census: per group key with >= 2 instances in the run, each literal position
+/// classified across the instances: constant; base-relative (value minus the group's first
+/// address / B3L / B2L row constant); affine in the commit label; else varying (by its body's
+/// label). Within an instance: positions in a run of n >= 2 whose values are affine in the repeat.
+fn lit_report(
+    lit: &HashMap<String, Vec<LitInst>>,
+    meta: &HashMap<String, Vec<(&'static str, u32, u32)>>,
+) {
+    // (class, category) -> per block words; category: a const, b base, l label, v varying,
+    // s single instance, m mismatched lengths.
+    let mut words: HashMap<(char, char), HashMap<u64, u64>> = HashMap::new();
+    let mut by_label: HashMap<(char, &'static str), (u64, u64)> = HashMap::new();
+    let mut qaff: HashMap<char, (u64, u64)> = HashMap::new();
+    let mut samples: Vec<String> = Vec::new();
+    let mut keys: Vec<&String> = lit.keys().collect();
+    keys.sort();
+    for key in keys {
+        let inst = &lit[key];
+        let class = inst[0].class;
+        let n = inst[0].slots.len();
+        let add = |words: &mut HashMap<(char, char), HashMap<u64, u64>>, cat: char, w: &[u64]| {
+            for (it, &c) in inst.iter().zip(w) {
+                *words
+                    .entry((class, cat))
+                    .or_default()
+                    .entry(it.block)
+                    .or_default() += c;
+            }
+        };
+        if inst.iter().any(|i| i.slots.len() != n) {
+            let w: Vec<u64> = inst.iter().map(|i| i.slots.len() as u64).collect();
+            add(&mut words, 'm', &w);
+            continue;
+        }
+        if inst.len() < 2 {
+            add(&mut words, 's', &[n as u64]);
+            continue;
+        }
+        let m = &meta[key];
+        let mut cnt: HashMap<char, u64> = HashMap::new();
+        for j in 0..n {
+            let v0 = inst[0].slots[j];
+            let all = |f: &dyn Fn(&LitInst) -> i128| {
+                let d0 = f(&inst[0]);
+                inst.iter().all(|i| f(i) == d0)
+            };
+            let cat = if inst.iter().all(|i| i.slots[j] == v0) {
+                'a'
+            } else if all(&|i: &LitInst| i.slots[j] as i128 - i.f as i128)
+                || all(&|i: &LitInst| i.slots[j] as i128 - i.b3 as i128)
+                || all(&|i: &LitInst| i.slots[j] as i128 - i.b2 as i128)
+            {
+                'b'
+            } else {
+                // Affine in the label: one slope over every pair with a different label.
+                let l0 = inst[0].label as i128;
+                let mut slope: Option<i128> = None;
+                let mut ok = true;
+                for i in &inst[1..] {
+                    let dl = i.label as i128 - l0;
+                    let dv = i.slots[j] as i128 - v0 as i128;
+                    if dl == 0 {
+                        if dv != 0 {
+                            ok = false;
+                        }
+                        continue;
+                    }
+                    if dv % dl != 0 {
+                        ok = false;
+                        break;
+                    }
+                    match slope {
+                        None => slope = Some(dv / dl),
+                        Some(s) if s == dv / dl => {}
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && slope.is_some() {
+                    'l'
+                } else if all(&|i: &LitInst| i.slots[j] as i128 - i.gi as i128) {
+                    'g'
+                } else {
+                    'v'
+                }
+            };
+            *cnt.entry(cat).or_default() += 1;
+            if cat == 'v' {
+                let e = by_label.entry((class, m[j].0)).or_default();
+                e.0 += 1;
+                e.1 += inst.len() as u64;
+                if samples.len() < 40
+                    && samples
+                        .iter()
+                        .filter(|s| s.starts_with(&format!("{class} {}", m[j].0)))
+                        .count()
+                        < 3
+                {
+                    let vals: Vec<String> = inst
+                        .iter()
+                        .take(6)
+                        .map(|i| format!("{}:{}", i.block % 1000, i.slots[j]))
+                        .collect();
+                    samples.push(format!(
+                        "{class} {} pos {j} (q {} of {}): {}",
+                        m[j].0,
+                        m[j].1,
+                        m[j].2,
+                        vals.join(" ")
+                    ));
+                }
+            }
+            if m[j].2 >= 2 && m[j].1 == 0 {
+                // A run's literal position: affine in the repeat in every instance?
+                let _ = j;
+            }
+        }
+        for (cat, c) in cnt {
+            let w: Vec<u64> = inst.iter().map(|_| c).collect();
+            add(&mut words, cat, &w);
+        }
+        // Within instance: each literal position's run (consecutive slots of one run share
+        // (label, count)); affine in q per instance, same stride across instances.
+        let mut j = 0usize;
+        while j < n {
+            let (lab, q, c) = m[j];
+            if c >= 2 && q == 0 {
+                // Slots per repeat: positions with q == 0 of this run.
+                let mut per = 0usize;
+                while j + per < n && m[j + per].1 == 0 && m[j + per].0 == lab && m[j + per].2 == c {
+                    per += 1;
+                }
+                let span = per * c as usize;
+                if j + span <= n {
+                    let mut aff_all = true;
+                    for i in inst {
+                        for w in 0..per {
+                            let a = i.slots[j + w] as i128;
+                            let d = i.slots[j + per + w] as i128 - a;
+                            for q in 2..c as usize {
+                                if i.slots[j + q * per + w] as i128 - a != d * q as i128 {
+                                    aff_all = false;
+                                }
+                            }
+                        }
+                    }
+                    let e = qaff.entry(class).or_default();
+                    if aff_all {
+                        e.0 += span as u64;
+                    }
+                    e.1 += span as u64;
+                    j += span;
+                    continue;
+                }
+            }
+            j += 1;
+        }
+    }
+    let blocks: Vec<u64> = {
+        let mut b: Vec<u64> = lit.values().flatten().map(|i| i.block).collect();
+        b.sort();
+        b.dedup();
+        b
+    };
+    for b in [25481021u64, 26655060] {
+        if !blocks.contains(&b) {
+            continue;
+        }
+        for class in ['K', 'C', 'F', 'W', 'P', 'E'] {
+            let g = |cat: char| {
+                words
+                    .get(&(class, cat))
+                    .and_then(|m| m.get(&b))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let tot: u64 = ['a', 'b', 'l', 'g', 'v', 's', 'm']
+                .iter()
+                .map(|c| g(*c))
+                .sum();
+            if tot == 0 {
+                continue;
+            }
+            println!(
+                "D1 LIT {b} {class}: literal words {tot} | const across instances {} | base-relative {} | affine in label {} | group index + constant {} | varying {} | key seen once in the run {} | lengths differ {}",
+                g('a'),
+                g('b'),
+                g('l'),
+                g('g'),
+                g('v'),
+                g('s'),
+                g('m')
+            );
+        }
+    }
+    for (class, (a, t)) in &qaff {
+        println!(
+            "D1 LIT {class}: literal positions in runs of n >= 2 affine in the repeat in every instance: {a} of {t}"
+        );
+    }
+    let mut bl: Vec<_> = by_label.into_iter().collect();
+    bl.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    for ((class, lab), (pos, iw)) in bl.iter().take(40) {
+        println!("D1 LIT VARYING {class} {lab}: {pos} positions ({iw} instance-words)");
+    }
+    for s in samples {
+        println!("D1 LIT SAMPLE {s}");
+    }
+}
+
+/// Condition A of the idea review, measured on the emitter's own code: per group of the classes
+/// in `D1_KCLASS` (default K), at 1 thread, the stripped run (the emitter's control flow with
+/// every instruction only counted, literal lanes captured: what the verifier's capture runs
+/// today) best of `D1_REPS`; then a timed run (every scope timed, the three value branches and
+/// the literal rows counted by the scope on top of the stack). The control flow down to the
+/// template calls = stripped minus the innermost scopes' time (the template bodies).
+#[test]
+#[ignore]
+fn desc_kflow() {
+    use super::super::super::builder::census_hook::{self as hk, walk};
+    use super::super::tests::{read_jobs_from, statement_and_map};
+    let jobs = read_jobs_from(&std::env::var("D1_JOBS").expect("D1_JOBS"));
+    let reps: usize = std::env::var("D1_REPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let cls: Vec<char> = std::env::var("D1_KCLASS")
+        .unwrap_or_else(|_| "K".into())
+        .chars()
+        .collect();
+    let pool1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    for (block, elf_path, proof) in &jobs {
+        let elf = std::fs::read(elf_path).expect("elf");
+        let table: &'static ShapeTable = Box::leak(Box::new(
+            ShapeTable::from_release(&elf).expect("shape table"),
+        ));
+        let (stm, map) = statement_and_map(std::path::Path::new(proof));
+        if map.is_some() {
+            continue;
+        }
+        use super::super::super::whir_block::s2::SHAPES;
+        SHAPES.with(|s| s.set(Some(table)));
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = super::super::super::proof::block_base_options_under(&format.zf);
+        let plan = super::super::super::levels::level_plan_with(
+            elf.as_slice().into(),
+            &opts,
+            &format,
+            stm.view(),
+            super::super::super::whir_block::PreparedRootsFrom::Commit,
+            None,
+            false,
+        )
+        .expect("plan");
+        SHAPES.with(|s| s.set(None));
+        pool1.install(|| {
+            SHAPES.with(|s| s.set(Some(table)));
+            let classes = plan.leaf_classes_for_test();
+            let groups = plan.s2_groups_of(PartsOf::Closed).expect("groups");
+            let t = Instant::now();
+            let mut b = plan.closed_block_builder();
+            let mut at = 0u32;
+            let front = plan
+                .s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)
+                .expect("front");
+            let _ = b.seal();
+            let front_ms = t.elapsed().as_secs_f64() * 1e3;
+            // Per class: groups, args ms, stripped ms, timed ms, inner ms, inner calls, literal words.
+            let mut sums: HashMap<char, [f64; 7]> = HashMap::new();
+            let mut labels: HashMap<&'static str, walk::LabelTime> = HashMap::new();
+            // Per class, per cut depth: template calls, instructions inside them, all instructions.
+            let mut depth: HashMap<char, Vec<[u64; 3]>> = HashMap::new();
+            const SIZES: [usize; 11] = [1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 1 << 20, usize::MAX];
+            let mut bysize: HashMap<char, Vec<[u64; 5]>> = HashMap::new();
+            let mut where_calls: HashMap<(char, &'static str, &'static str), u64> = HashMap::new();
+            let mut branches: HashMap<(char, &'static str, &'static str, bool), u64> =
+                HashMap::new();
+            let mut run = |b: &mut LfmBuilder, g: usize| -> (f64, usize) {
+                let t = Instant::now();
+                let first = b.next_addr();
+                b.resume_at(first, 0, &[]).expect("resume");
+                hk::STRIP.with(|x| x.set(true));
+                hk::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                let mut at = 0u32;
+                let r = plan.s2_emit_group(b, &front, g, &mut at);
+                hk::STRIP.with(|x| x.set(false));
+                let cap = hk::CAPTURE
+                    .with(|c| c.borrow_mut().take())
+                    .unwrap_or_default();
+                r.expect("group");
+                let _ = b.seal();
+                (t.elapsed().as_secs_f64() * 1e3, cap.len())
+            };
+            for (i, &g) in groups.iter().enumerate() {
+                let c = classes.get(i).copied().unwrap_or('?');
+                if !cls.contains(&c) {
+                    continue;
+                }
+                let ta = Instant::now();
+                let _args = plan.s2_group_args(&front, g).expect("args");
+                let args_ms = ta.elapsed().as_secs_f64() * 1e3;
+                let mut best = f64::MAX;
+                let mut lits = 0usize;
+                for _ in 0..reps {
+                    let (ms, l) = run(&mut b, g);
+                    best = best.min(ms);
+                    lits = l;
+                }
+                // The timed run.
+                let _ = walk::take();
+                hk::ON.with(|o| o.set(true));
+                hk::N.with(|n| n.set(0));
+                hk::MARKS.with(|m| m.borrow_mut().clear());
+                hk::TIMED.with(|o| o.set(true));
+                hk::BRANCHES.with(|x| *x.borrow_mut() = Some(HashMap::new()));
+                let (tms, _) = run(&mut b, g);
+                hk::TIMED.with(|o| o.set(false));
+                hk::ON.with(|o| o.set(false));
+                let marks = hk::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                let total = hk::N.with(|n| n.get());
+                {
+                    // Scopes from the marks: (depth, enter, leave, innermost).
+                    let mut stack: Vec<(usize, bool)> = Vec::new();
+                    let mut scopes: Vec<(usize, usize, usize, bool)> = Vec::new();
+                    let mut slabel: HashMap<(usize, usize, usize), (&'static str, &'static str)> =
+                        HashMap::new();
+                    let mut lstack: Vec<&'static str> = Vec::new();
+                    for &(at, lab, enter) in &marks {
+                        if enter {
+                            if let Some(t) = stack.last_mut() {
+                                t.1 = true;
+                            }
+                            stack.push((at, false));
+                            lstack.push(lab);
+                        } else {
+                            let (e, kid) = stack.pop().expect("balanced");
+                            lstack.pop();
+                            let parent = lstack.last().copied().unwrap_or("-");
+                            scopes.push((stack.len(), e, at, !kid));
+                            slabel.insert((stack.len(), e, at), (lab, parent));
+                        }
+                    }
+                    // Templates = the outermost scopes of at most S instructions (and every
+                    // innermost scope); calls and instructions they cover, per S.
+                    let mut pre = scopes.clone();
+                    pre.sort_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)));
+                    let ev = bysize.entry(c).or_insert_with(|| vec![[0u64; 5]; SIZES.len()]);
+                    for (si, &smax) in SIZES.iter().enumerate() {
+                        let (mut calls, mut cov, mut until) = (0u64, 0u64, 0usize);
+                        let mut kinds: HashMap<(usize, usize), ()> = HashMap::new();
+                        // Loop calls: consecutive calls of one label and size, one after the
+                        // other at one depth, as one call (a repeat scope around the loop).
+                        let mut loops = 0u64;
+                        let mut last: Option<(usize, usize, &'static str, usize)> = None;
+                        for &(sd, a, z, inn) in &pre {
+                            if a < until && z <= until {
+                                continue;
+                            }
+                            if z - a <= smax || inn {
+                                calls += 1;
+                                cov += (z - a) as u64;
+                                until = z;
+                                kinds.insert((sd, z - a), ());
+                                let lab = slabel[&(sd, a, z)].0;
+                                let same = last.is_some_and(|(ld, lz, ll, lsz)| {
+                                    ld == sd && lz == a && ll == lab && lsz == z - a
+                                });
+                                if !same {
+                                    loops += 1;
+                                }
+                                last = Some((sd, z, lab, z - a));
+                                if si == 8 {
+                                    let k = slabel[&(sd, a, z)];
+                                    *where_calls.entry((c, k.0, k.1)).or_default() += 1;
+                                }
+                            }
+                        }
+                        ev[si][4] += loops;
+                        ev[si][0] += calls;
+                        ev[si][1] += cov;
+                        ev[si][2] += total as u64;
+                        ev[si][3] = ev[si][3].max(kinds.len() as u64);
+                    }
+                    let e = depth.entry(c).or_insert_with(|| vec![[0u64; 3]; 24]);
+                    for d in 0..24usize {
+                        let (mut calls, mut cov) = (0u64, 0u64);
+                        for &(sd, a, z, inn) in &scopes {
+                            if sd == d || (inn && sd < d) {
+                                calls += 1;
+                                cov += (z - a) as u64;
+                            }
+                        }
+                        e[d][0] += calls;
+                        e[d][1] += cov;
+                        e[d][2] += total as u64;
+                    }
+                }
+                let st = walk::take();
+                let br = hk::BRANCHES.with(|x| x.borrow_mut().take()).unwrap_or_default();
+                let e = sums.entry(c).or_default();
+                e[0] += 1.0;
+                e[1] += args_ms;
+                e[2] += best;
+                e[3] += tms;
+                e[4] += st.inner_ns as f64 / 1e6;
+                e[5] += st.inner_n as f64;
+                e[6] += lits as f64;
+                for (l, x) in st.labels {
+                    let y = labels.entry(l).or_default();
+                    y.n += x.n;
+                    y.excl_ns += x.excl_ns;
+                    y.inner_n += x.inner_n;
+                    y.inner_ns += x.inner_ns;
+                }
+                for ((k, top, f), n) in br {
+                    *branches.entry((c, k, top, f)).or_default() += n;
+                }
+            }
+            println!("D1 KFLOW {block}: front {front_ms:.1} ms (1 thread, once a block)");
+            for c in &cls {
+                let Some(e) = sums.get(c) else { continue };
+                println!(
+                    "D1 KFLOW {block} {c}: {} groups | args {:.2} ms | stripped run best of {reps} {:.1} ms | timed run {:.1} ms, innermost scopes {:.1} ms in {} calls | control flow above the template calls: lo {:.1} ms (stripped - inner), hi {:.1} ms (timed - inner) | + calls x 41-47 ns = {:.1}-{:.1} ms | literal words {}",
+                    e[0],
+                    e[1],
+                    e[2],
+                    e[3],
+                    e[4],
+                    e[5],
+                    e[2] - e[4],
+                    e[3] - e[4],
+                    e[5] * 41e-6,
+                    e[5] * 47e-6,
+                    e[6]
+                );
+            }
+            for c in &cls {
+                let (Some(dv), Some(e)) = (depth.get(c), sums.get(c)) else { continue };
+                for (d, x) in dv.iter().enumerate() {
+                    if x[0] == 0 {
+                        continue;
+                    }
+                    let gap = 1.0 - x[1] as f64 / x[2].max(1) as f64;
+                    println!(
+                        "D1 KFLOW {block} {c} cut at depth {d}: template calls {} | instructions outside them {:.1} % | MODEL walk = stripped x outside share {:.1} ms + calls x 45 ns {:.1} ms = {:.1} ms",
+                        x[0],
+                        100.0 * gap,
+                        e[2] * gap,
+                        x[0] as f64 * 45e-6,
+                        e[2] * gap + x[0] as f64 * 45e-6
+                    );
+                }
+            }
+            for c in &cls {
+                let (Some(dv), Some(e)) = (bysize.get(c), sums.get(c)) else { continue };
+                for (si, x) in dv.iter().enumerate() {
+                    let gap = 1.0 - x[1] as f64 / x[2].max(1) as f64;
+                    println!(
+                        "D1 KFLOW {block} {c} templates = outermost scopes of <= {} instrs: calls {} (distinct (depth, size) in one group <= {}) | instructions outside them {:.1} % | MODEL walk = stripped x outside share {:.1} ms + calls x 45 ns {:.1} ms = {:.1} ms | with loop calls: {} calls, {:.1} ms",
+                        if SIZES[si] == usize::MAX { "inf".to_string() } else { SIZES[si].to_string() },
+                        x[0],
+                        x[3],
+                        100.0 * gap,
+                        e[2] * gap,
+                        x[0] as f64 * 45e-6,
+                        e[2] * gap + x[0] as f64 * 45e-6,
+                        x[4],
+                        e[2] * gap + x[4] as f64 * 45e-6
+                    );
+                }
+            }
+            let mut wc: Vec<_> = where_calls.iter().collect();
+            wc.sort_by(|a, b| b.1.cmp(a.1));
+            for ((c, l, p), n) in wc.iter().take(12) {
+                println!("D1 KFLOW {block} {c} calls at <= 65536 instrs: {l} under {p}: {n}");
+            }
+            // Labels: always innermost (template bodies) or not.
+            let innermost = |l: &str| labels.get(l).is_some_and(|x| x.inner_n == x.n);
+            let mut lv: Vec<_> = labels.iter().collect();
+            lv.sort_by(|a, b| b.1.excl_ns.cmp(&a.1.excl_ns));
+            for (l, x) in lv.iter().take(25) {
+                println!(
+                    "D1 KFLOW {block} scope {l}: entered {} | innermost {} ({:.2} ms) | exclusive {:.2} ms",
+                    x.n,
+                    x.inner_n,
+                    x.inner_ns as f64 / 1e6,
+                    x.excl_ns as f64 / 1e6
+                );
+            }
+            // Branches by class, kind, fired, and whether the scope on top is a template body.
+            let mut agg: HashMap<(char, &'static str, bool, bool), u64> = HashMap::new();
+            let mut where_: HashMap<(char, &'static str, bool), Vec<(&'static str, u64)>> =
+                HashMap::new();
+            for (&(c, k, top, f), &n) in &branches {
+                *agg.entry((c, k, f, innermost(top))).or_default() += n;
+                where_.entry((c, k, f)).or_default().push((top, n));
+            }
+            let mut av: Vec<_> = agg.into_iter().collect();
+            av.sort();
+            for ((c, k, f, inn), n) in av {
+                println!(
+                    "D1 KFLOW {block} {c} branch {k} {}: {n} ({})",
+                    if f { "FIRED" } else { "not fired" },
+                    if inn { "inside a template body" } else { "above the template calls" }
+                );
+            }
+            let mut wv: Vec<_> = where_.into_iter().collect();
+            wv.sort_by_key(|x| x.0);
+            for (k, mut v) in wv {
+                v.sort_by(|a, b| b.1.cmp(&a.1));
+                let s: Vec<String> = v.iter().take(6).map(|(l, n)| format!("{l}:{n}")).collect();
+                println!("D1 KFLOW {block} {} branch {} {}: by scope {}", k.0, k.1, if k.2 { "FIRED" } else { "not fired" }, s.join(" "));
+            }
+            SHAPES.with(|s| s.set(None));
+        });
     }
 }
