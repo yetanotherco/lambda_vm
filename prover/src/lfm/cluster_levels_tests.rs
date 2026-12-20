@@ -610,7 +610,7 @@ fn headers(map: &[u8], rest: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&[
         CLUSTER_COMPRESSION_FILE_VERSION,
         PROFILE.code(),
-        TIGHT_WIRE_CODE,
+        BLOCK_WIRE_CODE,
     ]);
     (map.len() as u64).put(&mut out);
     out.extend_from_slice(map);

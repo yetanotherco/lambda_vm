@@ -1529,6 +1529,9 @@ pub(crate) fn prepare_as_level_bound(
         if pre.artifacts().prep.is_bound() {
             pre.bind(bound.ok_or("a bound level is bound to a statement")?)?;
         }
+        if is_last && takes_frontier(kind) {
+            pre = pre.with_frontier()?;
+        }
         Ok(pre)
     };
     // The depth-3 guard: route 2's fixed chain wraps at level 3 only when the file is bounded
@@ -1559,6 +1562,13 @@ pub(crate) fn prepare_as_level_bound(
         check_wrap_shape(last_pre.artifacts(), p)?;
     }
     finish(last_pre)
+}
+
+/// Whether the last level of a chain of `kind` sends its trees' canonical frontiers in place of
+/// paths ([`super::wlfm::WlfmArtifacts::with_frontier`]): design B's tier chain, whose last level
+/// is the published file's proof and host-verified on its closing roots. A verifier constant.
+fn takes_frontier(kind: ChainKind) -> bool {
+    kind == ChainKind::TierClosing && !super::designb_tier::TIER_LAST_EVALUATED
 }
 
 /// Size the candidate with the final rate's stack cap. In particular,
@@ -5337,7 +5347,7 @@ pub(crate) fn tier_last_artifacts(
                 .into(),
         );
     }
-    Ok(a)
+    a.with_frontier()
 }
 
 /// PoC (design B piece 5): level 1's columns digest at `points` from the WHOLE program, paged as

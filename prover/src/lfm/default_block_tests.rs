@@ -251,6 +251,13 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         14
     };
     assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, version);
+    // A tier chain's file closes with its Merkle frontiers; every other file carries paths.
+    let wire = if cfg!(feature = "tier-key") && !cfg!(feature = "tier-eval") {
+        4
+    } else {
+        3
+    };
+    assert_eq!(super::last_level::BLOCK_WIRE_CODE, wire);
     assert_eq!(super::last_level::TIGHT_WIRE_CODE, 3);
     assert_eq!(ProofCompression::DEFAULT, ProofCompression::One);
     assert_eq!(ProofCompression::DEFAULT.code(), 1);
@@ -525,7 +532,7 @@ fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
     file.extend_from_slice(&[
         super::last_level::LAST_FILE_VERSION_COMPRESSION,
         level.code(),
-        super::last_level::TIGHT_WIRE_CODE,
+        super::last_level::BLOCK_WIRE_CODE,
     ]);
     super::last_level::put_group_point_sets(&mut file, &[Vec::new()]).expect("one empty set");
     let counts = crate::TableCounts {

@@ -266,7 +266,7 @@ pub fn pinned_poc_report(
     last_file.extend_from_slice(&[
         super::last_level::LAST_FILE_VERSION_COMPRESSION,
         compression.code(),
-        super::last_level::TIGHT_WIRE_CODE,
+        super::last_level::BLOCK_WIRE_CODE,
     ]);
     super::last_level::put_group_point_sets(&mut last_file, &[])?;
     last_file.extend_from_slice(&body);

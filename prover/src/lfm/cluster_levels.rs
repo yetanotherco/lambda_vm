@@ -14,8 +14,8 @@ use super::{
     compiler::LfmProgram,
     executor::ArenaPiece,
     last_level::{
-        CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_W, LAST_FILE_MAGIC,
-        LAST_FILE_VERSION_COMPRESSION, LastLevel, ProofCompression, TIGHT_WIRE_CODE,
+        BLOCK_WIRE_CODE, CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_W,
+        LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION, LastLevel, ProofCompression,
         compression_file, compression_file_parts, encode_wrap, put_group_point_sets,
         take_group_point_sets, wrap_stream_setting,
     },
@@ -1513,7 +1513,7 @@ fn range_compression_header(compression: ProofCompression, map: &LeafMap) -> Vec
     out.extend_from_slice(&[
         CLUSTER_COMPRESSION_FILE_VERSION,
         compression.code(),
-        TIGHT_WIRE_CODE,
+        BLOCK_WIRE_CODE,
     ]);
     let map = map.as_bytes();
     (map.len() as u64).put(&mut out);

@@ -60,7 +60,7 @@ use multilinear::mle::Mle;
 use multilinear::stacked_eval::StackedProof;
 use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
-use multilinear::whir_chain::{ArgueFormat, ChainConfig, FinalPoly};
+use multilinear::whir_chain::{ArgueFormat, ChainConfig, FinalPoly, PathForm};
 use multilinear::whir_commit::Commitment;
 use stark::lookup::{BusInteraction, Multiplicity};
 use stark::multilinear_block::{
@@ -1351,6 +1351,20 @@ pub(crate) fn closing_artifacts_from_shape(
 }
 
 impl WlfmArtifacts {
+    /// ★ These artifacts with their chain's openings authenticated by each tree's canonical
+    /// frontier ([`PathForm::Frontier`]): the last level of design B's tier chain, whose proof is
+    /// the published file's. Both sides stamp it where they build that level's artifacts
+    /// ([`super::levels::prepare_as_level_bound`], [`super::levels::tier_last_artifacts`]); it is
+    /// never read from a proof. The identity does not move: the roots, the positions and every
+    /// transcript call are the same, so the statement is.
+    pub(crate) fn with_frontier(mut self) -> Result<Self, String> {
+        if self.prep != WlfmPrep::ClosingHost {
+            return Err("only a host-verified closing level sends its trees' frontiers".into());
+        }
+        self.config.format.paths = PathForm::Frontier;
+        Ok(self)
+    }
+
     /// The levers these artifacts were built under, as the verifier re-derives
     /// the config from them ([`wlfm_config_levers`]).
     pub fn levers(&self) -> WlfmLevers {
@@ -2471,6 +2485,12 @@ pub struct WlfmPrebuild {
 }
 
 impl WlfmPrebuild {
+    /// This prebuild under [`WlfmArtifacts::with_frontier`].
+    pub(crate) fn with_frontier(mut self) -> Result<Self, String> {
+        self.artifacts = self.artifacts.with_frontier()?;
+        Ok(self)
+    }
+
     /// Share the resident columns, packs and retired tree tops between proofs.
     /// Device allocation and revival still use the current card budget.
     pub(super) fn copy_closing_prebuild(&self) -> Self {
@@ -6408,13 +6428,18 @@ fn verifier_frame_as(
         }
     }
     let shapes = artifacts.shapes(airs);
-    if wlfm_config_levers(
+    let mut config = wlfm_config_levers(
         artifacts.rate,
         &artifacts.levers(),
         artifacts.rounds,
         &shapes,
-    )? != artifacts.config
-    {
+    )?;
+    // The one word of the config that is no lever's: the caller's stamp on a tier chain's last
+    // level ([`WlfmArtifacts::with_frontier`]), which only a host-verified closing level takes.
+    if artifacts.prep == WlfmPrep::ClosingHost {
+        config.format.paths = artifacts.config.format.paths;
+    }
+    if config != artifacts.config {
         return Err("the artifacts' config is not their rate's over their shapes".into());
     }
     // The cut and the groups' layouts over what each group stacks; the

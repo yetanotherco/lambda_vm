@@ -21,7 +21,7 @@ use multilinear::gkr::{GkrProof, LayerProof};
 use multilinear::gkr_lockstep::{LockstepLayer, LockstepProof, TreeHalves};
 use multilinear::stacked_eval::StackedProof;
 use multilinear::sumcheck::{RoundProof as SumcheckRound, SumcheckProof};
-use multilinear::whir_chain::{ChainProof, ChainRound, RoundNonces, RoundOpenings};
+use multilinear::whir_chain::{ChainProof, ChainRound, PathForm, RoundNonces, RoundOpenings};
 use multilinear::whir_commit::{Commitment, CosetOpening};
 use multilinear::whir_round::{GroupedRoundProof, RoundProof};
 use stark::multilinear_table::batched::BatchedArgue;
@@ -881,6 +881,7 @@ impl TightShape {
         } else {
             None
         };
+        let frontier = config.format.paths == PathForm::Frontier;
         let mut roots = 0;
         let mut answers = 0;
         let mut groups = Vec::with_capacity(layouts.len());
@@ -896,6 +897,10 @@ impl TightShape {
                 group[0].1 += 1;
             }
             groups.push(group);
+        }
+        // The frontiers close the body, so one chain alone can own them.
+        if frontier && (prefix.is_none() || !matches!(groups.as_slice(), [g] if g.len() == 1)) {
+            return Err("a file of Merkle frontiers carries one joint chain".into());
         }
         let argues = artifacts
             .groups()
@@ -993,6 +998,14 @@ impl TightShape {
             });
         }
         Ok(rounds)
+    }
+}
+
+impl TightShape {
+    /// Whether the body carries each tree's canonical frontier ([`PathForm::Frontier`]), after
+    /// everything else and up to its end, in place of a path at each opening.
+    fn frontier(&self) -> bool {
+        self.config.format.paths == PathForm::Frontier
     }
 }
 
@@ -1188,6 +1201,8 @@ struct TightRound {
     ood_nonce: bool,
     query_nonce: bool,
     prefix: Option<TightPath>,
+    /// No opening carries a path ([`TightShape::frontier`]).
+    frontier: bool,
 }
 
 fn tight_rounds(
@@ -1230,6 +1245,7 @@ fn tight_rounds(
                 ood_nonce: successor && config.grind.ood != 0,
                 query_nonce: !tail && config.grind.query != 0,
                 prefix: None,
+                frontier: config.format.paths == PathForm::Frontier,
             })
         })
         .collect()
@@ -1260,17 +1276,21 @@ fn take_exact<T: Wire>(r: &mut Reader<'_>, n: usize) -> Result<Vec<T>, String> {
 }
 
 /// The path owner is the first opening of each tree in each WHIR round.
-/// Path dimensions are independent of the sampled query indices.
+/// Path dimensions are independent of the sampled query indices. `None`: no path here, the
+/// chain's frontiers close the body ([`encode_tight_parts`] checks that no other path is there).
 fn put_open<T: math::field::traits::IsField>(
     opening: &CosetOpening<T>,
     values: usize,
-    siblings: usize,
+    siblings: Option<usize>,
     out: &mut Out,
 ) -> Result<(), String>
 where
     FieldElement<T>: Wire,
 {
     part!(out, open_values, put_exact(&opening.values, values, out))?;
+    let Some(siblings) = siblings else {
+        return Ok(());
+    };
     expect_size("Merkle path", opening.proof.merkle_path.len(), siblings)?;
     if siblings > 0 {
         out.path_len = Some(siblings);
@@ -1283,12 +1303,13 @@ where
 fn take_open<T: math::field::traits::IsField>(
     r: &mut Reader<'_>,
     values: usize,
-    siblings: usize,
+    siblings: Option<usize>,
 ) -> Result<CosetOpening<T>, String>
 where
     FieldElement<T>: Wire,
 {
     let values = take_exact(r, values)?;
+    let siblings = siblings.unwrap_or(0);
     let proof = if siblings == 0 {
         crypto::merkle_tree::proof::Proof {
             merkle_path: Vec::new(),
@@ -1311,8 +1332,13 @@ impl TightRound {
         }
     }
 
-    fn path(&self, query: usize) -> usize {
-        self.main_path().len(query)
+    /// The siblings the opening of `query` carries; `None` under the frontier.
+    fn path(&self, query: usize) -> Option<usize> {
+        self.path_of(self.main_path(), query)
+    }
+
+    fn path_of(&self, path: TightPath, query: usize) -> Option<usize> {
+        (!self.frontier).then(|| path.len(query))
     }
 
     fn put_blocks<T: math::field::traits::IsField>(
@@ -1387,7 +1413,7 @@ impl TightRound {
                     return Err("a joint terminal needs one opening from each root".into());
                 };
                 put_open(main, self.block * (width - 1), self.path(query), out)?;
-                put_open(fixed, self.block, prefix.len(query), out)?;
+                put_open(fixed, self.block, self.path_of(prefix, query), out)?;
             }
             return Ok(());
         }
@@ -1414,7 +1440,7 @@ impl TightRound {
                 self.put_blocks(&p.current, 1, out)?;
                 if self.final_poly != 0 {
                     expect_size("final polynomial", p.next.len(), 1)?;
-                    put_open(&p.next[0], self.final_poly, 0, out)?;
+                    put_open(&p.next[0], self.final_poly, Some(0), out)?;
                 } else {
                     expect_size("successor openings", p.next.len(), 0)?;
                 }
@@ -1455,7 +1481,7 @@ impl TightRound {
                         .map(|q| {
                             Ok(vec![
                                 take_open(r, self.block * (width - 1), self.path(q))?,
-                                take_open(r, self.block, prefix.len(q))?,
+                                take_open(r, self.block, self.path_of(prefix, q))?,
                             ])
                         })
                         .collect::<Result<_, String>>()?,
@@ -1483,7 +1509,7 @@ impl TightRound {
             (false, _, _) => RoundOpenings::Extension(RoundProof {
                 current: self.take_blocks(r, 1)?,
                 next: (self.final_poly != 0)
-                    .then(|| take_open(r, self.final_poly, 0))
+                    .then(|| take_open(r, self.final_poly, Some(0)))
                     .transpose()?
                     .into_iter()
                     .collect(),
@@ -1571,6 +1597,20 @@ pub(crate) fn encode_tight_parts(
         answers,
         put_exact(&proof.commit_ood, shape.answers, &mut out)
     )?;
+    if shape.frontier() {
+        // Last, and with no count: where the body ends the nodes end, and the verifier takes
+        // exactly the ones its own positions need.
+        let [group] = proof.proof.columns.as_slice() else {
+            return Err("a file of Merkle frontiers carries one chain".into());
+        };
+        let [chain] = group.polys.as_slice() else {
+            return Err("a file of Merkle frontiers carries one chain".into());
+        };
+        let nodes = chain.frontier().map_err(|e| e.to_string())?;
+        part!(out, merkle, put_exact(nodes, nodes.len(), &mut out))?;
+        out.acc.merkle_slots += nodes.len();
+        out.acc.merkle_new += nodes.len();
+    }
     let acc = out.acc;
     Ok((out.into_bytes(), acc))
 }
@@ -1581,6 +1621,11 @@ pub(crate) fn encode_tight_parts(
 /// `varint_len(new_total - 1)` B. Nonces 10 B; sparse values and factor vectors all nonzero / dense.
 /// `state_words` is the tight state range's length; the claim reductions are charged at the
 /// layouts' sizes ([`reduce_proof_bytes`]), which an honest proof meets exactly.
+///
+/// Merkle bytes are charged as paths to the caps whatever the shape's [`PathForm`]. It bounds a
+/// frontier too (at most one node a query and level, and fewer above a cap than the cap holds), and
+/// the recut rule of the last level ([`super::designb_tier::last_recut`]) is stated over this
+/// price: charging frontiers less would move the rule, and with it the release's tier files.
 pub(crate) fn tight_bytes_max(
     shape: &TightShape,
     state_words: usize,
@@ -1958,7 +2003,7 @@ pub(crate) fn decode_tight(
         .collect();
     let roots = take_exact(&mut r, shape.roots)?;
     let joint = shape.config.format.round0 == Round0Trees::One;
-    let columns = shape
+    let mut columns = shape
         .groups
         .iter()
         .map(|group| {
@@ -1979,13 +2024,31 @@ pub(crate) fn decode_tight(
                 .collect::<Result<_, String>>()?;
             Ok(StackedProof { polys })
         })
-        .collect::<Result<_, String>>()?;
+        .collect::<Result<Vec<StackedProof<F, E>>, String>>()?;
     let argues = shape
         .argues
         .iter()
         .map(|shape| shape.take(&mut r))
         .collect::<Result<_, _>>()?;
     let commit_ood = take_exact(&mut r, shape.answers)?;
+    if shape.frontier() {
+        #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+        FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
+        // Every byte left is a node, so nothing is allocated past the file's own size; how many
+        // the chain's positions need is the verifier's to say.
+        let left = r.left();
+        if !left.is_multiple_of(NODE_BYTES) {
+            return Err(format!(
+                "a Merkle frontier of {left} bytes is not whole nodes"
+            ));
+        }
+        let nodes = take_exact(&mut r, left / NODE_BYTES)?;
+        (columns.iter_mut().flat_map(|group| &mut group.polys))
+            .next()
+            .ok_or("a Merkle frontier without a chain")?
+            .set_frontier(nodes)
+            .map_err(|e| e.to_string())?;
+    }
     r.finish()?;
     Ok(WlfmProof {
         proof: MultiProof {

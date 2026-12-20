@@ -21,9 +21,9 @@
 //! wrap profiles (a larger block), or their tier rule is never read.
 
 use super::last_level::{
-    CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_W, GroupPointSets,
-    LAST_FILE_HEADER, LAST_FILE_VERSION_COMPRESSION, ProofCompression, put_group_point_sets,
-    take_group_point_sets,
+    CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_W, FRONTIER_WIRE_CODE,
+    GroupPointSets, LAST_FILE_HEADER, LAST_FILE_VERSION_COMPRESSION, ProofCompression,
+    put_group_point_sets, take_group_point_sets,
 };
 use super::levels::{LevelStop, MAX_LEVELS};
 use super::levels_file::BlockLevelsFile;
@@ -107,7 +107,8 @@ impl Parts {
     }
 
     /// [`Self::verify`] on the honest file; returns where its first Merkle path
-    /// with siblings starts in the final proof.
+    /// with siblings starts in the final proof (its frontier, in a file that
+    /// closes with one).
     pub(crate) fn control(&self, elf: &[u8], key: KeyMode<'_>) -> usize {
         take_first_tight_path_offset();
         self.verify(elf, key).expect("the honest file");
@@ -165,6 +166,58 @@ pub(crate) fn sibling_made_a_reference(parts: &Parts, path: usize) -> Tamper {
         file,
         check: Some("reference to sibling"),
     }
+}
+
+/// The last proof's Merkle frontier, from `at` to the end of the file, tampered
+/// with: a node changed, the first and the last one missing, one too many at the
+/// end and in the middle, two exchanged, and a byte cut off. All but the cut byte
+/// decode (no count is sent), so the openings must refuse them.
+pub(crate) fn changed_frontier(parts: &Parts, at: usize) -> Vec<Tamper> {
+    const NODE: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+    let nodes = (parts.wire.len() - at) / NODE;
+    assert_eq!(at + nodes * NODE, parts.wire.len(), "whole nodes");
+    assert!(nodes > 64, "{nodes} nodes");
+    let (root, left) = ("FrontierRejected", "FrontierLeftover");
+    let tamper = |name: &str, check, edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut file = parts.clone();
+        edit(&mut file.wire);
+        assert_ne!(file.wire, parts.wire, "{name}");
+        Tamper {
+            name: name.into(),
+            file,
+            check: Some(check),
+        }
+    };
+    let (middle, end) = (at + nodes / 2 * NODE, parts.wire.len());
+    vec![
+        tamper("the first frontier node changed", root, &|w| w[at + 8] ^= 1),
+        tamper("a frontier node changed", root, &|w| w[middle] ^= 1),
+        tamper("the last frontier node changed", root, &|w| w[end - 1] ^= 1),
+        tamper("the first frontier node missing", root, &|w| {
+            w.drain(at..at + NODE);
+        }),
+        tamper("the last frontier node missing", root, &|w| {
+            w.truncate(end - NODE);
+        }),
+        tamper("a frontier node too many at the end", left, &|w| {
+            w.extend_from_within(end - NODE..);
+        }),
+        tamper("a frontier node too many", root, &|w| {
+            let node = w[at..at + NODE].to_vec();
+            w.splice(middle..middle, node);
+        }),
+        tamper("two frontier nodes exchanged", root, &|w| {
+            let (a, b) = w.split_at_mut(middle + NODE);
+            a[middle..].swap_with_slice(&mut b[..NODE]);
+        }),
+        tamper(
+            "a byte of the frontier missing",
+            "is not whole nodes",
+            &|w| {
+                w.pop();
+            },
+        ),
+    ]
 }
 
 /// One coordinate of point set `set`'s first group changed.
@@ -352,13 +405,19 @@ fn every_tamper_is_refused(
         parts.level,
         parts.points.len()
     );
-    let mut tampers = vec![
-        changed_sibling(&parts, path),
-        sibling_made_a_reference(&parts, path),
+    let mut tampers = if parts.header[6] == FRONTIER_WIRE_CODE {
+        changed_frontier(&parts, path)
+    } else {
+        vec![
+            changed_sibling(&parts, path),
+            sibling_made_a_reference(&parts, path),
+        ]
+    };
+    tampers.extend([
         duplicated_set(&parts, count[0]),
         dropped_set(&parts, count[1]),
         empty_map(&parts),
-    ];
+    ]);
     tampers.extend((0..parts.points.len()).map(|set| changed_point(&parts, set)));
     tampers.extend(exchanged_points(&parts));
     if range {

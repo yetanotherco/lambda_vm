@@ -566,43 +566,48 @@ mod tests {
         let tiers = "canonical tier rule";
         let change_u = "design B change U";
         let recut = "before its last level's tables were recut";
+        let paths = "before each tree's canonical frontier";
         let (own, others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             let glue = "before the K / C groups' closed items";
             (
-                28,
+                33,
                 &[
                     (14, tiers),
                     (15, change_u),
                     (21, recut),
                     (22, glue),
                     (23, recut),
-                    (27, order),
+                    (27, paths),
+                    (28, paths),
+                    (32, order),
                 ],
             )
         } else if cfg!(feature = "tier-key") {
             let order = "paged in page order version 3";
             let glue = "before the K / C groups' closed items";
             (
-                27,
+                32,
                 &[
                     (14, tiers),
                     (15, change_u),
                     (21, recut),
                     (22, glue),
                     (23, recut),
-                    (28, order),
+                    (27, paths),
+                    (28, paths),
+                    (33, order),
                 ],
             )
         } else if cfg!(feature = "canon-tiers") {
-            (15, &[(14, tiers), (21, recut), (27, change_u)])
+            (15, &[(14, tiers), (21, recut), (28, paths), (32, change_u)])
         } else {
             (14, &[(15, tiers)])
         };
         let (range_own, range_others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             (
-                0x9e,
+                0xa1,
                 &[
                     (0x88, tiers),
                     (0x89, change_u),
@@ -610,13 +615,18 @@ mod tests {
                     (0x98, recut),
                     (0x99, recut),
                     (0x9a, recut),
-                    (0x9b, order),
+                    (0x9b, paths),
+                    (0x9d, paths),
+                    (0x9e, paths),
+                    (0x9f, paths),
+                    (0xa0, order),
+                    (0xa2, order),
                 ],
             )
         } else if cfg!(feature = "tier-key") {
             let order = "paged in page order version 3";
             (
-                0x9b,
+                0xa0,
                 &[
                     (0x88, tiers),
                     (0x89, change_u),
@@ -624,11 +634,24 @@ mod tests {
                     (0x98, recut),
                     (0x99, recut),
                     (0x9a, recut),
-                    (0x9e, order),
+                    (0x9b, paths),
+                    (0x9d, paths),
+                    (0x9e, paths),
+                    (0x9f, paths),
+                    (0xa1, order),
+                    (0xa3, order),
                 ],
             )
         } else if cfg!(feature = "canon-tiers") {
-            (0x89, &[(0x88, tiers), (0x95, recut), (0x9b, change_u)])
+            (
+                0x89,
+                &[
+                    (0x88, tiers),
+                    (0x95, recut),
+                    (0x9e, paths),
+                    (0xa0, change_u),
+                ],
+            )
         } else {
             (0x88, &[(0x89, tiers)])
         };
@@ -1092,8 +1115,9 @@ mod tests {
     #[test]
     fn the_fixed_file_round_trips_and_the_two_readers_refuse_each_others_files() {
         use super::super::last_level::{
-            FIXED_FILE_VERSION, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION, TIGHT_WIRE_CODE,
-            compression_file_parts, fixed_file, fixed_file_body, put_group_point_sets, test_fixed,
+            BLOCK_WIRE_CODE, FIXED_FILE_VERSION, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION,
+            TIGHT_WIRE_CODE, compression_file_parts, fixed_file, fixed_file_body,
+            put_group_point_sets, test_fixed,
         };
         use super::{FILE_MAGIC, ProofCompression};
         let c = ProofCompression::Two;
@@ -1164,7 +1188,7 @@ mod tests {
         .unwrap();
         assert!(BlockLevelsFile::from_fixed_published(&today, None).is_err());
         let mut poc_inner = LAST_FILE_MAGIC.to_vec();
-        poc_inner.extend_from_slice(&[LAST_FILE_VERSION_COMPRESSION, c.code(), TIGHT_WIRE_CODE]);
+        poc_inner.extend_from_slice(&[LAST_FILE_VERSION_COMPRESSION, c.code(), BLOCK_WIRE_CODE]);
         put_group_point_sets(&mut poc_inner, &[]).unwrap();
         poc_inner.extend_from_slice(&body);
         let poc = BlockLevelsFile {

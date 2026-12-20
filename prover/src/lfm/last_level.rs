@@ -679,10 +679,11 @@ pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_KEY {
 /// [`LAST_FILE_VERSION_COMPRESSION`] under design B change U (feature `tier-key`,
 /// [`super::designb_tier`]): level 1's identity a published word, levels 2 on closing levels from
 /// the release's tier file, one point set. A build with and a build without the change refuse
-/// each other's file by name ([`earlier_format_refusal`]). 27 since the last level's lean tables are
-/// recut ([`super::designb_tier::last_recut`]; 21 was change U in page order version 2 before the
-/// recut, 20 in page order version 1).
-pub const LAST_FILE_VERSION_TIER_KEY: u8 = 27;
+/// each other's file by name ([`earlier_format_refusal`]). 32 since the last proof carries its
+/// trees' canonical Merkle frontiers ([`FRONTIER_WIRE_CODE`]; 27 was the recut last level's with a
+/// path an opening, [`LAST_FILE_VERSIONS_BEFORE_FRONTIER`], 21 change U in page order version 2
+/// before the recut, 20 in page order version 1).
+pub const LAST_FILE_VERSION_TIER_KEY: u8 = 32;
 
 /// Whether this build pages level 1 in layout v3 (feature `designb-v3`,
 /// [`super::designb_host::L1_ORDER_VERSION`] 3).
@@ -691,10 +692,24 @@ const DESIGNB_V3: bool = cfg!(feature = "designb-v3");
 /// [`LAST_FILE_VERSION_TIER_KEY`] under design B layout v3 (feature `designb-v3`): level 1 in
 /// page order version 3 (its items: a group's piece calls by template, a K / C group's release
 /// macro's closed items, [`super::designb_host::sched2::kcclose`]). A build with and a build
-/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 28 since the
-/// last level's lean tables are recut (23: before the recut; 22: every K / C leaf glue, before the
-/// K / C groups' closed items changed the page order).
-pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 28;
+/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 33 since the
+/// last proof carries Merkle frontiers (28: the recut last level with paths; 23: before the recut;
+/// 22: every K / C leaf glue, before the K / C groups' closed items changed the page order).
+pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 33;
+
+/// The retired versions of change U's files whose last proof carries a path at each opening: one
+/// card in page order version 2 (27) and layout v3 (28), the range files (0x9b, 0x9e) and design
+/// W's (0x9d, 0x9f). The same statement and the same chain, each tree's nodes sent otherwise. No
+/// reader reads them; they are refused at the header by name ([`earlier_format_refusal`]) and
+/// named so no new file takes their numbers.
+pub const LAST_FILE_VERSIONS_BEFORE_FRONTIER: [u8; 6] = [
+    27,
+    28,
+    CLUSTER_FILE_VERSIONS | 27,
+    CLUSTER_FILE_VERSIONS | 29,
+    CLUSTER_FILE_VERSIONS | 30,
+    CLUSTER_FILE_VERSIONS | 31,
+];
 
 /// The retired versions of change U's files before the last level's recut
 /// ([`super::designb_tier::last_recut`]): one card in page order version 2 (21) and layout v3 (23),
@@ -871,15 +886,15 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
         8
     };
 
-/// [`CLUSTER_COMPRESSION_FILE_VERSION`] under design B layout v3 (0x9e; 0x99
-/// before the last level's recut): every range leaf in page
+/// [`CLUSTER_COMPRESSION_FILE_VERSION`] under design B layout v3 (0xa1; 0x9e before the Merkle
+/// frontiers, 0x99 before the last level's recut): every range leaf in page
 /// order version 3, as [`LAST_FILE_VERSION_DESIGNB_V3`]'s level 1. Builds with and without layout v3
 /// refuse each other's file by name ([`earlier_format_refusal`]).
-const CLUSTER_DESIGNB_V3: u8 = 30;
+const CLUSTER_DESIGNB_V3: u8 = 33;
 
-/// [`CLUSTER_COMPRESSION_FILE_VERSION_W`] in page order version 2 (0x9d) and in version 3 (0x9f);
-/// 0x98 and 0x9a before the last level's recut.
-const CLUSTER_W_ORDERS: [u8; 2] = [CLUSTER_FILE_VERSIONS | 29, CLUSTER_FILE_VERSIONS | 31];
+/// [`CLUSTER_COMPRESSION_FILE_VERSION_W`] in page order version 2 (0xa2) and in version 3 (0xa3);
+/// 0x9d and 0x9f before the Merkle frontiers, 0x98 and 0x9a before the last level's recut.
+const CLUSTER_W_ORDERS: [u8; 2] = [CLUSTER_FILE_VERSIONS | 34, CLUSTER_FILE_VERSIONS | 35];
 
 /// The two-card files of the tier-key build on the other side of layout v3: change U's, design W's.
 const CLUSTER_FILE_VERSIONS_OTHER_ORDER: [u8; 2] = if DESIGNB_V3 {
@@ -995,6 +1010,13 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    if LAST_FILE_VERSIONS_BEFORE_FRONTIER.contains(&version) {
+        return Some(format!(
+            "block proof version {version:#x}: a design B change U file whose last proof carries \
+             a Merkle path at each opening (before each tree's canonical frontier); verify it \
+             with the release that made it"
+        ));
+    }
     if LAST_FILE_VERSIONS_BEFORE_RECUT.contains(&version) {
         return Some(format!(
             "block proof version {version:#x}: a design B change U file made before its last \
@@ -1252,7 +1274,22 @@ fn tight_points_require_the_longest_backward_prefix() {
     assert!(take_group_point_sets(&invalid, 1, 1).is_err());
 }
 
+/// The tight last proof with a Merkle path at each opening, repeated nodes by reference: the
+/// files of a build without the tier key, and route 2's fixed files in every build.
 pub(crate) const TIGHT_WIRE_CODE: u8 = 3;
+
+/// The tight last proof with each tree's canonical Merkle frontier at its end
+/// ([`multilinear::whir_chain::PathForm::Frontier`]).
+pub(crate) const FRONTIER_WIRE_CODE: u8 = 4;
+
+/// The wire code of this build's ordinary and range files: frontiers where the last level is a
+/// tier chain's ([`super::levels`]'s `takes_frontier`).
+pub(crate) const BLOCK_WIRE_CODE: u8 =
+    if super::designb_tier::TIER_KEY && !super::designb_tier::TIER_LAST_EVALUATED {
+        FRONTIER_WIRE_CODE
+    } else {
+        TIGHT_WIRE_CODE
+    };
 
 pub(crate) fn compression_file(
     run: &super::levels::LevelsRun,
@@ -1278,7 +1315,7 @@ pub(crate) fn compression_file(
     file.extend_from_slice(&[
         LAST_FILE_VERSION_COMPRESSION,
         compression.code(),
-        TIGHT_WIRE_CODE,
+        BLOCK_WIRE_CODE,
     ]);
     put_group_point_sets(&mut file, &points)?;
     let final_level = &run.levels.last().ok_or("no final level")?.build.artifacts;
@@ -1475,8 +1512,16 @@ pub(crate) fn compression_file_parts(
             "LVLF compression level {actual}, expected {expected}"
         ));
     }
-    if header[6] != TIGHT_WIRE_CODE {
-        return Err(format!("LVLF wire code {}, expected tight (3)", header[6]));
+    let wire = if is_fixed_inner_version(version) {
+        TIGHT_WIRE_CODE
+    } else {
+        BLOCK_WIRE_CODE
+    };
+    if header[6] != wire {
+        return Err(format!(
+            "LVLF wire code {}, expected tight ({wire})",
+            header[6]
+        ));
     }
     Ok(rest)
 }
@@ -1535,11 +1580,11 @@ mod order_version_tests {
             refusal.contains(&format!("page order version {other_order}")),
             "{refusal}"
         );
-        // Two cards: change U's file (0x9b / 0x9e) and design W's (0x9d / 0x9f), the same way.
+        // Two cards: change U's file (0xa0 / 0xa1) and design W's (0xa2 / 0xa3), the same way.
         let (own, other) = if DESIGNB_V3 {
-            ([0x9e, 0x9f], [0x9b, 0x9d])
+            ([0xa1, 0xa3], [0xa0, 0xa2])
         } else {
-            ([0x9b, 0x9d], [0x9e, 0x9f])
+            ([0xa0, 0xa2], [0xa1, 0xa3])
         };
         assert_eq!(
             own,
@@ -1560,7 +1605,7 @@ mod order_version_tests {
             );
         }
         // Layout v3's file with every K / C leaf glue (22) is refused by both builds by name.
-        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 28);
+        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 33);
         let refusal = earlier_format_refusal(LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE)
             .expect("the glue K / C file is refused");
         assert!(refusal.contains("every K / C leaf glue"), "{refusal}");

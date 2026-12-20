@@ -2430,7 +2430,7 @@ fn kept_prepared_roots_miss_on_each_changed_input() {
 #[test]
 fn kept_prepared_roots_ignore_an_invalid_proof() {
     use super::super::last_level::{
-        LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION, ProofCompression, TIGHT_WIRE_CODE,
+        BLOCK_WIRE_CODE, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION, ProofCompression,
         put_group_point_sets,
     };
     use super::{KEEP_ROOTS_FOR_TEST, kept_roots_for_test};
@@ -2441,7 +2441,7 @@ fn kept_prepared_roots_ignore_an_invalid_proof() {
     file.extend_from_slice(&[
         LAST_FILE_VERSION_COMPRESSION,
         compression.code(),
-        TIGHT_WIRE_CODE,
+        BLOCK_WIRE_CODE,
     ]);
     put_group_point_sets(&mut file, &[Vec::new()]).expect("an empty point set");
 
