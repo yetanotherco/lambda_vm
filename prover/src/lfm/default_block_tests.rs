@@ -1622,9 +1622,9 @@ const OLD_VERSION_2: &str = match super::last_level::LAST_FILE_VERSION_COMPRESSI
     14 => "LVLF version 2, expected version 14",
     15 => "LVLF version 2, expected version 15",
     32 => "LVLF version 2, expected version 32",
-    33 => "LVLF version 2, expected version 33",
+    44 => "LVLF version 2, expected version 44",
     36 => "LVLF version 2, expected version 36",
-    37 => "LVLF version 2, expected version 37",
+    46 => "LVLF version 2, expected version 46",
     _ => panic!("a new file version: say here what its reader answers"),
 };
 
