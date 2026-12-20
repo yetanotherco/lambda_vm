@@ -511,7 +511,8 @@ fn main() {
             // <i/n> [W list]`: every entry of index i mod n of a tier file (one card's, a range file,
             // or design W's range file with its W list) rebuilt under this build's chain rule from its
             // key, anchored on the proof's statement (any version): <out dir>/e<index>.tiers each
-            // (kept when it exists). Only the last level may move.
+            // (one that exists is kept if its rule and key are the entry's, refused otherwise). Only
+            // the last level may move.
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
                 &std::fs::read(&args[2]).expect("the verifier key reads"),
             )
@@ -539,6 +540,14 @@ fn main() {
             for index in (i..entries).step_by(n.max(1)) {
                 let path = dir.join(format!("e{index}.tiers"));
                 if path.exists() {
+                    let done = std::fs::read(&path).expect("the leftover reads");
+                    match builder.check_rebuilt(&file, index, w_list.as_deref(), &done) {
+                        Ok(line) => println!("LEFTOVER {index} {line} (its roots not built again)"),
+                        Err(e) => {
+                            failed += 1;
+                            println!("TIERREBUILD {index} ERROR {e}");
+                        }
+                    }
                     continue;
                 }
                 let t = std::time::Instant::now();
@@ -970,12 +979,15 @@ fn main() {
             );
         }
         Some("tiermerge") => {
-            // `lean_plan tiermerge <out> <in>...`: one tier file of shards' files.
-            let files: Vec<Vec<u8>> = args[3..]
+            // `lean_plan tiermerge <out> <old file|new> <in>...`: one tier file of shards' files. Of
+            // a rebuild (`tierrebuild`): the old file, whose keys the merged one must have, every
+            // one and no other; `new`: the shards of a first build.
+            let old = (args[3] != "new").then(|| std::fs::read(&args[3]).expect("the old file"));
+            let files: Vec<Vec<u8>> = args[4..]
                 .iter()
                 .map(|p| std::fs::read(p).expect("a tier file reads"))
                 .collect();
-            let (out, n) = lean_plan::merge_tier_files(&files).expect("the merge");
+            let (out, n) = lean_plan::merge_tier_files(&files, old.as_deref()).expect("the merge");
             std::fs::write(&args[2], &out).expect("the merged file writes");
             println!(
                 "SUMMARY tiermerge entries {n} bytes {} blake3 {}",

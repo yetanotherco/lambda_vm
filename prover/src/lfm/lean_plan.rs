@@ -2075,18 +2075,45 @@ impl TierBuilder {
     ) -> Result<(String, Vec<u8>), String> {
         use crate::lfm::cluster_levels as cl;
         use crate::lfm::designb_tier::TierFile;
+        recuts_last_levels()?;
         let plan = self
             .anchor
             .as_ref()
             .ok_or("no anchor: no plan for the tier")?;
+        let list = w_list.map(cl::WList::from_bytes).transpose()?;
         let file = TierFile::from_bytes(bytes)?;
         let old = file.entries.get(index).ok_or("no such tier entry")?;
-        let (stop, last) = (self.compression.stop(), self.compression.last());
-        let list = w_list.map(cl::WList::from_bytes).transpose()?;
         let bits = cl::WPlanBits::of(plan);
+        let (rule, leaves) = self.rebuilt_rule(&file, list.as_ref(), &bits)?;
+        let new = match &list {
+            Some(list) => {
+                w_release_reads_no_list()?;
+                cl::set_w_release();
+                cl::w_range_entry_of_list(&bits, old, list, leaves, self.compression)?
+            }
+            None if file.first == 2 => {
+                cl::range_tier_entry_of_shape(plan, old, leaves, self.compression)?
+            }
+            None => super::super::levels::tier_entry_of_shape(plan, old, self.compression)?,
+        };
+        let line = moves_only_the_last_cut(old, &new).map_err(|e| format!("entry {index}: {e}"))?;
+        let file = TierFile::new_at(file.first, rule, vec![new])?;
+        Ok((line, file.to_bytes()))
+    }
+
+    /// The rule a rebuild of `file` writes, and its leaf count (1: one card): this build's, which
+    /// the file must state with or without the last level's recut.
+    fn rebuilt_rule(
+        &self,
+        file: &crate::lfm::designb_tier::TierFile,
+        list: Option<&crate::lfm::cluster_levels::WList>,
+        bits: &crate::lfm::cluster_levels::WPlanBits,
+    ) -> Result<(Vec<u8>, usize), String> {
+        use crate::lfm::designb_tier::TierFile;
+        let (stop, last) = (self.compression.stop(), self.compression.last());
         // The rule a range file of `n` leaves states. The leaf count is read back from it.
-        let range_rule = |n: usize| match &list {
-            Some(list) => cl::w_rule(stop, last, n, &list.digest(), &bits),
+        let range_rule = |n: usize| match list {
+            Some(list) => crate::lfm::cluster_levels::w_rule(stop, last, n, &list.digest(), bits),
             None => TierFile::range_rule(stop, last, n),
         };
         let is = |rule: &[u8]| TierFile::is_rule_or_before_recut(&file.rule, rule);
@@ -2102,54 +2129,44 @@ impl TierBuilder {
             "the tier file's rule is not this build's, with or without the last level's recut: \
              refused",
         )?;
-        let new = match &list {
-            Some(list) => {
-                w_release_reads_no_list()?;
-                cl::set_w_release();
-                cl::w_range_entry_of_list(&bits, old, list, leaves, self.compression)?
-            }
-            None if file.first == 2 => {
-                cl::range_tier_entry_of_shape(plan, old, leaves, self.compression)?
-            }
-            None => super::super::levels::tier_entry_of_shape(plan, old, self.compression)?,
+        Ok((rule, leaves))
+    }
+
+    /// A one-entry file `done` an earlier run of [`Self::rebuild_entry`] left for entry `index` of
+    /// tier file `bytes`: refused unless it states the rule a rebuild writes now and that entry's
+    /// key, and moves nothing but the cut of its last level. Its roots are not built again: only
+    /// the run that wrote it held them to the old entry.
+    pub fn check_rebuilt(
+        &self,
+        bytes: &[u8],
+        index: usize,
+        w_list: Option<&[u8]>,
+        done: &[u8],
+    ) -> Result<String, String> {
+        use crate::lfm::cluster_levels as cl;
+        use crate::lfm::designb_tier::TierFile;
+        recuts_last_levels()?;
+        let plan = self
+            .anchor
+            .as_ref()
+            .ok_or("no anchor: no plan for the tier")?;
+        let list = w_list.map(cl::WList::from_bytes).transpose()?;
+        let file = TierFile::from_bytes(bytes)?;
+        let old = file.entries.get(index).ok_or("no such tier entry")?;
+        let (rule, _) = self.rebuilt_rule(&file, list.as_ref(), &cl::WPlanBits::of(plan))?;
+        let done = TierFile::from_bytes(done)?;
+        let [new] = &done.entries[..] else {
+            return Err(format!(
+                "entry {index}: a leftover of {} entries: refused",
+                done.entries.len()
+            ));
         };
-        let below =
-            |e: &crate::lfm::designb_tier::TierEntry| e.upper_ids[..e.upper_ids.len() - 1].to_vec();
-        let rows = |l: &[u32]| l.iter().map(|&n| u64::from(n)).sum::<u64>();
-        if new.last == old.last && new != *old {
+        if done.first != file.first || done.rule != rule {
             return Err(format!(
-                "entry {index}: kept in its shape with another root or identity"
+                "entry {index}: a leftover of another rule: refused"
             ));
         }
-        if new.l1 != old.l1
-            || new.levels != old.levels
-            || below(&new) != below(old)
-            || new.last.lfm_chunks != old.last.lfm_chunks
-            || new.last.rounds != old.last.rounds
-            || new
-                .last
-                .b3l
-                .iter()
-                .zip(&old.last.b3l)
-                .any(|(n, o)| rows(n) < rows(o))
-        {
-            return Err(format!(
-                "entry {index}: the rebuild moves more than the last level's lean tables"
-            ));
-        }
-        let line = format!(
-            "levels {} last {} lean {:?} -> {:?}",
-            new.levels,
-            if new.last == old.last {
-                "kept"
-            } else {
-                "recut"
-            },
-            old.last.b3l,
-            new.last.b3l
-        );
-        let file = TierFile::new_at(file.first, rule, vec![new])?;
-        Ok((line, file.to_bytes()))
+        moves_only_the_last_cut(old, new).map_err(|e| format!("entry {index}: a leftover: {e}"))
     }
 
     /// Rows `c`'s level-1 tier on the anchor under the release tier file (`LAMBDA_DESIGNB_TIERS`):
@@ -2200,6 +2217,60 @@ impl TierBuilder {
         )?
         .to_bytes())
     }
+}
+
+/// Refuses a tier-eval build by name: its entries state the level below an evaluated last level and
+/// it recuts none, so a tier file has nothing to rebuild there.
+#[cfg(not(feature = "blake2b-320"))]
+fn recuts_last_levels() -> Result<(), String> {
+    if crate::lfm::designb_tier::TIER_LAST_EVALUATED {
+        return Err(
+            "a tier-eval build recuts no last level, so it rebuilds no tier file: refused".into(),
+        );
+    }
+    Ok(())
+}
+
+/// What a rebuild did to entry `old`'s last level, `new` being the rebuilt entry; refused where it
+/// has another key or moves more than the cut of the last level's lean tables.
+#[cfg(not(feature = "blake2b-320"))]
+fn moves_only_the_last_cut(
+    old: &crate::lfm::designb_tier::TierEntry,
+    new: &crate::lfm::designb_tier::TierEntry,
+) -> Result<String, String> {
+    fn below(
+        e: &crate::lfm::designb_tier::TierEntry,
+    ) -> Option<&[multilinear::whir_commit::Commitment]> {
+        e.upper_ids.split_last().map(|(_, below)| below)
+    }
+    let rows = |l: &[u32]| l.iter().map(|&n| u64::from(n)).sum::<u64>();
+    if new.l1 != old.l1 {
+        return Err("another entry's key: refused".into());
+    }
+    let kept = new.last == old.last;
+    if kept && new != old {
+        return Err("kept in its shape with another root or identity: refused".into());
+    }
+    if new.levels != old.levels
+        || below(new) != below(old)
+        || new.last.lfm_chunks != old.last.lfm_chunks
+        || new.last.rounds != old.last.rounds
+        || new
+            .last
+            .b3l
+            .iter()
+            .zip(&old.last.b3l)
+            .any(|(n, o)| rows(n) < rows(o))
+    {
+        return Err("the rebuild moves more than the last level's lean tables: refused".into());
+    }
+    Ok(format!(
+        "levels {} last {} lean {:?} -> {:?}",
+        new.levels,
+        if kept { "kept" } else { "recut" },
+        old.last.b3l,
+        new.last.b3l
+    ))
 }
 
 /// Refusal tests of design B change U: `file` with `statement`'s tier entry changed by `mode`
@@ -2898,9 +2969,11 @@ pub fn range_tier_tamper(
 }
 
 /// Merges tier files built in shards: one entry a tier, a tier built twice must have the same
-/// chain (a check of the builds), the same chain rule in every file.
+/// chain (a check of the builds), the same chain rule in every file. With `old`, the file the
+/// shards rebuild ([`TierBuilder::rebuild_entry`]): the merged file must have that file's keys,
+/// every one and no other.
 #[cfg(not(feature = "blake2b-320"))]
-pub fn merge_tier_files(files: &[Vec<u8>]) -> Result<(Vec<u8>, usize), String> {
+pub fn merge_tier_files(files: &[Vec<u8>], old: Option<&[u8]>) -> Result<(Vec<u8>, usize), String> {
     use crate::lfm::designb_tier::TierFile;
     let mut rule = None;
     let mut entries = Vec::new();
@@ -2922,6 +2995,22 @@ pub fn merge_tier_files(files: &[Vec<u8>]) -> Result<(Vec<u8>, usize), String> {
         .unwrap_or(1);
     let f = TierFile::new_at(first, rule.ok_or("no tier file")?, entries)?;
     let _ = all;
+    if let Some(old) = old {
+        let old = TierFile::from_bytes(old)?;
+        let missing = |of: &TierFile, from: &TierFile| {
+            of.entries
+                .iter()
+                .filter(|e| from.lookup(&e.l1).is_err())
+                .count()
+        };
+        let (lost, added) = (missing(&old, &f), missing(&f, &old));
+        if old.first != f.first || lost + added != 0 {
+            return Err(format!(
+                "the merged file has not the old file's keys ({lost} missing, {added} of its own): \
+                 refused"
+            ));
+        }
+    }
     let n = f.entries.len();
     Ok((f.to_bytes(), n))
 }
