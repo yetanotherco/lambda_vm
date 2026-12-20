@@ -1531,6 +1531,10 @@ pub(crate) fn prepare_as_level_bound(
         }
         if is_last && last_path_form(kind) == multilinear::whir_chain::PathForm::Frontier {
             pre = pre.with_frontier()?;
+            // Before this level is proved, not only when its file is written.
+            if !super::wlfm::canon_tiers::in_trial() {
+                check_frontier_chains(pre.artifacts())?;
+            }
         }
         Ok(pre)
     };
@@ -1562,6 +1566,16 @@ pub(crate) fn prepare_as_level_bound(
         check_wrap_shape(last_pre.artifacts(), p)?;
     }
     finish(last_pre)
+}
+
+/// [`super::wire::check_one_frontier_chain`] of the last level `a`, from its shape alone.
+pub(crate) fn check_frontier_chains(a: &WlfmArtifacts) -> Result<(), String> {
+    let stacked = a.stacked_shapes(&a.airs())?;
+    let format = &a.config.format;
+    let layouts = stark::multilinear_table::global_layouts(&stacked, &a.sizes, format.stack)
+        .map_err(|e| format!("the last level's layouts: {e:?}"))?;
+    let chains = |polys| multilinear::stacked_eval::index_chains(polys, format.group).len();
+    super::wire::check_one_frontier_chain(layouts.iter().map(|l| chains(l.num_polys())).sum())
 }
 
 /// ★ How the last level of a chain of `kind` sends its authentication nodes: each tree's canonical

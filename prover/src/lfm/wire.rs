@@ -597,20 +597,11 @@ wire_struct!(BatchedArgue<E> { bus_outputs, gkr, constraint, factor_values, redu
 #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
 thread_local! {
     static FIRST_TIGHT_PATH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static FRONTIER_COUNTS: std::cell::RefCell<Vec<usize>> =
-        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
 pub(crate) fn take_first_tight_path_offset() -> Option<usize> {
     FIRST_TIGHT_PATH.with(std::cell::Cell::take)
-}
-
-/// The node counts the last frontier body decoded on this thread stated: one for each of its
-/// chains but the last.
-#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
-pub(crate) fn take_frontier_counts() -> Vec<usize> {
-    FRONTIER_COUNTS.with(std::cell::RefCell::take)
 }
 
 /// A Merkle path. Under [`WireFormat::Dedup`] each sibling is a varint: 0 and
@@ -906,6 +897,9 @@ impl TightShape {
             }
             groups.push(group);
         }
+        if config.format.paths == PathForm::Frontier {
+            check_one_frontier_chain(groups.iter().map(Vec::len).sum())?;
+        }
         let argues = artifacts
             .groups()
             .into_iter()
@@ -1005,16 +999,42 @@ impl TightShape {
     }
 }
 
+/// Refused by name: a last level of several chains in a file that closes with Merkle frontiers. The
+/// nodes carry no count, so the body holds one chain's. A wrap's last level is always one; only the
+/// two-level profile, on a large two-card block, gives more. Said by the prover when it prepares
+/// its last level, by the writer and by the verifier.
+pub(crate) fn check_one_frontier_chain(chains: usize) -> Result<(), String> {
+    if chains != 1 {
+        return Err(format!(
+            "the last level opens {chains} chains, and a file that closes with Merkle frontiers \
+             carries one: compression 1 (two levels, the default when --compression is left out) \
+             does not take this block on two cards; use --compression 3 or 4: refused"
+        ));
+    }
+    Ok(())
+}
+
 impl TightShape {
+    /// This shape under the frontier form, its chains not checked: what the writer and the reader
+    /// must refuse by themselves.
+    #[cfg(test)]
+    pub(crate) fn under_frontiers(mut self) -> Self {
+        self.config.format.paths = PathForm::Frontier;
+        self
+    }
+
     /// Whether the body carries each tree's canonical frontier ([`PathForm::Frontier`]), after
     /// everything else and up to its end, in place of a path at each opening.
     ///
-    /// The last chain's nodes have no count: they end where the body ends. A wrap's last level is
-    /// one chain, so its file has no count at all. Under the two-level profile a last level may
-    /// open several; each chain before the last is then preceded by its node count, which the
-    /// verifier holds to what the chain's positions take, neither more nor fewer.
+    /// No count is sent, so one chain alone can own the nodes ([`check_one_frontier_chain`]): they
+    /// end where the body ends, and the verifier takes exactly what its positions need.
     fn frontier(&self) -> bool {
         self.config.format.paths == PathForm::Frontier
+    }
+
+    /// The opening chains of every group.
+    fn chains(&self) -> usize {
+        self.groups.iter().map(Vec::len).sum()
     }
 }
 
@@ -1560,6 +1580,10 @@ pub(crate) fn encode_tight_parts(
         return Err("tight proof carries data outside the evaluated batched format".into());
     }
     expect_size("tight public words", proof.public_words.len(), words.len())?;
+    // By name and before anything else: the shape says how many chains the body would hold.
+    if shape.frontier() {
+        check_one_frontier_chain(shape.chains())?;
+    }
     let mut out = Out::new(true);
     out.tight = true;
     for (i, (&(at, word), &derived)) in proof.public_words.iter().zip(words).enumerate() {
@@ -1607,16 +1631,14 @@ pub(crate) fn encode_tight_parts(
         put_exact(&proof.commit_ood, shape.answers, &mut out)
     )?;
     if shape.frontier() {
-        let chains: Vec<_> = (proof.proof.columns.iter().flat_map(|group| &group.polys)).collect();
-        for (i, chain) in chains.iter().enumerate() {
-            let nodes = chain.frontier().map_err(|e| e.to_string())?;
-            if i + 1 < chains.len() {
-                part!(out, merkle, put_varint(nodes.len() as u64, &mut out));
-            }
-            part!(out, merkle, put_exact(nodes, nodes.len(), &mut out))?;
-            out.acc.merkle_slots += nodes.len();
-            out.acc.merkle_new += nodes.len();
-        }
+        let nodes = (proof.proof.columns.iter().flat_map(|group| &group.polys))
+            .next()
+            .ok_or("a Merkle frontier without a chain")?
+            .frontier()
+            .map_err(|e| e.to_string())?;
+        part!(out, merkle, put_exact(nodes, nodes.len(), &mut out))?;
+        out.acc.merkle_slots += nodes.len();
+        out.acc.merkle_new += nodes.len();
     }
     let acc = out.acc;
     Ok((out.into_bytes(), acc))
@@ -1995,6 +2017,10 @@ pub(crate) fn decode_tight(
 ) -> Result<WlfmProof, String> {
     use multilinear::whir_chain::Round0Trees;
     check_wire_len(bytes)?;
+    // By name and before anything else: the shape says how many chains the body would hold.
+    if shape.frontier() {
+        check_one_frontier_chain(shape.chains())?;
+    }
     let mut r = Reader::dedup(bytes);
     r.tight = true;
     for i in state {
@@ -2041,17 +2067,8 @@ pub(crate) fn decode_tight(
     if shape.frontier() {
         #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
         FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
-        // A count is bounded by the nodes that the bytes left can hold before anything is
-        // allocated from it, so nothing grows past the file's own size; how many each chain's
-        // positions need is the verifier's to say.
-        let mut chains: Vec<_> = (columns.iter_mut().flat_map(|group| &mut group.polys)).collect();
-        let last = chains.pop().ok_or("a Merkle frontier without a chain")?;
-        for chain in chains {
-            let nodes: Vec<Commitment> = r.vec(r.left() / NODE_BYTES)?;
-            #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
-            FRONTIER_COUNTS.with(|counts| counts.borrow_mut().push(nodes.len()));
-            chain.set_frontier(nodes).map_err(|e| e.to_string())?;
-        }
+        // Every byte left is a node, so nothing is allocated past the file's own size; how many
+        // the chain's positions need is the verifier's to say.
         let left = r.left();
         if !left.is_multiple_of(NODE_BYTES) {
             return Err(format!(
@@ -2059,7 +2076,11 @@ pub(crate) fn decode_tight(
             ));
         }
         let nodes = take_exact(&mut r, left / NODE_BYTES)?;
-        last.set_frontier(nodes).map_err(|e| e.to_string())?;
+        (columns.iter_mut().flat_map(|group| &mut group.polys))
+            .next()
+            .ok_or("a Merkle frontier without a chain")?
+            .set_frontier(nodes)
+            .map_err(|e| e.to_string())?;
     }
     r.finish()?;
     Ok(WlfmProof {

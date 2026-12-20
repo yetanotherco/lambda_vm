@@ -28,7 +28,7 @@ use super::last_level::{
 use super::levels::{LevelStop, MAX_LEVELS};
 use super::levels_file::BlockLevelsFile;
 use super::verifier_key::{KeyMode, VerifierKey};
-use super::wire::{Out, Reader, Wire, take_first_tight_path_offset, take_frontier_counts};
+use super::wire::{Out, Reader, Wire, take_first_tight_path_offset};
 use crate::tables::types::FEE;
 
 /// A published file taken apart: its parsed outer form and its last level's
@@ -111,7 +111,6 @@ impl Parts {
     /// closes with one).
     pub(crate) fn control(&self, elf: &[u8], key: KeyMode<'_>) -> usize {
         take_first_tight_path_offset();
-        take_frontier_counts();
         self.verify(elf, key).expect("the honest file");
         take_first_tight_path_offset().expect("a tight path with siblings")
     }
@@ -169,150 +168,56 @@ pub(crate) fn sibling_made_a_reference(parts: &Parts, path: usize) -> Tamper {
     }
 }
 
-/// The last proof's Merkle frontiers, from `at` to the end of the file, tampered
-/// with: in the last chain's list a node changed, the first and the last one
-/// missing, one too many at the end and in the middle, two exchanged, and a byte
-/// cut off. All but the cut byte decode (that list has no count), so the openings
-/// must refuse them. In a file of several chains (`counts`, one for each but the
-/// last), the only number the form states too: a count one too high, one too low,
-/// and a node moved to the next chain and back with both counts changed to match,
-/// each refused by the chain it belongs to; and a count past the bytes left.
-pub(crate) fn changed_frontier(parts: &Parts, at: usize, counts: &[usize]) -> Vec<Tamper> {
+/// The last proof's Merkle frontier, from `at` to the end of the file, tampered
+/// with: a node changed, the first and the last one missing, one too many at the
+/// end and in the middle, two exchanged, and a byte cut off. All but the cut byte
+/// decode (no count is sent), so the openings must refuse them.
+pub(crate) fn changed_frontier(parts: &Parts, at: usize) -> Vec<Tamper> {
     const NODE: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
-    type Node = [u8; NODE];
-    let mut lists: Vec<Vec<Node>> = Vec::new();
-    let mut reader = Reader::new(&parts.wire[at..]);
-    let nodes = |reader: &mut Reader<'_>, n: usize| -> Vec<Node> {
-        let bytes = reader.take(n * NODE).unwrap();
-        bytes
-            .chunks_exact(NODE)
-            .map(|c| c.try_into().unwrap())
-            .collect()
-    };
-    for &count in counts {
-        assert_eq!(
-            reader.length(usize::MAX).unwrap(),
-            count,
-            "the count stated"
-        );
-        lists.push(nodes(&mut reader, count));
-    }
-    let left = reader.left();
-    assert!(left.is_multiple_of(NODE), "whole nodes");
-    lists.push(nodes(&mut reader, left / NODE));
-    let body = |lists: &[Vec<Node>], counts: &[usize]| {
-        let mut out = Out::new(false);
-        out.extend_from_slice(&parts.wire[..at]);
-        for (i, list) in lists.iter().enumerate() {
-            if let Some(&count) = counts.get(i) {
-                (count as u64).put(&mut out);
-            }
-            list.iter().for_each(|node| out.extend_from_slice(node));
-        }
-        out.into_bytes()
-    };
-    assert_eq!(body(&lists, counts), parts.wire, "taken apart and put back");
-    let last = lists.len() - 1;
-    let n = lists[last].len();
-    assert!(n > 64, "{n} nodes");
-    let (root, over) = ("FrontierRejected", "FrontierLeftover");
-    let mut out = Vec::new();
-    let mut tamper = |name: &str, check, wire: Vec<u8>| {
-        assert_ne!(wire, parts.wire, "{name}");
+    let nodes = (parts.wire.len() - at) / NODE;
+    assert_eq!(at + nodes * NODE, parts.wire.len(), "whole nodes");
+    assert!(nodes > 64, "{nodes} nodes");
+    let (root, left) = ("FrontierRejected", "FrontierLeftover");
+    let tamper = |name: &str, check, edit: &dyn Fn(&mut Vec<u8>)| {
         let mut file = parts.clone();
-        file.wire = wire;
-        out.push(Tamper {
+        edit(&mut file.wire);
+        assert_ne!(file.wire, parts.wire, "{name}");
+        Tamper {
             name: name.into(),
             file,
             check: Some(check),
-        });
+        }
     };
-    let edited = |edit: &dyn Fn(&mut Vec<Node>)| {
-        let mut lists = lists.clone();
-        edit(&mut lists[last]);
-        body(&lists, counts)
-    };
-    tamper(
-        "the first frontier node changed",
-        root,
-        edited(&|l| l[0][8] ^= 1),
-    );
-    tamper(
-        "a frontier node changed",
-        root,
-        edited(&|l| l[n / 2][0] ^= 1),
-    );
-    tamper(
-        "the last frontier node changed",
-        root,
-        edited(&|l| l[n - 1][NODE - 1] ^= 1),
-    );
-    tamper(
-        "the first frontier node missing",
-        root,
-        edited(&|l| drop(l.remove(0))),
-    );
-    tamper(
-        "the last frontier node missing",
-        root,
-        edited(&|l| drop(l.pop())),
-    );
-    tamper(
-        "a frontier node too many at the end",
-        over,
-        edited(&|l| l.push(l[n - 1])),
-    );
-    tamper(
-        "a frontier node too many",
-        root,
-        edited(&|l| l.insert(n / 2, l[0])),
-    );
-    tamper(
-        "two frontier nodes exchanged",
-        root,
-        edited(&|l| l.swap(n / 2, n / 2 + 1)),
-    );
-    let cut = parts.wire[..parts.wire.len() - 1].to_vec();
-    tamper("a byte of the frontier missing", "is not whole nodes", cut);
-    if let Some(at) = last.checked_sub(1) {
-        let with = |at: usize, count: usize| {
-            let mut counts = counts.to_vec();
-            counts[at] = count;
-            body(&lists, &counts)
-        };
-        tamper("a node count one too high", over, with(at, counts[at] + 1));
-        tamper("a node count one too low", root, with(at, counts[at] - 1));
-        let moved = |edit: &dyn Fn(&mut Vec<Vec<Node>>)| {
-            let mut lists = lists.clone();
-            edit(&mut lists);
-            let counts: Vec<_> = lists[..last].iter().map(Vec::len).collect();
-            body(&lists, &counts)
-        };
-        let to_next = moved(&|l| {
-            let node = l[0].pop().unwrap();
-            l[1].insert(0, node);
-        });
+    let (middle, end) = (at + nodes / 2 * NODE, parts.wire.len());
+    vec![
+        tamper("the first frontier node changed", root, &|w| w[at + 8] ^= 1),
+        tamper("a frontier node changed", root, &|w| w[middle] ^= 1),
+        tamper("the last frontier node changed", root, &|w| w[end - 1] ^= 1),
+        tamper("the first frontier node missing", root, &|w| {
+            w.drain(at..at + NODE);
+        }),
+        tamper("the last frontier node missing", root, &|w| {
+            w.truncate(end - NODE);
+        }),
+        tamper("a frontier node too many at the end", left, &|w| {
+            w.extend_from_within(end - NODE..);
+        }),
+        tamper("a frontier node too many", root, &|w| {
+            let node = w[at..at + NODE].to_vec();
+            w.splice(middle..middle, node);
+        }),
+        tamper("two frontier nodes exchanged", root, &|w| {
+            let (a, b) = w.split_at_mut(middle + NODE);
+            a[middle..].swap_with_slice(&mut b[..NODE]);
+        }),
         tamper(
-            "a node moved to the next chain, both counts changed",
-            root,
-            to_next,
-        );
-        let back = moved(&|l| {
-            let node = l[1].remove(0);
-            l[0].push(node);
-        });
-        tamper(
-            "a node moved to the chain before, both counts changed",
-            over,
-            back,
-        );
-        tamper(
-            "a node count past the bytes left",
-            "past the limit",
-            with(0, 1 << 40),
-        );
-    }
-    out
+            "a byte of the frontier missing",
+            "is not whole nodes",
+            &|w| {
+                w.pop();
+            },
+        ),
+    ]
 }
 
 /// One coordinate of point set `set`'s first group changed.
@@ -509,7 +414,7 @@ fn every_tamper_is_refused(
         parts.points.len()
     );
     let mut tampers = if parts.header[6] == FRONTIER_WIRE_CODE {
-        changed_frontier(&parts, path, &take_frontier_counts())
+        changed_frontier(&parts, path)
     } else {
         vec![
             changed_sibling(&parts, path),
@@ -623,9 +528,8 @@ fn a_release_two_card_file_refuses_every_tamper() {
     );
 }
 
-/// A two-card file whose JOIN is its last level: any block under the two-level
-/// profile, whose last level may open several chains (the node counts' tampers),
-/// or a block small enough for the join to take the wrap.
+/// A two-card file whose JOIN is its last level: a block small enough for the
+/// join to take the wrap, or any block under the two-level profile.
 #[test]
 #[ignore = "needs a release file: TAMPER_PROOF, TAMPER_ELF, TAMPER_KEY and the release's words"]
 fn a_release_join_last_file_refuses_every_tamper() {
