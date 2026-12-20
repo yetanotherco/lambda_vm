@@ -655,7 +655,6 @@ fn main() -> ExitCode {
                         &output,
                         runs,
                         compression,
-                        prover::lfm::levels::FixedRequest::Off,
                         key.as_ref(),
                     )
                 }),
@@ -1081,15 +1080,9 @@ fn cmd_prove_cluster_series(
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
     let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| "0".into());
-    let mut coordinator = cluster_runner::ResidentCoordinator::new(
-        topology,
-        elf,
-        level,
-        &cards,
-        key.as_ref(),
-        prover::lfm::levels::FixedRequest::Off,
-    )
-    .map_err(|e| format!("cluster: {e}"))?;
+    let mut coordinator =
+        cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
+            .map_err(|e| format!("cluster: {e}"))?;
     let series = Instant::now();
     let mut count = 0;
     let mut failed = 0;
@@ -1281,15 +1274,14 @@ fn prove_block_to(
     level: ProofCompression,
     stream_wrap: bool,
 ) -> Result<(f64, u64), String> {
-    use prover::lfm::levels::{FixedRequest, prove_blake3_block_compression_fixed};
+    use prover::lfm::levels::prove_blake3_block_compression;
     use prover::lfm::levels_file::BlockLevelsFile;
 
     if let ProofOutput::New(output) = output {
         cluster_runner::ensure_absent(output).map_err(|e| e.to_string())?;
     }
-    let run =
-        prove_blake3_block_compression_fixed(elf, input, level, stream_wrap, FixedRequest::Off)
-            .map_err(|e| format!("Block proof failed: {e}"))?;
+    let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
+        .map_err(|e| format!("Block proof failed: {e}"))?;
     let end = run.proving_seconds();
     // G0 (measure only): per level its prove, its build (prepare, commit of
     // the prepared stacks, cells, place), its rows and binding, both modes.

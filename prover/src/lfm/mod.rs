@@ -68,15 +68,11 @@ mod pieces_oracle_tests;
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 #[cfg(all(test, feature = "parallel"))]
 mod pieces_tests;
-/// G0 PoC: the pinned chain's per-block-key verifier (measure only).
-#[cfg(feature = "parallel")]
-pub mod pinned_poc;
 /// Where level 1's streamed execution ran (a report).
 #[cfg(feature = "parallel")]
 pub mod placement;
 pub mod preprocessed;
 pub mod program_budget;
-pub(crate) mod program_cache;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
@@ -86,19 +82,15 @@ pub mod release_files;
 pub(crate) mod route2_admit;
 pub(crate) mod route2_bin;
 pub(crate) mod route2_catalog;
-pub mod route2_ceiling;
 pub(crate) mod route2_counts;
 pub(crate) mod route2_descriptor;
 pub(crate) mod route2_digests;
-pub mod route2_fixed;
 pub(crate) mod route2_front;
 pub(crate) mod route2_key;
 pub(crate) mod route2_key_build;
-pub mod route2_key_catalog;
 pub(crate) mod route2_open;
 pub(crate) mod route2_phase_c;
 pub(crate) mod route2_routing;
-mod route2_shape_key;
 pub(crate) mod route2_sponge;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
 /// The concrete lowering of the value-blind K / C body ([`kc_body::KcBuild`] for [`builder::LfmBuilder`]).

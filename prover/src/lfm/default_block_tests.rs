@@ -444,7 +444,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
             ][..],
         ),
         (
-            "prove_blake3_block_compression_fixed",
+            "prove_blake3_block_compression",
             &[
                 "let format = crate::block_whir::BlockFormat::DEFAULT;",
                 "compression.stop(),",
@@ -473,7 +473,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
     }
     let prove = body(cli, "prove_block_to");
     for call in [
-        "prove_blake3_block_compression_fixed(elf, input, level, stream_wrap, fixed)",
+        "prove_blake3_block_compression(elf, input, level, stream_wrap)",
         "BlockLevelsFile::of_compression(&run, level)?",
         "file.to_published_bytes(level)?",
     ] {

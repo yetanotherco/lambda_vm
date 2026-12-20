@@ -68,12 +68,6 @@ impl LateCut {
         }
     }
 
-    /// Route 2 pair: this attempt's cut on the 12-window grid (`on`: a pair-fixed attempt).
-    pub fn with_grid(mut self, on: bool) -> Self {
-        self.grid = on;
-        self
-    }
-
     /// Whether this attempt's cut lies on the 12-window grid.
     pub fn grid(&self) -> bool {
         self.grid
@@ -263,12 +257,6 @@ impl<'a> Job<'a> {
             counts_at_finish: None,
             route2_pair: false,
         }
-    }
-
-    /// Route 2's pair packing for this range ([`Self::route2_pair`]).
-    pub(in crate::block_whir) fn with_route2_pair(mut self) -> Self {
-        self.route2_pair = true;
-        self
     }
 
     /// Route 2's pair owner of this range: `Some(0)` the prefix range, `Some(1)` the terminal;
@@ -1468,29 +1456,6 @@ fn pair_order(metas: &[Metadata], format: &BlockFormat) -> Result<PairOrder, Err
         ));
     }
     Ok((labelled.into_iter().map(|(_, at, _)| at).collect(), split))
-}
-
-/// Route 2 pair: each range's groups' places in the pair's plan, by range and then by the group's
-/// index in its range ([`pair_order`]'s order).
-pub(super) fn pair_places(
-    metas: &[Metadata],
-    format: &BlockFormat,
-) -> Result<Vec<Vec<usize>>, Error> {
-    let (order, _) = pair_order(metas, format)?;
-    let mut places: Vec<Vec<usize>> = metas
-        .iter()
-        .map(|m| vec![usize::MAX; m.groups.len()])
-        .collect();
-    for (position, &(id, k)) in order.iter().enumerate() {
-        *places
-            .get_mut(id)
-            .and_then(|range| range.get_mut(k))
-            .ok_or_else(|| invalid("route 2 pair: a group past its range"))? = position;
-    }
-    if places.iter().flatten().any(|&p| p == usize::MAX) {
-        return Err(invalid("route 2 pair: a range group with no place"));
-    }
-    Ok(places)
 }
 
 /// Sort LOCAL_BYTES tables by their groups' final block order ([`order`]). `check_local_groups`

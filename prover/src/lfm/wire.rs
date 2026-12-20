@@ -1820,33 +1820,7 @@ pub(crate) struct KnownZeros {
     pub held: Vec<Vec<Vec<bool>>>,
 }
 
-/// A factor vector's bytes on the tight wire with `nonzero` of `n` values nonzero.
-#[cfg(test)]
-pub(crate) fn factor_vector_bytes(n: usize, nonzero: usize) -> usize {
-    let zeroes = n - nonzero;
-    if zeroes == n {
-        1
-    } else if EXT_BYTES * zeroes > n.div_ceil(8) {
-        1 + n.div_ceil(8) + EXT_BYTES * nonzero
-    } else {
-        1 + EXT_BYTES * n
-    }
-}
-
-impl KnownZeros {
-    #[cfg(test)]
-    pub(crate) fn count(&self) -> (usize, usize) {
-        (
-            self.factors
-                .iter()
-                .flatten()
-                .flatten()
-                .filter(|&&b| b)
-                .count(),
-            self.trees.iter().flatten().filter(|&&b| b).count(),
-        )
-    }
-}
+impl KnownZeros {}
 
 /// Senders and receivers per bus over `refs`' interactions.
 pub(crate) fn bus_sides(
@@ -2034,30 +2008,6 @@ pub(crate) fn known_zero_factors(
         out.held.push(helds);
     }
     Ok(out)
-}
-
-/// Depth-3 guard probe: one line per part, bound vs exact.
-#[cfg(test)]
-pub(crate) fn tight_parts_report(label: &str, exact: &TightParts, bound: &TightParts) -> String {
-    let mut s = format!(
-        "D3G {label} TOTAL exact {} bound {} slack {} | chains {} trees {} merkle slots {} new exact {} new max {} nonces {}\n",
-        exact.total(),
-        bound.total(),
-        bound.total() as i64 - exact.total() as i64,
-        bound.chains,
-        bound.trees,
-        exact.merkle_slots,
-        exact.merkle_new,
-        bound.merkle_new,
-        bound.nonce_count,
-    );
-    for ((name, e), (_, b)) in exact.named().iter().zip(bound.named()) {
-        s += &format!(
-            "D3G {label} part {name:<12} exact {e:>7} bound {b:>7} slack {:>6}\n",
-            b as i64 - *e as i64
-        );
-    }
-    s
 }
 
 pub(crate) fn decode_tight(

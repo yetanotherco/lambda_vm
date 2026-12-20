@@ -162,6 +162,8 @@ cargo build --release -p cli --no-default-features
 
 Its prove and verify take the commands above with no release word (the format the prover crate's own tests prove). A file it makes is refused by a design B build, and the other way round.
 
+The verifier key of this release is tied to the Ethereum block guest: it pins that program and the release files made from it. The key API will change soon so that one generic verifying key plus a small program-specific part works for other guest programs; the caller then checks that the proof's program hash is the one it expects.
+
 Verifying a release file of the Ethereum guest, one card, compression 4:
 
 ```sh

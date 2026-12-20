@@ -125,19 +125,6 @@ pub(crate) fn statement_of_any_version(bytes: &[u8]) -> Result<OwnedBlockStateme
     take_statement(&mut reader)
 }
 
-/// [`statement_bytes`]' reader: refuses trailing bytes.
-pub(crate) fn statement_from_bytes(bytes: &[u8]) -> Result<OwnedBlockStatement, String> {
-    let mut r = Reader::new(bytes);
-    let mut s = take_statement(&mut r)?;
-    if r.left() == 5 {
-        s.split = Some(take_split(&mut r)?);
-    }
-    if r.left() != 0 {
-        return Err(format!("{} bytes after the statement", r.left()));
-    }
-    Ok(s)
-}
-
 fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
     let n = r.length(BLOCK_MAX_TABLES.min(r.left()))?;
     let table_num_vars = r.take(n)?.to_vec();
@@ -963,78 +950,6 @@ mod tests {
         }
     }
 
-    /// Review feedback (one fixed-route decision): the decision before level 1 takes the fixed
-    /// route only for a governed statement with no unkeyed call kind, a 192-byte output and a
-    /// statement within the cap (exactly the cap admitted, one byte
-    /// more refused). Every refusal sends the whole proof to today's leaf, chain and file.
-    #[test]
-    fn the_fixed_route_decision_takes_only_an_eligible_statement() {
-        use super::super::levels::{FIXED_OUTPUT_BYTES, fixed_statement_decision};
-        use super::{FIXED_STATEMENT_CAP, statement_bytes};
-        let mut s = statement();
-        s.public_output = vec![7; FIXED_OUTPUT_BYTES];
-        let pad = FIXED_STATEMENT_CAP - statement_bytes(&s).expect("bytes").len();
-        // One byte a table height (the count's varint stays two bytes past 127 entries).
-        s.table_num_vars.extend(std::iter::repeat_n(1, pad - 1));
-        assert_eq!(
-            statement_bytes(&s).expect("bytes").len(),
-            FIXED_STATEMENT_CAP
-        );
-        // Design B change U has no fixed route: the same statement is refused by name.
-        if cfg!(feature = "tier-key") {
-            let e = fixed_statement_decision(true, s.view()).expect_err("no fixed route under U");
-            assert!(e.contains("is not in a design B change U build"), "{e}");
-            return;
-        }
-        fixed_statement_decision(true, s.view()).expect("governed, keyed, 192 bytes, at the cap");
-        let refused = |s: &OwnedBlockStatement, governed: bool, why: &str| {
-            let e = fixed_statement_decision(governed, s.view()).expect_err(why);
-            assert!(e.contains(why), "{why}: {e}");
-        };
-        refused(&s, false, "does not govern");
-        let mut over = s.clone();
-        over.table_num_vars.push(1);
-        refused(&over, true, "statement cap");
-        for kind in [9, 10] {
-            let mut unkeyed = s.clone();
-            unkeyed.call_tables.push([kind, 1]);
-            unkeyed
-                .table_num_vars
-                .truncate(unkeyed.table_num_vars.len() - 2);
-            refused(&unkeyed, true, &format!("call kind {kind}"));
-        }
-        for len in [0, FIXED_OUTPUT_BYTES - 1, FIXED_OUTPUT_BYTES + 1] {
-            let mut output = s.clone();
-            output.public_output = vec![7; len];
-            output.table_num_vars.truncate(10);
-            refused(&output, true, "the fixed route's is 192");
-        }
-    }
-
-    #[test]
-    fn route2_admits_a_two_kib_statement_with_the_fixed_output() {
-        use super::super::levels::{FIXED_OUTPUT_BYTES, fixed_statement_decision};
-
-        let mut s = statement();
-        s.public_output = vec![7; FIXED_OUTPUT_BYTES];
-        let len = super::statement_bytes(&s).expect("statement bytes").len();
-        // Adding heights increases their count prefix from one byte to two.
-        s.table_num_vars
-            .extend(std::iter::repeat_n(1, 2_048 - len - 1));
-        assert_eq!(
-            super::statement_bytes(&s).expect("statement bytes").len(),
-            2_048
-        );
-        let decision = fixed_statement_decision(true, s.view());
-        // Design B change U has no fixed route: the same statement is refused by name.
-        if cfg!(feature = "tier-key") {
-            let e = decision.expect_err("no fixed route under U");
-            assert!(e.contains("is not in a design B change U build"), "{e}");
-        } else {
-            decision.expect("the fixed route admits a 2 KiB statement");
-        }
-    }
-
     /// D-ROUTE2-DEPTH3-GUARD test (i): a statement of exactly the fixed route's cap is admitted;
     /// one byte more is refused by name, by the cap check and by the fixed file's writer.
     #[test]
@@ -1069,71 +984,6 @@ mod tests {
             .to_fixed_published_bytes(c)
             .expect_err("the writer refuses it too");
         assert!(e.contains("statement cap"), "{e}");
-    }
-
-    /// Closing chain piece 4: the fixed chain's file round trips (outer and inner version 6, zero
-    /// point sets, the body); it is refused truncated, under another version, with a point set;
-    /// today's reader (outer and inner) refuses the fixed file and the fixed reader refuses today's
-    /// file, and the PoC's file (today's version, zero point sets). The mutant: a fixed reader that
-    /// ignores the version accepts the PoC's file, so the version check is load-bearing.
-    /// Route 2 pair: a statement with a split record round-trips in the pair's fixed file (version
-    /// 8) and alone; the one-machine file keeps version 6 and its bytes; an all-zero record, a
-    /// split in today's file and a version-6 header over a pair's statement are refused.
-    #[test]
-    fn a_pair_statement_round_trips_under_its_own_version() {
-        use super::super::last_level::{FIXED_FILE_VERSION, FIXED_PAIR_FILE_VERSION, fixed_file};
-        use super::{FILE_MAGIC, ProofCompression};
-        let c = ProofCompression::Two;
-        let body: Vec<u8> = (0..200u32).map(|i| (i * 5 + 1) as u8).collect();
-        let one = BlockLevelsFile {
-            statement: statement(),
-            last_level: fixed_file(c, &body).expect("inner"),
-        };
-        let one_bytes = one.to_fixed_published_bytes(c).expect("write");
-        assert_eq!(one_bytes[FILE_MAGIC.len()], FIXED_FILE_VERSION);
-        let mut pair = one.clone();
-        pair.statement.split = Some([1, 2, 0, 0, 1]);
-        let bytes = pair.to_fixed_published_bytes(c).expect("write");
-        assert_eq!(bytes[FILE_MAGIC.len()], FIXED_PAIR_FILE_VERSION);
-        assert_eq!(bytes.len(), one_bytes.len() + 5);
-        let (_, read) = BlockLevelsFile::from_fixed_published(&bytes, Some(c)).expect("read");
-        assert_eq!(read.statement.split, Some([1, 2, 0, 0, 1]));
-        assert_eq!(read.to_fixed_published_bytes(c).unwrap(), bytes);
-        let alone = super::statement_bytes(&pair.statement).unwrap();
-        assert_eq!(
-            super::statement_from_bytes(&alone).unwrap().split,
-            Some([1, 2, 0, 0, 1])
-        );
-        assert_eq!(
-            super::statement_bytes(&one.statement).unwrap().len() + 5,
-            alone.len()
-        );
-        // A version-6 header over the pair's statement: the split is read as the inner file.
-        let mut relabelled = bytes.clone();
-        relabelled[FILE_MAGIC.len()] = FIXED_FILE_VERSION;
-        assert!(BlockLevelsFile::from_fixed_published(&relabelled, Some(c)).is_err());
-        // An all-zero record is refused at write and at read.
-        let mut zero = pair.clone();
-        zero.statement.split = Some([0; 5]);
-        assert!(zero.to_fixed_published_bytes(c).is_err());
-        let mut zeroed = bytes.clone();
-        let at = FILE_MAGIC.len() + 2 + super::statement_bytes(&one.statement).unwrap().len();
-        zeroed[at..at + 5].fill(0);
-        assert!(
-            BlockLevelsFile::from_fixed_published(&zeroed, Some(c))
-                .unwrap_err()
-                .contains("all zeros")
-        );
-        // Today's file never carries a split.
-        assert!(
-            BlockLevelsFile::write_published(
-                &pair.statement,
-                &pair.last_level,
-                c,
-                super::super::last_level::LAST_FILE_VERSION_COMPRESSION
-            )
-            .is_err()
-        );
     }
 
     #[test]

@@ -853,13 +853,12 @@ impl R2GovMode {
     /// The deriver's mode, a verifier-side constant: a VERIFIER deriver
     /// ([`PreparedRootsFrom::Verifier`]) always derives in [`Self::Ladders`], whatever the
     /// environment holds (the route-2 leaf is selected only by a caller holding the route, the
-    /// fixed key of piece 9, or the prover asked for the fixed route,
-    /// [`PreparedRootsFrom::GivenFixed`]). The mode never comes from the environment in a
+    /// fixed key of piece 9). The mode never comes from the environment in a
     /// production build; a test build's box tests may name one ([`Route2Leaf::test_mode`]).
     pub(crate) fn of_deriver(prepared_roots: &PreparedRootsFrom<'_>) -> Self {
         match prepared_roots {
             PreparedRootsFrom::Verifier(_) | PreparedRootsFrom::VerifierLean(..) => Self::Ladders,
-            PreparedRootsFrom::KeyBuild | PreparedRootsFrom::GivenFixed(_) => Self::Route2Leaf,
+            PreparedRootsFrom::KeyBuild => Self::Route2Leaf,
             PreparedRootsFrom::Commit | PreparedRootsFrom::Given(_) if Route2Leaf::selected() => {
                 Self::Route2Leaf
             }
@@ -965,7 +964,7 @@ pub(crate) const R2_DESC_PUBLIC_WORDS: usize = super::edsl::NODE_WORDS;
 impl Route2Leaf {
     /// Tests only: the leaf mode a box test names for a prover-side deriver
     /// (`ZF_R2_LEAF`, read in the test build alone; a production build reads no leaf word: the
-    /// fixed leaf is asked for by argument, [`PreparedRootsFrom::GivenFixed`]).
+    /// fixed-key builder asks for it by argument, [`PreparedRootsFrom::KeyBuild`]).
     #[cfg(test)]
     fn test_mode() -> Option<String> {
         std::env::var("ZF_R2_LEAF").ok()
@@ -981,15 +980,14 @@ impl Route2Leaf {
         Self::test_mode().is_some()
     }
 
-    /// The leaf mode of [`PreparedRootsFrom::KeyBuild`] and [`PreparedRootsFrom::GivenFixed`]
-    /// ([`R2_FIXED_LEAF_MODE`]), else a test's ([`Self::test_mode`]), else none.
+    /// The leaf mode of [`PreparedRootsFrom::KeyBuild`] ([`R2_FIXED_LEAF_MODE`]), else a test's ([`Self::test_mode`]), else none.
     fn of_deriver(
         prepared_roots: &PreparedRootsFrom<'_>,
         frame: &BlockFrame,
         pair: bool,
     ) -> Result<Option<Self>, String> {
         match prepared_roots {
-            PreparedRootsFrom::KeyBuild | PreparedRootsFrom::GivenFixed(_) => {
+            PreparedRootsFrom::KeyBuild => {
                 Self::from_mode(frame, R2_FIXED_LEAF_MODE.to_string(), pair).map(Some)
             }
             _ => Self::test_mode()
@@ -1811,7 +1809,7 @@ impl WhirBlockPlan {
         // Route-2 GOVERNANCE (D14): ONE decision per statement, this call, the same at the
         // prover's and the verifier's derivation. A governed statement's leaf runs its F, W and P
         // ladders in the bounded counted-step form at the returned capacities and, in the route-2
-        // leaf mode (the fixed route's derivers, `KeyBuild` and `GivenFixed`), is the route-2 leaf; a
+        // leaf mode (the fixed-key builder's deriver, `KeyBuild`), is the route-2 leaf; a
         // statement it does not govern takes today's leaf with straight ladders (main's), the
         // reason printed. Nothing is refused here.
         // Nested governance (B9): the mode is whether this deriver can select the route-2 leaf
@@ -1916,9 +1914,7 @@ impl WhirBlockPlan {
             PreparedRootsFrom::Verifier(key) | PreparedRootsFrom::VerifierLean(key, _) => {
                 (None, key)
             }
-            PreparedRootsFrom::Given(roots) | PreparedRootsFrom::GivenFixed(roots) => {
-                (Some(roots), KeyMode::Host)
-            }
+            PreparedRootsFrom::Given(roots) => (Some(roots), KeyMode::Host),
         };
         if let Some(roots) = given
             && roots
@@ -2506,41 +2502,6 @@ impl WhirBlockPlan {
             .as_ref()
             .map(|r| r.profile)
             .unwrap_or_default()
-    }
-
-    /// The fixed level-1 cache key covers the tuple, ELF and prepared stack. The caller supplies
-    /// its cache domain and context (format, options and, on the coordinator, compression).
-    /// Only fixed programs with the key entry's single-stack shape are cached.
-    pub(crate) fn r2_fixed_program_key(
-        &self,
-        domain: &str,
-        context: &[&[u8]],
-    ) -> Option<super::program_cache::ProgramKey> {
-        let l = self.route2_leaf.as_ref().filter(|_| self.r2_fixed())?;
-        let stair =
-            l.caps_of as usize == super::route2_routing::route_caps_stair as *const () as usize;
-        let mut w = format!(
-            "classes={}|profile={:?}|stair={stair}|pair={}|chain={}|replace={}|carried={:?}|greedy={}|tail={:?}|hash={:?}{}",
-            l.classes,
-            l.profile,
-            self.frame.split.is_some(),
-            l.chain,
-            l.replace,
-            l.carried,
-            self.greedy_lean_tail,
-            super::levels::level_lean_tail(1),
-            self.wrap_hash(),
-            // Lane 134: a ceiling program is another program (empty off the ceiling: today's key).
-            if l.ceiling { "|ceiling" } else { "" },
-        )
-        .into_bytes();
-        w.extend_from_slice(self.frame.decoded.elf_digest());
-        Some(super::program_cache::ProgramKey::fixed_level1(
-            domain,
-            &w,
-            self.stack_v2.as_ref()?,
-            context,
-        ))
     }
 
     /// The descriptor v5 digest the verifier rebuilt from the admitted statement (route-2 leaf
@@ -4376,149 +4337,6 @@ pub(crate) fn fixed_public_words_direct(
         shape.profile,
         &openings,
         statement.split.as_ref(),
-    )?;
-    Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
-}
-
-impl WhirBlockPlan {
-    /// ★ Lane 134: this (governed, fixed-mode) plan's statement lifted onto the ceiling class
-    /// sequence `classes_t` ([`super::route2_ceiling::lift`]) and its ceiling descriptor host
-    /// (presence from the placement; `forged`: a prover's other presence, tests only). The host's
-    /// derivation, the same for the prover's arena and the verifier's digest.
-    pub(crate) fn ceiling_host(
-        &self,
-        classes_t: &str,
-        forged: Option<Vec<bool>>,
-    ) -> Result<(R2V5Host, super::route2_ceiling::Placement), String> {
-        let l = self
-            .route2_leaf
-            .as_ref()
-            .ok_or("route 2 ceiling: the statement's plan has no route-2 leaf")?;
-        let frame = &self.frame;
-        let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
-        let routes = super::route2_routing::stream_routes_of(frame, &schedule, l.profile)?;
-        let members = super::route2_open::member_record(frame, &schedule)?;
-        let labels = crate::block_whir::slot_plan::split_labels(
-            &schedule.classes.chars().map(Some).collect::<Vec<_>>(),
-            frame.split.as_ref(),
-        )?;
-        let lifted = super::route2_ceiling::lift(
-            classes_t,
-            &schedule,
-            &routes,
-            &members,
-            &l.openings,
-            &labels,
-        )?;
-        let presence = forged.unwrap_or_else(|| lifted.placement.presence.clone());
-        let bytes = self.statement_calls.concat();
-        let host = r2_v5_host_from_presence(
-            lifted.schedule,
-            lifted.routes,
-            lifted.members,
-            &bytes,
-            &self.statement_calls,
-            &self.public_output,
-            l.caps_of,
-            l.profile,
-            &lifted.openings,
-            None,
-            Some(&presence),
-            Some(lifted.labels),
-        )?;
-        Ok((host, lifted.placement))
-    }
-
-    /// Lane 134 (the prover under a ceiling target): this plan's descriptor replaced by its
-    /// ceiling lift onto `classes_t`, so the words the prover derives and checks its final
-    /// against are the ceiling verifier's.
-    pub(crate) fn set_ceiling_descriptor(&mut self, classes_t: &str) -> Result<(), String> {
-        let (host, _) = self.ceiling_host(classes_t, None)?;
-        let l = self
-            .route2_leaf
-            .as_mut()
-            .ok_or("route 2 ceiling: no route-2 leaf")?;
-        l.descriptor = Some((host.arena, host.digest));
-        Ok(())
-    }
-
-    /// Lane 134: the fixed words a verifier expects of `statement` under `host` (a ceiling
-    /// descriptor), at this plan's profile: [`fixed_public_words_direct`]'s words.
-    pub(crate) fn ceiling_fixed_words(
-        &self,
-        statement: BlockStatement<'_>,
-        host: &R2V5Host,
-    ) -> Result<(Vec<LfmWord>, std::ops::Range<usize>), String> {
-        let l = self.route2_leaf.as_ref().ok_or("no route-2 leaf")?;
-        let shape = FixedWordsShape::of_fixed_leaf().with_profile(l.profile);
-        Ok(fixed_words_of(
-            statement,
-            &self.statement_calls.concat(),
-            host,
-            shape,
-        ))
-    }
-}
-
-/// ★ Lane 134: [`fixed_public_words_direct`] under a CEILING entry of class sequence
-/// `classes_t`: the admission core's outputs lifted onto the ceiling
-/// ([`super::route2_ceiling::lift`]), presence from the placement (the host's, from the admitted
-/// statement alone), the statement's own labels on the present positions.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn fixed_public_words_ceiling(
-    statement: BlockStatement<'_>,
-    tag: &[u8],
-    elf_digest: &Commitment,
-    config: &multilinear::whir_chain::ChainConfig,
-    admitted: &super::route2_admit::AdmitOut,
-    members: Vec<u64>,
-    shape: FixedWordsShape,
-    classes_t: &str,
-) -> Result<(Vec<LfmWord>, std::ops::Range<usize>), String> {
-    let statement_bytes = block_statement_bytes(statement, tag, elf_digest, config);
-    let statement_calls = block_statement_calls_with_digest(statement, tag, elf_digest, config)?;
-    if admitted.profile != shape.profile {
-        return Err(format!(
-            "route 2: the statement's profile {:?} is not the entry's {:?}",
-            admitted.profile, shape.profile
-        ));
-    }
-    let caps_of = shape.profile.caps(shape.stair);
-    let openings: Vec<(usize, usize)> = admitted
-        .layouts
-        .iter()
-        .map(|l| (l.n_stack(), l.num_polys()))
-        .collect();
-    let labels = crate::block_whir::slot_plan::split_labels(
-        &admitted
-            .schedule
-            .classes
-            .chars()
-            .map(Some)
-            .collect::<Vec<_>>(),
-        statement.split.as_ref(),
-    )?;
-    let lifted = super::route2_ceiling::lift(
-        classes_t,
-        &admitted.schedule,
-        &admitted.routes,
-        &members,
-        &openings,
-        &labels,
-    )?;
-    let host = r2_v5_host_from_presence(
-        lifted.schedule,
-        lifted.routes,
-        lifted.members,
-        &statement_bytes,
-        &statement_calls,
-        statement.public_output,
-        caps_of,
-        shape.profile,
-        &lifted.openings,
-        None,
-        Some(&lifted.placement.presence),
-        Some(lifted.labels),
     )?;
     Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
 }
@@ -13534,11 +13352,6 @@ pub(crate) enum PreparedRootsFrom<'a> {
     VerifierLean(KeyMode<'a>, &'static lean_plan::ShapeTable),
     /// The prover's own.
     Given(&'a [(usize, Vec<Commitment>)]),
-    /// The prover's own, its level 1 asked for route 2's fixed leaf ([`R2_FIXED_LEAF_MODE`], in
-    /// [`R2GovMode::Route2Leaf`]): the prover's side of the fixed route, by this argument alone
-    /// ([`super::levels::FixedRequest`]). A statement governance does not take derives today's
-    /// leaf here, and the prover then derives its plan again under [`Self::Given`].
-    GivenFixed(&'a [(usize, Vec<Commitment>)]),
     /// Route 2's fixed-key builder (closing chain piece 6): committed on the host like
     /// [`Self::Commit`], in [`R2GovMode::Route2Leaf`] with the fixed chain's leaf
     /// ([`R2_FIXED_LEAF_MODE`]), by this argument alone, never from the environment.

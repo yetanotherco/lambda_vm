@@ -245,14 +245,6 @@ impl ChainKind {
         matches!(self, Self::FixedClosing | Self::FixedClosingHost)
     }
 
-    fn with_committed_final(self, committed: bool) -> Self {
-        if committed && self.is_fixed() {
-            Self::FixedClosingHost
-        } else {
-            self
-        }
-    }
-
     /// The statement a bound chain's levels are bound to.
     pub(crate) fn statement(self) -> Option<multilinear::whir_commit::Commitment> {
         match self {
@@ -300,90 +292,6 @@ pub(crate) fn level1_kind(plan: &WhirBlockPlan) -> ChainKind {
         ChainKind::Bound(*plan.id())
     }
 }
-
-/// Whether a block proof is asked for on route 2's fixed chain: an explicit request of the
-/// caller (`cli prove --fixed`, [`prove_blake3_block_compression_fixed`]), never an environment
-/// word.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FixedRequest {
-    /// Today's chain and file (version [`super::last_level::LAST_FILE_VERSION_COMPRESSION`]).
-    #[default]
-    Off,
-    /// The fixed chain and file when the statement is eligible, else today's, with one line
-    /// saying why.
-    Prefer,
-    /// The fixed chain and file, or an error before level 1 when the statement is not eligible.
-    Require,
-    /// Require route 2 with a separate final prefix opening.
-    RequireCommitted,
-}
-
-/// The fixed route's eligibility of a plan derived for it ([`PreparedRootsFrom::GivenFixed`]):
-/// route 2 governs the statement in the fixed leaf mode (its rules, the output pin and the call
-/// kinds among them), the statement is within the fixed file's cap and its output is the fixed
-/// output's size. ONE decision, made before level 1, selects the leaf, the chain and the file.
-pub(crate) fn fixed_plan_decision(
-    plan: &WhirBlockPlan,
-    statement: crate::block_whir::BlockStatement<'_>,
-) -> Result<(), String> {
-    fixed_statement_decision(plan.r2_fixed(), statement)
-}
-
-/// [`fixed_plan_decision`] once governance has answered (`governed`: the plan's level 1 is the
-/// fixed leaf).
-pub(crate) fn fixed_statement_decision(
-    governed: bool,
-    statement: crate::block_whir::BlockStatement<'_>,
-) -> Result<(), String> {
-    if super::designb_tier::TIER_KEY {
-        return Err(
-            "route 2's fixed chain is not in a design B change U build (feature tier-key): \
-             its closing levels would read as a tier chain's"
-                .into(),
-        );
-    }
-    if !governed {
-        return Err("route 2 does not govern this statement (its reason is above)".into());
-    }
-    if statement.public_output.len() != FIXED_OUTPUT_BYTES {
-        return Err(format!(
-            "the output is {} bytes, the fixed route's is {FIXED_OUTPUT_BYTES}",
-            statement.public_output.len()
-        ));
-    }
-    for &[id, _] in statement.call_tables {
-        let has_record = crate::call_tables::CallTable::from_id(id)
-            .is_some_and(|kind| crate::block_whir::slot_plan::RECORD_KINDS.contains(&kind.name()));
-        if !has_record {
-            return Err(format!("call kind {id} has no slot in the fixed key"));
-        }
-    }
-    super::levels_file::fixed_statement_capped(&statement.to_owned())
-}
-
-/// Route 2 pair, piece 5: the FIXED level-1 plan of a pair's merged statement ([`fixed_level_plan`]
-/// under [`FixedRequest::Require`], the coordinator's one decision); the worker makes its groups'
-/// words under it.
-pub(crate) fn pair_fixed_plan(
-    program: crate::block_whir::BlockProgram<'_>,
-    opts: &crate::ProofOptions,
-    format: &crate::block_whir::BlockFormat,
-    statement: crate::block_whir::BlockStatement<'_>,
-    roots: &[crate::block_whir::PreparedRoots],
-) -> Result<WhirBlockPlan, String> {
-    fixed_level_plan(
-        program,
-        opts,
-        format,
-        statement,
-        roots,
-        FixedRequest::Require,
-    )
-    .map_err(|why| format!("route 2 pair: {why}"))
-}
-
-/// The fixed route's output size (the ethrex guest's block output).
-pub(crate) const FIXED_OUTPUT_BYTES: usize = 192;
 
 #[cfg(test)]
 thread_local! {
@@ -605,29 +513,6 @@ fn poc_plan_chain(
     Err(format!("G2 PLAN: no last level in {MAX_LEVELS}"))
 }
 
-/// Closing chain piece 6 (a): route 2's fixed chain of one statement, derived as the key builder
-/// and the key's loader derive it. Level 1's plan in the route-2 leaf mode by argument
-/// ([`PreparedRootsFrom::KeyBuild`]: no environment word selects it), level 1 under the
-/// [`ChainKind::FixedClosing`] kind (not [`level1_kind`], which follows the plan's leaf), every
-/// level's stacks committed on the host, each next level emitted over the one below to the wrap
-/// of `compression`'s stop. No proof.
-pub(crate) struct FixedChain {
-    /// The compression the chain ended in ([`chain_compression`]: compression 5 or, selected at
-    /// level 4, [`ProofCompression::FiveWide`]).
-    pub compression: ProofCompression,
-    pub plan: WhirBlockPlan,
-    /// Each level's identity and its closing (prepared) roots, from level 1.
-    pub levels: Vec<(
-        multilinear::whir_commit::Commitment,
-        Vec<multilinear::whir_commit::Commitment>,
-    )>,
-    /// The last level's artifacts (its columns held: the host evaluates them).
-    pub last: WlfmArtifacts,
-    /// Lane 125: the level below the last, shape only ([`WlfmArtifacts::without_columns`]): what
-    /// the last level's program is emitted over ([`fixed_last_from_prev`]).
-    pub prev: Option<WlfmArtifacts>,
-}
-
 /// ★ Lane 125: the fixed chain's LAST level (level `index`) from the level below it alone, as
 /// [`fixed_chain`] builds it: the W-leg over `prev` (a closing level's shape-only artifacts, its
 /// stated public word count and cap check), prepared under the chain's own stop and levers at
@@ -666,97 +551,6 @@ pub(crate) fn fixed_last_from_prev(
     Ok(build.artifacts)
 }
 
-#[cfg(test)]
-pub(crate) fn fixed_chain(
-    elf: &[u8],
-    format: &crate::block_whir::BlockFormat,
-    statement: crate::block_whir::BlockStatement<'_>,
-    compression: ProofCompression,
-) -> Result<FixedChain, String> {
-    fixed_chain_with_final(elf, format, statement, compression, false)
-}
-
-pub(crate) fn fixed_chain_with_final(
-    elf: &[u8],
-    format: &crate::block_whir::BlockFormat,
-    statement: crate::block_whir::BlockStatement<'_>,
-    compression: ProofCompression,
-    committed: bool,
-) -> Result<FixedChain, String> {
-    let options = super::proof::block_base_options_under(&format.zf);
-    let plan = level_plan_with(
-        elf.into(),
-        &options,
-        format,
-        statement,
-        PreparedRootsFrom::KeyBuild,
-        None,
-        false,
-    )?;
-    if !plan.has_route2_leaf() {
-        return Err("the fixed chain: route 2 does not govern this statement".into());
-    }
-    let (program, _, _) = plan.closed_block_program_marked_timed(true)?;
-    // A test's inadmissible level 1 (the validator's load-bearing test).
-    #[cfg(test)]
-    let program = if FIXED_L1_INADMISSIBLE_FOR_TEST.with(std::cell::Cell::get) {
-        inadmissible_for_test(program)
-    } else {
-        program
-    };
-    fixed_level1_admitted(&program)?;
-    let (stop, last) = (compression.stop(), compression.last());
-    let record = |b: &WlfmBuild| {
-        (
-            b.artifacts.program_id,
-            b.artifacts
-                .stacks
-                .iter()
-                .flat_map(|s| s.roots.iter().copied())
-                .collect::<Vec<_>>(),
-        )
-    };
-    let rounds = level_rounds(&plan);
-    let _canon =
-        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
-    let pre = prepare_as_level_bound(stop, 1, last, ChainKind::FixedClosing, |rate, levers| {
-        prepare_level_packs_as(&program, rate, levers, rounds, false, false)
-    })?;
-    let mut build = pre.commit(StackPlace::Host)?;
-    let mut levels = vec![record(&build)];
-    for index in 2..=MAX_LEVELS {
-        let child = child_of_build(&plan, &build, index - 1);
-        let (program, _) = next_program(&child, index, false)?;
-        let rounds = child.artifacts.rounds;
-        let kind = ChainKind::after(&child.artifacts);
-        if kind != ChainKind::FixedClosing {
-            return Err(format!(
-                "the fixed chain: level {} is not a closing level",
-                index - 1
-            ));
-        }
-        let kind = kind.with_committed_final(committed);
-        let _canon =
-            super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
-        let pre = prepare_as_level_bound(stop, index, last, kind, |rate, levers| {
-            prepare_level_packs_as(&program, rate, levers, rounds, false, false)
-        })?;
-        let prev = child.artifacts;
-        build = pre.commit(StackPlace::Host)?;
-        levels.push(record(&build));
-        if !level_more(stop, index, &build) {
-            return Ok(FixedChain {
-                compression: chain_compression(compression, &build.artifacts),
-                plan,
-                levels,
-                last: build.artifacts,
-                prev: Some(prev),
-            });
-        }
-    }
-    Err(format!("the fixed chain: no last level in {MAX_LEVELS}"))
-}
-
 /// Tests only (F4): the fixed chain's level-1 artifacts for `statement`, built as
 /// [`fixed_chain`] builds them (the same plan, program, rounds and levers; the closing stack
 /// committed on the host).
@@ -788,49 +582,12 @@ pub(crate) fn fixed_level1_artifacts(
     Ok(pre.commit(StackPlace::Host)?.artifacts)
 }
 
-/// Route 2's fixed chain, final reviews M1 (Fable): level 1's program through the admission
-/// validator (write-once, read-after-write, acyclicity, bounded multiplicities, arenas, groups), as
-/// today's verifier validates every level. Levels 2 on are validated where they are emitted
-/// (`next_program` ends in `finish_program`); level 1 comes unvalidated from
-/// `closed_block_program_marked_timed`, a prover's call, so the fixed chain validates it here: at
-/// the key build and at every load, before anything is committed from it.
-pub(crate) fn fixed_level1_admitted(program: &LfmProgram) -> Result<(), String> {
-    super::validator::validate_at_once(program)
-        .map_err(|e| format!("the fixed chain: level 1's program is not admissible: {e:?}"))
-}
-
 #[cfg(test)]
 thread_local! {
     /// Tests only: on this thread, [`fixed_chain`]'s level 1 is replaced by an inadmissible one
     /// ([`inadmissible_for_test`]) before the validator.
     pub(crate) static FIXED_L1_INADMISSIBLE_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// Tests only: `program` compiled again with the first read address's write multiplicity one more
-/// than its reads (the validator's check 4), its instructions and shape unchanged: a program the
-/// admission validator refuses.
-#[cfg(test)]
-pub(crate) fn inadmissible_for_test(program: LfmProgram) -> LfmProgram {
-    let mut read_counts = vec![0u64; program.num_addrs as usize];
-    let mut reads = Vec::new();
-    for i in &program.instrs {
-        reads.clear();
-        i.reads_into(&mut reads);
-        for a in &reads {
-            read_counts[a.0 as usize] += 1;
-        }
-    }
-    if let Some(count) = read_counts.iter_mut().find(|c| **c > 0) {
-        *count += 1;
-    }
-    super::compiler::compile(super::builder::LfmProgramSource {
-        instrs: program.instrs.clone(),
-        num_addrs: program.num_addrs,
-        read_counts,
-        arena_schema: program.arena_schema.clone(),
-        public_len: program.public_len,
-    })
 }
 
 /// N6 (D-ROUTE2-FIXED-ADMISSION section 4, the file line): the first level that may take the
@@ -885,25 +642,6 @@ pub(crate) fn fixed_wide_final(
         return Ok(None);
     };
     Ok(fits_wrap(a, wide.last().rate, polys)?.then_some(wide))
-}
-
-/// The compression a chain asked for `requested` ended in, from its last level's artifacts:
-/// [`ProofCompression::FiveWide`] when compression 5's chain took that final (its last level
-/// argues in the default bin, compression 5's in one 2^30 bin), `requested` otherwise.
-pub(crate) fn chain_compression(
-    requested: ProofCompression,
-    last: &WlfmArtifacts,
-) -> ProofCompression {
-    match ProofCompression::WIDE {
-        Some(wide)
-            if requested == ProofCompression::Five
-                && last.levers().argue_bin == wide.last().argue_bin
-                && last.levers().argue_bin != ProofCompression::Five.last().argue_bin =>
-        {
-            wide
-        }
-        _ => requested,
-    }
 }
 
 /// D-ROUTE2-DEPTH3-GUARD: the fixed file's size line (300 KiB), a prover-side target that decides
@@ -1991,21 +1729,6 @@ fn program_pool() -> Result<Option<rayon::ThreadPool>, String> {
         .map_err(|e| format!("{PROGRAM_POOL_ENV}={threads}: {e}"))
 }
 
-/// Route 2 pair: the level-1 column builder's own pool, as many threads as the program pool
-/// ([`program_pool`]); `None` when that pool is off.
-fn builder_pool() -> Result<Option<rayon::ThreadPool>, String> {
-    let threads = knob_word(PROGRAM_POOL_ENV, parse_program_pool)?;
-    if threads == 0 {
-        return Ok(None);
-    }
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|i| format!("levels-builder-{i}"))
-        .build()
-        .map(Some)
-        .map_err(|e| format!("the level-1 builder's pool ({threads} threads): {e}"))
-}
-
 fn on_program_pool<R: Send>(
     pool: Option<&rayon::ThreadPool>,
     work: impl FnOnce() -> R + Send,
@@ -2435,9 +2158,6 @@ fn level1_program_fault_for_test(mut program: LfmProgram) -> LfmProgram {
 #[cfg(test)]
 pub(crate) mod test_hooks;
 
-#[cfg(all(test, not(feature = "test-security")))]
-mod base_feed_tests;
-
 /// Tests only: the first cell of the first non-empty column of `columns`
 /// moved by one.
 #[cfg(test)]
@@ -2770,12 +2490,11 @@ fn prepare_next(
     index: usize,
     last: LastLevel,
     greedy_lean_tail: bool,
-    committed: bool,
 ) -> Result<PreparedNext, String> {
     let (program, marks) = next_program(&child, index, greedy_lean_tail)?;
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
-    let bound = ChainKind::after(&child.artifacts).with_committed_final(committed);
+    let bound = ChainKind::after(&child.artifacts);
     let _canon =
         super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
     let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
@@ -3358,30 +3077,6 @@ impl TakenProgram {
     }
 }
 
-/// The program moved out whole (for the level-1 program cache), `p` left as [`take_program`]
-/// leaves it: no instructions, no column data, every height and schema kept.
-fn take_whole_program(p: &mut LfmProgram, sizes: &mut Vec<(usize, usize)>) -> LfmProgram {
-    use super::compiler::{ColumnGroup, LfmColumnGroups};
-    sizes.push((p.instrs.len(), p.groups.b3l.real_rows));
-    let shell_groups = p.groups.as_array().map(|g| ColumnGroup {
-        width: g.width,
-        real_rows: g.real_rows,
-        padded_rows: g.padded_rows,
-        data: Vec::new(),
-    });
-    let shell = LfmProgram {
-        page: p.page.clone(),
-        instrs: Vec::new(),
-        num_addrs: p.num_addrs,
-        arena_schema: p.arena_schema.clone(),
-        public_len: p.public_len,
-        groups: LfmColumnGroups::from_array(shell_groups),
-        greedy_lean_tail: p.greedy_lean_tail,
-        lean_tail: p.lean_tail,
-    };
-    std::mem::replace(p, shell)
-}
-
 /// [`release_program`]'s taking without the freeing: the program left as
 /// [`release_program`] leaves it, what it held handed back.
 pub(crate) fn take_program(p: &mut LfmProgram, sizes: &mut Vec<(usize, usize)>) -> TakenProgram {
@@ -3899,12 +3594,11 @@ pub(super) fn stream_next_level_beside(
     opts: StreamOpts,
     early: Option<mpsc::SyncSender<WlfmPrebuild>>,
     greedy_lean_tail: bool,
-    committed: bool,
 ) -> Result<StreamedNext, String> {
     let (program, marks) = next_program(&child, index, greedy_lean_tail)?;
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
-    let bound = ChainKind::after(&child.artifacts).with_committed_final(committed);
+    let bound = ChainKind::after(&child.artifacts);
     let prepare = || {
         let _canon =
             super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
@@ -7212,19 +6906,6 @@ pub fn prove_blake3_block_compression(
     compression: ProofCompression,
     stream_wrap: bool,
 ) -> Result<LevelsRun, String> {
-    prove_blake3_block_compression_fixed(elf, input, compression, stream_wrap, FixedRequest::Off)
-}
-
-/// [`prove_blake3_block_compression`] under the caller's fixed-route request (`fixed`): an
-/// eligible statement proves on route 2's fixed chain ([`LevelsRun::is_fixed`]), any other on
-/// today's chain (or, under [`FixedRequest::Require`], is refused before level 1).
-pub fn prove_blake3_block_compression_fixed(
-    elf: &[u8],
-    input: &[u8],
-    compression: ProofCompression,
-    stream_wrap: bool,
-    fixed: FixedRequest,
-) -> Result<LevelsRun, String> {
     #[cfg(test)]
     if std::env::var_os(DEFAULT_BLOCK_CHILD_ENV).is_none() {
         return Err(format!(
@@ -7247,7 +6928,6 @@ pub fn prove_blake3_block_compression_fixed(
         false,
         compression.last(),
         stream_wrap,
-        fixed,
     )?;
     // Layout v3: no proof leaves before its level 1 passed the full leaf check.
     #[cfg(not(feature = "blake2b-320"))]
@@ -7305,40 +6985,23 @@ pub(crate) fn level1_pieces(marks: &[u32]) -> Vec<(std::ops::Range<u32>, std::op
     out
 }
 
-/// Level 1's plan for `statement` under the caller's fixed-route request (`fixed`), its prepared
-/// roots the prover's own (`roots`): the fixed route's ONE decision, before level 1. It selects the
-/// leaf, the chain ([`level1_kind`]) and the file ([`LevelsRun::is_fixed`]) together. The one-machine
-/// driver and a pair's coordinator (over the merged statement) both derive level 1's plan here.
-pub(crate) fn fixed_level_plan(
+/// Level 1's plan for `statement`, its prepared roots the prover's own (`roots`).
+pub(crate) fn level1_plan(
     program: crate::block_whir::BlockProgram<'_>,
     base_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
     roots: &[crate::block_whir::PreparedRoots],
-    fixed: FixedRequest,
 ) -> Result<WhirBlockPlan, String> {
-    let derive = |from: PreparedRootsFrom<'_>| {
-        level_plan_with(program, base_options, format, statement, from, None, false)
-    };
-    Ok(match fixed {
-        FixedRequest::Off => derive(Some(roots).into())?,
-        FixedRequest::Prefer | FixedRequest::Require | FixedRequest::RequireCommitted => {
-            let plan = derive(PreparedRootsFrom::GivenFixed(roots))?;
-            if let Some(line) = plan.r2_plan_line() {
-                eprintln!("{line}");
-            }
-            match fixed_plan_decision(&plan, statement) {
-                Ok(()) => plan,
-                Err(why) if fixed != FixedRequest::Prefer => {
-                    return Err(format!("the fixed route was required: {why}"));
-                }
-                Err(why) => {
-                    eprintln!("R2 FIXED not taken: {why}; proving today's chain");
-                    derive(Some(roots).into())?
-                }
-            }
-        }
-    })
+    level_plan_with(
+        program,
+        base_options,
+        format,
+        statement,
+        Some(roots).into(),
+        None,
+        false,
+    )
 }
 
 /// Level 1's program compiled from its plan (one leaf over every group), with the executor's
@@ -7522,7 +7185,7 @@ pub(super) fn prove_block_levels_with(
 }
 
 /// The levels driver under an explicitly selected final format (tests; the default prover is
-/// [`prove_blake3_block_compression_fixed`]).
+/// [`prove_blake3_block_compression`]).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prove_block_levels_format(
@@ -7583,7 +7246,6 @@ pub(super) fn prove_block_levels_program(
         greedy_lean_tail,
         last,
         stream_wrap,
-        FixedRequest::Off,
     )
 }
 
@@ -7604,7 +7266,6 @@ pub(super) fn prove_block_levels_routed(
     greedy_lean_tail: bool,
     last: LastLevel,
     stream_wrap: bool,
-    fixed: FixedRequest,
 ) -> Result<LevelsRun, String> {
     // The job ends with this call, however it leaves: the cycles it saw
     // reset ([`crate::alloc_purge::JobEnd`]). A pair's job goes on past its
@@ -7631,7 +7292,6 @@ pub(super) fn prove_block_levels_routed(
             greedy_lean_tail,
             last,
             stream_wrap,
-            fixed,
         },
         |sinks| one_machine_base(program, input, base_options, format, options, sinks),
     )?;
@@ -7696,333 +7356,10 @@ fn one_machine_base(
     })
 }
 
-/// What a pair coordinator's base is handed ([`prove_pair_fixed_levels`]): where it states the
-/// merged statement (`observe`, once, as soon as its prepared roots exist), hands each of its own
-/// opened groups (`on_group`), and feeds the worker's groups' words and the block's front
-/// (`feed`, [`Level1Feed`]: words under another plan id are refused).
-pub(crate) struct BaseHooks<'h> {
-    pub observe: crate::block_whir::StatementObserver<'h>,
-    pub on_group: crate::block_whir::GroupObserver<'h>,
-    pub feed: &'h Level1Feed,
-}
-
-/// Route 2 pair, piece 5: the coordinator's fixed chain over the merged statement, on the ONE
-/// levels driver ([`prove_levels_with_base_pair`]). `prove_base` is the pair's base (the
-/// coordinator's commits, the seal and Bind, its own openings and the worker's words,
-/// [`BaseHooks`]); it returns the merged statement. Level 1 is the fixed leaf
-/// and `split` proves it on both machines. The requested final is built by the same driver as
-/// the solo route. The run's `base_proof` is the statement the file states.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prove_pair_fixed_levels(
-    program: crate::block_whir::BlockProgram<'_>,
-    base_options: &crate::ProofOptions,
-    format: &crate::block_whir::BlockFormat,
-    _options: &crate::block_whir::BlockOptions,
-    compression: ProofCompression,
-    stream_wrap: bool,
-    committed_final: bool,
-    split: Option<Level1Split<'_>>,
-    prove_base: impl FnOnce(
-        BaseHooks<'_>,
-    ) -> Result<
-        (
-            crate::block_whir::OwnedBlockStatement,
-            crate::block_whir::BlockStamps,
-        ),
-        String,
-    >,
-) -> Result<LevelsRun<crate::block_whir::OwnedBlockStatement>, String> {
-    let over = prove_levels_with_base_pair(
-        program,
-        base_options,
-        format,
-        LevelsSteps {
-            stop: compression.stop(),
-            beside: true,
-            build_beside: true,
-            greedy_lean_tail: false,
-            last: compression.last(),
-            stream_wrap,
-            fixed: if committed_final {
-                FixedRequest::RequireCommitted
-            } else {
-                FixedRequest::Require
-            },
-        },
-        true,
-        split,
-        |sinks| {
-            let base = prove_base(BaseHooks {
-                observe: sinks.observe,
-                on_group: sinks.on_group,
-                feed: sinks.feed,
-            })?;
-            Ok(BaseDone {
-                base,
-                phase_a_spilled: 0,
-            })
-        },
-    )?;
-    let (base_proof, base_stamps) = over.base;
-    Ok(LevelsRun {
-        base_proof,
-        base_stamps,
-        plan: over.plan,
-        levels: over.levels,
-        proofs: over.proofs,
-        times: over.times,
-        digested_points: over.digested_points,
-    })
-}
-
-/// Route 2 pair, stage 2: what a pair coordinator's driver needs to prove level 1 split with its
-/// worker ([`super::wlfm::prove_wlfm_traces_split`]).
-pub(crate) struct Level1Split<'s> {
-    /// A resident pair's job: under the committed final, level 1's records come from the pinned
-    /// pool, whose pages are already faulted.
-    pub(crate) resident: bool,
-    /// Each of this machine's base groups' level-1 words, as the driver makes them: the worker
-    /// fills the whole level 1 from them and its own.
-    pub on_words: &'s (dyn Fn(usize, &[super::word::LfmWord]) + Sync),
-    /// The exchange with the worker for level 1's groups.
-    pub exchange: &'s mut dyn super::wlfm::GroupExchange,
-}
-
-/// Route 2 pair, stage 2: the worker's level-1 program, made from the fixed level-1 plan
-/// ([`pair_fixed_plan`]) beside its base openings, with the streamed execution's setup.
-pub(crate) struct Level1Program {
-    pub(crate) program: LfmProgram,
-    pub(crate) marks: Vec<u32>,
-    pub(crate) setup: Option<super::executor::PiecedSetup>,
-}
-
-/// [`Level1Program`] for `plan`.
-pub(crate) fn level1_share_program(plan: &WhirBlockPlan) -> Result<Level1Program, String> {
-    let ((program, marks, _), setup) = plan.closed_block_program_marked_beside(
-        true,
-        Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
-            super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
-        }),
-    )?;
-    Ok(Level1Program {
-        program,
-        marks,
-        setup,
-    })
-}
-
-/// The worker's level-1 build prepared on the host from its program. Level 1 is never the
-/// fixed chain's last level, so its build does not depend on the compression.
-pub(crate) fn level1_share_prebuild(
-    plan: &WhirBlockPlan,
-    program: &LfmProgram,
-    cached: &mut Option<std::sync::Arc<WlfmPrebuild>>,
-    cache_on: bool,
-) -> Result<WlfmPrebuild, String> {
-    let compression = ProofCompression::DEFAULT;
-    let rounds = level_rounds(plan);
-    prepare_pair_level1(
-        plan,
-        compression.stop(),
-        compression.last(),
-        cached,
-        cache_on,
-        |rate, levers| prepare_level_as(program, rate, levers, rounds),
-    )
-}
-
-/// Reuse the Pair program's host preparation under the usual admission and
-/// build checks. Keep the uncommitted columns and packs with the compiled program.
-fn prepare_pair_level1(
-    plan: &WhirBlockPlan,
-    stop: LevelStop,
-    last: LastLevel,
-    cached: &mut Option<std::sync::Arc<WlfmPrebuild>>,
-    cache_on: bool,
-    prepare: impl Fn(WlfmRate, WlfmLevers) -> Result<WlfmPrebuild, String>,
-) -> Result<WlfmPrebuild, String> {
-    let kind = level1_kind(plan);
-    let hit = std::cell::Cell::new(false);
-    let mut pre = prepare_as_level_bound(stop, 1, last, kind, |rate, levers| {
-        if let Some(pre) = cached.as_ref()
-            && (pre.artifacts().rate, pre.artifacts().levers()) == (rate, levers)
-        {
-            hit.set(true);
-            return Ok(pre.copy_closing_prebuild());
-        }
-        prepare(rate, levers)
-    })?;
-    if cache_on && pre.artifacts().prep == WlfmPrep::Closing {
-        eprintln!("L1 PREBUILD {}", if hit.get() { "hit" } else { "miss" });
-        if !hit.get() {
-            pre.share_retired_closing_stacks();
-            *cached = Some(std::sync::Arc::new(pre.copy_closing_prebuild()));
-        }
-    }
-    Ok(pre)
-}
-
-/// The worker's level 1 executed as its arena lands, beside its base openings: the front from
-/// Bind's roots and answers first, then every base group's words in any order (its own as it
-/// opens them, the coordinator's as they arrive), then filled. `Ok(None)` when `abort` says so
-/// between pieces (the coordinator will not split level 1). The seconds: the first words, the
-/// last landing, the execution's end and the fill's.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn level1_share_fill(
-    plan: &WhirBlockPlan,
-    program: &LfmProgram,
-    marks: &[u32],
-    setup: Option<super::executor::PiecedSetup>,
-    hasher: super::hash::HasherKind,
-    roots: &[multilinear::whir_commit::Commitment],
-    answers: &[crate::tables::types::FEE],
-    words: impl IntoIterator<Item = Result<(usize, Vec<super::word::LfmWord>), String>>,
-    abort: &dyn Fn() -> bool,
-    pinned_records: bool,
-) -> Result<Option<(super::proof::LfmFilled, [f64; 4])>, String> {
-    std::thread::scope(|scope| {
-        use super::executor::StreamedExecution;
-        use super::word::LfmWord;
-        let pieces = level1_pieces(marks);
-        let npieces = pieces.len();
-        let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
-            (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
-        let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
-        let front = super::whir_block::leaf_arena_under(
-            roots,
-            &plan.r2_front_answers(answers)?,
-            plan.r2_descriptor_words(),
-            Vec::new(),
-            plan.wrap_hash(),
-        )
-        .into_iter()
-        .next()
-        .ok_or("no front")?;
-        let t = std::time::Instant::now();
-        let lean_beside = super::b3l_tables::fill_hold() == super::b3l_tables::B3lHold::Records;
-        let (lean_tx, lean_fill) = spawn_level1_lean_fill(scope, program, None, lean_beside);
-        let mut ex = StreamedExecution::new_pieced_in_order_beside(
-            program,
-            level1_arena_pieces(marks),
-            lean_tx.is_some(),
-            true,
-            true,
-            waves_in_order(),
-            setup,
-            pinned_records,
-        )
-        .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
-        hand_on_lean(&mut ex, lean_tx.as_ref());
-        held[0].set(front).map_err(|_| "the front landed twice")?;
-        ex.land_piece(0, held[0].get().ok_or("the front")?)
-            .map_err(|e| format!("level 1's front: {e:?}"))?;
-        hand_on_lean(&mut ex, lean_tx.as_ref());
-        let mut landed = vec![false; npieces];
-        landed[0] = true;
-        let mut first_word = None;
-        let mut came = vec![false; marks.len() - 1];
-        for item in words {
-            if abort() {
-                return Ok(None);
-            }
-            let (g, w) = item?;
-            first_word.get_or_insert_with(|| t.elapsed().as_secs_f64());
-            let seen = came
-                .get_mut(g)
-                .ok_or_else(|| format!("words for group {g}, not the plan's"))?;
-            if std::mem::replace(seen, true) {
-                return Err(format!("group {g}'s words landed twice"));
-            }
-            by_group[g] = Some(w);
-            for (i, (_, groups)) in pieces.iter().enumerate().skip(1) {
-                if landed[i] || !groups.clone().all(|h| by_group[h].is_some()) {
-                    continue;
-                }
-                let words: Vec<LfmWord> = groups
-                    .clone()
-                    .flat_map(|h| by_group[h].take().unwrap_or_default())
-                    .collect();
-                held[i].set(words).map_err(|_| "a piece landed twice")?;
-                ex.land_piece(i, held[i].get().ok_or("a piece")?)
-                    .map_err(|e| format!("level 1's piece {i}: {e:?}"))?;
-                hand_on_lean(&mut ex, lean_tx.as_ref());
-                landed[i] = true;
-            }
-            if landed.iter().all(|&l| l) {
-                break;
-            }
-        }
-        if !landed.iter().all(|&l| l) {
-            return Err("the base ended before level 1 had every group".into());
-        }
-        let landed_at = t.elapsed().as_secs_f64();
-        let execution = ex
-            .finish()
-            .map_err(|e| format!("level 1's execution: {e:?}"))?;
-        let executed = t.elapsed().as_secs_f64();
-        drop(lean_tx);
-        let prefilled = lean_fill
-            .map(|worker| {
-                let (prefilled, stats) = worker
-                    .join()
-                    .map_err(|_| "the worker's level-1 lean fill panicked")?;
-                eprintln!(
-                    "LEVEL1 SHARE lean fill: {} waves, {} compressions in {:.3} s",
-                    stats.waves, stats.compressions, stats.secs
-                );
-                prefilled
-            })
-            .transpose()?;
-        let mut execution = execution;
-        let paged_s = page_records(&mut execution.records, program.page.as_ref())
-            .map_err(|e| format!("level 1: {e}"))?;
-        eprintln!("PAGED L1: records gathered in {paged_s:.3}s");
-        let filled = super::proof::lfm_fill_executed_parts(
-            program,
-            execution,
-            hasher,
-            executed,
-            super::wlfm::chip_records(),
-            prefilled,
-            fill_parts(),
-        );
-        let filled_at = t.elapsed().as_secs_f64();
-        Ok(Some((
-            filled,
-            [
-                first_word.unwrap_or(f64::NAN),
-                landed_at,
-                executed,
-                filled_at,
-            ],
-        )))
-    })
-}
-
-/// The worker's level-1 build committed on its card, and the worker's level-1 groups
-/// ([`super::wlfm::split_worker_groups`], empty when the level does not split).
-pub(crate) fn level1_share_commit(pre: WlfmPrebuild) -> Result<(WlfmBuild, Vec<usize>), String> {
-    let build = commit_level(pre, 1)?;
-    let worker = super::wlfm::split_worker_groups(&build.artifacts);
-    Ok((build, worker))
-}
-
-/// The worker's level-1 groups proved through `exchange`, which the coordinator assembles.
-pub(crate) fn level1_share_prove(
-    build: &WlfmBuild,
-    worker: &[usize],
-    filled: super::proof::LfmFilled,
-    exchange: &mut dyn super::wlfm::GroupExchange,
-) -> Result<(), String> {
-    exchange.assign(worker);
-    super::wlfm::prove_wlfm_traces_split(build, filled, exchange, &|_| {})?;
-    Ok(())
-}
-
 /// How the levels driver runs ([`prove_levels_with_base`]): where the chain stops, whether level
 /// 1 lands beside the base (`beside`; `false` is the control, every group once the base has
 /// ended) and prepares its stacks beside it (`build_beside`), the lean tail rule, the last
-/// level's format, whether the wrap streams, and the caller's fixed-route request.
+/// level's format and whether the wrap streams.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LevelsSteps {
     pub(crate) stop: LevelStop,
@@ -8031,7 +7368,6 @@ pub(crate) struct LevelsSteps {
     pub(crate) greedy_lean_tail: bool,
     pub(crate) last: LastLevel,
     pub(crate) stream_wrap: bool,
-    pub(crate) fixed: FixedRequest,
 }
 
 /// ★ The levels driver over a PLUGGABLE base. `base` proves (or assembles) the block's base on
@@ -8044,9 +7380,7 @@ pub(crate) struct LevelsSteps {
 /// proved by [`prove_levels_from_level1`]. Returns what `base` returned, the plan, every level,
 /// every level's proof, the digested levels' points and the clock.
 ///
-/// One machine ([`prove_block_levels_routed`]) hands in its own base ([`one_machine_base`]); a
-/// pair's coordinator hands in its half of the merged statement's base with the worker's groups'
-/// words fed in.
+/// One machine ([`prove_block_levels_routed`]) hands in its own base ([`one_machine_base`]).
 pub(crate) fn prove_levels_with_base<T>(
     program: crate::block_whir::BlockProgram<'_>,
     base_options: &crate::ProofOptions,
@@ -8054,32 +7388,6 @@ pub(crate) fn prove_levels_with_base<T>(
     steps: LevelsSteps,
     base: impl FnOnce(BaseSinks<'_>) -> Result<BaseDone<T>, String>,
 ) -> Result<LevelsOver<T>, String> {
-    prove_levels_with_base_pair(program, base_options, format, steps, false, None, base)
-}
-
-/// [`prove_levels_with_base`] for a pair's coordinator (`pair`): its base starts mid-attempt (its
-/// own commits running), so the start purge and card settle are skipped, and level 1's column
-/// builder runs on a pool of its own; `split` (stage 2) hands this machine's level-1 words to the
-/// worker as they are made and proves level 1 split through its exchange.
-pub(crate) fn prove_levels_with_base_pair<T>(
-    program: crate::block_whir::BlockProgram<'_>,
-    base_options: &crate::ProofOptions,
-    format: &crate::block_whir::BlockFormat,
-    steps: LevelsSteps,
-    pair: bool,
-    split: Option<Level1Split<'_>>,
-    base: impl FnOnce(BaseSinks<'_>) -> Result<BaseDone<T>, String>,
-) -> Result<LevelsOver<T>, String> {
-    // Route 2 pair, stage 2: this machine's level-1 words go to the worker as the driver makes
-    // them; level 1's groups are proved split through the exchange.
-    let (on_words, split_exchange, resident) = match split {
-        Some(Level1Split {
-            on_words,
-            exchange,
-            resident,
-        }) => (Some(on_words), Some(exchange), resident),
-        None => (None, None, false),
-    };
     use super::executor::StreamedExecution;
     use super::word::LfmWord;
 
@@ -8090,13 +7398,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         greedy_lean_tail,
         last,
         stream_wrap,
-        fixed,
     } = steps;
-    let committed_final = fixed == FixedRequest::RequireCommitted;
-    let pinned_records = resident && committed_final;
-    if committed_final && !super::route2_fixed::INTEGRATED_FIXED_SUITE {
-        return Err("the committed final requires a supported fixed-key suite".into());
-    }
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
     check_stop(stop)?;
@@ -8107,16 +7409,12 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     check_last_level_format(last)?;
     let pool = program_pool()?;
     let pool = pool.as_ref();
-    // Route 2 pair (fix 2 of the hit's tail): level 1's column builder on a pool of its own, so
-    // its prepare does not hold the program pool the execution's waves land on (one machine
-    // keeps the one pool). The same columns either way.
-    let builder_pool = if pair { builder_pool()? } else { None };
-    let builder_pool = builder_pool.as_ref().or(pool);
+    let builder_pool = pool;
     // What the process freed before this block (an earlier block, its
     // verification) goes back to the OS first, unless the process keeps it
     // for this block's faults ([`crate::alloc_purge::purge_unless_retained`]).
-    let keep = keep_memory() || pair;
-    if keep && !pair {
+    let keep = keep_memory();
+    if keep {
         eprintln!(
             "LEVELS KEEP MEMORY: the purge and the card trim before the clock skipped (a test probe)"
         );
@@ -8152,45 +7450,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let peak_reset = reset_peak_rss();
     // What an earlier block left in the card's pool goes back too.
     let at_start = if keep { None } else { card_settle("start") };
-    // Lane 134, step 1: a ceiling target's level-1 program is prebuilt with its key, before any
-    // block's clock (a resident prover loads it once), and cached under the key the program step
-    // reads.
-    if let Some(t) = super::route2_ceiling::target() {
-        let tp = std::time::Instant::now();
-        let plan_t = t.plan(program, base_options, format)?;
-        let plan_s = tp.elapsed().as_secs_f64();
-        if let Some(key) = plan_t.r2_fixed_program_key(
-            "route2-fixed-level1",
-            &[
-                format!("{format:?}").as_bytes(),
-                format!("{base_options:?}").as_bytes(),
-                format!("{last:?}").as_bytes(),
-            ],
-        ) {
-            match super::program_cache::check_out(&key) {
-                Some(cached) => super::program_cache::check_in(key, cached),
-                None => {
-                    let te = std::time::Instant::now();
-                    let (program, marks, _, _, _, setup) = level1_program(plan_t)?;
-                    eprintln!(
-                        "CEILING PREBUILT level 1 {}: {} instrs | plan {plan_s:.2} s | emit {:.2} s (outside the block clock)",
-                        key.short(),
-                        program.instrs.len(),
-                        te.elapsed().as_secs_f64()
-                    );
-                    super::program_cache::check_in(
-                        key,
-                        super::program_cache::CachedProgram {
-                            program,
-                            marks,
-                            setup,
-                            pair_prebuild: None,
-                        },
-                    );
-                }
-            }
-        }
-    }
     let t0 = std::time::Instant::now();
     let now = || t0.elapsed().as_secs_f64();
     let (stx, srx) = mpsc::channel::<Stated>();
@@ -8284,7 +7543,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let late = settle_late() || super::wlfm_knobs::levels_untrimmed();
     // Level 1's lean round tables filled beside its execution: under the
     // knob, and only where they are held as their records.
-    let lean_beside = (pair || super::wlfm::lean_beside())
+    let lean_beside = super::wlfm::lean_beside()
         && super::b3l_tables::fill_hold() == super::b3l_tables::B3lHold::Records;
     let base_end: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     let base_end_ref = &base_end;
@@ -8294,11 +7553,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     // Level 1's program, emitted by its thread and read by the builder's.
     let program_cell: std::sync::OnceLock<LfmProgram> = std::sync::OnceLock::new();
     let program_ref = &program_cell;
-    // Route 2's fixed level 1 (stage 2a): the program cache's key, the program's marks and its
-    // executor setup, set by the program step (the last one made is the one used), read where
-    // level 1 lets its program go: checked back into the cache there ([`super::program_cache`]).
-    let l1_cache: std::sync::Mutex<Option<L1Cached>> = std::sync::Mutex::new(None);
-    let l1_cache_ref = &l1_cache;
     let (btx, brx) = mpsc::channel::<()>();
     let result = std::thread::scope(|scope| {
         // The builder's thread (`build_beside`): level 1's stacks' columns,
@@ -8330,21 +7584,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     super::wlfm::ProgramRows::of(program),
                     rounds,
                 );
-                let cache = l1_cache_ref
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.as_mut().map(|(_, _, _, pre)| pre.take()));
-                let pre = if let Some(mut cached) = cache.filter(|_| pair && !cfg!(test)) {
-                    let pre = prepare_pair_level1(plan, stop, last, &mut cached, true, prepare)?;
-                    if let Ok(mut slot) = l1_cache_ref.lock()
-                        && let Some((_, _, _, saved)) = slot.as_mut()
-                    {
-                        *saved = cached;
-                    }
-                    pre
-                } else {
-                    prepare_as_level_bound(stop, 1, last, level1_kind(plan), prepare)?
-                };
+                let pre = prepare_as_level_bound(stop, 1, last, level1_kind(plan), prepare)?;
                 let _ = whole_pool_note_ref.set(note.into_inner());
                 let b_end = now();
                 eprintln!(
@@ -8378,11 +7618,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                             &opening,
                             prepared.as_ref(),
                         )
-                        .inspect(|words| {
-                            if let Some(on_words) = on_words {
-                                on_words(g, words);
-                            }
-                        })
                         .map(|words| Worded {
                             group: Some(g),
                             front: Some((roots, answers)),
@@ -8436,81 +7671,15 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             let plan_step = |statement: &crate::block_whir::OwnedBlockStatement,
                              roots: &[crate::block_whir::PreparedRoots]| {
                 on_program_pool(pool, || -> Result<Planned, String> {
-                    let mut plan = fixed_level_plan(
-                        elf_ref,
-                        opts_ref,
-                        format_ref,
-                        statement.view(),
-                        roots,
-                        fixed,
-                    )?;
+                    let mut plan =
+                        level1_plan(elf_ref, opts_ref, format_ref, statement.view(), roots)?;
                     plan.greedy_lean_tail = greedy_lean_tail;
-                    // Lane 134: under a ceiling target the plan's descriptor is its ceiling lift
-                    // (the words the final is checked against are the ceiling verifier's).
-                    if let Some(t) = super::route2_ceiling::target() {
-                        let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
-                        let classes_t = plan_t.r2_classes().ok_or("the ceiling has no leaf")?;
-                        plan.set_ceiling_descriptor(classes_t)?;
-                    }
                     let planned = now();
                     Ok((plan, planned, super::whir_block::take_plan_split()))
                 })
             };
             let program_step = |plan: &WhirBlockPlan| -> Result<Programmed, String> {
-                // Lane 134: under a ceiling target, level 1 is the ceiling's program, emitted from
-                // the ceiling plan and cached under its key like any fixed level 1.
-                let ceiling_target = super::route2_ceiling::target();
-                let plan = match &ceiling_target {
-                    Some(t) => {
-                        let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
-                        eprintln!(
-                            "CEILING level 1: the ceiling program {} for B {}",
-                            plan_t.r2_classes().unwrap_or("?"),
-                            plan.r2_classes().unwrap_or("?")
-                        );
-                        plan_t
-                    }
-                    None => plan,
-                };
-                let key = plan.r2_fixed_program_key(
-                    "route2-fixed-level1",
-                    &[
-                        format!("{format_ref:?}").as_bytes(),
-                        format!("{opts_ref:?}").as_bytes(),
-                        format!("{last:?}").as_bytes(),
-                    ],
-                );
-                if let Some(key) = key {
-                    if let Some(cached) = super::program_cache::check_out(&key) {
-                        // The executor's setup with it (fix 1 of the hit's tail): a copy for this
-                        // proof, the cached one kept for the check-in.
-                        let t = std::time::Instant::now();
-                        let setup = cached.setup.clone();
-                        eprintln!(
-                            "L1CACHE hit {} (hits {}): level 1's program from the cache, setup {} \
-                             (copied in {:.3}s)",
-                            key.short(),
-                            super::program_cache::hits(&key),
-                            if setup.is_some() { "cached" } else { "absent" },
-                            t.elapsed().as_secs_f64()
-                        );
-                        if let Ok(mut c) = l1_cache_ref.lock() {
-                            *c = Some((
-                                key,
-                                cached.marks.clone(),
-                                cached.setup,
-                                cached.pair_prebuild,
-                            ));
-                        }
-                        return Ok((cached.program, cached.marks, 0.0, 0.0, None, setup));
-                    }
-                    eprintln!("L1CACHE miss {}: level 1's program emitted", key.short());
-                }
-                let made = on_program_pool(pool, || level1_program(plan))?;
-                if let (Some(key), Ok(mut c)) = (key, l1_cache_ref.lock()) {
-                    *c = Some((key, made.1.clone(), made.5.clone(), None));
-                }
-                Ok(made)
+                on_program_pool(pool, || level1_program(plan))
             };
             // A confirmed plan: set once, and the words' thread told.
             let publish = |plan: WhirBlockPlan| -> Result<&WhirBlockPlan, String> {
@@ -8620,28 +7789,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
                 (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
             let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
-            // Lane 134: under a ceiling target, B's groups placed on the ceiling's positions
-            // (the host's placement and lifted descriptor), absent positions all zero words.
-            let ceiling_target = super::route2_ceiling::target();
-            let ceiling = match &ceiling_target {
-                Some(t) => {
-                    let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
-                    let classes_t = plan_t.r2_classes().ok_or("the ceiling has no leaf")?;
-                    let (host, placement) = plan.ceiling_host(classes_t, None)?;
-                    for (p, slot) in by_group.iter_mut().enumerate() {
-                        if !placement.presence[p] {
-                            *slot = Some(super::route2_ceiling::absent_words(&marks, p));
-                        }
-                    }
-                    eprintln!(
-                        "CEILING placement {:?} absent {}",
-                        placement.pos_of,
-                        placement.presence.iter().filter(|&&x| !x).count()
-                    );
-                    Some((plan_t, host, placement))
-                }
-                None => None,
-            };
             let placing = super::placement::placement();
             let usage_from = placing.then(|| {
                 (
@@ -8666,7 +7813,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     true,
                     waves_in_order_on,
                     setup,
-                    pinned_records,
+                    false,
                 )
             })
             .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
@@ -8699,11 +7846,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             };
             // Which groups' words came: each group's words come once.
             let mut came = vec![false; marks.len() - 1];
-            if let Some((_, _, placement)) = &ceiling {
-                for (p, c) in came.iter_mut().enumerate() {
-                    *c = !placement.presence[p];
-                }
-            }
             for worded in parts {
                 let Worded {
                     group,
@@ -8713,15 +7855,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     done: words_done,
                     arrived,
                 } = worded?;
-                let group = match (&ceiling, group) {
-                    (Some((_, _, placement)), Some(g)) => Some(
-                        *placement
-                            .pos_of
-                            .get(g)
-                            .ok_or("route 2 ceiling: a group past the placement")?,
-                    ),
-                    (_, g) => g,
-                };
                 if let Some(g) = group {
                     landing.arrivals.push((g, arrived));
                 }
@@ -8730,31 +7863,16 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 if !landed[0]
                     && let Some((roots, answers)) = &front
                 {
-                    let front = match &ceiling {
-                        Some((plan_t, host, placement)) => super::route2_ceiling::ceiling_front(
-                            plan_t,
-                            plan,
-                            roots,
-                            &plan.r2_front_answers(answers)?,
-                            placement,
-                            {
-                                if plan.r2_descriptor_words() != host.arena.as_slice() {
-                                    return Err("route 2 ceiling: the plan's descriptor is not the lift".into());
-                                }
-                                &host.arena
-                            },
-                        )?,
-                        None => super::whir_block::leaf_arena_under(
-                            roots,
-                            &plan.r2_front_answers(answers)?,
-                            plan.r2_descriptor_words(),
-                            Vec::new(),
-                            plan.wrap_hash(),
-                        )
-                        .into_iter()
-                        .next()
-                        .ok_or("no front")?,
-                    };
+                    let front = super::whir_block::leaf_arena_under(
+                        roots,
+                        &plan.r2_front_answers(answers)?,
+                        plan.r2_descriptor_words(),
+                        Vec::new(),
+                        plan.wrap_hash(),
+                    )
+                    .into_iter()
+                    .next()
+                    .ok_or("no front")?;
                     held[0].set(front).map_err(|_| "the front landed twice")?;
                     let at = now();
                     let words = held[0].get().ok_or("the front")?;
@@ -9134,7 +8252,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         program,
         build: first,
     }];
-    let l1_cached = l1_cache.into_inner().ok().flatten();
     let (levels, proofs, digested_points) = prove_levels_from_level1(
         &plan,
         levels,
@@ -9142,8 +8259,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         (execute_from, executed),
         &mut times,
         t0,
-        l1_cached,
-        split_exchange,
         UpperOpts {
             stop,
             last,
@@ -9153,8 +8268,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             commit_next_early: commit_next_early_on,
             next_beside: next_beside_on,
             spilled: (phase_a_spilled, base_spilled),
-            purge_at_end: !pair,
-            committed_final,
         },
         #[cfg(test)]
         carried,
@@ -9369,11 +8482,6 @@ struct UpperOpts {
     next_beside: bool,
     /// Pinned bytes spilled at the base's phase A and at its end (the uploads' log line).
     spilled: (u64, u64),
-    /// Whether the levels' freed pages go back to the OS before returning. A pair's coordinator
-    /// does not wait for it: its file is not out yet, and its resident series purges after the
-    /// block anyway.
-    purge_at_end: bool,
-    committed_final: bool,
 }
 
 /// Every level, every level's proof and the digested levels' points ([`prove_levels_from_level1`]).
@@ -9385,14 +8493,6 @@ type UpperProved = (Vec<Level>, Vec<WlfmProof>, Vec<TablePoints>);
 /// beside level 1's prove, the wrap beside level 2's, under the same knobs. Returns every level,
 /// every level's proof and the digested levels' points; `times` gets each level's clock.
 #[allow(clippy::too_many_arguments)]
-/// Route 2's fixed level 1 kept for the cache's check-in: its key, marks and executor setup.
-type L1Cached = (
-    super::program_cache::ProgramKey,
-    Vec<u32>,
-    Option<super::executor::PiecedSetup>,
-    Option<std::sync::Arc<WlfmPrebuild>>,
-);
-
 #[allow(clippy::too_many_arguments)]
 fn prove_levels_from_level1(
     plan: &WhirBlockPlan,
@@ -9401,8 +8501,6 @@ fn prove_levels_from_level1(
     (execute_from, executed): (f64, f64),
     times: &mut LevelsTimes,
     t0: std::time::Instant,
-    l1_cached: Option<L1Cached>,
-    mut split_exchange: Option<&mut dyn super::wlfm::GroupExchange>,
     upper: UpperOpts,
     #[cfg(test)] carried: test_hooks::Carried,
 ) -> Result<UpperProved, String> {
@@ -9415,8 +8513,6 @@ fn prove_levels_from_level1(
         commit_next_early: commit_next_early_on,
         next_beside: next_beside_on,
         spilled: (phase_a_spilled, base_spilled),
-        purge_at_end,
-        committed_final,
     } = upper;
     let now = || t0.elapsed().as_secs_f64();
     let stamp_uploads = |level, before: Vec<(&str, u64, u64)>, values| {
@@ -9477,14 +8573,7 @@ fn prove_levels_from_level1(
                 scope.spawn(move || {
                     #[cfg(test)]
                     let _hooks = carried.install();
-                    prepare_next(
-                        child,
-                        stop,
-                        count + 1,
-                        last,
-                        greedy_lean_tail,
-                        committed_final,
-                    )
+                    prepare_next(child, stop, count + 1, last, greedy_lean_tail)
                 })
             })
         };
@@ -9539,7 +8628,6 @@ fn prove_levels_from_level1(
                     stream_opts,
                     early_tx,
                     greedy_lean_tail,
-                    committed_final,
                 )
             }));
             None
@@ -9553,35 +8641,7 @@ fn prove_levels_from_level1(
         // thread below, beside the prove.
         let t_release = std::time::Instant::now();
         let free_beside_on = free_beside();
-        // Route 2's fixed level 1 (stage 2a): the program back into the cache, whole (nothing
-        // freed).
-        let taken = match l1_cached {
-            Some((key, marks, setup, pair_prebuild)) => {
-                let id = levels[0].build.artifacts.program_id;
-                super::program_cache::record_level1_id(&key, &id);
-                let program = take_whole_program(&mut levels[0].program, &mut times.sizes);
-                let cols: usize = program.groups.as_array().iter().map(|g| g.data.len()).sum();
-                eprintln!(
-                    "L1CACHE check-in {} instrs {} column felts {cols}",
-                    key.short(),
-                    program.instrs.len()
-                );
-                super::program_cache::check_in(
-                    key,
-                    super::program_cache::CachedProgram {
-                        program,
-                        marks,
-                        setup,
-                        pair_prebuild,
-                    },
-                );
-                TakenProgram {
-                    _instrs: Vec::new(),
-                    _columns: Vec::new(),
-                }
-            }
-            None => take_program(&mut levels[0].program, &mut times.sizes),
-        };
+        let taken = take_program(&mut levels[0].program, &mut times.sizes);
         let taken = match free_beside_on {
             true => Some(taken),
             false => {
@@ -9627,37 +8687,13 @@ fn prove_levels_from_level1(
             .unwrap_or_default();
         let uploads = multilinear::pinned::upload_sources();
         let t = std::time::Instant::now();
-        // Route 2 pair, stage 2: level 1's groups proved by both machines when the level splits
-        // (both derive the worker's groups from this build); a speculative check the worker's
-        // parts failed after level 2 saw them fails the attempt.
-        let split = split_exchange.take().and_then(|exchange| {
-            let worker = super::wlfm::split_worker_groups(&levels[0].build.artifacts);
-            exchange.go(&worker).then_some((exchange, worker))
-        });
-        let proved = match split {
-            Some((exchange, worker)) => {
-                exchange.assign(&worker);
-                super::wlfm::prove_wlfm_traces_split(&levels[0].build, filled, exchange, &observe)
-                    .and_then(|proved| proved.ok_or_else(|| "no assembled proof".to_string()))
-                    .and_then(|proved| {
-                        if proved.restream {
-                            Err(
-                                "the worker's level-1 parts were refused after level 2 read them"
-                                    .to_string(),
-                            )
-                        } else {
-                            Ok(proved.proof)
-                        }
-                    })
-            }
-            _ => super::wlfm::prove_wlfm_traces_observed(
-                &levels[0].build,
-                filled,
-                prefix_check(),
-                WlfmProving::Streamed,
-                &observe,
-            ),
-        }
+        let proved = super::wlfm::prove_wlfm_traces_observed(
+            &levels[0].build,
+            filled,
+            prefix_check(),
+            WlfmProving::Streamed,
+            &observe,
+        )
         .map_err(|e| format!("level 1: {e}"));
         let level1_proved = now();
         drop(piece_tx);
@@ -9856,7 +8892,6 @@ fn prove_levels_from_level1(
                         stream_opts,
                         None,
                         greedy_lean_tail,
-                        committed_final,
                     )
                 });
                 (Some(task), Some(tx))
@@ -10022,10 +9057,7 @@ fn prove_levels_from_level1(
     );
     // What the levels freed, back to the OS before the next block's base,
     // unless the process keeps it for that block (under the retention bound).
-    // A pair's coordinator does it after its file is out, in its series.
-    if purge_at_end {
-        times.purges[1] = crate::alloc_purge::purge_unless_retained();
-    }
+    times.purges[1] = crate::alloc_purge::purge_unless_retained();
     Ok((levels, proofs, digested_points))
 }
 
@@ -10089,41 +9121,6 @@ fn level1_refusal(program: &LfmProgram, what: &str, e: &super::executor::LfmExec
     }
     format!("level 1's {what}: {e:?}")
 }
-
-#[cfg(all(test, feature = "parallel", feature = "test-security"))]
-mod fixed_decision_tests {
-    use super::*;
-
-    /// Review feedback (one fixed-route decision): the basic program's statement (no output),
-    /// derived for the fixed route as the prover asks for it, is not governed; the decision refuses
-    /// it, and its level 1 is today's leaf on today's chain (bound to the statement), so its proof
-    /// is today's file, which the ordinary verifier reads (the shipped fixture of this statement).
-    #[test]
-    fn a_statement_route_2_does_not_govern_takes_todays_leaf_and_chain() {
-        use super::super::levels_file::BlockLevelsFile;
-        let elf = include_bytes!("testdata/basic-program.elf");
-        let bytes = include_bytes!("testdata/basic-program-levels-v14.wproof");
-        let (_, file) = BlockLevelsFile::from_published(bytes, None).expect("the fixture");
-        let format = crate::block_whir::BlockFormat::DEFAULT;
-        let options = super::super::proof::block_base_options_under(&format.zf);
-        let plan = level_plan_with(
-            elf[..].into(),
-            &options,
-            &format,
-            file.statement.view(),
-            PreparedRootsFrom::KeyBuild,
-            None,
-            false,
-        )
-        .expect("the plan");
-        let e = fixed_plan_decision(&plan, file.statement.view()).expect_err("not eligible");
-        assert!(e.contains("does not govern"), "{e}");
-        assert!(matches!(level1_kind(&plan), ChainKind::Bound(id) if id == *plan.id()));
-    }
-}
-
-#[path = "giant_leaf.rs"]
-pub(super) mod giant_leaf;
 
 /// The canonical tier choice depends on the whole level configuration, not on the rows alone.
 #[cfg(all(test, feature = "canon-tiers"))]

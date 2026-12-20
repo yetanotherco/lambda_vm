@@ -808,10 +808,10 @@ impl FixedKeyEntry {
                 OTHER_SUITE.1
             ));
         }
-        let ceiling = super::route2_fixed::INTEGRATED_FIXED_SUITE
+        let ceiling = super::last_level::INTEGRATED_FIXED_SUITE
             && matches!(version, CEILING_KEY_VERSION | EVALUATED_CEILING_KEY_VERSION);
-        let giant = super::route2_fixed::INTEGRATED_FIXED_SUITE && version == GIANT_KEY_VERSION;
-        let committed_exact = super::route2_fixed::INTEGRATED_FIXED_SUITE
+        let giant = super::last_level::INTEGRATED_FIXED_SUITE && version == GIANT_KEY_VERSION;
+        let committed_exact = super::last_level::INTEGRATED_FIXED_SUITE
             && (version == COMMITTED_KEY_VERSION || giant);
         if version != KEY_VERSION && !committed_exact && !ceiling {
             return Err(format!(
@@ -1321,103 +1321,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Piece 7 on the level-1 fixture: the statement's one prepared stack's inputs digest selects
-    /// the entry's roots; the entry with that digest changed in one byte refuses by name, a page
-    /// config changed in one byte moves the digest, and so does another tag. The mutant (count
-    /// only, no digest compare) takes the entry for the changed page: the compare is load-bearing.
-    /// Prints the per-statement time (box gate: at or under 0.5 ms on one thread).
-    #[test]
-    #[cfg(not(feature = "blake2b-320"))]
-    fn the_entry_selects_its_roots_by_the_statements_inputs_digest() {
-        // The fixture's genesis pages are small: force them dense, so the stack holds pages.
-        crate::block_whir::DENSE_PAGES_FORCED.with(|c| c.set(true));
-        let (elf, st) = crate::lfm::whir_block::words_tests::default_level_1_fixture_statement();
-        let format = BlockFormat::DEFAULT;
-        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
-        let mut frame =
-            crate::block_whir::block_frame(st.view(), elf, &opts, &format).expect("frame");
-        let groups: Vec<Vec<u32>> = st.view().groups.to_vec();
-        let t = std::time::Instant::now();
-        let digests = statement_inputs_digests(&frame, &groups, &format).expect("digests");
-        let us = t.elapsed().as_secs_f64() * 1e6;
-        println!("R2KEY inputs digest: {} stacks, {us:.1} us", digests.len());
-        assert_eq!(digests.len(), 1, "one prepared stack");
-        let mut e = entry();
-        e.inputs_digest = digests[0].1;
-        assert_eq!(
-            e.prepared_roots_for_v1(&digests, InputsMutation::Honest)
-                .unwrap(),
-            &e.prepared_roots[..]
-        );
-        let mut other = e.clone();
-        other.inputs_digest[0] ^= 1;
-        let err = other
-            .prepared_roots_for_v1(&digests, InputsMutation::Honest)
-            .unwrap_err();
-        assert!(err.contains("not the entry's"), "{err}");
-        assert!(
-            e.prepared_roots_for_v1(&[], InputsMutation::Honest)
-                .is_err()
-        );
-        // One byte of a page in the stack: another digest.
-        let pages = digests_with_a_page_changed(&mut frame, &groups, &format);
-        assert_ne!(pages, digests, "a page config byte moves the digest");
-        assert!(
-            e.prepared_roots_for_v1(&pages, InputsMutation::Honest)
-                .is_err()
-        );
-        // The mutant: count only, the changed page is taken.
-        assert!(
-            e.prepared_roots_for_v1(&pages, InputsMutation::CountOnly)
-                .is_ok()
-        );
-
-        // v2: selected by the stack's shapes and pages, the entry's frame holding its pages.
-        let t = std::time::Instant::now();
-        let v2 = statement_stacks_v2(&frame, &groups, &format).expect("v2");
-        println!("R2KEY v2: {:.1} us", t.elapsed().as_secs_f64() * 1e6);
-        assert_eq!(v2.len(), 1);
-        assert!(!v2[0].2.is_empty(), "the stack holds pages");
-        e.stack_v2 = v2[0].1;
-        e.frame.pages = crate::lfm::route2_key_build::elf_frame_pages(elf).expect("ELF pages");
-        assert_eq!(
-            e.prepared_roots_for(&v2, InputsMutation::Honest).unwrap(),
-            &e.prepared_roots[..]
-        );
-        let mut moved = e.clone();
-        moved.stack_v2[0] ^= 1;
-        let err = moved
-            .prepared_roots_for(&v2, InputsMutation::Honest)
-            .unwrap_err();
-        assert!(err.contains("not the entry's"), "{err}");
-        // A stack page the entry does not hold (its page list without the stack's first page).
-        let mut short = e.clone();
-        short.frame.pages.retain(|p| p.base != v2[0].2[0].0);
-        let err = short
-            .prepared_roots_for(&v2, InputsMutation::Honest)
-            .unwrap_err();
-        assert!(err.contains("ELF pages"), "{err}");
-        // A private page in the stack.
-        let mut private = v2.clone();
-        private[0].2[0].1 = true;
-        assert!(
-            e.prepared_roots_for(&private, InputsMutation::Honest)
-                .is_err()
-        );
-        // Another page base in the stack: another v2 digest; the mutant (count only) takes it.
-        let mut other_base = v2.clone();
-        other_base[0].1[0] ^= 1;
-        assert!(
-            e.prepared_roots_for(&other_base, InputsMutation::Honest)
-                .is_err()
-        );
-        assert!(
-            e.prepared_roots_for(&other_base, InputsMutation::CountOnly)
-                .is_ok()
-        );
-        crate::block_whir::DENSE_PAGES_FORCED.with(|c| c.set(false));
-    }
-
     #[cfg(not(feature = "blake2b-320"))]
     fn digests_with_a_page_changed(
         frame: &mut crate::block_whir::BlockFrame,
@@ -1489,69 +1392,6 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("flags")
         );
-    }
-
-    /// ★ fk-integ refusal lane, key flags (v13). A committed ceiling entry writes version 13 and
-    /// flags `CEILING | COMMITTED`; the same body as an exact entry writes version 12 and no flags
-    /// byte. Refused at parse: the ceiling bit cleared (flags 2), no bit (0), an unknown bit, the
-    /// committed bit cleared on a committed body (1: the body no longer parses), version 13 over
-    /// an exact entry's bytes (its next byte is no flag), version 12 over a ceiling entry's bytes
-    /// (the flag is read as the frame), and a ceiling over a pair profile. The two well-formed
-    /// encodings are different entries: each is refused by a catalog holding only the other.
-    /// Mutation (scratch, reverted): a flag parse that takes any flags byte as "not committed"
-    /// accepts flags 0 and 2.
-    #[test]
-    fn a_ceiling_flag_cleared_or_set_on_another_entry_is_refused() {
-        use crate::lfm::route2_key_catalog::{FixedCatalog, authenticate_entry};
-        let mut e = entry();
-        e.last_shape = Some(LastShape {
-            lfm_chunks: vec![vec![1 << 20], vec![1 << 16]],
-            b3l: Default::default(),
-            rounds: Some(3),
-        });
-        let exact = e.to_bytes();
-        e.ceiling = true;
-        let ceiling = e.to_bytes();
-        assert_eq!(exact[KEY_MAGIC.len()], COMMITTED_KEY_VERSION);
-        assert_eq!(ceiling[KEY_MAGIC.len()], CEILING_KEY_VERSION);
-        assert_eq!(ceiling.len(), exact.len() + 1);
-        let at = (KEY_MAGIC.len() + 1..exact.len())
-            .find(|&i| exact[i] != ceiling[i])
-            .unwrap();
-        assert_eq!(ceiling[at], CEILING_FLAG | COMMITTED_FLAG);
-        assert_eq!(exact[at..], ceiling[at + 1..], "one flags byte inserted");
-        assert_eq!(FixedKeyEntry::from_bytes(&ceiling).unwrap(), e);
-        assert!(!FixedKeyEntry::from_bytes(&exact).unwrap().ceiling);
-        for flags in [0u8, COMMITTED_FLAG, 4, CEILING_FLAG | 4, 0xff] {
-            let mut bad = ceiling.clone();
-            bad[at] = flags;
-            let err = FixedKeyEntry::from_bytes(&bad).unwrap_err();
-            assert!(err.contains("invalid ceiling key flags"), "{flags}: {err}");
-        }
-        let mut uncommitted = ceiling.clone();
-        uncommitted[at] = CEILING_FLAG;
-        assert!(FixedKeyEntry::from_bytes(&uncommitted).is_err());
-        let mut relabelled = exact.clone();
-        relabelled[KEY_MAGIC.len()] = CEILING_KEY_VERSION;
-        assert!(FixedKeyEntry::from_bytes(&relabelled).is_err());
-        let mut relabelled = ceiling.clone();
-        relabelled[KEY_MAGIC.len()] = COMMITTED_KEY_VERSION;
-        assert!(FixedKeyEntry::from_bytes(&relabelled).is_err());
-        let mut pair = e.clone();
-        pair.profile = crate::lfm::route2_routing::R2Profile::Pair;
-        let err = FixedKeyEntry::from_bytes(&pair.to_bytes()).unwrap_err();
-        assert!(err.contains("solo profile"), "{err}");
-        // The evaluated (v11) body under the ceiling: flags 1.
-        let mut evaluated = entry();
-        evaluated.ceiling = true;
-        let bytes = evaluated.to_bytes();
-        assert_eq!(FixedKeyEntry::from_bytes(&bytes).unwrap(), evaluated);
-        // A catalog of one form refuses the other.
-        for (enrolled, other) in [(&exact, &ceiling), (&ceiling, &exact)] {
-            let catalog = FixedCatalog::build(std::slice::from_ref(enrolled)).unwrap();
-            authenticate_entry(&catalog.root, enrolled, &catalog.paths[0]).unwrap();
-            assert!(authenticate_entry(&catalog.root, other, &catalog.paths[0]).is_err());
-        }
     }
 
     /// c5w3: an entry of the selected compression ([`ProofCompression::FiveWide`], code 6)
@@ -1884,76 +1724,6 @@ pub(crate) mod tests {
         assert_ne!(chain_code(), [0; 32]);
     }
 
-    /// Lane 125 (reviews R-160-FV-FINAL Fable M1, R-160-C5W3 K1 / K5): the key manifest accepts
-    /// an entry whose sha256 it lists, whatever the line's name (two entries of one tuple are both
-    /// listed and both accepted), and refuses an unlisted digest and a line that is not sha256sum's;
-    /// an oversized manifest and an oversized key file are refused before they are read whole.
-    #[test]
-    fn lane125_the_key_manifest_lists_the_entry_by_its_digest() {
-        use sha2::Digest;
-        let bytes = entry().to_bytes();
-        let hex: String = sha2::Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let name = format!("{}.r2fk", tuple_name(&entry().tuple));
-        assert_eq!(name, "2-1-0-0-1-1.r2fk");
-        let ok = format!(
-            "# keys\n{}  6-8-2-1-5-1.r2fk\n{hex}  {name}\n",
-            "0".repeat(64)
-        );
-        check_key_manifest(&bytes, &ok).expect("its own line");
-        check_key_manifest(&bytes, &format!("{hex} *keys/{name}\n")).expect("binary-mode line");
-        // K1: two entries of one tuple (another profile or compression) are both listed and both
-        // accepted; the names are advisory.
-        let mut other = entry();
-        other.compression = ProofCompression::Three;
-        let other_bytes = other.to_bytes();
-        let other_hex: String = sha2::Sha256::digest(&other_bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let both = format!("{hex}  {name}\n{other_hex}  {name}\n");
-        check_key_manifest(&bytes, &both).expect("the first of one tuple's two entries");
-        check_key_manifest(&other_bytes, &both).expect("the second");
-        check_key_manifest(&bytes, &format!("{hex}  any-name\n")).expect("an advisory name");
-        // An entry whose digest no line lists is refused.
-        let mut changed = bytes.clone();
-        let n = changed.len();
-        changed[n - 1] ^= 1;
-        let e = check_key_manifest(&changed, &ok).unwrap_err();
-        assert!(e.contains("not listed"), "{e}");
-        let wrong = format!("{}  {name}\n", "1".repeat(64));
-        assert!(
-            check_key_manifest(&bytes, &wrong)
-                .unwrap_err()
-                .contains("not listed")
-        );
-        // A line that is not sha256sum's is refused.
-        assert!(check_key_manifest(&bytes, &format!("{hex}\n")).is_err());
-        assert!(check_key_manifest(&bytes, &format!("{}  {name}\n", &hex[..63])).is_err());
-        let path = std::env::temp_dir().join(format!("r2fk-manifest-cap-{}", std::process::id()));
-        std::fs::write(&path, vec![b'#'; MAX_KEY_MANIFEST_BYTES as usize + 1]).unwrap();
-        let err = crate::lfm::route2_fixed::read_key_manifest_file(&path).unwrap_err();
-        assert!(err.contains("over"), "{err}");
-        std::fs::write(&path, &ok).unwrap();
-        assert_eq!(
-            crate::lfm::route2_fixed::read_key_manifest_file(&path).unwrap(),
-            ok
-        );
-        let _ = std::fs::remove_file(&path);
-        let dir = std::env::temp_dir().join(format!("r2fk-cap-{}", std::process::id()));
-        std::fs::write(&dir, vec![0u8; MAX_KEY_FILE_BYTES as usize + 1]).unwrap();
-        let err = crate::lfm::route2_fixed::read_fixed_key_file(&dir).unwrap_err();
-        assert!(err.contains("over"), "{err}");
-        std::fs::write(&dir, &bytes).unwrap();
-        assert_eq!(
-            crate::lfm::route2_fixed::read_fixed_key_file(&dir).unwrap(),
-            bytes
-        );
-        let _ = std::fs::remove_file(&dir);
-    }
-
     #[test]
     fn an_entry_of_the_other_suite_is_refused_by_name() {
         let bytes = entry().to_bytes();
@@ -1989,39 +1759,5 @@ pub(crate) mod tests {
             crate::lfm::whir_block::r2_rules_0_to_2(&BlockFormat::DEFAULT, &output, true, true)
                 .unwrap_err();
         assert!(err.contains("not route 2's"), "{err}");
-    }
-
-    /// Lane 34 (final reviews L4 / L2, M3 / M2, L3): the load's cheap refusals come before the
-    /// derivation (an ELF on which no derivation could run is refused by the compare's name), the
-    /// cli's profile is the entry's own compression (never the environment), and the level-1
-    /// identity is a re-derived record.
-    #[test]
-    fn lane34_the_cheap_refusals_come_before_the_derivation() {
-        use crate::lfm::route2_key_build::{load_entry, options_text};
-        let format = BlockFormat::DEFAULT;
-        let elf = b"bytes no derivation can decode";
-        let mut e = entry();
-        e.options = options_text(&format);
-        e.elf_digest = crate::statement::elf_digest(elf);
-        let bytes = e.to_bytes();
-        let err = load_entry(&bytes, elf, &format, ProofCompression::One)
-            .expect_err("another compression");
-        assert!(err.contains("compression"), "{err}");
-        let err = load_entry(&bytes, b"another ELF", &format, ProofCompression::Four)
-            .expect_err("another ELF");
-        assert!(
-            err.contains("the entry's ELF is not the verifier's"),
-            "{err}"
-        );
-        let mut other = e.clone();
-        other.options = b"other options".to_vec();
-        let err = load_entry(&other.to_bytes(), elf, &format, ProofCompression::Four)
-            .expect_err("other options");
-        assert!(err.contains("proof options"), "{err}");
-        assert_eq!(
-            crate::lfm::route2_fixed::fixed_entry_compression(&bytes),
-            Ok(ProofCompression::Four)
-        );
-        assert!(crate::lfm::route2_fixed::fixed_entry_compression(&bytes[..10]).is_err());
     }
 }
