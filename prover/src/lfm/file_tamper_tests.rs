@@ -365,6 +365,10 @@ pub(crate) fn relabelled(parts: &Parts, check: &'static str) -> Vec<Tamper> {
             let mut file = parts.clone();
             file.level = level;
             file.header[5] = level.code();
+            // One card: the profile's own version, so the file reaches the check of its profile.
+            if !parts.range {
+                file.header[4] = block_file_version(level);
+            }
             // Design W's old last level is refused by name before any rule is compared.
             let check = match is_w_before_grind(level.last()) {
                 true => W_BEFORE_GRIND,
@@ -385,7 +389,11 @@ pub(crate) fn empty_map(parts: &Parts) -> Tamper {
     let mut file = parts.clone();
     if !parts.range {
         file.range = true;
-        file.header[4] = CLUSTER_COMPRESSION_FILE_VERSION;
+        // The inner version the range reader takes under the release's range tier file.
+        file.header[4] = match super::cluster_levels::w_on() {
+            true => CLUSTER_COMPRESSION_FILE_VERSION_W,
+            false => CLUSTER_COMPRESSION_FILE_VERSION,
+        };
     }
     file.map = Some(Vec::new());
     Tamper {
