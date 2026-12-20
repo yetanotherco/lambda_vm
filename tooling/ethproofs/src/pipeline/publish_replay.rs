@@ -266,11 +266,12 @@ fn replay(plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome {
     let verifier = Verifier::build(&tools, &elf, dir, 2).unwrap();
     let plans = Arc::new(plans);
     let api = Api::start(Arc::clone(&plans), serial);
+    let http = Http::new(&api.url, "made-up-key".into())
+        .unwrap()
+        .sped_up(SPEED)
+        .until_the_budget();
     let sinks = (0..senders)
-        .map(|_| {
-            let http = Http::new(&api.url, "made-up-key".into()).unwrap();
-            Box::new(http.sped_up(SPEED)) as Box<dyn Sink + Send>
-        })
+        .map(|_| Box::new(http.clone()) as Box<dyn Sink + Send>)
         .collect();
     let finished = Mailbox::<Published>::new(PUBLISH_SLOTS);
     let health = Arc::new(Mutex::new(Health::default()));

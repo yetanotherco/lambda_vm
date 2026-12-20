@@ -223,20 +223,27 @@ fn run(args: Cli) -> Result<(), String> {
         return Err(format!("guest ELF does not exist at {}", elf.display()));
     }
     let cli = args.cli.ok_or("give --cli")?;
-    let make_sink = || -> Result<Box<dyn Sink + Send>, String> {
-        if args.submit {
-            Ok(Box::new(Http::new(
-                args.api_url.as_deref().ok_or("give --ethproofs.api-url")?,
-                std::env::var("ETHPROOFS_API_KEY")
-                    .map_err(|_| "set ETHPROOFS_API_KEY to submit")?,
-            )?))
-        } else {
-            Ok(Box::new(DryRun::new(std::io::stdout())))
+    // One client for every sink, so that a 429 slows them all down.
+    let http = if args.submit {
+        Some(Http::new(
+            args.api_url.as_deref().ok_or("give --ethproofs.api-url")?,
+            std::env::var("ETHPROOFS_API_KEY").map_err(|_| "set ETHPROOFS_API_KEY to submit")?,
+        )?)
+    } else {
+        None
+    };
+    let status_sink = || -> Box<dyn Sink + Send> {
+        match &http {
+            Some(http) => Box::new(http.clone()),
+            None => Box::new(DryRun::new(std::io::stdout())),
         }
     };
     let proved_sinks = (0..pipeline::PUBLISHERS)
-        .map(|_| make_sink())
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|_| match &http {
+            Some(http) => Box::new(http.clone().until_the_budget()),
+            None => status_sink(),
+        })
+        .collect();
     std::fs::create_dir_all(&args.work_dir)
         .map_err(|e| format!("cannot create {}: {e}", args.work_dir.display()))?;
     // Removed if pinning the guest or the prover fails, so a restart loop
@@ -315,8 +322,8 @@ fn run(args: Cli) -> Result<(), String> {
         tools,
         resident,
         verifier,
-        make_sink()?,
-        make_sink()?,
+        status_sink(),
+        status_sink(),
         proved_sinks,
     );
     match args.block {
