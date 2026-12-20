@@ -212,9 +212,11 @@ impl TierFile {
         if self.rule == Self::rule(stop, last) {
             Ok(())
         } else {
-            Err("the tier file was built under another chain rule (compression, stop, last level, \
+            Err(
+                "the tier file was built under another chain rule (compression, stop, last level, \
                  levers, tier rule or range join): refused"
-                .into())
+                    .into(),
+            )
         }
     }
 

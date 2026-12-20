@@ -9155,9 +9155,9 @@ fn prove_levels_from_level1(
         file.check_rule(stop, last)
             .map_err(|e| format!("level 1 (design B change U): {e}"))?;
         file.lookup(&super::designb_tier::level1_tier(
-                &levels[0].build.artifacts,
-            ))
-            .map_err(|e| format!("level 1 (design B change U): {e}"))?;
+            &levels[0].build.artifacts,
+        ))
+        .map_err(|e| format!("level 1 (design B change U): {e}"))?;
     }
     if std::env::var("ZF_POC_PLAN").is_ok_and(|v| v == "1") {
         poc_plan_chain(plan, &levels[0].build, stop, last, greedy_lean_tail)?;
