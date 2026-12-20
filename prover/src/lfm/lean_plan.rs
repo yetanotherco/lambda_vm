@@ -275,6 +275,9 @@ pub struct ShapeTable {
     decode: (usize, usize),
     /// [`Self::digest`], made once.
     digest: std::sync::OnceLock<[u8; 32]>,
+    /// The proof options and the block format the entries were made under (Debug renderings, the
+    /// key [`canonical_kind_airs`] caches its catalog by): [`Self::check_made_for`].
+    made_for: (String, String),
     /// The table's build time, seconds.
     pub build_s: f64,
     /// This table's identity a process ([`Self::id`]): `0` for a default (empty) table.
@@ -337,6 +340,27 @@ impl ShapeTable {
             h.update(format!("{k}|{r:?}\n").as_bytes());
         }
         *h.finalize().as_bytes()
+    }
+
+    /// Refuses a derivation under other proof options or another block format than this table's:
+    /// its kinds, widths and bus constants are theirs.
+    pub(super) fn check_made_for(
+        &self,
+        opts: &crate::ProofOptions,
+        format: &BlockFormat,
+    ) -> Result<(), String> {
+        let (o, f) = &self.made_for;
+        for (what, held, given) in [
+            ("proof options", o, format!("{opts:?}")),
+            ("block format", f, format!("{format:?}")),
+        ] {
+            if *held != given {
+                return Err(format!(
+                    "the release shape table was made under other {what}: refused"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// ★ Every table of a block against its release entry, before the plan and the walk take the
@@ -478,6 +502,7 @@ impl ShapeTable {
             elf_pages,
             decode,
             digest: Default::default(),
+            made_for: (format!("{opts:?}"), format!("{format:?}")),
             build_s: t.elapsed().as_secs_f64(),
             id: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -3111,5 +3136,40 @@ mod tests {
         let mut other = canon.clone();
         other[0].bus_id += 1;
         assert!(!same_but_constants(&other, &canon));
+    }
+
+    /// A derivation under other proof options or another block format than the release table's is
+    /// refused by name.
+    #[test]
+    fn the_release_table_is_refused_under_another_format() {
+        let table = release_table(ELF).expect("the release table");
+        let (format, opts) = base();
+        table.check_made_for(&opts, &format).expect("its own");
+        let mut other = opts.clone();
+        other.grinding_factor ^= 1;
+        let forms = crate::tables::keccak_rnd::KeccakRndForm::LeanLocal;
+        let mut lean_format = BlockFormat {
+            keccak_rnd: forms,
+            ..format
+        };
+        if format!("{lean_format:?}") == format!("{format:?}") {
+            lean_format.keccak_rnd = crate::tables::keccak_rnd::KeccakRndForm::Lean;
+        }
+        let [st, _] = two_statements();
+        for (opts, format, what) in [
+            (&other, &format, "proof options"),
+            (&opts, &lean_format, "block format"),
+        ] {
+            let want = format!("the release shape table was made under other {what}: refused");
+            assert_eq!(table.check_made_for(opts, format), Err(want.clone()));
+            let roots = PreparedRootsFrom::VerifierLean(KeyMode::Host, table);
+            let got = cluster_plan_from(ELF.into(), opts, format, st.view(), roots, None);
+            let e = got.map(drop).expect_err("refused");
+            // Another format may refuse the statement's frame before the plan reads the table.
+            assert!(
+                e == want || (what == "block format" && e.starts_with("statement: ")),
+                "{e}"
+            );
+        }
     }
 }
