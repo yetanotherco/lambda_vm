@@ -1124,3 +1124,192 @@ fn a_w_list_entry_is_held_to_its_shape_and_roots() {
         "a changed shape accepted"
     );
 }
+
+/// ★ A tier chain's last level on the real paths. The PROVER's: built by the levels' own builder,
+/// which settles the identity as it commits, then proved. The VERIFIER's: rebuilt from a release
+/// entry that states the level's shape, its closing roots and its identity. The two identities and
+/// the two configs are equal, and the prover's proof, its nodes in one list, is accepted under the
+/// verifier's artifacts. (A path form folded into the identity on one side alone is refused here.)
+/// Outside the canonical tier choice, as the fixture above.
+#[test]
+#[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
+fn a_tier_chains_last_level_proves_under_the_artifacts_its_verifier_rebuilds() {
+    use super::designb_tier::{TierEntry, level1_tier};
+    use super::last_level::ProofCompression;
+    use super::levels::{ChainKind, LevelStop, build_level_admitting, tier_last_artifacts};
+    use super::route2_key::LastShape;
+    use multilinear::whir_chain::PathForm;
+    // Two queries on the level below alone: a last level's counts are its round form's own.
+    let fast = test_format::set(Some(2));
+    let last = ProofCompression::Two.last();
+    let program = super::b3l_wlfm_tests::honest();
+    let below = build_wlfm_under(
+        &program,
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        WlfmLevers::with_prep(WlfmPrep::Closing),
+        true,
+    )
+    .expect("the lean fixture builds");
+    let proof = prove_wlfm(&program, &below, &[]).expect("proves");
+    let child = WlfmChild {
+        artifacts: below.artifacts.without_columns(),
+        num_public_words: proof.public_words.len(),
+        cap_mux: None,
+    };
+    let leg = wlfm_leg_program(&child).expect("the leg emits");
+    let arena = wlfm_leg_arena(&child, &proof).expect("the leg's arena");
+    drop(fast);
+    let top = build_level_admitting(
+        leg,
+        Some(3),
+        (LevelStop::Levels(2), 2),
+        last,
+        ChainKind::TierClosing,
+    )
+    .expect("the prover's last level");
+    let prover = &top.build.artifacts;
+    assert_eq!(prover.prep, WlfmPrep::ClosingHost);
+    let entry = TierEntry {
+        l1: level1_tier(&below.artifacts),
+        levels: 2,
+        upper_ids: vec![prover.program_id],
+        last: LastShape::of(prover),
+        last_roots: prover.stacks[0].roots.clone(),
+    };
+    let verifier = tier_last_artifacts(&entry, last).expect("the verifier's last level");
+    assert_eq!(verifier.program_id, prover.program_id, "one identity");
+    assert_eq!(verifier.config, prover.config, "one config");
+    assert_eq!(verifier.config.format.paths, PathForm::Frontier);
+    let proof = prove_wlfm(&top.program, &top.build, &[arena]).expect("the last level proves");
+    let nodes = proof.proof.columns[0].polys[0]
+        .frontier()
+        .expect("one list");
+    assert!(!nodes.is_empty());
+    verify_wlfm(&verifier, &proof, &proof.public_words).expect("accepted by the verifier's own");
+    // The form is the verifier's: under paths the same proof is refused.
+    let mut capped = verifier;
+    capped.config.format.paths = PathForm::Capped;
+    verify_wlfm(&capped, &proof, &proof.public_words).expect_err("no paths in it");
+}
+
+/// ★ The one number the frontier form states: a chain's node count, before each chain but the last
+/// in a body of several (only the two-level profile's last level gives one). It is held to exactly
+/// what the chain's positions take: one more or one fewer is refused by that chain, also when the
+/// node is moved to or from its neighbour and both counts say so, and the last chain, which has no
+/// count, takes what is left and nothing over. A count past the bytes left allocates nothing.
+#[test]
+#[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
+fn each_chains_node_count_is_held_to_what_its_positions_take() {
+    use super::last_level::LastLevel;
+    use super::wire::{Out, TightShape, Wire, decode_tight, encode_tight};
+    use super::wlfm::{StackPlace, prepare_wlfm_rounds};
+    use multilinear::whir_commit::Commitment;
+    // Small stacks and one stacked polynomial a group: several groups, a chain each.
+    let _stack = test_format::set_stack_log(17);
+    let _groups = test_format::set_group_polys(1);
+    let program = super::b3l_wlfm_tests::honest();
+    let levers = WlfmLevers {
+        prep: WlfmPrep::EvaluatedBound,
+        ..LastLevel::ON.levers()
+    };
+    let hasher = super::level_split_tests::HASHER;
+    let mut pre = prepare_wlfm_rounds(&program, hasher, WlfmRate::Two, levers, Some(3))
+        .expect("a last level bound by its statement");
+    pre.bind([7; multilinear::whir_hash::WHIR_DIGEST_BYTES])
+        .expect("bound");
+    let build = pre
+        .with_frontier()
+        .expect("host-verified")
+        .commit(StackPlace::Host)
+        .expect("builds");
+    let a = &build.artifacts;
+    let proof = prove_wlfm(&program, &build, &[]).expect("proves");
+    let shape = TightShape::of(a).expect("a tight shape");
+    let words: Vec<_> = proof.public_words.iter().map(|(_, word)| *word).collect();
+    let body = encode_tight(&proof, &shape, &words, 0..0).expect("encodes");
+    let lists: Vec<Vec<Commitment>> = (proof.proof.columns.iter().flat_map(|group| &group.polys))
+        .map(|chain| chain.frontier().expect("one list a chain").to_vec())
+        .collect();
+    let chains = lists.len();
+    assert!(chains >= 3, "{chains} chains");
+    let own: Vec<usize> = lists[..chains - 1].iter().map(Vec::len).collect();
+    let tail = |lists: &[Vec<Commitment>], counts: &[usize]| {
+        let mut out = Out::new(false);
+        for (i, nodes) in lists.iter().enumerate() {
+            if let Some(&count) = counts.get(i) {
+                (count as u64).put(&mut out);
+            }
+            nodes.iter().for_each(|node| node.put(&mut out));
+        }
+        out.into_bytes()
+    };
+    let honest = tail(&lists, &own);
+    let head = body
+        .strip_suffix(honest.as_slice())
+        .expect("the nodes close the body");
+    let verdict = |tail: Vec<u8>| {
+        let back = decode_tight(&[head, &tail].concat(), &shape, words.clone(), 0..0)?;
+        verify_wlfm(a, &back, &back.public_words)
+    };
+    verdict(honest).expect("the honest body");
+    let refused = |name: &str, lists: &[Vec<Commitment>], counts: &[usize], by: &str| {
+        let why = verdict(tail(lists, counts)).expect_err(name);
+        assert!(why.contains(by), "{name}: {why}");
+    };
+    let (rejected, leftover) = ("FrontierRejected", "FrontierLeftover");
+    // The count alone, on the last chain that has one.
+    let at = chains - 2;
+    let with = |at: usize, count: usize| {
+        let mut counts = own.clone();
+        counts[at] = count;
+        counts
+    };
+    refused(
+        "a count one too high",
+        &lists,
+        &with(at, own[at] + 1),
+        leftover,
+    );
+    refused(
+        "a count one too low",
+        &lists,
+        &with(at, own[at] - 1),
+        rejected,
+    );
+    // A node moved between neighbours, both counts changed to match.
+    let counts = |lists: &[Vec<Commitment>]| -> Vec<usize> {
+        lists[..chains - 1].iter().map(Vec::len).collect()
+    };
+    let mut moved = lists.clone();
+    let node = moved[0].pop().unwrap();
+    moved[1].insert(0, node);
+    refused(
+        "a node moved to the next chain",
+        &moved,
+        &counts(&moved),
+        rejected,
+    );
+    let mut moved = lists.clone();
+    let node = moved[1].remove(0);
+    moved[0].push(node);
+    refused(
+        "a node moved to the chain before",
+        &moved,
+        &counts(&moved),
+        leftover,
+    );
+    // The last chain has no count: what is left is its own, neither more nor fewer.
+    let mut other = lists.clone();
+    other[chains - 1].push(lists[0][0]);
+    refused("a node over at the end", &other, &own, leftover);
+    other[chains - 1].truncate(lists[chains - 1].len() - 1);
+    refused("the last node missing", &other, &own, rejected);
+    // Refused at the count, before any node is read.
+    refused(
+        "a count past the bytes left",
+        &lists,
+        &with(0, 1 << 40),
+        "past the limit",
+    );
+}

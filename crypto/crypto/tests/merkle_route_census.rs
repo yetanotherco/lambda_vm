@@ -116,7 +116,10 @@ fn the_verifiers_open_trees_through_the_capped_check() {
     assert!(body("fn in_tree").contains("positions.all(|at| at >> depth == 0)"));
     let climb = body("fn climb");
     assert!(climb.contains("for level in 0..depth {"), "{climb}");
-    assert!(climb.contains("top.next().is_none().then_some(root)"), "{climb}");
+    assert!(
+        climb.contains("top.next().is_none().then_some(root)"),
+        "{climb}"
+    );
     // It is the WHIR round verifier's alone, behind the chain's own path form.
     let mut files = Vec::new();
     for dir in ["crypto", "prover/src", "bin/cli/src"] {

@@ -1500,7 +1500,10 @@ impl Refusal {
         match self {
             Refusal::Before(e) => e,
             Refusal::Chain { cause, poly, .. } => match cause {
-                Error::GroupedShape(_) => cause,
+                Error::GroupedShape(_)
+                | Error::FrontierShape(_)
+                | Error::FrontierRejected { .. }
+                | Error::FrontierLeftover { .. } => cause,
                 _ => Error::ColumnOpeningRejected { column: poly },
             },
         }

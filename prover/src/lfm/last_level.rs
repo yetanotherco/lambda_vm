@@ -1695,10 +1695,9 @@ mod block_form_tests {
                 ChainKind::Bound(_) if tier => &block[1..2],
                 ChainKind::Bound(_) => &block[..2],
                 ChainKind::TierClosing if tier => &block,
-                ChainKind::FixedClosing | ChainKind::FixedClosingHost => &[
-                    FIXED_FILE_VERSION,
-                    FIXED_COMMITTED_FILE_VERSION,
-                ],
+                ChainKind::FixedClosing | ChainKind::FixedClosingHost => {
+                    &[FIXED_FILE_VERSION, FIXED_COMMITTED_FILE_VERSION]
+                }
                 // No file of this build ends in one.
                 ChainKind::TierClosing | ChainKind::Unbound => &[],
             };

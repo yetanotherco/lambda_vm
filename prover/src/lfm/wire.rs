@@ -597,11 +597,20 @@ wire_struct!(BatchedArgue<E> { bus_outputs, gkr, constraint, factor_values, redu
 #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
 thread_local! {
     static FIRST_TIGHT_PATH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FRONTIER_COUNTS: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
 pub(crate) fn take_first_tight_path_offset() -> Option<usize> {
     FIRST_TIGHT_PATH.with(std::cell::Cell::take)
+}
+
+/// The node counts the last frontier body decoded on this thread stated: one for each of its
+/// chains but the last.
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+pub(crate) fn take_frontier_counts() -> Vec<usize> {
+    FRONTIER_COUNTS.with(std::cell::RefCell::take)
 }
 
 /// A Merkle path. Under [`WireFormat::Dedup`] each sibling is a varint: 0 and
@@ -2038,7 +2047,9 @@ pub(crate) fn decode_tight(
         let mut chains: Vec<_> = (columns.iter_mut().flat_map(|group| &mut group.polys)).collect();
         let last = chains.pop().ok_or("a Merkle frontier without a chain")?;
         for chain in chains {
-            let nodes = r.vec(r.left() / NODE_BYTES)?;
+            let nodes: Vec<Commitment> = r.vec(r.left() / NODE_BYTES)?;
+            #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+            FRONTIER_COUNTS.with(|counts| counts.borrow_mut().push(nodes.len()));
             chain.set_frontier(nodes).map_err(|e| e.to_string())?;
         }
         let left = r.left();
