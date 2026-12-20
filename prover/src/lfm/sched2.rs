@@ -1157,7 +1157,7 @@ pub(crate) struct Ctx<'a> {
     /// The release memo on disk: written by the sweep, read lazily by a frozen walk.
     pub(crate) disk: Disk<'a>,
     /// Stored macros (change L): every confirmed record is a K or C group's structure alone
-    /// ([`parse_macros`]). A K or C group whose key it holds takes a stripped run of its own
+    /// ([`MacroFile`]). A K or C group whose key it holds takes a stripped run of its own
     /// emitter for its literal lanes; a group of any other class, or a capture that does not fit
     /// the record, is emitted as without it.
     pub(crate) capture: bool,
@@ -2501,7 +2501,9 @@ fn walk_parts(
                                 .insert(key.clone(), MemoState::Confirmed(rec.clone()));
                             confirmed = Some(rec);
                         }
+                        // A release macro is for a capturing walk only: it holds no literal lanes.
                         if confirmed.is_none()
+                            && ctx.capture
                             && let Disk::Macros(file) = ctx.disk
                         {
                             confirmed = file.get(key).transpose()?;
@@ -3600,12 +3602,19 @@ pub(crate) fn schedule_entries(
             let memo: Memo = Mutex::new(HashMap::new());
             let full = Ctx {
                 memo: &memo,
+                disk: Disk::None,
                 capture: false,
                 kc: KcWalk::Off,
                 ..*ctx
             };
             let mut fst = Stats::default();
             let fparts = walk_parts(&full, plan, of, workers, &mut fst)?;
+            if fst.hits != 0 {
+                return Err(format!(
+                    "design B verify: {} groups of the walk with every group emitted took a record",
+                    fst.hits
+                ));
+            }
             let (fentries, fleaves, _) = entries_of_parts(&fparts, workers)?;
             let r = entries_equal(&entries, &fentries).and_then(|()| {
                 (fleaves == leaves)
@@ -4641,7 +4650,7 @@ mod tests {
         // No structural stream digest.
         let mut nos = rec.clone();
         nos.stream = [0; 32];
-        assert!(refused(&macros_bytes(&[(K_KEY.into(), nos)])).contains("stream digest"));
+        assert!(refused(&macros_bytes(&[(K_KEY.into(), nos.clone())])).contains("stream digest"));
         // A key of another class (a page group, a mixed group).
         for k in [
             "PAGE_W/(8, 12)/Some(3);|L",
@@ -4693,6 +4702,22 @@ mod tests {
         }
         let c = || f.get(C_KEY).expect("held").expect("a sound record");
         assert!(Arc::ptr_eq(&c(), &c()));
+        // Two threads asking for one bad record at once, its first use: both are refused.
+        let bytes = macros_bytes(&[(K_KEY.into(), nos)]);
+        for _ in 0..200 {
+            let f = MacroFile::open(bytes.clone()).expect("the file opens");
+            let start = std::sync::Barrier::new(2);
+            let ask = || {
+                start.wait();
+                f.get(K_KEY).expect("held").err()
+            };
+            let (a, b) = std::thread::scope(|s| {
+                let (a, b) = (s.spawn(ask), s.spawn(ask));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(a.as_deref(), Some("macro 0: no structural stream digest"));
+            assert_eq!(a, b);
+        }
         assert!(f.get("CPU/(1, 1)/None;|L").is_none());
     }
 

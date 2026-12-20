@@ -31,7 +31,7 @@ use crate::tables::types::{FE, FEE};
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
 /// The environment variable that names the release macros of K and C groups (`DBMAC003`,
-/// [`super::sched2::parse_macros`]). Unset: every group is emitted (the walk as before).
+/// [`super::sched2::MacroFile`]). Unset: every group is emitted (the walk as before).
 pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
 
 /// The release macros [`MACROS_ENV`] names, read once a process: (path, file).
