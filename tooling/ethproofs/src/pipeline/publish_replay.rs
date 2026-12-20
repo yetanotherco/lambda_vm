@@ -407,20 +407,18 @@ fn unanswered_sends_in_a_row_drop_no_block() {
 /// and frees its height.
 #[test]
 fn a_publication_ends_with_a_poisoned_lock() {
-    let in_flight = Mutex::new(BTreeSet::from([7]));
+    let outbox = Outbox::new(Mailbox::new(PUBLISH_SLOTS), 1);
+    outbox.heights().insert(7);
     thread::scope(|scope| {
         let poison = scope.spawn(|| {
-            let _guard = in_flight.lock().unwrap();
+            let _guard = outbox.heights.lock().unwrap();
             panic!("poison the lock");
         });
         assert!(poison.join().is_err());
     });
-    assert!(in_flight.is_poisoned());
-    drop(Publishing {
-        block: 7,
-        in_flight: &in_flight,
-    });
-    assert!(in_flight.lock().unwrap_err().into_inner().is_empty());
+    assert!(outbox.heights.is_poisoned());
+    drop(Height(&outbox, 7));
+    assert!(outbox.heights().is_empty());
 }
 
 /// 14,400 blocks, as many as two live days, through one publisher and through

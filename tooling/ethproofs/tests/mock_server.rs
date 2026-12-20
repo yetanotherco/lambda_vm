@@ -1717,6 +1717,8 @@ fn a_held_block_sends_proving_and_proved_only() {
 #[derive(Clone, Default)]
 struct Holding {
     posts: Posts,
+    /// The block whose first post panics, once let go.
+    panics: Arc<Mutex<Option<u64>>>,
     held: Arc<Mutex<Vec<u64>>>,
     open: Arc<AtomicUsize>,
     most_open: Arc<AtomicUsize>,
@@ -1752,6 +1754,8 @@ impl Sink for Holding {
         wait_until("the held post", || {
             !self.held.lock().unwrap().contains(&block)
         });
+        let panics = self.panics.lock().unwrap().take_if(|at| *at == block);
+        assert!(panics.is_none(), "the sink panics");
         self.open.fetch_sub(1, Ordering::SeqCst);
         Ok(PostOutcome::DryRun)
     }
@@ -1906,4 +1910,38 @@ echo done >> '{dir}/verified'"#,
     assert!(!dir.path().join("overlap").exists());
     let verified = std::fs::read_to_string(dir.path().join("verified")).unwrap();
     assert_eq!(verified.lines().count(), PUBLISHERS);
+}
+
+/// A publisher that panics loses its own block only: a waiting proof of the
+/// same height and every later block are published, and proving goes on. The
+/// shutdown reports the panic.
+#[test]
+fn a_publisher_that_panics_stops_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    let proved = Holding::new([BLOCK]);
+    *proved.panics.lock().unwrap() = Some(BLOCK);
+    let follower = start_publishing(dir.path(), tools, &proved);
+    prove(&follower, dir.path(), BLOCK);
+    wait_published(&proved.posts, BLOCK);
+    let mut again = follower_job(dir.path(), BLOCK, false);
+    again.work_dir = dir.path().join("block-again");
+    let second = again.work_dir.join(format!("proof_{BLOCK}.bin"));
+    assert!(follower.enqueue(again, Timeline::new(BLOCK, None, SystemTime::now())));
+    wait_for(&second);
+    proved.let_go();
+    wait_until("the second proof of the height", || {
+        proved.proved().len() == 2
+    });
+    for block in BLOCK + 1..BLOCK + 8 {
+        prove(&follower, dir.path(), block);
+        wait_published(&proved.posts, block);
+    }
+    assert_eq!(
+        follower.shutdown().unwrap_err(),
+        "a follower worker panicked"
+    );
+    let sent: Vec<u64> = [BLOCK].into_iter().chain(BLOCK..BLOCK + 8).collect();
+    assert_eq!(proved.proved(), sent);
 }
