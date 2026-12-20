@@ -1697,14 +1697,20 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
 
 /// ★ Test 7: no emitter reads what it emitted. A part counted alone is its
 /// count in the whole program only if no emitter's output depends on what
-/// it emitted before; outside the test files, a builder's instructions,
-/// read counts, emitted count and next address are read only where a
-/// part's rows are counted or a part's end is marked: the chip probe, the
-/// count pass, the leaf's and the leg's marks, the chains' test marks and
-/// the fold pass's final address; and a builder is sealed, or set counting,
-/// only by the builder itself, the count pass and the fold pass. Each use
-/// is counted per function, so a new one inside an allowed function moves
-/// the pin too.
+/// it emitted before. So outside test code a builder's instructions, read
+/// counts, emitted count and next address are read only
+/// - as a mark's argument: the mark functions return nothing (held below);
+/// - by a driver of the walk ([`DRIVERS`]): it emits through the plan alone
+///   and hands the emission nothing it read (held below);
+/// - by the decided-constant assertions of the K / C adapter (held below);
+/// - by the functions listed, where a part's rows are counted or its end is
+///   found: the chip probe, the count pass, the parts emitted alone and the
+///   fold pass's final address, and the marks of the leaf's and route 2's
+///   parts.
+///
+/// A builder is sealed, or set counting, only by itself, the count pass, the
+/// fold pass and the drivers. Each use is counted per function, so a new one
+/// inside an allowed function moves the pin too.
 ///
 /// A completeness aid, not a soundness check: every prediction the count
 /// pass makes is held to the fold pass before anything is accepted, so an
@@ -1712,18 +1718,67 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
 #[test]
 fn no_emitter_reads_the_instructions_it_emitted() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lfm");
+    let sources: std::collections::BTreeMap<String, String> = std::fs::read_dir(&root)
+        .expect("the lfm sources")
+        .filter_map(|entry| {
+            let path = entry.expect("an entry").path();
+            let name = path.file_name()?.to_str()?.to_string();
+            let read = name
+                .ends_with(".rs")
+                .then(|| std::fs::read_to_string(&path));
+            Some((name, read?.expect("a source file")))
+        })
+        .collect();
+    let test_attribute = |line: &str| {
+        let line = line.trim();
+        line == "#[test]" || line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,")
+    };
+    // The files a test-only `mod name;` declares (under its `#[path]`, if any).
+    let mut test_files = std::collections::BTreeSet::new();
+    for src in sources.values() {
+        let lines: Vec<&str> = src.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(module) = line.strip_suffix(';').and_then(|l| l.split("mod ").nth(1)) else {
+                continue;
+            };
+            let attributes = || lines[..i].iter().rev().take_while(|l| l.starts_with("#["));
+            if attributes().any(|l| test_attribute(l)) {
+                let path = attributes().find_map(|l| l.strip_prefix("#[path = \""));
+                test_files.insert(path.map_or(format!("{module}.rs"), |p| {
+                    p.trim_end_matches("\"]").to_string()
+                }));
+            }
+        }
+    }
+    // Whether the use at `at` is in test code: an inline test module, or a function that is a
+    // test or is compiled for tests only.
+    let in_test_code = |src: &str, at: usize, f: usize| {
+        let attributed = |item_at: usize| {
+            src[..src[..item_at].rfind('\n').unwrap_or(0)]
+                .lines()
+                .rev()
+                .take_while(|l| l.trim_start().starts_with("#[") || l.trim().starts_with("///"))
+                .any(test_attribute)
+        };
+        let module = src[..at].rmatch_indices("\nmod ").find_map(|(m, _)| {
+            let inline = src[m + 1..].lines().next()?.ends_with(" {");
+            (inline && !src[m..at].contains("\n}\n")).then_some(m + 1)
+        });
+        attributed(f) || module.is_some_and(attributed)
+    };
+    let mark = |src: &str, at: usize| {
+        let start = [";", "{\n", "}\n"]
+            .iter()
+            .filter_map(|end| src[..at].rfind(end))
+            .max()
+            .unwrap_or(0);
+        MARKS.iter().any(|m| src[start..at].contains(m))
+    };
     let mut found: std::collections::BTreeMap<(String, String, &str), usize> = Default::default();
-    for entry in std::fs::read_dir(&root).expect("the lfm sources") {
-        let path = entry.expect("an entry").path();
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
+    for (name, src) in &sources {
+        if name.ends_with("_tests.rs") || name == "tests.rs" || test_files.contains(name) {
             continue;
         }
-        let src = std::fs::read_to_string(&path).expect("a source file");
         for accessor in [
             ".instrs()",
             ".read_counts()",
@@ -1735,17 +1790,15 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ] {
             for (at, _) in src.match_indices(accessor) {
                 // The function the use sits in: the last `fn ` before it.
-                let before = &src[..at];
-                let f = before
-                    .rfind("fn ")
-                    .map(|k| {
-                        before[k + 3..]
-                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                            .next()
-                            .unwrap_or("")
-                            .to_string()
-                    })
-                    .unwrap_or_default();
+                let f = src[..at].rfind("fn ").unwrap_or(0);
+                if mark(src, at) || in_test_code(src, at, f) {
+                    continue;
+                }
+                let f = src[f + 3..at]
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
                 *found.entry((name.clone(), f, accessor)).or_insert(0) += 1;
             }
         }
@@ -1755,9 +1808,33 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("builder.rs", "finish_counting", ".seal()", 1),
         ("builder.rs", "finish_folding", ".seal()", 1),
         ("builder.rs", "push_instr", ".seal()", 1),
-        // Tests only: the oracle's reference, every part on one builder.
-        ("levels.rs", "level1_on_one_builder", ".next_addr()", 1),
-        ("levels.rs", "level1_on_one_builder", ".seal()", 1),
+        // Held below: compared with the fresh row's address, nothing else.
+        ("kc_adapter.rs", "ext_const_use", ".next_addr()", 1),
+        ("kc_adapter.rs", "felt_const_use", ".next_addr()", 1),
+        // Route 2, marks only (part ends, stage marks, a fault probe's address range): no emission reads them.
+        ("route2_bin.rs", "charge", ".instrs()", 2),
+        ("route2_bin.rs", "emit_tuple_bin_gated", ".instrs()", 1),
+        ("route2_phase_c.rs", "emit_rank_binding", ".next_addr()", 2),
+        // Takes no builder: it reads the finished rows of one it made, to place the hints.
+        ("route2_open.rs", "envelope_layout", ".instrs()", 1),
+        // The walk's drivers (held below).
+        ("sched2.rs", "kc_decoded_run", ".next_addr()", 2),
+        ("sched2.rs", "kc_decoded_run", ".seal()", 1),
+        ("sched2.rs", "record_group", ".next_addr()", 1),
+        ("sched2.rs", "record_group", ".seal()", 1),
+        ("sched2.rs", "walk_parts", ".next_addr()", 4),
+        ("sched2.rs", "walk_parts", ".seal()", 6),
+        ("sched2_pcut.rs", "group_cut_v3", ".next_addr()", 1),
+        ("sched2_pcut.rs", "group_cut_v3", ".seal()", 2),
+        ("sched2_pcut.rs", "piece_cut", ".next_addr()", 1),
+        ("sched2_pcut.rs", "piece_cut", ".seal()", 2),
+        ("sched2_prec.rs", "group_stamps", ".next_addr()", 1),
+        ("sched2_prec.rs", "group_stamps", ".seal()", 2),
+        ("sched2_prec.rs", "record_group", ".next_addr()", 1),
+        ("sched2_prec.rs", "record_group", ".seal()", 1),
+        // The tiled P3 / level-1 census (a test-only module): its parts' instruction and address ranges.
+        ("tiled_p3.rs", "emit", ".emitted()", 2),
+        ("tiled_p3.rs", "emit", ".next_addr()", 2),
         ("whir_block.rs", "chip_loads_by_emission", ".instrs()", 1),
         (
             "whir_block.rs",
@@ -1775,88 +1852,128 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("whir_block.rs", "count_parts_chunked", ".next_addr()", 3),
         ("whir_block.rs", "count_parts_chunked", ".read_counts()", 3),
         ("whir_block.rs", "emit_front_alone", ".seal()", 1),
-        ("whir_block.rs", "emit_part_alone", ".next_addr()", 1),
-        ("whir_block.rs", "emit_part_alone", ".seal()", 2),
-        ("whir_block.rs", "emit_leaf_over", ".emitted()", 2),
+        // The rows the carried entry took, reported, never emitted.
+        ("whir_block.rs", "emit_leaf_group_inner", ".emitted()", 2),
         ("whir_block.rs", "emit_leaf_over", ".instrs()", 3),
         ("whir_block.rs", "emit_leaf_tail", ".instrs()", 1),
+        ("whir_block.rs", "emit_part_alone", ".next_addr()", 1),
+        ("whir_block.rs", "emit_part_alone", ".seal()", 2),
         ("whir_block.rs", "held_part_count", ".instrs()", 1),
         ("whir_block.rs", "held_part_count", ".next_addr()", 1),
         ("whir_block.rs", "held_part_count", ".read_counts()", 1),
         ("whir_chain.rs", "mark", ".instrs()", 1),
-        ("wlfm_leg.rs", "emit_wlfm_leg_digesting", ".emitted()", 3),
-        // Route 2, marks only (part ends, stage marks, a fault probe's address range): no emission reads them.
-        ("route2_bin.rs", "emit_tuple_bin_gated", ".instrs()", 1),
-        ("route2_phase_c.rs", "emit_rank_binding", ".next_addr()", 2),
-        ("whir_block.rs", "emit_leaf_group_inner", ".emitted()", 9),
-        ("whir_stacked.rs", "emit_bounded_run", ".emitted()", 4),
-        // Route 2, tests and their row counters only (inline test modules and #[cfg(test)] helpers).
-        // The tiled P3 / level-1 census (a test-only module): its parts' instruction and address ranges.
-        ("tiled_p3.rs", "emit", ".emitted()", 2),
-        ("tiled_p3.rs", "emit", ".next_addr()", 2),
-        // The S0 census (a `#[cfg(test)]` module): the level-1 program emitted with its marks.
-        ("s0_census.rs", "emit_with_marks", ".emitted()", 4),
-        ("s0_census.rs", "emit_with_marks", ".instrs()", 3),
-        (
-            "mask.rs",
-            "the_constant_forms_emit_what_the_unmasked_code_emits",
-            ".emitted()",
-            8,
-        ),
-        (
-            "route2_bin.rs",
-            "a_round_bounded_or_both_fixed",
-            ".instrs()",
-            3,
-        ),
-        ("route2_bin.rs", "charge", ".instrs()", 2),
-        ("route2_bin.rs", "straight_bin_rows", ".instrs()", 2),
-        ("route2_bin.rs", "tuple_bin_rows", ".instrs()", 2),
-        ("route2_open.rs", "bounded", ".instrs()", 3),
-        (
-            "route2_open.rs",
-            "carried_absorb_rows_by_chip",
-            ".instrs()",
-            2,
-        ),
-        ("route2_open.rs", "envelope_layout", ".instrs()", 1),
-        ("route2_open.rs", "native", ".instrs()", 3),
-        ("route2_open.rs", "price", ".instrs()", 2),
-        ("route2_open.rs", "program", ".instrs()", 17),
-        ("route2_open.rs", "rows", ".instrs()", 2),
-        (
-            "route2_open.rs",
-            "the_carried_absorb_rows_by_part",
-            ".instrs()",
-            2,
-        ),
-        (
-            "route2_open.rs",
-            "the_envelope_hints_in_the_canonical_order",
-            ".instrs()",
-            1,
-        ),
-        (
-            "route2_phase_c.rs",
-            "route2_typed_body_rows_of_fresh_statements",
-            ".instrs()",
-            2,
-        ),
-        (
-            "route2_routing.rs",
-            "every_routed_class_emits_its_routed_stream_at_its_caps",
-            ".instrs()",
-            2,
-        ),
     ]
     .iter()
     .map(|&(file, f, a, n)| ((file.to_string(), f.to_string(), a), n))
     .collect();
     assert_eq!(
         found, allowed,
-        "the readers of a builder's emission outside the test files"
+        "the readers of a builder's emission outside test code"
     );
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = |file: &str, f: &str| -> String {
+        let src = &sources[file];
+        let at = src
+            .match_indices(&format!("fn {f}("))
+            .map(|(at, _)| at)
+            .find(|&at| !in_test_code(src, at, at))
+            .unwrap_or_else(|| panic!("{file}: fn {f}"));
+        let line = &src[src[..at].rfind('\n').map_or(0, |n| n + 1)..];
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let end = src[at..].find(&format!("\n{indent}}}\n")).expect("its end");
+        flat(&src[at..at + end])
+    };
+    // A mark returns nothing, so no emission can read it.
+    for (file, f) in [
+        ("verify_stamps.rs", "mark_part_end"),
+        ("verify_stamps.rs", "poc_mark"),
+        ("whir_block.rs", "mark"),
+    ] {
+        let src = flat(&sources[file]);
+        let at = src.find(&format!("fn {f}(")).expect("the mark");
+        let signature = &src[at..at + src[at..].find(" {").expect("its body")];
+        assert!(signature.ends_with(')'), "{file}: {signature}");
+    }
+    // A driver calls on its builder nothing that emits, and the plan's emission takes the
+    // builder, the front, the group and the arena cursor: no address or count the driver read.
+    for (file, f) in DRIVERS {
+        let body = body(file, f);
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        for builder in ["b.", "b0.", "bt."] {
+            for (at, _) in body.match_indices(builder) {
+                let after = &body[at + builder.len()..];
+                let method = after.split(|c| !word(c)).next().unwrap();
+                if body[..at].ends_with(word) || !after[method.len()..].starts_with('(') {
+                    continue; // Another name's end, or a field.
+                }
+                // `for b in glue..`: a recipe list, not the builder.
+                let recipes = ["push", "repeat"].contains(&method)
+                    && body[..at].contains("for b in glue.into_iter()");
+                assert!(
+                    DRIVER_CALLS.contains(&method) || recipes,
+                    "{file}: {f} calls `{builder}{method}(`"
+                );
+            }
+        }
+        let mut emissions = 0;
+        for (at, _) in body.match_indices("plan.s2_emit_") {
+            let call = &body[at..at + body[at..].find(')').unwrap() + 1];
+            assert!(DRIVER_EMISSIONS.contains(&call), "{file}: {f}: `{call}`");
+            emissions += 1;
+        }
+        assert!(emissions > 0, "{file}: {f} drives an emission");
+    }
+    // The K / C adapter's decided constants: the address read before a fresh row is only
+    // compared with the row's own.
+    for (f, row) in [("ext_const_use", "e"), ("felt_const_use", "f")] {
+        let body = body("kc_adapter.rs", f);
+        assert_eq!(body.matches("first").count(), 2, "{f}: {body}");
+        assert!(body.contains("let first = self.next_addr();"), "{f}");
+        assert!(
+            body.contains(&format!("assert!( {row}.addr().0 >= first,")),
+            "{f}"
+        );
+    }
 }
+
+/// The marks: what they are given goes to a thread's record, never back to an emission.
+const MARKS: [&str; 3] = ["poc_mark(", "stage_marks::mark(", "mark_part_end("];
+
+/// The level-1 walk's drivers, shared by the prover's page order and the verifier: each runs the
+/// plan's emission of one part on a builder of the walk and seals what came out.
+const DRIVERS: [(&str, &str); 7] = [
+    ("sched2.rs", "kc_decoded_run"),
+    ("sched2.rs", "record_group"),
+    ("sched2.rs", "walk_parts"),
+    ("sched2_pcut.rs", "group_cut_v3"),
+    ("sched2_pcut.rs", "piece_cut"),
+    ("sched2_prec.rs", "group_stamps"),
+    ("sched2_prec.rs", "record_group"),
+];
+
+/// The builder's methods a driver may call: none of them emits.
+const DRIVER_CALLS: [&str; 8] = [
+    "closed_prologue",
+    "is_release",
+    "next_addr",
+    "resume_at",
+    "s2_recycle",
+    "seal",
+    "set_pieces",
+    "take_pieces",
+];
+
+/// A driver's calls of the plan's emission, argument for argument.
+const DRIVER_EMISSIONS: [&str; 8] = [
+    "plan.s2_emit_group(b, front, g, &mut at)",
+    "plan.s2_emit_group(&mut b, &front, g, &mut at)",
+    "plan.s2_emit_group(&mut b, &fr, g, &mut at2)",
+    "plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)",
+    "plan.s2_emit_front_of(of, &mut b, &mut at)",
+    "plan.s2_emit_front_of(of, &mut b0, &mut at0)",
+    "plan.s2_emit_front_of(of, &mut bt, &mut at)",
+    "plan.s2_emit_tail_of(of, &mut bt, &front_t, &outputs, 0)",
+];
 
 // ======================= hand-built programs in pieces =======================
 
@@ -3231,8 +3348,7 @@ struct UniformAlone {
     plan: WhirBlockPlan,
     f: Fixture,
     seats: Vec<Seeds>,
-    /// Every part's seats in order; part `k` takes `taken[..ends[k]]`.
-    taken: Seeds,
+    /// Each part's honest seeds' end among every part's seats in order.
     ends: Vec<usize>,
     predicted: super::pieces::PiecesPlan,
     /// The groups' bus fractions, each group emitted alone: what the tail reads.
@@ -3357,7 +3473,6 @@ fn uniform_alone_parts() -> UniformAlone {
         plan,
         f,
         seats,
-        taken,
         ends,
         predicted,
         outputs,
@@ -3382,11 +3497,11 @@ fn fresh_rows(piece: &SealedPiece) -> Vec<(u64, [u64; 4])> {
 
 /// ★ U3 (1), on the production form: a seed that points at a FRESH row (a per-instance value the
 /// builder made outside its pool) is refused by `MadeConsts::check_seeds`, which holds only the
-/// interned constants the parts made. Directly: a seed at a fresh row's address with that row's
-/// own value, owned by the part that made the row. Through the fold pass's steps on the tail
-/// emitted alone: an honest seed moved to a fresh row's address (its value kept) passes
-/// `resume_at` and `check_seats` and is refused by `check_seeds`; without that check it is not
-/// admitted with the honest columns.
+/// interned constants the parts made. The level-1 pool is closed after the release constants, all
+/// made by the opening part, so an honest tail takes no seed at all; a forged one, at a fresh
+/// row's address with that row's own value, is refused directly (owned by the part that made the
+/// row) and through the fold pass's steps on the tail emitted alone (no part made a seat for it).
+/// Moved and altered seeds, on a form that has them: `a_part_emitted_alone_from_a_wrong_seed_is_refused`.
 #[test]
 fn a_seed_at_a_fresh_rows_address_is_refused_on_the_uniform_form() {
     let u = uniform_alone_parts();
@@ -3395,30 +3510,21 @@ fn a_seed_at_a_fresh_rows_address_is_refused_on_the_uniform_form() {
     for (p, piece) in u.alone.iter().enumerate().take(k) {
         made.add(p, &super::pieces::made_of(piece))
             .expect("the honest parts make each constant once");
+        assert!(
+            p == 0 || super::pieces::made_of(piece).is_empty(),
+            "part {p} makes a pooled constant after the opening part's release constants"
+        );
     }
-    let seeds = u.taken[..u.ends[k]].to_vec();
-    assert!(
-        !seeds.is_empty(),
-        "the uniform form still seeds the tail (values outside the release list)"
-    );
-    for (owner, range) in u.ends[..=k].windows(2).enumerate() {
-        made.check_seeds(owner, &seeds[range[0]..range[1]])
-            .unwrap_or_else(|r| panic!("part {owner}'s honest seeds: {}", r.text()));
-    }
+    assert_eq!(u.ends[k], 0, "the closed pool leaves the tail no seed");
     // A fresh row of a part before the tail.
     let (fresh_part, fresh_addr, fresh_value) = u.alone[..k]
         .iter()
         .enumerate()
         .find_map(|(p, piece)| fresh_rows(piece).first().map(|&(a, v)| (p, a, v)))
         .expect("a fresh row before the tail (the uniform form)");
-    println!(
-        "U3 SEED fresh row at {fresh_addr} (part {fresh_part} of {}), {} seeds",
-        u.alone.len(),
-        seeds.len()
-    );
-    // Directly: the row's own address and value, as if the row were a seed.
+    let forged = [(fresh_value, fresh_addr)];
     let why = made
-        .check_seeds(fresh_part, &[(fresh_value, fresh_addr)])
+        .check_seeds(fresh_part, &forged)
         .expect_err("a seed at a fresh row's address")
         .text();
     assert!(
@@ -3426,49 +3532,15 @@ fn a_seed_at_a_fresh_rows_address_is_refused_on_the_uniform_form() {
             && why.contains("made there: None"),
         "{why}"
     );
-    // Through the fold pass's steps: an honest seed the tail reads (else the first) moved to the
-    // fresh row's address.
     let points = points_for(&u.f.num_vars, &u.f.counts, 19);
     let frame = u.f.frame(&points);
     let honest = u
-        .tail_from(&seeds, &made, true, &frame)
-        .expect("the honest seeds are admitted");
-    assert_eq!(honest, u.f.whole(&points), "the honest seeds' columns");
-    let read_by_tail = |a: u64| u.alone[k].outside.iter().any(|&(r, _)| r == a);
-    let j = seeds
-        .iter()
-        .position(|&(_, a)| read_by_tail(a))
-        .unwrap_or(0);
-    let mut moved = seeds.clone();
-    moved[j].1 = fresh_addr;
-    match u.tail_from(&moved, &made, true, &frame) {
-        Ok(_) => panic!("a seed moved to a fresh row's address: ACCEPTED"),
-        Err(why) => {
-            println!("U3 SEED a seed moved to a fresh row's address: refused by {why}");
-            assert!(
-                why.starts_with("check_seeds: ")
-                    && why.contains("did not match the constant made there by part")
-                    && why.contains("made there: None"),
-                "refused by check_seeds: {why}"
-            );
-        }
-    }
-    let unchecked = u.tail_from(&moved, &made, false, &frame);
-    println!(
-        "U3 SEED without check_seeds (seed {j} read by the tail: {}): {}",
-        read_by_tail(seeds[j].1),
-        match &unchecked {
-            Ok(sums) if *sums == honest => "admitted with the honest columns".to_string(),
-            Ok(_) => "admitted with other columns".to_string(),
-            Err(why) => format!("refused by {why}"),
-        }
-    );
-    if read_by_tail(seeds[j].1) {
-        assert_ne!(
-            unchecked.ok(),
-            Some(honest),
-            "a seed the tail reads, moved: not the honest program"
-        );
+        .tail_from(&[], &made, true, &frame)
+        .expect("the honest tail is admitted");
+    assert_eq!(honest, u.f.whole(&points), "the honest tail's columns");
+    match u.tail_from(&forged, &made, true, &frame) {
+        Ok(_) => panic!("a seed at a fresh row's address: ACCEPTED"),
+        Err(why) => assert_eq!(why, "check_seeds: 1 seeds for 0 seats"),
     }
 }
 

@@ -249,12 +249,13 @@ fn instance_bus(
     .map_err(|e| format!("{name}: bus: {e:?}"))
 }
 
-/// Test switch (the example's mutation run): when set, the lean plan reads an instance table's
-/// canonical bus and digest (the part-1 prototype's behaviour) instead of the table's own.
-/// Schedule v2 (test only): shapes the release table lacked ([`ShapeTable::shapes_for`]).
+/// Shapes the release table lacked, built from the table's own AIR ([`ShapeTable::shapes_for`]).
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub static S2_SHAPE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Test switch (the example's mutation run): when set, the prototype's [`member`] reads an
+/// instance table's canonical bus and digest instead of the table's own. The key path does not
+/// read it.
 pub static CANONICAL_INSTANCES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -275,6 +276,9 @@ pub struct ShapeTable {
     decode: (usize, usize),
     /// [`Self::digest`], made once.
     digest: std::sync::OnceLock<[u8; 32]>,
+    /// The proof options and the block format the entries were made under (Debug renderings, the
+    /// key [`canonical_kind_airs`] caches its catalog by): [`Self::check_made_for`].
+    made_for: (String, String),
     /// The table's build time, seconds.
     pub build_s: f64,
     /// This table's identity a process ([`Self::id`]): `0` for a default (empty) table.
@@ -283,6 +287,16 @@ pub struct ShapeTable {
         allow(dead_code)
     )]
     id: u64,
+}
+
+/// Whether an instance table's interactions are its kind's up to their constants: as many, each
+/// on the same bus in the same direction.
+fn same_but_constants(own: &[BusInteraction], canon: &[BusInteraction]) -> bool {
+    own.len() == canon.len()
+        && own
+            .iter()
+            .zip(canon)
+            .all(|(a, b)| a.bus_id == b.bus_id && a.is_sender == b.is_sender)
 }
 
 /// The canonical AIR a shape-table kind is enumerated from.
@@ -327,6 +341,61 @@ impl ShapeTable {
             h.update(format!("{k}|{r:?}\n").as_bytes());
         }
         *h.finalize().as_bytes()
+    }
+
+    /// Refuses a derivation under other proof options or another block format than this table's:
+    /// its kinds, widths and bus constants are theirs.
+    pub(super) fn check_made_for(
+        &self,
+        opts: &crate::ProofOptions,
+        format: &BlockFormat,
+    ) -> Result<(), String> {
+        let (o, f) = &self.made_for;
+        for (what, held, given) in [
+            ("proof options", o, format!("{opts:?}")),
+            ("block format", f, format!("{format:?}")),
+        ] {
+            if *held != given {
+                return Err(format!(
+                    "the release shape table was made under other {what}: refused"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// ★ Every table of a block against its release entry, before the plan and the walk take the
+    /// entry's layout and bus constants for it: the table's own interactions are the entry's. An
+    /// instance kind ([`R2_INSTANCE_KINDS`]) carries per-block constants, and its bus is always
+    /// taken from its own AIR, so there only the number, buses and directions must be the
+    /// entry's. A shape the table lacks is built from the table's own AIR: nothing to compare.
+    pub(super) fn check_airs(
+        &self,
+        refs: &[&DynAir<'_>],
+        shapes: &[(usize, usize)],
+    ) -> Result<(), String> {
+        for (t, (air, &(w, h))) in refs.iter().zip(shapes).enumerate() {
+            let name = air.name();
+            let kind = name.split(['[', ':']).next().unwrap_or(name);
+            let Some(entry) = self.shapes.get(&(kind.to_string(), w, h)) else {
+                continue;
+            };
+            let (own, held) = (
+                air.bus_interactions(),
+                entry.kind.layout.statement().interactions,
+            );
+            let same = if R2_INSTANCE_KINDS.contains(&kind) {
+                same_but_constants(own, held)
+            } else {
+                own == held
+            };
+            if !same {
+                return Err(format!(
+                    "{name} (table {t}): its interactions are not its release entry's: refused"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The release table of `elf` under the default format.
@@ -434,6 +503,7 @@ impl ShapeTable {
             elf_pages,
             decode,
             digest: Default::default(),
+            made_for: (format!("{opts:?}"), format!("{format:?}")),
             build_s: t.elapsed().as_secs_f64(),
             id: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -457,7 +527,8 @@ impl ShapeTable {
         !R2_INSTANCE_KINDS.contains(&kind) && self.holds(kind, width, height)
     }
 
-    /// Schedule v2 (test only): `tables`' shapes from this table, as [`Shapes::build`] gives them:
+    /// `tables`' shapes from this table (the key path's plan and walk), as [`Shapes::build`]
+    /// gives them:
     /// each table's layout and buses from its (kind, width, height) entry; an instance kind's buses
     /// from the table's own interactions laid out on the entry's slots (as [`member`] does). A
     /// shape the table lacks falls back to [`Shapes::build`] and is counted ([`S2_SHAPE_MISSES`]).
@@ -687,12 +758,7 @@ fn member<'e>(
     };
     // The instance must be the canonical body's bus up to its constants.
     let canon = entry.layout().statement().interactions;
-    if own.len() != canon.len()
-        || own
-            .iter()
-            .zip(canon)
-            .any(|(a, b)| a.bus_id != b.bus_id || a.is_sender != b.is_sender)
-    {
+    if !same_but_constants(&own, canon) {
         return Err(format!(
             "{} (table {t}): its interactions are not its kind's",
             frame.names[t]
@@ -1519,6 +1585,53 @@ fn classes_diff(
 /// the route-2 leaf (none), the statement's identity and the local lookups (buses, digests, class
 /// splits with their constants). Not the group costs: the lean plan derives none.
 pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan) -> Vec<String> {
+    // Every field by name: a new one does not compile here until it is compared below or joins
+    // the second list, the fields that may differ.
+    let WhirBlockPlan {
+        frame,
+        statement_calls: _,
+        greedy_lean_tail: _,
+        cap_mux: _,
+        public_output: _,
+        groups: _,
+        prepared: _,
+        stack_v2: _,
+        partition: _,
+        commit_labels: _,
+        leaf_query: _,
+        id: _,
+        local: _,
+        ladder_caps: _,
+        route2_leaf: _,
+        // Not compared: the root cache's bookkeeping, and the costs and measured rows, which the
+        // lean plan leaves at zero and one leaf's partition does not read.
+        pending_roots: _,
+        recent_roots: _,
+        costs: _,
+        cost_parts: _,
+        loads: _,
+        front: _,
+        #[cfg(test)]
+            interned_literals_for_test: _,
+    } = today;
+    let crate::block_whir::BlockFrame {
+        tag: _,
+        shapes: _,
+        config: _,
+        order: _,
+        sizes: _,
+        stack_layouts: _,
+        domains: _,
+        local_base: _,
+        proof_options: _,
+        split: _,
+        // Not compared: both plans build them by the one `block_frame_laps` from the statement and
+        // the ELF. What the plans read of the AIRs is in the shapes and the local lookups below.
+        decoded: _,
+        page_configs: _,
+        page_tables: _,
+        airs: _,
+    } = frame;
     let mut diffs = Vec::new();
     let mut check = |name: &str, same: bool| {
         if !same {
@@ -1526,6 +1639,19 @@ pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan
         }
     };
     let (f, l) = (&today.frame, &lean.frame);
+    check("tag", f.tag == l.tag);
+    check(
+        "chain config",
+        format!("{:?}", f.config) == format!("{:?}", l.config),
+    );
+    check(
+        "proof options",
+        format!("{:?}", f.proof_options) == format!("{:?}", l.proof_options),
+    );
+    check(
+        "pair split",
+        format!("{:?}", f.split) == format!("{:?}", l.split),
+    );
     check("order", f.order == l.order);
     check("sizes", f.sizes == l.sizes);
     check("shapes", f.shapes == l.shapes);
@@ -2939,5 +3065,409 @@ mod tests {
         .expect("every admitted height is held");
         assert_eq!(held.iter().sum::<usize>(), table.shapes.len(), "no other");
         assert!(table.shapes.len() > kinds.len() * MAX_ENUM_VARS / 2);
+    }
+
+    use crate::block_whir::slot_plan;
+    use crate::lfm::cluster_levels::{LeafMap, cluster_plan_from, range_leaf_source};
+    use crate::lfm::designb_host::tests::{Spec, spec_statement, two_card_map};
+    use crate::lfm::route2_front::FRONT_OUTPUT_LEN;
+
+    const ELF: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+
+    fn base() -> (BlockFormat, crate::ProofOptions) {
+        let format = BlockFormat::DEFAULT;
+        let opts = super::super::super::proof::block_base_options_under(&format.zf);
+        (format, opts)
+    }
+
+    fn frame_of(st: &OwnedBlockStatement) -> Result<BlockFrame, String> {
+        let (format, opts) = base();
+        crate::block_whir::block_frame(st.view(), ELF, &opts, &format).map_err(|e| format!("{e:?}"))
+    }
+
+    /// Two block-like statements (no proof) that differ in every per-block input: the number and
+    /// heights of the CPU, KECCAK_RND and ECDAS tables, every other table's height, the runtime
+    /// page ranges, the private pages and the public output's bytes. Groups in the prover's order.
+    fn two_statements() -> [OwnedBlockStatement; 2] {
+        let slot = |cpu, krnd, ecdas, h, runtime, private| Spec::Slot {
+            cpu,
+            krnd,
+            ecdas,
+            h,
+            runtime,
+            private,
+        };
+        let specs = [
+            (slot(2, 1, 1, 8, &[2], 1), 0u8),
+            (slot(3, 6, 2, 10, &[1, 3], 3), 7),
+        ];
+        specs.map(|(spec, byte)| {
+            let mut st = spec_statement(ELF, &spec).expect("a block-like statement");
+            st.public_output = vec![byte; FRONT_OUTPUT_LEN];
+            in_the_provers_order(st)
+        })
+    }
+
+    /// `st` with its groups as the prover states them: each group's tables height-descending, its
+    /// LOCAL_BYTES last, the groups in the canonical class order.
+    fn in_the_provers_order(mut st: OwnedBlockStatement) -> OwnedBlockStatement {
+        let raw = frame_of(&st).expect("its frame");
+        let at = raw.local_base.unwrap_or(usize::MAX);
+        for group in &mut st.groups {
+            group.sort_by_key(|&t| {
+                let t = t as usize;
+                (t >= at, std::cmp::Reverse(raw.shapes[t].1))
+            });
+        }
+        let raw = frame_of(&st).expect("its frame");
+        let order = slot_plan::canonical_order(&slot_plan::frame_labels(&raw));
+        st.groups = slot_plan::stated_groups(&st.groups, &order, at);
+        st
+    }
+
+    /// The verifier's plan of `st` (two cards: under the leaf map `map`), with or without the
+    /// release table, its prepared stacks committed on the host.
+    fn plan_of(
+        st: &OwnedBlockStatement,
+        map: Option<&LeafMap>,
+        lean: bool,
+    ) -> Result<WhirBlockPlan, String> {
+        let (format, opts) = base();
+        let roots = if lean {
+            PreparedRootsFrom::VerifierLean(KeyMode::Host, release_table(ELF)?)
+        } else {
+            PreparedRootsFrom::Verifier(KeyMode::Host)
+        };
+        let plan = cluster_plan_from(ELF.into(), &opts, &format, st.view(), roots, map);
+        let _ = take_plan_split();
+        plan
+    }
+
+    /// One-card and two-card statements with their leaf maps.
+    fn cases() -> Vec<(&'static str, OwnedBlockStatement, Option<LeafMap>)> {
+        let [a, b] = two_statements();
+        let map = |st: &OwnedBlockStatement| two_card_map(st.groups.len()).expect("a leaf map");
+        let (ma, mb) = (map(&a), map(&b));
+        vec![
+            ("one card", a.clone(), None),
+            ("one card, another block", b.clone(), None),
+            ("two cards", a, Some(ma)),
+            ("two cards, another block", b, Some(mb)),
+        ]
+    }
+
+    /// ★ The plan read off the release table is the full plan, field by field
+    /// ([`compare_verifier_plans`]), on one card and under a two-card leaf map, and every
+    /// statement fault gets the same verdict from both, with the same reason.
+    #[test]
+    fn the_lean_plan_is_the_full_plan_on_one_card_and_on_two() {
+        let (mut same, mut refused) = (0, 0);
+        let mut check = |name: &str, st: &OwnedBlockStatement, map: Option<&LeafMap>| match (
+            plan_of(st, map, false),
+            plan_of(st, map, true),
+        ) {
+            (Ok(full), Ok(lean)) => {
+                let diffs = compare_verifier_plans(&full, &lean);
+                assert!(diffs.is_empty(), "{name}: {diffs:?}");
+                same += 1;
+                Some(full)
+            }
+            (Err(full), Err(lean)) => {
+                assert_eq!(full, lean, "{name}");
+                refused += 1;
+                None
+            }
+            (full, lean) => panic!(
+                "{name}: full {:?}, lean {:?}",
+                full.map(drop),
+                lean.map(drop)
+            ),
+        };
+        let cases = cases();
+        let plans: Vec<WhirBlockPlan> = cases
+            .iter()
+            .map(|(name, st, map)| check(name, st, map.as_ref()).expect(name))
+            .collect();
+        for (name, st, map) in [&cases[0], &cases[2]] {
+            for (fault, st) in faults(st) {
+                let map = match map {
+                    Some(_) => two_card_map(st.groups.len()).ok(),
+                    None => None,
+                };
+                check(&format!("{name}, {fault}"), &st, map.as_ref());
+            }
+        }
+        assert!(same >= 4 && refused > 0, "{same} equal, {refused} refused");
+        // The compare sees another block's plan, and the same block's on two cards.
+        assert!(!compare_verifier_plans(&plans[0], &plans[1]).is_empty());
+        assert!(!compare_verifier_plans(&plans[0], &plans[2]).is_empty());
+    }
+
+    /// ★ Over two blocks that differ in every per-block input, each table's own AIR is its release
+    /// entry (its layout and its bus, built from each), and no kind outside [`R2_INSTANCE_KINDS`]
+    /// has interactions that move with the block: a new per-block constant fails here until its
+    /// kind joins the list. Every listed kind does carry one.
+    #[test]
+    fn the_kinds_that_move_with_the_block_are_the_instance_kinds() {
+        let table = release_table(ELF).expect("the release table");
+        let (format, opts) = base();
+        let parsed = executor::elf::Elf::load(ELF).expect("the ELF loads");
+        let tag = crate::block_whir::block_format_tag(&format);
+        let decoded = crate::tables::decode::decoded_for_verifier(ELF, &parsed, &tag)
+            .expect("the ELF decodes");
+        let kinds = canonical_kind_airs(ELF.into(), &decoded, &opts, &format).expect("the kinds");
+        type Kinds = std::collections::BTreeSet<String>;
+        let [a, mut b] = two_statements();
+        b.public_output.truncate(64);
+        let (mut moved, mut seen) = (Kinds::new(), Kinds::new());
+        let mut compared = 0;
+        for st in [a, b] {
+            let frame = frame_of(&st).expect("the frame");
+            let refs = frame.airs.air_refs();
+            table
+                .check_airs(&refs, &frame.shapes)
+                .expect("the release's");
+            r2_check_kind_airs(&frame, &kinds).expect("each kind's canonical AIR");
+            for (t, air) in refs.iter().enumerate() {
+                let kind = slot_plan::kind_of(air.name());
+                let (w, h) = frame.shapes[t];
+                assert!(table.holds(&kind, w, h), "{kind} at {h}: no entry");
+                let own = Shapes::build(&refs, &frame.shapes, &[t]).expect("the table's own");
+                let held = table.shapes_for(&refs, &frame.shapes, &[t]).expect("held");
+                // The bus the plan and the walk read, then the layout: its factors and constraint
+                // program, and the interactions it carries (an instance kind's hold the release's
+                // constants there, which no reader of the plan takes).
+                assert!(
+                    format!("{:?}", own.buses) == format!("{:?}", held.buses),
+                    "{} at {h}: the release table gives another bus",
+                    air.name()
+                );
+                let (o, l) = (own.layouts[0].statement(), held.layouts[0].statement());
+                assert!(
+                    o.slot_of == l.slot_of && format!("{:?}", o.shape) == format!("{:?}", l.shape),
+                    "{} at {h}: the release table gives another layout",
+                    air.name()
+                );
+                assert_eq!(own.layouts[0].num_vars(), held.layouts[0].num_vars());
+                assert!(same_but_constants(o.interactions, l.interactions));
+                if o.interactions != l.interactions {
+                    moved.insert(kind.clone());
+                }
+                seen.insert(kind);
+                compared += 1;
+            }
+        }
+        // Every listed kind is in the blocks, and all but PAGE_W move there: the ELF's one data page
+        // is at base 0, its release entry's.
+        let listed: Kinds = R2_INSTANCE_KINDS.iter().map(|k| k.to_string()).collect();
+        assert!(listed.is_subset(&seen), "{seen:?}");
+        let mut want = listed;
+        want.remove("PAGE_W");
+        assert_eq!(moved, want, "over {compared} tables");
+        // Each listed kind's interactions move with its own parameter.
+        let d10 = d10_bodies(&opts).expect("the instance kinds' bodies");
+        for kind in R2_INSTANCE_KINDS {
+            let (at_0, at_1) = match kind {
+                "CPU" => (&d10.cpu[0], &d10.cpu[1]),
+                "REGISTER" => (&d10.register[0], &d10.register[1]),
+                _ => (&d10.pages[kind][0], &d10.pages[kind][1]),
+            };
+            let moves = at_0.bus_interactions() != at_1.bus_interactions();
+            assert!(moves, "{kind} carries no per-block constant");
+        }
+    }
+
+    /// ★ An ordinary kind whose interactions carry a per-block constant (LOCAL_BYTES, one received
+    /// value moved by the block's private page count) is refused by name when the plan is derived.
+    /// Nothing else would see it: its release entry still gives the plan the release's constant.
+    #[test]
+    fn a_kind_with_a_per_block_constant_is_refused_by_name() {
+        use crate::tables::local_bytes::{bus_interactions, cols};
+        use stark::lookup::{BusValue, LinearTerm};
+        let table = release_table(ELF).expect("the release table");
+        let [st, _] = two_statements();
+        plan_of(&st, None, true)
+            .map(drop)
+            .expect("the honest kinds");
+        let mut own = bus_interactions();
+        own[0].values[0] = BusValue::Linear(vec![
+            LinearTerm::Column {
+                coefficient: 1,
+                column: cols::X,
+            },
+            LinearTerm::Constant(st.num_private_input_pages as i64),
+        ]);
+        crate::LOCAL_BYTES_INTERACTIONS_FOR_TEST.with(|c| *c.borrow_mut() = Some(own.clone()));
+        let map = two_card_map(st.groups.len()).expect("a leaf map");
+        let got = [None, Some(&map)].map(|map| plan_of(&st, map, true).map(drop));
+        let frame = frame_of(&st);
+        crate::LOCAL_BYTES_INTERACTIONS_FOR_TEST.with(|c| *c.borrow_mut() = None);
+        for got in got {
+            let e = got.expect_err("refused");
+            assert!(
+                e.starts_with("LOCAL_BYTES[0] (table ")
+                    && e.ends_with("its interactions are not its release entry's: refused"),
+                "{e}"
+            );
+        }
+        let frame = frame.expect("the frame builds");
+        let refs = frame.airs.air_refs();
+        let t = refs
+            .iter()
+            .position(|a| a.name() == "LOCAL_BYTES[0]")
+            .expect("the table");
+        let bus = |s: Result<Shapes<'_>, String>| format!("{:?}", s.expect("its shape").buses);
+        assert_ne!(
+            bus(Shapes::build(&refs, &frame.shapes, &[t])),
+            bus(table.shapes_for(&refs, &frame.shapes, &[t])),
+            "the entry hides the moved constant"
+        );
+        // An instance kind may move a constant, not its interactions' number, bus or direction.
+        let canon = bus_interactions();
+        assert!(same_but_constants(&own, &canon));
+        assert!(!same_but_constants(&own[1..], &canon));
+        let mut sends = canon.clone();
+        sends[0].is_sender = !sends[0].is_sender;
+        assert!(!same_but_constants(&sends, &canon));
+        let mut other = canon.clone();
+        other[0].bus_id += 1;
+        assert!(!same_but_constants(&other, &canon));
+    }
+
+    /// A derivation under other proof options or another block format than the release table's is
+    /// refused by name.
+    #[test]
+    fn the_release_table_is_refused_under_another_format() {
+        let table = release_table(ELF).expect("the release table");
+        let (format, opts) = base();
+        table.check_made_for(&opts, &format).expect("its own");
+        let mut other = opts.clone();
+        other.grinding_factor ^= 1;
+        let forms = crate::tables::keccak_rnd::KeccakRndForm::LeanLocal;
+        let mut lean_format = BlockFormat {
+            keccak_rnd: forms,
+            ..format
+        };
+        if format!("{lean_format:?}") == format!("{format:?}") {
+            lean_format.keccak_rnd = crate::tables::keccak_rnd::KeccakRndForm::Lean;
+        }
+        let [st, _] = two_statements();
+        for (opts, format, what) in [
+            (&other, &format, "proof options"),
+            (&opts, &lean_format, "block format"),
+        ] {
+            let want = format!("the release shape table was made under other {what}: refused");
+            assert_eq!(table.check_made_for(opts, format), Err(want.clone()));
+            let roots = PreparedRootsFrom::VerifierLean(KeyMode::Host, table);
+            let got = cluster_plan_from(ELF.into(), opts, format, st.view(), roots, None);
+            let e = got.map(drop).expect_err("refused");
+            // Another format may refuse the statement's frame before the plan reads the table.
+            assert!(
+                e == want || (what == "block format" && e.starts_with("statement: ")),
+                "{e}"
+            );
+        }
+    }
+
+    /// ★ Governance from the release records gives the AIR frame's verdict: the same caps, or a
+    /// refusal by the same rule, over two blocks, every statement fault, and each class's ladder
+    /// cap set at the block's tallest bin (governed) and one step under it (refused by rule 4).
+    #[test]
+    fn lean_governance_is_the_frames_over_the_faults_and_at_the_cap_edges() {
+        use crate::lfm::route2_counts::{CAP_OVERRIDE, cap_of, counted_bins};
+        let table = release_table(ELF).expect("the release table");
+        let (format, opts) = base();
+        let rule = |e: &str| R2_GOV_RULES.iter().position(|r| e.starts_with(r));
+        // `Ok`: the caps; `Err`: the rule that refused (both sides').
+        let both = |name: &str, st: &OwnedBlockStatement, frame: &BlockFrame| {
+            let s = st.view();
+            let full = r2_governs_in(R2GovMode::Ladders, ELF.into(), frame, &s, &format, &opts);
+            let lean = lean_governs(table, &s, &format);
+            match (full, lean) {
+                (Ok(f), Ok(l)) => {
+                    assert_eq!(f.ladder_caps, l.ladder_caps, "{name}");
+                    Ok(())
+                }
+                (Err(f), Err(l)) => {
+                    assert!(
+                        rule(&f).is_some() && rule(&f) == rule(&l),
+                        "{name}: {f} / {l}"
+                    );
+                    Err(rule(&f))
+                }
+                (f, l) => panic!("{name}: full {:?}, lean {:?}", f.map(drop), l.map(drop)),
+            }
+        };
+        let (mut honest, mut governed, mut refused, mut edges) = (0, 0, 0, 0);
+        let gov = [8, 10].map(|h| {
+            let mut st = spec_statement(ELF, &Spec::Gov { h }).expect("a statement");
+            st.public_output = vec![0; FRONT_OUTPUT_LEN];
+            in_the_provers_order(st)
+        });
+        for st in two_statements().into_iter().chain(gov) {
+            let frame = frame_of(&st).expect("the frame");
+            let taken = both("no fault", &st, &frame).is_ok();
+            honest += usize::from(taken);
+            for (fault, st) in faults(&st) {
+                // A statement the frame refuses never reaches governance.
+                let Ok(frame) = frame_of(&st) else { continue };
+                match both(fault, &st, &frame) {
+                    Ok(()) => governed += 1,
+                    Err(_) => refused += 1,
+                }
+            }
+            if !taken {
+                continue;
+            }
+            let bins = counted_bins(&frame, &format).expect("the bins");
+            let classes: std::collections::BTreeSet<char> = bins.iter().map(|b| b.class).collect();
+            for class in classes.into_iter().filter(|&c| cap_of(c).is_some()) {
+                let steps = bins
+                    .iter()
+                    .filter(|b| b.class == class)
+                    .map(|b| b.steps.len());
+                let most = steps.max().expect("a bin");
+                let at = |cap: usize| {
+                    CAP_OVERRIDE.with(|c| c.set(Some((class, cap))));
+                    let got = both(&format!("class {class}, cap {cap}"), &st, &frame);
+                    CAP_OVERRIDE.with(|c| c.set(None));
+                    got
+                };
+                assert_eq!(at(most), Ok(()), "class {class}: {most} steps at its cap");
+                assert_eq!(at(most - 1), Err(Some(4)), "class {class}: one step over");
+                edges += 1;
+            }
+        }
+        println!(
+            "governance: {honest} of 4 blocks governed; faults {governed} governed, {refused} \
+             refused; {edges} cap edges"
+        );
+        assert!(honest > 0 && refused > 0 && edges > 0);
+    }
+
+    /// ★ Level 1's program from the release table's plan and shapes is the full derivation's,
+    /// instruction by instruction: one card's, and each range leaf's of two cards.
+    #[test]
+    #[ignore = "emits level 1 of four statements twice; box only"]
+    fn the_lean_plan_emits_the_full_plans_level_1() {
+        let table = release_table(ELF).expect("the release table");
+        for (name, st, map) in cases() {
+            let programs = |lean: bool| -> Vec<Vec<crate::lfm::instr::Instr>> {
+                let plan = plan_of(&st, map.as_ref(), lean).expect(name);
+                s2::SHAPES.with(|s| s.set(lean.then_some(table)));
+                let made = match map {
+                    None => vec![plan.closed_block_source_marked().expect(name).0],
+                    Some(_) => (0..plan.partition().num_leaves())
+                        .map(|leaf| range_leaf_source(&plan, leaf).expect(name).0)
+                        .collect(),
+                };
+                s2::SHAPES.with(|s| s.set(None));
+                made
+            };
+            let (full, lean) = (programs(false), programs(true));
+            let sizes: Vec<usize> = full.iter().map(Vec::len).collect();
+            assert!(full == lean, "{name}: another program");
+            println!("LEAN PROGRAM {name}: {sizes:?} instructions, equal");
+        }
     }
 }

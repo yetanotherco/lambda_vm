@@ -1357,6 +1357,7 @@ pub(super) fn build<'a>(
         format,
         options,
         &Deviations::default(),
+        crate::block_whir::SlotPacking::Plan,
         Pass::Range(job),
         airs,
         &|_, _| {},

@@ -531,7 +531,8 @@ mod tests {
     use crate::block_whir::OwnedBlockStatement;
 
     /// The header refuses, by name, a file of the format before the Pack-lane relocation rule
-    /// (9, 0x85) and one made under the other tier rule.
+    /// (9, 0x85) and one of every other build (each tier rule, design B change U, each page order
+    /// of layout v3), and takes its own version.
     #[test]
     fn the_header_names_the_pack_lane_and_tier_formats() {
         use crate::lfm::last_level::{
@@ -559,16 +560,49 @@ mod tests {
             panic!("a 0x85 file read");
         };
         assert!(e.contains("Pack-lane relocation rule"), "{e}");
-        let other = LAST_FILE_VERSION_COMPRESSION ^ 1;
-        let Err(e) = BlockLevelsFile::from_published(&outer(other), None) else {
-            panic!("the other tier rule's file read");
+        // Every other build's file, refused by what that build does otherwise. The versions are
+        // written out: a version that moves is read here and its refusal added, since a file no
+        // rule names would be refused only as an unknown version, if at all.
+        let tiers = "canonical tier rule";
+        let change_u = "design B change U";
+        let (own, others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
+            let order = "paged in page order version 2";
+            let glue = "before the K / C groups' closed items";
+            (23, &[(14, tiers), (15, change_u), (21, order), (22, glue)])
+        } else if cfg!(feature = "tier-key") {
+            let order = "paged in page order version 3";
+            let glue = "before the K / C groups' closed items";
+            (21, &[(14, tiers), (15, change_u), (22, glue), (23, order)])
+        } else if cfg!(feature = "canon-tiers") {
+            (15, &[(14, tiers), (21, change_u)])
+        } else {
+            (14, &[(15, tiers)])
         };
-        assert!(e.contains("canonical tier rule"), "{e}");
-        let other = CLUSTER_COMPRESSION_FILE_VERSION ^ 1;
-        let Err(e) = BlockLevelsFile::from_range_published(&outer(other), None) else {
-            panic!("the other tier rule's range file read");
+        let (range_own, range_others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
+            let order = "paged in page order version 2";
+            (0x99, &[(0x88, tiers), (0x89, change_u), (0x95, order)])
+        } else if cfg!(feature = "tier-key") {
+            let order = "paged in page order version 3";
+            (0x95, &[(0x88, tiers), (0x89, change_u), (0x99, order)])
+        } else if cfg!(feature = "canon-tiers") {
+            (0x89, &[(0x88, tiers), (0x95, change_u)])
+        } else {
+            (0x88, &[(0x89, tiers)])
         };
-        assert!(e.contains("canonical tier rule"), "{e}");
+        assert_eq!(LAST_FILE_VERSION_COMPRESSION, own);
+        assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, range_own);
+        for &(version, why) in others {
+            let Err(e) = BlockLevelsFile::from_published(&outer(version), None) else {
+                panic!("another build's version {version} file read");
+            };
+            assert!(e.contains(why), "version {version}: {e}");
+        }
+        for &(version, why) in range_others {
+            let Err(e) = BlockLevelsFile::from_range_published(&outer(version), None) else {
+                panic!("another build's {version:#x} range file read");
+            };
+            assert!(e.contains(why), "{version:#x}: {e}");
+        }
     }
 
     /// Change L3: a file of level 1's page order version 1 (10 / 11, 0x86 / 0x87, the format
@@ -590,8 +624,12 @@ mod tests {
             CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1,
             [0x86, 0x87, 0x94]
         );
-        assert!([14, 15, 21, 23].contains(&LAST_FILE_VERSION_COMPRESSION));
-        assert!([0x88, 0x89, 0x95, 0x99].contains(&CLUSTER_COMPRESSION_FILE_VERSION));
+        // This build's own file is of a later page order (its exact version, and the other
+        // builds', are pinned by `the_header_names_the_pack_lane_and_tier_formats`).
+        assert!(!LAST_FILE_VERSION_COMPRESSION_ORDER_V1.contains(&LAST_FILE_VERSION_COMPRESSION));
+        assert!(
+            !CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1.contains(&CLUSTER_COMPRESSION_FILE_VERSION)
+        );
         for v in LAST_FILE_VERSION_COMPRESSION_ORDER_V1 {
             let Err(e) = BlockLevelsFile::from_published(&outer(v), None) else {
                 panic!("a version {v} file read");
@@ -836,6 +874,12 @@ mod tests {
             statement_bytes(&s).expect("bytes").len(),
             FIXED_STATEMENT_CAP
         );
+        // Design B change U has no fixed route: the same statement is refused by name.
+        if cfg!(feature = "tier-key") {
+            let e = fixed_statement_decision(true, s.view()).expect_err("no fixed route under U");
+            assert!(e.contains("is not in a design B change U build"), "{e}");
+            return;
+        }
         fixed_statement_decision(true, s.view()).expect("governed, keyed, 192 bytes, at the cap");
         let refused = |s: &OwnedBlockStatement, governed: bool, why: &str| {
             let e = fixed_statement_decision(governed, s.view()).expect_err(why);
@@ -875,7 +919,14 @@ mod tests {
             super::statement_bytes(&s).expect("statement bytes").len(),
             2_048
         );
-        fixed_statement_decision(true, s.view()).expect("the fixed route admits a 2 KiB statement");
+        let decision = fixed_statement_decision(true, s.view());
+        // Design B change U has no fixed route: the same statement is refused by name.
+        if cfg!(feature = "tier-key") {
+            let e = decision.expect_err("no fixed route under U");
+            assert!(e.contains("is not in a design B change U build"), "{e}");
+        } else {
+            decision.expect("the fixed route admits a 2 KiB statement");
+        }
     }
 
     /// D-ROUTE2-DEPTH3-GUARD test (i): a statement of exactly the fixed route's cap is admitted;

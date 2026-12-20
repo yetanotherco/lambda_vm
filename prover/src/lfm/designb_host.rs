@@ -623,9 +623,11 @@ fn relocate(
 
 /// The memory argument's premises on one body (a segment of the program, before relocation),
 /// checked at ROM build: no two send slots at one address (a cell written twice), no write at
-/// address 0 (the witness-multiplicity sink), and every read either has its writer earlier in
-/// the body or is a declared argument (an outside word, address 0 or an absolute release
-/// constant; a read of a cell the body writes later has no writer the body can name).
+/// address 0 (the witness-multiplicity sink), no read of address 0 (padding rows and absent
+/// slots send there, any value with any count, so the prover would choose what the read sees;
+/// an instruction's unused operands also hold 0 and are not reads), and every read either has
+/// its writer earlier in the body or is a declared argument (an outside word or an absolute
+/// release constant; a read of a cell the body writes later has no writer the body can name).
 pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
     let mut writer: HashMap<u64, usize> = HashMap::new();
     let mut tmp = Vec::new();
@@ -648,6 +650,9 @@ pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
         tmp.clear();
         ins.reads_into(&mut tmp);
         for a in &tmp {
+            if a.0 == 0 {
+                return Err(format!("instruction {i} reads address 0 (the sink)"));
+            }
             if let Some(&j) = writer.get(&a.0)
                 && j >= i
             {
@@ -5790,6 +5795,113 @@ pub(crate) mod tests {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
+    fn load_key(path: &str) -> (Vec<Vec<u8>>, std::collections::BTreeMap<[u64; 4], String>) {
+        let text = std::fs::read_to_string(path).expect("the key file");
+        let (mut roots, mut consts) = (Vec::new(), std::collections::BTreeMap::new());
+        for line in text.lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            match f[0] {
+                "R" => roots.push(
+                    (0..f[1].len() / 2)
+                        .map(|i| u8::from_str_radix(&f[1][2 * i..2 * i + 2], 16).unwrap())
+                        .collect(),
+                ),
+                "C" => {
+                    let k: [u64; 4] = core::array::from_fn(|i| f[1 + i].parse().unwrap());
+                    consts.insert(k, f.get(5).unwrap_or(&"").to_string());
+                }
+                _ => {}
+            }
+        }
+        (roots, consts)
+    }
+
+    /// The group-cap retry ([`crate::block_whir::SlotPacking::Ordinary`]) against the release key:
+    /// each block of `DBG_INPUTS` (comma list of private-input files, `BLOCK_WHIR_ELF`) proved by
+    /// the production base twice, with the up-front group-cap choice and with it skipped
+    /// ([`crate::block_whir::Deviations::skip_group_cap_choice`]: the packer refuses at the cap and
+    /// the retry proves); each proof verified (CPU verifier) and its statement's level 1 closed
+    /// against the release ROM (`DBH_ROM_IN`; prepared roots and constants from `DBH_KEY_IN`).
+    /// Prints `DBG <input> <arm>` lines; the retry's `ROUTE2 SLOT FALLBACK` line goes to stderr.
+    #[test]
+    #[ignore = "design B group-cap retry: proves SHA-heavy blocks; box only (card)"]
+    fn designb_groupcap_retry() {
+        let env = |w: &str| std::env::var(w).unwrap_or_else(|_| panic!("{w}"));
+        let elf = std::fs::read(env("BLOCK_WHIR_ELF")).expect("elf");
+        let rom: HashMap<u128, Option<Arc<Body>>> =
+            load_rom(&env("DBH_ROM_IN")).expect("a release ROM");
+        let (roots, consts) = load_key(&env("DBH_KEY_IN"));
+        let enumerated: std::collections::BTreeSet<[u64; 4]> =
+            super::super::l1_release::release_words()
+                .iter()
+                .map(|w| core::array::from_fn(|i| canon(&w[i])))
+                .chain(consts.keys().copied())
+                .collect();
+        let (format, opts, options) = super::super::levels::default_block_base().expect("base");
+        let mask = mult_mask();
+        let arms: Vec<String> = std::env::var("DBG_ARMS")
+            .unwrap_or_else(|_| "upfront,retry".into())
+            .split(',')
+            .map(str::to_string)
+            .collect();
+        let mut failed = 0usize;
+        for path in env("DBG_INPUTS").split(',') {
+            let input = std::fs::read(path).expect("input");
+            let name = path.rsplit('/').next().unwrap_or(path);
+            for arm in &arms {
+                let dev = crate::block_whir::Deviations {
+                    skip_group_cap_choice: arm == "retry",
+                    ..Default::default()
+                };
+                eprintln!("DBG {name} {arm}: proving");
+                let t = Instant::now();
+                let prove = if format.local_lookups() {
+                    crate::block_whir::prove_block_whir_local_with
+                } else {
+                    crate::block_whir::prove_block_whir_with
+                };
+                let (proof, _) =
+                    prove(&elf, &input, &opts, &format, &options, &dev).expect("the block proves");
+                let prove_s = t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let ok = crate::block_whir::verify_block_whir(&proof, &elf, &opts, &format)
+                    .expect("the verifier runs");
+                let verify_s = t.elapsed().as_secs_f64();
+                let mut st = proof.statement().to_owned();
+                drop(proof);
+                st.split = None;
+                let local: Rom = Mutex::new(rom.clone());
+                let (d, misses) = with_const_log(|| schedule_of(&elf, &st, &local, &mask, true));
+                let d = d.expect("schedule_of");
+                let r = PREP_ROOTS.with(|r| r.borrow().clone());
+                let roots_in = r.iter().all(|x| roots.contains(x));
+                let outside = misses.iter().filter(|m| !enumerated.contains(&m.0)).count();
+                let closed = ok && d.new_instrs == 0 && roots_in && outside == 0;
+                println!(
+                    "DBG {name} {arm}: groups {} | prove {prove_s:.1}s | verify {ok} ({verify_s:.1}s) | L1 instrs {} new {} \
+                     ({} instrs) | roots in key {roots_in} ({} stacks) | constants outside {outside} | {}{}",
+                    st.groups.len(),
+                    d.instrs.len(),
+                    d.new_bodies,
+                    d.new_instrs,
+                    r.len(),
+                    by_label(&d.new_by, 8),
+                    if closed { " CLOSED" } else { " MISS" }
+                );
+                if !d.new_detail.is_empty() {
+                    println!("DBG RELNEW {name} {arm}: {}", d.new_detail.join(" | "));
+                }
+                failed += usize::from(!closed);
+            }
+        }
+        println!(
+            "DBG SUMMARY: {} {}",
+            failed,
+            if failed == 0 { "PASS" } else { "FAIL" }
+        );
+        assert_eq!(failed, 0, "a group-cap statement off the key or refused");
+    }
+
     /// Piece 7: the release ROM from synthetic statements only (`build_release_rom`), its key
     /// (one ROM digest by position, the release constant list, the prepared roots, the shape
     /// table digest), and its closure on every job in `DBH_JOBS` (no job is read to build it).
@@ -6221,11 +6333,11 @@ mod release_rule_tests {
     /// An honest body passes; one mutant per premise of the memory argument is refused.
     #[test]
     fn body_premises_refuse_each_mutant() {
-        // Reads an outside cell (7), address 0 and its own earlier write.
-        let honest = vec![add(10, 7, 0), add(11, 10, 7)];
+        // Reads two outside cells (7, 8) and its own earlier write.
+        let honest = vec![add(10, 7, 8), add(11, 10, 7)];
         check_body_premises(&honest).unwrap();
         // Two send slots at one address.
-        let e = check_body_premises(&[add(10, 7, 0), add(10, 7, 7)]).unwrap_err();
+        let e = check_body_premises(&[add(10, 7, 8), add(10, 7, 7)]).unwrap_err();
         assert!(e.contains("two send slots"), "{e}");
         // A write at the sink.
         let e = check_body_premises(&[add(0, 7, 7)]).unwrap_err();
@@ -6239,6 +6351,37 @@ mod release_rule_tests {
         assert!(r.is_err());
     }
 
+    /// A body that reads address 0 is refused by name, at every operand, and by the ROM build; an
+    /// operand its instruction does not use also holds 0 and is no read.
+    #[test]
+    fn a_body_that_reads_address_0_is_refused() {
+        let op = |op, x, y, z| Instr::BaseAlu {
+            op,
+            out: Addr(10),
+            a: Addr(x),
+            b: Addr(y),
+            c: Addr(z),
+            mult: 0,
+        };
+        let mul_add = super::super::instr::BaseOp::MulAdd;
+        check_body_premises(&[add(10, 7, 8)]).expect("an unused third operand at 0");
+        check_body_premises(&[op(mul_add, 7, 8, 9)]).expect("three outside reads");
+        for (x, y, z) in [(0, 8, 9), (7, 0, 9), (7, 8, 0)] {
+            let e = check_body_premises(&[op(mul_add, x, y, z)]).unwrap_err();
+            assert_eq!(e, "instruction 0 reads address 0 (the sink)");
+        }
+        let pack = Instr::Pack {
+            out: Addr(10),
+            lanes: [Addr(7), Addr(8), Addr(0), Addr(9)],
+            mult: 0,
+        };
+        let e = check_body_premises(&[pack]).unwrap_err();
+        assert_eq!(e, "instruction 0 reads address 0 (the sink)");
+        let mask = mult_mask();
+        let r = std::panic::catch_unwind(|| derive(&[add(10, 7, 0)], 0, 0, &[], &mask, "mutant"));
+        assert!(r.is_err(), "the ROM build refuses it");
+    }
+
     /// A ROM file names each body by its own template id under the release digest: a body stored
     /// under another body's id, a changed cell or a changed header digest is refused at load.
     #[test]
@@ -6246,7 +6389,7 @@ mod release_rule_tests {
         use super::tests::{load_rom, rom_digest, save_rom};
         let mask = mult_mask();
         let mut rom: HashMap<u128, Option<Arc<Body>>> = HashMap::new();
-        for seg in [vec![add(10, 7, 0)], vec![add(10, 7, 0), add(11, 10, 7)]] {
+        for seg in [vec![add(10, 7, 8)], vec![add(10, 7, 8), add(11, 10, 7)]] {
             let (h, _, b) = derive(&seg, 0, 0, &[], &mask, "t");
             assert_eq!(body_id(&b), h, "the id is the template's");
             rom.insert(h, Some(Arc::new(b)));

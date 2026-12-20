@@ -10438,7 +10438,14 @@ mod successor_tests {
     /// (normalized to zero before use). Live heights stay native (the test above). Mutants:
     /// ungated grind, ungated successor-cap check (inert refused), unconditional state (the draw
     /// or the claim moves), the body's draws not marked live (a weight nonzero).
+    ///
+    /// Production only: the body's shape is route 2's envelope ([`SITE_CAP`]: caps of 2^6 nodes),
+    /// the production chain's; `test-security`'s chain has other caps and no such round.
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "route 2's envelope is the production chain's; run by the production-posture list"
+    )]
     fn an_inert_optional_round_changes_nothing() {
         let honest = inert_program(SuccessorMutation::Honest);
         let run = |p: &LfmProgram, a: &[LfmWord]| publics(p, a);

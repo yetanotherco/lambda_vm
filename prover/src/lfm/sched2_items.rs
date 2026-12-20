@@ -1954,8 +1954,193 @@ pub(crate) fn join_prover_checks() -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    use super::units::tests::{Case, Rng};
+
+    /// The case's items as [`verifier_v3`] makes them, each group by one of its four ways: its
+    /// record's closed items from the class reductions, the same over its expanded leaves, a cut
+    /// (calls of one length, or hint calls), glue. Returns how many groups took each.
+    pub(crate) fn v3_of_case(k: &Case, g: &mut Rng) -> (V3, [usize; 4]) {
+        let parts = k.v.parts.as_ref().expect("the walk");
+        let mut recs: Vec<Arc<GroupRec>> = Vec::new();
+        let mut ways = Vec::new();
+        let mut took = [0usize; 4];
+        for p in &parts.groups {
+            recs.push(Arc::clone(&p.rec));
+            let w = [0, 0, 1, 2, 2, 3][g.below(6) as usize];
+            took[w] += 1;
+            ways.push(w);
+        }
+        let of = recs.clone();
+        let lib = super::kcclose::ClosedLib::new(move |key| {
+            // One key a record, so the groups of one record share its closed items.
+            Some(Ok(Arc::clone(&of[key.parse::<usize>().ok()?])))
+        });
+        let closed: Vec<Option<Arc<super::kcclose::KcClosed>>> = (0..recs.len())
+            .map(|i| {
+                let first = recs.iter().position(|r| Arc::ptr_eq(r, &recs[i])).unwrap();
+                (ways[i] <= 1).then(|| lib.get(&first.to_string()).expect("closes").expect("held"))
+            })
+            .collect();
+        let reds = lib.reduced(&closed).expect("reduced");
+        let direct: Vec<Option<Vec<super::kcclose::DirectItem>>> = (0..recs.len())
+            .map(|i| {
+                let p = &parts.groups[i];
+                let c = closed[i].as_ref().filter(|_| ways[i] == 0)?;
+                assert!(c.is_of(&p.rec) && k.v.preps[i].in_range(p, parts.front_end));
+                Some(super::kcclose::direct_red(c, &reds, p, parts.front_end).expect("resolves"))
+            })
+            .collect();
+        let is: Vec<bool> = direct.iter().map(Option::is_some).collect();
+        let flats = expand_parts_where(parts, 1, &mut Stats::default(), &|i| !is[i], false);
+        let n = flats.len();
+        let mut held = vec![0usize; n];
+        let mut kinds = vec![vec![3u8; flats[0].words.len()]];
+        for (i, p) in parts.groups.iter().enumerate() {
+            if is[i] {
+                held[i + 1] = p.rec.leaves();
+                kinds.push(Vec::new());
+            } else {
+                kinds.push(super::pcut::word_kinds(&p.rec));
+            }
+        }
+        kinds.push(vec![3; flats[n - 1].words.len()]);
+        let cuts: Vec<Option<Vec<V3Call>>> = (0..recs.len())
+            .map(|i| {
+                let (fl, per) = (&flats[i + 1], 1 + g.below(3) as usize);
+                (ways[i] == 2).then(|| {
+                    let mut out = Vec::new();
+                    let mut at = g.below(3) as usize;
+                    while at + per <= fl.len() {
+                        let mut h = Fh(7, per as u64);
+                        for b in &fl.bodies[at..at + per] {
+                            h.u(*b as u64);
+                        }
+                        let mut key = [0u8; 32];
+                        key[..16].copy_from_slice(&h.fin().to_le_bytes());
+                        out.push(V3Call {
+                            lo: at,
+                            hi: at + per,
+                            key,
+                            hint: g.below(5) == 0,
+                        });
+                        at += per + usize::from(g.below(6) == 0);
+                    }
+                    out
+                })
+            })
+            .collect();
+        let cuts: Vec<Option<&[V3Call]>> = cuts.iter().map(|c| c.as_deref()).collect();
+        let rows = rom_rows(&k.rom);
+        let mut v = l1_items_v3(
+            &flats,
+            &cuts,
+            &closed,
+            direct,
+            &parts.groups,
+            Some(&reds),
+            Some(&kinds),
+            &rows,
+        )
+        .expect("the items");
+        v.check_expansion_held(&flats, &held, &parts.groups)
+            .expect("the tiling");
+        let made: Vec<(usize, &Red)> = v
+            .classes
+            .iter()
+            .map(|&(ti, x)| (ti, reds.red_of(x)))
+            .collect();
+        v.reds = reductions_but(&mut v.items, &v.tmpls, &made);
+        (v, took)
+    }
+
+    /// Items over templates whose words share lanes at offsets (as the stamped templates' do), with
+    /// any kinds; and their leaves by the definition.
+    pub(crate) fn shared_lanes(rom: &RomMap, g: &mut Rng) -> (V3, Vec<(u128, Vec<u64>)>) {
+        let mut v = V3::default();
+        let rows = rom_rows(rom);
+        for _ in 0..1 + g.below(3) {
+            let bodies: Vec<u128> = (0..1 + g.below(4))
+                .map(|_| 100 + u128::from(g.below(6)))
+                .collect();
+            let mut woff = vec![0u32];
+            for b in &bodies {
+                woff.push(woff.last().unwrap() + rom[b].n_words);
+            }
+            let mut t = tmpl_of(&bodies, &woff, &rows).expect("a template");
+            t.nl = 1 + g.below(6) as usize;
+            for (l, o) in t.lane.iter_mut().zip(&mut t.cst_off) {
+                *l = g.below(t.nl as u64) as u32;
+                *o = if g.below(3) == 0 {
+                    0
+                } else {
+                    g.below(1 << 40) as i64 - (1 << 39)
+                };
+            }
+            v.tmpls.push(Arc::new(t));
+        }
+        // Per template: kinds, and each lane's gap from a shared base (so some lanes are related).
+        let shape: Vec<Vec<(u8, u64)>> = v
+            .tmpls
+            .iter()
+            .map(|t| {
+                (0..t.nl)
+                    .map(|_| (g.below(6) as u8, g.below(1 << 41)))
+                    .collect()
+            })
+            .collect();
+        let (mut leaves, mut at) = (Vec::new(), 0usize);
+        for _ in 0..1 + g.below(12) {
+            let ti = g.below(v.tmpls.len() as u64) as usize;
+            let t = Arc::clone(&v.tmpls[ti]);
+            let most = [1, 3, 9][g.below(3) as usize];
+            let n = 1 + g.below(most) as u32;
+            let base = (1u64 << 62) + g.below(1 << 61);
+            let (loose, step) = (g.below(3) == 0, g.below(1 << 50) as i64 - (1 << 49));
+            let lanes: Vec<u64> = shape[ti]
+                .iter()
+                .map(|&(_, gap)| {
+                    if loose && g.below(3) == 0 {
+                        g.below(1 << 61) + (1 << 62)
+                    } else {
+                        base + gap
+                    }
+                })
+                .collect();
+            let delta: Vec<i64> = (0..t.nl)
+                .map(|l| match (n, g.below(4)) {
+                    (1, _) => 0,
+                    (_, 0) if loose => step,
+                    _ => 3 - l as i64,
+                })
+                .collect();
+            for q in 0..i128::from(n) {
+                for (j, b) in t.bodies.iter().enumerate() {
+                    let w = (t.woff[j] as usize..t.woff[j + 1] as usize).map(|i| {
+                        let l = t.lane[i] as usize;
+                        let x = i128::from(lanes[l]) + q * i128::from(delta[l]);
+                        u64::try_from(x + i128::from(t.cst_off[i])).expect("a word")
+                    });
+                    leaves.push((*b, w.collect()));
+                }
+            }
+            v.items.push(It {
+                tmpl: ti,
+                n,
+                lanes,
+                delta,
+                leaf0: at,
+                per: t.bodies.len(),
+                kinds: shape[ti].iter().map(|x| x.0).collect(),
+                red: Vec::new(),
+            });
+            at += t.bodies.len() * n as usize;
+        }
+        v.reds = reductions(&mut v.items, &v.tmpls);
+        (v, leaves)
+    }
 
     /// Two parts' leaves (front and tail; no group): `n` leaves of one body, words affine.
     fn parts(n: usize) -> Vec<Flat> {

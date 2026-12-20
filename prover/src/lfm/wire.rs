@@ -594,12 +594,12 @@ fn take_factors(r: &mut Reader<'_>, len: usize) -> Result<Vec<FEE>, String> {
 wire_struct!(LockstepLayer<E> { sumcheck, halves });
 wire_struct!(BatchedArgue<E> { bus_outputs, gkr, constraint, factor_values, reduces });
 
-#[cfg(all(test, feature = "parallel", feature = "test-security"))]
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
 thread_local! {
     static FIRST_TIGHT_PATH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(test, feature = "parallel", feature = "test-security"))]
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
 pub(crate) fn take_first_tight_path_offset() -> Option<usize> {
     FIRST_TIGHT_PATH.with(std::cell::Cell::take)
 }
@@ -682,7 +682,7 @@ impl Wire for crypto::merkle_tree::proof::Proof<Commitment> {
         if n > r.left() {
             return Err(format!("{n} siblings in {} bytes", r.left()));
         }
-        #[cfg(all(test, feature = "parallel", feature = "test-security"))]
+        #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
         if r.tight && n != 0 {
             FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
         }

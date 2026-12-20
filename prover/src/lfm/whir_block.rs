@@ -1788,6 +1788,12 @@ impl WhirBlockPlan {
         };
         let frame = block_frame_laps(statement, program, proof_options, format, None)
             .map_err(|e| format!("statement: {e:?}"))?;
+        // The lean parts stand on the release table being this derivation's: its options and
+        // format, and every table's own interactions its entry's.
+        if let Some(table) = lean {
+            table.check_made_for(proof_options, format)?;
+            table.check_airs(&frame.airs.air_refs(), &frame.shapes)?;
+        }
         // Route 2: the host verifier's admission, the same fallible operation, before anything is
         // derived from the groups; the labels come from the admitted frame.
         let route2_labels = match regime {
@@ -8972,7 +8978,10 @@ impl KindAirs {
 /// CPU (`ts_base` in its bus constants: D10, [`r2_cpu_instance_delta`]), REGISTER
 /// (`final_pc_ts` in its bus constants) and the page tables (base and size in the AIR's
 /// constants): D10 for these is piece B (8t). Named so a fixed program refuses them by name.
-/// Schedule v2 (test only): the release shape table the group emitter takes its shapes from.
+pub(crate) const R2_INSTANCE_KINDS: [&str; 5] = ["CPU", "REGISTER", "PAGE_W", "PAGE_Z", "PAGE_P"];
+
+/// The release shape table the group emitter takes its shapes from: set on the key path's walk,
+/// in production.
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) mod s2 {
     thread_local! {
@@ -8980,8 +8989,6 @@ pub(crate) mod s2 {
             const { std::cell::Cell::new(None) };
     }
 }
-
-pub(crate) const R2_INSTANCE_KINDS: [&str; 5] = ["CPU", "REGISTER", "PAGE_W", "PAGE_Z", "PAGE_P"];
 
 /// [`canonical_kind_airs`]' cache key: the options and the format (Debug renderings of two
 /// verifier-side constants) and the ELF's digest.
@@ -11010,7 +11017,8 @@ fn emit_leaf_group_inner(
     let tables = &plan.groups[g];
     #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
     let owned = Shapes::build(&refs, &frame.shapes, tables)?;
-    // Schedule v2 (test only): the shapes from the release shape table when one is set.
+    // The shapes from the release shape table when one is set (the key path's walk), checked
+    // against the block's own AIRs when its plan was derived ([`ShapeTable::check_airs`]).
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let owned = match s2::SHAPES.with(|s| s.get()) {
         Some(table) => table.shapes_for(&refs, &frame.shapes, tables)?,

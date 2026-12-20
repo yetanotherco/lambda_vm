@@ -1338,8 +1338,9 @@ fn each_of_three_leaves_proved_for_another_program_of_its_shape_is_refused_by_it
 /// methods are the ones listed (a new one is read and added here); each that
 /// reports a file accepted reaches `check_range_compression`, which derives
 /// every leaf on the host and its columns digest at the file's points before
-/// the join is derived, and verifies the final proof against those derived
-/// digests (its public words are built from them, never read from the file);
+/// the join is derived, and verifies the final proof, there or in design W's
+/// `check_w_range`, against those derived digests (its public words are built
+/// from them, never read from the file);
 /// a [`VerifiedClusterFile`] is built by `check_shipment` alone, and the
 /// unchecked entries return an [`UncheckedClusterFile`].
 #[test]
@@ -1405,12 +1406,11 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         ("prove_range_compression_reference", "check_before_return("),
         ("check_before_return", "check_shipment("),
         ("check_range_compression", "levels::shape_in_pieces("),
-        ("check_range_compression", "range_leaf_from_key("),
+        // (No call's text, its parenthesis left out: `kc_replay_is_verifier_only` counts those.)
+        ("check_range_compression", "= levels::keyed_shape"),
+        ("check_range_compression", "range_leaf_from_keyed("),
         ("check_range_compression", "levels::fold_in_pieces("),
-        (
-            "check_range_compression",
-            "tight_public_words(&plan, &digests)",
-        ),
+        ("check_range_compression", "check_w_range("),
     ] {
         assert!(
             body(function).contains(call),
@@ -1420,21 +1420,29 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     let at = |text: &str, call: &str| text.find(call).unwrap_or_else(|| panic!("{call}"));
     let tight = body("check_range_compression");
     assert!(at(tight, "levels::shape_in_pieces(") < at(tight, "join_level("));
-    // Data flow in the tight reader, whitespace aside: every derived digest
-    // (each leaf's, then each digested level's) goes into `digests`, the
-    // final proof's public words are built from them and decoded into it,
-    // and the final proof's verdict and its claim are both acted on.
-    let flat = tight.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Data flow in the tight readers, comments and whitespace aside: every
+    // derived digest (each leaf's, then each digested level's) goes into
+    // `digests`, the final proof's public words are built from them and
+    // decoded into it, and the final proof's verdict and its claim are both
+    // acted on.
+    let flat_of = |text: &str| -> String {
+        text.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let flat = flat_of(tight);
+    let leaves = "for d in derived { let (words, child) = d?; digests.extend(words); \
+                  children.push(child); }";
+    let to_w = "if w_on() { return check_w_range( &mut plan, &children, digests, &points, wire, \
+                compression, tier_build, &mut lap, ); }";
     for anchor in [
-        "digests.extend( range_leaf_from_key( &plan, key, leaf, &build.artifacts, &rows, &tables, \
-         &expanded, ) .map_err(|error| format!(\"range leaf {leaf}: {error}\"))?, );",
-        "digests.extend(paged_leaf_digest( &plan, leaf, bounds.leaves[leaf], &expanded, )?);",
-        "digests.extend(derive_digest_words(&artifacts, &expanded)?);",
-        "let (words, state) = tight_public_words(&plan, &digests);",
-        "let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;",
-        "verify_wlfm(&artifacts, &proof, &proof.public_words) .map_err(|error| \
-         format!(\"the range wrap does not verify: {error}\"))?;",
-        "if !top_claims(&plan, &proof.public_words[..plan.top_layout().total()]) { return Err(",
+        "words.extend( range_leaf_from_keyed(&plan, key, leaf, &keyed) .map_err(|error| \
+         format!(\"range leaf {leaf}: {error}\"))?, );",
+        "words.extend(paged_leaf_digest( &plan, leaf, bounds.leaves[leaf], &expanded, )?);",
+        leaves,
+        to_w,
     ] {
         assert_eq!(
             flat.matches(anchor).count(),
@@ -1442,18 +1450,121 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             "check_range_compression: `{anchor}`"
         );
     }
-    assert_eq!(flat.matches("derive_digest_words(").count(), 1);
     // Each leaf's digest is derived once on each path: the key's, or the fold's paged leaf (a
     // BLAKE2b-320 build: the fold's values).
-    assert_eq!(flat.matches("range_leaf_from_key(").count(), 1);
-    assert_eq!(flat.matches("paged_leaf_digest(").count(), 1);
-    assert_eq!(flat.matches("digest_of_values(").count(), 1);
-    assert!(at(tight, "tight_public_words(&plan, &digests)") < at(tight, "verify_wlfm(&artifacts"));
+    for derivation in [
+        "range_leaf_from_keyed(",
+        "paged_leaf_digest(",
+        "digest_of_values(",
+    ] {
+        assert_eq!(flat.matches(derivation).count(), 1, "{derivation}");
+    }
+    // ★ Every final verification of this file, each held by the function it
+    // sits in (a fourth, or one moved elsewhere, is read and added here): the
+    // range join's chain, under design B change U and without it, and design
+    // W's. Each one comes after the leaves' digests are in `digests`, builds
+    // its own public words from `digests`, verifies against them and checks
+    // the claim.
+    let all = flat_of(src);
+    let w = flat_of(body("check_w_range"));
+    let mut held = 0;
+    for (function, text, plan, artifacts) in [
+        (
+            "check_range_compression",
+            &flat,
+            "&plan",
+            &["&final_artifacts", "&artifacts"][..],
+        ),
+        ("check_w_range", &w, "plan", &["&final_artifacts"][..]),
+    ] {
+        let calls: Vec<usize> = text.match_indices("verify_wlfm(").map(|(i, _)| i).collect();
+        assert_eq!(
+            calls.len(),
+            artifacts.len(),
+            "{function}: its verifications"
+        );
+        let mut from = match function {
+            // Never before the loop that takes every leaf's derived digest.
+            "check_range_compression" => at(text, leaves) + leaves.len(),
+            _ => 0,
+        };
+        for (&call, artifacts) in calls.iter().zip(artifacts) {
+            let words = format!(
+                "let (words, state) = tight_public_words({plan}, &digests); let proof = \
+                 decode_tight(wire, &TightShape::of({artifacts})?, words, state)?; \
+                 lap.stamp(\"range decode final proof\"); "
+            );
+            assert!(
+                from < call && text[from..call].ends_with(&words),
+                "{function}: `verify_wlfm({artifacts}, ..)` reads no words of the derived digests"
+            );
+            let verdict = format!(
+                "verify_wlfm({artifacts}, &proof, &proof.public_words) .map_err(|error| \
+                 format!(\"the range wrap does not verify: {{error}}\"))?; \
+                 lap.stamp(\"range check final proof\"); if !top_claims({plan}, \
+                 &proof.public_words[..plan.top_layout().total()]) {{ return Err("
+            );
+            assert!(
+                text[call..].starts_with(&verdict),
+                "{function}: the verdict and the claim of `verify_wlfm({artifacts}, ..)`"
+            );
+            from = call + verdict.len();
+            held += 1;
+        }
+        // The derived digests are only ever added to: never replaced, cut or
+        // taken between the leaves' derivation and the verification.
+        for (i, _) in text.match_indices("digests") {
+            let (before, after) = (&text[..i], &text[i..]);
+            assert!(
+                after.starts_with("digests.extend(")
+                    || after.starts_with("digests.len()")
+                    || before.ends_with(&format!("tight_public_words({plan}, &"))
+                    || (before.ends_with("let mut ") && after.starts_with("digests = Vec::new();"))
+                    || (before.ends_with("mut ")
+                        && after.starts_with("digests: Vec<super::LfmWord>,"))
+                    || before.ends_with("return check_w_range( &mut plan, &children, "),
+                "{function}: `{}`",
+                &text[i.saturating_sub(40)..(i + 40).min(text.len())]
+            );
+        }
+    }
     assert_eq!(
-        src.matches("verify_wlfm(").count(),
-        1,
-        "the final proof verified once, by the one reader"
+        all.matches("verify_wlfm(").count(),
+        held,
+        "a final proof verified outside the functions read above"
     );
+    // Design W's reader is reached from the one call above, so never without
+    // the leaves' digests, and it adds each leaf's identity, then its wrap's.
+    assert_eq!(all.matches("check_w_range(").count(), 2, "its fn and call");
+    assert!(at(&flat, leaves) < at(&flat, to_w));
+    assert_eq!(
+        flat.matches("digests.extend(derive_digest_words(").count(),
+        2
+    );
+    // A release's tier build verifies nothing: only `range_tier_built`, which
+    // returns a tier and no acceptance, asks for it.
+    let builds: Vec<usize> = all
+        .match_indices("FileCheck::TierBuild { out: &mut")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(builds.len(), 1, "one tier build entry");
+    assert!(
+        flat_of(body("range_tier_built"))
+            .contains("FileCheck::TierBuild { out: &mut out, chain, }")
+    );
+    // The release switch turns design W's reader on, never a check off: it is
+    // crate-private (above) and only read where the reader is chosen and where
+    // a release that has no W list yet covers no leaf (the reader then refuses
+    // without the list).
+    assert_eq!(all.matches("W_RELEASE").count(), 4, "its readers");
+    for function in ["w_on", "w_list_file", "set_w_release"] {
+        assert_eq!(
+            body(function).matches("W_RELEASE.").count(),
+            1,
+            "{function}"
+        );
+    }
+    assert!(w.contains("let list = w_list()?;"));
     assert_eq!(src.matches("Ok(VerifiedClusterFile {").count(), 1);
     assert!(body("check_shipment").contains("Ok(VerifiedClusterFile {"));
     for function in [

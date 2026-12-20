@@ -813,6 +813,7 @@ fn range_sums(mid: &[FEE], a: u64, b: u64) -> (FEE, FEE) {
 
 /// The inner pages of `p`'s piece `(start, d)` of chip `c`, each with its place in the piece (a
 /// piece that is a part of one inner page, a page halved at a table edge, takes that part).
+/// Refused unless the inner pages fill the piece: a row no inner page holds would count as zero.
 fn subs_of(p: &Prep, c: usize, start: u64, d: usize) -> Result<Vec<(Page, u64)>, String> {
     let pages = p.pages_of(c);
     let end = start + (1u64 << d);
@@ -851,6 +852,13 @@ fn subs_of(p: &Prep, c: usize, start: u64, d: usize) -> Result<Vec<(Page, u64)>,
         } else {
             return Err("a unit piece cuts an inner page".into());
         }
+    }
+    let held: u64 = subs.iter().map(|(q, _)| size(q)).sum();
+    if held != end - start {
+        return Err(format!(
+            "a unit piece of {} rows has inner pages for {held}",
+            end - start
+        ));
     }
     Ok(subs)
 }
@@ -1328,7 +1336,8 @@ pub(crate) fn check_macros(
 /// group took from the release macros (a captured group: its record is the memo's or the macro
 /// file's, shared by every instance), made and checked the first time a block uses it; an emitted
 /// group's record is its own and is not cached. `paged`: level 1 is paged by the units (order 2),
-/// whose evaluation reads each unit's interface; layout v3 reads none.
+/// whose evaluation reads each unit's interface; layout v3 reads none. Refused when `paged` and a
+/// group holds stamped calls: their rows are in the unit's total and in none of its inner pages.
 pub(crate) fn v2_of(
     parts: &WalkParts,
     rom: &RomMap,
@@ -1340,6 +1349,12 @@ pub(crate) fn v2_of(
         .groups
         .par_iter()
         .map(|g| {
+            if paged && !g.calls.is_empty() {
+                return Err(format!(
+                    "a group with {} stamped calls is not paged by units",
+                    g.calls.len()
+                ));
+            }
             // Sequential, so it may run under the cell's lock on a pool thread.
             let made = || Prep::of(&g.rec, rom, facts).map(Arc::new);
             // Its own record, or one with stamped calls (a captured group has none).
@@ -1601,6 +1616,170 @@ pub(crate) fn eval_v2(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The live reads of a stored body, by what its columns hold: (a word's, a constant's other
+    /// than 0, the constant 0's). A read's column and its gate are the AIR's own (`mem`, per chip);
+    /// a word is an address the schedule's premises check, a constant is what the body fixes.
+    #[cfg(feature = "canon-tiers")]
+    fn stored_reads(
+        b: &super::super::super::Body,
+        mem: &[(usize, usize, stark::lookup::Multiplicity)],
+    ) -> [usize; 3] {
+        use super::super::super::NONE;
+        let mut n = [0usize; 3];
+        for (c, col, gate) in mem {
+            let w = b.width[*c];
+            for row in 0..b.rows[*c] as usize {
+                let at = |x: usize| (&b.cst[*c][row * w + x], b.word[*c][row * w + x]);
+                let on = gate.evaluate_with::<crate::tables::types::GoldilocksField, _>(|x| {
+                    let (v, word) = at(x);
+                    assert_eq!(word, NONE, "a read's gate is a constant of the body");
+                    *v
+                });
+                if on == FE::zero() {
+                    continue;
+                }
+                let (v, word) = at(*col);
+                n[if word != NONE {
+                    0
+                } else {
+                    1 + usize::from(canon(v) == 0)
+                }] += 1;
+            }
+        }
+        n
+    }
+
+    /// No file of a release holds a read of address 0: no stored body of the ROM
+    /// (`LAMBDA_DESIGNB_KEY`) fixes one in its columns, and no macro record
+    /// (`LAMBDA_DESIGNB_MACROS`) and no template of the bundle (`LAMBDA_DESIGNB_KC_BUNDLE`, made
+    /// by this build) names 0 as an outside read. First the check itself, on a body with one
+    /// read moved to 0.
+    #[cfg(feature = "canon-tiers")]
+    #[test]
+    #[ignore = "reads the release files; box only"]
+    fn no_release_file_reads_address_0() {
+        use super::super::super::verify::{release_key, release_macros};
+        use crate::lfm::witness_mult_tests::{addr_column, chip_airs, group_of, is_mem};
+        let g = crate::lfm::compiler::emit_rows(&[], 0, 0).take_groups();
+        let chips = g.as_array();
+        let mut mem = Vec::new();
+        for (name, interactions, _) in chip_airs() {
+            let Some(x) = group_of(&g, &name) else {
+                assert!(!interactions.iter().any(is_mem), "{name}: no program group");
+                continue;
+            };
+            let c = chips.iter().position(|y| std::ptr::eq(*y, x)).unwrap();
+            let reads = interactions.iter().filter(|i| is_mem(i) && !i.is_sender);
+            mem.extend(reads.map(|i| (c, addr_column(&name, i), i.multiplicity.clone())));
+        }
+        // The check sees a read of 0 a body fixes: 7 is an outside word, 5 a release constant.
+        let ins = Instr::BaseAlu {
+            op: crate::lfm::instr::BaseOp::Add,
+            out: Addr(10),
+            a: Addr(7),
+            b: Addr(5),
+            c: Addr(0),
+            mult: 0,
+        };
+        let absolute: Vec<bool> = (0..11).map(|a| a == 5).collect();
+        let mask = mult_mask();
+        let (_, _, mut b) = super::super::super::derive(&[ins], 0, 0, &absolute, &mask, "control");
+        assert_eq!(stored_reads(&b, &mem), [1, 1, 0], "one word, one constant");
+        let alu = crate::lfm::compiler::chip::BALU;
+        let five = b.cst[alu].iter().zip(&b.word[alu]);
+        let five = five
+            .enumerate()
+            .filter(|(_, (v, w))| canon(v) == 5 && **w == super::super::super::NONE);
+        let five: Vec<usize> = five.map(|(i, _)| i).collect();
+        assert_eq!(five.len(), 1);
+        b.cst[alu][five[0]] = FE::zero();
+        assert_eq!(stored_reads(&b, &mem), [1, 0, 1], "the moved read is seen");
+
+        let key = release_key().unwrap().expect("LAMBDA_DESIGNB_KEY");
+        let mut total = [0usize; 3];
+        let mut bad = Vec::new();
+        for (h, b) in &key.rom {
+            let n = stored_reads(b, &mem);
+            (0..3).for_each(|i| total[i] += n[i]);
+            if n[2] != 0 {
+                bad.push(format!("body {h:032x} ({}): {} reads of 0", b.label, n[2]));
+            }
+        }
+        println!(
+            "READ0 ROM: {} bodies, live reads {} by word, {} of a release constant, {} of address 0",
+            key.rom.len(),
+            total[0],
+            total[1],
+            total[2]
+        );
+        // A record's outside reads: a fixed address (`Val`) must not be 0 at any repeat; every
+        // other recipe is an argument or a base, resolved and checked per instance.
+        let named = |p: &Prep| {
+            let (mut fixed, mut zero) = (0usize, 0usize);
+            for &(_, x, d, count, _) in &p.prem.outside {
+                for q in 0..if d == 0 { 1 } else { count } {
+                    if let Rc::Val(v) = rc_moved(&x, d.wrapping_mul(i64::from(q))) {
+                        fixed += 1;
+                        zero += usize::from(v == 0);
+                    }
+                }
+            }
+            (p.prem.outside.len(), fixed, zero)
+        };
+        let (_, file) = release_macros().unwrap().expect("LAMBDA_DESIGNB_MACROS");
+        let mut sum = (0, 0, 0);
+        for k in file.keys() {
+            let rec = file.get(k).expect("a key of the file").expect("a record");
+            let n = named(&Prep::of(&rec, &key.rom, &key.facts).expect("its premises"));
+            sum = (sum.0 + n.0, sum.1 + n.1, sum.2 + n.2);
+            if n.2 != 0 {
+                bad.push(format!("macro record {k}: {} reads of 0", n.2));
+            }
+        }
+        println!(
+            "READ0 MACROS: {} records, {} outside reads, {} at a fixed address, {} at address 0",
+            file.len(),
+            sum.0,
+            sum.1,
+            sum.2
+        );
+        let pieces = crate::lfm::kc_bundle::release_pieces()
+            .unwrap()
+            .expect("LAMBDA_DESIGNB_KC_BUNDLE");
+        super::super::stamp::load(&key.rom, &key.facts).expect("the templates load");
+        let infos = super::super::stamp::infos().expect("templates");
+        let (mut n, mut loaded, mut consts, mut sum) = (0, 0, 0, (0, 0, 0));
+        for ((d, _, reads, _), info) in pieces.stamps().zip(infos) {
+            n += 1;
+            consts += reads.consts.len();
+            let mut zero = usize::from(reads.has_const(0));
+            if let Some(i) = info {
+                loaded += 1;
+                let m = named(&i.prep);
+                sum = (sum.0 + m.0, sum.1 + m.1, sum.2 + m.2);
+                zero += m.2;
+            }
+            if zero != 0 {
+                bad.push(format!(
+                    "template {}: {zero} reads of 0",
+                    crate::lfm::kc_bundle::hex(d)
+                ));
+            }
+        }
+        println!(
+            "READ0 TEMPLATES: {n} ({loaded} with their leaves), {consts} release addresses listed, \
+             {} outside reads, {} at a fixed address, {} at address 0",
+            sum.0, sum.1, sum.2
+        );
+        assert_eq!(n, infos.len());
+        println!(
+            "READ0 SUMMARY: {} {}",
+            bad.len(),
+            if bad.is_empty() { "PASS" } else { "FAIL" }
+        );
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
 
     /// Change L3's verifier half on real statements (box CPU, `#[ignore]`): per one-card job of
     /// `L3_JOBS` (block, ELF, proof), the walk (`L3_ROM`, `L3_MACROS` optional), then per paged
@@ -2137,6 +2316,34 @@ pub(crate) mod tests {
         assert!(premises(r, 3, vec![1]).is_err());
     }
 
+    /// A unit piece whose inner pages do not fill it is refused: past the unit's rows the pages
+    /// give out, and the missing rows would count as zero.
+    #[test]
+    fn a_unit_piece_its_inner_pages_do_not_fill_is_refused() {
+        let k = key2();
+        let p = Prep::of(&honest(), &k.rom, &k.facts).expect("an honest record");
+        let mut checked = 0;
+        for c in (0..NUM_CHIPS).filter(|&c| p.rows[c] > 0) {
+            let held = |d: usize| {
+                subs_of(&p, c, 0, d).map(|s| s.iter().map(|(q, _)| 1u64 << (q.k + q.d)).sum())
+            };
+            // The largest power of two inside the unit's rows, then the next one, past them.
+            let d = p.rows[c].ilog2() as usize;
+            assert_eq!(held(d), Ok(1u64 << d));
+            let e = held(d + 1).unwrap_err();
+            assert_eq!(
+                e,
+                format!(
+                    "a unit piece of {} rows has inner pages for {}",
+                    2u64 << d,
+                    p.rows[c]
+                )
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
     /// The units' premises agree with the leaf-by-leaf reference on every small walk of the
     /// honest record moved and faulted (f, the carried cell, one recipe offset).
     #[test]
@@ -2175,6 +2382,383 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(n, 8 * 6 * 7);
+    }
+
+    /// The evaluators' property test: xorshift, so a case is its seed.
+    pub(crate) struct Rng(u64);
+
+    impl Rng {
+        pub(crate) fn new(seed: u64) -> Self {
+            Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x2545_F491_4F6C_DD1D)
+        }
+        pub(crate) fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        pub(crate) fn below(&mut self, n: u64) -> u64 {
+            (self.next() >> 8) % n
+        }
+        /// A word, often at an edge of the field or of u64.
+        pub(crate) fn word(&mut self) -> u64 {
+            const P: u64 = 0xFFFF_FFFF_0000_0001;
+            match self.below(10) {
+                0 => 0,
+                1 => P - 1,
+                2 => P,
+                3 => P + 1 + self.below(1 << 20),
+                4 => u64::MAX - self.below(3),
+                5..=7 => self.below(1 << 20),
+                _ => self.next(),
+            }
+        }
+        /// `(x, d)` with `x + q d` in `[0, hi]` for every `q < n`; `d = 0` for one repeat.
+        pub(crate) fn affine(&mut self, n: u32, hi: u64) -> (u64, i64) {
+            let last = i128::from(n) - 1;
+            let pick = |r: &mut Self| {
+                if r.below(3) == 0 {
+                    hi - r.below(4).min(hi)
+                } else {
+                    r.word().min(hi)
+                }
+            };
+            let a = pick(self);
+            if last == 0 {
+                return (a, 0);
+            }
+            let d = if self.below(2) == 0 {
+                (i128::from(pick(self)) - i128::from(a)) / last
+            } else {
+                i128::from(self.below(9)) - 4
+            };
+            let end = i128::from(a) + d * last;
+            match i64::try_from(d) {
+                Ok(d) if (0..=i128::from(hi)).contains(&end) => (a, d),
+                _ => (a, 0),
+            }
+        }
+    }
+
+    pub(crate) const PT_CHIPS: [usize; 2] = [0, 1];
+    const B3: usize = compiler::chip::B3L;
+    const N_CARRIED: u64 = 6;
+    const N_ANSWERS: u64 = 5;
+
+    /// Bodies with 0 to 6 rows in two paged chips and 0 to 2 in B3L; cells constant, word or both.
+    pub(crate) fn pt_rom(g: &mut Rng) -> RomMap {
+        let mut rom = RomMap::default();
+        for id in 0..6u128 {
+            let n_words = 3 + g.below(4) as u32;
+            let mut b = body1(&[], n_words);
+            b.rows = [0; NUM_CHIPS];
+            for (c, w, most) in [(0, 3usize, 7), (1, 2, 4), (B3, 4, 3)] {
+                let r = if c == B3 && g.below(2) == 0 {
+                    0
+                } else {
+                    g.below(most)
+                };
+                b.rows[c] = r as u32;
+                b.width[c] = w;
+                for _ in 0..r as usize * w {
+                    b.cst[c].push(FE::from(if g.below(2) == 0 { 0 } else { g.word() }));
+                    b.word[c].push(if g.below(3) == 0 {
+                        NONE
+                    } else {
+                        g.below(u64::from(n_words)) as u32
+                    });
+                }
+            }
+            rom.insert(100 + id, Arc::new(b));
+        }
+        rom
+    }
+
+    /// One word's recipe and stride over `n` repeats, of any kind.
+    fn pt_rc(g: &mut Rng, n: u32) -> (Rc, i64) {
+        let cell = |g: &mut Rng, m: u64| {
+            let (x, d) = (g.below(m), g.below(4) as i64 - 1);
+            let end = x as i64 + d * (i64::from(n) - 1);
+            if n > 1 && (0..m as i64).contains(&end) {
+                (x as u32, d)
+            } else {
+                (x as u32, 0)
+            }
+        };
+        const HALF: u64 = (1 << 62) - 1;
+        match g.below(10) {
+            0 => {
+                let (x, d) = g.affine(n, HALF);
+                (Rc::Own(x), d)
+            }
+            1 => {
+                let (x, d) = g.affine(n, HALF);
+                (Rc::B3(x), d)
+            }
+            2 => {
+                let (x, d) = g.affine(n, HALF);
+                (Rc::B2(x), d)
+            }
+            3 => {
+                let (x, d) = cell(g, N_CARRIED);
+                (Rc::Carried(x), d)
+            }
+            4 => {
+                let (x, d) = cell(g, N_ANSWERS);
+                (Rc::Answer(x), d)
+            }
+            5 => {
+                let (x, d) = g.affine(n, 1 << 20);
+                (Rc::FrontEnd(x), d)
+            }
+            6 | 7 => {
+                let (x, d) = g.affine(n, u64::MAX);
+                (Rc::Val(x), d)
+            }
+            8 => (Rc::Aff(g.word(), g.word()), 0),
+            _ => (Rc::Slot(0), 0),
+        }
+    }
+
+    /// A piece of a record: leaves (body, recipes with strides a repeat), repeated; one leaf: one run.
+    #[derive(Clone)]
+    struct Seg {
+        n: u32,
+        leaves: Vec<(u128, Vec<(Rc, i64)>)>,
+    }
+
+    fn pt_segs(g: &mut Rng, rom: &RomMap) -> Vec<Seg> {
+        let mut last = 100u128;
+        (0..1 + g.below(7))
+            .map(|_| {
+                let most = [1, 4, 8, 23][g.below(4) as usize];
+                let n = 1 + g.below(most) as u32;
+                let per = if g.below(3) == 0 { 2 + g.below(2) } else { 1 };
+                let leaves = (0..per)
+                    .map(|_| {
+                        if g.below(2) == 0 {
+                            last = 100 + u128::from(g.below(6));
+                        }
+                        let w = rom[&last].n_words;
+                        (last, (0..w).map(|_| pt_rc(g, n)).collect())
+                    })
+                    .collect();
+                Seg { n, leaves }
+            })
+            .collect()
+    }
+
+    /// The record of `segs`: word 1 the B3L rows before the leaf, as every real record has it.
+    fn pt_rec(segs: &[Seg], rom: &RomMap) -> GroupRec {
+        let mut runs: Vec<Run> = Vec::new();
+        let mut b3 = 0u64;
+        for s in segs {
+            let one = s.leaves.len() == 1;
+            for q in 0..if one { 1 } else { s.n } {
+                for (body, w) in &s.leaves {
+                    let count = if one { s.n } else { 1 };
+                    let rows = u64::from(rom[body].rows[B3]);
+                    let mut base: Vec<Rc> = w
+                        .iter()
+                        .map(|(r, d)| rc_moved(r, d.wrapping_mul(i64::from(q))))
+                        .collect();
+                    let mut stride: Vec<i64> =
+                        w.iter().map(|x| if count > 1 { x.1 } else { 0 }).collect();
+                    base[1] = Rc::B3(b3);
+                    stride[1] = if count > 1 { rows as i64 } else { 0 };
+                    b3 += rows * u64::from(count);
+                    runs.push(Run {
+                        body: *body,
+                        count,
+                        base,
+                        stride,
+                    });
+                }
+            }
+        }
+        let mut r = rec(runs);
+        r.b3 = b3;
+        r
+    }
+
+    /// A word by the definition, in the integers (the label's in the field).
+    fn pt_word(r: &Rc, d: i64, q: u32, g: &GroupPart, fe: u64, lane: &mut usize) -> u64 {
+        let m = i128::from(d) * i128::from(q);
+        let x = match *r {
+            Rc::Own(o) => i128::from(g.f) + i128::from(o) + m,
+            Rc::B3(o) => i128::from(g.b3) + i128::from(o) + m,
+            Rc::B2(o) => i128::from(g.b2) + i128::from(o) + m,
+            Rc::FrontEnd(o) => i128::from(fe) - i128::from(o) - m,
+            Rc::Val(v) => i128::from(v) + m,
+            Rc::Carried(i) => i128::from(g.args.carried[(i128::from(i) + m) as usize]),
+            Rc::Answer(i) => i128::from(g.args.answers[(i128::from(i) + m) as usize]),
+            Rc::Aff(b, s) => {
+                const P: u128 = 0xFFFF_FFFF_0000_0001;
+                let sl = u128::from(s) % P * (u128::from(g.args.label) % P) % P;
+                ((u128::from(b) % P + sl) % P) as i128
+            }
+            Rc::Slot(_) => {
+                *lane += 1;
+                i128::from(g.cap.as_ref().unwrap()[*lane - 1])
+            }
+        };
+        u64::try_from(x).expect("a word of the case")
+    }
+
+    /// A random level 1: its units (evaluated by [`eval_v2`]), its flat entries, and its leaves
+    /// by the definition.
+    pub(crate) struct Case {
+        pub(crate) rom: RomMap,
+        pub(crate) v: V2,
+        pub(crate) entries: Vec<Entry>,
+        pub(crate) leaves: Vec<(u128, Vec<u64>)>,
+        pub(crate) units: Vec<(usize, usize)>,
+        /// Runs by feature: strided argument cells, strided front ends, two lanes a leaf, negative
+        /// strides, one repeat.
+        pub(crate) seen: [usize; 5],
+    }
+
+    pub(crate) fn case(seed: u64) -> Case {
+        let g = &mut Rng::new(seed);
+        let rom = pt_rom(g);
+        let mut seen = [0usize; 5];
+        // Records of one leaf list with other recipes share leaf classes (the K / C reductions).
+        let mut recs: Vec<Arc<GroupRec>> = Vec::new();
+        for _ in 0..1 + g.below(2) {
+            let mut segs = pt_segs(g, &rom);
+            for _ in 0..1 + g.below(3) {
+                recs.push(Arc::new(pt_rec(&segs, &rom)));
+                for s in &mut segs {
+                    for (_, w) in &mut s.leaves {
+                        for x in w.iter_mut() {
+                            if g.below(4) == 0 {
+                                *x = pt_rc(g, s.n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for run in recs.iter().flat_map(|r| &r.runs) {
+            let z = || run.base.iter().zip(&run.stride);
+            seen[0] += usize::from(
+                z().any(|(r, d)| *d != 0 && matches!(r, Rc::Carried(_) | Rc::Answer(_))),
+            );
+            seen[1] += usize::from(z().any(|(r, d)| *d != 0 && matches!(r, Rc::FrontEnd(_))));
+            seen[2] += usize::from(z().filter(|(r, _)| matches!(r, Rc::Slot(_))).count() >= 2);
+            seen[3] += usize::from(z().any(|(_, d)| *d < 0));
+            seen[4] += usize::from(run.count == 1);
+        }
+        let front_end = if g.below(2) == 0 {
+            u64::MAX - g.below(9)
+        } else {
+            1 << 20
+        };
+        let mut leaves: Vec<(u128, Vec<u64>)> = Vec::new();
+        let mut b3 = 0u64;
+        let flat = |g: &mut Rng, b3: &mut u64, leaves: &mut Vec<(u128, Vec<u64>)>| {
+            let mut f = Flat::default();
+            f.off.push(0);
+            for _ in 0..g.below(5) {
+                let (body, n) = (100 + u128::from(g.below(6)), 1 + g.below(9) as u32);
+                let w: Vec<(u64, i64)> = (0..rom[&body].n_words)
+                    .map(|_| g.affine(n, u64::MAX))
+                    .collect();
+                for q in 0..n {
+                    let mut x: Vec<u64> = w
+                        .iter()
+                        .map(|&(x, d)| (i128::from(x) + i128::from(d) * i128::from(q)) as u64)
+                        .collect();
+                    x[1] = *b3;
+                    *b3 += u64::from(rom[&body].rows[B3]);
+                    f.push(body, &x);
+                    leaves.push((body, x));
+                }
+            }
+            f
+        };
+        let front = flat(g, &mut b3, &mut leaves);
+        let mut groups: Vec<GroupPart> = Vec::new();
+        for _ in 0..1 + g.below(6) {
+            let rec = Arc::clone(&recs[g.below(recs.len() as u64) as usize]);
+            let lanes: usize = rec
+                .runs
+                .iter()
+                .map(|r| {
+                    r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count()
+                })
+                .sum();
+            let part = GroupPart {
+                args: Args {
+                    label: g.word(),
+                    carried: (0..N_CARRIED).map(|_| g.word()).collect(),
+                    answers: (0..N_ANSWERS).map(|_| g.word()).collect(),
+                    hinted_end: 0,
+                },
+                cap: Some((0..lanes).map(|_| g.word()).collect()),
+                f: if g.below(2) == 0 {
+                    g.below(1 << 30)
+                } else {
+                    (1 << 63) + g.below(1 << 62)
+                },
+                b3,
+                b2: g.below(1 << 63),
+                cut: None,
+                calls: Vec::new(),
+                ports: Vec::new(),
+                rec,
+            };
+            b3 += part.rec.b3;
+            let mut lane = 0usize;
+            for run in &part.rec.runs {
+                for q in 0..run.count {
+                    let w = run
+                        .base
+                        .iter()
+                        .zip(&run.stride)
+                        .map(|(r, &d)| pt_word(r, d, q, &part, front_end, &mut lane))
+                        .collect();
+                    leaves.push((run.body, w));
+                }
+            }
+            groups.push(part);
+        }
+        let tail = flat(g, &mut b3, &mut leaves);
+        let n = groups.len();
+        let parts = WalkParts {
+            front,
+            groups,
+            tail,
+            front_end,
+            absolute: vec![false; 4].into(),
+            keys: vec![String::new(); n],
+        };
+        // Each record's structure by `Prep::shape`, its premises aside (reviewed apart).
+        let facts = FactsMap::default();
+        let cache: PrepCache = Mutex::new(HashMap::new());
+        for r in &recs {
+            let none = PremPlan::of(&rec(Vec::new()), &facts).expect("no premises");
+            let cell = PrepCell::new();
+            let _ = cell.set(Prep::shape(r, &rom, none).map(Arc::new));
+            let k = Arc::as_ptr(r) as usize;
+            cache
+                .lock()
+                .unwrap()
+                .insert(k, (Arc::clone(r), Arc::new(cell)));
+        }
+        let mut v = v2_of(&parts, &rom, &facts, &cache, true).expect("the units");
+        let (entries, n, _) = super::super::entries_of_parts(&parts, 1).expect("the entries");
+        assert_eq!((n, v.leaves), (leaves.len(), leaves.len()));
+        let units = super::super::units_of_parts(&parts);
+        v.parts = Some(parts);
+        Case {
+            rom,
+            v,
+            entries,
+            leaves,
+            units,
+            seen,
+        }
     }
 
     fn pt(n: usize, seed: u64) -> Vec<FEE> {

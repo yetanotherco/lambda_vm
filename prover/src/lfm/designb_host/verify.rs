@@ -1628,7 +1628,8 @@ fn b3l_chunks(
 /// distributed to their columns once per table at the end. The same sums as the matrix fold
 /// ([`b3l_values_by_rows`], the reference the tests hold it to): the field is exact, the terms
 /// only regrouped. Rows past every table are not counted (as the fold, which reads only the
-/// tables' rows); a table past the chip's `real` rows is refused.
+/// tables' rows); leaves whose rows are not the chip's `real` rows, more or fewer (a missing
+/// leaf's rows would count as zero), and a table past them are refused.
 fn b3l_values(
     entries: &[Entry],
     bodies: &[&Body],
@@ -1639,9 +1640,9 @@ fn b3l_values(
 ) -> Result<Vec<(usize, Vec<FEE>)>, String> {
     let c = compiler::chip::B3L;
     let (chunks, total) = b3l_chunks(entries, bodies, w)?;
-    if total > real {
+    if total != real {
         return Err(format!(
-            "design B verify: the leaves hold {total} B3L rows, past the chip's {real}"
+            "design B verify: the leaves hold {total} B3L rows, the chip {real}"
         ));
     }
     for &(t, from, n) in tables {
@@ -2421,6 +2422,19 @@ mod tests {
             assert_eq!(a, b, "B3L table {t}");
         }
         assert!(new[0].1.iter().any(|v| *v != FEE::zero()));
+        // Rows the chip has and the leaves do not (the last entry missing), or the reverse.
+        let last = entries.len() - 1;
+        let short = b3l_values(&entries[..last], &bodies[..last], w, real, &tables, &frame);
+        let e = short.unwrap_err();
+        assert!(
+            e.contains("B3L rows, the chip") && !e.contains(&format!("hold {real} ")),
+            "{e}"
+        );
+        let e = b3l_values(&entries, &bodies, w, real - 1, &tables, &frame).unwrap_err();
+        assert!(
+            e.ends_with(&format!("B3L rows, the chip {}", real - 1)),
+            "{e}"
+        );
         // A leaf whose B3L base is not the rows before it is refused by both.
         let mut bad = entries.clone();
         bad[1].base[super::super::W_B3 as usize] += 1;
@@ -2718,6 +2732,495 @@ mod tests {
         // A changed cell constant under the honest body's id.
         let a2 = body(&[(0, 0), (2, 0)], 3);
         assert!(refused(&rom_file(&[(ia, &a2)], digest)).contains("not its template's id"));
+    }
+
+    /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.
+    #[cfg(feature = "canon-tiers")]
+    fn eq_def(r: &[FEE], i: u64) -> FEE {
+        r.iter().enumerate().fold(FEE::one(), |e, (k, x)| {
+            if (i >> (r.len() - 1 - k)) & 1 == 1 {
+                &e * x
+            } else {
+                &e * &(&FEE::one() - x)
+            }
+        })
+    }
+
+    /// Chip `c`'s rows cut in tables `(from, padded, real)`: full ones of `2^k`, then the rest padded
+    /// (at times to twice its power of two).
+    #[cfg(feature = "canon-tiers")]
+    fn cut_tables(
+        total: u64,
+        g: &mut super::super::sched2::units::tests::Rng,
+    ) -> Vec<(u64, u64, u64)> {
+        let cap = 1u64 << (2 + g.below(7));
+        let (mut out, mut at) = (Vec::new(), 0u64);
+        while total - at > cap {
+            out.push((at, cap, cap));
+            at += cap;
+        }
+        let rest = total - at;
+        out.push((at, rest.next_power_of_two().max(4) << g.below(2), rest));
+        out
+    }
+
+    /// Row `j` of a fixed table, written out from its definition (zero past its content).
+    #[cfg(feature = "canon-tiers")]
+    fn fixed_row(s: &TableSource, j: usize) -> Vec<u64> {
+        let rounds = |from: usize, n: usize, m: usize, width: usize| -> Vec<u64> {
+            let i = from + j;
+            let mut v = vec![0u64; width];
+            if i < m * n {
+                (v[0], v[1], v[2]) = (1, (i / m) as u64 + 1, (i % m) as u64);
+                if width > 3 {
+                    v[3 + (i % m) % 10] = 1;
+                }
+            }
+            v
+        };
+        match *s {
+            TableSource::Range { from, real } => vec![if j < real { (from + j) as u64 } else { 0 }],
+            TableSource::Rounds { from, compressions } => rounds(from, compressions, 7, 3),
+            TableSource::B2lRounds { from, compressions } => rounds(from, compressions, 12, 13),
+            TableSource::Bytes if j < 1 << 16 => {
+                let (a, b) = (j as u64 % 256, j as u64 / 256);
+                vec![a, b, a ^ b, (a ^ b) % 16, (a ^ b) / 16]
+            }
+            TableSource::Bytes => vec![0; 5],
+            TableSource::Spread if j < 1 << 17 => {
+                let mut at = 0usize;
+                for k in [16u32, 15, 12, 8, 4] {
+                    if j < at + (1 << k) {
+                        let x = (j - at) as u64;
+                        let digits = (0..k).map(|b| ((x >> b) & 1) << (2 * b)).sum();
+                        return vec![u64::from(k), digits];
+                    }
+                    at += 1 << k;
+                }
+                vec![16, 0]
+            }
+            TableSource::Spread => vec![0; 2],
+            TableSource::Chip { .. } => unreachable!("not a fixed table"),
+        }
+    }
+
+    /// ★ Each fixed table (range, BLAKE3 and BLAKE2b rounds, bytes, spread) against the sum over
+    /// its rows one by one, at random points; heights at, below and above the content, starts inside a
+    /// compression. The sums come out under their own table's index, in order, and only for the fixed
+    /// tables with columns; the rows are the ones the prover commits.
+    #[test]
+    #[cfg(feature = "canon-tiers")]
+    fn the_fixed_tables_match_the_sum_over_their_rows() {
+        use super::super::super::wlfm::TableRows;
+        use super::super::super::{b3l_tables, blake2b_lean, blake3_lean, trace};
+        use super::super::sched2::units::tests::Rng;
+        let cases = 60u64;
+        let (bytes, spread, range) = (
+            blake3_lean::table_prep_columns(),
+            blake2b_lean::spread_prep_data(),
+            trace::range_group().data,
+        );
+        // The prover's row, where it commits one.
+        let committed = |s: &TableSource, j: usize| -> Option<Vec<FE>> {
+            Some(match *s {
+                TableSource::Range { from, real } if j < real => vec![range[from + j]],
+                TableSource::Rounds { from, compressions } => {
+                    b3l_tables::round_prep(from + j, compressions)
+                        .map(FE::from)
+                        .to_vec()
+                }
+                TableSource::B2lRounds { from, compressions } => {
+                    b3l_tables::b2l_round_prep(from + j, compressions)
+                        .map(FE::from)
+                        .to_vec()
+                }
+                TableSource::Bytes if j < 1 << 16 => bytes.iter().map(|c| c[j]).collect(),
+                TableSource::Spread if j < 1 << 17 => spread[2 * j..2 * j + 2].to_vec(),
+                _ => return None,
+            })
+        };
+        // Tables by kind (range, rounds, B2L rounds, bytes, spread), those with zero rows past the
+        // content, those whose start is inside a compression, those left out (no columns).
+        let (mut n, mut taller, mut inside, mut left) = ([0usize; 5], 0usize, 0usize, 0usize);
+        let mut bad: Vec<String> = Vec::new();
+        for seed in 0..cases {
+            let g = &mut Rng::new(seed ^ 0xF1ED);
+            let mut trows: Vec<TableRows> = Vec::new();
+            let mut counts: Vec<usize> = Vec::new();
+            for k in 0..6 + g.below(8) {
+                let big = k == 0 && seed % 4 == 0;
+                let vars = if big { 13 + g.below(4) } else { 2 + g.below(9) } as usize;
+                let rows = 1usize << vars;
+                let pick = if k == 1 && seed % 6 == 0 {
+                    8 + (seed / 6) % 2
+                } else {
+                    g.below(8)
+                };
+                let (source, width, vars) = match pick {
+                    0 => (
+                        TableSource::Chip {
+                            chip: 0,
+                            from: 0,
+                            real: rows,
+                        },
+                        3,
+                        vars,
+                    ),
+                    1 | 2 => {
+                        let real = match g.below(3) {
+                            0 => rows.min(1 << 16),
+                            _ => g.below(rows.min(1 << 16) as u64 + 1) as usize,
+                        };
+                        let from = g.below((1 << 16) - real as u64 + 1) as usize;
+                        (TableSource::Range { from, real }, 1, vars)
+                    }
+                    3..=7 => {
+                        let b2 = pick >= 6;
+                        let m = if b2 { 12 } else { 7 };
+                        let from = if g.below(3) == 0 {
+                            0
+                        } else {
+                            g.below(4 * rows as u64) as usize
+                        };
+                        // The content ends before, inside or past the table.
+                        let compressions = (from + g.below(2 * rows as u64) as usize) / m;
+                        if b2 {
+                            (TableSource::B2lRounds { from, compressions }, 13, vars)
+                        } else {
+                            (TableSource::Rounds { from, compressions }, 3, vars)
+                        }
+                    }
+                    8 => (TableSource::Bytes, 5, 16 + g.below(2) as usize),
+                    _ => (TableSource::Spread, 2, 17),
+                };
+                trows.push(TableRows {
+                    source,
+                    width,
+                    padded: 1 << vars,
+                });
+                counts.push(if pick < 8 && g.below(6) == 0 {
+                    0
+                } else {
+                    width
+                });
+            }
+            let points: Vec<Vec<FEE>> = trows
+                .iter()
+                .zip(&counts)
+                .filter(|x| *x.1 > 0)
+                .map(|(t, _)| {
+                    (0..t.padded.trailing_zeros())
+                        .map(|_| {
+                            FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())])
+                        })
+                        .collect()
+                })
+                .collect();
+            let frame = LevelFrame::new(trows.clone(), &counts, &points, [0; NUM_CHIPS], false)
+                .expect("a frame");
+            let got = fixed_sums(&frame).expect("the fixed sums");
+            // The tables with columns, each with its point; the fixed ones of them, in order.
+            let with: Vec<usize> = (0..trows.len()).filter(|&t| counts[t] > 0).collect();
+            left += trows.len() - with.len();
+            let want: Vec<(usize, &Vec<FEE>)> = with
+                .iter()
+                .zip(&points)
+                .filter(|(t, _)| !matches!(trows[**t].source, TableSource::Chip { .. }))
+                .map(|(t, r)| (*t, r))
+                .collect();
+            if got.iter().map(|x| x.0).ne(want.iter().map(|x| x.0)) {
+                bad.push(format!("seed {seed}: the sums are of other tables"));
+                continue;
+            }
+            for ((t, v), (_, r)) in got.iter().zip(&want) {
+                let table = &trows[*t];
+                let mut sum = vec![FEE::zero(); table.width];
+                let mut zeros = 0usize;
+                for j in 0..table.padded {
+                    let row: Vec<FE> = fixed_row(&table.source, j)
+                        .into_iter()
+                        .map(FE::from)
+                        .collect();
+                    if let Some(theirs) = committed(&table.source, j) {
+                        assert_eq!(row, theirs, "row {j} of {:?}", table.source);
+                    }
+                    if row.iter().all(|x| *x == FE::zero()) {
+                        zeros += 1;
+                        continue;
+                    }
+                    let e = eq_def(r, j as u64);
+                    for (o, x) in sum.iter_mut().zip(&row) {
+                        *o += x * &e;
+                    }
+                }
+                let (kind, m) = match table.source {
+                    TableSource::Range { .. } => (0, 1),
+                    TableSource::Rounds { .. } => (1, 7),
+                    TableSource::B2lRounds { .. } => (2, 12),
+                    TableSource::Bytes => (3, 1),
+                    _ => (4, 1),
+                };
+                n[kind] += 1;
+                taller += usize::from(zeros > 1);
+                if let TableSource::Rounds { from, .. } | TableSource::B2lRounds { from, .. } =
+                    table.source
+                {
+                    inside += usize::from(from % m != 0);
+                }
+                if *v != sum {
+                    bad.push(format!(
+                        "seed {seed} table {t} {:?} of {} rows",
+                        table.source, table.padded
+                    ));
+                }
+            }
+        }
+        println!(
+            "FIXED TABLES: {cases} cases; range {}, rounds {}, B2L rounds {}, bytes {}, spread {}; {taller} \
+             taller than their content, {inside} starting inside a compression, {left} without columns",
+            n[0], n[1], n[2], n[3], n[4]
+        );
+        assert!(
+            bad.is_empty(),
+            "{} differ, first {:?}",
+            bad.len(),
+            &bad[..bad.len().min(8)]
+        );
+        assert!(
+            n.iter().all(|x| *x > 0) && taller > 0 && inside > 0 && left > 0,
+            "a case never reached"
+        );
+    }
+
+    /// ★ Both evaluators, the flat entries' and the B3L sums against the definition: every row
+    /// of the prover's page order (its leaf's constant plus its word), times `eq` at its index, summed
+    /// one by one, the rows past the real ones zero. Random templates, recipes of every kind, counts,
+    /// strides, offsets and table cuts; words up to 2^64 - 1.
+    #[test]
+    #[cfg(feature = "canon-tiers")]
+    fn the_evaluators_match_the_sum_over_the_rows() {
+        use super::super::super::wlfm::TableRows;
+        use super::super::sched2::items::{RL, eval_rel, tests as it};
+        use super::super::sched2::units::eval_v2;
+        use super::super::sched2::units::tests::{Case, PT_CHIPS, Rng, case, pt_rom};
+        use super::super::{
+            eval_chip, layout_items_chip, layout_v2_entries, page_order_v2, page_order_v3,
+        };
+        let cases = 300u64;
+        let point = |padded: u64, g: &mut Rng| -> Vec<FEE> {
+            (0..padded.trailing_zeros())
+                .map(|_| FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())]))
+                .collect()
+        };
+        // Every row of chip `c` in emission order: (leaf, row of its body).
+        let rows_of =
+            |rom: &RomMap, leaves: &[(u128, Vec<u64>)], c: usize| -> Vec<(usize, usize)> {
+                leaves
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(l, (b, _))| (0..rom[b].rows[c] as usize).map(move |r| (l, r)))
+                    .collect()
+            };
+        let direct = |rom: &RomMap,
+                      leaves: &[(u128, Vec<u64>)],
+                      c: usize,
+                      rows: &[(usize, usize)],
+                      r: &[FEE]| {
+            let w = rom.values().next().unwrap().width[c];
+            let mut out = vec![FEE::zero(); w];
+            for (i, &(l, rr)) in rows.iter().enumerate() {
+                let (e, b) = (eq_def(r, i as u64), &rom[&leaves[l].0]);
+                for (col, o) in out.iter_mut().enumerate() {
+                    let (cst, wd) = (b.cst[c][rr * w + col], b.word[c][rr * w + col]);
+                    let word = if wd == NONE {
+                        0
+                    } else {
+                        leaves[l].1[wd as usize]
+                    };
+                    *o += &(cst + FE::from(word)) * &e;
+                }
+            }
+            out
+        };
+        let place_all =
+            |pages: &[Page], tabs: &[(u64, u64, u64)], cut: &mut usize| -> Vec<Vec<Page>> {
+                let t: Vec<(u64, u64)> = tabs.iter().map(|t| (t.0, t.1)).collect();
+                let mut out = vec![Vec::new(); tabs.len()];
+                for p in pages {
+                    place(*p, &t, &mut out).expect("placed");
+                }
+                *cut += out.iter().map(Vec::len).sum::<usize>() - pages.len();
+                out
+            };
+        let (mut n, mut cut, mut seen, mut took) = ([0usize; 5], 0usize, [0usize; 5], [0usize; 4]);
+        let mut rules = [0usize; 4];
+        let mut bad: Vec<String> = Vec::new();
+        for seed in 0..cases {
+            let g = &mut Rng::new(seed ^ 0xD815);
+            let k: Case = case(seed);
+            for (a, b) in seen.iter_mut().zip(k.seen) {
+                *a += b;
+            }
+            let seg_rows: Vec<[u32; NUM_CHIPS]> =
+                k.leaves.iter().map(|l| k.rom[&l.0].rows).collect();
+            let order2 = page_order_v2(&k.leaves, |p| p.0, |p| &p.1[..], &seg_rows, &k.units)
+                .expect("order 2");
+            let flat = layout_v2_entries(&k.entries, &k.units, &k.rom).expect("the flat pages");
+            let (v3, t) = it::v3_of_case(&k, g);
+            for (a, b) in took.iter_mut().zip(t) {
+                *a += b;
+            }
+            let (syn, syn_leaves) = it::shared_lanes(&k.rom, g);
+            for r in v3.reds.iter().chain(&syn.reds) {
+                rules[0] += usize::from(!r.dfold);
+                for x in &r.map {
+                    rules[match x {
+                        RL::Const(_) => 1,
+                        RL::Rel(..) => 2,
+                        RL::Expl(_) => 3,
+                    }] += 1;
+                }
+            }
+            let its = |v: &super::super::sched2::items::V3| -> Vec<(usize, usize, [u64; NUM_CHIPS], u32)> {
+                v.items.iter().map(|i| (i.leaf0, i.per, v.tmpls[i.tmpl].rows, i.n)).collect()
+            };
+            let order3 = page_order_v3(&its(&v3), &seg_rows).expect("order 3");
+            let syn_rows: Vec<[u32; NUM_CHIPS]> =
+                syn_leaves.iter().map(|l| k.rom[&l.0].rows).collect();
+            let order_s = page_order_v3(&its(&syn), &syn_rows).expect("the shared lanes' order");
+            for c in PT_CHIPS {
+                let w = k.rom.values().next().unwrap().width[c];
+                let em = rows_of(&k.rom, &k.leaves, c);
+                let tabs = cut_tables(em.len() as u64, g);
+                let at = |o: &[u32],
+                          t: &(u64, u64, u64),
+                          em: &[(usize, usize)]|
+                 -> Vec<(usize, usize)> {
+                    o[t.0 as usize..(t.0 + t.2) as usize]
+                        .iter()
+                        .map(|&x| em[x as usize])
+                        .collect()
+                };
+                let p2 = place_all(&layout_items_chip(&k.v.items, c), &tabs, &mut cut);
+                let pf = place_all(&flat[c], &tabs, &mut cut);
+                let p3 = place_all(&layout_items_chip(&v3.layout(), c), &tabs, &mut cut);
+                for (ti, t) in tabs.iter().enumerate() {
+                    let r = point(t.1, g);
+                    let want2 = direct(&k.rom, &k.leaves, c, &at(&order2[c], t, &em), &r);
+                    let want3 = direct(&k.rom, &k.leaves, c, &at(&order3[c], t, &em), &r);
+                    let units = eval_v2(&k.v, &k.rom, c, &p2[ti], &r, w).expect("the units");
+                    let fl = eval_chip(c, &k.entries, &pf[ti], &k.rom, &r, w);
+                    let (rel, _) = eval_rel(
+                        c,
+                        &v3.items,
+                        &v3.tmpls,
+                        &v3.reds,
+                        &p3[ti],
+                        &k.rom,
+                        &r,
+                        w,
+                        &mut [0.0; 3],
+                    );
+                    for (i, ok) in [units == want2, fl == want2, rel == want3]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        n[i] += 1;
+                        if !ok {
+                            bad.push(format!("seed {seed} chip {c} table {ti} evaluator {i}"));
+                        }
+                    }
+                }
+                let em = rows_of(&k.rom, &syn_leaves, c);
+                let tabs = cut_tables(em.len() as u64, g);
+                let ps = place_all(&layout_items_chip(&syn.layout(), c), &tabs, &mut cut);
+                for (ti, t) in tabs.iter().enumerate() {
+                    let r = point(t.1, g);
+                    let want = direct(&k.rom, &syn_leaves, c, &at(&order_s[c], t, &em), &r);
+                    let (rel, _) = eval_rel(
+                        c,
+                        &syn.items,
+                        &syn.tmpls,
+                        &syn.reds,
+                        &ps[ti],
+                        &k.rom,
+                        &r,
+                        w,
+                        &mut [0.0; 3],
+                    );
+                    n[3] += 1;
+                    if rel != want {
+                        bad.push(format!("seed {seed} chip {c} table {ti} shared lanes"));
+                    }
+                }
+            }
+            // B3L: emission order, no pages; the units' own entries.
+            let c = compiler::chip::B3L;
+            let em = rows_of(&k.rom, &k.leaves, c);
+            let w = k.rom.values().next().unwrap().width[c];
+            let tabs = cut_tables(em.len() as u64, g);
+            let es = k.v.b3l_entries(&k.rom).expect("the B3L entries");
+            let bodies: Vec<&Body> = es.iter().map(|e| &*k.rom[&e.body]).collect();
+            let points: Vec<Vec<FEE>> = tabs.iter().map(|t| point(t.1, g)).collect();
+            let trows: Vec<TableRows> = tabs
+                .iter()
+                .map(|t| TableRows {
+                    source: TableSource::Chip {
+                        chip: c,
+                        from: t.0 as usize,
+                        real: t.2 as usize,
+                    },
+                    width: w,
+                    padded: t.1 as usize,
+                })
+                .collect();
+            let mut totals = [0usize; NUM_CHIPS];
+            totals[c] = em.len();
+            let frame = LevelFrame::new(trows, &vec![w; tabs.len()], &points, totals, false)
+                .expect("a frame");
+            let tables: Vec<(usize, usize, usize)> = tabs
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (i, t.0 as usize, t.2 as usize))
+                .collect();
+            let got = b3l_values(&es, &bodies, w, em.len(), &tables, &frame).expect("the B3L sums");
+            for ((t, v), tab) in got.iter().zip(&tabs) {
+                let rows = &em[tab.0 as usize..(tab.0 + tab.2) as usize];
+                n[4] += 1;
+                if *v != direct(&k.rom, &k.leaves, c, rows, &points[*t]) {
+                    bad.push(format!("seed {seed} B3L table {t}"));
+                }
+            }
+        }
+        println!(
+            "EVALUATORS: {cases} cases; tables checked: units {}, flat {}, layout v3 {}, shared lanes {}, B3L {}; \
+             {cut} pages cut at table edges; runs with strided cells {}, strided front ends {}, two lanes \
+             a leaf {}, negative strides {}, one repeat {}; groups direct / fitted / cut / glue {took:?}; \
+             unfolded reductions {}, lanes constant / relative / explicit {:?}",
+            n[0],
+            n[1],
+            n[2],
+            n[3],
+            n[4],
+            seen[0],
+            seen[1],
+            seen[2],
+            seen[3],
+            seen[4],
+            rules[0],
+            &rules[1..]
+        );
+        let _ = pt_rom;
+        assert!(
+            bad.is_empty(),
+            "{} tables differ, first {:?}",
+            bad.len(),
+            &bad[..bad.len().min(12)]
+        );
+        assert!(
+            cut > 0 && seen.iter().chain(&took).chain(&rules).all(|x| *x > 0),
+            "a case never reached"
+        );
     }
 
     /// A page that straddles two tables is cut into parts that each sit inside one table at an

@@ -9876,7 +9876,7 @@ mod fixed_decision_tests {
     fn a_statement_route_2_does_not_govern_takes_todays_leaf_and_chain() {
         use super::super::levels_file::BlockLevelsFile;
         let elf = include_bytes!("testdata/basic-program.elf");
-        let bytes = include_bytes!("testdata/basic-program-levels-v9.wproof");
+        let bytes = include_bytes!("testdata/basic-program-levels-v14.wproof");
         let (_, file) = BlockLevelsFile::from_published(bytes, None).expect("the fixture");
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let options = super::super::proof::block_base_options_under(&format.zf);
