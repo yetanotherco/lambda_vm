@@ -1995,15 +1995,13 @@ fn check_range_compression(
                             .map_err(|error| format!("range leaf {leaf}: {error}"))?;
                     // The leaf's digest from the whole PAGED leaf; the pieces fold above runs
                     // for its checks and its values are unused.
-                    {
-                        let _ = (&tables, &values);
-                        words.extend(paged_leaf_digest(
-                            &plan,
-                            leaf,
-                            bounds.leaves[leaf],
-                            &expanded,
-                        )?);
-                    }
+                    let _ = (&tables, &values);
+                    words.extend(paged_leaf_digest(
+                        &plan,
+                        leaf,
+                        bounds.leaves[leaf],
+                        &expanded,
+                    )?);
                     build
                 }
             };
