@@ -404,16 +404,17 @@ pub(crate) struct Session {
 }
 
 /// A worker as a resident coordinator last saw it. A worker's first start may take the whole
-/// startup limit. One that answered before and whose port now refuses is gone: with a local
-/// proof to turn to, waiting that limit out again only delays the block.
+/// startup limit. After that, or once it answered, a worker nobody answers for is gone: with a
+/// local proof to turn to, waiting that limit out again only delays the block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Seen {
     /// No connection yet in this process.
     #[default]
     Never,
-    /// It answered, and its port has not refused since.
+    /// It answered, and somebody was at its address since ([`nobody_there`]).
     Up,
-    /// Its port refused for [`REFUSED_PATIENCE`], the first time at `since` (Unix milliseconds).
+    /// Nobody was there for [`REFUSED_PATIENCE`], or for the startup limit if it never answered,
+    /// the first time at `since` (Unix milliseconds).
     /// Each attempt dials it once, so a restarted worker is taken at the next one.
     Gone { since: u64 },
 }
@@ -431,12 +432,15 @@ impl Seen {
         }
     }
 
-    /// The worker after a dial begun at `at`: `refused` is a port that refused to the end.
+    /// The worker after a dial begun at `at`: `refused` is an address where nobody was to the end
+    /// ([`nobody_there`]).
     fn after(self, refused: bool, at: u64) -> Self {
         match (self, refused) {
             (_, false) => Self::Up,
-            (Self::Up, true) => Self::Gone { since: at },
-            (seen, true) => seen,
+            (Self::Gone { since }, true) => Self::Gone { since },
+            // One that never answered too: its first start had the whole startup limit, and a
+            // wrong address in the topology must not cost every block without a word.
+            (_, true) => Self::Gone { since: at },
         }
     }
 }
@@ -447,6 +451,16 @@ fn worker_gone_line(id: usize, since: u64, now: u64) -> String {
     format!(
         "CLUSTER WORKER GONE W{id} since_unix_ms={since} for_s={} PROVING LOCALLY",
         now.saturating_sub(since) / 1000
+    )
+}
+
+/// Whether the dial's error says that nobody is at the address: its port refuses, or no route
+/// leads to the host.
+fn nobody_there(error: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionRefused, HostUnreachable, NetworkDown, NetworkUnreachable};
+    matches!(
+        error.kind(),
+        ConnectionRefused | HostUnreachable | NetworkDown | NetworkUnreachable
     )
 }
 
@@ -542,7 +556,7 @@ impl Session {
         let seen = self.seen.lock().unwrap().get(id).copied();
         let seen = seen.unwrap_or_default();
         let made = connect(address, deadline, seen.refused_until(deadline, local_proof));
-        let refused = matches!(&made, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+        let refused = made.as_ref().is_err_and(nobody_there);
         match &made {
             Err(error) if passed_limit(error) => {
                 let stalled = Away::Stalled("startup");
@@ -1121,8 +1135,7 @@ fn fail(error: impl std::fmt::Display) -> Error {
 
 fn peer_io(error: io::Error) -> Error {
     use io::ErrorKind::{
-        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, HostUnreachable,
-        NetworkDown, NetworkUnreachable, NotConnected, UnexpectedEof,
+        BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
     };
     let context = error
         .get_ref()
@@ -1142,17 +1155,10 @@ fn peer_io(error: io::Error) -> Error {
         return Error::ClusterFailed(worker, format!("cluster TCP: {error}"));
     }
     if socket_error.raw_os_error() == Some(libc::ETIMEDOUT)
+        || nobody_there(socket_error)
         || matches!(
             socket_error.kind(),
-            BrokenPipe
-                | ConnectionAborted
-                | ConnectionRefused
-                | ConnectionReset
-                | HostUnreachable
-                | NetworkDown
-                | NetworkUnreachable
-                | NotConnected
-                | UnexpectedEof
+            BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected | UnexpectedEof
         )
     {
         Error::ClusterTransport(format!("cluster TCP: {error}"))
@@ -7154,7 +7160,18 @@ mod resident_transport_tests {
         assert!(up >= REFUSED_PATIENCE - Duration::from_millis(50) && up < 2 * REFUSED_PATIENCE);
         assert!(dial(gone, long, true) < REFUSED_PATIENCE / 2);
 
-        assert_eq!(Seen::Never.after(true, 9), Seen::Never);
+        // A worker never met that nobody answers for after a whole limit is gone as well.
+        assert_eq!(Seen::Never.after(true, 9), Seen::Gone { since: 9 });
+        for (code, nobody) in [
+            (libc::ECONNREFUSED, true),
+            (libc::EHOSTUNREACH, true),
+            (libc::ENETUNREACH, true),
+            (libc::ECONNRESET, false),
+            (libc::ETIMEDOUT, false),
+        ] {
+            let error = io::Error::from_raw_os_error(code);
+            assert_eq!(nobody_there(&error), nobody, "{error}");
+        }
         assert_eq!(Seen::Up.after(true, 9), Seen::Gone { since: 9 });
         assert_eq!(gone.after(true, 9), gone);
         assert_eq!(gone.after(false, 9), Seen::Up);
