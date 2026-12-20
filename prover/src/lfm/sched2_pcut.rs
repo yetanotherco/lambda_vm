@@ -568,7 +568,9 @@ fn group_cut_v3(
         let mut at2 = 0u32;
         let r = plan.s2_emit_group(&mut b, &fr, g, &mut at2);
         hook::ON.with(|o| o.set(false));
-        let lib = b.take_pieces().ok_or("layout v3 cut: the library is gone")?;
+        let lib = b
+            .take_pieces()
+            .ok_or("layout v3 cut: the library is gone")?;
         r?;
         let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
         let piece = b.seal();
@@ -648,10 +650,7 @@ mod tests {
         ];
         assert_eq!(live_cut(12, &leaves, &marks, &lib, Some(h)), Ok(want));
         // Without a hint key a hint span is glue.
-        assert_eq!(
-            live_cut(12, &leaves, &marks, &lib, None).unwrap().len(),
-            2
-        );
+        assert_eq!(live_cut(12, &leaves, &marks, &lib, None).unwrap().len(), 2);
         let refused = |r: Result<Vec<V3Call>, String>, what: &str| {
             let e = r.err().expect("refused");
             assert!(e.contains(what), "{e}");

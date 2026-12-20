@@ -1544,7 +1544,10 @@ fn record_group(
     let r = plan.s2_emit_group(b, front, g, &mut at);
     hook::ON.with(|o| o.set(false));
     let v3_lib = if v3.is_some() {
-        Some(b.take_pieces().ok_or("layout v3: the cut library is gone")?)
+        Some(
+            b.take_pieces()
+                .ok_or("layout v3: the cut library is gone")?,
+        )
     } else {
         None
     };

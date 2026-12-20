@@ -859,12 +859,12 @@ pub(crate) fn verifier_v3(
         for (u, (p, w)) in prover.iter().zip(&raw).enumerate() {
             if p != *w {
                 let at = match (p, w) {
-                    (Some(p), Some(w)) => p
-                        .1
-                        .iter()
-                        .zip(&w.1)
-                        .position(|(a, b)| a != b)
-                        .unwrap_or(p.1.len().min(w.1.len())),
+                    (Some(p), Some(w)) => {
+                        p.1.iter()
+                            .zip(&w.1)
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(p.1.len().min(w.1.len()))
+                    }
                     _ => 0,
                 };
                 return Err(format!(
