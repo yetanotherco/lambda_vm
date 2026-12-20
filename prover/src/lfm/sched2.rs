@@ -4697,7 +4697,7 @@ mod tests {
         let f = MacroFile::open(macros_bytes(&[(C_KEY.into(), rec), (K_KEY.into(), aff)]))
             .expect("the file opens");
         for _ in 0..2 {
-            let e = f.get(K_KEY).expect("held").err().expect("refused");
+            let e = f.get(K_KEY).expect("held").expect_err("refused");
             assert_eq!(e, "macro 1: a fitted word (Aff)");
         }
         let c = || f.get(C_KEY).expect("held").expect("a sound record");
