@@ -935,6 +935,14 @@ mod tests {
         let (c3, c4) = (ProofCompression::Three, ProofCompression::Four);
         let f4 = TierFile::new(TierFile::rule(c4.stop(), c4.last()), vec![entry(16)]).unwrap();
         assert!(f4.check_rule(c4.stop(), c4.last()).is_ok());
+        // The rule the key pins states the last level's recut: its chunk and its line.
+        let rule = String::from_utf8(f4.rule.clone()).unwrap();
+        for word in [
+            format!("in 2^{RECUT_ROUND_LOG} chunks"),
+            format!("bounded at {RECUT_BODY_LINE} bytes"),
+        ] {
+            assert_eq!(rule.contains(&word), !TIER_LAST_EVALUATED, "{rule}");
+        }
         let e = f4.check_rule(c3.stop(), c3.last()).unwrap_err();
         assert!(e.contains("another chain rule"), "{e}");
         let f3 = TierFile::new(TierFile::rule(c3.stop(), c3.last()), vec![entry(16)]).unwrap();

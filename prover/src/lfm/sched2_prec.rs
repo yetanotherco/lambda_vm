@@ -60,12 +60,13 @@ pub(crate) fn cut_calls(pc: &PCut, fl: &Flat, kinds: &[u8]) -> Vec<CutCall> {
     calls
 }
 
-/// The walk of `plan`'s closed block on `ctx`'s ROM and maps, on an empty, frozen memo without
+/// The walk of program `of` of `plan` on `ctx`'s ROM and maps, on an empty, frozen memo without
 /// capture (every group emitted, its leaves exact, no K / C shadow or bundle collection rerun):
 /// its parts and every leaf list expanded (front, each group, tail).
 pub(crate) fn closed_walk(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,
+    of: PartsOf,
 ) -> Result<(WalkParts, Vec<Flat>), String> {
     let workers = rayon::current_num_threads();
     let memo: Memo = Mutex::new(Default::default());
@@ -83,7 +84,7 @@ pub(crate) fn closed_walk(
         kc: super::KcWalk::Off,
     };
     let mut st = Stats::default();
-    let parts = walk_parts(&walk, plan, PartsOf::Closed, workers, &mut st)?;
+    let parts = walk_parts(&walk, plan, of, workers, &mut st)?;
     let flats = expand_parts(&parts, workers, &mut st);
     Ok((parts, flats))
 }
@@ -91,16 +92,17 @@ pub(crate) fn closed_walk(
 /// One itemized call's key digest, label and leaf form (`Err`: why its template has none).
 pub(crate) type CallStamp = ([u8; 32], &'static str, Result<Stamp, &'static str>);
 
-/// Every F / W / P group of `plan`'s closed block: its index, its calls (`Err`: the piece cut's
+/// Every F / W / P group of program `of` of `plan`: its index, its calls (`Err`: the piece cut's
 /// leaves are not the walk's) and its calls' leaf forms, on [`closed_walk`]'s leaves.
 #[allow(clippy::type_complexity)]
 pub(crate) fn closed_cuts(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,
+    of: PartsOf,
     marks: bool,
 ) -> Result<Vec<(usize, Result<Vec<CutCall>, String>, Vec<CallStamp>)>, String> {
-    let (parts, flats) = closed_walk(ctx, plan)?;
-    let groups = plan.s2_groups_of(PartsOf::Closed)?;
+    let (parts, flats) = closed_walk(ctx, plan, of)?;
+    let groups = plan.s2_groups_of(of)?;
     let classes = plan.group_classes_of(&groups);
     if parts.groups.len() != groups.len() || flats.len() != groups.len() + 2 {
         return Err(format!(
@@ -118,7 +120,7 @@ pub(crate) fn closed_cuts(
         .filter(|(_, (_, c))| matches!(c, 'F' | 'W' | 'P'))
         .map(|(u, (&g, _))| {
             let fl = &flats[u + 1];
-            let pc = piece_cut(plan, ctx.table, g, PIECE_LABELS, true, marks)?;
+            let pc = piece_cut(plan, of, ctx.table, g, PIECE_LABELS, true, marks)?;
             let kinds = word_kinds(&parts.groups[u].rec);
             let calls = if pc.leaves.len() != fl.len() || kinds.len() != fl.words.len() {
                 Err(format!(
@@ -129,7 +131,7 @@ pub(crate) fn closed_cuts(
             } else {
                 Ok(cut_calls(&pc, fl, &kinds))
             };
-            let stamps = group_stamps(plan, ctx.table, g, (&parts, u), marks)?;
+            let stamps = group_stamps(plan, of, ctx.table, g, (&parts, u), marks)?;
             Ok((g, calls, stamps))
         })
         .collect()
@@ -139,6 +141,7 @@ pub(crate) fn closed_cuts(
 /// walk's record of the group ([`of_call`]).
 fn group_stamps(
     plan: &WhirBlockPlan,
+    of: PartsOf,
     table: &'static ShapeTable,
     g: usize,
     (parts, u): (&WalkParts, usize),
@@ -150,7 +153,7 @@ fn group_stamps(
     let run = || -> Result<Vec<CallStamp>, String> {
         let mut b = plan.closed_block_builder();
         let mut at = 0u32;
-        let fr = plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+        let fr = plan.s2_emit_front_of(of, &mut b, &mut at)?;
         let _ = b.seal();
         let first = b.next_addr();
         b.resume_at(first, 0, &[])?;
@@ -315,10 +318,11 @@ impl Stamps {
     }
 }
 
-/// Group `g` of the closed block on a fresh builder after the front, under `lib` (a full run:
+/// Group `g` of program `of` on a fresh builder after the front, under `lib` (a full run:
 /// every call's template recorded or checked); the library back.
 fn record_group(
     plan: &WhirBlockPlan,
+    of: PartsOf,
     table: &'static ShapeTable,
     g: usize,
     lib: Box<PieceLib>,
@@ -328,7 +332,7 @@ fn record_group(
     let run = || -> Result<Box<PieceLib>, String> {
         let mut b = plan.closed_block_builder();
         let mut at = 0u32;
-        let fr = plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+        let fr = plan.s2_emit_front_of(of, &mut b, &mut at)?;
         let _ = b.seal();
         let first = b.next_addr();
         b.resume_at(first, 0, &[])?;
@@ -355,7 +359,7 @@ struct Counts {
     hint_calls: usize,
     /// Groups whose piece cut's leaves are not the walk's (no hint keys taken from them).
     uncut: usize,
-    /// Range programs (no closed block): not recorded.
+    /// Range programs (a two-card block's leaves).
     ranges: usize,
 }
 
@@ -395,7 +399,7 @@ pub(crate) fn begin_record(order: u8) {
 }
 
 /// The verifier's walk of program `of` (from the verifier's own walk, `ctx` its context): while
-/// a recorder runs, the closed block's F / W / P groups recorded; else nothing.
+/// a recorder runs, the program's F / W / P groups recorded; else nothing.
 pub(crate) fn on_walk(ctx: &Ctx<'_>, plan: &WhirBlockPlan, of: PartsOf) -> Result<(), String> {
     let mut guard = recorder();
     let Some(rec) = guard.as_mut() else {
@@ -403,17 +407,16 @@ pub(crate) fn on_walk(ctx: &Ctx<'_>, plan: &WhirBlockPlan, of: PartsOf) -> Resul
     };
     match rec {
         Recorder::Record(r) => {
-            if of != PartsOf::Closed {
-                r.n.ranges += 1;
-                return Ok(());
+            match of {
+                PartsOf::Closed => r.n.proofs += 1,
+                PartsOf::Leaf(_) => r.n.ranges += 1,
             }
-            r.n.proofs += 1;
-            let cuts = closed_cuts(ctx, plan, r.lib.marks)?;
+            let cuts = closed_cuts(ctx, plan, of, r.lib.marks)?;
             for (g, calls, stamps) in cuts {
                 r.n.groups += 1;
                 stamps.into_iter().for_each(|s| r.stamps.add(s));
                 let lib = std::mem::replace(&mut r.lib, Box::new(PieceLib::new(PieceMode::Full)));
-                r.lib = record_group(plan, ctx.table, g, lib)?;
+                r.lib = record_group(plan, of, ctx.table, g, lib)?;
                 match calls {
                     Ok(c) => {
                         r.n.calls += c.len();
@@ -444,7 +447,7 @@ pub(crate) fn finish_record() -> Result<(Vec<u8>, String), String> {
     let (all, replayable) = r.lib.sizes();
     let n = &r.n;
     let line = format!(
-        "PIECES order {} proofs {} (ranges {} not recorded) groups {} calls {} (hint {}) | \
+        "PIECES order {} closed blocks {} range leaves {} groups {} calls {} (hint {}) | \
          templates {all} keys, {replayable} replayable, {} unstable | {} groups uncut | \
          hint keys {} | section (d) {} bytes | LEAVES: {forms}",
         r.order,

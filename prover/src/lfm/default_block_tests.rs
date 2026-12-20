@@ -238,13 +238,13 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     // The published file: `LVBLOCK3`, its version, the default profile's code,
     // its last level's tight body; the profile's chain stop and last level.
     // Version 14 since level 1's page order version 2; 15 under the canonical
-    // tiers, 21 under design B change U and 23 under its layout v3 (a format
+    // tiers, 27 under design B change U and 28 under its layout v3 (a format
     // each, refused by the other builds by name).
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
     let version = if cfg!(feature = "designb-v3") {
-        23
+        28
     } else if cfg!(feature = "tier-key") {
-        21
+        27
     } else if cfg!(feature = "canon-tiers") {
         15
     } else {

@@ -830,7 +830,7 @@ pub(crate) struct EntrySchedule {
     pub(crate) units: Vec<(usize, usize)>,
     #[cfg(feature = "canon-tiers")]
     pub(crate) v2: Option<super::sched2::units::V2>,
-    /// Layout v3 ([`super::L1_ORDER_VERSION`] 3, the closed program): level 1's items, made from
+    /// Layout v3 ([`super::L1_ORDER_VERSION`] 3): level 1's items, made from
     /// the walk ([`super::sched2::items::verifier_v3`]); the paged chips are evaluated from them.
     #[cfg(feature = "canon-tiers")]
     pub(crate) v3: Option<super::sched2::items::V3>,
@@ -1086,7 +1086,7 @@ fn units_items(v: &Units) -> &[super::Item] {
     match *v {}
 }
 
-/// Layout v3's items of a schedule (the closed program under [`super::L1_ORDER_VERSION`] 3).
+/// Layout v3's items of a schedule (under [`super::L1_ORDER_VERSION`] 3).
 #[cfg(feature = "canon-tiers")]
 type V3 = super::sched2::items::V3;
 #[cfg(not(feature = "canon-tiers"))]
@@ -1384,14 +1384,12 @@ fn walk_schedule(
     sched2::prec::on_walk(&ctx, plan, of)?;
     // Layout v3: the items over the walk's leaves (each group cut by the stand-in provider),
     // checked to expand to them exactly.
-    let v3 = if super::L1_ORDER_VERSION == 3
-        && matches!(of, super::super::whir_block::PartsOf::Closed)
-    {
+    let v3 = if super::L1_ORDER_VERSION == 3 {
         let v2 = ws
             .v2
             .as_ref()
             .ok_or("design B verify: layout v3 needs the walk's units")?;
-        let (v3, line) = sched2::items::verifier_v3(plan, table, v2, &key.rom, workers)
+        let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &key.rom, workers)
             .map_err(|e| format!("design B verify: {e}"))?;
         eprintln!("DBV L1 V3: {line}");
         Some(v3)

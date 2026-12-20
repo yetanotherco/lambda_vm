@@ -8,7 +8,7 @@ use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
 use super::{super::*, Owned, Plan, range};
 use crate::lfm::{
     block_node::BlockLayout,
-    cluster_levels::{self, BuiltJoin, LeafArena, LeafMap, LeafPrebuild},
+    cluster_levels::{self, BuiltJoin, LeafArena, LeafInput, LeafMap, LeafPrebuild},
     last_level::{LastLevel, ProofCompression},
     levels::level_rounds,
     merkle_cap::CapMux,
@@ -389,6 +389,61 @@ impl Topology {
 pub(crate) struct Session {
     guest: SessionGuest,
     peers: Mutex<Vec<Connection>>,
+    /// What this session knows of each worker, by its id.
+    seen: Mutex<Vec<Seen>>,
+}
+
+/// A worker as a resident coordinator last saw it. A worker's first start may take the whole
+/// startup limit. One that answered before and whose port now refuses is gone: with a local
+/// proof to turn to, waiting that limit out again only delays the block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Seen {
+    /// No connection yet in this process.
+    #[default]
+    Never,
+    /// It answered, and its port has not refused since.
+    Up,
+    /// Its port refused for [`REFUSED_PATIENCE`], the first time at `since` (Unix milliseconds).
+    /// Each attempt dials it once, so a restarted worker is taken at the next one.
+    Gone { since: u64 },
+}
+
+/// How long a refusing port is dialled again once its worker has answered in this session.
+const REFUSED_PATIENCE: Duration = Duration::from_secs(2);
+
+impl Seen {
+    /// Until when a refused connection is tried again, of an attempt that connects by `deadline`.
+    fn refused_until(self, deadline: Instant, local_proof: bool) -> Instant {
+        match self {
+            Self::Up if local_proof => deadline.min(Instant::now() + REFUSED_PATIENCE),
+            Self::Gone { .. } if local_proof => Instant::now(),
+            _ => deadline,
+        }
+    }
+
+    /// The worker after a dial begun at `at`: `refused` is a port that refused to the end.
+    fn after(self, refused: bool, at: u64) -> Self {
+        match (self, refused) {
+            (_, false) => Self::Up,
+            (Self::Up, true) => Self::Gone { since: at },
+            (seen, true) => seen,
+        }
+    }
+}
+
+/// The log line of a block proved locally because worker `id` is gone. Its words are fixed: a
+/// watchdog matches `CLUSTER WORKER GONE`.
+fn worker_gone_line(id: usize, since: u64, now: u64) -> String {
+    format!(
+        "CLUSTER WORKER GONE W{id} since_unix_ms={since} for_s={} PROVING LOCALLY",
+        now.saturating_sub(since) / 1000
+    )
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis() as u64)
 }
 
 impl Session {
@@ -398,7 +453,44 @@ impl Session {
         Ok(Self {
             guest,
             peers: Mutex::new(Vec::new()),
+            seen: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Connects to worker `id` by `deadline`, a refusing port dialled again for as long as what
+    /// this session saw of the worker allows ([`Seen::refused_until`]).
+    fn dial(
+        &self,
+        id: usize,
+        address: SocketAddr,
+        deadline: Instant,
+        local_proof: bool,
+    ) -> WireResult<TcpStream> {
+        let at = unix_ms();
+        let seen = self.seen.lock().unwrap().get(id).copied();
+        let seen = seen.unwrap_or_default();
+        let made = connect(address, deadline, seen.refused_until(deadline, local_proof));
+        let refused = matches!(&made, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+        if made.is_ok() || refused {
+            if made.is_ok() && matches!(seen, Seen::Gone { .. }) {
+                eprintln!("CLUSTER WORKER BACK W{id}");
+            }
+            let mut all = self.seen.lock().unwrap();
+            if all.len() <= id {
+                all.resize(id + 1, Seen::default());
+            }
+            all[id] = seen.after(refused, at);
+        }
+        made
+    }
+
+    /// Says in the log, one line a worker, which workers are gone ([`worker_gone_line`]).
+    pub(crate) fn log_gone_workers(&self) {
+        for (id, seen) in self.seen.lock().unwrap().iter().enumerate() {
+            if let Seen::Gone { since } = seen {
+                eprintln!("{}", worker_gone_line(id, *since, unix_ms()));
+            }
+        }
     }
 
     pub(crate) fn close_peers(&self) {
@@ -966,13 +1058,18 @@ impl Drop for CloseOnDrop<'_> {
     }
 }
 
-fn connect(address: SocketAddr, deadline: Instant) -> WireResult<TcpStream> {
+/// Connects by `deadline`; a refused connection is tried again until `refused_until`.
+fn connect(
+    address: SocketAddr,
+    deadline: Instant,
+    refused_until: Instant,
+) -> WireResult<TcpStream> {
     let mut left = wire::remaining(deadline)?;
     loop {
         match TcpStream::connect_timeout(&address, left) {
             Ok(stream) => return Ok(stream),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                let Ok(wait) = wire::remaining(deadline) else {
+                let Ok(wait) = wire::remaining(deadline.min(refused_until)) else {
                     return Err(e);
                 };
                 std::thread::sleep(wait.min(Duration::from_millis(20)));
@@ -1055,8 +1152,17 @@ fn start_peers(
                                     )?,
                                     None => topology.context(id, &profile)?,
                                 };
+                                let stream = match session {
+                                    Some(session) => session.dial(
+                                        id,
+                                        endpoint.address,
+                                        deadline,
+                                        topology.local_fallback(),
+                                    )?,
+                                    None => connect(endpoint.address, deadline, deadline)?,
+                                };
                                 let socket = wire::authenticate(
-                                    connect(endpoint.address, deadline)?,
+                                    stream,
                                     deadline,
                                     endpoint.token.as_ref().unwrap(),
                                     &context,
@@ -2207,7 +2313,8 @@ fn range_leaf_inputs(
             return Ok((plan, leaf, pre, LeafArena::Whole(vec![arena])));
         }
         let (pre, arena) =
-            cluster_levels::prepare_range_leaf(&plan, leaf, clock, pieces).map_err(fail)?;
+            cluster_levels::prepare_range_leaf(&plan, leaf, clock, LeafInput::Pieces(pieces))
+                .map_err(fail)?;
         clock.mark("leaf-arena-done");
         Ok((plan, leaf, pre, arena))
     };
@@ -6744,7 +6851,7 @@ mod resident_transport_tests {
     fn coordinator(address: SocketAddr) -> Connection {
         let deadline = Instant::now() + Duration::from_secs(2);
         wire::authenticate(
-            connect(address, deadline).unwrap(),
+            connect(address, deadline, deadline).unwrap(),
             deadline,
             &TOKEN,
             &CONTEXT,
@@ -6767,6 +6874,41 @@ mod resident_transport_tests {
         );
         drop(state);
         sessions.idle(None).unwrap()
+    }
+
+    /// A worker never met gets the whole startup limit, as does any worker when no local proof can
+    /// take its place. One that answered is dialled for [`REFUSED_PATIENCE`] after its port
+    /// refuses, then once an attempt; the first refusal's time stays until it answers again.
+    #[test]
+    fn a_refusing_port_is_waited_for_only_before_its_worker_first_answers() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = port.local_addr().unwrap();
+        drop(port);
+        let dial = |seen: Seen, limit: Duration, local_proof: bool| {
+            let (t, deadline) = (Instant::now(), Instant::now() + limit);
+            let made = connect(address, deadline, seen.refused_until(deadline, local_proof));
+            let refused = made.unwrap_err().kind() == io::ErrorKind::ConnectionRefused;
+            assert!(refused, "{seen:?}");
+            t.elapsed()
+        };
+        let (short, long) = (Duration::from_millis(400), Duration::from_secs(60));
+        let gone = Seen::Gone { since: 5 };
+        assert!(dial(Seen::Never, short, true) >= short - Duration::from_millis(50));
+        for seen in [Seen::Up, gone] {
+            assert!(dial(seen, short, false) >= short - Duration::from_millis(50));
+        }
+        let up = dial(Seen::Up, long, true);
+        assert!(up >= REFUSED_PATIENCE - Duration::from_millis(50) && up < 2 * REFUSED_PATIENCE);
+        assert!(dial(gone, long, true) < REFUSED_PATIENCE / 2);
+
+        assert_eq!(Seen::Never.after(true, 9), Seen::Never);
+        assert_eq!(Seen::Up.after(true, 9), Seen::Gone { since: 9 });
+        assert_eq!(gone.after(true, 9), gone);
+        assert_eq!(gone.after(false, 9), Seen::Up);
+        assert_eq!(
+            worker_gone_line(0, 1_000, 63_500),
+            "CLUSTER WORKER GONE W0 since_unix_ms=1000 for_s=62 PROVING LOCALLY"
+        );
     }
 
     #[test]
@@ -6962,14 +7104,14 @@ mod repeat_tests {
             let deadline = Instant::now() + topology.startup;
             let address = topology.endpoints[0].address;
             let socket = authenticate_worker(
-                connect(address, deadline).unwrap(),
+                connect(address, deadline, deadline).unwrap(),
                 deadline,
                 &topology,
                 &opts,
                 &format,
             )
             .unwrap();
-            let queued = connect(address, deadline).unwrap();
+            let queued = connect(address, deadline, deadline).unwrap();
             let attempt = [1; 16];
             let start = Start {
                 cuts: vec![2],
@@ -7064,7 +7206,7 @@ mod repeat_tests {
             let attempt = wire::random().unwrap();
             assert_ne!(attempt, earlier);
             let deadline = Instant::now() + topology.startup;
-            let stream = connect(topology.endpoints[0].address, deadline).unwrap();
+            let stream = connect(topology.endpoints[0].address, deadline, deadline).unwrap();
             let socket = authenticate_worker(stream, deadline, &topology, &opts, &format).unwrap();
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
             // The worker discards the earlier Assign while it waits for its
@@ -7508,7 +7650,7 @@ mod tests {
                 let deadline = Instant::now() + topology.startup;
                 let endpoint = &topology.endpoints[0];
                 let socket = wire::authenticate(
-                    connect(endpoint.address, deadline).unwrap(),
+                    connect(endpoint.address, deadline, deadline).unwrap(),
                     deadline,
                     endpoint.token.as_ref().unwrap(),
                     &topology.context(0, &profile(&opts, &format)).unwrap(),

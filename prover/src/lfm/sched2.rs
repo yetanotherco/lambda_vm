@@ -2735,10 +2735,10 @@ fn walk_parts(
     // Each walked group's class, by its own index (a range leaf's groups are not leaf 0's).
     let classes_of = plan.group_classes_of(&groups);
     let classes_of = &classes_of;
-    // Layout v3 (the closed program): each F / W / P group's cut is collected from its own full
+    // Layout v3: each F / W / P group's cut is collected from its own full
     // emission under the pinned release's cut library ([`pcut::live_cut`]); such a group always
     // takes the full emission below. None: no release pinned, or order 2.
-    let v3_lib = if super::L1_ORDER_VERSION == 3 && of == PartsOf::Closed {
+    let v3_lib = if super::L1_ORDER_VERSION == 3 {
         super::super::kc_bundle::release_pieces()?
     } else {
         None
@@ -4011,6 +4011,7 @@ fn full_emission(
         kc: KcWalk::Off,
         ..*ctx
     };
+    let _alone = kcclose::full_walk_alone();
     let before = closed()?;
     let mut st = Stats::default();
     let parts = walk_parts(&full, plan, of, workers, &mut st)?;
@@ -4162,7 +4163,7 @@ pub(crate) fn schedule_entries(
     let t = Instant::now();
     let v2 = match units_with {
         Some((rom, facts, cache)) if missing.is_empty() => {
-            let paged = !(super::L1_ORDER_VERSION == 3 && of == PartsOf::Closed);
+            let paged = super::L1_ORDER_VERSION != 3;
             let mut v = units::v2_of(&parts, rom, facts, cache, paged)?;
             v.parts = Some(parts);
             Some(v)

@@ -4117,6 +4117,31 @@ pub(super) fn stream_level_over_arenas_filled_by<'p>(
     Ok((filled, times))
 }
 
+/// [`stream_level_over_arenas_filled_by`] over whole arenas: `program` executed as it is, its
+/// records gathered by the page order of `fill_program` (the same program paged) and its traces
+/// filled from that program.
+pub(super) fn execute_level_filled_by<'p>(
+    program: &LfmProgram,
+    fill_program: impl FnOnce() -> Result<&'p LfmProgram, String>,
+    arenas: &[Vec<LfmWord>],
+    hasher: super::HasherKind,
+) -> Result<super::proof::LfmFilled, String> {
+    let t = std::time::Instant::now();
+    #[allow(unused_mut)]
+    let mut execution = super::executor::execute(program, arenas)
+        .map_err(|e| format!("the program does not execute: {e:?}"))?;
+    let fill_program = fill_program()?;
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    super::designb_host::page_records(&mut execution.records, fill_program.page.as_ref())?;
+    Ok(super::proof::lfm_fill_executed_holding(
+        fill_program,
+        execution,
+        hasher,
+        t.elapsed().as_secs_f64(),
+        super::wlfm::chip_records(),
+    ))
+}
+
 pub fn child_of(plan: &WhirBlockPlan, level: &Level) -> WlfmChild {
     child_of_build(plan, &level.build, 1)
 }
@@ -5583,7 +5608,19 @@ fn cross_check_level1(
         last_level,
         Some(*plan.id()),
     )?;
-    let a = &level.build.artifacts;
+    cross_check_tables("level 1", &level.build.artifacts, tables, points, mine)
+}
+
+/// [`cross_check_level1`]'s comparison, also a two-card range leaf's: `a` the artifacts of program
+/// `name` built whole, `mine` the values the verifier computed.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn cross_check_tables(
+    name: &str,
+    a: &WlfmArtifacts,
+    tables: &[(usize, u8, usize)],
+    points: &[Vec<crate::tables::types::FEE>],
+    mine: &[Vec<crate::tables::types::FEE>],
+) -> Result<(), String> {
     // The columns the verifier computes: the digest's own rule (under witness multiplicities a
     // table's send counts are the prover's witness and leave the digest, `digested_columns`).
     let airs = a.airs();
@@ -5602,18 +5639,18 @@ fn cross_check_level1(
         if !cols.is_empty() {
             bad += 1;
             if bad <= 12 {
-                eprintln!("DBV CROSS: table {t} columns differ: {cols:?}");
+                eprintln!("DBV CROSS: {name} table {t} columns differ: {cols:?}");
             }
         }
     }
     eprintln!(
         "DBV CROSS: {bad} of {} tables differ in the columns the verifier computes ({free_differ} \
-         witness multiplicity columns, out of the digest, differ)",
+         witness multiplicity columns, out of the digest, differ) ({name})",
         tables.len()
     );
     if bad > 0 {
         return Err(format!(
-            "design B verify: level 1 from the key and the paged program differ in {bad} of {} \
+            "design B verify: {name} from the key and the paged program differ in {bad} of {} \
              tables",
             tables.len()
         ));
@@ -10030,9 +10067,9 @@ mod canon_choice_tests {
         ] {
             for f in [0.3, 0.5, 0.8, 1.0, 1.3, 1.7, 2.2, 3.1, 4.5, 7.0] {
                 let mut real = base;
-                for c in 1..real.len() {
+                for (c, rows) in real.iter_mut().enumerate().skip(1) {
                     if c != super::super::compiler::chip::PUBLIC {
-                        real[c] = (real[c] as f64 * f) as usize;
+                        *rows = (*rows as f64 * f) as usize;
                     }
                 }
                 cases.push((index, rows(real, tail)));

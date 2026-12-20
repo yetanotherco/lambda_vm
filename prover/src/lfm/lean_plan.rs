@@ -2071,9 +2071,8 @@ impl TierBuilder {
         let file = TierFile::from_bytes(bytes)?;
         let old = file.entries.get(index).ok_or("no such tier entry")?;
         let new = super::super::levels::tier_entry_of_shape(plan, &old.l1, self.compression)?;
-        let below = |e: &crate::lfm::designb_tier::TierEntry| {
-            e.upper_ids[..e.upper_ids.len() - 1].to_vec()
-        };
+        let below =
+            |e: &crate::lfm::designb_tier::TierEntry| e.upper_ids[..e.upper_ids.len() - 1].to_vec();
         let rows = |l: &[u32]| l.iter().map(|&n| u64::from(n)).sum::<u64>();
         if new.levels != old.levels
             || below(&new) != below(old)

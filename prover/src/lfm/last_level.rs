@@ -698,14 +698,16 @@ pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 28;
 
 /// The retired versions of change U's files before the last level's recut
 /// ([`super::designb_tier::last_recut`]): one card in page order version 2 (21) and layout v3 (23),
-/// the range file (0x95) and design W's (0x98). The same layouts, the last level's lean tables cut
+/// the range files (0x95, 0x99) and design W's (0x98, 0x9a). The same layouts, the last level's lean tables cut
 /// as every level's. No reader reads them; they are refused at the header by name
 /// ([`earlier_format_refusal`]) and named so no new file takes their numbers.
-pub const LAST_FILE_VERSIONS_BEFORE_RECUT: [u8; 4] = [
+pub const LAST_FILE_VERSIONS_BEFORE_RECUT: [u8; 6] = [
     21,
     23,
     CLUSTER_FILE_VERSIONS | 21,
     CLUSTER_FILE_VERSIONS | 24,
+    CLUSTER_FILE_VERSIONS | 25,
+    CLUSTER_FILE_VERSIONS | 26,
 ];
 
 /// Layout v3's one-card file with every K / C leaf glue (before the closed items): refused by name
@@ -859,13 +861,38 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// layout (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1`]);
 /// 0x89 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
 pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
-    | if super::designb_tier::TIER_KEY {
+    | if DESIGNB_V3 {
+        CLUSTER_DESIGNB_V3
+    } else if super::designb_tier::TIER_KEY {
         LAST_FILE_VERSION_TIER_KEY
     } else if super::wlfm::canon_tiers::CANON_TIERS {
         9
     } else {
         8
     };
+
+/// [`CLUSTER_COMPRESSION_FILE_VERSION`] under design B layout v3 (0x9e; 0x99
+/// before the last level's recut): every range leaf in page
+/// order version 3, as [`LAST_FILE_VERSION_DESIGNB_V3`]'s level 1. Builds with and without layout v3
+/// refuse each other's file by name ([`earlier_format_refusal`]).
+const CLUSTER_DESIGNB_V3: u8 = 30;
+
+/// [`CLUSTER_COMPRESSION_FILE_VERSION_W`] in page order version 2 (0x9d) and in version 3 (0x9f);
+/// 0x98 and 0x9a before the last level's recut.
+const CLUSTER_W_ORDERS: [u8; 2] = [CLUSTER_FILE_VERSIONS | 29, CLUSTER_FILE_VERSIONS | 31];
+
+/// The two-card files of the tier-key build on the other side of layout v3: change U's, design W's.
+const CLUSTER_FILE_VERSIONS_OTHER_ORDER: [u8; 2] = if DESIGNB_V3 {
+    [
+        CLUSTER_FILE_VERSIONS | LAST_FILE_VERSION_TIER_KEY,
+        CLUSTER_W_ORDERS[0],
+    ]
+} else {
+    [
+        CLUSTER_FILE_VERSIONS | CLUSTER_DESIGNB_V3,
+        CLUSTER_W_ORDERS[1],
+    ]
+};
 
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`] of the build on the other side of design B change U.
 const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_U: u8 = CLUSTER_FILE_VERSIONS
@@ -921,9 +948,8 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION_W_POC: u8 = CLUSTER_FILE_VERSIONS | 2
 /// The design W range file (two cards, each range leaf wrapped on its own card, the join of the
 /// wraps by catalog legs): the range file's layout, each leaf's points only, the join's words
 /// ending in each wrap's identity and the W list's catalog root. A verifier takes it when, and
-/// only when, the range tier file its key pins states the W rule. 0x9d since the join's lean tables
-/// are recut where it is the last level (0x98 before).
-pub const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = CLUSTER_FILE_VERSIONS | 29;
+/// only when, the range tier file its key pins states the W rule.
+pub const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = CLUSTER_W_ORDERS[DESIGNB_V3 as usize];
 
 /// The refusal of a file whose version is one of the formats before the
 /// current one (the cutovers at [`LAST_FILE_VERSION_COMPRESSION`] and
@@ -988,7 +1014,10 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
              verify it with the release that made it"
         ));
     }
-    if super::designb_tier::TIER_KEY && version == LAST_FILE_VERSION_OTHER_ORDER {
+    if super::designb_tier::TIER_KEY
+        && (version == LAST_FILE_VERSION_OTHER_ORDER
+            || CLUSTER_FILE_VERSIONS_OTHER_ORDER.contains(&version))
+    {
         let (made, this) = if DESIGNB_V3 { (2, 3) } else { (3, 2) };
         return Some(format!(
             "block proof version {version:#x}: level 1 paged in page order version {made}; this \
@@ -1506,8 +1535,32 @@ mod order_version_tests {
             refusal.contains(&format!("page order version {other_order}")),
             "{refusal}"
         );
+        // Two cards: change U's file (0x9b / 0x9e) and design W's (0x9d / 0x9f), the same way.
+        let (own, other) = if DESIGNB_V3 {
+            ([0x9e, 0x9f], [0x9b, 0x9d])
+        } else {
+            ([0x9b, 0x9d], [0x9e, 0x9f])
+        };
+        assert_eq!(
+            own,
+            [
+                CLUSTER_COMPRESSION_FILE_VERSION,
+                CLUSTER_COMPRESSION_FILE_VERSION_W
+            ]
+        );
+        for v in own {
+            assert!(earlier_format_refusal(v).is_none(), "{v:#x}");
+        }
+        for v in other {
+            let refusal =
+                earlier_format_refusal(v).expect("the other order's range file is refused");
+            assert!(
+                refusal.contains(&format!("paged in page order version {other_order}")),
+                "{refusal}"
+            );
+        }
         // Layout v3's file with every K / C leaf glue (22) is refused by both builds by name.
-        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 23);
+        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 28);
         let refusal = earlier_format_refusal(LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE)
             .expect("the glue K / C file is refused");
         assert!(refusal.contains("every K / C leaf glue"), "{refusal}");

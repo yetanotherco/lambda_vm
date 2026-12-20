@@ -576,6 +576,8 @@ pub(crate) struct LeafPrebuild {
 }
 
 impl LeafPrebuild {
+    /// Tests' own leaf programs; a range leaf is prepared by [`prepare_range_leaf`].
+    #[cfg(test)]
     fn new(
         program: LfmProgram,
         rounds: Option<u8>,
@@ -815,6 +817,33 @@ fn wait_paged(
     }
 }
 
+/// What a range leaf's program reads: its arena's pieces as they land (the TCP prover's), or its
+/// whole arena (the one-process prover's).
+pub(crate) enum LeafInput<I> {
+    Pieces(I),
+    Whole(Vec<super::LfmWord>),
+}
+
+impl<I: Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>> LeafInput<I> {
+    /// The whole arena instead of pieces, when the leaf has more than a streamed execution lands.
+    fn whole_over(self, marks: &[u32], clock: Clock) -> Result<Self, String> {
+        match self {
+            Self::Pieces(pieces) if marks.len() > levels::MAX_STREAM_PIECES => {
+                clock.mark_with(
+                    "leaf-stream-fallback",
+                    format_args!(" pieces={}", marks.len()),
+                );
+                let mut words = Vec::new();
+                for piece in pieces {
+                    words.extend(piece?.1);
+                }
+                Ok(Self::Whole(words))
+            }
+            input => Ok(input),
+        }
+    }
+}
+
 /// Range leaf `leaf` prepared and filled. PoC (design B piece 5 on two cards): the leaf is
 /// compiled in emission order and executed at once; its page order and paged program are made
 /// beside the execution, on the prebuild's thread, which then prepares the paged program; the
@@ -823,22 +852,31 @@ pub(crate) fn prepare_range_leaf(
     plan: &WhirBlockPlan,
     leaf: usize,
     clock: Clock,
-    pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+    input: LeafInput<impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>>,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
     // A BLAKE2b-320 build pages no leaf: the earlier preparation, emission order.
     #[cfg(feature = "blake2b-320")]
-    return prepare_range_leaf_undeferred(plan, leaf, clock, pieces);
+    return prepare_range_leaf_undeferred(plan, leaf, clock, input);
+    // Layout v3: the leaf's cuts made beside its emission and handed to its page order.
     #[cfg(not(feature = "blake2b-320"))]
-    prepare_range_leaf_paged(plan, leaf, clock, pieces)
+    std::thread::scope(|scope| {
+        let cuts = scope.spawn(move || super::designb_host::v3_range_cuts(plan, leaf));
+        let cuts = move || {
+            cuts.join()
+                .map_err(|_| format!("range leaf {leaf}: the cut thread stopped: refused"))?
+        };
+        prepare_range_leaf_paged(plan, leaf, clock, input, cuts)
+    })
 }
 
-/// [`prepare_range_leaf`], paged (design B).
+/// [`prepare_range_leaf`], paged (design B) by the cuts `cuts` waits for (layout v3).
 #[cfg(not(feature = "blake2b-320"))]
 fn prepare_range_leaf_paged(
     plan: &WhirBlockPlan,
     leaf: usize,
     clock: Clock,
-    pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+    input: LeafInput<impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>>,
+    cuts: impl FnOnce() -> Result<Option<super::designb_host::V3Cuts>, String> + Send,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
     let (program, marks, census) = range_leaf_program_deferred(plan, leaf, clock)?;
     let rounds = level_rounds(plan);
@@ -849,48 +887,41 @@ fn prepare_range_leaf_paged(
         let program = &program;
         let paged = &paged;
         let census = &census;
-        let prebuild =
-            scope.spawn(move || -> Result<WlfmPrebuild, String> {
-                let t = Instant::now();
-                let made = super::designb_host::order_fast(
-                    &program.instrs,
-                    census,
-                    program.num_addrs,
-                    None,
-                )
-                .map(|order| super::designb_host::paged_copy(program, order))
-                .map_err(|e| format!("paged range leaf {leaf}: {e}"))
+        let prebuild = scope.spawn(move || -> Result<WlfmPrebuild, String> {
+            let t = Instant::now();
+            let made = cuts()
+                .and_then(|cuts| page_range_leaf(program, leaf, census, cuts))
                 .and_then(|p| {
                     // The canonical tier published before the fill may read the paged
                     // program's shape (it starts once `paged` is set).
                     levels::publish_canon_tier(&p, rounds, (format.stop, 1), format.last, bound)?;
                     Ok(p)
                 });
-                let secs = t.elapsed().as_secs_f64();
-                let _ = paged.set(made);
-                clock.mark("leaf-paged-done");
-                eprintln!("PAGED LEAF {leaf}: order + paged copy {secs:.3}s beside the execution");
-                let paged_program = wait_paged(paged)?;
-                let validator = levels::spawn_validation(scope, paged_program);
-                let pre = levels::prepare_level_program(
-                    paged_program,
-                    rounds,
-                    (format.stop, 1),
-                    format.last,
-                    bound,
-                )
-                .and_then(|mut pre| {
-                    hold_prefixes_in_prebuild(&mut pre)?;
-                    Ok(pre)
-                });
-                if pre.is_ok() {
-                    clock.mark("leaf-prebuild-done");
-                }
-                levels::joined_validation(validator)?;
-                clock.mark("leaf-validate-done");
-                pre
+            let secs = t.elapsed().as_secs_f64();
+            let _ = paged.set(made);
+            clock.mark("leaf-paged-done");
+            eprintln!("PAGED LEAF {leaf}: order + paged copy {secs:.3}s beside the execution");
+            let paged_program = wait_paged(paged)?;
+            let validator = levels::spawn_validation(scope, paged_program);
+            let pre = levels::prepare_level_program(
+                paged_program,
+                rounds,
+                (format.stop, 1),
+                format.last,
+                bound,
+            )
+            .and_then(|mut pre| {
+                hold_prefixes_in_prebuild(&mut pre)?;
+                Ok(pre)
             });
-        let witness = fill_range_leaf_deferred(program, paged, &marks, clock, pieces);
+            if pre.is_ok() {
+                clock.mark("leaf-prebuild-done");
+            }
+            levels::joined_validation(validator)?;
+            clock.mark("leaf-validate-done");
+            pre
+        });
+        let witness = fill_range_leaf_deferred(program, paged, &marks, clock, input);
         let pre = prebuild
             .join()
             .map_err(|_| "leaf prebuild panicked".to_string())??;
@@ -908,7 +939,7 @@ fn prepare_range_leaf_undeferred(
     plan: &WhirBlockPlan,
     leaf: usize,
     clock: Clock,
-    pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+    input: LeafInput<impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>>,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
     let (program, marks) = range_leaf_program_paged(plan, leaf, clock, true)?;
     let (pre, arena) = prepare_admitted(
@@ -921,7 +952,7 @@ fn prepare_range_leaf_undeferred(
         ),
         clock,
         Ok,
-        || fill_range_leaf(&program, &marks, clock, pieces),
+        || fill_range_leaf(&program, &marks, clock, input),
     )?;
     Ok((LeafPrebuild { program, pre }, arena))
 }
@@ -965,6 +996,38 @@ pub(crate) fn range_leaf_program_paged(
     made
 }
 
+/// Range leaf `leaf`'s program in emission order, paged (design B) by its census scopes and, under
+/// layout v3, its cuts: the one page order of a range leaf, the prover's and the verifier's.
+#[cfg(not(feature = "blake2b-320"))]
+fn page_range_leaf(
+    program: &LfmProgram,
+    leaf: usize,
+    census: &super::compiler::CensusMarks,
+    cuts: Option<super::designb_host::V3Cuts>,
+) -> Result<LfmProgram, String> {
+    super::designb_host::order_fast(&program.instrs, census, program.num_addrs, cuts)
+        .map(|order| super::designb_host::paged_copy(program, order))
+        .map_err(|e| format!("paged range leaf {leaf}: {e}"))
+}
+
+/// Range leaf `leaf`'s level from its whole program, every body emitted, paged as the prover pages it.
+#[cfg(not(feature = "blake2b-320"))]
+fn paged_leaf_level(plan: &WhirBlockPlan, leaf: usize, bound: Commitment) -> Result<Level, String> {
+    let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
+    let cuts = super::designb_host::v3_range_cuts(plan, leaf)?;
+    let mut program = page_range_leaf(&program, leaf, &census, cuts)?;
+    program.page = None;
+    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+    levels::build_level_bound(
+        program,
+        level_rounds(plan),
+        true,
+        (LevelStop::DEFAULT, 1),
+        LastLevel::pinned(),
+        Some(bound),
+    )
+}
+
 #[cfg(not(feature = "blake2b-320"))]
 /// PoC: range leaf `leaf`'s columns digest at `points` from its WHOLE program, paged as the
 /// prover pages it ([`range_leaf_program_paged`]).
@@ -975,20 +1038,7 @@ fn paged_leaf_digest(
     points: &[Vec<crate::tables::types::FEE>],
 ) -> Result<Vec<super::LfmWord>, String> {
     let t = Instant::now();
-    let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
-    let order = super::designb_host::order_fast(&program.instrs, &census, program.num_addrs, None)
-        .map_err(|e| format!("paged range leaf {leaf}: {e}"))?;
-    let mut program = super::designb_host::paged_copy(&program, order);
-    program.page = None;
-    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
-    let level = levels::build_level_bound(
-        program,
-        level_rounds(plan),
-        true,
-        (LevelStop::DEFAULT, 1),
-        LastLevel::pinned(),
-        Some(bound),
-    )?;
+    let level = paged_leaf_level(plan, leaf, bound)?;
     let words = super::wlfm::derive_digest_words(&level.build.artifacts, points);
     eprintln!(
         "PAGED LEAF {leaf} VERIFY: whole paged leaf derived in {:.3}s",
@@ -1029,6 +1079,13 @@ fn range_leaf_from_keyed(
         tables,
         points,
     )?;
+    // Diagnostic (`DBV_CROSS=1`), as level 1's on one card: the digested columns against the
+    // leaf's whole paged program.
+    if std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") {
+        let whole = paged_leaf_level(plan, leaf, cluster_bounds(plan)?.leaves[leaf])?;
+        let name = format!("range leaf {leaf}");
+        levels::cross_check_tables(&name, &whole.build.artifacts, tables, points, &values)?;
+    }
     let words = super::wlfm::digest_of_values(artifacts, tables, points, &values)?;
     eprintln!(
         "DBV LEAF {leaf} VERIFY: range leaf from the release key in {:.3}s (schedule \
@@ -1103,19 +1160,12 @@ fn fill_range_leaf(
     program: &LfmProgram,
     marks: &[u32],
     clock: Clock,
-    mut pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+    input: LeafInput<impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>>,
 ) -> Result<LeafArena, String> {
-    if marks.len() > levels::MAX_STREAM_PIECES {
-        clock.mark_with(
-            "leaf-stream-fallback",
-            format_args!(" pieces={}", marks.len()),
-        );
-        let mut words = Vec::new();
-        for piece in pieces {
-            words.extend(piece?.1);
-        }
-        return Ok(LeafArena::Whole(vec![words]));
-    }
+    let mut pieces = match input.whole_over(marks, clock)? {
+        LeafInput::Whole(words) => return Ok(LeafArena::Whole(vec![words])),
+        LeafInput::Pieces(pieces) => pieces,
+    };
     let (filled, times) = levels::stream_level_over_arenas(
         program,
         levels::arena_pieces_from_marks(marks)?,
@@ -1152,19 +1202,21 @@ fn fill_range_leaf_deferred(
     paged: &std::sync::OnceLock<Result<LfmProgram, String>>,
     marks: &[u32],
     clock: Clock,
-    mut pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+    input: LeafInput<impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>>,
 ) -> Result<LeafArena, String> {
-    if marks.len() > levels::MAX_STREAM_PIECES {
-        clock.mark_with(
-            "leaf-stream-fallback",
-            format_args!(" pieces={}", marks.len()),
-        );
-        let mut words = Vec::new();
-        for piece in pieces {
-            words.extend(piece?.1);
+    let mut pieces = match input.whole_over(marks, clock)? {
+        LeafInput::Whole(words) => {
+            let filled = levels::execute_level_filled_by(
+                program,
+                || wait_paged(paged),
+                &[words],
+                program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
+            )?;
+            mark_filled_level(&filled, clock, "leaf");
+            return Ok(LeafArena::Streamed(Box::new(filled)));
         }
-        return Ok(LeafArena::Whole(vec![words]));
-    }
+        LeafInput::Pieces(pieces) => pieces,
+    };
     let (filled, times) = levels::stream_level_over_arenas_filled_by(
         program,
         || wait_paged(paged),
@@ -1194,41 +1246,34 @@ fn fill_range_leaf_deferred(
     Ok(LeafArena::Streamed(Box::new(filled)))
 }
 
-/// Leaf `leaf` of a plan of several leaves, bound by evaluation to its own
-/// ([`cluster_bounds`]).
-pub(crate) fn prebuild_leaf(
-    plan: &WhirBlockPlan,
-    leaf: usize,
-    clock: Clock,
-) -> Result<LeafPrebuild, String> {
-    LeafPrebuild::new(
-        plan.leaf_program_marked_staged(leaf, clock)?.0,
-        level_rounds(plan),
-        LastLevel::pinned(),
-        Some(cluster_bounds(plan)?.leaves[leaf]),
-        clock,
-    )
-}
-
 #[cfg(all(test, feature = "test-security"))]
 pub(crate) fn prove_leaf(
     plan: &WhirBlockPlan,
     leaf: usize,
     arena: &[Vec<super::LfmWord>],
 ) -> Result<(WlfmChild, WlfmProof), String> {
-    prove_leaf_staged(plan, leaf, arena, Clock::default())
+    prove_leaf_staged(plan, leaf, arena.to_vec(), Clock::default(), &|_, _| {})
 }
 
+/// Range leaf `leaf` proved over its whole arena by this process, through the TCP prover's own
+/// preparation ([`prepare_range_leaf`]): the verifier takes the paged leaf only. Its leg's pieces
+/// go to `sink` as they open.
 pub(crate) fn prove_leaf_staged(
     plan: &WhirBlockPlan,
     leaf: usize,
-    arena: &[Vec<super::LfmWord>],
+    arena: Vec<Vec<super::LfmWord>>,
     clock: Clock,
+    sink: LeafSink<'_>,
 ) -> Result<(WlfmChild, WlfmProof), String> {
-    let pre = prebuild_leaf(plan, leaf, clock)?;
-    prove_prebuilt_leaf(plan, leaf, pre, arena, clock)
+    let [words]: [Vec<super::LfmWord>; 1] = arena
+        .try_into()
+        .map_err(|_| "a range leaf reads one arena".to_string())?;
+    let input: LeafInput<std::iter::Empty<_>> = LeafInput::Whole(words);
+    let (pre, arena) = prepare_range_leaf(plan, leaf, clock, input)?;
+    prove_leaf_with_artifacts(plan, leaf, pre, arena, clock, |_| Ok(()), sink)
 }
 
+#[cfg(all(test, feature = "test-security"))]
 pub(crate) fn prove_prebuilt_leaf(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -1254,12 +1299,16 @@ pub(crate) fn prove_leaf_with_artifacts(
     built: impl FnOnce(&WlfmChild) -> Result<(), String>,
     pieces: LeafSink<'_>,
 ) -> Result<(WlfmChild, WlfmProof), String> {
-    pre.prove(leaf, clock, |level| {
+    let proved = pre.prove(leaf, clock, |level| {
         let child = leaf_child(plan, &level.build);
         built(&child)?;
         let proof = arena.prove_in_pieces(level, &child, clock, pieces)?;
         Ok((child, proof))
-    })
+    })?;
+    // Layout v3: no leaf's proof is done before its program passed the full leaf check.
+    #[cfg(not(feature = "blake2b-320"))]
+    super::designb_host::join_v3_checks()?;
+    Ok(proved)
 }
 
 #[cfg(test)]
@@ -3629,6 +3678,9 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             {
                 let cuts = topology.resolved_cuts(program, input, options)?;
                 let count = cluster_tcp::count_local_fallback();
+                if let Some(session) = guest.session() {
+                    session.log_gone_workers();
+                }
                 eprintln!(
                     "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
                 );
@@ -3864,6 +3916,9 @@ fn prove_reference_for_program<'elf>(
     clock.mark("leaf-plan-done");
     let mut retained = None;
     let bounds = cluster_bounds(&plan)?;
+    // Design W: the first leaf's leg pieces, kept for its wrap's streamed execution.
+    let w = w_on();
+    let (wrap_tx, wrap_rx) = mpsc::channel();
     let leaves = owners
         .into_iter()
         .enumerate()
@@ -3876,9 +3931,31 @@ fn prove_reference_for_program<'elf>(
             lane.mark("reference-leaf-start");
             let arena = block_leaf_arena(&plan, &base, leaf)?;
             lane.mark("leaf-arena-done");
-            prove_leaf_staged(&plan, leaf, &arena, lane)
+            let wrap_tx = wrap_tx.clone();
+            prove_leaf_staged(&plan, leaf, arena, lane, &move |index, words| {
+                if w && leaf == 0 {
+                    let _ = wrap_tx.send(JoinInput::Piece(leaf, index, words));
+                }
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if w {
+        let bits = WPlanBits::of(&plan);
+        let (proof, points, level) =
+            w_prove_alone(leaves, bits, compression, clock, (wrap_tx, wrap_rx))?;
+        return compressed_join_shipment(
+            program,
+            statement.to_owned(),
+            &plan,
+            map,
+            compression,
+            proof,
+            points,
+            Some(level),
+            clock,
+            cycles,
+        );
+    }
     let (proof, points) = prove_join_staged(
         &plan.child_layout(),
         level_rounds(&plan),
@@ -4884,6 +4961,42 @@ pub(crate) fn w_prove(
         streamed_wrap: next.map(Box::new),
     };
     Ok((join_proof, points, retained))
+}
+
+/// Design W's level 2 and 3 by one process, over every leaf's proof: each later leaf's wrap proved
+/// whole on this card, as its worker proves it, then [`w_prove`] as the first leaf's coordinator
+/// (its leg pieces, sent as its prove opened them, already in the channel).
+fn w_prove_alone(
+    leaves: Vec<(WlfmChild, WlfmProof)>,
+    bits: WPlanBits,
+    compression: ProofCompression,
+    clock: Clock,
+    (inputs, received): (mpsc::Sender<JoinInput>, mpsc::Receiver<JoinInput>),
+) -> Result<(WlfmProof, JoinPoints, JoinLevel), String> {
+    let mut children = Vec::with_capacity(leaves.len());
+    for (leaf, (child, proof)) in leaves.into_iter().enumerate() {
+        let wrap = (leaf != 0)
+            .then(|| {
+                let level = w_wrap_level(&child, &bits, W_WRAP_PROFILE)?;
+                prove_level_staged(&level, &[wlfm_leg_arena(&child, &proof)?], clock, "wrap")
+            })
+            .transpose()?;
+        let wrap = wrap.map(|proof| JoinInput::Proof(W_WRAP_TAG + leaf, proof));
+        for input in [Some(JoinInput::Proof(leaf, proof)), wrap]
+            .into_iter()
+            .flatten()
+        {
+            inputs
+                .send(input)
+                .map_err(|_| "the W inputs are closed".to_string())?;
+        }
+        children.push(child);
+    }
+    drop(inputs);
+    let (free, freed) = mpsc::channel();
+    free.send(())
+        .map_err(|_| "the W card signal is closed".to_string())?;
+    w_prove(children, 0, bits, compression, clock, received, freed)
 }
 
 /// W under compression 4: the closing join proved with level 4 streamed beside it, as
