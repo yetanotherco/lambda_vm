@@ -4138,6 +4138,7 @@ pub(crate) fn schedule_entries(
         );
         r.map_err(|e| format!("design B verify: the walk's entries differ from its leaves': {e}"))?;
     }
+    super::super::kc_bundle::gate_walk([st.capture_mismatch, st.stream_mismatch]);
     // With the release macros: also against the walk with every group emitted.
     if ctx.capture && (sched_check || items::full_check()) {
         let (fparts, taken) = full_emission(ctx, plan, of, workers)?;

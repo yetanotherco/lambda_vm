@@ -959,6 +959,43 @@ pub(crate) fn gate_hits(hits: &[[u8; 32]], uncovered: usize) {
     }
 }
 
+/// What the release gate's walks showed beside the K / C records ([`GATE_HITS`]).
+#[derive(Default)]
+pub(crate) struct GateWalks {
+    /// Groups that have a release macro and didn't fit it: all of them, and those whose structure
+    /// differs. Such a group is emitted in full and its proof accepted, so nothing else shows it.
+    pub(crate) misfits: [usize; 2],
+}
+
+/// [`GateWalks`] while the release gate runs.
+pub(crate) static GATE_WALKS: std::sync::Mutex<Option<GateWalks>> = std::sync::Mutex::new(None);
+
+/// One walk, into the release gate's [`GATE_WALKS`] (nothing while no gate runs).
+pub(crate) fn gate_walk(misfits: [usize; 2]) {
+    if let Some(w) = GATE_WALKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        w.misfits[0] += misfits[0];
+        w.misfits[1] += misfits[1];
+    }
+}
+
+impl GateWalks {
+    /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
+    pub(crate) fn every_macro_fits(&self, name: &str) -> Result<(), String> {
+        let [all, structure] = self.misfits;
+        if all == 0 && structure == 0 {
+            return Ok(());
+        }
+        Err(format!(
+            "KC RELEASE GATE: FAIL: {name}: {all} groups that have a release macro don't fit it \
+             ({structure} by structure): their records are lost, and they are emitted in full"
+        ))
+    }
+}
+
 /// Review R-KCREPLAY-RO C1, the release gate's verdict: every record of the bundle (`records`)
 /// was visited by some proof (`visits`: per proof its name and its per-record equal groups), else
 /// `Err` naming the unvisited records. `Ok`: one line per record (its groups and the proofs that
@@ -1600,6 +1637,22 @@ mod tests {
                 .unwrap_err()
                 .contains("the generation made 0")
         );
+    }
+
+    /// A proof with a group that has a release macro and doesn't fit it fails the release gate, by
+    /// either count; one with none passes.
+    #[test]
+    fn a_group_off_its_release_macro_fails_the_gate() {
+        use super::GateWalks;
+        let walks = |misfits| GateWalks {
+            misfits,
+            ..Default::default()
+        };
+        assert_eq!(walks([0, 0]).every_macro_fits("p"), Ok(()));
+        for misfits in [[1, 0], [0, 1], [8, 8]] {
+            let e = walks(misfits).every_macro_fits("p").unwrap_err();
+            assert!(e.contains("p: ") && e.contains("don't fit it"), "{e}");
+        }
     }
 
     /// Review R-KCREPLAY-RO F1: the bundle's source digest is this build's chain-code stamp, whose

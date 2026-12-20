@@ -37,8 +37,8 @@ fn older_emitters(src: &str) -> String {
             kept = true;
             continue;
         }
-        // An attribute between the two leaves the mark on the item it belongs to.
-        if line.starts_with("#[") {
+        // An attribute or a doc line between the two leaves the mark on the item it belongs to.
+        if line.starts_with("#[") || line.starts_with("///") {
             continue;
         }
         let item = line
@@ -72,10 +72,19 @@ fn the_older_emitters_have_not_moved() {
     let mut h = blake3::Hasher::new();
     let mut found = Vec::new();
     for file in [
+        "edsl.rs",
+        "epoch.rs",
+        "merkle_cap.rs",
+        "preprocessed.rs",
+        "transcript_replay.rs",
+        "whir_air.rs",
         "whir_batch.rs",
+        "whir_block.rs",
+        "whir_bus.rs",
         "whir_chain.rs",
         "whir_fold.rs",
         "whir_poly.rs",
+        "whir_program.rs",
         "whir_stacked.rs",
     ] {
         let src = std::fs::read_to_string(dir.join(file)).expect("source");
@@ -91,6 +100,15 @@ fn the_older_emitters_have_not_moved() {
         h.update(text.as_bytes());
     }
     for want in [
+        "legacy_b3",
+        "legacy_tr",
+        "legacy_emit_grinding_check_live",
+        "legacy_pack_digest",
+        "legacy_emit_offset_ramp",
+        "legacy_emit_combine",
+        "legacy_emit_commit_ood_transcript",
+        "legacy_emit_interaction",
+        "legacy_emit_steps_for_air",
         "legacy_emit_chain",
         "legacy_ladders",
         "legacy_emit_weight_at",
@@ -109,7 +127,7 @@ fn the_older_emitters_have_not_moved() {
 }
 
 /// [`the_older_emitters_have_not_moved`]'s digest, taken on 38d1a8244.
-const OLDER_EMITTERS: &str = "a547757c5926a631c9c0bb10135a7075b4eb88903bce2d444df3b56154821c3b";
+const OLDER_EMITTERS: &str = "3ba157fb9c779c5b5f4901486ad1d9d54a21197b38c15eebdab74e235c00698d";
 
 /// The public API, one item a line: every `pub` line, and every item of the builder trait.
 fn api() -> String {
