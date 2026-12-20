@@ -538,8 +538,9 @@ pub(crate) struct V3 {
     pub(crate) items: Vec<It>,
     pub(crate) tmpls: Vec<Tmpl>,
     pub(crate) reds: Vec<Red>,
-    /// K / C groups that took a release macro's closed items, those that did not (glue), and
-    /// those of the first where more than one record of the shape fit.
+    /// K / C groups that took their release macro's closed items, those whose leaves did not fit
+    /// them (glue), and (the verifier) those of the first that more than one record of their
+    /// shape fits.
     pub(crate) kc: (usize, usize, usize),
 }
 
@@ -639,17 +640,19 @@ impl V3 {
 pub(crate) fn l1_items_v3(
     parts: &[Flat],
     cuts: &[Option<Vec<V3Call>>],
-    kc: &[bool],
-    lib: Option<&super::kcclose::ClosedLib>,
+    closed: &[Option<Arc<super::kcclose::KcClosed>>],
+    shapes: Option<&super::kcclose::ClosedLib>,
     kinds: Option<&[Vec<u8>]>,
     rom: RowsOf<'_>,
 ) -> Result<V3, String> {
-    if parts.len() < 2 || cuts.len() != parts.len() - 2 || !(kc.is_empty() || kc.len() == cuts.len())
+    if parts.len() < 2
+        || cuts.len() != parts.len() - 2
+        || !(closed.is_empty() || closed.len() == cuts.len())
     {
         return Err(format!(
-            "layout v3: {} cuts and {} K / C flags for {} parts",
+            "layout v3: {} cuts and {} closed lists for {} parts",
             cuts.len(),
-            kc.len(),
+            closed.len(),
             parts.len()
         ));
     }
@@ -661,27 +664,26 @@ pub(crate) fn l1_items_v3(
     for (pi, fl) in parts.iter().enumerate() {
         let n = fl.len();
         let inner = pi != 0 && pi != parts.len() - 1;
-        // A K / C group (no cut) whose leaves fit a release macro's closed items takes them, one
-        // item each: the first candidate of its shape, in key order, that fits.
-        let is_kc = inner && kc.get(pi - 1) == Some(&true) && cuts[pi - 1].is_none();
-        let fit = match lib {
-            Some(lib) if is_kc => {
-                let cands = lib.candidates(&fl.bodies);
-                let first = cands
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, c)| closed_fit(fl, c).map(|l| (i, c, l)));
-                // Diagnostic: a later candidate of the same shape fits too (the shape alone did
-                // not name one record).
-                if let Some((i, _, _)) = &first
-                    && cands[i + 1..].iter().any(|c| closed_fit(fl, c).is_some())
-                {
-                    v.kc.2 += 1;
-                }
-                first.map(|(_, c, l)| (c, l))
-            }
+        // A K / C group (no cut) whose release macro's closed items fit its leaves takes them, one
+        // item each.
+        let held = match closed.get(pi.wrapping_sub(1)) {
+            Some(Some(c)) if inner && cuts[pi - 1].is_none() => Some(c),
             _ => None,
         };
+        let fit = held.and_then(|c| closed_fit(fl, c).map(|l| (c, l)));
+        // Diagnostic (the verifier, whose leaf bodies are the records'): more than one record of
+        // the group's shape fits it (the shape alone would not name its record).
+        if fit.is_some()
+            && let Some(lib) = shapes
+            && lib
+                .candidates(&fl.bodies)
+                .iter()
+                .filter(|c| c.bodies == fl.bodies && closed_fit(fl, c).is_some())
+                .count()
+                > 1
+        {
+            v.kc.2 += 1;
+        }
         if let Some((c, lanes)) = fit {
             let k4 = part_kinds(kinds, pi, fl)?;
             let mut at = 0usize;
@@ -711,7 +713,7 @@ pub(crate) fn l1_items_v3(
             leaf_at += n;
             continue;
         }
-        if is_kc && lib.is_some() {
+        if held.is_some() {
             v.kc.1 += 1;
         }
         let cut = if inner { cuts[pi - 1].as_deref() } else { None };
@@ -839,12 +841,14 @@ fn part_kinds(kinds: Option<&[Vec<u8>]>, pi: usize, fl: &Flat) -> Result<Vec<u8>
 }
 
 /// A K / C group's closed items over its leaves `fl`: per item its first repeat's words and its
-/// deltas (repeat 1 - repeat 0), when the leaves are the record's (count and bodies) and every
-/// item's words are affine in its repeats, exactly in the integers; `None` otherwise (the group
-/// is then glue). The same on both sides: a function of the leaves and the pinned record.
+/// deltas (repeat 1 - repeat 0), when the leaves are as many as the record's, every repeat's
+/// bodies are its first repeat's and every item's words are affine in its repeats, exactly in
+/// the integers; `None` otherwise (the group is then glue). The same on both sides: a function
+/// of the leaves and the pinned record (the prover's body ids are not the records', so the
+/// bodies are compared within the group only).
 #[allow(clippy::type_complexity)]
 fn closed_fit(fl: &Flat, c: &super::kcclose::KcClosed) -> Option<Vec<(Vec<u64>, Vec<i64>)>> {
-    if fl.len() != c.leaves() || fl.bodies != c.bodies {
+    if fl.len() != c.leaves() {
         return None;
     }
     let mut out = Vec::with_capacity(c.items.len());
@@ -865,6 +869,11 @@ fn closed_fit(fl: &Flat, c: &super::kcclose::KcClosed) -> Option<Vec<(Vec<u64>, 
         } else {
             vec![0; w0.len()]
         };
+        for q in 1..n {
+            if fl.bodies[at + q * per..at + (q + 1) * per] != fl.bodies[at..at + per] {
+                return None;
+            }
+        }
         for q in 2..n {
             let s = fl.off[at + q * per] as usize;
             let e = fl.off[at + (q + 1) * per] as usize;
@@ -955,11 +964,21 @@ pub(crate) fn verifier_v3(
     let (cuts, dropped) = super::pcut::fit_cuts(&raw, &leaves)?;
     let t = Instant::now();
     let kc = super::kcclose::kc_groups(plan)?;
+    if kc.len() != parts.keys.len() {
+        return Err("layout v3: the walk's keys are not its groups'".into());
+    }
+    let keys: Vec<Option<String>> = parts
+        .keys
+        .iter()
+        .zip(&kc)
+        .map(|(k, &is)| is.then(|| k.clone()))
+        .collect();
+    let closed = super::kcclose::closed_of(&keys)?;
     let lib = super::kcclose::closed_lib()?;
     let closed_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let rows_of = rom_rows(rom);
-    let mut v = l1_items_v3(&flats, &cuts, &kc, lib, Some(&kinds), &rows_of)?;
+    let mut v = l1_items_v3(&flats, &cuts, &closed, lib, Some(&kinds), &rows_of)?;
     let items_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let checked = v.check_expansion(&flats)?;
@@ -970,8 +989,8 @@ pub(crate) fn verifier_v3(
     let line = format!(
         "expand {expand_ms:.1} ms | stand-in cut {:.1} ms ({} groups cut, {} skipped, {dropped} dropped, {} \
          calls) | \
-         kc classes {closed_ms:.1} ms ({} K / C groups closed, {} glue, {} with more than one \
-         record fitting) | \
+         kc records {closed_ms:.1} ms ({} K / C groups closed, {} not fitting, {} with more than \
+         one record of their shape fitting) | \
          items {items_ms:.1} ms ({} items, {} templates) | expansion check {check_ms:.1} ms \
          ({checked} leaves EQUAL) | reductions {red_ms:.1} ms",
         st.ms,
@@ -997,7 +1016,7 @@ pub(crate) fn prover_v3_items(
     per: &[(u128, Vec<u64>, [u32; NUM_CHIPS])],
     units: &[(usize, usize)],
     raw: &super::pcut::RawCuts,
-    kc: &[bool],
+    keys: &[Option<String>],
 ) -> Result<Vec<(usize, usize, [u64; NUM_CHIPS], u32)>, String> {
     for w in units.windows(2) {
         if w[0].1 != w[1].0 {
@@ -1037,14 +1056,14 @@ pub(crate) fn prover_v3_items(
         }
     }
     let rows_of = |b: u128| rows.get(&b).copied();
-    let lib = super::kcclose::closed_lib()?;
-    let v = l1_items_v3(&parts, &cuts, kc, lib, None, &rows_of)?;
+    let closed = super::kcclose::closed_of(keys)?;
+    let v = l1_items_v3(&parts, &cuts, &closed, None, None, &rows_of)?;
     eprintln!(
-        "PAGED L1 V3 KC: {} K / C groups closed, {} glue, {} with more than one record fitting; {} \
-         items",
+        "PAGED L1 V3 KC: {} K / C groups closed, {} not fitting ({} K / C keys, {} held); {} items",
         v.kc.0,
         v.kc.1,
-        v.kc.2,
+        keys.iter().flatten().count(),
+        closed.iter().flatten().count(),
         v.items.len()
     );
     Ok(v.items

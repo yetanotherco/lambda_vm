@@ -2129,6 +2129,23 @@ pub(crate) fn schedule_of_v2_of(
     Ok(flats)
 }
 
+/// The release prologue's digest (its constants in address order, the instructions before the
+/// `release_end` mark at `release_pos`), the `|rel..` suffix of every group key: a record's reads of
+/// release constants are fixed addresses, valid only under the same prologue. Shared by the walk
+/// and the prover's layout v3 (which finds a K / C group's release macro by the same key).
+pub(crate) fn release_rel(instrs: &[Instr], release_pos: usize) -> u128 {
+    let mut h = Fh(0x7e1, release_pos as u64);
+    for ins in &instrs[..release_pos] {
+        if let Instr::Const { out, value, .. } = ins {
+            h.u(out.0);
+            for v in value {
+                h.u(canon(v));
+            }
+        }
+    }
+    h.fin()
+}
+
 /// One group of a walk at its true bases: its record, its declared arguments, its captured
 /// literal lanes (an instance group replayed), its first address and B3L / B2L rows.
 pub(crate) struct GroupPart {
@@ -2154,6 +2171,8 @@ pub(crate) struct WalkParts {
     groups: Vec<GroupPart>,
     tail: Flat,
     front_end: u64,
+    /// Each group's key (its shape projection and the release prologue's digest).
+    pub(crate) keys: Vec<String>,
 }
 
 /// Every leaf of the parts, expanded (base + offset adds), groups in parallel.
@@ -2249,18 +2268,7 @@ fn walk_parts(
     st.groups = groups.len();
     // The release prologue (its constants in address order) is part of every key: a record's
     // reads of release constants are fixed addresses, valid only under the same prologue.
-    let rel = {
-        let mut h = Fh(0x7e1, release_pos as u64);
-        for ins in &front_piece.instrs[..release_pos] {
-            if let Instr::Const { out, value, .. } = ins {
-                h.u(out.0);
-                for v in value {
-                    h.u(canon(v));
-                }
-            }
-        }
-        h.fin()
-    };
+    let rel = release_rel(&front_piece.instrs, release_pos);
     let keys: Vec<String> = groups
         .iter()
         .map(|&g| plan.s2_group_key(g).map(|k| format!("{k}|rel{rel:x}")))
@@ -2871,6 +2879,7 @@ fn walk_parts(
         groups,
         tail: tail_per.0,
         front_end,
+        keys,
     })
 }
 
