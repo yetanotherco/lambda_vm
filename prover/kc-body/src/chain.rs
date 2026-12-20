@@ -1135,6 +1135,7 @@ type Successor<B> = (
 /// drawn and the claim extended. A piece (the transcript stands just after the round's last
 /// challenge): its ports are that state, the root, the value, the nonce and the claim; its key the
 /// domain, the variables and the grind's bits.
+#[allow(clippy::too_many_arguments)]
 fn emit_successor<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
     t: &mut T,
