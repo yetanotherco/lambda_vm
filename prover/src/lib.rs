@@ -340,6 +340,9 @@ pub enum Error {
     /// A TCP worker (its index, if one is known) that did not answer within a
     /// phase's limit. Not retried: each wait costs the whole limit.
     ClusterStalled(Option<usize>, String),
+    /// A TCP worker (its index, if known) that reported its part of the
+    /// attempt failed. Not retried.
+    ClusterFailed(Option<usize>, String),
     /// Proof contains invalid table_counts (e.g. zero for a required table)
     InvalidTableCounts(String),
     /// A non-final continuation epoch contains the program-terminating
@@ -372,7 +375,8 @@ impl fmt::Display for Error {
             Error::Prover(msg)
             | Error::ClusterTransport(msg)
             | Error::ClusterRefused(msg)
-            | Error::ClusterStalled(_, msg) => {
+            | Error::ClusterStalled(_, msg)
+            | Error::ClusterFailed(_, msg) => {
                 write!(f, "proving error: {msg}")
             }
             Error::InvalidTableCounts(msg) => write!(f, "invalid table_counts: {msg}"),

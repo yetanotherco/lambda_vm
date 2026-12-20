@@ -459,6 +459,18 @@ enum Away {
     /// an attempt succeeds with it, it gets [`REFUSED_PATIENCE`] for each first answer, not the
     /// whole limit again.
     Stalled(&'static str),
+    /// It reported that its part of the last attempt failed, with its reason. Its connection is
+    /// closed on both sides; the next attempt connects again, so a worker that can still serve
+    /// is used, and one that cannot costs that attempt the time to its next report.
+    Failed(String),
+}
+
+/// The log line of a block proved locally because worker `id` reported that its part failed. Its
+/// words up to the colon are fixed: a watchdog matches `CLUSTER WORKER FAILED`. The worker's
+/// reason follows the colon, in its own words. `CLUSTER WORKER BACK W<id>` follows the first
+/// block it proves again.
+fn worker_failed_line(id: usize, reason: &str) -> String {
+    format!("CLUSTER WORKER FAILED W{id} PROVING LOCALLY: {reason}")
 }
 
 /// The log line of a block proved locally because worker `id` did not answer within a limit. Its
@@ -572,7 +584,7 @@ impl Session {
             (None, Some(Away::Stalled(_))) => {
                 all.insert(id, Away::Stalled("job"));
             }
-            (None, None) => {}
+            (None, Some(Away::Failed(_)) | None) => {}
         }
     }
 
@@ -590,6 +602,14 @@ impl Session {
         }
     }
 
+    /// An attempt ended because worker `id` (`None`: one of the `workers`) reported `reason`.
+    pub(crate) fn reported(&self, id: Option<usize>, workers: usize, reason: &str) {
+        let mut all = self.away.lock().unwrap();
+        for id in id.map_or(0..workers, |id| id..id + 1) {
+            all.insert(id, Away::Failed(reason.to_string()));
+        }
+    }
+
     /// An attempt succeeded: every worker is back.
     pub(crate) fn all_back(&self) {
         for id in std::mem::take(&mut *self.away.lock().unwrap()).into_keys() {
@@ -603,13 +623,14 @@ impl Session {
     }
 
     /// Says in the log, one line a worker, which workers the block is proved without: those turned
-    /// away ([`worker_refused_line`]), those that stopped answering ([`worker_stalled_line`]) and
-    /// those gone ([`worker_gone_line`]).
+    /// away ([`worker_refused_line`]), those that stopped answering ([`worker_stalled_line`]),
+    /// those that reported a failure ([`worker_failed_line`]) and those gone ([`worker_gone_line`]).
     pub(crate) fn log_missing_workers(&self) {
         for (&id, away) in self.away.lock().unwrap().iter() {
             let line = match away {
                 Away::Refused(why) => worker_refused_line(id, why),
                 Away::Stalled(why) => worker_stalled_line(id, why),
+                Away::Failed(reason) => worker_failed_line(id, reason),
             };
             eprintln!("{line}");
         }
@@ -1100,8 +1121,8 @@ fn fail(error: impl std::fmt::Display) -> Error {
 
 fn peer_io(error: io::Error) -> Error {
     use io::ErrorKind::{
-        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected,
-        UnexpectedEof,
+        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, HostUnreachable,
+        NetworkDown, NetworkUnreachable, NotConnected, UnexpectedEof,
     };
     let context = error
         .get_ref()
@@ -1114,6 +1135,12 @@ fn peer_io(error: io::Error) -> Error {
     if refused {
         return Error::ClusterRefused(format!("cluster TCP: {error}"));
     }
+    let reported = socket_error
+        .get_ref()
+        .is_some_and(|e| e.is::<wire::Reported>());
+    if reported {
+        return Error::ClusterFailed(worker, format!("cluster TCP: {error}"));
+    }
     if socket_error.raw_os_error() == Some(libc::ETIMEDOUT)
         || matches!(
             socket_error.kind(),
@@ -1121,6 +1148,9 @@ fn peer_io(error: io::Error) -> Error {
                 | ConnectionAborted
                 | ConnectionRefused
                 | ConnectionReset
+                | HostUnreachable
+                | NetworkDown
+                | NetworkUnreachable
                 | NotConnected
                 | UnexpectedEof
         )
@@ -1181,10 +1211,11 @@ fn passed_limit(error: &io::Error) -> bool {
     matches!(error.kind(), TimedOut | WouldBlock) && error.raw_os_error() != Some(libc::ETIMEDOUT)
 }
 
-/// [`peer_io`] of a call with worker `id`, which a passed limit then names.
+/// [`peer_io`] of a call with worker `id`, which a passed limit or its own report then names.
 fn peer_io_of(id: usize) -> impl Fn(io::Error) -> Error {
     move |error| match peer_io(error) {
         Error::ClusterStalled(_, message) => Error::ClusterStalled(Some(id), message),
+        Error::ClusterFailed(_, message) => Error::ClusterFailed(Some(id), message),
         other => other,
     }
 }
@@ -7139,6 +7170,10 @@ mod resident_transport_tests {
             worker_stalled_line(0, "job"),
             "CLUSTER WORKER STALLED W0 why=job PROVING LOCALLY"
         );
+        assert_eq!(
+            worker_failed_line(0, "out of memory"),
+            "CLUSTER WORKER FAILED W0 PROVING LOCALLY: out of memory"
+        );
     }
 
     /// A worker of another build is turned away as [`Error::ClusterRefused`], kept for the log
@@ -7186,6 +7221,13 @@ mod resident_transport_tests {
             assert!(session.stalled(0));
             session.all_back();
             assert!(!session.stalled(0));
+            // So does one that reported a failure, but it keeps the whole limits.
+            session.reported(Some(0), 1, "out of memory");
+            session.shook_hands(0, None);
+            assert_eq!(word(), Some(Away::Failed("out of memory".into())));
+            assert!(!session.stalled(0));
+            session.all_back();
+            assert_eq!(word(), None);
             served.join().unwrap().unwrap();
         });
         let hung_up = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7685,6 +7727,26 @@ mod tests {
 
     #[test]
     fn peer_io_retries_only_kernel_timeouts() {
+        // A worker's own report names it and is not a lost connection; a host that cannot be
+        // reached is one.
+        let (coordinator, worker) = wire::tests::authenticated_pair();
+        report_error(&worker, [7; 16], &fail("out of\nmemory"));
+        let error = coordinator
+            .reader()
+            .receive(
+                Instant::now() + Duration::from_secs(2),
+                Some([7; 16]),
+                &[Kind::Leaf],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            peer_io(worker_context(error, 0, "leaf")),
+            Error::ClusterFailed(Some(0), message) if message.ends_with("out ofmemory")
+        ));
+        assert!(matches!(
+            peer_io(io::Error::from_raw_os_error(libc::EHOSTUNREACH)),
+            Error::ClusterTransport(_)
+        ));
         let kernel_timeout = || io::Error::from_raw_os_error(libc::ETIMEDOUT);
         assert!(matches!(
             peer_io(kernel_timeout()),
