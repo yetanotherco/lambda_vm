@@ -5324,6 +5324,55 @@ fn wsize_joins(
                     levels::ChainKind::TierClosing,
                 )?;
                 let made = super::route2_key::LastShape::of(pre.artifacts());
+                // The level above the join as a closing level, by the release's own program
+                // builder: under compression 3 (the control, for an entry of four levels) and
+                // under compression 4 (a thin level for every pair).
+                for c in [ProofCompression::Three, ProofCompression::Four] {
+                    if c == ProofCompression::Three && e.levels != 4 {
+                        continue;
+                    }
+                    let up = (|| {
+                        let join = levels::prepare_level_program(
+                            &program,
+                            bits.rounds,
+                            (LevelStop::Levels(4), 3),
+                            c.last(),
+                            levels::ChainKind::TierClosing,
+                        )?;
+                        // A root's value is a constant of the program, never of its shape.
+                        let join = levels::tier_closing_artifacts(
+                            &super::route2_key::LastShape::of(join.artifacts()),
+                            vec![[0u8; 32]],
+                            c.last(),
+                            3,
+                        )?;
+                        let (_, top) = w_level4_program(bits, &join, 2)?;
+                        let pre = levels::prepare_level_program(
+                            &top,
+                            bits.rounds,
+                            (c.stop(), 4),
+                            c.last(),
+                            levels::ChainKind::TierClosing,
+                        )?;
+                        Ok::<_, String>((
+                            super::route2_key::LastShape::of(pre.artifacts()),
+                            pre.artifacts().prep,
+                        ))
+                    })();
+                    match up {
+                        Err(why) => println!("WS4 {} n={n} c{}: REFUSED {why}", done.len(), c.code()),
+                        Ok((top, prep)) => {
+                            println!(
+                                "WS4 {} n={n} levels={} c{}: level 4 {prep:?} released shape {}",
+                                done.len(),
+                                e.levels,
+                                c.code(),
+                                top == e.last
+                            );
+                            super::wsize::price_join(&top, 100 + done.len(), usize::from(c.code()));
+                        }
+                    }
+                }
                 Ok::<_, String>((program.instrs.len(), made, pre.artifacts().prep))
             })();
             match made {
