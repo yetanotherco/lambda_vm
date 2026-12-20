@@ -1031,8 +1031,29 @@ fn flat_entries(f: &Flat, first: usize) -> Vec<Entry> {
 }
 
 /// The structure of each release macro a block used, across blocks, by its record's address, the
-/// record held beside it (so the address is never another record's while the entry lives).
-pub(crate) type PrepCache = Mutex<HashMap<usize, (Arc<GroupRec>, Arc<Prep>)>>;
+/// record held beside it (so the address is never another record's while the entry lives). Made
+/// once a record, a refusal kept as one: groups that ask together wait for the same result.
+pub(crate) type PrepCache = Mutex<HashMap<usize, (Arc<GroupRec>, Arc<PrepCell>)>>;
+type PrepCell = std::sync::OnceLock<Result<Arc<Prep>, String>>;
+
+/// ★ Every record of a release macro file as a verify uses it: decoded and checked
+/// ([`MacroFile::get`]), then its structure under the ROM and its memory premises ([`Prep::of`]).
+/// A verify does this for the records its block asks for, so a release does it for all of them.
+/// Returns the number of records; a bad one is refused by its number.
+#[cfg(any(test, all(feature = "parallel", not(feature = "blake2b-320"))))]
+pub(crate) fn check_macros(
+    file: &MacroFile,
+    rom: &RomMap,
+    facts: &FactsMap,
+) -> Result<usize, String> {
+    file.recs.par_iter().try_for_each(|(key, m)| {
+        let rec = file.get(key).expect("a key of the file")?;
+        Prep::of(&rec, rom, facts)
+            .map(drop)
+            .map_err(|e| format!("macro {}: {e}", m.no))
+    })?;
+    Ok(file.recs.len())
+}
 
 /// [`V2`] of a walk: no group's leaves expanded. `cache` keeps the structure of each record a
 /// group took from the release macros (a captured group: its record is the memo's or the macro
@@ -1048,19 +1069,19 @@ pub(crate) fn v2_of(
         .groups
         .par_iter()
         .map(|g| {
-            let id = Arc::as_ptr(&g.rec) as usize;
-            if g.cap.is_some()
-                && let Some((rec, p)) = cache.lock().unwrap().get(&id)
-                && Arc::ptr_eq(rec, &g.rec)
-            {
-                return Ok(Arc::clone(p));
+            // Sequential, so it may run under the cell's lock on a pool thread.
+            let made = || Prep::of(&g.rec, rom, facts).map(Arc::new);
+            if g.cap.is_none() {
+                return made();
             }
-            let p = Arc::new(Prep::of(&g.rec, rom, facts)?);
-            if g.cap.is_some() {
-                let held = (Arc::clone(&g.rec), Arc::clone(&p));
-                cache.lock().unwrap().insert(id, held);
-            }
-            Ok(p)
+            let cell = {
+                let mut held = cache.lock().unwrap();
+                let (_, cell) = held
+                    .entry(Arc::as_ptr(&g.rec) as usize)
+                    .or_insert_with(|| (Arc::clone(&g.rec), Default::default()));
+                Arc::clone(cell)
+            };
+            cell.get_or_init(made).clone()
         })
         .collect::<Result<_, String>>()?;
     let ifaces: Vec<Iface> = parts
@@ -1114,15 +1135,6 @@ pub(crate) fn v2_of(
         entries.push(e);
     }
     leaves += parts.tail.len();
-    {
-        let mut c = cache.lock().unwrap();
-        for (g, p) in parts.groups.iter().zip(&preps) {
-            if g.cap.is_some() {
-                c.entry(Arc::as_ptr(&g.rec) as usize)
-                    .or_insert_with(|| (Arc::clone(&g.rec), Arc::clone(p)));
-            }
-        }
-    }
     Ok(V2 {
         recs: parts.groups.iter().map(|g| Arc::clone(&g.rec)).collect(),
         entries,
@@ -1739,6 +1751,48 @@ mod tests {
 
     /// Change L3, item 5a: the units' premises (a record's own structure once, each instance at
     /// its interface) accept an honest walk and refuse each fault by name.
+    /// ★ The release checks the records no block asked for: a file with one bad record opens, and
+    /// the check refuses it by its number, for what it holds and for its structure alike. In a
+    /// verify, the groups of one record share one structure, and one refusal.
+    #[test]
+    fn every_release_macro_is_checked_and_its_structure_made_once() {
+        const C: &str = "CPU/(42, 21)/None;|Lx|T1";
+        const K: &str = "KECCAK_RND/(1480, 16)/None;|Ly|T1";
+        let k = key2();
+        let sound = || GroupRec {
+            stream: [1; 32],
+            ..honest()
+        };
+        let check = |recs: &[(String, GroupRec)]| {
+            let file = MacroFile::open(super::super::macros_bytes(recs)).expect("the file opens");
+            check_macros(&file, &k.rom, &k.facts)
+        };
+        assert_eq!(check(&[(C.into(), sound()), (K.into(), sound())]), Ok(2));
+        // An own read before its writer.
+        let mut early = sound();
+        early.runs.swap(0, 1);
+        let e = check(&[(C.into(), sound()), (K.into(), early.clone())]).unwrap_err();
+        assert!(
+            e.starts_with("macro 1: ") && e.contains("which no leaf"),
+            "{e}"
+        );
+        let e = check(&[(C.into(), honest()), (K.into(), sound())]).unwrap_err();
+        assert_eq!(e, "macro 0: no structural stream digest");
+
+        let cache: PrepCache = Mutex::new(HashMap::new());
+        let ask = |rec: &Arc<GroupRec>| {
+            let mut parts = walk(honest(), 3, vec![1]);
+            parts.groups[0].rec = Arc::clone(rec);
+            parts.groups[0].cap = Some(Vec::new());
+            v2_of(&parts, &k.rom, &k.facts, &cache).map(|v| Arc::clone(&v.preps[0]))
+        };
+        let (good, bad) = (Arc::new(sound()), Arc::new(early));
+        assert!(Arc::ptr_eq(&ask(&good).unwrap(), &ask(&good).unwrap()));
+        let first = ask(&bad).err().expect("refused");
+        assert_eq!(ask(&bad).err(), Some(first));
+        assert_eq!(cache.lock().unwrap().len(), 2);
+    }
+
     #[test]
     fn unit_premises_refuse_each_fault() {
         premises(honest(), 3, vec![1]).expect("an honest walk");
