@@ -1268,6 +1268,10 @@ pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
             sent,
             "round {r} carries {sent} sumcheck messages"
         );
+        assert!(
+            sent >= 1,
+            "round {r} sends a sumcheck message (its folding grind goes with the first)"
+        );
 
         probe.step(b, Step::Sumcheck { round: r });
         let grind = Some((grind_folding, round.nonces.folding));
