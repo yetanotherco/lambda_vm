@@ -925,3 +925,44 @@ pub(crate) fn prover_v3_items(
         })
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two parts' leaves (front and tail; no group): `n` leaves of one body, words affine.
+    fn parts(n: usize) -> Vec<Flat> {
+        let mut front = Flat::default();
+        for k in 0..n as u64 {
+            front.push(7, &[100 + 3 * k, 5, 9]);
+        }
+        let mut tail = Flat::default();
+        tail.push(8, &[1]);
+        vec![front, tail]
+    }
+
+    /// ★ Layout v3's items expand to the walk's leaves exactly, and one word or body changed in
+    /// the leaves is refused (the verifier's schedule check, fatal).
+    #[test]
+    fn a_changed_leaf_is_refused_by_the_expansion_check() {
+        let rows = |b: u128| match b {
+            7 => Some([1; NUM_CHIPS]),
+            8 => Some([2; NUM_CHIPS]),
+            _ => None,
+        };
+        let mut fl = parts(6);
+        let v = l1_items_v3(&fl, &[], None, &rows).expect("the items");
+        assert_eq!(v.check_expansion(&fl), Ok(7));
+        assert_eq!(v.totals().unwrap()[0], 6 + 2);
+        fl[0].words[3] += 1;
+        let e = v.check_expansion(&fl).unwrap_err();
+        assert!(e.contains("vs the walk's"), "{e}");
+        fl[0].words[3] -= 1;
+        fl[1].bodies[0] = 9;
+        let e = v.check_expansion(&fl).unwrap_err();
+        assert!(e.contains("another body"), "{e}");
+        // A leaf template the rows do not hold is refused, not a panic.
+        let e = l1_items_v3(&fl, &[], None, &rows).err().expect("refused");
+        assert!(e.contains("is not in the key"), "{e}");
+    }
+}

@@ -665,7 +665,11 @@ pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 /// is a rule of the version, so each build refuses the other's file by name
 /// ([`earlier_format_refusal`]).
 pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_KEY {
-    LAST_FILE_VERSION_TIER_KEY
+    if DESIGNB_V3 {
+        LAST_FILE_VERSION_DESIGNB_V3
+    } else {
+        LAST_FILE_VERSION_TIER_KEY
+    }
 } else if super::wlfm::canon_tiers::CANON_TIERS {
     15
 } else {
@@ -678,6 +682,22 @@ pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_KEY {
 /// each other's file by name ([`earlier_format_refusal`]). 21 since level 1's page order
 /// version 2 (20 was change U in page order version 1).
 pub const LAST_FILE_VERSION_TIER_KEY: u8 = 21;
+
+/// Whether this build pages level 1 in layout v3 (feature `designb-v3`,
+/// [`super::designb_host::L1_ORDER_VERSION`] 3).
+const DESIGNB_V3: bool = cfg!(feature = "designb-v3");
+
+/// [`LAST_FILE_VERSION_TIER_KEY`] under design B layout v3 (feature `designb-v3`): level 1 in
+/// page order version 3 (its items: a group's piece calls by template). A build with and a build
+/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]).
+pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 22;
+
+/// The one-card file of the tier-key build on the other side of layout v3.
+const LAST_FILE_VERSION_OTHER_ORDER: u8 = if DESIGNB_V3 {
+    LAST_FILE_VERSION_TIER_KEY
+} else {
+    LAST_FILE_VERSION_DESIGNB_V3
+};
 
 /// The canonical-tier version a change-U build refuses, and the change-U version a canonical-tier
 /// build refuses, by name.
@@ -928,6 +948,14 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    if super::designb_tier::TIER_KEY && version == LAST_FILE_VERSION_OTHER_ORDER {
+        let (made, this) = if DESIGNB_V3 { (2, 3) } else { (3, 2) };
+        return Some(format!(
+            "block proof version {version:#x}: level 1 paged in page order version {made}; this \
+             verifier reads level 1 in page order version {this} (design B layout v3 is the \
+             build feature designb-v3); verify it with the release that made it"
+        ));
+    }
     if LAST_FILE_VERSION_COMPRESSION_ORDER_V1.contains(&version)
         || CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1.contains(&version)
     {
@@ -1414,5 +1442,29 @@ pub(crate) mod test_last {
 
     pub(super) fn get() -> Option<LastLevel> {
         LAST.with(Cell::get)
+    }
+}
+
+#[cfg(all(test, feature = "tier-key"))]
+mod order_version_tests {
+    use super::*;
+
+    /// ★ A tier-key build reads its own page order's one-card file and refuses the other's (layout
+    /// v3 under `designb-v3`, version 2 without) by name.
+    #[test]
+    fn the_other_page_orders_file_is_refused_by_name() {
+        let (own_order, other_order) = if DESIGNB_V3 { (3, 2) } else { (2, 3) };
+        assert_eq!(super::super::designb_host::L1_ORDER_VERSION, own_order);
+        assert!(earlier_format_refusal(LAST_FILE_VERSION_COMPRESSION).is_none());
+        let other = if DESIGNB_V3 {
+            LAST_FILE_VERSION_TIER_KEY
+        } else {
+            LAST_FILE_VERSION_DESIGNB_V3
+        };
+        let refusal = earlier_format_refusal(other).expect("the other order's file is refused");
+        assert!(
+            refusal.contains(&format!("page order version {other_order}")),
+            "{refusal}"
+        );
     }
 }
