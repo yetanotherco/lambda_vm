@@ -8018,6 +8018,10 @@ mod tests {
     /// Mutation: the worker waits only startup for the second attempt, gives
     /// up before it is dialed, and the second proof fails.
     #[test]
+    #[cfg_attr(
+        feature = "canon-tiers",
+        ignore = "proves two range files: these builds prove one only with their release files"
+    )]
     fn a_repeated_worker_serves_an_attempt_started_after_its_startup_limit() {
         let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
         let sockets = [reserve(), reserve()];
