@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::lfm::release_files::ReleaseFiles;
 use crypto::hash::blake3::chain::Blake3Std;
 use digest::Digest;
 use rkyv::{
@@ -25,7 +26,7 @@ pub(super) const INPUT_CHUNK: usize = 1 << 20;
 const HEADER: usize = 24;
 pub(super) const FRAME_OVERHEAD: usize = HEADER + 8 + 32;
 /// The frame layout's own version: the low byte of every header's version word.
-const FORMAT: u16 = 13;
+const FORMAT: u16 = 14;
 /// The proof suite this build proves (the high byte of the version word): its
 /// WHIR hash and digest width, its extension degree and its security posture,
 /// one bit per Cargo feature that changes them. Zero for the default suite, so
@@ -128,6 +129,9 @@ pub(super) enum Kind {
     /// Route 2 pair stage 2: the coordinator's decision to split level 1 or
     /// not: sent once an attempt.
     L1Go,
+    /// The end of the handshake: the release files a side loaded, by digest
+    /// ([`ReleaseFiles`]). The first frame each way on an authenticated connection.
+    Release,
 }
 
 impl Kind {
@@ -166,6 +170,7 @@ impl Kind {
             L1Claims,
             L1Ready,
             L1Go,
+            Release,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -187,6 +192,7 @@ impl Kind {
             Self::Result | Self::LeafPiece | Self::L1Piece => 16 << 20,
             Self::L1Receipts | Self::L1Claims => 8 << 20,
             Self::L1Ready | Self::L1Go => 64,
+            Self::Release => ReleaseFiles::BYTES,
             Self::L1Parts => 128 << 20,
             Self::Leaf => 64 << 20,
             Self::CommittedAll
@@ -523,11 +529,15 @@ fn check_auth(actual: &[u8], expected: Digest32) -> io::Result<()> {
     Ok(())
 }
 
+/// Authenticates the peer, then exchanges the release files both sides loaded (`release` is this
+/// side's): a peer with another one is refused on both sides by the file's name. The context
+/// cannot carry them: two contexts that differ only fail the authentication, without a reason.
 pub(super) fn authenticate(
     stream: TcpStream,
     deadline: Instant,
     token: &Digest32,
     context: &Digest32,
+    release: &ReleaseFiles,
     coordinator: bool,
 ) -> io::Result<Connection> {
     stream.set_nodelay(true)?;
@@ -577,11 +587,13 @@ pub(super) fn authenticate(
             sequence: 0,
         })
     };
-    Ok(Connection {
+    let connection = Connection {
         stream,
         outgoing: state(u8::from(coordinator)),
         incoming: state(u8::from(!coordinator)),
-    })
+    };
+    connection.same_release(deadline, release, coordinator)?;
+    Ok(connection)
 }
 
 pub(super) struct Connection {
@@ -591,6 +603,33 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    /// The coordinator's list goes out behind its Welcome, so a worker's short handshake limit
+    /// covers no further round trip. Both sides send theirs before they compare: each can name
+    /// the file that differs.
+    fn same_release(
+        &self,
+        deadline: Instant,
+        release: &ReleaseFiles,
+        coordinator: bool,
+    ) -> io::Result<()> {
+        let handshake = [0; 16];
+        let send = || self.write_frame(deadline, Kind::Release, handshake, &release.to_bytes());
+        let receive = || {
+            let mut reader = self.reader();
+            let (_, _, bytes) = reader.receive(deadline, Some(handshake), &[Kind::Release])?;
+            ReleaseFiles::from_bytes(&bytes).map_err(invalid)
+        };
+        let (peer, who) = if coordinator {
+            send()?;
+            (receive()?, "worker")
+        } else {
+            let peer = receive()?;
+            send()?;
+            (peer, "coordinator")
+        };
+        release.same_as(&peer, who).map_err(invalid)
+    }
+
     pub fn session_keepalive(&self) -> io::Result<()> {
         use std::os::fd::AsRawFd;
 
@@ -762,8 +801,25 @@ pub(super) mod tests {
         let token = [1; 32];
         let context = [2; 32];
         std::thread::scope(|scope| {
-            let sender = scope.spawn(|| authenticate(sender, deadline(), &token, &context, true));
-            let receiver = authenticate(receiver, deadline(), &token, &context, false).unwrap();
+            let sender = scope.spawn(|| {
+                authenticate(
+                    sender,
+                    deadline(),
+                    &token,
+                    &context,
+                    &Default::default(),
+                    true,
+                )
+            });
+            let receiver = authenticate(
+                receiver,
+                deadline(),
+                &token,
+                &context,
+                &Default::default(),
+                false,
+            )
+            .unwrap();
             (sender.join().unwrap().unwrap(), receiver)
         })
     }
@@ -774,9 +830,16 @@ pub(super) mod tests {
         (&coordinator)
             .write_all(&header(Kind::Challenge, [0; 16], 33).unwrap())
             .unwrap();
-        let error = authenticate(worker, deadline(), &[1; 32], &[2; 32], false)
-            .err()
-            .expect("wrong challenge length");
+        let error = authenticate(
+            worker,
+            deadline(),
+            &[1; 32],
+            &[2; 32],
+            &Default::default(),
+            false,
+        )
+        .err()
+        .expect("wrong challenge length");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("handshake length"), "{error}");
     }
@@ -845,32 +908,67 @@ pub(super) mod tests {
         assert_eq!(worker.outgoing.lock().unwrap().sequence, 2);
     }
 
+    /// A worker that loaded another release file than the coordinator, or none, is refused at
+    /// connect by both sides, each naming the file; with the same files the session is kept.
+    #[test]
+    fn a_peer_with_other_release_files_is_refused_at_connect_by_name() {
+        use crate::lfm::release_files::tests::with;
+        let connect = |mine: &ReleaseFiles, theirs: &ReleaseFiles| {
+            let (sender, receiver) = pair();
+            std::thread::scope(|scope| {
+                let coordinator = scope
+                    .spawn(|| authenticate(sender, deadline(), &[1; 32], &[2; 32], mine, true));
+                let worker = authenticate(receiver, deadline(), &[1; 32], &[2; 32], theirs, false);
+                (coordinator.join().unwrap(), worker)
+            })
+        };
+        let bundle = with(1, 7);
+        let (coordinator, worker) = connect(&bundle, &bundle.clone());
+        coordinator.unwrap();
+        worker.unwrap();
+        for other in [with(1, 8), ReleaseFiles::default()] {
+            let (coordinator, worker) = connect(&bundle, &other);
+            for (refused, peer) in [(coordinator, "worker"), (worker, "coordinator")] {
+                let error = refused.err().expect("other release files").to_string();
+                assert!(error.contains("LAMBDA_DESIGNB_KC_BUNDLE"), "{error}");
+                assert!(error.contains(&format!("the {peer} has")), "{error}");
+            }
+        }
+    }
+
     /// Both roles refuse the previous frame version before reading a payload.
     #[test]
     fn a_frame_of_the_previous_version_is_refused_by_name_at_the_handshake() {
-        assert_eq!(FORMAT, 13);
+        assert_eq!(FORMAT, 14);
         #[cfg(not(any(
             feature = "blake2b-256",
             feature = "blake2b-320",
             feature = "ext4",
             feature = "security-160"
         )))]
-        assert_eq!(VERSION, 13, "the default suite's version word is today's");
+        assert_eq!(VERSION, 14, "the default suite's version word is today's");
         for (as_coordinator, kind, len) in
             [(false, Kind::Challenge, 32), (true, Kind::Authenticate, 64)]
         {
             let (remote, local) = pair();
             let mut head = header(kind, [0; 16], len).unwrap();
-            head[..2].copy_from_slice(&(12 | u16::from(SUITE) << 8).to_be_bytes());
+            head[..2].copy_from_slice(&(13 | u16::from(SUITE) << 8).to_be_bytes());
             (&remote).write_all(&head).unwrap();
             remote.shutdown(Shutdown::Write).unwrap();
-            let error = authenticate(local, deadline(), &[1; 32], &[2; 32], as_coordinator)
-                .err()
-                .expect("a version-12 handshake frame");
+            let error = authenticate(
+                local,
+                deadline(),
+                &[1; 32],
+                &[2; 32],
+                &Default::default(),
+                as_coordinator,
+            )
+            .err()
+            .expect("a version-13 handshake frame");
             assert!(
                 error.to_string().contains(&format!(
                     "unsupported frame version {}; this build speaks {VERSION}",
-                    12 | u16::from(SUITE) << 8
+                    13 | u16::from(SUITE) << 8
                 )),
                 "{error}"
             );
@@ -897,9 +995,16 @@ pub(super) mod tests {
                 (&remote).write_all(&head).unwrap();
                 (&remote).write_all(&vec![0; len]).unwrap();
                 remote.shutdown(Shutdown::Write).unwrap();
-                let error = authenticate(local, deadline(), &[1; 32], &[2; 32], as_coordinator)
-                    .err()
-                    .expect("a handshake frame of another suite");
+                let error = authenticate(
+                    local,
+                    deadline(),
+                    &[1; 32],
+                    &[2; 32],
+                    &Default::default(),
+                    as_coordinator,
+                )
+                .err()
+                .expect("a handshake frame of another suite");
                 let want = format!(
                     "peer proves the {} suite; this build proves the {} suite",
                     suite_name(peer),
@@ -1040,9 +1145,16 @@ pub(super) mod tests {
         let (sender, receiver) = pair();
         let reason = rkyv::to_bytes::<ArchiveError>(&String::from("hello\x1b\nworld")).unwrap();
         write_handshake(&sender, deadline(), Kind::Error, &reason).unwrap();
-        let error = authenticate(receiver, deadline(), &[0; 32], &[0; 32], false)
-            .err()
-            .unwrap();
+        let error = authenticate(
+            receiver,
+            deadline(),
+            &[0; 32],
+            &[0; 32],
+            &Default::default(),
+            false,
+        )
+        .err()
+        .unwrap();
         assert_eq!(error.to_string(), "unexpected Error frame");
 
         let (sender, receiver) = authenticated_pair();

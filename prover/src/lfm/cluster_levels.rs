@@ -4419,6 +4419,15 @@ pub(crate) fn w_list() -> Result<&'static WList, String> {
     .map_err(Clone::clone)
 }
 
+/// The W list's digest (of the bytes parsed); `None` when none is named or this build reads none.
+#[cfg(feature = "canon-tiers")]
+pub(crate) fn w_list_digest() -> Result<Option<[u8; 32]>, String> {
+    if !super::designb_tier::TIER_KEY || std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(w_list()?.digest()))
+}
+
 /// The W list's tier file a range leaf is covered on ([`levels`]' least-cover rule): the list's;
 /// none in a W release build that reads no list yet (its leaves on natural tiers); else refused by
 /// name.

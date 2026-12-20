@@ -464,6 +464,24 @@ fn loaded_range_tiers() -> Result<Option<&'static LoadedTiers>, String> {
     tiers_at(&FILE, RANGE_TIERS_ENV, 2)
 }
 
+/// The one-card tier file's digest (of the bytes parsed) in a build that reads it under U.
+#[cfg(feature = "canon-tiers")]
+pub(crate) fn tiers_digest() -> Result<Option<[u8; 32]>, String> {
+    if !TIER_KEY {
+        return Ok(None);
+    }
+    Ok(loaded_tiers()?.map(|l| l.digest))
+}
+
+/// [`tiers_digest`] of the range tier file.
+#[cfg(feature = "canon-tiers")]
+pub(crate) fn range_tiers_digest() -> Result<Option<[u8; 32]>, String> {
+    if !TIER_KEY {
+        return Ok(None);
+    }
+    Ok(loaded_range_tiers()?.map(|l| l.digest))
+}
+
 /// The release's tier file (`LAMBDA_DESIGNB_TIERS`), read once a process; `None` when unset.
 pub(crate) fn release_tiers() -> Result<Option<&'static TierFile>, String> {
     Ok(loaded_tiers()?.map(|l| &l.file))

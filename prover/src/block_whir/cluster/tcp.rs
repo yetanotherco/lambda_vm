@@ -12,6 +12,7 @@ use crate::lfm::{
     last_level::{LastLevel, ProofCompression},
     levels::level_rounds,
     merkle_cap::CapMux,
+    release_files::ReleaseFiles,
     whir_block::{WhirBlockPlan, group_arena_words, leaf_arena_under},
     wlfm::{LeafArtifacts, WlfmProof},
     wlfm_leg::WlfmChild,
@@ -449,6 +450,8 @@ fn unix_ms() -> u64 {
 impl Session {
     pub(crate) fn new(elf: Vec<u8>) -> Result<Self, Error> {
         let guest = SessionGuest::new(elf)?;
+        // Read here, before the first block: every connection compares them.
+        ReleaseFiles::loaded().map_err(fail)?;
         lock_block_pool();
         Ok(Self {
             guest,
@@ -1111,6 +1114,7 @@ fn start_peers(
         ));
     }
     build_id()?;
+    let release = &ReleaseFiles::loaded().map_err(wire::invalid)?;
     clock.mark("input-checked");
     on_checked(clock);
     let deadline = Instant::now() + topology.startup;
@@ -1166,6 +1170,7 @@ fn start_peers(
                                     deadline,
                                     endpoint.token.as_ref().unwrap(),
                                     &context,
+                                    release,
                                     true,
                                 )?;
                                 if session.is_some() {
@@ -4474,6 +4479,7 @@ struct WorkerListener<'a> {
     listener: TcpListener,
     token: &'a Digest32,
     context: Digest32,
+    release: ReleaseFiles,
     id: usize,
     last_rejection: Option<Instant>,
 }
@@ -4534,6 +4540,7 @@ impl<'a> WorkerListener<'a> {
             )));
         }
         check_memory_format(format)?;
+        let release = ReleaseFiles::loaded().map_err(fail)?;
         lock_block_pool();
         let profile = profile(opts, format);
         let context = match guest {
@@ -4547,6 +4554,7 @@ impl<'a> WorkerListener<'a> {
             listener,
             token,
             context,
+            release,
             id,
             last_rejection: None,
         })
@@ -4560,7 +4568,14 @@ impl<'a> WorkerListener<'a> {
     ) -> Option<Connection> {
         let result = (|| {
             stream.set_nonblocking(false)?;
-            let socket = wire::authenticate(stream, deadline, self.token, &self.context, false)?;
+            let socket = wire::authenticate(
+                stream,
+                deadline,
+                self.token,
+                &self.context,
+                &self.release,
+                false,
+            )?;
             if resident {
                 socket.session_keepalive()?;
             }
@@ -6733,6 +6748,7 @@ windows 2",
                 listener: listener.try_clone().unwrap(),
                 token,
                 context,
+                release: ReleaseFiles::default(),
                 id,
                 last_rejection: None,
             };
@@ -6842,6 +6858,7 @@ mod resident_transport_tests {
                 listener,
                 token: &TOKEN,
                 context: CONTEXT,
+                release: ReleaseFiles::default(),
                 id: 0,
                 last_rejection: None,
             },
@@ -6855,6 +6872,7 @@ mod resident_transport_tests {
             deadline,
             &TOKEN,
             &CONTEXT,
+            &ReleaseFiles::default(),
             true,
         )
         .unwrap()
@@ -7088,6 +7106,7 @@ mod repeat_tests {
             deadline,
             topology.endpoints[0].token.as_ref().unwrap(),
             &topology.context(0, &profile(opts, format)).unwrap(),
+            &ReleaseFiles::loaded().unwrap(),
             true,
         )
     }
@@ -7654,6 +7673,7 @@ mod tests {
                     deadline,
                     endpoint.token.as_ref().unwrap(),
                     &topology.context(0, &profile(&opts, &format)).unwrap(),
+                    &ReleaseFiles::loaded().unwrap(),
                     true,
                 )
                 .unwrap();
