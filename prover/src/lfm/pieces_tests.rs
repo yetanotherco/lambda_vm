@@ -3348,8 +3348,7 @@ struct UniformAlone {
     plan: WhirBlockPlan,
     f: Fixture,
     seats: Vec<Seeds>,
-    /// Every part's seats in order; part `k` takes `taken[..ends[k]]`.
-    taken: Seeds,
+    /// Each part's honest seeds' end among every part's seats in order.
     ends: Vec<usize>,
     predicted: super::pieces::PiecesPlan,
     /// The groups' bus fractions, each group emitted alone: what the tail reads.
@@ -3474,7 +3473,6 @@ fn uniform_alone_parts() -> UniformAlone {
         plan,
         f,
         seats,
-        taken,
         ends,
         predicted,
         outputs,
@@ -3499,11 +3497,11 @@ fn fresh_rows(piece: &SealedPiece) -> Vec<(u64, [u64; 4])> {
 
 /// ★ U3 (1), on the production form: a seed that points at a FRESH row (a per-instance value the
 /// builder made outside its pool) is refused by `MadeConsts::check_seeds`, which holds only the
-/// interned constants the parts made. Directly: a seed at a fresh row's address with that row's
-/// own value, owned by the part that made the row. Through the fold pass's steps on the tail
-/// emitted alone: an honest seed moved to a fresh row's address (its value kept) passes
-/// `resume_at` and `check_seats` and is refused by `check_seeds`; without that check it is not
-/// admitted with the honest columns.
+/// interned constants the parts made. The level-1 pool is closed after the release constants, all
+/// made by the opening part, so an honest tail takes no seed at all; a forged one, at a fresh
+/// row's address with that row's own value, is refused directly (owned by the part that made the
+/// row) and through the fold pass's steps on the tail emitted alone (no part made a seat for it).
+/// Moved and altered seeds, on a form that has them: `a_part_emitted_alone_from_a_wrong_seed_is_refused`.
 #[test]
 fn a_seed_at_a_fresh_rows_address_is_refused_on_the_uniform_form() {
     let u = uniform_alone_parts();
@@ -3512,30 +3510,21 @@ fn a_seed_at_a_fresh_rows_address_is_refused_on_the_uniform_form() {
     for (p, piece) in u.alone.iter().enumerate().take(k) {
         made.add(p, &super::pieces::made_of(piece))
             .expect("the honest parts make each constant once");
+        assert!(
+            p == 0 || super::pieces::made_of(piece).is_empty(),
+            "part {p} makes a pooled constant after the opening part's release constants"
+        );
     }
-    let seeds = u.taken[..u.ends[k]].to_vec();
-    assert!(
-        !seeds.is_empty(),
-        "the uniform form still seeds the tail (values outside the release list)"
-    );
-    for (owner, range) in u.ends[..=k].windows(2).enumerate() {
-        made.check_seeds(owner, &seeds[range[0]..range[1]])
-            .unwrap_or_else(|r| panic!("part {owner}'s honest seeds: {}", r.text()));
-    }
+    assert_eq!(u.ends[k], 0, "the closed pool leaves the tail no seed");
     // A fresh row of a part before the tail.
     let (fresh_part, fresh_addr, fresh_value) = u.alone[..k]
         .iter()
         .enumerate()
         .find_map(|(p, piece)| fresh_rows(piece).first().map(|&(a, v)| (p, a, v)))
         .expect("a fresh row before the tail (the uniform form)");
-    println!(
-        "U3 SEED fresh row at {fresh_addr} (part {fresh_part} of {}), {} seeds",
-        u.alone.len(),
-        seeds.len()
-    );
-    // Directly: the row's own address and value, as if the row were a seed.
+    let forged = [(fresh_value, fresh_addr)];
     let why = made
-        .check_seeds(fresh_part, &[(fresh_value, fresh_addr)])
+        .check_seeds(fresh_part, &forged)
         .expect_err("a seed at a fresh row's address")
         .text();
     assert!(
@@ -3543,49 +3532,15 @@ fn a_seed_at_a_fresh_rows_address_is_refused_on_the_uniform_form() {
             && why.contains("made there: None"),
         "{why}"
     );
-    // Through the fold pass's steps: an honest seed the tail reads (else the first) moved to the
-    // fresh row's address.
     let points = points_for(&u.f.num_vars, &u.f.counts, 19);
     let frame = u.f.frame(&points);
     let honest = u
-        .tail_from(&seeds, &made, true, &frame)
-        .expect("the honest seeds are admitted");
-    assert_eq!(honest, u.f.whole(&points), "the honest seeds' columns");
-    let read_by_tail = |a: u64| u.alone[k].outside.iter().any(|&(r, _)| r == a);
-    let j = seeds
-        .iter()
-        .position(|&(_, a)| read_by_tail(a))
-        .unwrap_or(0);
-    let mut moved = seeds.clone();
-    moved[j].1 = fresh_addr;
-    match u.tail_from(&moved, &made, true, &frame) {
-        Ok(_) => panic!("a seed moved to a fresh row's address: ACCEPTED"),
-        Err(why) => {
-            println!("U3 SEED a seed moved to a fresh row's address: refused by {why}");
-            assert!(
-                why.starts_with("check_seeds: ")
-                    && why.contains("did not match the constant made there by part")
-                    && why.contains("made there: None"),
-                "refused by check_seeds: {why}"
-            );
-        }
-    }
-    let unchecked = u.tail_from(&moved, &made, false, &frame);
-    println!(
-        "U3 SEED without check_seeds (seed {j} read by the tail: {}): {}",
-        read_by_tail(seeds[j].1),
-        match &unchecked {
-            Ok(sums) if *sums == honest => "admitted with the honest columns".to_string(),
-            Ok(_) => "admitted with other columns".to_string(),
-            Err(why) => format!("refused by {why}"),
-        }
-    );
-    if read_by_tail(seeds[j].1) {
-        assert_ne!(
-            unchecked.ok(),
-            Some(honest),
-            "a seed the tail reads, moved: not the honest program"
-        );
+        .tail_from(&[], &made, true, &frame)
+        .expect("the honest tail is admitted");
+    assert_eq!(honest, u.f.whole(&points), "the honest tail's columns");
+    match u.tail_from(&forged, &made, true, &frame) {
+        Ok(_) => panic!("a seed at a fresh row's address: ACCEPTED"),
+        Err(why) => assert_eq!(why, "check_seeds: 1 seeds for 0 seats"),
     }
 }
 
