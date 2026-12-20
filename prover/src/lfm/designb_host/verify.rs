@@ -1371,6 +1371,14 @@ fn place(p: Page, tabs: &[(u64, u64)], out: &mut [Vec<Page>]) -> Result<(), Stri
     place(b, tabs, out)
 }
 
+/// fpwexp (test only): the last [`level1_values`] call's tables, its digested tables and their
+/// points (the proof's own), for the hybrid layout harness.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(crate) static L1_SEEN: std::sync::Mutex<
+    Option<(Vec<TableRows>, Vec<(usize, u8, usize)>, Vec<Vec<FEE>>)>,
+> = std::sync::Mutex::new(None);
+
 /// Seconds of each stage of [`level1_values`] (a report).
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct Stamps {
@@ -1904,6 +1912,11 @@ pub(crate) fn level1_values(
             trows.len(),
             a.counts.len()
         ));
+    }
+    #[cfg(test)]
+    {
+        *L1_SEEN.lock().expect("the capture") =
+            Some((trows.clone(), tables.to_vec(), points.to_vec()));
     }
     let mut point_of: Vec<Option<usize>> = vec![None; trows.len()];
     for (k, &(t, nv, count)) in tables.iter().enumerate() {

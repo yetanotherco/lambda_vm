@@ -56,9 +56,12 @@ argue.rs: pub fn emit_claim_statements<B: KcBuild, U: BusIn<B::LitExt>>(
 argue.rs: pub fn weave<E: Copy, K: Iterator<Item = Option<Source>> + Clone>(
 argue.rs: pub fn emit_table_term<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::LitExt> + Copy>(
 argue.rs: pub fn emit_table_term_at_with<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::LitExt> + Copy>(
+argue.rs: pub fn put_table_key<L: Copy, I: TableIn<L>>(
+argue.rs: pub fn put_bus_key<L: Copy, U: BusIn<L>>(
 argue.rs: pub fn emit_direct_columns<B: KcBuild>(
 argue.rs: pub const REDUCE_DEGREE: usize = 2;
 argue.rs: pub fn emit_claim_reduce<B: KcBuild, T: Transcript<B>>(
+argue.rs: pub fn emit_xi_rounds<B: KcBuild, T: Transcript<B>>(
 argue.rs: pub fn emit_argue_rest<
 argue.rs: pub struct Walk<E> {
 argue.rs: pub outputs: Vec<(E, E)>,
@@ -175,6 +178,7 @@ bus.rs: pub tail: Tail<L>,
 bus.rs: pub trait AffineIn<L> {
 bus.rs: fn terms(&self) -> impl Iterator<Item = Term<L>>;
 bus.rs: fn tail(&self) -> Tail<L>;
+bus.rs: pub fn put_affine_key<L: Copy, A: AffineIn<L>>(
 bus.rs: pub fn emit_affine<B: KcBuild, A: AffineIn<B::LitExt>>(
 bus.rs: pub fn emit_interaction<B: KcBuild, A: AffineIn<B::LitExt>>(
 bus.rs: pub fn emit_eq_evals<B: KcBuild>(b: &mut B, point: &[B::Ext]) -> Vec<B::Ext> {
@@ -350,6 +354,7 @@ lib.rs: pub mod fold;
 lib.rs: pub mod hint;
 lib.rs: pub mod ladder;
 lib.rs: pub mod open;
+lib.rs: pub mod piece;
 lib.rs: pub mod poly;
 lib.rs: pub mod pre;
 lib.rs: pub mod stacked;
@@ -412,6 +417,7 @@ lib.rs: fn mux(&mut self, bit: Self::Bit, l: Self::Cell, r: Self::Cell) -> Self:
 lib.rs: fn bit_dec(&mut self, x: Self::Felt, n: usize) -> Vec<Self::Bit>;
 lib.rs: fn enter(&mut self, label: &'static str);
 lib.rs: fn leave(&mut self, label: &'static str);
+lib.rs: fn piece<O: piece::PieceOut<Self>>(
 open.rs: pub type RootLanes<F> = [[F; 4]; 2];
 open.rs: pub enum BlockValues<'a, B: KcBuild> {
 open.rs: pub fn len(&self) -> usize {
@@ -441,9 +447,42 @@ open.rs: pub fn authenticate(
 open.rs: pub fn height(&self) -> usize {
 open.rs: pub fn verify_path(
 open.rs: pub enum TreeAuth<B: KcBuild> {
+open.rs: pub fn put_ports(&self, w: &mut crate::piece::Wires<B>) {
 open.rs: pub fn cap_height(&self) -> usize {
 open.rs: pub fn verify_opening(
 open.rs: pub fn verify_joint_opening(
+piece.rs: pub struct PieceKey<L, E> {
+piece.rs: pub label: &'static str,
+piece.rs: pub words: Vec<u64>,
+piece.rs: pub lits: Vec<ConstUse<L>>,
+piece.rs: pub elits: Vec<ConstUse<E>>,
+piece.rs: pub struct Wires<B: KcBuild> {
+piece.rs: pub felts: Vec<B::Felt>,
+piece.rs: pub exts: Vec<B::Ext>,
+piece.rs: pub bits: Vec<B::Bit>,
+piece.rs: pub cells: Vec<B::Cell>,
+piece.rs: pub caps: Vec<B::CapTable>,
+piece.rs: pub shape: Vec<u64>,
+piece.rs: pub type Ports<B> = Wires<B>;
+piece.rs: pub fn new() -> Self {
+piece.rs: pub fn clear(&mut self) {
+piece.rs: pub fn felt_run(&mut self, xs: &[B::Felt]) {
+piece.rs: pub fn ext_run(&mut self, xs: &[B::Ext]) {
+piece.rs: pub fn bit_run(&mut self, xs: &[B::Bit]) {
+piece.rs: pub fn cell_run(&mut self, xs: &[B::Cell]) {
+piece.rs: pub fn digest_run(&mut self, xs: &[B::Digest]) {
+piece.rs: pub fn cap(&mut self, t: B::CapTable) {
+piece.rs: pub fn tag(&mut self, w: u64) {
+piece.rs: pub fn take_tag(&mut self) -> u64 {
+piece.rs: pub fn take_felt(&mut self) -> B::Felt {
+piece.rs: pub fn take_ext(&mut self) -> B::Ext {
+piece.rs: pub fn take_bit(&mut self) -> B::Bit {
+piece.rs: pub fn take_cell(&mut self) -> B::Cell {
+piece.rs: pub trait PieceOut<B: KcBuild>: Sized {
+piece.rs: fn put(&self, w: &mut Wires<B>);
+piece.rs: fn take(w: &mut Wires<B>) -> Self;
+piece.rs: pub struct OutExt<E>(pub E);
+piece.rs: pub struct OutFelt<F>(pub F);
 poly.rs: pub fn emit_challenge_powers<B: KcBuild>(b: &mut B, gamma: B::Ext, count: usize) -> Vec<B::Ext> {
 poly.rs: pub fn emit_eq_eval<B: KcBuild>(b: &mut B, r: &[B::Ext], x: &[B::Ext]) -> B::Ext {
 poly.rs: pub fn emit_newton_step<B: KcBuild>(b: &mut B, r: B::Ext, j: usize) -> B::Ext {
@@ -499,7 +538,7 @@ tr.rs: fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
 tr.rs: fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
 tr.rs: fn state_digest_wide(&mut self, b: &mut B) -> B::Digest;
 tr.rs: fn absorb_state(&mut self, b: &mut B, state: &B::Digest);
-tr.rs: type State: Clone;
+tr.rs: type State: Clone + crate::piece::PieceOut<B>;
 tr.rs: fn squeezed(&self) -> Self::State;
 tr.rs: fn resumed(state: Self::State) -> Self
 tr.rs: fn mux_state(b: &mut B, bit: B::Bit, old: &Self::State, new: &Self::State) -> Self::State

@@ -30,6 +30,7 @@ pub mod fold;
 pub mod hint;
 pub mod ladder;
 pub mod open;
+pub mod piece;
 pub mod poly;
 pub mod pre;
 pub mod stacked;
@@ -194,4 +195,15 @@ pub trait KcBuild {
     fn enter(&mut self, label: &'static str);
     /// Leave the scope `label` (the innermost one entered).
     fn leave(&mut self, label: &'static str);
+    /// A pinned piece ([`piece`]): `body` run on `ports`, or replayed from the template a run of
+    /// the same key and port pattern recorded, its out-wires rebuilt as `O`. `body` reads no wire
+    /// but its ports (the builder's recorder refuses a template that does).
+    fn piece<O: piece::PieceOut<Self>>(
+        &mut self,
+        key: &piece::PieceKey<Self::LitFelt, Self::LitExt>,
+        ports: &piece::Ports<Self>,
+        body: impl FnOnce(&mut Self, &piece::Ports<Self>) -> O,
+    ) -> O
+    where
+        Self: Sized;
 }
