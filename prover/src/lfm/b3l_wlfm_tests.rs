@@ -119,6 +119,7 @@ pub(super) fn honest_with_the_sink() -> LfmProgram {
 /// column, and the round rows carry `(1, k + 1, r)`.
 #[test]
 fn the_lean_prefixes_are_the_programs() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = honest();
     let mut filled = execute_and_fill(&program, &[], HASHER).expect("executes");
     let t = filled.b3l_mut().expect("lean tables");
@@ -147,6 +148,7 @@ fn the_lean_prefixes_are_the_programs() {
 /// chunks and blocks, with lane and felt blocks, IV and chained rows.
 #[test]
 fn the_direct_narrow_fill_is_the_wide_fill() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::{B3lHold, build_b3l_traces_held};
     // 700 compressions: 4,900 round rows, two round chunks under the tail
     // rule (2^12, then the 804 left folded into 2^10).
@@ -237,6 +239,7 @@ fn the_direct_narrow_fill_is_the_wide_fill() {
 /// shapes `of` and `of_program` are its chunks, family by family.
 #[test]
 fn every_lean_family_is_cut_by_the_one_function() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::{CHUNK_LOG, LeanFamily, MIN_CHUNK_LOG, MUX_CHUNK_LOG, TAIL_LOG};
     use super::blake3_lean::chunk_rows_tail;
     for family in LeanFamily::ALL {

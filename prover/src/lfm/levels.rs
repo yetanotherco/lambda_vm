@@ -2523,6 +2523,9 @@ pub(crate) fn forged_for_test(program: LfmProgram) -> LfmProgram {
         arena_schema: program.arena_schema.clone(),
         public_len: program.public_len,
     })
+    // The lean tables' cut is the program's maker's, so part of its shape.
+    .with_greedy_lean_tail(program.greedy_lean_tail)
+    .with_lean_tail(program.lean_tail)
 }
 
 /// Level 1's admission validator over `program`: its five checks in series,

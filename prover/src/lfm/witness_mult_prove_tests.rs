@@ -106,6 +106,7 @@ fn forge_public(exec: &mut LfmExecution, k: usize, w: LfmWord) {
 /// send counts: the control every forgery departs from.
 #[test]
 fn witness_mult_round_trip() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let program = program();
     super::validator::check_witness_mult(&program).expect("the sink and one send slot an address");
@@ -120,6 +121,7 @@ fn witness_mult_round_trip() {
 /// to zero: each leaves its token unbalanced and is refused.
 #[test]
 fn a_wrong_count_is_refused() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let honest = program();
     let build = build(&honest);
@@ -146,6 +148,7 @@ fn a_wrong_count_is_refused() {
 /// the padding row's address and value being the program's (only the counts are free).
 #[test]
 fn a_read_with_no_write_is_refused() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let honest = program();
     let build = build(&honest);
@@ -183,6 +186,7 @@ fn a_read_with_no_write_is_refused() {
 /// reaches address 0 balances only against other sends there.
 #[test]
 fn a_padding_rows_send_to_the_sink_does_no_harm() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let honest = program();
     let build = build(&honest);
@@ -263,6 +267,7 @@ fn self_cancel(drop_gate: bool) -> Option<WlfmProof> {
 /// on), the forged word is accepted as public word 0.
 #[test]
 fn the_lanes_self_cancel_is_refused_and_its_gate_is_load_bearing() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     assert!(
         self_cancel(false).is_none(),
@@ -280,6 +285,7 @@ fn the_lanes_self_cancel_is_refused_and_its_gate_is_load_bearing() {
 /// forged at once neither. Not a proof: the values are the host's own at seeded points.
 #[test]
 fn the_digest_refuses_a_forged_pinned_column_and_leaves_the_free_counts_out() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::wlfm::{
         DigestedTable, StackPlace, check_digested, derive_digest_words, digest_of_values,
         digest_words, digested_columns, digested_columns_digest, evaluate_columns_at, prepare_wlfm,

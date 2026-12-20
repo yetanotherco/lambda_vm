@@ -122,6 +122,7 @@ fn the_chip_records_are_on_by_default() {
 /// (`p − 1`), a zero, and nonzero `GINV`s.
 #[test]
 fn chip_records_host_fill_is_chip_trace() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _cut = test_format::set_chunk_log(3);
     let program = every_chip(37, 77);
     let mut built = build(&program);
