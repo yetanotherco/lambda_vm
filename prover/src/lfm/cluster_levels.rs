@@ -828,17 +828,26 @@ pub(crate) fn prepare_range_leaf(
     // A BLAKE2b-320 build pages no leaf: the earlier preparation, emission order.
     #[cfg(feature = "blake2b-320")]
     return prepare_range_leaf_undeferred(plan, leaf, clock, pieces);
+    // Layout v3: the leaf's cuts made beside its emission and handed to its page order.
     #[cfg(not(feature = "blake2b-320"))]
-    prepare_range_leaf_paged(plan, leaf, clock, pieces)
+    std::thread::scope(|scope| {
+        let cuts = scope.spawn(move || super::designb_host::v3_range_cuts(plan, leaf));
+        let cuts = move || {
+            cuts.join()
+                .map_err(|_| format!("range leaf {leaf}: the cut thread stopped: refused"))?
+        };
+        prepare_range_leaf_paged(plan, leaf, clock, pieces, cuts)
+    })
 }
 
-/// [`prepare_range_leaf`], paged (design B).
+/// [`prepare_range_leaf`], paged (design B) by the cuts `cuts` waits for (layout v3).
 #[cfg(not(feature = "blake2b-320"))]
 fn prepare_range_leaf_paged(
     plan: &WhirBlockPlan,
     leaf: usize,
     clock: Clock,
     pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+    cuts: impl FnOnce() -> Result<Option<super::designb_host::V3Cuts>, String> + Send,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
     let (program, marks, census) = range_leaf_program_deferred(plan, leaf, clock)?;
     let rounds = level_rounds(plan);
@@ -849,15 +858,17 @@ fn prepare_range_leaf_paged(
         let program = &program;
         let paged = &paged;
         let census = &census;
-        let prebuild =
-            scope.spawn(move || -> Result<WlfmPrebuild, String> {
-                let t = Instant::now();
-                let made = super::designb_host::order_fast(
-                    &program.instrs,
-                    census,
-                    program.num_addrs,
-                    None,
-                )
+        let prebuild = scope.spawn(move || -> Result<WlfmPrebuild, String> {
+            let t = Instant::now();
+            let made = cuts()
+                .and_then(|cuts| {
+                    super::designb_host::order_fast(
+                        &program.instrs,
+                        census,
+                        program.num_addrs,
+                        cuts,
+                    )
+                })
                 .map(|order| super::designb_host::paged_copy(program, order))
                 .map_err(|e| format!("paged range leaf {leaf}: {e}"))
                 .and_then(|p| {
@@ -866,30 +877,30 @@ fn prepare_range_leaf_paged(
                     levels::publish_canon_tier(&p, rounds, (format.stop, 1), format.last, bound)?;
                     Ok(p)
                 });
-                let secs = t.elapsed().as_secs_f64();
-                let _ = paged.set(made);
-                clock.mark("leaf-paged-done");
-                eprintln!("PAGED LEAF {leaf}: order + paged copy {secs:.3}s beside the execution");
-                let paged_program = wait_paged(paged)?;
-                let validator = levels::spawn_validation(scope, paged_program);
-                let pre = levels::prepare_level_program(
-                    paged_program,
-                    rounds,
-                    (format.stop, 1),
-                    format.last,
-                    bound,
-                )
-                .and_then(|mut pre| {
-                    hold_prefixes_in_prebuild(&mut pre)?;
-                    Ok(pre)
-                });
-                if pre.is_ok() {
-                    clock.mark("leaf-prebuild-done");
-                }
-                levels::joined_validation(validator)?;
-                clock.mark("leaf-validate-done");
-                pre
+            let secs = t.elapsed().as_secs_f64();
+            let _ = paged.set(made);
+            clock.mark("leaf-paged-done");
+            eprintln!("PAGED LEAF {leaf}: order + paged copy {secs:.3}s beside the execution");
+            let paged_program = wait_paged(paged)?;
+            let validator = levels::spawn_validation(scope, paged_program);
+            let pre = levels::prepare_level_program(
+                paged_program,
+                rounds,
+                (format.stop, 1),
+                format.last,
+                bound,
+            )
+            .and_then(|mut pre| {
+                hold_prefixes_in_prebuild(&mut pre)?;
+                Ok(pre)
             });
+            if pre.is_ok() {
+                clock.mark("leaf-prebuild-done");
+            }
+            levels::joined_validation(validator)?;
+            clock.mark("leaf-validate-done");
+            pre
+        });
         let witness = fill_range_leaf_deferred(program, paged, &marks, clock, pieces);
         let pre = prebuild
             .join()
@@ -965,6 +976,26 @@ pub(crate) fn range_leaf_program_paged(
     made
 }
 
+/// Range leaf `leaf`'s level from its whole program, every body emitted, paged as the prover pages it.
+#[cfg(not(feature = "blake2b-320"))]
+fn paged_leaf_level(plan: &WhirBlockPlan, leaf: usize, bound: Commitment) -> Result<Level, String> {
+    let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
+    let cuts = super::designb_host::v3_range_cuts(plan, leaf)?;
+    let order = super::designb_host::order_fast(&program.instrs, &census, program.num_addrs, cuts)
+        .map_err(|e| format!("paged range leaf {leaf}: {e}"))?;
+    let mut program = super::designb_host::paged_copy(&program, order);
+    program.page = None;
+    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+    levels::build_level_bound(
+        program,
+        level_rounds(plan),
+        true,
+        (LevelStop::DEFAULT, 1),
+        LastLevel::pinned(),
+        Some(bound),
+    )
+}
+
 #[cfg(not(feature = "blake2b-320"))]
 /// PoC: range leaf `leaf`'s columns digest at `points` from its WHOLE program, paged as the
 /// prover pages it ([`range_leaf_program_paged`]).
@@ -975,20 +1006,7 @@ fn paged_leaf_digest(
     points: &[Vec<crate::tables::types::FEE>],
 ) -> Result<Vec<super::LfmWord>, String> {
     let t = Instant::now();
-    let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
-    let order = super::designb_host::order_fast(&program.instrs, &census, program.num_addrs, None)
-        .map_err(|e| format!("paged range leaf {leaf}: {e}"))?;
-    let mut program = super::designb_host::paged_copy(&program, order);
-    program.page = None;
-    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
-    let level = levels::build_level_bound(
-        program,
-        level_rounds(plan),
-        true,
-        (LevelStop::DEFAULT, 1),
-        LastLevel::pinned(),
-        Some(bound),
-    )?;
+    let level = paged_leaf_level(plan, leaf, bound)?;
     let words = super::wlfm::derive_digest_words(&level.build.artifacts, points);
     eprintln!(
         "PAGED LEAF {leaf} VERIFY: whole paged leaf derived in {:.3}s",
@@ -1029,6 +1047,13 @@ fn range_leaf_from_keyed(
         tables,
         points,
     )?;
+    // Diagnostic (`DBV_CROSS=1`), as level 1's on one card: the digested columns against the
+    // leaf's whole paged program.
+    if std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") {
+        let whole = paged_leaf_level(plan, leaf, cluster_bounds(plan)?.leaves[leaf])?;
+        let name = format!("range leaf {leaf}");
+        levels::cross_check_tables(&name, &whole.build.artifacts, tables, points, &values)?;
+    }
     let words = super::wlfm::digest_of_values(artifacts, tables, points, &values)?;
     eprintln!(
         "DBV LEAF {leaf} VERIFY: range leaf from the release key in {:.3}s (schedule \
@@ -1254,12 +1279,16 @@ pub(crate) fn prove_leaf_with_artifacts(
     built: impl FnOnce(&WlfmChild) -> Result<(), String>,
     pieces: LeafSink<'_>,
 ) -> Result<(WlfmChild, WlfmProof), String> {
-    pre.prove(leaf, clock, |level| {
+    let proved = pre.prove(leaf, clock, |level| {
         let child = leaf_child(plan, &level.build);
         built(&child)?;
         let proof = arena.prove_in_pieces(level, &child, clock, pieces)?;
         Ok((child, proof))
-    })
+    })?;
+    // Layout v3: no leaf's proof is done before its program passed the full leaf check.
+    #[cfg(not(feature = "blake2b-320"))]
+    super::designb_host::join_v3_checks()?;
+    Ok(proved)
 }
 
 #[cfg(test)]

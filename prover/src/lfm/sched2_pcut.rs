@@ -66,13 +66,14 @@ pub(crate) struct PCut {
     pub(crate) stats: Vec<[u64; 9]>,
 }
 
-/// Group `g` emitted after the front with its scope marks and the chain probes' steps, cut into
+/// Group `g` of program `of` emitted after the front with its scope marks and the chain probes' steps, cut into
 /// leaves as the walk cuts it, each leaf given to its outermost piece span. `live`: the spans are
 /// the builder's itemized piece calls (each its exact key) and the hint calls; else (the oracle
 /// cut, test builds only: it needs the chain probes' steps) every scope instance of a piece label
 /// and the query bodies. `marks`: the builder marks layout v3's boundary calls.
 pub(crate) fn piece_cut(
     plan: &WhirBlockPlan,
+    of: PartsOf,
     table: &'static ShapeTable,
     g: usize,
     labels: &[&str],
@@ -87,7 +88,7 @@ pub(crate) fn piece_cut(
     SHAPES.with(|s| s.set(Some(table)));
     let mut b = plan.closed_block_builder();
     let mut at = 0u32;
-    let fr = plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+    let fr = plan.s2_emit_front_of(of, &mut b, &mut at)?;
     let _ = b.seal();
     let first = b.next_addr();
     b.resume_at(first, 0, &[])?;
@@ -547,19 +548,20 @@ pub(crate) fn cuts_digest<'a>(
 }
 
 /// The prover's layout v3 cuts (made beside level 1's emission): per F / W / P group of the
-/// closed program, emitted on its own builder after the front as the verifier's walk emits it,
+/// program `of`, emitted on its own builder after the front as the verifier's walk emits it,
 /// under the pinned release's cut library, its leaf count and [`live_cut`]; `None` for every
 /// other group. Groups on `workers` threads of their own (the census hooks are thread-local). Any
 /// group's failure is fatal. Returns the cuts and the stage's wall ms.
 pub(crate) fn closed_cuts_v3(
     plan: &WhirBlockPlan,
+    of: PartsOf,
     table: &'static ShapeTable,
     rel: &'static PieceRelease,
     workers: usize,
 ) -> Result<(RawCuts, f64), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let t = Instant::now();
-    let groups = plan.s2_groups_of(PartsOf::Closed)?;
+    let groups = plan.s2_groups_of(of)?;
     let classes = plan.group_classes_of(&groups);
     let next = AtomicUsize::new(0);
     let out: std::sync::Mutex<Vec<Result<Option<(usize, Vec<super::items::V3Call>)>, String>>> =
@@ -575,7 +577,7 @@ pub(crate) fn closed_cuts_v3(
                     if !matches!(classes[u], 'F' | 'W' | 'P') {
                         continue;
                     }
-                    let r = group_cut_v3(plan, table, groups[u], rel).map(Some);
+                    let r = group_cut_v3(plan, of, table, groups[u], rel).map(Some);
                     out.lock().unwrap()[u] = r;
                 }
             });
@@ -592,6 +594,7 @@ pub(crate) fn closed_cuts_v3(
 /// One group's [`closed_cuts_v3`] entry: its leaf count and calls.
 fn group_cut_v3(
     plan: &WhirBlockPlan,
+    of: PartsOf,
     table: &'static ShapeTable,
     g: usize,
     rel: &'static PieceRelease,
@@ -601,7 +604,7 @@ fn group_cut_v3(
     let run = || -> Result<(usize, Vec<super::items::V3Call>), String> {
         let mut b = plan.closed_block_builder();
         let mut at = 0u32;
-        let fr = plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+        let fr = plan.s2_emit_front_of(of, &mut b, &mut at)?;
         let _ = b.seal();
         let first = b.next_addr();
         b.resume_at(first, 0, &[])?;

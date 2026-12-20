@@ -1543,6 +1543,7 @@ pub(crate) fn first_item_difference(a: &V3, b: &V3) -> Option<usize> {
 /// Returns the items and a line of stage timings.
 pub(crate) fn verifier_v3(
     plan: &WhirBlockPlan,
+    of: PartsOf,
     table: &'static ShapeTable,
     v2: &units::V2,
     rom: &RomMap,
@@ -1556,7 +1557,7 @@ pub(crate) fn verifier_v3(
     // whose ADMITTED record is that macro record (the same `Arc`, the walk's memo) is built
     // directly from it, no leaf expanded ([`super::kcclose::direct_fit`]).
     let t = Instant::now();
-    let kc = super::kcclose::kc_groups(plan)?;
+    let kc = super::kcclose::kc_groups(plan, of)?;
     if kc.len() != parts.keys.len() || kc.len() != parts.groups.len() {
         return Err("layout v3: the walk's keys are not its groups'".into());
     }
@@ -1649,7 +1650,7 @@ pub(crate) fn verifier_v3(
     );
     let full_check = full_check();
     let cross = if full_check && let Some(rel) = super::super::super::kc_bundle::release_pieces()? {
-        let (prover, ms) = super::pcut::closed_cuts_v3(plan, table, rel, workers)?;
+        let (prover, ms) = super::pcut::closed_cuts_v3(plan, of, table, rel, workers)?;
         if prover.len() != raw.len() {
             return Err(format!(
                 "layout v3: the prover's cuts cover {} groups, the walk's {}: refused",

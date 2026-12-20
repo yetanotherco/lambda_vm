@@ -887,11 +887,11 @@ pub(crate) fn closed_lib() -> Result<Option<&'static ClosedLib>, String> {
     .map_err(Clone::clone)
 }
 
-/// Per group of the closed program (plan order): a K or C group's key without the release
+/// Per group of program `of` (plan order): a K or C group's key without the release
 /// prologue's digest ([`WhirBlockPlan::s2_group_key`]); `None` for every other group. The prover
 /// completes it with its program's prologue digest ([`full_keys`]).
-pub(crate) fn kc_keys(plan: &WhirBlockPlan) -> Result<Vec<Option<String>>, String> {
-    let groups = plan.s2_groups_of(PartsOf::Closed)?;
+pub(crate) fn kc_keys(plan: &WhirBlockPlan, of: PartsOf) -> Result<Vec<Option<String>>, String> {
+    let groups = plan.s2_groups_of(of)?;
     let classes = plan.group_classes_of(&groups);
     groups
         .par_iter()
@@ -914,6 +914,7 @@ pub(crate) fn closed_of<K: AsRef<str>>(
     let Some(lib) = closed_lib()? else {
         return Ok(vec![None; keys.len()]);
     };
+    let _own = super::items::full_check().then(full_walk_alone);
     let of = |k: &Option<K>| k.as_ref().map(|k| k.as_ref().to_string());
     let distinct: std::collections::BTreeSet<String> = keys.iter().filter_map(of).collect();
     let made = distinct
@@ -926,6 +927,15 @@ pub(crate) fn closed_of<K: AsRef<str>>(
         .collect())
 }
 
+/// The full check's second walk shows it closed no record by the library's counter
+/// ([`super::full_emission`]); a two-card block's leaves are checked beside each other, so while one
+/// walks in full no other closes a record. Held by that walk and, under the full check, by
+/// [`closed_of`].
+pub(super) fn full_walk_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The full keys of [`kc_keys`] under the release prologue digest `rel` ([`super::release_rel`]).
 pub(crate) fn full_keys(keys: &[Option<String>], rel: u128) -> Vec<Option<String>> {
     keys.iter()
@@ -933,9 +943,9 @@ pub(crate) fn full_keys(keys: &[Option<String>], rel: u128) -> Vec<Option<String
         .collect()
 }
 
-/// Per group of the closed program: whether it is a K or C group.
-pub(crate) fn kc_groups(plan: &WhirBlockPlan) -> Result<Vec<bool>, String> {
-    let groups = plan.s2_groups_of(PartsOf::Closed)?;
+/// Per group of program `of`: whether it is a K or C group.
+pub(crate) fn kc_groups(plan: &WhirBlockPlan, of: PartsOf) -> Result<Vec<bool>, String> {
+    let groups = plan.s2_groups_of(of)?;
     Ok(plan
         .group_classes_of(&groups)
         .iter()

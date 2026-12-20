@@ -299,14 +299,15 @@ fn fpwexp_census() {
                     capture: false,
                     kc: Default::default(),
                 };
-                prec::closed_walk(&ctx, &plan).expect("the walk")
+                prec::closed_walk(&ctx, &plan, PartsOf::Closed).expect("the walk")
             });
             let (mut n, mut nh, mut units, mut uncut) = (0usize, 0usize, 0usize, 0usize);
             for (u, (&g, &c)) in groups.iter().zip(&classes).enumerate() {
                 if !matches!(c, 'F' | 'W' | 'P') {
                     continue;
                 }
-                let Ok(pc) = piece_cut(&plan, table, g, PIECE_LABELS, true, false) else {
+                let Ok(pc) = piece_cut(&plan, PartsOf::Closed, table, g, PIECE_LABELS, true, false)
+                else {
                     continue;
                 };
                 units += 1;
@@ -988,7 +989,15 @@ pub(super) fn hybrid(
                 continue;
             }
             let fl = &flats[u + 1];
-            let pc = match piece_cut(plan, table, groups[u], PIECE_LABELS, live, false) {
+            let pc = match piece_cut(
+                plan,
+                PartsOf::Closed,
+                table,
+                groups[u],
+                PIECE_LABELS,
+                live,
+                false,
+            ) {
                 Ok(pc) => pc,
                 Err(e) => {
                     println!("KC {block} PIECE: unit {u} ({cls}) cut failed: {e}: greedy items");
@@ -1006,8 +1015,16 @@ pub(super) fn hybrid(
                 continue;
             }
             if v3 {
-                let pc3 = piece_cut(plan, table, groups[u], PIECE_LABELS, true, true)
-                    .expect("the v3 cut");
+                let pc3 = piece_cut(
+                    plan,
+                    PartsOf::Closed,
+                    table,
+                    groups[u],
+                    PIECE_LABELS,
+                    true,
+                    true,
+                )
+                .expect("the v3 cut");
                 let n = pc.instrs;
                 let mut want: std::collections::BTreeSet<usize> =
                     pc.leaves.iter().map(|l| l.0).collect();
@@ -1916,7 +1933,7 @@ fn piece_train(
             continue;
         }
         let fl = &flats[u + 1];
-        let pc = match piece_cut(plan, table, g, PIECE_LABELS, true, false) {
+        let pc = match piece_cut(plan, PartsOf::Closed, table, g, PIECE_LABELS, true, false) {
             Ok(pc) if pc.leaves.len() == fl.len() => pc,
             _ => {
                 skipped += 1;

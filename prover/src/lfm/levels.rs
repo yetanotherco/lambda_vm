@@ -5551,7 +5551,19 @@ fn cross_check_level1(
         last_level,
         Some(*plan.id()),
     )?;
-    let a = &level.build.artifacts;
+    cross_check_tables("level 1", &level.build.artifacts, tables, points, mine)
+}
+
+/// [`cross_check_level1`]'s comparison, also a two-card range leaf's: `a` the artifacts of program
+/// `name` built whole, `mine` the values the verifier computed.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn cross_check_tables(
+    name: &str,
+    a: &WlfmArtifacts,
+    tables: &[(usize, u8, usize)],
+    points: &[Vec<crate::tables::types::FEE>],
+    mine: &[Vec<crate::tables::types::FEE>],
+) -> Result<(), String> {
     // The columns the verifier computes: the digest's own rule (under witness multiplicities a
     // table's send counts are the prover's witness and leave the digest, `digested_columns`).
     let airs = a.airs();
@@ -5570,18 +5582,18 @@ fn cross_check_level1(
         if !cols.is_empty() {
             bad += 1;
             if bad <= 12 {
-                eprintln!("DBV CROSS: table {t} columns differ: {cols:?}");
+                eprintln!("DBV CROSS: {name} table {t} columns differ: {cols:?}");
             }
         }
     }
     eprintln!(
         "DBV CROSS: {bad} of {} tables differ in the columns the verifier computes ({free_differ} \
-         witness multiplicity columns, out of the digest, differ)",
+         witness multiplicity columns, out of the digest, differ) ({name})",
         tables.len()
     );
     if bad > 0 {
         return Err(format!(
-            "design B verify: level 1 from the key and the paged program differ in {bad} of {} \
+            "design B verify: {name} from the key and the paged program differ in {bad} of {} \
              tables",
             tables.len()
         ));

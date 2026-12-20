@@ -2572,7 +2572,7 @@ pub(crate) fn order_fast(
     Ok(order)
 }
 
-/// Layout v3's cuts the prover pages the closed program's level 1 by: per plan group its cut
+/// Layout v3's cuts the prover pages a level 1 program by: per group of the program its cut
 /// ([`sched2::pcut::closed_cuts_v3`]) and a K / C group's key without the release prologue's
 /// digest ([`sched2::kcclose::kc_keys`]; its release macro's closed items, [`sched2::kcclose`]).
 #[cfg(feature = "designb-v3")]
@@ -2580,17 +2580,20 @@ pub(crate) type V3Cuts = (sched2::pcut::RawCuts, Vec<Option<String>>);
 #[cfg(not(feature = "designb-v3"))]
 pub(crate) type V3Cuts = ();
 
-/// Layout v3's cuts of the closed program `plan` under the pinned K / C bundle's piece library
+/// Layout v3's cuts of program `of` of `plan` under the pinned K / C bundle's piece library
 /// (section (d); none: every group glue), each F / W / P group cut as the verifier's walk cuts it
 /// ([`sched2::pcut::closed_cuts_v3`]), made beside level 1's emission.
 #[cfg(feature = "designb-v3")]
-pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cuts, String> {
+pub(crate) fn v3_cuts_of(
+    plan: &super::whir_block::WhirBlockPlan,
+    of: super::whir_block::PartsOf,
+) -> Result<V3Cuts, String> {
     let table = super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
-    let groups = plan.s2_groups_of(super::whir_block::PartsOf::Closed)?.len();
+    let groups = plan.s2_groups_of(of)?.len();
     let raw = match super::kc_bundle::release_pieces()? {
         Some(rel) => {
             let (raw, ms) =
-                sched2::pcut::closed_cuts_v3(plan, table, rel, rayon::current_num_threads())?;
+                sched2::pcut::closed_cuts_v3(plan, of, table, rel, rayon::current_num_threads())?;
             eprintln!(
                 "PAGED L1 V3 CUTS: {ms:.1} ms ({} groups cut, {} calls, digest {})",
                 raw.iter().flatten().count(),
@@ -2602,7 +2605,7 @@ pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cu
         None => vec![None; groups],
     };
     let t = Instant::now();
-    let keys = sched2::kcclose::kc_keys(plan)?;
+    let keys = sched2::kcclose::kc_keys(plan, of)?;
     eprintln!(
         "PAGED L1 V3 KC KEYS: {} K / C keys in {:.1} ms",
         keys.iter().flatten().count(),
@@ -2611,31 +2614,60 @@ pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cu
     Ok((raw, keys))
 }
 
+/// Whether the prover holds what layout v3 pages level 1 by. Each K / C group is paged by its
+/// release macro's closed items: a prover without the release macros the verifier key pins would
+/// page them otherwise. A bundle that is named must be usable: its piece library decides the cuts
+/// of the F / W / P groups on both sides.
+#[cfg(feature = "designb-v3")]
+fn v3_release_usable() -> Result<(), String> {
+    if sched2::kcclose::closed_lib()?.is_none() {
+        return Err(format!(
+            "the prover needs the release macros ({}) that the verifier key pins",
+            verify::MACROS_ENV
+        ));
+    }
+    super::kc_bundle::release_pieces().map(|_| ())
+}
+
+/// Layout v3's cuts of two-card range leaf `leaf` ([`v3_cuts_of`]), by which its program is paged
+/// ([`order_fast`]); refused without the release files that decide them. `None`: page order
+/// version 2, which takes no cuts.
+#[cfg(feature = "designb-v3")]
+pub(crate) fn v3_range_cuts(
+    plan: &super::whir_block::WhirBlockPlan,
+    leaf: usize,
+) -> Result<Option<V3Cuts>, String> {
+    use super::whir_block::PartsOf;
+    let named = |e: String| format!("layout v3 (two-card range leaf {leaf}): {e}: refused");
+    v3_release_usable().map_err(named)?;
+    // A plan of one leaf compiles that leaf as the closed program.
+    let of = if plan.partition().num_leaves() == 1 {
+        PartsOf::Closed
+    } else {
+        PartsOf::Leaf(leaf)
+    };
+    v3_cuts_of(plan, of).map(Some).map_err(named)
+}
+#[cfg(not(feature = "designb-v3"))]
+pub(crate) fn v3_range_cuts(
+    _: &super::whir_block::WhirBlockPlan,
+    _: usize,
+) -> Result<Option<V3Cuts>, String> {
+    Ok(None)
+}
+
 /// Layout v3: `f` (a closed-block compile with the census on) with `plan`'s cuts made beside it
 /// on threads of their own and handed to its page order ([`super::compiler::set_paged_cuts`]).
 #[cfg(feature = "designb-v3")]
 pub(crate) fn with_v3_cuts<R>(plan: &super::whir_block::WhirBlockPlan, f: impl FnOnce() -> R) -> R {
-    // One-card file version 23 pages each K / C group by its release macro's closed items: a
-    // prover without the release macros the verifier key pins would page them otherwise.
-    match sched2::kcclose::closed_lib() {
-        Ok(Some(_)) => {}
-        Ok(None) => panic!(
-            "layout v3 (one-card file version 23): the prover needs the release macros \
-             ({}) that the verifier key pins: refused",
-            verify::MACROS_ENV
-        ),
-        Err(e) => panic!("layout v3 (one-card file version 23): {e}: refused"),
-    }
-    // A bundle that is named must be usable: its piece library decides the cuts of the F / W / P
-    // groups on both sides.
-    if let Err(e) = super::kc_bundle::release_pieces() {
+    if let Err(e) = v3_release_usable() {
         panic!("layout v3 (one-card file version 23): {e}: refused");
     }
     let (tx, rx) = std::sync::mpsc::channel();
     super::compiler::set_paged_cuts(Some(rx));
     std::thread::scope(|sc| {
         sc.spawn(move || {
-            let _ = tx.send(v3_cuts_of(plan));
+            let _ = tx.send(v3_cuts_of(plan, super::whir_block::PartsOf::Closed));
         });
         let r = f();
         super::compiler::set_paged_cuts(None);
@@ -2756,8 +2788,7 @@ pub(crate) fn order_fast_full(
     let units = unit_ranges(&leaves, marks)?;
     lap("units", &mut stamps);
     let seg_rows: Vec<[u32; NUM_CHIPS]> = per.par_iter().map(|p| p.2).collect();
-    // Layout v3 (the closed program: its cuts handed on): level 1's items over the same leaves;
-    // else (a two-card range leaf) version 2.
+    // Layout v3 (the program's cuts handed on): level 1's items over the same leaves; else version 2.
     let v3 = L1_ORDER_VERSION == 3 && cuts.is_some();
     let mut order = if v3 {
         order_v3(

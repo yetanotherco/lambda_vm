@@ -590,8 +590,8 @@ mod tests {
             CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1,
             [0x86, 0x87, 0x94]
         );
-        assert!([14, 15, 21].contains(&LAST_FILE_VERSION_COMPRESSION));
-        assert!([0x88, 0x89, 0x95].contains(&CLUSTER_COMPRESSION_FILE_VERSION));
+        assert!([14, 15, 21, 23].contains(&LAST_FILE_VERSION_COMPRESSION));
+        assert!([0x88, 0x89, 0x95, 0x99].contains(&CLUSTER_COMPRESSION_FILE_VERSION));
         for v in LAST_FILE_VERSION_COMPRESSION_ORDER_V1 {
             let Err(e) = BlockLevelsFile::from_published(&outer(v), None) else {
                 panic!("a version {v} file read");
