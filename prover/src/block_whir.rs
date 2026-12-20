@@ -4416,6 +4416,9 @@ pub(crate) struct Deviations {
     /// The streamed groups phase B takes ahead of the rest's first
     /// ([`led_order`]), instead of the knob ([`regen::regen_lead`]).
     pub regen_lead: Option<usize>,
+    /// Live regeneration left on under the slot plan ([`regen::regen_off`]), for the tests of its
+    /// own parts that hold there.
+    pub regen_under_slots: bool,
     /// A pause before each drop of a streamed chunk, so the streamed
     /// chunks' regenerator started early meets chunks whose fate phase A has
     /// not decided yet.
@@ -9591,6 +9594,11 @@ fn prove_streamed_on_host<'a>(
         Some(mode) => mode,
         None => regen::regen_mode()?,
     };
+    // Under the slot plan no table is dropped: the forced mode is refused here, before any work.
+    let regen_off = regen::regen_off(
+        regen_mode,
+        ROUTE2_SLOT_GROUPS && !replicated && !deviations.regen_under_slots,
+    )?;
     let calibrated = !replicated && options.calibrated_memory(format);
     let planned_auto = calibrated
         && regen_mode == regen::RegenMode::Auto
@@ -9801,7 +9809,7 @@ fn prove_streamed_on_host<'a>(
             let host = decision_bytes(&reading, allocator, now);
             let (rule, guard) = auto_wants(&reading, host, now, extra, target, per_g, cells, bytes);
             real_guard.note(reading.real_bytes(), guard && !rule);
-            let out = rule || guard;
+            let out = (rule || guard) && !regen_off;
             if out && let Some(purges) = &purges {
                 purges.dropped(bytes);
             }
@@ -10299,6 +10307,7 @@ fn prove_streamed_on_host<'a>(
                         let memory = regen::MemoryPlan::new(
                             cycles, mapped_pool, locked_pool, rss, workspace, target,
                         );
+                        let memory = if regen_off { memory.held() } else { memory };
                         if let Err(error) = memory.check_target(target) {
                             walk_refused.store(true, std::sync::atomic::Ordering::Release);
                             let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
@@ -10729,6 +10738,7 @@ fn prove_streamed_on_host<'a>(
                     let memory = regen::MemoryPlan::new(
                         cycles, mapped_pool, locked_pool, reading.raw_hwm, workspace, target,
                     );
+                    let memory = if regen_off { memory.held() } else { memory };
                     let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                     let floor = memory.floor();
                     let selected = if planned_auto && memory.drop_bytes > 0 {
@@ -10752,7 +10762,7 @@ fn prove_streamed_on_host<'a>(
                         }
                     }
                 }
-                if let Some(spill) = walk_spill.as_ref().filter(|_| !planned_auto) {
+                if let Some(spill) = walk_spill.as_ref().filter(|_| !planned_auto && !regen_off) {
                     let reading = HostReading::now();
                     let hwm = reading.hwm;
                     let forecast = hand_off_need(hwm, cycles, target);

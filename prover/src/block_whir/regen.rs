@@ -85,6 +85,26 @@ pub(crate) fn production_regen_from(regen: Option<&str>) -> Option<RegenMode> {
     }
 }
 
+/// Why a prove under route 2's slot plan drops no table.
+pub(crate) const REGEN_OFF_UNDER_SLOTS: &str =
+    "live regeneration is off under route 2's slot plan (groups close out of hand-out order)";
+
+/// Whether a prove whose groups the slot plan cuts (`slots`) must drop no table. Live regeneration
+/// finds a dropped table by its place in the hand-out and rebuilds them in that order; the slot
+/// plan holds tables back to the finish, so a place names another table (the prove then fails at
+/// its digest), and phase B takes them in another order than the window lets them in. Both need an
+/// answer before it is on again: with the places alone right, a block with more dropped than the
+/// window holds would wait forever. `auto` then holds every table, under the memory plan's
+/// refusal ([`MemoryPlan::held`]); `always` is refused. `shadow` drops nothing.
+pub(crate) fn regen_off(mode: RegenMode, slots: bool) -> Result<bool, Error> {
+    if slots && mode == RegenMode::Always {
+        return Err(Error::Prover(format!(
+            "LAMBDA_VM_BLOCK_REGEN=always: {REGEN_OFF_UNDER_SLOTS}: refused"
+        )));
+    }
+    Ok(slots && mode.live())
+}
+
 /// The `BLOCK REGEN mode` line: the mode a prove runs, its knob as set (the
 /// production default is `auto` when `LAMBDA_VM_BLOCK_REGEN` is unset), and
 /// `no disk` when live regeneration runs.
@@ -334,6 +354,8 @@ pub(super) struct MemoryPlan {
     pub(super) full_regen: u64,
     pub(super) regen_workspace: u64,
     pub(super) drop_bytes: u64,
+    /// Whether the block may be brought under its target by dropping tables ([`Self::held`]).
+    regenerates: bool,
 }
 
 impl MemoryPlan {
@@ -392,16 +414,43 @@ impl MemoryPlan {
             full_regen,
             regen_workspace,
             drop_bytes,
+            regenerates: true,
+        }
+    }
+
+    /// The same forecasts for a prove that drops nothing ([`regen_off`]): its floor is what it
+    /// holds.
+    pub(super) fn held(self) -> Self {
+        Self {
+            drop_bytes: 0,
+            regenerates: false,
+            ..self
         }
     }
 
     pub(super) fn floor(self) -> u64 {
-        self.hold.min(self.full_regen)
+        if self.regenerates {
+            self.hold.min(self.full_regen)
+        } else {
+            self.hold
+        }
     }
 
     pub(super) fn check_target(self, target: u64) -> Result<(), Error> {
         if self.floor() <= target {
             return Ok(());
+        }
+        if !self.regenerates {
+            let host = multilinear::pinned::host_memory_bytes().map_or_else(
+                || "unread".to_string(),
+                |bytes| format!("{:.2} GiB", bytes as f64 / GIB),
+            );
+            return Err(Error::Prover(format!(
+                "the block's memory forecast, {:.2} GiB, is past the host's target, {:.2} GiB \
+                 (host memory {host}), and {REGEN_OFF_UNDER_SLOTS}: refused",
+                self.hold as f64 / GIB,
+                target as f64 / GIB,
+            )));
         }
         Err(Error::Prover(format!(
             "block memory target {:.2} GiB is below the estimated floor {:.2} GiB (full regeneration {:.2} GiB)",
@@ -451,6 +500,57 @@ fn memory_plan_covers_the_largest_measured_pageable_peak() {
     let plan = MemoryPlan::new(318_301_512, 30 * gib, 30 * gib, 0, 26 * gib, 102 * gib);
     assert!(plan.hold >= 62 * gib && plan.hold <= 63 * gib, "{plan:?}");
     assert_eq!(plan.drop_bytes, 0);
+}
+
+/// ★ Where no table may be dropped, a block only regeneration would fit is refused by name with its
+/// forecast and target, and a block that fits is planned with the same figures.
+#[test]
+fn memory_plan_refuses_by_its_hold_when_nothing_drops() {
+    let gib = 1u64 << 30;
+    let plan =
+        |cycles, target| MemoryPlan::new(cycles, 30 * gib, 30 * gib, 0, 26 * gib, target * gib);
+    let large = plan(1_060_000_000, 178);
+    assert!(large.hold > 178 * gib && large.drop_bytes > 0, "{large:?}");
+    assert!(large.check_target(178 * gib).is_ok());
+    let held = large.held();
+    assert_eq!(held.drop_bytes, 0);
+    let why = format!("{:?}", held.check_target(178 * gib).unwrap_err());
+    for part in [
+        format!("{:.2} GiB, is past", held.hold as f64 / GIB),
+        "target, 178.00 GiB".into(),
+        "host memory".into(),
+        REGEN_OFF_UNDER_SLOTS.into(),
+    ] {
+        assert!(why.contains(&part), "{part}: {why}");
+    }
+    let small = plan(51_380_224, 115);
+    let held = small.held();
+    assert!(held.check_target(115 * gib).is_ok());
+    assert_eq!(
+        (held.hold, held.full_regen, held.floor(), held.drop_bytes),
+        (
+            small.hold,
+            small.full_regen,
+            small.floor(),
+            small.drop_bytes
+        )
+    );
+}
+
+/// `always` is refused under the slot plan and nowhere else; `auto` holds every table there.
+#[test]
+fn live_regeneration_is_off_under_the_slot_plan() {
+    for (mode, off) in [
+        (RegenMode::Off, false),
+        (RegenMode::Shadow, false),
+        (RegenMode::Auto, true),
+    ] {
+        assert_eq!(regen_off(mode, true).unwrap(), off, "{mode:?}");
+        assert!(!regen_off(mode, false).unwrap(), "{mode:?}");
+    }
+    assert!(!regen_off(RegenMode::Always, false).unwrap());
+    let why = format!("{:?}", regen_off(RegenMode::Always, true).unwrap_err());
+    assert!(why.contains(REGEN_OFF_UNDER_SLOTS), "{why}");
 }
 
 #[test]

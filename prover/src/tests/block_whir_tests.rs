@@ -1679,6 +1679,7 @@ fn regenerated_with(
         // KECCAK_RND built at the finish unless a test asks otherwise: the
         // rest's regenerator then rebuilds its tables with LT's.
         stream_keccak_rnd: deviations.stream_keccak_rnd.or(Some(false)),
+        regen_under_slots: true,
         ..deviations
     };
     prove_block_whir_with(
@@ -1818,6 +1819,37 @@ fn the_real_memory_guard_arms_where_the_pool_hides_the_host() {
     let (plain, _) =
         regenerated(&elf, &format, RegenMode::Off, Deviations::default()).expect("prove");
     assert_eq!(proof.groups, plain.groups, "the partition");
+}
+
+/// ★ The forced mode is refused by name under the slot plan, before any table is built, and the
+/// default mode proves there with every table held.
+#[test]
+fn live_regeneration_is_refused_by_name_under_the_slot_plan() {
+    use crate::block_whir::regen::{REGEN_OFF_UNDER_SLOTS, RegenMode};
+    let elf = asm_elf_bytes("sub");
+    let format = many_groups();
+    let prove = |mode| {
+        let mut o = streamed(MaxRowsConfig::small(), 5, 3);
+        o.layout_workers = 3;
+        o.drop_streamed_ops = true;
+        o.regen = Some(mode);
+        // A target of 0: the `auto` rule would want every table out.
+        let deviations = Deviations {
+            memory_target: Some(0),
+            ..Deviations::default()
+        };
+        let opts = ProofOptions::default_test_options();
+        prove_block_whir_with(&elf, &[], &opts, &format, &o, &deviations)
+    };
+    let why = match prove(RegenMode::Always) {
+        Err(e) => format!("{e:?}"),
+        Ok(_) => panic!("the forced mode proved under the slot plan"),
+    };
+    assert!(why.contains(REGEN_OFF_UNDER_SLOTS), "{why}");
+    let (proof, stamps) = prove(RegenMode::Auto).expect("every table held");
+    let r = stamps.regen.expect("the readout");
+    assert_eq!(r.dropped, 0, "{:?}", r.lines);
+    assert!(verify(&proof, &elf, &format));
 }
 
 /// Without live regeneration nothing leaves the host, even where the `auto`
@@ -1992,6 +2024,7 @@ fn live_regeneration_refuses_what_it_did_not_rebuild() {
 /// interleaved order proves the same bytes, within a bound on the time
 /// ([`hang_bound`]).
 #[test]
+#[ignore = "live regeneration is off under the slot plan (regen::regen_off): back when it finds tables by their place there"]
 fn one_byte_windows_take_each_class_in_its_order() {
     use crate::block_whir::regen::RegenMode;
     let elf = asm_elf_bytes("test_keccak256");
@@ -2045,6 +2078,7 @@ fn one_byte_windows_take_each_class_in_its_order() {
 /// regeneration off proves, and verifies. A group that dropped both classes is
 /// refused before phase B, never proved and never left to hang.
 #[test]
+#[ignore = "live regeneration is off under the slot plan (regen::regen_off): back when it finds tables by their place there"]
 fn a_mixed_boundary_group_drops_one_class_only() {
     use crate::block_whir::regen::RegenMode;
     let elf = asm_elf_bytes("test_keccak256");
@@ -5473,6 +5507,7 @@ fn a_split_table_is_its_rows_in_order() {
 /// proof is the one without regeneration. (Under the word format this run's
 /// LT leaves as streamed chunks only: the rest holds no LT table.)
 #[test]
+#[ignore = "live regeneration is off under the slot plan (regen::regen_off): back when it finds tables by their place there"]
 fn keccak_rnd_held_as_records_is_never_dropped() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
@@ -5638,6 +5673,7 @@ fn keccak_rnd_streamed_during_the_windows_proves_and_verifies() {
 /// the hand-out with no recipe, so every dropped chunk is the one its rank
 /// names, none is KECCAK_RND, and the proof is the one without regeneration.
 #[test]
+#[ignore = "live regeneration is off under the slot plan (regen::regen_off): back when it finds tables by their place there"]
 fn streamed_keccak_rnd_chunks_keep_the_regenerators_ranks() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
@@ -6053,6 +6089,7 @@ pub(super) fn streamed_records(cpu: bool) -> Deviations {
 /// drop than without the records, and the proof is the one without
 /// regeneration.
 #[test]
+#[ignore = "live regeneration is off under the slot plan (regen::regen_off): back when it finds tables by their place there"]
 fn streamed_records_chunks_kept_are_never_dropped() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
@@ -6235,6 +6272,7 @@ fn parked_records_need_live_regeneration() {
 /// back as they were, and phase B lets go of every records table after its
 /// group's openings; with no spill (no regeneration) none is let go.
 #[test]
+#[ignore = "live regeneration is off under the slot plan (regen::regen_off): back when it finds tables by their place there"]
 fn streamed_records_chunks_drop_as_records_and_come_back() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
@@ -6410,6 +6448,7 @@ fn row_counts(c: &crate::tables::trace_builder::CardFillStamps) -> [[usize; 2]; 
 /// path.) With no live regeneration and not kept, the
 /// streamed card fill is never set up: no chunk is handed to it.
 #[test]
+#[ignore = "live regeneration is off under the slot plan (regen::regen_off): back when it finds tables by their place there"]
 fn row_records_chunks_drop_as_records_and_come_back() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::{RegenMode, RegenStamps};

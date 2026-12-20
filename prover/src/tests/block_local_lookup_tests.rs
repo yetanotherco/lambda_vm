@@ -543,6 +543,7 @@ fn local_lookups_survive_live_regeneration() {
                     stream_keccak_rnd: Some(stream_keccak_rnd),
                     word_stream: Some(true),
                     local_lane: Some(true),
+                    regen_under_slots: true,
                     ..Deviations::default()
                 },
             )
@@ -595,6 +596,7 @@ fn live_regeneration_proves_the_same_bytes_under_lean_and_local_lookups() {
                 card_fill_streamed: Some(false),
                 stream_keccak_rnd: Some(stream_keccak_rnd),
                 word_stream: Some(true),
+                regen_under_slots: true,
                 ..Deviations::default()
             };
             // (bytes, regeneration's readout) of the prove under `mode`.
