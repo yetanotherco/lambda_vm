@@ -413,15 +413,31 @@ where
             "[gpu] grind returned an invalid nonce ({nonce}); falling back to the CPU search"
         );
     } else if grinding_factor >= math_cuda::grinding::GRIND_MIN_FACTOR {
-        // The card searches from that factor up, so an empty answer is a device error. Said for the
-        // same reason: the search expects 2^factor hashes, which at design W's 27 bits is about
-        // half a second a grind on a 16-core host, against 3 ms on the card.
-        eprintln!(
-            "[gpu] a grind of {grinding_factor} bits returned nothing; falling back to the CPU \
-             search"
-        );
+        // The card searches from that factor up, so an empty answer is a device error.
+        say_empty_grind(grinding_factor);
     }
     generate_nonce::<D>(seed, grinding_factor)
+}
+
+/// Says that the card returned nothing and the host searches: 2^factor hashes expected. Measured at
+/// 27 bits, a 16-core host with 32 threads: 0.5 s for one grind on average and 2.5 s for the five of
+/// a design W last level, against 3 ms and 16 ms on an RTX 5090. A block whose card fails grinds
+/// many times, so this is one line in ten seconds at most, with the grinds since the last one.
+#[cfg(feature = "cuda")]
+fn say_empty_grind(grinding_factor: u8) {
+    static SAID: std::sync::Mutex<(Option<std::time::Instant>, u64)> =
+        std::sync::Mutex::new((None, 0));
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    said.1 += 1;
+    if said.0.is_some_and(|at| at.elapsed().as_secs() < 10) {
+        return;
+    }
+    eprintln!(
+        "[gpu] a grind of {grinding_factor} bits returned nothing; falling back to the CPU search \
+         (grinds since the last such line: {})",
+        said.1
+    );
+    *said = (Some(std::time::Instant::now()), 0);
 }
 
 #[cfg(not(feature = "cuda"))]
