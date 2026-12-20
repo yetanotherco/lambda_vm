@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
-use ethproofs_client::client::{DryRun, Http, PostOutcome, Sink, url_may_carry_key};
+use ethproofs_client::client::{Attempt, DryRun, Http, PostOutcome, Sink, url_may_carry_key};
 use ethproofs_client::payload::{BlockRef, CreateCluster, DeploymentType, Proved, verifier_id};
 use ethproofs_client::pipeline::{
     BlockJob, Follower, PUBLISHERS, Timeline, Tools, Verifier, Witness, run_block, start_follower,
@@ -1099,7 +1099,7 @@ impl Sink for Retrying {
     }
 
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
-        self.post_checked(path, body, &mut || Ok(()), &mut || {})
+        self.post_checked(path, body, &mut || Ok(()), &mut |_| {})
     }
 
     fn post_checked(
@@ -1107,7 +1107,7 @@ impl Sink for Retrying {
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
-        _sending: &mut dyn FnMut(),
+        _watch: &mut dyn FnMut(Attempt<'_>),
     ) -> Result<PostOutcome, String> {
         let block = body["block_number"].as_u64().unwrap();
         for attempt in 0..2 {

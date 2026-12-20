@@ -19,7 +19,7 @@ use wait_timeout::ChildExt;
 use serde_json::Value;
 
 use crate::affinity;
-use crate::client::{PostOutcome, Sink, printable};
+use crate::client::{Attempt, PostOutcome, Sink, printable};
 use crate::parse::{self, BlockHash};
 use crate::payload::{BlockRef, Proved, Stage, verifier_id};
 use crate::resident::{Proof, ResidentProver};
@@ -432,21 +432,81 @@ fn run_command(
     }
 }
 
-/// Posts the proved body after `check`, noting in `timeline` when the first
-/// request is dispatched: after every check, the sink's budget included, so
-/// a post stopped before it sends anything leaves the mark unset. A retry
-/// does not move it.
+/// Posts block `n`'s proved body after `check`, noting in `timeline` when the
+/// first request is dispatched: after every check, the sink's budget
+/// included, so a post stopped before it sends anything leaves the mark
+/// unset. A retry does not move it.
+///
+/// Every request gets one `ETHPROOFS SEND` line when it ends, with its times
+/// in Unix seconds. `open` counts the other proved requests in flight, at its
+/// start and at its end; `waiting` the finished proofs no publisher has
+/// taken, likewise; `others` the other proofs being published at its end,
+/// those between two attempts included.
 fn post_proved(
     sink: &mut dyn Sink,
+    n: u64,
     body: &Value,
     log: &mut dyn Write,
     timeline: &mut Timeline,
+    outbox: &Outbox,
     check: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<PostOutcome, String> {
     let mark = &mut timeline.events[Event::ProvedSendStart as usize];
-    post_checked(sink, Stage::Proved, body, log, check, &mut || {
-        mark.get_or_insert_with(SystemTime::now);
-    })
+    let unix = |time: SystemTime| {
+        time.duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+    };
+    let mut attempt = 0u32;
+    let mut sending = None;
+    let outcome = sink.post_checked(Stage::Proved.path(), body, check, &mut |event| match event {
+        Attempt::Start => {
+            let start = SystemTime::now();
+            mark.get_or_insert(start);
+            attempt += 1;
+            sending = Some((start, outbox.waiting(), OpenSend::new(&outbox.open)));
+        }
+        Attempt::End(outcome) => {
+            let Some((start, waiting, open)) = sending.take() else {
+                return;
+            };
+            let open_at_start = open.others;
+            drop(open);
+            let _ = writeln!(
+                log,
+                "ETHPROOFS SEND block={n} attempt={attempt} start={:.3} end={:.3} outcome={outcome} open={open_at_start}->{} waiting={waiting}->{} others={}",
+                unix(start),
+                unix(SystemTime::now()),
+                outbox.open.load(Ordering::SeqCst),
+                outbox.waiting(),
+                outbox.heights().len().saturating_sub(1),
+            );
+        }
+    })?;
+    let _ = writeln!(log, "ETHPROOFS {:?}: {:?}", Stage::Proved, outcome);
+    Ok(outcome)
+}
+
+/// A request in flight, counted until this is dropped, also by a panic.
+struct OpenSend<'a> {
+    count: &'a AtomicUsize,
+    /// Those already in flight when it started.
+    others: usize,
+}
+
+impl<'a> OpenSend<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        Self {
+            count,
+            others: count.fetch_add(1, Ordering::SeqCst),
+        }
+    }
+}
+
+impl Drop for OpenSend<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn post(
@@ -455,18 +515,7 @@ fn post(
     body: &Value,
     log: &mut dyn Write,
 ) -> Result<PostOutcome, String> {
-    post_checked(sink, stage, body, log, &mut || Ok(()), &mut || {})
-}
-
-fn post_checked(
-    sink: &mut dyn Sink,
-    stage: Stage,
-    body: &Value,
-    log: &mut dyn Write,
-    before_send: &mut dyn FnMut() -> Result<(), String>,
-    sending: &mut dyn FnMut(),
-) -> Result<PostOutcome, String> {
-    let outcome = sink.post_checked(stage.path(), body, before_send, sending)?;
+    let outcome = sink.post(stage.path(), body)?;
     let _ = writeln!(log, "ETHPROOFS {:?}: {:?}", stage, outcome);
     Ok(outcome)
 }
@@ -519,10 +568,14 @@ pub fn run_block(
         statuses,
         timeline,
     };
-    Ok(match finish(job, tools, &verifier, proven, sink, log)? {
-        Finished::Report(report) => Some(report),
-        Finished::Replaced | Finished::AlreadyProved => None,
-    })
+    // Alone: no other proof waits or is sent.
+    let outbox = Outbox::new(Mailbox::new(PUBLISH_SLOTS), 1);
+    Ok(
+        match finish(job, tools, &verifier, proven, &outbox, sink, log)? {
+            Finished::Report(report) => Some(report),
+            Finished::Replaced | Finished::AlreadyProved => None,
+        },
+    )
 }
 
 type StageOutcomes = Vec<(Stage, PostOutcome)>;
@@ -932,6 +985,7 @@ fn finish(
     tools: &Tools,
     verifier: &Verifier,
     proven: Proven,
+    outbox: &Outbox,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
 ) -> Result<Finished, String> {
@@ -1015,23 +1069,31 @@ fn finish(
     let mut already_proved = false;
     // A lookup never outlives the post's own budget.
     let publish_by = Instant::now() + crate::client::POST_BUDGET;
-    let outcome = post_proved(sink, &proved_body, log, &mut timeline, &mut || {
-        if let Witness::Rpc { url, fallback, .. } = &job.witness {
-            match rpc::canonical_hash(url, fallback.as_deref(), n, publish_by) {
-                Some(canonical) if canonical == expected_hash => {}
-                Some(canonical) => {
-                    replaced = Some(canonical);
-                    return Err(format!("block {n} is now {}", parse::hex(&canonical)));
+    let outcome = post_proved(
+        sink,
+        n,
+        &proved_body,
+        log,
+        &mut timeline,
+        outbox,
+        &mut || {
+            if let Witness::Rpc { url, fallback, .. } = &job.witness {
+                match rpc::canonical_hash(url, fallback.as_deref(), n, publish_by) {
+                    Some(canonical) if canonical == expected_hash => {}
+                    Some(canonical) => {
+                        replaced = Some(canonical);
+                        return Err(format!("block {n} is now {}", parse::hex(&canonical)));
+                    }
+                    None => return Err(format!("cannot re-check canonical hash for block {n}")),
                 }
-                None => return Err(format!("cannot re-check canonical hash for block {n}")),
             }
-        }
-        already_proved = statuses.already_proved();
-        if already_proved {
-            return Err(format!("block {n} is already proved"));
-        }
-        Ok(())
-    });
+            already_proved = statuses.already_proved();
+            if already_proved {
+                return Err(format!("block {n} is already proved"));
+            }
+            Ok(())
+        },
+    );
     if let Some(canonical) = replaced {
         // The canonical block is not proved: the next selected head is.
         let _ = writeln!(
@@ -1434,6 +1496,8 @@ struct Outbox {
     finished: Arc<Mailbox<Published>>,
     /// The heights being published.
     heights: Mutex<BTreeSet<u64>>,
+    /// Proved requests in flight.
+    open: AtomicUsize,
     /// Publishers still running.
     publishers: AtomicUsize,
 }
@@ -1443,12 +1507,18 @@ impl Outbox {
         Self {
             finished,
             heights: Mutex::default(),
+            open: AtomicUsize::new(0),
             publishers: AtomicUsize::new(publishers),
         }
     }
 
     fn heights(&self) -> MutexGuard<'_, BTreeSet<u64>> {
         self.heights.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Finished proofs no publisher has taken.
+    fn waiting(&self) -> usize {
+        self.finished.slots().items.len()
     }
 
     /// The next finished proof whose height no publisher has in hand: a
@@ -1513,6 +1583,7 @@ fn start_publishers(
                             tools,
                             verifier,
                             proven,
+                            outbox,
                             sink.as_mut(),
                             &mut std::io::stderr(),
                         )
@@ -2152,7 +2223,7 @@ sleep 5"#,
                 path: &str,
                 body: &Value,
                 before_send: &mut dyn FnMut() -> Result<(), String>,
-                sending: &mut dyn FnMut(),
+                watch: &mut dyn FnMut(Attempt<'_>),
             ) -> Result<PostOutcome, String> {
                 // Two attempts, as a retried send makes.
                 for _ in 0..2 {
@@ -2160,8 +2231,9 @@ sleep 5"#,
                     if self.spent {
                         return Err("retry deadline reached".into());
                     }
-                    sending();
+                    watch(Attempt::Start);
                     let _ = self.post(path, body);
+                    watch(Attempt::End("none"));
                 }
                 Ok(PostOutcome::Accepted { proof_id: None })
             }
@@ -2172,14 +2244,31 @@ sleep 5"#,
             spent: false,
         };
         let mut timeline = Timeline::new(7, None, SystemTime::now());
+        let outbox = Outbox::new(Mailbox::new(PUBLISH_SLOTS), 1);
+        let mut log = Vec::new();
         post_proved(
             &mut sink,
+            7,
             &Value::Null,
-            &mut Vec::new(),
+            &mut log,
             &mut timeline,
+            &outbox,
             &mut || Ok(()),
         )
         .unwrap();
+        let log = String::from_utf8(log).unwrap();
+        let sends: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("ETHPROOFS SEND block=7 attempt="))
+            .collect();
+        assert_eq!(sends.len(), 2, "{log}");
+        for (send, attempt) in sends.iter().zip(["1 ", "2 "]) {
+            assert!(send.starts_with(attempt), "{log}");
+            assert!(
+                send.ends_with(" outcome=none open=0->0 waiting=0->0 others=0"),
+                "{log}"
+            );
+        }
         let responded = SystemTime::now();
         let started = mark(&timeline).expect("a request was sent");
         assert!(started <= sink.sent[0], "marked after the request started");
@@ -2191,9 +2280,11 @@ sleep 5"#,
         let mut refused = Timeline::new(7, None, SystemTime::now());
         let error = post_proved(
             &mut sink,
+            7,
             &Value::Null,
             &mut Vec::new(),
             &mut refused,
+            &outbox,
             &mut || Err("block 7 is now 0xbb".into()),
         );
         assert!(error.is_err());
@@ -2203,9 +2294,11 @@ sleep 5"#,
         let mut unsent = Timeline::new(7, None, SystemTime::now());
         let error = post_proved(
             &mut sink,
+            7,
             &Value::Null,
             &mut Vec::new(),
             &mut unsent,
+            &outbox,
             &mut || Ok(()),
         );
         assert!(error.is_err());

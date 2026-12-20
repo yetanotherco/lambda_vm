@@ -30,24 +30,39 @@ pub enum PostOutcome {
     AlreadyProved,
 }
 
+/// One request of a post, as it happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attempt<'a> {
+    /// The request goes out now: every check has passed.
+    Start,
+    /// It ended: an HTTP status, or `none` without an answer.
+    End(&'a str),
+}
+
 /// A destination for the stage bodies.
 pub trait Sink {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String>;
 
     /// Posts like [`Sink::post`], calling `before_send` before every attempt,
-    /// retries included. An error from it stops the post, unsent. `sending`
-    /// runs immediately before each request goes out, after every check, the
-    /// sink's own included.
+    /// retries included. An error from it stops the post, unsent. `watch`
+    /// hears of each request right before it goes out, after every check, the
+    /// sink's own included, and once it has ended.
     fn post_checked(
         &mut self,
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
-        sending: &mut dyn FnMut(),
+        watch: &mut dyn FnMut(Attempt<'_>),
     ) -> Result<PostOutcome, String> {
         before_send()?;
-        sending();
-        self.post(path, body)
+        watch(Attempt::Start);
+        let outcome = self.post(path, body);
+        watch(Attempt::End(match outcome {
+            Ok(PostOutcome::AlreadyProved) => "409",
+            Ok(_) => "200",
+            Err(_) => "none",
+        }));
+        outcome
     }
 
     /// True when nothing reaches EthProofs. Only such a sink may take a proof
@@ -222,7 +237,7 @@ fn retry_after(value: &str) -> Option<Duration> {
 
 impl Sink for Http {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
-        self.post_checked(path, body, &mut || Ok(()), &mut || {})
+        self.post_checked(path, body, &mut || Ok(()), &mut |_| {})
     }
 
     fn post_checked(
@@ -230,7 +245,7 @@ impl Sink for Http {
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
-        sending: &mut dyn FnMut(),
+        watch: &mut dyn FnMut(Attempt<'_>),
     ) -> Result<PostOutcome, String> {
         let url = format!("{}{path}", self.base_url);
         let text = body.to_string();
@@ -253,13 +268,19 @@ impl Sink for Http {
                 &self.agent
             };
             let mut delay = wait;
-            sending();
+            watch(Attempt::Start);
             let response = agent
                 .post(&url)
                 .timeout(remaining.min(self.attempt_timeout))
                 .set("Authorization", &format!("Bearer {}", self.api_key))
                 .set("Content-Type", "application/json")
                 .send_string(&text);
+            match &response {
+                Ok(response) | Err(ureq::Error::Status(_, response)) => {
+                    watch(Attempt::End(&response.status().to_string()));
+                }
+                Err(ureq::Error::Transport(_)) => watch(Attempt::End("none")),
+            }
             match response {
                 Ok(response) if (200..300).contains(&response.status()) => {
                     let reply = response.into_string().unwrap_or_default();
@@ -326,11 +347,11 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(200));
                     Ok(())
                 },
-                &mut || sent = true,
+                &mut |_| sent = true,
             )
             .unwrap_err();
         assert!(error.contains("retry deadline reached"), "{error}");
-        assert!(!sent, "the send hook ran for a request that never went out");
+        assert!(!sent, "the hook ran for a request that never went out");
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
