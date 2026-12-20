@@ -1919,6 +1919,81 @@ pub(crate) fn page_order_v2<T: Sync>(
         .collect())
 }
 
+/// ★ Version 3 (layout v3), the prover's side: each chip's row order from level 1's items, each
+/// `(first leaf, leaves per repeat, rows per repeat per chip, repeats)`, in program order and
+/// covering every leaf (checked, with every repeat's rows); an item's repeats hold consecutive
+/// leaves of one template, so its emission rows are contiguous and a page's rows are its first
+/// row + (q0 + q) x rows per repeat + start + r ([`layout_items`]).
+pub(crate) fn page_order_v3(
+    items: &[(usize, usize, [u64; NUM_CHIPS], u32)],
+    seg_rows: &[[u32; NUM_CHIPS]],
+) -> Result<Vec<Vec<u32>>, String> {
+    let mut at = 0usize;
+    for (i, &(leaf0, per, rows, count)) in items.iter().enumerate() {
+        if leaf0 != at || per == 0 {
+            return Err(format!("layout v3: item {i} starts at leaf {leaf0}, not {at}"));
+        }
+        for q in 0..count as usize {
+            let lo = at + q * per;
+            let rep = seg_rows
+                .get(lo..lo + per)
+                .ok_or_else(|| format!("layout v3: item {i} runs past the leaves"))?;
+            for c in 0..NUM_CHIPS {
+                if rep.iter().map(|r| u64::from(r[c])).sum::<u64>() != rows[c] {
+                    return Err(format!("layout v3: item {i} repeat {q}: chip {c}'s rows differ"));
+                }
+            }
+        }
+        at += per * count as usize;
+    }
+    if at != seg_rows.len() {
+        return Err(format!("layout v3: the items hold {at} of {} leaves", seg_rows.len()));
+    }
+    let layout: Vec<Item> = items
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, _, rows, count))| Item {
+            rows,
+            count,
+            e: i as u32,
+        })
+        .collect();
+    (0..NUM_CHIPS)
+        .into_par_iter()
+        .map(|c| {
+            let mut seg_first: Vec<u64> = Vec::with_capacity(seg_rows.len() + 1);
+            let mut at = 0u64;
+            for r in seg_rows {
+                seg_first.push(at);
+                at += u64::from(r[c]);
+            }
+            seg_first.push(at);
+            let mut order: Vec<u32> = Vec::with_capacity(at as usize);
+            for p in layout_items_chip(&layout, c) {
+                let (leaf0, _, rows, _) = items[p.e as usize];
+                let base = *seg_first
+                    .get(leaf0)
+                    .ok_or_else(|| format!("layout v3: item {} starts past the leaves", p.e))?;
+                for q in 0..(1u64 << p.k) {
+                    let s = base + (u64::from(p.q0) + q) * rows[c] + u64::from(p.start);
+                    let e = s + (1u64 << p.d);
+                    if e > at {
+                        return Err(format!("layout v3: item {} runs past chip {c}'s rows", p.e));
+                    }
+                    order.extend(s as u32..e as u32);
+                }
+            }
+            if order.len() as u64 != at {
+                return Err(format!(
+                    "layout v3: chip {c}: the items place {} of {at} rows",
+                    order.len()
+                ));
+            }
+            Ok(order)
+        })
+        .collect()
+}
+
 /// [`affine_runs`] of each stretch between the units and of each unit on its own (leaf indices of
 /// the whole program): no entry crosses a unit edge, and those outside the units are EXACTLY each
 /// stretch's affine runs, as [`page_order_v2`] pages them.

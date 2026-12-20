@@ -40,6 +40,11 @@ use super::*;
 #[path = "sched2_units.rs"]
 pub(crate) mod units;
 
+/// Layout v3: level 1's items, their templates and the item evaluator (shared by the prover's
+/// page order and the verifier).
+#[path = "sched2_items.rs"]
+pub(crate) mod items;
+
 /// desc1t: feasibility harness for a compact level-1 descriptor (test only, `#[ignore]`d).
 #[cfg(test)]
 #[path = "sched2_desc.rs"]

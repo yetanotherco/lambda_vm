@@ -1,0 +1,783 @@
+//! Layout v3 of level 1 (design B): the items (a template, its repeats, the first repeat's lanes
+//! and their deltas), their templates, the base-relative reduction and the item evaluator
+//! [`eval_rel`]; the piece calls' templates, rule M and a group's assembly. Promoted from the
+//! desc1t / fpwexp harnesses (`sched2_desc.rs`, `sched2_fpwexp.rs`) unchanged, so the prover's page
+//! order and the verifier's evaluation share one item function.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use super::super::{NONE, affine_runs, fe_i64};
+use super::*;
+
+/// `b - a` as an exact i64, if it is one.
+#[inline(always)]
+pub(crate) fn diff(a: u64, b: u64) -> Option<i64> {
+    let d = b as i128 - a as i128;
+    i64::try_from(d).ok()
+}
+
+/// A template: a unit's leaves in emission order, each word as (lane, constant offset).
+pub(crate) struct Tmpl {
+    pub(crate) bodies: Vec<u128>,
+    /// Per leaf: its words' first index in `lane` / `cst_off`.
+    pub(crate) woff: Vec<u32>,
+    pub(crate) lane: Vec<u32>,
+    pub(crate) cst_off: Vec<i64>,
+    /// Per chip: each leaf's first local row (prefix), and the total.
+    pub(crate) first: Vec<[u32; NUM_CHIPS]>,
+    pub(crate) rows: [u64; NUM_CHIPS],
+    pub(crate) nl: usize,
+}
+
+/// One top-level item: a template, its repeats, the first repeat's lanes and their deltas; the
+/// oracle's first leaf and leaves per repeat (for the reference).
+pub(crate) struct It {
+    pub(crate) tmpl: usize,
+    pub(crate) n: u32,
+    pub(crate) lanes: Vec<u64>,
+    pub(crate) delta: Vec<i64>,
+    pub(crate) leaf0: usize,
+    pub(crate) per: usize,
+    pub(crate) kinds: Vec<u8>,
+    /// The base-relative reduction's per-item values (anchors, then explicit lanes).
+    pub(crate) red: Vec<u64>,
+}
+
+/// A lane under the base-relative reduction.
+#[derive(Clone, Copy)]
+pub(crate) enum RL {
+    /// The same value in every item of the template.
+    Const(u64),
+    /// An anchor's value (reduced index) plus a template constant.
+    Rel(u32, i64),
+    /// A per-item value (reduced index).
+    Expl(u32),
+}
+
+/// A template's base-relative reduction: per lane its rule, the reduced length, and the delta
+/// vector when every repeated item shares it (then folded into the template).
+pub(crate) struct Red {
+    pub(crate) map: Vec<RL>,
+    pub(crate) nred: usize,
+    pub(crate) dfold: bool,
+    pub(crate) delta: Vec<i64>,
+}
+
+/// The reduction of every template from its items (in this block).
+pub(crate) fn reductions(items: &mut [It], tmpls: &[Tmpl]) -> Vec<Red> {
+    let mut of: Vec<Vec<usize>> = vec![Vec::new(); tmpls.len()];
+    for (i, it) in items.iter().enumerate() {
+        of[it.tmpl].push(i);
+    }
+    let mut reds = Vec::with_capacity(tmpls.len());
+    for (ti, its) in of.iter().enumerate() {
+        let nl = tmpls[ti].nl;
+        if its.is_empty() {
+            reds.push(Red {
+                map: vec![RL::Const(0); nl],
+                nred: 0,
+                dfold: true,
+                delta: vec![0; nl],
+            });
+            continue;
+        }
+        let f = &items[its[0]];
+        let mut map = Vec::with_capacity(nl);
+        let mut nred = 0u32;
+        let mut anchor: [Option<(usize, u32)>; 3] = [None; 3];
+        for l in 0..nl {
+            let k = f.kinds[l];
+            let same_kind = its.iter().all(|&i| items[i].kinds[l] == k);
+            let rule = if !same_kind || k == 3 {
+                None
+            } else if k <= 2 {
+                match anchor[k as usize] {
+                    None => {
+                        anchor[k as usize] = Some((l, nred));
+                        None
+                    }
+                    Some((a, ra)) => {
+                        let c = diff(f.lanes[a], f.lanes[l]);
+                        match c {
+                            Some(c)
+                                if its.iter().all(|&i| {
+                                    diff(items[i].lanes[a], items[i].lanes[l]) == Some(c)
+                                }) =>
+                            {
+                                Some(RL::Rel(ra, c))
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+            } else if its.iter().all(|&i| items[i].lanes[l] == f.lanes[l]) {
+                Some(RL::Const(f.lanes[l]))
+            } else {
+                None
+            };
+            map.push(match rule {
+                Some(r) => r,
+                None => {
+                    nred += 1;
+                    RL::Expl(nred - 1)
+                }
+            });
+        }
+        let rep: Vec<usize> = its.iter().copied().filter(|&i| items[i].n >= 2).collect();
+        let delta = rep.first().map_or(vec![0; nl], |&i| items[i].delta.clone());
+        let dfold = rep.iter().all(|&i| items[i].delta == delta);
+        for &i in its {
+            let mut red = vec![0u64; nred as usize];
+            for (l, r) in map.iter().enumerate() {
+                if let RL::Expl(x) = r {
+                    red[*x as usize] = items[i].lanes[l];
+                }
+            }
+            items[i].red = red;
+        }
+        reds.push(Red {
+            map,
+            nred: nred as usize,
+            dfold,
+            delta,
+        });
+    }
+    reds
+}
+
+/// A template piece at its low point: the constant per column, one sum per (lane, column).
+pub(crate) struct TSums {
+    pub(crate) s0: Vec<FEE>,
+    pub(crate) pairs: Vec<(u32, u32, FEE)>,
+}
+
+/// Template `t`'s piece (`start`, `d`) of chip `c` at `eqd` (the low `d` coordinates' eq table).
+pub(crate) fn tmpl_sums(
+    t: &Tmpl,
+    rom: &RomMap,
+    c: usize,
+    start: usize,
+    d: usize,
+    eqd: &[FEE],
+    w: usize,
+) -> TSums {
+    let mut s0 = vec![FEE::zero(); w];
+    let mut pairs: HashMap<(u32, u32), FEE> = HashMap::new();
+    let end = start + (1usize << d);
+    // The leaf holding `start`.
+    let mut l = t.first.partition_point(|f| (f[c] as usize) <= start) - 1;
+    let mut row = start;
+    while row < end {
+        let b = &rom[&t.bodies[l]];
+        let f0 = t.first[l][c] as usize;
+        let r = b.rows[c] as usize;
+        let hi = (f0 + r).min(end);
+        let wo = t.woff[l] as usize;
+        while row < hi {
+            let rr = row - f0;
+            let e = &eqd[row - start];
+            for col in 0..w {
+                let k = rr * w + col;
+                let v = &b.cst[c][k];
+                let wd = b.word[c][k];
+                if wd != NONE {
+                    let li = wo + wd as usize;
+                    *pairs
+                        .entry((t.lane[li], col as u32))
+                        .or_insert_with(FEE::zero) += *e;
+                    let off = t.cst_off[li];
+                    if off != 0 {
+                        s0[col] += &(v + &fe_i64(off)) * e;
+                        continue;
+                    }
+                }
+                if *v != FE::zero() {
+                    s0[col] += v * e;
+                }
+            }
+            row += 1;
+        }
+        l += 1;
+    }
+    let mut pairs: Vec<(u32, u32, FEE)> = pairs.into_iter().map(|((a, b), v)| (a, b, v)).collect();
+    pairs.sort_by_key(|p| (p.0, p.1));
+    TSums { s0, pairs }
+}
+
+/// [`eval_desc`] under the base-relative reduction: per template piece the lanes' sums folded
+/// into the constant (constant lanes, the relative lanes' offsets, the folded deltas) and onto the
+/// anchors and explicit lanes; per page one product per (reduced lane, column).
+pub(crate) fn eval_rel(
+    c: usize,
+    items: &[It],
+    tmpls: &[Tmpl],
+    reds: &[Red],
+    pages: &[super::super::Page],
+    rom: &RomMap,
+    r: &[FEE],
+    w: usize,
+    ph: &mut [f64; 3],
+) -> (Vec<FEE>, usize) {
+    let t0 = Instant::now();
+    let n = r.len();
+    let mut keys: HashMap<(usize, u32, u8), Vec<usize>> = HashMap::new();
+    for (pi, p) in pages.iter().enumerate() {
+        keys.entry((items[p.e as usize].tmpl, p.start, p.d))
+            .or_default()
+            .push(pi);
+    }
+    let keys: Vec<((usize, u32, u8), Vec<usize>)> = keys.into_iter().collect();
+    let max_d = pages.iter().map(|p| p.d as usize).max().unwrap_or(0);
+    let eqs: Vec<Vec<FEE>> = (0..=max_d)
+        .map(|d| multilinear::eq::eq_evals(&r[n - d..]))
+        .collect();
+    let half = n / 2;
+    let hi_tab = multilinear::eq::eq_evals(&r[..half]);
+    let tops: Vec<Vec<FEE>> = (0..=n)
+        .map(|s| {
+            let h = n - s;
+            if h == 0 {
+                vec![FEE::one()]
+            } else if h <= half {
+                multilinear::eq::eq_evals(&r[..h])
+            } else {
+                multilinear::eq::eq_evals(&r[half..h])
+            }
+        })
+        .collect();
+    let top_of = |s: usize, idx: u64| -> FEE {
+        let h = n - s;
+        if h == 0 {
+            FEE::one()
+        } else if h <= half {
+            tops[s][idx as usize]
+        } else {
+            let lo_bits = h - half;
+            &hi_tab[(idx >> lo_bits) as usize] * &tops[s][(idx & ((1u64 << lo_bits) - 1)) as usize]
+        }
+    };
+    ph[0] += t0.elapsed().as_nanos() as f64;
+    let t1 = Instant::now();
+    // (s0, d0, reduced pairs, delta pairs when not folded)
+    type RS = (
+        Vec<FEE>,
+        Vec<FEE>,
+        Vec<(u32, u32, FEE)>,
+        Vec<(u32, u32, FEE)>,
+    );
+    let sums: Vec<RS> = keys
+        .iter()
+        .map(|((ti, start, d), _)| {
+            let ts = tmpl_sums(
+                &tmpls[*ti],
+                rom,
+                c,
+                *start as usize,
+                *d as usize,
+                &eqs[*d as usize],
+                w,
+            );
+            let red = &reds[*ti];
+            let mut s0 = ts.s0;
+            let mut d0 = vec![FEE::zero(); w];
+            let mut rp: HashMap<(u32, u32), FEE> = HashMap::new();
+            let mut dp = Vec::new();
+            for (l, col, coef) in ts.pairs {
+                match red.map[l as usize] {
+                    RL::Const(v) => s0[col as usize] += &FE::from(v) * &coef,
+                    RL::Rel(a, k) => {
+                        s0[col as usize] += &fe_i64(k) * &coef;
+                        *rp.entry((a, col)).or_insert_with(FEE::zero) += coef;
+                    }
+                    RL::Expl(x) => *rp.entry((x, col)).or_insert_with(FEE::zero) += coef,
+                }
+                if red.dfold {
+                    d0[col as usize] += &fe_i64(red.delta[l as usize]) * &coef;
+                } else {
+                    dp.push((l, col, coef));
+                }
+            }
+            let mut rp: Vec<(u32, u32, FEE)> =
+                rp.into_iter().map(|((a, b), v)| (a, b, v)).collect();
+            rp.sort_by_key(|p| (p.0, p.1));
+            (s0, d0, rp, dp)
+        })
+        .collect();
+    ph[1] += t1.elapsed().as_nanos() as f64;
+    let t2 = Instant::now();
+    let mut out = vec![FEE::zero(); w];
+    let mut work = 0usize;
+    for (ki, ((ti, _, _), pis)) in keys.iter().enumerate() {
+        let (s0, d0, rp, dp) = &sums[ki];
+        let fold = reds[*ti].dfold;
+        let mut a = FEE::zero();
+        let mut bsum = FEE::zero();
+        let mut acc = vec![FEE::zero(); rp.len()];
+        let mut accd = vec![FEE::zero(); dp.len()];
+        for &pi in pis {
+            let p = &pages[pi];
+            let (k, d) = (p.k as usize, p.d as usize);
+            let h = n - k - d;
+            let top = top_of(k + d, p.offset >> (k + d));
+            let it = &items[p.e as usize];
+            for (slot, (x, _, _)) in acc.iter_mut().zip(rp) {
+                *slot += &FE::from(it.red[*x as usize]) * &top;
+            }
+            work += rp.len();
+            a += top;
+            if k == 0 && p.q0 == 0 {
+                continue;
+            }
+            let mid = &r[h..h + k];
+            let mut index = FEE::from(p.q0 as u64);
+            let mut weight = FE::one();
+            for bit in mid.iter().rev() {
+                index += &weight * bit;
+                weight = &weight + &weight;
+            }
+            let ti = &top * &index;
+            if fold {
+                bsum += ti;
+            } else {
+                for (slot, (l, _, _)) in accd.iter_mut().zip(dp) {
+                    *slot += &fe_i64(it.delta[*l as usize]) * &ti;
+                }
+                work += dp.len();
+            }
+        }
+        for col in 0..w {
+            out[col] += &s0[col] * &a;
+            out[col] += &d0[col] * &bsum;
+        }
+        for ((_, col, s), v) in rp.iter().zip(&acc) {
+            out[*col as usize] += s * v;
+        }
+        for ((_, col, s), v) in dp.iter().zip(&accd) {
+            out[*col as usize] += s * v;
+        }
+    }
+    ph[2] += t2.elapsed().as_nanos() as f64;
+    (out, work)
+}
+
+/// A group's call: a piece call with its template (leaves `lo..hi`), or glue (a miss included).
+pub(crate) struct GCall {
+    pub(crate) lo: usize,
+    pub(crate) hi: usize,
+    pub(crate) tmpl: Option<usize>,
+    /// A hint run (the crate's one call for `hi - lo` hints): its per-hint stride.
+    pub(crate) run: Option<Vec<i64>>,
+}
+
+/// A piece template: the call's leaves, every word its own lane.
+pub(crate) fn piece_tmpl(fl: &Flat, lo: usize, hi: usize, rom: &RomMap) -> Tmpl {
+    let mut t = Tmpl {
+        bodies: Vec::new(),
+        woff: Vec::new(),
+        lane: Vec::new(),
+        cst_off: Vec::new(),
+        first: Vec::new(),
+        rows: [0; NUM_CHIPS],
+        nl: 0,
+    };
+    let mut acc = [0u32; NUM_CHIPS];
+    for k in lo..hi {
+        t.bodies.push(fl.bodies[k]);
+        t.woff.push(t.lane.len() as u32);
+        for _ in fl.words_of(k) {
+            t.lane.push(t.nl as u32);
+            t.cst_off.push(0);
+            t.nl += 1;
+        }
+        t.first.push(acc);
+        let r = &rom[&fl.bodies[k]].rows;
+        for c in 0..NUM_CHIPS {
+            acc[c] += r[c];
+        }
+    }
+    t.woff.push(t.lane.len() as u32);
+    t.first.push(acc);
+    for c in 0..NUM_CHIPS {
+        t.rows[c] = acc[c] as u64;
+    }
+    t
+}
+
+/// Rule M: the call joins the open item iff its lanes are repeat 0's + n x delta, exactly in the
+/// integers (the second repeat sets the delta).
+pub(crate) fn rule_m(it: &mut It, lanes: &[u64]) -> bool {
+    if it.n == 1 {
+        let mut d = Vec::with_capacity(lanes.len());
+        for (a, b) in it.lanes.iter().zip(lanes) {
+            match diff(*a, *b) {
+                Some(x) => d.push(x),
+                None => return false,
+            }
+        }
+        it.delta = d;
+        it.n = 2;
+        return true;
+    }
+    let n = it.n as i128;
+    for ((a, b), d) in it.lanes.iter().zip(lanes).zip(&it.delta) {
+        if *a as i128 + n * *d as i128 != *b as i128 {
+            return false;
+        }
+    }
+    it.n += 1;
+    true
+}
+
+/// One group's items from its calls: piece calls by rule M, glue by its leaves' affine runs.
+pub(crate) fn assemble(
+    fl: &Flat,
+    kinds4: &[u8],
+    calls: &[GCall],
+    leaf0: usize,
+    body_t: &HashMap<u128, usize>,
+    items: &mut Vec<It>,
+    mode: u8,
+) {
+    let mut open: Option<usize> = None;
+    for c in calls {
+        if (mode == 1 && c.tmpl.is_none()) || (mode == 2 && c.tmpl.is_some()) {
+            open = None;
+            continue;
+        }
+        match c.tmpl {
+            Some(ti) if c.run.is_some() => {
+                open = None;
+                let a = fl.off[c.lo] as usize;
+                let b = fl.off[c.lo + 1] as usize;
+                items.push(It {
+                    tmpl: ti,
+                    n: (c.hi - c.lo) as u32,
+                    lanes: fl.words[a..b].to_vec(),
+                    delta: c.run.clone().unwrap(),
+                    leaf0: leaf0 + c.lo,
+                    per: 1,
+                    kinds: kinds4[a..b].to_vec(),
+                    red: Vec::new(),
+                });
+            }
+            Some(ti) => {
+                let (a, b) = (fl.off[c.lo] as usize, fl.off[c.hi] as usize);
+                let lanes = &fl.words[a..b];
+                if let Some(oi) = open
+                    && items[oi].tmpl == ti
+                    && rule_m(&mut items[oi], lanes)
+                {
+                    continue;
+                }
+                items.push(It {
+                    tmpl: ti,
+                    n: 1,
+                    lanes: lanes.to_vec(),
+                    delta: vec![0; lanes.len()],
+                    leaf0: leaf0 + c.lo,
+                    per: c.hi - c.lo,
+                    kinds: kinds4[a..b].to_vec(),
+                    red: Vec::new(),
+                });
+                open = Some(items.len() - 1);
+            }
+            None => {
+                open = None;
+                let per: Vec<(u128, &[u64])> = (c.lo..c.hi)
+                    .map(|k| (fl.bodies[k], fl.words_of(k)))
+                    .collect();
+                for e in affine_runs(&per, |p| p.0, |p| p.1) {
+                    let l = c.lo + e.first_seg;
+                    let a = fl.off[l] as usize;
+                    items.push(It {
+                        tmpl: body_t[&e.body],
+                        n: e.count,
+                        lanes: e.base.clone(),
+                        delta: e.stride.clone(),
+                        leaf0: leaf0 + l,
+                        per: 1,
+                        kinds: kinds4[a..fl.off[l + 1] as usize].to_vec(),
+                        red: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// One call of a group's v3 cut: the group's leaves `lo..hi` (the walk's leaf order), a piece call
+/// (its template named by `key`) or a hint call (`hint`: hint calls next to each other join into
+/// affine runs of one body).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct V3Call {
+    pub(crate) lo: usize,
+    pub(crate) hi: usize,
+    pub(crate) key: [u8; 32],
+    pub(crate) hint: bool,
+}
+
+/// Level 1's items in page order version 3, their templates and (verifier) their reductions.
+#[derive(Default)]
+pub(crate) struct V3 {
+    pub(crate) items: Vec<It>,
+    pub(crate) tmpls: Vec<Tmpl>,
+    pub(crate) reds: Vec<Red>,
+}
+
+impl V3 {
+    /// The layout's items: per item its template's rows per chip and its repeats, `e` its index.
+    pub(crate) fn layout(&self) -> Vec<super::super::Item> {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| super::super::Item {
+                rows: self.tmpls[it.tmpl].rows,
+                count: it.n,
+                e: i as u32,
+            })
+            .collect()
+    }
+
+    /// Rows per chip over every item (checked arithmetic).
+    pub(crate) fn totals(&self) -> Result<[u64; NUM_CHIPS], String> {
+        let mut t = [0u64; NUM_CHIPS];
+        for it in &self.items {
+            for c in 0..NUM_CHIPS {
+                t[c] = self.tmpls[it.tmpl].rows[c]
+                    .checked_mul(u64::from(it.n))
+                    .and_then(|r| t[c].checked_add(r))
+                    .ok_or("layout v3: rows overflow")?;
+            }
+        }
+        Ok(t)
+    }
+
+    /// Lossless: every item expanded (its template's leaves per repeat, each word its lane's
+    /// value + repeat x delta + the template's offset, exactly in the integers) is the walk's
+    /// leaves, leaf for leaf, in order. Returns the leaves checked.
+    pub(crate) fn check_expansion(&self, parts: &[Flat]) -> Result<usize, String> {
+        let mut leaves: Vec<(u128, &[u64])> = Vec::new();
+        for fl in parts {
+            for k in 0..fl.len() {
+                leaves.push((fl.bodies[k], fl.words_of(k)));
+            }
+        }
+        let mut at = 0usize;
+        for (ii, it) in self.items.iter().enumerate() {
+            let t = &self.tmpls[it.tmpl];
+            if it.leaf0 != at {
+                return Err(format!("layout v3: item {ii} starts at leaf {}, not {at}", it.leaf0));
+            }
+            let nb = t.bodies.len();
+            for q in 0..it.n as usize {
+                for j in 0..nb {
+                    let l = at + q * nb + j;
+                    let Some(&(body, words)) = leaves.get(l) else {
+                        return Err(format!("layout v3: item {ii} runs past the leaves"));
+                    };
+                    let (a, b) = (t.woff[j] as usize, t.woff[j + 1] as usize);
+                    if body != t.bodies[j] || words.len() != b - a {
+                        return Err(format!("layout v3: item {ii} repeat {q} leaf {j}: another body"));
+                    }
+                    for (w, li) in (a..b).enumerate() {
+                        let lane = t.lane[li] as usize;
+                        let v = it.lanes[lane] as i128
+                            + q as i128 * it.delta[lane] as i128
+                            + t.cst_off[li] as i128;
+                        if v != words[w] as i128 {
+                            return Err(format!(
+                                "layout v3: item {ii} repeat {q} leaf {j} word {w}: {v} vs the walk's {}",
+                                words[w]
+                            ));
+                        }
+                    }
+                }
+            }
+            at += it.n as usize * nb;
+        }
+        if at != leaves.len() {
+            return Err(format!("layout v3: the items hold {at} leaves, the walk {}", leaves.len()));
+        }
+        Ok(at)
+    }
+}
+
+/// ★ Shared by the prover's page order and the verifier: level 1's items in page order version 3
+/// over `parts` (the front, the groups in plan order, the tail; each part's leaves as the walk cuts
+/// them). A group with a cut (`cuts[g]`) takes its piece calls (one template a distinct leaf
+/// sequence; consecutive calls of one template join one item by rule M) and its hint calls
+/// (affine runs); every other leaf (the front, the tail, a group without a cut, a cut's gaps) is
+/// glue: its affine runs, one item each. `kinds` (per part, each word's recipe kind) only steer the
+/// verifier's reductions; the items do not depend on them.
+pub(crate) fn l1_items_v3(
+    parts: &[Flat],
+    cuts: &[Option<Vec<V3Call>>],
+    kinds: Option<&[Vec<u8>]>,
+    rom: &RomMap,
+) -> Result<V3, String> {
+    if parts.len() < 2 || cuts.len() != parts.len() - 2 {
+        return Err(format!(
+            "layout v3: {} cuts for {} parts",
+            cuts.len(),
+            parts.len()
+        ));
+    }
+    let mut v = V3::default();
+    let mut piece_t: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut same_body: HashMap<(Vec<u128>, Vec<u32>), usize> = HashMap::new();
+    let mut body_t: HashMap<u128, usize> = HashMap::new();
+    let mut leaf_at = 0usize;
+    for (pi, fl) in parts.iter().enumerate() {
+        let n = fl.len();
+        let cut = if pi == 0 || pi == parts.len() - 1 {
+            None
+        } else {
+            cuts[pi - 1].as_deref()
+        };
+        let mut calls: Vec<GCall> = Vec::new();
+        let glue = |lo: usize, hi: usize, calls: &mut Vec<GCall>| {
+            if hi <= lo {
+                return;
+            }
+            match calls.last_mut() {
+                Some(last) if last.tmpl.is_none() && last.run.is_none() && last.hi == lo => {
+                    last.hi = hi
+                }
+                _ => calls.push(GCall {
+                    lo,
+                    hi,
+                    tmpl: None,
+                    run: None,
+                }),
+            }
+        };
+        let mut at = 0usize;
+        let mut hint: Option<(usize, usize)> = None;
+        for c in cut.unwrap_or(&[]) {
+            if c.lo < at || c.hi <= c.lo || c.hi > n {
+                return Err(format!(
+                    "layout v3: part {pi}: a call {}..{} out of order in {n} leaves",
+                    c.lo, c.hi
+                ));
+            }
+            if c.hint {
+                // A pending hint run ends at `at`; a hint call right after it extends it.
+                match hint {
+                    Some((a, b)) if b == c.lo => hint = Some((a, c.hi)),
+                    _ => {
+                        if let Some((a, b)) = hint.take() {
+                            hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls);
+                        }
+                        glue(at, c.lo, &mut calls);
+                        hint = Some((c.lo, c.hi));
+                    }
+                }
+                at = c.hi;
+                continue;
+            }
+            if let Some((a, b)) = hint.take() {
+                hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls);
+            }
+            glue(at, c.lo, &mut calls);
+            let ti = match piece_t.get(&c.key) {
+                Some(&ti) => {
+                    if v.tmpls[ti].bodies[..] != fl.bodies[c.lo..c.hi] {
+                        return Err(format!(
+                            "layout v3: part {pi}: two calls of one key hold different leaves"
+                        ));
+                    }
+                    ti
+                }
+                None => {
+                    let t = piece_tmpl(fl, c.lo, c.hi, rom);
+                    let ti = *same_body
+                        .entry((t.bodies.clone(), t.woff.clone()))
+                        .or_insert_with(|| {
+                            v.tmpls.push(t);
+                            v.tmpls.len() - 1
+                        });
+                    piece_t.insert(c.key, ti);
+                    ti
+                }
+            };
+            calls.push(GCall {
+                lo: c.lo,
+                hi: c.hi,
+                tmpl: Some(ti),
+                run: None,
+            });
+            at = c.hi;
+        }
+        if let Some((a, b)) = hint.take() {
+            hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls);
+        }
+        glue(at, n, &mut calls);
+        for c in calls.iter().filter(|c| c.tmpl.is_none()) {
+            for x in c.lo..c.hi {
+                let body = fl.bodies[x];
+                if body_t.contains_key(&body) {
+                    continue;
+                }
+                let b = rom.get(&body).ok_or_else(|| {
+                    format!("layout v3: leaf template {body:032x} is not in the key: refused")
+                })?;
+                let nl = fl.words_of(x).len();
+                let mut t = Tmpl {
+                    bodies: vec![body],
+                    woff: vec![0, nl as u32],
+                    lane: (0..nl as u32).collect(),
+                    cst_off: vec![0; nl],
+                    first: vec![[0; NUM_CHIPS], b.rows],
+                    rows: [0; NUM_CHIPS],
+                    nl,
+                };
+                for c in 0..NUM_CHIPS {
+                    t.rows[c] = u64::from(b.rows[c]);
+                }
+                v.tmpls.push(t);
+                body_t.insert(body, v.tmpls.len() - 1);
+            }
+        }
+        let k4: Vec<u8> = match kinds {
+            Some(k) => k[pi].iter().map(|&x| if x == 6 { 4 } else { x }).collect(),
+            None => vec![3; fl.words.len()],
+        };
+        if k4.len() != fl.words.len() {
+            return Err(format!("layout v3: part {pi}: kinds for another part"));
+        }
+        assemble(fl, &k4, &calls, leaf_at, &body_t, &mut v.items, 0);
+        leaf_at += n;
+    }
+    Ok(v)
+}
+
+/// A run of hint calls (leaves `lo..hi`) as items: one call per affine run of one body (template:
+/// the one leaf; its count and stride the run's).
+fn hint_items(
+    fl: &Flat,
+    lo: usize,
+    hi: usize,
+    rom: &RomMap,
+    same_body: &mut HashMap<(Vec<u128>, Vec<u32>), usize>,
+    tmpls: &mut Vec<Tmpl>,
+    calls: &mut Vec<GCall>,
+) {
+    let per: Vec<(u128, &[u64])> = (lo..hi).map(|k| (fl.bodies[k], fl.words_of(k))).collect();
+    for e in affine_runs(&per, |p| p.0, |p| p.1) {
+        let l = lo + e.first_seg;
+        let t = piece_tmpl(fl, l, l + 1, rom);
+        let ti = *same_body
+            .entry((t.bodies.clone(), t.woff.clone()))
+            .or_insert_with(|| {
+                tmpls.push(t);
+                tmpls.len() - 1
+            });
+        calls.push(GCall {
+            lo: l,
+            hi: l + e.count as usize,
+            tmpl: Some(ti),
+            run: Some(e.stride.clone()),
+        });
+    }
+}

@@ -732,7 +732,16 @@ pub(super) fn hybrid(
     let (comp, file) = BlockLevelsFile::from_published(&bytes, None).expect("a one-card file");
     *verify::L1_SEEN.lock().unwrap() = None;
     let t = Instant::now();
-    let r = pool1.install(|| file.verify_compression(&elf, comp));
+    // KC_VKEY=<file> (test switch): today's verify under that verifier key (a base that refuses
+    // a ROM without the key's pin needs it); else keyless as before.
+    let vkey = std::env::var("KC_VKEY").ok().map(|p| {
+        crate::lfm::verifier_key::VerifierKey::from_bytes(&std::fs::read(&p).expect("KC_VKEY"))
+            .expect("a verifier key")
+    });
+    let r = pool1.install(|| match &vkey {
+        Some(k) => k.verify(&elf, &file, comp, false).map(|_| ()),
+        None => file.verify_compression(&elf, comp),
+    });
     let verify_ms = t.elapsed().as_secs_f64() * 1e3;
     println!("KC {block} HYB: today's verify, 1 thread: {verify_ms:.0} ms, {r:?}");
     let Some((trows, tables, points)) = verify::L1_SEEN.lock().unwrap().take() else {
@@ -2277,15 +2286,6 @@ fn piece_key(label: &str, fl: &Flat, kinds: &[u8], lo: usize, hi: usize) -> [u8;
     *blake3::hash(&v).as_bytes()
 }
 
-/// A group's call: a piece call with its template (leaves `lo..hi`), or glue (a miss included).
-struct GCall {
-    lo: usize,
-    hi: usize,
-    tmpl: Option<usize>,
-    /// A hint run (the crate's one call for `hi - lo` hints): its per-hint stride.
-    run: Option<Vec<i64>>,
-}
-
 /// A run of hint calls as the crate's hint-run calls: one call per affine run of one body
 /// (template: one hint; `n` = its count, delta = its stride), each with its key.
 #[allow(clippy::too_many_arguments)]
@@ -2315,141 +2315,5 @@ fn hint_runs(
             run: Some(e.stride.clone()),
         });
         keys.push(key);
-    }
-}
-
-/// A piece template: the call's leaves, every word its own lane.
-fn piece_tmpl(fl: &Flat, lo: usize, hi: usize, rom: &RomMap) -> Tmpl {
-    let mut t = Tmpl {
-        bodies: Vec::new(),
-        woff: Vec::new(),
-        lane: Vec::new(),
-        cst_off: Vec::new(),
-        first: Vec::new(),
-        rows: [0; NUM_CHIPS],
-        nl: 0,
-    };
-    let mut acc = [0u32; NUM_CHIPS];
-    for k in lo..hi {
-        t.bodies.push(fl.bodies[k]);
-        t.woff.push(t.lane.len() as u32);
-        for _ in fl.words_of(k) {
-            t.lane.push(t.nl as u32);
-            t.cst_off.push(0);
-            t.nl += 1;
-        }
-        t.first.push(acc);
-        let r = &rom[&fl.bodies[k]].rows;
-        for c in 0..NUM_CHIPS {
-            acc[c] += r[c];
-        }
-    }
-    t.woff.push(t.lane.len() as u32);
-    t.first.push(acc);
-    for c in 0..NUM_CHIPS {
-        t.rows[c] = acc[c] as u64;
-    }
-    t
-}
-
-/// Rule M: the call joins the open item iff its lanes are repeat 0's + n x delta, exactly in the
-/// integers (the second repeat sets the delta).
-fn rule_m(it: &mut It, lanes: &[u64]) -> bool {
-    if it.n == 1 {
-        let mut d = Vec::with_capacity(lanes.len());
-        for (a, b) in it.lanes.iter().zip(lanes) {
-            match diff(*a, *b) {
-                Some(x) => d.push(x),
-                None => return false,
-            }
-        }
-        it.delta = d;
-        it.n = 2;
-        return true;
-    }
-    let n = it.n as i128;
-    for ((a, b), d) in it.lanes.iter().zip(lanes).zip(&it.delta) {
-        if *a as i128 + n * *d as i128 != *b as i128 {
-            return false;
-        }
-    }
-    it.n += 1;
-    true
-}
-
-/// One group's items from its calls: piece calls by rule M, glue by its leaves' affine runs.
-fn assemble(
-    fl: &Flat,
-    kinds4: &[u8],
-    calls: &[GCall],
-    leaf0: usize,
-    body_t: &HashMap<u128, usize>,
-    items: &mut Vec<It>,
-    mode: u8,
-) {
-    let mut open: Option<usize> = None;
-    for c in calls {
-        if (mode == 1 && c.tmpl.is_none()) || (mode == 2 && c.tmpl.is_some()) {
-            open = None;
-            continue;
-        }
-        match c.tmpl {
-            Some(ti) if c.run.is_some() => {
-                open = None;
-                let a = fl.off[c.lo] as usize;
-                let b = fl.off[c.lo + 1] as usize;
-                items.push(It {
-                    tmpl: ti,
-                    n: (c.hi - c.lo) as u32,
-                    lanes: fl.words[a..b].to_vec(),
-                    delta: c.run.clone().unwrap(),
-                    leaf0: leaf0 + c.lo,
-                    per: 1,
-                    kinds: kinds4[a..b].to_vec(),
-                    red: Vec::new(),
-                });
-            }
-            Some(ti) => {
-                let (a, b) = (fl.off[c.lo] as usize, fl.off[c.hi] as usize);
-                let lanes = &fl.words[a..b];
-                if let Some(oi) = open
-                    && items[oi].tmpl == ti
-                    && rule_m(&mut items[oi], lanes)
-                {
-                    continue;
-                }
-                items.push(It {
-                    tmpl: ti,
-                    n: 1,
-                    lanes: lanes.to_vec(),
-                    delta: vec![0; lanes.len()],
-                    leaf0: leaf0 + c.lo,
-                    per: c.hi - c.lo,
-                    kinds: kinds4[a..b].to_vec(),
-                    red: Vec::new(),
-                });
-                open = Some(items.len() - 1);
-            }
-            None => {
-                open = None;
-                let per: Vec<(u128, &[u64])> = (c.lo..c.hi)
-                    .map(|k| (fl.bodies[k], fl.words_of(k)))
-                    .collect();
-                for e in affine_runs(&per, |p| p.0, |p| p.1) {
-                    let l = c.lo + e.first_seg;
-                    let a = fl.off[l] as usize;
-                    items.push(It {
-                        tmpl: body_t[&e.body],
-                        n: e.count,
-                        lanes: e.base.clone(),
-                        delta: e.stride.clone(),
-                        leaf0: leaf0 + l,
-                        per: 1,
-                        kinds: kinds4[a..fl.off[l + 1] as usize].to_vec(),
-                        red: Vec::new(),
-                    });
-                }
-            }
-        }
     }
 }
