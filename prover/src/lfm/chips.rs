@@ -252,6 +252,7 @@ pub mod xalu {
         ]
     }
 
+    #[derive(Clone, Copy)]
     pub struct XaluConstraints;
 
     impl XaluConstraints {
@@ -406,6 +407,7 @@ pub mod select {
         ]
     }
 
+    #[derive(Clone, Copy)]
     pub struct SelectConstraints;
 
     impl ConstraintSet<F, E> for SelectConstraints {
@@ -709,6 +711,7 @@ pub mod bitdec {
         interactions
     }
 
+    #[derive(Clone, Copy)]
     pub struct BitDecConstraints;
 
     impl ConstraintSet<F, E> for BitDecConstraints {

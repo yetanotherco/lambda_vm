@@ -602,6 +602,66 @@ fn every_tamper_is_refused(
     assert!(wrong.is_empty(), "accepted or not tested: {wrong:?}");
 }
 
+/// What a verifier's process keeps from one file to the next decides nothing: two blocks' files
+/// (`TAMPER_PROOF` and `TAMPER_PROOF_2`, of one layout) verify one after the other in both orders,
+/// and a changed file of either, read between them, is refused by its check every time.
+#[test]
+#[ignore = "needs two release files: TAMPER_PROOF, TAMPER_PROOF_2, TAMPER_ELF, TAMPER_KEY and the release's words"]
+fn two_blocks_files_verify_in_any_order_in_one_process() {
+    let read = |name: &str| {
+        let path = std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{name} {path}: {e}"))
+    };
+    let (first, second, elf) = (
+        read("TAMPER_PROOF"),
+        read("TAMPER_PROOF_2"),
+        read("TAMPER_ELF"),
+    );
+    let key = VerifierKey::from_bytes(&read("TAMPER_KEY")).expect("the verifier key");
+    assert_ne!(first, second, "two files");
+    let range = first[8] == CLUSTER_COMPRESSION_FILE_VERSION;
+    let blocks = [Parts::of(&first, range), Parts::of(&second, range)];
+    assert_ne!(
+        blocks[0].file.statement.table_num_vars, blocks[1].file.statement.table_num_vars,
+        "two blocks of different shapes"
+    );
+    let changed = [0, 1].map(|b: usize| changed_point(&blocks[b], 0));
+    // (block, changed): both orders, each block's changed file before and after the other block.
+    let order = [
+        (0, false),
+        (1, false),
+        (0, true),
+        (1, false),
+        (0, false),
+        (1, true),
+        (0, false),
+        (1, false),
+        (1, true),
+        (0, true),
+        (0, false),
+    ];
+    let mut whys: [Option<String>; 2] = [None, None];
+    for (step, (b, tampered)) in order.into_iter().enumerate() {
+        if !tampered {
+            let verdict = blocks[b].verify(&elf, key.read_mode());
+            verdict.unwrap_or_else(|why| panic!("step {step}, block {b}: {why}"));
+            continue;
+        }
+        let why = changed[b].file.verify(&elf, key.read_mode());
+        let why = why.expect_err("a changed file");
+        let check = changed[b].check.expect("its check");
+        assert!(why.contains(check), "step {step}, block {b}: {why}");
+        match &whys[b] {
+            None => whys[b] = Some(why),
+            Some(before) => assert_eq!(*before, why, "step {step}, block {b}"),
+        }
+    }
+    println!(
+        "ORDER VERDICT: {} files read as stated: {whys:?}",
+        order.len()
+    );
+}
+
 /// The rule of a tier chain under another profile than its release file's.
 const TIER_RULE: &str = "the tier file was built under another chain rule";
 

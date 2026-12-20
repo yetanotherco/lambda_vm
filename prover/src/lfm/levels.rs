@@ -4622,7 +4622,7 @@ fn resident_bytes() -> Option<u64> {
 /// The ELF parsed once a process for the verifier's plans: kept with its bytes, and parsed
 /// again only when a call's bytes differ (another guest). The parse of the same bytes is the
 /// same program; a block's plan otherwise parses the ELF anew (about 5 ms at one thread).
-fn parsed_elf(elf: &[u8]) -> Result<std::sync::Arc<executor::elf::Elf>, crate::Error> {
+pub(super) fn parsed_elf(elf: &[u8]) -> Result<std::sync::Arc<executor::elf::Elf>, crate::Error> {
     use std::sync::{Arc, Mutex};
     static KEPT: Mutex<Option<(Vec<u8>, Arc<executor::elf::Elf>)>> = Mutex::new(None);
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
