@@ -366,7 +366,8 @@ that they are the same polynomials and the same bus interactions is mechanical:
    `export/local_bytes.json`, the same for the LOCAL_BYTES table. Last, it
    writes `export/keccak_rc.json` (the whole KECCAK_RC table),
    `export/decode.json` (DECODE's packing samples and three of its table
-   entries) and `export/bus_ids.json` (the bus ID of every channel the verifier
+   entries), `export/register_trace.json` (a register file, its `final_ts` map
+   and REGISTER's trace on them) and `export/bus_ids.json` (the bus ID of every channel the verifier
    proofs name).
 2. `prover/src/tests/lean_diff.rs` is the prover test that reads them:
    `cargo test -p lambda-vm-prover lean_diff -- --nocapture`.

@@ -31,7 +31,8 @@
 //!
 //! `formal/export/keccak_rc.json` holds the whole KECCAK_RC table and
 //! `formal/export/decode.json` DECODE's packing samples and three of its table
-//! entries; their tests say what each is checked against.
+//! entries, and `formal/export/register_trace.json` a register file with
+//! REGISTER's trace on it; their tests say what each is checked against.
 //!
 //! `formal/export/bus_ids.json` holds the bus ID of each channel in the Lean
 //! verifier proofs, checked against `BusId`.
