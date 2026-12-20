@@ -287,6 +287,7 @@ fn balu_constraints() -> balu::BaluConstraints {
     balu::BaluConstraints::default()
 }
 
+#[derive(Clone)]
 pub struct LfmAirs {
     const_: LfmAir<EmptyConstraints>,
     balu: LfmAir<balu::BaluConstraints>,

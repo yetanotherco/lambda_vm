@@ -188,6 +188,26 @@ impl B3lShape {
         lean::chunk_rows_tail(rows, family.chunk_log(), MIN_CHUNK_LOG, tail)
     }
 
+    /// One table of every family this build has.
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    fn one_of_each() -> Self {
+        Self {
+            rounds: vec![1],
+            heads: vec![1],
+            muxes: vec![1],
+            caps: vec![1],
+            cap_reads: vec![1],
+            #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+            b2l_rounds: vec![1],
+            #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+            b2l_heads: vec![1],
+            ..Self::default()
+        }
+    }
+
     /// The shape of `compressions` compressions and no one-output select.
     // The B2L fields exist only under a BLAKE2b hash.
     #[cfg_attr(
@@ -365,6 +385,39 @@ impl B3lAirs {
     pub fn new(shape: &B3lShape, options: &ProofOptions) -> Self {
         let (rounds, heads) = (RoundConstraints::default(), HeadConstraints::default());
         Self::with_constraints(shape, options, rounds, heads)
+    }
+
+    /// [`Self::new`] under [`super::wlfm::air_options`]. An added table's AIR depends on its kind
+    /// alone, never on the shape, so one of each kind is made once a process, its constraint
+    /// program captured, and cloned for each table (the clones share it).
+    pub(crate) fn of_level(shape: &B3lShape) -> Self {
+        // A test's mutant of the cap tables is its thread's alone, so never the process's.
+        #[cfg(test)]
+        if test_cap::get().is_some() {
+            return Self::new(shape, &super::wlfm::air_options());
+        }
+        static ONE: std::sync::OnceLock<B3lAirs> = std::sync::OnceLock::new();
+        let one = ONE.get_or_init(|| {
+            let airs = Self::new(&B3lShape::one_of_each(), &super::wlfm::air_options());
+            for air in airs.refs() {
+                let _ = air.constraint_program();
+            }
+            airs
+        });
+        fn of<T: Clone>(one: &[T], n: usize) -> Vec<T> {
+            (0..n).map(|_| one[0].clone()).collect()
+        }
+        Self {
+            rounds: of(&one.rounds, shape.rounds.len()),
+            heads: of(&one.heads, shape.heads.len()),
+            b2l_rounds: of(&one.b2l_rounds, shape.b2l_rounds().len()),
+            b2l_heads: of(&one.b2l_heads, shape.b2l_heads().len()),
+            table: one.table.clone().filter(|_| !shape.is_empty()),
+            spread: one.spread.clone().filter(|_| shape.has_spread()),
+            muxes: of(&one.muxes, shape.muxes.len()),
+            caps: of(&one.caps, shape.caps.len()),
+            cap_reads: of(&one.cap_reads, shape.cap_reads.len()),
+        }
     }
 
     /// [`Self::new`] with the round and head constraint sets given: a test's

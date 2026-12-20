@@ -602,6 +602,135 @@ fn every_tamper_is_refused(
     assert!(wrong.is_empty(), "accepted or not tested: {wrong:?}");
 }
 
+/// What a verifier's process keeps from one file to the next decides nothing: two blocks' files
+/// (`TAMPER_PROOF` and `TAMPER_PROOF_2`, of one layout) verify one after the other in both orders,
+/// and a changed file of either, read between them, is refused by its check every time.
+#[test]
+#[ignore = "needs two release files: TAMPER_PROOF, TAMPER_PROOF_2, TAMPER_ELF, TAMPER_KEY and the release's words"]
+fn two_blocks_files_verify_in_any_order_in_one_process() {
+    let read = |name: &str| {
+        let path = std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{name} {path}: {e}"))
+    };
+    let (first, second, elf) = (
+        read("TAMPER_PROOF"),
+        read("TAMPER_PROOF_2"),
+        read("TAMPER_ELF"),
+    );
+    let key = VerifierKey::from_bytes(&read("TAMPER_KEY")).expect("the verifier key");
+    assert_ne!(first, second, "two files");
+    let range = first[8] == CLUSTER_COMPRESSION_FILE_VERSION;
+    let blocks = [Parts::of(&first, range), Parts::of(&second, range)];
+    assert_ne!(
+        blocks[0].file.statement.table_num_vars, blocks[1].file.statement.table_num_vars,
+        "two blocks of different shapes"
+    );
+    let changed = [0, 1].map(|b: usize| changed_point(&blocks[b], 0));
+    // (block, changed): both orders, each block's changed file before and after the other block.
+    let order = [
+        (0, false),
+        (1, false),
+        (0, true),
+        (1, false),
+        (0, false),
+        (1, true),
+        (0, false),
+        (1, false),
+        (1, true),
+        (0, true),
+        (0, false),
+    ];
+    let mut whys: [Option<String>; 2] = [None, None];
+    for (step, (b, tampered)) in order.into_iter().enumerate() {
+        if !tampered {
+            let verdict = blocks[b].verify(&elf, key.read_mode());
+            verdict.unwrap_or_else(|why| panic!("step {step}, block {b}: {why}"));
+            continue;
+        }
+        let why = changed[b].file.verify(&elf, key.read_mode());
+        let why = why.expect_err("a changed file");
+        let check = changed[b].check.expect("its check");
+        assert!(why.contains(check), "step {step}, block {b}: {why}");
+        match &whys[b] {
+            None => whys[b] = Some(why),
+            Some(before) => assert_eq!(*before, why, "step {step}, block {b}"),
+        }
+    }
+    println!(
+        "ORDER VERDICT: {} files read as stated: {whys:?}",
+        order.len()
+    );
+}
+
+/// [`two_blocks_files_verify_in_any_order_in_one_process`] with the layout and the guest changing:
+/// a one-card file (`TAMPER_PROOF`) and a two-card one (`TAMPER_PROOF_2`) of one profile and bundle
+/// verify one after the other, then each is refused under another guest that loads (one byte of its program
+/// changed), twice, so that its parse is the kept one the second time, and both verify again under
+/// the right guest. The two files must stand under one set of release words, bundle included, which
+/// a process reads once. Change U's two layouts do, made without a bundle; design W's are not here
+/// because its release has another bundle for each layout, so no process reads both.
+#[test]
+#[ignore = "needs two release files: TAMPER_PROOF, TAMPER_PROOF_2, TAMPER_ELF, TAMPER_KEY and the release's words"]
+fn a_changed_layout_or_guest_between_files_decides_nothing() {
+    let read = |name: &str| {
+        let path = std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{name} {path}: {e}"))
+    };
+    let elf = read("TAMPER_ELF");
+    let key = VerifierKey::from_bytes(&read("TAMPER_KEY")).expect("the verifier key");
+    let files = [("TAMPER_PROOF", false), ("TAMPER_PROOF_2", true)].map(|(name, range)| {
+        let bytes = read(name);
+        assert_eq!(
+            bytes[8] == CLUSTER_COMPRESSION_FILE_VERSION,
+            range,
+            "{name}"
+        );
+        Parts::of(&bytes, range)
+    });
+    assert_eq!(files[0].level, files[1].level, "one profile's two layouts");
+    // Another program: the first byte from the middle on whose change loads and moves a segment.
+    let loaded = |elf: &[u8]| {
+        executor::elf::Elf::load(elf)
+            .ok()
+            .map(|e| format!("{:?}", e.data))
+    };
+    let honest = loaded(&elf).expect("the guest loads");
+    let other = (elf.len() / 2..elf.len())
+        .step_by(4099)
+        .take(64)
+        .find_map(|at| {
+            let mut other = elf.clone();
+            other[at] ^= 1;
+            let moved = loaded(&other).is_some_and(|d| d != honest);
+            moved.then_some(other)
+        })
+        .expect("a changed guest that loads");
+    let holds = |step: &str| {
+        for (i, file) in files.iter().enumerate() {
+            let verdict = file.verify(&elf, key.read_mode());
+            verdict.unwrap_or_else(|why| panic!("{step}, file {i}: {why}"));
+        }
+    };
+    holds("at first");
+    let mut whys = Vec::new();
+    for _ in 0..2 {
+        for (i, file) in files.iter().enumerate() {
+            let why = file.verify(&other, key.read_mode());
+            whys.push(why.expect_err(&format!("file {i} under another guest")));
+            let why = key.verify(&other, &file.file, file.level, file.range);
+            let why = why.expect_err("the key pins its guest");
+            assert!(why.contains("ELF digest differs"), "{why}");
+        }
+    }
+    assert_eq!(
+        whys[..2],
+        whys[2..],
+        "the same refusals from the kept parse"
+    );
+    holds("after the other guest");
+    println!("LAYOUT VERDICT: both files as stated; under another guest: {whys:?}");
+}
+
 /// The rule of a tier chain under another profile than its release file's.
 const TIER_RULE: &str = "the tier file was built under another chain rule";
 

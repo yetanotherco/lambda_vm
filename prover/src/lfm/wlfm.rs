@@ -1392,9 +1392,9 @@ impl WlfmArtifacts {
     /// its lean BLAKE3 tables after them.
     pub fn airs(&self) -> WlfmAirs {
         WlfmAirs {
-            lfm: whir_lfm_airs_with(&air_options(), self.witness_mult),
+            lfm: level_lfm_airs(self.witness_mult),
             lfm_chunks: self.lfm_chunks.clone(),
-            b3l: B3lAirs::new(&self.b3l, &air_options()),
+            b3l: B3lAirs::of_level(&self.b3l),
         }
     }
 
@@ -7154,6 +7154,27 @@ pub fn whir_lfm_airs(options: &ProofOptions) -> LfmAirs {
 /// `witness_mult` ([`WlfmLevers::witness_mult`]).
 pub fn whir_lfm_airs_with(options: &ProofOptions, witness_mult: bool) -> LfmAirs {
     LfmAirs::new_with(&[[0u8; 32]; NUM_LFM_CHIPS], options, witness_mult)
+}
+
+/// [`whir_lfm_airs_with`] under [`air_options`]: both are constants of the build, so the set is
+/// made once a process for each `witness_mult`, its constraint programs captured, and cloned
+/// (the clones share them).
+pub(crate) fn level_lfm_airs(witness_mult: bool) -> LfmAirs {
+    static MADE: [std::sync::OnceLock<LfmAirs>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    // A test's dropped gates are its thread's alone, so never the process's.
+    #[cfg(test)]
+    if super::chips::lanes::test_gate::dropped() {
+        return whir_lfm_airs_with(&air_options(), witness_mult);
+    }
+    MADE[usize::from(witness_mult)]
+        .get_or_init(|| {
+            let airs = whir_lfm_airs_with(&air_options(), witness_mult);
+            for air in airs.air_refs() {
+                let _ = air.constraint_program();
+            }
+            airs
+        })
+        .clone()
 }
 
 /// Each table's preprocessed prefix as the program commits it, in

@@ -93,6 +93,58 @@ fn the_lanes_slots_follow_the_mode() {
     check_witness_mult(&wm).expect("the word slot of an unpack row is not a send slot");
 }
 
+/// The AIRs a level takes from the process's one set are the ones built for its shape: names,
+/// widths, interactions, constraint metadata and captured programs, table for table, on the second
+/// taking as on the first.
+#[test]
+fn a_levels_airs_are_the_ones_built_for_it() {
+    let options = super::wlfm::air_options();
+    let same = |a: &[super::airs::DynLfmAir<'_>], b: &[super::airs::DynLfmAir<'_>], what: &str| {
+        assert_eq!(a.len(), b.len(), "{what}");
+        for (a, b) in a.iter().zip(b) {
+            let name = a.name();
+            assert_eq!(name, b.name(), "{what}");
+            assert_eq!(a.trace_layout(), b.trace_layout(), "{what} {name}");
+            let (p, q) = (a.options(), b.options());
+            assert_eq!(format!("{p:?}"), format!("{q:?}"), "{what} {name}");
+            assert_eq!(
+                a.num_precomputed_columns(),
+                b.num_precomputed_columns(),
+                "{what} {name}"
+            );
+            assert_eq!(a.bus_interactions(), b.bus_interactions(), "{what} {name}");
+            assert_eq!(a.constraints_meta(), b.constraints_meta(), "{what} {name}");
+            let (p, q) = (a.constraint_program(), b.constraint_program());
+            assert_eq!(format!("{p:?}"), format!("{q:?}"), "{what} {name}");
+        }
+    };
+    for _ in 0..2 {
+        for wm in [false, true] {
+            let made = super::wlfm::level_lfm_airs(wm);
+            let alone = whir_lfm_airs_with(&options, wm);
+            same(&made.air_refs(), &alone.air_refs(), &format!("chips, {wm}"));
+        }
+        let mut shapes = vec![
+            B3lShape::default(),
+            B3lShape::of_rows(1, 0, 0, 0),
+            B3lShape::of_rows(3, 5, 0, 2),
+            B3lShape::of_rows(1 << 17, 1 << 21, 1 << 20, 9),
+        ];
+        // BLAKE2b's rounds, heads and spread table exist only in a build with that hash.
+        if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
+            for (b3, b2) in [(0, 1), (0, 1 << 17), (3, 1 << 14)] {
+                let shape = B3lShape::of_rows_with_tail(b3, b2, 5, 0, 2, false, None);
+                assert!(shape.has_spread() && !shape.b2l_rounds().is_empty());
+                shapes.push(shape);
+            }
+        }
+        for shape in shapes {
+            let (made, alone) = (B3lAirs::of_level(&shape), B3lAirs::new(&shape, &options));
+            same(&made.refs(), &alone.refs(), &format!("{shape:?}"));
+        }
+    }
+}
+
 /// The free columns, derived from each chip's bus, are exactly the
 /// validator's list of send counts; the gate only adds constraints.
 #[test]

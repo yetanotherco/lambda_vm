@@ -1904,8 +1904,10 @@ pub(super) fn verify_range_compression_using(
     compression: ProofCompression,
     key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
+    // The parse is a part of the derivation: a panic in it is a refusal too.
+    let parsed = levels::refuse_a_panic(|| levels::parsed_elf(elf).map_err(|e| e.to_string()))?;
     check_range_compression(
-        elf.into(),
+        BlockProgram::loaded(elf, &parsed),
         statement,
         file,
         compression,
