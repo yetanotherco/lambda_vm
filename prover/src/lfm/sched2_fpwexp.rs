@@ -11,7 +11,6 @@
 
 use super::super::super::super::{Item, Page, UNIT_BIT, layout_items_chip};
 use super::*;
-use rayon::prelude::*;
 
 /// One segment's two names: (depth, label, instructions, full digest, structure digest).
 type SegRow = (u8, &'static str, u32, u128, u128);
@@ -450,7 +449,7 @@ fn greedy_items(
     fl: &Flat,
     rec: &GroupRec,
     leaf0: usize,
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     tmpl_ix: &mut HashMap<[u8; 32], usize>,
     tmpls: &mut Vec<Tmpl>,
     items: &mut Vec<It>,
@@ -592,7 +591,7 @@ fn ref_mixed(
     umap: &HashMap<(usize, usize), Vec<(usize, u32)>>,
     pages: &[Page],
     per: &[(u128, &[u64])],
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     r: &[FEE],
     w: usize,
 ) -> Vec<FEE> {
@@ -703,7 +702,7 @@ pub(super) fn hybrid(
     gitems: &[(usize, usize, usize, u64, u64, u64)],
     tmpls: &[Tmpl],
     reds: &[Red],
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     widths: &[usize],
     pool1: &rayon::ThreadPool,
     pool: &rayon::ThreadPool,
@@ -2295,7 +2294,7 @@ fn hint_runs(
     kinds: &[u8],
     lo: usize,
     hi: usize,
-    rom: &HashMap<u128, Arc<Body>>,
+    rom: &RomMap,
     piece_t: &mut HashMap<[u8; 32], usize>,
     p_tmpls: &mut Vec<Tmpl>,
     calls: &mut Vec<GCall>,
@@ -2320,7 +2319,7 @@ fn hint_runs(
 }
 
 /// A piece template: the call's leaves, every word its own lane.
-fn piece_tmpl(fl: &Flat, lo: usize, hi: usize, rom: &HashMap<u128, Arc<Body>>) -> Tmpl {
+fn piece_tmpl(fl: &Flat, lo: usize, hi: usize, rom: &RomMap) -> Tmpl {
     let mut t = Tmpl {
         bodies: Vec::new(),
         woff: Vec::new(),
