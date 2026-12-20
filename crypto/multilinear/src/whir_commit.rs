@@ -2070,6 +2070,7 @@ where
     F: IsField + 'static,
     FieldElement<F>: AsBytes + Sync + Send,
 {
+    crate::wsize_probe::record(check, index, siblings);
     check.verify::<Backend<F>>(siblings, index, Backend::<F>::hash_data(&opening.values))
 }
 
@@ -2088,6 +2089,7 @@ where
     F: IsField + 'static,
     FieldElement<F>: AsBytes + Sync + Send,
 {
+    crate::wsize_probe::record(check, index, siblings);
     match crate::whir_hash::joint_leaf(&opening.values, blocks) {
         Some(leaf) => check.verify::<Backend<F>>(siblings, index, leaf),
         None => false,

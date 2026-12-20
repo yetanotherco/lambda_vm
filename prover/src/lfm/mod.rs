@@ -148,6 +148,7 @@ pub mod whir_transcript_kats;
 /// A compact wire encoding of a W-LFM proof (the compressed file's).
 #[cfg(feature = "parallel")]
 pub mod wire;
+pub mod wsize;
 /// The block tree's LFM programs proved by the block's own WHIR prover.
 #[cfg(feature = "parallel")]
 pub mod wlfm;

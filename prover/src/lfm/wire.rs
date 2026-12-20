@@ -1935,6 +1935,33 @@ pub(crate) fn tight_parts_report(label: &str, exact: &TightParts, bound: &TightP
     s
 }
 
+/// Tool branch only: every opened tree of `shape` as `(round, depth, queries, trees)`, the fixed
+/// prefix's tree after round 0's.
+pub(crate) fn wsize_trees(shape: &TightShape) -> Result<Vec<(usize, usize, usize, usize)>, String> {
+    use multilinear::whir_chain::Round0Trees;
+    let joint = shape.config.format.round0 == Round0Trees::One;
+    let mut out = Vec::new();
+    for &(vars, width) in shape.groups.iter().flatten() {
+        for (r, round) in shape.rounds(vars, width)?.iter().enumerate() {
+            let trees = if r == 0 && width > 1 && !joint { width } else { 1 };
+            out.push((r, round.depth, round.queries, trees));
+            if let Some(prefix) = round.prefix {
+                out.push((r, prefix.depth, round.queries, 1));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Tool branch only: `(GKR trees, argue bins, argues)` of `shape`.
+pub(crate) fn wsize_argue(shape: &TightShape) -> (usize, usize, usize) {
+    (
+        shape.argues.iter().map(|a| a.trees).sum(),
+        shape.argues.iter().map(|a| a.bins.len()).sum(),
+        shape.argues.len(),
+    )
+}
+
 pub(crate) fn decode_tight(
     bytes: &[u8],
     shape: &TightShape,
@@ -1942,6 +1969,7 @@ pub(crate) fn decode_tight(
     state: std::ops::Range<usize>,
 ) -> Result<WlfmProof, String> {
     use multilinear::whir_chain::Round0Trees;
+    super::wsize::stash(bytes, shape, &words, &state);
     check_wire_len(bytes)?;
     let mut r = Reader::dedup(bytes);
     r.tight = true;

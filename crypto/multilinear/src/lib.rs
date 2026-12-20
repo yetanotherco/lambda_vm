@@ -350,3 +350,4 @@ pub enum Error {
 // loads it), with `math_cuda::NODE_BYTES` = `WHIR_DIGEST_BYTES`.
 #[cfg(feature = "cuda")]
 const _: () = assert!(math_cuda::NODE_BYTES == crate::whir_hash::WHIR_DIGEST_BYTES);
+pub mod wsize_probe;

@@ -6486,7 +6486,9 @@ pub(crate) fn verify_wlfm(
     proof: &WlfmProof,
     claimed: &[(u32, LfmWord)],
 ) -> Result<(), String> {
-    verify_wlfm_with(artifacts, proof, claimed, VerifierChecks::ALL)
+    let _ = multilinear::wsize_probe::take();
+    verify_wlfm_with(artifacts, proof, claimed, VerifierChecks::ALL)?;
+    super::wsize::report(artifacts, proof)
 }
 
 /// [`verify_wlfm`] with the prepared openings skipped or the batched argue's
