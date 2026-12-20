@@ -27,6 +27,10 @@
 //! against `local_bytes::preprocessed_columns` and the receivers of
 //! `local_bytes::bus_interactions()`.
 //!
+//! `formal/export/keccak_rc.json` holds the whole KECCAK_RC table and
+//! `formal/export/decode.json` DECODE's packing samples and three of its table
+//! entries; their tests say what each is checked against.
+//!
 //! `formal/export/bus_ids.json` holds the bus ID of each channel in the Lean
 //! verifier proofs, checked against `BusId`.
 //!
