@@ -353,6 +353,7 @@ impl ResidentCoordinator {
 /// the profile is `LAMBDA_VM_COMPRESSION`'s, else the default. A design B build takes its
 /// release files only under the key that pins them (`key`, `--verifier-key`): without one it
 /// says that the published file was not checked.
+#[allow(clippy::too_many_arguments)]
 pub fn prove(
     topology: &Path,
     elf: &Path,
