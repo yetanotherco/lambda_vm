@@ -2999,12 +2999,15 @@ pub(crate) enum TableSource {
 
 /// [`program_prep_groups`] and [`b3l_prep_groups`]' tables from a program's
 /// rows alone, each LFM chip's cut at `2^cut` rows ([`chip_chunk_rows`]):
-/// the tables in table order, each LFM chip's chunks, and the lean shape.
+/// the tables in table order, each LFM chip's chunks, and the lean shape. Refused when a family's
+/// chunks hold fewer rows than the program has (a stated shape that does not cover it): the rows
+/// past the last chunk would be in no table.
+#[allow(clippy::type_complexity)]
 pub(crate) fn table_rows(
     rows: &ProgramRows,
     cut: u32,
     cuts: &ChipCuts,
-) -> (Vec<TableRows>, Vec<Vec<usize>>, B3lShape) {
+) -> Result<(Vec<TableRows>, Vec<Vec<usize>>, B3lShape), String> {
     use super::compiler::chip;
     let padded = super::layout::padded_rows;
     // The LFM chips' groups as `program_prep_groups` lists them: `(chip, first
@@ -3057,6 +3060,7 @@ pub(crate) fn table_rows(
             .as_ref()
             .and_then(|p| p.lfm.get(_k).cloned().flatten())
             .unwrap_or(chunks);
+        holds_rows("LFM group", _k, &chunks, real)?;
         let mut start = 0usize;
         for &rows in &chunks {
             let end = (start + rows).min(real.max(start));
@@ -3106,8 +3110,26 @@ pub(crate) fn table_rows(
         }
         b3l
     };
+    let compressions = rows.real[chip::B3L];
+    let b2l_compressions = rows.real[chip::B2L];
+    for (k, (chunks, real)) in [
+        (&b3l.rounds[..], compressions * super::blake3_lean::ROUNDS),
+        (&b3l.heads, compressions),
+        (&b3l.muxes, rows.real[chip::MUX]),
+        (&b3l.caps, rows.real[chip::CAP]),
+        (&b3l.cap_reads, rows.real[chip::CAP_READ]),
+        (
+            b3l.b2l_rounds(),
+            b2l_compressions * super::blake2b_lean::ROUNDS,
+        ),
+        (b3l.b2l_heads(), b2l_compressions),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        holds_rows("lean family", k, chunks, real)?;
+    }
     if !b3l.is_empty() {
-        let compressions = rows.real[chip::B3L];
         let mut start = 0usize;
         for &padded_rows in &b3l.rounds {
             tables.push(TableRows {
@@ -3137,7 +3159,6 @@ pub(crate) fn table_rows(
             }
         };
         chunked(chip::B3L, &b3l.heads, &mut tables);
-        let b2l_compressions = rows.real[chip::B2L];
         let mut start = 0usize;
         for &padded_rows in b3l.b2l_rounds() {
             tables.push(TableRows {
@@ -3167,7 +3188,18 @@ pub(crate) fn table_rows(
         chunked(chip::CAP, &b3l.caps, &mut tables);
         chunked(chip::CAP_READ, &b3l.cap_reads, &mut tables);
     }
-    (tables, lfm_chunks, b3l)
+    Ok((tables, lfm_chunks, b3l))
+}
+
+/// Refused when family `k`'s `chunks` hold fewer rows than its `real` ones ([`table_rows`]).
+fn holds_rows(what: &str, k: usize, chunks: &[usize], real: usize) -> Result<(), String> {
+    let held: usize = chunks.iter().sum();
+    if held < real {
+        return Err(format!(
+            "{what} {k}: its tables hold {held} rows and the program has {real}: refused"
+        ));
+    }
+    Ok(())
 }
 
 /// A table's AIR kind: its source's variant, and the chip of a chip table. Every table of one
@@ -3202,10 +3234,10 @@ pub(crate) fn chunks_under(
     m: canon_tiers::Mode,
     rows: &ProgramRows,
     cuts: &ChipCuts,
-) -> (Vec<Vec<usize>>, B3lShape) {
+) -> Result<(Vec<Vec<usize>>, B3lShape), String> {
     canon_tiers::trial(m, || {
-        let (_, lfm, b3l) = table_rows(rows, chunk_log(), cuts);
-        (lfm, b3l)
+        let (_, lfm, b3l) = table_rows(rows, chunk_log(), cuts)?;
+        Ok((lfm, b3l))
     })
 }
 
@@ -3221,7 +3253,7 @@ pub(crate) fn wlfm_shape_facts(
     rounds: Option<u8>,
 ) -> Result<ShapeFacts, String> {
     let cut = chunk_log();
-    let (tables, _, _) = table_rows(rows, cut, &levers.cuts);
+    let (tables, _, _) = table_rows(rows, cut, &levers.cuts)?;
     let missing = {
         let w = KIND_WIDTHS.lock().expect("kind widths");
         tables.iter().any(|t| !w.contains_key(&table_kind(t)))
@@ -3298,7 +3330,7 @@ pub(crate) fn wlfm_shape(
     rounds: Option<u8>,
     cut: u32,
 ) -> Result<WlfmShape, String> {
-    let (tables, lfm_chunks, b3l) = table_rows(rows, cut, &levers.cuts);
+    let (tables, lfm_chunks, b3l) = table_rows(rows, cut, &levers.cuts)?;
     let lfm = whir_lfm_airs_with(&air_options(), levers.witness_mult);
     let chip_count = lfm.air_refs().len();
     if chip_count != lfm_chunks.len() {

@@ -1157,7 +1157,7 @@ fn canon_choose(
     // Design B: a level that ends a tier chain is proved with its lean tables recut. Decided here,
     // from the tier the stop decision reads, so the recut never enters that decision.
     let recut = if kind == ChainKind::TierClosing && facts(m)?.2 {
-        let (lfm, b3l) = super::wlfm::chunks_under(m, &rows, &levers.cuts);
+        let (lfm, b3l) = super::wlfm::chunks_under(m, &rows, &levers.cuts)?;
         super::designb_tier::last_recut(&lfm, &b3l, last, index, rounds)
             .map(|b3l| Mode::Stated(ct::register_stated(ct::Stated { lfm, b3l })))
     } else {
@@ -1251,7 +1251,7 @@ fn cover_in(
     use super::compiler::chip;
     use super::designb_tier::{TierNeeds, tier_bytes};
     use super::wlfm::canon_tiers::{self as ct, Mode};
-    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts);
+    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts)?;
     let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
     let tier = super::route2_key::LastShape {
         lfm_chunks: lfm.iter().map(|c| v(c)).collect(),
@@ -1271,7 +1271,7 @@ fn cover_in(
     }
     // What a covering tier must hold: each LFM group's rows (the range group's natural chunks)
     // and each lean family's (the round rows as the natural shape cuts them).
-    let (natural_lfm, natural_b3l) = super::wlfm::chunks_under(Mode::Natural, rows, &levers.cuts);
+    let (natural_lfm, natural_b3l) = super::wlfm::chunks_under(Mode::Natural, rows, &levers.cuts)?;
     let groups = [
         Some(chip::CONST),
         Some(chip::BALU),
@@ -4923,7 +4923,7 @@ fn verify_levels_with_points(
     last: LastProof<'_>,
     points: &[&[Vec<crate::tables::types::FEE>]],
     grouped: bool,
-    kc: Option<super::designb_host::verify::KcPin>,
+    kc: Option<KcPin>,
 ) -> Result<(), String> {
     check_stop(stop)?;
     let top = plan.top_layout().total();
@@ -5376,8 +5376,11 @@ fn paged_level1_digest(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
-    let made =
-        super::designb_host::with_v3_cuts(plan, || plan.closed_block_program_marked_timed(true));
+    let made = super::compiler::paging::with_v3_cuts(
+        plan,
+        super::compiler::paging::PagedBy::Verifier,
+        || plan.closed_block_program_marked_timed(true),
+    );
     hook::ON.with(|o| o.set(false));
     // The verifier's paged program owns its page order; nothing process-wide to clear.
     let (program, _, _) = made?;
@@ -5464,6 +5467,12 @@ type Level1Checked<'a> = (
 type Level1Key = Option<&'static super::designb_host::verify::ReleaseKey>;
 #[cfg(feature = "blake2b-320")]
 type Level1Key = Option<std::convert::Infallible>;
+
+/// The K / C pin a verify entry hands down to its walk; a BLAKE2b-320 build has no walk.
+#[cfg(not(feature = "blake2b-320"))]
+use super::designb_host::verify::KcPin;
+#[cfg(feature = "blake2b-320")]
+type KcPin = std::convert::Infallible;
 
 #[cfg(not(feature = "blake2b-320"))]
 fn level1_key(last: LastProof<'_>) -> Result<Level1Key, String> {
@@ -5552,7 +5561,7 @@ fn level1_shape<'a>(
     points: &'a [Vec<crate::tables::types::FEE>],
     grouped: bool,
     lap: &mut Lap,
-    kc: Option<super::designb_host::verify::KcPin>,
+    kc: Option<KcPin>,
 ) -> Result<Level1Shape<'a>, String> {
     #[cfg(feature = "blake2b-320")]
     let _ = kc;
@@ -5576,7 +5585,7 @@ pub(crate) fn keyed_shape<'a>(
     points: &'a [Vec<crate::tables::types::FEE>],
     grouped: bool,
     lap: &mut Lap,
-    kc: Option<super::designb_host::verify::KcPin>,
+    kc: Option<KcPin>,
 ) -> Result<KeyedShape<'a>, String> {
     let PiecesLevel {
         of,
@@ -5620,8 +5629,11 @@ fn cross_check_level1(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
-    let made =
-        super::designb_host::with_v3_cuts(plan, || plan.closed_block_program_marked_timed(true));
+    let made = super::compiler::paging::with_v3_cuts(
+        plan,
+        super::compiler::paging::PagedBy::Verifier,
+        || plan.closed_block_program_marked_timed(true),
+    );
     hook::ON.with(|o| o.set(false));
     let (program, _, _) = made?;
     let level = build_level_bound(
@@ -5938,7 +5950,7 @@ pub fn designb_tier_key(
         None
     };
     let mut a = child.artifacts;
-    a.program_id = Default::default();
+    a.program_id = [0; std::mem::size_of::<multilinear::whir_commit::Commitment>()];
     a.bound = None;
     Ok((
         format!(
@@ -5979,19 +5991,34 @@ pub(crate) fn designb_tier_entry(
     tier_chain(plan, child_of_build(plan, &build, 1), stop, last)
 }
 
-/// Design B change U, the release: the chain above the level-1 tier `l1` (a tier file's entry,
-/// its chunks stated), built as [`designb_tier_entry`] builds a statement's: the upper levels are
-/// a function of the tier alone. `plan` gives the round form and the word layout.
+/// Design B change U, the release: the chain above the level-1 tier of entry `old` (its chunks
+/// stated), built as [`designb_tier_entry`] builds a statement's and held to that entry
+/// ([`holds_old_last`]): the upper levels are a function of the tier alone. `plan` gives the round
+/// form and the word layout.
 pub(crate) fn tier_entry_of_shape(
     plan: &WhirBlockPlan,
-    l1: &super::route2_key::LastShape,
+    old: &super::designb_tier::TierEntry,
     compression: ProofCompression,
 ) -> Result<super::designb_tier::TierEntry, String> {
+    let (stop, last) = (compression.stop(), compression.last());
+    let build = stated_level(plan, &old.l1, (stop, 1), last)?;
+    let child = child_of_build(plan, &build, 1);
+    tier_chain_from(plan, child, 1, plan.greedy_lean_tail, stop, last, Some(old))
+}
+
+/// The shape-only build of a digested base level at `at` (1: level 1; 2: the range join) from its
+/// tier `l1` alone, its chunks stated, bound to `plan`'s identity: which statement binds a base
+/// level enters no level above it under change U.
+pub(crate) fn stated_level(
+    plan: &WhirBlockPlan,
+    l1: &super::route2_key::LastShape,
+    at: (LevelStop, usize),
+    last: LastLevel,
+) -> Result<WlfmBuild, String> {
     use super::compiler::chip;
     use super::wlfm::canon_tiers::{self as ct, Mode};
-    let (stop, last) = (compression.stop(), compression.last());
     if !l1.b3l[5].is_empty() || !l1.b3l[6].is_empty() {
-        return Err("a level-1 tier states BLAKE2b tables: refused".into());
+        return Err("a base level's tier states BLAKE2b tables: refused".into());
     }
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
     // The BLAKE2b suites' shape has two more fields (empty here).
@@ -6030,19 +6057,21 @@ pub(crate) fn tier_entry_of_shape(
     ] {
         totals[c] = chunks.iter().sum();
     }
+    // A compression has a row in the heads and seven in the rounds: as many as both hold.
+    let rounds = b3l.rounds.iter().sum::<usize>() / super::blake3_lean::ROUNDS;
+    totals[chip::B3L] = totals[chip::B3L].min(rounds);
     let stated = ct::Stated {
         lfm: l1.lfm_chunks.iter().map(|c| u(c)).collect(),
         b3l,
     };
     let mode = Mode::Stated(ct::register_stated(stated));
     let (_rows, build) = ct::trial(mode, || {
-        level_shape_of_totals(plan, totals, (stop, 1), last, *plan.id())
+        level_shape_of_totals(plan, totals, at, last, *plan.id())
     })?;
-    let child = child_of_build(plan, &build, 1);
-    if super::designb_tier::level1_tier(&child.artifacts) != *l1 {
-        return Err("the stated level-1 tier is not the shape it builds".into());
+    if super::designb_tier::level1_tier(&build.artifacts) != *l1 {
+        return Err("the stated tier is not the shape it builds".into());
     }
-    tier_chain(plan, child, stop, last)
+    Ok(build)
 }
 
 /// Design B change U, the chain recount: a level's WHIR opening chains as its verifier cuts them
@@ -6085,11 +6114,71 @@ pub(crate) fn tier_chain(
     stop: LevelStop,
     last: LastLevel,
 ) -> Result<super::designb_tier::TierEntry, String> {
-    tier_chain_from(plan, child, 1, plan.greedy_lean_tail, stop, last)
+    tier_chain_from(plan, child, 1, plan.greedy_lean_tail, stop, last, None)
+}
+
+/// A rebuilt chain's last level held to the entry `old` it is rebuilt from: `program` (its last
+/// level's, of `levels` levels) proved at the entry's stated tables must give the entry's closing
+/// roots and identity. The roots commit to every instruction of the program, whose constants are
+/// the level below's identity and roots, so this anchors the whole chain, one with no level between
+/// the base and the last included: only the cut of the last level can then differ.
+pub(crate) fn holds_old_last(
+    program: &LfmProgram,
+    rounds: Option<u8>,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    kind: ChainKind,
+    old: &super::designb_tier::TierEntry,
+) -> Result<(), String> {
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    if at.1 != usize::from(old.levels) {
+        return Err(format!(
+            "the rebuilt chain has {} levels and the entry {}: refused",
+            at.1, old.levels
+        ));
+    }
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    let s = &old.last;
+    // The BLAKE2b suites' shape has two more fields (empty here).
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    let b3l = super::b3l_tables::B3lShape {
+        rounds: u(&s.b3l[0]),
+        heads: u(&s.b3l[1]),
+        muxes: u(&s.b3l[2]),
+        caps: u(&s.b3l[3]),
+        cap_reads: u(&s.b3l[4]),
+        ..Default::default()
+    };
+    let lfm = s.lfm_chunks.iter().map(|c| u(c)).collect();
+    let mode = Mode::Stated(ct::register_stated(ct::Stated { lfm, b3l }));
+    let a = ct::trial(mode, || {
+        build_of_program(program, rounds, true, at, last, kind)
+    })?
+    .artifacts;
+    let roots: Vec<_> = a
+        .stacks
+        .iter()
+        .flat_map(|s| s.roots.iter().copied())
+        .collect();
+    if super::route2_key::LastShape::of(&a) != old.last
+        || roots != old.last_roots
+        || a.program_id != old.last_id()?
+    {
+        return Err(
+            "the rebuilt chain's last level, cut as the entry states it, has another root or \
+             identity than the entry's: refused"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// ★ [`tier_chain`] above a digested base level `first` (1: level 1; 2: the range join, its
 /// programs cut with `greedy_lean_tail` as the range wrap cuts them), keyed by the base's tier.
+/// With `old`, a rebuild of that entry: its last level is held to it ([`holds_old_last`]).
 pub(crate) fn tier_chain_from(
     plan: &WhirBlockPlan,
     mut child: WlfmChild,
@@ -6097,6 +6186,7 @@ pub(crate) fn tier_chain_from(
     greedy_lean_tail: bool,
     stop: LevelStop,
     last: LastLevel,
+    old: Option<&super::designb_tier::TierEntry>,
 ) -> Result<super::designb_tier::TierEntry, String> {
     if !super::designb_tier::id_as_cells(&child.artifacts) {
         return Err("a tier chain stands on a digested base level under change U".into());
@@ -6122,13 +6212,17 @@ pub(crate) fn tier_chain_from(
             ChainKind::after(&child.artifacts),
         )?;
         let Level { program, build } = level;
-        drop(program);
         upper_ids.push(build.artifacts.program_id);
         eprintln!(
             "TIER CHAINS level {index}: {}",
             chain_census(&build.artifacts)?
         );
         if !level_more(stop, index, &build) {
+            if let Some(old) = old {
+                let kind = ChainKind::after(&child.artifacts);
+                let rounds = child.artifacts.rounds;
+                holds_old_last(&program, rounds, (stop, index), last, kind, old)?;
+            }
             let stated = if super::designb_tier::TIER_LAST_EVALUATED {
                 if !build.artifacts.prep.is_evaluated() {
                     return Err(format!(
@@ -6331,7 +6425,7 @@ pub(crate) fn shape_in_pieces<'a>(
     let points = points_for_tables(&build.artifacts, points, grouped)?;
     let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
     let frame = LevelFrame::new(
-        super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log(), &build.artifacts.cuts).0,
+        super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log(), &build.artifacts.cuts)?.0,
         &build.artifacts.counts,
         &points,
         pieces.totals,
@@ -7127,6 +7221,7 @@ pub fn prove_blake3_block_compression_fixed(
             "block compression proving requires a test subprocess with {DEFAULT_BLOCK_CHILD_ENV}"
         ));
     }
+    super::release_files::refuse_without_bundle()?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
     ZfFormat::install(format.zf)?;
     crate::base_only::refuse_recursion()?;
@@ -7247,14 +7342,18 @@ fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
     super::compiler::note_split();
-    let made = super::designb_host::with_v3_cuts(plan, || {
-        plan.closed_block_program_marked_beside(
-            true,
-            Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
-                super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
-            }),
-        )
-    });
+    let made = super::compiler::paging::with_v3_cuts(
+        plan,
+        super::compiler::paging::PagedBy::Prover,
+        || {
+            plan.closed_block_program_marked_beside(
+                true,
+                Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
+                    super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
+                }),
+            )
+        },
+    );
     hook::ON.with(|o| o.set(false));
     let ((program, marks, (walk, compiled)), setup) = made?;
     eprintln!("PAGED L1: walk {walk:.3}s compile (paged join) {compiled:.3}s");

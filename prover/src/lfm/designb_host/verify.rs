@@ -174,6 +174,32 @@ fn rom_pin_holds(path: &str, digest: &[u8; 32], pin: Option<[u8; 32]>) -> Result
     }
 }
 
+/// The K / C bundle `b` of `path` was made for the release `key` is of: its ELF, ROM and macros.
+#[cfg(all(feature = "parallel", feature = "canon-tiers"))]
+pub(crate) fn bundle_is_for(
+    path: &str,
+    b: &super::super::kc_bundle::KcBundle,
+    key: &super::super::verifier_key::VerifierKey,
+) -> Result<(), String> {
+    use super::super::kc_bundle::hex;
+    let ids = [
+        ("ELF", Some(*key.elf_digest().as_bytes()), b.ids.elf),
+        ("ROM", key.designb_rom(), b.ids.rom),
+        ("release macros", key.designb_macros(), b.ids.macros),
+    ];
+    for (what, keyed, made) in ids {
+        if keyed != Some(made) {
+            return Err(format!(
+                "the design B K / C bundle {path} was made for another {what} ({}; the verifier \
+                 key's {}): refused",
+                hex(&made),
+                keyed.map_or("none".into(), |k| hex(&k))
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// ★ kcsound stage 3: the K / C bundle ([`super::super::kc_bundle::KC_BUNDLE_ENV`]) is taken only
 /// under a version-7 verifier key that pins the digest of the bytes this process parsed
 /// ([`super::super::verifier_key::VerifierKey::designb_kc_bundle`]); a key that pins one needs the
@@ -215,21 +241,7 @@ pub(crate) fn check_kc_pin(
                     ));
                 }
                 let key = key.expect("a pin has a key");
-                let ids = [
-                    ("ELF", Some(*key.elf_digest().as_bytes()), b.ids.elf),
-                    ("ROM", key.designb_rom(), b.ids.rom),
-                    ("release macros", key.designb_macros(), b.ids.macros),
-                ];
-                for (what, keyed, made) in ids {
-                    if keyed != Some(made) {
-                        return Err(format!(
-                            "the design B K / C bundle {path} was made for another {what} ({}; \
-                             the verifier key's {}): refused",
-                            hex(&made),
-                            keyed.map_or("none".into(), |k| hex(&k))
-                        ));
-                    }
-                }
+                bundle_is_for(path, b, key)?;
                 KC_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
@@ -2066,7 +2078,7 @@ pub(crate) fn level1_values(
 
     // The level's tables, and a point for each one with instruction columns.
     let (trows, _, _) =
-        super::super::wlfm::table_rows(rows, super::super::wlfm::wlfm_chunk_log(), &a.cuts);
+        super::super::wlfm::table_rows(rows, super::super::wlfm::wlfm_chunk_log(), &a.cuts)?;
     if trows.len() != a.counts.len() {
         return Err(format!(
             "design B verify: {} tables for {} column counts",

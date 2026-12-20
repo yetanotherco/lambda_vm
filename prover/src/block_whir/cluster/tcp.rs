@@ -12,6 +12,7 @@ use crate::lfm::{
     last_level::{LastLevel, ProofCompression},
     levels::level_rounds,
     merkle_cap::CapMux,
+    release_files::ReleaseFiles,
     whir_block::{WhirBlockPlan, group_arena_words, leaf_arena_under},
     wlfm::{LeafArtifacts, WlfmProof},
     wlfm_leg::WlfmChild,
@@ -22,6 +23,7 @@ use rkyv::util::AlignedVec;
 use stark::multilinear_block::replica::{self, Committed, GroupParts, GroupShape, SealedPlan};
 use std::{
     cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -90,6 +92,10 @@ struct Endpoint {
 /// handshake. Worker copies may replace every other token with `-`.
 /// The optional `deadlines-ms` line sets startup, commit and opening limits
 /// (defaults: 5 s, 30 s and 30 s). Set larger limits for larger workloads.
+/// A design B worker reads its release files (hundreds of megabytes) before it
+/// opens its port, and its handshake needs their digests: a one-shot
+/// coordinator dials again until startup ends, so that limit must cover a
+/// worker's read from a cold disk when the two start together.
 /// A worker serving several attempts (`cli worker --runs N`) waits startup
 /// for the first and the optional `next-attempt-ms` limit (default 600 s)
 /// for each later one, from the end of the attempt before: long enough for
@@ -391,6 +397,10 @@ pub(crate) struct Session {
     peers: Mutex<Vec<Connection>>,
     /// What this session knows of each worker, by its id.
     seen: Mutex<Vec<Seen>>,
+    /// The workers the last attempt could not use though they answered a dial.
+    away: Mutex<BTreeMap<usize, Away>>,
+    /// Whether this coordinator's own release files were held to a verifier key at its start.
+    keyed: bool,
 }
 
 /// A worker as a resident coordinator last saw it. A worker's first start may take the whole
@@ -440,6 +450,51 @@ fn worker_gone_line(id: usize, since: u64, now: u64) -> String {
     )
 }
 
+/// Why a worker that can be dialled is not used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Away {
+    /// Its last handshake failed, with [`worker_refused_line`]'s word.
+    Refused(String),
+    /// It did not answer within a limit: in the handshake (`startup`) or after it (`job`). Until
+    /// an attempt succeeds with it, it gets [`REFUSED_PATIENCE`] for each first answer, not the
+    /// whole limit again.
+    Stalled(&'static str),
+}
+
+/// The log line of a block proved locally because worker `id` did not answer within a limit. Its
+/// words are fixed: a watchdog matches `CLUSTER WORKER STALLED`. `why` is `startup` (it did not
+/// take the connection or never ended the handshake) or `job` (it was authenticated and stopped
+/// answering after that). `CLUSTER WORKER BACK W<id>` follows the first block it proves again.
+fn worker_stalled_line(id: usize, why: &str) -> String {
+    format!("CLUSTER WORKER STALLED W{id} why={why} PROVING LOCALLY")
+}
+
+/// The log line of a block proved locally because worker `id` answered and was turned away. Its
+/// words are fixed: a watchdog matches `CLUSTER WORKER REFUSED`. `why` is one word: the release
+/// files that differ, by their environment words and joined by commas; `build-or-settings`
+/// (another executable, other proof options, guest, topology or token); or `closed-in-handshake`
+/// (it hung up before it was authenticated, as a build of another frame version does).
+/// `CLUSTER WORKER BACK W<id>` follows once it is accepted.
+fn worker_refused_line(id: usize, why: &str) -> String {
+    format!("CLUSTER WORKER REFUSED W{id} why={why} PROVING LOCALLY")
+}
+
+/// [`worker_refused_line`]'s word for the failed handshake `error`; `None`: a limit passed.
+fn refusal_word(error: &io::Error) -> Option<String> {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    if let Some(refused) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<wire::Refused>())
+    {
+        return Some(refused.why.clone());
+    }
+    matches!(
+        error.kind(),
+        BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+    )
+    .then(|| "closed-in-handshake".into())
+}
+
 fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -447,13 +502,18 @@ fn unix_ms() -> u64 {
 }
 
 impl Session {
-    pub(crate) fn new(elf: Vec<u8>) -> Result<Self, Error> {
+    /// `keyed`: the caller held this process's release files to a verifier key.
+    pub(crate) fn new(elf: Vec<u8>, keyed: bool) -> Result<Self, Error> {
         let guest = SessionGuest::new(elf)?;
+        // Read here, before the first block: every connection compares them.
+        ReleaseFiles::loaded_to_prove().map_err(fail)?;
         lock_block_pool();
         Ok(Self {
             guest,
             peers: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
+            away: Mutex::new(BTreeMap::new()),
+            keyed,
         })
     }
 
@@ -471,6 +531,16 @@ impl Session {
         let seen = seen.unwrap_or_default();
         let made = connect(address, deadline, seen.refused_until(deadline, local_proof));
         let refused = matches!(&made, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+        match &made {
+            Err(error) if passed_limit(error) => {
+                let stalled = Away::Stalled("startup");
+                self.away.lock().unwrap().insert(id, stalled);
+            }
+            Err(_) => {
+                self.away.lock().unwrap().remove(&id);
+            }
+            Ok(_) => {}
+        }
         if made.is_ok() || refused {
             if made.is_ok() && matches!(seen, Seen::Gone { .. }) {
                 eprintln!("CLUSTER WORKER BACK W{id}");
@@ -484,8 +554,65 @@ impl Session {
         made
     }
 
-    /// Says in the log, one line a worker, which workers are gone ([`worker_gone_line`]).
-    pub(crate) fn log_gone_workers(&self) {
+    /// Keeps what the handshake with worker `id` ended in. One that stalled before is not back
+    /// yet: its listener answers for a driver that may still hang.
+    fn shook_hands(&self, id: usize, failed: Option<&io::Error>) {
+        let mut all = self.away.lock().unwrap();
+        match (failed.map(refusal_word), all.get(&id)) {
+            (Some(Some(why)), _) => {
+                all.insert(id, Away::Refused(why));
+            }
+            (Some(None), _) => {
+                all.insert(id, Away::Stalled("startup"));
+            }
+            (None, Some(Away::Refused(_))) => {
+                all.remove(&id);
+                eprintln!("CLUSTER WORKER BACK W{id}");
+            }
+            (None, Some(Away::Stalled(_))) => {
+                all.insert(id, Away::Stalled("job"));
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Whether worker `id` stalled and has not proved since.
+    fn stalled(&self, id: usize) -> bool {
+        matches!(self.away.lock().unwrap().get(&id), Some(Away::Stalled(_)))
+    }
+
+    /// An attempt ended because worker `id` passed a limit (`None`: one of the `workers`). The
+    /// dial and the handshake keep theirs, so one not named yet stopped after them.
+    pub(crate) fn passed_a_limit(&self, id: Option<usize>, workers: usize) {
+        let mut all = self.away.lock().unwrap();
+        for id in id.map_or(0..workers, |id| id..id + 1) {
+            all.entry(id).or_insert(Away::Stalled("job"));
+        }
+    }
+
+    /// An attempt succeeded: every worker is back.
+    pub(crate) fn all_back(&self) {
+        for id in std::mem::take(&mut *self.away.lock().unwrap()).into_keys() {
+            eprintln!("CLUSTER WORKER BACK W{id}");
+        }
+    }
+
+    /// Whether the release files of this coordinator are known to be the release's.
+    pub(crate) fn keyed(&self) -> bool {
+        self.keyed
+    }
+
+    /// Says in the log, one line a worker, which workers the block is proved without: those turned
+    /// away ([`worker_refused_line`]), those that stopped answering ([`worker_stalled_line`]) and
+    /// those gone ([`worker_gone_line`]).
+    pub(crate) fn log_missing_workers(&self) {
+        for (&id, away) in self.away.lock().unwrap().iter() {
+            let line = match away {
+                Away::Refused(why) => worker_refused_line(id, why),
+                Away::Stalled(why) => worker_stalled_line(id, why),
+            };
+            eprintln!("{line}");
+        }
         for (id, seen) in self.seen.lock().unwrap().iter().enumerate() {
             if let Seen::Gone { since } = seen {
                 eprintln!("{}", worker_gone_line(id, *since, unix_ms()));
@@ -976,10 +1103,17 @@ fn peer_io(error: io::Error) -> Error {
         BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected,
         UnexpectedEof,
     };
-    let socket_error = error
+    let context = error
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<IoContext>())
-        .map_or(&error, |context| &context.error);
+        .and_then(|inner| inner.downcast_ref::<IoContext>());
+    let worker = context.and_then(|context| context.worker);
+    let socket_error = context.map_or(&error, |context| &context.error);
+    let refused = socket_error
+        .get_ref()
+        .is_some_and(|e| e.is::<wire::Refused>());
+    if refused {
+        return Error::ClusterRefused(format!("cluster TCP: {error}"));
+    }
     if socket_error.raw_os_error() == Some(libc::ETIMEDOUT)
         || matches!(
             socket_error.kind(),
@@ -992,6 +1126,8 @@ fn peer_io(error: io::Error) -> Error {
         )
     {
         Error::ClusterTransport(format!("cluster TCP: {error}"))
+    } else if passed_limit(socket_error) {
+        Error::ClusterStalled(worker, format!("cluster TCP: {error}"))
     } else {
         fail(error)
     }
@@ -999,6 +1135,8 @@ fn peer_io(error: io::Error) -> Error {
 
 #[derive(Debug)]
 struct IoContext {
+    /// The worker the failed call was with.
+    worker: Option<usize>,
     context: String,
     error: io::Error,
 }
@@ -1011,14 +1149,44 @@ impl std::fmt::Display for IoContext {
 
 impl std::error::Error for IoContext {}
 
+#[cfg(test)]
 fn io_context(error: io::Error, context: impl std::fmt::Display) -> io::Error {
+    with_context(error, None, context)
+}
+
+/// `error` of a call with worker `id` in phase `phase`.
+fn worker_context(error: io::Error, id: usize, phase: &str) -> io::Error {
+    with_context(error, Some(id), format_args!("worker {id} {phase}"))
+}
+
+fn with_context(
+    error: io::Error,
+    worker: Option<usize>,
+    context: impl std::fmt::Display,
+) -> io::Error {
     io::Error::new(
         error.kind(),
         IoContext {
+            worker,
             context: context.to_string(),
             error,
         },
     )
+}
+
+/// Whether `error` is a limit of ours that passed: a phase's, or the socket's, which is set to
+/// what is left of it. The kernel's own timeout is a lost connection.
+fn passed_limit(error: &io::Error) -> bool {
+    use io::ErrorKind::{TimedOut, WouldBlock};
+    matches!(error.kind(), TimedOut | WouldBlock) && error.raw_os_error() != Some(libc::ETIMEDOUT)
+}
+
+/// [`peer_io`] of a call with worker `id`, which a passed limit then names.
+fn peer_io_of(id: usize) -> impl Fn(io::Error) -> Error {
+    move |error| match peer_io(error) {
+        Error::ClusterStalled(_, message) => Error::ClusterStalled(Some(id), message),
+        other => other,
+    }
 }
 
 fn hash(bytes: &[u8]) -> Digest32 {
@@ -1111,6 +1279,7 @@ fn start_peers(
         ));
     }
     build_id()?;
+    let release = &ReleaseFiles::loaded_to_prove().map_err(wire::invalid)?;
     clock.mark("input-checked");
     on_checked(clock);
     let deadline = Instant::now() + topology.startup;
@@ -1152,22 +1321,35 @@ fn start_peers(
                                     )?,
                                     None => topology.context(id, &profile)?,
                                 };
+                                // One that stalled on an earlier block costs this one little.
+                                let brief = session.is_some_and(|s| s.stalled(id))
+                                    && topology.local_fallback();
+                                let by = if brief {
+                                    deadline.min(Instant::now() + REFUSED_PATIENCE)
+                                } else {
+                                    deadline
+                                };
                                 let stream = match session {
                                     Some(session) => session.dial(
                                         id,
                                         endpoint.address,
-                                        deadline,
+                                        by,
                                         topology.local_fallback(),
                                     )?,
-                                    None => connect(endpoint.address, deadline, deadline)?,
+                                    None => connect(endpoint.address, by, by)?,
                                 };
-                                let socket = wire::authenticate(
+                                let shaken = wire::authenticate(
                                     stream,
-                                    deadline,
+                                    by,
                                     endpoint.token.as_ref().unwrap(),
                                     &context,
+                                    release,
                                     true,
-                                )?;
+                                );
+                                if let Some(session) = session {
+                                    session.shook_hands(id, shaken.as_ref().err());
+                                }
+                                let socket = shaken?;
                                 if session.is_some() {
                                     socket.session_keepalive()?;
                                 }
@@ -1183,9 +1365,10 @@ fn start_peers(
                         if !send_inputs {
                             return Ok(socket);
                         }
+                        let by = Instant::now() + topology.commit;
                         let request = send_requested_inputs(
                             &socket,
-                            Instant::now() + topology.commit,
+                            (by, by),
                             attempt,
                             session.is_none().then_some(elf),
                             input,
@@ -1198,7 +1381,7 @@ fn start_peers(
                         }
                         Ok(socket)
                     };
-                    run().map_err(|error| io_context(error, format_args!("worker {id} startup")))
+                    run().map_err(|error| worker_context(error, id, "startup"))
                 })
             })
             .collect();
@@ -1219,6 +1402,8 @@ pub(in crate::block_whir) struct Coordinator<'a> {
     compression: ProofCompression,
     finished: AtomicBool,
     resident: bool,
+    /// By worker: whether it stalled on an earlier block ([`Away::Stalled`]).
+    brief: Vec<bool>,
 }
 
 impl<'a> Coordinator<'a> {
@@ -1280,6 +1465,9 @@ impl<'a> Coordinator<'a> {
             input_hash: hash(input),
             fixed,
         };
+        let brief = (0..topology.workers())
+            .map(|id| topology.fallback && session.is_some_and(|s| s.stalled(id)))
+            .collect();
         let peers = start_peers(
             topology,
             attempt,
@@ -1309,6 +1497,7 @@ impl<'a> Coordinator<'a> {
             compression,
             finished: AtomicBool::new(false),
             resident: session.is_some(),
+            brief,
         })
     }
 
@@ -1431,22 +1620,27 @@ impl Phase<'_> {
             }
             drop(tx);
             let result = (|| {
-                let mut remaining = self.peers.len();
-                while remaining > 0 {
-                    let (id, event) = rx.recv_timeout(wire::remaining(deadline)?).map_err(|e| {
-                        wire::invalid(format!(
-                            "{} deadline or disconnected readers: {e}",
-                            self.name
-                        ))
+                let mut open: BTreeSet<usize> = (0..self.peers.len()).collect();
+                while let Some(&waited) = open.first() {
+                    let limit = deadline.saturating_duration_since(Instant::now());
+                    let (id, event) = rx.recv_timeout(limit).map_err(|e| {
+                        let kind = match e {
+                            mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+                            mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::InvalidData,
+                        };
+                        let what = format!("{} deadline or disconnected readers: {e}", self.name);
+                        worker_context(io::Error::new(kind, what), waited, self.name)
                     })?;
                     match event {
                         Event::Frame(frame, kind, bytes) => admit(id, frame, kind, &bytes)
                             .map_err(|e| {
                                 wire::invalid(format!("worker {id} {}: {e}", self.name))
                             })?,
-                        Event::Done => remaining -= 1,
+                        Event::Done => {
+                            open.remove(&id);
+                        }
                         Event::Failed(e) => {
-                            return Err(io_context(e, format_args!("worker {id} {}", self.name)));
+                            return Err(worker_context(e, id, self.name));
                         }
                     }
                 }
@@ -4474,6 +4668,7 @@ struct WorkerListener<'a> {
     listener: TcpListener,
     token: &'a Digest32,
     context: Digest32,
+    release: ReleaseFiles,
     id: usize,
     last_rejection: Option<Instant>,
 }
@@ -4534,6 +4729,7 @@ impl<'a> WorkerListener<'a> {
             )));
         }
         check_memory_format(format)?;
+        let release = ReleaseFiles::loaded_to_prove().map_err(fail)?;
         lock_block_pool();
         let profile = profile(opts, format);
         let context = match guest {
@@ -4547,6 +4743,7 @@ impl<'a> WorkerListener<'a> {
             listener,
             token,
             context,
+            release,
             id,
             last_rejection: None,
         })
@@ -4560,7 +4757,14 @@ impl<'a> WorkerListener<'a> {
     ) -> Option<Connection> {
         let result = (|| {
             stream.set_nonblocking(false)?;
-            let socket = wire::authenticate(stream, deadline, self.token, &self.context, false)?;
+            let socket = wire::authenticate(
+                stream,
+                deadline,
+                self.token,
+                &self.context,
+                &self.release,
+                false,
+            )?;
             if resident {
                 socket.session_keepalive()?;
             }
@@ -5374,20 +5578,26 @@ fn prove_ranges_with(
                     let read = || {
                         // The worker's inputs and BeginCommit, beside the
                         // coordinator's own range.
+                        let now = Instant::now();
+                        let by = now + coordinator.topology.commit;
+                        let answer_by = match coordinator.brief.get(id) {
+                            Some(true) => by.min(now + REFUSED_PATIENCE),
+                            _ => by,
+                        };
                         let request = send_requested_inputs(
                             peer,
-                            Instant::now() + coordinator.topology.commit,
+                            (answer_by, by),
                             attempt,
                             (!coordinator.resident).then_some(elf),
                             input,
                         )
-                        .map_err(peer_io)?;
+                        .map_err(peer_io_of(id))?;
                         clock.mark_with(
                             format_args!("input-sent-W{id}"),
                             format_args!(" elf={} input={}", request.elf, request.input),
                         );
                         peer.write_frame(deadline, Kind::BeginCommit, attempt, &[])
-                            .map_err(peer_io)?;
+                            .map_err(peer_io_of(id))?;
                         let mut reader = peer.reader();
                         // The counts frame may come
                         // before the stream's close or the range's
@@ -5401,7 +5611,7 @@ fn prove_ranges_with(
                             }
                             let (_, kind, bytes) = reader
                                 .receive(deadline, Some(attempt), &kinds)
-                                .map_err(peer_io)?;
+                                .map_err(peer_io_of(id))?;
                             if kind == want {
                                 return Ok::<_, Error>(bytes);
                             }
@@ -5428,7 +5638,7 @@ fn prove_ranges_with(
                             None => {
                                 let (_, kind, bytes) = reader
                                     .receive(deadline, Some(attempt), COUNT_KINDS)
-                                    .map_err(peer_io)?;
+                                    .map_err(peer_io_of(id))?;
                                 clock.mark(format_args!("range-counts-received-W{id}"));
                                 (kind, bytes)
                             }
@@ -5493,7 +5703,10 @@ fn prove_ranges_with(
             return Err(cause.clone());
         }
         let mut metas = metas
-            .ok_or_else(|| fail("missing range receipt"))
+            .ok_or_else(|| match Instant::now() >= deadline {
+                true => Error::ClusterStalled(None, "cluster TCP: no range receipt in time".into()),
+                false => fail("missing range receipt"),
+            })
             .map_err(stop)?;
         clock.mark("range-metas-done");
         // Which earlier ranges state SHA-256 call tables: each one's
@@ -6311,15 +6524,16 @@ struct InputRequest {
     input: bool,
 }
 
+/// `answer_by`: when the worker's first answer to the job is due; `deadline`: when its inputs are.
 fn send_requested_inputs(
     socket: &Connection,
-    deadline: Instant,
+    (answer_by, deadline): (Instant, Instant),
     attempt: Attempt,
     elf: Option<&[u8]>,
     input: &[u8],
 ) -> WireResult<InputRequest> {
     let mut reader = socket.reader();
-    let (_, _, bytes) = reader.receive(deadline, Some(attempt), &[Kind::InputRequest])?;
+    let (_, _, bytes) = reader.receive(answer_by, Some(attempt), &[Kind::InputRequest])?;
     let request: InputRequest = wire::decode(&bytes)?;
     if request.elf && elf.is_none() {
         return Err(wire::invalid("worker requested the fixed session ELF"));
@@ -6596,9 +6810,14 @@ mod input_tests {
                 coordinator
                     .send(deadline, attempt, Kind::Start, &start_for(elf, input))
                     .unwrap();
-                let request =
-                    send_requested_inputs(&coordinator, deadline, attempt, Some(elf), input)
-                        .unwrap();
+                let request = send_requested_inputs(
+                    &coordinator,
+                    (deadline, deadline),
+                    attempt,
+                    Some(elf),
+                    input,
+                )
+                .unwrap();
                 assert_eq!(
                     request,
                     InputRequest {
@@ -6733,6 +6952,7 @@ windows 2",
                 listener: listener.try_clone().unwrap(),
                 token,
                 context,
+                release: ReleaseFiles::default(),
                 id,
                 last_rejection: None,
             };
@@ -6842,6 +7062,7 @@ mod resident_transport_tests {
                 listener,
                 token: &TOKEN,
                 context: CONTEXT,
+                release: ReleaseFiles::default(),
                 id: 0,
                 last_rejection: None,
             },
@@ -6855,6 +7076,7 @@ mod resident_transport_tests {
             deadline,
             &TOKEN,
             &CONTEXT,
+            &ReleaseFiles::default(),
             true,
         )
         .unwrap()
@@ -6909,6 +7131,75 @@ mod resident_transport_tests {
             worker_gone_line(0, 1_000, 63_500),
             "CLUSTER WORKER GONE W0 since_unix_ms=1000 for_s=62 PROVING LOCALLY"
         );
+        assert_eq!(
+            worker_refused_line(0, "LAMBDA_DESIGNB_KC_BUNDLE"),
+            "CLUSTER WORKER REFUSED W0 why=LAMBDA_DESIGNB_KC_BUNDLE PROVING LOCALLY"
+        );
+        assert_eq!(
+            worker_stalled_line(0, "job"),
+            "CLUSTER WORKER STALLED W0 why=job PROVING LOCALLY"
+        );
+    }
+
+    /// A worker of another build is turned away as [`Error::ClusterRefused`], kept for the log
+    /// line, and forgotten once a right one is accepted; a worker that hangs up in the handshake
+    /// stays a lost connection, which is retried, with its own word.
+    #[test]
+    fn a_refused_worker_is_named_until_a_right_one_is_accepted() {
+        let session = Session {
+            guest: SessionGuest {
+                elf: Vec::new(),
+                program: Elf {
+                    entry_point: 0,
+                    data: Vec::new(),
+                },
+                digest: [0; 32],
+            },
+            peers: Default::default(),
+            seen: Default::default(),
+            away: Default::default(),
+            keyed: false,
+        };
+        let (address, mut worker) = listener();
+        let shake = |context: &Digest32| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let stream = connect(address, deadline, deadline).unwrap();
+            let none = ReleaseFiles::default();
+            let made = wire::authenticate(stream, deadline, &TOKEN, context, &none, true);
+            session.shook_hands(0, made.as_ref().err());
+            made.err()
+        };
+        let word = || session.away.lock().unwrap().get(&0).cloned();
+        std::thread::scope(|scope| {
+            let served = scope.spawn(|| worker.accept(Instant::now() + STARTUP).map(|_| ()));
+            let error = shake(&[38; 32]).expect("another build");
+            assert!(matches!(
+                peer_io(io_context(error, "worker 0 startup")),
+                Error::ClusterRefused(message) if message.starts_with("cluster TCP: worker 0 ")
+            ));
+            assert_eq!(word(), Some(Away::Refused(wire::BUILD_OR_SETTINGS.into())));
+            assert!(shake(&CONTEXT).is_none());
+            assert_eq!(word(), None);
+            // A stalled one's listener may answer for it: only a proved block clears it.
+            session.passed_a_limit(Some(0), 1);
+            session.shook_hands(0, None);
+            assert!(session.stalled(0));
+            session.all_back();
+            assert!(!session.stalled(0));
+            served.join().unwrap().unwrap();
+        });
+        let hung_up = TcpListener::bind("127.0.0.1:0").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| drop(hung_up.accept().unwrap()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let stream = connect(hung_up.local_addr().unwrap(), deadline, deadline).unwrap();
+            let none = ReleaseFiles::default();
+            let error = wire::authenticate(stream, deadline, &TOKEN, &CONTEXT, &none, true)
+                .err()
+                .unwrap();
+            assert_eq!(refusal_word(&error).as_deref(), Some("closed-in-handshake"));
+            assert!(matches!(peer_io(error), Error::ClusterTransport(_)));
+        });
     }
 
     #[test]
@@ -7088,6 +7379,7 @@ mod repeat_tests {
             deadline,
             topology.endpoints[0].token.as_ref().unwrap(),
             &topology.context(0, &profile(opts, format)).unwrap(),
+            &ReleaseFiles::loaded().unwrap(),
             true,
         )
     }
@@ -7223,6 +7515,7 @@ mod repeat_tests {
                 compression: ProofCompression::DEFAULT,
                 finished: AtomicBool::new(false),
                 resident: false,
+                brief: Vec::new(),
             });
             worker.join().unwrap().unwrap();
         });
@@ -7404,13 +7697,13 @@ mod tests {
 
         let deadline = wire::remaining(Instant::now()).unwrap_err();
         assert!(matches!(
-            peer_io(io_context(deadline, "worker 0 startup")),
-            Error::Prover(_)
+            peer_io(worker_context(deadline, 0, "startup")),
+            Error::ClusterStalled(Some(0), _)
         ));
         let would_block = io::Error::from_raw_os_error(libc::EAGAIN);
         assert!(matches!(
             peer_io(io_context(would_block, "worker 0 startup")),
-            Error::Prover(_)
+            Error::ClusterStalled(None, _)
         ));
     }
 
@@ -7654,6 +7947,7 @@ mod tests {
                     deadline,
                     endpoint.token.as_ref().unwrap(),
                     &topology.context(0, &profile(&opts, &format)).unwrap(),
+                    &ReleaseFiles::loaded().unwrap(),
                     true,
                 )
                 .unwrap();
@@ -7675,7 +7969,8 @@ mod tests {
                 socket.send(deadline, attempt, Kind::Start, &start).unwrap();
                 let error = if want == "input digests disagree" {
                     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-                    send_requested_inputs(&socket, deadline, attempt, Some(&elf), &[]).unwrap_err()
+                    send_requested_inputs(&socket, (deadline, deadline), attempt, Some(&elf), &[])
+                        .unwrap_err()
                 } else {
                     socket
                         .reader()
@@ -7728,6 +8023,10 @@ mod tests {
     /// Mutation: the worker waits only startup for the second attempt, gives
     /// up before it is dialed, and the second proof fails.
     #[test]
+    #[cfg_attr(
+        feature = "canon-tiers",
+        ignore = "proves two range files: these builds prove one only with their release files"
+    )]
     fn a_repeated_worker_serves_an_attempt_started_after_its_startup_limit() {
         let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
         let sockets = [reserve(), reserve()];
@@ -7763,8 +8062,9 @@ mod tests {
                     &options,
                     &topology,
                     ProofCompression::DEFAULT,
+                    false,
                 )
-                .and_then(cluster_levels::check_shipment)
+                .and_then(|shipment| cluster_levels::check_shipment(shipment, None))
             };
             prove().expect("the first attempt proves");
             std::thread::sleep(between);

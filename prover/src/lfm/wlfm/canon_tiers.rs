@@ -842,6 +842,65 @@ mod tests {
         assert_eq!(chosen(&rows, "d"), None);
     }
 
+    /// ★ A stated shape that holds fewer rows than the program has in any one family is refused
+    /// by name, never cut short; the shape the rows are cut to is taken as it is.
+    #[cfg(feature = "canon-tiers")]
+    #[test]
+    fn a_stated_family_short_of_the_programs_rows_is_refused() {
+        use super::super::{ChipCuts, chunks_under};
+        let mut real = [0usize; NUM_CHIPS];
+        for c in [
+            chip::CONST,
+            chip::BALU,
+            chip::XALU,
+            chip::SELECT,
+            chip::BITDEC,
+            chip::LANES,
+            chip::HINT,
+            chip::PUBLIC,
+            chip::B3L,
+            chip::MUX,
+            chip::CAP,
+            chip::CAP_READ,
+        ] {
+            real[c] = 3_000;
+        }
+        let rows = ProgramRows {
+            real,
+            width: [1; NUM_CHIPS],
+            greedy_lean_tail: false,
+            lean_tail: None,
+        };
+        let (lfm, b3l) = chunks_under(Mode::Natural, &rows, &ChipCuts::NONE).expect("the cut");
+        let under = |lfm: &[Vec<usize>], b3l: &B3lShape| {
+            let (lfm, b3l) = (lfm.to_vec(), b3l.clone());
+            let m = Mode::Stated(register_stated(Stated { lfm, b3l }));
+            chunks_under(m, &rows, &ChipCuts::NONE)
+        };
+        assert_eq!(under(&lfm, &b3l), Ok((lfm.clone(), b3l.clone())));
+        // Each family in turn in one table too small for its rows.
+        let short = |l: &[usize]| vec![l.iter().sum::<usize>().next_power_of_two() / 4];
+        for k in 0..lfm.len() - 1 {
+            let mut lfm = lfm.clone();
+            lfm[k] = short(&lfm[k]);
+            let e = under(&lfm, &b3l).expect_err("a short LFM group");
+            assert!(e.starts_with(&format!("LFM group {k}:")), "{e}");
+        }
+        for k in 0..5 {
+            let mut b3l = b3l.clone();
+            let family = match k {
+                0 => &mut b3l.rounds,
+                1 => &mut b3l.heads,
+                2 => &mut b3l.muxes,
+                3 => &mut b3l.caps,
+                _ => &mut b3l.cap_reads,
+            };
+            *family = short(family);
+            let e = under(&lfm, &b3l).expect_err("a short lean family");
+            assert!(e.starts_with(&format!("lean family {k}:")), "{e}");
+        }
+    }
+
     /// ★ A recut last level: the thread that decides the stop reads the tier before the recut
     /// until it binds the recut, a thread with no level bound reads the recut from the first, and
     /// equal rows under another configuration have no recut.

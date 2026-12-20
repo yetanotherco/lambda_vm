@@ -69,12 +69,32 @@ use crate::{
         levels::FixedRequest,
         levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
         proof::block_base_options_under,
+        release_files::ReleaseFiles,
+        verifier_key::VerifierKey,
     },
     zf_format::ZfFormat,
 };
 
 /// A runner error, printed by the CLI.
 pub type RunError = Box<dyn std::error::Error>;
+
+/// Every run proved and published its file, and this many were not checked: no verifier key was
+/// given and the build takes its release files only under one. The CLI gives it an exit code of
+/// its own, so a script cannot take such a run for a checked one.
+#[derive(Debug)]
+pub struct NotChecked(usize);
+
+impl std::fmt::Display for NotChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} published file(s) NOT CHECKED: no --verifier-key was given",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotChecked {}
 
 #[cfg(all(test, feature = "test-security"))]
 use crate::lfm::cluster_levels::prove_range_compression_reference;
@@ -183,6 +203,17 @@ fn read_limited_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 
+/// A coordinator whose own release files are not the ones the release's key pins would have every
+/// file it proves refused, a local fallback's too: with a key given it does not start, and the
+/// error names the file.
+fn hold_release_files(elf: &[u8], key: Option<&VerifierKey>) -> Result<(), RunError> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    key.check(elf)?;
+    ReleaseFiles::hold_loaded(key).map_err(|why| format!("--verifier-key: {why}: refused").into())
+}
+
 /// An in-process coordinator that accepts different private inputs.
 pub struct ResidentCoordinator {
     topology: Topology,
@@ -199,19 +230,22 @@ pub fn read_guest_elf(elf: &Path) -> io::Result<Vec<u8>> {
 }
 
 impl ResidentCoordinator {
-    /// A coordinator whose session proves `elf` ([`read_guest_elf`]'s bytes).
+    /// A coordinator whose session proves `elf` ([`read_guest_elf`]'s bytes), refused if the
+    /// release files it loaded are not the ones `key` pins ([`hold_release_files`]).
     pub fn new(
         topology: &Path,
         elf: Vec<u8>,
         compression: ProofCompression,
         cards: &str,
+        key: Option<&VerifierKey>,
     ) -> Result<Self, RunError> {
         require_cards(cards)?;
         crate::setup::install();
         install_range_format()?;
+        hold_release_files(&elf, key)?;
         Ok(Self {
             topology: Topology::read(topology)?,
-            session: Session::new(elf)?,
+            session: Session::new(elf, key.is_some())?,
             options: BlockOptions::production(),
             compression,
         })
@@ -230,10 +264,11 @@ impl ResidentCoordinator {
                 &self.options,
                 &self.topology,
                 self.compression,
+                self.session.keyed(),
             )?;
             let clock = shipment.stage_clock();
             clock.mark("file-check-start");
-            let checked = check_shipment(shipment);
+            let checked = check_shipment(shipment, None);
             clock.mark("file-check-end");
             Ok(checked?)
         })();
@@ -264,6 +299,7 @@ impl ResidentCoordinator {
                 &self.options,
                 &self.topology,
                 self.compression,
+                self.session.keyed(),
             )?;
             let proving_seconds = shipment.proving_seconds_since(start);
             let clock = shipment.stage_clock();
@@ -348,7 +384,11 @@ impl ResidentCoordinator {
 /// [--compression N]`: this process coordinates `topology` and publishes
 /// each run's file at `output`, checks it, and replaces a refused file with a
 /// checked local proof (the module's description). Without `--compression`
-/// the profile is `LAMBDA_VM_COMPRESSION`'s, else the default.
+/// the profile is `LAMBDA_VM_COMPRESSION`'s, else the default. A design B build takes its
+/// release files only under the key that pins them (`key`, `--verifier-key`): without one it
+/// says that the published file was not checked and ends in [`NotChecked`]; with one, a file
+/// that cannot be checked is an error.
+#[allow(clippy::too_many_arguments)]
 pub fn prove(
     topology: &Path,
     elf: &Path,
@@ -357,6 +397,7 @@ pub fn prove(
     runs: NonZeroUsize,
     compression: Option<ProofCompression>,
     fixed: FixedRequest,
+    key: Option<&VerifierKey>,
 ) -> Result<(), RunError> {
     crate::setup::install();
     let topology = Topology::read(topology)?;
@@ -371,6 +412,7 @@ pub fn prove(
         Some(input) => read_limited_file(input, INPUT_LIMIT)?,
         None => Vec::new(),
     };
+    hold_release_files(&elf_bytes, key)?;
     // Route 2 pair, piece 5: each run one fixed attempt, its file written at `output`.
     if fixed != FixedRequest::Off {
         for run in 1..=runs.get() {
@@ -399,6 +441,7 @@ pub fn prove(
         &options,
         settings,
         output,
+        key,
     )
 }
 
@@ -414,7 +457,7 @@ pub fn verify_with_key(
     elf: &Path,
     statement: &OsStr,
     file: &Path,
-    key: Option<&crate::lfm::verifier_key::VerifierKey>,
+    key: Option<&VerifierKey>,
 ) -> Result<String, RunError> {
     crate::setup::install();
     install_range_format()?;
@@ -428,7 +471,7 @@ fn verify_line(
     elf: &[u8],
     statement: &OsStr,
     file: &Path,
-    key: Option<&crate::lfm::verifier_key::VerifierKey>,
+    key: Option<&VerifierKey>,
 ) -> Result<String, RunError> {
     let statement = verify_published(elf, statement, file, key)?;
     Ok(accepted_line(&statement.public_output))
@@ -511,7 +554,7 @@ fn verify_published(
     elf: &[u8],
     statement: &OsStr,
     file: &Path,
-    key: Option<&crate::lfm::verifier_key::VerifierKey>,
+    key: Option<&VerifierKey>,
 ) -> Result<OwnedBlockStatement, RunError> {
     let mut file_bytes = Vec::new();
     use std::io::Read;
@@ -565,9 +608,11 @@ fn prove_runs(
     options: &BlockOptions,
     settings: ProveSettings,
     output: &Path,
+    key: Option<&VerifierKey>,
 ) -> Result<(), RunError> {
     let marker = refused_marker(output);
     let cuts = topology.range_cuts();
+    let mut not_checked = 0;
     for number in 1..=settings.runs.get() {
         let start = Instant::now();
         let fallbacks = local_fallbacks();
@@ -577,6 +622,7 @@ fn prove_runs(
             options,
             topology,
             settings.compression,
+            key.is_some(),
         )?;
         let clock = shipment.stage_clock();
         let file = shipment.to_archive_bytes()?;
@@ -593,9 +639,19 @@ fn prove_runs(
         clock.mark("PUBLISHED");
         shipment.release_join_level();
 
+        // Neither accepted nor refused: the published file stays, and so does the marker.
+        if let Some(why) = shipment.unchecked_without(key)? {
+            let line = not_checked_line(number, output, &why);
+            if key.is_some() {
+                return Err(line.into());
+            }
+            eprintln!("{line}");
+            not_checked += 1;
+            continue;
+        }
         clock.mark("file-check-start");
         let check_start = Instant::now();
-        let checked = check_published(number, output, shipment);
+        let checked = check_published(number, output, shipment, key);
         let check_wall = check_start.elapsed().as_secs_f64();
         clock.mark("file-check-end");
         match checked {
@@ -614,7 +670,7 @@ fn prove_runs(
                         cuts,
                         settings.compression,
                     )?;
-                    let checked = check_replacement(number, output, local)?;
+                    let checked = check_replacement(number, output, local, key)?;
                     checked.into_archive_bytes()
                 })?;
                 eprintln!(
@@ -623,6 +679,9 @@ fn prove_runs(
                 );
             }
         }
+    }
+    if not_checked > 0 {
+        return Err(NotChecked(not_checked).into());
     }
     Ok(())
 }
@@ -639,24 +698,35 @@ fn published_line(number: usize, fell_back: bool, wall: f64) -> String {
     }
 }
 
+/// The line of a run whose published file this process cannot check.
+fn not_checked_line(number: usize, output: &Path, why: &str) -> String {
+    format!(
+        "CLUSTER FILE CHECK {number} NOT CHECKED: {why}; {} is published, verify it with the \
+         release's key",
+        output.display()
+    )
+}
+
 fn check_published(
     _number: usize,
     _output: &Path,
     shipment: UncheckedClusterFile<'_>,
+    key: Option<&VerifierKey>,
 ) -> Result<VerifiedClusterFile, String> {
     #[cfg(all(test, feature = "test-security"))]
     tests::tcp::observe_publication(_number, _output)?;
-    check_shipment(shipment)
+    check_shipment(shipment, key)
 }
 
 fn check_replacement(
     _number: usize,
     _output: &Path,
     local: UncheckedClusterFile<'_>,
+    key: Option<&VerifierKey>,
 ) -> Result<VerifiedClusterFile, String> {
     #[cfg(all(test, feature = "test-security"))]
     tests::tcp::observe_replacement(_number, _output)?;
-    check_shipment(local)
+    check_shipment(local, key)
 }
 
 /// After run `number`'s published file was refused: record the refusal in
@@ -1384,7 +1454,7 @@ mod tests {
                 }
             });
             let settings = ProveSettings { runs, compression };
-            let result = prove_runs(&topology, &elf, &input, &options, settings, &output);
+            let result = prove_runs(&topology, &elf, &input, &options, settings, &output, None);
             let probe = PROBE.with_borrow_mut(std::mem::take);
             if result.is_err() {
                 let _ = child.kill();

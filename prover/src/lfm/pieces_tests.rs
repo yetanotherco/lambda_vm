@@ -244,7 +244,8 @@ fn fixture_of(plan: &super::whir_block::WhirBlockPlan) -> Fixture {
 
 impl Fixture {
     fn frame(&self, points: &[Vec<FEE>]) -> LevelFrame {
-        let (tables, _, _) = table_rows(&self.rows, wlfm_chunk_log(), &level_cuts(1));
+        let (tables, _, _) =
+            table_rows(&self.rows, wlfm_chunk_log(), &level_cuts(1)).expect("the tables");
         LevelFrame::new(
             tables,
             &self.counts,
@@ -527,7 +528,9 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
         let points = points_for(&a.table_num_vars, &a.counts, 41);
         let frame = std::sync::Arc::new(
             LevelFrame::new(
-                table_rows(&rows, wlfm_chunk_log(), &level_cuts(1)).0,
+                table_rows(&rows, wlfm_chunk_log(), &level_cuts(1))
+                    .expect("the tables")
+                    .0,
                 &a.counts,
                 &points,
                 pieces.totals,
@@ -767,7 +770,8 @@ fn the_folders_matrix_checks_refuse_their_mutants() {
             .into_array()
             .map(|b| b.width),
     };
-    let (tables, _, _) = table_rows(&hand_rows, wlfm_chunk_log(), &ChipCuts::NONE);
+    let (tables, _, _) =
+        table_rows(&hand_rows, wlfm_chunk_log(), &ChipCuts::NONE).expect("the tables");
     let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
     let num_vars: Vec<u8> = tables
         .iter()
@@ -2113,7 +2117,8 @@ impl Hand {
                 .into_array()
                 .map(|b| b.width),
         };
-        let (tables, _, _) = table_rows(&rows, wlfm_chunk_log(), &ChipCuts::NONE);
+        let (tables, _, _) =
+            table_rows(&rows, wlfm_chunk_log(), &ChipCuts::NONE).expect("the tables");
         let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
         let num_vars: Vec<u8> = tables
             .iter()
@@ -2932,7 +2937,8 @@ fn the_lean_shape_from_row_counts_is_the_programs() {
             &ProgramRows::of(&program),
             wlfm_chunk_log(),
             &ChipCuts::NONE,
-        );
+        )
+        .expect("the tables");
         assert_eq!(b3l, whole);
         assert!(!tables.is_empty());
     }

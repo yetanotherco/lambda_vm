@@ -204,7 +204,7 @@ fn last_price(
         last.rate,
         levers,
         rounds,
-        vec![Commitment::default()],
+        vec![[0; std::mem::size_of::<Commitment>()]],
     )?;
     let body =
         super::wire::tight_bytes_max(&super::wire::TightShape::of(&a)?, ID_WORDS, None)?.total();
@@ -285,17 +285,34 @@ impl TierFile {
     /// the final levers and the lean-tail policy are the file's).
     pub fn rule(stop: super::levels::LevelStop, last: super::last_level::LastLevel) -> Vec<u8> {
         let mut rule = Self::base_rule(stop, last);
-        if !TIER_LAST_EVALUATED {
-            rule.extend_from_slice(
-                format!(
-                    " | last level recut v1: heads and selects one table each, rounds in \
-                     2^{RECUT_ROUND_LOG} chunks and one rounded remainder, where its body is \
-                     bounded at {RECUT_BODY_LINE} bytes or more"
-                )
-                .as_bytes(),
-            );
-        }
+        rule.extend_from_slice(Self::recut_words().as_bytes());
         rule
+    }
+
+    /// The last level's recut as the rule states it.
+    fn recut_words() -> String {
+        if TIER_LAST_EVALUATED {
+            return String::new();
+        }
+        format!(
+            " | last level recut v1: heads and selects one table each, rounds in \
+             2^{RECUT_ROUND_LOG} chunks and one rounded remainder, where its body is bounded at \
+             {RECUT_BODY_LINE} bytes or more"
+        )
+    }
+
+    /// The release tools' test that a file of rule `old` states this build's chain rule `rule`,
+    /// with or without the last level's recut: the only difference a rebuild of its last levels
+    /// may have ([`super::lean_plan::TierBuilder::rebuild_entry`]). Never a verifier's: it holds
+    /// a file to the whole rule.
+    #[cfg(not(feature = "blake2b-320"))]
+    pub(crate) fn is_rule_or_before_recut(old: &[u8], rule: &[u8]) -> bool {
+        let words = Self::recut_words();
+        let before = rule
+            .windows(words.len().max(1))
+            .position(|w| w == words.as_bytes())
+            .map(|i| [&rule[..i], &rule[i + words.len()..]].concat());
+        old == rule || before.is_some_and(|b| old == b)
     }
 
     /// [`Self::rule`] before the last level's recut: the rule of a file whose entries state no
@@ -583,6 +600,24 @@ fn loaded_range_tiers() -> Result<Option<&'static LoadedTiers>, String> {
     static FILE: std::sync::OnceLock<Result<Option<LoadedTiers>, String>> =
         std::sync::OnceLock::new();
     tiers_at(&FILE, RANGE_TIERS_ENV, 2)
+}
+
+/// The one-card tier file's digest (of the bytes parsed) in a build that reads it under U.
+#[cfg(feature = "canon-tiers")]
+pub(crate) fn tiers_digest() -> Result<Option<[u8; 32]>, String> {
+    if !TIER_KEY {
+        return Ok(None);
+    }
+    Ok(loaded_tiers()?.map(|l| l.digest))
+}
+
+/// [`tiers_digest`] of the range tier file.
+#[cfg(feature = "canon-tiers")]
+pub(crate) fn range_tiers_digest() -> Result<Option<[u8; 32]>, String> {
+    if !TIER_KEY {
+        return Ok(None);
+    }
+    Ok(loaded_range_tiers()?.map(|l| l.digest))
 }
 
 /// The release's tier file (`LAMBDA_DESIGNB_TIERS`), read once a process; `None` when unset.
@@ -976,6 +1011,19 @@ mod tests {
         let (c3, c4) = (ProofCompression::Three, ProofCompression::Four);
         let f4 = TierFile::new(TierFile::rule(c4.stop(), c4.last()), vec![entry(16)]).unwrap();
         assert!(f4.check_rule(c4.stop(), c4.last()).is_ok());
+        // A rebuild of the last levels reads a file of this rule or of the rule before the recut
+        // (a one-card and a range file's), and of no other compression or leaf count.
+        let range = |c: ProofCompression, n| TierFile::range_rule(c.stop(), c.last(), n);
+        let of_two = String::from_utf8(range(c4, 2)).unwrap();
+        let before = of_two.replace(&TierFile::recut_words(), "").into_bytes();
+        let one_before = TierFile::base_rule(c4.stop(), c4.last());
+        assert!(TierFile::is_rule_or_before_recut(&one_before, &f4.rule));
+        for old in [&before, &range(c4, 2)] {
+            assert!(TierFile::is_rule_or_before_recut(old, &range(c4, 2)));
+            for other in [range(c3, 2), range(c4, 3), f4.rule.clone()] {
+                assert!(!TierFile::is_rule_or_before_recut(old, &other));
+            }
+        }
         // The rule the key pins states the last level's recut: its chunk and its line.
         let rule = String::from_utf8(f4.rule.clone()).unwrap();
         for word in [

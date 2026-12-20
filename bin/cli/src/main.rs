@@ -185,6 +185,8 @@ enum Commands {
     /// (`worker`): each run's file is published at the output, then checked;
     /// a refused file is recorded in `OUTPUT.refused` and replaced with a
     /// checked local proof. Run `verify --statement` on that file.
+    /// Exit code 3: every file was published, but not checked, because this
+    /// build needs `--verifier-key` for the check and none was given.
     #[command(alias = "prove-block")]
     Prove {
         /// Path to the guest ELF
@@ -291,9 +293,27 @@ enum Commands {
         topology: Option<PathBuf>,
 
         /// Prove the block this many times with `--topology`, each run
-        /// published and checked before the next starts
+        /// published and, if it can be (`--verifier-key`), checked before the
+        /// next starts
         #[arg(long, requires = "topology", default_value = "1")]
         runs: NonZeroUsize,
+
+        /// The release's verifier key, with `--topology`: the release files this coordinator
+        /// loaded must be the ones it pins, or it does not start. With `fallback local`, a block
+        /// whose worker is refused is proved locally only under a key. With `--output`, each
+        /// published file is then checked under it, and one that cannot be checked is an error; a
+        /// build that reads release files needs the key for that: without it the file is
+        /// published, reported as NOT CHECKED and the exit code is 3. With `--inputs` the files
+        /// are not checked here
+        #[arg(long, value_hint = ValueHint::FilePath, requires = "topology", conflicts_with = "fixed")]
+        verifier_key: Option<PathBuf>,
+
+        /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
+        /// bundle is made from (both sides of a topology take it). A verifier whose key pins a
+        /// bundle refuses these proofs. Without the flag such a prove is refused at its start,
+        /// and the flag is refused when a bundle is named
+        #[arg(long)]
+        no_kc_bundle: bool,
     },
 
     /// Serve a TCP topology's `prove --topology` coordinator as one worker
@@ -326,6 +346,13 @@ enum Commands {
         /// match. With this option omitted, all input bytes are streamed.
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         input_dir: Option<PathBuf>,
+
+        /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
+        /// bundle is made from (both sides of a topology take it). A verifier whose key pins a
+        /// bundle refuses these proofs. Without the flag such a prove is refused at its start,
+        /// and the flag is refused when a bundle is named
+        #[arg(long)]
+        no_kc_bundle: bool,
     },
 
     /// Verify an ethrex block proof produced by `prove`
@@ -659,6 +686,18 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Commands::Prove {
+        no_kc_bundle: true, ..
+    }
+    | Commands::Worker {
+        no_kc_bundle: true, ..
+    } = &cli.command
+        && let Err(why) = prover::lfm::release_files::allow_no_bundle()
+    {
+        eprintln!("{why}");
+        return ExitCode::FAILURE;
+    }
+
     match cli.command {
         Commands::Estimate {
             elf,
@@ -699,16 +738,24 @@ fn main() -> ExitCode {
             topology: Some(topology),
             runs,
             fixed,
+            verifier_key,
             ..
-        } => report_runner(cluster_runner::prove(
-            &topology,
-            &elf,
-            input.as_deref(),
-            &output,
-            runs,
-            compression,
-            fixed_request(fixed.as_deref()),
-        )),
+        } => report_runner(
+            read_verifier_key(verifier_key.as_deref())
+                .map_err(Into::into)
+                .and_then(|key| {
+                    cluster_runner::prove(
+                        &topology,
+                        &elf,
+                        input.as_deref(),
+                        &output,
+                        runs,
+                        compression,
+                        fixed_request(fixed.as_deref()),
+                        key.as_ref(),
+                    )
+                }),
+        ),
         Commands::Prove {
             elf,
             inputs: Some(inputs),
@@ -716,6 +763,7 @@ fn main() -> ExitCode {
             compression,
             topology: Some(topology),
             fixed,
+            verifier_key,
             ..
         } => report_block_levels(cmd_prove_cluster_series(
             &elf,
@@ -724,6 +772,7 @@ fn main() -> ExitCode {
             &topology,
             compression,
             fixed_request(fixed.as_deref()),
+            verifier_key.as_deref(),
         )),
         Commands::Prove {
             elf,
@@ -787,6 +836,7 @@ fn main() -> ExitCode {
             runs,
             input_dir,
             guest: None,
+            ..
         } => report_runner(cluster_runner::worker_with_inputs(
             &topology,
             id,
@@ -939,11 +989,17 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The TCP runner's exit: its error on stderr, prefixed `cluster:`.
+/// The exit code of a topology prove that published files it could not check.
+const EXIT_NOT_CHECKED: u8 = 3;
+
 fn report_runner(result: Result<(), cluster_runner::RunError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("cluster: {e}");
+            if e.is::<cluster_runner::NotChecked>() {
+                return ExitCode::from(EXIT_NOT_CHECKED);
+            }
             ExitCode::FAILURE
         }
     }
@@ -1190,9 +1246,11 @@ fn cmd_prove_cluster_series(
     topology: &Path,
     compression: Option<ProofCompression>,
     fixed: prover::lfm::levels::FixedRequest,
+    verifier_key: Option<&Path>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
+    let key = read_verifier_key(verifier_key)?;
     // Read once, within the cluster's limit: the pair and the local blocks
     // prove the same bytes ([`cluster_runner::ResidentCoordinator::elf`]).
     let elf =
@@ -1209,8 +1267,9 @@ fn cmd_prove_cluster_series(
             String::new()
         }
     });
-    let mut coordinator = cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards)
-        .map_err(|e| format!("cluster: {e}"))?;
+    let mut coordinator =
+        cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
+            .map_err(|e| format!("cluster: {e}"))?;
     let series = Instant::now();
     let mut count = 0;
     let mut failed = 0;
@@ -2672,6 +2731,10 @@ mod tests {
             assert!(!ok(&[&series[..], extra].concat()), "{extra:?}");
         }
         assert!(ok(&[&series[..], &["--topology", "t"]].concat()));
+        // The coordinator's own release files are held to the key at its start.
+        let keyed = ["--topology", "t", "--verifier-key", "k"];
+        assert!(ok(&[&series[..], &keyed].concat()));
+        assert!(!ok(&[&series[..], &keyed[2..]].concat()));
         assert!(ok(&["cli", "worker", "t", "0", "--guest", "g.elf"]));
         assert!(!ok(&[
             "cli", "worker", "t", "0", "--guest", "g.elf", "--runs", "2"

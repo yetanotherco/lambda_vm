@@ -860,7 +860,9 @@ pub(crate) fn prepare_range_leaf(
     // Layout v3: the leaf's cuts made beside its emission and handed to its page order.
     #[cfg(not(feature = "blake2b-320"))]
     std::thread::scope(|scope| {
-        let cuts = scope.spawn(move || super::designb_host::v3_range_cuts(plan, leaf));
+        let cuts = scope.spawn(move || {
+            super::designb_host::v3_range_cuts(plan, leaf, super::designb_host::PagedBy::Prover)
+        });
         let cuts = move || {
             cuts.join()
                 .map_err(|_| format!("range leaf {leaf}: the cut thread stopped: refused"))?
@@ -1014,7 +1016,8 @@ fn page_range_leaf(
 #[cfg(not(feature = "blake2b-320"))]
 fn paged_leaf_level(plan: &WhirBlockPlan, leaf: usize, bound: Commitment) -> Result<Level, String> {
     let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
-    let cuts = super::designb_host::v3_range_cuts(plan, leaf)?;
+    let cuts =
+        super::designb_host::v3_range_cuts(plan, leaf, super::designb_host::PagedBy::Verifier)?;
     let mut program = page_range_leaf(&program, leaf, &census, cuts)?;
     program.page = None;
     super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
@@ -1539,6 +1542,26 @@ fn range_wrap_child(plan: &WhirBlockPlan, artifacts: &WlfmArtifacts, words: usiz
 fn range_tier_words(plan: &WhirBlockPlan, leaves: usize, index: usize) -> usize {
     plan.top_layout().total()
         + (DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS) * (leaves + usize::from(index > 2))
+}
+
+/// ★ The release: the chain above the range join of entry `old`'s tier (a range tier file's, its
+/// chunks stated) over `leaves` leaves, held to that entry ([`levels::holds_old_last`]) and built as the range verifier's tier build does it from a
+/// published file ([`range_tier_built`]): the levels above the join are a function of its tier and
+/// its word count. `plan` (any statement's) gives the round form and the word layout.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn range_tier_entry_of_shape(
+    plan: &WhirBlockPlan,
+    old: &super::designb_tier::TierEntry,
+    leaves: usize,
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierEntry, String> {
+    let (stop, last) = (compression.stop(), compression.last());
+    let build = levels::stated_level(plan, &old.l1, (stop, 2), last)?;
+    if build.artifacts.prep != WlfmPrep::Digested {
+        return Err("the range join is the last level: no tier chain above it".into());
+    }
+    let child = range_wrap_child(plan, &build.artifacts, range_tier_words(plan, leaves, 2));
+    levels::tier_chain_from(plan, child, 2, false, stop, last, Some(old))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2157,7 +2180,7 @@ fn check_range_compression(
                 let tier = super::designb_tier::level1_tier(&artifacts);
                 let entry = if chain {
                     Some(levels::tier_chain_from(
-                        &plan, join_child, 2, false, stop, last,
+                        &plan, join_child, 2, false, stop, last, None,
                     )?)
                 } else {
                     None
@@ -3298,7 +3321,7 @@ pub(crate) fn range_join_ceiling(
         return Ok((tier, None));
     }
     let child = range_wrap_child(&plan, &build.artifacts, range_tier_words(&plan, leaves, 2));
-    let entry = levels::tier_chain_from(&plan, child, 2, false, stop, last)?;
+    let entry = levels::tier_chain_from(&plan, child, 2, false, stop, last, None)?;
     if entry.l1 != tier {
         return Err("the ceiling chain's join tier is not the shape's".into());
     }
@@ -3475,6 +3498,15 @@ impl<'elf> UncheckedClusterFile<'elf> {
         &self.contents
     }
 
+    /// Why this process cannot check the file, if it cannot: its release files are taken only
+    /// under a verifier key that pins them, and a check without that pin refuses a good file.
+    pub(crate) fn unchecked_without(
+        &self,
+        key: Option<&super::verifier_key::VerifierKey>,
+    ) -> Result<Option<String>, String> {
+        super::release_files::unchecked_without(key)
+    }
+
     /// Serialize the exact proof and statement used in the shipment check.
     pub fn to_archive_bytes(&self) -> Result<Vec<u8>, String> {
         let ShipmentCheck { compression, map } = &self.check;
@@ -3523,10 +3555,12 @@ impl<'elf> UncheckedClusterFile<'elf> {
     }
 }
 
-/// Check the shipment's encoded proof using the coordinator's own inputs.
-/// Range checks derive on the host, as the public verifier does.
+/// Check the shipment's encoded proof using the coordinator's own inputs, under the release's
+/// verifier key if one is configured ([`UncheckedClusterFile::unchecked_without`] says when a
+/// check needs it). Range checks derive on the host, as the public verifier does.
 pub(crate) fn check_shipment(
     mut shipment: UncheckedClusterFile<'_>,
+    key: Option<&super::verifier_key::VerifierKey>,
 ) -> Result<VerifiedClusterFile, String> {
     shipment.release_join_level();
     let UncheckedClusterFile {
@@ -3546,7 +3580,7 @@ pub(crate) fn check_shipment(
                 statement.view(),
                 &file,
                 compression,
-                super::verifier_key::KeyMode::Host,
+                shipment_key(key),
             )?;
             (compression, LAST_FILE_VERSION_COMPRESSION)
         }
@@ -3554,7 +3588,7 @@ pub(crate) fn check_shipment(
             map: Some(map),
             compression,
         } => {
-            check_range_shipment(program, statement.view(), &map, &file, compression)?;
+            check_range_shipment(program, statement.view(), &map, &file, compression, key)?;
             (compression, CLUSTER_COMPRESSION_FILE_VERSION)
         }
     };
@@ -3568,6 +3602,12 @@ pub(crate) fn check_shipment(
     })
 }
 
+fn shipment_key(
+    key: Option<&super::verifier_key::VerifierKey>,
+) -> super::verifier_key::KeyMode<'_> {
+    key.map_or(super::verifier_key::KeyMode::Host, |key| key.read_mode())
+}
+
 /// The coordinator's check of a 0x85 range file: the public verifier's
 /// derivation on the host, under the coordinator's map, which the file must
 /// carry.
@@ -3577,6 +3617,7 @@ pub(crate) fn check_range_shipment(
     map: &LeafMap,
     file: &[u8],
     compression: ProofCompression,
+    key: Option<&super::verifier_key::VerifierKey>,
 ) -> Result<(), String> {
     let start = Instant::now();
     check_range_compression(
@@ -3585,7 +3626,7 @@ pub(crate) fn check_range_shipment(
         file,
         compression,
         FileCheck::Shipment { map },
-        super::verifier_key::KeyMode::Host,
+        shipment_key(key),
     )?;
     eprintln!(
         "CLUSTER RANGE FILE VERIFY {:.6}s",
@@ -3598,7 +3639,7 @@ pub(crate) fn check_range_shipment(
 fn check_before_return(shipment: UncheckedClusterFile<'_>) -> Result<VerifiedClusterFile, String> {
     let clock = shipment.stage_clock();
     clock.mark("file-check-start");
-    let verified = check_shipment(shipment)
+    let verified = check_shipment(shipment, None)
         .map_err(|e| format!("cluster file verification before publication: {e}"))?;
     clock.mark("file-check-end");
     Ok(verified)
@@ -3620,16 +3661,20 @@ pub(crate) fn prove_cluster_block_compression(
         options,
         topology,
         compression,
+        false,
     )?)
 }
 
-/// Assemble a range shipment under the selected published compression profile.
+/// Assemble a range shipment under the selected published compression profile. `keyed`: the
+/// caller held this process's release files to a verifier key, so a refused worker's block may be
+/// proved locally.
 pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
     elf: &'elf [u8],
     input: &[u8],
     options: &BlockOptions,
     topology: &Topology,
     compression: ProofCompression,
+    keyed: bool,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     prove_cluster_attempt(
         ClusterGuest::OneShot(elf),
@@ -3637,6 +3682,7 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
         options,
         topology,
         compression,
+        keyed,
     )
 }
 
@@ -3646,7 +3692,10 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     options: &BlockOptions,
     topology: &Topology,
     compression: ProofCompression,
+    keyed: bool,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
+    // Before the attempt: an error inside it may be answered by a local proof.
+    super::release_files::refuse_without_bundle()?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;
@@ -3674,15 +3723,30 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     };
     let ((statement, map, proof, points, join_level, plan), clock, cycles) =
         match retry_disconnected(resident, run) {
-            Ok(result) => result,
-            Err(error)
-                if topology.local_fallback()
-                    && (!resident || matches!(error, crate::Error::ClusterTransport(_))) =>
-            {
+            Ok(result) => {
+                if let Some(session) = guest.session() {
+                    session.all_back();
+                }
+                result
+            }
+            // The handshake cannot tell which side's files or build are the wrong ones. Only a
+            // coordinator held to the release's key knows that its own proof will be taken.
+            Err(error @ crate::Error::ClusterRefused(_)) if topology.local_fallback() && !keyed => {
+                return Err(format!(
+                    "{error}; `fallback local` proves a refused worker's block only under \
+                     --verifier-key, which holds this coordinator's own files to the release"
+                ));
+            }
+            Err(error) if topology.local_fallback() && (!resident || falls_back(&error)) => {
+                if let (Some(session), crate::Error::ClusterStalled(id, _)) =
+                    (guest.session(), &error)
+                {
+                    session.passed_a_limit(*id, topology.workers());
+                }
                 let cuts = topology.resolved_cuts(program, input, options)?;
                 let count = cluster_tcp::count_local_fallback();
                 if let Some(session) = guest.session() {
-                    session.log_gone_workers();
+                    session.log_missing_workers();
                 }
                 eprintln!(
                     "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
@@ -3746,6 +3810,17 @@ pub(crate) fn prove_cluster_fixed_attempt(
             Err("route 2 pair: the attempt proved range levels, not the fixed chain".into())
         }
     }
+}
+
+/// The errors a resident coordinator with `fallback local` answers with its own proof: the worker
+/// is lost, refused or silent, and nothing it sent is used.
+fn falls_back(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::ClusterTransport(_)
+            | crate::Error::ClusterRefused(_)
+            | crate::Error::ClusterStalled(..)
+    )
 }
 
 fn retry_disconnected<T>(
@@ -3848,6 +3923,9 @@ fn prove_one_range<'elf>(
         wrap_stream_setting()?,
     )?;
     let proved_at = Instant::now();
+    // Layout v3: the full check of this block's level 1, so that a failure is not the next one's.
+    #[cfg(not(feature = "blake2b-320"))]
+    super::designb_host::join_v3_checks()?;
     clock.mark("file-encode-start");
     let file = compression_file(&run, compression)?;
     Ok(UncheckedClusterFile::compressed(
@@ -4226,6 +4304,25 @@ const W_LIST_CLASS_TAG: u64 = 0x5717;
 /// list, so the list the verifier reads is the catalog the circuit enforces.
 const W_ROOT_WORDS: usize = super::designb_tier::ID_WORDS;
 
+/// A node of the W list as its catalog holds it: 32 bytes. [`WList::from_bytes`] refuses every
+/// list of a BLAKE2b-320 build, so no such node is ever converted.
+#[cfg(not(feature = "blake2b-320"))]
+fn w_digest(node: &Commitment) -> [u8; 32] {
+    *node
+}
+#[cfg(not(feature = "blake2b-320"))]
+fn w_commitment(root: [u8; 32]) -> Commitment {
+    root
+}
+#[cfg(feature = "blake2b-320")]
+fn w_digest(_: &Commitment) -> [u8; 32] {
+    unreachable!("no W list under blake2b-320")
+}
+#[cfg(feature = "blake2b-320")]
+fn w_commitment(_: [u8; 32]) -> Commitment {
+    unreachable!("no W list under blake2b-320")
+}
+
 /// Design W's leaf list: each covered leaf tier's closing wrap (level 2 over that one leaf: its
 /// shape, identity and closing roots), a tier file keyed by the leaf tier (two levels, the wrap's
 /// identity its one upper identity), and the catalog its entries make in file order (each entry
@@ -4258,6 +4355,9 @@ impl WList {
     }
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if cfg!(feature = "blake2b-320") {
+            return Err("design W's list has 32-byte digests: refused under blake2b-320".into());
+        }
         let file = super::designb_tier::TierFile::from_bytes(bytes)?;
         if file.first != 1 || file.rule != Self::rule() {
             return Err("the W list is not a W leaf list: refused".into());
@@ -4267,7 +4367,7 @@ impl WList {
         }
         // One wrap identity, one wrap: entries (of two leaf tiers) that share a wrap identity
         // state the same shape and closing roots.
-        let mut by_id: std::collections::BTreeMap<[u8; 32], &super::designb_tier::TierEntry> =
+        let mut by_id: std::collections::BTreeMap<Commitment, &super::designb_tier::TierEntry> =
             Default::default();
         for e in &file.entries {
             if let Some(p) = by_id.insert(e.upper_ids[0], e)
@@ -4306,8 +4406,8 @@ impl WList {
 
     fn entry_of(e: &super::designb_tier::TierEntry) -> super::route2_catalog::Entry {
         super::route2_catalog::Entry {
-            id: e.upper_ids[0],
-            roots: e.last_roots.clone(),
+            id: w_digest(&e.upper_ids[0]),
+            roots: e.last_roots.iter().map(w_digest).collect(),
         }
     }
 
@@ -4366,7 +4466,7 @@ impl WList {
 
     /// The catalog root's words the verifier supplies as the join's last published word.
     fn root_words(&self) -> Vec<super::LfmWord> {
-        super::designb_tier::id_words(&self.catalog.root())
+        super::designb_tier::id_words(&w_commitment(self.catalog.root()))
     }
 
     /// The entry (and its index) of the leaf `leaf`'s tier, or a refusal by name.
@@ -4420,6 +4520,15 @@ pub(crate) fn w_list() -> Result<&'static WList, String> {
     })
     .as_ref()
     .map_err(Clone::clone)
+}
+
+/// The W list's digest (of the bytes parsed); `None` when none is named or this build reads none.
+#[cfg(feature = "canon-tiers")]
+pub(crate) fn w_list_digest() -> Result<Option<[u8; 32]>, String> {
+    if !super::designb_tier::TIER_KEY || std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(w_list()?.digest()))
 }
 
 /// The W list's tier file a range leaf is covered on ([`levels`]' least-cover rule): the list's;
@@ -5220,12 +5329,13 @@ pub(crate) fn w_release_anchor(
 
 /// Design W's range tier file entry over the wraps `wraps` (leaf order; their list `list`): the
 /// join of catalog legs and the levels above it built on the host as the prover's, keyed by the
-/// wraps' shapes.
+/// wraps' shapes. With `old`, a rebuild of that entry: its last level is held to it.
 pub(crate) fn w_release_join(
     bits: &WPlanBits,
     wraps: &[WlfmArtifacts],
     list: &WList,
     compression: ProofCompression,
+    old: Option<&super::designb_tier::TierEntry>,
 ) -> Result<super::designb_tier::TierEntry, String> {
     let (stop, last) = (compression.stop(), compression.last());
     let children: Vec<WlfmChild> = wraps.iter().map(|a| w_wrap_child(bits, a)).collect();
@@ -5243,6 +5353,14 @@ pub(crate) fn w_release_join(
     );
     let mut upper_ids = vec![join.build.artifacts.program_id];
     let mut top = join.build.artifacts.without_columns();
+    let holds_old = |program: &LfmProgram, index, kind| {
+        old.map_or(Ok(()), |old| {
+            levels::holds_old_last(program, bits.rounds, (stop, index), last, kind, old)
+        })
+    };
+    if top.prep != WlfmPrep::Closing {
+        holds_old(&join.program, 3, levels::ChainKind::TierClosing)?;
+    }
     drop(join);
     let mut levels_n = 3u8;
     if top.prep == WlfmPrep::Closing {
@@ -5258,6 +5376,8 @@ pub(crate) fn w_release_join(
             "W RELEASE level 4: {}",
             levels::chain_census(&level.build.artifacts)?
         );
+        let kind = levels::ChainKind::after(&child.artifacts);
+        holds_old(&level.program, 4, kind)?;
         upper_ids.push(level.build.artifacts.program_id);
         top = level.build.artifacts.without_columns();
         levels_n = 4;
@@ -5279,6 +5399,48 @@ pub(crate) fn w_release_join(
             .flat_map(|s| s.roots.iter().copied())
             .collect(),
     })
+}
+
+/// ★ The release: design W's range entry `old` rebuilt from its key (a pair of wrap shapes) and the
+/// W list `list` alone, and held to it ([`levels::holds_old_last`]): each wrap's artifacts from its list entry's stated shape and closing roots,
+/// one wrap standing for its shape, as [`super::lean_plan::w_range_tier_build`] takes them. The
+/// join above them is closing, so no shape of it is stated: it is built, and only the last level
+/// of the chain is recut.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn w_range_entry_of_list(
+    bits: &WPlanBits,
+    old: &super::designb_tier::TierEntry,
+    list: &WList,
+    leaves: usize,
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierEntry, String> {
+    let mut shapes: Vec<&super::designb_tier::TierEntry> = Vec::new();
+    for e in list.entries() {
+        if !shapes.iter().any(|s| s.last == e.last) {
+            shapes.push(e);
+        }
+    }
+    if leaves != 2 {
+        return Err(format!("a W range entry is a pair of wraps, not {leaves}"));
+    }
+    let (a, b) = shapes
+        .iter()
+        .flat_map(|a| shapes.iter().map(move |b| (*a, *b)))
+        .find(|(a, b)| w_pair_key(&[a.last.clone(), b.last.clone()]) == old.l1)
+        .ok_or("no pair of the W list's wraps has the entry's key")?;
+    let wraps = [a, b]
+        .into_iter()
+        .map(|e| {
+            WList::check_entry(e)?;
+            levels::tier_closing_artifacts(
+                &e.last,
+                e.last_roots.clone(),
+                ProofCompression::Four.last(),
+                2,
+            )
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    w_release_join(bits, &wraps, list, compression, Some(old))
 }
 
 /// Design W's verifier after the leaves: each leaf's identity after the leaves' digests (as the

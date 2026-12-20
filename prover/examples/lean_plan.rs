@@ -8,10 +8,20 @@
 //!   `LP_FAULTS=0` skips the faults; `LP_CANONICAL=1` is the mutation run (instance tables read
 //!   their canonical bus and digest: the comparison must report the difference).
 
+#[cfg(not(feature = "blake2b-320"))]
 use std::collections::HashMap;
 
+#[cfg(not(feature = "blake2b-320"))]
 use lambda_vm_prover::lfm::whir_block::lean_plan;
 
+/// Design B's release tool: a BLAKE2b-320 build has no key path, so nothing to make or check.
+#[cfg(feature = "blake2b-320")]
+fn main() {
+    eprintln!("lean_plan: design B is not in a blake2b-320 build");
+    std::process::exit(1);
+}
+
+#[cfg(not(feature = "blake2b-320"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -498,9 +508,10 @@ fn main() {
         }
         Some("tierrebuild") => {
             // `lean_plan tierrebuild <verifier key> <elf> <proof> <compression> <tier file> <out dir>
-            // <i/n>`: every entry of index i mod n of a one-card tier file rebuilt under this build's
-            // chain rule from its level-1 tier, anchored on the proof's statement (any version):
-            // <out dir>/e<index>.tiers each (kept when it exists). Only the last level may move.
+            // <i/n> [W list]`: every entry of index i mod n of a tier file (one card's, a range file,
+            // or design W's range file with its W list) rebuilt under this build's chain rule from its
+            // key, anchored on the proof's statement (any version): <out dir>/e<index>.tiers each
+            // (kept when it exists). Only the last level may move.
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
                 &std::fs::read(&args[2]).expect("the verifier key reads"),
             )
@@ -516,6 +527,9 @@ fn main() {
             std::fs::create_dir_all(dir).expect("the out dir");
             let (i, n) = args[8].split_once('/').expect("i/n");
             let (i, n): (usize, usize) = (i.parse().expect("i"), n.parse().expect("n"));
+            let w_list = args
+                .get(9)
+                .map(|p| std::fs::read(p).expect("the W list reads"));
             let mut builder = lean_plan::TierBuilder::new(code).expect("a tier builder");
             let entries = builder.seed(&file).expect("the tier file");
             builder
@@ -528,7 +542,7 @@ fn main() {
                     continue;
                 }
                 let t = std::time::Instant::now();
-                match builder.rebuild_entry(&file, index) {
+                match builder.rebuild_entry(&file, index, w_list.as_deref()) {
                     Ok((line, out)) => {
                         let tmp = dir.join(format!("e{index}.tmp"));
                         std::fs::write(&tmp, &out).expect("writes");
@@ -1010,6 +1024,7 @@ fn main() {
 }
 
 /// Rows by chip, one `a,b,..` (or `[a, b, ..]`) a line.
+#[cfg(not(feature = "blake2b-320"))]
 fn read_rows(path: &str) -> Vec<[usize; 13]> {
     std::fs::read_to_string(path)
         .expect("the rows read")

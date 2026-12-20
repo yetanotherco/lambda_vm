@@ -2579,11 +2579,21 @@ pub(crate) fn order_fast(
 
 /// Layout v3's cuts the prover pages a level 1 program by: per group of the program its cut
 /// ([`sched2::pcut::closed_cuts_v3`]) and a K / C group's key without the release prologue's
-/// digest ([`sched2::kcclose::kc_keys`]; its release macro's closed items, [`sched2::kcclose`]).
+/// digest ([`sched2::kcclose::kc_keys`]; its release macro's closed items, [`sched2::kcclose`]);
+/// and who pages it.
 #[cfg(feature = "designb-v3")]
-pub(crate) type V3Cuts = (sched2::pcut::RawCuts, Vec<Option<String>>);
+pub(crate) type V3Cuts = (sched2::pcut::RawCuts, Vec<Option<String>>, PagedBy);
 #[cfg(not(feature = "designb-v3"))]
 pub(crate) type V3Cuts = ();
+
+/// Who pages a level 1 program. The prover's full check of layout v3 runs beside its proof and is
+/// joined before the proof leaves ([`join_v3_checks`]); a verifier that pages a whole program
+/// compares its digest instead, and starts no check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PagedBy {
+    Prover,
+    Verifier,
+}
 
 /// Layout v3's cuts of program `of` of `plan` under the pinned K / C bundle's piece library
 /// (section (d); none: every group glue), each F / W / P group cut as the verifier's walk cuts it
@@ -2592,6 +2602,7 @@ pub(crate) type V3Cuts = ();
 pub(crate) fn v3_cuts_of(
     plan: &super::whir_block::WhirBlockPlan,
     of: super::whir_block::PartsOf,
+    by: PagedBy,
 ) -> Result<V3Cuts, String> {
     let table = super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     let groups = plan.s2_groups_of(of)?.len();
@@ -2616,7 +2627,7 @@ pub(crate) fn v3_cuts_of(
         keys.iter().flatten().count(),
         t.elapsed().as_secs_f64() * 1e3
     );
-    Ok((raw, keys))
+    Ok((raw, keys, by))
 }
 
 /// Whether the prover holds what layout v3 pages level 1 by. Each K / C group is paged by its
@@ -2641,6 +2652,7 @@ fn v3_release_usable() -> Result<(), String> {
 pub(crate) fn v3_range_cuts(
     plan: &super::whir_block::WhirBlockPlan,
     leaf: usize,
+    by: PagedBy,
 ) -> Result<Option<V3Cuts>, String> {
     use super::whir_block::PartsOf;
     let named = |e: String| format!("layout v3 (two-card range leaf {leaf}): {e}: refused");
@@ -2651,12 +2663,13 @@ pub(crate) fn v3_range_cuts(
     } else {
         PartsOf::Leaf(leaf)
     };
-    v3_cuts_of(plan, of).map(Some).map_err(named)
+    v3_cuts_of(plan, of, by).map(Some).map_err(named)
 }
 #[cfg(not(feature = "designb-v3"))]
 pub(crate) fn v3_range_cuts(
     _: &super::whir_block::WhirBlockPlan,
     _: usize,
+    _: PagedBy,
 ) -> Result<Option<V3Cuts>, String> {
     Ok(None)
 }
@@ -2664,15 +2677,19 @@ pub(crate) fn v3_range_cuts(
 /// Layout v3: `f` (a closed-block compile with the census on) with `plan`'s cuts made beside it
 /// on threads of their own and handed to its page order ([`super::compiler::set_paged_cuts`]).
 #[cfg(feature = "designb-v3")]
-pub(crate) fn with_v3_cuts<R>(plan: &super::whir_block::WhirBlockPlan, f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_v3_cuts<R>(
+    plan: &super::whir_block::WhirBlockPlan,
+    by: PagedBy,
+    f: impl FnOnce() -> R,
+) -> R {
     if let Err(e) = v3_release_usable() {
-        panic!("layout v3 (one-card file version 23): {e}: refused");
+        panic!("layout v3 (the closed program of a one-card file): {e}: refused");
     }
     let (tx, rx) = std::sync::mpsc::channel();
     super::compiler::set_paged_cuts(Some(rx));
     std::thread::scope(|sc| {
         sc.spawn(move || {
-            let _ = tx.send(v3_cuts_of(plan, super::whir_block::PartsOf::Closed));
+            let _ = tx.send(v3_cuts_of(plan, super::whir_block::PartsOf::Closed, by));
         });
         let r = f();
         super::compiler::set_paged_cuts(None);
@@ -2687,7 +2704,11 @@ pub(crate) fn join_v3_checks() -> Result<(), String> {
 }
 
 #[cfg(not(feature = "designb-v3"))]
-pub(crate) fn with_v3_cuts<R>(_: &super::whir_block::WhirBlockPlan, f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_v3_cuts<R>(
+    _: &super::whir_block::WhirBlockPlan,
+    _: PagedBy,
+    f: impl FnOnce() -> R,
+) -> R {
     f()
 }
 
@@ -2717,7 +2738,7 @@ fn order_v3(
     rel: u128,
     (instrs, leaves, absolute): (&[Instr], &[(usize, usize)], &[bool]),
 ) -> Result<Vec<Vec<u32>>, String> {
-    let (raw, keys) = cuts.ok_or("layout v3: no cuts handed to the page order")?;
+    let (raw, keys, by) = cuts.ok_or("layout v3: no cuts handed to the page order")?;
     let keys = sched2::kcclose::full_keys(&keys, rel);
     // For the full check beside the proof: the release's id of each leaf body the prover names by
     // its own digest, derived there from one leaf's instructions (copied here).
@@ -2741,7 +2762,7 @@ fn order_v3(
                 .collect()
         })
     };
-    let items = sched2::items::prover_v3_items(per, units, raw, &keys, body_ids)?;
+    let items = sched2::items::prover_v3_items(per, units, raw, &keys, by, body_ids)?;
     page_order_v3(&items, seg_rows)
 }
 #[cfg(not(feature = "designb-v3"))]

@@ -1,0 +1,387 @@
+//! The release files that decide what a design B prover proves (its page orders, its tiers, the
+//! wraps it looks up), each by the digest of the bytes this process loaded. The two sides of a
+//! cluster session exchange them at connect ([`ReleaseFiles::same_as`]): a worker orders its leaf
+//! by its own files, so one started with another file, or with none, would give proofs that are
+//! refused on every block.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::designb_tier::TIER_KEY;
+use super::verifier_key::VerifierKey;
+
+/// Whether this process may prove under layout v3 with no K / C and piece bundle: a prove that
+/// makes the recordings the next bundle is built from. The tests have no release files.
+static WITHOUT_BUNDLE: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// `--no-kc-bundle`: the proofs of this process are a new bundle's recordings. Every F / W / P
+/// group is paged as glue, so a verifier whose key pins a bundle refuses them. Refused with a
+/// bundle named: its cuts would be taken after all.
+pub fn allow_no_bundle() -> Result<(), String> {
+    let (name, env) = FILES[BUNDLE];
+    if std::env::var_os(env).is_some() {
+        return Err(format!(
+            "--no-kc-bundle with a {name} named ({env}): refused"
+        ));
+    }
+    eprintln!("PROVING WITHOUT A BUNDLE (--no-kc-bundle): recordings, not release proofs");
+    WITHOUT_BUNDLE.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Layout v3: a prove with no bundle is refused by name before it starts. Its page order is
+/// another one than the release's, so its file would be refused only once it is proved.
+pub(crate) fn refuse_without_bundle() -> Result<(), String> {
+    bundle_rule(
+        std::env::var_os(FILES[BUNDLE].1).is_some(),
+        WITHOUT_BUNDLE.load(Ordering::SeqCst),
+    )
+}
+
+fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
+    if !cfg!(all(feature = "designb-v3", not(feature = "blake2b-320"))) || given || allowed {
+        return Ok(());
+    }
+    let (name, env) = FILES[BUNDLE];
+    Err(format!(
+        "layout v3: no {name} ({env}): a verifier whose key pins one refuses this proof. To make \
+         a new bundle's recordings, prove with --no-kc-bundle: refused"
+    ))
+}
+
+/// The files' places in [`FILES`].
+const MACROS: usize = 0;
+const BUNDLE: usize = 1;
+const ROM: usize = 2;
+const TIERS: usize = 3;
+const RANGE_TIERS: usize = 4;
+const W_LIST: usize = 5;
+
+/// Why this process cannot check a file it proved, if it cannot. A verifier takes the release
+/// files only under a key that pins them, so a check without that key would refuse a good proof.
+pub(crate) fn unchecked_without(key: Option<&VerifierKey>) -> Result<Option<String>, String> {
+    Ok(match key {
+        Some(key) => ReleaseFiles::hold_loaded(key).err(),
+        None if TIER_KEY || ReleaseFiles::loaded()?.0.iter().any(Option::is_some) => {
+            Some("no verifier key is given (--verifier-key)".into())
+        }
+        None => None,
+    })
+}
+
+/// The release files by the environment word that names each, in the wire's order.
+const FILES: [(&str, &str); 6] = [
+    ("release macros", "LAMBDA_DESIGNB_MACROS"),
+    ("K / C and piece bundle", "LAMBDA_DESIGNB_KC_BUNDLE"),
+    ("level-1 ROM", "LAMBDA_DESIGNB_KEY"),
+    ("one-card tier file", "LAMBDA_DESIGNB_TIERS"),
+    ("range tier file", "LAMBDA_DESIGNB_RANGE_TIERS"),
+    ("W list", "LAMBDA_DESIGNB_W_LIST"),
+];
+
+/// A digest's first bytes, as the log names it.
+fn short(digest: &Option<[u8; 32]>) -> String {
+    match digest {
+        Some(d) => d[..8].iter().map(|b| format!("{b:02x}")).collect(),
+        None => "none".to_string(),
+    }
+}
+
+/// A file's encoding: whether it is given, then its digest (zeros when it is not).
+const ENTRY: usize = 33;
+
+/// The release files of one process, in [`FILES`]' order: each one's digest, `None` when it is not
+/// given (or this build reads none).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReleaseFiles([Option<[u8; 32]>; FILES.len()]);
+
+impl ReleaseFiles {
+    pub(crate) const BYTES: usize = ENTRY * FILES.len();
+
+    /// This process's files: each is read and parsed here if it was not yet, and its digest is the
+    /// one kept with the parsed bytes (no path is read again). A file that does not load is an
+    /// error that names it.
+    pub(crate) fn loaded() -> Result<Self, String> {
+        #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+        {
+            use super::{cluster_levels, designb_host::verify, designb_tier, kc_bundle};
+            let read: [fn() -> Result<Option<[u8; 32]>, String>; FILES.len()] = [
+                || Ok(verify::release_macros()?.map(|(_, m)| m.digest)),
+                || Ok(kc_bundle::release_bundle()?.map(|(_, b)| b.file_digest)),
+                || Ok(verify::release_key()?.map(|k| k.file_digest)),
+                designb_tier::tiers_digest,
+                designb_tier::range_tiers_digest,
+                cluster_levels::w_list_digest,
+            ];
+            // Beside each other: the macros and the ROM are hundreds of megabytes.
+            let made = std::thread::scope(|scope| {
+                let all = read.map(|f| scope.spawn(f));
+                all.map(|t| t.join().expect("a release file's reader"))
+            });
+            let mut out = Self::default();
+            for (slot, digest) in out.0.iter_mut().zip(made) {
+                *slot = digest?;
+            }
+            Ok(out)
+        }
+        #[cfg(not(all(feature = "canon-tiers", not(feature = "blake2b-320"))))]
+        Ok(Self::default())
+    }
+
+    /// [`Self::loaded`] for a process that is to prove ([`refuse_without_bundle`]).
+    pub(crate) fn loaded_to_prove() -> Result<Self, String> {
+        refuse_without_bundle()?;
+        Self::loaded()
+    }
+
+    /// Whether a verifier under `key` takes proofs made with these files, one-card and two-card
+    /// ones (a local fallback and a small block may be either): each given file is the one the key
+    /// pins, the bundle is given exactly when the key pins one, and what every proof of this build
+    /// needs is there. An error names the file.
+    pub(crate) fn held_to(&self, key: &VerifierKey) -> Result<(), String> {
+        let v3 = cfg!(all(feature = "designb-v3", not(feature = "blake2b-320")));
+        for (file, pin, needed) in [
+            (MACROS, key.designb_macros(), v3),
+            (BUNDLE, key.designb_kc_bundle(), false),
+            (ROM, key.designb_rom(), false),
+            (TIERS, key.designb_tiers(), TIER_KEY),
+            (RANGE_TIERS, key.designb_range_tiers(), TIER_KEY),
+        ] {
+            let (name, env) = FILES[file];
+            let given = self.0[file];
+            if needed && given.is_none() {
+                return Err(format!("no {name} is given ({env})"));
+            }
+            let missing = file == BUNDLE && cfg!(feature = "canon-tiers") && pin.is_some();
+            if given != pin && (given.is_some() || missing) {
+                return Err(format!(
+                    "the {name} ({env}, {}) is not the one the verifier key pins ({})",
+                    short(&given),
+                    short(&pin)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn to_bytes(&self) -> [u8; Self::BYTES] {
+        let mut out = [0; Self::BYTES];
+        for (slot, digest) in out.chunks_exact_mut(ENTRY).zip(&self.0) {
+            if let Some(digest) = digest {
+                slot[0] = 1;
+                slot[1..].copy_from_slice(digest);
+            }
+        }
+        out
+    }
+
+    /// [`Self::to_bytes`]' inverse; any other encoding is refused.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != Self::BYTES {
+            return Err("a release file list of another length".into());
+        }
+        let mut out = Self::default();
+        for (slot, e) in out.0.iter_mut().zip(bytes.chunks_exact(ENTRY)) {
+            *slot = match (e[0], <[u8; 32]>::try_from(&e[1..]).expect("32 bytes")) {
+                (0, digest) if digest == [0; 32] => None,
+                (1, digest) => Some(digest),
+                _ => return Err("a release file list with a malformed entry".into()),
+            };
+        }
+        Ok(out)
+    }
+
+    /// The files a worker's part of the proof follows from; `peer` loaded these otherwise.
+    fn decisive(&self, peer: &Self) -> Vec<usize> {
+        [MACROS, BUNDLE, RANGE_TIERS, W_LIST]
+            .into_iter()
+            .filter(|&file| self.0[file] != peer.0[file])
+            .collect()
+    }
+
+    /// The environment words of [`Self::decisive`]'s files, joined by commas.
+    pub(crate) fn differing(&self, peer: &Self) -> String {
+        let words: Vec<&str> = self.decisive(peer).iter().map(|&f| FILES[f].1).collect();
+        words.join(",")
+    }
+
+    /// What to log of the files that no worker uses: the one-card tier file orders no range leaf
+    /// and only a verifier reads the ROM, so a peer may lack either.
+    pub(crate) fn unused_differ(&self, peer: &Self, who: &str) -> Option<String> {
+        let differ: Vec<String> = [TIERS, ROM]
+            .into_iter()
+            .filter(|&file| self.0[file] != peer.0[file])
+            .map(|file| self.versus(peer, file, who))
+            .collect();
+        (!differ.is_empty()).then(|| format!("{}: not used by a worker", differ.join("; ")))
+    }
+
+    /// Both sides' digests of file `file`, for the log.
+    fn versus(&self, peer: &Self, file: usize, who: &str) -> String {
+        let (name, env) = FILES[file];
+        format!(
+            "the {name} ({env}): the {who} has {}, this process {}",
+            short(&peer.0[file]),
+            short(&self.0[file])
+        )
+    }
+
+    /// [`Self::held_to`] of this process's files, and what a verifier holds them to beyond their
+    /// own digests: the release the bundle was made for, and the W list the range tier file's
+    /// rule names.
+    pub(crate) fn hold_loaded(key: &VerifierKey) -> Result<(), String> {
+        let files = Self::loaded()?;
+        files.held_to(key)?;
+        #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+        if let Some((path, bundle)) = super::kc_bundle::release_bundle()? {
+            super::designb_host::verify::bundle_is_for(path, bundle, key)?;
+        }
+        match super::designb_tier::release_range_tiers()? {
+            Some(file) if TIER_KEY => files.list_is_named(&file.rule),
+            _ => Ok(()),
+        }
+    }
+
+    /// The W list is the one the pinned range tier file's rule `rule` names last
+    /// ([`super::cluster_levels::w_rule`]); another chain's rule names none.
+    fn list_is_named(&self, rule: &[u8]) -> Result<(), String> {
+        let named = self.0[W_LIST].is_some_and(|d| {
+            let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+            rule.ends_with(hex.as_bytes())
+        });
+        if named || !super::cluster_levels::is_w_rule(rule) {
+            return Ok(());
+        }
+        let (name, env) = FILES[W_LIST];
+        Err(format!(
+            "the {name} ({env}, {}) is not the one the pinned range tier file names",
+            short(&self.0[W_LIST])
+        ))
+    }
+
+    /// Whether the peer (`peer`, named by `who`) loaded the same [`Self::decisive`] files: an
+    /// error names every one that differs and its digest on both sides.
+    pub(crate) fn same_as(&self, peer: &Self, who: &str) -> Result<(), String> {
+        let differ: Vec<String> = self
+            .decisive(peer)
+            .into_iter()
+            .map(|file| self.versus(peer, file, who))
+            .collect();
+        if differ.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "release files differ: {}: refused",
+            differ.join("; ")
+        ))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A list with file `i` at digest `d`, the others not given.
+    pub(crate) fn with(i: usize, d: u8) -> ReleaseFiles {
+        let mut files = ReleaseFiles::default();
+        files.0[i] = Some([d; 32]);
+        files
+    }
+
+    /// Absent and other digests are compared alike, and the refusal names the file alone. The two
+    /// files no worker uses are only logged.
+    #[test]
+    fn a_peer_with_another_release_file_is_refused_by_its_name() {
+        for (i, (name, env)) in FILES.iter().enumerate() {
+            let mine = with(i, 7);
+            let sent = ReleaseFiles::from_bytes(&mine.to_bytes()).unwrap();
+            mine.same_as(&sent, "worker").expect("the same files");
+            assert_eq!(mine.unused_differ(&sent, "worker"), None);
+            for peer in [with(i, 8), ReleaseFiles::default()] {
+                if matches!(i, TIERS | ROM) {
+                    mine.same_as(&peer, "worker").expect("not a worker's");
+                    let line = mine.unused_differ(&peer, "worker").unwrap();
+                    assert!(line.contains(env), "{line}");
+                    continue;
+                }
+                assert_eq!(mine.differing(&peer), *env);
+                let e = mine.same_as(&peer, "worker").unwrap_err();
+                assert!(e.contains(name) && e.contains(env), "{e}");
+                assert_eq!(e.matches("LAMBDA_DESIGNB_").count(), 1, "{e}");
+                peer.same_as(&mine, "coordinator").unwrap_err();
+            }
+        }
+        assert_eq!(FILES[BUNDLE].1, "LAMBDA_DESIGNB_KC_BUNDLE");
+        let mut bad = with(0, 7).to_bytes();
+        bad[0] = 0;
+        ReleaseFiles::from_bytes(&bad).expect_err("a digest of no file");
+        ReleaseFiles::from_bytes(&bad[1..]).expect_err("another length");
+    }
+
+    /// A key takes the files it pins and no others. Another file, an unpinned one, a missing
+    /// bundle and a missing tier file are each refused by name, and so is a W list the range tier
+    /// file's rule does not name.
+    #[test]
+    #[cfg(all(feature = "tier-key", not(feature = "blake2b-320")))]
+    fn a_key_takes_only_the_release_files_it_pins() {
+        let key = VerifierKey::new(b"elf")
+            .with_designb_macros([1; 32])
+            .with_designb_kc_bundle([2; 32])
+            .with_designb_tiers([4; 32])
+            .with_designb_range_tiers([5; 32]);
+        let mut files = ReleaseFiles::default();
+        for (i, d) in [(MACROS, 1), (BUNDLE, 2), (TIERS, 4), (RANGE_TIERS, 5)] {
+            files.0[i] = Some([d; 32]);
+        }
+        files.held_to(&key).expect("the pinned files");
+        let (other, v3) = (Some([9; 32]), cfg!(feature = "designb-v3"));
+        for (i, given, refused) in [
+            (MACROS, other, true),
+            (MACROS, None, v3),
+            (BUNDLE, other, true),
+            (BUNDLE, None, true),
+            (ROM, other, true),
+            (TIERS, other, true),
+            (TIERS, None, true),
+            (RANGE_TIERS, other, true),
+            (RANGE_TIERS, None, true),
+        ] {
+            let mut files = files.clone();
+            files.0[i] = given;
+            match files.held_to(&key) {
+                Err(e) => assert!(refused && e.contains(FILES[i].1), "{e}"),
+                Ok(()) => assert!(!refused, "{} {given:?}", FILES[i].1),
+            }
+        }
+        assert!(unchecked_without(None).unwrap().is_some());
+
+        let hex = |d: u8| format!("{d:02x}").repeat(32);
+        let rule = |d: u8| format!("chain | design W: wraps | W list {}", hex(d)).into_bytes();
+        files
+            .list_is_named(b"design U")
+            .expect("no W rule, no list");
+        files.0[W_LIST] = Some([6; 32]);
+        files.list_is_named(&rule(6)).expect("the named list");
+        for other in [Some([7; 32]), None] {
+            files.0[W_LIST] = other;
+            let e = files.list_is_named(&rule(6)).unwrap_err();
+            assert!(e.contains(FILES[W_LIST].1), "{e}");
+        }
+    }
+
+    /// Only a layout v3 prove needs the bundle, and only a recording may go without it.
+    #[test]
+    fn a_layout_v3_prove_without_a_bundle_is_refused_unless_it_records() {
+        bundle_rule(true, false).unwrap();
+        bundle_rule(false, true).unwrap();
+        let refused = bundle_rule(false, false);
+        if cfg!(all(feature = "designb-v3", not(feature = "blake2b-320"))) {
+            let e = refused.unwrap_err();
+            assert!(
+                e.contains(FILES[BUNDLE].1) && e.contains("--no-kc-bundle"),
+                "{e}"
+            );
+        } else {
+            refused.unwrap();
+        }
+    }
+}
