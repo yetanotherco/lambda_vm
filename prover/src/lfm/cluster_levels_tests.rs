@@ -2903,7 +2903,13 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
     }
     let range_version = match (cfg!(feature = "tier-key"), cfg!(feature = "designb-v3")) {
-        (_, v3) if cfg!(feature = "tier-eval") => if v3 { 0xae } else { 0xa4 },
+        (_, v3) if cfg!(feature = "tier-eval") => {
+            if v3 {
+                0xae
+            } else {
+                0xa4
+            }
+        }
         (_, true) => 0xac,
         (true, _) => 0xa0,
         _ if cfg!(feature = "canon-tiers") => 0x89,

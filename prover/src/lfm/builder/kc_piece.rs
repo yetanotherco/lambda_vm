@@ -912,21 +912,21 @@ impl OutType {
         type S = DrawnState;
         Some(match label {
             "counted_check" | "final_query" => Self::of::<()>(),
-            "emit_eq_eval" | "emit_mle_eval" | "emit_shift_weight" | "emit_sumcheck_round"
-            | "query_body" | "table_term" => Self::of::<X>(),
+            "emit_eq_eval"
+            | "emit_mle_eval"
+            | "emit_shift_weight"
+            | "emit_sumcheck_round"
+            | "query_body"
+            | "table_term" => Self::of::<X>(),
             "counted_rel" => Self::of::<(X, X)>(),
             "emit_power_coefficients" => Self::of::<Vec<X>>(),
             "xi_rounds" => Self::of::<(Vec<X>, S)>(),
-            "chain_sumcheck" | "counted_rounds" | "ladder_rounds" => {
-                Self::of::<(X, (Vec<X>, S))>()
-            }
+            "chain_sumcheck" | "counted_rounds" | "ladder_rounds" => Self::of::<(X, (Vec<X>, S))>(),
             "counted_head" | "ladder_head" => Self::of::<((X, X), S)>(),
             "counted_claim" => Self::of::<(Vec<X>, X)>(),
             "counted_select" => Self::of::<(S, Vec<X>)>(),
             "chain_successor" => Self::of::<((Vec<F>, (X, Vec<X>)), (X, S))>(),
-            "chain_final_head" => {
-                Self::of::<((Vec<Vec<OutBit<Bit>>>, (Vec<X>, F)), (Vec<X>, S))>()
-            }
+            "chain_final_head" => Self::of::<((Vec<Vec<OutBit<Bit>>>, (Vec<X>, F)), (Vec<X>, S))>(),
             "emit_shift_claims" => Self::of::<((X, Vec<(X, Vec<F>)>), S)>(),
             #[cfg(test)]
             "piece_test" | "piece_lit" | "review_stale" => Self::of::<X>(),
@@ -1602,9 +1602,9 @@ fn key_ports(words: &[u64]) -> Option<usize> {
     }
     let shape = count(take(1)?)?;
     take(shape)?;
-    take(5)?.iter().try_fold(0usize, |n, &x| {
-        n.checked_add(usize::try_from(x).ok()?)
-    })
+    take(5)?
+        .iter()
+        .try_fold(0usize, |n, &x| n.checked_add(usize::try_from(x).ok()?))
 }
 
 /// An exact key's digest ([`key_digest`] under the label it starts with).
@@ -2372,7 +2372,10 @@ mod tests {
         assert!(parse(&|_| ()).is_ok());
         type Change = Box<dyn Fn(&mut Template)>;
         let cases: [(&str, Change); 7] = [
-            ("hands out a port", Box::new(|t| t.outs[1][0] = Out::Port(2))),
+            (
+                "hands out a port",
+                Box::new(|t| t.outs[1][0] = Out::Port(2)),
+            ),
             (
                 "hands out a release constant",
                 Box::new(|t| t.outs[1][0] = Out::Abs(1 << 40)),
@@ -2388,7 +2391,10 @@ mod tests {
         ];
         for (what, change) in cases {
             let e = parse(&change).err().expect("refused");
-            assert!(e.contains("the piece_test template") && e.contains(what), "{e}");
+            assert!(
+                e.contains("the piece_test template") && e.contains(what),
+                "{e}"
+            );
         }
         assert!(parse(&|t| t.outs[1][0] = Out::Port(1)).is_ok());
     }
@@ -2426,10 +2432,19 @@ mod tests {
             assert!(!fits(&t, [felts + 1, 0, 0, cells], shape));
             assert!(!fits(&t, [felts - 1, 0, 0, cells], shape));
         }
-        for no in [&[8u64, 0, 24, 0][..], &[8, 0, 8, 4], &[8, 1, 2, 24, 0], &[8, 1, 2, 16, 4]] {
+        for no in [
+            &[8u64, 0, 24, 0][..],
+            &[8, 0, 8, 4],
+            &[8, 1, 2, 24, 0],
+            &[8, 1, 2, 16, 4],
+        ] {
             let felts = 8 + *no.last().unwrap() as usize;
             let cells = if no[1] == 1 { 2 } else { 0 };
-            assert!(!fits(&OutType::of::<DrawnState>(), [felts, 0, 0, cells], no));
+            assert!(!fits(
+                &OutType::of::<DrawnState>(),
+                [felts, 0, 0, cells],
+                no
+            ));
         }
         let runs = OutType::of::<(Vec<Vec<OutBit<super::Bit>>>, OutFelt<super::Felt>)>();
         assert!(fits(&runs, [1, 0, 5, 0], &[2, 2, 3]));
@@ -2447,7 +2462,12 @@ mod tests {
         let mut labels = Vec::new();
         for f in ["argue", "chain", "ladder", "poly"] {
             let text = std::fs::read_to_string(format!("{root}kc-body/src/{f}.rs")).unwrap();
-            for at in ["label: \"", "label = \"", "tail_key(\"", "tail_key(\n            \""] {
+            for at in [
+                "label: \"",
+                "label = \"",
+                "tail_key(\"",
+                "tail_key(\n            \"",
+            ] {
                 let found = text.split(at).skip(1);
                 labels.extend(found.map(|r| r.split('"').next().unwrap().to_string()));
             }
