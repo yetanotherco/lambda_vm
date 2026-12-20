@@ -1419,6 +1419,70 @@ macro_rules! local_fault {
     }};
 }
 
+/// Whether a test's local mutant is on (it keeps the pre-port local argue).
+fn local_fault_any() -> bool {
+    #[cfg(test)]
+    {
+        local_faults::get() != local_faults::Fault::None
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only (kcsound stage 2): the K / C path's ported pieces that dispatch take their
+    /// pre-port form on this thread (the port tests' oracle).
+    pub(crate) static KC_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound item 3): the classifier takes no cached digest on this thread (every
+    /// digest computed from the shapes and the pool), the oracle of its caches.
+    pub(crate) static KC_CACHE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound stage 2): each K / C arm's group and the rows its body took
+    /// ([`KcRows`]), in emission order.
+    pub(crate) static KC_ROWS_TAKEN: std::cell::RefCell<Vec<(usize, KcRows)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Test only (kcsound stage 2): the K / C arm flips its first DAG constant's row (a release
+    /// row taken as fresh, a fresh one as row 0) on this thread: the body must be refused.
+    pub(crate) static KC_ROW_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound stage 2): the decoded arm flips one bit of its first table's keyed DAG
+    /// digest on this thread: its table must be refused.
+    pub(crate) static KC_IR_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound stage 2): the decoded arm flips its first keyed affine term's unit flag
+    /// on this thread: the body must follow the key, not the values.
+    pub(crate) static KC_AFF_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only (kcsound9): [`KcRows::of`] takes its first code constant (1) or its first own bus
+    /// id (2) as fresh on this thread, as if the closed prologue lacked it: the group must not be
+    /// admitted; or moves its first code constant's row by one (3): its body must be refused
+    /// (0: off).
+    pub(crate) static KC_PROLOGUE_DROP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Test only (kcsound9): the decoded arm flips its key's prologue digest (1), its entry
+    /// transcript's cursor (2) or its commit label (3) on this thread: refused (1, 2) or a moved
+    /// body (3).
+    pub(crate) static KC_ENTRY_FLIP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+thread_local! {
+    /// The K / C arm takes its format and frame inputs encoded into its key, decoded
+    /// ([`kc::KcDecodedIn`]: head, tables, rows, config, buses) on this thread: the stage-2 tests'
+    /// arm, and the walk's shadow run under a version-7 key ([`super::kc_bundle`]).
+    pub(crate) static KC_DECODED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread asks the pre-port forms ([`KC_LEGACY`]); never outside tests.
+pub(crate) fn kc_legacy() -> bool {
+    #[cfg(test)]
+    {
+        KC_LEGACY.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Whether a local group's fork absorbs its local state right after the
 /// group index: always, but under a test's mutant.
 fn local_state_first() -> bool {
@@ -1991,11 +2055,23 @@ impl WhirBlockPlan {
                 })
             })
             .collect();
+        // A split's bus source ([`ClassSrc`]): every table of its first group takes its bus from
+        // its release entry ([`ClassSrc::of`]).
+        #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+        let class_src = |list: &[usize], buses: &[u64]| {
+            ClassSrc::of(s2_table, &refs, &frame.shapes, list, buses)
+        };
+        #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
+        let class_src = |_: &[usize], _: &[u64]| -> Option<ClassSrc> { None };
         let splits: Vec<std::sync::Arc<GroupClasses>> = match &local {
             Some(local) => on_plan_threads(firsts.len(), |k| {
                 built[firsts[k]]
                     .0
                     .classes(&local.buses, planning)
+                    .map(|c| GroupClasses {
+                        src: class_src(&groups[firsts[k]], &local.buses),
+                        ..c
+                    })
                     .map(std::sync::Arc::new)
             })?,
             None => Vec::new(),
@@ -4596,14 +4672,27 @@ impl<'a> Shapes<'a> {
         self.layouts
             .iter()
             .zip(&self.buses)
-            .map(|(layout, bus)| TableShape {
-                ir: layout.shape(),
-                bus,
-                kinds: layout.kinds(),
-                num_columns: layout.num_columns(),
-                num_vars: layout.num_vars(),
-            })
+            .map(|(layout, bus)| Self::table_shape(layout, bus))
             .collect()
+    }
+
+    /// One table's [`TableShape`]: its layout's DAG, factors and sizes, and its bus.
+    pub(crate) fn table_shape<'s>(
+        layout: &'s TableLayout<'_, GoldilocksField, GoldilocksExtension>,
+        bus: &'s [InteractionShape<GoldilocksExtension>],
+    ) -> TableShape<'s> {
+        TableShape {
+            ir: layout.shape(),
+            bus,
+            kinds: layout.kinds(),
+            num_columns: layout.num_columns(),
+            num_vars: layout.num_vars(),
+        }
+    }
+
+    /// Each table's bus, by reference.
+    pub(crate) fn buses_ref(&self) -> Vec<&[InteractionShape<GoldilocksExtension>]> {
+        self.buses.iter().map(Vec::as_slice).collect()
     }
 
     /// The batched argue's plan over these tables, the host's own
@@ -4613,9 +4702,15 @@ impl<'a> Shapes<'a> {
         &self,
         planning: BatchedPlanning,
     ) -> stark::multilinear_table::ArguePlan {
-        let shapes: Vec<stark::multilinear_table::ArgueShape> = self
-            .layouts
-            .iter()
+        Self::argue_plan_of(self.layouts.iter(), planning)
+    }
+
+    /// [`Self::argue_plan`] over `layouts`.
+    pub(crate) fn argue_plan_of<'l>(
+        layouts: impl Iterator<Item = &'l TableLayout<'l, GoldilocksField, GoldilocksExtension>>,
+        planning: BatchedPlanning,
+    ) -> stark::multilinear_table::ArguePlan {
+        let shapes: Vec<stark::multilinear_table::ArgueShape> = layouts
             .map(|layout| stark::multilinear_table::ArgueShape::of(&layout.statement()))
             .collect();
         stark::multilinear_table::argue_plan_packed(&shapes, planning.bin_log_cells, planning.pack)
@@ -4733,6 +4828,7 @@ impl<'a> Shapes<'a> {
             tables: self.layouts.len(),
             global: class(false)?,
             local: class(true)?,
+            src: None,
         })
     }
 }
@@ -4742,6 +4838,56 @@ pub(crate) struct GroupClasses {
     tables: usize,
     pub(crate) global: super::whir_batch::ClassShapes,
     pub(crate) local: super::whir_batch::ClassShapes,
+    /// Where the classes' buses come from, when that is release entries alone ([`ClassSrc`]);
+    /// `None` otherwise (an instance kind's bus, a built shape): nothing is cached on it.
+    pub(crate) src: Option<ClassSrc>,
+}
+
+/// The source of a split's buses when every table's bus is its release entry's (the release
+/// shape table's `holds_bus`, the table taken by its process identity
+/// [`lean_plan::ShapeTable::id`]): the shape table, each table's (kind, width, height)
+/// entry in group order, and the local bus ids the split filters on. Each class's members, plan
+/// and buses are a function of these alone (the members' statements and buses are the entries'),
+/// so the classifier caches the classes' bus decisions on it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ClassSrc {
+    pub(crate) table: u64,
+    pub(crate) entries: Vec<(String, usize, usize)>,
+    pub(crate) buses: Vec<u64>,
+}
+
+impl ClassSrc {
+    /// The bus source of a split over the tables `list` (AIR indices, group order) under the
+    /// local bus ids `buses`: `Some` exactly when the shape table `table` (an identified one)
+    /// gives every table its bus from its entry, [`lean_plan::ShapeTable::shapes_for`]'s
+    /// rule (an entry it holds, of a kind that is not an instance kind: `holds_bus`); an instance
+    /// kind's bus carries its own block's constants, so a split with one names no source.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn of(
+        table: Option<&lean_plan::ShapeTable>,
+        refs: &[&DynAir<'_>],
+        shapes: &[(usize, usize)],
+        list: &[usize],
+        buses: &[u64],
+    ) -> Option<Self> {
+        let table = table.filter(|t| t.id() != 0)?;
+        let entries = list
+            .iter()
+            .map(|&t| {
+                let name = refs[t].name();
+                let kind = name.split(['[', ':']).next().unwrap_or(name);
+                let (w, h) = shapes[t];
+                table
+                    .holds_bus(kind, w, h)
+                    .then(|| (kind.to_string(), w, h))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            table: table.id(),
+            entries,
+            buses: buses.to_vec(),
+        })
+    }
 }
 
 impl GroupClasses {
@@ -5535,8 +5681,30 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
     config: &multilinear::whir_chain::ChainConfig,
     roots: &[Cell],
 ) -> (Vec<Ext>, WhirTranscript) {
-    let _cs = super::builder::census_hook::Scope::new("emit_commit_ood_transcript_labelled");
     let (n_stack, log_size) = (layout.n_stack(), layout.n_stack() + config.log_blowup);
+    // The value-blind body's ([`kc_body::block::emit_commit_ood_labelled`]) for a constant label;
+    // a label cell (route 2) and the 160-bit suite (BLAKE2b) keep the form below.
+    if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && !kc_legacy()
+        && let super::route2_open::CommitLabel::Const(c) = label
+    {
+        let prefix = stark::multilinear_block::commit_ood_prefix(
+            super::builder::census_hook::absorbed_label(c) as usize,
+            layout,
+            config,
+        );
+        let mut transcript = WhirTranscript::for_builder(b);
+        let point = kc_body::block::emit_commit_ood_labelled(
+            b,
+            &mut transcript,
+            &prefix,
+            roots,
+            n_stack,
+            log_size,
+        );
+        return (point, transcript);
+    }
+    let _cs = super::builder::census_hook::Scope::new("emit_commit_ood_transcript_labelled");
     let super::route2_open::CommitLabel::Cell(_) = label else {
         let super::route2_open::CommitLabel::Const(c) = label else {
             unreachable!()
@@ -5546,6 +5714,11 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
             layout,
             config,
         );
+        // KC_LEGACY: the pre-port emitter, the port test's oracle for the body's form above.
+        #[cfg(test)]
+        if kc_legacy() {
+            return legacy_emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size);
+        }
         return emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size);
     };
     assert!(n_stack <= log_size, "the stack lies inside its domain");
@@ -6005,6 +6178,65 @@ fn emit_local_argue(
     r2_digests: Option<&R2LocalDigests>,
     label: super::route2_open::CommitLabel,
 ) -> Result<LocalLeaf, String> {
+    // The value-blind body's ([`kc_body::block::emit_local_argue`]): a constant label, no route-2
+    // entry or digests, a local tree, BLAKE3; a test's mutant keeps the pre-port form.
+    if let super::route2_open::CommitLabel::Const(c) = label
+        && !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && r2_entry.is_none()
+        && r2_digests.is_none()
+        && plan.route2_leaf.is_none()
+        && classes.local.plan.trees() > 0
+        && !local_fault_any()
+        && !kc_legacy()
+    {
+        let config = &plan.frame.config;
+        let layout = &plan.frame.stack_layouts[g];
+        let ladder = planning.ladder();
+        let local_plan = kc_body::block::LocalPlan {
+            n_stack: layout.n_stack(),
+            log_size: layout.n_stack() + config.log_blowup,
+            answers: layout.num_polys(),
+            trees: classes.local.plan.trees(),
+            hints: super::whir_batch::ladder_words(&classes.local.plan, ladder),
+            ladders: super::whir_batch::ladder_plan(
+                &classes.local.plan,
+                ladder,
+                plan.ladder_cap(g),
+            ),
+            members: classes.local.members.clone(),
+            tables: plan.groups[g].len(),
+        };
+        let prefix = stark::multilinear_block::commit_ood_prefix(
+            super::builder::census_hook::absorbed_label(c) as usize,
+            layout,
+            config,
+        );
+        let start = plan.group_start(g);
+        let digests = &local.digests[start..start + plan.groups[g].len()];
+        let mut own = WhirTranscript::for_builder(b);
+        let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+        let leaf = kc_body::block::emit_local_argue(
+            b,
+            &mut own,
+            &mut cur,
+            &local_plan,
+            &prefix,
+            stark::multilinear_block::local_logup_label(config),
+            digests,
+            roots,
+            answers,
+        );
+        *at = cur.at;
+        return Ok(LocalLeaf {
+            point: leaf.point,
+            state: leaf.state,
+            z: leaf.z,
+            alpha: leaf.alpha,
+            claims: leaf.claims,
+            classes,
+            r2_tap: None,
+        });
+    }
     let _cs = super::builder::census_hook::Scope::new("emit_local_argue");
     // A test's mutant reads the local transcript's roots and answers from
     // hints of its own instead of the front's cells.
@@ -10047,6 +10279,618 @@ pub(crate) fn mask_shares(
         .collect()
 }
 
+/// The K / C body's stage marks ([`kc_body::block::BodyProbe`]): the test-only stage marks the
+/// pre-port sequence takes after the ladder powers, the local argue, the walk and the commit-time
+/// point.
+struct KcStages;
+
+impl kc_body::block::BodyProbe<LfmBuilder> for KcStages {
+    #[inline(always)]
+    fn routed(&mut self, _b: &LfmBuilder) {
+        #[cfg(test)]
+        stage_marks::mark("routed-cells", _b.emitted());
+    }
+    #[inline(always)]
+    fn local_argued(&mut self, _b: &LfmBuilder) {
+        #[cfg(test)]
+        stage_marks::mark("local-argue", _b.emitted());
+    }
+    #[inline(always)]
+    fn walked(&mut self, _b: &LfmBuilder) {
+        #[cfg(test)]
+        stage_marks::mark("walk", _b.emitted());
+    }
+    #[inline(always)]
+    fn ood_point(&mut self, _b: &LfmBuilder) {
+        #[cfg(test)]
+        stage_marks::mark("ood-point", _b.emitted());
+    }
+}
+
+/// ★ A K / C group's body inputs from the format and the frame, beyond its shapes, layout and
+/// classes (key tag 11): the batched planning; the code's `log_blowup` and the chain's fold word
+/// (with the label lane and the layout, every word of its commit prefix,
+/// [`stark::multilinear_block::commit_ood_prefix_of`]); its chain shape, every field; its
+/// evaluation domain (log size and generator); its round-0 trees' ranges; the local LogUp label
+/// and, under local lookups, its tables' digests. The K / C arm ([`super::emit_kc_group`]) reads
+/// the format and the frame through this alone, and the classifier writes all of it into the key
+/// ([`kc::put_config_in`]), so two groups with equal keys take equal inputs.
+#[derive(Clone, Debug)]
+pub(crate) struct KcConfigIn {
+    pub(crate) planning: BatchedPlanning,
+    pub(crate) log_blowup: usize,
+    pub(crate) fold_word: u64,
+    pub(crate) chain: ChainShape,
+    pub(crate) domain: Domain<GoldilocksField>,
+    pub(crate) trees: Vec<std::ops::Range<usize>>,
+    pub(crate) logup_label: [u8; 32],
+    pub(crate) digests: Vec<stark::multilinear_block::TableDigest>,
+}
+
+impl WhirBlockPlan {
+    /// Group `g`'s [`KcConfigIn`]. `Err` under a per-table argue (no batched planning).
+    pub(crate) fn kc_config_in(&self, g: usize) -> Result<KcConfigIn, String> {
+        let frame = &self.frame;
+        let config = &frame.config;
+        let layout = &frame.stack_layouts[g];
+        let digests = match (&self.local, self.local_classes(g)) {
+            (Some(local), Some(_)) => {
+                let start = self.group_start(g);
+                local.digests[start..start + self.groups[g].len()].to_vec()
+            }
+            _ => Vec::new(),
+        };
+        Ok(KcConfigIn {
+            planning: batched_cap(config)?,
+            log_blowup: config.log_blowup,
+            fold_word: config.fold_word(),
+            chain: self.chain_shape(layout.n_stack()),
+            domain: frame.domains[g].clone(),
+            trees: self.trees(layout),
+            logup_label: *stark::multilinear_block::local_logup_label(config),
+            digests,
+        })
+    }
+}
+
+/// A pooled request as its row says ([`KcRows`]): the closed prologue's row (`Release`) or a fresh
+/// row (`Fresh`).
+pub(crate) fn decided<L>(row: Option<u64>, value: L) -> kc_body::ConstUse<L> {
+    match row {
+        Some(addr) => kc_body::ConstUse::Release(addr, value),
+        None => kc_body::ConstUse::Fresh(value),
+    }
+}
+
+/// ★ A K / C group's pooled constant requests, each decided before its body runs over a closed
+/// pool (key tag 13): every request's row in the closed pool (`Some`) or a fresh row (`None`), in
+/// the order its body takes them. `fixed[t]`: table `t`'s DAG constants in step order; `own[t]`:
+/// its own bus's ids; `global[k]` / `local[k]`: the local classes' buses' ids (empty off local
+/// lookups); `chain`: the opening's chain constants run by run (each round's fold factors, slot
+/// strides and point factors, then the run's `1`); `codes`: each code constant's word
+/// ([`kc_code_words`]) and row. The body passes each as
+/// [`kc_body::ConstUse::Release`] / [`kc_body::ConstUse::Fresh`] and the builder asserts the pool
+/// agrees ([`super::kc_adapter`]); no request of the body is left to the pool. Under an open pool
+/// there are no rows: such a group is not replay-eligible (the admission refuses it) and its
+/// requests stay the pool's. A group is admitted only when the closed prologue holds every bus id
+/// and every code constant ([`Self::admit`]); its DAG and chain constants may still take fresh
+/// rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KcRows {
+    pub(crate) fixed: Vec<Vec<Option<u64>>>,
+    pub(crate) own: Vec<Vec<Option<u64>>>,
+    pub(crate) global: Vec<Vec<Option<u64>>>,
+    pub(crate) local: Vec<Vec<Option<u64>>>,
+    pub(crate) chain: Vec<Option<u64>>,
+    pub(crate) codes: Vec<([u64; 4], Option<u64>)>,
+}
+
+impl KcRows {
+    /// The rows of a group's requests on `b`'s pool: its tables `shapes`, its local classes, its
+    /// opening's runs (their constants still undecided) and its ladders' counted slot counts
+    /// (`totals`, [`super::whir_batch::counted_totals`]). `None` under an open pool. Without
+    /// `with_fixed` the tables' DAG constants are left out (`fixed` empty: the classifier keys
+    /// them by digest, `kc::put_rows_keyed`).
+    pub(crate) fn of(
+        b: &LfmBuilder,
+        shapes: &[TableShape<'_>],
+        classes: Option<&GroupClasses>,
+        runs: &[kc_body::stacked::RunPlan<FE>],
+        totals: &[usize],
+        with_fixed: bool,
+    ) -> Option<Self> {
+        use super::word::{base_word, ext_word};
+        b.closed_row(base_word(FE::zero()))?;
+        let row = |v: &FEE| b.closed_row(ext_word(v)).expect("a closed pool");
+        let bus = |bus: &[stark::multilinear_logup::InteractionShape<GoldilocksExtension>]| {
+            bus.iter().map(|s| row(&s.bus_id)).collect::<Vec<_>>()
+        };
+        // Tables of one DAG (same-kind slots) share their rows: compared value by value, cheaper
+        // than a pool lookup per constant.
+        let mut fixed: Vec<Vec<Option<u64>>> = Vec::with_capacity(shapes.len());
+        for (t, shape) in shapes.iter().enumerate().filter(|_| with_fixed) {
+            let same = (0..t).find(|&u| shapes[u].ir.fixed_values().eq(shape.ir.fixed_values()));
+            let rows = match same {
+                Some(u) => fixed[u].clone(),
+                None => shape.ir.fixed_values().map(&row).collect(),
+            };
+            fixed.push(rows);
+        }
+        let (global, local) = classes.map_or((Vec::new(), Vec::new()), |c| {
+            (
+                c.global.buses.iter().map(|b| bus(b)).collect(),
+                c.local.buses.iter().map(|b| bus(b)).collect(),
+            )
+        });
+        let mut chain = Vec::new();
+        for_each_chain_const(runs, |c| {
+            let v = match *c {
+                kc_body::ConstUse::Pool(v) => v,
+                _ => panic!("an opening constant decided twice"),
+            };
+            chain.push(b.closed_row(base_word(v)).expect("a closed pool"));
+        });
+        let codes = kc_code_words(runs, totals)
+            .into_iter()
+            .map(|w| {
+                let row = b.closed_row(core::array::from_fn(|i| FE::from(w[i])));
+                (w, row.expect("a closed pool"))
+            })
+            .collect();
+        #[allow(unused_mut, reason = "the prologue-drop test hook")]
+        let mut rows = Self {
+            fixed,
+            own: shapes.iter().map(|s| bus(s.bus)).collect(),
+            global,
+            local,
+            chain,
+            codes,
+        };
+        #[cfg(test)]
+        match KC_PROLOGUE_DROP.with(std::cell::Cell::get) {
+            1 => rows.codes[0].1 = None,
+            3 => rows.codes[0].1 = rows.codes[0].1.map(|r| r + 1),
+            2 => {
+                if let Some(id) = rows.own.iter_mut().flatten().next() {
+                    *id = None;
+                }
+            }
+            _ => {}
+        }
+        Some(rows)
+    }
+
+    /// ★ The replay admission's prologue fact: every bus id (own, global and local) and every
+    /// code constant sits in the closed prologue, so no such request of the body is fresh.
+    /// Otherwise the group is not replay-eligible and takes today's emission.
+    pub(crate) fn admit(&self) -> Result<(), &'static str> {
+        let held = |rows: &[Vec<Option<u64>>]| rows.iter().flatten().all(Option::is_some);
+        if !(held(&self.own) && held(&self.global) && held(&self.local)) {
+            return Err("a bus id outside the closed prologue");
+        }
+        if self.codes.iter().any(|(_, row)| row.is_none()) {
+            return Err("a code constant outside the closed prologue");
+        }
+        Ok(())
+    }
+
+    /// An admitted group's code constants ([`Self::admit`]) as its body reads them: each word with
+    /// its row, ascending by word.
+    pub(crate) fn code_rows(&self) -> Vec<([u64; 4], u64)> {
+        let mut rows: Vec<([u64; 4], u64)> = self
+            .codes
+            .iter()
+            .map(|(w, r)| (*w, r.expect("an admitted group's code rows are held")))
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    /// `runs`' constants as `self.chain` decides them, in its order (each must still be undecided).
+    pub(crate) fn decide_runs(&self, runs: &mut [kc_body::stacked::RunPlan<FE>]) {
+        let mut rows = self.chain.iter();
+        for_each_chain_const_mut(runs, |c| {
+            let kc_body::ConstUse::Pool(v) = *c else {
+                panic!("an opening constant decided twice");
+            };
+            *c = decided(*rows.next().expect("a row per opening constant"), v);
+        });
+        assert!(rows.next().is_none(), "a row per opening constant");
+    }
+}
+
+/// ★ Every code constant of a K / C body whose opening runs `runs` and whose ladders' counted
+/// bins hold `totals` slots, as canonical words: the fixed catalog
+/// ([`super::kc_adapter::kc_code_catalog`]); each run's joint leaf midstate (its two words); each
+/// counted bin's slot-count bits (`2^i` below its bit length) and activity shifts
+/// (`2^bits − 1 − j` for `j` up to its slot count, `kc_body::ladder::emit_active_bits`).
+pub(crate) fn kc_code_words(
+    runs: &[kc_body::stacked::RunPlan<FE>],
+    totals: &[usize],
+) -> Vec<[u64; 4]> {
+    let mut words = super::kc_adapter::kc_code_catalog().to_vec();
+    for run in runs {
+        if let Some(joint) = &run.chain.joint {
+            let cv = joint.midstate;
+            words.extend((0..2).map(|w| core::array::from_fn(|l| u64::from(cv[4 * w + l]))));
+        }
+    }
+    for &cap in totals {
+        let bits = usize::BITS as usize - cap.leading_zeros() as usize;
+        words.extend((0..bits).map(|i| [1u64 << i, 0, 0, 0]));
+        words.extend((0..=cap).map(|j| [(1u64 << bits) - 1 - j as u64, 0, 0, 0]));
+    }
+    words
+}
+
+/// Every pooled constant of `runs`' chains, in [`KcRows::chain`]'s order.
+fn for_each_chain_const(
+    runs: &[kc_body::stacked::RunPlan<FE>],
+    mut f: impl FnMut(&kc_body::ConstUse<FE>),
+) {
+    for run in runs {
+        for consts in &run.chain.consts {
+            consts
+                .fold_factors
+                .iter()
+                .chain(&consts.fold_strides)
+                .chain(&consts.point_factors)
+                .for_each(&mut f);
+        }
+        f(&run.chain.one);
+    }
+}
+
+/// [`for_each_chain_const`], each constant replaceable.
+fn for_each_chain_const_mut(
+    runs: &mut [kc_body::stacked::RunPlan<FE>],
+    mut f: impl FnMut(&mut kc_body::ConstUse<FE>),
+) {
+    for run in runs {
+        for consts in &mut run.chain.consts {
+            consts
+                .fold_factors
+                .iter_mut()
+                .chain(&mut consts.fold_strides)
+                .chain(&mut consts.point_factors)
+                .for_each(&mut f);
+        }
+        f(&mut run.chain.one);
+    }
+}
+
+/// Test only (`lfm::kc_gates_tests`): `c` with one field changed, for each field (planning, blowup,
+/// fold word, chain shape fields, domain, trees, label, digests), named.
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) fn kc_config_variants(c: &KcConfigIn) -> Vec<(&'static str, KcConfigIn)> {
+    use multilinear::whir_chain::{GkrLadder, GkrPack};
+    let mut out = Vec::new();
+    let mut with = |name: &'static str, f: &dyn Fn(&mut KcConfigIn)| {
+        let mut v = c.clone();
+        f(&mut v);
+        out.push((name, v));
+    };
+    with("bin_log_cells", &|v| v.planning.bin_log_cells ^= 1);
+    with("pack", &|v| {
+        v.planning.pack = match v.planning.pack {
+            GkrPack::Off => GkrPack::PRODUCTION,
+            GkrPack::Chunks { .. } => GkrPack::Off,
+        }
+    });
+    with("ladder", &|v| {
+        v.planning.ladder = match v.planning.ladder {
+            GkrLadder::Single => GkrLadder::Double,
+            _ => GkrLadder::Single,
+        }
+    });
+    with("log_blowup", &|v| v.log_blowup += 1);
+    with("fold_word", &|v| v.fold_word ^= 1);
+    with("query", &|v| {
+        v.chain.query = match v.chain.query {
+            LeafQuery::V1 => LeafQuery::Lean,
+            LeafQuery::Lean => LeafQuery::V1,
+        }
+    });
+    with("schedule", &|v| v.chain.schedule.push(1));
+    with("domain_log", &|v| v.chain.domain_log.push(1));
+    with("num_vars", &|v| v.chain.num_vars += 1);
+    with("num_queries", &|v| v.chain.num_queries += 1);
+    with("round_queries", &|v| v.chain.round_queries.push(1));
+    with("grind", &|v| v.chain.grind.1 += 1);
+    with("caps", &|v| v.chain.caps.push(1));
+    with("trees", &|v| v.chain.trees += 1);
+    with("digest_words", &|v| v.chain.digest_words += 1);
+    with("final_at", &|v| {
+        v.chain.final_at = match v.chain.final_at {
+            None => Some((0, 0)),
+            Some(_) => None,
+        }
+    });
+    with("domain", &|v| {
+        v.domain = Domain::new(v.domain.log_size() + 1).expect("a smaller two-adic domain");
+    });
+    with("tree_ranges", &|v| v.trees.push(0..1));
+    with("logup_label", &|v| v.logup_label = [7; 32]);
+    with("digests", &|v| v.digests.push([0; 32]));
+    out
+}
+
+/// ★ A K / C group's body ([`super::whir_batch::emit_kc_body`]: the ladder powers, the local
+/// argue, the fork's entry, the walk segment, the commit-time point and the opening, value-blind)
+/// for a group with no route-2 piece of any kind (no route-2 leaf: no routing cells, no
+/// slot-iterated ladder, no bounded opening entry, no data-shape local digests or local argue; no
+/// presence fork), no prepared stack, a constant commit label, no test fault, not KC_LEGACY, a
+/// local argue (if any) over a local tree, BLAKE3, every leg covered and a native opening
+/// (`opening`). Decided before anything is emitted; `None` (nothing emitted) for any other group,
+/// which keeps the pre-port sequence. Its outputs are the walk's.
+#[allow(clippy::type_complexity)]
+fn emit_kc_group(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    at: &mut u32,
+    opening: bool,
+    (owned, shapes, plans, slots): (
+        &Shapes,
+        &[TableShape<'_>],
+        &[PreprocessedPlan<'_>],
+        &[&[usize]],
+    ),
+) -> Result<Option<Vec<(Ext, Ext)>>, String> {
+    let layout = &plan.frame.stack_layouts[g];
+    // The format and the frame, through the key's own inputs alone.
+    let Ok(cfg) = plan.kc_config_in(g) else {
+        return Ok(None);
+    };
+    let (dw, cap) = (plan.digest_words(), plan.ladder_cap(g));
+    // Test only: the arm on its key's bytes, decoded (head, tables, rows, config); each table from
+    // the release's AIR of its keyed kind, checked against its keyed DAG digest (else refused).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let decoded = if KC_DECODED.with(std::cell::Cell::get) {
+        let d = plan.kc_decoded_in(front, g, b)?;
+        // The walk's shadow run reads whether its group took the decoded arm.
+        super::kc_bundle::DECODED_TOOK.with(|t| t.set(d.is_some()));
+        d
+    } else {
+        None
+    };
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let rebuilt = decoded
+        .as_ref()
+        .map(|d| plan.kc_shapes_from_key(d))
+        .transpose()?;
+    // The bus values are ports (the key holds their decisions, the lanes their values): each
+    // table keeps its own bus; its DAG, factors and dimensions are the release's.
+    // The release generation (`census_hook::OVR_AFF`): each table's bus with its affine values
+    // as markers, the body's structure (the key's decisions) unchanged.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let marked: Option<
+        Vec<Vec<stark::multilinear_logup::InteractionShape<GoldilocksExtension>>>,
+    > = (rebuilt.is_some() && super::builder::census_hook::OVR_AFF.with(std::cell::Cell::get))
+        .then(|| {
+            shapes
+                .iter()
+                .enumerate()
+                .map(|(t, s)| super::kc_shape::marked_bus(0, t as u32, s.bus))
+                .collect()
+        });
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let rebuilt_shapes = rebuilt.as_ref().map(|o| {
+        o.table_shapes()
+            .into_iter()
+            .zip(shapes)
+            .enumerate()
+            .map(|(t, (mut r, s))| {
+                r.bus = marked.as_ref().map_or(s.bus, |m| &m[t][..]);
+                r
+            })
+            .collect::<Vec<_>>()
+    });
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let (owned, shapes, layout, cfg, dw, cap) = match (&decoded, &rebuilt, &rebuilt_shapes) {
+        (Some(d), Some(o), Some(s)) => (
+            o,
+            &s[..],
+            &d.head.layout,
+            d.config.clone(),
+            d.head.digest_words,
+            d.head.ladder_cap,
+        ),
+        _ => (owned, shapes, layout, cfg, dw, cap),
+    };
+    let chain = &cfg.chain;
+    let local: Option<&GroupClasses> = plan.local_classes(g).map(|c| &**c);
+    // Test only: the decoded arm's local classes (members and plans from the key, interaction
+    // values the group's own) and its buses' decisions (tags 7 and 8).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let decoded_classes = match &decoded {
+        Some(d) => WhirBlockPlan::kc_classes_from_key(d, local)?,
+        None => None,
+    };
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let local = match &decoded {
+        Some(_) => decoded_classes.as_ref(),
+        None => local,
+    };
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let keyed = decoded.as_ref().map(|d| super::whir_bus::KeyBuses {
+        own: d.buses.own.clone(),
+        global: d
+            .buses
+            .local
+            .as_ref()
+            .map_or(Vec::new(), |(_, global, _)| global.buses.clone()),
+        local: d
+            .buses
+            .local
+            .as_ref()
+            .map_or(Vec::new(), |(_, _, local)| local.buses.clone()),
+    });
+    #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
+    let keyed: Option<super::whir_bus::KeyBuses> = None;
+    if front.r2_presence.is_some()
+        || plan.route2_leaf.is_some()
+        || plan.routed(g).is_some()
+        || local_fault_any()
+        || kc_legacy()
+        || cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        || plan.prepared.iter().any(|p| p.group == g)
+        || local.is_some_and(|classes| classes.local.plan.trees() == 0)
+        || !super::whir_epoch::opening_in_body(opening, chain)
+    {
+        return Ok(None);
+    }
+    // A label or cap the pre-port sequence would refuse is refused there.
+    let Ok(super::route2_open::CommitLabel::Const(label)) =
+        group_commit_label(plan, Some(front), g)
+    else {
+        return Ok(None);
+    };
+    // Test only: the decoded arm's label is its classifier's (the emitter's own function).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let label = decoded.as_ref().map_or(label, |d| d.label);
+    let planning = cfg.planning;
+    let Some(legs) = super::whir_batch::segment_legs(true, plans, slots, shapes) else {
+        return Ok(None);
+    };
+    // Test only: the decoded arm's legs from its keyed routes over its rebuilt tables.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let legs = match (&decoded, &rebuilt) {
+        (Some(d), Some(o)) => WhirBlockPlan::kc_legs_from_key(d, o, shapes)?,
+        _ => legs,
+    };
+    let ladder_len = shapes
+        .iter()
+        .map(|shape| super::whir_bus::alpha_powers_read(shape.bus))
+        .max()
+        .unwrap_or(1);
+    let argue_plan = owned.argue_plan(planning);
+    let (keys, vars) = super::whir_stacked::point_keys(
+        &argue_plan
+            .shapes
+            .iter()
+            .map(|s| s.shifted)
+            .collect::<Vec<_>>(),
+        &shapes.iter().map(|s| s.num_vars).collect::<Vec<_>>(),
+        &shapes.iter().map(|s| s.num_columns).collect::<Vec<_>>(),
+    );
+    let Front {
+        carried,
+        answers,
+        transcript,
+        z,
+        alpha,
+        beta,
+        ..
+    } = &front.front;
+    let root_at = plan.root_start(g);
+    let answer_at = plan.answer_start(g);
+    let trees = &cfg.trees;
+    let roots = &carried[dw * root_at..dw * (root_at + trees.len())];
+    let answers = &answers[answer_at..answer_at + layout.num_polys()];
+    let mut opening = super::whir_epoch::opening_plan(
+        b,
+        layout,
+        chain,
+        &cfg.domain,
+        trees,
+        roots.len(),
+        (&keys, &vars),
+    );
+    // Every pooled request of the body, decided now over the closed pool (key tag 13); none
+    // under an open pool, where the group is not replay-eligible and the pool resolves them.
+    // Admitted only when the closed prologue holds every bus id and code constant
+    // ([`KcRows::admit`]); otherwise the body takes today's emission (the pool's).
+    let totals = super::whir_batch::counted_totals(
+        &core::iter::once(local.map_or(&argue_plan, |c| &c.global.plan))
+            .chain(local.map(|c| &c.local.plan))
+            .collect::<Vec<_>>(),
+        planning.ladder(),
+        cap,
+    );
+    let rows = KcRows::of(b, shapes, local, &opening.stacked.runs, &totals, true)
+        .filter(|r| r.admit().is_ok());
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let rows = match &decoded {
+        Some(d) => Some(d.rows.clone()),
+        None => rows,
+    };
+    #[cfg(test)]
+    let rows = rows.map(|mut r| {
+        if KC_ROW_FLIP.with(std::cell::Cell::get)
+            && let Some(row) = r.fixed.iter_mut().flatten().next()
+        {
+            *row = match *row {
+                Some(_) => None,
+                None => Some(0),
+            };
+        }
+        KC_ROWS_TAKEN.with(|t| t.borrow_mut().push((g, r.clone())));
+        r
+    });
+    if let Some(r) = &rows {
+        r.decide_runs(&mut opening.stacked.runs);
+    }
+    let prefix = stark::multilinear_block::commit_ood_prefix_of(
+        super::builder::census_hook::absorbed_label(label) as usize,
+        layout.n_stack(),
+        layout.num_polys(),
+        cfg.log_blowup,
+        cfg.fold_word,
+    );
+    let log_size = layout.n_stack() + cfg.log_blowup;
+    let ladder = planning.ladder();
+    let local = local.map(|classes| super::whir_batch::KcLocalIn {
+        global: &classes.global,
+        local: &classes.local,
+        plan: kc_body::block::LocalPlan {
+            n_stack: layout.n_stack(),
+            log_size,
+            answers: layout.num_polys(),
+            trees: classes.local.plan.trees(),
+            hints: super::whir_batch::ladder_words(&classes.local.plan, ladder),
+            ladders: super::whir_batch::ladder_plan(&classes.local.plan, ladder, cap),
+            members: classes.local.members.clone(),
+            tables: shapes.len(),
+        },
+        label: &cfg.logup_label,
+        digests: &cfg.digests,
+    });
+    let mut fork = transcript.clone();
+    let index = super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes();
+    // The body's code constants from its rows (none: the pool's).
+    b.set_kc_codes(rows.as_ref().map(KcRows::code_rows).as_deref());
+    let (walk, _gamma) = super::whir_batch::emit_kc_body(
+        b,
+        &mut fork,
+        front.arena,
+        at,
+        shapes,
+        &argue_plan,
+        local,
+        ladder,
+        &legs,
+        (*z, *alpha, *beta, ladder_len),
+        cap,
+        (&index, &prefix, layout.n_stack(), log_size),
+        opening,
+        (roots, answers),
+        rows.as_ref(),
+        keyed.as_ref(),
+        &mut KcStages,
+    );
+    b.set_kc_codes(None);
+    // The point keys' derivation, checked against the walk's claimed points (fail closed).
+    super::whir_stacked::assert_point_keys(layout, &keys, &vars, &walk.column_points());
+    #[cfg(test)]
+    for stage in ["opening", "prepared", "carried-entry"] {
+        stage_marks::mark(stage, b.emitted());
+    }
+    Ok(Some(walk.outputs))
+}
+
 fn emit_leaf_group_inner(
     b: &mut LfmBuilder,
     plan: &WhirBlockPlan,
@@ -10140,6 +10984,22 @@ fn emit_leaf_group_inner(
         .map(|(index, (route, view))| preprocessed_plan(route, view, shapes[index].num_vars))
         .collect();
     let slots: Vec<&[usize]> = owned.layouts.iter().map(|l| l.slot_of()).collect();
+    // ★ The K / C body ([`emit_kc_group`]), decided before anything is emitted.
+    #[cfg(test)]
+    let kc_opening = checks.opening && ood_faults::get() == ood_faults::Fault::None;
+    #[cfg(not(test))]
+    let kc_opening = true;
+    if let Some(outputs) = emit_kc_group(
+        b,
+        plan,
+        front,
+        g,
+        at,
+        kc_opening,
+        (&owned, &shapes, &plans, &slots),
+    )? {
+        return Ok(outputs);
+    }
     let mut ladder_len = shapes
         .iter()
         .map(|shape| super::whir_bus::alpha_powers_read(shape.bus))
@@ -10325,6 +11185,11 @@ fn emit_leaf_group_inner(
     #[cfg(test)]
     stage_marks::mark("local-argue", b.emitted());
     let mut fork = front.front.transcript.clone();
+    // The value-blind body's fork entry ([`kc_body::block::emit_fork_entry`]: the index, then the
+    // local state) when no route-2 presence or data-shape local argue is on, no local mutant, not
+    // KC_LEGACY; anything else keeps the pre-port sequence (the local state absorbed below).
+    let native_fork =
+        front.r2_presence.is_none() && r2_units.is_none() && !local_fault_any() && !kc_legacy();
     match &front.r2_presence {
         // Lane 134: a ceiling fork absorbs the group's NATIVE index, its rank among the present
         // positions (`Σ_{q<g} p_q`, eight little-endian bytes: the halves `[n, 0]`), as B's
@@ -10334,6 +11199,17 @@ fn emit_leaf_group_inner(
             let n = ceiling_fork_rank(b, presence, g, zero);
             fork.absorb_runtime_halves(&[n, zero]);
         }
+        // The value-blind body's ([`kc_body::block::emit_fork_entry`]).
+        None if native_fork => kc_body::block::emit_fork_entry(
+            b,
+            &mut fork,
+            &super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes(),
+            local.as_ref().map(|l| &l.state),
+        ),
+        // The port test's KC_LEGACY arm: the pre-port absorb (the K / C body's oracle).
+        None if kc_legacy() => fork.absorb_const_bytes(
+            &super::builder::census_hook::absorbed_fork(g as u64).to_le_bytes(),
+        ),
         // The value-blind body's ([`kc_body::block::absorb_fork_index`]).
         None => kc_body::block::absorb_fork_index(
             b,
@@ -10406,6 +11282,7 @@ fn emit_leaf_group_inner(
     if let Some(local) = &local
         && state_first
         && r2_prefix.is_none()
+        && !native_fork
     {
         fork.absorb_state(b, local.state);
     }
@@ -10827,9 +11704,58 @@ fn emit_leaf_group_inner(
         }
     }
     let r2_phase_c_replaced = r2_walk.is_some();
-    let walk = match (r2_walk.take(), &local) {
-        (Some(walk), _) => walk,
-        (None, local) => match local {
+    // The value-blind walk segment ([`super::whir_batch::emit_walk_segment_classed`] /
+    // [`super::whir_batch::emit_walk_segment`]: the argue's words hinted, the local `α` powers,
+    // the walk) when no route-2 walk, store, routed phase G or leaf is on, no local mutant, not
+    // KC_LEGACY and every table's leg is covered: decided here, BEFORE anything is hinted;
+    // anything else keeps the pre-port sequence below.
+    let segment = super::whir_batch::segment_legs(
+        r2_walk.is_none()
+            && routed_store.is_none()
+            && routed_g.is_none()
+            && plan.route2_leaf.is_none(),
+        &plans,
+        &slots,
+        &shapes,
+    );
+    let walk = match (r2_walk.take(), &local, segment) {
+        (Some(walk), ..) => walk,
+        (None, Some(local), Some(legs)) => super::whir_batch::emit_walk_segment_classed(
+            b,
+            &mut fork,
+            arena,
+            at,
+            &shapes,
+            &argue_plan,
+            &local.classes.global,
+            &super::whir_batch::LocalSegment {
+                claims: &local.claims,
+                class: &local.classes.local,
+                z: local.z,
+                alpha: local.alpha,
+            },
+            planning.ladder(),
+            &legs,
+            z,
+            &ladder,
+            beta,
+            plan.ladder_cap(g),
+        ),
+        (None, None, Some(legs)) => super::whir_batch::emit_walk_segment(
+            b,
+            &mut fork,
+            arena,
+            at,
+            &shapes,
+            &argue_plan,
+            planning.ladder(),
+            &legs,
+            z,
+            &ladder,
+            beta,
+            plan.ladder_cap(g),
+        ),
+        (None, local, None) => match local {
             Some(local) => {
                 let store = match routed_store.take() {
                     Some(store) => store,
@@ -11153,13 +12079,45 @@ fn emit_leaf_group_inner(
         );
         super::route2_open::hint_envelope(b, arena, at, &env)
     });
-    let held = match r2_envelope {
-        Some(_) => super::whir_epoch::GroupChains {
+    #[cfg(test)]
+    let verify_opening = checks.opening;
+    #[cfg(not(test))]
+    let verify_opening = true;
+    // The value-blind opening ([`super::whir_epoch::emit_group_opening`]: the chains hinted, then
+    // the walk) for a verified native opening (no envelope, route-2 leaf or carried `γ`): decided
+    // here, BEFORE the chains are hinted; its chains are the body's, none are hinted here.
+    let opening_body = super::whir_epoch::opening_in_body(
+        verify_opening
+            && r2_envelope.is_none()
+            && plan.route2_leaf.is_none()
+            && carried_gamma.is_none(),
+        &chain,
+    );
+    // The body's opening groups its columns by their claimed points as the argue forms them, from
+    // the shapes alone.
+    let point_keys = opening_body.then(|| {
+        super::whir_stacked::point_keys(
+            &argue_plan
+                .shapes
+                .iter()
+                .map(|s| s.shifted)
+                .collect::<Vec<_>>(),
+            &shapes.iter().map(|s| s.num_vars).collect::<Vec<_>>(),
+            &shapes.iter().map(|s| s.num_columns).collect::<Vec<_>>(),
+        )
+    });
+    let held = match (&r2_envelope, opening_body) {
+        (_, true) => super::whir_epoch::GroupChains {
+            finals: Vec::new(),
+            storage: Vec::new(),
+            runs: Vec::new(),
+        },
+        (Some(_), false) => super::whir_epoch::GroupChains {
             finals: vec![b.ext_const(&FEE::zero())],
             storage: Vec::new(),
             runs: chain.chains(layout.num_polys()),
         },
-        None => hint_group_chains_shaped(b, arena, at, layout.num_polys(), &chain),
+        (None, false) => hint_group_chains_shaped(b, arena, at, layout.num_polys(), &chain),
     };
     if r2_envelope.is_some() && held.runs.len() != 1 {
         return Err(format!(
@@ -11195,10 +12153,6 @@ fn emit_leaf_group_inner(
             }
         })
         .collect();
-    #[cfg(test)]
-    let verify_opening = checks.opening;
-    #[cfg(not(test))]
-    let verify_opening = true;
     let mut native_gamma = None;
     // The differential's checkpoints beyond `γ` start from the native transcript right after its
     // `γ` draw.
@@ -11366,7 +12320,28 @@ fn emit_leaf_group_inner(
             layout.num_polys()
         );
     }
-    if verify_opening {
+    if let Some((keys, vars)) = &point_keys {
+        native_gamma = Some(super::whir_epoch::emit_group_opening(
+            b,
+            &mut fork,
+            arena,
+            at,
+            &GroupChainWires {
+                layout,
+                chains: &[],
+                shape: &chain,
+                domain: &frame.domains[g],
+                ood: Some(OodWires {
+                    point: &point,
+                    answers: group_answers,
+                }),
+            },
+            &trees,
+            group_roots,
+            (keys, vars),
+            &walk,
+        ));
+    } else if verify_opening {
         native_gamma = super::whir_epoch::emit_group_walk_chains_gamma(
             b,
             &mut fork,

@@ -210,6 +210,27 @@ struct ShapeEntry {
     family: String,
 }
 
+/// An instance kind's bus: the table's own interactions (`air`'s) laid out on its entry's slots
+/// (`interaction_shapes`, as [`Shapes::build`] lays them out).
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+fn instance_bus(
+    entry: &ShapeEntry,
+    air: &DynAir<'_>,
+    name: &str,
+) -> Result<Vec<InteractionShape<GoldilocksExtension>>, String> {
+    let slots = entry.layout.slot_of();
+    stark::multilinear_logup::interaction_shapes(air.bus_interactions(), slots.len(), |column| {
+        slots
+            .get(column)
+            .copied()
+            .ok_or(multilinear::Error::UnknownPolynomial {
+                index: column,
+                len: slots.len(),
+            })
+    })
+    .map_err(|e| format!("{name}: bus: {e:?}"))
+}
+
 /// Test switch (the example's mutation run): when set, the lean plan reads an instance table's
 /// canonical bus and digest (the part-1 prototype's behaviour) instead of the table's own.
 /// Schedule v2 (test only): shapes the release table lacked ([`ShapeTable::shapes_for`]).
@@ -236,6 +257,12 @@ pub struct ShapeTable {
     decode: (usize, usize),
     /// The table's build time, seconds.
     pub build_s: f64,
+    /// This table's identity a process ([`Self::id`]): `0` for a default (empty) table.
+    #[cfg_attr(
+        not(all(feature = "parallel", any(test, feature = "canon-tiers"))),
+        allow(dead_code)
+    )]
+    id: u64,
 }
 
 /// The canonical AIR a shape-table kind is enumerated from.
@@ -251,6 +278,14 @@ fn release_air(
 }
 
 impl ShapeTable {
+    /// This table's identity a process: one number per [`Self::from_release`] call, never reused
+    /// (a counter), so a cache keyed by it never answers for another table at the same address.
+    /// `0` (a default, empty table) names no table: no cache keys on it.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// One digest over the release table (a verifier key's shape-table field): every entry in
     /// (kind, width, height) order, its table digest, preprocessed count and family, then every
     /// kind record. Host data only.
@@ -360,7 +395,26 @@ impl ShapeTable {
             elf_pages,
             decode,
             build_s: t.elapsed().as_secs_f64(),
+            id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         })
+    }
+
+    /// Whether this table holds the (kind, width, height) entry [`Self::shapes_for`] takes a
+    /// table's layout (its DAG included) from.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn holds(&self, kind: &str, width: usize, height: usize) -> bool {
+        self.shapes.contains_key(&(kind.to_string(), width, height))
+    }
+
+    /// Whether [`Self::shapes_for`] takes a table's bus shapes from its (kind, width, height)
+    /// entry too: an entry this table holds, of a kind that is not an instance kind (an instance
+    /// kind's buses are the table's own interactions).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn holds_bus(&self, kind: &str, width: usize, height: usize) -> bool {
+        !R2_INSTANCE_KINDS.contains(&kind) && self.holds(kind, width, height)
     }
 
     /// Schedule v2 (test only): `tables`' shapes from this table, as [`Shapes::build`] gives them:
@@ -390,27 +444,51 @@ impl ShapeTable {
             };
             layouts.push(entry.layout.clone());
             if R2_INSTANCE_KINDS.contains(&kind) {
-                let slots = entry.layout.slot_of();
-                let bus = stark::multilinear_logup::interaction_shapes(
-                    air.bus_interactions(),
-                    slots.len(),
-                    |column| {
-                        slots
-                            .get(column)
-                            .copied()
-                            .ok_or(multilinear::Error::UnknownPolynomial {
-                                index: column,
-                                len: slots.len(),
-                            })
-                    },
-                )
-                .map_err(|e| format!("{name}: bus: {e:?}"))?;
-                buses.push(bus);
+                buses.push(instance_bus(entry, air, name)?);
             } else {
                 buses.push(entry.buses.clone());
             }
         }
         Ok(Shapes::from_parts(layouts, buses))
+    }
+
+    /// The classifier's view of [`Self::shapes_for`], nothing cloned: each table's layout (its
+    /// entry's, by reference) and bus (its entry's by reference; an instance kind's laid out from
+    /// the table's own interactions, as [`Self::shapes_for`] lays it out). `None` when a table's
+    /// shape is not held (where [`Self::shapes_for`] builds it): the caller takes that path.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn shape_refs(
+        &'static self,
+        refs: &[&DynAir<'_>],
+        shapes: &[(usize, usize)],
+        tables: &[usize],
+    ) -> Result<
+        Option<
+            Vec<(
+                &'static TableLayout<'static, GoldilocksField, GoldilocksExtension>,
+                std::borrow::Cow<'static, [InteractionShape<GoldilocksExtension>]>,
+            )>,
+        >,
+        String,
+    > {
+        let mut out = Vec::with_capacity(tables.len());
+        for &t in tables {
+            let air = refs[t];
+            let name = air.name();
+            let kind = name.split(['[', ':']).next().unwrap_or(name);
+            let (w, h) = shapes[t];
+            let Some(entry) = self.shapes.get(&(kind.to_string(), w, h)) else {
+                return Ok(None);
+            };
+            let bus = if R2_INSTANCE_KINDS.contains(&kind) {
+                std::borrow::Cow::Owned(instance_bus(entry, air, name)?)
+            } else {
+                std::borrow::Cow::Borrowed(entry.buses.as_slice())
+            };
+            out.push((&entry.layout, bus));
+        }
+        Ok(Some(out))
     }
 
     /// kcreplay (test only): table `t`'s bus branch key, `whir_bus::affine_branch_key` of its
@@ -1317,6 +1395,7 @@ fn lean_classes(
         tables: members.len(),
         global: class(false)?,
         local: class(true)?,
+        src: None,
     })
 }
 

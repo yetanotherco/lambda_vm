@@ -4348,6 +4348,9 @@ pub(super) fn verify_blake3_block_compression_using(
         // The level-1 ROM likewise (the digest of the bytes parsed).
         #[cfg(not(feature = "blake2b-320"))]
         super::designb_host::verify::check_rom_pin(key.verifier_key())?;
+        // The K / C bundle likewise (a version-7 key; the walk's shadow mode).
+        #[cfg(not(feature = "blake2b-320"))]
+        super::designb_host::verify::check_kc_pin(key.verifier_key())?;
         // Design B change U: the tier file likewise.
         super::designb_tier::check_tiers_pin(key.verifier_key())?;
         // Design B with the release key: the plan's lean parts and the walk read the release

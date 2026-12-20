@@ -865,6 +865,45 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        Some("kcbundle") => {
+            // `lean_plan kcbundle <key> <elf> <out> <proof>...` (built with `--features
+            // canon-tiers`; the design B environment set as for a verify: LAMBDA_DESIGNB_KEY,
+            // LAMBDA_DESIGNB_MACROS, and the tier files for change-U proofs): the K / C bundle of
+            // the census proofs, made by this build's classifier (kcsound stage 3).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the key reads"),
+            )
+            .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let proofs: Vec<Vec<u8>> = args[5..]
+                .iter()
+                .map(|p| std::fs::read(p).expect("a proof reads"))
+                .collect();
+            let (out, line) =
+                lambda_vm_prover::lfm::kc_release::kc_bundle_of_proofs(&elf, &vk, &proofs)
+                    .expect("the K / C bundle");
+            std::fs::write(&args[4], &out).expect("the bundle writes");
+            println!("{line}");
+        }
+        Some("kcpin") => {
+            // `lean_plan kcpin <key in> <bundle> <key out>`: the verifier key pinning the design B
+            // K / C bundle (`LAMBDA_DESIGNB_KC_BUNDLE`, a version-7 key; its other pins kept).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the key reads"),
+            )
+            .expect("a verifier key");
+            let bundle = std::fs::read(&args[3]).expect("the bundle reads");
+            let out = vk
+                .with_designb_kc_bundle(*blake3::hash(&bundle).as_bytes())
+                .to_bytes();
+            std::fs::write(&args[4], &out).expect("the key writes");
+            println!(
+                "KCPIN bundle {} -> key {} bytes, blake3 {}",
+                blake3::hash(&bundle).to_hex(),
+                out.len(),
+                blake3::hash(&out).to_hex()
+            );
+        }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <in>...`: one tier file of shards' files.
             let files: Vec<Vec<u8>> = args[3..]

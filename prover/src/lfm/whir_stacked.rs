@@ -17,12 +17,12 @@ use multilinear::whir::Domain;
 
 use crate::tables::types::{FEE, GoldilocksField};
 
-use super::builder::{Cell, Ext, LfmBuilder};
+use super::builder::{Ext, LfmBuilder};
 use super::edsl::WrapDigest;
 use super::instr::Addr;
 use super::whir_chain::{
-    ChainRoundWires, ChainShape, chain_grind_perms, chain_opening_perms, chain_shape_rows,
-    chain_sponge, emit_verify_grouped, emit_verify_weighted,
+    ChainShape, chain_grind_perms, chain_opening_perms, chain_shape_rows, chain_sponge,
+    emit_verify_grouped, emit_verify_weighted,
 };
 use super::whir_open::RootLanes;
 use super::whir_poly::{
@@ -150,17 +150,147 @@ pub fn emit_weight_at(
         layout.placements().len(),
         "one claim per column of the layout"
     );
-    let plan = weight_plan(layout, poly, claims);
+    let plan = weight_plan(layout, poly, |column| claims[column].point);
     kc_body::stacked::emit_weight_at(b, plan.as_ref(), claims, at)
 }
 
 /// [`emit_weight_at`]'s plan ([`kc_body::stacked::WeightPlan`]): the polynomial's columns, the
 /// corner-indicator tree over them, and the columns grouped by their claimed point's wires (the
 /// key is the point's addresses, in order). `None` when the polynomial has no column.
-fn weight_plan(
+fn weight_plan<'a>(
     layout: &StackedLayout,
     poly: usize,
-    claims: &[ColumnClaim<'_>],
+    point_of: impl Fn(usize) -> &'a [Ext],
+) -> Option<kc_body::stacked::WeightPlan> {
+    weight_plan_by(
+        layout,
+        poly,
+        |column| {
+            point_of(column)
+                .iter()
+                .map(Ext::addr)
+                .collect::<Vec<Addr>>()
+        },
+        |column| point_of(column).len(),
+    )
+}
+
+/// Which claimed point a block group's column is opened at, from the shapes and the argue's plan
+/// alone ([`point_keys`]): an unshifted table's columns at the constraint point's first `num_vars`
+/// variables (ONE point per height: the same wires), a shifted table's at its own reduction's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointKey {
+    Prefix(usize),
+    Own(usize),
+}
+
+/// Each column's [`PointKey`] and its point's variables, in table order: table `t` holds
+/// `columns[t]` columns at 2^`vars[t]` rows, `shifted[t]` when its claims are reduced.
+pub(crate) fn point_keys(
+    shifted: &[bool],
+    vars: &[usize],
+    columns: &[usize],
+) -> (Vec<PointKey>, Vec<usize>) {
+    assert_eq!(shifted.len(), vars.len(), "a height per table");
+    assert_eq!(shifted.len(), columns.len(), "a width per table");
+    let mut keys = Vec::new();
+    let mut column_vars = Vec::new();
+    for (t, ((&shift, &v), &width)) in shifted.iter().zip(vars).zip(columns).enumerate() {
+        let key = if shift {
+            PointKey::Own(t)
+        } else {
+            PointKey::Prefix(v)
+        };
+        keys.extend(std::iter::repeat_n(key, width));
+        column_vars.extend(std::iter::repeat_n(v, width));
+    }
+    (keys, column_vars)
+}
+
+/// [`stacked_plan`] with the columns grouped by their [`PointKey`]s (`keys`, `vars`: per column),
+/// a function of the shapes, so the plan exists before the walk that claims the points.
+pub(crate) fn stacked_plan_keyed(
+    b: &LfmBuilder,
+    layout: &StackedLayout,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    keys: &[PointKey],
+    vars: &[usize],
+) -> kc_body::stacked::StackedPlan<crate::tables::types::FE> {
+    assert_eq!(
+        keys.len(),
+        layout.placements().len(),
+        "a point key per column of the layout"
+    );
+    assert_eq!(keys.len(), vars.len(), "a point size per column");
+    stacked_plan_with(b, layout, shape, domain, |poly| {
+        weight_plan_by(layout, poly, |column| keys[column], |column| vars[column])
+    })
+}
+
+/// `columns` grouped by equal keys, in first-seen order (each group in column order).
+fn group_columns<K: PartialEq>(columns: &[usize], key_of: impl Fn(usize) -> K) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(K, Vec<usize>)> = Vec::new();
+    for &column in columns {
+        let key = key_of(column);
+        match groups.iter_mut().find(|(seen, _)| *seen == key) {
+            Some((_, members)) => members.push(column),
+            None => groups.push((key, vec![column])),
+        }
+    }
+    groups.into_iter().map(|(_, members)| members).collect()
+}
+
+/// The point keys' derivation checked at emission against the walk's claimed `points` (one per
+/// column): two columns' keys are equal exactly when their points are the same wires, and each
+/// column's point has `vars` variables. Then every polynomial's columns group by key as they do by
+/// the points' wires (the grouping [`weight_plan`] reads). One pass over the columns, against one
+/// representative point per key. A mismatch refuses the emission.
+pub(crate) fn assert_point_keys(
+    layout: &StackedLayout,
+    keys: &[PointKey],
+    vars: &[usize],
+    points: &[&[Ext]],
+) {
+    assert_eq!(keys.len(), points.len(), "a point key per claimed column");
+    assert_eq!(
+        keys.len(),
+        layout.placements().len(),
+        "a point key per column of the layout"
+    );
+    let same = |a: &[Ext], b: &[Ext]| {
+        a.len() == b.len()
+            && (std::ptr::eq(a, b) || a.iter().zip(b).all(|(x, y)| x.addr() == y.addr()))
+    };
+    let mut reps: Vec<(PointKey, &[Ext])> = Vec::new();
+    for (column, (&key, &point)) in keys.iter().zip(points).enumerate() {
+        assert_eq!(
+            point.len(),
+            vars[column],
+            "column {column}: its point's size"
+        );
+        match reps.iter().find(|(seen, _)| *seen == key) {
+            Some(&(_, rep)) => assert!(
+                same(rep, point),
+                "column {column}: its key is shared with a point of other wires"
+            ),
+            None => {
+                assert!(
+                    reps.iter().all(|&(_, rep)| !same(rep, point)),
+                    "column {column}: its point's wires carry another key"
+                );
+                reps.push((key, point));
+            }
+        }
+    }
+}
+
+/// [`weight_plan`] over any point key: columns with equal keys share one claimed point.
+fn weight_plan_by<K: PartialEq>(
+    layout: &StackedLayout,
+    poly: usize,
+    key_of: impl Fn(usize) -> K,
+    vars_of: impl Fn(usize) -> usize,
 ) -> Option<kc_body::stacked::WeightPlan> {
     let placements = layout.placements();
     let columns: Vec<usize> = (0..placements.len())
@@ -169,20 +299,12 @@ fn weight_plan(
     if columns.is_empty() {
         return None;
     }
-    let mut groups: Vec<(Vec<Addr>, Vec<usize>)> = Vec::new();
-    for &column in &columns {
-        let key: Vec<Addr> = claims[column].point.iter().map(Ext::addr).collect();
-        match groups.iter_mut().find(|(seen, _)| *seen == key) {
-            Some((_, members)) => members.push(column),
-            None => groups.push((key, vec![column])),
-        }
-    }
-    let groups = groups
+    let groups = group_columns(&columns, key_of)
         .into_iter()
-        .map(|(_, members)| {
+        .map(|members| {
             let leader = members[0];
             assert_eq!(
-                claims[leader].point.len(),
+                vars_of(leader),
                 placements[leader].num_vars,
                 "a column is claimed on its own cube"
             );
@@ -240,15 +362,7 @@ fn columns_of(layout: &StackedLayout, poly: usize) -> Vec<usize> {
 /// One chain of a stacked opening, as wires: per polynomial under
 /// [`multilinear::whir_chain::GroupFold::PerPoly`], or per run of
 /// [`ChainShape::chains`] under `Indexed` (D-ONECHAIN).
-pub struct StackedChainWires<'a> {
-    /// Its rounds, one entry per scheduled round of the run's shape.
-    pub rounds: &'a [ChainRoundWires<'a>],
-    /// Polynomials authenticate against the group's previously absorbed roots in program-fixed slot
-    /// order. Each root spans `shape.digest_words` cells.
-    pub roots: &'a [Cell],
-    /// The value its chain folds down to.
-    pub final_value: Ext,
-}
+pub type StackedChainWires<'a> = kc_body::stacked::StackedChain<'a, LfmBuilder>;
 
 /// Batch the run's columns with one sequence of `γ` powers. Count a multiply for the first column
 /// too: its weight is a wire, and a later run need not start at `γ⁰`.
@@ -307,6 +421,140 @@ pub fn emit_stacked_verify_chains(
 /// left there: the caller's checkpoints beyond `γ` (`γ′`, a next append) start from it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_stacked_verify_chains_gamma(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    layout: &StackedLayout,
+    chains: &[StackedChainWires<'_>],
+    points: &[&[Ext]],
+    values: &[Ext],
+    ood: Option<OodWires<'_>>,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    gamma: Option<Ext>,
+    after_gamma: Option<&mut Option<WhirTranscript>>,
+    bounded: Option<&BoundedChain<'_>>,
+) -> Ext {
+    // The value-blind body's ([`kc_body::stacked::emit_stacked_chains`]) for a native opening
+    // (route 2's carried `γ`, its transcript after `γ` and its bounded run keep the pre-port
+    // form, as does the 160-bit suite).
+    let typed = !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && gamma.is_none()
+        && after_gamma.is_none()
+        && bounded.is_none()
+        && shape.digest_words == kc_body::hint::NODE_WORDS;
+    if !typed {
+        return emit_stacked_verify_chains_any(
+            b,
+            transcript,
+            layout,
+            chains,
+            points,
+            values,
+            ood,
+            shape,
+            domain,
+            gamma,
+            after_gamma,
+            bounded,
+        );
+    }
+    assert_eq!(
+        values.len(),
+        layout.placements().len(),
+        "one claimed value per column of the layout"
+    );
+    assert_eq!(
+        points.len(),
+        layout.placements().len(),
+        "one claimed point per column of the layout"
+    );
+    assert_eq!(
+        shape.num_vars,
+        layout.n_stack(),
+        "every stacked polynomial has the stack's variables"
+    );
+    let plan = stacked_plan(b, layout, shape, domain, points);
+    kc_body::stacked::emit_stacked_chains(
+        b,
+        transcript,
+        &mut super::whir_chain::ChainHooks,
+        &plan,
+        chains,
+        points,
+        values,
+        ood.map(|o| (o.point, o.answers)),
+    )
+}
+
+/// The value-blind stacked opening's plan ([`kc_body::stacked::StackedPlan`]): the host's chain
+/// split with each run's chain plan, each polynomial's columns, and each polynomial's weight
+/// plan (its columns grouped by their claimed point's wires).
+pub(crate) fn stacked_plan(
+    b: &LfmBuilder,
+    layout: &StackedLayout,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    points: &[&[Ext]],
+) -> kc_body::stacked::StackedPlan<crate::tables::types::FE> {
+    stacked_plan_with(b, layout, shape, domain, |poly| {
+        weight_plan(layout, poly, |column| points[column])
+    })
+}
+
+/// The runs of a stacked opening's plan ([`stacked_plan_keyed`]'s, its chains' constants
+/// undecided): what a K / C group's key reads of its opening's pooled requests
+/// ([`super::whir_block::KcRows`]).
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+pub(crate) fn stacked_runs(
+    b: &LfmBuilder,
+    layout: &StackedLayout,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+) -> Vec<kc_body::stacked::RunPlan<crate::tables::types::FE>> {
+    stacked_plan_with(b, layout, shape, domain, |_| None).runs
+}
+
+/// [`stacked_plan`] with each polynomial's weight plan from `weights`.
+fn stacked_plan_with(
+    b: &LfmBuilder,
+    layout: &StackedLayout,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    weights: impl Fn(usize) -> Option<kc_body::stacked::WeightPlan>,
+) -> kc_body::stacked::StackedPlan<crate::tables::types::FE> {
+    let runs = shape
+        .chains(layout.num_polys())
+        .into_iter()
+        .map(|polys| {
+            if polys.len() == 1 {
+                kc_body::stacked::RunPlan {
+                    chain: super::whir_chain::chain_plan(b, shape, domain),
+                    polys,
+                    index_at: (0, 0),
+                }
+            } else {
+                let run = shape.run(polys.len());
+                kc_body::stacked::RunPlan {
+                    chain: super::whir_chain::chain_plan(b, &run, domain),
+                    index_at: (run.schedule[0], run.index_vars()),
+                    polys,
+                }
+            }
+        })
+        .collect();
+    let polys = layout.num_polys();
+    kc_body::stacked::StackedPlan {
+        runs,
+        columns: (0..polys).map(|poly| columns_of(layout, poly)).collect(),
+        weights: (0..polys).map(weights).collect(),
+        n_stack: layout.n_stack(),
+    }
+}
+
+/// [`emit_stacked_verify_chains_gamma`] in every mode (the pre-port form; the port test's oracle
+/// for a native opening).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_stacked_verify_chains_any(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
     layout: &StackedLayout,

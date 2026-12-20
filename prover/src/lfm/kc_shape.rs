@@ -84,6 +84,67 @@ impl KeyW {
     pub(crate) fn finish(self) -> KcShape {
         KcShape(self.buf)
     }
+    /// Bytes written so far (the domain tag included).
+    pub(crate) fn written(&self) -> usize {
+        self.buf.len()
+    }
+}
+
+/// A reader over [`KeyW`]'s grammar. Every read is `None` past the end.
+pub(crate) struct KeyR<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> KeyR<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let out = self.bytes.get(self.at..self.at.checked_add(n)?)?;
+        self.at += n;
+        Some(out)
+    }
+    pub(crate) fn tag(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    /// Bytes read so far.
+    pub(crate) fn at(&self) -> usize {
+        self.at
+    }
+    /// `n` raw bytes (the domain tag).
+    pub(crate) fn raw(&mut self, n: usize) -> Option<&'a [u8]> {
+        self.take(n)
+    }
+    pub(crate) fn u64(&mut self) -> Option<u64> {
+        self.take(8)
+            .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
+    }
+    pub(crate) fn usize(&mut self) -> Option<usize> {
+        usize::try_from(self.u64()?).ok()
+    }
+    pub(crate) fn bool(&mut self) -> Option<bool> {
+        match self.tag()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    pub(crate) fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = self.usize()?;
+        self.take(n)
+    }
+    pub(crate) fn opt_usize(&mut self) -> Option<Option<usize>> {
+        Some(if self.bool()? {
+            Some(self.usize()?)
+        } else {
+            None
+        })
+    }
+    /// Whether every byte was read.
+    pub(crate) fn done(&self) -> bool {
+        self.at == self.bytes.len()
+    }
 }
 
 /// A K or C group's canonical structural key ([`KeyW`]'s bytes).
@@ -93,6 +154,33 @@ pub(crate) struct KcShape(Vec<u8>);
 impl KcShape {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+    /// The section ending right before the eight-byte length at `end` (the classifier writes each
+    /// tail section's length after it), when it starts with `tag`: the section and its start.
+    fn section_before(&self, end: usize, tag: u8) -> Option<(&[u8], usize)> {
+        let at = end.checked_sub(8)?;
+        let len =
+            usize::try_from(u64::from_le_bytes(self.0.get(at..end)?.try_into().ok()?)).ok()?;
+        let start = at.checked_sub(len)?;
+        let section = self.0.get(start..at)?;
+        (section.first() == Some(&tag)).then_some((section, start))
+    }
+    /// The key's last section (its body's format and frame inputs, tag 11 first). The key's tail
+    /// is three sections, each followed by its length (eight little-endian bytes): the tables' DAG
+    /// digests (tag 12), the pooled-request rows (tag 13), then this one.
+    pub(crate) fn config_section(&self) -> Option<&[u8]> {
+        self.section_before(self.0.len(), 11).map(|(s, _)| s)
+    }
+    /// The key's pooled-request rows (tag 13 first), ahead of [`Self::config_section`].
+    pub(crate) fn rows_section(&self) -> Option<&[u8]> {
+        let (_, config) = self.section_before(self.0.len(), 11)?;
+        self.section_before(config, 13).map(|(s, _)| s)
+    }
+    /// The key's tables' DAG digests (tag 12 first), ahead of [`Self::rows_section`].
+    pub(crate) fn irs_section(&self) -> Option<&[u8]> {
+        let (_, config) = self.section_before(self.0.len(), 11)?;
+        let (_, rows) = self.section_before(config, 13)?;
+        self.section_before(rows, 12).map(|(s, _)| s)
     }
     /// BLAKE3 of the key (a report and a name; equality is on the bytes).
     pub(crate) fn digest(&self) -> [u8; 32] {
@@ -244,6 +332,73 @@ pub(crate) fn affine_lanes(
             out.push((id(a.terms().len()), canon(a.constant_term())));
         }
     }
+}
+
+/// The release generation's marker for component `c` of the affine source `id` (a canonical
+/// Goldilocks value, below `2^63`, never 0 or 1; distinct per `(id, c)` up to a 64-bit mix's
+/// collisions, which the generation checks: [`super::kc_bundle::GenRec`]).
+#[cfg_attr(not(any(test, feature = "canon-tiers")), allow(dead_code))]
+pub(crate) fn aff_marker(id: AffId, c: usize) -> u64 {
+    let mut x = 0x4b43_4d41_524b_4552u64; // "KCMARKER"
+    for v in [
+        u64::from(id.set),
+        u64::from(id.table),
+        u64::from(id.interaction),
+        u64::from(id.component),
+        u64::from(id.part),
+        c as u64,
+    ] {
+        // splitmix64 over each field.
+        x = x.wrapping_add(v).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x = z ^ (z >> 31);
+    }
+    (x >> 1).max(2)
+}
+
+/// `shapes` (one table's interactions, set `set`, table `table` as [`affine_lanes`] names them)
+/// with every coefficient and every constant [`affine_lanes`] reads replaced by its marker
+/// ([`aff_marker`], one per lane component); bus ids and term slots unchanged. The release
+/// generation runs the value-blind body on it to locate each literal lane's affine source.
+#[cfg_attr(not(any(test, feature = "canon-tiers")), allow(dead_code))]
+pub(crate) fn marked_bus(set: u8, table: u32, shapes: &[Shape]) -> Vec<Shape> {
+    use crate::tables::types::FE;
+    let mark =
+        |id: AffId| -> FEE { FEE::new(core::array::from_fn(|c| FE::from(aff_marker(id, c)))) };
+    shapes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let affine = |c: usize, a: &Aff| {
+                let id = |part: usize| AffId {
+                    set,
+                    table,
+                    interaction: i as u32,
+                    component: c as u32,
+                    part: part as u32,
+                };
+                let terms = a
+                    .terms()
+                    .iter()
+                    .enumerate()
+                    .map(|(j, (slot, _))| (*slot, mark(id(j))))
+                    .collect();
+                Aff::new(terms, mark(id(a.terms().len())))
+            };
+            Shape {
+                numerator: affine(0, &s.numerator),
+                bus_id: s.bus_id,
+                elements: s
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .map(|(e, a)| affine(1 + e, a))
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 /// The admission facts of a group, gathered by the classifier: a group is replay-eligible exactly

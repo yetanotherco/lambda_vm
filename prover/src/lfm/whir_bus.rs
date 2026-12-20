@@ -179,30 +179,133 @@ pub(crate) fn affine_branch_key(shapes: &[Shape]) -> u64 {
 /// expression alone as the body reads it: a unit coefficient is read directly; a termless
 /// affine's constant is its literal, a zero constant after a term is skipped, any other is added.
 /// No copy is built: the emitters outside K / C run through it on every block.
+/// With a keyed form (`Some`, a K / C body on its decoded key), every branch is the key's and
+/// the expression supplies only the values (each coefficient and the constant, as ports).
 #[derive(Clone, Copy)]
-pub(crate) struct Decided<'a>(pub(crate) &'a Aff);
+pub(crate) struct Decided<'a>(pub(crate) &'a Aff, pub(crate) Option<&'a KeyAffine>);
+
+/// An affine's decisions as its K / C key holds them ([`super::kc_shape::put_affine`]): each term's
+/// slot and whether its coefficient is one, then its tail (0 a termless literal, 1 skipped, 2
+/// added).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyAffine {
+    pub(crate) terms: Vec<(usize, bool)>,
+    pub(crate) tail: u8,
+}
+
+/// An interaction's decisions as its K / C key holds them ([`super::kc_shape::put_shape`]): its
+/// bus id's row (`None` fresh), its numerator's and each element's [`KeyAffine`].
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyShape {
+    pub(crate) id: Option<u64>,
+    pub(crate) numerator: KeyAffine,
+    pub(crate) elements: Vec<KeyAffine>,
+}
+
+/// A K / C group's buses' decisions as its key holds them (tags 7 and 8): each table's own bus,
+/// and each local class bus (global, then local; empty off local lookups).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyBuses {
+    pub(crate) own: Vec<Vec<KeyShape>>,
+    pub(crate) global: Vec<Vec<KeyShape>>,
+    pub(crate) local: Vec<Vec<KeyShape>>,
+}
 
 impl kc_body::bus::AffineIn<FEE> for Decided<'_> {
     fn terms(&self) -> impl Iterator<Item = kc_body::bus::Term<FEE>> {
         use kc_body::bus::Term;
-        self.0.terms().iter().map(|(slot, c)| {
-            if *c == FEE::one() {
-                Term::Unit(*slot)
-            } else {
-                Term::Scaled(*slot, *c)
-            }
-        })
+        let keyed = self.1;
+        if let Some(k) = keyed {
+            assert_eq!(
+                k.terms.len(),
+                self.0.terms().len(),
+                "a keyed affine's terms"
+            );
+        }
+        self.0
+            .terms()
+            .iter()
+            .enumerate()
+            .map(move |(i, (slot, c))| match keyed {
+                Some(k) => match k.terms[i] {
+                    (slot, true) => Term::Unit(slot),
+                    (slot, false) => Term::Scaled(slot, *c),
+                },
+                None if *c == FEE::one() => Term::Unit(*slot),
+                None => Term::Scaled(*slot, *c),
+            })
     }
     fn tail(&self) -> kc_body::bus::Tail<FEE> {
         use kc_body::bus::Tail;
         let k = *self.0.constant_term();
-        if self.0.terms().is_empty() {
-            Tail::Literal(k)
-        } else if k == FEE::zero() {
-            Tail::Skip
-        } else {
-            Tail::Add(k)
+        match self.1.map(|key| key.tail) {
+            Some(0) => Tail::Literal(k),
+            Some(1) => Tail::Skip,
+            Some(_) => Tail::Add(k),
+            None if self.0.terms().is_empty() => Tail::Literal(k),
+            None if k == FEE::zero() => Tail::Skip,
+            None => Tail::Add(k),
         }
+    }
+}
+
+/// One class's interactions of a table as the value-blind argue reads them
+/// ([`kc_body::argue::BusIn`]): each affine form [`Decided`]; each bus id as its row says (a K /
+/// C group's, decided before its body over a closed pool: [`super::whir_block::KcRows`]), or with
+/// no rows left to the pool ([`kc_body::ConstUse::Pool`], as [`emit_interaction`] does). No copy
+/// is built.
+/// With keyed shapes (a K / C body on its decoded key) each interaction's decisions are the key's.
+#[derive(Clone, Copy)]
+pub(crate) struct BusShapes<'a>(
+    pub(crate) &'a [Shape],
+    pub(crate) Option<&'a [Option<u64>]>,
+    pub(crate) Option<&'a [KeyShape]>,
+);
+
+impl kc_body::argue::BusIn<FEE> for BusShapes<'_> {
+    type Affine<'s>
+        = Decided<'s>
+    where
+        Self: 's;
+    fn interactions(&self) -> usize {
+        self.0.len()
+    }
+    /// Interaction `j`'s numerator; the census of its branches is taken here, where
+    /// [`emit_interaction`] takes it (just before the interaction's first instruction).
+    fn numerator(&self, j: usize) -> Decided<'_> {
+        let shape = &self.0[j];
+        #[cfg(test)]
+        {
+            census_affine(&shape.numerator);
+            shape.elements.iter().for_each(census_affine);
+        }
+        Decided(&shape.numerator, self.2.map(|k| &k[j].numerator))
+    }
+    fn bus_id(&self, j: usize) -> kc_body::ConstUse<FEE> {
+        let id = self.0[j].bus_id;
+        match (self.2, self.1) {
+            (Some(keyed), _) => super::whir_block::decided(keyed[j].id, id),
+            (None, None) => kc_body::ConstUse::Pool(id),
+            (None, Some(rows)) => super::whir_block::decided(rows[j], id),
+        }
+    }
+    fn elements(&self, j: usize) -> impl Iterator<Item = Decided<'_>> {
+        let keyed = self.2.map(|k| &k[j].elements);
+        if let Some(k) = keyed {
+            assert_eq!(
+                k.len(),
+                self.0[j].elements.len(),
+                "a keyed interaction's elements"
+            );
+        }
+        self.0[j]
+            .elements
+            .iter()
+            .enumerate()
+            .map(move |(e, a)| Decided(a, keyed.map(|k| &k[e])))
     }
 }
 
@@ -225,7 +328,7 @@ fn census_affine(affine: &Aff) {
 pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
     #[cfg(test)]
     census_affine(affine);
-    kc_body::bus::emit_affine(b, Decided(affine), values)
+    kc_body::bus::emit_affine(b, Decided(affine, None), values)
 }
 
 /// INSTRUCTIONS [`emit_affine`] emits, added to `cost`.
@@ -276,9 +379,9 @@ pub fn emit_interaction(
     // The bus id is left to the pool ([`kc_body::ConstUse::Pool`]): one lookup, as before.
     kc_body::bus::emit_interaction(
         b,
-        Decided(&shape.numerator),
+        Decided(&shape.numerator, None),
         kc_body::ConstUse::Pool(shape.bus_id),
-        shape.elements.iter().map(Decided),
+        shape.elements.iter().map(|a| Decided(a, None)),
         z,
         alpha_powers,
         values,

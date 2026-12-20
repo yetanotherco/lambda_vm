@@ -465,6 +465,11 @@ pub const fn challenge_powers_rows(count: usize) -> usize {
 
 /// Derive the verifier's batching weights as powers of the sampled challenge, starting from one.
 pub fn emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) -> Vec<Ext> {
+    // The port test's KC_LEGACY arm takes the pre-port form (the K / C body's oracle).
+    #[cfg(test)]
+    if super::whir_block::kc_legacy() {
+        return legacy_emit_challenge_powers(b, gamma, count);
+    }
     kc_body::poly::emit_challenge_powers(b, gamma, count)
 }
 

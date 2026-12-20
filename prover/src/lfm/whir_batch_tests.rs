@@ -1176,6 +1176,147 @@ fn the_two_layer_legs_words_are_its_own() {
     }
 }
 
+/// kcsound batch 12: the batched and local argue hints through the value-blind body
+/// ([`kc_body::hint`]) are the pre-port ones, instruction for instruction and wire for wire,
+/// under each ladder, packed, with the constraint rounds at the block's shape and at a data
+/// shape, and with a stream tail.
+#[test]
+fn ported_argue_hints_match_the_legacy_ones() {
+    use super::whir_batch::legacy_hints::{
+        legacy_hint_batched_after_g_stream, legacy_hint_batched_classed, legacy_hint_local_shaped,
+        local_text, store_text,
+    };
+    use super::whir_batch::{hint_batched_after_g_stream, hint_batched_classed, hint_local_shaped};
+    let fixtures = [
+        Fixture::new(),
+        Fixture::new().on(GkrLadder::Double),
+        Fixture::new().on(GkrLadder::DoubleC2),
+        Fixture::packed(),
+    ];
+    for fixture in fixtures {
+        let ladder = fixture.ladder;
+        with_run_on(
+            fixture,
+            27,
+            |_| {},
+            |run| {
+                let sources: usize = run.shapes.iter().map(|s| s.sources().len()).sum();
+                for (rounds_at, stream) in [
+                    (None, None),
+                    (Some((3, 5)), None),
+                    (None, Some(sources + 3)),
+                ] {
+                    let go = |legacy: bool| {
+                        let mut b = LfmBuilder::new();
+                        let arena = b.declare_arena(1 << 20);
+                        let mut at = 7u32;
+                        let (s1, s2, l) = if legacy {
+                            (
+                                legacy_hint_batched_classed(
+                                    &mut b, arena, &mut at, run.shapes, run.plan, run.plan, ladder,
+                                ),
+                                legacy_hint_batched_after_g_stream(
+                                    &mut b, arena, &mut at, run.shapes, run.plan, rounds_at, stream,
+                                ),
+                                legacy_hint_local_shaped(&mut b, arena, &mut at, run.plan, ladder),
+                            )
+                        } else {
+                            (
+                                hint_batched_classed(
+                                    &mut b, arena, &mut at, run.shapes, run.plan, run.plan, ladder,
+                                ),
+                                hint_batched_after_g_stream(
+                                    &mut b, arena, &mut at, run.shapes, run.plan, rounds_at, stream,
+                                ),
+                                hint_local_shaped(&mut b, arena, &mut at, run.plan, ladder),
+                            )
+                        };
+                        format!(
+                            "{at} {:?} {} {} {}",
+                            b.instrs(),
+                            store_text(&s1),
+                            store_text(&s2),
+                            local_text(&l)
+                        )
+                    };
+                    assert_eq!(go(true), go(false), "{ladder:?} {rounds_at:?} {stream:?}");
+                }
+            },
+        );
+    }
+}
+
+/// kcsound batch 14: the ladders through the value-blind body ([`kc_body::ladder`]) are the
+/// pre-port ones, instruction for instruction and scope mark for scope mark, with the same
+/// claims, outputs and outgoing draw: under each ladder, packed (cut tables combined), and the
+/// bounded form's counted slots (`DoubleC2`, no and two inert slots).
+#[test]
+fn ported_ladders_match_the_legacy_ones() {
+    use super::builder::census_hook;
+    use super::whir_batch::legacy_ladders::legacy_emit_ladders;
+    use super::whir_batch::{BOUNDED_DEAD_STEPS, emit_ladders, hint_batched_classed};
+    let fixtures = [
+        Fixture::new(),
+        Fixture::new().on(GkrLadder::Double),
+        Fixture::new().on(GkrLadder::DoubleC2),
+        Fixture::packed(),
+        Fixture::packed().on(GkrLadder::DoubleC2),
+    ];
+    for fixture in fixtures {
+        let ladder = fixture.ladder;
+        with_run_on(
+            fixture,
+            27,
+            |_| {},
+            |run| {
+                for dead in [None, Some(0), Some(2)] {
+                    let go = |legacy: bool| {
+                        BOUNDED_DEAD_STEPS.with(|d| d.set(dead));
+                        census_hook::ON.with(|o| o.set(true));
+                        census_hook::N.with(|n| n.set(0));
+                        census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                        let mut b = LfmBuilder::new();
+                        let arena = b.declare_arena(1 << 20);
+                        let mut at = 0u32;
+                        let store = hint_batched_classed(
+                            &mut b, arena, &mut at, run.shapes, run.plan, run.plan, ladder,
+                        );
+                        let mut t = WhirTranscript::for_builder(&mut b);
+                        let (claims, outputs) = if legacy {
+                            legacy_emit_ladders(
+                                &mut b,
+                                &mut t,
+                                &store.bus_outputs,
+                                &store.gkr,
+                                run.plan,
+                                ladder,
+                                None,
+                            )
+                        } else {
+                            emit_ladders(
+                                &mut b,
+                                &mut t,
+                                &store.bus_outputs,
+                                &store.gkr,
+                                run.plan,
+                                ladder,
+                                None,
+                            )
+                        };
+                        let next = t.sample_ext(&mut b);
+                        census_hook::ON.with(|o| o.set(false));
+                        BOUNDED_DEAD_STEPS.with(|d| d.set(None));
+                        let marks =
+                            census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                        format!("{:?} {marks:?} {claims:?} {outputs:?} {next:?}", b.instrs())
+                    };
+                    assert_eq!(go(true), go(false), "{ladder:?} dead {dead:?}");
+                }
+            },
+        );
+    }
+}
+
 /// A one-value edit of a batched argue, named by its site.
 type ArgueTamper = Box<dyn Fn(&mut BatchedArgue<E>)>;
 

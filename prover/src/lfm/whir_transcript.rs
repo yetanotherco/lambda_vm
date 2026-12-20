@@ -531,6 +531,28 @@ impl kc_body::tr::Transcript<LfmBuilder> for WhirTranscript {
     fn grind(&mut self, b: &mut LfmBuilder, bits: u8, nonce: Felt) {
         emit_grind_check(b, self, bits, nonce)
     }
+    fn state_digest_wide(&mut self, b: &mut LfmBuilder) -> WrapDigest {
+        WhirTranscript::state_digest_wide(self, b)
+    }
+    fn absorb_state(&mut self, b: &mut LfmBuilder, state: &WrapDigest) {
+        WhirTranscript::absorb_state(self, b, *state)
+    }
+    type State = super::transcript_replay::SqueezedState;
+    fn squeezed(&self) -> Self::State {
+        self.squeezed_state()
+            .expect("the transcript stands just after a draw")
+    }
+    fn resumed(state: Self::State) -> Self {
+        WhirTranscript::from_squeezed_state(state)
+    }
+    fn mux_state(
+        b: &mut LfmBuilder,
+        bit: Bit,
+        old: &Self::State,
+        new: &Self::State,
+    ) -> Self::State {
+        super::route2_counts::mux_squeezed_state(b, bit, old, new)
+    }
 }
 
 /// Felts the grind's nonce occupies: `nonce.to_be_bytes()` is eight.
