@@ -349,8 +349,8 @@ mod tests {
         assert!(!tree.verify(vec![(1, parent)], &nodes[1..]).0);
         let path = tree.paths[3].clone();
         assert!(frontier_of_paths(4, &[], &[] as &[Vec<Node>]).is_none());
-        assert!(frontier_of_paths(4, &[3, 4], &[path.clone()]).is_none());
-        assert!(frontier_of_paths(4, &[16], &[path.clone()]).is_none());
+        assert!(frontier_of_paths(4, &[3, 4], core::slice::from_ref(&path)).is_none());
+        assert!(frontier_of_paths(4, &[16], core::slice::from_ref(&path)).is_none());
         assert!(frontier_of_paths(5, &[3], &[path]).is_none());
     }
 }
