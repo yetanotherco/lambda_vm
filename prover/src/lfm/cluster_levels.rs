@@ -1855,6 +1855,10 @@ fn check_range_compression(
     // The level-1 ROM likewise (the digest of the bytes parsed).
     #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::verify::check_rom_pin(key.verifier_key())?;
+    // The K / C bundle likewise (a version-7 key; the walk's shadow mode).
+    // Its pin travels down to each leaf's walk (`keyed_shape`): review R-KCREPLAY-RO C2.
+    #[cfg(not(feature = "blake2b-320"))]
+    let kc = super::designb_host::verify::check_kc_pin(key.verifier_key())?;
     let mut lap = super::verify_stamps::Lap::start();
     // Design W ([`w_on`]): the range tier file the key pins picks the inner version taken (a
     // verifier-side setting, never read from the file). A W release build reads U or W files of
@@ -1954,7 +1958,7 @@ fn check_range_compression(
             let build = match key {
                 #[cfg(not(feature = "blake2b-320"))]
                 Some(key) => {
-                    let keyed = levels::keyed_shape(&plan, key, level, points, true, lap)
+                    let keyed = levels::keyed_shape(&plan, key, level, points, true, lap, Some(kc))
                         .map_err(|error| format!("range leaf {leaf}: {error}"))?;
                     words.extend(
                         range_leaf_from_keyed(&plan, key, leaf, &keyed)

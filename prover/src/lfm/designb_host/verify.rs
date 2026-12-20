@@ -43,7 +43,7 @@ type LoadedMacros = (
 );
 
 #[cfg(feature = "canon-tiers")]
-fn release_macros() -> Result<Option<&'static LoadedMacros>, String> {
+pub(crate) fn release_macros() -> Result<Option<&'static LoadedMacros>, String> {
     static MACROS: OnceLock<Result<Option<LoadedMacros>, String>> = OnceLock::new();
     MACROS
         .get_or_init(|| match std::env::var(MACROS_ENV) {
@@ -150,6 +150,79 @@ fn rom_pin_holds(path: &str, digest: &[u8; 32], pin: Option<[u8; 32]>) -> Result
         )),
     }
 }
+
+/// ★ kcsound stage 3: the K / C bundle ([`super::super::kc_bundle::KC_BUNDLE_ENV`]) is taken only
+/// under a version-7 verifier key that pins the digest of the bytes this process parsed
+/// ([`super::super::verifier_key::VerifierKey::designb_kc_bundle`]); a key that pins one needs the
+/// bundle given. A bundle under a key that pins none (a version-6 key), a pin with no bundle, a
+/// bundle whose parsed bytes are not the pinned ones, or one made for another release (its ELF,
+/// ROM or macros ids against the key's own pins) is refused by name. Accepted, the walk runs its
+/// K / C replay ([`super::sched2::KcWalk`]). Without the walk (no `canon-tiers`) nothing is read.
+/// Returns the [`KcPin`] the entry passes down to its walk ([`level1_schedule`]).
+pub(crate) fn check_kc_pin(
+    key: Option<&super::super::verifier_key::VerifierKey>,
+) -> Result<KcPin, String> {
+    #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
+    {
+        use super::super::kc_bundle::{KC_BUNDLE_ENV, KC_PINNED, hex, release_bundle};
+        let pin = key.and_then(|k| k.designb_kc_bundle());
+        match (release_bundle()?, pin) {
+            (None, None) => {}
+            (Some((path, b)), None) => {
+                return Err(format!(
+                    "the design B K / C bundle {path} (digest {}): the verifier key pins no K / C \
+                     bundle (a version-6 key): refused",
+                    hex(&b.file_digest)
+                ));
+            }
+            (None, Some(pin)) => {
+                return Err(format!(
+                    "the verifier key pins a design B K / C bundle ({}) but none is given \
+                     ({KC_BUNDLE_ENV}): refused",
+                    hex(&pin)
+                ));
+            }
+            (Some((path, b)), Some(pin)) => {
+                if pin != b.file_digest {
+                    return Err(format!(
+                        "the design B K / C bundle {path} (digest {}) is not the one the verifier \
+                         key pins ({}): refused",
+                        hex(&b.file_digest),
+                        hex(&pin)
+                    ));
+                }
+                let key = key.expect("a pin has a key");
+                let ids = [
+                    ("ELF", Some(*key.elf_digest().as_bytes()), b.ids.elf),
+                    ("ROM", key.designb_rom(), b.ids.rom),
+                    ("release macros", key.designb_macros(), b.ids.macros),
+                ];
+                for (what, keyed, made) in ids {
+                    if keyed != Some(made) {
+                        return Err(format!(
+                            "the design B K / C bundle {path} was made for another {what} ({}; \
+                             the verifier key's {}): refused",
+                            hex(&made),
+                            keyed.map_or("none".into(), |k| hex(&k))
+                        ));
+                    }
+                }
+                KC_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
+    let _ = key;
+    Ok(KcPin(()))
+}
+
+/// ★ A verify entry checked its key's K / C pin ([`check_kc_pin`], called by the two verify
+/// entries alone): the one way a walk gets a K / C mode (review R-KCREPLAY-RO C2). The field is
+/// private, so only this module makes one; the entry passes it down to its walk
+/// ([`level1_schedule`]). A walk without it (a diagnostic: the lean_plan example's key rows) runs
+/// with no bundle, whatever a verify earlier in the same process pinned.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KcPin(());
 
 /// The release key's level-1 part: every body by its template id.
 pub(crate) struct ReleaseKey {
@@ -841,19 +914,22 @@ impl EntrySchedule {
 /// ★ THE schedule source of the verifier: program `of` of `plan` (the closed block, or a
 /// two-card range leaf) by the walk ([`walk_schedule`]: under `canon-tiers`, where the walk is
 /// built), else by the stand-in (the program emitted and cut by the prover's own leaf cut, each
-/// leaf's template derived). A template the key lacks is refused by name either way.
+/// leaf's template derived). A template the key lacks is refused by name either way. `kc` is the
+/// verify entry's [`KcPin`] (none: a walk with no K / C bundle).
 pub(crate) fn level1_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
     of: super::super::whir_block::PartsOf,
     key: &ReleaseKey,
+    kc: Option<KcPin>,
 ) -> Result<EntrySchedule, String> {
     #[cfg(feature = "canon-tiers")]
     {
-        walk_schedule(plan, of, key)
+        walk_schedule(plan, of, key, kc)
     }
     #[cfg(not(feature = "canon-tiers"))]
     {
         use super::super::whir_block::PartsOf;
+        let _ = kc;
         let (leaves, units) = match of {
             PartsOf::Closed => standin_schedule(plan, key)?,
             PartsOf::Leaf(leaf) => {
@@ -1020,6 +1096,7 @@ fn walk_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
     of: super::super::whir_block::PartsOf,
     key: &ReleaseKey,
+    pin: Option<KcPin>,
 ) -> Result<EntrySchedule, String> {
     use super::sched2;
     static STATE: OnceLock<Result<WalkState, String>> = OnceLock::new();
@@ -1085,6 +1162,36 @@ fn walk_schedule(
         .map_err(Clone::clone)?;
     // The release shape table of the plan's ELF, the plan's own (kept a process, by ELF).
     let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
+    // ★ The K / C replay (review R-KCREPLAY-RO C2): the walk's context carries the bundle the
+    // verifier key pinned ([`super::super::kc_bundle::pinned_bundle`]) only when the verify entry
+    // passed its [`KcPin`] down; this is the one place a walk gets one. Replay is the default;
+    // the release gate's shadow arm, set in code ([`super::super::kc_release::kc_release_gate`]),
+    // compares it with capture instead. No pin (a diagnostic walk): no bundle.
+    #[cfg(feature = "parallel")]
+    let kc = match pin {
+        Some(_) => sched2::KcWalk::of(
+            super::super::kc_bundle::pinned_bundle(),
+            super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst),
+        ),
+        None => sched2::KcWalk::Off,
+    };
+    #[cfg(not(feature = "parallel"))]
+    let kc = {
+        let _ = pin;
+        sched2::KcWalk::Off
+    };
+    // The pinned K / C bundle was made for this release shape table.
+    #[cfg(feature = "parallel")]
+    if let Some(b) = kc.bundle()
+        && b.ids.shape_table != table.digest()
+    {
+        return Err(format!(
+            "design B verify: the K / C bundle was made for another release shape table ({}, \
+             this ELF's {}): refused",
+            super::super::kc_bundle::hex(&b.ids.shape_table),
+            super::super::kc_bundle::hex(&table.digest())
+        ));
+    }
     let ctx = sched2::Ctx {
         rom: &state.rom,
         dmap: &state.dmap,
@@ -1096,6 +1203,7 @@ fn walk_schedule(
         lean: false,
         disk: sched2::Disk::None,
         capture: state.macros,
+        kc,
     };
     if state.macros && !MACROS_PINNED.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(
@@ -1165,6 +1273,37 @@ fn walk_schedule(
     );
     for line in &st.class_lines {
         eprintln!("DBV WALK CLASSES: {line}");
+    }
+    #[cfg(feature = "parallel")]
+    match kc {
+        sched2::KcWalk::Replay(_) => eprintln!(
+            "DBV KC REPLAY: {} K / C groups taken from the pinned bundle's records (nothing \
+             emitted), {} captured with no record, {} records used",
+            st.kc_replayed,
+            st.kc_shadow_uncovered,
+            st.kc_hits
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        ),
+        sched2::KcWalk::Shadow(_) => {
+            eprintln!(
+                "DBV KC SHADOW: {} K / C groups captured: {} equal on the replay (the pinned \
+                 bundle), {} not replayable (capture alone), 0 differ",
+                st.kc_shadow_equal + st.kc_shadow_uncovered,
+                st.kc_shadow_equal,
+                st.kc_shadow_uncovered
+            );
+            super::super::kc_bundle::gate_hits(&st.kc_hits, st.kc_shadow_uncovered);
+        }
+        sched2::KcWalk::Off if super::super::kc_bundle::collecting() => eprintln!(
+            "DBV KC SHADOW: {} K / C groups captured: {} equal on the replay (the generation's \
+             process maps), {} not replayable (capture alone), 0 differ",
+            st.kc_shadow_equal + st.kc_shadow_uncovered,
+            st.kc_shadow_equal,
+            st.kc_shadow_uncovered
+        ),
+        sched2::KcWalk::Off => {}
     }
     if let Some(h) = ws.missing.first() {
         return Err(format!(

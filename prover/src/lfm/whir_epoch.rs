@@ -216,6 +216,18 @@ impl TableWalk {
     }
 }
 
+/// Whether a test's local mutant is on (a preprocessed leg keeps its pre-port form under one).
+fn local_fault_any() -> bool {
+    #[cfg(test)]
+    {
+        super::whir_block::local_faults::get() != super::whir_block::local_faults::Fault::None
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// A table's reduced point and column values, borrowed.
 struct PointValues<'a> {
     point: &'a [Ext],
@@ -242,6 +254,53 @@ pub(crate) fn emit_preprocessed_leg(
     );
 }
 
+/// A table's preprocessed leg as the value-blind body checks it ([`kc_body::pre::Leg`]), for the
+/// routes K / C groups reach (no route, LOCAL_BYTES, a CPU table's TIMESTAMP) at a point of
+/// `point_len` variables; `None` for every other route (the pre-port form checks it).
+pub(crate) fn kc_leg(
+    plan: &PreprocessedPlan<'_>,
+    slot_of: &[usize],
+    shape: &TableShape<'_>,
+    point_len: usize,
+) -> Option<kc_body::pre::Leg> {
+    match &plan.route {
+        PreprocessedRoute::None => Some(kc_body::pre::Leg::None),
+        PreprocessedRoute::LocalBytes => {
+            assert_eq!(
+                plan.settled, 0,
+                "LOCAL_BYTES' columns are covered by the closed form, not by an opening"
+            );
+            Some(kc_body::pre::Leg::LocalBytes {
+                log_rows: crate::tables::local_bytes::LOG_ROWS,
+                targets: preprocessed_targets(
+                    slot_of,
+                    shape.kinds,
+                    crate::tables::local_bytes::NUM_PRECOMPUTED_COLS,
+                ),
+            })
+        }
+        PreprocessedRoute::Timestamp { num_vars } => {
+            assert_eq!(
+                plan.settled, 0,
+                "a CPU table's TIMESTAMP is checked by its closed form, not settled by an opening"
+            );
+            assert_eq!(
+                *num_vars, point_len,
+                "the TIMESTAMP column is as tall as its table"
+            );
+            Some(kc_body::pre::Leg::Timestamp {
+                stride: crate::tables::cpu::TIMESTAMP_STRIDE,
+                target: preprocessed_targets(
+                    slot_of,
+                    shape.kinds,
+                    crate::tables::cpu::NUM_PRECOMPUTED_COLS,
+                )[0],
+            })
+        }
+        _ => None,
+    }
+}
+
 /// [`emit_preprocessed_leg`] at a table's reduced `point` and `column_values`,
 /// whatever bus the table argued on.
 pub(crate) fn emit_preprocessed_leg_at(
@@ -252,6 +311,16 @@ pub(crate) fn emit_preprocessed_leg_at(
     point: &[Ext],
     column_values: &[Ext],
 ) {
+    // The value-blind body's ([`kc_body::pre::emit_leg`]) for the routes K / C groups reach (no
+    // route, LOCAL_BYTES, a CPU table's TIMESTAMP); every other route, a local mutant and
+    // KC_LEGACY keep the pre-port form.
+    if !local_fault_any()
+        && !super::whir_block::kc_legacy()
+        && let Some(leg) = kc_leg(plan, slot_of, shape, point.len())
+    {
+        kc_body::pre::emit_leg(b, &leg, point, column_values);
+        return;
+    }
     let _cs = super::builder::census_hook::Scope::new("emit_preprocessed_leg_at");
     let verdict = PointValues {
         point,
@@ -429,6 +498,65 @@ pub(crate) fn emit_group_walk_chains_gamma(
     mut after_gamma: Option<&mut Option<WhirTranscript>>,
     bounded: Option<&super::whir_stacked::BoundedChain<'_>>,
 ) -> Vec<Ext> {
+    // The value-blind body's ([`kc_body::stacked::emit_group_walk`]) for native openings (route
+    // 2's carried `γ`, its transcript after `γ` and its bounded run keep the pre-port walk, as
+    // does the 160-bit suite).
+    if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && gamma.is_none()
+        && after_gamma.is_none()
+        && bounded.is_none()
+        && groups
+            .iter()
+            .all(|g| g.shape.digest_words == kc_body::hint::NODE_WORDS)
+        && !super::whir_block::kc_legacy()
+    {
+        assert_eq!(groups.len(), sizes.len(), "one size per commitment group");
+        assert_eq!(
+            sizes.iter().sum::<usize>(),
+            walk.widths.len(),
+            "the groups' sizes must cover every table exactly once"
+        );
+        let points = walk.column_points();
+        let mut statement_at = 0usize;
+        let mut column_at = 0usize;
+        let mut walk_groups = Vec::with_capacity(groups.len());
+        for (group, &size) in groups.iter().zip(sizes) {
+            let width: usize = walk.widths[statement_at..statement_at + size].iter().sum();
+            assert_eq!(
+                width,
+                group.layout.placements().len(),
+                "one claimed value per column of the layout"
+            );
+            assert_eq!(
+                group.shape.num_vars,
+                group.layout.n_stack(),
+                "every stacked polynomial has the stack's variables"
+            );
+            walk_groups.push(kc_body::stacked::WalkGroup {
+                plan: super::whir_stacked::stacked_plan(
+                    b,
+                    group.layout,
+                    group.shape,
+                    group.domain,
+                    &points[column_at..column_at + width],
+                ),
+                chains: group.chains,
+                ood: group.ood.map(|o| (o.point, o.answers)),
+            });
+            statement_at += size;
+            column_at += width;
+        }
+        return kc_body::stacked::emit_group_walk(
+            b,
+            transcript,
+            &mut super::whir_chain::ChainHooks,
+            &walk_groups,
+            sizes,
+            &walk.widths,
+            &points,
+            &walk.values,
+        );
+    }
     let _cs = super::builder::census_hook::Scope::new("emit_group_walk_chains_gamma");
     assert!(
         gamma.is_none() || groups.len() == 1,
@@ -573,6 +701,135 @@ pub(crate) fn hint_group_chains_shaped(
     polys: usize,
     shape: &ChainShape,
 ) -> GroupChains {
+    if shape.digest_words != kc_body::hint::NODE_WORDS {
+        return hint_group_chains_any_width(b, arena, at, polys, shape);
+    }
+    let runs = shape.chains(polys);
+    let layouts: Vec<_> = runs
+        .iter()
+        .map(|run| super::whir_chain::round_layout(&shape.run(run.len())))
+        .collect();
+    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let (finals, storage) = kc_body::hint::hint_group_chains(b, &mut cur, &layouts);
+    *at = cur.at;
+    GroupChains {
+        finals,
+        storage: storage
+            .into_iter()
+            .map(super::whir_chain::RoundStorage)
+            .collect(),
+        runs,
+    }
+}
+
+/// Whether a block group's opening takes the value-blind body ([`emit_group_opening`]): a native
+/// opening (`native`: verified, no route-2 envelope, leaf or carried `γ`), two-word digests,
+/// BLAKE3, not KC_LEGACY. Decided BEFORE the group's chains are hinted.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn opening_in_body(native: bool, shape: &ChainShape) -> bool {
+    native
+        && !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && shape.digest_words == kc_body::hint::NODE_WORDS
+        && !super::whir_block::kc_legacy()
+}
+
+/// A block group's opening plan ([`kc_body::stacked::OpeningPlan`]), from its layout, chain shape
+/// and domain, its round-0 trees (`roots` root cells: two words a tree) and its columns' point
+/// keys: each run's arena layout ([`hint_group_chains_shaped`]'s) and root slice, and the keyed
+/// stacked plan.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn opening_plan(
+    b: &LfmBuilder,
+    layout: &StackedLayout,
+    shape: &ChainShape,
+    domain: &Domain<GoldilocksField>,
+    trees: &[std::ops::Range<usize>],
+    roots: usize,
+    keys: (&[super::whir_stacked::PointKey], &[usize]),
+) -> kc_body::stacked::OpeningPlan<FE> {
+    assert_eq!(
+        shape.num_vars,
+        layout.n_stack(),
+        "every stacked polynomial has the stack's variables"
+    );
+    let dw = kc_body::hint::NODE_WORDS;
+    assert_eq!(roots, dw * trees.len(), "a two-word root per round-0 tree");
+    let runs = shape.chains(layout.num_polys());
+    kc_body::stacked::OpeningPlan {
+        runs: runs
+            .iter()
+            .map(|run| super::whir_chain::round_layout(&shape.run(run.len())))
+            .collect(),
+        run_roots: runs
+            .iter()
+            .map(|run| {
+                let at = super::whir_block::run_trees(trees, run);
+                dw * at.start..dw * at.end
+            })
+            .collect(),
+        stacked: super::whir_stacked::stacked_plan_keyed(b, layout, shape, domain, keys.0, keys.1),
+    }
+}
+
+/// ★ A block group's opening through the value-blind body
+/// ([`kc_body::stacked::emit_group_opening`]): its chains hinted from `arena` at `at`
+/// ([`hint_group_chains_shaped`]'s layout), each run against its round-0 trees' slice of the
+/// group's root cells `roots`, then the commitment-group walk over `walk` with the group's
+/// commit-time point and answers. Its columns are grouped by `keys` (each column's
+/// [`super::whir_stacked::PointKey`] and point size, from the shapes), checked against the walk's
+/// points. Only for an opening [`opening_in_body`] admitted.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn emit_group_opening(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+    group: &GroupChainWires<'_>,
+    trees: &[std::ops::Range<usize>],
+    roots: &[Cell],
+    keys: (&[super::whir_stacked::PointKey], &[usize]),
+    walk: &TableWalk,
+) -> Ext {
+    let (layout, shape) = (group.layout, group.shape);
+    let ood = group
+        .ood
+        .as_ref()
+        .expect("a block group carries its answers");
+    let points = walk.column_points();
+    assert_eq!(
+        points.len(),
+        layout.placements().len(),
+        "one claimed value per column of the layout"
+    );
+    super::whir_stacked::assert_point_keys(layout, keys.0, keys.1, &points);
+    let plan = opening_plan(b, layout, shape, group.domain, trees, roots.len(), keys);
+    let mut cur = super::kc_adapter::ArenaAt::new(arena, *at);
+    let gamma = kc_body::stacked::emit_group_opening(
+        b,
+        transcript,
+        &mut cur,
+        &mut super::whir_chain::ChainHooks,
+        plan,
+        roots,
+        (ood.point, ood.answers),
+        &walk.widths,
+        &walk.points,
+        &walk.values,
+    );
+    *at = cur.at;
+    gamma
+}
+
+/// [`hint_group_chains_shaped`] at any digest width (the pre-port walk; the port test's
+/// oracle at two words).
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+pub(crate) fn hint_group_chains_any_width(
+    b: &mut LfmBuilder,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+    polys: usize,
+    shape: &ChainShape,
+) -> GroupChains {
     let runs = shape.chains(polys);
     let mut finals = Vec::with_capacity(runs.len());
     let mut storage = Vec::with_capacity(runs.len());
@@ -580,7 +837,9 @@ pub(crate) fn hint_group_chains_shaped(
         let shape = shape.run(run.len());
         finals.push(b.hint_word(arena, *at).as_ext());
         *at += 1;
-        storage.push(super::whir_chain::RoundStorage::hint(b, arena, *at, &shape));
+        storage.push(super::whir_chain::RoundStorage::hint_any_width(
+            b, arena, *at, &shape,
+        ));
         *at += super::whir_chain::RoundStorage::words(&shape);
     }
     GroupChains {

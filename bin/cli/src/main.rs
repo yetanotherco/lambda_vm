@@ -535,6 +535,24 @@ enum Commands {
         #[arg(long, value_parser = block_base_family, default_value = "b3")]
         base: String,
     },
+
+    /// Release gate of a design B K / C bundle: verify each proof under a version-7 key with the
+    /// K / C walk in its shadow arm (the bundle's replay must equal capture). Passes when every
+    /// proof verifies and every record of the bundle is visited; run it under `env -i` with only
+    /// PATH and the design B paths (anything else refuses)
+    KcReleaseGate {
+        /// Path to the trusted guest ELF
+        #[arg(value_hint = ValueHint::FilePath)]
+        elf: PathBuf,
+
+        /// The version-7 verifier key that pins the bundle
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        verifier_key: PathBuf,
+
+        /// The published block proofs (the release corpus)
+        #[arg(required = true, num_args = 1.., value_hint = ValueHint::FilePath)]
+        proofs: Vec<PathBuf>,
+    },
 }
 
 fn block_pipeline(value: &str) -> Result<String, String> {
@@ -628,6 +646,7 @@ fn main() -> ExitCode {
             | Commands::FixedKey { .. }
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
+            | Commands::KcReleaseGate { .. }
     ) {
         // A LAMBDA_VM_* or LFM_* word this build does not read refuses the
         // command before anything runs (`prover::env_words`).
@@ -893,7 +912,26 @@ fn main() -> ExitCode {
         Commands::ProveBase {
             elf, input, output, ..
         } => cmd_prove_block_base(elf, input, output),
+        Commands::KcReleaseGate {
+            elf,
+            verifier_key,
+            proofs,
+        } => report_block_levels(cmd_kc_release_gate(&elf, &verifier_key, &proofs)),
     }
+}
+
+/// `kc-release-gate`: the K / C bundle's release gate (`prover::lfm::kc_release::kc_release_gate`).
+fn cmd_kc_release_gate(elf: &Path, key: &Path, proofs: &[PathBuf]) -> Result<(), String> {
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let key = read_verifier_key(Some(key))?.ok_or("no verifier key")?;
+    let proofs = proofs
+        .iter()
+        .map(|p| Ok((p.display().to_string(), read_block_proof(p)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    for line in prover::lfm::kc_release::kc_release_gate(&elf, &key, &proofs)? {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {

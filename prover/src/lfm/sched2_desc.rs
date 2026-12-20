@@ -1051,6 +1051,7 @@ fn desc1t() {
             lean: false,
             disk: Disk::None,
             capture: false,
+            kc: Default::default(),
         };
         use super::super::super::whir_block::s2::SHAPES;
         SHAPES.with(|s| s.set(Some(table)));

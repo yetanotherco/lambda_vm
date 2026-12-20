@@ -1413,7 +1413,9 @@ mod stacked {
     use super::super::executor::execute;
     use super::super::validator::validate;
     use super::super::whir_chain::{ChainShape, RoundStorage, byte_digest_words, push_round_words};
-    use super::super::whir_stacked::{OodWires, StackedChainWires, emit_stacked_verify_chains};
+    use super::super::whir_stacked::{
+        OodWires, StackedChainWires, emit_stacked_verify_chains, emit_stacked_verify_chains_any,
+    };
     use super::super::whir_transcript::WhirTranscript;
     use super::super::word::{LfmWord, ext_word, word_as_ext};
     use super::{HostTranscript, builder, hash_rows};
@@ -1624,6 +1626,14 @@ mod stacked {
     /// Each column's point, the values, then per run its roots (two words
     /// each), its final value and its rounds. Publishes the batching draw.
     pub(super) fn program(f: &Fixture) -> LfmProgram {
+        let program = compile(emitted(f, false).finish());
+        validate(&program).expect("the BLAKE3 grouped leg is admissible");
+        program
+    }
+
+    /// [`program`]'s builder before it is finished: the opening through the value-blind body,
+    /// or (`legacy`) through the pre-port form ([`emit_stacked_verify_chains_any`]).
+    fn emitted(f: &Fixture, legacy: bool) -> super::super::builder::LfmBuilder {
         let mut b = builder();
         let runs = f.shape.chains(f.layout.num_polys());
         let trees = run_trees(f);
@@ -1705,23 +1715,66 @@ mod stacked {
             );
             (point, answers)
         });
-        let gamma = emit_stacked_verify_chains(
-            &mut b,
-            &mut transcript,
-            &f.layout,
-            &chains,
-            &claimed,
-            &values,
-            ood_wires
-                .as_ref()
-                .map(|(point, answers)| OodWires { point, answers }),
-            &f.shape,
-            &f.domain,
-        );
+        let ood = ood_wires
+            .as_ref()
+            .map(|(point, answers)| OodWires { point, answers });
+        let gamma = if legacy {
+            let _cs = super::super::builder::census_hook::Scope::new("emit_stacked_verify_chains");
+            emit_stacked_verify_chains_any(
+                &mut b,
+                &mut transcript,
+                &f.layout,
+                &chains,
+                &claimed,
+                &values,
+                ood,
+                &f.shape,
+                &f.domain,
+                None,
+                None,
+                None,
+            )
+        } else {
+            emit_stacked_verify_chains(
+                &mut b,
+                &mut transcript,
+                &f.layout,
+                &chains,
+                &claimed,
+                &values,
+                ood,
+                &f.shape,
+                &f.domain,
+            )
+        };
         b.public(gamma.as_cell());
-        let program = compile(b.finish());
-        validate(&program).expect("the BLAKE3 grouped leg is admissible");
-        program
+        b
+    }
+
+    /// kcsound batch 13: a native stacked opening through the value-blind body
+    /// ([`kc_body::stacked::emit_stacked_chains`]) is the pre-port one instruction for
+    /// instruction, scope mark for scope mark, with its chain steps at the same places: every
+    /// round-form group case (one tree a polynomial or one a run, natural and coset leaves, caps,
+    /// answers), under each cap lowering.
+    #[test]
+    fn ported_stacked_opening_matches_the_legacy_one() {
+        use super::super::builder::census_hook;
+        use super::super::whir_chain::onechain_steps;
+        super::under_lean(|lowering| {
+            for (name, case) in round_form_cases() {
+                let f = build(&case);
+                let run = |legacy: bool| {
+                    census_hook::ON.with(|o| o.set(true));
+                    census_hook::N.with(|n| n.set(0));
+                    census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                    let (b, steps) = onechain_steps::record(|| emitted(&f, legacy));
+                    census_hook::ON.with(|o| o.set(false));
+                    let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                    format!("{:?} {marks:?} {steps:?}", b.instrs())
+                };
+                assert_eq!(run(true), run(false), "{lowering} {name}");
+            }
+        });
     }
 
     fn arena(f: &Fixture, proof: &StackedProof<F, E>) -> Vec<LfmWord> {

@@ -110,14 +110,55 @@ fn kc_body_crate_gates() {
     }
     let lib = &srcs.iter().find(|(n, _)| n == "lib.rs").unwrap().1;
     assert!(lib.contains("#![no_std]") && lib.contains("#![forbid(unsafe_code)]"));
-    // Opaque returns: every builder operation returns one of the trait's own associated types.
-    let tr = lib
-        .split("pub trait KcBuild")
-        .nth(1)
-        .expect("the builder trait");
-    let tr = &tr[..tr.find("\n}").expect("trait end")];
-    let items: Vec<String> = tr
-        .split("fn ")
+    let tr = &srcs.iter().find(|(n, _)| n == "tr.rs").expect("tr.rs").1;
+    let mut bad = op_violations(&trait_ops(lib, "pub trait KcBuild"), &KCBUILD_EXCEPTIONS);
+    bad.extend(op_violations(
+        &trait_ops(tr, "pub trait Transcript<B: KcBuild>"),
+        &TRANSCRIPT_EXCEPTIONS,
+    ));
+    assert!(
+        bad.is_empty(),
+        "builder / transcript operations that can hand the body something it could read:\n{}",
+        bad.join("\n")
+    );
+    let want = std::fs::read_to_string(crate_dir().join("API.txt")).expect("API.txt");
+    let got = api();
+    assert_eq!(
+        want, got,
+        "kc-body's public API moved: review it, then make kc-body/API.txt exactly this:\n{got}"
+    );
+}
+
+/// The named exceptions to the operation rules, each `op: item` (an item is a parameter, or
+/// `-> return type`). Both builder exceptions are length-preserving or opaque: a run of hinted
+/// words and a bit decomposition are exactly as many opaque wires as the count the body passed in
+/// (the adapter asserts `len == count`), and that count is the plan's (the shapes and the format,
+/// never the builder or instance data), so the length carries nothing the body did not hold and
+/// nothing but wires flows back; the arena cursor is the builder's own opaque type, advanced by
+/// the count the body passed (an out-parameter of an opaque type is as opaque as its return).
+const KCBUILD_EXCEPTIONS: [&str; 4] = [
+    "hint_run: -> Vec<Self::Ext>",
+    "bit_dec: -> Vec<Self::Bit>",
+    "hint_run: at: &mut Self::Cursor",
+    "hint_word: at: &mut Self::Cursor",
+];
+
+/// The transcript's: every operation takes the builder it emits through (`b: &mut B`, whose own
+/// operations the builder rules hold to opaque wires), and a query index is exactly `nbits`
+/// opaque bits (the count the body passed, length-preserving as above).
+const TRANSCRIPT_EXCEPTIONS: [&str; 1] = ["sample_index: -> Vec<B::Bit>"];
+
+/// A trait's operations, one normalised signature each (`fn name(params) -> ret`, whitespace
+/// collapsed, comments dropped): the trait starting at `header` in `src`.
+fn trait_ops(src: &str, header: &str) -> Vec<String> {
+    let body = src.split(header).nth(1).expect("the trait");
+    let body = &body[..body.find("\n}").expect("trait end")];
+    let code: String = body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    code.split("fn ")
         .skip(1)
         .map(|it| {
             // The signature ends at the first `;` outside brackets (an array type holds one).
@@ -133,38 +174,414 @@ fn kc_body_crate_gates() {
                     c == ';' && depth == 0
                 })
                 .map_or(it.len(), |(i, _)| i);
-            let it = &it[..end];
-            format!("fn {}", it.split_whitespace().collect::<Vec<_>>().join(" "))
+            format!(
+                "fn {}",
+                it[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+            )
         })
-        .collect();
-    for line in items.iter().map(String::as_str) {
-        let Some(ret) = line.split("->").nth(1).map(str::trim) else {
+        .collect()
+}
+
+/// Every way an operation could hand its caller something readable, but the named `exceptions`:
+/// a return that is not one of the trait's own opaque types (or an array of one), a mutable
+/// reference parameter (an out-parameter: a `&mut usize`, a `&mut Vec<_>`, a `&mut bool` flows a
+/// value back as surely as a return), a callback parameter (`impl` / `dyn` / `Fn*`: the
+/// implementor could call it with a value), and a generic operation (its type parameter could be
+/// either).
+fn op_violations(ops: &[String], exceptions: &[&str]) -> Vec<String> {
+    let mut bad = Vec::new();
+    for line in ops {
+        let name = line["fn ".len()..]
+            .split(['(', '<'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if line["fn ".len()..]
+            .trim_start_matches(name)
+            .starts_with('<')
+        {
+            bad.push(format!("generic operation: {line}"));
+        }
+        // The parameters: between the first `(` and its match, split at top-level commas.
+        let open = line.find('(').expect("a parameter list");
+        let mut depth = 0i32;
+        let mut close = open;
+        let mut params = Vec::new();
+        let mut at = open + 1;
+        for (i, c) in line[open..].char_indices().map(|(i, c)| (open + i, c)) {
+            match c {
+                '(' | '[' | '<' => depth += 1,
+                ')' | ']' | '>' if !(c == '>' && line[..i].ends_with('-')) => depth -= 1,
+                _ => {}
+            }
+            if depth == 1 && c == ',' {
+                params.push(line[at..i].trim());
+                at = i + 1;
+            }
+            if depth == 0 {
+                close = i;
+                params.push(line[at..i].trim());
+                break;
+            }
+        }
+        for param in params {
+            if param.is_empty() || ["&mut self", "&self", "self", "mut self"].contains(&param) {
+                continue;
+            }
+            let ty = param.split_once(':').map_or(param, |(_, t)| t.trim());
+            let named = exceptions.contains(&format!("{name}: {param}").as_str());
+            let callback = ["impl ", "dyn ", "Fn(", "FnMut(", "FnOnce("]
+                .iter()
+                .any(|c| ty.contains(c));
+            if callback {
+                bad.push(format!("callback parameter `{param}`: {line}"));
+            } else if ty.contains("&mut") && !named && param != "b: &mut B" {
+                bad.push(format!("out-parameter `{param}`: {line}"));
+            }
+        }
+        // The return: after the parameter list, up to a `where` clause.
+        let rest = line[close + 1..].trim();
+        let Some(ret) = rest.strip_prefix("->") else {
             // No return: nothing flows back to the body.
             continue;
         };
+        let ret = ret.split(" where ").next().unwrap_or(ret).trim();
+        if exceptions.contains(&format!("{name}: -> {ret}").as_str()) {
+            continue;
+        }
         // An array of the trait's own wires is as opaque as one.
-        let ret = ret.trim_end_matches(';');
         let inner = ret
             .strip_prefix('[')
             .and_then(|r| r.split_once(';'))
-            .map_or(ret, |(t, n)| {
-                assert!(
-                    n.trim().trim_end_matches(']').parse::<usize>().is_ok(),
-                    "{line}"
-                );
-                t.trim()
+            .map_or(Some(ret), |(t, n)| {
+                n.trim()
+                    .trim_end_matches(']')
+                    .parse::<usize>()
+                    .is_ok()
+                    .then_some(t.trim())
             });
+        let opaque = inner.is_some_and(|t| {
+            (t == "Self" || t.starts_with("Self::") || t.starts_with("B::"))
+                && !t.contains(['(', '<', '[', ','])
+        });
+        if !opaque {
+            bad.push(format!("returns `{ret}`: {line}"));
+        }
+    }
+    bad
+}
+
+/// The operation rules are load-bearing: each way to hand the body a readable value is caught,
+/// and today's exceptions pass only under their names.
+#[test]
+fn kc_gate_rejects_readable_channels() {
+    let ops = trait_ops(
+        "pub trait T {
+    /// A doc line that says fn nothing.
+    fn ok(&mut self, a: Self::Felt, xs: &[Self::Bit]) -> Self::Ext;
+    fn ok_array(&mut self, a: Self::Felt) -> [Self::Bit; 32];
+    fn ok_none(&mut self, label: &'static str);
+    fn out_count(&mut self, a: Self::Felt, n: &mut usize) -> Self::Felt;
+    fn out_vec(&mut self, out: &mut Vec<usize>);
+    fn out_flag(&mut self, flag: &mut bool);
+    fn back(&mut self, f: impl FnMut(u64));
+    fn back_dyn(&mut self, f: &dyn Fn(u64));
+    fn generic<T: From<u64>>(&mut self) -> Self::Felt;
+    fn reads(&mut self, a: Self::Felt) -> bool;
+    fn sized(&mut self, a: Self::Felt) -> Vec<Self::Bit>;
+    fn tuple(&mut self) -> (Self::Felt, usize);
+    fn named(&mut self, at: &mut Self::Cursor, count: usize) -> Vec<Self::Ext>;
+}",
+        "pub trait T",
+    );
+    assert_eq!(ops.len(), 13, "{ops:?}");
+    let bad = op_violations(
+        &ops,
+        &["named: at: &mut Self::Cursor", "named: -> Vec<Self::Ext>"],
+    );
+    let flagged = |op: &str| {
+        bad.iter()
+            .any(|b| b.contains(&format!("fn {op}(")) || b.contains(&format!("fn {op}<")))
+    };
+    for op in ["ok", "ok_array", "ok_none", "named"] {
+        assert!(!flagged(op), "{op} is fine: {bad:?}");
+    }
+    for op in [
+        "out_count",
+        "out_vec",
+        "out_flag",
+        "back",
+        "back_dyn",
+        "generic",
+        "reads",
+        "sized",
+        "tuple",
+    ] {
+        assert!(flagged(op), "{op} must be refused: {bad:?}");
+    }
+    // Without its names the exception is refused like any other.
+    let bare = op_violations(&ops, &[]);
+    assert!(
+        bare.iter().filter(|b| b.contains("fn named(")).count() == 2,
+        "{bare:?}"
+    );
+}
+
+/// The crate's traits by role. The builder and the transcript follow [`op_violations`]; an input
+/// trait ([`INPUT_TRAITS`]: the shapes the host hands in) takes `&self` and never names the
+/// builder; every other trait is a probe and follows [`probe_violations`]. A trait in none of the
+/// lists fails [`kc_traits_are_classified`]: a new trait is classified before it lands.
+const BUILDER_TRAITS: [&str; 2] = ["KcBuild", "Transcript"];
+const INPUT_TRAITS: [&str; 3] = ["TableIn", "BusIn", "AffineIn"];
+const PROBE_TRAITS: [&str; 3] = ["ArgueProbe", "ChainProbe", "BodyProbe"];
+
+/// Every `pub trait` of `srcs`: its name and its header (the declaration up to its `{`).
+fn pub_traits(srcs: &[(String, String)]) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for (file, src) in srcs {
+        for line in src.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("pub trait ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let header = line.trim_start().split('{').next().unwrap_or("").trim_end();
+            out.push((file.clone(), name, header.to_string()));
+        }
+    }
+    out
+}
+
+/// An operation's signature split: its name, whether it is generic, its parameters (top-level
+/// commas) and its return type (`None`: no `->`).
+fn split_sig(line: &str) -> (String, bool, Vec<String>, Option<String>) {
+    let name = line["fn ".len()..]
+        .split(['(', '<'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let generic = line["fn ".len()..]
+        .trim_start_matches(name.as_str())
+        .starts_with('<');
+    let open = line.find('(').expect("a parameter list");
+    let mut depth = 0i32;
+    let mut close = open;
+    let mut params = Vec::new();
+    let mut at = open + 1;
+    for (i, c) in line[open..].char_indices().map(|(i, c)| (open + i, c)) {
+        match c {
+            '(' | '[' | '<' => depth += 1,
+            ')' | ']' | '>' if !(c == '>' && line[..i].ends_with('-')) => depth -= 1,
+            _ => {}
+        }
+        if depth == 1 && c == ',' {
+            params.push(line[at..i].trim().to_string());
+            at = i + 1;
+        }
+        if depth == 0 {
+            close = i;
+            params.push(line[at..i].trim().to_string());
+            break;
+        }
+    }
+    params.retain(|p| !p.is_empty());
+    let ret = line[close + 1..]
+        .trim()
+        .strip_prefix("->")
+        .map(|r| r.split(" where ").next().unwrap_or(r).trim().to_string());
+    (name, generic, params, ret)
+}
+
+/// Every way a probe operation could feed something back into the body: a return (a probe
+/// returns `()`: not even an opaque wire, which the body would then wire in), a generic
+/// operation, a mutable reference parameter other than its own `&mut self` (the builder included:
+/// a probe reads `&B`, it never emits through it), and a callback parameter. What a probe
+/// receives (`&B`, wires, plan counts, the host's own read-only shapes) flows one way.
+fn probe_violations(ops: &[String]) -> Vec<String> {
+    let mut bad = Vec::new();
+    for line in ops {
+        let (_, generic, params, ret) = split_sig(line);
+        if generic {
+            bad.push(format!("generic probe: {line}"));
+        }
+        for param in &params {
+            if ["&mut self", "&self"].contains(&param.as_str()) {
+                continue;
+            }
+            let ty = param
+                .split_once(':')
+                .map_or(param.as_str(), |(_, t)| t.trim());
+            if ["impl ", "dyn ", "Fn(", "FnMut(", "FnOnce("]
+                .iter()
+                .any(|c| ty.contains(c))
+            {
+                bad.push(format!("callback parameter `{param}`: {line}"));
+            } else if ty.contains("&mut") || param.starts_with("mut ") || param == "self" {
+                bad.push(format!("mutable parameter `{param}`: {line}"));
+            }
+        }
+        if let Some(ret) = ret
+            && ret != "()"
+        {
+            bad.push(format!("returns `{ret}`: {line}"));
+        }
+    }
+    bad
+}
+
+/// Every way an input trait could depend on the builder: an operation not on `&self`, or one
+/// that names the builder (`B` / `KcBuild`) or takes a mutable reference.
+fn input_violations(ops: &[String]) -> Vec<String> {
+    let mut bad = Vec::new();
+    for line in ops {
+        let (_, _, params, ret) = split_sig(line);
+        if params.first().map(String::as_str) != Some("&self") {
+            bad.push(format!("not on `&self`: {line}"));
+        }
+        let names_builder = |t: &str| {
+            t.contains("KcBuild")
+                || t.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|w| w == "B")
+        };
+        for param in params.iter().skip(1) {
+            if param.contains("&mut") || names_builder(param) {
+                bad.push(format!("parameter `{param}`: {line}"));
+            }
+        }
+        if ret.as_deref().is_some_and(names_builder) {
+            bad.push(format!("returns the builder's type: {line}"));
+        }
+    }
+    bad
+}
+
+/// The role rules over `srcs`' traits: an unclassified trait, a probe that can feed the body, an
+/// input trait that can read the builder.
+fn trait_role_violations(srcs: &[(String, String)]) -> Vec<String> {
+    let mut bad = Vec::new();
+    for (file, name, header) in pub_traits(srcs) {
+        let src = &srcs.iter().find(|(f, _)| *f == file).expect("its file").1;
+        if PROBE_TRAITS.contains(&name.as_str()) {
+            bad.extend(
+                probe_violations(&trait_ops(src, &header))
+                    .into_iter()
+                    .map(|v| format!("{file} {name}: {v}")),
+            );
+        } else if INPUT_TRAITS.contains(&name.as_str()) {
+            bad.extend(
+                input_violations(&trait_ops(src, &header))
+                    .into_iter()
+                    .map(|v| format!("{file} {name}: {v}")),
+            );
+        } else if !BUILDER_TRAITS.contains(&name.as_str()) {
+            bad.push(format!(
+                "{file}: trait `{name}` has no role (builder, input or probe)"
+            ));
+        }
+    }
+    bad
+}
+
+/// ★ The probe gate: every trait of the body crate has a role, every probe (each of
+/// [`PROBE_TRAITS`], today the argue's, the chain's and the body's stage marks) receives the
+/// builder as `&B` and returns nothing, and every input trait is `&self` without the builder. A
+/// probe cannot feed anything back into the body.
+#[test]
+fn kc_traits_are_classified() {
+    let srcs = sources();
+    let found: Vec<String> = pub_traits(&srcs).into_iter().map(|t| t.1).collect();
+    for name in PROBE_TRAITS
+        .iter()
+        .chain(&INPUT_TRAITS)
+        .chain(&BUILDER_TRAITS)
+    {
         assert!(
-            inner.starts_with("Self::") && !inner.contains(['(', '<', '[', ',']),
-            "a builder operation returns `{ret}`: {line}"
+            found.iter().any(|f| f == name),
+            "trait {name} is gone: {found:?}"
         );
     }
-    let want = std::fs::read_to_string(crate_dir().join("API.txt")).expect("API.txt");
-    let got = api();
-    assert_eq!(
-        want, got,
-        "kc-body's public API moved: review it, then make kc-body/API.txt exactly this:\n{got}"
+    let bad = trait_role_violations(&srcs);
+    assert!(bad.is_empty(), "trait role violations:\n{}", bad.join("\n"));
+}
+
+/// The probe gate is load-bearing: each way a probe could feed the body, each way an input trait
+/// could read the builder, and an unclassified trait are refused.
+#[test]
+fn kc_probe_gate_rejects_feedback() {
+    let probe = "pub trait BodyProbe<B: KcBuild> {
+    /// fn in a doc line.
+    fn ok(&mut self, b: &B);
+    fn ok_plan(&mut self, b: &B, round: usize, padded: bool, global: Option<&U>);
+    fn ok_wires(&mut self, e: B::Ext, bits: &[B::Bit]);
+    fn ok_unit(&self) -> ();
+    fn wire_back(&mut self, b: &B) -> B::Ext;
+    fn flag_back(&mut self) -> bool;
+    fn emits(&mut self, b: &mut B);
+    fn out(&mut self, n: &mut usize);
+    fn cb(&mut self, f: impl FnMut(u64));
+    fn cb_dyn(&mut self, f: &dyn Fn(u64));
+    fn generic<T>(&mut self, t: T);
+    fn by_value(self);
+}";
+    let ops = trait_ops(probe, "pub trait BodyProbe<B: KcBuild>");
+    assert_eq!(ops.len(), 12, "{ops:?}");
+    let bad = probe_violations(&ops);
+    let flagged = |op: &str| {
+        bad.iter()
+            .any(|b| b.contains(&format!("fn {op}(")) || b.contains(&format!("fn {op}<")))
+    };
+    for op in ["ok", "ok_plan", "ok_wires", "ok_unit"] {
+        assert!(!flagged(op), "{op} is fine: {bad:?}");
+    }
+    for op in [
+        "wire_back",
+        "flag_back",
+        "emits",
+        "out",
+        "cb",
+        "cb_dyn",
+        "generic",
+        "by_value",
+    ] {
+        assert!(flagged(op), "{op} must be refused: {bad:?}");
+    }
+    let input = "pub trait TableIn<L> {
+    fn ok(&self) -> usize;
+    fn ok_iter(&self, j: usize) -> impl Iterator<Item = L>;
+    fn reads(&self, b: &B) -> usize;
+    fn wire(&self) -> B::Ext;
+    fn mutates(&mut self) -> usize;
+    fn out(&self, n: &mut usize);
+}";
+    let bad = input_violations(&trait_ops(input, "pub trait TableIn<L>"));
+    for op in ["ok", "ok_iter"] {
+        assert!(
+            !bad.iter().any(|b| b.contains(&format!("fn {op}("))),
+            "{op}: {bad:?}"
+        );
+    }
+    for op in ["reads", "wire", "mutates", "out"] {
+        assert!(
+            bad.iter().any(|b| b.contains(&format!("fn {op}("))),
+            "{op}: {bad:?}"
+        );
+    }
+    let srcs = vec![
+        ("a.rs".to_string(), probe.to_string()),
+        (
+            "b.rs".to_string(),
+            "pub trait Sneak<B: KcBuild> {\n    fn give(&mut self) -> B::Ext;\n}".to_string(),
+        ),
+    ];
+    let bad = trait_role_violations(&srcs);
+    assert!(
+        bad.iter().any(|b| b.contains("trait `Sneak` has no role")),
+        "{bad:?}"
     );
+    assert!(bad.iter().any(|b| b.contains("fn wire_back(")), "{bad:?}");
 }
 
 /// The builder operations whose lowering asks a literal itself (one pooled zero each), every one
@@ -306,4 +723,559 @@ fn kc_fixture_plan() -> super::whir_block::WhirBlockPlan {
         super::merkle_cap::CapMux::Packed,
     )
     .expect("the tripwire's plan derives from its hand-built statement")
+}
+
+/// kcsound stage 2: every admitted K / C body of the hand-built default plans' closed blocks,
+/// emitted through the value-blind pieces that dispatch (the local argue), is the pre-port
+/// emission instruction for instruction and scope mark for scope mark.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_bodies_match_the_legacy_ones() {
+    use super::whir_block::{KC_AFF_FLIP, KC_DECODED, KC_ENTRY_FLIP, KC_LEGACY, words_tests};
+    let mut classes = Vec::new();
+    for plan in [
+        kc_fixture_plan(),
+        words_tests::default_level_1_fixture_plan(),
+    ] {
+        let run = |legacy: bool| {
+            KC_LEGACY.with(|l| l.set(legacy));
+            let bodies = plan.kc_bodies().expect("the closed block emits");
+            KC_LEGACY.with(|l| l.set(false));
+            bodies
+        };
+        let (old, new) = (run(true), run(false));
+        // The K / C arm on its key's bytes, decoded (head, tables from the release by kind and
+        // checked against their digests, rows, config), emits the same.
+        KC_DECODED.with(|d| d.set(true));
+        let decoded = plan.kc_bodies();
+        KC_DECODED.with(|d| d.set(false));
+        let decoded = decoded.expect("the closed block emits on its decoded keys");
+        assert_eq!(decoded.len(), new.len(), "the same admitted groups");
+        for (a, b) in decoded.iter().zip(&new) {
+            assert!(
+                a.1 == b.1 && a.3 == b.3,
+                "a {} body's arena words or scope marks differ on its decoded key",
+                a.0
+            );
+            let first = a.2.iter().zip(&b.2).position(|(x, y)| x != y);
+            assert!(
+                a.2 == b.2,
+                "a {} body's instructions differ on its decoded key ({} vs {}; first at {first:?}: {:?})",
+                a.0,
+                a.2.len(),
+                b.2.len(),
+                first.map(|i| (&a.2[i], &b.2[i]))
+            );
+        }
+        // The decoded arm's affine branches are its key's: one flipped unit flag moves its body.
+        if !new.is_empty() {
+            KC_DECODED.with(|d| d.set(true));
+            KC_AFF_FLIP.with(|f| f.set(true));
+            let flipped = plan.kc_bodies();
+            KC_AFF_FLIP.with(|f| f.set(false));
+            KC_DECODED.with(|d| d.set(false));
+            assert!(
+                flipped.as_ref() != Ok(&new),
+                "a K / C body ignores its key's affine decisions"
+            );
+            // Its fork entry is its key's: a prologue digest or an entry transcript the builder
+            // and the front do not hold is refused; its commit label moves its body.
+            for (flip, what) in [(1u8, "prologue"), (2, "entry transcript")] {
+                KC_DECODED.with(|d| d.set(true));
+                KC_ENTRY_FLIP.with(|f| f.set(flip));
+                let flipped = plan.kc_bodies();
+                KC_ENTRY_FLIP.with(|f| f.set(0));
+                KC_DECODED.with(|d| d.set(false));
+                assert!(
+                    flipped.is_err(),
+                    "a K / C body on a key whose {what} differs was emitted"
+                );
+            }
+            KC_DECODED.with(|d| d.set(true));
+            KC_ENTRY_FLIP.with(|f| f.set(3));
+            let flipped = plan.kc_bodies();
+            KC_ENTRY_FLIP.with(|f| f.set(0));
+            KC_DECODED.with(|d| d.set(false));
+            assert!(
+                flipped.as_ref() != Ok(&new),
+                "a K / C body ignores its key's commit label"
+            );
+        }
+        classes.extend(old.iter().map(|body| body.0));
+        assert_eq!(old.len(), new.len(), "the same admitted groups");
+        for (a, b) in old.iter().zip(&new) {
+            assert!(
+                a.1 == b.1 && a.3 == b.3,
+                "a {} body's arena words or scope marks differ from its pre-port emission",
+                a.0
+            );
+            assert!(
+                a.2 == b.2,
+                "a {} body's instructions differ from its pre-port emission ({} vs {}; first at {:?})",
+                a.0,
+                a.2.len(),
+                b.2.len(),
+                a.2.iter().zip(&b.2).position(|(x, y)| x != y)
+            );
+        }
+    }
+    assert!(
+        classes.contains(&'K') && classes.contains(&'C'),
+        "an admitted K and C body each: {classes:?}"
+    );
+}
+
+/// ★ The classifier's cached digests are the computed ones (kcsound item 3): on the hand-built
+/// default plan derived and classified under its release shape table, every local split whose
+/// buses are its release entries' names its source ([`super::whir_block::ClassSrc`]), and every
+/// admitted K / C group's key and literal lanes, taken twice with the caches (the second from
+/// them), are the ones taken with every digest computed (`KC_CACHE_OFF`): the class buses' (tag
+/// 7), the own buses' (8), the DAGs' (12) and the fixed rows' (13). A group with an instance-kind
+/// table (the C group's CPU tables, held by the release table) names no source.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_cached_keys_are_the_computed_ones() {
+    use super::whir_block::KC_CACHE_OFF;
+    use super::whir_block::s2::SHAPES;
+    let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let table = super::whir_block::lean_plan::release_table(elf).expect("the release table");
+    SHAPES.with(|s| s.set(Some(table)));
+    let plan = kc_fixture_plan();
+    let (sources, instances) = plan.kc_class_sources();
+    let calls = |off: bool| {
+        KC_CACHE_OFF.with(|c| c.set(off));
+        let calls = plan.kc_calls();
+        KC_CACHE_OFF.with(|c| c.set(false));
+        calls.expect("the closed block classifies")
+    };
+    let (computed, first, second) = (calls(true), calls(false), calls(false));
+    SHAPES.with(|s| s.set(None));
+    assert!(
+        sources.iter().any(|&(_, src)| src),
+        "no local split names its source: {sources:?}"
+    );
+    // An instance kind's bus is its block's: a group with one, its shape held, names no source.
+    assert!(
+        !instances.is_empty(),
+        "a group with a held instance-kind table"
+    );
+    for (g, src) in &instances {
+        assert!(
+            src.is_none(),
+            "group {g} (an instance kind) names a source: {src:?}"
+        );
+    }
+    assert!(!computed.is_empty(), "an admitted K / C group");
+    for taken in [&first, &second] {
+        assert_eq!(taken.len(), computed.len(), "the same admitted groups");
+        for (a, b) in taken.iter().zip(&computed) {
+            assert!(
+                a.0 == b.0 && a.1 == b.1,
+                "group {}: a cached key differs",
+                a.0
+            );
+            assert!(a.2 == b.2, "group {}: cached literal lanes differ", a.0);
+        }
+    }
+}
+
+/// ★ The K / C body's inputs from the format and the frame are in its key (key tag 11): for every
+/// admitted K / C group of the hand-built default plans' closed blocks the key's last section
+/// ([`super::kc_shape::KcShape::config_section`]) is [`super::whir_block::kc::put_config_in`] of the
+/// group's [`super::whir_block::KcConfigIn`], the one the K / C arm reads, and decodes back to it
+/// ([`super::whir_block::kc::decode_config_in`]); the encoding separates a change of any field.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_key_holds_the_body_config() {
+    use super::kc_shape::{KC_SHAPE_DOMAIN, KeyW};
+    use super::whir_block::kc::{decode_config_in, decode_head, put_config_in};
+    use super::whir_block::{KcConfigIn, kc_config_variants, words_tests};
+    let enc = |c: &KcConfigIn| {
+        let mut w = KeyW::new();
+        w.tag(11);
+        put_config_in(&mut w, c);
+        w.finish().as_bytes()[KC_SHAPE_DOMAIN.len()..].to_vec()
+    };
+    let mut seen = 0;
+    for plan in [
+        kc_fixture_plan(),
+        words_tests::default_level_1_fixture_plan(),
+    ] {
+        for (g, key) in plan.kc_keys().expect("the closed block classifies") {
+            let config = plan.kc_config_in(g).expect("a batched argue");
+            let tail = enc(&config);
+            let section = key.config_section().expect("a config section");
+            assert_eq!(
+                section, tail,
+                "group {g}: its key's last section is not its body's config inputs"
+            );
+            // The section decodes to the same inputs (the encoding is canonical, so equal bytes).
+            let decoded = decode_config_in(section).expect("the section decodes");
+            assert_eq!(
+                enc(&decoded),
+                tail,
+                "group {g}: decode is not encode's inverse"
+            );
+            assert_eq!(decoded.chain, config.chain);
+            // The head (tags 1-6) decodes to the arm's layout, counts and table count.
+            let head = decode_head(key.as_bytes()).expect("the head decodes");
+            let (layout, dw, cap, tables) = plan.kc_head_expect(g);
+            assert_eq!(head.layout.placements(), layout.placements());
+            assert_eq!(head.layout.num_polys(), layout.num_polys());
+            assert_eq!(head.layout.n_stack(), layout.n_stack());
+            assert_eq!((head.digest_words, head.ladder_cap), (dw, cap));
+            assert_eq!(head.tables.len(), tables);
+            assert!(
+                decode_head(&key.as_bytes()[..64]).is_none(),
+                "a cut head decodes"
+            );
+            // A malformed section is refused: cut short, or with a byte too many.
+            assert!(decode_config_in(&section[..section.len() - 1]).is_none());
+            assert!(decode_config_in(&[section, &[0]].concat()).is_none());
+            let variants = kc_config_variants(&config);
+            assert_eq!(variants.len(), 20);
+            for (name, v) in variants {
+                assert_ne!(
+                    enc(&v),
+                    tail,
+                    "group {g}: a change of `{name}` leaves the key"
+                );
+            }
+            seen += 1;
+        }
+    }
+    assert!(seen >= 2, "admitted K / C groups: {seen}");
+    // A head whose layout its columns' heights do not rebuild is refused.
+    let head = |offset: usize| {
+        let mut w = KeyW::new();
+        w.tag(1);
+        w.tag(b'K');
+        w.tag(2);
+        for byte in [0, 1, 1, 1, 0, 0] {
+            w.tag(byte);
+        }
+        w.tag(3);
+        w.bool(false);
+        w.tag(4);
+        w.usize(0);
+        w.tag(5);
+        for x in [4, 1, 2, 0, 0, 3, 4, 0, offset, 3, 4] {
+            w.usize(x);
+        }
+        w.tag(6);
+        for x in [1, 1, 2] {
+            w.usize(x);
+        }
+        w.opt_usize(None);
+        w.tag(7);
+        w.finish()
+    };
+    assert!(decode_head(head(8).as_bytes()).is_some());
+    assert!(decode_head(head(9).as_bytes()).is_none());
+}
+
+/// ★ Each table's constraint DAG, as the body reads it, is in its group's key (tag 12, a digest):
+/// for every admitted K / C group of the hand-built default plans' closed blocks the key holds each
+/// table's [`super::whir_block::kc::table_in_digest`]; and the digest separates a change of one
+/// step, one root, one selector tail or one factor.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_key_holds_the_table_irs() {
+    use kc_body::air::Step;
+    use kc_body::argue::{Source, TableIn};
+
+    use super::whir_block::kc::table_in_digest;
+    use super::whir_block::{KC_DECODED, KC_IR_FLIP, words_tests};
+    use crate::tables::types::FEE;
+
+    #[derive(Clone)]
+    struct Fake {
+        steps: Vec<Step<FEE>>,
+        roots: Vec<(u32, Option<usize>)>,
+        selectors: Vec<usize>,
+        kinds: Vec<Option<Source>>,
+    }
+    impl TableIn<FEE> for Fake {
+        fn num_vars(&self) -> usize {
+            4
+        }
+        fn num_columns(&self) -> usize {
+            2
+        }
+        fn steps(&self) -> impl ExactSizeIterator<Item = Step<FEE>> {
+            self.steps.clone().into_iter()
+        }
+        fn roots(&self) -> impl ExactSizeIterator<Item = (u32, Option<usize>)> {
+            self.roots.clone().into_iter()
+        }
+        fn selectors(&self) -> impl ExactSizeIterator<Item = usize> {
+            self.selectors.clone().into_iter()
+        }
+        fn kinds(&self) -> impl ExactSizeIterator<Item = Option<Source>> + Clone {
+            self.kinds.clone().into_iter()
+        }
+    }
+    let base = Fake {
+        steps: vec![
+            Step::Var(0),
+            Step::Fixed(kc_body::ConstUse::Pool(FEE::from(3u64))),
+            Step::Mul(0, 1),
+            Step::Neg(2),
+        ],
+        roots: vec![(3, Some(0))],
+        selectors: vec![1],
+        kinds: vec![
+            Some(Source {
+                column: 0,
+                offset: 0,
+            }),
+            None,
+        ],
+    };
+    let d = table_in_digest(&base);
+    let mut variants = Vec::new();
+    let mut v = base.clone();
+    v.steps[1] = Step::Fixed(kc_body::ConstUse::Pool(FEE::from(4u64)));
+    variants.push(("constant", v));
+    let mut v = base.clone();
+    v.steps[2] = Step::Add(0, 1);
+    variants.push(("op", v));
+    let mut v = base.clone();
+    v.roots[0].1 = None;
+    variants.push(("root selector", v));
+    let mut v = base.clone();
+    v.selectors[0] = 2;
+    variants.push(("selector tail", v));
+    let mut v = base.clone();
+    v.kinds[0] = Some(Source {
+        column: 0,
+        offset: 1,
+    });
+    variants.push(("factor offset", v));
+    for (name, v) in variants {
+        assert_ne!(
+            table_in_digest(&v),
+            d,
+            "a change of the {name} leaves the digest"
+        );
+    }
+    let mut seen = 0;
+    for plan in [
+        kc_fixture_plan(),
+        words_tests::default_level_1_fixture_plan(),
+    ] {
+        for (g, key, digests) in plan
+            .kc_keys_with_irs()
+            .expect("the closed block classifies")
+        {
+            for d in digests {
+                assert!(
+                    key.as_bytes().windows(32).any(|w| w == d),
+                    "group {g}: a table's DAG digest is not in its key"
+                );
+            }
+            seen += 1;
+        }
+    }
+    // The arm on its decoded key refuses a table whose DAG differs from its keyed digest.
+    let plan = kc_fixture_plan();
+    KC_DECODED.with(|d| d.set(true));
+    KC_IR_FLIP.with(|f| f.set(true));
+    let refused = plan.kc_bodies();
+    KC_IR_FLIP.with(|f| f.set(false));
+    KC_DECODED.with(|d| d.set(false));
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("differs from its key's digest")),
+        "a table off its keyed DAG digest was taken: {:?}",
+        refused.map(|b| b.len())
+    );
+    assert!(seen >= 2, "admitted K / C groups: {seen}");
+}
+
+/// ★ A K / C body leaves no pooled request to the pool (item 3(b)): for every admitted K / C group
+/// of the hand-built default plans' closed blocks (a closed pool, as the admission requires) the
+/// body asks every bus id, DAG constant and opening constant as a decided row (`Release` /
+/// `Fresh`, the builder asserting each), none as `Pool`; the rows it takes are its key's tag-13
+/// section ([`super::kc_shape::KcShape::rows_section`]) and decode back from it (a malformed
+/// section is refused); and a body on one flipped row is refused.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_bodies_take_their_keys_pool_rows() {
+    use super::kc_shape::{KC_SHAPE_DOMAIN, KeyW};
+    use super::whir_block::kc::{decode_rows, put_rows};
+    use super::whir_block::{KC_PROLOGUE_DROP, KC_ROW_FLIP, KC_ROWS_TAKEN, KcRows, words_tests};
+    let enc = |r: &KcRows| {
+        let mut w = KeyW::new();
+        w.tag(13);
+        put_rows(&mut w, r);
+        w.finish().as_bytes()[KC_SHAPE_DOMAIN.len()..].to_vec()
+    };
+    let (mut seen, mut decided, mut release) = (0, 0u64, 0u64);
+    for plan in [
+        kc_fixture_plan(),
+        words_tests::default_level_1_fixture_plan(),
+    ] {
+        for (g, class, asks) in plan.kc_body_asks().expect("the closed block emits") {
+            println!(
+                "KC ASKS group {g} {class}: pool / release / fresh / code held / code lacked / code keyed {asks:?}"
+            );
+            assert_eq!(
+                asks[0], 0,
+                "group {g}: a {class} body left a request to the pool"
+            );
+            assert_eq!(
+                (asks[4], asks[5]),
+                (0, asks[3]),
+                "group {g}: a {class} body's code constants are not all its key's prologue rows"
+            );
+            decided += asks[1] + asks[2] + asks[5];
+            release += asks[1];
+        }
+        KC_ROWS_TAKEN.with(|t| t.borrow_mut().clear());
+        let bodies = plan.kc_bodies().expect("the closed block emits");
+        let taken = KC_ROWS_TAKEN.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        let keys = plan.kc_keys().expect("the closed block classifies");
+        assert_eq!(keys.len(), bodies.len(), "a key per admitted body");
+        assert_eq!(taken.len(), keys.len(), "every admitted body takes rows");
+        for ((g, key), (tg, rows)) in keys.iter().zip(&taken) {
+            assert_eq!(g, tg, "the same group");
+            let section = key.rows_section().expect("a rows section");
+            assert_eq!(
+                section,
+                enc(rows),
+                "group {g}: its key's rows are not the ones its body took"
+            );
+            assert_eq!(
+                decode_rows(section).as_ref(),
+                Some(rows),
+                "group {g}: the rows do not decode back"
+            );
+            assert!(decode_rows(&section[..section.len() - 1]).is_none());
+            assert!(decode_rows(&[section, &[0]].concat()).is_none());
+            // The first table's fixed-rows digest (after the tag, the table count and the digest's
+            // length), one bit off: a digest no classifier took names no rows.
+            let mut unknown = section.to_vec();
+            unknown[1 + 8 + 8] ^= 1;
+            assert!(
+                decode_rows(&unknown).is_none(),
+                "group {g}: an unknown fixed-rows digest decoded"
+            );
+            assert!(
+                rows.fixed.iter().flatten().next().is_some(),
+                "group {g}: no DAG constant"
+            );
+            assert_eq!(rows.admit(), Ok(()), "group {g}: admitted rows");
+            let mut fresh = rows.clone();
+            fresh.codes[0].1 = None;
+            assert!(fresh.admit().is_err(), "group {g}: a fresh code admitted");
+            let mut fresh = rows.clone();
+            *fresh
+                .own
+                .iter_mut()
+                .flatten()
+                .next()
+                .expect("an own bus id") = None;
+            assert!(fresh.admit().is_err(), "group {g}: a fresh bus id admitted");
+            seen += 1;
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        KC_ROW_FLIP.with(|f| f.set(true));
+        let flipped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan.kc_bodies()));
+        KC_ROW_FLIP.with(|f| f.set(false));
+        assert!(
+            !matches!(flipped, Ok(Ok(_))),
+            "a K / C body on a flipped row was emitted"
+        );
+        // A code constant's row off the pool's: the body is refused.
+        KC_PROLOGUE_DROP.with(|d| d.set(3));
+        let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan.kc_bodies()));
+        KC_PROLOGUE_DROP.with(|d| d.set(0));
+        assert!(
+            !matches!(moved, Ok(Ok(_))),
+            "a K / C body on a moved code row was emitted"
+        );
+        // A prologue lacking one code constant or one bus id: no group is replay-eligible, and
+        // each body takes today's emission (its requests the pool's).
+        for drop in [1u8, 2] {
+            KC_PROLOGUE_DROP.with(|d| d.set(drop));
+            let keys = plan.kc_keys();
+            let asks = plan.kc_body_asks();
+            KC_PROLOGUE_DROP.with(|d| d.set(0));
+            assert!(
+                keys.expect("the closed block classifies").is_empty(),
+                "drop {drop}: a group admitted over a prologue lacking its constant"
+            );
+            for (g, class, asks) in asks.expect("the closed block emits") {
+                assert!(
+                    asks[0] > 0 && asks[1] + asks[2] + asks[5] == 0,
+                    "drop {drop}: group {g} {class} took decided rows: {asks:?}"
+                );
+            }
+        }
+    }
+    assert!(seen >= 2, "admitted K / C groups: {seen}");
+    assert!(
+        decided > 0 && release > 0,
+        "decided requests {decided}, release rows {release}"
+    );
+}
+
+/// kcsound9: every code constant a K / C body can take is a release constant, so the admission's
+/// prologue fact ([`super::whir_block::KcRows::admit`]) holds on every closed block whose prologue
+/// is the release's.
+#[test]
+fn kc_code_catalog_is_released() {
+    use super::kc_adapter::{canonical, kc_code_catalog};
+    let release: std::collections::HashSet<[u64; 4]> = super::l1_release::release_words()
+        .into_iter()
+        .map(canonical)
+        .collect();
+    let catalog = kc_code_catalog();
+    assert!(catalog.len() >= 16, "the catalog: {}", catalog.len());
+    assert!(
+        catalog.windows(2).all(|w| w[0] < w[1]),
+        "ascending, distinct"
+    );
+    for w in catalog {
+        assert!(
+            release.contains(w),
+            "a code constant {w:?} is not a release constant"
+        );
+    }
+}
+
+/// kcsound9: the K / C key's prologue (tag 10) as the decoded arm reads it, from the builder's
+/// closed pool, is the harness's: the release constants' digest in program order.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[test]
+fn kc_key_prologue_is_the_closed_pool() {
+    use super::builder::census_hook as hook;
+    use super::designb_host::sched2::{prologue_digest, prologue_digest_of};
+    let plan = kc_fixture_plan();
+    let mut b = plan.closed_block_builder();
+    let mut at = 0u32;
+    hook::ON.with(|x| x.set(true));
+    hook::N.with(|n| n.set(0));
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    let front = plan.s2_emit_front_of(super::whir_block::PartsOf::Closed, &mut b, &mut at);
+    hook::ON.with(|x| x.set(false));
+    let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    front.expect("the front emits");
+    let piece = b.seal();
+    let end = marks
+        .iter()
+        .find(|m| m.1 == "release_end")
+        .map(|m| m.0)
+        .expect("the release prologue's end");
+    let pool = b.closed_prologue().expect("a closed pool");
+    assert!(pool.len() >= 500, "the release prologue: {}", pool.len());
+    assert_eq!(
+        prologue_digest_of(&pool),
+        prologue_digest(&piece.instrs[..end]),
+        "the closed pool is not the release prologue"
+    );
 }

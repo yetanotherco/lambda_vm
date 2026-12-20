@@ -310,6 +310,31 @@ pub struct LfmBuilder {
     /// Rule 2 of the closed level 1 ([`Self::close_pool`]): past the release constants, a
     /// constant the pool lacks is a fresh row (a literal slot), never interned.
     pool_closed: bool,
+    /// While an admitted K / C body runs: each code constant's canonical word and its row as the
+    /// body's key decides it ([`Self::set_kc_codes`], each checked against the pool there); the
+    /// body's code requests read these, none the pool.
+    kc_codes: Option<KcCodes>,
+    /// The closed pool by address ([`Self::close_pool`]): the canonical word at each address from
+    /// `closed_lo` on ([`NO_WORD`] where none), so [`Self::release_row`] checks a decided row by
+    /// address. Empty when the pool is sparse; dropped on any pool change after the close.
+    closed_words: Vec<[u64; 4]>,
+    closed_lo: u64,
+    /// [`Self::closed_pool_digest`] of the index as [`Self::index_closed_pool`] built it (read only
+    /// while the index is held).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    closed_digest: [u8; 32],
+}
+
+/// A slot of [`LfmBuilder::closed_words`] that holds no word: no canonical lane reaches `u64::MAX`.
+const NO_WORD: [u64; 4] = [u64::MAX; 4];
+
+/// An admitted K / C body's code rows ([`LfmBuilder::set_kc_codes`]): by word, and the rows of
+/// zero and one (most code requests) apart, read without a lookup.
+#[derive(Default)]
+struct KcCodes {
+    rows: WordMap<[u64; 4], u64>,
+    zero: Option<u64>,
+    one: Option<u64>,
 }
 
 /// Census: one constant request, its caller, its canonical word and whether it made a row.
@@ -574,6 +599,7 @@ impl LfmBuilder {
         not(feature = "blake2b-320")
     ))]
     pub(crate) fn take_const_pool(&mut self) -> WordMap<[u64; 4], Addr> {
+        self.closed_words = Vec::new();
         core::mem::take(&mut self.const_pool)
     }
 
@@ -585,6 +611,7 @@ impl LfmBuilder {
         not(feature = "blake2b-320")
     ))]
     pub(crate) fn set_const_pool(&mut self, pool: WordMap<[u64; 4], Addr>) {
+        self.closed_words = Vec::new();
         self.const_pool = pool;
     }
 
@@ -693,6 +720,7 @@ impl LfmBuilder {
                 ));
             }
             self.const_addrs.insert(addr);
+            self.closed_words = Vec::new();
             if self.const_pool.insert(value, Addr(addr)).is_some() {
                 return Err(format!("the constant at {addr} is in the pool twice"));
             }
@@ -719,6 +747,11 @@ impl LfmBuilder {
         addr
     }
 
+    /// Called for every operand of every emitted instruction (about 44M calls in one block's
+    /// verify): kept inline at every call site. When it is left to LLVM, growth elsewhere in the
+    /// crate can flip it to an out-of-line call (each call then pays the call and the strip check
+    /// apart), which cost about 20 ms a block at one thread (MEASURED, 12-19).
+    #[inline(always)]
     fn read(&mut self, addr: Addr) {
         #[cfg(any(test, feature = "canon-tiers"))]
         if census_hook::strip() {
@@ -766,6 +799,103 @@ impl LfmBuilder {
         out
     }
 
+    /// The K / C key's tag 10, decoded (tests and the walk's shadow mode): the closed pool as
+    /// `(address, canonical word)`, by address: the release prologue every pooled request of a
+    /// K / C body resolves against.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn closed_prologue(&self) -> Option<Vec<(u64, [u64; 4])>> {
+        self.pool_closed.then(|| {
+            let mut entries: Vec<(u64, [u64; 4])> =
+                self.const_pool.iter().map(|(k, a)| (a.0, *k)).collect();
+            entries.sort_unstable();
+            entries
+        })
+    }
+
+    /// Set the code constants' rows an admitted K / C body takes ([`Self::kc_codes`]; `None`
+    /// outside such a body). Each decided row is checked to be the pool's row of its word here,
+    /// once per word (the pool does not change while closed, and the body finds a code's row by
+    /// its word, so this is the per-request check of [`Self::release_row`] taken once); a row the
+    /// pool contradicts is an internal error, never an accepted program.
+    pub(crate) fn set_kc_codes(&mut self, rows: Option<&[([u64; 4], u64)]>) {
+        self.kc_codes = rows.map(|rows| {
+            assert!(self.pool_closed, "code rows over an open pool");
+            let rows: WordMap<[u64; 4], u64> = rows
+                .iter()
+                .map(|&(word, row)| {
+                    assert_eq!(
+                        self.const_pool.get(&word),
+                        Some(&Addr(row)),
+                        "a code constant's decided row is not the pool's"
+                    );
+                    (word, row)
+                })
+                .collect();
+            KcCodes {
+                zero: rows.get(&[0; 4]).copied(),
+                one: rows.get(&[1, 0, 0, 0]).copied(),
+                rows,
+            }
+        });
+    }
+
+    /// The decided row of the code constant `value` inside an admitted K / C body (`None`
+    /// outside one): its key's row ([`Self::set_kc_codes`]), read as the pool hit it is. A code
+    /// constant the key's table lacks is an internal error there: the admission held every code
+    /// word in the closed prologue, so the body cannot fall back to the pool.
+    #[track_caller]
+    pub(crate) fn kc_code(&mut self, value: LfmWord) -> Option<Addr> {
+        let rows = self.kc_codes.as_ref()?;
+        #[cfg(test)]
+        census_hook::lit_site(std::panic::Location::caller(), 0);
+        let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
+        let held = match key {
+            [0, 0, 0, 0] => rows.zero,
+            [1, 0, 0, 0] => rows.one,
+            _ => None,
+        };
+        let row = held
+            .or_else(|| rows.rows.get(&key).copied())
+            .unwrap_or_else(|| {
+                panic!("a code constant {key:?} outside its key's table");
+            });
+        #[cfg(test)]
+        const_log(key, false);
+        #[cfg(test)]
+        census_hook::branch("pool", true);
+        Some(Addr(row))
+    }
+
+    /// A K / C body's decided release row ([`kc_body::ConstUse::Release`]): `addr`, checked to be
+    /// the pool's row of `value` (a mismatch is an internal error, never an accepted program; a
+    /// lacked value makes no fresh row here). Only over a closed pool. The census sees the request
+    /// as the pool hit it is.
+    #[track_caller]
+    pub(crate) fn release_row(&mut self, addr: u64, value: LfmWord) -> Addr {
+        #[cfg(test)]
+        census_hook::lit_site(std::panic::Location::caller(), 0);
+        let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
+        assert!(self.pool_closed, "a release row over an open pool");
+        // The pool holds `key` at `addr` exactly when the closed pool's word at `addr` is `key`
+        // (one word an address, the index taken from the pool unchanged since).
+        let held = match addr
+            .checked_sub(self.closed_lo)
+            .and_then(|k| self.closed_words.get(k as usize))
+        {
+            Some(word) => *word == key,
+            None => self.const_pool.get(&key) == Some(&Addr(addr)),
+        };
+        assert!(
+            held,
+            "a pooled request resolved off its decision (release row)"
+        );
+        #[cfg(test)]
+        const_log(key, false);
+        #[cfg(test)]
+        census_hook::branch("pool", true);
+        Addr(addr)
+    }
+
     #[track_caller]
     pub fn felt_const(&mut self, v: FE) -> Felt {
         Felt(self.word_const(base_word(v)))
@@ -804,6 +934,20 @@ impl LfmBuilder {
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn pool_lookup(&self, key: &[u64; 4]) -> Option<u64> {
         self.const_pool.get(key).map(|a| a.0)
+    }
+
+    /// A K / C body's pooled request of `value`, decided before the body runs
+    /// ([`kc_body::ConstUse`]): under a closed pool `Some(Some(row))` when the pool holds the word
+    /// (its row) and `Some(None)` when it lacks it (a fresh row, rule 2), whatever was asked
+    /// before; `None` under an open pool, where a request's row depends on the requests before it
+    /// and nothing is decided ahead (such a group is not replay-eligible and keeps the pool's own
+    /// resolution).
+    pub(crate) fn closed_row(&self, value: LfmWord) -> Option<Option<u64>> {
+        self.pool_closed.then(|| {
+            let key: [u64; 4] =
+                core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
+            self.const_pool.get(&key).map(|a| a.0)
+        })
     }
 
     /// The settings a body reads back from the builder, into a K / C key: the wrap hash, the
@@ -905,6 +1049,62 @@ impl LfmBuilder {
     pub(crate) fn close_pool(&mut self) {
         assert!(self.uniform, "a closed pool is the uniform literal form's");
         self.pool_closed = true;
+        self.index_closed_pool();
+    }
+
+    /// The closed pool's identity while it is indexed ([`Self::closed_words`]): BLAKE3 of its
+    /// first address and its word at every address from there (the whole pool, word by address);
+    /// `None` without an index (an open pool, a sparse one, or one changed after the close).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn closed_pool_digest(&self) -> Option<[u8; 32]> {
+        (self.pool_closed && !self.closed_words.is_empty()).then_some(self.closed_digest)
+    }
+
+    /// The index's digest ([`Self::closed_pool_digest`]): BLAKE3 of its first address, its length
+    /// and its word at every address, taken once when the index is built.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    fn closed_index_digest(lo: u64, words: &[[u64; 4]]) -> [u8; 32] {
+        let mut bytes = Vec::with_capacity(24 + 32 * words.len());
+        bytes.extend_from_slice(b"KCPOOL01");
+        bytes.extend_from_slice(&lo.to_le_bytes());
+        bytes.extend_from_slice(&(words.len() as u64).to_le_bytes());
+        for word in words {
+            for lane in word {
+                bytes.extend_from_slice(&lane.to_le_bytes());
+            }
+        }
+        *blake3::hash(&bytes).as_bytes()
+    }
+
+    /// [`Self::closed_words`] from the pool: every word at its address, when the addresses are
+    /// dense and each holds one word; else empty (every check then reads the pool).
+    fn index_closed_pool(&mut self) {
+        self.closed_words = Vec::new();
+        self.closed_lo = 0;
+        let (Some(lo), Some(hi)) = (
+            self.const_pool.values().map(|a| a.0).min(),
+            self.const_pool.values().map(|a| a.0).max(),
+        ) else {
+            return;
+        };
+        let span = hi - lo + 1;
+        if span > 4 * self.const_pool.len() as u64 + 64 {
+            return;
+        }
+        let mut words = vec![NO_WORD; span as usize];
+        for (word, addr) in &self.const_pool {
+            let slot = &mut words[(addr.0 - lo) as usize];
+            if *slot != NO_WORD {
+                return;
+            }
+            *slot = *word;
+        }
+        #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+        {
+            self.closed_digest = Self::closed_index_digest(lo, &words);
+        }
+        self.closed_words = words;
+        self.closed_lo = lo;
     }
 
     /// A per-instance digest word (a statement id word): a fresh row under
@@ -1744,7 +1944,7 @@ pub(crate) mod census_hook {
     /// kcreplay: the commit label as its bytes are absorbed (the plan's, or a test override).
     #[inline(always)]
     pub(crate) fn absorbed_label(label: u64) -> u64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "canon-tiers"))]
         if let Some(v) = OVR_LABEL.with(|o| o.get()) {
             return v;
         }
@@ -1754,7 +1954,7 @@ pub(crate) mod census_hook {
     /// override).
     #[inline(always)]
     pub(crate) fn absorbed_fork(g: u64) -> u64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "canon-tiers"))]
         if let Some(v) = OVR_FORK.with(|o| o.get()) {
             return v;
         }
@@ -1813,12 +2013,16 @@ pub(crate) mod census_hook {
         pub(crate) static STRIPPED: Cell<usize> = const { Cell::new(0) };
         /// Schedule v2: while set, a stripped builder appends each literal row's four lanes.
         pub(crate) static CAPTURE: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
-        /// kcreplay (test only): the value the commit label's / the fork index's absorbed bytes
-        /// take instead of the plan's, to locate each literal's bytes at release.
-        #[cfg(test)]
+        /// The value the commit label's / the fork index's absorbed bytes take instead of the
+        /// plan's, to locate each literal's bytes at release (tests, and the K / C bundle's
+        /// generation, `kc_bundle::collect_record`; set by code only, never by a proof or env).
         pub(crate) static OVR_LABEL: Cell<Option<u64>> = const { Cell::new(None) };
-        #[cfg(test)]
         pub(crate) static OVR_FORK: Cell<Option<u64>> = const { Cell::new(None) };
+        /// While set, the K / C decoded arm's buses (the group's own and its class buses) take
+        /// every affine coefficient and constant as its marker (`kc_shape::marked_bus`), to
+        /// locate each literal lane's affine source at release (the K / C bundle's generation;
+        /// set by code only, never by a proof or env).
+        pub(crate) static OVR_AFF: Cell<bool> = const { Cell::new(false) };
         /// kcreplay (test only): `(base, add)`: a CPU table whose timestamp base is `base` takes
         /// `base + add` when its interactions are built.
         #[cfg(test)]
@@ -2431,6 +2635,12 @@ pub(crate) mod census_hook {
                 }
             }
             self.label_cache[slot] = (label.as_ptr() as usize, label.len(), id);
+        }
+
+        /// The reads so far that no rule names (`UNDECLARED`, by absolute address); the K / C
+        /// generation refuses a record whose stream has any (review R-KCREPLAY-RO F2).
+        pub(crate) fn undeclared(&self) -> u64 {
+            self.undeclared
         }
 
         /// The digest, with the part's instruction and address counts and bus outputs (own

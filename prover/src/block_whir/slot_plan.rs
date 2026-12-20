@@ -1312,6 +1312,20 @@ pub(crate) fn frame_classes(frame: &crate::block_whir::BlockFrame) -> Vec<Option
         .collect()
 }
 
+/// [`frame_classes`]' entry of group `g` alone (`None` past the frame's groups), without the
+/// other groups' tables.
+pub(crate) fn frame_class(frame: &crate::block_whir::BlockFrame, g: usize) -> Option<char> {
+    let at: usize = frame.sizes.get(..g)?.iter().sum();
+    let size = *frame.sizes.get(g)?;
+    let layout = frame.stack_layouts.get(g)?;
+    let refs = frame.airs.air_refs();
+    let tables: Vec<(String, usize)> = frame.order[at..at + size]
+        .iter()
+        .map(|&air| (kind_of(refs[air].name()), frame.shapes[air].1))
+        .collect();
+    class_of(&tables, layout.num_polys())
+}
+
 /// Each statement group's commit-time label, the verifier's own: its class from its tables, its rank
 /// among the earlier groups of that class in statement order.
 /// With a pair's split record the labels are [`split_labels`]'; a split it refuses gives today's

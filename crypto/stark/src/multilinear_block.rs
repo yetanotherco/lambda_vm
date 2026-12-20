@@ -766,13 +766,31 @@ impl GroupLabels {
 /// root is read under, so no root is read under another code with the same
 /// point. The in-guest leaf absorbs the same bytes as program constants.
 pub fn commit_ood_prefix(label: usize, layout: &StackedLayout, config: &ChainConfig) -> Vec<u8> {
+    commit_ood_prefix_of(
+        label,
+        layout.n_stack(),
+        layout.num_polys(),
+        config.log_blowup,
+        config.fold_word(),
+    )
+}
+
+/// [`commit_ood_prefix`] from the words it reads: the label, the stack's variables and polynomial
+/// count, `log_blowup` and the fold word.
+pub fn commit_ood_prefix_of(
+    label: usize,
+    n_stack: usize,
+    num_polys: usize,
+    log_blowup: usize,
+    fold_word: u64,
+) -> Vec<u8> {
     let mut bytes = COMMIT_OOD_LABEL.to_vec();
     for word in [
         label as u64,
-        layout.n_stack() as u64,
-        layout.num_polys() as u64,
-        config.log_blowup as u64,
-        config.fold_word(),
+        n_stack as u64,
+        num_polys as u64,
+        log_blowup as u64,
+        fold_word,
     ] {
         bytes.extend_from_slice(&word.to_le_bytes());
     }

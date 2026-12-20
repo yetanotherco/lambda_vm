@@ -186,6 +186,10 @@ pub fn emit_shift_weight<B: KcBuild>(
 /// it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// A stacked opening's chain, by its run's first polynomial.
+    Chain {
+        poly: usize,
+    },
     RootCaps,
     Sumcheck {
         round: usize,

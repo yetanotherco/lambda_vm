@@ -1384,6 +1384,7 @@ mod tests {
                 lean: false,
                 disk: Disk::None,
                 capture: macros.is_some(),
+                kc: Default::default(),
             };
             use super::super::super::super::whir_block::s2::SHAPES;
             SHAPES.with(|s| s.set(Some(table)));
