@@ -198,9 +198,9 @@ impl Prep {
         for c in &g.calls {
             let t = &c.info.prep;
             for x in 0..NUM_CHIPS {
-                p.rows[x] += t.rows[x];
+                p.rows[x] += c.n as u64 * t.rows[x];
             }
-            p.leaves += t.leaves;
+            p.leaves += c.leaves();
             if seen.insert(c.info.digest) {
                 p.called.extend(t.bruns.iter().map(|b| b.0));
             }
@@ -402,8 +402,18 @@ impl<'a> PremWalk<'a> {
             for &(x, st, sp, n) in &i.prep.prem.progs {
                 push_prog(&mut self.progs, (x + c.a0, st, sp, n));
             }
+            // A run of hints: each writes the cell after the one before ([`super::stamp::hint_info`]
+            // holds a template to that: it writes its first address and reads nothing).
+            if c.n > 1 {
+                let more = c.n as u64 - 1;
+                push_prog(&mut self.progs, prog(self.end, 1, 1, more));
+                self.end = self
+                    .end
+                    .checked_add(more)
+                    .ok_or("a stamped call's writes overflow")?;
+            }
         }
-        self.leaf += i.prep.leaves as u32;
+        self.leaf += c.leaves() as u32;
         Ok(())
     }
 
@@ -1178,7 +1188,7 @@ impl V2 {
                                 l += run.count as usize;
                             }
                         }
-                        at += t.leaves;
+                        at += c.leaves();
                     }
                     let Some(run) = g.rec.runs.get(ri) else {
                         break;

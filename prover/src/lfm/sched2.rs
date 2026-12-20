@@ -1883,14 +1883,44 @@ fn record_group(
             recipes.push(r);
         }
         // A hint run's row stands for the run, each hint at the next cell.
-        let n = next
-            .next_if(|s| s.leaf == k)
-            .map_or(1, |s| stamps[s.stamp].leaves());
-        for b in std::iter::once(&mut rb).chain(&mut whole) {
+        let hints = next.next_if(|s| s.leaf == k);
+        let n = hints.map_or(1, |s| stamps[s.stamp].leaves());
+        // The run as one call of its leaf's template, joined to the run right before it.
+        let held = match (hints, &recipes[..]) {
+            (Some(_), &[Rc::Own(a0), Rc::B3(b3), Rc::B2(b2)]) => {
+                stamp::hint_info(body).map(|info| stamp::CallPart {
+                    info,
+                    run: rb.runs.len(),
+                    leaf,
+                    a0,
+                    b3,
+                    b2,
+                    ports: (0, 0),
+                    n,
+                })
+            }
+            _ => None,
+        };
+        let glue = held.is_none().then_some(&mut rb);
+        for b in glue.into_iter().chain(&mut whole) {
             b.push(body, &recipes);
             if n > 1 {
                 b.repeat(body, &mut recipes.clone(), n)?;
             }
+        }
+        if let Some(c) = held {
+            match calls.last_mut() {
+                Some(p)
+                    if std::ptr::eq(p.info, c.info)
+                        && (p.run, p.b3, p.b2) == (c.run, c.b3, c.b2)
+                        && p.leaf + p.n == c.leaf
+                        && p.a0 + p.n as u64 == c.a0 =>
+                {
+                    p.n += n
+                }
+                _ => calls.push(c),
+            }
+            rb.cut = true;
         }
         leaf += n;
     }
@@ -1952,15 +1982,17 @@ fn expand_group(g: &GroupPart, front_end: u64, calls: bool, out: &mut Flat) {
     for c in &g.calls {
         glue(c.run, out);
         let i = c.info;
-        expand_runs(
-            &i.rec.runs,
-            &i.rec.slots,
-            &mut 0,
-            (g.f + c.a0, g.b3 + c.b3, g.b2 + c.b2),
-            (g.ports_of(c), &[], 0),
-            front_end,
-            out,
-        );
+        for q in 0..c.n as u64 {
+            expand_runs(
+                &i.rec.runs,
+                &i.rec.slots,
+                &mut 0,
+                (g.f + c.a0 + q * i.rec.addrs, g.b3 + c.b3, g.b2 + c.b2),
+                (g.ports_of(c), &[], 0),
+                front_end,
+                out,
+            );
+        }
     }
     glue(g.rec.runs.len(), out);
 }
@@ -2538,7 +2570,7 @@ impl GroupPart {
 
     /// Its stamped calls' leaves.
     fn stamped_leaves(&self) -> usize {
-        self.calls.iter().map(|c| c.info.prep.leaves).sum()
+        self.calls.iter().map(stamp::CallPart::leaves).sum()
     }
 
     /// A stamped call's ports.

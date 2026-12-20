@@ -639,16 +639,21 @@ pub(crate) fn assemble(
         match c.tmpl {
             Some(ti) if c.run.is_some() => {
                 open = None;
-                let a = fl.off[c.lo] as usize;
-                let b = fl.off[c.lo + 1] as usize;
+                let (lanes, kinds) = match &c.stamp {
+                    Some(g) => (g.lanes.clone(), g.kinds.clone()),
+                    None => {
+                        let (a, b) = (fl.off[c.lo] as usize, fl.off[c.lo + 1] as usize);
+                        (fl.words[a..b].to_vec(), kinds4[a..b].to_vec())
+                    }
+                };
                 items.push(It {
                     tmpl: ti,
                     n: (c.hi - c.lo) as u32,
-                    lanes: fl.words[a..b].to_vec(),
+                    lanes,
                     delta: c.run.clone().unwrap(),
                     leaf0: leaf0 + c.lo,
                     per: 1,
-                    kinds: kinds4[a..b].to_vec(),
+                    kinds,
                     red: Vec::new(),
                 });
             }
@@ -804,8 +809,10 @@ impl V3 {
         held: &[usize],
         groups: &[GroupPart],
     ) -> Result<usize, String> {
-        // Per segment: its first leaf, its leaves, its flat and its first leaf there (none: held).
-        let mut segs: Vec<(usize, usize, Option<(&Flat, usize)>)> = Vec::with_capacity(parts.len());
+        // Per segment: its part, its first leaf, its leaves, its flat and its first leaf there
+        // (none: held).
+        type Seg<'f> = (usize, usize, usize, Option<(&'f Flat, usize)>);
+        let mut segs: Vec<Seg<'_>> = Vec::with_capacity(parts.len());
         let mut total = 0usize;
         for (pi, fl) in parts.iter().enumerate() {
             let h = held.get(pi).copied().unwrap_or(0);
@@ -813,7 +820,7 @@ impl V3 {
                 if fl.len() != 0 {
                     return Err(format!("layout v3: held part {pi} has leaves"));
                 }
-                segs.push((total, h, None));
+                segs.push((pi, total, h, None));
                 total += h;
                 continue;
             }
@@ -828,20 +835,20 @@ impl V3 {
                     .filter(|&l| l >= g0 && l <= fl.len())
                     .ok_or_else(|| format!("layout v3: part {pi}: a stamped call's place"))?;
                 if l > g0 {
-                    segs.push((total, l - g0, Some((fl, g0))));
+                    segs.push((pi, total, l - g0, Some((fl, g0))));
                     total += l - g0;
                     g0 = l;
                 }
-                let h = c.info.prep.leaves;
+                let h = c.leaves();
                 match segs.last_mut() {
-                    Some((_, n, None)) if shift > 0 => *n += h,
-                    _ => segs.push((total, h, None)),
+                    Some((_, _, n, None)) if shift > 0 => *n += h,
+                    _ => segs.push((pi, total, h, None)),
                 }
                 total += h;
                 shift += h;
             }
             if fl.len() > g0 {
-                segs.push((total, fl.len() - g0, Some((fl, g0))));
+                segs.push((pi, total, fl.len() - g0, Some((fl, g0))));
                 total += fl.len() - g0;
             }
         }
@@ -856,24 +863,26 @@ impl V3 {
                     it.leaf0
                 ));
             }
-            while si < segs.len() && at >= segs[si].0 + segs[si].1 {
-                si += 1;
-            }
-            let Some(&(start, len, fl)) = segs.get(si) else {
-                return Err(format!("layout v3: item {ii} runs past the leaves"));
-            };
             let nb = t.bodies.len();
             let span = it.n as usize * nb;
-            if at + span > start + len {
-                return Err(format!("layout v3: item {ii} runs past its part"));
-            }
-            let Some((fl, g0)) = fl else {
-                at += span;
-                continue;
-            };
-            for q in 0..it.n as usize {
-                for j in 0..nb {
-                    let l = g0 + at - start + q * nb + j;
+            let (mut k, mut part) = (0usize, None);
+            while k < span {
+                while segs.get(si).is_some_and(|g| at + k >= g.1 + g.2) {
+                    si += 1;
+                }
+                let Some(&(pi, start, len, fl)) = segs.get(si) else {
+                    return Err(format!("layout v3: item {ii} runs past the leaves"));
+                };
+                if *part.get_or_insert(pi) != pi {
+                    return Err(format!("layout v3: item {ii} runs past its part"));
+                }
+                let m = (span - k).min(start + len - (at + k));
+                let Some((fl, g0)) = fl else {
+                    k += m;
+                    continue;
+                };
+                for x in k..k + m {
+                    let (q, j, l) = (x / nb, x % nb, g0 + at + x - start);
                     let (body, words) = (fl.bodies[l], fl.words_of(l));
                     let (a, b) = (t.woff[j] as usize, t.woff[j + 1] as usize);
                     if body != t.bodies[j] || words.len() != b - a {
@@ -894,8 +903,9 @@ impl V3 {
                         }
                     }
                 }
+                checked += m;
+                k += m;
             }
-            checked += span;
             at += span;
         }
         if at != total {
@@ -1085,9 +1095,17 @@ pub(crate) fn l1_items_v3(
                 match hint {
                     Some((a, b)) if b == c.lo => hint = Some((a, c.hi)),
                     _ => {
-                        if let Some((a, b)) = hint.take() {
-                            let at = (a, b, shift);
-                            hint_items(fl, at, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
+                        if let Some(r) = hint.take() {
+                            let t = (&mut same_body, &mut v.tmpls);
+                            hint_items(
+                                fl,
+                                group,
+                                r,
+                                (&mut stamped, &mut shift),
+                                rom,
+                                t,
+                                &mut calls,
+                            )?;
                         }
                         glue(at, c.lo, shift, &mut calls);
                         hint = Some((c.lo, c.hi));
@@ -1096,9 +1114,9 @@ pub(crate) fn l1_items_v3(
                 at = c.hi;
                 continue;
             }
-            if let Some((a, b)) = hint.take() {
-                let at = (a, b, shift);
-                hint_items(fl, at, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
+            if let Some(r) = hint.take() {
+                let t = (&mut same_body, &mut v.tmpls);
+                hint_items(fl, group, r, (&mut stamped, &mut shift), rom, t, &mut calls)?;
             }
             glue(at, c.lo, shift, &mut calls);
             if let Some(s) = stamped.next_if(|s| s.leaf == c.lo) {
@@ -1106,7 +1124,7 @@ pub(crate) fn l1_items_v3(
                     s.info,
                     group.ok_or("layout v3: a stamped call of no group")?,
                 );
-                if c.hi - c.lo != i.prep.leaves || i.digest != c.key {
+                if c.hi - c.lo != i.prep.leaves || s.n != 1 || i.digest != c.key {
                     return Err(format!(
                         "layout v3: part {pi}: the cut's call at leaf {} is not the stamped one",
                         c.lo
@@ -1177,9 +1195,9 @@ pub(crate) fn l1_items_v3(
             });
             at = c.hi;
         }
-        if let Some((a, b)) = hint.take() {
-            let at = (a, b, shift);
-            hint_items(fl, at, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
+        if let Some(r) = hint.take() {
+            let t = (&mut same_body, &mut v.tmpls);
+            hint_items(fl, group, r, (&mut stamped, &mut shift), rom, t, &mut calls)?;
         }
         if stamped.next().is_some() {
             return Err(format!(
@@ -1287,17 +1305,79 @@ fn closed_fit(fl: &Flat, c: &super::kcclose::KcClosed) -> Option<Vec<(Vec<u64>, 
     Some(out)
 }
 
-/// A run of hint calls (leaves `lo..hi` of the group, `shift` stamped leaves before them) as items:
-/// one call per affine run of one body (template:
-/// the one leaf; its count and stride the run's).
-fn hint_items(
+/// A run of hint calls (leaves `lo..hi` of the group) as items: one call per affine run of one body
+/// (template: the one leaf; its count and stride the run's). `stamped` holds the group's held calls
+/// from there on and `shift` the held leaves before them: the run's held hints are taken from it.
+fn hint_items<'g>(
     fl: &Flat,
-    (lo, hi, shift): (usize, usize, usize),
+    group: Option<&GroupPart>,
+    (lo, hi): (usize, usize),
+    (stamped, shift): (
+        &mut std::iter::Peekable<std::slice::Iter<'g, super::stamp::CallPart>>,
+        &mut usize,
+    ),
     rom: RowsOf<'_>,
-    same_body: &mut HashMap<(Vec<u128>, Vec<u32>), usize>,
-    tmpls: &mut Vec<Tmpl>,
+    (same_body, tmpls): (&mut HashMap<(Vec<u128>, Vec<u32>), usize>, &mut Vec<Tmpl>),
     calls: &mut Vec<GCall>,
 ) -> Result<(), String> {
+    let mut held: Vec<&super::stamp::CallPart> = Vec::new();
+    while let Some(c) = stamped.next_if(|c| c.leaf < hi) {
+        if c.leaf < lo || c.leaf + c.leaves() > hi || c.info.prep.leaves != 1 {
+            return Err("layout v3: a held call across a hint run".into());
+        }
+        held.push(c);
+    }
+    let shift0 = *shift;
+    *shift += held.iter().map(|c| c.leaves()).sum::<usize>();
+    if let Some(g) = group.filter(|_| !held.is_empty()) {
+        // Each leaf a piece of the run: the held runs, and the leaves between them one by one.
+        let mut per: Vec<(u128, u32, Vec<u64>, Vec<i64>)> = Vec::new();
+        let (mut at, mut sh) = (lo, shift0);
+        let one = |at: usize, sh: usize| {
+            let w = fl.words_of(at - sh).to_vec();
+            let z = vec![0; w.len()];
+            (fl.bodies[at - sh], 1, w, z)
+        };
+        for c in &held {
+            per.extend((at..c.leaf).map(|k| one(k, sh)));
+            let t = &c.info.tmpl;
+            let w = c.info.lanes(g.f + c.a0, g.b3 + c.b3, g.b2 + c.b2, &[]);
+            let mut d = vec![0; t.lane.len()];
+            d[0] = i64::try_from(c.info.rec.addrs).map_err(|_| "a hint's addresses")?;
+            let n = u32::try_from(c.n).map_err(|_| "a run past 2^32 hints")?;
+            per.push((t.bodies[0], n, word_lanes(t, &w), d));
+            at = c.leaf + c.leaves();
+            sh += c.leaves();
+        }
+        per.extend((at..hi).map(|k| one(k, sh)));
+        let mut m = Merger::default();
+        for (body, n, w, d) in &per {
+            m.push(*body, *n, w, d)?;
+        }
+        for e in m.finish()?.0 {
+            let t = tmpl_of(&[e.body], &[0, e.base.len() as u32], rom)?;
+            let ti = *same_body
+                .entry((t.bodies.clone(), t.woff.clone()))
+                .or_insert_with(|| {
+                    tmpls.push(t);
+                    tmpls.len() - 1
+                });
+            calls.push(GCall {
+                lo: 0,
+                hi: e.count as usize,
+                tmpl: Some(ti),
+                run: Some(e.stride),
+                stamp: Some(GStamp {
+                    tmpl: ti,
+                    kinds: (0..e.base.len()).map(|w| w.min(3) as u8).collect(),
+                    lanes: e.base,
+                }),
+                shift: lo + e.first_seg,
+            });
+        }
+        return Ok(());
+    }
+    let shift = shift0;
     let (lo, hi) = (lo - shift, hi - shift);
     if hi > fl.len() {
         return Err("layout v3: a hint call past its leaves".into());
@@ -1556,7 +1636,7 @@ pub(crate) fn verifier_v3(
 pub(crate) fn prover_v3_items(
     per: &[(u128, Vec<u64>, [u32; NUM_CHIPS])],
     units: &[(usize, usize)],
-    raw: &super::pcut::RawCuts,
+    raw: super::pcut::RawCuts,
     keys: &[Option<String>],
 ) -> Result<Vec<(usize, usize, [u64; NUM_CHIPS], u32)>, String> {
     for w in units.windows(2) {
@@ -1586,8 +1666,8 @@ pub(crate) fn prover_v3_items(
     );
     parts.push(flat_of(last, per.len()));
     let leaves: Vec<usize> = units.iter().map(|u| u.1 - u.0).collect();
-    let raw: Vec<&Option<(usize, Vec<V3Call>)>> = raw.iter().collect();
-    let cuts = super::pcut::fit_cuts(&raw, &leaves)?;
+    let refs: Vec<&Option<(usize, Vec<V3Call>)>> = raw.iter().collect();
+    let cuts = super::pcut::fit_cuts(&refs, &leaves)?;
     let mut rows: HashMap<u128, [u32; NUM_CHIPS]> = HashMap::new();
     for p in per {
         if *rows.entry(p.0).or_insert(p.2) != p.2 {
@@ -1617,13 +1697,86 @@ pub(crate) fn prover_v3_items(
         closed.iter().flatten().count(),
         v.items.len()
     );
-    Ok(v.items
+    let out = v
+        .items
         .iter()
         .map(|it| {
             let t = &v.tmpls[it.tmpl];
             (it.leaf0, t.bodies.len(), t.rows, it.n)
         })
-        .collect())
+        .collect();
+    let rel = super::super::super::kc_bundle::release_pieces()?;
+    checks().push(std::thread::spawn(move || {
+        prover_check(&v, &parts, &raw, rel)
+    }));
+    Ok(out)
+}
+
+type Check = std::thread::JoinHandle<Result<String, String>>;
+
+/// The prover's full checks running beside its proofs ([`prover_check`]).
+static CHECKS: Mutex<Vec<Check>> = Mutex::new(Vec::new());
+
+fn checks() -> std::sync::MutexGuard<'static, Vec<Check>> {
+    CHECKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// ★ The prover's full check of layout v3, on a thread of its own beside the proof: its items expand
+/// to every real leaf of level 1 word for word, and every call the verifier stamps from the pinned
+/// release has its template's leaves at one interface ([`super::stamp::Stamp::stands_for`]). The
+/// verifier takes both from the release without expanding a leaf, so a difference here is a file it
+/// would refuse.
+fn prover_check(
+    v: &V3,
+    parts: &[Flat],
+    raw: &super::pcut::RawCuts,
+    rel: Option<&'static super::super::super::builder::kc_piece::PieceRelease>,
+) -> Result<String, String> {
+    let t = Instant::now();
+    let leaves = v.check_expansion(parts)?;
+    let items_ms = t.elapsed().as_secs_f64() * 1e3;
+    let (mut calls, mut stamped) = (0usize, 0usize);
+    for (g, (cut, fl)) in raw.iter().zip(&parts[1..]).enumerate() {
+        for c in cut.iter().flat_map(|c| &c.1).filter(|c| !c.hint) {
+            calls += 1;
+            if let Some(s) = rel.and_then(|r| r.stamp_by_digest(&c.key)) {
+                s.stands_for(fl, c.lo, c.hi).map_err(|e| {
+                    format!(
+                        "group {g}'s call at leaf {} is not its pinned template {}: {e}",
+                        c.lo,
+                        super::super::super::kc_bundle::hex(&c.key)
+                    )
+                })?;
+                stamped += 1;
+            }
+        }
+    }
+    Ok(format!(
+        "{leaves} leaves EQUAL to the items ({items_ms:.1} ms), {stamped} of {calls} piece calls \
+         their template's leaves ({:.1} ms in all, on a thread beside the proof)",
+        t.elapsed().as_secs_f64() * 1e3
+    ))
+}
+
+/// Waits for the full checks begun ([`prover_check`]): an error names the first that failed. The
+/// prover hands out no proof before it.
+pub(crate) fn join_prover_checks() -> Result<(), String> {
+    let t = Instant::now();
+    let all = std::mem::take(&mut *checks());
+    for c in all {
+        let line = c
+            .join()
+            .map_err(|_| "the full check stopped".to_string())
+            .and_then(|r| r)
+            .map_err(|e| format!("layout v3 (one-card file version 23): {e}: refused"))?;
+        eprintln!(
+            "PAGED L1 V3 CHECK: {line}; waited {:.1} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

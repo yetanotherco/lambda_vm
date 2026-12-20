@@ -189,6 +189,7 @@ impl StampCall {
                 b3,
                 b2,
                 ports: *ports,
+                n: 1,
             }),
             Stamped::Hints { .. } => Err("a hint run has no template".into()),
         }
@@ -255,6 +256,46 @@ impl Stamp {
     /// Whether two forms are of calls with the same ports at release constants.
     pub(crate) fn same_reads(&self, other: &Self) -> bool {
         self.reads == other.reads
+    }
+
+    /// Whether leaves `lo..hi` of `fl` (true addresses) are this form's at some interface: the
+    /// bodies its runs', every word its recipe at one first address, one pair of row bases and one
+    /// address a port, values and literal lanes as held.
+    pub(super) fn stands_for(&self, fl: &Flat, lo: usize, hi: usize) -> Result<(), String> {
+        if hi - lo != self.leaves {
+            return Err(format!("{} leaves for its {}", hi - lo, self.leaves));
+        }
+        let mut base: [Option<u64>; 3] = [None; 3];
+        let mut ports: Vec<Option<u64>> = vec![None; self.n_ports];
+        let mut lits = self.lits.iter();
+        let mut k = lo;
+        for run in &self.runs {
+            for q in 0..i64::from(run.count) {
+                let words = fl.words_of(k);
+                if fl.bodies[k] != run.body || words.len() != run.base.len() {
+                    return Err(format!("leaf {} has another body", k - lo));
+                }
+                for (w, (r, &d)) in words.iter().zip(run.base.iter().zip(&run.stride)) {
+                    let (slot, off) = match rc_moved(r, d.wrapping_mul(q)) {
+                        Rc::Own(o) => (&mut base[0], o),
+                        Rc::B3(o) => (&mut base[1], o),
+                        Rc::B2(o) => (&mut base[2], o),
+                        Rc::Carried(i) => (&mut ports[i as usize], 0),
+                        Rc::Val(v) if v == *w => continue,
+                        Rc::Slot(_) if lits.next() == Some(w) => continue,
+                        _ => return Err(format!("leaf {} holds another value", k - lo)),
+                    };
+                    let at = w
+                        .checked_sub(off)
+                        .ok_or_else(|| format!("leaf {}: a word below its offset", k - lo))?;
+                    if *slot.get_or_insert(at) != at {
+                        return Err(format!("leaf {} reads or writes elsewhere", k - lo));
+                    }
+                }
+                k += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Appends the call's leaves to a group's runs: the call at own offset `a0` after `b3` / `b2`
@@ -463,7 +504,7 @@ pub(crate) struct StampInfo {
     pub(super) digest: [u8; 32],
     pub(super) rec: Arc<GroupRec>,
     pub(super) prep: units::Prep,
-    /// One repeat's leaves, each word a base of the call plus a constant, or a constant.
+    /// Its leaves, each word a base of the call plus a constant, or a constant.
     pub(super) tmpl: items::Tmpl,
     comps: Vec<Comp>,
     consts: Vec<u64>,
@@ -486,6 +527,62 @@ pub(crate) struct CallPart {
     pub(super) b2: u64,
     /// Its ports in the group's port list ([`GroupPart::ports`]).
     pub(super) ports: (usize, usize),
+    /// How many times it stands, each the template's addresses after the one before: 1 for a
+    /// piece call, a hint run's hints ([`hint_info`]).
+    pub(super) n: usize,
+}
+
+impl CallPart {
+    /// The leaves it stands for.
+    pub(super) fn leaves(&self) -> usize {
+        self.n * self.info.prep.leaves
+    }
+}
+
+/// The template of one hint leaf of body `body` under the key's ROM, made at its first use and kept:
+/// a leaf that writes its one cell and reads nothing. `None` when the ROM does not hold the body or
+/// it is another leaf: its run is then emitted leaves as any other.
+pub(super) fn hint_info(body: u128) -> Option<&'static StampInfo> {
+    static HINTS: Mutex<Option<HashMap<u128, Option<&'static StampInfo>>>> = Mutex::new(None);
+    let mut held = HINTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *held
+        .get_or_insert_with(HashMap::new)
+        .entry(body)
+        .or_insert_with(|| {
+            let key = super::super::verify::release_key().ok()??;
+            let i = hint_info_of(body, &key.rom, &key.facts)?;
+            Some(Box::leak(Box::new(i)))
+        })
+}
+
+/// [`hint_info`] under a ROM.
+fn hint_info_of(body: u128, rom: &RomMap, facts: &FactsMap) -> Option<StampInfo> {
+    let s = Stamp {
+        n_ports: 0,
+        runs: vec![Run {
+            body,
+            count: 1,
+            base: vec![Rc::Own(0), Rc::B3(0), Rc::B2(0)],
+            stride: vec![0; 3],
+        }],
+        lits: Vec::new(),
+        leaves: 1,
+        b3: 0,
+        b2: 0,
+        unread: Vec::new(),
+        dropped: Vec::new(),
+        kept: Vec::new(),
+        reads: Vec::new(),
+        apart: Vec::new(),
+    };
+    let mut h = blake3::Hasher::new();
+    h.update(b"design B hint leaf");
+    h.update(&body.to_le_bytes());
+    let i = StampInfo::of(*h.finalize().as_bytes(), 1, &s, rom, facts).ok()?;
+    (i.prep.span() == Some((0, 1)) && i.port_reads.is_empty() && i.val_reads.is_empty())
+        .then_some(i)
 }
 
 impl std::fmt::Debug for CallPart {
@@ -998,6 +1095,7 @@ mod tests {
             b3: 0,
             b2: 0,
             ports: (p, p + 1),
+            n: 1,
         };
         g.calls = vec![call(1, 2, 0), call(3, 5, 1)];
         g.ports = vec![3, 1];

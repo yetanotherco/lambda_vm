@@ -6970,7 +6970,7 @@ pub fn prove_blake3_block_compression_fixed(
     let format = crate::block_whir::BlockFormat::DEFAULT;
     ZfFormat::install(format.zf)?;
     crate::base_only::refuse_recursion()?;
-    prove_block_levels_routed(
+    let run = prove_block_levels_routed(
         elf.into(),
         input,
         &super::proof::block_base_options_under(&format.zf),
@@ -6983,7 +6983,11 @@ pub fn prove_blake3_block_compression_fixed(
         compression.last(),
         stream_wrap,
         fixed,
-    )
+    )?;
+    // Layout v3: no proof leaves before its level 1 passed the full leaf check.
+    #[cfg(not(feature = "blake2b-320"))]
+    super::designb_host::join_v3_checks()?;
+    Ok(run)
 }
 
 /// The default block's base as `cli prove` proves it, for `cli prove-base`,

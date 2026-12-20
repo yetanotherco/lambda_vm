@@ -908,7 +908,7 @@ impl LfmBuilder {
     /// A run of `count` hints under a stamping library: its first hint's row stands for the run
     /// (the rest are its next cells), as one call of the walk.
     pub(crate) fn stamp_hints(&mut self, arena: super::ArenaId, index: u32, count: usize) -> bool {
-        if count < 2 || self.gate.is_some() || !self.pieces.as_ref().is_some_and(|l| l.stamping) {
+        if count == 0 || self.gate.is_some() || !self.pieces.as_ref().is_some_and(|l| l.stamping) {
             return false;
         }
         let (first, at) = (self.next_addr, self.instrs.len());
@@ -1782,6 +1782,11 @@ impl PieceRelease {
     pub(crate) fn template(&self, key: &[u64]) -> Option<&Template> {
         let label = key_label(key)?;
         self.template_by_digest(&key_digest(&label, key))
+    }
+
+    /// The leaves of the pinned template of a key digest, if it has them.
+    pub(crate) fn stamp_by_digest(&self, d: &[u8; 32]) -> Option<&Stamp> {
+        self.template_by_digest(d)?.stamp.as_ref()
     }
 
     /// The pinned template of a key digest ([`key_digest`]), if any.

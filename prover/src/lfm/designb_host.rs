@@ -2648,6 +2648,13 @@ pub(crate) fn with_v3_cuts<R>(plan: &super::whir_block::WhirBlockPlan, f: impl F
         r
     })
 }
+/// Layout v3's full checks of the levels proved so far ([`sched2::items::join_prover_checks`]).
+pub(crate) fn join_v3_checks() -> Result<(), String> {
+    #[cfg(feature = "designb-v3")]
+    sched2::items::join_prover_checks()?;
+    Ok(())
+}
+
 #[cfg(not(feature = "designb-v3"))]
 pub(crate) fn with_v3_cuts<R>(_: &super::whir_block::WhirBlockPlan, f: impl FnOnce() -> R) -> R {
     f()
@@ -2680,7 +2687,7 @@ fn order_v3(
 ) -> Result<Vec<Vec<u32>>, String> {
     let (raw, keys) = cuts.ok_or("layout v3: no cuts handed to the page order")?;
     let keys = sched2::kcclose::full_keys(&keys, rel);
-    let items = sched2::items::prover_v3_items(per, units, &raw, &keys)?;
+    let items = sched2::items::prover_v3_items(per, units, raw, &keys)?;
     page_order_v3(&items, seg_rows)
 }
 #[cfg(not(feature = "designb-v3"))]
