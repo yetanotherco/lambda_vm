@@ -1307,6 +1307,39 @@ fn three_leaf_fixture_checks_digests_and_points() {
     three_leaves_refuse_a_tamper_in_the_last();
 }
 
+/// Leaf `leaf` of `base` proved as its program with one assertion weakened
+/// ([`levels::forged_for_test`]), as the prover proves an honest leaf: executed in emission order,
+/// its trace filled from its paged copy. Its shape is the honest leaf's.
+#[cfg(not(feature = "blake2b-320"))]
+fn prove_forged_leaf(plan: &WhirBlockPlan, base: &BlockWhirProof, leaf: usize) -> ProvedLeaf {
+    use crate::lfm::designb_host::{PagedBy, v3_range_cuts};
+    let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default()).unwrap();
+    let forged = levels::forged_for_test(program);
+    let cuts = v3_range_cuts(plan, leaf, PagedBy::Prover).unwrap();
+    let paged = page_range_leaf(&forged, leaf, &census, cuts).unwrap();
+    let bound = cluster_bounds(plan).unwrap().leaves[leaf];
+    let level = build_leaf_program(paged, level_rounds(plan), true, Some(bound)).unwrap();
+    let filled = levels::execute_level_filled_by(
+        &forged,
+        || Ok(&level.program),
+        &block_leaf_arena(plan, base, leaf).unwrap(),
+        level.build.artifacts.hasher,
+    )
+    .unwrap();
+    let proof = prove_filled_level(&level, filled, Clock::default(), "leaf").unwrap();
+    (leaf_child(plan, &level.build), proof)
+}
+
+/// [`prove_forged_leaf`] where no leaf is paged.
+#[cfg(feature = "blake2b-320")]
+fn prove_forged_leaf(plan: &WhirBlockPlan, base: &BlockWhirProof, leaf: usize) -> ProvedLeaf {
+    let program = levels::forged_for_test(plan.leaf_program(leaf).unwrap());
+    let bound = cluster_bounds(plan).unwrap().leaves[leaf];
+    let level = build_leaf_program(program, level_rounds(plan), true, Some(bound)).unwrap();
+    let proof = prove_level(&level, &block_leaf_arena(plan, base, leaf).unwrap()).unwrap();
+    (leaf_child(plan, &level.build), proof)
+}
+
 /// ★ Each leaf of three in turn proved as its program with one assertion
 /// weakened ([`levels::forged_for_test`]: the shape unchanged, so the same
 /// identity under the same bound statement), beside the two honest leaves:
@@ -1320,19 +1353,9 @@ fn each_of_three_leaves_proved_for_another_program_of_its_shape_is_refused_by_it
     let (elf, base, map) = three_leaf_block(0x11);
     let map = map.clone().unwrap();
     let plan = plan_for(elf, base, Some(&map));
-    let bounds = cluster_bounds(&plan).unwrap();
     let honest = proved_leaves(&plan, base);
     for leaf in 0..3 {
-        let program = levels::forged_for_test(plan.leaf_program(leaf).unwrap());
-        let level = build_leaf_program(
-            program,
-            level_rounds(&plan),
-            true,
-            Some(bounds.leaves[leaf]),
-        )
-        .unwrap();
-        let proof = prove_level(&level, &block_leaf_arena(&plan, base, leaf).unwrap()).unwrap();
-        let forged = (leaf_child(&plan, &level.build), proof);
+        let forged = prove_forged_leaf(&plan, base, leaf);
         assert_eq!(
             forged.0.artifacts.program_id, honest[leaf].0.artifacts.program_id,
             "leaf {leaf}: the same shape and statement, the same identity"
@@ -1782,12 +1805,7 @@ fn the_public_verifier_does_not_move_with_the_verifying_processs_words() {
 /// verifies: the derivation is load-bearing.
 fn a_forged_leaf_is_refused_by_its_columns_digest_alone() {
     let f = fixture();
-    let bounds = cluster_bounds(&f.plan).unwrap();
-    let program = levels::forged_for_test(f.plan.leaf_program(1).unwrap());
-    let level =
-        build_leaf_program(program, level_rounds(&f.plan), true, Some(bounds.leaves[1])).unwrap();
-    let proof = prove_level(&level, &block_leaf_arena(&f.plan, &f.base, 1).unwrap()).unwrap();
-    let forged = (leaf_child(&f.plan, &level.build), proof);
+    let forged = prove_forged_leaf(&f.plan, &f.base, 1);
     assert_eq!(
         forged.0.artifacts.program_id,
         leaves()[1].0.artifacts.program_id,
