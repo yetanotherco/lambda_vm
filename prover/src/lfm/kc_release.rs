@@ -69,14 +69,16 @@ pub fn kc_bundle_of_proofs(
 }
 
 /// The environment words the release gate accepts: `PATH` and the design B paths a verify reads
-/// (the ROM, the release macros, the tier tables, the K / C bundle). Anything else refuses the
-/// gate, so it runs with the scrubbed environment it claims (review R-KCREPLAY-RO C1).
-pub const KC_GATE_ENV: [&str; 6] = [
+/// (the ROM, the release macros, the tier tables, design W's list, the K / C bundle). Anything
+/// else refuses the gate, so it runs with the scrubbed environment it claims (review
+/// R-KCREPLAY-RO C1).
+pub const KC_GATE_ENV: [&str; 7] = [
     "PATH",
     "LAMBDA_DESIGNB_KEY",
     "LAMBDA_DESIGNB_MACROS",
     "LAMBDA_DESIGNB_TIERS",
     "LAMBDA_DESIGNB_RANGE_TIERS",
+    "LAMBDA_DESIGNB_W_LIST",
     "LAMBDA_DESIGNB_KC_BUNDLE",
 ];
 
