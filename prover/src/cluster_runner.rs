@@ -214,6 +214,20 @@ fn hold_release_files(elf: &[u8], key: Option<&VerifierKey>) -> Result<(), RunEr
     ReleaseFiles::hold_loaded(key).map_err(|why| format!("--verifier-key: {why}: refused").into())
 }
 
+/// A build that proves under release files takes `fallback local` only with the release's key. A
+/// local proof rests on this coordinator's own files alone, and without the key nothing says that
+/// they are the release's.
+fn fallback_has_a_key(fallback: bool, keyed: bool) -> Result<(), RunError> {
+    if !crate::lfm::release_files::RELEASE_BUILD || !fallback || keyed {
+        return Ok(());
+    }
+    Err(
+        "`fallback local` needs --verifier-key in this build, which holds this coordinator's own \
+         release files to the release; give the key or drop the line: refused"
+            .into(),
+    )
+}
+
 /// An in-process coordinator that accepts different private inputs.
 pub struct ResidentCoordinator {
     topology: Topology,
@@ -244,6 +258,7 @@ impl ResidentCoordinator {
         install_range_format()?;
         hold_release_files(&elf, key)?;
         let topology = Topology::read(topology)?;
+        fallback_has_a_key(topology.local_fallback(), key.is_some())?;
         hold_chain(compression, topology.workers())?;
         Ok(Self {
             topology,
@@ -436,6 +451,7 @@ pub fn prove(
         }
         return Ok(());
     }
+    fallback_has_a_key(topology.local_fallback(), key.is_some())?;
     hold_chain(settings.compression, topology.workers())?;
     prove_runs(
         &topology,
@@ -900,6 +916,15 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a build under release files needs the key, and only for the fallback.
+    #[test]
+    fn a_local_fallback_under_release_files_needs_the_key() {
+        fallback_has_a_key(false, false).unwrap();
+        fallback_has_a_key(true, true).unwrap();
+        let refused = fallback_has_a_key(true, false);
+        assert_eq!(refused.is_err(), crate::lfm::release_files::RELEASE_BUILD);
+    }
 
     #[test]
     fn an_oversized_input_is_refused_after_one_extra_byte() {

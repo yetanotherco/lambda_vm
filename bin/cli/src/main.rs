@@ -299,8 +299,8 @@ enum Commands {
         runs: NonZeroUsize,
 
         /// The release's verifier key, with `--topology`: the release files this coordinator
-        /// loaded must be the ones it pins, or it does not start. With `fallback local`, a block
-        /// whose worker is refused is proved locally only under a key. With `--output`, each
+        /// loaded must be the ones it pins, or it does not start. A build that reads release
+        /// files takes `fallback local` only with the key. With `--output`, each
         /// published file is then checked under it, and one that cannot be checked is an error; a
         /// build that reads release files needs the key for that: without it the file is
         /// published, reported as NOT CHECKED and the exit code is 3. With `--inputs` the files

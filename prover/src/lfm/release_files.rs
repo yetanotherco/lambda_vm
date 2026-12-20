@@ -10,6 +10,9 @@ use super::designb_tier::{TIER_KEY, TierFile};
 use super::last_level::ProofCompression;
 use super::verifier_key::VerifierKey;
 
+/// Whether this build proves every chain under release files that a verifier key pins.
+pub(crate) const RELEASE_BUILD: bool = TIER_KEY;
+
 /// Whether this process may prove under layout v3 with no K / C and piece bundle: a prove that
 /// makes the recordings the next bundle is built from. The tests have no release files.
 static WITHOUT_BUNDLE: AtomicBool = AtomicBool::new(cfg!(test));
