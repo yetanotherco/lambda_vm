@@ -172,6 +172,11 @@ pub(crate) struct PieceLib {
     pub(crate) calls: Vec<(usize, usize, &'static str, u32)>,
     /// The exact keys the itemized calls took, each its id (first-seen order).
     pub(crate) key_ids: HashMap<Box<[u64]>, u32>,
+    /// [`PieceRelease::itemizer`]: the pinned release the hit predicate reads.
+    pub(crate) pinned: Option<&'static PieceRelease>,
+    /// Under a pinned release, per key id ([`Self::key_ids`]): its digest ([`key_digest`]) and
+    /// whether it is a hit, decided at the id's first call.
+    pub(crate) ids: Vec<([u8; 32], bool)>,
     /// Test census: while `timed`, per label, replayed calls and the nanoseconds their lookup and
     /// replay took in the builder (the timer pair included).
     #[cfg(test)]
@@ -204,6 +209,8 @@ impl PieceLib {
             refusals: HashMap::new(),
             calls: Vec::new(),
             key_ids: HashMap::new(),
+            pinned: None,
+            ids: Vec::new(),
             #[cfg(test)]
             timed: false,
             #[cfg(test)]
@@ -223,17 +230,6 @@ impl PieceLib {
             .filter(|(_, t)| t.refuse.is_none() && t.checked)
             .count();
         (all, ok)
-    }
-
-    /// The key digests ([`key_digest`]) of the replayable templates: the ones
-    /// [`Self::release_bytes`] writes.
-    pub(crate) fn replayable_digests(&self) -> std::collections::HashSet<[u8; 32]> {
-        self.map
-            .values()
-            .flatten()
-            .filter(|(_, t)| t.refuse.is_none() && t.checked)
-            .filter_map(|(k, _)| Some(key_digest(&key_label(k)?, k)))
-            .collect()
     }
 
     /// The first index of each port address (`u32::MAX` for a first occurrence), by open
@@ -901,6 +897,25 @@ impl LfmBuilder {
         if miss {
             lib.stats.misses += 1;
         }
+        // Layout v3's hit predicate (a pinned release, a full run): decided at a key's first call,
+        // before its body, on this builder's pool.
+        let itemized = lib.mode == PieceMode::Itemize && !strip;
+        let known = if itemized {
+            lib.key_ids.get(lib.key.as_slice()).copied()
+        } else {
+            None
+        };
+        let mut new_id = None;
+        if itemized
+            && known.is_none()
+            && let Some(rel) = lib.pinned
+        {
+            let d = key_label(&lib.key).map(|l| key_digest(&l, &lib.key));
+            let hit = d
+                .and_then(|d| rel.template_by_digest(&d))
+                .is_some_and(|t| self.release_words_hold(&t.abs_reads));
+            new_id = Some((d.unwrap_or([0; 32]), hit));
+        }
         // Run the body: the stream digest takes the piece as one item, not its instructions.
         if !miss {
             lib.ensure_table();
@@ -930,10 +945,13 @@ impl LfmBuilder {
                 // A full run's call: its instruction range and its exact key, by id.
                 if !strip {
                     let next = lib.key_ids.len() as u32;
-                    let id = match lib.key_ids.get(lib.key.as_slice()) {
-                        Some(&id) => id,
+                    let id = match known {
+                        Some(id) => id,
                         None => {
                             lib.key_ids.insert(lib.key.clone().into_boxed_slice(), next);
+                            if lib.pinned.is_some() {
+                                lib.ids.push(new_id.unwrap_or(([0; 32], false)));
+                            }
                             next
                         }
                     };
@@ -1102,20 +1120,21 @@ impl LfmBuilder {
 // ---- the release library: section (d) of the K / C bundle ([`super::super::kc_bundle`]) ----
 
 /// The release form's version byte.
-const PIECE_RELEASE_VERSION: u8 = 2;
+const PIECE_RELEASE_VERSION: u8 = 3;
 
 /// The Goldilocks modulus: a canonical lane is below it.
 const P: u64 = 0xFFFF_FFFF_0000_0001;
 
-/// What a frozen call names: a piece template (by [`key_digest`]) or a hint call (the harness's
-/// hint key).
+/// What a recorded call names: a piece template (by [`key_digest`]) or a hint call (the
+/// harness's hint key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyRef {
     Piece([u8; 32]),
     Hint([u8; 32]),
 }
 
-/// One call of a group's frozen cut: leaves `lo..hi` of the group's leaf list, and its key.
+/// One call of a group's cut at release (the recording's hint keys): leaves `lo..hi` of the
+/// group's leaf list, and its key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CutCall {
     pub(crate) lo: u32,
@@ -1124,14 +1143,13 @@ pub(crate) struct CutCall {
 }
 
 /// The pinned piece library (section (d)): the modes it was recorded under, level 1's page order
-/// (2, or 3 with the boundary marks), the replayable templates by key digest, the hint keys and
-/// each F / W / P group's frozen call cut (by the group's key). A key it lacks runs its body.
+/// (2, or 3 with the boundary marks), the replayable templates by key digest and the hint keys.
+/// A key it lacks runs its body.
 pub(crate) struct PieceRelease {
     pub(crate) modes: PieceModes,
     pub(crate) order: u8,
     templates: HashMap<[u8; 32], (Box<[u64]>, Template)>,
     hints: Vec<[u8; 32]>,
-    cuts: HashMap<String, Vec<CutCall>>,
 }
 
 /// A template's key digest: BLAKE3 over its label's bytes and its exact key's words (little
@@ -1188,33 +1206,9 @@ impl<'a> Cur<'a> {
         let n = self.u32()? as usize;
         (n.checked_mul(min)? <= self.0.len()).then_some(n)
     }
-    /// A minimal LEB128 varint of at most 64 bits (no trailing zero byte, nothing past bit 63).
-    fn var(&mut self) -> Option<u64> {
-        let mut x = 0u64;
-        for i in 0..10 {
-            let b = self.u8()?;
-            if i == 9 && b > 1 {
-                return None;
-            }
-            x |= u64::from(b & 0x7f) << (7 * i);
-            if b & 0x80 == 0 {
-                return (b != 0 || i == 0).then_some(x);
-            }
-        }
-        None
-    }
     fn word(&mut self) -> Option<[u64; 4]> {
         Some([self.u64()?, self.u64()?, self.u64()?, self.u64()?])
     }
-}
-
-/// `x` as a LEB128 varint (7 bits a byte, low first).
-fn put_var(out: &mut Vec<u8>, mut x: u64) {
-    while x >= 0x80 {
-        out.push((x as u8) | 0x80);
-        x >>= 7;
-    }
-    out.push(x as u8);
 }
 
 fn put_u32(out: &mut Vec<u8>, n: usize) {
@@ -1346,15 +1340,10 @@ impl PieceModes {
 }
 
 impl PieceLib {
-    /// The release form (section (d)) of this library's replayable templates, with `order`, the
-    /// hint keys and the frozen cuts (by group key). The modes are the library's (none recorded:
-    /// a fresh builder's).
-    pub(crate) fn release_bytes(
-        &self,
-        order: u8,
-        hints: &[[u8; 32]],
-        cuts: &std::collections::BTreeMap<String, Vec<CutCall>>,
-    ) -> Vec<u8> {
+    /// The release form (section (d)) of this library's replayable templates, with `order` and
+    /// the hint keys (no cuts: layout v3 takes each group's cut from the walk's own emission,
+    /// [`PieceRelease::itemizer`]). The modes are the library's (none recorded: a fresh builder's).
+    pub(crate) fn release_bytes(&self, order: u8, hints: &[[u8; 32]]) -> Vec<u8> {
         let mut out = vec![PIECE_RELEASE_VERSION];
         let modes = self
             .modes
@@ -1371,12 +1360,6 @@ impl PieceLib {
             })
             .collect();
         entries.sort_unstable_by_key(|e| e.0);
-        // A cut call names its key by index: templates in digest order, then hint keys.
-        let tix: HashMap<[u8; 32], u64> = entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.0, i as u64))
-            .collect();
         put_u32(&mut out, entries.len());
         for (d, k, t) in entries {
             out.extend_from_slice(&d);
@@ -1393,24 +1376,6 @@ impl PieceLib {
         for h in &hs {
             out.extend_from_slice(h);
         }
-        put_u32(&mut out, cuts.len());
-        for (g, calls) in cuts {
-            put_u32(&mut out, g.len());
-            out.extend_from_slice(g.as_bytes());
-            put_u32(&mut out, calls.len());
-            // Each call: its first leaf, its leaf count and its key (2 x index, + 1 for a hint
-            // key), each a minimal LEB128 varint; a key the tables lack is written past them (the
-            // parser refuses it).
-            for c in calls {
-                put_var(&mut out, u64::from(c.lo));
-                put_var(&mut out, u64::from(c.hi.saturating_sub(c.lo)));
-                let k = match c.key {
-                    KeyRef::Piece(d) => 2 * tix.get(&d).copied().unwrap_or(tix.len() as u64),
-                    KeyRef::Hint(d) => 2 * hs.binary_search(&d).map_or(hs.len(), |i| i) as u64 + 1,
-                };
-                put_var(&mut out, k);
-            }
-        }
         out
     }
 }
@@ -1418,8 +1383,7 @@ impl PieceLib {
 impl PieceRelease {
     /// Parses section (d), strictly: another version, a mode out of range, a template whose
     /// digest is not its key's or whose key does not start with a label, entries out of order or
-    /// repeated, a non-canonical field, a cut naming a key the section lacks or calls that
-    /// overlap, trailing bytes: each refused by name.
+    /// repeated, a non-canonical field, trailing bytes: each refused by name.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let bad = |what: &str| format!("the piece library: {what}");
         let mut r = Cur(bytes);
@@ -1466,41 +1430,6 @@ impl PieceRelease {
             }
             hints.push(h);
         }
-        let n = r.count(8).ok_or_else(|| bad("truncated cuts"))?;
-        let mut cuts = HashMap::with_capacity(n);
-        let mut last_g: Option<String> = None;
-        for _ in 0..n {
-            let gl = r.count(1).ok_or_else(|| bad("truncated cut"))?;
-            let g = std::str::from_utf8(r.take(gl).ok_or_else(|| bad("truncated cut"))?)
-                .map_err(|_| bad("a group key that is not UTF-8"))?
-                .to_string();
-            if last_g.as_ref().is_some_and(|l| *l >= g) {
-                return Err(bad("cuts out of order or repeated"));
-            }
-            let nc = r.count(3).ok_or_else(|| bad("truncated cut"))?;
-            let mut calls: Vec<CutCall> = Vec::with_capacity(nc);
-            for _ in 0..nc {
-                let (lo, len, k) = (|| Some((r.var()?, r.var()?, r.var()?)))()
-                    .ok_or_else(|| bad("a cut call truncated or not a minimal varint"))?;
-                let lo = u32::try_from(lo).map_err(|_| bad("a cut call past u32"))?;
-                let hi = u32::try_from(len)
-                    .ok()
-                    .and_then(|n| lo.checked_add(n))
-                    .ok_or_else(|| bad("a cut call past u32"))?;
-                if hi <= lo || calls.last().is_some_and(|c| c.hi > lo) {
-                    return Err(bad("cut calls empty, out of order or overlapping"));
-                }
-                let i = usize::try_from(k >> 1).unwrap_or(usize::MAX);
-                let key = match (k & 1, order.get(i), hints.get(i)) {
-                    (0, Some(d), _) => KeyRef::Piece(*d),
-                    (1, _, Some(d)) => KeyRef::Hint(*d),
-                    _ => return Err(bad("a cut call naming a key the library lacks")),
-                };
-                calls.push(CutCall { lo, hi, key });
-            }
-            last_g = Some(g.clone());
-            cuts.insert(g, calls);
-        }
         if !r.0.is_empty() {
             return Err(bad("trailing bytes"));
         }
@@ -1509,13 +1438,31 @@ impl PieceRelease {
             order: m[4],
             templates,
             hints,
-            cuts,
         })
     }
 
-    /// Templates, hint keys and frozen cuts held.
-    pub(crate) fn sizes(&self) -> (usize, usize, usize) {
-        (self.templates.len(), self.hints.len(), self.cuts.len())
+    /// Templates and hint keys held.
+    pub(crate) fn sizes(&self) -> (usize, usize) {
+        (self.templates.len(), self.hints.len())
+    }
+
+    /// ★ Layout v3's cut library for one F / W / P group's full emission, the same on the prover
+    /// and the verifier: every body runs ([`PieceMode::Itemize`]), each outermost call recorded
+    /// with its exact key's id, and per id its digest and whether it is a hit ([`PieceLib::ids`],
+    /// the one hit predicate: the release holds the key's template and every constant it names
+    /// holds its recorded word on this builder). A call under other modes, on a gated builder or
+    /// inside a K / C body is not recorded (glue). The boundary marks are the release's order's.
+    pub(crate) fn itemizer(&'static self) -> Box<PieceLib> {
+        let mut lib = PieceLib::new(PieceMode::Itemize);
+        lib.marks = self.order == 3;
+        lib.modes = Some(self.modes);
+        lib.pinned = Some(self);
+        Box::new(lib)
+    }
+
+    /// The first hint key (layout v3 names every hint call by it; the release holds one).
+    pub(crate) fn hint_key(&self) -> Option<[u8; 32]> {
+        self.hints.first().copied()
     }
 
     /// A replay library over the pinned templates for one builder (level 1's order 3: the
@@ -1557,12 +1504,6 @@ impl PieceRelease {
     #[cfg_attr(not(test), allow(dead_code))] // the verifier's item path (lane I2) takes it
     pub(crate) fn has_hint(&self, key: &[u8; 32]) -> bool {
         self.hints.binary_search(key).is_ok()
-    }
-
-    /// A group's frozen call cut (by its key, as the release macros key theirs); `None`: none
-    /// (every leaf is glue).
-    pub(crate) fn cut_for(&self, group_key: &str) -> Option<&[CutCall]> {
-        self.cuts.get(group_key).map(Vec::as_slice)
     }
 }
 
@@ -1976,7 +1917,7 @@ mod tests {
     /// under other modes is refused the library.
     #[test]
     fn the_release_library_round_trips_and_parses_strictly() {
-        use super::{CutCall, KeyRef, PieceRelease, key_digest};
+        use super::{PieceRelease, key_digest};
         let (mut b, x, y, _) = setup();
         b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
         let n0 = b.next_addr();
@@ -1986,28 +1927,11 @@ mod tests {
         let (words, _) = lib.map.values().flatten().next().unwrap();
         let d = key_digest(b"piece_test", words);
         let hint = [7u8; 32];
-        let mut cuts = std::collections::BTreeMap::new();
-        cuts.insert(
-            "g".to_string(),
-            vec![
-                CutCall {
-                    lo: 0,
-                    hi: 2,
-                    key: KeyRef::Piece(d),
-                },
-                CutCall {
-                    lo: 3,
-                    hi: 4,
-                    key: KeyRef::Hint(hint),
-                },
-            ],
-        );
-        let bytes = lib.release_bytes(3, &[hint], &cuts);
+        let bytes = lib.release_bytes(3, &[hint]);
         let rel = PieceRelease::parse(&bytes).unwrap();
-        assert_eq!(rel.sizes(), (1, 1, 1));
+        assert_eq!(rel.sizes(), (1, 1));
         assert!(rel.template(words).is_some() && rel.has_hint(&hint));
-        assert_eq!(rel.cut_for("g").unwrap(), &cuts["g"][..]);
-        assert!(rel.cut_for("h").is_none());
+        assert!(rel.template_by_digest(&d).is_some() && rel.hint_key() == Some(hint));
         // A replay from the parsed library.
         let lib2 = rel.library_for(&b).unwrap();
         assert!(lib2.marks);
@@ -2016,13 +1940,13 @@ mod tests {
         let (e2, _) = stripped(|| call(&mut b, x, y, None, false));
         assert_eq!(b.take_pieces().unwrap().stats.replayed, 1);
         assert_eq!(e2.0.0 - n2, off);
-        // Strict: version, trailing bytes, a template byte, a cut naming a missing key.
+        // Strict: version, trailing bytes, a template byte.
         let refused = |t: &[u8], what: &str| {
             let e = PieceRelease::parse(t).err().expect("refused");
             assert!(e.contains(what), "{e}");
         };
         let mut t = bytes.clone();
-        t[0] = 1; // the earlier release form (41-byte cut calls)
+        t[0] = 2; // the earlier release form (frozen cuts)
         refused(&t, "another version");
         let mut t = bytes.clone();
         t.push(0);
@@ -2034,12 +1958,6 @@ mod tests {
         let mut t = bytes.clone();
         t[10] ^= 1;
         refused(&t, "digest");
-        let mut bad = cuts.clone();
-        bad.get_mut("g").unwrap()[0].key = KeyRef::Piece([1; 32]);
-        refused(&lib.release_bytes(3, &[hint], &bad), "lacks");
-        let mut bad = cuts.clone();
-        bad.get_mut("g").unwrap()[1].lo = 1;
-        refused(&lib.release_bytes(3, &[hint], &bad), "overlapping");
         // Another builder mode: refused.
         let lean = {
             let mut b = LfmBuilder::new()
@@ -2049,5 +1967,22 @@ mod tests {
             b
         };
         assert!(rel.library_for(&lean).is_err());
+        // Layout v3's cut library over the parsed release: the call is recorded, its id a hit
+        // with the template's digest; a builder whose pool lacks a named constant's word, or a
+        // release without the template, records the call as a miss (glue).
+        let rel: &'static PieceRelease = Box::leak(Box::new(rel));
+        let itemized = |b: &mut LfmBuilder, rel: &'static PieceRelease| {
+            b.set_pieces(Some(rel.itemizer()));
+            let _ = call(b, x, y, None, false);
+            let lib = b.take_pieces().unwrap();
+            assert_eq!(lib.calls.len(), 1);
+            lib.ids.clone()
+        };
+        assert_eq!(itemized(&mut b, rel), vec![(d, true)]);
+        let mut empty = PieceLib::new(PieceMode::Full);
+        empty.modes = lib.modes;
+        let empty = empty.release_bytes(3, &[hint]);
+        let none: &'static PieceRelease = Box::leak(Box::new(PieceRelease::parse(&empty).unwrap()));
+        assert_eq!(itemized(&mut b, none), vec![(d, false)]);
     }
 }

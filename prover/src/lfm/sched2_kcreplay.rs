@@ -1999,7 +1999,7 @@ fn kcreplay() {
                             let t = Instant::now();
                             let r = record_group(
                                 &ctx, &o.plan, &mut b, &fr, g, &args, front_end, &absolute,
-                                &mut st, &mut spare,
+                                &mut st, &mut spare, None,
                             );
                             let ms = t.elapsed().as_secs_f64() * 1e3;
                             assert!(r.is_ok());
@@ -2421,7 +2421,7 @@ fn kcreplay() {
                             let t = Instant::now();
                             let r = record_group(
                                 &ctx, &o.plan, &mut b, &fr, g, &args, front_end, &absolute,
-                                &mut st, &mut spare,
+                                &mut st, &mut spare, None,
                             );
                             let f_ms = t.elapsed().as_secs_f64() * 1e3;
                             let rec = r.expect("record");

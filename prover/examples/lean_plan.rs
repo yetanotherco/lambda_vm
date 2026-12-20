@@ -885,29 +885,6 @@ fn main() {
             std::fs::write(&args[4], &out).expect("the bundle writes");
             println!("{line}");
         }
-        Some("kccuts") => {
-            // `lean_plan kccuts <key> <elf> <bundle> <proof>...` (canon-tiers; the design B
-            // environment as for a verify, the bundle not pinned): the bundle's frozen piece cuts
-            // against each proof's fresh ones (exit 1 naming the first differing groups).
-            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
-                &std::fs::read(&args[2]).expect("the key reads"),
-            )
-            .expect("a verifier key");
-            let elf = std::fs::read(&args[3]).expect("the ELF reads");
-            let bundle = std::fs::read(&args[4]).expect("the bundle reads");
-            let proofs: Vec<Vec<u8>> = args[5..]
-                .iter()
-                .map(|p| std::fs::read(p).expect("a proof reads"))
-                .collect();
-            match lambda_vm_prover::lfm::kc_release::kc_piece_cut_check(&elf, &vk, &bundle, &proofs)
-            {
-                Ok(line) => println!("{line}"),
-                Err(e) => {
-                    println!("{e}");
-                    std::process::exit(1);
-                }
-            }
-        }
         Some("kcpin") => {
             // `lean_plan kcpin <key in> <bundle> <key out>`: the verifier key pinning the design B
             // K / C bundle (`LAMBDA_DESIGNB_KC_BUNDLE`, a version-7 key; its other pins kept).

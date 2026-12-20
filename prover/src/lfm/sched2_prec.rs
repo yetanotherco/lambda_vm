@@ -1,23 +1,17 @@
 //! The piece release's recording (piece review F4): at release (`lean_plan kcbundle`, the K / C
 //! bundle's census) every census proof's closed-block F / W / P groups run under one piece
 //! library ([`PieceMode::Full`]: each call's template recorded, a key's later records checked
-//! against its first by body digest), and each group's frozen call cut is taken from its piece
-//! cut over the walk's own leaves: a run of leaves given to one live call is that call (its exact
-//! key's digest), a run given to a hint span is a hint call (its structural key over the walk's
-//! words, [`piece_key`]). A group key whose proofs disagree on its cut gets none (every leaf
-//! glue); a call whose template is not replayable is glue. Recorded on the verifier's own plan
+//! against its first by body digest), and each group's piece cut over the walk's own leaves gives
+//! the release's hint keys (a run of leaves given to a hint span is a hint call, its structural
+//! key over the walk's words, [`piece_key`]). No cut is frozen: layout v3 takes each group's cut
+//! from the walk's own emission ([`super::pcut::live_cut`]). Recorded on the verifier's own plan
 //! and walk ([`on_walk`], from the verifier's walk), so the library holds the verifier builder's
 //! modes. Off (no recorder begun) nothing here runs.
-//!
-//! The same walk checks a pinned release's cuts ([`begin_check`]): each group's fresh cut, its
-//! calls without a pinned template as glue (the release's own filter), must equal the frozen one.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use super::super::super::builder::kc_piece::{
-    CutCall, KeyRef, PieceLib, PieceMode, PieceModes, PieceRelease,
-};
+use super::super::super::builder::kc_piece::{CutCall, KeyRef, PieceLib, PieceMode};
 use super::super::super::whir_block::lean_plan::ShapeTable;
 use super::super::super::whir_block::{PartsOf, WhirBlockPlan};
 use super::pcut::{PCut, PIECE_LABELS, piece_cut, piece_key, word_kinds};
@@ -89,7 +83,7 @@ pub(crate) fn closed_walk(
 }
 
 /// Every F / W / P group of `plan`'s closed block: its index, its key and its calls (`Err`: the
-/// piece cut's leaves are not the walk's, so no cut is frozen), on [`closed_walk`]'s leaves.
+/// piece cut's leaves are not the walk's), on [`closed_walk`]'s leaves.
 #[allow(clippy::type_complexity)]
 pub(crate) fn closed_cuts(
     ctx: &Ctx<'_>,
@@ -168,37 +162,22 @@ struct Counts {
     groups: usize,
     calls: usize,
     hint_calls: usize,
-    /// Groups whose piece cut's leaves are not the walk's (no cut frozen for their key).
+    /// Groups whose piece cut's leaves are not the walk's (no hint keys taken from them).
     uncut: usize,
-    /// Group keys whose proofs disagree on the cut.
-    conflicts: usize,
     /// Range programs (no closed block): not recorded.
     ranges: usize,
 }
 
-/// The release generation's recording: the library, each group key's cut (`None`: the proofs
-/// disagree, or one could not cut it) and the counts.
+/// The release generation's recording: the library, the hint keys and the counts.
 struct Record {
     order: u8,
     lib: Box<PieceLib>,
-    cuts: BTreeMap<String, Option<Vec<CutCall>>>,
+    hints: BTreeSet<[u8; 32]>,
     n: Counts,
-}
-
-/// A pinned release's check: groups compared, equal, differing (first few named), and groups
-/// whose key the release holds no cut for.
-struct Check {
-    release: PieceRelease,
-    compared: usize,
-    equal: usize,
-    differ: Vec<String>,
-    no_cut: usize,
-    proofs: usize,
 }
 
 enum Recorder {
     Record(Record),
-    Check(Box<Check>),
 }
 
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
@@ -217,25 +196,13 @@ pub(crate) fn begin_record(order: u8) {
     *recorder() = Some(Recorder::Record(Record {
         order,
         lib: Box::new(lib),
-        cuts: BTreeMap::new(),
+        hints: BTreeSet::new(),
         n: Counts::default(),
     }));
 }
 
-/// Starts checking `release`'s frozen cuts against each walked proof's fresh ones.
-pub(crate) fn begin_check(release: PieceRelease) {
-    *recorder() = Some(Recorder::Check(Box::new(Check {
-        release,
-        compared: 0,
-        equal: 0,
-        differ: Vec::new(),
-        no_cut: 0,
-        proofs: 0,
-    })));
-}
-
 /// The verifier's walk of program `of` (from the verifier's own walk, `ctx` its context): while
-/// a recorder runs, the closed block's F / W / P groups recorded (or checked); else nothing.
+/// a recorder runs, the closed block's F / W / P groups recorded; else nothing.
 pub(crate) fn on_walk(ctx: &Ctx<'_>, plan: &WhirBlockPlan, of: PartsOf) -> Result<(), String> {
     let mut guard = recorder();
     let Some(rec) = guard.as_mut() else {
@@ -249,66 +216,21 @@ pub(crate) fn on_walk(ctx: &Ctx<'_>, plan: &WhirBlockPlan, of: PartsOf) -> Resul
             }
             r.n.proofs += 1;
             let cuts = closed_cuts(ctx, plan, r.order == 3)?;
-            for (g, key, calls) in cuts {
+            for (g, _, calls) in cuts {
                 r.n.groups += 1;
                 let lib = std::mem::replace(&mut r.lib, Box::new(PieceLib::new(PieceMode::Full)));
                 r.lib = record_group(plan, ctx.table, g, lib)?;
-                let calls = match calls {
+                match calls {
                     Ok(c) => {
                         r.n.calls += c.len();
-                        r.n.hint_calls += c
-                            .iter()
-                            .filter(|x| matches!(x.key, KeyRef::Hint(_)))
-                            .count();
-                        Some(c)
-                    }
-                    Err(_) => {
-                        r.n.uncut += 1;
-                        None
-                    }
-                };
-                match r.cuts.get_mut(&key) {
-                    None => {
-                        r.cuts.insert(key, calls);
-                    }
-                    Some(prev) => {
-                        if prev.is_some() && *prev != calls {
-                            r.n.conflicts += 1;
-                            *prev = None;
+                        for x in &c {
+                            if let KeyRef::Hint(d) = x.key {
+                                r.n.hint_calls += 1;
+                                r.hints.insert(d);
+                            }
                         }
                     }
-                }
-            }
-        }
-        Recorder::Check(c) => {
-            if of != PartsOf::Closed {
-                return Ok(());
-            }
-            c.proofs += 1;
-            let modes = PieceModes::of(&plan.closed_block_builder());
-            if modes != c.release.modes {
-                return Err(format!(
-                    "the piece cut check: the release was recorded under {:?}, this plan's builder \
-                     runs {modes:?}",
-                    c.release.modes
-                ));
-            }
-            let marks = c.release.order == 3;
-            for (_, key, calls) in closed_cuts(ctx, plan, marks)? {
-                match cut_difference(&c.release, &key, calls) {
-                    None => c.no_cut += 1,
-                    Some(Ok(())) => {
-                        c.compared += 1;
-                        c.equal += 1;
-                    }
-                    Some(Err(why)) => {
-                        c.compared += 1;
-                        c.differ.push(if c.differ.len() < 8 {
-                            why
-                        } else {
-                            String::new()
-                        });
-                    }
+                    Err(_) => r.n.uncut += 1,
                 }
             }
         }
@@ -316,82 +238,19 @@ pub(crate) fn on_walk(ctx: &Ctx<'_>, plan: &WhirBlockPlan, of: PartsOf) -> Resul
     Ok(())
 }
 
-/// A group's fresh calls against `release`'s frozen cut of its key `key`: `None` when the release
-/// holds none; else equal, or the difference named. The fresh calls without a pinned template are
-/// glue (the release's own filter); a group not cut as the walk has no calls.
-fn cut_difference(
-    release: &PieceRelease,
-    key: &str,
-    calls: Result<Vec<CutCall>, String>,
-) -> Option<Result<(), String>> {
-    let frozen = release.cut_for(key)?;
-    let fresh: Vec<CutCall> = calls
-        .map(|v| {
-            v.into_iter()
-                .filter(|x| match x.key {
-                    KeyRef::Piece(d) => release.template_by_digest(&d).is_some(),
-                    KeyRef::Hint(_) => true,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if fresh.as_slice() == frozen {
-        return Some(Ok(()));
-    }
-    Some(Err(format!(
-        "group key {}: frozen {} calls, fresh {} (first difference at call {})",
-        &key[..key.len().min(48)],
-        frozen.len(),
-        fresh.len(),
-        frozen
-            .iter()
-            .zip(&fresh)
-            .position(|(a, b)| a != b)
-            .unwrap_or(frozen.len().min(fresh.len()))
-    )))
-}
-
-/// Ends the recording: section (d)'s release form (the replayable templates, the hint keys of
-/// the kept cuts, each agreed group key's cut with its unreplayable calls as glue) and a summary.
+/// Ends the recording: section (d)'s release form (the replayable templates and the hint keys)
+/// and a summary.
 pub(crate) fn finish_record() -> Result<(Vec<u8>, String), String> {
     let Some(Recorder::Record(r)) = recorder().take() else {
         return Err("the piece recording was not begun".into());
     };
-    let ok: HashSet<[u8; 32]> = r.lib.replayable_digests();
-    let mut cuts: BTreeMap<String, Vec<CutCall>> = BTreeMap::new();
-    let mut hints: BTreeSet<[u8; 32]> = BTreeSet::new();
-    let (mut kept, mut glued) = (0usize, 0usize);
-    for (key, calls) in &r.cuts {
-        let Some(calls) = calls else {
-            continue;
-        };
-        let v: Vec<CutCall> = calls
-            .iter()
-            .filter(|x| match x.key {
-                KeyRef::Piece(d) => ok.contains(&d),
-                KeyRef::Hint(_) => true,
-            })
-            .copied()
-            .collect();
-        glued += calls.len() - v.len();
-        kept += v.len();
-        for x in &v {
-            if let KeyRef::Hint(d) = x.key {
-                hints.insert(d);
-            }
-        }
-        if !v.is_empty() {
-            cuts.insert(key.clone(), v);
-        }
-    }
-    let hints: Vec<[u8; 32]> = hints.into_iter().collect();
-    let bytes = r.lib.release_bytes(r.order, &hints, &cuts);
+    let hints: Vec<[u8; 32]> = r.hints.into_iter().collect();
+    let bytes = r.lib.release_bytes(r.order, &hints);
     let (all, replayable) = r.lib.sizes();
     let n = &r.n;
     let line = format!(
         "PIECES order {} proofs {} (ranges {} not recorded) groups {} calls {} (hint {}) | \
-         templates {all} keys, {replayable} replayable, {} unstable | cuts {} group keys \
-         ({} conflicting, {} groups uncut), {kept} calls kept, {glued} unreplayable as glue | \
+         templates {all} keys, {replayable} replayable, {} unstable | {} groups uncut | \
          hint keys {} | section (d) {} bytes",
         r.order,
         n.proofs,
@@ -400,8 +259,6 @@ pub(crate) fn finish_record() -> Result<(Vec<u8>, String), String> {
         n.calls,
         n.hint_calls,
         r.lib.unstable.len(),
-        cuts.len(),
-        n.conflicts,
         n.uncut,
         hints.len(),
         bytes.len()
@@ -409,36 +266,14 @@ pub(crate) fn finish_record() -> Result<(Vec<u8>, String), String> {
     Ok((bytes, line))
 }
 
-/// Ends a check: `Err` naming the first differing groups when any frozen cut is not the fresh
-/// one; else the counts.
-pub(crate) fn finish_check() -> Result<String, String> {
-    let Some(Recorder::Check(c)) = recorder().take() else {
-        return Err("the piece cut check was not begun".into());
-    };
-    let line = format!(
-        "PIECE CUTS proofs {} groups compared {} equal {} differ {} (no frozen cut: {})",
-        c.proofs,
-        c.compared,
-        c.equal,
-        c.differ.len(),
-        c.no_cut
-    );
-    if c.differ.is_empty() {
-        Ok(line)
-    } else {
-        let named: Vec<&String> = c.differ.iter().filter(|s| !s.is_empty()).collect();
-        Err(format!("{line}: {named:?}"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::Flat;
     use super::super::pcut::{PCut, piece_key};
-    use super::{cut_calls, cut_difference};
-    use crate::lfm::builder::kc_piece::{CutCall, KeyRef, PieceLib, PieceMode, PieceRelease};
+    use super::cut_calls;
+    use crate::lfm::builder::kc_piece::{CutCall, KeyRef};
 
-    /// A frozen cut is the piece cut's runs of leaves of one span: a live span its exact key, a
+    /// A recorded cut is the piece cut's runs of leaves of one span: a live span its exact key, a
     /// hint span its structural key over the run; leaves of no span are glue.
     #[test]
     fn a_cut_is_the_runs_of_one_span() {
@@ -513,39 +348,5 @@ mod tests {
             piece_key("hint", &fl, &kinds, 3, 4),
             "a hint call's key covers its run"
         );
-    }
-
-    /// The cut check: a fresh cut equal to the frozen one passes, a moved edge or a group not cut
-    /// is a difference, a fresh call without a pinned template is glue, and a key the release
-    /// holds no cut for is not compared.
-    #[test]
-    fn the_cut_check_names_a_moved_edge() {
-        let h = [3u8; 32];
-        let call = |lo, hi, key| CutCall { lo, hi, key };
-        let cuts = std::collections::BTreeMap::from([(
-            "g".to_string(),
-            vec![call(0, 2, KeyRef::Hint(h)), call(4, 5, KeyRef::Hint(h))],
-        )]);
-        let lib = PieceLib::new(PieceMode::Full);
-        let release = PieceRelease::parse(&lib.release_bytes(2, &[h], &cuts)).expect("parses");
-        let frozen = cuts["g"].clone();
-        assert_eq!(
-            cut_difference(&release, "g", Ok(frozen.clone())),
-            Some(Ok(()))
-        );
-        let mut unpinned = frozen.clone();
-        unpinned.insert(1, call(2, 3, KeyRef::Piece([9; 32])));
-        assert_eq!(cut_difference(&release, "g", Ok(unpinned)), Some(Ok(())));
-        let mut moved = frozen.clone();
-        moved[1].lo = 3;
-        assert!(matches!(
-            cut_difference(&release, "g", Ok(moved)),
-            Some(Err(_))
-        ));
-        assert!(matches!(
-            cut_difference(&release, "g", Err("uncut".into())),
-            Some(Err(_))
-        ));
-        assert_eq!(cut_difference(&release, "other", Ok(frozen)), None);
     }
 }

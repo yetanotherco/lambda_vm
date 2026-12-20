@@ -1696,6 +1696,7 @@ mod tests {
                 f,
                 b3: 0,
                 b2: 0,
+                cut: None,
             }],
             tail: Flat::default(),
             front_end: 3,

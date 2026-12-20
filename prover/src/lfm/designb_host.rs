@@ -2538,26 +2538,28 @@ pub(crate) fn order_fast(
     Ok(order)
 }
 
-/// Layout v3's cuts the prover pages the closed program's level 1 by: per plan group its stand-in
-/// cut ([`sched2::pcut::standin_cuts`]).
+/// Layout v3's cuts the prover pages the closed program's level 1 by: per plan group its cut
+/// ([`sched2::pcut::closed_cuts_v3`]).
 #[cfg(feature = "designb-v3")]
 pub(crate) type V3Cuts = sched2::pcut::RawCuts;
 #[cfg(not(feature = "designb-v3"))]
 pub(crate) type V3Cuts = ();
 
-/// Layout v3's cuts of the closed program `plan` (the stand-in provider over the process's piece
-/// library; none: every group glue), made beside level 1's emission.
+/// Layout v3's cuts of the closed program `plan` under the pinned K / C bundle's piece library
+/// (section (d); none: every group glue), each F / W / P group cut as the verifier's walk cuts it
+/// ([`sched2::pcut::closed_cuts_v3`]), made beside level 1's emission.
 #[cfg(feature = "designb-v3")]
 pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cuts, String> {
     let table = super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     let groups = plan.s2_groups_of(super::whir_block::PartsOf::Closed)?.len();
-    match sched2::pcut::standin_lib()? {
-        Some(lib) => {
-            let (raw, st) =
-                sched2::pcut::standin_cuts(plan, table, lib, rayon::current_num_threads())?;
+    match super::kc_bundle::release_pieces()? {
+        Some(rel) => {
+            let (raw, ms) =
+                sched2::pcut::closed_cuts_v3(plan, table, rel, rayon::current_num_threads())?;
             eprintln!(
-                "PAGED L1 V3 CUTS: stand-in cut {:.1} ms ({} groups cut, {} skipped, {} calls)",
-                st.ms, st.cut, st.skipped, st.calls
+                "PAGED L1 V3 CUTS: {ms:.1} ms ({} groups cut, {} calls)",
+                raw.iter().flatten().count(),
+                raw.iter().flatten().map(|c| c.1.len()).sum::<usize>()
             );
             Ok(raw)
         }

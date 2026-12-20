@@ -19,8 +19,7 @@
 //! version 3) section (d), the piece library (piece review F4): a u32 length and that many bytes,
 //! empty when the release has none; else the release form of
 //! [`super::builder::kc_piece::PieceRelease`] (its modes, level 1's order, the replayable
-//! templates by key digest, the hint keys, each F / W / P group's frozen call cut), parsed
-//! strictly. Pinned with the rest of the file by the version-7 key's bit 4.
+//! templates by key digest, the hint keys), parsed strictly. Pinned with the rest of the file by the version-7 key's bit 4.
 //!
 //! The loader ([`KcBundle::parse`]) refuses by name: another magic, version or domain, another
 //! source digest, a truncated or overlong file, a section out of order or with a repeated digest,
@@ -475,7 +474,6 @@ pub(crate) fn hex(d: &[u8; 32]) -> String {
 /// The pinned bundle's piece library (section (d)): `None` when [`KC_BUNDLE_ENV`] is unset or the
 /// bundle carries none (every piece runs its body).
 #[cfg(any(test, feature = "canon-tiers"))]
-#[allow(dead_code)] // the verifier's item path (lane I2) takes it
 pub(crate) fn release_pieces()
 -> Result<Option<&'static super::builder::kc_piece::PieceRelease>, String> {
     Ok(release_bundle()?.and_then(|(_, b)| b.pieces.as_ref()))

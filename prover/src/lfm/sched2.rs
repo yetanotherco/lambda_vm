@@ -46,11 +46,12 @@ pub(crate) mod units;
 pub(crate) mod items;
 
 /// The piece cut of a group, each word's recipe kind and a call's structural key (shared by the
-/// harnesses, layout v3's stand-in cut provider and the piece release's recording).
+/// harnesses and the piece release's recording), and layout v3's cut of a group from its own
+/// emission ([`pcut::live_cut`], shared by the prover and the verifier).
 #[path = "sched2_pcut.rs"]
 pub(crate) mod pcut;
 
-/// The piece release's recording at release (the K / C bundle's census) and its cut check.
+/// The piece release's recording at release (the K / C bundle's census).
 #[path = "sched2_prec.rs"]
 pub(crate) mod prec;
 
@@ -1196,6 +1197,11 @@ pub(crate) struct Stats {
     pub(crate) expand_ms: f64,
     pub(crate) total_ms: f64,
     pub(crate) first_diff: Option<String>,
+    /// Layout v3: the group's cut (its leaf count and calls, [`pcut::live_cut`]) from its own
+    /// emission under the pinned release's cut library (one group's stats; never summed).
+    pub(crate) v3_cut: Option<(usize, Vec<items::V3Call>)>,
+    /// Layout v3: the cut-library calls the group's emission recorded (hits and misses).
+    pub(crate) v3_calls: usize,
     /// Missed groups: emission ms and post-processing (selects, cut, digests) ms, summed.
     pub(crate) emit_ms: f64,
     pub(crate) post_ms: f64,
@@ -1445,6 +1451,36 @@ fn bodies_fused(
     Ok((out, val0s, unread, n3, n2))
 }
 
+/// The leaves [`bodies_fused`] derives from `raw` ([`cut_raw`]'s ranges, a gap split at its hints,
+/// each hint one leaf), as instruction ranges.
+fn leaf_ranges(
+    instrs: &[Instr],
+    raw: &[(usize, usize, &'static str, bool)],
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(raw.len());
+    for &(lo, hi, _, gap) in raw {
+        if !gap {
+            out.push((lo, hi));
+            continue;
+        }
+        let mut i = lo;
+        while i < hi {
+            if matches!(instrs[i], Instr::Hint { .. }) {
+                out.push((i, i + 1));
+                i += 1;
+            } else {
+                let mut j = i + 1;
+                while j < hi && !matches!(instrs[j], Instr::Hint { .. }) {
+                    j += 1;
+                }
+                out.push((i, j));
+                i = j;
+            }
+        }
+    }
+    out
+}
+
 fn b_prefix(instrs: &[Instr]) -> (Vec<u32>, Vec<u32>) {
     let mut p3 = Vec::with_capacity(instrs.len() + 1);
     let mut p2 = Vec::with_capacity(instrs.len() + 1);
@@ -1489,6 +1525,7 @@ fn record_group(
     absolute: &Arc<[bool]>,
     st: &mut Stats,
     spare: &mut Option<(Vec<Instr>, Vec<u64>)>,
+    v3: Option<&'static super::super::builder::kc_piece::PieceRelease>,
 ) -> Result<GroupRec, String> {
     let t_emit = Instant::now();
     let first = b.next_addr();
@@ -1499,9 +1536,18 @@ fn record_group(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
+    // Layout v3: the pinned release's cut library over this emission (its calls recorded).
+    if let Some(rel) = v3 {
+        b.set_pieces(Some(rel.itemizer()));
+    }
     let mut at = 0u32;
     let r = plan.s2_emit_group(b, front, g, &mut at);
     hook::ON.with(|o| o.set(false));
+    let v3_lib = if v3.is_some() {
+        Some(b.take_pieces().ok_or("layout v3: the cut library is gone")?)
+    } else {
+        None
+    };
     let outputs = r?;
     let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     let piece = b.seal();
@@ -1590,6 +1636,18 @@ fn record_group(
     let tp = Instant::now();
     let raw = cut_raw(instrs.len(), &marks)?;
     st.post_parts[1] += tp.elapsed().as_secs_f64() * 1e3;
+    // Layout v3: this group's cut over its own leaves (the raw ranges split at gap hints, as the
+    // fused pass below splits them), checked against the fused pass's leaf count.
+    let v3_cut = match (v3, &v3_lib) {
+        (Some(rel), Some(lib)) => {
+            let leaves = leaf_ranges(&instrs, &raw);
+            let calls = pcut::live_cut(instrs.len(), &leaves, &marks, lib, rel.hint_key())
+                .map_err(|e| format!("group {g}: {e}"))?;
+            st.v3_calls += lib.calls.len();
+            Some((leaves.len(), calls))
+        }
+        _ => None,
+    };
     let tp = Instant::now();
     let mut new = 0usize;
     let (per, val0s, unread, n3, n2) = bodies_fused(
@@ -1604,6 +1662,15 @@ fn record_group(
         &mut new,
     )?;
     st.post_parts[3] += tp.elapsed().as_secs_f64() * 1e3;
+    if let Some((n, _)) = &v3_cut
+        && *n != per.len()
+    {
+        return Err(format!(
+            "layout v3: group {g}'s cut has {n} leaves, its emission {}: refused",
+            per.len()
+        ));
+    }
+    st.v3_cut = v3_cut;
     let tp = Instant::now();
     st.new_digests += new;
     st.leaves_emitted += per.len();
@@ -2138,6 +2205,9 @@ pub(crate) struct GroupPart {
     f: u64,
     b3: u64,
     b2: u64,
+    /// Layout v3: the group's cut from its own emission (an F / W / P group of the closed
+    /// program under the pinned release), else `None`.
+    pub(crate) cut: Option<(usize, Vec<items::V3Call>)>,
 }
 
 impl GroupPart {
@@ -2269,6 +2339,14 @@ fn walk_parts(
     // Each walked group's class, by its own index (a range leaf's groups are not leaf 0's).
     let classes_of = plan.group_classes_of(&groups);
     let classes_of = &classes_of;
+    // Layout v3 (the closed program): each F / W / P group's cut is collected from its own full
+    // emission under the pinned release's cut library ([`pcut::live_cut`]); such a group always
+    // takes the full emission below. None: no release pinned, or order 2.
+    let v3_lib = if super::L1_ORDER_VERSION == 3 && of == PartsOf::Closed {
+        super::super::kc_bundle::release_pieces()?
+    } else {
+        None
+    };
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Result<(GroupOut, Stats, f64), String>>>> =
         Mutex::new((0..groups.len()).map(|_| None).collect());
@@ -2393,6 +2471,8 @@ fn walk_parts(
                         // K / C replay stage 1: a K or C group takes its macro only when the shared
                         // classifier's admission accepts it ([`kc_shape::kc_admit`], no shape
                         // built); any other takes the full emission below.
+                        let v3_collect = v3_lib
+                            .filter(|_| matches!(classes_of.get(i).copied(), Some('F' | 'W' | 'P')));
                         let kc_admitted = match classes_of.get(i).copied() {
                             Some(c @ ('K' | 'C')) if macro_class => {
                                 let facts = plan.kc_facts(&front, g, &b, Some(c))?;
@@ -2423,6 +2503,7 @@ fn walk_parts(
                         }
                         if instance
                             && kc_admitted
+                            && v3_collect.is_none()
                             && let Some(rec) = confirmed.clone()
                         {
                             let first = b.next_addr();
@@ -2554,6 +2635,7 @@ fn walk_parts(
                         }
                         if !instance
                             && !ctx.capture
+                            && v3_collect.is_none()
                             && let Some(rec) = confirmed
                             && (!rec.label_fixed || rec.label == args.label)
                         {
@@ -2572,6 +2654,7 @@ fn walk_parts(
                             absolute_ref,
                             &mut gst,
                             &mut spare,
+                            v3_collect,
                         )?);
                         if !ctx.learn {
                             return Ok(GroupOut::Rec(rec, args, false, None));
@@ -2742,6 +2825,7 @@ fn walk_parts(
         st.kc_ineligible += gst.kc_ineligible;
         st.kc_shadow_equal += gst.kc_shadow_equal;
         st.kc_shadow_uncovered += gst.kc_shadow_uncovered;
+        st.v3_calls += gst.v3_calls;
         st.group_strip.push(gst.strip_ms);
         st.segs.extend(gst.segs.iter().copied());
         for k in 0..5 {
@@ -2854,13 +2938,14 @@ fn walk_parts(
         .into_iter()
         .zip(bases)
         .map(
-            |((GroupOut::Rec(rec, args, _, cap), _, _), (f, b3, b2))| GroupPart {
+            |((GroupOut::Rec(rec, args, _, cap), gst, _), (f, b3, b2))| GroupPart {
                 rec,
                 args,
                 cap,
                 f,
                 b3,
                 b2,
+                cut: gst.v3_cut,
             },
         )
         .collect();

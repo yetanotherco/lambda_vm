@@ -635,7 +635,7 @@ impl V3 {
 /// verifier's reductions; the items do not depend on them.
 pub(crate) fn l1_items_v3(
     parts: &[Flat],
-    cuts: &[Option<Vec<V3Call>>],
+    cuts: &[Option<&[V3Call]>],
     kinds: Option<&[Vec<u8>]>,
     rom: RowsOf<'_>,
 ) -> Result<V3, String> {
@@ -656,7 +656,7 @@ pub(crate) fn l1_items_v3(
         let cut = if pi == 0 || pi == parts.len() - 1 {
             None
         } else {
-            cuts[pi - 1].as_deref()
+            cuts[pi - 1]
         };
         let mut calls: Vec<GCall> = Vec::new();
         let glue = |lo: usize, hi: usize, calls: &mut Vec<GCall>| {
@@ -807,10 +807,12 @@ fn hint_items(
 }
 
 /// ★ The verifier's layout v3 of level 1 from its walk: the walk's leaves ([`expand_parts`]),
-/// each word's recipe kind (the front and the tail: outside cells), the groups' cuts from the
-/// stand-in provider ([`super::pcut::standin_cuts`]), the items ([`l1_items_v3`]) checked to
-/// expand to the walk's leaves exactly (refused otherwise) and their reductions. Returns the
-/// items and a line of stage timings.
+/// each word's recipe kind (the front and the tail: outside cells), the groups' cuts the walk
+/// collected from its own F / W / P emissions ([`super::pcut::live_cut`]; a cut whose leaf count
+/// is not its group's is refused), the items ([`l1_items_v3`]) checked to expand to the walk's
+/// leaves exactly (refused otherwise) and their reductions. Diagnostic `DBV_CROSS=1`: the
+/// prover's cuts ([`super::pcut::closed_cuts_v3`]) recomputed and required equal, call for call.
+/// Returns the items and a line of stage timings.
 pub(crate) fn verifier_v3(
     plan: &WhirBlockPlan,
     table: &'static ShapeTable,
@@ -837,11 +839,48 @@ pub(crate) fn verifier_v3(
     }
     kinds.push(vec![3; flats[n - 1].words.len()]);
     let leaves: Vec<usize> = flats[1..n - 1].iter().map(Flat::len).collect();
-    let (raw, st) = match super::pcut::standin_lib()? {
-        Some(lib) => super::pcut::standin_cuts(plan, table, lib, workers)?,
-        None => (vec![None; leaves.len()], Default::default()),
+    let raw: Vec<&Option<(usize, Vec<V3Call>)>> = parts.groups.iter().map(|g| &g.cut).collect();
+    let cuts = super::pcut::fit_cuts(&raw, &leaves)?;
+    let (cut_groups, cut_calls) = (
+        cuts.iter().flatten().count(),
+        cuts.iter().flatten().map(|c| c.len()).sum::<usize>(),
+    );
+    let cross = if std::env::var("DBV_CROSS").is_ok_and(|v| v == "1")
+        && let Some(rel) = super::super::super::kc_bundle::release_pieces()?
+    {
+        let (prover, ms) = super::pcut::closed_cuts_v3(plan, table, rel, workers)?;
+        if prover.len() != raw.len() {
+            return Err(format!(
+                "layout v3: the prover's cuts cover {} groups, the walk's {}: refused",
+                prover.len(),
+                raw.len()
+            ));
+        }
+        for (u, (p, w)) in prover.iter().zip(&raw).enumerate() {
+            if p != *w {
+                let at = match (p, w) {
+                    (Some(p), Some(w)) => p
+                        .1
+                        .iter()
+                        .zip(&w.1)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(p.1.len().min(w.1.len())),
+                    _ => 0,
+                };
+                return Err(format!(
+                    "layout v3: group {u}'s cut differs between the prover ({:?} leaves, {:?} \
+                     calls) and the walk ({:?} leaves, {:?} calls), first at call {at}: refused",
+                    p.as_ref().map(|c| c.0),
+                    p.as_ref().map(|c| c.1.len()),
+                    w.as_ref().map(|c| c.0),
+                    w.as_ref().map(|c| c.1.len()),
+                ));
+            }
+        }
+        format!(" | DBV CROSS cuts: prover == walk ({ms:.1} ms)")
+    } else {
+        String::new()
     };
-    let (cuts, dropped) = super::pcut::fit_cuts(&raw, &leaves)?;
     let t = Instant::now();
     let rows_of = rom_rows(rom);
     let mut v = l1_items_v3(&flats, &cuts, Some(&kinds), &rows_of)?;
@@ -853,14 +892,9 @@ pub(crate) fn verifier_v3(
     v.reds = reductions(&mut v.items, &v.tmpls);
     let red_ms = t.elapsed().as_secs_f64() * 1e3;
     let line = format!(
-        "expand {expand_ms:.1} ms | stand-in cut {:.1} ms ({} groups cut, {} skipped, {dropped} dropped, {} \
-         calls) | \
+        "expand {expand_ms:.1} ms | walk cuts ({cut_groups} groups cut, {cut_calls} calls) | \
          items {items_ms:.1} ms ({} items, {} templates) | expansion check {check_ms:.1} ms \
-         ({checked} leaves EQUAL) | reductions {red_ms:.1} ms",
-        st.ms,
-        st.cut,
-        st.skipped,
-        st.calls,
+         ({checked} leaves EQUAL) | reductions {red_ms:.1} ms{cross}",
         v.items.len(),
         v.tmpls.len()
     );
@@ -869,7 +903,7 @@ pub(crate) fn verifier_v3(
 
 /// ★ The prover's layout v3 of level 1 over its own leaves (`per`: each leaf's template, words,
 /// rows per chip, program order): the parts the verifier's walk has (the front, each group's
-/// unit, the tail; no leaf between two units), the cuts that fit the units ([`super::pcut::fit_cuts`]),
+/// unit, the tail; no leaf between two units), the cuts checked against the units ([`super::pcut::fit_cuts`]),
 /// the items ([`l1_items_v3`], each template's rows its leaves'). Returns each item as (first
 /// leaf, leaves per repeat, rows per repeat, repeats) for [`super::super::page_order_v3`].
 #[allow(clippy::type_complexity)]
@@ -905,7 +939,8 @@ pub(crate) fn prover_v3_items(
     );
     parts.push(flat_of(last, per.len()));
     let leaves: Vec<usize> = units.iter().map(|u| u.1 - u.0).collect();
-    let (cuts, _) = super::pcut::fit_cuts(raw, &leaves)?;
+    let raw: Vec<&Option<(usize, Vec<V3Call>)>> = raw.iter().collect();
+    let cuts = super::pcut::fit_cuts(&raw, &leaves)?;
     let mut rows: HashMap<u128, [u32; NUM_CHIPS]> = HashMap::new();
     for p in per {
         if *rows.entry(p.0).or_insert(p.2) != p.2 {

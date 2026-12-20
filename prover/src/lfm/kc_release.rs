@@ -52,11 +52,11 @@ pub fn kc_bundle_of_proofs(
         let t = std::time::Instant::now();
         let b = super::kc_bundle::KcBundle::parse(&out)?;
         let parse_ms = t.elapsed().as_secs_f64() * 1e3;
-        let (templates, hints, cuts) = b.pieces.as_ref().map_or((0, 0, 0), |p| p.sizes());
+        let (templates, hints) = b.pieces.as_ref().map_or((0, 0), |p| p.sizes());
         let line = format!(
             "KCBUNDLE proofs {} bus decisions {} fixed-row lists {} bytes {} blake3 {} source {}\n\
              {pieces_line}\nKCBUNDLE section (d): {} bytes, {templates} templates, {hints} hint \
-             keys, {cuts} cuts; the bundle parsed in {parse_ms:.1} ms",
+             keys; the bundle parsed in {parse_ms:.1} ms",
             proofs.len(),
             b.buses.len(),
             b.rows.len(),
@@ -75,49 +75,5 @@ pub fn kc_bundle_of_proofs(
     {
         let _ = (elf, key, proofs);
         Err("kcbundle needs the design B walk (build with --features canon-tiers)".into())
-    }
-}
-
-/// The frozen cuts of `bundle`'s piece library (section (d)) against each proof's fresh piece
-/// cuts: every proof verified under `key` (the design B environment set as for a verify, the
-/// bundle not pinned), each closed-block F / W / P group's cut taken on the verifier's walk with
-/// the release's filter and compared with the frozen cut of its group key. `Err` names the
-/// first differing groups.
-pub fn kc_piece_cut_check(
-    elf: &[u8],
-    key: &VerifierKey,
-    bundle: &[u8],
-    proofs: &[Vec<u8>],
-) -> Result<String, String> {
-    #[cfg(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    ))]
-    {
-        use super::levels_file::BlockLevelsFile;
-        let b = super::kc_bundle::KcBundle::parse(bundle)?;
-        let release = b.pieces.ok_or("the K / C bundle holds no piece library")?;
-        super::designb_host::sched2::prec::begin_check(release);
-        for (i, bytes) in proofs.iter().enumerate() {
-            let range = BlockLevelsFile::is_range_published(bytes);
-            let (level, file) = if range {
-                BlockLevelsFile::from_range_published(bytes, None)?
-            } else {
-                BlockLevelsFile::from_published(bytes, None)?
-            };
-            key.verify_ethrex(elf, &file, level, range, None)
-                .map_err(|e| format!("proof {i}: {e}"))?;
-        }
-        super::designb_host::sched2::prec::finish_check()
-    }
-    #[cfg(not(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    )))]
-    {
-        let _ = (elf, key, bundle, proofs);
-        Err("kccuts needs the design B walk (build with --features canon-tiers)".into())
     }
 }
