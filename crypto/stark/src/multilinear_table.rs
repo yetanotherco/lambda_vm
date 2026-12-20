@@ -64,7 +64,7 @@ pub use batched::{
 /// Keeping the construction in one place is the point: if the two sides laid
 /// out factors separately they could assign a column a different slot, and
 /// every claim would then be about a different table than the one committed.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TableLayout<'a, F, E>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E>,
@@ -180,6 +180,24 @@ where
         self.preprocessed_count = 0;
         self.shape.set_tiled_prefix(columns);
         Ok(self)
+    }
+
+    /// This layout at `num_vars` variables: what [`Self::new`] gives for the same arguments at
+    /// that height. The construction stores the height and reads it nowhere: the slots, the
+    /// factor kinds, the compiled steps and the degree come from the program, the constraint
+    /// metadata and the width alone. Refuses a layout with a tiled prefix, whose bodies are
+    /// checked against the height.
+    pub fn at_num_vars(&self, num_vars: usize) -> Self {
+        assert_eq!(
+            self.shape.tiled_prefix_len(),
+            0,
+            "a tiled prefix is bound to its height"
+        );
+        let mut layout = self.clone();
+        layout.num_vars = num_vars;
+        layout.leaves.set_num_vars(num_vars);
+        layout.shape.set_num_vars(num_vars);
+        layout
     }
 
     /// Keep a layout after its AIR goes away.

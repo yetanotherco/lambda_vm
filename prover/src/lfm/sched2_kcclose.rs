@@ -759,8 +759,9 @@ pub(crate) fn closed_lib() -> Result<Option<&'static ClosedLib>, String> {
     static LIB: OnceLock<Result<Option<ClosedLib>, String>> = OnceLock::new();
     LIB.get_or_init(|| {
         #[cfg(feature = "canon-tiers")]
-        if let Some((_, recs, _)) = super::super::verify::release_macros()? {
-            return lib_of(recs.iter().map(|(k, r)| (k.as_str(), r))).map(Some);
+        if let Some((_, file)) = super::super::verify::release_macros()? {
+            let recs = file.all()?;
+            return lib_of(recs.iter().map(|(k, r)| (*k, r))).map(Some);
         }
         Ok(None)
     })

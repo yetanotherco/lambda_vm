@@ -4358,6 +4358,7 @@ pub(super) fn verify_blake3_block_compression_using(
         let kc = None;
         // Design B change U: the tier file likewise.
         super::designb_tier::check_tiers_pin(key.verifier_key())?;
+        lap.stamp("release files read and held to the key");
         // Design B with the release key: the plan's lean parts and the walk read the release
         // shape table of the ELF (built once a process).
         let release = match level1_key(LastProof::Tight(body))? {

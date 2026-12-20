@@ -1204,7 +1204,7 @@ pub(crate) struct Ctx<'a> {
     /// The release memo on disk: written by the sweep, read lazily by a frozen walk.
     pub(crate) disk: Disk<'a>,
     /// Stored macros (change L): every confirmed record is a K or C group's structure alone
-    /// ([`parse_macros`]). A K or C group whose key it holds takes a stripped run of its own
+    /// ([`MacroFile`]). A K or C group whose key it holds takes a stripped run of its own
     /// emitter for its literal lanes; a group of any other class, or a capture that does not fit
     /// the record, is emitted as without it.
     pub(crate) capture: bool,
@@ -2896,6 +2896,13 @@ fn walk_parts(
                                 .insert(key.clone(), MemoState::Confirmed(rec.clone()));
                             confirmed = Some(rec);
                         }
+                        // A release macro is for a capturing walk only: it holds no literal lanes.
+                        if confirmed.is_none()
+                            && ctx.capture
+                            && let Disk::Macros(file) = ctx.disk
+                        {
+                            confirmed = file.get(key).transpose()?;
+                        }
                         // ★ The K / C replay (the default under a pinned bundle, review
                         // R-KCREPLAY-RO): an admitted K / C group whose key has a record takes
                         // the record's lanes over its own plan values, nothing emitted, when the
@@ -4051,12 +4058,19 @@ pub(crate) fn schedule_entries(
             let memo: Memo = Mutex::new(HashMap::new());
             let full = Ctx {
                 memo: &memo,
+                disk: Disk::None,
                 capture: false,
                 kc: KcWalk::Off,
                 ..*ctx
             };
             let mut fst = Stats::default();
             let fparts = walk_parts(&full, plan, of, workers, &mut fst)?;
+            if fst.hits != 0 {
+                return Err(format!(
+                    "design B verify: {} groups of the walk with every group emitted took a record",
+                    fst.hits
+                ));
+            }
             let (fentries, fleaves, _) = entries_of_parts(&fparts, workers)?;
             let r = entries_equal(&entries, &fentries).and_then(|()| {
                 (fleaves == leaves)
@@ -4474,6 +4488,7 @@ fn macro_key_class(key: &str) -> Option<char> {
 
 /// The release macros of K and C groups (change L, stored macros): per structural key, a
 /// group's record without its literal lanes.
+#[cfg(test)]
 pub(crate) struct Macros {
     pub(crate) recs: HashMap<String, Arc<GroupRec>>,
     /// BLAKE3 of the file after its magic and digest (as checked against its header).
@@ -4497,65 +4512,136 @@ pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
     v
 }
 
-/// ★ Reads a release macro file (`DBMAC003`, little endian): BLAKE3 of the rest (32 bytes), the
-/// record count, then per record its key (length, bytes) and its record ([`record_bytes`]: length,
-/// bytes). Every word of a macro is derived per block: its recipes resolve at the group's own
-/// bases and arguments, and its literal lanes come from the group's own stripped emission. So it
-/// refuses a record holding a fitted word (`Rc::Aff`, in a run or a front read) or stored literal
-/// lanes, a record without its structural stream digest (a block's stripped run takes a macro
-/// only when its own stream has that digest: [`capture_fits`]), a key that is not a K, C or E
-/// group's ([`macro_key_class`]), a key twice, a malformed or truncated record, bytes after the
-/// last record, and a digest that differs from its header.
+/// A release macro file (`DBMAC003`) held as the bytes read. [`Self::open`] checks the whole file
+/// against its digest and indexes every key; a record is decoded and checked the first time it is
+/// asked for ([`Self::get`]), from the same bytes, and kept. A verify asks for a few of the
+/// file's records.
+pub(crate) struct MacroFile {
+    bytes: Vec<u8>,
+    recs: HashMap<String, MacroAt>,
+    /// BLAKE3 of the file after its magic and digest (as checked against its header).
+    pub(crate) digest: [u8; 32],
+}
+
+/// One record of a [`MacroFile`]: its number, its bytes' place, and the record once decoded.
+struct MacroAt {
+    no: usize,
+    at: std::ops::Range<usize>,
+    rec: std::sync::OnceLock<Result<Arc<GroupRec>, String>>,
+}
+
+impl MacroFile {
+    /// ★ Opens a release macro file (`DBMAC003`, little endian): BLAKE3 of the rest (32 bytes),
+    /// the record count, then per record its key (length, bytes) and its record
+    /// ([`record_bytes`]: length, bytes). Refuses a digest that differs from its header, a key
+    /// that is not a K, C or E group's ([`macro_key_class`]), a key twice, a truncated file and
+    /// bytes after the last record. What a record holds is checked by [`Self::get`].
+    pub(crate) fn open(bytes: Vec<u8>) -> Result<Self, String> {
+        let d = bytes.as_slice();
+        if d.len() < 48 || &d[..8] != b"DBMAC003" {
+            return Err("not a DBMAC003 file".into());
+        }
+        let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
+        let digest = *blake3::hash(&d[40..]).as_bytes();
+        if digest != want {
+            return Err("the macro digest differs from its header".into());
+        }
+        let mut at = 40usize;
+        let mut take = |n: usize| -> Result<std::ops::Range<usize>, String> {
+            let end = at
+                .checked_add(n)
+                .filter(|&e| e <= d.len())
+                .ok_or_else(|| format!("truncated at byte {at}"))?;
+            Ok(std::mem::replace(&mut at, end)..end)
+        };
+        let u64_ = |r: std::ops::Range<usize>| {
+            u64::from_le_bytes(d[r].try_into().expect("8 bytes")) as usize
+        };
+        let n = u64_(take(8)?);
+        let mut recs = HashMap::with_capacity(n.min(1 << 16));
+        for no in 0..n {
+            let kl = u64_(take(8)?);
+            let key = std::str::from_utf8(&d[take(kl)?])
+                .map_err(|_| format!("macro {no}: a key that is not UTF-8"))?
+                .to_string();
+            let rl = u64_(take(8)?);
+            let at = take(rl)?;
+            if macro_key_class(&key).is_none() {
+                return Err(format!("macro {no}: not a K, C or E group's key"));
+            }
+            let rec = Default::default();
+            if recs.insert(key, MacroAt { no, at, rec }).is_some() {
+                return Err(format!("macro {no}: a key twice"));
+            }
+        }
+        if at != d.len() {
+            return Err(format!("{} bytes past the last macro", d.len() - at));
+        }
+        Ok(Self {
+            bytes,
+            recs,
+            digest,
+        })
+    }
+
+    /// Every record, by its key.
+    pub(crate) fn all(&self) -> Result<Vec<(&str, Arc<GroupRec>)>, String> {
+        self.recs
+            .keys()
+            .map(|k| Ok((k.as_str(), self.get(k).ok_or("a key of the file")??)))
+            .collect()
+    }
+
+    /// How many records the file holds.
+    pub(crate) fn len(&self) -> usize {
+        self.recs.len()
+    }
+
+    /// ★ `key`'s record, decoded and checked the first time it is asked for; `None` when the file
+    /// holds none. Every word of a macro is derived per block: its recipes resolve at the group's
+    /// own bases and arguments, and its literal lanes come from the group's own stripped emission.
+    /// So it refuses a record holding a fitted word (`Rc::Aff`, in a run or a front read) or
+    /// stored literal lanes, a record without its structural stream digest (a block's stripped run
+    /// takes a macro only when its own stream has that digest: [`capture_fits`]) and a malformed
+    /// record.
+    pub(crate) fn get(&self, key: &str) -> Option<Result<Arc<GroupRec>, String>> {
+        let m = self.recs.get(key)?;
+        let checked = || {
+            let rec = record_of(&self.bytes[m.at.clone()])?;
+            let fitted = |r: &Rc| matches!(r, Rc::Aff(..));
+            if rec.runs.iter().any(|r| r.base.iter().any(fitted))
+                || rec.front_reads.iter().any(fitted)
+            {
+                return Err("a fitted word (Aff)".to_string());
+            }
+            if !rec.slots.is_empty() {
+                return Err("stored literal lanes".into());
+            }
+            if rec.stream == [0; 32] {
+                return Err("no structural stream digest".into());
+            }
+            Ok(Arc::new(rec))
+        };
+        Some(
+            m.rec
+                .get_or_init(|| checked().map_err(|e| format!("macro {}: {e}", m.no)))
+                .clone(),
+        )
+    }
+}
+
+/// Every record of a macro file at once ([`MacroFile`]), for the tests that walk them all.
+#[cfg(test)]
 pub(crate) fn parse_macros(d: &[u8]) -> Result<Macros, String> {
-    if d.len() < 48 || &d[..8] != b"DBMAC003" {
-        return Err("not a DBMAC003 file".into());
-    }
-    let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
-    let digest = *blake3::hash(&d[40..]).as_bytes();
-    if digest != want {
-        return Err("the macro digest differs from its header".into());
-    }
-    let mut at = 40usize;
-    let mut take = |n: usize| -> Result<&[u8], String> {
-        let s = at
-            .checked_add(n)
-            .and_then(|e| d.get(at..e))
-            .ok_or_else(|| format!("truncated at byte {at}"))?;
-        at += n;
-        Ok(s)
-    };
-    let u64_ = |s: &[u8]| u64::from_le_bytes(s.try_into().expect("8 bytes"));
-    let n = u64_(take(8)?) as usize;
-    let mut recs = HashMap::with_capacity(n.min(1 << 16));
-    for i in 0..n {
-        let kl = u64_(take(8)?) as usize;
-        let key = std::str::from_utf8(take(kl)?)
-            .map_err(|_| format!("macro {i}: a key that is not UTF-8"))?
-            .to_string();
-        let rl = u64_(take(8)?) as usize;
-        let rec = record_of(take(rl)?).map_err(|e| format!("macro {i}: {e}"))?;
-        if macro_key_class(&key).is_none() {
-            return Err(format!("macro {i}: not a K, C or E group's key"));
-        }
-        let fitted = |r: &Rc| matches!(r, Rc::Aff(..));
-        if rec.runs.iter().any(|r| r.base.iter().any(fitted)) || rec.front_reads.iter().any(fitted)
-        {
-            return Err(format!("macro {i}: a fitted word (Aff)"));
-        }
-        if !rec.slots.is_empty() {
-            return Err(format!("macro {i}: stored literal lanes"));
-        }
-        if rec.stream == [0; 32] {
-            return Err(format!("macro {i}: no structural stream digest"));
-        }
-        if recs.insert(key, Arc::new(rec)).is_some() {
-            return Err(format!("macro {i}: a key twice"));
-        }
-    }
-    if at != d.len() {
-        return Err(format!("{} bytes past the last macro", d.len() - at));
-    }
-    Ok(Macros { recs, digest })
+    let f = MacroFile::open(d.to_vec())?;
+    let recs = f.recs.keys().map(|k| {
+        let rec = f.get(k).expect("a key of the file")?;
+        Ok((k.clone(), rec))
+    });
+    Ok(Macros {
+        recs: recs.collect::<Result<_, String>>()?,
+        digest: f.digest,
+    })
 }
 
 /// Where the memo's records live besides memory.
@@ -4567,6 +4653,8 @@ pub(crate) enum Disk<'a> {
     Write(&'a MemoStore),
     /// The release memo, frozen: a key it holds is read on first use.
     Read(&'a MemoIndex),
+    /// The release macro file: a record is decoded and checked on first use.
+    Macros(&'a MacroFile),
 }
 
 /// The walk's level-1 schedule of one program (the closed block, or one two-card range leaf):
@@ -5027,7 +5115,7 @@ mod tests {
         // No structural stream digest.
         let mut nos = rec.clone();
         nos.stream = [0; 32];
-        assert!(refused(&macros_bytes(&[(K_KEY.into(), nos)])).contains("stream digest"));
+        assert!(refused(&macros_bytes(&[(K_KEY.into(), nos.clone())])).contains("stream digest"));
         // A key of another class (a page group, a mixed group).
         for k in [
             "PAGE_W/(8, 12)/Some(3);|L",
@@ -5067,6 +5155,35 @@ mod tests {
         let tag_at = rec_at + 8 + 16 + 4 + 4;
         bad[tag_at] = 9;
         assert!(refused(&rehash(&bad)).contains("macro 0"));
+        // A record is checked when it is asked for: the open takes a file with a bad record, its
+        // use is refused by name each time, the sound one beside it is one record for every use.
+        let mut aff = rec.clone();
+        aff.runs[0].base[3] = Rc::Aff(1, 2);
+        let f = MacroFile::open(macros_bytes(&[(C_KEY.into(), rec), (K_KEY.into(), aff)]))
+            .expect("the file opens");
+        for _ in 0..2 {
+            let e = f.get(K_KEY).expect("held").err().expect("refused");
+            assert_eq!(e, "macro 1: a fitted word (Aff)");
+        }
+        let c = || f.get(C_KEY).expect("held").expect("a sound record");
+        assert!(Arc::ptr_eq(&c(), &c()));
+        // Two threads asking for one bad record at once, its first use: both are refused.
+        let bytes = macros_bytes(&[(K_KEY.into(), nos)]);
+        for _ in 0..200 {
+            let f = MacroFile::open(bytes.clone()).expect("the file opens");
+            let start = std::sync::Barrier::new(2);
+            let ask = || {
+                start.wait();
+                f.get(K_KEY).expect("held").err()
+            };
+            let (a, b) = std::thread::scope(|s| {
+                let (a, b) = (s.spawn(ask), s.spawn(ask));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(a.as_deref(), Some("macro 0: no structural stream digest"));
+            assert_eq!(a, b);
+        }
+        assert!(f.get("CPU/(1, 1)/None;|L").is_none());
     }
 
     /// A toy group part on a uniform-literal builder after a one-constant release prologue (the

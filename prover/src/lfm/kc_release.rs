@@ -44,7 +44,8 @@ pub fn kc_bundle_of_proofs(
                 .file_digest,
             macros: release_macros()?
                 .ok_or("kcbundle: no release macros (LAMBDA_DESIGNB_MACROS)")?
-                .2,
+                .1
+                .digest,
         };
         let (pieces, pieces_line) = super::designb_host::sched2::prec::finish_record()?;
         super::kc_bundle::set_collected_pieces(pieces)?;

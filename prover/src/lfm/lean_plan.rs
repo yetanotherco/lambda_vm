@@ -203,11 +203,29 @@ type ShapeKey = (String, usize, usize);
 /// ([`R2_INSTANCE_KINDS`]) the bus shapes and the digest are the canonical body's (every instance
 /// value 0): the lean plan replaces both by the table's own, from the statement.
 struct ShapeEntry {
+    /// What the entry shares with its kind's other heights.
+    kind: std::sync::Arc<KindShape>,
+    num_vars: usize,
+    /// The kind's layout at this height, made the first time it is read ([`Self::layout`]).
+    layout: std::sync::OnceLock<TableLayout<'static, GoldilocksField, GoldilocksExtension>>,
+    digest: stark::multilinear_block::TableDigest,
+}
+
+/// A kind's part of its [`ShapeEntry`]s, the same at every height: the layout built at one of them
+/// ([`TableLayout::at_num_vars`] gives the others), and the bus shapes, which read the layout's
+/// slots and no height.
+struct KindShape {
     layout: TableLayout<'static, GoldilocksField, GoldilocksExtension>,
     buses: Vec<InteractionShape<GoldilocksExtension>>,
-    digest: stark::multilinear_block::TableDigest,
     preprocessed: usize,
     family: String,
+}
+
+impl ShapeEntry {
+    fn layout(&self) -> &TableLayout<'static, GoldilocksField, GoldilocksExtension> {
+        self.layout
+            .get_or_init(|| self.kind.layout.at_num_vars(self.num_vars))
+    }
 }
 
 /// An instance kind's bus: the table's own interactions (`air`'s) laid out on its entry's slots
@@ -218,7 +236,7 @@ fn instance_bus(
     air: &DynAir<'_>,
     name: &str,
 ) -> Result<Vec<InteractionShape<GoldilocksExtension>>, String> {
-    let slots = entry.layout.slot_of();
+    let slots = entry.layout().slot_of();
     stark::multilinear_logup::interaction_shapes(air.bus_interactions(), slots.len(), |column| {
         slots
             .get(column)
@@ -255,6 +273,8 @@ pub struct ShapeTable {
     elf_pages: Vec<crate::genesis::GenesisPage>,
     /// DECODE's prepared columns and height (the ELF's).
     decode: (usize, usize),
+    /// [`Self::digest`], made once.
+    digest: std::sync::OnceLock<[u8; 32]>,
     /// The table's build time, seconds.
     pub build_s: f64,
     /// This table's identity a process ([`Self::id`]): `0` for a default (empty) table.
@@ -290,13 +310,18 @@ impl ShapeTable {
     /// (kind, width, height) order, its table digest, preprocessed count and family, then every
     /// kind record. Host data only.
     pub fn digest(&self) -> [u8; 32] {
+        *self.digest.get_or_init(|| self.digest_of_entries())
+    }
+
+    fn digest_of_entries(&self) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         h.update(b"lean-plan shape table v1");
         let mut keys: Vec<&ShapeKey> = self.shapes.keys().collect();
         keys.sort();
         for k in keys {
             let e = &self.shapes[k];
-            h.update(format!("{k:?}|{:?}|{}|{}\n", e.digest, e.preprocessed, e.family).as_bytes());
+            let (preprocessed, family) = (e.kind.preprocessed, &e.kind.family);
+            h.update(format!("{k:?}|{:?}|{preprocessed}|{family}\n", e.digest).as_bytes());
         }
         for (k, r) in &self.kinds {
             h.update(format!("{k}|{r:?}\n").as_bytes());
@@ -310,28 +335,29 @@ impl ShapeTable {
         let format = BlockFormat::DEFAULT;
         let opts = super::super::proof::block_base_options_under(&format.zf);
         let parsed = executor::elf::Elf::load(elf).map_err(|e| format!("{e}"))?;
-        let genesis =
-            crate::block_whir::light_page_configs(&crate::Traces::page_configs_from_elf(&parsed));
+        let page_configs = crate::Traces::page_configs_from_elf(&parsed);
+        let genesis = crate::block_whir::light_page_configs(&page_configs);
         let decoded = crate::tables::decode::decoded_for_verifier(
             elf,
             &parsed,
             &crate::block_whir::block_format_tag(&format),
         )
         .map_err(|e| format!("the ELF does not decode: {e:?}"))?;
-        let records =
-            super::super::route2_key_build::canonical_kind_records(elf, &decoded, &format)?;
-        let facts = super::super::route2_admit::kind_facts(&records);
-        // The AIRs are kept for the process: the layouts borrow them.
+        // The AIRs are kept for the process: the layouts borrow them. Taken first, with the parsed
+        // program: the records read the same catalog from the process cache.
         let catalog: &'static KindAirs = Box::leak(Box::new(canonical_kind_airs(
-            elf.into(),
+            crate::block_whir::BlockProgram::loaded(elf, &parsed),
             &decoded,
             &opts,
             &format,
         )?));
+        let records =
+            super::super::route2_key_build::canonical_kind_records(elf, &decoded, &format)?;
+        let facts = super::super::route2_admit::kind_facts(&records);
         let d10: &'static D10Bodies = Box::leak(Box::new(d10_bodies(&opts)?));
         let kinds: Vec<&'static str> = super::super::route2_key_build::format_kinds(&format);
-        // Each kind's heights on its own thread: one (kind, height) layout is independent of
-        // every other.
+        // Each kind on its own thread, built at the first height its AIR admits: a layout and its
+        // buses read no height ([`TableLayout::at_num_vars`]), a digest does.
         let per_kind: Vec<Vec<(ShapeKey, ShapeEntry)>> =
             on_plan_threads(kinds.len(), |k| -> Result<_, String> {
                 let kind = kinds[k];
@@ -344,13 +370,28 @@ impl ShapeTable {
                 };
                 let name = air.name();
                 let family = name.split('[').next().unwrap_or(name).to_string();
-                let mut out = Vec::new();
-                for h in 0..=MAX_ENUM_VARS {
-                    // A height the AIR refuses to lay out is left out: today's plan refuses
-                    // it at `Shapes::build`.
-                    let Ok(one) = Shapes::build(&[air], &[(w, h)], &[0]) else {
-                        continue;
-                    };
+                // A height the AIR refuses to lay out is left out: today's plan refuses it at
+                // `Shapes::build`. Only its boundary constraints can refuse one height and admit
+                // another.
+                let heights: Vec<usize> = (0..=MAX_ENUM_VARS)
+                    .filter(|&h| {
+                        crate::multilinear_prove::refuse_boundary_constraints(air, h).is_ok()
+                    })
+                    .collect();
+                let Some(&first) = heights.first() else {
+                    return Ok(Vec::new());
+                };
+                let Ok(one) = Shapes::build(&[air], &[(w, first)], &[0]) else {
+                    return Ok(Vec::new());
+                };
+                let shared = std::sync::Arc::new(KindShape {
+                    layout: one.layouts.into_iter().next().ok_or("a layout")?,
+                    buses: one.buses.into_iter().next().ok_or("a bus")?,
+                    preprocessed,
+                    family,
+                });
+                let mut out = Vec::with_capacity(heights.len());
+                for h in heights {
                     let digest = stark::multilinear_block::table_digest::<
                         GoldilocksExtension,
                         multilinear::whir_hash::WhirSponge,
@@ -358,30 +399,28 @@ impl ShapeTable {
                     out.push((
                         (kind.to_string(), w, h),
                         ShapeEntry {
-                            layout: one.layouts.into_iter().next().ok_or("a layout")?,
-                            buses: one.buses.into_iter().next().ok_or("a bus")?,
+                            kind: shared.clone(),
+                            num_vars: h,
+                            layout: Default::default(),
                             digest,
-                            preprocessed,
-                            family: family.clone(),
                         },
                     ));
                 }
                 Ok(out)
             })?;
         let shapes: HashMap<ShapeKey, ShapeEntry> = per_kind.into_iter().flatten().collect();
-        let mut elf_pages: Vec<crate::genesis::GenesisPage> =
-            crate::Traces::page_configs_from_elf(&parsed)
-                .iter()
-                .map(|c| crate::genesis::GenesisPage {
-                    page_base: c.page_base,
-                    is_private_input: c.is_private_input,
-                    nonzero: if c.is_private_input {
-                        0
-                    } else {
-                        crate::genesis::nonzero_entries(c)
-                    },
-                })
-                .collect();
+        let mut elf_pages: Vec<crate::genesis::GenesisPage> = page_configs
+            .iter()
+            .map(|c| crate::genesis::GenesisPage {
+                page_base: c.page_base,
+                is_private_input: c.is_private_input,
+                nonzero: if c.is_private_input {
+                    0
+                } else {
+                    crate::genesis::nonzero_entries(c)
+                },
+            })
+            .collect();
         elf_pages.sort_by_key(|p| p.page_base);
         let decode = (
             catalog.get("DECODE")?.num_precomputed_columns(),
@@ -394,6 +433,7 @@ impl ShapeTable {
             shapes,
             elf_pages,
             decode,
+            digest: Default::default(),
             build_s: t.elapsed().as_secs_f64(),
             id: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -442,11 +482,11 @@ impl ShapeTable {
                 buses.extend(one.buses);
                 continue;
             };
-            layouts.push(entry.layout.clone());
+            layouts.push(entry.layout().clone());
             if R2_INSTANCE_KINDS.contains(&kind) {
                 buses.push(instance_bus(entry, air, name)?);
             } else {
-                buses.push(entry.buses.clone());
+                buses.push(entry.kind.buses.clone());
             }
         }
         Ok(Shapes::from_parts(layouts, buses))
@@ -484,9 +524,9 @@ impl ShapeTable {
             let bus = if R2_INSTANCE_KINDS.contains(&kind) {
                 std::borrow::Cow::Owned(instance_bus(entry, air, name)?)
             } else {
-                std::borrow::Cow::Borrowed(entry.buses.as_slice())
+                std::borrow::Cow::Borrowed(entry.kind.buses.as_slice())
             };
-            out.push((&entry.layout, bus));
+            out.push((entry.layout(), bus));
         }
         Ok(Some(out))
     }
@@ -515,7 +555,7 @@ impl ShapeTable {
             return Ok(crate::lfm::whir_bus::affine_branch_key(&one.buses[0]));
         };
         if R2_INSTANCE_KINDS.contains(&kind) {
-            let slots = entry.layout.slot_of();
+            let slots = entry.layout().slot_of();
             let bus = stark::multilinear_logup::interaction_shapes(
                 air.bus_interactions(),
                 slots.len(),
@@ -533,14 +573,14 @@ impl ShapeTable {
             return Ok(crate::lfm::whir_bus::affine_branch_key(&bus));
         }
         if !cache {
-            return Ok(crate::lfm::whir_bus::affine_branch_key(&entry.buses));
+            return Ok(crate::lfm::whir_bus::affine_branch_key(&entry.kind.buses));
         }
         let ck = (self as *const Self as usize, kind.to_string(), w, h);
         let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Some(&v) = c.lock().unwrap().get(&ck) {
             return Ok(v);
         }
-        let v = crate::lfm::whir_bus::affine_branch_key(&entry.buses);
+        let v = crate::lfm::whir_bus::affine_branch_key(&entry.kind.buses);
         c.lock().unwrap().insert(ck, v);
         Ok(v)
     }
@@ -641,12 +681,12 @@ fn member<'e>(
     let Some(own) = own else {
         return Ok(Member {
             entry,
-            buses: std::borrow::Cow::Borrowed(&entry.buses),
+            buses: std::borrow::Cow::Borrowed(&entry.kind.buses),
             digest: entry.digest,
         });
     };
     // The instance must be the canonical body's bus up to its constants.
-    let canon = entry.layout.statement().interactions;
+    let canon = entry.layout().statement().interactions;
     if own.len() != canon.len()
         || own
             .iter()
@@ -658,7 +698,7 @@ fn member<'e>(
             frame.names[t]
         ));
     }
-    let slots = entry.layout.slot_of();
+    let slots = entry.layout().slot_of();
     let buses = stark::multilinear_logup::interaction_shapes(&own, slots.len(), |column| {
         slots
             .get(column)
@@ -673,7 +713,7 @@ fn member<'e>(
     let digest = stark::multilinear_block::table_digest::<
         GoldilocksExtension,
         multilinear::whir_hash::WhirSponge,
-    >(v, w, entry.preprocessed, &own);
+    >(v, w, entry.kind.preprocessed, &own);
     Ok(Member {
         entry,
         buses: std::borrow::Cow::Owned(buses),
@@ -977,7 +1017,7 @@ pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<Le
                     .is_some_and(|f| f.sends_local)
             });
             let local = entries.iter().any(|e| {
-                e.layout
+                e.layout()
                     .statement()
                     .interactions
                     .iter()
@@ -1013,9 +1053,9 @@ pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<Le
                 .map(|m| {
                     (
                         m.digest,
-                        m.entry.family.clone(),
-                        m.entry.layout.shape().degree(),
-                        m.entry.layout.kinds().len(),
+                        m.entry.kind.family.clone(),
+                        m.entry.layout().shape().degree(),
+                        m.entry.layout().kinds().len(),
                     )
                 })
                 .collect();
@@ -1356,7 +1396,10 @@ fn lean_classes(
     buses: &[u64],
     planning: BatchedPlanning,
 ) -> Result<GroupClasses, String> {
-    let statements: Vec<_> = members.iter().map(|m| m.entry.layout.statement()).collect();
+    let statements: Vec<_> = members
+        .iter()
+        .map(|m| m.entry.layout().statement())
+        .collect();
     let class = |local: bool| -> Result<super::super::whir_batch::ClassShapes, String> {
         let split =
             stark::multilinear_table::batched::ClassTables::split(&statements, buses, local);
@@ -2828,4 +2871,73 @@ pub fn range_coverage_file(tiers: &[String], leaves: usize, code: u8) -> Result<
         entries,
     )?
     .to_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ★ The release shape table, which builds a kind once and shares it across the heights, holds
+    /// what building every (kind, height) on its own gives: the same heights held and left out,
+    /// and for each the same layout, bus shapes (every field: `Debug` is derived), digest,
+    /// preprocessed count and family.
+    #[test]
+    fn the_shape_table_is_every_height_built_on_its_own() {
+        let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+        let table = ShapeTable::from_release(elf).expect("the release table");
+        let format = BlockFormat::DEFAULT;
+        let opts = super::super::super::proof::block_base_options_under(&format.zf);
+        let parsed = executor::elf::Elf::load(elf).expect("the ELF loads");
+        let tag = crate::block_whir::block_format_tag(&format);
+        let decoded = crate::tables::decode::decoded_for_verifier(elf, &parsed, &tag)
+            .expect("the ELF decodes");
+        let catalog: &'static KindAirs = Box::leak(Box::new(
+            canonical_kind_airs(elf.into(), &decoded, &opts, &format).expect("the kind AIRs"),
+        ));
+        let d10: &'static D10Bodies = Box::leak(Box::new(d10_bodies(&opts).expect("D10")));
+        let kinds = super::super::super::route2_key_build::format_kinds(&format);
+        let held = on_plan_threads(kinds.len(), |k| -> Result<usize, String> {
+            let kind = kinds[k];
+            let air = release_air(kind, catalog, d10)?;
+            let w = stark::traits::AIR::trace_layout(air).0;
+            let preprocessed = if air.is_preprocessed() {
+                air.num_precomputed_columns()
+            } else {
+                0
+            };
+            let mut held = 0;
+            for h in 0..=MAX_ENUM_VARS {
+                let entry = table.shapes.get(&(kind.to_string(), w, h));
+                let Ok(alone) = Shapes::build(&[air], &[(w, h)], &[0]) else {
+                    assert!(entry.is_none(), "{kind} at {h}: held, its AIR refuses it");
+                    continue;
+                };
+                let entry = entry.ok_or_else(|| format!("{kind} at {h}: not held"))?;
+                assert!(
+                    format!("{:?}", entry.layout()) == format!("{:?}", alone.layouts[0]),
+                    "{kind} at {h}: another layout"
+                );
+                assert!(
+                    format!("{:?}", entry.kind.buses) == format!("{:?}", alone.buses[0]),
+                    "{kind} at {h}: other bus shapes"
+                );
+                let digest = stark::multilinear_block::table_digest::<
+                    GoldilocksExtension,
+                    multilinear::whir_hash::WhirSponge,
+                >(h, w, preprocessed, air.bus_interactions());
+                assert_eq!(entry.digest, digest, "{kind} at {h}: another digest");
+                assert_eq!(entry.kind.preprocessed, preprocessed, "{kind}");
+                assert_eq!(
+                    Some(entry.kind.family.as_str()),
+                    air.name().split('[').next(),
+                    "{kind}"
+                );
+                held += 1;
+            }
+            Ok(held)
+        })
+        .expect("every admitted height is held");
+        assert_eq!(held.iter().sum::<usize>(), table.shapes.len(), "no other");
+        assert!(table.shapes.len() > kinds.len() * MAX_ENUM_VARS / 2);
+    }
 }

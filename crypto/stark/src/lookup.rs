@@ -1472,7 +1472,7 @@ impl Multiplicity {
 ///
 /// BusInteraction::sender(BusId::Add, Multiplicity::Column(0), Packing::Direct.columns(&[1, 2, 3]))
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BusInteraction {
     /// Bus identifier. Senders and receivers on the same bus must use the same ID.
     /// Different buses can have different IDs to prevent cross-bus consumption.

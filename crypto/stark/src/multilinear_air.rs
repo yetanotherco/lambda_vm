@@ -192,6 +192,11 @@ impl LeafLayout {
         self.num_vars
     }
 
+    /// Sets the height ([`crate::multilinear_table::TableLayout::at_num_vars`]).
+    pub(crate) fn set_num_vars(&mut self, num_vars: usize) {
+        self.num_vars = num_vars;
+    }
+
     /// The columns to commit, in the order they must be materialized.
     pub fn column_keys(&self) -> &[ColumnKey] {
         &self.column_keys
@@ -569,7 +574,7 @@ pub struct CommitLayout<F: IsField, E: IsField> {
 /// and needs nothing but this â so the verifier can hold one and rebuild
 /// `C(point)` from values it learned through the commitment scheme, without
 /// ever seeing a column.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 /// Owned: once the program is compiled there is nothing left to borrow from
 /// it, and a shape that borrows nothing is one less lifetime to thread.
 pub struct IrShape<F: IsField, E: IsField> {
@@ -960,6 +965,11 @@ where
 
     pub fn num_vars(&self) -> usize {
         self.num_vars
+    }
+
+    /// Sets the height ([`crate::multilinear_table::TableLayout::at_num_vars`]).
+    pub(crate) fn set_num_vars(&mut self, num_vars: usize) {
+        self.num_vars = num_vars;
     }
 
     /// How many roots are batched — the length `beta_powers` must have.
