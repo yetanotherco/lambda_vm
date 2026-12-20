@@ -2565,6 +2565,26 @@ pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cu
     }
 }
 
+/// Layout v3: `f` (a closed-block compile with the census on) with `plan`'s cuts made beside it
+/// on threads of their own and handed to its page order ([`super::compiler::set_paged_cuts`]).
+#[cfg(feature = "designb-v3")]
+pub(crate) fn with_v3_cuts<R>(plan: &super::whir_block::WhirBlockPlan, f: impl FnOnce() -> R) -> R {
+    let (tx, rx) = std::sync::mpsc::channel();
+    super::compiler::set_paged_cuts(Some(rx));
+    std::thread::scope(|sc| {
+        sc.spawn(move || {
+            let _ = tx.send(v3_cuts_of(plan));
+        });
+        let r = f();
+        super::compiler::set_paged_cuts(None);
+        r
+    })
+}
+#[cfg(not(feature = "designb-v3"))]
+pub(crate) fn with_v3_cuts<R>(_: &super::whir_block::WhirBlockPlan, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 /// [`page_order_v3`] over the prover's leaves: level 1's items ([`sched2::items::prover_v3_items`]).
 #[cfg(feature = "designb-v3")]
 fn order_v3(
