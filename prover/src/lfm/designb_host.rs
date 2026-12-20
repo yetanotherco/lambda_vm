@@ -2603,17 +2603,11 @@ pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cu
     };
     let t = Instant::now();
     let keys = sched2::kcclose::kc_keys(plan)?;
-    if let Some(lib) = sched2::kcclose::closed_lib()? {
-        eprintln!(
-            "PAGED L1 V3 KC CLOSED: {} macro records ({} items) closed in {:.1} ms once; {} K / C \
-             keys in {:.1} ms",
-            lib.records,
-            lib.items,
-            lib.ms,
-            keys.iter().flatten().count(),
-            t.elapsed().as_secs_f64() * 1e3
-        );
-    }
+    eprintln!(
+        "PAGED L1 V3 KC KEYS: {} K / C keys in {:.1} ms",
+        keys.iter().flatten().count(),
+        t.elapsed().as_secs_f64() * 1e3
+    );
     Ok((raw, keys))
 }
 

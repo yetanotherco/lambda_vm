@@ -796,10 +796,9 @@ pub(crate) struct V3 {
     pub(crate) items: Vec<It>,
     pub(crate) tmpls: Vec<Arc<Tmpl>>,
     pub(crate) reds: Vec<Red>,
-    /// K / C groups that took their release macro's closed items, those whose leaves did not fit
-    /// them (glue), and (the verifier) those of the first that more than one record of their
-    /// shape fits.
-    pub(crate) kc: (usize, usize, usize),
+    /// K / C groups that took their release macro's closed items, and those whose leaves did not fit
+    /// them (glue).
+    pub(crate) kc: (usize, usize),
     /// K / C groups the verifier built directly from their admitted record (no leaf expanded).
     pub(crate) direct: usize,
     /// The templates of K / C leaf classes whose items hold their class's reduced lanes
@@ -974,7 +973,7 @@ pub(crate) fn l1_items_v3(
     closed: &[Option<Arc<super::kcclose::KcClosed>>],
     direct: Vec<Option<Vec<super::kcclose::DirectItem>>>,
     groups: &[GroupPart],
-    shapes: Option<&super::kcclose::ClosedLib>,
+    reds: Option<&super::kcclose::Reduced>,
     kinds: Option<&[Vec<u8>]>,
     rom: RowsOf<'_>,
 ) -> Result<V3, String> {
@@ -1014,7 +1013,7 @@ pub(crate) fn l1_items_v3(
         .into_par_iter()
         .map(|(pi, inner, at, d)| {
             let part = (pi, inner, &parts[pi], at);
-            part_items(part, cuts, closed, d, groups, shapes, kinds, rom)
+            part_items(part, cuts, closed, d, groups, reds, kinds, rom)
         })
         .collect::<Result<_, String>>()?;
     let mut v = V3::default();
@@ -1047,7 +1046,6 @@ pub(crate) fn l1_items_v3(
         }));
         v.kc.0 += m.kc.0;
         v.kc.1 += m.kc.1;
-        v.kc.2 += m.kc.2;
         v.direct += m.direct;
     }
     Ok(v)
@@ -1062,7 +1060,7 @@ fn part_items(
     closed: &[Option<Arc<super::kcclose::KcClosed>>],
     direct: Option<Vec<super::kcclose::DirectItem>>,
     groups: &[GroupPart],
-    shapes: Option<&super::kcclose::ClosedLib>,
+    reds: Option<&super::kcclose::Reduced>,
     kinds: Option<&[Vec<u8>]>,
     rom: RowsOf<'_>,
 ) -> Result<V3, String> {
@@ -1095,17 +1093,16 @@ fn part_items(
         for (it, d) in c.items.iter().zip(d) {
             // One template a leaf class, its first item's (its reduction the class's, so it is
             // no other call's template).
-            let known = it.class().and_then(|x| class_t.get(x).copied().flatten());
+            let known = d.class.and_then(|x| class_t.get(x).copied().flatten());
             let ti = match known {
                 Some(ti) => ti,
                 None => {
-                    v.tmpls
-                        .push(match it.class().and_then(super::kcclose::class_tmpl) {
-                            Some(t) => Arc::clone(t),
-                            None => Arc::new(tmpl_of(it.bodies(), it.woff(), rom)?),
-                        });
+                    v.tmpls.push(match (reds, d.class) {
+                        (Some(r), Some(x)) => r.tmpl_of(x, it, rom)?,
+                        _ => Arc::new(tmpl_of(it.bodies(), it.woff(), rom)?),
+                    });
                     let ti = v.tmpls.len() - 1;
-                    if let Some(x) = it.class() {
+                    if let Some(x) = d.class {
                         if class_t.len() <= x {
                             class_t.resize(x + 1, None);
                         }
@@ -1132,19 +1129,6 @@ fn part_items(
         return Ok(v);
     }
     let fit = held.and_then(|c| closed_fit(fl, c).map(|l| (c, l)));
-    // Diagnostic (the verifier, whose leaf bodies are the records'): more than one record of
-    // the group's shape fits it (the shape alone would not name its record).
-    if fit.is_some()
-        && let Some(lib) = shapes
-        && lib
-            .candidates(&fl.bodies)
-            .iter()
-            .filter(|c| c.bodies == fl.bodies && closed_fit(fl, c).is_some())
-            .count()
-            > 1
-    {
-        v.kc.2 += 1;
-    }
     if let Some((c, lanes)) = fit {
         let k4 = part_kinds(kinds, pi, fl)?;
         let mut at = 0usize;
@@ -1586,39 +1570,27 @@ pub(crate) fn verifier_v3(
         "layout v3 (one-card file version 23) pages each K / C group by its release macro's \
          closed items: no release macros given: refused",
     )?;
-    let closed: Vec<Option<Arc<super::kcclose::KcClosed>>> = parts
-        .groups
-        .iter()
-        .zip(&keys)
-        .map(|(g, k)| {
-            let k = (*k)?;
-            lib.of_record(&g.rec).or_else(|| lib.of_key(k)).cloned()
-        })
-        .collect();
+    let before = lib.made();
+    let closed = super::kcclose::closed_of(&keys)?;
+    let reds = lib.reduced(&closed)?;
+    let now = lib.made();
     // The full check also resolves every word of each item, to hold its class's reduction to them.
     let words = full_check();
     let direct: Vec<Option<Vec<super::kcclose::DirectItem>>> = parts
         .groups
         .par_iter()
         .zip(&v2.preps)
-        .zip(closed.par_iter().zip(&keys))
-        .map(|((g, p), (c, k))| match (c, k) {
-            (Some(c), Some(k))
-                if g.cut.is_none()
-                    && lib.of_record(&g.rec).is_some()
-                    && p.in_range(g, parts.front_end) =>
-            {
-                let Some(mut d) = super::kcclose::direct_red(c, lib, g, parts.front_end) else {
+        .zip(&closed)
+        .map(|((g, p), c)| match c {
+            Some(c) if g.cut.is_none() && c.is_of(&g.rec) && p.in_range(g, parts.front_end) => {
+                let Some(mut d) = super::kcclose::direct_red(c, &reds, g, parts.front_end) else {
                     return Ok(None);
                 };
                 if words {
-                    if !lib.of_key(k).is_some_and(|x| Arc::ptr_eq(x, c)) {
-                        return Err("layout v3: a K / C record of another key".into());
-                    }
                     let full = super::kcclose::direct_fit(c, g, parts.front_end)
                         .ok_or("layout v3: a K / C group in range whose items do not resolve")?;
                     for ((it, d), w) in c.items.iter().zip(&mut d).zip(full) {
-                        let r = lib.red_of(it.class().ok_or("layout v3: an item of no class")?);
+                        let r = reds.red_of(d.class.ok_or("layout v3: an item of no class")?);
                         let moved = if r.dfold { &r.delta } else { &d.delta };
                         if r.lanes(&d.red) != w.lanes || (it.n >= 2 && *moved != w.delta) {
                             return Err(
@@ -1718,7 +1690,7 @@ pub(crate) fn verifier_v3(
         &closed,
         direct,
         &parts.groups,
-        Some(lib),
+        Some(&reds),
         Some(&kinds),
         &rows_of,
     )?;
@@ -1755,21 +1727,22 @@ pub(crate) fn verifier_v3(
     let made: Vec<(usize, &Red)> = v
         .classes
         .iter()
-        .map(|&(ti, x)| (ti, lib.red_of(x)))
+        .map(|&(ti, x)| (ti, reds.red_of(x)))
         .collect();
     v.reds = reductions_but(&mut v.items, &v.tmpls, &made);
     let red_ms = t.elapsed().as_secs_f64() * 1e3;
     let line = format!(
         "expand {expand_ms:.1} ms | walk cuts ({cut_groups} groups cut, {cut_calls} calls, \
          digest {cut_digest}) | \
-         kc records {closed_ms:.1} ms ({} K / C groups closed, {} of them direct, {} not \
-         fitting, {} with more than one record of their shape fitting) | \
+         kc records {closed_ms:.1} ms ({} records closed now in {:.1} CPU ms; {} K / C groups \
+         closed, {} of them direct, {} not fitting) | \
          items {items_ms:.1} ms ({} items, {} templates) | expansion check {check_ms:.1} ms \
          ({checked} leaves EQUAL) | reductions {red_ms:.1} ms{cross}{full}",
+        now.records - before.records,
+        now.ms.iter().sum::<f64>() - before.ms.iter().sum::<f64>(),
         v.kc.0,
         v.direct,
         v.kc.1,
-        v.kc.2,
         v.items.len(),
         v.tmpls.len()
     );
@@ -2081,13 +2054,14 @@ mod tests {
             });
             assert_eq!(got, want, "bases f = {f}");
             // The class reductions made at load give the same words from fewer lanes.
-            let lib =
-                super::super::kcclose::lib_of(std::iter::once(("k", &rec))).expect("a release");
-            let held = lib.of_key("k").expect("the record");
-            let red = super::super::kcclose::direct_red(held, &lib, &g, 0).expect("in range");
+            let of = Arc::clone(&rec);
+            let lib = super::super::kcclose::ClosedLib::new(move |_| Some(Ok(Arc::clone(&of))));
+            let held = lib.get("k").expect("a release").expect("the record");
+            let reds = lib.reduced(&[Some(Arc::clone(&held))]).expect("reduced");
+            let red = super::super::kcclose::direct_red(&held, &reds, &g, 0).expect("in range");
             let mut fewer = false;
             for ((it, d), w) in held.items.iter().zip(&red).zip(want.iter().flatten()) {
-                let r = lib.red_of(it.class().expect("a class"));
+                let r = reds.red_of(d.class.expect("a class"));
                 assert_eq!(r.lanes(&d.red), w.0, "bases f = {f}");
                 if it.n >= 2 {
                     assert_eq!(if r.dfold { &r.delta } else { &d.delta }, &w.1);

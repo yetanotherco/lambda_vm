@@ -4584,14 +4584,6 @@ impl MacroFile {
         })
     }
 
-    /// Every record, by its key.
-    pub(crate) fn all(&self) -> Result<Vec<(&str, Arc<GroupRec>)>, String> {
-        self.recs
-            .keys()
-            .map(|k| Ok((k.as_str(), self.get(k).ok_or("a key of the file")??)))
-            .collect()
-    }
-
     /// How many records the file holds.
     pub(crate) fn len(&self) -> usize {
         self.recs.len()

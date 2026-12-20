@@ -1,6 +1,7 @@
 //! Layout v3, one-card file version 23: a K / C group's CLOSED items, read from its release macro
-//! record (design B M1 step 1). Each record's items (leaves per repeat, repeats) are made once a
-//! process from the record alone, never from a block's values: the top level of desc1t's greedy
+//! record (design B M1 step 1). A record's items (leaves per repeat, repeats) are made the first
+//! time a group takes it, once a process ([`ClosedLib::get`]), from the record alone, never from a
+//! block's values: the top level of desc1t's greedy
 //! period search (`sched2_desc.rs` `compress`) over the record's leaves in recipe form, where a
 //! leaf's class is its body and its words' recipe kinds, an argument cell (`Carried` /
 //! `Answer`), a label-affine value (`Aff`) is in the class by identity, and a literal lane
@@ -8,7 +9,7 @@
 //! words move from one repeat to the next, and those move the value by the same amount in every
 //! instance: an item is affine in its values whatever the group's bases and arguments.
 //!
-//! The load check ([`check`]) expands every item in recipe space (its first repeat's recipes
+//! The check at that first use ([`check`]) expands every item in recipe space (its first repeat's recipes
 //! moved by `q x delta`, [`rc_moved`]) and refuses the record unless that is the record's own
 //! leaves, leaf for leaf, with a delta only on a word that moves its value and no literal lane
 //! in a repeated item.
@@ -27,9 +28,6 @@ use super::*;
 /// The period search's longest unit in tokens (desc1t's and kcreplay's 256).
 pub(crate) const PMAX: usize = 256;
 
-/// [`CItem::class`] of an item outside a release's library.
-const NO_CLASS: u32 = u32::MAX;
-
 /// One closed item of a record: `per` leaves a repeat (`bodies`, each leaf's words at `woff`),
 /// `n` repeats; the first repeat's word recipes and each word's recipe delta a repeat.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,21 +38,11 @@ pub(crate) struct CItem {
     woff: Vec<u32>,
     rc0: Vec<Rc>,
     delta: Vec<i64>,
-    /// The class of its repeat's leaves (bodies and word offsets) among the release's closed
-    /// items ([`lib_of`]): one template of layout v3 a class.
-    class: u32,
-    /// Its class's reduction ([`ClosedLib::red_of`]) for this item: per reduced lane the recipe it
-    /// takes (a literal lane by its place in the group's), and each word's value delta a repeat.
-    red: Vec<Rc>,
+    /// Each word's value delta a repeat.
     moved: Vec<i64>,
 }
 
 impl CItem {
-    /// Its leaf class in the release, if it is a release's item.
-    pub(crate) fn class(&self) -> Option<usize> {
-        (self.class != NO_CLASS).then_some(self.class as usize)
-    }
-
     /// One repeat's leaf bodies.
     pub(crate) fn bodies(&self) -> &[u128] {
         &self.bodies
@@ -76,34 +64,38 @@ pub(crate) struct DirectItem {
     pub(crate) delta: Vec<i64>,
     pub(crate) kinds: Vec<u8>,
     pub(crate) red: Vec<u64>,
+    /// Its class there ([`Reduced`]).
+    pub(crate) class: Option<usize>,
 }
 
-/// ★ A K / C group's closed items over their classes' reductions, made once at the release's load
-/// ([`class_red`]): per item only the reduced lanes' values at the group's bases. The caller
+/// ★ A K / C group's closed items over their classes' reductions, those of the records the block uses
+/// ([`Reduced`]): per item only the reduced lanes' values at the group's bases. The caller
 /// checked that every word of the group stays in `[0, 2^64)` there
 /// ([`super::units::Prep::in_range`]), so each word is its reduction's value in the integers.
 /// `None` for an argument cell or a literal lane past the group's, or an item of no class.
 pub(crate) fn direct_red(
-    c: &KcClosed,
-    lib: &ClosedLib,
+    c: &Arc<KcClosed>,
+    reds: &Reduced,
     g: &GroupPart,
     front_end: u64,
 ) -> Option<Vec<DirectItem>> {
     let slots = g.slots();
     c.items
         .iter()
-        .map(|it| {
-            let red = it
-                .red
+        .zip(reds.items_of(c)?)
+        .map(|(it, (class, red))| {
+            let red = red
                 .iter()
                 .map(|r| match *r {
                     Rc::Slot(i) => slots.get(usize::try_from(i).ok()?).copied(),
                     ref r => rc_value(r, g, front_end, &[], &mut 0),
                 })
                 .collect::<Option<Vec<_>>>()?;
-            let folds = lib.red_of(it.class()?).dfold;
+            let class = *class as usize;
+            let folds = reds.red_of(class).dfold;
             Some(DirectItem {
                 red,
+                class: Some(class),
                 delta: if it.n >= 2 && !folds {
                     it.moved.clone()
                 } else {
@@ -137,11 +129,11 @@ fn rc_gap(a: &Rc, b: &Rc) -> Option<i64> {
     }
 }
 
-/// The reduction of one class from all its items in the release (each with its literal lanes
-/// numbered): a lane is a constant when it is one value in every item, an earlier lane plus a
+/// The reduction of one class from all its items in the records given (each with its literal lanes
+/// numbered), and the lane each reduced lane is: a lane is a constant when it is one value in every item, an earlier lane plus a
 /// constant when their gap is one number in every item ([`rc_gap`]), else a reduced lane of its own;
-/// the deltas folded when every repeated item has the same. Fills each item's `red` and `moved`.
-fn class_red(items: &mut [(&mut CItem, Vec<Rc>)]) -> Result<super::items::Red, String> {
+/// the deltas folded when every repeated item has the same.
+fn class_red(items: &[(&CItem, Vec<Rc>)]) -> Result<(super::items::Red, Vec<usize>), String> {
     use super::items::{RL, Red};
     let nl = items.first().map_or(0, |i| i.1.len());
     if items.iter().any(|i| i.1.len() != nl) {
@@ -189,25 +181,16 @@ fn class_red(items: &mut [(&mut CItem, Vec<Rc>)]) -> Result<super::items::Red, S
             }
         });
     }
-    for (it, rc) in items.iter_mut() {
-        it.red = lead.iter().map(|&l| rc[l]).collect();
-        it.moved = it
-            .rc0
-            .iter()
-            .zip(&it.delta)
-            .map(|(r, &d)| value_delta(r, d))
-            .collect::<Option<_>>()
-            .ok_or("a delta past an i64")?;
-    }
     let mut rep = items.iter().filter(|i| i.0.n >= 2).map(|i| &i.0.moved);
     let delta = rep.next().cloned().unwrap_or_else(|| vec![0; nl]);
     let dfold = rep.all(|d| *d == delta);
-    Ok(Red {
+    let red = Red {
         map,
         nred: lead.len(),
         dfold,
         delta,
-    })
+    };
+    Ok((red, lead))
 }
 
 /// A recipe's value at a group's true bases, by [`super::expand`]'s rule (wrapping, as a release
@@ -283,20 +266,27 @@ pub(crate) fn direct_fit(c: &KcClosed, g: &GroupPart, front_end: u64) -> Option<
             lanes: w0,
             delta,
             kinds: it.rc0.iter().map(kind4).collect(),
-            red: Vec::new(),
+            ..Default::default()
         });
     }
     Some(out)
 }
 
 /// A record's closed items, in its leaf order, and its leaves' bodies (the items' expansion).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 pub(crate) struct KcClosed {
     pub(crate) items: Vec<CItem>,
     pub(crate) bodies: Vec<u128>,
+    /// The record, when the items are a release macro's ([`ClosedLib::get`]).
+    rec: Option<Arc<GroupRec>>,
 }
 
 impl KcClosed {
+    /// Whether these are the items of this very record (the same `Arc`, not an equal one).
+    pub(crate) fn is_of(&self, rec: &Arc<GroupRec>) -> bool {
+        self.rec.as_ref().is_some_and(|r| Arc::ptr_eq(r, rec))
+    }
+
     pub(crate) fn leaves(&self) -> usize {
         self.bodies.len()
     }
@@ -530,8 +520,6 @@ pub(crate) fn close(rec: &GroupRec, pmax: usize) -> Result<KcClosed, String> {
             woff: Vec::with_capacity(per + 1),
             rc0: Vec::new(),
             delta: Vec::new(),
-            class: NO_CLASS,
-            red: Vec::new(),
             moved: Vec::new(),
         };
         for j in 0..per {
@@ -554,6 +542,7 @@ pub(crate) fn close(rec: &GroupRec, pmax: usize) -> Result<KcClosed, String> {
     let mut c = KcClosed {
         items,
         bodies: Vec::new(),
+        rec: None,
     };
     for it in &c.items {
         for _ in 0..it.n {
@@ -668,90 +657,200 @@ pub(crate) fn check(rec: &GroupRec, c: &KcClosed) -> Result<(), String> {
     Ok(())
 }
 
-/// The closed items of every release macro, by its key, and by the record's shape (its leaf count
-/// and a hash of its leaves' bodies; for the verifier's count of shapes more than one record
-/// fits). Made once a process, each record checked ([`check`]); a record that fails refuses the
-/// release.
+/// The closed items of the release macros, each record's made the first time it is asked for
+/// ([`Self::get`]): a block uses a few of them.
 pub(crate) struct ClosedLib {
-    by_key: HashMap<String, Arc<KcClosed>>,
-    /// The closed items of each release macro record, by the record's address (the walk's memo holds
-    /// the same `Arc`s, alive as long as the release).
-    by_rec: HashMap<usize, Arc<KcClosed>>,
-    by_shape: HashMap<(usize, u128), Vec<Arc<KcClosed>>>,
-    /// Per leaf class its items' reduction ([`class_red`]).
-    reds: Vec<super::items::Red>,
-    pub(crate) records: usize,
-    pub(crate) items: usize,
-    pub(crate) ms: f64,
-    /// CPU milliseconds: finding the items, checking them against their records, the classes'
-    /// reductions (wall).
-    pub(crate) split: [f64; 3],
+    /// The record of a key, the same `Arc` at every call; `None`: the release holds none.
+    rec_of: Box<RecOf>,
+    by_key: Mutex<HashMap<String, Arc<Slot>>>,
+    /// The reductions over the sets of records blocks used, by the records' addresses (they live as
+    /// long as the library).
+    sets: Mutex<HashMap<Vec<usize>, Arc<Reduced>>>,
+    made: Mutex<Made>,
 }
 
-/// A leaf sequence's shape: its length and a hash of its bodies.
-pub(crate) fn shape_of(bodies: &[u128]) -> (usize, u128) {
-    let mut h = Fh(0x5a4e, bodies.len() as u64);
-    for b in bodies {
-        h.u(*b as u64);
-        h.u((*b >> 64) as u64);
-    }
-    (bodies.len(), h.fin())
+/// The sets of records a library keeps the reductions of.
+const SETS: usize = 16;
+
+type RecOf = dyn Fn(&str) -> Option<Result<Arc<GroupRec>, String>> + Send + Sync;
+type Slot = OnceLock<Result<Arc<KcClosed>, String>>;
+
+/// What a library closed so far: records, items, and the milliseconds of finding the items, of
+/// checking them against their records (CPU) and of the classes' reductions (wall).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Made {
+    pub(crate) records: usize,
+    pub(crate) items: usize,
+    pub(crate) ms: [f64; 3],
 }
 
 impl ClosedLib {
-    /// The reduction of leaf class `c`.
-    pub(crate) fn red_of(&self, c: usize) -> &super::items::Red {
-        &self.reds[c]
-    }
-
-    /// The closed items of the release macro of key `key`.
-    pub(crate) fn of_key(&self, key: &str) -> Option<&Arc<KcClosed>> {
-        self.by_key.get(key)
-    }
-
-    /// The closed items of `rec`, when it is a release macro record (the same `Arc`): those of its
-    /// key, which is the key the walk took the record by.
-    pub(crate) fn of_record(&self, rec: &Arc<GroupRec>) -> Option<&Arc<KcClosed>> {
-        self.by_rec.get(&(Arc::as_ptr(rec) as usize))
-    }
-
-    /// The records whose leaves' bodies may be `bodies` (same shape), in key order.
-    pub(crate) fn candidates(&self, bodies: &[u128]) -> &[Arc<KcClosed>] {
-        self.by_shape
-            .get(&shape_of(bodies))
-            .map_or(&[], Vec::as_slice)
-    }
-}
-
-static CLASS_TMPLS: OnceLock<Vec<Option<Arc<super::items::Tmpl>>>> = OnceLock::new();
-
-/// Makes the template of every leaf class of the release's closed items under the key's ROM, once a
-/// process at the key's load (a class with a leaf the ROM does not hold has none: the items refuse
-/// it by name where a group takes it).
-pub(crate) fn load_tmpls(rom: &RomMap) -> Result<(), String> {
-    let Some(lib) = closed_lib()? else {
-        return Ok(());
-    };
-    CLASS_TMPLS.get_or_init(|| {
-        let mut out: Vec<Option<Arc<super::items::Tmpl>>> = vec![None; lib.reds.len()];
-        let rows = super::items::rom_rows(rom);
-        for it in lib.by_key.values().flat_map(|c| &c.items) {
-            if let Some(slot) = it.class().and_then(|x| out.get_mut(x))
-                && slot.is_none()
-            {
-                *slot = super::items::tmpl_of(&it.bodies, &it.woff, &rows)
-                    .ok()
-                    .map(Arc::new);
-            }
+    pub(super) fn new(
+        rec_of: impl Fn(&str) -> Option<Result<Arc<GroupRec>, String>> + Send + Sync + 'static,
+    ) -> Self {
+        ClosedLib {
+            rec_of: Box::new(rec_of),
+            by_key: Default::default(),
+            sets: Default::default(),
+            made: Default::default(),
         }
-        out
-    });
-    Ok(())
+    }
+
+    /// ★ The closed items of the release macro of key `key` (`None`: no such macro), made from its
+    /// record and checked against it ([`check`]) by the first caller while any other waits, then the same for all; a record that fails is refused to every caller. The first caller does
+    /// all of it on its own thread: work handed to the pool could be a caller waiting on this one.
+    pub(crate) fn get(&self, key: &str) -> Result<Option<Arc<KcClosed>>, String> {
+        let Some(rec) = (self.rec_of)(key) else {
+            return Ok(None);
+        };
+        let named = |e: String| format!("design B release macros: macro {key}: {e}");
+        let rec = rec.map_err(named)?;
+        let slot = {
+            let mut m = self.by_key.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(m.entry(key.to_string()).or_default())
+        };
+        slot.get_or_init(|| self.close(&rec).map(Arc::new).map_err(named))
+            .clone()
+            .map(Some)
+    }
+
+    fn close(&self, rec: &Arc<GroupRec>) -> Result<KcClosed, String> {
+        let t = Instant::now();
+        let ms = || t.elapsed().as_secs_f64() * 1e3;
+        let mut c = close(rec, PMAX)?;
+        let found = ms();
+        check(rec, &c)?;
+        for it in &mut c.items {
+            let moved = it.rc0.iter().zip(&it.delta);
+            it.moved = moved
+                .map(|(r, &d)| value_delta(r, d))
+                .collect::<Option<_>>()
+                .ok_or("a delta past an i64")?;
+        }
+        c.rec = Some(Arc::clone(rec));
+        let mut m = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        m.records += 1;
+        m.items += c.items.len();
+        m.ms[0] += found;
+        m.ms[1] += ms() - found;
+        Ok(c)
+    }
+
+    /// The classes and reductions of the records among `closed` ([`Reduced`]), kept for the blocks
+    /// that use the same records. The lock is not held while they are made.
+    pub(crate) fn reduced(&self, closed: &[Option<Arc<KcClosed>>]) -> Result<Arc<Reduced>, String> {
+        let mut recs: Vec<Arc<KcClosed>> = closed.iter().flatten().cloned().collect();
+        recs.sort_by_key(|c| Arc::as_ptr(c) as usize);
+        recs.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let key: Vec<usize> = recs.iter().map(|c| Arc::as_ptr(c) as usize).collect();
+        let sets = || self.sets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = sets().get(&key) {
+            return Ok(Arc::clone(r));
+        }
+        let t = Instant::now();
+        let r = Arc::new(Reduced::of(recs).map_err(|e| format!("design B release macros: {e}"))?);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        self.made.lock().unwrap_or_else(|e| e.into_inner()).ms[2] += ms;
+        let mut m = sets();
+        if m.len() >= SETS {
+            m.clear();
+        }
+        Ok(Arc::clone(m.entry(key).or_insert(r)))
+    }
+
+    /// What it closed so far.
+    pub(crate) fn made(&self) -> Made {
+        *self.made.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
-/// Leaf class `x`'s template ([`load_tmpls`]).
-pub(crate) fn class_tmpl(x: usize) -> Option<&'static Arc<super::items::Tmpl>> {
-    CLASS_TMPLS.get()?.get(x)?.as_ref()
+/// ★ The leaf classes (bodies and word offsets) of the closed items of the records a block uses: one
+/// template of layout v3 a class, and its reduction over all its items there ([`class_red`]).
+pub(crate) struct Reduced {
+    recs: Vec<Arc<KcClosed>>,
+    /// Per record, per item: its class, and per reduced lane the recipe it takes (a literal lane by
+    /// its place in the group's).
+    items: Vec<Vec<(u32, Vec<Rc>)>>,
+    reds: Vec<super::items::Red>,
+    /// Each class's template once used.
+    tmpls: Vec<OnceLock<Arc<super::items::Tmpl>>>,
+}
+
+impl Reduced {
+    fn of(recs: Vec<Arc<KcClosed>>) -> Result<Self, String> {
+        let mut classes: HashMap<(&[u128], &[u32]), u32> = HashMap::new();
+        let mut of_class: Vec<Vec<(&CItem, Vec<Rc>)>> = Vec::new();
+        let mut at: Vec<Vec<(u32, usize)>> = Vec::with_capacity(recs.len());
+        for c in &recs {
+            // The literal lanes by their place in the group's, in the items' order.
+            let mut slot = 0u64;
+            let of_item = |it: &'_ CItem| -> Vec<Rc> {
+                let place = |r: &Rc| match r {
+                    Rc::Slot(_) => {
+                        slot += 1;
+                        Rc::Slot(slot - 1)
+                    }
+                    r => *r,
+                };
+                it.rc0.iter().map(place).collect()
+            };
+            let lanes: Vec<Vec<Rc>> = c.items.iter().map(of_item).collect();
+            let mut mine = Vec::with_capacity(c.items.len());
+            for (it, rc) in c.items.iter().zip(lanes) {
+                let n = classes.len() as u32;
+                let x = *classes.entry((&it.bodies, &it.woff)).or_insert(n);
+                if x == n {
+                    of_class.push(Vec::new());
+                }
+                let its = &mut of_class[x as usize];
+                mine.push((x, its.len()));
+                its.push((it, rc));
+            }
+            at.push(mine);
+        }
+        let made: Vec<(super::items::Red, Vec<usize>)> = of_class
+            .par_iter()
+            .map(|items| class_red(items))
+            .collect::<Result<_, String>>()?;
+        let red = |&(x, i): &(u32, usize)| {
+            let rc = &of_class[x as usize][i].1;
+            (x, made[x as usize].1.iter().map(|&l| rc[l]).collect())
+        };
+        let items = at.iter().map(|m| m.iter().map(red).collect()).collect();
+        let reds: Vec<_> = made.into_iter().map(|m| m.0).collect();
+        Ok(Reduced {
+            items,
+            tmpls: vec![OnceLock::new(); reds.len()],
+            reds,
+            recs,
+        })
+    }
+
+    /// Per item of `c` its class and its reduced lanes' recipes; `None`: not one of these records.
+    fn items_of(&self, c: &Arc<KcClosed>) -> Option<&[(u32, Vec<Rc>)]> {
+        let i = self.recs.iter().position(|r| Arc::ptr_eq(r, c))?;
+        Some(&self.items[i])
+    }
+
+    /// The reduction of leaf class `x`.
+    pub(crate) fn red_of(&self, x: usize) -> &super::items::Red {
+        &self.reds[x]
+    }
+
+    /// Leaf class `x`'s template, from its item `it`, under the process's one ROM; refused by name for
+    /// a leaf the ROM does not hold.
+    pub(crate) fn tmpl_of(
+        &self,
+        x: usize,
+        it: &CItem,
+        rom: super::items::RowsOf<'_>,
+    ) -> Result<Arc<super::items::Tmpl>, String> {
+        if let Some(t) = self.tmpls[x].get() {
+            return Ok(Arc::clone(t));
+        }
+        let t = Arc::new(super::items::tmpl_of(&it.bodies, &it.woff, rom)?);
+        Ok(Arc::clone(self.tmpls[x].get_or_init(|| t)))
+    }
 }
 
 /// The release macros' closed items ([`ClosedLib`]); `None` with no release macros.
@@ -760,98 +859,13 @@ pub(crate) fn closed_lib() -> Result<Option<&'static ClosedLib>, String> {
     LIB.get_or_init(|| {
         #[cfg(feature = "canon-tiers")]
         if let Some((_, file)) = super::super::verify::release_macros()? {
-            let recs = file.all()?;
-            return lib_of(recs.iter().map(|(k, r)| (*k, r))).map(Some);
+            return Ok(Some(ClosedLib::new(|k| file.get(k))));
         }
         Ok(None)
     })
     .as_ref()
     .map(Option::as_ref)
     .map_err(Clone::clone)
-}
-
-pub(super) fn lib_of<'a>(
-    recs: impl Iterator<Item = (&'a str, &'a Arc<GroupRec>)>,
-) -> Result<ClosedLib, String> {
-    let t = Instant::now();
-    let mut list: Vec<(&str, &Arc<GroupRec>)> = recs.collect();
-    list.sort_by(|a, b| a.0.cmp(b.0));
-    let made: Vec<((String, KcClosed), [f64; 2])> = list
-        .par_iter()
-        .map(|(k, r)| {
-            let t = Instant::now();
-            let c = close(r, PMAX).map_err(|e| format!("macro {k}: {e}"))?;
-            let found = t.elapsed().as_secs_f64() * 1e3;
-            check(r, &c).map_err(|e| format!("macro {k}: {e}"))?;
-            let both = t.elapsed().as_secs_f64() * 1e3;
-            Ok(((k.to_string(), c), [found, both - found]))
-        })
-        .collect::<Result<Vec<_>, String>>()
-        .map_err(|e| format!("design B release macros: {e}"))?;
-    let (made, times): (Vec<(String, KcClosed)>, Vec<[f64; 2]>) = made.into_iter().unzip();
-    let cpu = |i: usize| times.iter().map(|x| x[i]).sum::<f64>();
-    let t_red = Instant::now();
-    let mut classes: HashMap<(Vec<u128>, Vec<u32>), u32> = HashMap::new();
-    let mut made = made;
-    let mut of_class: Vec<Vec<(&mut CItem, Vec<Rc>)>> = Vec::new();
-    for (_, c) in &mut made {
-        // The literal lanes by their place in the group's, in the items' order.
-        let mut slot = 0u64;
-        for it in &mut c.items {
-            let n = classes.len() as u32;
-            it.class = *classes
-                .entry((it.bodies.clone(), it.woff.clone()))
-                .or_insert(n);
-            if it.class == n {
-                of_class.push(Vec::new());
-            }
-            let rc = it
-                .rc0
-                .iter()
-                .map(|r| match r {
-                    Rc::Slot(_) => {
-                        slot += 1;
-                        Rc::Slot(slot - 1)
-                    }
-                    r => *r,
-                })
-                .collect();
-            of_class[it.class as usize].push((it, rc));
-        }
-    }
-    let reds = of_class
-        .par_iter_mut()
-        .map(|items| class_red(items))
-        .collect::<Result<Vec<_>, String>>()
-        .map_err(|e| format!("design B release macros: {e}"))?;
-    drop(of_class);
-    let red_ms = t_red.elapsed().as_secs_f64() * 1e3;
-    let made: Vec<(String, Arc<KcClosed>)> =
-        made.into_iter().map(|(k, c)| (k, Arc::new(c))).collect();
-    let by_rec: HashMap<usize, Arc<KcClosed>> = list
-        .iter()
-        .zip(&made)
-        .map(|((_, r), (_, c))| (Arc::as_ptr(r) as usize, Arc::clone(c)))
-        .collect();
-    let items = made.iter().map(|m| m.1.items.len()).sum();
-    let records = made.len();
-    let mut by_shape: HashMap<(usize, u128), Vec<Arc<KcClosed>>> = HashMap::new();
-    for (_, c) in &made {
-        by_shape
-            .entry(shape_of(&c.bodies))
-            .or_default()
-            .push(Arc::clone(c));
-    }
-    Ok(ClosedLib {
-        by_key: made.into_iter().collect(),
-        by_rec,
-        by_shape,
-        reds,
-        records,
-        items,
-        split: [cpu(0), cpu(1), red_ms],
-        ms: t.elapsed().as_secs_f64() * 1e3,
-    })
 }
 
 /// Per group of the closed program (plan order): a K or C group's key without the release
@@ -873,15 +887,23 @@ pub(crate) fn kc_keys(plan: &WhirBlockPlan) -> Result<Vec<Option<String>>, Strin
         .collect()
 }
 
-/// Per group: the closed items of its release macro (`keys[g]`, a K / C group's full key), if
-/// any.
-pub(crate) fn closed_of(keys: &[Option<String>]) -> Result<Vec<Option<Arc<KcClosed>>>, String> {
+/// ★ Per group: the closed items of its release macro (`keys[g]`, a K / C group's full key), if any:
+/// the prover's and the verifier's one way to them. The distinct keys' beside each other.
+pub(crate) fn closed_of<K: AsRef<str>>(
+    keys: &[Option<K>],
+) -> Result<Vec<Option<Arc<KcClosed>>>, String> {
     let Some(lib) = closed_lib()? else {
         return Ok(vec![None; keys.len()]);
     };
+    let of = |k: &Option<K>| k.as_ref().map(|k| k.as_ref().to_string());
+    let distinct: std::collections::BTreeSet<String> = keys.iter().filter_map(of).collect();
+    let made = distinct
+        .into_par_iter()
+        .map(|k| lib.get(&k).map(|c| (k, c)))
+        .collect::<Result<HashMap<_, _>, String>>()?;
     Ok(keys
         .iter()
-        .map(|k| k.as_deref().and_then(|k| lib.of_key(k).cloned()))
+        .map(|k| of(k).and_then(|k| made.get(&k).cloned().flatten()))
         .collect())
 }
 
@@ -987,12 +1009,72 @@ mod tests {
         m.items[0].rc0[0] = Rc::Slot(0);
         m.items[0].delta[0] = 0;
         assert!(check(&r, &m).unwrap_err().contains("literal lane"));
-        // The library refuses a record whose closed form fails, by name (here: none fails).
-        let arc = Arc::new(r);
-        let lib = lib_of([("k|rel1", &arc)].into_iter()).expect("lib");
-        assert_eq!((lib.records, lib.items), (1, 3));
-        assert!(lib.of_key("k|rel1").is_some() && lib.of_key("k").is_none());
-        assert_eq!(lib.candidates(&c.bodies).len(), 1);
-        assert!(lib.candidates(&c.bodies[1..]).is_empty());
+    }
+
+    /// ★ A record is closed once, whoever asks first: every thread gets the same items, they are those
+    /// of that very record, a key the release lacks has none, and a record that fails, as the decoder's
+    /// or as its own closing's, is refused to every caller beside a sound one.
+    #[test]
+    fn a_record_is_closed_once_on_first_use() {
+        let good = Arc::new(rec(10));
+        // A front-end word moving by i64::MIN: its value's move is no i64, so its class has no reduction.
+        let mut far = rec(1);
+        far.runs[0] = Run {
+            body: 0xe,
+            count: 2,
+            base: vec![Rc::FrontEnd(1 << 63)],
+            stride: vec![i64::MIN],
+        };
+        let (a, b) = (Arc::clone(&good), Arc::new(far));
+        let lib = ClosedLib::new(move |k| match k {
+            "good" => Some(Ok(Arc::clone(&a))),
+            "far" => Some(Ok(Arc::clone(&b))),
+            "other" => Some(Ok(Arc::new(rec(7)))),
+            "bad" => Some(Err("a fitted word (Aff)".to_string())),
+            _ => None,
+        });
+        let all: Vec<_> = (0..64).into_par_iter().map(|_| lib.get("good")).collect();
+        let first = lib.get("good").expect("closed").expect("held");
+        for c in all {
+            assert!(Arc::ptr_eq(&c.expect("closed").expect("held"), &first));
+        }
+        assert_eq!((lib.made().records, lib.made().items), (1, 3));
+        assert!(first.is_of(&good) && !first.is_of(&Arc::new(rec(10))));
+        // Two records of the same leaf classes share them, whatever the groups' order and number.
+        let (g, o) = (Some(Arc::clone(&first)), lib.get("other").expect("closed"));
+        let both = lib
+            .reduced(&[g.clone(), None, o.clone(), g.clone()])
+            .expect("reduced");
+        assert!(Arc::ptr_eq(
+            &both,
+            &lib.reduced(&[o.clone(), g.clone()]).expect("reduced")
+        ));
+        assert_eq!((both.recs.len(), both.reds.len()), (2, 2));
+        let other = both
+            .items_of(o.as_ref().expect("held"))
+            .expect("one of them");
+        let classes = |i: &[(u32, Vec<Rc>)]| i.iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(
+            classes(both.items_of(&first).expect("one of them")),
+            classes(other)
+        );
+        let alone = lib.reduced(std::slice::from_ref(&g)).expect("reduced");
+        assert!(
+            alone.items_of(&first).is_some() && alone.items_of(o.as_ref().expect("held")).is_none()
+        );
+        assert!(matches!(lib.get("none"), Ok(None)));
+        for _ in 0..2 {
+            let e = lib.get("bad").err().expect("refused");
+            assert!(e.contains("macro bad: a fitted word"), "{e}");
+        }
+        let far: Vec<_> = (0..8)
+            .into_par_iter()
+            .map(|_| lib.get("far").err())
+            .collect();
+        for e in far {
+            let e = e.expect("refused");
+            assert!(e.contains("macro far: a delta past an i64"), "{e}");
+        }
+        assert_eq!(lib.made().records, 2);
     }
 }

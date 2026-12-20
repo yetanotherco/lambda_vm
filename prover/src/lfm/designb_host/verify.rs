@@ -1162,21 +1162,9 @@ fn walk_schedule(
     let t_state = std::time::Instant::now();
     let state = STATE
         .get_or_init(|| {
-            // Layout v3: each release macro's closed items, made and checked against its record
-            // once at the key's load ([`super::sched2::kcclose::closed_lib`]).
-            if super::L1_ORDER_VERSION == 3
-                && let Some(lib) = super::sched2::kcclose::closed_lib()?
-            {
-                eprintln!(
-                    "DBV KC CLOSED: {} macro records closed and checked at load in {:.0} ms ({} \
-                     items; CPU ms: found {:.0}, checked {:.0}, reductions {:.0} wall)",
-                    lib.records, lib.ms, lib.items, lib.split[0], lib.split[1], lib.split[2]
-                );
-            }
             // Layout v3: the pinned piece library's templates the walk stamps.
             if super::L1_ORDER_VERSION == 3 {
                 sched2::stamp::load(&key.rom, &key.facts)?;
-                sched2::kcclose::load_tmpls(&key.rom)?;
             }
             Ok(WalkState {
                 rom: std::sync::Mutex::new(
