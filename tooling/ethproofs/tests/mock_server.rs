@@ -1099,7 +1099,7 @@ impl Sink for Retrying {
     }
 
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
-        self.post_checked(path, body, &mut || Ok(()), &mut |_| {})
+        self.post_checked(path, body, &mut || Ok(()), &mut |_| true)
     }
 
     fn post_checked(
@@ -1107,7 +1107,7 @@ impl Sink for Retrying {
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
-        _watch: &mut dyn FnMut(Attempt<'_>),
+        _watch: &mut dyn FnMut(Attempt<'_>) -> bool,
     ) -> Result<PostOutcome, String> {
         let block = body["block_number"].as_u64().unwrap();
         for attempt in 0..2 {
@@ -1968,7 +1968,7 @@ impl Sink for NeverAccepts {
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
-        watch: &mut dyn FnMut(Attempt<'_>),
+        watch: &mut dyn FnMut(Attempt<'_>) -> bool,
     ) -> Result<PostOutcome, String> {
         let block = body["block_number"].as_u64().unwrap();
         loop {
@@ -1980,7 +1980,9 @@ impl Sink for NeverAccepts {
                 watch(Attempt::End("200"));
                 return Ok(PostOutcome::DryRun);
             }
-            watch(Attempt::End("503"));
+            if !watch(Attempt::End("503")) {
+                return Err("another proof waits".into());
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }

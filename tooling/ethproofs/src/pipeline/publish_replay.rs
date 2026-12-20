@@ -10,13 +10,13 @@ use std::sync::atomic::AtomicBool;
 use super::*;
 use crate::client::Http;
 
-/// Replayed seconds per second.
+/// Replayed seconds per second, unless a test names its own.
 const SPEED: u32 = 100;
 const HASH: [u8; 32] = [0x11; 32];
 
 /// `seconds` of the replayed time.
-fn scaled(seconds: f64) -> Duration {
-    Duration::from_secs_f64(seconds / f64::from(SPEED))
+fn scaled(seconds: f64, speed: u32) -> Duration {
+    Duration::from_secs_f64(seconds / f64::from(speed))
 }
 
 /// A small deterministic generator (splitmix64).
@@ -44,6 +44,8 @@ struct Plan {
     ready: f64,
     /// Seconds to the answer of its first send; `None`: accepted, no answer.
     answer: Option<f64>,
+    /// Every send of it is refused with a 503, after `answer`.
+    refused: bool,
 }
 
 /// Live send times: a log-normal with its median at 6 s and p90 at 12 s. An
@@ -77,10 +79,25 @@ fn plans(seed: u64, blocks: usize) -> Vec<Plan> {
             Plan {
                 ready: slot + 2.3 + 4.0 * rng.next(),
                 answer: (!unanswered).then_some(answer),
+                refused: false,
             }
         })
         .collect()
 }
+
+/// How the local API behaves.
+#[derive(Clone, Copy)]
+struct Service {
+    /// It handles one `proved` at a time: the worst case for parallel sends.
+    serial: bool,
+    /// Replayed seconds per second.
+    speed: u32,
+}
+
+const SIDE_BY_SIDE: Service = Service {
+    serial: false,
+    speed: SPEED,
+};
 
 #[derive(Default)]
 struct Seen {
@@ -101,9 +118,7 @@ struct Api {
 }
 
 impl Api {
-    /// With `serial`, the API handles one `proved` at a time: the worst case
-    /// for parallel sends.
-    fn start(first: u64, plans: Arc<Vec<Plan>>, serial: bool) -> Self {
+    fn start(first: u64, plans: Arc<Vec<Plan>>, service: Service) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Seen::default()));
@@ -117,10 +132,17 @@ impl Api {
                     break;
                 }
                 let (plans, seen) = (Arc::clone(&plans), Arc::clone(&record));
-                let turn = serial.then(|| Arc::clone(&turn));
+                let turn = service.serial.then(|| Arc::clone(&turn));
                 requests.retain(|request: &JoinHandle<()>| !request.is_finished());
                 requests.push(thread::spawn(move || {
-                    answer(stream.unwrap(), first, &plans, &seen, turn.as_deref());
+                    answer(
+                        stream.unwrap(),
+                        first,
+                        &plans,
+                        &seen,
+                        turn.as_deref(),
+                        service.speed,
+                    );
                 }));
             }
             for request in requests {
@@ -158,6 +180,7 @@ fn answer(
     plans: &[Plan],
     seen: &Mutex<Seen>,
     turn: Option<&Mutex<()>>,
+    speed: u32,
 ) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let (mut line, mut length) = (String::new(), 0);
@@ -208,18 +231,19 @@ fn answer(
         let mut seen = seen.lock().unwrap();
         // One row a block, as in the API: a second one is a conflict.
         let first = !seen.accepted.contains_key(&block);
-        if first {
+        if first && !plan.refused {
             seen.accepted.insert(block, 1);
-        } else {
+        } else if !first {
             seen.conflicts += 1;
         }
         first
     };
     let (wait, status) = match (first, plan.answer) {
-        (true, Some(answer)) => (scaled(answer), Some(200)),
+        (_, Some(answer)) if plan.refused => (scaled(answer, speed), Some(503)),
+        (true, Some(answer)) => (scaled(answer, speed), Some(200)),
         // Until the client's timeout.
-        (true, None) => (scaled(20.0), None),
-        (false, _) => (scaled(1.0), Some(409)),
+        (true, None) => (scaled(20.0, speed), None),
+        (false, _) => (scaled(1.0, speed), Some(409)),
     };
     // Open until the answer, or until the client gives up and disconnects;
     // the API's own work goes on either way.
@@ -247,7 +271,7 @@ struct Outcome {
 
 /// Feeds the proofs of `plans`, for the blocks from `first` on, to `senders`
 /// publishers at their replayed times.
-fn replay(first: u64, plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome {
+fn replay(first: u64, plans: Vec<Plan>, senders: usize, service: Service) -> Outcome {
     let blocks = plans.len();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -272,10 +296,10 @@ fn replay(first: u64, plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome
     };
     let verifier = Verifier::build(&tools, &elf, dir, 2).unwrap();
     let plans = Arc::new(plans);
-    let api = Api::start(first, Arc::clone(&plans), serial);
+    let api = Api::start(first, Arc::clone(&plans), service);
     let http = Http::new(&api.url, "made-up-key".into())
         .unwrap()
-        .sped_up(SPEED)
+        .sped_up(service.speed)
         .until_the_budget();
     let sinks = (0..senders)
         .map(|_| Box::new(http.clone()) as Box<dyn Sink + Send>)
@@ -331,7 +355,9 @@ fn replay(first: u64, plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome
                 timeline,
             },
         };
-        thread::sleep((start + scaled(plan.ready)).saturating_duration_since(Instant::now()));
+        thread::sleep(
+            (start + scaled(plan.ready, service.speed)).saturating_duration_since(Instant::now()),
+        );
         ready.insert(n, Instant::now());
         match finished.put(published) {
             Ok(Some(oldest)) => dropped.push(oldest.job.block_number),
@@ -345,10 +371,11 @@ fn replay(first: u64, plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome
     }
     let seen = api.stop();
     for n in (first..).take(blocks) {
-        // Every block reached the API, or its drop was reported.
-        assert_ne!(
-            seen.accepted.contains_key(&n),
-            dropped.contains(&n),
+        // The API took every block that it did not refuse, or its drop was
+        // reported.
+        let refused = plans[(n - first) as usize].refused;
+        assert!(
+            seen.accepted.contains_key(&n) ^ dropped.contains(&n) ^ refused,
             "block {n}"
         );
     }
@@ -362,7 +389,7 @@ fn replay(first: u64, plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome
         longest_wait: seen
             .first_send
             .iter()
-            .map(|(n, sent)| (*sent - ready[n]).as_secs_f64() * f64::from(SPEED))
+            .map(|(n, sent)| (*sent - ready[n]).as_secs_f64() * f64::from(service.speed))
             .fold(0.0, f64::max),
         most_open: seen.most_open,
         conflicts: seen.conflicts,
@@ -374,10 +401,14 @@ fn replay(first: u64, plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome
 /// `shards` independent stretches of `blocks` blocks, side by side, the
 /// first one from block `first` and each 100,000 further.
 fn replay_shards(first: u64, shards: u64, blocks: usize, senders: usize, serial: bool) -> Outcome {
+    let service = Service {
+        serial,
+        ..SIDE_BY_SIDE
+    };
     let runs: Vec<_> = (0..shards)
         .map(|shard| {
             let first = first + shard * 100_000;
-            thread::spawn(move || replay(first, plans(shard + 1, blocks), senders, serial))
+            thread::spawn(move || replay(first, plans(shard + 1, blocks), senders, service))
         })
         .collect();
     let mut total = Outcome::default();
@@ -403,16 +434,39 @@ fn unanswered_sends_in_a_row_drop_no_block() {
         .map(|slot| Plan {
             ready: 12.0 * f64::from(slot),
             answer: None,
+            refused: false,
         })
         .collect();
-    let one = replay(1_000_000, plans.clone(), 1, false);
+    let one = replay(1_000_000, plans.clone(), 1, SIDE_BY_SIDE);
     assert!(!one.dropped.is_empty(), "{one:?}");
-    let client = replay(2_000_000, plans, PUBLISHERS, false);
+    let client = replay(2_000_000, plans, PUBLISHERS, SIDE_BY_SIDE);
     assert!(client.dropped.is_empty(), "{client:?}");
     assert_eq!(client.unanswered, client.blocks, "{client:?}");
     assert_eq!(client.conflicts, client.blocks, "{client:?}");
     assert_eq!(client.overlaps, 0, "{client:?}");
     assert!(client.most_open <= PUBLISHERS, "{client:?}");
+}
+
+/// The first four proofs are always refused, after 15 s, and one is ready
+/// every 12 s. The third refusal of a proof comes at 93 s at the second turn
+/// of the first publisher: it must take the fifth proof then, and not after
+/// another wait, which would end after the ninth one pushed it out at 96 s.
+/// Slower than the other replays, for those 3 s.
+#[test]
+fn refused_proofs_do_not_push_out_a_good_one() {
+    let plans = (0..9)
+        .map(|n| Plan {
+            ready: 12.0 * f64::from(n),
+            answer: Some(if n < 4 { 15.0 } else { 6.0 }),
+            refused: n < 4,
+        })
+        .collect();
+    let service = Service {
+        speed: 20,
+        ..SIDE_BY_SIDE
+    };
+    let client = replay(3_000_000, plans, 2, service);
+    assert!(client.dropped.is_empty(), "{client:?}");
 }
 
 /// Invariant 7: the end of a publication does not panic on a poisoned lock,

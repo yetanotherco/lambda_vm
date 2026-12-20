@@ -52,13 +52,14 @@ pub trait Sink {
     /// Posts like [`Sink::post`], calling `before_send` before every attempt,
     /// retries included. An error from it stops the post, unsent. `watch`
     /// hears of each request right before it goes out, after every check, the
-    /// sink's own included, and once it has ended.
+    /// sink's own included, and once it has ended. Then its answer says whether
+    /// a failed post may be tried again: false ends the post without a wait.
     fn post_checked(
         &mut self,
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
-        watch: &mut dyn FnMut(Attempt<'_>),
+        watch: &mut dyn FnMut(Attempt<'_>) -> bool,
     ) -> Result<PostOutcome, String> {
         before_send()?;
         watch(Attempt::Start);
@@ -294,7 +295,7 @@ fn retry_after(value: &str) -> Option<Duration> {
 
 impl Sink for Http {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
-        self.post_checked(path, body, &mut || Ok(()), &mut |_| {})
+        self.post_checked(path, body, &mut || Ok(()), &mut |_| true)
     }
 
     fn post_checked(
@@ -302,7 +303,7 @@ impl Sink for Http {
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
-        watch: &mut dyn FnMut(Attempt<'_>),
+        watch: &mut dyn FnMut(Attempt<'_>) -> bool,
     ) -> Result<PostOutcome, String> {
         let url = format!("{}{path}", self.base_url);
         let text = body.to_string();
@@ -342,12 +343,20 @@ impl Sink for Http {
                 .set("Authorization", &format!("Bearer {}", self.api_key))
                 .set("Content-Type", "application/json")
                 .send_string(&text);
-            match &response {
+            // Before `watch`, which may write to a slow log: the other sinks
+            // must not send meanwhile.
+            if let Err(ureq::Error::Status(429, response)) = &response {
+                if let Some(after) = response.header("Retry-After").and_then(retry_after) {
+                    delay = delay.max(after);
+                }
+                self.pause(delay.min(self.longest_wait));
+            }
+            let try_again = match &response {
                 Ok(response) | Err(ureq::Error::Status(_, response)) => {
-                    watch(Attempt::End(&response.status().to_string()));
+                    watch(Attempt::End(&response.status().to_string()))
                 }
                 Err(ureq::Error::Transport(_)) => watch(Attempt::End("none")),
-            }
+            };
             match response {
                 Ok(response) if (200..300).contains(&response.status()) => {
                     let reply = response.into_string().unwrap_or_default();
@@ -357,14 +366,7 @@ impl Sink for Http {
                 }
                 Ok(response) => return Err(format!("POST {path}: HTTP {}", response.status())),
                 Err(ureq::Error::Status(409, _)) => return Ok(PostOutcome::AlreadyProved),
-                Err(ureq::Error::Status(429, response)) => {
-                    last = "HTTP 429".into();
-                    if let Some(after) = response.header("Retry-After").and_then(retry_after) {
-                        delay = delay.max(after);
-                    }
-                    self.pause(delay.min(self.longest_wait));
-                }
-                Err(ureq::Error::Status(code, response)) if code < 500 => {
+                Err(ureq::Error::Status(code, response)) if code < 500 && code != 429 => {
                     let reply = diagnostic(response, &self.api_key);
                     return Err(format!("POST {path}: HTTP {code}: {reply}"));
                 }
@@ -374,6 +376,11 @@ impl Sink for Http {
                 Err(ureq::Error::Transport(t)) => {
                     last = format!("transport error: {t}");
                 }
+            }
+            if !try_again {
+                return Err(format!(
+                    "POST {path}: given up after {attempt} attempts, another proof waits ({last})"
+                ));
             }
             if attempt < self.attempts {
                 let delay = delay.min(self.longest_wait);
@@ -415,7 +422,10 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(200));
                     Ok(())
                 },
-                &mut |_| sent = true,
+                &mut |_| {
+                    sent = true;
+                    true
+                },
             )
             .unwrap_err();
         assert!(error.contains("retry deadline reached"), "{error}");
@@ -541,12 +551,34 @@ mod tests {
                 }
                 Ok(())
             },
-            &mut |_| {},
+            &mut |_| true,
         )
         .unwrap();
         assert_eq!(checks, 2);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0] - start >= Duration::from_millis(300));
+    }
+
+    /// The other sinks are held back before anything is written about a 429.
+    #[test]
+    fn a_429_pauses_the_others_before_it_is_logged() {
+        let (url, _) = outage(429, Duration::from_millis(50));
+        let mut http = Http::new(&url, "key".into()).unwrap();
+        let other = http.clone();
+        let mut paused = Vec::new();
+        http.post_checked(
+            "/proofs/proved",
+            &Value::Null,
+            &mut || Ok(()),
+            &mut |event| {
+                if matches!(event, Attempt::End(_)) {
+                    paused.push((event == Attempt::End("429"), other.is_paused()));
+                }
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(paused, [(true, true), (false, false)]);
     }
 }

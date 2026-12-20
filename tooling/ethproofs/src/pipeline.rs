@@ -455,15 +455,22 @@ fn post_proved(
 ) -> Result<PostOutcome, String> {
     let mark = &mut timeline.events[Event::ProvedSendStart as usize];
     let attempts = Cell::new(0u32);
-    let mut check = || {
-        if attempts.get() >= QUICK_ATTEMPTS && outbox.waiting() > 0 {
+    let gives_way = || attempts.get() >= QUICK_ATTEMPTS && outbox.waiting() > 0;
+    let give_way = || {
+        if gives_way() {
             return Err(format!(
                 "POST {}: given up after {} attempts, another proof waits",
                 Stage::Proved.path(),
                 attempts.get()
             ));
         }
-        check()
+        Ok(())
+    };
+    // Around the check, which can take seconds.
+    let mut check = || {
+        give_way()?;
+        check()?;
+        give_way()
     };
     let mut sending = None;
     let outcome = sink.post_checked(Stage::Proved.path(), body, &mut check, &mut |event| match event {
@@ -472,10 +479,11 @@ fn post_proved(
             mark.get_or_insert(start);
             attempts.set(attempts.get() + 1);
             sending = Some((start, outbox.waiting(), OpenSend::new(&outbox.open)));
+            true
         }
         Attempt::End(outcome) => {
             let Some((start, waiting, open)) = sending.take() else {
-                return;
+                return true;
             };
             let open_at_start = open.others;
             drop(open);
@@ -490,6 +498,8 @@ fn post_proved(
                 outbox.open.load(Ordering::SeqCst),
                 outbox.waiting(),
             );
+            // Asked before the wait for the next attempt, not after it.
+            !gives_way()
         }
     })?;
     let _ = writeln!(log, "ETHPROOFS {:?}: {:?}", Stage::Proved, outcome);
@@ -2260,7 +2270,7 @@ sleep 5"#,
                 path: &str,
                 body: &Value,
                 before_send: &mut dyn FnMut() -> Result<(), String>,
-                watch: &mut dyn FnMut(Attempt<'_>),
+                watch: &mut dyn FnMut(Attempt<'_>) -> bool,
             ) -> Result<PostOutcome, String> {
                 // Two attempts, as a retried send makes.
                 for _ in 0..2 {
