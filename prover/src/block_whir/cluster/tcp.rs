@@ -4639,11 +4639,9 @@ pub(crate) fn serve_resident(
             if result.is_err() {
                 socket.close();
             }
-            crate::alloc_purge::purge_resident_job(
-                result.as_ref().is_ok_and(|&committed| committed),
-            );
+            crate::alloc_purge::purge_resident_job(false);
             match result {
-                Ok(_) => current = Some(socket),
+                Ok(()) => current = Some(socket),
                 Err(error) => eprintln!("CLUSTER TCP: worker {id} closed session: {error}"),
             }
         }
@@ -4891,7 +4889,7 @@ fn serve_attempt(
     socket: &Connection,
     incoming: Incoming<'_>,
     input_dir: Option<&Path>,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let mut reader = socket.reader();
     let (attempt, bytes, guest) = match incoming {
         Incoming::OneShot(deadline) => {
@@ -5102,7 +5100,7 @@ fn serve_attempt(
     }
     #[cfg(test)]
     if fault_is("no-finish") {
-        return Ok(start.fixed == FIXED_REQUIRE_COMMITTED);
+        return Ok(());
     }
     // Acknowledge only after the range, its scoped threads and allocations are gone.
     let limit = if guest.is_some() {
@@ -5115,7 +5113,7 @@ fn serve_attempt(
         .write_frame(deadline, Kind::Finish, attempt, &[])
         .map_err(fail)?;
     clock.mark("finish-sent");
-    Ok(start.fixed == FIXED_REQUIRE_COMMITTED)
+    Ok(())
 }
 
 /// The count pass of `windows auto` / `windows staged` started ahead of its

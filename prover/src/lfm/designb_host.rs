@@ -1648,17 +1648,16 @@ pub(crate) struct Page {
     offset: u64,
 }
 
-fn bits_desc(r: usize) -> Vec<(usize, usize)> {
-    // (start, log size) of r's binary digits, largest first.
-    let mut v = Vec::new();
-    let mut at = 0usize;
-    for bit in (0..usize::BITS as usize).rev() {
-        if r & (1 << bit) != 0 {
-            v.push((at, bit));
-            at += 1 << bit;
-        }
-    }
-    v
+/// (start, log size) of `r`'s binary digits, largest first.
+fn bits_desc(r: usize) -> impl Iterator<Item = (usize, usize)> {
+    let mut left = r;
+    std::iter::from_fn(move || {
+        let bit = left.checked_ilog2()? as usize;
+        // The digits above this one, all taken already.
+        let start = r - left;
+        left ^= 1 << bit;
+        Some((start, bit))
+    })
 }
 
 /// Every chip's pages, largest first (each page aligned to its size).
@@ -6294,6 +6293,32 @@ mod release_rule_tests {
                 }
                 assert_eq!(got, want[c], "trial {trial} chip {c}");
             }
+        }
+    }
+
+    /// [`bits_desc`] gives the digits a walk over every bit finds, largest first.
+    #[test]
+    fn bits_desc_is_the_walk_over_every_bit() {
+        let walk = |r: usize| {
+            let (mut v, mut at) = (Vec::new(), 0usize);
+            for bit in (0..usize::BITS as usize).rev() {
+                if r & (1 << bit) != 0 {
+                    v.push((at, bit));
+                    at += 1 << bit;
+                }
+            }
+            v
+        };
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let random = (0..2000u32).map(|i| {
+            x = x.wrapping_mul(0xD134_2543_DE82_EF95).wrapping_add(1);
+            (x >> (i % 64)) as usize
+        });
+        for r in (0..300)
+            .chain([1 << 63, usize::MAX - 1, usize::MAX])
+            .chain(random)
+        {
+            assert_eq!(bits_desc(r).collect::<Vec<_>>(), walk(r), "{r:#x}");
         }
     }
 

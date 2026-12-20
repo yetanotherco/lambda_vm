@@ -295,6 +295,110 @@ fn descend<B: KcBuild>(
     }
 }
 
+/// A straight step's `mu` and rounds: each round's evaluations absorbed and its challenge drawn.
+fn draw_rounds<B: KcBuild, T: Transcript<B>>(
+    b: &mut B,
+    t: &mut T,
+    degree: usize,
+    sumcheck: &[Vec<B::Ext>],
+) -> (B::Ext, Vec<B::Ext>) {
+    let mu = t.sample_ext(b);
+    let mut rounds = Vec::with_capacity(sumcheck.len());
+    for evaluations in sumcheck {
+        b.enter("ladder_round");
+        assert_eq!(evaluations.len(), degree, "the step's degree");
+        for e in evaluations {
+            t.absorb_ext(b, *e);
+        }
+        rounds.push(t.sample_ext(b));
+        b.leave("ladder_round");
+    }
+    (mu, rounds)
+}
+
+/// A straight step's halves absorbed, then `c₁` and (`second`) `c₂` drawn.
+fn draw_head<B: KcBuild, T: Transcript<B>>(
+    b: &mut B,
+    t: &mut T,
+    halves: &[[B::Ext; 4]],
+    second: bool,
+) -> (B::Ext, Option<B::Ext>) {
+    for h in halves {
+        b.enter("ladder_half");
+        for v in h {
+            t.absorb_ext(b, *v);
+        }
+        b.leave("ladder_half");
+    }
+    let c1 = t.sample_ext(b);
+    let c2 = second.then(|| t.sample_ext(b));
+    (c1, c2)
+}
+
+/// [`draw_rounds`] as a piece, for a transcript standing just after a draw: its ports are that
+/// state and every round's evaluations, its key the degree and the round count; it hands back `mu`,
+/// the challenges and the state after the last draw.
+fn step_rounds<B: KcBuild, T: Transcript<B>>(
+    b: &mut B,
+    t: &mut T,
+    degree: usize,
+    sumcheck: &[Vec<B::Ext>],
+) -> (B::Ext, Vec<B::Ext>) {
+    let key = PieceKey {
+        label: "ladder_rounds",
+        words: vec![degree as u64, sumcheck.len() as u64],
+        lits: Vec::new(),
+        elits: Vec::new(),
+    };
+    let state = t.squeezed();
+    let mut ports = Ports::<B>::new();
+    state.put(&mut ports);
+    for evaluations in sumcheck {
+        ports.ext_run(evaluations);
+    }
+    type Rounds<E, S> = (OutExt<E>, (Vec<OutExt<E>>, S));
+    let (OutExt(mu), (drawn, exit)): Rounds<B::Ext, T::State> = b.piece(&key, &ports, |b, _| {
+        let mut t = T::resumed(state);
+        let (mu, drawn) = draw_rounds(b, &mut t, degree, sumcheck);
+        (
+            OutExt(mu),
+            (drawn.into_iter().map(OutExt).collect(), t.squeezed()),
+        )
+    });
+    *t = T::resumed(exit);
+    (mu, drawn.into_iter().map(|OutExt(r)| r).collect())
+}
+
+/// [`draw_head`] with `c₂` as a piece, after [`step_rounds`]: its ports are the state and the
+/// halves, its key the halves' count; it hands back `c₁`, `c₂` and the state after them.
+fn step_head<B: KcBuild, T: Transcript<B>>(
+    b: &mut B,
+    t: &mut T,
+    halves: &[[B::Ext; 4]],
+) -> (B::Ext, B::Ext) {
+    let key = PieceKey {
+        label: "ladder_head",
+        words: vec![halves.len() as u64],
+        lits: Vec::new(),
+        elits: Vec::new(),
+    };
+    let state = t.squeezed();
+    let mut ports = Ports::<B>::new();
+    state.put(&mut ports);
+    for h in halves {
+        ports.ext_run(h);
+    }
+    type Head<E, S> = ((OutExt<E>, OutExt<E>), S);
+    let ((OutExt(c1), OutExt(c2)), exit): Head<B::Ext, T::State> = b.piece(&key, &ports, |b, _| {
+        let mut t = T::resumed(state);
+        let (c1, c2) = draw_head(b, &mut t, halves, true);
+        let c2 = c2.expect("a head that draws c₂");
+        ((OutExt(c1), OutExt(c2)), t.squeezed())
+    });
+    *t = T::resumed(exit);
+    (c1, c2)
+}
+
 /// For each bin: absorb its trees' outputs, verify its ladder (the bounded form's steps after the
 /// first as counted slots), and combine each cut table's chunk claims at its own `s'`. Each
 /// table's claim and output.
@@ -351,32 +455,26 @@ pub fn emit_ladders<B: KcBuild, T: Transcript<B>>(
                 "the step's halves, as its relations send them"
             );
             assert_eq!(wires.sumcheck.len(), i, "a step over layer i has i rounds");
-            let mu = t.sample_ext(b);
-            let mut rounds = Vec::with_capacity(i);
-            for evaluations in &wires.sumcheck {
-                b.enter("ladder_round");
-                assert_eq!(evaluations.len(), step.degree, "the step's degree");
-                for e in evaluations {
-                    t.absorb_ext(b, *e);
-                }
-                rounds.push(t.sample_ext(b));
-                b.leave("ladder_round");
-            }
-            for h in &wires.halves {
-                b.enter("ladder_half");
-                for v in h {
-                    t.absorb_ext(b, *v);
-                }
-                b.leave("ladder_half");
-            }
-            let c1 = t.sample_ext(b);
-            let used = step.draws_second();
-            let c2 = if used || plan.c2_every_step {
-                let c2 = t.sample_ext(b);
-                used.then_some(c2)
+            // Every step but the first stands just after the previous step's draws (`c₂` drawn at
+            // every step), so its transcript is two pieces over the carried state.
+            let resumes = k >= 1 && plan.c2_every_step;
+            let (mu, rounds) = if resumes {
+                step_rounds(b, t, step.degree, &wires.sumcheck)
             } else {
-                None
+                draw_rounds(b, t, step.degree, &wires.sumcheck)
             };
+            let (c1, c2) = if resumes {
+                let (c1, c2) = step_head(b, t, &wires.halves);
+                (c1, Some(c2))
+            } else {
+                draw_head(
+                    b,
+                    t,
+                    &wires.halves,
+                    step.draws_second() || plan.c2_every_step,
+                )
+            };
+            let c2 = c2.filter(|_| step.draws_second());
             let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
             let claimed = step_claim(b, &weights, &step.relations, &running, "ladder_claim");
             let residual = emit_sumcheck_rounds(b, claimed, &wires.sumcheck, &rounds);

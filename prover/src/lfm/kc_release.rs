@@ -100,7 +100,10 @@ pub const KC_GATE_ENV: [&str; 7] = [
 /// kc-release-gate`): each of `proofs` (name, published bytes) verified under `key` (a version-7
 /// key pinning the bundle `LAMBDA_DESIGNB_KC_BUNDLE` names) with the K / C walk in its shadow arm
 /// (capture, and the bundle's replay must equal it, else the proof is refused). Passes when every
-/// proof verifies (0 differences), every record of the bundle is visited by some proof, every
+/// proof verifies (0 differences), no group that has a release macro misses it
+/// ([`super::kc_bundle::GateWalks`]), every walk's leaves are its full emission's (the piece
+/// templates that stamped one are counted, the others named, which fails nothing: a template no
+/// proof here takes rests on its recording), every record of the bundle is visited by some proof, every
 /// release macro passes the checks a verify runs on the ones it uses, and the environment holds
 /// only [`KC_GATE_ENV`]. `Ok`: the macros checked, per record its groups and the proofs that cover
 /// it, then the summary line. Needs the walk (`canon-tiers`). First of all, `prover_bundle`, the
@@ -132,7 +135,9 @@ pub fn kc_release_gate(
         not(feature = "blake2b-320")
     ))]
     {
-        use super::kc_bundle::{GATE_HITS, KC_SHADOW_ARM, gate_verdict, release_bundle};
+        use super::kc_bundle::{
+            GATE_HITS, GATE_WALKS, GateWalks, KC_SHADOW_ARM, gate_verdict, release_bundle,
+        };
         use super::levels_file::BlockLevelsFile;
         use std::collections::BTreeMap;
         use std::sync::atomic::Ordering;
@@ -148,6 +153,8 @@ pub fn kc_release_gate(
         let macros = super::designb_host::verify::check_every_release_macro()
             .map_err(|e| format!("KC RELEASE GATE: FAIL: {e}"))?;
         KC_SHADOW_ARM.store(true, Ordering::SeqCst);
+        // Every walk against its full emission too: what cross-checks the stamped templates.
+        super::designb_host::sched2::items::FULL_CHECK.store(true, Ordering::SeqCst);
         let take = || {
             GATE_HITS
                 .lock()
@@ -155,6 +162,12 @@ pub fn kc_release_gate(
                 .replace((BTreeMap::new(), 0))
         };
         take();
+        let walks = |f: &dyn Fn(&mut Option<GateWalks>)| {
+            f(&mut GATE_WALKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner))
+        };
+        walks(&|w| *w = Some(GateWalks::default()));
         let mut visits = Vec::new();
         let mut uncovered = 0;
         for (name, bytes) in proofs {
@@ -166,6 +179,11 @@ pub fn kc_release_gate(
             };
             key.verify_ethrex(elf, &file, level, range, None)
                 .map_err(|e| format!("KC RELEASE GATE: FAIL: {name}: {e}"))?;
+            let fits = std::cell::RefCell::new(Ok(()));
+            walks(&|w| {
+                *fits.borrow_mut() = w.as_ref().map_or(Ok(()), |w| w.every_macro_fits(name))
+            });
+            fits.into_inner()?;
             let (m, u) = take().unwrap_or_default();
             uncovered += u;
             visits.push((name.clone(), m));
@@ -173,6 +191,14 @@ pub fn kc_release_gate(
         let (_, b) = release_bundle()?.ok_or("KC RELEASE GATE: refused: no K / C bundle read")?;
         let records: Vec<[u8; 32]> = b.records.keys().copied().collect();
         let mut lines = gate_verdict(&records, &visits, uncovered)?;
+        let templates = b.pieces.as_ref().map_or_else(Vec::new, |p| p.labels());
+        let checked = std::cell::RefCell::new(Vec::new());
+        walks(&|w| {
+            let done = w.as_ref().map(|w| w.templates_checked(&templates));
+            *checked.borrow_mut() = done.unwrap_or_default();
+        });
+        let at = lines.len() - 1;
+        lines.splice(at..at, checked.into_inner());
         lines.insert(
             0,
             format!("KC RELEASE GATE: {macros} release macros checked, structure and premises"),

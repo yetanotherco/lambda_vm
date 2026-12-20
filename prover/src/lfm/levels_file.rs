@@ -1,7 +1,7 @@
 //! The block statement and the last-level proof. Published version-9 files
 //! use a flat statement encoding and extend the tight inner proof to EOF.
 
-use super::last_level::{LAST_FILE_VERSION_COMPRESSION, ProofCompression, compression_file};
+use super::last_level::{ProofCompression, compression_file};
 use super::levels::{LevelsRun, verify_blake3_block_compression};
 use super::wire::{Out, Reader, Wire};
 use crate::block_whir::{
@@ -264,7 +264,7 @@ impl BlockLevelsFile {
             &self.statement,
             &self.last_level,
             compression,
-            LAST_FILE_VERSION_COMPRESSION,
+            super::last_level::block_file_version(compression),
         )
     }
 
@@ -295,7 +295,10 @@ impl BlockLevelsFile {
         bytes: &[u8],
         expected: Option<ProofCompression>,
     ) -> Result<(ProofCompression, Self), String> {
-        Self::read_published(bytes, expected, LAST_FILE_VERSION_COMPRESSION)
+        // The version of the profile the header names (design W's one-card file has its own).
+        let version =
+            super::last_level::block_file_version_of_code(bytes.get(FILE_MAGIC.len() + 1).copied());
+        Self::read_published(bytes, expected, version)
     }
 
     /// Closing chain piece 4: publish route 2's fixed-chain file (outer version
@@ -410,7 +413,9 @@ impl BlockLevelsFile {
         }
         let header = reader.take(2)?;
         if header[0] != version && !super::last_level::earlier_read_ok(header[0], version) {
-            if let Some(refusal) = super::last_level::earlier_format_refusal(header[0]) {
+            if let Some(refusal) = super::last_level::before_w_grind_refusal(header[0], header[1])
+                .or_else(|| super::last_level::earlier_format_refusal(header[0]))
+            {
                 return Err(refusal);
             }
             return Err(format!(
@@ -490,6 +495,7 @@ impl BlockLevelsFile {
             compression,
             key,
         )
+        .map_err(super::release_files::last_proof_refusal)
     }
 
     /// Verify the ethrex statement and the proof under the trusted guest ELF:
@@ -567,11 +573,13 @@ mod tests {
         let change_u = "design B change U";
         let recut = "before its last level's tables were recut";
         let paths = "before each tree's canonical frontier";
+        let pieces = "before the ladder's steps and the chain's rounds were piece calls";
+        let grind = "before its last level's own query grind";
         let (own, others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             let glue = "before the K / C groups' closed items";
             (
-                33,
+                44,
                 &[
                     (14, tiers),
                     (15, change_u),
@@ -581,6 +589,9 @@ mod tests {
                     (27, paths),
                     (28, paths),
                     (32, order),
+                    (33, pieces),
+                    (40, order),
+                    (41, pieces),
                 ],
             )
         } else if cfg!(feature = "tier-key") {
@@ -596,7 +607,10 @@ mod tests {
                     (23, recut),
                     (27, paths),
                     (28, paths),
-                    (33, order),
+                    (33, pieces),
+                    (41, pieces),
+                    (44, order),
+                    (45, order),
                 ],
             )
         } else if cfg!(feature = "canon-tiers") {
@@ -607,7 +621,7 @@ mod tests {
         let (range_own, range_others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             (
-                0xa1,
+                0xac,
                 &[
                     (0x88, tiers),
                     (0x89, change_u),
@@ -620,7 +634,13 @@ mod tests {
                     (0x9e, paths),
                     (0x9f, paths),
                     (0xa0, order),
-                    (0xa2, order),
+                    (0xa1, pieces),
+                    (0xa2, grind),
+                    (0xa3, grind),
+                    (0xa5, pieces),
+                    (0xa7, pieces),
+                    (0xa8, order),
+                    (0xa9, pieces),
                 ],
             )
         } else if cfg!(feature = "tier-key") {
@@ -638,8 +658,12 @@ mod tests {
                     (0x9d, paths),
                     (0x9e, paths),
                     (0x9f, paths),
-                    (0xa1, order),
-                    (0xa3, order),
+                    (0xa1, pieces),
+                    (0xa2, grind),
+                    (0xa3, grind),
+                    (0xa9, pieces),
+                    (0xac, order),
+                    (0xad, order),
                 ],
             )
         } else if cfg!(feature = "canon-tiers") {

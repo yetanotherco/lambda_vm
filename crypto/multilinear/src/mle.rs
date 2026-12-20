@@ -362,8 +362,13 @@ impl<F: IsField + 'static> Mle<F> {
 fn equality_table<E: IsField>(point: &[FieldElement<E>]) -> Vec<FieldElement<E>> {
     let mut table = vec![FieldElement::<E>::one()];
     for r in point {
-        let one_minus = FieldElement::<E>::one() - r;
-        table = table.iter().flat_map(|x| [x * &one_minus, x * r]).collect();
+        let mut next = Vec::with_capacity(2 * table.len());
+        for x in &table {
+            let one = x * r;
+            next.push(x - &one);
+            next.push(one);
+        }
+        table = next;
     }
     table
 }
@@ -771,6 +776,31 @@ mod tests {
             assert_eq!(sums, expected, "2^{num_vars} rows");
             weights.sparse_flush(&mut fold, &mut sums);
             assert_eq!(sums, expected, "an empty flush adds nothing");
+        }
+    }
+
+    #[test]
+    fn the_equality_table_is_the_kernel_at_every_index() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for n in 0..=8usize {
+            let point: Vec<FE> = (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(0xD134_2543_DE82_EF95).wrapping_add(1);
+                    FE::from(x)
+                })
+                .collect();
+            let want: Vec<FE> = (0..1usize << n)
+                .map(|i| {
+                    point.iter().enumerate().fold(FE::one(), |acc, (k, r)| {
+                        acc * if (i >> (n - 1 - k)) & 1 == 1 {
+                            *r
+                        } else {
+                            FE::one() - r
+                        }
+                    })
+                })
+                .collect();
+            assert_eq!(equality_table(&point), want, "{n} variables");
         }
     }
 

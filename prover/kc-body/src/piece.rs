@@ -193,6 +193,18 @@ impl<B: KcBuild> PieceOut<B> for OutFelt<B::Felt> {
     }
 }
 
+/// A boolean wire.
+pub struct OutBit<T>(pub T);
+
+impl<B: KcBuild> PieceOut<B> for OutBit<B::Bit> {
+    fn put(&self, w: &mut Wires<B>) {
+        w.bits.push(self.0);
+    }
+    fn take(w: &mut Wires<B>) -> Self {
+        OutBit(w.take_bit())
+    }
+}
+
 /// A run of outputs: its length is a structure word (the count the body's plan fixed).
 impl<B: KcBuild, X: PieceOut<B>> PieceOut<B> for Vec<X> {
     fn put(&self, w: &mut Wires<B>) {

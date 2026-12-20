@@ -445,10 +445,11 @@ pub(crate) fn finish_record() -> Result<(Vec<u8>, String), String> {
     let (stamps, forms) = r.stamps.finish();
     let bytes = r.lib.release_bytes(r.order, &hints, &stamps);
     let (all, replayable) = r.lib.sizes();
+    let out = r.lib.left_out();
     let n = &r.n;
     let line = format!(
         "PIECES order {} closed blocks {} range leaves {} groups {} calls {} (hint {}) | \
-         templates {all} keys, {replayable} replayable, {} unstable | {} groups uncut | \
+         templates {all} keys, {} shipped, {out} left out, {} unstable | {} groups uncut | \
          hint keys {} | section (d) {} bytes | LEAVES: {forms}",
         r.order,
         n.proofs,
@@ -456,6 +457,7 @@ pub(crate) fn finish_record() -> Result<(Vec<u8>, String), String> {
         n.groups,
         n.calls,
         n.hint_calls,
+        replayable - out,
         r.lib.unstable.len(),
         n.uncut,
         hints.len(),

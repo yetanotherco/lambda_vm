@@ -228,6 +228,12 @@ where
     grind::<E, T>(transcript, bits)
 }
 
+/// Tests only (feature `test-faults`): the transcript state the last refused grind was checked
+/// against, so a test can look for a nonce that meets another bit count there.
+#[cfg(feature = "test-faults")]
+#[doc(hidden)]
+pub static REJECTED_GRIND_STATE: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+
 /// The verifier's half: the nonce must pass against the same state, and it is
 /// absorbed the same way.
 fn check_grind<E, T>(transcript: &mut T, bits: u8, nonce: u64) -> Result<(), Error>
@@ -239,6 +245,12 @@ where
         return Ok(());
     }
     if !crypto::grinding::is_valid_nonce::<GrindingDigest>(&transcript.state(), nonce, bits) {
+        #[cfg(feature = "test-faults")]
+        {
+            *REJECTED_GRIND_STATE
+                .lock()
+                .expect("no poisoned grind state") = Some(transcript.state());
+        }
         return Err(Error::GrindingRejected { bits });
     }
     transcript.append_bytes(&nonce.to_be_bytes());

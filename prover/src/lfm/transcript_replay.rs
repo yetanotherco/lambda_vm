@@ -32,7 +32,7 @@ pub(crate) const POST_SQUEEZE_LEN: usize = CARRY_LEN + SQUEEZE_LEN;
 pub(crate) const POST_SQUEEZE_HALVES: usize = POST_SQUEEZE_LEN / BYTES_PER_HALF;
 
 /// Bytes in one 64-bit candidate.
-const CANDIDATE_BYTES: usize = 8;
+pub(crate) const CANDIDATE_BYTES: usize = 8;
 
 /// Candidates one squeeze yields.
 const CANDIDATES_PER_SQUEEZE: usize = SQUEEZE_LEN / CANDIDATE_BYTES;
@@ -136,6 +136,35 @@ impl kc_body::piece::PieceOut<LfmBuilder> for SqueezedState {
             out_pos,
         }
     }
+}
+
+/// [`SqueezedState`] with the lanes of the buffer word a draw left half read (its other candidate
+/// is the next one), so a transcript resumed from it emits what the one it was taken from would: a
+/// piece's port and output ([`kc_body::tr::Transcript::State`]). Every other word of the buffer is
+/// read whole or not at all at a candidate boundary, so its lanes are not carried.
+#[derive(Clone, Debug)]
+pub struct DrawnState {
+    pub(crate) state: SqueezedState,
+    pub(crate) lanes: Option<[Felt; 4]>,
+}
+
+impl kc_body::piece::PieceOut<LfmBuilder> for DrawnState {
+    fn put(&self, w: &mut kc_body::piece::Wires<LfmBuilder>) {
+        self.state.put(w);
+        w.felt_run(self.lanes.as_ref().map_or(&[], |l| &l[..]));
+    }
+    fn take(w: &mut kc_body::piece::Wires<LfmBuilder>) -> Self {
+        let state = SqueezedState::take(w);
+        let lanes = (w.take_tag() != 0).then(|| core::array::from_fn(|_| w.take_felt()));
+        DrawnState { state, lanes }
+    }
+}
+
+/// The buffer word the candidate at `out_pos` reads, when the one before it read its other half
+/// ([`TranscriptReplay::half`]: two candidates a word, the last word first).
+pub(crate) fn half_read_word(out_pos: usize) -> Option<usize> {
+    let i = out_pos / CANDIDATE_BYTES;
+    (i % 2 == 1 && i < CANDIDATES_PER_SQUEEZE).then(|| 2 * (CANDIDATES_PER_SQUEEZE - 1 - i) / 4)
 }
 
 /// A bounded tail of the pending segment (route 2, B2): up to `halves.len()` runtime halves of
@@ -992,6 +1021,37 @@ impl TranscriptReplay {
         }
     }
 
+    /// [`half_read_word`] at the next candidate.
+    fn half_read_word(&self) -> Option<usize> {
+        half_read_word(self.out_pos)
+    }
+
+    /// The whole state of a transcript standing just after a draw ([`DrawnState`]); `None` anywhere
+    /// else, and under a live cell, which a resumed transcript would not hold.
+    pub(crate) fn drawn_state(&self) -> Option<DrawnState> {
+        if self.live.is_some() {
+            return None;
+        }
+        let state = self.squeezed_state()?;
+        let lanes = match (self.half_read_word(), &self.buf) {
+            (Some(w), Some(buf)) => Some(buf.lanes[w]?),
+            _ => None,
+        };
+        Some(DrawnState { state, lanes })
+    }
+
+    /// Resume replay at a [`DrawnState`].
+    pub(crate) fn from_drawn_state(s: DrawnState) -> Self {
+        let mut t = Self::from_squeezed_state(s.state);
+        if let (Some(w), Some(buf)) = (t.half_read_word(), &mut t.buf) {
+            assert!(s.lanes.is_some(), "a half-read word carries its lanes");
+            buf.lanes[w] = s.lanes;
+        } else {
+            assert!(s.lanes.is_none(), "lanes of no half-read word");
+        }
+        t
+    }
+
     /// Mark every later field draw live under `live` (a boolean cell), or always (`None`): see
     /// the field's doc. Route 2's inert-capable bodies set it for their own draws only.
     pub(crate) fn set_live(&mut self, live: Option<Felt>) {
@@ -1478,6 +1538,83 @@ mod kc_port_tests {
             TranscriptReplay::new(b"seed").kc_holds_values(),
             "a seed's bytes"
         );
+    }
+
+    /// A lean BLAKE3 builder over runtime halves, its transcript just after an absorb and `n`
+    /// one-candidate draws (a query index each).
+    fn after_draws(n: usize) -> (LfmBuilder, TranscriptReplay) {
+        let mut b = LfmBuilder::new().with_b3_lean(true);
+        let h = halves(&mut b, POST_SQUEEZE_HALVES + 4, 1);
+        let mut t = TranscriptReplay::from_squeezed_halves(h[..POST_SQUEEZE_HALVES].to_vec());
+        t.append_halves(&h[POST_SQUEEZE_HALVES..]);
+        for _ in 0..n {
+            let _ = t.next_candidate(&mut b);
+        }
+        (b, t)
+    }
+
+    /// What a transcript emits next: a draw, then an absorb and a draw.
+    fn next_rows(b: &mut LfmBuilder, mut t: TranscriptReplay) -> String {
+        let i = b.instrs().len();
+        let e = t.sample_ext(b);
+        t.append_ext(b, [Felt(e.addr()); EXT_DEGREE]);
+        let _ = t.sample_ext(b);
+        format!("{:?}", &b.instrs()[i..])
+    }
+
+    /// ★ A transcript resumed from its state just after a draw ([`DrawnState`]) emits what the one
+    /// it was taken from would, at every cursor of the buffer; without the half-read word's lanes it
+    /// unpacks that word again (one row more), at exactly the cursors that leave a word half read.
+    #[test]
+    fn a_resumed_transcript_emits_what_the_live_one_would() {
+        let mut half_read = 0;
+        for n in 1..=2 * CANDIDATES_PER_SQUEEZE + 1 {
+            let (mut b, t) = after_draws(n);
+            let live = next_rows(&mut b, t);
+            let (mut b, t) = after_draws(n);
+            let state = t.drawn_state().expect("just after a draw");
+            let held = state.lanes.is_some();
+            let resumed = next_rows(&mut b, TranscriptReplay::from_drawn_state(state));
+            assert_eq!(resumed, live, "{n} draws");
+            let (mut b, t) = after_draws(n);
+            let state = t.squeezed_state().expect("just after a draw");
+            let without = next_rows(&mut b, TranscriptReplay::from_squeezed_state(state));
+            assert_eq!(without == live, !held, "{n} draws");
+            let unpacks = |rows: &str| rows.matches("Unpack {").count();
+            assert_eq!(unpacks(&without), unpacks(&live) + usize::from(held));
+            assert_eq!(held, n % 2 == 1, "{n} draws");
+            half_read += usize::from(held);
+        }
+        assert!(half_read > 0);
+    }
+
+    /// A state whose lanes and cursor disagree is refused when it is resumed: a half-read word
+    /// without its lanes, lanes where no word is half read. A transcript not just after a draw, or
+    /// under a live cell, has no such state.
+    #[test]
+    fn a_drawn_state_whose_lanes_do_not_fit_its_cursor_is_refused() {
+        let state = |n: usize| after_draws(n).1.drawn_state().expect("just after a draw");
+        let refused = |s: DrawnState| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                TranscriptReplay::from_drawn_state(s)
+            }));
+            *r.err()
+                .expect("refused")
+                .downcast::<&str>()
+                .expect("a name")
+        };
+        let mut s = state(1);
+        let lanes = s.lanes.take();
+        assert_eq!(refused(s), "a half-read word carries its lanes");
+        let mut s = state(2);
+        s.lanes = lanes;
+        assert_eq!(refused(s), "lanes of no half-read word");
+        let (mut b, mut t) = after_draws(1);
+        let one = b.felt_lit(FE::from(1u64));
+        t.set_live(Some(one));
+        assert!(t.drawn_state().is_none(), "a live cell");
+        let (_, t) = after_draws(0);
+        assert!(t.drawn_state().is_none(), "an absorb pending");
     }
 
     /// The ported packer and draw helpers are the pre-port ones instruction for instruction and

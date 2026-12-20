@@ -655,6 +655,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
 ///   is refused.
 #[test]
 fn the_folders_matrix_checks_refuse_their_mutants() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::pieces::{FOLD_CHUNK, PartFolder, consume_streamed};
     let f = fixture();
     let points = points_for(&f.num_vars, &f.counts, 51);
@@ -2183,6 +2184,7 @@ fn one_compression(b: &mut super::builder::LfmBuilder) {
 /// which is the net behind them).
 #[test]
 fn a_dropped_select_output_is_unwritten_in_pieces_as_in_the_whole_program() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     // A counted read of a dropped output (its count zeroed while a row of
     // its piece still reads it), and honest.
     let mut b = lean_builder();
@@ -2322,6 +2324,7 @@ fn the_joins_fences_refuse_what_they_hold() {
 /// and the rows would not be the whole program's).
 #[test]
 fn the_fronts_select_pass_is_decided_from_its_whole_count() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let mut b = lean_builder();
     let arena = b.declare_arena(2);
     let mut hand = Hand::new(&b);
@@ -2359,6 +2362,7 @@ fn the_fronts_select_pass_is_decided_from_its_whole_count() {
 /// pieces as whole, by the same kind of check.
 #[test]
 fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::instr::Instr;
     // Cap tables, one a piece.
     let mut b = lean_builder();
@@ -2412,6 +2416,7 @@ fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
 ///   of an unwritten cell.
 #[test]
 fn the_join_holds_the_sink_unwritten_and_unread() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::builder::Cell;
     // `read_sink`: the piece (0 the front, 1 the later piece) that also publishes address 0.
     let hand_of = |sink: bool, read_sink: Option<usize>| -> Hand {
@@ -2787,6 +2792,7 @@ fn a_halfs_multiplicity_past_the_bound_is_refused_by_the_range_check() {
 ///   refused, in pieces as a write outside the piece, whole as a write twice.
 #[test]
 fn a_selects_output_is_held_to_written_once_as_emitted() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     // (a) A constant and a select's output on one address.
     let mut b = lean_builder();
     let arena = b.declare_arena(2);
@@ -2901,6 +2907,7 @@ fn a_sealed_builder_refuses_a_program_shape_change() {
 /// then heads above too), the shape from the row counts is the program's.
 #[test]
 fn the_lean_shape_from_row_counts_is_the_programs() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::B3lShape;
     for (compressions, selects) in [(700usize, 5000usize), (100, 300), (5000, 4100)] {
         let mut b = lean_builder();

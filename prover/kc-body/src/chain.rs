@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::open::{
     BlockValues, CapCells, CapMode, JointLeaf, QueryOpening, RootLanes, Siblings, TreeAuth, words,
 };
-use crate::piece::{OutExt, OutFelt, PieceKey, Ports};
+use crate::piece::{OutBit, OutExt, OutFelt, PieceKey, PieceOut, Ports};
 use crate::tr::Transcript;
 use crate::{Code, ConstUse, KcBuild};
 
@@ -23,18 +23,31 @@ pub fn emit_mle_eval<B: KcBuild>(b: &mut B, values: &[B::Ext], point: &[B::Ext])
         "2^{} values",
         point.len()
     );
-    let mut current: Vec<B::Ext> = values.to_vec();
-    for p in point {
-        let half = current.len() / 2;
-        current = (0..half)
-            .map(|j| {
-                let gap = b.esub(current[j + half], current[j]);
-                b.emul_add(*p, gap, current[j])
-            })
-            .collect();
-    }
+    // A piece: its ports are the values and the point; its key the variables.
+    let key = PieceKey {
+        label: "emit_mle_eval",
+        words: vec![point.len() as u64],
+        lits: Vec::new(),
+        elits: Vec::new(),
+    };
+    let mut ports = Ports::<B>::new();
+    ports.ext_run(values);
+    ports.ext_run(point);
+    let OutExt(out) = b.piece(&key, &ports, |b, _| {
+        let mut current: Vec<B::Ext> = values.to_vec();
+        for p in point {
+            let half = current.len() / 2;
+            current = (0..half)
+                .map(|j| {
+                    let gap = b.esub(current[j + half], current[j]);
+                    b.emul_add(*p, gap, current[j])
+                })
+                .collect();
+        }
+        OutExt(current[0])
+    });
     b.leave("emit_mle_eval");
-    current[0]
+    out
 }
 
 /// `eq(ρ, p)` for every slot `p < trees`, the most significant index bit first; each
@@ -816,14 +829,11 @@ pub fn emit_shift_claims<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     let n_next = plan.chain_vars - bound;
     assert!(n_next >= 1, "a successor has a variable left");
     probe.shift_claims(r, folds.len(), depth, n_next, plan.chain_vars);
-    let gamma = t.sample_ext(b);
-    probe.ext(gamma);
-    // A piece after the draw: its ports are `γ`, the claim, each query's bits and folded value;
-    // its key the depth, the successor's variables, the query count and the point factors (with
-    // `1`). It hands back the claim and each query's `(γ^{j+1}, point)`. (The draw stays outside:
-    // the chain's transcript after the queries' draws holds more than its squeezed state, so a
-    // draw inside reads cells the state does not carry, and a resumed transcript draws from a
-    // carried buffer, which emits differently.)
+    // A piece, the draw of `γ` with it: its ports are the transcript after the queries' draws (a
+    // half-read word's lanes among them, [`Transcript::State`]), the claim, each query's bits and
+    // folded value; its key the depth, the successor's variables, the query count and the point
+    // factors (with `1`). It hands back the claim, each query's `(γ^{j+1}, point)` and the state
+    // after the draw.
     let key = PieceKey {
         label: "emit_shift_claims",
         words: vec![depth as u64, n_next as u64, folds.len() as u64],
@@ -835,33 +845,41 @@ pub fn emit_shift_claims<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
             .collect(),
         elits: Vec::new(),
     };
+    let state = t.squeezed();
     let mut ports = Ports::<B>::new();
-    ports.ext_run(&[gamma, claim]);
+    state.put(&mut ports);
+    ports.ext_run(&[claim]);
     for (bits, _) in folds {
         ports.bit_run(bits);
     }
     let values: Vec<B::Ext> = folds.iter().map(|(_, v)| *v).collect();
     ports.ext_run(&values);
-    type Claims<E, F> = (OutExt<E>, Vec<(OutExt<E>, Vec<OutFelt<F>>)>);
-    let (OutExt(out), claims): Claims<B::Ext, B::Felt> = b.piece(&key, &ports, |b, _| {
-        let mut power = gamma;
-        let mut claims = Vec::with_capacity(folds.len());
-        for (j, (bits, value)) in folds.iter().enumerate() {
-            if j > 0 {
-                power = b.emul(power, gamma);
+    type Claims<E, F, S> = ((OutExt<E>, Vec<(OutExt<E>, Vec<OutFelt<F>>)>), S);
+    let ((OutExt(out), claims), exit): Claims<B::Ext, B::Felt, T::State> =
+        b.piece(&key, &ports, |b, _| {
+            let mut t = T::resumed(state);
+            let gamma = t.sample_ext(b);
+            probe.ext(gamma);
+            let mut power = gamma;
+            let mut claims = Vec::with_capacity(folds.len());
+            for (j, (bits, value)) in folds.iter().enumerate() {
+                if j > 0 {
+                    power = b.emul(power, gamma);
+                }
+                let y =
+                    crate::b3::pow_bits(b, bits, consts.point_factors.iter().copied(), plan.one);
+                let mut point = Vec::with_capacity(n_next);
+                point.push(y);
+                for i in 1..n_next {
+                    let squared = b.mul(point[i - 1], point[i - 1]);
+                    point.push(squared);
+                }
+                claim = b.emul_add(power, *value, claim);
+                claims.push((OutExt(power), point.into_iter().map(OutFelt).collect()));
             }
-            let y = crate::b3::pow_bits(b, bits, consts.point_factors.iter().copied(), plan.one);
-            let mut point = Vec::with_capacity(n_next);
-            point.push(y);
-            for i in 1..n_next {
-                let squared = b.mul(point[i - 1], point[i - 1]);
-                point.push(squared);
-            }
-            claim = b.emul_add(power, *value, claim);
-            claims.push((OutExt(power), point.into_iter().map(OutFelt).collect()));
-        }
-        (OutExt(claim), claims)
-    });
+            ((OutExt(claim), claims), t.squeezed())
+        });
+    *t = T::resumed(exit);
     shift.extend(claims.into_iter().map(|(OutExt(power), point)| {
         (
             power,
@@ -873,8 +891,77 @@ pub fn emit_shift_claims<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     out
 }
 
-/// The final-polynomial round's queries: per query the current tree's opening and its block's
-/// fold, which must equal the sent polynomial's encoding at the folded position.
+/// The head of the final-polynomial round: the sent values absorbed, the query grind, every query's
+/// position drawn, then the fold's `½·α` and the polynomial's coefficients.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn emit_final_head<B: KcBuild, T: Transcript<B>>(
+    b: &mut B,
+    t: &mut T,
+    grind: usize,
+    nonce: Option<B::Felt>,
+    (queries, depth, rem): (usize, usize, usize),
+    final_poly: &[B::Ext],
+    alphas: &[B::Ext],
+) -> (Vec<Vec<B::Bit>>, (Vec<B::Ext>, B::Felt), Vec<B::Ext>) {
+    // A piece (the transcript stands just after the round's last challenge): its ports are that
+    // state, the nonce, the values and the challenges; its key the counts and the grind's bits. Its
+    // body leaves the phase's scope open (a builder that takes the call opens it itself). It hands
+    // back the positions' bits, `½·α`, `½`, the coefficients and the state after the draws.
+    let key = PieceKey {
+        label: "chain_final_head",
+        words: vec![grind as u64, queries as u64, depth as u64, rem as u64],
+        lits: Vec::new(),
+        elits: Vec::new(),
+    };
+    let state = t.squeezed();
+    let mut ports = Ports::<B>::new();
+    state.put(&mut ports);
+    ports.felt_run(nonce.as_slice());
+    ports.ext_run(final_poly);
+    ports.ext_run(alphas);
+    type Head<E, F, T, S> = (
+        (Vec<Vec<OutBit<T>>>, (Vec<OutExt<E>>, OutFelt<F>)),
+        (Vec<OutExt<E>>, S),
+    );
+    let ((bits, (half_alphas, OutFelt(half))), (coefficients, exit)): Head<
+        B::Ext,
+        B::Felt,
+        B::Bit,
+        T::State,
+    > = b.piece(&key, &ports, |b, _| {
+        let mut t = T::resumed(state);
+        for value in final_poly {
+            t.absorb_ext(b, *value);
+        }
+        emit_spent_grind(b, &mut t, grind, nonce);
+        // The phase's scope starts at the draws; the caller closes it after the queries.
+        b.enter("emit_final_poly_phase");
+        let bits: Vec<Vec<OutBit<B::Bit>>> = (0..queries)
+            .map(|_| t.sample_index(b, depth).into_iter().map(OutBit).collect())
+            .collect();
+        let (half_alphas, half) = crate::fold::prepare_lean_alphas(b, alphas);
+        let coefficients = emit_power_coefficients(b, final_poly, rem);
+        (
+            (
+                bits,
+                (half_alphas.into_iter().map(OutExt).collect(), OutFelt(half)),
+            ),
+            (coefficients.into_iter().map(OutExt).collect(), t.squeezed()),
+        )
+    });
+    *t = T::resumed(exit);
+    (
+        bits.into_iter()
+            .map(|q| q.into_iter().map(|OutBit(x)| x).collect())
+            .collect(),
+        (half_alphas.into_iter().map(|OutExt(a)| a).collect(), half),
+        coefficients.into_iter().map(|OutExt(c)| c).collect(),
+    )
+}
+
+/// The final-polynomial round after its challenges: the sent values absorbed, the query grind,
+/// then per query the current tree's opening and its block's fold, which must equal the sent
+/// polynomial's encoding at the folded position.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
@@ -887,7 +974,6 @@ pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     current_trees: &[TreeAuth<B>],
     rem: usize,
 ) {
-    b.enter("emit_final_poly_phase");
     let rp = &plan.rounds[r];
     let consts = &plan.consts[r];
     let depth = rp.depth;
@@ -895,15 +981,22 @@ pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     assert_eq!(current_trees.len(), 1, "the final round opens one tree");
     assert_eq!(round.current.len(), rp.queries);
     assert!(round.next.is_empty(), "the final round opens no successor");
+    assert_eq!(round.final_poly.len(), 1usize << rem, "the sent values");
     assert_eq!(
         consts.point_factors.len(),
         depth,
         "one point factor an index bit"
     );
-    let queries: Vec<Vec<B::Bit>> = (0..rp.queries).map(|_| t.sample_index(b, depth)).collect();
+    let (queries, prepared, coefficients) = emit_final_head(
+        b,
+        t,
+        plan.grind.2,
+        round.nonces.query,
+        (rp.queries, depth, rem),
+        round.final_poly,
+        alphas,
+    );
     queries.iter().for_each(|bits| probe.index(bits));
-    let prepared = crate::fold::prepare_lean_alphas(b, alphas);
-    let coefficients = emit_power_coefficients(b, round.final_poly, rem);
     // Each query a piece: its ports are the bits, the tree's block, path and authentication, the
     // prepared alphas and the coefficients; its key the round's walk and constants.
     let key = final_query_key(plan, r, alphas.len(), coefficients.len());
@@ -955,6 +1048,152 @@ pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
         probe.step(b, Step::QueryEnd { round: r, query: q });
     }
     b.leave("emit_final_poly_phase");
+}
+
+/// A round's folding grind (none past the round's first message: not even its empty scope) and its
+/// sumcheck: per message its evaluations absorbed, its challenge drawn and the claim reduced. The
+/// claim it leaves and the challenges.
+fn emit_round_sumcheck<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    grind: Option<(usize, Option<B::Felt>)>,
+    sumcheck: &[Vec<B::Ext>],
+    mut claim: B::Ext,
+) -> (B::Ext, Vec<B::Ext>) {
+    if let Some((bits, nonce)) = grind {
+        emit_spent_grind(b, t, bits, nonce);
+    }
+    let mut point = Vec::with_capacity(sumcheck.len());
+    for evaluations in sumcheck {
+        assert_eq!(evaluations.len(), crate::chain::SUMCHECK_DEGREE);
+        for e in evaluations {
+            t.absorb_ext(b, *e);
+        }
+        let challenge = t.sample_ext(b);
+        probe.ext(challenge);
+        claim = crate::poly::emit_sumcheck_round(b, claim, evaluations, challenge);
+        point.push(challenge);
+    }
+    (claim, point)
+}
+
+/// [`emit_round_sumcheck`] as a piece, for a transcript standing just after a draw: its ports are
+/// that state, the claim, the nonce and the messages; its key whether the grind is in it, the grind's
+/// bits and the messages' count. It hands back the claim, the challenges and the state after the last draw.
+fn round_sumcheck_piece<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    grind: Option<(usize, Option<B::Felt>)>,
+    sumcheck: &[Vec<B::Ext>],
+    claim: B::Ext,
+) -> (B::Ext, Vec<B::Ext>) {
+    let (bits, nonce) = grind.unwrap_or((0, None));
+    let key = PieceKey {
+        label: "chain_sumcheck",
+        words: vec![
+            u64::from(grind.is_some()),
+            bits as u64,
+            sumcheck.len() as u64,
+        ],
+        lits: Vec::new(),
+        elits: Vec::new(),
+    };
+    let state = t.squeezed();
+    let mut ports = Ports::<B>::new();
+    state.put(&mut ports);
+    ports.ext_run(&[claim]);
+    ports.felt_run(nonce.as_slice());
+    for evaluations in sumcheck {
+        ports.ext_run(evaluations);
+    }
+    type Out<E, S> = (OutExt<E>, (Vec<OutExt<E>>, S));
+    let (OutExt(claim), (point, exit)): Out<B::Ext, T::State> = b.piece(&key, &ports, |b, _| {
+        let mut t = T::resumed(state);
+        let (claim, point) = emit_round_sumcheck(b, &mut t, probe, grind, sumcheck, claim);
+        (
+            OutExt(claim),
+            (point.into_iter().map(OutExt).collect(), t.squeezed()),
+        )
+    });
+    *t = T::resumed(exit);
+    (claim, point.into_iter().map(|OutExt(x)| x).collect())
+}
+
+/// What a round's successor leaves: its root's lanes, `γ`, its out-of-domain point and the claim
+/// with `γ·y₀`.
+type Successor<B> = (
+    RootLanes<<B as KcBuild>::Felt>,
+    <B as KcBuild>::Ext,
+    Vec<<B as KcBuild>::Ext>,
+    <B as KcBuild>::Ext,
+);
+
+/// A round's successor: its root absorbed, the out-of-domain point drawn (its power checked off the
+/// domain of `2^depth`, `vars` squarings kept), its value absorbed, the out-of-domain grind, `γ`
+/// drawn and the claim extended. A piece (the transcript stands just after the round's last
+/// challenge): its ports are that state, the root, the value, the nonce and the claim; its key the
+/// domain, the variables and the grind's bits.
+#[allow(clippy::too_many_arguments)]
+fn emit_successor<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+    b: &mut B,
+    t: &mut T,
+    probe: &mut P,
+    (grind, nonce): (usize, Option<B::Felt>),
+    (depth, vars): (usize, usize),
+    (root, y0): (B::Digest, B::Ext),
+    claim: B::Ext,
+    one: B::Ext,
+) -> Successor<B> {
+    let key = PieceKey {
+        label: "chain_successor",
+        words: vec![grind as u64, depth as u64, vars as u64],
+        lits: Vec::new(),
+        elits: Vec::new(),
+    };
+    let state = t.squeezed();
+    let mut ports = Ports::<B>::new();
+    state.put(&mut ports);
+    ports.digest_run(&[root]);
+    ports.ext_run(&[y0, claim]);
+    ports.felt_run(nonce.as_slice());
+    type Out<E, F, S> = (
+        (Vec<OutFelt<F>>, (OutExt<E>, Vec<OutExt<E>>)),
+        (OutExt<E>, S),
+    );
+    let ((lanes, (OutExt(gamma), point)), (OutExt(claim), exit)): Out<B::Ext, B::Felt, T::State> =
+        b.piece(&key, &ports, |b, _| {
+            let mut t = T::resumed(state);
+            let w = words::<B>(&root);
+            let lanes: RootLanes<B::Felt> = [b.unpack(w[0]), b.unpack(w[1])];
+            t.absorb_digest_lanes(b, &lanes);
+            let z0 = t.sample_ext(b);
+            probe.ext(z0);
+            probe.ood_domain(depth);
+            let point = emit_out_of_domain_point(b, z0, depth, vars, one);
+            t.absorb_ext(b, y0);
+            emit_spent_grind(b, &mut t, grind, nonce);
+            let gamma = t.sample_ext(b);
+            probe.ext(gamma);
+            let claim = b.emul_add(gamma, y0, claim);
+            (
+                (
+                    lanes.iter().flatten().map(|x| OutFelt(*x)).collect(),
+                    (OutExt(gamma), point.into_iter().map(OutExt).collect()),
+                ),
+                (OutExt(claim), t.squeezed()),
+            )
+        });
+    *t = T::resumed(exit);
+    let lanes: Vec<B::Felt> = lanes.into_iter().map(|OutFelt(x)| x).collect();
+    let word = |k: usize| core::array::from_fn(|i| lanes[4 * k + i]);
+    (
+        [word(0), word(1)],
+        gamma,
+        point.into_iter().map(|OutExt(x)| x).collect(),
+        claim,
+    )
 }
 
 /// ★ One WHIR chain over `roots.len()` polynomials: per round the folding grind and the
@@ -1029,20 +1268,28 @@ pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
             sent,
             "round {r} carries {sent} sumcheck messages"
         );
+        assert!(
+            sent >= 1,
+            "round {r} sends a sumcheck message (its folding grind goes with the first)"
+        );
 
         probe.step(b, Step::Sumcheck { round: r });
-        emit_spent_grind(b, t, grind_folding, round.nonces.folding);
-
+        let grind = Some((grind_folding, round.nonces.folding));
+        // A piece (each round ends on a draw). Round 0's first message is emitted: its absorb shares
+        // a leaf with the cap check before it, and the transcript may come in off a draw.
+        let live = if r == 0 { sent.min(1) } else { 0 };
+        let (first, rest) = round.sumcheck.split_at(live);
         let mut point = Vec::with_capacity(sent);
-        for evaluations in round.sumcheck {
-            assert_eq!(evaluations.len(), crate::chain::SUMCHECK_DEGREE);
-            for e in evaluations {
-                t.absorb_ext(b, *e);
-            }
-            let challenge = t.sample_ext(b);
-            probe.ext(challenge);
-            claim = crate::poly::emit_sumcheck_round(b, claim, evaluations, challenge);
-            point.push(challenge);
+        let grind = if first.is_empty() {
+            grind
+        } else {
+            (claim, point) = emit_round_sumcheck(b, t, probe, grind, first, claim);
+            None
+        };
+        if !rest.is_empty() {
+            let more;
+            (claim, more) = round_sumcheck_piece(b, t, probe, grind, rest, claim);
+            point.extend(more);
         }
         let (data, rho) = point.split_at(k);
         if !rho.is_empty() {
@@ -1077,10 +1324,6 @@ pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
                 1usize << rem,
                 "the final round sends 2^{rem} values"
             );
-            for value in round.final_poly {
-                t.absorb_ext(b, *value);
-            }
-            emit_spent_grind(b, t, grind_query, round.nonces.query);
             emit_final_poly_phase(b, t, probe, plan, r, round, data, &current_trees, rem);
             final_sent = Some(round.final_poly);
             alphas.extend(point);
@@ -1088,22 +1331,17 @@ pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
         }
         let next_tree = match (round.next_root, round.ood_value, rp.has_next) {
             (Some(next_root), Some(y0), true) => {
-                let w = words::<B>(&next_root);
-                let lanes: RootLanes<B::Felt> = [b.unpack(w[0]), b.unpack(w[1])];
-                t.absorb_digest_lanes(b, &lanes);
-
-                let z0 = t.sample_ext(b);
-                probe.ext(z0);
-                let depth = plan.consts[r].successor_log;
-                probe.ood_domain(depth);
-                let ood_point =
-                    emit_out_of_domain_point(b, z0, depth, plan.chain_vars - bound, one);
-
-                t.absorb_ext(b, y0);
-                emit_spent_grind(b, t, grind_ood, round.nonces.ood);
-                let gamma = t.sample_ext(b);
-                probe.ext(gamma);
-                claim = b.emul_add(gamma, y0, claim);
+                let (lanes, gamma, ood_point, with_ood) = emit_successor(
+                    b,
+                    t,
+                    probe,
+                    (grind_ood, round.nonces.ood),
+                    (plan.consts[r].successor_log, plan.chain_vars - bound),
+                    (next_root, y0),
+                    claim,
+                    one,
+                );
+                claim = with_ood;
                 ood.push((gamma, ood_point, bound));
 
                 emit_spent_grind(b, t, grind_query, round.nonces.query);

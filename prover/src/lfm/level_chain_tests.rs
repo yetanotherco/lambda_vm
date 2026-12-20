@@ -191,7 +191,9 @@ fn the_chain_steps_are_on_by_default() {
 /// which the selects' part refuses).
 #[test]
 fn a_failing_part_fails_the_fill_at_once_as_in_series() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = program(true);
+    super::wlfm::canon_tiers::publish_natural(&program);
     let words = arena();
     let message = |at_once: bool| -> String {
         let mut exec = execute(&program, std::slice::from_ref(&words)).expect("executes");
@@ -304,6 +306,7 @@ fn the_tiled_columns_are_the_columns() {
 /// several chunks, under both families.
 #[test]
 fn a_tiled_prepare_is_the_prepare() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::wlfm::{StackPlace, WlfmLevers, WlfmRate, prepare_wlfm_tiled};
     let _chunks = test_format::set_chunk_log(2);
     {
@@ -345,6 +348,7 @@ fn a_tiled_prepare_is_the_prepare() {
 /// the prover's program.
 #[test]
 fn every_column_build_is_the_verifiers() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::last_level::LastLevel;
     use super::wlfm::{ColumnBuild, StackPlace, WlfmLevers, WlfmRate, prepare_wlfm_built};
     let _chunks = test_format::set_chunk_log(2);
@@ -449,6 +453,7 @@ fn the_tiled_columns_on_the_pool_are_the_tiled_columns() {
 /// note says which.
 #[test]
 fn a_prepare_watching_the_base_is_the_prepare() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::wlfm::{
         StackPlace, WlfmLevers, WlfmRate, prepare_wlfm_tiled, take_whole_pool_note, watch_base,
     };
@@ -511,6 +516,7 @@ fn a_prepare_watching_the_base_is_the_prepare() {
 /// stack, under both families, and the knob's words.
 #[test]
 fn the_packs_at_once_are_the_packs_in_turn() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::levels::{PACKS_BESIDE_ENV, packs_beside, prepare_level_packs};
     use super::wlfm::set_narrow_commit_for_test;
     struct Restore;
@@ -580,9 +586,11 @@ fn pieces_in(order: &[usize]) -> std::sync::mpsc::Receiver<(usize, Vec<LfmWord>)
 /// channel closed.
 #[test]
 fn a_failing_prepare_fails_level_2_beside_without_hanging() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::levels::{StreamOpts, prepare_and_stream, prepare_level};
 
     let program = program(true);
+    super::wlfm::canon_tiers::publish_natural(&program);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     // A round form no chain takes: the preparation refuses it.
     let err = prepare_and_stream(
@@ -671,6 +679,7 @@ fn in_order_waves_tap_every_compression_once() {
 /// in [2^12, 2^16) is the unit check after it.
 #[test]
 fn a_lean_tail_proves_verifies_and_binds_the_shape() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::{B3lShape, MIN_CHUNK_LOG, ROUTE2_L1_TAIL_LOG, TAIL_LOG};
     use super::wlfm::{WlfmLevers, WlfmRate, build_wlfm_under, prove_wlfm, verify_wlfm};
     let _fast = test_format::set(Some(2));
@@ -725,6 +734,7 @@ fn a_lean_tail_proves_verifies_and_binds_the_shape() {
 
 #[test]
 fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::compiler::{NUM_CHIPS, chip};
     use super::executor::execute;
     use super::wlfm::{
@@ -882,6 +892,7 @@ fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
 /// chain's cuts: the cut assertion is load-bearing.
 #[test]
 fn the_fixed_chain_kind_closes_its_levels_and_takes_the_keyed_cuts() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::levels::{
         CUTS_ON_STATEMENT_ONLY, ChainKind, DEFAULT_BLOCK_LAST, level_cuts, levers_bound, levers_for,
     };
@@ -947,10 +958,14 @@ fn the_fixed_chain_kind_closes_its_levels_and_takes_the_keyed_cuts() {
     )
     .expect("the lean fixture builds on a closing stack");
     assert_eq!(closing.artifacts.prep, WlfmPrep::Closing);
-    assert_eq!(
-        ChainKind::after(&closing.artifacts),
+    // In a design B change U build a closing level is a tier chain's: the fixed chain is not there
+    // (its route refuses by name).
+    let above = if super::designb_tier::TIER_KEY {
+        ChainKind::TierClosing
+    } else {
         ChainKind::FixedClosing
-    );
+    };
+    assert_eq!(ChainKind::after(&closing.artifacts), above);
     check_bound(&closing.artifacts).expect("an unbound closing level");
     let mut stated = closing.artifacts.without_columns();
     stated.bound = Some(id);
@@ -966,8 +981,13 @@ fn the_fixed_chain_kind_closes_its_levels_and_takes_the_keyed_cuts() {
 /// its body bound, on the level prepared from the level-3 program as the fixed chain's last, is
 /// the tight bound of the tables that level proves. The mutant, a guard computed on the same
 /// program at the format's tail, bounds another table list (another count, another bound).
+///
+/// Not in a design B change U build: the fixed chain is not there, and the level above a closing
+/// level is a tier chain's, with another lean tail.
+#[cfg(not(all(feature = "tier-key", not(feature = "blake2b-320"))))]
 #[test]
 fn the_fixed_chains_levels_from_3_take_tail_16_and_the_guard_bounds_that_layout() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::{B3lShape, ROUTE2_FIXED_UPPER_TAIL_LOG};
     use super::levels::{
         ChainKind, DEFAULT_BLOCK_LAST, chain_lean_tail, fixed_depth3_body_bound, level_lean_tail,

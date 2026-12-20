@@ -32,11 +32,16 @@
 use std::collections::HashMap;
 
 use kc_body::ConstUse;
-use kc_body::piece::{PieceKey, PieceOut, Ports, Wires};
+use kc_body::piece::{OutBit, OutExt, OutFelt, PieceKey, PieceOut, Ports, Wires};
 use math::field::traits::IsPrimeField;
 
 use super::super::designb_host::L1_ORDER_VERSION;
 use super::super::designb_host::sched2::stamp::{Stamp, StampCall, Stamped, loaded};
+use super::super::keccak_host::SQUEEZE_LEN;
+use super::super::layout::b3l::DIGEST_WORDS;
+use super::super::transcript_replay::{
+    CANDIDATE_BYTES, DrawnState, POST_SQUEEZE_HALVES, half_read_word,
+};
 use super::super::word::ext_word;
 use super::{Addr, Bit, Cell, Ext, Felt, Instr, LfmBuilder, NO_WORD, census_hook};
 use crate::tables::types::{FE, FEE, GoldilocksField};
@@ -290,6 +295,16 @@ impl PieceLib {
             .filter(|(_, t)| t.refuse.is_none() && t.checked)
             .count();
         (all, ok)
+    }
+
+    /// The replayable templates a release leaves out ([`NOT_RELEASED`]).
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pub(crate) fn left_out(&self) -> usize {
+        self.map
+            .values()
+            .flatten()
+            .filter(|(k, t)| t.refuse.is_none() && t.checked && not_released(k))
+            .count()
     }
 
     /// The first index of each port address (`u32::MAX` for a first occurrence), by open
@@ -783,9 +798,177 @@ impl BodyEnc {
     }
 }
 
-/// The pieces a v3 walk cuts at ([`PieceLib::marks`]): the shift claims, whose call starts after
-/// the group's `γ` draw inside one scope's own instructions (a v2 leaf straddles its edge).
+/// The pieces a v3 walk cuts at ([`PieceLib::marks`]): the shift claims. Their call takes the
+/// group's `γ` draw with it and fills its scope, so its leaves end at its edges without the marks.
 pub(crate) const BOUNDARY: &[&str] = &["emit_shift_claims"];
+
+/// The pieces a release leaves out, recorded or not: each call runs its body on both sides, as a
+/// key the release lacks does. The shift claims: their templates are the largest of the chain's,
+/// each is checked when the bundle loads, and that costs a cold start more (25 ms at one thread)
+/// than the calls save a verify (6.5 ms).
+const NOT_RELEASED: &[&str] = &["emit_shift_claims"];
+
+/// The pieces whose body leaves a scope open for its caller to close, each with that scope: a call
+/// taken from its template opens it after the call. (A body that opened another would leave the
+/// group's marks unbalanced, which the cut refuses.)
+const LEFT_OPEN: &[(&str, &str)] = &[("chain_final_head", "emit_final_poly_phase")];
+
+/// Whether an exact key is of a piece a release leaves out ([`NOT_RELEASED`]).
+fn not_released(key: &[u64]) -> bool {
+    key_label(key).is_some_and(|label| NOT_RELEASED.iter().any(|l| l.as_bytes() == label))
+}
+
+/// The scope a piece's body leaves open ([`LEFT_OPEN`]).
+fn left_open(label: &str) -> Option<&'static str> {
+    LEFT_OPEN.iter().find(|x| x.0 == label).map(|x| x.1)
+}
+
+/// A template's outputs before they are wires: how many of each kind (base, extension, boolean,
+/// word) and the structure words, both still to take.
+pub(crate) struct OutCounts<'a> {
+    pub(crate) wires: [usize; 4],
+    pub(crate) shape: &'a [u64],
+}
+
+impl OutCounts<'_> {
+    /// `n` wires of a kind taken; `None` past the last.
+    pub(crate) fn wires(&mut self, kind: usize, n: usize) -> Option<()> {
+        self.wires[kind] = self.wires[kind].checked_sub(n)?;
+        Some(())
+    }
+
+    /// The next structure word; `None` past the last.
+    pub(crate) fn tag(&mut self) -> Option<u64> {
+        let (x, rest) = self.shape.split_first()?;
+        self.shape = rest;
+        Some(*x)
+    }
+}
+
+/// [`PieceOut::take`] over counts alone: `None` where it would run past them or rebuild a value no
+/// `put` appends. Checked once for a template read from a bundle, so that its calls' `take`s can't
+/// fail.
+pub(crate) trait OutForm: PieceOut<LfmBuilder> {
+    fn fits(w: &mut OutCounts<'_>) -> Option<()>;
+}
+
+impl OutForm for () {
+    fn fits(_: &mut OutCounts<'_>) -> Option<()> {
+        Some(())
+    }
+}
+
+impl OutForm for OutFelt<Felt> {
+    fn fits(w: &mut OutCounts<'_>) -> Option<()> {
+        w.wires(0, 1)
+    }
+}
+
+impl OutForm for OutExt<Ext> {
+    fn fits(w: &mut OutCounts<'_>) -> Option<()> {
+        w.wires(1, 1)
+    }
+}
+
+impl OutForm for OutBit<Bit> {
+    fn fits(w: &mut OutCounts<'_>) -> Option<()> {
+        w.wires(2, 1)
+    }
+}
+
+impl<X: OutForm> OutForm for Vec<X> {
+    fn fits(w: &mut OutCounts<'_>) -> Option<()> {
+        let n = usize::try_from(w.tag()?).ok()?;
+        // Every item takes a wire or a structure word, so a longer run can't fit.
+        if n > w.wires.iter().sum::<usize>() + w.shape.len() {
+            return None;
+        }
+        (0..n).try_for_each(|_| X::fits(w))
+    }
+}
+
+impl<X: OutForm, Y: OutForm> OutForm for (X, Y) {
+    fn fits(w: &mut OutCounts<'_>) -> Option<()> {
+        X::fits(w)?;
+        Y::fits(w)
+    }
+}
+
+/// A state's structure as `TranscriptReplay::from_squeezed_state` resumes it: one squeeze's
+/// halves, the buffer's words when it has one, and a cursor at a candidate, past the last without a
+/// buffer. Whether the cursor stands inside a word of the buffer.
+fn state_fits(w: &mut OutCounts<'_>) -> Option<bool> {
+    let count = |w: &mut OutCounts<'_>, kind, n: usize| {
+        (w.tag()? == n as u64).then_some(())?;
+        w.wires(kind, n)
+    };
+    count(w, 0, POST_SQUEEZE_HALVES)?;
+    let buf = match w.tag()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    if buf {
+        count(w, 3, DIGEST_WORDS)?;
+    }
+    let out_pos = usize::try_from(w.tag()?).ok()?;
+    let at_candidate = out_pos <= SQUEEZE_LEN && out_pos.is_multiple_of(CANDIDATE_BYTES);
+    (at_candidate && (buf || out_pos == SQUEEZE_LEN)).then_some(())?;
+    Some(buf && half_read_word(out_pos).is_some())
+}
+
+impl OutForm for DrawnState {
+    fn fits(w: &mut OutCounts<'_>) -> Option<()> {
+        let lanes = if state_fits(w)? { 4 } else { 0 };
+        (w.tag()? == lanes as u64).then_some(())?;
+        w.wires(0, lanes)
+    }
+}
+
+/// A piece's output type: its name, and whether a template's outputs rebuild it ([`OutForm`]).
+struct OutType {
+    name: &'static str,
+    fits: fn(&mut OutCounts<'_>) -> Option<()>,
+}
+
+impl OutType {
+    fn of<O: OutForm>() -> Self {
+        OutType {
+            name: std::any::type_name::<O>(),
+            fits: O::fits,
+        }
+    }
+
+    /// What the piece `label` hands back; `None` for a label no body uses. The recorder checks
+    /// each call's own type against it ([`LfmBuilder::kc_piece`]).
+    fn of_label(label: &str) -> Option<Self> {
+        type X = OutExt<Ext>;
+        type F = OutFelt<Felt>;
+        type S = DrawnState;
+        Some(match label {
+            "counted_check" | "final_query" => Self::of::<()>(),
+            "emit_eq_eval"
+            | "emit_mle_eval"
+            | "emit_shift_weight"
+            | "emit_sumcheck_round"
+            | "query_body"
+            | "table_term" => Self::of::<X>(),
+            "counted_rel" => Self::of::<(X, X)>(),
+            "emit_power_coefficients" => Self::of::<Vec<X>>(),
+            "xi_rounds" => Self::of::<(Vec<X>, S)>(),
+            "chain_sumcheck" | "counted_rounds" | "ladder_rounds" => Self::of::<(X, (Vec<X>, S))>(),
+            "counted_head" | "ladder_head" => Self::of::<((X, X), S)>(),
+            "counted_claim" => Self::of::<(Vec<X>, X)>(),
+            "counted_select" => Self::of::<(S, Vec<X>)>(),
+            "chain_successor" => Self::of::<((Vec<F>, (X, Vec<X>)), (X, S))>(),
+            "chain_final_head" => Self::of::<((Vec<Vec<OutBit<Bit>>>, (Vec<X>, F)), (Vec<X>, S))>(),
+            "emit_shift_claims" => Self::of::<((X, Vec<(X, Vec<F>)>), S)>(),
+            #[cfg(test)]
+            "piece_test" | "piece_lit" | "review_stale" => Self::of::<X>(),
+            _ => return None,
+        })
+    }
+}
 
 /// The boundary scope's label.
 pub(crate) const BOUNDARY_LABEL: &str = "piece_boundary";
@@ -885,6 +1068,9 @@ impl LfmBuilder {
             index: u32::MAX,
         };
         self.placeholder(STAMP_LABEL, row);
+        if let Some(scope) = left_open(label) {
+            census_hook::mark(scope, true);
+        }
         self.next_addr += t.n_addrs;
         let n = self.read_counts.len() + t.n_addrs as usize;
         self.read_counts.resize(n, 0);
@@ -1002,8 +1188,9 @@ impl LfmBuilder {
             self.pieces = Some(lib);
             return body(self, ports);
         }
+        let label = key.label;
         #[cfg(test)]
-        let (t0, label) = (lib.timed.then(std::time::Instant::now), key.label);
+        let t0 = lib.timed.then(std::time::Instant::now);
         lib.stats.calls += 1;
         let strip = census_hook::strip();
         // A replay takes the place of a stripped run's body (or, in the glue census, a full one).
@@ -1066,6 +1253,9 @@ impl LfmBuilder {
                     d.piece(key, ports);
                 }
             });
+            if let Some(scope) = left_open(label) {
+                census_hook::mark(scope, true);
+            }
             let at = |o: &Out| {
                 Addr(match *o {
                     Out::Own(k) => anchor + k,
@@ -1142,6 +1332,9 @@ impl LfmBuilder {
             *s = stream;
             if let Some(d) = s.as_mut() {
                 d.piece(&lib.key, &lib.ports);
+                if let Some(scope) = left_open(key.label) {
+                    d.mark(scope, true);
+                }
             }
         });
         if lib.mode == PieceMode::Itemize || miss {
@@ -1178,6 +1371,13 @@ impl LfmBuilder {
             self.pieces = Some(lib);
             return out;
         }
+        let named = OutType::of_label(key.label).map(|t| t.name);
+        assert_eq!(
+            named,
+            Some(std::any::type_name::<O>()),
+            "the piece {} hands back another type than its label's",
+            key.label
+        );
         let mut refuse = None;
         if !self.pool_closed {
             // An open pool interns a code constant at first use, at an address earlier parts
@@ -1411,6 +1611,37 @@ fn key_label(words: &[u64]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// How many ports an exact key's call has ([`PieceLib::lookup_key`]'s layout); `None` when the
+/// words are not that.
+fn key_ports(words: &[u64]) -> Option<usize> {
+    let mut w = words;
+    let mut take = |n: usize| -> Option<&[u64]> {
+        let (a, rest) = w.split_at_checked(n)?;
+        w = rest;
+        Some(a)
+    };
+    let count = |x: &[u64]| usize::try_from(x[0]).ok();
+    let label = count(take(1)?)?;
+    take(label.div_ceil(8))?;
+    let plan = count(take(1)?)?;
+    take(plan)?;
+    for _ in 0..count(take(1)?)? {
+        match take(1)? {
+            [1] => take(2)?,
+            [2 | 3] => take(1)?,
+            _ => return None,
+        };
+    }
+    for _ in 0..count(take(1)?)? {
+        take(2 + super::super::word::WORD_LANES)?;
+    }
+    let shape = count(take(1)?)?;
+    take(shape)?;
+    take(5)?
+        .iter()
+        .try_fold(0usize, |n, &x| n.checked_add(usize::try_from(x).ok()?))
+}
+
 /// An exact key's digest ([`key_digest`] under the label it starts with).
 pub(crate) fn piece_digest(words: &[u64]) -> Option<[u8; 32]> {
     key_label(words).map(|l| key_digest(&l, words))
@@ -1510,6 +1741,38 @@ impl Template {
         out.extend_from_slice(&b);
     }
 
+    /// Refuses, by name, what a call under `key` couldn't place: a port past the key's, a release
+    /// constant its reads don't name, outputs that are not its label's type.
+    fn check_outside(&self, label: &[u8], key: &[u64]) -> Result<(), String> {
+        let ports = key_ports(key).ok_or("its key has another form")?;
+        let outs = || self.outs.iter().flatten();
+        if outs().any(|o| matches!(o, Out::Port(i) if *i as usize >= ports)) {
+            return Err(format!("it hands out a port past its {ports}"));
+        }
+        let named = |a: u64| self.abs_reads.binary_search_by_key(&a, |c| c.0).is_ok();
+        if outs().any(|o| matches!(o, Out::Abs(a) if !named(*a))) {
+            return Err("it hands out a release constant it does not name".into());
+        }
+        let past = self.port_reads.last().is_some_and(|&w| {
+            let used = ports - 64 * (self.port_reads.len() - 1).min(ports / 64);
+            used < 64 && w >> used != 0
+        });
+        if self.port_reads.len() != ports.div_ceil(64) || past {
+            return Err(format!("it reads a port past its {ports}"));
+        }
+        let out = std::str::from_utf8(label)
+            .ok()
+            .and_then(OutType::of_label)
+            .ok_or("no piece has its label")?;
+        let mut w = OutCounts {
+            wires: core::array::from_fn(|k| self.outs[k].len()),
+            shape: &self.out_shape,
+        };
+        let fits = (out.fits)(&mut w).is_some() && w.wires == [0; 4] && w.shape.is_empty();
+        fits.then_some(())
+            .ok_or_else(|| "its outputs are not its piece's".into())
+    }
+
     /// [`Self::encode`]'s inverse; `None` on any non-canonical field (an out-wire tag, a port
     /// index past u32, release reads or fresh rows out of order, a lane not canonical).
     fn decode(r: &mut Cur<'_>) -> Option<Self> {
@@ -1606,7 +1869,7 @@ impl PieceLib {
     /// the hint keys (no cuts: layout v3 takes each group's cut from the walk's own emission,
     /// [`PieceRelease::itemizer`]). The modes are the library's (none recorded: a fresh builder's).
     /// `stamps`: the templates' leaves by key digest ([`Stamp`]; a key without one has its body
-    /// run).
+    /// run). The pieces of [`NOT_RELEASED`] are left out.
     pub(crate) fn release_bytes(
         &self,
         order: u8,
@@ -1623,9 +1886,10 @@ impl PieceLib {
             .values()
             .flatten()
             .filter(|(_, t)| t.refuse.is_none() && t.checked)
+            .filter(|(k, _)| !not_released(k))
             .map(|(k, t)| {
-                let label = key_label(k).expect("an exact key starts with its label");
-                (key_digest(&label, k), &k[..], t)
+                let d = piece_digest(k).expect("an exact key starts with its label");
+                (d, &k[..], t)
             })
             .collect();
         entries.sort_unstable_by_key(|e| e.0);
@@ -1652,8 +1916,9 @@ impl PieceLib {
 
 impl PieceRelease {
     /// Parses section (d), strictly: another version, a mode out of range, a template whose
-    /// digest is not its key's or whose key does not start with a label, entries out of order or
-    /// repeated, a non-canonical field, trailing bytes: each refused by name.
+    /// digest is not its key's or whose key does not start with a label, one a call couldn't place
+    /// ([`Template::check_outside`]), entries out of order or repeated, a non-canonical field,
+    /// trailing bytes: each refused by name.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let bad = |what: &str| format!("the piece library: {what}");
         let mut r = Cur(bytes);
@@ -1701,6 +1966,11 @@ impl PieceRelease {
                 return Err(bad("a template whose digest is not its key's"));
             }
             let t = Template::decode(&mut r).ok_or_else(|| bad("a template does not decode"))?;
+            t.check_outside(&label, &words).map_err(|e| {
+                let label = String::from_utf8_lossy(&label);
+                let d = super::super::kc_bundle::hex(&d);
+                bad(&format!("the {label} template {d}: {e}"))
+            })?;
             by_bucket
                 .entry(bucket(&words))
                 .or_default()
@@ -1735,6 +2005,16 @@ impl PieceRelease {
     /// Templates and hint keys held.
     pub(crate) fn sizes(&self) -> (usize, usize) {
         (self.entries.len(), self.hints.len())
+    }
+
+    /// Every template's key digest and label, in the entries' order.
+    #[cfg(feature = "canon-tiers")]
+    pub(crate) fn labels(&self) -> Vec<([u8; 32], String)> {
+        let label = |e: &PieceEntry| {
+            let label = key_label(&e.words).expect("a parsed key starts with its label");
+            (e.digest, String::from_utf8_lossy(&label).into_owned())
+        };
+        self.entries.iter().map(label).collect()
     }
 
     /// The template of an exact key, by its index, from the key's bucket.
@@ -1838,7 +2118,7 @@ impl PieceRelease {
 #[cfg(test)]
 mod tests {
     use kc_body::KcBuild;
-    use kc_body::piece::{OutExt, PieceKey, Ports};
+    use kc_body::piece::{OutExt, OutFelt, PieceKey, Ports};
 
     use std::collections::HashMap;
 
@@ -1893,6 +2173,30 @@ mod tests {
             KcBuild::felt_ext(&mut b, c),
         );
         (b, x, y, c)
+    }
+
+    /// A call under the shift claims' label: a small body that hands back that piece's type.
+    fn shift_call(b: &mut LfmBuilder, x: Ext, y: Ext) {
+        use super::super::super::transcript_replay::SqueezedState;
+        use super::{Cell, DrawnState, Felt, SQUEEZE_LEN};
+        type Out = (
+            (OutExt<Ext>, Vec<(OutExt<Ext>, Vec<OutFelt<Felt>>)>),
+            DrawnState,
+        );
+        let label = "emit_shift_claims";
+        let mut p = Ports::<LfmBuilder>::new();
+        p.ext_run(&[x, y]);
+        let _: Out = b.piece(&PieceKey { label, ..key() }, &p, |b, _| {
+            let out = b.emul(x, y);
+            let lanes = b.unpack(Cell(out.0));
+            let state = SqueezedState {
+                halves: [lanes, lanes].concat(),
+                buf: None,
+                out_pos: SQUEEZE_LEN,
+            };
+            let claims = vec![(OutExt(out), lanes.map(OutFelt).into())];
+            ((OutExt(out), claims), DrawnState { state, lanes: None })
+        });
     }
 
     fn stripped<R>(f: impl FnOnce() -> R) -> (R, usize) {
@@ -2035,15 +2339,11 @@ mod tests {
             b.set_pieces(Some(Box::new(lib)));
             census_hook::ON.with(|o| o.set(true));
             census_hook::MARKS.with(|m| m.borrow_mut().clear());
-            let mut p = Ports::<LfmBuilder>::new();
-            p.ext_run(&[x, y]);
-            let k = PieceKey {
-                label,
-                words: vec![1],
-                lits: Vec::new(),
-                elits: Vec::new(),
-            };
-            let _ = b.piece(&k, &p, |b, _| OutExt(b.emul(x, y)));
+            if label == super::BOUNDARY[0] {
+                shift_call(&mut b, x, y);
+            } else {
+                call(&mut b, x, y, None, false);
+            }
             census_hook::ON.with(|o| o.set(false));
             census_hook::MARKS.with(|m| {
                 m.borrow()
@@ -2075,6 +2375,161 @@ mod tests {
         let m = b2.emul(x2, y2);
         b2.eadd(m, x2);
         assert_eq!(with, b2.instrs()[n..].to_vec());
+    }
+
+    /// A release leaves out the pieces of [`super::NOT_RELEASED`], though the recording holds them:
+    /// a call of one is a miss under the release, so it runs its body.
+    #[test]
+    fn a_release_leaves_out_what_it_names() {
+        use super::{NOT_RELEASED, PieceRelease};
+        let (mut b, x, y, _) = setup();
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        call(&mut b, x, y, None, false);
+        assert_eq!(NOT_RELEASED, ["emit_shift_claims"]);
+        shift_call(&mut b, x, y);
+        let lib = b.take_pieces().unwrap();
+        assert_eq!(lib.sizes().1, 1 + NOT_RELEASED.len());
+        assert_eq!(lib.left_out(), NOT_RELEASED.len());
+        let bytes = lib.release_bytes(L1_ORDER_VERSION, &[], &HashMap::new());
+        let rel = PieceRelease::parse(&bytes).unwrap();
+        assert_eq!(rel.sizes().0, 1);
+        for (words, _) in lib.map.values().flatten() {
+            let label = super::key_label(words).unwrap();
+            let named = NOT_RELEASED.iter().any(|l| l.as_bytes() == label);
+            assert_eq!(rel.template(words).is_some(), !named);
+        }
+    }
+
+    /// A template a call couldn't place is refused when its release is parsed, by name: a port or a
+    /// constant the key or the reads don't have, and any count or structure word of the outputs
+    /// moved. (A moved word a state's structure doesn't have is below.)
+    #[test]
+    fn a_template_no_call_can_place_is_refused() {
+        use super::{Out, PieceRelease, Template};
+        let (mut b, x, y, _) = setup();
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        call(&mut b, x, y, None, false);
+        let parse = |change: &dyn Fn(&mut Template)| {
+            let mut lib = PieceLib::new(PieceMode::Full);
+            let from = b.pieces.as_ref().unwrap();
+            lib.modes = from.modes;
+            let (h, v) = from.map.iter().next().unwrap();
+            let (k, t) = &v[0];
+            let mut t = t.clone();
+            change(&mut t);
+            lib.map.insert(*h, vec![(k.clone(), t)]);
+            PieceRelease::parse(&lib.release_bytes(L1_ORDER_VERSION, &[], &HashMap::new()))
+        };
+        assert!(parse(&|_| ()).is_ok());
+        type Change = Box<dyn Fn(&mut Template)>;
+        let cases: [(&str, Change); 7] = [
+            (
+                "hands out a port",
+                Box::new(|t| t.outs[1][0] = Out::Port(2)),
+            ),
+            (
+                "hands out a release constant",
+                Box::new(|t| t.outs[1][0] = Out::Abs(1 << 40)),
+            ),
+            ("reads a port", Box::new(|t| t.port_reads[0] |= 1 << 2)),
+            ("reads a port", Box::new(|t| t.port_reads.push(0))),
+            ("are not its piece's", Box::new(|t| t.outs[1].clear())),
+            (
+                "are not its piece's",
+                Box::new(|t| t.outs[0].push(Out::Own(0))),
+            ),
+            ("are not its piece's", Box::new(|t| t.out_shape.push(0))),
+        ];
+        for (what, change) in cases {
+            let e = parse(&change).err().expect("refused");
+            assert!(
+                e.contains("the piece_test template") && e.contains(what),
+                "{e}"
+            );
+        }
+        assert!(parse(&|t| t.outs[1][0] = Out::Port(1)).is_ok());
+    }
+
+    /// Every label the body crate and the builder's own pieces use has its output type here, and no
+    /// output of a wrong form passes it: each count and each structure word moved by one, a word
+    /// and a wire dropped or added.
+    #[test]
+    fn outputs_of_another_form_do_not_fit() {
+        use super::{DrawnState, OutCounts, OutType};
+        use kc_body::piece::{OutBit, OutFelt};
+        let fits = |t: &OutType, wires: [usize; 4], shape: &[u64]| {
+            let mut w = OutCounts { wires, shape };
+            (t.fits)(&mut w).is_some() && w.wires == [0; 4] && w.shape.is_empty()
+        };
+        // The state's halves, buffer, cursor and lanes; one squeeze: 8 halves, a 2-word digest.
+        for (shape, felts, cells) in [
+            (&[8, 1, 2, 24, 4][..], 12, 2),
+            (&[8, 1, 2, 8, 4], 12, 2),
+            (&[8, 1, 2, 16, 0], 8, 2),
+            (&[8, 1, 2, 32, 0], 8, 2),
+            (&[8, 0, 32, 0], 8, 0),
+        ] {
+            let t = OutType::of::<DrawnState>();
+            let wires = [felts, 0, 0, cells];
+            assert!(fits(&t, wires, shape), "{shape:?}");
+            for i in 0..shape.len() {
+                for x in [shape[i] ^ 1, shape[i] + 1, 1 << 60, u64::MAX] {
+                    let mut s = shape.to_vec();
+                    s[i] = x;
+                    assert!(!fits(&t, wires, &s), "{s:?}");
+                }
+            }
+            assert!(!fits(&t, wires, &shape[1..]));
+            assert!(!fits(&t, [felts + 1, 0, 0, cells], shape));
+            assert!(!fits(&t, [felts - 1, 0, 0, cells], shape));
+        }
+        for no in [
+            &[8u64, 0, 24, 0][..],
+            &[8, 0, 8, 4],
+            &[8, 1, 2, 24, 0],
+            &[8, 1, 2, 16, 4],
+        ] {
+            let felts = 8 + *no.last().unwrap() as usize;
+            let cells = if no[1] == 1 { 2 } else { 0 };
+            assert!(!fits(
+                &OutType::of::<DrawnState>(),
+                [felts, 0, 0, cells],
+                no
+            ));
+        }
+        let runs = OutType::of::<(Vec<Vec<OutBit<super::Bit>>>, OutFelt<super::Felt>)>();
+        assert!(fits(&runs, [1, 0, 5, 0], &[2, 2, 3]));
+        for (wires, shape) in [
+            ([1, 0, 5, 0], &[2, 2, 2][..]),
+            ([1, 0, 5, 0], &[3, 2, 3]),
+            ([0, 0, 5, 0], &[2, 2, 3]),
+            ([1, 0, 5, 0], &[u64::MAX, 2, 3]),
+            ([1, 0, 5, 0], &[]),
+        ] {
+            assert!(!fits(&runs, wires, shape), "{shape:?}");
+        }
+        // The labels, from the sources.
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/");
+        let mut labels = Vec::new();
+        for f in ["argue", "chain", "ladder", "poly"] {
+            let text = std::fs::read_to_string(format!("{root}kc-body/src/{f}.rs")).unwrap();
+            for at in [
+                "label: \"",
+                "label = \"",
+                "tail_key(\"",
+                "tail_key(\n            \"",
+            ] {
+                let found = text.split(at).skip(1);
+                labels.extend(found.map(|r| r.split('"').next().unwrap().to_string()));
+            }
+        }
+        labels.sort();
+        labels.dedup();
+        assert_eq!(labels.len(), 21, "{labels:?}");
+        for label in labels {
+            assert!(OutType::of_label(&label).is_some(), "{label}");
+        }
+        assert!(OutType::of_label("no such piece").is_none());
     }
 
     /// Piece review F1 (its exploit, inverted): a body whose literal is not in its key (a value

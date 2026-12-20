@@ -794,16 +794,16 @@ pub struct AirWithBuses<
     constraint_set: CS,
     /// The LogUp layout: the framework generates the LogUp (extension)
     /// constraints from this and appends them after the `constraint_set` ones.
-    logup: LogUpLayout,
+    logup: std::sync::Arc<LogUpLayout>,
     /// Idx-ordered metadata for all transition constraints, DERIVED at
     /// construction: `constraint_set.meta()` (base prefix) followed by the
     /// LogUp emission's derived metadata (ext).
-    meta: Vec<ConstraintMeta>,
+    meta: std::sync::Arc<[ConstraintMeta]>,
     /// Number of base-field constraints (the `RootKind::Base` prefix length of
     /// `meta`) — these use the cheaper F×E accumulation path.
     num_base: usize,
     /// Lazily captured flat IR of every transition constraint, built once on
-    /// first request (prover/GPU/tests only — the verify path never forces it).
+    /// first request. The AIRs a process keeps have it forced when they are made.
     /// Behind `Arc` so clones share the allocation instead of deep-copying the
     /// program (16-25K nodes on the big tables) per shard instance.
     constraint_program:
@@ -816,7 +816,7 @@ pub struct AirWithBuses<
     /// cell would make a capture triggered by an earlier prover call look like
     /// a build-time artifact.
     precaptured_program: Option<crate::constraint_ir::ConstraintProgram<F, E>>,
-    auxiliary_trace_build_data: AuxiliaryTraceBuildData,
+    auxiliary_trace_build_data: std::sync::Arc<AuxiliaryTraceBuildData>,
     boundary_constraint_builder: PhantomData<(B, PI)>,
     /// Number of precomputed columns (columns 0..n are precomputed, rest are multiplicities)
     num_precomputed_cols: Option<usize>,
@@ -833,9 +833,9 @@ pub struct AirWithBuses<
     max_bus_elements: usize,
 }
 
-/// Cloning an `AirWithBuses` copies its derived artifacts — the MetaBuilder-run
-/// constraint metadata, the LogUp layout, and (if already forced) the captured
-/// constraint IR, shared via `Arc` — so a pre-built, pre-captured prototype
+/// Cloning an `AirWithBuses` shares its derived artifacts via `Arc` — the
+/// MetaBuilder-run constraint metadata, the LogUp layout, the interactions and
+/// (if already forced) the captured constraint IR — so a pre-built, pre-captured prototype
 /// clones into per-shard instances without re-running the constraint
 /// bodies. `B`/`PI` ride in `PhantomData` and need no bounds.
 impl<
@@ -939,12 +939,12 @@ impl<
             step_size,
             trace_layout,
             constraint_set,
-            logup,
-            meta,
+            logup: logup.into(),
+            meta: meta.into(),
             num_base,
             constraint_program: std::sync::OnceLock::new(),
             precaptured_program: None,
-            auxiliary_trace_build_data,
+            auxiliary_trace_build_data: auxiliary_trace_build_data.into(),
             boundary_constraint_builder: PhantomData,
             num_precomputed_cols: None,
             precomputed_columns: None,

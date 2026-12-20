@@ -473,6 +473,14 @@ fn compression_five_is_the_narrow_blowup_eight_wrap() {
     let c3 = ProofCompression::Three;
     if SEC160_WIDE_C3 {
         assert_ne!((c5.stop(), c5.last()), (c3.stop(), c3.last()));
+    } else if let Some(bits) = crate::lfm::last_level::W_LAST_GRIND {
+        // Design B's release builds: compression 3's last level (design W's) has its own query
+        // grind, the one difference.
+        let w = LastLevel {
+            grind: Some(bits),
+            ..c5.last()
+        };
+        assert_eq!((c5.stop(), w), (c3.stop(), c3.last()));
     } else {
         assert_eq!((c5.stop(), c5.last()), (c3.stop(), c3.last()));
     }
@@ -679,6 +687,7 @@ fn compact(proof: &WlfmProof) -> usize {
 /// compact total.
 #[test]
 fn the_lean_fixture_proves_under_each_last_level_lever() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = honest();
     let today = build_last(&program, LastLevel::OFF);
     assert_eq!(
@@ -795,6 +804,7 @@ fn forge(program: &super::compiler::LfmProgram, build: &WlfmBuild) -> WlfmProof 
 /// off (a mutation) the same proof verifies.
 #[test]
 fn a_forged_lean_head_column_is_refused_by_the_last_levels_evaluation() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let honest = honest();
     let forged = program(crypto::hash::blake3::chain::FLAGS_ONE_BLOCK as u8 ^ 0x10);
     let build = build_last(&honest, ALL_ON);
@@ -823,6 +833,7 @@ fn a_forged_lean_head_column_is_refused_by_the_last_levels_evaluation() {
 /// not. The identity is held as it was, so the check is all that moves.
 #[test]
 fn every_lean_tables_derived_columns_are_bound_by_the_evaluation() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = honest();
     let build = build_last(&program, ALL_ON);
     let proof = prove_last(&program, &build);
@@ -905,6 +916,7 @@ fn every_kind() -> super::compiler::LfmProgram {
 /// names every kind.
 #[test]
 fn every_lean_table_kinds_columns_are_bound_by_the_last_levels_evaluation() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::{CAP_NAME, CAP_READ_NAME, HEAD_NAME, MUX_NAME, ROUND_NAME, TABLE_NAME};
     let program = every_kind();
     super::validator::validate(&program).expect("admissible");
@@ -961,6 +973,7 @@ fn every_lean_table_kinds_columns_are_bound_by_the_last_levels_evaluation() {
 /// The final polynomial is bound: one value of it changed is refused.
 #[test]
 fn a_changed_final_polynomial_value_is_refused() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use multilinear::whir_chain::RoundOpenings;
     let program = honest();
     let build = build_last(&program, ALL_ON);
@@ -992,6 +1005,7 @@ fn a_changed_final_polynomial_value_is_refused() {
 /// verifies the last level.
 #[test]
 fn a_w_leg_refuses_a_child_under_the_last_levels_levers() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = honest();
     for (name, last) in settings() {
         let build = build_last(&program, last);

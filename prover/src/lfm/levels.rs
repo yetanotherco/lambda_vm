@@ -516,6 +516,12 @@ pub(crate) fn fixed_level1_shape(plan: &WhirBlockPlan) -> Result<(Vec<u8>, Vec<u
 
 /// [`levers_bound`] before its keyed cuts.
 fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLevers {
+    // Compression 3's own query grind is design W's ([`super::last_level::W_LAST_GRIND`]): the
+    // fixed chain of the same profile keeps the format's.
+    let last = LastLevel {
+        grind: last.grind.filter(|_| !kind.is_fixed()),
+        ..last
+    };
     match kind {
         // Design B change U: one closing stack a level, the last host-verified on its roots.
         ChainKind::TierClosing if !is_last => WlfmLevers {
@@ -2517,6 +2523,9 @@ pub(crate) fn forged_for_test(program: LfmProgram) -> LfmProgram {
         arena_schema: program.arena_schema.clone(),
         public_len: program.public_len,
     })
+    // The lean tables' cut is the program's maker's, so part of its shape.
+    .with_greedy_lean_tail(program.greedy_lean_tail)
+    .with_lean_tail(program.lean_tail)
 }
 
 /// Level 1's admission validator over `program`: its five checks in series,
@@ -4406,12 +4415,10 @@ pub(super) fn verify_blake3_block_compression_using(
     compression: ProofCompression,
     key: KeyMode<'_>,
 ) -> Result<(), String> {
-    use super::last_level::{
-        LAST_FILE_VERSION_COMPRESSION, compression_file_parts, take_group_point_sets,
-    };
+    use super::last_level::{block_file_version, compression_file_parts, take_group_point_sets};
 
     let mut lap = Lap::start();
-    let body = compression_file_parts(file, compression, LAST_FILE_VERSION_COMPRESSION)?;
+    let body = compression_file_parts(file, compression, block_file_version(compression))?;
     let (sets, body) = take_group_point_sets(body, 1, MAX_LEVELS - 1)?;
     lap.stamp("decode group points");
     let points: Vec<_> = sets.iter().map(Vec::as_slice).collect();
@@ -4611,7 +4618,7 @@ fn resident_bytes() -> Option<u64> {
 /// The ELF parsed once a process for the verifier's plans: kept with its bytes, and parsed
 /// again only when a call's bytes differ (another guest). The parse of the same bytes is the
 /// same program; a block's plan otherwise parses the ELF anew (about 5 ms at one thread).
-fn parsed_elf(elf: &[u8]) -> Result<std::sync::Arc<executor::elf::Elf>, crate::Error> {
+pub(super) fn parsed_elf(elf: &[u8]) -> Result<std::sync::Arc<executor::elf::Elf>, crate::Error> {
     use std::sync::{Arc, Mutex};
     static KEPT: Mutex<Option<(Vec<u8>, Arc<executor::elf::Elf>)>> = Mutex::new(None);
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
@@ -5179,6 +5186,7 @@ pub(crate) fn tier_upper_last(
     stop: LevelStop,
     last_level: LastLevel,
 ) -> Result<WlfmArtifacts, String> {
+    super::last_level::refuse_w_before_grind(last_level)?;
     if tiers.file.rule != tiers.rule {
         return Err(
             "the tier file was built under another chain rule (compression, stop, last level, \
@@ -6009,11 +6017,11 @@ pub(crate) fn designb_tier_entry(
 /// form and the word layout.
 pub(crate) fn tier_entry_of_shape(
     plan: &WhirBlockPlan,
-    old: &super::designb_tier::TierEntry,
+    old: super::designb_tier::OldEntry<'_>,
     compression: ProofCompression,
 ) -> Result<super::designb_tier::TierEntry, String> {
     let (stop, last) = (compression.stop(), compression.last());
-    let build = stated_level(plan, &old.l1, (stop, 1), last)?;
+    let build = stated_level(plan, &old.entry.l1, (stop, 1), last)?;
     let child = child_of_build(plan, &build, 1);
     tier_chain_from(plan, child, 1, plan.greedy_lean_tail, stop, last, Some(old))
 }
@@ -6133,16 +6141,17 @@ pub(crate) fn tier_chain(
 /// level's, of `levels` levels) proved at the entry's stated tables must give the entry's closing
 /// roots and identity. The roots commit to every instruction of the program, whose constants are
 /// the level below's identity and roots, so this anchors the whole chain, one with no level between
-/// the base and the last included: only the cut of the last level can then differ.
+/// the base and the last included: only the cut of the last level can then differ, and its query
+/// grind where the entry's rule is the one before it (the entry is held at its own rule's).
 pub(crate) fn holds_old_last(
     program: &LfmProgram,
     rounds: Option<u8>,
     at: (LevelStop, usize),
-    last: LastLevel,
     kind: ChainKind,
-    old: &super::designb_tier::TierEntry,
+    old: super::designb_tier::OldEntry<'_>,
 ) -> Result<(), String> {
     use super::wlfm::canon_tiers::{self as ct, Mode};
+    let super::designb_tier::OldEntry { entry: old, last } = old;
     if at.1 != usize::from(old.levels) {
         return Err(format!(
             "the rebuilt chain has {} levels and the entry {}: refused",
@@ -6166,6 +6175,11 @@ pub(crate) fn holds_old_last(
     };
     let lfm = s.lfm_chunks.iter().map(|c| u(c)).collect();
     let mode = Mode::Stated(ct::register_stated(ct::Stated { lfm, b3l }));
+    // Built as the level known to be the last. The chain takes its stop decision before the last
+    // level is recut, and an entry that is recut already states the shape after it: read through
+    // the wrap's stop, its padded tables may not fit the wrap, and the level would be built as one
+    // that has another above it, with other levers and so another root.
+    let at = (LevelStop::Levels(at.1), at.1);
     let a = ct::trial(mode, || {
         build_of_program(program, rounds, true, at, last, kind)
     })?
@@ -6198,7 +6212,7 @@ pub(crate) fn tier_chain_from(
     greedy_lean_tail: bool,
     stop: LevelStop,
     last: LastLevel,
-    old: Option<&super::designb_tier::TierEntry>,
+    old: Option<super::designb_tier::OldEntry<'_>>,
 ) -> Result<super::designb_tier::TierEntry, String> {
     if !super::designb_tier::id_as_cells(&child.artifacts) {
         return Err("a tier chain stands on a digested base level under change U".into());
@@ -6233,7 +6247,7 @@ pub(crate) fn tier_chain_from(
             if let Some(old) = old {
                 let kind = ChainKind::after(&child.artifacts);
                 let rounds = child.artifacts.rounds;
-                holds_old_last(&program, rounds, (stop, index), last, kind, old)?;
+                holds_old_last(&program, rounds, (stop, index), kind, old)?;
             }
             let stated = if super::designb_tier::TIER_LAST_EVALUATED {
                 if !build.artifacts.prep.is_evaluated() {
@@ -7607,6 +7621,11 @@ pub(super) fn prove_block_levels_routed(
     stream_wrap: bool,
     fixed: FixedRequest,
 ) -> Result<LevelsRun, String> {
+    // The job ends with this call, however it leaves: the cycles it saw
+    // reset ([`crate::alloc_purge::JobEnd`]). A pair's job goes on past its
+    // levels, so its driver holds no such guard: it ends in
+    // [`crate::alloc_purge::purge_resident_job`].
+    let _job_end = crate::alloc_purge::JobEnd::job();
     // Level 1's groups arrive as a streamed base's phase B opens them; the
     // whole-run base prover opens them without telling anyone.
     if options.window_log2.is_none() {
@@ -7774,7 +7793,8 @@ pub(crate) fn prove_pair_fixed_levels(
 /// Route 2 pair, stage 2: what a pair coordinator's driver needs to prove level 1 split with its
 /// worker ([`super::wlfm::prove_wlfm_traces_split`]).
 pub(crate) struct Level1Split<'s> {
-    /// Both endpoints can reuse faulted scratch on the next resident job.
+    /// A resident pair's job: under the committed final, level 1's records come from the pinned
+    /// pool, whose pages are already faulted.
     pub(crate) resident: bool,
     /// Each of this machine's base groups' level-1 words, as the driver makes them: the worker
     /// fills the whole level 1 from them and its own.
@@ -8088,7 +8108,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         fixed,
     } = steps;
     let committed_final = fixed == FixedRequest::RequireCommitted;
-    let retain_pair_scratch = resident && committed_final;
+    let pinned_records = resident && committed_final;
     if committed_final && !super::route2_fixed::INTEGRATED_FIXED_SUITE {
         return Err("the committed final requires a supported fixed-key suite".into());
     }
@@ -8108,8 +8128,8 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let builder_pool = if pair { builder_pool()? } else { None };
     let builder_pool = builder_pool.as_ref().or(pool);
     // What the process freed before this block (an earlier block, its
-    // verification) goes back to the OS first, so the peak this block's base
-    // reads starts from what is live, not from pages the allocator keeps.
+    // verification) goes back to the OS first, unless the process keeps it
+    // for this block's faults ([`crate::alloc_purge::purge_unless_retained`]).
     let keep = keep_memory() || pair;
     if keep && !pair {
         eprintln!(
@@ -8119,7 +8139,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let purge_at_start = if keep {
         None
     } else {
-        crate::alloc_purge::purge_now()
+        crate::alloc_purge::purge_unless_retained()
     };
     card_pad_bytes()?;
     card_budget_pct()?;
@@ -8661,7 +8681,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     true,
                     waves_in_order_on,
                     setup,
-                    retain_pair_scratch,
+                    pinned_records,
                 )
             })
             .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
@@ -8969,11 +8989,12 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         let at_base = resident_now();
         *stx.lock().unwrap_or_else(|e| e.into_inner()) = None;
         feed.close();
-        // Reclaim the base's freed pages beside level 1 when the next
-        // resident Pair job cannot keep them for reuse.
+        // The base's freed pages back to the OS, on a thread of their own
+        // beside level 1, unless the process keeps them
+        // ([`crate::alloc_purge::purge_unless_retained`]).
         let purge = proved
             .is_ok()
-            .then(|| scope.spawn(|| crate::alloc_purge::purge_pair_scratch(retain_pair_scratch)));
+            .then(|| scope.spawn(crate::alloc_purge::purge_unless_retained));
         // The card is free: level 1's stacks are committed on it now, while
         // level 1's execution finishes on the host.
         let first = match builder {
@@ -9155,7 +9176,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             next_beside: next_beside_on,
             spilled: (phase_a_spilled, base_spilled),
             purge_at_end: !pair,
-            retain_pair_scratch,
             committed_final,
         },
         #[cfg(test)]
@@ -9375,7 +9395,6 @@ struct UpperOpts {
     /// does not wait for it: its file is not out yet, and its resident series purges after the
     /// block anyway.
     purge_at_end: bool,
-    retain_pair_scratch: bool,
     committed_final: bool,
 }
 
@@ -9419,7 +9438,6 @@ fn prove_levels_from_level1(
         next_beside: next_beside_on,
         spilled: (phase_a_spilled, base_spilled),
         purge_at_end,
-        retain_pair_scratch,
         committed_final,
     } = upper;
     let now = || t0.elapsed().as_secs_f64();
@@ -9452,7 +9470,8 @@ fn prove_levels_from_level1(
     // here, before level 1 proves, as the verifier would refuse the file).
     if super::designb_tier::TIER_KEY {
         let file = super::designb_tier::required_tiers()?;
-        file.check_rule(stop, last)
+        super::last_level::refuse_w_before_grind(last)
+            .and_then(|()| file.check_rule(stop, last))
             .map_err(|e| format!("level 1 (design B change U): {e}"))?;
         file.lookup(&super::designb_tier::level1_tier(
             &levels[0].build.artifacts,
@@ -9593,11 +9612,11 @@ fn prove_levels_from_level1(
             }
         };
         times.release = (t_release.elapsed().as_secs_f64(), free_beside_on);
-        // Reclaim the execution's freed pages beside the prove when
-        // the next resident Pair job cannot keep them for reuse.
+        // What the execution and the program held, back to the OS on a
+        // thread of its own beside the prove, unless the process keeps it.
         let purge_filled = scope.spawn(move || {
             drop(taken);
-            crate::alloc_purge::purge_pair_scratch(retain_pair_scratch)
+            crate::alloc_purge::purge_unless_retained()
         });
         if let Some(r) = resident_now() {
             times.resident.push(("level 1 filled", r));
@@ -10027,10 +10046,11 @@ fn prove_levels_from_level1(
             .map(|l| l.build.artifacts.rounds)
             .collect::<Vec<_>>()
     );
-    // What the levels freed, back to the OS before the next block's base (a pair's coordinator:
-    // after its file is out, by its series).
+    // What the levels freed, back to the OS before the next block's base,
+    // unless the process keeps it for that block (under the retention bound).
+    // A pair's coordinator does it after its file is out, in its series.
     if purge_at_end {
-        times.purges[1] = crate::alloc_purge::purge_now();
+        times.purges[1] = crate::alloc_purge::purge_unless_retained();
     }
     Ok((levels, proofs, digested_points))
 }

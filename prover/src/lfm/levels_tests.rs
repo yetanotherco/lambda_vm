@@ -146,6 +146,35 @@ fn the_levels_driver_refuses_an_unstreamed_base() {
     assert!(err.contains("must stream"), "{err}");
 }
 
+/// A job that fails still ends: the levels driver's refusal resets the cycles
+/// the job saw, so the next large job's first reading purges its kept pages
+/// again. Small blocks proved by tests running beside this one stay far under
+/// the line, so they cannot fail it.
+#[test]
+fn a_failed_levels_job_leaves_the_purge_gate_reset() {
+    let line = crate::alloc_purge::KEEP_CYCLES_MAX;
+    crate::alloc_purge::set_job_cycles(2 * line);
+    let opts = ProofOptions::default_test_options();
+    let mut unstreamed = small_block_options();
+    unstreamed.window_log2 = None;
+    let refused = super::levels::prove_block_levels(
+        &[],
+        &[],
+        &opts,
+        &small_format(),
+        &unstreamed,
+        LevelStop::DEFAULT,
+        true,
+        true,
+    );
+    assert!(refused.is_err(), "the driver took an unstreamed base");
+    assert!(
+        crate::alloc_purge::job_cycles() < line,
+        "a failed job left {} cycles seen",
+        crate::alloc_purge::job_cycles()
+    );
+}
+
 /// ★ Level 1 over a small block: one program over every group executes over
 /// the base proof's witness, closes the bus and publishes the top's words,
 /// which claim the block.

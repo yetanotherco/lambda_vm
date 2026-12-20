@@ -26,6 +26,7 @@ use math::field::element::FieldElement;
 
 #[test]
 fn a_closing_level_round_trips_and_refuses_a_changed_prefix_value() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let program = super::b3l_wlfm_tests::honest();
     let build = build_wlfm_under(
@@ -161,6 +162,7 @@ fn the_closing_absorb_binds_points_values_heads_and_group_count() {
 #[test]
 #[cfg(not(feature = "blake2b-320"))]
 fn a_catalog_leg_verifies_its_entry_and_refuses_another() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     // The closing child (route 2's), then a stacked one (its roots in the
     // roots block and on each group's prepared stack).
     catalog_leg_case(WlfmPrep::Closing);
@@ -320,6 +322,7 @@ fn catalog_leg_case(prep: WlfmPrep) {
 /// and a caller that skips the closing check is refused by name at the block check (L2).
 #[test]
 fn the_fixed_chains_closing_level_round_trips_and_the_block_check_needs_its_closing_check() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, level_cuts, levers_bound};
     use super::wlfm::CLOSING_CHECK_SKIPPED_FOR_TEST;
     let _fast = test_format::set(Some(2));
@@ -364,6 +367,7 @@ fn the_fixed_chains_closing_level_round_trips_and_the_block_check_needs_its_clos
 /// the fixed chain proves on one card only, by name.
 #[test]
 fn the_fixed_chains_leg_refuses_a_forged_word_and_only_its_closure_does() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, fixed_on_one_card, levers_bound};
     use super::wlfm::FORGE_PUBLIC_WORD_FOR_TEST;
     use super::wlfm_leg::faults::{Fault, set};
@@ -542,6 +546,7 @@ fn fixed_closing_build(program: &super::compiler::LfmProgram) -> super::wlfm::Wl
 /// of the prefix, since no group's stack holds it any more.
 #[test]
 fn f4_a_forged_instruction_is_refused_only_by_the_closing_opening() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::wlfm::prove_wlfm_traces;
     use super::wlfm_leg::faults::{Fault, set};
     let _fast = test_format::set(Some(2));
@@ -586,6 +591,7 @@ fn f4_a_forged_instruction_is_refused_only_by_the_closing_opening() {
 /// ones off a closing level; and the config is the one over the FULL shapes (no query override).
 #[test]
 fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::wlfm::{stacked_shapes, table_shapes, wlfm_config_levers, wlfm_group_polys};
     use stark::multilinear_block::block_groups;
     // LOW-1: no `test_format` override here, so the config is the production derivation.
@@ -708,6 +714,7 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
 /// `test-security`, whose query counts differ).
 #[test]
 fn f4_the_lean_closing_identity_is_pinned() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     #[cfg(not(feature = "blake2b-320"))]
     const PRODUCTION: &str = "102e16fb25f26ecea68e55650c8d2870e83a2aea05fa8d11107b1d70faef6369";
     #[cfg(not(feature = "blake2b-320"))]
@@ -742,6 +749,7 @@ fn f4_the_lean_closing_identity_is_pinned() {
 /// polynomial bound, and refuses a last level of more than one group by name.
 #[test]
 fn f4_a_wrap_is_decided_on_the_full_shapes_and_checked_on_the_last_level() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::levels::{check_wrap_shape, fits_wrap};
     use super::wlfm::{table_shapes, wlfm_group_polys};
     use stark::multilinear_block::block_groups;
@@ -786,6 +794,7 @@ fn f4_a_wrap_is_decided_on_the_full_shapes_and_checked_on_the_last_level() {
 /// by the post-condition's polynomial arm. Shapes only: no proof.
 #[test]
 fn f4_a_wrap_refuses_a_level_whose_full_shapes_are_too_wide_on_synthetic_heights() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::levels::{check_wrap_shape, fits_wrap};
     use super::wlfm::{table_shapes, wlfm_config};
     use stark::multilinear_block::block_groups;
@@ -919,8 +928,9 @@ fn f4_level1_on_real_shapes_cuts_on_stacked_widths_and_refuses_the_old_cut() {
 /// catalog holding the honest entry is refused (the legs' root equality); legs both walked to
 /// another catalog that holds the honest entry publish that catalog's root, which is not the list's.
 #[test]
-#[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
+#[cfg(not(feature = "blake2b-320"))]
 fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::route2_catalog::{Catalog, Entry, leaf_of};
     use super::wlfm_leg::{LegCatalog, emit_wlfm_leg_catalog, leg_catalog_arena, leg_entry_of};
     let _fast = test_format::set(Some(2));
@@ -1069,11 +1079,12 @@ fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
 /// Design W: a W list entry is used only when its wrap identity is the one its stated shape and
 /// closing roots give under the verifier's own levers for the wrap (level 2 of a three-level stop).
 /// The closing fixture's wrap built as the release builds one: its entry accepted; a changed
-/// closing root, a changed identity and a changed shape refused. (The fixture builds outside the
-/// levels' canonical tier choice, so it runs without `canon-tiers`, as the closing tests do.)
+/// closing root, a changed identity and a changed shape refused. (The fixture builds at
+/// its natural tables, outside the levels' canonical tier choice.)
 #[test]
-#[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
+#[cfg(not(feature = "blake2b-320"))]
 fn a_w_list_entry_is_held_to_its_shape_and_roots() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::cluster_levels::WList;
     use super::last_level::ProofCompression;
     use super::levels::{ChainKind, LevelStop, build_level_admitting, next_program};
@@ -1130,10 +1141,11 @@ fn a_w_list_entry_is_held_to_its_shape_and_roots() {
 /// entry that states the level's shape, its closing roots and its identity. The two identities and
 /// the two configs are equal, and the prover's proof, its nodes in one list, is accepted under the
 /// verifier's artifacts. (A path form folded into the identity on one side alone is refused here.)
-/// Outside the canonical tier choice, as the fixture above.
+/// At its natural tables, as the fixture above.
 #[test]
-#[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
+#[cfg(not(feature = "blake2b-320"))]
 fn a_tier_chains_last_level_proves_under_the_artifacts_its_verifier_rebuilds() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::designb_tier::{TierEntry, level1_tier};
     use super::last_level::ProofCompression;
     use super::levels::{ChainKind, LevelStop, build_level_admitting, tier_last_artifacts};
@@ -1193,13 +1205,81 @@ fn a_tier_chains_last_level_proves_under_the_artifacts_its_verifier_rebuilds() {
     verify_wlfm(&capped, &proof, &proof.public_words).expect_err("no paths in it");
 }
 
+/// ★ A rebuild holds an entry's last level as the level known to be the last, whatever the wrap's
+/// stop says of its tables: an entry that is recut already states padded tables, which may not fit
+/// the wrap any more ([`super::designb_tier`]'s test has a released one), and the chain took its
+/// stop decision before the recut. Here a wrap of no polynomial stands for that stop: nothing fits
+/// it. The entry is taken; with another closing root or identity it is refused.
+/// The level below is built at its natural tables, outside the levels' canonical tier choice, so the
+/// test runs in the tier-key builds, whose release tool this is, as in the plain one.
+#[test]
+#[cfg(not(feature = "blake2b-320"))]
+fn a_rebuild_holds_a_last_level_the_wraps_stop_would_not_take() {
+    use super::designb_tier::{OldEntry, TierEntry, level1_tier};
+    use super::last_level::ProofCompression;
+    use super::levels::{ChainKind, LevelStop, build_level_admitting, holds_old_last};
+    use super::route2_key::LastShape;
+    use super::wlfm::canon_tiers::{Mode, trial};
+    let fast = test_format::set(Some(2));
+    let last = ProofCompression::Two.last();
+    let below = trial(Mode::Natural, || {
+        build_wlfm_under(
+            &super::b3l_wlfm_tests::honest(),
+            super::hash::HasherKind::Poseidon1W16,
+            WlfmRate::Two,
+            WlfmLevers::with_prep(WlfmPrep::Closing),
+            true,
+        )
+    })
+    .expect("the lean fixture builds");
+    let child = WlfmChild {
+        artifacts: below.artifacts.without_columns(),
+        num_public_words: 0,
+        cap_mux: None,
+    };
+    let leg = wlfm_leg_program(&child).expect("the leg emits");
+    drop(fast);
+    let (kind, at) = (ChainKind::TierClosing, |stop| (stop, 2));
+    let top = build_level_admitting(leg, Some(3), at(LevelStop::Levels(2)), last, kind)
+        .expect("the last level");
+    let a = &top.build.artifacts;
+    assert_eq!(a.prep, WlfmPrep::ClosingHost);
+    let honest = TierEntry {
+        l1: level1_tier(&below.artifacts),
+        levels: 2,
+        upper_ids: vec![a.program_id],
+        last: LastShape::of(a),
+        last_roots: a.stacks[0].roots.clone(),
+    };
+    let none_fits = at(LevelStop::Wrap { polys: 0 });
+    let hold = |entry: &TierEntry| {
+        holds_old_last(
+            &top.program,
+            Some(3),
+            none_fits,
+            kind,
+            OldEntry { entry, last },
+        )
+    };
+    hold(&honest).expect("the entry's own last level");
+    for tamper in [(|e| e.last_roots[0][0] ^= 1) as fn(&mut TierEntry), |e| {
+        e.upper_ids[0][0] ^= 1
+    }] {
+        let mut wrong = honest.clone();
+        tamper(&mut wrong);
+        let why = hold(&wrong).expect_err("another root or identity");
+        assert!(why.contains("another root or identity"), "{why}");
+    }
+}
+
 /// ★ A body of several chains is refused by name. The frontier form sends no count, so one chain
 /// alone can own a body's nodes. A level of several chains, which only the two-level profile gives,
 /// is refused when the prover prepares it as a last level, and by the writer and the reader, each
 /// by itself; the refusal names the compression. Under paths the same level is taken.
 #[test]
-#[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
+#[cfg(not(feature = "blake2b-320"))]
 fn a_frontier_body_of_several_chains_is_refused_by_name() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::last_level::LastLevel;
     use super::levels::check_frontier_chains;
     use super::wire::{TightShape, decode_tight, encode_tight};

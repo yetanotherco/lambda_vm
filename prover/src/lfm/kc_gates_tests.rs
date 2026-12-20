@@ -24,6 +24,111 @@ fn sources() -> Vec<(String, String)> {
     v
 }
 
+/// The older emitters of `src`, the ones the `ported_` tests compare the body crate with: every item
+/// named `legacy_` at the top level or kept for tests and the 160-bit suite alone, each from its
+/// first line to its closing one.
+fn older_emitters(src: &str) -> String {
+    const KEPT: &str = "#[cfg(any(test, feature = \"blake2b-256\", feature = \"blake2b-320\"))]";
+    let mut out = String::new();
+    let mut lines = src.lines().peekable();
+    let mut kept = false;
+    while let Some(line) = lines.next() {
+        if line == KEPT {
+            kept = true;
+            continue;
+        }
+        // An attribute or a doc line between the two leaves the mark on the item it belongs to.
+        if line.starts_with("#[") || line.starts_with("///") {
+            continue;
+        }
+        let item = line
+            .split(['(', ' ', '<', '{'])
+            .any(|w| w.starts_with("legacy_"));
+        if !line.starts_with([' ', '/', '}']) && (kept || item) && line.contains("fn ")
+            || line.contains("mod legacy_") && !line.starts_with(' ')
+        {
+            out.push_str(line);
+            out.push('\n');
+            for l in lines.by_ref() {
+                out.push_str(l);
+                out.push('\n');
+                if l == "}" {
+                    break;
+                }
+            }
+        }
+        kept = false;
+    }
+    out
+}
+
+/// ★ The older emitters are the ones of the base the body crate was ported from. A `ported_` test
+/// proves nothing when both of its sides move: a scope mark moved in both once left every K / C
+/// group without its release record, with the test green. A change here needs its own argument that
+/// the emission, marks included, is the same.
+#[test]
+fn the_older_emitters_have_not_moved() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lfm");
+    let mut h = blake3::Hasher::new();
+    let mut found = Vec::new();
+    for file in [
+        "edsl.rs",
+        "epoch.rs",
+        "merkle_cap.rs",
+        "preprocessed.rs",
+        "transcript_replay.rs",
+        "whir_air.rs",
+        "whir_batch.rs",
+        "whir_block.rs",
+        "whir_bus.rs",
+        "whir_chain.rs",
+        "whir_fold.rs",
+        "whir_poly.rs",
+        "whir_program.rs",
+        "whir_stacked.rs",
+    ] {
+        let src = std::fs::read_to_string(dir.join(file)).expect("source");
+        let text = older_emitters(&src);
+        for what in text.lines().filter(|l| !l.starts_with(' ') && *l != "}") {
+            found.extend(
+                what.split(['(', ' ', '<', '{'])
+                    .find(|w| w.contains("emit_") || w.starts_with("legacy_"))
+                    .map(str::to_owned),
+            );
+        }
+        h.update(file.as_bytes());
+        h.update(text.as_bytes());
+    }
+    for want in [
+        "legacy_b3",
+        "legacy_tr",
+        "legacy_emit_grinding_check_live",
+        "legacy_pack_digest",
+        "legacy_emit_offset_ramp",
+        "legacy_emit_combine",
+        "legacy_emit_commit_ood_transcript",
+        "legacy_emit_interaction",
+        "legacy_emit_steps_for_air",
+        "legacy_emit_chain",
+        "legacy_ladders",
+        "legacy_emit_weight_at",
+        "legacy_emit_sumcheck_round",
+        "emit_final_poly_phase",
+        "emit_shift_claims",
+        "emit_claim_queries",
+        "emit_query_phase",
+    ] {
+        assert!(
+            found.iter().any(|f| f == want),
+            "{want} is not read: {found:?}"
+        );
+    }
+    assert_eq!(h.finalize().to_hex().as_str(), OLDER_EMITTERS);
+}
+
+/// [`the_older_emitters_have_not_moved`]'s digest, taken on 38d1a8244.
+const OLDER_EMITTERS: &str = "3ba157fb9c779c5b5f4901486ad1d9d54a21197b38c15eebdab74e235c00698d";
+
 /// The public API, one item a line: every `pub` line, and every item of the builder trait.
 fn api() -> String {
     let mut out = String::new();

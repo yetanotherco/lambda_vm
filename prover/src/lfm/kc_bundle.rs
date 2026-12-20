@@ -483,25 +483,54 @@ impl KcBundle {
     }
 }
 
+/// Where a bundle's stamp lies: after the magic, the format version, the domain's length and the
+/// domain.
+fn stamp_at(bytes: &[u8]) -> Result<std::ops::Range<usize>, String> {
+    let mut r = Rd { b: bytes, at: 0 };
+    if r.take(8, "magic")? != KC_BUNDLE_MAGIC {
+        return Err("not a K / C bundle (magic)".into());
+    }
+    r.u32("version")?;
+    let n = r.u32("domain length")? as usize;
+    r.take(n, "domain")?;
+    let at = r.at;
+    r.d32("source digest")?;
+    Ok(at..r.at)
+}
+
+/// A bundle's name for people: the first 8 bytes of the BLAKE3 of its bytes without the stamp. A
+/// release's two bundles differ in the stamp alone ([`same_after_the_stamp`]), so the prover that
+/// made a file and the verifier that refuses it print one name, or two when their releases differ.
+/// The name identifies, it doesn't authenticate: a verifier key pins the full digest, stamp
+/// included ([`super::designb_host::verify::check_kc_pin`]).
+fn name_of(bytes: &[u8]) -> Result<String, String> {
+    let stamp = stamp_at(bytes)?;
+    let mut h = blake3::Hasher::new();
+    h.update(&bytes[..stamp.start]).update(&bytes[stamp.end..]);
+    Ok(hex(h.finalize().as_bytes())[..16].to_string())
+}
+
+/// [`name_of`] the bundle this process read, or why it has none to give. Only printed: nothing is
+/// decided by it. The file is read a second time, and only if the name is asked for, so that a
+/// verify which refuses nothing doesn't pay a second hash of the bundle.
+pub(crate) fn loaded_name() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let (path, bundle) = release_bundle().ok()??;
+        let bytes = std::fs::read(path).ok()?;
+        let same = *blake3::hash(&bytes).as_bytes() == bundle.file_digest;
+        let name = same.then(|| name_of(&bytes).ok()).flatten();
+        Some(name.unwrap_or_else(|| "its file has changed since it was read".into()))
+    })
+    .as_deref()
+}
+
 /// A release has two bundles, one made by the prover's build and one by the verifier's: the stamp
 /// covers the cargo features, so each build takes its own alone. Both must say the same, since the
 /// prover pages by one what the verifier reads by the other: `prover` equals `verifier` in every
 /// byte but the stamp. The error names the first byte that differs.
 pub(crate) fn same_after_the_stamp(prover: &[u8], verifier: &[u8]) -> Result<(), String> {
-    // Magic, format version, the domain's length and the domain, then the stamp.
-    let stamp = |bytes: &[u8]| -> Result<std::ops::Range<usize>, String> {
-        let mut r = Rd { b: bytes, at: 0 };
-        if r.take(8, "magic")? != KC_BUNDLE_MAGIC {
-            return Err("not a K / C bundle (magic)".into());
-        }
-        r.u32("version")?;
-        let n = r.u32("domain length")? as usize;
-        r.take(n, "domain")?;
-        let at = r.at;
-        r.d32("source digest")?;
-        Ok(at..r.at)
-    };
-    let (p, v) = (stamp(prover)?, stamp(verifier)?);
+    let (p, v) = (stamp_at(prover)?, stamp_at(verifier)?);
     if prover[p.clone()] == verifier[v.clone()] {
         return Err("both bundles were made by one build: give the prover build's".into());
     }
@@ -920,8 +949,8 @@ pub(crate) fn collecting() -> bool {
 }
 
 /// The bundle a verifier key pinned in this process ([`KC_PINNED`]), else none. Read by the
-/// verifier's walk alone (`designb_host::verify::walk_schedule`), which puts it in the walk's
-/// context (`sched2::Ctx::kc`).
+/// verifier's walk (`designb_host::verify::walk_schedule`), which puts it in the walk's context
+/// (`sched2::Ctx::kc`), and by a refusal's words ([`super::release_files::last_proof_refusal`]).
 pub(crate) fn pinned_bundle() -> Option<&'static KcBundle> {
     if KC_PINNED.load(std::sync::atomic::Ordering::SeqCst)
         && let Ok(Some((_, b))) = release_bundle()
@@ -956,6 +985,65 @@ pub(crate) fn gate_hits(hits: &[[u8; 32]], uncovered: usize) {
             *m.entry(*d).or_default() += 1;
         }
         *u += uncovered as u64;
+    }
+}
+
+/// What the release gate's walks showed beside the K / C records ([`GATE_HITS`]).
+#[derive(Default)]
+pub(crate) struct GateWalks {
+    /// Groups that have a release macro and didn't fit it: all of them, and those whose structure
+    /// differs. Such a group is emitted in full and its proof accepted, so nothing else shows it.
+    pub(crate) misfits: [usize; 2],
+    /// Calls stamped, by template digest, of walks whose leaves the full-emission walk gave too.
+    pub(crate) stamped: BTreeMap<[u8; 32], u64>,
+}
+
+/// [`GateWalks`] while the release gate runs.
+pub(crate) static GATE_WALKS: std::sync::Mutex<Option<GateWalks>> = std::sync::Mutex::new(None);
+
+/// Adds to the release gate's [`GATE_WALKS`] (nothing while no gate runs).
+pub(crate) fn gate_walk(add: impl FnOnce(&mut GateWalks)) {
+    if let Some(w) = GATE_WALKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        add(w);
+    }
+}
+
+impl GateWalks {
+    /// How many of the bundle's `templates` (digest, label) some full-emission walk cross-checked,
+    /// and by name the ones it never did: for those the release rests on their recording alone.
+    pub(crate) fn templates_checked(&self, templates: &[([u8; 32], String)]) -> Vec<String> {
+        let never: Vec<_> = templates
+            .iter()
+            .filter(|(d, _)| !self.stamped.contains_key(d))
+            .collect();
+        let mut lines = vec![format!(
+            "KC RELEASE GATE: {} of {} piece templates stamped at least once under the full \
+             emission ({} calls), {} never",
+            templates.len() - never.len(),
+            templates.len(),
+            self.stamped.values().sum::<u64>(),
+            never.len()
+        )];
+        lines.extend(never.iter().map(|(d, label)| {
+            format!("KC RELEASE GATE: never stamped: {label} {}", &hex(d)[..16])
+        }));
+        lines
+    }
+
+    /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
+    pub(crate) fn every_macro_fits(&self, name: &str) -> Result<(), String> {
+        let [all, structure] = self.misfits;
+        if all == 0 && structure == 0 {
+            return Ok(());
+        }
+        Err(format!(
+            "KC RELEASE GATE: FAIL: {name}: {all} groups that have a release macro don't fit it \
+             ({structure} by structure): their records are lost, and they are emitted in full"
+        ))
     }
 }
 
@@ -1602,12 +1690,44 @@ mod tests {
         );
     }
 
+    /// A proof with a group that has a release macro and doesn't fit it fails the release gate, by
+    /// either count; one with none passes.
+    #[test]
+    fn a_group_off_its_release_macro_fails_the_gate() {
+        use super::GateWalks;
+        let walks = |misfits| GateWalks {
+            misfits,
+            ..Default::default()
+        };
+        assert_eq!(walks([0, 0]).every_macro_fits("p"), Ok(()));
+        for misfits in [[1, 0], [0, 1], [8, 8]] {
+            let e = walks(misfits).every_macro_fits("p").unwrap_err();
+            assert!(e.contains("p: ") && e.contains("don't fit it"), "{e}");
+        }
+    }
+
+    /// The release gate counts the templates a full emission cross-checked and names the others.
+    #[test]
+    fn the_gate_names_the_templates_it_never_stamped() {
+        use super::GateWalks;
+        let all = [([1u8; 32], "one".to_string()), ([2u8; 32], "two".into())];
+        let mut w = GateWalks::default();
+        w.stamped.insert([1; 32], 3);
+        let lines = w.templates_checked(&all);
+        assert!(lines[0].contains("1 of 2 piece templates") && lines[0].contains("(3 calls), 1"));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with("never stamped: two 0202020202020202"));
+        w.stamped.insert([2; 32], 1);
+        assert_eq!(w.templates_checked(&all).len(), 1);
+    }
+
     /// Review R-KCREPLAY-RO F1: the bundle's source digest is this build's chain-code stamp, whose
     /// closure covers inputs outside `lfm` (the stark crate's commit label, the slot plan, the
     /// lock file); a change to one of them (simulated: one byte of the stark crate's file in the
     /// stamp's own rule) gives another stamp, and a bundle made under it is refused.
     /// Two builds' bundles of one release differ in the stamp alone. One other byte on either side
     /// of it, a longer file and the same build's bundle twice are each refused.
+    /// They also have one name ([`name_of`]), and a bundle with other bytes has another.
     #[test]
     fn two_builds_bundles_of_a_release_differ_in_the_stamp_alone() {
         let bundle = |domain: &[u8], stamp: u8, rest: &[u8]| {
@@ -1621,6 +1741,11 @@ mod tests {
         };
         let verifier = bundle(b"domain", 1, b"records");
         same_after_the_stamp(&bundle(b"domain", 2, b"records"), &verifier).expect("the same");
+        let name = |b: &[u8]| name_of(b).expect("a name");
+        assert_eq!(name(&bundle(b"domain", 2, b"records")), name(&verifier));
+        assert_ne!(name(&bundle(b"domain", 2, b"recorde")), name(&verifier));
+        assert_eq!(name(&verifier).len(), 16);
+        name_of(b"not a bundle").expect_err("no stamp");
         for (prover, why) in [
             (bundle(b"domain", 1, b"records"), "one build"),
             (bundle(b"domain", 2, b"recordz"), "differ at byte"),

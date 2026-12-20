@@ -51,7 +51,7 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_BLOCK_KEEP_CELLS_G", "partial drops' keep budget at arming, in G cells, or `off`"),
     ("LAMBDA_VM_BLOCK_MEMORY_RESERVE_PER_G", "number: GiB of host reserve per G trace cells"),
     ("LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB", "number: the host memory target in GiB (unset: cgroup or MemTotal less 10 GiB)"),
-    ("LAMBDA_VM_BLOCK_REGEN", "live regeneration of dropped tables: `auto` (default), `off`, or a forced mode"),
+    ("LAMBDA_VM_BLOCK_REGEN", "live regeneration of dropped tables, off under the slot plan: `auto` (default) and `off` hold every table, `always` is refused"),
     ("LAMBDA_VM_BLOCK_REGEN_AHEAD_GIB", "number: bytes the regenerator may build ahead, in GiB"),
     ("LAMBDA_VM_BLOCK_REGEN_GENERATORS", "number: the streamed chunks' regenerator threads (1 to 16)"),
     ("LAMBDA_VM_BLOCK_REGEN_LEAD", "number: chunks the regenerator leads by (0 to 64)"),
