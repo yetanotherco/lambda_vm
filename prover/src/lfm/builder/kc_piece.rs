@@ -2022,7 +2022,7 @@ mod tests {
             assert!(e.contains(what), "{e}");
         };
         let mut t = bytes.clone();
-        t[0] = 2;
+        t[0] = 1; // the earlier release form (41-byte cut calls)
         refused(&t, "another version");
         let mut t = bytes.clone();
         t.push(0);
