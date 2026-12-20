@@ -217,7 +217,8 @@ impl KcRecord {
     }
 
     /// A record from its bytes; `None` unless they are one canonical record (slots in range and
-    /// strictly increasing, byte places and indices below 8, a component below 4, nothing after).
+    /// strictly increasing, each 0 among the literal lanes, byte places and indices below 8, a
+    /// component below 4, nothing after).
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Rd { b: bytes, at: 0 };
         let stream = r.d32("").ok()?;
@@ -239,7 +240,10 @@ impl KcRecord {
         let mut derived: Vec<Derived> = Vec::with_capacity(n.min(1 << 20));
         for _ in 0..n {
             let slot = r.u32("").ok()?;
-            if slot as usize >= consts.len() || derived.last().is_some_and(|d| d.slot >= slot) {
+            // A derived slot's stored value is never read, so it has one form: 0.
+            if consts.get(slot as usize) != Some(&0)
+                || derived.last().is_some_and(|d| d.slot >= slot)
+            {
                 return None;
             }
             let k = u64_(&mut r)?;
@@ -1243,7 +1247,7 @@ mod tests {
             stream: [5; 32],
             addrs: 77,
             outputs: vec![(1, 2), (3, 4)],
-            consts: vec![10, 20, 30, 40],
+            consts: vec![10, 0, 30, 0],
             derived: vec![
                 Derived {
                     slot: 1,
@@ -1267,6 +1271,22 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert([7; 32], sample_record().encode());
         m
+    }
+
+    /// A record that stores a value in a derived slot is refused: nothing reads it, so two bundles
+    /// of one release could differ there. A plain lane's value is read, so any is kept.
+    #[test]
+    fn a_value_in_a_derived_slot_is_refused() {
+        let rec = sample_record();
+        assert_eq!(KcRecord::decode(&rec.encode()), Some(rec.clone()));
+        for d in &rec.derived {
+            let mut r = rec.clone();
+            r.consts[d.slot as usize] = 1;
+            assert_eq!(KcRecord::decode(&r.encode()), None, "slot {}", d.slot);
+        }
+        let mut r = rec.clone();
+        r.consts[0] += 1;
+        assert_eq!(KcRecord::decode(&r.encode()), Some(r));
     }
 
     /// The generation's record: label / fork byte places, the affine source located by its marker
