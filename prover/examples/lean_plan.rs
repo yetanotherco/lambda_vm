@@ -8,10 +8,20 @@
 //!   `LP_FAULTS=0` skips the faults; `LP_CANONICAL=1` is the mutation run (instance tables read
 //!   their canonical bus and digest: the comparison must report the difference).
 
+#[cfg(not(feature = "blake2b-320"))]
 use std::collections::HashMap;
 
+#[cfg(not(feature = "blake2b-320"))]
 use lambda_vm_prover::lfm::whir_block::lean_plan;
 
+/// Design B's release tool: a BLAKE2b-320 build has no key path, so nothing to make or check.
+#[cfg(feature = "blake2b-320")]
+fn main() {
+    eprintln!("lean_plan: design B is not in a blake2b-320 build");
+    std::process::exit(1);
+}
+
+#[cfg(not(feature = "blake2b-320"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -1014,6 +1024,7 @@ fn main() {
 }
 
 /// Rows by chip, one `a,b,..` (or `[a, b, ..]`) a line.
+#[cfg(not(feature = "blake2b-320"))]
 fn read_rows(path: &str) -> Vec<[usize; 13]> {
     std::fs::read_to_string(path)
         .expect("the rows read")

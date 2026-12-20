@@ -1025,6 +1025,8 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
              build feature designb-v3); verify it with the release that made it"
         ));
     }
+    // (A BLAKE2b-320 build pages no level and reads no design B file.)
+    #[cfg(not(feature = "blake2b-320"))]
     if LAST_FILE_VERSION_COMPRESSION_ORDER_V1.contains(&version)
         || CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1.contains(&version)
     {

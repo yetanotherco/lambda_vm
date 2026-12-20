@@ -508,7 +508,7 @@ impl VerifierKey {
         bytes
     }
 
-    fn check(&self, elf: &[u8]) -> Result<(), String> {
+    pub(crate) fn check(&self, elf: &[u8]) -> Result<(), String> {
         if self.format != verifier_format() {
             return Err("verifier key format differs from this verifier's".into());
         }

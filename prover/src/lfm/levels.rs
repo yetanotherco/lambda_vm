@@ -4900,7 +4900,7 @@ fn verify_levels_with_points(
     last: LastProof<'_>,
     points: &[&[Vec<crate::tables::types::FEE>]],
     grouped: bool,
-    kc: Option<super::designb_host::verify::KcPin>,
+    kc: Option<KcPin>,
 ) -> Result<(), String> {
     check_stop(stop)?;
     let top = plan.top_layout().total();
@@ -5352,8 +5352,11 @@ fn paged_level1_digest(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
-    let made =
-        super::designb_host::with_v3_cuts(plan, || plan.closed_block_program_marked_timed(true));
+    let made = super::compiler::paging::with_v3_cuts(
+        plan,
+        super::compiler::paging::PagedBy::Verifier,
+        || plan.closed_block_program_marked_timed(true),
+    );
     hook::ON.with(|o| o.set(false));
     // The verifier's paged program owns its page order; nothing process-wide to clear.
     let (program, _, _) = made?;
@@ -5440,6 +5443,12 @@ type Level1Checked<'a> = (
 type Level1Key = Option<&'static super::designb_host::verify::ReleaseKey>;
 #[cfg(feature = "blake2b-320")]
 type Level1Key = Option<std::convert::Infallible>;
+
+/// The K / C pin a verify entry hands down to its walk; a BLAKE2b-320 build has no walk.
+#[cfg(not(feature = "blake2b-320"))]
+use super::designb_host::verify::KcPin;
+#[cfg(feature = "blake2b-320")]
+type KcPin = std::convert::Infallible;
 
 #[cfg(not(feature = "blake2b-320"))]
 fn level1_key(last: LastProof<'_>) -> Result<Level1Key, String> {
@@ -5528,7 +5537,7 @@ fn level1_shape<'a>(
     points: &'a [Vec<crate::tables::types::FEE>],
     grouped: bool,
     lap: &mut Lap,
-    kc: Option<super::designb_host::verify::KcPin>,
+    kc: Option<KcPin>,
 ) -> Result<Level1Shape<'a>, String> {
     #[cfg(feature = "blake2b-320")]
     let _ = kc;
@@ -5552,7 +5561,7 @@ pub(crate) fn keyed_shape<'a>(
     points: &'a [Vec<crate::tables::types::FEE>],
     grouped: bool,
     lap: &mut Lap,
-    kc: Option<super::designb_host::verify::KcPin>,
+    kc: Option<KcPin>,
 ) -> Result<KeyedShape<'a>, String> {
     let PiecesLevel {
         of,
@@ -5596,8 +5605,11 @@ fn cross_check_level1(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
-    let made =
-        super::designb_host::with_v3_cuts(plan, || plan.closed_block_program_marked_timed(true));
+    let made = super::compiler::paging::with_v3_cuts(
+        plan,
+        super::compiler::paging::PagedBy::Verifier,
+        || plan.closed_block_program_marked_timed(true),
+    );
     hook::ON.with(|o| o.set(false));
     let (program, _, _) = made?;
     let level = build_level_bound(
@@ -5914,7 +5926,7 @@ pub fn designb_tier_key(
         None
     };
     let mut a = child.artifacts;
-    a.program_id = Default::default();
+    a.program_id = [0; std::mem::size_of::<multilinear::whir_commit::Commitment>()];
     a.bound = None;
     Ok((
         format!(
@@ -7185,6 +7197,7 @@ pub fn prove_blake3_block_compression_fixed(
             "block compression proving requires a test subprocess with {DEFAULT_BLOCK_CHILD_ENV}"
         ));
     }
+    super::release_files::refuse_without_bundle()?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
     ZfFormat::install(format.zf)?;
     crate::base_only::refuse_recursion()?;
@@ -7305,14 +7318,18 @@ fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
     super::compiler::note_split();
-    let made = super::designb_host::with_v3_cuts(plan, || {
-        plan.closed_block_program_marked_beside(
-            true,
-            Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
-                super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
-            }),
-        )
-    });
+    let made = super::compiler::paging::with_v3_cuts(
+        plan,
+        super::compiler::paging::PagedBy::Prover,
+        || {
+            plan.closed_block_program_marked_beside(
+                true,
+                Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
+                    super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
+                }),
+            )
+        },
+    );
     hook::ON.with(|o| o.set(false));
     let ((program, marks, (walk, compiled)), setup) = made?;
     eprintln!("PAGED L1: walk {walk:.3}s compile (paged join) {compiled:.3}s");

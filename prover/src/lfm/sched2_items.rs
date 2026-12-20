@@ -1604,8 +1604,8 @@ pub(crate) fn verifier_v3(
         .map(|(k, &is)| is.then_some(k))
         .collect();
     let lib = super::kcclose::closed_lib()?.ok_or(
-        "layout v3 (one-card file version 23) pages each K / C group by its release macro's \
-         closed items: no release macros given: refused",
+        "layout v3 pages each K / C group by its release macro's closed items: no release \
+         macros given: refused",
     )?;
     let before = lib.made();
     let closed = super::kcclose::closed_of(&keys)?;
@@ -1800,6 +1800,7 @@ pub(crate) fn prover_v3_items(
     units: &[(usize, usize)],
     raw: super::pcut::RawCuts,
     keys: &[Option<String>],
+    by: super::super::PagedBy,
     body_ids: impl FnOnce(Vec<(u128, usize)>) -> BodyIds,
 ) -> Result<Vec<(usize, usize, [u64; NUM_CHIPS], u32)>, String> {
     for w in units.windows(2) {
@@ -1873,6 +1874,9 @@ pub(crate) fn prover_v3_items(
             (it.leaf0, t.bodies.len(), t.rows, it.n)
         })
         .collect();
+    if by == super::super::PagedBy::Verifier {
+        return Ok(out);
+    }
     let rel = super::super::super::kc_bundle::release_pieces()?;
     let ids = body_ids(firsts);
     checks().push(std::thread::spawn(move || {
@@ -1944,7 +1948,9 @@ pub(crate) fn join_prover_checks() -> Result<(), String> {
             .join()
             .map_err(|_| "the full check stopped".to_string())
             .and_then(|r| r)
-            .map_err(|e| format!("layout v3 (one-card file version 23): {e}: refused"))?;
+            .map_err(|e| {
+                format!("layout v3 (the prover's check beside its proof): {e}: refused")
+            })?;
         eprintln!(
             "PAGED L1 V3 CHECK: {line}; waited {:.1} ms",
             t.elapsed().as_secs_f64() * 1e3

@@ -82,6 +82,9 @@ pub mod proof;
 pub mod proof_arena;
 #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
 mod r3d_walk;
+/// The release files a design B prover loaded, by digest: what a cluster's two sides must share.
+#[cfg(feature = "parallel")]
+pub mod release_files;
 pub(crate) mod route2_admit;
 pub(crate) mod route2_bin;
 pub(crate) mod route2_catalog;
