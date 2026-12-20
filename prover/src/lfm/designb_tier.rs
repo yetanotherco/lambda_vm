@@ -772,7 +772,7 @@ mod tests {
             assert!(e.contains("not the old file's keys"), "{e}");
         }
         assert_eq!(
-            crate::lfm::whir_block::lean_plan::merge_tier_files(&[one.clone()], None),
+            crate::lfm::whir_block::lean_plan::merge_tier_files(std::slice::from_ref(&one), None),
             Ok((one, 1))
         );
     }
