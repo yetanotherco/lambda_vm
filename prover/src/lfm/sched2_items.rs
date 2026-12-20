@@ -378,9 +378,68 @@ fn red_sums(
     (s0, d0, rp, by_lane(lanes, w))
 }
 
+/// `eq(r[n - d..], ·)` for every `d` in `0..=max`: each table is the one before it with a
+/// variable put on top, so all of them cost what the largest one does.
+fn eq_suffixes(r: &[FEE], max: usize) -> Vec<Vec<FEE>> {
+    let mut out: Vec<Vec<FEE>> = vec![vec![FEE::one()]];
+    for x in r[r.len() - max..].iter().rev() {
+        let last = &out[out.len() - 1];
+        let half = last.len();
+        let mut next = last.clone();
+        next.reserve_exact(half);
+        for i in 0..half {
+            let one = &last[i] * x;
+            next[i] = &last[i] - &one;
+            next.push(one);
+        }
+        out.push(next);
+    }
+    out
+}
+
+/// `eq(r[..h], ·)` for every `h` in `0..=r.len()`: each table is the one before it with a
+/// variable put at the bottom.
+fn eq_prefixes(r: &[FEE]) -> Vec<Vec<FEE>> {
+    let mut out: Vec<Vec<FEE>> = vec![vec![FEE::one()]];
+    for x in r {
+        let last = &out[out.len() - 1];
+        let mut next = Vec::with_capacity(2 * last.len());
+        for e in last {
+            let one = e * x;
+            next.push(e - &one);
+            next.push(one);
+        }
+        out.push(next);
+    }
+    out
+}
+
+/// The stretches of `pairs` (sorted by lane) of one lane: the lane and its end.
+fn lane_ends(pairs: &[(u32, u32, FEE)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (i, (l, _, _)) in pairs.iter().enumerate() {
+        match out.last_mut() {
+            Some((last, end)) if last == l => *end = i as u32 + 1,
+            _ => out.push((*l, i as u32 + 1)),
+        }
+    }
+    out
+}
+
+/// Adds each lane's `acc` times its pairs' sums to their columns.
+fn add_lanes(out: &mut [FEE], pairs: &[(u32, u32, FEE)], ends: &[(u32, u32)], acc: &[FEE]) {
+    let mut at = 0usize;
+    for ((_, end), v) in ends.iter().zip(acc) {
+        for (_, col, s) in &pairs[at..*end as usize] {
+            out[*col as usize] += s * v;
+        }
+        at = *end as usize;
+    }
+}
+
 /// [`eval_desc`] under the base-relative reduction: per template piece the lanes' sums folded
 /// into the constant (constant lanes, the relative lanes' offsets, the folded deltas) and onto the
-/// anchors and explicit lanes; per page one product per (reduced lane, column).
+/// anchors and explicit lanes; per page one product per reduced lane.
 pub(crate) fn eval_rel(
     c: usize,
     items: &[It],
@@ -402,32 +461,17 @@ pub(crate) fn eval_rel(
     }
     let keys: Vec<((usize, u32, u8), Vec<usize>)> = keys.into_iter().collect();
     let max_d = pages.iter().map(|p| p.d as usize).max().unwrap_or(0);
-    let eqs: Vec<Vec<FEE>> = (0..=max_d)
-        .map(|d| multilinear::eq::eq_evals(&r[n - d..]))
-        .collect();
+    let eqs = eq_suffixes(r, max_d);
     let half = n / 2;
-    let hi_tab = multilinear::eq::eq_evals(&r[..half]);
-    let tops: Vec<Vec<FEE>> = (0..=n)
-        .map(|s| {
-            let h = n - s;
-            if h == 0 {
-                vec![FEE::one()]
-            } else if h <= half {
-                multilinear::eq::eq_evals(&r[..h])
-            } else {
-                multilinear::eq::eq_evals(&r[half..h])
-            }
-        })
-        .collect();
+    let (high, low) = (eq_prefixes(&r[..half]), eq_prefixes(&r[half..]));
     let top_of = |s: usize, idx: u64| -> FEE {
         let h = n - s;
-        if h == 0 {
-            FEE::one()
-        } else if h <= half {
-            tops[s][idx as usize]
+        if h <= half {
+            high[h][idx as usize]
         } else {
             let lo_bits = h - half;
-            &hi_tab[(idx >> lo_bits) as usize] * &tops[s][(idx & ((1u64 << lo_bits) - 1)) as usize]
+            &high[half][(idx >> lo_bits) as usize]
+                * &low[lo_bits][(idx & ((1u64 << lo_bits) - 1)) as usize]
         }
     };
     ph[0] += t0.elapsed().as_nanos() as f64;
@@ -457,18 +501,19 @@ pub(crate) fn eval_rel(
         let fold = reds[*ti].dfold;
         let mut a = FEE::zero();
         let mut bsum = FEE::zero();
-        let mut acc = vec![FEE::zero(); rp.len()];
-        let mut accd = vec![FEE::zero(); dp.len()];
+        let (lanes, dlanes) = (lane_ends(rp), lane_ends(dp));
+        let mut acc = vec![FEE::zero(); lanes.len()];
+        let mut accd = vec![FEE::zero(); dlanes.len()];
         for &pi in pis {
             let p = &pages[pi];
             let (k, d) = (p.k as usize, p.d as usize);
             let h = n - k - d;
             let top = top_of(k + d, p.offset >> (k + d));
             let it = &items[p.e as usize];
-            for (slot, (x, _, _)) in acc.iter_mut().zip(rp) {
+            for (slot, (x, _)) in acc.iter_mut().zip(&lanes) {
                 *slot += &FE::from(it.red[*x as usize]) * &top;
             }
-            work += rp.len();
+            work += lanes.len();
             a += top;
             if k == 0 && p.q0 == 0 {
                 continue;
@@ -484,22 +529,18 @@ pub(crate) fn eval_rel(
             if fold {
                 bsum += ti;
             } else {
-                for (slot, (l, _, _)) in accd.iter_mut().zip(dp) {
+                for (slot, (l, _)) in accd.iter_mut().zip(&dlanes) {
                     *slot += &fe_i64(it.delta[*l as usize]) * &ti;
                 }
-                work += dp.len();
+                work += dlanes.len();
             }
         }
         for col in 0..w {
             out[col] += &s0[col] * &a;
             out[col] += &d0[col] * &bsum;
         }
-        for ((_, col, s), v) in rp.iter().zip(&acc) {
-            out[*col as usize] += s * v;
-        }
-        for ((_, col, s), v) in dp.iter().zip(&accd) {
-            out[*col as usize] += s * v;
-        }
+        add_lanes(&mut out, rp, &lanes, &acc);
+        add_lanes(&mut out, dp, &dlanes, &accd);
     }
     ph[2] += t2.elapsed().as_nanos() as f64;
     (out, work)
@@ -2253,6 +2294,65 @@ pub(crate) mod tests {
             per: it.per,
             kinds: it.kinds.clone(),
             red: it.red.clone(),
+        }
+    }
+
+    fn random_point(n: usize, g: &mut Rng) -> Vec<FEE> {
+        (0..n)
+            .map(|_| FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())]))
+            .collect()
+    }
+
+    /// The nested point tables are the tables built for each size on its own.
+    #[test]
+    fn the_nested_point_tables_are_the_single_ones() {
+        let g = &mut Rng::new(0xE9);
+        for n in 0..=10usize {
+            let r = random_point(n, g);
+            for (h, t) in eq_prefixes(&r).iter().enumerate() {
+                assert_eq!(
+                    *t,
+                    multilinear::eq::eq_evals(&r[..h]),
+                    "{n} variables, first {h}"
+                );
+            }
+            for max in 0..=n {
+                let ts = eq_suffixes(&r, max);
+                assert_eq!(ts.len(), max + 1);
+                for (d, t) in ts.iter().enumerate() {
+                    let want = multilinear::eq::eq_evals(&r[n - d..]);
+                    assert_eq!(*t, want, "{n} variables, last {d} of {max}");
+                }
+            }
+        }
+    }
+
+    /// One product a lane gives the columns that one product a (lane, column) pair gives.
+    #[test]
+    fn the_lanes_sums_are_the_pairs_sums() {
+        let g = &mut Rng::new(0x1A);
+        for case in 0..200u64 {
+            let (w, nl) = (1 + g.below(12) as usize, 1 + g.below(9) as usize);
+            let mut pairs: Vec<(u32, u32, FEE)> = Vec::new();
+            for l in 0..nl as u32 {
+                for col in 0..w as u32 {
+                    if g.below(3) == 0 {
+                        pairs.push((l, col, random_point(1, g)[0]));
+                    }
+                }
+            }
+            let value: Vec<FEE> = random_point(nl, g);
+            let ends = lane_ends(&pairs);
+            assert!(ends.windows(2).all(|e| e[0].0 < e[1].0 && e[0].1 < e[1].1));
+            assert_eq!(ends.last().map_or(0, |e| e.1 as usize), pairs.len());
+            let acc: Vec<FEE> = ends.iter().map(|e| value[e.0 as usize]).collect();
+            let mut out = random_point(w, g);
+            let mut want = out.clone();
+            add_lanes(&mut out, &pairs, &ends, &acc);
+            for (l, col, s) in &pairs {
+                want[*col as usize] += s * &value[*l as usize];
+            }
+            assert_eq!(out, want, "case {case}");
         }
     }
 
