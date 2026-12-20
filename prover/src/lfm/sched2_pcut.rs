@@ -652,7 +652,7 @@ mod tests {
         // Without a hint key a hint span is glue.
         assert_eq!(live_cut(12, &leaves, &marks, &lib, None).unwrap().len(), 2);
         let refused = |r: Result<Vec<V3Call>, String>, what: &str| {
-            let e = r.err().expect("refused");
+            let e = r.expect_err("refused");
             assert!(e.contains(what), "{e}");
         };
         refused(
