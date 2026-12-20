@@ -2259,7 +2259,8 @@ fn check_range_compression(
             let (words, state) = tight_public_words(&plan, &digests);
             let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
             lap.stamp("range decode final proof");
-            verify_wlfm(&final_artifacts, &proof, &proof.public_words).map_err(range_refusal)?;
+            verify_wlfm(&final_artifacts, &proof, &proof.public_words)
+                .map_err(|error| format!("the range wrap does not verify: {error}"))?;
             lap.stamp("range check final proof");
             if !top_claims(&plan, &proof.public_words[..plan.top_layout().total()]) {
                 return Err("the range wrap does not claim this block".into());
@@ -2281,7 +2282,8 @@ fn check_range_compression(
                 let (words, state) = tight_public_words(&plan, &digests);
                 let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;
                 lap.stamp("range decode final proof");
-                verify_wlfm(&artifacts, &proof, &proof.public_words).map_err(range_refusal)?;
+                verify_wlfm(&artifacts, &proof, &proof.public_words)
+                    .map_err(|error| format!("the range wrap does not verify: {error}"))?;
                 lap.stamp("range check final proof");
                 if !top_claims(&plan, &proof.public_words[..plan.top_layout().total()]) {
                     return Err("the range wrap does not claim this block".into());
@@ -5531,7 +5533,8 @@ fn check_w_range(
     let (words, state) = tight_public_words(plan, &digests);
     let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
     lap.stamp("range decode final proof");
-    verify_wlfm(&final_artifacts, &proof, &proof.public_words).map_err(range_refusal)?;
+    verify_wlfm(&final_artifacts, &proof, &proof.public_words)
+        .map_err(|error| format!("the range wrap does not verify: {error}"))?;
     lap.stamp("range check final proof");
     if !top_claims(plan, &proof.public_words[..plan.top_layout().total()]) {
         return Err("the range wrap does not claim this block".into());
@@ -5539,11 +5542,6 @@ fn check_w_range(
     lap.stamp("range check claims");
     plan.keep_verified_roots();
     Ok(())
-}
-
-/// The last proof of a range file is refused.
-fn range_refusal(why: String) -> String {
-    super::release_files::last_proof_refusal(format!("the range wrap does not verify: {why}"))
 }
 
 /// Design W: a wrap's execution streamed over its leaf's arena pieces beside the leaf's prove,

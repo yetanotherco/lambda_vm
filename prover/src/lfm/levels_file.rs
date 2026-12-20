@@ -495,6 +495,7 @@ impl BlockLevelsFile {
             compression,
             key,
         )
+        .map_err(super::release_files::last_proof_refusal)
     }
 
     /// Verify the ethrex statement and the proof under the trusted guest ELF:

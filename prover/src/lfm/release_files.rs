@@ -41,7 +41,7 @@ pub fn bundle_name() -> Option<&'static str> {
     None
 }
 
-/// The words of the last proof's refusal `why`. Level 1's program depends on the bundle, so a file
+/// The words of a verify's refusal `why`. Level 1's program depends on the bundle, so a file
 /// made with another one than the key pins is refused as a wrong proof is: at the last proof's
 /// layer relation, the first check that reads the program. Under a key that pins a bundle, both
 /// causes and the pinned bundle's name are added there. Only words: the verdict is the caller's,
