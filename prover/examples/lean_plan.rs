@@ -506,6 +506,61 @@ fn main() {
             std::fs::write(&args[7], &out).expect("writes");
             println!("TIERTAMPER {} -> {} bytes", args[6], out.len());
         }
+        Some("tierrebuild") => {
+            // `lean_plan tierrebuild <verifier key> <elf> <proof> <compression> <tier file> <out dir>
+            // <i/n> [W list]`: every entry of index i mod n of a tier file (one card's, a range file,
+            // or design W's range file with its W list) rebuilt under this build's chain rule from its
+            // key, anchored on the proof's statement (any version): <out dir>/e<index>.tiers each
+            // (kept when it exists). Only the last level may move.
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the verifier key reads"),
+            )
+            .expect("a verifier key");
+            let elf = std::fs::read(&args[3]).expect("the ELF reads");
+            let st = lean_plan::statement_of_published(
+                &std::fs::read(&args[4]).expect("the proof reads"),
+            )
+            .expect("a statement");
+            let code: u8 = args[5].parse().expect("a compression code");
+            let file = std::fs::read(&args[6]).expect("the tier file reads");
+            let dir = std::path::Path::new(&args[7]);
+            std::fs::create_dir_all(dir).expect("the out dir");
+            let (i, n) = args[8].split_once('/').expect("i/n");
+            let (i, n): (usize, usize) = (i.parse().expect("i"), n.parse().expect("n"));
+            let w_list = args
+                .get(9)
+                .map(|p| std::fs::read(p).expect("the W list reads"));
+            let mut builder = lean_plan::TierBuilder::new(code).expect("a tier builder");
+            let entries = builder.seed(&file).expect("the tier file");
+            builder
+                .anchor_on(&elf, st.view(), &vk)
+                .expect("the anchor's plan");
+            let mut failed = 0usize;
+            for index in (i..entries).step_by(n.max(1)) {
+                let path = dir.join(format!("e{index}.tiers"));
+                if path.exists() {
+                    continue;
+                }
+                let t = std::time::Instant::now();
+                match builder.rebuild_entry(&file, index, w_list.as_deref()) {
+                    Ok((line, out)) => {
+                        let tmp = dir.join(format!("e{index}.tmp"));
+                        std::fs::write(&tmp, &out).expect("writes");
+                        std::fs::rename(&tmp, &path).expect("renames");
+                        println!(
+                            "TIERREBUILD {index} {line} s {:.1}",
+                            t.elapsed().as_secs_f64()
+                        );
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        println!("TIERREBUILD {index} ERROR {e}");
+                    }
+                }
+            }
+            println!("SUMMARY tierrebuild shard {i}/{n} of {entries} entries, failed {failed}");
+            std::process::exit(i32::from(failed != 0));
+        }
         Some("keypin") => {
             // `lean_plan keypin <key in> <tier file> <key out>`: the verifier key pinning the tier
             // file (design B change U, a version-4 key; a macro pin is kept).

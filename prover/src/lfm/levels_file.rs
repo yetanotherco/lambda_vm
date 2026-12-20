@@ -565,27 +565,70 @@ mod tests {
         // rule names would be refused only as an unknown version, if at all.
         let tiers = "canonical tier rule";
         let change_u = "design B change U";
+        let recut = "before its last level's tables were recut";
         let (own, others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             let glue = "before the K / C groups' closed items";
-            (23, &[(14, tiers), (15, change_u), (21, order), (22, glue)])
+            (
+                28,
+                &[
+                    (14, tiers),
+                    (15, change_u),
+                    (21, recut),
+                    (22, glue),
+                    (23, recut),
+                    (27, order),
+                ],
+            )
         } else if cfg!(feature = "tier-key") {
             let order = "paged in page order version 3";
             let glue = "before the K / C groups' closed items";
-            (21, &[(14, tiers), (15, change_u), (22, glue), (23, order)])
+            (
+                27,
+                &[
+                    (14, tiers),
+                    (15, change_u),
+                    (21, recut),
+                    (22, glue),
+                    (23, recut),
+                    (28, order),
+                ],
+            )
         } else if cfg!(feature = "canon-tiers") {
-            (15, &[(14, tiers), (21, change_u)])
+            (15, &[(14, tiers), (21, recut), (27, change_u)])
         } else {
             (14, &[(15, tiers)])
         };
         let (range_own, range_others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
-            (0x99, &[(0x88, tiers), (0x89, change_u), (0x95, order)])
+            (
+                0x9e,
+                &[
+                    (0x88, tiers),
+                    (0x89, change_u),
+                    (0x95, recut),
+                    (0x98, recut),
+                    (0x99, recut),
+                    (0x9a, recut),
+                    (0x9b, order),
+                ],
+            )
         } else if cfg!(feature = "tier-key") {
             let order = "paged in page order version 3";
-            (0x95, &[(0x88, tiers), (0x89, change_u), (0x99, order)])
+            (
+                0x9b,
+                &[
+                    (0x88, tiers),
+                    (0x89, change_u),
+                    (0x95, recut),
+                    (0x98, recut),
+                    (0x99, recut),
+                    (0x9a, recut),
+                    (0x9e, order),
+                ],
+            )
         } else if cfg!(feature = "canon-tiers") {
-            (0x89, &[(0x88, tiers), (0x95, change_u)])
+            (0x89, &[(0x88, tiers), (0x95, recut), (0x9b, change_u)])
         } else {
             (0x88, &[(0x89, tiers)])
         };

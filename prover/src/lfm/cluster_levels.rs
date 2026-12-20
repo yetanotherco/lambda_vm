@@ -1544,6 +1544,26 @@ fn range_tier_words(plan: &WhirBlockPlan, leaves: usize, index: usize) -> usize 
         + (DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS) * (leaves + usize::from(index > 2))
 }
 
+/// ★ The release: the chain above the range join of entry `old`'s tier (a range tier file's, its
+/// chunks stated) over `leaves` leaves, held to that entry ([`levels::holds_old_last`]) and built as the range verifier's tier build does it from a
+/// published file ([`range_tier_built`]): the levels above the join are a function of its tier and
+/// its word count. `plan` (any statement's) gives the round form and the word layout.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn range_tier_entry_of_shape(
+    plan: &WhirBlockPlan,
+    old: &super::designb_tier::TierEntry,
+    leaves: usize,
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierEntry, String> {
+    let (stop, last) = (compression.stop(), compression.last());
+    let build = levels::stated_level(plan, &old.l1, (stop, 2), last)?;
+    if build.artifacts.prep != WlfmPrep::Digested {
+        return Err("the range join is the last level: no tier chain above it".into());
+    }
+    let child = range_wrap_child(plan, &build.artifacts, range_tier_words(plan, leaves, 2));
+    levels::tier_chain_from(plan, child, 2, false, stop, last, Some(old))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prove_range_wrap(
     plan: &WhirBlockPlan,
@@ -2159,7 +2179,7 @@ fn check_range_compression(
                 let tier = super::designb_tier::level1_tier(&artifacts);
                 let entry = if chain {
                     Some(levels::tier_chain_from(
-                        &plan, join_child, 2, false, stop, last,
+                        &plan, join_child, 2, false, stop, last, None,
                     )?)
                 } else {
                     None
@@ -3298,7 +3318,7 @@ pub(crate) fn range_join_ceiling(
         return Ok((tier, None));
     }
     let child = range_wrap_child(&plan, &build.artifacts, range_tier_words(&plan, leaves, 2));
-    let entry = levels::tier_chain_from(&plan, child, 2, false, stop, last)?;
+    let entry = levels::tier_chain_from(&plan, child, 2, false, stop, last, None)?;
     if entry.l1 != tier {
         return Err("the ceiling chain's join tier is not the shape's".into());
     }
@@ -4329,7 +4349,7 @@ impl WList {
     /// The list's rule: the tier rule of a wrap's chain (a three-level stop, so level 2 is never
     /// the last) and the W words.
     pub(crate) fn rule() -> Vec<u8> {
-        let mut rule = super::designb_tier::TierFile::rule(
+        let mut rule = super::designb_tier::TierFile::base_rule(
             LevelStop::Levels(3),
             ProofCompression::Four.last(),
         );
@@ -5317,12 +5337,13 @@ pub(crate) fn w_release_anchor(
 
 /// Design W's range tier file entry over the wraps `wraps` (leaf order; their list `list`): the
 /// join of catalog legs and the levels above it built on the host as the prover's, keyed by the
-/// wraps' shapes.
+/// wraps' shapes. With `old`, a rebuild of that entry: its last level is held to it.
 pub(crate) fn w_release_join(
     bits: &WPlanBits,
     wraps: &[WlfmArtifacts],
     list: &WList,
     compression: ProofCompression,
+    old: Option<&super::designb_tier::TierEntry>,
 ) -> Result<super::designb_tier::TierEntry, String> {
     let (stop, last) = (compression.stop(), compression.last());
     let children: Vec<WlfmChild> = wraps.iter().map(|a| w_wrap_child(bits, a)).collect();
@@ -5340,6 +5361,14 @@ pub(crate) fn w_release_join(
     );
     let mut upper_ids = vec![join.build.artifacts.program_id];
     let mut top = join.build.artifacts.without_columns();
+    let holds_old = |program: &LfmProgram, index, kind| {
+        old.map_or(Ok(()), |old| {
+            levels::holds_old_last(program, bits.rounds, (stop, index), last, kind, old)
+        })
+    };
+    if top.prep != WlfmPrep::Closing {
+        holds_old(&join.program, 3, levels::ChainKind::TierClosing)?;
+    }
     drop(join);
     let mut levels_n = 3u8;
     if top.prep == WlfmPrep::Closing {
@@ -5355,6 +5384,8 @@ pub(crate) fn w_release_join(
             "W RELEASE level 4: {}",
             levels::chain_census(&level.build.artifacts)?
         );
+        let kind = levels::ChainKind::after(&child.artifacts);
+        holds_old(&level.program, 4, kind)?;
         upper_ids.push(level.build.artifacts.program_id);
         top = level.build.artifacts.without_columns();
         levels_n = 4;
@@ -5376,6 +5407,48 @@ pub(crate) fn w_release_join(
             .flat_map(|s| s.roots.iter().copied())
             .collect(),
     })
+}
+
+/// ★ The release: design W's range entry `old` rebuilt from its key (a pair of wrap shapes) and the
+/// W list `list` alone, and held to it ([`levels::holds_old_last`]): each wrap's artifacts from its list entry's stated shape and closing roots,
+/// one wrap standing for its shape, as [`super::lean_plan::w_range_tier_build`] takes them. The
+/// join above them is closing, so no shape of it is stated: it is built, and only the last level
+/// of the chain is recut.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn w_range_entry_of_list(
+    bits: &WPlanBits,
+    old: &super::designb_tier::TierEntry,
+    list: &WList,
+    leaves: usize,
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierEntry, String> {
+    let mut shapes: Vec<&super::designb_tier::TierEntry> = Vec::new();
+    for e in list.entries() {
+        if !shapes.iter().any(|s| s.last == e.last) {
+            shapes.push(e);
+        }
+    }
+    if leaves != 2 {
+        return Err(format!("a W range entry is a pair of wraps, not {leaves}"));
+    }
+    let (a, b) = shapes
+        .iter()
+        .flat_map(|a| shapes.iter().map(move |b| (*a, *b)))
+        .find(|(a, b)| w_pair_key(&[a.last.clone(), b.last.clone()]) == old.l1)
+        .ok_or("no pair of the W list's wraps has the entry's key")?;
+    let wraps = [a, b]
+        .into_iter()
+        .map(|e| {
+            WList::check_entry(e)?;
+            levels::tier_closing_artifacts(
+                &e.last,
+                e.last_roots.clone(),
+                ProofCompression::Four.last(),
+                2,
+            )
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    w_release_join(bits, &wraps, list, compression, Some(old))
 }
 
 /// Design W's verifier after the leaves: each leaf's identity after the leaves' digests (as the

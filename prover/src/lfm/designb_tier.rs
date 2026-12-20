@@ -155,6 +155,107 @@ impl TierEntry {
     }
 }
 
+/// The recut last level's full round chunk, 2^18 rows ([`recut_lean`]).
+const RECUT_ROUND_LOG: u32 = 18;
+
+/// The body bound from which a last level is recut ([`last_recut`]): the 300 KiB file line less
+/// 7,200 bytes for the block's statement, the header and level 1's points.
+const RECUT_BODY_LINE: usize = 300 * 1024 - 7_200;
+
+/// ★ The recut of a last level's lean tables: the heads in one table and the selects in one, each
+/// its chunks' rows padded to a power of two, and the rounds in full 2^18 chunks and one remainder
+/// padded to its own. Every row a chunk held has its place; the rows added are padding, under the
+/// same constraints as any chunk's (`MU` 0, so no bus send). Fewer tables carry fewer factor
+/// evaluations and shorter grand products.
+fn recut_lean(b3l: &super::b3l_tables::B3lShape) -> super::b3l_tables::B3lShape {
+    let full = 1usize << RECUT_ROUND_LOG;
+    let rows = |l: &[usize]| l.iter().sum::<usize>();
+    let one = |l: &[usize]| match rows(l) {
+        0 => Vec::new(),
+        n => vec![n.next_power_of_two()],
+    };
+    let rounds = rows(&b3l.rounds);
+    let mut out = b3l.clone();
+    out.rounds = vec![full; rounds / full];
+    if !rounds.is_multiple_of(full) {
+        out.rounds.push((rounds % full).next_power_of_two());
+    }
+    out.heads = one(&b3l.heads);
+    out.muxes = one(&b3l.muxes);
+    out
+}
+
+/// The body bound and main polynomials of a host-verified last level (level `index`) of these
+/// tables under `last`, from the shape alone; an error where the format cannot prove that shape
+/// (a table past its cut, a fixed prefix of two polynomials).
+fn last_price(
+    lfm: &[Vec<usize>],
+    b3l: super::b3l_tables::B3lShape,
+    last: super::last_level::LastLevel,
+    index: usize,
+    rounds: Option<u8>,
+) -> Result<(usize, usize), String> {
+    let levers =
+        super::levels::levers_bound(last, super::levels::ChainKind::TierClosing, index, true);
+    // The root is no part of the shape.
+    let a = super::wlfm::closing_artifacts_from_shape(
+        lfm.to_vec(),
+        b3l,
+        last.rate,
+        levers,
+        rounds,
+        vec![[0; std::mem::size_of::<Commitment>()]],
+    )?;
+    let body =
+        super::wire::tight_bytes_max(&super::wire::TightShape::of(&a)?, ID_WORDS, None)?.total();
+    let stacked = a.stacked_shapes(&a.airs())?;
+    let polys = stark::multilinear_table::global_layout(&stacked, a.config.format.stack)
+        .map_err(|e| format!("the last level's layout: {e:?}"))?
+        .num_polys();
+    Ok((body, polys))
+}
+
+/// ★ The recut lean shape ([`recut_lean`]) of a tier chain's last level (level `index`, tables
+/// `lfm` and `b3l`), or `None` where it stays as it is: its body bound is under
+/// [`RECUT_BODY_LINE`], it is recut already, or the recut shape cannot be proved in the main
+/// polynomials it has. A pure function of the shape and verifier constants. The prover's chain
+/// driver and the tier builder cut the level by it ([`super::levels::prepare_as_level_bound`]),
+/// after the stop decision, and the verifier refuses an entry it would still recut
+/// ([`super::levels::tier_last_artifacts`]).
+pub(crate) fn last_recut(
+    lfm: &[Vec<usize>],
+    b3l: &super::b3l_tables::B3lShape,
+    last: super::last_level::LastLevel,
+    index: usize,
+    rounds: Option<u8>,
+) -> Option<super::b3l_tables::B3lShape> {
+    if !TIER_KEY || TIER_LAST_EVALUATED {
+        return None;
+    }
+    recut_from(RECUT_BODY_LINE, lfm, b3l, last, index, rounds)
+}
+
+/// [`last_recut`] with the body line `line`.
+fn recut_from(
+    line: usize,
+    lfm: &[Vec<usize>],
+    b3l: &super::b3l_tables::B3lShape,
+    last: super::last_level::LastLevel,
+    index: usize,
+    rounds: Option<u8>,
+) -> Option<super::b3l_tables::B3lShape> {
+    let recut = recut_lean(b3l);
+    if recut == *b3l {
+        return None;
+    }
+    let (body, polys) = last_price(lfm, b3l.clone(), last, index, rounds).ok()?;
+    if body < line {
+        return None;
+    }
+    let (_, recut_polys) = last_price(lfm, recut.clone(), last, index, rounds).ok()?;
+    (recut_polys <= polys).then_some(recut)
+}
+
 /// The tier file's magic and version.
 const MAGIC: &[u8; 8] = b"DBTIER01";
 /// ★ Design B change U on two cards: the RANGE tier file's magic. Its entries are keyed by the
@@ -183,6 +284,43 @@ impl TierFile {
     /// file must state (review: the tier fixes level 1's shape only; the compression, the stop,
     /// the final levers and the lean-tail policy are the file's).
     pub fn rule(stop: super::levels::LevelStop, last: super::last_level::LastLevel) -> Vec<u8> {
+        let mut rule = Self::base_rule(stop, last);
+        rule.extend_from_slice(Self::recut_words().as_bytes());
+        rule
+    }
+
+    /// The last level's recut as the rule states it.
+    fn recut_words() -> String {
+        if TIER_LAST_EVALUATED {
+            return String::new();
+        }
+        format!(
+            " | last level recut v1: heads and selects one table each, rounds in \
+             2^{RECUT_ROUND_LOG} chunks and one rounded remainder, where its body is bounded at \
+             {RECUT_BODY_LINE} bytes or more"
+        )
+    }
+
+    /// The release tools' test that a file of rule `old` states this build's chain rule `rule`,
+    /// with or without the last level's recut: the only difference a rebuild of its last levels
+    /// may have ([`super::lean_plan::TierBuilder::rebuild_entry`]). Never a verifier's: it holds
+    /// a file to the whole rule.
+    #[cfg(not(feature = "blake2b-320"))]
+    pub(crate) fn is_rule_or_before_recut(old: &[u8], rule: &[u8]) -> bool {
+        let words = Self::recut_words();
+        let before = rule
+            .windows(words.len().max(1))
+            .position(|w| w == words.as_bytes())
+            .map(|i| [&rule[..i], &rule[i + words.len()..]].concat());
+        old == rule || before.is_some_and(|b| old == b)
+    }
+
+    /// [`Self::rule`] before the last level's recut: the rule of a file whose entries state no
+    /// last level (design W's leaf list, each entry one closing wrap).
+    pub(crate) fn base_rule(
+        stop: super::levels::LevelStop,
+        last: super::last_level::LastLevel,
+    ) -> Vec<u8> {
         let tiers = super::wlfm::canon_tiers::rule_digest();
         format!(
             "design B tier chain v1 | stop {stop:?} | last {last:?} | levers {:?} | canon {} | \
@@ -712,6 +850,130 @@ mod tests {
         assert!(TierFile::new_at(3, b"r".to_vec(), Vec::new()).is_err());
     }
 
+    /// A lean shape of these round, head and select chunks.
+    // The BLAKE2b suites' shape has two more fields (empty here).
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    fn lean(
+        rounds: &[usize],
+        heads: &[usize],
+        muxes: &[usize],
+    ) -> crate::lfm::b3l_tables::B3lShape {
+        crate::lfm::b3l_tables::B3lShape {
+            rounds: rounds.to_vec(),
+            heads: heads.to_vec(),
+            muxes: muxes.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// The recut holds every row the chunks held, in one head table, one select table and round
+    /// chunks of at most 2^18 rows, and a recut shape is left as it is.
+    #[test]
+    fn the_recut_holds_every_row_in_fewer_tables() {
+        let k = 1024usize;
+        for (from, to) in [
+            (
+                lean(
+                    &[128 * k, 128 * k],
+                    &[16 * k, 8 * k, 4 * k, 2 * k],
+                    &[32 * k, 8 * k, 4 * k, 256],
+                ),
+                lean(&[256 * k], &[32 * k], &[64 * k]),
+            ),
+            (
+                lean(
+                    &[128 * k, 64 * k, 32 * k, 8 * k],
+                    &[32 * k, 4 * k],
+                    &[32 * k, 16 * k],
+                ),
+                lean(&[256 * k], &[64 * k], &[64 * k]),
+            ),
+            (
+                lean(&[256 * k, 128 * k], &[32 * k, 16 * k], &[64 * k]),
+                lean(&[256 * k, 128 * k], &[64 * k], &[64 * k]),
+            ),
+            // A chunk over 2^18 rows is cut, and a family with no rows keeps no table.
+            (
+                lean(&[512 * k, 4 * k], &[128 * k], &[]),
+                lean(&[256 * k, 256 * k, 4 * k], &[128 * k], &[]),
+            ),
+        ] {
+            let got = recut_lean(&from);
+            assert_eq!(got, to);
+            assert_eq!(recut_lean(&got), got);
+            for (a, b) in [
+                (&from.rounds, &got.rounds),
+                (&from.heads, &got.heads),
+                (&from.muxes, &got.muxes),
+            ] {
+                assert!(a.iter().sum::<usize>() <= b.iter().sum::<usize>());
+            }
+        }
+    }
+
+    /// ★ Which last levels are recut: one whose body bound reaches the line and no other, never a
+    /// recut one, and never one the recut would push past the polynomials the format opens (the
+    /// W join whose fixed prefix would take a second one).
+    #[test]
+    fn a_last_level_is_recut_at_the_line_and_only_where_the_format_proves_it() {
+        use crate::lfm::last_level::ProofCompression;
+        let k = 1024usize;
+        let lfm = |rows: [usize; 9]| rows.map(|n| vec![n]).to_vec();
+        let one_card = lfm([
+            512,
+            128 * k,
+            256 * k,
+            32 * k,
+            32 * k,
+            64 * k,
+            128 * k,
+            64,
+            64 * k,
+        ]);
+        let cut = lean(
+            &[128 * k, 128 * k],
+            &[16 * k, 8 * k, 4 * k, 2 * k],
+            &[32 * k, 8 * k, 4 * k, 256],
+        );
+        let four = ProofCompression::Four.last();
+        let at = |line: usize, shape: &crate::lfm::b3l_tables::B3lShape| {
+            recut_from(line, &one_card, shape, four, 3, Some(3))
+        };
+        let body = last_price(&one_card, cut.clone(), four, 3, Some(3))
+            .expect("the released shape")
+            .0;
+        assert_eq!(at(body, &cut), Some(recut_lean(&cut)));
+        assert_eq!(at(body + 1, &cut), None);
+        assert_eq!(at(0, &recut_lean(&cut)), None);
+        let recut_body = last_price(&one_card, recut_lean(&cut), four, 3, Some(3))
+            .expect("the recut shape")
+            .0;
+        assert!(recut_body < body, "{recut_body} >= {body}");
+        let w_join = lfm([
+            512,
+            256 * k,
+            1024 * k,
+            128 * k,
+            64 * k,
+            256 * k,
+            256 * k,
+            128,
+            64 * k,
+        ]);
+        let wide = lean(
+            &[256 * k, 128 * k, 64 * k, 32 * k],
+            &[64 * k, 16 * k, 4 * k],
+            &[64 * k, 32 * k, 16 * k, 2 * k],
+        );
+        let three = ProofCompression::Three.last();
+        assert!(last_price(&w_join, wide.clone(), three, 3, Some(3)).is_ok());
+        assert!(last_price(&w_join, recut_lean(&wide), three, 3, Some(3)).is_err());
+        assert_eq!(recut_from(0, &w_join, &wide, three, 3, Some(3)), None);
+    }
+
     /// A range leaf's last-level format is no published profile's (the range leaf test).
     /// The prover's rule check: a one-card file built under compression 4 is refused under
     /// compression 3 (design W's release), in the verifier's words, and taken under its own.
@@ -721,6 +983,27 @@ mod tests {
         let (c3, c4) = (ProofCompression::Three, ProofCompression::Four);
         let f4 = TierFile::new(TierFile::rule(c4.stop(), c4.last()), vec![entry(16)]).unwrap();
         assert!(f4.check_rule(c4.stop(), c4.last()).is_ok());
+        // A rebuild of the last levels reads a file of this rule or of the rule before the recut
+        // (a one-card and a range file's), and of no other compression or leaf count.
+        let range = |c: ProofCompression, n| TierFile::range_rule(c.stop(), c.last(), n);
+        let of_two = String::from_utf8(range(c4, 2)).unwrap();
+        let before = of_two.replace(&TierFile::recut_words(), "").into_bytes();
+        let one_before = TierFile::base_rule(c4.stop(), c4.last());
+        assert!(TierFile::is_rule_or_before_recut(&one_before, &f4.rule));
+        for old in [&before, &range(c4, 2)] {
+            assert!(TierFile::is_rule_or_before_recut(old, &range(c4, 2)));
+            for other in [range(c3, 2), range(c4, 3), f4.rule.clone()] {
+                assert!(!TierFile::is_rule_or_before_recut(old, &other));
+            }
+        }
+        // The rule the key pins states the last level's recut: its chunk and its line.
+        let rule = String::from_utf8(f4.rule.clone()).unwrap();
+        for word in [
+            format!("in 2^{RECUT_ROUND_LOG} chunks"),
+            format!("bounded at {RECUT_BODY_LINE} bytes"),
+        ] {
+            assert_eq!(rule.contains(&word), !TIER_LAST_EVALUATED, "{rule}");
+        }
         let e = f4.check_rule(c3.stop(), c3.last()).unwrap_err();
         assert!(e.contains("another chain rule"), "{e}");
         let f3 = TierFile::new(TierFile::rule(c3.stop(), c3.last()), vec![entry(16)]).unwrap();

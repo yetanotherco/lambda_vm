@@ -262,6 +262,50 @@ pub(crate) fn record_mode(rows: &ProgramRows, config: String, m: Mode) {
     CHOSEN.notify_all();
 }
 
+/// The configuration a recut last level's shape is published under, beside the level's own.
+fn recut_config(config: &str) -> String {
+    format!("{config} | last recut")
+}
+
+/// Publishes a level that ends its chain with its tables recut
+/// ([`crate::lfm::designb_tier::last_recut`]): its tier `m` under `config`, which the stop
+/// decision reads, and the recut shape `recut`, which the level is proved at. Both under one
+/// lock, the recut one last, so a fill on another thread (which takes the latest choice for the
+/// rows, [`mode`]) never cuts at the shape before the recut.
+pub(crate) fn record_recut(rows: &ProgramRows, config: &str, m: Mode, recut: Mode) {
+    let seq = CHOICE_SEQ.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+    let mut g = CHOICE.lock().expect("choice");
+    let by = g.entry(key(rows)).or_default();
+    by.insert(config.to_string(), (m, seq));
+    by.insert(recut_config(config), (recut, seq + 1));
+    drop(g);
+    CHOSEN.notify_all();
+}
+
+/// Whether the level bound on this thread ([`bind_config`]) was published with a recut
+/// ([`record_recut`]).
+pub(crate) fn has_recut() -> bool {
+    LEVEL_CONFIG.with(|c| {
+        c.borrow().as_ref().is_some_and(|(k, config)| {
+            CHOICE
+                .lock()
+                .expect("choice")
+                .get(k)
+                .is_some_and(|by| by.contains_key(&recut_config(config)))
+        })
+    })
+}
+
+/// After the stop decision: this thread's shape reads of the level take its recut shape until the
+/// level's guard drops.
+pub(crate) fn bind_recut() {
+    LEVEL_CONFIG.with(|c| {
+        if let Some((_, config)) = c.borrow_mut().as_mut() {
+            *config = recut_config(config);
+        }
+    });
+}
+
 /// Tests only: forget the choice for `rows` (as a fresh process has none).
 #[cfg(all(test, feature = "canon-tiers"))]
 pub(crate) fn forget(rows: &ProgramRows) {
@@ -796,6 +840,99 @@ mod tests {
         assert!(matches!(mode(&rows), Mode::Tier(3)));
         assert_eq!(chosen(&rows, "c"), Some(3));
         assert_eq!(chosen(&rows, "d"), None);
+    }
+
+    /// ★ A stated shape that holds fewer rows than the program has in any one family is refused
+    /// by name, never cut short; the shape the rows are cut to is taken as it is.
+    #[cfg(feature = "canon-tiers")]
+    #[test]
+    fn a_stated_family_short_of_the_programs_rows_is_refused() {
+        use super::super::{ChipCuts, chunks_under};
+        let mut real = [0usize; NUM_CHIPS];
+        for c in [
+            chip::CONST,
+            chip::BALU,
+            chip::XALU,
+            chip::SELECT,
+            chip::BITDEC,
+            chip::LANES,
+            chip::HINT,
+            chip::PUBLIC,
+            chip::B3L,
+            chip::MUX,
+            chip::CAP,
+            chip::CAP_READ,
+        ] {
+            real[c] = 3_000;
+        }
+        let rows = ProgramRows {
+            real,
+            width: [1; NUM_CHIPS],
+            greedy_lean_tail: false,
+            lean_tail: None,
+        };
+        let (lfm, b3l) = chunks_under(Mode::Natural, &rows, &ChipCuts::NONE).expect("the cut");
+        let under = |lfm: &[Vec<usize>], b3l: &B3lShape| {
+            let (lfm, b3l) = (lfm.to_vec(), b3l.clone());
+            let m = Mode::Stated(register_stated(Stated { lfm, b3l }));
+            chunks_under(m, &rows, &ChipCuts::NONE)
+        };
+        assert_eq!(under(&lfm, &b3l), Ok((lfm.clone(), b3l.clone())));
+        // Each family in turn in one table too small for its rows.
+        let short = |l: &[usize]| vec![l.iter().sum::<usize>().next_power_of_two() / 4];
+        for k in 0..lfm.len() - 1 {
+            let mut lfm = lfm.clone();
+            lfm[k] = short(&lfm[k]);
+            let e = under(&lfm, &b3l).expect_err("a short LFM group");
+            assert!(e.starts_with(&format!("LFM group {k}:")), "{e}");
+        }
+        for k in 0..5 {
+            let mut b3l = b3l.clone();
+            let family = match k {
+                0 => &mut b3l.rounds,
+                1 => &mut b3l.heads,
+                2 => &mut b3l.muxes,
+                3 => &mut b3l.caps,
+                _ => &mut b3l.cap_reads,
+            };
+            *family = short(family);
+            let e = under(&lfm, &b3l).expect_err("a short lean family");
+            assert!(e.starts_with(&format!("lean family {k}:")), "{e}");
+        }
+    }
+
+    /// ★ A recut last level: the thread that decides the stop reads the tier before the recut
+    /// until it binds the recut, a thread with no level bound reads the recut from the first, and
+    /// equal rows under another configuration have no recut.
+    #[test]
+    fn a_recut_is_hidden_from_the_stop_decision_alone() {
+        let mut real = [0usize; NUM_CHIPS];
+        real[chip::XALU] = 5_432_101;
+        let rows = ProgramRows {
+            real,
+            width: [0; NUM_CHIPS],
+            greedy_lean_tail: false,
+            lean_tail: None,
+        };
+        let unbound = || std::thread::scope(|s| s.spawn(|| mode(&rows)).join().expect("a mode"));
+        // Twice: a long-lived prover decides the same rows again from the published choice.
+        for _ in 0..2 {
+            let _level = level_rows(rows, None);
+            bind_config(&rows, "last");
+            if chosen_mode(&rows, "last").is_none() {
+                record_recut(&rows, "last", Mode::Tier(4), Mode::Stated(0));
+            }
+            assert_eq!(mode(&rows), Mode::Tier(4));
+            assert_eq!(unbound(), Mode::Stated(0));
+            assert!(has_recut());
+            bind_recut();
+            assert_eq!(mode(&rows), Mode::Stated(0));
+        }
+        let _level = level_rows(rows, None);
+        bind_config(&rows, "not last");
+        record(&rows, "not last".into(), 2);
+        assert!(!has_recut());
+        assert_eq!(mode(&rows), Mode::Tier(2));
     }
 
     /// ★ Two configurations with equal rows in one process each keep their own choice: a level
