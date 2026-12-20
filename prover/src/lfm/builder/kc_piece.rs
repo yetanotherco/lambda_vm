@@ -1102,7 +1102,7 @@ impl LfmBuilder {
 // ---- the release library: section (d) of the K / C bundle ([`super::super::kc_bundle`]) ----
 
 /// The release form's version byte.
-const PIECE_RELEASE_VERSION: u8 = 1;
+const PIECE_RELEASE_VERSION: u8 = 2;
 
 /// The Goldilocks modulus: a canonical lane is below it.
 const P: u64 = 0xFFFF_FFFF_0000_0001;
@@ -1188,9 +1188,33 @@ impl<'a> Cur<'a> {
         let n = self.u32()? as usize;
         (n.checked_mul(min)? <= self.0.len()).then_some(n)
     }
+    /// A minimal LEB128 varint of at most 64 bits (no trailing zero byte, nothing past bit 63).
+    fn var(&mut self) -> Option<u64> {
+        let mut x = 0u64;
+        for i in 0..10 {
+            let b = self.u8()?;
+            if i == 9 && b > 1 {
+                return None;
+            }
+            x |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                return (b != 0 || i == 0).then_some(x);
+            }
+        }
+        None
+    }
     fn word(&mut self) -> Option<[u64; 4]> {
         Some([self.u64()?, self.u64()?, self.u64()?, self.u64()?])
     }
+}
+
+/// `x` as a LEB128 varint (7 bits a byte, low first).
+fn put_var(out: &mut Vec<u8>, mut x: u64) {
+    while x >= 0x80 {
+        out.push((x as u8) | 0x80);
+        x >>= 7;
+    }
+    out.push(x as u8);
 }
 
 fn put_u32(out: &mut Vec<u8>, n: usize) {
@@ -1347,6 +1371,12 @@ impl PieceLib {
             })
             .collect();
         entries.sort_unstable_by_key(|e| e.0);
+        // A cut call names its key by index: templates in digest order, then hint keys.
+        let tix: HashMap<[u8; 32], u64> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.0, i as u64))
+            .collect();
         put_u32(&mut out, entries.len());
         for (d, k, t) in entries {
             out.extend_from_slice(&d);
@@ -1368,15 +1398,17 @@ impl PieceLib {
             put_u32(&mut out, g.len());
             out.extend_from_slice(g.as_bytes());
             put_u32(&mut out, calls.len());
+            // Each call: its first leaf, its leaf count and its key (2 x index, + 1 for a hint
+            // key), each a minimal LEB128 varint; a key the tables lack is written past them (the
+            // parser refuses it).
             for c in calls {
-                out.extend_from_slice(&c.lo.to_le_bytes());
-                out.extend_from_slice(&c.hi.to_le_bytes());
-                let (tag, d) = match c.key {
-                    KeyRef::Piece(d) => (1u8, d),
-                    KeyRef::Hint(d) => (2, d),
+                put_var(&mut out, u64::from(c.lo));
+                put_var(&mut out, u64::from(c.hi.saturating_sub(c.lo)));
+                let k = match c.key {
+                    KeyRef::Piece(d) => 2 * tix.get(&d).copied().unwrap_or(tix.len() as u64),
+                    KeyRef::Hint(d) => 2 * hs.binary_search(&d).map_or(hs.len(), |i| i) as u64 + 1,
                 };
-                out.push(tag);
-                out.extend_from_slice(&d);
+                put_var(&mut out, k);
             }
         }
         out
@@ -1406,13 +1438,13 @@ impl PieceRelease {
         };
         let n = r.count(36).ok_or_else(|| bad("truncated templates"))?;
         let mut templates = HashMap::with_capacity(n);
-        let mut last: Option<[u8; 32]> = None;
+        let mut order: Vec<[u8; 32]> = Vec::with_capacity(n);
         for _ in 0..n {
             let d = r.d32().ok_or_else(|| bad("truncated template"))?;
-            if last.is_some_and(|l| l >= d) {
+            if order.last().is_some_and(|l| *l >= d) {
                 return Err(bad("templates out of order or repeated"));
             }
-            last = Some(d);
+            order.push(d);
             let nw = r.count(8).ok_or_else(|| bad("truncated key"))?;
             let words: Box<[u64]> = (0..nw)
                 .map(|_| r.u64())
@@ -1445,17 +1477,23 @@ impl PieceRelease {
             if last_g.as_ref().is_some_and(|l| *l >= g) {
                 return Err(bad("cuts out of order or repeated"));
             }
-            let nc = r.count(41).ok_or_else(|| bad("truncated cut"))?;
+            let nc = r.count(3).ok_or_else(|| bad("truncated cut"))?;
             let mut calls: Vec<CutCall> = Vec::with_capacity(nc);
             for _ in 0..nc {
-                let (lo, hi, tag, d) = (|| Some((r.u32()?, r.u32()?, r.u8()?, r.d32()?)))()
-                    .ok_or_else(|| bad("truncated cut call"))?;
+                let (lo, len, k) = (|| Some((r.var()?, r.var()?, r.var()?)))()
+                    .ok_or_else(|| bad("a cut call truncated or not a minimal varint"))?;
+                let lo = u32::try_from(lo).map_err(|_| bad("a cut call past u32"))?;
+                let hi = u32::try_from(len)
+                    .ok()
+                    .and_then(|n| lo.checked_add(n))
+                    .ok_or_else(|| bad("a cut call past u32"))?;
                 if hi <= lo || calls.last().is_some_and(|c| c.hi > lo) {
                     return Err(bad("cut calls empty, out of order or overlapping"));
                 }
-                let key = match tag {
-                    1 if templates.contains_key(&d) => KeyRef::Piece(d),
-                    2 if hints.binary_search(&d).is_ok() => KeyRef::Hint(d),
+                let i = usize::try_from(k >> 1).unwrap_or(usize::MAX);
+                let key = match (k & 1, order.get(i), hints.get(i)) {
+                    (0, Some(d), _) => KeyRef::Piece(*d),
+                    (1, _, Some(d)) => KeyRef::Hint(*d),
                     _ => return Err(bad("a cut call naming a key the library lacks")),
                 };
                 calls.push(CutCall { lo, hi, key });

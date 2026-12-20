@@ -26,9 +26,10 @@ use super::{Ctx, Disk, Flat, Memo, Stats, WalkParts, expand_parts, walk_parts};
 /// A group's calls from its piece cut over the walk's leaves `fl` (word kinds `kinds`), as the
 /// harness's hybrid reads a cut: each run of leaves given to one span is one call (a live span:
 /// its exact key; a span without one: a hint span, keyed over the run); leaves of no span are
-/// glue.
+/// glue. Adjacent hint spans of one key are one hint run (hybrid's pending run, which its hint
+/// runs then split by body).
 pub(crate) fn cut_calls(pc: &PCut, fl: &Flat, kinds: &[u8]) -> Vec<CutCall> {
-    let mut calls = Vec::new();
+    let mut calls: Vec<CutCall> = Vec::new();
     let mut k = 0usize;
     while k < pc.of.len() {
         let mut e = k + 1;
@@ -41,6 +42,14 @@ pub(crate) fn cut_calls(pc: &PCut, fl: &Flat, kinds: &[u8]) -> Vec<CutCall> {
                 Some(d) => KeyRef::Piece(d),
                 None => KeyRef::Hint(piece_key(pc.spans[si].2, fl, kinds, k, e)),
             };
+            if let (KeyRef::Hint(_), Some(prev)) = (key, calls.last_mut())
+                && prev.key == key
+                && prev.hi as usize == k
+            {
+                prev.hi = e as u32;
+                k = e;
+                continue;
+            }
             calls.push(CutCall {
                 lo: k as u32,
                 hi: e as u32,
@@ -434,26 +443,43 @@ mod tests {
     #[test]
     fn a_cut_is_the_runs_of_one_span() {
         let mut fl = Flat::default();
-        for i in 0..6u64 {
-            fl.push(u128::from(i % 2), &[10 + i, 0, 0]);
+        for (i, body) in [0u128, 1, 0, 1, 1, 0, 1, 0].into_iter().enumerate() {
+            fl.push(body, &[10 + i as u64, 0, 0]);
         }
         let kinds = vec![0u8; fl.words.len()];
         let d = [7u8; 32];
+        // Spans: a live call (leaves 1..3), a two-leaf hint span (3..5), two one-leaf hint spans
+        // of other keys (5, 6), then glue.
         let pc = PCut {
-            leaves: (0..6).map(|i| (i, i + 1, "x")).collect(),
-            of: vec![None, Some(0), Some(0), Some(1), Some(1), None],
-            spans: vec![(1, 3, "emit_line"), (3, 5, "hint")],
-            keys: vec![Some(d), None],
+            leaves: (0..8).map(|i| (i, i + 1, "x")).collect(),
+            of: vec![
+                None,
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(3),
+                None,
+            ],
+            spans: vec![
+                (1, 3, "emit_line"),
+                (3, 5, "hint"),
+                (5, 6, "hint"),
+                (6, 7, "hint"),
+            ],
+            keys: vec![Some(d), None, None, None],
             partial: 0,
             instrs: 6,
             straddle: 0,
             emit_ms: 0.0,
             cut_ms: 0.0,
-            stats: vec![[0; 9]; 2],
+            stats: vec![[0; 9]; 4],
         };
+        let calls = cut_calls(&pc, &fl, &kinds);
         assert_eq!(
-            cut_calls(&pc, &fl, &kinds),
-            vec![
+            calls[..2],
+            [
                 CutCall {
                     lo: 1,
                     hi: 3,
@@ -465,6 +491,22 @@ mod tests {
                     key: KeyRef::Hint(piece_key("hint", &fl, &kinds, 3, 5)),
                 },
             ]
+        );
+        // Leaves 5 and 6 differ in body: two hint calls; the same two of one key: one run.
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        let mut same = Flat::default();
+        for i in 0..8u64 {
+            same.push(0, &[10 + i, 0, 0]);
+        }
+        let runs = cut_calls(&pc, &same, &kinds);
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        assert_eq!(
+            runs[2],
+            CutCall {
+                lo: 5,
+                hi: 7,
+                key: KeyRef::Hint(piece_key("hint", &same, &kinds, 5, 6)),
+            }
         );
         assert_ne!(
             piece_key("hint", &fl, &kinds, 3, 5),
