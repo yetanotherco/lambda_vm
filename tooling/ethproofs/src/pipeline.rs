@@ -1378,9 +1378,10 @@ const STATUS_SLOTS: usize = 1;
 const PUBLISH_SLOTS: usize = 4;
 /// Proofs published at once, so that one slow or unanswered send does not
 /// hold up the next block's. A send takes about 6 s, 20 s without an answer,
-/// and a block comes every 12 s. Each holds its proof in memory (about 400 KB
-/// as base64, a few copies of it).
-pub const PUBLISHERS: usize = 3;
+/// and a block comes every 12 s. In the replay two drop as few blocks as
+/// three, none, and fewer if EthProofs handles one send at a time. Each holds
+/// its proof in memory (about 400 KB as base64, a few copies of it).
+pub const PUBLISHERS: usize = 2;
 
 /// A status post and where its reply goes: `Some(outcome)`, or `None` when
 /// the post failed. A post dropped from a full mailbox disconnects its receipt.
