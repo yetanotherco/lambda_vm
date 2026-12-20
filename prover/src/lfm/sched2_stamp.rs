@@ -1164,6 +1164,20 @@ mod tests {
         units::check_premises_v2(&k, &v)
     }
 
+    /// A group with stamped calls is taken under layout v3 and refused when level 1 is paged by
+    /// units, whose inner pages hold only the record's own leaves.
+    #[test]
+    fn stamped_calls_are_refused_under_unit_paging() {
+        let (k, w) = (key2(), parts(|_| {}));
+        let cache = Mutex::new(HashMap::new());
+        let of = |paged| units::v2_of(&w, &k.rom, &k.facts, &cache, paged).map(drop);
+        of(false).expect("layout v3 takes them");
+        assert_eq!(
+            of(true).unwrap_err(),
+            "a group with 2 stamped calls is not paged by units"
+        );
+    }
+
     fn items(w: &WalkParts) -> Result<usize, String> {
         let k = key2();
         let rows = rom_rows(&k.rom);

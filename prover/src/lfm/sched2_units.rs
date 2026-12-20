@@ -813,6 +813,7 @@ fn range_sums(mid: &[FEE], a: u64, b: u64) -> (FEE, FEE) {
 
 /// The inner pages of `p`'s piece `(start, d)` of chip `c`, each with its place in the piece (a
 /// piece that is a part of one inner page, a page halved at a table edge, takes that part).
+/// Refused unless the inner pages fill the piece: a row no inner page holds would count as zero.
 fn subs_of(p: &Prep, c: usize, start: u64, d: usize) -> Result<Vec<(Page, u64)>, String> {
     let pages = p.pages_of(c);
     let end = start + (1u64 << d);
@@ -851,6 +852,13 @@ fn subs_of(p: &Prep, c: usize, start: u64, d: usize) -> Result<Vec<(Page, u64)>,
         } else {
             return Err("a unit piece cuts an inner page".into());
         }
+    }
+    let held: u64 = subs.iter().map(|(q, _)| size(q)).sum();
+    if held != end - start {
+        return Err(format!(
+            "a unit piece of {} rows has inner pages for {held}",
+            end - start
+        ));
     }
     Ok(subs)
 }
@@ -1328,7 +1336,8 @@ pub(crate) fn check_macros(
 /// group took from the release macros (a captured group: its record is the memo's or the macro
 /// file's, shared by every instance), made and checked the first time a block uses it; an emitted
 /// group's record is its own and is not cached. `paged`: level 1 is paged by the units (order 2),
-/// whose evaluation reads each unit's interface; layout v3 reads none.
+/// whose evaluation reads each unit's interface; layout v3 reads none. Refused when `paged` and a
+/// group holds stamped calls: their rows are in the unit's total and in none of its inner pages.
 pub(crate) fn v2_of(
     parts: &WalkParts,
     rom: &RomMap,
@@ -1340,6 +1349,12 @@ pub(crate) fn v2_of(
         .groups
         .par_iter()
         .map(|g| {
+            if paged && !g.calls.is_empty() {
+                return Err(format!(
+                    "a group with {} stamped calls is not paged by units",
+                    g.calls.len()
+                ));
+            }
             // Sequential, so it may run under the cell's lock on a pool thread.
             let made = || Prep::of(&g.rec, rom, facts).map(Arc::new);
             // Its own record, or one with stamped calls (a captured group has none).
@@ -1602,21 +1617,6 @@ pub(crate) fn eval_v2(
 pub(crate) mod tests {
     use super::*;
 
-    /// Change L3's verifier half on real statements (box CPU, `#[ignore]`): per one-card job of
-    /// `L3_JOBS` (block, ELF, proof), the walk (`L3_ROM`, `L3_MACROS` optional), then per paged
-    /// chip at a random point: version 1 (merge, layout, flat evaluation) and version 2 (units,
-    /// layout, unit evaluation) timed; version 2 against the reference (every leaf expanded,
-    /// placed by the PROVER's order [`page_order_v2`] with units from the full program's census
-    /// marks, the MLE summed row by row): EQUAL or DIFFER per chip; the marks' units against
-    /// the walk's.
-    #[test]
-    #[ignore]
-    fn l3_eval() {
-        use super::super::super::tests::{load_rom, read_jobs_from, statement_and_map};
-        use super::super::super::{
-            NONE, compiler::chip, layout, leaf_cut, log2_ceil, page_order_v2, random_point,
-            unit_ranges,
-        };
     /// The live reads of a stored body, by what its columns hold: (a word's, a constant's other
     /// than 0, the constant 0's). A read's column and its gate are the AIR's own (`mem`, per chip);
     /// a word is an address the schedule's premises check, a constant is what the body fixes.
@@ -1781,6 +1781,21 @@ pub(crate) mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// Change L3's verifier half on real statements (box CPU, `#[ignore]`): per one-card job of
+    /// `L3_JOBS` (block, ELF, proof), the walk (`L3_ROM`, `L3_MACROS` optional), then per paged
+    /// chip at a random point: version 1 (merge, layout, flat evaluation) and version 2 (units,
+    /// layout, unit evaluation) timed; version 2 against the reference (every leaf expanded,
+    /// placed by the PROVER's order [`page_order_v2`] with units from the full program's census
+    /// marks, the MLE summed row by row): EQUAL or DIFFER per chip; the marks' units against
+    /// the walk's.
+    #[test]
+    #[ignore]
+    fn l3_eval() {
+        use super::super::super::tests::{load_rom, read_jobs_from, statement_and_map};
+        use super::super::super::{
+            NONE, compiler::chip, layout, leaf_cut, log2_ceil, page_order_v2, random_point,
+            unit_ranges,
+        };
         let jobs = read_jobs_from(&std::env::var("L3_JOBS").expect("L3_JOBS"));
         let workers: usize = std::env::var("L3_WORKERS")
             .ok()
@@ -2299,6 +2314,34 @@ pub(crate) mod tests {
         let mut r = honest();
         r.runs[2].base[3] = Rc::Slot(0);
         assert!(premises(r, 3, vec![1]).is_err());
+    }
+
+    /// A unit piece whose inner pages do not fill it is refused: past the unit's rows the pages
+    /// give out, and the missing rows would count as zero.
+    #[test]
+    fn a_unit_piece_its_inner_pages_do_not_fill_is_refused() {
+        let k = key2();
+        let p = Prep::of(&honest(), &k.rom, &k.facts).expect("an honest record");
+        let mut checked = 0;
+        for c in (0..NUM_CHIPS).filter(|&c| p.rows[c] > 0) {
+            let held = |d: usize| {
+                subs_of(&p, c, 0, d).map(|s| s.iter().map(|(q, _)| 1u64 << (q.k + q.d)).sum())
+            };
+            // The largest power of two inside the unit's rows, then the next one, past them.
+            let d = p.rows[c].ilog2() as usize;
+            assert_eq!(held(d), Ok(1u64 << d));
+            let e = held(d + 1).unwrap_err();
+            assert_eq!(
+                e,
+                format!(
+                    "a unit piece of {} rows has inner pages for {}",
+                    2u64 << d,
+                    p.rows[c]
+                )
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 
     /// The units' premises agree with the leaf-by-leaf reference on every small walk of the
