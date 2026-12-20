@@ -1595,6 +1595,62 @@ mod tests {
         assert_ne!(here, chain_digest(&read_all(&files).unwrap(), &more));
     }
 
+    /// The last argument of the call `text` starts with, its whole argument list read: up to the
+    /// parenthesis that closes the call's own, split at the commas outside every inner bracket.
+    /// `None`: no such list, or one with a quote or a comment, whose brackets this does not tell
+    /// apart.
+    fn last_argument(text: &str) -> Option<&str> {
+        let open = text.find('(')?;
+        let (mut depth, mut from, mut last) = (0usize, open + 1, None);
+        for (i, c) in text[open..].char_indices().map(|(i, c)| (open + i, c)) {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                '"' | '\'' | '/' => return None,
+                _ => {}
+            }
+            if depth == 0 || (depth == 1 && c == ',') {
+                let arg = text[from..i].trim();
+                // A comma after the last argument adds none.
+                if !arg.is_empty() {
+                    last = Some(arg);
+                }
+                from = i + 1;
+            }
+            if depth == 0 {
+                return last;
+            }
+        }
+        None
+    }
+
+    /// The census below reads a call's whole argument list: a pin passed inside a nested call, or
+    /// after one whose own list ends in `None`, is not taken for no pin.
+    #[test]
+    fn a_pin_in_a_nested_call_is_not_taken_for_none() {
+        for none in [
+            "f(a, b, None)?;",
+            "f(\n    g(a, Some(p)),\n    None,\n)",
+            "f(None)",
+        ] {
+            assert_eq!(last_argument(none), Some("None"), "{none}");
+        }
+        for pin in [
+            "f(a, of(b, None), rom, Some(pin));",
+            "f(a, rom, pin_or(p, None));",
+            "f(a, rom, Some(pin(b, None)))",
+        ] {
+            assert_ne!(last_argument(pin), Some("None"), "{pin}");
+            // (The slice to the first closing parenthesis ends the same way as a call with none.)
+            let first = &pin[..pin.find(')').unwrap()];
+            assert!(first.ends_with(", None"), "{pin}");
+        }
+        assert_eq!(last_argument("f(a, [b, None], pin,)"), Some("pin"));
+        for unread in ["f(a, None", "f(a /* ) */, None)", "f(\")\", None)"] {
+            assert_eq!(last_argument(unread), None, "{unread}");
+        }
+    }
+
     /// Review R-KCREPLAY-RO F5: the K / C replay is verifier-only. `kc_replay` refuses unless a
     /// verifier key pinned the bundle (`KC_PINNED`); the flag is set in one place,
     /// `check_kc_pin`, whose only callers are the verify entries (the one-card compression verify
@@ -1727,8 +1783,9 @@ mod tests {
                 .collect();
             assert!(!calls.is_empty(), "{f}");
             for at in calls {
-                assert!(
-                    text[at..at + text[at..].find(')').unwrap()].ends_with(", None"),
+                assert_eq!(
+                    last_argument(&text[at..]),
+                    Some("None"),
                     "the walk of {f} must pass no K / C pin"
                 );
             }
