@@ -229,12 +229,27 @@ pub(crate) fn last_recut(
     index: usize,
     rounds: Option<u8>,
 ) -> Option<super::b3l_tables::B3lShape> {
+    if !TIER_KEY || TIER_LAST_EVALUATED {
+        return None;
+    }
+    recut_from(RECUT_BODY_LINE, lfm, b3l, last, index, rounds)
+}
+
+/// [`last_recut`] with the body line `line`.
+fn recut_from(
+    line: usize,
+    lfm: &[Vec<usize>],
+    b3l: &super::b3l_tables::B3lShape,
+    last: super::last_level::LastLevel,
+    index: usize,
+    rounds: Option<u8>,
+) -> Option<super::b3l_tables::B3lShape> {
     let recut = recut_lean(b3l);
-    if !TIER_KEY || TIER_LAST_EVALUATED || recut == *b3l {
+    if recut == *b3l {
         return None;
     }
     let (body, polys) = last_price(lfm, b3l.clone(), last, index, rounds).ok()?;
-    if body < RECUT_BODY_LINE {
+    if body < line {
         return None;
     }
     let (_, recut_polys) = last_price(lfm, recut.clone(), last, index, rounds).ok()?;
@@ -785,6 +800,130 @@ mod tests {
         let one = TierFile::new(b"r".to_vec(), vec![e]).unwrap().to_bytes();
         assert!(TierFile::from_bytes(&one).is_err());
         assert!(TierFile::new_at(3, b"r".to_vec(), Vec::new()).is_err());
+    }
+
+    /// A lean shape of these round, head and select chunks.
+    // The BLAKE2b suites' shape has two more fields (empty here).
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    fn lean(
+        rounds: &[usize],
+        heads: &[usize],
+        muxes: &[usize],
+    ) -> crate::lfm::b3l_tables::B3lShape {
+        crate::lfm::b3l_tables::B3lShape {
+            rounds: rounds.to_vec(),
+            heads: heads.to_vec(),
+            muxes: muxes.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// The recut holds every row the chunks held, in one head table, one select table and round
+    /// chunks of at most 2^18 rows, and a recut shape is left as it is.
+    #[test]
+    fn the_recut_holds_every_row_in_fewer_tables() {
+        let k = 1024usize;
+        for (from, to) in [
+            (
+                lean(
+                    &[128 * k, 128 * k],
+                    &[16 * k, 8 * k, 4 * k, 2 * k],
+                    &[32 * k, 8 * k, 4 * k, 256],
+                ),
+                lean(&[256 * k], &[32 * k], &[64 * k]),
+            ),
+            (
+                lean(
+                    &[128 * k, 64 * k, 32 * k, 8 * k],
+                    &[32 * k, 4 * k],
+                    &[32 * k, 16 * k],
+                ),
+                lean(&[256 * k], &[64 * k], &[64 * k]),
+            ),
+            (
+                lean(&[256 * k, 128 * k], &[32 * k, 16 * k], &[64 * k]),
+                lean(&[256 * k, 128 * k], &[64 * k], &[64 * k]),
+            ),
+            // A chunk over 2^18 rows is cut, and a family with no rows keeps no table.
+            (
+                lean(&[512 * k, 4 * k], &[128 * k], &[]),
+                lean(&[256 * k, 256 * k, 4 * k], &[128 * k], &[]),
+            ),
+        ] {
+            let got = recut_lean(&from);
+            assert_eq!(got, to);
+            assert_eq!(recut_lean(&got), got);
+            for (a, b) in [
+                (&from.rounds, &got.rounds),
+                (&from.heads, &got.heads),
+                (&from.muxes, &got.muxes),
+            ] {
+                assert!(a.iter().sum::<usize>() <= b.iter().sum::<usize>());
+            }
+        }
+    }
+
+    /// ★ Which last levels are recut: one whose body bound reaches the line and no other, never a
+    /// recut one, and never one the recut would push past the polynomials the format opens (the
+    /// W join whose fixed prefix would take a second one).
+    #[test]
+    fn a_last_level_is_recut_at_the_line_and_only_where_the_format_proves_it() {
+        use crate::lfm::last_level::ProofCompression;
+        let k = 1024usize;
+        let lfm = |rows: [usize; 9]| rows.map(|n| vec![n]).to_vec();
+        let one_card = lfm([
+            512,
+            128 * k,
+            256 * k,
+            32 * k,
+            32 * k,
+            64 * k,
+            128 * k,
+            64,
+            64 * k,
+        ]);
+        let cut = lean(
+            &[128 * k, 128 * k],
+            &[16 * k, 8 * k, 4 * k, 2 * k],
+            &[32 * k, 8 * k, 4 * k, 256],
+        );
+        let four = ProofCompression::Four.last();
+        let at = |line: usize, shape: &crate::lfm::b3l_tables::B3lShape| {
+            recut_from(line, &one_card, shape, four, 3, Some(3))
+        };
+        let body = last_price(&one_card, cut.clone(), four, 3, Some(3))
+            .expect("the released shape")
+            .0;
+        assert_eq!(at(body, &cut), Some(recut_lean(&cut)));
+        assert_eq!(at(body + 1, &cut), None);
+        assert_eq!(at(0, &recut_lean(&cut)), None);
+        let recut_body = last_price(&one_card, recut_lean(&cut), four, 3, Some(3))
+            .expect("the recut shape")
+            .0;
+        assert!(recut_body < body, "{recut_body} >= {body}");
+        let w_join = lfm([
+            512,
+            256 * k,
+            1024 * k,
+            128 * k,
+            64 * k,
+            256 * k,
+            256 * k,
+            128,
+            64 * k,
+        ]);
+        let wide = lean(
+            &[256 * k, 128 * k, 64 * k, 32 * k],
+            &[64 * k, 16 * k, 4 * k],
+            &[64 * k, 32 * k, 16 * k, 2 * k],
+        );
+        let three = ProofCompression::Three.last();
+        assert!(last_price(&w_join, wide.clone(), three, 3, Some(3)).is_ok());
+        assert!(last_price(&w_join, recut_lean(&wide), three, 3, Some(3)).is_err());
+        assert_eq!(recut_from(0, &w_join, &wide, three, 3, Some(3)), None);
     }
 
     /// A range leaf's last-level format is no published profile's (the range leaf test).

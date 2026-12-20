@@ -842,6 +842,40 @@ mod tests {
         assert_eq!(chosen(&rows, "d"), None);
     }
 
+    /// ★ A recut last level: the thread that decides the stop reads the tier before the recut
+    /// until it binds the recut, a thread with no level bound reads the recut from the first, and
+    /// equal rows under another configuration have no recut.
+    #[test]
+    fn a_recut_is_hidden_from_the_stop_decision_alone() {
+        let mut real = [0usize; NUM_CHIPS];
+        real[chip::XALU] = 5_432_101;
+        let rows = ProgramRows {
+            real,
+            width: [0; NUM_CHIPS],
+            greedy_lean_tail: false,
+            lean_tail: None,
+        };
+        let unbound = || std::thread::scope(|s| s.spawn(|| mode(&rows)).join().expect("a mode"));
+        // Twice: a long-lived prover decides the same rows again from the published choice.
+        for _ in 0..2 {
+            let _level = level_rows(rows, None);
+            bind_config(&rows, "last");
+            if chosen_mode(&rows, "last").is_none() {
+                record_recut(&rows, "last", Mode::Tier(4), Mode::Stated(0));
+            }
+            assert_eq!(mode(&rows), Mode::Tier(4));
+            assert_eq!(unbound(), Mode::Stated(0));
+            assert!(has_recut());
+            bind_recut();
+            assert_eq!(mode(&rows), Mode::Stated(0));
+        }
+        let _level = level_rows(rows, None);
+        bind_config(&rows, "not last");
+        record(&rows, "not last".into(), 2);
+        assert!(!has_recut());
+        assert_eq!(mode(&rows), Mode::Tier(2));
+    }
+
     /// ★ Two configurations with equal rows in one process each keep their own choice: a level
     /// bound to its configuration reads that one's, on threads running at once, whichever was
     /// published last.
