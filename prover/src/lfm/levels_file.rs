@@ -590,6 +590,7 @@ mod tests {
                     (32, order),
                     (33, pieces),
                     (40, order),
+                    (41, pieces),
                 ],
             )
         } else if cfg!(feature = "tier-key") {
@@ -606,6 +607,7 @@ mod tests {
                     (27, paths),
                     (28, paths),
                     (33, pieces),
+                    (41, pieces),
                     (44, order),
                     (45, order),
                 ],
@@ -637,6 +639,7 @@ mod tests {
                     (0xa5, pieces),
                     (0xa7, pieces),
                     (0xa8, order),
+                    (0xa9, pieces),
                 ],
             )
         } else if cfg!(feature = "tier-key") {
@@ -657,6 +660,7 @@ mod tests {
                     (0xa1, pieces),
                     (0xa2, grind),
                     (0xa3, grind),
+                    (0xa9, pieces),
                     (0xac, order),
                     (0xad, order),
                 ],

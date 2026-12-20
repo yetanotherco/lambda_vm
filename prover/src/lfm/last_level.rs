@@ -760,10 +760,16 @@ const DESIGNB_V3: bool = cfg!(feature = "designb-v3");
 pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 44;
 
 /// The retired versions of layout v3's files whose straight ladder steps and chain rounds were paged
-/// as glue, outside any piece call: one card (33) and the range file (0xa1). The same program, other
-/// pages. (Design W's 0xa3 is older still: [`CLUSTER_W_VERSIONS_BEFORE_GRIND`].) No reader reads them; they are refused at the header by name
+/// as glue, outside any piece call: one card (33) and the range file (0xa1), design W's one-card
+/// file (41) and range file (0xa9). The same program, other pages. (Design W's 0xa3 is older still:
+/// [`CLUSTER_W_VERSIONS_BEFORE_GRIND`].) No reader reads them; they are refused at the header by name
 /// ([`earlier_format_refusal`]) and named so no new file takes their numbers.
-pub const LAST_FILE_VERSIONS_BEFORE_STEP_PIECES: [u8; 2] = [33, CLUSTER_FILE_VERSIONS | 33];
+pub const LAST_FILE_VERSIONS_BEFORE_STEP_PIECES: [u8; 4] = [
+    33,
+    CLUSTER_FILE_VERSIONS | 33,
+    41,
+    CLUSTER_FILE_VERSIONS | 41,
+];
 
 /// The retired versions of change U's files whose last proof carries a path at each opening: one
 /// card in page order version 2 (27) and layout v3 (28), the range files (0x9b, 0x9e) and design
@@ -823,13 +829,18 @@ pub(crate) fn block_file_version_of_code(code: Option<u8>) -> u8 {
 pub const CLUSTER_W_VERSIONS_BEFORE_GRIND: [u8; 2] =
     [CLUSTER_FILE_VERSIONS | 34, CLUSTER_FILE_VERSIONS | 35];
 
+/// The numbers design W's one-card files had before that grind, compression 4's of their day: page
+/// order version 2 (32) and layout v3 (33). Written out: compression 4's own number has moved since
+/// ([`LAST_FILE_VERSION_DESIGNB_V3`]).
+const ONE_CARD_W_VERSIONS_BEFORE_GRIND: [u8; 2] = [32, 33];
+
 /// The refusal of a design W file made before its last level's own query grind ([`W_LAST_GRIND`]):
 /// a two-card file by its version, a one-card file by its version and its header's compression
 /// byte, since it had compression 4's numbers.
 pub(crate) fn before_w_grind_refusal(version: u8, code: u8) -> Option<String> {
     let one_card = W_LAST_GRIND.is_some()
         && code == ProofCompression::Three.code()
-        && [LAST_FILE_VERSION_TIER_KEY, LAST_FILE_VERSION_DESIGNB_V3].contains(&version);
+        && ONE_CARD_W_VERSIONS_BEFORE_GRIND.contains(&version);
     (one_card || CLUSTER_W_VERSIONS_BEFORE_GRIND.contains(&version)).then(|| {
         format!(
             "block proof version {version:#x}: a design W file (compression 3) whose last proof \
@@ -1953,9 +1964,17 @@ mod w_grind_tests {
             assert!(earlier_format_refusal(version).unwrap().contains(why));
         }
         let mut file = LAST_FILE_MAGIC.to_vec();
-        file.extend_from_slice(&[LAST_FILE_VERSION_COMPRESSION, c3, BLOCK_WIRE_CODE]);
+        // Compression 3's number before the grind: compression 4's of that day, which has moved
+        // since in layout v3 (33, now 44).
+        let before = if W_LAST_GRIND.is_some() && DESIGNB_V3 {
+            33
+        } else {
+            LAST_FILE_VERSION_COMPRESSION
+        };
+        file.extend_from_slice(&[before, c3, BLOCK_WIRE_CODE]);
         let of = |file: &[u8], c| compression_file_parts(file, c, block_file_version(c)).map(drop);
         let old = of(&file, ProofCompression::Three);
+        file[4] = LAST_FILE_VERSION_COMPRESSION;
         file[5] = c4;
         of(&file, ProofCompression::Four).expect("compression 4 keeps its version");
         assert!(before_w_grind_refusal(file[4], c4).is_none());
