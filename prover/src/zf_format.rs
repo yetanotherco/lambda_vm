@@ -1953,6 +1953,7 @@ mod tests {
                 round0: multilinear::whir_chain::Round0Trees::Each,
                 final_poly: multilinear::whir_chain::FinalPoly::Off,
                 rounds: multilinear::whir_chain::RoundForm::Unset,
+                paths: multilinear::whir_chain::PathForm::Capped,
             },
         };
         let opt_out = parse(&[
