@@ -4874,3 +4874,30 @@ fn the_claims_lane_is_one_pool_for_the_process() {
     assert!(panicked.is_err());
     assert_eq!(lane(), first, "the same threads");
 }
+
+/// A leaf of more pieces than a streamed execution lands is filled from its whole arena: the
+/// pieces' words in order, and a piece that failed ends the leaf. At the limit it still streams.
+/// (No block of the two-card corpus comes near the limit: its largest leaf has 20 pieces.)
+#[test]
+fn a_leaf_over_the_stream_limit_takes_its_whole_arena() {
+    let word = |i: u64| -> LfmWord { std::array::from_fn(|lane| FE::from(4 * i + lane as u64)) };
+    let over = levels::MAX_STREAM_PIECES + 1;
+    let pieces = |n: usize| {
+        (0..n).map(move |p| {
+            Ok::<_, String>((p, (0..=p as u64).map(|i| word(i + p as u64)).collect()))
+        })
+    };
+    let marks = vec![0u32; over];
+    let want: Vec<LfmWord> = pieces(over)
+        .flat_map(|p: Result<(usize, Vec<LfmWord>), String>| p.unwrap().1)
+        .collect();
+    match LeafInput::Pieces(pieces(over)).whole_over(&marks, Clock::default()) {
+        Ok(LeafInput::Whole(words)) => assert!(words == want, "the pieces' words in order"),
+        _ => panic!("a leaf over the limit takes its whole arena"),
+    }
+    let at_limit = LeafInput::Pieces(pieces(over - 1)).whole_over(&marks[1..], Clock::default());
+    assert!(matches!(at_limit, Ok(LeafInput::Pieces(_))));
+    let broken = pieces(over - 1).chain(std::iter::once(Err("a lost piece".to_string())));
+    let refused = LeafInput::Pieces(broken).whole_over(&marks, Clock::default());
+    assert_eq!(refused.err().as_deref(), Some("a lost piece"));
+}
