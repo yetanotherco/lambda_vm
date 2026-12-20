@@ -2118,7 +2118,7 @@ impl PieceRelease {
 #[cfg(test)]
 mod tests {
     use kc_body::KcBuild;
-    use kc_body::piece::{OutExt, PieceKey, Ports};
+    use kc_body::piece::{OutExt, OutFelt, PieceKey, Ports};
 
     use std::collections::HashMap;
 
@@ -2173,6 +2173,30 @@ mod tests {
             KcBuild::felt_ext(&mut b, c),
         );
         (b, x, y, c)
+    }
+
+    /// A call under the shift claims' label: a small body that hands back that piece's type.
+    fn shift_call(b: &mut LfmBuilder, x: Ext, y: Ext) {
+        use super::super::super::transcript_replay::SqueezedState;
+        use super::{Cell, DrawnState, Felt, SQUEEZE_LEN};
+        type Out = (
+            (OutExt<Ext>, Vec<(OutExt<Ext>, Vec<OutFelt<Felt>>)>),
+            DrawnState,
+        );
+        let label = "emit_shift_claims";
+        let mut p = Ports::<LfmBuilder>::new();
+        p.ext_run(&[x, y]);
+        let _: Out = b.piece(&PieceKey { label, ..key() }, &p, |b, _| {
+            let out = b.emul(x, y);
+            let lanes = b.unpack(Cell(out.0));
+            let state = SqueezedState {
+                halves: [lanes, lanes].concat(),
+                buf: None,
+                out_pos: SQUEEZE_LEN,
+            };
+            let claims = vec![(OutExt(out), lanes.map(OutFelt).into())];
+            ((OutExt(out), claims), DrawnState { state, lanes: None })
+        });
     }
 
     fn stripped<R>(f: impl FnOnce() -> R) -> (R, usize) {
@@ -2315,15 +2339,11 @@ mod tests {
             b.set_pieces(Some(Box::new(lib)));
             census_hook::ON.with(|o| o.set(true));
             census_hook::MARKS.with(|m| m.borrow_mut().clear());
-            let mut p = Ports::<LfmBuilder>::new();
-            p.ext_run(&[x, y]);
-            let k = PieceKey {
-                label,
-                words: vec![1],
-                lits: Vec::new(),
-                elits: Vec::new(),
-            };
-            let _ = b.piece(&k, &p, |b, _| OutExt(b.emul(x, y)));
+            if label == super::BOUNDARY[0] {
+                shift_call(&mut b, x, y);
+            } else {
+                call(&mut b, x, y, None, false);
+            }
             census_hook::ON.with(|o| o.set(false));
             census_hook::MARKS.with(|m| {
                 m.borrow()
@@ -2365,12 +2385,8 @@ mod tests {
         let (mut b, x, y, _) = setup();
         b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
         call(&mut b, x, y, None, false);
-        for label in NOT_RELEASED {
-            let mut p = Ports::<LfmBuilder>::new();
-            p.ext_run(&[x, y]);
-            let k = PieceKey { label, ..key() };
-            let _ = b.piece(&k, &p, |b, _| OutExt(b.emul(x, y)));
-        }
+        assert_eq!(NOT_RELEASED, ["emit_shift_claims"]);
+        shift_call(&mut b, x, y);
         let lib = b.take_pieces().unwrap();
         assert_eq!(lib.sizes().1, 1 + NOT_RELEASED.len());
         assert_eq!(lib.left_out(), NOT_RELEASED.len());
