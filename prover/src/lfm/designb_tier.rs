@@ -200,6 +200,24 @@ impl TierFile {
         .into_bytes()
     }
 
+    /// The prover's check of this file against its own run before any card time is spent: a
+    /// file built under another chain rule (a compression-4 file under compression 3, say) makes
+    /// a proof the verifier refuses at [`super::levels::tier_upper_last`], so the prover refuses
+    /// it by name first, in the verifier's words. Completeness only: the verifier's check stays.
+    pub(crate) fn check_rule(
+        &self,
+        stop: super::levels::LevelStop,
+        last: super::last_level::LastLevel,
+    ) -> Result<(), String> {
+        if self.rule == Self::rule(stop, last) {
+            Ok(())
+        } else {
+            Err("the tier file was built under another chain rule (compression, stop, last level, \
+                 levers, tier rule or range join): refused"
+                .into())
+        }
+    }
+
     /// ★ The chain rule of the RANGE tier file (design B change U on two cards): the levels above
     /// a range join of `leaves` leaves (the join is level 2; its words are the block's, then each
     /// leaf's columns digest and identity), stopping under `stop` with last level `last`. The
@@ -662,6 +680,21 @@ mod tests {
     }
 
     /// A range leaf's last-level format is no published profile's (the range leaf test).
+    /// The prover's rule check: a one-card file built under compression 4 is refused under
+    /// compression 3 (design W's release), in the verifier's words, and taken under its own.
+    #[test]
+    fn a_tier_file_of_another_compression_is_refused_before_proving() {
+        use crate::lfm::last_level::ProofCompression;
+        let (c3, c4) = (ProofCompression::Three, ProofCompression::Four);
+        let f4 = TierFile::new(TierFile::rule(c4.stop(), c4.last()), vec![entry(16)]).unwrap();
+        assert!(f4.check_rule(c4.stop(), c4.last()).is_ok());
+        let e = f4.check_rule(c3.stop(), c3.last()).unwrap_err();
+        assert!(e.contains("another chain rule"), "{e}");
+        let f3 = TierFile::new(TierFile::rule(c3.stop(), c3.last()), vec![entry(16)]).unwrap();
+        assert!(f3.check_rule(c3.stop(), c3.last()).is_ok());
+        assert!(f3.check_rule(c4.stop(), c4.last()).is_err());
+    }
+
     #[test]
     fn no_compression_profile_takes_the_range_leaf_format() {
         use crate::lfm::last_level::{LastLevel, ProofCompression};

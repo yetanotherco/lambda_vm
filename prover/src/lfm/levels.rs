@@ -9148,9 +9148,13 @@ fn prove_levels_from_level1(
     };
     // Design B change U: level 1's tier must be the release's (the canonical choice padded it to
     // the least covering entry when its own is absent), or the verifier refuses the file.
+    // The file's chain rule is this run's (a compression-4 file under compression 3 is refused
+    // here, before level 1 proves, as the verifier would refuse the file).
     if super::designb_tier::TIER_KEY {
-        super::designb_tier::required_tiers()?
-            .lookup(&super::designb_tier::level1_tier(
+        let file = super::designb_tier::required_tiers()?;
+        file.check_rule(stop, last)
+            .map_err(|e| format!("level 1 (design B change U): {e}"))?;
+        file.lookup(&super::designb_tier::level1_tier(
                 &levels[0].build.artifacts,
             ))
             .map_err(|e| format!("level 1 (design B change U): {e}"))?;
