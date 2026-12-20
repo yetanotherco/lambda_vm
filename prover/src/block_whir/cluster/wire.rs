@@ -861,7 +861,7 @@ pub(super) mod tests {
     #[test]
     fn cluster_wire_refuses_an_unknown_kind_by_name() {
         let attempt = [7; 16];
-        let unknown = Kind::Job as u16 + 1;
+        let unknown = Kind::Release as u16 + 1;
         let error = Kind::parse(unknown).unwrap_err();
         assert!(error.to_string().contains("unknown frame kind"), "{error}");
         let (sender, receiver) = authenticated_pair();
@@ -904,8 +904,9 @@ pub(super) mod tests {
                 .receive(deadline(), Some(attempt), &[Kind::Finish])
                 .unwrap();
         }
-        assert_eq!(coordinator.outgoing.lock().unwrap().sequence, 4);
-        assert_eq!(worker.outgoing.lock().unwrap().sequence, 2);
+        // Each side's release list was its first frame.
+        assert_eq!(coordinator.outgoing.lock().unwrap().sequence, 1 + 4);
+        assert_eq!(worker.outgoing.lock().unwrap().sequence, 1 + 2);
     }
 
     /// A worker that loaded another release file than the coordinator, or none, is refused at
@@ -1023,9 +1024,12 @@ pub(super) mod tests {
     fn cluster_wire_refuses_bad_headers_and_truncated_payloads() {
         let attempt = [7; 16];
         let valid = header(Kind::Committed, attempt, 100).unwrap();
+        // The next frame's sequence (the release lists were the first), then a cut payload.
+        let mut cut = [0; 20];
+        cut[..8].copy_from_slice(&1u64.to_be_bytes());
         for (head, body, expected) in [
             (&valid[..10], &[][..], "end"),
-            (&valid[..], &[0; 20][..], "end"),
+            (&valid[..], &cut[..], "end"),
             (
                 &{
                     let mut h = valid;
