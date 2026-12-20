@@ -9746,6 +9746,7 @@ fn prove_streamed_on_host<'a>(
         regen::regen_mode_line(
             regen_mode,
             live_regen.is_some(),
+            regen_off,
             cluster::tcp::setting("LAMBDA_VM_BLOCK_REGEN").as_deref(),
         )
     );

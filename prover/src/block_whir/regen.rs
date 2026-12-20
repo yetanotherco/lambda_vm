@@ -121,8 +121,14 @@ pub(crate) fn uncovered_line(forecast: u64, target: u64) -> String {
 
 /// The `BLOCK REGEN mode` line: the mode a prove runs, its knob as set (the
 /// production default is `auto` when `LAMBDA_VM_BLOCK_REGEN` is unset), and
-/// `no disk` when live regeneration runs.
-pub(crate) fn regen_mode_line(mode: RegenMode, live: bool, regen: Option<&str>) -> String {
+/// `no disk` when live regeneration runs, or why it does not (`off`,
+/// [`regen_off`]).
+pub(crate) fn regen_mode_line(
+    mode: RegenMode,
+    live: bool,
+    off: bool,
+    regen: Option<&str>,
+) -> String {
     let knob = |name: &str, value: Option<&str>| match value {
         Some(v) => format!("{name}={}", v.trim()),
         None => format!("{name} unset"),
@@ -130,7 +136,13 @@ pub(crate) fn regen_mode_line(mode: RegenMode, live: bool, regen: Option<&str>) 
     format!(
         "BLOCK REGEN mode: {mode:?} · {}{}",
         knob("LAMBDA_VM_BLOCK_REGEN", regen),
-        if live { " · no disk" } else { "" }
+        if off {
+            format!(" · every table held: {REGEN_OFF_UNDER_SLOTS}")
+        } else if live {
+            " · no disk".to_string()
+        } else {
+            String::new()
+        }
     )
 }
 
@@ -556,7 +568,12 @@ fn memory_plan_refuses_by_its_hold_when_nothing_drops() {
 fn an_uncovered_run_past_its_target_is_warned_of_with_both_figures() {
     let gib = 1u64 << 30;
     let line = uncovered_line(120 * gib, 115 * gib);
-    for part in ["MEMORY WARNING", "120.00 GiB", "115.00 GiB", "every table is held"] {
+    for part in [
+        "MEMORY WARNING",
+        "120.00 GiB",
+        "115.00 GiB",
+        "every table is held",
+    ] {
         assert!(line.contains(part), "{part}: {line}");
     }
 }
@@ -3263,11 +3280,18 @@ mod tests {
         assert_eq!(parse_regen_mode(None).unwrap(), RegenMode::Off);
         assert!(parse_regen_mode(Some("bogus")).is_err());
         assert_eq!(
-            regen_mode_line(RegenMode::Auto, true, None),
+            regen_mode_line(RegenMode::Auto, true, false, None),
             "BLOCK REGEN mode: Auto · LAMBDA_VM_BLOCK_REGEN unset · no disk"
         );
         assert_eq!(
-            regen_mode_line(RegenMode::Off, false, Some(" off ")),
+            regen_mode_line(RegenMode::Auto, true, true, None),
+            format!(
+                "BLOCK REGEN mode: Auto · LAMBDA_VM_BLOCK_REGEN unset · every table held: \
+                 {REGEN_OFF_UNDER_SLOTS}"
+            )
+        );
+        assert_eq!(
+            regen_mode_line(RegenMode::Off, false, false, Some(" off ")),
             "BLOCK REGEN mode: Off · LAMBDA_VM_BLOCK_REGEN=off"
         );
     }
