@@ -15,9 +15,8 @@ use super::{
     executor::ArenaPiece,
     last_level::{
         BLOCK_WIRE_CODE, CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_W,
-        LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION, LastLevel, ProofCompression,
-        compression_file, compression_file_parts, encode_wrap, put_group_point_sets,
-        take_group_point_sets, wrap_stream_setting,
+        LAST_FILE_MAGIC, LastLevel, ProofCompression, compression_file, compression_file_parts,
+        encode_wrap, put_group_point_sets, take_group_point_sets, wrap_stream_setting,
     },
     levels::{self, Level, LevelStop, is_last_level, level_rounds},
     merkle_cap::CapMux,
@@ -1551,12 +1550,12 @@ fn range_tier_words(plan: &WhirBlockPlan, leaves: usize, index: usize) -> usize 
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) fn range_tier_entry_of_shape(
     plan: &WhirBlockPlan,
-    old: &super::designb_tier::TierEntry,
+    old: super::designb_tier::OldEntry<'_>,
     leaves: usize,
     compression: ProofCompression,
 ) -> Result<super::designb_tier::TierEntry, String> {
     let (stop, last) = (compression.stop(), compression.last());
-    let build = levels::stated_level(plan, &old.l1, (stop, 2), last)?;
+    let build = levels::stated_level(plan, &old.entry.l1, (stop, 2), last)?;
     if build.artifacts.prep != WlfmPrep::Digested {
         return Err("the range join is the last level: no tier chain above it".into());
     }
@@ -3517,7 +3516,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
             if map.is_some() {
                 CLUSTER_COMPRESSION_FILE_VERSION
             } else {
-                LAST_FILE_VERSION_COMPRESSION
+                super::last_level::block_file_version(*compression)
             },
         )
     }
@@ -3582,7 +3581,10 @@ pub(crate) fn check_shipment(
                 compression,
                 shipment_key(key),
             )?;
-            (compression, LAST_FILE_VERSION_COMPRESSION)
+            (
+                compression,
+                super::last_level::block_file_version(compression),
+            )
         }
         ShipmentCheck {
             map: Some(map),
@@ -5346,7 +5348,7 @@ pub(crate) fn w_release_join(
     wraps: &[WlfmArtifacts],
     list: &WList,
     compression: ProofCompression,
-    old: Option<&super::designb_tier::TierEntry>,
+    old: Option<super::designb_tier::OldEntry<'_>>,
 ) -> Result<super::designb_tier::TierEntry, String> {
     let (stop, last) = (compression.stop(), compression.last());
     let children: Vec<WlfmChild> = wraps.iter().map(|a| w_wrap_child(bits, a)).collect();
@@ -5366,7 +5368,7 @@ pub(crate) fn w_release_join(
     let mut top = join.build.artifacts.without_columns();
     let holds_old = |program: &LfmProgram, index, kind| {
         old.map_or(Ok(()), |old| {
-            levels::holds_old_last(program, bits.rounds, (stop, index), last, kind, old)
+            levels::holds_old_last(program, bits.rounds, (stop, index), kind, old)
         })
     };
     if top.prep != WlfmPrep::Closing {
@@ -5420,7 +5422,7 @@ pub(crate) fn w_release_join(
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) fn w_range_entry_of_list(
     bits: &WPlanBits,
-    old: &super::designb_tier::TierEntry,
+    old: super::designb_tier::OldEntry<'_>,
     list: &WList,
     leaves: usize,
     compression: ProofCompression,
@@ -5437,7 +5439,7 @@ pub(crate) fn w_range_entry_of_list(
     let (a, b) = shapes
         .iter()
         .flat_map(|a| shapes.iter().map(move |b| (*a, *b)))
-        .find(|(a, b)| w_pair_key(&[a.last.clone(), b.last.clone()]) == old.l1)
+        .find(|(a, b)| w_pair_key(&[a.last.clone(), b.last.clone()]) == old.entry.l1)
         .ok_or("no pair of the W list's wraps has the entry's key")?;
     let wraps = [a, b]
         .into_iter()

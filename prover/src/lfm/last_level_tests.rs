@@ -473,6 +473,14 @@ fn compression_five_is_the_narrow_blowup_eight_wrap() {
     let c3 = ProofCompression::Three;
     if SEC160_WIDE_C3 {
         assert_ne!((c5.stop(), c5.last()), (c3.stop(), c3.last()));
+    } else if let Some(bits) = crate::lfm::last_level::W_LAST_GRIND {
+        // Design B's release builds: compression 3's last level (design W's) has its own query
+        // grind, the one difference.
+        let w = LastLevel {
+            grind: Some(bits),
+            ..c5.last()
+        };
+        assert_eq!((c5.stop(), w), (c3.stop(), c3.last()));
     } else {
         assert_eq!((c5.stop(), c5.last()), (c3.stop(), c3.last()));
     }

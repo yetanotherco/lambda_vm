@@ -604,6 +604,43 @@ pub(crate) fn take_first_tight_path_offset() -> Option<usize> {
     FIRST_TIGHT_PATH.with(std::cell::Cell::take)
 }
 
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+thread_local! {
+    /// Where each round's query nonce starts in the tight proofs decoded on this thread, in order.
+    static QUERY_NONCES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+thread_local! {
+    /// On this thread, the tight decoder leaves out the last opening of the `k`-th round that has a
+    /// query grind (counted over the rounds it decodes from here on). No file states an opening
+    /// count, so a proof with too few of them is made here and not in a file's bytes.
+    pub(crate) static DROP_AN_OPENING: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`DROP_AN_OPENING`]: `openings` of the round decoded last.
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+fn drop_an_opening(openings: &mut RoundOpenings<F, E>) {
+    let last = match DROP_AN_OPENING.get() {
+        Some(0) => match openings {
+            RoundOpenings::Base(p) => p.current.pop().is_some(),
+            RoundOpenings::Extension(p) => p.current.pop().is_some(),
+            RoundOpenings::BaseGrouped(p) => p.current.pop().is_some(),
+            RoundOpenings::BaseJoint(p) => p.current.pop().is_some(),
+        },
+        _ => true,
+    };
+    assert!(last, "an opening to leave out");
+    DROP_AN_OPENING.set(DROP_AN_OPENING.get().and_then(|k| k.checked_sub(1)));
+}
+
+/// The query nonces' offsets since the last call.
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+pub(crate) fn take_query_nonce_offsets() -> Vec<usize> {
+    QUERY_NONCES.with(|at| std::mem::take(&mut *at.borrow_mut()))
+}
+
 /// A Merkle path. Under [`WireFormat::Dedup`] each sibling is a varint: 0 and
 /// its 32 bytes for a digest not sent before, `i ≥ 1` for the `i`-th distinct
 /// sibling sent so far. A sibling is referenced whenever it was sent before —
@@ -1497,12 +1534,22 @@ impl TightRound {
         let ood_value = self.successor.then(|| FEE::get(r)).transpose()?;
         let mut nonce =
             |sent: bool| -> Result<u64, String> { if sent { u64::get(r) } else { Ok(0) } };
+        let (folding, ood) = (nonce(self.folding_nonce)?, nonce(self.ood_nonce)?);
+        #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+        if self.query_nonce {
+            QUERY_NONCES.with(|at| at.borrow_mut().push(r.at));
+        }
+        let query = if self.query_nonce { u64::get(r)? } else { 0 };
         let nonces = RoundNonces {
-            folding: nonce(self.folding_nonce)?,
-            ood: nonce(self.ood_nonce)?,
-            query: nonce(self.query_nonce)?,
+            folding,
+            ood,
+            query,
         };
-        let openings = match (first, width, joint) {
+        #[cfg_attr(
+            not(all(test, feature = "parallel", not(feature = "blake2b-320"))),
+            allow(unused_mut)
+        )]
+        let mut openings = match (first, width, joint) {
             (true, _, _) if self.prefix.is_some() => {
                 let prefix = self.prefix.ok_or("missing fixed path geometry")?;
                 RoundOpenings::BaseGrouped(GroupedRoundProof {
@@ -1544,6 +1591,10 @@ impl TightRound {
                     .collect(),
             }),
         };
+        #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+        if self.query_nonce {
+            drop_an_opening(&mut openings);
+        }
         Ok(ChainRound {
             sumcheck,
             next_root,

@@ -23,12 +23,12 @@
 use super::last_level::{
     CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_W, FRONTIER_WIRE_CODE,
     GroupPointSets, LAST_FILE_HEADER, LAST_FILE_VERSION_COMPRESSION, ProofCompression,
-    put_group_point_sets, take_group_point_sets,
+    W_LAST_GRIND, block_file_version, put_group_point_sets, take_group_point_sets,
 };
 use super::levels::{LevelStop, MAX_LEVELS};
 use super::levels_file::BlockLevelsFile;
 use super::verifier_key::{KeyMode, VerifierKey};
-use super::wire::{Out, Reader, Wire, take_first_tight_path_offset};
+use super::wire::{Out, Reader, Wire, take_first_tight_path_offset, take_query_nonce_offsets};
 use crate::tables::types::FEE;
 
 /// A published file taken apart: its parsed outer form and its last level's
@@ -220,6 +220,65 @@ pub(crate) fn changed_frontier(parts: &Parts, at: usize) -> Vec<Tamper> {
     ]
 }
 
+/// Design W's query grind ([`W_LAST_GRIND`]), at every round's nonce: the next nonce (it meets the
+/// bits with odds of 2^-27), then one that meets the 18 bits W's files had before and not these,
+/// looked for at the transcript state the verifier checked the first one against. Both decode, and
+/// the grind's own check must refuse both, before the round's positions are drawn. `at`: each
+/// nonce's offset in the final proof.
+#[cfg(feature = "test-faults")]
+fn short_grinds(parts: &Parts, at: &[usize], elf: &[u8], key: &VerifierKey) -> Vec<Tamper> {
+    use crypto::grinding::is_valid_nonce;
+    use multilinear::{whir_chain::REJECTED_GRIND_STATE, whir_hash::GrindingDigest};
+    let bits = W_LAST_GRIND.expect("a build whose design W has its own query grind");
+    let old = crate::zf_format::PRODUCTION_WHIR_GRIND_BITS;
+    assert_eq!((bits, old), (27, 18));
+    let check = Some("GrindingRejected { bits: 27 }");
+    let with = |at: usize, nonce: u64| {
+        let mut reader = Reader::new(&parts.wire[at..]);
+        let honest = u64::get(&mut reader).expect("a nonce");
+        let end = parts.wire.len() - reader.rest().len();
+        let mut out = Out::new(false);
+        honest.wrapping_add(nonce).put(&mut out);
+        let mut file = parts.clone();
+        file.wire.splice(at..end, out.into_bytes());
+        (honest, file)
+    };
+    let mut tampers = Vec::new();
+    for (round, &at) in at.iter().enumerate() {
+        let (honest, file) = with(at, 1);
+        REJECTED_GRIND_STATE.lock().unwrap().take();
+        file.verify(elf, key.read_mode())
+            .expect_err("a nonce that misses the bits");
+        let state = (REJECTED_GRIND_STATE.lock().unwrap().take()).expect("the grind's own refusal");
+        let valid = |nonce, bits| is_valid_nonce::<GrindingDigest>(&state, nonce, bits);
+        assert!(
+            valid(honest, bits),
+            "round {round}: the state is this nonce's"
+        );
+        let short = (0..)
+            .find(|&n| valid(n, old) && !valid(n, bits))
+            .expect("a nonce of the old bits");
+        tampers.push(Tamper {
+            name: format!("round {round}: a query nonce that misses the {bits} bits"),
+            file,
+            check,
+        });
+        tampers.push(Tamper {
+            name: format!("round {round}: a query nonce that meets the old {old} bits alone"),
+            file: with(at, short.wrapping_sub(honest)).1,
+            check,
+        });
+    }
+    tampers
+}
+
+/// The nonces are looked for at a state only a `test-faults` build records: without it the run of a
+/// design W file would leave the grind untested, so it stops.
+#[cfg(not(feature = "test-faults"))]
+fn short_grinds(_: &Parts, _: &[usize], _: &[u8], _: &VerifierKey) -> Vec<Tamper> {
+    panic!("a design W file's grind tampers need the features designb-v3,test-faults");
+}
+
 /// One coordinate of point set `set`'s first group changed.
 pub(crate) fn changed_point(parts: &Parts, set: usize) -> Tamper {
     let mut file = parts.clone();
@@ -399,7 +458,9 @@ fn every_tamper_is_refused(
         version,
         "the file is of this test's format"
     );
+    take_query_nonce_offsets();
     let path = parts.control(&elf, key.read_mode());
+    let nonces = take_query_nonce_offsets();
     if profile.is_none() {
         assert!(
             range && parts.points.len() == 2,
@@ -430,6 +491,35 @@ fn every_tamper_is_refused(
     tampers.extend(exchanged_points(&parts));
     if range {
         tampers.push(exchanged_sets(&parts));
+    }
+    if W_LAST_GRIND.is_some() && parts.level == ProofCompression::Three {
+        assert_eq!(nonces.len(), 5, "a query grind in every round that opens");
+        tampers.extend(short_grinds(&parts, &nonces, &elf, &key));
+    }
+    // A round with one opening too few: no count is sent, so the decoder leaves it out
+    // ([`super::wire::DROP_AN_OPENING`]) and the verifier's own count must refuse the proof.
+    if W_LAST_GRIND.is_some() && parts.level == ProofCompression::Three {
+        for (round, queries) in [70usize, 42, 31, 24, 20].into_iter().enumerate() {
+            super::wire::DROP_AN_OPENING.set(Some(round));
+            let verdict = parts.verify(&elf, key.read_mode());
+            super::wire::DROP_AN_OPENING.set(None);
+            let why = verdict.expect_err("a round with one opening too few");
+            let check = match round {
+                0 => "wrong round-zero query shape".to_string(),
+                _ => format!(
+                    "QueryCountMismatch {{ expected: {queries}, got: {} }}",
+                    queries - 1
+                ),
+            };
+            assert!(
+                why.contains(&check),
+                "round {round} of {queries} queries: {why}"
+            );
+            println!(
+                "TAMPER {version:#x} round {round}: one opening fewer than {queries}: refused by \
+                 its check: {why}"
+            );
+        }
     }
     let labels = tampers.len();
     tampers.extend(profile.iter().flat_map(|check| relabelled(&parts, check)));
@@ -508,6 +598,19 @@ fn a_release_one_card_file_refuses_every_tamper() {
     );
 }
 
+/// Design W's one-card file (compression 3), under its own version.
+#[test]
+#[ignore = "needs a release file: TAMPER_PROOF, TAMPER_ELF, TAMPER_KEY and the release's words"]
+fn a_release_w_one_card_file_refuses_every_tamper() {
+    let count = [
+        "a tier chain's file carries level 1's points alone, not",
+        "group-point sets, expected at least 1",
+    ];
+    let version = block_file_version(ProofCompression::Three);
+    assert_ne!(version, LAST_FILE_VERSION_COMPRESSION);
+    every_tamper_is_refused(false, version, &count, Some(TIER_RULE));
+}
+
 /// The two-card format of this build's own version (under change U, or the
 /// layout that replaces it).
 #[test]
@@ -555,7 +658,8 @@ fn a_release_w_file_refuses_every_tamper() {
 /// The verifier takes nothing from a compression profile but its stop and its
 /// last level, after both headers named the profile the caller asked for. So
 /// two profiles equal in both are one profile with two names: compressions 3
-/// and 5 in the 128-bit build, and nothing else there.
+/// and 5 in the 128-bit build, and nothing else there. In design B's release builds
+/// the query grind of compression 3's last level ([`W_LAST_GRIND`]) tells them apart.
 #[test]
 fn the_verifier_reads_a_profiles_stop_and_last_level_alone() {
     let same: Vec<_> = ProofCompression::ALL
@@ -565,7 +669,7 @@ fn the_verifier_reads_a_profiles_stop_and_last_level_alone() {
         .filter(|&(a, b)| rules(a) == rules(b))
         .collect();
     let aliases = [(ProofCompression::Three, ProofCompression::Five)];
-    if super::last_level::SEC160_WIDE_C3 {
+    if super::last_level::SEC160_WIDE_C3 || W_LAST_GRIND.is_some() {
         assert_eq!(same, []);
     } else {
         assert_eq!(same, aliases);
@@ -596,6 +700,7 @@ fn the_verifier_reads_a_profiles_stop_and_last_level_alone() {
                     after.starts_with(".stop()")
                         || after.starts_with(".last()")
                         || before.ends_with("compression_file_parts(file, ")
+                        || before.ends_with("block_file_version(")
                         || before.ends_with("points, wire, "),
                     "{entry} reads `compression{}`",
                     &after[..after.len().min(40)]

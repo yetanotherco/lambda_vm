@@ -112,6 +112,15 @@ pub(crate) struct TierEntry {
     pub last_roots: Vec<Commitment>,
 }
 
+/// An entry a release tool rebuilds, under its file's rule: the entry is held at its own last
+/// level ([`super::levels::holds_old_last`]), which is this build's or the one before its query
+/// grind.
+#[derive(Clone, Copy)]
+pub(crate) struct OldEntry<'a> {
+    pub entry: &'a TierEntry,
+    pub last: super::last_level::LastLevel,
+}
+
 impl TierEntry {
     /// The last level's identity.
     pub fn last_id(&self) -> Result<Commitment, String> {

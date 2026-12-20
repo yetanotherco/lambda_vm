@@ -87,6 +87,20 @@ pub const SEC160_WIDE_C3: bool = cfg!(feature = "security-160");
 /// [`SEC160_WIDE_C3`]: one group of at most three 2^27 polynomials.
 pub const SEC160_C3_WRAP_POLYS: usize = 3;
 
+/// ★ FORMAT (design B's release builds only, feature `tier-key`): the query grind's bits in every
+/// round of compression 3's last level, design W's, on two cards and on one. The query counts
+/// follow by the production rule at the same per-chain target
+/// ([`multilinear::query_count::num_queries`]), so a round opens fewer positions and the published
+/// file is about 17 KB smaller. A constant of the build: no file and no environment word names it.
+/// `None` in every other build, whose compression 3 is unchanged, and in the experimental build
+/// whose last level the host evaluates.
+pub(crate) const W_LAST_GRIND: Option<u8> =
+    if super::designb_tier::TIER_KEY && !super::designb_tier::TIER_LAST_EVALUATED {
+        Some(27)
+    } else {
+        None
+    };
+
 /// The polynomials [`ProofCompression::FiveWide`]'s last level may stack: one group of at most
 /// three 2^27 polynomials at blowup 8.
 pub const FIVE_WIDE_WRAP_POLYS: usize = 3;
@@ -233,6 +247,10 @@ impl ProofCompression {
             // one 2^30 bin do not fit a 32 GB card (one 3.1 GB tree went to the host, +1.6 to
             // +7.3 s; lane 118, Box C).
             argue_bin: matches!(self, Self::Three | Self::Four | Self::Five).then_some(30),
+            grind: match self {
+                Self::Three => W_LAST_GRIND,
+                _ => None,
+            },
             ..LastLevel::ON
         }
     }
@@ -318,7 +336,7 @@ pub fn compression_setting(
 
 /// The last level's format beyond every level's: a verifier constant, named
 /// by both sides. [`LastLevel::pinned`] is a family's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LastLevel {
     /// The instruction columns evaluated by the verifier.
     pub evaluated: bool,
@@ -332,6 +350,36 @@ pub struct LastLevel {
     pub shrink: Option<u8>,
     /// The final proof's batched-argue bin override.
     pub argue_bin: Option<u8>,
+    /// The query grind's bits in every round when not the format's ([`W_LAST_GRIND`]).
+    pub grind: Option<u8>,
+}
+
+/// The derived text, with the query grind named only where it is set: a tier file's chain rule
+/// holds this text ([`super::designb_tier::TierFile::rule`]), and the rule of a profile with the
+/// format's grind is the one it had before the field.
+impl std::fmt::Debug for LastLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            evaluated,
+            first_fold,
+            final_poly,
+            rate,
+            shrink,
+            argue_bin,
+            grind,
+        } = self;
+        let mut d = f.debug_struct("LastLevel");
+        d.field("evaluated", evaluated)
+            .field("first_fold", first_fold)
+            .field("final_poly", final_poly)
+            .field("rate", rate)
+            .field("shrink", shrink)
+            .field("argue_bin", argue_bin);
+        if grind.is_some() {
+            d.field("grind", grind);
+        }
+        d.finish()
+    }
 }
 
 impl LastLevel {
@@ -343,6 +391,7 @@ impl LastLevel {
         rate: WlfmRate::Two,
         shrink: None,
         argue_bin: None,
+        grind: None,
     };
 
     /// The BLAKE3 levels' pinned format, with the ordinary rate and shrink.
@@ -375,8 +424,12 @@ impl LastLevel {
         .iter()
         .filter(|&&b| b)
         .count();
+        if self.grind.is_some() && self.grind != W_LAST_GRIND {
+            return false;
+        }
         let legacy = Self {
             argue_bin: None,
+            grind: None,
             ..*self
         };
         let measured = self.rate != Self::ON.rate || self.shrink != Self::ON.shrink;
@@ -401,6 +454,7 @@ impl LastLevel {
             },
             shrink: self.shrink,
             argue_bin: self.argue_bin,
+            grind: self.grind.or(every.grind),
             ..every
         }
     }
@@ -409,7 +463,7 @@ impl LastLevel {
     /// Bit 3 encodes blowup 8, bit 4 shrink 2 and bit 5 blowup 4.
     /// Returns no code for settings the file cannot represent.
     pub fn code(&self) -> Option<u8> {
-        if self.argue_bin.is_some() {
+        if self.argue_bin.is_some() || self.grind.is_some() {
             return None;
         }
         let first = match self.first_fold {
@@ -448,6 +502,7 @@ impl LastLevel {
             rate,
             shrink: (code & 16 != 0).then_some(2),
             argue_bin: None,
+            grind: None,
             evaluated: code & 1 != 0,
             first_fold: (code & 2 != 0).then_some(LAST_FIRST_FOLD_MEASURED),
             final_poly: if code & 4 != 0 {
@@ -478,6 +533,9 @@ impl std::fmt::Display for LastLevel {
         write!(f, ", blowup {}", self.rate.factor())?;
         if let Some(shrink) = self.shrink {
             write!(f, ", shrink {shrink}")?;
+        }
+        if let Some(bits) = self.grind {
+            write!(f, ", query grind {bits} bits")?;
         }
         Ok(())
     }
@@ -727,11 +785,59 @@ pub const LAST_FILE_VERSIONS_BEFORE_RECUT: [u8; 6] = [
     CLUSTER_FILE_VERSIONS | 26,
 ];
 
+/// Design W's one-card file (compression 3 under change U) in page order version 2 (40) and in
+/// layout v3 (41): its last level grinds [`W_LAST_GRIND`] bits before each round's positions. It had
+/// compression 4's numbers (32, 33) before, and is refused under them by name
+/// ([`before_w_grind_refusal`]).
+const LAST_FILE_VERSION_W_ORDERS: [u8; 2] = [40, 41];
+
+/// The version of this build's one-card file under `compression`: [`LAST_FILE_VERSION_COMPRESSION`],
+/// or design W's own where its last level has its own query grind. A version names one format.
+pub const fn block_file_version(compression: ProofCompression) -> u8 {
+    match compression {
+        ProofCompression::Three if W_LAST_GRIND.is_some() => {
+            LAST_FILE_VERSION_W_ORDERS[DESIGNB_V3 as usize]
+        }
+        _ => LAST_FILE_VERSION_COMPRESSION,
+    }
+}
+
+/// [`block_file_version`] of the profile a published header's compression byte `code` names; the
+/// other profiles' where it names none (the reader then refuses the byte).
+pub(crate) fn block_file_version_of_code(code: Option<u8>) -> u8 {
+    code.and_then(|c| ProofCompression::from_compression_code(c).ok())
+        .map_or(LAST_FILE_VERSION_COMPRESSION, block_file_version)
+}
+
+/// The retired versions of design W's two-card files (0xa2 in page order version 2, 0xa3 in layout
+/// v3) whose last level grinds 18 bits before each round's positions. No reader reads them; they
+/// are refused by name ([`before_w_grind_refusal`]) and named so no new file takes their numbers.
+pub const CLUSTER_W_VERSIONS_BEFORE_GRIND: [u8; 2] =
+    [CLUSTER_FILE_VERSIONS | 34, CLUSTER_FILE_VERSIONS | 35];
+
+/// The refusal of a design W file made before its last level's own query grind ([`W_LAST_GRIND`]):
+/// a two-card file by its version, a one-card file by its version and its header's compression
+/// byte, since it had compression 4's numbers.
+pub(crate) fn before_w_grind_refusal(version: u8, code: u8) -> Option<String> {
+    let one_card = W_LAST_GRIND.is_some()
+        && code == ProofCompression::Three.code()
+        && [LAST_FILE_VERSION_TIER_KEY, LAST_FILE_VERSION_DESIGNB_V3].contains(&version);
+    (one_card || CLUSTER_W_VERSIONS_BEFORE_GRIND.contains(&version)).then(|| {
+        format!(
+            "block proof version {version:#x}: a design W file (compression 3) whose last proof \
+             grinds 18 bits before each round's positions (before its last level's own query \
+             grind); verify it with the release that made it"
+        )
+    })
+}
+
 /// The releases' versions of change U and design W: one card, the range files and design W's, each in
 /// page order version 2 and layout v3.
-const RELEASE_FILE_VERSIONS: [u8; 6] = [
+const RELEASE_FILE_VERSIONS: [u8; 8] = [
     LAST_FILE_VERSION_TIER_KEY,
     LAST_FILE_VERSION_DESIGNB_V3,
+    LAST_FILE_VERSION_W_ORDERS[0],
+    LAST_FILE_VERSION_W_ORDERS[1],
     CLUSTER_FILE_VERSIONS | LAST_FILE_VERSION_TIER_KEY,
     CLUSTER_FILE_VERSIONS | CLUSTER_DESIGNB_V3,
     CLUSTER_W_ORDERS[0],
@@ -914,9 +1020,13 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
 /// refuse each other's file by name ([`earlier_format_refusal`]).
 const CLUSTER_DESIGNB_V3: u8 = 33;
 
-/// [`CLUSTER_COMPRESSION_FILE_VERSION_W`] in page order version 2 (0xa2) and in version 3 (0xa3);
-/// 0x9d and 0x9f before the Merkle frontiers, 0x98 and 0x9a before the last level's recut.
-const CLUSTER_W_ORDERS: [u8; 2] = [CLUSTER_FILE_VERSIONS | 34, CLUSTER_FILE_VERSIONS | 35];
+/// [`CLUSTER_COMPRESSION_FILE_VERSION_W`] in page order version 2 (0xa8) and in version 3 (0xa9);
+/// 0xa2 and 0xa3 before the last level's own query grind, 0x9d and 0x9f before the Merkle
+/// frontiers, 0x98 and 0x9a before the last level's recut.
+const CLUSTER_W_ORDERS: [u8; 2] = [
+    CLUSTER_FILE_VERSIONS | LAST_FILE_VERSION_W_ORDERS[0],
+    CLUSTER_FILE_VERSIONS | LAST_FILE_VERSION_W_ORDERS[1],
+];
 
 /// The two-card files of the tier-key build on the other side of layout v3: change U's, design W's.
 const CLUSTER_FILE_VERSIONS_OTHER_ORDER: [u8; 2] = if DESIGNB_V3 {
@@ -1077,8 +1187,12 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
              verify it with the release that made it"
         ));
     }
+    if CLUSTER_W_VERSIONS_BEFORE_GRIND.contains(&version) {
+        return before_w_grind_refusal(version, ProofCompression::Three.code());
+    }
     if super::designb_tier::TIER_KEY
         && (version == LAST_FILE_VERSION_OTHER_ORDER
+            || version == LAST_FILE_VERSION_W_ORDERS[!DESIGNB_V3 as usize]
             || CLUSTER_FILE_VERSIONS_OTHER_ORDER.contains(&version))
     {
         let (made, this) = if DESIGNB_V3 { (2, 3) } else { (3, 2) };
@@ -1378,7 +1492,7 @@ pub(crate) fn compression_file(
     }
     let mut file = LAST_FILE_MAGIC.to_vec();
     file.extend_from_slice(&[
-        LAST_FILE_VERSION_COMPRESSION,
+        block_file_version(compression),
         compression.code(),
         BLOCK_WIRE_CODE,
     ]);
@@ -1559,7 +1673,9 @@ pub(crate) fn compression_file_parts(
         return Err("missing LVLF compression header".into());
     }
     if header[4] != version && !earlier_read_ok(header[4], version) {
-        if let Some(refusal) = earlier_format_refusal(header[4]) {
+        if let Some(refusal) = before_w_grind_refusal(header[4], header[5])
+            .or_else(|| earlier_format_refusal(header[4]))
+        {
             return Err(refusal);
         }
         return Err(format!(
@@ -1651,17 +1767,19 @@ mod order_version_tests {
             refusal.contains(&format!("page order version {other_order}")),
             "{refusal}"
         );
-        // Two cards: change U's file (0xa0 / 0xa1) and design W's (0xa2 / 0xa3), the same way.
+        // Two cards: change U's file (0xa0 / 0xa1) and design W's (0xa8 / 0xa9), the same way; then
+        // design W's one-card file (40 / 41).
         let (own, other) = if DESIGNB_V3 {
-            ([0xa1, 0xa3], [0xa0, 0xa2])
+            ([0xa1, 0xa9, 41], [0xa0, 0xa8, 40])
         } else {
-            ([0xa0, 0xa2], [0xa1, 0xa3])
+            ([0xa0, 0xa8, 40], [0xa1, 0xa9, 41])
         };
         assert_eq!(
             own,
             [
                 CLUSTER_COMPRESSION_FILE_VERSION,
-                CLUSTER_COMPRESSION_FILE_VERSION_W
+                CLUSTER_COMPRESSION_FILE_VERSION_W,
+                block_file_version(ProofCompression::Three),
             ]
         );
         for v in own {
@@ -1680,6 +1798,95 @@ mod order_version_tests {
         let refusal = earlier_format_refusal(LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE)
             .expect("the glue K / C file is refused");
         assert!(refusal.contains("every K / C leaf glue"), "{refusal}");
+    }
+}
+
+#[cfg(test)]
+mod w_grind_tests {
+    use super::*;
+
+    /// ★ Compression 3's own query grind is design W's: every other profile's last level is the one
+    /// it was, its text included (a tier file's chain rule holds it), and the fixed chain of the
+    /// same profile keeps the format's grind.
+    #[test]
+    fn compression_3_alone_has_its_own_query_grind() {
+        use super::super::levels::{ChainKind, levers_bound};
+        let w = super::super::designb_tier::TIER_KEY
+            && !super::super::designb_tier::TIER_LAST_EVALUATED;
+        assert_eq!(W_LAST_GRIND, w.then_some(27));
+        for level in ProofCompression::ALL {
+            let last = level.last();
+            let own = if level == ProofCompression::Three {
+                W_LAST_GRIND
+            } else {
+                None
+            };
+            assert_eq!(last.grind, own, "{level}");
+            assert_eq!(
+                format!("{last:?}").contains("grind"),
+                own.is_some(),
+                "{level}"
+            );
+            assert!(last.is_tested(), "{level}");
+            for (kind, grind) in [
+                (ChainKind::TierClosing, own),
+                (
+                    ChainKind::Bound([7; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
+                    own,
+                ),
+                (ChainKind::FixedClosing, None),
+                (ChainKind::FixedClosingHost, None),
+            ] {
+                assert_eq!(
+                    levers_bound(last, kind, 3, true).grind,
+                    grind,
+                    "{level} {kind:?}"
+                );
+                assert_eq!(
+                    levers_bound(last, kind, 3, false).grind,
+                    None,
+                    "{level} {kind:?}"
+                );
+            }
+        }
+        if !SEC160_WIDE_C3 {
+            assert_eq!(
+                format!("{:?}", ProofCompression::Four.last()),
+                "LastLevel { evaluated: true, first_fold: Some(4), final_poly: Vars(9), \
+                 rate: Sixteen, shrink: Some(2), argue_bin: Some(30) }"
+            );
+        }
+    }
+
+    /// A design W file of the 18-bit format is refused by name: two cards' by its version, one
+    /// card's by compression 4's version on a compression 3 file. Compression 4's is taken.
+    #[test]
+    fn a_w_file_before_the_grind_is_refused_by_name() {
+        let why = "before its last level's own query grind";
+        let (c3, c4) = (
+            ProofCompression::Three.code(),
+            ProofCompression::Four.code(),
+        );
+        for version in [0xa2, 0xa3] {
+            assert!(before_w_grind_refusal(version, c3).unwrap().contains(why));
+            assert!(earlier_format_refusal(version).unwrap().contains(why));
+        }
+        let mut file = LAST_FILE_MAGIC.to_vec();
+        file.extend_from_slice(&[LAST_FILE_VERSION_COMPRESSION, c3, BLOCK_WIRE_CODE]);
+        let of = |file: &[u8], c| compression_file_parts(file, c, block_file_version(c)).map(drop);
+        let old = of(&file, ProofCompression::Three);
+        file[5] = c4;
+        of(&file, ProofCompression::Four).expect("compression 4 keeps its version");
+        assert!(before_w_grind_refusal(file[4], c4).is_none());
+        if W_LAST_GRIND.is_none() {
+            return old.expect("compression 3 keeps its version");
+        }
+        assert!(old.unwrap_err().contains(why));
+        // The new version names compression 3 alone.
+        file[4] = block_file_version(ProofCompression::Three);
+        assert!(of(&file, ProofCompression::Four).is_err());
+        file[5] = c3;
+        of(&file, ProofCompression::Three).expect("design W's one-card version");
     }
 }
 
@@ -1758,6 +1965,7 @@ mod block_form_tests {
             LAST_FILE_VERSION_COMPRESSION,
             CLUSTER_COMPRESSION_FILE_VERSION,
             CLUSTER_COMPRESSION_FILE_VERSION_W,
+            block_file_version(ProofCompression::Three),
         ];
         let mut forms = std::collections::BTreeMap::<u8, Vec<(String, u8)>>::new();
         for kind in [
