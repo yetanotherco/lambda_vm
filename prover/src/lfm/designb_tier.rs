@@ -770,6 +770,26 @@ mod tests {
         assert!(TierFile::new(b"r".to_vec(), vec![entry(16), other]).is_err());
     }
 
+    /// The shards of a rebuild merge to a file of the old file's keys, every one and no other.
+    #[cfg(not(feature = "blake2b-320"))]
+    #[test]
+    fn a_rebuild_merges_to_the_old_files_keys() {
+        let file = |e: Vec<TierEntry>| TierFile::new(b"r".to_vec(), e).unwrap().to_bytes();
+        let (old, one) = (file(vec![entry(16), entry(32)]), file(vec![entry(16)]));
+        let merge = |files: &[Vec<u8>]| {
+            crate::lfm::whir_block::lean_plan::merge_tier_files(files, Some(&old))
+        };
+        assert_eq!(merge(&[one.clone(), file(vec![entry(32)])]).unwrap().0, old);
+        for files in [vec![one.clone()], vec![old.clone(), file(vec![entry(64)])]] {
+            let e = merge(&files).unwrap_err();
+            assert!(e.contains("not the old file's keys"), "{e}");
+        }
+        assert_eq!(
+            crate::lfm::whir_block::lean_plan::merge_tier_files(std::slice::from_ref(&one), None),
+            Ok((one, 1))
+        );
+    }
+
     /// ★ The pin is held to the bytes parsed, not to a re-read of the path: a file swapped on
     /// disk after the parse is refused under a key that pins the new file, and the parsed file
     /// stays accepted under the key that pins it.
