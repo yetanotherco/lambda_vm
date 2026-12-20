@@ -5190,6 +5190,7 @@ pub(crate) fn tier_upper_last(
     stop: LevelStop,
     last_level: LastLevel,
 ) -> Result<WlfmArtifacts, String> {
+    super::last_level::refuse_w_before_grind(last_level)?;
     if tiers.file.rule != tiers.rule {
         return Err(
             "the tier file was built under another chain rule (compression, stop, last level, \

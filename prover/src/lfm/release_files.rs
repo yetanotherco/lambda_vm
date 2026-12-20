@@ -114,9 +114,24 @@ fn chain_held(
     compression: ProofCompression,
     machines: usize,
 ) -> Result<(), String> {
+    // Design W's files before its last level's own query grind state compression 5's rule. No run of
+    // this build may take them, at 5 neither: every verifier refuses the proof.
+    if one.is_some() || range.is_some() {
+        super::last_level::refuse_w_before_grind(compression.last())?;
+    }
     // `states`: the file's rule; `wants`: this run's, as this build words it.
     let refused = |file: usize, states: &[u8], wants: &[u8], holds: &dyn Fn(_) -> bool| {
         let (name, env) = FILES[file];
+        if let Some(old) = PROFILES
+            .into_iter()
+            .find(|c| super::last_level::is_w_before_grind(c.last()) && holds(*c))
+        {
+            return Err(format!(
+                "the {name} ({env}) was built for {}, not for --compression {old}: take this \
+                 release's file",
+                super::last_level::W_BEFORE_GRIND
+            ));
+        }
         let built: Vec<String> = PROFILES
             .into_iter()
             .filter(|&profile| holds(profile))
@@ -497,6 +512,23 @@ pub(crate) mod tests {
             e.contains(FILES[RANGE_TIERS].1) && e.contains("--compression 4"),
             "{e}"
         );
+        // Design W's files before its last level's own query grind are named as that, never as files
+        // to run at compression 5, and no run at 5 takes them.
+        if crate::lfm::last_level::W_LAST_GRIND.is_some() {
+            let five = ProofCompression::Five;
+            let (old_one, mut old_w) = (one(five), range(five, 2));
+            old_w
+                .rule
+                .extend_from_slice(b" | design W: wraps | W list 00");
+            for (a, b, env) in [(&old_one, &w, TIERS), (&one(Three), &old_w, RANGE_TIERS)] {
+                let e = held(a, b, Three, 2).unwrap_err();
+                assert!(e.contains(FILES[env].1), "{e}");
+                assert!(e.contains(crate::lfm::last_level::W_BEFORE_GRIND), "{e}");
+                assert!(!e.contains("built for --compression 5"), "{e}");
+            }
+            let e = held(&old_one, &old_w, five, 2).unwrap_err();
+            assert!(e.contains(crate::lfm::last_level::W_BEFORE_GRIND), "{e}");
+        }
         // A file of an earlier build, its rule worded otherwise: the right level and count, and a
         // key that pins it, do not make it this build's. The refusal quotes both rules. W's too.
         let older = |rule: Vec<u8>| {

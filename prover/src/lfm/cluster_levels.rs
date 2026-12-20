@@ -5493,6 +5493,7 @@ fn check_w_range(
         });
         return Ok(());
     }
+    super::last_level::refuse_w_before_grind(last)?;
     if points.len() != leaves {
         return Err(format!(
             "a W range file carries each leaf's points only, not {} sets",

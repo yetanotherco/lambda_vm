@@ -831,6 +831,33 @@ pub(crate) fn before_w_grind_refusal(version: u8, code: u8) -> Option<String> {
     })
 }
 
+/// What a refusal calls design W's last level as it was before its own query grind.
+pub(crate) const W_BEFORE_GRIND: &str = "design W's last level before its own query grind (18 bits, which is compression 5 in this build)";
+
+/// Whether `last` is compression 3's last level without its query grind ([`W_LAST_GRIND`]): design
+/// W's old format. Compression 5 has the same stop and last level, so the old tier files state its
+/// rule. No tier chain of this build ends in it ([`refuse_w_before_grind`]).
+pub(crate) fn is_w_before_grind(last: LastLevel) -> bool {
+    W_LAST_GRIND.is_some()
+        && last
+            == LastLevel {
+                grind: None,
+                ..ProofCompression::Three.last()
+            }
+}
+
+/// Refuses a tier chain that ends in design W's old last level, whatever tier files and key state
+/// it, so a version of design W's files names one last level ([`block_file_version`]).
+pub(crate) fn refuse_w_before_grind(last: LastLevel) -> Result<(), String> {
+    if is_w_before_grind(last) {
+        return Err(format!(
+            "a tier chain ending in {W_BEFORE_GRIND}: verify the file with the release that made \
+             it: refused"
+        ));
+    }
+    Ok(())
+}
+
 /// The releases' versions of change U and design W: one card, the range files and design W's, each in
 /// page order version 2 and layout v3.
 const RELEASE_FILE_VERSIONS: [u8; 8] = [

@@ -23,7 +23,8 @@
 use super::last_level::{
     CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_W, FRONTIER_WIRE_CODE,
     GroupPointSets, LAST_FILE_HEADER, LAST_FILE_VERSION_COMPRESSION, ProofCompression,
-    W_LAST_GRIND, block_file_version, put_group_point_sets, take_group_point_sets,
+    W_BEFORE_GRIND, W_LAST_GRIND, block_file_version, is_w_before_grind, put_group_point_sets,
+    take_group_point_sets,
 };
 use super::levels::{LevelStop, MAX_LEVELS};
 use super::levels_file::BlockLevelsFile;
@@ -364,6 +365,11 @@ pub(crate) fn relabelled(parts: &Parts, check: &'static str) -> Vec<Tamper> {
             let mut file = parts.clone();
             file.level = level;
             file.header[5] = level.code();
+            // Design W's old last level is refused by name before any rule is compared.
+            let check = match is_w_before_grind(level.last()) {
+                true => W_BEFORE_GRIND,
+                false => check,
+            };
             Tamper {
                 name: format!("compression {} relabelled {level}", parts.level),
                 file,
@@ -609,6 +615,49 @@ fn a_release_w_one_card_file_refuses_every_tamper() {
     let version = block_file_version(ProofCompression::Three);
     assert_ne!(version, LAST_FILE_VERSION_COMPRESSION);
     every_tamper_is_refused(false, version, &count, Some(TIER_RULE));
+}
+
+/// A design W file made before its last level's own query grind (`TAMPER_PROOF`, two cards or one),
+/// read as compression 5 under this build's numbers: only its header bytes changed, and the tier
+/// files and the key that pins them may be the old release's, whose rule is compression 5's. It is
+/// refused by name, and unchanged it is refused by its version.
+#[test]
+#[ignore = "needs an old release file: TAMPER_PROOF, TAMPER_ELF, TAMPER_KEY and the release's words"]
+fn an_old_w_file_under_this_builds_numbers_is_refused_by_name() {
+    let read = |name: &str| {
+        let path = std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{name} {path}: {e}"))
+    };
+    let (mut proof, elf) = (read("TAMPER_PROOF"), read("TAMPER_ELF"));
+    let key = VerifierKey::from_bytes(&read("TAMPER_KEY")).expect("the verifier key");
+    let inner = proof
+        .windows(4)
+        .position(|w| w == super::last_level::LAST_FILE_MAGIC)
+        .expect("the last level's header");
+    let range = proof[8] == CLUSTER_COMPRESSION_FILE_VERSION;
+    let verdict = |proof: &[u8], level: ProofCompression| {
+        let (_, file) = if range {
+            BlockLevelsFile::from_range_published(proof, Some(level))
+        } else {
+            BlockLevelsFile::from_published(proof, Some(level))
+        }?;
+        file.verify_prepared(&elf, level, range, key.read_mode())
+    };
+    assert_eq!((proof[9], proof[inner + 5]), (3, 3), "a compression 3 file");
+    let why = verdict(&proof, ProofCompression::Three).expect_err("an old version");
+    assert!(
+        why.contains("before its last level's own query grind"),
+        "{why}"
+    );
+    println!("OLD W FILE as it is: {why}");
+    let five = ProofCompression::Five;
+    (proof[9], proof[inner + 5]) = (five.code(), five.code());
+    if range {
+        proof[inner + 4] = CLUSTER_COMPRESSION_FILE_VERSION_W;
+    }
+    let why = verdict(&proof, five).expect_err("the old last level under new numbers");
+    assert!(why.contains(W_BEFORE_GRIND), "{why}");
+    println!("OLD W FILE under this build's numbers: {why}");
 }
 
 /// The two-card format of this build's own version (under change U, or the
