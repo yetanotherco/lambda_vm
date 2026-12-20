@@ -1788,6 +1788,10 @@ impl WhirBlockPlan {
         };
         let frame = block_frame_laps(statement, program, proof_options, format, None)
             .map_err(|e| format!("statement: {e:?}"))?;
+        // The lean parts stand on every table's own interactions being its release entry's.
+        if let Some(table) = lean {
+            table.check_airs(&frame.airs.air_refs(), &frame.shapes)?;
+        }
         // Route 2: the host verifier's admission, the same fallible operation, before anything is
         // derived from the groups; the labels come from the admitted frame.
         let route2_labels = match regime {
