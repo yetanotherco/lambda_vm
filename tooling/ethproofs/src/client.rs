@@ -105,6 +105,8 @@ pub struct Http {
     api_key: String,
     attempts: u32,
     backoff: Duration,
+    /// For one attempt, its reply included.
+    attempt_timeout: Duration,
     /// For all attempts of one post, retries and their checks included.
     budget: Duration,
 }
@@ -158,8 +160,21 @@ impl Http {
             api_key,
             attempts: 3,
             backoff: Duration::from_millis(500),
+            attempt_timeout: ATTEMPT_TIMEOUT,
             budget: POST_BUDGET,
         })
+    }
+
+    /// Every wait of this sink divided by `factor`, for a replay in
+    /// fast-forward.
+    #[cfg(test)]
+    pub(crate) fn sped_up(self, factor: u32) -> Self {
+        Self {
+            backoff: self.backoff / factor,
+            attempt_timeout: self.attempt_timeout / factor,
+            budget: self.budget / factor,
+            ..self
+        }
     }
 
     /// Sets the number of attempts (at least one) and the first retry's wait
@@ -241,7 +256,7 @@ impl Sink for Http {
             sending();
             let response = agent
                 .post(&url)
-                .timeout(remaining.min(ATTEMPT_TIMEOUT))
+                .timeout(remaining.min(self.attempt_timeout))
                 .set("Authorization", &format!("Bearer {}", self.api_key))
                 .set("Content-Type", "application/json")
                 .send_string(&text);

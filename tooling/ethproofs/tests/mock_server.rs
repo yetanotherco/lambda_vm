@@ -14,7 +14,7 @@ use base64::Engine;
 use ethproofs_client::client::{DryRun, Http, PostOutcome, Sink, url_may_carry_key};
 use ethproofs_client::payload::{BlockRef, CreateCluster, DeploymentType, Proved, verifier_id};
 use ethproofs_client::pipeline::{
-    BlockJob, Follower, Timeline, Tools, Verifier, Witness, run_block, start_follower,
+    BlockJob, Follower, PUBLISHERS, Timeline, Tools, Verifier, Witness, run_block, start_follower,
 };
 use ethproofs_client::resident::ResidentProver;
 use serde_json::{Value, json};
@@ -647,7 +647,7 @@ fn the_follower_overlaps_status_posts_with_work() {
         verifier,
         Box::new(http(&mock.url)),
         Box::new(http(&mock.url)),
-        Box::new(http(&mock.url)),
+        vec![Box::new(http(&mock.url))],
     );
     assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
     follower.shutdown().unwrap();
@@ -793,7 +793,7 @@ fn start(dir: &Path, tools: Tools, sinks: [Gated; 3]) -> ethproofs_client::pipel
         verifier,
         Box::new(queued),
         Box::new(proving),
-        Box::new(proved),
+        vec![Box::new(proved)],
     )
 }
 
@@ -961,7 +961,7 @@ fn failed_status_posts_do_not_lose_the_block() {
         verifier,
         Box::new(Refusing(posts.clone())),
         Box::new(Refusing(posts.clone())),
-        Box::new(gated(&posts, &open, PostOutcome::DryRun)),
+        vec![Box::new(gated(&posts, &open, PostOutcome::DryRun))],
     );
     let job = follower_job(dir.path(), BLOCK, false);
     assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
@@ -1140,10 +1140,10 @@ fn a_queued_409_during_a_proved_retry_stops_the_retry() {
         verifier,
         Box::new(gated(&posts, &queued_open, PostOutcome::AlreadyProved)),
         Box::new(gated(&posts, &open, PostOutcome::DryRun)),
-        Box::new(Retrying {
+        vec![Box::new(Retrying {
             posts: posts.clone(),
             gate: Arc::clone(&queued_open),
-        }),
+        })],
     );
     let job = follower_job(dir.path(), BLOCK, false);
     assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
@@ -1533,7 +1533,7 @@ fn start_resident(dir: &Path, prover: ResidentProver, posts: &Posts) -> Follower
     let open = Arc::new(AtomicBool::new(true));
     let sink = || Box::new(gated(posts, &open, PostOutcome::DryRun));
     let verifier = Verifier::build(&tools, &dir.join("ethrex.elf"), dir, 2).unwrap();
-    start_follower(tools, Some(prover), verifier, sink(), sink(), sink())
+    start_follower(tools, Some(prover), verifier, sink(), sink(), vec![sink()])
 }
 
 fn enqueue(follower: &Follower, dir: &Path, block: u64) {
@@ -1709,4 +1709,201 @@ fn a_held_block_sends_proving_and_proved_only() {
     let announced: Vec<u64> = failed.iter().copied().chain([held]).collect();
     assert_eq!(posts.of("/proofs/proving"), announced);
     assert_eq!(posts.of("/proofs/proved"), [held]);
+}
+
+// ---- Several proofs published at once ----
+
+/// A sink whose posts of the blocks in `held` wait until they are let go.
+#[derive(Clone, Default)]
+struct Holding {
+    posts: Posts,
+    held: Arc<Mutex<Vec<u64>>>,
+    open: Arc<AtomicUsize>,
+    most_open: Arc<AtomicUsize>,
+}
+
+impl Holding {
+    fn new(held: impl IntoIterator<Item = u64>) -> Self {
+        Self {
+            held: Arc::new(Mutex::new(held.into_iter().collect())),
+            ..Self::default()
+        }
+    }
+
+    fn let_go(&self) {
+        self.held.lock().unwrap().clear();
+    }
+
+    fn proved(&self) -> Vec<u64> {
+        self.posts.of("/proofs/proved")
+    }
+}
+
+impl Sink for Holding {
+    fn dry_run(&self) -> bool {
+        true
+    }
+
+    fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
+        let block = body["block_number"].as_u64().unwrap();
+        self.posts.0.lock().unwrap().push((path.to_owned(), block));
+        let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_open.fetch_max(open, Ordering::SeqCst);
+        wait_until("the held post", || {
+            !self.held.lock().unwrap().contains(&block)
+        });
+        self.open.fetch_sub(1, Ordering::SeqCst);
+        Ok(PostOutcome::DryRun)
+    }
+}
+
+/// The client's follower, `PUBLISHERS` proofs at once, with `proved` as
+/// every publisher's sink and free status posts recorded with its own.
+fn start_publishing(dir: &Path, tools: Tools, proved: &Holding) -> Follower {
+    let open = Arc::new(AtomicBool::new(true));
+    let status = || Box::new(gated(&proved.posts, &open, PostOutcome::DryRun));
+    let verifier = Verifier::build(&tools, &dir.join("ethrex.elf"), dir, 2).unwrap();
+    let sinks = (0..PUBLISHERS)
+        .map(|_| Box::new(proved.clone()) as Box<dyn Sink + Send>)
+        .collect();
+    start_follower(tools, None, verifier, status(), status(), sinks)
+}
+
+/// Enqueues `block` and waits until it is proved.
+fn prove(follower: &Follower, dir: &Path, block: u64) {
+    enqueue(follower, dir, block);
+    wait_for(&proof_of(dir, block));
+}
+
+/// A send that gets no answer holds neither the next blocks' sends nor
+/// fetching and proving, and each block's stages still go out in order.
+#[test]
+fn a_held_send_does_not_hold_the_next_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    let proved = Holding::new([BLOCK]);
+    let follower = start_publishing(dir.path(), tools, &proved);
+    let blocks: Vec<u64> = (BLOCK..BLOCK + 10).collect();
+    for &block in &blocks {
+        prove(&follower, dir.path(), block);
+        wait_published(&proved.posts, block);
+    }
+    // The first block's send is still open.
+    assert_eq!(proved.held.lock().unwrap().len(), 1);
+    assert!(proved.open.load(Ordering::SeqCst) >= 1);
+    proved.let_go();
+    follower.shutdown().unwrap();
+    assert_eq!(proved.proved(), blocks);
+    let posts = proved.posts.0.lock().unwrap();
+    for block in blocks {
+        let stages: Vec<_> = posts.iter().filter(|post| post.1 == block).collect();
+        let stages: Vec<_> = stages.iter().map(|post| post.0.as_str()).collect();
+        assert_eq!(
+            stages,
+            ["/proofs/queued", "/proofs/proving", "/proofs/proved"]
+        );
+    }
+}
+
+/// With every send held, `PUBLISHERS` are open and four proofs wait; the
+/// next proof drops the oldest waiting one, and proving never stops. The
+/// shutdown then sends everything else, once.
+#[test]
+fn held_sends_are_bounded_and_the_shutdown_sends_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    let blocks = BLOCK..BLOCK + PUBLISHERS as u64 + 5;
+    let proved = Holding::new(blocks.clone());
+    let follower = start_publishing(dir.path(), tools, &proved);
+    for block in blocks.clone() {
+        prove(&follower, dir.path(), block);
+        if block < BLOCK + PUBLISHERS as u64 {
+            wait_published(&proved.posts, block);
+        }
+    }
+    // The proof's file appears just before its hand-off.
+    let dropped = BLOCK + PUBLISHERS as u64;
+    let body = |block| {
+        dir.path()
+            .join(format!("block-{block}/proved_{block}.json"))
+            .exists()
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(proved.open.load(Ordering::SeqCst), PUBLISHERS);
+    // Only the proofs being sent were read into memory.
+    assert_eq!(blocks.clone().filter(|b| body(*b)).count(), PUBLISHERS);
+    let release = {
+        let proved = proved.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            proved.let_go();
+        })
+    };
+    follower.shutdown().unwrap();
+    release.join().unwrap();
+    let mut sent = proved.proved();
+    sent.sort_unstable();
+    let expected: Vec<u64> = blocks.filter(|block| *block != dropped).collect();
+    assert_eq!(sent, expected);
+    assert_eq!(proved.most_open.load(Ordering::SeqCst), PUBLISHERS);
+}
+
+/// Two proofs of one height, as after a reorg: the second one waits until
+/// the first one's publication ended, while other blocks go out.
+#[test]
+fn two_proofs_of_one_height_are_never_sent_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    let proved = Holding::new([BLOCK]);
+    let follower = start_publishing(dir.path(), tools, &proved);
+    prove(&follower, dir.path(), BLOCK);
+    wait_published(&proved.posts, BLOCK);
+    let mut again = follower_job(dir.path(), BLOCK, false);
+    again.work_dir = dir.path().join("block-again");
+    let second = again.work_dir.join(format!("proof_{BLOCK}.bin"));
+    assert!(follower.enqueue(again, Timeline::new(BLOCK, None, SystemTime::now())));
+    wait_for(&second);
+    prove(&follower, dir.path(), BLOCK + 1);
+    wait_published(&proved.posts, BLOCK + 1);
+    assert_eq!(proved.proved(), [BLOCK, BLOCK + 1]);
+    proved.let_go();
+    follower.shutdown().unwrap();
+    assert_eq!(proved.proved(), [BLOCK, BLOCK + 1, BLOCK]);
+}
+
+/// Proofs sent together are still verified one at a time, so the host does
+/// no more beside the prover than with one publisher.
+#[test]
+fn proofs_are_verified_one_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    tools.cli = script(
+        dir.path(),
+        "verifying-cli",
+        &format!(
+            r#"[ "$1" = verify ] || exec '{cli}' "$@"
+mkdir '{dir}/verifying' || {{ : > '{dir}/overlap'; exit 1; }}
+sleep 0.3
+rmdir '{dir}/verifying'
+echo done >> '{dir}/verified'"#,
+            cli = tools.cli.display(),
+            dir = dir.path().display()
+        ),
+    );
+    let blocks = BLOCK..BLOCK + PUBLISHERS as u64;
+    let proved = Holding::new(blocks.clone());
+    let follower = start_publishing(dir.path(), tools, &proved);
+    for block in blocks {
+        prove(&follower, dir.path(), block);
+        wait_published(&proved.posts, block);
+    }
+    proved.let_go();
+    follower.shutdown().unwrap();
+    assert!(!dir.path().join("overlap").exists());
+    let verified = std::fs::read_to_string(dir.path().join("verified")).unwrap();
+    assert_eq!(verified.lines().count(), PUBLISHERS);
 }

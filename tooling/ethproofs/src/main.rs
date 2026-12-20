@@ -234,7 +234,9 @@ fn run(args: Cli) -> Result<(), String> {
             Ok(Box::new(DryRun::new(std::io::stdout())))
         }
     };
-    let sink = make_sink()?;
+    let proved_sinks = (0..pipeline::PUBLISHERS)
+        .map(|_| make_sink())
+        .collect::<Result<Vec<_>, _>>()?;
     std::fs::create_dir_all(&args.work_dir)
         .map_err(|e| format!("cannot create {}: {e}", args.work_dir.display()))?;
     // Removed if pinning the guest or the prover fails, so a restart loop
@@ -309,7 +311,14 @@ fn run(args: Cli) -> Result<(), String> {
         ),
         _ => None,
     };
-    let follower = start_follower(tools, resident, verifier, make_sink()?, make_sink()?, sink);
+    let follower = start_follower(
+        tools,
+        resident,
+        verifier,
+        make_sink()?,
+        make_sink()?,
+        proved_sinks,
+    );
     match args.block {
         Some(number) => {
             let timeline = Timeline::new(number, None, std::time::SystemTime::now());
