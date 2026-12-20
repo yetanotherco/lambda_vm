@@ -1030,13 +1030,14 @@ fn flat_entries(f: &Flat, first: usize) -> Vec<Entry> {
     es
 }
 
-/// Each release macro's structure across blocks, by its record's address, the record held
-/// beside it (so the address is never another record's while the entry lives).
+/// The structure of each release macro a block used, across blocks, by its record's address, the
+/// record held beside it (so the address is never another record's while the entry lives).
 pub(crate) type PrepCache = Mutex<HashMap<usize, (Arc<GroupRec>, Arc<Prep>)>>;
 
-/// [`V2`] of a walk: no group's leaves expanded. `cache` holds the structure of each record a
-/// group took from the release macros (a captured group: its record is the memo's, shared by
-/// every instance); an emitted group's record is its own and is not cached.
+/// [`V2`] of a walk: no group's leaves expanded. `cache` keeps the structure of each record a
+/// group took from the release macros (a captured group: its record is the memo's or the macro
+/// file's, shared by every instance), made and checked the first time a block uses it; an emitted
+/// group's record is its own and is not cached.
 pub(crate) fn v2_of(
     parts: &WalkParts,
     rom: &RomMap,
@@ -1055,6 +1056,10 @@ pub(crate) fn v2_of(
                 return Ok(Arc::clone(p));
             }
             let p = Arc::new(Prep::of(&g.rec, rom, facts)?);
+            if g.cap.is_some() {
+                let held = (Arc::clone(&g.rec), Arc::clone(&p));
+                cache.lock().unwrap().insert(id, held);
+            }
             Ok(p)
         })
         .collect::<Result<_, String>>()?;
