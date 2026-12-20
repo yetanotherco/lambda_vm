@@ -194,8 +194,11 @@ host's evaluation no longer pins them. Addresses, selectors, modes and
 `is_real` stay pinned.
 
 Where it is on (`levels::level1_witness_mult`), a verifier constant that no
-proof field feeds, and only for the BLAKE3 suite (`LEVEL1_WITNESS_MULT` is
-false under `blake2b-256` and `blake2b-320`):
+proof field feeds, for the BLAKE3 suite and for design B's 160-bit build
+(`blake2b-320` with `canon-tiers`, `levels::SEC160_WITNESS_MULT`, whose
+`B2L_HEAD` send slots the validator counts as `B3L_HEAD`'s);
+`LEVEL1_WITNESS_MULT` is false under `blake2b-256` and in the 160-bit build
+without `canon-tiers`:
 
 - **With a release key** (features `tier-key` and up: the verifier holds a
   pinned file of level-1 bodies and a pinned file of the levels above): level 1

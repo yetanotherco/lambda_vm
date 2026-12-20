@@ -575,7 +575,13 @@ mod tests {
         let paths = "before each tree's canonical frontier";
         let pieces = "before the ladder's steps and the chain's rounds were piece calls";
         let grind = "before its last level's own query grind";
-        let (own, others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
+        let before_wm = "send counts are program text";
+        let (own, others): (_, &[(u8, &str)]) = if cfg!(all(
+            feature = "blake2b-320",
+            feature = "canon-tiers"
+        )) {
+            (48, &[(14, tiers), (15, before_wm)])
+        } else if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             let glue = "before the K / C groups' closed items";
             (
@@ -618,7 +624,12 @@ mod tests {
         } else {
             (14, &[(15, tiers)])
         };
-        let (range_own, range_others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
+        let (range_own, range_others): (_, &[(u8, &str)]) = if cfg!(all(
+            feature = "blake2b-320",
+            feature = "canon-tiers"
+        )) {
+            (0xb0, &[(0x88, tiers), (0x89, before_wm)])
+        } else if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             (
                 0xac,

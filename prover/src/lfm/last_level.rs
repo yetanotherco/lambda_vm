@@ -722,7 +722,9 @@ pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 /// 15 in a build with the canonical tier rule (`canon-tiers`): the tier rule
 /// is a rule of the version, so each build refuses the other's file by name
 /// ([`earlier_format_refusal`]).
-pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_LAST_EVALUATED {
+pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::levels::SEC160_WITNESS_MULT {
+    LAST_FILE_VERSION_SEC160_WM
+} else if super::designb_tier::TIER_LAST_EVALUATED {
     LAST_FILE_VERSIONS_TIER_EVAL[DESIGNB_V3 as usize]
 } else if super::designb_tier::TIER_KEY {
     if DESIGNB_V3 {
@@ -735,6 +737,18 @@ pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_LAST_
 } else {
     14
 };
+
+/// [`LAST_FILE_VERSION_COMPRESSION`] in design B's 160-bit build ([`super::levels::SEC160_WITNESS_MULT`]:
+/// `blake2b-320` with `canon-tiers`): every level of the bound chain takes its send counts as witness,
+/// `B2L_HEAD`'s included, and leaves them out of the columns digest. The range file is
+/// `CLUSTER_FILE_VERSIONS | 48` (0xb0). The same build's files before (15, 0x89) are refused by name
+/// ([`SEC160_BEFORE_WM`]).
+pub const LAST_FILE_VERSION_SEC160_WM: u8 = 48;
+
+/// The versions design B's 160-bit build wrote while its send counts were program text: one card (15)
+/// and the range file (0x89). Refused by name in that build alone ([`earlier_format_refusal`]); the
+/// 128-bit canon-tiers build still writes these numbers.
+pub const SEC160_BEFORE_WM: [u8; 2] = [15, CLUSTER_FILE_VERSIONS | 9];
 
 /// [`LAST_FILE_VERSION_COMPRESSION`] under design B change U (feature `tier-key`,
 /// [`super::designb_tier`]): level 1's identity a published word, levels 2 on closing levels from
@@ -1067,7 +1081,9 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// layout (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1`]);
 /// 0x89 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
 pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
-    | if super::designb_tier::TIER_LAST_EVALUATED {
+    | if super::levels::SEC160_WITNESS_MULT {
+        LAST_FILE_VERSION_SEC160_WM
+    } else if super::designb_tier::TIER_LAST_EVALUATED {
         LAST_FILE_VERSIONS_TIER_EVAL[DESIGNB_V3 as usize]
     } else if DESIGNB_V3 {
         CLUSTER_DESIGNB_V3
@@ -1211,6 +1227,13 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    if super::levels::SEC160_WITNESS_MULT && SEC160_BEFORE_WM.contains(&version) {
+        return Some(format!(
+            "block proof version {version:#x}: a 160-bit design B file whose send counts are \
+             program text (before witness multiplicities at 160 bits); verify it with the release \
+             that made it"
+        ));
+    }
     if LAST_FILE_VERSIONS_BEFORE_STEP_PIECES.contains(&version)
         || LAST_FILE_VERSIONS_TIER_EVAL_BEFORE_STEP_PIECES
             .contains(&(version & !CLUSTER_FILE_VERSIONS))

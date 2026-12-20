@@ -431,10 +431,18 @@ pub(crate) fn levers_bound(
 /// 1, the upper levels, the join and the last level alike ([`level1_witness_mult`]). A verifier
 /// constant of the format; `false` is the format before design B, byte for byte. Every builder of
 /// such a level reserves the sink under the same rule (the leaf, the legs, the cluster join).
-/// Not under either BLAKE2b feature (`blake2b-256`, `blake2b-320`): their `B2L_HEAD` rows are not
-/// covered (`validator::check_witness_mult`), so the lever is reviewed for the BLAKE3 suite only.
+/// Under the BLAKE2b features only in design B's 160-bit build ([`SEC160_WITNESS_MULT`]), whose
+/// `B2L_HEAD` send slots the validator counts (`validator::send_slots`); `blake2b-256` and the
+/// 160-bit build without design B keep their send counts as program text.
 pub(crate) const LEVEL1_WITNESS_MULT: bool =
-    !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"));
+    !cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) || SEC160_WITNESS_MULT;
+
+/// ★ FORMAT: whether the 160-bit suite (`blake2b-320`) takes witness multiplicities: in design B's
+/// build (`canon-tiers`) alone, where the release key's level-1 bodies leave the counts out, so the
+/// columns digest must too. A verifier constant; its files take versions of their own
+/// ([`super::last_level::LAST_FILE_VERSION_SEC160_WM`]) and refuse the ones before by name.
+pub(crate) const SEC160_WITNESS_MULT: bool =
+    cfg!(all(feature = "blake2b-320", feature = "canon-tiers"));
 
 /// Whether today's chain's level 1 is under witness multiplicities ([`LEVEL1_WITNESS_MULT`]).
 pub(crate) const fn level1_witness_mult_on() -> bool {

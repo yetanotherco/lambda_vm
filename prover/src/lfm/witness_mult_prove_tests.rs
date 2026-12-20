@@ -214,6 +214,56 @@ fn a_padding_rows_send_to_the_sink_does_no_harm() {
     assert_eq!(proof.public_words, want, "and move no public word");
 }
 
+/// One BLAKE2b compression of a zero block under the lever, its first output word published (its
+/// count one): `B2L_HEAD`'s send counts free, as the 160-bit suite's design B build takes them.
+#[cfg(feature = "blake2b-320")]
+fn b2l_program() -> LfmProgram {
+    use super::builder::{B2Cv, B2Half};
+    let mut b = LfmBuilder::new().with_witness_mult();
+    let z = b.digest_const([FE::zero(); 4]).as_cell();
+    let out = b.b2_compress(
+        super::b3l_tables::b2l_outlen() as u8,
+        B2Cv::Iv,
+        [B2Half::Lanes([z; 4]), B2Half::Lanes([z; 4])],
+        128,
+        true,
+        false,
+        false,
+    );
+    b.public(out.words[0]);
+    compile(b.finish())
+}
+
+/// ★ FORGERY at 160 bits: a wrong count of a `B2L_HEAD` output. The honest program proves and
+/// verifies with the counts free; the published word's count (one read) raised to two, then dropped
+/// to zero, leaves its token unbalanced and is refused.
+#[cfg(feature = "blake2b-320")]
+#[test]
+fn a_wrong_b2l_count_is_refused() {
+    use super::blake2b_lean::head as h;
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
+    let _fast = test_format::set(Some(2));
+    let honest = b2l_program();
+    super::validator::check_witness_mult(&honest).expect("the sink and one send slot an address");
+    let build = build(&honest);
+    assert!(build.artifacts.witness_mult);
+    let exec = execute(&honest, &[]).expect("executes");
+    assert!(
+        verifies(&build, &prove(&build, &honest, exec)),
+        "the honest proof verifies"
+    );
+    assert_eq!(*honest.groups.b2l.at(0, h::OCNT), FE::one());
+    for m in [FE::from(2u64), FE::zero()] {
+        let mut forged = b2l_program();
+        forged.groups.b2l.set(0, h::OCNT, m);
+        let exec = execute(&forged, &[]).expect("executes");
+        assert!(
+            !verifies(&build, &prove(&build, &forged, exec)),
+            "a B2L count of {m:?} under one read is refused"
+        );
+    }
+}
+
 /// The `LFM_LANES` rows of `program`: (unpack row, pack row).
 fn lanes_rows(program: &LfmProgram) -> (usize, usize) {
     let g = &program.groups.lanes;
