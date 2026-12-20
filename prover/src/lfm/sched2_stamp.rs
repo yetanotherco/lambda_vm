@@ -13,6 +13,7 @@
 //! checked at the group's end ([`StampCall::selects_hold`]); a group that differs is emitted in full.
 //! The whole form is pinned by the verifier key (section (d) of the K / C bundle).
 
+use super::super::super::builder::kc_piece::TemplateReads;
 use super::super::super::instr::{B2lCv, B2lHalf, B3lBlock, B3lCv};
 use super::*;
 
@@ -589,7 +590,8 @@ fn hint_info_of(body: u128, rom: &RomMap, facts: &FactsMap) -> Option<StampInfo>
     let mut h = blake3::Hasher::new();
     h.update(b"design B hint leaf");
     h.update(&body.to_le_bytes());
-    let i = StampInfo::of(*h.finalize().as_bytes(), 1, &s, rom, facts).ok()?;
+    let id = (*h.finalize().as_bytes(), 1, TemplateReads::default());
+    let i = StampInfo::of(id, &s, rom, facts).ok()?;
     (i.prep.span() == Some((0, 1)) && i.port_reads.is_empty() && i.val_reads.is_empty())
         .then_some(i)
 }
@@ -642,9 +644,9 @@ pub(crate) fn load(rom: &RomMap, facts: &FactsMap) -> Result<(), String> {
             let all: Vec<_> = rel.stamps().collect();
             let made = all
                 .par_iter()
-                .map(|&(d, n, s)| match s {
+                .map(|&(d, n, reads, s)| match s {
                     Some(s) if s.runs.iter().all(|r| rom.contains_key(&r.body)) => {
-                        StampInfo::of(*d, n, s, rom, facts).map(Some).map_err(|e| {
+                        StampInfo::of((*d, n, reads), s, rom, facts).map(Some).map_err(|e| {
                             format!(
                                 "design B verify: the piece library's template {}: {e}: refused",
                                 super::super::super::kc_bundle::hex(d)
@@ -668,9 +670,9 @@ pub(crate) fn load(rom: &RomMap, facts: &FactsMap) -> Result<(), String> {
 }
 
 impl StampInfo {
+    /// Template `digest` of `n_addrs` addresses whose body reads `body_reads` outside its own cells.
     fn of(
-        digest: [u8; 32],
-        n_addrs: u64,
+        (digest, n_addrs, body_reads): ([u8; 32], u64, TemplateReads<'_>),
         s: &Stamp,
         rom: &RomMap,
         facts: &FactsMap,
@@ -696,6 +698,22 @@ impl StampInfo {
             return Err("it writes past its addresses".into());
         }
         let (port_reads, val_reads) = prep.reads()?;
+        // Every cell its leaves read outside is one its body reads: a constant the builder's word is
+        // checked at, or a port whose read is counted.
+        for &(v, len) in &val_reads {
+            let end = v.checked_add(len).ok_or("a read past 2^64")?;
+            if let Some(a) = (v..end).find(|&a| !body_reads.has_const(a)) {
+                return Err(format!("its leaves read address {a}, which its body does not"));
+            }
+        }
+        let baked = s.reads.iter().map(|&(i, _)| (i, 1));
+        for (i, len) in port_reads.iter().copied().chain(baked) {
+            let i = u64::from(i);
+            let end = i.checked_add(len).ok_or("a port past 2^64")?;
+            if let Some(p) = (i..end).find(|&p| !body_reads.has_port(p)) {
+                return Err(format!("its leaves read port {p}, which its body does not"));
+            }
+        }
         let leaves = kcclose::recipe_leaves(&rec);
         let mut comps: Vec<Comp> = Vec::new();
         let mut consts: Vec<u64> = Vec::new();
@@ -1080,8 +1098,22 @@ mod tests {
     }
 
     fn info(s: &Stamp) -> Result<StampInfo, String> {
+        info_reading(s, &[], 0b11)
+    }
+
+    /// The template `s` of a body that reads the constants `consts` and the ports of `ports`' bits
+    /// (RB reads two cells: its port and the one after it).
+    fn info_reading(
+        s: &Stamp,
+        consts: &[(u64, [u64; 4])],
+        ports: u64,
+    ) -> Result<StampInfo, String> {
         let k = key2();
-        StampInfo::of(D, 3, s, &k.rom, &k.facts)
+        let reads = TemplateReads {
+            consts,
+            ports: &[ports],
+        };
+        StampInfo::of((D, 3, reads), s, &k.rom, &k.facts)
     }
 
     /// The front writes [1, 3); the group at 3: one WB leaf at +0, then two stamped calls, the
@@ -1176,6 +1208,25 @@ mod tests {
         assert!(e.contains("rows"), "{e}");
         let e = refused(&|s| s.runs[1].base[0] = Rc::Own(7));
         assert!(e.contains("past its addresses"), "{e}");
+    }
+
+    /// ★ M1: a template whose leaves read a port or a release address its body does not is refused
+    /// at load.
+    #[test]
+    fn a_template_reading_what_its_body_does_not_is_refused() {
+        let refused = |r: Result<StampInfo, String>, what: &str| {
+            let e = r.err().expect("refused");
+            assert!(e.contains(what), "{e}");
+        };
+        refused(info_reading(&stamp(), &[], 0b01), "its leaves read port 1");
+        refused(info_reading(&stamp(), &[], 0b10), "its leaves read port 0");
+        let mut s = stamp();
+        s.runs[1].base[3] = Rc::Val(1);
+        s.reads.clear();
+        let w = [1u64, 0, 0, 0];
+        info_reading(&s, &[(1, w), (2, w)], 0).expect("both constants named");
+        refused(info_reading(&s, &[(1, w)], 0), "its leaves read address 2");
+        refused(info_reading(&s, &[(2, w)], 0), "its leaves read address 1");
     }
 
     /// ★ M1: the prover's check of a stamped call: its real leaves are the template's at one interface;

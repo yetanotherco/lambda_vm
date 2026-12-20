@@ -95,6 +95,27 @@ pub(crate) struct Template {
     stamp: Option<Stamp>,
 }
 
+/// What a template's body reads outside its own cells: the release constants (ascending, each with
+/// its word, checked on the builder before a hit) and the ports (one bit a port, each read once).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TemplateReads<'a> {
+    pub(crate) consts: &'a [(u64, [u64; 4])],
+    pub(crate) ports: &'a [u64],
+}
+
+impl TemplateReads<'_> {
+    pub(crate) fn has_const(&self, a: u64) -> bool {
+        self.consts.binary_search_by_key(&a, |c| c.0).is_ok()
+    }
+
+    pub(crate) fn has_port(&self, i: u64) -> bool {
+        usize::try_from(i / 64)
+            .ok()
+            .and_then(|w| self.ports.get(w))
+            .is_some_and(|b| b >> (i % 64) & 1 == 1)
+    }
+}
+
 /// Counts of what a library did.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PieceStats {
@@ -1725,11 +1746,18 @@ impl PieceRelease {
             .find(|&i| *self.entries[i].words == *key)
     }
 
-    /// Every template's leaves and key digest, in the entries' order.
-    pub(crate) fn stamps(&self) -> impl Iterator<Item = (&[u8; 32], u64, Option<&Stamp>)> {
-        self.entries
-            .iter()
-            .map(|e| (&e.digest, e.t.n_addrs, e.t.stamp.as_ref()))
+    /// Every template's key digest, address count, reads outside its own cells and leaves, in the
+    /// entries' order.
+    pub(crate) fn stamps(
+        &self,
+    ) -> impl Iterator<Item = (&[u8; 32], u64, TemplateReads<'_>, Option<&Stamp>)> {
+        self.entries.iter().map(|e| {
+            let reads = TemplateReads {
+                consts: &e.t.abs_reads,
+                ports: &e.t.port_reads,
+            };
+            (&e.digest, e.t.n_addrs, reads, e.t.stamp.as_ref())
+        })
     }
 
     /// ★ Layout v3's cut library for one F / W / P group's full emission, the same on the prover
