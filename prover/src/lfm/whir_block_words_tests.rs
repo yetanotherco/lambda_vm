@@ -2635,10 +2635,11 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
     // program changes on purpose.
     // Last moved by the CPU's JAL/JALR link binding and its `word_instr·ALU` (constraints 38-40)
     // and CPU32's `(1 − μ)·ALU` (its constraint 32), both builds. Both builds' pins of this and
-    // the five statement tests below last moved by design B's level-1 emitters (uniform
-    // constants, the stacked weight's prefix tree, one-output selects, witness send counts).
-    const PIN_PRODUCTION: &str = "4645a19ec50a6b2f499116201c2020396ad7d59eb301d2b5350938cc5062a195";
-    const PIN_TEST: &str = "e6fa73b9ac7c8df3689951f487a2aa2079cede7b72eef7755608a1d6c9811d50";
+    // the five statement tests below last moved by the closed constant pool of the ordinary
+    // level 1 (b28201e50: a constant outside the release list is a fresh row, never interned) and
+    // its instance values as literals (94404b92a).
+    const PIN_PRODUCTION: &str = "846189d8055da68ab558c1f2f8a47338cdea7615bd92c7b145c5cd22d206649a";
+    const PIN_TEST: &str = "42c0a30e39601029a79b69831c410a8950ed219a1b5e5986f42d6c16d9e65eac";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -2752,8 +2753,8 @@ fn the_default_blocks_level_1_program_with_the_sha256_tables_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "23362ece619c51049f0b23ec2f0a13ea4863168941d90261c041a5e2f849aa52";
-    const PIN_TEST: &str = "60573d0623d7b8a9f385a17b88ebfad9996b4e0e5a9f9731d2ca7d8418981c31";
+    const PIN_PRODUCTION: &str = "a9e62634e43bb71f017231f9aa2a81e1459db5166ad9f61eef25078c030de83c";
+    const PIN_TEST: &str = "c318b76d621a51d2516cd1b02c7e64c8bfddb1341e42f8cf558fd0010638564e";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -2851,8 +2852,8 @@ fn the_default_blocks_level_1_program_with_the_arithmetic_tables_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "e907693c7d36ab7225cf776f660155acf61e2e7c95d79b4385c7c417d7798187";
-    const PIN_TEST: &str = "2752270fb3cf5a42b432b0eacbdd6e7952ef0c88f132fa8817b09134119e0e53";
+    const PIN_PRODUCTION: &str = "7ea30e73fcd3b790048655046a484198e5e1fd8acfe4c846a3d4f5afa2a8e304";
+    const PIN_TEST: &str = "7d18f13f65842886872158403e53d15ce0ac534a0cb3c919e5d0ef37b8635cab";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -2934,8 +2935,8 @@ fn the_default_blocks_level_1_program_with_the_field_tables_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "1d2a438f565d83cb3de025dda13af3d1ff28d5ff83abfe20ed0202e461f21879";
-    const PIN_TEST: &str = "d5979d74cd81edac0a06898ddac823ab4a0ec2bc11a42dee6a4f2c74b0494f6d";
+    const PIN_PRODUCTION: &str = "2088fbe49987b3675486dda652c31e52e198b68cfab5596d7a655b0a84f572aa";
+    const PIN_TEST: &str = "b491c1273b57f0428c46a5857470914ababfcb17567c9c1b15a297767ba2b4b7";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -3017,8 +3018,8 @@ fn the_default_blocks_level_1_program_with_the_bn254_tables_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "1a7f027d3f09748275db68b7fada6bcb80b283f8d1dc971edf7520f85bf0c964";
-    const PIN_TEST: &str = "d664f9cdd3033343dab18a3dfad0808852b3919a9fe0171f67d78bc37ee95a9e";
+    const PIN_PRODUCTION: &str = "78fdd6f5f5ab5bbc0e230a6e5ef51b4f5f3514de680daeee00005e906fb31632";
+    const PIN_TEST: &str = "b0f4dd677db2e2c007c54d018303e06a1d565412436084f996d401ed80947927";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -3051,8 +3052,8 @@ fn the_default_blocks_level_1_program_with_the_bn254_call_table_alone_is_pinned(
         crate::security_posture::name(),
         names.len(),
     );
-    const PIN_PRODUCTION: &str = "392659f8059624b74b56a79fde4c1f6e3364b4e39a6680ac33e6a3d150e89211";
-    const PIN_TEST: &str = "dd571fb38ae2632b9c1becdccad044e39413a41a4ab5099c224c91a3456c2e01";
+    const PIN_PRODUCTION: &str = "f53f9d207438708df5ce04ca8349954f45a14e6cbe6499ea6944c581c04c9ac8";
+    const PIN_TEST: &str = "df06e9399943f6a2ad074de8c3b25b01125b8b5e093d37e819ef681eb443e6c3";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -3397,8 +3398,8 @@ fn the_default_blocks_level_1_program_takes_the_blake2b_tables() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "870710b05a724a43583e4942754e762dd29640b5d513c70c413d20c2d981acc4";
-    const PIN_TEST: &str = "615f15deac753d6f79e62a194dce0e94413c580121fe78368520063aeedd0391";
+    const PIN_PRODUCTION: &str = "985a8b17cb425a2ac7e24352bab836015774365a1a96cb27496948dbdeda0955";
+    const PIN_TEST: &str = "97a7b089ed2cfb962809206a0fcce7a13fd4fb238efd80ff5738fdac6a8601d0";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
