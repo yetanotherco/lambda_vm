@@ -34,6 +34,8 @@ use kc_body::ConstUse;
 use kc_body::piece::{PieceKey, PieceOut, Ports, Wires};
 use math::field::traits::IsPrimeField;
 
+use super::super::designb_host::L1_ORDER_VERSION;
+use super::super::designb_host::sched2::stamp::{Stamp, StampCall, Stamped};
 use super::super::word::ext_word;
 use super::{Addr, Bit, Cell, Ext, Felt, Instr, LfmBuilder, NO_WORD, census_hook};
 use crate::tables::types::{FE, FEE, GoldilocksField};
@@ -87,6 +89,9 @@ pub(crate) struct Template {
     refuse: Option<&'static str>,
     /// Recorded by a full run, with the read check.
     checked: bool,
+    /// The leaves the walk gives a call ([`Stamp`]), in the release form only; `None`: a hit runs
+    /// its body.
+    stamp: Option<Stamp>,
 }
 
 /// Counts of what a library did.
@@ -139,6 +144,18 @@ impl PieceModes {
     }
 }
 
+/// What the release recording keeps of one itemized call ([`PieceLib::keep`]).
+pub(crate) struct KeptCall {
+    pub(crate) anchor: u64,
+    pub(crate) n_addrs: u64,
+    pub(crate) ports: Vec<u64>,
+    /// The own offsets the body hands out.
+    pub(crate) outs: Vec<u64>,
+}
+
+/// The scope of a stamped call's placeholder row in the walk's marks.
+pub(crate) const STAMP_LABEL: &str = "piece_stamp";
+
 /// The templates of one bucket, each with its exact key.
 type Bucket = Vec<(Box<[u64]>, Template)>;
 
@@ -179,6 +196,23 @@ pub(crate) struct PieceLib {
     /// Under a pinned release, per key id ([`Self::key_ids`]): its digest ([`key_digest`]) and
     /// whether it is a hit, decided at the id's first call.
     pub(crate) ids: Vec<([u8; 32], bool)>,
+    /// Under a pinned release, per template ([`PieceRelease::entries`]) its key id plus one (0: no
+    /// call yet); id 0 is every call of a key the release does not hold.
+    tid: Vec<u32>,
+    /// Take calls inside a body with its code rows set too (an F / W / P group of the closed
+    /// program): a decided row is the pool's row of its word ([`LfmBuilder::set_kc_codes`] checks
+    /// each), so the body is the pool's. Off: such a call runs its body (F3).
+    pub(crate) codes: bool,
+    /// The verifier's walk: a hit whose template has its leaves ([`Template::stamp`]) is stamped:
+    /// the builder moved past it, one placeholder row of its own scope in its place.
+    pub(crate) stamping: bool,
+    /// The stamped calls, in order, and their port addresses.
+    pub(crate) stamps: Vec<StampCall>,
+    pub(crate) stamp_ports: Vec<u64>,
+    /// The release recording: keep what [`super::super::designb_host::sched2::stamp::of_call`]
+    /// reads of each itemized call ([`KeptCall`], one a call).
+    pub(crate) keep: bool,
+    pub(crate) kept: Vec<KeptCall>,
     /// Test census: while `timed`, per label, replayed calls and the nanoseconds their lookup and
     /// replay took in the builder (the timer pair included).
     #[cfg(test)]
@@ -213,6 +247,13 @@ impl PieceLib {
             key_ids: HashMap::new(),
             pinned: None,
             ids: Vec::new(),
+            tid: Vec::new(),
+            codes: false,
+            stamping: false,
+            stamps: Vec::new(),
+            stamp_ports: Vec::new(),
+            keep: false,
+            kept: Vec::new(),
             #[cfg(test)]
             timed: false,
             #[cfg(test)]
@@ -759,6 +800,138 @@ impl LfmBuilder {
             })
     }
 
+    /// Whether `a` is the zero cell or a release constant: what a leaf's body holds by address.
+    pub(crate) fn is_release(&self, a: u64) -> bool {
+        a == 0
+            || (a < self.release_end
+                && a.checked_sub(self.closed_lo)
+                    .and_then(|i| self.closed_words.get(i as usize))
+                    .is_some_and(|w| *w != NO_WORD))
+    }
+
+    /// The key id of a call under a pinned release: template `ix`'s (its hit decided at the
+    /// key's first call, on this builder's closed pool: the template's constants hold their
+    /// recorded words), or id 0 for a key the release does not hold.
+    fn pinned_id(&self, lib: &mut PieceLib, rel: &'static PieceRelease, ix: Option<usize>) -> u32 {
+        if lib.tid.is_empty() {
+            lib.tid = vec![0; rel.entries.len()];
+            lib.ids = vec![([0; 32], false)];
+        }
+        let Some(ix) = ix else { return 0 };
+        if lib.tid[ix] == 0 {
+            let e = &rel.entries[ix];
+            lib.tid[ix] = lib.ids.len() as u32 + 1;
+            lib.ids
+                .push((e.digest, self.release_words_hold(&e.t.abs_reads)));
+        }
+        lib.tid[ix] - 1
+    }
+
+    /// A hit of the walk's full run, stamped: the builder moves past the body as a replay does
+    /// (addresses, fresh rows, out-wires), the cells the body reads are read once, and one
+    /// placeholder row in a scope of its own takes the body's place in the instructions (the
+    /// group's record takes the template's leaves there).
+    fn stamp_piece<O: PieceOut<LfmBuilder>>(
+        &mut self,
+        lib: &mut PieceLib,
+        t: &'static Template,
+        st: &'static Stamp,
+        label: &'static str,
+        id: u32,
+    ) -> O {
+        let (anchor, at) = (self.next_addr, self.instrs.len());
+        let PieceLib {
+            ports,
+            outs,
+            calls,
+            stamps,
+            stamp_ports,
+            stats,
+            ..
+        } = lib;
+        for (w, &bits) in t.port_reads.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                self.read(Addr(ports[w * 64 + bits.trailing_zeros() as usize]));
+                bits &= bits - 1;
+            }
+        }
+        let row = Instr::Public {
+            addr: Addr(anchor),
+            index: u32::MAX,
+        };
+        self.placeholder(STAMP_LABEL, row);
+        self.next_addr += t.n_addrs;
+        let n = self.read_counts.len() + t.n_addrs as usize;
+        self.read_counts.resize(n, 0);
+        for &(off, _) in &t.fresh {
+            self.fresh.push(anchor + off);
+            if !self.uniform {
+                self.const_addrs.insert(anchor + off);
+            }
+        }
+        calls.push((at, at + 1, label, id));
+        let p0 = stamp_ports.len();
+        stamp_ports.extend_from_slice(ports);
+        stamps.push(StampCall {
+            at,
+            what: Stamped::Piece {
+                stamp: st,
+                anchor,
+                ports: (p0, stamp_ports.len()),
+            },
+        });
+        stats.items += 1;
+        stats.replayed += 1;
+        let at = |o: &Out| {
+            Addr(match *o {
+                Out::Own(k) => anchor + k,
+                Out::Port(i) => ports[i as usize],
+                Out::Abs(a) => a,
+            })
+        };
+        outs.clear();
+        outs.felts.extend(t.outs[0].iter().map(|o| Felt(at(o))));
+        outs.exts.extend(t.outs[1].iter().map(|o| Ext(at(o))));
+        outs.bits.extend(t.outs[2].iter().map(|o| Bit(at(o))));
+        outs.cells.extend(t.outs[3].iter().map(|o| Cell(at(o))));
+        outs.shape.extend_from_slice(&t.out_shape);
+        O::take(outs)
+    }
+
+    /// One row standing for a stamped call, in a scope of its own.
+    fn placeholder(&mut self, label: &'static str, row: Instr) {
+        census_hook::mark(label, true);
+        self.push_instr(row);
+        census_hook::mark(label, false);
+    }
+
+    /// A run of `count` hints under a stamping library: its first hint's row stands for the run
+    /// (the rest are its next cells), as one call of the walk.
+    pub(crate) fn stamp_hints(&mut self, arena: super::ArenaId, index: u32, count: usize) -> bool {
+        if count < 2 || self.gate.is_some() || !self.pieces.as_ref().is_some_and(|l| l.stamping) {
+            return false;
+        }
+        let (first, at) = (self.next_addr, self.instrs.len());
+        let row = Instr::Hint {
+            arena,
+            index,
+            out: Addr(first),
+            mult: 0,
+        };
+        self.placeholder("hint", row);
+        self.next_addr += count as u64;
+        let n = self.read_counts.len() + count;
+        self.read_counts.resize(n, 0);
+        if let Some(l) = self.pieces.as_mut() {
+            l.stamps.push(StampCall {
+                at,
+                what: Stamped::Hints { n: count },
+            });
+        }
+        true
+    }
+
     /// Whether a call of `label` runs inside a boundary scope (a v3 library, an ungated builder).
     pub(crate) fn piece_boundary(&self, label: &str) -> bool {
         self.gate.is_none()
@@ -789,7 +962,13 @@ impl LfmBuilder {
         // A gated builder (whole-group masks) emits its divisions under the presence cell, read
         // by every body: no template stands for it. Inside an admitted K / C body (code rows set)
         // a code request reads the body's code rows, not the pool: the body runs (F3).
-        if self.gate.is_some() || self.kc_codes.is_some() || self.pieces.is_none() {
+        // (A library of F / W / P groups takes such a call: [`PieceLib::codes`].)
+        if self.gate.is_some()
+            || self
+                .pieces
+                .as_ref()
+                .is_none_or(|l| self.kc_codes.is_some() && !l.codes)
+        {
             return body(self, ports);
         }
         let Some(mut lib) = self.pieces.take() else {
@@ -902,21 +1081,22 @@ impl LfmBuilder {
         // Layout v3's hit predicate (a pinned release, a full run): decided at a key's first call,
         // before its body, on this builder's pool.
         let itemized = lib.mode == PieceMode::Itemize && !strip;
-        let known = if itemized {
-            lib.key_ids.get(lib.key.as_slice()).copied()
-        } else {
-            None
-        };
-        let mut new_id = None;
-        if itemized
-            && known.is_none()
-            && let Some(rel) = lib.pinned
-        {
-            let d = key_label(&lib.key).map(|l| key_digest(&l, &lib.key));
-            let hit = d
-                .and_then(|d| rel.template_by_digest(&d))
-                .is_some_and(|t| self.release_words_hold(&t.abs_reads));
-            new_id = Some((d.unwrap_or([0; 32]), hit));
+        let mut pinned_id = None;
+        if itemized && let Some(rel) = lib.pinned {
+            let ix = rel.find(h, &lib.key);
+            let id = self.pinned_id(&mut lib, rel, ix);
+            if lib.stamping
+                && lib.ids[id as usize].1
+                && let Some(t) = ix.map(|ix| &rel.entries[ix].t)
+                && let Some(st) = &t.stamp
+                && t.cap_tables == 0
+                && st.fits(&lib.ports, |a| self.is_release(a))
+            {
+                let out = self.stamp_piece(&mut lib, t, st, key.label, id);
+                self.pieces = Some(lib);
+                return out;
+            }
+            pinned_id = Some(id);
         }
         // Run the body: the stream digest takes the piece as one item, not its instructions.
         if !miss {
@@ -947,17 +1127,29 @@ impl LfmBuilder {
                 // A full run's call: its instruction range and its exact key, by id.
                 if !strip {
                     let next = lib.key_ids.len() as u32;
-                    let id = match known {
-                        Some(id) => id,
-                        None => {
-                            lib.key_ids.insert(lib.key.clone().into_boxed_slice(), next);
-                            if lib.pinned.is_some() {
-                                lib.ids.push(new_id.unwrap_or(([0; 32], false)));
+                    let id =
+                        match pinned_id.or_else(|| lib.key_ids.get(lib.key.as_slice()).copied()) {
+                            Some(id) => id,
+                            None => {
+                                lib.key_ids.insert(lib.key.clone().into_boxed_slice(), next);
+                                next
                             }
-                            next
-                        }
-                    };
+                        };
                     lib.calls.push((i0, self.instrs.len(), key.label, id));
+                    if lib.keep {
+                        let mut w = Wires::<LfmBuilder>::new();
+                        out.put(&mut w);
+                        let at = (w.felts.iter().map(|x| x.0))
+                            .chain(w.exts.iter().map(|x| x.0))
+                            .chain(w.bits.iter().map(|x| x.0))
+                            .chain(w.cells.iter().map(|x| x.0));
+                        lib.kept.push(KeptCall {
+                            anchor,
+                            n_addrs: self.next_addr - anchor,
+                            ports: lib.ports.clone(),
+                            outs: at.filter_map(|a| a.0.checked_sub(anchor)).collect(),
+                        });
+                    }
                 }
             }
             self.pieces = Some(lib);
@@ -1112,6 +1304,7 @@ impl LfmBuilder {
             body: body_d,
             refuse,
             checked: checked && refuse.is_none(),
+            stamp: None,
         };
         lib.store(h, key.label, t);
         self.pieces = Some(lib);
@@ -1122,7 +1315,7 @@ impl LfmBuilder {
 // ---- the release library: section (d) of the K / C bundle ([`super::super::kc_bundle`]) ----
 
 /// The release form's version byte.
-const PIECE_RELEASE_VERSION: u8 = 4;
+const PIECE_RELEASE_VERSION: u8 = 5;
 
 /// Whether the piece release is recorded and read with the boundary marks, a field of its own
 /// (release form 4), not a function of level 1's page order: OFF, today's leaf cut under page
@@ -1150,16 +1343,24 @@ pub(crate) struct CutCall {
     pub(crate) key: KeyRef,
 }
 
-/// The pinned piece library (section (d)): the modes it was recorded under, level 1's page order
-/// (2, or 3 with the boundary marks), the replayable templates by key digest and the hint keys.
+/// The pinned piece library (section (d)): the modes it was recorded under, the replayable templates by key digest and the hint keys.
 /// A key it lacks runs its body.
 pub(crate) struct PieceRelease {
     pub(crate) modes: PieceModes,
-    pub(crate) order: u8,
     /// The boundary marks it was recorded with (release form 4's field; [`RELEASE_MARKS`]).
     pub(crate) marks: bool,
-    templates: HashMap<[u8; 32], (Box<[u64]>, Template)>,
+    /// The templates, by key digest (ascending).
+    entries: Vec<PieceEntry>,
+    /// The entries of each key bucket ([`bucket`]).
+    by_bucket: HashMap<u64, Vec<u32>>,
     hints: Vec<[u8; 32]>,
+}
+
+/// One pinned template: its exact key and the key's digest.
+pub(crate) struct PieceEntry {
+    digest: [u8; 32],
+    words: Box<[u64]>,
+    t: Template,
 }
 
 /// A template's key digest: BLAKE3 over its label's bytes and its exact key's words (little
@@ -1185,6 +1386,11 @@ fn key_label(words: &[u64]) -> Option<Vec<u8>> {
     out.truncate(n);
     std::str::from_utf8(&out).ok()?;
     Some(out)
+}
+
+/// An exact key's digest ([`key_digest`] under the label it starts with).
+pub(crate) fn piece_digest(words: &[u64]) -> Option<[u8; 32]> {
+    key_label(words).map(|l| key_digest(&l, words))
 }
 
 /// A strict little-endian reader over one section (every read checked).
@@ -1271,6 +1477,16 @@ impl Template {
         out.extend_from_slice(&self.body);
     }
 
+    /// The release form's leaves: a length (0: none) and [`Stamp::encode`]'s bytes.
+    fn encode_stamp(stamp: Option<&Stamp>, out: &mut Vec<u8>) {
+        let mut b = Vec::new();
+        if let Some(s) = stamp {
+            s.encode(&mut b);
+        }
+        put_u32(out, b.len());
+        out.extend_from_slice(&b);
+    }
+
     /// [`Self::encode`]'s inverse; `None` on any non-canonical field (an out-wire tag, a port
     /// index past u32, release reads or fresh rows out of order, a lane not canonical).
     fn decode(r: &mut Cur<'_>) -> Option<Self> {
@@ -1321,6 +1537,17 @@ impl Template {
             fresh.push((o, w));
         }
         let body = r.d32()?;
+        let n = r.count(1)?;
+        let mut b = r.take(n)?;
+        let stamp = if n == 0 {
+            None
+        } else {
+            let s = Stamp::decode(&mut b, n_addrs)?;
+            if !b.is_empty() {
+                return None;
+            }
+            Some(s)
+        };
         Some(Template {
             n_addrs,
             n_instrs,
@@ -1333,6 +1560,7 @@ impl Template {
             body,
             refuse: None,
             checked: true,
+            stamp,
         })
     }
 }
@@ -1354,7 +1582,14 @@ impl PieceLib {
     /// The release form (section (d)) of this library's replayable templates, with `order` and
     /// the hint keys (no cuts: layout v3 takes each group's cut from the walk's own emission,
     /// [`PieceRelease::itemizer`]). The modes are the library's (none recorded: a fresh builder's).
-    pub(crate) fn release_bytes(&self, order: u8, hints: &[[u8; 32]]) -> Vec<u8> {
+    /// `stamps`: the templates' leaves by key digest ([`Stamp`]; a key without one has its body
+    /// run).
+    pub(crate) fn release_bytes(
+        &self,
+        order: u8,
+        hints: &[[u8; 32]],
+        stamps: &HashMap<[u8; 32], Stamp>,
+    ) -> Vec<u8> {
         let mut out = vec![PIECE_RELEASE_VERSION];
         let modes = self
             .modes
@@ -1379,6 +1614,7 @@ impl PieceLib {
                 out.extend_from_slice(&w.to_le_bytes());
             }
             t.encode(&mut out);
+            Template::encode_stamp(stamps.get(&d), &mut out);
         }
         let mut hs = hints.to_vec();
         hs.sort_unstable();
@@ -1405,6 +1641,12 @@ impl PieceRelease {
         if m[0] != 0 || m[1] > 1 || m[2] > 3 || m[3] > 1 || !matches!(m[4], 2 | 3) || m[5] > 1 {
             return Err(bad("a mode out of range"));
         }
+        if m[4] != L1_ORDER_VERSION {
+            return Err(bad(&format!(
+                "recorded under level 1's page order {}, this build pages by {L1_ORDER_VERSION}",
+                m[4]
+            )));
+        }
         if (m[5] == 1) != RELEASE_MARKS {
             return Err(bad(&format!(
                 "recorded with the boundary marks {}, this build reads them {}",
@@ -1419,14 +1661,13 @@ impl PieceRelease {
             witness_mult: m[3] == 1,
         };
         let n = r.count(36).ok_or_else(|| bad("truncated templates"))?;
-        let mut templates = HashMap::with_capacity(n);
-        let mut order: Vec<[u8; 32]> = Vec::with_capacity(n);
+        let mut entries: Vec<PieceEntry> = Vec::with_capacity(n);
+        let mut by_bucket: HashMap<u64, Vec<u32>> = HashMap::with_capacity(n);
         for _ in 0..n {
             let d = r.d32().ok_or_else(|| bad("truncated template"))?;
-            if order.last().is_some_and(|l| *l >= d) {
+            if entries.last().is_some_and(|l| l.digest >= d) {
                 return Err(bad("templates out of order or repeated"));
             }
-            order.push(d);
             let nw = r.count(8).ok_or_else(|| bad("truncated key"))?;
             let words: Box<[u64]> = (0..nw)
                 .map(|_| r.u64())
@@ -1437,7 +1678,15 @@ impl PieceRelease {
                 return Err(bad("a template whose digest is not its key's"));
             }
             let t = Template::decode(&mut r).ok_or_else(|| bad("a template does not decode"))?;
-            templates.insert(d, (words, t));
+            by_bucket
+                .entry(bucket(&words))
+                .or_default()
+                .push(entries.len() as u32);
+            entries.push(PieceEntry {
+                digest: d,
+                words,
+                t,
+            });
         }
         let n = r.count(32).ok_or_else(|| bad("truncated hint keys"))?;
         let mut hints: Vec<[u8; 32]> = Vec::with_capacity(n);
@@ -1453,16 +1702,30 @@ impl PieceRelease {
         }
         Ok(PieceRelease {
             modes,
-            order: m[4],
             marks: m[5] == 1,
-            templates,
+            entries,
+            by_bucket,
             hints,
         })
     }
 
     /// Templates and hint keys held.
     pub(crate) fn sizes(&self) -> (usize, usize) {
-        (self.templates.len(), self.hints.len())
+        (self.entries.len(), self.hints.len())
+    }
+
+    /// The template of an exact key, by its index, from the key's bucket.
+    fn find(&self, h: u64, key: &[u64]) -> Option<usize> {
+        self.by_bucket
+            .get(&h)?
+            .iter()
+            .map(|&i| i as usize)
+            .find(|&i| *self.entries[i].words == *key)
+    }
+
+    /// How many templates have their leaves.
+    pub(crate) fn stamped(&self) -> usize {
+        self.entries.iter().filter(|e| e.t.stamp.is_some()).count()
     }
 
     /// ★ Layout v3's cut library for one F / W / P group's full emission, the same on the prover
@@ -1476,7 +1739,16 @@ impl PieceRelease {
         lib.marks = self.marks;
         lib.modes = Some(self.modes);
         lib.pinned = Some(self);
+        lib.codes = true;
         Box::new(lib)
+    }
+
+    /// [`Self::itemizer`] with every hit that has its leaves stamped (the verifier's walk): the
+    /// same calls and hits, the bodies not run.
+    pub(crate) fn stamper(&'static self) -> Box<PieceLib> {
+        let mut lib = self.itemizer();
+        lib.stamping = true;
+        lib
     }
 
     /// The first hint key (layout v3 names every hint call by it; the release holds one).
@@ -1498,11 +1770,11 @@ impl PieceRelease {
         let mut lib = PieceLib::new(PieceMode::Replay);
         lib.marks = self.marks;
         lib.modes = Some(self.modes);
-        for (words, t) in self.templates.values() {
+        for e in &self.entries {
             lib.map
-                .entry(bucket(words))
+                .entry(bucket(&e.words))
                 .or_default()
-                .push((words.clone(), t.clone()));
+                .push((e.words.clone(), e.t.clone()));
         }
         Ok(Box::new(lib))
     }
@@ -1516,7 +1788,8 @@ impl PieceRelease {
 
     /// The pinned template of a key digest ([`key_digest`]), if any.
     pub(crate) fn template_by_digest(&self, d: &[u8; 32]) -> Option<&Template> {
-        self.templates.get(d).map(|(_, t)| t)
+        let i = self.entries.binary_search_by(|e| e.digest.cmp(d)).ok()?;
+        Some(&self.entries[i].t)
     }
 
     /// Whether a hint key is pinned.
@@ -1531,8 +1804,10 @@ mod tests {
     use kc_body::KcBuild;
     use kc_body::piece::{OutExt, PieceKey, Ports};
 
+    use std::collections::HashMap;
+
     use super::super::{Ext, LfmBuilder, census_hook};
-    use super::{PieceLib, PieceMode};
+    use super::{L1_ORDER_VERSION, PieceLib, PieceMode};
     use crate::lfm::word::ext_word;
     use crate::tables::types::{FE, FEE, GoldilocksField};
     use kc_body::ConstUse;
@@ -1972,7 +2247,12 @@ mod tests {
         let lib = b.take_pieces().unwrap();
         let (words, _) = lib.map.values().flatten().next().unwrap();
         let d = key_digest(b"piece_test", words);
-        let rel = PieceRelease::parse(&lib.release_bytes(3, &[[7u8; 32]])).unwrap();
+        let rel = PieceRelease::parse(&lib.release_bytes(
+            L1_ORDER_VERSION,
+            &[[7u8; 32]],
+            &HashMap::new(),
+        ))
+        .unwrap();
         let rel: &'static PieceRelease = Box::leak(Box::new(rel));
         let itemized = |cap: Option<CapMux>| {
             let (mut b, x, y) = named(cap);
@@ -2022,7 +2302,7 @@ mod tests {
         let (words, _) = lib.map.values().flatten().next().unwrap();
         let d = key_digest(b"piece_test", words);
         let hint = [7u8; 32];
-        let bytes = lib.release_bytes(3, &[hint]);
+        let bytes = lib.release_bytes(L1_ORDER_VERSION, &[hint], &HashMap::new());
         let rel = PieceRelease::parse(&bytes).unwrap();
         assert_eq!(rel.sizes(), (1, 1));
         assert!(rel.template(words).is_some() && rel.has_hint(&hint));
@@ -2078,7 +2358,7 @@ mod tests {
         assert_eq!(itemized(rel), vec![(d, true)]);
         let mut empty = PieceLib::new(PieceMode::Full);
         empty.modes = lib.modes;
-        let empty = empty.release_bytes(3, &[hint]);
+        let empty = empty.release_bytes(L1_ORDER_VERSION, &[hint], &HashMap::new());
         let none: &'static PieceRelease = Box::leak(Box::new(PieceRelease::parse(&empty).unwrap()));
         assert_eq!(itemized(none), vec![(d, false)]);
     }

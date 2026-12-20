@@ -1301,7 +1301,9 @@ fn walk_schedule(
          {:.0} + groups {:.0} + tail {:.0} + entries {:.0} (no leaf expanded: {} entries over {} \
          leaves, {} leaves one by one) + ids {:.0} + units {:.0} | {} groups: {} emitted, {} captured by the \
          release macros ({} misfits, {} by structure), {} leaves emitted, {} instrs, {} new shapes | CPU ms: emit \
-         {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0})",
+         {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0}) | {} of {} \
+         piece calls stamped, {} leaves stamped, {} groups back to full emission, {} checked \
+         against it",
         st.front_ms,
         st.groups_ms,
         st.tail_ms,
@@ -1325,7 +1327,12 @@ fn walk_schedule(
         pp[1],
         pp[2],
         pp[3],
-        pp[4]
+        pp[4],
+        st.stamped,
+        st.v3_calls,
+        st.stamped_leaves,
+        st.stamp_fallback,
+        st.stamp_checked
     );
     for line in &st.class_lines {
         eprintln!("DBV WALK CLASSES: {line}");

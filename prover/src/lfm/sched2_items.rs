@@ -1038,6 +1038,11 @@ fn hint_items(
 /// those expand to every leaf ([`verifier_v3`]).
 pub(crate) static FULL_CHECK: AtomicBool = AtomicBool::new(false);
 
+/// Whether the full checks run ([`FULL_CHECK`], or the diagnostic `DBV_CROSS=1`).
+pub(crate) fn full_check() -> bool {
+    std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") || FULL_CHECK.load(Ordering::Relaxed)
+}
+
 /// The first item (or template, as `items.len()` + its index) where `a` and `b` differ.
 pub(crate) fn first_item_difference(a: &V3, b: &V3) -> Option<usize> {
     for (i, (x, y)) in a.items.iter().zip(&b.items).enumerate() {
@@ -1153,8 +1158,7 @@ pub(crate) fn verifier_v3(
         cuts.iter().flatten().map(|c| c.len()).sum::<usize>(),
         super::pcut::cuts_digest(raw.iter().copied()),
     );
-    let full_check =
-        std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") || FULL_CHECK.load(Ordering::Relaxed);
+    let full_check = full_check();
     let cross = if full_check && let Some(rel) = super::super::super::kc_bundle::release_pieces()? {
         let (prover, ms) = super::pcut::closed_cuts_v3(plan, table, rel, workers)?;
         if prover.len() != raw.len() {

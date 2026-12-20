@@ -8,14 +8,18 @@
 //! and walk ([`on_walk`], from the verifier's walk), so the library holds the verifier builder's
 //! modes. Off (no recorder begun) nothing here runs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
-use super::super::super::builder::kc_piece::{CutCall, KeyRef, PieceLib, PieceMode};
+use super::super::super::builder::kc_piece::{CutCall, KeyRef, PieceLib, PieceMode, piece_digest};
 use super::super::super::whir_block::lean_plan::ShapeTable;
 use super::super::super::whir_block::{PartsOf, WhirBlockPlan};
 use super::pcut::{PCut, PIECE_LABELS, piece_cut, piece_key, word_kinds};
-use super::{Ctx, Disk, Flat, Memo, Stats, WalkParts, expand_parts, walk_parts};
+use super::stamp::{Emission, Stamp, of_call};
+use super::{
+    Ctx, Disk, Flat, GroupPart, Memo, Rc, Stats, WalkParts, cut, expand_parts, hook, kcclose,
+    walk_parts,
+};
 
 /// A group's calls from its piece cut over the walk's leaves `fl` (word kinds `kinds`), as the
 /// harness's hybrid reads a cut: each run of leaves given to one span is one call (a live span:
@@ -83,14 +87,17 @@ pub(crate) fn closed_walk(
     Ok((parts, flats))
 }
 
-/// Every F / W / P group of `plan`'s closed block: its index, its key and its calls (`Err`: the
-/// piece cut's leaves are not the walk's), on [`closed_walk`]'s leaves.
+/// One itemized call's key digest, label and leaf form (`Err`: why its template has none).
+pub(crate) type CallStamp = ([u8; 32], &'static str, Result<Stamp, &'static str>);
+
+/// Every F / W / P group of `plan`'s closed block: its index, its calls (`Err`: the piece cut's
+/// leaves are not the walk's) and its calls' leaf forms, on [`closed_walk`]'s leaves.
 #[allow(clippy::type_complexity)]
 pub(crate) fn closed_cuts(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,
     marks: bool,
-) -> Result<Vec<(usize, String, Result<Vec<CutCall>, String>)>, String> {
+) -> Result<Vec<(usize, Result<Vec<CutCall>, String>, Vec<CallStamp>)>, String> {
     let (parts, flats) = closed_walk(ctx, plan)?;
     let groups = plan.s2_groups_of(PartsOf::Closed)?;
     let classes = plan.group_classes_of(&groups);
@@ -107,7 +114,6 @@ pub(crate) fn closed_cuts(
         if !matches!(c, 'F' | 'W' | 'P') {
             continue;
         }
-        let key = plan.s2_group_key(g)?;
         let fl = &flats[u + 1];
         let pc = piece_cut(plan, ctx.table, g, PIECE_LABELS, true, marks)?;
         let kinds = word_kinds(&parts.groups[u].rec);
@@ -120,9 +126,168 @@ pub(crate) fn closed_cuts(
         } else {
             Ok(cut_calls(&pc, fl, &kinds))
         };
-        out.push((g, key, calls));
+        let stamps = group_stamps(plan, ctx.table, g, &parts.groups[u], parts.front_end, marks)?;
+        out.push((g, calls, stamps));
     }
     Ok(out)
+}
+
+/// Group `g` emitted after the front, every call itemized, and each call's leaf form from the
+/// walk's record of the group ([`of_call`]).
+fn group_stamps(
+    plan: &WhirBlockPlan,
+    table: &'static ShapeTable,
+    g: usize,
+    gp: &GroupPart,
+    front_end: u64,
+    marks: bool,
+) -> Result<Vec<CallStamp>, String> {
+    use super::super::super::whir_block::s2::SHAPES;
+    SHAPES.with(|s| s.set(Some(table)));
+    let run = || -> Result<Vec<CallStamp>, String> {
+        let mut b = plan.closed_block_builder();
+        let mut at = 0u32;
+        let fr = plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+        let _ = b.seal();
+        let first = b.next_addr();
+        b.resume_at(first, 0, &[])?;
+        hook::ON.with(|o| o.set(true));
+        hook::N.with(|n| n.set(0));
+        hook::MARKS.with(|m| m.borrow_mut().clear());
+        let mut lib = PieceLib::new(PieceMode::Itemize);
+        lib.marks = marks;
+        lib.codes = true;
+        lib.keep = true;
+        b.set_pieces(Some(Box::new(lib)));
+        let mut at2 = 0u32;
+        let r = plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+        hook::ON.with(|o| o.set(false));
+        let lib = b
+            .take_pieces()
+            .ok_or("the piece recording: the library is gone")?;
+        r?;
+        let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        let piece = b.seal();
+        let leaves: Vec<(usize, usize)> = cut(&piece.instrs, &marks)?
+            .into_iter()
+            .map(|(lo, hi, _)| (lo, hi))
+            .collect();
+        let recipes = kcclose::recipe_leaves(&gp.rec);
+        if leaves.len() != recipes.len() || lib.kept.len() != lib.calls.len() {
+            return Err(format!(
+                "the piece recording: group {g} has {} leaves, its record {}; {} calls, {} kept",
+                leaves.len(),
+                recipes.len(),
+                lib.calls.len(),
+                lib.kept.len()
+            ));
+        }
+        let mut lane0 = Vec::with_capacity(recipes.len());
+        let mut n = 0usize;
+        for (_, w) in &recipes {
+            lane0.push(n);
+            n += w.iter().filter(|r| matches!(r, Rc::Slot(_))).count();
+        }
+        let arg = |r: &Rc| match *r {
+            Rc::Carried(i) => gp.args.carried.get(i as usize).copied(),
+            Rc::Answer(i) => gp.args.answers.get(i as usize).copied(),
+            Rc::FrontEnd(o) => front_end.checked_sub(o),
+            _ => None,
+        };
+        let abs = |a: u64| b.is_release(a);
+        let e = Emission {
+            instrs: &piece.instrs,
+            first,
+            leaves: &leaves,
+            rec: &gp.rec,
+            recipes: &recipes,
+            lane0: &lane0,
+            arg: &arg,
+            abs: &abs,
+        };
+        let mut digests = vec![[0u8; 32]; lib.key_ids.len()];
+        for (k, &id) in &lib.key_ids {
+            digests[id as usize] = piece_digest(k).ok_or("a piece key without its label")?;
+        }
+        Ok(lib
+            .calls
+            .iter()
+            .zip(&lib.kept)
+            .map(|(&(i0, i1, label, id), k)| {
+                let outs = |o: u64| k.outs.contains(&o);
+                let s = of_call(&e, (i0, i1), k.anchor, k.n_addrs, &k.ports, &outs);
+                (digests[id as usize], label, s)
+            })
+            .collect())
+    };
+    let r = run();
+    SHAPES.with(|s| s.set(None));
+    r
+}
+
+/// The leaf forms the census gave each key: the calls that agree, by which of their ports are
+/// release constants; or why the key has none (its body runs at a hit).
+#[derive(Default)]
+struct Stamps {
+    forms: BTreeMap<[u8; 32], (&'static str, Vec<(Stamp, usize)>)>,
+    refused: BTreeMap<[u8; 32], (&'static str, &'static str)>,
+}
+
+impl Stamps {
+    fn add(&mut self, (d, label, s): CallStamp) {
+        let s = match s {
+            Ok(s) => s,
+            Err(why) => {
+                self.refused.entry(d).or_insert((label, why));
+                return;
+            }
+        };
+        let v = &mut self.forms.entry(d).or_insert((label, Vec::new())).1;
+        match v.iter_mut().find(|(t, _)| t.same_reads(&s)) {
+            Some((t, n)) if *t == s => *n += 1,
+            Some(_) => {
+                self.refused
+                    .entry(d)
+                    .or_insert((label, "two calls of one key leave other leaves"));
+            }
+            None => v.push((s, 1)),
+        }
+    }
+
+    /// Each key's form (the one most calls have, the first such by its bytes), and a summary.
+    fn finish(self) -> (HashMap<[u8; 32], Stamp>, String) {
+        let mut why: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for (label, w) in self.refused.values() {
+            *why.entry((label, w)).or_default() += 1;
+        }
+        let mut more = 0usize;
+        let mut out = HashMap::new();
+        for (d, (_, v)) in self.forms {
+            if self.refused.contains_key(&d) {
+                continue;
+            }
+            more += usize::from(v.len() > 1);
+            let best = v.into_iter().min_by_key(|(s, n)| {
+                let mut b = Vec::new();
+                s.encode(&mut b);
+                (std::cmp::Reverse(*n), b)
+            });
+            out.extend(best.map(|(s, _)| (d, s)));
+        }
+        let mut why: Vec<_> = why.into_iter().collect();
+        why.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let line = format!(
+            "{} keys with their leaves ({more} also seen with other ports at release constants), {} \
+             without: {}",
+            out.len(),
+            self.refused.len(),
+            why.iter()
+                .map(|((l, w), n)| format!("{l} {n} ({w})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        (out, line)
+    }
 }
 
 /// Group `g` of the closed block on a fresh builder after the front, under `lib` (a full run:
@@ -174,6 +339,7 @@ struct Record {
     order: u8,
     lib: Box<PieceLib>,
     hints: BTreeSet<[u8; 32]>,
+    stamps: Stamps,
     n: Counts,
 }
 
@@ -194,10 +360,12 @@ fn recorder() -> std::sync::MutexGuard<'static, Option<Recorder>> {
 pub(crate) fn begin_record(order: u8) {
     let mut lib = PieceLib::new(PieceMode::Full);
     lib.marks = crate::lfm::builder::kc_piece::RELEASE_MARKS;
+    lib.codes = true;
     *recorder() = Some(Recorder::Record(Record {
         order,
         lib: Box::new(lib),
         hints: BTreeSet::new(),
+        stamps: Stamps::default(),
         n: Counts::default(),
     }));
 }
@@ -217,8 +385,9 @@ pub(crate) fn on_walk(ctx: &Ctx<'_>, plan: &WhirBlockPlan, of: PartsOf) -> Resul
             }
             r.n.proofs += 1;
             let cuts = closed_cuts(ctx, plan, r.lib.marks)?;
-            for (g, _, calls) in cuts {
+            for (g, calls, stamps) in cuts {
                 r.n.groups += 1;
+                stamps.into_iter().for_each(|s| r.stamps.add(s));
                 let lib = std::mem::replace(&mut r.lib, Box::new(PieceLib::new(PieceMode::Full)));
                 r.lib = record_group(plan, ctx.table, g, lib)?;
                 match calls {
@@ -246,13 +415,14 @@ pub(crate) fn finish_record() -> Result<(Vec<u8>, String), String> {
         return Err("the piece recording was not begun".into());
     };
     let hints: Vec<[u8; 32]> = r.hints.into_iter().collect();
-    let bytes = r.lib.release_bytes(r.order, &hints);
+    let (stamps, forms) = r.stamps.finish();
+    let bytes = r.lib.release_bytes(r.order, &hints, &stamps);
     let (all, replayable) = r.lib.sizes();
     let n = &r.n;
     let line = format!(
         "PIECES order {} proofs {} (ranges {} not recorded) groups {} calls {} (hint {}) | \
          templates {all} keys, {replayable} replayable, {} unstable | {} groups uncut | \
-         hint keys {} | section (d) {} bytes",
+         hint keys {} | section (d) {} bytes | LEAVES: {forms}",
         r.order,
         n.proofs,
         n.ranges,

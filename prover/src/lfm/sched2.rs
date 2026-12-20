@@ -55,6 +55,10 @@ pub(crate) mod pcut;
 #[path = "sched2_prec.rs"]
 pub(crate) mod prec;
 
+/// A piece template's leaf form: what a stamped call leaves in its group's record.
+#[path = "sched2_stamp.rs"]
+pub(crate) mod stamp;
+
 /// Layout v3 (file version 23): a K / C group's closed items, from its release macro record.
 #[path = "sched2_kcclose.rs"]
 pub(crate) mod kcclose;
@@ -173,6 +177,27 @@ struct RunsBuilder {
 }
 
 impl RunsBuilder {
+    /// The leaf just pushed (`w`, its first word its own address, no literal lane) `n` times in
+    /// all, each a cell after the one before.
+    fn repeat(&mut self, body: u128, w: &mut [Rc], n: usize) -> Result<(), String> {
+        // Three leaves fix the run's strides whatever the run before them is.
+        for _ in 1..n.min(3) {
+            match w.first_mut() {
+                Some(Rc::Own(o)) => *o += 1,
+                _ => return Err("a repeated leaf without its own address".into()),
+            }
+            self.push(body, w);
+        }
+        if n > 3 {
+            let rest = u32::try_from(n - 3).map_err(|_| "a run past 2^32 leaves")?;
+            self.runs
+                .last_mut()
+                .ok_or("a repeat without its run")?
+                .count += rest;
+        }
+        Ok(())
+    }
+
     /// A recipe with its slot placeholder: a `Slot`'s value goes to `slots`.
     #[inline(always)]
     fn norm(r: &Rc) -> Rc {
@@ -1251,6 +1276,13 @@ pub(crate) struct Stats {
     pub(crate) v3_cut: Option<(usize, Vec<items::V3Call>)>,
     /// Layout v3: the cut-library calls the group's emission recorded (hits and misses).
     pub(crate) v3_calls: usize,
+    /// Piece calls stamped in place of their bodies and the leaves those and the hint runs stand
+    /// for; groups emitted in full after a stamped call's selects were read otherwise; stamped
+    /// groups the full check compared with their full emission.
+    pub(crate) stamped: usize,
+    pub(crate) stamped_leaves: usize,
+    pub(crate) stamp_fallback: usize,
+    pub(crate) stamp_checked: usize,
     /// Missed groups: emission ms and post-processing (selects, cut, digests) ms, summed.
     pub(crate) emit_ms: f64,
     pub(crate) post_ms: f64,
@@ -1414,13 +1446,14 @@ fn bodies_fused(
     ctx: &Ctx<'_>,
     instrs: &mut [Instr],
     raw: &[(usize, usize, &'static str, bool)],
+    stamps: &[stamp::StampCall],
     absolute: &[bool],
     b3_0: u64,
     b2_0: u64,
     unread_of: &dyn Fn(Addr) -> bool,
     first: u64,
     new: &mut usize,
-) -> Result<(Flat, Vec<u32>, Vec<u64>, u64, u64), String> {
+) -> Result<(Flat, Vec<u32>, Vec<u64>, u64, u64, Vec<stamp::Splice>), String> {
     let mut rel = Rel::new(absolute);
     let mut out = Flat::default();
     out.off.push(0);
@@ -1458,7 +1491,29 @@ fn bodies_fused(
         val0s.push(body.1);
         Ok(())
     };
+    let mut splices = Vec::with_capacity(stamps.len());
+    let mut si = 0usize;
     for &(lo, hi, label, gap) in raw {
+        // A stamped call's row: its leaves are the call's (a hint run's row is its first leaf).
+        if stamps.get(si).is_some_and(|c| c.at < hi) {
+            let c = &stamps[si];
+            if c.at != lo || hi != lo + 1 || gap {
+                return Err("a stamped call's row is not a leaf of its own".into());
+            }
+            splices.push(stamp::Splice {
+                leaf: out.len(),
+                stamp: si,
+                b3: b3_0 + n3,
+                b2: b2_0 + n2,
+            });
+            si += 1;
+            let (r3, r2) = c.rows();
+            n3 += r3;
+            n2 += r2;
+            if !c.is_hints() {
+                continue;
+            }
+        }
         let range = &mut instrs[lo..hi];
         for ins in range.iter() {
             if let Instr::Select { out_l, out_r, .. } = ins {
@@ -1500,8 +1555,11 @@ fn bodies_fused(
             }
         }
     }
+    if si != stamps.len() {
+        return Err("a stamped call without its row".into());
+    }
     unread.sort_unstable();
-    Ok((out, val0s, unread, n3, n2))
+    Ok((out, val0s, unread, n3, n2, splices))
 }
 
 /// The leaves [`bodies_fused`] derives from `raw` ([`cut_raw`]'s ranges, a gap split at its hints,
@@ -1579,6 +1637,7 @@ fn record_group(
     st: &mut Stats,
     spare: &mut Option<(Vec<Instr>, Vec<u64>)>,
     v3: Option<&'static super::super::builder::kc_piece::PieceRelease>,
+    stamping: bool,
 ) -> Result<GroupRec, String> {
     let t_emit = Instant::now();
     let first = b.next_addr();
@@ -1589,9 +1648,14 @@ fn record_group(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
-    // Layout v3: the pinned release's cut library over this emission (its calls recorded).
+    // Layout v3: the pinned release's cut library over this emission (its calls recorded;
+    // `stamping`: a hit that has its leaves stamped, its body not run).
     if let Some(rel) = v3 {
-        b.set_pieces(Some(rel.itemizer()));
+        b.set_pieces(Some(if stamping {
+            rel.stamper()
+        } else {
+            rel.itemizer()
+        }));
     }
     let mut at = 0u32;
     let r = plan.s2_emit_group(b, front, g, &mut at);
@@ -1692,24 +1756,30 @@ fn record_group(
     let tp = Instant::now();
     let raw = cut_raw(instrs.len(), &marks)?;
     st.post_parts[1] += tp.elapsed().as_secs_f64() * 1e3;
+    let stamps: &[stamp::StampCall] = v3_lib.as_ref().map_or(&[], |l| &l.stamps);
+    if !stamps.iter().all(|c| c.selects_hold(&|a| !unread_of(a))) {
+        return Err(stamp::SELECTS.into());
+    }
     // Layout v3: this group's cut over its own leaves (the raw ranges split at gap hints, as the
-    // fused pass below splits them), checked against the fused pass's leaf count.
+    // fused pass below splits them; a stamped call's row its leaves), checked against the fused
+    // pass's leaf count.
     let v3_cut = match (v3, &v3_lib) {
         (Some(rel), Some(lib)) => {
             let leaves = leaf_ranges(&instrs, &raw);
             let calls = pcut::live_cut(instrs.len(), &leaves, &marks, lib, rel.hint_key())
                 .map_err(|e| format!("group {g}: {e}"))?;
             st.v3_calls += lib.calls.len();
-            Some((leaves.len(), calls))
+            Some(stamp::cut_expanded(&leaves, calls, stamps)?)
         }
         _ => None,
     };
     let tp = Instant::now();
     let mut new = 0usize;
-    let (per, val0s, unread, n3, n2) = bodies_fused(
+    let (per, val0s, mut unread, n3, n2, splices) = bodies_fused(
         ctx,
         &mut instrs,
         &raw,
+        stamps,
         absolute,
         0,
         0,
@@ -1718,14 +1788,24 @@ fn record_group(
         &mut new,
     )?;
     st.post_parts[3] += tp.elapsed().as_secs_f64() * 1e3;
+    let stamped: usize = stamps.iter().map(|c| c.leaves()).sum();
+    let hinted = stamps.iter().filter(|c| c.is_hints()).count();
     if let Some((n, _)) = &v3_cut
-        && *n != per.len()
+        && *n != per.len() - hinted + stamped
     {
         return Err(format!(
-            "layout v3: group {g}'s cut has {n} leaves, its emission {}: refused",
-            per.len()
+            "layout v3: group {g}'s cut has {n} leaves, its emission {} and {stamped} stamped in \
+             {} calls ({hinted} hint runs): refused",
+            per.len(),
+            stamps.len()
         ));
     }
+    for c in stamps {
+        c.unread_into(first, &mut unread);
+    }
+    unread.sort_unstable();
+    st.stamped += stamps.len() - hinted;
+    st.stamped_leaves += stamped;
     st.v3_cut = v3_cut;
     let tp = Instant::now();
     st.new_digests += new;
@@ -1746,7 +1826,30 @@ fn record_group(
     };
     let mut rb = RunsBuilder::default();
     let mut recipes: Vec<Rc> = Vec::new();
-    for k in 0..per.len() {
+    // A port of a stamped call as its word in a leaf of this group (the lane rule below).
+    let port_rc = |a: u64| -> Result<Rc, String> {
+        if a == 0 || absolute.get(a as usize).copied().unwrap_or(false) {
+            Ok(Rc::Val(a))
+        } else {
+            classify(a)
+        }
+    };
+    let port_addrs: &[u64] = v3_lib.as_ref().map_or(&[], |l| &l.stamp_ports);
+    let mut next = splices.iter().peekable();
+    for k in 0..=per.len() {
+        while let Some(s) = next.next_if(|s| s.leaf == k && !stamps[s.stamp].is_hints()) {
+            stamps[s.stamp].push(
+                &mut rb,
+                first,
+                (s.b3, s.b2),
+                port_addrs,
+                &port_rc,
+                &mut recipes,
+            )?;
+        }
+        if k == per.len() {
+            break;
+        }
         let body = per.bodies[k];
         let words = per.words_of(k);
         recipes.clear();
@@ -1767,6 +1870,15 @@ fn record_group(
             recipes.push(r);
         }
         rb.push(body, &recipes);
+        // A hint run's row: the rest of the run, each at the next cell.
+        if let Some(s) = next.next_if(|s| s.leaf == k) {
+            rb.repeat(body, &mut recipes, stamps[s.stamp].leaves())?;
+        }
+    }
+    if next.next().is_some() {
+        return Err(format!(
+            "layout v3: group {g} has a stamped call out of place"
+        ));
     }
     (rec.runs, rec.slots) = (rb.runs, rb.slots);
     st.post_parts[4] += tp.elapsed().as_secs_f64() * 1e3;
@@ -2812,19 +2924,51 @@ fn walk_parts(
                         }
                         #[cfg(test)]
                         SEG_CLASS.with(|c| c.set(classes_of.get(i).copied().unwrap_or('?')));
-                        let rec = Arc::new(record_group(
-                            ctx,
-                            plan,
-                            &mut b,
-                            &front,
-                            g,
-                            &args,
-                            front_end,
-                            absolute_ref,
-                            &mut gst,
-                            &mut spare,
-                            v3_collect,
-                        )?);
+                        let mut run = |stamping: bool, gst: &mut Stats| {
+                            record_group(
+                                ctx,
+                                plan,
+                                &mut b,
+                                &front,
+                                g,
+                                &args,
+                                front_end,
+                                absolute_ref,
+                                gst,
+                                &mut spare,
+                                v3_collect,
+                                stamping,
+                            )
+                        };
+                        // A group whose reads of a stamped call's selects are not the recorded
+                        // ones is emitted in full.
+                        let rec = match run(v3_collect.is_some() && !ctx.learn, &mut gst) {
+                            Err(e) if e == stamp::SELECTS => {
+                                gst.stamp_fallback += 1;
+                                run(false, &mut gst)?
+                            }
+                            r => r?,
+                        };
+                        // The full check (tests, gates, `DBV_CROSS=1`): the group emitted in full
+                        // gives the stamped record and cut.
+                        if v3_collect.is_some() && items::full_check() {
+                            let cut = gst.v3_cut.take();
+                            let mut all = Stats::default();
+                            let full = run(false, &mut all)?;
+                            stamp::same_record(&rec, &full)
+                                .and_then(|()| {
+                                    (cut == all.v3_cut).then_some(()).ok_or("another cut".into())
+                                })
+                                .map_err(|e| {
+                                    format!(
+                                        "layout v3: group {g} stamped differs from its full \
+                                         emission: {e}: refused"
+                                    )
+                                })?;
+                            gst.v3_cut = cut;
+                            gst.stamp_checked += 1;
+                        }
+                        let rec = Arc::new(rec);
                         if !ctx.learn {
                             return Ok(GroupOut::Rec(rec, args, false, None));
                         }
@@ -2997,6 +3141,10 @@ fn walk_parts(
         st.kc_replayed += gst.kc_replayed;
         st.kc_hits.extend(gst.kc_hits.iter().copied());
         st.v3_calls += gst.v3_calls;
+        st.stamped += gst.stamped;
+        st.stamped_leaves += gst.stamped_leaves;
+        st.stamp_fallback += gst.stamp_fallback;
+        st.stamp_checked += gst.stamp_checked;
         st.group_strip.push(gst.strip_ms);
         st.segs.extend(gst.segs.iter().copied());
         for k in 0..5 {

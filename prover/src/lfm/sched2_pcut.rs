@@ -99,6 +99,7 @@ pub(crate) fn piece_cut(
     if live {
         let mut lib = PieceLib::new(PieceMode::Itemize);
         lib.marks = marks;
+        lib.codes = true;
         b.set_pieces(Some(Box::new(lib)));
     }
     #[cfg(test)]
@@ -428,7 +429,7 @@ pub(crate) fn live_cut(
             lib.stats.other_modes, lib.modes
         ));
     }
-    if lib.ids.len() != lib.key_ids.len() {
+    if lib.pinned.is_none() && lib.ids.len() != lib.key_ids.len() {
         return Err(format!(
             "layout v3 cut: {} key ids, {} hits decided",
             lib.key_ids.len(),
@@ -479,7 +480,7 @@ pub(crate) fn live_cut(
         let whole = inside && (kept[j].2.is_none() || hi <= kept[j].1);
         of.push(whole.then_some(j as u32));
     }
-    let mut out = Vec::new();
+    let mut out: Vec<super::items::V3Call> = Vec::new();
     let mut k = 0usize;
     while k < of.len() {
         let mut e = k + 1;
@@ -499,12 +500,16 @@ pub(crate) fn live_cut(
                         });
                     }
                 }
-                (None, Some(h)) => out.push(super::items::V3Call {
-                    lo: k,
-                    hi: e,
-                    key: h,
-                    hint: true,
-                }),
+                // Hint calls next to each other are one (the items join them too).
+                (None, Some(h)) => match out.last_mut() {
+                    Some(p) if p.hint && p.hi == k => p.hi = e,
+                    _ => out.push(super::items::V3Call {
+                        lo: k,
+                        hi: e,
+                        key: h,
+                        hint: true,
+                    }),
+                },
                 (None, None) => {}
             }
         }

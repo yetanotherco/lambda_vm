@@ -1729,6 +1729,15 @@ impl LfmBuilder {
             *at += count as u32;
             return (0..count as u64).map(|i| Ext(Addr(first + i))).collect();
         }
+        // The verifier's walk under a stamping library: one row for the run.
+        #[cfg(any(test, feature = "canon-tiers"))]
+        if self.pieces.is_some() && !census_hook::strip() {
+            let first = self.next_addr;
+            if self.stamp_hints(arena, *at, count) {
+                *at += count as u32;
+                return (0..count as u64).map(|i| Ext(Addr(first + i))).collect();
+            }
+        }
         #[cfg(test)]
         if census_hook::DESC.with(|d| d.get()) && census_hook::strip() {
             let first = self.next_addr;
