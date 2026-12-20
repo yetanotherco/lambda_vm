@@ -964,7 +964,7 @@ pub(super) fn hybrid(
         };
         let mut piece_t: HashMap<[u8; 32], usize> = HashMap::new();
         let mut same_body: HashMap<(Vec<u128>, Vec<u32>), usize> = HashMap::new();
-        let mut body_t: HashMap<u128, usize> = HashMap::new();
+        let mut body_t: crate::lfm::builder::WordMap<u128, usize> = Default::default();
         let mut p_units: Vec<(usize, Vec<GCall>, Vec<u8>, Vec<[u8; 32]>)> = Vec::new();
         let mut tot = 0usize;
         let mut tot_cls: HashMap<char, [usize; 4]> = HashMap::new();
@@ -1261,7 +1261,7 @@ pub(super) fn hybrid(
             assemble(
                 &flats[u + 1],
                 kinds4,
-                calls,
+                calls.clone(),
                 leaf_at[u + 1],
                 &body_t,
                 &mut p_items,
@@ -1287,7 +1287,7 @@ pub(super) fn hybrid(
                         assemble(
                             &flats[u + 1],
                             kinds4,
-                            calls,
+                            calls.clone(),
                             leaf_at[u + 1],
                             &body_t,
                             &mut sc,
@@ -1316,7 +1316,7 @@ pub(super) fn hybrid(
                     assemble(
                         &flats[u + 1],
                         kinds4,
-                        calls,
+                        calls.clone(),
                         leaf_at[u + 1],
                         &body_t,
                         &mut scratch,

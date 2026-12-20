@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use super::super::{NONE, affine_runs, fe_i64};
 use super::*;
+use crate::lfm::builder::WordMap;
 
 /// `b - a` as an exact i64, if it is one.
 #[inline(always)]
@@ -66,7 +67,7 @@ pub(crate) struct It {
 }
 
 /// A lane under the base-relative reduction.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum RL {
     /// The same value in every item of the template.
     Const(u64),
@@ -139,62 +140,75 @@ fn reductions_but(
             continue;
         }
         let f = &items[its[0]];
-        let mut map = Vec::with_capacity(nl);
-        let mut nred = 0u32;
-        let mut anchor: [Option<(usize, u32)>; 3] = [None; 3];
-        for l in 0..nl {
-            let k = f.kinds[l];
-            let same_kind = its.iter().all(|&i| items[i].kinds[l] == k);
-            let rule = if !same_kind || k == 3 {
-                None
-            } else if k <= 2 {
-                match anchor[k as usize] {
-                    None => {
-                        anchor[k as usize] = Some((l, nred));
-                        None
-                    }
-                    Some((a, ra)) => {
-                        let c = diff(f.lanes[a], f.lanes[l]);
-                        match c {
-                            Some(c)
-                                if its.iter().all(|&i| {
-                                    diff(items[i].lanes[a], items[i].lanes[l]) == Some(c)
-                                }) =>
-                            {
-                                Some(RL::Rel(ra, c))
-                            }
-                            _ => None,
-                        }
+        // Over every item: each lane's kind its first item's, and its value.
+        let mut kind_held = vec![true; nl];
+        let mut const_held = vec![true; nl];
+        for &i in &its[1..] {
+            let it = &items[i];
+            if it.kinds[..nl] != f.kinds[..nl] {
+                for ((h, a), b) in kind_held.iter_mut().zip(&it.kinds).zip(&f.kinds) {
+                    *h &= a == b;
+                }
+            }
+            for ((h, a), b) in const_held.iter_mut().zip(&it.lanes).zip(&f.lanes) {
+                *h &= a == b;
+            }
+        }
+        // Each anchored lane with its anchor and its gap from it in the first item; kept while
+        // every item has that gap.
+        let mut first: [Option<usize>; 3] = [None; 3];
+        let mut gaps: Vec<(usize, usize, i64, bool)> = Vec::new();
+        for l in (0..nl).filter(|&l| kind_held[l] && f.kinds[l] <= 2) {
+            match first[f.kinds[l] as usize] {
+                None => first[f.kinds[l] as usize] = Some(l),
+                Some(a) => {
+                    if let Some(c) = diff(f.lanes[a], f.lanes[l]) {
+                        gaps.push((l, a, c, true));
                     }
                 }
-            } else if its.iter().all(|&i| items[i].lanes[l] == f.lanes[l]) {
-                Some(RL::Const(f.lanes[l]))
-            } else {
-                None
-            };
-            map.push(match rule {
-                Some(r) => r,
+            }
+        }
+        for &i in &its[1..] {
+            let lanes = &items[i].lanes;
+            for (l, a, c, held) in &mut gaps {
+                *held &= diff(lanes[*a], lanes[*l]) == Some(*c);
+            }
+        }
+        let mut map = Vec::with_capacity(nl);
+        let mut expl: Vec<usize> = Vec::with_capacity(nl);
+        let mut at: [u32; 3] = [0; 3];
+        let mut gaps = gaps.iter().filter(|g| g.3).peekable();
+        for l in 0..nl {
+            let k = f.kinds[l];
+            let gap = gaps.next_if(|g| g.0 == l);
+            map.push(match gap {
+                Some(g) => RL::Rel(at[k as usize], g.2),
+                None if kind_held[l] && k > 3 && const_held[l] => RL::Const(f.lanes[l]),
                 None => {
-                    nred += 1;
-                    RL::Expl(nred - 1)
+                    if kind_held[l] && k <= 2 && first[k as usize] == Some(l) {
+                        at[k as usize] = expl.len() as u32;
+                    }
+                    expl.push(l);
+                    RL::Expl(expl.len() as u32 - 1)
                 }
             });
         }
-        let rep: Vec<usize> = its.iter().copied().filter(|&i| items[i].n >= 2).collect();
-        let delta = rep.first().map_or(vec![0; nl], |&i| items[i].delta.clone());
-        let dfold = rep.iter().all(|&i| items[i].delta == delta);
+        let mut delta: Option<Vec<i64>> = None;
+        let mut dfold = true;
         for &i in its {
-            let mut red = vec![0u64; nred as usize];
-            for (l, r) in map.iter().enumerate() {
-                if let RL::Expl(x) = r {
-                    red[*x as usize] = items[i].lanes[l];
+            let it = &mut items[i];
+            it.red = expl.iter().map(|&l| it.lanes[l]).collect();
+            if it.n >= 2 {
+                match &delta {
+                    None => delta = Some(it.delta.clone()),
+                    Some(d) => dfold &= it.delta == *d,
                 }
             }
-            items[i].red = red;
         }
+        let (nred, delta) = (expl.len(), delta.unwrap_or_else(|| vec![0; nl]));
         reds.push(Red {
             map,
-            nred: nred as usize,
+            nred,
             dfold,
             delta,
         });
@@ -556,7 +570,7 @@ pub(crate) fn rom_rows(rom: &RomMap) -> impl Fn(u128) -> Option<[u32; NUM_CHIPS]
 }
 
 /// A group's call: a piece call with its template (leaves `lo..hi`), or glue (a miss included).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct GCall {
     pub(crate) lo: usize,
     pub(crate) hi: usize,
@@ -571,6 +585,7 @@ pub(crate) struct GCall {
 
 /// A stamped call's item: its template (over the call's bases; `tmpl` of its [`GCall`] is the same
 /// leaves' with every word a lane), lanes and kinds.
+#[derive(Clone)]
 pub(super) struct GStamp {
     tmpl: usize,
     lanes: Vec<u64>,
@@ -703,9 +718,9 @@ pub(crate) fn rule_m(it: &mut It, lanes: &[u64]) -> bool {
 pub(crate) fn assemble(
     fl: &Flat,
     kinds4: &[u8],
-    calls: &[GCall],
+    calls: Vec<GCall>,
     leaf0: usize,
-    body_t: &HashMap<u128, usize>,
+    body_t: &WordMap<u128, usize>,
     items: &mut Vec<It>,
     mode: u8,
     tmpls: &[impl AsRef<Tmpl>],
@@ -721,8 +736,8 @@ pub(crate) fn assemble(
         match c.tmpl {
             Some(ti) if c.run.is_some() => {
                 open = None;
-                let (lanes, kinds) = match &c.stamp {
-                    Some(g) => (g.lanes.clone(), g.kinds.clone()),
+                let (lanes, kinds) = match c.stamp {
+                    Some(g) => (g.lanes, g.kinds),
                     None => {
                         let (a, b) = (fl.off[c.lo] as usize, fl.off[c.lo + 1] as usize);
                         (fl.words[a..b].to_vec(), kinds4[a..b].to_vec())
@@ -732,7 +747,7 @@ pub(crate) fn assemble(
                     tmpl: ti,
                     n: (c.hi - c.lo) as u32,
                     lanes,
-                    delta: c.run.clone().unwrap(),
+                    delta: c.run.unwrap(),
                     leaf0: leaf0 + c.lo,
                     per: 1,
                     kinds,
@@ -768,15 +783,15 @@ pub(crate) fn assemble(
                         }
                     }
                 }
-                if let Some(g) = &c.stamp {
+                if let Some(g) = c.stamp {
                     items.push(It {
                         tmpl: g.tmpl,
                         n: 1,
-                        lanes: g.lanes.clone(),
                         delta: vec![0; g.lanes.len()],
+                        lanes: g.lanes,
                         leaf0: leaf0 + c.lo,
                         per: tmpls[g.tmpl].as_ref().bodies.len(),
-                        kinds: g.kinds.clone(),
+                        kinds: g.kinds,
                         red: Vec::new(),
                     });
                     open = Some((items.len() - 1, ti));
@@ -807,8 +822,8 @@ pub(crate) fn assemble(
                     items.push(It {
                         tmpl: body_t[&e.body],
                         n: e.count,
-                        lanes: e.base.clone(),
-                        delta: e.stride.clone(),
+                        lanes: e.base,
+                        delta: e.stride,
                         leaf0: leaf0 + l,
                         per: 1,
                         kinds: kinds4[a..fl.off[l + 1] as usize].to_vec(),
@@ -1140,11 +1155,11 @@ pub(super) fn part_items(
     rom: RowsOf<'_>,
 ) -> Result<Part, String> {
     let Part { mut v, mut tmpls } = Part::default();
-    let mut piece_t: HashMap<[u8; 32], usize> = HashMap::new();
-    let mut same_body: HashMap<(Vec<u128>, Vec<u32>), usize> = HashMap::new();
-    let mut body_t: HashMap<u128, usize> = HashMap::new();
+    let mut piece_t: WordMap<[u8; 32], usize> = WordMap::default();
+    let mut same_body: WordMap<(Vec<u128>, Vec<u32>), usize> = WordMap::default();
+    let mut body_t: WordMap<u128, usize> = WordMap::default();
     let mut class_t: Vec<Option<usize>> = Vec::new();
-    let mut stamp_t: HashMap<[u8; 32], (usize, usize)> = HashMap::new();
+    let mut stamp_t: WordMap<[u8; 32], (usize, usize)> = WordMap::default();
     // The group's stamped calls (the verifier): `fl` holds the leaves between them.
     let group = groups.get(pi.wrapping_sub(1)).filter(|_| inner);
     let mut stamped = group.map_or(&[][..], |g| &g.calls[..]).iter().peekable();
@@ -1401,7 +1416,7 @@ pub(super) fn part_items(
         }
     }
     let k4 = part_kinds(kinds, pi, fl)?;
-    assemble(fl, &k4, &calls, leaf_at, &body_t, &mut v.items, 0, &tmpls);
+    assemble(fl, &k4, calls, leaf_at, &body_t, &mut v.items, 0, &tmpls);
     Ok(Part { v, tmpls })
 }
 
@@ -1485,7 +1500,7 @@ fn hint_items<'g>(
     ),
     rom: RowsOf<'_>,
     (same_body, tmpls): (
-        &mut HashMap<(Vec<u128>, Vec<u32>), usize>,
+        &mut WordMap<(Vec<u128>, Vec<u32>), usize>,
         &mut Vec<PartTmpl>,
     ),
     calls: &mut Vec<GCall>,
@@ -1566,7 +1581,7 @@ fn hint_items<'g>(
             lo: l,
             hi: l + e.count as usize,
             tmpl: Some(ti),
-            run: Some(e.stride.clone()),
+            run: Some(e.stride),
             shift,
             ..Default::default()
         });
@@ -2301,6 +2316,162 @@ pub(crate) mod tests {
         (0..n)
             .map(|_| FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())]))
             .collect()
+    }
+
+    /// [`reductions_but`] as it was made before, lane by lane over a template's items: the
+    /// reference.
+    fn reductions_by_lane(
+        items: &mut [It],
+        tmpls: &[impl AsRef<Tmpl>],
+        made: &[(usize, &Red)],
+    ) -> Vec<Red> {
+        let mut held: Vec<Option<&Red>> = vec![None; tmpls.len()];
+        for &(ti, r) in made {
+            held[ti] = Some(r);
+        }
+        let mut of: Vec<Vec<usize>> = vec![Vec::new(); tmpls.len()];
+        for (i, it) in items.iter().enumerate() {
+            if held[it.tmpl].is_none() {
+                of[it.tmpl].push(i);
+            }
+        }
+        let mut reds = Vec::with_capacity(tmpls.len());
+        for (ti, its) in of.iter().enumerate() {
+            if let Some(r) = held[ti] {
+                reds.push(r.clone());
+                continue;
+            }
+            let nl = tmpls[ti].as_ref().nl;
+            if its.is_empty() {
+                reds.push(Red {
+                    map: vec![RL::Const(0); nl],
+                    nred: 0,
+                    dfold: true,
+                    delta: vec![0; nl],
+                });
+                continue;
+            }
+            let f = &items[its[0]];
+            let mut map = Vec::with_capacity(nl);
+            let mut nred = 0u32;
+            let mut anchor: [Option<(usize, u32)>; 3] = [None; 3];
+            for l in 0..nl {
+                let k = f.kinds[l];
+                let same_kind = its.iter().all(|&i| items[i].kinds[l] == k);
+                let rule = if !same_kind || k == 3 {
+                    None
+                } else if k <= 2 {
+                    match anchor[k as usize] {
+                        None => {
+                            anchor[k as usize] = Some((l, nred));
+                            None
+                        }
+                        Some((a, ra)) => {
+                            let c = diff(f.lanes[a], f.lanes[l]);
+                            match c {
+                                Some(c)
+                                    if its.iter().all(|&i| {
+                                        diff(items[i].lanes[a], items[i].lanes[l]) == Some(c)
+                                    }) =>
+                                {
+                                    Some(RL::Rel(ra, c))
+                                }
+                                _ => None,
+                            }
+                        }
+                    }
+                } else if its.iter().all(|&i| items[i].lanes[l] == f.lanes[l]) {
+                    Some(RL::Const(f.lanes[l]))
+                } else {
+                    None
+                };
+                map.push(match rule {
+                    Some(r) => r,
+                    None => {
+                        nred += 1;
+                        RL::Expl(nred - 1)
+                    }
+                });
+            }
+            let rep: Vec<usize> = its.iter().copied().filter(|&i| items[i].n >= 2).collect();
+            let delta = rep.first().map_or(vec![0; nl], |&i| items[i].delta.clone());
+            let dfold = rep.iter().all(|&i| items[i].delta == delta);
+            for &i in its {
+                let mut red = vec![0u64; nred as usize];
+                for (l, r) in map.iter().enumerate() {
+                    if let RL::Expl(x) = r {
+                        red[*x as usize] = items[i].lanes[l];
+                    }
+                }
+                items[i].red = red;
+            }
+            reds.push(Red {
+                map,
+                nred: nred as usize,
+                dfold,
+                delta,
+            });
+        }
+        reds
+    }
+
+    /// The reductions in two walks over a template's items are the ones made lane by lane: each
+    /// lane's rule, the items' reduced lanes, the folded deltas; with templates held already.
+    #[test]
+    fn the_reductions_are_the_lane_by_lane_ones() {
+        use crate::lfm::designb_host::sched2::units::tests::{Case, case};
+        let mut rules = [0usize; 3];
+        let (mut unfolded, mut held) = (0usize, 0usize);
+        for seed in 0..300u64 {
+            let g = &mut Rng::new(seed ^ 0x2ED5);
+            let k: Case = case(seed);
+            for v in [v3_of_case(&k, g).0, shared_lanes(&k.rom, g).0] {
+                let mut items: Vec<It> = v.items.iter().map(clone_it).collect();
+                // Values that meet or miss an anchor's gap or a constant in one item alone.
+                for it in &mut items {
+                    if g.below(4) == 0 && !it.lanes.is_empty() {
+                        let l = g.below(it.lanes.len() as u64) as usize;
+                        it.lanes[l] = [0, u64::MAX, it.lanes[l] ^ 1][g.below(3) as usize];
+                    }
+                    if g.below(6) == 0 && !it.kinds.is_empty() {
+                        let l = g.below(it.kinds.len() as u64) as usize;
+                        it.kinds[l] = g.below(7) as u8;
+                    }
+                    it.red.clear();
+                }
+                // A class's items hold their reduced lanes alone, so its template is always given.
+                let made: Vec<(usize, &Red)> = (0..v.tmpls.len())
+                    .filter(|&t| v.classes.iter().any(|c| c.0 == t) || g.below(5) == 0)
+                    .map(|t| (t, &v.reds[t]))
+                    .collect();
+                held += made.len();
+                let mut theirs: Vec<It> = items.iter().map(clone_it).collect();
+                let got = reductions_but(&mut items, &v.tmpls, &made);
+                let want = reductions_by_lane(&mut theirs, &v.tmpls, &made);
+                assert_eq!(got.len(), want.len(), "seed {seed}");
+                for (t, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(a.map, b.map, "seed {seed} template {t}");
+                    assert_eq!(
+                        (a.nred, a.dfold),
+                        (b.nred, b.dfold),
+                        "seed {seed} template {t}"
+                    );
+                    assert_eq!(a.delta, b.delta, "seed {seed} template {t}");
+                    unfolded += usize::from(!a.dfold);
+                    for x in &a.map {
+                        rules[match x {
+                            RL::Const(_) => 0,
+                            RL::Rel(..) => 1,
+                            RL::Expl(_) => 2,
+                        }] += 1;
+                    }
+                }
+                for (i, (a, b)) in items.iter().zip(&theirs).enumerate() {
+                    assert_eq!(a.red, b.red, "seed {seed} item {i}");
+                }
+            }
+        }
+        assert!(rules.iter().all(|n| *n > 0) && unfolded > 0 && held > 0);
     }
 
     /// The nested point tables are the tables built for each size on its own.
