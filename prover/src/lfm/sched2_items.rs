@@ -972,7 +972,7 @@ pub(crate) fn l1_items_v3(
     parts: &[Flat],
     cuts: &[Option<&[V3Call]>],
     closed: &[Option<Arc<super::kcclose::KcClosed>>],
-    mut direct: Vec<Option<Vec<super::kcclose::DirectItem>>>,
+    direct: Vec<Option<Vec<super::kcclose::DirectItem>>>,
     groups: &[GroupPart],
     shapes: Option<&super::kcclose::ClosedLib>,
     kinds: Option<&[Vec<u8>]>,
@@ -991,295 +991,356 @@ pub(crate) fn l1_items_v3(
             parts.len()
         ));
     }
+    // Each part on its own, its items from its first leaf; then one list, the templates of the load
+    // (by address) and the one-leaf ones (by body) taken once.
+    let last = parts.len() - 1;
+    let mut direct = direct.into_iter();
+    let mut jobs = Vec::with_capacity(parts.len());
+    let mut at = 0usize;
+    for (pi, fl) in parts.iter().enumerate() {
+        let inner = pi != 0 && pi != last;
+        let d = if inner { direct.next().flatten() } else { None };
+        let leaves = match (&d, pi.checked_sub(1).and_then(|g| closed.get(g))) {
+            (Some(_), Some(Some(c))) => c.leaves(),
+            _ => {
+                let g = pi.checked_sub(1).and_then(|g| groups.get(g));
+                fl.len() + g.filter(|_| inner).map_or(0, GroupPart::stamped_leaves)
+            }
+        };
+        jobs.push((pi, inner, at, d));
+        at += leaves;
+    }
+    let made: Vec<V3> = jobs
+        .into_par_iter()
+        .map(|(pi, inner, at, d)| {
+            let part = (pi, inner, &parts[pi], at);
+            part_items(part, cuts, closed, d, groups, shapes, kinds, rom)
+        })
+        .collect::<Result<_, String>>()?;
+    let mut v = V3::default();
+    v.items.reserve(made.iter().map(|m| m.items.len()).sum());
+    let mut by_addr: IdMap<usize, usize> = IdMap::default();
+    let mut by_body: IdMap<u128, usize> = IdMap::default();
+    for m in made {
+        let class_of: HashMap<usize, usize> = m.classes.into_iter().collect();
+        let mut to = Vec::with_capacity(m.tmpls.len());
+        for (i, t) in m.tmpls.into_iter().enumerate() {
+            let n = v.tmpls.len();
+            let ti = if Arc::strong_count(&t) > 1 || class_of.contains_key(&i) {
+                *by_addr.entry(Arc::as_ptr(&t) as usize).or_insert(n)
+            } else if t.bodies.len() == 1 {
+                *by_body.entry(t.bodies[0]).or_insert(n)
+            } else {
+                n
+            };
+            if ti == n {
+                v.tmpls.push(t);
+                if let Some(&x) = class_of.get(&i) {
+                    v.classes.push((n, x));
+                }
+            }
+            to.push(ti);
+        }
+        v.items.extend(m.items.into_iter().map(|mut it| {
+            it.tmpl = to[it.tmpl];
+            it
+        }));
+        v.kc.0 += m.kc.0;
+        v.kc.1 += m.kc.1;
+        v.kc.2 += m.kc.2;
+        v.direct += m.direct;
+    }
+    Ok(v)
+}
+
+/// One part's items ([`l1_items_v3`]): part `pi` (`inner`: a group), its leaves, its first leaf in
+/// the program.
+#[allow(clippy::too_many_arguments)]
+fn part_items(
+    (pi, inner, fl, mut leaf_at): (usize, bool, &Flat, usize),
+    cuts: &[Option<&[V3Call]>],
+    closed: &[Option<Arc<super::kcclose::KcClosed>>],
+    direct: Option<Vec<super::kcclose::DirectItem>>,
+    groups: &[GroupPart],
+    shapes: Option<&super::kcclose::ClosedLib>,
+    kinds: Option<&[Vec<u8>]>,
+    rom: RowsOf<'_>,
+) -> Result<V3, String> {
     let mut v = V3::default();
     let mut piece_t: HashMap<[u8; 32], usize> = HashMap::new();
     let mut same_body: HashMap<(Vec<u128>, Vec<u32>), usize> = HashMap::new();
     let mut body_t: HashMap<u128, usize> = HashMap::new();
     let mut class_t: Vec<Option<usize>> = Vec::new();
     let mut stamp_t: HashMap<[u8; 32], (usize, usize)> = HashMap::new();
-    let mut leaf_at = 0usize;
-    for (pi, fl) in parts.iter().enumerate() {
-        let inner = pi != 0 && pi != parts.len() - 1;
-        // The group's stamped calls (the verifier): `fl` holds the leaves between them.
-        let group = groups.get(pi.wrapping_sub(1)).filter(|_| inner);
-        let mut stamped = group.map_or(&[][..], |g| &g.calls[..]).iter().peekable();
-        let n = fl.len() + group.map_or(0, GroupPart::stamped_leaves);
-        // A K / C group (no cut) whose release macro's closed items fit its leaves takes them, one
-        // item each.
-        let held = match closed.get(pi.wrapping_sub(1)) {
-            Some(Some(c)) if inner && cuts[pi - 1].is_none() => Some(c),
-            _ => None,
-        };
-        // The verifier's direct build: the items resolved from the admitted record's recipes
-        // (`kcclose::direct_fit`), the group not expanded (`fl` empty).
-        if let Some(c) = held
-            && let Some(d) = direct.get_mut(pi - 1).and_then(Option::take)
-        {
-            if !fl.bodies.is_empty() || d.len() != c.items.len() {
-                return Err(format!(
-                    "layout v3: part {pi}: a direct K / C group with leaves or another item count"
-                ));
-            }
-            for (it, d) in c.items.iter().zip(d) {
-                // One template a leaf class, its first item's (its reduction the class's, so it is
-                // no other call's template).
-                let known = it.class().and_then(|x| class_t.get(x).copied().flatten());
-                let ti = match known {
-                    Some(ti) => ti,
-                    None => {
-                        v.tmpls
-                            .push(match it.class().and_then(super::kcclose::class_tmpl) {
-                                Some(t) => Arc::clone(t),
-                                None => Arc::new(tmpl_of(it.bodies(), it.woff(), rom)?),
-                            });
-                        let ti = v.tmpls.len() - 1;
-                        if let Some(x) = it.class() {
-                            if class_t.len() <= x {
-                                class_t.resize(x + 1, None);
-                            }
-                            class_t[x] = Some(ti);
-                            v.classes.push((ti, x));
+    // The group's stamped calls (the verifier): `fl` holds the leaves between them.
+    let group = groups.get(pi.wrapping_sub(1)).filter(|_| inner);
+    let mut stamped = group.map_or(&[][..], |g| &g.calls[..]).iter().peekable();
+    let n = fl.len() + group.map_or(0, GroupPart::stamped_leaves);
+    // A K / C group (no cut) whose release macro's closed items fit its leaves takes them, one
+    // item each.
+    let held = match closed.get(pi.wrapping_sub(1)) {
+        Some(Some(c)) if inner && cuts[pi - 1].is_none() => Some(c),
+        _ => None,
+    };
+    // The verifier's direct build: the items resolved from the admitted record's recipes
+    // (`kcclose::direct_fit`), the group not expanded (`fl` empty).
+    if let Some(c) = held
+        && let Some(d) = direct
+    {
+        if !fl.bodies.is_empty() || d.len() != c.items.len() {
+            return Err(format!(
+                "layout v3: part {pi}: a direct K / C group with leaves or another item count"
+            ));
+        }
+        for (it, d) in c.items.iter().zip(d) {
+            // One template a leaf class, its first item's (its reduction the class's, so it is
+            // no other call's template).
+            let known = it.class().and_then(|x| class_t.get(x).copied().flatten());
+            let ti = match known {
+                Some(ti) => ti,
+                None => {
+                    v.tmpls
+                        .push(match it.class().and_then(super::kcclose::class_tmpl) {
+                            Some(t) => Arc::clone(t),
+                            None => Arc::new(tmpl_of(it.bodies(), it.woff(), rom)?),
+                        });
+                    let ti = v.tmpls.len() - 1;
+                    if let Some(x) = it.class() {
+                        if class_t.len() <= x {
+                            class_t.resize(x + 1, None);
                         }
-                        ti
+                        class_t[x] = Some(ti);
+                        v.classes.push((ti, x));
                     }
-                };
-                v.items.push(It {
-                    tmpl: ti,
-                    n: it.n,
-                    lanes: d.lanes,
-                    delta: d.delta,
-                    leaf0: leaf_at,
-                    per: it.per as usize,
-                    kinds: d.kinds,
-                    red: d.red,
+                    ti
+                }
+            };
+            v.items.push(It {
+                tmpl: ti,
+                n: it.n,
+                lanes: d.lanes,
+                delta: d.delta,
+                leaf0: leaf_at,
+                per: it.per as usize,
+                kinds: d.kinds,
+                red: d.red,
+            });
+            leaf_at += it.per as usize * it.n as usize;
+        }
+        v.kc.0 += 1;
+        v.direct += 1;
+        return Ok(v);
+    }
+    let fit = held.and_then(|c| closed_fit(fl, c).map(|l| (c, l)));
+    // Diagnostic (the verifier, whose leaf bodies are the records'): more than one record of
+    // the group's shape fits it (the shape alone would not name its record).
+    if fit.is_some()
+        && let Some(lib) = shapes
+        && lib
+            .candidates(&fl.bodies)
+            .iter()
+            .filter(|c| c.bodies == fl.bodies && closed_fit(fl, c).is_some())
+            .count()
+            > 1
+    {
+        v.kc.2 += 1;
+    }
+    if let Some((c, lanes)) = fit {
+        let k4 = part_kinds(kinds, pi, fl)?;
+        let mut at = 0usize;
+        for (it, (lanes, delta)) in c.items.iter().zip(lanes) {
+            let per = it.per as usize;
+            let t = piece_tmpl(fl, at, at + per, rom)?;
+            let ti = *same_body
+                .entry((t.bodies.clone(), t.woff.clone()))
+                .or_insert_with(|| {
+                    v.tmpls.push(Arc::new(t));
+                    v.tmpls.len() - 1
                 });
-                leaf_at += it.per as usize * it.n as usize;
+            let (a, b) = (fl.off[at] as usize, fl.off[at + per] as usize);
+            v.items.push(It {
+                tmpl: ti,
+                n: it.n,
+                lanes,
+                delta,
+                leaf0: leaf_at + at,
+                per,
+                kinds: k4[a..b].to_vec(),
+                red: Vec::new(),
+            });
+            at += per * it.n as usize;
+        }
+        v.kc.0 += 1;
+        return Ok(v);
+    }
+    if held.is_some() {
+        v.kc.1 += 1;
+    }
+    let cut = if inner { cuts[pi - 1] } else { None };
+    let mut calls: Vec<GCall> = Vec::new();
+    // Leaves `lo..hi` of the group, none stamped, `shift` stamped leaves before them.
+    let glue = |lo: usize, hi: usize, shift: usize, calls: &mut Vec<GCall>| {
+        if hi <= lo {
+            return;
+        }
+        let (lo, hi) = (lo - shift, hi - shift);
+        match calls.last_mut() {
+            Some(last) if last.tmpl.is_none() && last.shift == shift && last.hi == lo => {
+                last.hi = hi
             }
-            v.kc.0 += 1;
-            v.direct += 1;
+            _ => calls.push(GCall {
+                lo,
+                hi,
+                shift,
+                ..Default::default()
+            }),
+        }
+    };
+    let mut shift = 0usize;
+    let mut at = 0usize;
+    let mut hint: Option<(usize, usize)> = None;
+    for c in cut.unwrap_or(&[]) {
+        if c.lo < at || c.hi <= c.lo || c.hi > n {
+            return Err(format!(
+                "layout v3: part {pi}: a call {}..{} out of order in {n} leaves",
+                c.lo, c.hi
+            ));
+        }
+        if c.hint {
+            // A pending hint run ends at `at`; a hint call right after it extends it.
+            match hint {
+                Some((a, b)) if b == c.lo => hint = Some((a, c.hi)),
+                _ => {
+                    if let Some(r) = hint.take() {
+                        let t = (&mut same_body, &mut v.tmpls);
+                        hint_items(fl, group, r, (&mut stamped, &mut shift), rom, t, &mut calls)?;
+                    }
+                    glue(at, c.lo, shift, &mut calls);
+                    hint = Some((c.lo, c.hi));
+                }
+            }
+            at = c.hi;
             continue;
         }
-        let fit = held.and_then(|c| closed_fit(fl, c).map(|l| (c, l)));
-        // Diagnostic (the verifier, whose leaf bodies are the records'): more than one record of
-        // the group's shape fits it (the shape alone would not name its record).
-        if fit.is_some()
-            && let Some(lib) = shapes
-            && lib
-                .candidates(&fl.bodies)
-                .iter()
-                .filter(|c| c.bodies == fl.bodies && closed_fit(fl, c).is_some())
-                .count()
-                > 1
-        {
-            v.kc.2 += 1;
+        if let Some(r) = hint.take() {
+            let t = (&mut same_body, &mut v.tmpls);
+            hint_items(fl, group, r, (&mut stamped, &mut shift), rom, t, &mut calls)?;
         }
-        if let Some((c, lanes)) = fit {
-            let k4 = part_kinds(kinds, pi, fl)?;
-            let mut at = 0usize;
-            for (it, (lanes, delta)) in c.items.iter().zip(lanes) {
-                let per = it.per as usize;
-                let t = piece_tmpl(fl, at, at + per, rom)?;
+        glue(at, c.lo, shift, &mut calls);
+        if let Some(s) = stamped.next_if(|s| s.leaf == c.lo) {
+            let (i, g) = (
+                s.info,
+                group.ok_or("layout v3: a stamped call of no group")?,
+            );
+            if c.hi - c.lo != i.prep.leaves || s.n != 1 || i.digest != c.key {
+                return Err(format!(
+                    "layout v3: part {pi}: the cut's call at leaf {} is not the stamped one",
+                    c.lo
+                ));
+            }
+            let (word, own) = match stamp_t.get(&i.digest) {
+                Some(&t) => t,
+                None => {
+                    // The leaves' template with every word a lane names them in the items.
+                    let word = *same_body
+                        .entry((i.tmpl.bodies.clone(), i.tmpl.woff.clone()))
+                        .or_insert_with(|| {
+                            v.tmpls.push(Arc::clone(&i.words));
+                            v.tmpls.len() - 1
+                        });
+                    v.tmpls.push(Arc::clone(&i.tmpl));
+                    let t = (word, v.tmpls.len() - 1);
+                    stamp_t.insert(i.digest, t);
+                    t
+                }
+            };
+            let ports = g.ports_of(s);
+            calls.push(GCall {
+                tmpl: Some(word),
+                stamp: Some(GStamp {
+                    tmpl: own,
+                    lanes: i.lanes(g.f + s.a0, g.b3 + s.b3, g.b2 + s.b2, ports),
+                    kinds: i.kinds(g.f, ports),
+                }),
+                shift: c.lo,
+                ..Default::default()
+            });
+            shift += i.prep.leaves;
+            at = c.hi;
+            continue;
+        }
+        let (lo, hi) = (c.lo - shift, c.hi - shift);
+        if hi > fl.len() {
+            return Err(format!("layout v3: part {pi}: a call past its leaves"));
+        }
+        let ti = match piece_t.get(&c.key) {
+            Some(&ti) => {
+                if v.tmpls[ti].bodies[..] != fl.bodies[lo..hi] {
+                    return Err(format!(
+                        "layout v3: part {pi}: two calls of one key hold different leaves"
+                    ));
+                }
+                ti
+            }
+            None => {
+                let t = piece_tmpl(fl, lo, hi, rom)?;
                 let ti = *same_body
                     .entry((t.bodies.clone(), t.woff.clone()))
                     .or_insert_with(|| {
                         v.tmpls.push(Arc::new(t));
                         v.tmpls.len() - 1
                     });
-                let (a, b) = (fl.off[at] as usize, fl.off[at + per] as usize);
-                v.items.push(It {
-                    tmpl: ti,
-                    n: it.n,
-                    lanes,
-                    delta,
-                    leaf0: leaf_at + at,
-                    per,
-                    kinds: k4[a..b].to_vec(),
-                    red: Vec::new(),
-                });
-                at += per * it.n as usize;
-            }
-            v.kc.0 += 1;
-            leaf_at += n;
-            continue;
-        }
-        if held.is_some() {
-            v.kc.1 += 1;
-        }
-        let cut = if inner { cuts[pi - 1] } else { None };
-        let mut calls: Vec<GCall> = Vec::new();
-        // Leaves `lo..hi` of the group, none stamped, `shift` stamped leaves before them.
-        let glue = |lo: usize, hi: usize, shift: usize, calls: &mut Vec<GCall>| {
-            if hi <= lo {
-                return;
-            }
-            let (lo, hi) = (lo - shift, hi - shift);
-            match calls.last_mut() {
-                Some(last) if last.tmpl.is_none() && last.shift == shift && last.hi == lo => {
-                    last.hi = hi
-                }
-                _ => calls.push(GCall {
-                    lo,
-                    hi,
-                    shift,
-                    ..Default::default()
-                }),
+                piece_t.insert(c.key, ti);
+                ti
             }
         };
-        let mut shift = 0usize;
-        let mut at = 0usize;
-        let mut hint: Option<(usize, usize)> = None;
-        for c in cut.unwrap_or(&[]) {
-            if c.lo < at || c.hi <= c.lo || c.hi > n {
-                return Err(format!(
-                    "layout v3: part {pi}: a call {}..{} out of order in {n} leaves",
-                    c.lo, c.hi
-                ));
-            }
-            if c.hint {
-                // A pending hint run ends at `at`; a hint call right after it extends it.
-                match hint {
-                    Some((a, b)) if b == c.lo => hint = Some((a, c.hi)),
-                    _ => {
-                        if let Some(r) = hint.take() {
-                            let t = (&mut same_body, &mut v.tmpls);
-                            hint_items(
-                                fl,
-                                group,
-                                r,
-                                (&mut stamped, &mut shift),
-                                rom,
-                                t,
-                                &mut calls,
-                            )?;
-                        }
-                        glue(at, c.lo, shift, &mut calls);
-                        hint = Some((c.lo, c.hi));
-                    }
-                }
-                at = c.hi;
-                continue;
-            }
-            if let Some(r) = hint.take() {
-                let t = (&mut same_body, &mut v.tmpls);
-                hint_items(fl, group, r, (&mut stamped, &mut shift), rom, t, &mut calls)?;
-            }
-            glue(at, c.lo, shift, &mut calls);
-            if let Some(s) = stamped.next_if(|s| s.leaf == c.lo) {
-                let (i, g) = (
-                    s.info,
-                    group.ok_or("layout v3: a stamped call of no group")?,
-                );
-                if c.hi - c.lo != i.prep.leaves || s.n != 1 || i.digest != c.key {
-                    return Err(format!(
-                        "layout v3: part {pi}: the cut's call at leaf {} is not the stamped one",
-                        c.lo
-                    ));
-                }
-                let (word, own) = match stamp_t.get(&i.digest) {
-                    Some(&t) => t,
-                    None => {
-                        // The leaves' template with every word a lane names them in the items.
-                        let word = *same_body
-                            .entry((i.tmpl.bodies.clone(), i.tmpl.woff.clone()))
-                            .or_insert_with(|| {
-                                v.tmpls.push(Arc::clone(&i.words));
-                                v.tmpls.len() - 1
-                            });
-                        v.tmpls.push(Arc::clone(&i.tmpl));
-                        let t = (word, v.tmpls.len() - 1);
-                        stamp_t.insert(i.digest, t);
-                        t
-                    }
-                };
-                let ports = g.ports_of(s);
-                calls.push(GCall {
-                    tmpl: Some(word),
-                    stamp: Some(GStamp {
-                        tmpl: own,
-                        lanes: i.lanes(g.f + s.a0, g.b3 + s.b3, g.b2 + s.b2, ports),
-                        kinds: i.kinds(g.f, ports),
-                    }),
-                    shift: c.lo,
-                    ..Default::default()
-                });
-                shift += i.prep.leaves;
-                at = c.hi;
-                continue;
-            }
-            let (lo, hi) = (c.lo - shift, c.hi - shift);
-            if hi > fl.len() {
-                return Err(format!("layout v3: part {pi}: a call past its leaves"));
-            }
-            let ti = match piece_t.get(&c.key) {
-                Some(&ti) => {
-                    if v.tmpls[ti].bodies[..] != fl.bodies[lo..hi] {
-                        return Err(format!(
-                            "layout v3: part {pi}: two calls of one key hold different leaves"
-                        ));
-                    }
-                    ti
-                }
-                None => {
-                    let t = piece_tmpl(fl, lo, hi, rom)?;
-                    let ti = *same_body
-                        .entry((t.bodies.clone(), t.woff.clone()))
-                        .or_insert_with(|| {
-                            v.tmpls.push(Arc::new(t));
-                            v.tmpls.len() - 1
-                        });
-                    piece_t.insert(c.key, ti);
-                    ti
-                }
-            };
-            calls.push(GCall {
-                lo,
-                hi,
-                tmpl: Some(ti),
-                shift,
-                ..Default::default()
-            });
-            at = c.hi;
-        }
-        if let Some(r) = hint.take() {
-            let t = (&mut same_body, &mut v.tmpls);
-            hint_items(fl, group, r, (&mut stamped, &mut shift), rom, t, &mut calls)?;
-        }
-        if stamped.next().is_some() {
-            return Err(format!(
-                "layout v3: part {pi}: a stamped call the group's cut does not hold"
-            ));
-        }
-        glue(at, n, shift, &mut calls);
-        for c in calls.iter().filter(|c| c.tmpl.is_none()) {
-            for x in c.lo..c.hi {
-                let body = fl.bodies[x];
-                if body_t.contains_key(&body) {
-                    continue;
-                }
-                let rows = rom(body).ok_or_else(|| {
-                    format!("layout v3: leaf template {body:032x} is not in the key: refused")
-                })?;
-                let nl = fl.words_of(x).len();
-                let mut t = Tmpl {
-                    bodies: vec![body],
-                    woff: vec![0, nl as u32],
-                    lane: (0..nl as u32).collect(),
-                    cst_off: vec![0; nl],
-                    first: vec![[0; NUM_CHIPS], rows],
-                    rows: [0; NUM_CHIPS],
-                    nl,
-                };
-                for c in 0..NUM_CHIPS {
-                    t.rows[c] = u64::from(rows[c]);
-                }
-                v.tmpls.push(Arc::new(t));
-                body_t.insert(body, v.tmpls.len() - 1);
-            }
-        }
-        let k4 = part_kinds(kinds, pi, fl)?;
-        assemble(fl, &k4, &calls, leaf_at, &body_t, &mut v.items, 0, &v.tmpls);
-        leaf_at += n;
+        calls.push(GCall {
+            lo,
+            hi,
+            tmpl: Some(ti),
+            shift,
+            ..Default::default()
+        });
+        at = c.hi;
     }
+    if let Some(r) = hint.take() {
+        let t = (&mut same_body, &mut v.tmpls);
+        hint_items(fl, group, r, (&mut stamped, &mut shift), rom, t, &mut calls)?;
+    }
+    if stamped.next().is_some() {
+        return Err(format!(
+            "layout v3: part {pi}: a stamped call the group's cut does not hold"
+        ));
+    }
+    glue(at, n, shift, &mut calls);
+    for c in calls.iter().filter(|c| c.tmpl.is_none()) {
+        for x in c.lo..c.hi {
+            let body = fl.bodies[x];
+            if body_t.contains_key(&body) {
+                continue;
+            }
+            let rows = rom(body).ok_or_else(|| {
+                format!("layout v3: leaf template {body:032x} is not in the key: refused")
+            })?;
+            let nl = fl.words_of(x).len();
+            let mut t = Tmpl {
+                bodies: vec![body],
+                woff: vec![0, nl as u32],
+                lane: (0..nl as u32).collect(),
+                cst_off: vec![0; nl],
+                first: vec![[0; NUM_CHIPS], rows],
+                rows: [0; NUM_CHIPS],
+                nl,
+            };
+            for c in 0..NUM_CHIPS {
+                t.rows[c] = u64::from(rows[c]);
+            }
+            v.tmpls.push(Arc::new(t));
+            body_t.insert(body, v.tmpls.len() - 1);
+        }
+    }
+    let k4 = part_kinds(kinds, pi, fl)?;
+    assemble(fl, &k4, &calls, leaf_at, &body_t, &mut v.items, 0, &v.tmpls);
     Ok(v)
 }
 
@@ -1522,7 +1583,7 @@ pub(crate) fn verifier_v3(
         .map(|(k, &is)| is.then_some(k))
         .collect();
     let lib = super::kcclose::closed_lib()?.ok_or(
-        "layout v3 (one-card file version 23) pages each K / C group by its release macro's \
+        "layout v3 (one-card file version 24) pages each K / C group by its release macro's \
          closed items: no release macros given: refused",
     )?;
     let closed: Vec<Option<Arc<super::kcclose::KcClosed>>> = parts
@@ -1870,7 +1931,7 @@ pub(crate) fn join_prover_checks() -> Result<(), String> {
             .join()
             .map_err(|_| "the full check stopped".to_string())
             .and_then(|r| r)
-            .map_err(|e| format!("layout v3 (one-card file version 23): {e}: refused"))?;
+            .map_err(|e| format!("layout v3 (one-card file version 24): {e}: refused"))?;
         eprintln!(
             "PAGED L1 V3 CHECK: {line}; waited {:.1} ms",
             t.elapsed().as_secs_f64() * 1e3

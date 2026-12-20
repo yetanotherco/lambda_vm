@@ -1210,8 +1210,8 @@ fn walk_schedule(
             {
                 eprintln!(
                     "DBV KC CLOSED: {} macro records closed and checked at load in {:.0} ms ({} \
-                     items)",
-                    lib.records, lib.ms, lib.items
+                     items; CPU ms: found {:.0}, checked {:.0}, reductions {:.0} wall)",
+                    lib.records, lib.ms, lib.items, lib.split[0], lib.split[1], lib.split[2]
                 );
             }
             // Layout v3: the pinned piece library's templates the walk stamps.

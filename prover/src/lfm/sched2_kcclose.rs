@@ -1,4 +1,4 @@
-//! Layout v3, one-card file version 23: a K / C group's CLOSED items, read from its release macro
+//! Layout v3, one-card file version 24: a K / C group's CLOSED items, read from its release macro
 //! record (design B M1 step 1). Each record's items (leaves per repeat, repeats) are made once a
 //! process from the record alone, never from a block's values: the top level of desc1t's greedy
 //! period search (`sched2_desc.rs` `compress`) over the record's leaves in recipe form, where a
@@ -555,12 +555,17 @@ pub(crate) fn close(rec: &GroupRec, pmax: usize) -> Result<KcClosed, String> {
         items,
         bodies: Vec::new(),
     };
-    c.bodies = expansion(&c)?.into_iter().map(|l| l.0).collect();
+    for it in &c.items {
+        for _ in 0..it.n {
+            c.bodies.extend_from_slice(&it.bodies);
+        }
+    }
     Ok(c)
 }
 
 /// Every leaf of the items in recipe form: item repeat `q`'s word = its first repeat's recipe
 /// moved by `q x delta`.
+#[cfg(test)]
 fn expansion(c: &KcClosed) -> Result<Vec<(u128, Vec<Rc>)>, String> {
     let mut out = Vec::new();
     for it in &c.items {
@@ -605,20 +610,59 @@ pub(crate) fn check(rec: &GroupRec, c: &KcClosed) -> Result<(), String> {
             }
         }
     }
-    let ex = expansion(c)?;
-    let rl = recipe_leaves(rec);
-    if ex.len() != rl.len() || c.bodies.len() != rl.len() {
+    // The items' leaves beside the record's, leaf for leaf and recipe for recipe, in order, each made
+    // in place (no list of either): the same comparison as of their two expansions.
+    let total: usize = c.items.iter().map(|i| i.per as usize * i.n as usize).sum();
+    if total != rec.leaves() || c.bodies.len() != total {
         return Err(format!(
-            "layout v3: the closed items hold {} leaves, the record {}",
-            ex.len(),
-            rl.len()
+            "layout v3: the closed items hold {total} leaves, the record {}",
+            rec.leaves()
         ));
     }
-    for (k, ((a, b), body)) in ex.iter().zip(&rl).zip(&c.bodies).enumerate() {
-        if a != b || *body != b.0 {
-            return Err(format!(
-                "layout v3: closed leaf {k} is not the record's: refused"
-            ));
+    let mut runs = rec.runs.iter();
+    let mut run: Option<(&Run, u32)> = None;
+    let mut k = 0usize;
+    for it in &c.items {
+        let per = it.per as usize;
+        if per == 0 || it.n == 0 || it.bodies.len() != per || it.woff.len() != per + 1 {
+            return Err("layout v3: a closed item of no leaf".into());
+        }
+        if it.rc0.len() != it.delta.len() || it.woff[per] as usize != it.rc0.len() {
+            return Err("layout v3: a closed item's words do not match its deltas".into());
+        }
+        if it.woff.windows(2).any(|w| w[0] > w[1]) {
+            return Err("layout v3: a closed item's word offsets go back".into());
+        }
+        for q in 0..i64::from(it.n) {
+            for j in 0..per {
+                let (r, at) = match run.filter(|(r, at)| *at < r.count) {
+                    Some(x) => x,
+                    None => (
+                        runs.find(|r| r.count > 0)
+                            .ok_or("layout v3: the closed items run past the record")?,
+                        0,
+                    ),
+                };
+                run = Some((r, at + 1));
+                let (a, b) = (it.woff[j] as usize, it.woff[j + 1] as usize);
+                let same = it.bodies[j] == r.body
+                    && c.bodies[k] == r.body
+                    && b - a == r.base.len()
+                    && it.rc0[a..b]
+                        .iter()
+                        .zip(&it.delta[a..b])
+                        .zip(r.base.iter().zip(&r.stride))
+                        .all(|((x, &d), (y, &e))| {
+                            rc_moved(x, d.wrapping_mul(q))
+                                == rc_moved(y, e.wrapping_mul(i64::from(at)))
+                        });
+                if !same {
+                    return Err(format!(
+                        "layout v3: closed leaf {k} is not the record's: refused"
+                    ));
+                }
+                k += 1;
+            }
         }
     }
     Ok(())
@@ -639,6 +683,9 @@ pub(crate) struct ClosedLib {
     pub(crate) records: usize,
     pub(crate) items: usize,
     pub(crate) ms: f64,
+    /// CPU milliseconds: finding the items, checking them against their records, the classes'
+    /// reductions (wall).
+    pub(crate) split: [f64; 3],
 }
 
 /// A leaf sequence's shape: its length and a hash of its bodies.
@@ -728,15 +775,21 @@ pub(super) fn lib_of<'a>(
     let t = Instant::now();
     let mut list: Vec<(&str, &Arc<GroupRec>)> = recs.collect();
     list.sort_by(|a, b| a.0.cmp(b.0));
-    let made: Vec<(String, KcClosed)> = list
+    let made: Vec<((String, KcClosed), [f64; 2])> = list
         .par_iter()
         .map(|(k, r)| {
+            let t = Instant::now();
             let c = close(r, PMAX).map_err(|e| format!("macro {k}: {e}"))?;
+            let found = t.elapsed().as_secs_f64() * 1e3;
             check(r, &c).map_err(|e| format!("macro {k}: {e}"))?;
-            Ok((k.to_string(), c))
+            let both = t.elapsed().as_secs_f64() * 1e3;
+            Ok(((k.to_string(), c), [found, both - found]))
         })
         .collect::<Result<Vec<_>, String>>()
         .map_err(|e| format!("design B release macros: {e}"))?;
+    let (made, times): (Vec<(String, KcClosed)>, Vec<[f64; 2]>) = made.into_iter().unzip();
+    let cpu = |i: usize| times.iter().map(|x| x[i]).sum::<f64>();
+    let t_red = Instant::now();
     let mut classes: HashMap<(Vec<u128>, Vec<u32>), u32> = HashMap::new();
     let mut made = made;
     let mut of_class: Vec<Vec<(&mut CItem, Vec<Rc>)>> = Vec::new();
@@ -771,6 +824,7 @@ pub(super) fn lib_of<'a>(
         .collect::<Result<Vec<_>, String>>()
         .map_err(|e| format!("design B release macros: {e}"))?;
     drop(of_class);
+    let red_ms = t_red.elapsed().as_secs_f64() * 1e3;
     let made: Vec<(String, Arc<KcClosed>)> =
         made.into_iter().map(|(k, c)| (k, Arc::new(c))).collect();
     let by_rec: HashMap<usize, Arc<KcClosed>> = list
@@ -794,6 +848,7 @@ pub(super) fn lib_of<'a>(
         reds,
         records,
         items,
+        split: [cpu(0), cpu(1), red_ms],
         ms: t.elapsed().as_secs_f64() * 1e3,
     })
 }

@@ -22,7 +22,11 @@ pub fn kc_bundle_of_proofs(
     {
         use super::designb_host::verify::{release_key, release_macros};
         use super::kc_bundle::{ReleaseIds, collect_begin, collect_finish};
-        use super::levels_file::BlockLevelsFile;
+        use super::last_level::{
+            LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION, LAST_FILE_VERSION_DESIGNB_V3,
+            LAST_FILE_VERSION_DESIGNB_V3_E_GLUE,
+        };
+        use super::levels_file::{BlockLevelsFile, FILE_MAGIC};
         collect_begin();
         // Section (d): the piece library, recorded on each census proof's walk.
         super::designb_host::sched2::prec::begin_record(super::designb_host::L1_ORDER_VERSION);
@@ -30,6 +34,21 @@ pub fn kc_bundle_of_proofs(
             let range = BlockLevelsFile::is_range_published(bytes);
             let (level, file) = if range {
                 BlockLevelsFile::from_range_published(bytes, None)?
+            } else if bytes.get(FILE_MAGIC.len()) == Some(&LAST_FILE_VERSION_DESIGNB_V3_E_GLUE)
+                && LAST_FILE_VERSION_COMPRESSION == LAST_FILE_VERSION_DESIGNB_V3
+            {
+                // LANE ONLY, to be taken out before the shipped head: a census file proved with no
+                // piece library has no group cut, so version 23 paged it as this version does. Its
+                // two version bytes are read as this one's; the file is verified below all the same.
+                let (level, mut file) = BlockLevelsFile::read_published(
+                    bytes,
+                    None,
+                    LAST_FILE_VERSION_DESIGNB_V3_E_GLUE,
+                )?;
+                if let Some(v) = file.last_level.get_mut(LAST_FILE_MAGIC.len()) {
+                    *v = LAST_FILE_VERSION_DESIGNB_V3;
+                }
+                (level, file)
             } else {
                 BlockLevelsFile::from_published(bytes, None)?
             };
@@ -125,7 +144,7 @@ pub fn kc_release_gate(
     ))]
     {
         use super::kc_bundle::{GATE_HITS, KC_SHADOW_ARM, gate_verdict, release_bundle};
-        use super::levels_file::BlockLevelsFile;
+        use super::levels_file::{BlockLevelsFile, FILE_MAGIC};
         use std::collections::BTreeMap;
         use std::sync::atomic::Ordering;
         KC_SHADOW_ARM.store(true, Ordering::SeqCst);
