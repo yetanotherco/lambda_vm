@@ -2693,7 +2693,13 @@ pub(crate) fn order_fast_full(
     // else (a two-card range leaf) version 2.
     let v3 = L1_ORDER_VERSION == 3 && cuts.is_some();
     let mut order = if v3 {
-        order_v3(&per, &seg_rows, &units, cuts, release_rel_of(instrs, marks)?)?
+        order_v3(
+            &per,
+            &seg_rows,
+            &units,
+            cuts,
+            release_rel_of(instrs, marks)?,
+        )?
     } else {
         page_order_v2(&per, |p| p.0, |p| &p.1, &seg_rows, &units)?
     };

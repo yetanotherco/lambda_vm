@@ -153,9 +153,7 @@ fn tokens(cl: &[(u128, Vec<u64>)]) -> Vec<Tok> {
                         .iter()
                         .zip(p0)
                         .zip(&stride)
-                        .all(|((b, a), d)| {
-                            *b as i128 - *a as i128 == *d as i128 * count as i128
-                        })
+                        .all(|((b, a), d)| *b as i128 - *a as i128 == *d as i128 * count as i128)
                 {
                     count += 1;
                 }
@@ -273,10 +271,7 @@ pub(crate) fn close(rec: &GroupRec, pmax: usize) -> Result<KcClosed, String> {
         let (per, n) = if p == 1 && n == 1 {
             (1usize, toks[t0].count as usize)
         } else {
-            (
-                toks[t0..t0 + p].iter().map(|t| t.count as usize).sum(),
-                n,
-            )
+            (toks[t0..t0 + p].iter().map(|t| t.count as usize).sum(), n)
         };
         let mut it = CItem {
             per: per as u32,
@@ -293,9 +288,8 @@ pub(crate) fn close(rec: &GroupRec, pmax: usize) -> Result<KcClosed, String> {
             it.rc0.extend_from_slice(w);
             if n >= 2 {
                 for (x, y) in w.iter().zip(&leaves[first + per + j].1) {
-                    it.delta.push(
-                        rc_delta(x, y).ok_or("layout v3: a closed item's repeats differ")?,
-                    );
+                    it.delta
+                        .push(rc_delta(x, y).ok_or("layout v3: a closed item's repeats differ")?);
                 }
             } else {
                 it.delta.extend(std::iter::repeat_n(0, w.len()));

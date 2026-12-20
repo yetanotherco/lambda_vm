@@ -1114,7 +1114,9 @@ mod tests {
         let e = v.check_expansion(&fl).unwrap_err();
         assert!(e.contains("another body"), "{e}");
         // A leaf template the rows do not hold is refused, not a panic.
-        let e = l1_items_v3(&fl, &[], &[], None, None, &rows).err().expect("refused");
+        let e = l1_items_v3(&fl, &[], &[], None, None, &rows)
+            .err()
+            .expect("refused");
         assert!(e.contains("is not in the key"), "{e}");
     }
 }
