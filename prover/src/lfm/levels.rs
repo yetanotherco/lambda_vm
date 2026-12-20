@@ -5963,11 +5963,24 @@ pub(crate) fn tier_entry_of_shape(
     l1: &super::route2_key::LastShape,
     compression: ProofCompression,
 ) -> Result<super::designb_tier::TierEntry, String> {
+    let (stop, last) = (compression.stop(), compression.last());
+    let build = stated_level(plan, l1, (stop, 1), last)?;
+    tier_chain(plan, child_of_build(plan, &build, 1), stop, last)
+}
+
+/// The shape-only build of a digested base level at `at` (1: level 1; 2: the range join) from its
+/// tier `l1` alone, its chunks stated, bound to `plan`'s identity: which statement binds a base
+/// level enters no level above it under change U.
+pub(crate) fn stated_level(
+    plan: &WhirBlockPlan,
+    l1: &super::route2_key::LastShape,
+    at: (LevelStop, usize),
+    last: LastLevel,
+) -> Result<WlfmBuild, String> {
     use super::compiler::chip;
     use super::wlfm::canon_tiers::{self as ct, Mode};
-    let (stop, last) = (compression.stop(), compression.last());
     if !l1.b3l[5].is_empty() || !l1.b3l[6].is_empty() {
-        return Err("a level-1 tier states BLAKE2b tables: refused".into());
+        return Err("a base level's tier states BLAKE2b tables: refused".into());
     }
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
     // The BLAKE2b suites' shape has two more fields (empty here).
@@ -6012,13 +6025,12 @@ pub(crate) fn tier_entry_of_shape(
     };
     let mode = Mode::Stated(ct::register_stated(stated));
     let (_rows, build) = ct::trial(mode, || {
-        level_shape_of_totals(plan, totals, (stop, 1), last, *plan.id())
+        level_shape_of_totals(plan, totals, at, last, *plan.id())
     })?;
-    let child = child_of_build(plan, &build, 1);
-    if super::designb_tier::level1_tier(&child.artifacts) != *l1 {
-        return Err("the stated level-1 tier is not the shape it builds".into());
+    if super::designb_tier::level1_tier(&build.artifacts) != *l1 {
+        return Err("the stated tier is not the shape it builds".into());
     }
-    tier_chain(plan, child, stop, last)
+    Ok(build)
 }
 
 /// Design B change U, the chain recount: a level's WHIR opening chains as its verifier cuts them

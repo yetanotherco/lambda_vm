@@ -1541,6 +1541,26 @@ fn range_tier_words(plan: &WhirBlockPlan, leaves: usize, index: usize) -> usize 
         + (DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS) * (leaves + usize::from(index > 2))
 }
 
+/// ★ The release: the chain above the range join of tier `join` (a range tier file's entry, its
+/// chunks stated) over `leaves` leaves, built as the range verifier's tier build does it from a
+/// published file ([`range_tier_built`]): the levels above the join are a function of its tier and
+/// its word count. `plan` (any statement's) gives the round form and the word layout.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn range_tier_entry_of_shape(
+    plan: &WhirBlockPlan,
+    join: &super::route2_key::LastShape,
+    leaves: usize,
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierEntry, String> {
+    let (stop, last) = (compression.stop(), compression.last());
+    let build = levels::stated_level(plan, join, (stop, 2), last)?;
+    if build.artifacts.prep != WlfmPrep::Digested {
+        return Err("the range join is the last level: no tier chain above it".into());
+    }
+    let child = range_wrap_child(plan, &build.artifacts, range_tier_words(plan, leaves, 2));
+    levels::tier_chain_from(plan, child, 2, false, stop, last)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prove_range_wrap(
     plan: &WhirBlockPlan,
@@ -5276,6 +5296,48 @@ pub(crate) fn w_release_join(
             .flat_map(|s| s.roots.iter().copied())
             .collect(),
     })
+}
+
+/// ★ The release: design W's range entry of key `key` (a pair of wrap shapes) rebuilt from the W
+/// list `list` alone: each wrap's artifacts from its list entry's stated shape and closing roots,
+/// one wrap standing for its shape, as [`super::lean_plan::w_range_tier_build`] takes them. The
+/// join above them is closing, so no shape of it is stated: it is built, and only the last level
+/// of the chain is recut.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn w_range_entry_of_list(
+    bits: &WPlanBits,
+    key: &super::route2_key::LastShape,
+    list: &WList,
+    leaves: usize,
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierEntry, String> {
+    let mut shapes: Vec<&super::designb_tier::TierEntry> = Vec::new();
+    for e in list.entries() {
+        if !shapes.iter().any(|s| s.last == e.last) {
+            shapes.push(e);
+        }
+    }
+    if leaves != 2 {
+        return Err(format!("a W range entry is a pair of wraps, not {leaves}"));
+    }
+    let (a, b) = shapes
+        .iter()
+        .flat_map(|a| shapes.iter().map(move |b| (*a, *b)))
+        .find(|(a, b)| w_pair_key(&[a.last.clone(), b.last.clone()]) == *key)
+        .ok_or("no pair of the W list's wraps has the entry's key")?;
+    let wraps = [a, b]
+        .into_iter()
+        .map(|e| {
+            WList::check_entry(e)?;
+            levels::tier_closing_artifacts(
+                &e.last,
+                e.last_roots.clone(),
+                ProofCompression::Four.last(),
+                2,
+            )
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    w_release_join(bits, &wraps, list, compression)
 }
 
 /// Design W's verifier after the leaves: each leaf's identity after the leaves' digests (as the
