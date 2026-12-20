@@ -612,7 +612,9 @@ impl Session {
     pub(crate) fn passed_a_limit(&self, id: Option<usize>, workers: usize) {
         let mut all = self.away.lock().unwrap();
         for id in id.map_or(0..workers, |id| id..id + 1) {
-            all.entry(id).or_insert(Away::Stalled("job"));
+            if !matches!(all.get(&id), Some(Away::Stalled(_))) {
+                all.insert(id, Away::Stalled("job"));
+            }
         }
     }
 
@@ -7243,6 +7245,13 @@ mod resident_transport_tests {
             session.shook_hands(0, None);
             assert_eq!(word(), Some(Away::Failed("out of memory".into())));
             assert!(!session.stalled(0));
+            // Failed on one block and silent on the next: the second line says stalled, and the
+            // one after that block gets the short limits. The other way round it says failed.
+            session.passed_a_limit(Some(0), 1);
+            assert_eq!(word(), Some(Away::Stalled("job")));
+            assert!(session.stalled(0));
+            session.reported(Some(0), 1, "out of memory");
+            assert_eq!(word(), Some(Away::Failed("out of memory".into())));
             session.all_back();
             assert_eq!(word(), None);
             served.join().unwrap().unwrap();
