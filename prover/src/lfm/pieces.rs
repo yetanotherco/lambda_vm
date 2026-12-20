@@ -112,6 +112,19 @@ impl LevelFrame {
         totals: [usize; NUM_CHIPS],
         b3_lean: bool,
     ) -> Result<Self, Refusal> {
+        Self::new_where(tables, counts, points, totals, b3_lean, |_| true)
+    }
+
+    /// [`Self::new`] with the weights of the digested tables `folded` names alone; every
+    /// digested table's point and width are checked.
+    pub(crate) fn new_where(
+        tables: Vec<TableRows>,
+        counts: &[usize],
+        points: &[Vec<FEE>],
+        totals: [usize; NUM_CHIPS],
+        b3_lean: bool,
+        folded: impl Fn(&TableSource) -> bool,
+    ) -> Result<Self, Refusal> {
         if counts.len() != tables.len() {
             return piece_err(format!(
                 "{} column counts for {} tables",
@@ -140,7 +153,7 @@ impl LevelFrame {
                         table.width
                     ));
                 }
-                weights.push(Some(Weights::new(point)));
+                weights.push(folded(&table.source).then(|| Weights::new(point)));
             } else {
                 weights.push(None);
             }

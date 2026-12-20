@@ -2208,7 +2208,19 @@ pub(crate) fn level1_values(
     stamps.paged = t.elapsed().as_secs_f64();
 
     // The frame's weights: the B3L chip's tables (emission order) and the fixed tables.
-    let frame = LevelFrame::new(trows.clone(), &a.counts, points, rows.real, b3_lean)
+    // A paged chip's tables have their values already.
+    let frame =
+        LevelFrame::new_where(
+            trows.clone(),
+            &a.counts,
+            points,
+            rows.real,
+            b3_lean,
+            |s| match s {
+                TableSource::Chip { chip, .. } => *chip == chip::B3L && !super::B3L_PAGED,
+                _ => true,
+            },
+        )
         .map_err(|r| r.text())?;
     let t = std::time::Instant::now();
     if !super::B3L_PAGED && rows.real[chip::B3L] > 0 {
@@ -2928,9 +2940,23 @@ mod tests {
                         .collect()
                 })
                 .collect();
+            let part = LevelFrame::new_where(
+                trows.clone(),
+                &counts,
+                &points,
+                [0; NUM_CHIPS],
+                false,
+                |s| !matches!(s, TableSource::Chip { .. }),
+            )
+            .expect("a frame");
             let frame = LevelFrame::new(trows.clone(), &counts, &points, [0; NUM_CHIPS], false)
                 .expect("a frame");
             let got = fixed_sums(&frame).expect("the fixed sums");
+            assert_eq!(
+                fixed_sums(&part).expect("the fixed sums"),
+                got,
+                "seed {seed}: without the chips' weights"
+            );
             // The tables with columns, each with its point; the fixed ones of them, in order.
             let with: Vec<usize> = (0..trows.len()).filter(|&t| counts[t] > 0).collect();
             left += trows.len() - with.len();
@@ -3196,6 +3222,17 @@ mod tests {
                 .map(|(i, t)| (i, t.0 as usize, t.2 as usize))
                 .collect();
             let got = b3l_values(&es, &bodies, w, em.len(), &tables, &frame).expect("the B3L sums");
+            // A frame that folds no chip's table holds none of their weights.
+            let none = LevelFrame::new_where(
+                frame.tables.clone(),
+                &vec![w; tabs.len()],
+                &points,
+                totals,
+                false,
+                |s| !matches!(s, TableSource::Chip { .. }),
+            )
+            .expect("a frame");
+            assert!(none.weights.iter().all(Option::is_none));
             for ((t, v), tab) in got.iter().zip(&tabs) {
                 let rows = &em[tab.0 as usize..(tab.0 + tab.2) as usize];
                 n[4] += 1;
