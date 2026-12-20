@@ -395,7 +395,8 @@ pub(crate) type RawCuts = Vec<Option<(usize, Vec<super::items::V3Call>)>>;
 /// takes only the leaves wholly inside it: a leaf over its edge is glue); each run of leaves of
 /// one span is a call when the span is a hit (its key's digest), a hint call when it is a hint
 /// span and the release holds a hint key (`hint`), else glue. A leaf list that is not a
-/// partition, a call out of the group's range or a key id without its hit is refused (fatal).
+/// partition, a call out of the group's range, a key id without its hit or a piece call under
+/// builder modes other than the release's is refused (fatal).
 pub(crate) fn live_cut(
     n: usize,
     leaves: &[(usize, usize)],
@@ -415,6 +416,15 @@ pub(crate) fn live_cut(
     if at != n {
         return Err(format!(
             "layout v3 cut: the leaves end at {at}, the group at {n}"
+        ));
+    }
+    // A builder under modes other than the release's runs every piece call as its body,
+    // unrecorded: the whole group would fall to glue on this side alone. Refused by name.
+    if lib.stats.other_modes != 0 {
+        return Err(format!(
+            "layout v3 cut: {} piece calls ran under builder modes other than the pinned \
+             release's {:?}: refused",
+            lib.stats.other_modes, lib.modes
         ));
     }
     if lib.ids.len() != lib.key_ids.len() {
@@ -500,6 +510,35 @@ pub(crate) fn live_cut(
         k = e;
     }
     Ok(out)
+}
+
+/// The digest of a layout v3 cut list (per group: none, or its leaf count and each call's
+/// leaves, key and hint flag), printed by the prover beside its cuts and by the verifier beside
+/// the walk's, so two processes' cuts compare by one word.
+pub(crate) fn cuts_digest<'a>(
+    raw: impl IntoIterator<Item = &'a Option<(usize, Vec<super::items::V3Call>)>>,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"V3CUTS01");
+    for g in raw {
+        match g {
+            None => {
+                h.update(&[0]);
+            }
+            Some((n, calls)) => {
+                h.update(&[1]);
+                h.update(&(*n as u64).to_le_bytes());
+                h.update(&(calls.len() as u64).to_le_bytes());
+                for c in calls {
+                    h.update(&(c.lo as u64).to_le_bytes());
+                    h.update(&(c.hi as u64).to_le_bytes());
+                    h.update(&c.key);
+                    h.update(&[c.hint as u8]);
+                }
+            }
+        }
+    }
+    h.finalize().to_hex()[..16].to_string()
 }
 
 /// The prover's layout v3 cuts (made beside level 1's emission): per F / W / P group of the

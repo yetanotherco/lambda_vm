@@ -107,7 +107,10 @@ pub(crate) struct PieceStats {
 
 /// The builder modes that change what a body emits (piece review F3): the wrap hash, the lean
 /// tables, the cap check and the witness multiplicities' sink. A library is recorded under one
-/// setting and taken only under it.
+/// setting and taken only under it. The cap check is the one the builder EMITS
+/// (`merkle_cap::mode`), not the field a deriver may leave unnamed: an unnamed check is the
+/// packed one, so a plan derived unnamed (the prover's level 1 on 12-20) and one that names it
+/// (the verifier's) are one mode, and layout v3's cut is the same on both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PieceModes {
     pub(crate) wrap_hash: u8,
@@ -126,11 +129,10 @@ impl PieceModes {
                 WrapHash::Blake3 => 0,
             },
             b3_lean: b.b3_lean,
-            cap_mux: match b.cap_mux {
-                None => 0,
-                Some(CapMux::Plain) => 1,
-                Some(CapMux::Packed) => 2,
-                Some(CapMux::Indexed) => 3,
+            cap_mux: match super::super::merkle_cap::mode(b) {
+                CapMux::Plain => 1,
+                CapMux::Packed => 2,
+                CapMux::Indexed => 3,
             },
             witness_mult: b.witness_mult,
         }
@@ -1910,6 +1912,82 @@ mod tests {
         b.set_kc_codes(None);
         let lib = b.take_pieces().unwrap();
         assert_eq!((lib.stats.calls, lib.stats.replayed), (0, 0));
+    }
+
+    /// Layout v3 (I4 regression): the cap check a deriver leaves unnamed is the packed one, so a
+    /// builder that names it and one that does not are one piece mode. The prover's level-1
+    /// plan ran unnamed where the verifier's named it, and every piece call of an F / P group
+    /// fell to glue on the prover alone (LayerRelationMismatch at level 1): a release recorded
+    /// where it is named is itemized alike on both (same calls, same hits). A builder that emits
+    /// another cap check is another mode, and its cut is refused by name (never glue on one side
+    /// only).
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[test]
+    fn an_unnamed_cap_check_is_the_named_packed_mode_and_other_modes_refuse_the_cut() {
+        use super::super::super::merkle_cap::CapMux;
+        use super::{PieceModes, PieceRelease, key_digest};
+        use crate::lfm::designb_host::sched2::items::V3Call;
+        use crate::lfm::designb_host::sched2::pcut::live_cut;
+        let named = |cap: Option<CapMux>| {
+            let b = LfmBuilder::new().with_b3_lean(true);
+            let mut b = match cap {
+                Some(m) => b.with_cap_mux(m),
+                None => b,
+            }
+            .with_uniform_literals(true);
+            b.close_pool();
+            let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
+            let y = KcBuild::felt_lit(&mut b, FE::from(5u64));
+            let (x, y) = (KcBuild::felt_ext(&mut b, x), KcBuild::felt_ext(&mut b, y));
+            (b, x, y)
+        };
+        let (unnamed, packed, plain) = (
+            named(None).0,
+            named(Some(CapMux::Packed)).0,
+            named(Some(CapMux::Plain)).0,
+        );
+        assert_eq!(PieceModes::of(&unnamed), PieceModes::of(&packed));
+        assert_ne!(PieceModes::of(&unnamed), PieceModes::of(&plain));
+        // A release recorded where the key names the packed check (the verifier's plan).
+        let (mut b, x, y) = named(Some(CapMux::Packed));
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        call(&mut b, x, y, None, false);
+        let lib = b.take_pieces().unwrap();
+        let (words, _) = lib.map.values().flatten().next().unwrap();
+        let d = key_digest(b"piece_test", words);
+        let rel = PieceRelease::parse(&lib.release_bytes(3, &[[7u8; 32]])).unwrap();
+        let rel: &'static PieceRelease = Box::leak(Box::new(rel));
+        let itemized = |cap: Option<CapMux>| {
+            let (mut b, x, y) = named(cap);
+            b.set_pieces(Some(rel.itemizer()));
+            let _ = call(&mut b, x, y, None, false);
+            b.take_pieces().unwrap()
+        };
+        // Named (the verifier) and unnamed (the prover): one recorded call, a hit, one cut (the
+        // call's leaf a call of the template).
+        let cut_of = |lib: &PieceLib| {
+            let (lo, hi) = (lib.calls[0].0, lib.calls[0].1);
+            let leaves = [(0, lo), (lo, hi)];
+            live_cut(hi, &leaves, &[], lib, None)
+        };
+        let want = vec![V3Call {
+            lo: 1,
+            hi: 2,
+            key: d,
+            hint: false,
+        }];
+        for cap in [Some(CapMux::Packed), None] {
+            let lib = itemized(cap);
+            assert_eq!((lib.calls.len(), lib.stats.other_modes), (1, 0), "{cap:?}");
+            assert!(lib.calls[0].0 > 0, "{cap:?}");
+            assert_eq!(lib.ids, vec![(d, true)], "{cap:?}");
+            assert_eq!(cut_of(&lib), Ok(want.clone()), "{cap:?}");
+        }
+        // Another cap check emitted: other modes, the cut refused by name.
+        let lib = itemized(Some(CapMux::Plain));
+        assert_eq!((lib.calls.len(), lib.stats.other_modes), (0, 1));
+        let e = live_cut(0, &[], &[], &lib, None).expect_err("refused");
+        assert!(e.contains("modes other than the pinned release's"), "{e}");
     }
 
     /// Piece review F4: the release form round-trips (a replay from the parsed library matches

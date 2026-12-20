@@ -841,9 +841,10 @@ pub(crate) fn verifier_v3(
     let leaves: Vec<usize> = flats[1..n - 1].iter().map(Flat::len).collect();
     let raw: Vec<&Option<(usize, Vec<V3Call>)>> = parts.groups.iter().map(|g| &g.cut).collect();
     let cuts = super::pcut::fit_cuts(&raw, &leaves)?;
-    let (cut_groups, cut_calls) = (
+    let (cut_groups, cut_calls, cut_digest) = (
         cuts.iter().flatten().count(),
         cuts.iter().flatten().map(|c| c.len()).sum::<usize>(),
+        super::pcut::cuts_digest(raw.iter().copied()),
     );
     let cross = if std::env::var("DBV_CROSS").is_ok_and(|v| v == "1")
         && let Some(rel) = super::super::super::kc_bundle::release_pieces()?
@@ -892,7 +893,8 @@ pub(crate) fn verifier_v3(
     v.reds = reductions(&mut v.items, &v.tmpls);
     let red_ms = t.elapsed().as_secs_f64() * 1e3;
     let line = format!(
-        "expand {expand_ms:.1} ms | walk cuts ({cut_groups} groups cut, {cut_calls} calls) | \
+        "expand {expand_ms:.1} ms | walk cuts ({cut_groups} groups cut, {cut_calls} calls, \
+         digest {cut_digest}) | \
          items {items_ms:.1} ms ({} items, {} templates) | expansion check {check_ms:.1} ms \
          ({checked} leaves EQUAL) | reductions {red_ms:.1} ms{cross}",
         v.items.len(),

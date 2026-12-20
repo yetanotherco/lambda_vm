@@ -2557,9 +2557,10 @@ pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cu
             let (raw, ms) =
                 sched2::pcut::closed_cuts_v3(plan, table, rel, rayon::current_num_threads())?;
             eprintln!(
-                "PAGED L1 V3 CUTS: {ms:.1} ms ({} groups cut, {} calls)",
+                "PAGED L1 V3 CUTS: {ms:.1} ms ({} groups cut, {} calls, digest {})",
                 raw.iter().flatten().count(),
-                raw.iter().flatten().map(|c| c.1.len()).sum::<usize>()
+                raw.iter().flatten().map(|c| c.1.len()).sum::<usize>(),
+                sched2::pcut::cuts_digest(&raw)
             );
             Ok(raw)
         }
