@@ -13,9 +13,10 @@
 //! leaves, leaf for leaf, with a delta only on a word that moves its value and no literal lane
 //! in a repeated item.
 //!
-//! The prover and the verifier both find a group's record by its key ([`closed_of`]: the plan's
-//! [`WhirBlockPlan::s2_group_key`] against the release macros' keys, their prologue suffix
-//! aside), and [`super::items::l1_items_v3`] takes the items when the group's leaves fit them.
+//! The prover and the verifier both find a K / C group's record by its leaves' shape (their count
+//! and bodies, [`ClosedLib::candidates`]; the first in key order whose items fit the group's
+//! values), and [`super::items::l1_items_v3`] takes the items: the same function of the leaves
+//! and the pinned release on both sides.
 
 use std::sync::OnceLock;
 
@@ -374,14 +375,34 @@ pub(crate) fn check(rec: &GroupRec, c: &KcClosed) -> Result<(), String> {
     Ok(())
 }
 
-/// The closed items of every release macro, by key with its prologue suffix (`|rel..`) aside; a
-/// key two macros share is left out (glue). Made once a process, each record checked
-/// ([`check`]); a record that fails refuses the release.
+/// The closed items of every release macro, by the record's shape (its leaf count and a hash of
+/// its leaves' bodies; the candidates of one shape in key order). Made once a process, each record
+/// checked ([`check`]); a record that fails refuses the release.
 pub(crate) struct ClosedLib {
-    by_key: HashMap<String, Arc<KcClosed>>,
+    by_shape: HashMap<(usize, u128), Vec<Arc<KcClosed>>>,
     pub(crate) records: usize,
     pub(crate) items: usize,
     pub(crate) ms: f64,
+}
+
+/// A leaf sequence's shape: its length and a hash of its bodies.
+pub(crate) fn shape_of(bodies: &[u128]) -> (usize, u128) {
+    let mut h = Fh(0x5a4e, bodies.len() as u64);
+    for b in bodies {
+        h.u(*b as u64);
+        h.u((*b >> 64) as u64);
+    }
+    (bodies.len(), h.fin())
+}
+
+impl ClosedLib {
+    /// The records whose leaves' bodies may be `bodies` (same shape; the caller compares the
+    /// bodies), in key order.
+    pub(crate) fn candidates(&self, bodies: &[u128]) -> &[Arc<KcClosed>] {
+        self.by_shape
+            .get(&shape_of(bodies))
+            .map_or(&[], Vec::as_slice)
+    }
 }
 
 /// The release macros' closed items ([`ClosedLib`]); `None` with no release macros.
@@ -399,52 +420,44 @@ pub(crate) fn closed_lib() -> Result<Option<&'static ClosedLib>, String> {
     .map_err(Clone::clone)
 }
 
-fn lib_of<'a>(recs: impl Iterator<Item = (&'a str, &'a Arc<GroupRec>)>) -> Result<ClosedLib, String> {
+fn lib_of<'a>(
+    recs: impl Iterator<Item = (&'a str, &'a Arc<GroupRec>)>,
+) -> Result<ClosedLib, String> {
     let t = Instant::now();
-    let mut by: HashMap<&str, Option<&Arc<GroupRec>>> = HashMap::new();
-    for (k, r) in recs {
-        let s = k.rsplit_once("|rel").map_or(k, |x| x.0);
-        by.entry(s).and_modify(|e| *e = None).or_insert(Some(r));
-    }
-    let list: Vec<(&str, &Arc<GroupRec>)> =
-        by.into_iter().filter_map(|(k, r)| r.map(|r| (k, r))).collect();
-    let made: Vec<(String, Arc<KcClosed>)> = list
+    let mut list: Vec<(&str, &Arc<GroupRec>)> = recs.collect();
+    list.sort_by(|a, b| a.0.cmp(b.0));
+    let made: Vec<Arc<KcClosed>> = list
         .par_iter()
         .map(|(k, r)| {
-            let c = close(r, PMAX)?;
-            check(r, &c)?;
-            Ok((k.to_string(), Arc::new(c)))
+            let c = close(r, PMAX).map_err(|e| format!("macro {k}: {e}"))?;
+            check(r, &c).map_err(|e| format!("macro {k}: {e}"))?;
+            Ok(Arc::new(c))
         })
         .collect::<Result<_, String>>()
         .map_err(|e| format!("design B release macros: {e}"))?;
-    let items = made.iter().map(|m| m.1.items.len()).sum();
+    let items = made.iter().map(|m| m.items.len()).sum();
+    let records = made.len();
+    let mut by_shape: HashMap<(usize, u128), Vec<Arc<KcClosed>>> = HashMap::new();
+    for c in made {
+        by_shape.entry(shape_of(&c.bodies)).or_default().push(c);
+    }
     Ok(ClosedLib {
-        records: made.len(),
+        by_shape,
+        records,
         items,
-        by_key: made.into_iter().collect(),
         ms: t.elapsed().as_secs_f64() * 1e3,
     })
 }
 
-/// Per group of the closed program (plan order): its record's closed items, for a K or C group
-/// whose key a release macro holds; `None` for every other group. The same on both sides.
-pub(crate) fn closed_of(plan: &WhirBlockPlan) -> Result<Vec<Option<Arc<KcClosed>>>, String> {
+/// Per group of the closed program (plan order): whether it is a K or C group (the groups that
+/// take a release macro's closed items when their leaves fit one). The same on both sides.
+pub(crate) fn kc_groups(plan: &WhirBlockPlan) -> Result<Vec<bool>, String> {
     let groups = plan.s2_groups_of(PartsOf::Closed)?;
-    let Some(lib) = closed_lib()? else {
-        return Ok(vec![None; groups.len()]);
-    };
-    let classes = plan.group_classes_of(&groups);
-    groups
-        .par_iter()
-        .zip(&classes)
-        .map(|(&g, c)| {
-            if !matches!(c, 'K' | 'C') {
-                return Ok(None);
-            }
-            let k = plan.s2_group_key(g)?;
-            Ok(lib.by_key.get(&k).cloned())
-        })
-        .collect()
+    Ok(plan
+        .group_classes_of(&groups)
+        .iter()
+        .map(|c| matches!(c, 'K' | 'C'))
+        .collect())
 }
 
 #[cfg(test)]
@@ -531,6 +544,7 @@ mod tests {
         let arc = Arc::new(r);
         let lib = lib_of([("k|rel1", &arc)].into_iter()).expect("lib");
         assert_eq!((lib.records, lib.items), (1, 3));
-        assert!(lib.by_key.contains_key("k"));
+        assert_eq!(lib.candidates(&c.bodies).len(), 1);
+        assert!(lib.candidates(&c.bodies[1..]).is_empty());
     }
 }

@@ -2539,13 +2539,10 @@ pub(crate) fn order_fast(
 }
 
 /// Layout v3's cuts the prover pages the closed program's level 1 by: per plan group its stand-in
-/// cut ([`sched2::pcut::standin_cuts`]) and, for a K / C group, its release macro's closed items
-/// ([`sched2::kcclose::closed_of`]).
+/// cut ([`sched2::pcut::standin_cuts`]) and whether it is a K / C group (which takes a release
+/// macro's closed items when its leaves fit one, [`sched2::kcclose`]).
 #[cfg(feature = "designb-v3")]
-pub(crate) type V3Cuts = (
-    sched2::pcut::RawCuts,
-    Vec<Option<std::sync::Arc<sched2::kcclose::KcClosed>>>,
-);
+pub(crate) type V3Cuts = (sched2::pcut::RawCuts, Vec<bool>);
 #[cfg(not(feature = "designb-v3"))]
 pub(crate) type V3Cuts = ();
 
@@ -2567,20 +2564,18 @@ pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cu
         }
         None => vec![None; groups],
     };
-    let t = Instant::now();
-    let closed = sched2::kcclose::closed_of(plan)?;
+    let kc = sched2::kcclose::kc_groups(plan)?;
     if let Some(lib) = sched2::kcclose::closed_lib()? {
         eprintln!(
             "PAGED L1 V3 KC CLOSED: {} macro records ({} items) closed in {:.1} ms once; {} K / C \
-             groups keyed in {:.1} ms",
+             groups",
             lib.records,
             lib.items,
             lib.ms,
-            closed.iter().filter(|c| c.is_some()).count(),
-            t.elapsed().as_secs_f64() * 1e3
+            kc.iter().filter(|c| **c).count()
         );
     }
-    Ok((raw, closed))
+    Ok((raw, kc))
 }
 
 /// Layout v3: `f` (a closed-block compile with the census on) with `plan`'s cuts made beside it
@@ -2611,8 +2606,8 @@ fn order_v3(
     units: &[(usize, usize)],
     cuts: Option<V3Cuts>,
 ) -> Result<Vec<Vec<u32>>, String> {
-    let (raw, closed) = cuts.ok_or("layout v3: no cuts handed to the page order")?;
-    let items = sched2::items::prover_v3_items(per, units, &raw, &closed)?;
+    let (raw, kc) = cuts.ok_or("layout v3: no cuts handed to the page order")?;
+    let items = sched2::items::prover_v3_items(per, units, &raw, &kc)?;
     page_order_v3(&items, seg_rows)
 }
 #[cfg(not(feature = "designb-v3"))]

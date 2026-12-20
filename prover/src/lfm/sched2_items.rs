@@ -538,7 +538,7 @@ pub(crate) struct V3 {
     pub(crate) items: Vec<It>,
     pub(crate) tmpls: Vec<Tmpl>,
     pub(crate) reds: Vec<Red>,
-    /// K / C groups that took their record's closed items, and those whose leaves did not fit.
+    /// K / C groups that took a release macro's closed items, and those that did not (glue).
     pub(crate) kc: (usize, usize),
 }
 
@@ -638,18 +638,17 @@ impl V3 {
 pub(crate) fn l1_items_v3(
     parts: &[Flat],
     cuts: &[Option<Vec<V3Call>>],
-    closed: &[Option<Arc<super::kcclose::KcClosed>>],
+    kc: &[bool],
+    lib: Option<&super::kcclose::ClosedLib>,
     kinds: Option<&[Vec<u8>]>,
     rom: RowsOf<'_>,
 ) -> Result<V3, String> {
-    if parts.len() < 2
-        || cuts.len() != parts.len() - 2
-        || !(closed.is_empty() || closed.len() == cuts.len())
+    if parts.len() < 2 || cuts.len() != parts.len() - 2 || !(kc.is_empty() || kc.len() == cuts.len())
     {
         return Err(format!(
-            "layout v3: {} cuts and {} closed lists for {} parts",
+            "layout v3: {} cuts and {} K / C flags for {} parts",
             cuts.len(),
-            closed.len(),
+            kc.len(),
             parts.len()
         ));
     }
@@ -661,11 +660,17 @@ pub(crate) fn l1_items_v3(
     for (pi, fl) in parts.iter().enumerate() {
         let n = fl.len();
         let inner = pi != 0 && pi != parts.len() - 1;
-        // A K / C group whose leaves fit its record's closed items takes them, one item each.
-        if inner
-            && let Some(Some(c)) = closed.get(pi - 1)
-            && let Some(lanes) = closed_fit(fl, c)
-        {
+        // A K / C group (no cut) whose leaves fit a release macro's closed items takes them, one
+        // item each: the first candidate of its shape, in key order, that fits.
+        let is_kc = inner && kc.get(pi - 1) == Some(&true) && cuts[pi - 1].is_none();
+        let fit = match lib {
+            Some(lib) if is_kc => lib
+                .candidates(&fl.bodies)
+                .iter()
+                .find_map(|c| closed_fit(fl, c).map(|l| (c, l))),
+            _ => None,
+        };
+        if let Some((c, lanes)) = fit {
             let k4 = part_kinds(kinds, pi, fl)?;
             let mut at = 0usize;
             for (it, (lanes, delta)) in c.items.iter().zip(lanes) {
@@ -694,7 +699,7 @@ pub(crate) fn l1_items_v3(
             leaf_at += n;
             continue;
         }
-        if inner && matches!(closed.get(pi - 1), Some(Some(_))) {
+        if is_kc && lib.is_some() {
             v.kc.1 += 1;
         }
         let cut = if inner { cuts[pi - 1].as_deref() } else { None };
@@ -937,11 +942,12 @@ pub(crate) fn verifier_v3(
     };
     let (cuts, dropped) = super::pcut::fit_cuts(&raw, &leaves)?;
     let t = Instant::now();
-    let closed = super::kcclose::closed_of(plan)?;
+    let kc = super::kcclose::kc_groups(plan)?;
+    let lib = super::kcclose::closed_lib()?;
     let closed_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let rows_of = rom_rows(rom);
-    let mut v = l1_items_v3(&flats, &cuts, &closed, Some(&kinds), &rows_of)?;
+    let mut v = l1_items_v3(&flats, &cuts, &kc, lib, Some(&kinds), &rows_of)?;
     let items_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let checked = v.check_expansion(&flats)?;
@@ -952,7 +958,7 @@ pub(crate) fn verifier_v3(
     let line = format!(
         "expand {expand_ms:.1} ms | stand-in cut {:.1} ms ({} groups cut, {} skipped, {dropped} dropped, {} \
          calls) | \
-         kc closed {closed_ms:.1} ms ({} K / C groups closed, {} not fitting) | \
+         kc classes {closed_ms:.1} ms ({} K / C groups closed, {} glue) | \
          items {items_ms:.1} ms ({} items, {} templates) | expansion check {check_ms:.1} ms \
          ({checked} leaves EQUAL) | reductions {red_ms:.1} ms",
         st.ms,
@@ -977,7 +983,7 @@ pub(crate) fn prover_v3_items(
     per: &[(u128, Vec<u64>, [u32; NUM_CHIPS])],
     units: &[(usize, usize)],
     raw: &super::pcut::RawCuts,
-    closed: &[Option<Arc<super::kcclose::KcClosed>>],
+    kc: &[bool],
 ) -> Result<Vec<(usize, usize, [u64; NUM_CHIPS], u32)>, String> {
     for w in units.windows(2) {
         if w[0].1 != w[1].0 {
@@ -1017,9 +1023,10 @@ pub(crate) fn prover_v3_items(
         }
     }
     let rows_of = |b: u128| rows.get(&b).copied();
-    let v = l1_items_v3(&parts, &cuts, closed, None, &rows_of)?;
+    let lib = super::kcclose::closed_lib()?;
+    let v = l1_items_v3(&parts, &cuts, kc, lib, None, &rows_of)?;
     eprintln!(
-        "PAGED L1 V3 KC: {} K / C groups closed, {} not fitting; {} items",
+        "PAGED L1 V3 KC: {} K / C groups closed, {} glue; {} items",
         v.kc.0,
         v.kc.1,
         v.items.len()
@@ -1058,7 +1065,7 @@ mod tests {
             _ => None,
         };
         let mut fl = parts(6);
-        let v = l1_items_v3(&fl, &[], &[], None, &rows).expect("the items");
+        let v = l1_items_v3(&fl, &[], &[], None, None, &rows).expect("the items");
         assert_eq!(v.check_expansion(&fl), Ok(7));
         assert_eq!(v.totals().unwrap()[0], 6 + 2);
         fl[0].words[3] += 1;
@@ -1069,7 +1076,7 @@ mod tests {
         let e = v.check_expansion(&fl).unwrap_err();
         assert!(e.contains("another body"), "{e}");
         // A leaf template the rows do not hold is refused, not a panic.
-        let e = l1_items_v3(&fl, &[], &[], None, &rows).err().expect("refused");
+        let e = l1_items_v3(&fl, &[], &[], None, None, &rows).err().expect("refused");
         assert!(e.contains("is not in the key"), "{e}");
     }
 }
