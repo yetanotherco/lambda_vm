@@ -392,6 +392,33 @@ impl KcBuild for LfmBuilder {
     fn leave(&mut self, label: &'static str) {
         super::builder::census_hook::mark(label, false);
     }
+    /// A builder with a release library takes pieces ([`LfmBuilder::kc_piece`]); any other runs
+    /// the body (today's emission).
+    fn piece<O: kc_body::piece::PieceOut<Self>>(
+        &mut self,
+        key: &kc_body::piece::PieceKey<FE, FEE>,
+        ports: &kc_body::piece::Ports<Self>,
+        body: impl FnOnce(&mut Self, &kc_body::piece::Ports<Self>) -> O,
+    ) -> O {
+        #[cfg(any(test, feature = "canon-tiers"))]
+        {
+            use super::builder::kc_piece::BOUNDARY_LABEL;
+            let mark = self.piece_boundary(key.label);
+            if mark {
+                super::builder::census_hook::mark(BOUNDARY_LABEL, true);
+            }
+            let out = self.kc_piece(key, ports, body);
+            if mark {
+                super::builder::census_hook::mark(BOUNDARY_LABEL, false);
+            }
+            out
+        }
+        #[cfg(not(any(test, feature = "canon-tiers")))]
+        {
+            let _ = key;
+            body(self, ports)
+        }
+    }
 }
 
 #[cfg(test)]

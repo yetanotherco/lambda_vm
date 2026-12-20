@@ -1,0 +1,352 @@
+//! The piece release's recording (piece review F4): at release (`lean_plan kcbundle`, the K / C
+//! bundle's census) every census proof's closed-block F / W / P groups run under one piece
+//! library ([`PieceMode::Full`]: each call's template recorded, a key's later records checked
+//! against its first by body digest), and each group's piece cut over the walk's own leaves gives
+//! the release's hint keys (a run of leaves given to a hint span is a hint call, its structural
+//! key over the walk's words, [`piece_key`]). No cut is frozen: layout v3 takes each group's cut
+//! from the walk's own emission ([`super::pcut::live_cut`]). Recorded on the verifier's own plan
+//! and walk ([`on_walk`], from the verifier's walk), so the library holds the verifier builder's
+//! modes. Off (no recorder begun) nothing here runs.
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+use super::super::super::builder::kc_piece::{CutCall, KeyRef, PieceLib, PieceMode};
+use super::super::super::whir_block::lean_plan::ShapeTable;
+use super::super::super::whir_block::{PartsOf, WhirBlockPlan};
+use super::pcut::{PCut, PIECE_LABELS, piece_cut, piece_key, word_kinds};
+use super::{Ctx, Disk, Flat, Memo, Stats, WalkParts, expand_parts, walk_parts};
+
+/// A group's calls from its piece cut over the walk's leaves `fl` (word kinds `kinds`), as the
+/// harness's hybrid reads a cut: each run of leaves given to one span is one call (a live span:
+/// its exact key; a span without one: a hint span, keyed over the run); leaves of no span are
+/// glue. Adjacent hint spans of one key are one hint run (hybrid's pending run, which its hint
+/// runs then split by body).
+pub(crate) fn cut_calls(pc: &PCut, fl: &Flat, kinds: &[u8]) -> Vec<CutCall> {
+    let mut calls: Vec<CutCall> = Vec::new();
+    let mut k = 0usize;
+    while k < pc.of.len() {
+        let mut e = k + 1;
+        while e < pc.of.len() && pc.of[e] == pc.of[k] {
+            e += 1;
+        }
+        if let Some(si) = pc.of[k] {
+            let si = si as usize;
+            let key = match pc.keys[si] {
+                Some(d) => KeyRef::Piece(d),
+                None => KeyRef::Hint(piece_key(pc.spans[si].2, fl, kinds, k, e)),
+            };
+            if let (KeyRef::Hint(_), Some(prev)) = (key, calls.last_mut())
+                && prev.key == key
+                && prev.hi as usize == k
+            {
+                prev.hi = e as u32;
+                k = e;
+                continue;
+            }
+            calls.push(CutCall {
+                lo: k as u32,
+                hi: e as u32,
+                key,
+            });
+        }
+        k = e;
+    }
+    calls
+}
+
+/// The walk of `plan`'s closed block on `ctx`'s ROM and maps, on an empty, frozen memo without
+/// capture (every group emitted, its leaves exact, no K / C shadow or bundle collection rerun):
+/// its parts and every leaf list expanded (front, each group, tail).
+pub(crate) fn closed_walk(
+    ctx: &Ctx<'_>,
+    plan: &WhirBlockPlan,
+) -> Result<(WalkParts, Vec<Flat>), String> {
+    let workers = rayon::current_num_threads();
+    let memo: Memo = Mutex::new(Default::default());
+    let walk = Ctx {
+        rom: ctx.rom,
+        dmap: ctx.dmap,
+        memo: &memo,
+        mask: ctx.mask,
+        table: ctx.table,
+        scratch: ctx.scratch,
+        learn: false,
+        lean: false,
+        disk: Disk::None,
+        capture: false,
+    };
+    let mut st = Stats::default();
+    let parts = walk_parts(&walk, plan, PartsOf::Closed, workers, &mut st)?;
+    let flats = expand_parts(&parts, workers, &mut st);
+    Ok((parts, flats))
+}
+
+/// Every F / W / P group of `plan`'s closed block: its index, its key and its calls (`Err`: the
+/// piece cut's leaves are not the walk's), on [`closed_walk`]'s leaves.
+#[allow(clippy::type_complexity)]
+pub(crate) fn closed_cuts(
+    ctx: &Ctx<'_>,
+    plan: &WhirBlockPlan,
+    marks: bool,
+) -> Result<Vec<(usize, String, Result<Vec<CutCall>, String>)>, String> {
+    let (parts, flats) = closed_walk(ctx, plan)?;
+    let groups = plan.s2_groups_of(PartsOf::Closed)?;
+    let classes = plan.group_classes_of(&groups);
+    if parts.groups.len() != groups.len() || flats.len() != groups.len() + 2 {
+        return Err(format!(
+            "the piece recording: the walk has {} groups and {} leaf lists, the plan {} groups",
+            parts.groups.len(),
+            flats.len(),
+            groups.len()
+        ));
+    }
+    let mut out = Vec::new();
+    for (u, (&g, &c)) in groups.iter().zip(&classes).enumerate() {
+        if !matches!(c, 'F' | 'W' | 'P') {
+            continue;
+        }
+        let key = plan.s2_group_key(g)?;
+        let fl = &flats[u + 1];
+        let pc = piece_cut(plan, ctx.table, g, PIECE_LABELS, true, marks)?;
+        let kinds = word_kinds(&parts.groups[u].rec);
+        let calls = if pc.leaves.len() != fl.len() || kinds.len() != fl.words.len() {
+            Err(format!(
+                "the piece cut has {} leaves, the walk {}",
+                pc.leaves.len(),
+                fl.len()
+            ))
+        } else {
+            Ok(cut_calls(&pc, fl, &kinds))
+        };
+        out.push((g, key, calls));
+    }
+    Ok(out)
+}
+
+/// Group `g` of the closed block on a fresh builder after the front, under `lib` (a full run:
+/// every call's template recorded or checked); the library back.
+fn record_group(
+    plan: &WhirBlockPlan,
+    table: &'static ShapeTable,
+    g: usize,
+    lib: Box<PieceLib>,
+) -> Result<Box<PieceLib>, String> {
+    use super::super::super::whir_block::s2::SHAPES;
+    SHAPES.with(|s| s.set(Some(table)));
+    let run = || -> Result<Box<PieceLib>, String> {
+        let mut b = plan.closed_block_builder();
+        let mut at = 0u32;
+        let fr = plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)?;
+        let _ = b.seal();
+        let first = b.next_addr();
+        b.resume_at(first, 0, &[])?;
+        b.set_pieces(Some(lib));
+        let mut at2 = 0u32;
+        let r = plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+        let lib = b
+            .take_pieces()
+            .ok_or("the piece recording: the library is gone")?;
+        r?;
+        Ok(lib)
+    };
+    let r = run();
+    SHAPES.with(|s| s.set(None));
+    r
+}
+
+/// The recording's counts.
+#[derive(Default)]
+struct Counts {
+    proofs: usize,
+    groups: usize,
+    calls: usize,
+    hint_calls: usize,
+    /// Groups whose piece cut's leaves are not the walk's (no hint keys taken from them).
+    uncut: usize,
+    /// Range programs (no closed block): not recorded.
+    ranges: usize,
+}
+
+/// The release generation's recording: the library, the hint keys and the counts.
+struct Record {
+    order: u8,
+    lib: Box<PieceLib>,
+    hints: BTreeSet<[u8; 32]>,
+    n: Counts,
+}
+
+enum Recorder {
+    Record(Record),
+}
+
+static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
+
+fn recorder() -> std::sync::MutexGuard<'static, Option<Recorder>> {
+    RECORDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Starts the release generation's recording under level 1's page order `order` (3: the
+/// boundary marks).
+pub(crate) fn begin_record(order: u8) {
+    let mut lib = PieceLib::new(PieceMode::Full);
+    lib.marks = order == 3;
+    *recorder() = Some(Recorder::Record(Record {
+        order,
+        lib: Box::new(lib),
+        hints: BTreeSet::new(),
+        n: Counts::default(),
+    }));
+}
+
+/// The verifier's walk of program `of` (from the verifier's own walk, `ctx` its context): while
+/// a recorder runs, the closed block's F / W / P groups recorded; else nothing.
+pub(crate) fn on_walk(ctx: &Ctx<'_>, plan: &WhirBlockPlan, of: PartsOf) -> Result<(), String> {
+    let mut guard = recorder();
+    let Some(rec) = guard.as_mut() else {
+        return Ok(());
+    };
+    match rec {
+        Recorder::Record(r) => {
+            if of != PartsOf::Closed {
+                r.n.ranges += 1;
+                return Ok(());
+            }
+            r.n.proofs += 1;
+            let cuts = closed_cuts(ctx, plan, r.order == 3)?;
+            for (g, _, calls) in cuts {
+                r.n.groups += 1;
+                let lib = std::mem::replace(&mut r.lib, Box::new(PieceLib::new(PieceMode::Full)));
+                r.lib = record_group(plan, ctx.table, g, lib)?;
+                match calls {
+                    Ok(c) => {
+                        r.n.calls += c.len();
+                        for x in &c {
+                            if let KeyRef::Hint(d) = x.key {
+                                r.n.hint_calls += 1;
+                                r.hints.insert(d);
+                            }
+                        }
+                    }
+                    Err(_) => r.n.uncut += 1,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ends the recording: section (d)'s release form (the replayable templates and the hint keys)
+/// and a summary.
+pub(crate) fn finish_record() -> Result<(Vec<u8>, String), String> {
+    let Some(Recorder::Record(r)) = recorder().take() else {
+        return Err("the piece recording was not begun".into());
+    };
+    let hints: Vec<[u8; 32]> = r.hints.into_iter().collect();
+    let bytes = r.lib.release_bytes(r.order, &hints);
+    let (all, replayable) = r.lib.sizes();
+    let n = &r.n;
+    let line = format!(
+        "PIECES order {} proofs {} (ranges {} not recorded) groups {} calls {} (hint {}) | \
+         templates {all} keys, {replayable} replayable, {} unstable | {} groups uncut | \
+         hint keys {} | section (d) {} bytes",
+        r.order,
+        n.proofs,
+        n.ranges,
+        n.groups,
+        n.calls,
+        n.hint_calls,
+        r.lib.unstable.len(),
+        n.uncut,
+        hints.len(),
+        bytes.len()
+    );
+    Ok((bytes, line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Flat;
+    use super::super::pcut::{PCut, piece_key};
+    use super::cut_calls;
+    use crate::lfm::builder::kc_piece::{CutCall, KeyRef};
+
+    /// A recorded cut is the piece cut's runs of leaves of one span: a live span its exact key, a
+    /// hint span its structural key over the run; leaves of no span are glue.
+    #[test]
+    fn a_cut_is_the_runs_of_one_span() {
+        let mut fl = Flat::default();
+        for (i, body) in [0u128, 1, 0, 1, 1, 0, 1, 0].into_iter().enumerate() {
+            fl.push(body, &[10 + i as u64, 0, 0]);
+        }
+        let kinds = vec![0u8; fl.words.len()];
+        let d = [7u8; 32];
+        // Spans: a live call (leaves 1..3), a two-leaf hint span (3..5), two one-leaf hint spans
+        // of other keys (5, 6), then glue.
+        let pc = PCut {
+            leaves: (0..8).map(|i| (i, i + 1, "x")).collect(),
+            of: vec![
+                None,
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(3),
+                None,
+            ],
+            spans: vec![
+                (1, 3, "emit_line"),
+                (3, 5, "hint"),
+                (5, 6, "hint"),
+                (6, 7, "hint"),
+            ],
+            keys: vec![Some(d), None, None, None],
+            partial: 0,
+            instrs: 6,
+            straddle: 0,
+            emit_ms: 0.0,
+            cut_ms: 0.0,
+            stats: vec![[0; 9]; 4],
+        };
+        let calls = cut_calls(&pc, &fl, &kinds);
+        assert_eq!(
+            calls[..2],
+            [
+                CutCall {
+                    lo: 1,
+                    hi: 3,
+                    key: KeyRef::Piece(d),
+                },
+                CutCall {
+                    lo: 3,
+                    hi: 5,
+                    key: KeyRef::Hint(piece_key("hint", &fl, &kinds, 3, 5)),
+                },
+            ]
+        );
+        // Leaves 5 and 6 differ in body: two hint calls; the same two of one key: one run.
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        let mut same = Flat::default();
+        for i in 0..8u64 {
+            same.push(0, &[10 + i, 0, 0]);
+        }
+        let runs = cut_calls(&pc, &same, &kinds);
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        assert_eq!(
+            runs[2],
+            CutCall {
+                lo: 5,
+                hi: 7,
+                key: KeyRef::Hint(piece_key("hint", &same, &kinds, 5, 6)),
+            }
+        );
+        assert_ne!(
+            piece_key("hint", &fl, &kinds, 3, 5),
+            piece_key("hint", &fl, &kinds, 3, 4),
+            "a hint call's key covers its run"
+        );
+    }
+}

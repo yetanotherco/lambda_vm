@@ -5294,7 +5294,8 @@ fn paged_level1_digest(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
-    let made = plan.closed_block_program_marked_timed(true);
+    let made =
+        super::designb_host::with_v3_cuts(plan, || plan.closed_block_program_marked_timed(true));
     hook::ON.with(|o| o.set(false));
     // The verifier's paged program owns its page order; nothing process-wide to clear.
     let (program, _, _) = made?;
@@ -5535,7 +5536,8 @@ fn cross_check_level1(
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
-    let made = plan.closed_block_program_marked_timed(true);
+    let made =
+        super::designb_host::with_v3_cuts(plan, || plan.closed_block_program_marked_timed(true));
     hook::ON.with(|o| o.set(false));
     let (program, _, _) = made?;
     let level = build_level_bound(
@@ -5547,12 +5549,21 @@ fn cross_check_level1(
         Some(*plan.id()),
     )?;
     let a = &level.build.artifacts;
-    let mut bad = 0usize;
-    for (k, &(t, _, _)) in tables.iter().enumerate() {
+    // The columns the verifier computes: the digest's own rule (under witness multiplicities a
+    // table's send counts are the prover's witness and leave the digest, `digested_columns`).
+    let airs = a.airs();
+    let refs = airs.air_refs();
+    let (mut bad, mut free_differ) = (0usize, 0usize);
+    for (k, &(t, _, count)) in tables.iter().enumerate() {
         let theirs = super::wlfm::evaluate_columns_at(&a.evaluated[t], &points[k])?;
-        let cols: Vec<usize> = (0..theirs.len())
+        let air = refs
+            .get(t)
+            .ok_or_else(|| format!("DBV CROSS: table {t} has no AIR"))?;
+        let kept = super::wlfm::digested_columns(a.witness_mult, air.bus_interactions(), count)?;
+        let (cols, free): (Vec<usize>, Vec<usize>) = (0..theirs.len())
             .filter(|&c| mine[k].get(c) != Some(&theirs[c]))
-            .collect();
+            .partition(|c| kept.contains(c));
+        free_differ += free.len();
         if !cols.is_empty() {
             bad += 1;
             if bad <= 12 {
@@ -5560,7 +5571,18 @@ fn cross_check_level1(
             }
         }
     }
-    eprintln!("DBV CROSS: {bad} of {} tables differ", tables.len());
+    eprintln!(
+        "DBV CROSS: {bad} of {} tables differ in the columns the verifier computes ({free_differ} \
+         witness multiplicity columns, out of the digest, differ)",
+        tables.len()
+    );
+    if bad > 0 {
+        return Err(format!(
+            "design B verify: level 1 from the key and the paged program differ in {bad} of {} \
+             tables",
+            tables.len()
+        ));
+    }
     Ok(())
 }
 
@@ -7059,12 +7081,14 @@ fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
     super::compiler::note_split();
-    let made = plan.closed_block_program_marked_beside(
-        true,
-        Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
-            super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
-        }),
-    );
+    let made = super::designb_host::with_v3_cuts(plan, || {
+        plan.closed_block_program_marked_beside(
+            true,
+            Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
+                super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
+            }),
+        )
+    });
     hook::ON.with(|o| o.set(false));
     let ((program, marks, (walk, compiled)), setup) = made?;
     eprintln!("PAGED L1: walk {walk:.3}s compile (paged join) {compiled:.3}s");

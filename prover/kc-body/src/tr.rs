@@ -29,8 +29,9 @@ pub trait Transcript<B: KcBuild> {
     /// Another transcript's binding state (a node from [`Transcript::state_digest_wide`]), its
     /// words unpacked: a group's fork absorbs its local argue's state.
     fn absorb_state(&mut self, b: &mut B, state: &B::Digest);
-    /// The carried cells of a transcript standing just after a draw.
-    type State: Clone;
+    /// The carried cells of a transcript standing just after a draw (a piece's port and output:
+    /// its cells as wires, its cursor and shape as structure words).
+    type State: Clone + crate::piece::PieceOut<B>;
     /// This transcript's state; it stands just after a draw (refused anywhere else).
     fn squeezed(&self) -> Self::State;
     /// A transcript resumed from a state.

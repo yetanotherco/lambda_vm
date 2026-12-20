@@ -62,6 +62,36 @@ fn read<E: Copy>(values: &[E], slot: usize) -> E {
     }
 }
 
+/// An affine expression into a piece key ([`crate::piece::PieceKey`]): each term's tag and slot (a
+/// scaled term's coefficient to the extension literals, as the bare literal it is), then its
+/// tail's tag (and literal). Self-delimiting: the tail's tags are not the terms'.
+pub fn put_affine_key<L: Copy, A: AffineIn<L>>(
+    affine: A,
+    words: &mut Vec<u64>,
+    elits: &mut Vec<ConstUse<L>>,
+) {
+    for term in affine.terms() {
+        match term {
+            Term::Unit(slot) => words.extend([1, slot as u64]),
+            Term::Scaled(slot, c) => {
+                words.extend([2, slot as u64]);
+                elits.push(ConstUse::Pool(c));
+            }
+        }
+    }
+    match affine.tail() {
+        Tail::Literal(k) => {
+            words.push(3);
+            elits.push(ConstUse::Pool(k));
+        }
+        Tail::Skip => words.push(4),
+        Tail::Add(k) => {
+            words.push(5);
+            elits.push(ConstUse::Pool(k));
+        }
+    }
+}
+
 /// Fold the affine expression as the host does: a unit coefficient needs no literal and a
 /// leading term no multiply; a skipped tail emits nothing.
 pub fn emit_affine<B: KcBuild, A: AffineIn<B::LitExt>>(

@@ -1097,8 +1097,29 @@ impl kc_body::chain::ChainProbe<LfmBuilder> for ChainHooks {
         {
             use kc_body::chain::Step as S;
             use onechain_steps::Step;
+            match _step {
+                S::Opening { tree: 0, .. } => {
+                    qtime::start();
+                    if super::builder::census_hook::ptime::ON
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        super::builder::census_hook::ptime::query_start();
+                    }
+                }
+                S::QueryEnd { .. } => {
+                    qtime::end();
+                    if super::builder::census_hook::ptime::ON
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        super::builder::census_hook::ptime::query_end();
+                    }
+                    return;
+                }
+                _ => {}
+            }
             let step = match _step {
                 S::Chain { poly } => Step::Chain(poly),
+                S::QueryEnd { .. } => return,
                 S::RootCaps => Step::RootCaps,
                 S::Sumcheck { round } => Step::Sumcheck { round },
                 S::Ood { round } => Step::Ood { round },
@@ -1541,6 +1562,40 @@ pub fn emit_mle_eval(b: &mut LfmBuilder, values: &[Ext], point: &[Ext]) -> Ext {
 /// test names the step against its honest twin, which executes past it.
 /// Recording only: nothing is emitted, and nothing is kept outside
 /// [`onechain_steps::record`].
+/// piece (test only): the time spent inside query bodies (tree 0's opening to the query's end),
+/// for the stripped run's share a replayed query body would skip.
+#[cfg(test)]
+pub(crate) mod qtime {
+    use std::cell::Cell;
+    use std::time::Instant;
+    std::thread_local! {
+        static AT: Cell<Option<Instant>> = const { Cell::new(None) };
+        static NS: Cell<u128> = const { Cell::new(0) };
+        static N: Cell<u64> = const { Cell::new(0) };
+    }
+    pub(crate) fn start() {
+        AT.with(|a| {
+            if a.get().is_none() {
+                a.set(Some(Instant::now()));
+            }
+        });
+    }
+    pub(crate) fn end() {
+        if let Some(t) = AT.with(|a| a.take()) {
+            NS.with(|n| n.set(n.get() + t.elapsed().as_nanos()));
+            N.with(|n| n.set(n.get() + 1));
+        }
+    }
+    /// (ms, query bodies) since the last take; resets.
+    pub(crate) fn take() -> (f64, u64) {
+        AT.with(|a| a.set(None));
+        (
+            NS.with(|n| n.replace(0)) as f64 / 1e6,
+            N.with(|n| n.replace(0)),
+        )
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod onechain_steps {
     use super::super::builder::LfmBuilder;

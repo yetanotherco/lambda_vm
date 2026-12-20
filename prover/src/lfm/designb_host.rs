@@ -1662,9 +1662,10 @@ fn layout(entries: &[Entry], rom: &RomMap) -> Vec<Vec<Page>> {
         .collect()
 }
 
-/// Level 1's page order version: 2 = every group one unit (change L3). Version 1 (one layout
-/// over every leaf's affine runs) is refused by name.
-pub(crate) const L1_ORDER_VERSION: u8 = 2;
+/// Level 1's page order version: 2 = every group one unit (change L3); 3 = layout v3 (feature
+/// `designb-v3`: level 1's items, a group's piece calls by template, [`page_order_v3`]). Version 1
+/// (one layout over every leaf's affine runs) is refused by name.
+pub(crate) const L1_ORDER_VERSION: u8 = if cfg!(feature = "designb-v3") { 3 } else { 2 };
 
 /// A page's `e` with this bit set names a unit (its index below the bit), not an entry.
 pub(crate) const UNIT_BIT: u32 = 1 << 31;
@@ -1917,6 +1918,88 @@ pub(crate) fn page_order_v2<T: Sync>(
             order
         })
         .collect())
+}
+
+/// ★ Version 3 (layout v3), the prover's side: each chip's row order from level 1's items, each
+/// `(first leaf, leaves per repeat, rows per repeat per chip, repeats)`, in program order and
+/// covering every leaf (checked, with every repeat's rows); an item's repeats hold consecutive
+/// leaves of one template, so its emission rows are contiguous and a page's rows are its first
+/// row + (q0 + q) x rows per repeat + start + r ([`layout_items`]).
+pub(crate) fn page_order_v3(
+    items: &[(usize, usize, [u64; NUM_CHIPS], u32)],
+    seg_rows: &[[u32; NUM_CHIPS]],
+) -> Result<Vec<Vec<u32>>, String> {
+    let mut at = 0usize;
+    for (i, &(leaf0, per, rows, count)) in items.iter().enumerate() {
+        if leaf0 != at || per == 0 {
+            return Err(format!(
+                "layout v3: item {i} starts at leaf {leaf0}, not {at}"
+            ));
+        }
+        for q in 0..count as usize {
+            let lo = at + q * per;
+            let rep = seg_rows
+                .get(lo..lo + per)
+                .ok_or_else(|| format!("layout v3: item {i} runs past the leaves"))?;
+            for c in 0..NUM_CHIPS {
+                if rep.iter().map(|r| u64::from(r[c])).sum::<u64>() != rows[c] {
+                    return Err(format!(
+                        "layout v3: item {i} repeat {q}: chip {c}'s rows differ"
+                    ));
+                }
+            }
+        }
+        at += per * count as usize;
+    }
+    if at != seg_rows.len() {
+        return Err(format!(
+            "layout v3: the items hold {at} of {} leaves",
+            seg_rows.len()
+        ));
+    }
+    let layout: Vec<Item> = items
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, _, rows, count))| Item {
+            rows,
+            count,
+            e: i as u32,
+        })
+        .collect();
+    (0..NUM_CHIPS)
+        .into_par_iter()
+        .map(|c| {
+            let mut seg_first: Vec<u64> = Vec::with_capacity(seg_rows.len() + 1);
+            let mut at = 0u64;
+            for r in seg_rows {
+                seg_first.push(at);
+                at += u64::from(r[c]);
+            }
+            seg_first.push(at);
+            let mut order: Vec<u32> = Vec::with_capacity(at as usize);
+            for p in layout_items_chip(&layout, c) {
+                let (leaf0, _, rows, _) = items[p.e as usize];
+                let base = *seg_first
+                    .get(leaf0)
+                    .ok_or_else(|| format!("layout v3: item {} starts past the leaves", p.e))?;
+                for q in 0..(1u64 << p.k) {
+                    let s = base + (u64::from(p.q0) + q) * rows[c] + u64::from(p.start);
+                    let e = s + (1u64 << p.d);
+                    if e > at {
+                        return Err(format!("layout v3: item {} runs past chip {c}'s rows", p.e));
+                    }
+                    order.extend(s as u32..e as u32);
+                }
+            }
+            if order.len() as u64 != at {
+                return Err(format!(
+                    "layout v3: chip {c}: the items place {} of {at} rows",
+                    order.len()
+                ));
+            }
+            Ok(order)
+        })
+        .collect()
 }
 
 /// [`affine_runs`] of each stretch between the units and of each unit on its own (leaf indices of
@@ -2448,10 +2531,83 @@ pub(crate) fn order_fast(
     instrs: &[Instr],
     marks: &[(usize, &'static str, bool)],
     num_addrs: u64,
+    cuts: Option<V3Cuts>,
 ) -> Result<Vec<Vec<u32>>, String> {
-    let (order, leaves, seg_rows) = order_fast_full(instrs, marks, num_addrs)?;
+    let (order, leaves, seg_rows) = order_fast_full(instrs, marks, num_addrs, cuts)?;
     std::thread::spawn(move || drop((leaves, seg_rows)));
     Ok(order)
+}
+
+/// Layout v3's cuts the prover pages the closed program's level 1 by: per plan group its cut
+/// ([`sched2::pcut::closed_cuts_v3`]).
+#[cfg(feature = "designb-v3")]
+pub(crate) type V3Cuts = sched2::pcut::RawCuts;
+#[cfg(not(feature = "designb-v3"))]
+pub(crate) type V3Cuts = ();
+
+/// Layout v3's cuts of the closed program `plan` under the pinned K / C bundle's piece library
+/// (section (d); none: every group glue), each F / W / P group cut as the verifier's walk cuts it
+/// ([`sched2::pcut::closed_cuts_v3`]), made beside level 1's emission.
+#[cfg(feature = "designb-v3")]
+pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cuts, String> {
+    let table = super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
+    let groups = plan.s2_groups_of(super::whir_block::PartsOf::Closed)?.len();
+    match super::kc_bundle::release_pieces()? {
+        Some(rel) => {
+            let (raw, ms) =
+                sched2::pcut::closed_cuts_v3(plan, table, rel, rayon::current_num_threads())?;
+            eprintln!(
+                "PAGED L1 V3 CUTS: {ms:.1} ms ({} groups cut, {} calls, digest {})",
+                raw.iter().flatten().count(),
+                raw.iter().flatten().map(|c| c.1.len()).sum::<usize>(),
+                sched2::pcut::cuts_digest(&raw)
+            );
+            Ok(raw)
+        }
+        None => Ok(vec![None; groups]),
+    }
+}
+
+/// Layout v3: `f` (a closed-block compile with the census on) with `plan`'s cuts made beside it
+/// on threads of their own and handed to its page order ([`super::compiler::set_paged_cuts`]).
+#[cfg(feature = "designb-v3")]
+pub(crate) fn with_v3_cuts<R>(plan: &super::whir_block::WhirBlockPlan, f: impl FnOnce() -> R) -> R {
+    let (tx, rx) = std::sync::mpsc::channel();
+    super::compiler::set_paged_cuts(Some(rx));
+    std::thread::scope(|sc| {
+        sc.spawn(move || {
+            let _ = tx.send(v3_cuts_of(plan));
+        });
+        let r = f();
+        super::compiler::set_paged_cuts(None);
+        r
+    })
+}
+#[cfg(not(feature = "designb-v3"))]
+pub(crate) fn with_v3_cuts<R>(_: &super::whir_block::WhirBlockPlan, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// [`page_order_v3`] over the prover's leaves: level 1's items ([`sched2::items::prover_v3_items`]).
+#[cfg(feature = "designb-v3")]
+fn order_v3(
+    per: &[(u128, Vec<u64>, [u32; NUM_CHIPS])],
+    seg_rows: &[[u32; NUM_CHIPS]],
+    units: &[(usize, usize)],
+    cuts: Option<V3Cuts>,
+) -> Result<Vec<Vec<u32>>, String> {
+    let raw = cuts.ok_or("layout v3: no cuts handed to the page order")?;
+    let items = sched2::items::prover_v3_items(per, units, &raw)?;
+    page_order_v3(&items, seg_rows)
+}
+#[cfg(not(feature = "designb-v3"))]
+fn order_v3(
+    _: &[(u128, Vec<u64>, [u32; NUM_CHIPS])],
+    _: &[[u32; NUM_CHIPS]],
+    _: &[(usize, usize)],
+    _: Option<V3Cuts>,
+) -> Result<Vec<Vec<u32>>, String> {
+    Err("layout v3: not in this build".into())
 }
 
 /// The leaves (instruction ranges, a partition of the program in order) and each leaf's rows per
@@ -2463,6 +2619,7 @@ pub(crate) fn order_fast_full(
     instrs: &[Instr],
     marks: &[(usize, &'static str, bool)],
     num_addrs: u64,
+    cuts: Option<V3Cuts>,
 ) -> Result<(Vec<Vec<u32>>, Vec<(usize, usize)>, Vec<[u32; NUM_CHIPS]>), String> {
     let t0 = Instant::now();
     let mut stamps: Vec<(&'static str, f64)> = Vec::new();
@@ -2490,11 +2647,21 @@ pub(crate) fn order_fast_full(
     let units = unit_ranges(&leaves, marks)?;
     lap("units", &mut stamps);
     let seg_rows: Vec<[u32; NUM_CHIPS]> = per.par_iter().map(|p| p.2).collect();
-    let mut order = page_order_v2(&per, |p| p.0, |p| &p.1, &seg_rows, &units)?;
+    // Layout v3 (the closed program: its cuts handed on): level 1's items over the same leaves;
+    // else (a two-card range leaf) version 2.
+    let v3 = L1_ORDER_VERSION == 3 && cuts.is_some();
+    let mut order = if v3 {
+        order_v3(&per, &seg_rows, &units, cuts)?
+    } else {
+        page_order_v2(&per, |p| p.0, |p| &p.1, &seg_rows, &units)?
+    };
     if !B3L_PAGED {
         order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
     }
-    lap("page order v2", &mut stamps);
+    lap(
+        if v3 { "page order v3" } else { "page order v2" },
+        &mut stamps,
+    );
     let (n_per, n_units) = (per.len(), units.len());
     // Millions of small buffers: freed off the schedule's path.
     std::thread::spawn(move || drop(per));
@@ -2899,7 +3066,7 @@ pub(crate) fn page_compiled(
     keep: bool,
 ) -> Result<f64, String> {
     let t = Instant::now();
-    let order = order_fast(&program.instrs, marks, program.num_addrs)?;
+    let order = order_fast(&program.instrs, marks, program.num_addrs, None)?;
     let groups = std::mem::replace(
         &mut program.groups,
         compiler::emit_rows(&[], 0, 0).take_groups(),

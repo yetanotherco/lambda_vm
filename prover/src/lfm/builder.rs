@@ -310,6 +310,14 @@ pub struct LfmBuilder {
     /// Rule 2 of the closed level 1 ([`Self::close_pool`]): past the release constants, a
     /// constant the pool lacks is a fresh row (a literal slot), never interned.
     pool_closed: bool,
+    /// Where the release constants end ([`Self::close_pool`]: the next address when the pool
+    /// closed; 0 while open). A piece template names a constant by address only below it.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    release_end: u64,
+    /// The program reserves address 0 as the witness multiplicities' sink
+    /// ([`Self::with_witness_mult`]); a piece library's mode.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    witness_mult: bool,
     /// While an admitted K / C body runs: each code constant's canonical word and its row as the
     /// body's key decides it ([`Self::set_kc_codes`], each checked against the pool there); the
     /// body's code requests read these, none the pool.
@@ -323,6 +331,9 @@ pub struct LfmBuilder {
     /// while the index is held).
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     closed_digest: [u8; 32],
+    /// The body crate's pieces ([`kc_piece`]): `None` runs every piece's body as today.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pieces: Option<Box<kc_piece::PieceLib>>,
 }
 
 /// A slot of [`LfmBuilder::closed_words`] that holds no word: no canonical lane reaches `u64::MAX`.
@@ -336,6 +347,9 @@ struct KcCodes {
     zero: Option<u64>,
     one: Option<u64>,
 }
+
+#[cfg(any(test, feature = "canon-tiers"))]
+pub(crate) mod kc_piece;
 
 /// Census: one constant request, its caller, its canonical word and whether it made a row.
 #[cfg(test)]
@@ -430,6 +444,10 @@ impl LfmBuilder {
         );
         let sink = self.alloc();
         debug_assert_eq!(sink.0, 0);
+        #[cfg(any(test, feature = "canon-tiers"))]
+        {
+            self.witness_mult = true;
+        }
         self
     }
 
@@ -1049,6 +1067,10 @@ impl LfmBuilder {
     pub(crate) fn close_pool(&mut self) {
         assert!(self.uniform, "a closed pool is the uniform literal form's");
         self.pool_closed = true;
+        #[cfg(any(test, feature = "canon-tiers"))]
+        {
+            self.release_end = self.next_addr;
+        }
         self.index_closed_pool();
     }
 
@@ -1683,6 +1705,30 @@ impl LfmBuilder {
     /// API takes no per-repeat argument (index and cell both advance by one), so no repeat can
     /// differ.
     pub(crate) fn hint_run(&mut self, arena: ArenaId, at: &mut u32, count: usize) -> Vec<Ext> {
+        // A stripped run on a builder that takes pieces ([`kc_piece`]): the run is one call (its
+        // rows are a function of the arena, the first index and the count), one stream item.
+        // The glue census (tests): the run is one call in a full run too (its rows unmaterialized).
+        #[cfg(test)]
+        let glue = self.pieces.as_ref().is_some_and(|l| l.glue);
+        #[cfg(all(not(test), feature = "canon-tiers"))]
+        let glue = false;
+        #[cfg(any(test, feature = "canon-tiers"))]
+        if self.pieces.is_some() && self.gate.is_none() && (census_hook::strip() || glue) {
+            let first = self.next_addr;
+            census_hook::STREAM.with(|s| {
+                if let Some(d) = s.borrow_mut().as_mut() {
+                    d.hint_run(arena, *at, count, first);
+                }
+            });
+            if !census_hook::strip() {
+                let n = self.read_counts.len() + count;
+                self.read_counts.resize(n, 0);
+            }
+            self.next_addr += count as u64;
+            census_hook::STRIPPED.with(|n| n.set(n.get() + count));
+            *at += count as u32;
+            return (0..count as u64).map(|i| Ext(Addr(first + i))).collect();
+        }
         #[cfg(test)]
         if census_hook::DESC.with(|d| d.get()) && census_hook::strip() {
             let first = self.next_addr;
@@ -1970,8 +2016,164 @@ pub(crate) mod census_hook {
             N.with(|n| n.set(n.get() + 1));
         }
     }
+    /// piece (test only): the stripped run's time inside each outermost piece span (a labelled
+    /// scope, or a query body from the chain probes), by the time-stamp counter; hint runs counted
+    /// as one call each. The floor of a replay of every piece is the time outside them.
+    #[cfg(test)]
+    pub(crate) mod ptime {
+        use std::cell::RefCell;
+        pub(crate) const LABELS: &[&str] = &[
+            "query_body",
+            "hint",
+            "emit_shift_claims",
+            "emit_shift_weight",
+            "emit_sumcheck_round",
+            "counted_round",
+            "counted_half",
+            "counted_rel",
+            "counted_pad_sel",
+            "emit_table_term_at_with",
+            "gamma_value_absorb",
+            "xi_factor_absorb",
+            "power_step",
+            "emit_eq_eval",
+            "weight_pair",
+            "weight_column",
+            "claimed_term",
+            "emit_power_coefficients",
+            "xi_round",
+            "emit_combine",
+            "emit_fraction",
+            "emit_line",
+            "emit_newton_step",
+            "emit_verify_opening_at",
+            "merkle_walk",
+            "emit_fold_coset_lean",
+            "emit_joint_block_leaf",
+            "emit_block_leaf",
+            "wrap_block",
+        ];
+        const HINT: usize = 1;
+        #[derive(Default)]
+        pub(crate) struct St {
+            on: bool,
+            depth: u32,
+            cur: usize,
+            t0: u64,
+            new_run: bool,
+            last_hint: bool,
+            in_query: bool,
+            tq: u64,
+            pub(crate) cyc: Vec<u64>,
+            pub(crate) calls: Vec<u64>,
+            pub(crate) runs: Vec<u64>,
+        }
+        std::thread_local! {
+            static ST: RefCell<St> = RefCell::new(St::default());
+            static EPOCH: std::time::Instant = std::time::Instant::now();
+        }
+        #[inline(always)]
+        pub(crate) fn now() -> u64 {
+            #[cfg(target_arch = "x86_64")]
+            {
+                // SAFETY: rdtsc has no preconditions on x86_64.
+                unsafe { core::arch::x86_64::_rdtsc() }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                EPOCH.with(|e| e.elapsed().as_nanos() as u64)
+            }
+        }
+        /// Whether a timed census runs ([`start`] to [`stop`], any thread).
+        pub(crate) static ON: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        pub(crate) fn start() {
+            ON.store(true, std::sync::atomic::Ordering::Relaxed);
+            ST.with(|s| {
+                *s.borrow_mut() = St {
+                    on: true,
+                    cyc: vec![0; LABELS.len()],
+                    calls: vec![0; LABELS.len()],
+                    runs: vec![0; LABELS.len()],
+                    ..St::default()
+                }
+            });
+        }
+        /// (cycles, calls, calls with hint runs as one) per label; stops.
+        pub(crate) fn stop() -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+            ON.store(false, std::sync::atomic::Ordering::Relaxed);
+            ST.with(|s| {
+                let s = std::mem::take(&mut *s.borrow_mut());
+                (s.cyc, s.calls, s.runs)
+            })
+        }
+        #[inline(always)]
+        pub(crate) fn mark(label: &'static str, enter: bool) {
+            ST.with(|s| {
+                let mut s = s.borrow_mut();
+                if !s.on || s.in_query {
+                    return;
+                }
+                if s.depth > 0 {
+                    if enter {
+                        s.depth += 1;
+                        return;
+                    }
+                    s.depth -= 1;
+                    if s.depth == 0 {
+                        let c = now() - s.t0;
+                        let i = s.cur;
+                        s.cyc[i] += c;
+                        s.calls[i] += 1;
+                        if i != HINT || s.new_run {
+                            s.runs[i] += 1;
+                        }
+                        s.last_hint = i == HINT;
+                    }
+                    return;
+                }
+                if enter && let Some(i) = LABELS.iter().position(|l| *l == label) {
+                    s.depth = 1;
+                    s.cur = i;
+                    s.new_run = !(i == HINT && s.last_hint);
+                    s.t0 = now();
+                    return;
+                }
+                s.last_hint = false;
+            });
+        }
+        pub(crate) fn query_start() {
+            ST.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.on && !s.in_query && s.depth == 0 {
+                    s.in_query = true;
+                    s.last_hint = false;
+                    s.tq = now();
+                }
+            });
+        }
+        pub(crate) fn query_end() {
+            ST.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.in_query {
+                    let c = now() - s.tq;
+                    s.cyc[0] += c;
+                    s.calls[0] += 1;
+                    s.runs[0] += 1;
+                    s.in_query = false;
+                }
+            });
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn mark(label: &'static str, enter: bool) {
+        // The piece timer only while a timed census runs: an idle check per mark costs the
+        // stripped runs this harness times (a thread-local borrow a mark, about 4 ms a block).
+        #[cfg(test)]
+        if ptime::ON.load(std::sync::atomic::Ordering::Relaxed) {
+            ptime::mark(label, enter);
+        }
         if ON.with(|o| o.get()) {
             let at = N.with(|n| n.get());
             MARKS.with(|m| m.borrow_mut().push((at, label, enter)));
@@ -2248,6 +2450,8 @@ pub(crate) mod census_hook {
         const ENTER: u8 = 15;
         const END: u8 = 16;
         const LEAVE: u8 = 17;
+        const PIECE: u8 = 18;
+        const HINT_RUN: u8 = 19;
 
         /// A part from address `first` on, after a front ending at `front_end` whose cells from
         /// `hinted_end` on are transcript cells, with the declared `carried` roots and `answers`
@@ -2598,6 +2802,42 @@ pub(crate) mod census_hook {
                     self.r(*addr);
                 }
             }
+        }
+
+        /// A piece ([`super::LfmBuilder::kc_piece`], only on a builder that takes pieces) in place
+        /// of its body's instructions and marks: its lookup key's words and its ports, each named
+        /// as an operand (with its adjacency). One instruction item.
+        pub(crate) fn piece(&mut self, key: &[u64], ports: &[u64]) {
+            self.n += 1;
+            self.byte(Self::PIECE);
+            self.v(key.len() as u64);
+            for &w in key {
+                self.v(w);
+            }
+            self.v(ports.len() as u64);
+            let mut before = u64::MAX;
+            for &a in ports {
+                let (rule, p) = self.name(super::Addr(a));
+                self.op(rule, p, before != u64::MAX && a == before + 1);
+                before = a;
+            }
+        }
+
+        /// A hint run taken as one call ([`super::LfmBuilder::hint_run`], only on a builder that
+        /// takes pieces): its arena, first index, count and first cell. One instruction item.
+        pub(crate) fn hint_run(
+            &mut self,
+            arena: super::ArenaId,
+            index: u32,
+            count: usize,
+            first: u64,
+        ) {
+            self.n += 1;
+            self.byte(Self::HINT_RUN);
+            self.v(arena as u64);
+            self.v(index as u64);
+            self.v(count as u64);
+            self.r(super::Addr(first));
         }
 
         /// One scope mark, after the instructions digested so far. Labels are static, so a

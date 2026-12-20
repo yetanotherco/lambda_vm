@@ -369,6 +369,38 @@ pub enum TreeAuth<B: KcBuild> {
 }
 
 impl<B: KcBuild> TreeAuth<B> {
+    /// The wires an opening reads from this authentication, as a piece's ports: a root's lanes;
+    /// a cap's table, else its packed words, else its nodes (with the variant and the height as
+    /// structure words).
+    pub fn put_ports(&self, w: &mut crate::piece::Wires<B>) {
+        match self {
+            TreeAuth::Root(lanes) => {
+                w.tag(0);
+                for word in lanes {
+                    w.felt_run(word);
+                }
+            }
+            TreeAuth::Cap(cap) => {
+                w.tag(1);
+                w.tag(cap.height as u64);
+                match (&cap.table, &cap.packed) {
+                    (Some(t), _) => {
+                        w.tag(2);
+                        w.cap(*t);
+                    }
+                    (None, Some(packed)) => {
+                        w.tag(1);
+                        w.cell_run(packed);
+                    }
+                    (None, None) => {
+                        w.tag(0);
+                        w.digest_run(&cap.cap);
+                    }
+                }
+            }
+        }
+    }
+
     /// The cap height the openings are cut to (0 for a root).
     pub fn cap_height(&self) -> usize {
         match self {

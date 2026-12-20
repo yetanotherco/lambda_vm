@@ -24,6 +24,8 @@ pub fn kc_bundle_of_proofs(
         use super::kc_bundle::{ReleaseIds, collect_begin, collect_finish};
         use super::levels_file::BlockLevelsFile;
         collect_begin();
+        // Section (d): the piece library, recorded on each census proof's walk.
+        super::designb_host::sched2::prec::begin_record(super::designb_host::L1_ORDER_VERSION);
         for (i, bytes) in proofs.iter().enumerate() {
             let range = BlockLevelsFile::is_range_published(bytes);
             let (level, file) = if range {
@@ -44,16 +46,24 @@ pub fn kc_bundle_of_proofs(
                 .ok_or("kcbundle: no release macros (LAMBDA_DESIGNB_MACROS)")?
                 .2,
         };
+        let (pieces, pieces_line) = super::designb_host::sched2::prec::finish_record()?;
+        super::kc_bundle::set_collected_pieces(pieces)?;
         let out = collect_finish(&ids)?;
+        let t = std::time::Instant::now();
         let b = super::kc_bundle::KcBundle::parse(&out)?;
+        let parse_ms = t.elapsed().as_secs_f64() * 1e3;
+        let (templates, hints) = b.pieces.as_ref().map_or((0, 0), |p| p.sizes());
         let line = format!(
-            "KCBUNDLE proofs {} bus decisions {} fixed-row lists {} bytes {} blake3 {} source {}",
+            "KCBUNDLE proofs {} bus decisions {} fixed-row lists {} bytes {} blake3 {} source {}\n\
+             {pieces_line}\nKCBUNDLE section (d): {} bytes, {templates} templates, {hints} hint \
+             keys; the bundle parsed in {parse_ms:.1} ms",
             proofs.len(),
             b.buses.len(),
             b.rows.len(),
             out.len(),
             super::kc_bundle::hex(&b.file_digest),
-            super::kc_bundle::hex(&b.source)
+            super::kc_bundle::hex(&b.source),
+            b.pieces_len
         );
         Ok((out, line))
     }

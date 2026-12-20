@@ -849,9 +849,15 @@ fn prepare_range_leaf_paged(
         let program = &program;
         let paged = &paged;
         let census = &census;
-        let prebuild = scope.spawn(move || -> Result<WlfmPrebuild, String> {
-            let t = Instant::now();
-            let made = super::designb_host::order_fast(&program.instrs, census, program.num_addrs)
+        let prebuild =
+            scope.spawn(move || -> Result<WlfmPrebuild, String> {
+                let t = Instant::now();
+                let made = super::designb_host::order_fast(
+                    &program.instrs,
+                    census,
+                    program.num_addrs,
+                    None,
+                )
                 .map(|order| super::designb_host::paged_copy(program, order))
                 .map_err(|e| format!("paged range leaf {leaf}: {e}"))
                 .and_then(|p| {
@@ -860,30 +866,30 @@ fn prepare_range_leaf_paged(
                     levels::publish_canon_tier(&p, rounds, (format.stop, 1), format.last, bound)?;
                     Ok(p)
                 });
-            let secs = t.elapsed().as_secs_f64();
-            let _ = paged.set(made);
-            clock.mark("leaf-paged-done");
-            eprintln!("PAGED LEAF {leaf}: order + paged copy {secs:.3}s beside the execution");
-            let paged_program = wait_paged(paged)?;
-            let validator = levels::spawn_validation(scope, paged_program);
-            let pre = levels::prepare_level_program(
-                paged_program,
-                rounds,
-                (format.stop, 1),
-                format.last,
-                bound,
-            )
-            .and_then(|mut pre| {
-                hold_prefixes_in_prebuild(&mut pre)?;
-                Ok(pre)
+                let secs = t.elapsed().as_secs_f64();
+                let _ = paged.set(made);
+                clock.mark("leaf-paged-done");
+                eprintln!("PAGED LEAF {leaf}: order + paged copy {secs:.3}s beside the execution");
+                let paged_program = wait_paged(paged)?;
+                let validator = levels::spawn_validation(scope, paged_program);
+                let pre = levels::prepare_level_program(
+                    paged_program,
+                    rounds,
+                    (format.stop, 1),
+                    format.last,
+                    bound,
+                )
+                .and_then(|mut pre| {
+                    hold_prefixes_in_prebuild(&mut pre)?;
+                    Ok(pre)
+                });
+                if pre.is_ok() {
+                    clock.mark("leaf-prebuild-done");
+                }
+                levels::joined_validation(validator)?;
+                clock.mark("leaf-validate-done");
+                pre
             });
-            if pre.is_ok() {
-                clock.mark("leaf-prebuild-done");
-            }
-            levels::joined_validation(validator)?;
-            clock.mark("leaf-validate-done");
-            pre
-        });
         let witness = fill_range_leaf_deferred(program, paged, &marks, clock, pieces);
         let pre = prebuild
             .join()
@@ -970,7 +976,7 @@ fn paged_leaf_digest(
 ) -> Result<Vec<super::LfmWord>, String> {
     let t = Instant::now();
     let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
-    let order = super::designb_host::order_fast(&program.instrs, &census, program.num_addrs)
+    let order = super::designb_host::order_fast(&program.instrs, &census, program.num_addrs, None)
         .map_err(|e| format!("paged range leaf {leaf}: {e}"))?;
     let mut program = super::designb_host::paged_copy(&program, order);
     program.page = None;

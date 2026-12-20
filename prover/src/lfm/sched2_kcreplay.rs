@@ -19,6 +19,7 @@
 //!   front reads (the premises' inputs), and the evaluator on the replayed items EQUAL to the MLE
 //!   of the emitted rows.
 
+use super::super::super::super::builder::kc_piece::{PieceLib, PieceMode};
 use super::super::super::super::kc_shape::{AffId, KcShape};
 use super::super::super::super::whir_block::kc::KcVerdict;
 use super::*;
@@ -1331,6 +1332,8 @@ fn kcreplay() {
     let mut kc_to_s2: HashMap<KcShape, String> = HashMap::new();
     let mut kc_to_rec: HashMap<KcShape, [u8; 32]> = HashMap::new();
     let mut s2_to_kc: HashMap<String, std::collections::HashSet<KcShape>> = HashMap::new();
+    // KC_PIECES=2: the piece library the earlier jobs recorded (each later job out of sample).
+    let mut piece_carry: Option<Box<PieceLib>> = None;
     // 3. Every job: replay (timed) and checks (outside the timer).
     for (ji, (block, elf, proof)) in jobs.iter().enumerate() {
         for o in oracle_of(
@@ -1999,7 +2002,7 @@ fn kcreplay() {
                             let t = Instant::now();
                             let r = record_group(
                                 &ctx, &o.plan, &mut b, &fr, g, &args, front_end, &absolute,
-                                &mut st, &mut spare,
+                                &mut st, &mut spare, None,
                             );
                             let ms = t.elapsed().as_secs_f64() * 1e3;
                             assert!(r.is_ok());
@@ -2041,16 +2044,324 @@ fn kcreplay() {
                 };
                 // class -> [groups, leaves, runs, strip ms, full ms, emit ms, post: reads, cut, fused, runs]
                 let mut by: std::collections::BTreeMap<char, [f64; 10]> = Default::default();
+                // KC_PIECES (a test-only harness switch): "1" records a piece library from this
+                // job's F / W / P groups (full runs, read-checked) and times their stripped runs
+                // replaying it beside today's; "2" replays what the earlier jobs recorded (this
+                // job out of sample), then records this job's groups for the next. Every F / W / P
+                // group's replayed stripped run is checked against its recording stripped run
+                // (addresses, instructions, capture, outputs, stream digest) and against today's
+                // (all but the stream, whose form a library changes).
+                let pmode = std::env::var("KC_PIECES").unwrap_or_default();
+                let fwp: Vec<usize> = (0..ng)
+                    .filter(|&i| matches!(pclass.get(i).copied(), Some('F' | 'W' | 'P')))
+                    .collect();
+                // A full run of group `g` (census marks on) under `lib` (None: today's): its
+                // instructions and marks, and the library back.
+                type FRun = (
+                    (Vec<Instr>, Vec<u64>, Vec<(u64, u64)>),
+                    Vec<(usize, &'static str, bool)>,
+                    Option<Box<PieceLib>>,
+                );
+                let frun = |lib: Option<Box<PieceLib>>, g: usize| -> FRun {
+                    SHAPES.with(|s| s.set(Some(o.table)));
+                    let mut b = o.plan.closed_block_builder();
+                    let mut at = 0u32;
+                    let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                    let _ = b.seal();
+                    let first = b.next_addr();
+                    b.resume_at(first, 0, &[]).unwrap();
+                    b.set_pieces(lib.map(|mut l| {
+                        l.mode = PieceMode::Full;
+                        l
+                    }));
+                    hook::ON.with(|x| x.set(true));
+                    hook::N.with(|n| n.set(0));
+                    hook::MARKS.with(|m| m.borrow_mut().clear());
+                    let mut at2 = 0u32;
+                    let r = o.plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+                    hook::ON.with(|x| x.set(false));
+                    assert!(r.is_ok());
+                    let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                    let lib = b.take_pieces();
+                    let p = b.seal();
+                    ((p.instrs, p.reads, p.outside), marks, lib)
+                };
+                // Full mode emits today's instructions and marks, instruction for instruction.
+                let full_eq = std::sync::Mutex::new((0usize, 0usize));
+                let record_into = |lib: Box<PieceLib>, g: usize| -> Box<PieceLib> {
+                    let (i0, m0, _) = frun(None, g);
+                    let (i1, m1, lib) = frun(Some(lib), g);
+                    let mut fe = full_eq.lock().unwrap();
+                    fe.0 += 1;
+                    fe.1 += usize::from(i0 == i1 && m0 == m1);
+                    lib.expect("the library")
+                };
+                // A stripped run of group `g` under `lib` in `mode` (None: today's): the library
+                // back, addresses, instructions, capture, stream digest, outputs, ms.
+                type SRun = (
+                    Option<Box<PieceLib>>,
+                    u64,
+                    usize,
+                    Vec<u64>,
+                    Option<[u8; 32]>,
+                    Vec<(u64, u64)>,
+                    f64,
+                );
+                let srun =
+                    |lib: Option<Box<PieceLib>>, mode: PieceMode, g: usize, stream: bool| -> SRun {
+                        SHAPES.with(|s| s.set(Some(o.table)));
+                        let mut b = o.plan.closed_block_builder();
+                        let mut at = 0u32;
+                        let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                        let _ = b.seal();
+                        let (carried, answers, hinted_end) = o.plan.s2_group_args(&fr, g).unwrap();
+                        let first = b.next_addr();
+                        b.resume_at(first, 0, &[]).unwrap();
+                        b.set_pieces(lib.map(|mut l| {
+                            l.mode = mode;
+                            l
+                        }));
+                        hook::STRIPPED.with(|n| n.set(0));
+                        hook::STRIP.with(|x| x.set(true));
+                        hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                        if stream {
+                            hook::STREAM.with(|s| {
+                                *s.borrow_mut() = Some(Box::new(hook::StreamDigest::new(
+                                    first,
+                                    front_end,
+                                    hinted_end,
+                                    &carried,
+                                    &answers,
+                                    absolute.clone(),
+                                )))
+                            });
+                        }
+                        let t = Instant::now();
+                        let mut at2 = 0u32;
+                        let r = o.plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+                        let ms = t.elapsed().as_secs_f64() * 1e3;
+                        hook::STRIP.with(|x| x.set(false));
+                        let cap = hook::CAPTURE
+                            .with(|c| c.borrow_mut().take())
+                            .unwrap_or_default();
+                        let st = hook::STREAM.with(|s| s.borrow_mut().take());
+                        let outputs = r.expect("a stripped run");
+                        let addrs = b.next_addr() - first;
+                        let n = hook::STRIPPED.with(|n| n.get());
+                        let outs: Vec<(u64, u64)> = outputs
+                            .iter()
+                            .map(|(x, d)| (x.addr().0 - first, d.addr().0 - first))
+                            .collect();
+                        let digest = st.map(|d| d.finish(addrs, &outs));
+                        let lib = b.take_pieces();
+                        let _ = b.seal();
+                        (lib, addrs, n, cap, digest, outs, ms)
+                    };
+                let mut plib: Option<Box<PieceLib>> = None;
+                if pmode == "1" || pmode == "2" {
+                    let mut lib = if pmode == "2" {
+                        piece_carry.take()
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| Box::new(PieceLib::new(PieceMode::Full)));
+                    if pmode == "1" {
+                        for &i in &fwp {
+                            lib = pool1.install(|| record_into(lib, o.groups[i]));
+                        }
+                    }
+                    let (keys, ok) = lib.sizes();
+                    let s0 = lib.stats;
+                    let mut eq = 0;
+                    for &i in &fwp {
+                        let g = o.groups[i];
+                        let c = pclass[i];
+                        let (l, a_addrs, a_n, a_cap, a_dig, a_outs, _) =
+                            pool1.install(|| srun(Some(lib), PieceMode::Full, g, true));
+                        let (l, b_addrs, b_n, b_cap, b_dig, b_outs, _) =
+                            pool1.install(|| srun(l, PieceMode::Replay, g, true));
+                        let (_, c_addrs, c_n, c_cap, _, c_outs, _) =
+                            pool1.install(|| srun(None, PieceMode::Full, g, false));
+                        lib = l.expect("the library");
+                        let same = a_addrs == b_addrs
+                            && a_n == b_n
+                            && a_cap == b_cap
+                            && a_outs == b_outs
+                            && a_dig == b_dig
+                            && b_addrs == c_addrs
+                            && b_n == c_n
+                            && b_cap == c_cap
+                            && b_outs == c_outs;
+                        eq += usize::from(same);
+                        if !same {
+                            println!(
+                                "KC {block} PIECE MISMATCH group {i} ({c}): addrs {a_addrs} / {b_addrs} / {c_addrs}, instrs {a_n} / {b_n} / {c_n}, capture {} / {} / {}, outs equal {} / {}, stream equal {}",
+                                a_cap.len(),
+                                b_cap.len(),
+                                c_cap.len(),
+                                a_outs == b_outs,
+                                b_outs == c_outs,
+                                a_dig == b_dig
+                            );
+                        }
+                    }
+                    let st = lib.stats;
+                    let (fn_, fk) = *full_eq.lock().unwrap();
+                    println!(
+                        "KC {block} PIECE FULL: {fk} / {fn_} full runs under the library emit today's instructions, read counts, outside reads and marks"
+                    );
+                    println!(
+                        "KC {block} PIECE EQ: {eq} / {} F / W / P groups equal (record vs replay vs today) | library {keys} keys, {ok} replayable | check runs: calls {}, replayed {}, misses {}, agreed {}, refused {}, stale {}, other modes {} | unstable {}",
+                        fwp.len(),
+                        st.calls - s0.calls,
+                        st.replayed - s0.replayed,
+                        st.misses - s0.misses,
+                        st.agreed - s0.agreed,
+                        st.refused - s0.refused,
+                        st.stale - s0.stale,
+                        st.other_modes - s0.other_modes,
+                        lib.unstable.len()
+                    );
+                    for u in lib.unstable.iter().take(3) {
+                        println!("KC {block} PIECE UNSTABLE {}", &u[..u.len().min(400)]);
+                    }
+                    let mut why: Vec<_> = lib.refusals.iter().collect();
+                    why.sort();
+                    for ((label, r), n) in why {
+                        println!("KC {block} PIECE REFUSED {label}: {r} x {n}");
+                    }
+                    plib = Some(lib);
+                }
+                // class -> (stripped ms with pieces replayed, calls, replayed, stripped ms today)
+                let mut pby: std::collections::BTreeMap<char, [f64; 11]> = Default::default();
+                let mut byq: std::collections::BTreeMap<char, (f64, u64)> = Default::default();
+                let (mut pt_t0, mut pt_t1) = (0f64, 0f64);
+                let mut pt_ms: Vec<f64> = Vec::new();
+                let mut pt_calls: Vec<u64> = Vec::new();
+                let mut pt_runs: Vec<u64> = Vec::new();
                 for i in 0..ng {
                     let c = pclass.get(i).copied().unwrap_or('?');
                     if !matches!(c, 'F' | 'W' | 'P' | 'K' | 'C') {
                         continue;
                     }
                     let g = o.groups[i];
+                    if plib.is_some() && fwp.contains(&i) {
+                        let (mut bp, mut bt) = (f64::MAX, f64::MAX);
+                        let (mut calls, mut replayed) = (0, 0);
+                        for _ in 0..5 {
+                            let (.., ms) = pool1.install(|| srun(None, PieceMode::Full, g, false));
+                            bt = bt.min(ms);
+                            let lib = plib.take();
+                            let s0 = lib.as_ref().map(|l| l.stats).unwrap_or_default();
+                            let (l, .., ms) =
+                                pool1.install(|| srun(lib, PieceMode::Replay, g, false));
+                            let st = l.as_ref().map(|l| l.stats).unwrap_or_default();
+                            calls = st.calls - s0.calls;
+                            replayed = st.replayed - s0.replayed;
+                            plib = l;
+                            bp = bp.min(ms);
+                        }
+                        // One more replaying run, its builder-side lookups and replays timed.
+                        if let Some(l) = plib.as_mut() {
+                            l.timed = true;
+                        }
+                        let lib = plib.take();
+                        let (l, ..) = pool1.install(|| srun(lib, PieceMode::Replay, g, false));
+                        plib = l;
+                        if let Some(l) = plib.as_mut() {
+                            l.timed = false;
+                        }
+                        // Glue census: the pieces replayed in a full run, so only the glue is
+                        // materialized; then today's cut (`cut_raw`) and each leaf's structural
+                        // digest (`leaf_shape`) looked up in a set (warm after the first run: no
+                        // derive). Best of 3; the parts: emit, cut, identify.
+                        let mut bg = (f64::MAX, [0f64; 5], 0usize);
+                        let mut seen: std::collections::HashSet<u128> = Default::default();
+                        for _ in 0..3 {
+                            let lib = plib.take().map(|mut l| {
+                                l.mode = PieceMode::Replay;
+                                l.glue = true;
+                                l
+                            });
+                            let (l, ms, pp, n) = pool1.install(|| {
+                                SHAPES.with(|s| s.set(Some(o.table)));
+                                let mut b = o.plan.closed_block_builder();
+                                let mut at = 0u32;
+                                let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                                let _ = b.seal();
+                                let t = Instant::now();
+                                let first = b.next_addr();
+                                b.resume_at(first, 0, &[]).unwrap();
+                                b.set_pieces(lib);
+                                hook::ON.with(|x| x.set(true));
+                                hook::N.with(|x| x.set(0));
+                                hook::MARKS.with(|m| m.borrow_mut().clear());
+                                let mut at2 = 0u32;
+                                let r = o.plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+                                hook::ON.with(|x| x.set(false));
+                                assert!(r.is_ok(), "the glue census emission");
+                                let marks =
+                                    hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                                let l = b.take_pieces();
+                                let piece = b.seal();
+                                let emit = t.elapsed().as_secs_f64() * 1e3;
+                                let t = Instant::now();
+                                let raw = cut_raw(piece.instrs.len(), &marks).expect("cut");
+                                let cut = t.elapsed().as_secs_f64() * 1e3;
+                                let t = Instant::now();
+                                let (p3, p2) = b_prefix(&piece.instrs);
+                                let mut rel = Rel::new(&absolute[..]);
+                                let mut words: Vec<u64> = Vec::new();
+                                let mut hits = 0usize;
+                                for &(lo, hi, _, _) in &raw {
+                                    if hi <= lo {
+                                        continue;
+                                    }
+                                    words.clear();
+                                    let dg = leaf_shape(
+                                        &piece.instrs[lo..hi],
+                                        &mut rel,
+                                        p3[lo] as u64,
+                                        p2[lo] as u64,
+                                        &mut words,
+                                    );
+                                    hits += usize::from(!seen.insert(dg));
+                                }
+                                std::hint::black_box(hits);
+                                let ident = t.elapsed().as_secs_f64() * 1e3;
+                                (
+                                    l,
+                                    emit + cut + ident,
+                                    [emit, cut, ident, raw.len() as f64, 0.0],
+                                    piece.instrs.len(),
+                                )
+                            });
+                            plib = l.map(|mut l| {
+                                l.glue = false;
+                                l
+                            });
+                            if ms < bg.0 {
+                                bg = (ms, pp, n);
+                            }
+                        }
+                        let e = pby.entry(c).or_default();
+                        e[0] += bp;
+                        e[1] += calls as f64;
+                        e[2] += replayed as f64;
+                        e[3] += bt;
+                        e[4] += bg.0;
+                        for k in 0..5 {
+                            e[5 + k] += bg.1[k];
+                        }
+                        e[10] += bg.2 as f64;
+                    }
                     let (mut bs, mut bf) = (f64::MAX, f64::MAX);
+                    let mut bq = (0f64, 0u64);
+                    let mut bpt: (f64, Vec<f64>, Vec<u64>, Vec<u64>) =
+                        (f64::MAX, vec![], vec![], vec![]);
                     let mut parts = [0f64; 6];
                     for _ in 0..3 {
-                        let (s_ms, f_ms, pp) = pool1.install(|| {
+                        let (s_ms, f_ms, pp, q, pt) = pool1.install(|| {
                             SHAPES.with(|s| s.set(Some(o.table)));
                             let mut b = o.plan.closed_block_builder();
                             let mut at = 0u32;
@@ -2065,6 +2376,7 @@ fn kcreplay() {
                                 hinted_end,
                             };
                             // Stripped.
+                            let _ = crate::lfm::whir_chain::qtime::take();
                             let t = Instant::now();
                             let first = b.next_addr();
                             b.resume_at(first, 0, &[]).unwrap();
@@ -2077,6 +2389,32 @@ fn kcreplay() {
                             assert!(r.is_ok());
                             let _ = b.seal();
                             let s_ms = t.elapsed().as_secs_f64() * 1e3;
+                            let (q_ms, q_n) = crate::lfm::whir_chain::qtime::take();
+                            // The same stripped run again under the piece timer.
+                            let mut b = o.plan.closed_block_builder();
+                            let mut at = 0u32;
+                            let fr = o.plan.s2_emit_front_of(o.of, &mut b, &mut at).unwrap();
+                            let _ = b.seal();
+                            let first = b.next_addr();
+                            b.resume_at(first, 0, &[]).unwrap();
+                            hook::STRIP.with(|x| x.set(true));
+                            hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                            hook::ptime::start();
+                            let t = Instant::now();
+                            let c0 = hook::ptime::now();
+                            let mut at2 = 0u32;
+                            let r = o.plan.s2_emit_group(&mut b, &fr, g, &mut at2);
+                            let c1 = hook::ptime::now();
+                            let t1_ms = t.elapsed().as_secs_f64() * 1e3;
+                            let pt = hook::ptime::stop();
+                            hook::STRIP.with(|x| x.set(false));
+                            let _ = hook::CAPTURE.with(|c| c.borrow_mut().take());
+                            assert!(r.is_ok());
+                            let _ = b.seal();
+                            let ms_per_cyc = t1_ms / (c1 - c0).max(1) as f64;
+                            let pms: Vec<f64> =
+                                pt.0.iter().map(|&c| c as f64 * ms_per_cyc).collect();
+                            let ptimed = (t1_ms, pms, pt.1, pt.2);
                             // Full emission and record.
                             let mut b = o.plan.closed_block_builder();
                             let mut at = 0u32;
@@ -2087,7 +2425,7 @@ fn kcreplay() {
                             let t = Instant::now();
                             let r = record_group(
                                 &ctx, &o.plan, &mut b, &fr, g, &args, front_end, &absolute,
-                                &mut st, &mut spare,
+                                &mut st, &mut spare, None,
                             );
                             let f_ms = t.elapsed().as_secs_f64() * 1e3;
                             let rec = r.expect("record");
@@ -2102,12 +2440,38 @@ fn kcreplay() {
                                     st.post_parts[4],
                                     rec.runs.len() as f64,
                                 ],
+                                (q_ms, q_n),
+                                ptimed,
                             )
                         });
+                        if s_ms < bs {
+                            bq = q;
+                        }
+                        if pt.0 < bpt.0 {
+                            bpt = pt;
+                        }
                         bs = bs.min(s_ms);
                         if f_ms < bf {
                             bf = f_ms;
                             parts = pp;
+                        }
+                    }
+                    let qe = byq.entry(c).or_default();
+                    qe.0 += bq.0;
+                    qe.1 += bq.1;
+                    if matches!(c, 'F' | 'W' | 'P') {
+                        let nl = hook::ptime::LABELS.len();
+                        if pt_ms.is_empty() {
+                            pt_ms = vec![0.0; nl];
+                            pt_calls = vec![0; nl];
+                            pt_runs = vec![0; nl];
+                        }
+                        pt_t1 += bpt.0;
+                        pt_t0 += bs;
+                        for k in 0..nl {
+                            pt_ms[k] += bpt.1[k];
+                            pt_calls[k] += bpt.2[k];
+                            pt_runs[k] += bpt.3[k];
                         }
                     }
                     let e = by.entry(c).or_default();
@@ -2121,7 +2485,39 @@ fn kcreplay() {
                         e[6 + k] += parts[1 + k];
                     }
                 }
+                if !pt_ms.is_empty() {
+                    let sum: f64 = pt_ms.iter().sum();
+                    let runs: u64 = pt_runs.iter().sum();
+                    let calls: u64 = pt_calls.iter().sum();
+                    let floor_hi = pt_t1 - sum;
+                    let floor_lo = floor_hi - (pt_t1 - pt_t0).max(0.0);
+                    println!(
+                        "KC {block} PTIME F+W+P: stripped {pt_t0:.1} ms (no timer, best of 3 per group) | timed run {pt_t1:.1} ms, inside pieces {sum:.1} ms, outside {floor_hi:.1} ms | FLOOR (every piece replayed free) {floor_lo:.1}-{floor_hi:.1} ms | calls {calls}, with hint runs as one {runs} | MODEL at 0.2-0.5 us a call: {:.1}-{:.1} ms",
+                        floor_lo + runs as f64 * 0.2e-3,
+                        floor_hi + runs as f64 * 0.5e-3
+                    );
+                    let mut ord: Vec<usize> = (0..pt_ms.len()).collect();
+                    ord.sort_by(|a, b| pt_ms[*b].partial_cmp(&pt_ms[*a]).unwrap());
+                    for k in ord {
+                        if pt_calls[k] == 0 {
+                            continue;
+                        }
+                        println!(
+                            "KC {block} PTIME label {:<26} {:>6.2} ms {:>8} calls {:>7} runs",
+                            hook::ptime::LABELS[k],
+                            pt_ms[k],
+                            pt_calls[k],
+                            pt_runs[k]
+                        );
+                    }
+                }
                 let mut tot = [0f64; 10];
+                for (c, q) in &byq {
+                    println!(
+                        "KC {block} FWP {c}: stripped run's query bodies (tree 0's opening to the query's end, its best run): {:.1} ms over {} bodies",
+                        q.0, q.1
+                    );
+                }
                 for (c, e) in &by {
                     for k in 0..10 {
                         tot[k] += e[k];
@@ -2135,6 +2531,86 @@ fn kcreplay() {
                     "KC {block} FWP ALL: {} groups, {} leaves, {} runs | stripped {:.1} ms | emit + record {:.1} ms = emit {:.1} + reads {:.1} + cut {:.1} + bodies {:.1} + runs {:.1}",
                     tot[0], tot[1], tot[2], tot[3], tot[4], tot[5], tot[6], tot[7], tot[8], tot[9]
                 );
+                if !pby.is_empty() {
+                    let (mut today, mut with) = (0.0, 0.0);
+                    for (c, e) in &pby {
+                        today += e[3];
+                        with += e[0];
+                        println!(
+                            "KC {block} PIECE FWP {c}: stripped {:.1} ms today, {:.1} ms with pieces (each best of 5, interleaved) | piece calls {}, replayed {}",
+                            e[3], e[0], e[1], e[2]
+                        );
+                    }
+                    println!(
+                        "KC {block} PIECE FWP F+W+P: stripped {today:.1} ms today, {with:.1} ms with pieces (each best of 5, interleaved)"
+                    );
+                    let mut gt = [0f64; 8];
+                    for e in pby.values() {
+                        gt[0] += e[4];
+                        for k in 0..5 {
+                            gt[1 + k] += e[5 + k];
+                        }
+                        gt[6] += e[10];
+                        gt[7] += e[0];
+                    }
+                    println!(
+                        "KC {block} PIECE GLUE F+W+P (MEASURED): pieces replayed + glue materialized {:.1} ms (emit {:.1} + cut {:.1} + identify {:.1}, each group best of 3) over {} glue instructions in {} leaves | minus the stripped run with pieces {:.1} ms: GLUE COST {:.1} ms (cut + identify alone {:.1} ms)",
+                        gt[0],
+                        gt[1],
+                        gt[2],
+                        gt[3],
+                        gt[6] as u64,
+                        gt[4] as u64,
+                        gt[7],
+                        gt[0] - gt[7],
+                        gt[2] + gt[3]
+                    );
+                    // The timer pair's own cost, then each label's builder-side replay cost.
+                    let pair = pool1.install(|| {
+                        let t = Instant::now();
+                        let mut x = 0u128;
+                        for _ in 0..100_000 {
+                            x += Instant::now().elapsed().as_nanos();
+                        }
+                        std::hint::black_box(x);
+                        t.elapsed().as_nanos() as f64 / 100_000.0
+                    });
+                    if let Some(l) = plib.as_mut() {
+                        let mut cost: Vec<_> = l.cost.drain().collect();
+                        cost.sort();
+                        for (label, (n, ns, ports)) in cost {
+                            println!(
+                                "KC {block} PIECE COST {label}: {n} replays, {:.0} ns a replay in the builder (lookup + apply + out-wires; timer pair {pair:.0} ns subtracted), {:.0} ports a call",
+                                ns as f64 / n as f64 - pair,
+                                ports as f64 / n as f64
+                            );
+                        }
+                    }
+                }
+                if pmode == "2"
+                    && let Some(mut lib) = plib.take()
+                {
+                    // The cross-block gate: this job's full runs re-recorded against every earlier
+                    // job's records (a key's two records agree only on equal body digests).
+                    let (s0, u0) = (lib.stats, lib.unstable.len());
+                    for &i in &fwp {
+                        lib = pool1.install(|| record_into(lib, o.groups[i]));
+                    }
+                    let st = lib.stats;
+                    println!(
+                        "KC {block} PIECE XREC: {} full calls re-recorded under the earlier jobs' library: {} new keys, {} agreed with an earlier record, {} refused | unstable {} new, {} in all",
+                        st.calls - s0.calls,
+                        st.recorded - s0.recorded,
+                        st.agreed - s0.agreed,
+                        st.refused - s0.refused,
+                        lib.unstable.len() - u0,
+                        lib.unstable.len()
+                    );
+                    for u in lib.unstable.iter().skip(u0).take(3) {
+                        println!("KC {block} PIECE XREC UNSTABLE {}", &u[..u.len().min(400)]);
+                    }
+                    piece_carry = Some(lib);
+                }
             }
             if !do_eval || out.items.is_empty() {
                 continue;
@@ -2284,6 +2760,36 @@ fn kcreplay() {
             println!(
                 "KC {block} {sample}: EVAL K+C replayed items, 1 thread best of {reps}: {best_e:.2} ms | reference: EQUAL {eq} / DIFFER {df} tables"
             );
+            // fpwexp E-b: the hybrid layout on the proof's own points and cuts.
+            #[cfg(feature = "canon-tiers")]
+            if std::env::var("KC_HYBRID").is_ok_and(|v| v == "1") && o.of == PartsOf::Closed {
+                let widths: Vec<usize> = (0..NUM_CHIPS).map(|c| mask[c].len()).collect();
+                fpwexp::hybrid(
+                    *block,
+                    elf,
+                    proof,
+                    &o.plan,
+                    o.table,
+                    &o.classes,
+                    &o.flats,
+                    &o.parts,
+                    &out.items,
+                    &out.gitems,
+                    &ftmpls,
+                    &freds,
+                    &romv,
+                    &widths,
+                    &pool1,
+                    &pool,
+                    reps,
+                );
+            }
         }
     }
 }
+
+/// fpwexp: the F / W / P census export and the hybrid layout on real points and cuts (it reads
+/// the walk's units, a `canon-tiers` field).
+#[cfg(feature = "canon-tiers")]
+#[path = "sched2_fpwexp.rs"]
+mod fpwexp;

@@ -7,8 +7,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::open::{
-    BlockValues, CapCells, CapMode, JointLeaf, QueryOpening, RootLanes, TreeAuth, words,
+    BlockValues, CapCells, CapMode, JointLeaf, QueryOpening, RootLanes, Siblings, TreeAuth, words,
 };
+use crate::piece::{OutExt, OutFelt, PieceKey, Ports};
 use crate::tr::Transcript;
 use crate::{Code, ConstUse, KcBuild};
 
@@ -144,36 +145,56 @@ pub fn emit_shift_weight<B: KcBuild>(
         b.leave("emit_shift_weight");
         return weight;
     };
-    let prepared: Vec<(B::Ext, B::Ext)> = alphas[first..]
-        .iter()
-        .map(|&alpha| {
-            let low = b.esub(one, alpha);
-            let slope = b.esub(alpha, low);
-            (low, slope)
-        })
-        .collect();
+    // A piece: its ports are the challenges from the first bound on, the weight, `1` and each
+    // claim's scale and point; its key the claims' bounds and point lengths.
+    let mut words = vec![alphas.len() as u64, first as u64, shift.len() as u64];
+    let mut ports = Ports::<B>::new();
+    ports.ext_run(&alphas[first..]);
+    ports.ext_run(&[weight, one]);
     for (scale, point, bound) in shift {
         assert_eq!(
             point.len(),
             alphas.len() - bound,
             "a shift claim's point has the successor's variables"
         );
-        let mut eq: Option<B::Ext> = None;
-        for (i, y) in point.iter().enumerate() {
-            let (low, slope) = prepared[bound - first + i];
-            let y = b.felt_ext(*y);
-            let factor = b.emul_add(slope, y, low);
-            eq = Some(match eq {
-                None => factor,
-                Some(acc) => b.emul(acc, factor),
-            });
-        }
-        let eq = match eq {
-            Some(v) => v,
-            None => panic!("a shift claim has a variable"),
-        };
-        weight = b.emul_add(*scale, eq, weight);
+        words.extend([*bound as u64, point.len() as u64]);
+        ports.ext_run(&[*scale]);
+        ports.felt_run(point);
     }
+    let key = PieceKey {
+        label: "emit_shift_weight",
+        words,
+        lits: Vec::new(),
+        elits: Vec::new(),
+    };
+    let OutExt(weight) = b.piece(&key, &ports, |b, _| {
+        let prepared: Vec<(B::Ext, B::Ext)> = alphas[first..]
+            .iter()
+            .map(|&alpha| {
+                let low = b.esub(one, alpha);
+                let slope = b.esub(alpha, low);
+                (low, slope)
+            })
+            .collect();
+        for (scale, point, bound) in shift {
+            let mut eq: Option<B::Ext> = None;
+            for (i, y) in point.iter().enumerate() {
+                let (low, slope) = prepared[bound - first + i];
+                let y = b.felt_ext(*y);
+                let factor = b.emul_add(slope, y, low);
+                eq = Some(match eq {
+                    None => factor,
+                    Some(acc) => b.emul(acc, factor),
+                });
+            }
+            let eq = match eq {
+                Some(v) => v,
+                None => panic!("a shift claim has a variable"),
+            };
+            weight = b.emul_add(*scale, eq, weight);
+        }
+        OutExt(weight)
+    });
     b.leave("emit_shift_weight");
     weight
 }
@@ -203,6 +224,11 @@ pub enum Step {
         tree: usize,
     },
     Fold {
+        round: usize,
+        query: usize,
+    },
+    /// A query's body is done (its fold compared or handed on).
+    QueryEnd {
         round: usize,
         query: usize,
     },
@@ -443,25 +469,37 @@ pub fn folded_block<B: KcBuild>(
 pub fn emit_power_coefficients<B: KcBuild>(b: &mut B, values: &[B::Ext], n: usize) -> Vec<B::Ext> {
     b.enter("emit_power_coefficients");
     assert_eq!(values.len(), 1usize << n, "2^{n} hypercube values");
-    let mut c: Vec<B::Ext> = values.to_vec();
-    for bit in 0..n {
-        for i in 0..c.len() {
-            if i & (1 << bit) != 0 {
-                c[i] = b.esub(c[i], c[i ^ (1 << bit)]);
+    // A piece: its ports are the values; it hands back the coefficients by power.
+    let key = PieceKey {
+        label: "emit_power_coefficients",
+        words: vec![n as u64],
+        lits: Vec::new(),
+        elits: Vec::new(),
+    };
+    let mut ports = Ports::<B>::new();
+    ports.ext_run(values);
+    let by_power: Vec<OutExt<B::Ext>> = b.piece(&key, &ports, |b, _| {
+        let mut c: Vec<B::Ext> = values.to_vec();
+        for bit in 0..n {
+            for i in 0..c.len() {
+                if i & (1 << bit) != 0 {
+                    c[i] = b.esub(c[i], c[i ^ (1 << bit)]);
+                }
             }
         }
-    }
-    let mut by_power = c.clone();
-    for (i, coefficient) in c.into_iter().enumerate() {
-        let e = if n == 0 {
-            0
-        } else {
-            i.reverse_bits() >> (usize::BITS as usize - n)
-        };
-        by_power[e] = coefficient;
-    }
+        let mut by_power = c.clone();
+        for (i, coefficient) in c.into_iter().enumerate() {
+            let e = if n == 0 {
+                0
+            } else {
+                i.reverse_bits() >> (usize::BITS as usize - n)
+            };
+            by_power[e] = coefficient;
+        }
+        by_power.into_iter().map(OutExt).collect()
+    });
     b.leave("emit_power_coefficients");
-    by_power
+    by_power.into_iter().map(|OutExt(e)| e).collect()
 }
 
 /// `Σ_i coeffs[i]·α^i`, coefficients low to high: one `MulAdd` each (Horner).
@@ -531,40 +569,132 @@ fn open_and_fold<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
         Vec::new()
     };
     let prepared = crate::fold::prepare_lean_alphas(b, alphas);
+    let key = query_body_key(plan, r, joint, eqs.len(), alphas.len());
+    let mut ports = Ports::<B>::new();
     for (q, bits) in queries.into_iter().enumerate() {
         let walk: &[B::Bit] = if rp.reversed_walk { &walks[q] } else { &bits };
         let blocks = &round.current[q * trees..(q + 1) * trees];
+        // The query body: every tree's opening, the block folded. A piece: its ports are the
+        // bits, each tree's block, path and authentication, the eqs and the prepared alphas.
+        ports.clear();
+        ports.bit_run(&bits);
         for (p, current) in blocks.iter().enumerate() {
-            probe.step(
-                b,
-                Step::Opening {
-                    round: r,
-                    query: q,
-                    tree: p,
-                },
-            );
-            match &plan.joint {
-                Some(leaf) if joint => current_trees[p].verify_joint_opening(
-                    b,
-                    current.values,
-                    leaf,
-                    walk,
-                    current.siblings,
-                ),
-                _ => current_trees[p].verify_opening(
-                    b,
-                    current.values,
-                    walk,
-                    current.siblings,
-                    plan.ext_degree,
-                ),
+            match current.values {
+                BlockValues::Base(v) => {
+                    ports.tag(0);
+                    ports.felt_run(v);
+                }
+                BlockValues::Ext(v) => {
+                    ports.tag(1);
+                    ports.ext_run(v);
+                }
             }
+            let Siblings::Child(sib) = current.siblings;
+            ports.digest_run(sib);
+            current_trees[p].put_ports(&mut ports);
         }
-        probe.step(b, Step::Fold { round: r, query: q });
-        let block = folded_block(b, blocks, eqs);
-        let folded = fold_at(b, &block, &bits, consts, plan.one, &prepared);
+        ports.ext_run(eqs);
+        ports.ext_run(&prepared.0);
+        ports.felt_run(&[prepared.1]);
+        let OutExt(folded) = b.piece(&key, &ports, |b, _| {
+            for (p, current) in blocks.iter().enumerate() {
+                probe.step(
+                    b,
+                    Step::Opening {
+                        round: r,
+                        query: q,
+                        tree: p,
+                    },
+                );
+                match &plan.joint {
+                    Some(leaf) if joint => current_trees[p].verify_joint_opening(
+                        b,
+                        current.values,
+                        leaf,
+                        walk,
+                        current.siblings,
+                    ),
+                    _ => current_trees[p].verify_opening(
+                        b,
+                        current.values,
+                        walk,
+                        current.siblings,
+                        plan.ext_degree,
+                    ),
+                }
+            }
+            probe.step(b, Step::Fold { round: r, query: q });
+            let block = folded_block(b, blocks, eqs);
+            OutExt(fold_at(b, &block, &bits, consts, plan.one, &prepared))
+        });
         each(b, bits, folded);
+        probe.step(b, Step::QueryEnd { round: r, query: q });
     }
+}
+
+/// Round `r`'s query-body key: every plan field the body reads (the round's walk, the trees'
+/// count and cap, the joint leaf, the leaf hashing, the eq and alpha counts) and its pooled
+/// constants (fold factors and strides, `1`).
+fn query_body_key<L: Copy, E>(
+    plan: &ChainPlan<L>,
+    r: usize,
+    joint: bool,
+    eqs: usize,
+    alphas: usize,
+) -> PieceKey<L, E> {
+    let rp = &plan.rounds[r];
+    let consts = &plan.consts[r];
+    let mut words = vec![
+        r as u64,
+        rp.k as u64,
+        rp.depth as u64,
+        rp.trees as u64,
+        rp.cap as u64,
+        u64::from(rp.reversed_walk),
+        plan.ext_degree as u64,
+        plan.cap_mode as u64,
+        eqs as u64,
+        alphas as u64,
+        consts.fold_factors.len() as u64,
+        consts.fold_strides.len() as u64,
+    ];
+    match &plan.joint {
+        Some(leaf) if joint => {
+            words.extend([1, leaf.blocks as u64, leaf.per_block as u64]);
+            words.extend(leaf.midstate.iter().map(|&w| u64::from(w)));
+        }
+        _ => words.push(0),
+    }
+    let lits = consts
+        .fold_factors
+        .iter()
+        .chain(&consts.fold_strides)
+        .copied()
+        .chain(core::iter::once(plan.one))
+        .collect();
+    PieceKey {
+        label: "query_body",
+        words,
+        lits,
+        elits: Vec::new(),
+    }
+}
+
+/// Round `r`'s final-polynomial query key: the query body's (no joint leaf, no eqs) with the
+/// coefficient count and the point factors.
+fn final_query_key<L: Copy, E>(
+    plan: &ChainPlan<L>,
+    r: usize,
+    alphas: usize,
+    coefficients: usize,
+) -> PieceKey<L, E> {
+    let mut key = query_body_key(plan, r, false, 0, alphas);
+    key.label = "final_query";
+    let consts = &plan.consts[r];
+    key.words
+        .extend([coefficients as u64, consts.point_factors.len() as u64]);
+    key.lits.extend(consts.point_factors.iter().copied());
+    key
 }
 
 /// `whir_round::verify`: every query drawn, then every opening checked and folded onto the final
@@ -688,23 +818,59 @@ pub fn emit_shift_claims<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     probe.shift_claims(r, folds.len(), depth, n_next, plan.chain_vars);
     let gamma = t.sample_ext(b);
     probe.ext(gamma);
-    let mut power = gamma;
-    for (j, (bits, value)) in folds.iter().enumerate() {
-        if j > 0 {
-            power = b.emul(power, gamma);
-        }
-        let y = crate::b3::pow_bits(b, bits, consts.point_factors.iter().copied(), plan.one);
-        let mut point = Vec::with_capacity(n_next);
-        point.push(y);
-        for i in 1..n_next {
-            let squared = b.mul(point[i - 1], point[i - 1]);
-            point.push(squared);
-        }
-        claim = b.emul_add(power, *value, claim);
-        shift.push((power, point, bound));
+    // A piece after the draw: its ports are `γ`, the claim, each query's bits and folded value;
+    // its key the depth, the successor's variables, the query count and the point factors (with
+    // `1`). It hands back the claim and each query's `(γ^{j+1}, point)`. (The draw stays outside:
+    // the chain's transcript after the queries' draws holds more than its squeezed state, so a
+    // draw inside reads cells the state does not carry, and a resumed transcript draws from a
+    // carried buffer, which emits differently.)
+    let key = PieceKey {
+        label: "emit_shift_claims",
+        words: vec![depth as u64, n_next as u64, folds.len() as u64],
+        lits: consts
+            .point_factors
+            .iter()
+            .copied()
+            .chain(core::iter::once(plan.one))
+            .collect(),
+        elits: Vec::new(),
+    };
+    let mut ports = Ports::<B>::new();
+    ports.ext_run(&[gamma, claim]);
+    for (bits, _) in folds {
+        ports.bit_run(bits);
     }
+    let values: Vec<B::Ext> = folds.iter().map(|(_, v)| *v).collect();
+    ports.ext_run(&values);
+    type Claims<E, F> = (OutExt<E>, Vec<(OutExt<E>, Vec<OutFelt<F>>)>);
+    let (OutExt(out), claims): Claims<B::Ext, B::Felt> = b.piece(&key, &ports, |b, _| {
+        let mut power = gamma;
+        let mut claims = Vec::with_capacity(folds.len());
+        for (j, (bits, value)) in folds.iter().enumerate() {
+            if j > 0 {
+                power = b.emul(power, gamma);
+            }
+            let y = crate::b3::pow_bits(b, bits, consts.point_factors.iter().copied(), plan.one);
+            let mut point = Vec::with_capacity(n_next);
+            point.push(y);
+            for i in 1..n_next {
+                let squared = b.mul(point[i - 1], point[i - 1]);
+                point.push(squared);
+            }
+            claim = b.emul_add(power, *value, claim);
+            claims.push((OutExt(power), point.into_iter().map(OutFelt).collect()));
+        }
+        (OutExt(claim), claims)
+    });
+    shift.extend(claims.into_iter().map(|(OutExt(power), point)| {
+        (
+            power,
+            point.into_iter().map(|OutFelt(y)| y).collect(),
+            bound,
+        )
+    }));
     b.leave("emit_shift_claims");
-    claim
+    out
 }
 
 /// The final-polynomial round's queries: per query the current tree's opening and its block's
@@ -738,24 +904,55 @@ pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     queries.iter().for_each(|bits| probe.index(bits));
     let prepared = crate::fold::prepare_lean_alphas(b, alphas);
     let coefficients = emit_power_coefficients(b, round.final_poly, rem);
+    // Each query a piece: its ports are the bits, the tree's block, path and authentication, the
+    // prepared alphas and the coefficients; its key the round's walk and constants.
+    let key = final_query_key(plan, r, alphas.len(), coefficients.len());
+    let mut ports = Ports::<B>::new();
     for (q, bits) in queries.iter().enumerate() {
         let current = &round.current[q];
-        probe.step(
-            b,
-            Step::Opening {
-                round: r,
-                query: q,
-                tree: 0,
-            },
-        );
-        current_trees[0].verify_opening(b, current.values, bits, current.siblings, plan.ext_degree);
-        probe.step(b, Step::Fold { round: r, query: q });
-        let block = block_ext(b, current.values);
-        let folded = fold_at(b, &block, bits, consts, plan.one, &prepared);
-        let y = crate::b3::pow_bits(b, bits, consts.point_factors.iter().copied(), plan.one);
-        let y = b.felt_ext(y);
-        let encoding = horner_ext(b, y, &coefficients);
-        b.assert_eq_ext(folded, encoding);
+        ports.clear();
+        ports.bit_run(bits);
+        match current.values {
+            BlockValues::Base(v) => {
+                ports.tag(0);
+                ports.felt_run(v);
+            }
+            BlockValues::Ext(v) => {
+                ports.tag(1);
+                ports.ext_run(v);
+            }
+        }
+        let Siblings::Child(sib) = current.siblings;
+        ports.digest_run(sib);
+        current_trees[0].put_ports(&mut ports);
+        ports.ext_run(&prepared.0);
+        ports.felt_run(&[prepared.1]);
+        ports.ext_run(&coefficients);
+        b.piece(&key, &ports, |b, _| {
+            probe.step(
+                b,
+                Step::Opening {
+                    round: r,
+                    query: q,
+                    tree: 0,
+                },
+            );
+            current_trees[0].verify_opening(
+                b,
+                current.values,
+                bits,
+                current.siblings,
+                plan.ext_degree,
+            );
+            probe.step(b, Step::Fold { round: r, query: q });
+            let block = block_ext(b, current.values);
+            let folded = fold_at(b, &block, bits, consts, plan.one, &prepared);
+            let y = crate::b3::pow_bits(b, bits, consts.point_factors.iter().copied(), plan.one);
+            let y = b.felt_ext(y);
+            let encoding = horner_ext(b, y, &coefficients);
+            b.assert_eq_ext(folded, encoding);
+        });
+        probe.step(b, Step::QueryEnd { round: r, query: q });
     }
     b.leave("emit_final_poly_phase");
 }

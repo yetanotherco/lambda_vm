@@ -506,6 +506,24 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Layout v3's cuts, made beside the emission ([`super::designb_host::with_v3_cuts`]).
+#[cfg(feature = "parallel")]
+type CutsRx = std::sync::mpsc::Receiver<Result<super::designb_host::V3Cuts, String>>;
+
+#[cfg(feature = "parallel")]
+std::thread_local! {
+    /// Layout v3: where the next parallel compile on this thread receives the cuts it pages level 1
+    /// by (beside the census marks; [`super::designb_host::V3Cuts`]).
+    static PAGED_CUTS: std::cell::RefCell<Option<CutsRx>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Layout v3: the next [`compile_parallel_beside`] on this thread pages level 1 by the cuts `rx`
+/// delivers (none: `None`, its old cuts dropped).
+#[cfg(all(feature = "parallel", feature = "designb-v3"))]
+pub(crate) fn set_paged_cuts(rx: Option<CutsRx>) {
+    PAGED_CUTS.with(|p| *p.borrow_mut() = rx);
+}
+
 std::thread_local! {
     static SPLIT_NOTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -536,10 +554,16 @@ mod paging {
         _: &[Instr],
         _: &Marks,
         _: u64,
+        _: Option<super::super::designb_host::V3Cuts>,
     ) -> Result<(Vec<Vec<u32>>, Vec<(usize, usize)>, Vec<[u32; NUM_CHIPS]>), String> {
         Err("level-1 paging is off under blake2b-320".into())
     }
-    pub(super) fn order_fast(_: &[Instr], _: &Marks, _: u64) -> Result<Vec<Vec<u32>>, String> {
+    pub(super) fn order_fast(
+        _: &[Instr],
+        _: &Marks,
+        _: u64,
+        _: Option<super::super::designb_host::V3Cuts>,
+    ) -> Result<Vec<Vec<u32>>, String> {
         Err("level-1 paging is off under blake2b-320".into())
     }
     pub(super) fn inverse(_: &[Vec<u32>]) -> Vec<Vec<u32>> {
@@ -755,6 +779,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
     drop(read_counts);
     let multiplicities = t.elapsed().as_secs_f64();
     let paged_marks = PAGED_JOIN.with(|p| p.borrow_mut().take());
+    let paged_cuts = PAGED_CUTS.with(|p| p.borrow_mut().take());
     let note = SPLIT_NOTE.with(|n| n.replace(false));
     let (groups, beside, page) = std::thread::scope(|scope| {
         let instrs = &instrs;
@@ -763,7 +788,16 @@ pub(crate) fn compile_parallel_beside<T: Send>(
         let (paged_marks, pre) = match paged_marks {
             Some(marks) => {
                 let t = std::time::Instant::now();
-                match paging::order_fast_full(instrs, &marks, num_addrs) {
+                // Layout v3: the cuts made beside the emission (waited for here).
+                let cuts = match paged_cuts.map(|rx| rx.recv()) {
+                    Some(Ok(Ok(cuts))) => Some(cuts),
+                    Some(Ok(Err(e))) => {
+                        eprintln!("PAGED L1 V3: no cuts ({e})");
+                        None
+                    }
+                    _ => None,
+                };
+                match paging::order_fast_full(instrs, &marks, num_addrs, cuts) {
                     Ok(made) => {
                         eprintln!(
                             "PAGED L1: schedule + order {:.3}s before the row pass",
@@ -815,7 +849,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
         let order_job = paged_marks.map(|marks| {
             scope.spawn(move || {
                 let t = std::time::Instant::now();
-                let order = paging::order_fast(instrs, &marks, num_addrs);
+                let order = paging::order_fast(instrs, &marks, num_addrs, None);
                 (order, t.elapsed().as_secs_f64())
             })
         });
