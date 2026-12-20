@@ -74,11 +74,31 @@ pub fn weight_at_rows(layout: &StackedLayout, poly: usize, group_of: &[usize]) -
     }
 
     // The prefix tree: per depth one `1 − at_j`, per formed parent two rows.
+    #[cfg(not(feature = "blake2b-320"))]
     let tree_rows: usize = weight_tree_parents(layout, &columns)
         .iter()
         .skip(1)
         .map(|parents| 1 + 2 * parents.len())
         .sum();
+    // 160 bits ([`emit_weight_per_bit`]): the per-bit form, one shared `1 − at_j` per position any column reads as a zero
+    // bit, then `max(p, 1)` rows per column (its `p − 1` products and its fold).
+    #[cfg(feature = "blake2b-320")]
+    let tree_rows: usize = {
+        let mut reads_a_zero = vec![false; layout.n_stack()];
+        for &column in &columns {
+            for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
+                if !bit {
+                    reads_a_zero[position] = true;
+                }
+            }
+        }
+        let shared_subs = reads_a_zero.iter().filter(|seen| **seen).count();
+        let products: usize = columns
+            .iter()
+            .map(|&column| prefix_len(layout, column).max(1) - 1)
+            .sum();
+        shared_subs + products
+    };
 
     let mut seen_groups: Vec<usize> = Vec::new();
     let mut group_rows = 0;
@@ -151,6 +171,10 @@ pub fn emit_weight_at(
         "one claim per column of the layout"
     );
     let plan = weight_plan(layout, poly, |column| claims[column].point);
+    #[cfg(feature = "blake2b-320")]
+    if let Some(plan) = &plan {
+        return emit_weight_per_bit(b, layout, plan, claims, at);
+    }
     kc_body::stacked::emit_weight_at(b, plan.as_ref(), claims, at)
 }
 
@@ -341,6 +365,71 @@ fn weight_plan_by<K: PartialEq>(
         parents: weight_tree_parents(layout, &columns),
         groups,
     })
+}
+
+/// The 160-bit suite's form of [`kc_body::stacked::emit_weight_at`]: every column's corner indicator
+/// as the product over its prefix bits, with each shared `1 − at_j` emitted up front in position
+/// order, so a column's body is its `p − 1` products and its fold. Same field value as the prefix
+/// tree; more rows, but the 160-bit level-1 packing is cheaper.
+#[cfg(feature = "blake2b-320")]
+fn emit_weight_per_bit(
+    b: &mut LfmBuilder,
+    layout: &StackedLayout,
+    plan: &kc_body::stacked::WeightPlan,
+    claims: &[ColumnClaim<'_>],
+    at: &[Ext],
+) -> Ext {
+    use super::builder::census_hook::Scope;
+    let _cs = Scope::new("emit_weight_at");
+    let placements = layout.placements();
+    let one = b.ext_const(&FEE::one());
+    let mut reads_a_zero = vec![false; at.len()];
+    for &(column, _, _) in plan.groups.iter().flat_map(|group| &group.members) {
+        for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
+            reads_a_zero[position] |= !bit;
+        }
+    }
+    let mut not_at: Vec<Option<Ext>> = vec![None; at.len()];
+    for (position, slot) in not_at.iter_mut().enumerate() {
+        if reads_a_zero[position] {
+            let _s = Scope::new("weight_not_at");
+            *slot = Some(b.esub(one, at[position]));
+        }
+    }
+    let mut total: Option<Ext> = None;
+    for group in &plan.groups {
+        let _s = Scope::new("weight_group");
+        let eq_low = emit_eq_eval(b, claims[group.leader].point, &at[group.prefix..]);
+        let mut inner: Option<Ext> = None;
+        for &(column, _, _) in &group.members {
+            let _s = Scope::new("weight_column");
+            let mut indicator: Option<Ext> = None;
+            for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
+                let factor = if *bit {
+                    at[position]
+                } else {
+                    not_at[position].expect("a zero bit's complement is formed up front")
+                };
+                indicator = Some(match indicator {
+                    None => factor,
+                    Some(acc) => b.emul(acc, factor),
+                });
+            }
+            // A column filling the whole stack has an empty indicator: the interned `1`.
+            let indicator = indicator.unwrap_or(one);
+            let weight = claims[column].weight;
+            inner = Some(match inner {
+                None => b.emul(indicator, weight),
+                Some(acc) => b.emul_add(indicator, weight, acc),
+            });
+        }
+        let inner = inner.expect("a group holds at least one column");
+        total = Some(match total {
+            None => b.emul(eq_low, inner),
+            Some(acc) => b.emul_add(eq_low, inner, acc),
+        });
+    }
+    total.expect("a non-empty polynomial has at least one group")
 }
 
 /// How many high variables of the stack a column's prefix selects.

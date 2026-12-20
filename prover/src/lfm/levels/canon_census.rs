@@ -843,6 +843,16 @@ fn refusal(
     None
 }
 
+/// The compression the census chains are built at: 4 (the 128 census), 3 under `blake2b-320`
+/// (the 160 build's proofs); `CANON_COMPRESSION=<n>` overrides.
+fn census_compression() -> ProofCompression {
+    match std::env::var("CANON_COMPRESSION") {
+        Ok(v) => v.parse().expect("CANON_COMPRESSION"),
+        Err(_) if cfg!(feature = "blake2b-320") => ProofCompression::Three,
+        Err(_) => ProofCompression::Four,
+    }
+}
+
 /// One block's chain under one arm, from level 1's rows. `refs` holds the first block's rows per
 /// level (filled by the first block's canon arm). `nat`: the natural arm's chain, the boundary
 /// the canonical tiers keep under `CANON3`.
@@ -856,7 +866,7 @@ fn chain(
     nat: Option<&Arm>,
     max_level: usize,
 ) -> Arm {
-    let compression = ProofCompression::Four;
+    let compression = census_compression();
     let (stop, last) = (compression.stop(), compression.last());
     let mut out = Arm {
         shapes: BTreeMap::new(),
@@ -1958,7 +1968,6 @@ fn designb_host_l2l3() {
 /// Block side (`CANON_FILES`): the canonical chain of each block (`CANON3` rules) and its leg
 /// programs scheduled against the ROM; a leaf body not in it is a miss (printed by label, then
 /// dropped, so the ROM stays the release one).
-#[cfg(not(feature = "blake2b-320"))]
 #[test]
 #[ignore = "Design B L2 / L3 leaf ROM: emits hundreds of legs (minutes, ~GBs)"]
 fn designb_l2_leaf_rom() {
@@ -1985,7 +1994,7 @@ fn designb_l2_leaf_rom() {
     };
     let mask = mult_mask();
     let rom: Rom = Mutex::new(HashMap::new());
-    let compression = ProofCompression::Four;
+    let compression = census_compression();
     let (stop, last) = (compression.stop(), compression.last());
     // The tier reference: its chain fills the per-level reference rows.
     let ref_path = std::env::var("ROM_REF").expect("ROM_REF");
@@ -2034,7 +2043,7 @@ fn designb_l2_leaf_rom() {
         let t = |c: usize| (rows.real[c] as f64 * s).ceil() as usize;
         crate::lfm::b3l_tables::B3lShape::of_rows_with_tail(
             t(chip::B3L),
-            0,
+            t(chip::B2L),
             t(chip::MUX),
             t(chip::CAP),
             t(chip::CAP_READ),
@@ -2042,15 +2051,16 @@ fn designb_l2_leaf_rom() {
             rows.lean_tail,
         )
     };
-    let full = *natural_build
-        .artifacts
-        .b3l
-        .rounds
-        .iter()
-        .max()
-        .expect("round chunks");
+    // The round family the grid varies: BLAKE3's, or BLAKE2b's under a BLAKE2b hash (the 160
+    // build's levels hash with BLAKE2b only: no BLAKE3 rounds).
+    let b2 = natural_build.artifacts.b3l.rounds.is_empty();
+    let ref_rounds = if b2 {
+        natural_build.artifacts.b3l.b2l_rounds().to_vec()
+    } else {
+        natural_build.artifacts.b3l.rounds.clone()
+    };
+    let full = *ref_rounds.iter().max().expect("round chunks");
     let full_log = full.trailing_zeros();
-    let ref_rounds = natural_build.artifacts.b3l.rounds.clone();
     let n0 = ref_rounds.iter().filter(|&&r| r == full).count();
     // The release grid: the up-front ladder's rungs to 8x (CANON3_TOTAL's rungs past it are a
     // block side matter: a grid point at 2^24 x the reference is no release leg).
@@ -2134,6 +2144,18 @@ fn designb_l2_leaf_rom() {
     // The chain and table-term shapes the grid emits (census notes), to name what a block's missed
     // body needs.
     let grid_notes: Mutex<std::collections::BTreeSet<String>> = Mutex::new(Default::default());
+    // `LEAFROM_ROM_IN=<file>`: the grid's ROM from an earlier run's `LEAFROM_ROM_OUT` (the grid is
+    // skipped; the hash sweeps below still run on top of it).
+    let rom_in = std::env::var("LEAFROM_ROM_IN").ok();
+    if let Some(path) = &rom_in {
+        *rom.lock().unwrap() =
+            crate::lfm::designb_host::tests::load_rom(path).expect("the grid ROM");
+        println!(
+            "LEAFROM grid ROM read from {path}: {} bodies",
+            rom.lock().unwrap().len()
+        );
+    }
+    let points: Vec<Point> = if rom_in.is_some() { Vec::new() } else { points };
     let keep_notes = || {
         let n = crate::lfm::designb_host::last_notes();
         grid_notes.lock().unwrap().extend(
@@ -2162,11 +2184,13 @@ fn designb_l2_leaf_rom() {
                     let p1 = CanonPlan {
                         real: rows.real.to_vec(),
                         lfm,
-                        rounds: Some(r.clone()),
+                        rounds: (!b2).then(|| r.clone()),
                         heads: Some(ts.heads.clone()),
                         muxes: Some(ts.muxes.clone()),
                         caps: Some(ts.caps.clone()),
                         cap_reads: Some(ts.cap_reads.clone()),
+                        b2l_rounds: b2.then(|| r.clone()),
+                        b2l_heads: b2.then(|| ts.b2l_heads().to_vec()),
                         sizes: None,
                     };
                     let (b1, child) = {
@@ -2237,9 +2261,60 @@ fn designb_l2_leaf_rom() {
             });
         }
     });
+    if let (Ok(path), None) = (std::env::var("LEAFROM_ROM_OUT"), &rom_in) {
+        let r = rom.lock().unwrap();
+        let (_, order) = crate::lfm::designb_host::tests::rom_digest(&r);
+        crate::lfm::designb_host::tests::save_rom(&path, &r, &order);
+        println!("LEAFROM grid ROM written to {path}: {} bodies", order.len());
+    }
     // Every BLAKE3 block a leg compresses (its length and flags are the row's immediates): chains
     // of every length to three blocks, with and without the reversed digest, under the leg builder.
-    if std::env::var("ROM_B3").map_or(true, |v| v != "0") {
+    // Under a BLAKE2b hash the same for its transcript squeeze (`blake2b_bytes`, the node-width
+    // output, 128-byte blocks: lengths to three blocks).
+    if b2 && std::env::var("ROM_B3").map_or(true, |v| v != "0") {
+        // `ROM_B2_MAX` / `ROM_B2_STEP`: the lengths swept (default every length to three blocks).
+        let max: usize = std::env::var("ROM_B2_MAX").map_or(384, |v| v.parse().expect("max"));
+        let step: usize = std::env::var("ROM_B2_STEP").map_or(1, |v| v.parse().expect("step"));
+        let t_b2 = std::time::Instant::now();
+        let lens: Vec<usize> = (1..=max).filter(|l| *l <= 384 || l % step == 0).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&len) = lens.get(i / 2) else {
+                            break;
+                        };
+                        let rev = i % 2 == 1;
+                        let (instrs, marks, _) =
+                            marked(|| -> Result<Vec<crate::lfm::instr::Instr>, String> {
+                                let mut b = crate::lfm::wlfm_leg::wlfm_leg_builder();
+                                let n = crate::lfm::keccak_host::num_stream_halves(len) as u32;
+                                let arena = b.declare_arena(n);
+                                let stream: Vec<_> =
+                                    (0..n).map(|i| b.hint_felt(arena, i)).collect();
+                                let _ = crate::lfm::edsl::blake2b_bytes(
+                                    &mut b,
+                                    crate::lfm::edsl::B2_OUTLEN,
+                                    &stream,
+                                    len,
+                                    rev,
+                                );
+                                Ok(b.finish().instrs)
+                            });
+                        schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
+                            .unwrap_or_else(|e| panic!("BLAKE2b len {len}: {e}"));
+                    }
+                });
+            }
+        });
+        println!(
+            "LEAFROM BLAKE2b sweep: lengths to {max} (step {step} past 384) in {:.1}s",
+            t_b2.elapsed().as_secs_f64()
+        );
+    }
+    if !b2 && std::env::var("ROM_B3").map_or(true, |v| v != "0") {
         for len in 1..=192usize {
             for rev in [false, true] {
                 let (instrs, marks, _) =

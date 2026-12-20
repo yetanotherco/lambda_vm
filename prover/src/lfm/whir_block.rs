@@ -3470,7 +3470,7 @@ impl WhirBlockPlan {
     /// Design B verifier, the schedule's stand-in ([`super::designb_host::verify`]): level 1's
     /// instructions as the prover's paged compile receives them (the closed block's walk, census
     /// marks on), its address count and the census marks. Not compiled: no row, no page order.
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[cfg(feature = "parallel")]
     pub(crate) fn closed_block_source_marked(
         &self,
     ) -> Result<
@@ -3999,7 +3999,7 @@ fn finish_leaf(b: LfmBuilder, clock: Clock) -> Result<LfmProgram, String> {
     finish_leaf_program(b, clock, true)
 }
 
-#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[cfg(feature = "parallel")]
 std::thread_local! {
     /// PoC (two cards): a leaf compiled under the census keeps emission order and hands its
     /// census marks to [`LEAF_CENSUS`] (the caller pages it beside the execution).
@@ -4022,7 +4022,7 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
     // PoC (design B piece 5 on two cards): a caller that turned the census on gets the leaf
     // paged as the one-card level 1 is: the order from this walk's scopes beside the parallel
     // compile's row pass, the join in that order, the order kept for the records gather.
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[cfg(feature = "parallel")]
     let program = {
         use super::builder::census_hook as hook;
         #[cfg(test)]
@@ -4046,7 +4046,7 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
             compile(source)
         }
     };
-    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
+    #[cfg(not(feature = "parallel"))]
     let program = compile(source);
     let compiled = t.elapsed().as_secs_f64();
     clock.mark("leaf-compile-done");
@@ -14042,7 +14042,9 @@ pub mod lean_plan;
 pub(crate) mod kc;
 
 #[cfg(test)]
-#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
+// PoC: built under blake2b-320 too, for the release ROM's synthetic statements (its 32-byte-node
+// tests are not run at 160).
+#[cfg_attr(feature = "blake2b-320", allow(dead_code, unused_imports))]
 #[path = "whir_block_words_tests.rs"]
 pub(crate) mod words_tests;
 

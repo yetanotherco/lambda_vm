@@ -668,8 +668,15 @@ pub fn blake2b_bytes(
         *last = bits_to_felt(b, &bits);
     }
     let blocks = len_bytes.div_ceil(super::blake2b_lean::BLOCK_BYTES).max(1);
-    let mut halves = Vec::with_capacity(blocks);
+    // Design B (160 ROM): block by block, each block's eight packs then its compression under one
+    // census scope, so a long absorb is a run of one body. The byte count is a fresh constant row
+    // read in the data-counter mode (a value slot, not an immediate that differs per position and
+    // per length), in every program: the level-1 (uniform literals) and the legs alike, so that
+    // body depends neither on the block's position nor on the absorb's length.
+    let mut cv = super::builder::B2Cv::Iv;
+    let mut out = None;
     for block in 0..blocks {
+        let _s = super::builder::census_hook::Scope::new("b2_block");
         let mut word = |w: usize| {
             let lane = |l: usize| {
                 let g = 32 * block + 4 * w + l;
@@ -678,12 +685,29 @@ pub fn blake2b_bytes(
             b.pack_word([lane(0), lane(1), lane(2), lane(3)])
         };
         let ws: [Cell; 8] = core::array::from_fn(&mut word);
-        halves.push([
+        let halves = [
             B2Half::Lanes([ws[0], ws[1], ws[2], ws[3]]),
             B2Half::Lanes([ws[4], ws[5], ws[6], ws[7]]),
-        ]);
+        ];
+        let last = block + 1 == blocks;
+        let t = len_bytes.min(super::blake2b_lean::BLOCK_BYTES * (block + 1)) as u64;
+        let count = super::builder::B2Count::Word {
+            base: b.felt_fresh(FE::from(t)).as_cell(),
+            delta: 0,
+        };
+        let o = b.b2_compress_at(
+            outlen,
+            cv,
+            halves,
+            count,
+            last,
+            last && outlen == 40,
+            last && want_rev,
+        );
+        cv = super::builder::B2Cv::Words(o.words);
+        out = Some(o);
     }
-    blake2b_chain(b, outlen, &halves, len_bytes, want_rev)
+    out.expect("a chain compresses at least one block")
 }
 
 /// The BLAKE2b-256 Merkle parent: one compression over `left ‖ right` (two words each, 64

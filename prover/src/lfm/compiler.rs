@@ -542,47 +542,9 @@ pub(crate) fn set_paged_marks(marks: Vec<(usize, &'static str, bool)>) {
     let _ = marks;
 }
 
-/// Level 1's paging (design B): the host's schedule, under every build that pages. A BLAKE2b-320
-/// build pages nothing (no leaf hands its census marks on), so its stand-in derives no order.
-#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+/// Level 1's paging (design B): the host's schedule, under every build that pages.
+#[cfg(feature = "parallel")]
 pub(super) use super::designb_host as paging;
-#[cfg(all(feature = "parallel", feature = "blake2b-320"))]
-pub(super) mod paging {
-    use super::{Instr, NUM_CHIPS};
-    pub(super) type V3Cuts = ();
-    /// Who pages a program: nobody here.
-    pub(in crate::lfm) enum PagedBy {
-        Prover,
-        Verifier,
-    }
-    pub(in crate::lfm) fn with_v3_cuts<R>(
-        _: &super::super::whir_block::WhirBlockPlan,
-        _: PagedBy,
-        f: impl FnOnce() -> R,
-    ) -> R {
-        f()
-    }
-    type Marks = [(usize, &'static str, bool)];
-    pub(super) fn order_fast_full(
-        _: &[Instr],
-        _: &Marks,
-        _: u64,
-        _: Option<V3Cuts>,
-    ) -> Result<(Vec<Vec<u32>>, Vec<(usize, usize)>, Vec<[u32; NUM_CHIPS]>), String> {
-        Err("level-1 paging is off under blake2b-320".into())
-    }
-    pub(super) fn order_fast(
-        _: &[Instr],
-        _: &Marks,
-        _: u64,
-        _: Option<V3Cuts>,
-    ) -> Result<Vec<Vec<u32>>, String> {
-        Err("level-1 paging is off under blake2b-320".into())
-    }
-    pub(super) fn inverse(_: &[Vec<u32>]) -> Vec<Vec<u32>> {
-        unreachable!("no page order under blake2b-320")
-    }
-}
 
 /// Lever (a): the rows emitted over slices of whole leaves, each row written straight to its
 /// page position (`inv[c][emission row]`): no join. `seg_rows` = each leaf's rows per chip.

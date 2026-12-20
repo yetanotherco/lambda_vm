@@ -3778,21 +3778,12 @@ pub(super) fn prepare_level_program(
 }
 
 /// Design B: level 1's records put in its program's page order
-/// ([`super::designb_host::page_records`]); a BLAKE2b-320 build pages no program.
+/// ([`super::designb_host::page_records`]).
 fn page_records(
     records: &mut super::executor::LfmRecords,
     page: Option<&std::sync::Arc<super::compiler::PageOrder>>,
 ) -> Result<f64, String> {
-    #[cfg(not(feature = "blake2b-320"))]
-    return super::designb_host::page_records(records, page);
-    #[cfg(feature = "blake2b-320")]
-    {
-        let _ = records;
-        match page {
-            None => Ok(0.0),
-            Some(_) => Err("a paged program under blake2b-320".into()),
-        }
-    }
+    super::designb_host::page_records(records, page)
 }
 
 /// Level `k + 1`'s view of level `k`: its artifacts and the top's word count.
@@ -4126,7 +4117,7 @@ pub(super) fn stream_level_over_arenas_filled_by<'p>(
         );
     }
     // PoC (design B piece 5 on two cards): a paged range leaf's records gathered by its order.
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[cfg(feature = "parallel")]
     let execution = {
         let mut execution = execution;
         let paged_s = if opts.paged {
@@ -4168,7 +4159,7 @@ pub(super) fn execute_level_filled_by<'p>(
     let mut execution = super::executor::execute(program, arenas)
         .map_err(|e| format!("the program does not execute: {e:?}"))?;
     let fill_program = fill_program()?;
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[cfg(feature = "parallel")]
     super::designb_host::page_records(&mut execution.records, fill_program.page.as_ref())?;
     Ok(super::proof::lfm_fill_executed_holding(
         fill_program,
@@ -7259,7 +7250,6 @@ pub fn prove_blake3_block_compression_fixed(
         fixed,
     )?;
     // Layout v3: no proof leaves before its level 1 passed the full leaf check.
-    #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::join_v3_checks()?;
     Ok(run)
 }

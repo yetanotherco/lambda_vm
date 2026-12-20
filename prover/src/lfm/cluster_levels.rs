@@ -629,6 +629,8 @@ impl LeafPrebuild {
 }
 
 pub(crate) enum LeafArena {
+    /// Built by tests only: the prover fills a whole arena beside its paged program.
+    #[cfg_attr(not(test), allow(dead_code))]
     Whole(Vec<Vec<super::LfmWord>>),
     Streamed(Box<LfmFilled>),
 }
@@ -755,7 +757,6 @@ fn prepare_admitted<T, B: Send>(
     })
 }
 
-#[cfg(not(feature = "blake2b-320"))]
 /// PoC (design B piece 5 on two cards, deferred): range leaf `leaf` compiled in emission order
 /// under the census, and the census marks of its walk (its page order is derived from them).
 fn range_leaf_program_deferred(
@@ -782,7 +783,7 @@ fn range_leaf_program_deferred(
 
 /// Design B release key (test only): range leaf `leaf` in emission order and its census scopes,
 /// as the two-card prover and verifier page it ([`range_leaf_program_deferred`]).
-#[cfg(all(test, not(feature = "blake2b-320")))]
+#[cfg(test)]
 pub(crate) fn range_leaf_census(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -804,7 +805,6 @@ pub(crate) fn range_file_map(
     LeafMap::decode(body.take(size)?, groups)
 }
 
-#[cfg(not(feature = "blake2b-320"))]
 /// PoC: wait for the paged program the prebuild thread derives.
 fn wait_paged(
     slot: &std::sync::OnceLock<Result<LfmProgram, String>>,
@@ -854,11 +854,7 @@ pub(crate) fn prepare_range_leaf(
     clock: Clock,
     input: LeafInput<impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>>,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
-    // A BLAKE2b-320 build pages no leaf: the earlier preparation, emission order.
-    #[cfg(feature = "blake2b-320")]
-    return prepare_range_leaf_undeferred(plan, leaf, clock, input);
     // Layout v3: the leaf's cuts made beside its emission and handed to its page order.
-    #[cfg(not(feature = "blake2b-320"))]
     std::thread::scope(|scope| {
         let cuts = scope.spawn(move || {
             super::designb_host::v3_range_cuts(plan, leaf, super::designb_host::PagedBy::Prover)
@@ -872,7 +868,6 @@ pub(crate) fn prepare_range_leaf(
 }
 
 /// [`prepare_range_leaf`], paged (design B) by the cuts `cuts` waits for (layout v3).
-#[cfg(not(feature = "blake2b-320"))]
 fn prepare_range_leaf_paged(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -935,30 +930,6 @@ fn prepare_range_leaf_paged(
     Ok((LeafPrebuild { program, pre }, arena))
 }
 
-/// The earlier (undeferred) range leaf preparation (a BLAKE2b-320 build's).
-#[cfg_attr(not(feature = "blake2b-320"), allow(dead_code))]
-fn prepare_range_leaf_undeferred(
-    plan: &WhirBlockPlan,
-    leaf: usize,
-    clock: Clock,
-    input: LeafInput<impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>>,
-) -> Result<(LeafPrebuild, LeafArena), String> {
-    let (program, marks) = range_leaf_program_paged(plan, leaf, clock, true)?;
-    let (pre, arena) = prepare_admitted(
-        &program,
-        (
-            level_rounds(plan),
-            1,
-            JoinFormat::leaf(),
-            range_leaf_bound(plan, leaf)?,
-        ),
-        clock,
-        Ok,
-        || fill_range_leaf(&program, &marks, clock, input),
-    )?;
-    Ok((LeafPrebuild { program, pre }, arena))
-}
-
 /// A range leaf's bound statement: a leaf of several is bound by evaluation
 /// to its own ([`cluster_bounds`]); the closed program of a one-owner plan
 /// keeps the prepared binding.
@@ -969,38 +940,8 @@ fn range_leaf_bound(plan: &WhirBlockPlan, leaf: usize) -> Result<Option<Commitme
     Ok(Some(cluster_bounds(plan)?.leaves[leaf]))
 }
 
-/// PoC (design B piece 5 on two cards): range leaf `leaf`'s program PAGED as the one-card level 1
-/// is: its walk records the census scopes, its rows are taken through the page order. `keep`:
-/// hold the order for the records gather (the prover).
-pub(crate) fn range_leaf_program_paged(
-    plan: &WhirBlockPlan,
-    leaf: usize,
-    clock: Clock,
-    keep: bool,
-) -> Result<(LfmProgram, Vec<u32>), String> {
-    use super::builder::census_hook as hook;
-    hook::ON.with(|o| o.set(true));
-    hook::N.with(|n| n.set(0));
-    hook::MARKS.with(|m| m.borrow_mut().clear());
-    let t = Instant::now();
-    // The leaf's compile pages it (`whir_block::finish_leaf_program`): the order beside its
-    // row pass, its join in page order, the order kept for the records gather.
-    let mut made = range_leaf_program(plan, leaf, clock);
-    hook::ON.with(|o| o.set(false));
-    hook::MARKS.with(|m| m.borrow_mut().clear());
-    if !keep && let Ok((program, _)) = &mut made {
-        program.page = None;
-    }
-    eprintln!(
-        "PAGED LEAF {leaf}: program (walk + paged compile) {:.3}s (keep {keep})",
-        t.elapsed().as_secs_f64()
-    );
-    made
-}
-
 /// Range leaf `leaf`'s program in emission order, paged (design B) by its census scopes and, under
 /// layout v3, its cuts: the one page order of a range leaf, the prover's and the verifier's.
-#[cfg(not(feature = "blake2b-320"))]
 fn page_range_leaf(
     program: &LfmProgram,
     leaf: usize,
@@ -1013,7 +954,6 @@ fn page_range_leaf(
 }
 
 /// Range leaf `leaf`'s level from its whole program, every body emitted, paged as the prover pages it.
-#[cfg(not(feature = "blake2b-320"))]
 fn paged_leaf_level(plan: &WhirBlockPlan, leaf: usize, bound: Commitment) -> Result<Level, String> {
     let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
     let cuts =
@@ -1031,9 +971,8 @@ fn paged_leaf_level(plan: &WhirBlockPlan, leaf: usize, bound: Commitment) -> Res
     )
 }
 
-#[cfg(not(feature = "blake2b-320"))]
 /// PoC: range leaf `leaf`'s columns digest at `points` from its WHOLE program, paged as the
-/// prover pages it ([`range_leaf_program_paged`]).
+/// prover pages it ([`page_range_leaf`]).
 fn paged_leaf_digest(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -1108,7 +1047,6 @@ fn range_leaf_from_keyed(
 
 /// Design B verifier, the stand-in schedule of range leaf `leaf`: its instructions as the
 /// two-card prover pages them, its address count and its census marks.
-#[cfg(not(feature = "blake2b-320"))]
 #[cfg_attr(feature = "canon-tiers", allow(dead_code))]
 pub(crate) fn range_leaf_source(
     plan: &WhirBlockPlan,
@@ -1159,6 +1097,8 @@ fn stream_opts() -> levels::StreamOpts {
     }
 }
 
+/// A range leaf's trace from `program` itself (the test of an arena of too many pieces).
+#[cfg(test)]
 fn fill_range_leaf(
     program: &LfmProgram,
     marks: &[u32],
@@ -1197,8 +1137,7 @@ fn fill_range_leaf(
     Ok(LeafArena::Streamed(Box::new(filled)))
 }
 
-#[cfg(not(feature = "blake2b-320"))]
-/// [`fill_range_leaf`] executing `program` (emission order) and filling from the paged
+/// Range leaf `program` executed as it is (emission order) and its trace filled from the paged
 /// program the prebuild thread makes ([`prepare_range_leaf`]).
 fn fill_range_leaf_deferred(
     program: &LfmProgram,
@@ -1309,7 +1248,6 @@ pub(crate) fn prove_leaf_with_artifacts(
         Ok((child, proof))
     })?;
     // Layout v3: no leaf's proof is done before its program passed the full leaf check.
-    #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::join_v3_checks()?;
     Ok(proved)
 }
@@ -2055,7 +1993,6 @@ fn check_range_compression(
                             .map_err(|error| format!("range leaf {leaf}: {error}"))?;
                     // The leaf's digest from the whole PAGED leaf; the pieces fold above runs
                     // for its checks and its values are unused.
-                    #[cfg(not(feature = "blake2b-320"))]
                     {
                         let _ = (&tables, &values);
                         words.extend(paged_leaf_digest(
@@ -2065,14 +2002,6 @@ fn check_range_compression(
                             &expanded,
                         )?);
                     }
-                    // A BLAKE2b-320 build pages no leaf: the pieces fold's values are the digest's.
-                    #[cfg(feature = "blake2b-320")]
-                    words.extend(super::wlfm::digest_of_values(
-                        &build.artifacts,
-                        &tables,
-                        &expanded,
-                        &values,
-                    )?);
                     build
                 }
             };
@@ -3705,7 +3634,6 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     crate::base_only::refuse_recursion()?;
     // Before the retry and the local proof too: an attempt given up leaves its own leaf's checks.
     let forget = || {
-        #[cfg(not(feature = "blake2b-320"))]
         super::designb_host::forget_v3_checks();
     };
     let run = || {
@@ -3935,7 +3863,6 @@ fn prove_one_range<'elf>(
     )?;
     let proved_at = Instant::now();
     // Layout v3: the full check of this block's level 1, so that a failure is not the next one's.
-    #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::join_v3_checks()?;
     clock.mark("file-encode-start");
     let file = compression_file(&run, compression)?;
