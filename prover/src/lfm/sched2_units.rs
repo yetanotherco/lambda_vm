@@ -1701,6 +1701,7 @@ mod tests {
             }],
             tail: Flat::default(),
             front_end: 3,
+            keys: vec![String::new()],
         }
     }
 

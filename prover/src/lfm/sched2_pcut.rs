@@ -286,6 +286,7 @@ pub(crate) fn piece_cut(
         }
         let inside = j < kept.len() && kept[j].0 <= lo;
         let whole = inside && (!live_key.contains_key(&(kept[j].0, kept[j].1)) || hi <= kept[j].1);
+        // A leaf over a live call's edge, from inside it or from before it.
         let straddles = live
             && !inside
             && j < kept.len()

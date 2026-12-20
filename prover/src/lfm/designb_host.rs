@@ -2539,9 +2539,10 @@ pub(crate) fn order_fast(
 }
 
 /// Layout v3's cuts the prover pages the closed program's level 1 by: per plan group its cut
-/// ([`sched2::pcut::closed_cuts_v3`]).
+/// ([`sched2::pcut::closed_cuts_v3`]) and a K / C group's key without the release prologue's
+/// digest ([`sched2::kcclose::kc_keys`]; its release macro's closed items, [`sched2::kcclose`]).
 #[cfg(feature = "designb-v3")]
-pub(crate) type V3Cuts = sched2::pcut::RawCuts;
+pub(crate) type V3Cuts = (sched2::pcut::RawCuts, Vec<Option<String>>);
 #[cfg(not(feature = "designb-v3"))]
 pub(crate) type V3Cuts = ();
 
@@ -2552,7 +2553,7 @@ pub(crate) type V3Cuts = ();
 pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cuts, String> {
     let table = super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     let groups = plan.s2_groups_of(super::whir_block::PartsOf::Closed)?.len();
-    match super::kc_bundle::release_pieces()? {
+    let raw = match super::kc_bundle::release_pieces()? {
         Some(rel) => {
             let (raw, ms) =
                 sched2::pcut::closed_cuts_v3(plan, table, rel, rayon::current_num_threads())?;
@@ -2562,16 +2563,41 @@ pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cu
                 raw.iter().flatten().map(|c| c.1.len()).sum::<usize>(),
                 sched2::pcut::cuts_digest(&raw)
             );
-            Ok(raw)
+            raw
         }
-        None => Ok(vec![None; groups]),
+        None => vec![None; groups],
+    };
+    let t = Instant::now();
+    let keys = sched2::kcclose::kc_keys(plan)?;
+    if let Some(lib) = sched2::kcclose::closed_lib()? {
+        eprintln!(
+            "PAGED L1 V3 KC CLOSED: {} macro records ({} items) closed in {:.1} ms once; {} K / C \
+             keys in {:.1} ms",
+            lib.records,
+            lib.items,
+            lib.ms,
+            keys.iter().flatten().count(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
     }
+    Ok((raw, keys))
 }
 
 /// Layout v3: `f` (a closed-block compile with the census on) with `plan`'s cuts made beside it
 /// on threads of their own and handed to its page order ([`super::compiler::set_paged_cuts`]).
 #[cfg(feature = "designb-v3")]
 pub(crate) fn with_v3_cuts<R>(plan: &super::whir_block::WhirBlockPlan, f: impl FnOnce() -> R) -> R {
+    // One-card file version 23 pages each K / C group by its release macro's closed items: a
+    // prover without the release macros the verifier key pins would page them otherwise.
+    match sched2::kcclose::closed_lib() {
+        Ok(Some(_)) => {}
+        Ok(None) => panic!(
+            "layout v3 (one-card file version 23): the prover needs the release macros \
+             ({}) that the verifier key pins: refused",
+            verify::MACROS_ENV
+        ),
+        Err(e) => panic!("layout v3 (one-card file version 23): {e}: refused"),
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     super::compiler::set_paged_cuts(Some(rx));
     std::thread::scope(|sc| {
@@ -2588,6 +2614,22 @@ pub(crate) fn with_v3_cuts<R>(_: &super::whir_block::WhirBlockPlan, f: impl FnOn
     f()
 }
 
+/// The release prologue's digest of the program (the walk's group key suffix,
+/// [`sched2::release_rel`]).
+#[cfg(feature = "designb-v3")]
+fn release_rel_of(instrs: &[Instr], marks: &[(usize, &'static str, bool)]) -> Result<u128, String> {
+    let at = marks
+        .iter()
+        .find(|m| m.1 == "release_end")
+        .map(|m| m.0)
+        .ok_or("no release mark")?;
+    Ok(sched2::release_rel(instrs, at))
+}
+#[cfg(not(feature = "designb-v3"))]
+fn release_rel_of(_: &[Instr], _: &[(usize, &'static str, bool)]) -> Result<u128, String> {
+    Ok(0)
+}
+
 /// [`page_order_v3`] over the prover's leaves: level 1's items ([`sched2::items::prover_v3_items`]).
 #[cfg(feature = "designb-v3")]
 fn order_v3(
@@ -2595,9 +2637,11 @@ fn order_v3(
     seg_rows: &[[u32; NUM_CHIPS]],
     units: &[(usize, usize)],
     cuts: Option<V3Cuts>,
+    rel: u128,
 ) -> Result<Vec<Vec<u32>>, String> {
-    let raw = cuts.ok_or("layout v3: no cuts handed to the page order")?;
-    let items = sched2::items::prover_v3_items(per, units, &raw)?;
+    let (raw, keys) = cuts.ok_or("layout v3: no cuts handed to the page order")?;
+    let keys = sched2::kcclose::full_keys(&keys, rel);
+    let items = sched2::items::prover_v3_items(per, units, &raw, &keys)?;
     page_order_v3(&items, seg_rows)
 }
 #[cfg(not(feature = "designb-v3"))]
@@ -2606,6 +2650,7 @@ fn order_v3(
     _: &[[u32; NUM_CHIPS]],
     _: &[(usize, usize)],
     _: Option<V3Cuts>,
+    _: u128,
 ) -> Result<Vec<Vec<u32>>, String> {
     Err("layout v3: not in this build".into())
 }
@@ -2651,7 +2696,13 @@ pub(crate) fn order_fast_full(
     // else (a two-card range leaf) version 2.
     let v3 = L1_ORDER_VERSION == 3 && cuts.is_some();
     let mut order = if v3 {
-        order_v3(&per, &seg_rows, &units, cuts)?
+        order_v3(
+            &per,
+            &seg_rows,
+            &units,
+            cuts,
+            release_rel_of(instrs, marks)?,
+        )?
     } else {
         page_order_v2(&per, |p| p.0, |p| &p.1, &seg_rows, &units)?
     };
