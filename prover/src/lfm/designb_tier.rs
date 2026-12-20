@@ -204,7 +204,7 @@ fn last_price(
         last.rate,
         levers,
         rounds,
-        vec![Commitment::default()],
+        vec![[0; std::mem::size_of::<Commitment>()]],
     )?;
     let body =
         super::wire::tight_bytes_max(&super::wire::TightShape::of(&a)?, ID_WORDS, None)?.total();
