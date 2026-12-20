@@ -4164,7 +4164,7 @@ impl WList {
     /// The list's rule: the tier rule of a wrap's chain (a three-level stop, so level 2 is never
     /// the last) and the W words.
     pub(crate) fn rule() -> Vec<u8> {
-        let mut rule = super::designb_tier::TierFile::rule(
+        let mut rule = super::designb_tier::TierFile::base_rule(
             LevelStop::Levels(3),
             ProofCompression::Four.last(),
         );

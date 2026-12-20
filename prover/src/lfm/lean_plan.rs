@@ -2058,6 +2058,54 @@ impl TierBuilder {
         Ok(Some((rows, file.to_bytes())))
     }
 
+    /// Entry `index` of tier file `bytes` rebuilt under this build's chain rule from its level-1
+    /// tier alone: `(what the rebuild did to the last level, a tier file of that one entry)`. Only
+    /// the last level may differ: the rebuild must keep the entry's level count, the identity of
+    /// every level below the last, the last level's chip tables, and the lean rows it had.
+    pub fn rebuild_entry(&self, bytes: &[u8], index: usize) -> Result<(String, Vec<u8>), String> {
+        use crate::lfm::designb_tier::TierFile;
+        let plan = self
+            .anchor
+            .as_ref()
+            .ok_or("no anchor: no plan for the tier")?;
+        let file = TierFile::from_bytes(bytes)?;
+        let old = file.entries.get(index).ok_or("no such tier entry")?;
+        let new = super::super::levels::tier_entry_of_shape(plan, &old.l1, self.compression)?;
+        let below = |e: &crate::lfm::designb_tier::TierEntry| {
+            e.upper_ids[..e.upper_ids.len() - 1].to_vec()
+        };
+        let rows = |l: &[u32]| l.iter().map(|&n| u64::from(n)).sum::<u64>();
+        if new.levels != old.levels
+            || below(&new) != below(old)
+            || new.last.lfm_chunks != old.last.lfm_chunks
+            || new.last.rounds != old.last.rounds
+            || new
+                .last
+                .b3l
+                .iter()
+                .zip(&old.last.b3l)
+                .any(|(n, o)| rows(n) < rows(o))
+        {
+            return Err(format!(
+                "entry {index}: the rebuild moves more than the last level's lean tables"
+            ));
+        }
+        let line = format!(
+            "levels {} last {} lean {:?} -> {:?}",
+            new.levels,
+            if new.last == old.last {
+                "kept"
+            } else {
+                "recut"
+            },
+            old.last.b3l,
+            new.last.b3l
+        );
+        let (stop, last) = (self.compression.stop(), self.compression.last());
+        let file = TierFile::new(TierFile::rule(stop, last), vec![new])?;
+        Ok((line, file.to_bytes()))
+    }
+
     /// Rows `c`'s level-1 tier on the anchor under the release tier file (`LAMBDA_DESIGNB_TIERS`):
     /// its tier rows when the file has the tier or covers it (padded), the refusal otherwise.
     pub fn covered_rows(&self, c: [usize; crate::lfm::compiler::NUM_CHIPS]) -> Result<u64, String> {

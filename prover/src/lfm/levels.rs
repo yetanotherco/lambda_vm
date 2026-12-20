@@ -1154,7 +1154,19 @@ fn canon_choose(
         (true, 2, ChainKind::Bound(_)) if !nl => range_join_cover(&rows, &levers, rounds, i)?,
         _ => Mode::Tier(i),
     };
-    ct::record_mode(&rows, config, m);
+    // Design B: a level that ends a tier chain is proved with its lean tables recut. Decided here,
+    // from the tier the stop decision reads, so the recut never enters that decision.
+    let recut = if kind == ChainKind::TierClosing && facts(m)?.2 {
+        let (lfm, b3l) = super::wlfm::chunks_under(m, &rows, &levers.cuts);
+        super::designb_tier::last_recut(&lfm, &b3l, last, index, rounds)
+            .map(|b3l| Mode::Stated(ct::register_stated(ct::Stated { lfm, b3l })))
+    } else {
+        None
+    };
+    match recut {
+        Some(recut) => ct::record_recut(&rows, &config, m, recut),
+        None => ct::record_mode(&rows, config, m),
+    }
     eprintln!(
         "CANON-TIERS level {index}: {}{} (natural groups {ng} polys {np} last {nl}; chosen in {:.1} ms)",
         ct::RULE[i].tag,
@@ -1500,6 +1512,18 @@ pub(crate) fn prepare_as_level_bound(
     if final_last != last {
         check_last_level_format(final_last)?;
     }
+    // Design B: the recut last level's shape, only now that the level is known to be the last.
+    let recut = super::wlfm::canon_tiers::CANON_TIERS
+        && !super::wlfm::canon_tiers::in_trial()
+        && super::wlfm::canon_tiers::has_recut();
+    if recut {
+        if !is_last {
+            return Err(format!(
+                "level {index} was published as a recut last level and is not the last"
+            ));
+        }
+        super::wlfm::canon_tiers::bind_recut();
+    }
     let (want_rate, want_levers) = format_at(final_last, is_last);
     let finish = |mut pre: WlfmPrebuild| -> Result<WlfmPrebuild, String> {
         if pre.artifacts().prep.is_bound() {
@@ -1512,7 +1536,7 @@ pub(crate) fn prepare_as_level_bound(
     // levers, `pre`, which is never prepared as the last: `known_last` is false under a wrap stop),
     // and the chain goes on to level 4, as before the guard.
     let guarded = is_last && kind.is_fixed() && index == FIXED_DEPTH3_LEVEL;
-    if (a.rate, a.levers()) == (want_rate, want_levers) {
+    if !recut && (a.rate, a.levers()) == (want_rate, want_levers) {
         if guarded && !fixed_depth3_fits(pre.artifacts())? {
             // Unreachable in production (the last level is evaluated, every other closing): a
             // level 3 whose last prebuild is its every-level one cannot go on to level 4.
@@ -5280,6 +5304,14 @@ pub(crate) fn tier_last_artifacts(
                 .into(),
         );
     }
+    if super::designb_tier::last_recut(&a.lfm_chunks, &a.b3l, last_level, index, s.rounds).is_some()
+    {
+        return Err(
+            "the tier entry's last level is not recut (its heads, selects and rounds are cut as \
+             in the format before the recut): refused"
+                .into(),
+        );
+    }
     Ok(a)
 }
 
@@ -5884,6 +5916,72 @@ pub(crate) fn designb_tier_entry(
     let (stop, last) = (compression.stop(), compression.last());
     let (_rows, build) = level_shape_of_totals(plan, totals, (stop, 1), last, *plan.id())?;
     tier_chain(plan, child_of_build(plan, &build, 1), stop, last)
+}
+
+/// Design B change U, the release: the chain above the level-1 tier `l1` (a tier file's entry,
+/// its chunks stated), built as [`designb_tier_entry`] builds a statement's: the upper levels are
+/// a function of the tier alone. `plan` gives the round form and the word layout.
+pub(crate) fn tier_entry_of_shape(
+    plan: &WhirBlockPlan,
+    l1: &super::route2_key::LastShape,
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierEntry, String> {
+    use super::compiler::chip;
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    let (stop, last) = (compression.stop(), compression.last());
+    if !l1.b3l[5].is_empty() || !l1.b3l[6].is_empty() {
+        return Err("a level-1 tier states BLAKE2b tables: refused".into());
+    }
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    // The BLAKE2b suites' shape has two more fields (empty here).
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    let b3l = super::b3l_tables::B3lShape {
+        rounds: u(&l1.b3l[0]),
+        heads: u(&l1.b3l[1]),
+        muxes: u(&l1.b3l[2]),
+        caps: u(&l1.b3l[3]),
+        cap_reads: u(&l1.b3l[4]),
+        ..Default::default()
+    };
+    // Every table of the tier filled: which rows are real is no part of a level's shape.
+    let mut totals = [0usize; super::compiler::NUM_CHIPS];
+    let groups = [
+        chip::CONST,
+        chip::BALU,
+        chip::XALU,
+        chip::SELECT,
+        chip::BITDEC,
+        chip::LANES,
+        chip::HINT,
+        chip::PUBLIC,
+    ];
+    for (c, chunks) in groups.into_iter().zip(&l1.lfm_chunks) {
+        totals[c] = u(chunks).iter().sum();
+    }
+    for (c, chunks) in [
+        (chip::B3L, &b3l.heads),
+        (chip::MUX, &b3l.muxes),
+        (chip::CAP, &b3l.caps),
+        (chip::CAP_READ, &b3l.cap_reads),
+    ] {
+        totals[c] = chunks.iter().sum();
+    }
+    let stated = ct::Stated {
+        lfm: l1.lfm_chunks.iter().map(|c| u(c)).collect(),
+        b3l,
+    };
+    let mode = Mode::Stated(ct::register_stated(stated));
+    let (_rows, build) = ct::trial(mode, || {
+        level_shape_of_totals(plan, totals, (stop, 1), last, *plan.id())
+    })?;
+    let child = child_of_build(plan, &build, 1);
+    if super::designb_tier::level1_tier(&child.artifacts) != *l1 {
+        return Err("the stated level-1 tier is not the shape it builds".into());
+    }
+    tier_chain(plan, child, stop, last)
 }
 
 /// Design B change U, the chain recount: a level's WHIR opening chains as its verifier cuts them

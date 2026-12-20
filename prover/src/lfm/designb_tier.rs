@@ -155,6 +155,92 @@ impl TierEntry {
     }
 }
 
+/// The recut last level's full round chunk, 2^18 rows ([`recut_lean`]).
+const RECUT_ROUND_LOG: u32 = 18;
+
+/// The body bound from which a last level is recut ([`last_recut`]): the 300 KiB file line less
+/// 7,200 bytes for the block's statement, the header and level 1's points.
+const RECUT_BODY_LINE: usize = 300 * 1024 - 7_200;
+
+/// ★ The recut of a last level's lean tables: the heads in one table and the selects in one, each
+/// its chunks' rows padded to a power of two, and the rounds in full 2^18 chunks and one remainder
+/// padded to its own. Every row a chunk held has its place; the rows added are padding, under the
+/// same constraints as any chunk's (`MU` 0, so no bus send). Fewer tables carry fewer factor
+/// evaluations and shorter grand products.
+fn recut_lean(b3l: &super::b3l_tables::B3lShape) -> super::b3l_tables::B3lShape {
+    let full = 1usize << RECUT_ROUND_LOG;
+    let rows = |l: &[usize]| l.iter().sum::<usize>();
+    let one = |l: &[usize]| match rows(l) {
+        0 => Vec::new(),
+        n => vec![n.next_power_of_two()],
+    };
+    let rounds = rows(&b3l.rounds);
+    let mut out = b3l.clone();
+    out.rounds = vec![full; rounds / full];
+    if !rounds.is_multiple_of(full) {
+        out.rounds.push((rounds % full).next_power_of_two());
+    }
+    out.heads = one(&b3l.heads);
+    out.muxes = one(&b3l.muxes);
+    out
+}
+
+/// The body bound and main polynomials of a host-verified last level (level `index`) of these
+/// tables under `last`, from the shape alone; an error where the format cannot prove that shape
+/// (a table past its cut, a fixed prefix of two polynomials).
+fn last_price(
+    lfm: &[Vec<usize>],
+    b3l: super::b3l_tables::B3lShape,
+    last: super::last_level::LastLevel,
+    index: usize,
+    rounds: Option<u8>,
+) -> Result<(usize, usize), String> {
+    let levers =
+        super::levels::levers_bound(last, super::levels::ChainKind::TierClosing, index, true);
+    // The root is no part of the shape.
+    let a = super::wlfm::closing_artifacts_from_shape(
+        lfm.to_vec(),
+        b3l,
+        last.rate,
+        levers,
+        rounds,
+        vec![Commitment::default()],
+    )?;
+    let body =
+        super::wire::tight_bytes_max(&super::wire::TightShape::of(&a)?, ID_WORDS, None)?.total();
+    let stacked = a.stacked_shapes(&a.airs())?;
+    let polys = stark::multilinear_table::global_layout(&stacked, a.config.format.stack)
+        .map_err(|e| format!("the last level's layout: {e:?}"))?
+        .num_polys();
+    Ok((body, polys))
+}
+
+/// ★ The recut lean shape ([`recut_lean`]) of a tier chain's last level (level `index`, tables
+/// `lfm` and `b3l`), or `None` where it stays as it is: its body bound is under
+/// [`RECUT_BODY_LINE`], it is recut already, or the recut shape cannot be proved in the main
+/// polynomials it has. A pure function of the shape and verifier constants. The prover's chain
+/// driver and the tier builder cut the level by it ([`super::levels::prepare_as_level_bound`]),
+/// after the stop decision, and the verifier refuses an entry it would still recut
+/// ([`super::levels::tier_last_artifacts`]).
+pub(crate) fn last_recut(
+    lfm: &[Vec<usize>],
+    b3l: &super::b3l_tables::B3lShape,
+    last: super::last_level::LastLevel,
+    index: usize,
+    rounds: Option<u8>,
+) -> Option<super::b3l_tables::B3lShape> {
+    let recut = recut_lean(b3l);
+    if !TIER_KEY || TIER_LAST_EVALUATED || recut == *b3l {
+        return None;
+    }
+    let (body, polys) = last_price(lfm, b3l.clone(), last, index, rounds).ok()?;
+    if body < RECUT_BODY_LINE {
+        return None;
+    }
+    let (_, recut_polys) = last_price(lfm, recut.clone(), last, index, rounds).ok()?;
+    (recut_polys <= polys).then_some(recut)
+}
+
 /// The tier file's magic and version.
 const MAGIC: &[u8; 8] = b"DBTIER01";
 /// ★ Design B change U on two cards: the RANGE tier file's magic. Its entries are keyed by the
@@ -183,6 +269,26 @@ impl TierFile {
     /// file must state (review: the tier fixes level 1's shape only; the compression, the stop,
     /// the final levers and the lean-tail policy are the file's).
     pub fn rule(stop: super::levels::LevelStop, last: super::last_level::LastLevel) -> Vec<u8> {
+        let mut rule = Self::base_rule(stop, last);
+        if !TIER_LAST_EVALUATED {
+            rule.extend_from_slice(
+                format!(
+                    " | last level recut v1: heads and selects one table each, rounds in \
+                     2^{RECUT_ROUND_LOG} chunks and one rounded remainder, where its body is \
+                     bounded at {RECUT_BODY_LINE} bytes or more"
+                )
+                .as_bytes(),
+            );
+        }
+        rule
+    }
+
+    /// [`Self::rule`] before the last level's recut: the rule of a file whose entries state no
+    /// last level (design W's leaf list, each entry one closing wrap).
+    pub(crate) fn base_rule(
+        stop: super::levels::LevelStop,
+        last: super::last_level::LastLevel,
+    ) -> Vec<u8> {
         let tiers = super::wlfm::canon_tiers::rule_digest();
         format!(
             "design B tier chain v1 | stop {stop:?} | last {last:?} | levers {:?} | canon {} | \

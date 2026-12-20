@@ -262,6 +262,50 @@ pub(crate) fn record_mode(rows: &ProgramRows, config: String, m: Mode) {
     CHOSEN.notify_all();
 }
 
+/// The configuration a recut last level's shape is published under, beside the level's own.
+fn recut_config(config: &str) -> String {
+    format!("{config} | last recut")
+}
+
+/// Publishes a level that ends its chain with its tables recut
+/// ([`crate::lfm::designb_tier::last_recut`]): its tier `m` under `config`, which the stop
+/// decision reads, and the recut shape `recut`, which the level is proved at. Both under one
+/// lock, the recut one last, so a fill on another thread (which takes the latest choice for the
+/// rows, [`mode`]) never cuts at the shape before the recut.
+pub(crate) fn record_recut(rows: &ProgramRows, config: &str, m: Mode, recut: Mode) {
+    let seq = CHOICE_SEQ.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+    let mut g = CHOICE.lock().expect("choice");
+    let by = g.entry(key(rows)).or_default();
+    by.insert(config.to_string(), (m, seq));
+    by.insert(recut_config(config), (recut, seq + 1));
+    drop(g);
+    CHOSEN.notify_all();
+}
+
+/// Whether the level bound on this thread ([`bind_config`]) was published with a recut
+/// ([`record_recut`]).
+pub(crate) fn has_recut() -> bool {
+    LEVEL_CONFIG.with(|c| {
+        c.borrow().as_ref().is_some_and(|(k, config)| {
+            CHOICE
+                .lock()
+                .expect("choice")
+                .get(k)
+                .is_some_and(|by| by.contains_key(&recut_config(config)))
+        })
+    })
+}
+
+/// After the stop decision: this thread's shape reads of the level take its recut shape until the
+/// level's guard drops.
+pub(crate) fn bind_recut() {
+    LEVEL_CONFIG.with(|c| {
+        if let Some((_, config)) = c.borrow_mut().as_mut() {
+            *config = recut_config(config);
+        }
+    });
+}
+
 /// Tests only: forget the choice for `rows` (as a fresh process has none).
 #[cfg(all(test, feature = "canon-tiers"))]
 pub(crate) fn forget(rows: &ProgramRows) {

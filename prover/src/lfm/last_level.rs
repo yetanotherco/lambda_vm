@@ -679,9 +679,10 @@ pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_KEY {
 /// [`LAST_FILE_VERSION_COMPRESSION`] under design B change U (feature `tier-key`,
 /// [`super::designb_tier`]): level 1's identity a published word, levels 2 on closing levels from
 /// the release's tier file, one point set. A build with and a build without the change refuse
-/// each other's file by name ([`earlier_format_refusal`]). 21 since level 1's page order
-/// version 2 (20 was change U in page order version 1).
-pub const LAST_FILE_VERSION_TIER_KEY: u8 = 21;
+/// each other's file by name ([`earlier_format_refusal`]). 27 since the last level's lean tables are
+/// recut ([`super::designb_tier::last_recut`]; 21 was change U in page order version 2 before the
+/// recut, 20 in page order version 1).
+pub const LAST_FILE_VERSION_TIER_KEY: u8 = 27;
 
 /// Whether this build pages level 1 in layout v3 (feature `designb-v3`,
 /// [`super::designb_host::L1_ORDER_VERSION`] 3).
@@ -690,9 +691,22 @@ const DESIGNB_V3: bool = cfg!(feature = "designb-v3");
 /// [`LAST_FILE_VERSION_TIER_KEY`] under design B layout v3 (feature `designb-v3`): level 1 in
 /// page order version 3 (its items: a group's piece calls by template, a K / C group's release
 /// macro's closed items, [`super::designb_host::sched2::kcclose`]). A build with and a build
-/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 23 since the
-/// K / C groups' closed items changed the page order (22: every K / C leaf glue).
-pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 23;
+/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 28 since the
+/// last level's lean tables are recut (23: before the recut; 22: every K / C leaf glue, before the
+/// K / C groups' closed items changed the page order).
+pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 28;
+
+/// The retired versions of change U's files before the last level's recut
+/// ([`super::designb_tier::last_recut`]): one card in page order version 2 (21) and layout v3 (23),
+/// the range file (0x95) and design W's (0x98). The same layouts, the last level's lean tables cut
+/// as every level's. No reader reads them; they are refused at the header by name
+/// ([`earlier_format_refusal`]) and named so no new file takes their numbers.
+pub const LAST_FILE_VERSIONS_BEFORE_RECUT: [u8; 4] = [
+    21,
+    23,
+    CLUSTER_FILE_VERSIONS | 21,
+    CLUSTER_FILE_VERSIONS | 24,
+];
 
 /// Layout v3's one-card file with every K / C leaf glue (before the closed items): refused by name
 /// by every tier-key build.
@@ -907,8 +921,9 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION_W_POC: u8 = CLUSTER_FILE_VERSIONS | 2
 /// The design W range file (two cards, each range leaf wrapped on its own card, the join of the
 /// wraps by catalog legs): the range file's layout, each leaf's points only, the join's words
 /// ending in each wrap's identity and the W list's catalog root. A verifier takes it when, and
-/// only when, the range tier file its key pins states the W rule.
-pub const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = CLUSTER_FILE_VERSIONS | 24;
+/// only when, the range tier file its key pins states the W rule. 0x9d since the join's lean tables
+/// are recut where it is the last level (0x98 before).
+pub const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = CLUSTER_FILE_VERSIONS | 29;
 
 /// The refusal of a file whose version is one of the formats before the
 /// current one (the cutovers at [`LAST_FILE_VERSION_COMPRESSION`] and
@@ -954,6 +969,13 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    if LAST_FILE_VERSIONS_BEFORE_RECUT.contains(&version) {
+        return Some(format!(
+            "block proof version {version:#x}: a design B change U file made before its last \
+             level's tables were recut (heads and selects in one table each, rounds in full \
+             chunks); verify it with the release that made it"
+        ));
+    }
     if super::designb_tier::TIER_KEY && version == LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE {
         let this = if DESIGNB_V3 {
             "layout v3 with the K / C groups' closed items"
