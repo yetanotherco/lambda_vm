@@ -115,6 +115,30 @@ fn groups_of(proof: &BlockWhirProof) -> usize {
     proof.proof.columns.len()
 }
 
+/// Each table's kind, in the statement's order.
+fn kinds_of(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> Vec<String> {
+    let opts = ProofOptions::default_test_options();
+    let frame = block_whir::block_frame(proof.statement(), elf, &opts, format).expect("frame");
+    let airs = frame.airs.air_refs();
+    airs.iter()
+        .map(|air| block_whir::slot_plan::kind_of(air.name()))
+        .collect()
+}
+
+/// Holds the slot plan's rule for the page and once-a-block tables: they share groups with nothing
+/// else, so that those groups' openings do not follow what a block runs. Returns those groups.
+fn page_groups(proof: &BlockWhirProof, kinds: &[String]) -> Vec<Vec<u32>> {
+    let own = |t: &u32| block_whir::slot_plan::is_page_or_fixed(&kinds[*t as usize]);
+    let groups: Vec<_> = proof.groups.iter().filter(|g| g.iter().any(own)).collect();
+    assert!(!groups.is_empty(), "no page group: {:?}", proof.groups);
+    for g in &groups {
+        assert!(g.iter().all(own), "a page group with another table: {g:?}");
+    }
+    groups.into_iter().cloned().collect()
+}
+
+/// `one_group`'s cap would take every table in one group. The slot plan makes two: the page and
+/// once-a-block tables always have their own, whose prepared roots the verifier key holds.
 #[test]
 fn one_group_whir_statement_and_prepared_opening_checks() {
     let elf = asm_elf_bytes("sub");
@@ -134,7 +158,8 @@ fn a_program_proves_and_verifies_as_one_block(
     format: &BlockFormat,
     proof: &BlockWhirProof,
 ) {
-    assert_eq!(groups_of(proof), 1);
+    assert_eq!(groups_of(proof), 2, "the page group and one other");
+    assert_eq!(page_groups(proof, &kinds_of(proof, elf, format)).len(), 1);
     assert!(verify(proof, elf, format));
 }
 
@@ -2244,9 +2269,11 @@ fn phase_a_commits_its_joint_runs_to_be_retired() {
 /// ([`Deviations::bitwise_from_tables`], the block's default), counted from
 /// each table's rows as it is built, commit what BITWISE handed on last
 /// commits with phase 4's count from the ops: the same partition and the same
-/// group roots, and the proof verifies. The default is that; the rollback
-/// (`bitwise_from_tables: Some(false)`) packs BITWISE first, as before.
-/// The finish keeps only the streamed chunks' tails, as the block does.
+/// group roots, and the proof verifies. The default is that. The slot plan
+/// puts BITWISE in the page group whenever it arrives, so the rollback
+/// (`bitwise_from_tables: Some(false)`), which hands it on first, makes the
+/// same partition. The finish keeps only the streamed chunks' tails, as the
+/// block does.
 #[test]
 fn bitwise_from_tables_commits_bitwise_lasts_tables_and_verifies() {
     let elf = asm_elf_bytes("test_bitwise_table_sources");
@@ -2311,20 +2338,23 @@ fn bitwise_from_tables_commits_bitwise_lasts_tables_and_verifies() {
             ..Deviations::default()
         },
     );
-    let last = |p: &BlockWhirProof| p.groups.iter().flatten().last().copied();
-    assert_eq!(last(&from_tables), Some(0), "BITWISE packed last");
-    assert_ne!(last(&rollback), Some(0), "the rollback packs BITWISE first");
-    assert_ne!(
+    let kinds = kinds_of(&default, &elf, &format);
+    assert_eq!(kinds[0], "BITWISE");
+    for (what, p) in [("the default", &default), ("the rollback", &rollback)] {
+        let pages = page_groups(p, &kinds);
+        assert!(pages.iter().flatten().any(|&t| t == 0), "{what}: BITWISE");
+    }
+    assert_eq!(
         rollback.groups, from_tables.groups,
         "the rollback's partition"
     );
 }
 
-/// ★ Pages-first moves the remaining pages after the prepared run and before
-/// KECCAK_RC. With the knob off they keep their AIR order. Both settings
-/// carry the same canonical prepared run and prove the same set of tables.
+/// ★ The slot plan puts every page table and KECCAK_RC in the page group,
+/// whenever the finish hands them on: pages-first on, off and unset make one
+/// partition, with the same canonical prepared run, and each proof verifies.
 #[test]
-fn pages_first_moves_the_partition_and_verifies() {
+fn the_page_group_does_not_follow_pages_first() {
     let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
@@ -2371,34 +2401,24 @@ fn pages_first_moves_the_partition_and_verifies() {
     let other_pages: Vec<_> = pages.iter().filter(|p| !canonical.contains(p)).collect();
     assert!(!pages.is_empty(), "no page table");
     assert!(!other_pages.is_empty(), "no unprepared page table");
+    let kinds = kinds_of(&default, &elf, &format);
+    for (what, p) in [
+        ("the default", &default),
+        ("the pages next", &first),
+        ("the rollback", &rollback),
+    ] {
+        assert!(
+            block_whir::canonical_prepared(&p.groups, &canonical),
+            "{what}"
+        );
+        let held: Vec<u32> = page_groups(p, &kinds).concat();
+        assert!(
+            pages.iter().chain([&keccak_rc]).all(|t| held.contains(t)),
+            "{what}: {held:?}"
+        );
+        assert_eq!(p.groups, default.groups, "{what}: the partition");
+    }
     let flat = |p: &BlockWhirProof| p.groups.iter().flatten().copied().collect::<Vec<u32>>();
-    let at = |order: &[u32], t: u32| order.iter().position(|&x| x == t).expect("in a group");
-    let pages_before_keccak_rc = |p: &BlockWhirProof| {
-        assert!(block_whir::canonical_prepared(&p.groups, &canonical));
-        let order = flat(p);
-        let rc = at(&order, keccak_rc);
-        other_pages.iter().filter(|&&&t| at(&order, t) < rc).count()
-    };
-    assert_eq!(
-        pages_before_keccak_rc(&default),
-        other_pages.len(),
-        "the default: the pages next"
-    );
-    assert_eq!(
-        pages_before_keccak_rc(&first),
-        other_pages.len(),
-        "the pages next"
-    );
-    assert_eq!(
-        pages_before_keccak_rc(&rollback),
-        0,
-        "the rollback: AIR order"
-    );
-    assert_eq!(default.groups, first.groups, "the default's partition");
-    assert_ne!(
-        rollback.groups, default.groups,
-        "the partition did not move"
-    );
     let sorted = |p: &BlockWhirProof| {
         let mut v = flat(p);
         v.sort_unstable();
@@ -2411,14 +2431,13 @@ fn pages_first_moves_the_partition_and_verifies() {
     );
 }
 
-/// ★ KECCAK_RND's tables handed on first ([`Deviations::keccak_rnd_first`],
-/// the block's default; `keccak_rnd_first: Some(false)` rolls it back):
-/// every KECCAK_RND table is packed before DECODE, the first table of the rest
-/// in AIR order, and in the rollback every one after it. The partition moves,
-/// the tables and their counts do not, and both proofs verify under the
-/// unchanged verifier. The default is the knob on.
+/// ★ The slot plan packs KECCAK_RND's tables by their kind and never with
+/// DECODE, which the page group holds, so handing them on first
+/// ([`Deviations::keccak_rnd_first`], the block's default) or in AIR order
+/// makes the same groups of KECCAK_RND and the same page group. The tables and
+/// their counts do not move, and the proofs verify under the unchanged verifier.
 #[test]
-fn keccak_rnd_first_is_the_default_moves_the_partition_and_verifies() {
+fn keccak_rnd_first_leaves_its_groups_and_the_page_group_alone() {
     let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
@@ -2462,20 +2481,22 @@ fn keccak_rnd_first_is_the_default_moves_the_partition_and_verifies() {
         keccak_rnd.len()
     );
     let flat = |p: &BlockWhirProof| p.groups.iter().flatten().copied().collect::<Vec<u32>>();
-    let at = |order: &[u32], t: u32| order.iter().position(|&x| x == t).expect("in a group");
-    let before_decode = |p: &BlockWhirProof| {
-        let order = flat(p);
-        let d = at(&order, decode);
-        keccak_rnd.iter().filter(|&&t| at(&order, t) < d).count()
+    let kinds = kinds_of(&default, &elf, &format);
+    let keccak_rnd_groups = |p: &BlockWhirProof| -> Vec<Vec<u32>> {
+        let held = |g: &&Vec<u32>| g.iter().any(|t| keccak_rnd.contains(t));
+        p.groups.iter().filter(held).cloned().collect()
     };
-    assert_eq!(before_decode(&default), keccak_rnd.len(), "the default");
-    assert_eq!(before_decode(&first), keccak_rnd.len(), "KECCAK_RND first");
-    assert_eq!(before_decode(&rollback), 0, "the rollback: AIR order");
     assert_eq!(default.groups, first.groups, "the default's partition");
-    assert_ne!(
-        rollback.groups, default.groups,
-        "the partition did not move"
-    );
+    for (what, p) in [("the default", &default), ("the rollback", &rollback)] {
+        let pages = page_groups(p, &kinds);
+        assert!(pages.concat().contains(&decode), "{what}: DECODE");
+        assert_eq!(pages, page_groups(&default, &kinds), "{what}: the pages");
+        assert_eq!(
+            keccak_rnd_groups(p),
+            keccak_rnd_groups(&default),
+            "{what}: KECCAK_RND's groups"
+        );
+    }
     let sorted = |p: &BlockWhirProof| {
         let mut v = flat(p);
         v.sort_unstable();
@@ -2645,13 +2666,12 @@ fn a_partition_over_the_group_maximum_is_refused() {
     assert!(verify(&proof, &elf, &exact));
 }
 
-/// ★ The prover refuses a partition over the group maximum instead of
-/// proving a block the verifier refuses: as its groups close, saying how far
-/// the block got (the group that went over, not a total), at small windows
-/// and at the production window; the verifier refuses the honest proof under
-/// the tighter maximum.
+/// ★ A block whose slot plan passes the group maximum is proved again with the
+/// ordinary packing (the page group kept), which needs fewer groups: at small
+/// windows and at the production window. The verifier takes that proof under the
+/// maximum, and refuses the slot plan's own under it.
 #[test]
-fn the_prover_refuses_a_partition_over_the_group_maximum() {
+fn a_block_over_the_group_maximum_is_proved_with_the_ordinary_packing() {
     let elf = asm_elf_bytes("all_instructions_64");
     let format = many_groups();
     for opts in [
@@ -2665,17 +2685,10 @@ fn the_prover_refuses_a_partition_over_the_group_maximum() {
             max_groups: n - 1,
             ..format
         };
-        let refused = prove_block_whir_with(
-            &elf,
-            &[],
-            &ProofOptions::default_test_options(),
-            &tight,
-            &opts,
-            &Deviations::default(),
-        );
-        let Err(crate::Error::InvalidTableCounts(prover)) = refused else {
-            panic!("the prover proved {n} groups over a maximum of {}", n - 1);
-        };
+        let packed = prove(&elf, &tight, &opts);
+        assert!(packed.groups.len() < n, "{} groups", packed.groups.len());
+        page_groups(&packed, &kinds_of(&packed, &elf, &tight));
+        assert!(verify(&packed, &elf, &tight));
         let Err(crate::Error::InvalidTableCounts(verifier)) =
             verify_block_whir(&proof, &elf, &ProofOptions::default_test_options(), &tight)
         else {
@@ -2685,12 +2698,36 @@ fn the_prover_refuses_a_partition_over_the_group_maximum() {
             verifier,
             format!("{n} groups — a block takes at most {}", n - 1)
         );
+    }
+}
+
+/// ★ A block no packing fits is refused by the prover as its groups close, saying how far the
+/// block got: under a maximum of one group, which the page group alone takes.
+#[test]
+fn the_prover_refuses_a_block_no_packing_fits() {
+    let elf = asm_elf_bytes("all_instructions_64");
+    let one = BlockFormat {
+        max_groups: 1,
+        ..many_groups()
+    };
+    for opts in [
+        streamed(MaxRowsConfig::small(), 16, 3),
+        options(MaxRowsConfig::small(), 16),
+    ] {
+        let refused = prove_block_whir_with(
+            &elf,
+            &[],
+            &ProofOptions::default_test_options(),
+            &one,
+            &opts,
+            &Deviations::default(),
+        );
+        let Err(crate::Error::InvalidTableCounts(why)) = refused else {
+            panic!("the prover proved over a maximum of one group");
+        };
         assert_eq!(
-            prover,
-            format!(
-                "a block takes at most {} groups; this one reached {n} as its groups close",
-                n - 1
-            )
+            why,
+            "a block takes at most 1 groups; this one reached 2 as its groups close"
         );
     }
 }
@@ -5851,11 +5888,10 @@ fn keccak_rnd_in_its_own_groups_proves_and_verifies() {
         "the same hand-out"
     );
     let alone = |p: &BlockWhirProof| p.groups.iter().filter(|g| g.iter().all(kr)).count();
-    // At this stack the arrival order mixes the streamed tables with the
-    // chunks (a group may still close on KECCAK_RND's alone); their own
-    // groups hold them alone.
+    // The slot plan gives KECCAK_RND's streamed tables slots of their own kind,
+    // so they stay apart from the other chunks even with their own groups off.
     assert!(
-        mixed(&off) > mixed(&own).max(1),
+        mixed(&off) <= 1 && alone(&off) >= 1,
         "off: {} mixed, {} alone, KECCAK_RND {range:?}: {:?}",
         mixed(&off),
         alone(&off),
