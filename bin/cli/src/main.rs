@@ -368,8 +368,7 @@ enum Commands {
         #[arg(long, value_parser = block_pipeline, default_value = "levels")]
         pipeline: String,
 
-        /// Require this compression profile. With `--fixed-key` and no `--compression`, the
-        /// profile is the one the entry names (never the environment's).
+        /// Require this compression profile.
         #[arg(long, value_parser = compression_parser(), conflicts_with = "statement")]
         compression: Option<ProofCompression>,
 

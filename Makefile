@@ -954,6 +954,9 @@ lint:
 	# cubin stubs when nvcc is absent, so this checks on a GPU-less host (CI lint runner, dev laptop)
 	# too — no GPU required. Catches cuda-gated breakage that the non-cuda passes above miss.
 	cargo clippy --workspace --all-targets --features lambda-vm-prover/cuda -- -D warnings -A clippy::op_ref
+	# The cli's default (designb-v3) reaches the prover in every workspace pass above, so the
+	# prover's plain set with cuda is linted on its own here.
+	cargo clippy -p lambda-vm-prover --all-targets --features cuda -- -D warnings -A clippy::op_ref
 	# `hash-metrics` is host-only and off by default, so no pass above compiles it.
 	# Without this line the feature can rot untouched. Lints, does not run:
 	# its tests are in the `test` target.

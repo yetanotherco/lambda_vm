@@ -29,9 +29,9 @@ pub(in crate::block_whir) struct Job<'a> {
     late: Option<(super::cut::LateSide, LateCut)>,
     /// A worker's counts sent at its finish ([`EarlyCounts`]), or `None`.
     counts_at_finish: Option<EarlyCounts>,
-    /// Route 2 on the two-machine pair (`prove --fixed` with a topology): the range packs its
-    /// tables by slot class and labels its groups by class, owner and rank
-    /// ([`crate::block_whir::slot_plan::OwnedLabeler`]); owner 0 the prefix range, 1 the terminal.
+    /// Route 2 on the two-machine pair: the range packed its tables by slot class and labelled its
+    /// groups by class, owner and rank ([`crate::block_whir::slot_plan::OwnedLabeler`]). Always
+    /// off: the fixed pair that set it is gone; the base's packing still reads it.
     route2_pair: bool,
 }
 
@@ -48,8 +48,8 @@ pub(in crate::block_whir) struct LateCut {
     deadline: Instant,
     /// Set by [`Self::cancel`].
     cancelled: AtomicBool,
-    /// Route 2 pair: the attempt's cut lies on the 12-window grid ([`Self::with_grid`]), a
-    /// parameter of this attempt's placement.
+    /// Route 2 pair: the attempt's cut on the 12-window grid. Always off: the fixed pair that set
+    /// it is gone; the cut code still reads it.
     grid: bool,
 }
 

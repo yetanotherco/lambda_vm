@@ -1220,6 +1220,17 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    if version == FIXED_FILE_VERSION || version == FIXED_PAIR_FILE_VERSION {
+        return Some(format!(
+            "block proof version {version:#x}: a route 2 fixed-chain file{}, which this release no \
+             longer verifies; verify it with the release that made it",
+            if version == FIXED_PAIR_FILE_VERSION {
+                " (a pair's)"
+            } else {
+                ""
+            }
+        ));
+    }
     if LAST_FILE_VERSIONS_BEFORE_STEP_PIECES.contains(&version)
         || LAST_FILE_VERSIONS_TIER_EVAL_BEFORE_STEP_PIECES
             .contains(&(version & !CLUSTER_FILE_VERSIONS))
@@ -1826,6 +1837,21 @@ pub(crate) mod test_last {
 
     pub(super) fn get() -> Option<LastLevel> {
         LAST.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+mod fixed_file_tests {
+    use super::*;
+
+    /// Route 2's fixed chain is gone; its files (6, a pair's 8) are refused by name, not as an
+    /// unknown version.
+    #[test]
+    fn a_fixed_chain_file_is_refused_by_name() {
+        for v in [FIXED_FILE_VERSION, FIXED_PAIR_FILE_VERSION] {
+            let refusal = earlier_format_refusal(v).expect("a fixed-chain file is refused");
+            assert!(refusal.contains("route 2 fixed-chain file"), "{refusal}");
+        }
     }
 }
 

@@ -7249,9 +7249,8 @@ pub(super) fn prove_block_levels_program(
     )
 }
 
-/// [`prove_block_levels_program`] under the caller's fixed-route request (`fixed`): the levels
-/// driver ([`prove_levels_with_base`]) over this machine's own base, proved here
-/// ([`one_machine_base`]).
+/// [`prove_block_levels_program`]'s driver: the levels driver ([`prove_levels_with_base`]) over
+/// this machine's own base, proved here ([`one_machine_base`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prove_block_levels_routed(
     program: crate::block_whir::BlockProgram<'_>,
@@ -7813,6 +7812,8 @@ pub(crate) fn prove_levels_with_base<T>(
                     true,
                     waves_in_order_on,
                     setup,
+                    // Pinned level-1 records: only the removed fixed pair's committed final
+                    // took them.
                     false,
                 )
             })
