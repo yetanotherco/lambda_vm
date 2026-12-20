@@ -138,6 +138,28 @@ impl kc_body::piece::PieceOut<LfmBuilder> for SqueezedState {
     }
 }
 
+/// [`SqueezedState`] with the lanes of the buffer word a draw left half read (its other candidate
+/// is the next one), so a transcript resumed from it emits what the one it was taken from would: a
+/// piece's port and output ([`kc_body::tr::Transcript::State`]). Every other word of the buffer is
+/// read whole or not at all at a candidate boundary, so its lanes are not carried.
+#[derive(Clone, Debug)]
+pub struct DrawnState {
+    pub(crate) state: SqueezedState,
+    pub(crate) lanes: Option<[Felt; 4]>,
+}
+
+impl kc_body::piece::PieceOut<LfmBuilder> for DrawnState {
+    fn put(&self, w: &mut kc_body::piece::Wires<LfmBuilder>) {
+        self.state.put(w);
+        w.felt_run(self.lanes.as_ref().map_or(&[], |l| &l[..]));
+    }
+    fn take(w: &mut kc_body::piece::Wires<LfmBuilder>) -> Self {
+        let state = SqueezedState::take(w);
+        let lanes = (w.take_tag() != 0).then(|| core::array::from_fn(|_| w.take_felt()));
+        DrawnState { state, lanes }
+    }
+}
+
 /// A bounded tail of the pending segment (route 2, B2): up to `halves.len()` runtime halves of
 /// which the first `len` bytes are absorbed, `len` a cell equal to one of `reachable`. It ends the
 /// segment: nothing is appended after it before the squeeze or state read that hashes it.
@@ -990,6 +1012,39 @@ impl TranscriptReplay {
             live: None,
             seed: None,
         }
+    }
+
+    /// The buffer word the next candidate reads, when the one before it read its other half
+    /// ([`Self::half`]: two candidates a word, the last word first).
+    fn half_read_word(&self) -> Option<usize> {
+        let i = self.out_pos / CANDIDATE_BYTES;
+        (i % 2 == 1 && i < CANDIDATES_PER_SQUEEZE).then(|| 2 * (CANDIDATES_PER_SQUEEZE - 1 - i) / 4)
+    }
+
+    /// The whole state of a transcript standing just after a draw ([`DrawnState`]); `None` anywhere
+    /// else, and under a live cell, which a resumed transcript would not hold.
+    pub(crate) fn drawn_state(&self) -> Option<DrawnState> {
+        if self.live.is_some() {
+            return None;
+        }
+        let state = self.squeezed_state()?;
+        let lanes = match (self.half_read_word(), &self.buf) {
+            (Some(w), Some(buf)) => Some(buf.lanes[w]?),
+            _ => None,
+        };
+        Some(DrawnState { state, lanes })
+    }
+
+    /// Resume replay at a [`DrawnState`].
+    pub(crate) fn from_drawn_state(s: DrawnState) -> Self {
+        let mut t = Self::from_squeezed_state(s.state);
+        if let (Some(w), Some(buf)) = (t.half_read_word(), &mut t.buf) {
+            assert!(s.lanes.is_some(), "a half-read word carries its lanes");
+            buf.lanes[w] = s.lanes;
+        } else {
+            assert!(s.lanes.is_none(), "lanes of no half-read word");
+        }
+        t
     }
 
     /// Mark every later field draw live under `live` (a boolean cell), or always (`None`): see

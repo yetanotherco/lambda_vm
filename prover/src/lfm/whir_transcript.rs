@@ -315,6 +315,18 @@ impl WhirTranscript {
         }
     }
 
+    /// The whole state just after a draw ([`TranscriptReplay::drawn_state`]).
+    pub(crate) fn drawn_state(&self) -> Option<super::transcript_replay::DrawnState> {
+        self.t.drawn_state()
+    }
+
+    /// Resume at a state just after a draw ([`TranscriptReplay::from_drawn_state`]).
+    pub(crate) fn from_drawn_state(state: super::transcript_replay::DrawnState) -> Self {
+        Self {
+            t: TranscriptReplay::from_drawn_state(state),
+        }
+    }
+
     /// Whether a runtime absorb here starts on a 4-byte boundary of the
     /// BLAKE3 segment, where its halves go in as they stand: off one, each is
     /// spliced byte by byte ([`append_runtime_halves`]).
@@ -544,13 +556,13 @@ impl kc_body::tr::Transcript<LfmBuilder> for WhirTranscript {
     fn absorb_state(&mut self, b: &mut LfmBuilder, state: &WrapDigest) {
         WhirTranscript::absorb_state(self, b, *state)
     }
-    type State = super::transcript_replay::SqueezedState;
+    type State = super::transcript_replay::DrawnState;
     fn squeezed(&self) -> Self::State {
-        self.squeezed_state()
+        self.drawn_state()
             .expect("the transcript stands just after a draw")
     }
     fn resumed(state: Self::State) -> Self {
-        WhirTranscript::from_squeezed_state(state)
+        WhirTranscript::from_drawn_state(state)
     }
     fn mux_state(
         b: &mut LfmBuilder,
@@ -558,7 +570,14 @@ impl kc_body::tr::Transcript<LfmBuilder> for WhirTranscript {
         old: &Self::State,
         new: &Self::State,
     ) -> Self::State {
-        super::route2_counts::mux_squeezed_state(b, bit, old, new)
+        assert!(
+            old.lanes.is_none() && new.lanes.is_none(),
+            "a state is selected with no half-read word"
+        );
+        super::transcript_replay::DrawnState {
+            state: super::route2_counts::mux_squeezed_state(b, bit, &old.state, &new.state),
+            lanes: None,
+        }
     }
 }
 
