@@ -3993,7 +3993,9 @@ fn units_of_parts(parts: &WalkParts) -> Vec<(usize, usize)> {
 
 /// ★ The full-emission walk of the full check: every group's body run, with nothing of the release
 /// but its ROM and its shape table. No macro record, no K / C replay, no stamped piece call and no
-/// closed item, by the counters of the walk itself ([`nothing_taken`]), not by how it is called.
+/// closed item. The first five counters of [`nothing_taken`] are the walk's own. The last is the
+/// process's: it shows that no record was closed for the first time meanwhile, not that none closed
+/// earlier was read; the walk never calls the closed library ([`kcclose::closed_lib`]).
 fn full_emission(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,
@@ -4018,7 +4020,7 @@ fn full_emission(
 }
 
 /// Refuses a walk that took anything from the release: `calls` stamped calls in its groups, `closed`
-/// macro records closed while it ran. The counters, named.
+/// macro records the process closed for the first time while it ran. The counters, named.
 fn nothing_taken(st: &Stats, calls: usize, closed: usize) -> Result<String, String> {
     let taken = [
         ("macro records", st.hits),
@@ -4026,7 +4028,7 @@ fn nothing_taken(st: &Stats, calls: usize, closed: usize) -> Result<String, Stri
         ("K / C replays", st.kc_replayed),
         ("stamped piece calls", st.stamped.max(st.stamped_leaves)),
         ("stamped calls", calls),
-        ("closed records", closed),
+        ("records first closed meanwhile", closed),
     ];
     if let Some((what, n)) = taken.iter().find(|t| t.1 != 0) {
         return Err(format!(
