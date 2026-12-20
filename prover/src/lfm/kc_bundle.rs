@@ -1588,7 +1588,9 @@ mod tests {
         );
         let callers = |f: &str| sites(&format!("{f}("), &format!("fn {f}"));
         let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
-            v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+            v.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
         };
         assert_eq!(
             callers("walk_schedule"),
