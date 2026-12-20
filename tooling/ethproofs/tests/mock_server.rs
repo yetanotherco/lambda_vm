@@ -1945,3 +1945,93 @@ fn a_publisher_that_panics_stops_no_other() {
     let sent: Vec<u64> = [BLOCK].into_iter().chain(BLOCK..BLOCK + 8).collect();
     assert_eq!(proved.proved(), sent);
 }
+
+/// A sink that refuses every send of `bad`, and tries again for as long as
+/// its check lets it. The first send waits for `go`.
+struct NeverAccepts {
+    bad: u64,
+    posts: Posts,
+    go: Arc<AtomicBool>,
+}
+
+impl Sink for NeverAccepts {
+    fn dry_run(&self) -> bool {
+        true
+    }
+
+    fn post(&mut self, _: &str, _: &Value) -> Result<PostOutcome, String> {
+        unreachable!("a proof is posted with its check")
+    }
+
+    fn post_checked(
+        &mut self,
+        path: &str,
+        body: &Value,
+        before_send: &mut dyn FnMut() -> Result<(), String>,
+        watch: &mut dyn FnMut(Attempt<'_>),
+    ) -> Result<PostOutcome, String> {
+        let block = body["block_number"].as_u64().unwrap();
+        loop {
+            before_send()?;
+            watch(Attempt::Start);
+            self.posts.0.lock().unwrap().push((path.to_owned(), block));
+            wait_until("the first answer", || self.go.load(Ordering::SeqCst));
+            if block != self.bad {
+                watch(Attempt::End("200"));
+                return Ok(PostOutcome::DryRun);
+            }
+            watch(Attempt::End("503"));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// A proof that keeps failing is retried on while nothing else waits, and
+/// gives way after its three quick attempts once another proof does.
+#[test]
+fn a_failing_proof_gives_way_to_a_waiting_one() {
+    for waits_from_the_start in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, release) = follower_tools(dir.path());
+        std::fs::write(release, "").unwrap();
+        let (posts, open) = (Posts::default(), Arc::new(AtomicBool::new(true)));
+        let go = Arc::new(AtomicBool::new(!waits_from_the_start));
+        let status = || Box::new(gated(&Posts::default(), &open, PostOutcome::DryRun));
+        let verifier =
+            Verifier::build(&tools, &dir.path().join("ethrex.elf"), dir.path(), 2).unwrap();
+        let proved = NeverAccepts {
+            bad: BLOCK,
+            posts: posts.clone(),
+            go: Arc::clone(&go),
+        };
+        let follower = start_follower(
+            tools,
+            None,
+            verifier,
+            status(),
+            status(),
+            vec![Box::new(proved)],
+        );
+        let tries = || {
+            posts
+                .of("/proofs/proved")
+                .iter()
+                .filter(|n| **n == BLOCK)
+                .count()
+        };
+        prove(&follower, dir.path(), BLOCK);
+        if !waits_from_the_start {
+            wait_until("long retries", || tries() > 5);
+        }
+        prove(&follower, dir.path(), BLOCK + 1);
+        // The proof's file appears just before its hand-off.
+        std::thread::sleep(Duration::from_millis(200));
+        go.store(true, Ordering::SeqCst);
+        wait_published(&posts, BLOCK + 1);
+        if waits_from_the_start {
+            assert_eq!(tries(), 3);
+        }
+        let _ = follower.shutdown();
+        assert_eq!(posts.of("/proofs/proved").last(), Some(&(BLOCK + 1)));
+    }
+}
