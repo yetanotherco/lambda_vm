@@ -483,25 +483,54 @@ impl KcBundle {
     }
 }
 
+/// Where a bundle's stamp lies: after the magic, the format version, the domain's length and the
+/// domain.
+fn stamp_at(bytes: &[u8]) -> Result<std::ops::Range<usize>, String> {
+    let mut r = Rd { b: bytes, at: 0 };
+    if r.take(8, "magic")? != KC_BUNDLE_MAGIC {
+        return Err("not a K / C bundle (magic)".into());
+    }
+    r.u32("version")?;
+    let n = r.u32("domain length")? as usize;
+    r.take(n, "domain")?;
+    let at = r.at;
+    r.d32("source digest")?;
+    Ok(at..r.at)
+}
+
+/// A bundle's name for people: the first 8 bytes of the BLAKE3 of its bytes without the stamp. A
+/// release's two bundles differ in the stamp alone ([`same_after_the_stamp`]), so the prover that
+/// made a file and the verifier that refuses it print one name, or two when their releases differ.
+/// The name identifies, it doesn't authenticate: a verifier key pins the full digest, stamp
+/// included ([`super::designb_host::verify::check_kc_pin`]).
+fn name_of(bytes: &[u8]) -> Result<String, String> {
+    let stamp = stamp_at(bytes)?;
+    let mut h = blake3::Hasher::new();
+    h.update(&bytes[..stamp.start]).update(&bytes[stamp.end..]);
+    Ok(hex(h.finalize().as_bytes())[..16].to_string())
+}
+
+/// [`name_of`] the bundle this process read, or why it has none to give. Only printed: nothing is
+/// decided by it. The file is read a second time, and only if the name is asked for, so that a
+/// verify which refuses nothing doesn't pay a second hash of the bundle.
+pub(crate) fn loaded_name() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let (path, bundle) = release_bundle().ok()??;
+        let bytes = std::fs::read(path).ok()?;
+        let same = *blake3::hash(&bytes).as_bytes() == bundle.file_digest;
+        let name = same.then(|| name_of(&bytes).ok()).flatten();
+        Some(name.unwrap_or_else(|| "its file has changed since it was read".into()))
+    })
+    .as_deref()
+}
+
 /// A release has two bundles, one made by the prover's build and one by the verifier's: the stamp
 /// covers the cargo features, so each build takes its own alone. Both must say the same, since the
 /// prover pages by one what the verifier reads by the other: `prover` equals `verifier` in every
 /// byte but the stamp. The error names the first byte that differs.
 pub(crate) fn same_after_the_stamp(prover: &[u8], verifier: &[u8]) -> Result<(), String> {
-    // Magic, format version, the domain's length and the domain, then the stamp.
-    let stamp = |bytes: &[u8]| -> Result<std::ops::Range<usize>, String> {
-        let mut r = Rd { b: bytes, at: 0 };
-        if r.take(8, "magic")? != KC_BUNDLE_MAGIC {
-            return Err("not a K / C bundle (magic)".into());
-        }
-        r.u32("version")?;
-        let n = r.u32("domain length")? as usize;
-        r.take(n, "domain")?;
-        let at = r.at;
-        r.d32("source digest")?;
-        Ok(at..r.at)
-    };
-    let (p, v) = (stamp(prover)?, stamp(verifier)?);
+    let (p, v) = (stamp_at(prover)?, stamp_at(verifier)?);
     if prover[p.clone()] == verifier[v.clone()] {
         return Err("both bundles were made by one build: give the prover build's".into());
     }
@@ -920,8 +949,8 @@ pub(crate) fn collecting() -> bool {
 }
 
 /// The bundle a verifier key pinned in this process ([`KC_PINNED`]), else none. Read by the
-/// verifier's walk alone (`designb_host::verify::walk_schedule`), which puts it in the walk's
-/// context (`sched2::Ctx::kc`).
+/// verifier's walk (`designb_host::verify::walk_schedule`), which puts it in the walk's context
+/// (`sched2::Ctx::kc`), and by a refusal's words ([`super::release_files::last_proof_refusal`]).
 pub(crate) fn pinned_bundle() -> Option<&'static KcBundle> {
     if KC_PINNED.load(std::sync::atomic::Ordering::SeqCst)
         && let Ok(Some((_, b))) = release_bundle()
@@ -1698,6 +1727,7 @@ mod tests {
     /// stamp's own rule) gives another stamp, and a bundle made under it is refused.
     /// Two builds' bundles of one release differ in the stamp alone. One other byte on either side
     /// of it, a longer file and the same build's bundle twice are each refused.
+    /// They also have one name ([`name_of`]), and a bundle with other bytes has another.
     #[test]
     fn two_builds_bundles_of_a_release_differ_in_the_stamp_alone() {
         let bundle = |domain: &[u8], stamp: u8, rest: &[u8]| {
@@ -1711,6 +1741,11 @@ mod tests {
         };
         let verifier = bundle(b"domain", 1, b"records");
         same_after_the_stamp(&bundle(b"domain", 2, b"records"), &verifier).expect("the same");
+        let name = |b: &[u8]| name_of(b).expect("a name");
+        assert_eq!(name(&bundle(b"domain", 2, b"records")), name(&verifier));
+        assert_ne!(name(&bundle(b"domain", 2, b"recorde")), name(&verifier));
+        assert_eq!(name(&verifier).len(), 16);
+        name_of(b"not a bundle").expect_err("no stamp");
         for (prover, why) in [
             (bundle(b"domain", 1, b"records"), "one build"),
             (bundle(b"domain", 2, b"recordz"), "differ at byte"),

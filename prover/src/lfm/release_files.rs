@@ -32,6 +32,39 @@ pub fn allow_no_bundle() -> Result<(), String> {
     Ok(())
 }
 
+/// The name of the bundle this process proves with ([`super::kc_bundle::loaded_name`]), for a
+/// prover's own log; `None` without one.
+pub fn bundle_name() -> Option<&'static str> {
+    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    return super::kc_bundle::loaded_name();
+    #[cfg(not(all(feature = "canon-tiers", not(feature = "blake2b-320"))))]
+    None
+}
+
+/// The words of the last proof's refusal `why`. Level 1's program depends on the bundle, so a file
+/// made with another one than the key pins is refused as a wrong proof is: at the last proof's
+/// layer relation, the first check that reads the program. Under a key that pins a bundle, both
+/// causes and the pinned bundle's name are added there. Only words: the verdict is the caller's,
+/// and nothing is read from the file.
+pub(crate) fn last_proof_refusal(why: String) -> String {
+    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    let pinned = super::kc_bundle::pinned_bundle().and_then(|_| bundle_name());
+    #[cfg(not(all(feature = "canon-tiers", not(feature = "blake2b-320"))))]
+    let pinned = None;
+    with_both_causes(why, pinned)
+}
+
+fn with_both_causes(why: String, pinned: Option<&str>) -> String {
+    match pinned {
+        Some(name) if why.contains("LayerRelationMismatch") => format!(
+            "{why}: the proof does not match the program this key rebuilds. Either the proof is \
+             wrong, or it was made with another K / C and piece bundle than the one this key pins \
+             ({name})"
+        ),
+        _ => why,
+    }
+}
+
 /// Layout v3: a prove with no bundle is refused by name before it starts. Its page order is
 /// another one than the release's, so its file would be refused only once it is proved.
 pub(crate) fn refuse_without_bundle() -> Result<(), String> {
@@ -406,6 +439,28 @@ pub(crate) mod tests {
         let mut files = ReleaseFiles::default();
         files.0[i] = Some([d; 32]);
         files
+    }
+
+    /// Both causes are named where a program mismatch shows, under a pinned bundle alone: every
+    /// other refusal keeps its words.
+    #[test]
+    fn a_program_mismatch_under_a_pinned_bundle_names_both_causes() {
+        let why = "it does not verify: LayerRelationMismatch { layer: 1 }";
+        let worded = with_both_causes(why.into(), Some("0123456789abcdef"));
+        assert!(worded.starts_with(why), "{worded}");
+        for part in [
+            "does not match the program this key rebuilds",
+            "the proof is wrong, or it was made with another K / C and piece bundle",
+            "(0123456789abcdef)",
+        ] {
+            assert!(worded.contains(part), "{worded}");
+        }
+        assert_eq!(with_both_causes(why.into(), None), why);
+        let other = "it does not verify: OpeningRejected";
+        assert_eq!(
+            with_both_causes(other.into(), Some("0123456789abcdef")),
+            other
+        );
     }
 
     /// Absent and other digests are compared alike, and the refusal names the file alone. The two

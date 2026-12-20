@@ -762,6 +762,32 @@ fn a_release_w_one_card_file_refuses_every_tamper() {
     every_tamper_is_refused(false, version, &count, Some(TIER_RULE));
 }
 
+/// A good file (`TAMPER_PROOF`, either layout) made with another bundle than `TAMPER_KEY` pins:
+/// refused, and the refusal says so and names the pinned bundle.
+#[test]
+#[ignore = "needs a file made with another bundle: TAMPER_PROOF, TAMPER_ELF, TAMPER_KEY and the release's words"]
+fn a_file_of_another_bundle_is_refused_with_the_pinned_bundles_name() {
+    let read = |name: &str| {
+        let path = std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{name} {path}: {e}"))
+    };
+    let (bytes, elf) = (read("TAMPER_PROOF"), read("TAMPER_ELF"));
+    let key = VerifierKey::from_bytes(&read("TAMPER_KEY")).expect("the verifier key");
+    let parts = Parts::of(&bytes, bytes[8] == CLUSTER_COMPRESSION_FILE_VERSION);
+    let why = parts.verify(&elf, key.read_mode());
+    let why = why.expect_err("a file of another bundle");
+    println!("OTHER BUNDLE: {why}");
+    let name = super::release_files::bundle_name().expect("a bundle");
+    for part in [
+        final_proof(&parts),
+        "LayerRelationMismatch",
+        "made with another K / C and piece bundle",
+        name,
+    ] {
+        assert!(why.contains(part), "{why}");
+    }
+}
+
 /// A design W file made before its last level's own query grind (`TAMPER_PROOF`, two cards or one),
 /// read as compression 5 under this build's numbers: only its header bytes changed, and the tier
 /// files and the key that pins them may be the old release's, whose rule is compression 5's. It is

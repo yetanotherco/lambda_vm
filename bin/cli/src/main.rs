@@ -1154,8 +1154,9 @@ fn cmd_prove_block_series(
                 // A stdin series is resident: its one-time pool lock is left out.
                 let levels = (levels - lock).max(0.0);
                 println!(
-                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · proof {}",
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles}{} · proof {}",
                     input.display(),
+                    bundle_field(),
                     output.display()
                 );
             }
@@ -1256,6 +1257,13 @@ fn estimated_mcycles(input_bytes: u64) -> f64 {
 // Below 14 million estimated cycles, the coordinator proves on its own card.
 const PAIR_ALONE_BELOW_MCYCLES: f64 = 14.0;
 
+/// The piece bundle a block was proved with, as a verifier's refusal names it.
+fn bundle_field() -> String {
+    prover::lfm::release_files::bundle_name()
+        .map(|name| format!(" · bundle {name}"))
+        .unwrap_or_default()
+}
+
 /// Prove the input series with one resident coordinator and workers.
 fn cmd_prove_cluster_series(
     elf: &Path,
@@ -1347,8 +1355,9 @@ fn cmd_prove_cluster_series(
                 // One resident coordinator: a one-time pool lock is left out.
                 let levels = (levels - lock).max(0.0);
                 println!(
-                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · {mode} · input {size} B · proof {}",
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · {mode} · input {size} B{} · proof {}",
                     input.display(),
+                    bundle_field(),
                     output.display()
                 );
             }

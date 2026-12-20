@@ -5112,10 +5112,10 @@ fn verify_levels_with_points(
         }
     };
     verify_wlfm(&final_artifacts, last, &last.public_words).map_err(|e| {
-        format!(
+        super::release_files::last_proof_refusal(format!(
             "the last level does not verify (this verifier checks the last level's format: \
              {last_level}, level 1 bound by evaluation; a proof made in another is refused): {e}"
-        )
+        ))
     })?;
     lap.stamp("last proof");
     if !top_claims(plan, &last.public_words[..top]) {
