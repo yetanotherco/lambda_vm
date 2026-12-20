@@ -3665,6 +3665,8 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     topology: &Topology,
     compression: ProofCompression,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
+    // Before the attempt: an error inside it may be answered by a local proof.
+    super::release_files::refuse_without_bundle()?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;
