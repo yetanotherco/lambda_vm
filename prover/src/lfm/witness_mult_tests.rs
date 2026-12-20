@@ -124,12 +124,21 @@ fn a_levels_airs_are_the_ones_built_for_it() {
             let alone = whir_lfm_airs_with(&options, wm);
             same(&made.air_refs(), &alone.air_refs(), &format!("chips, {wm}"));
         }
-        for shape in [
+        let mut shapes = vec![
             B3lShape::default(),
             B3lShape::of_rows(1, 0, 0, 0),
             B3lShape::of_rows(3, 5, 0, 2),
             B3lShape::of_rows(1 << 17, 1 << 21, 1 << 20, 9),
-        ] {
+        ];
+        // BLAKE2b's rounds, heads and spread table exist only in a build with that hash.
+        if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
+            for (b3, b2) in [(0, 1), (0, 1 << 17), (3, 1 << 14)] {
+                let shape = B3lShape::of_rows_with_tail(b3, b2, 5, 0, 2, false, None);
+                assert!(shape.has_spread() && !shape.b2l_rounds().is_empty());
+                shapes.push(shape);
+            }
+        }
+        for shape in shapes {
             let (made, alone) = (B3lAirs::of_level(&shape), B3lAirs::new(&shape, &options));
             same(&made.refs(), &alone.refs(), &format!("{shape:?}"));
         }

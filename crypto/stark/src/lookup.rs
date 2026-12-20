@@ -803,7 +803,7 @@ pub struct AirWithBuses<
     /// `meta`) — these use the cheaper F×E accumulation path.
     num_base: usize,
     /// Lazily captured flat IR of every transition constraint, built once on
-    /// first request (prover/GPU/tests only — the verify path never forces it).
+    /// first request. The AIRs a process keeps have it forced when they are made.
     /// Behind `Arc` so clones share the allocation instead of deep-copying the
     /// program (16-25K nodes on the big tables) per shard instance.
     constraint_program:
