@@ -202,6 +202,13 @@ fn coalesce(s: &LastShape) -> LastShape {
     out
 }
 
+/// `H`: `B` on the heads and selects alone, the round tables as they are.
+fn coalesce_small(s: &LastShape) -> LastShape {
+    let mut out = coalesce(s);
+    out.b3l[0] = s.b3l[0].clone();
+    out
+}
+
 /// `T`: each lean family's chunks under 2^16 in one padded chunk.
 fn lean_tail(s: &LastShape) -> LastShape {
     let mut out = s.clone();
@@ -294,7 +301,17 @@ pub fn census(name: &str, bytes: &[u8], code: &str) -> Result<(), String> {
             ("B", b.clone()),
             ("T", lean_tail(s)),
             ("BT", lean_tail(&b)),
+            ("H", coalesce_small(s)),
         ] {
+            // The same last level at blowup 16, for a chain that takes the one-card last format.
+            if compression == ProofCompression::Three {
+                println!(
+                    "WSC {name}@c4 shape {i} n={n} levels={levels:?} {tag} {} | {}",
+                    priced(e, &shape, ProofCompression::Four.last())
+                        .unwrap_or_else(|e| format!("REFUSED {e}")),
+                    shape_line(&shape)
+                );
+            }
             println!(
                 "WSC {name} shape {i} n={n} levels={levels:?} {tag} {} | {}",
                 priced(e, &shape, last).unwrap_or_else(|e| format!("REFUSED {e}")),
