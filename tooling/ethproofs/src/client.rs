@@ -2,6 +2,7 @@
 //! API base URL with a bearer key.
 
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -11,10 +12,13 @@ pub const POST_BUDGET: Duration = Duration::from_secs(60);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
+/// Idle connections kept: one for each sink that clones share an agent with.
+const IDLE_CONNECTIONS: usize = 4;
 
 fn agent(connect_timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .redirects(0)
+        .max_idle_connections_per_host(IDLE_CONNECTIONS)
         .timeout_connect(connect_timeout)
         .build()
 }
@@ -113,17 +117,23 @@ impl<W: Write> Sink for DryRun<W> {
 }
 
 /// Posts to `<base_url><path>` with `Authorization: Bearer <key>`. Retries a
-/// transport error, a 5xx or a 429. A 409 means already proved.
+/// transport error, a 5xx or a 429. A 409 means already proved. Clones share
+/// their connections and the pause that a 429 asks for.
+#[derive(Clone)]
 pub struct Http {
     agent: ureq::Agent,
     base_url: String,
     api_key: String,
     attempts: u32,
     backoff: Duration,
+    /// The most a retry waits, whatever `Retry-After` says.
+    longest_wait: Duration,
     /// For one attempt, its reply included.
     attempt_timeout: Duration,
     /// For all attempts of one post, retries and their checks included.
     budget: Duration,
+    /// No clone sends before this: the API's limit is for all of them.
+    paused_until: Arc<Mutex<Option<Instant>>>,
 }
 
 impl std::fmt::Debug for Http {
@@ -175,9 +185,45 @@ impl Http {
             api_key,
             attempts: 3,
             backoff: Duration::from_millis(500),
+            longest_wait: MAX_RETRY_WAIT,
             attempt_timeout: ATTEMPT_TIMEOUT,
             budget: POST_BUDGET,
+            paused_until: Arc::default(),
         })
+    }
+
+    /// Retries until the post's budget is spent, however many attempts that
+    /// takes: for a proof, which a short outage must not lose.
+    pub fn until_the_budget(mut self) -> Self {
+        self.attempts = u32::MAX;
+        self
+    }
+
+    /// Waits out a 429 that any clone received. False when that would take
+    /// the post past `deadline`.
+    fn wait_for_the_pause(&self, deadline: Instant) -> bool {
+        loop {
+            let until = *self
+                .paused_until
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            match until {
+                Some(until) if until >= deadline => return false,
+                Some(until) if until > now => std::thread::sleep(until - now),
+                _ => return true,
+            }
+        }
+    }
+
+    /// Holds every clone back for `delay`.
+    fn pause(&self, delay: Duration) {
+        let until = Instant::now() + delay;
+        let mut paused = self
+            .paused_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *paused = (*paused).max(Some(until));
     }
 
     /// Every wait of this sink divided by `factor`, for a replay in
@@ -186,6 +232,7 @@ impl Http {
     pub(crate) fn sped_up(self, factor: u32) -> Self {
         Self {
             backoff: self.backoff / factor,
+            longest_wait: self.longest_wait / factor,
             attempt_timeout: self.attempt_timeout / factor,
             budget: self.budget / factor,
             ..self
@@ -253,6 +300,9 @@ impl Sink for Http {
         let mut wait = self.backoff;
         let mut last = String::new();
         for attempt in 1..=self.attempts {
+            if !self.wait_for_the_pause(deadline) {
+                return Err(format!("POST {path}: retry deadline reached (HTTP 429)"));
+            }
             before_send()?;
             // Read after the check, which may itself take time.
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -295,6 +345,7 @@ impl Sink for Http {
                     if let Some(after) = response.header("Retry-After").and_then(retry_after) {
                         delay = delay.max(after);
                     }
+                    self.pause(delay.min(self.longest_wait));
                 }
                 Err(ureq::Error::Status(code, response)) if code < 500 => {
                     let reply = diagnostic(response, &self.api_key);
@@ -308,12 +359,12 @@ impl Sink for Http {
                 }
             }
             if attempt < self.attempts {
-                let delay = delay.min(MAX_RETRY_WAIT);
+                let delay = delay.min(self.longest_wait);
                 if delay >= deadline.saturating_duration_since(Instant::now()) {
                     return Err(format!("POST {path}: retry deadline reached ({last})"));
                 }
                 std::thread::sleep(delay);
-                wait = wait.saturating_mul(2);
+                wait = wait.saturating_mul(2).min(self.longest_wait);
             }
         }
         Err(format!(
@@ -356,5 +407,101 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    /// Serves `status` (with `Retry-After: 1` for a 429) until `recovers`,
+    /// then 200. Returns the URL and the times of the requests.
+    fn outage(status: u16, recovers: Duration) -> (String, Arc<Mutex<Vec<Instant>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let start = Instant::now();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                record.lock().unwrap().push(Instant::now());
+                // Up to its body, `null`: closing with unread bytes would
+                // reset the connection.
+                let mut request = Vec::new();
+                while !request.ends_with(b"null") {
+                    let mut byte = [0];
+                    if stream.read(&mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    request.push(byte[0]);
+                }
+                let status = if start.elapsed() < recovers {
+                    status
+                } else {
+                    200
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nRetry-After: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    /// An outage of 45 s answered with quick 503s (100 times faster here):
+    /// three attempts are spent in 1.5 s, a proof's retries outlast it.
+    #[test]
+    fn a_proof_outlasts_a_short_outage() {
+        let post = |persistent: bool| {
+            let (url, seen) = outage(503, Duration::from_millis(450));
+            let http = Http::new(&url, "key".into()).unwrap().sped_up(100);
+            let mut http = if persistent {
+                http.until_the_budget()
+            } else {
+                http
+            };
+            let outcome = http.post("/proofs/proved", &Value::Null);
+            let requests = seen.lock().unwrap().len();
+            (outcome, requests)
+        };
+        assert!(post(false).0.is_err());
+        let (outcome, requests) = post(true);
+        assert_eq!(outcome, Ok(PostOutcome::Accepted { proof_id: None }));
+        // Paced: the waits double up to 10 s.
+        assert!(requests <= 12, "{requests} requests");
+    }
+
+    /// The retries end with the budget when the outage does not.
+    #[test]
+    fn a_proof_is_given_up_when_its_budget_is_spent() {
+        let (url, _) = outage(503, Duration::from_secs(60));
+        let start = Instant::now();
+        let error = Http::new(&url, "key".into())
+            .unwrap()
+            .sped_up(100)
+            .until_the_budget()
+            .post("/proofs/proved", &Value::Null)
+            .unwrap_err();
+        assert!(
+            error.contains("retry deadline reached (HTTP 503)"),
+            "{error}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A 429 answered to one sink holds back its clones too, for as long as
+    /// the API asks.
+    #[test]
+    fn a_429_holds_every_clone_back() {
+        let (url, seen) = outage(429, Duration::from_millis(50));
+        let first = Http::new(&url, "key".into()).unwrap();
+        let mut other = first.clone();
+        let limited = std::thread::spawn({
+            let mut first = first;
+            move || first.post("/proofs/proved", &Value::Null)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        other.post("/proofs/proved", &Value::Null).unwrap();
+        limited.join().unwrap().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[1] - seen[0] >= Duration::from_secs(1));
     }
 }
