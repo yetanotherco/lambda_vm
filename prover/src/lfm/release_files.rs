@@ -165,7 +165,13 @@ fn chain_held(
     };
     let chain = |c: ProofCompression, n: usize| file.is_range_chain(c.stop(), c.last(), n);
     if chain(compression, machines) {
-        return Ok(());
+        let w = super::cluster_levels::is_w_rule(&file.rule);
+        return super::last_level::refuse_w_last_without_w(compression.last(), w).map_err(|e| {
+            format!(
+                "the {} ({}): {e}",
+                FILES[RANGE_TIERS].0, FILES[RANGE_TIERS].1
+            )
+        });
     }
     let counts = || 2..=MOST_MACHINES;
     if let Some(built) = counts().find(|&n| chain(compression, n)) {
@@ -501,6 +507,10 @@ pub(crate) mod tests {
         let mut w = range(Three, 2);
         w.rule.extend_from_slice(b" | design W: wraps | W list 00");
         held(&one(Three), &w, Three, 2).expect("design W's rule starts with the range rule");
+        if crate::lfm::last_level::W_LAST_GRIND.is_some() {
+            let e = held(&one(Three), &range(Three, 2), Three, 2).unwrap_err();
+            assert!(e.contains("does not state design W's rule"), "{e}");
+        }
         let e = held(&one(Four), &range(Four, 2), One, 2).unwrap_err();
         assert!(
             e.contains(FILES[TIERS].1) && e.contains("--compression 4"),

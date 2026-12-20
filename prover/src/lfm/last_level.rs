@@ -858,6 +858,20 @@ pub(crate) fn refuse_w_before_grind(last: LastLevel) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses two cards at compression 3 where the range tier file does not state design W's rule
+/// (`w`): the last level with its own query grind ([`W_LAST_GRIND`]) is design W's, under design W's
+/// numbers, and change U's range file keeps one last level a compression under its own.
+pub(crate) fn refuse_w_last_without_w(last: LastLevel, w: bool) -> Result<(), String> {
+    if W_LAST_GRIND.is_some() && last == ProofCompression::Three.last() && !w {
+        return Err(
+            "two cards at compression 3 are design W's in this build, and the range tier file does \
+             not state design W's rule: refused"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// The releases' versions of change U and design W: one card, the range files and design W's, each in
 /// page order version 2 and layout v3.
 const RELEASE_FILE_VERSIONS: [u8; 8] = [
