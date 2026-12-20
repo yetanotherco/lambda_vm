@@ -5,6 +5,7 @@
 //! order and the verifier's evaluation share one item function.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use super::super::{NONE, affine_runs, fe_i64};
@@ -419,6 +420,39 @@ pub(crate) fn piece_tmpl(fl: &Flat, lo: usize, hi: usize, rom: RowsOf<'_>) -> Re
     Ok(t)
 }
 
+/// A template of one repeat's leaf bodies and word offsets (from 0), every word its own lane
+/// ([`piece_tmpl`]'s, from a closed item; a leaf template the ROM does not hold is refused).
+pub(crate) fn tmpl_of(bodies: &[u128], woff: &[u32], rom: RowsOf<'_>) -> Result<Tmpl, String> {
+    if woff.len() != bodies.len() + 1 || woff.first() != Some(&0) {
+        return Err("layout v3: a closed item's word offsets".into());
+    }
+    let nl = *woff.last().unwrap_or(&0) as usize;
+    let mut t = Tmpl {
+        bodies: bodies.to_vec(),
+        woff: woff.to_vec(),
+        lane: (0..nl as u32).collect(),
+        cst_off: vec![0; nl],
+        first: Vec::with_capacity(bodies.len() + 1),
+        rows: [0; NUM_CHIPS],
+        nl,
+    };
+    let mut acc = [0u32; NUM_CHIPS];
+    for b in bodies {
+        t.first.push(acc);
+        let r = rom(*b).ok_or_else(|| {
+            format!("layout v3: leaf template {b:032x} is not in the key: refused")
+        })?;
+        for c in 0..NUM_CHIPS {
+            acc[c] += r[c];
+        }
+    }
+    t.first.push(acc);
+    for c in 0..NUM_CHIPS {
+        t.rows[c] = acc[c] as u64;
+    }
+    Ok(t)
+}
+
 /// Rule M: the call joins the open item iff its lanes are repeat 0's + n x delta, exactly in the
 /// integers (the second repeat sets the delta).
 pub(crate) fn rule_m(it: &mut It, lanes: &[u64]) -> bool {
@@ -542,6 +576,8 @@ pub(crate) struct V3 {
     /// them (glue), and (the verifier) those of the first that more than one record of their
     /// shape fits.
     pub(crate) kc: (usize, usize, usize),
+    /// K / C groups the verifier built directly from their admitted record (no leaf expanded).
+    pub(crate) direct: usize,
 }
 
 impl V3 {
@@ -576,13 +612,38 @@ impl V3 {
     /// value + repeat x delta + the template's offset, exactly in the integers) is the walk's
     /// leaves, leaf for leaf, in order. Returns the leaves checked.
     pub(crate) fn check_expansion(&self, parts: &[Flat]) -> Result<usize, String> {
-        let mut leaves: Vec<(u128, &[u64])> = Vec::new();
-        for fl in parts {
-            for k in 0..fl.len() {
-                leaves.push((fl.bodies[k], fl.words_of(k)));
+        self.check_expansion_held(parts, &[])
+    }
+
+    /// [`Self::check_expansion`] where part `pi` may be held (`held[pi]` leaves, its flat empty:
+    /// a K / C group the verifier built directly from its admitted record, whose items the load
+    /// check ties to that record): the items still tile every part in order (each item inside
+    /// one part, the held parts' leaf counts exact), and every leaf of the other parts is
+    /// checked. Returns the leaves checked word for word.
+    pub(crate) fn check_expansion_held(
+        &self,
+        parts: &[Flat],
+        held: &[usize],
+    ) -> Result<usize, String> {
+        // Per part: its first leaf, its leaves, its flat (none: held).
+        let mut segs: Vec<(usize, usize, Option<&Flat>)> = Vec::with_capacity(parts.len());
+        let mut total = 0usize;
+        for (pi, fl) in parts.iter().enumerate() {
+            let h = held.get(pi).copied().unwrap_or(0);
+            if h > 0 {
+                if fl.len() != 0 {
+                    return Err(format!("layout v3: held part {pi} has leaves"));
+                }
+                segs.push((total, h, None));
+                total += h;
+            } else if fl.len() > 0 {
+                segs.push((total, fl.len(), Some(fl)));
+                total += fl.len();
             }
         }
         let mut at = 0usize;
+        let mut si = 0usize;
+        let mut checked = 0usize;
         for (ii, it) in self.items.iter().enumerate() {
             let t = &self.tmpls[it.tmpl];
             if it.leaf0 != at {
@@ -591,13 +652,25 @@ impl V3 {
                     it.leaf0
                 ));
             }
+            while si < segs.len() && at >= segs[si].0 + segs[si].1 {
+                si += 1;
+            }
+            let Some(&(start, len, fl)) = segs.get(si) else {
+                return Err(format!("layout v3: item {ii} runs past the leaves"));
+            };
             let nb = t.bodies.len();
+            let span = it.n as usize * nb;
+            if at + span > start + len {
+                return Err(format!("layout v3: item {ii} runs past its part"));
+            }
+            let Some(fl) = fl else {
+                at += span;
+                continue;
+            };
             for q in 0..it.n as usize {
                 for j in 0..nb {
-                    let l = at + q * nb + j;
-                    let Some(&(body, words)) = leaves.get(l) else {
-                        return Err(format!("layout v3: item {ii} runs past the leaves"));
-                    };
+                    let l = at - start + q * nb + j;
+                    let (body, words) = (fl.bodies[l], fl.words_of(l));
                     let (a, b) = (t.woff[j] as usize, t.woff[j + 1] as usize);
                     if body != t.bodies[j] || words.len() != b - a {
                         return Err(format!(
@@ -618,15 +691,15 @@ impl V3 {
                     }
                 }
             }
-            at += it.n as usize * nb;
+            checked += span;
+            at += span;
         }
-        if at != leaves.len() {
+        if at != total {
             return Err(format!(
-                "layout v3: the items hold {at} leaves, the walk {}",
-                leaves.len()
+                "layout v3: the items hold {at} leaves, the walk {total}"
             ));
         }
-        Ok(at)
+        Ok(checked)
     }
 }
 
@@ -641,6 +714,7 @@ pub(crate) fn l1_items_v3(
     parts: &[Flat],
     cuts: &[Option<&[V3Call]>],
     closed: &[Option<Arc<super::kcclose::KcClosed>>],
+    direct: &[Option<Vec<super::kcclose::DirectItem>>],
     shapes: Option<&super::kcclose::ClosedLib>,
     kinds: Option<&[Vec<u8>]>,
     rom: RowsOf<'_>,
@@ -648,6 +722,7 @@ pub(crate) fn l1_items_v3(
     if parts.len() < 2
         || cuts.len() != parts.len() - 2
         || !(closed.is_empty() || closed.len() == cuts.len())
+        || !(direct.is_empty() || direct.len() == cuts.len())
     {
         return Err(format!(
             "layout v3: {} cuts and {} closed lists for {} parts",
@@ -670,6 +745,38 @@ pub(crate) fn l1_items_v3(
             Some(Some(c)) if inner && cuts[pi - 1].is_none() => Some(c),
             _ => None,
         };
+        // The verifier's direct build: the items resolved from the admitted record's recipes
+        // (`kcclose::direct_fit`), the group not expanded (`fl` empty).
+        if let (Some(c), Some(Some(d))) = (held, direct.get(pi.wrapping_sub(1))) {
+            if !fl.bodies.is_empty() || d.len() != c.items.len() {
+                return Err(format!(
+                    "layout v3: part {pi}: a direct K / C group with leaves or another item count"
+                ));
+            }
+            for (it, (lanes, delta, k)) in c.items.iter().zip(d) {
+                let t = tmpl_of(it.bodies(), it.woff(), rom)?;
+                let ti = *same_body
+                    .entry((t.bodies.clone(), t.woff.clone()))
+                    .or_insert_with(|| {
+                        v.tmpls.push(t);
+                        v.tmpls.len() - 1
+                    });
+                v.items.push(It {
+                    tmpl: ti,
+                    n: it.n,
+                    lanes: lanes.clone(),
+                    delta: delta.clone(),
+                    leaf0: leaf_at,
+                    per: it.per as usize,
+                    kinds: k.clone(),
+                    red: Vec::new(),
+                });
+                leaf_at += it.per as usize * it.n as usize;
+            }
+            v.kc.0 += 1;
+            v.direct += 1;
+            continue;
+        }
         let fit = held.and_then(|c| closed_fit(fl, c).map(|l| (c, l)));
         // Diagnostic (the verifier, whose leaf bodies are the records'): more than one record of
         // the group's shape fits it (the shape alone would not name its record).
@@ -926,6 +1033,42 @@ fn hint_items(
     Ok(())
 }
 
+/// The test and gate arm (set in code, never from the environment): the verifier also builds level
+/// 1's items from every group's expanded leaves and refuses unless they are its direct items and
+/// those expand to every leaf ([`verifier_v3`]).
+pub(crate) static FULL_CHECK: AtomicBool = AtomicBool::new(false);
+
+/// The first item (or template, as `items.len()` + its index) where `a` and `b` differ.
+pub(crate) fn first_item_difference(a: &V3, b: &V3) -> Option<usize> {
+    for (i, (x, y)) in a.items.iter().zip(&b.items).enumerate() {
+        if x.tmpl != y.tmpl
+            || x.n != y.n
+            || x.lanes != y.lanes
+            || x.delta != y.delta
+            || x.leaf0 != y.leaf0
+            || x.per != y.per
+            || x.kinds != y.kinds
+        {
+            return Some(i);
+        }
+    }
+    if a.items.len() != b.items.len() {
+        return Some(a.items.len().min(b.items.len()));
+    }
+    for (i, (x, y)) in a.tmpls.iter().zip(&b.tmpls).enumerate() {
+        if x.bodies != y.bodies
+            || x.woff != y.woff
+            || x.lane != y.lane
+            || x.cst_off != y.cst_off
+            || x.first != y.first
+            || x.rows != y.rows
+        {
+            return Some(a.items.len() + i);
+        }
+    }
+    (a.tmpls.len() != b.tmpls.len()).then_some(a.items.len() + a.tmpls.len().min(b.tmpls.len()))
+}
+
 /// ★ The verifier's layout v3 of level 1 from its walk: the walk's leaves ([`expand_parts`]),
 /// each word's recipe kind (the front and the tail: outside cells), the groups' cuts the walk
 /// collected from its own F / W / P emissions ([`super::pcut::live_cut`]; a cut whose leaf count
@@ -940,17 +1083,57 @@ pub(crate) fn verifier_v3(
     rom: &RomMap,
     workers: usize,
 ) -> Result<(V3, String), String> {
-    let t = Instant::now();
     let parts = v2
         .parts
         .as_ref()
         .ok_or("layout v3: the units hold no walk")?;
-    let flats = expand_parts(parts, workers, &mut Stats::default());
+    // K / C groups: their release macro's closed items by key (as the prover finds them); one
+    // whose ADMITTED record is that macro record (the same `Arc`, the walk's memo) is built
+    // directly from it, no leaf expanded ([`super::kcclose::direct_fit`]).
+    let t = Instant::now();
+    let kc = super::kcclose::kc_groups(plan)?;
+    if kc.len() != parts.keys.len() || kc.len() != parts.groups.len() {
+        return Err("layout v3: the walk's keys are not its groups'".into());
+    }
+    let keys: Vec<Option<String>> = parts
+        .keys
+        .iter()
+        .zip(&kc)
+        .map(|(k, &is)| is.then(|| k.clone()))
+        .collect();
+    let lib = super::kcclose::closed_lib()?.ok_or(
+        "layout v3 (one-card file version 23) pages each K / C group by its release macro's \
+         closed items: no release macros given: refused",
+    )?;
+    let closed = super::kcclose::closed_of(&keys)?;
+    let direct: Vec<Option<Vec<super::kcclose::DirectItem>>> = parts
+        .groups
+        .par_iter()
+        .zip(&closed)
+        .zip(&keys)
+        .map(|((g, c), k)| match (c, k) {
+            (Some(c), Some(k)) if g.cut.is_none() && lib.is_record_of(k, &g.rec) => {
+                super::kcclose::direct_fit(c, g, parts.front_end)
+            }
+            _ => None,
+        })
+        .collect();
+    let closed_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let flats = expand_parts_where(parts, workers, &mut Stats::default(), &|i| {
+        direct[i].is_none()
+    });
     let expand_ms = t.elapsed().as_secs_f64() * 1e3;
     let n = flats.len();
+    let mut held = vec![0usize; n];
     let mut kinds: Vec<Vec<u8>> = Vec::with_capacity(n);
     kinds.push(vec![3; flats[0].words.len()]);
-    for (g, fl) in parts.groups.iter().zip(&flats[1..n - 1]) {
+    for (gi, (g, fl)) in parts.groups.iter().zip(&flats[1..n - 1]).enumerate() {
+        if direct[gi].is_some() {
+            held[gi + 1] = g.rec.leaves();
+            kinds.push(Vec::new());
+            continue;
+        }
         let k = super::pcut::word_kinds(&g.rec);
         if k.len() != fl.words.len() {
             return Err("layout v3: a group's recipe kinds do not cover its words".into());
@@ -958,7 +1141,11 @@ pub(crate) fn verifier_v3(
         kinds.push(k);
     }
     kinds.push(vec![3; flats[n - 1].words.len()]);
-    let leaves: Vec<usize> = flats[1..n - 1].iter().map(Flat::len).collect();
+    let leaves: Vec<usize> = flats[1..n - 1]
+        .iter()
+        .zip(&held[1..n - 1])
+        .map(|(f, &h)| f.len() + h)
+        .collect();
     let raw: Vec<&Option<(usize, Vec<V3Call>)>> = parts.groups.iter().map(|g| &g.cut).collect();
     let cuts = super::pcut::fit_cuts(&raw, &leaves)?;
     let (cut_groups, cut_calls, cut_digest) = (
@@ -966,7 +1153,9 @@ pub(crate) fn verifier_v3(
         cuts.iter().flatten().map(|c| c.len()).sum::<usize>(),
         super::pcut::cuts_digest(raw.iter().copied()),
     );
-    let cross = if std::env::var("DBV_CROSS").is_ok_and(|v| v == "1")
+    let full_check =
+        std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") || FULL_CHECK.load(Ordering::Relaxed);
+    let cross = if full_check
         && let Some(rel) = super::super::super::kc_bundle::release_pieces()?
     {
         let (prover, ms) = super::pcut::closed_cuts_v3(plan, table, rel, workers)?;
@@ -1003,40 +1192,63 @@ pub(crate) fn verifier_v3(
         String::new()
     };
     let t = Instant::now();
-    let kc = super::kcclose::kc_groups(plan)?;
-    if kc.len() != parts.keys.len() {
-        return Err("layout v3: the walk's keys are not its groups'".into());
-    }
-    let keys: Vec<Option<String>> = parts
-        .keys
-        .iter()
-        .zip(&kc)
-        .map(|(k, &is)| is.then(|| k.clone()))
-        .collect();
-    let lib = super::kcclose::closed_lib()?.ok_or(
-        "layout v3 (one-card file version 23) pages each K / C group by its release macro's \
-         closed items: no release macros given: refused",
-    )?;
-    let closed = super::kcclose::closed_of(&keys)?;
-    let closed_ms = t.elapsed().as_secs_f64() * 1e3;
-    let t = Instant::now();
     let rows_of = rom_rows(rom);
-    let mut v = l1_items_v3(&flats, &cuts, &closed, Some(lib), Some(&kinds), &rows_of)?;
+    let mut v = l1_items_v3(
+        &flats,
+        &cuts,
+        &closed,
+        &direct,
+        Some(lib),
+        Some(&kinds),
+        &rows_of,
+    )?;
     let items_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    let checked = v.check_expansion(&flats)?;
+    let checked = v.check_expansion_held(&flats, &held)?;
     let check_ms = t.elapsed().as_secs_f64() * 1e3;
+    // The full check (the gates' and tests' arm, [`FULL_CHECK`]; diagnostic `DBV_CROSS=1`): every
+    // group expanded, the items built from the leaves alone (no direct build) must be these items,
+    // template for template, and these items must expand to every leaf.
+    let full = if full_check {
+        let t = Instant::now();
+        let all = expand_parts(parts, workers, &mut Stats::default());
+        let mut kinds_all: Vec<Vec<u8>> = Vec::with_capacity(n);
+        kinds_all.push(vec![3; all[0].words.len()]);
+        for g in &parts.groups {
+            kinds_all.push(super::pcut::word_kinds(&g.rec));
+        }
+        kinds_all.push(vec![3; all[n - 1].words.len()]);
+        let w = l1_items_v3(&all, &cuts, &closed, &[], None, Some(&kinds_all), &rows_of)?;
+        if let Some(at) = first_item_difference(&w, &v) {
+            return Err(format!(
+                "layout v3: the direct items differ from the items of the expanded leaves at \
+                 item {at} ({} vs {} items, {} vs {} templates): refused",
+                v.items.len(),
+                w.items.len(),
+                v.tmpls.len(),
+                w.tmpls.len()
+            ));
+        }
+        let all_checked = v.check_expansion(&all)?;
+        format!(
+            " | FULL CHECK: direct items == expanded items, {all_checked} leaves EQUAL ({:.1} ms)",
+            t.elapsed().as_secs_f64() * 1e3
+        )
+    } else {
+        String::new()
+    };
     let t = Instant::now();
     v.reds = reductions(&mut v.items, &v.tmpls);
     let red_ms = t.elapsed().as_secs_f64() * 1e3;
     let line = format!(
         "expand {expand_ms:.1} ms | walk cuts ({cut_groups} groups cut, {cut_calls} calls, \
          digest {cut_digest}) | \
-         kc records {closed_ms:.1} ms ({} K / C groups closed, {} not fitting, {} with more than \
-         one record of their shape fitting) | \
+         kc records {closed_ms:.1} ms ({} K / C groups closed, {} of them direct, {} not \
+         fitting, {} with more than one record of their shape fitting) | \
          items {items_ms:.1} ms ({} items, {} templates) | expansion check {check_ms:.1} ms \
-         ({checked} leaves EQUAL) | reductions {red_ms:.1} ms{cross}",
+         ({checked} leaves EQUAL) | reductions {red_ms:.1} ms{cross}{full}",
         v.kc.0,
+        v.direct,
         v.kc.1,
         v.kc.2,
         v.items.len(),
@@ -1097,7 +1309,7 @@ pub(crate) fn prover_v3_items(
     }
     let rows_of = |b: u128| rows.get(&b).copied();
     let closed = super::kcclose::closed_of(keys)?;
-    let v = l1_items_v3(&parts, &cuts, &closed, None, None, &rows_of)?;
+    let v = l1_items_v3(&parts, &cuts, &closed, &[], None, None, &rows_of)?;
     eprintln!(
         "PAGED L1 V3 KC: {} K / C groups closed, {} not fitting ({} K / C keys, {} held); {} items",
         v.kc.0,
@@ -1140,7 +1352,7 @@ mod tests {
             _ => None,
         };
         let mut fl = parts(6);
-        let v = l1_items_v3(&fl, &[], &[], None, None, &rows).expect("the items");
+        let v = l1_items_v3(&fl, &[], &[], &[], None, None, &rows).expect("the items");
         assert_eq!(v.check_expansion(&fl), Ok(7));
         assert_eq!(v.totals().unwrap()[0], 6 + 2);
         fl[0].words[3] += 1;
@@ -1151,9 +1363,126 @@ mod tests {
         let e = v.check_expansion(&fl).unwrap_err();
         assert!(e.contains("another body"), "{e}");
         // A leaf template the rows do not hold is refused, not a panic.
-        let e = l1_items_v3(&fl, &[], &[], None, None, &rows)
+        let e = l1_items_v3(&fl, &[], &[], &[], None, None, &rows)
             .err()
             .expect("refused");
         assert!(e.contains("is not in the key"), "{e}");
+    }
+
+    /// ★ M1 step 2: a held part (a K / C group built directly from its admitted record, its leaves
+    /// not expanded) is still tiled by the items: the items pass with the part held, and a changed
+    /// item of the held part (one repeat more, another first leaf) or another leaf count of the
+    /// held part is refused by the tiling check.
+    #[test]
+    fn a_changed_item_of_a_held_group_is_refused_by_the_tiling_check() {
+        let rows = |b: u128| match b {
+            7 | 9 => Some([1; NUM_CHIPS]),
+            8 => Some([2; NUM_CHIPS]),
+            _ => None,
+        };
+        let mut fl = parts(6);
+        let mut g = Flat::default();
+        for k in 0..4u64 {
+            g.push(9, &[500 + k, 1]);
+        }
+        fl.insert(1, g);
+        let v = l1_items_v3(&fl, &[None], &[], &[], None, None, &rows).expect("the items");
+        assert_eq!(v.check_expansion(&fl), Ok(11));
+        let mut held_parts = fl.clone();
+        held_parts[1] = Flat::default();
+        held_parts[1].off.push(0);
+        let held = [0, 4, 0];
+        assert_eq!(v.check_expansion_held(&held_parts, &held), Ok(7));
+        let gi = v.items.iter().position(|it| it.leaf0 == 6).expect("the group's item");
+        let mut m = V3 {
+            items: v.items.iter().map(clone_it).collect(),
+            tmpls: v.tmpls.iter().map(clone_tmpl).collect(),
+            ..V3::default()
+        };
+        m.items[gi].n += 1;
+        let e = m.check_expansion_held(&held_parts, &held).unwrap_err();
+        assert!(e.contains("runs past its part"), "{e}");
+        m.items[gi].n -= 1;
+        m.items[gi].leaf0 += 1;
+        let e = m.check_expansion_held(&held_parts, &held).unwrap_err();
+        assert!(e.contains("starts at leaf"), "{e}");
+        m.items[gi].leaf0 -= 1;
+        let e = m.check_expansion_held(&held_parts, &[0, 5, 0]).unwrap_err();
+        assert!(e.contains("the items hold"), "{e}");
+        // A held part with leaves of its own is refused.
+        assert!(m.check_expansion_held(&fl, &held).is_err());
+    }
+
+    fn clone_it(it: &It) -> It {
+        It {
+            tmpl: it.tmpl,
+            n: it.n,
+            lanes: it.lanes.clone(),
+            delta: it.delta.clone(),
+            leaf0: it.leaf0,
+            per: it.per,
+            kinds: it.kinds.clone(),
+            red: it.red.clone(),
+        }
+    }
+
+    fn clone_tmpl(t: &Tmpl) -> Tmpl {
+        Tmpl {
+            bodies: t.bodies.clone(),
+            woff: t.woff.clone(),
+            lane: t.lane.clone(),
+            cst_off: t.cst_off.clone(),
+            first: t.first.clone(),
+            rows: t.rows,
+            nl: t.nl,
+        }
+    }
+
+    /// ★ M1 step 2: a K / C group's direct items (its closed items resolved from the admitted
+    /// record's recipes, [`super::super::kcclose::direct_fit`]) are `closed_fit` over the group's
+    /// expanded leaves, lane for lane, at several bases; an item whose values would leave the
+    /// word range within its repeats is not taken directly (the caller expands the group).
+    #[test]
+    fn the_direct_items_are_closed_fit_over_the_expanded_leaves() {
+        let rec = Arc::new(super::super::kcclose::test_rec(10));
+        let c = super::super::kcclose::close(&rec, super::super::kcclose::PMAX).expect("closed");
+        for f in [0u64, 1000, u64::MAX - 10_000] {
+            let g = GroupPart {
+                rec: Arc::clone(&rec),
+                args: Args {
+                    label: 3,
+                    carried: vec![0, 0, 77],
+                    answers: Vec::new(),
+                    hinted_end: 0,
+                },
+                cap: None,
+                f,
+                b3: 0,
+                b2: 0,
+                cut: None,
+            };
+            let mut fl = Flat::default();
+            expand(&g.rec, g.f, g.b3, g.b2, &g.args, 0, None, &mut fl);
+            let want = closed_fit(&fl, &c);
+            let got = super::super::kcclose::direct_fit(&c, &g, 0)
+                .map(|d| d.into_iter().map(|(l, d, _)| (l, d)).collect::<Vec<_>>());
+            assert_eq!(got, want, "bases f = {f}");
+        }
+        // Own words past the word range within an item's repeats: not taken directly.
+        let g = GroupPart {
+            rec: Arc::clone(&rec),
+            args: Args {
+                label: 3,
+                carried: vec![0, 0, 77],
+                answers: Vec::new(),
+                hinted_end: 0,
+            },
+            cap: None,
+            f: u64::MAX - 20,
+            b3: 0,
+            b2: 0,
+            cut: None,
+        };
+        assert!(super::super::kcclose::direct_fit(&c, &g, 0).is_none());
     }
 }

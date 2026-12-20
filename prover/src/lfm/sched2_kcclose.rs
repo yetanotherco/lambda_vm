@@ -39,6 +39,96 @@ pub(crate) struct CItem {
     delta: Vec<i64>,
 }
 
+impl CItem {
+    /// One repeat's leaf bodies.
+    pub(crate) fn bodies(&self) -> &[u128] {
+        &self.bodies
+    }
+
+    /// One repeat's leaf word offsets (from 0; the last is the repeat's word count).
+    pub(crate) fn woff(&self) -> &[u32] {
+        &self.woff
+    }
+}
+
+/// A closed item of a group resolved at the group's true bases ([`direct_fit`]): its first
+/// repeat's words, their value deltas a repeat and their kinds for the reductions.
+pub(crate) type DirectItem = (Vec<u64>, Vec<i64>, Vec<u8>);
+
+/// A recipe's value at a group's true bases, by [`super::expand`]'s rule (wrapping, as a release
+/// build adds): a literal lane takes `slots[*cur]` and moves the cursor. `None` for an argument
+/// cell or a literal lane past the group's.
+fn rc_value(r: &Rc, g: &GroupPart, front_end: u64, slots: &[u64], cur: &mut usize) -> Option<u64> {
+    Some(match *r {
+        Rc::Own(o) => g.f.wrapping_add(o),
+        Rc::B3(o) => g.b3.wrapping_add(o),
+        Rc::B2(o) => g.b2.wrapping_add(o),
+        Rc::Carried(i) => *g.args.carried.get(i as usize)?,
+        Rc::Answer(i) => *g.args.answers.get(i as usize)?,
+        Rc::FrontEnd(o) => front_end.wrapping_sub(o),
+        Rc::Val(v) => v,
+        Rc::Aff(b, sl) => canon(&(FE::from(b) + FE::from(sl) * FE::from(g.args.label))),
+        Rc::Slot(_) => {
+            let v = *slots.get(*cur)?;
+            *cur += 1;
+            v
+        }
+    })
+}
+
+/// A word's kind for the reductions (`pcut::word_kinds`, a label-affine value as a value's).
+fn kind4(r: &Rc) -> u8 {
+    match r {
+        Rc::Own(_) => 0,
+        Rc::B3(_) => 1,
+        Rc::B2(_) => 2,
+        Rc::Carried(_) | Rc::Answer(_) | Rc::FrontEnd(_) => 3,
+        Rc::Val(_) | Rc::Aff(..) => 4,
+        Rc::Slot(_) => 5,
+    }
+}
+
+/// ★ Layout v3, the verifier's direct build (M1 step 2): group `g`'s closed items `c` resolved
+/// from their recipes at the group's true bases, no leaf expanded: per item its first repeat's
+/// words, their value deltas (repeat 1 - repeat 0) and kinds. The caller holds `c` as the closed
+/// items of `g`'s ADMITTED record (the same `Arc`, checked against it at load, [`check`]), so the
+/// items expand in recipe space to the group's leaves; a value is the recipe's by the walk's own
+/// rule, so the result is `closed_fit` over the expanded leaves exactly. `None` where that would
+/// not take the items (an item's values leave `[0, 2^64)` within its repeats, or a word reads past
+/// the group's arguments or literal lanes): the caller then expands the group.
+pub(crate) fn direct_fit(c: &KcClosed, g: &GroupPart, front_end: u64) -> Option<Vec<DirectItem>> {
+    let slots = g.slots();
+    let mut cur = 0usize;
+    let mut out = Vec::with_capacity(c.items.len());
+    for it in &c.items {
+        let mut w0 = Vec::with_capacity(it.rc0.len());
+        for r in &it.rc0 {
+            w0.push(rc_value(r, g, front_end, slots, &mut cur)?);
+        }
+        let delta = if it.n >= 2 {
+            // A repeated item holds no literal lane (the load check).
+            let mut none = 0usize;
+            let mut d = Vec::with_capacity(w0.len());
+            for ((r, &dd), &x) in it.rc0.iter().zip(&it.delta).zip(&w0) {
+                let y = rc_value(&rc_moved(r, dd), g, front_end, &[], &mut none)?;
+                let dv = super::items::diff(x, y)?;
+                // Values are affine mod 2^64 in the repeat; exact in the integers iff the last
+                // repeat's stays a word.
+                let last = i128::from(x) + i128::from(it.n - 1) * i128::from(dv);
+                if !(0..=i128::from(u64::MAX)).contains(&last) {
+                    return None;
+                }
+                d.push(dv);
+            }
+            d
+        } else {
+            vec![0; w0.len()]
+        };
+        out.push((w0, delta, it.rc0.iter().map(kind4).collect()));
+    }
+    Some(out)
+}
+
 /// A record's closed items, in its leaf order, and its leaves' bodies (the items' expansion).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct KcClosed {
@@ -377,6 +467,9 @@ pub(crate) fn check(rec: &GroupRec, c: &KcClosed) -> Result<(), String> {
 /// release.
 pub(crate) struct ClosedLib {
     by_key: HashMap<String, Arc<KcClosed>>,
+    /// Per key, the address of the release macro record its items were closed from (the walk's
+    /// memo holds the same `Arc`s).
+    rec_of: HashMap<String, usize>,
     by_shape: HashMap<(usize, u128), Vec<Arc<KcClosed>>>,
     pub(crate) records: usize,
     pub(crate) items: usize,
@@ -397,6 +490,11 @@ impl ClosedLib {
     /// The closed items of the release macro of key `key`.
     pub(crate) fn of_key(&self, key: &str) -> Option<&Arc<KcClosed>> {
         self.by_key.get(key)
+    }
+
+    /// Whether `rec` is the release macro record key `key`'s items were closed from.
+    pub(crate) fn is_record_of(&self, key: &str, rec: &Arc<GroupRec>) -> bool {
+        self.rec_of.get(key) == Some(&(Arc::as_ptr(rec) as usize))
     }
 
     /// The records whose leaves' bodies may be `bodies` (same shape), in key order.
@@ -437,6 +535,10 @@ fn lib_of<'a>(
         })
         .collect::<Result<_, String>>()
         .map_err(|e| format!("design B release macros: {e}"))?;
+    let rec_of: HashMap<String, usize> = list
+        .iter()
+        .map(|(k, r)| (k.to_string(), Arc::as_ptr(r) as usize))
+        .collect();
     let items = made.iter().map(|m| m.1.items.len()).sum();
     let records = made.len();
     let mut by_shape: HashMap<(usize, u128), Vec<Arc<KcClosed>>> = HashMap::new();
@@ -448,6 +550,7 @@ fn lib_of<'a>(
     }
     Ok(ClosedLib {
         by_key: made.into_iter().collect(),
+        rec_of,
         by_shape,
         records,
         items,
@@ -503,52 +606,57 @@ pub(crate) fn kc_groups(plan: &WhirBlockPlan) -> Result<Vec<bool>, String> {
         .collect())
 }
 
+/// A record of `reps` repeats of [A(own o), B(own o + 1, carried 2, val 7)] (own moving by 5 a
+/// repeat), then one leaf with a literal lane, then 3 more repeats at another start (tests).
+#[cfg(test)]
+pub(crate) fn test_rec(reps: u32) -> GroupRec {
+    let run = |body: u128, count: u32, base: Vec<Rc>, stride: Vec<i64>| Run {
+        body,
+        count,
+        base,
+        stride,
+    };
+    let mut runs = Vec::new();
+    for q in 0..u64::from(reps) {
+        runs.push(run(0xa, 1, vec![Rc::Own(5 * q)], vec![0]));
+        runs.push(run(
+            0xb,
+            1,
+            vec![Rc::Own(5 * q + 1), Rc::Carried(2), Rc::Val(7)],
+            vec![0, 0, 0],
+        ));
+    }
+    runs.push(run(0xc, 1, vec![Rc::Slot(0), Rc::Own(9)], vec![0, 0]));
+    for q in 0..3u64 {
+        runs.push(run(0xa, 1, vec![Rc::Own(100 + 5 * q)], vec![0]));
+        runs.push(run(
+            0xb,
+            1,
+            vec![Rc::Own(100 + 5 * q + 1), Rc::Carried(2), Rc::Val(7)],
+            vec![0, 0, 0],
+        ));
+    }
+    GroupRec {
+        runs,
+        slots: vec![42],
+        addrs: 200,
+        b3: 0,
+        b2: 0,
+        outputs: Vec::new(),
+        unread: Vec::new(),
+        front_reads: Vec::new(),
+        label: 0,
+        label_fixed: false,
+        stream: [0; 32],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A record of `reps` repeats of [A(own o), B(own o + 1, carried 2, val 7)] (own moving by 5
-    /// a repeat), then one leaf with a literal lane, then 3 more repeats at another start.
     fn rec(reps: u32) -> GroupRec {
-        let run = |body: u128, count: u32, base: Vec<Rc>, stride: Vec<i64>| Run {
-            body,
-            count,
-            base,
-            stride,
-        };
-        let mut runs = Vec::new();
-        for q in 0..u64::from(reps) {
-            runs.push(run(0xa, 1, vec![Rc::Own(5 * q)], vec![0]));
-            runs.push(run(
-                0xb,
-                1,
-                vec![Rc::Own(5 * q + 1), Rc::Carried(2), Rc::Val(7)],
-                vec![0, 0, 0],
-            ));
-        }
-        runs.push(run(0xc, 1, vec![Rc::Slot(0), Rc::Own(9)], vec![0, 0]));
-        for q in 0..3u64 {
-            runs.push(run(0xa, 1, vec![Rc::Own(100 + 5 * q)], vec![0]));
-            runs.push(run(
-                0xb,
-                1,
-                vec![Rc::Own(100 + 5 * q + 1), Rc::Carried(2), Rc::Val(7)],
-                vec![0, 0, 0],
-            ));
-        }
-        GroupRec {
-            runs,
-            slots: vec![42],
-            addrs: 200,
-            b3: 0,
-            b2: 0,
-            outputs: Vec::new(),
-            unread: Vec::new(),
-            front_reads: Vec::new(),
-            label: 0,
-            label_fixed: false,
-            stream: [0; 32],
-        }
+        test_rec(reps)
     }
 
     /// ★ A record's closed items are multi-leaf repeated items that pass the load check, and a

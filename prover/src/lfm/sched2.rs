@@ -2348,6 +2348,17 @@ pub(crate) struct WalkParts {
 
 /// Every leaf of the parts, expanded (base + offset adds), groups in parallel.
 fn expand_parts(parts: &WalkParts, workers: usize, st: &mut Stats) -> Vec<Flat> {
+    expand_parts_where(parts, workers, st, &|_| true)
+}
+
+/// [`expand_parts`] with only the groups `keep` names expanded (every other group an empty
+/// part: layout v3's direct build takes it from its record).
+fn expand_parts_where(
+    parts: &WalkParts,
+    workers: usize,
+    st: &mut Stats,
+    keep: &(dyn Fn(usize) -> bool + Sync),
+) -> Vec<Flat> {
     let t = Instant::now();
     let mut flats: Vec<Flat> = Vec::with_capacity(parts.groups.len() + 2);
     flats.push(Flat {
@@ -2368,6 +2379,11 @@ fn expand_parts(parts: &WalkParts, workers: usize, st: &mut Stats) -> Vec<Flat> 
                     }
                     let g = &parts.groups[i];
                     let mut out = Flat::default();
+                    if !keep(i) {
+                        out.off.push(0);
+                        gflats.lock().unwrap()[i] = Some(out);
+                        continue;
+                    }
                     expand(
                         &g.rec,
                         g.f,
