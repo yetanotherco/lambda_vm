@@ -56,8 +56,8 @@ could pick each table's codeword after seeing the challenges.
 | **bounded multiplicities**: every committed multiplicity in range | admission validator (check 9, `MultOutOfRange`); not for the send counts of a witness-count level (§8) |
 | **(S) selector one-hot-ness** | admission validator |
 | **(P) padding rows all-zero** (mult = 0, is_real = 0) | admission validator; at a witness-count level padding counts are free and (Z) makes them harmless (§8) |
-| **(Z) the sink** (witness-count levels only): no instruction writes address 0 | leaf builder; the verifier's join (`pieces::Joiner::require_sink`) |
-| **(U′) one send slot an address** (witness-count levels only) | compiler row layout (§8); prover-side `validator::check_witness_mult` |
+| **(Z) the sink** (witness-count levels only): no instruction writes or reads address 0 | leaf builder; the verifier's checks of §8 (with a release key, the stored bodies' and the schedule's; without one, the validator and `pieces::Joiner::require_sink`) |
+| **(U′) one send slot an address** (witness-count levels only) | compiler row layout and one writer an address (§8); `validator::check_witness_mult` on every program a side builds |
 | `LFM_LANES` mode gates (witness-count levels only) | AIR constraints (`chips::lanes::LanesConstraints`) |
 | arena discipline (§5) | emitter review |
 
@@ -193,17 +193,29 @@ columns digest (`wlfm::digested_columns`, one rule for the host's
 host's evaluation no longer pins them. Addresses, selectors, modes and
 `is_real` stay pinned.
 
-Where it is on (`levels::level1_witness_mult`): EVERY level of the ordinary
-(statement-bound) chain whose columns the verifier evaluates (`WlfmPrep`
-`Evaluated`, `Digested` or `EvaluatedBound`): level 1, every upper level, the
-cluster join and the last level, and only for the BLAKE3 suite
-(`LEVEL1_WITNESS_MULT` is false under `blake2b-256` and `blake2b-320`). Every
-builder of such a level reserves the sink (the leaf, the legs in
-`wlfm_leg.rs`, the cluster join), and every derived program passes
-`validator::check_witness_mult` before its build is used. Off on the fixed
-chain (its leaf reserves no sink; `fold_in_pieces` refuses the lever with a
-fixed-chain plan), the giant leaf (`FixedClosingHost`) and the unbound chain.
-The lever is a verifier constant; no proof field feeds it.
+Where it is on (`levels::level1_witness_mult`), a verifier constant that no
+proof field feeds, and only for the BLAKE3 suite (`LEVEL1_WITNESS_MULT` is
+false under `blake2b-256` and `blake2b-320`):
+
+- **With a release key** (features `tier-key` and up: the verifier holds a
+  pinned file of level-1 bodies and a pinned file of the levels above): level 1
+  alone, which on two cards is each range's leaf. Every level above it is a
+  closing level (`ChainKind::TierClosing`): its instruction columns, send
+  counts included, are in prepared stacks whose roots come from the pinned
+  file, so its counts are program text and §2's rule covers them. Those
+  programs pass the validator when the file is made
+  (`levels::build_level_admitting`), not for each block.
+- **Without one**: every level of the ordinary (statement-bound) chain whose
+  columns the verifier evaluates (`WlfmPrep` `Evaluated`, `Digested` or
+  `EvaluatedBound`): level 1, the upper levels, the cluster join and the last
+  level. (A `canon-tiers` build without `tier-key` mixes the two: level 1 from
+  the stored bodies, the levels above derived for each block.)
+
+Every builder of a level under the lever reserves the sink (the leaf, and
+without a release key the legs in `wlfm_leg.rs` and the cluster join). Off on
+the fixed chain (its leaf reserves no sink; `fold_in_pieces` refuses the lever
+with a fixed-chain plan), the giant leaf (`FixedClosingHost`) and the unbound
+chain.
 
 **The free-column mask.** The verifier takes the free columns from its own
 AIR, never from the proof: `wlfm::witness_mult_columns(interactions, count)` is
@@ -215,28 +227,21 @@ be freed.
 
 **Premises.** (U), (A), (S) as in §2, and:
 
-- **(Z) the sink.** No instruction writes address 0. The leaf builder reserves
-  it (`LfmBuilder::with_witness_mult`, taken by `whir_block`'s leaf builder
-  for every leaf off the fixed chain while `level1_witness_mult_on()`, a
-  superset of where the lever is on); the verifier's join refuses a front that
-  writes it (`pieces::Joiner::require_sink`, checked in `Joiner::finish`). The
-  lever and the sink are decided by separate conditions: a level-1 program
-  built without the sink (a hand-built test program, say) fails closed, refused
-  at prepare time (`check_witness_mult`, `SinkWritten`) and by the join.
-  Check 2 (every read has a writer) and the pieces fold's refusal of a read of
-  an unwritten cell then leave no receive at 0.
+- **(Z) the sink.** No instruction writes address 0 and none reads it. The
+  leaf builder reserves it (`LfmBuilder::with_witness_mult`, taken by
+  `whir_block`'s leaf builder for every leaf off the fixed chain while
+  `level1_witness_mult_on()`, a superset of where the lever is on). An
+  instruction's unused operand also holds 0: its receive gate is 0, so it is
+  no read.
 - **(U′) one send slot an address.** Over every row of every group, padding
   included, each nonzero address sits in at most one send slot that can carry
   a count. It follows from (U) and the compiler's row layout
   (`compiler::emit_rows_into`): each write lands in one send address column of
   one row; absent slots (no reversed digest, a decomposition with no halves, a
-  cap table's rows after its first) and padding rows hold 0. Both sides check
-  it on every level program the lever is on for (level 1, the upper levels, the
-  join, the last level) before its build is used: `validator::check_witness_mult`,
-  reached from `wlfm::prepare_wlfm_built`, on the prover's program and on the
-  program the verifier derives. `witness_mult_tests` guards that layout
-  for every `Instr` variant, reading the send and receive address columns from
-  the AIR, and checks the validator's slot list against the AIR.
+  cap table's rows after its first) and padding rows hold 0.
+  `witness_mult_tests` guards that layout for every `Instr` variant, reading
+  the send and receive address columns from the AIR, and checks the
+  validator's slot list against the AIR.
 - **The lanes gates.** `LFM_LANES` is the one chip whose address column is a
   send on some rows and a receive on others: `WORD_ADDR` is a Pack row's write
   and an Unpack row's read, `LANE_ADDR_i` the reverse. Under the lever it takes
@@ -248,6 +253,60 @@ be freed.
   dropped). Every other chip keeps separate send and receive address columns;
   two columns of one row holding one address would be a read at or above the
   row's own write, which (A) refuses.
+
+**Who checks the premises with a release key.** The verifier builds no level-1
+program, so neither `validator::check_witness_mult` nor the fold over the
+program's pieces runs on its side. It takes level 1 as a list of leaves, each a
+stored body (a template of columns) and the words that place it: its write
+base, the addresses it reads outside itself, its per-block values. (U), (A),
+(Z) and (U′) are split in two.
+
+- *Inside a body, when the file of bodies is made*
+  (`designb_host::check_body_premises`, run on the instructions each body is
+  compiled from): no address is written twice, address 0 is neither written nor
+  read, and a read of one of the body's own cells comes after its write. What
+  a body reads by a fixed address is a release constant; everything else it
+  reads from outside is a word of its leaf. The rows are the compiler's, so
+  (U′) holds inside the body by the layout above. The file's body ids, order
+  and digest are recomputed when it is read (`verify::parse_rom`), and the
+  verifier key pins its digest.
+- *Between leaves, for every proof, before any column is evaluated*
+  (`verify::check_premises`): no leaf writes address 0; the leaves' write
+  extents, in program order, go upwards without overlap, so two leaves never
+  write one address; every outside read starts above 0 and lies inside what the
+  leaves before it wrote. A leaf whose body the file does not hold is refused.
+- *Stored groups of leaves* (the keccak and CPU group records, and the stored
+  templates of repeated calls) are checked by the same two rules, the first
+  once per record and the second at each use
+  (`sched2::units::check_premises_v2`): a record's own writes tile and its own
+  reads follow their writes; at each use its first write starts past every
+  write before it, and each address it reads outside itself is nonzero and
+  already written. A template is checked when the bundle is loaded
+  (`sched2::stamp::load`): it may read only its arguments and the release
+  addresses its body names.
+
+So a read of address 0 is refused at one of two places. A 0 fixed inside a body
+is refused when the file of bodies is made, and only there: the columns hold it
+as a constant, which no later check looks at. A 0 that reaches a leaf through a
+word (a leaf's own words, a stored group's arguments, a template's ports, a
+range leaf's words on two cards) is refused for every proof, by the checks
+between leaves.
+
+The verifier then evaluates the columns these leaves lay out at the proof's
+points and compares their digest, which leaves the send counts out. The prover
+still runs `check_witness_mult` on the program it compiles. Two cards run the
+same checks on each range's leaf (`cluster_levels::range_leaf_from_keyed`).
+
+**Who checks them without one.** Every derived program the lever is on for
+passes `validator::check_witness_mult`, reached from
+`wlfm::prepare_wlfm_built`, on the prover's program and on the program the
+verifier derives, before its build is used. The verifier's join also refuses a
+front that writes the sink (`pieces::Joiner::require_sink`, checked in
+`Joiner::finish`), and the fold over the pieces refuses a read of an unwritten
+cell. The lever and the sink are decided by separate conditions: a level-1
+program built without the sink (a hand-built test program, say) fails closed
+(`SinkWritten`). Check 2 (every read has a writer) and that refusal leave no
+receive at 0.
 
 **Claim.** Assume (U), (A), (S), (Z), (U′), the lanes gates and (B). Then every
 read of `a` observes `W(a)`, and the send count at each nonzero address equals
@@ -268,9 +327,10 @@ at `a` is `W(a)`. A receive `(a, v)` with `v ≠ W(a)` has net coefficient
 the program's receive count, below `2^40` and far below `p ≈ 2^64`: `k_v = 0`,
 and every read sees `W(a)`. Then the count at `a` is `#reads(a) mod p`: forced,
 with no range check. An unread nonzero address has no receives, so its count is
-0. At address 0, (Z) and check 2 leave no receive (padding receive gates are
-pinned to 0), so whatever padding rows and absent slots send at 0 cancels among
-itself and touches no other address.
+0. At address 0, (Z) leaves no receive (padding receive gates are pinned to 0),
+so whatever padding rows and absent slots send at 0 cancels among itself and
+touches no other address. A read of 0 would break this: padding rows can send
+any value there, so the prover would choose the value read.
 
 Why §2's bounded-multiplicity rule is not needed for these sends: it stops a
 send of count `p − 1` from subtracting a token that a second sender re-adds.
