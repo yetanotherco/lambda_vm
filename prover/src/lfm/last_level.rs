@@ -727,6 +727,17 @@ pub const LAST_FILE_VERSIONS_BEFORE_RECUT: [u8; 6] = [
     CLUSTER_FILE_VERSIONS | 26,
 ];
 
+/// The releases' versions of change U and design W: one card, the range files and design W's, each in
+/// page order version 2 and layout v3.
+const RELEASE_FILE_VERSIONS: [u8; 6] = [
+    LAST_FILE_VERSION_TIER_KEY,
+    LAST_FILE_VERSION_DESIGNB_V3,
+    CLUSTER_FILE_VERSIONS | LAST_FILE_VERSION_TIER_KEY,
+    CLUSTER_FILE_VERSIONS | CLUSTER_DESIGNB_V3,
+    CLUSTER_W_ORDERS[0],
+    CLUSTER_W_ORDERS[1],
+];
+
 /// The versions of the experimental build whose last level the host evaluates (feature `tier-eval`),
 /// in page order version 2 and layout v3: one card (36, 37) and, with the cluster bit, the range
 /// files (0xa4, 0xa5); then design W's (0xa6, 0xa7). Its last proof carries paths, so it never
@@ -1031,6 +1042,13 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
         return Some(format!(
             "block proof version {version:#x}: made by the experimental build whose last level the \
              host evaluates (feature tier-eval); no release reads it"
+        ));
+    }
+    if super::designb_tier::TIER_LAST_EVALUATED && RELEASE_FILE_VERSIONS.contains(&version) {
+        return Some(format!(
+            "block proof version {version:#x}: a design B release's file (its last proof closes \
+             with Merkle frontiers); this is the experimental build whose last level the host \
+             evaluates (feature tier-eval): verify it with the release that made it"
         ));
     }
     if LAST_FILE_VERSIONS_BEFORE_FRONTIER.contains(&version) {
@@ -1566,8 +1584,13 @@ pub(crate) fn compression_file_parts(
         BLOCK_WIRE_CODE
     };
     if header[6] != wire {
+        let name = if wire == FRONTIER_WIRE_CODE {
+            "tight with Merkle frontiers"
+        } else {
+            "tight"
+        };
         return Err(format!(
-            "LVLF wire code {}, expected tight ({wire})",
+            "LVLF wire code {}, expected {name} ({wire})",
             header[6]
         ));
     }
@@ -1666,6 +1689,58 @@ mod block_form_tests {
     use super::super::wlfm::WlfmPrep;
     use super::*;
     use multilinear::whir_chain::PathForm;
+
+    /// Two places alone stamp the frontier, one a side: the prover's preparation of a last level and
+    /// the verifier's rebuild of a tier chain's. Both ask [`last_path_form`] first. The verifier's
+    /// frame takes the form it is given, so a third stamper would need its own check that the form
+    /// is its file version's ([`check_block_form`]): read it, then add it here.
+    #[test]
+    fn two_places_alone_stamp_the_frontier() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("a source directory") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        let mut stamps = Vec::new();
+        for file in files {
+            let name = file.strip_prefix(&src).unwrap().display().to_string();
+            if name.ends_with("_tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).expect("read");
+            // A file's own test modules are tests'.
+            let shipped = text.split("#[cfg(test)]\nmod ").next().unwrap_or("");
+            for line in shipped.lines().map(str::trim) {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains(".with_frontier(") || code.contains("paths = PathForm::Frontier") {
+                    stamps.push(format!("{name}: {code}"));
+                }
+            }
+        }
+        stamps.sort();
+        let wlfm = "lfm/wlfm.rs: self.";
+        assert_eq!(
+            stamps,
+            [
+                "lfm/levels.rs: a.with_frontier()".to_string(),
+                "lfm/levels.rs: pre = pre.with_frontier()?;".to_string(),
+                // The stamp itself, and a prebuild's hand-on to it.
+                format!("{wlfm}artifacts = self.artifacts.with_frontier()?;"),
+                format!("{wlfm}config.format.paths = PathForm::Frontier;"),
+                // A test's shape, in no shipped build.
+                "lfm/wire.rs: self.config.format.paths = PathForm::Frontier;".to_string(),
+            ],
+            "another place stamps the frontier"
+        );
+    }
 
     /// ★ For every version this build writes and every kind of last level a file of it can end in,
     /// the verifier derives one form, the one the version's wire code says. The kinds are matched

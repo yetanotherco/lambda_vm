@@ -5375,7 +5375,12 @@ pub(crate) fn tier_last_artifacts(
                 .into(),
         );
     }
-    a.with_frontier()
+    // The prover's own rule: a build whose last level the host evaluates keeps paths.
+    if last_path_form(ChainKind::TierClosing) == multilinear::whir_chain::PathForm::Frontier {
+        a.with_frontier()
+    } else {
+        Ok(a)
+    }
 }
 
 /// PoC (design B piece 5): level 1's columns digest at `points` from the WHOLE program, paged as
