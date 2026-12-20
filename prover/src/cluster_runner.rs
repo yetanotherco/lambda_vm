@@ -217,7 +217,8 @@ fn hold_release_files(elf: &[u8], key: Option<&VerifierKey>) -> Result<(), RunEr
 /// A build that proves under release files takes `fallback local` only with the release's key. A
 /// local proof rests on this coordinator's own files alone, and without the key nothing says that
 /// they are the release's.
-fn fallback_has_a_key(fallback: bool, keyed: bool) -> Result<(), RunError> {
+/// The fixed chain takes no key and has no fallback, so there the line itself has to go.
+fn fallback_has_a_key(fallback: bool, keyed: bool, fixed: bool) -> Result<(), RunError> {
     if !crate::lfm::release_files::RELEASE_BUILD || !fallback || keyed {
         return Ok(());
     }
@@ -252,13 +253,15 @@ impl ResidentCoordinator {
         compression: ProofCompression,
         cards: &str,
         key: Option<&VerifierKey>,
+        fixed: FixedRequest,
     ) -> Result<Self, RunError> {
         require_cards(cards)?;
         crate::setup::install();
         install_range_format()?;
         hold_release_files(&elf, key)?;
         let topology = Topology::read(topology)?;
-        fallback_has_a_key(topology.local_fallback(), key.is_some())?;
+        let chain_fixed = fixed != FixedRequest::Off;
+        fallback_has_a_key(topology.local_fallback(), key.is_some(), chain_fixed)?;
         hold_chain(compression, topology.workers())?;
         Ok(Self {
             topology,
@@ -451,7 +454,7 @@ pub fn prove(
         }
         return Ok(());
     }
-    fallback_has_a_key(topology.local_fallback(), key.is_some())?;
+    fallback_has_a_key(topology.local_fallback(), key.is_some(), false)?;
     hold_chain(settings.compression, topology.workers())?;
     prove_runs(
         &topology,
