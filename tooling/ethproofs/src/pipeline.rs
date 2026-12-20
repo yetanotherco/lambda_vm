@@ -1456,6 +1456,7 @@ const ALERT_EVERY: u32 = 5;
 #[derive(Default)]
 struct Health {
     failed_in_a_row: u32,
+    newest_failed: u64,
     last: Option<String>,
 }
 
@@ -1463,6 +1464,7 @@ impl Health {
     /// Counts a failed block; returns the alert line when one is due.
     fn failed(&mut self, n: u64, error: &str) -> Option<String> {
         self.failed_in_a_row += 1;
+        self.newest_failed = self.newest_failed.max(n);
         let last = format!("block {n}: {error}");
         let alert = self.failed_in_a_row.is_multiple_of(ALERT_EVERY).then(|| {
             format!(
@@ -1474,8 +1476,12 @@ impl Health {
         alert
     }
 
-    fn published(&mut self) {
-        *self = Self::default();
+    /// Block `n` was published: the failures up to it are over. Those of
+    /// newer blocks are not, when a slow send ends late.
+    fn published(&mut self, n: u64) {
+        if n >= self.newest_failed {
+            *self = Self::default();
+        }
     }
 }
 
@@ -1592,7 +1598,7 @@ fn start_publishers(
                         Ok(Ok(Finished::Report(_))) => health
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .published(),
+                            .published(n),
                         Ok(Ok(_)) => {}
                         Ok(Err(error)) => failed(&health, n, &error),
                         Err(panic) => {
@@ -2160,7 +2166,10 @@ sleep 5"#,
                 .unwrap()
                 .starts_with("ETHPROOFS ALERT 10 ")
         );
-        health.published();
+        // A late success of an older block ends nothing.
+        health.published(9);
+        assert!(health.last.is_some());
+        health.published(10);
         assert!(health.last.is_none());
         assert!((11..=14).all(|n| health.failed(n, "again").is_none()));
         assert!(health.failed(15, "again").is_some());
