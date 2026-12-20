@@ -17,6 +17,11 @@
 //! and bodies, [`ClosedLib::candidates`]; the first in key order whose items fit the group's
 //! values), and [`super::items::l1_items_v3`] takes the items: the same function of the leaves
 //! and the pinned release on both sides.
+//! This step only: two records may share bodies and leaf counts and differ in their word
+//! recipes, so the shape does not name a record; the verifier still checks every item against
+//! the walk's leaves (`check_expansion`), so a wrong pick costs completeness, never soundness.
+//! Without that check the record must be the one the walk admitted the group against, with the
+//! shape match kept as a check (a counter reports groups where more than one record fits).
 
 use std::sync::OnceLock;
 

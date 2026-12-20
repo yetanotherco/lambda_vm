@@ -538,8 +538,9 @@ pub(crate) struct V3 {
     pub(crate) items: Vec<It>,
     pub(crate) tmpls: Vec<Tmpl>,
     pub(crate) reds: Vec<Red>,
-    /// K / C groups that took a release macro's closed items, and those that did not (glue).
-    pub(crate) kc: (usize, usize),
+    /// K / C groups that took a release macro's closed items, those that did not (glue), and
+    /// those of the first where more than one record of the shape fit.
+    pub(crate) kc: (usize, usize, usize),
 }
 
 impl V3 {
@@ -664,10 +665,21 @@ pub(crate) fn l1_items_v3(
         // item each: the first candidate of its shape, in key order, that fits.
         let is_kc = inner && kc.get(pi - 1) == Some(&true) && cuts[pi - 1].is_none();
         let fit = match lib {
-            Some(lib) if is_kc => lib
-                .candidates(&fl.bodies)
-                .iter()
-                .find_map(|c| closed_fit(fl, c).map(|l| (c, l))),
+            Some(lib) if is_kc => {
+                let cands = lib.candidates(&fl.bodies);
+                let first = cands
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, c)| closed_fit(fl, c).map(|l| (i, c, l)));
+                // Diagnostic: a later candidate of the same shape fits too (the shape alone did
+                // not name one record).
+                if let Some((i, _, _)) = &first
+                    && cands[i + 1..].iter().any(|c| closed_fit(fl, c).is_some())
+                {
+                    v.kc.2 += 1;
+                }
+                first.map(|(_, c, l)| (c, l))
+            }
             _ => None,
         };
         if let Some((c, lanes)) = fit {
@@ -958,7 +970,8 @@ pub(crate) fn verifier_v3(
     let line = format!(
         "expand {expand_ms:.1} ms | stand-in cut {:.1} ms ({} groups cut, {} skipped, {dropped} dropped, {} \
          calls) | \
-         kc classes {closed_ms:.1} ms ({} K / C groups closed, {} glue) | \
+         kc classes {closed_ms:.1} ms ({} K / C groups closed, {} glue, {} with more than one \
+         record fitting) | \
          items {items_ms:.1} ms ({} items, {} templates) | expansion check {check_ms:.1} ms \
          ({checked} leaves EQUAL) | reductions {red_ms:.1} ms",
         st.ms,
@@ -967,6 +980,7 @@ pub(crate) fn verifier_v3(
         st.calls,
         v.kc.0,
         v.kc.1,
+        v.kc.2,
         v.items.len(),
         v.tmpls.len()
     );
@@ -1026,9 +1040,11 @@ pub(crate) fn prover_v3_items(
     let lib = super::kcclose::closed_lib()?;
     let v = l1_items_v3(&parts, &cuts, kc, lib, None, &rows_of)?;
     eprintln!(
-        "PAGED L1 V3 KC: {} K / C groups closed, {} glue; {} items",
+        "PAGED L1 V3 KC: {} K / C groups closed, {} glue, {} with more than one record fitting; {} \
+         items",
         v.kc.0,
         v.kc.1,
+        v.kc.2,
         v.items.len()
     );
     Ok(v.items
