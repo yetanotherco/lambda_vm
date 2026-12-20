@@ -904,8 +904,9 @@ fn emit_final_head<B: KcBuild, T: Transcript<B>>(
     alphas: &[B::Ext],
 ) -> (Vec<Vec<B::Bit>>, (Vec<B::Ext>, B::Felt), Vec<B::Ext>) {
     // A piece (the transcript stands just after the round's last challenge): its ports are that
-    // state, the nonce, the values and the challenges; its key the counts and the grind's bits. It
-    // hands back the positions' bits, `½·α`, `½`, the coefficients and the state after the draws.
+    // state, the nonce, the values and the challenges; its key the counts and the grind's bits. Its
+    // body leaves the phase's scope open (a builder that takes the call opens it itself). It hands
+    // back the positions' bits, `½·α`, `½`, the coefficients and the state after the draws.
     let key = PieceKey {
         label: "chain_final_head",
         words: vec![grind as u64, queries as u64, depth as u64, rem as u64],
@@ -933,6 +934,8 @@ fn emit_final_head<B: KcBuild, T: Transcript<B>>(
             t.absorb_ext(b, *value);
         }
         emit_spent_grind(b, &mut t, grind, nonce);
+        // The phase's scope starts at the draws; the caller closes it after the queries.
+        b.enter("emit_final_poly_phase");
         let bits: Vec<Vec<OutBit<B::Bit>>> = (0..queries)
             .map(|_| t.sample_index(b, depth).into_iter().map(OutBit).collect())
             .collect();
@@ -971,7 +974,6 @@ pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     current_trees: &[TreeAuth<B>],
     rem: usize,
 ) {
-    b.enter("emit_final_poly_phase");
     let rp = &plan.rounds[r];
     let consts = &plan.consts[r];
     let depth = rp.depth;
@@ -1188,8 +1190,6 @@ fn emit_successor<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
 /// ★ One WHIR chain over `roots.len()` polynomials: per round the folding grind and the
 /// interleaved sumcheck, then (a queried round) the successor's root, out-of-domain point and
 /// grinds, the queries and their folds; at the end the accumulated weight and the final check.
-/// `drawn`: the transcript comes in standing just after a draw, so round 0's sumcheck is a piece
-/// too (every later round's is: each round ends on a draw).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
@@ -1200,7 +1200,6 @@ pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     roots: &[RootLanes<B::Felt>],
     final_value: B::Ext,
     y: B::Ext,
-    drawn: bool,
     weight_at: impl FnOnce(&mut B, &[B::Ext], &[B::Ext]) -> B::Ext,
 ) {
     b.enter("emit_chain");
@@ -1263,12 +1262,22 @@ pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
 
         probe.step(b, Step::Sumcheck { round: r });
         let grind = (grind_folding, round.nonces.folding);
-        let point;
-        (claim, point) = if drawn || r > 0 {
-            round_sumcheck_piece(b, t, probe, grind, round.sumcheck, claim)
+        // A piece (each round ends on a draw). Round 0's first message is emitted: its absorb shares
+        // a leaf with the cap check before it, and the transcript may come in off a draw.
+        let live = if r == 0 { sent.min(1) } else { 0 };
+        let (first, rest) = round.sumcheck.split_at(live);
+        let mut point = Vec::with_capacity(sent);
+        let grind = if first.is_empty() {
+            grind
         } else {
-            emit_round_sumcheck(b, t, probe, grind, round.sumcheck, claim)
+            (claim, point) = emit_round_sumcheck(b, t, probe, grind, first, claim);
+            (0, None)
         };
+        if !rest.is_empty() {
+            let more;
+            (claim, more) = round_sumcheck_piece(b, t, probe, grind, rest, claim);
+            point.extend(more);
+        }
         let (data, rho) = point.split_at(k);
         if !rho.is_empty() {
             assert_eq!(

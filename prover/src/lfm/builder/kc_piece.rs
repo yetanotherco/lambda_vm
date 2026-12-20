@@ -787,6 +787,16 @@ impl BodyEnc {
 /// the group's `γ` draw inside one scope's own instructions (a v2 leaf straddles its edge).
 pub(crate) const BOUNDARY: &[&str] = &["emit_shift_claims"];
 
+/// The pieces whose body leaves a scope open for its caller to close, each with that scope: a call
+/// taken from its template opens it after the call. (A body that opened another would leave the
+/// group's marks unbalanced, which the cut refuses.)
+const LEFT_OPEN: &[(&str, &str)] = &[("chain_final_head", "emit_final_poly_phase")];
+
+/// The scope a piece's body leaves open ([`LEFT_OPEN`]).
+fn left_open(label: &str) -> Option<&'static str> {
+    LEFT_OPEN.iter().find(|x| x.0 == label).map(|x| x.1)
+}
+
 /// The boundary scope's label.
 pub(crate) const BOUNDARY_LABEL: &str = "piece_boundary";
 
@@ -885,6 +895,9 @@ impl LfmBuilder {
             index: u32::MAX,
         };
         self.placeholder(STAMP_LABEL, row);
+        if let Some(scope) = left_open(label) {
+            census_hook::mark(scope, true);
+        }
         self.next_addr += t.n_addrs;
         let n = self.read_counts.len() + t.n_addrs as usize;
         self.read_counts.resize(n, 0);
@@ -1002,8 +1015,9 @@ impl LfmBuilder {
             self.pieces = Some(lib);
             return body(self, ports);
         }
+        let label = key.label;
         #[cfg(test)]
-        let (t0, label) = (lib.timed.then(std::time::Instant::now), key.label);
+        let t0 = lib.timed.then(std::time::Instant::now);
         lib.stats.calls += 1;
         let strip = census_hook::strip();
         // A replay takes the place of a stripped run's body (or, in the glue census, a full one).
@@ -1066,6 +1080,9 @@ impl LfmBuilder {
                     d.piece(key, ports);
                 }
             });
+            if let Some(scope) = left_open(label) {
+                census_hook::mark(scope, true);
+            }
             let at = |o: &Out| {
                 Addr(match *o {
                     Out::Own(k) => anchor + k,
@@ -1142,6 +1159,9 @@ impl LfmBuilder {
             *s = stream;
             if let Some(d) = s.as_mut() {
                 d.piece(&lib.key, &lib.ports);
+                if let Some(scope) = left_open(key.label) {
+                    d.mark(scope, true);
+                }
             }
         });
         if lib.mode == PieceMode::Itemize || miss {
