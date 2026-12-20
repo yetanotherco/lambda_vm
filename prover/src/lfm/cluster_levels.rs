@@ -5557,9 +5557,9 @@ mod w_tests {
         let entry = |leaf: u32, id: u8, wrap: u32, root: u8| TierEntry {
             l1: shape(leaf),
             levels: 2,
-            upper_ids: vec![[id; 32]],
+            upper_ids: vec![[id; std::mem::size_of::<Commitment>()]],
             last: shape(wrap),
-            last_roots: vec![[root; 32]],
+            last_roots: vec![[root; std::mem::size_of::<Commitment>()]],
         };
         WList::new(vec![
             entry(64, 1, 8, 7),

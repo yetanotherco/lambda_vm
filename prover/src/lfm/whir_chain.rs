@@ -3160,7 +3160,8 @@ mod kc_port_tests {
     /// instruction, scope mark for scope mark, with its check marks and draws at the same
     /// places: over the round-form cases (caps, coset leaves, a final polynomial, grinds), each
     /// also as a grouped run of three (one tree a polynomial, and joint), under each cap
-    /// lowering.
+    /// lowering. Not under a BLAKE2b suite: the ported chain hashes BLAKE3 only.
+    #[cfg(not(feature = "blake2b-320"))]
     #[test]
     fn ported_chain_matches_the_legacy_one() {
         use super::super::merkle_cap::CapMux;
@@ -3238,7 +3239,8 @@ mod kc_port_tests {
     /// value-blind body ([`kc_body::hint`]) are the pre-port walk's, instruction for
     /// instruction, scope mark for scope mark and wire for wire: over the round-form cases (caps,
     /// coset leaves, a final polynomial, grinds), each also as a grouped run of three (one tree a
-    /// polynomial, and joint).
+    /// polynomial, and joint). Not under a BLAKE2b suite: the ported body's nodes are two words.
+    #[cfg(not(feature = "blake2b-320"))]
     #[test]
     fn ported_round_storage_matches_the_legacy_one() {
         use super::super::builder::census_hook;

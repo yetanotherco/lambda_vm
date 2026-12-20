@@ -739,13 +739,18 @@ mod tests {
         }
     }
 
+    /// A node of the build's width, every byte `x`.
+    fn node(x: u8) -> Commitment {
+        [x; std::mem::size_of::<Commitment>()]
+    }
+
     fn entry(x: u32) -> TierEntry {
         TierEntry {
             l1: shape(x),
             levels: 3,
-            upper_ids: vec![[x as u8; 32], [x as u8 + 1; 32]],
+            upper_ids: vec![node(x as u8), node(x as u8 + 1)],
             last: shape(x / 2),
-            last_roots: vec![[7; 32]],
+            last_roots: vec![node(7)],
         }
     }
 
@@ -766,7 +771,7 @@ mod tests {
         assert!(e.contains("not in the release's tier file"), "{e}");
         // One tier with two chains is refused.
         let mut other = entry(16);
-        other.last_roots = vec![[8; 32]];
+        other.last_roots = vec![node(8)];
         assert!(TierFile::new(b"r".to_vec(), vec![entry(16), other]).is_err());
     }
 
@@ -825,7 +830,7 @@ mod tests {
         let two = TierEntry {
             l1: shape(4),
             levels: 2,
-            upper_ids: vec![[4; 32]],
+            upper_ids: vec![node(4)],
             last: LastShape {
                 lfm_chunks: Vec::new(),
                 b3l: Default::default(),
@@ -836,9 +841,9 @@ mod tests {
         let f = TierFile::new(b"rule".to_vec(), vec![entry(16), two.clone()]).unwrap();
         let back = TierFile::from_bytes(&f.to_bytes()).unwrap();
         assert_eq!(back.lookup(&shape(4)).unwrap(), &two);
-        assert_eq!(back.lookup(&shape(4)).unwrap().last_id().unwrap(), [4; 32]);
+        assert_eq!(back.lookup(&shape(4)).unwrap().last_id().unwrap(), node(4));
         let mut wrong = two;
-        wrong.upper_ids.push([5; 32]);
+        wrong.upper_ids.push(node(5));
         let bytes = TierFile::new(b"rule".to_vec(), vec![wrong])
             .unwrap()
             .to_bytes();
@@ -992,7 +997,7 @@ mod tests {
             muxes: vec![1 << 16],
             ..Default::default()
         };
-        let roots = vec![Commitment::default()];
+        let roots = vec![node(0)];
         let capped = crate::lfm::wlfm::closing_artifacts_from_shape(
             lfm.map(|n| vec![n]).to_vec(),
             b3l,
@@ -1087,15 +1092,19 @@ mod tests {
         assert!(f4.check_rule(c4.stop(), c4.last()).is_ok());
         // A rebuild of the last levels reads a file of this rule or of the rule before the recut
         // (a one-card and a range file's), and of no other compression or leaf count.
-        let range = |c: ProofCompression, n| TierFile::range_rule(c.stop(), c.last(), n);
-        let of_two = String::from_utf8(range(c4, 2)).unwrap();
-        let before = of_two.replace(&TierFile::recut_words(), "").into_bytes();
-        let one_before = TierFile::base_rule(c4.stop(), c4.last());
-        assert!(TierFile::is_rule_or_before_recut(&one_before, &f4.rule));
-        for old in [&before, &range(c4, 2)] {
-            assert!(TierFile::is_rule_or_before_recut(old, &range(c4, 2)));
-            for other in [range(c3, 2), range(c4, 3), f4.rule.clone()] {
-                assert!(!TierFile::is_rule_or_before_recut(old, &other));
+        // Not under blake2b-320: that build has no tier file tools.
+        #[cfg(not(feature = "blake2b-320"))]
+        {
+            let range = |c: ProofCompression, n| TierFile::range_rule(c.stop(), c.last(), n);
+            let of_two = String::from_utf8(range(c4, 2)).unwrap();
+            let before = of_two.replace(&TierFile::recut_words(), "").into_bytes();
+            let one_before = TierFile::base_rule(c4.stop(), c4.last());
+            assert!(TierFile::is_rule_or_before_recut(&one_before, &f4.rule));
+            for old in [&before, &range(c4, 2)] {
+                assert!(TierFile::is_rule_or_before_recut(old, &range(c4, 2)));
+                for other in [range(c3, 2), range(c4, 3), f4.rule.clone()] {
+                    assert!(!TierFile::is_rule_or_before_recut(old, &other));
+                }
             }
         }
         // The rule the key pins states the last level's recut: its chunk and its line.

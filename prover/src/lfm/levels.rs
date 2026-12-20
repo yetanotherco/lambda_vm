@@ -10170,7 +10170,8 @@ mod canon_choice_tests {
     /// the tier a fresh process picks for compression 2 (and back again).
     #[test]
     fn compression_one_then_two_picks_fresh_tiers() {
-        let kind = ChainKind::Bound(Default::default());
+        let kind =
+            ChainKind::Bound([0; std::mem::size_of::<multilinear::whir_commit::Commitment>()]);
         // The WHIR round form the block chains use (its default shrink).
         let rounds = u8::try_from(multilinear::whir_chain::DEFAULT_SHRINK).ok();
         let (c1, c2) = (ProofCompression::One, ProofCompression::Two);

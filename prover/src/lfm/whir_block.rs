@@ -10712,7 +10712,9 @@ pub(crate) fn kc_config_variants(c: &KcConfigIn) -> Vec<(&'static str, KcConfigI
     });
     with("tree_ranges", &|v| v.trees.push(0..1));
     with("logup_label", &|v| v.logup_label = [7; 32]);
-    with("digests", &|v| v.digests.push([0; 32]));
+    with("digests", &|v| {
+        v.digests.push([0; std::mem::size_of::<Commitment>()])
+    });
     out
 }
 

@@ -2417,7 +2417,7 @@ mod tests {
             });
             points.push(
                 (0..vars)
-                    .map(|_| FEE::new([FE::from(rng()), FE::from(rng()), FE::from(rng())]))
+                    .map(|_| FEE::new(core::array::from_fn(|_| FE::from(rng()))))
                     .collect::<Vec<FEE>>(),
             );
             tables.push((t, from, n));
@@ -2923,7 +2923,9 @@ mod tests {
                 .map(|(t, _)| {
                     (0..t.padded.trailing_zeros())
                         .map(|_| {
-                            FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())])
+                            FEE::new(core::array::from_fn(|i| {
+                                FE::from(if i == 1 { g.next() } else { g.word() })
+                            }))
                         })
                         .collect()
                 })
@@ -3021,7 +3023,11 @@ mod tests {
         let cases = 300u64;
         let point = |padded: u64, g: &mut Rng| -> Vec<FEE> {
             (0..padded.trailing_zeros())
-                .map(|_| FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())]))
+                .map(|_| {
+                    FEE::new(core::array::from_fn(|i| {
+                        FE::from(if i == 1 { g.next() } else { g.word() })
+                    }))
+                })
                 .collect()
         };
         // Every row of chip `c` in emission order: (leaf, row of its body).

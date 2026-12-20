@@ -706,8 +706,12 @@ mod tests {
     }
 
     /// The shipped one-card fixture, its ELF and where its first Merkle path with siblings starts
-    /// (the honest file verified first).
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    /// (the honest file verified first). Not under blake2b-320: the fixture is a BLAKE3 build's file.
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     fn published_fixture() -> (&'static [u8], crate::lfm::file_tamper_tests::Parts, usize) {
         let elf = include_bytes!("lfm/testdata/basic-program.elf");
         let bytes = include_bytes!("lfm/testdata/basic-program-levels-v14.wproof");
@@ -717,7 +721,11 @@ mod tests {
     }
 
     /// `tamper` refused by its own check on the fixture.
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     fn refused(elf: &[u8], tamper: crate::lfm::file_tamper_tests::Tamper) {
         let why = match tamper.file.verify(elf, Default::default()) {
             Ok(()) => panic!("{}: ACCEPTED", tamper.name),
@@ -728,14 +736,22 @@ mod tests {
         println!("TAMPER {}: refused by {why}", tamper.name);
     }
 
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     #[test]
     fn v5_refuses_a_changed_level_one_point() {
         let (elf, parts, _) = published_fixture();
         refused(elf, crate::lfm::file_tamper_tests::changed_point(&parts, 0));
     }
 
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     #[test]
     fn v5_refuses_a_duplicated_or_dropped_point_set() {
         use crate::lfm::file_tamper_tests::{dropped_set, duplicated_set};
@@ -748,7 +764,11 @@ mod tests {
         refused(elf, dropped_set(&parts, none));
     }
 
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     #[test]
     fn v5_binds_the_proof_to_the_compression_parameters() {
         use crate::lfm::last_level::ProofCompression;
@@ -771,7 +791,11 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     #[test]
     fn v5_refuses_a_tampered_merkle_path() {
         use crate::lfm::file_tamper_tests::{changed_sibling, sibling_made_a_reference};
@@ -780,7 +804,11 @@ mod tests {
         refused(elf, sibling_made_a_reference(&parts, path));
     }
 
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     #[test]
     fn range_83_refuses_a_v5_proof_with_an_empty_map() {
         let (elf, parts, _) = published_fixture();
