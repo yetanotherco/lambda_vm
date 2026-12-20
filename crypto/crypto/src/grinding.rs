@@ -412,6 +412,14 @@ where
         eprintln!(
             "[gpu] grind returned an invalid nonce ({nonce}); falling back to the CPU search"
         );
+    } else if grinding_factor >= math_cuda::grinding::GRIND_MIN_FACTOR {
+        // The card searches from that factor up, so an empty answer is a device error. Said for the
+        // same reason: the search expects 2^factor hashes, which at design W's 27 bits is about
+        // half a second a grind on a 16-core host, against 3 ms on the card.
+        eprintln!(
+            "[gpu] a grind of {grinding_factor} bits returned nothing; falling back to the CPU \
+             search"
+        );
     }
     generate_nonce::<D>(seed, grinding_factor)
 }
