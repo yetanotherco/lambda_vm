@@ -758,6 +758,25 @@ impl ClosedLib {
         Ok(Arc::clone(m.entry(key).or_insert(r)))
     }
 
+    /// ★ Closes the record of each of `keys` as a block that uses it would ([`Self::get`]), and makes the
+    /// reductions over all of them: the release's own check, since a verify closes only the records
+    /// its block uses. Returns how many; a key with no record or a record that fails is refused.
+    pub(crate) fn check_every<'k>(
+        &self,
+        keys: impl Iterator<Item = &'k str>,
+    ) -> Result<usize, String> {
+        let closed = keys
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|k| match self.get(k)? {
+                Some(c) => Ok(Some(c)),
+                None => Err(format!("macro {k}: no record")),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        self.reduced(&closed)?;
+        Ok(closed.len())
+    }
+
     /// What it closed so far.
     pub(crate) fn made(&self) -> Made {
         *self.made.lock().unwrap_or_else(|e| e.into_inner())
@@ -1076,5 +1095,15 @@ mod tests {
             assert!(e.contains("macro far: a delta past an i64"), "{e}");
         }
         assert_eq!(lib.made().records, 2);
+        // The release's check closes every record, and one that fails fails it by name.
+        assert_eq!(lib.check_every(["good", "other"].into_iter()), Ok(2));
+        for (k, what) in [
+            ("far", "past an i64"),
+            ("bad", "fitted"),
+            ("none", "no record"),
+        ] {
+            let e = lib.check_every(["good", k].into_iter()).unwrap_err();
+            assert!(e.contains(k) && e.contains(what), "{e}");
+        }
     }
 }

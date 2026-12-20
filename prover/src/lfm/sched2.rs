@@ -4648,6 +4648,11 @@ impl MacroFile {
         })
     }
 
+    /// The keys of its records.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.recs.keys().map(String::as_str)
+    }
+
     /// How many records the file holds.
     pub(crate) fn len(&self) -> usize {
         self.recs.len()
