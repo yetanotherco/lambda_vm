@@ -3676,6 +3676,9 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             {
                 let cuts = topology.resolved_cuts(program, input, options)?;
                 let count = cluster_tcp::count_local_fallback();
+                if let Some(session) = guest.session() {
+                    session.log_gone_workers();
+                }
                 eprintln!(
                     "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
                 );
