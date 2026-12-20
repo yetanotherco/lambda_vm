@@ -799,13 +799,18 @@ impl LfmBuilder {
             })
     }
 
-    /// Whether `a` is the zero cell or a release constant: what a leaf's body holds by address.
+    /// Whether `a` is the zero cell or a release constant: what a leaf's body holds by address. Read
+    /// from the pool when the closed pool has no index.
     pub(crate) fn is_release(&self, a: u64) -> bool {
         a == 0
             || (a < self.release_end
-                && a.checked_sub(self.closed_lo)
-                    .and_then(|i| self.closed_words.get(i as usize))
-                    .is_some_and(|w| *w != NO_WORD))
+                && if self.closed_words.is_empty() {
+                    self.const_pool.values().any(|x| x.0 == a)
+                } else {
+                    a.checked_sub(self.closed_lo)
+                        .and_then(|i| self.closed_words.get(i as usize))
+                        .is_some_and(|w| *w != NO_WORD)
+                })
     }
 
     /// The key id of a call under a pinned release: template `ix`'s (its hit decided at the
@@ -2199,6 +2204,25 @@ mod tests {
         stripped(|| call(&mut b2, x2, y2, None, false));
         let lib = b2.take_pieces().unwrap();
         assert_eq!((lib.stats.replayed, lib.stats.other_modes), (0, 1));
+    }
+
+    /// A closed pool too sparse for its index answers which addresses are release constants from the
+    /// pool itself, as a dense one does from the index.
+    #[test]
+    fn a_pool_without_an_index_knows_its_release_constants() {
+        for (gap, indexed) in [(0u64, true), (4096, false)] {
+            let mut b = LfmBuilder::new().with_uniform_literals(true);
+            let mut held = vec![b.felt_const(FE::from(77u64)).0.0];
+            b.next_addr += gap;
+            b.read_counts.resize(b.read_counts.len() + gap as usize, 0);
+            held.push(b.felt_const(FE::from(78u64)).0.0);
+            b.close_pool();
+            assert_eq!(!b.closed_words.is_empty(), indexed);
+            let fresh = KcBuild::felt_lit(&mut b, FE::from(5u64)).0.0;
+            for a in 0..=fresh {
+                assert_eq!(b.is_release(a), a == 0 || held.contains(&a), "{a}");
+            }
+        }
     }
 
     /// Code rows are part of the exact key (F3): a template recorded without them misses under

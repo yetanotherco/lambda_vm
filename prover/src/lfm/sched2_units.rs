@@ -1958,6 +1958,7 @@ pub(crate) mod tests {
             }],
             tail: Flat::default(),
             front_end: 3,
+            absolute: vec![false; 4].into(),
             keys: vec![String::new()],
         }
     }

@@ -130,8 +130,7 @@ pub(crate) fn closed_cuts(
             } else {
                 Ok(cut_calls(&pc, fl, &kinds))
             };
-            let stamps =
-                group_stamps(plan, ctx.table, g, &parts.groups[u], parts.front_end, marks)?;
+            let stamps = group_stamps(plan, ctx.table, g, (&parts, u), marks)?;
             Ok((g, calls, stamps))
         })
         .collect()
@@ -143,11 +142,11 @@ fn group_stamps(
     plan: &WhirBlockPlan,
     table: &'static ShapeTable,
     g: usize,
-    gp: &GroupPart,
-    front_end: u64,
+    (parts, u): (&WalkParts, usize),
     marks: bool,
 ) -> Result<Vec<CallStamp>, String> {
     use super::super::super::whir_block::s2::SHAPES;
+    let (gp, front_end) = (&parts.groups[u], parts.front_end);
     SHAPES.with(|s| s.set(Some(table)));
     let run = || -> Result<Vec<CallStamp>, String> {
         let mut b = plan.closed_block_builder();
@@ -199,6 +198,10 @@ fn group_stamps(
             _ => None,
         };
         let abs = |a: u64| b.is_release(a);
+        for k in &lib.kept {
+            same_release(&abs, &parts.absolute, &k.ports)
+                .map_err(|e| format!("the piece recording: group {g}: {e}: refused"))?;
+        }
         let e = Emission {
             instrs: &piece.instrs,
             first,
@@ -227,6 +230,29 @@ fn group_stamps(
     let r = run();
     SHAPES.with(|s| s.set(None));
     r
+}
+
+/// Whether the recording and the walk take the same ports for release constants (or the zero
+/// cell): a leaf's body holds such a port by address, any other as a word.
+fn same_release(
+    abs: &dyn Fn(u64) -> bool,
+    absolute: &[bool],
+    ports: &[u64],
+) -> Result<(), String> {
+    let walk = |p: u64| {
+        p == 0
+            || usize::try_from(p)
+                .ok()
+                .and_then(|p| absolute.get(p))
+                .is_some_and(|&a| a)
+    };
+    match ports.iter().find(|&&p| abs(p) != walk(p)) {
+        None => Ok(()),
+        Some(&p) => Err(format!(
+            "the port at address {p} is a release constant for the {} only",
+            if walk(p) { "walk" } else { "recording" }
+        )),
+    }
 }
 
 /// The leaf forms the census gave each key: the calls that agree, by which of their ports are
@@ -444,8 +470,20 @@ pub(crate) fn finish_record() -> Result<(Vec<u8>, String), String> {
 mod tests {
     use super::super::Flat;
     use super::super::pcut::{PCut, piece_key};
-    use super::cut_calls;
+    use super::{cut_calls, same_release};
     use crate::lfm::builder::kc_piece::{CutCall, KeyRef};
+
+    /// A port the recording and the walk do not both take for a release constant is refused.
+    #[test]
+    fn a_port_only_one_side_holds_by_address_is_refused() {
+        let walk = [false, true, false, true];
+        let abs = |a: u64| matches!(a, 0 | 1 | 3);
+        assert_eq!(same_release(&abs, &walk, &[0, 1, 2, 3, 9]), Ok(()));
+        let e = same_release(&|a| a == 1, &walk, &[1, 3]).unwrap_err();
+        assert!(e.contains("address 3") && e.contains("walk only"), "{e}");
+        let e = same_release(&|a| a <= 3, &walk, &[1, 2]).unwrap_err();
+        assert!(e.contains("address 2") && e.contains("recording only"), "{e}");
+    }
 
     /// A recorded cut is the piece cut's runs of leaves of one span: a live span its exact key, a
     /// hint span its structural key over the run; leaves of no span are glue.

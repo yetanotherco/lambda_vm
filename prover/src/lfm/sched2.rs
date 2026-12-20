@@ -2611,6 +2611,8 @@ pub(crate) struct WalkParts {
     groups: Vec<GroupPart>,
     tail: Flat,
     front_end: u64,
+    /// Per address of the front: whether a release constant's row writes it.
+    absolute: Arc<[bool]>,
     /// Each group's key (its shape projection and the release prologue's digest).
     pub(crate) keys: Vec<String>,
 }
@@ -3446,6 +3448,7 @@ fn walk_parts(
         groups,
         tail: tail_per.0,
         front_end,
+        absolute,
         keys,
     })
 }
