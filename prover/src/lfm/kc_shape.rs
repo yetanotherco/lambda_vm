@@ -459,6 +459,10 @@ pub(crate) struct KcFacts {
     pub(crate) pool_closed: bool,
     /// A prepared opening settles one of the group's tables.
     pub(crate) prepared: bool,
+    /// Review R-KCREPLAY-RO N1: the fork's entry transcript holds a plan value the key reduces to
+    /// a length or a flag (constant or conditional bytes pending, a bounded tail, a live cell or a
+    /// seed; [`super::transcript_replay::TranscriptReplay::kc_holds_values`]).
+    pub(crate) entry_values: bool,
 }
 
 /// A table's route, as the key and the admission read it (`whir_block::Route` without its
@@ -531,6 +535,9 @@ pub(crate) fn kc_admit(f: &KcFacts) -> Result<char, &'static str> {
     if f.prepared {
         return Err("a prepared opening");
     }
+    if f.entry_values {
+        return Err("constant bytes pending at the fork");
+    }
     Ok(class)
 }
 
@@ -560,6 +567,7 @@ mod tests {
             uniform: true,
             pool_closed: true,
             prepared: false,
+            entry_values: false,
         }
     }
 
@@ -614,6 +622,10 @@ mod tests {
                 Box::new(|f: &mut KcFacts| f.pool_closed = false),
             ),
             ("prepared", Box::new(|f: &mut KcFacts| f.prepared = true)),
+            (
+                "entry values (N1)",
+                Box::new(|f: &mut KcFacts| f.entry_values = true),
+            ),
         ];
         for class in ['K', 'C'] {
             for (name, flip) in &flips {

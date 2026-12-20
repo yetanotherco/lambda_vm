@@ -36,6 +36,13 @@ impl WhirTranscript {
         self.t.kc_shape(w);
     }
 
+    /// Whether the replay state holds a plan value its K / C key reduces to a length or a flag
+    /// ([`TranscriptReplay::kc_holds_values`]).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn kc_holds_values(&self) -> bool {
+        self.t.kc_holds_values()
+    }
+
     /// Start the configured WHIR transcript empty, matching the host's
     /// `multilinear::whir_hash::whir_sponge` (`DefaultTranscript::new(&[])`).
     pub fn for_builder(_b: &mut LfmBuilder) -> Self {

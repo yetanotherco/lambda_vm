@@ -21,12 +21,14 @@
 //! source digest, a truncated or overlong file, a section out of order or with a repeated digest,
 //! an entry whose digest is not its bytes', an entry that does not decode.
 //!
-//! Shadow mode (the landed default under a version-7 key): each K / C group the release macros
-//! capture is also replayed from its key's record (classify, the record by the key's digest, the
-//! literal lanes from the recipes; no emission); the record's structure, outputs and lanes must be
-//! capture's, else the proof is refused ([`super::designb_host::sched2`]); capture's output is
-//! used. A group whose key the bundle lacks is not replayable: it takes capture alone
-//! (completeness, never soundness).
+//! Replay (the default under a version-7 key, review R-KCREPLAY-RO): each admitted K / C group
+//! whose key has a record takes it (classify, the record by the key's digest, the literal lanes
+//! from the recipes over the group's own plan values; nothing emitted) when the record's structure
+//! is the release macro's. A group whose key the bundle lacks takes capture (completeness, never
+//! soundness). The walk gets the bundle only from its context, which the verifier's walk alone
+//! fills (`sched2::Ctx::kc`). The shadow arm (set in code by the release gate,
+//! [`super::kc_release::kc_release_gate`], never by the environment) captures every group and
+//! refuses the proof unless the replay's structure, outputs and lanes are capture's.
 
 // The generation (`collect_*`) and the source field are read by `kc_release` (canon-tiers).
 #![cfg_attr(
@@ -486,7 +488,7 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
 }
 
 /// Whether [`super::designb_host::verify::check_kc_pin`] accepted the bundle against the verifier
-/// key (shadow mode runs only then).
+/// key (the replay and its shadow arm run only then).
 pub(crate) static KC_PINNED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -557,8 +559,26 @@ pub(crate) struct Stored {
 /// captured lanes). `Err` refuses the generation (no bundle is written).
 pub(crate) fn check_stored(
     parsed: &KcBundle,
+    made: &BTreeMap<[u8; 32], KcRecord>,
     stored: &BTreeMap<[u8; 32], Stored>,
 ) -> Result<(), String> {
+    // Review R-KCREPLAY-RO ruling 2: the parsed records are the generation's own, field for
+    // field (a byte place a stored group's values do not exercise is compared too).
+    if parsed.records.len() != made.len() {
+        return Err(format!(
+            "the bundle parses to {} records, the generation made {}",
+            parsed.records.len(),
+            made.len()
+        ));
+    }
+    for (d, rec) in &parsed.records {
+        if made.get(d) != Some(rec) {
+            return Err(format!(
+                "the bundle's record {} is not the one the generation made",
+                &hex(d)[..16]
+            ));
+        }
+    }
     for (d, rec) in &parsed.records {
         let Some(g) = stored.get(d) else {
             return Err(format!(
@@ -796,15 +816,107 @@ pub(crate) fn collecting() -> bool {
         .is_some()
 }
 
-/// The walk's shadow source: the pinned bundle under a version-7 key, the process maps while the
-/// release generation collects, else none (today's capture path alone).
-pub(crate) fn shadow_source() -> Option<DecodeFrom> {
+/// The bundle a verifier key pinned in this process ([`KC_PINNED`]), else none. Read by the
+/// verifier's walk alone (`designb_host::verify::walk_schedule`), which puts it in the walk's
+/// context (`sched2::Ctx::kc`).
+pub(crate) fn pinned_bundle() -> Option<&'static KcBundle> {
     if KC_PINNED.load(std::sync::atomic::Ordering::SeqCst)
         && let Ok(Some((_, b))) = release_bundle()
     {
-        return Some(DecodeFrom::Bundle(b));
+        return Some(b);
     }
-    collecting().then_some(DecodeFrom::Process)
+    None
+}
+
+/// The test arm: the verifier's walk compares the replay with capture (shadow) instead of
+/// replaying. Set in code by the release gate alone ([`super::kc_release::kc_release_gate`]; the
+/// census test `kc_replay_is_verifier_only`); never by the environment. It only adds work: a
+/// shadow walk captures every group and refuses a replay that differs.
+pub(crate) static KC_SHADOW_ARM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The release gate's tally while it runs: per record (by key digest) the K / C groups whose
+/// replay equalled capture, and the captured groups with no record.
+pub(crate) static GATE_HITS: std::sync::Mutex<Option<(BTreeMap<[u8; 32], u64>, u64)>> =
+    std::sync::Mutex::new(None);
+
+/// A shadow walk's visits, into the release gate's tally (nothing while no gate runs).
+pub(crate) fn gate_hits(hits: &[[u8; 32]], uncovered: usize) {
+    if let Some((m, u)) = GATE_HITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        for d in hits {
+            *m.entry(*d).or_default() += 1;
+        }
+        *u += uncovered as u64;
+    }
+}
+
+/// Review R-KCREPLAY-RO C1, the release gate's verdict: every record of the bundle (`records`)
+/// was visited by some proof (`visits`: per proof its name and its per-record equal groups), else
+/// `Err` naming the unvisited records. `Ok`: one line per record (its groups and the proofs that
+/// cover it, the first three named), then the summary.
+pub(crate) fn gate_verdict(
+    records: &[[u8; 32]],
+    visits: &[(String, BTreeMap<[u8; 32], u64>)],
+    uncovered: u64,
+) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    let mut unvisited = Vec::new();
+    let mut groups = 0u64;
+    for d in records {
+        let by: Vec<(&str, u64)> = visits
+            .iter()
+            .filter_map(|(p, m)| m.get(d).map(|&n| (p.as_str(), n)))
+            .collect();
+        let n: u64 = by.iter().map(|x| x.1).sum();
+        groups += n;
+        if by.is_empty() {
+            unvisited.push(hex(d)[..16].to_string());
+        }
+        lines.push(format!(
+            "KC RELEASE GATE: record {}: {n} groups equal in {} proofs{}{}",
+            &hex(d)[..16],
+            by.len(),
+            if by.is_empty() { "" } else { ": " },
+            by.iter()
+                .take(3)
+                .map(|(p, n)| format!("{p} ({n})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(d) = visits
+        .iter()
+        .flat_map(|(_, m)| m.keys())
+        .find(|d| !records.contains(d))
+    {
+        return Err(format!(
+            "KC RELEASE GATE: a visit to record {}, which the bundle does not hold",
+            &hex(d)[..16]
+        ));
+    }
+    if !unvisited.is_empty() {
+        return Err(format!(
+            "{}\nKC RELEASE GATE: FAIL: {} of {} records unvisited by the {} proofs ({}): add \
+             proofs that hit them",
+            lines.join("\n"),
+            unvisited.len(),
+            records.len(),
+            visits.len(),
+            unvisited.join(", ")
+        ));
+    }
+    lines.push(format!(
+        "KC RELEASE GATE: PASS: {} of {} records visited by {} proofs, {groups} K / C groups \
+         equal on the replay, {uncovered} captured with no record, 0 differences",
+        records.len(),
+        records.len(),
+        visits.len()
+    ));
+    Ok(lines)
 }
 
 /// One bus's decision bytes by digest from this thread's source (a bundle miss is recorded).
@@ -877,10 +989,12 @@ pub(crate) fn collect_finish(ids: &ReleaseIds) -> Result<Vec<u8>, String> {
         .take()
         .ok_or("the K / C bundle collector is not on")?;
     let mut records = BTreeMap::new();
+    let mut made = BTreeMap::new();
     for (digest, g) in &c.records {
         match g.finish() {
             Ok(rec) => {
                 records.insert(*digest, rec.encode());
+                made.insert(*digest, rec);
             }
             Err(why) => eprintln!(
                 "KCBUNDLE: key {} ({} groups) gets no record: {why}",
@@ -902,7 +1016,7 @@ pub(crate) fn collect_finish(ids: &ReleaseIds) -> Result<Vec<u8>, String> {
     if stored.len() != records.len() {
         return Err("a K / C record has no stored group".into());
     }
-    check_stored(&parsed, &stored)?;
+    check_stored(&parsed, &made, &stored)?;
     Ok(bytes)
 }
 
@@ -1279,25 +1393,45 @@ mod tests {
             m.insert([7; 32], r.encode());
             KcBundle::parse(&write_bundle(&ids, &KC_SOURCE_DIGEST, &buses, &rows, &m)).unwrap()
         };
-        check_stored(&parsed(&rec), &st).expect("the honest record");
+        let made = |r: &KcRecord| BTreeMap::from([([7; 32], r.clone())]);
+        check_stored(&parsed(&rec), &made(&rec), &st).expect("the honest record");
         let mut r = rec.clone();
         r.consts[0] += 1;
         assert!(
-            check_stored(&parsed(&r), &st)
+            check_stored(&parsed(&r), &made(&r), &st)
                 .unwrap_err()
                 .contains("lanes")
         );
         let mut r = rec.clone();
         r.addrs += 1;
         assert!(
-            check_stored(&parsed(&r), &st)
+            check_stored(&parsed(&r), &made(&r), &st)
                 .unwrap_err()
                 .contains("structure")
         );
         assert!(
-            check_stored(&parsed(&rec), &BTreeMap::new())
+            check_stored(&parsed(&rec), &made(&rec), &BTreeMap::new())
                 .unwrap_err()
                 .contains("no stored group")
+        );
+        // Ruling 2: a parsed record that is not the made one is refused even where the stored
+        // group's values agree with it (a label byte place at a byte the stored label has zero).
+        let mut r = rec.clone();
+        r.derived[0].lab.push((7, 7));
+        assert_eq!(
+            r.lanes_of(0x0302, 6, &lanes).unwrap(),
+            stored.cap,
+            "the stored group does not see it"
+        );
+        assert!(
+            check_stored(&parsed(&r), &made(&rec), &st)
+                .unwrap_err()
+                .contains("not the one the generation made")
+        );
+        assert!(
+            check_stored(&parsed(&rec), &BTreeMap::new(), &st)
+                .unwrap_err()
+                .contains("the generation made 0")
         );
     }
 
@@ -1431,6 +1565,159 @@ mod tests {
                 .all(|(f, func)| f == "lfm/sched2.rs" && func == "walk_parts"),
             "{replay:?}"
         );
+        // Review R-KCREPLAY-RO C2: the replay's bundle travels in the walk's context
+        // (`sched2::Ctx::kc`), which only the verifier's walk fills: the mode is made in one place,
+        // `walk_schedule`, and a bundle-carrying mode is built only by `KcWalk::of`.
+        let of = sites(concat!("KcWalk", "::of("), concat!("fn ", "x"));
+        assert_eq!(
+            of,
+            vec![("lfm/designb_host/verify.rs".into(), "walk_schedule".into())]
+        );
+        for v in [concat!("Self", "::Replay("), concat!("Self", "::Shadow(")] {
+            let made = sites(v, concat!("fn ", "x"));
+            assert!(!made.is_empty());
+            assert!(
+                made.iter()
+                    .all(|(f, func)| f == "lfm/sched2.rs" && (func == "of" || func == "bundle")),
+                "{v}: {made:?}"
+            );
+        }
+        for (v, allowed) in [
+            (
+                concat!("KcWalk", "::Replay("),
+                &[
+                    ("lfm/sched2.rs", "walk_parts"),
+                    ("lfm/designb_host/verify.rs", "walk_schedule"),
+                ][..],
+            ),
+            (
+                concat!("KcWalk", "::Shadow("),
+                &[("lfm/designb_host/verify.rs", "walk_schedule")][..],
+            ),
+        ] {
+            for (f, func) in sites(v, concat!("fn ", "x")) {
+                assert!(
+                    allowed.contains(&(f.as_str(), func.as_str())),
+                    "{v} (a pattern only) at {f} {func}"
+                );
+            }
+        }
+        // The test arm is set in code by the release gate alone.
+        let arm = sites(concat!("KC_SHADOW_ARM", ".store("), concat!("fn ", "x"));
+        assert_eq!(
+            arm,
+            vec![("lfm/kc_release.rs".into(), "kc_release_gate".into())]
+        );
+        // Who walks: the non-test callers of `walk_parts` and of the verifier's entry walk. A
+        // test site is in a test-only file or below its file's `mod tests {`.
+        let non_test = |needle: &str, def: &str| -> std::collections::BTreeSet<(String, String)> {
+            let test_only = ["lfm/sched2_desc.rs", "lfm/sched2_kcreplay.rs"];
+            let mut v = std::collections::BTreeSet::new();
+            for f in &files {
+                let rel = f
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if test_only.contains(&rel.as_str()) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(f).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                let tests_at = lines
+                    .iter()
+                    .position(|l| l.trim_end() == "mod tests {")
+                    .unwrap_or(lines.len());
+                for (i, l) in lines[..tests_at].iter().enumerate() {
+                    if !l.contains(needle) || l.contains(def) || l.trim_start().starts_with("//") {
+                        continue;
+                    }
+                    let func = lines[..i]
+                        .iter()
+                        .rev()
+                        .find_map(|x| {
+                            let at = x.find("fn ")?;
+                            let name = &x[at + 3..];
+                            Some(name[..name.find(['(', '<'])?].to_string())
+                        })
+                        .unwrap_or_default();
+                    v.insert((rel.clone(), func));
+                }
+            }
+            v
+        };
+        let walkers = non_test(concat!("walk_parts", "("), concat!("fn ", "walk_parts"));
+        assert_eq!(
+            walkers.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("lfm/sched2.rs".to_string(), "schedule_entries".to_string()),
+                ("lfm/sched2.rs".to_string(), "schedule_of_v2_of".to_string()),
+                ("lfm/sched2.rs".to_string(), "schedule_plan".to_string()),
+            ]
+        );
+        let entries = non_test(
+            concat!("schedule_entries", "("),
+            concat!("fn ", "schedule_entries"),
+        );
+        assert_eq!(
+            entries.into_iter().collect::<Vec<_>>(),
+            vec![(
+                "lfm/designb_host/verify.rs".to_string(),
+                "walk_schedule".to_string()
+            )]
+        );
+    }
+
+    /// The verifier walk's mode: a pinned bundle replays by default and shadows only under the
+    /// release gate's arm; no bundle, no replay. The release gate passes only when every record is
+    /// visited, and names an unvisited one.
+    #[test]
+    fn kc_replay_is_the_default_and_the_gate_visits_every_record() {
+        use super::super::designb_host::sched2::KcWalk;
+        let (ids, buses, rows) = sample();
+        let b: &'static KcBundle = Box::leak(Box::new(
+            KcBundle::parse(&write_bundle(
+                &ids,
+                &KC_SOURCE_DIGEST,
+                &buses,
+                &rows,
+                &sample_records(),
+            ))
+            .unwrap(),
+        ));
+        // (Through a binding, so the census above counts the one real call site.)
+        let mode = KcWalk::of;
+        assert!(matches!(mode(Some(b), false), KcWalk::Replay { .. }));
+        assert!(matches!(mode(Some(b), true), KcWalk::Shadow { .. }));
+        assert!(matches!(mode(None, false), KcWalk::Off));
+        assert!(matches!(mode(None, true), KcWalk::Off));
+        assert!(KcWalk::default().bundle().is_none());
+        let recs = [[1; 32], [2; 32]];
+        let visit = |p: &str, ds: &[[u8; 32]]| {
+            (
+                p.to_string(),
+                ds.iter().map(|d| (*d, 3)).collect::<BTreeMap<_, _>>(),
+            )
+        };
+        let ok = gate_verdict(
+            &recs,
+            &[visit("a", &[[1; 32]]), visit("b", &[[2; 32], [1; 32]])],
+            4,
+        )
+        .unwrap();
+        assert!(
+            ok.last().unwrap().contains("PASS: 2 of 2 records"),
+            "{ok:?}"
+        );
+        assert!(
+            ok[0].contains("6 groups equal in 2 proofs: a (3), b (3)"),
+            "{ok:?}"
+        );
+        let e = gate_verdict(&recs, &[visit("a", &[[1; 32]])], 0).unwrap_err();
+        assert!(e.contains("FAIL: 1 of 2 records unvisited") && e.contains("0202020202020202"));
+        let e = gate_verdict(&recs, &[visit("a", &[[1; 32], [2; 32], [9; 32]])], 0).unwrap_err();
+        assert!(e.contains("does not hold"), "{e}");
+        assert!(gate_verdict(&recs, &[], 0).is_err());
     }
 
     /// A record round-trips, its lanes follow the label, the fork index and the affine lane, an

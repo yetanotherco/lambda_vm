@@ -1161,6 +1161,51 @@ pub(crate) struct Ctx<'a> {
     /// emitter for its literal lanes; a group of any other class, or a capture that does not fit
     /// the record, is emitted as without it.
     pub(crate) capture: bool,
+    /// The K / C replay's pinned bundle for this walk ([`KcWalk`]). Review R-KCREPLAY-RO C2: set
+    /// to a bundle only by the verifier's walk (`designb_host::verify::walk_schedule`, after the
+    /// verifier key pinned it); every other walk is [`KcWalk::Off`] and never replays.
+    pub(crate) kc: KcWalk,
+}
+
+/// How a walk treats an admitted K / C group whose key has a record in the pinned bundle.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum KcWalk {
+    /// No bundle: capture (the release macros' stripped run) alone; while the release generation
+    /// collects, its shadow pass on the process maps.
+    #[default]
+    Off,
+    /// The default under a version-7 key: the record's structure and its recipes' lanes over the
+    /// classifier's plan values, nothing emitted; a group without a record takes capture.
+    #[cfg(feature = "parallel")]
+    Replay(&'static super::super::kc_bundle::KcBundle),
+    /// The test arm (the release gate, `kc_release::kc_release_gate`, sets it in code): capture,
+    /// and the replay must equal it, else the proof is refused.
+    #[cfg(feature = "parallel")]
+    Shadow(&'static super::super::kc_bundle::KcBundle),
+}
+
+impl KcWalk {
+    /// The verifier walk's mode: a pinned bundle replays, or shadows under the gate's arm.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn of(
+        pinned: Option<&'static super::super::kc_bundle::KcBundle>,
+        shadow_arm: bool,
+    ) -> Self {
+        match pinned {
+            Some(b) if shadow_arm => Self::Shadow(b),
+            Some(b) => Self::Replay(b),
+            None => Self::Off,
+        }
+    }
+
+    /// The pinned bundle, in either mode.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn bundle(self) -> Option<&'static super::super::kc_bundle::KcBundle> {
+        match self {
+            Self::Off => None,
+            Self::Replay(b) | Self::Shadow(b) => Some(b),
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -1200,6 +1245,10 @@ pub(crate) struct Stats {
     /// capture, and those it could not decode (not admitted, or a digest the bundle lacks).
     pub(crate) kc_shadow_equal: usize,
     pub(crate) kc_shadow_uncovered: usize,
+    /// Under [`KcWalk::Replay`]: K / C groups taken from their bundle record (nothing emitted).
+    pub(crate) kc_replayed: usize,
+    /// The bundle record (by key digest) each replayed, or (shadow) equal, K / C group used.
+    pub(crate) kc_hits: Vec<[u8; 32]>,
     /// Test census (`S2_STRIP_ALL=1`): this group's stripped run, ms, without its stream digest
     /// (the second, warm run), with it, with its encoding but no hash, with no instruction
     /// encoded; then the encoding's bytes, the instructions and the scope marks; per group in
@@ -1849,29 +1898,55 @@ fn kc_decoded_run(
 /// replayable (the classifier does not admit the group, or the bundle has no record for its key).
 #[cfg(feature = "parallel")]
 pub(crate) fn kc_replay(
+    kc: KcWalk,
     plan: &WhirBlockPlan,
     front: &super::super::whir_block::LeafFront,
     g: usize,
     b: &LfmBuilder,
     prologue: &[u8; 32],
-    bundle: &'static super::super::kc_bundle::KcBundle,
-) -> Result<Option<(&'static super::super::kc_bundle::KcRecord, Vec<u64>)>, String> {
+) -> Result<Option<KcReplayed>, String> {
     use super::super::whir_block::kc::KcVerdict;
-    // Review R-KCREPLAY-RO F5: the replay is verifier-only. It runs only under a bundle a
-    // verifier key pinned (`KC_PINNED`, set by `designb_host::verify::check_kc_pin` alone, which
-    // only the verify entries call; the census test `kc_replay_is_verifier_only`); a prover path
-    // never reaches it.
+    // Review R-KCREPLAY-RO F5 / C2: the replay is verifier-only. Its bundle comes from the walk's
+    // context ([`Ctx::kc`]), which only the verifier's walk sets (`walk_schedule`; the census test
+    // `kc_replay_is_verifier_only`), and it runs only once a verifier key pinned that bundle
+    // (`KC_PINNED`, set by `designb_host::verify::check_kc_pin` alone); a prover path never
+    // reaches it.
+    let Some(bundle) = kc.bundle() else {
+        return Err(
+            "the K / C replay runs only in the verifier's walk under a pinned bundle".into(),
+        );
+    };
     if !super::super::kc_bundle::KC_PINNED.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("the K / C replay runs only in a verify under a pinned bundle".into());
     }
     let KcVerdict::Eligible(call) = plan.kc_classify(front, g, b, prologue)? else {
         return Ok(None);
     };
-    let Some(rec) = bundle.records.get(&call.shape.digest()) else {
+    let d = call.shape.digest();
+    let Some(rec) = bundle.records.get(&d) else {
         return Ok(None);
     };
     let lanes = rec.lanes_of(call.label, call.fork, &call.lanes)?;
-    Ok(Some((rec, lanes)))
+    Ok(Some((d, rec, lanes)))
+}
+
+/// A replayed K / C group: its key's digest, its record, its literal lanes.
+#[cfg(feature = "parallel")]
+pub(crate) type KcReplayed = (
+    [u8; 32],
+    &'static super::super::kc_bundle::KcRecord,
+    Vec<u64>,
+);
+
+/// The capture path's K / C shadow source: the walk's pinned bundle (the replay, which must
+/// equal capture), else the process maps while the release generation collects, else none.
+#[cfg(feature = "parallel")]
+fn walk_kc_source(kc: KcWalk) -> Option<super::super::kc_bundle::DecodeFrom> {
+    use super::super::kc_bundle::{DecodeFrom, collecting};
+    match kc.bundle() {
+        Some(b) => Some(DecodeFrom::Bundle(b)),
+        None => collecting().then_some(DecodeFrom::Process),
+    }
 }
 
 /// Whether a replayed record and its lanes are a capture's: its stream digest, address count,
@@ -2426,6 +2501,45 @@ fn walk_parts(
                                 .insert(key.clone(), MemoState::Confirmed(rec.clone()));
                             confirmed = Some(rec);
                         }
+                        // ★ The K / C replay (the default under a pinned bundle, review
+                        // R-KCREPLAY-RO): an admitted K / C group whose key has a record takes
+                        // the record's lanes over its own plan values, nothing emitted, when the
+                        // record's structure is the release macro's; else it takes capture below
+                        // (and, holding a record, the replay must equal capture there).
+                        #[cfg(feature = "parallel")]
+                        let mut replayed = None;
+                        #[cfg(feature = "parallel")]
+                        if let KcWalk::Replay(_) = ctx.kc
+                            && instance
+                            && kc_admitted
+                            && matches!(classes_of.get(i).copied(), Some('K' | 'C'))
+                            && let Some(rec) = confirmed.clone()
+                        {
+                            let prologue = match kc_prologue {
+                                Some(p) => p,
+                                None => {
+                                    let p = prologue_digest_of(
+                                        &b.closed_prologue().ok_or("an open pool")?,
+                                    );
+                                    kc_prologue = Some(p);
+                                    p
+                                }
+                            };
+                            let r = kc_replay(ctx.kc, plan, &front, g, &b, &prologue)?;
+                            if let Some((d, kr, lanes)) = &r
+                                && kr.stream == rec.stream
+                                && kr.addrs == rec.addrs
+                                && kr.outputs == rec.outputs
+                                && lanes.len() == rec.slot_words()
+                            {
+                                gst.captured += 1;
+                                gst.kc_replayed += 1;
+                                gst.kc_hits.push(*d);
+                                let lanes = lanes.clone();
+                                return Ok(GroupOut::Rec(rec, args, true, Some(lanes)));
+                            }
+                            replayed = Some(r);
+                        }
                         if instance
                             && kc_admitted
                             && let Some(rec) = confirmed.clone()
@@ -2466,14 +2580,13 @@ fn walk_parts(
                             match capture_fits(&rec, addrs, &outs, cap.len(), stream.as_ref()) {
                                 Ok(()) => {
                                     gst.captured += 1;
-                                    // kcsound stage 3: shadow mode under a version-7 key (and while
-                                    // the release generation collects): the decoded-key arm must
-                                    // reproduce capture, else the proof is refused.
-                                    // Under the pinned bundle the fast replay (the key's
-                                    // record and its recipes, no emission); while the release
-                                    // generation collects, the decoded arm, then the record.
+                                    // kcsound stage 3: under a pinned bundle (the shadow arm, or
+                                    // a replay that fell back here) the bundle's replay must
+                                    // reproduce capture when the key has a record, else the
+                                    // proof is refused; while the release generation collects,
+                                    // the decoded arm, then the record.
                                     #[cfg(feature = "parallel")]
-                                    if let Some(src) = super::super::kc_bundle::shadow_source()
+                                    if let Some(src) = walk_kc_source(ctx.kc)
                                         && matches!(classes_of.get(i).copied(), Some('K' | 'C'))
                                     {
                                         use super::super::kc_bundle::DecodeFrom;
@@ -2499,13 +2612,19 @@ fn walk_parts(
                                         };
                                         let captured = (&cap[..], stream.as_ref(), addrs, &outs[..]);
                                         let equal = match src {
-                                            DecodeFrom::Bundle(bundle) => {
-                                                match kc_replay(plan, &front, g, &b, &prologue, bundle)
-                                                    .map_err(refuse)?
-                                                {
-                                                    Some((r, lanes)) => {
+                                            DecodeFrom::Bundle(_) => {
+                                                let r = match replayed.take() {
+                                                    Some(r) => r,
+                                                    None => kc_replay(
+                                                        ctx.kc, plan, &front, g, &b, &prologue,
+                                                    )
+                                                    .map_err(refuse)?,
+                                                };
+                                                match r {
+                                                    Some((d, r, lanes)) => {
                                                         kc_replay_fits(r, &lanes, captured)
                                                             .map_err(refuse)?;
+                                                        gst.kc_hits.push(d);
                                                         true
                                                     }
                                                     None => false,
@@ -2747,6 +2866,8 @@ fn walk_parts(
         st.kc_ineligible += gst.kc_ineligible;
         st.kc_shadow_equal += gst.kc_shadow_equal;
         st.kc_shadow_uncovered += gst.kc_shadow_uncovered;
+        st.kc_replayed += gst.kc_replayed;
+        st.kc_hits.extend(gst.kc_hits.iter().copied());
         st.group_strip.push(gst.strip_ms);
         st.segs.extend(gst.segs.iter().copied());
         for k in 0..5 {
@@ -3475,6 +3596,7 @@ pub(crate) fn schedule_entries(
             let full = Ctx {
                 memo: &memo,
                 capture: false,
+                kc: KcWalk::Off,
                 ..*ctx
             };
             let mut fst = Stats::default();
@@ -5135,6 +5257,7 @@ mod tests {
                 lean: false,
                 disk: Disk::None,
                 capture: false,
+                kc: Default::default(),
             };
             let misses0 =
                 super::super::super::whir_block::lean_plan::S2_SHAPE_MISSES.load(Ordering::Relaxed);
@@ -5438,6 +5561,7 @@ mod tests {
                 lean: false,
                 disk,
                 capture: macros.is_some(),
+                kc: Default::default(),
             };
             let mut s = Stats::default();
             let t = Instant::now();
@@ -5880,6 +6004,7 @@ mod tests {
                 lean: false,
                 disk: Disk::None,
                 capture: false,
+                kc: Default::default(),
             };
             let mut keys = std::collections::HashSet::new();
             for (_, _, proof) in &jobs {
@@ -5932,6 +6057,7 @@ mod tests {
                             lean: true,
                             disk: Disk::Write(&store),
                             capture: false,
+                            kc: Default::default(),
                         };
                         loop {
                             let i = next.fetch_add(1, Ordering::SeqCst);
@@ -6142,6 +6268,7 @@ mod tests {
                 lean: false,
                 disk: Disk::None,
                 capture: false,
+                kc: Default::default(),
             };
             // Roots committed (today's verifier), best of `reps`.
             let mut commit = (f64::MAX, None);

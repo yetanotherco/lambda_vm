@@ -1062,6 +1062,7 @@ impl WhirBlockPlan {
             uniform: b.uniform_literals(),
             pool_closed: b.pool_closed(),
             prepared: self.prepared.iter().any(|p| p.group == g),
+            entry_values: front.front.transcript.kc_holds_values(),
         })
     }
 

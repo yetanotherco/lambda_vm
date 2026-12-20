@@ -675,6 +675,7 @@ fn kcreplay() {
                 lean: false,
                 disk: Disk::None,
                 capture: false,
+                kc: Default::default(),
             };
             use super::super::super::super::whir_block::s2::SHAPES;
             SHAPES.with(|s| s.set(Some(table)));
@@ -748,6 +749,7 @@ fn kcreplay() {
                     lean: false,
                     disk: Disk::None,
                     capture: true,
+                    kc: Default::default(),
                 };
                 let (cap_parts, cap_flats, cap_st, kc_walk) = pool.install(|| {
                     SHAPES.with(|s| s.set(Some(table)));
@@ -1972,6 +1974,7 @@ fn kcreplay() {
                     lean: false,
                     disk: Disk::None,
                     capture: false,
+                    kc: Default::default(),
                 };
                 for (i, _) in &out.uncovered {
                     let g = o.groups[*i];
@@ -2034,6 +2037,7 @@ fn kcreplay() {
                     lean: false,
                     disk: Disk::None,
                     capture: false,
+                    kc: Default::default(),
                 };
                 // class -> [groups, leaves, runs, strip ms, full ms, emit ms, post: reads, cut, fused, runs]
                 let mut by: std::collections::BTreeMap<char, [f64; 10]> = Default::default();

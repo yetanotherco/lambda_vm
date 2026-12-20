@@ -227,6 +227,20 @@ impl TranscriptReplay {
         w.bool(self.seed.is_some());
     }
 
+    /// Review R-KCREPLAY-RO N1: whether the state holds a plan value its K / C key
+    /// ([`Self::kc_shape`]) reduces to a length or a flag: constant or conditional bytes pending
+    /// in the segment, a bounded tail, a live cell or a front seed. The K / C admission refuses
+    /// such a fork entry, so the key's tag 9 is complete by construction.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn kc_holds_values(&self) -> bool {
+        self.segment
+            .iter()
+            .any(|a| matches!(a, Append::Const(_) | Append::Cond { .. }))
+            || self.bounded.is_some()
+            || self.live.is_some()
+            || self.seed.is_some()
+    }
+
     /// `DefaultTranscript::new(seed)` — an empty sponge with `seed` absorbed.
     ///
     /// The seed is a program constant, interned by the builder. Anything the
@@ -1406,6 +1420,33 @@ mod kc_port_tests {
         (0..n)
             .map(|i| b.felt_lit(FE::from(base + i as u64)))
             .collect()
+    }
+
+    /// Review R-KCREPLAY-RO N1: a fork entry holding constant or conditional bytes, a live cell
+    /// or a seed holds plan values its K / C key reduces to a length or a flag (the admission
+    /// refuses it); runtime halves after a squeeze are ports and pass.
+    #[test]
+    fn kc_entry_values_are_flagged() {
+        let mut b = LfmBuilder::new();
+        let h = halves(&mut b, POST_SQUEEZE_HALVES, 1);
+        let mut t = TranscriptReplay::from_squeezed_halves(h.clone());
+        assert!(!t.kc_holds_values(), "a squeezed state");
+        t.append_halves(&h[..2]);
+        assert!(!t.kc_holds_values(), "runtime halves");
+        let one = b.felt_lit(FE::from(1u64));
+        let mut c = t.clone();
+        c.append_const_bytes(&[1, 2, 3, 4]);
+        assert!(c.kc_holds_values(), "constant bytes");
+        let mut c = t.clone();
+        c.append_halves_if(one, &h[..1]);
+        assert!(c.kc_holds_values(), "conditional halves");
+        let mut c = t.clone();
+        c.set_live(Some(one));
+        assert!(c.kc_holds_values(), "a live cell");
+        assert!(
+            TranscriptReplay::new(b"seed").kc_holds_values(),
+            "a seed's bytes"
+        );
     }
 
     /// The ported packer and draw helpers are the pre-port ones instruction for instruction and

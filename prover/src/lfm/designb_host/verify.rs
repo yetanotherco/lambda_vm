@@ -157,7 +157,7 @@ fn rom_pin_holds(path: &str, digest: &[u8; 32], pin: Option<[u8; 32]>) -> Result
 /// bundle given. A bundle under a key that pins none (a version-6 key), a pin with no bundle, a
 /// bundle whose parsed bytes are not the pinned ones, or one made for another release (its ELF,
 /// ROM or macros ids against the key's own pins) is refused by name. Accepted, the walk runs its
-/// shadow mode ([`super::sched2`]). Without the walk (no `canon-tiers`) nothing is read.
+/// K / C replay ([`super::sched2::KcWalk`]). Without the walk (no `canon-tiers`) nothing is read.
 pub(crate) fn check_kc_pin(
     key: Option<&super::super::verifier_key::VerifierKey>,
 ) -> Result<(), String> {
@@ -1149,10 +1149,20 @@ fn walk_schedule(
         .map_err(Clone::clone)?;
     // The release shape table of the plan's ELF, the plan's own (kept a process, by ELF).
     let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
-    // Shadow mode: the pinned K / C bundle was made for this release shape table.
+    // ★ The K / C replay (review R-KCREPLAY-RO C2): the walk's context carries the bundle the
+    // verifier key pinned ([`super::super::kc_bundle::pinned_bundle`]); this is the one place a
+    // walk gets one. Replay is the default; the release gate's shadow arm, set in code
+    // ([`super::super::kc_release::kc_release_gate`]), compares it with capture instead.
     #[cfg(feature = "parallel")]
-    if let Some(super::super::kc_bundle::DecodeFrom::Bundle(b)) =
-        super::super::kc_bundle::shadow_source()
+    let kc = sched2::KcWalk::of(
+        super::super::kc_bundle::pinned_bundle(),
+        super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    #[cfg(not(feature = "parallel"))]
+    let kc = sched2::KcWalk::Off;
+    // The pinned K / C bundle was made for this release shape table.
+    #[cfg(feature = "parallel")]
+    if let Some(b) = kc.bundle()
         && b.ids.shape_table != table.digest()
     {
         return Err(format!(
@@ -1173,6 +1183,7 @@ fn walk_schedule(
         lean: false,
         disk: sched2::Disk::None,
         capture: state.macros,
+        kc,
     };
     if state.macros && !MACROS_PINNED.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(
@@ -1244,18 +1255,35 @@ fn walk_schedule(
         eprintln!("DBV WALK CLASSES: {line}");
     }
     #[cfg(feature = "parallel")]
-    if let Some(src) = super::super::kc_bundle::shadow_source() {
-        eprintln!(
-            "DBV KC SHADOW: {} K / C groups captured: {} equal on the replay ({}), {} not \
-             replayable (capture alone), 0 differ",
+    match kc {
+        sched2::KcWalk::Replay(_) => eprintln!(
+            "DBV KC REPLAY: {} K / C groups taken from the pinned bundle's records (nothing \
+             emitted), {} captured with no record, {} records used",
+            st.kc_replayed,
+            st.kc_shadow_uncovered,
+            st.kc_hits
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        ),
+        sched2::KcWalk::Shadow(_) => {
+            eprintln!(
+                "DBV KC SHADOW: {} K / C groups captured: {} equal on the replay (the pinned \
+                 bundle), {} not replayable (capture alone), 0 differ",
+                st.kc_shadow_equal + st.kc_shadow_uncovered,
+                st.kc_shadow_equal,
+                st.kc_shadow_uncovered
+            );
+            super::super::kc_bundle::gate_hits(&st.kc_hits, st.kc_shadow_uncovered);
+        }
+        sched2::KcWalk::Off if super::super::kc_bundle::collecting() => eprintln!(
+            "DBV KC SHADOW: {} K / C groups captured: {} equal on the replay (the generation's \
+             process maps), {} not replayable (capture alone), 0 differ",
             st.kc_shadow_equal + st.kc_shadow_uncovered,
             st.kc_shadow_equal,
-            match src {
-                super::super::kc_bundle::DecodeFrom::Bundle(_) => "the pinned bundle",
-                super::super::kc_bundle::DecodeFrom::Process => "the generation's process maps",
-            },
             st.kc_shadow_uncovered
-        );
+        ),
+        sched2::KcWalk::Off => {}
     }
     if let Some(h) = ws.missing.first() {
         return Err(format!(
