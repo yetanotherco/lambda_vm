@@ -1630,7 +1630,8 @@ fn b3l_chunks(
 /// distributed to their columns once per table at the end. The same sums as the matrix fold
 /// ([`b3l_values_by_rows`], the reference the tests hold it to): the field is exact, the terms
 /// only regrouped. Rows past every table are not counted (as the fold, which reads only the
-/// tables' rows); a table past the chip's `real` rows is refused.
+/// tables' rows); leaves whose rows are not the chip's `real` rows, more or fewer (a missing
+/// leaf's rows would count as zero), and a table past them are refused.
 fn b3l_values(
     entries: &[Entry],
     bodies: &[&Body],
@@ -1641,9 +1642,9 @@ fn b3l_values(
 ) -> Result<Vec<(usize, Vec<FEE>)>, String> {
     let c = compiler::chip::B3L;
     let (chunks, total) = b3l_chunks(entries, bodies, w)?;
-    if total > real {
+    if total != real {
         return Err(format!(
-            "design B verify: the leaves hold {total} B3L rows, past the chip's {real}"
+            "design B verify: the leaves hold {total} B3L rows, the chip {real}"
         ));
     }
     for &(t, from, n) in tables {
@@ -2423,6 +2424,19 @@ mod tests {
             assert_eq!(a, b, "B3L table {t}");
         }
         assert!(new[0].1.iter().any(|v| *v != FEE::zero()));
+        // Rows the chip has and the leaves do not (the last entry missing), or the reverse.
+        let last = entries.len() - 1;
+        let short = b3l_values(&entries[..last], &bodies[..last], w, real, &tables, &frame);
+        let e = short.unwrap_err();
+        assert!(
+            e.contains("B3L rows, the chip") && !e.contains(&format!("hold {real} ")),
+            "{e}"
+        );
+        let e = b3l_values(&entries, &bodies, w, real - 1, &tables, &frame).unwrap_err();
+        assert!(
+            e.ends_with(&format!("B3L rows, the chip {}", real - 1)),
+            "{e}"
+        );
         // A leaf whose B3L base is not the rows before it is refused by both.
         let mut bad = entries.clone();
         bad[1].base[super::super::W_B3 as usize] += 1;
