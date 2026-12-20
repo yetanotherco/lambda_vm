@@ -1042,14 +1042,9 @@ mod tests {
         with_points.extend_from_slice(&body);
         let e = fixed_file_body(&with_points, c).unwrap_err();
         assert!(e.contains("group-point sets"), "{e}");
-        // Today's reader refuses the fixed file, outer and inner.
+        // Today's reader refuses the fixed file by name, outer and inner.
         let e = BlockLevelsFile::from_published(&bytes, None).unwrap_err();
-        assert!(
-            e.contains(&format!(
-                "version 0x6, expected {LAST_FILE_VERSION_COMPRESSION:#x}"
-            )),
-            "{e}"
-        );
+        assert!(e.contains("route 2 fixed-chain file"), "{e}");
         assert!(
             compression_file_parts(&read.last_level, c, LAST_FILE_VERSION_COMPRESSION).is_err()
         );
