@@ -385,7 +385,7 @@ pub struct ChainConfig {
 /// The proof-format levers of a WHIR chain. Grouped so a literal
 /// `ChainConfig` names the format in one line (`format: ChainFormat::DEFAULT`)
 /// and a lever added later touches this struct only.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChainFormat {
     /// Merkle cap policy for the chain's commitment trees (W1). `Off` = today.
     pub cap: CapPolicy,
@@ -453,6 +453,42 @@ impl std::fmt::Debug for ChainFormat {
             out.field("paths", paths);
         }
         out.finish()
+    }
+}
+
+/// What a derived `Hash` feeds, with `paths` fed only when it is not today's, after a tag of its
+/// own: a verifier key's column digest hashes a config (`lfm::whir_block::stack_digest`), and
+/// today's is the one from before the field. The tag's first eight bytes are no field's value and
+/// no length, so a format with it feeds no other format's bytes, whatever is hashed next.
+impl std::hash::Hash for ChainFormat {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let Self {
+            cap,
+            folds,
+            stack,
+            nonces,
+            argue,
+            group,
+            leaves,
+            round0,
+            final_poly,
+            rounds,
+            paths,
+        } = self;
+        cap.hash(state);
+        folds.hash(state);
+        stack.hash(state);
+        nonces.hash(state);
+        argue.hash(state);
+        group.hash(state);
+        leaves.hash(state);
+        round0.hash(state);
+        final_poly.hash(state);
+        rounds.hash(state);
+        if *paths != PathForm::Capped {
+            state.write(b"ChainFormat.paths");
+            paths.hash(state);
+        }
     }
 }
 
@@ -5325,6 +5361,71 @@ mod tests {
     use math::field::goldilocks::GoldilocksField as F;
 
     type FE = FieldElement<F>;
+
+    /// ★ A format under [`PathForm::Capped`] feeds a hasher the bytes it fed before the field, the
+    /// derived `Hash` of the ten others (verifier keys are found by them); equal formats feed the
+    /// same bytes, and two that differ in `paths` alone do not, nor does one's text begin with the
+    /// other's and go on with a length.
+    #[test]
+    fn a_formats_hash_names_its_paths_only_when_they_are_not_todays() {
+        use std::hash::{Hash, Hasher};
+        #[derive(Default)]
+        struct Fed(Vec<u8>);
+        impl Hasher for Fed {
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes);
+            }
+            fn finish(&self) -> u64 {
+                0
+            }
+        }
+        fn fed(value: &impl Hash) -> Vec<u8> {
+            let mut out = Fed::default();
+            value.hash(&mut out);
+            out.0
+        }
+        let mut other = ChainFormat::DEFAULT;
+        other.stack = StackVars::LEGACY;
+        other.round0 = Round0Trees::One;
+        for capped in [ChainFormat::default(), ChainFormat::DEFAULT, other] {
+            let ChainFormat {
+                cap,
+                folds,
+                stack,
+                nonces,
+                argue,
+                group,
+                leaves,
+                round0,
+                final_poly,
+                rounds,
+                paths: PathForm::Capped,
+            } = capped
+            else {
+                panic!("today's paths");
+            };
+            // A tuple's `Hash` is its fields' in turn, as the derived one is.
+            let before = fed(&(
+                (cap, folds, stack, nonces, argue),
+                (group, leaves, round0, final_poly, rounds),
+            ));
+            assert_eq!(fed(&capped), before);
+            let mut frontier = capped;
+            frontier.paths = PathForm::Frontier;
+            assert_ne!(capped, frontier);
+            let rest = fed(&frontier);
+            let rest = rest.strip_prefix(&before[..]).expect("the same ten first");
+            assert!(rest.starts_with(b"ChainFormat.paths"));
+            let next = u64::from_ne_bytes(rest[..8].try_into().unwrap());
+            assert!(next > u64::from(u32::MAX), "a length could be {next}");
+            // Equal formats, built apart.
+            let mut again = frontier;
+            again.paths = PathForm::Capped;
+            assert_eq!((again, fed(&again)), (capped, before));
+            again.paths = PathForm::Frontier;
+            assert_eq!((again, fed(&again)), (frontier, fed(&frontier)));
+        }
+    }
 
     fn transcript() -> DefaultTranscript<F> {
         DefaultTranscript::<F>::new(b"whir-chain-test")
