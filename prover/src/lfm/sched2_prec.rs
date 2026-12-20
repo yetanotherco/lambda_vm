@@ -19,8 +19,7 @@ use super::super::super::whir_block::{PartsOf, WhirBlockPlan};
 use super::pcut::{PCut, PIECE_LABELS, piece_cut, piece_key, word_kinds};
 use super::stamp::{Emission, Stamp, of_call};
 use super::{
-    Ctx, Disk, Flat, GroupPart, Memo, Rc, Stats, WalkParts, cut, expand_parts, hook, kcclose,
-    walk_parts,
+    Ctx, Disk, Flat, Memo, Rc, Stats, WalkParts, cut, expand_parts, hook, kcclose, walk_parts,
 };
 
 /// A group's calls from its piece cut over the walk's leaves `fl` (word kinds `kinds`), as the

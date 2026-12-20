@@ -1206,7 +1206,8 @@ pub(crate) struct Ctx<'a> {
     /// Stored macros (change L): every confirmed record is a K or C group's structure alone
     /// ([`MacroFile`]). A K or C group whose key it holds takes a stripped run of its own
     /// emitter for its literal lanes; a group of any other class, or a capture that does not fit
-    /// the record, is emitted as without it.
+    /// the record, is emitted as without it. Layout v3 stamps the pinned pieces under it too: a walk
+    /// without it runs every body.
     pub(crate) capture: bool,
     /// The K / C replay's pinned bundle for this walk ([`KcWalk`]). Review R-KCREPLAY-RO C2: set
     /// to a bundle only by the verifier's walk (`designb_host::verify::walk_schedule`, after the
@@ -3108,7 +3109,7 @@ fn walk_parts(
                         // A group whose reads of a stamped call's selects are not the recorded
                         // ones is emitted in full.
                         let stamping =
-                            v3_collect.is_some() && !ctx.learn && stamp::infos().is_some();
+                            v3_collect.is_some() && !ctx.learn && ctx.capture && stamp::infos().is_some();
                         let rec = match run(stamping, &mut gst) {
                             Err(e) if e == stamp::SELECTS => {
                                 gst.stamp_fallback += 1;
@@ -3990,8 +3991,76 @@ fn units_of_parts(parts: &WalkParts) -> Vec<(usize, usize)> {
     out
 }
 
+/// ★ The full-emission walk of the full check: every group's body run, with nothing of the release
+/// but its ROM and its shape table. No macro record, no K / C replay, no stamped piece call and no
+/// closed item, by the counters of the walk itself ([`nothing_taken`]), not by how it is called.
+fn full_emission(
+    ctx: &Ctx<'_>,
+    plan: &WhirBlockPlan,
+    of: PartsOf,
+    workers: usize,
+) -> Result<(WalkParts, String), String> {
+    let closed = || kcclose::closed_lib().map(|l| l.map_or(0, |l| l.made().records));
+    let memo: Memo = Mutex::new(HashMap::new());
+    let full = Ctx {
+        memo: &memo,
+        disk: Disk::None,
+        capture: false,
+        kc: KcWalk::Off,
+        ..*ctx
+    };
+    let before = closed()?;
+    let mut st = Stats::default();
+    let parts = walk_parts(&full, plan, of, workers, &mut st)?;
+    let calls = parts.groups.iter().map(|g| g.calls.len()).sum();
+    let taken = nothing_taken(&st, calls, closed()? - before)?;
+    Ok((parts, taken))
+}
+
+/// Refuses a walk that took anything from the release: `calls` stamped calls in its groups, `closed`
+/// macro records closed while it ran. The counters, named.
+fn nothing_taken(st: &Stats, calls: usize, closed: usize) -> Result<String, String> {
+    let taken = [
+        ("macro records", st.hits),
+        ("captured groups", st.captured),
+        ("K / C replays", st.kc_replayed),
+        ("stamped piece calls", st.stamped.max(st.stamped_leaves)),
+        ("stamped calls", calls),
+        ("closed records", closed),
+    ];
+    if let Some((what, n)) = taken.iter().find(|t| t.1 != 0) {
+        return Err(format!(
+            "design B verify: the walk with every group emitted took {n} {what}: refused"
+        ));
+    }
+    Ok(taken.map(|(what, n)| format!("{n} {what}")).join(", "))
+}
+
+/// The leaves of two walks, part for part: every body, word offset and word. Their count.
+fn same_leaves(a: &[Flat], b: &[Flat]) -> Result<usize, String> {
+    if a.len() != b.len() {
+        return Err(format!("{} parts against {}", a.len(), b.len()));
+    }
+    let mut n = 0usize;
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if x.bodies != y.bodies || x.off != y.off || x.words != y.words {
+            let at = (0..x.len().min(y.len()))
+                .find(|&k| x.bodies[k] != y.bodies[k] || x.words_of(k) != y.words_of(k))
+                .unwrap_or(x.len().min(y.len()));
+            return Err(format!(
+                "part {i}, leaf {at} of {} against {}",
+                x.len(),
+                y.len()
+            ));
+        }
+        n += x.len();
+    }
+    Ok(n)
+}
+
 /// ★ [`schedule_plan`] for a verifier: the walk's entries with no leaf expanded. `DBV_SCHED_CHECK=1`
-/// also expands every leaf and cuts its affine runs ([`leaf_runs`]): refused unless EQUAL.
+/// also expands every leaf and cuts its affine runs ([`leaf_runs`]): refused unless EQUAL. That and
+/// the full check hold its leaves to the full-emission walk's ([`full_emission`]).
 pub(crate) fn schedule_entries(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,
@@ -4053,43 +4122,38 @@ pub(crate) fn schedule_entries(
             }
         );
         r.map_err(|e| format!("design B verify: the walk's entries differ from its leaves': {e}"))?;
-        // With the release macros: also against the walk with every group emitted (no macro).
-        if ctx.capture {
-            let memo: Memo = Mutex::new(HashMap::new());
-            let full = Ctx {
-                memo: &memo,
-                disk: Disk::None,
-                capture: false,
-                kc: KcWalk::Off,
-                ..*ctx
-            };
-            let mut fst = Stats::default();
-            let fparts = walk_parts(&full, plan, of, workers, &mut fst)?;
-            if fst.hits != 0 {
-                return Err(format!(
-                    "design B verify: {} groups of the walk with every group emitted took a record",
-                    fst.hits
-                ));
+    }
+    // With the release macros: also against the walk with every group emitted.
+    if ctx.capture && (sched_check || items::full_check()) {
+        let (fparts, taken) = full_emission(ctx, plan, of, workers)?;
+        let mine = expand_parts(&parts, workers, &mut Stats::default());
+        let full = expand_parts(&fparts, workers, &mut Stats::default());
+        let r = same_leaves(&mine, &full);
+        eprintln!(
+            "DBV FULL WALK: {} groups emitted in full (it took {taken}) against the walk ({} groups \
+             captured by the release macros, {} piece calls stamped): {}",
+            fparts.groups.len(),
+            st.captured,
+            st.stamped,
+            match &r {
+                Ok(n) => format!("{n} leaves EQUAL"),
+                Err(e) => format!("DIFFER ({e})"),
             }
+        );
+        r.map_err(|e| {
+            format!("design B verify: the walk's leaves differ from its full emission's: {e}")
+        })?;
+        if sched_check {
             let (fentries, fleaves, _) = entries_of_parts(&fparts, workers)?;
-            let r = entries_equal(&entries, &fentries).and_then(|()| {
-                (fleaves == leaves)
-                    .then_some(())
-                    .ok_or_else(|| format!("{leaves} leaves against {fleaves}"))
-            });
-            eprintln!(
-                "DBV SCHED CHECK: {} entries ({} groups captured by the release macros) against \
-                 the walk with every group emitted: {}",
-                entries.len(),
-                st.captured,
-                match &r {
-                    Ok(()) => "EQUAL".to_string(),
-                    Err(e) => format!("DIFFER ({e})"),
-                }
-            );
-            r.map_err(|e| {
-                format!("design B verify: the macros' entries differ from emission: {e}")
-            })?;
+            entries_equal(&entries, &fentries)
+                .and_then(|()| {
+                    (fleaves == leaves)
+                        .then_some(())
+                        .ok_or_else(|| format!("{leaves} leaves against {fleaves}"))
+                })
+                .map_err(|e| {
+                    format!("design B verify: the macros' entries differ from emission: {e}")
+                })?;
         }
     }
     let units = units_of_parts(&parts);
@@ -5176,6 +5240,41 @@ mod tests {
             assert_eq!(a, b);
         }
         assert!(f.get("CPU/(1, 1)/None;|L").is_none());
+    }
+
+    /// ★ The full-emission walk is refused when any one of its counters says it took something of the
+    /// release, and leaves that differ in a body, a word, their place or their number are named.
+    #[test]
+    fn a_full_walk_that_takes_from_the_release_is_refused() {
+        let none = nothing_taken(&Stats::default(), 0, 0).expect("nothing");
+        assert_eq!(none.matches("0 ").count(), 6, "{none}");
+        let with = |edit: &dyn Fn(&mut Stats), what: &str| {
+            let mut st = Stats::default();
+            edit(&mut st);
+            let e = nothing_taken(&st, 0, 0).unwrap_err();
+            assert!(e.contains(what), "{e}");
+        };
+        with(&|s| s.hits = 1, "1 macro records");
+        with(&|s| s.captured = 2, "2 captured groups");
+        with(&|s| s.kc_replayed = 1, "1 K / C replays");
+        with(&|s| s.stamped = 3, "3 stamped piece calls");
+        with(&|s| s.stamped_leaves = 4, "4 stamped piece calls");
+        assert!(nothing_taken(&Stats::default(), 1, 0).is_err());
+        assert!(nothing_taken(&Stats::default(), 0, 1).is_err());
+        let mut f = Flat::default();
+        f.push(7, &[1, 2]);
+        f.push(8, &[3]);
+        let a = [f.clone(), f.clone()];
+        assert_eq!(same_leaves(&a, &a), Ok(4));
+        let differ = |edit: &dyn Fn(&mut Flat)| {
+            let mut b = a.clone();
+            edit(&mut b[1]);
+            same_leaves(&a, &b).unwrap_err()
+        };
+        assert!(differ(&|f| f.bodies[1] = 9).contains("part 1, leaf 1"));
+        assert!(differ(&|f| f.words[0] = 9).contains("part 1, leaf 0"));
+        assert!(differ(&|f| f.push(8, &[3])).contains("leaf 2 of 2 against 3"));
+        assert!(same_leaves(&a, &a[..1]).is_err());
     }
 
     /// A toy group part on a uniform-literal builder after a one-constant release prologue (the

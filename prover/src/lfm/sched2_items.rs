@@ -1698,9 +1698,11 @@ pub(crate) fn verifier_v3(
     let t = Instant::now();
     let checked = v.check_expansion_held(&flats, &held, &parts.groups)?;
     let check_ms = t.elapsed().as_secs_f64() * 1e3;
-    // The full check (the gates' and tests' arm, [`FULL_CHECK`]; diagnostic `DBV_CROSS=1`): every
-    // group expanded, the items built from the leaves alone (no direct build) must be these items,
-    // template for template, and these items must expand to every leaf.
+    // The full check (the gates' and tests' arm, [`FULL_CHECK`]; diagnostic `DBV_CROSS=1`): the
+    // items built from the walk's own leaves, its records and stamped templates expanded (no direct
+    // build), must be these items, template for template, and these items must expand to every leaf.
+    // That those are the emitted leaves is the full-emission walk's check
+    // ([`super::full_emission`]).
     let full = if full_check {
         let t = Instant::now();
         let all = expand_parts(parts, workers, &mut Stats::default());
@@ -1717,7 +1719,8 @@ pub(crate) fn verifier_v3(
         }
         let all_checked = v.check_expansion(&all)?;
         format!(
-            " | FULL CHECK: direct items == expanded items, {all_checked} leaves EQUAL ({:.1} ms)",
+            " | FULL CHECK: direct items == the items of the records' and templates' own \
+             expansion, {all_checked} leaves EQUAL ({:.1} ms)",
             t.elapsed().as_secs_f64() * 1e3
         )
     } else {

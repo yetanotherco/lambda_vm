@@ -1784,12 +1784,22 @@ mod tests {
         assert_eq!(
             walkers.into_iter().collect::<Vec<_>>(),
             vec![
+                ("lfm/sched2.rs".to_string(), "full_emission".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_entries".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_of_v2_of".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_plan".to_string()),
                 ("lfm/sched2_prec.rs".to_string(), "closed_walk".to_string()),
             ]
         );
+        // The full check's second walk takes no record, replay or stamp.
+        let text = std::fs::read_to_string(root.join("lfm/sched2.rs")).unwrap();
+        let at = text.find(concat!("fn ", "full_emission(")).unwrap();
+        let body = &text[at..at + text[at..].find("\n}\n").unwrap()];
+        for x in ["disk: Disk::None,", "capture: false,", "kc: KcWalk::Off,"] {
+            assert!(body.contains(x), "{x}");
+        }
+        assert_eq!(body.matches(concat!("walk_parts", "(")).count(), 1);
+        assert!(body.contains(concat!("walk_parts", "(&full, ")));
         // The release's recording walks on a context of its own, with no bundle.
         let text = std::fs::read_to_string(root.join("lfm/sched2_prec.rs")).unwrap();
         let at = text.find(concat!("fn ", "closed_walk(")).unwrap();
