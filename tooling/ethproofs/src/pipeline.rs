@@ -2,7 +2,7 @@
 //! proved, local verification. The prover runs as the `cli` binary, so the
 //! proof and its time are those of the binary we benchmark.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -867,6 +867,9 @@ pub struct Verifier {
     id: String,
     /// The cluster CLI path verifies the embedded statement with `--statement -`.
     cluster: bool,
+    /// Held while a proof is verified: one at a time, however many are
+    /// published at once, so the host's load beside the prover stays the same.
+    turn: Mutex<()>,
 }
 
 impl Verifier {
@@ -894,6 +897,7 @@ impl Verifier {
             path,
             id: verifier_id(&elf, compression),
             cluster: false,
+            turn: Mutex::new(()),
         })
     }
 
@@ -1047,6 +1051,7 @@ fn finish(
     outcomes.push((Stage::Proved, outcome));
 
     let compression = job.compression.to_string();
+    let turn = verifier.turn.lock().unwrap_or_else(PoisonError::into_inner);
     let verify_start = Instant::now();
     let verification = if verifier.cluster {
         // A cluster run's file, a range archive or a one-card file: the
@@ -1096,6 +1101,7 @@ fn finish(
             VERIFY_TIMEOUT,
         )
     };
+    drop(turn);
     timeline.mark(Event::VerifyEnd);
     let verify_ms = match verification {
         Ok(ran) => ran.ms,
@@ -1254,12 +1260,20 @@ impl<T> Mailbox<T> {
 
     /// The oldest item, waiting for one; `None` once closed and empty.
     fn take(&self) -> Option<T> {
+        self.take_if(|_| true)
+    }
+
+    /// The oldest item that `claim` accepts, waiting for one; `None` once
+    /// closed and empty. Whoever made `claim` refuse an item must come back
+    /// here (or close the mailbox) once that has changed: nothing else offers
+    /// the item again.
+    fn take_if(&self, mut claim: impl FnMut(&T) -> bool) -> Option<T> {
         let mut slots = self.slots();
         loop {
-            if let Some(item) = slots.items.pop_front() {
-                return Some(item);
+            if let Some(at) = slots.items.iter().position(&mut claim) {
+                return slots.items.remove(at);
             }
-            if slots.closed {
+            if slots.closed && slots.items.is_empty() {
                 return None;
             }
             slots = self
@@ -1291,8 +1305,13 @@ const HEAD_SLOTS: usize = 1;
 const INPUT_SLOTS: usize = 1;
 /// Status posts waiting behind the one in flight.
 const STATUS_SLOTS: usize = 1;
-/// Proofs waiting for the publisher.
+/// Proofs waiting for a publisher. They wait as files, not in memory.
 const PUBLISH_SLOTS: usize = 4;
+/// Proofs published at once, so that one slow or unanswered send does not
+/// hold up the next block's. A send takes about 6 s, 20 s without an answer,
+/// and a block comes every 12 s. Each holds its proof in memory (about 400 KB
+/// as base64, a few copies of it).
+pub const PUBLISHERS: usize = 3;
 
 /// A status post and where its reply goes: `Some(outcome)`, or `None` when
 /// the post failed. A post dropped from a full mailbox disconnects its receipt.
@@ -1403,6 +1422,79 @@ fn failed(health: &Mutex<Health>, n: u64, error: &str) {
     }
 }
 
+/// A block being published: no other publisher takes a proof of the same
+/// height, which a reorg can produce, until this is dropped. The publisher
+/// that drops it then looks for its next proof, so it finds that one.
+struct Publishing<'a> {
+    block: u64,
+    in_flight: &'a Mutex<BTreeSet<u64>>,
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.block);
+    }
+}
+
+/// One publisher a sink, all taking finished proofs from the same mailbox:
+/// each publishes a proof, then verifies it. Blocks may reach EthProofs out
+/// of order; one block's sends never overlap.
+fn start_publishers(
+    finished: Arc<Mailbox<Published>>,
+    tools: Tools,
+    verifier: Verifier,
+    sinks: Vec<Box<dyn Sink + Send>>,
+    health: Arc<Mutex<Health>>,
+) -> Vec<JoinHandle<()>> {
+    let shared = Arc::new((tools, verifier, Mutex::new(BTreeSet::new())));
+    sinks
+        .into_iter()
+        .map(|mut sink| {
+            let (finished, shared, health) = (
+                Arc::clone(&finished),
+                Arc::clone(&shared),
+                Arc::clone(&health),
+            );
+            thread::spawn(move || {
+                let _close = CloseOnExit(&finished);
+                let (tools, verifier, in_flight) = &*shared;
+                while let Some(Published { job, proven }) = finished.take_if(|next| {
+                    in_flight
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(next.job.block_number)
+                }) {
+                    let n = job.block_number;
+                    let _publishing = Publishing {
+                        block: n,
+                        in_flight,
+                    };
+                    // `finish` reads the status replies that have arrived
+                    // before every send; it never waits for one.
+                    match finish(
+                        &job,
+                        tools,
+                        verifier,
+                        proven,
+                        sink.as_mut(),
+                        &mut std::io::stderr(),
+                    ) {
+                        Ok(Finished::Report(_)) => health
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .published(),
+                        Ok(_) => {}
+                        Err(error) => failed(&health, n, &error),
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
 pub struct Follower {
     heads: Arc<Mailbox<(BlockJob, Timeline)>>,
     health: Arc<Mutex<Health>>,
@@ -1455,14 +1547,15 @@ impl Drop for Follower {
 
 /// Start the follower stages. No stage waits for another stage's work or for
 /// EthProofs: every hand-off is a [`Mailbox`], and status posts run on their
-/// own threads.
+/// own threads. `proved_sinks` holds one sink for each proof published at
+/// once ([`PUBLISHERS`] in the client).
 pub fn start_follower(
     tools: Tools,
     mut prover: Option<ResidentProver>,
     verifier: Verifier,
     queued_sink: Box<dyn Sink + Send>,
     proving_sink: Box<dyn Sink + Send>,
-    mut proved_sink: Box<dyn Sink + Send>,
+    proved_sinks: Vec<Box<dyn Sink + Send>>,
 ) -> Follower {
     let heads = Mailbox::<(BlockJob, Timeline)>::new(HEAD_SLOTS);
     let health = Arc::new(Mutex::new(Health::default()));
@@ -1644,52 +1737,27 @@ pub fn start_follower(
             }
         })
     };
-    let publisher = {
-        let health = Arc::clone(&health);
-        thread::spawn(move || {
-            let _close = CloseOnExit(&finished);
-            while let Some(Published { job, proven }) = finished.take() {
-                let n = job.block_number;
-                // `finish` reads the status replies that have arrived before
-                // every send; it never waits for one.
-                match finish(
-                    &job,
-                    &tools,
-                    &verifier,
-                    proven,
-                    proved_sink.as_mut(),
-                    &mut std::io::stderr(),
-                ) {
-                    Ok(Finished::Report(_)) => health
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .published(),
-                    Ok(_) => {}
-                    Err(error) => failed(&health, n, &error),
-                }
-            }
-        })
-    };
+    let publishers = start_publishers(finished, tools, verifier, proved_sinks, Arc::clone(&health));
 
     Follower {
         heads,
         health,
-        workers: vec![
-            queued_announcer,
-            fetcher,
-            prover,
-            proving_announcer,
-            publisher,
-        ],
+        workers: [queued_announcer, fetcher, prover, proving_announcer]
+            .into_iter()
+            .chain(publishers)
+            .collect(),
     }
 }
+
+#[cfg(all(test, unix))]
+mod publish_replay;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(unix)]
-    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    pub(super) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
