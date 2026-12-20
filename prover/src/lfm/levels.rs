@@ -7629,6 +7629,11 @@ pub(super) fn prove_block_levels_routed(
     stream_wrap: bool,
     fixed: FixedRequest,
 ) -> Result<LevelsRun, String> {
+    // The job ends with this call, however it leaves: the cycles it saw
+    // reset ([`crate::alloc_purge::JobEnd`]). A pair's job goes on past its
+    // levels, so its driver holds no such guard: it ends in
+    // [`crate::alloc_purge::purge_resident_job`].
+    let _job_end = crate::alloc_purge::JobEnd::job();
     // Level 1's groups arrive as a streamed base's phase B opens them; the
     // whole-run base prover opens them without telling anyone.
     if options.window_log2.is_none() {
@@ -7796,7 +7801,8 @@ pub(crate) fn prove_pair_fixed_levels(
 /// Route 2 pair, stage 2: what a pair coordinator's driver needs to prove level 1 split with its
 /// worker ([`super::wlfm::prove_wlfm_traces_split`]).
 pub(crate) struct Level1Split<'s> {
-    /// Both endpoints can reuse faulted scratch on the next resident job.
+    /// A resident pair's job: under the committed final, level 1's records come from the pinned
+    /// pool, whose pages are already faulted.
     pub(crate) resident: bool,
     /// Each of this machine's base groups' level-1 words, as the driver makes them: the worker
     /// fills the whole level 1 from them and its own.
@@ -8110,7 +8116,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         fixed,
     } = steps;
     let committed_final = fixed == FixedRequest::RequireCommitted;
-    let retain_pair_scratch = resident && committed_final;
+    let pinned_records = resident && committed_final;
     if committed_final && !super::route2_fixed::INTEGRATED_FIXED_SUITE {
         return Err("the committed final requires a supported fixed-key suite".into());
     }
@@ -8130,8 +8136,8 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let builder_pool = if pair { builder_pool()? } else { None };
     let builder_pool = builder_pool.as_ref().or(pool);
     // What the process freed before this block (an earlier block, its
-    // verification) goes back to the OS first, so the peak this block's base
-    // reads starts from what is live, not from pages the allocator keeps.
+    // verification) goes back to the OS first, unless the process keeps it
+    // for this block's faults ([`crate::alloc_purge::purge_unless_retained`]).
     let keep = keep_memory() || pair;
     if keep && !pair {
         eprintln!(
@@ -8141,7 +8147,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let purge_at_start = if keep {
         None
     } else {
-        crate::alloc_purge::purge_now()
+        crate::alloc_purge::purge_unless_retained()
     };
     card_pad_bytes()?;
     card_budget_pct()?;
@@ -8683,7 +8689,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     true,
                     waves_in_order_on,
                     setup,
-                    retain_pair_scratch,
+                    pinned_records,
                 )
             })
             .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
@@ -8991,11 +8997,12 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         let at_base = resident_now();
         *stx.lock().unwrap_or_else(|e| e.into_inner()) = None;
         feed.close();
-        // Reclaim the base's freed pages beside level 1 when the next
-        // resident Pair job cannot keep them for reuse.
+        // The base's freed pages back to the OS, on a thread of their own
+        // beside level 1, unless the process keeps them
+        // ([`crate::alloc_purge::purge_unless_retained`]).
         let purge = proved
             .is_ok()
-            .then(|| scope.spawn(|| crate::alloc_purge::purge_pair_scratch(retain_pair_scratch)));
+            .then(|| scope.spawn(crate::alloc_purge::purge_unless_retained));
         // The card is free: level 1's stacks are committed on it now, while
         // level 1's execution finishes on the host.
         let first = match builder {
@@ -9177,7 +9184,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             next_beside: next_beside_on,
             spilled: (phase_a_spilled, base_spilled),
             purge_at_end: !pair,
-            retain_pair_scratch,
             committed_final,
         },
         #[cfg(test)]
@@ -9397,7 +9403,6 @@ struct UpperOpts {
     /// does not wait for it: its file is not out yet, and its resident series purges after the
     /// block anyway.
     purge_at_end: bool,
-    retain_pair_scratch: bool,
     committed_final: bool,
 }
 
@@ -9441,7 +9446,6 @@ fn prove_levels_from_level1(
         next_beside: next_beside_on,
         spilled: (phase_a_spilled, base_spilled),
         purge_at_end,
-        retain_pair_scratch,
         committed_final,
     } = upper;
     let now = || t0.elapsed().as_secs_f64();
@@ -9616,11 +9620,11 @@ fn prove_levels_from_level1(
             }
         };
         times.release = (t_release.elapsed().as_secs_f64(), free_beside_on);
-        // Reclaim the execution's freed pages beside the prove when
-        // the next resident Pair job cannot keep them for reuse.
+        // What the execution and the program held, back to the OS on a
+        // thread of its own beside the prove, unless the process keeps it.
         let purge_filled = scope.spawn(move || {
             drop(taken);
-            crate::alloc_purge::purge_pair_scratch(retain_pair_scratch)
+            crate::alloc_purge::purge_unless_retained()
         });
         if let Some(r) = resident_now() {
             times.resident.push(("level 1 filled", r));
@@ -10050,10 +10054,11 @@ fn prove_levels_from_level1(
             .map(|l| l.build.artifacts.rounds)
             .collect::<Vec<_>>()
     );
-    // What the levels freed, back to the OS before the next block's base (a pair's coordinator:
-    // after its file is out, by its series).
+    // What the levels freed, back to the OS before the next block's base,
+    // unless the process keeps it for that block (under the retention bound).
+    // A pair's coordinator does it after its file is out, in its series.
     if purge_at_end {
-        times.purges[1] = crate::alloc_purge::purge_now();
+        times.purges[1] = crate::alloc_purge::purge_unless_retained();
     }
     Ok((levels, proofs, digested_points))
 }

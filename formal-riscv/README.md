@@ -83,8 +83,8 @@ Done so far:
   rewritten, the committed model still builds, but it can no longer be regenerated until `PINS`
   moves to Sail's main.
 - That the Clean model matches the Rust circuit is checked by `prover/src/tests/lean_diff.rs`,
-  a randomized test, not a proof, for LT, SHIFT and BITWISE. EQ has no such test since
-  `lean_diff_eq` was removed in #1014, so `BEQ`/`BNE` rest on reading `eq.rs` against `Eq.lean`.
+  a randomized test, not a proof, for every modelled chip, LT, SHIFT and EQ included: the EQ
+  chip behind `BEQ`/`BNE` is compared with `eq.rs` by `lean_diff_eq`.
 - For LT the match is exact, `μ` a byte in Lean as in Rust. The `SLT`, `SLTU`, `SLTI`, `SLTIU`
   and `BLT`/`BGE`/`BLTU`/`BGEU` theorems cover LT rows with `μ ∈ [0, 255]`, the deduplicated rows
   `lt.rs` produces included, through the counted channel of the `yetanotherco/clean` fork (#1031;

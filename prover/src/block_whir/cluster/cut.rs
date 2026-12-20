@@ -1176,6 +1176,10 @@ pub(super) fn place_late(
     let mut lower = Lower::new();
     let mut staged = LowerStaged::new();
     let counts = count(program, input, window, stop, |counts| {
+        // The block's size so far: a large block's kept pages go back.
+        crate::alloc_purge::note_job_cycles(
+            (counts.windows() as u64).saturating_mul(window as u64),
+        );
         let bound = match &placement {
             Placement::Sum(w) => lower.advance(counts, window, workers, w),
             Placement::Staged(m) => staged.advance(counts, window, workers, m),

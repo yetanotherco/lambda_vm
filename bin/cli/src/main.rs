@@ -1309,8 +1309,7 @@ fn cmd_prove_cluster_series(
         let size = std::fs::metadata(&input).map_or(0, |m| m.len());
         let pair = estimated_mcycles(size) >= PAIR_ALONE_BELOW_MCYCLES;
         let mode = if pair { "pair" } else { "alone" };
-        let fixed_pair = pair && fixed != prover::lfm::levels::FixedRequest::Off;
-        let proved = if fixed_pair {
+        let proved = if pair && fixed != prover::lfm::levels::FixedRequest::Off {
             // Route 2 pair, piece 5: the pair's fixed chain and its file (version 8).
             coordinator
                 .prove_fixed_file_to(&input, &output, fixed)
@@ -1343,7 +1342,6 @@ fn cmd_prove_cluster_series(
         } else {
             String::new()
         };
-        let purge = !fixed_pair || proved.is_err();
         match proved {
             Ok((levels, cycles)) => {
                 // One resident coordinator: a one-time pool lock is left out.
@@ -1363,9 +1361,7 @@ fn cmd_prove_cluster_series(
             }
         }
         flush_series_line(stdin)?;
-        if purge {
-            coordinator.purge();
-        }
+        coordinator.purge();
     }
     println!(
         "BLOCK SERIES DONE: {} of {count} proved in {:.3}s",
