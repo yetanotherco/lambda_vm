@@ -189,8 +189,9 @@ $(RUST_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(RUST_ARTIFACTS_DIR)
 # wherever CARGO_TARGET_DIR puts it.
 VKEY_CLI := $(or $(CARGO_TARGET_DIR),target)/release/cli
 
+# The general format (--no-default-features): design B, the cli's default, needs the release files.
 $(VKEY_CLI): FORCE
-	cargo build --release -p cli
+	cargo build --release -p cli --no-default-features
 
 $(RUST_ARTIFACTS_DIR)/ethrex_gp2.vkey: $(RUST_ARTIFACTS_DIR)/ethrex_gp2.elf $(VKEY_CLI)
 	$(word 2,$^) verifier-key $< -o $@
@@ -1003,10 +1004,11 @@ check-production-binaries:
 # runs the ethrex guest over every checksummed mainnet input in
 # scripts/bench_mainnet_blocks.tsv.
 .PHONY: bench-mainnet-blocks bench-mainnet-blocks-legacy bench-mainnet-blocks-clis
+# The general format (--no-default-features): design B, the cli's default, needs the release files.
 bench-mainnet-blocks-clis:
-	cargo build --release --locked -p cli
+	cargo build --release --locked -p cli --no-default-features
 	cp target/release/cli target/release/cli-verify-cpu
-	cargo build --release --locked -p cli --features cuda
+	cargo build --release --locked -p cli --no-default-features --features cuda
 
 bench-mainnet-blocks: executor/program_artifacts/rust/ethrex_gp2.elf ethrex-gp2-real-block-input bench-mainnet-blocks-clis
 	python3 -u scripts/bench_mainnet_blocks.py --cli target/release/cli \
