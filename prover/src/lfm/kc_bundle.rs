@@ -1559,6 +1559,8 @@ mod tests {
             "prover/src/lfm/whir_bus.rs",
             "prover/src/lfm/sched2.rs",
             "prover/kc-body/src/lib.rs",
+            "prover/build.rs",
+            "prover/chain_code.rs",
             "Cargo.lock",
             "rust-toolchain.toml",
         ] {
