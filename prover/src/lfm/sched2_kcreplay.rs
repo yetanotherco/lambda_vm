@@ -2207,13 +2207,15 @@ fn kcreplay() {
                         "KC {block} PIECE FULL: {fk} / {fn_} full runs under the library emit today's instructions, read counts, outside reads and marks"
                     );
                     println!(
-                        "KC {block} PIECE EQ: {eq} / {} F / W / P groups equal (record vs replay vs today) | library {keys} keys, {ok} replayable | check runs: calls {}, replayed {}, misses {}, agreed {}, refused {} | unstable {}",
+                        "KC {block} PIECE EQ: {eq} / {} F / W / P groups equal (record vs replay vs today) | library {keys} keys, {ok} replayable | check runs: calls {}, replayed {}, misses {}, agreed {}, refused {}, stale {}, other modes {} | unstable {}",
                         fwp.len(),
                         st.calls - s0.calls,
                         st.replayed - s0.replayed,
                         st.misses - s0.misses,
                         st.agreed - s0.agreed,
                         st.refused - s0.refused,
+                        st.stale - s0.stale,
+                        st.other_modes - s0.other_modes,
                         lib.unstable.len()
                     );
                     for u in lib.unstable.iter().take(3) {
@@ -2584,8 +2586,24 @@ fn kcreplay() {
                 if pmode == "2"
                     && let Some(mut lib) = plib.take()
                 {
+                    // The cross-block gate: this job's full runs re-recorded against every earlier
+                    // job's records (a key's two records agree only on equal body digests).
+                    let (s0, u0) = (lib.stats, lib.unstable.len());
                     for &i in &fwp {
                         lib = pool1.install(|| record_into(lib, o.groups[i]));
+                    }
+                    let st = lib.stats;
+                    println!(
+                        "KC {block} PIECE XREC: {} full calls re-recorded under the earlier jobs' library: {} new keys, {} agreed with an earlier record, {} refused | unstable {} new, {} in all",
+                        st.calls - s0.calls,
+                        st.recorded - s0.recorded,
+                        st.agreed - s0.agreed,
+                        st.refused - s0.refused,
+                        lib.unstable.len() - u0,
+                        lib.unstable.len()
+                    );
+                    for u in lib.unstable.iter().skip(u0).take(3) {
+                        println!("KC {block} PIECE XREC UNSTABLE {}", &u[..u.len().min(400)]);
                     }
                     piece_carry = Some(lib);
                 }

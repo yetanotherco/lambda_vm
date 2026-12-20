@@ -269,15 +269,39 @@ fn fpwexp_census() {
         let groups = plan.s2_groups_of(PartsOf::Closed).expect("groups");
         let classes = plan.group_classes_of(&groups);
         // FP_PIECE_LIB (test switch): every F / W / P group's live piece calls, each its exact
-        // key, appended to the file (the harness's KC_PIECE_LIB library, from statements).
+        // key, appended to the file (the harness's KC_PIECE_LIB library, from statements); with
+        // FP_ROM (the release ROM) also each hint call, keyed over the walk's leaves as the piece
+        // release keys it (`sched2::prec`: the same walk, word kinds and `piece_key`).
         if let Ok(path) = std::env::var("FP_PIECE_LIB") {
+            use crate::lfm::builder::kc_piece::KeyRef;
+            use crate::lfm::designb_host::sched2::prec;
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&path)
                 .expect("FP_PIECE_LIB file");
-            let (mut n, mut units) = (0usize, 0usize);
-            for (&g, &c) in groups.iter().zip(&classes) {
+            let rom: Option<Rom> = std::env::var("FP_ROM").ok().map(|p| {
+                Mutex::new(super::super::super::super::tests::load_rom(&p).expect("FP_ROM"))
+            });
+            let (dmap, memo, scratch): (DMap, Memo, _) = Default::default();
+            let mask = super::super::super::super::mult_mask();
+            let walk = rom.as_ref().map(|rom| {
+                let ctx = Ctx {
+                    rom,
+                    dmap: &dmap,
+                    memo: &memo,
+                    mask: &mask,
+                    table,
+                    scratch: &scratch,
+                    learn: false,
+                    lean: false,
+                    disk: Disk::None,
+                    capture: false,
+                };
+                prec::closed_walk(&ctx, &plan).expect("the walk")
+            });
+            let (mut n, mut nh, mut units, mut uncut) = (0usize, 0usize, 0usize, 0usize);
+            for (u, (&g, &c)) in groups.iter().zip(&classes).enumerate() {
                 if !matches!(c, 'F' | 'W' | 'P') {
                     continue;
                 }
@@ -293,8 +317,28 @@ fn fpwexp_census() {
                         n += 1;
                     }
                 }
+                if let Some((parts, flats)) = &walk {
+                    let fl = &flats[u + 1];
+                    if pc.leaves.len() != fl.len() {
+                        uncut += 1;
+                        continue;
+                    }
+                    let kinds = word_kinds(&parts.groups[u].rec);
+                    for call in prec::cut_calls(&pc, fl, &kinds) {
+                        if let KeyRef::Hint(k) = call.key {
+                            let ins: usize = (call.lo as usize..call.hi as usize)
+                                .map(|x| pc.leaves[x].1 - pc.leaves[x].0)
+                                .sum();
+                            let hex: String = k.iter().map(|x| format!("{x:02x}")).collect();
+                            writeln!(f, "{hex} hint {ins}").expect("write");
+                            nh += 1;
+                        }
+                    }
+                }
             }
-            println!("FP {block}: PIECE LIB {n} live calls over {units} F / W / P units");
+            println!(
+                "FP {block}: PIECE LIB {n} live calls and {nh} hint calls over {units} F / W / P units ({uncut} not cut as the walk)"
+            );
             SHAPES.with(|s| s.set(None));
             continue;
         }

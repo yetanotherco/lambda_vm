@@ -285,14 +285,12 @@ pub(crate) fn piece_cut(
         }
         let inside = j < kept.len() && kept[j].0 <= lo;
         let whole = inside && (!live_key.contains_key(&(kept[j].0, kept[j].1)) || hi <= kept[j].1);
-        if inside && !whole {
-            partial += 1;
-        } else if live
+        let straddles = live
             && !inside
             && j < kept.len()
             && kept[j].0 < hi
-            && live_key.contains_key(&(kept[j].0, kept[j].1))
-        {
+            && live_key.contains_key(&(kept[j].0, kept[j].1));
+        if (inside && !whole) || straddles {
             partial += 1;
         }
         of.push(whole.then_some(j as u32));

@@ -1310,6 +1310,9 @@ fn walk_schedule(
             key.path
         ));
     }
+    // The release generation's piece recording (`lean_plan kcbundle`) or cut check: on the
+    // verifier's own plan and walk; nothing when neither runs.
+    sched2::prec::on_walk(&ctx, plan, of)?;
     // Layout v3: the items over the walk's leaves (each group cut by the stand-in provider),
     // checked to expand to them exactly.
     let v3 = if super::L1_ORDER_VERSION == 3
