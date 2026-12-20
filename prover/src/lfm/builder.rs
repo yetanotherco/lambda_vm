@@ -310,6 +310,14 @@ pub struct LfmBuilder {
     /// Rule 2 of the closed level 1 ([`Self::close_pool`]): past the release constants, a
     /// constant the pool lacks is a fresh row (a literal slot), never interned.
     pool_closed: bool,
+    /// Where the release constants end ([`Self::close_pool`]: the next address when the pool
+    /// closed; 0 while open). A piece template names a constant by address only below it.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    release_end: u64,
+    /// The program reserves address 0 as the witness multiplicities' sink
+    /// ([`Self::with_witness_mult`]); a piece library's mode.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    witness_mult: bool,
     /// While an admitted K / C body runs: each code constant's canonical word and its row as the
     /// body's key decides it ([`Self::set_kc_codes`], each checked against the pool there); the
     /// body's code requests read these, none the pool.
@@ -436,6 +444,10 @@ impl LfmBuilder {
         );
         let sink = self.alloc();
         debug_assert_eq!(sink.0, 0);
+        #[cfg(any(test, feature = "canon-tiers"))]
+        {
+            self.witness_mult = true;
+        }
         self
     }
 
@@ -1055,6 +1067,10 @@ impl LfmBuilder {
     pub(crate) fn close_pool(&mut self) {
         assert!(self.uniform, "a closed pool is the uniform literal form's");
         self.pool_closed = true;
+        #[cfg(any(test, feature = "canon-tiers"))]
+        {
+            self.release_end = self.next_addr;
+        }
         self.index_closed_pool();
     }
 

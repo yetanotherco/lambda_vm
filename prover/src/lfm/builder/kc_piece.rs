@@ -15,6 +15,15 @@
 //! every read below its own rows a port, the zero cell or a release constant. Two records of one
 //! key must agree; a key whose records differ is never replayed.
 //!
+//! Agreement is structural (piece review F1): a checked record carries the digest of its body's
+//! instructions ([`body_digest`]: every op and field, each operand named as an own offset, a port
+//! index or a release address, literal lanes by value), and two records of one key agree only when
+//! these digests, their fresh rows and their release reads (address and word) are equal. A
+//! template is recorded only over a closed pool and names a constant only below the pool's
+//! release end; a replay checks each named constant's word at its address (F2). The builder modes
+//! that change what a body emits are the library's (F3, [`PieceModes`]): a call under other modes,
+//! or inside an admitted K / C body (code rows set), runs its body.
+//!
 //! Under a library the structural stream digest takes a piece as one item (its key and its ports
 //! named as operands) in place of its body's instructions and marks, on the recording run as on
 //! the replay: a format change of the digest that only a builder with a library makes.
@@ -26,7 +35,7 @@ use kc_body::piece::{PieceKey, PieceOut, Ports, Wires};
 use math::field::traits::IsPrimeField;
 
 use super::super::word::ext_word;
-use super::{Addr, Bit, Cell, Ext, Felt, Instr, LfmBuilder, census_hook};
+use super::{Addr, Bit, Cell, Ext, Felt, Instr, LfmBuilder, NO_WORD, census_hook};
 use crate::tables::types::{FE, FEE, GoldilocksField};
 
 /// How a builder takes its pieces: the release library's choice, never an environment word.
@@ -61,8 +70,10 @@ pub(crate) struct Template {
     /// Out-wires by kind: base, extension, boolean, word.
     outs: [Vec<Out>; 4],
     out_shape: Vec<u64>,
-    /// Release constants (and the zero cell) the body reads, ascending (a checked record only).
-    abs_reads: Vec<u64>,
+    /// Release constants (and the zero cell) the body reads or hands out, ascending, each with its
+    /// canonical word ([`NO_WORD`] for the zero cell outside the pool); a checked record only. A
+    /// replay checks each word at its address.
+    abs_reads: Vec<(u64, [u64; 4])>,
     /// Ports the body reads, one bit a port (a checked record only).
     port_reads: Vec<u64>,
     /// The body's fresh literal rows (a closed pool's constants it lacks), in emission order: each
@@ -70,6 +81,8 @@ pub(crate) struct Template {
     /// literal by value, so a key's fresh rows are its own; a replay notes them as the body would
     /// (the builder's fresh rows, the value capture).
     fresh: Vec<(u64, [u64; 4])>,
+    /// [`body_digest`] of the body's instructions (a checked record only; zero otherwise).
+    body: [u8; 32],
     /// Why the template may not be replayed (`None`: it may, once checked).
     refuse: Option<&'static str>,
     /// Recorded by a full run, with the read check.
@@ -86,6 +99,42 @@ pub(crate) struct PieceStats {
     pub(crate) misses: u64,
     pub(crate) refused: u64,
     pub(crate) items: u64,
+    /// Calls run as their body because the builder's modes are not the library's (F3).
+    pub(crate) other_modes: u64,
+    /// Replays declined because a named constant's word is not at its address (F2).
+    pub(crate) stale: u64,
+}
+
+/// The builder modes that change what a body emits (piece review F3): the wrap hash, the lean
+/// tables, the cap check and the witness multiplicities' sink. A library is recorded under one
+/// setting and taken only under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PieceModes {
+    pub(crate) wrap_hash: u8,
+    pub(crate) b3_lean: bool,
+    pub(crate) cap_mux: u8,
+    pub(crate) witness_mult: bool,
+}
+
+impl PieceModes {
+    /// `b`'s modes.
+    pub(crate) fn of(b: &LfmBuilder) -> Self {
+        use super::super::edsl::WrapHash;
+        use super::super::merkle_cap::CapMux;
+        PieceModes {
+            wrap_hash: match b.wrap_hash {
+                WrapHash::Blake3 => 0,
+            },
+            b3_lean: b.b3_lean,
+            cap_mux: match b.cap_mux {
+                None => 0,
+                Some(CapMux::Plain) => 1,
+                Some(CapMux::Packed) => 2,
+                Some(CapMux::Indexed) => 3,
+            },
+            witness_mult: b.witness_mult,
+        }
+    }
 }
 
 /// The templates of one bucket, each with its exact key.
@@ -98,6 +147,8 @@ pub(crate) struct PieceLib {
     /// whose label is in [`BOUNDARY`] runs inside a boundary scope, so the walk cuts its leaves
     /// at the call's edges. Off: today's v2 walk, marks and digests.
     pub(crate) marks: bool,
+    /// The modes the templates were recorded under (the first call's, or the release header's).
+    pub(crate) modes: Option<PieceModes>,
     map: HashMap<u64, Bucket>,
     key: Vec<u64>,
     ports: Vec<u64>,
@@ -138,6 +189,7 @@ impl PieceLib {
         PieceLib {
             mode,
             marks: false,
+            modes: None,
             map: HashMap::new(),
             key: Vec::new(),
             ports: Vec::new(),
@@ -263,11 +315,6 @@ impl PieceLib {
         ]);
         k.extend(ports.caps.iter().map(|c| c.nodes as u64));
         k.push(u64::from(pool_closed) | u64::from(uniform) << 1);
-        // The bucket: the key's first words and its length so far (the rest is compared exactly).
-        let mut h = 0xCBF2_9CE4_8422_2325u64 ^ self.key.len() as u64;
-        for &w in &self.key[..self.key.len().min(32)] {
-            h = (h ^ w).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
-        }
         // The port pattern. The ports as maximal runs of adjacent addresses (each one past its
         // predecessor); when no two runs overlap no address repeats, and the run lengths are the
         // whole pattern (word 0). Else (word 1) each port: the earlier port it repeats, or
@@ -309,7 +356,7 @@ impl PieceLib {
                 self.key.push(w);
             }
         }
-        h
+        bucket(&self.key)
     }
 
     /// A fresh open-addressing table for this call's ports (filled by [`Self::first_of`]).
@@ -366,7 +413,10 @@ impl PieceLib {
                     && old.refuse == t.refuse
                     && (!old.checked
                         || !t.checked
-                        || (old.abs_reads == t.abs_reads && old.port_reads == t.port_reads));
+                        || (old.abs_reads == t.abs_reads
+                            && old.port_reads == t.port_reads
+                            && old.fresh == t.fresh
+                            && old.body == t.body));
                 if same {
                     self.stats.agreed += 1;
                     if t.checked && !old.checked {
@@ -387,6 +437,282 @@ fn canon(v: FE) -> u64 {
     GoldilocksField::canonical(v.value())
 }
 
+/// A key's bucket: its first words and its length (the rest is compared exactly).
+fn bucket(key: &[u64]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64 ^ key.len() as u64;
+    for &w in &key[..key.len().min(32)] {
+        h = (h ^ w).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+    }
+    h
+}
+
+/// The structural encoding of a body's instructions (F1): per instruction its kind byte, every
+/// non-address field as a u64 (ops, tags, lengths, flags, literal lanes, multiplicities) and every
+/// address operand as its name (a rule byte and a u64), in the field order of [`Instr`].
+/// Fixed-width words, so the encoding is injective per kind; BLAKE3 over it.
+pub(crate) struct BodyEnc {
+    h: blake3::Hasher,
+    buf: Vec<u8>,
+    /// An operand that is none of own, port, release (the record is refused).
+    pub(crate) other: bool,
+}
+
+impl BodyEnc {
+    pub(crate) const OWN: u8 = 1;
+    pub(crate) const PORT: u8 = 2;
+    pub(crate) const ABS: u8 = 3;
+    pub(crate) const OTHER: u8 = 4;
+
+    pub(crate) fn new() -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"LVPIECEBODY1");
+        BodyEnc {
+            h,
+            buf: Vec::with_capacity(1 << 12),
+            other: false,
+        }
+    }
+
+    fn w(&mut self, x: u64) {
+        self.buf.extend_from_slice(&x.to_le_bytes());
+    }
+
+    fn a(&mut self, name: &mut impl FnMut(Addr) -> (u8, u64), a: Addr) {
+        let (rule, p) = name(a);
+        self.other |= rule == Self::OTHER;
+        self.buf.push(rule);
+        self.w(p);
+    }
+
+    fn run(&mut self, name: &mut impl FnMut(Addr) -> (u8, u64), xs: &[Addr]) {
+        for x in xs {
+            self.a(name, *x);
+        }
+    }
+
+    /// One instruction, operands named by `name`.
+    pub(crate) fn instr(&mut self, ins: &Instr, mut name: impl FnMut(Addr) -> (u8, u64)) {
+        use super::super::instr::{B2lCv, B2lHalf, B3lBlock, B3lCv};
+        let n = &mut name;
+        match ins {
+            Instr::Const { out, value, mult } => {
+                self.buf.push(1);
+                self.a(n, *out);
+                for x in value {
+                    self.w(canon(*x));
+                }
+                self.w(*mult);
+            }
+            Instr::BaseAlu {
+                op,
+                out,
+                a,
+                b,
+                c,
+                mult,
+            } => {
+                self.buf.push(2);
+                self.w(*op as u64);
+                self.run(n, &[*out, *a, *b, *c]);
+                self.w(*mult);
+            }
+            Instr::ExtAlu {
+                op,
+                out,
+                a,
+                b,
+                c,
+                mult,
+            } => {
+                self.buf.push(3);
+                self.w(*op as u64);
+                self.run(n, &[*out, *a, *b, *c]);
+                self.w(*mult);
+            }
+            Instr::Select {
+                bit,
+                out_l,
+                out_r,
+                in_l,
+                in_r,
+                mult_l,
+                mult_r,
+            } => {
+                self.buf.push(4);
+                self.run(n, &[*bit, *out_l, *out_r, *in_l, *in_r]);
+                self.w(*mult_l);
+                self.w(*mult_r);
+            }
+            Instr::Mux {
+                bit,
+                out,
+                in_l,
+                in_r,
+                mult,
+            } => {
+                self.buf.push(5);
+                self.run(n, &[*bit, *out, *in_l, *in_r]);
+                self.w(*mult);
+            }
+            Instr::CapTable(t) => {
+                self.buf.push(6);
+                self.w(u64::from(t.tag));
+                self.w(t.nodes.len() as u64);
+                self.run(n, &t.nodes);
+                self.a(n, t.handle);
+                self.w(t.handle_mult);
+            }
+            Instr::CapRead {
+                handle,
+                index,
+                out,
+                mult,
+            } => {
+                self.buf.push(7);
+                self.run(n, &[*handle, *index, *out]);
+                self.w(*mult);
+            }
+            Instr::BitDec {
+                input,
+                bits,
+                halves,
+            } => {
+                self.buf.push(8);
+                self.a(n, *input);
+                self.w(bits.len() as u64);
+                for (x, m) in bits {
+                    self.a(n, *x);
+                    self.w(*m);
+                }
+                self.w(u64::from(halves.is_some()));
+                for (x, m) in halves.iter().flatten() {
+                    self.a(n, *x);
+                    self.w(*m);
+                }
+            }
+            Instr::Hint {
+                arena,
+                index,
+                out,
+                mult,
+            } => {
+                self.buf.push(9);
+                self.w(u64::from(*arena));
+                self.w(u64::from(*index));
+                self.a(n, *out);
+                self.w(*mult);
+            }
+            Instr::Pack { lanes, out, mult } => {
+                self.buf.push(10);
+                self.run(n, lanes);
+                self.a(n, *out);
+                self.w(*mult);
+            }
+            Instr::Unpack { input, outs, mults } => {
+                self.buf.push(11);
+                self.a(n, *input);
+                self.run(n, outs);
+                for m in mults {
+                    self.w(*m);
+                }
+            }
+            Instr::B3l(k) => {
+                self.buf.push(12);
+                self.w(u64::from(k.block_len));
+                self.w(u64::from(k.flags));
+                match &k.cv {
+                    B3lCv::Iv => self.w(0),
+                    B3lCv::Words(ws) => {
+                        self.w(1);
+                        self.run(n, ws);
+                    }
+                }
+                match &k.block {
+                    B3lBlock::Lanes(ws) => {
+                        self.w(2);
+                        self.run(n, ws);
+                    }
+                    B3lBlock::Felts(ws) => {
+                        self.w(3);
+                        self.run(n, ws);
+                    }
+                }
+                self.run(n, &k.outs);
+                for m in &k.mults {
+                    self.w(*m);
+                }
+                self.w(u64::from(k.rev.is_some()));
+                if let Some(rev) = &k.rev {
+                    self.run(n, &rev.outs);
+                    for m in &rev.mults {
+                        self.w(*m);
+                    }
+                }
+            }
+            Instr::B2l(k) => {
+                self.buf.push(13);
+                self.w(u64::from(k.outlen));
+                self.w(k.t);
+                self.w(u64::from(k.last));
+                match &k.cv {
+                    B2lCv::Iv => self.w(0),
+                    B2lCv::Words(ws) => {
+                        self.w(1);
+                        self.run(n, ws);
+                    }
+                }
+                for half in &k.halves {
+                    match half {
+                        B2lHalf::Lanes(ws) => {
+                            self.w(2);
+                            self.run(n, ws);
+                        }
+                        B2lHalf::Felts(ws) => {
+                            self.w(3);
+                            self.run(n, ws);
+                        }
+                    }
+                }
+                self.w(u64::from(k.ctr.is_some()));
+                if let Some(c) = k.ctr {
+                    self.a(n, c);
+                }
+                self.run(n, &k.outs);
+                for m in &k.mults {
+                    self.w(*m);
+                }
+                self.w(u64::from(k.tail.is_some()));
+                if let Some((x, m)) = k.tail {
+                    self.a(n, x);
+                    self.w(m);
+                }
+                self.w(u64::from(k.rev.is_some()));
+                if let Some(rev) = &k.rev {
+                    self.run(n, &rev.outs);
+                    for m in &rev.mults {
+                        self.w(*m);
+                    }
+                }
+            }
+            Instr::Public { addr, index } => {
+                self.buf.push(14);
+                self.a(n, *addr);
+                self.w(u64::from(*index));
+            }
+        }
+        if self.buf.len() >= 1 << 12 {
+            self.h.update(&self.buf);
+            self.buf.clear();
+        }
+    }
+
+    /// The digest of everything encoded.
+    pub(crate) fn finish(mut self) -> [u8; 32] {
+        self.h.update(&self.buf);
+        *self.h.finalize().as_bytes()
+    }
+}
+
 /// The pieces a v3 walk cuts at ([`PieceLib::marks`]): the shift claims, whose call starts after
 /// the group's `γ` draw inside one scope's own instructions (a v2 leaf straddles its edge).
 pub(crate) const BOUNDARY: &[&str] = &["emit_shift_claims"];
@@ -395,6 +721,35 @@ pub(crate) const BOUNDARY: &[&str] = &["emit_shift_claims"];
 pub(crate) const BOUNDARY_LABEL: &str = "piece_boundary";
 
 impl LfmBuilder {
+    /// The canonical word of the pool's constant at `a` ([`NO_WORD`] when none: the zero cell
+    /// outside the pool).
+    fn word_at(&self, a: u64) -> [u64; 4] {
+        if let Some(i) = a.checked_sub(self.closed_lo)
+            && let Some(&w) = self.closed_words.get(i as usize)
+            && w != NO_WORD
+        {
+            return w;
+        }
+        self.const_pool
+            .iter()
+            .find(|(_, x)| x.0 == a)
+            .map_or(NO_WORD, |(w, _)| *w)
+    }
+
+    /// Whether each recorded `(address, word)` holds here: the word is the closed pool's
+    /// constant at that address, below the release end (the zero cell outside the pool: address
+    /// 0 with no word there).
+    fn release_words_hold(&self, abs: &[(u64, [u64; 4])]) -> bool {
+        self.pool_closed
+            && abs.iter().all(|&(a, w)| {
+                if w == NO_WORD {
+                    a == 0 && self.word_at(0) == NO_WORD
+                } else {
+                    a < self.release_end && self.const_pool.get(&w) == Some(&Addr(a))
+                }
+            })
+    }
+
     /// Whether a call of `label` runs inside a boundary scope (a v3 library, an ungated builder).
     pub(crate) fn piece_boundary(&self, label: &str) -> bool {
         self.gate.is_none()
@@ -423,13 +778,22 @@ impl LfmBuilder {
         body: impl FnOnce(&mut LfmBuilder, &Ports<LfmBuilder>) -> O,
     ) -> O {
         // A gated builder (whole-group masks) emits its divisions under the presence cell, read
-        // by every body: no template stands for it.
-        if self.gate.is_some() || self.pieces.is_none() {
+        // by every body: no template stands for it. Inside an admitted K / C body (code rows set)
+        // a code request reads the body's code rows, not the pool: the body runs (F3).
+        if self.gate.is_some() || self.kc_codes.is_some() || self.pieces.is_none() {
             return body(self, ports);
         }
         let Some(mut lib) = self.pieces.take() else {
             return body(self, ports);
         };
+        // The library's modes (F3): the first call's when it has none yet; other modes run the
+        // body (unrecorded, never replayed).
+        let modes = PieceModes::of(self);
+        if *lib.modes.get_or_insert(modes) != modes {
+            lib.stats.other_modes += 1;
+            self.pieces = Some(lib);
+            return body(self, ports);
+        }
         #[cfg(test)]
         let (t0, label) = (lib.timed.then(std::time::Instant::now), key.label);
         lib.stats.calls += 1;
@@ -440,10 +804,20 @@ impl LfmBuilder {
         #[cfg(not(test))]
         let take = strip;
         let h = lib.lookup_key(key, ports, self.pool_closed, self.uniform);
-        if take
-            && lib.mode == PieceMode::Replay
-            && let Some(ix) = lib.find(h)
+        let mut hit = if take && lib.mode == PieceMode::Replay {
+            lib.find(h)
+        } else {
+            None
+        };
+        // Every constant the template names must hold its recorded word here (F2): one pool
+        // lookup a constant; else the call is a miss (its body runs).
+        if let Some(ix) = hit
+            && !self.release_words_hold(&lib.map[&h][ix].1.abs_reads)
         {
+            lib.stats.stale += 1;
+            hit = None;
+        }
+        if let Some(ix) = hit {
             let PieceLib {
                 map,
                 key,
@@ -559,7 +933,11 @@ impl LfmBuilder {
             return out;
         }
         let mut refuse = None;
-        if self.sealed != sealed0 {
+        if !self.pool_closed {
+            // An open pool interns a code constant at first use, at an address earlier parts
+            // decide: no template names it (F2).
+            refuse = Some("an open pool");
+        } else if self.sealed != sealed0 {
             refuse = Some("a seal inside the body");
         } else if self.const_pool.len() != pool0 {
             refuse = Some("an interned constant");
@@ -574,7 +952,11 @@ impl LfmBuilder {
         let mut wires = Wires::<LfmBuilder>::new();
         out.put(&mut wires);
         let base = self.base;
-        let release = |b: &LfmBuilder, a: u64| a == 0 || (a < base && b.const_addrs.contains(&a));
+        // A release constant: the zero cell, or an interned constant below the closed pool's
+        // release end (F2).
+        let release = |b: &LfmBuilder, a: u64| {
+            a == 0 || (b.pool_closed && a < base && a < b.release_end && b.const_addrs.contains(&a))
+        };
         let classify = |a: Addr, refuse: &mut Option<&'static str>| {
             if a.0 >= anchor {
                 Out::Own(a.0 - anchor)
@@ -587,7 +969,7 @@ impl LfmBuilder {
                 Out::Abs(a.0)
             }
         };
-        let outs = [
+        let outs: [Vec<Out>; 4] = [
             wires
                 .felts
                 .iter()
@@ -614,10 +996,30 @@ impl LfmBuilder {
         let mut abs_reads = Vec::new();
         let mut port_reads = vec![0u64; lib.ports.len().div_ceil(64)];
         let mut fresh = Vec::new();
+        let mut body_d = [0u8; 32];
         let checked = !strip && refuse.is_none();
         if checked {
             let mut reads = std::mem::take(&mut lib.reads);
             let mut rows = self.fresh[fresh0..].iter();
+            // The body's structure (F1): every instruction, operands named.
+            let mut enc = BodyEnc::new();
+            for ins in &self.instrs[i0..] {
+                enc.instr(ins, |a| {
+                    if a.0 >= anchor {
+                        (BodyEnc::OWN, a.0 - anchor)
+                    } else if let Some(i) = lib.port_of(a.0) {
+                        (BodyEnc::PORT, u64::from(i))
+                    } else if release(self, a.0) {
+                        (BodyEnc::ABS, a.0)
+                    } else {
+                        (BodyEnc::OTHER, a.0)
+                    }
+                });
+            }
+            if enc.other {
+                refuse = Some("an operand that is not its own, a port or a release constant");
+            }
+            body_d = enc.finish();
             for ins in &self.instrs[i0..] {
                 match ins {
                     // A literal row only as the body's own fresh row, in order.
@@ -654,9 +1056,19 @@ impl LfmBuilder {
                 refuse = Some("a fresh row without its literal");
             }
             lib.reads = reads;
+            // The constants the body hands out are named by address too.
+            for o in outs.iter().flatten() {
+                if let Out::Abs(a) = *o {
+                    abs_reads.push(a);
+                }
+            }
             abs_reads.sort_unstable();
             abs_reads.dedup();
         }
+        let abs_reads: Vec<(u64, [u64; 4])> = abs_reads
+            .into_iter()
+            .map(|a| (a, self.word_at(a)))
+            .collect();
         let t = Template {
             n_addrs: self.next_addr - anchor,
             n_instrs: n_instrs as u64,
@@ -666,12 +1078,439 @@ impl LfmBuilder {
             abs_reads,
             port_reads,
             fresh,
+            body: body_d,
             refuse,
-            checked,
+            checked: checked && refuse.is_none(),
         };
         lib.store(h, key.label, t);
         self.pieces = Some(lib);
         out
+    }
+}
+
+// ---- the release library: section (d) of the K / C bundle ([`super::super::kc_bundle`]) ----
+
+/// The release form's version byte.
+const PIECE_RELEASE_VERSION: u8 = 1;
+
+/// The Goldilocks modulus: a canonical lane is below it.
+const P: u64 = 0xFFFF_FFFF_0000_0001;
+
+/// What a frozen call names: a piece template (by [`key_digest`]) or a hint call (the harness's
+/// hint key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyRef {
+    Piece([u8; 32]),
+    Hint([u8; 32]),
+}
+
+/// One call of a group's frozen cut: leaves `lo..hi` of the group's leaf list, and its key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CutCall {
+    pub(crate) lo: u32,
+    pub(crate) hi: u32,
+    pub(crate) key: KeyRef,
+}
+
+/// The pinned piece library (section (d)): the modes it was recorded under, level 1's page order
+/// (2, or 3 with the boundary marks), the replayable templates by key digest, the hint keys and
+/// each F / W / P group's frozen call cut (by the group's key). A key it lacks runs its body.
+pub(crate) struct PieceRelease {
+    pub(crate) modes: PieceModes,
+    pub(crate) order: u8,
+    templates: HashMap<[u8; 32], (Box<[u64]>, Template)>,
+    hints: Vec<[u8; 32]>,
+    cuts: HashMap<String, Vec<CutCall>>,
+}
+
+/// A template's key digest: BLAKE3 over its label's bytes and its exact key's words (little
+/// endian), as the harness's piece cut names a live call.
+pub(crate) fn key_digest(label: &[u8], words: &[u64]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(label);
+    for w in words {
+        h.update(&w.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// The label an exact key starts with (its length, then its bytes in 8-byte words, zero padded);
+/// `None` when the words are not that.
+fn key_label(words: &[u64]) -> Option<Vec<u8>> {
+    let n = usize::try_from(*words.first()?).ok()?;
+    let chunks = words.get(1..1 + n.div_ceil(8))?;
+    let mut out: Vec<u8> = chunks.iter().flat_map(|w| w.to_le_bytes()).collect();
+    if out[n..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    out.truncate(n);
+    std::str::from_utf8(&out).ok()?;
+    Some(out)
+}
+
+/// A strict little-endian reader over one section (every read checked).
+struct Cur<'a>(&'a [u8]);
+
+impl<'a> Cur<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn d32(&mut self) -> Option<[u8; 32]> {
+        self.take(32)?.try_into().ok()
+    }
+    /// A count, bounded by the bytes left (each item at least `min` bytes).
+    fn count(&mut self, min: usize) -> Option<usize> {
+        let n = self.u32()? as usize;
+        (n.checked_mul(min)? <= self.0.len()).then_some(n)
+    }
+    fn word(&mut self) -> Option<[u64; 4]> {
+        Some([self.u64()?, self.u64()?, self.u64()?, self.u64()?])
+    }
+}
+
+fn put_u32(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&u32::try_from(n).expect("a count fits").to_le_bytes());
+}
+
+fn put_word(out: &mut Vec<u8>, w: &[u64; 4]) {
+    for x in w {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+impl Template {
+    /// The release form of a replayable template (self-delimiting).
+    fn encode(&self, out: &mut Vec<u8>) {
+        debug_assert!(self.refuse.is_none() && self.checked);
+        out.extend_from_slice(&self.n_addrs.to_le_bytes());
+        out.extend_from_slice(&self.n_instrs.to_le_bytes());
+        out.extend_from_slice(&self.cap_tables.to_le_bytes());
+        for kind in &self.outs {
+            put_u32(out, kind.len());
+            for o in kind {
+                let (tag, x) = match *o {
+                    Out::Own(k) => (1u8, k),
+                    Out::Port(i) => (2, u64::from(i)),
+                    Out::Abs(a) => (3, a),
+                };
+                out.push(tag);
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        put_u32(out, self.out_shape.len());
+        for x in &self.out_shape {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        put_u32(out, self.abs_reads.len());
+        for (a, w) in &self.abs_reads {
+            out.extend_from_slice(&a.to_le_bytes());
+            put_word(out, w);
+        }
+        put_u32(out, self.port_reads.len());
+        for x in &self.port_reads {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        put_u32(out, self.fresh.len());
+        for (o, w) in &self.fresh {
+            out.extend_from_slice(&o.to_le_bytes());
+            put_word(out, w);
+        }
+        out.extend_from_slice(&self.body);
+    }
+
+    /// [`Self::encode`]'s inverse; `None` on any non-canonical field (an out-wire tag, a port
+    /// index past u32, release reads or fresh rows out of order, a lane not canonical).
+    fn decode(r: &mut Cur<'_>) -> Option<Self> {
+        let n_addrs = r.u64()?;
+        let n_instrs = r.u64()?;
+        let cap_tables = r.u32()?;
+        let mut outs: [Vec<Out>; 4] = Default::default();
+        for kind in &mut outs {
+            let n = r.count(9)?;
+            for _ in 0..n {
+                let tag = r.u8()?;
+                let x = r.u64()?;
+                kind.push(match tag {
+                    1 if x < n_addrs => Out::Own(x),
+                    2 => Out::Port(u32::try_from(x).ok()?),
+                    3 => Out::Abs(x),
+                    _ => return None,
+                });
+            }
+        }
+        let n = r.count(8)?;
+        let out_shape = (0..n).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
+        let canon_word = |w: &[u64; 4]| w.iter().all(|&x| x < P) || *w == NO_WORD;
+        let n = r.count(40)?;
+        let mut abs_reads = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (a, w) = (r.u64()?, r.word()?);
+            if abs_reads.last().is_some_and(|&(b, _)| b >= a) || !canon_word(&w) {
+                return None;
+            }
+            if w == NO_WORD && a != 0 {
+                return None;
+            }
+            abs_reads.push((a, w));
+        }
+        let n = r.count(8)?;
+        let port_reads = (0..n).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
+        let n = r.count(40)?;
+        let mut fresh: Vec<(u64, [u64; 4])> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (o, w) = (r.u64()?, r.word()?);
+            if fresh.last().is_some_and(|&(b, _)| b >= o)
+                || o >= n_addrs
+                || !w.iter().all(|&x| x < P)
+            {
+                return None;
+            }
+            fresh.push((o, w));
+        }
+        let body = r.d32()?;
+        Some(Template {
+            n_addrs,
+            n_instrs,
+            cap_tables,
+            outs,
+            out_shape,
+            abs_reads,
+            port_reads,
+            fresh,
+            body,
+            refuse: None,
+            checked: true,
+        })
+    }
+}
+
+impl PieceModes {
+    fn encode(&self, order: u8, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[
+            self.wrap_hash,
+            u8::from(self.b3_lean),
+            self.cap_mux,
+            u8::from(self.witness_mult),
+            order,
+        ]);
+    }
+}
+
+impl PieceLib {
+    /// The release form (section (d)) of this library's replayable templates, with `order`, the
+    /// hint keys and the frozen cuts (by group key). The modes are the library's (none recorded:
+    /// a fresh builder's).
+    pub(crate) fn release_bytes(
+        &self,
+        order: u8,
+        hints: &[[u8; 32]],
+        cuts: &std::collections::BTreeMap<String, Vec<CutCall>>,
+    ) -> Vec<u8> {
+        let mut out = vec![PIECE_RELEASE_VERSION];
+        let modes = self
+            .modes
+            .unwrap_or_else(|| PieceModes::of(&LfmBuilder::new()));
+        modes.encode(order, &mut out);
+        let mut entries: Vec<([u8; 32], &[u64], &Template)> = self
+            .map
+            .values()
+            .flatten()
+            .filter(|(_, t)| t.refuse.is_none() && t.checked)
+            .map(|(k, t)| {
+                let label = key_label(k).expect("an exact key starts with its label");
+                (key_digest(&label, k), &k[..], t)
+            })
+            .collect();
+        entries.sort_unstable_by_key(|e| e.0);
+        put_u32(&mut out, entries.len());
+        for (d, k, t) in entries {
+            out.extend_from_slice(&d);
+            put_u32(&mut out, k.len());
+            for w in k {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            t.encode(&mut out);
+        }
+        let mut hs = hints.to_vec();
+        hs.sort_unstable();
+        hs.dedup();
+        put_u32(&mut out, hs.len());
+        for h in &hs {
+            out.extend_from_slice(h);
+        }
+        put_u32(&mut out, cuts.len());
+        for (g, calls) in cuts {
+            put_u32(&mut out, g.len());
+            out.extend_from_slice(g.as_bytes());
+            put_u32(&mut out, calls.len());
+            for c in calls {
+                out.extend_from_slice(&c.lo.to_le_bytes());
+                out.extend_from_slice(&c.hi.to_le_bytes());
+                let (tag, d) = match c.key {
+                    KeyRef::Piece(d) => (1u8, d),
+                    KeyRef::Hint(d) => (2, d),
+                };
+                out.push(tag);
+                out.extend_from_slice(&d);
+            }
+        }
+        out
+    }
+}
+
+impl PieceRelease {
+    /// Parses section (d), strictly: another version, a mode out of range, a template whose
+    /// digest is not its key's or whose key does not start with a label, entries out of order or
+    /// repeated, a non-canonical field, a cut naming a key the section lacks or calls that
+    /// overlap, trailing bytes: each refused by name.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let bad = |what: &str| format!("the piece library: {what}");
+        let mut r = Cur(bytes);
+        if r.u8() != Some(PIECE_RELEASE_VERSION) {
+            return Err(bad("another version"));
+        }
+        let m = r.take(5).ok_or_else(|| bad("truncated modes"))?;
+        if m[0] != 0 || m[1] > 1 || m[2] > 3 || m[3] > 1 || !matches!(m[4], 2 | 3) {
+            return Err(bad("a mode out of range"));
+        }
+        let modes = PieceModes {
+            wrap_hash: m[0],
+            b3_lean: m[1] == 1,
+            cap_mux: m[2],
+            witness_mult: m[3] == 1,
+        };
+        let n = r.count(36).ok_or_else(|| bad("truncated templates"))?;
+        let mut templates = HashMap::with_capacity(n);
+        let mut last: Option<[u8; 32]> = None;
+        for _ in 0..n {
+            let d = r.d32().ok_or_else(|| bad("truncated template"))?;
+            if last.is_some_and(|l| l >= d) {
+                return Err(bad("templates out of order or repeated"));
+            }
+            last = Some(d);
+            let nw = r.count(8).ok_or_else(|| bad("truncated key"))?;
+            let words: Box<[u64]> = (0..nw)
+                .map(|_| r.u64())
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad("truncated key"))?;
+            let label = key_label(&words).ok_or_else(|| bad("a key without its label"))?;
+            if key_digest(&label, &words) != d {
+                return Err(bad("a template whose digest is not its key's"));
+            }
+            let t = Template::decode(&mut r).ok_or_else(|| bad("a template does not decode"))?;
+            templates.insert(d, (words, t));
+        }
+        let n = r.count(32).ok_or_else(|| bad("truncated hint keys"))?;
+        let mut hints: Vec<[u8; 32]> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let h = r.d32().ok_or_else(|| bad("truncated hint key"))?;
+            if hints.last().is_some_and(|l| *l >= h) {
+                return Err(bad("hint keys out of order or repeated"));
+            }
+            hints.push(h);
+        }
+        let n = r.count(8).ok_or_else(|| bad("truncated cuts"))?;
+        let mut cuts = HashMap::with_capacity(n);
+        let mut last_g: Option<String> = None;
+        for _ in 0..n {
+            let gl = r.count(1).ok_or_else(|| bad("truncated cut"))?;
+            let g = std::str::from_utf8(r.take(gl).ok_or_else(|| bad("truncated cut"))?)
+                .map_err(|_| bad("a group key that is not UTF-8"))?
+                .to_string();
+            if last_g.as_ref().is_some_and(|l| *l >= g) {
+                return Err(bad("cuts out of order or repeated"));
+            }
+            let nc = r.count(41).ok_or_else(|| bad("truncated cut"))?;
+            let mut calls: Vec<CutCall> = Vec::with_capacity(nc);
+            for _ in 0..nc {
+                let (lo, hi, tag, d) = (|| Some((r.u32()?, r.u32()?, r.u8()?, r.d32()?)))()
+                    .ok_or_else(|| bad("truncated cut call"))?;
+                if hi <= lo || calls.last().is_some_and(|c| c.hi > lo) {
+                    return Err(bad("cut calls empty, out of order or overlapping"));
+                }
+                let key = match tag {
+                    1 if templates.contains_key(&d) => KeyRef::Piece(d),
+                    2 if hints.binary_search(&d).is_ok() => KeyRef::Hint(d),
+                    _ => return Err(bad("a cut call naming a key the library lacks")),
+                };
+                calls.push(CutCall { lo, hi, key });
+            }
+            last_g = Some(g.clone());
+            cuts.insert(g, calls);
+        }
+        if !r.0.is_empty() {
+            return Err(bad("trailing bytes"));
+        }
+        Ok(PieceRelease {
+            modes,
+            order: m[4],
+            templates,
+            hints,
+            cuts,
+        })
+    }
+
+    /// Templates, hint keys and frozen cuts held.
+    pub(crate) fn sizes(&self) -> (usize, usize, usize) {
+        (self.templates.len(), self.hints.len(), self.cuts.len())
+    }
+
+    /// A replay library over the pinned templates for one builder (level 1's order 3: the
+    /// boundary marks). Refused when `b`'s modes are not the release's.
+    pub(crate) fn library_for(&self, b: &LfmBuilder) -> Result<Box<PieceLib>, String> {
+        let modes = PieceModes::of(b);
+        if modes != self.modes {
+            return Err(format!(
+                "the piece library was recorded under {:?}, the builder runs {modes:?}",
+                self.modes
+            ));
+        }
+        let mut lib = PieceLib::new(PieceMode::Replay);
+        lib.marks = self.order == 3;
+        lib.modes = Some(self.modes);
+        for (words, t) in self.templates.values() {
+            lib.map
+                .entry(bucket(words))
+                .or_default()
+                .push((words.clone(), t.clone()));
+        }
+        Ok(Box::new(lib))
+    }
+
+    /// The pinned template of one exact key, if any.
+    pub(crate) fn template(&self, key: &[u64]) -> Option<&Template> {
+        let label = key_label(key)?;
+        self.template_by_digest(&key_digest(&label, key))
+    }
+
+    /// The pinned template of a key digest ([`key_digest`]), if any.
+    pub(crate) fn template_by_digest(&self, d: &[u8; 32]) -> Option<&Template> {
+        self.templates.get(d).map(|(_, t)| t)
+    }
+
+    /// Whether a hint key is pinned.
+    pub(crate) fn has_hint(&self, key: &[u8; 32]) -> bool {
+        self.hints.binary_search(key).is_ok()
+    }
+
+    /// A group's frozen call cut (by its key, as the release macros key theirs); `None`: none
+    /// (every leaf is glue).
+    pub(crate) fn cut_for(&self, group_key: &str) -> Option<&[CutCall]> {
+        self.cuts.get(group_key).map(Vec::as_slice)
     }
 }
 
@@ -713,8 +1552,15 @@ mod tests {
         e
     }
 
+    /// A builder with a closed (empty) pool: the only kind a template is recorded on.
+    fn closed() -> LfmBuilder {
+        let mut b = LfmBuilder::new().with_uniform_literals(true);
+        b.close_pool();
+        b
+    }
+
     fn setup() -> (LfmBuilder, Ext, Ext, Ext) {
-        let mut b = LfmBuilder::new();
+        let mut b = closed();
         let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
         let y = KcBuild::felt_lit(&mut b, FE::from(5u64));
         let c = KcBuild::felt_lit(&mut b, FE::from(9u64));
@@ -782,7 +1628,7 @@ mod tests {
     /// template's replay).
     #[test]
     fn a_fresh_literal_row_replays_with_its_value() {
-        let mut b = LfmBuilder::new().with_uniform_literals(true);
+        let mut b = closed();
         let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
         let x = KcBuild::felt_ext(&mut b, x);
         let (v1, v2) = (FEE::from(11u64), FEE::from(12u64));
@@ -906,5 +1752,250 @@ mod tests {
         let m = b2.emul(x2, y2);
         b2.eadd(m, x2);
         assert_eq!(with, b2.instrs()[n..].to_vec());
+    }
+
+    /// Piece review F1 (its exploit, inverted): a body whose literal is not in its key (a value
+    /// the closure captures). Two records of the key with literals 11 and 12 differ in their
+    /// body digest and fresh rows: the key is unstable, refused, and a stripped call at 12 runs
+    /// its body (captures 12's lanes), never a replay of 11's.
+    #[test]
+    fn a_key_without_its_literal_is_refused() {
+        let mut b = closed();
+        let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
+        let x = KcBuild::felt_ext(&mut b, x);
+        let k = PieceKey {
+            label: "review_stale",
+            words: vec![1],
+            lits: Vec::new(),
+            elits: Vec::new(),
+        };
+        let call = |b: &mut LfmBuilder, v: FEE| -> Ext {
+            let mut p = Ports::<LfmBuilder>::new();
+            p.ext_run(&[x]);
+            let OutExt(e) = b.piece(&k, &p, |b, _| {
+                let c = KcBuild::ext_lit(b, v);
+                OutExt(b.emul(c, x))
+            });
+            e
+        };
+        let (v1, v2) = (FEE::from(11u64), FEE::from(12u64));
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        call(&mut b, v1);
+        call(&mut b, v2);
+        let mut lib = b.take_pieces().unwrap();
+        assert_eq!(lib.unstable.len(), 1, "{:?}", lib.unstable);
+        assert_eq!(lib.sizes(), (1, 0));
+        let capture = |b: &mut LfmBuilder, v: FEE| {
+            census_hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+            let _ = stripped(|| call(b, v));
+            census_hook::CAPTURE.with(|c| c.borrow_mut().take().unwrap())
+        };
+        lib.mode = PieceMode::Replay;
+        b.set_pieces(Some(lib));
+        let rep = capture(&mut b, v2);
+        let lib = b.take_pieces().unwrap();
+        assert_eq!((lib.stats.replayed, lib.stats.misses), (0, 1));
+        let lanes: Vec<u64> = ext_word(&v2)
+            .iter()
+            .map(|x| GoldilocksField::canonical(x.value()))
+            .collect();
+        assert_eq!(rep, lanes);
+    }
+
+    /// Piece review F1, second half: two bodies under one key that differ only in an
+    /// instruction's kind (`emul` against `eadd`; equal counts and out-wires) do not agree.
+    #[test]
+    fn two_bodies_of_one_shape_under_one_key_are_refused() {
+        let (mut b, x, y, _) = setup();
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        for mul in [true, false] {
+            let mut p = Ports::<LfmBuilder>::new();
+            p.ext_run(&[x, y]);
+            let _ = b.piece(&key(), &p, |b, _| {
+                OutExt(if mul { b.emul(x, y) } else { b.eadd(x, y) })
+            });
+        }
+        let lib = b.take_pieces().unwrap();
+        assert_eq!(lib.unstable.len(), 1, "{:?}", lib.unstable);
+        assert_eq!((lib.sizes(), lib.stats.agreed), ((1, 0), 0));
+    }
+
+    /// Piece review F2: a template is never recorded over an open pool (its code constants sit
+    /// where earlier parts put them), and a replay declines a template whose release constant
+    /// no longer holds its recorded word at its address (the call runs its body).
+    #[test]
+    fn release_constants_are_checked_by_word() {
+        // An open pool: refused.
+        let mut b = LfmBuilder::new();
+        let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
+        let x = KcBuild::felt_ext(&mut b, x);
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        let mut p = Ports::<LfmBuilder>::new();
+        p.ext_run(&[x]);
+        let _ = b.piece(&key(), &p, |b, _| OutExt(b.emul(x, x)));
+        let lib = b.take_pieces().unwrap();
+        assert_eq!(lib.sizes(), (1, 0));
+        assert!(
+            lib.refusals.keys().any(|(_, r)| *r == "an open pool"),
+            "{:?}",
+            lib.refusals
+        );
+        // A closed pool with release constant 7 at address 1 (after zero), read by the body.
+        let rel = |v: u64| {
+            let mut b = LfmBuilder::new().with_uniform_literals(true);
+            let z = FE::from(0u64);
+            b.intern_release(&[[z; 4], [FE::from(v), z, z, z]]);
+            b.close_pool();
+            let _ = b.seal();
+            let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
+            let x = KcBuild::felt_ext(&mut b, x);
+            (b, x)
+        };
+        let body = |b: &mut LfmBuilder, x: Ext| -> Ext {
+            let mut p = Ports::<LfmBuilder>::new();
+            p.ext_run(&[x]);
+            let OutExt(e) = b.piece(&key(), &p, |b, _| {
+                let c = KcBuild::ext_const_use(b, ConstUse::Pool(FEE::from(7u64)));
+                OutExt(b.emul(c, x))
+            });
+            e
+        };
+        let (mut b, x) = rel(7);
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        body(&mut b, x);
+        let mut lib = b.take_pieces().unwrap();
+        assert_eq!(lib.sizes(), (1, 1), "{:?}", lib.refusals);
+        lib.mode = PieceMode::Replay;
+        // The same release: replayed.
+        b.set_pieces(Some(lib));
+        stripped(|| body(&mut b, x));
+        let mut lib = b.take_pieces().unwrap();
+        assert_eq!((lib.stats.replayed, lib.stats.stale), (1, 0));
+        // Another release word at that address: declined, the body runs.
+        let (mut b2, x2) = rel(8);
+        lib.stats = Default::default();
+        b2.set_pieces(Some(lib));
+        stripped(|| body(&mut b2, x2));
+        let lib = b2.take_pieces().unwrap();
+        assert_eq!(
+            (lib.stats.replayed, lib.stats.stale, lib.stats.misses),
+            (0, 1, 1)
+        );
+    }
+
+    /// Piece review F3: a library is taken only under the modes it was recorded under (another
+    /// builder mode runs the body), and a call inside an admitted K / C body (code rows set) runs
+    /// its body.
+    #[test]
+    fn pieces_run_their_body_under_other_modes_and_code_rows() {
+        let (mut b, x, y, _) = setup();
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        call(&mut b, x, y, None, false);
+        let mut lib = b.take_pieces().unwrap();
+        assert_eq!(lib.sizes(), (1, 1));
+        lib.mode = PieceMode::Replay;
+        // A lean builder: other modes.
+        let mut b2 = LfmBuilder::new()
+            .with_b3_lean(true)
+            .with_uniform_literals(true);
+        b2.close_pool();
+        let x2 = KcBuild::felt_lit(&mut b2, FE::from(3u64));
+        let y2 = KcBuild::felt_lit(&mut b2, FE::from(5u64));
+        let (x2, y2) = (
+            KcBuild::felt_ext(&mut b2, x2),
+            KcBuild::felt_ext(&mut b2, y2),
+        );
+        b2.set_pieces(Some(lib));
+        stripped(|| call(&mut b2, x2, y2, None, false));
+        let mut lib = b2.take_pieces().unwrap();
+        assert_eq!((lib.stats.replayed, lib.stats.other_modes), (0, 1));
+        // Code rows set: the body runs, the library is not consulted.
+        b.set_kc_codes(Some(&[]));
+        lib.stats = Default::default();
+        b.set_pieces(Some(lib));
+        stripped(|| call(&mut b, x, y, None, false));
+        b.set_kc_codes(None);
+        let lib = b.take_pieces().unwrap();
+        assert_eq!((lib.stats.calls, lib.stats.replayed), (0, 0));
+    }
+
+    /// Piece review F4: the release form round-trips (a replay from the parsed library matches
+    /// the recording), its parser is strict (each corruption refused by name), and a builder
+    /// under other modes is refused the library.
+    #[test]
+    fn the_release_library_round_trips_and_parses_strictly() {
+        use super::{CutCall, KeyRef, PieceRelease, key_digest};
+        let (mut b, x, y, _) = setup();
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        let n0 = b.next_addr();
+        let e = call(&mut b, x, y, None, false);
+        let off = e.0.0 - n0;
+        let lib = b.take_pieces().unwrap();
+        let (words, _) = lib.map.values().flatten().next().unwrap();
+        let d = key_digest(b"piece_test", words);
+        let hint = [7u8; 32];
+        let mut cuts = std::collections::BTreeMap::new();
+        cuts.insert(
+            "g".to_string(),
+            vec![
+                CutCall {
+                    lo: 0,
+                    hi: 2,
+                    key: KeyRef::Piece(d),
+                },
+                CutCall {
+                    lo: 3,
+                    hi: 4,
+                    key: KeyRef::Hint(hint),
+                },
+            ],
+        );
+        let bytes = lib.release_bytes(3, &[hint], &cuts);
+        let rel = PieceRelease::parse(&bytes).unwrap();
+        assert_eq!(rel.sizes(), (1, 1, 1));
+        assert!(rel.template(words).is_some() && rel.has_hint(&hint));
+        assert_eq!(rel.cut_for("g").unwrap(), &cuts["g"][..]);
+        assert!(rel.cut_for("h").is_none());
+        // A replay from the parsed library.
+        let lib2 = rel.library_for(&b).unwrap();
+        assert!(lib2.marks);
+        b.set_pieces(Some(lib2));
+        let n2 = b.next_addr();
+        let (e2, _) = stripped(|| call(&mut b, x, y, None, false));
+        assert_eq!(b.take_pieces().unwrap().stats.replayed, 1);
+        assert_eq!(e2.0.0 - n2, off);
+        // Strict: version, trailing bytes, a template byte, a cut naming a missing key.
+        let refused = |t: &[u8], what: &str| {
+            let e = PieceRelease::parse(t).err().expect("refused");
+            assert!(e.contains(what), "{e}");
+        };
+        let mut t = bytes.clone();
+        t[0] = 2;
+        refused(&t, "another version");
+        let mut t = bytes.clone();
+        t.push(0);
+        refused(&t, "trailing bytes");
+        let mut t = bytes.clone();
+        t[1] = 1;
+        refused(&t, "a mode out of range");
+        // The template's digest (after version, modes and the count).
+        let mut t = bytes.clone();
+        t[10] ^= 1;
+        refused(&t, "digest");
+        let mut bad = cuts.clone();
+        bad.get_mut("g").unwrap()[0].key = KeyRef::Piece([1; 32]);
+        refused(&lib.release_bytes(3, &[hint], &bad), "lacks");
+        let mut bad = cuts.clone();
+        bad.get_mut("g").unwrap()[1].lo = 1;
+        refused(&lib.release_bytes(3, &[hint], &bad), "overlapping");
+        // Another builder mode: refused.
+        let lean = {
+            let mut b = LfmBuilder::new()
+                .with_b3_lean(true)
+                .with_uniform_literals(true);
+            b.close_pool();
+            b
+        };
+        assert!(rel.library_for(&lean).is_err());
     }
 }

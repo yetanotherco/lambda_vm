@@ -15,7 +15,12 @@
 //! the classifier takes it; a (c) digest is the key's, and its record is what this build's K / C
 //! body emitted for that key at release: the group's structural stream digest, address count, bus
 //! outputs and its literal lanes as recipes (a constant, or the commit label's / the fork index's
-//! bytes placed and the group's affine lane, each from the plan's own functions).
+//! bytes placed and the group's affine lane, each from the plan's own functions). Then (format
+//! version 3) section (d), the piece library (piece review F4): a u32 length and that many bytes,
+//! empty when the release has none; else the release form of
+//! [`super::builder::kc_piece::PieceRelease`] (its modes, level 1's order, the replayable
+//! templates by key digest, the hint keys, each F / W / P group's frozen call cut), parsed
+//! strictly. Pinned with the rest of the file by the version-7 key's bit 4.
 //!
 //! The loader ([`KcBundle::parse`]) refuses by name: another magic, version or domain, another
 //! source digest, a truncated or overlong file, a section out of order or with a repeated digest,
@@ -47,7 +52,7 @@ type Entries<'a> = Vec<([u8; 32], &'a [u8])>;
 
 /// The bundle's magic and its format version.
 pub(crate) const KC_BUNDLE_MAGIC: &[u8; 8] = b"LVKCB1\0\0";
-pub(crate) const KC_BUNDLE_VERSION: u32 = 2;
+pub(crate) const KC_BUNDLE_VERSION: u32 = 3;
 
 /// The bundle file the verifier reads (pinned by the version-7 key).
 pub(crate) const KC_BUNDLE_ENV: &str = "LAMBDA_DESIGNB_KC_BUNDLE";
@@ -95,6 +100,11 @@ pub(crate) struct KcBundle {
     pub(crate) rows: HashMap<[u8; 32], Arc<Vec<Option<u64>>>>,
     /// Section (c): each K / C key's record, by the key's digest.
     pub(crate) records: HashMap<[u8; 32], KcRecord>,
+    /// Section (d): the piece library (`None`: the release has none; every piece runs its body).
+    /// Decoded only by a build that takes pieces; another build keeps its length.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pub(crate) pieces: Option<super::builder::kc_piece::PieceRelease>,
+    pub(crate) pieces_len: usize,
     pub(crate) file_digest: [u8; 32],
 }
 
@@ -291,6 +301,7 @@ pub(crate) fn write_bundle(
     buses: &BTreeMap<[u8; 32], Vec<u8>>,
     rows: &BTreeMap<[u8; 32], Vec<u8>>,
     records: &BTreeMap<[u8; 32], Vec<u8>>,
+    pieces: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(KC_BUNDLE_MAGIC);
@@ -311,6 +322,9 @@ pub(crate) fn write_bundle(
             out.extend_from_slice(bytes);
         }
     }
+    let n = u32::try_from(pieces.len()).expect("the piece library's length fits");
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(pieces);
     out
 }
 
@@ -397,6 +411,8 @@ impl KcBundle {
         let bus_entries = section("bus decisions", true)?;
         let row_entries = section("fixed rows", true)?;
         let record_entries = section("records", false)?;
+        let pieces_len = r.u32("piece library length")? as usize;
+        let pieces_bytes = r.take(pieces_len, "piece library")?;
         if r.at != bytes.len() {
             return Err(format!(
                 "the K / C bundle has {} trailing bytes",
@@ -430,12 +446,23 @@ impl KcBundle {
             })?;
             records.insert(digest, rec);
         }
+        #[cfg(any(test, feature = "canon-tiers"))]
+        let pieces = if pieces_bytes.is_empty() {
+            None
+        } else {
+            Some(super::builder::kc_piece::PieceRelease::parse(pieces_bytes)?)
+        };
+        #[cfg(not(any(test, feature = "canon-tiers")))]
+        let _ = pieces_bytes;
         Ok(Self {
             ids,
             source,
             buses,
             rows,
             records,
+            #[cfg(any(test, feature = "canon-tiers"))]
+            pieces,
+            pieces_len,
             file_digest: *blake3::hash(bytes).as_bytes(),
         })
     }
@@ -443,6 +470,15 @@ impl KcBundle {
 
 pub(crate) fn hex(d: &[u8; 32]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The pinned bundle's piece library (section (d)): `None` when [`KC_BUNDLE_ENV`] is unset or the
+/// bundle carries none (every piece runs its body).
+#[cfg(any(test, feature = "canon-tiers"))]
+#[cfg_attr(not(test), allow(dead_code))] // the verifier's item path (lane I2) takes it
+pub(crate) fn release_pieces()
+-> Result<Option<&'static super::builder::kc_piece::PieceRelease>, String> {
+    Ok(release_bundle()?.and_then(|(_, b)| b.pieces.as_ref()))
 }
 
 /// The bundle [`KC_BUNDLE_ENV`] names, read and parsed once a process; `None` when unset.
@@ -459,10 +495,11 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
                     .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 eprintln!(
                     "DBV KC BUNDLE: {path}: {} bus decisions, {} fixed-row lists, {} records, \
-                     digest {}, {} bytes read and parsed in {:.2} ms",
+                     piece library {} bytes, digest {}, {} bytes read and parsed in {:.2} ms",
                     b.buses.len(),
                     b.rows.len(),
                     b.records.len(),
+                    b.pieces_len,
                     hex(&b.file_digest),
                     bytes.len(),
                     t0.elapsed().as_secs_f64() * 1e3
@@ -509,6 +546,22 @@ pub(crate) struct Collect {
     pub(crate) rows: BTreeMap<[u8; 32], Vec<u8>>,
     /// Each K / C key's record as the generation builds it, by the key's digest.
     pub(crate) records: BTreeMap<[u8; 32], GenRec>,
+    /// Section (d)'s release form, when the generation recorded a piece library
+    /// ([`set_collected_pieces`]); empty: none.
+    pub(crate) pieces: Vec<u8>,
+}
+
+/// Hands the generation section (d)'s bytes (a piece library's release form,
+/// [`super::builder::kc_piece::PieceLib::release_bytes`]).
+#[cfg_attr(not(test), allow(dead_code))] // the generation's piece recording takes it
+pub(crate) fn set_collected_pieces(bytes: Vec<u8>) -> Result<(), String> {
+    COLLECT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+        .ok_or("the K / C bundle collector is not on")?
+        .pieces = bytes;
+    Ok(())
 }
 
 /// The release generation's state of one K / C key's record. The key's first group derives it
@@ -771,7 +824,14 @@ pub(crate) fn collect_finish(ids: &ReleaseIds) -> Result<Vec<u8>, String> {
             ),
         }
     }
-    let bytes = write_bundle(ids, &KC_SOURCE_DIGEST, &c.buses, &c.rows, &records);
+    let bytes = write_bundle(
+        ids,
+        &KC_SOURCE_DIGEST,
+        &c.buses,
+        &c.rows,
+        &records,
+        &c.pieces,
+    );
     // The generation's own output passes the loader.
     KcBundle::parse(&bytes)?;
     Ok(bytes)
@@ -813,8 +873,13 @@ mod tests {
     fn kc_bundle_round_trip_and_refusals() {
         let (ids, buses, rows) = sample();
         let records = sample_records();
-        let bytes = write_bundle(&ids, &KC_SOURCE_DIGEST, &buses, &rows, &records);
+        let bytes = write_bundle(&ids, &KC_SOURCE_DIGEST, &buses, &rows, &records, &[]);
         let b = KcBundle::parse(&bytes).expect("the bundle parses");
+        assert!(b.pieces.is_none() && b.pieces_len == 0);
+        // Section (d) is parsed strictly by the piece library's parser.
+        let t = write_bundle(&ids, &KC_SOURCE_DIGEST, &buses, &rows, &records, &[9]);
+        let e = KcBundle::parse(&t).err().expect("refused");
+        assert!(e.contains("the piece library"), "{e}");
         assert_eq!(b.ids, ids);
         assert_eq!(b.buses.len(), buses.len());
         assert_eq!(b.rows.len(), rows.len());
@@ -830,20 +895,29 @@ mod tests {
         };
         // A tampered byte in the last fixed-rows entry's body (no records after it): its digest no
         // longer holds.
-        let mut t = write_bundle(&ids, &KC_SOURCE_DIGEST, &buses, &rows, &BTreeMap::new());
-        // Its last byte before the records' count (four bytes, zero).
-        let at = t.len() - 5;
+        let mut t = write_bundle(
+            &ids,
+            &KC_SOURCE_DIGEST,
+            &buses,
+            &rows,
+            &BTreeMap::new(),
+            &[],
+        );
+        // Its last byte before the records' count and the piece library's length (four bytes
+        // each, zero).
+        let at = t.len() - 9;
         t[at] ^= 1;
         assert!(refused(&t, "tampered").contains("is not its digest"));
         // A record is keyed by its key's digest, not its bytes': a tampered record that still
         // decodes parses, and the file digest (the version-7 key's pin) is what refuses it.
         let mut t = bytes.clone();
-        *t.last_mut().unwrap() ^= 1;
+        let at = t.len() - 5;
+        t[at] ^= 1;
         let tb = KcBundle::parse(&t).expect("a record's component 0 -> 1 still decodes");
         assert_ne!(tb.file_digest, b.file_digest);
         assert_ne!(tb.records[&[7; 32]], b.records[&[7; 32]]);
         // Another build's source digest.
-        let other = write_bundle(&ids, &[9; 32], &buses, &rows, &records);
+        let other = write_bundle(&ids, &[9; 32], &buses, &rows, &records, &[]);
         assert!(refused(&other, "source").contains("another build"));
         // Another domain.
         let mut t = bytes.clone();
@@ -890,13 +964,13 @@ mod tests {
         let junk = vec![1u8, 0, 0, 0, 0, 0, 0, 0];
         let mut bad = buses.clone();
         bad.insert(entry_digest(&junk), junk);
-        let t = write_bundle(&ids, &KC_SOURCE_DIGEST, &bad, &rows, &records);
+        let t = write_bundle(&ids, &KC_SOURCE_DIGEST, &bad, &rows, &records, &[]);
         assert!(refused(&t, "undecodable").contains("does not decode"));
         // A record that does not decode (one byte cut), and records out of order.
         let mut bad = records.clone();
         let (d, v) = bad.iter().next().map(|(d, v)| (*d, v.clone())).unwrap();
         bad.insert(d, v[..v.len() - 1].to_vec());
-        let t = write_bundle(&ids, &KC_SOURCE_DIGEST, &buses, &rows, &bad);
+        let t = write_bundle(&ids, &KC_SOURCE_DIGEST, &buses, &rows, &bad, &[]);
         assert!(refused(&t, "record undecodable").contains("record does not decode"));
         let mut tail = bytes.clone();
         let last = tail.len() - 1;
