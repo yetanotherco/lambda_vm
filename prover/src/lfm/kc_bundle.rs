@@ -1575,6 +1575,46 @@ mod tests {
             of,
             vec![("lfm/designb_host/verify.rs".into(), "walk_schedule".into())]
         );
+        // ... and `walk_schedule` makes a bundle-carrying mode only with the verify entry's pin
+        // (`KcPin`, made by `check_kc_pin` alone, whose callers are the two verify entries
+        // above), which the entry passes down (`verify_levels_with_points` / the range check ->
+        // `keyed_shape` -> `level1_schedule` -> `walk_schedule`). The lean_plan example's key
+        // rows diagnostic walks without one, so it never replays, whatever a verify earlier in
+        // the same process pinned.
+        let made = sites(concat!("KcPin", "(())"), concat!("struct ", "KcPin"));
+        assert_eq!(
+            made,
+            vec![("lfm/designb_host/verify.rs".into(), "check_kc_pin".into())]
+        );
+        let callers = |f: &str| sites(&format!("{f}("), &format!("fn {f}"));
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+        };
+        assert_eq!(
+            callers("walk_schedule"),
+            pairs(&[("lfm/designb_host/verify.rs", "level1_schedule")])
+        );
+        assert_eq!(
+            callers("level1_schedule"),
+            pairs(&[
+                ("lfm/lean_plan.rs", "compare_key_rows"),
+                ("lfm/levels.rs", "keyed_shape"),
+            ])
+        );
+        assert_eq!(
+            callers("keyed_shape"),
+            pairs(&[
+                ("lfm/cluster_levels.rs", "check_range_compression"),
+                ("lfm/levels.rs", "level1_shape"),
+            ])
+        );
+        // The diagnostic's walk passes no pin.
+        let lp = std::fs::read_to_string(root.join("lfm/lean_plan.rs")).unwrap();
+        let at = lp.find(concat!("level1_schedule", "(")).unwrap();
+        assert!(
+            lp[at..at + lp[at..].find(')').unwrap()].ends_with(", None"),
+            "the lean_plan walk must pass no K / C pin"
+        );
         for v in [concat!("Self", "::Replay("), concat!("Self", "::Shadow(")] {
             let made = sites(v, concat!("fn ", "x"));
             assert!(!made.is_empty());

@@ -158,9 +158,10 @@ fn rom_pin_holds(path: &str, digest: &[u8; 32], pin: Option<[u8; 32]>) -> Result
 /// bundle whose parsed bytes are not the pinned ones, or one made for another release (its ELF,
 /// ROM or macros ids against the key's own pins) is refused by name. Accepted, the walk runs its
 /// K / C replay ([`super::sched2::KcWalk`]). Without the walk (no `canon-tiers`) nothing is read.
+/// Returns the [`KcPin`] the entry passes down to its walk ([`level1_schedule`]).
 pub(crate) fn check_kc_pin(
     key: Option<&super::super::verifier_key::VerifierKey>,
-) -> Result<(), String> {
+) -> Result<KcPin, String> {
     #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
     {
         use super::super::kc_bundle::{KC_BUNDLE_ENV, KC_PINNED, hex, release_bundle};
@@ -212,8 +213,16 @@ pub(crate) fn check_kc_pin(
     }
     #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
     let _ = key;
-    Ok(())
+    Ok(KcPin(()))
 }
+
+/// ★ A verify entry checked its key's K / C pin ([`check_kc_pin`], called by the two verify
+/// entries alone): the one way a walk gets a K / C mode (review R-KCREPLAY-RO C2). The field is
+/// private, so only this module makes one; the entry passes it down to its walk
+/// ([`level1_schedule`]). A walk without it (a diagnostic: the lean_plan example's key rows) runs
+/// with no bundle, whatever a verify earlier in the same process pinned.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KcPin(());
 
 /// The release key's level-1 part: every body by its template id.
 pub(crate) struct ReleaseKey {
@@ -905,19 +914,22 @@ impl EntrySchedule {
 /// ★ THE schedule source of the verifier: program `of` of `plan` (the closed block, or a
 /// two-card range leaf) by the walk ([`walk_schedule`]: under `canon-tiers`, where the walk is
 /// built), else by the stand-in (the program emitted and cut by the prover's own leaf cut, each
-/// leaf's template derived). A template the key lacks is refused by name either way.
+/// leaf's template derived). A template the key lacks is refused by name either way. `kc` is the
+/// verify entry's [`KcPin`] (none: a walk with no K / C bundle).
 pub(crate) fn level1_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
     of: super::super::whir_block::PartsOf,
     key: &ReleaseKey,
+    kc: Option<KcPin>,
 ) -> Result<EntrySchedule, String> {
     #[cfg(feature = "canon-tiers")]
     {
-        walk_schedule(plan, of, key)
+        walk_schedule(plan, of, key, kc)
     }
     #[cfg(not(feature = "canon-tiers"))]
     {
         use super::super::whir_block::PartsOf;
+        let _ = kc;
         let (leaves, units) = match of {
             PartsOf::Closed => standin_schedule(plan, key)?,
             PartsOf::Leaf(leaf) => {
@@ -1084,6 +1096,7 @@ fn walk_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
     of: super::super::whir_block::PartsOf,
     key: &ReleaseKey,
+    pin: Option<KcPin>,
 ) -> Result<EntrySchedule, String> {
     use super::sched2;
     static STATE: OnceLock<Result<WalkState, String>> = OnceLock::new();
@@ -1150,16 +1163,23 @@ fn walk_schedule(
     // The release shape table of the plan's ELF, the plan's own (kept a process, by ELF).
     let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     // ★ The K / C replay (review R-KCREPLAY-RO C2): the walk's context carries the bundle the
-    // verifier key pinned ([`super::super::kc_bundle::pinned_bundle`]); this is the one place a
-    // walk gets one. Replay is the default; the release gate's shadow arm, set in code
-    // ([`super::super::kc_release::kc_release_gate`]), compares it with capture instead.
+    // verifier key pinned ([`super::super::kc_bundle::pinned_bundle`]) only when the verify entry
+    // passed its [`KcPin`] down; this is the one place a walk gets one. Replay is the default;
+    // the release gate's shadow arm, set in code ([`super::super::kc_release::kc_release_gate`]),
+    // compares it with capture instead. No pin (a diagnostic walk): no bundle.
     #[cfg(feature = "parallel")]
-    let kc = sched2::KcWalk::of(
-        super::super::kc_bundle::pinned_bundle(),
-        super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst),
-    );
+    let kc = match pin {
+        Some(_) => sched2::KcWalk::of(
+            super::super::kc_bundle::pinned_bundle(),
+            super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst),
+        ),
+        None => sched2::KcWalk::Off,
+    };
     #[cfg(not(feature = "parallel"))]
-    let kc = sched2::KcWalk::Off;
+    let kc = {
+        let _ = pin;
+        sched2::KcWalk::Off
+    };
     // The pinned K / C bundle was made for this release shape table.
     #[cfg(feature = "parallel")]
     if let Some(b) = kc.bundle()

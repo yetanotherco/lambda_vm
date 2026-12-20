@@ -4324,8 +4324,13 @@ pub(super) fn verify_blake3_block_compression_using(
         #[cfg(not(feature = "blake2b-320"))]
         super::designb_host::verify::check_rom_pin(key.verifier_key())?;
         // The K / C bundle likewise (a version-7 key; the walk's shadow mode).
+        // Its pin travels down to the walk (`level1_schedule`): review R-KCREPLAY-RO C2.
         #[cfg(not(feature = "blake2b-320"))]
-        super::designb_host::verify::check_kc_pin(key.verifier_key())?;
+        let kc = Some(super::designb_host::verify::check_kc_pin(
+            key.verifier_key(),
+        )?);
+        #[cfg(feature = "blake2b-320")]
+        let kc = None;
         // Design B change U: the tier file likewise.
         super::designb_tier::check_tiers_pin(key.verifier_key())?;
         // Design B with the release key: the plan's lean parts and the walk read the release
@@ -4356,6 +4361,7 @@ pub(super) fn verify_blake3_block_compression_using(
             LastProof::Tight(body),
             &points,
             true,
+            kc,
         );
         lap.take();
         if verdict.is_ok() {
@@ -4798,6 +4804,7 @@ pub(crate) fn verify_levels_with_digests(
         LastProof::Legacy(last),
         points,
         false,
+        None,
     )
 }
 
@@ -4818,6 +4825,7 @@ fn verify_levels_with_points(
     last: LastProof<'_>,
     points: &[&[Vec<crate::tables::types::FEE>]],
     grouped: bool,
+    kc: Option<super::designb_host::verify::KcPin>,
 ) -> Result<(), String> {
     check_stop(stop)?;
     let top = plan.top_layout().total();
@@ -4855,7 +4863,7 @@ fn verify_levels_with_points(
     // Design B with the release key: level 1's schedule first (the walk), its shape from the
     // schedule's rows by chip ([`keyed_shape`]); else from the count pass ([`shape_in_pieces`]).
     let key = level1_key(last)?;
-    let shape = level1_shape(plan, key, level, points[0], grouped, &mut lap)?;
+    let shape = level1_shape(plan, key, level, points[0], grouped, &mut lap, kc)?;
     // Levels 2 on read level 1's shape and identity alone, never its
     // columns: they are derived beside level 1's fold pass (tests: after
     // it, on this thread, which holds a test's faults).
@@ -5422,10 +5430,13 @@ fn level1_shape<'a>(
     points: &'a [Vec<crate::tables::types::FEE>],
     grouped: bool,
     lap: &mut Lap,
+    kc: Option<super::designb_host::verify::KcPin>,
 ) -> Result<Level1Shape<'a>, String> {
+    #[cfg(feature = "blake2b-320")]
+    let _ = kc;
     match key {
         #[cfg(not(feature = "blake2b-320"))]
-        Some(key) => keyed_shape(plan, key, level, points, grouped, lap)
+        Some(key) => keyed_shape(plan, key, level, points, grouped, lap, kc)
             .map(|shape| Level1Shape::Keyed(Box::new(shape))),
         #[cfg(feature = "blake2b-320")]
         Some(never) => match never {},
@@ -5443,6 +5454,7 @@ pub(crate) fn keyed_shape<'a>(
     points: &'a [Vec<crate::tables::types::FEE>],
     grouped: bool,
     lap: &mut Lap,
+    kc: Option<super::designb_host::verify::KcPin>,
 ) -> Result<KeyedShape<'a>, String> {
     let PiecesLevel {
         of,
@@ -5452,7 +5464,7 @@ pub(crate) fn keyed_shape<'a>(
         bound,
     } = level;
     let t = std::time::Instant::now();
-    let sched = super::designb_host::verify::level1_schedule(plan, of, key)?;
+    let sched = super::designb_host::verify::level1_schedule(plan, of, key, kc)?;
     let sched_s = t.elapsed().as_secs_f64();
     lap.stamp(&format!("{name} key: schedule"));
     let totals = sched.totals(key)?;

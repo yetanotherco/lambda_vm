@@ -1635,7 +1635,9 @@ pub fn compare_key_rows(
     drop(today);
     let lean = derive(PreparedRootsFrom::VerifierLean(KeyMode::Strict(key), table))?;
     let t = Instant::now();
-    let sched = super::super::designb_host::verify::level1_schedule(&lean, PartsOf::Closed, rom)?;
+    // A diagnostic walk: no verify entry's K / C pin, so no bundle (review R-KCREPLAY-RO C2).
+    let sched =
+        super::super::designb_host::verify::level1_schedule(&lean, PartsOf::Closed, rom, None)?;
     let walk = sched.totals(rom)?;
     let walk_s = t.elapsed().as_secs_f64();
     Ok((pieces.totals.to_vec(), walk.to_vec(), count_s, walk_s))
