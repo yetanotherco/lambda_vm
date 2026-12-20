@@ -1583,6 +1583,53 @@ fn classes_diff(
 /// the route-2 leaf (none), the statement's identity and the local lookups (buses, digests, class
 /// splits with their constants). Not the group costs: the lean plan derives none.
 pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan) -> Vec<String> {
+    // Every field by name: a new one does not compile here until it is compared below or joins
+    // the second list, the fields that may differ.
+    let WhirBlockPlan {
+        frame,
+        statement_calls: _,
+        greedy_lean_tail: _,
+        cap_mux: _,
+        public_output: _,
+        groups: _,
+        prepared: _,
+        stack_v2: _,
+        partition: _,
+        commit_labels: _,
+        leaf_query: _,
+        id: _,
+        local: _,
+        ladder_caps: _,
+        route2_leaf: _,
+        // Not compared: the root cache's bookkeeping, and the costs and measured rows, which the
+        // lean plan leaves at zero and one leaf's partition does not read.
+        pending_roots: _,
+        recent_roots: _,
+        costs: _,
+        cost_parts: _,
+        loads: _,
+        front: _,
+        #[cfg(test)]
+            interned_literals_for_test: _,
+    } = today;
+    let crate::block_whir::BlockFrame {
+        tag: _,
+        shapes: _,
+        config: _,
+        order: _,
+        sizes: _,
+        stack_layouts: _,
+        domains: _,
+        local_base: _,
+        proof_options: _,
+        split: _,
+        // Not compared: both plans build them by the one `block_frame_laps` from the statement and
+        // the ELF. What the plans read of the AIRs is in the shapes and the local lookups below.
+        decoded: _,
+        page_configs: _,
+        page_tables: _,
+        airs: _,
+    } = frame;
     let mut diffs = Vec::new();
     let mut check = |name: &str, same: bool| {
         if !same {
@@ -1590,6 +1637,19 @@ pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan
         }
     };
     let (f, l) = (&today.frame, &lean.frame);
+    check("tag", f.tag == l.tag);
+    check(
+        "chain config",
+        format!("{:?}", f.config) == format!("{:?}", l.config),
+    );
+    check(
+        "proof options",
+        format!("{:?}", f.proof_options) == format!("{:?}", l.proof_options),
+    );
+    check(
+        "pair split",
+        format!("{:?}", f.split) == format!("{:?}", l.split),
+    );
     check("order", f.order == l.order);
     check("sizes", f.sizes == l.sizes);
     check("shapes", f.shapes == l.shapes);
@@ -3006,7 +3066,7 @@ mod tests {
     }
 
     use crate::block_whir::slot_plan;
-    use crate::lfm::cluster_levels::{LeafMap, cluster_plan_from};
+    use crate::lfm::cluster_levels::{LeafMap, cluster_plan_from, range_leaf_source};
     use crate::lfm::designb_host::tests::{Spec, spec_statement, two_card_map};
     use crate::lfm::route2_front::FRONT_OUTPUT_LEN;
 
@@ -3079,6 +3139,140 @@ mod tests {
         let plan = cluster_plan_from(ELF.into(), &opts, &format, st.view(), roots, map);
         let _ = take_plan_split();
         plan
+    }
+
+    /// One-card and two-card statements with their leaf maps.
+    fn cases() -> Vec<(&'static str, OwnedBlockStatement, Option<LeafMap>)> {
+        let [a, b] = two_statements();
+        let map = |st: &OwnedBlockStatement| two_card_map(st.groups.len()).expect("a leaf map");
+        let (ma, mb) = (map(&a), map(&b));
+        vec![
+            ("one card", a.clone(), None),
+            ("one card, another block", b.clone(), None),
+            ("two cards", a, Some(ma)),
+            ("two cards, another block", b, Some(mb)),
+        ]
+    }
+
+    /// ★ The plan read off the release table is the full plan, field by field
+    /// ([`compare_verifier_plans`]), on one card and under a two-card leaf map, and every
+    /// statement fault gets the same verdict from both, with the same reason.
+    #[test]
+    fn the_lean_plan_is_the_full_plan_on_one_card_and_on_two() {
+        let (mut same, mut refused) = (0, 0);
+        let mut check = |name: &str, st: &OwnedBlockStatement, map: Option<&LeafMap>| match (
+            plan_of(st, map, false),
+            plan_of(st, map, true),
+        ) {
+            (Ok(full), Ok(lean)) => {
+                let diffs = compare_verifier_plans(&full, &lean);
+                assert!(diffs.is_empty(), "{name}: {diffs:?}");
+                same += 1;
+                Some(full)
+            }
+            (Err(full), Err(lean)) => {
+                assert_eq!(full, lean, "{name}");
+                refused += 1;
+                None
+            }
+            (full, lean) => panic!(
+                "{name}: full {:?}, lean {:?}",
+                full.map(drop),
+                lean.map(drop)
+            ),
+        };
+        let cases = cases();
+        let plans: Vec<WhirBlockPlan> = cases
+            .iter()
+            .map(|(name, st, map)| check(name, st, map.as_ref()).expect(name))
+            .collect();
+        for (name, st, map) in [&cases[0], &cases[2]] {
+            for (fault, st) in faults(st) {
+                let map = match map {
+                    Some(_) => two_card_map(st.groups.len()).ok(),
+                    None => None,
+                };
+                check(&format!("{name}, {fault}"), &st, map.as_ref());
+            }
+        }
+        assert!(same >= 4 && refused > 0, "{same} equal, {refused} refused");
+        // The compare sees another block's plan, and the same block's on two cards.
+        assert!(!compare_verifier_plans(&plans[0], &plans[1]).is_empty());
+        assert!(!compare_verifier_plans(&plans[0], &plans[2]).is_empty());
+    }
+
+    /// ★ Over two blocks that differ in every per-block input, each table's own AIR is its release
+    /// entry (its layout and its bus, built from each), and no kind outside [`R2_INSTANCE_KINDS`]
+    /// has interactions that move with the block: a new per-block constant fails here until its
+    /// kind joins the list. Every listed kind does carry one.
+    #[test]
+    fn the_kinds_that_move_with_the_block_are_the_instance_kinds() {
+        let table = release_table(ELF).expect("the release table");
+        let (format, opts) = base();
+        let parsed = executor::elf::Elf::load(ELF).expect("the ELF loads");
+        let tag = crate::block_whir::block_format_tag(&format);
+        let decoded = crate::tables::decode::decoded_for_verifier(ELF, &parsed, &tag)
+            .expect("the ELF decodes");
+        let kinds = canonical_kind_airs(ELF.into(), &decoded, &opts, &format).expect("the kinds");
+        type Kinds = std::collections::BTreeSet<String>;
+        let [a, mut b] = two_statements();
+        b.public_output.truncate(64);
+        let (mut moved, mut seen) = (Kinds::new(), Kinds::new());
+        let mut compared = 0;
+        for st in [a, b] {
+            let frame = frame_of(&st).expect("the frame");
+            let refs = frame.airs.air_refs();
+            table
+                .check_airs(&refs, &frame.shapes)
+                .expect("the release's");
+            r2_check_kind_airs(&frame, &kinds).expect("each kind's canonical AIR");
+            for (t, air) in refs.iter().enumerate() {
+                let kind = slot_plan::kind_of(air.name());
+                let (w, h) = frame.shapes[t];
+                assert!(table.holds(&kind, w, h), "{kind} at {h}: no entry");
+                let own = Shapes::build(&refs, &frame.shapes, &[t]).expect("the table's own");
+                let held = table.shapes_for(&refs, &frame.shapes, &[t]).expect("held");
+                // The bus the plan and the walk read, then the layout: its factors and constraint
+                // program, and the interactions it carries (an instance kind's hold the release's
+                // constants there, which no reader of the plan takes).
+                assert!(
+                    format!("{:?}", own.buses) == format!("{:?}", held.buses),
+                    "{} at {h}: the release table gives another bus",
+                    air.name()
+                );
+                let (o, l) = (own.layouts[0].statement(), held.layouts[0].statement());
+                assert!(
+                    o.slot_of == l.slot_of && format!("{:?}", o.shape) == format!("{:?}", l.shape),
+                    "{} at {h}: the release table gives another layout",
+                    air.name()
+                );
+                assert_eq!(own.layouts[0].num_vars(), held.layouts[0].num_vars());
+                assert!(same_but_constants(o.interactions, l.interactions));
+                if o.interactions != l.interactions {
+                    moved.insert(kind.clone());
+                }
+                seen.insert(kind);
+                compared += 1;
+            }
+        }
+        // Every listed kind is in the blocks, and all but PAGE_W move there: the ELF's one data page
+        // is at base 0, its release entry's.
+        let listed: Kinds = R2_INSTANCE_KINDS.iter().map(|k| k.to_string()).collect();
+        assert!(listed.is_subset(&seen), "{seen:?}");
+        let mut want = listed;
+        want.remove("PAGE_W");
+        assert_eq!(moved, want, "over {compared} tables");
+        // Each listed kind's interactions move with its own parameter.
+        let d10 = d10_bodies(&opts).expect("the instance kinds' bodies");
+        for kind in R2_INSTANCE_KINDS {
+            let (at_0, at_1) = match kind {
+                "CPU" => (&d10.cpu[0], &d10.cpu[1]),
+                "REGISTER" => (&d10.register[0], &d10.register[1]),
+                _ => (&d10.pages[kind][0], &d10.pages[kind][1]),
+            };
+            let moves = at_0.bus_interactions() != at_1.bus_interactions();
+            assert!(moves, "{kind} carries no per-block constant");
+        }
     }
 
     /// ★ An ordinary kind whose interactions carry a per-block constant (LOCAL_BYTES, one received
@@ -3170,6 +3364,108 @@ mod tests {
                 e == want || (what == "block format" && e.starts_with("statement: ")),
                 "{e}"
             );
+        }
+    }
+
+    /// ★ Governance from the release records gives the AIR frame's verdict: the same caps, or a
+    /// refusal by the same rule, over two blocks, every statement fault, and each class's ladder
+    /// cap set at the block's tallest bin (governed) and one step under it (refused by rule 4).
+    #[test]
+    fn lean_governance_is_the_frames_over_the_faults_and_at_the_cap_edges() {
+        use crate::lfm::route2_counts::{CAP_OVERRIDE, cap_of, counted_bins};
+        let table = release_table(ELF).expect("the release table");
+        let (format, opts) = base();
+        let rule = |e: &str| R2_GOV_RULES.iter().position(|r| e.starts_with(r));
+        // `Ok`: the caps; `Err`: the rule that refused (both sides').
+        let both = |name: &str, st: &OwnedBlockStatement, frame: &BlockFrame| {
+            let s = st.view();
+            let full = r2_governs_in(R2GovMode::Ladders, ELF.into(), frame, &s, &format, &opts);
+            let lean = lean_governs(table, &s, &format);
+            match (full, lean) {
+                (Ok(f), Ok(l)) => {
+                    assert_eq!(f.ladder_caps, l.ladder_caps, "{name}");
+                    Ok(())
+                }
+                (Err(f), Err(l)) => {
+                    assert!(
+                        rule(&f).is_some() && rule(&f) == rule(&l),
+                        "{name}: {f} / {l}"
+                    );
+                    Err(rule(&f))
+                }
+                (f, l) => panic!("{name}: full {:?}, lean {:?}", f.map(drop), l.map(drop)),
+            }
+        };
+        let (mut honest, mut governed, mut refused, mut edges) = (0, 0, 0, 0);
+        let gov = [8, 10].map(|h| {
+            let mut st = spec_statement(ELF, &Spec::Gov { h }).expect("a statement");
+            st.public_output = vec![0; FRONT_OUTPUT_LEN];
+            in_the_provers_order(st)
+        });
+        for st in two_statements().into_iter().chain(gov) {
+            let frame = frame_of(&st).expect("the frame");
+            let taken = both("no fault", &st, &frame).is_ok();
+            honest += usize::from(taken);
+            for (fault, st) in faults(&st) {
+                // A statement the frame refuses never reaches governance.
+                let Ok(frame) = frame_of(&st) else { continue };
+                match both(fault, &st, &frame) {
+                    Ok(()) => governed += 1,
+                    Err(_) => refused += 1,
+                }
+            }
+            if !taken {
+                continue;
+            }
+            let bins = counted_bins(&frame, &format).expect("the bins");
+            let classes: std::collections::BTreeSet<char> = bins.iter().map(|b| b.class).collect();
+            for class in classes.into_iter().filter(|&c| cap_of(c).is_some()) {
+                let steps = bins
+                    .iter()
+                    .filter(|b| b.class == class)
+                    .map(|b| b.steps.len());
+                let most = steps.max().expect("a bin");
+                let at = |cap: usize| {
+                    CAP_OVERRIDE.with(|c| c.set(Some((class, cap))));
+                    let got = both(&format!("class {class}, cap {cap}"), &st, &frame);
+                    CAP_OVERRIDE.with(|c| c.set(None));
+                    got
+                };
+                assert_eq!(at(most), Ok(()), "class {class}: {most} steps at its cap");
+                assert_eq!(at(most - 1), Err(Some(4)), "class {class}: one step over");
+                edges += 1;
+            }
+        }
+        println!(
+            "governance: {honest} of 4 blocks governed; faults {governed} governed, {refused} \
+             refused; {edges} cap edges"
+        );
+        assert!(honest > 0 && refused > 0 && edges > 0);
+    }
+
+    /// ★ Level 1's program from the release table's plan and shapes is the full derivation's,
+    /// instruction by instruction: one card's, and each range leaf's of two cards.
+    #[test]
+    #[ignore = "emits level 1 of four statements twice; box only"]
+    fn the_lean_plan_emits_the_full_plans_level_1() {
+        let table = release_table(ELF).expect("the release table");
+        for (name, st, map) in cases() {
+            let programs = |lean: bool| -> Vec<Vec<crate::lfm::instr::Instr>> {
+                let plan = plan_of(&st, map.as_ref(), lean).expect(name);
+                s2::SHAPES.with(|s| s.set(lean.then_some(table)));
+                let made = match map {
+                    None => vec![plan.closed_block_source_marked().expect(name).0],
+                    Some(_) => (0..plan.partition().num_leaves())
+                        .map(|leaf| range_leaf_source(&plan, leaf).expect(name).0)
+                        .collect(),
+                };
+                s2::SHAPES.with(|s| s.set(None));
+                made
+            };
+            let (full, lean) = (programs(false), programs(true));
+            let sizes: Vec<usize> = full.iter().map(Vec::len).collect();
+            assert!(full == lean, "{name}: another program");
+            println!("LEAN PROGRAM {name}: {sizes:?} instructions, equal");
         }
     }
 }
