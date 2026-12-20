@@ -973,12 +973,15 @@ pub(crate) fn verifier_v3(
         .zip(&kc)
         .map(|(k, &is)| is.then(|| k.clone()))
         .collect();
+    let lib = super::kcclose::closed_lib()?.ok_or(
+        "layout v3 (one-card file version 23) pages each K / C group by its release macro's \
+         closed items: no release macros given: refused",
+    )?;
     let closed = super::kcclose::closed_of(&keys)?;
-    let lib = super::kcclose::closed_lib()?;
     let closed_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let rows_of = rom_rows(rom);
-    let mut v = l1_items_v3(&flats, &cuts, &closed, lib, Some(&kinds), &rows_of)?;
+    let mut v = l1_items_v3(&flats, &cuts, &closed, Some(lib), Some(&kinds), &rows_of)?;
     let items_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let checked = v.check_expansion(&flats)?;
