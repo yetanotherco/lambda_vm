@@ -225,6 +225,17 @@ impl PieceLib {
         (all, ok)
     }
 
+    /// The key digests ([`key_digest`]) of the replayable templates: the ones
+    /// [`Self::release_bytes`] writes.
+    pub(crate) fn replayable_digests(&self) -> std::collections::HashSet<[u8; 32]> {
+        self.map
+            .values()
+            .flatten()
+            .filter(|(_, t)| t.refuse.is_none() && t.checked)
+            .filter_map(|(k, _)| Some(key_digest(&key_label(k)?, k)))
+            .collect()
+    }
+
     /// The first index of each port address (`u32::MAX` for a first occurrence), by open
     /// addressing over this call's ports.
     fn first_of(&mut self, i: usize) -> u32 {
@@ -1471,6 +1482,7 @@ impl PieceRelease {
 
     /// A replay library over the pinned templates for one builder (level 1's order 3: the
     /// boundary marks). Refused when `b`'s modes are not the release's.
+    #[cfg_attr(not(test), allow(dead_code))] // the verifier's item path (lane I2) takes it
     pub(crate) fn library_for(&self, b: &LfmBuilder) -> Result<Box<PieceLib>, String> {
         let modes = PieceModes::of(b);
         if modes != self.modes {
@@ -1492,6 +1504,7 @@ impl PieceRelease {
     }
 
     /// The pinned template of one exact key, if any.
+    #[cfg_attr(not(test), allow(dead_code))] // the verifier's item path (lane I2) takes it
     pub(crate) fn template(&self, key: &[u64]) -> Option<&Template> {
         let label = key_label(key)?;
         self.template_by_digest(&key_digest(&label, key))
@@ -1503,6 +1516,7 @@ impl PieceRelease {
     }
 
     /// Whether a hint key is pinned.
+    #[cfg_attr(not(test), allow(dead_code))] // the verifier's item path (lane I2) takes it
     pub(crate) fn has_hint(&self, key: &[u8; 32]) -> bool {
         self.hints.binary_search(key).is_ok()
     }

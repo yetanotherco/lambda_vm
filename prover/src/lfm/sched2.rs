@@ -50,6 +50,10 @@ pub(crate) mod items;
 #[path = "sched2_pcut.rs"]
 pub(crate) mod pcut;
 
+/// The piece release's recording at release (the K / C bundle's census) and its cut check.
+#[path = "sched2_prec.rs"]
+pub(crate) mod prec;
+
 /// desc1t: feasibility harness for a compact level-1 descriptor (test only, `#[ignore]`d).
 #[cfg(test)]
 #[path = "sched2_desc.rs"]

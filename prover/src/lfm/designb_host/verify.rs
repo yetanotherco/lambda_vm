@@ -1265,6 +1265,9 @@ fn walk_schedule(
             key.path
         ));
     }
+    // The release generation's piece recording (`lean_plan kcbundle`) or cut check: on the
+    // verifier's own plan and walk; nothing when neither runs.
+    sched2::prec::on_walk(&ctx, plan, of)?;
     Ok(EntrySchedule {
         entries: ws.entries,
         leaves: ws.leaves,

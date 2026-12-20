@@ -475,7 +475,7 @@ pub(crate) fn hex(d: &[u8; 32]) -> String {
 /// The pinned bundle's piece library (section (d)): `None` when [`KC_BUNDLE_ENV`] is unset or the
 /// bundle carries none (every piece runs its body).
 #[cfg(any(test, feature = "canon-tiers"))]
-#[cfg_attr(not(test), allow(dead_code))] // the verifier's item path (lane I2) takes it
+#[allow(dead_code)] // the verifier's item path (lane I2) takes it
 pub(crate) fn release_pieces()
 -> Result<Option<&'static super::builder::kc_piece::PieceRelease>, String> {
     Ok(release_bundle()?.and_then(|(_, b)| b.pieces.as_ref()))
