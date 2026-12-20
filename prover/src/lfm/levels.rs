@@ -5994,6 +5994,40 @@ pub(crate) fn census_chains(name: &str, a: &WlfmArtifacts) {
     }
 }
 
+/// [`chain_line`] of each group of a digested level (`index` 1: level 1 or a range leaf; 2: a
+/// range join) of the stated shape `s`: a release tier file's key levels.
+pub(crate) fn stated_digested_chains(
+    s: &super::route2_key::LastShape,
+    index: usize,
+) -> Result<(usize, Vec<String>), String> {
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    let b3l = super::b3l_tables::B3lShape {
+        rounds: u(&s.b3l[0]),
+        heads: u(&s.b3l[1]),
+        muxes: u(&s.b3l[2]),
+        caps: u(&s.b3l[3]),
+        cap_reads: u(&s.b3l[4]),
+        ..Default::default()
+    };
+    let chunks: Vec<_> = s.lfm_chunks.iter().map(|c| u(c)).collect();
+    let bound = ChainKind::Bound(crate::b2h::from32([0u8; 32]));
+    let (rate, levers) = level_format(index, LastLevel::pinned(), bound, false);
+    let (layouts, config) =
+        super::wlfm::digested_stacks_from_shape(&chunks, &b3l, rate, &levers, s.rounds)?;
+    let lines: Vec<_> = layouts
+        .iter()
+        .map(|l| chain_line(l.num_polys(), l.n_stack(), &config))
+        .collect();
+    Ok((
+        lines.iter().map(|l| l.0).sum(),
+        lines.into_iter().map(|l| l.1).collect(),
+    ))
+}
+
 /// The chain report of a level this verifier looks up by identity and does not derive: its
 /// identity, under which the release build states its chains ([`tier_chain_from`]).
 pub(crate) fn census_looked_up(level: usize, id: &multilinear::whir_commit::Commitment) {

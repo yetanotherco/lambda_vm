@@ -1236,6 +1236,40 @@ pub(crate) fn closing_stack_layout(
     Ok((tables, layout))
 }
 
+/// The stacks a digested level of a stated shape (each LFM chip's chunks, the lean tables' shape)
+/// opens under `rate`, `levers` and `rounds`: each group's layout, and the chains' config. A
+/// report's reading of a release file's tiers, on no verifier path.
+pub(crate) fn digested_stacks_from_shape(
+    lfm_chunks: &[Vec<usize>],
+    b3l: &B3lShape,
+    rate: WlfmRate,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+) -> Result<(Vec<StackedLayout>, ChainConfig), String> {
+    let airs = WlfmAirs {
+        lfm: whir_lfm_airs_with(&air_options(), levers.witness_mult),
+        lfm_chunks: lfm_chunks.to_vec(),
+        b3l: B3lAirs::new(b3l, &air_options()),
+    };
+    let refs = airs.air_refs();
+    let table_num_vars: Vec<u8> = lfm_chunks
+        .iter()
+        .flatten()
+        .map(|n| n.trailing_zeros() as u8)
+        .chain(b3l.table_num_vars())
+        .collect();
+    if refs.len() != table_num_vars.len() {
+        return Err("the stated level's AIRs disagree with its table shapes".into());
+    }
+    let counts: Vec<_> = refs.iter().map(|a| a.num_precomputed_columns()).collect();
+    let shapes = table_shapes(&refs, &table_num_vars);
+    let config = wlfm_config_levers(rate, levers, rounds, &shapes)?;
+    let sizes = group_sizes(levers.prep, &shapes, &counts, config.format.stack)?;
+    let (layouts, _) =
+        crate::multilinear_prove::stacks(&shapes, &sizes, &config).map_err(|e| format!("{e:?}"))?;
+    Ok((layouts, config))
+}
+
 /// ★ Lane 125: a closing level's ([`WlfmPrep::Closing`]) shape-only artifacts from its STATED
 /// shape (each LFM chip's chunks and the lean tables' shape, from a fixed key) under the verifier's
 /// own `rate`, `levers` and round form, and the closing stack's `roots` (a key constant): what a

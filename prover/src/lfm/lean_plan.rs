@@ -2803,6 +2803,41 @@ pub fn range_tier_tamper(
     Ok(TierFile::new_at(f.first, f.rule, f.entries)?.to_bytes())
 }
 
+/// The opening chains of each entry of tier file `bytes`, from its stated shapes: one summary line
+/// an entry, then its key level's chains (level 1 or a range leaf; on two cards the join) and its
+/// stated last level's (a W list's: the wrap). The levels between are named by identity. Under
+/// `wraps` the entries are keyed by wraps' shapes, which are another list's.
+#[cfg(not(feature = "blake2b-320"))]
+pub fn tier_file_chains(bytes: &[u8], code: u8, wraps: bool) -> Result<Vec<String>, String> {
+    use crate::lfm::{designb_tier as dt, levels};
+    let f = dt::TierFile::from_bytes(bytes)?;
+    let last = crate::lfm::last_level::ProofCompression::from_compression_code(code)?.last();
+    let wrap_list = f.first == 1 && f.entries.iter().all(|e| e.levels == 2);
+    let mut out = Vec::new();
+    for (i, e) in f.entries.iter().enumerate() {
+        let (base, base_lines) = if wraps {
+            (0, Vec::new())
+        } else {
+            levels::stated_digested_chains(&e.l1, usize::from(f.first))?
+        };
+        let top = if wrap_list {
+            levels::tier_closing_artifacts(&e.last, e.last_roots.clone(), last, 2)?
+        } else {
+            levels::tier_last_artifacts(e, last)?
+        };
+        let (top, top_lines) = levels::level_chains(&top)?;
+        out.push(format!(
+            "ENTRY {i} rows {} levels {} key level {} chains {base} last chains {top}",
+            dt::tier_rows(&e.l1),
+            e.levels,
+            f.first,
+        ));
+        out.extend(base_lines.iter().map(|l| format!("ENTRY {i} key: {l}")));
+        out.extend(top_lines.iter().map(|l| format!("ENTRY {i} last: {l}")));
+    }
+    Ok(out)
+}
+
 /// Merges tier files built in shards: one entry a tier, a tier built twice must have the same
 /// chain (a check of the builds), the same chain rule in every file.
 #[cfg(not(feature = "blake2b-320"))]

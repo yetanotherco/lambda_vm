@@ -918,6 +918,16 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        Some("tierchains") => {
+            // `lean_plan tierchains <tier file> <compression> [wraps]`: the opening chains of every
+            // entry from its stated shapes (`wraps`: a W range file, keyed by wraps' shapes).
+            let bytes = std::fs::read(&args[2]).expect("the tier file reads");
+            let code: u8 = args[3].parse().expect("a compression code");
+            let wraps = args.get(4).is_some_and(|w| w == "wraps");
+            for line in lean_plan::tier_file_chains(&bytes, code, wraps).expect("the chains") {
+                println!("{line}");
+            }
+        }
         Some("l2diff") => {
             // `lean_plan l2diff <verifier key> <elf> <proof a> <proof b>`: level 2's programs of
             // two statements, position by position.
