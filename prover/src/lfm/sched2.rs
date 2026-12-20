@@ -45,6 +45,11 @@ pub(crate) mod units;
 #[path = "sched2_items.rs"]
 pub(crate) mod items;
 
+/// The piece cut of a group, each word's recipe kind and a call's structural key (shared by the
+/// harnesses, layout v3's stand-in cut provider and the piece release's recording).
+#[path = "sched2_pcut.rs"]
+pub(crate) mod pcut;
+
 /// desc1t: feasibility harness for a compact level-1 descriptor (test only, `#[ignore]`d).
 #[cfg(test)]
 #[path = "sched2_desc.rs"]
