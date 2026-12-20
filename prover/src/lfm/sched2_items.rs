@@ -1155,9 +1155,7 @@ pub(crate) fn verifier_v3(
     );
     let full_check =
         std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") || FULL_CHECK.load(Ordering::Relaxed);
-    let cross = if full_check
-        && let Some(rel) = super::super::super::kc_bundle::release_pieces()?
-    {
+    let cross = if full_check && let Some(rel) = super::super::super::kc_bundle::release_pieces()? {
         let (prover, ms) = super::pcut::closed_cuts_v3(plan, table, rel, workers)?;
         if prover.len() != raw.len() {
             return Err(format!(
@@ -1393,7 +1391,11 @@ mod tests {
         held_parts[1].off.push(0);
         let held = [0, 4, 0];
         assert_eq!(v.check_expansion_held(&held_parts, &held), Ok(7));
-        let gi = v.items.iter().position(|it| it.leaf0 == 6).expect("the group's item");
+        let gi = v
+            .items
+            .iter()
+            .position(|it| it.leaf0 == 6)
+            .expect("the group's item");
         let mut m = V3 {
             items: v.items.iter().map(clone_it).collect(),
             tmpls: v.tmpls.iter().map(clone_tmpl).collect(),

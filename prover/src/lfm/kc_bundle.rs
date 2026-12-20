@@ -1465,7 +1465,15 @@ mod tests {
         let parsed = |r: &KcRecord| {
             let mut m = BTreeMap::new();
             m.insert([7; 32], r.encode());
-            KcBundle::parse(&write_bundle(&ids, &KC_SOURCE_DIGEST, &buses, &rows, &m, &[])).unwrap()
+            KcBundle::parse(&write_bundle(
+                &ids,
+                &KC_SOURCE_DIGEST,
+                &buses,
+                &rows,
+                &m,
+                &[],
+            ))
+            .unwrap()
         };
         let made = |r: &KcRecord| BTreeMap::from([([7; 32], r.clone())]);
         check_stored(&parsed(&rec), &made(&rec), &st).expect("the honest record");

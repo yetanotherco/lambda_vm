@@ -797,7 +797,7 @@ pub(super) fn hybrid(
     let key = verify::release_key()
         .expect("key")
         .expect("LAMBDA_DESIGNB_KEY");
-    let sched = verify::level1_schedule(plan, PartsOf::Closed, key).expect("schedule");
+    let sched = verify::level1_schedule(plan, PartsOf::Closed, key, None).expect("schedule");
     let v2 = sched.v2.as_ref().expect("the walk's units");
     let mut point_of: Vec<Option<usize>> = vec![None; trows.len()];
     for (k, &(t, nv, _)) in tables.iter().enumerate() {

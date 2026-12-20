@@ -1122,7 +1122,13 @@ impl LfmBuilder {
 // ---- the release library: section (d) of the K / C bundle ([`super::super::kc_bundle`]) ----
 
 /// The release form's version byte.
-const PIECE_RELEASE_VERSION: u8 = 3;
+const PIECE_RELEASE_VERSION: u8 = 4;
+
+/// Whether the piece release is recorded and read with the boundary marks, a field of its own
+/// (release form 4), not a function of level 1's page order: OFF, today's leaf cut under page
+/// order 3 too (the marks would change F / W / P leaves the ROM key does not hold). A release whose
+/// field is not this is refused on read by name.
+pub(crate) const RELEASE_MARKS: bool = false;
 
 /// The Goldilocks modulus: a canonical lane is below it.
 const P: u64 = 0xFFFF_FFFF_0000_0001;
@@ -1150,6 +1156,8 @@ pub(crate) struct CutCall {
 pub(crate) struct PieceRelease {
     pub(crate) modes: PieceModes,
     pub(crate) order: u8,
+    /// The boundary marks it was recorded with (release form 4's field; [`RELEASE_MARKS`]).
+    pub(crate) marks: bool,
     templates: HashMap<[u8; 32], (Box<[u64]>, Template)>,
     hints: Vec<[u8; 32]>,
 }
@@ -1330,13 +1338,14 @@ impl Template {
 }
 
 impl PieceModes {
-    fn encode(&self, order: u8, out: &mut Vec<u8>) {
+    fn encode(&self, order: u8, marks: bool, out: &mut Vec<u8>) {
         out.extend_from_slice(&[
             self.wrap_hash,
             u8::from(self.b3_lean),
             self.cap_mux,
             u8::from(self.witness_mult),
             order,
+            u8::from(marks),
         ]);
     }
 }
@@ -1350,7 +1359,7 @@ impl PieceLib {
         let modes = self
             .modes
             .unwrap_or_else(|| PieceModes::of(&LfmBuilder::new()));
-        modes.encode(order, &mut out);
+        modes.encode(order, self.marks, &mut out);
         let mut entries: Vec<([u8; 32], &[u64], &Template)> = self
             .map
             .values()
@@ -1392,9 +1401,16 @@ impl PieceRelease {
         if r.u8() != Some(PIECE_RELEASE_VERSION) {
             return Err(bad("another version"));
         }
-        let m = r.take(5).ok_or_else(|| bad("truncated modes"))?;
-        if m[0] != 0 || m[1] > 1 || m[2] > 3 || m[3] > 1 || !matches!(m[4], 2 | 3) {
+        let m = r.take(6).ok_or_else(|| bad("truncated modes"))?;
+        if m[0] != 0 || m[1] > 1 || m[2] > 3 || m[3] > 1 || !matches!(m[4], 2 | 3) || m[5] > 1 {
             return Err(bad("a mode out of range"));
+        }
+        if (m[5] == 1) != RELEASE_MARKS {
+            return Err(bad(&format!(
+                "recorded with the boundary marks {}, this build reads them {}",
+                if m[5] == 1 { "on" } else { "off" },
+                if RELEASE_MARKS { "on" } else { "off" }
+            )));
         }
         let modes = PieceModes {
             wrap_hash: m[0],
@@ -1438,6 +1454,7 @@ impl PieceRelease {
         Ok(PieceRelease {
             modes,
             order: m[4],
+            marks: m[5] == 1,
             templates,
             hints,
         })
@@ -1453,10 +1470,10 @@ impl PieceRelease {
     /// with its exact key's id, and per id its digest and whether it is a hit ([`PieceLib::ids`],
     /// the one hit predicate: the release holds the key's template and every constant it names
     /// holds its recorded word on this builder). A call under other modes, on a gated builder or
-    /// inside a K / C body is not recorded (glue). The boundary marks are the release's order's.
+    /// inside a K / C body is not recorded (glue). The boundary marks are the release's field.
     pub(crate) fn itemizer(&'static self) -> Box<PieceLib> {
         let mut lib = PieceLib::new(PieceMode::Itemize);
-        lib.marks = self.order == 3;
+        lib.marks = self.marks;
         lib.modes = Some(self.modes);
         lib.pinned = Some(self);
         Box::new(lib)
@@ -1479,7 +1496,7 @@ impl PieceRelease {
             ));
         }
         let mut lib = PieceLib::new(PieceMode::Replay);
-        lib.marks = self.order == 3;
+        lib.marks = self.marks;
         lib.modes = Some(self.modes);
         for (words, t) in self.templates.values() {
             lib.map

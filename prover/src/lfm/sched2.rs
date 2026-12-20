@@ -374,7 +374,7 @@ pub(crate) type DMap = Mutex<IdMap<u128, Vec<ShapeEntry>>>;
 pub(crate) type ShapeEntry = (Arc<[u64]>, (u128, u32));
 
 /// Per-leaf flat output: bodies, word offsets, words.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Flat {
     pub(crate) bodies: Vec<u128>,
     pub(crate) off: Vec<u32>,

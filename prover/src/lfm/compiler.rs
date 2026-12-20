@@ -788,15 +788,20 @@ pub(crate) fn compile_parallel_beside<T: Send>(
         let (paged_marks, pre) = match paged_marks {
             Some(marks) => {
                 let t = std::time::Instant::now();
-                // Layout v3: the cuts made beside the emission (waited for here).
-                let cuts = match paged_cuts.map(|rx| rx.recv()) {
-                    Some(Ok(Ok(cuts))) => Some(cuts),
-                    Some(Ok(Err(e))) => {
-                        eprintln!("PAGED L1 V3: no cuts ({e})");
-                        None
+                // Layout v3: the cuts made beside the emission (waited for here). A page order made
+                // without them is not the one the verifier derives: refused, no file written.
+                let v3 = paged_cuts.is_some();
+                let cuts = paged_cuts.map(|rx| match rx.recv() {
+                    Ok(Ok(cuts)) => cuts,
+                    Ok(Err(e)) => {
+                        panic!("layout v3 (one-card file version 23): no cuts ({e}): refused")
                     }
-                    _ => None,
-                };
+                    Err(_) => {
+                        panic!(
+                            "layout v3 (one-card file version 23): the cut thread stopped: refused"
+                        )
+                    }
+                });
                 match paging::order_fast_full(instrs, &marks, num_addrs, cuts) {
                     Ok(made) => {
                         eprintln!(
@@ -804,6 +809,9 @@ pub(crate) fn compile_parallel_beside<T: Send>(
                             t.elapsed().as_secs_f64()
                         );
                         (None, Some(made))
+                    }
+                    Err(e) if v3 => {
+                        panic!("layout v3 (one-card file version 23): no page order ({e}): refused")
                     }
                     Err(e) => {
                         eprintln!("PAGED L1: no order ({e}): emission order kept");

@@ -193,7 +193,7 @@ fn recorder() -> std::sync::MutexGuard<'static, Option<Recorder>> {
 /// boundary marks).
 pub(crate) fn begin_record(order: u8) {
     let mut lib = PieceLib::new(PieceMode::Full);
-    lib.marks = order == 3;
+    lib.marks = crate::lfm::builder::kc_piece::RELEASE_MARKS;
     *recorder() = Some(Recorder::Record(Record {
         order,
         lib: Box::new(lib),
@@ -216,7 +216,7 @@ pub(crate) fn on_walk(ctx: &Ctx<'_>, plan: &WhirBlockPlan, of: PartsOf) -> Resul
                 return Ok(());
             }
             r.n.proofs += 1;
-            let cuts = closed_cuts(ctx, plan, r.order == 3)?;
+            let cuts = closed_cuts(ctx, plan, r.lib.marks)?;
             for (g, _, calls) in cuts {
                 r.n.groups += 1;
                 let lib = std::mem::replace(&mut r.lib, Box::new(PieceLib::new(PieceMode::Full)));

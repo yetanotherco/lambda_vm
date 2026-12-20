@@ -2598,6 +2598,11 @@ pub(crate) fn with_v3_cuts<R>(plan: &super::whir_block::WhirBlockPlan, f: impl F
         ),
         Err(e) => panic!("layout v3 (one-card file version 23): {e}: refused"),
     }
+    // A bundle that is named must be usable: its piece library decides the cuts of the F / W / P
+    // groups on both sides.
+    if let Err(e) = super::kc_bundle::release_pieces() {
+        panic!("layout v3 (one-card file version 23): {e}: refused");
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     super::compiler::set_paged_cuts(Some(rx));
     std::thread::scope(|sc| {
