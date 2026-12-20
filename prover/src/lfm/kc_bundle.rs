@@ -965,24 +965,46 @@ pub(crate) struct GateWalks {
     /// Groups that have a release macro and didn't fit it: all of them, and those whose structure
     /// differs. Such a group is emitted in full and its proof accepted, so nothing else shows it.
     pub(crate) misfits: [usize; 2],
+    /// Calls stamped, by template digest, of walks whose leaves the full-emission walk gave too.
+    pub(crate) stamped: BTreeMap<[u8; 32], u64>,
 }
 
 /// [`GateWalks`] while the release gate runs.
 pub(crate) static GATE_WALKS: std::sync::Mutex<Option<GateWalks>> = std::sync::Mutex::new(None);
 
-/// One walk, into the release gate's [`GATE_WALKS`] (nothing while no gate runs).
-pub(crate) fn gate_walk(misfits: [usize; 2]) {
+/// Adds to the release gate's [`GATE_WALKS`] (nothing while no gate runs).
+pub(crate) fn gate_walk(add: impl FnOnce(&mut GateWalks)) {
     if let Some(w) = GATE_WALKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_mut()
     {
-        w.misfits[0] += misfits[0];
-        w.misfits[1] += misfits[1];
+        add(w);
     }
 }
 
 impl GateWalks {
+    /// How many of the bundle's `templates` (digest, label) some full-emission walk cross-checked,
+    /// and by name the ones it never did: for those the release rests on their recording alone.
+    pub(crate) fn templates_checked(&self, templates: &[([u8; 32], String)]) -> Vec<String> {
+        let never: Vec<_> = templates
+            .iter()
+            .filter(|(d, _)| !self.stamped.contains_key(d))
+            .collect();
+        let mut lines = vec![format!(
+            "KC RELEASE GATE: {} of {} piece templates stamped at least once under the full \
+             emission ({} calls), {} never",
+            templates.len() - never.len(),
+            templates.len(),
+            self.stamped.values().sum::<u64>(),
+            never.len()
+        )];
+        lines.extend(never.iter().map(|(d, label)| {
+            format!("KC RELEASE GATE: never stamped: {label} {}", &hex(d)[..16])
+        }));
+        lines
+    }
+
     /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
     pub(crate) fn every_macro_fits(&self, name: &str) -> Result<(), String> {
         let [all, structure] = self.misfits;
@@ -1653,6 +1675,21 @@ mod tests {
             let e = walks(misfits).every_macro_fits("p").unwrap_err();
             assert!(e.contains("p: ") && e.contains("don't fit it"), "{e}");
         }
+    }
+
+    /// The release gate counts the templates a full emission cross-checked and names the others.
+    #[test]
+    fn the_gate_names_the_templates_it_never_stamped() {
+        use super::GateWalks;
+        let all = [([1u8; 32], "one".to_string()), ([2u8; 32], "two".into())];
+        let mut w = GateWalks::default();
+        w.stamped.insert([1; 32], 3);
+        let lines = w.templates_checked(&all);
+        assert!(lines[0].contains("1 of 2 piece templates") && lines[0].contains("(3 calls), 1"));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with("never stamped: two 0202020202020202"));
+        w.stamped.insert([2; 32], 1);
+        assert_eq!(w.templates_checked(&all).len(), 1);
     }
 
     /// Review R-KCREPLAY-RO F1: the bundle's source digest is this build's chain-code stamp, whose

@@ -1764,6 +1764,16 @@ impl PieceRelease {
         (self.entries.len(), self.hints.len())
     }
 
+    /// Every template's key digest and label, in the entries' order.
+    #[cfg(feature = "canon-tiers")]
+    pub(crate) fn labels(&self) -> Vec<([u8; 32], String)> {
+        let label = |e: &PieceEntry| {
+            let label = key_label(&e.words).expect("a parsed key starts with its label");
+            (e.digest, String::from_utf8_lossy(&label).into_owned())
+        };
+        self.entries.iter().map(label).collect()
+    }
+
     /// The template of an exact key, by its index, from the key's bucket.
     fn find(&self, h: u64, key: &[u64]) -> Option<usize> {
         self.by_bucket
