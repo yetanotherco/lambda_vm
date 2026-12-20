@@ -589,6 +589,9 @@ pub(crate) fn pack_rows_narrow(
 /// stacked variables at blowup 16 and the widest index; the default 27 would
 /// need 33.
 pub const WLFM_B16_STACK: usize = 26;
+/// Tool branch only: the blowup-16 stack the census prices ([`super::wsize`]).
+pub(crate) static WSIZE_B16_STACK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(WLFM_B16_STACK);
 
 /// The stack cap at [`WlfmRate::SixtyFour`]: `32 − 6 − 2 = 24` stacked
 /// variables at blowup 64 and the widest index.
@@ -673,8 +676,10 @@ fn wlfm_config_first(
     }
     match rate {
         WlfmRate::Sixteen => {
-            zf.whir_stack = multilinear::whir_chain::StackVars::new(WLFM_B16_STACK)
-                .expect("the blowup-16 stack is in range");
+            zf.whir_stack = multilinear::whir_chain::StackVars::new(
+                WSIZE_B16_STACK.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .expect("the blowup-16 stack is in range");
         }
         WlfmRate::SixtyFour => {
             zf.whir_stack = multilinear::whir_chain::StackVars::new(WLFM_B64_STACK)

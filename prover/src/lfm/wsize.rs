@@ -234,34 +234,9 @@ fn recut(e: &TierEntry, s: &LastShape, last: LastLevel) -> Result<WlfmArtifacts,
     )
 }
 
-/// Prints, for every distinct last shape of the tier file `bytes` under compression `code`, the
-/// size bound by part, the committed cells and the polynomials, as released and under each change.
-/// The released shape's artifacts are the verifier's own ([`tier_last_artifacts`]).
-pub fn census(name: &str, bytes: &[u8], code: &str) -> Result<(), String> {
-    let compression: ProofCompression = code.parse()?;
-    let last = compression.last();
-    let file = TierFile::from_bytes(bytes)?;
-    let mut seen: Vec<(LastShape, usize, BTreeMap<u8, usize>, &TierEntry)> = Vec::new();
-    for e in &file.entries {
-        let at = seen.iter().position(|s| s.0 == e.last).unwrap_or_else(|| {
-            seen.push((e.last.clone(), 0, BTreeMap::new(), e));
-            seen.len() - 1
-        });
-        seen[at].1 += 1;
-        *seen[at].2.entry(e.levels).or_default() += 1;
-    }
-    println!("WSC file {name} entries {} shapes {}", file.entries.len(), seen.len());
-    for (i, (s, n, levels, e)) in seen.iter().enumerate() {
-        tier_last_artifacts(e, last)?;
-        let b = coalesce(s);
-        for (tag, shape) in [
-            ("base", s.clone()),
-            ("B", b.clone()),
-            ("T", lean_tail(s)),
-            ("BT", lean_tail(&b)),
-        ] {
-            let line = || -> Result<String, String> {
-                let a = recut(e, &shape, last)?;
+/// One last-level shape's size bound by part, cells and polynomials.
+fn priced(e: &TierEntry, shape: &LastShape, last: LastLevel) -> Result<String, String> {
+                let a = recut(e, shape, last)?;
                 let airs = a.airs();
                 let full = a.shapes(&airs);
                 let stacked = a.stacked_shapes(&airs)?;
@@ -292,13 +267,93 @@ pub fn census(name: &str, bytes: &[u8], code: &str) -> Result<(), String> {
                     fits_wrap(&a, last.rate, 2)?,
                     parts_line(&p),
                 ))
-            };
+            }
+
+/// Prints, for every distinct last shape of the tier file `bytes` under compression `code`, the
+/// size bound by part, the committed cells and the polynomials, as released and under each change.
+/// The released shape's artifacts are the verifier's own ([`tier_last_artifacts`]).
+pub fn census(name: &str, bytes: &[u8], code: &str) -> Result<(), String> {
+    let compression: ProofCompression = code.parse()?;
+    let last = compression.last();
+    let file = TierFile::from_bytes(bytes)?;
+    let mut seen: Vec<(LastShape, usize, BTreeMap<u8, usize>, &TierEntry)> = Vec::new();
+    for e in &file.entries {
+        let at = seen.iter().position(|s| s.0 == e.last).unwrap_or_else(|| {
+            seen.push((e.last.clone(), 0, BTreeMap::new(), e));
+            seen.len() - 1
+        });
+        seen[at].1 += 1;
+        *seen[at].2.entry(e.levels).or_default() += 1;
+    }
+    println!("WSC file {name} entries {} shapes {}", file.entries.len(), seen.len());
+    for (i, (s, n, levels, e)) in seen.iter().enumerate() {
+        tier_last_artifacts(e, last)?;
+        let b = coalesce(s);
+        for (tag, shape) in [
+            ("base", s.clone()),
+            ("B", b.clone()),
+            ("T", lean_tail(s)),
+            ("BT", lean_tail(&b)),
+        ] {
             println!(
                 "WSC {name} shape {i} n={n} levels={levels:?} {tag} {} | {}",
-                line().unwrap_or_else(|e| format!("REFUSED {e}")),
+                priced(e, &shape, last).unwrap_or_else(|e| format!("REFUSED {e}")),
                 shape_line(&shape)
             );
         }
     }
     Ok(())
+}
+
+/// The wrap of list entry `e` rebuilt from its stated shape at `rate` (its identity is then not
+/// the list's: a census input, never a proof's).
+pub(crate) fn wrap_at(e: &TierEntry, rate: super::wlfm::WlfmRate) -> Result<WlfmArtifacts, String> {
+    let levers = levers_bound(ProofCompression::Four.last(), ChainKind::TierClosing, 2, false);
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    let s = &e.last;
+    closing_artifacts_from_shape(
+        s.lfm_chunks.iter().map(|c| u(c)).collect(),
+        B3lShape {
+            rounds: u(&s.b3l[0]),
+            heads: u(&s.b3l[1]),
+            muxes: u(&s.b3l[2]),
+            caps: u(&s.b3l[3]),
+            cap_reads: u(&s.b3l[4]),
+        },
+        rate,
+        levers,
+        s.rounds,
+        e.last_roots.clone(),
+    )
+}
+
+/// Prints the last level of shape `s` under compression 3 and at blowup 16 (stacks of 2^26, the
+/// format's, and of 2^27), as it is, under `B` and under `T`.
+pub(crate) fn price_join(s: &LastShape, id: usize, wraps: usize) {
+    use super::wlfm::{WLFM_B16_STACK, WSIZE_B16_STACK};
+    use std::sync::atomic::Ordering::Relaxed;
+    for (c, stack) in [
+        (ProofCompression::Three, WLFM_B16_STACK),
+        (ProofCompression::Four, WLFM_B16_STACK),
+        (ProofCompression::Four, 27),
+    ] {
+        WSIZE_B16_STACK.store(stack, Relaxed);
+        for (tag, shape) in [("base", s.clone()), ("B", coalesce(s)), ("T", lean_tail(s))] {
+            let e = TierEntry {
+                l1: s.clone(),
+                levels: 3,
+                upper_ids: Vec::new(),
+                last: shape.clone(),
+                last_roots: vec![[0u8; 32]],
+            };
+            println!(
+                "WSJ {id} wraps 1/{wraps} last c{} stack {} {tag} {} | {}",
+                c.code(),
+                if c == ProofCompression::Three { 27 } else { stack },
+                priced(&e, &shape, c.last()).unwrap_or_else(|e| format!("REFUSED {e}")),
+                shape_line(&shape)
+            );
+        }
+    }
+    WSIZE_B16_STACK.store(WLFM_B16_STACK, Relaxed);
 }

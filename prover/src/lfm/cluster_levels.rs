@@ -5245,6 +5245,85 @@ fn check_w_range(
     }
     lap.stamp("range check claims");
     plan.keep_verified_roots();
+    if std::env::var("WSIZE_JOIN").is_ok_and(|v| v == "1") {
+        wsize_joins(&WPlanBits::of(plan), list, file)?;
+    }
+    Ok(())
+}
+
+/// Tool branch only: the W join rebuilt by its own program builder over wraps at blowup 2 (the
+/// control: the released last shape), 4 and 8, for one entry of every distinct last shape, and its
+/// last level priced by shape ([`super::wsize::price_join`]).
+fn wsize_joins(
+    bits: &WPlanBits,
+    list: &WList,
+    file: &super::designb_tier::TierFile,
+) -> Result<(), String> {
+    use super::designb_tier::tier_bytes;
+    use super::wlfm::WlfmRate;
+    let wraps: Vec<_> = {
+        let mut seen = std::collections::BTreeSet::new();
+        list.entries()
+            .iter()
+            .filter(|e| seen.insert(tier_bytes(&e.last)))
+            .collect()
+    };
+    println!("WSJ wraps {} distinct shapes of {}", wraps.len(), list.entries().len());
+    let last = ProofCompression::Three.last();
+    let mut done: Vec<(super::route2_key::LastShape, u8)> = Vec::new();
+    for e in &file.entries {
+        if done.contains(&(e.last.clone(), e.levels)) {
+            continue;
+        }
+        let key = tier_bytes(&e.l1);
+        let pair = wraps
+            .iter()
+            .flat_map(|a| wraps.iter().map(move |b| (a, b)))
+            .find(|(a, b)| tier_bytes(&w_pair_key(&[a.last.clone(), b.last.clone()])) == key);
+        let Some((a, b)) = pair else {
+            println!("WSJ no wrap pair for an entry of {} levels", e.levels);
+            continue;
+        };
+        done.push((e.last.clone(), e.levels));
+        let n = file
+            .entries
+            .iter()
+            .filter(|x| x.last == e.last && x.levels == e.levels)
+            .count();
+        for (rate, word) in [(WlfmRate::Two, 2), (WlfmRate::Four, 4), (WlfmRate::Eight, 8)] {
+            let made = (|| {
+                let children = [a, b]
+                    .iter()
+                    .map(|w| {
+                        let wrap = super::wsize::wrap_at(w, rate)?;
+                        Ok(w_wrap_child(bits, &wrap))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let program = w_join_program(bits, &children, &list.leg_catalog())?;
+                let pre = levels::prepare_level_program(
+                    &program,
+                    bits.rounds,
+                    (ProofCompression::Three.stop(), 3),
+                    last,
+                    levels::ChainKind::TierClosing,
+                )?;
+                let made = super::route2_key::LastShape::of(pre.artifacts());
+                Ok::<_, String>((program.instrs.len(), made, pre.artifacts().prep))
+            })();
+            match made {
+                Err(why) => println!("WSJ {} n={n} levels={} wraps 1/{word}: REFUSED {why}", done.len(), e.levels),
+                Ok((instrs, made, prep)) => {
+                    println!(
+                        "WSJ {} n={n} levels={} wraps 1/{word}: instrs {instrs} join {prep:?} released shape {}",
+                        done.len(),
+                        e.levels,
+                        made == e.last
+                    );
+                    super::wsize::price_join(&made, done.len(), word);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
