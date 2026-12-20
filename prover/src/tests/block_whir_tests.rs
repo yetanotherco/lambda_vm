@@ -2666,67 +2666,85 @@ fn a_partition_over_the_group_maximum_is_refused() {
     assert!(verify(&proof, &elf, &exact));
 }
 
+/// The proof `opts` makes of `elf`, its group count `n`, and the format one group tighter, under
+/// which the verifier refuses that proof.
+fn one_group_too_many(
+    elf: &[u8],
+    format: &BlockFormat,
+    opts: &BlockOptions,
+) -> (usize, BlockFormat) {
+    let proof = prove(elf, format, opts);
+    let n = proof.groups.len();
+    assert!(n >= 2, "{n} groups");
+    let tight = BlockFormat {
+        max_groups: n - 1,
+        ..*format
+    };
+    let Err(crate::Error::InvalidTableCounts(verifier)) =
+        verify_block_whir(&proof, elf, &ProofOptions::default_test_options(), &tight)
+    else {
+        panic!("the verifier did not refuse {n} groups");
+    };
+    assert_eq!(
+        verifier,
+        format!("{n} groups — a block takes at most {}", n - 1)
+    );
+    (n, tight)
+}
+
 /// ★ A block whose slot plan passes the group maximum is proved again with the
-/// ordinary packing (the page group kept), which needs fewer groups: at small
-/// windows and at the production window. The verifier takes that proof under the
-/// maximum, and refuses the slot plan's own under it.
+/// ordinary packing (the page group kept), which here, at the production
+/// window, fits under it. The verifier takes that proof and refuses the slot
+/// plan's own.
 #[test]
 fn a_block_over_the_group_maximum_is_proved_with_the_ordinary_packing() {
     let elf = asm_elf_bytes("all_instructions_64");
-    let format = many_groups();
-    for opts in [
-        streamed(MaxRowsConfig::small(), 16, 3),
-        options(MaxRowsConfig::small(), 16),
-    ] {
-        let proof = prove(&elf, &format, &opts);
-        let n = proof.groups.len();
-        assert!(n >= 2, "{n} groups");
-        let tight = BlockFormat {
-            max_groups: n - 1,
-            ..format
-        };
-        let packed = prove(&elf, &tight, &opts);
-        assert!(packed.groups.len() < n, "{} groups", packed.groups.len());
-        page_groups(&packed, &kinds_of(&packed, &elf, &tight));
-        assert!(verify(&packed, &elf, &tight));
-        let Err(crate::Error::InvalidTableCounts(verifier)) =
-            verify_block_whir(&proof, &elf, &ProofOptions::default_test_options(), &tight)
-        else {
-            panic!("the verifier did not refuse {n} groups");
-        };
-        assert_eq!(
-            verifier,
-            format!("{n} groups — a block takes at most {}", n - 1)
-        );
-    }
+    let opts = options(MaxRowsConfig::small(), 16);
+    let (n, tight) = one_group_too_many(&elf, &many_groups(), &opts);
+    let packed = prove(&elf, &tight, &opts);
+    assert!(packed.groups.len() < n, "{} groups", packed.groups.len());
+    page_groups(&packed, &kinds_of(&packed, &elf, &tight));
+    assert!(verify(&packed, &elf, &tight));
 }
 
-/// ★ A block no packing fits is refused by the prover as its groups close, saying how far the
-/// block got: under a maximum of one group, which the page group alone takes.
+/// ★ A block no packing fits is refused by the prover as its groups close, saying how far the block
+/// got (the group that went over, not a total): at small windows, where the ordinary packing needs
+/// as many groups as the slot plan, and under a maximum of one group, which the page group alone
+/// takes.
 #[test]
 fn the_prover_refuses_a_block_no_packing_fits() {
     let elf = asm_elf_bytes("all_instructions_64");
-    let one = BlockFormat {
-        max_groups: 1,
-        ..many_groups()
-    };
-    for opts in [
-        streamed(MaxRowsConfig::small(), 16, 3),
-        options(MaxRowsConfig::small(), 16),
-    ] {
+    let refusal = |format: &BlockFormat, opts: &BlockOptions| {
         let refused = prove_block_whir_with(
             &elf,
             &[],
             &ProofOptions::default_test_options(),
-            &one,
-            &opts,
+            format,
+            opts,
             &Deviations::default(),
         );
-        let Err(crate::Error::InvalidTableCounts(why)) = refused else {
-            panic!("the prover proved over a maximum of one group");
-        };
+        match refused {
+            Err(crate::Error::InvalidTableCounts(why)) => why,
+            Err(e) => panic!("refused, but not for its groups: {e:?}"),
+            Ok(_) => panic!("proved over a maximum of {} groups", format.max_groups),
+        }
+    };
+    let small = streamed(MaxRowsConfig::small(), 16, 3);
+    let (n, tight) = one_group_too_many(&elf, &many_groups(), &small);
+    assert_eq!(
+        refusal(&tight, &small),
+        format!(
+            "a block takes at most {} groups; this one reached {n} as its groups close",
+            n - 1
+        )
+    );
+    let one = BlockFormat {
+        max_groups: 1,
+        ..many_groups()
+    };
+    for opts in [small, options(MaxRowsConfig::small(), 16)] {
         assert_eq!(
-            why,
+            refusal(&one, &opts),
             "a block takes at most 1 groups; this one reached 2 as its groups close"
         );
     }
