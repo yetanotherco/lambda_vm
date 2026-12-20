@@ -92,14 +92,19 @@ pub const SEC160_C3_WRAP_POLYS: usize = 3;
 /// follow by the production rule at the same per-chain target
 /// ([`multilinear::query_count::num_queries`]), so a round opens fewer positions and the published
 /// file is about 17 KB smaller. A constant of the build: no file and no environment word names it.
-/// `None` in every other build, whose compression 3 is unchanged, and in the experimental build
-/// whose last level the host evaluates.
+/// `None` in every other build, whose compression 3 is unchanged, in the experimental build whose
+/// last level the host evaluates, and in every BLAKE2b build ([`W_SUITE`]: design W is not ported
+/// to the 160-bit suite, whose compression 3 and 2 keep their own rules, [`SEC160_WIDE_C3`]).
 pub(crate) const W_LAST_GRIND: Option<u8> =
-    if super::designb_tier::TIER_KEY && !super::designb_tier::TIER_LAST_EVALUATED {
+    if super::designb_tier::TIER_KEY && !super::designb_tier::TIER_LAST_EVALUATED && W_SUITE {
         Some(27)
     } else {
         None
     };
+
+/// Whether design W's rules (its last level's own query grind [`W_LAST_GRIND`] and the refusals of
+/// the format before it) are this build's: the 128-bit BLAKE3 suite alone.
+pub(crate) const W_SUITE: bool = !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"));
 
 /// The polynomials [`ProofCompression::FiveWide`]'s last level may stack: one group of at most
 /// three 2^27 polynomials at blowup 8.
@@ -852,6 +857,9 @@ const ONE_CARD_W_VERSIONS_BEFORE_GRIND: [u8; 2] = [32, 33];
 /// a two-card file by its version, a one-card file by its version and its header's compression
 /// byte, since it had compression 4's numbers.
 pub(crate) fn before_w_grind_refusal(version: u8, code: u8) -> Option<String> {
+    if !W_SUITE {
+        return None;
+    }
     let one_card = W_LAST_GRIND.is_some()
         && code == ProofCompression::Three.code()
         && ONE_CARD_W_VERSIONS_BEFORE_GRIND.contains(&version);
@@ -1907,7 +1915,8 @@ mod w_grind_tests {
     fn compression_3_alone_has_its_own_query_grind() {
         use super::super::levels::{ChainKind, levers_bound};
         let w = super::super::designb_tier::TIER_KEY
-            && !super::super::designb_tier::TIER_LAST_EVALUATED;
+            && !super::super::designb_tier::TIER_LAST_EVALUATED
+            && W_SUITE;
         assert_eq!(W_LAST_GRIND, w.then_some(27));
         for level in ProofCompression::ALL {
             let last = level.last();
@@ -1950,6 +1959,40 @@ mod w_grind_tests {
                 "LastLevel { evaluated: true, first_fold: Some(4), final_poly: Vars(9), \
                  rate: Sixteen, shrink: Some(2), argue_bin: Some(30) }"
             );
+        }
+    }
+
+    /// ★ The 160-bit suite has no design W: whatever the tier key, compression 3 and 2 keep today's
+    /// 160 rules (compression 3's last level is compression 2's, blowup 4, no own query grind), one
+    /// file version each, and none of design W's refusals reads them.
+    #[test]
+    #[cfg(feature = "blake2b-320")]
+    fn the_160_suite_keeps_its_compression_3_and_2_without_design_w() {
+        use ProofCompression::{Three, Two};
+        assert!(!W_SUITE);
+        assert_eq!(W_LAST_GRIND, None);
+        assert!(SEC160_WIDE_C3, "the 160-bit suite's compression 3");
+        let two = LastLevel {
+            rate: WlfmRate::Four,
+            shrink: Some(2),
+            argue_bin: None,
+            grind: None,
+            ..LastLevel::ON
+        };
+        assert_eq!(Two.last(), two);
+        assert_eq!(Three.last(), two);
+        for level in [Three, Two] {
+            let last = level.last();
+            assert!(!is_w_before_grind(last), "{level}");
+            refuse_w_before_grind(last).unwrap();
+            refuse_w_last_without_w(last, false).unwrap();
+            assert_eq!(block_file_version(level), LAST_FILE_VERSION_COMPRESSION, "{level}");
+            for version in ONE_CARD_W_VERSIONS_BEFORE_GRIND
+                .into_iter()
+                .chain(CLUSTER_W_VERSIONS_BEFORE_GRIND)
+            {
+                assert!(before_w_grind_refusal(version, level.code()).is_none(), "{level}");
+            }
         }
     }
 
