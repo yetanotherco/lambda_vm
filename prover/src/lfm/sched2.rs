@@ -2865,7 +2865,7 @@ fn walk_parts(
                         // classifier's admission accepts it ([`kc_shape::kc_admit`], no shape
                         // built); any other takes the full emission below.
                         let v3_collect = v3_lib
-                            .filter(|_| matches!(classes_of.get(i).copied(), Some('F' | 'W' | 'P')));
+                            .filter(|_| classes_of.get(i).is_some_and(|&c| pcut::takes_pieces(c)));
                         let kc_admitted = match classes_of.get(i).copied() {
                             Some(c @ ('K' | 'C')) if macro_class => {
                                 let facts = plan.kc_facts(&front, g, &b, Some(c))?;
