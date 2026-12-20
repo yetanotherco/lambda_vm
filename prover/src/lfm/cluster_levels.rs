@@ -5290,7 +5290,17 @@ fn wsize_joins(
             .iter()
             .filter(|x| x.last == e.last && x.levels == e.levels)
             .count();
-        for (rate, word) in [(WlfmRate::Two, 2), (WlfmRate::Four, 4), (WlfmRate::Eight, 8)] {
+        for (k, w) in [a, b].iter().enumerate() {
+            for rate in [WlfmRate::Two, WlfmRate::Four, WlfmRate::Eight] {
+                println!(
+                    "WSQ {} wrap {k} {}",
+                    done.len(),
+                    super::wsize::schedule_at(w, rate).unwrap_or_else(|e| format!("REFUSED {e}"))
+                );
+            }
+        }
+        {
+            let (rate, word) = (WlfmRate::Two, 2);
             let made = (|| {
                 let children = [a, b]
                     .iter()
@@ -5300,6 +5310,12 @@ fn wsize_joins(
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let program = w_join_program(bits, &children, &list.leg_catalog())?;
+                println!(
+                    "WSR {} n={n} levels={} real rows {:?}",
+                    done.len(),
+                    e.levels,
+                    super::wlfm::ProgramRows::of(&program).real
+                );
                 let pre = levels::prepare_level_program(
                     &program,
                     bits.rounds,

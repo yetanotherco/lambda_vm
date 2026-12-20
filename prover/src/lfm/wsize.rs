@@ -357,3 +357,39 @@ pub(crate) fn price_join(s: &LastShape, id: usize, wraps: usize) {
     }
     WSIZE_B16_STACK.store(WLFM_B16_STACK, Relaxed);
 }
+
+/// The chain schedule the format gives the wrap of list entry `e` at `rate`: at blowup 2 the
+/// wrap's own; above it, where the format has no in-guest chain, a host-verified level's of the
+/// same shape (the round form at the level's shrink), for a model of the join over it.
+pub(crate) fn schedule_at(e: &TierEntry, rate: super::wlfm::WlfmRate) -> Result<String, String> {
+    use super::wlfm::{WlfmPrep, WlfmRate};
+    let mut a = wrap_at(e, WlfmRate::Two)?;
+    let airs = a.airs();
+    let stacked = a.stacked_shapes(&airs)?;
+    if rate != WlfmRate::Two {
+        let levers = super::wlfm::WlfmLevers {
+            prep: WlfmPrep::ClosingHost,
+            ..a.levers()
+        };
+        a.config = super::wlfm::wlfm_config_levers(rate, &levers, a.rounds, &a.shapes(&airs))?;
+    }
+    let c = &a.config;
+    let chain = |what: &str, vars: usize, polys: usize| {
+        format!(
+            "{what} vars={vars} polys={polys} folds={:?} queries={:?} domains={:?} caps={:?}",
+            c.schedule(vars),
+            c.round_queries(vars),
+            c.round_domain_logs(vars),
+            c.tree_caps(vars)
+        )
+        .replace(", ", ",")
+    };
+    let mut out = format!("rate={}", rate.factor());
+    for l in stark::multilinear_table::global_layouts(&stacked, &a.sizes, c.format.stack)
+        .map_err(|e| format!("{e:?}"))?
+    {
+        out += &format!(" ; {}", chain("main", l.n_stack(), l.num_polys()));
+    }
+    let l = &a.stacks[0].layout;
+    Ok(out + &format!(" ; {}", chain("fixed", l.n_stack(), l.num_polys())))
+}
