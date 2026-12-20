@@ -5218,7 +5218,7 @@ mod tests {
         let f = MacroFile::open(macros_bytes(&[(C_KEY.into(), rec), (K_KEY.into(), aff)]))
             .expect("the file opens");
         for _ in 0..2 {
-            let e = f.get(K_KEY).expect("held").err().expect("refused");
+            let e = f.get(K_KEY).expect("held").expect_err("refused");
             assert_eq!(e, "macro 1: a fitted word (Aff)");
         }
         let c = || f.get(C_KEY).expect("held").expect("a sound record");
@@ -6501,8 +6501,8 @@ mod tests {
     /// sweep's confirmed records, [`sched2_memo_release`]): every record of a key of the classes
     /// `S2_MACRO_CLASSES` (default `C`; `KC` for both), its literal lanes dropped, written to
     /// `S2_MACRO_OUT` ([`macros_bytes`]) and read back ([`parse_macros`]). A record holding a fitted
-    /// word is left out (named). `S2_MACRO_MUTATE=1`: a mutant for the refusal runs, the first
-    /// record's first `Own` recipe moved by one.
+    /// word is left out (named). `S2_MACRO_MUTATE` (`1-all`, `1-K`, `stream-all`, ..): a mutant for
+    /// the refusal runs.
     #[test]
     #[ignore = "design B release macros: needs S2_MEMO and S2_MACRO_OUT; box CPU only"]
     fn sched2_macros_out() {
@@ -6543,32 +6543,32 @@ mod tests {
             r.slots.clear();
             recs.push((k.clone(), r));
         }
-        // `S2_MACRO_MUTATE`: mutants for the refusal runs. `1` / `1-all` / `1-<classes>`: the first
-        // record's (every record's, the first record's of each named class, e.g. `1-K`) first Own
-        // recipe + 1 (the premises refuse two writers of one address, at load). `stream` /
-        // `stream-all` / `stream-<classes>`: the first record's (every record's, every record's
-        // of the named classes, e.g. `stream-K`) structural stream digest, one bit flipped (no
-        // block's run fits it: every group of its key is emitted). The first record alone is a
-        // CPU group of 2^10 rows, which few blocks hold: a gate takes `stream-K` or `stream-all`.
+        // `S2_MACRO_MUTATE`: mutants for the refusal runs. `1-all` / `1-<classes>`: every record's
+        // (every record's of the named classes, e.g. `1-K`) first Own recipe + 1 (the premises
+        // refuse two writers of one address, in the block that uses the record and in the
+        // release's check of every record). `stream-all` / `stream-<classes>`: the same records'
+        // structural stream digest, one bit flipped (no block's run fits it: every group of its
+        // key is emitted). The records are always named: a verify reads only the ones its block
+        // uses, so a run whose block VERIFIES under a `1-` mutant used none of them, tested
+        // nothing and fails the gate.
         let mutate = std::env::var("S2_MACRO_MUTATE").unwrap_or_default();
+        assert!(
+            mutate.is_empty() || mutate.contains('-'),
+            "S2_MACRO_MUTATE={mutate}: name the records, -all or -<classes>"
+        );
         let (kind, scope) = mutate.split_once('-').unwrap_or((mutate.as_str(), ""));
-        let mut seen_class = String::new();
         let picked: Vec<bool> = recs
             .iter()
-            .enumerate()
-            .map(|(i, (k, _))| match scope {
-                "" => i == 0,
+            .map(|(k, _)| match scope {
+                "" => false,
                 "all" => true,
-                classes => {
-                    let c = macro_key_class(k).unwrap_or('?');
-                    let hit = classes.contains(c) && (kind == "stream" || !seen_class.contains(c));
-                    if hit {
-                        seen_class.push(c);
-                    }
-                    hit
-                }
+                classes => macro_key_class(k).is_some_and(|c| classes.contains(c)),
             })
             .collect();
+        assert!(
+            mutate.is_empty() || picked.contains(&true),
+            "S2_MACRO_MUTATE={mutate}: no record"
+        );
         for ((k, r), _) in recs.iter_mut().zip(&picked).filter(|(_, p)| **p) {
             match kind {
                 "1" => {

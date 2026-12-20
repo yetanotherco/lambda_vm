@@ -8,7 +8,8 @@ use super::verifier_key::VerifierKey;
 /// The K / C bundle of `proofs` (published block proofs of `elf`), each verified under `key` (a
 /// version-6 key pinning the release macros and the ROM; the caller sets the design B
 /// environment as for a verify) with the collector on: the bundle's bytes and a summary line.
-/// Any proof that does not verify fails the generation. Needs the walk (`canon-tiers`).
+/// Any proof that does not verify fails the generation, and so does any release macro a verify
+/// would refuse, used by `proofs` or not. Needs the walk (`canon-tiers`).
 pub fn kc_bundle_of_proofs(
     elf: &[u8],
     key: &VerifierKey,
@@ -20,9 +21,10 @@ pub fn kc_bundle_of_proofs(
         not(feature = "blake2b-320")
     ))]
     {
-        use super::designb_host::verify::{release_key, release_macros};
+        use super::designb_host::verify::{check_every_release_macro, release_key, release_macros};
         use super::kc_bundle::{ReleaseIds, collect_begin, collect_finish};
         use super::levels_file::BlockLevelsFile;
+        let macros = check_every_release_macro().map_err(|e| format!("kcbundle: {e}"))?;
         collect_begin();
         // Section (d): the piece library, recorded on each census proof's walk.
         super::designb_host::sched2::prec::begin_record(super::designb_host::L1_ORDER_VERSION);
@@ -55,7 +57,8 @@ pub fn kc_bundle_of_proofs(
         let parse_ms = t.elapsed().as_secs_f64() * 1e3;
         let (templates, hints) = b.pieces.as_ref().map_or((0, 0), |p| p.sizes());
         let line = format!(
-            "KCBUNDLE proofs {} bus decisions {} fixed-row lists {} bytes {} blake3 {} source {}\n\
+            "KCBUNDLE proofs {} release macros checked {macros} bus decisions {} fixed-row lists {} \
+             bytes {} blake3 {} source {}\n\
              {pieces_line}\nKCBUNDLE section (d): {} bytes, {templates} templates, {hints} hint \
              keys; the bundle parsed in {parse_ms:.1} ms",
             proofs.len(),
@@ -97,8 +100,9 @@ pub const KC_GATE_ENV: [&str; 7] = [
 /// kc-release-gate`): each of `proofs` (name, published bytes) verified under `key` (a version-7
 /// key pinning the bundle `LAMBDA_DESIGNB_KC_BUNDLE` names) with the K / C walk in its shadow arm
 /// (capture, and the bundle's replay must equal it, else the proof is refused). Passes when every
-/// proof verifies (0 differences), every record of the bundle is visited by some proof, and the
-/// environment holds only [`KC_GATE_ENV`]. `Ok`: per record its groups and the proofs that cover
+/// proof verifies (0 differences), every record of the bundle is visited by some proof, every
+/// release macro passes the checks a verify runs on the ones it uses, and the environment holds
+/// only [`KC_GATE_ENV`]. `Ok`: the macros checked, per record its groups and the proofs that cover
 /// it, then the summary line. Needs the walk (`canon-tiers`).
 pub fn kc_release_gate(
     elf: &[u8],
@@ -129,6 +133,8 @@ pub fn kc_release_gate(
         use super::levels_file::BlockLevelsFile;
         use std::collections::BTreeMap;
         use std::sync::atomic::Ordering;
+        let macros = super::designb_host::verify::check_every_release_macro()
+            .map_err(|e| format!("KC RELEASE GATE: FAIL: {e}"))?;
         KC_SHADOW_ARM.store(true, Ordering::SeqCst);
         let take = || {
             GATE_HITS
@@ -154,7 +160,12 @@ pub fn kc_release_gate(
         }
         let (_, b) = release_bundle()?.ok_or("KC RELEASE GATE: refused: no K / C bundle read")?;
         let records: Vec<[u8; 32]> = b.records.keys().copied().collect();
-        gate_verdict(&records, &visits, uncovered)
+        let mut lines = gate_verdict(&records, &visits, uncovered)?;
+        lines.insert(
+            0,
+            format!("KC RELEASE GATE: {macros} release macros checked, structure and premises"),
+        );
+        Ok(lines)
     }
     #[cfg(not(all(
         feature = "parallel",

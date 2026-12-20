@@ -14378,9 +14378,8 @@ mod d10_tests {
         let (d, bu) = r2_cpu_global_class(&mark(quiet), d0, b0).expect("a quiet local interaction");
         assert_eq!((d.len(), bu.len()), (n - 1, n - 1), "dropped from both");
         let (d1, b1) = fresh();
-        let e = r2_cpu_global_class(&mark(loud), d1, b1)
-            .err()
-            .expect("a ts-carrying local interaction");
+        let e =
+            r2_cpu_global_class(&mark(loud), d1, b1).expect_err("a ts-carrying local interaction");
         assert!(e.contains("carries ts_base"), "{e}");
     }
 
@@ -14561,8 +14560,7 @@ mod d10_tests {
                 None => first = Some(d),
             }
             let e = r2_cpu_instance_delta(&*canon, &*unit, &*inst, width, vars, fpts + stride)
-                .err()
-                .expect("a final_pc_ts one row off");
+                .expect_err("a final_pc_ts one row off");
             assert!(e.contains("the instance's constant moves by"), "{e}");
         }
         let d = first.expect("a delta");
@@ -14643,8 +14641,7 @@ mod d10_tests {
                 }
                 let off = [values[0] + (1 << 18), values[1]];
                 let e = r2_instance_deltas(&*canon, &units, &*inst, width, vars, &off)
-                    .err()
-                    .expect("a base one page off");
+                    .expect_err("a base one page off");
                 assert!(e.contains("the instance's constant moves by"), "{e}");
             }
             // Review R-ROUTE2-D10B M1 (c): PAGE_Z / PAGE_P RUNS of 2 to 16 pages (log_pages 1..=4,
@@ -14760,8 +14757,7 @@ mod d10_tests {
                     None => first = Some(d),
                 }
                 let e = r2_cpu_instance_delta(&*canon, &*unit, &*inst, width, vars, ts + stride)
-                    .err()
-                    .expect("a ts_base one row off");
+                    .expect_err("a ts_base one row off");
                 assert!(e.contains("the instance's constant moves by"), "{e}");
             }
         }
@@ -14769,8 +14765,7 @@ mod d10_tests {
         assert!(on > 0, "ts_base reaches the bus");
         let bare = air(stride << 20, false);
         let e = r2_cpu_instance_delta(&*canon, &*unit, &*bare, width, 4, stride << 20)
-            .err()
-            .expect("an instance without its preprocessed column");
+            .expect_err("an instance without its preprocessed column");
         assert!(e.contains("constraint program"), "{e}");
         println!("D10 M2: {on} elements carry ts_base; the bare instance: {e}");
     }
