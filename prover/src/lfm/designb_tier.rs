@@ -934,6 +934,53 @@ mod tests {
         }
     }
 
+    /// ★ Compression 1 on a level that gives several chains is refused by name in the build that
+    /// closes with frontiers, by the call that prepares the level and so before anything of it is
+    /// committed or proved. The level is stated by its row counts alone, on the paths of one card and
+    /// of two; at a small block's counts the same call takes it, one chain with the frontier's form.
+    /// Left out: a real program's columns and its proof, which this call does not read.
+    #[test]
+    #[cfg(all(feature = "tier-key", not(feature = "tier-eval")))]
+    fn compression_one_refuses_several_chains_before_it_proves() {
+        use crate::lfm::last_level::ProofCompression;
+        use crate::lfm::levels::{ChainKind, build_level_shape};
+        use crate::lfm::wlfm::ProgramRows;
+        let profile = ProofCompression::One;
+        let level = |times: usize, kind: ChainKind| {
+            let rows = ProgramRows {
+                real: [
+                    249, 58797, 144129, 14324, 25065, 48777, 52638, 56, 16724, 24659, 0, 0, 0,
+                ]
+                .map(|n: usize| n * times),
+                width: crate::lfm::compiler::emit_rows(&[], 0, 0)
+                    .into_array()
+                    .map(|b| b.width),
+                greedy_lean_tail: false,
+                lean_tail: None,
+            };
+            build_level_shape(&rows, Some(3), (profile.stop(), 2), profile.last(), kind)
+        };
+        let small = level(1, ChainKind::Bound([7; 32])).expect("one chain is taken");
+        assert_eq!(
+            small.artifacts.config.format.paths,
+            multilinear::whir_chain::PathForm::Frontier
+        );
+        for kind in [ChainKind::Bound([7; 32]), ChainKind::TierClosing] {
+            let why = match level(64, kind) {
+                Ok(_) => panic!("{kind:?}: several chains taken"),
+                Err(why) => why,
+            };
+            for part in [
+                "chains",
+                "compression 1",
+                "--compression",
+                "LAMBDA_VM_COMPRESSION",
+            ] {
+                assert!(why.contains(part), "{kind:?}, no {part}: {why}");
+            }
+        }
+    }
+
     /// ★ The path form is no part of a last level's identity, which is the first thing its transcript
     /// absorbs: the prover settles the identity after it stamps the form, the verifier before. And
     /// the verifier's frame takes the stamped level, with no other word of its config changed.

@@ -1001,14 +1001,14 @@ impl TightShape {
 
 /// Refused by name: a last level of several chains in a file that closes with Merkle frontiers. The
 /// nodes carry no count, so the body holds one chain's. A wrap's last level is always one; only the
-/// two-level profile, on a large two-card block, gives more. Said by the prover when it prepares
-/// its last level, by the writer and by the verifier.
+/// two-level profile, on a large block, gives more. Said by the prover when it prepares its last
+/// level, by the writer and by the verifier.
 pub(crate) fn check_one_frontier_chain(chains: usize) -> Result<(), String> {
     if chains != 1 {
         return Err(format!(
             "the last level opens {chains} chains, and a file that closes with Merkle frontiers \
-             carries one: compression 1 (two levels, the default when --compression is left out) \
-             does not take this block on two cards; use --compression 3 or 4: refused"
+             carries one: compression 1 (two levels, the default when neither --compression nor \
+             LAMBDA_VM_COMPRESSION is set) does not take this block; set either to 3 or 4: refused"
         ));
     }
     Ok(())
