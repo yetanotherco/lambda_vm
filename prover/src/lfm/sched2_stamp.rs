@@ -703,7 +703,9 @@ impl StampInfo {
         for &(v, len) in &val_reads {
             let end = v.checked_add(len).ok_or("a read past 2^64")?;
             if let Some(a) = (v..end).find(|&a| !body_reads.has_const(a)) {
-                return Err(format!("its leaves read address {a}, which its body does not"));
+                return Err(format!(
+                    "its leaves read address {a}, which its body does not"
+                ));
             }
         }
         let baked = s.reads.iter().map(|&(i, _)| (i, 1));

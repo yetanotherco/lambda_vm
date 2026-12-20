@@ -234,11 +234,7 @@ fn group_stamps(
 
 /// Whether the recording and the walk take the same ports for release constants (or the zero
 /// cell): a leaf's body holds such a port by address, any other as a word.
-fn same_release(
-    abs: &dyn Fn(u64) -> bool,
-    absolute: &[bool],
-    ports: &[u64],
-) -> Result<(), String> {
+fn same_release(abs: &dyn Fn(u64) -> bool, absolute: &[bool], ports: &[u64]) -> Result<(), String> {
     let walk = |p: u64| {
         p == 0
             || usize::try_from(p)
@@ -482,7 +478,10 @@ mod tests {
         let e = same_release(&|a| a == 1, &walk, &[1, 3]).unwrap_err();
         assert!(e.contains("address 3") && e.contains("walk only"), "{e}");
         let e = same_release(&|a| a <= 3, &walk, &[1, 2]).unwrap_err();
-        assert!(e.contains("address 2") && e.contains("recording only"), "{e}");
+        assert!(
+            e.contains("address 2") && e.contains("recording only"),
+            "{e}"
+        );
     }
 
     /// A recorded cut is the piece cut's runs of leaves of one span: a live span its exact key, a
