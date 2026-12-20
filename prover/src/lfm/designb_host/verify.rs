@@ -339,6 +339,7 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
             val0,
             n_instrs,
             label,
+            nz: Default::default(),
         };
         if super::body_id(&body) != h {
             return Err(format!(
@@ -1212,6 +1213,10 @@ fn walk_schedule(
                      items)",
                     lib.records, lib.ms, lib.items
                 );
+            }
+            // Layout v3: the pinned piece library's templates the walk stamps.
+            if super::L1_ORDER_VERSION == 3 {
+                sched2::stamp::load(&key.rom, &key.facts)?;
             }
             Ok(WalkState {
                 rom: std::sync::Mutex::new(
@@ -2315,6 +2320,7 @@ mod tests {
             val0: n_words,
             n_instrs: 1,
             label: "test",
+            nz: Default::default(),
         }
     }
 

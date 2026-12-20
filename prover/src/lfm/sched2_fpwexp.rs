@@ -1195,7 +1195,7 @@ pub(super) fn hybrid(
                         lo: k,
                         hi: e,
                         tmpl,
-                        run: None,
+                        ..Default::default()
                     }),
                 }
                 k = e;
@@ -1251,6 +1251,7 @@ pub(super) fn hybrid(
                 &body_t,
                 &mut p_items,
                 0,
+                &p_tmpls,
             );
             p_range.insert(*u, (first, p_items.len()));
         }
@@ -1276,6 +1277,7 @@ pub(super) fn hybrid(
                             &body_t,
                             &mut sc,
                             mode,
+                            &p_tmpls,
                         );
                     }
                     std::hint::black_box(found);
@@ -1304,6 +1306,7 @@ pub(super) fn hybrid(
                         &body_t,
                         &mut scratch,
                         0,
+                        &p_tmpls,
                     );
                 }
                 std::hint::black_box(found);
@@ -2001,6 +2004,7 @@ fn hint_runs(
             hi: l + e.count as usize,
             tmpl: Some(ti),
             run: Some(e.stride.clone()),
+            ..Default::default()
         });
         keys.push(key);
     }

@@ -55,6 +55,8 @@ pub(crate) struct Prep {
     pub(crate) leaves: usize,
     /// The record's memory premises: its own structure checked, what each instance checks.
     prem: PremPlan,
+    /// The templates of its stamped calls' leaves (each call's template once).
+    called: Vec<u128>,
 }
 
 /// A recipe's payload range over a run of `count` repeats, or `None` when it leaves `[0, 2^64)`
@@ -71,6 +73,11 @@ impl Prep {
     /// `rec`'s structure under the ROM `rom`: every template held, its word count the run's; its
     /// memory premises by `facts` ([`PremPlan::of`]).
     pub(crate) fn of(rec: &GroupRec, rom: &RomMap, facts: &FactsMap) -> Result<Self, String> {
+        Self::shape(rec, rom, PremPlan::of(rec, facts)?)
+    }
+
+    /// `rec`'s structure under the ROM, its premises `prem`.
+    fn shape(rec: &GroupRec, rom: &RomMap, prem: PremPlan) -> Result<Self, String> {
         let br = body_runs(
             rec.runs
                 .iter()
@@ -175,8 +182,56 @@ impl Prep {
             max_b2,
             max_front,
             leaves,
-            prem: PremPlan::of(rec, facts)?,
+            prem,
+            called: Vec::new(),
         })
+    }
+
+    /// A walked group's structure: its record's; with stamped calls, the leaves between them as
+    /// such a record's, and each call's rows, leaves and premises from its template.
+    fn of_group(g: &GroupPart, rom: &RomMap, facts: &FactsMap) -> Result<Self, String> {
+        if g.calls.is_empty() {
+            return Self::of(&g.rec, rom, facts);
+        }
+        let mut p = Self::shape(&g.rec, rom, PremPlan::of_group(g, facts)?)?;
+        let mut seen = std::collections::HashSet::new();
+        for c in &g.calls {
+            let t = &c.info.prep;
+            for x in 0..NUM_CHIPS {
+                p.rows[x] += t.rows[x];
+            }
+            p.leaves += t.leaves;
+            if seen.insert(c.info.digest) {
+                p.called.extend(t.bruns.iter().map(|b| b.0));
+            }
+        }
+        Ok(p)
+    }
+
+    /// The record's first write and the end of its last ([`PremPlan::span`]).
+    pub(super) fn span(&self) -> Option<(u64, u64)> {
+        self.prem.span
+    }
+
+    /// A template's reads of its ports (its record's carried cells) and of release addresses, each
+    /// with its length, once; any other outside read is refused.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn reads(&self) -> Result<(Vec<(u32, u64)>, Vec<(u64, u64)>), String> {
+        let (mut ports, mut vals) = (Vec::new(), Vec::new());
+        for &(_, x, d, count, len) in &self.prem.outside {
+            for q in 0..if d == 0 { 1 } else { count } {
+                match rc_moved(&x, d.wrapping_mul(i64::from(q))) {
+                    Rc::Carried(i) => ports.push((i, len)),
+                    Rc::Val(v) => vals.push((v, len)),
+                    _ => return Err("a read of another kind".into()),
+                }
+            }
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        vals.sort_unstable();
+        vals.dedup();
+        Ok((ports, vals))
     }
 
     /// Chip `c`'s inner pages.
@@ -234,136 +289,245 @@ fn push_prog(progs: &mut Vec<Prog>, p: Prog) {
 impl PremPlan {
     /// The record's own premises, refused by name (leaf indices inside the record).
     pub(crate) fn of(rec: &GroupRec, facts: &FactsMap) -> Result<Self, String> {
-        let w0 = super::super::W_EXT0 as usize;
-        let wl = super::super::W_LOCAL as usize;
-        let mut progs: Vec<Prog> = Vec::new();
-        let mut end = 0u64;
-        let mut first: Option<u64> = None;
-        let mut outside = Vec::new();
-        let mut one = 0usize;
-        let mut leaf = 0u32;
+        let mut w = PremWalk::new(facts);
         for run in &rec.runs {
-            let f = facts.get(&run.body).ok_or_else(|| {
-                format!(
-                    "record leaf {leaf}'s template {:032x} has no facts",
-                    run.body
-                )
-            })?;
-            if run.base.len() < w0 + f.ext_len.len() || run.stride.len() != run.base.len() {
-                return Err(format!("record leaf {leaf} has too few words"));
+            w.run(run)?;
+        }
+        Ok(w.done())
+    }
+
+    /// [`Self::of`] for a group at its true bases with its stamped calls in their places.
+    fn of_group(g: &GroupPart, facts: &FactsMap) -> Result<Self, String> {
+        let mut w = PremWalk::new(facts);
+        let mut calls = g.calls.iter().peekable();
+        for k in 0..=g.rec.runs.len() {
+            while let Some(c) = calls.next_if(|c| c.run == k) {
+                w.call(c, g.ports_of(c), g.f)?;
             }
-            let n = u64::from(run.count);
-            if n == 0 {
-                return Err(format!("record leaf {leaf}: a run of no leaves"));
+            if let Some(run) = g.rec.runs.get(k) {
+                w.run(run)?;
             }
-            // The run's writes: leaf q writes [o + q·d, + span).
-            let own: Option<(u64, u64)> = if f.span > 0 {
-                match (run.base[wl], run.stride[wl]) {
-                    (Rc::Own(o), d) => {
-                        if n > 1 && (d < 0 || (d as u64) < f.span) {
-                            return Err(format!(
-                                "record leaf {}: its writes overlap the previous leaf's (one \
-                                 writer an address)",
-                                leaf + 1
-                            ));
-                        }
-                        Some((o, if n > 1 { d as u64 } else { f.span }))
-                    }
-                    (Rc::Val(0), _) => {
-                        return Err(format!("record leaf {leaf} writes the sink (address 0)"));
-                    }
-                    _ => {
+        }
+        if calls.next().is_some() {
+            return Err("a stamped call past its group's leaves".into());
+        }
+        Ok(w.done())
+    }
+}
+
+/// A record's leaves walked in order for its memory premises ([`PremPlan`]).
+struct PremWalk<'a> {
+    facts: &'a FactsMap,
+    progs: Vec<Prog>,
+    end: u64,
+    first: Option<u64>,
+    outside: Vec<(u32, Rc, i64, u32, u64)>,
+    one_by_one: usize,
+    leaf: u32,
+    /// The stamped calls' reads below the group taken already (address, length).
+    seen: std::collections::HashSet<(u64, u64)>,
+}
+
+impl<'a> PremWalk<'a> {
+    fn new(facts: &'a FactsMap) -> Self {
+        PremWalk {
+            facts,
+            progs: Vec::new(),
+            end: 0,
+            first: None,
+            outside: Vec::new(),
+            one_by_one: 0,
+            leaf: 0,
+            seen: Default::default(),
+        }
+    }
+
+    fn done(self) -> PremPlan {
+        PremPlan {
+            span: self.first.map(|a| (a, self.end)),
+            progs: self.progs,
+            outside: self.outside,
+            one_by_one: self.one_by_one,
+        }
+    }
+
+    /// A stamped call's leaves of a group at `f`: its template's own premises were checked at
+    /// load ([`StampInfo`](super::stamp::StampInfo)), so what is left is the call's: its writes
+    /// start at or past the group's writes before it, and every port its leaves read lies inside
+    /// them (a port of the group) or is read below the group, as its release addresses are, where
+    /// [`check_premises_v2`] checks it against the writes before the group.
+    fn call(&mut self, c: &super::stamp::CallPart, ports: &[u64], f: u64) -> Result<(), String> {
+        let (i, leaf) = (c.info, self.leaf);
+        for &(p, len) in &i.port_reads {
+            let a = ports[p as usize];
+            match a.checked_sub(f) {
+                Some(o) => {
+                    if !o
+                        .checked_add(len)
+                        .is_some_and(|hi| covers(&self.progs, o, hi))
+                    {
                         return Err(format!(
-                            "record leaf {leaf}'s write base is not the group's own address"
+                            "the stamped call at leaf {leaf} reads its group's +{o}..+{len}, which \
+                             no leaf before it writes (a read needs its one writer)"
                         ));
                     }
                 }
-            } else {
-                None
-            };
-            // Repeat q's own writes before it, from the run's base (`own_end`, as the entries'
-            // premises): contiguous `[o, o + q·span)`, else q intervals.
-            let own_end = |q: u64, lo: u64| -> Option<u64> {
-                let (o, d) = own?;
-                if q == 0 || lo < o {
-                    return None;
-                }
-                if d == f.span {
-                    let e = o + q * f.span;
-                    return (lo < e).then_some(e);
-                }
-                let p = (lo - o) / d;
-                let at = o + p * d;
-                (p < q && lo < at + f.span).then_some(at + f.span)
-            };
-            let covered = |q: u64, lo: u64, hi: u64| -> bool {
-                match own {
-                    Some((o, _)) if q > 0 && hi > o => {
-                        if lo >= o {
-                            own_end(q, lo).is_some_and(|e| hi <= e)
-                        } else {
-                            covers(&progs, lo, o) && own_end(q, o).is_some_and(|e| hi <= e)
-                        }
+                None => {
+                    if self.seen.insert((a, len)) {
+                        self.outside.push((leaf, Rc::Val(a), 0, 1, len));
                     }
-                    _ => covers(&progs, lo, hi),
-                }
-            };
-            // The reads, before each leaf's own writes.
-            for (k, &len) in f.ext_len.iter().enumerate() {
-                if len == 0 {
-                    continue;
-                }
-                let (x, d) = (run.base[w0 + k], run.stride[w0 + k]);
-                match x {
-                    Rc::Own(o) => {
-                        let (lo, top) = payload_range(o, d, run.count).ok_or_else(|| {
-                            format!("record leaf {leaf}: a read leaves [0, 2^64)")
-                        })?;
-                        // Every repeat inside the writes before the run: one check.
-                        if top.checked_add(len).is_some_and(|t| covers(&progs, lo, t)) {
-                            continue;
-                        }
-                        one += run.count as usize;
-                        for q in 0..n {
-                            let a = (i128::from(o) + i128::from(d) * i128::from(q)) as u64;
-                            if !a.checked_add(len).is_some_and(|hi| covered(q, a, hi)) {
-                                return Err(format!(
-                                    "record leaf {} reads its group's +{a}..+{len}, which no \
-                                     leaf before it writes (a read needs its one writer)",
-                                    leaf as u64 + q
-                                ));
-                            }
-                        }
-                    }
-                    Rc::Slot(_) => {
-                        return Err(format!("record leaf {leaf} reads at a literal lane"));
-                    }
-                    other => outside.push((leaf, other, d, run.count, len)),
                 }
             }
-            if let Some((o, d)) = own {
-                if o < end {
+        }
+        for &(v, len) in &i.val_reads {
+            if self.seen.insert((v, len)) {
+                self.outside.push((leaf, Rc::Val(v), 0, 1, len));
+            }
+        }
+        if let Some((a, e)) = i.prep.prem.span {
+            let at = |x: u64| {
+                c.a0.checked_add(x)
+                    .ok_or("a stamped call's writes overflow")
+            };
+            let (o, e) = (at(a)?, at(e)?);
+            if o < self.end {
+                return Err(format!(
+                    "the stamped call at leaf {leaf} writes from +{o}, inside the +{} its group's \
+                     leaves before it wrote (one writer an address)",
+                    self.end
+                ));
+            }
+            self.end = e;
+            self.first.get_or_insert(o);
+            for &(x, st, sp, n) in &i.prep.prem.progs {
+                push_prog(&mut self.progs, (x + c.a0, st, sp, n));
+            }
+        }
+        self.leaf += i.prep.leaves as u32;
+        Ok(())
+    }
+
+    /// One run of the record's leaves.
+    fn run(&mut self, run: &Run) -> Result<(), String> {
+        let w0 = super::super::W_EXT0 as usize;
+        let wl = super::super::W_LOCAL as usize;
+        let leaf = self.leaf;
+        let progs = &self.progs;
+        let f = self.facts.get(&run.body).ok_or_else(|| {
+            format!(
+                "record leaf {leaf}'s template {:032x} has no facts",
+                run.body
+            )
+        })?;
+        if run.base.len() < w0 + f.ext_len.len() || run.stride.len() != run.base.len() {
+            return Err(format!("record leaf {leaf} has too few words"));
+        }
+        let n = u64::from(run.count);
+        if n == 0 {
+            return Err(format!("record leaf {leaf}: a run of no leaves"));
+        }
+        // The run's writes: leaf q writes [o + q·d, + span).
+        let own: Option<(u64, u64)> = if f.span > 0 {
+            match (run.base[wl], run.stride[wl]) {
+                (Rc::Own(o), d) => {
+                    if n > 1 && (d < 0 || (d as u64) < f.span) {
+                        return Err(format!(
+                            "record leaf {}: its writes overlap the previous leaf's (one \
+                             writer an address)",
+                            leaf + 1
+                        ));
+                    }
+                    Some((o, if n > 1 { d as u64 } else { f.span }))
+                }
+                (Rc::Val(0), _) => {
+                    return Err(format!("record leaf {leaf} writes the sink (address 0)"));
+                }
+                _ => {
                     return Err(format!(
-                        "record leaf {leaf} writes from +{o}, inside the +{end} its group's leaves \
-                         before it wrote (one writer an address)"
+                        "record leaf {leaf}'s write base is not the group's own address"
                     ));
                 }
-                end = (n - 1)
-                    .checked_mul(d)
-                    .and_then(|x| x.checked_add(o))
-                    .and_then(|x| x.checked_add(f.span))
-                    .ok_or_else(|| format!("record leaf {leaf}'s writes overflow"))?;
-                first.get_or_insert(o);
-                push_prog(&mut progs, prog(o, d, f.span, n));
             }
-            leaf += run.count;
+        } else {
+            None
+        };
+        // Repeat q's own writes before it, from the run's base (`own_end`, as the entries'
+        // premises): contiguous `[o, o + q·span)`, else q intervals.
+        let own_end = |q: u64, lo: u64| -> Option<u64> {
+            let (o, d) = own?;
+            if q == 0 || lo < o {
+                return None;
+            }
+            if d == f.span {
+                let e = o + q * f.span;
+                return (lo < e).then_some(e);
+            }
+            let p = (lo - o) / d;
+            let at = o + p * d;
+            (p < q && lo < at + f.span).then_some(at + f.span)
+        };
+        let covered = |q: u64, lo: u64, hi: u64| -> bool {
+            match own {
+                Some((o, _)) if q > 0 && hi > o => {
+                    if lo >= o {
+                        own_end(q, lo).is_some_and(|e| hi <= e)
+                    } else {
+                        covers(progs, lo, o) && own_end(q, o).is_some_and(|e| hi <= e)
+                    }
+                }
+                _ => covers(progs, lo, hi),
+            }
+        };
+        // The reads, before each leaf's own writes.
+        for (k, &len) in f.ext_len.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let (x, d) = (run.base[w0 + k], run.stride[w0 + k]);
+            match x {
+                Rc::Own(o) => {
+                    let (lo, top) = payload_range(o, d, run.count)
+                        .ok_or_else(|| format!("record leaf {leaf}: a read leaves [0, 2^64)"))?;
+                    // Every repeat inside the writes before the run: one check.
+                    if top.checked_add(len).is_some_and(|t| covers(progs, lo, t)) {
+                        continue;
+                    }
+                    self.one_by_one += run.count as usize;
+                    for q in 0..n {
+                        let a = (i128::from(o) + i128::from(d) * i128::from(q)) as u64;
+                        if !a.checked_add(len).is_some_and(|hi| covered(q, a, hi)) {
+                            return Err(format!(
+                                "record leaf {} reads its group's +{a}..+{len}, which no \
+                                 leaf before it writes (a read needs its one writer)",
+                                leaf as u64 + q
+                            ));
+                        }
+                    }
+                }
+                Rc::Slot(_) => {
+                    return Err(format!("record leaf {leaf} reads at a literal lane"));
+                }
+                other => self.outside.push((leaf, other, d, run.count, len)),
+            }
         }
-        Ok(PremPlan {
-            span: first.map(|a| (a, end)),
-            progs,
-            outside,
-            one_by_one: one,
-        })
+        if let Some((o, d)) = own {
+            if o < self.end {
+                return Err(format!(
+                    "record leaf {leaf} writes from +{o}, inside the +{} its group's leaves \
+                     before it wrote (one writer an address)",
+                    self.end
+                ));
+            }
+            self.end = (n - 1)
+                .checked_mul(d)
+                .and_then(|x| x.checked_add(o))
+                .and_then(|x| x.checked_add(f.span))
+                .ok_or_else(|| format!("record leaf {leaf}'s writes overflow"))?;
+            self.first.get_or_insert(o);
+            push_prog(&mut self.progs, prog(o, d, f.span, n));
+        }
+        self.leaf += run.count;
+        Ok(())
     }
 }
 
@@ -855,6 +1019,49 @@ fn accumulate(
     part
 }
 
+/// Run `ri` of group `g`'s record (its structure `p`) at the group's interface, its first leaf
+/// `at`, as entries: one when its recipes all resolve affinely ([`super::resolve_run`]), else leaf
+/// by leaf ([`super::leaf_words`], its literal lanes from the run's first lane).
+fn run_entry(
+    g: &GroupPart,
+    p: &Prep,
+    ri: usize,
+    front_end: u64,
+    at: usize,
+    out: &mut Vec<Entry>,
+) -> Result<(), String> {
+    let run = &g.rec.runs[ri];
+    let n = run.base.len();
+    let (mut base, mut stride) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    if resolve_run(run, g, front_end, &mut base, &mut stride)? {
+        out.push(Entry {
+            body: run.body,
+            first_seg: at,
+            count: run.count,
+            seg_stride: 1,
+            base,
+            stride,
+        });
+        return Ok(());
+    }
+    let (_, slot0, spl) = p.rinfo[ri];
+    for q in 0..run.count {
+        let mut cur = slot0 + q as usize * spl as usize;
+        let mut w = Vec::with_capacity(n);
+        let q0 = i64::from(q);
+        leaf_words(run, q0, g, front_end, g.slots(), &mut cur, &mut w)?;
+        out.push(Entry {
+            body: run.body,
+            first_seg: at + q as usize,
+            count: 1,
+            seg_stride: 1,
+            stride: vec![0; w.len()],
+            base: w,
+        });
+    }
+    Ok(())
+}
+
 /// Level 1's schedule in version 2: the front's and the tail's entries (affine runs, leaf
 /// indices of the whole program) and the units (the groups), as items in program order.
 pub(crate) struct V2 {
@@ -893,7 +1100,7 @@ impl V2 {
             }
             n += p.leaves;
             if seen.insert(Arc::as_ptr(p) as usize) {
-                ids.extend(p.bruns.iter().map(|b| b.0));
+                ids.extend(p.bruns.iter().map(|b| b.0).chain(p.called.iter().copied()));
             }
         }
         ids.sort_unstable();
@@ -935,44 +1142,49 @@ impl V2 {
             .zip(self.preps.par_iter().zip(&firsts))
             .map(|(g, (p, &first))| -> Result<Vec<Entry>, String> {
                 let mut out = Vec::new();
-                let slots = g.slots();
-                let (mut base, mut stride) = (Vec::new(), Vec::new());
                 let mut at = first;
-                for (ri, run) in g.rec.runs.iter().enumerate() {
-                    if has(&run.body) {
-                        if resolve_run(run, g, parts.front_end, &mut base, &mut stride)? {
-                            out.push(Entry {
-                                body: run.body,
-                                first_seg: at,
-                                count: run.count,
-                                seg_stride: 1,
-                                base: base.clone(),
-                                stride: stride.clone(),
-                            });
-                        } else {
-                            let (_, slot0, spl) = p.rinfo[ri];
-                            for q in 0..run.count {
-                                let mut cur = slot0 + q as usize * spl as usize;
-                                let mut w = Vec::with_capacity(run.base.len());
-                                leaf_words(
-                                    run,
-                                    i64::from(q),
-                                    g,
-                                    parts.front_end,
-                                    slots,
-                                    &mut cur,
-                                    &mut w,
-                                )?;
-                                out.push(Entry {
-                                    body: run.body,
-                                    first_seg: at + q as usize,
-                                    count: 1,
-                                    seg_stride: 1,
-                                    stride: vec![0; w.len()],
-                                    base: w,
-                                });
+                let mut calls = g.calls.iter().peekable();
+                // A stamped call as a group of its own: its template's record at the call's bases,
+                // its ports the carried cells.
+                let mut own = GroupPart {
+                    rec: Arc::clone(&g.rec),
+                    args: Args {
+                        label: 0,
+                        carried: Vec::new(),
+                        answers: Vec::new(),
+                        hinted_end: 0,
+                    },
+                    cap: None,
+                    f: 0,
+                    b3: 0,
+                    b2: 0,
+                    cut: None,
+                    calls: Vec::new(),
+                    ports: Vec::new(),
+                };
+                for ri in 0..=g.rec.runs.len() {
+                    while let Some(c) = calls.next_if(|c| c.run == ri) {
+                        let t = &c.info.prep;
+                        if t.rows[b3] > 0 {
+                            own.rec = Arc::clone(&c.info.rec);
+                            own.args.carried.clear();
+                            own.args.carried.extend_from_slice(g.ports_of(c));
+                            (own.f, own.b3, own.b2) = (g.f + c.a0, g.b3 + c.b3, g.b2 + c.b2);
+                            let mut l = at;
+                            for (k, run) in own.rec.runs.iter().enumerate() {
+                                if has(&run.body) {
+                                    run_entry(&own, t, k, parts.front_end, l, &mut out)?;
+                                }
+                                l += run.count as usize;
                             }
                         }
+                        at += t.leaves;
+                    }
+                    let Some(run) = g.rec.runs.get(ri) else {
+                        break;
+                    };
+                    if has(&run.body) {
+                        run_entry(g, p, ri, parts.front_end, at, &mut out)?;
                     }
                     at += run.count as usize;
                 }
@@ -1009,9 +1221,7 @@ impl V2 {
 
 /// The leaves of a walk: the front's, every group's, the tail's.
 pub(crate) fn leaves_of(parts: &WalkParts) -> usize {
-    parts.front.len()
-        + parts.groups.iter().map(|g| g.rec.leaves()).sum::<usize>()
-        + parts.tail.len()
+    parts.front.len() + parts.groups.iter().map(GroupPart::leaves).sum::<usize>() + parts.tail.len()
 }
 
 /// Every template a walk uses (each record's once).
@@ -1024,6 +1234,12 @@ pub(crate) fn bodies_of(parts: &WalkParts, mut f: impl FnMut(u128)) {
         if seen.insert(Arc::as_ptr(&g.rec) as usize) {
             for r in &g.rec.runs {
                 f(r.body);
+            }
+            let mut called = std::collections::HashSet::new();
+            for c in &g.calls {
+                if called.insert(c.info.digest) {
+                    c.info.rec.runs.iter().for_each(|r| f(r.body));
+                }
             }
         }
     }
@@ -1066,7 +1282,7 @@ pub(crate) fn v2_of(
             {
                 return Ok(Arc::clone(p));
             }
-            let p = Arc::new(Prep::of(&g.rec, rom, facts)?);
+            let p = Arc::new(Prep::of_group(g, rom, facts)?);
             Ok(p)
         })
         .collect::<Result<_, String>>()?;
@@ -1322,7 +1538,7 @@ pub(crate) fn eval_v2(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Change L3's verifier half on real statements (box CPU, `#[ignore]`): per one-card job of
@@ -1645,13 +1861,14 @@ mod tests {
             val0: n_words,
             n_instrs: 1,
             label: "test",
+            nz: Default::default(),
         }
     }
 
-    const WB: u128 = 11; // writes [base, base + 2)
-    const RB: u128 = 12; // reads word 3 for 2 cells, writes [base, base + 1)
+    pub(crate) const WB: u128 = 11; // writes [base, base + 2)
+    pub(crate) const RB: u128 = 12; // reads word 3 for 2 cells, writes [base, base + 1)
 
-    fn key2() -> super::super::super::verify::ReleaseKey {
+    pub(crate) fn key2() -> super::super::super::verify::ReleaseKey {
         let mut rom = RomMap::default();
         rom.insert(WB, Arc::new(body1(&[(0, 0), (1, 0)], 3)));
         rom.insert(RB, Arc::new(body1(&[(0, 3), (1, 3), (0, 0)], 4)));
@@ -1664,7 +1881,7 @@ mod tests {
         }
     }
 
-    fn run(body: u128, count: u32, base: Vec<Rc>, stride: Vec<i64>) -> Run {
+    pub(crate) fn run(body: u128, count: u32, base: Vec<Rc>, stride: Vec<i64>) -> Run {
         Run {
             body,
             count,
@@ -1691,7 +1908,7 @@ mod tests {
 
     /// A walk: the front writes [1, 3) (one WB leaf); one group of `rec` at `f` reading the
     /// carried cells `carried`; no tail.
-    fn walk(rec: GroupRec, f: u64, carried: Vec<u64>) -> WalkParts {
+    pub(crate) fn walk(rec: GroupRec, f: u64, carried: Vec<u64>) -> WalkParts {
         let mut front = Flat::default();
         front.push(WB, &[1, 0, 0]);
         WalkParts {
@@ -1709,6 +1926,8 @@ mod tests {
                 b3: 0,
                 b2: 0,
                 cut: None,
+                calls: Vec::new(),
+                ports: Vec::new(),
             }],
             tail: Flat::default(),
             front_end: 3,

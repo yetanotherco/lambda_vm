@@ -174,6 +174,8 @@ fn runs_of(leaves: &[(u128, Vec<Rc>)]) -> (Vec<Run>, Vec<u64>) {
 struct RunsBuilder {
     runs: Vec<Run>,
     slots: Vec<u64>,
+    /// The next leaf starts a run (a stamped call stands before it).
+    cut: bool,
 }
 
 impl RunsBuilder {
@@ -213,7 +215,8 @@ impl RunsBuilder {
                 self.slots.push(*v);
             }
         }
-        if let Some(last) = self.runs.last_mut()
+        if !std::mem::take(&mut self.cut)
+            && let Some(last) = self.runs.last_mut()
             && last.body == body
             && last.base.len() == w.len()
         {
@@ -1280,6 +1283,11 @@ pub(crate) struct Stats {
     /// for; groups emitted in full after a stamped call's selects were read otherwise; stamped
     /// groups the full check compared with their full emission.
     pub(crate) stamped: usize,
+    /// A stamped group's calls and their ports ([`stamp::port_code`]), and under the full check
+    /// its whole record.
+    calls: Vec<stamp::CallPart>,
+    ports: Vec<u64>,
+    whole: Option<GroupRec>,
     pub(crate) stamped_leaves: usize,
     pub(crate) stamp_fallback: usize,
     pub(crate) stamp_checked: usize,
@@ -1836,16 +1844,21 @@ fn record_group(
     };
     let port_addrs: &[u64] = v3_lib.as_ref().map_or(&[], |l| &l.stamp_ports);
     let mut next = splices.iter().peekable();
+    // The stamped calls stay calls ([`stamp::CallPart`]), the record the leaves between them; the
+    // full check also makes the whole record, to compare with the full emission's.
+    let infos = stamp::infos().unwrap_or(&[]);
+    let mut whole = (!stamps.is_empty() && items::full_check()).then(RunsBuilder::default);
+    let mut calls: Vec<stamp::CallPart> = Vec::with_capacity(stamps.len() - hinted);
+    let mut leaf = 0usize;
     for k in 0..=per.len() {
         while let Some(s) = next.next_if(|s| s.leaf == k && !stamps[s.stamp].is_hints()) {
-            stamps[s.stamp].push(
-                &mut rb,
-                first,
-                (s.b3, s.b2),
-                port_addrs,
-                &port_rc,
-                &mut recipes,
-            )?;
+            let c = &stamps[s.stamp];
+            if let Some(w) = &mut whole {
+                c.push(w, first, (s.b3, s.b2), port_addrs, &port_rc, &mut recipes)?;
+            }
+            calls.push(c.part(infos, first, rb.runs.len(), leaf, (s.b3, s.b2))?);
+            leaf += c.leaves();
+            rb.cut = true;
         }
         if k == per.len() {
             break;
@@ -1869,11 +1882,17 @@ fn record_group(
             };
             recipes.push(r);
         }
-        rb.push(body, &recipes);
-        // A hint run's row: the rest of the run, each at the next cell.
-        if let Some(s) = next.next_if(|s| s.leaf == k) {
-            rb.repeat(body, &mut recipes, stamps[s.stamp].leaves())?;
+        // A hint run's row stands for the run, each hint at the next cell.
+        let n = next
+            .next_if(|s| s.leaf == k)
+            .map_or(1, |s| stamps[s.stamp].leaves());
+        for b in std::iter::once(&mut rb).chain(&mut whole) {
+            b.push(body, &recipes);
+            if n > 1 {
+                b.repeat(body, &mut recipes.clone(), n)?;
+            }
         }
+        leaf += n;
     }
     if next.next().is_some() {
         return Err(format!(
@@ -1881,11 +1900,69 @@ fn record_group(
         ));
     }
     (rec.runs, rec.slots) = (rb.runs, rb.slots);
+    st.whole = whole.map(|w| GroupRec {
+        runs: w.runs,
+        slots: w.slots,
+        ..rec.clone()
+    });
+    st.calls = calls;
+    st.ports = port_addrs
+        .iter()
+        .map(|&a| stamp::port_code(a, first))
+        .collect();
     st.post_parts[4] += tp.elapsed().as_secs_f64() * 1e3;
     st.post_ms += t_post.elapsed().as_secs_f64() * 1e3;
     let piece_reads = piece.reads;
     *spare = Some((instrs, piece_reads));
     Ok(rec)
+}
+
+/// Expands a group at its true bases, its stamped calls' leaves in their places (`calls`) or left
+/// out.
+fn expand_group(g: &GroupPart, front_end: u64, calls: bool, out: &mut Flat) {
+    if g.calls.is_empty() || !calls {
+        expand(
+            &g.rec,
+            g.f,
+            g.b3,
+            g.b2,
+            &g.args,
+            front_end,
+            g.cap.as_deref(),
+            out,
+        );
+        return;
+    }
+    out.off.push(0);
+    let (mut at, mut cur) = (0usize, 0usize);
+    let args = (&g.args.carried[..], &g.args.answers[..], g.args.label);
+    let mut glue = |to: usize, out: &mut Flat| {
+        let runs = &g.rec.runs[at..to];
+        expand_runs(
+            runs,
+            g.slots(),
+            &mut cur,
+            (g.f, g.b3, g.b2),
+            args,
+            front_end,
+            out,
+        );
+        at = to;
+    };
+    for c in &g.calls {
+        glue(c.run, out);
+        let i = c.info;
+        expand_runs(
+            &i.rec.runs,
+            &i.rec.slots,
+            &mut 0,
+            (g.f + c.a0, g.b3 + c.b3, g.b2 + c.b2),
+            (g.ports_of(c), &[], 0),
+            front_end,
+            out,
+        );
+    }
+    glue(g.rec.runs.len(), out);
 }
 
 /// Expands a group record at its true bases.
@@ -1899,36 +1976,45 @@ fn expand(
     captured: Option<&[u64]>,
     out: &mut Flat,
 ) {
-    let mut cur = 0usize;
-    let mut slot = 0usize;
     out.bodies.reserve(rec.leaves());
     if out.off.is_empty() {
         out.off.push(0);
     }
-    for run in &rec.runs {
+    let slots = captured.unwrap_or(&rec.slots);
+    let args = (&args.carried[..], &args.answers[..], args.label);
+    expand_runs(&rec.runs, slots, &mut 0, (f, b3, b2), args, front_end, out);
+}
+
+/// Runs expanded at true bases (first address, B3L and B2L rows) over argument cells (carried,
+/// answers) and a label: an `Rc::Slot` word takes the literal lane `slots[*cur]` and moves the
+/// cursor.
+fn expand_runs(
+    runs: &[Run],
+    slots: &[u64],
+    cur: &mut usize,
+    (f, b3, b2): (u64, u64, u64),
+    (carried, answers, label): (&[u64], &[u64], u64),
+    front_end: u64,
+    out: &mut Flat,
+) {
+    for run in runs {
         for q in 0..run.count as i64 {
             for (r, &d) in run.base.iter().zip(&run.stride) {
                 out.words.push(match rc_moved(r, d.wrapping_mul(q)) {
                     Rc::Own(o) => f + o,
                     Rc::B3(o) => b3 + o,
                     Rc::B2(o) => b2 + o,
-                    Rc::Carried(i) => args.carried[i as usize],
-                    Rc::Answer(i) => args.answers[i as usize],
+                    Rc::Carried(i) => carried[i as usize],
+                    Rc::Answer(i) => answers[i as usize],
                     Rc::FrontEnd(o) => front_end - o,
                     Rc::Val(v) => v,
                     Rc::Aff(base, slope) => {
-                        canon(&(FE::from(base) + FE::from(slope) * FE::from(args.label)))
+                        canon(&(FE::from(base) + FE::from(slope) * FE::from(label)))
                     }
-                    Rc::Slot(_) => match captured {
-                        Some(c) => {
-                            cur += 1;
-                            c[cur - 1]
-                        }
-                        None => {
-                            slot += 1;
-                            rec.slots[slot - 1]
-                        }
-                    },
+                    Rc::Slot(_) => {
+                        *cur += 1;
+                        slots[*cur - 1]
+                    }
                 });
             }
             out.bodies.push(run.body);
@@ -2438,9 +2524,28 @@ pub(crate) struct GroupPart {
     /// Layout v3: the group's cut from its own emission (an F / W / P group of the closed
     /// program under the pinned release), else `None`.
     pub(crate) cut: Option<(usize, Vec<items::V3Call>)>,
+    /// Layout v3: the group's stamped calls, in order, their leaves not in `rec` (whose runs then
+    /// are the leaves between them), and the calls' ports (true addresses).
+    calls: Vec<stamp::CallPart>,
+    ports: Vec<u64>,
 }
 
 impl GroupPart {
+    /// The group's leaves, its stamped calls' among them.
+    fn leaves(&self) -> usize {
+        self.rec.leaves() + self.stamped_leaves()
+    }
+
+    /// Its stamped calls' leaves.
+    fn stamped_leaves(&self) -> usize {
+        self.calls.iter().map(|c| c.info.prep.leaves).sum()
+    }
+
+    /// A stamped call's ports.
+    fn ports_of(&self, c: &stamp::CallPart) -> &[u64] {
+        &self.ports[c.ports.0..c.ports.1]
+    }
+
     /// The literal lanes its `Slot` words take, in expansion order.
     fn slots(&self) -> &[u64] {
         self.cap.as_deref().unwrap_or(&self.rec.slots)
@@ -2460,16 +2565,18 @@ pub(crate) struct WalkParts {
 
 /// Every leaf of the parts, expanded (base + offset adds), groups in parallel.
 fn expand_parts(parts: &WalkParts, workers: usize, st: &mut Stats) -> Vec<Flat> {
-    expand_parts_where(parts, workers, st, &|_| true)
+    expand_parts_where(parts, workers, st, &|_| true, true)
 }
 
 /// [`expand_parts`] with only the groups `keep` names expanded (every other group an empty
-/// part: layout v3's direct build takes it from its record).
+/// part: layout v3's direct build takes it from its record), a stamped call's leaves only with
+/// `calls`.
 fn expand_parts_where(
     parts: &WalkParts,
     workers: usize,
     st: &mut Stats,
     keep: &(dyn Fn(usize) -> bool + Sync),
+    calls: bool,
 ) -> Vec<Flat> {
     let t = Instant::now();
     let mut flats: Vec<Flat> = Vec::with_capacity(parts.groups.len() + 2);
@@ -2496,16 +2603,7 @@ fn expand_parts_where(
                         gflats.lock().unwrap()[i] = Some(out);
                         continue;
                     }
-                    expand(
-                        &g.rec,
-                        g.f,
-                        g.b3,
-                        g.b2,
-                        &g.args,
-                        parts.front_end,
-                        g.cap.as_deref(),
-                        &mut out,
-                    );
+                    expand_group(g, parts.front_end, calls, &mut out);
                     gflats.lock().unwrap()[i] = Some(out);
                 }
             });
@@ -2942,7 +3040,9 @@ fn walk_parts(
                         };
                         // A group whose reads of a stamped call's selects are not the recorded
                         // ones is emitted in full.
-                        let rec = match run(v3_collect.is_some() && !ctx.learn, &mut gst) {
+                        let stamping =
+                            v3_collect.is_some() && !ctx.learn && stamp::infos().is_some();
+                        let rec = match run(stamping, &mut gst) {
                             Err(e) if e == stamp::SELECTS => {
                                 gst.stamp_fallback += 1;
                                 run(false, &mut gst)?
@@ -2951,11 +3051,11 @@ fn walk_parts(
                         };
                         // The full check (tests, gates, `DBV_CROSS=1`): the group emitted in full
                         // gives the stamped record and cut.
-                        if v3_collect.is_some() && items::full_check() {
+                        if let Some(whole) = gst.whole.take() {
                             let cut = gst.v3_cut.take();
                             let mut all = Stats::default();
                             let full = run(false, &mut all)?;
-                            stamp::same_record(&rec, &full)
+                            stamp::same_record(&whole, &full)
                                 .and_then(|()| {
                                     (cut == all.v3_cut).then_some(()).ok_or("another cut".into())
                                 })
@@ -3265,6 +3365,12 @@ fn walk_parts(
                 b3,
                 b2,
                 cut: gst.v3_cut,
+                calls: gst.calls,
+                ports: gst
+                    .ports
+                    .into_iter()
+                    .map(|x| stamp::port_addr(x, f))
+                    .collect(),
             },
         )
         .collect();
@@ -3425,6 +3531,9 @@ fn leaf_words(
 /// ([`resolve_run`]), or, where it holds literal lanes or strided argument cells, leaf by leaf.
 /// Returns the leaves taken one by one.
 fn group_pieces(g: &GroupPart, front_end: u64, out: &mut Pieces) -> Result<usize, String> {
+    if !g.calls.is_empty() {
+        return Err("a group with stamped calls has no entries (layout v3 reads its items)".into());
+    }
     let slots = g.slots();
     let mut cur = 0usize;
     let mut literal = 0usize;
@@ -3694,7 +3803,7 @@ fn class_line(parts: &WalkParts, entries: &[Entry], st: &Stats) -> String {
         starts.push(at);
         let c = gm.get(i).map_or('?', |x| x.1).to_string();
         let ms = gm.get(i).map_or(0.0, |x| x.2);
-        let l = g.rec.leaves();
+        let l = g.leaves();
         add(c.clone(), [1.0, l as f64, g.rec.runs.len() as f64, 0.0, ms]);
         keys.push(c);
         at += l;
@@ -3797,7 +3906,7 @@ fn units_of_parts(parts: &WalkParts) -> Vec<(usize, usize)> {
     let mut out = Vec::with_capacity(parts.groups.len());
     let mut at = parts.front.len();
     for g in &parts.groups {
-        let l = g.rec.leaves();
+        let l = g.leaves();
         if l > 0 {
             out.push((at, at + l));
         }
@@ -5426,6 +5535,7 @@ mod tests {
                 val0: b.val0,
                 n_instrs: b.n_instrs,
                 label: b.label,
+                nz: Default::default(),
             };
             let c = (0..NUM_CHIPS).find(|&c| nb.rows[c] > 0).unwrap();
             let col = (0..nb.width[c]).find(|&col| !mask[c][col]).unwrap();

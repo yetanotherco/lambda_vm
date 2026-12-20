@@ -54,6 +54,8 @@ pub(crate) enum Stamped {
     /// A piece call: its template, first address, and its ports in the library's port list.
     Piece {
         stamp: &'static Stamp,
+        /// The template's place in the release ([`infos`]).
+        entry: u32,
         anchor: u64,
         ports: (usize, usize),
     },
@@ -161,6 +163,37 @@ impl StampCall {
         }
     }
 
+    /// The call as a part of its group, whose emission starts at `first`.
+    pub(super) fn part(
+        &self,
+        infos: &'static [Option<StampInfo>],
+        first: u64,
+        run: usize,
+        leaf: usize,
+        (b3, b2): (u64, u64),
+    ) -> Result<CallPart, String> {
+        match &self.what {
+            Stamped::Piece {
+                entry,
+                anchor,
+                ports,
+                ..
+            } => Ok(CallPart {
+                info: infos
+                    .get(*entry as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or("a stamped call of a template not loaded")?,
+                run,
+                leaf,
+                a0: anchor - first,
+                b3,
+                b2,
+                ports: *ports,
+            }),
+            Stamped::Hints { .. } => Err("a hint run has no template".into()),
+        }
+    }
+
     /// The call's unread select outputs, as offsets of the group from `first`.
     pub(crate) fn unread_into(&self, first: u64, out: &mut Vec<u64>) {
         if let Stamped::Piece { stamp, anchor, .. } = &self.what {
@@ -183,6 +216,7 @@ impl StampCall {
                 stamp,
                 anchor,
                 ports: (lo, hi),
+                ..
             } => {
                 let ports = addrs
                     .get(*lo..*hi)
@@ -413,6 +447,272 @@ impl Stamp {
     }
 }
 
+/// What a lane of a template's item holds of a call.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Comp {
+    Own,
+    B3,
+    B2,
+    Port(u32),
+}
+
+/// A pinned template as the verifier reads it at every stamped call, made once at the key's load
+/// ([`load`]): its leaves as a record whose carried cells are the call's ports, that record's
+/// structure and own memory premises, and its layout v3 template over the call's few bases.
+pub(crate) struct StampInfo {
+    pub(super) digest: [u8; 32],
+    pub(super) rec: Arc<GroupRec>,
+    pub(super) prep: units::Prep,
+    /// One repeat's leaves, each word a base of the call plus a constant, or a constant.
+    pub(super) tmpl: items::Tmpl,
+    comps: Vec<Comp>,
+    consts: Vec<u64>,
+    /// The ports and the release addresses its leaves read, with the lengths read (each once).
+    pub(super) port_reads: Vec<(u32, u64)>,
+    pub(super) val_reads: Vec<(u64, u64)>,
+}
+
+/// One stamped call of a group of the walk.
+#[derive(Clone)]
+pub(crate) struct CallPart {
+    pub(super) info: &'static StampInfo,
+    /// The glue run of the group's record it comes before.
+    pub(super) run: usize,
+    /// Its first leaf in the group.
+    pub(super) leaf: usize,
+    /// Its first address and B3L / B2L rows, from the group's.
+    pub(super) a0: u64,
+    pub(super) b3: u64,
+    pub(super) b2: u64,
+    /// Its ports in the group's port list ([`GroupPart::ports`]).
+    pub(super) ports: (usize, usize),
+}
+
+impl std::fmt::Debug for CallPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let k = super::super::super::kc_bundle::hex(&self.info.digest);
+        write!(f, "{k} at leaf {} (+{})", self.leaf, self.a0)
+    }
+}
+
+/// A port of the group's own cells, as an offset, until the group's first address is known.
+const OWN: u64 = 1 << 63;
+
+/// A port address of an emission from `first` in the group's port list.
+pub(super) fn port_code(a: u64, first: u64) -> u64 {
+    if a >= first { OWN | (a - first) } else { a }
+}
+
+/// [`port_code`]'s address with the group at `f`.
+pub(super) fn port_addr(x: u64, f: u64) -> u64 {
+    if x & OWN != 0 { f + (x & !OWN) } else { x }
+}
+
+/// The pinned release's templates ([`StampInfo`]), in its entries' order, once [`load`] made them
+/// (`None`: a template without its leaves, or with a leaf the key's ROM does not hold: its calls
+/// run their body).
+pub(crate) fn infos() -> Option<&'static [Option<StampInfo>]> {
+    INFOS.get()?.as_ref().ok()?.as_deref()
+}
+
+/// Whether the release's template `ix` is loaded ([`infos`]).
+pub(crate) fn loaded(ix: usize) -> bool {
+    infos().is_some_and(|v| v.get(ix).is_some_and(Option::is_some))
+}
+
+type Infos = Result<Option<Vec<Option<StampInfo>>>, String>;
+static INFOS: std::sync::OnceLock<Infos> = std::sync::OnceLock::new();
+
+/// Makes [`infos`] from the pinned bundle's piece library under the key's ROM (once a process). A
+/// template whose own memory premises fail, or whose layout v3 template does not give its leaves,
+/// refuses the bundle.
+pub(crate) fn load(rom: &RomMap, facts: &FactsMap) -> Result<(), String> {
+    INFOS
+        .get_or_init(|| {
+            let Some(rel) = super::super::super::kc_bundle::release_pieces()? else {
+                return Ok(None);
+            };
+            let t = Instant::now();
+            let all: Vec<_> = rel.stamps().collect();
+            let made = all
+                .par_iter()
+                .map(|&(d, n, s)| match s {
+                    Some(s) if s.runs.iter().all(|r| rom.contains_key(&r.body)) => {
+                        StampInfo::of(*d, n, s, rom, facts).map(Some).map_err(|e| {
+                            format!(
+                                "design B verify: the piece library's template {}: {e}: refused",
+                                super::super::super::kc_bundle::hex(d)
+                            )
+                        })
+                    }
+                    _ => Ok(None),
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            eprintln!(
+                "DBV PIECES: {} of {} pinned templates with their leaves checked at load in {:.0} ms",
+                made.iter().flatten().count(),
+                made.len(),
+                t.elapsed().as_secs_f64() * 1e3
+            );
+            Ok(Some(made))
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
+}
+
+impl StampInfo {
+    fn of(
+        digest: [u8; 32],
+        n_addrs: u64,
+        s: &Stamp,
+        rom: &RomMap,
+        facts: &FactsMap,
+    ) -> Result<Self, String> {
+        let rec = Arc::new(GroupRec {
+            runs: s.runs.clone(),
+            slots: s.lits.clone(),
+            addrs: n_addrs,
+            b3: s.b3,
+            b2: s.b2,
+            outputs: Vec::new(),
+            unread: s.unread.clone(),
+            front_reads: Vec::new(),
+            label: 0,
+            label_fixed: true,
+            stream: [0; 32],
+        });
+        let prep = units::Prep::of(&rec, rom, facts)?;
+        if prep.rows[compiler::chip::B3L] != s.b3 || prep.rows[compiler::chip::B2L] != s.b2 {
+            return Err("its B3L / B2L rows are not its leaves'".into());
+        }
+        if prep.span().is_some_and(|(_, end)| end > n_addrs) {
+            return Err("it writes past its addresses".into());
+        }
+        let (port_reads, val_reads) = prep.reads()?;
+        let leaves = kcclose::recipe_leaves(&rec);
+        let mut comps: Vec<Comp> = Vec::new();
+        let mut consts: Vec<u64> = Vec::new();
+        let (mut bodies, mut woff) = (Vec::new(), vec![0u32]);
+        // Per word: a base (its index) and an offset, or a constant (its index).
+        let mut words: Vec<(bool, u32, i64)> = Vec::new();
+        let mut lit = s.lits.iter();
+        for (body, w) in &leaves {
+            bodies.push(*body);
+            for r in w {
+                let (c, o) = match *r {
+                    Rc::Own(o) => (Ok(Comp::Own), o),
+                    Rc::B3(o) => (Ok(Comp::B3), o),
+                    Rc::B2(o) => (Ok(Comp::B2), o),
+                    Rc::Carried(i) => (Ok(Comp::Port(i)), 0),
+                    Rc::Val(v) => (Err(v), 0),
+                    Rc::Slot(_) => (Err(*lit.next().ok_or("a missing literal lane")?), 0),
+                    _ => return Err("a recipe of another kind".into()),
+                };
+                let o = i64::try_from(o).map_err(|_| "an offset past 2^63")?;
+                let ix = |n: Option<usize>, len: usize| n.unwrap_or(len) as u32;
+                words.push(match c {
+                    Ok(c) => {
+                        let i = ix(comps.iter().position(|x| *x == c), comps.len());
+                        if i as usize == comps.len() {
+                            comps.push(c);
+                        }
+                        (true, i, o)
+                    }
+                    Err(v) => {
+                        let i = ix(consts.iter().position(|x| *x == v), consts.len());
+                        if i as usize == consts.len() {
+                            consts.push(v);
+                        }
+                        (false, i, 0)
+                    }
+                });
+            }
+            woff.push(words.len() as u32);
+        }
+        let mut tmpl = items::tmpl_of(&bodies, &woff, &items::rom_rows(rom))?;
+        let n = comps.len() as u32;
+        tmpl.lane = words
+            .iter()
+            .map(|&(base, i, _)| if base { i } else { n + i })
+            .collect();
+        tmpl.cst_off = words.iter().map(|w| w.2).collect();
+        tmpl.nl = comps.len() + consts.len();
+        let info = StampInfo {
+            digest,
+            rec,
+            prep,
+            tmpl,
+            comps,
+            consts,
+            port_reads,
+            val_reads,
+        };
+        // The item's words at two interfaces against the record's own expansion (each word is
+        // affine in the interface with slope one or zero, so two points tell every base apart).
+        let ports = s.n_ports as u64;
+        for k in [1u64, 2] {
+            let base = |i: u64| k * (1 << 40) + (i * i + 3 * i) * (1 << 20) * k;
+            let at: Vec<u64> = (0..ports).map(|i| base(i + 4)).collect();
+            let (f, b3, b2) = (base(1), base(2), base(3));
+            let mut fl = Flat::default();
+            fl.off.push(0);
+            expand_runs(
+                &info.rec.runs,
+                &info.rec.slots,
+                &mut 0,
+                (f, b3, b2),
+                (&at, &[], 0),
+                0,
+                &mut fl,
+            );
+            let lanes = info.lanes(f, b3, b2, &at);
+            if fl.bodies != info.tmpl.bodies
+                || fl.off != info.tmpl.woff
+                || items::word_lanes(&info.tmpl, &lanes) != fl.words
+            {
+                return Err("its item does not give its leaves".into());
+            }
+        }
+        Ok(info)
+    }
+
+    /// The item lanes of a call at these bases and ports (true addresses).
+    pub(super) fn lanes(&self, f: u64, b3: u64, b2: u64, ports: &[u64]) -> Vec<u64> {
+        self.comps
+            .iter()
+            .map(|c| match *c {
+                Comp::Own => f,
+                Comp::B3 => b3,
+                Comp::B2 => b2,
+                Comp::Port(i) => ports[i as usize],
+            })
+            .chain(self.consts.iter().copied())
+            .collect()
+    }
+
+    /// The lanes' kinds for the reductions ([`pcut::word_kinds`]): a port in the group's own
+    /// cells (at or past `f`) as an own word, any other as a value.
+    pub(super) fn kinds(&self, f: u64, ports: &[u64]) -> Vec<u8> {
+        self.comps
+            .iter()
+            .map(|c| match *c {
+                Comp::Own => 0,
+                Comp::B3 => 1,
+                Comp::B2 => 2,
+                Comp::Port(i) => {
+                    if ports[i as usize] >= f {
+                        0
+                    } else {
+                        4
+                    }
+                }
+            })
+            .chain(self.consts.iter().map(|_| 4))
+            .collect()
+    }
+}
+
 /// The next `n` bytes.
 fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     if n > r.len() {
@@ -637,4 +937,169 @@ pub(super) fn of_call(
         reads: reads.into_iter().collect(),
         apart: apart.into_iter().collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::units::tests::{RB, WB, key2, run, walk};
+    use super::items::{V3Call, first_item_difference, l1_items_v3, rom_rows};
+    use super::*;
+
+    const D: [u8; 32] = [5; 32];
+
+    /// A call of one port: WB at +0 (writes [+0, +2)), then RB at +2 reading the port's two cells.
+    fn stamp() -> Stamp {
+        Stamp {
+            n_ports: 1,
+            runs: vec![
+                run(WB, 1, vec![Rc::Own(0), Rc::B3(0), Rc::B2(0)], vec![0; 3]),
+                run(
+                    RB,
+                    1,
+                    vec![Rc::Own(2), Rc::B3(0), Rc::B2(0), Rc::Carried(0)],
+                    vec![0; 4],
+                ),
+            ],
+            lits: Vec::new(),
+            leaves: 2,
+            b3: 0,
+            b2: 0,
+            unread: Vec::new(),
+            dropped: Vec::new(),
+            kept: Vec::new(),
+            reads: vec![(0, CELL)],
+            apart: Vec::new(),
+        }
+    }
+
+    fn info(s: &Stamp) -> Result<StampInfo, String> {
+        let k = key2();
+        StampInfo::of(D, 3, s, &k.rom, &k.facts)
+    }
+
+    /// The front writes [1, 3); the group at 3: one WB leaf at +0, then two stamped calls, the
+    /// first at +2 reading the WB leaf's cells, the second at +5 reading the front's.
+    fn parts(edit: impl Fn(&mut GroupPart)) -> WalkParts {
+        let i: &'static StampInfo = Box::leak(Box::new(info(&stamp()).expect("the template")));
+        let mut rb = RunsBuilder::default();
+        rb.push(WB, &[Rc::Own(0), Rc::B3(0), Rc::B2(0)]);
+        let rec = GroupRec {
+            runs: rb.runs,
+            addrs: 8,
+            ..(*i.rec).clone()
+        };
+        let mut w = walk(rec, 3, vec![1]);
+        let g = &mut w.groups[0];
+        let call = |leaf: usize, a0: u64, p: usize| CallPart {
+            info: i,
+            run: 1,
+            leaf,
+            a0,
+            b3: 0,
+            b2: 0,
+            ports: (p, p + 1),
+        };
+        g.calls = vec![call(1, 2, 0), call(3, 5, 1)];
+        g.ports = vec![3, 1];
+        let piece = |lo: usize| V3Call {
+            lo,
+            hi: lo + 2,
+            key: D,
+            hint: false,
+        };
+        g.cut = Some((5, vec![piece(1), piece(3)]));
+        edit(g);
+        w
+    }
+
+    fn premises(w: WalkParts) -> Result<usize, String> {
+        let k = key2();
+        let cache = Mutex::new(HashMap::new());
+        let mut v = units::v2_of(&w, &k.rom, &k.facts, &cache, false)?;
+        v.parts = Some(w);
+        units::check_premises_v2(&k, &v)
+    }
+
+    fn items(w: &WalkParts) -> Result<usize, String> {
+        let k = key2();
+        let rows = rom_rows(&k.rom);
+        let cut = w.groups[0].cut.as_ref().map(|c| &c.1[..]);
+        let of = |calls: bool| {
+            let fl = expand_parts_where(w, 1, &mut Stats::default(), &|_| true, calls);
+            let groups = if calls { &[][..] } else { &w.groups };
+            let v = l1_items_v3(&fl, &[cut], &[], Vec::new(), groups, None, None, &rows)?;
+            let n = v.check_expansion_held(&fl, &[], groups)?;
+            Ok::<_, String>((v, n))
+        };
+        // The items of the calls are the items of their expanded leaves.
+        let ((direct, _), (all, n)) = (of(false)?, of(true)?);
+        match first_item_difference(&all, &direct) {
+            None => Ok(n),
+            Some(i) => Err(format!("item {i} differs")),
+        }
+    }
+
+    /// ★ M1: a template's leaves survive the release form, and a changed template is refused at
+    /// load: a leaf of another body, a write over another, a read no leaf of it or port gives, its
+    /// rows, a cut form.
+    #[test]
+    fn a_changed_template_is_refused_at_load() {
+        let s = stamp();
+        info(&s).expect("the template");
+        let mut b = Vec::new();
+        s.encode(&mut b);
+        let mut r = &b[..];
+        assert_eq!(Stamp::decode(&mut r, 3).as_ref(), Some(&s));
+        assert!(r.is_empty());
+        assert_eq!(Stamp::decode(&mut &b[..b.len() - 1], 3), None);
+        // An address past the call's.
+        assert_eq!(Stamp::decode(&mut &b[..], 2), None);
+        let refused = |edit: &dyn Fn(&mut Stamp)| {
+            let mut s = stamp();
+            edit(&mut s);
+            info(&s).err().expect("refused")
+        };
+        refused(&|s| s.runs[0].body = RB);
+        let e = refused(&|s| s.runs[1].base[0] = Rc::Own(1));
+        assert!(e.contains("one writer an address"), "{e}");
+        let e = refused(&|s| s.runs[1].base[3] = Rc::Own(1));
+        assert!(e.contains("which no leaf before it writes"), "{e}");
+        let e = refused(&|s| s.b3 = 1);
+        assert!(e.contains("rows"), "{e}");
+        let e = refused(&|s| s.runs[1].base[0] = Rc::Own(7));
+        assert!(e.contains("past its addresses"), "{e}");
+    }
+
+    /// ★ M1: a stamped group's items and premises are its expanded leaves', and a changed call
+    /// record is refused: a port no leaf writes, a call over the leaves before it, a call in another
+    /// place or missing, a cut of another template.
+    #[test]
+    fn a_changed_stamped_call_is_refused() {
+        premises(parts(|_| ())).expect("an honest group");
+        assert_eq!(items(&parts(|_| ())), Ok(6));
+        let e = premises(parts(|g| g.ports[0] = 6)).unwrap_err();
+        assert!(e.contains("which no leaf before it writes"), "{e}");
+        let e = premises(parts(|g| g.ports[1] = 0)).unwrap_err();
+        assert!(e.contains("which no leaf before it writes"), "{e}");
+        let e = premises(parts(|g| g.calls[1].a0 = 4)).unwrap_err();
+        assert!(e.contains("one writer an address"), "{e}");
+        for edit in [
+            &(|g: &mut GroupPart| g.calls[1].leaf = 2) as &dyn Fn(&mut GroupPart),
+            &|g| {
+                g.calls.pop();
+            },
+            &|g| {
+                if let Some((_, c)) = &mut g.cut {
+                    c.pop();
+                }
+            },
+            &|g| {
+                if let Some((_, c)) = &mut g.cut {
+                    c[0].key[0] ^= 1;
+                }
+            },
+        ] {
+            assert!(items(&parts(edit)).is_err());
+        }
+    }
 }

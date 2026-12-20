@@ -19,6 +19,7 @@ pub(crate) fn diff(a: u64, b: u64) -> Option<i64> {
 }
 
 /// A template: a unit's leaves in emission order, each word as (lane, constant offset).
+#[derive(Clone)]
 pub(crate) struct Tmpl {
     pub(crate) bodies: Vec<u128>,
     /// Per leaf: its words' first index in `lane` / `cst_off`.
@@ -29,6 +30,19 @@ pub(crate) struct Tmpl {
     pub(crate) first: Vec<[u32; NUM_CHIPS]>,
     pub(crate) rows: [u64; NUM_CHIPS],
     pub(crate) nl: usize,
+}
+
+impl Tmpl {
+    /// The same leaves with every word a lane of its own.
+    fn words(&self) -> Self {
+        let nl = self.lane.len();
+        Tmpl {
+            lane: (0..nl as u32).collect(),
+            cst_off: vec![0; nl],
+            nl,
+            ..self.clone()
+        }
+    }
 }
 
 /// One top-level item: a template, its repeats, the first repeat's lanes and their deltas; the
@@ -216,6 +230,113 @@ pub(crate) fn tmpl_sums(
     TSums { s0, pairs }
 }
 
+/// A template piece's sums under its reduction: the constant and the folded delta per column, one
+/// sum per (reduced lane, column) and, when the deltas are not folded, one per (lane, column).
+type RedSums = (
+    Vec<FEE>,
+    Vec<FEE>,
+    Vec<(u32, u32, FEE)>,
+    Vec<(u32, u32, FEE)>,
+);
+
+/// [`red_sums`]' dense sums by reduced lane x width + column, and the places in use.
+#[derive(Default)]
+struct RedScratch {
+    sum: Vec<FEE>,
+    used: Vec<bool>,
+    list: Vec<u32>,
+}
+
+/// [`tmpl_sums`] of template `t`'s piece with the reduction `red` applied cell by cell: a constant
+/// lane's value and a relative lane's offset go into the cell's constant, a relative or explicit
+/// lane's coefficient onto its reduced lane, a folded delta into the column's.
+#[allow(clippy::too_many_arguments)]
+fn red_sums(
+    t: &Tmpl,
+    red: &Red,
+    rom: &RomMap,
+    c: usize,
+    (start, d): (usize, usize),
+    eqd: &[FEE],
+    w: usize,
+    sc: &mut RedScratch,
+) -> RedSums {
+    let mut s0 = vec![FEE::zero(); w];
+    let mut d0 = vec![FEE::zero(); w];
+    let mut lanes: IdMap<u64, FEE> = IdMap::default();
+    if sc.sum.len() < red.nred * w {
+        sc.sum.resize(red.nred * w, FEE::zero());
+        sc.used.resize(red.nred * w, false);
+    }
+    let end = start + (1usize << d);
+    // The leaf holding `start`.
+    let mut l = t.first.partition_point(|f| (f[c] as usize) <= start) - 1;
+    let mut row = start;
+    while row < end {
+        let b = &rom[&t.bodies[l]];
+        let nz = b.cells_of(c);
+        let f0 = t.first[l][c] as usize;
+        let hi = (f0 + b.rows[c] as usize).min(end);
+        let wo = t.woff[l] as usize;
+        while row < hi {
+            let e = &eqd[row - start];
+            let rr = row - f0;
+            for &(col, word, v) in &nz.cells[nz.at[rr] as usize..nz.at[rr + 1] as usize] {
+                let (mut cst, col) = (v, col as usize);
+                if word != NONE {
+                    let li = wo + word as usize;
+                    let lane = t.lane[li] as usize;
+                    if t.cst_off[li] != 0 {
+                        cst += fe_i64(t.cst_off[li]);
+                    }
+                    let x = match red.map[lane] {
+                        RL::Const(v) => {
+                            cst += FE::from(v);
+                            None
+                        }
+                        RL::Rel(a, k) => {
+                            if k != 0 {
+                                cst += fe_i64(k);
+                            }
+                            Some(a)
+                        }
+                        RL::Expl(x) => Some(x),
+                    };
+                    if let Some(x) = x {
+                        let i = x as usize * w + col;
+                        if !sc.used[i] {
+                            sc.used[i] = true;
+                            sc.list.push(i as u32);
+                        }
+                        sc.sum[i] += *e;
+                    }
+                    if !red.dfold {
+                        *lanes
+                            .entry(lane as u64 * w as u64 + col as u64)
+                            .or_insert_with(FEE::zero) += *e;
+                    } else if red.delta[lane] != 0 {
+                        d0[col] += &fe_i64(red.delta[lane]) * e;
+                    }
+                }
+                if cst != FE::zero() {
+                    s0[col] += &cst * e;
+                }
+            }
+            row += 1;
+        }
+        l += 1;
+    }
+    sc.list.sort_unstable();
+    let mut rp = Vec::with_capacity(sc.list.len());
+    for i in sc.list.drain(..) {
+        let i = i as usize;
+        sc.used[i] = false;
+        let x = std::mem::replace(&mut sc.sum[i], FEE::zero());
+        rp.push(((i / w) as u32, (i % w) as u32, x));
+    }
+    (s0, d0, rp, by_lane(lanes, w))
+}
+
 /// [`eval_desc`] under the base-relative reduction: per template piece the lanes' sums folded
 /// into the constant (constant lanes, the relative lanes' offsets, the folded deltas) and onto the
 /// anchors and explicit lanes; per page one product per (reduced lane, column).
@@ -270,47 +391,20 @@ pub(crate) fn eval_rel(
     };
     ph[0] += t0.elapsed().as_nanos() as f64;
     let t1 = Instant::now();
-    // (s0, d0, reduced pairs, delta pairs when not folded)
-    type RS = (
-        Vec<FEE>,
-        Vec<FEE>,
-        Vec<(u32, u32, FEE)>,
-        Vec<(u32, u32, FEE)>,
-    );
-    let sums: Vec<RS> = keys
+    let mut scratch = RedScratch::default();
+    let sums: Vec<RedSums> = keys
         .iter()
         .map(|((ti, start, d), _)| {
-            let ts = tmpl_sums(
+            red_sums(
                 &tmpls[*ti],
+                &reds[*ti],
                 rom,
                 c,
-                *start as usize,
-                *d as usize,
+                (*start as usize, *d as usize),
                 &eqs[*d as usize],
                 w,
-            );
-            let red = &reds[*ti];
-            let mut s0 = ts.s0;
-            let mut d0 = vec![FEE::zero(); w];
-            let mut rp: IdMap<u64, FEE> = IdMap::default();
-            let at = |x: u32, col: u32| u64::from(x) * w as u64 + u64::from(col);
-            let mut dp = Vec::new();
-            for (l, col, coef) in ts.pairs {
-                match red.map[l as usize] {
-                    RL::Const(v) => s0[col as usize] += &FE::from(v) * &coef,
-                    RL::Rel(a, k) => {
-                        s0[col as usize] += &fe_i64(k) * &coef;
-                        *rp.entry(at(a, col)).or_insert_with(FEE::zero) += coef;
-                    }
-                    RL::Expl(x) => *rp.entry(at(x, col)).or_insert_with(FEE::zero) += coef,
-                }
-                if red.dfold {
-                    d0[col as usize] += &fe_i64(red.delta[l as usize]) * &coef;
-                } else {
-                    dp.push((l, col, coef));
-                }
-            }
-            (s0, d0, by_lane(rp, w), dp)
+                &mut scratch,
+            )
         })
         .collect();
     ph[1] += t1.elapsed().as_nanos() as f64;
@@ -380,12 +474,49 @@ pub(crate) fn rom_rows(rom: &RomMap) -> impl Fn(u128) -> Option<[u32; NUM_CHIPS]
 }
 
 /// A group's call: a piece call with its template (leaves `lo..hi`), or glue (a miss included).
+#[derive(Default)]
 pub(crate) struct GCall {
     pub(crate) lo: usize,
     pub(crate) hi: usize,
     pub(crate) tmpl: Option<usize>,
     /// A hint run (the crate's one call for `hi - lo` hints): its per-hint stride.
     pub(crate) run: Option<Vec<i64>>,
+    /// A stamped call: its item's template and lanes (its leaves not in the group's leaf list).
+    pub(super) stamp: Option<GStamp>,
+    /// The stamped leaves before it: its first leaf in the group is `lo + shift`.
+    pub(super) shift: usize,
+}
+
+/// A stamped call's item: its template (over the call's bases; `tmpl` of its [`GCall`] is the same
+/// leaves' with every word a lane), lanes and kinds.
+pub(super) struct GStamp {
+    tmpl: usize,
+    lanes: Vec<u64>,
+    kinds: Vec<u8>,
+}
+
+/// Every word of one repeat of template `t` at `lanes`.
+pub(crate) fn word_lanes(t: &Tmpl, lanes: &[u64]) -> Vec<u64> {
+    t.lane
+        .iter()
+        .zip(&t.cst_off)
+        .map(|(&l, &o)| lanes[l as usize].wrapping_add(o as u64))
+        .collect()
+}
+
+/// Item `it` over the template `ti` of its leaves with every word a lane.
+fn word_item(it: &It, t: &Tmpl, ti: usize) -> It {
+    let of = |l: &u32| *l as usize;
+    It {
+        tmpl: ti,
+        n: it.n,
+        lanes: word_lanes(t, &it.lanes),
+        delta: t.lane.iter().map(|l| it.delta[of(l)]).collect(),
+        leaf0: it.leaf0,
+        per: it.per,
+        kinds: t.lane.iter().map(|l| it.kinds[of(l)]).collect(),
+        red: Vec::new(),
+    }
 }
 
 /// A piece template: the call's leaves, every word its own lane (a leaf template the ROM does not
@@ -495,9 +626,12 @@ pub(crate) fn assemble(
     body_t: &HashMap<u128, usize>,
     items: &mut Vec<It>,
     mode: u8,
+    tmpls: &[Tmpl],
 ) {
-    let mut open: Option<usize> = None;
+    // The open item, and its leaves' template with every word a lane.
+    let mut open: Option<(usize, usize)> = None;
     for c in calls {
+        let leaf0 = leaf0 + c.shift;
         if (mode == 1 && c.tmpl.is_none()) || (mode == 2 && c.tmpl.is_some()) {
             open = None;
             continue;
@@ -519,14 +653,50 @@ pub(crate) fn assemble(
                 });
             }
             Some(ti) => {
-                let (a, b) = (fl.off[c.lo] as usize, fl.off[c.hi] as usize);
-                let lanes = &fl.words[a..b];
-                if let Some(oi) = open
-                    && items[oi].tmpl == ti
-                    && rule_m(&mut items[oi], lanes)
+                // Rule M over the words: over a stamped template's bases when both calls are its
+                // (every base is a word up to a constant), else over the words themselves.
+                if let Some((oi, ot)) = open
+                    && ot == ti
                 {
+                    let it = &mut items[oi];
+                    let same = c.stamp.as_ref().map_or(ti, |g| g.tmpl) == it.tmpl;
+                    let words;
+                    let lanes = match &c.stamp {
+                        Some(g) if same => &g.lanes[..],
+                        Some(g) => {
+                            words = word_lanes(&tmpls[g.tmpl], &g.lanes);
+                            &words
+                        }
+                        None => &fl.words[fl.off[c.lo] as usize..fl.off[c.hi] as usize],
+                    };
+                    if same || it.tmpl == ti {
+                        if rule_m(it, lanes) {
+                            continue;
+                        }
+                    } else {
+                        let mut w = word_item(it, &tmpls[it.tmpl], ti);
+                        if rule_m(&mut w, lanes) {
+                            *it = w;
+                            continue;
+                        }
+                    }
+                }
+                if let Some(g) = &c.stamp {
+                    items.push(It {
+                        tmpl: g.tmpl,
+                        n: 1,
+                        lanes: g.lanes.clone(),
+                        delta: vec![0; g.lanes.len()],
+                        leaf0: leaf0 + c.lo,
+                        per: tmpls[g.tmpl].bodies.len(),
+                        kinds: g.kinds.clone(),
+                        red: Vec::new(),
+                    });
+                    open = Some((items.len() - 1, ti));
                     continue;
                 }
+                let (a, b) = (fl.off[c.lo] as usize, fl.off[c.hi] as usize);
+                let lanes = &fl.words[a..b];
                 items.push(It {
                     tmpl: ti,
                     n: 1,
@@ -537,7 +707,7 @@ pub(crate) fn assemble(
                     kinds: kinds4[a..b].to_vec(),
                     red: Vec::new(),
                 });
-                open = Some(items.len() - 1);
+                open = Some((items.len() - 1, ti));
             }
             None => {
                 open = None;
@@ -620,7 +790,7 @@ impl V3 {
     /// value + repeat x delta + the template's offset, exactly in the integers) is the walk's
     /// leaves, leaf for leaf, in order. Returns the leaves checked.
     pub(crate) fn check_expansion(&self, parts: &[Flat]) -> Result<usize, String> {
-        self.check_expansion_held(parts, &[])
+        self.check_expansion_held(parts, &[], &[])
     }
 
     /// [`Self::check_expansion`] where part `pi` may be held (`held[pi]` leaves, its flat empty:
@@ -632,9 +802,10 @@ impl V3 {
         &self,
         parts: &[Flat],
         held: &[usize],
+        groups: &[GroupPart],
     ) -> Result<usize, String> {
-        // Per part: its first leaf, its leaves, its flat (none: held).
-        let mut segs: Vec<(usize, usize, Option<&Flat>)> = Vec::with_capacity(parts.len());
+        // Per segment: its first leaf, its leaves, its flat and its first leaf there (none: held).
+        let mut segs: Vec<(usize, usize, Option<(&Flat, usize)>)> = Vec::with_capacity(parts.len());
         let mut total = 0usize;
         for (pi, fl) in parts.iter().enumerate() {
             let h = held.get(pi).copied().unwrap_or(0);
@@ -644,9 +815,34 @@ impl V3 {
                 }
                 segs.push((total, h, None));
                 total += h;
-            } else if fl.len() > 0 {
-                segs.push((total, fl.len(), Some(fl)));
-                total += fl.len();
+                continue;
+            }
+            // A stamped call's leaves are its template's, tied to them at load; the leaves between
+            // the calls are checked. Calls next to each other are one held segment.
+            let (mut g0, mut shift) = (0usize, 0usize);
+            let calls = pi.checked_sub(1).and_then(|g| groups.get(g));
+            for c in calls.map_or(&[][..], |g| &g.calls[..]) {
+                let l = c
+                    .leaf
+                    .checked_sub(shift)
+                    .filter(|&l| l >= g0 && l <= fl.len())
+                    .ok_or_else(|| format!("layout v3: part {pi}: a stamped call's place"))?;
+                if l > g0 {
+                    segs.push((total, l - g0, Some((fl, g0))));
+                    total += l - g0;
+                    g0 = l;
+                }
+                let h = c.info.prep.leaves;
+                match segs.last_mut() {
+                    Some((_, n, None)) if shift > 0 => *n += h,
+                    _ => segs.push((total, h, None)),
+                }
+                total += h;
+                shift += h;
+            }
+            if fl.len() > g0 {
+                segs.push((total, fl.len() - g0, Some((fl, g0))));
+                total += fl.len() - g0;
             }
         }
         let mut at = 0usize;
@@ -671,13 +867,13 @@ impl V3 {
             if at + span > start + len {
                 return Err(format!("layout v3: item {ii} runs past its part"));
             }
-            let Some(fl) = fl else {
+            let Some((fl, g0)) = fl else {
                 at += span;
                 continue;
             };
             for q in 0..it.n as usize {
                 for j in 0..nb {
-                    let l = at - start + q * nb + j;
+                    let l = g0 + at - start + q * nb + j;
                     let (body, words) = (fl.bodies[l], fl.words_of(l));
                     let (a, b) = (t.woff[j] as usize, t.woff[j + 1] as usize);
                     if body != t.bodies[j] || words.len() != b - a {
@@ -723,6 +919,7 @@ pub(crate) fn l1_items_v3(
     cuts: &[Option<&[V3Call]>],
     closed: &[Option<Arc<super::kcclose::KcClosed>>],
     mut direct: Vec<Option<Vec<super::kcclose::DirectItem>>>,
+    groups: &[GroupPart],
     shapes: Option<&super::kcclose::ClosedLib>,
     kinds: Option<&[Vec<u8>]>,
     rom: RowsOf<'_>,
@@ -731,6 +928,7 @@ pub(crate) fn l1_items_v3(
         || cuts.len() != parts.len() - 2
         || !(closed.is_empty() || closed.len() == cuts.len())
         || !(direct.is_empty() || direct.len() == cuts.len())
+        || !(groups.is_empty() || groups.len() == cuts.len())
     {
         return Err(format!(
             "layout v3: {} cuts and {} closed lists for {} parts",
@@ -744,10 +942,14 @@ pub(crate) fn l1_items_v3(
     let mut same_body: HashMap<(Vec<u128>, Vec<u32>), usize> = HashMap::new();
     let mut body_t: HashMap<u128, usize> = HashMap::new();
     let mut class_t: Vec<Option<usize>> = Vec::new();
+    let mut stamp_t: HashMap<[u8; 32], (usize, usize)> = HashMap::new();
     let mut leaf_at = 0usize;
     for (pi, fl) in parts.iter().enumerate() {
-        let n = fl.len();
         let inner = pi != 0 && pi != parts.len() - 1;
+        // The group's stamped calls (the verifier): `fl` holds the leaves between them.
+        let group = groups.get(pi.wrapping_sub(1)).filter(|_| inner);
+        let mut stamped = group.map_or(&[][..], |g| &g.calls[..]).iter().peekable();
+        let n = fl.len() + group.map_or(0, GroupPart::stamped_leaves);
         // A K / C group (no cut) whose release macro's closed items fit its leaves takes them, one
         // item each.
         let held = match closed.get(pi.wrapping_sub(1)) {
@@ -850,22 +1052,25 @@ pub(crate) fn l1_items_v3(
         }
         let cut = if inner { cuts[pi - 1] } else { None };
         let mut calls: Vec<GCall> = Vec::new();
-        let glue = |lo: usize, hi: usize, calls: &mut Vec<GCall>| {
+        // Leaves `lo..hi` of the group, none stamped, `shift` stamped leaves before them.
+        let glue = |lo: usize, hi: usize, shift: usize, calls: &mut Vec<GCall>| {
             if hi <= lo {
                 return;
             }
+            let (lo, hi) = (lo - shift, hi - shift);
             match calls.last_mut() {
-                Some(last) if last.tmpl.is_none() && last.run.is_none() && last.hi == lo => {
+                Some(last) if last.tmpl.is_none() && last.shift == shift && last.hi == lo => {
                     last.hi = hi
                 }
                 _ => calls.push(GCall {
                     lo,
                     hi,
-                    tmpl: None,
-                    run: None,
+                    shift,
+                    ..Default::default()
                 }),
             }
         };
+        let mut shift = 0usize;
         let mut at = 0usize;
         let mut hint: Option<(usize, usize)> = None;
         for c in cut.unwrap_or(&[]) {
@@ -881,9 +1086,10 @@ pub(crate) fn l1_items_v3(
                     Some((a, b)) if b == c.lo => hint = Some((a, c.hi)),
                     _ => {
                         if let Some((a, b)) = hint.take() {
-                            hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
+                            let at = (a, b, shift);
+                            hint_items(fl, at, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
                         }
-                        glue(at, c.lo, &mut calls);
+                        glue(at, c.lo, shift, &mut calls);
                         hint = Some((c.lo, c.hi));
                     }
                 }
@@ -891,12 +1097,59 @@ pub(crate) fn l1_items_v3(
                 continue;
             }
             if let Some((a, b)) = hint.take() {
-                hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
+                let at = (a, b, shift);
+                hint_items(fl, at, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
             }
-            glue(at, c.lo, &mut calls);
+            glue(at, c.lo, shift, &mut calls);
+            if let Some(s) = stamped.next_if(|s| s.leaf == c.lo) {
+                let (i, g) = (
+                    s.info,
+                    group.ok_or("layout v3: a stamped call of no group")?,
+                );
+                if c.hi - c.lo != i.prep.leaves || i.digest != c.key {
+                    return Err(format!(
+                        "layout v3: part {pi}: the cut's call at leaf {} is not the stamped one",
+                        c.lo
+                    ));
+                }
+                let (word, own) = match stamp_t.get(&i.digest) {
+                    Some(&t) => t,
+                    None => {
+                        // The leaves' template with every word a lane names them in the items.
+                        let word = *same_body
+                            .entry((i.tmpl.bodies.clone(), i.tmpl.woff.clone()))
+                            .or_insert_with(|| {
+                                v.tmpls.push(i.tmpl.words());
+                                v.tmpls.len() - 1
+                            });
+                        v.tmpls.push(i.tmpl.clone());
+                        let t = (word, v.tmpls.len() - 1);
+                        stamp_t.insert(i.digest, t);
+                        t
+                    }
+                };
+                let ports = g.ports_of(s);
+                calls.push(GCall {
+                    tmpl: Some(word),
+                    stamp: Some(GStamp {
+                        tmpl: own,
+                        lanes: i.lanes(g.f + s.a0, g.b3 + s.b3, g.b2 + s.b2, ports),
+                        kinds: i.kinds(g.f, ports),
+                    }),
+                    shift: c.lo,
+                    ..Default::default()
+                });
+                shift += i.prep.leaves;
+                at = c.hi;
+                continue;
+            }
+            let (lo, hi) = (c.lo - shift, c.hi - shift);
+            if hi > fl.len() {
+                return Err(format!("layout v3: part {pi}: a call past its leaves"));
+            }
             let ti = match piece_t.get(&c.key) {
                 Some(&ti) => {
-                    if v.tmpls[ti].bodies[..] != fl.bodies[c.lo..c.hi] {
+                    if v.tmpls[ti].bodies[..] != fl.bodies[lo..hi] {
                         return Err(format!(
                             "layout v3: part {pi}: two calls of one key hold different leaves"
                         ));
@@ -904,7 +1157,7 @@ pub(crate) fn l1_items_v3(
                     ti
                 }
                 None => {
-                    let t = piece_tmpl(fl, c.lo, c.hi, rom)?;
+                    let t = piece_tmpl(fl, lo, hi, rom)?;
                     let ti = *same_body
                         .entry((t.bodies.clone(), t.woff.clone()))
                         .or_insert_with(|| {
@@ -916,17 +1169,24 @@ pub(crate) fn l1_items_v3(
                 }
             };
             calls.push(GCall {
-                lo: c.lo,
-                hi: c.hi,
+                lo,
+                hi,
                 tmpl: Some(ti),
-                run: None,
+                shift,
+                ..Default::default()
             });
             at = c.hi;
         }
         if let Some((a, b)) = hint.take() {
-            hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
+            let at = (a, b, shift);
+            hint_items(fl, at, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
         }
-        glue(at, n, &mut calls);
+        if stamped.next().is_some() {
+            return Err(format!(
+                "layout v3: part {pi}: a stamped call the group's cut does not hold"
+            ));
+        }
+        glue(at, n, shift, &mut calls);
         for c in calls.iter().filter(|c| c.tmpl.is_none()) {
             for x in c.lo..c.hi {
                 let body = fl.bodies[x];
@@ -954,7 +1214,7 @@ pub(crate) fn l1_items_v3(
             }
         }
         let k4 = part_kinds(kinds, pi, fl)?;
-        assemble(fl, &k4, &calls, leaf_at, &body_t, &mut v.items, 0);
+        assemble(fl, &k4, &calls, leaf_at, &body_t, &mut v.items, 0, &v.tmpls);
         leaf_at += n;
     }
     Ok(v)
@@ -1027,17 +1287,21 @@ fn closed_fit(fl: &Flat, c: &super::kcclose::KcClosed) -> Option<Vec<(Vec<u64>, 
     Some(out)
 }
 
-/// A run of hint calls (leaves `lo..hi`) as items: one call per affine run of one body (template:
+/// A run of hint calls (leaves `lo..hi` of the group, `shift` stamped leaves before them) as items:
+/// one call per affine run of one body (template:
 /// the one leaf; its count and stride the run's).
 fn hint_items(
     fl: &Flat,
-    lo: usize,
-    hi: usize,
+    (lo, hi, shift): (usize, usize, usize),
     rom: RowsOf<'_>,
     same_body: &mut HashMap<(Vec<u128>, Vec<u32>), usize>,
     tmpls: &mut Vec<Tmpl>,
     calls: &mut Vec<GCall>,
 ) -> Result<(), String> {
+    let (lo, hi) = (lo - shift, hi - shift);
+    if hi > fl.len() {
+        return Err("layout v3: a hint call past its leaves".into());
+    }
     let per: Vec<(u128, &[u64])> = (lo..hi).map(|k| (fl.bodies[k], fl.words_of(k))).collect();
     for e in affine_runs(&per, |p| p.0, |p| p.1) {
         let l = lo + e.first_seg;
@@ -1053,6 +1317,8 @@ fn hint_items(
             hi: l + e.count as usize,
             tmpl: Some(ti),
             run: Some(e.stride.clone()),
+            shift,
+            ..Default::default()
         });
     }
     Ok(())
@@ -1068,35 +1334,31 @@ pub(crate) fn full_check() -> bool {
     std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") || FULL_CHECK.load(Ordering::Relaxed)
 }
 
-/// The first item (or template, as `items.len()` + its index) where `a` and `b` differ.
+/// The first item where `a` and `b` differ: templates compare by their leaves and each item by its
+/// words (a template may take its words from fewer lanes; the kinds only steer the reductions).
 pub(crate) fn first_item_difference(a: &V3, b: &V3) -> Option<usize> {
+    let mut same: std::collections::HashSet<(usize, usize)> = Default::default();
     for (i, (x, y)) in a.items.iter().zip(&b.items).enumerate() {
-        if x.tmpl != y.tmpl
-            || x.n != y.n
-            || x.lanes != y.lanes
-            || x.delta != y.delta
+        let (s, t) = (&a.tmpls[x.tmpl], &b.tmpls[y.tmpl]);
+        if !same.contains(&(x.tmpl, y.tmpl)) {
+            if s.bodies != t.bodies || s.woff != t.woff || s.first != t.first || s.rows != t.rows {
+                return Some(i);
+            }
+            same.insert((x.tmpl, y.tmpl));
+        }
+        let moved = |it: &It, t: &Tmpl| -> Vec<i64> {
+            t.lane.iter().map(|&l| it.delta[l as usize]).collect()
+        };
+        if x.n != y.n
             || x.leaf0 != y.leaf0
             || x.per != y.per
-            || x.kinds != y.kinds
+            || word_lanes(s, &x.lanes) != word_lanes(t, &y.lanes)
+            || moved(x, s) != moved(y, t)
         {
             return Some(i);
         }
     }
-    if a.items.len() != b.items.len() {
-        return Some(a.items.len().min(b.items.len()));
-    }
-    for (i, (x, y)) in a.tmpls.iter().zip(&b.tmpls).enumerate() {
-        if x.bodies != y.bodies
-            || x.woff != y.woff
-            || x.lane != y.lane
-            || x.cst_off != y.cst_off
-            || x.first != y.first
-            || x.rows != y.rows
-        {
-            return Some(a.items.len() + i);
-        }
-    }
-    (a.tmpls.len() != b.tmpls.len()).then_some(a.items.len() + a.tmpls.len().min(b.tmpls.len()))
+    (a.items.len() != b.items.len()).then_some(a.items.len().min(b.items.len()))
 }
 
 /// ★ The verifier's layout v3 of level 1 from its walk: the walk's leaves ([`expand_parts`]),
@@ -1151,7 +1413,13 @@ pub(crate) fn verifier_v3(
     let closed_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let is_direct: Vec<bool> = direct.iter().map(Option::is_some).collect();
-    let flats = expand_parts_where(parts, workers, &mut Stats::default(), &|i| !is_direct[i]);
+    let flats = expand_parts_where(
+        parts,
+        workers,
+        &mut Stats::default(),
+        &|i| !is_direct[i],
+        false,
+    );
     let expand_ms = t.elapsed().as_secs_f64() * 1e3;
     let n = flats.len();
     let mut held = vec![0usize; n];
@@ -1173,7 +1441,8 @@ pub(crate) fn verifier_v3(
     let leaves: Vec<usize> = flats[1..n - 1]
         .iter()
         .zip(&held[1..n - 1])
-        .map(|(f, &h)| f.len() + h)
+        .zip(&parts.groups)
+        .map(|((f, &h), g)| f.len() + h + g.stamped_leaves())
         .collect();
     let raw: Vec<&Option<(usize, Vec<V3Call>)>> = parts.groups.iter().map(|g| &g.cut).collect();
     let cuts = super::pcut::fit_cuts(&raw, &leaves)?;
@@ -1224,13 +1493,14 @@ pub(crate) fn verifier_v3(
         &cuts,
         &closed,
         direct,
+        &parts.groups,
         Some(lib),
         Some(&kinds),
         &rows_of,
     )?;
     let items_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    let checked = v.check_expansion_held(&flats, &held)?;
+    let checked = v.check_expansion_held(&flats, &held, &parts.groups)?;
     let check_ms = t.elapsed().as_secs_f64() * 1e3;
     // The full check (the gates' and tests' arm, [`FULL_CHECK`]; diagnostic `DBV_CROSS=1`): every
     // group expanded, the items built from the leaves alone (no direct build) must be these items,
@@ -1238,21 +1508,7 @@ pub(crate) fn verifier_v3(
     let full = if full_check {
         let t = Instant::now();
         let all = expand_parts(parts, workers, &mut Stats::default());
-        let mut kinds_all: Vec<Vec<u8>> = Vec::with_capacity(n);
-        kinds_all.push(vec![3; all[0].words.len()]);
-        for g in &parts.groups {
-            kinds_all.push(super::pcut::word_kinds(&g.rec));
-        }
-        kinds_all.push(vec![3; all[n - 1].words.len()]);
-        let w = l1_items_v3(
-            &all,
-            &cuts,
-            &closed,
-            Vec::new(),
-            None,
-            Some(&kinds_all),
-            &rows_of,
-        )?;
+        let w = l1_items_v3(&all, &cuts, &closed, Vec::new(), &[], None, None, &rows_of)?;
         if let Some(at) = first_item_difference(&w, &v) {
             return Err(format!(
                 "layout v3: the direct items differ from the items of the expanded leaves at \
@@ -1343,7 +1599,16 @@ pub(crate) fn prover_v3_items(
     }
     let rows_of = |b: u128| rows.get(&b).copied();
     let closed = super::kcclose::closed_of(keys)?;
-    let v = l1_items_v3(&parts, &cuts, &closed, Vec::new(), None, None, &rows_of)?;
+    let v = l1_items_v3(
+        &parts,
+        &cuts,
+        &closed,
+        Vec::new(),
+        &[],
+        None,
+        None,
+        &rows_of,
+    )?;
     eprintln!(
         "PAGED L1 V3 KC: {} K / C groups closed, {} not fitting ({} K / C keys, {} held); {} items",
         v.kc.0,
@@ -1386,7 +1651,7 @@ mod tests {
             _ => None,
         };
         let mut fl = parts(6);
-        let v = l1_items_v3(&fl, &[], &[], Vec::new(), None, None, &rows).expect("the items");
+        let v = l1_items_v3(&fl, &[], &[], Vec::new(), &[], None, None, &rows).expect("the items");
         assert_eq!(v.check_expansion(&fl), Ok(7));
         assert_eq!(v.totals().unwrap()[0], 6 + 2);
         fl[0].words[3] += 1;
@@ -1397,7 +1662,7 @@ mod tests {
         let e = v.check_expansion(&fl).unwrap_err();
         assert!(e.contains("another body"), "{e}");
         // A leaf template the rows do not hold is refused, not a panic.
-        let e = l1_items_v3(&fl, &[], &[], Vec::new(), None, None, &rows)
+        let e = l1_items_v3(&fl, &[], &[], Vec::new(), &[], None, None, &rows)
             .err()
             .expect("refused");
         assert!(e.contains("is not in the key"), "{e}");
@@ -1420,13 +1685,14 @@ mod tests {
             g.push(9, &[500 + k, 1]);
         }
         fl.insert(1, g);
-        let v = l1_items_v3(&fl, &[None], &[], Vec::new(), None, None, &rows).expect("the items");
+        let v =
+            l1_items_v3(&fl, &[None], &[], Vec::new(), &[], None, None, &rows).expect("the items");
         assert_eq!(v.check_expansion(&fl), Ok(11));
         let mut held_parts = fl.clone();
         held_parts[1] = Flat::default();
         held_parts[1].off.push(0);
         let held = [0, 4, 0];
-        assert_eq!(v.check_expansion_held(&held_parts, &held), Ok(7));
+        assert_eq!(v.check_expansion_held(&held_parts, &held, &[]), Ok(7));
         let gi = v
             .items
             .iter()
@@ -1438,17 +1704,19 @@ mod tests {
             ..V3::default()
         };
         m.items[gi].n += 1;
-        let e = m.check_expansion_held(&held_parts, &held).unwrap_err();
+        let e = m.check_expansion_held(&held_parts, &held, &[]).unwrap_err();
         assert!(e.contains("runs past its part"), "{e}");
         m.items[gi].n -= 1;
         m.items[gi].leaf0 += 1;
-        let e = m.check_expansion_held(&held_parts, &held).unwrap_err();
+        let e = m.check_expansion_held(&held_parts, &held, &[]).unwrap_err();
         assert!(e.contains("starts at leaf"), "{e}");
         m.items[gi].leaf0 -= 1;
-        let e = m.check_expansion_held(&held_parts, &[0, 5, 0]).unwrap_err();
+        let e = m
+            .check_expansion_held(&held_parts, &[0, 5, 0], &[])
+            .unwrap_err();
         assert!(e.contains("the items hold"), "{e}");
         // A held part with leaves of its own is refused.
-        assert!(m.check_expansion_held(&fl, &held).is_err());
+        assert!(m.check_expansion_held(&fl, &held, &[]).is_err());
     }
 
     fn clone_it(it: &It) -> It {
@@ -1498,6 +1766,8 @@ mod tests {
                 b3: 0,
                 b2: 0,
                 cut: None,
+                calls: Vec::new(),
+                ports: Vec::new(),
             };
             let mut fl = Flat::default();
             expand(&g.rec, g.f, g.b3, g.b2, &g.args, 0, None, &mut fl);
@@ -1520,6 +1790,8 @@ mod tests {
             b3: 0,
             b2: 0,
             cut: None,
+            calls: Vec::new(),
+            ports: Vec::new(),
         };
         assert!(super::super::kcclose::direct_fit(&c, &g, 0).is_none());
     }

@@ -36,7 +36,7 @@ use kc_body::piece::{PieceKey, PieceOut, Ports, Wires};
 use math::field::traits::IsPrimeField;
 
 use super::super::designb_host::L1_ORDER_VERSION;
-use super::super::designb_host::sched2::stamp::{Stamp, StampCall, Stamped};
+use super::super::designb_host::sched2::stamp::{Stamp, StampCall, Stamped, loaded};
 use super::super::word::ext_word;
 use super::{Addr, Bit, Cell, Ext, Felt, Instr, LfmBuilder, NO_WORD, census_hook};
 use crate::tables::types::{FE, FEE, GoldilocksField};
@@ -833,8 +833,7 @@ impl LfmBuilder {
     fn stamp_piece<O: PieceOut<LfmBuilder>>(
         &mut self,
         lib: &mut PieceLib,
-        t: &'static Template,
-        st: &'static Stamp,
+        (t, st, entry): (&'static Template, &'static Stamp, u32),
         label: &'static str,
         id: u32,
     ) -> O {
@@ -876,6 +875,7 @@ impl LfmBuilder {
             at,
             what: Stamped::Piece {
                 stamp: st,
+                entry,
                 anchor,
                 ports: (p0, stamp_ports.len()),
             },
@@ -1085,9 +1085,11 @@ impl LfmBuilder {
                 && let Some(t) = ix.map(|ix| &rel.entries[ix].t)
                 && let Some(st) = &t.stamp
                 && t.cap_tables == 0
+                && ix.is_some_and(loaded)
                 && st.fits(&lib.ports, |a| self.is_release(a))
             {
-                let out = self.stamp_piece(&mut lib, t, st, key.label, id);
+                let entry = ix.unwrap_or_default() as u32;
+                let out = self.stamp_piece(&mut lib, (t, st, entry), key.label, id);
                 self.pieces = Some(lib);
                 return out;
             }
@@ -1718,9 +1720,11 @@ impl PieceRelease {
             .find(|&i| *self.entries[i].words == *key)
     }
 
-    /// How many templates have their leaves.
-    pub(crate) fn stamped(&self) -> usize {
-        self.entries.iter().filter(|e| e.t.stamp.is_some()).count()
+    /// Every template's leaves and key digest, in the entries' order.
+    pub(crate) fn stamps(&self) -> impl Iterator<Item = (&[u8; 32], u64, Option<&Stamp>)> {
+        self.entries
+            .iter()
+            .map(|e| (&e.digest, e.t.n_addrs, e.t.stamp.as_ref()))
     }
 
     /// ★ Layout v3's cut library for one F / W / P group's full emission, the same on the prover
@@ -2188,7 +2192,7 @@ mod tests {
         );
         b2.set_pieces(Some(lib));
         stripped(|| call(&mut b2, x2, y2, None, false));
-        let mut lib = b2.take_pieces().unwrap();
+        let lib = b2.take_pieces().unwrap();
         assert_eq!((lib.stats.replayed, lib.stats.other_modes), (0, 1));
     }
 
@@ -2197,13 +2201,17 @@ mod tests {
     /// under its own.
     #[test]
     fn a_template_stands_only_for_calls_under_its_own_code_rows() {
-        let mut b = LfmBuilder::new().with_uniform_literals(true);
-        b.felt_const(FE::from(77u64));
-        b.close_pool();
-        let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
-        let y = KcBuild::felt_lit(&mut b, FE::from(5u64));
-        let (x, y) = (KcBuild::felt_ext(&mut b, x), KcBuild::felt_ext(&mut b, y));
-        let (word, row) = b
+        let builder = || {
+            let mut b = LfmBuilder::new().with_uniform_literals(true);
+            b.felt_const(FE::from(77u64));
+            b.close_pool();
+            let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
+            let y = KcBuild::felt_lit(&mut b, FE::from(5u64));
+            let (x, y) = (KcBuild::felt_ext(&mut b, x), KcBuild::felt_ext(&mut b, y));
+            (b, x, y)
+        };
+        let (word, row) = builder()
+            .0
             .const_pool
             .iter()
             .map(|(w, a)| (*w, a.0))
@@ -2212,10 +2220,9 @@ mod tests {
         let rows = [(word, row)];
         let states: [Option<&[([u64; 4], u64)]>; 3] = [None, Some(&[]), Some(&rows)];
         for recorded in states {
-            let mut lib = PieceLib::new(PieceMode::Replay);
-            lib.modes = Some(super::PieceModes::of(&b));
+            let (mut b, x, y) = builder();
             b.set_kc_codes(recorded);
-            b.set_pieces(Some(Box::new(lib)));
+            b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Replay))));
             call(&mut b, x, y, None, false);
             for now in states {
                 b.set_kc_codes(now);
@@ -2225,8 +2232,6 @@ mod tests {
                 assert_eq!(after.calls, before.calls + 1);
                 assert_eq!(after.replayed > before.replayed, now == recorded);
             }
-            b.set_kc_codes(None);
-            b.take_pieces();
         }
     }
 
@@ -2301,7 +2306,8 @@ mod tests {
             let lib = itemized(cap);
             assert_eq!((lib.calls.len(), lib.stats.other_modes), (1, 0), "{cap:?}");
             assert!(lib.calls[0].0 > 0, "{cap:?}");
-            assert_eq!(lib.ids, vec![(d, true)], "{cap:?}");
+            assert_eq!(lib.ids, vec![([0; 32], false), (d, true)], "{cap:?}");
+            assert_eq!(lib.calls[0].3, 1, "{cap:?}");
             assert_eq!(cut_of(&lib), Ok(want.clone()), "{cap:?}");
         }
         // Another cap check emitted: other modes, the cut refused by name.
@@ -2333,7 +2339,7 @@ mod tests {
         assert!(rel.template_by_digest(&d).is_some() && rel.hint_key() == Some(hint));
         // A replay from the parsed library.
         let lib2 = rel.library_for(&b).unwrap();
-        assert!(lib2.marks);
+        assert_eq!(lib2.marks, super::RELEASE_MARKS);
         b.set_pieces(Some(lib2));
         let n2 = b.next_addr();
         let (e2, _) = stripped(|| call(&mut b, x, y, None, false));
@@ -2355,7 +2361,7 @@ mod tests {
         refused(&t, "a mode out of range");
         // The template's digest (after version, modes and the count).
         let mut t = bytes.clone();
-        t[10] ^= 1;
+        t[11] ^= 1;
         refused(&t, "digest");
         // Another builder mode: refused.
         let lean = {
@@ -2377,13 +2383,13 @@ mod tests {
             let _ = call(&mut b, x, y, None, false);
             let lib = b.take_pieces().unwrap();
             assert_eq!(lib.calls.len(), 1);
-            lib.ids.clone()
+            lib.ids[lib.calls[0].3 as usize]
         };
-        assert_eq!(itemized(rel), vec![(d, true)]);
+        assert_eq!(itemized(rel), (d, true));
         let mut empty = PieceLib::new(PieceMode::Full);
         empty.modes = lib.modes;
         let empty = empty.release_bytes(L1_ORDER_VERSION, &[hint], &HashMap::new());
         let none: &'static PieceRelease = Box::leak(Box::new(PieceRelease::parse(&empty).unwrap()));
-        assert_eq!(itemized(none), vec![(d, false)]);
+        assert_eq!(itemized(none), ([0; 32], false));
     }
 }

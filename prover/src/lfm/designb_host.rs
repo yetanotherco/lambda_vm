@@ -145,9 +145,41 @@ pub(crate) struct Body {
     val0: u32,
     pub(crate) n_instrs: u32,
     pub(crate) label: &'static str,
+    /// Per chip, its cells that are not zero, made at first use ([`Body::cells_of`]).
+    nz: [std::sync::OnceLock<NzCells>; NUM_CHIPS],
+}
+
+/// A body's cells of one chip that are not a zero constant: row `r`'s are `at[r]..at[r + 1]`, each
+/// its column, its constant and its word (`NONE`: none).
+#[derive(Default)]
+pub(crate) struct NzCells {
+    pub(crate) at: Vec<u32>,
+    pub(crate) cells: Vec<(u32, u32, FE)>,
 }
 
 impl Body {
+    /// Chip `c`'s cells that are not a zero constant.
+    pub(crate) fn cells_of(&self, c: usize) -> &NzCells {
+        self.nz[c].get_or_init(|| {
+            let (n, w) = (self.rows[c] as usize, self.width[c]);
+            let mut out = NzCells {
+                at: Vec::with_capacity(n + 1),
+                cells: Vec::new(),
+            };
+            out.at.push(0);
+            for r in 0..n {
+                for col in 0..w {
+                    let (v, word) = (self.cst[c][r * w + col], self.word[c][r * w + col]);
+                    if word != NONE || v != FE::zero() {
+                        out.cells.push((col as u32, word, v));
+                    }
+                }
+                out.at.push(out.cells.len() as u32);
+            }
+            out
+        })
+    }
+
     /// A body known by its rows per chip only (the prover's page order reads nothing else).
     pub(crate) fn rows_only(rows: [u32; NUM_CHIPS]) -> Self {
         Self {
@@ -159,6 +191,7 @@ impl Body {
             val0: 0,
             n_instrs: 0,
             label: "",
+            nz: Default::default(),
         }
     }
 
@@ -779,6 +812,7 @@ fn derive(
         val0: w_val0,
         n_instrs: seg.len() as u32,
         label,
+        nz: Default::default(),
     };
     (h.fin(), words, body)
 }
@@ -3703,6 +3737,7 @@ pub(crate) mod tests {
                 val0: b.val0,
                 n_instrs: b.n_instrs,
                 label: b.label,
+                nz: Default::default(),
             };
             let c = (0..NUM_CHIPS).find(|&c| nb.rows[c] > 0).unwrap();
             let col = (0..nb.width[c]).find(|&col| !mask[c][col]).unwrap();
@@ -5644,6 +5679,7 @@ pub(crate) mod tests {
                 val0,
                 n_instrs,
                 label,
+                nz: Default::default(),
             };
             if body_id(&body) != h {
                 return Err(format!(
