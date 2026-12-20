@@ -45,10 +45,8 @@ fn seg_digests(
                 let base = *bases.entry(*arena as u64).or_insert(*index);
                 *index -= base;
             }
-            if structure {
-                if let Instr::Const { value, .. } = ins {
-                    *value = [FE::zero(); 4];
-                }
+            if structure && let Instr::Const { value, .. } = ins {
+                *value = [FE::zero(); 4];
             }
         }
         let addrs = if first == u64::MAX {
@@ -760,7 +758,7 @@ pub(super) fn hybrid(
     use crate::lfm::wlfm::TableSource;
     let body_w: Vec<usize> = {
         let b = rom.values().next().expect("a body");
-        (0..NUM_CHIPS).map(|c| b.width[c] as usize).collect()
+        (0..NUM_CHIPS).map(|c| b.width[c]).collect()
     };
     if body_w != widths {
         println!(
@@ -1283,7 +1281,7 @@ pub(super) fn hybrid(
                     for (u, calls, kinds4, keys) in &p_units {
                         if mode == 1 {
                             for key in keys {
-                                found += piece_t.get(key).is_some() as usize;
+                                found += piece_t.contains_key(key) as usize;
                             }
                         }
                         assemble(
@@ -1313,7 +1311,7 @@ pub(super) fn hybrid(
                 let mut found = 0usize;
                 for (u, calls, kinds4, keys) in &p_units {
                     for key in keys {
-                        found += piece_t.get(key).is_some() as usize;
+                        found += piece_t.contains_key(key) as usize;
                     }
                     assemble(
                         &flats[u + 1],

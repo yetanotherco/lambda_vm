@@ -3,7 +3,8 @@
 // - every file (any extension: Rust, included assembly, test data) under `src/`, plus the
 //   `Cargo.toml` and any `build.rs`, of the prover, of every crate reachable from it through
 //   `path = "..."` dependencies (transitively), and of the CLI (`bin/cli`);
-// - the workspace's `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml`;
+// - the workspace's `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml`, and this file, so a change of
+//   the rule itself moves the stamp;
 // - the build's enabled cargo features (`CARGO_FEATURE_*`), sorted.
 // Each file is folded as its path relative to the workspace and its bytes, in sorted path order.
 // Any read error fails (the build panics): no file is skipped silently. Test-only sources are kept
@@ -101,7 +102,12 @@ pub fn chain_files(
             files.push(build);
         }
     }
-    for f in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
+    for f in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "prover/chain_code.rs",
+    ] {
         files.push(ws.join(f));
     }
     let mut rel = Vec::with_capacity(files.len());

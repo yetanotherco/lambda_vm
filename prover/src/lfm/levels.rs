@@ -9944,9 +9944,9 @@ mod canon_choice_tests {
         ] {
             for f in [0.3, 0.5, 0.8, 1.0, 1.3, 1.7, 2.2, 3.1, 4.5, 7.0] {
                 let mut real = base;
-                for c in 1..real.len() {
+                for (c, rows) in real.iter_mut().enumerate().skip(1) {
                     if c != super::super::compiler::chip::PUBLIC {
-                        real[c] = (real[c] as f64 * f) as usize;
+                        *rows = (*rows as f64 * f) as usize;
                     }
                 }
                 cases.push((index, rows(real, tail)));

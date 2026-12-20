@@ -1069,7 +1069,9 @@ pub(super) fn of_call(
 #[cfg(test)]
 mod tests {
     use super::super::units::tests::{RB, WB, key2, run, walk};
-    use super::items::{V3Call, first_item_difference, l1_items_v3, rom_rows};
+    use super::items::{
+        PartTmpl, V3Call, first_item_difference, l1_items_v3, merge_parts, part_items, rom_rows,
+    };
     use super::*;
 
     const D: [u8; 32] = [5; 32];
@@ -1298,5 +1300,59 @@ mod tests {
         ] {
             assert!(items(&parts(edit)).is_err());
         }
+    }
+
+    /// ★ A one-leaf template of the load is not joined with the glue template of its body, whoever
+    /// else holds it: its lanes are the call's bases, theirs the leaf's words. The group: a glue
+    /// WB leaf, then a stamped call of one WB leaf at +1 of its first address.
+    #[test]
+    fn a_one_leaf_load_template_is_not_joined_with_glue() {
+        let one = Stamp {
+            n_ports: 0,
+            runs: vec![run(
+                WB,
+                1,
+                vec![Rc::Own(1), Rc::B3(0), Rc::B2(0)],
+                vec![0; 3],
+            )],
+            leaves: 1,
+            reads: Vec::new(),
+            ..stamp()
+        };
+        let i: &'static StampInfo = Box::leak(Box::new(info(&one).expect("the template")));
+        let w = parts(|g| {
+            g.calls.truncate(1);
+            g.calls[0].info = i;
+            g.calls[0].ports = (0, 0);
+            g.ports.clear();
+            let (_, c) = g.cut.as_mut().expect("a cut");
+            c.truncate(1);
+            c[0].hi = 2;
+        });
+        let k = key2();
+        let rows = rom_rows(&k.rom);
+        let cut = [w.groups[0].cut.as_ref().map(|c| &c.1[..])];
+        let fl = expand_parts_where(&w, 1, &mut Stats::default(), &|_| true, false);
+        let full = expand_parts_where(&w, 1, &mut Stats::default(), &|_| true, true);
+        let want = l1_items_v3(&full, &cut, &[], Vec::new(), &[], None, None, &rows).unwrap();
+        let part = |pi: usize, at: usize| {
+            let of = (pi, pi == 1, &fl[pi], at);
+            let mut p = part_items(of, &cut, &[], None, &w.groups, None, None, &rows).unwrap();
+            // No holder but the part itself.
+            for t in &mut p.tmpls {
+                if let PartTmpl::Load(t) = t {
+                    *t = Arc::new(items::Tmpl::clone(t));
+                }
+            }
+            p
+        };
+        let v = merge_parts(vec![part(0, 0), part(1, 1), part(2, 3)]);
+        assert_eq!(v.items.len(), 3);
+        assert_eq!(first_item_difference(&want, &v), None);
+        assert_ne!(v.items[1].tmpl, v.items[2].tmpl);
+        assert_eq!(
+            v.items[0].tmpl, v.items[1].tmpl,
+            "glue of one body is one template"
+        );
     }
 }
