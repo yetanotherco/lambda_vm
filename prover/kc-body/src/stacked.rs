@@ -299,6 +299,7 @@ fn emit_one_run<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     ood: Option<&Scaled<'_, B::Ext>>,
 ) {
     b.enter("emit_one_run");
+    // Each run starts just after a draw: `γ` (or `γ'`), or the last draw of the run before it.
     if run.polys.len() == 1 {
         let i = run.polys.start;
         b.enter("emit_verify_weighted");
@@ -311,6 +312,7 @@ fn emit_one_run<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
             roots,
             chain.final_value,
             claimed,
+            true,
             |b, at, _| {
                 let weight = poly_weight(b, plan, i, claims, at);
                 match ood {
@@ -337,6 +339,7 @@ fn emit_one_run<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
         roots,
         chain.final_value,
         claimed,
+        true,
         |b, at, eqs| {
             let data: Vec<B::Ext> = at[..k0].iter().chain(&at[k0 + m..]).copied().collect();
             let mut total: Option<B::Ext> = None;

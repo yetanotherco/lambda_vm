@@ -11439,6 +11439,7 @@ mod final_eval_tests {
         for _ in 0..k {
             next_domain = next_domain.squared().unwrap();
         }
+        let _cs = crate::lfm::builder::census_hook::Scope::new("emit_final_poly_phase");
         crate::lfm::whir_chain::emit_final_poly_phase(
             &mut b,
             &mut tr,
