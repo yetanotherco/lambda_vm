@@ -1050,17 +1050,20 @@ pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b.leave("emit_final_poly_phase");
 }
 
-/// A round's folding grind and its sumcheck: per message its evaluations absorbed, its challenge
-/// drawn and the claim reduced. The claim it leaves and the challenges.
+/// A round's folding grind (none past the round's first message: not even its empty scope) and its
+/// sumcheck: per message its evaluations absorbed, its challenge drawn and the claim reduced. The
+/// claim it leaves and the challenges.
 fn emit_round_sumcheck<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
     t: &mut T,
     probe: &mut P,
-    (grind, nonce): (usize, Option<B::Felt>),
+    grind: Option<(usize, Option<B::Felt>)>,
     sumcheck: &[Vec<B::Ext>],
     mut claim: B::Ext,
 ) -> (B::Ext, Vec<B::Ext>) {
-    emit_spent_grind(b, t, grind, nonce);
+    if let Some((bits, nonce)) = grind {
+        emit_spent_grind(b, t, bits, nonce);
+    }
     let mut point = Vec::with_capacity(sumcheck.len());
     for evaluations in sumcheck {
         assert_eq!(evaluations.len(), crate::chain::SUMCHECK_DEGREE);
@@ -1076,19 +1079,24 @@ fn emit_round_sumcheck<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
 }
 
 /// [`emit_round_sumcheck`] as a piece, for a transcript standing just after a draw: its ports are
-/// that state, the claim, the nonce and the messages; its key the grind's bits and the messages'
-/// count. It hands back the claim, the challenges and the state after the last draw.
+/// that state, the claim, the nonce and the messages; its key whether the grind is in it, the grind's
+/// bits and the messages' count. It hands back the claim, the challenges and the state after the last draw.
 fn round_sumcheck_piece<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     b: &mut B,
     t: &mut T,
     probe: &mut P,
-    (grind, nonce): (usize, Option<B::Felt>),
+    grind: Option<(usize, Option<B::Felt>)>,
     sumcheck: &[Vec<B::Ext>],
     claim: B::Ext,
 ) -> (B::Ext, Vec<B::Ext>) {
+    let (bits, nonce) = grind.unwrap_or((0, None));
     let key = PieceKey {
         label: "chain_sumcheck",
-        words: vec![grind as u64, sumcheck.len() as u64],
+        words: vec![
+            u64::from(grind.is_some()),
+            bits as u64,
+            sumcheck.len() as u64,
+        ],
         lits: Vec::new(),
         elits: Vec::new(),
     };
@@ -1103,7 +1111,7 @@ fn round_sumcheck_piece<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     type Out<E, S> = (OutExt<E>, (Vec<OutExt<E>>, S));
     let (OutExt(claim), (point, exit)): Out<B::Ext, T::State> = b.piece(&key, &ports, |b, _| {
         let mut t = T::resumed(state);
-        let (claim, point) = emit_round_sumcheck(b, &mut t, probe, (grind, nonce), sumcheck, claim);
+        let (claim, point) = emit_round_sumcheck(b, &mut t, probe, grind, sumcheck, claim);
         (
             OutExt(claim),
             (point.into_iter().map(OutExt).collect(), t.squeezed()),
@@ -1261,7 +1269,7 @@ pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
         );
 
         probe.step(b, Step::Sumcheck { round: r });
-        let grind = (grind_folding, round.nonces.folding);
+        let grind = Some((grind_folding, round.nonces.folding));
         // A piece (each round ends on a draw). Round 0's first message is emitted: its absorb shares
         // a leaf with the cap check before it, and the transcript may come in off a draw.
         let live = if r == 0 { sent.min(1) } else { 0 };
@@ -1271,7 +1279,7 @@ pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
             grind
         } else {
             (claim, point) = emit_round_sumcheck(b, t, probe, grind, first, claim);
-            (0, None)
+            None
         };
         if !rest.is_empty() {
             let more;

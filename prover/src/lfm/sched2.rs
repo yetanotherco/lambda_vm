@@ -3073,6 +3073,18 @@ fn walk_parts(
                                     return Ok(GroupOut::Rec(rec, args, true, Some(cap)));
                                 }
                                 Err(why) => {
+                                    // The release generation makes no bundle from a group that
+                                    // has a release macro and doesn't fit it: its record would
+                                    // be missing, and every such group of a block would be
+                                    // emitted in full, with the proof still accepted.
+                                    #[cfg(feature = "parallel")]
+                                    if super::super::kc_bundle::collecting() {
+                                        return Err(format!(
+                                            "kcbundle: group {g} is not its release macro's \
+                                             ({why} differs), so the bundle would lose its \
+                                             record: refused"
+                                        ));
+                                    }
                                     if why == "structure" {
                                         gst.stream_mismatch += 1;
                                     }
