@@ -92,6 +92,10 @@ struct Endpoint {
 /// handshake. Worker copies may replace every other token with `-`.
 /// The optional `deadlines-ms` line sets startup, commit and opening limits
 /// (defaults: 5 s, 30 s and 30 s). Set larger limits for larger workloads.
+/// A design B worker reads its release files (hundreds of megabytes) before it
+/// opens its port, and its handshake needs their digests: a one-shot
+/// coordinator dials again until startup ends, so that limit must cover a
+/// worker's read from a cold disk when the two start together.
 /// A worker serving several attempts (`cli worker --runs N`) waits startup
 /// for the first and the optional `next-attempt-ms` limit (default 600 s)
 /// for each later one, from the end of the attempt before: long enough for
