@@ -1286,7 +1286,7 @@ fn cmd_prove_cluster_series(
         }
     });
     let mut coordinator =
-        cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
+        cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref(), fixed)
             .map_err(|e| format!("cluster: {e}"))?;
     let series = Instant::now();
     let mut count = 0;

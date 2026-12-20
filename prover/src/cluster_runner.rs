@@ -222,11 +222,14 @@ fn fallback_has_a_key(fallback: bool, keyed: bool, fixed: bool) -> Result<(), Ru
     if !crate::lfm::release_files::RELEASE_BUILD || !fallback || keyed {
         return Ok(());
     }
-    Err(
+    Err(if fixed {
+        "`fallback local` in the topology: the fixed chain has no local fallback; drop that line: \
+         refused"
+    } else {
         "`fallback local` needs --verifier-key in this build, which holds this coordinator's own \
          release files to the release; give the key or drop the line: refused"
-            .into(),
-    )
+    }
+    .into())
 }
 
 /// An in-process coordinator that accepts different private inputs.
@@ -923,9 +926,17 @@ mod tests {
     /// Only a build under release files needs the key, and only for the fallback.
     #[test]
     fn a_local_fallback_under_release_files_needs_the_key() {
-        fallback_has_a_key(false, false).unwrap();
-        fallback_has_a_key(true, true).unwrap();
-        let refused = fallback_has_a_key(true, false);
+        fallback_has_a_key(false, false, false).unwrap();
+        fallback_has_a_key(true, true, false).unwrap();
+        // The command line takes no key with --fixed, so that refusal must not ask for one.
+        if let Err(e) = fallback_has_a_key(true, false, true) {
+            let e = e.to_string();
+            assert!(
+                !e.contains("--verifier-key") && e.contains("drop that line"),
+                "{e}"
+            );
+        }
+        let refused = fallback_has_a_key(true, false, false);
         assert_eq!(refused.is_err(), crate::lfm::release_files::RELEASE_BUILD);
     }
 
