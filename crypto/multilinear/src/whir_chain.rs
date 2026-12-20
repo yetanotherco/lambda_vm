@@ -385,7 +385,7 @@ pub struct ChainConfig {
 /// The proof-format levers of a WHIR chain. Grouped so a literal
 /// `ChainConfig` names the format in one line (`format: ChainFormat::DEFAULT`)
 /// and a lever added later touches this struct only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ChainFormat {
     /// Merkle cap policy for the chain's commitment trees (W1). `Off` = today.
     pub cap: CapPolicy,
@@ -417,6 +417,74 @@ pub struct ChainFormat {
     /// [`DEFAULT`](Self::DEFAULT): a chain refuses to prove or verify until a
     /// form is stamped ([`ChainConfig::with_whir_rounds`]).
     pub rounds: RoundForm,
+    /// How a chain's openings are authenticated ([`PathForm`]). [`PathForm::Capped`] = today.
+    pub paths: PathForm,
+}
+
+/// The text a derived `Debug` gives, with `paths` named only when it is not today's: release keys
+/// hash a config's text (`lfm::route2_key`), and theirs is the text before the field.
+impl std::fmt::Debug for ChainFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            cap,
+            folds,
+            stack,
+            nonces,
+            argue,
+            group,
+            leaves,
+            round0,
+            final_poly,
+            rounds,
+            paths,
+        } = self;
+        let mut out = f.debug_struct("ChainFormat");
+        out.field("cap", cap)
+            .field("folds", folds)
+            .field("stack", stack)
+            .field("nonces", nonces)
+            .field("argue", argue)
+            .field("group", group)
+            .field("leaves", leaves)
+            .field("round0", round0)
+            .field("final_poly", final_poly)
+            .field("rounds", rounds);
+        if *paths != PathForm::Capped {
+            out.field("paths", paths);
+        }
+        out.finish()
+    }
+}
+
+/// How a chain's openings are authenticated.
+///
+/// ★ A FORMAT VALUE, NOT A HINT: a verifier-side constant like the rest of [`ChainFormat`], never
+/// read from a proof, and not absorbed. It moves no transcript call: the positions are drawn at
+/// the same place, and the roots are the same roots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PathForm {
+    /// Each opening carries its path up to its tree's cap, the cap on the tree's first opening
+    /// ([`crypto::merkle_tree::cap`]). Today's format.
+    #[default]
+    Capped,
+    /// ★ Each tree's canonical frontier in place of its paths
+    /// ([`crypto::merkle_tree::frontier`]), up to the root, no cap. The chain's frontiers lie end
+    /// to end on its first opening's path, in the order the trees are opened: round 0's carried
+    /// stack, round 0's fixed prefix, then each later round's tree; every other path is empty
+    /// ([`ChainProof::frontier`]). Only a joint terminal's chain takes it ([`JointPrefix`]): a
+    /// proof only a host verifies, for the node count moves with the positions.
+    Frontier,
+}
+
+/// Refuses [`PathForm::Frontier`] but on a joint terminal's chain. Called before a chain is proved
+/// or a proof is read.
+fn check_path_form(format: &ChainFormat, joint_prefix: bool) -> Result<(), Error> {
+    match format.paths {
+        PathForm::Frontier if !joint_prefix => Err(Error::FrontierShape(
+            "only a joint terminal's chain has one",
+        )),
+        PathForm::Frontier | PathForm::Capped => Ok(()),
+    }
 }
 
 impl ChainFormat {
@@ -432,6 +500,7 @@ impl ChainFormat {
         round0: Round0Trees::Each,
         final_poly: FinalPoly::Off,
         rounds: RoundForm::Unset,
+        paths: PathForm::Capped,
     };
 
     /// True when this is today's format (`Fixed(0)` counts as `Off`).
@@ -446,6 +515,7 @@ impl ChainFormat {
             && self.round0 == Round0Trees::Each
             && self.final_poly == FinalPoly::Off
             && self.rounds == RoundForm::Unset
+            && self.paths == PathForm::Capped
     }
 }
 
@@ -1888,6 +1958,81 @@ fn block_size<V: IsField>(openings: &[crate::whir_commit::CosetOpening<V>]) -> u
     openings.iter().map(|c| c.values.len()).sum()
 }
 
+impl<F: IsField, E: IsField> RoundOpenings<F, E> {
+    /// Every opening's path, in proof order.
+    fn paths(&self) -> Vec<&Vec<Commitment>> {
+        fn of<V: IsField>(
+            openings: &[crate::whir_commit::CosetOpening<V>],
+        ) -> impl Iterator<Item = &Vec<Commitment>> {
+            openings.iter().map(|o| &o.proof.merkle_path)
+        }
+        match self {
+            RoundOpenings::Base(p) | RoundOpenings::BaseJoint(p) => {
+                of(&p.current).chain(of(&p.next)).collect()
+            }
+            RoundOpenings::Extension(p) => of(&p.current).chain(of(&p.next)).collect(),
+            RoundOpenings::BaseGrouped(p) => {
+                (p.current.iter().flat_map(|row| of(row)).chain(of(&p.next))).collect()
+            }
+        }
+    }
+
+    /// [`paths`](Self::paths), to change.
+    fn paths_mut(&mut self) -> Vec<&mut Vec<Commitment>> {
+        fn of<V: IsField>(
+            openings: &mut [crate::whir_commit::CosetOpening<V>],
+        ) -> impl Iterator<Item = &mut Vec<Commitment>> {
+            openings.iter_mut().map(|o| &mut o.proof.merkle_path)
+        }
+        match self {
+            RoundOpenings::Base(p) | RoundOpenings::BaseJoint(p) => {
+                of(&mut p.current).chain(of(&mut p.next)).collect()
+            }
+            RoundOpenings::Extension(p) => of(&mut p.current).chain(of(&mut p.next)).collect(),
+            RoundOpenings::BaseGrouped(p) => (p.current.iter_mut().flat_map(|row| of(row)))
+                .chain(of(&mut p.next))
+                .collect(),
+        }
+    }
+}
+
+impl<F: IsField, E: IsField> ChainProof<F, E> {
+    /// The chain's frontiers under [`PathForm::Frontier`], end to end on its first opening's path.
+    /// Refused when the chain opens nothing or another opening carries a path: one proof, one form.
+    pub fn frontier(&self) -> Result<&[Commitment], Error> {
+        let mut paths = self.rounds.iter().flat_map(|round| round.openings.paths());
+        let nodes = paths
+            .next()
+            .ok_or(Error::FrontierShape("the chain opens no tree"))?;
+        if paths.any(|path| !path.is_empty()) {
+            return Err(Error::FrontierShape("an opening carries its own path"));
+        }
+        Ok(nodes)
+    }
+
+    /// Puts `nodes` where [`frontier`](Self::frontier) reads them, on a chain with no path yet.
+    pub fn set_frontier(&mut self, nodes: Vec<Commitment>) -> Result<(), Error> {
+        if !self.frontier()?.is_empty() {
+            return Err(Error::FrontierShape("the chain has its frontier already"));
+        }
+        let first = (self.rounds.iter_mut())
+            .flat_map(|round| round.openings.paths_mut())
+            .next();
+        *first.ok_or(Error::FrontierShape("the chain opens no tree"))? = nodes;
+        Ok(())
+    }
+
+    /// Prover side: each tree's frontier, on its own first opening, moved to the chain's first in
+    /// proof order.
+    fn gather_frontier(&mut self) -> Result<(), Error> {
+        let nodes = (self.rounds.iter_mut())
+            .flat_map(|round| round.openings.paths_mut())
+            .flat_map(std::mem::take)
+            .collect();
+        self.set_frontier(nodes)
+    }
+}
+
 /// Commits `f`, blocked for the first round's fold.
 ///
 /// The codeword stays in the base field: nothing extension-valued has touched
@@ -3260,6 +3405,7 @@ where
     T: IsTranscript<E>,
 {
     check_round0_trees(&config.format)?;
+    check_path_form(&config.format, matches!(current, Current::JointPrefix(_)))?;
     check_round_form(config)?;
     crate::whir_split::open_trace_begin();
     check_round_form_union(config, num_vars)?;
@@ -3386,6 +3532,7 @@ where
                         // first opening owns the tree.
                         current_owner: true,
                         next: 0,
+                        form: config.format.paths,
                     },
                     transcript,
                 )?;
@@ -3632,6 +3779,7 @@ where
             current: caps[r],
             current_owner: true,
             next: caps.get(r + 1).copied().unwrap_or(0),
+            form: config.format.paths,
         };
         let openings =
             if round_form_successor {
@@ -3693,10 +3841,14 @@ where
     }
     crate::whir_split::open_trace_end(num_vars, schedule.len(), "round form");
 
-    Ok(ChainProof {
+    let mut proof = ChainProof {
         rounds,
         final_value,
-    })
+    };
+    if config.format.paths == PathForm::Frontier {
+        proof.gather_frontier()?;
+    }
+    Ok(proof)
 }
 
 /// The round form's openings of a round that commits a successor
@@ -3757,8 +3909,14 @@ where
             let fixed_cap = caps
                 .current
                 .min(fixed.num_leaves().trailing_zeros() as usize);
-            let main = main.open_many_capped(&positions, caps.current, caps.current_owner)?;
-            let fixed = fixed.open_many_capped(&native_positions, fixed_cap, caps.current_owner)?;
+            let main = main.open_round(&positions, caps)?;
+            let fixed = fixed.open_round(
+                &native_positions,
+                RoundCaps {
+                    current: fixed_cap,
+                    ..caps
+                },
+            )?;
             RoundOpenings::BaseGrouped(GroupedRoundProof {
                 current: main
                     .into_iter()
@@ -3769,7 +3927,7 @@ where
             })
         }
         Current::Extension(held) => RoundOpenings::Extension(RoundProof {
-            current: held.open_many_capped(&positions, caps.current, caps.current_owner)?,
+            current: held.open_round(&positions, caps)?,
             next: Vec::new(),
         }),
     };
@@ -4086,7 +4244,7 @@ where
     // ⛔ ONE `open_many` here, not two: the final round has no successor to
     // open. That is the `− 1` in arm F's `2R − 1`.
     Ok(RoundProof {
-        current: current.open_many_capped(&queries, caps.current, caps.current_owner)?,
+        current: current.open_round(&queries, caps)?,
         next: Vec::new(),
     })
 }
@@ -4398,6 +4556,7 @@ where
         return Err(Error::ChainWithoutVariables);
     }
     check_round0_trees(&config.format)?;
+    check_path_form(&config.format, prefix.is_some())?;
     check_round_form(config)?;
     check_round_form_union(config, num_vars)?;
     // The domain is the caller's: held to the configuration's rate here.
@@ -4440,6 +4599,12 @@ where
         });
     }
 
+    // Under [`PathForm::Frontier`]: the nodes no tree has taken yet. Each tree takes its own from
+    // the front as its positions are drawn, and none may be left at the end.
+    let mut nodes: Option<&[Commitment]> = match config.format.paths {
+        PathForm::Capped => None,
+        PathForm::Frontier => Some(proof.frontier()?),
+    };
     let mut claim = y;
     let mut alphas: Vec<FieldElement<E>> = Vec::with_capacity(num_vars + index);
     // Tree 0 is authenticated by the cap round 0's first current opening
@@ -4601,6 +4766,7 @@ where
                         let y = generator.pow(q as u64).to_extension::<E>();
                         poly.evaluate_on_host(&ood_point(&y, rem))
                     },
+                    nodes.as_mut(),
                     transcript,
                 )?;
                 final_poly = Some(poly);
@@ -4639,6 +4805,7 @@ where
                     &mut claim,
                     &mut ood,
                     &mut shift,
+                    nodes.as_mut(),
                     transcript,
                 )?;
                 // The successor's tree is opened first by round `r + 1`,
@@ -4663,6 +4830,7 @@ where
                         data,
                         &round_config,
                         &proof.final_value,
+                        nodes.as_mut(),
                         transcript,
                     )?,
                     RoundOpenings::Extension(openings) => verify_final::<F, E, E, T>(
@@ -4672,6 +4840,7 @@ where
                         data,
                         &round_config,
                         &proof.final_value,
+                        nodes.as_mut(),
                         transcript,
                     )?,
                     RoundOpenings::BaseGrouped(openings) => {
@@ -4715,6 +4884,9 @@ where
 
         alphas.extend(group.point);
         current_domain = successor_domain;
+    }
+    if let Some(left) = nodes.filter(|left| !left.is_empty()) {
+        return Err(Error::FrontierLeftover { nodes: left.len() });
     }
 
     // The accumulated weight at the full challenge point: the caller's own,
@@ -4806,6 +4978,7 @@ fn round_form_round<'a, F, E, T>(
     claim: &mut FieldElement<E>,
     ood: &mut Claims<E>,
     shift: &mut Claims<E>,
+    nodes: Option<&mut &[Commitment]>,
     transcript: &mut T,
 ) -> Result<(), Error>
 where
@@ -4858,6 +5031,7 @@ where
                 at.current_domain,
                 at.data,
                 round_config,
+                nodes,
                 transcript,
             )?;
         }
@@ -4871,6 +5045,7 @@ where
                 at.current_domain,
                 at.data,
                 round_config,
+                nodes,
                 transcript,
             )?;
         }
@@ -4890,6 +5065,7 @@ where
                 at.rho,
                 round_config,
                 &mut folds,
+                nodes,
                 transcript,
             )?;
         }
@@ -4975,6 +5151,7 @@ fn round_form_folds<'a, F, C, N, T>(
     current_domain: &Domain<F>,
     alphas: &[FieldElement<N>],
     config: &RoundConfig,
+    nodes: Option<&mut &[Commitment]>,
     transcript: &mut T,
 ) -> Result<Vec<(usize, FieldElement<N>)>, Error>
 where
@@ -4995,28 +5172,38 @@ where
     let Some(first) = current_openings.first() else {
         return Ok(Vec::new());
     };
-    let (check, first_siblings) = current.open::<C>(depth, first)?;
     let positions = whir_round::sample_queries(transcript, config.num_queries, num_leaves);
-    let mut folds = Vec::with_capacity(positions.len());
-    for (i, (&q, opening)) in positions.iter().zip(current_openings).enumerate() {
-        let siblings = if i == 0 {
-            first_siblings
-        } else {
-            opening.proof.merkle_path.as_slice()
-        };
-        let at = current.position(q, depth);
-        if !verify_opening_capped::<C>(&check, at, opening, siblings) {
-            return Err(Error::OpeningRejected { query: i });
+    match nodes {
+        Some(nodes) => {
+            whir_round::check_frontier(&current, depth, &positions, current_openings, nodes)?;
         }
-        folds.push((
-            q,
-            fold_coset::<F, C, N>(&opening.values, current_domain, q, alphas)?,
-        ));
+        None => {
+            let (check, first_siblings) = current.open::<C>(depth, first)?;
+            for (i, (&q, opening)) in positions.iter().zip(current_openings).enumerate() {
+                let siblings = if i == 0 {
+                    first_siblings
+                } else {
+                    opening.proof.merkle_path.as_slice()
+                };
+                let at = current.position(q, depth);
+                if !verify_opening_capped::<C>(&check, at, opening, siblings) {
+                    return Err(Error::OpeningRejected { query: i });
+                }
+            }
+        }
     }
-    Ok(folds)
+    positions
+        .into_iter()
+        .zip(current_openings)
+        .map(|(q, opening)| {
+            let folded = fold_coset::<F, C, N>(&opening.values, current_domain, q, alphas)?;
+            Ok((q, folded))
+        })
+        .collect()
 }
 
 /// The last round: every queried block must fold to the constant that was sent.
+#[allow(clippy::too_many_arguments)]
 fn verify_final<'a, F, C, N, T>(
     openings: &'a RoundProof<C, N>,
     current: TreeCheck<'a>,
@@ -5024,6 +5211,7 @@ fn verify_final<'a, F, C, N, T>(
     alphas: &[FieldElement<N>],
     config: &RoundConfig,
     final_value: &FieldElement<N>,
+    nodes: Option<&mut &[Commitment]>,
     transcript: &mut T,
 ) -> Result<(), Error>
 where
@@ -5046,6 +5234,7 @@ where
         alphas,
         config,
         |_| Ok(final_value.clone()),
+        nodes,
         transcript,
     )
 }
@@ -5053,6 +5242,7 @@ where
 /// The final round's queries: every queried block of the current codeword must
 /// fold to `expected(q)` — the constant the prover sent, or under
 /// [`FinalPoly::Vars`] the sent polynomial's encoding at the folded position.
+#[allow(clippy::too_many_arguments)]
 fn verify_final_against<'a, F, C, N, T>(
     current_openings: &'a [crate::whir_commit::CosetOpening<C>],
     current: TreeCheck<'a>,
@@ -5060,6 +5250,7 @@ fn verify_final_against<'a, F, C, N, T>(
     alphas: &[FieldElement<N>],
     config: &RoundConfig,
     expected: impl Fn(usize) -> Result<FieldElement<N>, Error>,
+    nodes: Option<&mut &[Commitment]>,
     transcript: &mut T,
 ) -> Result<(), Error>
 where
@@ -5082,18 +5273,27 @@ where
     let Some(first) = current_openings.first() else {
         return Ok(());
     };
-    let (check, first_siblings) = current.open::<C>(depth, first)?;
+    // Drawn before any opening is checked: nothing below touches the transcript.
+    let positions = whir_round::sample_queries(transcript, config.num_queries, num_leaves);
+    let capped = match nodes {
+        Some(nodes) => {
+            whir_round::check_frontier(&current, depth, &positions, current_openings, nodes)?;
+            None
+        }
+        None => Some(current.open::<C>(depth, first)?),
+    };
 
-    for (i, opening) in current_openings.iter().enumerate() {
-        let q = transcript.sample_u64(num_leaves as u64) as usize;
-        let siblings = if i == 0 {
-            first_siblings
-        } else {
-            opening.proof.merkle_path.as_slice()
-        };
-        let at = current.position(q, depth);
-        if !verify_opening_capped::<C>(&check, at, opening, siblings) {
-            return Err(Error::OpeningRejected { query: i });
+    for (i, (&q, opening)) in positions.iter().zip(current_openings).enumerate() {
+        if let Some((check, first_siblings)) = &capped {
+            let siblings = if i == 0 {
+                first_siblings
+            } else {
+                opening.proof.merkle_path.as_slice()
+            };
+            let at = current.position(q, depth);
+            if !verify_opening_capped::<C>(check, at, opening, siblings) {
+                return Err(Error::OpeningRejected { query: i });
+            }
         }
         if fold_coset::<F, C, N>(&opening.values, current_domain, q, alphas)? != expected(q)? {
             return Err(Error::FoldInconsistent { query: i });

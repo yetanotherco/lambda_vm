@@ -343,6 +343,17 @@ pub enum Error {
     /// proof carries no successor block there.
     #[error("round {round} opens its successor, which the round form never does")]
     SuccessorOpened { round: usize },
+    /// A chain's frontiers ([`whir_chain::PathForm::Frontier`]) are not laid out as the format
+    /// puts them, or the chain is not one that takes them.
+    #[error("the chain's Merkle frontier: {0}")]
+    FrontierShape(&'static str),
+    /// A tree's openings and its frontier do not hash up to its root: a leaf, a node or their
+    /// order differs, a repeated position carries two leaves, or nodes are missing.
+    #[error("a tree of {depth} levels: its openings and frontier do not give its root")]
+    FrontierRejected { depth: usize },
+    /// The chain carries more frontier nodes than its trees take.
+    #[error("{nodes} frontier nodes belong to no tree of the chain")]
+    FrontierLeftover { nodes: usize },
 }
 
 // PoC: under `cuda` the blake2b-* features run the WHIR trees, joint leaves

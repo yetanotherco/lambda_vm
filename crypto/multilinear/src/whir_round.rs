@@ -3,7 +3,9 @@
 //! successor (`whir_chain`) or match it against the final constant.
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::merkle_tree::cap::CappedRoot;
+use crypto::merkle_tree::{
+    cap::CappedRoot, frontier::verify_frontier, traits::IsMerkleTreeBackend,
+};
 use math::{
     field::{
         element::FieldElement,
@@ -15,6 +17,7 @@ use math::{
 use crate::{
     Error,
     whir::Domain,
+    whir_chain::PathForm,
     whir_commit::{
         CodewordCommitment, Commitment, CosetOpening, LeafOrder, fold_coset,
         verify_joint_opening_capped, verify_opening_capped,
@@ -113,6 +116,61 @@ pub struct RoundCaps {
     /// The successor tree's cap height. The successor is always owned by the
     /// round that commits it.
     pub next: usize,
+    /// The chain's path form: under [`PathForm::Frontier`] no tree has a cap.
+    pub form: PathForm,
+}
+
+/// One tree's openings under [`PathForm::Frontier`], authenticated together: the leaf `hashes` of
+/// the blocks at `positions` (a round's, in query order, repeats kept) against the tree's root,
+/// with the tree's nodes taken from the front of `nodes`. Positions outside the tree, a repeated
+/// position with two leaves, too few nodes or another root are refused; nodes that are no tree's
+/// are the chain's to refuse.
+fn check_tree_frontier<C>(
+    tree: &TreeCheck<'_>,
+    depth: usize,
+    positions: impl Iterator<Item = usize>,
+    hashes: Vec<Commitment>,
+    nodes: &mut &[Commitment],
+) -> Result<(), Error>
+where
+    C: IsField + 'static,
+    FieldElement<C>: AsBytes + Sync + Send,
+{
+    let TreeCheck::Owner { root, .. } = tree else {
+        return Err(Error::FrontierShape("a tree checked in an earlier round"));
+    };
+    let openings: Vec<_> = positions
+        .map(|q| tree.position(q, depth))
+        .zip(hashes)
+        .collect();
+    if !verify_frontier::<Backend<C>>(root, depth, openings, nodes) {
+        return Err(Error::FrontierRejected { depth });
+    }
+    Ok(())
+}
+
+/// [`check_tree_frontier`] of a tree whose leaves are single blocks, `openings` one a position.
+pub(crate) fn check_frontier<C>(
+    tree: &TreeCheck<'_>,
+    depth: usize,
+    positions: &[usize],
+    openings: &[CosetOpening<C>],
+    nodes: &mut &[Commitment],
+) -> Result<(), Error>
+where
+    C: IsField + 'static,
+    FieldElement<C>: AsBytes + Sync + Send,
+{
+    if openings.len() != positions.len() {
+        return Err(Error::QueryCountMismatch {
+            expected: positions.len(),
+            got: openings.len(),
+        });
+    }
+    let hashes = (openings.iter())
+        .map(|opening| Backend::<C>::hash_data(&opening.values))
+        .collect();
+    check_tree_frontier::<C>(tree, depth, positions.iter().copied(), hashes, nodes)
 }
 
 /// The openings one round sends.
@@ -443,6 +501,7 @@ pub(crate) fn verify_joint_prefix<F, E, T>(
     rho: &[FieldElement<E>],
     config: &RoundConfig,
     folds: &mut Vec<(usize, FieldElement<E>)>,
+    nodes: Option<&mut &[Commitment]>,
     transcript: &mut T,
 ) -> Result<(), Error>
 where
@@ -470,10 +529,39 @@ where
     let [first_main, first_fixed] = proof.current[0].as_slice() else {
         return Err(Error::JointPrefix("expected one leaf from each tree"));
     };
-    let (main_check, main_first) = main_tree.open::<F>(main_depth, first_main)?;
-    let (fixed_check, fixed_first) = fixed_tree.open::<F>(fixed_depth, first_fixed)?;
     let eqs = combine_weights(rho, prefix.main_width + 1);
     let queries = sample_queries(transcript, config.num_queries, main_leaves);
+    // The trees' checks per opening (paths to each tree's cap), or both trees settled here.
+    let capped = match nodes {
+        None => Some((
+            main_tree.open::<F>(main_depth, first_main)?,
+            fixed_tree.open::<F>(fixed_depth, first_fixed)?,
+        )),
+        Some(nodes) => {
+            let mut hashes = [Vec::new(), Vec::new()];
+            for leaves in &proof.current {
+                let [main, fixed] = leaves.as_slice() else {
+                    return Err(Error::JointPrefix("expected one leaf from each tree"));
+                };
+                if main.values.len() != block * prefix.main_width || fixed.values.len() != block {
+                    return Err(Error::JointPrefix("wrong native leaf width"));
+                }
+                hashes[0].push(if prefix.main_width == 1 {
+                    Backend::<F>::hash_data(&main.values)
+                } else {
+                    crate::whir_hash::joint_leaf(&main.values, prefix.main_width)
+                        .ok_or(Error::JointPrefix("wrong native leaf width"))?
+                });
+                hashes[1].push(Backend::<F>::hash_data(&fixed.values));
+            }
+            let [main, fixed] = hashes;
+            let at = queries.iter().copied();
+            check_tree_frontier::<F>(main_tree, main_depth, at.clone(), main, nodes)?;
+            let at = at.map(|q| q % fixed_leaves);
+            check_tree_frontier::<F>(fixed_tree, fixed_depth, at, fixed, nodes)?;
+            None
+        }
+    };
     for (i, (&q, leaves)) in queries.iter().zip(&proof.current).enumerate() {
         let [main, fixed] = leaves.as_slice() else {
             return Err(Error::JointPrefix("expected one leaf from each tree"));
@@ -481,34 +569,36 @@ where
         if main.values.len() != block * prefix.main_width || fixed.values.len() != block {
             return Err(Error::JointPrefix("wrong native leaf width"));
         }
-        let main_at = main_tree.position(q, main_depth);
-        let main_path = if i == 0 {
-            main_first
-        } else {
-            &main.proof.merkle_path
-        };
-        let main_auth = if prefix.main_width == 1 {
-            verify_opening_capped::<F>(&main_check, main_at, main, main_path)
-        } else {
-            verify_joint_opening_capped::<F>(
-                &main_check,
-                main_at,
-                main,
-                main_path,
-                prefix.main_width,
-            )
-        };
-        if !main_auth {
-            return Err(Error::GroupedOpeningRejected { query: i, tree: 0 });
-        }
-        let fixed_at = fixed_tree.position(q % fixed_leaves, fixed_depth);
-        let fixed_path = if i == 0 {
-            fixed_first
-        } else {
-            &fixed.proof.merkle_path
-        };
-        if !verify_opening_capped::<F>(&fixed_check, fixed_at, fixed, fixed_path) {
-            return Err(Error::GroupedOpeningRejected { query: i, tree: 1 });
+        if let Some(((main_check, main_first), (fixed_check, fixed_first))) = &capped {
+            let main_at = main_tree.position(q, main_depth);
+            let main_path = if i == 0 {
+                main_first
+            } else {
+                main.proof.merkle_path.as_slice()
+            };
+            let main_auth = if prefix.main_width == 1 {
+                verify_opening_capped::<F>(main_check, main_at, main, main_path)
+            } else {
+                verify_joint_opening_capped::<F>(
+                    main_check,
+                    main_at,
+                    main,
+                    main_path,
+                    prefix.main_width,
+                )
+            };
+            if !main_auth {
+                return Err(Error::GroupedOpeningRejected { query: i, tree: 0 });
+            }
+            let fixed_at = fixed_tree.position(q % fixed_leaves, fixed_depth);
+            let fixed_path = if i == 0 {
+                fixed_first
+            } else {
+                fixed.proof.merkle_path.as_slice()
+            };
+            if !verify_opening_capped::<F>(fixed_check, fixed_at, fixed, fixed_path) {
+                return Err(Error::GroupedOpeningRejected { query: i, tree: 1 });
+            }
         }
 
         // A main exponent q + t L_m reduces modulo the fixed domain size.

@@ -5,6 +5,7 @@
 
 use crypto::merkle_tree::{
     cap::{CappedRoot, embed_cap},
+    frontier::frontier_of_paths,
     merkle::MerkleTree,
     proof::Proof,
     traits::IsMerkleTreeBackend,
@@ -20,7 +21,7 @@ use math::{
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use crate::{Error, whir::Domain};
+use crate::{Error, whir::Domain, whir_chain::PathForm, whir_round::RoundCaps};
 
 /// 32-byte commitments, matching the rest of the prover.
 ///
@@ -1767,6 +1768,32 @@ where
             .collect();
         crate::whir_split::add(&crate::whir_split::OPEN_ASSEMBLE, __wq_assemble);
         Ok(openings)
+    }
+
+    /// Opens every block a round asks for as its chain's [`PathForm`] carries them: paths cut to
+    /// the cap ([`open_many_capped`](Self::open_many_capped)), or the openings' frontier
+    /// ([`crypto::merkle_tree::frontier`]) on the first one's path and no path on the others.
+    pub(crate) fn open_round(
+        &self,
+        indices: &[usize],
+        caps: RoundCaps,
+    ) -> Result<Vec<CosetOpening<F>>, Error> {
+        match caps.form {
+            PathForm::Capped => self.open_many_capped(indices, caps.current, caps.current_owner),
+            PathForm::Frontier => {
+                let mut openings = self.open_many(indices)?;
+                let paths: Vec<_> = (openings.iter_mut())
+                    .map(|o| std::mem::take(&mut o.proof.merkle_path))
+                    .collect();
+                let nodes = frontier_of_paths(self.depth(), &self.positions(indices), &paths)
+                    .ok_or(Error::FrontierShape("a path is not one of its tree"))?;
+                let first = openings
+                    .first_mut()
+                    .ok_or(Error::FrontierShape("a round opens nothing"))?;
+                first.proof.merkle_path = nodes;
+                Ok(openings)
+            }
+        }
     }
 
     /// One authentication path per index, from wherever the tree is.
