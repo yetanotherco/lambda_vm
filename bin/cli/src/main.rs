@@ -185,6 +185,8 @@ enum Commands {
     /// (`worker`): each run's file is published at the output, then checked;
     /// a refused file is recorded in `OUTPUT.refused` and replaced with a
     /// checked local proof. Run `verify --statement` on that file.
+    /// Exit code 3: every file was published, but not checked, because this
+    /// build needs `--verifier-key` for the check and none was given.
     #[command(alias = "prove-block")]
     Prove {
         /// Path to the guest ELF
@@ -291,13 +293,15 @@ enum Commands {
         topology: Option<PathBuf>,
 
         /// Prove the block this many times with `--topology`, each run
-        /// published and checked before the next starts
+        /// published and, if it can be (`--verifier-key`), checked before the
+        /// next starts
         #[arg(long, requires = "topology", default_value = "1")]
         runs: NonZeroUsize,
 
         /// The release's verifier key, for the check of each published `--topology` file. A build
-        /// that reads release files needs it: without it the file is published and reported as
-        /// not checked. The key must pin the files this process loaded
+        /// that reads release files needs it: without it the file is published, reported as NOT
+        /// CHECKED and the exit code is 3. The key must pin the files this process loaded; a
+        /// file that cannot be checked under it is an error
         #[arg(long, value_hint = ValueHint::FilePath, requires = "topology", conflicts_with_all = ["inputs", "fixed"])]
         verifier_key: Option<PathBuf>,
 
@@ -976,11 +980,17 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The TCP runner's exit: its error on stderr, prefixed `cluster:`.
+/// The exit code of a topology prove that published files it could not check.
+const EXIT_NOT_CHECKED: u8 = 3;
+
 fn report_runner(result: Result<(), cluster_runner::RunError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("cluster: {e}");
+            if e.is::<cluster_runner::NotChecked>() {
+                return ExitCode::from(EXIT_NOT_CHECKED);
+            }
             ExitCode::FAILURE
         }
     }

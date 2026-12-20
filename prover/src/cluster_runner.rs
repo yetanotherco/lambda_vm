@@ -78,6 +78,24 @@ use crate::{
 /// A runner error, printed by the CLI.
 pub type RunError = Box<dyn std::error::Error>;
 
+/// Every run proved and published its file, and this many were not checked: no verifier key was
+/// given and the build takes its release files only under one. The CLI gives it an exit code of
+/// its own, so a script cannot take such a run for a checked one.
+#[derive(Debug)]
+pub struct NotChecked(usize);
+
+impl std::fmt::Display for NotChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} published file(s) NOT CHECKED: no --verifier-key was given",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotChecked {}
+
 #[cfg(all(test, feature = "test-security"))]
 use crate::lfm::cluster_levels::prove_range_compression_reference;
 
@@ -352,7 +370,8 @@ impl ResidentCoordinator {
 /// checked local proof (the module's description). Without `--compression`
 /// the profile is `LAMBDA_VM_COMPRESSION`'s, else the default. A design B build takes its
 /// release files only under the key that pins them (`key`, `--verifier-key`): without one it
-/// says that the published file was not checked.
+/// says that the published file was not checked and ends in [`NotChecked`]; with one, a file
+/// that cannot be checked is an error.
 #[allow(clippy::too_many_arguments)]
 pub fn prove(
     topology: &Path,
@@ -583,6 +602,7 @@ fn prove_runs(
 ) -> Result<(), RunError> {
     let marker = refused_marker(output);
     let cuts = topology.range_cuts();
+    let mut not_checked = 0;
     for number in 1..=settings.runs.get() {
         let start = Instant::now();
         let fallbacks = local_fallbacks();
@@ -610,7 +630,12 @@ fn prove_runs(
 
         // Neither accepted nor refused: the published file stays, and so does the marker.
         if let Some(why) = shipment.unchecked_without(key)? {
-            eprintln!("{}", not_checked_line(number, output, &why));
+            let line = not_checked_line(number, output, &why);
+            if key.is_some() {
+                return Err(line.into());
+            }
+            eprintln!("{line}");
+            not_checked += 1;
             continue;
         }
         clock.mark("file-check-start");
@@ -643,6 +668,9 @@ fn prove_runs(
                 );
             }
         }
+    }
+    if not_checked > 0 {
+        return Err(NotChecked(not_checked).into());
     }
     Ok(())
 }
