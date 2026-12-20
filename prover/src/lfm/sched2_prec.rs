@@ -75,6 +75,7 @@ pub(crate) fn closed_walk(
         lean: false,
         disk: Disk::None,
         capture: false,
+        kc: super::KcWalk::Off,
     };
     let mut st = Stats::default();
     let parts = walk_parts(&walk, plan, PartsOf::Closed, workers, &mut st)?;

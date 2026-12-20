@@ -297,6 +297,7 @@ fn fpwexp_census() {
                     lean: false,
                     disk: Disk::None,
                     capture: false,
+                    kc: Default::default(),
                 };
                 prec::closed_walk(&ctx, &plan).expect("the walk")
             });
