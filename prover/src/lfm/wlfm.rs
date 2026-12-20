@@ -4371,9 +4371,16 @@ fn cap_bytes(cap: crypto::merkle_tree::cap::CapPolicy) -> [u8; 2] {
 /// the round form and the ladder existed, byte for byte: the text is today's
 /// format as its `Debug` printed it then, the retired 4-ary cap
 /// ([`RETIRED_ARITY4_CAP`]) back in its place after the argue.
+///
+/// ★ THE ONE LEVER THAT MOVES NO IDENTITY: the path form ([`PathForm`]). It says how a verifier is
+/// handed the nodes that authenticate the openings, never what is committed, sampled or absorbed:
+/// the roots, the positions and every transcript call are the same under both forms. The identity
+/// is the first thing a transcript absorbs, so folding the form in would give one statement two
+/// transcripts. Each side still holds the form as its own constant ([`WlfmArtifacts::with_frontier`]).
 pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat) -> String {
     let today = multilinear::whir_chain::ChainFormat {
         rounds: multilinear::whir_chain::RoundForm::Unset,
+        paths: PathForm::Capped,
         ..*format
     };
     let text = format!("{today:?}");

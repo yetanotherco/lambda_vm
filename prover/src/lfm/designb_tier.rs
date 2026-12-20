@@ -866,6 +866,44 @@ mod tests {
         }
     }
 
+    /// ★ The path form is no part of a last level's identity, which is the first thing its transcript
+    /// absorbs: the prover settles the identity after it stamps the form, the verifier before. And
+    /// the verifier's frame takes the stamped level, with no other word of its config changed.
+    #[test]
+    fn a_last_level_keeps_its_identity_under_the_frontier() {
+        use crate::lfm::wlfm::{check_verifier_frame, wlfm_program_id};
+        use multilinear::whir_chain::PathForm;
+        let last = crate::lfm::last_level::ProofCompression::Four.last();
+        let kind = crate::lfm::levels::ChainKind::TierClosing;
+        let levers = crate::lfm::levels::levers_bound(last, kind, 3, true);
+        let lfm = [512, 131072, 262144, 32768, 32768, 65536, 131072, 64, 65536];
+        let b3l = crate::lfm::b3l_tables::B3lShape {
+            rounds: vec![1 << 18],
+            heads: vec![1 << 15],
+            muxes: vec![1 << 16],
+            ..Default::default()
+        };
+        let roots = vec![Commitment::default()];
+        let capped = crate::lfm::wlfm::closing_artifacts_from_shape(
+            lfm.map(|n| vec![n]).to_vec(),
+            b3l,
+            last.rate,
+            levers,
+            Some(3),
+            roots,
+        )
+        .expect("a real file's last level");
+        let frontier = capped.clone().with_frontier().expect("host-verified");
+        assert_eq!(capped.config.format.paths, PathForm::Capped);
+        assert_eq!(frontier.config.format.paths, PathForm::Frontier);
+        assert_eq!(wlfm_program_id(&frontier), capped.program_id);
+        check_verifier_frame(&capped).expect("the frame under paths");
+        check_verifier_frame(&frontier).expect("the frame under the frontier");
+        let mut other = frontier;
+        other.config.grind.query += 1;
+        assert!(check_verifier_frame(&other).is_err(), "another word of the config");
+    }
+
     /// ★ Which last levels are recut: one whose body bound reaches the line and no other, never a
     /// recut one, and never one the recut would push past the polynomials the format opens (the
     /// W join whose fixed prefix would take a second one).
