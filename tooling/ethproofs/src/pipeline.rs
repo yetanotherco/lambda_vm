@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -1264,9 +1265,8 @@ impl<T> Mailbox<T> {
     }
 
     /// The oldest item that `claim` accepts, waiting for one; `None` once
-    /// closed and empty. Whoever made `claim` refuse an item must come back
-    /// here (or close the mailbox) once that has changed: nothing else offers
-    /// the item again.
+    /// closed and empty. An item refused now is offered again after the next
+    /// `put` or [`Mailbox::recheck`].
     fn take_if(&self, mut claim: impl FnMut(&T) -> bool) -> Option<T> {
         let mut slots = self.slots();
         loop {
@@ -1285,6 +1285,13 @@ impl<T> Mailbox<T> {
 
     fn close(&self) {
         self.slots().closed = true;
+        self.filled.notify_all();
+    }
+
+    /// Offers the waiting items to every consumer again. Taking the lock
+    /// first means no consumer is between its `claim` and its wait.
+    fn recheck(&self) {
+        drop(self.slots());
         self.filled.notify_all();
     }
 }
@@ -1422,26 +1429,65 @@ fn failed(health: &Mutex<Health>, n: u64, error: &str) {
     }
 }
 
-/// A block being published: no other publisher takes a proof of the same
-/// height, which a reorg can produce, until this is dropped. The publisher
-/// that drops it then looks for its next proof, so it finds that one.
-struct Publishing<'a> {
-    block: u64,
-    in_flight: &'a Mutex<BTreeSet<u64>>,
+/// What the publishers share: the finished proofs and what each is doing.
+struct Outbox {
+    finished: Arc<Mailbox<Published>>,
+    /// The heights being published.
+    heights: Mutex<BTreeSet<u64>>,
+    /// Publishers still running.
+    publishers: AtomicUsize,
 }
 
-impl Drop for Publishing<'_> {
+impl Outbox {
+    fn new(finished: Arc<Mailbox<Published>>, publishers: usize) -> Self {
+        Self {
+            finished,
+            heights: Mutex::default(),
+            publishers: AtomicUsize::new(publishers),
+        }
+    }
+
+    fn heights(&self) -> MutexGuard<'_, BTreeSet<u64>> {
+        self.heights.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next finished proof whose height no publisher has in hand: a
+    /// reorg can produce two proofs of one height, never sent at once.
+    fn take(&self) -> Option<(Published, Height<'_>)> {
+        let published = self
+            .finished
+            .take_if(|next| self.heights().insert(next.job.block_number))?;
+        let height = Height(self, published.job.block_number);
+        Some((published, height))
+    }
+}
+
+/// A height being published, free again when this is dropped, also by a
+/// panic.
+struct Height<'a>(&'a Outbox, u64);
+
+impl Drop for Height<'_> {
     fn drop(&mut self) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.block);
+        self.0.heights().remove(&self.1);
+        self.0.finished.recheck();
+    }
+}
+
+/// A running publisher. The mailbox closes with the last one, so that one
+/// lost to a panic leaves the others, and the prover, at work.
+struct Publisher<'a>(&'a Outbox);
+
+impl Drop for Publisher<'_> {
+    fn drop(&mut self) {
+        if self.0.publishers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.finished.close();
+        }
     }
 }
 
 /// One publisher a sink, all taking finished proofs from the same mailbox:
 /// each publishes a proof, then verifies it. Blocks may reach EthProofs out
-/// of order; one block's sends never overlap.
+/// of order.
 fn start_publishers(
     finished: Arc<Mailbox<Published>>,
     tools: Tools,
@@ -1449,45 +1495,43 @@ fn start_publishers(
     sinks: Vec<Box<dyn Sink + Send>>,
     health: Arc<Mutex<Health>>,
 ) -> Vec<JoinHandle<()>> {
-    let shared = Arc::new((tools, verifier, Mutex::new(BTreeSet::new())));
+    let shared = Arc::new((tools, verifier, Outbox::new(finished, sinks.len())));
     sinks
         .into_iter()
         .map(|mut sink| {
-            let (finished, shared, health) = (
-                Arc::clone(&finished),
-                Arc::clone(&shared),
-                Arc::clone(&health),
-            );
+            let (shared, health) = (Arc::clone(&shared), Arc::clone(&health));
             thread::spawn(move || {
-                let _close = CloseOnExit(&finished);
-                let (tools, verifier, in_flight) = &*shared;
-                while let Some(Published { job, proven }) = finished.take_if(|next| {
-                    in_flight
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(next.job.block_number)
-                }) {
+                let (tools, verifier, outbox) = &*shared;
+                let _publisher = Publisher(outbox);
+                while let Some((Published { job, proven }, _height)) = outbox.take() {
                     let n = job.block_number;
-                    let _publishing = Publishing {
-                        block: n,
-                        in_flight,
-                    };
                     // `finish` reads the status replies that have arrived
                     // before every send; it never waits for one.
-                    match finish(
-                        &job,
-                        tools,
-                        verifier,
-                        proven,
-                        sink.as_mut(),
-                        &mut std::io::stderr(),
-                    ) {
-                        Ok(Finished::Report(_)) => health
+                    let finished = panic::catch_unwind(AssertUnwindSafe(|| {
+                        finish(
+                            &job,
+                            tools,
+                            verifier,
+                            proven,
+                            sink.as_mut(),
+                            &mut std::io::stderr(),
+                        )
+                    }));
+                    match finished {
+                        Ok(Ok(Finished::Report(_))) => health
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .published(),
-                        Ok(_) => {}
-                        Err(error) => failed(&health, n, &error),
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => failed(&health, n, &error),
+                        Err(panic) => {
+                            failed(&health, n, "its publisher panicked");
+                            eprintln!(
+                                "ETHPROOFS ALERT a publisher panicked on block {n}: {} left",
+                                outbox.publishers.load(Ordering::SeqCst) - 1
+                            );
+                            panic::resume_unwind(panic);
+                        }
                     }
                 }
             })
