@@ -12,7 +12,6 @@ use crate::client::Http;
 
 /// Replayed seconds per second.
 const SPEED: u32 = 100;
-const FIRST_BLOCK: u64 = 1_000_000;
 const HASH: [u8; 32] = [0x11; 32];
 
 /// `seconds` of the replayed time.
@@ -48,9 +47,11 @@ struct Plan {
 }
 
 /// Live send times: a log-normal with its median at 6 s and p90 at 12 s. An
-/// answer past the client's 20 s is none, as is a share of the others. Slow
-/// spells (about 40 blocks, one in about 600) make the live drops' bursts;
-/// their slowdown is fitted to the live drop rate, not measured.
+/// answer past the client's 20 s is none, and so is a share of the others:
+/// about 2 % of all sends, and 14 % in a slow spell (6 %, and the 9 % whose
+/// answer would take longer than 20 s). Slow spells (about 40 blocks, one in
+/// about 600) make the live drops' bursts; their slowdown and their share of
+/// lost answers are fitted to the live drop rate, not measured.
 fn plans(seed: u64, blocks: usize) -> Vec<Plan> {
     const SPREAD: f64 = 0.541; // ln(12 / 6) / 1.2816
     const SLOWDOWN: f64 = 1.6;
@@ -102,7 +103,7 @@ struct Api {
 impl Api {
     /// With `serial`, the API handles one `proved` at a time: the worst case
     /// for parallel sends.
-    fn start(plans: Arc<Vec<Plan>>, serial: bool) -> Self {
+    fn start(first: u64, plans: Arc<Vec<Plan>>, serial: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Seen::default()));
@@ -119,7 +120,7 @@ impl Api {
                 let turn = serial.then(|| Arc::clone(&turn));
                 requests.retain(|request: &JoinHandle<()>| !request.is_finished());
                 requests.push(thread::spawn(move || {
-                    answer(stream.unwrap(), &plans, &seen, turn.as_deref());
+                    answer(stream.unwrap(), first, &plans, &seen, turn.as_deref());
                 }));
             }
             for request in requests {
@@ -151,7 +152,13 @@ fn reply(stream: &mut TcpStream, status: u16, body: &str) {
     );
 }
 
-fn answer(mut stream: TcpStream, plans: &[Plan], seen: &Mutex<Seen>, turn: Option<&Mutex<()>>) {
+fn answer(
+    mut stream: TcpStream,
+    first_block: u64,
+    plans: &[Plan],
+    seen: &Mutex<Seen>,
+    turn: Option<&Mutex<()>>,
+) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let (mut line, mut length) = (String::new(), 0);
     reader.read_line(&mut line).unwrap();
@@ -196,7 +203,7 @@ fn answer(mut stream: TcpStream, plans: &[Plan], seen: &Mutex<Seen>, turn: Optio
         seen.open.swap_remove(at);
     };
     let _turn = turn.map(|turn| turn.lock().unwrap());
-    let plan = plans[(block - FIRST_BLOCK) as usize];
+    let plan = plans[(block - first_block) as usize];
     let first = {
         let mut seen = seen.lock().unwrap();
         // One row a block, as in the API: a second one is a conflict.
@@ -238,9 +245,9 @@ struct Outcome {
     overlaps: usize,
 }
 
-/// Feeds the proofs of `plans` to `senders` publishers at their replayed
-/// times.
-fn replay(plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome {
+/// Feeds the proofs of `plans`, for the blocks from `first` on, to `senders`
+/// publishers at their replayed times.
+fn replay(first: u64, plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome {
     let blocks = plans.len();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -265,7 +272,7 @@ fn replay(plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome {
     };
     let verifier = Verifier::build(&tools, &elf, dir, 2).unwrap();
     let plans = Arc::new(plans);
-    let api = Api::start(Arc::clone(&plans), serial);
+    let api = Api::start(first, Arc::clone(&plans), serial);
     let http = Http::new(&api.url, "made-up-key".into())
         .unwrap()
         .sped_up(SPEED)
@@ -280,7 +287,7 @@ fn replay(plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome {
     let start = Instant::now();
     let mut ready = HashMap::new();
     let mut dropped = Vec::new();
-    for (plan, n) in plans.iter().zip(FIRST_BLOCK..) {
+    for (plan, n) in plans.iter().zip(first..) {
         let work_dir = dir.join(format!("block-{n}"));
         fs::create_dir(&work_dir).unwrap();
         let path = work_dir.join("proof");
@@ -337,7 +344,7 @@ fn replay(plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome {
         worker.join().unwrap();
     }
     let seen = api.stop();
-    for n in (FIRST_BLOCK..).take(blocks) {
+    for n in (first..).take(blocks) {
         // Every block reached the API, or its drop was reported.
         assert_ne!(
             seen.accepted.contains_key(&n),
@@ -350,7 +357,7 @@ fn replay(plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome {
         unanswered: seen
             .first_send
             .keys()
-            .filter(|n| plans[(**n - FIRST_BLOCK) as usize].answer.is_none())
+            .filter(|n| plans[(**n - first) as usize].answer.is_none())
             .count(),
         longest_wait: seen
             .first_send
@@ -364,10 +371,14 @@ fn replay(plans: Vec<Plan>, senders: usize, serial: bool) -> Outcome {
     }
 }
 
-/// `shards` independent stretches of `blocks` blocks, side by side.
-fn replay_shards(shards: u64, blocks: usize, senders: usize, serial: bool) -> Outcome {
+/// `shards` independent stretches of `blocks` blocks, side by side, the
+/// first one from block `first` and each 100,000 further.
+fn replay_shards(first: u64, shards: u64, blocks: usize, senders: usize, serial: bool) -> Outcome {
     let runs: Vec<_> = (0..shards)
-        .map(|seed| thread::spawn(move || replay(plans(seed + 1, blocks), senders, serial)))
+        .map(|shard| {
+            let first = first + shard * 100_000;
+            thread::spawn(move || replay(first, plans(shard + 1, blocks), senders, serial))
+        })
         .collect();
     let mut total = Outcome::default();
     for run in runs {
@@ -394,9 +405,9 @@ fn unanswered_sends_in_a_row_drop_no_block() {
             answer: None,
         })
         .collect();
-    let one = replay(plans.clone(), 1, false);
+    let one = replay(1_000_000, plans.clone(), 1, false);
     assert!(!one.dropped.is_empty(), "{one:?}");
-    let client = replay(plans, PUBLISHERS, false);
+    let client = replay(2_000_000, plans, PUBLISHERS, false);
     assert!(client.dropped.is_empty(), "{client:?}");
     assert_eq!(client.unanswered, client.blocks, "{client:?}");
     assert_eq!(client.conflicts, client.blocks, "{client:?}");
@@ -422,23 +433,22 @@ fn a_publication_ends_with_a_poisoned_lock() {
     assert!(outbox.heights().is_empty());
 }
 
-/// 14,400 blocks, as many as two live days, through one publisher and through
-/// the client's number of them, against an API that answers sends side by side
-/// and one that handles them one at a time. The arms run together, in about
-/// four minutes:
+/// 14,400 blocks, as many as two live days, through one to three publishers,
+/// against an API that answers sends side by side and one that handles them
+/// one at a time. The arms run together, in about four minutes; the blocks of
+/// each have their own millions, for the `ETHPROOFS SEND` lines:
 /// `cargo test --lib live_send_times -- --ignored --nocapture`.
 #[test]
 #[ignore = "minutes of replay"]
 fn a_replay_of_the_live_send_times() {
     thread::scope(|scope| {
-        for (senders, serial) in [
-            (1, false),
-            (PUBLISHERS, false),
-            (1, true),
-            (PUBLISHERS, true),
-        ] {
+        for (serial, senders) in [false, true]
+            .into_iter()
+            .flat_map(|serial| (1..=3).map(move |senders| (serial, senders)))
+        {
+            let first = (senders as u64 + if serial { 10 } else { 0 }) * 1_000_000;
             scope.spawn(move || {
-                let total = replay_shards(8, 1800, senders, serial);
+                let total = replay_shards(first, 8, 1800, senders, serial);
                 println!(
                     "REPLAY senders={senders} serial_api={serial} drops={} {total:?}",
                     total.dropped.len()

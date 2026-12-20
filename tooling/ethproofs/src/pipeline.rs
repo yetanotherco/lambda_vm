@@ -1669,7 +1669,8 @@ impl Drop for Follower {
 /// Start the follower stages. No stage waits for another stage's work or for
 /// EthProofs: every hand-off is a [`Mailbox`], and status posts run on their
 /// own threads. `proved_sinks` holds one sink for each proof published at
-/// once ([`PUBLISHERS`] in the client).
+/// once ([`PUBLISHERS`] in the client); it panics on an empty one, which
+/// would prove blocks and publish none.
 pub fn start_follower(
     tools: Tools,
     mut prover: Option<ResidentProver>,
@@ -1678,6 +1679,7 @@ pub fn start_follower(
     proving_sink: Box<dyn Sink + Send>,
     proved_sinks: Vec<Box<dyn Sink + Send>>,
 ) -> Follower {
+    assert!(!proved_sinks.is_empty(), "no sink for the proofs");
     let heads = Mailbox::<(BlockJob, Timeline)>::new(HEAD_SLOTS);
     let health = Arc::new(Mutex::new(Health::default()));
     let ready = Mailbox::<Ready>::new(INPUT_SLOTS);
