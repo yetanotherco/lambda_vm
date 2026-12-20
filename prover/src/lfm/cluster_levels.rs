@@ -1098,7 +1098,7 @@ fn stream_opts() -> levels::StreamOpts {
 }
 
 /// A range leaf's trace from `program` itself (the test of an arena of too many pieces).
-#[cfg(test)]
+#[cfg(all(test, feature = "test-security"))]
 fn fill_range_leaf(
     program: &LfmProgram,
     marks: &[u32],
