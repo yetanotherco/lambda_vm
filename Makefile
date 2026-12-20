@@ -477,7 +477,10 @@ test-ethrex-crypto:
 	cd crypto/ethrex-crypto && cargo test --locked --release
 
 test: compile-programs test-syscalls test-ethrex-crypto
-	cargo test
+	# The cli's default feature (designb-v3, the released format) would reach every crate of
+	# one workspace build: the prover's tests run its plain set, the cli's tests their own.
+	cargo test --workspace --exclude cli
+	cargo test -p cli
 	# The hash counters compile to nothing unless the feature is on, so their
 	# own tests only execute here. See the `lint` target for why an instrument
 	# nobody runs is worth a line in the build.

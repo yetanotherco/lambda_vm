@@ -150,6 +150,26 @@ passing the flag. The verifier reads the level from the file, and
 `--compression` flag and also reads `LAMBDA_VM_COMPRESSION`. The range archive it writes
 verifies with `cli verify`.
 
+#### Release files
+
+`cargo build --release -p cli` builds the released program: design B's proof format (the `designb-v3` feature is the cli's default; add `--features cuda` for the card). Its prove and verify read release files that are not in the repository: the K / C and piece bundle, the release macros, the ROM, the tier files and, for design W, its list. Each release's folder holds them with a README.md that names every file and the words that point at them (`LAMBDA_DESIGNB_KC_BUNDLE`, `LAMBDA_DESIGNB_MACROS`, `LAMBDA_DESIGNB_KEY`, `LAMBDA_DESIGNB_TIERS`, `LAMBDA_DESIGNB_RANGE_TIERS`, `LAMBDA_DESIGNB_W_LIST`), and the verifier keys that pin them. The release files are made for the Ethereum guest (`ethrex_gp2`): a prove without them is refused by name.
+
+**Another program** has no release files. Build the cli without design B, which needs none:
+
+```sh
+cargo build --release -p cli --no-default-features
+```
+
+Its prove and verify take the commands above with no release word (the format the prover crate's own tests prove). A file it makes is refused by a design B build, and the other way round.
+
+Verifying a release file of the Ethereum guest, one card, compression 4:
+
+```sh
+LAMBDA_DESIGNB_KEY=$ROM LAMBDA_DESIGNB_MACROS=$MACROS LAMBDA_DESIGNB_TIERS=u-closing-v3.tiers \
+LAMBDA_DESIGNB_RANGE_TIERS=u2-range-v3.tiers LAMBDA_DESIGNB_KC_BUNDLE=bundle-verifier-1card.bin \
+cli verify block.proof $GUEST --compression 4 --verifier-key u-verifier-1card.key
+```
+
 For the full CLI reference — including private inputs, base-only format options, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
 
 ### Writing a guest program

@@ -80,8 +80,11 @@ fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
     }
     let (name, env) = FILES[BUNDLE];
     Err(format!(
-        "layout v3: no {name} ({env}): a verifier whose key pins one refuses this proof. To make \
-         a new bundle's recordings, prove with --no-kc-bundle: refused"
+        "layout v3: no {name} ({env}): a verifier whose key pins one refuses this proof. Either \
+         take the release files of this guest (README.md, section \"Release files\"), or, for a \
+         program that has none, build the format without design B (`cargo build -p cli \
+         --no-default-features`). To make a new bundle's recordings, prove with --no-kc-bundle: \
+         refused"
     ))
 }
 
