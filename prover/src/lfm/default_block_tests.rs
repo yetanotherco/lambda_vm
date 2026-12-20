@@ -884,6 +884,10 @@ fn the_default_block_entry_in_its_own_process() {
     // Each row: what changed, the verdict, and the one text that names the
     // check that owns it (or ACCEPTED).
     let v = |f: &BlockLevelsFile| verdict(f.verify_compression(&elf, level));
+    // The reader names its own version, which `the_default_block_format_is_pinned_…` pins.
+    let own = super::last_level::LAST_FILE_VERSION_COMPRESSION;
+    let other_version =
+        [0, 1, 2, 3, 4].map(|v| format!("LVLF version {v}, expected version {own}"));
     // D14: the two route-2 tampers below are admitted by the host entry and
     // not governed, by the statement rules' check named.
     {
@@ -992,27 +996,27 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "version 0",
             v(&with_last_level(&file, |b| b[4] = 0)),
-            "LVLF version 0, expected version 9",
+            &other_version[0],
         ),
         (
             "version 1",
             v(&with_last_level(&file, |b| b[4] = 1)),
-            "LVLF version 1, expected version 9",
+            &other_version[1],
         ),
         (
             "version 2",
             v(&with_last_level(&file, |b| b[4] = 2)),
-            "LVLF version 2, expected version 9",
+            &other_version[2],
         ),
         (
             "version 3",
             v(&with_last_level(&file, |b| b[4] = 3)),
-            "LVLF version 3, expected version 9",
+            &other_version[3],
         ),
         (
             "version 4",
             v(&with_last_level(&file, |b| b[4] = 4)),
-            "LVLF version 4, expected version 9",
+            &other_version[4],
         ),
         (
             "version 0x83",
@@ -1612,6 +1616,17 @@ fn lean_tail_moves(run: &super::levels::LevelsRun, t: u32) -> Vec<(usize, &'stat
     }
     moves
 }
+
+/// What this build's reader says of a file under version 2.
+const OLD_VERSION_2: &str = match super::last_level::LAST_FILE_VERSION_COMPRESSION {
+    14 => "LVLF version 2, expected version 14",
+    15 => "LVLF version 2, expected version 15",
+    32 => "LVLF version 2, expected version 32",
+    33 => "LVLF version 2, expected version 33",
+    36 => "LVLF version 2, expected version 36",
+    37 => "LVLF version 2, expected version 37",
+    _ => panic!("a new file version: say here what its reader answers"),
+};
 
 /// What the default verifier must do with a mutant's file.
 #[derive(Clone, Copy, Debug)]
@@ -2401,7 +2416,7 @@ const MUTANTS: &[Mutant] = &[
             c.tail_log = Some(0);
             c.file_version = Some(2);
         },
-        expect: Expect::Refused(&["LVLF version 2, expected version 9"]),
+        expect: Expect::Refused(&[OLD_VERSION_2]),
     },
     // One cell of the prover's own level-1 columns changed after level 1's
     // prove (its columns and its trace's prefix disagree, as under a fill
@@ -2805,7 +2820,22 @@ fn the_verifiers_level_columns_read_no_word() {
         body("build_level").contains("build_level_bound(program, rounds, on_host, at, last, None)"),
         "build_level is the bound build with no statement"
     );
-    let build_level = body("build_level_bound");
+    for (name, call) in [
+        (
+            "build_level_bound",
+            "build_of_program(&program, rounds, on_host, at, last, bound)?",
+        ),
+        (
+            "build_level_admitting",
+            "build_of_program(&program, rounds, true, at, last, bound)",
+        ),
+    ] {
+        assert!(
+            body(name).contains(call) && !body(name).contains("prepare_wlfm"),
+            "{name} must build through `{call}`"
+        );
+    }
+    let build_level = body("build_of_program");
     for call in [
         "(StackPlace::Host, super::wlfm::ColumnBuild::VERIFIER)",
         "(StackPlace::Card, super::wlfm::ColumnBuild::process())",
@@ -2813,12 +2843,12 @@ fn the_verifiers_level_columns_read_no_word() {
     ] {
         assert!(
             build_level.contains(call),
-            "build_level must contain `{call}`"
+            "build_of_program must contain `{call}`"
         );
     }
     assert!(
         !build_level.contains("prepare_wlfm_rounds("),
-        "build_level builds through the process's words"
+        "build_of_program builds through the process's words"
     );
     let mut ids: Vec<(&str, String)> = Vec::new();
     for (scenario, words) in COLUMN_WORD_CHILDREN {
@@ -2907,7 +2937,7 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
         // columns themselves, every value, are compared.
         {
             let digested = super::levels::build_level_bound(
-                super::b3l_wlfm_tests::honest(),
+                super::b3l_wlfm_tests::honest_with_the_sink(),
                 None,
                 true,
                 (LevelStop::DEFAULT, index),

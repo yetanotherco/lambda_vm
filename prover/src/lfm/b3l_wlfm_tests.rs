@@ -39,8 +39,11 @@ fn lane_words(b: &mut LfmBuilder, block: &[u8; 64]) -> [Cell; 4] {
 /// every digest published. `flags_last` is the parent's flags: a forged twin
 /// changes it and keeps every table's height.
 pub(super) fn program(flags_last: u8) -> LfmProgram {
+    program_in(LfmBuilder::new(), flags_last)
+}
+
+fn program_in(mut b: LfmBuilder, flags_last: u8) -> LfmProgram {
     use crypto::hash::blake3::chain::{block_flags, block_len_of, num_blocks};
-    let mut b = LfmBuilder::new();
     // 1. Blake3Std over 150 bytes: three blocks, the last partial.
     let msg: Vec<u8> = (0..150u32).map(|i| (i * 7 + 3) as u8).collect();
     let n = num_blocks(msg.len());
@@ -102,6 +105,14 @@ pub(super) fn program(flags_last: u8) -> LfmProgram {
 
 pub(super) fn honest() -> LfmProgram {
     program(crypto::hash::blake3::chain::FLAGS_ONE_BLOCK as u8)
+}
+
+/// [`honest`] with address 0 kept as the sink, as a level bound to a statement needs it.
+pub(super) fn honest_with_the_sink() -> LfmProgram {
+    program_in(
+        LfmBuilder::new().with_witness_mult(),
+        crypto::hash::blake3::chain::FLAGS_ONE_BLOCK as u8,
+    )
 }
 
 /// The head's instruction group in the trace is the program's, column for

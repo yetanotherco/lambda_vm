@@ -2865,46 +2865,56 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         other[at] = byte;
         other
     };
-    for (other, why) in [
+    let cases: [(Vec<u8>, String); 9] = [
         (
             with(4, LAST_FILE_VERSION),
-            "LVLF version 1, expected version 133",
+            format!("LVLF version 1, expected version {CLUSTER_COMPRESSION_FILE_VERSION}"),
         ),
         (
             with(4, LAST_FILE_VERSION_POINTS),
-            "LVLF version 4, expected",
+            format!("LVLF version 4, expected version {CLUSTER_COMPRESSION_FILE_VERSION}"),
         ),
         (
-            with(4, crate::lfm::last_level::LAST_FILE_VERSION_COMPRESSION),
-            "LVLF version 9, expected",
+            with(4, LAST_FILE_VERSION_COMPRESSION),
+            format!(
+                "LVLF version {LAST_FILE_VERSION_COMPRESSION}, expected version {CLUSTER_COMPRESSION_FILE_VERSION}"
+            ),
         ),
         (
             with(4, CLUSTER_LAST_FILE_VERSION),
-            "LVLF version 129, expected version 133",
+            format!("LVLF version 129, expected version {CLUSTER_COMPRESSION_FILE_VERSION}"),
         ),
         (
             with(4, CLUSTER_POINTS_FILE_VERSION),
-            "LVLF version 130, expected version 133",
+            format!("LVLF version 130, expected version {CLUSTER_COMPRESSION_FILE_VERSION}"),
         ),
         (
             with(5, ProofCompression::Two.code()),
-            "LVLF compression level 2, expected 1",
+            "LVLF compression level 2, expected 1".into(),
         ),
-        (with(5, 9), "unknown proof compression level 9"),
-        (with(6, 2), "LVLF wire code 2, expected tight (3)"),
-        (with(0, b'X'), "missing LVLF compression header"),
-    ] {
+        (with(5, 9), "unknown proof compression level 9".into()),
+        (with(6, 2), "LVLF wire code 2, expected tight (3)".into()),
+        (with(0, b'X'), "missing LVLF compression header".into()),
+    ];
+    for (other, why) in cases {
         let before = DERIVATIONS.with(std::cell::Cell::get);
         let error = verify_file(&f.elf, f.base.statement(), &other).unwrap_err();
-        assert!(error.contains(why), "{why}: {error}");
+        assert!(error.contains(&why), "{why}: {error}");
         assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
     }
-    assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, 0x85);
+    let range_version = match (cfg!(feature = "tier-key"), cfg!(feature = "designb-v3")) {
+        (_, v3) if cfg!(feature = "tier-eval") => 0xa4 + u8::from(v3),
+        (_, true) => 0xa1,
+        (true, _) => 0xa0,
+        _ if cfg!(feature = "canon-tiers") => 0x89,
+        _ => 0x88,
+    };
+    assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, range_version);
     assert_eq!(CLUSTER_LAST_FILE_VERSION, 0x81);
     let error = levels::verify_blake3_block_compression(&f.elf, f.base.statement(), &file, PROFILE)
         .unwrap_err();
     assert!(
-        error.contains("LVLF version 133, expected version 9"),
+        error.contains(&format!("LVLF version {CLUSTER_COMPRESSION_FILE_VERSION}, expected version {LAST_FILE_VERSION_COMPRESSION}")),
         "{error}"
     );
     for version in [CLUSTER_LAST_FILE_VERSION, CLUSTER_POINTS_FILE_VERSION] {
@@ -2916,7 +2926,9 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         )
         .unwrap_err();
         assert!(
-            error.contains(&format!("LVLF version {version}, expected version 9")),
+            error.contains(&format!(
+                "LVLF version {version}, expected version {LAST_FILE_VERSION_COMPRESSION}"
+            )),
             "{error}"
         );
     }
