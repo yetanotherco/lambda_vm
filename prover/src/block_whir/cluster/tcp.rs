@@ -7784,7 +7784,7 @@ mod tests {
                     &topology,
                     ProofCompression::DEFAULT,
                 )
-                .and_then(cluster_levels::check_shipment)
+                .and_then(|shipment| cluster_levels::check_shipment(shipment, None))
             };
             prove().expect("the first attempt proves");
             std::thread::sleep(between);

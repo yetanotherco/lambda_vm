@@ -3472,6 +3472,15 @@ impl<'elf> UncheckedClusterFile<'elf> {
         &self.contents
     }
 
+    /// Why this process cannot check the file, if it cannot: its release files are taken only
+    /// under a verifier key that pins them, and a check without that pin refuses a good file.
+    pub(crate) fn unchecked_without(
+        &self,
+        key: Option<&super::verifier_key::VerifierKey>,
+    ) -> Result<Option<String>, String> {
+        super::release_files::unchecked_without(key, self.check.map.is_some())
+    }
+
     /// Serialize the exact proof and statement used in the shipment check.
     pub fn to_archive_bytes(&self) -> Result<Vec<u8>, String> {
         let ShipmentCheck { compression, map } = &self.check;
@@ -3520,10 +3529,12 @@ impl<'elf> UncheckedClusterFile<'elf> {
     }
 }
 
-/// Check the shipment's encoded proof using the coordinator's own inputs.
-/// Range checks derive on the host, as the public verifier does.
+/// Check the shipment's encoded proof using the coordinator's own inputs, under the release's
+/// verifier key if one is configured ([`UncheckedClusterFile::unchecked_without`] says when a
+/// check needs it). Range checks derive on the host, as the public verifier does.
 pub(crate) fn check_shipment(
     mut shipment: UncheckedClusterFile<'_>,
+    key: Option<&super::verifier_key::VerifierKey>,
 ) -> Result<VerifiedClusterFile, String> {
     shipment.release_join_level();
     let UncheckedClusterFile {
@@ -3543,7 +3554,7 @@ pub(crate) fn check_shipment(
                 statement.view(),
                 &file,
                 compression,
-                super::verifier_key::KeyMode::Host,
+                shipment_key(key),
             )?;
             (compression, LAST_FILE_VERSION_COMPRESSION)
         }
@@ -3551,7 +3562,7 @@ pub(crate) fn check_shipment(
             map: Some(map),
             compression,
         } => {
-            check_range_shipment(program, statement.view(), &map, &file, compression)?;
+            check_range_shipment(program, statement.view(), &map, &file, compression, key)?;
             (compression, CLUSTER_COMPRESSION_FILE_VERSION)
         }
     };
@@ -3565,6 +3576,12 @@ pub(crate) fn check_shipment(
     })
 }
 
+fn shipment_key(
+    key: Option<&super::verifier_key::VerifierKey>,
+) -> super::verifier_key::KeyMode<'_> {
+    key.map_or(super::verifier_key::KeyMode::Host, |key| key.read_mode())
+}
+
 /// The coordinator's check of a 0x85 range file: the public verifier's
 /// derivation on the host, under the coordinator's map, which the file must
 /// carry.
@@ -3574,6 +3591,7 @@ pub(crate) fn check_range_shipment(
     map: &LeafMap,
     file: &[u8],
     compression: ProofCompression,
+    key: Option<&super::verifier_key::VerifierKey>,
 ) -> Result<(), String> {
     let start = Instant::now();
     check_range_compression(
@@ -3582,7 +3600,7 @@ pub(crate) fn check_range_shipment(
         file,
         compression,
         FileCheck::Shipment { map },
-        super::verifier_key::KeyMode::Host,
+        shipment_key(key),
     )?;
     eprintln!(
         "CLUSTER RANGE FILE VERIFY {:.6}s",
@@ -3595,7 +3613,7 @@ pub(crate) fn check_range_shipment(
 fn check_before_return(shipment: UncheckedClusterFile<'_>) -> Result<VerifiedClusterFile, String> {
     let clock = shipment.stage_clock();
     clock.mark("file-check-start");
-    let verified = check_shipment(shipment)
+    let verified = check_shipment(shipment, None)
         .map_err(|e| format!("cluster file verification before publication: {e}"))?;
     clock.mark("file-check-end");
     Ok(verified)

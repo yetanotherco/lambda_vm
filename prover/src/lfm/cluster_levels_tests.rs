@@ -195,7 +195,7 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
         let (level, mut file) =
             BlockLevelsFile::from_range_published(&bytes, Some(compression)).expect("range header");
         assert_eq!(level, compression);
-        let verified = check_shipment(shipment).expect("check the range under its own map");
+        let verified = check_shipment(shipment, None).expect("check the range under its own map");
         assert_eq!(verified.into_archive_bytes().unwrap(), bytes);
         let mut retired = bytes.clone();
         retired[8] = super::CLUSTER_COMPRESSION_FILE_VERSION - 1;
@@ -400,7 +400,7 @@ fn generate_range_test_fixture() {
             prove_range_compression_reference_unchecked(elf, input, options, cuts, compression)
                 .expect("the range reference proof");
         let bytes = shipment.to_archive_bytes().unwrap();
-        check_shipment(shipment).expect("the range proof checks");
+        check_shipment(shipment, None).expect("the range proof checks");
         let (leaves, sets, _) = range_file_with_a_changed_point(elf, &bytes, compression, &[]);
         println!(
             "RANGE FIXTURE cuts={cuts:?} profile={compression} leaves={leaves} point_sets={sets} \
@@ -737,7 +737,8 @@ fn the_range_reader_refuses_a_bad_map_before_any_derivation() {
             f.base.statement(),
             &f.map,
             &moved,
-            PROFILE
+            PROFILE,
+            None
         )
         .unwrap_err()
         .contains("disagrees with the coordinator's map")
@@ -811,7 +812,8 @@ fn junk_points_are_refused_before_any_derivation_and_a_junk_body_after() {
                 f.base.statement(),
                 &f.map,
                 &file,
-                PROFILE
+                PROFILE,
+                None
             )
             .unwrap_err(),
             error
@@ -1169,6 +1171,7 @@ fn a_file_is_refused_under_any_other_map() {
         &f.map,
         &file,
         PROFILE,
+        None,
     )
     .unwrap();
     assert!(
@@ -1191,7 +1194,8 @@ fn a_file_is_refused_under_any_other_map() {
             f.base.statement(),
             &f.map,
             &altered,
-            PROFILE
+            PROFILE,
+            None
         )
         .unwrap_err()
         .contains("disagrees with the coordinator's map")
@@ -1225,6 +1229,7 @@ fn the_coordinators_check_refuses_what_the_public_verifier_refuses() {
             &f.map,
             file,
             PROFILE,
+            None,
         )
     };
     check(&join_file()).expect("the honest file is checked");
@@ -1276,6 +1281,7 @@ fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
         &f.map,
         &file,
         PROFILE,
+        None,
     )
     .expect_err("no publishable file");
     println!("WEAKENED WORKER LEAF: refused: {err}");
@@ -2011,6 +2017,7 @@ fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
             &f.map,
             &file,
             PROFILE,
+            None,
         )
         .expect_err("no publishable file");
         assert_eq!(shipped, error, "{fault:?}");
@@ -3234,6 +3241,7 @@ fn hostile_self_consistent_worker_shapes_are_an_error_not_a_panic() {
                 &f.map,
                 &file,
                 PROFILE,
+                None,
             )
         })
     };

@@ -69,6 +69,8 @@ use crate::{
         levels::FixedRequest,
         levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
         proof::block_base_options_under,
+        release_files::ReleaseFiles,
+        verifier_key::VerifierKey,
     },
     zf_format::ZfFormat,
 };
@@ -233,7 +235,7 @@ impl ResidentCoordinator {
             )?;
             let clock = shipment.stage_clock();
             clock.mark("file-check-start");
-            let checked = check_shipment(shipment);
+            let checked = check_shipment(shipment, None);
             clock.mark("file-check-end");
             Ok(checked?)
         })();
@@ -348,7 +350,9 @@ impl ResidentCoordinator {
 /// [--compression N]`: this process coordinates `topology` and publishes
 /// each run's file at `output`, checks it, and replaces a refused file with a
 /// checked local proof (the module's description). Without `--compression`
-/// the profile is `LAMBDA_VM_COMPRESSION`'s, else the default.
+/// the profile is `LAMBDA_VM_COMPRESSION`'s, else the default. A design B build takes its
+/// release files only under the key that pins them (`key`, `--verifier-key`): without one it
+/// says that the published file was not checked.
 pub fn prove(
     topology: &Path,
     elf: &Path,
@@ -357,6 +361,7 @@ pub fn prove(
     runs: NonZeroUsize,
     compression: Option<ProofCompression>,
     fixed: FixedRequest,
+    key: Option<&VerifierKey>,
 ) -> Result<(), RunError> {
     crate::setup::install();
     let topology = Topology::read(topology)?;
@@ -371,6 +376,13 @@ pub fn prove(
         Some(input) => read_limited_file(input, INPUT_LIMIT)?,
         None => Vec::new(),
     };
+    // A key that does not pin this process's release files would refuse every file it proves.
+    if let Some(key) = key {
+        key.check(&elf_bytes)?;
+        ReleaseFiles::loaded()?
+            .held_to(key, true)
+            .map_err(|why| format!("--verifier-key: {why}: refused"))?;
+    }
     // Route 2 pair, piece 5: each run one fixed attempt, its file written at `output`.
     if fixed != FixedRequest::Off {
         for run in 1..=runs.get() {
@@ -399,6 +411,7 @@ pub fn prove(
         &options,
         settings,
         output,
+        key,
     )
 }
 
@@ -414,7 +427,7 @@ pub fn verify_with_key(
     elf: &Path,
     statement: &OsStr,
     file: &Path,
-    key: Option<&crate::lfm::verifier_key::VerifierKey>,
+    key: Option<&VerifierKey>,
 ) -> Result<String, RunError> {
     crate::setup::install();
     install_range_format()?;
@@ -428,7 +441,7 @@ fn verify_line(
     elf: &[u8],
     statement: &OsStr,
     file: &Path,
-    key: Option<&crate::lfm::verifier_key::VerifierKey>,
+    key: Option<&VerifierKey>,
 ) -> Result<String, RunError> {
     let statement = verify_published(elf, statement, file, key)?;
     Ok(accepted_line(&statement.public_output))
@@ -511,7 +524,7 @@ fn verify_published(
     elf: &[u8],
     statement: &OsStr,
     file: &Path,
-    key: Option<&crate::lfm::verifier_key::VerifierKey>,
+    key: Option<&VerifierKey>,
 ) -> Result<OwnedBlockStatement, RunError> {
     let mut file_bytes = Vec::new();
     use std::io::Read;
@@ -565,6 +578,7 @@ fn prove_runs(
     options: &BlockOptions,
     settings: ProveSettings,
     output: &Path,
+    key: Option<&VerifierKey>,
 ) -> Result<(), RunError> {
     let marker = refused_marker(output);
     let cuts = topology.range_cuts();
@@ -593,9 +607,14 @@ fn prove_runs(
         clock.mark("PUBLISHED");
         shipment.release_join_level();
 
+        // Neither accepted nor refused: the published file stays, and so does the marker.
+        if let Some(why) = shipment.unchecked_without(key)? {
+            eprintln!("{}", not_checked_line(number, output, &why));
+            continue;
+        }
         clock.mark("file-check-start");
         let check_start = Instant::now();
-        let checked = check_published(number, output, shipment);
+        let checked = check_published(number, output, shipment, key);
         let check_wall = check_start.elapsed().as_secs_f64();
         clock.mark("file-check-end");
         match checked {
@@ -614,7 +633,7 @@ fn prove_runs(
                         cuts,
                         settings.compression,
                     )?;
-                    let checked = check_replacement(number, output, local)?;
+                    let checked = check_replacement(number, output, local, key)?;
                     checked.into_archive_bytes()
                 })?;
                 eprintln!(
@@ -639,24 +658,35 @@ fn published_line(number: usize, fell_back: bool, wall: f64) -> String {
     }
 }
 
+/// The line of a run whose published file this process cannot check.
+fn not_checked_line(number: usize, output: &Path, why: &str) -> String {
+    format!(
+        "CLUSTER FILE CHECK {number} NOT CHECKED: {why}; {} is published, verify it with the \
+         release's key",
+        output.display()
+    )
+}
+
 fn check_published(
     _number: usize,
     _output: &Path,
     shipment: UncheckedClusterFile<'_>,
+    key: Option<&VerifierKey>,
 ) -> Result<VerifiedClusterFile, String> {
     #[cfg(all(test, feature = "test-security"))]
     tests::tcp::observe_publication(_number, _output)?;
-    check_shipment(shipment)
+    check_shipment(shipment, key)
 }
 
 fn check_replacement(
     _number: usize,
     _output: &Path,
     local: UncheckedClusterFile<'_>,
+    key: Option<&VerifierKey>,
 ) -> Result<VerifiedClusterFile, String> {
     #[cfg(all(test, feature = "test-security"))]
     tests::tcp::observe_replacement(_number, _output)?;
-    check_shipment(local)
+    check_shipment(local, key)
 }
 
 /// After run `number`'s published file was refused: record the refusal in
@@ -1384,7 +1414,7 @@ mod tests {
                 }
             });
             let settings = ProveSettings { runs, compression };
-            let result = prove_runs(&topology, &elf, &input, &options, settings, &output);
+            let result = prove_runs(&topology, &elf, &input, &options, settings, &output, None);
             let probe = PROBE.with_borrow_mut(std::mem::take);
             if result.is_err() {
                 let _ = child.kill();

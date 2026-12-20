@@ -295,6 +295,12 @@ enum Commands {
         #[arg(long, requires = "topology", default_value = "1")]
         runs: NonZeroUsize,
 
+        /// The release's verifier key, for the check of each published `--topology` file. A build
+        /// that reads release files needs it: without it the file is published and reported as
+        /// not checked. The key must pin the files this process loaded
+        #[arg(long, value_hint = ValueHint::FilePath, requires = "topology", conflicts_with_all = ["inputs", "fixed"])]
+        verifier_key: Option<PathBuf>,
+
         /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
         /// bundle is made from (both sides of a topology take it). A verifier whose key pins a
         /// bundle refuses these proofs. Without the flag such a prove is refused at its start
@@ -721,16 +727,24 @@ fn main() -> ExitCode {
             topology: Some(topology),
             runs,
             fixed,
+            verifier_key,
             ..
-        } => report_runner(cluster_runner::prove(
-            &topology,
-            &elf,
-            input.as_deref(),
-            &output,
-            runs,
-            compression,
-            fixed_request(fixed.as_deref()),
-        )),
+        } => report_runner(
+            read_verifier_key(verifier_key.as_deref())
+                .map_err(Into::into)
+                .and_then(|key| {
+                    cluster_runner::prove(
+                        &topology,
+                        &elf,
+                        input.as_deref(),
+                        &output,
+                        runs,
+                        compression,
+                        fixed_request(fixed.as_deref()),
+                        key.as_ref(),
+                    )
+                }),
+        ),
         Commands::Prove {
             elf,
             inputs: Some(inputs),
