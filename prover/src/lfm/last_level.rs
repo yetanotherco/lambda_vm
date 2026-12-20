@@ -1907,7 +1907,7 @@ mod w_grind_tests {
         if W_LAST_GRIND.is_none() {
             return;
         }
-        let built = super::super::lean_plan::TierBuilder::new;
+        let built = super::super::whir_block::lean_plan::TierBuilder::new;
         let why = built(ProofCompression::Five.code())
             .err()
             .expect("a tier file at compression 5");
