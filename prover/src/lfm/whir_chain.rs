@@ -951,7 +951,6 @@ fn emit_chain(
             &roots,
             final_value,
             y,
-            false,
             weight_at,
         );
     }
@@ -1321,7 +1320,6 @@ fn legacy_emit_chain(
                 1usize << rem,
                 "the final round sends 2^{rem} values"
             );
-            let _cs = super::builder::census_hook::Scope::new("emit_final_poly_phase");
             for value in round.final_poly {
                 transcript.absorb_ext(b, *value);
             }
@@ -1479,8 +1477,7 @@ fn legacy_emit_chain(
 /// monomial coefficients (a Möbius transform, once a round) and the point's
 /// first coordinate the index's top bit, the monomial of index `i` is
 /// `y^bitrev(i)`. So each query is the position's power (one `Select` and one
-/// `Mul` a bit) and one Horner step a coefficient. Its scope is the caller's, from the sent values'
-/// absorb on.
+/// `Mul` a bit) and one Horner step a coefficient.
 #[cfg(any(test, feature = "blake2b-256", feature = "blake2b-320"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_final_poly_phase(
@@ -1495,6 +1492,7 @@ pub(crate) fn emit_final_poly_phase(
     current_trees: &[TreeAuth],
     rem: usize,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_final_poly_phase");
     let depth = shape.current_depth(r);
     assert!(r >= 1, "a final round folds an extension codeword");
     assert_eq!(current_trees.len(), 1, "the final round opens one tree");

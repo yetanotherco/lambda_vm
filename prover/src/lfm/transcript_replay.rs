@@ -1535,6 +1535,83 @@ mod kc_port_tests {
         );
     }
 
+    /// A lean BLAKE3 builder over runtime halves, its transcript just after an absorb and `n`
+    /// one-candidate draws (a query index each).
+    fn after_draws(n: usize) -> (LfmBuilder, TranscriptReplay) {
+        let mut b = LfmBuilder::new().with_b3_lean(true);
+        let h = halves(&mut b, POST_SQUEEZE_HALVES + 4, 1);
+        let mut t = TranscriptReplay::from_squeezed_halves(h[..POST_SQUEEZE_HALVES].to_vec());
+        t.append_halves(&h[POST_SQUEEZE_HALVES..]);
+        for _ in 0..n {
+            let _ = t.next_candidate(&mut b);
+        }
+        (b, t)
+    }
+
+    /// What a transcript emits next: a draw, then an absorb and a draw.
+    fn next_rows(b: &mut LfmBuilder, mut t: TranscriptReplay) -> String {
+        let i = b.instrs().len();
+        let e = t.sample_ext(b);
+        t.append_ext(b, [Felt(e.addr()); EXT_DEGREE]);
+        let _ = t.sample_ext(b);
+        format!("{:?}", &b.instrs()[i..])
+    }
+
+    /// ★ A transcript resumed from its state just after a draw ([`DrawnState`]) emits what the one
+    /// it was taken from would, at every cursor of the buffer; without the half-read word's lanes it
+    /// unpacks that word again (one row more), at exactly the cursors that leave a word half read.
+    #[test]
+    fn a_resumed_transcript_emits_what_the_live_one_would() {
+        let mut half_read = 0;
+        for n in 1..=2 * CANDIDATES_PER_SQUEEZE + 1 {
+            let (mut b, t) = after_draws(n);
+            let live = next_rows(&mut b, t);
+            let (mut b, t) = after_draws(n);
+            let state = t.drawn_state().expect("just after a draw");
+            let held = state.lanes.is_some();
+            let resumed = next_rows(&mut b, TranscriptReplay::from_drawn_state(state));
+            assert_eq!(resumed, live, "{n} draws");
+            let (mut b, t) = after_draws(n);
+            let state = t.squeezed_state().expect("just after a draw");
+            let without = next_rows(&mut b, TranscriptReplay::from_squeezed_state(state));
+            assert_eq!(without == live, !held, "{n} draws");
+            let unpacks = |rows: &str| rows.matches("Unpack {").count();
+            assert_eq!(unpacks(&without), unpacks(&live) + usize::from(held));
+            assert_eq!(held, n % 2 == 1, "{n} draws");
+            half_read += usize::from(held);
+        }
+        assert!(half_read > 0);
+    }
+
+    /// A state whose lanes and cursor disagree is refused when it is resumed: a half-read word
+    /// without its lanes, lanes where no word is half read. A transcript not just after a draw, or
+    /// under a live cell, has no such state.
+    #[test]
+    fn a_drawn_state_whose_lanes_do_not_fit_its_cursor_is_refused() {
+        let state = |n: usize| after_draws(n).1.drawn_state().expect("just after a draw");
+        let refused = |s: DrawnState| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                TranscriptReplay::from_drawn_state(s)
+            }));
+            *r.err()
+                .expect("refused")
+                .downcast::<&str>()
+                .expect("a name")
+        };
+        let mut s = state(1);
+        let lanes = s.lanes.take();
+        assert_eq!(refused(s), "a half-read word carries its lanes");
+        let mut s = state(2);
+        s.lanes = lanes;
+        assert_eq!(refused(s), "lanes of no half-read word");
+        let (mut b, mut t) = after_draws(1);
+        let one = b.felt_lit(FE::from(1u64));
+        t.set_live(Some(one));
+        assert!(t.drawn_state().is_none(), "a live cell");
+        let (_, t) = after_draws(0);
+        assert!(t.drawn_state().is_none(), "an absorb pending");
+    }
+
     /// The ported packer and draw helpers are the pre-port ones instruction for instruction and
     /// scope mark for scope mark: constant runs of every length and alignment, aligned and
     /// spliced halves, a trailing partial half; one to three candidates with and without a
