@@ -469,19 +469,20 @@ pub enum PathForm {
     Capped,
     /// ★ Each tree's canonical frontier in place of its paths
     /// ([`crypto::merkle_tree::frontier`]), up to the root, no cap. The chain's frontiers lie end
-    /// to end on its first opening's path, in the order the trees are opened: round 0's carried
-    /// stack, round 0's fixed prefix, then each later round's tree; every other path is empty
-    /// ([`ChainProof::frontier`]). Only a joint terminal's chain takes it ([`JointPrefix`]): a
-    /// proof only a host verifies, for the node count moves with the positions.
+    /// to end on its first opening's path, in the order the trees are opened: round 0's, the
+    /// carried stack before a fixed prefix ([`JointPrefix`]), then each later round's; every other
+    /// path is empty ([`ChainProof::frontier`]). For a proof only a host verifies: the node count
+    /// moves with the positions. A run with a round-0 tree a polynomial ([`Round0Trees::Each`])
+    /// does not take it.
     Frontier,
 }
 
-/// Refuses [`PathForm::Frontier`] but on a joint terminal's chain. Called before a chain is proved
-/// or a proof is read.
-fn check_path_form(format: &ChainFormat, joint_prefix: bool) -> Result<(), Error> {
+/// Refuses [`PathForm::Frontier`] on a run whose round 0 opens a tree a polynomial (`each`).
+/// Called before a chain is proved or a proof is read.
+fn check_path_form(format: &ChainFormat, each: bool) -> Result<(), Error> {
     match format.paths {
-        PathForm::Frontier if !joint_prefix => Err(Error::FrontierShape(
-            "only a joint terminal's chain has one",
+        PathForm::Frontier if each => Err(Error::FrontierShape(
+            "a run with a tree a polynomial has none",
         )),
         PathForm::Frontier | PathForm::Capped => Ok(()),
     }
@@ -3405,7 +3406,7 @@ where
     T: IsTranscript<E>,
 {
     check_round0_trees(&config.format)?;
-    check_path_form(&config.format, matches!(current, Current::JointPrefix(_)))?;
+    check_path_form(&config.format, matches!(current, Current::Grouped(_)))?;
     check_round_form(config)?;
     crate::whir_split::open_trace_begin();
     check_round_form_union(config, num_vars)?;
@@ -3893,11 +3894,11 @@ where
     crate::whir_split::add(&crate::whir_split::QUERY_SAMPLE, __wq_sample);
     let openings = match current {
         Current::Base(held) => RoundOpenings::Base(RoundProof {
-            current: held.open_many_capped(&positions, caps.current, caps.current_owner)?,
+            current: held.open_round(&positions, caps)?,
             next: Vec::new(),
         }),
         Current::Joint(held) => RoundOpenings::BaseJoint(RoundProof {
-            current: held.open_many_capped(&positions, caps.current, caps.current_owner)?,
+            current: held.open_round(&positions, caps)?,
             next: Vec::new(),
         }),
         Current::Grouped(held) => {
@@ -4556,7 +4557,8 @@ where
         return Err(Error::ChainWithoutVariables);
     }
     check_round0_trees(&config.format)?;
-    check_path_form(&config.format, prefix.is_some())?;
+    let each = width >= 2 && prefix.is_none() && config.format.round0 == Round0Trees::Each;
+    check_path_form(&config.format, each)?;
     check_round_form(config)?;
     check_round_form_union(config, num_vars)?;
     // The domain is the caller's: held to the configuration's rate here.
@@ -4867,6 +4869,7 @@ where
                             rho,
                             &round_config,
                             &mut Vec::new(),
+                            nodes.as_mut(),
                             transcript,
                         )?;
                     }
@@ -5093,6 +5096,7 @@ where
                 at.rho,
                 round_config,
                 &mut folds,
+                nodes,
                 transcript,
             )?;
         }

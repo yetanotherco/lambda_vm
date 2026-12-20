@@ -1594,6 +1594,7 @@ fn prove_range_wrap(
             let header_and_map = file.len();
             put_group_point_sets(&mut file, &points)?;
             let point_bytes = file.len() - header_and_map;
+            super::last_level::check_block_form(artifacts)?;
             let body = encode_wrap(plan, artifacts, &proof, &digests)?;
             let peak = peak_rss_kib(clock);
             let polys: Vec<_> = proof
@@ -2229,6 +2230,7 @@ fn check_range_compression(
                 artifacts
             };
             drop(join_child);
+            super::last_level::check_block_form(&final_artifacts)?;
             let (words, state) = tight_public_words(&plan, &digests);
             let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
             lap.stamp("range decode final proof");
@@ -2251,6 +2253,7 @@ fn check_range_compression(
                 if remaining.next().is_some() {
                     return Err("the range file has extra ordinary level points".into());
                 }
+                super::last_level::check_block_form(&artifacts)?;
                 let (words, state) = tight_public_words(&plan, &digests);
                 let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;
                 lap.stamp("range decode final proof");
@@ -5347,6 +5350,7 @@ fn check_w_range(
         .map_err(|e| format!("the range wraps' shape pair is not in the release's W file: {e}"))?;
     let final_artifacts = levels::tier_last_artifacts(entry, last)?;
     lap.stamp("range W lookup");
+    super::last_level::check_block_form(&final_artifacts)?;
     let (words, state) = tight_public_words(plan, &digests);
     let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
     lap.stamp("range decode final proof");

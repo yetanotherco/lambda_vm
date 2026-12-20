@@ -901,7 +901,10 @@ mod tests {
         check_verifier_frame(&frontier).expect("the frame under the frontier");
         let mut other = frontier;
         other.config.grind.query += 1;
-        assert!(check_verifier_frame(&other).is_err(), "another word of the config");
+        assert!(
+            check_verifier_frame(&other).is_err(),
+            "another word of the config"
+        );
     }
 
     /// ★ Which last levels are recut: one whose body bound reaches the line and no other, never a

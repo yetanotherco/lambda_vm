@@ -221,6 +221,12 @@ impl WlfmPrep {
     pub const fn is_closing(self) -> bool {
         matches!(self, Self::Closing | Self::ClosingHost)
     }
+
+    /// Whether a level of this binding is verified by the host alone, as the last of its chain, so
+    /// that its proof's shape may move with the positions ([`WlfmArtifacts::with_frontier`]).
+    fn may_send_frontiers(self) -> bool {
+        matches!(self, Self::ClosingHost | Self::EvaluatedBound)
+    }
 }
 
 /// The format levers of a W-LFM proof beyond its rate: verifier constants,
@@ -1352,14 +1358,15 @@ pub(crate) fn closing_artifacts_from_shape(
 
 impl WlfmArtifacts {
     /// ★ These artifacts with their chain's openings authenticated by each tree's canonical
-    /// frontier ([`PathForm::Frontier`]): the last level of design B's tier chain, whose proof is
-    /// the published file's. Both sides stamp it where they build that level's artifacts
-    /// ([`super::levels::prepare_as_level_bound`], [`super::levels::tier_last_artifacts`]); it is
-    /// never read from a proof. The identity does not move: the roots, the positions and every
-    /// transcript call are the same, so the statement is.
+    /// frontier ([`PathForm::Frontier`]): a last level of design B's release, whose proof is the
+    /// published file's ([`super::levels::last_path_form`]). Both sides stamp it where they build
+    /// that level's artifacts ([`super::levels::prepare_as_level_bound`],
+    /// [`super::levels::tier_last_artifacts`]); it is never read from a proof. The identity does
+    /// not move: the roots, the positions and every transcript call are the same, so the
+    /// statement is.
     pub(crate) fn with_frontier(mut self) -> Result<Self, String> {
-        if self.prep != WlfmPrep::ClosingHost {
-            return Err("only a host-verified closing level sends its trees' frontiers".into());
+        if !self.prep.may_send_frontiers() {
+            return Err("only a host-verified last level sends its trees' frontiers".into());
         }
         self.config.format.paths = PathForm::Frontier;
         Ok(self)
@@ -6441,9 +6448,9 @@ fn verifier_frame_as(
         artifacts.rounds,
         &shapes,
     )?;
-    // The one word of the config that is no lever's: the caller's stamp on a tier chain's last
-    // level ([`WlfmArtifacts::with_frontier`]), which only a host-verified closing level takes.
-    if artifacts.prep == WlfmPrep::ClosingHost {
+    // The one word of the config that is no lever's: the caller's stamp on a last level
+    // ([`WlfmArtifacts::with_frontier`]).
+    if artifacts.prep.may_send_frontiers() {
         config.format.paths = artifacts.config.format.paths;
     }
     if config != artifacts.config {

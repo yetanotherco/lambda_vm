@@ -1529,7 +1529,7 @@ pub(crate) fn prepare_as_level_bound(
         if pre.artifacts().prep.is_bound() {
             pre.bind(bound.ok_or("a bound level is bound to a statement")?)?;
         }
-        if is_last && takes_frontier(kind) {
+        if is_last && last_path_form(kind) == multilinear::whir_chain::PathForm::Frontier {
             pre = pre.with_frontier()?;
         }
         Ok(pre)
@@ -1564,11 +1564,24 @@ pub(crate) fn prepare_as_level_bound(
     finish(last_pre)
 }
 
-/// Whether the last level of a chain of `kind` sends its trees' canonical frontiers in place of
-/// paths ([`super::wlfm::WlfmArtifacts::with_frontier`]): design B's tier chain, whose last level
-/// is the published file's proof and host-verified on its closing roots. A verifier constant.
-fn takes_frontier(kind: ChainKind) -> bool {
-    kind == ChainKind::TierClosing && !super::designb_tier::TIER_LAST_EVALUATED
+/// ★ How the last level of a chain of `kind` sends its authentication nodes: each tree's canonical
+/// frontier ([`super::wlfm::WlfmArtifacts::with_frontier`]) where the proof is design B's
+/// published file's, paths elsewhere. A constant of the build and the kind, which both sides
+/// derive; a file version has ONE form ([`super::last_level::check_block_form`]).
+pub(crate) fn last_path_form(kind: ChainKind) -> multilinear::whir_chain::PathForm {
+    use super::designb_tier::{TIER_KEY, TIER_LAST_EVALUATED};
+    use multilinear::whir_chain::PathForm;
+    match kind {
+        // Feature `tier-eval`: files of its own versions, with paths.
+        _ if TIER_LAST_EVALUATED => PathForm::Capped,
+        ChainKind::TierClosing => PathForm::Frontier,
+        // Two cards: the range join, when it is the last level.
+        ChainKind::Bound(_) if TIER_KEY => PathForm::Frontier,
+        ChainKind::Bound(_)
+        | ChainKind::FixedClosing
+        | ChainKind::FixedClosingHost
+        | ChainKind::Unbound => PathForm::Capped,
+    }
 }
 
 /// Size the candidate with the final rate's stack cap. In particular,
@@ -5069,6 +5082,7 @@ fn verify_levels_with_points(
         #[cfg(test)]
         LastProof::Legacy(proof) => proof,
         LastProof::Tight(body) => {
+            super::last_level::check_block_form(&final_artifacts)?;
             let shape = super::wire::TightShape::of(&final_artifacts)?;
             let (words, state) = super::whir_block::tight_public_words(plan, &digests);
             decoded = super::wire::decode_tight(body, &shape, words, state)?;

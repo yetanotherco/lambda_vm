@@ -241,7 +241,9 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     // tiers, 32 under design B change U and 33 under its layout v3 (a format
     // each, refused by the other builds by name).
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
-    let version = if cfg!(feature = "designb-v3") {
+    let version = if cfg!(feature = "tier-eval") {
+        if cfg!(feature = "designb-v3") { 37 } else { 36 }
+    } else if cfg!(feature = "designb-v3") {
         33
     } else if cfg!(feature = "tier-key") {
         32

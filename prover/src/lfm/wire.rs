@@ -881,7 +881,6 @@ impl TightShape {
         } else {
             None
         };
-        let frontier = config.format.paths == PathForm::Frontier;
         let mut roots = 0;
         let mut answers = 0;
         let mut groups = Vec::with_capacity(layouts.len());
@@ -897,10 +896,6 @@ impl TightShape {
                 group[0].1 += 1;
             }
             groups.push(group);
-        }
-        // The frontiers close the body, so one chain alone can own them.
-        if frontier && (prefix.is_none() || !matches!(groups.as_slice(), [g] if g.len() == 1)) {
-            return Err("a file of Merkle frontiers carries one joint chain".into());
         }
         let argues = artifacts
             .groups()
@@ -1004,6 +999,11 @@ impl TightShape {
 impl TightShape {
     /// Whether the body carries each tree's canonical frontier ([`PathForm::Frontier`]), after
     /// everything else and up to its end, in place of a path at each opening.
+    ///
+    /// The last chain's nodes have no count: they end where the body ends. A wrap's last level is
+    /// one chain, so its file has no count at all. Under the two-level profile a last level may
+    /// open several; each chain before the last is then preceded by its node count, which the
+    /// verifier holds to what the chain's positions take, neither more nor fewer.
     fn frontier(&self) -> bool {
         self.config.format.paths == PathForm::Frontier
     }
@@ -1598,18 +1598,16 @@ pub(crate) fn encode_tight_parts(
         put_exact(&proof.commit_ood, shape.answers, &mut out)
     )?;
     if shape.frontier() {
-        // Last, and with no count: where the body ends the nodes end, and the verifier takes
-        // exactly the ones its own positions need.
-        let [group] = proof.proof.columns.as_slice() else {
-            return Err("a file of Merkle frontiers carries one chain".into());
-        };
-        let [chain] = group.polys.as_slice() else {
-            return Err("a file of Merkle frontiers carries one chain".into());
-        };
-        let nodes = chain.frontier().map_err(|e| e.to_string())?;
-        part!(out, merkle, put_exact(nodes, nodes.len(), &mut out))?;
-        out.acc.merkle_slots += nodes.len();
-        out.acc.merkle_new += nodes.len();
+        let chains: Vec<_> = (proof.proof.columns.iter().flat_map(|group| &group.polys)).collect();
+        for (i, chain) in chains.iter().enumerate() {
+            let nodes = chain.frontier().map_err(|e| e.to_string())?;
+            if i + 1 < chains.len() {
+                part!(out, merkle, put_varint(nodes.len() as u64, &mut out));
+            }
+            part!(out, merkle, put_exact(nodes, nodes.len(), &mut out))?;
+            out.acc.merkle_slots += nodes.len();
+            out.acc.merkle_new += nodes.len();
+        }
     }
     let acc = out.acc;
     Ok((out.into_bytes(), acc))
@@ -2034,8 +2032,15 @@ pub(crate) fn decode_tight(
     if shape.frontier() {
         #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
         FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
-        // Every byte left is a node, so nothing is allocated past the file's own size; how many
-        // the chain's positions need is the verifier's to say.
+        // A count is bounded by the nodes that the bytes left can hold before anything is
+        // allocated from it, so nothing grows past the file's own size; how many each chain's
+        // positions need is the verifier's to say.
+        let mut chains: Vec<_> = (columns.iter_mut().flat_map(|group| &mut group.polys)).collect();
+        let last = chains.pop().ok_or("a Merkle frontier without a chain")?;
+        for chain in chains {
+            let nodes = r.vec(r.left() / NODE_BYTES)?;
+            chain.set_frontier(nodes).map_err(|e| e.to_string())?;
+        }
         let left = r.left();
         if !left.is_multiple_of(NODE_BYTES) {
             return Err(format!(
@@ -2043,11 +2048,7 @@ pub(crate) fn decode_tight(
             ));
         }
         let nodes = take_exact(&mut r, left / NODE_BYTES)?;
-        (columns.iter_mut().flat_map(|group| &mut group.polys))
-            .next()
-            .ok_or("a Merkle frontier without a chain")?
-            .set_frontier(nodes)
-            .map_err(|e| e.to_string())?;
+        last.set_frontier(nodes).map_err(|e| e.to_string())?;
     }
     r.finish()?;
     Ok(WlfmProof {

@@ -664,7 +664,9 @@ pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 /// 15 in a build with the canonical tier rule (`canon-tiers`): the tier rule
 /// is a rule of the version, so each build refuses the other's file by name
 /// ([`earlier_format_refusal`]).
-pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_KEY {
+pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_LAST_EVALUATED {
+    LAST_FILE_VERSIONS_TIER_EVAL[DESIGNB_V3 as usize]
+} else if super::designb_tier::TIER_KEY {
     if DESIGNB_V3 {
         LAST_FILE_VERSION_DESIGNB_V3
     } else {
@@ -724,6 +726,13 @@ pub const LAST_FILE_VERSIONS_BEFORE_RECUT: [u8; 6] = [
     CLUSTER_FILE_VERSIONS | 25,
     CLUSTER_FILE_VERSIONS | 26,
 ];
+
+/// The versions of the experimental build whose last level the host evaluates (feature `tier-eval`),
+/// in page order version 2 and layout v3: one card (36, 37) and, with the cluster bit, the range
+/// files (0xa4, 0xa5); then design W's (0xa6, 0xa7). Its last proof carries paths, so it never
+/// shares a number with a release build's files, which close with frontiers: a version has one
+/// form ([`check_block_form`]).
+pub const LAST_FILE_VERSIONS_TIER_EVAL: [u8; 4] = [36, 37, 38, 39];
 
 /// Layout v3's one-card file with every K / C leaf glue (before the closed items): refused by name
 /// by every tier-key build.
@@ -876,7 +885,9 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// layout (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1`]);
 /// 0x89 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
 pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
-    | if DESIGNB_V3 {
+    | if super::designb_tier::TIER_LAST_EVALUATED {
+        LAST_FILE_VERSIONS_TIER_EVAL[DESIGNB_V3 as usize]
+    } else if DESIGNB_V3 {
         CLUSTER_DESIGNB_V3
     } else if super::designb_tier::TIER_KEY {
         LAST_FILE_VERSION_TIER_KEY
@@ -964,7 +975,11 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION_W_POC: u8 = CLUSTER_FILE_VERSIONS | 2
 /// wraps by catalog legs): the range file's layout, each leaf's points only, the join's words
 /// ending in each wrap's identity and the W list's catalog root. A verifier takes it when, and
 /// only when, the range tier file its key pins states the W rule.
-pub const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = CLUSTER_W_ORDERS[DESIGNB_V3 as usize];
+pub const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = if super::designb_tier::TIER_LAST_EVALUATED {
+    CLUSTER_FILE_VERSIONS | LAST_FILE_VERSIONS_TIER_EVAL[2 + DESIGNB_V3 as usize]
+} else {
+    CLUSTER_W_ORDERS[DESIGNB_V3 as usize]
+};
 
 /// The refusal of a file whose version is one of the formats before the
 /// current one (the cutovers at [`LAST_FILE_VERSION_COMPRESSION`] and
@@ -1010,6 +1025,14 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    if !super::designb_tier::TIER_LAST_EVALUATED
+        && LAST_FILE_VERSIONS_TIER_EVAL.contains(&(version & !CLUSTER_FILE_VERSIONS))
+    {
+        return Some(format!(
+            "block proof version {version:#x}: made by the experimental build whose last level the \
+             host evaluates (feature tier-eval); no release reads it"
+        ));
+    }
     if LAST_FILE_VERSIONS_BEFORE_FRONTIER.contains(&version) {
         return Some(format!(
             "block proof version {version:#x}: a design B change U file whose last proof carries \
@@ -1282,14 +1305,36 @@ pub(crate) const TIGHT_WIRE_CODE: u8 = 3;
 /// ([`multilinear::whir_chain::PathForm::Frontier`]).
 pub(crate) const FRONTIER_WIRE_CODE: u8 = 4;
 
-/// The wire code of this build's ordinary and range files: frontiers where the last level is a
-/// tier chain's ([`super::levels`]'s `takes_frontier`).
+/// The wire code of this build's ordinary and range files. It says the form of every last level
+/// they can end in ([`super::levels::last_path_form`], held by [`check_block_form`]).
 pub(crate) const BLOCK_WIRE_CODE: u8 =
     if super::designb_tier::TIER_KEY && !super::designb_tier::TIER_LAST_EVALUATED {
         FRONTIER_WIRE_CODE
     } else {
         TIGHT_WIRE_CODE
     };
+
+/// ★ One version, one form: the last level `a` of this build's ordinary or range file sends its
+/// authentication nodes as the file's version and wire code say ([`BLOCK_WIRE_CODE`]). `a` is the
+/// verifier's own derivation, or the prover's level before its file is written, never a proof's
+/// word. A last level of another form is refused by name on both sides, so no version this build
+/// writes or reads can carry two.
+pub(crate) fn check_block_form(a: &super::wlfm::WlfmArtifacts) -> Result<(), String> {
+    use multilinear::whir_chain::PathForm;
+    let of_version = if BLOCK_WIRE_CODE == FRONTIER_WIRE_CODE {
+        PathForm::Frontier
+    } else {
+        PathForm::Capped
+    };
+    let form = a.config.format.paths;
+    if form != of_version {
+        return Err(format!(
+            "the last level sends its Merkle nodes as {form:?}, this file version as \
+             {of_version:?}: refused"
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) fn compression_file(
     run: &super::levels::LevelsRun,
@@ -1342,6 +1387,7 @@ pub(crate) fn compression_file(
     if digests.len() != points.len() * super::wlfm_leg::DIGEST_PUBLIC_WORDS + id_words {
         return Err("missing digested level words".into());
     }
+    check_block_form(final_level)?;
     file.extend_from_slice(&encode_wrap(&run.plan, final_level, final_proof, &digests)?);
     Ok(file)
 }
@@ -1609,5 +1655,93 @@ mod order_version_tests {
         let refusal = earlier_format_refusal(LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE)
             .expect("the glue K / C file is refused");
         assert!(refusal.contains("every K / C leaf glue"), "{refusal}");
+    }
+}
+
+#[cfg(test)]
+mod block_form_tests {
+    use super::super::levels::{ChainKind, last_path_form, levers_bound};
+    use super::super::wlfm::WlfmPrep;
+    use super::*;
+    use multilinear::whir_chain::PathForm;
+
+    /// ★ For every version this build writes and every kind of last level a file of it can end in,
+    /// the verifier derives one form, the one the version's wire code says. The kinds are matched
+    /// without a wildcard: a new one must say here which files it ends.
+    #[test]
+    fn every_version_carries_one_path_form() {
+        const ID: multilinear::whir_commit::Commitment =
+            [7; multilinear::whir_hash::WHIR_DIGEST_BYTES];
+        let tier = super::super::designb_tier::TIER_KEY;
+        let code = |form| match form {
+            PathForm::Capped => TIGHT_WIRE_CODE,
+            PathForm::Frontier => FRONTIER_WIRE_CODE,
+        };
+        let block = [
+            LAST_FILE_VERSION_COMPRESSION,
+            CLUSTER_COMPRESSION_FILE_VERSION,
+            CLUSTER_COMPRESSION_FILE_VERSION_W,
+        ];
+        let mut forms = std::collections::BTreeMap::<u8, Vec<(String, u8)>>::new();
+        for kind in [
+            ChainKind::Bound(ID),
+            ChainKind::TierClosing,
+            ChainKind::FixedClosing,
+            ChainKind::FixedClosingHost,
+            ChainKind::Unbound,
+        ] {
+            let versions: &[u8] = match kind {
+                // One card without the tier key; the range join as the last level in any build.
+                ChainKind::Bound(_) if tier => &block[1..2],
+                ChainKind::Bound(_) => &block[..2],
+                ChainKind::TierClosing if tier => &block,
+                ChainKind::FixedClosing | ChainKind::FixedClosingHost => &[
+                    FIXED_FILE_VERSION,
+                    FIXED_COMMITTED_FILE_VERSION,
+                ],
+                // No file of this build ends in one.
+                ChainKind::TierClosing | ChainKind::Unbound => &[],
+            };
+            for &version in versions {
+                for level in ProofCompression::ALL {
+                    // The levers name the binding the verifier derives for that last level.
+                    let prep = levers_bound(level.last(), kind, 2, true).prep;
+                    assert_ne!(prep, WlfmPrep::Digested, "{kind:?} is not a last level");
+                    forms
+                        .entry(version)
+                        .or_default()
+                        .push((format!("{kind:?} {level}"), code(last_path_form(kind))));
+                }
+            }
+        }
+        for (version, kinds) in &forms {
+            let said = if is_fixed_inner_version(*version) || !block.contains(version) {
+                TIGHT_WIRE_CODE
+            } else {
+                BLOCK_WIRE_CODE
+            };
+            for (kind, form) in kinds {
+                assert_eq!(*form, said, "version {version:#x}, last level {kind}");
+            }
+        }
+        for version in &block[..2] {
+            assert!(forms.contains_key(version), "{version:#x} ends in no kind");
+        }
+        // No number of the experimental build is a release build's, nor one retired.
+        let evaluated = super::super::designb_tier::TIER_LAST_EVALUATED;
+        for version in block {
+            let number = version & !CLUSTER_FILE_VERSIONS;
+            assert_eq!(LAST_FILE_VERSIONS_TIER_EVAL.contains(&number), evaluated);
+            assert!(!LAST_FILE_VERSIONS_BEFORE_FRONTIER.contains(&version));
+            assert!(!LAST_FILE_VERSIONS_BEFORE_RECUT.contains(&version));
+        }
+        if !evaluated {
+            for number in LAST_FILE_VERSIONS_TIER_EVAL {
+                for version in [number, CLUSTER_FILE_VERSIONS | number] {
+                    let why = earlier_format_refusal(version).expect("refused by name");
+                    assert!(why.contains("tier-eval"), "{why}");
+                }
+            }
+        }
     }
 }

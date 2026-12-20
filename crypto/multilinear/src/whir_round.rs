@@ -638,7 +638,7 @@ where
     let queries = sample_queries(transcript, config.num_queries, current.num_leaves());
     crate::whir_split::add(&crate::whir_split::QUERY_SAMPLE, __wq_sample);
     Ok(RoundProof {
-        current: current.open_many_capped(&queries, caps.current, caps.current_owner)?,
+        current: current.open_round(&queries, caps)?,
         next: Vec::new(),
     })
 }
@@ -667,6 +667,7 @@ pub fn verify_joint<'a, F, E, T>(
     rho: &[FieldElement<E>],
     config: &RoundConfig,
     folds: &mut Vec<(usize, FieldElement<E>)>,
+    nodes: Option<&mut &[Commitment]>,
     transcript: &mut T,
 ) -> Result<(), Error>
 where
@@ -722,20 +723,32 @@ where
     let Some(first) = proof.current.first() else {
         return Ok(());
     };
-    let (check, first_siblings) = tree.open::<F>(current_depth, first)?;
-
     let queries = sample_queries(transcript, config.num_queries, num_leaves);
     let eqs = combine_weights(rho, polys);
+    let capped = match nodes {
+        None => Some(tree.open::<F>(current_depth, first)?),
+        Some(nodes) => {
+            let hashes = (proof.current.iter())
+                .map(|opening| crate::whir_hash::joint_leaf(&opening.values, polys))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(Error::FrontierShape("a joint leaf of unequal blocks"))?;
+            let at = queries.iter().copied();
+            check_tree_frontier::<F>(&tree, current_depth, at, hashes, nodes)?;
+            None
+        }
+    };
 
     for (i, (&q, opening)) in queries.iter().zip(&proof.current).enumerate() {
-        let siblings = if i == 0 {
-            first_siblings
-        } else {
-            opening.proof.merkle_path.as_slice()
-        };
-        let at = tree.position(q, current_depth);
-        if !verify_joint_opening_capped::<F>(&check, at, opening, siblings, polys) {
-            return Err(Error::GroupedOpeningRejected { query: i, tree: 0 });
+        if let Some((check, first_siblings)) = &capped {
+            let siblings = if i == 0 {
+                first_siblings
+            } else {
+                opening.proof.merkle_path.as_slice()
+            };
+            let at = tree.position(q, current_depth);
+            if !verify_joint_opening_capped::<F>(check, at, opening, siblings, polys) {
+                return Err(Error::GroupedOpeningRejected { query: i, tree: 0 });
+            }
         }
         // Block `p` is the leaf's `p`-th run of `2^k0` values.
         let combined: Vec<FieldElement<E>> = (0..block)
