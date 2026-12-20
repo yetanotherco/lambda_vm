@@ -783,9 +783,15 @@ impl BodyEnc {
     }
 }
 
-/// The pieces a v3 walk cuts at ([`PieceLib::marks`]): the shift claims, whose call starts after
-/// the group's `γ` draw inside one scope's own instructions (a v2 leaf straddles its edge).
+/// The pieces a v3 walk cuts at ([`PieceLib::marks`]): the shift claims. Their call takes the
+/// group's `γ` draw with it and fills its scope, so its leaves end at its edges without the marks.
 pub(crate) const BOUNDARY: &[&str] = &["emit_shift_claims"];
+
+/// The pieces a release leaves out, recorded or not: each call runs its body on both sides, as a
+/// key the release lacks does. The shift claims: their templates are the largest of the chain's,
+/// each is checked when the bundle loads, and that costs a cold start more (25 ms at one thread)
+/// than the calls save a verify (6.5 ms).
+const NOT_RELEASED: &[&str] = &["emit_shift_claims"];
 
 /// The pieces whose body leaves a scope open for its caller to close, each with that scope: a call
 /// taken from its template opens it after the call. (A body that opened another would leave the
@@ -1626,7 +1632,7 @@ impl PieceLib {
     /// the hint keys (no cuts: layout v3 takes each group's cut from the walk's own emission,
     /// [`PieceRelease::itemizer`]). The modes are the library's (none recorded: a fresh builder's).
     /// `stamps`: the templates' leaves by key digest ([`Stamp`]; a key without one has its body
-    /// run).
+    /// run). The pieces of [`NOT_RELEASED`] are left out.
     pub(crate) fn release_bytes(
         &self,
         order: u8,
@@ -1643,9 +1649,10 @@ impl PieceLib {
             .values()
             .flatten()
             .filter(|(_, t)| t.refuse.is_none() && t.checked)
-            .map(|(k, t)| {
+            .filter_map(|(k, t)| {
                 let label = key_label(k).expect("an exact key starts with its label");
-                (key_digest(&label, k), &k[..], t)
+                let out = NOT_RELEASED.iter().any(|l| l.as_bytes() == label);
+                (!out).then(|| (key_digest(&label, k), &k[..], t))
             })
             .collect();
         entries.sort_unstable_by_key(|e| e.0);
@@ -2095,6 +2102,32 @@ mod tests {
         let m = b2.emul(x2, y2);
         b2.eadd(m, x2);
         assert_eq!(with, b2.instrs()[n..].to_vec());
+    }
+
+    /// A release leaves out the pieces of [`super::NOT_RELEASED`], though the recording holds them:
+    /// a call of one is a miss under the release, so it runs its body.
+    #[test]
+    fn a_release_leaves_out_what_it_names() {
+        use super::{NOT_RELEASED, PieceRelease};
+        let (mut b, x, y, _) = setup();
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        call(&mut b, x, y, None, false);
+        for label in NOT_RELEASED {
+            let mut p = Ports::<LfmBuilder>::new();
+            p.ext_run(&[x, y]);
+            let k = PieceKey { label, ..key() };
+            let _ = b.piece(&k, &p, |b, _| OutExt(b.emul(x, y)));
+        }
+        let lib = b.take_pieces().unwrap();
+        assert_eq!(lib.sizes().1, 1 + NOT_RELEASED.len());
+        let bytes = lib.release_bytes(L1_ORDER_VERSION, &[], &HashMap::new());
+        let rel = PieceRelease::parse(&bytes).unwrap();
+        assert_eq!(rel.sizes().0, 1);
+        for (words, _) in lib.map.values().flatten() {
+            let label = super::key_label(words).unwrap();
+            let named = NOT_RELEASED.iter().any(|l| l.as_bytes() == label);
+            assert_eq!(rel.template(words).is_some(), !named);
+        }
     }
 
     /// Piece review F1 (its exploit, inverted): a body whose literal is not in its key (a value
