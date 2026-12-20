@@ -1876,6 +1876,8 @@ fn check_range_compression(
     // Its pin travels down to each leaf's walk (`keyed_shape`): review R-KCREPLAY-RO C2.
     #[cfg(not(feature = "blake2b-320"))]
     let kc = super::designb_host::verify::check_kc_pin(key.verifier_key())?;
+    #[cfg(feature = "blake2b-320")]
+    super::release_files::refuse_key_files()?;
     let mut lap = super::verify_stamps::Lap::start();
     // Design W ([`w_on`]): the range tier file the key pins picks the inner version taken (a
     // verifier-side setting, never read from the file). A W release build reads U or W files of

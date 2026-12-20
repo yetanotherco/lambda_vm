@@ -4432,6 +4432,8 @@ pub(super) fn verify_blake3_block_compression_using(
             key.verifier_key(),
         )?);
         #[cfg(feature = "blake2b-320")]
+        super::release_files::refuse_key_files()?;
+        #[cfg(feature = "blake2b-320")]
         let kc = None;
         // Design B change U: the tier file likewise.
         super::designb_tier::check_tiers_pin(key.verifier_key())?;

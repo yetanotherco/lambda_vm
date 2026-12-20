@@ -52,6 +52,29 @@ fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
     ))
 }
 
+/// ★ A BLAKE2b-320 build derives level 1 itself and has no release key path: a file of the release
+/// key given to its verifier is refused by name, never ignored.
+#[cfg(feature = "blake2b-320")]
+pub(crate) fn refuse_key_files() -> Result<(), String> {
+    key_files_rule(|env| std::env::var_os(env).is_some())
+}
+
+/// [`refuse_key_files`]'s rule over the words that are `given`.
+#[cfg(any(test, feature = "blake2b-320"))]
+fn key_files_rule(given: impl Fn(&str) -> bool) -> Result<(), String> {
+    match [ROM, MACROS, BUNDLE]
+        .map(|file| FILES[file])
+        .into_iter()
+        .find(|(_, env)| given(env))
+    {
+        Some((name, env)) => Err(format!(
+            "a {name} is given ({env}), and a blake2b-320 build verifies without a release key: \
+             refused"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The files' places in [`FILES`].
 const MACROS: usize = 0;
 const BUNDLE: usize = 1;
@@ -527,6 +550,17 @@ pub(crate) mod tests {
             let e = held(&one(Four), &range(Four, built), Four, asked).unwrap_err();
             let want = format!("built for {built} machines, this topology has {asked}");
             assert!(e.contains(&want), "{e}");
+        }
+    }
+
+    /// The rule of a BLAKE2b-320 build's verifier refuses each file of the release key by its word.
+    #[test]
+    fn a_blake2b_build_refuses_each_release_key_file() {
+        key_files_rule(|_| false).unwrap();
+        for file in [ROM, MACROS, BUNDLE] {
+            let (name, env) = FILES[file];
+            let e = key_files_rule(|word| word == env).unwrap_err();
+            assert!(e.contains(name) && e.contains(env), "{e}");
         }
     }
 
