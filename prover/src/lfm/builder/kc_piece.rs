@@ -1971,18 +1971,20 @@ mod tests {
         // with the template's digest; a builder whose pool lacks a named constant's word, or a
         // release without the template, records the call as a miss (glue).
         let rel: &'static PieceRelease = Box::leak(Box::new(rel));
-        let itemized = |b: &mut LfmBuilder, rel: &'static PieceRelease| {
+        // A full run on a fresh builder (the stripped replay above kept no read counts).
+        let itemized = |rel: &'static PieceRelease| {
+            let (mut b, x, y, _) = setup();
             b.set_pieces(Some(rel.itemizer()));
-            let _ = call(b, x, y, None, false);
+            let _ = call(&mut b, x, y, None, false);
             let lib = b.take_pieces().unwrap();
             assert_eq!(lib.calls.len(), 1);
             lib.ids.clone()
         };
-        assert_eq!(itemized(&mut b, rel), vec![(d, true)]);
+        assert_eq!(itemized(rel), vec![(d, true)]);
         let mut empty = PieceLib::new(PieceMode::Full);
         empty.modes = lib.modes;
         let empty = empty.release_bytes(3, &[hint]);
         let none: &'static PieceRelease = Box::leak(Box::new(PieceRelease::parse(&empty).unwrap()));
-        assert_eq!(itemized(&mut b, none), vec![(d, false)]);
+        assert_eq!(itemized(none), vec![(d, false)]);
     }
 }
