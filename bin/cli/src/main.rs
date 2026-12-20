@@ -1006,10 +1006,10 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The TCP runner's exit: its error on stderr, prefixed `cluster:`.
 /// The exit code of a topology prove that published files it could not check.
 const EXIT_NOT_CHECKED: u8 = 3;
 
+/// The TCP runner's exit: its error on stderr, prefixed `cluster:`.
 fn report_runner(result: Result<(), cluster_runner::RunError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
