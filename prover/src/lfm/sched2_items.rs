@@ -1,7 +1,7 @@
 //! Layout v3 of level 1 (design B): the items (a template, its repeats, the first repeat's lanes
 //! and their deltas), their templates, the base-relative reduction and the item evaluator
 //! [`eval_rel`]; the piece calls' templates, rule M and a group's assembly. Promoted from the
-//! desc1t / fpwexp harnesses (`sched2_desc.rs`, `sched2_fpwexp.rs`) unchanged, so the prover's page
+//! desc1t / fpwexp harnesses (since removed) unchanged, so the prover's page
 //! order and the verifier's evaluation share one item function.
 
 use std::collections::HashMap;

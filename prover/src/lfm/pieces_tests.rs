@@ -1837,9 +1837,6 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("sched2_prec.rs", "group_stamps", ".seal()", 2),
         ("sched2_prec.rs", "record_group", ".next_addr()", 1),
         ("sched2_prec.rs", "record_group", ".seal()", 1),
-        // The tiled P3 / level-1 census (a test-only module): its parts' instruction and address ranges.
-        ("tiled_p3.rs", "emit", ".emitted()", 2),
-        ("tiled_p3.rs", "emit", ".next_addr()", 2),
         ("whir_block.rs", "chip_loads_by_emission", ".instrs()", 1),
         (
             "whir_block.rs",

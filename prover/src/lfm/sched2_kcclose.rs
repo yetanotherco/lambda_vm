@@ -2,7 +2,7 @@
 //! record (design B M1 step 1). A record's items (leaves per repeat, repeats) are made the first
 //! time a group takes it, once a process ([`ClosedLib::get`]), from the record alone, never from a
 //! block's values: the top level of desc1t's greedy
-//! period search (`sched2_desc.rs` `compress`) over the record's leaves in recipe form, where a
+//! period search (desc1t's `compress`, since removed) over the record's leaves in recipe form, where a
 //! leaf's class is its body and its words' recipe kinds, an argument cell (`Carried` /
 //! `Answer`), a label-affine value (`Aff`) is in the class by identity, and a literal lane
 //! (`Slot`) makes its leaf a class of its own. So only `Own` / `B3` / `B2` / `FrontEnd` / `Val`

@@ -80,8 +80,6 @@ pub(crate) mod program_cache;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
-#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
-mod r3d_walk;
 /// The release files a design B prover loaded, by digest: what a cluster's two sides must share.
 #[cfg(feature = "parallel")]
 pub mod release_files;
@@ -92,8 +90,6 @@ pub mod route2_ceiling;
 pub(crate) mod route2_counts;
 pub(crate) mod route2_descriptor;
 pub(crate) mod route2_digests;
-#[cfg(test)]
-pub(crate) mod route2_direct;
 pub mod route2_fixed;
 pub(crate) mod route2_front;
 pub(crate) mod route2_key;
@@ -104,11 +100,6 @@ pub(crate) mod route2_phase_c;
 pub(crate) mod route2_routing;
 mod route2_shape_key;
 pub(crate) mod route2_sponge;
-#[cfg(test)]
-mod s0_census;
-// The canonical-tier census's own copy of the S0 census (zf/designB-canon3).
-#[cfg(test)]
-mod s0_census_canon;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
 /// The concrete lowering of the value-blind K / C body ([`kc_body::KcBuild`] for [`builder::LfmBuilder`]).
 pub(crate) mod kc_adapter;
@@ -192,8 +183,6 @@ mod chip_records_tests;
 mod close160_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod closing_tests;
-#[cfg(test)]
-mod level_split_probe;
 #[cfg(all(test, feature = "parallel"))]
 pub(crate) mod level_split_tests;
 
@@ -290,11 +279,3 @@ mod reach_profile;
 mod tests;
 #[cfg(test)]
 mod trace_identity_tests;
-
-#[cfg(all(
-    test,
-    feature = "test-security",
-    feature = "tiled-p2",
-    feature = "ext4"
-))]
-mod tiled_p2;

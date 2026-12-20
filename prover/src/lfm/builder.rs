@@ -632,31 +632,6 @@ impl LfmBuilder {
         Some(*counter)
     }
 
-    /// Tiled P3 census: take the interned-constant pool, leaving it empty, so the
-    /// next part interns its own literals (body-local literals).
-    #[cfg(all(
-        test,
-        feature = "parallel",
-        feature = "tiled-p2",
-        not(feature = "blake2b-320")
-    ))]
-    pub(crate) fn take_const_pool(&mut self) -> WordMap<[u64; 4], Addr> {
-        self.closed_words = Vec::new();
-        core::mem::take(&mut self.const_pool)
-    }
-
-    /// Tiled P3 census: put a pool taken by [`Self::take_const_pool`] back.
-    #[cfg(all(
-        test,
-        feature = "parallel",
-        feature = "tiled-p2",
-        not(feature = "blake2b-320")
-    ))]
-    pub(crate) fn set_const_pool(&mut self, pool: WordMap<[u64; 4], Addr>) {
-        self.closed_words = Vec::new();
-        self.const_pool = pool;
-    }
-
     /// Every instruction emitted, sealed or not.
     pub fn emitted(&self) -> usize {
         self.sealed + self.instrs.len()
@@ -2122,26 +2097,6 @@ pub(crate) mod census_hook {
         /// Whether a timed census runs ([`start`] to [`stop`], any thread).
         pub(crate) static ON: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
-        pub(crate) fn start() {
-            ON.store(true, std::sync::atomic::Ordering::Relaxed);
-            ST.with(|s| {
-                *s.borrow_mut() = St {
-                    on: true,
-                    cyc: vec![0; LABELS.len()],
-                    calls: vec![0; LABELS.len()],
-                    runs: vec![0; LABELS.len()],
-                    ..St::default()
-                }
-            });
-        }
-        /// (cycles, calls, calls with hint runs as one) per label; stops.
-        pub(crate) fn stop() -> (Vec<u64>, Vec<u64>, Vec<u64>) {
-            ON.store(false, std::sync::atomic::Ordering::Relaxed);
-            ST.with(|s| {
-                let s = std::mem::take(&mut *s.borrow_mut());
-                (s.cyc, s.calls, s.runs)
-            })
-        }
         #[inline(always)]
         pub(crate) fn mark(label: &'static str, enter: bool) {
             ST.with(|s| {
@@ -3111,9 +3066,6 @@ pub(crate) mod census_hook {
                     }
                 }
             });
-        }
-        pub(crate) fn take() -> State {
-            STATE.with(|s| std::mem::take(&mut *s.borrow_mut()))
         }
     }
 }

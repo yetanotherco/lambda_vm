@@ -63,11 +63,6 @@ pub(crate) mod stamp;
 #[path = "sched2_kcclose.rs"]
 pub(crate) mod kcclose;
 
-/// desc1t: feasibility harness for a compact level-1 descriptor (test only, `#[ignore]`d).
-#[cfg(test)]
-#[path = "sched2_desc.rs"]
-mod desc;
-
 /// One word's recipe in a group record.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Rc {

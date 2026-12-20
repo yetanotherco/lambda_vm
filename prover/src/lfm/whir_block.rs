@@ -3677,23 +3677,6 @@ impl WhirBlockPlan {
         self.commit_labels.as_ref().map_or(g, |labels| labels[g])
     }
 
-    /// Test only: each group's tables `(kind, log height)` of a one-leaf plan, in its emission
-    /// order.
-    #[cfg(all(
-        test,
-        feature = "parallel",
-        feature = "tiled-p2",
-        not(feature = "blake2b-320")
-    ))]
-    pub(crate) fn leaf_group_tables_for_test(&self) -> Vec<Vec<(String, usize)>> {
-        let tables = crate::block_whir::slot_plan::frame_group_tables(&self.frame);
-        self.partition
-            .leaf(0)
-            .iter()
-            .map(|&g| tables[g].clone())
-            .collect()
-    }
-
     /// Test only: each group's class of a one-leaf plan, in its emission order
     /// ([`Self::emit_closed_block_parts`]), `'?'` for an unclassed group.
     #[cfg(any(test, feature = "canon-tiers"))]
@@ -15705,10 +15688,6 @@ pub(crate) enum LabelRegime {
     Block,
     RangeMap,
 }
-
-#[cfg(test)]
-#[path = "route2_cache_tests.rs"]
-mod route2_cache_tests;
 
 /// Test only: where [`emit_leaf_group`]'s stages end, by instructions emitted.
 #[cfg(test)]

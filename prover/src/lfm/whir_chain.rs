@@ -1586,14 +1586,6 @@ pub(crate) mod qtime {
             N.with(|n| n.set(n.get() + 1));
         }
     }
-    /// (ms, query bodies) since the last take; resets.
-    pub(crate) fn take() -> (f64, u64) {
-        AT.with(|a| a.set(None));
-        (
-            NS.with(|n| n.replace(0)) as f64 / 1e6,
-            N.with(|n| n.replace(0)),
-        )
-    }
 }
 
 #[cfg(test)]

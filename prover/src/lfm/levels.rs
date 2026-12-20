@@ -497,23 +497,6 @@ pub(crate) fn chain_lean_tail(kind: ChainKind, index: usize) -> Option<u32> {
     }
 }
 
-/// Closing chain piece 0 (plan only): level 1's table heights (variables) and group sizes under
-/// the fixed chain's levers ([`ChainKind::FixedClosing`]), from `plan`'s closed program alone (no
-/// column, no proof): the shape a level-2 class is keyed by.
-#[cfg(test)]
-pub(crate) fn fixed_level1_shape(plan: &WhirBlockPlan) -> Result<(Vec<u8>, Vec<usize>), String> {
-    let program = plan.closed_block_program()?;
-    let levers = levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false);
-    let shape = super::wlfm::wlfm_shape(
-        &super::wlfm::ProgramRows::of(&program),
-        level_rate(),
-        &levers,
-        level_rounds(plan),
-        super::wlfm::chunk_log(),
-    )?;
-    Ok((shape.table_num_vars, shape.sizes))
-}
-
 /// [`levers_bound`] before its keyed cuts.
 fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLevers {
     // Compression 3's own query grind is design W's ([`super::last_level::W_LAST_GRIND`]): the
@@ -2454,12 +2437,6 @@ pub(crate) mod test_hooks;
 
 #[cfg(all(test, not(feature = "test-security")))]
 mod base_feed_tests;
-
-#[cfg(all(test, feature = "parallel"))]
-mod poc_b_census;
-
-#[cfg(all(test, feature = "parallel"))]
-mod canon_census;
 
 /// Tests only: the first cell of the first non-empty column of `columns`
 /// moved by one.
@@ -8851,13 +8828,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             if !landed.iter().all(|&l| l) {
                 return Err("phase B ended before level 1 had every group".into());
             }
-            // Tests only (route 2 pair stage 2 probe): level 1's arena kept whole.
-            #[cfg(test)]
-            super::level_split_probe::keep_arena(|| {
-                held.iter()
-                    .flat_map(|piece| piece.get().into_iter().flatten().copied())
-                    .collect()
-            });
             let execution = ex
                 .finish()
                 .map_err(|e| format!("level 1's execution: {e:?}"))?;
@@ -9655,10 +9625,6 @@ fn prove_levels_from_level1(
             .chips()
             .map(|chips| chips.upload_values())
             .unwrap_or_default();
-        // Tests only (route 2 pair stage 2 probe): level 1 proved split
-        // between two owners on this card before the whole prove.
-        #[cfg(test)]
-        super::level_split_probe::before_level1(plan, &levels[0].build);
         let uploads = multilinear::pinned::upload_sources();
         let t = std::time::Instant::now();
         // Route 2 pair, stage 2: level 1's groups proved by both machines when the level splits
@@ -10158,23 +10124,6 @@ mod fixed_decision_tests {
 
 #[path = "giant_leaf.rs"]
 pub(super) mod giant_leaf;
-
-#[cfg(all(
-    test,
-    feature = "parallel",
-    any(not(feature = "blake2b-320"), feature = "route2-160")
-))]
-#[path = "giant_leaf_poc.rs"]
-mod giant_leaf_poc;
-
-#[cfg(all(
-    test,
-    feature = "parallel",
-    feature = "tiled-p2",
-    not(feature = "blake2b-320")
-))]
-#[path = "tiled_p3.rs"]
-mod tiled_p3;
 
 /// The canonical tier choice depends on the whole level configuration, not on the rows alone.
 #[cfg(all(test, feature = "canon-tiers"))]

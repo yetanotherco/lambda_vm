@@ -1976,8 +1976,6 @@ mod tests {
             pairs(&[
                 ("lfm/lean_plan.rs", "compare_key_rows"),
                 ("lfm/levels.rs", "keyed_shape"),
-                // A test-only harness, held to no pin below.
-                ("lfm/sched2_fpwexp.rs", "hybrid"),
             ])
         );
         assert_eq!(
@@ -1987,8 +1985,8 @@ mod tests {
                 ("lfm/levels.rs", "level1_shape"),
             ])
         );
-        // The two diagnostics' walks pass no pin, at every call.
-        for f in ["lfm/lean_plan.rs", "lfm/sched2_fpwexp.rs"] {
+        // The diagnostic's walk passes no pin, at every call.
+        for f in ["lfm/lean_plan.rs"] {
             let text = std::fs::read_to_string(root.join(f)).unwrap();
             let calls: Vec<usize> = text
                 .match_indices(concat!("level1_schedule", "("))
@@ -2039,9 +2037,8 @@ mod tests {
             vec![("lfm/kc_release.rs".into(), "kc_release_gate".into())]
         );
         // Who walks: the non-test callers of `walk_parts` and of the verifier's entry walk. A
-        // test site is in a test-only file or below its file's `mod tests {`.
+        // test site is below its file's `mod tests {`.
         let non_test = |needle: &str, def: &str| -> std::collections::BTreeSet<(String, String)> {
-            let test_only = ["lfm/sched2_desc.rs", "lfm/sched2_kcreplay.rs"];
             let mut v = std::collections::BTreeSet::new();
             for f in &files {
                 let rel = f
@@ -2049,9 +2046,6 @@ mod tests {
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                if test_only.contains(&rel.as_str()) {
-                    continue;
-                }
                 let text = std::fs::read_to_string(f).unwrap();
                 let lines: Vec<&str> = text.lines().collect();
                 let tests_at = lines
