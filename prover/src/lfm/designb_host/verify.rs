@@ -1174,6 +1174,17 @@ fn walk_schedule(
                 );
                 preps.lock().unwrap().extend(made);
             }
+            // Layout v3: each release macro's closed items, made and checked against its record
+            // once at the key's load ([`super::sched2::kcclose::closed_lib`]).
+            if super::L1_ORDER_VERSION == 3
+                && let Some(lib) = super::sched2::kcclose::closed_lib()?
+            {
+                eprintln!(
+                    "DBV KC CLOSED: {} macro records closed and checked at load in {:.0} ms ({} \
+                     items)",
+                    lib.records, lib.ms, lib.items
+                );
+            }
             Ok(WalkState {
                 rom: std::sync::Mutex::new(
                     key.rom

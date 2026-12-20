@@ -2539,9 +2539,13 @@ pub(crate) fn order_fast(
 }
 
 /// Layout v3's cuts the prover pages the closed program's level 1 by: per plan group its stand-in
-/// cut ([`sched2::pcut::standin_cuts`]).
+/// cut ([`sched2::pcut::standin_cuts`]) and, for a K / C group, its release macro's closed items
+/// ([`sched2::kcclose::closed_of`]).
 #[cfg(feature = "designb-v3")]
-pub(crate) type V3Cuts = sched2::pcut::RawCuts;
+pub(crate) type V3Cuts = (
+    sched2::pcut::RawCuts,
+    Vec<Option<std::sync::Arc<sched2::kcclose::KcClosed>>>,
+);
 #[cfg(not(feature = "designb-v3"))]
 pub(crate) type V3Cuts = ();
 
@@ -2551,7 +2555,7 @@ pub(crate) type V3Cuts = ();
 pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cuts, String> {
     let table = super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     let groups = plan.s2_groups_of(super::whir_block::PartsOf::Closed)?.len();
-    match sched2::pcut::standin_lib()? {
+    let raw = match sched2::pcut::standin_lib()? {
         Some(lib) => {
             let (raw, st) =
                 sched2::pcut::standin_cuts(plan, table, lib, rayon::current_num_threads())?;
@@ -2559,10 +2563,24 @@ pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cu
                 "PAGED L1 V3 CUTS: stand-in cut {:.1} ms ({} groups cut, {} skipped, {} calls)",
                 st.ms, st.cut, st.skipped, st.calls
             );
-            Ok(raw)
+            raw
         }
-        None => Ok(vec![None; groups]),
+        None => vec![None; groups],
+    };
+    let t = Instant::now();
+    let closed = sched2::kcclose::closed_of(plan)?;
+    if let Some(lib) = sched2::kcclose::closed_lib()? {
+        eprintln!(
+            "PAGED L1 V3 KC CLOSED: {} macro records ({} items) closed in {:.1} ms once; {} K / C \
+             groups keyed in {:.1} ms",
+            lib.records,
+            lib.items,
+            lib.ms,
+            closed.iter().filter(|c| c.is_some()).count(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
     }
+    Ok((raw, closed))
 }
 
 /// Layout v3: `f` (a closed-block compile with the census on) with `plan`'s cuts made beside it
@@ -2593,8 +2611,8 @@ fn order_v3(
     units: &[(usize, usize)],
     cuts: Option<V3Cuts>,
 ) -> Result<Vec<Vec<u32>>, String> {
-    let raw = cuts.ok_or("layout v3: no cuts handed to the page order")?;
-    let items = sched2::items::prover_v3_items(per, units, &raw)?;
+    let (raw, closed) = cuts.ok_or("layout v3: no cuts handed to the page order")?;
+    let items = sched2::items::prover_v3_items(per, units, &raw, &closed)?;
     page_order_v3(&items, seg_rows)
 }
 #[cfg(not(feature = "designb-v3"))]

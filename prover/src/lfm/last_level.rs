@@ -688,9 +688,15 @@ pub const LAST_FILE_VERSION_TIER_KEY: u8 = 21;
 const DESIGNB_V3: bool = cfg!(feature = "designb-v3");
 
 /// [`LAST_FILE_VERSION_TIER_KEY`] under design B layout v3 (feature `designb-v3`): level 1 in
-/// page order version 3 (its items: a group's piece calls by template). A build with and a build
-/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]).
-pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 22;
+/// page order version 3 (its items: a group's piece calls by template, a K / C group's release
+/// macro's closed items, [`super::designb_host::sched2::kcclose`]). A build with and a build
+/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 23 since the
+/// K / C groups' closed items changed the page order (22: every K / C leaf glue).
+pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 23;
+
+/// Layout v3's one-card file with every K / C leaf glue (before the closed items): refused by name
+/// by every tier-key build.
+const LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE: u8 = 22;
 
 /// The one-card file of the tier-key build on the other side of layout v3.
 const LAST_FILE_VERSION_OTHER_ORDER: u8 = if DESIGNB_V3 {
@@ -948,6 +954,18 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    if super::designb_tier::TIER_KEY && version == LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE {
+        let this = if DESIGNB_V3 {
+            "layout v3 with the K / C groups' closed items"
+        } else {
+            "page order version 2"
+        };
+        return Some(format!(
+            "block proof version {version:#x}: level 1 paged in layout v3 with every K / C leaf \
+             glue (before the K / C groups' closed items); this verifier reads level 1 in {this}; \
+             verify it with the release that made it"
+        ));
+    }
     if super::designb_tier::TIER_KEY && version == LAST_FILE_VERSION_OTHER_ORDER {
         let (made, this) = if DESIGNB_V3 { (2, 3) } else { (3, 2) };
         return Some(format!(
@@ -1466,5 +1484,10 @@ mod order_version_tests {
             refusal.contains(&format!("page order version {other_order}")),
             "{refusal}"
         );
+        // Layout v3's file with every K / C leaf glue (22) is refused by both builds by name.
+        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 23);
+        let refusal = earlier_format_refusal(LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE)
+            .expect("the glue K / C file is refused");
+        assert!(refusal.contains("every K / C leaf glue"), "{refusal}");
     }
 }
