@@ -428,6 +428,50 @@ fn eq_prefixes(r: &[FEE]) -> Vec<Vec<FEE>> {
     out
 }
 
+/// A template piece: the template, its first row and its log size.
+type PieceKey = (usize, u32, u8);
+
+/// `pages` by template piece: each piece with the end of its pages in the list of page indices that
+/// follows, the pieces in the order their first page comes, a piece's pages in order. A template
+/// has few pieces (its rows' binary digits, cut further at table edges), so they are searched in
+/// its own list.
+fn page_keys(
+    items: &[It],
+    tmpls: usize,
+    pages: &[super::super::Page],
+) -> (Vec<(PieceKey, u32)>, Vec<u32>) {
+    let mut of: Vec<Vec<(u32, u8, u32)>> = vec![Vec::new(); tmpls];
+    let mut keys: Vec<(PieceKey, u32)> = Vec::new();
+    let mut key_of: Vec<u32> = Vec::with_capacity(pages.len());
+    for p in pages {
+        let ti = items[p.e as usize].tmpl;
+        let held = of[ti].iter().find(|x| (x.0, x.1) == (p.start, p.d));
+        let k = match held {
+            Some(x) => x.2,
+            None => {
+                let k = keys.len() as u32;
+                of[ti].push((p.start, p.d, k));
+                keys.push(((ti, p.start, p.d), 0));
+                k
+            }
+        };
+        keys[k as usize].1 += 1;
+        key_of.push(k);
+    }
+    // The counts as starts, then each page at its piece's next place: the starts end as ends.
+    let mut at = 0u32;
+    for (_, n) in &mut keys {
+        (at, *n) = (at + *n, at);
+    }
+    let mut order = vec![0u32; pages.len()];
+    for (pi, &k) in key_of.iter().enumerate() {
+        let next = &mut keys[k as usize].1;
+        order[*next as usize] = pi as u32;
+        *next += 1;
+    }
+    (keys, order)
+}
+
 /// The stretches of `pairs` (sorted by lane) of one lane: the lane and its end.
 fn lane_ends(pairs: &[(u32, u32, FEE)]) -> Vec<(u32, u32)> {
     let mut out: Vec<(u32, u32)> = Vec::new();
@@ -467,13 +511,7 @@ pub(crate) fn eval_rel(
 ) -> (Vec<FEE>, usize) {
     let t0 = Instant::now();
     let n = r.len();
-    let mut keys: HashMap<(usize, u32, u8), Vec<usize>> = HashMap::new();
-    for (pi, p) in pages.iter().enumerate() {
-        keys.entry((items[p.e as usize].tmpl, p.start, p.d))
-            .or_default()
-            .push(pi);
-    }
-    let keys: Vec<((usize, u32, u8), Vec<usize>)> = keys.into_iter().collect();
+    let (keys, order) = page_keys(items, tmpls.len(), pages);
     let max_d = pages.iter().map(|p| p.d as usize).max().unwrap_or(0);
     let eqs = eq_suffixes(r, max_d);
     let half = n / 2;
@@ -510,7 +548,10 @@ pub(crate) fn eval_rel(
     let t2 = Instant::now();
     let mut out = vec![FEE::zero(); w];
     let mut work = 0usize;
-    for (ki, ((ti, _, _), pis)) in keys.iter().enumerate() {
+    let mut from = 0usize;
+    for (ki, ((ti, _, _), end)) in keys.iter().enumerate() {
+        let pis = &order[from..*end as usize];
+        from = *end as usize;
         let (s0, d0, rp, dp) = &sums[ki];
         let fold = reds[*ti].dfold;
         let mut a = FEE::zero();
@@ -519,7 +560,7 @@ pub(crate) fn eval_rel(
         let mut acc = vec![FEE::zero(); lanes.len()];
         let mut accd = vec![FEE::zero(); dlanes.len()];
         for &pi in pis {
-            let p = &pages[pi];
+            let p = &pages[pi as usize];
             let (k, d) = (p.k as usize, p.d as usize);
             let h = n - k - d;
             let top = top_of(k + d, p.offset >> (k + d));
@@ -2472,6 +2513,35 @@ pub(crate) mod tests {
             }
         }
         assert!(rules.iter().all(|n| *n > 0) && unfolded > 0 && held > 0);
+    }
+
+    /// The pages by template piece: every page once, in its piece's stretch, in order.
+    #[test]
+    fn the_pages_of_a_template_piece_stand_together() {
+        use crate::lfm::designb_host::sched2::units::tests::case;
+        let mut shared = 0usize;
+        for seed in 0..100u64 {
+            let g = &mut Rng::new(seed ^ 0x9A6E);
+            let v = shared_lanes(&case(seed).rom, g).0;
+            for c in 0..NUM_CHIPS {
+                let pages = super::super::super::layout_items_chip(&v.layout(), c);
+                let (keys, order) = page_keys(&v.items, v.tmpls.len(), &pages);
+                let mut want: HashMap<PieceKey, Vec<u32>> = HashMap::new();
+                for (i, p) in pages.iter().enumerate() {
+                    let k = (v.items[p.e as usize].tmpl, p.start, p.d);
+                    want.entry(k).or_default().push(i as u32);
+                }
+                assert_eq!(keys.len(), want.len(), "seed {seed} chip {c}");
+                let mut from = 0usize;
+                for (k, end) in &keys {
+                    assert_eq!(order[from..*end as usize], want[k], "seed {seed} chip {c}");
+                    shared += usize::from(want[k].len() > 1);
+                    from = *end as usize;
+                }
+                assert_eq!(from, pages.len(), "seed {seed} chip {c}");
+            }
+        }
+        assert!(shared > 0);
     }
 
     /// The nested point tables are the tables built for each size on its own.
