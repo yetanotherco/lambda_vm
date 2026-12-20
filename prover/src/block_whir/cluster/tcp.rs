@@ -451,7 +451,7 @@ impl Session {
     pub(crate) fn new(elf: Vec<u8>) -> Result<Self, Error> {
         let guest = SessionGuest::new(elf)?;
         // Read here, before the first block: every connection compares them.
-        ReleaseFiles::loaded().map_err(fail)?;
+        ReleaseFiles::loaded_to_prove().map_err(fail)?;
         lock_block_pool();
         Ok(Self {
             guest,
@@ -1114,7 +1114,7 @@ fn start_peers(
         ));
     }
     build_id()?;
-    let release = &ReleaseFiles::loaded().map_err(wire::invalid)?;
+    let release = &ReleaseFiles::loaded_to_prove().map_err(wire::invalid)?;
     clock.mark("input-checked");
     on_checked(clock);
     let deadline = Instant::now() + topology.startup;
@@ -4540,7 +4540,7 @@ impl<'a> WorkerListener<'a> {
             )));
         }
         check_memory_format(format)?;
-        let release = ReleaseFiles::loaded().map_err(fail)?;
+        let release = ReleaseFiles::loaded_to_prove().map_err(fail)?;
         lock_block_pool();
         let profile = profile(opts, format);
         let context = match guest {

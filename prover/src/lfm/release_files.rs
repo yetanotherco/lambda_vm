@@ -4,6 +4,41 @@
 //! by its own files, so one started with another file, or with none, would give proofs that are
 //! refused on every block.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether this process may prove under layout v3 with no K / C and piece bundle: a prove that
+/// makes the recordings the next bundle is built from. The tests have no release files.
+static WITHOUT_BUNDLE: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// `--no-kc-bundle`: the proofs of this process are a new bundle's recordings. Every F / W / P
+/// group is paged as glue, so a verifier whose key pins a bundle refuses them.
+pub fn allow_no_bundle() {
+    WITHOUT_BUNDLE.store(true, Ordering::SeqCst);
+}
+
+/// Layout v3: a prove with no bundle is refused by name before it starts. Its page order is
+/// another one than the release's, so its file would be refused only once it is proved.
+pub(crate) fn refuse_without_bundle() -> Result<(), String> {
+    bundle_rule(
+        std::env::var_os(FILES[BUNDLE].1).is_some(),
+        WITHOUT_BUNDLE.load(Ordering::SeqCst),
+    )
+}
+
+fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
+    if !cfg!(all(feature = "designb-v3", not(feature = "blake2b-320"))) || given || allowed {
+        return Ok(());
+    }
+    let (name, env) = FILES[BUNDLE];
+    Err(format!(
+        "layout v3: no {name} ({env}): a verifier whose key pins one refuses this proof. To make \
+         a new bundle's recordings, prove with --no-kc-bundle: refused"
+    ))
+}
+
+/// The bundle's place in [`FILES`].
+const BUNDLE: usize = 1;
+
 /// The release files by the environment word that names each, in the wire's order.
 const FILES: [(&str, &str); 6] = [
     ("release macros", "LAMBDA_DESIGNB_MACROS"),
@@ -53,6 +88,12 @@ impl ReleaseFiles {
         }
         #[cfg(not(all(feature = "canon-tiers", not(feature = "blake2b-320"))))]
         Ok(Self::default())
+    }
+
+    /// [`Self::loaded`] for a process that is to prove ([`refuse_without_bundle`]).
+    pub(crate) fn loaded_to_prove() -> Result<Self, String> {
+        refuse_without_bundle()?;
+        Self::loaded()
     }
 
     pub(crate) fn to_bytes(&self) -> [u8; Self::BYTES] {
@@ -136,9 +177,24 @@ pub(crate) mod tests {
                 peer.same_as(&mine, "coordinator").unwrap_err();
             }
         }
+        assert_eq!(FILES[BUNDLE].1, "LAMBDA_DESIGNB_KC_BUNDLE");
         let mut bad = with(0, 7).to_bytes();
         bad[0] = 0;
         ReleaseFiles::from_bytes(&bad).expect_err("a digest of no file");
         ReleaseFiles::from_bytes(&bad[1..]).expect_err("another length");
+    }
+
+    /// Only a layout v3 prove needs the bundle, and only a recording may go without it.
+    #[test]
+    fn a_layout_v3_prove_without_a_bundle_is_refused_unless_it_records() {
+        bundle_rule(true, false).unwrap();
+        bundle_rule(false, true).unwrap();
+        let refused = bundle_rule(false, false);
+        if cfg!(all(feature = "designb-v3", not(feature = "blake2b-320"))) {
+            let e = refused.unwrap_err();
+            assert!(e.contains(FILES[BUNDLE].1) && e.contains("--no-kc-bundle"), "{e}");
+        } else {
+            refused.unwrap();
+        }
     }
 }

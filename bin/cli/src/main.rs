@@ -294,6 +294,12 @@ enum Commands {
         /// published and checked before the next starts
         #[arg(long, requires = "topology", default_value = "1")]
         runs: NonZeroUsize,
+
+        /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
+        /// bundle is made from (both sides of a topology take it). A verifier whose key pins a
+        /// bundle refuses these proofs. Without the flag such a prove is refused at its start
+        #[arg(long)]
+        no_kc_bundle: bool,
     },
 
     /// Serve a TCP topology's `prove --topology` coordinator as one worker
@@ -326,6 +332,12 @@ enum Commands {
         /// match. With this option omitted, all input bytes are streamed.
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         input_dir: Option<PathBuf>,
+
+        /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
+        /// bundle is made from (both sides of a topology take it). A verifier whose key pins a
+        /// bundle refuses these proofs. Without the flag such a prove is refused at its start
+        #[arg(long)]
+        no_kc_bundle: bool,
     },
 
     /// Verify an ethrex block proof produced by `prove`
@@ -659,6 +671,16 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Commands::Prove {
+        no_kc_bundle: true, ..
+    }
+    | Commands::Worker {
+        no_kc_bundle: true, ..
+    } = &cli.command
+    {
+        prover::lfm::release_files::allow_no_bundle();
+    }
+
     match cli.command {
         Commands::Estimate {
             elf,
@@ -787,6 +809,7 @@ fn main() -> ExitCode {
             runs,
             input_dir,
             guest: None,
+            ..
         } => report_runner(cluster_runner::worker_with_inputs(
             &topology,
             id,

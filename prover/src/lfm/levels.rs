@@ -7005,6 +7005,7 @@ pub fn prove_blake3_block_compression_fixed(
             "block compression proving requires a test subprocess with {DEFAULT_BLOCK_CHILD_ENV}"
         ));
     }
+    super::release_files::refuse_without_bundle()?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
     ZfFormat::install(format.zf)?;
     crate::base_only::refuse_recursion()?;
