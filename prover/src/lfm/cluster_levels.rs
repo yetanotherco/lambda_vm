@@ -3900,6 +3900,9 @@ fn prove_one_range<'elf>(
         wrap_stream_setting()?,
     )?;
     let proved_at = Instant::now();
+    // Layout v3: the full check of this block's level 1, so that a failure is not the next one's.
+    #[cfg(not(feature = "blake2b-320"))]
+    super::designb_host::join_v3_checks()?;
     clock.mark("file-encode-start");
     let file = compression_file(&run, compression)?;
     Ok(UncheckedClusterFile::compressed(
