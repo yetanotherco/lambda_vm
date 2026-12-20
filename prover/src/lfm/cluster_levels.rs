@@ -3703,7 +3703,13 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     let program = guest.program();
     let resident = guest.session().is_some();
     crate::base_only::refuse_recursion()?;
+    // Before the retry and the local proof too: an attempt given up leaves its own leaf's checks.
+    let forget = || {
+        #[cfg(not(feature = "blake2b-320"))]
+        super::designb_host::forget_v3_checks();
+    };
     let run = || {
+        forget();
         cluster_tcp::prove_range_levels(
             topology,
             guest,
@@ -3738,11 +3744,15 @@ pub(crate) fn prove_cluster_attempt<'elf>(
                 ));
             }
             Err(error) if topology.local_fallback() && (!resident || falls_back(&error)) => {
-                if let (Some(session), crate::Error::ClusterStalled(id, _)) =
-                    (guest.session(), &error)
-                {
-                    session.passed_a_limit(*id, topology.workers());
+                if let Some(session) = guest.session() {
+                    let workers = topology.workers();
+                    match &error {
+                        crate::Error::ClusterStalled(id, _) => session.passed_a_limit(*id, workers),
+                        crate::Error::ClusterFailed(id, why) => session.reported(*id, workers, why),
+                        _ => {}
+                    }
                 }
+                forget();
                 let cuts = topology.resolved_cuts(program, input, options)?;
                 let count = cluster_tcp::count_local_fallback();
                 if let Some(session) = guest.session() {
@@ -3813,13 +3823,14 @@ pub(crate) fn prove_cluster_fixed_attempt(
 }
 
 /// The errors a resident coordinator with `fallback local` answers with its own proof: the worker
-/// is lost, refused or silent, and nothing it sent is used.
+/// is lost, refused, silent or failed, and nothing it sent is used.
 fn falls_back(error: &crate::Error) -> bool {
     matches!(
         error,
         crate::Error::ClusterTransport(_)
             | crate::Error::ClusterRefused(_)
             | crate::Error::ClusterStalled(..)
+            | crate::Error::ClusterFailed(..)
     )
 }
 

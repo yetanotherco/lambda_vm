@@ -483,6 +483,47 @@ impl KcBundle {
     }
 }
 
+/// A release has two bundles, one made by the prover's build and one by the verifier's: the stamp
+/// covers the cargo features, so each build takes its own alone. Both must say the same, since the
+/// prover pages by one what the verifier reads by the other: `prover` equals `verifier` in every
+/// byte but the stamp. The error names the first byte that differs.
+pub(crate) fn same_after_the_stamp(prover: &[u8], verifier: &[u8]) -> Result<(), String> {
+    // Magic, format version, the domain's length and the domain, then the stamp.
+    let stamp = |bytes: &[u8]| -> Result<std::ops::Range<usize>, String> {
+        let mut r = Rd { b: bytes, at: 0 };
+        if r.take(8, "magic")? != KC_BUNDLE_MAGIC {
+            return Err("not a K / C bundle (magic)".into());
+        }
+        r.u32("version")?;
+        let n = r.u32("domain length")? as usize;
+        r.take(n, "domain")?;
+        let at = r.at;
+        r.d32("source digest")?;
+        Ok(at..r.at)
+    };
+    let (p, v) = (stamp(prover)?, stamp(verifier)?);
+    if prover[p.clone()] == verifier[v.clone()] {
+        return Err("both bundles were made by one build: give the prover build's".into());
+    }
+    let differs = |a: &[u8], b: &[u8], from: usize| -> Option<usize> {
+        let common = a.iter().zip(b).position(|(x, y)| x != y);
+        common
+            .or((a.len() != b.len()).then(|| a.len().min(b.len())))
+            .map(|at| from + at)
+    };
+    let first = differs(&prover[..p.start], &verifier[..v.start], 0)
+        .or_else(|| differs(&prover[p.end..], &verifier[v.end..], p.end));
+    match first {
+        None => Ok(()),
+        Some(at) => Err(format!(
+            "the prover's bundle ({} bytes) and the verifier's ({} bytes) differ at byte {at}, \
+             outside their stamps: they were not made from the same recordings",
+            prover.len(),
+            verifier.len()
+        )),
+    }
+}
+
 pub(crate) fn hex(d: &[u8; 32]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1565,6 +1606,33 @@ mod tests {
     /// closure covers inputs outside `lfm` (the stark crate's commit label, the slot plan, the
     /// lock file); a change to one of them (simulated: one byte of the stark crate's file in the
     /// stamp's own rule) gives another stamp, and a bundle made under it is refused.
+    /// Two builds' bundles of one release differ in the stamp alone. One other byte on either side
+    /// of it, a longer file and the same build's bundle twice are each refused.
+    #[test]
+    fn two_builds_bundles_of_a_release_differ_in_the_stamp_alone() {
+        let bundle = |domain: &[u8], stamp: u8, rest: &[u8]| {
+            let mut b = KC_BUNDLE_MAGIC.to_vec();
+            b.extend_from_slice(&KC_BUNDLE_VERSION.to_le_bytes());
+            b.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+            b.extend_from_slice(domain);
+            b.extend_from_slice(&[stamp; 32]);
+            b.extend_from_slice(rest);
+            b
+        };
+        let verifier = bundle(b"domain", 1, b"records");
+        same_after_the_stamp(&bundle(b"domain", 2, b"records"), &verifier).expect("the same");
+        for (prover, why) in [
+            (bundle(b"domain", 1, b"records"), "one build"),
+            (bundle(b"domain", 2, b"recordz"), "differ at byte"),
+            (bundle(b"domain", 2, b"records+"), "differ at byte"),
+            (bundle(b"domaiN", 2, b"records"), "differ at byte"),
+            (b"not a bundle at all".to_vec(), "magic"),
+        ] {
+            let e = same_after_the_stamp(&prover, &verifier).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+    }
+
     #[test]
     fn kc_bundle_is_bound_to_the_chain_code() {
         use crate::chain_code::{chain_crates, chain_digest, chain_files, read_all};

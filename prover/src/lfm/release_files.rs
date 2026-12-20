@@ -6,8 +6,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::designb_tier::TIER_KEY;
+use super::designb_tier::{TIER_KEY, TierFile};
+use super::last_level::ProofCompression;
 use super::verifier_key::VerifierKey;
+
+/// Whether this build proves every chain under release files that a verifier key pins.
+pub(crate) const RELEASE_BUILD: bool = TIER_KEY;
 
 /// Whether this process may prove under layout v3 with no K / C and piece bundle: a prove that
 /// makes the recordings the next bundle is built from. The tests have no release files.
@@ -77,6 +81,102 @@ const FILES: [(&str, &str); 6] = [
     ("range tier file", "LAMBDA_DESIGNB_RANGE_TIERS"),
     ("W list", "LAMBDA_DESIGNB_W_LIST"),
 ];
+
+/// The profiles a tier file can be built for.
+const PROFILES: [ProofCompression; 6] = [
+    ProofCompression::One,
+    ProofCompression::Two,
+    ProofCompression::Three,
+    ProofCompression::Four,
+    ProofCompression::Five,
+    ProofCompression::FiveWide,
+];
+
+/// A coordinator of `workers` workers at `--compression compression` holds its tier files to both
+/// before it starts: each file states the chain it was built for, and a verifier refuses every
+/// proof of another one. The error names the value that differs.
+pub(crate) fn hold_chain(compression: ProofCompression, workers: usize) -> Result<(), String> {
+    if !TIER_KEY {
+        return Ok(());
+    }
+    chain_held(
+        super::designb_tier::release_tiers()?,
+        super::designb_tier::release_range_tiers()?,
+        compression,
+        workers + 1,
+    )
+}
+
+/// [`hold_chain`] of the files `one` (one card) and `range`, for `machines` machines.
+fn chain_held(
+    one: Option<&TierFile>,
+    range: Option<&TierFile>,
+    compression: ProofCompression,
+    machines: usize,
+) -> Result<(), String> {
+    // `states`: the file's rule; `wants`: this run's, as this build words it.
+    let refused = |file: usize, states: &[u8], wants: &[u8], holds: &dyn Fn(_) -> bool| {
+        let (name, env) = FILES[file];
+        let built: Vec<String> = PROFILES
+            .into_iter()
+            .filter(|&profile| holds(profile))
+            .map(|profile| profile.to_string())
+            .collect();
+        Err(match built.is_empty() {
+            true => format!(
+                "the {name} ({env}) was built under another chain rule than this build's: it \
+                 states \"{}\", this build \"{}\"",
+                rule_from_the_difference(states, wants),
+                rule_from_the_difference(wants, states)
+            ),
+            false => format!(
+                "the {name} ({env}) was built for --compression {}, this run is at {compression}",
+                built.join(" or ")
+            ),
+        })
+    };
+    if let Some(file) = one
+        && file
+            .check_rule(compression.stop(), compression.last())
+            .is_err()
+    {
+        let wants = TierFile::rule(compression.stop(), compression.last());
+        return refused(TIERS, &file.rule, &wants, &|c: ProofCompression| {
+            file.check_rule(c.stop(), c.last()).is_ok()
+        });
+    }
+    let Some(file) = range else {
+        return Ok(());
+    };
+    let chain = |c: ProofCompression, n: usize| file.is_range_chain(c.stop(), c.last(), n);
+    if chain(compression, machines) {
+        return Ok(());
+    }
+    let counts = || 2..=MOST_MACHINES;
+    if let Some(built) = counts().find(|&n| chain(compression, n)) {
+        let (name, env) = FILES[RANGE_TIERS];
+        return Err(format!(
+            "the {name} ({env}) was built for {built} machines, this topology has {machines}"
+        ));
+    }
+    let wants = TierFile::range_rule(compression.stop(), compression.last(), machines);
+    refused(RANGE_TIERS, &file.rule, &wants, &|c| {
+        counts().any(|n| chain(c, n))
+    })
+}
+
+/// A few words of the chain rule `rule` from where it first differs from `other`, for the log.
+fn rule_from_the_difference(rule: &[u8], other: &[u8]) -> String {
+    let same = rule.iter().zip(other).take_while(|(a, b)| a == b).count();
+    // From the start of the word that differs.
+    let from = rule[..same].iter().rposition(|&b| b == b'|' || b == b' ');
+    let from = from.map_or(0, |at| at + 1);
+    let end = rule.len().min(from + 80);
+    String::from_utf8_lossy(&rule[from..end]).trim().to_string()
+}
+
+/// The most machines a range tier file is looked up for, to name the count it was built for.
+const MOST_MACHINES: usize = 16;
 
 /// A digest's first bytes, as the log names it.
 fn short(digest: &Option<[u8; 32]>) -> String {
@@ -365,6 +465,68 @@ pub(crate) mod tests {
             files.0[W_LIST] = other;
             let e = files.list_is_named(&rule(6)).unwrap_err();
             assert!(e.contains(FILES[W_LIST].1), "{e}");
+        }
+    }
+
+    /// A start at another compression level, or with another number of machines, than the tier
+    /// files were built for is refused by that value; design W's longer rule is taken too.
+    #[test]
+    fn a_start_names_the_level_or_the_machine_count_its_tier_files_are_not_for() {
+        use ProofCompression::{Four, One, Three};
+        let file = |first: u8, rule: Vec<u8>| TierFile {
+            first,
+            rule,
+            entries: Vec::new(),
+        };
+        let one = |c: ProofCompression| file(1, TierFile::rule(c.stop(), c.last()));
+        let range = |c: ProofCompression, n| file(2, TierFile::range_rule(c.stop(), c.last(), n));
+        let held = |a: &TierFile, b: &TierFile, c, n| chain_held(Some(a), Some(b), c, n);
+        held(&one(Four), &range(Four, 2), Four, 2).expect("their own level and count");
+        chain_held(None, None, One, 2).expect("no tier file, nothing to hold");
+        let mut w = range(Three, 2);
+        w.rule.extend_from_slice(b" | design W: wraps | W list 00");
+        held(&one(Three), &w, Three, 2).expect("design W's rule starts with the range rule");
+        let e = held(&one(Four), &range(Four, 2), One, 2).unwrap_err();
+        assert!(
+            e.contains(FILES[TIERS].1) && e.contains("--compression 4"),
+            "{e}"
+        );
+        assert!(e.contains("this run is at 1"), "{e}");
+        let e = held(&one(Three), &range(Four, 2), Three, 2).unwrap_err();
+        assert!(
+            e.contains(FILES[RANGE_TIERS].1) && e.contains("--compression 4"),
+            "{e}"
+        );
+        // A file of an earlier build, its rule worded otherwise: the right level and count, and a
+        // key that pins it, do not make it this build's. The refusal quotes both rules. W's too.
+        let older = |rule: Vec<u8>| {
+            let text = String::from_utf8(rule).unwrap();
+            let (before, after) = text
+                .split_once(" | canon ")
+                .expect("the tier rule's digest");
+            format!("{before} | canon 00{}", &after[2..]).into_bytes()
+        };
+        for tail in ["", " | design W: wraps | W list 00"] {
+            let mut rule = older(TierFile::range_rule(Four.stop(), Four.last(), 2));
+            rule.extend_from_slice(tail.as_bytes());
+            let e = held(&one(Four), &file(2, rule), Four, 2).unwrap_err();
+            assert!(e.contains(FILES[RANGE_TIERS].1), "{e}");
+            assert!(
+                e.contains("another chain rule") && e.contains("\"00"),
+                "{e}"
+            );
+        }
+        let old = file(1, older(TierFile::rule(Four.stop(), Four.last())));
+        let e = chain_held(Some(&old), None, Four, 2).unwrap_err();
+        assert!(
+            e.contains(FILES[TIERS].1) && e.contains("another chain rule"),
+            "{e}"
+        );
+        // Two machines' rule must not be read as twelve's beginning, or the other way round.
+        for (built, asked) in [(2, 3), (3, 2), (12, 2)] {
+            let e = held(&one(Four), &range(Four, built), Four, asked).unwrap_err();
+            let want = format!("built for {built} machines, this topology has {asked}");
+            assert!(e.contains(&want), "{e}");
         }
     }
 

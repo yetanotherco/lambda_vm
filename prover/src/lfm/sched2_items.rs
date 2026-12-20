@@ -1959,6 +1959,12 @@ pub(crate) fn join_prover_checks() -> Result<(), String> {
     Ok(())
 }
 
+/// Forgets the checks of an attempt that was given up: their proof leaves nowhere, and the next
+/// proof would join them as its own.
+pub(crate) fn forget_prover_checks() {
+    drop(std::mem::take(&mut *checks()));
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

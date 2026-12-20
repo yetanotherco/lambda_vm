@@ -69,7 +69,7 @@ use crate::{
         levels::FixedRequest,
         levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
         proof::block_base_options_under,
-        release_files::ReleaseFiles,
+        release_files::{ReleaseFiles, hold_chain},
         verifier_key::VerifierKey,
     },
     zf_format::ZfFormat,
@@ -214,6 +214,24 @@ fn hold_release_files(elf: &[u8], key: Option<&VerifierKey>) -> Result<(), RunEr
     ReleaseFiles::hold_loaded(key).map_err(|why| format!("--verifier-key: {why}: refused").into())
 }
 
+/// A build that proves under release files takes `fallback local` only with the release's key. A
+/// local proof rests on this coordinator's own files alone, and without the key nothing says that
+/// they are the release's.
+/// The fixed chain takes no key and has no fallback, so there the line itself has to go.
+fn fallback_has_a_key(fallback: bool, keyed: bool, fixed: bool) -> Result<(), RunError> {
+    if !crate::lfm::release_files::RELEASE_BUILD || !fallback || keyed {
+        return Ok(());
+    }
+    Err(if fixed {
+        "`fallback local` in the topology: the fixed chain has no local fallback; drop that line: \
+         refused"
+    } else {
+        "`fallback local` needs --verifier-key in this build, which holds this coordinator's own \
+         release files to the release; give the key or drop the line: refused"
+    }
+    .into())
+}
+
 /// An in-process coordinator that accepts different private inputs.
 pub struct ResidentCoordinator {
     topology: Topology,
@@ -238,13 +256,18 @@ impl ResidentCoordinator {
         compression: ProofCompression,
         cards: &str,
         key: Option<&VerifierKey>,
+        fixed: FixedRequest,
     ) -> Result<Self, RunError> {
         require_cards(cards)?;
         crate::setup::install();
         install_range_format()?;
         hold_release_files(&elf, key)?;
+        let topology = Topology::read(topology)?;
+        let chain_fixed = fixed != FixedRequest::Off;
+        fallback_has_a_key(topology.local_fallback(), key.is_some(), chain_fixed)?;
+        hold_chain(compression, topology.workers())?;
         Ok(Self {
-            topology: Topology::read(topology)?,
+            topology,
             session: Session::new(elf, key.is_some())?,
             options: BlockOptions::production(),
             compression,
@@ -434,6 +457,8 @@ pub fn prove(
         }
         return Ok(());
     }
+    fallback_has_a_key(topology.local_fallback(), key.is_some(), false)?;
+    hold_chain(settings.compression, topology.workers())?;
     prove_runs(
         &topology,
         &elf_bytes,
@@ -897,6 +922,23 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a build under release files needs the key, and only for the fallback.
+    #[test]
+    fn a_local_fallback_under_release_files_needs_the_key() {
+        fallback_has_a_key(false, false, false).unwrap();
+        fallback_has_a_key(true, true, false).unwrap();
+        // The command line takes no key with --fixed, so that refusal must not ask for one.
+        if let Err(e) = fallback_has_a_key(true, false, true) {
+            let e = e.to_string();
+            assert!(
+                !e.contains("--verifier-key") && e.contains("drop that line"),
+                "{e}"
+            );
+        }
+        let refused = fallback_has_a_key(true, false, false);
+        assert_eq!(refused.is_err(), crate::lfm::release_files::RELEASE_BUILD);
+    }
 
     #[test]
     fn an_oversized_input_is_refused_after_one_extra_byte() {

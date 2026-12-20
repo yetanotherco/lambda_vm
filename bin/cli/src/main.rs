@@ -299,8 +299,8 @@ enum Commands {
         runs: NonZeroUsize,
 
         /// The release's verifier key, with `--topology`: the release files this coordinator
-        /// loaded must be the ones it pins, or it does not start. With `fallback local`, a block
-        /// whose worker is refused is proved locally only under a key. With `--output`, each
+        /// loaded must be the ones it pins, or it does not start. A build that reads release
+        /// files takes `fallback local` only with the key. With `--output`, each
         /// published file is then checked under it, and one that cannot be checked is an error; a
         /// build that reads release files needs the key for that: without it the file is
         /// published, reported as NOT CHECKED and the exit code is 3. With `--inputs` the files
@@ -575,6 +575,11 @@ enum Commands {
         /// The version-7 verifier key that pins the bundle
         #[arg(long, value_hint = ValueHint::FilePath)]
         verifier_key: PathBuf,
+
+        /// The same release's bundle for the prover's build (the one the pair's coordinator and
+        /// workers read): it must equal this build's in every byte but the build's stamp
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        prover_bundle: PathBuf,
 
         /// The published block proofs (the release corpus)
         #[arg(required = true, num_args = 1.., value_hint = ValueHint::FilePath)]
@@ -965,20 +970,33 @@ fn main() -> ExitCode {
         Commands::KcReleaseGate {
             elf,
             verifier_key,
+            prover_bundle,
             proofs,
-        } => report_block_levels(cmd_kc_release_gate(&elf, &verifier_key, &proofs)),
+        } => report_block_levels(cmd_kc_release_gate(
+            &elf,
+            &verifier_key,
+            &prover_bundle,
+            &proofs,
+        )),
     }
 }
 
 /// `kc-release-gate`: the K / C bundle's release gate (`prover::lfm::kc_release::kc_release_gate`).
-fn cmd_kc_release_gate(elf: &Path, key: &Path, proofs: &[PathBuf]) -> Result<(), String> {
+fn cmd_kc_release_gate(
+    elf: &Path,
+    key: &Path,
+    prover_bundle: &Path,
+    proofs: &[PathBuf],
+) -> Result<(), String> {
+    let prover_bundle = std::fs::read(prover_bundle)
+        .map_err(|e| format!("Failed to read {}: {e}", prover_bundle.display()))?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let key = read_verifier_key(Some(key))?.ok_or("no verifier key")?;
     let proofs = proofs
         .iter()
         .map(|p| Ok((p.display().to_string(), read_block_proof(p)?)))
         .collect::<Result<Vec<_>, String>>()?;
-    for line in prover::lfm::kc_release::kc_release_gate(&elf, &key, &proofs)? {
+    for line in prover::lfm::kc_release::kc_release_gate(&elf, &key, &prover_bundle, &proofs)? {
         println!("{line}");
     }
     Ok(())
@@ -988,10 +1006,10 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The TCP runner's exit: its error on stderr, prefixed `cluster:`.
 /// The exit code of a topology prove that published files it could not check.
 const EXIT_NOT_CHECKED: u8 = 3;
 
+/// The TCP runner's exit: its error on stderr, prefixed `cluster:`.
 fn report_runner(result: Result<(), cluster_runner::RunError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1268,7 +1286,7 @@ fn cmd_prove_cluster_series(
         }
     });
     let mut coordinator =
-        cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
+        cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref(), fixed)
             .map_err(|e| format!("cluster: {e}"))?;
     let series = Instant::now();
     let mut count = 0;

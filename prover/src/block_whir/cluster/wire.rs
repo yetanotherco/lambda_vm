@@ -438,7 +438,7 @@ impl Reader<'_> {
                     .chars()
                     .filter(|c| !c.is_control())
                     .collect();
-                return Err(invalid(format!("peer refused attempt: {reason}")));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, Reported(reason)));
             }
             return Ok((attempt, kind, bytes));
         }
@@ -544,6 +544,18 @@ impl Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// An authenticated peer's report that its part of the attempt failed, and why.
+#[derive(Debug)]
+pub(super) struct Reported(String);
+
+impl Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "peer refused attempt: {}", self.0)
+    }
+}
+
+impl std::error::Error for Reported {}
 
 /// The failed authentication covers the executable, the proof options, the guest, the topology
 /// and the token together: it cannot say which of them differs.
