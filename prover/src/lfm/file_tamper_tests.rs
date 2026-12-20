@@ -333,7 +333,7 @@ fn every_tamper_is_refused(
         std::fs::read(&path).unwrap_or_else(|e| panic!("{name} {path}: {e}"))
     };
     assert!(
-        !crate::security_posture::TEST_POSTURE,
+        !std::hint::black_box(crate::security_posture::TEST_POSTURE),
         "a release file verifies at the production posture only"
     );
     let (proof, elf) = (read("TAMPER_PROOF"), read("TAMPER_ELF"));
@@ -366,7 +366,7 @@ fn every_tamper_is_refused(
     }
     let labels = tampers.len();
     tampers.extend(relabelled(&parts, profile));
-    let mut wrong = Vec::new();
+    let (mut wrong, mut not_testable) = (Vec::new(), 0);
     for (i, tamper) in tampers.iter().enumerate() {
         let name = &tamper.name;
         let (sets, verdict) = if i < labels {
@@ -393,6 +393,7 @@ fn every_tamper_is_refused(
             (Err(why), Some(_))
                 if range && i >= labels && tamper.file.level.stop() == LevelStop::DEFAULT =>
             {
+                not_testable += 1;
                 format!(
                     "refused ({sets} point sets), its profile's check NOT TESTABLE here (no tier \
                      rule under two levels): {why}"
@@ -415,9 +416,9 @@ fn every_tamper_is_refused(
         .verify(&elf, key.read_mode())
         .expect("the honest file, after the tampers");
     println!(
-        "TAMPER {version:#x} VERDICT: {} tampers, {} as stated",
+        "TAMPER {version:#x} VERDICT: {} tampers, {} as stated, {not_testable} not testable",
         tampers.len(),
-        tampers.len() - wrong.len()
+        tampers.len() - wrong.len() - not_testable
     );
     assert!(wrong.is_empty(), "accepted or not tested: {wrong:?}");
 }
