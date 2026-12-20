@@ -2062,9 +2062,11 @@ impl TierBuilder {
     /// alone: `(what the rebuild did to the last level, a tier file of that one entry)`. The file
     /// is a one-card file (keyed by level 1's tier), a range file (the join's tier) or, with its W
     /// list `w_list`, design W's range file (a pair of wrap shapes); its rule must be this build's,
-    /// with or without the last level's recut. Only the last level may differ: the rebuild must
-    /// keep the entry's level count, the identity of every level below the last, the last level's
-    /// chip tables, and the lean rows it had.
+    /// with or without the last level's recut. Only the cut of the last level may differ: the
+    /// rebuilt chain's last program, at the tables the entry states, must give the entry's closing
+    /// roots and identity ([`super::super::levels::holds_old_last`]); the rebuild keeps the level
+    /// count, the identity of every level below the last, the last level's chip tables and the lean
+    /// rows it had, and an entry it does not recut is the old one whole.
     pub fn rebuild_entry(
         &self,
         bytes: &[u8],
@@ -2104,16 +2106,21 @@ impl TierBuilder {
             Some(list) => {
                 w_release_reads_no_list()?;
                 cl::set_w_release();
-                cl::w_range_entry_of_list(&bits, &old.l1, list, leaves, self.compression)?
+                cl::w_range_entry_of_list(&bits, old, list, leaves, self.compression)?
             }
             None if file.first == 2 => {
-                cl::range_tier_entry_of_shape(plan, &old.l1, leaves, self.compression)?
+                cl::range_tier_entry_of_shape(plan, old, leaves, self.compression)?
             }
-            None => super::super::levels::tier_entry_of_shape(plan, &old.l1, self.compression)?,
+            None => super::super::levels::tier_entry_of_shape(plan, old, self.compression)?,
         };
         let below =
             |e: &crate::lfm::designb_tier::TierEntry| e.upper_ids[..e.upper_ids.len() - 1].to_vec();
         let rows = |l: &[u32]| l.iter().map(|&n| u64::from(n)).sum::<u64>();
+        if new.last == old.last && new != *old {
+            return Err(format!(
+                "entry {index}: kept in its shape with another root or identity"
+            ));
+        }
         if new.l1 != old.l1
             || new.levels != old.levels
             || below(&new) != below(old)
@@ -2506,7 +2513,7 @@ pub fn w_range_tier_build(
     }
     let t = Instant::now();
     let entries = par_map(&pairs, |pair| {
-        w_release_join(&bits, pair, &list, compression)
+        w_release_join(&bits, pair, &list, compression, None)
     })?;
     eprintln!(
         "W TABLE built in {:.1} s ({} workers)",

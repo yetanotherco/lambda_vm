@@ -5955,17 +5955,19 @@ pub(crate) fn designb_tier_entry(
     tier_chain(plan, child_of_build(plan, &build, 1), stop, last)
 }
 
-/// Design B change U, the release: the chain above the level-1 tier `l1` (a tier file's entry,
-/// its chunks stated), built as [`designb_tier_entry`] builds a statement's: the upper levels are
-/// a function of the tier alone. `plan` gives the round form and the word layout.
+/// Design B change U, the release: the chain above the level-1 tier of entry `old` (its chunks
+/// stated), built as [`designb_tier_entry`] builds a statement's and held to that entry
+/// ([`holds_old_last`]): the upper levels are a function of the tier alone. `plan` gives the round
+/// form and the word layout.
 pub(crate) fn tier_entry_of_shape(
     plan: &WhirBlockPlan,
-    l1: &super::route2_key::LastShape,
+    old: &super::designb_tier::TierEntry,
     compression: ProofCompression,
 ) -> Result<super::designb_tier::TierEntry, String> {
     let (stop, last) = (compression.stop(), compression.last());
-    let build = stated_level(plan, l1, (stop, 1), last)?;
-    tier_chain(plan, child_of_build(plan, &build, 1), stop, last)
+    let build = stated_level(plan, &old.l1, (stop, 1), last)?;
+    let child = child_of_build(plan, &build, 1);
+    tier_chain_from(plan, child, 1, plan.greedy_lean_tail, stop, last, Some(old))
 }
 
 /// The shape-only build of a digested base level at `at` (1: level 1; 2: the range join) from its
@@ -6076,11 +6078,71 @@ pub(crate) fn tier_chain(
     stop: LevelStop,
     last: LastLevel,
 ) -> Result<super::designb_tier::TierEntry, String> {
-    tier_chain_from(plan, child, 1, plan.greedy_lean_tail, stop, last)
+    tier_chain_from(plan, child, 1, plan.greedy_lean_tail, stop, last, None)
+}
+
+/// A rebuilt chain's last level held to the entry `old` it is rebuilt from: `program` (its last
+/// level's, of `levels` levels) proved at the entry's stated tables must give the entry's closing
+/// roots and identity. The roots commit to every instruction of the program, whose constants are
+/// the level below's identity and roots, so this anchors the whole chain, one with no level between
+/// the base and the last included: only the cut of the last level can then differ.
+pub(crate) fn holds_old_last(
+    program: &LfmProgram,
+    rounds: Option<u8>,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    kind: ChainKind,
+    old: &super::designb_tier::TierEntry,
+) -> Result<(), String> {
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    if at.1 != usize::from(old.levels) {
+        return Err(format!(
+            "the rebuilt chain has {} levels and the entry {}: refused",
+            at.1, old.levels
+        ));
+    }
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    let s = &old.last;
+    // The BLAKE2b suites' shape has two more fields (empty here).
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    let b3l = super::b3l_tables::B3lShape {
+        rounds: u(&s.b3l[0]),
+        heads: u(&s.b3l[1]),
+        muxes: u(&s.b3l[2]),
+        caps: u(&s.b3l[3]),
+        cap_reads: u(&s.b3l[4]),
+        ..Default::default()
+    };
+    let lfm = s.lfm_chunks.iter().map(|c| u(c)).collect();
+    let mode = Mode::Stated(ct::register_stated(ct::Stated { lfm, b3l }));
+    let a = ct::trial(mode, || {
+        build_of_program(program, rounds, true, at, last, kind)
+    })?
+    .artifacts;
+    let roots: Vec<_> = a
+        .stacks
+        .iter()
+        .flat_map(|s| s.roots.iter().copied())
+        .collect();
+    if super::route2_key::LastShape::of(&a) != old.last
+        || roots != old.last_roots
+        || a.program_id != old.last_id()?
+    {
+        return Err(
+            "the rebuilt chain's last level, cut as the entry states it, has another root or \
+             identity than the entry's: refused"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// ★ [`tier_chain`] above a digested base level `first` (1: level 1; 2: the range join, its
 /// programs cut with `greedy_lean_tail` as the range wrap cuts them), keyed by the base's tier.
+/// With `old`, a rebuild of that entry: its last level is held to it ([`holds_old_last`]).
 pub(crate) fn tier_chain_from(
     plan: &WhirBlockPlan,
     mut child: WlfmChild,
@@ -6088,6 +6150,7 @@ pub(crate) fn tier_chain_from(
     greedy_lean_tail: bool,
     stop: LevelStop,
     last: LastLevel,
+    old: Option<&super::designb_tier::TierEntry>,
 ) -> Result<super::designb_tier::TierEntry, String> {
     if !super::designb_tier::id_as_cells(&child.artifacts) {
         return Err("a tier chain stands on a digested base level under change U".into());
@@ -6113,13 +6176,17 @@ pub(crate) fn tier_chain_from(
             ChainKind::after(&child.artifacts),
         )?;
         let Level { program, build } = level;
-        drop(program);
         upper_ids.push(build.artifacts.program_id);
         eprintln!(
             "TIER CHAINS level {index}: {}",
             chain_census(&build.artifacts)?
         );
         if !level_more(stop, index, &build) {
+            if let Some(old) = old {
+                let kind = ChainKind::after(&child.artifacts);
+                let rounds = child.artifacts.rounds;
+                holds_old_last(&program, rounds, (stop, index), last, kind, old)?;
+            }
             let stated = if super::designb_tier::TIER_LAST_EVALUATED {
                 if !build.artifacts.prep.is_evaluated() {
                     return Err(format!(
