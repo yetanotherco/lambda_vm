@@ -860,7 +860,9 @@ pub(crate) fn prepare_range_leaf(
     // Layout v3: the leaf's cuts made beside its emission and handed to its page order.
     #[cfg(not(feature = "blake2b-320"))]
     std::thread::scope(|scope| {
-        let cuts = scope.spawn(move || super::designb_host::v3_range_cuts(plan, leaf));
+        let cuts = scope.spawn(move || {
+            super::designb_host::v3_range_cuts(plan, leaf, super::designb_host::PagedBy::Prover)
+        });
         let cuts = move || {
             cuts.join()
                 .map_err(|_| format!("range leaf {leaf}: the cut thread stopped: refused"))?
@@ -1014,7 +1016,8 @@ fn page_range_leaf(
 #[cfg(not(feature = "blake2b-320"))]
 fn paged_leaf_level(plan: &WhirBlockPlan, leaf: usize, bound: Commitment) -> Result<Level, String> {
     let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
-    let cuts = super::designb_host::v3_range_cuts(plan, leaf)?;
+    let cuts =
+        super::designb_host::v3_range_cuts(plan, leaf, super::designb_host::PagedBy::Verifier)?;
     let mut program = page_range_leaf(&program, leaf, &census, cuts)?;
     program.page = None;
     super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;

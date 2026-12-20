@@ -5321,7 +5321,9 @@ fn paged_level1_digest(
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
     let made =
-        super::designb_host::with_v3_cuts(plan, || plan.closed_block_program_marked_timed(true));
+        super::designb_host::with_v3_cuts(plan, super::designb_host::PagedBy::Verifier, || {
+            plan.closed_block_program_marked_timed(true)
+        });
     hook::ON.with(|o| o.set(false));
     // The verifier's paged program owns its page order; nothing process-wide to clear.
     let (program, _, _) = made?;
@@ -5565,7 +5567,9 @@ fn cross_check_level1(
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
     let made =
-        super::designb_host::with_v3_cuts(plan, || plan.closed_block_program_marked_timed(true));
+        super::designb_host::with_v3_cuts(plan, super::designb_host::PagedBy::Verifier, || {
+            plan.closed_block_program_marked_timed(true)
+        });
     hook::ON.with(|o| o.set(false));
     let (program, _, _) = made?;
     let level = build_level_bound(
@@ -7126,14 +7130,15 @@ fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
     super::compiler::note_split();
-    let made = super::designb_host::with_v3_cuts(plan, || {
-        plan.closed_block_program_marked_beside(
-            true,
-            Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
-                super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
-            }),
-        )
-    });
+    let made =
+        super::designb_host::with_v3_cuts(plan, super::designb_host::PagedBy::Prover, || {
+            plan.closed_block_program_marked_beside(
+                true,
+                Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
+                    super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
+                }),
+            )
+        });
     hook::ON.with(|o| o.set(false));
     let ((program, marks, (walk, compiled)), setup) = made?;
     eprintln!("PAGED L1: walk {walk:.3}s compile (paged join) {compiled:.3}s");

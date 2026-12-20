@@ -794,11 +794,11 @@ pub(crate) fn compile_parallel_beside<T: Send>(
                 let cuts = paged_cuts.map(|rx| match rx.recv() {
                     Ok(Ok(cuts)) => cuts,
                     Ok(Err(e)) => {
-                        panic!("layout v3 (one-card file version 23): no cuts ({e}): refused")
+                        panic!("layout v3 (the closed program of a one-card file): no cuts ({e}): refused")
                     }
                     Err(_) => {
                         panic!(
-                            "layout v3 (one-card file version 23): the cut thread stopped: refused"
+                            "layout v3 (the closed program of a one-card file): the cut thread stopped: refused"
                         )
                     }
                 });
@@ -811,7 +811,9 @@ pub(crate) fn compile_parallel_beside<T: Send>(
                         (None, Some(made))
                     }
                     Err(e) if v3 => {
-                        panic!("layout v3 (one-card file version 23): no page order ({e}): refused")
+                        panic!(
+                            "layout v3 (the closed program of a one-card file): no page order ({e}): refused"
+                        )
                     }
                     Err(e) => {
                         eprintln!("PAGED L1: no order ({e}): emission order kept");
