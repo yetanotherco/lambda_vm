@@ -249,12 +249,13 @@ fn instance_bus(
     .map_err(|e| format!("{name}: bus: {e:?}"))
 }
 
-/// Test switch (the example's mutation run): when set, the lean plan reads an instance table's
-/// canonical bus and digest (the part-1 prototype's behaviour) instead of the table's own.
-/// Schedule v2 (test only): shapes the release table lacked ([`ShapeTable::shapes_for`]).
+/// Shapes the release table lacked, built from the table's own AIR ([`ShapeTable::shapes_for`]).
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub static S2_SHAPE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Test switch (the example's mutation run): when set, the prototype's [`member`] reads an
+/// instance table's canonical bus and digest instead of the table's own. The key path does not
+/// read it.
 pub static CANONICAL_INSTANCES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -526,7 +527,8 @@ impl ShapeTable {
         !R2_INSTANCE_KINDS.contains(&kind) && self.holds(kind, width, height)
     }
 
-    /// Schedule v2 (test only): `tables`' shapes from this table, as [`Shapes::build`] gives them:
+    /// `tables`' shapes from this table (the key path's plan and walk), as [`Shapes::build`]
+    /// gives them:
     /// each table's layout and buses from its (kind, width, height) entry; an instance kind's buses
     /// from the table's own interactions laid out on the entry's slots (as [`member`] does). A
     /// shape the table lacks falls back to [`Shapes::build`] and is counted ([`S2_SHAPE_MISSES`]).
