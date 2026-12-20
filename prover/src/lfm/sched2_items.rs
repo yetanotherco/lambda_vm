@@ -2355,7 +2355,12 @@ pub(crate) mod tests {
 
     fn random_point(n: usize, g: &mut Rng) -> Vec<FEE> {
         (0..n)
-            .map(|_| FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())]))
+            // Word, next, word, ...: the cubic build's draws in its order, one more in the quartic.
+            .map(|_| {
+                FEE::new(std::array::from_fn(|i| {
+                    FE::from(if i % 2 == 1 { g.next() } else { g.word() })
+                }))
+            })
             .collect()
     }
 

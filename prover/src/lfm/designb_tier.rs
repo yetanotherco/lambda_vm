@@ -1137,7 +1137,7 @@ mod tests {
                 last.rate,
                 levers,
                 Some(2),
-                vec![Commitment::default()],
+                vec![[0u8; std::mem::size_of::<Commitment>()]],
             )
             .expect("the released shape");
             levels::fits_wrap(&a, last.rate, 2).expect("a wrap")
