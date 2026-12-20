@@ -16,6 +16,7 @@ use super::route2_key::LastShape;
 use super::wire::{TightParts, TightShape};
 use super::wlfm::{WlfmArtifacts, WlfmProof, closing_artifacts_from_shape};
 use super::word::LfmWord;
+use multilinear::whir_commit::Commitment;
 
 struct Body {
     bytes: Vec<u8>,
@@ -74,14 +75,14 @@ fn frontier(openings: &[&multilinear::wsize_probe::Opening]) -> (usize, usize, u
     let depth = openings[0].depth;
     let cap = &openings[0].cap;
     let cap_at = depth - cap.len().trailing_zeros() as usize;
-    let mut node: BTreeMap<(usize, usize), [u8; 32]> = BTreeMap::new();
+    let mut node: BTreeMap<(usize, usize), Commitment> = BTreeMap::new();
     for o in openings {
         for (h, d) in o.siblings.iter().enumerate() {
-            node.insert((h, (o.index >> h) ^ 1), crate::b2h::to32(*d));
+            node.insert((h, (o.index >> h) ^ 1), *d);
         }
     }
     for (i, d) in cap.iter().enumerate() {
-        node.insert((cap_at, i), crate::b2h::to32(*d));
+        node.insert((cap_at, i), *d);
     }
     let mut known: BTreeSet<usize> = openings.iter().map(|o| o.index).collect();
     let leaves = known.len();
