@@ -2066,6 +2066,10 @@ fn check_range_compression(
             digests.extend(words);
             children.push(child);
         }
+        plan.census_chains();
+        for (leaf, child) in children.iter().enumerate() {
+            levels::census_chains(&format!("range leaf {leaf}"), &child.artifacts);
+        }
         if w_on() {
             return check_w_range(
                 &mut plan,
@@ -2092,6 +2096,9 @@ fn check_range_compression(
         .build
         .artifacts;
         lap.stamp("range derive join");
+        if artifacts.prep == WlfmPrep::Digested {
+            levels::census_chains("range join", &artifacts);
+        }
         // ★ Design B change U on two cards: the leaves and the join derived as above (the join's
         // identity its own), the levels above the join looked up by the JOIN's tier in the
         // release's range tier file ([`super::designb_tier::TierFile::range_rule`]), the last
@@ -2180,6 +2187,7 @@ fn check_range_compression(
                 artifacts
             };
             drop(join_child);
+            levels::census_chains("last level", &final_artifacts);
             let (words, state) = tight_public_words(&plan, &digests);
             let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
             lap.stamp("range decode final proof");
@@ -5217,6 +5225,17 @@ fn check_w_range(
     for child in children {
         let (_, entry) = list.lookup(&child.artifacts)?;
         WList::check_entry(entry)?;
+        if super::verify_stamps::armed() {
+            levels::census_chains(
+                "range wrap",
+                &levels::tier_closing_artifacts(
+                    &entry.last,
+                    entry.last_roots.clone(),
+                    ProofCompression::Four.last(),
+                    2,
+                )?,
+            );
+        }
         digests.extend(super::designb_tier::id_words(&entry.upper_ids[0]));
     }
     // The catalog root the join's legs walked to: the pinned list's, computed here from its
@@ -5234,6 +5253,13 @@ fn check_w_range(
         .map_err(|e| format!("the range wraps' shape pair is not in the release's W file: {e}"))?;
     let final_artifacts = levels::tier_last_artifacts(entry, last)?;
     lap.stamp("range W lookup");
+    // The join of the wraps, when it is not the last level.
+    if let Some((_, between)) = entry.upper_ids.split_last() {
+        for (k, id) in between.iter().enumerate() {
+            levels::census_looked_up(3 + k, id);
+        }
+    }
+    levels::census_chains("last level", &final_artifacts);
     let (words, state) = tight_public_words(plan, &digests);
     let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
     lap.stamp("range decode final proof");

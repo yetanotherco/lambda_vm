@@ -4894,6 +4894,8 @@ fn verify_levels_with_points(
     // columns: they are derived beside level 1's fold pass (tests: after
     // it, on this thread, which holds a test's faults).
     let child = child_of_build(plan, shape.build(), 1);
+    plan.census_chains();
+    census_chains("level 1", &child.artifacts);
     // Design B change U ([`super::designb_tier`]): levels 2 on looked up by level 1's tier in the
     // release's tier file, never derived; the last level's artifacts rebuilt from the entry.
     // Feature `tier-eval`: the last level's program derived beside level 1 (the upper closure).
@@ -5005,6 +5007,7 @@ fn verify_levels_with_points(
         digests: upper_digests,
     } = upper?;
     digests.extend(upper_digests);
+    census_chains("last level", &final_artifacts);
     let decoded;
     let last = match last {
         #[cfg(test)]
@@ -5109,6 +5112,12 @@ pub(crate) fn tier_upper_last(
     let entry = tiers
         .file
         .lookup(&super::designb_tier::level1_tier(&base.artifacts))?;
+    // Every level between the base and the last.
+    if let Some((_, between)) = entry.upper_ids.split_last() {
+        for (k, id) in between.iter().enumerate() {
+            census_looked_up(usize::from(tiers.file.first) + 1 + k, id);
+        }
+    }
     if super::designb_tier::TIER_LAST_EVALUATED {
         tier_evaluated_last(
             plan,
@@ -5886,35 +5895,112 @@ pub(crate) fn designb_tier_entry(
     tier_chain(plan, child_of_build(plan, &build, 1), stop, last)
 }
 
-/// Design B change U, the chain recount: a level's WHIR opening chains as its verifier cuts them
-/// ([`multilinear::stacked_eval::index_chains`]): each group's stack, then each prepared or
-/// closing stack (a host-verified closing stack, [`WlfmPrep::ClosingHost`], shares the main
-/// stack's chain: listed, not counted).
-pub(crate) fn chain_census(a: &WlfmArtifacts) -> Result<String, String> {
-    let group = a.config.format.group;
+/// The opening chains of one stack of `polys` polynomials over `vars` variables under `config`,
+/// and their parameters in one line: the chains as the verifier cuts them
+/// ([`multilinear::stacked_eval::index_chains`]), then each queried round's fold, log2 inverse
+/// rate and queries, the query grind and the target and round union the counts are sized for.
+pub(crate) fn chain_line(
+    polys: usize,
+    vars: usize,
+    config: &multilinear::whir_chain::ChainConfig,
+) -> (usize, String) {
+    let chains = multilinear::stacked_eval::index_chains(polys, config.format.group).len();
+    // A round after the final polynomial opens nothing.
+    let rounds = config
+        .final_round(vars)
+        .map_or_else(|| config.rounds(vars), |(r, _)| r + 1);
+    let cut = |mut v: Vec<usize>| {
+        v.truncate(rounds);
+        v
+    };
+    let sized = match config.format.rounds {
+        multilinear::whir_chain::RoundForm::Whir(w) => {
+            format!("{} union {}", w.security_bits(), w.union_rounds())
+        }
+        multilinear::whir_chain::RoundForm::Unset => "unset".into(),
+    };
+    (
+        chains,
+        format!(
+            "chains {chains} polys {polys} vars {vars} folds {:?} log2 inverse rates {:?} queries \
+             {:?} grind {} target {sized}",
+            cut(config.schedule(vars)),
+            cut(config.round_log_blowups(vars)),
+            cut(config.round_queries(vars)),
+            config.grind.query,
+        ),
+    )
+}
+
+/// A level's WHIR opening chains as its verifier cuts them ([`chain_line`]): each group's stack,
+/// then each prepared or closing stack. A host-verified closing stack ([`WlfmPrep::ClosingHost`])
+/// is opened inside the main stack's chain: listed, not counted. The count, then one line a stack
+/// after a summary line.
+pub(crate) fn level_chains(a: &WlfmArtifacts) -> Result<(usize, Vec<String>), String> {
     let shapes = a.stacked_shapes(&a.airs())?;
     let (layouts, _) = crate::multilinear_prove::stacks(&shapes, &a.sizes, &a.config)
         .map_err(|e| format!("{e:?}"))?;
-    let groups: Vec<usize> = layouts
-        .iter()
-        .map(|l| multilinear::stacked_eval::index_chains(l.num_polys(), group).len())
-        .collect();
-    let stacks: Vec<usize> = a
-        .stacks
-        .iter()
-        .map(|s| multilinear::stacked_eval::index_chains(s.layout.num_polys(), group).len())
-        .collect();
-    let counted = groups.iter().sum::<usize>()
-        + if a.prep == WlfmPrep::ClosingHost {
+    let of = |l: &multilinear::stacking::StackedLayout| {
+        chain_line(l.num_polys(), l.n_stack(), &a.config)
+    };
+    let groups: Vec<_> = layouts.iter().map(of).collect();
+    let stacks: Vec<_> = a.stacks.iter().map(|s| of(&s.layout)).collect();
+    let joint = a.prep == WlfmPrep::ClosingHost;
+    let counts = |v: &[(usize, String)]| v.iter().map(|c| c.0).collect::<Vec<_>>();
+    let counted = groups.iter().map(|c| c.0).sum::<usize>()
+        + if joint {
             0
         } else {
-            stacks.iter().sum::<usize>()
+            stacks.iter().map(|c| c.0).sum::<usize>()
         };
-    Ok(format!(
-        "prep {:?} chains {counted} (groups {groups:?}, stacks {stacks:?}, polys {:?})",
+    let mut lines = vec![format!(
+        "prep {:?} chains {counted} (groups {:?}, stacks {:?}, polys {:?})",
         a.prep,
+        counts(&groups),
+        counts(&stacks),
         layouts.iter().map(|l| l.num_polys()).collect::<Vec<_>>()
-    ))
+    )];
+    lines.extend(
+        groups
+            .iter()
+            .enumerate()
+            .map(|(g, (_, line))| format!("main stack of group {g}: {line}")),
+    );
+    lines.extend(stacks.iter().map(|(_, line)| {
+        let note = if joint { " (in the main chain)" } else { "" };
+        format!("instruction columns' stack{note}: {line}")
+    }));
+    Ok((counted, lines))
+}
+
+/// [`level_chains`]' summary line: a release build's line a level.
+pub(crate) fn chain_census(a: &WlfmArtifacts) -> Result<String, String> {
+    Ok(level_chains(a)?.1.swap_remove(0))
+}
+
+/// [`level_chains`] of level `name` as census lines of the armed recorder, if any
+/// ([`verify_stamps::census`]): the chain report of a verified file.
+pub(crate) fn census_chains(name: &str, a: &WlfmArtifacts) {
+    if !verify_stamps::armed() {
+        return;
+    }
+    match level_chains(a) {
+        Ok((_, lines)) => {
+            for line in lines {
+                verify_stamps::census(|| format!("CHAINS {name}: {line}"));
+            }
+        }
+        Err(e) => verify_stamps::census(|| format!("CHAINS {name}: not counted: {e}")),
+    }
+}
+
+/// The chain report of a level this verifier looks up by identity and does not derive: its
+/// identity, under which the release build states its chains ([`tier_chain_from`]).
+pub(crate) fn census_looked_up(level: usize, id: &multilinear::whir_commit::Commitment) {
+    verify_stamps::census(|| {
+        let id: String = id.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        format!("CHAINS level {level}: looked up, identity {id}")
+    });
 }
 
 /// ★ Design B change U: the tier chain above level 1's shape-only `child`, each level emitted as
@@ -5966,8 +6052,15 @@ pub(crate) fn tier_chain_from(
         drop(program);
         upper_ids.push(build.artifacts.program_id);
         eprintln!(
-            "TIER CHAINS level {index}: {}",
-            chain_census(&build.artifacts)?
+            "TIER CHAINS level {index}: {} identity {}",
+            chain_census(&build.artifacts)?,
+            build
+                .artifacts
+                .program_id
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         );
         if !level_more(stop, index, &build) {
             let stated = if super::designb_tier::TIER_LAST_EVALUATED {

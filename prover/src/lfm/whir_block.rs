@@ -461,6 +461,34 @@ fn layout_text(out: &mut String, l: &multilinear::stacking::StackedLayout) {
 }
 
 impl WhirBlockPlan {
+    /// The base proof's opening chains as census lines of the armed recorder, if any
+    /// ([`super::verify_stamps::census`]): each group's main stack, then its prepared stack when
+    /// it has one, under the leaf whose program verifies them ([`Self::partition`]), each cut as
+    /// that leaf cuts it ([`super::levels::chain_line`]).
+    pub(crate) fn census_chains(&self) {
+        use super::verify_stamps::{armed, census};
+        if !armed() {
+            return;
+        }
+        let config = &self.frame.config;
+        for (leaf, groups) in self.partition.leaves().iter().enumerate() {
+            for &g in groups {
+                let l = &self.frame.stack_layouts[g];
+                census(|| {
+                    let line = super::levels::chain_line(l.num_polys(), l.n_stack(), config).1;
+                    format!("CHAINS base leaf {leaf} group {g} main stack: {line}")
+                });
+                for p in self.prepared.iter().filter(|p| p.group == g) {
+                    let l = &p.layout;
+                    census(|| {
+                        let line = super::levels::chain_line(l.num_polys(), l.n_stack(), config).1;
+                        format!("CHAINS base leaf {leaf} group {g} prepared stack: {line}")
+                    });
+                }
+            }
+        }
+    }
+
     /// Route 2's slot plan in one line, for the 160-bit port (piece 2): the class sequence, each
     /// group's class, opening `(h, t)`, polynomials, prepared stack roots and carried capacity, the
     /// statement's absorbed bytes `S` (its `append_bytes` calls), the roots `r` absorbed before the
