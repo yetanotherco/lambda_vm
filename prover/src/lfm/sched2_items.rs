@@ -960,6 +960,31 @@ impl V3 {
     }
 }
 
+/// A part's template ([`part_items`]) and where it comes from, which decides how the parts' lists are
+/// joined ([`merge_parts`]).
+pub(super) enum PartTmpl {
+    /// One of the load (a stamped call's, a K / C class's): its lanes are its own (a stamped call's
+    /// bases, a class's), not its leaves' words, so it is joined with itself alone, by address.
+    Load(Arc<Tmpl>),
+    /// Made in the part, every word a lane of its own: a one-leaf one is any other's of its body.
+    Own(Arc<Tmpl>),
+}
+
+impl AsRef<Tmpl> for PartTmpl {
+    fn as_ref(&self) -> &Tmpl {
+        match self {
+            PartTmpl::Load(t) | PartTmpl::Own(t) => t,
+        }
+    }
+}
+
+/// One part's items: `v` without its templates, which `tmpls` holds with their origins.
+#[derive(Default)]
+pub(super) struct Part {
+    v: V3,
+    pub(super) tmpls: Vec<PartTmpl>,
+}
+
 /// ★ Shared by the prover's page order and the verifier: level 1's items in page order version 3
 /// over `parts` (the front, the groups in plan order, the tail; each part's leaves as the walk cuts
 /// them). A group with a cut (`cuts[g]`) takes its piece calls (one template a distinct leaf
@@ -1009,28 +1034,37 @@ pub(crate) fn l1_items_v3(
         jobs.push((pi, inner, at, d));
         at += leaves;
     }
-    let made: Vec<V3> = jobs
+    let made: Vec<Part> = jobs
         .into_par_iter()
         .map(|(pi, inner, at, d)| {
             let part = (pi, inner, &parts[pi], at);
             part_items(part, cuts, closed, d, groups, reds, kinds, rom)
         })
         .collect::<Result<_, String>>()?;
+    Ok(merge_parts(made))
+}
+
+/// The parts' items and templates as one list, in part order: a template of the load once (by
+/// address), a one-leaf template made in a part once (by body).
+pub(super) fn merge_parts(made: Vec<Part>) -> V3 {
     let mut v = V3::default();
-    v.items.reserve(made.iter().map(|m| m.items.len()).sum());
+    v.items.reserve(made.iter().map(|m| m.v.items.len()).sum());
     let mut by_addr: IdMap<usize, usize> = IdMap::default();
     let mut by_body: IdMap<u128, usize> = IdMap::default();
-    for m in made {
+    for Part { v: m, tmpls } in made {
         let class_of: HashMap<usize, usize> = m.classes.into_iter().collect();
-        let mut to = Vec::with_capacity(m.tmpls.len());
-        for (i, t) in m.tmpls.into_iter().enumerate() {
+        let mut to = Vec::with_capacity(tmpls.len());
+        for (i, t) in tmpls.into_iter().enumerate() {
             let n = v.tmpls.len();
-            let ti = if Arc::strong_count(&t) > 1 || class_of.contains_key(&i) {
-                *by_addr.entry(Arc::as_ptr(&t) as usize).or_insert(n)
-            } else if t.bodies.len() == 1 {
-                *by_body.entry(t.bodies[0]).or_insert(n)
-            } else {
-                n
+            let (ti, t) = match t {
+                PartTmpl::Load(t) => {
+                    let at = Arc::as_ptr(&t) as usize;
+                    (*by_addr.entry(at).or_insert(n), t)
+                }
+                PartTmpl::Own(t) if t.bodies.len() == 1 => {
+                    (*by_body.entry(t.bodies[0]).or_insert(n), t)
+                }
+                PartTmpl::Own(t) => (n, t),
             };
             if ti == n {
                 v.tmpls.push(t);
@@ -1048,13 +1082,13 @@ pub(crate) fn l1_items_v3(
         v.kc.1 += m.kc.1;
         v.direct += m.direct;
     }
-    Ok(v)
+    v
 }
 
 /// One part's items ([`l1_items_v3`]): part `pi` (`inner`: a group), its leaves, its first leaf in
 /// the program.
 #[allow(clippy::too_many_arguments)]
-fn part_items(
+pub(super) fn part_items(
     (pi, inner, fl, mut leaf_at): (usize, bool, &Flat, usize),
     cuts: &[Option<&[V3Call]>],
     closed: &[Option<Arc<super::kcclose::KcClosed>>],
@@ -1063,8 +1097,8 @@ fn part_items(
     reds: Option<&super::kcclose::Reduced>,
     kinds: Option<&[Vec<u8>]>,
     rom: RowsOf<'_>,
-) -> Result<V3, String> {
-    let mut v = V3::default();
+) -> Result<Part, String> {
+    let Part { mut v, mut tmpls } = Part::default();
     let mut piece_t: HashMap<[u8; 32], usize> = HashMap::new();
     let mut same_body: HashMap<(Vec<u128>, Vec<u32>), usize> = HashMap::new();
     let mut body_t: HashMap<u128, usize> = HashMap::new();
@@ -1097,11 +1131,13 @@ fn part_items(
             let ti = match known {
                 Some(ti) => ti,
                 None => {
-                    v.tmpls.push(match (reds, d.class) {
-                        (Some(r), Some(x)) => r.tmpl_of(x, it, rom)?,
-                        _ => Arc::new(tmpl_of(it.bodies(), it.woff(), rom)?),
+                    let own = || tmpl_of(it.bodies(), it.woff(), rom).map(Arc::new);
+                    tmpls.push(match (reds, d.class) {
+                        (Some(r), Some(x)) => PartTmpl::Load(r.tmpl_of(x, it, rom)?),
+                        (None, Some(_)) => PartTmpl::Load(own()?),
+                        (_, None) => PartTmpl::Own(own()?),
                     });
-                    let ti = v.tmpls.len() - 1;
+                    let ti = tmpls.len() - 1;
                     if let Some(x) = d.class {
                         if class_t.len() <= x {
                             class_t.resize(x + 1, None);
@@ -1126,7 +1162,7 @@ fn part_items(
         }
         v.kc.0 += 1;
         v.direct += 1;
-        return Ok(v);
+        return Ok(Part { v, tmpls });
     }
     let fit = held.and_then(|c| closed_fit(fl, c).map(|l| (c, l)));
     if let Some((c, lanes)) = fit {
@@ -1138,8 +1174,8 @@ fn part_items(
             let ti = *same_body
                 .entry((t.bodies.clone(), t.woff.clone()))
                 .or_insert_with(|| {
-                    v.tmpls.push(Arc::new(t));
-                    v.tmpls.len() - 1
+                    tmpls.push(PartTmpl::Own(Arc::new(t)));
+                    tmpls.len() - 1
                 });
             let (a, b) = (fl.off[at] as usize, fl.off[at + per] as usize);
             v.items.push(It {
@@ -1155,7 +1191,7 @@ fn part_items(
             at += per * it.n as usize;
         }
         v.kc.0 += 1;
-        return Ok(v);
+        return Ok(Part { v, tmpls });
     }
     if held.is_some() {
         v.kc.1 += 1;
@@ -1196,7 +1232,7 @@ fn part_items(
                 Some((a, b)) if b == c.lo => hint = Some((a, c.hi)),
                 _ => {
                     if let Some(r) = hint.take() {
-                        let t = (&mut same_body, &mut v.tmpls);
+                        let t = (&mut same_body, &mut tmpls);
                         hint_items(fl, group, r, (&mut stamped, &mut shift), rom, t, &mut calls)?;
                     }
                     glue(at, c.lo, shift, &mut calls);
@@ -1207,7 +1243,7 @@ fn part_items(
             continue;
         }
         if let Some(r) = hint.take() {
-            let t = (&mut same_body, &mut v.tmpls);
+            let t = (&mut same_body, &mut tmpls);
             hint_items(fl, group, r, (&mut stamped, &mut shift), rom, t, &mut calls)?;
         }
         glue(at, c.lo, shift, &mut calls);
@@ -1229,11 +1265,11 @@ fn part_items(
                     let word = *same_body
                         .entry((i.tmpl.bodies.clone(), i.tmpl.woff.clone()))
                         .or_insert_with(|| {
-                            v.tmpls.push(Arc::clone(&i.words));
-                            v.tmpls.len() - 1
+                            tmpls.push(PartTmpl::Load(Arc::clone(&i.words)));
+                            tmpls.len() - 1
                         });
-                    v.tmpls.push(Arc::clone(&i.tmpl));
-                    let t = (word, v.tmpls.len() - 1);
+                    tmpls.push(PartTmpl::Load(Arc::clone(&i.tmpl)));
+                    let t = (word, tmpls.len() - 1);
                     stamp_t.insert(i.digest, t);
                     t
                 }
@@ -1259,7 +1295,7 @@ fn part_items(
         }
         let ti = match piece_t.get(&c.key) {
             Some(&ti) => {
-                if v.tmpls[ti].bodies[..] != fl.bodies[lo..hi] {
+                if tmpls[ti].as_ref().bodies[..] != fl.bodies[lo..hi] {
                     return Err(format!(
                         "layout v3: part {pi}: two calls of one key hold different leaves"
                     ));
@@ -1271,8 +1307,8 @@ fn part_items(
                 let ti = *same_body
                     .entry((t.bodies.clone(), t.woff.clone()))
                     .or_insert_with(|| {
-                        v.tmpls.push(Arc::new(t));
-                        v.tmpls.len() - 1
+                        tmpls.push(PartTmpl::Own(Arc::new(t)));
+                        tmpls.len() - 1
                     });
                 piece_t.insert(c.key, ti);
                 ti
@@ -1288,7 +1324,7 @@ fn part_items(
         at = c.hi;
     }
     if let Some(r) = hint.take() {
-        let t = (&mut same_body, &mut v.tmpls);
+        let t = (&mut same_body, &mut tmpls);
         hint_items(fl, group, r, (&mut stamped, &mut shift), rom, t, &mut calls)?;
     }
     if stamped.next().is_some() {
@@ -1319,13 +1355,13 @@ fn part_items(
             for c in 0..NUM_CHIPS {
                 t.rows[c] = u64::from(rows[c]);
             }
-            v.tmpls.push(Arc::new(t));
-            body_t.insert(body, v.tmpls.len() - 1);
+            tmpls.push(PartTmpl::Own(Arc::new(t)));
+            body_t.insert(body, tmpls.len() - 1);
         }
     }
     let k4 = part_kinds(kinds, pi, fl)?;
-    assemble(fl, &k4, &calls, leaf_at, &body_t, &mut v.items, 0, &v.tmpls);
-    Ok(v)
+    assemble(fl, &k4, &calls, leaf_at, &body_t, &mut v.items, 0, &tmpls);
+    Ok(Part { v, tmpls })
 }
 
 /// Part `pi`'s word kinds for the reductions (a value word as an answer's; none: every word 3).
@@ -1409,7 +1445,7 @@ fn hint_items<'g>(
     rom: RowsOf<'_>,
     (same_body, tmpls): (
         &mut HashMap<(Vec<u128>, Vec<u32>), usize>,
-        &mut Vec<Arc<Tmpl>>,
+        &mut Vec<PartTmpl>,
     ),
     calls: &mut Vec<GCall>,
 ) -> Result<(), String> {
@@ -1452,7 +1488,7 @@ fn hint_items<'g>(
             let ti = *same_body
                 .entry((t.bodies.clone(), t.woff.clone()))
                 .or_insert_with(|| {
-                    tmpls.push(Arc::new(t));
+                    tmpls.push(PartTmpl::Own(Arc::new(t)));
                     tmpls.len() - 1
                 });
             calls.push(GCall {
@@ -1482,7 +1518,7 @@ fn hint_items<'g>(
         let ti = *same_body
             .entry((t.bodies.clone(), t.woff.clone()))
             .or_insert_with(|| {
-                tmpls.push(Arc::new(t));
+                tmpls.push(PartTmpl::Own(Arc::new(t)));
                 tmpls.len() - 1
             });
         calls.push(GCall {
