@@ -1760,7 +1760,7 @@ mod tests {
                 let lines: Vec<&str> = text.lines().collect();
                 let tests_at = lines
                     .iter()
-                    .position(|l| l.trim_end() == "mod tests {")
+                    .position(|l| matches!(l.trim_end(), "mod tests {" | "pub(crate) mod tests {"))
                     .unwrap_or(lines.len());
                 for (i, l) in lines[..tests_at].iter().enumerate() {
                     if !l.contains(needle) || l.contains(def) || l.trim_start().starts_with("//") {
@@ -1787,8 +1787,18 @@ mod tests {
                 ("lfm/sched2.rs".to_string(), "schedule_entries".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_of_v2_of".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_plan".to_string()),
+                ("lfm/sched2_prec.rs".to_string(), "closed_walk".to_string()),
             ]
         );
+        // The release's recording walks on a context of its own, with no bundle.
+        let text = std::fs::read_to_string(root.join("lfm/sched2_prec.rs")).unwrap();
+        let at = text.find(concat!("fn ", "closed_walk(")).unwrap();
+        let body = &text[at..at + text[at..].find("\n}\n").unwrap()];
+        let walk = &body[body.find("let walk = Ctx {").unwrap()..];
+        let own = &walk[..walk.find("};").unwrap()];
+        assert!(own.contains("kc: super::KcWalk::Off,") && !own.contains(".."));
+        assert_eq!(body.matches(concat!("walk_parts", "(")).count(), 1);
+        assert!(body.contains(concat!("walk_parts", "(&walk, ")));
         let entries = non_test(
             concat!("schedule_entries", "("),
             concat!("fn ", "schedule_entries"),
