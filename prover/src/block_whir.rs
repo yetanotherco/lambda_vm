@@ -10762,6 +10762,17 @@ fn prove_streamed_on_host<'a>(
                         }
                     }
                 }
+                if regen_off && !planned_auto {
+                    // The memory plan does not run here and no table may leave the host: the block
+                    // goes on, and the log says what it may take.
+                    let reading = HostReading::now();
+                    let need = hand_off_need(reading.hwm, cycles, target)
+                        .max(real_hand_off_need(reading.raw_hwm, target));
+                    if need > 0 {
+                        let forecast = pressure_line(target).saturating_add(need);
+                        eprintln!("{}", regen::uncovered_line(forecast, target));
+                    }
+                }
                 if let Some(spill) = walk_spill.as_ref().filter(|_| !planned_auto && !regen_off) {
                     let reading = HostReading::now();
                     let hwm = reading.hwm;

@@ -105,6 +105,20 @@ pub(crate) fn regen_off(mode: RegenMode, slots: bool) -> Result<bool, Error> {
     Ok(slots && mode.live())
 }
 
+/// The warning of a run whose memory no plan checks and whose tables must all be held
+/// ([`regen_off`]), once its forecast passes the line where it would have dropped some.
+pub(crate) fn uncovered_line(forecast: u64, target: u64) -> String {
+    format!(
+        "BLOCK MEMORY WARNING: the block's forecast, {:.2} GiB, is past {}/{} of the host's target, \
+         {:.2} GiB: no memory plan covers this configuration and every table is held, so the block \
+         goes on and may run out of memory",
+        forecast as f64 / GIB,
+        super::PRESSURE_SHARE.0,
+        super::PRESSURE_SHARE.1,
+        target as f64 / GIB,
+    )
+}
+
 /// The `BLOCK REGEN mode` line: the mode a prove runs, its knob as set (the
 /// production default is `auto` when `LAMBDA_VM_BLOCK_REGEN` is unset), and
 /// `no disk` when live regeneration runs.
@@ -535,6 +549,16 @@ fn memory_plan_refuses_by_its_hold_when_nothing_drops() {
             small.drop_bytes
         )
     );
+}
+
+/// The warning names the forecast and the target.
+#[test]
+fn an_uncovered_run_past_its_target_is_warned_of_with_both_figures() {
+    let gib = 1u64 << 30;
+    let line = uncovered_line(120 * gib, 115 * gib);
+    for part in ["MEMORY WARNING", "120.00 GiB", "115.00 GiB", "every table is held"] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
 }
 
 /// `always` is refused under the slot plan and nowhere else; `auto` holds every table there.
