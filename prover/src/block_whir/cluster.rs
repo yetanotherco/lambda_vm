@@ -621,6 +621,7 @@ mod tests {
             &format,
             &options,
             &deviations,
+            super::SlotPacking::Plan,
             Pass::Coordinator {
                 workers,
                 airs: &replicas,
@@ -736,6 +737,7 @@ mod tests {
             &format,
             &options,
             &Deviations::default(),
+            super::SlotPacking::Plan,
             Pass::Measure { parallel },
             &airs,
             &|_, _| {},

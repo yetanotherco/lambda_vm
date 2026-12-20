@@ -87,21 +87,34 @@ pub use verifier::*;
 pub(crate) const ROUTE2_SLOT_GROUPS: bool =
     !cfg!(feature = "blake2b-320") || cfg!(feature = "route2-160");
 
-/// Route 2's slot packing turned off for one prove ([`prove_block_whir_body`]'s group-cap fallback):
-/// a block whose slot plan passes [`BLOCK_MAX_GROUPS`] (SHA-256-heavy blocks: one SHA256 table a
-/// finish group) is proved again with the ordinary cell packing. The groups keep their route-2
-/// labels and canonical order (the verifier derives both from the statement); such a statement is
-/// not route 2's (governance) and takes today's leaf. The prover's choice only: no proof byte of a
-/// block that fits the slot plan moves.
-static SLOT_PACKING_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Route 2's slot packing for one prove attempt, passed down the attempt's own call chain (never a
+/// process-wide switch: two proves in one process, or the two machines of a pair, never see each
+/// other's attempt). [`prove_block_whir_body`]'s group-cap retry is the only [`Self::Ordinary`]
+/// attempt. The prover's choice only: the verifier derives labels and order from the statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotPacking {
+    /// The slot plan (route 2's slot classes), which leaves the plan up front when it must pass
+    /// [`BLOCK_MAX_GROUPS`] ([`Packer::slot_past_cap`]).
+    Plan,
+    /// The group-cap retry: a block whose slot plan passed [`BLOCK_MAX_GROUPS`] after all
+    /// (SHA-256-heavy blocks: one SHA256 table a finish group) is proved again with the page and
+    /// once-a-block tables in the slot plan's page group (its prepared roots the key's) and every
+    /// other table in the ordinary cell packing from the start: the statement the up-front choice
+    /// makes with no slot group sent. Such a statement is not route 2's (governance) and takes
+    /// today's leaf. No proof byte of a block that fits the slot plan moves.
+    Ordinary,
+}
+
+/// [`Deviations::skip_group_cap_choice`], false outside tests.
+fn skip_group_cap_choice(_deviations: &Deviations) -> bool {
+    #[cfg(test)]
+    return _deviations.skip_group_cap_choice;
+    #[cfg(not(test))]
+    false
+}
 
 /// The packer's group-cap refusal, as its message words it ([`Packer::send`], `PackPlan::closed`).
 const GROUP_CAP_REFUSAL: &str = "groups; this one reached";
-
-/// Whether this prove packs by the slot plan ([`ROUTE2_SLOT_GROUPS`], unless the fallback is on).
-fn slot_packing_on() -> bool {
-    ROUTE2_SLOT_GROUPS && !SLOT_PACKING_OFF.load(std::sync::atomic::Ordering::Relaxed)
-}
 
 /// The prover's own choices: none of them is in the proof.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -4418,6 +4431,11 @@ pub(crate) struct Deviations {
     /// The run's walkers instead of `LAMBDA_VM_BLOCK_WALKERS`'s (a test's
     /// own count, no environment read): an honest prover at another count.
     pub walkers: Option<usize>,
+    /// Route 2: no up-front group-cap choice ([`Packer::slot_past_cap`]), so a
+    /// block whose slot plan passes the cap reaches the group-cap retry
+    /// ([`SlotPacking::Ordinary`]): an honest prover that takes the slow path.
+    #[cfg(test)]
+    pub(crate) skip_group_cap_choice: bool,
     /// BITWISE's lookups from LT's, BRANCH's and BYTEWISE's tables, BITWISE
     /// last (`Some(true)`), or from their ops in phase 4, BITWISE first
     /// (`Some(false)`), instead of the default (`None`: from the tables;
@@ -4807,6 +4825,7 @@ pub(crate) fn trace_block_host_only(
         format,
         options,
         &deviations,
+        SlotPacking::Plan,
         None,
         &|_, _| {},
         None,
@@ -5064,7 +5083,7 @@ fn prove_block_whir_body(
             "the block prover needs the windowed build (`window_log2`)".into(),
         ));
     };
-    let prove = |stamps: &mut BlockStamps| {
+    let prove = |stamps: &mut BlockStamps, packing: SlotPacking| {
         prove_streamed(
             parsed.as_ref(),
             program.elf,
@@ -5074,26 +5093,25 @@ fn prove_block_whir_body(
             format,
             options,
             deviations,
+            packing,
             inproc,
             on_statement,
-            early,
+            // The retry sends no early statement: the early replay is the slot plan's.
+            early.filter(|_| packing == SlotPacking::Plan),
             on_group,
             stamps,
         )
     };
-    let proof = match prove(&mut stamps) {
-        // The group-cap fallback ([`SLOT_PACKING_OFF`]): the slot plan passed the cap, the
+    let proof = match prove(&mut stamps, SlotPacking::Plan) {
+        // The group-cap retry ([`SlotPacking::Ordinary`]): the slot plan passed the cap, the
         // ordinary packing may not. A slow path for rare blocks; a block that fits is untouched.
-        Err(e) if slot_packing_on() && e.to_string().contains(GROUP_CAP_REFUSAL) => {
+        Err(e) if ROUTE2_SLOT_GROUPS && e.to_string().contains(GROUP_CAP_REFUSAL) => {
             eprintln!(
                 "ROUTE2 SLOT FALLBACK: the slot plan passed the group cap ({e}); proving again \
-                 with the ordinary packing"
+                 with the ordinary packing (the slot plan's page group kept)"
             );
             stamps = BlockStamps::default();
-            SLOT_PACKING_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
-            let again = prove(&mut stamps);
-            SLOT_PACKING_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
-            again?
+            prove(&mut stamps, SlotPacking::Ordinary)?
         }
         other => other?,
     };
@@ -9316,6 +9334,7 @@ fn prove_streamed(
     format: &BlockFormat,
     options: &BlockOptions,
     deviations: &Deviations,
+    packing: SlotPacking,
     inproc: Option<multilinear_block::InprocWorkers>,
     on_statement: StatementObserver<'_>,
     early_statement_to: Option<StatementObserver<'_>>,
@@ -9372,6 +9391,7 @@ fn prove_streamed(
             format,
             options,
             deviations,
+            packing,
             pass,
             &airs,
             on_statement,
@@ -9404,6 +9424,7 @@ fn prove_streamed_on_host<'a>(
     format: &BlockFormat,
     options: &BlockOptions,
     deviations: &Deviations,
+    packing: SlotPacking,
     pass: cluster::Pass<'a, '_>,
     airs: &'a cluster::HostAirs,
     on_statement: StatementObserver<'_>,
@@ -10025,7 +10046,7 @@ fn prove_streamed_on_host<'a>(
                 format.local_lookups(),
                 own_groups,
             );
-            if slot_packing_on() {
+            if ROUTE2_SLOT_GROUPS && packing == SlotPacking::Plan {
                 plan.with_slot()
             } else {
                 plan
@@ -11022,7 +11043,7 @@ fn prove_streamed_on_host<'a>(
                                 held: Vec::new(),
                                 item_class: None,
                             }),
-                        slot: (slot_packing_on() && (range.is_none() || pair_owner.is_some()))
+                        slot: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some()))
                             .then(|| SlotBuf {
                                 run_airs,
                                 stream: {
@@ -11041,8 +11062,11 @@ fn prove_streamed_on_host<'a>(
                                 last_close: 0.0,
                                 classes: String::new(),
                                 sent: 0,
-                                decided: false,
-                                ordinary: false,
+                                // The retry starts where the up-front choice leaves the plan
+                                // with no slot group sent ([`Packer::leave_slots`]).
+                                decided: packing == SlotPacking::Ordinary
+                                    || skip_group_cap_choice(deviations),
+                                ordinary: packing == SlotPacking::Ordinary,
                             }),
                     };
                 // Off the inline path, the prepared columns wait until the
@@ -11802,6 +11826,7 @@ fn prove_streamed_on_host<'a>(
                         format,
                         options,
                         deviations,
+                        packing,
                         cluster::Pass::Worker { id, plan: &plan },
                         airs,
                         &|_, _| {},

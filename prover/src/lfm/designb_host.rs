@@ -5759,6 +5759,113 @@ pub(crate) mod tests {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
+    /// The group-cap retry ([`crate::block_whir::SlotPacking::Ordinary`]) against the release key:
+    /// each block of `DBG_INPUTS` (comma list of private-input files, `BLOCK_WHIR_ELF`) proved by
+    /// the production base twice, with the up-front group-cap choice and with it skipped
+    /// ([`crate::block_whir::Deviations::skip_group_cap_choice`]: the packer refuses at the cap and
+    /// the retry proves); each proof verified (CPU verifier) and its statement's level 1 closed
+    fn load_key(path: &str) -> (Vec<Vec<u8>>, std::collections::BTreeMap<[u64; 4], String>) {
+        let text = std::fs::read_to_string(path).expect("the key file");
+        let (mut roots, mut consts) = (Vec::new(), std::collections::BTreeMap::new());
+        for line in text.lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            match f[0] {
+                "R" => roots.push(
+                    (0..f[1].len() / 2)
+                        .map(|i| u8::from_str_radix(&f[1][2 * i..2 * i + 2], 16).unwrap())
+                        .collect(),
+                ),
+                "C" => {
+                    let k: [u64; 4] = core::array::from_fn(|i| f[1 + i].parse().unwrap());
+                    consts.insert(k, f.get(5).unwrap_or(&"").to_string());
+                }
+                _ => {}
+            }
+        }
+        (roots, consts)
+    }
+
+    /// against the release ROM (`DBH_ROM_IN`; prepared roots and constants from `DBH_KEY_IN`).
+    /// Prints `DBG <input> <arm>` lines; the retry's `ROUTE2 SLOT FALLBACK` line goes to stderr.
+    #[test]
+    #[ignore = "design B group-cap retry: proves SHA-heavy blocks; box only (card)"]
+    fn designb_groupcap_retry() {
+        let env = |w: &str| std::env::var(w).unwrap_or_else(|_| panic!("{w}"));
+        let elf = std::fs::read(env("BLOCK_WHIR_ELF")).expect("elf");
+        let rom: HashMap<u128, Option<Arc<Body>>> =
+            load_rom(&env("DBH_ROM_IN")).expect("a release ROM");
+        let (roots, consts) = load_key(&env("DBH_KEY_IN"));
+        let enumerated: std::collections::BTreeSet<[u64; 4]> =
+            super::super::l1_release::release_words()
+                .iter()
+                .map(|w| core::array::from_fn(|i| canon(&w[i])))
+                .chain(consts.keys().copied())
+                .collect();
+        let (format, opts, options) = super::super::levels::default_block_base().expect("base");
+        let mask = mult_mask();
+        let arms: Vec<String> = std::env::var("DBG_ARMS")
+            .unwrap_or_else(|_| "upfront,retry".into())
+            .split(',')
+            .map(str::to_string)
+            .collect();
+        let mut failed = 0usize;
+        for path in env("DBG_INPUTS").split(',') {
+            let input = std::fs::read(path).expect("input");
+            let name = path.rsplit('/').next().unwrap_or(path);
+            for arm in &arms {
+                let dev = crate::block_whir::Deviations {
+                    skip_group_cap_choice: arm == "retry",
+                    ..Default::default()
+                };
+                eprintln!("DBG {name} {arm}: proving");
+                let t = Instant::now();
+                let prove = if format.local_lookups() {
+                    crate::block_whir::prove_block_whir_local_with
+                } else {
+                    crate::block_whir::prove_block_whir_with
+                };
+                let (proof, _) =
+                    prove(&elf, &input, &opts, &format, &options, &dev).expect("the block proves");
+                let prove_s = t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let ok = crate::block_whir::verify_block_whir(&proof, &elf, &opts, &format)
+                    .expect("the verifier runs");
+                let verify_s = t.elapsed().as_secs_f64();
+                let mut st = proof.statement().to_owned();
+                drop(proof);
+                st.split = None;
+                let local: Rom = Mutex::new(rom.clone());
+                let (d, misses) = with_const_log(|| schedule_of(&elf, &st, &local, &mask, true));
+                let d = d.expect("schedule_of");
+                let r = PREP_ROOTS.with(|r| r.borrow().clone());
+                let roots_in = r.iter().all(|x| roots.contains(x));
+                let outside = misses.iter().filter(|m| !enumerated.contains(&m.0)).count();
+                let closed = ok && d.new_instrs == 0 && roots_in && outside == 0;
+                println!(
+                    "DBG {name} {arm}: groups {} | prove {prove_s:.1}s | verify {ok} ({verify_s:.1}s) | L1 instrs {} new {} \
+                     ({} instrs) | roots in key {roots_in} ({} stacks) | constants outside {outside} | {}{}",
+                    st.groups.len(),
+                    d.instrs.len(),
+                    d.new_bodies,
+                    d.new_instrs,
+                    r.len(),
+                    by_label(&d.new_by, 8),
+                    if closed { " CLOSED" } else { " MISS" }
+                );
+                if !d.new_detail.is_empty() {
+                    println!("DBG RELNEW {name} {arm}: {}", d.new_detail.join(" | "));
+                }
+                failed += usize::from(!closed);
+            }
+        }
+        println!(
+            "DBG SUMMARY: {} {}",
+            failed,
+            if failed == 0 { "PASS" } else { "FAIL" }
+        );
+        assert_eq!(failed, 0, "a group-cap statement off the key or refused");
+    }
+
     /// Piece 7: the release ROM from synthetic statements only (`build_release_rom`), its key
     /// (one ROM digest by position, the release constant list, the prepared roots, the shape
     /// table digest), and its closure on every job in `DBH_JOBS` (no job is read to build it).
