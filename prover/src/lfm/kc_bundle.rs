@@ -835,10 +835,12 @@ pub(crate) fn pinned_bundle() -> Option<&'static KcBundle> {
 pub(crate) static KC_SHADOW_ARM: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The release gate's tally while it runs: per record (by key digest) the K / C groups whose
-/// replay equalled capture, and the captured groups with no record.
-pub(crate) static GATE_HITS: std::sync::Mutex<Option<(BTreeMap<[u8; 32], u64>, u64)>> =
-    std::sync::Mutex::new(None);
+/// The release gate's tally: per record (by key digest) the K / C groups whose replay equalled
+/// capture, and the captured groups with no record.
+pub(crate) type GateTally = (BTreeMap<[u8; 32], u64>, u64);
+
+/// The release gate's tally while it runs ([`GateTally`]).
+pub(crate) static GATE_HITS: std::sync::Mutex<Option<GateTally>> = std::sync::Mutex::new(None);
 
 /// A shadow walk's visits, into the release gate's tally (nothing while no gate runs).
 pub(crate) fn gate_hits(hits: &[[u8; 32]], uncovered: usize) {
