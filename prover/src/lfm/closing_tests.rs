@@ -1193,6 +1193,68 @@ fn a_tier_chains_last_level_proves_under_the_artifacts_its_verifier_rebuilds() {
     verify_wlfm(&capped, &proof, &proof.public_words).expect_err("no paths in it");
 }
 
+/// ★ A rebuild holds an entry's last level as the level known to be the last, whatever the wrap's
+/// stop says of its tables: an entry that is recut already states padded tables, which may not fit
+/// the wrap any more ([`super::designb_tier`]'s test has a released one), and the chain took its
+/// stop decision before the recut. Here a wrap of no polynomial stands for that stop: nothing fits
+/// it. The entry is taken; with another closing root or identity it is refused.
+#[test]
+#[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
+fn a_rebuild_holds_a_last_level_the_wraps_stop_would_not_take() {
+    use super::designb_tier::{OldEntry, TierEntry, level1_tier};
+    use super::last_level::ProofCompression;
+    use super::levels::{ChainKind, LevelStop, build_level_admitting, holds_old_last};
+    use super::route2_key::LastShape;
+    let fast = test_format::set(Some(2));
+    let last = ProofCompression::Two.last();
+    let below = build_wlfm_under(
+        &super::b3l_wlfm_tests::honest(),
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        WlfmLevers::with_prep(WlfmPrep::Closing),
+        true,
+    )
+    .expect("the lean fixture builds");
+    let child = WlfmChild {
+        artifacts: below.artifacts.without_columns(),
+        num_public_words: 0,
+        cap_mux: None,
+    };
+    let leg = wlfm_leg_program(&child).expect("the leg emits");
+    drop(fast);
+    let (kind, at) = (ChainKind::TierClosing, |stop| (stop, 2));
+    let top = build_level_admitting(leg, Some(3), at(LevelStop::Levels(2)), last, kind)
+        .expect("the last level");
+    let a = &top.build.artifacts;
+    assert_eq!(a.prep, WlfmPrep::ClosingHost);
+    let honest = TierEntry {
+        l1: level1_tier(&below.artifacts),
+        levels: 2,
+        upper_ids: vec![a.program_id],
+        last: LastShape::of(a),
+        last_roots: a.stacks[0].roots.clone(),
+    };
+    let none_fits = at(LevelStop::Wrap { polys: 0 });
+    let hold = |entry: &TierEntry| {
+        holds_old_last(
+            &top.program,
+            Some(3),
+            none_fits,
+            kind,
+            OldEntry { entry, last },
+        )
+    };
+    hold(&honest).expect("the entry's own last level");
+    for tamper in [(|e| e.last_roots[0][0] ^= 1) as fn(&mut TierEntry), |e| {
+        e.upper_ids[0][0] ^= 1
+    }] {
+        let mut wrong = honest.clone();
+        tamper(&mut wrong);
+        let why = hold(&wrong).expect_err("another root or identity");
+        assert!(why.contains("another root or identity"), "{why}");
+    }
+}
+
 /// ★ A body of several chains is refused by name. The frontier form sends no count, so one chain
 /// alone can own a body's nodes. A level of several chains, which only the two-level profile gives,
 /// is refused when the prover prepares it as a last level, and by the writer and the reader, each

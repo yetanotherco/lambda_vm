@@ -1085,6 +1085,57 @@ mod tests {
         assert_eq!(recut_from(0, &w_join, &wide, three, 3, Some(3)), None);
     }
 
+    /// Why a rebuild holds an entry past the wrap's stop
+    /// ([`crate::lfm::levels::holds_old_last`]): the last level of entry 60 of design W's released
+    /// one-card file fits the wrap as the chain's stop decision reads it, and does not once recut,
+    /// its heads padded to twice their table. The entry states the recut shape.
+    #[test]
+    fn a_recut_last_level_may_not_fit_the_wrap_its_chain_took() {
+        use crate::lfm::{last_level::ProofCompression, levels};
+        let last = ProofCompression::Three.last();
+        let levers = levels::levers_bound(last, levels::ChainKind::TierClosing, 2, true);
+        let (k, m) = (1024usize, 1024 * 1024);
+        let lfm = || {
+            let rows = |n: &[usize]| n.to_vec();
+            vec![
+                rows(&[512]),
+                rows(&[256 * k]),
+                rows(&[512 * k, 64 * k]),
+                rows(&[64 * k]),
+                rows(&[128 * k]),
+                rows(&[256 * k]),
+                rows(&[m / 2]),
+                rows(&[64]),
+                rows(&[64 * k]),
+            ]
+        };
+        let cut = lean(
+            &[256 * k, 128 * k, 64 * k, 32 * k, 16 * k],
+            &[64 * k, 8 * k, 4 * k],
+            &[64 * k, 32 * k, 8 * k, 512],
+        );
+        let recut = last_recut(&lfm(), &cut, last, 2, Some(2)).expect("recut under the rule");
+        assert_eq!(
+            recut,
+            lean(&[256 * k, 256 * k], &[128 * k], &[128 * k]),
+            "the released entry's tables"
+        );
+        let fits = |b3l: &crate::lfm::b3l_tables::B3lShape| {
+            let a = crate::lfm::wlfm::closing_artifacts_from_shape(
+                lfm(),
+                b3l.clone(),
+                last.rate,
+                levers,
+                Some(2),
+                vec![Commitment::default()],
+            )
+            .expect("the released shape");
+            levels::fits_wrap(&a, last.rate, 2).expect("a wrap")
+        };
+        assert!(fits(&cut), "the stop decision takes the level");
+        assert!(!fits(&recut), "its recut tables would not be taken");
+    }
+
     /// A range leaf's last-level format is no published profile's (the range leaf test).
     /// The prover's rule check: a one-card file built under compression 4 is refused under
     /// compression 3 (design W's release), in the verifier's words, and taken under its own.

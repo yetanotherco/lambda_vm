@@ -6178,6 +6178,11 @@ pub(crate) fn holds_old_last(
     };
     let lfm = s.lfm_chunks.iter().map(|c| u(c)).collect();
     let mode = Mode::Stated(ct::register_stated(ct::Stated { lfm, b3l }));
+    // Built as the level known to be the last. The chain takes its stop decision before the last
+    // level is recut, and an entry that is recut already states the shape after it: read through
+    // the wrap's stop, its padded tables may not fit the wrap, and the level would be built as one
+    // that has another above it, with other levers and so another root.
+    let at = (LevelStop::Levels(at.1), at.1);
     let a = ct::trial(mode, || {
         build_of_program(program, rounds, true, at, last, kind)
     })?
