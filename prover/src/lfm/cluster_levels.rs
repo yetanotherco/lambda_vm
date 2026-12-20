@@ -3680,7 +3680,13 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     let program = guest.program();
     let resident = guest.session().is_some();
     crate::base_only::refuse_recursion()?;
+    // Before the retry and the local proof too: an attempt given up leaves its own leaf's checks.
+    let forget = || {
+        #[cfg(not(feature = "blake2b-320"))]
+        super::designb_host::forget_v3_checks();
+    };
     let run = || {
+        forget();
         cluster_tcp::prove_range_levels(
             topology,
             guest,
@@ -3723,6 +3729,7 @@ pub(crate) fn prove_cluster_attempt<'elf>(
                         _ => {}
                     }
                 }
+                forget();
                 let cuts = topology.resolved_cuts(program, input, options)?;
                 let count = cluster_tcp::count_local_fallback();
                 if let Some(session) = guest.session() {

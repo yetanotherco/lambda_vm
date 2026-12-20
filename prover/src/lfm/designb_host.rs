@@ -2696,6 +2696,12 @@ pub(crate) fn with_v3_cuts<R>(
         r
     })
 }
+/// Forgets the full checks of a cluster attempt that was given up.
+pub(crate) fn forget_v3_checks() {
+    #[cfg(feature = "designb-v3")]
+    sched2::items::forget_prover_checks();
+}
+
 /// Layout v3's full checks of the levels proved so far ([`sched2::items::join_prover_checks`]).
 pub(crate) fn join_v3_checks() -> Result<(), String> {
     #[cfg(feature = "designb-v3")]
