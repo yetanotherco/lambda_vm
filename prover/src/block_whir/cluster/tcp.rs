@@ -462,9 +462,9 @@ enum Away {
 }
 
 /// The log line of a block proved locally because worker `id` did not answer within a limit. Its
-/// words are fixed: a watchdog matches `CLUSTER WORKER STALLED`. `why` is `startup` (it took the
-/// connection, or did not even do that, and never ended the handshake) or `job` (it was authenticated and stopped answering
-/// after that). `CLUSTER WORKER BACK W<id>` follows the first block it proves again.
+/// words are fixed: a watchdog matches `CLUSTER WORKER STALLED`. `why` is `startup` (it did not
+/// take the connection or never ended the handshake) or `job` (it was authenticated and stopped
+/// answering after that). `CLUSTER WORKER BACK W<id>` follows the first block it proves again.
 fn worker_stalled_line(id: usize, why: &str) -> String {
     format!("CLUSTER WORKER STALLED W{id} why={why} PROVING LOCALLY")
 }
@@ -7515,6 +7515,7 @@ mod repeat_tests {
                 compression: ProofCompression::DEFAULT,
                 finished: AtomicBool::new(false),
                 resident: false,
+                brief: Vec::new(),
             });
             worker.join().unwrap().unwrap();
         });
