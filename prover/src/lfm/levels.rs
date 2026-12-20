@@ -9471,7 +9471,8 @@ fn prove_levels_from_level1(
     // here, before level 1 proves, as the verifier would refuse the file).
     if super::designb_tier::TIER_KEY {
         let file = super::designb_tier::required_tiers()?;
-        file.check_rule(stop, last)
+        super::last_level::refuse_w_before_grind(last)
+            .and_then(|()| file.check_rule(stop, last))
             .map_err(|e| format!("level 1 (design B change U): {e}"))?;
         file.lookup(&super::designb_tier::level1_tier(
             &levels[0].build.artifacts,

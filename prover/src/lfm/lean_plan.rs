@@ -1880,8 +1880,11 @@ impl TierBuilder {
         if !crate::lfm::designb_tier::TIER_KEY {
             return Err("the tier file is built by a change-U build (feature tier-key)".into());
         }
+        let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
+        // No verifier takes a chain that ends in design W's old last level, so no file states one.
+        crate::lfm::last_level::refuse_w_before_grind(compression.last())?;
         Ok(Self {
-            compression: crate::lfm::last_level::ProofCompression::from_compression_code(code)?,
+            compression,
             entries: Vec::new(),
             seen: Default::default(),
             totals: Vec::new(),
@@ -2406,6 +2409,7 @@ pub fn range_tier_build(
     let mut lines = Vec::new();
     for bytes in proofs {
         let (compression, file) = BlockLevelsFile::from_range_published(bytes, None)?;
+        crate::lfm::last_level::refuse_w_before_grind(compression.last())?;
         let t = Instant::now();
         let built = crate::lfm::cluster_levels::range_tier_built(
             elf,
@@ -2461,6 +2465,7 @@ pub fn w_range_tier_build(
     let mut bits_of = None;
     for bytes in proofs {
         let (compression, file) = BlockLevelsFile::from_range_published(bytes, None)?;
+        crate::lfm::last_level::refuse_w_before_grind(compression.last())?;
         let built = crate::lfm::cluster_levels::range_tier_built(
             elf,
             file.statement.view(),

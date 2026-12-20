@@ -1899,6 +1899,24 @@ mod w_grind_tests {
         }
     }
 
+    /// The release tool builds no tier file at compression 5, design W's old last level: every
+    /// verifier would refuse the proofs made with it.
+    #[test]
+    #[cfg(not(feature = "blake2b-320"))]
+    fn no_tier_file_is_built_for_the_last_level_before_the_grind() {
+        if W_LAST_GRIND.is_none() {
+            return;
+        }
+        let built = super::super::lean_plan::TierBuilder::new;
+        let why = built(ProofCompression::Five.code())
+            .err()
+            .expect("a tier file at compression 5");
+        assert!(why.contains(W_BEFORE_GRIND), "{why}");
+        for level in [ProofCompression::Three, ProofCompression::Four] {
+            built(level.code()).expect("a released profile");
+        }
+    }
+
     /// A design W file of the 18-bit format is refused by name: two cards' by its version, one
     /// card's by compression 4's version on a compression 3 file. Compression 4's is taken.
     #[test]
