@@ -796,7 +796,7 @@ fn two_leaf_fixture_checks_bindings_and_files() {
     each_leaf_refuses_groups_committed_under_another_label();
     a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check();
     the_join_refuses_leaves_over_bases_of_other_labels();
-    a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other();
+    a_base_labelled_by_class_and_one_labelled_by_owner_are_not_read_as_each_other();
     a_malformed_leaf_proof_is_an_error_not_a_panic();
     a_join_with_either_format_pin_changed_is_refused();
     a_join_derived_with_the_greedy_lean_tail_is_refused();
@@ -1878,10 +1878,12 @@ fn every_leaf_and_the_join_are_bound_to_their_own_statement() {
     assert_ne!(other.join, bounds.join);
 }
 
-/// ★ Each group's commit-time label comes from the map alone: its leaf and
-/// its index among that leaf's groups. One leaf's labels are its group
-/// indices; a plan with no range map labels every group by its index,
-/// whatever partition cuts its leaves. No two groups of a map share a label.
+/// ★ Each group's commit-time label under a range map comes from the map alone:
+/// its leaf and its index among that leaf's groups. No two groups of a map
+/// share a label. A plan with no range map labels every group by its slot
+/// class and its rank in it, whatever partition cuts its leaves; a group no
+/// class admits (a range's groups are cut by owner, not by the slot plan) by
+/// its rank among such groups. Those labels are distinct too.
 fn a_range_plan_labels_each_group_by_its_leaf_and_place_in_it() {
     use stark::multilinear_block::group_label;
     let label = |leaf, local| group_label(leaf, local).unwrap();
@@ -1916,8 +1918,22 @@ fn a_range_plan_labels_each_group_by_its_leaf_and_place_in_it() {
         (0..groups).any(|g| f.plan.commit_label(g) != g),
         "leaf 1's groups are labelled off their places"
     );
+    use crate::block_whir::slot_plan::{class_label, frame_classes};
     let one = plan_for(&f.elf, &f.base, None);
-    assert!((0..groups).all(|g| one.commit_label(g) == g));
+    let opts = crate::lfm::proof::block_base_options_under(&BlockFormat::DEFAULT.zf);
+    let frame =
+        crate::block_whir::block_frame(f.base.statement(), &f.elf, &opts, &BlockFormat::DEFAULT)
+            .expect("the fixture's frame");
+    let classes = frame_classes(&frame);
+    assert_eq!(classes.len(), groups);
+    for (g, class) in classes.iter().enumerate() {
+        let rank = classes[..g].iter().filter(|c| *c == class).count();
+        let label = class.map_or(Some(rank), |class| class_label(class, rank));
+        assert_eq!(Some(one.commit_label(g)), label, "group {g}, {class:?}");
+    }
+    let distinct: std::collections::BTreeSet<_> =
+        (0..groups).map(|g| one.commit_label(g)).collect();
+    assert_eq!(distinct.len(), groups, "{classes:?}");
 }
 
 /// The label faults the refusal tests run, each with the leaves that hold a
@@ -1931,8 +1947,8 @@ const LABEL_FAULTS: [(LabelFault, [bool; 2]); 3] = [
 /// The fixture's block with its groups committed under `fault`'s labels by
 /// the one-process range reference: it proves and seals, and its statement
 /// is the fixture's; only the labels its commit-time points were drawn
-/// under are not the map's (`ByPlace`: each group's place, the default
-/// format's labels).
+/// under are not the map's (`ByPlace`: the default block verifier's labels,
+/// each group's slot class and rank).
 fn mislabelled(fault: LabelFault) -> &'static BlockWhirProof {
     static BASES: [OnceLock<BlockWhirProof>; 4] = [
         OnceLock::new(),
@@ -2084,16 +2100,18 @@ fn the_join_refuses_leaves_over_bases_of_other_labels() {
     }
 }
 
-/// ★ The same witness in the same group order, committed under labels by
-/// place (a range proof of the base alone: the default format) and by owner
-/// (range levels): the same statement and the same roots, other answers.
-/// Each is accepted by its own verifier and refused by the other's: the
-/// default block verifier accepts the place-labelled base and refuses the
-/// owner-labelled one; the range leaves run the owner-labelled base (and its
-/// range file verifies) and refuse the place-labelled one at leaf 1, whose
-/// labels differ from its places. Their files are told apart by version
+/// ★ The same witness in the same group order, committed under the block
+/// verifier's labels (a range proof of the base alone: the default format, each
+/// group by its slot class and rank) and by owner (range levels): the same
+/// statement and the same roots, other answers. Each is accepted by its own
+/// verifier and refused by the other's: the default block verifier accepts the
+/// class-labelled base and refuses the owner-labelled one; the range leaves run
+/// the owner-labelled base (and its range file verifies) and refuse the
+/// class-labelled one at both leaves: a class label is at least 2^24 and below
+/// 2^32, a leaf's is below the 1,024 groups of a block (leaf 0) or at least
+/// 2^32. Their files are told apart by version
 /// (`range_and_default_readers_refuse_other_versions_before_derivation`).
-fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other() {
+fn a_base_labelled_by_class_and_one_labelled_by_owner_are_not_read_as_each_other() {
     let f = fixture();
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
@@ -2108,17 +2126,18 @@ fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other
         .map_err(|e| format!("error: {e}"))?
         .map_err(|refusal| format!("refused: {refusal:?}"))
     };
-    let by_place = mislabelled(LabelFault::ByPlace);
-    assert_eq!(by_place.groups, f.base.groups, "the same group order");
-    assert_eq!(by_place.proof.roots, f.base.proof.roots, "the same witness");
-    assert_ne!(by_place.commit_ood, f.base.commit_ood, "other points");
-    // By place: its own verifier accepts, the range leaves refuse.
-    verdict(by_place).expect("the default verifier reads a base labelled by place");
-    run_leaf(&f.plan, by_place, 0).expect("leaf 0's labels are its places");
-    assert!(
-        run_leaf(&f.plan, by_place, 1).is_err(),
-        "leaf 1 refuses groups labelled by place"
-    );
+    let by_class = mislabelled(LabelFault::ByPlace);
+    assert_eq!(by_class.groups, f.base.groups, "the same group order");
+    assert_eq!(by_class.proof.roots, f.base.proof.roots, "the same witness");
+    assert_ne!(by_class.commit_ood, f.base.commit_ood, "other points");
+    // By class: its own verifier accepts, the range leaves refuse.
+    verdict(by_class).expect("the default verifier reads a base labelled by class");
+    for leaf in 0..2 {
+        assert!(
+            run_leaf(&f.plan, by_class, leaf).is_err(),
+            "leaf {leaf} refuses groups labelled by class"
+        );
+    }
     // By owner: the range leaves and file accept, the default verifier refuses.
     for leaf in 0..2 {
         run_leaf(&f.plan, &f.base, leaf).expect("the range leaves read labels by owner");
@@ -2203,7 +2222,7 @@ fn ecrec_base_verdict(
     base_verdicts(&elf, &base, &format, checks)
 }
 
-/// A base labelled by place (the default format's labels), checked by the
+/// A base under the default block verifier's labels, checked by the
 /// default block verifier with each of `checks`: a refusal's reason, or an
 /// error before the checks.
 fn base_verdicts(
