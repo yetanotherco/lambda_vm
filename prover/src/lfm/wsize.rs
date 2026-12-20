@@ -134,6 +134,7 @@ pub(crate) fn report(a: &WlfmArtifacts, proof: &WlfmProof) -> Result<(), String>
     let mut want: Vec<(usize, usize)> = super::wire::wsize_trees(&body.shape)?
         .into_iter()
         .map(|(_, depth, queries, n)| (depth, queries * n))
+        .filter(|&(_, queries)| queries != 0)
         .collect();
     let mut got: Vec<(usize, usize)> = order.iter().map(|t| (trees[t][0].depth, trees[t].len())).collect();
     let (mut front, mut content) = (0, 0);
