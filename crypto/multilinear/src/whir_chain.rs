@@ -4848,7 +4848,9 @@ where
                     // A fixed prefix under the frontier whose round 0 is the last: no format has
                     // one, and the check below reads paths.
                     RoundOpenings::BaseGrouped(_) if nodes.is_some() => {
-                        return Err(Error::FrontierShape("a grouped round 0 that ends the chain"));
+                        return Err(Error::FrontierShape(
+                            "a grouped round 0 that ends the chain",
+                        ));
                     }
                     RoundOpenings::BaseGrouped(openings) => {
                         whir_round::verify_grouped::<F, E, T>(
