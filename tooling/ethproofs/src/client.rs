@@ -9,6 +9,8 @@ use serde_json::Value;
 
 /// The time for all attempts of one post, retries and their checks included.
 pub const POST_BUDGET: Duration = Duration::from_secs(60);
+/// The attempts of a post that others may be waiting behind.
+pub const QUICK_ATTEMPTS: u32 = 3;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
@@ -183,7 +185,7 @@ impl Http {
             agent: agent(CONNECT_TIMEOUT),
             base_url: base_url.trim_end_matches('/').to_owned(),
             api_key,
-            attempts: 3,
+            attempts: QUICK_ATTEMPTS,
             backoff: Duration::from_millis(500),
             longest_wait: MAX_RETRY_WAIT,
             attempt_timeout: ATTEMPT_TIMEOUT,
@@ -197,6 +199,14 @@ impl Http {
     pub fn until_the_budget(mut self) -> Self {
         self.attempts = u32::MAX;
         self
+    }
+
+    /// True while a 429 that any clone received asks to wait.
+    fn is_paused(&self) -> bool {
+        self.paused_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|until| until > Instant::now())
     }
 
     /// Waits out a 429 that any clone received. False when that would take
@@ -300,10 +310,17 @@ impl Sink for Http {
         let mut wait = self.backoff;
         let mut last = String::new();
         for attempt in 1..=self.attempts {
-            if !self.wait_for_the_pause(deadline) {
-                return Err(format!("POST {path}: retry deadline reached (HTTP 429)"));
+            loop {
+                if !self.wait_for_the_pause(deadline) {
+                    return Err(format!("POST {path}: retry deadline reached (HTTP 429)"));
+                }
+                before_send()?;
+                // The check takes time: another sink may have met a 429
+                // meanwhile. After that wait, the check is stale.
+                if !self.is_paused() {
+                    break;
+                }
             }
-            before_send()?;
             // Read after the check, which may itself take time.
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -503,5 +520,33 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         assert!(seen[1] - seen[0] >= Duration::from_secs(1));
+    }
+
+    /// A 429 that another sink receives while this one runs its check holds
+    /// the send back, and the check runs again after the wait.
+    #[test]
+    fn a_429_during_the_check_holds_the_send_back() {
+        let (url, seen) = outage(200, Duration::ZERO);
+        let mut http = Http::new(&url, "key".into()).unwrap();
+        let other = http.clone();
+        let start = Instant::now();
+        let mut checks = 0;
+        http.post_checked(
+            "/proofs/proved",
+            &Value::Null,
+            &mut || {
+                checks += 1;
+                if checks == 1 {
+                    other.pause(Duration::from_millis(300));
+                }
+                Ok(())
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(checks, 2);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0] - start >= Duration::from_millis(300));
     }
 }
