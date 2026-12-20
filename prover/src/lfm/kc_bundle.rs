@@ -1681,6 +1681,8 @@ mod tests {
             pairs(&[
                 ("lfm/lean_plan.rs", "compare_key_rows"),
                 ("lfm/levels.rs", "keyed_shape"),
+                // A test-only harness, held to no pin below.
+                ("lfm/sched2_fpwexp.rs", "hybrid"),
             ])
         );
         assert_eq!(
@@ -1690,13 +1692,21 @@ mod tests {
                 ("lfm/levels.rs", "level1_shape"),
             ])
         );
-        // The diagnostic's walk passes no pin.
-        let lp = std::fs::read_to_string(root.join("lfm/lean_plan.rs")).unwrap();
-        let at = lp.find(concat!("level1_schedule", "(")).unwrap();
-        assert!(
-            lp[at..at + lp[at..].find(')').unwrap()].ends_with(", None"),
-            "the lean_plan walk must pass no K / C pin"
-        );
+        // The two diagnostics' walks pass no pin, at every call.
+        for f in ["lfm/lean_plan.rs", "lfm/sched2_fpwexp.rs"] {
+            let text = std::fs::read_to_string(root.join(f)).unwrap();
+            let calls: Vec<usize> = text
+                .match_indices(concat!("level1_schedule", "("))
+                .map(|(at, _)| at)
+                .collect();
+            assert!(!calls.is_empty(), "{f}");
+            for at in calls {
+                assert!(
+                    text[at..at + text[at..].find(')').unwrap()].ends_with(", None"),
+                    "the walk of {f} must pass no K / C pin"
+                );
+            }
+        }
         for v in [concat!("Self", "::Replay("), concat!("Self", "::Shadow(")] {
             let made = sites(v, concat!("fn ", "x"));
             assert!(!made.is_empty());
