@@ -136,7 +136,8 @@ pub(crate) struct KcRecord {
     pub(crate) stream: [u8; 32],
     pub(crate) addrs: u64,
     pub(crate) outputs: Vec<(u64, u64)>,
-    /// Every literal lane's constant part, in capture order (a lane with no derived part is this).
+    /// Every literal lane's constant part, in capture order (a lane with no derived part is this); 0
+    /// for a derived lane, which is [`Derived::k`] and its places, never this.
     pub(crate) consts: Vec<u64>,
     /// The derived lanes, by slot, strictly increasing.
     pub(crate) derived: Vec<Derived>,
@@ -805,11 +806,17 @@ impl GenRec {
                 });
             }
         }
+        // A derived lane's value is this group's own: kept, the record's bytes, which the key pins,
+        // would follow the group that happened to come first.
+        let mut consts = f.cap.to_vec();
+        for d in &derived {
+            consts[d.slot as usize] = 0;
+        }
         let rec = KcRecord {
             stream: f.stream,
             addrs: f.addrs,
             outputs: f.outputs.to_vec(),
-            consts: f.cap.to_vec(),
+            consts,
             derived,
         };
         // The record reproduces the group it came from.
@@ -1325,6 +1332,23 @@ mod tests {
         }
         let (cap2, lanes2) = group(1, 1, 5, 6);
         assert_eq!(rec.lanes_of(1, 1, &lanes2).unwrap(), cap2, "out of sample");
+        // Whichever group of the key comes first, the record is the same bytes.
+        let (mut marked1, mut hi1) = (cap1.clone(), cap1.clone());
+        (marked1[2], hi1[2]) = (aff_marker(id(1), 0), aff_marker_hi(id(1), 0));
+        let other = GenRec::derive(FirstGroup {
+            stream: [1; 32],
+            addrs: 9,
+            outputs: &none,
+            cap: &cap1,
+            label: 7,
+            fork: 4,
+            lanes: &lanes1,
+            places: places.clone(),
+            marked: &marked1,
+            marked_hi: &hi1,
+            undeclared: 0,
+        });
+        assert_eq!(other.finish().expect("a record").encode(), rec.encode());
         // A lane that moves to no source's marker.
         let mut wrong = marked.clone();
         wrong[0] = 7;
