@@ -8,7 +8,7 @@ use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
 use super::{super::*, Owned, Plan, range};
 use crate::lfm::{
     block_node::BlockLayout,
-    cluster_levels::{self, BuiltJoin, LeafArena, LeafMap, LeafPrebuild},
+    cluster_levels::{self, BuiltJoin, LeafArena, LeafInput, LeafMap, LeafPrebuild},
     last_level::{LastLevel, ProofCompression},
     levels::level_rounds,
     merkle_cap::CapMux,
@@ -2207,7 +2207,8 @@ fn range_leaf_inputs(
             return Ok((plan, leaf, pre, LeafArena::Whole(vec![arena])));
         }
         let (pre, arena) =
-            cluster_levels::prepare_range_leaf(&plan, leaf, clock, pieces).map_err(fail)?;
+            cluster_levels::prepare_range_leaf(&plan, leaf, clock, LeafInput::Pieces(pieces))
+                .map_err(fail)?;
         clock.mark("leaf-arena-done");
         Ok((plan, leaf, pre, arena))
     };

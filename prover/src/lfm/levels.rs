@@ -4093,6 +4093,31 @@ pub(super) fn stream_level_over_arenas_filled_by<'p>(
     Ok((filled, times))
 }
 
+/// [`stream_level_over_arenas_filled_by`] over whole arenas: `program` executed as it is, its
+/// records gathered by the page order of `fill_program` (the same program paged) and its traces
+/// filled from that program.
+pub(super) fn execute_level_filled_by<'p>(
+    program: &LfmProgram,
+    fill_program: impl FnOnce() -> Result<&'p LfmProgram, String>,
+    arenas: &[Vec<LfmWord>],
+    hasher: super::HasherKind,
+) -> Result<super::proof::LfmFilled, String> {
+    let t = std::time::Instant::now();
+    #[allow(unused_mut)]
+    let mut execution = super::executor::execute(program, arenas)
+        .map_err(|e| format!("the program does not execute: {e:?}"))?;
+    let fill_program = fill_program()?;
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    super::designb_host::page_records(&mut execution.records, fill_program.page.as_ref())?;
+    Ok(super::proof::lfm_fill_executed_holding(
+        fill_program,
+        execution,
+        hasher,
+        t.elapsed().as_secs_f64(),
+        super::wlfm::chip_records(),
+    ))
+}
+
 pub fn child_of(plan: &WhirBlockPlan, level: &Level) -> WlfmChild {
     child_of_build(plan, &level.build, 1)
 }

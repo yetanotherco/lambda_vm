@@ -129,6 +129,7 @@ fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
         .into_iter()
         .enumerate()
         .map(|(i, word)| Ok((i, vec![word])));
+    let pieces = LeafInput::Pieces(pieces);
     let fallback = fill_range_leaf(&level.program, &marks, Clock::reference(), pieces).unwrap();
     assert!(matches!(fallback, LeafArena::Whole(_)));
     let proof = fallback.prove(&level, Clock::default()).unwrap();
@@ -199,7 +200,7 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
         let mut retired = bytes.clone();
         retired[8] = super::CLUSTER_COMPRESSION_FILE_VERSION - 1;
         let error = BlockLevelsFile::from_range_published(&retired[..10], None).unwrap_err();
-        assert!(error.contains("0x82"), "{error}");
+        assert!(error.contains(&format!("{:#04x}", retired[8])), "{error}");
         let mut unknown = bytes.clone();
         unknown[9] = 6;
         let error = BlockLevelsFile::from_range_published(&unknown[..10], None).unwrap_err();
