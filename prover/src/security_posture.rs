@@ -605,8 +605,8 @@ mod tests {
             assert!(whir_grind_bits(g) <= g);
         }
     }
-    /// Generates (`prove`) or checks (`verify`) the shipped version-9 fixture
-    /// (`lfm/testdata/basic-program-levels-v9.wproof`) at test security, from
+    /// Generates (`prove`) or checks (`verify`) the shipped version-14 fixture
+    /// (`lfm/testdata/basic-program-levels-v14.wproof`) at test security, from
     /// the ELF kept beside it, which the proof binds. Run with
     /// `LAMBDA_VM_TEST_WRAP_FIXTURE=<path> LAMBDA_VM_TEST_WRAP_FIXTURE_ACTION=prove`,
     /// `DEFAULT_BLOCK_CHILD=1` (block proving runs in a test subprocess
@@ -658,10 +658,10 @@ mod tests {
         use sha2::{Digest, Sha256};
 
         let elf = include_bytes!("lfm/testdata/basic-program.elf");
-        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v9.wproof");
+        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v14.wproof");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "375a6144145edfb3dd27afb3e24d21d0f1374908a028f9c8fc5b52c5025d0839"
+            "b6a6c43faef634456742e58df0fec05cc02e0ff1a936da8ef38ea30babe29b18"
         );
         let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::DEFAULT))
             .expect("read the default test-security fixture");
@@ -705,101 +705,58 @@ mod tests {
         );
     }
 
+    /// The shipped one-card fixture, its ELF and where its first Merkle path with siblings starts
+    /// (the honest file verified first).
     #[cfg(all(feature = "parallel", feature = "test-security"))]
-    fn published_fixture() -> (&'static [u8], crate::lfm::levels_file::BlockLevelsFile) {
-        use crate::lfm::{last_level::ProofCompression, levels_file::BlockLevelsFile};
+    fn published_fixture() -> (&'static [u8], crate::lfm::file_tamper_tests::Parts, usize) {
         let elf = include_bytes!("lfm/testdata/basic-program.elf");
-        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v9.wproof");
-        let (_, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::One))
-            .expect("the shipped profile-1 file");
-        (elf, file)
+        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v14.wproof");
+        let parts = crate::lfm::file_tamper_tests::Parts::of(bytes, false);
+        let path = parts.control(elf, Default::default());
+        (elf, parts, path)
+    }
+
+    /// `tamper` refused by its own check on the fixture.
+    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    fn refused(elf: &[u8], tamper: crate::lfm::file_tamper_tests::Tamper) {
+        let why = match tamper.file.verify(elf, Default::default()) {
+            Ok(()) => panic!("{}: ACCEPTED", tamper.name),
+            Err(why) => why,
+        };
+        let check = tamper.check.expect("a rule refuses it");
+        assert!(why.contains(check), "{}: {why}", tamper.name);
+        println!("TAMPER {}: refused by {why}", tamper.name);
     }
 
     #[cfg(all(feature = "parallel", feature = "test-security"))]
     #[test]
     fn v5_refuses_a_changed_level_one_point() {
-        use crate::lfm::last_level::{
-            LAST_FILE_HEADER, ProofCompression, put_group_point_sets, take_group_point_sets,
-        };
-        use crate::tables::types::FEE;
-
-        let (elf, mut file) = published_fixture();
-        let (mut points, body) = take_group_point_sets(&file.last_level[LAST_FILE_HEADER..], 1, 1)
-            .expect("profile 1 carries one point set");
-        points[0][0][0] += FEE::one();
-        let mut edited = file.last_level[..LAST_FILE_HEADER].to_vec();
-        put_group_point_sets(&mut edited, &points).unwrap();
-        edited.extend_from_slice(body);
-        file.last_level = edited;
-        let err = file
-            .verify_compression(elf, ProofCompression::One)
-            .unwrap_err();
-        assert!(err.contains("the last level does not verify"), "{err}");
+        let (elf, parts, _) = published_fixture();
+        refused(elf, crate::lfm::file_tamper_tests::changed_point(&parts, 0));
     }
 
     #[cfg(all(feature = "parallel", feature = "test-security"))]
     #[test]
     fn v5_refuses_a_duplicated_or_dropped_point_set() {
-        use crate::lfm::last_level::{
-            LAST_FILE_HEADER, ProofCompression, put_group_point_sets, take_group_point_sets,
-        };
-
-        let (elf, mut file) = published_fixture();
-        let (mut points, body) = take_group_point_sets(&file.last_level[LAST_FILE_HEADER..], 1, 1)
-            .expect("profile 1 carries one point set");
-        points.push(points[0].clone());
-        let mut edited = file.last_level[..LAST_FILE_HEADER].to_vec();
-        put_group_point_sets(&mut edited, &points).unwrap();
-        edited.extend_from_slice(body);
-        file.last_level = edited;
-        let err = file
-            .verify_compression(elf, ProofCompression::One)
-            .unwrap_err();
-        assert!(
-            err.contains("the chain has 1 digested levels, file carries 2"),
-            "{err}"
-        );
-
+        use crate::lfm::file_tamper_tests::{dropped_set, duplicated_set};
+        let (elf, parts, _) = published_fixture();
+        assert_eq!(parts.points.len(), 1, "profile 1 carries one point set");
+        let twice = "the chain has 1 digested levels, file carries 2";
+        refused(elf, duplicated_set(&parts, twice));
         // The one point set dropped: the reader needs at least one.
-        let (_, mut file) = published_fixture();
-        let (_, body) = take_group_point_sets(&file.last_level[LAST_FILE_HEADER..], 1, 1)
-            .expect("profile 1 carries one point set");
-        let mut edited = file.last_level[..LAST_FILE_HEADER].to_vec();
-        put_group_point_sets(&mut edited, &[]).unwrap();
-        edited.extend_from_slice(body);
-        file.last_level = edited;
-        let err = file
-            .verify_compression(elf, ProofCompression::One)
-            .unwrap_err();
-        assert!(
-            err.contains("file carries 0 group-point sets, expected at least 1"),
-            "{err}"
-        );
+        let none = "file carries 0 group-point sets, expected at least 1";
+        refused(elf, dropped_set(&parts, none));
     }
 
     #[cfg(all(feature = "parallel", feature = "test-security"))]
     #[test]
     fn v5_binds_the_proof_to_the_compression_parameters() {
-        use crate::lfm::{
-            last_level::{LAST_FILE_VERSION_COMPRESSION, ProofCompression, compression_file_parts},
-            levels_file::BlockLevelsFile,
-        };
+        use crate::lfm::last_level::ProofCompression;
 
-        let (elf, file) = published_fixture();
-        for level in [
-            ProofCompression::Two,
-            ProofCompression::Three,
-            ProofCompression::Four,
-            ProofCompression::Five,
-        ] {
-            let mut relabelled = file.clone();
-            relabelled.last_level[5] = level.code();
-            let bytes = relabelled.to_published_bytes(level).unwrap();
-            let (actual, relabelled) =
-                BlockLevelsFile::from_published(&bytes, Some(level)).unwrap();
-            compression_file_parts(&relabelled.last_level, level, LAST_FILE_VERSION_COMPRESSION)
-                .expect("both headers carry the expected profile");
-            let verdict = relabelled.verify_compression(elf, actual);
+        let (elf, parts, _) = published_fixture();
+        for tamper in crate::lfm::file_tamper_tests::relabelled(&parts, "") {
+            let level = tamper.file.level;
+            let verdict = tamper.file.verify(elf, Default::default());
             if level == ProofCompression::Two {
                 verdict
                     .expect("this fixture fits the same two-level layout under profiles 1 and 2");
@@ -817,51 +774,16 @@ mod tests {
     #[cfg(all(feature = "parallel", feature = "test-security"))]
     #[test]
     fn v5_refuses_a_tampered_merkle_path() {
-        use crate::lfm::{last_level::ProofCompression, wire::take_first_tight_path_offset};
-
-        let (elf, mut file) = published_fixture();
-        take_first_tight_path_offset();
-        file.verify_compression(elf, ProofCompression::One)
-            .expect("control proof");
-        let path = take_first_tight_path_offset().expect("a tight path with siblings");
-        let (body_len, _) = file.tight_body_sizes().unwrap();
-        let offset = file.last_level.len() - body_len + path;
-        assert_eq!(
-            file.last_level[offset] & 1,
-            0,
-            "the first sibling is a literal"
-        );
-        file.last_level[offset] |= 1;
-        let err = file
-            .verify_compression(elf, ProofCompression::One)
-            .unwrap_err();
-        assert!(
-            err.contains("reference to sibling") || err.contains("varint"),
-            "{err}"
-        );
+        use crate::lfm::file_tamper_tests::{changed_sibling, sibling_made_a_reference};
+        let (elf, parts, path) = published_fixture();
+        refused(elf, changed_sibling(&parts, path));
+        refused(elf, sibling_made_a_reference(&parts, path));
     }
 
     #[cfg(all(feature = "parallel", feature = "test-security"))]
     #[test]
     fn range_83_refuses_a_v5_proof_with_an_empty_map() {
-        use crate::lfm::{
-            last_level::{CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_HEADER, ProofCompression},
-            levels_file::BlockLevelsFile,
-        };
-
-        let (elf, mut file) = published_fixture();
-        file.last_level[4] = CLUSTER_COMPRESSION_FILE_VERSION;
-        file.last_level.insert(LAST_FILE_HEADER, 0);
-        let level = ProofCompression::One;
-        let bytes = BlockLevelsFile::write_published(
-            &file.statement,
-            &file.last_level,
-            level,
-            CLUSTER_COMPRESSION_FILE_VERSION,
-        )
-        .unwrap();
-        let (_, range) = BlockLevelsFile::from_range_published(&bytes, Some(level)).unwrap();
-        let err = range.verify_range_compression(elf, level).unwrap_err();
-        assert!(err.contains("nonempty leaf map"), "{err}");
+        let (elf, parts, _) = published_fixture();
+        refused(elf, crate::lfm::file_tamper_tests::empty_map(&parts));
     }
 }

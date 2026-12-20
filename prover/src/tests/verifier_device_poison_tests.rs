@@ -67,7 +67,7 @@ fn every_default_verifier_runs_with_the_device_poisoned() {
 
     // The levels file `cli verify` reads, and the 0x85 range file.
     let elf = include_bytes!("../lfm/testdata/basic-program.elf");
-    let bytes = include_bytes!("../lfm/testdata/basic-program-levels-v9.wproof");
+    let bytes = include_bytes!("../lfm/testdata/basic-program-levels-v14.wproof");
     let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::DEFAULT))
         .expect("the levels fixture reads");
     poisoned("the levels verifier", || {

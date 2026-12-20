@@ -2030,8 +2030,14 @@ mod committed_tests {
     }
 
     // This exercises actual Closing commitments and the join in the audit. A synthetic
-    // stored identity would leave the release derivation untested.
+    // stored identity would leave the release derivation untested. Production only: the leaf
+    // takes a chain of route 2's envelope, which is the production chain's (`test-security` has
+    // other caps, and the honest entry is refused before the altered cut is reached).
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "route 2's envelope is the production chain's; run by the production-posture list"
+    )]
     fn route2_giant_entry_rederives_and_refuses_an_altered_cut() -> Result<(), String> {
         use crate::block_whir::BlockFormat;
         use crate::lfm::{
@@ -2058,6 +2064,7 @@ mod committed_tests {
         assert!(authenticate_entry(&catalog.root, &altered, &catalog.paths[0]).is_err());
         let err =
             load_entry(&altered, elf, &format, COMPRESSION).expect_err("an altered cut is refused");
+        println!("ALTERED CUT [0, 1, 3] -> [0, 2, 3]: refused by {err}");
         assert!(err.contains(MISMATCH), "{err}");
         Ok(())
     }
