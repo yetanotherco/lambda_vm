@@ -3905,7 +3905,8 @@ pub(crate) fn schedule_entries(
     let t = Instant::now();
     let v2 = match units_with {
         Some((rom, facts, cache)) if missing.is_empty() => {
-            let mut v = units::v2_of(&parts, rom, facts, cache)?;
+            let paged = !(super::L1_ORDER_VERSION == 3 && of == PartsOf::Closed);
+            let mut v = units::v2_of(&parts, rom, facts, cache, paged)?;
             v.parts = Some(parts);
             Some(v)
         }

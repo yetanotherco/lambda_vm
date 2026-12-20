@@ -40,8 +40,10 @@ pub(crate) struct Prep {
     /// Per recipe run: its first leaf inside its body run, its first literal lane, lanes a leaf.
     rinfo: Vec<(u32, usize, u32)>,
     pub(crate) rows: [u64; NUM_CHIPS],
-    /// Per chip: the body runs' pages, offsets inside the unit.
-    pages: Vec<Vec<Page>>,
+    /// The body runs as layout items, and per chip their pages (offsets inside the unit), made
+    /// when a unit is paged (layout v3 pages by its own items).
+    items: Vec<Item>,
+    pages: std::sync::OnceLock<Vec<Vec<Page>>>,
     n_carried: usize,
     n_answers: usize,
     n_slots: usize,
@@ -159,14 +161,12 @@ impl Prep {
                 }
             })
             .collect();
-        let pages = (0..NUM_CHIPS)
-            .map(|c| layout_items_chip(&items, c))
-            .collect();
         Ok(Prep {
             bruns,
             rinfo,
             rows,
-            pages,
+            items,
+            pages: std::sync::OnceLock::new(),
             n_carried,
             n_answers,
             n_slots: slot,
@@ -177,6 +177,15 @@ impl Prep {
             leaves,
             prem: PremPlan::of(rec, facts)?,
         })
+    }
+
+    /// Chip `c`'s inner pages.
+    fn pages_of(&self, c: usize) -> &[Page] {
+        &self.pages.get_or_init(|| {
+            (0..NUM_CHIPS)
+                .map(|c| layout_items_chip(&self.items, c))
+                .collect()
+        })[c]
     }
 }
 
@@ -597,7 +606,7 @@ fn range_sums(mid: &[FEE], a: u64, b: u64) -> (FEE, FEE) {
 /// The inner pages of `p`'s piece `(start, d)` of chip `c`, each with its place in the piece (a
 /// piece that is a part of one inner page, a page halved at a table edge, takes that part).
 fn subs_of(p: &Prep, c: usize, start: u64, d: usize) -> Result<Vec<(Page, u64)>, String> {
-    let pages = &p.pages[c];
+    let pages = p.pages_of(c);
     let end = start + (1u64 << d);
     let size = |q: &Page| 1u64 << (q.k + q.d);
     let mut subs: Vec<(Page, u64)> = Vec::new();
@@ -1036,12 +1045,15 @@ pub(crate) type PrepCache = Mutex<HashMap<usize, (Arc<GroupRec>, Arc<Prep>)>>;
 
 /// [`V2`] of a walk: no group's leaves expanded. `cache` holds the structure of each record a
 /// group took from the release macros (a captured group: its record is the memo's, shared by
-/// every instance); an emitted group's record is its own and is not cached.
+/// every instance); an emitted group's record is its own and is not cached. `paged`: level 1 is
+/// paged by the units (order 2), whose evaluation reads each unit's interface; layout v3 reads
+/// none.
 pub(crate) fn v2_of(
     parts: &WalkParts,
     rom: &RomMap,
     facts: &FactsMap,
     cache: &PrepCache,
+    paged: bool,
 ) -> Result<V2, String> {
     let preps: Vec<Arc<Prep>> = parts
         .groups
@@ -1058,8 +1070,7 @@ pub(crate) fn v2_of(
             Ok(p)
         })
         .collect::<Result<_, String>>()?;
-    let ifaces: Vec<Iface> = parts
-        .groups
+    let ifaces: Vec<Iface> = parts.groups[..if paged { preps.len() } else { 0 }]
         .par_iter()
         .zip(&preps)
         .map(|(g, p)| Iface::of(g, p, parts.front_end))
@@ -1419,7 +1430,7 @@ mod tests {
                     let lay1_ms = t.elapsed().as_secs_f64() * 1e3;
                     // Version 2: units, the layout, the unit evaluation.
                     let t = Instant::now();
-                    let v = v2_of(&parts, &romv, &facts, &cache).expect("v2");
+                    let v = v2_of(&parts, &romv, &facts, &cache, true).expect("v2");
                     let units_ms = t.elapsed().as_secs_f64() * 1e3;
                     let t = Instant::now();
                     let pages2: Vec<Vec<Page>> = (0..NUM_CHIPS)
@@ -1709,7 +1720,7 @@ mod tests {
         let k = key2();
         let parts = walk(rec, f, carried);
         let cache: PrepCache = Mutex::new(HashMap::new());
-        let mut v = v2_of(&parts, &k.rom, &k.facts, &cache)?;
+        let mut v = v2_of(&parts, &k.rom, &k.facts, &cache, true)?;
         v.parts = Some(parts);
         check_premises_v2(&k, &v)
     }
@@ -1801,7 +1812,7 @@ mod tests {
                     }
                     let want = check_premises_leaves(&k, &LeafSchedule::of(per)).is_ok();
                     let cache: PrepCache = Mutex::new(HashMap::new());
-                    let got = v2_of(&parts, &k.rom, &k.facts, &cache).and_then(|mut v| {
+                    let got = v2_of(&parts, &k.rom, &k.facts, &cache, true).and_then(|mut v| {
                         v.parts = Some(parts);
                         check_premises_v2(&k, &v)
                     });

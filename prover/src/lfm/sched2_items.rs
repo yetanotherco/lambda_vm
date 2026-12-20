@@ -153,6 +153,16 @@ pub(crate) struct TSums {
     pub(crate) pairs: Vec<(u32, u32, FEE)>,
 }
 
+/// The sums of a (lane x `w` + column) map, by lane then column.
+fn by_lane(m: IdMap<u64, FEE>, w: usize) -> Vec<(u32, u32, FEE)> {
+    let mut v: Vec<(u64, FEE)> = m.into_iter().collect();
+    v.sort_unstable_by_key(|p| p.0);
+    let w = w as u64;
+    v.into_iter()
+        .map(|(k, x)| ((k / w) as u32, (k % w) as u32, x))
+        .collect()
+}
+
 /// Template `t`'s piece (`start`, `d`) of chip `c` at `eqd` (the low `d` coordinates' eq table).
 pub(crate) fn tmpl_sums(
     t: &Tmpl,
@@ -164,7 +174,8 @@ pub(crate) fn tmpl_sums(
     w: usize,
 ) -> TSums {
     let mut s0 = vec![FEE::zero(); w];
-    let mut pairs: HashMap<(u32, u32), FEE> = HashMap::new();
+    // (lane, column) as one dense number.
+    let mut pairs: IdMap<u64, FEE> = IdMap::default();
     let end = start + (1usize << d);
     // The leaf holding `start`.
     let mut l = t.first.partition_point(|f| (f[c] as usize) <= start) - 1;
@@ -185,7 +196,7 @@ pub(crate) fn tmpl_sums(
                 if wd != NONE {
                     let li = wo + wd as usize;
                     *pairs
-                        .entry((t.lane[li], col as u32))
+                        .entry(u64::from(t.lane[li]) * w as u64 + col as u64)
                         .or_insert_with(FEE::zero) += *e;
                     let off = t.cst_off[li];
                     if off != 0 {
@@ -201,8 +212,7 @@ pub(crate) fn tmpl_sums(
         }
         l += 1;
     }
-    let mut pairs: Vec<(u32, u32, FEE)> = pairs.into_iter().map(|((a, b), v)| (a, b, v)).collect();
-    pairs.sort_by_key(|p| (p.0, p.1));
+    let pairs = by_lane(pairs, w);
     TSums { s0, pairs }
 }
 
@@ -282,16 +292,17 @@ pub(crate) fn eval_rel(
             let red = &reds[*ti];
             let mut s0 = ts.s0;
             let mut d0 = vec![FEE::zero(); w];
-            let mut rp: HashMap<(u32, u32), FEE> = HashMap::new();
+            let mut rp: IdMap<u64, FEE> = IdMap::default();
+            let at = |x: u32, col: u32| u64::from(x) * w as u64 + u64::from(col);
             let mut dp = Vec::new();
             for (l, col, coef) in ts.pairs {
                 match red.map[l as usize] {
                     RL::Const(v) => s0[col as usize] += &FE::from(v) * &coef,
                     RL::Rel(a, k) => {
                         s0[col as usize] += &fe_i64(k) * &coef;
-                        *rp.entry((a, col)).or_insert_with(FEE::zero) += coef;
+                        *rp.entry(at(a, col)).or_insert_with(FEE::zero) += coef;
                     }
-                    RL::Expl(x) => *rp.entry((x, col)).or_insert_with(FEE::zero) += coef,
+                    RL::Expl(x) => *rp.entry(at(x, col)).or_insert_with(FEE::zero) += coef,
                 }
                 if red.dfold {
                     d0[col as usize] += &fe_i64(red.delta[l as usize]) * &coef;
@@ -299,10 +310,7 @@ pub(crate) fn eval_rel(
                     dp.push((l, col, coef));
                 }
             }
-            let mut rp: Vec<(u32, u32, FEE)> =
-                rp.into_iter().map(|((a, b), v)| (a, b, v)).collect();
-            rp.sort_by_key(|p| (p.0, p.1));
-            (s0, d0, rp, dp)
+            (s0, d0, by_lane(rp, w), dp)
         })
         .collect();
     ph[1] += t1.elapsed().as_nanos() as f64;
@@ -714,7 +722,7 @@ pub(crate) fn l1_items_v3(
     parts: &[Flat],
     cuts: &[Option<&[V3Call]>],
     closed: &[Option<Arc<super::kcclose::KcClosed>>],
-    direct: &[Option<Vec<super::kcclose::DirectItem>>],
+    mut direct: Vec<Option<Vec<super::kcclose::DirectItem>>>,
     shapes: Option<&super::kcclose::ClosedLib>,
     kinds: Option<&[Vec<u8>]>,
     rom: RowsOf<'_>,
@@ -735,6 +743,7 @@ pub(crate) fn l1_items_v3(
     let mut piece_t: HashMap<[u8; 32], usize> = HashMap::new();
     let mut same_body: HashMap<(Vec<u128>, Vec<u32>), usize> = HashMap::new();
     let mut body_t: HashMap<u128, usize> = HashMap::new();
+    let mut class_t: Vec<Option<usize>> = Vec::new();
     let mut leaf_at = 0usize;
     for (pi, fl) in parts.iter().enumerate() {
         let n = fl.len();
@@ -747,28 +756,44 @@ pub(crate) fn l1_items_v3(
         };
         // The verifier's direct build: the items resolved from the admitted record's recipes
         // (`kcclose::direct_fit`), the group not expanded (`fl` empty).
-        if let (Some(c), Some(Some(d))) = (held, direct.get(pi.wrapping_sub(1))) {
+        if let Some(c) = held
+            && let Some(d) = direct.get_mut(pi - 1).and_then(Option::take)
+        {
             if !fl.bodies.is_empty() || d.len() != c.items.len() {
                 return Err(format!(
                     "layout v3: part {pi}: a direct K / C group with leaves or another item count"
                 ));
             }
             for (it, (lanes, delta, k)) in c.items.iter().zip(d) {
-                let t = tmpl_of(it.bodies(), it.woff(), rom)?;
-                let ti = *same_body
-                    .entry((t.bodies.clone(), t.woff.clone()))
-                    .or_insert_with(|| {
-                        v.tmpls.push(t);
-                        v.tmpls.len() - 1
-                    });
+                // One template a leaf class, its first item's.
+                let known = it.class().and_then(|x| class_t.get(x).copied().flatten());
+                let ti = match known {
+                    Some(ti) => ti,
+                    None => {
+                        let t = tmpl_of(it.bodies(), it.woff(), rom)?;
+                        let ti = *same_body
+                            .entry((t.bodies.clone(), t.woff.clone()))
+                            .or_insert_with(|| {
+                                v.tmpls.push(t);
+                                v.tmpls.len() - 1
+                            });
+                        if let Some(x) = it.class() {
+                            if class_t.len() <= x {
+                                class_t.resize(x + 1, None);
+                            }
+                            class_t[x] = Some(ti);
+                        }
+                        ti
+                    }
+                };
                 v.items.push(It {
                     tmpl: ti,
                     n: it.n,
-                    lanes: lanes.clone(),
-                    delta: delta.clone(),
+                    lanes,
+                    delta,
                     leaf0: leaf_at,
                     per: it.per as usize,
-                    kinds: k.clone(),
+                    kinds: k,
                     red: Vec::new(),
                 });
                 leaf_at += it.per as usize * it.n as usize;
@@ -1125,16 +1150,15 @@ pub(crate) fn verifier_v3(
         .collect();
     let closed_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    let flats = expand_parts_where(parts, workers, &mut Stats::default(), &|i| {
-        direct[i].is_none()
-    });
+    let is_direct: Vec<bool> = direct.iter().map(Option::is_some).collect();
+    let flats = expand_parts_where(parts, workers, &mut Stats::default(), &|i| !is_direct[i]);
     let expand_ms = t.elapsed().as_secs_f64() * 1e3;
     let n = flats.len();
     let mut held = vec![0usize; n];
     let mut kinds: Vec<Vec<u8>> = Vec::with_capacity(n);
     kinds.push(vec![3; flats[0].words.len()]);
     for (gi, (g, fl)) in parts.groups.iter().zip(&flats[1..n - 1]).enumerate() {
-        if direct[gi].is_some() {
+        if is_direct[gi] {
             held[gi + 1] = g.rec.leaves();
             kinds.push(Vec::new());
             continue;
@@ -1199,7 +1223,7 @@ pub(crate) fn verifier_v3(
         &flats,
         &cuts,
         &closed,
-        &direct,
+        direct,
         Some(lib),
         Some(&kinds),
         &rows_of,
@@ -1220,7 +1244,15 @@ pub(crate) fn verifier_v3(
             kinds_all.push(super::pcut::word_kinds(&g.rec));
         }
         kinds_all.push(vec![3; all[n - 1].words.len()]);
-        let w = l1_items_v3(&all, &cuts, &closed, &[], None, Some(&kinds_all), &rows_of)?;
+        let w = l1_items_v3(
+            &all,
+            &cuts,
+            &closed,
+            Vec::new(),
+            None,
+            Some(&kinds_all),
+            &rows_of,
+        )?;
         if let Some(at) = first_item_difference(&w, &v) {
             return Err(format!(
                 "layout v3: the direct items differ from the items of the expanded leaves at \
@@ -1311,7 +1343,7 @@ pub(crate) fn prover_v3_items(
     }
     let rows_of = |b: u128| rows.get(&b).copied();
     let closed = super::kcclose::closed_of(keys)?;
-    let v = l1_items_v3(&parts, &cuts, &closed, &[], None, None, &rows_of)?;
+    let v = l1_items_v3(&parts, &cuts, &closed, Vec::new(), None, None, &rows_of)?;
     eprintln!(
         "PAGED L1 V3 KC: {} K / C groups closed, {} not fitting ({} K / C keys, {} held); {} items",
         v.kc.0,
@@ -1354,7 +1386,7 @@ mod tests {
             _ => None,
         };
         let mut fl = parts(6);
-        let v = l1_items_v3(&fl, &[], &[], &[], None, None, &rows).expect("the items");
+        let v = l1_items_v3(&fl, &[], &[], Vec::new(), None, None, &rows).expect("the items");
         assert_eq!(v.check_expansion(&fl), Ok(7));
         assert_eq!(v.totals().unwrap()[0], 6 + 2);
         fl[0].words[3] += 1;
@@ -1365,7 +1397,7 @@ mod tests {
         let e = v.check_expansion(&fl).unwrap_err();
         assert!(e.contains("another body"), "{e}");
         // A leaf template the rows do not hold is refused, not a panic.
-        let e = l1_items_v3(&fl, &[], &[], &[], None, None, &rows)
+        let e = l1_items_v3(&fl, &[], &[], Vec::new(), None, None, &rows)
             .err()
             .expect("refused");
         assert!(e.contains("is not in the key"), "{e}");
@@ -1388,7 +1420,7 @@ mod tests {
             g.push(9, &[500 + k, 1]);
         }
         fl.insert(1, g);
-        let v = l1_items_v3(&fl, &[None], &[], &[], None, None, &rows).expect("the items");
+        let v = l1_items_v3(&fl, &[None], &[], Vec::new(), None, None, &rows).expect("the items");
         assert_eq!(v.check_expansion(&fl), Ok(11));
         let mut held_parts = fl.clone();
         held_parts[1] = Flat::default();

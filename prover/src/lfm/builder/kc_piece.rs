@@ -21,8 +21,9 @@
 //! these digests, their fresh rows and their release reads (address and word) are equal. A
 //! template is recorded only over a closed pool and names a constant only below the pool's
 //! release end; a replay checks each named constant's word at its address (F2). The builder modes
-//! that change what a body emits are the library's (F3, [`PieceModes`]): a call under other modes,
-//! or inside an admitted K / C body (code rows set), runs its body.
+//! that change what a body emits are the library's (F3, [`PieceModes`]): a call under other modes runs
+//! its body. Inside an admitted body (code rows set, [`LfmBuilder::set_kc_codes`]) the exact key
+//! names the decided rows by their digest, so a template stands only for calls under the same rows.
 //!
 //! Under a library the structural stream digest takes a piece as one item (its key and its ports
 //! named as operands) in place of its body's instructions and marks, on the recording run as on
@@ -199,10 +200,6 @@ pub(crate) struct PieceLib {
     /// Under a pinned release, per template ([`PieceRelease::entries`]) its key id plus one (0: no
     /// call yet); id 0 is every call of a key the release does not hold.
     tid: Vec<u32>,
-    /// Take calls inside a body with its code rows set too (an F / W / P group of the closed
-    /// program): a decided row is the pool's row of its word ([`LfmBuilder::set_kc_codes`] checks
-    /// each), so the body is the pool's. Off: such a call runs its body (F3).
-    pub(crate) codes: bool,
     /// The verifier's walk: a hit whose template has its leaves ([`Template::stamp`]) is stamped:
     /// the builder moved past it, one placeholder row of its own scope in its place.
     pub(crate) stamping: bool,
@@ -248,7 +245,6 @@ impl PieceLib {
             pinned: None,
             ids: Vec::new(),
             tid: Vec::new(),
-            codes: false,
             stamping: false,
             stamps: Vec::new(),
             stamp_ports: Vec::new(),
@@ -318,6 +314,7 @@ impl PieceLib {
         ports: &Ports<LfmBuilder>,
         pool_closed: bool,
         uniform: bool,
+        codes: Option<[u64; 4]>,
     ) -> u64 {
         self.ports.clear();
         self.ports.extend(ports.felts.iter().map(|x| x.0.0));
@@ -364,7 +361,9 @@ impl PieceLib {
             ports.caps.len() as u64,
         ]);
         k.extend(ports.caps.iter().map(|c| c.nodes as u64));
-        k.push(u64::from(pool_closed) | u64::from(uniform) << 1);
+        // The code rows the body's requests take (F3): set or not, and which rows.
+        k.push(u64::from(pool_closed) | u64::from(uniform) << 1 | u64::from(codes.is_some()) << 2);
+        k.extend(codes.into_iter().flatten());
         // The port pattern. The ports as maximal runs of adjacent addresses (each one past its
         // predecessor); when no two runs overlap no address repeats, and the run lengths are the
         // whole pattern (word 0). Else (word 1) each port: the earlier port it repeats, or
@@ -960,15 +959,10 @@ impl LfmBuilder {
         body: impl FnOnce(&mut LfmBuilder, &Ports<LfmBuilder>) -> O,
     ) -> O {
         // A gated builder (whole-group masks) emits its divisions under the presence cell, read
-        // by every body: no template stands for it. Inside an admitted K / C body (code rows set)
-        // a code request reads the body's code rows, not the pool: the body runs (F3).
-        // (A library of F / W / P groups takes such a call: [`PieceLib::codes`].)
-        if self.gate.is_some()
-            || self
-                .pieces
-                .as_ref()
-                .is_none_or(|l| self.kc_codes.is_some() && !l.codes)
-        {
+        // by every body: no template stands for it. Inside an admitted body (code rows set) a code
+        // request reads the body's code rows, not the pool: the key names them, so a template
+        // stands only for calls under the same rows (F3).
+        if self.gate.is_some() || self.pieces.is_none() {
             return body(self, ports);
         }
         let Some(mut lib) = self.pieces.take() else {
@@ -991,7 +985,8 @@ impl LfmBuilder {
         let take = strip || lib.glue;
         #[cfg(not(test))]
         let take = strip;
-        let h = lib.lookup_key(key, ports, self.pool_closed, self.uniform);
+        let codes = self.kc_codes.as_ref().map(|c| c.digest);
+        let h = lib.lookup_key(key, ports, self.pool_closed, self.uniform, codes);
         let mut hit = if take && lib.mode == PieceMode::Replay {
             lib.find(h)
         } else {
@@ -1739,7 +1734,6 @@ impl PieceRelease {
         lib.marks = self.marks;
         lib.modes = Some(self.modes);
         lib.pinned = Some(self);
-        lib.codes = true;
         Box::new(lib)
     }
 
@@ -2196,14 +2190,44 @@ mod tests {
         stripped(|| call(&mut b2, x2, y2, None, false));
         let mut lib = b2.take_pieces().unwrap();
         assert_eq!((lib.stats.replayed, lib.stats.other_modes), (0, 1));
-        // Code rows set: the body runs, the library is not consulted.
-        b.set_kc_codes(Some(&[]));
-        lib.stats = Default::default();
-        b.set_pieces(Some(lib));
-        stripped(|| call(&mut b, x, y, None, false));
-        b.set_kc_codes(None);
-        let lib = b.take_pieces().unwrap();
-        assert_eq!((lib.stats.calls, lib.stats.replayed), (0, 0));
+    }
+
+    /// Code rows are part of the exact key (F3): a template recorded without them misses under
+    /// them, one recorded under them misses without them and under other rows, and each replays
+    /// under its own.
+    #[test]
+    fn a_template_stands_only_for_calls_under_its_own_code_rows() {
+        let mut b = LfmBuilder::new().with_uniform_literals(true);
+        b.felt_const(FE::from(77u64));
+        b.close_pool();
+        let x = KcBuild::felt_lit(&mut b, FE::from(3u64));
+        let y = KcBuild::felt_lit(&mut b, FE::from(5u64));
+        let (x, y) = (KcBuild::felt_ext(&mut b, x), KcBuild::felt_ext(&mut b, y));
+        let (word, row) = b
+            .const_pool
+            .iter()
+            .map(|(w, a)| (*w, a.0))
+            .min()
+            .expect("a pooled constant");
+        let rows = [(word, row)];
+        let states: [Option<&[([u64; 4], u64)]>; 3] = [None, Some(&[]), Some(&rows)];
+        for recorded in states {
+            let mut lib = PieceLib::new(PieceMode::Replay);
+            lib.modes = Some(super::PieceModes::of(&b));
+            b.set_kc_codes(recorded);
+            b.set_pieces(Some(Box::new(lib)));
+            call(&mut b, x, y, None, false);
+            for now in states {
+                b.set_kc_codes(now);
+                let before = b.pieces.as_ref().unwrap().stats;
+                stripped(|| call(&mut b, x, y, None, false));
+                let after = b.pieces.as_ref().unwrap().stats;
+                assert_eq!(after.calls, before.calls + 1);
+                assert_eq!(after.replayed > before.replayed, now == recorded);
+            }
+            b.set_kc_codes(None);
+            b.take_pieces();
+        }
     }
 
     /// Layout v3 (I4 regression): the cap check a deriver leaves unnamed is the packed one, so a

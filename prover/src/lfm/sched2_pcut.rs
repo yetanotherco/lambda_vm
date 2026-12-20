@@ -99,7 +99,6 @@ pub(crate) fn piece_cut(
     if live {
         let mut lib = PieceLib::new(PieceMode::Itemize);
         lib.marks = marks;
-        lib.codes = true;
         b.set_pieces(Some(Box::new(lib)));
     }
     #[cfg(test)]

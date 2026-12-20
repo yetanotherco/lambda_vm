@@ -156,7 +156,6 @@ fn group_stamps(
         hook::MARKS.with(|m| m.borrow_mut().clear());
         let mut lib = PieceLib::new(PieceMode::Itemize);
         lib.marks = marks;
-        lib.codes = true;
         lib.keep = true;
         b.set_pieces(Some(Box::new(lib)));
         let mut at2 = 0u32;
@@ -360,7 +359,6 @@ fn recorder() -> std::sync::MutexGuard<'static, Option<Recorder>> {
 pub(crate) fn begin_record(order: u8) {
     let mut lib = PieceLib::new(PieceMode::Full);
     lib.marks = crate::lfm::builder::kc_piece::RELEASE_MARKS;
-    lib.codes = true;
     *recorder() = Some(Recorder::Record(Record {
         order,
         lib: Box::new(lib),

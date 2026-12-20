@@ -5348,12 +5348,14 @@ fn level1_from_key(
     if std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") {
         cross_check_level1(plan, stop, last_level, tables, points, &mine)?;
     }
+    let [e0, e1, e2] = verify::take_v3_eval_ms();
     let words = super::wlfm::digest_of_values(artifacts, tables, points, &mine)?;
     lap.stamp("level 1 key: evaluation + digest");
     eprintln!(
         "DBV L1 VERIFY: level 1 from the release key in {:.3}s (schedule {sched_s:.3}s over {} \
          leaves in {} entries; premises {one_by_one} reads one by one; runs {:.3}s (checks \
-         {:.3}s) layout {:.3}s paged tables {:.3}s B3L {:.3}s fixed {:.3}s)",
+         {:.3}s) layout {:.3}s paged tables {:.3}s (point {e0:.1} templates {e1:.1} pages {e2:.1} \
+         CPU ms) B3L {:.3}s fixed {:.3}s)",
         sched_s + t.elapsed().as_secs_f64(),
         sched.leaves,
         sched.entries.len(),

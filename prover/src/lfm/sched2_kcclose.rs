@@ -27,6 +27,9 @@ use super::*;
 /// The period search's longest unit in tokens (desc1t's and kcreplay's 256).
 pub(crate) const PMAX: usize = 256;
 
+/// [`CItem::class`] of an item outside a release's library.
+const NO_CLASS: u32 = u32::MAX;
+
 /// One closed item of a record: `per` leaves a repeat (`bodies`, each leaf's words at `woff`),
 /// `n` repeats; the first repeat's word recipes and each word's recipe delta a repeat.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,9 +40,17 @@ pub(crate) struct CItem {
     woff: Vec<u32>,
     rc0: Vec<Rc>,
     delta: Vec<i64>,
+    /// The class of its repeat's leaves (bodies and word offsets) among the release's closed
+    /// items ([`lib_of`]): one template of layout v3 a class.
+    class: u32,
 }
 
 impl CItem {
+    /// Its leaf class in the release, if it is a release's item.
+    pub(crate) fn class(&self) -> Option<usize> {
+        (self.class != NO_CLASS).then_some(self.class as usize)
+    }
+
     /// One repeat's leaf bodies.
     pub(crate) fn bodies(&self) -> &[u128] {
         &self.bodies
@@ -370,6 +381,7 @@ pub(crate) fn close(rec: &GroupRec, pmax: usize) -> Result<KcClosed, String> {
             woff: Vec::with_capacity(per + 1),
             rc0: Vec::new(),
             delta: Vec::new(),
+            class: NO_CLASS,
         };
         for j in 0..per {
             let (b, w) = &leaves[first + j];
@@ -526,15 +538,28 @@ fn lib_of<'a>(
     let t = Instant::now();
     let mut list: Vec<(&str, &Arc<GroupRec>)> = recs.collect();
     list.sort_by(|a, b| a.0.cmp(b.0));
-    let made: Vec<(String, Arc<KcClosed>)> = list
+    let made: Vec<(String, KcClosed)> = list
         .par_iter()
         .map(|(k, r)| {
             let c = close(r, PMAX).map_err(|e| format!("macro {k}: {e}"))?;
             check(r, &c).map_err(|e| format!("macro {k}: {e}"))?;
-            Ok((k.to_string(), Arc::new(c)))
+            Ok((k.to_string(), c))
         })
-        .collect::<Result<_, String>>()
+        .collect::<Result<Vec<_>, String>>()
         .map_err(|e| format!("design B release macros: {e}"))?;
+    let mut classes: HashMap<(Vec<u128>, Vec<u32>), u32> = HashMap::new();
+    let made: Vec<(String, Arc<KcClosed>)> = made
+        .into_iter()
+        .map(|(k, mut c)| {
+            for it in &mut c.items {
+                let n = classes.len() as u32;
+                it.class = *classes
+                    .entry((it.bodies.clone(), it.woff.clone()))
+                    .or_insert(n);
+            }
+            (k, Arc::new(c))
+        })
+        .collect();
     let rec_of: HashMap<String, usize> = list
         .iter()
         .map(|(k, r)| (k.to_string(), Arc::as_ptr(r) as usize))

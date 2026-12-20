@@ -1091,10 +1091,25 @@ fn v3_layout(v: &V3) -> Result<([u64; NUM_CHIPS], Vec<super::Item>), String> {
 #[cfg(feature = "canon-tiers")]
 fn v3_eval(v: &V3, rom: &RomMap, c: usize, pages: &[Page], r: &[FEE], width: usize) -> Vec<FEE> {
     let mut ph = [0f64; 3];
-    super::sched2::items::eval_rel(
+    let (out, _) = super::sched2::items::eval_rel(
         c, &v.items, &v.tmpls, &v.reds, pages, rom, r, width, &mut ph,
-    )
-    .0
+    );
+    for (t, ns) in V3_EVAL_NS.iter().zip(ph) {
+        t.fetch_add(ns as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    out
+}
+
+/// [`v3_eval`]'s phase clocks, summed over tables since the last report: the point's tables, the
+/// templates' sums, the pages.
+static V3_EVAL_NS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`V3_EVAL_NS`] in milliseconds, set back to zero.
+pub(crate) fn take_v3_eval_ms() -> [f64; 3] {
+    core::array::from_fn(|i| {
+        V3_EVAL_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+    })
 }
 #[cfg(not(feature = "canon-tiers"))]
 fn v3_eval(v: &V3, _: &RomMap, _: usize, _: &[Page], _: &[FEE], _: usize) -> Vec<FEE> {
