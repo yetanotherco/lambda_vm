@@ -5548,12 +5548,21 @@ fn cross_check_level1(
         Some(*plan.id()),
     )?;
     let a = &level.build.artifacts;
-    let mut bad = 0usize;
-    for (k, &(t, _, _)) in tables.iter().enumerate() {
+    // The columns the verifier computes: the digest's own rule (under witness multiplicities a
+    // table's send counts are the prover's witness and leave the digest, `digested_columns`).
+    let airs = a.airs();
+    let refs = airs.air_refs();
+    let (mut bad, mut free_differ) = (0usize, 0usize);
+    for (k, &(t, _, count)) in tables.iter().enumerate() {
         let theirs = super::wlfm::evaluate_columns_at(&a.evaluated[t], &points[k])?;
-        let cols: Vec<usize> = (0..theirs.len())
+        let air = refs
+            .get(t)
+            .ok_or_else(|| format!("DBV CROSS: table {t} has no AIR"))?;
+        let kept = super::wlfm::digested_columns(a.witness_mult, air.bus_interactions(), count)?;
+        let (cols, free): (Vec<usize>, Vec<usize>) = (0..theirs.len())
             .filter(|&c| mine[k].get(c) != Some(&theirs[c]))
-            .collect();
+            .partition(|c| kept.contains(c));
+        free_differ += free.len();
         if !cols.is_empty() {
             bad += 1;
             if bad <= 12 {
@@ -5561,7 +5570,18 @@ fn cross_check_level1(
             }
         }
     }
-    eprintln!("DBV CROSS: {bad} of {} tables differ", tables.len());
+    eprintln!(
+        "DBV CROSS: {bad} of {} tables differ in the columns the verifier computes ({free_differ} \
+         witness multiplicity columns, out of the digest, differ)",
+        tables.len()
+    );
+    if bad > 0 {
+        return Err(format!(
+            "design B verify: level 1 from the key and the paged program differ in {bad} of {} \
+             tables",
+            tables.len()
+        ));
+    }
     Ok(())
 }
 
