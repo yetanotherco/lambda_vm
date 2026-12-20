@@ -93,6 +93,7 @@ fn verifies(build: &WlfmBuild, proof: &WlfmProof) -> bool {
 /// the control every forgery below departs from.
 #[test]
 fn cap_reads_round_trip_through_wlfm() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let program = program();
     let exec = execute(&program, &[]).expect("executes");
@@ -118,6 +119,7 @@ fn cap_reads_round_trip_through_wlfm() {
 /// cell holding 5.
 #[test]
 fn a_read_at_a_wrong_index_is_refused() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let program = program();
     let build = build(&program);
@@ -195,6 +197,7 @@ fn forged_node(node: usize, forged: LfmWord, drop_read: bool) -> Option<WlfmProo
 /// dropped (the program and the AIR alike), the forgery is accepted.
 #[test]
 fn a_table_word_off_its_cell_is_refused_and_the_cell_read_is_load_bearing() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let forged = word(999);
     assert!(
@@ -212,6 +215,7 @@ fn a_table_word_off_its_cell_is_refused_and_the_cell_read_is_load_bearing() {
 /// in its read: refused by the node's cell read.
 #[test]
 fn a_stale_node_word_is_refused() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let program = program();
     let build = build(&program);
@@ -226,6 +230,7 @@ fn a_stale_node_word_is_refused() {
 /// tag.
 #[test]
 fn a_read_through_one_trees_handle_is_not_answered_from_another() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let program = program();
     let build = build(&program);
@@ -263,6 +268,7 @@ fn cap_chunk(
 /// one under its two reads: refused.
 #[test]
 fn a_dropped_multiplicity_is_refused() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::chips::cap::cols;
     let _fast = test_format::set(Some(2));
     let program = program();
@@ -287,6 +293,7 @@ fn a_dropped_multiplicity_is_refused() {
 /// forgery is accepted.
 #[test]
 fn a_padding_rows_offer_is_refused_and_its_gate_is_load_bearing() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::chips::cap::cols;
     let _fast = test_format::set(Some(2));
     let forged = word(777);

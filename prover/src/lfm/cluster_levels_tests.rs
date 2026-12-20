@@ -141,6 +141,7 @@ fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
 
 #[test]
 fn range_leaf_uses_the_local_levels_stack_placement() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use crate::lfm::builder::{B3Block, B3Cv};
     use multilinear::gpu;
 

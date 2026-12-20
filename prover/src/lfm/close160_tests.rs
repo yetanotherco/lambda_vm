@@ -329,8 +329,13 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
 /// Pieces 5a (fast, no proof): the fixed chain's level-3 program over a closing child, from the
 /// production level maker, takes tail 2^16 on BOTH lean families: its shape is its B3L and B2L
 /// row counts cut at 2^16, and (under a BLAKE2b hash) the B2L rows are not dropped.
+///
+/// Not in a design B change U build: the fixed chain is not there, and the level above a closing
+/// level is a tier chain's, with another lean tail.
+#[cfg(not(all(feature = "tier-key", not(feature = "blake2b-320"))))]
 #[test]
 fn close160_level3_shape_cuts_b3l_and_b2l_rows_at_tail_16() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::{B3lShape, ROUTE2_FIXED_UPPER_TAIL_LOG};
     let _fast = test_format::set(Some(2));
     let fixture = super::b3l_wlfm_tests::honest();

@@ -2076,6 +2076,7 @@ fn indexed_level_assignment(
 #[cfg(all(test, feature = "parallel"))]
 #[test]
 fn fixed_pair_closing_group_is_pinned_to_the_coordinator_card() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _settings = super::level_split_tests::settings();
     let (_, build) = super::level_split_tests::closing_fixture();
     let artifacts = &build.artifacts;

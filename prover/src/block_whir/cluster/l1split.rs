@@ -711,6 +711,7 @@ mod tests {
     /// same bytes every time.
     #[test]
     fn a_closing_level_split_over_tcp_is_the_whole_level_byte_for_byte() {
+        let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
         let _settings = settings();
         let (program, build) = closing_fixture();
         let groups = build.artifacts.sizes.len();
@@ -844,6 +845,7 @@ mod tests {
     /// time; a refused worker sends no receipts.
     #[test]
     fn a_worker_ready_after_the_go_poll_still_splits() {
+        let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
         let _settings = settings();
         let (program, build) = closing_fixture();
         let worker = split_worker_groups(&build.artifacts);

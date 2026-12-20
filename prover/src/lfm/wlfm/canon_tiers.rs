@@ -243,6 +243,31 @@ pub(crate) fn trial<T>(m: Mode, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Tests only: until the guard drops, this thread cuts its levels at their natural tables. A test
+/// that builds a level by hand has no level's choice to read.
+#[cfg(test)]
+pub(crate) fn natural_here() -> NaturalGuard {
+    NaturalGuard(TRIAL.with(|c| c.replace(Some(Mode::Natural))))
+}
+
+/// Tests only: publishes the natural tables as `program`'s choice, for a test that fills or
+/// prepares it on other threads, which read the published choice ([`mode`]).
+#[cfg(test)]
+pub(crate) fn publish_natural(program: &crate::lfm::compiler::LfmProgram) {
+    let rows = ProgramRows::of(program);
+    record_mode(&rows, "a test's natural tables".into(), Mode::Natural);
+}
+
+#[cfg(test)]
+pub(crate) struct NaturalGuard(Option<Mode>);
+
+#[cfg(test)]
+impl Drop for NaturalGuard {
+    fn drop(&mut self) {
+        TRIAL.with(|c| c.set(self.0));
+    }
+}
+
 /// Publishes tier `i` for `rows` under `config`.
 #[cfg(test)]
 pub(crate) fn record(rows: &ProgramRows, config: String, i: usize) {

@@ -13038,6 +13038,7 @@ mod carried_tests {
         ///   index, tag and word (a tuple the lookup holds).
         #[test]
         fn the_carried_absorbs_cap_reads_are_refused_when_forged() {
+            let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
             let _fast = test_format::set(Some(2));
             let p = cap_program(false);
             let build = build(&p);
@@ -13134,6 +13135,7 @@ mod carried_tests {
         /// accepted, and `γ` is unmoved (the forged slot value is what a consumer would read).
         #[test]
         fn a_padding_rows_offer_on_the_stream_table_is_refused_and_its_gate_is_load_bearing() {
+            let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
             use crate::lfm::chips::cap::cols;
             let _fast = test_format::set(Some(2));
             let p = cap_program(true);

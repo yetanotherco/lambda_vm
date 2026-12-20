@@ -121,6 +121,8 @@ pub(crate) fn closing_fixture() -> (super::compiler::LfmProgram, super::wlfm::Wl
     let program = super::b3l_wlfm_tests::honest();
     let levers: WlfmLevers = levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false);
     assert_eq!(levers.prep, WlfmPrep::Closing);
+    // The two owners fill on threads of their own.
+    super::wlfm::canon_tiers::publish_natural(&program);
     let build = build_wlfm_under(&program, HASHER, WlfmRate::Two, levers, true)
         .expect("the lean fixture builds under the fixed chain's level-1 levers");
     (program, build)
@@ -175,6 +177,7 @@ fn split_prove(
 /// pieces in every case.
 #[test]
 fn a_closing_level_split_between_two_owners_is_the_whole_level_byte_for_byte() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _settings = settings();
     let (program, build) = closing_fixture();
     let a = &build.artifacts;
@@ -245,6 +248,7 @@ fn a_closing_level_split_between_two_owners_is_the_whole_level_byte_for_byte() {
 /// moved claim through the closing opening).
 #[test]
 fn without_the_coordinators_check_a_moved_part_or_claim_reaches_the_proof() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _settings = settings();
     let (program, build) = closing_fixture();
     let a = &build.artifacts;
