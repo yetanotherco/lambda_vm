@@ -4071,7 +4071,7 @@ thread_local! {
 static W_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// This process builds a W release ([`w_on`]); release tools only, never a prover or verifier.
-pub fn set_w_release() {
+pub(crate) fn set_w_release() {
     W_RELEASE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
