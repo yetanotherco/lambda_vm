@@ -334,7 +334,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `signatures.toml` declares it twice, once with an eight-word output and once
   without, as it also does for `MEM_WORD_MSG`, the only two repeated tags among
   its 42 entries — because a write states what it stores and a read has to be
-  told what was there. In logUp a 16-tuple and a 24-tuple never cancel, so the
+  told what was there. The two never cancel against each other in logUp, not
+  because of their lengths (the fingerprint has no length term) but because
+  element 8 is a constant that differs: `1` on a read, `0` on a write. So the
   two live on one `BusId` as independent balances, and the model carries two
   channels under the one name. That is a tension to settle before an ensemble
   holds either, since `Buses/Canonical.lean` keys on the name; neither is
@@ -431,7 +433,12 @@ that they are the same polynomials and the same bus interactions is mechanical:
    lookup channel, and a sample of the table (every `z` with edge bytes, which
    includes the last row, and 256 pseudo-random rows) with the precomputed
    columns of each row and the message every channel serves there, and
-   `export/local_bytes.json`, the same for the LOCAL_BYTES table.
+   `export/local_bytes.json`, the same for the LOCAL_BYTES table. Last, it
+   writes `export/keccak_rc.json` (the whole KECCAK_RC table),
+   `export/decode.json` (DECODE's packing samples and three of its table
+   entries), `export/register_trace.json` (a register file, its `final_ts` map
+   and REGISTER's trace on them) and `export/bus_ids.json` (the bus ID of every channel the verifier
+   proofs name).
 2. `prover/src/tests/lean_diff.rs` is the prover test that reads them:
    `cargo test -p lambda-vm-prover lean_diff -- --nocapture`.
 
@@ -467,6 +474,9 @@ enforces, on every PR:
   `lt.rs`.
 - BITWISE: same size, all 2^20 rows, 656 sampled rows and 8 channels (10 Rust
   receivers), exact match.
+- LOCAL_BYTES: same size, all 2^16 rows, 281 sampled rows and 2 channels (3 Rust
+  receivers), exact match on the messages. As in BITWISE, the receivers'
+  multiplicities are not compared: only their fingerprints are.
 - KECCAK_RC: no constraints at all, one channel, 32 messages — the whole table,
   padding included, not a sample, since it fits. Each is checked against
   `generate_row`, and every row of `generate_keccak_rc_trace` against the
