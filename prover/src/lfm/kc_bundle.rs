@@ -5,9 +5,9 @@
 //! A verifier takes these maps from the bundle, never from the proof.
 //!
 //! File (`LVKCB1`, little endian, canonical): the magic, a u32 format version, the key grammar's
-//! domain string (u32 length, then its bytes), the K / C body's source digest
-//! ([`KC_SOURCE_DIGEST`]), the release ids it was made for (ELF, release shape table, ROM file,
-//! release macros; 32 bytes each), then three sections, each a u32 count and its entries in
+//! domain string (u32 length, then its bytes), the source digest of the build that made it
+//! ([`KC_SOURCE_DIGEST`]: the chain-code stamp), the release ids it was made for (ELF, release
+//! shape table, ROM file, release macros; 32 bytes each), then three sections, each a u32 count and its entries in
 //! strictly increasing digest order: (a) bus decisions: digest, u32 length, the bytes (tag 8's form
 //! of one bus); (b) fixed rows: digest, u32 length, the bytes (tag 14, then the row list); (c) K / C
 //! records: a key's digest ([`super::kc_shape::KcShape::digest`]), u32 length, the record
@@ -52,14 +52,19 @@ pub(crate) const KC_BUNDLE_VERSION: u32 = 2;
 /// The bundle file the verifier reads (pinned by the version-7 key).
 pub(crate) const KC_BUNDLE_ENV: &str = "LAMBDA_DESIGNB_KC_BUNDLE";
 
-/// BLAKE3 of the K / C body's sources (`build.rs`: the kc-body crate, the classifier, the key
-/// grammar, the adapter and the builder; sorted paths and bytes), compiled in. A bundle made by
-/// another build is refused.
-pub(crate) const KC_SOURCE_DIGEST: [u8; 32] = hex32_const(env!("LAMBDA_VM_KC_SOURCE"));
+/// Review R-KCREPLAY-RO F1: the bundle's source binding is this build's chain-code stamp
+/// (`prover/chain_code.rs`, `LAMBDA_VM_CHAIN_CODE`: every file under `src/` plus the manifest and
+/// any build script of the prover, of every crate it reaches by path dependencies and of the CLI;
+/// the workspace's `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml`; the enabled cargo
+/// features), compiled in. No hand-kept file list: any change to an input of the K / C emission
+/// (the transcript labels in the stark crate, the slot plan, the bus semantics, a dependency, a
+/// feature) moves it, and a bundle made by another build is refused. A bundle is therefore made
+/// by a generation binary with the verifier's own feature set.
+pub(crate) const KC_SOURCE_DIGEST: [u8; 32] = hex32_const(env!("LAMBDA_VM_CHAIN_CODE"));
 
 const fn hex32_const(s: &str) -> [u8; 32] {
     let b = s.as_bytes();
-    assert!(b.len() == 64, "LAMBDA_VM_KC_SOURCE is 64 hex digits");
+    assert!(b.len() == 64, "LAMBDA_VM_CHAIN_CODE is 64 hex digits");
     let mut out = [0u8; 32];
     let mut i = 0;
     while i < 32 {
@@ -73,7 +78,7 @@ const fn nib(c: u8) -> u8 {
     match c {
         b'0'..=b'9' => c - b'0',
         b'a'..=b'f' => c - b'a' + 10,
-        _ => panic!("LAMBDA_VM_KC_SOURCE is lowercase hex"),
+        _ => panic!("LAMBDA_VM_CHAIN_CODE is lowercase hex"),
     }
 }
 
@@ -341,6 +346,11 @@ impl<'a> Rd<'a> {
 impl KcBundle {
     /// Parses and checks a bundle (every refusal by name; see the module doc).
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse_for(bytes, &KC_SOURCE_DIGEST)
+    }
+
+    /// [`Self::parse`] against the source digest `want` (this build's, outside the tests).
+    fn parse_for(bytes: &[u8], want: &[u8; 32]) -> Result<Self, String> {
         let mut r = Rd { b: bytes, at: 0 };
         if r.take(8, "magic")? != KC_BUNDLE_MAGIC {
             return Err("not a K / C bundle (magic)".into());
@@ -354,12 +364,11 @@ impl KcBundle {
             return Err("a K / C bundle of another key grammar (domain)".into());
         }
         let source = r.d32("source digest")?;
-        if source != KC_SOURCE_DIGEST {
+        if source != *want {
             return Err(format!(
-                "a K / C bundle made by another build of the K / C body (source digest {}, this \
-                 build's {})",
+                "a K / C bundle made by another build (chain-code stamp {}, this build's {})",
                 hex(&source),
-                hex(&KC_SOURCE_DIGEST)
+                hex(want)
             ));
         }
         let ids = ReleaseIds {
@@ -523,6 +532,54 @@ pub(crate) struct GenRec {
     /// The key's record, or why it has none (its groups keep capture).
     pub(crate) rec: Result<KcRecord, String>,
     pub(crate) groups: u32,
+    /// Review F1's generation gate: the key's first group as stored (its plan values and its
+    /// capture), re-checked against the record the written bundle parses to
+    /// ([`check_stored`]).
+    pub(crate) stored: Option<Stored>,
+}
+
+/// A key's stored group: its plan values (`label`, `fork`, `lanes`) and what capture gave
+/// (structure and literal lanes).
+#[derive(Clone)]
+pub(crate) struct Stored {
+    pub(crate) label: u64,
+    pub(crate) fork: u64,
+    pub(crate) lanes: Vec<(AffId, [u64; 4])>,
+    pub(crate) stream: [u8; 32],
+    pub(crate) addrs: u64,
+    pub(crate) outputs: Vec<(u64, u64)>,
+    pub(crate) cap: Vec<u64>,
+}
+
+/// Review R-KCREPLAY-RO F1, the generation gate: every record of the bundle as the verifier's
+/// loader parsed it from the written bytes must reproduce its key's stored group (the record's
+/// structure is the group's, and [`KcRecord::lanes_of`] over the group's plan values gives its
+/// captured lanes). `Err` refuses the generation (no bundle is written).
+pub(crate) fn check_stored(
+    parsed: &KcBundle,
+    stored: &BTreeMap<[u8; 32], Stored>,
+) -> Result<(), String> {
+    for (d, rec) in &parsed.records {
+        let Some(g) = stored.get(d) else {
+            return Err(format!(
+                "the bundle's record {} has no stored group",
+                &hex(d)[..16]
+            ));
+        };
+        if rec.stream != g.stream || rec.addrs != g.addrs || rec.outputs != g.outputs {
+            return Err(format!(
+                "the bundle's record {} is not its stored group's structure",
+                &hex(d)[..16]
+            ));
+        }
+        if rec.lanes_of(g.label, g.fork, &g.lanes)? != g.cap {
+            return Err(format!(
+                "the bundle's record {} does not give its stored group's lanes",
+                &hex(d)[..16]
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A slot's label and fork-index byte places (`(pos, i)`: byte `i` at byte `pos`).
@@ -539,8 +596,10 @@ pub(crate) type Structure<'a> = (Option<&'a [u8; 32]>, u64, &'a [(u64, u64)]);
 
 /// What a key's first group gives the generation: its stripped run's structure (stream digest,
 /// address count, outputs), its literal lanes `cap`, its plan values (`label`, `fork`, `lanes`),
-/// the label / fork byte places by slot, and its literal lanes with every affine source at its
-/// marker (`marked`: same structure, the caller checked).
+/// the label / fork byte places by slot, its literal lanes with every affine source at its
+/// marker (`marked`: same structure, the caller checked) and at its second marker (`marked_hi`,
+/// [`super::kc_shape::aff_marker_hi`], review F3), and its stream's count of reads no rule names
+/// (`undeclared`, review F2: the stream digest's `UNDECLARED` reads).
 pub(crate) struct FirstGroup<'a> {
     pub(crate) stream: [u8; 32],
     pub(crate) addrs: u64,
@@ -551,6 +610,36 @@ pub(crate) struct FirstGroup<'a> {
     pub(crate) lanes: &'a [(AffId, [u64; 4])],
     pub(crate) places: BTreeMap<u32, Places>,
     pub(crate) marked: &'a [u64],
+    pub(crate) marked_hi: &'a [u64],
+    pub(crate) undeclared: u64,
+}
+
+/// The Goldilocks modulus.
+const P: u128 = 0xffff_ffff_0000_0001;
+
+impl KcRecord {
+    /// Review R-KCREPLAY-RO F4: `Err` when a derived lane of [`Self::lanes_of`] could reach `p`
+    /// (its u64 sum wrap or leave the canonical range) for some plan value: its constant part,
+    /// every placed label / fork byte at `0xff`, and its affine component at `p - 1`, summed
+    /// without wrapping, must stay below `p`.
+    pub(crate) fn check_no_wrap(&self) -> Result<(), String> {
+        for d in &self.derived {
+            let placed: u128 = d
+                .lab
+                .iter()
+                .chain(&d.fork)
+                .map(|&(pos, _)| 0xffu128 << (8 * pos as u32))
+                .sum();
+            let top = u128::from(d.k) + placed + if d.aff.is_some() { P - 1 } else { 0 };
+            if top >= P {
+                return Err(format!(
+                    "literal lane {}: its label / fork bytes and affine part can reach p",
+                    d.slot
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl GenRec {
@@ -559,23 +648,43 @@ impl GenRec {
     /// part), and its own value must be that source's (no constant part); a lane that moves with
     /// no source, or with one whose value is not the lane's, gives no record.
     pub(crate) fn derive(f: FirstGroup<'_>) -> Self {
+        let stored = Stored {
+            label: f.label,
+            fork: f.fork,
+            lanes: f.lanes.to_vec(),
+            stream: f.stream,
+            addrs: f.addrs,
+            outputs: f.outputs.to_vec(),
+            cap: f.cap.to_vec(),
+        };
         Self {
             rec: Self::derive_rec(f),
             groups: 1,
+            stored: Some(stored),
         }
     }
 
     fn derive_rec(f: FirstGroup<'_>) -> Result<KcRecord, String> {
-        use super::kc_shape::aff_marker;
-        if f.marked.len() != f.cap.len() {
+        use super::kc_shape::{aff_marker, aff_marker_hi};
+        // Review F2: a read no rule names is digested by its absolute address, which the key does
+        // not fix; such a group's structure may follow the front's layout.
+        if f.undeclared != 0 {
+            return Err(format!(
+                "its stream has {} reads no rule names (absolute addresses)",
+                f.undeclared
+            ));
+        }
+        if f.marked.len() != f.cap.len() || f.marked_hi.len() != f.cap.len() {
             return Err("moving the affine sources changes the literal count".into());
         }
         let mut by_marker: HashMap<u64, (u32, AffId, u8)> = HashMap::new();
+        let mut his: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for (a, (id, _)) in f.lanes.iter().enumerate() {
             for c in 0..crate::tables::types::EXT_DEGREE {
                 if by_marker
                     .insert(aff_marker(*id, c), (a as u32, *id, c as u8))
                     .is_some()
+                    || !his.insert(aff_marker_hi(*id, c))
                 {
                     return Err("two affine sources share a marker".into());
                 }
@@ -588,9 +697,9 @@ impl GenRec {
             None => v,
         };
         let mut derived = Vec::new();
-        for (j, (&v, &m)) in f.cap.iter().zip(f.marked).enumerate() {
+        for (j, ((&v, &m), &mh)) in f.cap.iter().zip(f.marked).zip(f.marked_hi).enumerate() {
             let j = j as u32;
-            let aff = if m == v {
+            let aff = if m == v && mh == v {
                 None
             } else {
                 let Some(&(a, id, c)) = by_marker.get(&rest(j, m)) else {
@@ -602,6 +711,14 @@ impl GenRec {
                     return Err(format!(
                         "literal lane {j}: its affine source {a} ({id:?}, component {c}) is not \
                          its value"
+                    ));
+                }
+                // Review F3: the second, independent marker run must move it to the same
+                // source's second marker.
+                if rest(j, mh) != aff_marker_hi(id, c as usize) {
+                    return Err(format!(
+                        "literal lane {j}: the second marker run does not give its affine source \
+                         {a} ({id:?}, component {c})"
                     ));
                 }
                 Some((a, id, c))
@@ -628,6 +745,7 @@ impl GenRec {
         if rec.lanes_of(f.label, f.fork, f.lanes)? != f.cap {
             return Err("the record does not reproduce its first group".into());
         }
+        rec.check_no_wrap()?;
         Ok(rec)
     }
 
@@ -772,8 +890,19 @@ pub(crate) fn collect_finish(ids: &ReleaseIds) -> Result<Vec<u8>, String> {
         }
     }
     let bytes = write_bundle(ids, &KC_SOURCE_DIGEST, &c.buses, &c.rows, &records);
-    // The generation's own output passes the loader.
-    KcBundle::parse(&bytes)?;
+    // The generation's own output passes the loader, and every record it parses to reproduces
+    // its key's stored group (review F1's gate).
+    let parsed = KcBundle::parse(&bytes)?;
+    let stored: BTreeMap<[u8; 32], Stored> = c
+        .records
+        .iter()
+        .filter(|(d, _)| records.contains_key(*d))
+        .filter_map(|(d, g)| g.stored.clone().map(|s| (*d, s)))
+        .collect();
+    if stored.len() != records.len() {
+        return Err("a K / C record has no stored group".into());
+    }
+    check_stored(&parsed, &stored)?;
     Ok(bytes)
 }
 
@@ -951,7 +1080,7 @@ mod tests {
     /// constant part on its source, a later group off the record: no record.
     #[test]
     fn kc_genrec_derives_and_narrows() {
-        use super::super::kc_shape::aff_marker;
+        use super::super::kc_shape::{aff_marker, aff_marker_hi};
         let id = |interaction: u32| AffId {
             set: 0,
             table: 0,
@@ -972,7 +1101,9 @@ mod tests {
         places.insert(1u32, (vec![(0u8, 0u8)], Vec::new()));
         places.insert(3u32, (Vec::new(), vec![(1u8, 0u8)]));
         let none: Vec<(u64, u64)> = Vec::new();
-        let first = |marked: &[u64]| {
+        let mut marked_hi = cap0.clone();
+        marked_hi[2] = aff_marker_hi(id(1), 0);
+        let first_with = |marked: &[u64], marked_hi: &[u64], undeclared: u64| {
             GenRec::derive(FirstGroup {
                 stream: [1; 32],
                 addrs: 9,
@@ -983,8 +1114,11 @@ mod tests {
                 lanes: &lanes0,
                 places: places.clone(),
                 marked,
+                marked_hi,
+                undeclared,
             })
         };
+        let first = |marked: &[u64]| first_with(marked, &marked_hi, 0);
         let mut marked = cap0.clone();
         marked[2] = aff_marker(id(1), 0);
         let mut g = first(&marked);
@@ -1030,6 +1164,273 @@ mod tests {
         let mut h = first(&marked);
         h.narrow((Some(&[2; 32]), 9, &none), &cap1, 7, 4, &lanes1);
         assert!(h.finish().unwrap_err().contains("structure"));
+        // Review F2: a stream with a read no rule names (an absolute address) gets no record.
+        assert!(
+            first_with(&marked, &marked_hi, 1)
+                .finish()
+                .unwrap_err()
+                .contains("no rule names")
+        );
+        // Review F3: the second marker run must move lane 2 to the same source's second marker
+        // (here to source 0's).
+        let mut hi_off = marked_hi.clone();
+        hi_off[2] = aff_marker_hi(id(0), 0);
+        assert!(
+            first_with(&marked, &hi_off, 0)
+                .finish()
+                .unwrap_err()
+                .contains("second marker run")
+        );
+    }
+
+    /// Review R-KCREPLAY-RO F3 (the reviewer's probe, kept): a literal an adapter computes from a
+    /// bus value by a non-injective function that agrees on the real value and on the low marker
+    /// (here: whether the value is a wrapped negative, at or above 2^63). With one marker run
+    /// (the second run given the same low-marker lanes) the derivation takes the lane as a
+    /// constant and `lanes_of` would stamp 0 where the adapter gives 1: the gap. With the second,
+    /// independent run (markers in [2^63, p)) the lane moves to no source and the key gets no
+    /// record.
+    #[test]
+    fn review_marker_probe_misses_a_non_injective_lane() {
+        use super::super::kc_shape::{aff_marker, aff_marker_hi};
+        let id = AffId {
+            set: 0,
+            table: 0,
+            interaction: 0,
+            component: 0,
+            part: 1,
+        };
+        let adapter = |src: u64| u64::from(src >= 1 << 63);
+        let real = 5u64;
+        let lanes = vec![(id, [real, 0, 0, 0])];
+        let cap = vec![adapter(real)];
+        let marked = vec![adapter(aff_marker(id, 0))];
+        let marked_hi = vec![adapter(aff_marker_hi(id, 0))];
+        let none: Vec<(u64, u64)> = Vec::new();
+        let derive = |marked_hi: &[u64]| {
+            GenRec::derive(FirstGroup {
+                stream: [1; 32],
+                addrs: 1,
+                outputs: &none,
+                cap: &cap,
+                label: 0,
+                fork: 0,
+                lanes: &lanes,
+                places: BTreeMap::new(),
+                marked: &marked,
+                marked_hi,
+                undeclared: 0,
+            })
+            .finish()
+        };
+        // The gap with one marker set.
+        let rec = derive(&marked).expect("one marker run takes the lane as a constant");
+        assert!(rec.derived.is_empty());
+        let p_minus_1 = 0xffff_ffff_0000_0000u64;
+        let other = vec![(id, [p_minus_1, 0, 0, 0])];
+        assert_ne!(
+            rec.lanes_of(0, 0, &other).unwrap(),
+            vec![adapter(p_minus_1)]
+        );
+        // Closed by the second marker run.
+        assert!(aff_marker_hi(id, 0) >= 1 << 63 && u128::from(aff_marker_hi(id, 0)) < P);
+        assert!(derive(&marked_hi).unwrap_err().contains("no one source"));
+    }
+
+    /// Review R-KCREPLAY-RO F4: a derived lane whose constant part plus its placed label / fork
+    /// bytes (each at 0xff) and affine part (at p - 1) can reach p is refused at generation.
+    #[test]
+    fn kc_record_refuses_a_lane_that_can_wrap() {
+        let rec = sample_record();
+        rec.check_no_wrap()
+            .expect("the sample's lanes stay below p");
+        let mut r = rec.clone();
+        r.derived[0].k = (P - 1 - 0xff - 0xff00 - (0xff << 32)) as u64;
+        r.check_no_wrap().expect("at p - 1 exactly");
+        r.derived[0].k += 1;
+        assert!(r.check_no_wrap().unwrap_err().contains("can reach p"));
+        // A placed byte on an affine lane can carry it past p.
+        let mut r = rec.clone();
+        r.derived[1].lab = vec![(0, 0)];
+        assert!(r.check_no_wrap().unwrap_err().contains("can reach p"));
+    }
+
+    /// Review R-KCREPLAY-RO F1's generation gate: the record the written bundle parses to must
+    /// reproduce its key's stored group (structure and lanes), else the generation is refused.
+    #[test]
+    fn kc_generation_gate_checks_the_parsed_bundle() {
+        let (ids, buses, rows) = sample();
+        let rec = sample_record();
+        let id = rec.derived[1].aff.unwrap().1;
+        let lanes = vec![(AffId { part: 4, ..id }, [0; 4]), (id, [9_000, 1, 2, 3])];
+        let stored = Stored {
+            label: 0x0302,
+            fork: 6,
+            lanes: lanes.clone(),
+            stream: rec.stream,
+            addrs: rec.addrs,
+            outputs: rec.outputs.clone(),
+            cap: rec.lanes_of(0x0302, 6, &lanes).unwrap(),
+        };
+        let mut st = BTreeMap::new();
+        st.insert([7; 32], stored.clone());
+        let parsed = |r: &KcRecord| {
+            let mut m = BTreeMap::new();
+            m.insert([7; 32], r.encode());
+            KcBundle::parse(&write_bundle(&ids, &KC_SOURCE_DIGEST, &buses, &rows, &m)).unwrap()
+        };
+        check_stored(&parsed(&rec), &st).expect("the honest record");
+        let mut r = rec.clone();
+        r.consts[0] += 1;
+        assert!(
+            check_stored(&parsed(&r), &st)
+                .unwrap_err()
+                .contains("lanes")
+        );
+        let mut r = rec.clone();
+        r.addrs += 1;
+        assert!(
+            check_stored(&parsed(&r), &st)
+                .unwrap_err()
+                .contains("structure")
+        );
+        assert!(
+            check_stored(&parsed(&rec), &BTreeMap::new())
+                .unwrap_err()
+                .contains("no stored group")
+        );
+    }
+
+    /// Review R-KCREPLAY-RO F1: the bundle's source digest is this build's chain-code stamp, whose
+    /// closure covers inputs outside `lfm` (the stark crate's commit label, the slot plan, the
+    /// lock file); a change to one of them (simulated: one byte of the stark crate's file in the
+    /// stamp's own rule) gives another stamp, and a bundle made under it is refused.
+    #[test]
+    fn kc_bundle_is_bound_to_the_chain_code() {
+        use crate::chain_code::{chain_crates, chain_digest, chain_files, read_all};
+        assert_eq!(KC_SOURCE_DIGEST, super::super::route2_key::chain_code());
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ws = manifest.parent().unwrap().to_path_buf();
+        let crates = chain_crates(&manifest, &[ws.join("bin/cli")]).unwrap();
+        let files = chain_files(&ws, &crates).unwrap();
+        for f in [
+            "crypto/stark/src/multilinear_block.rs",
+            "prover/src/block_whir/slot_plan.rs",
+            "prover/src/lfm/whir_bus.rs",
+            "prover/src/lfm/sched2.rs",
+            "prover/kc-body/src/lib.rs",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+        ] {
+            assert!(files.iter().any(|(r, _)| r == f), "{f} is in the stamp");
+        }
+        let mut bytes = read_all(&files).unwrap();
+        let features: Vec<String> = env!("LAMBDA_VM_CHAIN_CODE_FEATURES")
+            .split(',')
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+            .collect();
+        let here = chain_digest(&bytes, &features);
+        let at = bytes
+            .iter()
+            .position(|(r, _)| r == "crypto/stark/src/multilinear_block.rs")
+            .unwrap();
+        bytes[at].1.push(b' ');
+        let moved = chain_digest(&bytes, &features);
+        assert_ne!(here, moved);
+        let (ids, buses, rows) = sample();
+        let made = write_bundle(&ids, &moved, &buses, &rows, &sample_records());
+        assert!(
+            KcBundle::parse_for(&made, &here)
+                .err()
+                .expect("refused")
+                .contains("another build")
+        );
+        KcBundle::parse_for(&made, &moved).expect("its own build's");
+        // Another feature set, another stamp.
+        let mut more = features.clone();
+        more.push("CUDA".into());
+        assert_ne!(here, chain_digest(&read_all(&files).unwrap(), &more));
+    }
+
+    /// Review R-KCREPLAY-RO F5: the K / C replay is verifier-only. `kc_replay` refuses unless a
+    /// verifier key pinned the bundle (`KC_PINNED`); the flag is set in one place,
+    /// `check_kc_pin`, whose only callers are the verify entries (the one-card compression verify
+    /// and the two-card range check); and `kc_replay` is called only from the verifier's walk
+    /// (`sched2.rs`). A source census over `prover/src` (the needles are split so this test
+    /// does not count itself).
+    #[test]
+    fn kc_replay_is_verifier_only() {
+        fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        // (file, enclosing fn) of every line holding `needle`, definitions left out.
+        let sites = |needle: &str, def: &str| -> Vec<(String, String)> {
+            let mut v = Vec::new();
+            for f in &files {
+                let text = std::fs::read_to_string(f).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                for (i, l) in lines.iter().enumerate() {
+                    if !l.contains(needle) || l.contains(def) || l.trim_start().starts_with("//") {
+                        continue;
+                    }
+                    let func = lines[..i]
+                        .iter()
+                        .rev()
+                        .find_map(|x| {
+                            let at = x.find("fn ")?;
+                            let name = &x[at + 3..];
+                            Some(name[..name.find(['(', '<'])?].to_string())
+                        })
+                        .unwrap_or_default();
+                    let rel = f
+                        .strip_prefix(&root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    v.push((rel, func));
+                }
+            }
+            v.sort();
+            v
+        };
+        let store = sites(concat!("KC_PINNED", ".store("), concat!("fn ", "x"));
+        assert_eq!(
+            store,
+            vec![("lfm/designb_host/verify.rs".into(), "check_kc_pin".into())]
+        );
+        let pin = sites(concat!("check_kc_pin", "("), concat!("fn ", "check_kc_pin"));
+        assert_eq!(
+            pin,
+            vec![
+                (
+                    "lfm/cluster_levels.rs".into(),
+                    "check_range_compression".into()
+                ),
+                (
+                    "lfm/levels.rs".into(),
+                    "verify_blake3_block_compression_using".into()
+                ),
+            ]
+        );
+        let replay = sites(concat!("kc_replay", "("), concat!("fn ", "kc_replay"));
+        assert!(!replay.is_empty());
+        assert!(
+            replay
+                .iter()
+                .all(|(f, func)| f == "lfm/sched2.rs" && func == "walk_parts"),
+            "{replay:?}"
+        );
     }
 
     /// A record round-trips, its lanes follow the label, the fork index and the affine lane, an

@@ -2637,6 +2637,12 @@ pub(crate) mod census_hook {
             self.label_cache[slot] = (label.as_ptr() as usize, label.len(), id);
         }
 
+        /// The reads so far that no rule names (`UNDECLARED`, by absolute address); the K / C
+        /// generation refuses a record whose stream has any (review R-KCREPLAY-RO F2).
+        pub(crate) fn undeclared(&self) -> u64 {
+            self.undeclared
+        }
+
         /// The digest, with the part's instruction and address counts and bus outputs (own
         /// offsets, in order).
         pub(crate) fn finish(mut self, addrs: u64, outputs: &[(u64, u64)]) -> [u8; 32] {

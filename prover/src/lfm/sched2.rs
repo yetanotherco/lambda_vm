@@ -1746,7 +1746,7 @@ fn kc_shadow(
     src: super::super::kc_bundle::DecodeFrom,
     (cap, stream, addrs, outs): CaptureOut<'_>,
 ) -> Result<bool, String> {
-    let Some((cap2, stream2, addrs2, outs2)) =
+    let Some((cap2, stream2, addrs2, outs2, _)) =
         kc_decoded_run(b, plan, front, g, args, front_end, absolute, src)?
     else {
         return Ok(false);
@@ -1774,8 +1774,9 @@ fn kc_shadow(
     Ok(true)
 }
 
-/// A decoded-arm run's literal lanes, structural stream digest, address count and outputs.
-type DecodedRun = (Vec<u64>, Option<[u8; 32]>, u64, Vec<(u64, u64)>);
+/// A decoded-arm run's literal lanes, structural stream digest, address count, outputs and its
+/// stream's count of reads no rule names (review F2).
+type DecodedRun = (Vec<u64>, Option<[u8; 32]>, u64, Vec<(u64, u64)>, u64);
 
 /// One stripped run of group `g` on the decoded-key arm ([`kc_shadow`]): `None` when it is not
 /// decodable (not admitted, or a digest its source lacks).
@@ -1836,8 +1837,9 @@ fn kc_decoded_run(
         .iter()
         .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
         .collect();
+    let undeclared = stream2.as_ref().map_or(0, |d| d.undeclared());
     let stream2 = stream2.map(|d| d.finish(addrs2, &outs2));
-    Ok(Some((cap2, stream2, addrs2, outs2)))
+    Ok(Some((cap2, stream2, addrs2, outs2, undeclared)))
 }
 
 /// ★ kcsound stage 3, the fast replay: group `g`'s record from the pinned bundle by its key's
@@ -1855,6 +1857,13 @@ pub(crate) fn kc_replay(
     bundle: &'static super::super::kc_bundle::KcBundle,
 ) -> Result<Option<(&'static super::super::kc_bundle::KcRecord, Vec<u64>)>, String> {
     use super::super::whir_block::kc::KcVerdict;
+    // Review R-KCREPLAY-RO F5: the replay is verifier-only. It runs only under a bundle a
+    // verifier key pinned (`KC_PINNED`, set by `designb_host::verify::check_kc_pin` alone, which
+    // only the verify entries call; the census test `kc_replay_is_verifier_only`); a prover path
+    // never reaches it.
+    if !super::super::kc_bundle::KC_PINNED.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("the K / C replay runs only in a verify under a pinned bundle".into());
+    }
     let KcVerdict::Eligible(call) = plan.kc_classify(front, g, b, prologue)? else {
         return Ok(None);
     };
@@ -1899,10 +1908,11 @@ fn kc_replay_fits(
 
 /// The release generation (`lean_plan kcbundle`, the process maps as the decoded arm's source):
 /// group `g`, whose decoded arm reproduced its capture, adds to its key's record. The key's first
-/// group runs the decoded arm five more times: with the absorbed commit label / fork index moved
+/// group runs the decoded arm six more times: with the absorbed commit label / fork index moved
 /// (`census_hook::OVR_LABEL / OVR_FORK`: each literal's label and fork bytes and their places),
-/// and with every affine coefficient and constant of its buses at its marker
-/// (`census_hook::OVR_AFF`: each literal's affine source); it derives the record
+/// and with every affine coefficient and constant of its buses at its marker, then at its second
+/// marker (`census_hook::OVR_AFF`, `kc_shape::MARK_HI`: each literal's affine source); it derives
+/// the record
 /// ([`super::super::kc_bundle::GenRec::derive`]). Every later group must give the record's lanes.
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]
@@ -1943,41 +1953,47 @@ fn kc_collect_record(
         }
     }
     // The key's first group: the label's and the fork index's byte places, then the affine
-    // sources.
+    // sources (two independent marker sets, review F3).
     const M: u64 = 0x8877_6655_4433_2211;
-    let mut moved =
-        |label: Option<u64>, fork: Option<u64>, aff: bool| -> Result<Vec<u64>, String> {
-            hook::OVR_LABEL.with(|x| x.set(label));
-            hook::OVR_FORK.with(|x| x.set(fork));
-            hook::OVR_AFF.with(|x| x.set(aff));
-            let r = kc_decoded_run(
-                b,
-                plan,
-                front,
-                g,
-                args,
-                front_end,
-                absolute,
-                DecodeFrom::Process,
-            );
-            hook::OVR_LABEL.with(|x| x.set(None));
-            hook::OVR_FORK.with(|x| x.set(None));
-            hook::OVR_AFF.with(|x| x.set(false));
-            match r? {
-                Some((v, s, a, o)) if s.as_ref() == stream && a == addrs && o == outs => Ok(v),
-                Some(_) => {
-                    Err("a moved label, fork index or affine source changes its structure".into())
-                }
-                None => Err("not decodable with a moved label, fork index or affine source".into()),
+    let undeclared = std::cell::Cell::new(0u64);
+    let mut moved = |label: Option<u64>, fork: Option<u64>, aff: u8| -> Result<Vec<u64>, String> {
+        hook::OVR_LABEL.with(|x| x.set(label));
+        hook::OVR_FORK.with(|x| x.set(fork));
+        hook::OVR_AFF.with(|x| x.set(aff != 0));
+        super::super::kc_shape::MARK_HI.with(|x| x.set(aff == 2));
+        let r = kc_decoded_run(
+            b,
+            plan,
+            front,
+            g,
+            args,
+            front_end,
+            absolute,
+            DecodeFrom::Process,
+        );
+        hook::OVR_LABEL.with(|x| x.set(None));
+        hook::OVR_FORK.with(|x| x.set(None));
+        hook::OVR_AFF.with(|x| x.set(false));
+        super::super::kc_shape::MARK_HI.with(|x| x.set(false));
+        match r? {
+            Some((v, s, a, o, u)) if s.as_ref() == stream && a == addrs && o == outs => {
+                undeclared.set(undeclared.get().max(u));
+                Ok(v)
             }
-        };
+            Some(_) => {
+                Err("a moved label, fork index or affine source changes its structure".into())
+            }
+            None => Err("not decodable with a moved label, fork index or affine source".into()),
+        }
+    };
     let mut all_runs = || -> Result<_, String> {
         Ok((
-            moved(Some(M), None, false)?,
-            moved(Some(0), None, false)?,
-            moved(None, Some(M), false)?,
-            moved(None, Some(0), false)?,
-            moved(None, None, true)?,
+            moved(Some(M), None, 0)?,
+            moved(Some(0), None, 0)?,
+            moved(None, Some(M), 0)?,
+            moved(None, Some(0), 0)?,
+            moved(None, None, 1)?,
+            moved(None, None, 2)?,
         ))
     };
     let runs = all_runs();
@@ -1993,7 +2009,7 @@ fn kc_collect_record(
         }
         Some(m)
     };
-    let derived = runs.and_then(|(l1, l0, f1, f0, marked)| {
+    let derived = runs.and_then(|(l1, l0, f1, f0, marked, marked_hi)| {
         if [l1.len(), l0.len(), f1.len(), f0.len()]
             .iter()
             .any(|&n| n != cap.len())
@@ -2027,11 +2043,14 @@ fn kc_collect_record(
             lanes: &call.lanes,
             places,
             marked: &marked,
+            marked_hi: &marked_hi,
+            undeclared: undeclared.get(),
         }))
     });
     let rec = derived.unwrap_or_else(|why| GenRec {
         rec: Err(why),
         groups: 1,
+        stored: None,
     });
     let mut c = COLLECT
         .lock()

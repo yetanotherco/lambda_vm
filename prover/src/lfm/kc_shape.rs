@@ -358,15 +358,54 @@ pub(crate) fn aff_marker(id: AffId, c: usize) -> u64 {
     (x >> 1).max(2)
 }
 
+/// Review R-KCREPLAY-RO F3: the release generation's second, independent marker for component `c`
+/// of the affine source `id`, in `[2^63, p)` (the upper half of the canonical words, where
+/// [`aff_marker`] never lands): a lane that a non-injective function of its source would leave
+/// unmoved at the low marker (a wrapped-negative test, a sign or a top bit) moves here, and the
+/// generation then refuses its key ([`super::kc_bundle::GenRec`] requires both runs to agree).
+#[cfg_attr(not(any(test, feature = "canon-tiers")), allow(dead_code))]
+pub(crate) fn aff_marker_hi(id: AffId, c: usize) -> u64 {
+    let mut x = 0x4b43_4849_4d41_524bu64; // "KCHIMARK"
+    for v in [
+        u64::from(id.set),
+        u64::from(id.table),
+        u64::from(id.interaction),
+        u64::from(id.component),
+        u64::from(id.part),
+        c as u64,
+    ] {
+        x = x.wrapping_add(v).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x = z ^ (z >> 31);
+    }
+    // 2^63 + (below 2^62): canonical (below p = 2^64 - 2^32 + 1) and in the upper half.
+    (1u64 << 63) | (x >> 2)
+}
+
+#[cfg(any(test, feature = "canon-tiers"))]
+thread_local! {
+    /// While set (with `census_hook::OVR_AFF`), [`marked_bus`] takes the second marker set
+    /// ([`aff_marker_hi`]); the release generation's second marker run. Set by code only, never
+    /// by a proof or env.
+    pub(crate) static MARK_HI: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 /// `shapes` (one table's interactions, set `set`, table `table` as [`affine_lanes`] names them)
 /// with every coefficient and every constant [`affine_lanes`] reads replaced by its marker
-/// ([`aff_marker`], one per lane component); bus ids and term slots unchanged. The release
-/// generation runs the value-blind body on it to locate each literal lane's affine source.
+/// ([`aff_marker`], one per lane component; [`aff_marker_hi`] while [`MARK_HI`] is set); bus ids
+/// and term slots unchanged. The release generation runs the value-blind body on it to locate
+/// each literal lane's affine source.
 #[cfg_attr(not(any(test, feature = "canon-tiers")), allow(dead_code))]
 pub(crate) fn marked_bus(set: u8, table: u32, shapes: &[Shape]) -> Vec<Shape> {
     use crate::tables::types::FE;
-    let mark =
-        |id: AffId| -> FEE { FEE::new(core::array::from_fn(|c| FE::from(aff_marker(id, c)))) };
+    #[cfg(any(test, feature = "canon-tiers"))]
+    let hi = MARK_HI.with(core::cell::Cell::get);
+    #[cfg(not(any(test, feature = "canon-tiers")))]
+    let hi = false;
+    let marker = if hi { aff_marker_hi } else { aff_marker };
+    let mark = |id: AffId| -> FEE { FEE::new(core::array::from_fn(|c| FE::from(marker(id, c)))) };
     shapes
         .iter()
         .enumerate()
