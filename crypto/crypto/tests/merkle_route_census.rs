@@ -104,4 +104,35 @@ fn the_verifiers_open_trees_through_the_capped_check() {
         body.contains("siblings.len() != depth - c") && body.contains("index >> depth != 0"),
         "the capped check lost its exact-length or index check:\n{body}"
     );
+    // The one other route, a tree's openings together, holds the same two: every position under
+    // `2^depth`, and the climb of exactly `depth` levels that ends on one node.
+    let frontier = std::fs::read_to_string(root.join("crypto/crypto/src/merkle_tree/frontier.rs"))
+        .expect("read frontier.rs");
+    let body = |name: &str| {
+        let rest = frontier.split(name).nth(1).expect(name);
+        rest.split("\n}\n").next().unwrap().to_string()
+    };
+    assert!(body("pub fn verify_frontier").contains("if !in_tree(depth, "));
+    assert!(body("fn in_tree").contains("positions.all(|at| at >> depth == 0)"));
+    let climb = body("fn climb");
+    assert!(climb.contains("for level in 0..depth {"), "{climb}");
+    assert!(climb.contains("top.next().is_none().then_some(root)"), "{climb}");
+    // It is the WHIR round verifier's alone, behind the chain's own path form.
+    let mut files = Vec::new();
+    for dir in ["crypto", "prover/src", "bin/cli/src"] {
+        rust_files(&root.join(dir), &mut files);
+    }
+    let users: Vec<_> = files
+        .iter()
+        .filter(|file| !file.ends_with("merkle_tree/frontier.rs"))
+        .filter(|file| {
+            let text = std::fs::read_to_string(file).expect("read");
+            text.contains("verify_frontier")
+        })
+        .collect();
+    assert_eq!(
+        users,
+        [&root.join("crypto/multilinear/src/whir_round.rs")],
+        "a new caller of the frontier check"
+    );
 }
