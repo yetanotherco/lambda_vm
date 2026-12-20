@@ -623,9 +623,11 @@ fn relocate(
 
 /// The memory argument's premises on one body (a segment of the program, before relocation),
 /// checked at ROM build: no two send slots at one address (a cell written twice), no write at
-/// address 0 (the witness-multiplicity sink), and every read either has its writer earlier in
-/// the body or is a declared argument (an outside word, address 0 or an absolute release
-/// constant; a read of a cell the body writes later has no writer the body can name).
+/// address 0 (the witness-multiplicity sink), no read of address 0 (padding rows and absent
+/// slots send there, any value with any count, so the prover would choose what the read sees;
+/// an instruction's unused operands also hold 0 and are not reads), and every read either has
+/// its writer earlier in the body or is a declared argument (an outside word or an absolute
+/// release constant; a read of a cell the body writes later has no writer the body can name).
 pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
     let mut writer: HashMap<u64, usize> = HashMap::new();
     let mut tmp = Vec::new();
@@ -648,6 +650,9 @@ pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
         tmp.clear();
         ins.reads_into(&mut tmp);
         for a in &tmp {
+            if a.0 == 0 {
+                return Err(format!("instruction {i} reads address 0 (the sink)"));
+            }
             if let Some(&j) = writer.get(&a.0)
                 && j >= i
             {
@@ -5759,11 +5764,6 @@ pub(crate) mod tests {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
-    /// The group-cap retry ([`crate::block_whir::SlotPacking::Ordinary`]) against the release key:
-    /// each block of `DBG_INPUTS` (comma list of private-input files, `BLOCK_WHIR_ELF`) proved by
-    /// the production base twice, with the up-front group-cap choice and with it skipped
-    /// ([`crate::block_whir::Deviations::skip_group_cap_choice`]: the packer refuses at the cap and
-    /// the retry proves); each proof verified (CPU verifier) and its statement's level 1 closed
     fn load_key(path: &str) -> (Vec<Vec<u8>>, std::collections::BTreeMap<[u64; 4], String>) {
         let text = std::fs::read_to_string(path).expect("the key file");
         let (mut roots, mut consts) = (Vec::new(), std::collections::BTreeMap::new());
@@ -5785,6 +5785,11 @@ pub(crate) mod tests {
         (roots, consts)
     }
 
+    /// The group-cap retry ([`crate::block_whir::SlotPacking::Ordinary`]) against the release key:
+    /// each block of `DBG_INPUTS` (comma list of private-input files, `BLOCK_WHIR_ELF`) proved by
+    /// the production base twice, with the up-front group-cap choice and with it skipped
+    /// ([`crate::block_whir::Deviations::skip_group_cap_choice`]: the packer refuses at the cap and
+    /// the retry proves); each proof verified (CPU verifier) and its statement's level 1 closed
     /// against the release ROM (`DBH_ROM_IN`; prepared roots and constants from `DBH_KEY_IN`).
     /// Prints `DBG <input> <arm>` lines; the retry's `ROUTE2 SLOT FALLBACK` line goes to stderr.
     #[test]
@@ -6297,11 +6302,11 @@ mod release_rule_tests {
     /// An honest body passes; one mutant per premise of the memory argument is refused.
     #[test]
     fn body_premises_refuse_each_mutant() {
-        // Reads an outside cell (7), address 0 and its own earlier write.
-        let honest = vec![add(10, 7, 0), add(11, 10, 7)];
+        // Reads two outside cells (7, 8) and its own earlier write.
+        let honest = vec![add(10, 7, 8), add(11, 10, 7)];
         check_body_premises(&honest).unwrap();
         // Two send slots at one address.
-        let e = check_body_premises(&[add(10, 7, 0), add(10, 7, 7)]).unwrap_err();
+        let e = check_body_premises(&[add(10, 7, 8), add(10, 7, 7)]).unwrap_err();
         assert!(e.contains("two send slots"), "{e}");
         // A write at the sink.
         let e = check_body_premises(&[add(0, 7, 7)]).unwrap_err();
@@ -6315,6 +6320,37 @@ mod release_rule_tests {
         assert!(r.is_err());
     }
 
+    /// A body that reads address 0 is refused by name, at every operand, and by the ROM build; an
+    /// operand its instruction does not use also holds 0 and is no read.
+    #[test]
+    fn a_body_that_reads_address_0_is_refused() {
+        let op = |op, x, y, z| Instr::BaseAlu {
+            op,
+            out: Addr(10),
+            a: Addr(x),
+            b: Addr(y),
+            c: Addr(z),
+            mult: 0,
+        };
+        let mul_add = super::super::instr::BaseOp::MulAdd;
+        check_body_premises(&[add(10, 7, 8)]).expect("an unused third operand at 0");
+        check_body_premises(&[op(mul_add, 7, 8, 9)]).expect("three outside reads");
+        for (x, y, z) in [(0, 8, 9), (7, 0, 9), (7, 8, 0)] {
+            let e = check_body_premises(&[op(mul_add, x, y, z)]).unwrap_err();
+            assert_eq!(e, "instruction 0 reads address 0 (the sink)");
+        }
+        let pack = Instr::Pack {
+            out: Addr(10),
+            lanes: [Addr(7), Addr(8), Addr(0), Addr(9)],
+            mult: 0,
+        };
+        let e = check_body_premises(&[pack]).unwrap_err();
+        assert_eq!(e, "instruction 0 reads address 0 (the sink)");
+        let mask = mult_mask();
+        let r = std::panic::catch_unwind(|| derive(&[add(10, 7, 0)], 0, 0, &[], &mask, "mutant"));
+        assert!(r.is_err(), "the ROM build refuses it");
+    }
+
     /// A ROM file names each body by its own template id under the release digest: a body stored
     /// under another body's id, a changed cell or a changed header digest is refused at load.
     #[test]
@@ -6322,7 +6358,7 @@ mod release_rule_tests {
         use super::tests::{load_rom, rom_digest, save_rom};
         let mask = mult_mask();
         let mut rom: HashMap<u128, Option<Arc<Body>>> = HashMap::new();
-        for seg in [vec![add(10, 7, 0)], vec![add(10, 7, 0), add(11, 10, 7)]] {
+        for seg in [vec![add(10, 7, 8)], vec![add(10, 7, 8), add(11, 10, 7)]] {
             let (h, _, b) = derive(&seg, 0, 0, &[], &mask, "t");
             assert_eq!(body_id(&b), h, "the id is the template's");
             rom.insert(h, Some(Arc::new(b)));

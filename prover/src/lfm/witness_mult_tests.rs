@@ -133,7 +133,7 @@ fn the_free_columns_are_the_send_counts() {
 /// [`whir_lfm_airs_with`], the lean tables from [`B3lAirs`] (one chunk of
 /// each), and `B2L_HEAD` from the function [`B3lAirs`] builds it from (its
 /// chunks exist only under a BLAKE2b feature).
-fn chip_airs() -> Vec<(String, Vec<BusInteraction>, usize)> {
+pub(super) fn chip_airs() -> Vec<(String, Vec<BusInteraction>, usize)> {
     let options = super::wlfm::air_options();
     let fixed = whir_lfm_airs_with(&options, true);
     // The BLAKE2b fields exist only under a BLAKE2b feature; the update fills them there.
@@ -171,7 +171,7 @@ fn chip_airs() -> Vec<(String, Vec<BusInteraction>, usize)> {
 
 /// The instruction group a chip's AIR reads its prefix from; `None` for a
 /// chip with no program group (the range table, the round and byte tables).
-fn group_of<'a>(g: &'a LfmColumnGroups, name: &str) -> Option<&'a ColumnGroup> {
+pub(super) fn group_of<'a>(g: &'a LfmColumnGroups, name: &str) -> Option<&'a ColumnGroup> {
     Some(match name {
         "LFM_CONST" => &g.const_,
         "LFM_BALU" => &g.balu,
@@ -190,13 +190,13 @@ fn group_of<'a>(g: &'a LfmColumnGroups, name: &str) -> Option<&'a ColumnGroup> {
     })
 }
 
-fn is_mem(i: &BusInteraction) -> bool {
+pub(super) fn is_mem(i: &BusInteraction) -> bool {
     i.bus_id == u64::from(BusId::LfmMem)
 }
 
 /// The address column of an `LfmMem` token: its first value, one column
 /// taken as it is. Any other form fails the test (a new form needs a look).
-fn addr_column(name: &str, i: &BusInteraction) -> usize {
+pub(super) fn addr_column(name: &str, i: &BusInteraction) -> usize {
     match i.values.first() {
         Some(BusValue::Packed {
             start_column,

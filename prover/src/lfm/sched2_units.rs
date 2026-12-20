@@ -1617,6 +1617,170 @@ pub(crate) mod tests {
             NONE, compiler::chip, layout, leaf_cut, log2_ceil, page_order_v2, random_point,
             unit_ranges,
         };
+    /// The live reads of a stored body, by what its columns hold: (a word's, a constant's other
+    /// than 0, the constant 0's). A read's column and its gate are the AIR's own (`mem`, per chip);
+    /// a word is an address the schedule's premises check, a constant is what the body fixes.
+    #[cfg(feature = "canon-tiers")]
+    fn stored_reads(
+        b: &super::super::super::Body,
+        mem: &[(usize, usize, stark::lookup::Multiplicity)],
+    ) -> [usize; 3] {
+        use super::super::super::NONE;
+        let mut n = [0usize; 3];
+        for (c, col, gate) in mem {
+            let w = b.width[*c];
+            for row in 0..b.rows[*c] as usize {
+                let at = |x: usize| (&b.cst[*c][row * w + x], b.word[*c][row * w + x]);
+                let on = gate.evaluate_with::<crate::tables::types::GoldilocksField, _>(|x| {
+                    let (v, word) = at(x);
+                    assert_eq!(word, NONE, "a read's gate is a constant of the body");
+                    *v
+                });
+                if on == FE::zero() {
+                    continue;
+                }
+                let (v, word) = at(*col);
+                n[if word != NONE {
+                    0
+                } else {
+                    1 + usize::from(canon(v) == 0)
+                }] += 1;
+            }
+        }
+        n
+    }
+
+    /// No file of a release holds a read of address 0: no stored body of the ROM
+    /// (`LAMBDA_DESIGNB_KEY`) fixes one in its columns, and no macro record
+    /// (`LAMBDA_DESIGNB_MACROS`) and no template of the bundle (`LAMBDA_DESIGNB_KC_BUNDLE`, made
+    /// by this build) names 0 as an outside read. First the check itself, on a body with one
+    /// read moved to 0.
+    #[cfg(feature = "canon-tiers")]
+    #[test]
+    #[ignore = "reads the release files; box only"]
+    fn no_release_file_reads_address_0() {
+        use super::super::super::verify::{release_key, release_macros};
+        use crate::lfm::witness_mult_tests::{addr_column, chip_airs, group_of, is_mem};
+        let g = crate::lfm::compiler::emit_rows(&[], 0, 0).take_groups();
+        let chips = g.as_array();
+        let mut mem = Vec::new();
+        for (name, interactions, _) in chip_airs() {
+            let Some(x) = group_of(&g, &name) else {
+                assert!(!interactions.iter().any(is_mem), "{name}: no program group");
+                continue;
+            };
+            let c = chips.iter().position(|y| std::ptr::eq(*y, x)).unwrap();
+            let reads = interactions.iter().filter(|i| is_mem(i) && !i.is_sender);
+            mem.extend(reads.map(|i| (c, addr_column(&name, i), i.multiplicity.clone())));
+        }
+        // The check sees a read of 0 a body fixes: 7 is an outside word, 5 a release constant.
+        let ins = Instr::BaseAlu {
+            op: crate::lfm::instr::BaseOp::Add,
+            out: Addr(10),
+            a: Addr(7),
+            b: Addr(5),
+            c: Addr(0),
+            mult: 0,
+        };
+        let absolute: Vec<bool> = (0..11).map(|a| a == 5).collect();
+        let mask = mult_mask();
+        let (_, _, mut b) = super::super::super::derive(&[ins], 0, 0, &absolute, &mask, "control");
+        assert_eq!(stored_reads(&b, &mem), [1, 1, 0], "one word, one constant");
+        let alu = crate::lfm::compiler::chip::BALU;
+        let five = b.cst[alu].iter().zip(&b.word[alu]);
+        let five = five
+            .enumerate()
+            .filter(|(_, (v, w))| canon(v) == 5 && **w == super::super::super::NONE);
+        let five: Vec<usize> = five.map(|(i, _)| i).collect();
+        assert_eq!(five.len(), 1);
+        b.cst[alu][five[0]] = FE::zero();
+        assert_eq!(stored_reads(&b, &mem), [1, 0, 1], "the moved read is seen");
+
+        let key = release_key().unwrap().expect("LAMBDA_DESIGNB_KEY");
+        let mut total = [0usize; 3];
+        let mut bad = Vec::new();
+        for (h, b) in &key.rom {
+            let n = stored_reads(b, &mem);
+            (0..3).for_each(|i| total[i] += n[i]);
+            if n[2] != 0 {
+                bad.push(format!("body {h:032x} ({}): {} reads of 0", b.label, n[2]));
+            }
+        }
+        println!(
+            "READ0 ROM: {} bodies, live reads {} by word, {} of a release constant, {} of address 0",
+            key.rom.len(),
+            total[0],
+            total[1],
+            total[2]
+        );
+        // A record's outside reads: a fixed address (`Val`) must not be 0 at any repeat; every
+        // other recipe is an argument or a base, resolved and checked per instance.
+        let named = |p: &Prep| {
+            let (mut fixed, mut zero) = (0usize, 0usize);
+            for &(_, x, d, count, _) in &p.prem.outside {
+                for q in 0..if d == 0 { 1 } else { count } {
+                    if let Rc::Val(v) = rc_moved(&x, d.wrapping_mul(i64::from(q))) {
+                        fixed += 1;
+                        zero += usize::from(v == 0);
+                    }
+                }
+            }
+            (p.prem.outside.len(), fixed, zero)
+        };
+        let (_, file) = release_macros().unwrap().expect("LAMBDA_DESIGNB_MACROS");
+        let mut sum = (0, 0, 0);
+        for k in file.keys() {
+            let rec = file.get(k).expect("a key of the file").expect("a record");
+            let n = named(&Prep::of(&rec, &key.rom, &key.facts).expect("its premises"));
+            sum = (sum.0 + n.0, sum.1 + n.1, sum.2 + n.2);
+            if n.2 != 0 {
+                bad.push(format!("macro record {k}: {} reads of 0", n.2));
+            }
+        }
+        println!(
+            "READ0 MACROS: {} records, {} outside reads, {} at a fixed address, {} at address 0",
+            file.len(),
+            sum.0,
+            sum.1,
+            sum.2
+        );
+        let pieces = crate::lfm::kc_bundle::release_pieces()
+            .unwrap()
+            .expect("LAMBDA_DESIGNB_KC_BUNDLE");
+        super::super::stamp::load(&key.rom, &key.facts).expect("the templates load");
+        let infos = super::super::stamp::infos().expect("templates");
+        let (mut n, mut loaded, mut consts, mut sum) = (0, 0, 0, (0, 0, 0));
+        for ((d, _, reads, _), info) in pieces.stamps().zip(infos) {
+            n += 1;
+            consts += reads.consts.len();
+            let mut zero = usize::from(reads.has_const(0));
+            if let Some(i) = info {
+                loaded += 1;
+                let m = named(&i.prep);
+                sum = (sum.0 + m.0, sum.1 + m.1, sum.2 + m.2);
+                zero += m.2;
+            }
+            if zero != 0 {
+                bad.push(format!(
+                    "template {}: {zero} reads of 0",
+                    crate::lfm::kc_bundle::hex(d)
+                ));
+            }
+        }
+        println!(
+            "READ0 TEMPLATES: {n} ({loaded} with their leaves), {consts} release addresses listed, \
+             {} outside reads, {} at a fixed address, {} at address 0",
+            sum.0, sum.1, sum.2
+        );
+        assert_eq!(n, infos.len());
+        println!(
+            "READ0 SUMMARY: {} {}",
+            bad.len(),
+            if bad.is_empty() { "PASS" } else { "FAIL" }
+        );
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
         let jobs = read_jobs_from(&std::env::var("L3_JOBS").expect("L3_JOBS"));
         let workers: usize = std::env::var("L3_WORKERS")
             .ok()
