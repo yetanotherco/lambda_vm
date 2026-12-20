@@ -1696,6 +1696,31 @@ mod block_form_tests {
     /// is its file version's ([`check_block_form`]): read it, then add it here.
     #[test]
     fn two_places_alone_stamp_the_frontier() {
+        /// The lines of `text` outside its own test modules, which may stand anywhere in a file. A
+        /// module ends at the first closing brace under its first line, as rustfmt lays it out.
+        fn outside_test_modules(text: &str) -> Vec<&str> {
+            let (mut out, mut lines) = (Vec::new(), text.lines().peekable());
+            while let Some(line) = lines.next() {
+                let code = line.trim_start();
+                out.push(line);
+                if !code.starts_with("#[cfg(test)]") && !code.starts_with("#[cfg(all(test,") {
+                    continue;
+                }
+                while let Some(l) = lines.next_if(|l| l.trim_start().starts_with("#[")) {
+                    out.push(l);
+                }
+                let module = |l: &&str| {
+                    let item = l.trim_start();
+                    let item = item.strip_prefix("pub(crate) ").unwrap_or(item);
+                    item.starts_with("mod ") && item.ends_with('{')
+                };
+                if lines.next_if(module).is_some() {
+                    let end = format!("{}}}", &line[..line.len() - code.len()]);
+                    assert!(lines.any(|l| l == end), "a test module without an end");
+                }
+            }
+            out
+        }
         fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).expect("a source directory") {
                 let path = entry.expect("an entry").path();
@@ -1706,6 +1731,10 @@ mod block_form_tests {
                 }
             }
         }
+        // What follows a test module is read.
+        let text = "a\n#[cfg(test)]\nmod t {\n    b {\n    }\n}\nc\n#[cfg(test)]\nfn d() {\n}\n";
+        let read = outside_test_modules(text).join(" ");
+        assert_eq!(read, "a #[cfg(test)] c #[cfg(test)] fn d() { }");
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         rust_files(&src, &mut files);
@@ -1716,11 +1745,12 @@ mod block_form_tests {
                 continue;
             }
             let text = std::fs::read_to_string(&file).expect("read");
-            // A file's own test modules are tests'.
-            let shipped = text.split("#[cfg(test)]\nmod ").next().unwrap_or("");
-            for line in shipped.lines().map(str::trim) {
-                let code = line.split("//").next().unwrap_or("");
-                if code.contains(".with_frontier(") || code.contains("paths = PathForm::Frontier") {
+            for line in outside_test_modules(&text) {
+                let code = line.split("//").next().unwrap_or("").trim();
+                let set = ["paths = ", "paths: "].iter().any(|s| code.contains(s));
+                if (code.contains("with_frontier") && !code.contains("fn with_frontier("))
+                    || (set && code.contains("PathForm::Frontier"))
+                {
                     stamps.push(format!("{name}: {code}"));
                 }
             }
@@ -1732,11 +1762,11 @@ mod block_form_tests {
             [
                 "lfm/levels.rs: a.with_frontier()".to_string(),
                 "lfm/levels.rs: pre = pre.with_frontier()?;".to_string(),
+                // A test's shape, in no shipped build.
+                "lfm/wire.rs: self.config.format.paths = PathForm::Frontier;".to_string(),
                 // The stamp itself, and a prebuild's hand-on to it.
                 format!("{wlfm}artifacts = self.artifacts.with_frontier()?;"),
                 format!("{wlfm}config.format.paths = PathForm::Frontier;"),
-                // A test's shape, in no shipped build.
-                "lfm/wire.rs: self.config.format.paths = PathForm::Frontier;".to_string(),
             ],
             "another place stamps the frontier"
         );
