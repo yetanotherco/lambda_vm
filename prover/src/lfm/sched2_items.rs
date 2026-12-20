@@ -378,6 +378,42 @@ fn red_sums(
     (s0, d0, rp, by_lane(lanes, w))
 }
 
+/// `eq(r[n - d..], ·)` for every `d` in `0..=max`: each table is the one before it with a
+/// variable put on top, so all of them cost what the largest one does.
+fn eq_suffixes(r: &[FEE], max: usize) -> Vec<Vec<FEE>> {
+    let mut out: Vec<Vec<FEE>> = vec![vec![FEE::one()]];
+    for x in r[r.len() - max..].iter().rev() {
+        let last = &out[out.len() - 1];
+        let half = last.len();
+        let mut next = last.clone();
+        next.reserve_exact(half);
+        for i in 0..half {
+            let one = &last[i] * x;
+            next[i] = &last[i] - &one;
+            next.push(one);
+        }
+        out.push(next);
+    }
+    out
+}
+
+/// `eq(r[..h], ·)` for every `h` in `0..=r.len()`: each table is the one before it with a
+/// variable put at the bottom.
+fn eq_prefixes(r: &[FEE]) -> Vec<Vec<FEE>> {
+    let mut out: Vec<Vec<FEE>> = vec![vec![FEE::one()]];
+    for x in r {
+        let last = &out[out.len() - 1];
+        let mut next = Vec::with_capacity(2 * last.len());
+        for e in last {
+            let one = e * x;
+            next.push(e - &one);
+            next.push(one);
+        }
+        out.push(next);
+    }
+    out
+}
+
 /// [`eval_desc`] under the base-relative reduction: per template piece the lanes' sums folded
 /// into the constant (constant lanes, the relative lanes' offsets, the folded deltas) and onto the
 /// anchors and explicit lanes; per page one product per (reduced lane, column).
@@ -402,32 +438,17 @@ pub(crate) fn eval_rel(
     }
     let keys: Vec<((usize, u32, u8), Vec<usize>)> = keys.into_iter().collect();
     let max_d = pages.iter().map(|p| p.d as usize).max().unwrap_or(0);
-    let eqs: Vec<Vec<FEE>> = (0..=max_d)
-        .map(|d| multilinear::eq::eq_evals(&r[n - d..]))
-        .collect();
+    let eqs = eq_suffixes(r, max_d);
     let half = n / 2;
-    let hi_tab = multilinear::eq::eq_evals(&r[..half]);
-    let tops: Vec<Vec<FEE>> = (0..=n)
-        .map(|s| {
-            let h = n - s;
-            if h == 0 {
-                vec![FEE::one()]
-            } else if h <= half {
-                multilinear::eq::eq_evals(&r[..h])
-            } else {
-                multilinear::eq::eq_evals(&r[half..h])
-            }
-        })
-        .collect();
+    let (high, low) = (eq_prefixes(&r[..half]), eq_prefixes(&r[half..]));
     let top_of = |s: usize, idx: u64| -> FEE {
         let h = n - s;
-        if h == 0 {
-            FEE::one()
-        } else if h <= half {
-            tops[s][idx as usize]
+        if h <= half {
+            high[h][idx as usize]
         } else {
             let lo_bits = h - half;
-            &hi_tab[(idx >> lo_bits) as usize] * &tops[s][(idx & ((1u64 << lo_bits) - 1)) as usize]
+            &high[half][(idx >> lo_bits) as usize]
+                * &low[lo_bits][(idx & ((1u64 << lo_bits) - 1)) as usize]
         }
     };
     ph[0] += t0.elapsed().as_nanos() as f64;
@@ -2253,6 +2274,36 @@ pub(crate) mod tests {
             per: it.per,
             kinds: it.kinds.clone(),
             red: it.red.clone(),
+        }
+    }
+
+    fn random_point(n: usize, g: &mut Rng) -> Vec<FEE> {
+        (0..n)
+            .map(|_| FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())]))
+            .collect()
+    }
+
+    /// The nested point tables are the tables built for each size on its own.
+    #[test]
+    fn the_nested_point_tables_are_the_single_ones() {
+        let g = &mut Rng::new(0xE9);
+        for n in 0..=10usize {
+            let r = random_point(n, g);
+            for (h, t) in eq_prefixes(&r).iter().enumerate() {
+                assert_eq!(
+                    *t,
+                    multilinear::eq::eq_evals(&r[..h]),
+                    "{n} variables, first {h}"
+                );
+            }
+            for max in 0..=n {
+                let ts = eq_suffixes(&r, max);
+                assert_eq!(ts.len(), max + 1);
+                for (d, t) in ts.iter().enumerate() {
+                    let want = multilinear::eq::eq_evals(&r[n - d..]);
+                    assert_eq!(*t, want, "{n} variables, last {d} of {max}");
+                }
+            }
         }
     }
 
