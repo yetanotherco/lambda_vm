@@ -1,10 +1,6 @@
 //! BLAKE3 over the lean tables (the prover's `lfm::edsl` BLAKE3 core): the single-chunk chain
 //! framing, from the IV or from a constant midstate, over `u32` halves or over felts.
 
-use alloc::vec;
-use alloc::vec::Vec;
-
-use crate::piece::{OutWord, PieceKey, Ports};
 use crate::{Code, ConstUse, KcBuild};
 
 /// The block length in bytes.
@@ -101,72 +97,36 @@ pub fn chain_from<B: KcBuild>(
     );
     let zero = b.felt_code(Code::Zero);
     let blocks = num_blocks(len_bytes);
-    if first >= blocks {
-        return match start {
-            Cv::Words(d) => (d, None),
-            Cv::Iv => panic!("a chain compresses at least one block"),
-        };
-    }
-    // A piece: the whole chain. Its key the message length, the first block, the stream's length
-    // (a prefix of each block's lanes; the rest are the shared zero), the reversed-digest choice
-    // and the chaining value's form; its ports the start's words, the stream and the zero.
-    let key = PieceKey {
-        label: "wrap_chain",
-        words: vec![
-            len_bytes as u64,
-            first as u64,
-            stream.len() as u64,
-            u64::from(want_rev),
-            u64::from(matches!(start, Cv::Words(_))),
-        ],
-        lits: Vec::new(),
-        elits: Vec::new(),
-    };
-    let mut ports = Ports::<B>::new();
-    if let Cv::Words(words) = start {
-        ports.cell_run(&words);
-    }
-    ports.felt_run(stream);
-    ports.felt_run(&[zero]);
-    type Wrapped<C> = ((OutWord<C>, OutWord<C>), Vec<OutWord<C>>);
-    let ((OutWord(d0), OutWord(d1)), rev): Wrapped<B::Cell> = b.piece(&key, &ports, |b, _| {
-        let mut rev: Option<[B::Cell; 2]> = None;
-        let mut cv = start;
-        for block in first..blocks {
-            b.enter("wrap_block");
-            let message: [B::Cell; 4] = core::array::from_fn(|w| {
-                let lane = |l: usize| {
-                    let g = (block - first) * HALVES_PER_BLOCK + 4 * w + l;
-                    if g < stream.len() { stream[g] } else { zero }
-                };
-                b.pack_word([lane(0), lane(1), lane(2), lane(3)])
-            });
-            let last = block + 1 == blocks;
-            let (out, rev_words) = compress(
-                b,
-                cv,
-                Block::Lanes(message),
-                block_len_of(block, len_bytes),
-                block_flags(block, blocks),
-                last && want_rev,
-            );
-            if rev_words.is_some() {
-                rev = rev_words;
-            }
-            cv = Cv::Words(out);
-            b.leave("wrap_block");
+    let mut rev: Option<[B::Cell; 2]> = None;
+    let mut cv = start;
+    for block in first..blocks {
+        b.enter("wrap_block");
+        let message: [B::Cell; 4] = core::array::from_fn(|w| {
+            let lane = |l: usize| {
+                let g = (block - first) * HALVES_PER_BLOCK + 4 * w + l;
+                if g < stream.len() { stream[g] } else { zero }
+            };
+            b.pack_word([lane(0), lane(1), lane(2), lane(3)])
+        });
+        let last = block + 1 == blocks;
+        let (out, rev_words) = compress(
+            b,
+            cv,
+            Block::Lanes(message),
+            block_len_of(block, len_bytes),
+            block_flags(block, blocks),
+            last && want_rev,
+        );
+        if rev_words.is_some() {
+            rev = rev_words;
         }
-        let Cv::Words([d0, d1]) = cv else {
-            unreachable!("the chain compressed a block")
-        };
-        let rev = rev.map_or(Vec::new(), |[r0, r1]| vec![OutWord(r0), OutWord(r1)]);
-        ((OutWord(d0), OutWord(d1)), rev)
-    });
-    let rev = match rev[..] {
-        [OutWord(r0), OutWord(r1)] => Some([r0, r1]),
-        _ => None,
-    };
-    ([d0, d1], rev)
+        cv = Cv::Words(out);
+        b.leave("wrap_block");
+    }
+    match cv {
+        Cv::Words(d) => (d, rev),
+        Cv::Iv => panic!("a chain compresses at least one block"),
+    }
 }
 
 /// The Merkle parent hash: one compression from the IV of the two digests' four words, under the

@@ -483,7 +483,6 @@ piece.rs: fn put(&self, w: &mut Wires<B>);
 piece.rs: fn take(w: &mut Wires<B>) -> Self;
 piece.rs: pub struct OutExt<E>(pub E);
 piece.rs: pub struct OutFelt<F>(pub F);
-piece.rs: pub struct OutWord<C>(pub C);
 poly.rs: pub fn emit_challenge_powers<B: KcBuild>(b: &mut B, gamma: B::Ext, count: usize) -> Vec<B::Ext> {
 poly.rs: pub fn emit_eq_eval<B: KcBuild>(b: &mut B, r: &[B::Ext], x: &[B::Ext]) -> B::Ext {
 poly.rs: pub fn emit_newton_step<B: KcBuild>(b: &mut B, r: B::Ext, j: usize) -> B::Ext {
