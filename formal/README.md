@@ -334,7 +334,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `signatures.toml` declares it twice, once with an eight-word output and once
   without, as it also does for `MEM_WORD_MSG`, the only two repeated tags among
   its 42 entries — because a write states what it stores and a read has to be
-  told what was there. In logUp a 16-tuple and a 24-tuple never cancel, so the
+  told what was there. The two never cancel against each other in logUp, not
+  because of their lengths (the fingerprint has no length term) but because
+  element 8 is a constant that differs: `1` on a read, `0` on a write. So the
   two live on one `BusId` as independent balances, and the model carries two
   channels under the one name. That is a tension to settle before an ensemble
   holds either, since `Buses/Canonical.lean` keys on the name; neither is
