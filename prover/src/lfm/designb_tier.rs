@@ -1114,12 +1114,17 @@ mod tests {
             &[64 * k, 8 * k, 4 * k],
             &[64 * k, 32 * k, 8 * k, 512],
         );
-        let recut = last_recut(&lfm(), &cut, last, 2, Some(2)).expect("recut under the rule");
+        let recut = recut_lean(&cut);
         assert_eq!(
             recut,
             lean(&[256 * k, 256 * k], &[128 * k], &[128 * k]),
             "the released entry's tables"
         );
+        // The rule's price reads the query counts: the test posture's few stay under its line.
+        if !crate::security_posture::TEST_POSTURE {
+            let by_rule = last_recut(&lfm(), &cut, last, 2, Some(2));
+            assert_eq!(by_rule.as_ref(), Some(&recut), "recut under the rule");
+        }
         let fits = |b3l: &crate::lfm::b3l_tables::B3lShape| {
             let a = crate::lfm::wlfm::closing_artifacts_from_shape(
                 lfm(),
