@@ -4435,20 +4435,20 @@ pub(super) fn verify_blake3_block_compression_using(
     check_last_level_format(last)?;
     refuse_a_panic(|| {
         // Design B's release macros are taken only under a verifier key that pins them.
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         super::designb_host::verify::check_macros_pin(key.verifier_key())?;
         // The level-1 ROM likewise (the digest of the bytes parsed).
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         super::designb_host::verify::check_rom_pin(key.verifier_key())?;
         // The K / C bundle likewise (a version-7 key; the walk's shadow mode).
         // Its pin travels down to the walk (`level1_schedule`): review R-KCREPLAY-RO C2.
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         let kc = Some(super::designb_host::verify::check_kc_pin(
             key.verifier_key(),
         )?);
-        #[cfg(feature = "blake2b-320")]
+        #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
         super::release_files::refuse_key_files()?;
-        #[cfg(feature = "blake2b-320")]
+        #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
         let kc = None;
         // Design B change U: the tier file likewise.
         super::designb_tier::check_tiers_pin(key.verifier_key())?;
@@ -4456,7 +4456,7 @@ pub(super) fn verify_blake3_block_compression_using(
         // Design B with the release key: the plan's lean parts and the walk read the release
         // shape table of the ELF (built once a process).
         let release = match level1_key(LastProof::Tight(body))? {
-            #[cfg(not(feature = "blake2b-320"))]
+            #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
             Some(_) => Some(super::whir_block::lean_plan::release_table(elf)?),
             _ => None,
         };
@@ -5427,7 +5427,7 @@ fn paged_level1_digest(
 /// Design B: level 1's columns digest from the release key ([`super::designb_host::verify`]):
 /// the memory premises on the block's schedule (walked before the shape: [`keyed_shape`]), the
 /// key's bodies laid out as the prover pages them, each digested table's columns at its point.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 fn level1_from_key(
     plan: &WhirBlockPlan,
     key: &super::designb_host::verify::ReleaseKey,
@@ -5491,18 +5491,18 @@ type Level1Checked<'a> = (
 );
 
 /// The design B release key a Tight proof's level 1 is checked from, if one is given.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 type Level1Key = Option<&'static super::designb_host::verify::ReleaseKey>;
-#[cfg(feature = "blake2b-320")]
+#[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
 type Level1Key = Option<std::convert::Infallible>;
 
 /// The K / C pin a verify entry hands down to its walk; a BLAKE2b-320 build has no walk.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 use super::designb_host::verify::KcPin;
-#[cfg(feature = "blake2b-320")]
+#[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
 type KcPin = std::convert::Infallible;
 
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 fn level1_key(last: LastProof<'_>) -> Result<Level1Key, String> {
     match last {
         LastProof::Tight(_) => super::designb_host::verify::release_key(),
@@ -5511,7 +5511,7 @@ fn level1_key(last: LastProof<'_>) -> Result<Level1Key, String> {
     }
 }
 
-#[cfg(feature = "blake2b-320")]
+#[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
 fn level1_key(_: LastProof<'_>) -> Result<Level1Key, String> {
     Ok(None)
 }
@@ -5527,7 +5527,7 @@ fn level1_check<'a>(
     lap: &mut Lap,
 ) -> Result<Level1Checked<'a>, String> {
     match (key, shape) {
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         (Some(key), Level1Shape::Keyed(keyed)) => {
             let words = level1_from_key(plan, key, stop, last_level, &keyed, lap)?;
             let KeyedShape {
@@ -5539,7 +5539,7 @@ fn level1_check<'a>(
             Ok(((build, tables, Vec::new()), points, Some(words)))
         }
         (None, Level1Shape::Pieces(shape)) => {
-            #[cfg(feature = "blake2b-320")]
+            #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
             let _ = (stop, last_level);
             let (pieces, points) = fold_in_pieces(plan, *shape, lap)?;
             Ok((pieces, points, None))
@@ -5552,7 +5552,7 @@ fn level1_check<'a>(
 /// ([`keyed_shape`]), else from the count pass ([`shape_in_pieces`]).
 enum Level1Shape<'a> {
     Pieces(Box<PiecesShape<'a>>),
-    #[cfg(not(feature = "blake2b-320"))]
+    #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
     Keyed(Box<KeyedShape<'a>>),
 }
 
@@ -5560,7 +5560,7 @@ impl Level1Shape<'_> {
     fn build(&self) -> &WlfmBuild {
         match self {
             Self::Pieces(shape) => &shape.build,
-            #[cfg(not(feature = "blake2b-320"))]
+            #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
             Self::Keyed(shape) => &shape.build,
         }
     }
@@ -5570,7 +5570,7 @@ impl Level1Shape<'_> {
 /// its shape from the schedule's rows by chip (each leaf's body's rows, the key's) and the file's
 /// points checked against it. The schedule is the verifier's derivation of level 1's program, so
 /// its rows are the program's: no count pass emits the program a second time.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 pub(crate) struct KeyedShape<'a> {
     pub(crate) build: WlfmBuild,
     pub(crate) points: PointsForTables<'a>,
@@ -5591,13 +5591,13 @@ fn level1_shape<'a>(
     lap: &mut Lap,
     kc: Option<KcPin>,
 ) -> Result<Level1Shape<'a>, String> {
-    #[cfg(feature = "blake2b-320")]
+    #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
     let _ = kc;
     match key {
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         Some(key) => keyed_shape(plan, key, level, points, grouped, lap, kc)
             .map(|shape| Level1Shape::Keyed(Box::new(shape))),
-        #[cfg(feature = "blake2b-320")]
+        #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
         Some(never) => match never {},
         None => shape_in_pieces(plan, level, points, grouped, lap)
             .map(|shape| Level1Shape::Pieces(Box::new(shape))),
@@ -5605,7 +5605,7 @@ fn level1_shape<'a>(
 }
 
 /// [`KeyedShape`]: the walk, the shape of its rows by chip, the points checked.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 pub(crate) fn keyed_shape<'a>(
     plan: &WhirBlockPlan,
     key: &super::designb_host::verify::ReleaseKey,
@@ -5644,7 +5644,7 @@ pub(crate) fn keyed_shape<'a>(
 
 /// Diagnostic (`DBV_CROSS=1`): each digested table's values from the key against the whole
 /// paged program's, at the same points; prints the tables and columns that differ.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 fn cross_check_level1(
     plan: &WhirBlockPlan,
     stop: LevelStop,
@@ -5677,7 +5677,7 @@ fn cross_check_level1(
 
 /// [`cross_check_level1`]'s comparison, also a two-card range leaf's: `a` the artifacts of program
 /// `name` built whole, `mine` the values the verifier computed.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 pub(crate) fn cross_check_tables(
     name: &str,
     a: &WlfmArtifacts,

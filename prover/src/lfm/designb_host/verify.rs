@@ -1175,13 +1175,14 @@ fn units_eval(
     match *v {}
 }
 
-/// The leaves holding B3L rows, in program order, as entries.
+/// The leaves holding rows of chip `c` (B3L or B2L, in emission order), in program order, as
+/// entries.
 #[cfg(feature = "canon-tiers")]
-fn units_b3l(v: &Units, rom: &RomMap) -> Result<Vec<Entry>, String> {
-    v.b3l_entries(rom)
+fn units_lean(v: &Units, rom: &RomMap, c: usize) -> Result<Vec<Entry>, String> {
+    v.lean_entries(rom, c)
 }
 #[cfg(not(feature = "canon-tiers"))]
-fn units_b3l(v: &Units, _: &RomMap) -> Result<Vec<Entry>, String> {
+fn units_lean(v: &Units, _: &RomMap, _: usize) -> Result<Vec<Entry>, String> {
     match *v {}
 }
 
@@ -1583,12 +1584,29 @@ fn check_entries<'k>(key: &'k ReleaseKey, es: &[Entry]) -> Result<EntryChecks<'k
 /// rows of one repeat; refused otherwise. Returns the work in chunks of at most 1,024 repeats
 /// (entry, first repeat, end repeat, the chunk's first row) and the rows in all.
 type B3lChunk = (usize, u64, u64, usize);
+#[cfg(test)]
 fn b3l_chunks(
     entries: &[Entry],
     bodies: &[&Body],
     w: usize,
 ) -> Result<(Vec<B3lChunk>, usize), String> {
-    let c = compiler::chip::B3L;
+    lean_chunks(compiler::chip::B3L, entries, bodies, w)
+}
+
+/// [`b3l_chunks`] for chip `c` (B3L or B2L, the chips kept in emission order): each leaf's rows at
+/// its base word of that chip.
+fn lean_chunks(
+    c: usize,
+    entries: &[Entry],
+    bodies: &[&Body],
+    w: usize,
+) -> Result<(Vec<B3lChunk>, usize), String> {
+    let name = chip_name(c);
+    let wi = if c == compiler::chip::B2L {
+        super::W_B2
+    } else {
+        super::W_B3
+    } as usize;
     let mut chunks = Vec::new();
     let mut at = 0u64;
     for (ei, (e, body)) in entries.iter().zip(bodies).enumerate() {
@@ -1598,11 +1616,11 @@ fn b3l_chunks(
         }
         if body.cst[c].len() != r * w || body.word[c].len() != r * w {
             return Err(format!(
-                "design B verify: template {:032x}'s B3L cells are not its {r} rows of {w}",
+                "design B verify: template {:032x}'s {name} cells are not its {r} rows of {w}",
                 e.body
             ));
         }
-        let (b, d) = (e.base[super::W_B3 as usize], e.stride[super::W_B3 as usize]);
+        let (b, d) = (e.base[wi], e.stride[wi]);
         if b != at || (e.count > 1 && d != r as i64) {
             let i = if b != at {
                 e.first_seg
@@ -1610,12 +1628,8 @@ fn b3l_chunks(
                 e.first_seg + 1
             };
             return Err(format!(
-                "design B verify: leaf {i}'s B3L base {} is not the {} rows before it",
-                if b != at {
-                    b
-                } else {
-                    word_at(e, super::W_B3 as usize, 1)
-                },
+                "design B verify: leaf {i}'s {name} base {} is not the {} rows before it",
+                if b != at { b } else { word_at(e, wi, 1) },
                 if b != at { at } else { at + r as u64 }
             ));
         }
@@ -1642,6 +1656,7 @@ fn b3l_chunks(
 /// only regrouped. Rows past every table are not counted (as the fold, which reads only the
 /// tables' rows); leaves whose rows are not the chip's `real` rows, more or fewer (a missing
 /// leaf's rows would count as zero), and a table past them are refused.
+#[cfg(test)]
 fn b3l_values(
     entries: &[Entry],
     bodies: &[&Body],
@@ -1650,11 +1665,30 @@ fn b3l_values(
     tables: &[(usize, usize, usize)],
     frame: &LevelFrame,
 ) -> Result<Vec<(usize, Vec<FEE>)>, String> {
-    let c = compiler::chip::B3L;
-    let (chunks, total) = b3l_chunks(entries, bodies, w)?;
+    lean_values(compiler::chip::B3L, entries, bodies, w, real, tables, frame)
+}
+
+/// The chips kept in emission order (B3L, and B2L under the 160-bit suite) by name, for refusals.
+fn chip_name(c: usize) -> &'static str {
+    if c == compiler::chip::B2L { "B2L" } else { "B3L" }
+}
+
+/// [`b3l_values`] for chip `c`: B3L, or B2L, which the prover keeps in emission order too (its
+/// rows are tagged by ordinal; [`super::order_fast_full`]).
+fn lean_values(
+    c: usize,
+    entries: &[Entry],
+    bodies: &[&Body],
+    w: usize,
+    real: usize,
+    tables: &[(usize, usize, usize)],
+    frame: &LevelFrame,
+) -> Result<Vec<(usize, Vec<FEE>)>, String> {
+    let name = chip_name(c);
+    let (chunks, total) = lean_chunks(c, entries, bodies, w)?;
     if total != real {
         return Err(format!(
-            "design B verify: the leaves hold {total} B3L rows, the chip {real}"
+            "design B verify: the leaves hold {total} {name} rows, the chip {real}"
         ));
     }
     for &(t, from, n) in tables {
@@ -1663,7 +1697,7 @@ fn b3l_values(
         }
         if from + n > real {
             return Err(format!(
-                "design B verify: B3L table {t} past the chip's rows"
+                "design B verify: {name} table {t} past the chip's rows"
             ));
         }
         let weights = frame.weights[t]
@@ -1671,7 +1705,7 @@ fn b3l_values(
             .expect("a digested table's weights");
         if n > weights.rows() {
             return Err(format!(
-                "design B verify: B3L table {t}: {:?}",
+                "design B verify: {name} table {t}: {:?}",
                 multilinear::Error::VariableCountMismatch {
                     expected: weights.rows(),
                     got: n,
@@ -2104,8 +2138,9 @@ pub(crate) fn level1_values(
 
     // Paged chips: the pages placed in their tables, each table summed at its point.
     let t = std::time::Instant::now();
+    // B2L is never paged: the prover keeps it in emission order ([`super::order_fast_full`]).
     let chips: Vec<usize> = (0..NUM_CHIPS)
-        .filter(|&c| c != chip::B3L || super::B3L_PAGED)
+        .filter(|&c| (c != chip::B3L || super::B3L_PAGED) && c != chip::B2L)
         .collect();
     let jobs_of = |pages: &[Vec<Page>]| -> Result<Vec<(usize, usize, Vec<Page>)>, String> {
         let mut jobs: Vec<(usize, usize, Vec<Page>)> = Vec::new();
@@ -2207,19 +2242,21 @@ pub(crate) fn level1_values(
     }
     stamps.paged = t.elapsed().as_secs_f64();
 
-    // The frame's weights: the B3L chip's tables (emission order) and the fixed tables.
+    // The frame's weights: the emission-order chips' tables (B3L, B2L) and the fixed tables.
     let frame = LevelFrame::new(trows.clone(), &a.counts, points, rows.real, b3_lean)
         .map_err(|r| r.text())?;
     let t = std::time::Instant::now();
-    if !super::B3L_PAGED && rows.real[chip::B3L] > 0 {
-        let c = chip::B3L;
-        // The leaves holding B3L rows, in program order: under the units each unit's runs at its
-        // interface ([`units_b3l`]), else the entries.
+    let lean = [chip::B3L, chip::B2L]
+        .into_iter()
+        .filter(|&c| (c != chip::B3L || !super::B3L_PAGED) && rows.real[c] > 0);
+    for c in lean {
+        // The leaves holding the chip's rows, in program order: under the units each unit's runs
+        // at its interface ([`units_lean`]), else the entries.
         let b3_owned: Vec<Entry>;
         let b3_entries: &[Entry] = match entries {
             Some(e) => e,
             None => {
-                b3_owned = units_b3l(units.expect("entries or units"), &key.rom)?;
+                b3_owned = units_lean(units.expect("entries or units"), &key.rom, c)?;
                 &b3_owned
             }
         };
@@ -2242,7 +2279,8 @@ pub(crate) fn level1_values(
                 _ => None,
             })
             .collect();
-        let b3l = b3l_values(
+        let b3l = lean_values(
+            c,
             b3_entries,
             &bodies,
             rows.width[c],

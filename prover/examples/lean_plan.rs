@@ -14,11 +14,46 @@ use std::collections::HashMap;
 #[cfg(not(feature = "blake2b-320"))]
 use lambda_vm_prover::lfm::whir_block::lean_plan;
 
-/// Design B's release tool: a BLAKE2b-320 build has no key path, so nothing to make or check.
-#[cfg(feature = "blake2b-320")]
+/// Design B's release tool: a BLAKE2b-320 build without design B has no key path, so nothing to
+/// make or check.
+#[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
 fn main() {
     eprintln!("lean_plan: design B is not in a blake2b-320 build");
     std::process::exit(1);
+}
+
+/// Design B's 160-bit build: the ROM pin alone so far (the other release tools are the 128-bit
+/// build's until they are ported).
+#[cfg(all(feature = "blake2b-320", feature = "canon-tiers"))]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("rompin") => rompin(&args),
+        _ => {
+            eprintln!("lean_plan: a blake2b-320 build makes `rompin` only");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `lean_plan rompin <key in> <ROM file> <key out>`: the verifier key pinning the design B level-1
+/// ROM file (`LAMBDA_DESIGNB_KEY`, a version-6 key; its other pins kept).
+fn rompin(args: &[String]) {
+    let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+        &std::fs::read(&args[2]).expect("the key reads"),
+    )
+    .expect("a verifier key");
+    let rom = std::fs::read(&args[3]).expect("the ROM file reads");
+    let out = vk
+        .with_designb_rom(*blake3::hash(&rom).as_bytes())
+        .to_bytes();
+    std::fs::write(&args[4], &out).expect("the key writes");
+    println!(
+        "ROMPIN rom {} -> key {} bytes, blake3 {}",
+        blake3::hash(&rom).to_hex(),
+        out.len(),
+        blake3::hash(&out).to_hex()
+    );
 }
 
 #[cfg(not(feature = "blake2b-320"))]
@@ -920,25 +955,7 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
-        Some("rompin") => {
-            // `lean_plan rompin <key in> <ROM file> <key out>`: the verifier key pinning the design
-            // B level-1 ROM file (`LAMBDA_DESIGNB_KEY`, a version-6 key; its other pins kept).
-            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
-                &std::fs::read(&args[2]).expect("the key reads"),
-            )
-            .expect("a verifier key");
-            let rom = std::fs::read(&args[3]).expect("the ROM file reads");
-            let out = vk
-                .with_designb_rom(*blake3::hash(&rom).as_bytes())
-                .to_bytes();
-            std::fs::write(&args[4], &out).expect("the key writes");
-            println!(
-                "ROMPIN rom {} -> key {} bytes, blake3 {}",
-                blake3::hash(&rom).to_hex(),
-                out.len(),
-                blake3::hash(&out).to_hex()
-            );
-        }
+        Some("rompin") => rompin(&args),
         Some("kcbundle") => {
             // `lean_plan kcbundle <key> <elf> <out> <proof>...` (built with `--features
             // canon-tiers`; the design B environment set as for a verify: LAMBDA_DESIGNB_KEY,

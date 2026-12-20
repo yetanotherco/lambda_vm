@@ -1160,13 +1160,18 @@ impl V2 {
         (t, n, ids)
     }
 
-    /// The leaves holding B3L rows, in program order, as entries: the front's and the tail's
-    /// as they are; each unit's runs of such a template at its interface, a run whose recipes
-    /// all resolve affinely as one entry ([`super::resolve_run`]), else leaf by leaf
-    /// ([`super::leaf_words`], its literal lanes from the run's first lane).
+    /// The leaves holding B3L rows, in program order, as entries ([`Self::lean_entries`]).
     pub(crate) fn b3l_entries(&self, rom: &RomMap) -> Result<Vec<Entry>, String> {
+        self.lean_entries(rom, compiler::chip::B3L)
+    }
+
+    /// The leaves holding rows of chip `b3` (B3L or B2L, the chips kept in emission order), in
+    /// program order, as entries: the front's and the tail's as they are; each unit's runs of such
+    /// a template at its interface, a run whose recipes all resolve affinely as one entry
+    /// ([`super::resolve_run`]), else leaf by leaf ([`super::leaf_words`], its literal lanes from
+    /// the run's first lane).
+    pub(crate) fn lean_entries(&self, rom: &RomMap, b3: usize) -> Result<Vec<Entry>, String> {
         let parts = self.parts.as_ref().ok_or("the units hold no walk")?;
-        let b3 = compiler::chip::B3L;
         let has = |h: &u128| rom.get(h).is_some_and(|b| b.rows[b3] > 0);
         let copy = |e: &Entry| Entry {
             body: e.body,

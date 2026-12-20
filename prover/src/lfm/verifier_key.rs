@@ -604,7 +604,10 @@ impl VerifierKey {
     /// lacks by name, when the design B release key is given (its verifier builds no prepared
     /// column, [`KeyMode::Strict`]); else [`KeyMode::Read`].
     pub(crate) fn read_mode(&self) -> KeyMode<'_> {
-        #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+        #[cfg(all(
+            feature = "parallel",
+            any(not(feature = "blake2b-320"), feature = "canon-tiers")
+        ))]
         if matches!(super::designb_host::verify::release_key(), Ok(Some(_))) {
             return KeyMode::Strict(self);
         }

@@ -85,8 +85,9 @@ fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
     ))
 }
 
-/// ★ A BLAKE2b-320 build derives level 1 itself and has no release key path: a file of the release
-/// key given to its verifier is refused by name, never ignored.
+/// ★ Where a BLAKE2b-320 build derives level 1 itself and has no release key path (every 160-bit
+/// two-card file; a one-card file in the build without design B's `canon-tiers`), a file of the
+/// release key given to its verifier is refused by name, never ignored.
 #[cfg(feature = "blake2b-320")]
 pub(crate) fn refuse_key_files() -> Result<(), String> {
     key_files_rule(|env| std::env::var_os(env).is_some())
