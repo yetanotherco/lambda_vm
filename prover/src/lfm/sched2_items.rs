@@ -567,7 +567,10 @@ impl V3 {
         for (ii, it) in self.items.iter().enumerate() {
             let t = &self.tmpls[it.tmpl];
             if it.leaf0 != at {
-                return Err(format!("layout v3: item {ii} starts at leaf {}, not {at}", it.leaf0));
+                return Err(format!(
+                    "layout v3: item {ii} starts at leaf {}, not {at}",
+                    it.leaf0
+                ));
             }
             let nb = t.bodies.len();
             for q in 0..it.n as usize {
@@ -578,7 +581,9 @@ impl V3 {
                     };
                     let (a, b) = (t.woff[j] as usize, t.woff[j + 1] as usize);
                     if body != t.bodies[j] || words.len() != b - a {
-                        return Err(format!("layout v3: item {ii} repeat {q} leaf {j}: another body"));
+                        return Err(format!(
+                            "layout v3: item {ii} repeat {q} leaf {j}: another body"
+                        ));
                     }
                     for (w, li) in (a..b).enumerate() {
                         let lane = t.lane[li] as usize;
@@ -597,7 +602,10 @@ impl V3 {
             at += it.n as usize * nb;
         }
         if at != leaves.len() {
-            return Err(format!("layout v3: the items hold {at} leaves, the walk {}", leaves.len()));
+            return Err(format!(
+                "layout v3: the items hold {at} leaves, the walk {}",
+                leaves.len()
+            ));
         }
         Ok(at)
     }

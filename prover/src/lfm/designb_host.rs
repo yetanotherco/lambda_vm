@@ -1931,7 +1931,9 @@ pub(crate) fn page_order_v3(
     let mut at = 0usize;
     for (i, &(leaf0, per, rows, count)) in items.iter().enumerate() {
         if leaf0 != at || per == 0 {
-            return Err(format!("layout v3: item {i} starts at leaf {leaf0}, not {at}"));
+            return Err(format!(
+                "layout v3: item {i} starts at leaf {leaf0}, not {at}"
+            ));
         }
         for q in 0..count as usize {
             let lo = at + q * per;
@@ -1940,14 +1942,19 @@ pub(crate) fn page_order_v3(
                 .ok_or_else(|| format!("layout v3: item {i} runs past the leaves"))?;
             for c in 0..NUM_CHIPS {
                 if rep.iter().map(|r| u64::from(r[c])).sum::<u64>() != rows[c] {
-                    return Err(format!("layout v3: item {i} repeat {q}: chip {c}'s rows differ"));
+                    return Err(format!(
+                        "layout v3: item {i} repeat {q}: chip {c}'s rows differ"
+                    ));
                 }
             }
         }
         at += per * count as usize;
     }
     if at != seg_rows.len() {
-        return Err(format!("layout v3: the items hold {at} of {} leaves", seg_rows.len()));
+        return Err(format!(
+            "layout v3: the items hold {at} of {} leaves",
+            seg_rows.len()
+        ));
     }
     let layout: Vec<Item> = items
         .iter()
