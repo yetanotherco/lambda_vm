@@ -235,10 +235,22 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
-    // The published file: `LVBLOCK3`, version 9, the default profile's code,
+    // The published file: `LVBLOCK3`, its version, the default profile's code,
     // its last level's tight body; the profile's chain stop and last level.
+    // Version 14 since level 1's page order version 2; 15 under the canonical
+    // tiers, 21 under design B change U and 23 under its layout v3 (a format
+    // each, refused by the other builds by name).
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
-    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, 9);
+    let version = if cfg!(feature = "designb-v3") {
+        23
+    } else if cfg!(feature = "tier-key") {
+        21
+    } else if cfg!(feature = "canon-tiers") {
+        15
+    } else {
+        14
+    };
+    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, version);
     assert_eq!(super::last_level::TIGHT_WIRE_CODE, 3);
     assert_eq!(ProofCompression::DEFAULT, ProofCompression::One);
     assert_eq!(ProofCompression::DEFAULT.code(), 1);
@@ -377,8 +389,9 @@ const LEVEL_1_BOUND_LEVERS: &str = "WlfmLevers { prep: Digested, final_poly: Off
 
 /// The last level's levers under the default block's binding.
 // `cuts`: route 2's keyed cut, level 2's extension ALU (chip 2) at 2^19 (S2).
+// `witness_mult`: design B, every level of today's chain (`SOUNDNESS.md` section 8).
 const LAST_LEVEL_BOUND_LEVERS: &str = "WlfmLevers { prep: EvaluatedBound, final_poly: Vars(9), \
-     fold: None, first_fold: Some(4), shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {2: 19}, witness_mult: false }";
+     fold: None, first_fold: Some(4), shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {2: 19}, witness_mult: true }";
 
 /// [`DEFAULT_BLOCK_LAST`]'s levers under BLAKE3, as `Debug` prints them.
 // `cuts`: none on an unbound level (S2's lever).
