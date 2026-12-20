@@ -694,10 +694,19 @@ const DESIGNB_V3: bool = cfg!(feature = "designb-v3");
 /// [`LAST_FILE_VERSION_TIER_KEY`] under design B layout v3 (feature `designb-v3`): level 1 in
 /// page order version 3 (its items: a group's piece calls by template, a K / C group's release
 /// macro's closed items, [`super::designb_host::sched2::kcclose`]). A build with and a build
-/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 33 since the
-/// last proof carries Merkle frontiers (28: the recut last level with paths; 23: before the recut;
-/// 22: every K / C leaf glue, before the K / C groups' closed items changed the page order).
-pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 33;
+/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 44 since the
+/// straight ladder's steps and the chain's rounds are piece calls, which moves their rows' pages
+/// ([`LAST_FILE_VERSIONS_BEFORE_STEP_PIECES`]: 33; 28: the recut last level with paths; 23: before
+/// the recut; 22: every K / C leaf glue, before the K / C groups' closed items changed the page
+/// order).
+pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 44;
+
+/// The retired versions of layout v3's files whose straight ladder steps and chain rounds were paged
+/// as glue, outside any piece call: one card (33), the range file (0xa1), design W's (0xa3). The
+/// same program, other pages. No reader reads them; they are refused at the header by name
+/// ([`earlier_format_refusal`]) and named so no new file takes their numbers.
+pub const LAST_FILE_VERSIONS_BEFORE_STEP_PIECES: [u8; 3] =
+    [33, CLUSTER_FILE_VERSIONS | 33, CLUSTER_FILE_VERSIONS | 35];
 
 /// The retired versions of change U's files whose last proof carries a path at each opening: one
 /// card in page order version 2 (27) and layout v3 (28), the range files (0x9b, 0x9e) and design
@@ -739,11 +748,16 @@ const RELEASE_FILE_VERSIONS: [u8; 6] = [
 ];
 
 /// The versions of the experimental build whose last level the host evaluates (feature `tier-eval`),
-/// in page order version 2 and layout v3: one card (36, 37) and, with the cluster bit, the range
-/// files (0xa4, 0xa5); then design W's (0xa6, 0xa7). Its last proof carries paths, so it never
+/// in page order version 2 and layout v3: one card (36, 46) and, with the cluster bit, the range
+/// files (0xa4, 0xae); then design W's (0xa6, 0xaf). Its last proof carries paths, so it never
 /// shares a number with a release build's files, which close with frontiers: a version has one
 /// form ([`check_block_form`]).
-pub const LAST_FILE_VERSIONS_TIER_EVAL: [u8; 4] = [36, 37, 38, 39];
+pub const LAST_FILE_VERSIONS_TIER_EVAL: [u8; 4] = [36, 46, 38, 47];
+
+/// The experimental build's layout v3 numbers before the step and round pieces
+/// ([`LAST_FILE_VERSIONS_BEFORE_STEP_PIECES`]): 37 and 39, with and without the cluster bit. Refused
+/// by name by every build.
+const LAST_FILE_VERSIONS_TIER_EVAL_BEFORE_STEP_PIECES: [u8; 2] = [37, 39];
 
 /// Layout v3's one-card file with every K / C leaf glue (before the closed items): refused by name
 /// by every tier-key build.
@@ -908,15 +922,15 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
         8
     };
 
-/// [`CLUSTER_COMPRESSION_FILE_VERSION`] under design B layout v3 (0xa1; 0x9e before the Merkle
-/// frontiers, 0x99 before the last level's recut): every range leaf in page
+/// [`CLUSTER_COMPRESSION_FILE_VERSION`] under design B layout v3 (0xac; 0xa1 before the step and
+/// round pieces, 0x9e before the Merkle frontiers, 0x99 before the last level's recut): every range leaf in page
 /// order version 3, as [`LAST_FILE_VERSION_DESIGNB_V3`]'s level 1. Builds with and without layout v3
 /// refuse each other's file by name ([`earlier_format_refusal`]).
-const CLUSTER_DESIGNB_V3: u8 = 33;
+const CLUSTER_DESIGNB_V3: u8 = 44;
 
-/// [`CLUSTER_COMPRESSION_FILE_VERSION_W`] in page order version 2 (0xa2) and in version 3 (0xa3);
-/// 0x9d and 0x9f before the Merkle frontiers, 0x98 and 0x9a before the last level's recut.
-const CLUSTER_W_ORDERS: [u8; 2] = [CLUSTER_FILE_VERSIONS | 34, CLUSTER_FILE_VERSIONS | 35];
+/// [`CLUSTER_COMPRESSION_FILE_VERSION_W`] in page order version 2 (0xa2) and in version 3 (0xad;
+/// 0xa3 before the step and round pieces); 0x9d and 0x9f before the Merkle frontiers, 0x98 and 0x9a before the last level's recut.
+const CLUSTER_W_ORDERS: [u8; 2] = [CLUSTER_FILE_VERSIONS | 34, CLUSTER_FILE_VERSIONS | 45];
 
 /// The two-card files of the tier-key build on the other side of layout v3: change U's, design W's.
 const CLUSTER_FILE_VERSIONS_OTHER_ORDER: [u8; 2] = if DESIGNB_V3 {
@@ -1036,6 +1050,15 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    if LAST_FILE_VERSIONS_BEFORE_STEP_PIECES.contains(&version)
+        || LAST_FILE_VERSIONS_TIER_EVAL_BEFORE_STEP_PIECES
+            .contains(&(version & !CLUSTER_FILE_VERSIONS))
+    {
+        return Some(format!(
+            "block proof version {version:#x}: level 1 paged in layout v3 before the ladder's \
+             steps and the chain's rounds were piece calls; verify it with the release that made it"
+        ));
+    }
     if !super::designb_tier::TIER_LAST_EVALUATED
         && LAST_FILE_VERSIONS_TIER_EVAL.contains(&(version & !CLUSTER_FILE_VERSIONS))
     {
@@ -1651,11 +1674,11 @@ mod order_version_tests {
             refusal.contains(&format!("page order version {other_order}")),
             "{refusal}"
         );
-        // Two cards: change U's file (0xa0 / 0xa1) and design W's (0xa2 / 0xa3), the same way.
+        // Two cards: change U's file (0xa0 / 0xac) and design W's (0xa2 / 0xad), the same way.
         let (own, other) = if DESIGNB_V3 {
-            ([0xa1, 0xa3], [0xa0, 0xa2])
+            ([0xac, 0xad], [0xa0, 0xa2])
         } else {
-            ([0xa0, 0xa2], [0xa1, 0xa3])
+            ([0xa0, 0xa2], [0xac, 0xad])
         };
         assert_eq!(
             own,
@@ -1676,7 +1699,7 @@ mod order_version_tests {
             );
         }
         // Layout v3's file with every K / C leaf glue (22) is refused by both builds by name.
-        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 33);
+        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 44);
         let refusal = earlier_format_refusal(LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE)
             .expect("the glue K / C file is refused");
         assert!(refusal.contains("every K / C leaf glue"), "{refusal}");
@@ -1810,6 +1833,8 @@ mod block_form_tests {
             assert_eq!(LAST_FILE_VERSIONS_TIER_EVAL.contains(&number), evaluated);
             assert!(!LAST_FILE_VERSIONS_BEFORE_FRONTIER.contains(&version));
             assert!(!LAST_FILE_VERSIONS_BEFORE_RECUT.contains(&version));
+            assert!(!LAST_FILE_VERSIONS_BEFORE_STEP_PIECES.contains(&version));
+            assert!(!LAST_FILE_VERSIONS_TIER_EVAL_BEFORE_STEP_PIECES.contains(&number));
         }
         if !evaluated {
             for number in LAST_FILE_VERSIONS_TIER_EVAL {

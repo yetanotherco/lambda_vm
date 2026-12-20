@@ -567,11 +567,12 @@ mod tests {
         let change_u = "design B change U";
         let recut = "before its last level's tables were recut";
         let paths = "before each tree's canonical frontier";
+        let pieces = "before the ladder's steps and the chain's rounds were piece calls";
         let (own, others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             let glue = "before the K / C groups' closed items";
             (
-                33,
+                44,
                 &[
                     (14, tiers),
                     (15, change_u),
@@ -581,6 +582,7 @@ mod tests {
                     (27, paths),
                     (28, paths),
                     (32, order),
+                    (33, pieces),
                 ],
             )
         } else if cfg!(feature = "tier-key") {
@@ -596,7 +598,8 @@ mod tests {
                     (23, recut),
                     (27, paths),
                     (28, paths),
-                    (33, order),
+                    (33, pieces),
+                    (44, order),
                 ],
             )
         } else if cfg!(feature = "canon-tiers") {
@@ -607,7 +610,7 @@ mod tests {
         let (range_own, range_others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             (
-                0xa1,
+                0xac,
                 &[
                     (0x88, tiers),
                     (0x89, change_u),
@@ -620,7 +623,11 @@ mod tests {
                     (0x9e, paths),
                     (0x9f, paths),
                     (0xa0, order),
+                    (0xa1, pieces),
                     (0xa2, order),
+                    (0xa3, pieces),
+                    (0xa5, pieces),
+                    (0xa7, pieces),
                 ],
             )
         } else if cfg!(feature = "tier-key") {
@@ -638,8 +645,10 @@ mod tests {
                     (0x9d, paths),
                     (0x9e, paths),
                     (0x9f, paths),
-                    (0xa1, order),
-                    (0xa3, order),
+                    (0xa1, pieces),
+                    (0xa3, pieces),
+                    (0xac, order),
+                    (0xad, order),
                 ],
             )
         } else if cfg!(feature = "canon-tiers") {
