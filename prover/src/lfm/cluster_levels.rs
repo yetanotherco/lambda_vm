@@ -3638,16 +3638,20 @@ pub(crate) fn prove_cluster_block_compression(
         options,
         topology,
         compression,
+        false,
     )?)
 }
 
-/// Assemble a range shipment under the selected published compression profile.
+/// Assemble a range shipment under the selected published compression profile. `keyed`: the
+/// caller held this process's release files to a verifier key, so a refused worker's block may be
+/// proved locally.
 pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
     elf: &'elf [u8],
     input: &[u8],
     options: &BlockOptions,
     topology: &Topology,
     compression: ProofCompression,
+    keyed: bool,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     prove_cluster_attempt(
         ClusterGuest::OneShot(elf),
@@ -3655,6 +3659,7 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
         options,
         topology,
         compression,
+        keyed,
     )
 }
 
@@ -3664,6 +3669,7 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     options: &BlockOptions,
     topology: &Topology,
     compression: ProofCompression,
+    keyed: bool,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     // Before the attempt: an error inside it may be answered by a local proof.
     super::release_files::refuse_without_bundle()?;
@@ -3694,15 +3700,30 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     };
     let ((statement, map, proof, points, join_level, plan), clock, cycles) =
         match retry_disconnected(resident, run) {
-            Ok(result) => result,
-            Err(error)
-                if topology.local_fallback()
-                    && (!resident || matches!(error, crate::Error::ClusterTransport(_))) =>
-            {
+            Ok(result) => {
+                if let Some(session) = guest.session() {
+                    session.all_back();
+                }
+                result
+            }
+            // The handshake cannot tell which side's files or build are the wrong ones. Only a
+            // coordinator held to the release's key knows that its own proof will be taken.
+            Err(error @ crate::Error::ClusterRefused(_)) if topology.local_fallback() && !keyed => {
+                return Err(format!(
+                    "{error}; `fallback local` proves a refused worker's block only under \
+                     --verifier-key, which holds this coordinator's own files to the release"
+                ));
+            }
+            Err(error) if topology.local_fallback() && (!resident || falls_back(&error)) => {
+                if let (Some(session), crate::Error::ClusterStalled(id, _)) =
+                    (guest.session(), &error)
+                {
+                    session.passed_a_limit(*id, topology.workers());
+                }
                 let cuts = topology.resolved_cuts(program, input, options)?;
                 let count = cluster_tcp::count_local_fallback();
                 if let Some(session) = guest.session() {
-                    session.log_gone_workers();
+                    session.log_missing_workers();
                 }
                 eprintln!(
                     "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
@@ -3766,6 +3787,17 @@ pub(crate) fn prove_cluster_fixed_attempt(
             Err("route 2 pair: the attempt proved range levels, not the fixed chain".into())
         }
     }
+}
+
+/// The errors a resident coordinator with `fallback local` answers with its own proof: the worker
+/// is lost, refused or silent, and nothing it sent is used.
+fn falls_back(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::ClusterTransport(_)
+            | crate::Error::ClusterRefused(_)
+            | crate::Error::ClusterStalled(..)
+    )
 }
 
 fn retry_disconnected<T>(

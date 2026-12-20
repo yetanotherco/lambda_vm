@@ -45,6 +45,7 @@ const BUNDLE: usize = 1;
 const ROM: usize = 2;
 const TIERS: usize = 3;
 const RANGE_TIERS: usize = 4;
+const W_LIST: usize = 5;
 
 /// Why this process cannot check a file it proved (`range`: a two-card file), if it cannot. A
 /// verifier takes the release files only under a key that pins them, so a check with no key, or
@@ -191,6 +192,47 @@ impl ReleaseFiles {
         Ok(out)
     }
 
+    /// The environment words of the files the peer `peer` loaded otherwise, joined by commas.
+    pub(crate) fn differing(&self, peer: &Self) -> String {
+        let differ: Vec<&str> = FILES
+            .iter()
+            .zip(self.0.iter().zip(&peer.0))
+            .filter(|(_, (mine, theirs))| mine != theirs)
+            .map(|((_, env), _)| *env)
+            .collect();
+        differ.join(",")
+    }
+
+    /// [`Self::held_to`] for a coordinator at its start, every file it loaded: it may prove
+    /// one-card files too, and the range tier file's rule names design W's list.
+    pub(crate) fn held_at_start(&self, key: &VerifierKey) -> Result<(), String> {
+        self.held_to(key, true)?;
+        if self.0[TIERS].is_some() {
+            self.held_to(key, false)?;
+        }
+        match super::designb_tier::release_range_tiers()? {
+            Some(file) if TIER_KEY => self.list_is_named(&file.rule),
+            _ => Ok(()),
+        }
+    }
+
+    /// The W list is the one the pinned range tier file's rule `rule` names last
+    /// ([`super::cluster_levels::w_rule`]); another chain's rule names none.
+    fn list_is_named(&self, rule: &[u8]) -> Result<(), String> {
+        let named = self.0[W_LIST].is_some_and(|d| {
+            let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+            rule.ends_with(hex.as_bytes())
+        });
+        if named || !super::cluster_levels::is_w_rule(rule) {
+            return Ok(());
+        }
+        let (name, env) = FILES[W_LIST];
+        Err(format!(
+            "the {name} ({env}, {}) is not the one the pinned range tier file names",
+            short(&self.0[W_LIST])
+        ))
+    }
+
     /// Whether the peer (`peer`, named by `who`) loaded the same files: an error names every file
     /// that differs and its digest on both sides.
     pub(crate) fn same_as(&self, peer: &Self, who: &str) -> Result<(), String> {
@@ -219,6 +261,11 @@ impl ReleaseFiles {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(feature = "tier-key")]
+    fn hex_of(d: u8) -> String {
+        format!("{d:02x}").repeat(32)
+    }
 
     /// A list with file `i` at digest `d`, the others not given.
     pub(crate) fn with(i: usize, d: u8) -> ReleaseFiles {
@@ -274,6 +321,26 @@ pub(crate) mod tests {
             assert!(e.contains(FILES[i].1), "{e}");
         }
         assert!(unchecked_without(None, true).unwrap().is_some());
+
+        // A coordinator's start also holds a one-card tier file it was given, and the W list to
+        // the range tier file's rule.
+        files.0[TIERS] = Some([4; 32]);
+        let e = files.held_at_start(&key).unwrap_err();
+        assert!(e.contains(FILES[TIERS].1), "{e}");
+        files
+            .held_at_start(&key.with_designb_tiers([4; 32]))
+            .unwrap();
+        let rule = |d: u8| format!("chain | design W: wraps | W list {}", hex_of(d)).into_bytes();
+        files
+            .list_is_named(b"design U")
+            .expect("no W rule, no list");
+        files.0[W_LIST] = Some([6; 32]);
+        files.list_is_named(&rule(6)).expect("the named list");
+        for other in [Some([7; 32]), None] {
+            files.0[W_LIST] = other;
+            let e = files.list_is_named(&rule(6)).unwrap_err();
+            assert!(e.contains(FILES[W_LIST].1), "{e}");
+        }
     }
 
     /// Only a layout v3 prove needs the bundle, and only a recording may go without it.

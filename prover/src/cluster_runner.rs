@@ -203,6 +203,19 @@ fn read_limited_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 
+/// A coordinator whose own release files are not the ones the release's key pins would have every
+/// file it proves refused, a local fallback's too: with a key given it does not start, and the
+/// error names the file.
+fn hold_release_files(elf: &[u8], key: Option<&VerifierKey>) -> Result<(), RunError> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    key.check(elf)?;
+    ReleaseFiles::loaded()?
+        .held_at_start(key)
+        .map_err(|why| format!("--verifier-key: {why}: refused").into())
+}
+
 /// An in-process coordinator that accepts different private inputs.
 pub struct ResidentCoordinator {
     topology: Topology,
@@ -219,19 +232,22 @@ pub fn read_guest_elf(elf: &Path) -> io::Result<Vec<u8>> {
 }
 
 impl ResidentCoordinator {
-    /// A coordinator whose session proves `elf` ([`read_guest_elf`]'s bytes).
+    /// A coordinator whose session proves `elf` ([`read_guest_elf`]'s bytes), refused if the
+    /// release files it loaded are not the ones `key` pins ([`hold_release_files`]).
     pub fn new(
         topology: &Path,
         elf: Vec<u8>,
         compression: ProofCompression,
         cards: &str,
+        key: Option<&VerifierKey>,
     ) -> Result<Self, RunError> {
         require_cards(cards)?;
         crate::setup::install();
         install_range_format()?;
+        hold_release_files(&elf, key)?;
         Ok(Self {
             topology: Topology::read(topology)?,
-            session: Session::new(elf)?,
+            session: Session::new(elf, key.is_some())?,
             options: BlockOptions::production(),
             compression,
         })
@@ -250,6 +266,7 @@ impl ResidentCoordinator {
                 &self.options,
                 &self.topology,
                 self.compression,
+                self.session.keyed(),
             )?;
             let clock = shipment.stage_clock();
             clock.mark("file-check-start");
@@ -284,6 +301,7 @@ impl ResidentCoordinator {
                 &self.options,
                 &self.topology,
                 self.compression,
+                self.session.keyed(),
             )?;
             let proving_seconds = shipment.proving_seconds_since(start);
             let clock = shipment.stage_clock();
@@ -396,13 +414,7 @@ pub fn prove(
         Some(input) => read_limited_file(input, INPUT_LIMIT)?,
         None => Vec::new(),
     };
-    // A key that does not pin this process's release files would refuse every file it proves.
-    if let Some(key) = key {
-        key.check(&elf_bytes)?;
-        ReleaseFiles::loaded()?
-            .held_to(key, true)
-            .map_err(|why| format!("--verifier-key: {why}: refused"))?;
-    }
+    hold_release_files(&elf_bytes, key)?;
     // Route 2 pair, piece 5: each run one fixed attempt, its file written at `output`.
     if fixed != FixedRequest::Off {
         for run in 1..=runs.get() {
@@ -612,6 +624,7 @@ fn prove_runs(
             options,
             topology,
             settings.compression,
+            key.is_some(),
         )?;
         let clock = shipment.stage_clock();
         let file = shipment.to_archive_bytes()?;

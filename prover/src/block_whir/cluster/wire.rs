@@ -529,10 +529,52 @@ fn check_auth(actual: &[u8], expected: Digest32) -> io::Result<()> {
     Ok(())
 }
 
+/// A peer refused at the handshake by what it runs. `why` is one word for the log: the release
+/// files that differ, by their environment words, or [`BUILD_OR_SETTINGS`].
+#[derive(Debug)]
+pub(super) struct Refused {
+    pub(super) why: String,
+    error: String,
+}
+
+impl Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The failed authentication covers the executable, the proof options, the guest, the topology
+/// and the token together: it cannot say which of them differs.
+pub(super) const BUILD_OR_SETTINGS: &str = "build-or-settings";
+
+fn refused(why: String, error: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, Refused { why, error })
+}
+
+/// [`handshake`], its refusals ([`Refused`]) told apart from a connection that was lost.
+pub(super) fn authenticate(
+    stream: TcpStream,
+    deadline: Instant,
+    token: &Digest32,
+    context: &Digest32,
+    release: &ReleaseFiles,
+    coordinator: bool,
+) -> io::Result<Connection> {
+    handshake(stream, deadline, token, context, release, coordinator).map_err(|error| {
+        let known = error.get_ref().is_some_and(|e| e.is::<Refused>());
+        if known || error.kind() != io::ErrorKind::InvalidData {
+            return error;
+        }
+        refused(BUILD_OR_SETTINGS.into(), error.to_string())
+    })
+}
+
 /// Authenticates the peer, then exchanges the release files both sides loaded (`release` is this
 /// side's): a peer with another one is refused on both sides by the file's name. The context
 /// cannot carry them: two contexts that differ only fail the authentication, without a reason.
-pub(super) fn authenticate(
+fn handshake(
     stream: TcpStream,
     deadline: Instant,
     token: &Digest32,
@@ -627,7 +669,9 @@ impl Connection {
             send()?;
             (peer, "coordinator")
         };
-        release.same_as(&peer, who).map_err(invalid)
+        release
+            .same_as(&peer, who)
+            .map_err(|error| refused(release.differing(&peer), error))
     }
 
     pub fn session_keepalive(&self) -> io::Result<()> {
@@ -930,11 +974,29 @@ pub(super) mod tests {
         for other in [with(1, 8), ReleaseFiles::default()] {
             let (coordinator, worker) = connect(&bundle, &other);
             for (refused, peer) in [(coordinator, "worker"), (worker, "coordinator")] {
-                let error = refused.err().expect("other release files").to_string();
+                let error = refused.err().expect("other release files");
+                let why = error.get_ref().and_then(|e| e.downcast_ref::<Refused>());
+                assert_eq!(why.unwrap().why, "LAMBDA_DESIGNB_KC_BUNDLE");
+                let error = error.to_string();
                 assert!(error.contains("LAMBDA_DESIGNB_KC_BUNDLE"), "{error}");
                 assert!(error.contains(&format!("the {peer} has")), "{error}");
             }
         }
+    }
+
+    /// A worker of another build (another context) is a refusal, not a lost connection.
+    #[test]
+    fn a_worker_of_another_build_is_refused_without_a_file_name() {
+        let (sender, receiver) = pair();
+        let none = ReleaseFiles::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| authenticate(receiver, deadline(), &[1; 32], &[3; 32], &none, false));
+            let error = authenticate(sender, deadline(), &[1; 32], &[2; 32], &none, true)
+                .err()
+                .expect("another context");
+            let why = error.get_ref().and_then(|e| e.downcast_ref::<Refused>());
+            assert_eq!(why.unwrap().why, BUILD_OR_SETTINGS);
+        });
     }
 
     /// Both roles refuse the previous frame version before reading a payload.

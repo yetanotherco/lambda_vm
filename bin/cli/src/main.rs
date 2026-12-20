@@ -298,11 +298,14 @@ enum Commands {
         #[arg(long, requires = "topology", default_value = "1")]
         runs: NonZeroUsize,
 
-        /// The release's verifier key, for the check of each published `--topology` file. A build
-        /// that reads release files needs it: without it the file is published, reported as NOT
-        /// CHECKED and the exit code is 3. The key must pin the files this process loaded; a
-        /// file that cannot be checked under it is an error
-        #[arg(long, value_hint = ValueHint::FilePath, requires = "topology", conflicts_with_all = ["inputs", "fixed"])]
+        /// The release's verifier key, with `--topology`: the release files this coordinator
+        /// loaded must be the ones it pins, or it does not start. With `fallback local`, a block
+        /// whose worker is refused is proved locally only under a key. With `--output`, each
+        /// published file is then checked under it, and one that cannot be checked is an error; a
+        /// build that reads release files needs the key for that: without it the file is
+        /// published, reported as NOT CHECKED and the exit code is 3. With `--inputs` the files
+        /// are not checked here
+        #[arg(long, value_hint = ValueHint::FilePath, requires = "topology", conflicts_with = "fixed")]
         verifier_key: Option<PathBuf>,
 
         /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
@@ -756,6 +759,7 @@ fn main() -> ExitCode {
             compression,
             topology: Some(topology),
             fixed,
+            verifier_key,
             ..
         } => report_block_levels(cmd_prove_cluster_series(
             &elf,
@@ -764,6 +768,7 @@ fn main() -> ExitCode {
             &topology,
             compression,
             fixed_request(fixed.as_deref()),
+            verifier_key.as_deref(),
         )),
         Commands::Prove {
             elf,
@@ -1237,9 +1242,11 @@ fn cmd_prove_cluster_series(
     topology: &Path,
     compression: Option<ProofCompression>,
     fixed: prover::lfm::levels::FixedRequest,
+    verifier_key: Option<&Path>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
+    let key = read_verifier_key(verifier_key)?;
     // Read once, within the cluster's limit: the pair and the local blocks
     // prove the same bytes ([`cluster_runner::ResidentCoordinator::elf`]).
     let elf =
@@ -1256,8 +1263,9 @@ fn cmd_prove_cluster_series(
             String::new()
         }
     });
-    let mut coordinator = cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards)
-        .map_err(|e| format!("cluster: {e}"))?;
+    let mut coordinator =
+        cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
+            .map_err(|e| format!("cluster: {e}"))?;
     let series = Instant::now();
     let mut count = 0;
     let mut failed = 0;
@@ -2719,6 +2727,10 @@ mod tests {
             assert!(!ok(&[&series[..], extra].concat()), "{extra:?}");
         }
         assert!(ok(&[&series[..], &["--topology", "t"]].concat()));
+        // The coordinator's own release files are held to the key at its start.
+        let keyed = ["--topology", "t", "--verifier-key", "k"];
+        assert!(ok(&[&series[..], &keyed].concat()));
+        assert!(!ok(&[&series[..], &keyed[2..]].concat()));
         assert!(ok(&["cli", "worker", "t", "0", "--guest", "g.elf"]));
         assert!(!ok(&[
             "cli", "worker", "t", "0", "--guest", "g.elf", "--runs", "2"

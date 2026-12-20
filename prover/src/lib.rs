@@ -334,6 +334,12 @@ pub enum Error {
     Prover(String),
     /// A lost TCP peer that can be reconnected for a fresh cluster attempt.
     ClusterTransport(String),
+    /// A TCP worker refused at the handshake: another build, settings or
+    /// release files. Connecting again cannot help, so it is not retried.
+    ClusterRefused(String),
+    /// A TCP worker (its index, if one is known) that did not answer within a
+    /// phase's limit. Not retried: each wait costs the whole limit.
+    ClusterStalled(Option<usize>, String),
     /// Proof contains invalid table_counts (e.g. zero for a required table)
     InvalidTableCounts(String),
     /// A non-final continuation epoch contains the program-terminating
@@ -363,7 +369,12 @@ impl fmt::Display for Error {
                 write!(f, "program does not contain an ECALL (halt) instruction")
             }
             Error::Execution(msg) => write!(f, "execution error: {msg}"),
-            Error::Prover(msg) | Error::ClusterTransport(msg) => write!(f, "proving error: {msg}"),
+            Error::Prover(msg)
+            | Error::ClusterTransport(msg)
+            | Error::ClusterRefused(msg)
+            | Error::ClusterStalled(_, msg) => {
+                write!(f, "proving error: {msg}")
+            }
             Error::InvalidTableCounts(msg) => write!(f, "invalid table_counts: {msg}"),
             Error::HaltInNonFinalEpoch => {
                 write!(
