@@ -202,6 +202,23 @@ impl Prep {
                 p.rows[x] += c.n as u64 * t.rows[x];
             }
             p.leaves += c.leaves();
+            // Each word of its leaves is a base of the call plus a constant, or a port, or a
+            // constant: the largest of each base stays a word at the group's true bases.
+            let top = |base: u64, at: u64, max: u64| {
+                base.checked_add(at).and_then(|x| x.checked_add(max))
+            };
+            let last = (c.n as u64).saturating_sub(1);
+            if top(g.f, c.a0, t.max_own)
+                .and_then(|x| x.checked_add(last))
+                .is_none()
+                || top(g.b3, c.b3, t.max_b3).is_none()
+                || top(g.b2, c.b2, t.max_b2).is_none()
+            {
+                return Err(format!(
+                    "the words of the stamped call at leaf {} leave [0, 2^64)",
+                    c.leaf
+                ));
+            }
             if seen
                 .insert(std::ptr::from_ref(c.info) as usize, ())
                 .is_none()
@@ -1961,6 +1978,30 @@ pub(crate) mod tests {
             absolute: vec![false; 4].into(),
             keys: vec![String::new()],
         }
+    }
+
+    /// ★ The no-wrap gate sees every repeat: the largest word of a run whose words move up is its last
+    /// repeat's, of one whose words move down its first's, and the gate holds to that word exactly.
+    #[test]
+    fn the_word_bound_covers_every_repeat() {
+        let k = key2();
+        let base = || vec![Rc::Own(0), Rc::B3(40), Rc::B2(7)];
+        let mut g = rec(vec![run(WB, 5, base(), vec![2, -10, 3])]);
+        g.addrs = 10;
+        let p = Prep::of(&g, &k.rom, &k.facts).expect("a record");
+        assert_eq!((p.max_own, p.max_b3, p.max_b2), (8, 40, 19));
+        let mut w = walk(g, 3, vec![]);
+        let g = &mut w.groups[0];
+        let mut at = |f: u64, b3: u64, b2: u64| {
+            (g.f, g.b3, g.b2) = (f, b3, b2);
+            p.in_range(g, 3)
+        };
+        let m = u64::MAX;
+        assert!(at(m - 8, m - 40, m - 19));
+        assert!(!at(m - 7, 0, 0) && !at(0, m - 39, 0) && !at(0, 0, m - 18));
+        // A repeat below zero is no word of a record.
+        let low = rec(vec![run(WB, 6, base(), vec![2, -10, 3])]);
+        assert!(Prep::of(&low, &k.rom, &k.facts).is_err());
     }
 
     fn premises(rec: GroupRec, f: u64, carried: Vec<u64>) -> Result<usize, String> {

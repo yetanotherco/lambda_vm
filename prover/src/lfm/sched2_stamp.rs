@@ -1229,6 +1229,20 @@ mod tests {
         refused(info_reading(&s, &[(2, w)], 0), "its leaves read address 1");
     }
 
+    /// ★ M1: a stamped word past 2^64 at the call's true bases is refused.
+    #[test]
+    fn a_stamped_call_whose_words_wrap_is_refused() {
+        let at = |edit: &dyn Fn(&mut GroupPart)| premises(parts(edit)).unwrap_err();
+        for edit in [
+            &(|g: &mut GroupPart| g.f = u64::MAX - 5) as &dyn Fn(&mut GroupPart),
+            &|g| (g.b3, g.calls[1].b3) = (1, u64::MAX),
+            &|g| (g.b2, g.calls[0].b2) = (1, u64::MAX),
+        ] {
+            let e = at(edit);
+            assert!(e.contains("leave [0, 2^64)"), "{e}");
+        }
+    }
+
     /// ★ M1: the prover's check of a stamped call: its real leaves are the template's at one interface;
     /// a word moved, a port read at two addresses or a leaf of another body is refused.
     #[test]
