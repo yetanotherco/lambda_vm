@@ -2066,7 +2066,7 @@ pub(crate) fn level1_values(
 
     // The level's tables, and a point for each one with instruction columns.
     let (trows, _, _) =
-        super::super::wlfm::table_rows(rows, super::super::wlfm::wlfm_chunk_log(), &a.cuts);
+        super::super::wlfm::table_rows(rows, super::super::wlfm::wlfm_chunk_log(), &a.cuts)?;
     if trows.len() != a.counts.len() {
         return Err(format!(
             "design B verify: {} tables for {} column counts",

@@ -3269,7 +3269,8 @@ fn pieces_costs(
             &rows,
             super::wlfm::wlfm_chunk_log(),
             &super::levels::level_cuts(1),
-        );
+        )
+        .expect("the tables");
         let counts_of: Vec<usize> = {
             let build = super::levels::build_level_shape(
                 &rows,

@@ -1157,7 +1157,7 @@ fn canon_choose(
     // Design B: a level that ends a tier chain is proved with its lean tables recut. Decided here,
     // from the tier the stop decision reads, so the recut never enters that decision.
     let recut = if kind == ChainKind::TierClosing && facts(m)?.2 {
-        let (lfm, b3l) = super::wlfm::chunks_under(m, &rows, &levers.cuts);
+        let (lfm, b3l) = super::wlfm::chunks_under(m, &rows, &levers.cuts)?;
         super::designb_tier::last_recut(&lfm, &b3l, last, index, rounds)
             .map(|b3l| Mode::Stated(ct::register_stated(ct::Stated { lfm, b3l })))
     } else {
@@ -1251,7 +1251,7 @@ fn cover_in(
     use super::compiler::chip;
     use super::designb_tier::{TierNeeds, tier_bytes};
     use super::wlfm::canon_tiers::{self as ct, Mode};
-    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts);
+    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts)?;
     let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
     let tier = super::route2_key::LastShape {
         lfm_chunks: lfm.iter().map(|c| v(c)).collect(),
@@ -1271,7 +1271,7 @@ fn cover_in(
     }
     // What a covering tier must hold: each LFM group's rows (the range group's natural chunks)
     // and each lean family's (the round rows as the natural shape cuts them).
-    let (natural_lfm, natural_b3l) = super::wlfm::chunks_under(Mode::Natural, rows, &levers.cuts);
+    let (natural_lfm, natural_b3l) = super::wlfm::chunks_under(Mode::Natural, rows, &levers.cuts)?;
     let groups = [
         Some(chip::CONST),
         Some(chip::BALU),
@@ -6019,6 +6019,9 @@ pub(crate) fn stated_level(
     ] {
         totals[c] = chunks.iter().sum();
     }
+    // A compression has a row in the heads and seven in the rounds: as many as both hold.
+    let rounds = b3l.rounds.iter().sum::<usize>() / super::blake3_lean::ROUNDS;
+    totals[chip::B3L] = totals[chip::B3L].min(rounds);
     let stated = ct::Stated {
         lfm: l1.lfm_chunks.iter().map(|c| u(c)).collect(),
         b3l,
@@ -6319,7 +6322,7 @@ pub(crate) fn shape_in_pieces<'a>(
     let points = points_for_tables(&build.artifacts, points, grouped)?;
     let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
     let frame = LevelFrame::new(
-        super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log(), &build.artifacts.cuts).0,
+        super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log(), &build.artifacts.cuts)?.0,
         &build.artifacts.counts,
         &points,
         pieces.totals,
