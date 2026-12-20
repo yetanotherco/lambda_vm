@@ -248,11 +248,24 @@ fn answer(
     // Open until the answer, or until the client gives up and disconnects;
     // the API's own work goes on either way.
     let end = Instant::now() + wait;
-    let left = if status.is_some() { wait } else { wait * 2 };
-    stream.set_read_timeout(Some(left)).unwrap();
-    let _ = reader.read(&mut [0]);
-    close(&mut seen.lock().unwrap());
+    // A read's timeout can end an eighth late on Linux; the sleep after it
+    // is exact.
+    let listen = if status.is_some() {
+        wait * 4 / 5
+    } else {
+        wait * 2
+    };
+    stream
+        .set_read_timeout(Some(listen.max(Duration::from_millis(1))))
+        .unwrap();
+    let gone = matches!(reader.read(&mut [0]), Ok(0));
+    if gone {
+        close(&mut seen.lock().unwrap());
+    }
     thread::sleep(end.saturating_duration_since(Instant::now()));
+    if !gone {
+        close(&mut seen.lock().unwrap());
+    }
     if let Some(status) = status {
         reply(&mut stream, status, r#"{"proof_id": 1}"#);
     }
