@@ -671,7 +671,11 @@ impl Connection {
         };
         release
             .same_as(&peer, who)
-            .map_err(|error| refused(release.differing(&peer), error))
+            .map_err(|error| refused(release.differing(&peer), error))?;
+        if let Some(line) = release.unused_differ(&peer, who) {
+            eprintln!("CLUSTER TCP: {line}");
+        }
+        Ok(())
     }
 
     pub fn session_keepalive(&self) -> io::Result<()> {

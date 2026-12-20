@@ -192,15 +192,39 @@ impl ReleaseFiles {
         Ok(out)
     }
 
-    /// The environment words of the files the peer `peer` loaded otherwise, joined by commas.
+    /// The files a worker's part of the proof follows from; `peer` loaded these otherwise.
+    fn decisive(&self, peer: &Self) -> Vec<usize> {
+        [MACROS, BUNDLE, RANGE_TIERS, W_LIST]
+            .into_iter()
+            .filter(|&file| self.0[file] != peer.0[file])
+            .collect()
+    }
+
+    /// The environment words of [`Self::decisive`]'s files, joined by commas.
     pub(crate) fn differing(&self, peer: &Self) -> String {
-        let differ: Vec<&str> = FILES
-            .iter()
-            .zip(self.0.iter().zip(&peer.0))
-            .filter(|(_, (mine, theirs))| mine != theirs)
-            .map(|((_, env), _)| *env)
+        let words: Vec<&str> = self.decisive(peer).iter().map(|&f| FILES[f].1).collect();
+        words.join(",")
+    }
+
+    /// What to log of the files that no worker uses: the one-card tier file orders no range leaf
+    /// and only a verifier reads the ROM, so a peer may lack either.
+    pub(crate) fn unused_differ(&self, peer: &Self, who: &str) -> Option<String> {
+        let differ: Vec<String> = [TIERS, ROM]
+            .into_iter()
+            .filter(|&file| self.0[file] != peer.0[file])
+            .map(|file| self.versus(peer, file, who))
             .collect();
-        differ.join(",")
+        (!differ.is_empty()).then(|| format!("{}: not used by a worker", differ.join("; ")))
+    }
+
+    /// Both sides' digests of file `file`, for the log.
+    fn versus(&self, peer: &Self, file: usize, who: &str) -> String {
+        let (name, env) = FILES[file];
+        format!(
+            "the {name} ({env}): the {who} has {}, this process {}",
+            short(&peer.0[file]),
+            short(&self.0[file])
+        )
     }
 
     /// [`Self::held_to`] for a coordinator at its start, every file it loaded: it may prove
@@ -233,20 +257,13 @@ impl ReleaseFiles {
         ))
     }
 
-    /// Whether the peer (`peer`, named by `who`) loaded the same files: an error names every file
-    /// that differs and its digest on both sides.
+    /// Whether the peer (`peer`, named by `who`) loaded the same [`Self::decisive`] files: an
+    /// error names every one that differs and its digest on both sides.
     pub(crate) fn same_as(&self, peer: &Self, who: &str) -> Result<(), String> {
-        let differ: Vec<String> = FILES
-            .iter()
-            .zip(self.0.iter().zip(&peer.0))
-            .filter(|(_, (mine, theirs))| mine != theirs)
-            .map(|((name, env), (mine, theirs))| {
-                format!(
-                    "the {name} ({env}): the {who} has {}, this process {}",
-                    short(theirs),
-                    short(mine)
-                )
-            })
+        let differ: Vec<String> = self
+            .decisive(peer)
+            .into_iter()
+            .map(|file| self.versus(peer, file, who))
             .collect();
         if differ.is_empty() {
             return Ok(());
@@ -274,14 +291,23 @@ pub(crate) mod tests {
         files
     }
 
-    /// Every file is compared, absent and other digests alike, and the refusal names it alone.
+    /// Absent and other digests are compared alike, and the refusal names the file alone. The two
+    /// files no worker uses are only logged.
     #[test]
     fn a_peer_with_another_release_file_is_refused_by_its_name() {
         for (i, (name, env)) in FILES.iter().enumerate() {
             let mine = with(i, 7);
             let sent = ReleaseFiles::from_bytes(&mine.to_bytes()).unwrap();
             mine.same_as(&sent, "worker").expect("the same files");
+            assert_eq!(mine.unused_differ(&sent, "worker"), None);
             for peer in [with(i, 8), ReleaseFiles::default()] {
+                if matches!(i, TIERS | ROM) {
+                    mine.same_as(&peer, "worker").expect("not a worker's");
+                    let line = mine.unused_differ(&peer, "worker").unwrap();
+                    assert!(line.contains(env), "{line}");
+                    continue;
+                }
+                assert_eq!(mine.differing(&peer), *env);
                 let e = mine.same_as(&peer, "worker").unwrap_err();
                 assert!(e.contains(name) && e.contains(env), "{e}");
                 assert_eq!(e.matches("LAMBDA_DESIGNB_").count(), 1, "{e}");
