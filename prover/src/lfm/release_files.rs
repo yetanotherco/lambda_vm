@@ -14,9 +14,18 @@ use super::verifier_key::VerifierKey;
 static WITHOUT_BUNDLE: AtomicBool = AtomicBool::new(cfg!(test));
 
 /// `--no-kc-bundle`: the proofs of this process are a new bundle's recordings. Every F / W / P
-/// group is paged as glue, so a verifier whose key pins a bundle refuses them.
-pub fn allow_no_bundle() {
+/// group is paged as glue, so a verifier whose key pins a bundle refuses them. Refused with a
+/// bundle named: its cuts would be taken after all.
+pub fn allow_no_bundle() -> Result<(), String> {
+    let (name, env) = FILES[BUNDLE];
+    if std::env::var_os(env).is_some() {
+        return Err(format!(
+            "--no-kc-bundle with a {name} named ({env}): refused"
+        ));
+    }
+    eprintln!("PROVING WITHOUT A BUNDLE (--no-kc-bundle): recordings, not release proofs");
     WITHOUT_BUNDLE.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 /// Layout v3: a prove with no bundle is refused by name before it starts. Its page order is

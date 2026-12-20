@@ -310,7 +310,8 @@ enum Commands {
 
         /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
         /// bundle is made from (both sides of a topology take it). A verifier whose key pins a
-        /// bundle refuses these proofs. Without the flag such a prove is refused at its start
+        /// bundle refuses these proofs. Without the flag such a prove is refused at its start,
+        /// and the flag is refused when a bundle is named
         #[arg(long)]
         no_kc_bundle: bool,
     },
@@ -348,7 +349,8 @@ enum Commands {
 
         /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
         /// bundle is made from (both sides of a topology take it). A verifier whose key pins a
-        /// bundle refuses these proofs. Without the flag such a prove is refused at its start
+        /// bundle refuses these proofs. Without the flag such a prove is refused at its start,
+        /// and the flag is refused when a bundle is named
         #[arg(long)]
         no_kc_bundle: bool,
     },
@@ -690,8 +692,10 @@ fn main() -> ExitCode {
     | Commands::Worker {
         no_kc_bundle: true, ..
     } = &cli.command
+        && let Err(why) = prover::lfm::release_files::allow_no_bundle()
     {
-        prover::lfm::release_files::allow_no_bundle();
+        eprintln!("{why}");
+        return ExitCode::FAILURE;
     }
 
     match cli.command {
