@@ -1789,7 +1789,6 @@ fn worker_group_parts(#[cfg_attr(not(test), allow(unused_mut))] mut parts: Parts
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn prove_as<'a>(
     coordinator: &Coordinator<'_>,
     plan: Plan,
@@ -6674,9 +6673,7 @@ mod repeat_tests {
                 None,
             )
             .unwrap();
-            let RangeOutcome::Levels(proof) = proof else {
-                panic!("range levels");
-            };
+            let RangeOutcome::Levels(proof) = proof;
             assert!(proof.1.is_some(), "two leaves");
         };
         std::thread::scope(|scope| {
@@ -6692,7 +6689,6 @@ mod repeat_tests {
                 ProofCompression::DEFAULT,
                 &mut |_| {},
                 true,
-                FIXED_OFF,
             )
             .unwrap();
             prove(&first);

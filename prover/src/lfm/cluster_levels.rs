@@ -3723,9 +3723,7 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             options,
             compression,
         )
-        .map(|(outcome, clock, cycles)| match outcome {
-            cluster_tcp::RangeOutcome::Levels(levels) => (*levels, clock, cycles),
-        })
+        .map(|(cluster_tcp::RangeOutcome::Levels(levels), clock, cycles)| (*levels, clock, cycles))
     };
     let ((statement, map, proof, points, join_level, plan), clock, cycles) =
         match retry_disconnected(resident, run) {

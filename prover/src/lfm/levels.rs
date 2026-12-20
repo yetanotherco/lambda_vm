@@ -8494,7 +8494,6 @@ type UpperProved = (Vec<Level>, Vec<WlfmProof>, Vec<TablePoints>);
 /// beside level 1's prove, the wrap beside level 2's, under the same knobs. Returns every level,
 /// every level's proof and the digested levels' points; `times` gets each level's clock.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn prove_levels_from_level1(
     plan: &WhirBlockPlan,
     mut levels: Vec<Level>,

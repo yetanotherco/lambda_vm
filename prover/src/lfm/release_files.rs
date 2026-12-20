@@ -261,7 +261,8 @@ impl ReleaseFiles {
         #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
         {
             use super::{cluster_levels, designb_host::verify, designb_tier, kc_bundle};
-            let read: [fn() -> Result<Option<[u8; 32]>, String>; FILES.len()] = [
+            type DigestRead = fn() -> Result<Option<[u8; 32]>, String>;
+            let read: [DigestRead; FILES.len()] = [
                 || Ok(verify::release_macros()?.map(|(_, m)| m.digest)),
                 || Ok(kc_bundle::release_bundle()?.map(|(_, b)| b.file_digest)),
                 || Ok(verify::release_key()?.map(|k| k.file_digest)),
