@@ -292,6 +292,16 @@ impl PieceLib {
         (all, ok)
     }
 
+    /// The replayable templates a release leaves out ([`NOT_RELEASED`]).
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pub(crate) fn left_out(&self) -> usize {
+        self.map
+            .values()
+            .flatten()
+            .filter(|(k, t)| t.refuse.is_none() && t.checked && not_released(k))
+            .count()
+    }
+
     /// The first index of each port address (`u32::MAX` for a first occurrence), by open
     /// addressing over this call's ports.
     fn first_of(&mut self, i: usize) -> u32 {
@@ -797,6 +807,11 @@ const NOT_RELEASED: &[&str] = &["emit_shift_claims"];
 /// taken from its template opens it after the call. (A body that opened another would leave the
 /// group's marks unbalanced, which the cut refuses.)
 const LEFT_OPEN: &[(&str, &str)] = &[("chain_final_head", "emit_final_poly_phase")];
+
+/// Whether an exact key is of a piece a release leaves out ([`NOT_RELEASED`]).
+fn not_released(key: &[u64]) -> bool {
+    key_label(key).is_some_and(|label| NOT_RELEASED.iter().any(|l| l.as_bytes() == label))
+}
 
 /// The scope a piece's body leaves open ([`LEFT_OPEN`]).
 fn left_open(label: &str) -> Option<&'static str> {
@@ -1649,10 +1664,10 @@ impl PieceLib {
             .values()
             .flatten()
             .filter(|(_, t)| t.refuse.is_none() && t.checked)
-            .filter_map(|(k, t)| {
-                let label = key_label(k).expect("an exact key starts with its label");
-                let out = NOT_RELEASED.iter().any(|l| l.as_bytes() == label);
-                (!out).then(|| (key_digest(&label, k), &k[..], t))
+            .filter(|(k, _)| !not_released(k))
+            .map(|(k, t)| {
+                let d = piece_digest(k).expect("an exact key starts with its label");
+                (d, &k[..], t)
             })
             .collect();
         entries.sort_unstable_by_key(|e| e.0);
@@ -2130,6 +2145,7 @@ mod tests {
         }
         let lib = b.take_pieces().unwrap();
         assert_eq!(lib.sizes().1, 1 + NOT_RELEASED.len());
+        assert_eq!(lib.left_out(), NOT_RELEASED.len());
         let bytes = lib.release_bytes(L1_ORDER_VERSION, &[], &HashMap::new());
         let rel = PieceRelease::parse(&bytes).unwrap();
         assert_eq!(rel.sizes().0, 1);
