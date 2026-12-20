@@ -2,6 +2,7 @@
 //! proved, local verification. The prover runs as the `cli` binary, so the
 //! proof and its time are those of the binary we benchmark.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
@@ -19,7 +20,7 @@ use wait_timeout::ChildExt;
 use serde_json::Value;
 
 use crate::affinity;
-use crate::client::{Attempt, PostOutcome, Sink, printable};
+use crate::client::{Attempt, PostOutcome, QUICK_ATTEMPTS, Sink, printable};
 use crate::parse::{self, BlockHash};
 use crate::payload::{BlockRef, Proved, Stage, verifier_id};
 use crate::resident::{Proof, ResidentProver};
@@ -435,7 +436,8 @@ fn run_command(
 /// Posts block `n`'s proved body after `check`, noting in `timeline` when the
 /// first request is dispatched: after every check, the sink's budget
 /// included, so a post stopped before it sends anything leaves the mark
-/// unset. A retry does not move it.
+/// unset. A retry does not move it. A failing post is retried past its
+/// [`QUICK_ATTEMPTS`] only while no other proof waits for a publisher.
 ///
 /// Every request gets one `ETHPROOFS SEND` line when it ends, with its times
 /// in Unix seconds. `open` counts the other proved requests in flight, at its
@@ -452,18 +454,23 @@ fn post_proved(
     check: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<PostOutcome, String> {
     let mark = &mut timeline.events[Event::ProvedSendStart as usize];
-    let unix = |time: SystemTime| {
-        time.duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64()
+    let attempts = Cell::new(0u32);
+    let mut check = || {
+        if attempts.get() >= QUICK_ATTEMPTS && outbox.waiting() > 0 {
+            return Err(format!(
+                "POST {}: given up after {} attempts, another proof waits",
+                Stage::Proved.path(),
+                attempts.get()
+            ));
+        }
+        check()
     };
-    let mut attempt = 0u32;
     let mut sending = None;
-    let outcome = sink.post_checked(Stage::Proved.path(), body, check, &mut |event| match event {
+    let outcome = sink.post_checked(Stage::Proved.path(), body, &mut check, &mut |event| match event {
         Attempt::Start => {
             let start = SystemTime::now();
             mark.get_or_insert(start);
-            attempt += 1;
+            attempts.set(attempts.get() + 1);
             sending = Some((start, outbox.waiting(), OpenSend::new(&outbox.open)));
         }
         Attempt::End(outcome) => {
@@ -472,19 +479,28 @@ fn post_proved(
             };
             let open_at_start = open.others;
             drop(open);
+            // Counted first: no lock is held while the line is written.
+            let others = outbox.heights().len().saturating_sub(1);
             let _ = writeln!(
                 log,
-                "ETHPROOFS SEND block={n} attempt={attempt} start={:.3} end={:.3} outcome={outcome} open={open_at_start}->{} waiting={waiting}->{} others={}",
+                "ETHPROOFS SEND block={n} attempt={} start={:.3} end={:.3} outcome={outcome} open={open_at_start}->{} waiting={waiting}->{} others={others}",
+                attempts.get(),
                 unix(start),
                 unix(SystemTime::now()),
                 outbox.open.load(Ordering::SeqCst),
                 outbox.waiting(),
-                outbox.heights().len().saturating_sub(1),
             );
         }
     })?;
     let _ = writeln!(log, "ETHPROOFS {:?}: {:?}", Stage::Proved, outcome);
     Ok(outcome)
+}
+
+/// Seconds since the Unix epoch, for the log.
+fn unix(time: SystemTime) -> f64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
 }
 
 /// A request in flight, counted until this is dropped, also by a panic.
@@ -1480,15 +1496,19 @@ impl Health {
     /// Block `n` was published: the failures up to it are over. Those of
     /// newer blocks are not, when a slow send ends late.
     fn published(&mut self, n: u64) {
-        if n >= self.newest_failed {
+        // No send ends 100 blocks late: a height that far ahead was wrong.
+        if n >= self.newest_failed || self.newest_failed - n > 100 {
             *self = Self::default();
         }
     }
 }
 
-/// Logs a failed block, and the alert when one is due.
+/// Logs a failed block with the time, and the alert when one is due.
 fn failed(health: &Mutex<Health>, n: u64, error: &str) {
-    eprintln!("Block {n} failed: {error}");
+    eprintln!(
+        "Block {n} failed: {error} at={:.3}",
+        unix(SystemTime::now())
+    );
     let alert = health
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1853,8 +1873,9 @@ pub fn start_follower(
                 match proofs.put(published) {
                     Err(_) => break,
                     Ok(Some(dropped)) => eprintln!(
-                        "Block {} not published: {PUBLISH_SLOTS} newer proofs wait for the publisher",
-                        dropped.job.block_number
+                        "Block {} not published: {PUBLISH_SLOTS} newer proofs wait for the publisher at={:.3}",
+                        dropped.job.block_number,
+                        unix(SystemTime::now())
                     ),
                     Ok(None) => {}
                 }
@@ -2173,6 +2194,10 @@ sleep 5"#,
         health.published(9);
         assert!(health.last.is_some());
         health.published(10);
+        assert!(health.last.is_none());
+        // A far too high number does not hold the count for ever.
+        health.failed(u64::MAX, "a wrong head");
+        health.published(11);
         assert!(health.last.is_none());
         assert!((11..=14).all(|n| health.failed(n, "again").is_none()));
         assert!(health.failed(15, "again").is_some());
