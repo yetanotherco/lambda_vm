@@ -103,10 +103,13 @@ pub const KC_GATE_ENV: [&str; 7] = [
 /// proof verifies (0 differences), every record of the bundle is visited by some proof, every
 /// release macro passes the checks a verify runs on the ones it uses, and the environment holds
 /// only [`KC_GATE_ENV`]. `Ok`: the macros checked, per record its groups and the proofs that cover
-/// it, then the summary line. Needs the walk (`canon-tiers`).
+/// it, then the summary line. Needs the walk (`canon-tiers`). First of all, `prover_bundle`, the
+/// bundle the prover's build reads, must equal this build's in every byte but the stamp
+/// ([`super::kc_bundle::same_after_the_stamp`]).
 pub fn kc_release_gate(
     elf: &[u8],
     key: &VerifierKey,
+    prover_bundle: &[u8],
     proofs: &[(String, Vec<u8>)],
 ) -> Result<Vec<String>, String> {
     let extra: Vec<String> = std::env::vars_os()
@@ -133,6 +136,15 @@ pub fn kc_release_gate(
         use super::levels_file::BlockLevelsFile;
         use std::collections::BTreeMap;
         use std::sync::atomic::Ordering;
+        let (path, own) = release_bundle()?.ok_or("KC RELEASE GATE: refused: no bundle named")?;
+        let read = std::fs::read(path).map_err(|e| format!("KC RELEASE GATE: {path}: {e}"))?;
+        if *blake3::hash(&read).as_bytes() != own.file_digest {
+            return Err(format!(
+                "KC RELEASE GATE: FAIL: {path} changed under the gate"
+            ));
+        }
+        super::kc_bundle::same_after_the_stamp(prover_bundle, &read)
+            .map_err(|e| format!("KC RELEASE GATE: FAIL: {e}"))?;
         let macros = super::designb_host::verify::check_every_release_macro()
             .map_err(|e| format!("KC RELEASE GATE: FAIL: {e}"))?;
         KC_SHADOW_ARM.store(true, Ordering::SeqCst);
@@ -165,6 +177,15 @@ pub fn kc_release_gate(
             0,
             format!("KC RELEASE GATE: {macros} release macros checked, structure and premises"),
         );
+        lines.insert(
+            0,
+            format!(
+                "KC RELEASE GATE: the prover's bundle (digest {}) equals the verifier's (digest \
+                 {}) after the stamp",
+                blake3::hash(prover_bundle).to_hex(),
+                super::kc_bundle::hex(&own.file_digest)
+            ),
+        );
         Ok(lines)
     }
     #[cfg(not(all(
@@ -173,7 +194,7 @@ pub fn kc_release_gate(
         not(feature = "blake2b-320")
     )))]
     {
-        let _ = (elf, proofs);
+        let _ = (elf, prover_bundle, proofs);
         Err(
             "the K / C release gate needs the design B walk (build with --features canon-tiers)"
                 .into(),

@@ -576,6 +576,11 @@ enum Commands {
         #[arg(long, value_hint = ValueHint::FilePath)]
         verifier_key: PathBuf,
 
+        /// The same release's bundle for the prover's build (the one the pair's coordinator and
+        /// workers read): it must equal this build's in every byte but the build's stamp
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        prover_bundle: PathBuf,
+
         /// The published block proofs (the release corpus)
         #[arg(required = true, num_args = 1.., value_hint = ValueHint::FilePath)]
         proofs: Vec<PathBuf>,
@@ -965,20 +970,33 @@ fn main() -> ExitCode {
         Commands::KcReleaseGate {
             elf,
             verifier_key,
+            prover_bundle,
             proofs,
-        } => report_block_levels(cmd_kc_release_gate(&elf, &verifier_key, &proofs)),
+        } => report_block_levels(cmd_kc_release_gate(
+            &elf,
+            &verifier_key,
+            &prover_bundle,
+            &proofs,
+        )),
     }
 }
 
 /// `kc-release-gate`: the K / C bundle's release gate (`prover::lfm::kc_release::kc_release_gate`).
-fn cmd_kc_release_gate(elf: &Path, key: &Path, proofs: &[PathBuf]) -> Result<(), String> {
+fn cmd_kc_release_gate(
+    elf: &Path,
+    key: &Path,
+    prover_bundle: &Path,
+    proofs: &[PathBuf],
+) -> Result<(), String> {
+    let prover_bundle = std::fs::read(prover_bundle)
+        .map_err(|e| format!("Failed to read {}: {e}", prover_bundle.display()))?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let key = read_verifier_key(Some(key))?.ok_or("no verifier key")?;
     let proofs = proofs
         .iter()
         .map(|p| Ok((p.display().to_string(), read_block_proof(p)?)))
         .collect::<Result<Vec<_>, String>>()?;
-    for line in prover::lfm::kc_release::kc_release_gate(&elf, &key, &proofs)? {
+    for line in prover::lfm::kc_release::kc_release_gate(&elf, &key, &prover_bundle, &proofs)? {
         println!("{line}");
     }
     Ok(())
