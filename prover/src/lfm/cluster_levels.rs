@@ -576,6 +576,8 @@ pub(crate) struct LeafPrebuild {
 }
 
 impl LeafPrebuild {
+    /// Tests' own leaf programs; a range leaf is prepared by [`prepare_range_leaf`].
+    #[cfg(test)]
     fn new(
         program: LfmProgram,
         rounds: Option<u8>,
