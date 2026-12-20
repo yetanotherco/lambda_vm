@@ -43,6 +43,10 @@ pub(crate) struct CItem {
     /// The class of its repeat's leaves (bodies and word offsets) among the release's closed
     /// items ([`lib_of`]): one template of layout v3 a class.
     class: u32,
+    /// Its class's reduction ([`ClosedLib::red_of`]) for this item: per reduced lane the recipe it
+    /// takes (a literal lane by its place in the group's), and each word's value delta a repeat.
+    red: Vec<Rc>,
+    moved: Vec<i64>,
 }
 
 impl CItem {
@@ -63,8 +67,148 @@ impl CItem {
 }
 
 /// A closed item of a group resolved at the group's true bases ([`direct_fit`]): its first
-/// repeat's words, their value deltas a repeat and their kinds for the reductions.
-pub(crate) type DirectItem = (Vec<u64>, Vec<i64>, Vec<u8>);
+/// repeat's words, their value deltas a repeat and their kinds for the reductions; or
+/// ([`direct_red`]) its class's reduced lanes, with the deltas only where the class does not fold
+/// them.
+#[derive(Default)]
+pub(crate) struct DirectItem {
+    pub(crate) lanes: Vec<u64>,
+    pub(crate) delta: Vec<i64>,
+    pub(crate) kinds: Vec<u8>,
+    pub(crate) red: Vec<u64>,
+}
+
+/// ★ A K / C group's closed items over their classes' reductions, made once at the release's load
+/// ([`class_red`]): per item only the reduced lanes' values at the group's bases. The caller
+/// checked that every word of the group stays in `[0, 2^64)` there
+/// ([`super::units::Prep::in_range`]), so each word is its reduction's value in the integers.
+/// `None` for an argument cell or a literal lane past the group's, or an item of no class.
+pub(crate) fn direct_red(
+    c: &KcClosed,
+    lib: &ClosedLib,
+    g: &GroupPart,
+    front_end: u64,
+) -> Option<Vec<DirectItem>> {
+    let slots = g.slots();
+    c.items
+        .iter()
+        .map(|it| {
+            let red = it
+                .red
+                .iter()
+                .map(|r| match *r {
+                    Rc::Slot(i) => slots.get(usize::try_from(i).ok()?).copied(),
+                    ref r => rc_value(r, g, front_end, &[], &mut 0),
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let folds = lib.red_of(it.class()?).dfold;
+            Some(DirectItem {
+                red,
+                delta: if it.n >= 2 && !folds {
+                    it.moved.clone()
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+/// A word's value delta when its recipe's payload moves by `d`.
+fn value_delta(r: &Rc, d: i64) -> Option<i64> {
+    match r {
+        Rc::FrontEnd(_) => d.checked_neg(),
+        _ => Some(d),
+    }
+}
+
+/// The value of `b` less the value of `a` when it is one number at every interface (both the
+/// same base's offsets, or values; else equal recipes).
+fn rc_gap(a: &Rc, b: &Rc) -> Option<i64> {
+    let gap = |a: u64, b: u64| super::items::diff(a, b);
+    match (*a, *b) {
+        (Rc::Own(x), Rc::Own(y))
+        | (Rc::B3(x), Rc::B3(y))
+        | (Rc::B2(x), Rc::B2(y))
+        | (Rc::Val(x), Rc::Val(y)) => gap(x, y),
+        (Rc::FrontEnd(x), Rc::FrontEnd(y)) => gap(y, x),
+        (a, b) => (a == b && !matches!(a, Rc::Slot(_))).then_some(0),
+    }
+}
+
+/// The reduction of one class from all its items in the release (each with its literal lanes
+/// numbered): a lane is a constant when it is one value in every item, an earlier lane plus a
+/// constant when their gap is one number in every item ([`rc_gap`]), else a reduced lane of its own;
+/// the deltas folded when every repeated item has the same. Fills each item's `red` and `moved`.
+fn class_red(items: &mut [(&mut CItem, Vec<Rc>)]) -> Result<super::items::Red, String> {
+    use super::items::{RL, Red};
+    let nl = items.first().map_or(0, |i| i.1.len());
+    if items.iter().any(|i| i.1.len() != nl) {
+        return Err("a class with two word counts".into());
+    }
+    let mut map: Vec<RL> = Vec::with_capacity(nl);
+    let mut lead: Vec<usize> = Vec::new();
+    // The candidates of a lane: the leads of its signature (kinds, and each item's payload from the
+    // first item's); a lead is taken only if its gap is one number in every item.
+    let mut by_sig: HashMap<u128, Vec<u32>> = HashMap::new();
+    for l in 0..nl {
+        let first = items[0].1[l];
+        if matches!(first, Rc::Val(_)) && items.iter().all(|i| i.1[l] == first) {
+            let Rc::Val(v) = first else { continue };
+            map.push(RL::Const(v));
+            continue;
+        }
+        let (_, p0) = rc_payload(&first);
+        let mut h = Fh(0x51e6, items.len() as u64);
+        for i in items.iter() {
+            let (k, p) = rc_payload(&i.1[l]);
+            h.u(u64::from(k));
+            h.u(if k == 8 || k == 7 {
+                l as u64
+            } else {
+                p.wrapping_sub(p0)
+            });
+        }
+        let same = by_sig.entry(h.fin()).or_default();
+        let found = same.iter().find_map(|&x| {
+            let a = lead[x as usize];
+            let c = rc_gap(&items[0].1[a], &first)?;
+            items
+                .iter()
+                .all(|i| rc_gap(&i.1[a], &i.1[l]) == Some(c))
+                .then_some(RL::Rel(x, c))
+        });
+        map.push(match found {
+            Some(r) => r,
+            None => {
+                let x = lead.len() as u32;
+                same.push(x);
+                lead.push(l);
+                RL::Expl(x)
+            }
+        });
+    }
+    for (it, rc) in items.iter_mut() {
+        it.red = lead.iter().map(|&l| rc[l]).collect();
+        it.moved = it
+            .rc0
+            .iter()
+            .zip(&it.delta)
+            .map(|(r, &d)| value_delta(r, d))
+            .collect::<Option<_>>()
+            .ok_or("a delta past an i64")?;
+    }
+    let mut rep = items.iter().filter(|i| i.0.n >= 2).map(|i| &i.0.moved);
+    let delta = rep.next().cloned().unwrap_or_else(|| vec![0; nl]);
+    let dfold = rep.all(|d| *d == delta);
+    Ok(Red {
+        map,
+        nred: lead.len(),
+        dfold,
+        delta,
+    })
+}
 
 /// A recipe's value at a group's true bases, by [`super::expand`]'s rule (wrapping, as a release
 /// build adds): a literal lane takes `slots[*cur]` and moves the cursor. `None` for an argument
@@ -135,7 +279,12 @@ pub(crate) fn direct_fit(c: &KcClosed, g: &GroupPart, front_end: u64) -> Option<
         } else {
             vec![0; w0.len()]
         };
-        out.push((w0, delta, it.rc0.iter().map(kind4).collect()));
+        out.push(DirectItem {
+            lanes: w0,
+            delta,
+            kinds: it.rc0.iter().map(kind4).collect(),
+            red: Vec::new(),
+        });
     }
     Some(out)
 }
@@ -382,6 +531,8 @@ pub(crate) fn close(rec: &GroupRec, pmax: usize) -> Result<KcClosed, String> {
             rc0: Vec::new(),
             delta: Vec::new(),
             class: NO_CLASS,
+            red: Vec::new(),
+            moved: Vec::new(),
         };
         for j in 0..per {
             let (b, w) = &leaves[first + j];
@@ -479,10 +630,12 @@ pub(crate) fn check(rec: &GroupRec, c: &KcClosed) -> Result<(), String> {
 /// release.
 pub(crate) struct ClosedLib {
     by_key: HashMap<String, Arc<KcClosed>>,
-    /// Per key, the address of the release macro record its items were closed from (the walk's
-    /// memo holds the same `Arc`s).
-    rec_of: HashMap<String, usize>,
+    /// The closed items of each release macro record, by the record's address (the walk's memo holds
+    /// the same `Arc`s, alive as long as the release).
+    by_rec: HashMap<usize, Arc<KcClosed>>,
     by_shape: HashMap<(usize, u128), Vec<Arc<KcClosed>>>,
+    /// Per leaf class its items' reduction ([`class_red`]).
+    reds: Vec<super::items::Red>,
     pub(crate) records: usize,
     pub(crate) items: usize,
     pub(crate) ms: f64,
@@ -499,14 +652,20 @@ pub(crate) fn shape_of(bodies: &[u128]) -> (usize, u128) {
 }
 
 impl ClosedLib {
+    /// The reduction of leaf class `c`.
+    pub(crate) fn red_of(&self, c: usize) -> &super::items::Red {
+        &self.reds[c]
+    }
+
     /// The closed items of the release macro of key `key`.
     pub(crate) fn of_key(&self, key: &str) -> Option<&Arc<KcClosed>> {
         self.by_key.get(key)
     }
 
-    /// Whether `rec` is the release macro record key `key`'s items were closed from.
-    pub(crate) fn is_record_of(&self, key: &str, rec: &Arc<GroupRec>) -> bool {
-        self.rec_of.get(key) == Some(&(Arc::as_ptr(rec) as usize))
+    /// The closed items of `rec`, when it is a release macro record (the same `Arc`): those of its
+    /// key, which is the key the walk took the record by.
+    pub(crate) fn of_record(&self, rec: &Arc<GroupRec>) -> Option<&Arc<KcClosed>> {
+        self.by_rec.get(&(Arc::as_ptr(rec) as usize))
     }
 
     /// The records whose leaves' bodies may be `bodies` (same shape), in key order.
@@ -532,7 +691,7 @@ pub(crate) fn closed_lib() -> Result<Option<&'static ClosedLib>, String> {
     .map_err(Clone::clone)
 }
 
-fn lib_of<'a>(
+pub(super) fn lib_of<'a>(
     recs: impl Iterator<Item = (&'a str, &'a Arc<GroupRec>)>,
 ) -> Result<ClosedLib, String> {
     let t = Instant::now();
@@ -548,21 +707,45 @@ fn lib_of<'a>(
         .collect::<Result<Vec<_>, String>>()
         .map_err(|e| format!("design B release macros: {e}"))?;
     let mut classes: HashMap<(Vec<u128>, Vec<u32>), u32> = HashMap::new();
-    let made: Vec<(String, Arc<KcClosed>)> = made
-        .into_iter()
-        .map(|(k, mut c)| {
-            for it in &mut c.items {
-                let n = classes.len() as u32;
-                it.class = *classes
-                    .entry((it.bodies.clone(), it.woff.clone()))
-                    .or_insert(n);
+    let mut made = made;
+    let mut of_class: Vec<Vec<(&mut CItem, Vec<Rc>)>> = Vec::new();
+    for (_, c) in &mut made {
+        // The literal lanes by their place in the group's, in the items' order.
+        let mut slot = 0u64;
+        for it in &mut c.items {
+            let n = classes.len() as u32;
+            it.class = *classes
+                .entry((it.bodies.clone(), it.woff.clone()))
+                .or_insert(n);
+            if it.class == n {
+                of_class.push(Vec::new());
             }
-            (k, Arc::new(c))
-        })
-        .collect();
-    let rec_of: HashMap<String, usize> = list
+            let rc = it
+                .rc0
+                .iter()
+                .map(|r| match r {
+                    Rc::Slot(_) => {
+                        slot += 1;
+                        Rc::Slot(slot - 1)
+                    }
+                    r => *r,
+                })
+                .collect();
+            of_class[it.class as usize].push((it, rc));
+        }
+    }
+    let reds = of_class
+        .par_iter_mut()
+        .map(|items| class_red(items))
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|e| format!("design B release macros: {e}"))?;
+    drop(of_class);
+    let made: Vec<(String, Arc<KcClosed>)> =
+        made.into_iter().map(|(k, c)| (k, Arc::new(c))).collect();
+    let by_rec: HashMap<usize, Arc<KcClosed>> = list
         .iter()
-        .map(|(k, r)| (k.to_string(), Arc::as_ptr(r) as usize))
+        .zip(&made)
+        .map(|((_, r), (_, c))| (Arc::as_ptr(r) as usize, Arc::clone(c)))
         .collect();
     let items = made.iter().map(|m| m.1.items.len()).sum();
     let records = made.len();
@@ -575,8 +758,9 @@ fn lib_of<'a>(
     }
     Ok(ClosedLib {
         by_key: made.into_iter().collect(),
-        rec_of,
+        by_rec,
         by_shape,
+        reds,
         records,
         items,
         ms: t.elapsed().as_secs_f64() * 1e3,

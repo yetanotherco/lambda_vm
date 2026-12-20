@@ -208,6 +208,19 @@ impl Prep {
         Ok(p)
     }
 
+    /// Whether every word of the record stays in `[0, 2^64)` at group `g`'s interface, and the group
+    /// holds every argument cell and literal lane the record reads.
+    pub(super) fn in_range(&self, g: &GroupPart, front_end: u64) -> bool {
+        let fits = |base: u64, max: u64| base.checked_add(max).is_some();
+        fits(g.f, self.max_own)
+            && fits(g.b3, self.max_b3)
+            && fits(g.b2, self.max_b2)
+            && front_end >= self.max_front
+            && g.args.carried.len() >= self.n_carried
+            && g.args.answers.len() >= self.n_answers
+            && g.slots().len() == self.n_slots
+    }
+
     /// The record's first write and the end of its last ([`PremPlan::span`]).
     pub(super) fn span(&self) -> Option<(u64, u64)> {
         self.prem.span
@@ -1891,7 +1904,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn run(body: u128, count: u32, base: Vec<Rc>, stride: Vec<i64>) -> Run {
+    pub(in super::super) fn run(body: u128, count: u32, base: Vec<Rc>, stride: Vec<i64>) -> Run {
         Run {
             body,
             count,

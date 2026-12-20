@@ -491,11 +491,11 @@ impl ShapeTable {
         Ok(Some(out))
     }
 
-    /// kcreplay (test only): table `t`'s bus branch key, `whir_bus::affine_branch_key` of its
+    /// Table `t`'s bus branch key, `whir_bus::affine_branch_key` of its
     /// buses as [`Self::shapes_for`] gives them, without cloning the entry. With `cache`, a kind
     /// that is not an instance kind takes its entry's key from a process cache (a function of the
     /// release table's entry alone).
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn branch_key_for<'a>(
         &'static self,
         refs: &[&'a DynAir<'a>],

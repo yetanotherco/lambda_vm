@@ -2700,8 +2700,14 @@ fn walk_parts(
     let rel = release_rel(&front_piece.instrs, release_pos);
     let keys: Vec<String> = groups
         .iter()
-        .map(|&g| plan.s2_group_key(g).map(|k| format!("{k}|rel{rel:x}")))
-        .collect::<Result<_, _>>()?;
+        .map(|&g| {
+            let k = plan.s2_group_key(g)?;
+            if items::full_check() && k != plan.s2_group_key_by(g, false)? {
+                return Err(format!("group {g}'s key is not its plan's: refused"));
+            }
+            Ok(format!("{k}|rel{rel:x}"))
+        })
+        .collect::<Result<_, String>>()?;
     st.keys.extend(keys.iter().cloned());
     // Each walked group's class, by its own index (a range leaf's groups are not leaf 0's).
     let classes_of = plan.group_classes_of(&groups);

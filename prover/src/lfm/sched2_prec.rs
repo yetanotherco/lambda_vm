@@ -11,6 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
+use rayon::prelude::*;
+
 use super::super::super::builder::kc_piece::{CutCall, KeyRef, PieceLib, PieceMode, piece_digest};
 use super::super::super::whir_block::lean_plan::ShapeTable;
 use super::super::super::whir_block::{PartsOf, WhirBlockPlan};
@@ -109,27 +111,30 @@ pub(crate) fn closed_cuts(
             groups.len()
         ));
     }
-    let mut out = Vec::new();
-    for (u, (&g, &c)) in groups.iter().zip(&classes).enumerate() {
-        if !matches!(c, 'F' | 'W' | 'P') {
-            continue;
-        }
-        let fl = &flats[u + 1];
-        let pc = piece_cut(plan, ctx.table, g, PIECE_LABELS, true, marks)?;
-        let kinds = word_kinds(&parts.groups[u].rec);
-        let calls = if pc.leaves.len() != fl.len() || kinds.len() != fl.words.len() {
-            Err(format!(
-                "the piece cut has {} leaves, the walk {}",
-                pc.leaves.len(),
-                fl.len()
-            ))
-        } else {
-            Ok(cut_calls(&pc, fl, &kinds))
-        };
-        let stamps = group_stamps(plan, ctx.table, g, &parts.groups[u], parts.front_end, marks)?;
-        out.push((g, calls, stamps));
-    }
-    Ok(out)
+    // The groups beside each other (each on its own builder, its hooks its thread's), in order.
+    groups
+        .par_iter()
+        .zip(&classes)
+        .enumerate()
+        .filter(|(_, (_, c))| matches!(c, 'F' | 'W' | 'P'))
+        .map(|(u, (&g, _))| {
+            let fl = &flats[u + 1];
+            let pc = piece_cut(plan, ctx.table, g, PIECE_LABELS, true, marks)?;
+            let kinds = word_kinds(&parts.groups[u].rec);
+            let calls = if pc.leaves.len() != fl.len() || kinds.len() != fl.words.len() {
+                Err(format!(
+                    "the piece cut has {} leaves, the walk {}",
+                    pc.leaves.len(),
+                    fl.len()
+                ))
+            } else {
+                Ok(cut_calls(&pc, fl, &kinds))
+            };
+            let stamps =
+                group_stamps(plan, ctx.table, g, &parts.groups[u], parts.front_end, marks)?;
+            Ok((g, calls, stamps))
+        })
+        .collect()
 }
 
 /// Group `g` emitted after the front, every call itemized, and each call's leaf form from the

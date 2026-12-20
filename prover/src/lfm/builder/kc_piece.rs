@@ -2223,7 +2223,8 @@ mod tests {
             .min()
             .expect("a pooled constant");
         let rows = [(word, row)];
-        let states: [Option<&[([u64; 4], u64)]>; 3] = [None, Some(&[]), Some(&rows)];
+        type Rows<'a> = Option<&'a [([u64; 4], u64)]>;
+        let states: [Rows<'_>; 3] = [None, Some(&[]), Some(&rows)];
         for recorded in states {
             let (mut b, x, y) = builder();
             b.set_kc_codes(recorded);

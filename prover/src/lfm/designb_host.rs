@@ -2684,10 +2684,33 @@ fn order_v3(
     units: &[(usize, usize)],
     cuts: Option<V3Cuts>,
     rel: u128,
+    (instrs, leaves, absolute): (&[Instr], &[(usize, usize)], &[bool]),
 ) -> Result<Vec<Vec<u32>>, String> {
     let (raw, keys) = cuts.ok_or("layout v3: no cuts handed to the page order")?;
     let keys = sched2::kcclose::full_keys(&keys, rel);
-    let items = sched2::items::prover_v3_items(per, units, raw, &keys)?;
+    // For the full check beside the proof: the release's id of each leaf body the prover names by
+    // its own digest, derived there from one leaf's instructions (copied here).
+    let absolute: Vec<bool> =
+        absolute[..absolute.iter().rposition(|&a| a).map_or(0, |i| i + 1)].to_vec();
+    let body_ids = |firsts: Vec<(u128, usize)>| -> sched2::items::BodyIds {
+        let segs: Vec<(u128, Vec<Instr>, u64, u64)> = firsts
+            .into_iter()
+            .map(|(h, k)| {
+                let (lo, hi) = leaves[k];
+                (h, instrs[lo..hi].to_vec(), per[k].1[1], per[k].1[2])
+            })
+            .collect();
+        Box::new(move || {
+            let mask = mult_mask();
+            segs.iter()
+                .map(|(h, seg, b3, b2)| {
+                    let (b3, b2) = (*b3 as usize, *b2 as usize);
+                    (*h, derive(seg, b3, b2, &absolute, &mask, "full check").0)
+                })
+                .collect()
+        })
+    };
+    let items = sched2::items::prover_v3_items(per, units, raw, &keys, body_ids)?;
     page_order_v3(&items, seg_rows)
 }
 #[cfg(not(feature = "designb-v3"))]
@@ -2697,6 +2720,7 @@ fn order_v3(
     _: &[(usize, usize)],
     _: Option<V3Cuts>,
     _: u128,
+    _: (&[Instr], &[(usize, usize)], &[bool]),
 ) -> Result<Vec<Vec<u32>>, String> {
     Err("layout v3: not in this build".into())
 }
@@ -2748,6 +2772,7 @@ pub(crate) fn order_fast_full(
             &units,
             cuts,
             release_rel_of(instrs, marks)?,
+            (instrs, &leaves, &absolute),
         )?
     } else {
         page_order_v2(&per, |p| p.0, |p| &p.1, &seg_rows, &units)?

@@ -60,7 +60,7 @@ pub(crate) struct It {
 }
 
 /// A lane under the base-relative reduction.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum RL {
     /// The same value in every item of the template.
     Const(u64),
@@ -72,6 +72,7 @@ pub(crate) enum RL {
 
 /// A template's base-relative reduction: per lane its rule, the reduced length, and the delta
 /// vector when every repeated item shares it (then folded into the template).
+#[derive(Clone)]
 pub(crate) struct Red {
     pub(crate) map: Vec<RL>,
     pub(crate) nred: usize,
@@ -79,14 +80,44 @@ pub(crate) struct Red {
     pub(crate) delta: Vec<i64>,
 }
 
+impl Red {
+    /// Every lane's value from an item's reduced ones.
+    fn lanes(&self, red: &[u64]) -> Vec<u64> {
+        self.map
+            .iter()
+            .map(|r| match *r {
+                RL::Const(v) => v,
+                RL::Rel(a, c) => red[a as usize].wrapping_add(c as u64),
+                RL::Expl(x) => red[x as usize],
+            })
+            .collect()
+    }
+}
+
 /// The reduction of every template from its items (in this block).
 pub(crate) fn reductions(items: &mut [It], tmpls: &[Tmpl]) -> Vec<Red> {
+    reductions_but(items, tmpls, &[])
+}
+
+/// [`reductions`] but for the templates `made` gives with their reduction (their items' reduced
+/// lanes held already).
+fn reductions_but(items: &mut [It], tmpls: &[Tmpl], made: &[(usize, &Red)]) -> Vec<Red> {
+    let mut held: Vec<Option<&Red>> = vec![None; tmpls.len()];
+    for &(ti, r) in made {
+        held[ti] = Some(r);
+    }
     let mut of: Vec<Vec<usize>> = vec![Vec::new(); tmpls.len()];
     for (i, it) in items.iter().enumerate() {
-        of[it.tmpl].push(i);
+        if held[it.tmpl].is_none() {
+            of[it.tmpl].push(i);
+        }
     }
     let mut reds = Vec::with_capacity(tmpls.len());
     for (ti, its) in of.iter().enumerate() {
+        if let Some(r) = held[ti] {
+            reds.push(r.clone());
+            continue;
+        }
         let nl = tmpls[ti].nl;
         if its.is_empty() {
             reds.push(Red {
@@ -761,6 +792,9 @@ pub(crate) struct V3 {
     pub(crate) kc: (usize, usize, usize),
     /// K / C groups the verifier built directly from their admitted record (no leaf expanded).
     pub(crate) direct: usize,
+    /// The templates of K / C leaf classes whose items hold their class's reduced lanes
+    /// ([`super::kcclose::direct_red`]), with the class.
+    classes: Vec<(usize, usize)>,
 }
 
 impl V3 {
@@ -976,24 +1010,21 @@ pub(crate) fn l1_items_v3(
                     "layout v3: part {pi}: a direct K / C group with leaves or another item count"
                 ));
             }
-            for (it, (lanes, delta, k)) in c.items.iter().zip(d) {
-                // One template a leaf class, its first item's.
+            for (it, d) in c.items.iter().zip(d) {
+                // One template a leaf class, its first item's (its reduction the class's, so it is
+                // no other call's template).
                 let known = it.class().and_then(|x| class_t.get(x).copied().flatten());
                 let ti = match known {
                     Some(ti) => ti,
                     None => {
-                        let t = tmpl_of(it.bodies(), it.woff(), rom)?;
-                        let ti = *same_body
-                            .entry((t.bodies.clone(), t.woff.clone()))
-                            .or_insert_with(|| {
-                                v.tmpls.push(t);
-                                v.tmpls.len() - 1
-                            });
+                        v.tmpls.push(tmpl_of(it.bodies(), it.woff(), rom)?);
+                        let ti = v.tmpls.len() - 1;
                         if let Some(x) = it.class() {
                             if class_t.len() <= x {
                                 class_t.resize(x + 1, None);
                             }
                             class_t[x] = Some(ti);
+                            v.classes.push((ti, x));
                         }
                         ti
                     }
@@ -1001,12 +1032,12 @@ pub(crate) fn l1_items_v3(
                 v.items.push(It {
                     tmpl: ti,
                     n: it.n,
-                    lanes,
-                    delta,
+                    lanes: d.lanes,
+                    delta: d.delta,
                     leaf0: leaf_at,
                     per: it.per as usize,
-                    kinds: k,
-                    red: Vec::new(),
+                    kinds: d.kinds,
+                    red: d.red,
                 });
                 leaf_at += it.per as usize * it.n as usize;
             }
@@ -1467,29 +1498,64 @@ pub(crate) fn verifier_v3(
     if kc.len() != parts.keys.len() || kc.len() != parts.groups.len() {
         return Err("layout v3: the walk's keys are not its groups'".into());
     }
-    let keys: Vec<Option<String>> = parts
+    let keys: Vec<Option<&String>> = parts
         .keys
         .iter()
         .zip(&kc)
-        .map(|(k, &is)| is.then(|| k.clone()))
+        .map(|(k, &is)| is.then_some(k))
         .collect();
     let lib = super::kcclose::closed_lib()?.ok_or(
         "layout v3 (one-card file version 23) pages each K / C group by its release macro's \
          closed items: no release macros given: refused",
     )?;
-    let closed = super::kcclose::closed_of(&keys)?;
+    let closed: Vec<Option<Arc<super::kcclose::KcClosed>>> = parts
+        .groups
+        .iter()
+        .zip(&keys)
+        .map(|(g, k)| {
+            let k = (*k)?;
+            lib.of_record(&g.rec).or_else(|| lib.of_key(k)).cloned()
+        })
+        .collect();
+    // The full check also resolves every word of each item, to hold its class's reduction to them.
+    let words = full_check();
     let direct: Vec<Option<Vec<super::kcclose::DirectItem>>> = parts
         .groups
         .par_iter()
-        .zip(&closed)
-        .zip(&keys)
-        .map(|((g, c), k)| match (c, k) {
-            (Some(c), Some(k)) if g.cut.is_none() && lib.is_record_of(k, &g.rec) => {
-                super::kcclose::direct_fit(c, g, parts.front_end)
+        .zip(&v2.preps)
+        .zip(closed.par_iter().zip(&keys))
+        .map(|((g, p), (c, k))| match (c, k) {
+            (Some(c), Some(k))
+                if g.cut.is_none()
+                    && lib.of_record(&g.rec).is_some()
+                    && p.in_range(g, parts.front_end) =>
+            {
+                let Some(mut d) = super::kcclose::direct_red(c, lib, g, parts.front_end) else {
+                    return Ok(None);
+                };
+                if words {
+                    if !lib.of_key(k).is_some_and(|x| Arc::ptr_eq(x, c)) {
+                        return Err("layout v3: a K / C record of another key".into());
+                    }
+                    let full = super::kcclose::direct_fit(c, g, parts.front_end)
+                        .ok_or("layout v3: a K / C group in range whose items do not resolve")?;
+                    for ((it, d), w) in c.items.iter().zip(&mut d).zip(full) {
+                        let r = lib.red_of(it.class().ok_or("layout v3: an item of no class")?);
+                        let moved = if r.dfold { &r.delta } else { &d.delta };
+                        if r.lanes(&d.red) != w.lanes || (it.n >= 2 && *moved != w.delta) {
+                            return Err(
+                                "layout v3: a K / C item's reduction is not its words'".to_string()
+                            );
+                        }
+                        d.lanes = w.lanes;
+                        d.delta = w.delta;
+                    }
+                }
+                Ok(Some(d))
             }
-            _ => None,
+            _ => Ok(None),
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     let closed_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let is_direct: Vec<bool> = direct.iter().map(Option::is_some).collect();
@@ -1608,7 +1674,12 @@ pub(crate) fn verifier_v3(
         String::new()
     };
     let t = Instant::now();
-    v.reds = reductions(&mut v.items, &v.tmpls);
+    let made: Vec<(usize, &Red)> = v
+        .classes
+        .iter()
+        .map(|&(ti, x)| (ti, lib.red_of(x)))
+        .collect();
+    v.reds = reductions_but(&mut v.items, &v.tmpls, &made);
     let red_ms = t.elapsed().as_secs_f64() * 1e3;
     let line = format!(
         "expand {expand_ms:.1} ms | walk cuts ({cut_groups} groups cut, {cut_calls} calls, \
@@ -1638,6 +1709,7 @@ pub(crate) fn prover_v3_items(
     units: &[(usize, usize)],
     raw: super::pcut::RawCuts,
     keys: &[Option<String>],
+    body_ids: impl FnOnce(Vec<(u128, usize)>) -> BodyIds,
 ) -> Result<Vec<(usize, usize, [u64; NUM_CHIPS], u32)>, String> {
     for w in units.windows(2) {
         if w[0].1 != w[1].0 {
@@ -1669,8 +1741,13 @@ pub(crate) fn prover_v3_items(
     let refs: Vec<&Option<(usize, Vec<V3Call>)>> = raw.iter().collect();
     let cuts = super::pcut::fit_cuts(&refs, &leaves)?;
     let mut rows: HashMap<u128, [u32; NUM_CHIPS]> = HashMap::new();
-    for p in per {
-        if *rows.entry(p.0).or_insert(p.2) != p.2 {
+    let mut firsts: Vec<(u128, usize)> = Vec::new();
+    for (k, p) in per.iter().enumerate() {
+        let held = *rows.entry(p.0).or_insert_with(|| {
+            firsts.push((p.0, k));
+            p.2
+        });
+        if held != p.2 {
             return Err(format!(
                 "layout v3: template {:032x} with two row counts",
                 p.0
@@ -1706,11 +1783,15 @@ pub(crate) fn prover_v3_items(
         })
         .collect();
     let rel = super::super::super::kc_bundle::release_pieces()?;
+    let ids = body_ids(firsts);
     checks().push(std::thread::spawn(move || {
-        prover_check(&v, &parts, &raw, rel)
+        prover_check(&v, &parts, &raw, rel, ids)
     }));
     Ok(out)
 }
+
+/// The release's id of each leaf body the prover names by its own digest, made on the check's thread.
+pub(crate) type BodyIds = Box<dyn FnOnce() -> HashMap<u128, u128> + Send>;
 
 type Check = std::thread::JoinHandle<Result<String, String>>;
 
@@ -1733,16 +1814,18 @@ fn prover_check(
     parts: &[Flat],
     raw: &super::pcut::RawCuts,
     rel: Option<&'static super::super::super::builder::kc_piece::PieceRelease>,
+    ids: BodyIds,
 ) -> Result<String, String> {
     let t = Instant::now();
     let leaves = v.check_expansion(parts)?;
     let items_ms = t.elapsed().as_secs_f64() * 1e3;
+    let ids = ids();
     let (mut calls, mut stamped) = (0usize, 0usize);
     for (g, (cut, fl)) in raw.iter().zip(&parts[1..]).enumerate() {
         for c in cut.iter().flat_map(|c| &c.1).filter(|c| !c.hint) {
             calls += 1;
             if let Some(s) = rel.and_then(|r| r.stamp_by_digest(&c.key)) {
-                s.stands_for(fl, c.lo, c.hi).map_err(|e| {
+                s.stands_for(fl, c.lo, c.hi, &ids).map_err(|e| {
                     format!(
                         "group {g}'s call at leaf {} is not its pinned template {}: {e}",
                         c.lo,
@@ -1925,9 +2008,27 @@ mod tests {
             let mut fl = Flat::default();
             expand(&g.rec, g.f, g.b3, g.b2, &g.args, 0, None, &mut fl);
             let want = closed_fit(&fl, &c);
-            let got = super::super::kcclose::direct_fit(&c, &g, 0)
-                .map(|d| d.into_iter().map(|(l, d, _)| (l, d)).collect::<Vec<_>>());
+            let got = super::super::kcclose::direct_fit(&c, &g, 0).map(|d| {
+                d.into_iter()
+                    .map(|d| (d.lanes, d.delta))
+                    .collect::<Vec<_>>()
+            });
             assert_eq!(got, want, "bases f = {f}");
+            // The class reductions made at load give the same words from fewer lanes.
+            let lib =
+                super::super::kcclose::lib_of(std::iter::once(("k", &rec))).expect("a release");
+            let held = lib.of_key("k").expect("the record");
+            let red = super::super::kcclose::direct_red(held, &lib, &g, 0).expect("in range");
+            let mut fewer = false;
+            for ((it, d), w) in held.items.iter().zip(&red).zip(want.iter().flatten()) {
+                let r = lib.red_of(it.class().expect("a class"));
+                assert_eq!(r.lanes(&d.red), w.0, "bases f = {f}");
+                if it.n >= 2 {
+                    assert_eq!(if r.dfold { &r.delta } else { &d.delta }, &w.1);
+                }
+                fewer |= d.red.len() < w.0.len();
+            }
+            assert!(fewer);
         }
         // Own words past the word range within an item's repeats: not taken directly.
         let g = GroupPart {

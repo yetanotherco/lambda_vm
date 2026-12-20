@@ -344,11 +344,32 @@ const NO_WORD: [u64; 4] = [u64::MAX; 4];
 #[derive(Default)]
 struct KcCodes {
     /// The decided rows' digest (BLAKE3 of every word and its row, ascending by word), in a piece's
-    /// exact key.
+    /// exact key ([`kc_piece`]: the builds that take pieces).
+    #[cfg(any(test, feature = "canon-tiers"))]
     digest: [u64; 4],
     rows: WordMap<[u64; 4], u64>,
     zero: Option<u64>,
     one: Option<u64>,
+}
+
+#[cfg(any(test, feature = "canon-tiers"))]
+impl KcCodes {
+    /// [`Self::digest`] of these decided rows.
+    fn digest_of(rows: &WordMap<[u64; 4], u64>) -> [u64; 4] {
+        let mut sorted: Vec<(&[u64; 4], &u64)> = rows.iter().collect();
+        sorted.sort_unstable();
+        let mut h = blake3::Hasher::new();
+        h.update(b"KCCODES1");
+        for (word, row) in sorted {
+            for x in word.iter().chain([row]) {
+                h.update(&x.to_le_bytes());
+            }
+        }
+        let d = h.finalize();
+        core::array::from_fn(|i| {
+            u64::from_le_bytes(core::array::from_fn(|k| d.as_bytes()[8 * i + k]))
+        })
+    }
 }
 
 #[cfg(any(test, feature = "canon-tiers"))]
@@ -852,25 +873,9 @@ impl LfmBuilder {
                     (word, row)
                 })
                 .collect();
-            let mut sorted: Vec<(&[u64; 4], &u64)> = rows.iter().collect();
-            sorted.sort_unstable();
-            let mut h = blake3::Hasher::new();
-            h.update(b"KCCODES1");
-            for (word, row) in sorted {
-                for x in word.iter().chain([row]) {
-                    h.update(&x.to_le_bytes());
-                }
-            }
-            let d = h.finalize();
-            let digest = core::array::from_fn(|i| {
-                u64::from_le_bytes(
-                    d.as_bytes()[8 * i..8 * i + 8]
-                        .try_into()
-                        .unwrap_or_default(),
-                )
-            });
             KcCodes {
-                digest,
+                #[cfg(any(test, feature = "canon-tiers"))]
+                digest: KcCodes::digest_of(&rows),
                 zero: rows.get(&[0; 4]).copied(),
                 one: rows.get(&[1, 0, 0, 0]).copied(),
                 rows,

@@ -421,6 +421,45 @@ pub struct WhirBlockPlan {
     route2_leaf: Option<Route2Leaf>,
 }
 
+/// A stacked layout's `Debug` text, written without the formatter.
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+fn layout_text(out: &mut String, l: &multilinear::stacking::StackedLayout) {
+    fn num(out: &mut String, mut n: usize) {
+        let mut d = [0u8; 20];
+        let mut i = d.len();
+        loop {
+            i -= 1;
+            d[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        d[i..].iter().for_each(|&c| out.push(char::from(c)));
+    }
+    out.push_str("StackedLayout { n_stack: ");
+    num(out, l.n_stack());
+    out.push_str(", placements: [");
+    for (i, p) in l.placements().iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        for (name, n) in [
+            ("Placement { poly: ", p.poly),
+            (", offset: ", p.offset),
+            (", num_vars: ", p.num_vars),
+            (", n_stack: ", p.n_stack),
+        ] {
+            out.push_str(name);
+            num(out, n);
+        }
+        out.push_str(" }");
+    }
+    out.push_str("], num_polys: ");
+    num(out, l.num_polys());
+    out.push_str(" }");
+}
+
 impl WhirBlockPlan {
     /// Route 2's slot plan in one line, for the 160-bit port (piece 2): the class sequence, each
     /// group's class, opening `(h, t)`, polynomials, prepared stack roots and carried capacity, the
@@ -2737,6 +2776,13 @@ impl WhirBlockPlan {
     /// timestamp base is zero).
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_group_key(&self, g: usize) -> Result<String, String> {
+        self.s2_group_key_by(g, true)
+    }
+
+    /// [`Self::s2_group_key`] (`quick`: the stacked layout's text written without the formatter and
+    /// each release table's bus branch key taken once a process; the same string either way).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    pub(crate) fn s2_group_key_by(&self, g: usize, quick: bool) -> Result<String, String> {
         use std::fmt::Write as _;
         let refs = self.frame.airs.air_refs();
         let first_page = first_page_index(&self.frame.airs).map_err(|e| format!("{e:?}"))?;
@@ -2762,9 +2808,15 @@ impl WhirBlockPlan {
             let _ = write!(k, "{fam}/{:?}/{:?};", self.frame.shapes[t], page);
         }
         let layout = &self.frame.stack_layouts[g];
+        k.push_str("|L");
+        if quick {
+            layout_text(&mut k, layout);
+        } else {
+            let _ = write!(k, "{layout:?}");
+        }
         let _ = write!(
             k,
-            "|L{layout:?}|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routed{}",
+            "|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routed{}",
             self.trees(layout).len(),
             self.answer_slots(g),
             self.digest_words(),
@@ -2792,7 +2844,16 @@ impl WhirBlockPlan {
         // Each table's bus emission branches that follow its values (a unit coefficient, a zero
         // constant, the interned bus id: `whir_bus::affine_branch_key`), from the shapes the
         // group is emitted with.
-        let owned = match s2::SHAPES.with(|s| s.get()) {
+        let held = s2::SHAPES.with(|s| s.get());
+        if quick && let Some(table) = held {
+            k.push_str("|aff");
+            for &t in tables {
+                let key = table.branch_key_for(&refs, &self.frame.shapes, t, true)?;
+                let _ = write!(k, "{key:x},");
+            }
+            return Ok(k);
+        }
+        let owned = match held {
             Some(table) => table.shapes_for(&refs, &self.frame.shapes, tables)?,
             None => Shapes::build(&refs, &self.frame.shapes, tables)?,
         };

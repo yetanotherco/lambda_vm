@@ -260,8 +260,15 @@ impl Stamp {
 
     /// Whether leaves `lo..hi` of `fl` (true addresses) are this form's at some interface: the
     /// bodies its runs', every word its recipe at one first address, one pair of row bases and one
-    /// address a port, values and literal lanes as held.
-    pub(super) fn stands_for(&self, fl: &Flat, lo: usize, hi: usize) -> Result<(), String> {
+    /// address a port, values and literal lanes as held. `ids`: the release's id of each body `fl`
+    /// names.
+    pub(super) fn stands_for(
+        &self,
+        fl: &Flat,
+        lo: usize,
+        hi: usize,
+        ids: &HashMap<u128, u128>,
+    ) -> Result<(), String> {
         if hi - lo != self.leaves {
             return Err(format!("{} leaves for its {}", hi - lo, self.leaves));
         }
@@ -272,7 +279,7 @@ impl Stamp {
         for run in &self.runs {
             for q in 0..i64::from(run.count) {
                 let words = fl.words_of(k);
-                if fl.bodies[k] != run.body || words.len() != run.base.len() {
+                if ids.get(&fl.bodies[k]) != Some(&run.body) || words.len() != run.base.len() {
                     return Err(format!("leaf {} has another body", k - lo));
                 }
                 for (w, (r, &d)) in words.iter().zip(run.base.iter().zip(&run.stride)) {
@@ -1166,6 +1173,28 @@ mod tests {
         assert!(e.contains("rows"), "{e}");
         let e = refused(&|s| s.runs[1].base[0] = Rc::Own(7));
         assert!(e.contains("past its addresses"), "{e}");
+    }
+
+    /// ★ M1: the prover's check of a stamped call: its real leaves are the template's at one interface;
+    /// a word moved, a port read at two addresses or a leaf of another body is refused.
+    #[test]
+    fn a_call_whose_leaves_are_not_its_templates_is_refused() {
+        let w = parts(|_| ());
+        let mut fl = expand_parts(&w, 1, &mut Stats::default()).swap_remove(1);
+        // The prover's own names of the two bodies.
+        let ids = HashMap::from([(WB + 100, WB), (RB + 100, RB)]);
+        fl.bodies.iter_mut().for_each(|b| *b += 100);
+        let s = stamp();
+        assert_eq!(s.stands_for(&fl, 1, 3, &ids), Ok(()));
+        assert_eq!(s.stands_for(&fl, 3, 5, &ids), Ok(()));
+        assert!(s.stands_for(&fl, 1, 4, &ids).is_err());
+        assert!(s.stands_for(&fl, 2, 4, &ids).is_err());
+        let mut m = fl.clone();
+        m.words[m.off[2] as usize] += 1;
+        let e = s.stands_for(&m, 1, 3, &ids).unwrap_err();
+        assert!(e.contains("reads or writes elsewhere"), "{e}");
+        fl.bodies[2] = WB + 100;
+        assert!(s.stands_for(&fl, 1, 3, &ids).is_err());
     }
 
     /// ★ M1: a stamped group's items and premises are its expanded leaves', and a changed call
