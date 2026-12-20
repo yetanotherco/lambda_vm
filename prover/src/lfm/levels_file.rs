@@ -833,26 +833,42 @@ mod tests {
     }
 
     /// Format cutovers: the files of the formats before route 2 (main's version 5 and range 0x83)
-    /// and before design B's level-1 emitters (version 7 and range 0x84), kept as they shipped,
+    /// and before design B's level-1 emitters (version 7 and range 0x84) and page order (range
+    /// 0x85), kept as they shipped,
     /// are refused at the header, by both readers, as a proof of an earlier format version,
     /// before their statement is read.
     #[test]
     fn a_file_of_the_earlier_format_is_refused_at_the_header() {
-        let earlier = [
-            &include_bytes!("testdata/basic-program-levels-v5.wproof")[..],
-            &include_bytes!("testdata/range-levels-v83.wproof")[..],
-            &include_bytes!("testdata/basic-program-levels-v7.wproof")[..],
-            &include_bytes!("testdata/range-levels-v84.wproof")[..],
+        let earlier =
+            "a proof of an earlier format version; verify it with the release that made it";
+        let files = [
+            (
+                &include_bytes!("testdata/basic-program-levels-v5.wproof")[..],
+                earlier,
+            ),
+            (
+                &include_bytes!("testdata/range-levels-v83.wproof")[..],
+                earlier,
+            ),
+            (
+                &include_bytes!("testdata/basic-program-levels-v7.wproof")[..],
+                earlier,
+            ),
+            (
+                &include_bytes!("testdata/range-levels-v84.wproof")[..],
+                earlier,
+            ),
+            (
+                &include_bytes!("testdata/range-levels-v85.wproof")[..],
+                "level 1 paged before the Pack-lane relocation rule",
+            ),
         ];
-        for bytes in earlier {
+        for (bytes, why) in files {
             for error in [
                 BlockLevelsFile::from_published(bytes, None).unwrap_err(),
                 BlockLevelsFile::from_range_published(bytes, None).unwrap_err(),
             ] {
-                assert!(
-                    error.contains("a proof of an earlier format version; verify it with the release that made it"),
-                    "{error}"
-                );
+                assert!(error.contains(why), "{error}");
             }
         }
     }

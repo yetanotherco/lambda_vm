@@ -238,8 +238,8 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
     }
 }
 
-/// ★ The shipped 0x85 range fixture (two leaves at test security, its join
-/// the final proof; [`generate_range_v83_test_fixture`]) verifies, and one
+/// ★ The shipped 0x88 range fixture (two leaves at test security, its join
+/// the final proof; [`generate_range_test_fixture`]) verifies, and one
 /// coordinate changed in either leaf's point set is refused by the final
 /// proof: each leaf's digest is derived on the host at the file's points
 /// and bound into the final proof's public words. A join digested before a
@@ -249,8 +249,8 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
 /// over a real block's file at the production posture.
 #[test]
 fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
-    let elf = include_bytes!("testdata/range-levels-v85.elf");
-    let bytes = include_bytes!("testdata/range-levels-v85.wproof");
+    let elf = include_bytes!("testdata/range-levels-v88.elf");
+    let bytes = include_bytes!("testdata/range-levels-v88.wproof");
     let (leaves, sets, refusals) =
         range_file_with_a_changed_point(elf, bytes, RANGE_FIXTURE_PROFILE, &[0, 1]);
     assert_eq!(
@@ -269,13 +269,13 @@ fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
 /// ★ Each range leaf the verifier derives in pieces
 /// (`levels::level_in_pieces`, as `check_range_compression` does) is its
 /// whole build (`build_leaf`): the same shape field by field, the same
-/// identity, and at the shipped 0x85 fixture's points the same columns
+/// identity, and at the shipped 0x88 fixture's points the same columns
 /// digest; and a leaf's point set given to the other leaf is refused or
 /// digests differently.
 #[test]
 fn the_range_leaves_in_pieces_are_their_whole_builds() {
-    let elf = include_bytes!("testdata/range-levels-v85.elf");
-    let bytes = include_bytes!("testdata/range-levels-v85.wproof");
+    let elf = include_bytes!("testdata/range-levels-v88.elf");
+    let bytes = include_bytes!("testdata/range-levels-v88.wproof");
     let (plan, bounds, points) = super::range_file_leaves(elf, bytes, RANGE_FIXTURE_PROFILE);
     assert_eq!(points.len(), 2, "two leaves");
     let in_pieces = |leaf: usize, at: &[Vec<crate::tables::types::FEE>]| {
@@ -323,7 +323,7 @@ fn the_range_leaves_in_pieces_are_their_whole_builds() {
     }
 }
 
-/// ★ The shipped 0x85 range fixture's point sets are read as their leaves'
+/// ★ The shipped 0x88 range fixture's point sets are read as their leaves'
 /// own, in order: each leaf's digest is derived at its own set. The fixture
 /// states one group point a leaf (16 and 17 coordinates), so: the two sets
 /// swapped is refused by leaf 0's point shape, and the two points' common
@@ -335,8 +335,8 @@ fn the_range_leaves_in_pieces_are_their_whole_builds() {
 /// `verify_range_compression`.
 #[test]
 fn the_range_fixture_refuses_its_leaves_points_exchanged() {
-    let elf = include_bytes!("testdata/range-levels-v85.elf");
-    let bytes = include_bytes!("testdata/range-levels-v85.wproof");
+    let elf = include_bytes!("testdata/range-levels-v88.elf");
+    let bytes = include_bytes!("testdata/range-levels-v88.wproof");
     let edits: Vec<PointsEdit> = vec![
         Box::new(|points: &mut LeafPoints| points.swap(0, 1)),
         Box::new(|points: &mut LeafPoints| {
@@ -378,7 +378,7 @@ fn the_range_fixture_refuses_its_leaves_points_exchanged() {
     }
 }
 
-/// Generates the shipped range fixture (`testdata/range-levels-v85.wproof`
+/// Generates the shipped range fixture (`testdata/range-levels-v88.wproof`
 /// and its ELF, into `LAMBDA_VM_TEST_RANGE_FIXTURE_DIR`) at test security.
 /// With `LAMBDA_VM_TEST_RANGE_ELF`, `LAMBDA_VM_TEST_RANGE_INPUT` and
 /// `LAMBDA_VM_TEST_RANGE_CUTS` set it proves that block's range file instead
@@ -389,12 +389,12 @@ fn the_range_fixture_refuses_its_leaves_points_exchanged() {
 /// `LAMBDA_VM_FIXED_TRACE_HASH=1 LAMBDA_VM_DETERMINISTIC_GRIND=1
 /// LAMBDA_VM_TEST_RANGE_FIXTURE_DIR=<dir> cargo test --release -p lambda-vm-prover --lib
 /// --features cuda,test-security -- --ignored --exact
-/// lfm::cluster_levels::tests::generate_range_v83_test_fixture` (the asm ELFs built first), then
+/// lfm::cluster_levels::tests::generate_range_test_fixture` (the asm ELFs built first), then
 /// copy both files into `prover/src/lfm/testdata/`.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "card: generates the range fixture"]
-fn generate_range_v83_test_fixture() {
+fn generate_range_test_fixture() {
     let prove = |elf: &[u8], input: &[u8], cuts: &[usize], compression, options: &BlockOptions| {
         let shipment =
             prove_range_compression_reference_unchecked(elf, input, options, cuts, compression)
@@ -438,8 +438,8 @@ fn generate_range_v83_test_fixture() {
         RANGE_FIXTURE_PROFILE,
         &options(),
     );
-    std::fs::write(dir.join("range-levels-v85.elf"), elf).unwrap();
-    std::fs::write(dir.join("range-levels-v85.wproof"), bytes).unwrap();
+    std::fs::write(dir.join("range-levels-v88.elf"), elf).unwrap();
+    std::fs::write(dir.join("range-levels-v88.wproof"), bytes).unwrap();
 }
 
 /// The shipped range fixture's program, cuts and profile.
