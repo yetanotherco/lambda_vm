@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use super::super::super::builder::kc_piece::{CutCall, KeyRef, PieceLib, PieceMode, piece_digest};
 use super::super::super::whir_block::lean_plan::ShapeTable;
 use super::super::super::whir_block::{PartsOf, WhirBlockPlan};
-use super::pcut::{PCut, PIECE_LABELS, piece_cut, piece_key, takes_pieces, word_kinds};
+use super::pcut::{PCut, PIECE_LABELS, piece_cut, piece_key, word_kinds};
 use super::stamp::{Emission, Stamp, of_call};
 use super::{
     Ctx, Disk, Flat, GroupPart, Memo, Rc, Stats, WalkParts, cut, expand_parts, hook, kcclose,
@@ -116,7 +116,7 @@ pub(crate) fn closed_cuts(
         .par_iter()
         .zip(&classes)
         .enumerate()
-        .filter(|(_, (_, c))| takes_pieces(**c))
+        .filter(|(_, (_, c))| matches!(c, 'F' | 'W' | 'P'))
         .map(|(u, (&g, _))| {
             let fl = &flats[u + 1];
             let pc = piece_cut(plan, ctx.table, g, PIECE_LABELS, true, marks)?;

@@ -2621,21 +2621,21 @@ pub(crate) fn v3_cuts_of(plan: &super::whir_block::WhirBlockPlan) -> Result<V3Cu
 /// on threads of their own and handed to its page order ([`super::compiler::set_paged_cuts`]).
 #[cfg(feature = "designb-v3")]
 pub(crate) fn with_v3_cuts<R>(plan: &super::whir_block::WhirBlockPlan, f: impl FnOnce() -> R) -> R {
-    // One-card file version 24 pages each K / C group by its release macro's closed items: a
+    // One-card file version 23 pages each K / C group by its release macro's closed items: a
     // prover without the release macros the verifier key pins would page them otherwise.
     match sched2::kcclose::closed_lib() {
         Ok(Some(_)) => {}
         Ok(None) => panic!(
-            "layout v3 (one-card file version 24): the prover needs the release macros \
+            "layout v3 (one-card file version 23): the prover needs the release macros \
              ({}) that the verifier key pins: refused",
             verify::MACROS_ENV
         ),
-        Err(e) => panic!("layout v3 (one-card file version 24): {e}: refused"),
+        Err(e) => panic!("layout v3 (one-card file version 23): {e}: refused"),
     }
     // A bundle that is named must be usable: its piece library decides the cuts of the F / W / P
     // groups on both sides.
     if let Err(e) = super::kc_bundle::release_pieces() {
-        panic!("layout v3 (one-card file version 24): {e}: refused");
+        panic!("layout v3 (one-card file version 23): {e}: refused");
     }
     let (tx, rx) = std::sync::mpsc::channel();
     super::compiler::set_paged_cuts(Some(rx));

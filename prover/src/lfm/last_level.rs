@@ -690,15 +690,9 @@ const DESIGNB_V3: bool = cfg!(feature = "designb-v3");
 /// [`LAST_FILE_VERSION_TIER_KEY`] under design B layout v3 (feature `designb-v3`): level 1 in
 /// page order version 3 (its items: a group's piece calls by template, a K / C group's release
 /// macro's closed items, [`super::designb_host::sched2::kcclose`]). A build with and a build
-/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 24 since the
-/// groups inside admitted bodies and the E groups take their piece calls, which changed the page
-/// order ([`super::designb_host::sched2::pcut::takes_pieces`]; 23: neither did; 22: every K / C leaf
-/// glue).
-pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 24;
-
-/// Layout v3's one-card file whose E groups (and F / W / P groups inside admitted bodies) are glue:
-/// refused by name by every tier-key build.
-pub(crate) const LAST_FILE_VERSION_DESIGNB_V3_E_GLUE: u8 = 23;
+/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 23 since the
+/// K / C groups' closed items changed the page order (22: every K / C leaf glue).
+pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 23;
 
 /// Layout v3's one-card file with every K / C leaf glue (before the closed items): refused by name
 /// by every tier-key build.
@@ -960,18 +954,6 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
-    if super::designb_tier::TIER_KEY && version == LAST_FILE_VERSION_DESIGNB_V3_E_GLUE {
-        let this = if DESIGNB_V3 {
-            "layout v3 with every F, W, P and E group cut at its piece calls"
-        } else {
-            "page order version 2"
-        };
-        return Some(format!(
-            "block proof version {version:#x}: level 1 paged in layout v3 before the E groups and the \
-             groups inside admitted bodies were cut at their piece calls; this verifier reads level \
-             1 in {this}; verify it with the release that made it"
-        ));
-    }
     if super::designb_tier::TIER_KEY && version == LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE {
         let this = if DESIGNB_V3 {
             "layout v3 with the K / C groups' closed items"
@@ -1503,10 +1485,7 @@ mod order_version_tests {
             "{refusal}"
         );
         // Layout v3's file with every K / C leaf glue (22) is refused by both builds by name.
-        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 24);
-        let refusal = earlier_format_refusal(LAST_FILE_VERSION_DESIGNB_V3_E_GLUE)
-            .expect("the file before the E groups' cuts is refused");
-        assert!(refusal.contains("before the E groups"), "{refusal}");
+        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 23);
         let refusal = earlier_format_refusal(LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE)
             .expect("the glue K / C file is refused");
         assert!(refusal.contains("every K / C leaf glue"), "{refusal}");

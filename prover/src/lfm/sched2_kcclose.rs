@@ -1,4 +1,4 @@
-//! Layout v3, one-card file version 24: a K / C group's CLOSED items, read from its release macro
+//! Layout v3, one-card file version 23: a K / C group's CLOSED items, read from its release macro
 //! record (design B M1 step 1). Each record's items (leaves per repeat, repeats) are made once a
 //! process from the record alone, never from a block's values: the top level of desc1t's greedy
 //! period search (`sched2_desc.rs` `compress`) over the record's leaves in recipe form, where a

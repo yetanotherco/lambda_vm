@@ -1583,7 +1583,7 @@ pub(crate) fn verifier_v3(
         .map(|(k, &is)| is.then_some(k))
         .collect();
     let lib = super::kcclose::closed_lib()?.ok_or(
-        "layout v3 (one-card file version 24) pages each K / C group by its release macro's \
+        "layout v3 (one-card file version 23) pages each K / C group by its release macro's \
          closed items: no release macros given: refused",
     )?;
     let closed: Vec<Option<Arc<super::kcclose::KcClosed>>> = parts
@@ -1931,7 +1931,7 @@ pub(crate) fn join_prover_checks() -> Result<(), String> {
             .join()
             .map_err(|_| "the full check stopped".to_string())
             .and_then(|r| r)
-            .map_err(|e| format!("layout v3 (one-card file version 24): {e}: refused"))?;
+            .map_err(|e| format!("layout v3 (one-card file version 23): {e}: refused"))?;
         eprintln!(
             "PAGED L1 V3 CHECK: {line}; waited {:.1} ms",
             t.elapsed().as_secs_f64() * 1e3

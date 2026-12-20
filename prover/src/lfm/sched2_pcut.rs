@@ -45,13 +45,6 @@ pub(crate) const PIECE_LABELS: &[&str] = &[
     "wrap_block",
 ];
 
-/// The group classes layout v3 cuts at their piece calls, on both sides and in the release's
-/// recording; a K or C group takes its release macro's closed items. An E group is emitted under the
-/// library too (with no cut it fell to glue leaf by leaf, its macro or not).
-pub(crate) fn takes_pieces(class: char) -> bool {
-    matches!(class, 'F' | 'W' | 'P' | 'E')
-}
-
 /// One group's piece cut: its leaves (instruction range, innermost label), per leaf the
 /// outermost piece span holding its first instruction (or none: glue), the spans.
 pub(crate) struct PCut {
@@ -579,7 +572,7 @@ pub(crate) fn closed_cuts_v3(
                     if u >= groups.len() {
                         break;
                     }
-                    if !takes_pieces(classes[u]) {
+                    if !matches!(classes[u], 'F' | 'W' | 'P') {
                         continue;
                     }
                     let r = group_cut_v3(plan, table, groups[u], rel).map(Some);

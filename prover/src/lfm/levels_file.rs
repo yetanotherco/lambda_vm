@@ -10,7 +10,7 @@ use crate::block_whir::{
 use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 use executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE;
 
-pub(super) const FILE_MAGIC: &[u8; 8] = b"LVBLOCK3";
+const FILE_MAGIC: &[u8; 8] = b"LVBLOCK3";
 
 /// Maximum published proof size, including the statement.
 pub const MAX_PUBLISHED_BYTES: usize = 8 << 20;
