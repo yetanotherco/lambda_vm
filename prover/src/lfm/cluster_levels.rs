@@ -3481,7 +3481,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
         &self,
         key: Option<&super::verifier_key::VerifierKey>,
     ) -> Result<Option<String>, String> {
-        super::release_files::unchecked_without(key, self.check.map.is_some())
+        super::release_files::unchecked_without(key)
     }
 
     /// Serialize the exact proof and statement used in the shipment check.

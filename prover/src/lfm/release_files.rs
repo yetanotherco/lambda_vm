@@ -47,17 +47,12 @@ const TIERS: usize = 3;
 const RANGE_TIERS: usize = 4;
 const W_LIST: usize = 5;
 
-/// Why this process cannot check a file it proved (`range`: a two-card file), if it cannot. A
-/// verifier takes the release files only under a key that pins them, so a check with no key, or
-/// with one that does not pin this file's tier file, would refuse a good proof.
-pub(crate) fn unchecked_without(
-    key: Option<&VerifierKey>,
-    range: bool,
-) -> Result<Option<String>, String> {
-    let files = ReleaseFiles::loaded()?;
+/// Why this process cannot check a file it proved, if it cannot. A verifier takes the release
+/// files only under a key that pins them, so a check without that key would refuse a good proof.
+pub(crate) fn unchecked_without(key: Option<&VerifierKey>) -> Result<Option<String>, String> {
     Ok(match key {
-        Some(key) => files.held_to(key, range).err(),
-        None if TIER_KEY || files.0.iter().any(Option::is_some) => {
+        Some(key) => ReleaseFiles::hold_loaded(key).err(),
+        None if TIER_KEY || ReleaseFiles::loaded()?.0.iter().any(Option::is_some) => {
             Some("no verifier key is given (--verifier-key)".into())
         }
         None => None,
@@ -129,37 +124,31 @@ impl ReleaseFiles {
         Self::loaded()
     }
 
-    /// Whether a verify under `key` takes these files for a one-card file or (`range`) a two-card
-    /// one: each given file is the one the key pins, and the bundle and the tier file are given
-    /// when they are needed. An error names the file.
-    pub(crate) fn held_to(&self, key: &VerifierKey, range: bool) -> Result<(), String> {
-        let tiers = if range {
-            (RANGE_TIERS, key.designb_range_tiers())
-        } else {
-            (TIERS, key.designb_tiers())
-        };
+    /// Whether a verifier under `key` takes proofs made with these files, one-card and two-card
+    /// ones (a local fallback and a small block may be either): each given file is the one the key
+    /// pins, the bundle is given exactly when the key pins one, and what every proof of this build
+    /// needs is there. An error names the file.
+    pub(crate) fn held_to(&self, key: &VerifierKey) -> Result<(), String> {
+        let v3 = cfg!(all(feature = "designb-v3", not(feature = "blake2b-320")));
         for (file, pin, needed) in [
-            (MACROS, key.designb_macros(), false),
-            (
-                BUNDLE,
-                key.designb_kc_bundle(),
-                cfg!(feature = "canon-tiers"),
-            ),
+            (MACROS, key.designb_macros(), v3),
+            (BUNDLE, key.designb_kc_bundle(), false),
             (ROM, key.designb_rom(), false),
-            (tiers.0, tiers.1, TIER_KEY),
+            (TIERS, key.designb_tiers(), TIER_KEY),
+            (RANGE_TIERS, key.designb_range_tiers(), TIER_KEY),
         ] {
             let (name, env) = FILES[file];
             let given = self.0[file];
-            if given != pin && (given.is_some() || needed) {
+            if needed && given.is_none() {
+                return Err(format!("no {name} is given ({env})"));
+            }
+            let missing = file == BUNDLE && cfg!(feature = "canon-tiers") && pin.is_some();
+            if given != pin && (given.is_some() || missing) {
                 return Err(format!(
                     "the {name} ({env}, {}) is not the one the verifier key pins ({})",
                     short(&given),
                     short(&pin)
                 ));
-            }
-            // Two-card files need their tier file whether or not the key pins one.
-            if file == tiers.0 && needed && given.is_none() {
-                return Err(format!("no {name} is given ({env}) and the key pins none"));
             }
         }
         Ok(())
@@ -227,15 +216,18 @@ impl ReleaseFiles {
         )
     }
 
-    /// [`Self::held_to`] for a coordinator at its start, every file it loaded: it may prove
-    /// one-card files too, and the range tier file's rule names design W's list.
-    pub(crate) fn held_at_start(&self, key: &VerifierKey) -> Result<(), String> {
-        self.held_to(key, true)?;
-        if self.0[TIERS].is_some() {
-            self.held_to(key, false)?;
+    /// [`Self::held_to`] of this process's files, and what a verifier holds them to beyond their
+    /// own digests: the release the bundle was made for, and the W list the range tier file's
+    /// rule names.
+    pub(crate) fn hold_loaded(key: &VerifierKey) -> Result<(), String> {
+        let files = Self::loaded()?;
+        files.held_to(key)?;
+        #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+        if let Some((path, bundle)) = super::kc_bundle::release_bundle()? {
+            super::designb_host::verify::bundle_is_for(path, bundle, key)?;
         }
         match super::designb_tier::release_range_tiers()? {
-            Some(file) if TIER_KEY => self.list_is_named(&file.rule),
+            Some(file) if TIER_KEY => files.list_is_named(&file.rule),
             _ => Ok(()),
         }
     }
@@ -279,11 +271,6 @@ impl ReleaseFiles {
 pub(crate) mod tests {
     use super::*;
 
-    #[cfg(feature = "tier-key")]
-    fn hex_of(d: u8) -> String {
-        format!("{d:02x}").repeat(32)
-    }
-
     /// A list with file `i` at digest `d`, the others not given.
     pub(crate) fn with(i: usize, d: u8) -> ReleaseFiles {
         let mut files = ReleaseFiles::default();
@@ -321,42 +308,45 @@ pub(crate) mod tests {
         ReleaseFiles::from_bytes(&bad[1..]).expect_err("another length");
     }
 
-    /// A key takes the files it pins and no others: another bundle, a missing one and an unpinned
-    /// macro file are each refused by name, as is a build's own tier file the key does not pin.
+    /// A key takes the files it pins and no others. Another file, an unpinned one, a missing
+    /// bundle and a missing tier file are each refused by name, and so is a W list the range tier
+    /// file's rule does not name.
     #[test]
-    #[cfg(feature = "tier-key")]
+    #[cfg(all(feature = "tier-key", not(feature = "blake2b-320")))]
     fn a_key_takes_only_the_release_files_it_pins() {
         let key = VerifierKey::new(b"elf")
             .with_designb_macros([1; 32])
             .with_designb_kc_bundle([2; 32])
+            .with_designb_tiers([4; 32])
             .with_designb_range_tiers([5; 32]);
         let mut files = ReleaseFiles::default();
-        (files.0[MACROS], files.0[BUNDLE]) = (Some([1; 32]), Some([2; 32]));
-        files.0[RANGE_TIERS] = Some([5; 32]);
-        files.held_to(&key, true).expect("the pinned files");
-        let e = files.held_to(&key, false).unwrap_err();
-        assert!(e.contains(FILES[TIERS].1), "{e}");
-        for (i, other) in [
-            (MACROS, Some([9; 32])),
-            (BUNDLE, None),
-            (ROM, Some([9; 32])),
+        for (i, d) in [(MACROS, 1), (BUNDLE, 2), (TIERS, 4), (RANGE_TIERS, 5)] {
+            files.0[i] = Some([d; 32]);
+        }
+        files.held_to(&key).expect("the pinned files");
+        let (other, v3) = (Some([9; 32]), cfg!(feature = "designb-v3"));
+        for (i, given, refused) in [
+            (MACROS, other, true),
+            (MACROS, None, v3),
+            (BUNDLE, other, true),
+            (BUNDLE, None, true),
+            (ROM, other, true),
+            (TIERS, other, true),
+            (TIERS, None, true),
+            (RANGE_TIERS, other, true),
+            (RANGE_TIERS, None, true),
         ] {
             let mut files = files.clone();
-            files.0[i] = other;
-            let e = files.held_to(&key, true).unwrap_err();
-            assert!(e.contains(FILES[i].1), "{e}");
+            files.0[i] = given;
+            match files.held_to(&key) {
+                Err(e) => assert!(refused && e.contains(FILES[i].1), "{e}"),
+                Ok(()) => assert!(!refused, "{} {given:?}", FILES[i].1),
+            }
         }
-        assert!(unchecked_without(None, true).unwrap().is_some());
+        assert!(unchecked_without(None).unwrap().is_some());
 
-        // A coordinator's start also holds a one-card tier file it was given, and the W list to
-        // the range tier file's rule.
-        files.0[TIERS] = Some([4; 32]);
-        let e = files.held_at_start(&key).unwrap_err();
-        assert!(e.contains(FILES[TIERS].1), "{e}");
-        files
-            .held_at_start(&key.with_designb_tiers([4; 32]))
-            .unwrap();
-        let rule = |d: u8| format!("chain | design W: wraps | W list {}", hex_of(d)).into_bytes();
+        let hex = |d: u8| format!("{d:02x}").repeat(32);
+        let rule = |d: u8| format!("chain | design W: wraps | W list {}", hex(d)).into_bytes();
         files
             .list_is_named(b"design U")
             .expect("no W rule, no list");

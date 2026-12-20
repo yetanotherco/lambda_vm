@@ -211,9 +211,7 @@ fn hold_release_files(elf: &[u8], key: Option<&VerifierKey>) -> Result<(), RunEr
         return Ok(());
     };
     key.check(elf)?;
-    ReleaseFiles::loaded()?
-        .held_at_start(key)
-        .map_err(|why| format!("--verifier-key: {why}: refused").into())
+    ReleaseFiles::hold_loaded(key).map_err(|why| format!("--verifier-key: {why}: refused").into())
 }
 
 /// An in-process coordinator that accepts different private inputs.
