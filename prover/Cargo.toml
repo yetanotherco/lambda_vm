@@ -14,6 +14,9 @@ tier-key = ["canon-tiers"]
 # host (its program derived from the tier file's level below it) instead of host-verified on closing
 # roots: today's file size.
 tier-eval = ["tier-key"]
+# PoC (Design B layout v3, milestone M1a): level 1 in page order version 3 (items: a group's piece
+# calls by template); a file format of its own (each build refuses the other's file by name).
+designb-v3 = ["tier-key"]
 # PoC: the WHIR hash (see crypto/src/hash/blake2b.rs).
 blake2b-256 = ["stark/blake2b-256", "multilinear/blake2b-256", "crypto/blake2b-256"]
 blake2b-320 = ["stark/blake2b-320", "multilinear/blake2b-320", "crypto/blake2b-320"]

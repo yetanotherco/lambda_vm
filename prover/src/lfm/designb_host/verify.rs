@@ -797,6 +797,10 @@ pub(crate) struct EntrySchedule {
     pub(crate) units: Vec<(usize, usize)>,
     #[cfg(feature = "canon-tiers")]
     pub(crate) v2: Option<super::sched2::units::V2>,
+    /// Layout v3 ([`super::L1_ORDER_VERSION`] 3, the closed program): level 1's items, made from
+    /// the walk ([`super::sched2::items::verifier_v3`]); the paged chips are evaluated from them.
+    #[cfg(feature = "canon-tiers")]
+    pub(crate) v3: Option<super::sched2::items::V3>,
     #[cfg(feature = "canon-tiers")]
     pub(crate) lazy: OnceLock<Result<Vec<Entry>, String>>,
 }
@@ -896,6 +900,8 @@ impl EntrySchedule {
             units,
             #[cfg(feature = "canon-tiers")]
             v2: None,
+            #[cfg(feature = "canon-tiers")]
+            v3: None,
             #[cfg(feature = "canon-tiers")]
             lazy: OnceLock::new(),
         })
@@ -1041,6 +1047,45 @@ fn units_items(v: &Units) -> &[super::Item] {
 }
 #[cfg(not(feature = "canon-tiers"))]
 fn units_items(v: &Units) -> &[super::Item] {
+    match *v {}
+}
+
+/// Layout v3's items of a schedule (the closed program under [`super::L1_ORDER_VERSION`] 3).
+#[cfg(feature = "canon-tiers")]
+type V3 = super::sched2::items::V3;
+#[cfg(not(feature = "canon-tiers"))]
+type V3 = std::convert::Infallible;
+
+#[cfg(feature = "canon-tiers")]
+fn v3_of(sched: &EntrySchedule) -> Option<&V3> {
+    sched.v3.as_ref()
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn v3_of(_: &EntrySchedule) -> Option<&V3> {
+    None
+}
+
+/// The items' rows by chip, and the layout's items.
+#[cfg(feature = "canon-tiers")]
+fn v3_layout(v: &V3) -> Result<([u64; NUM_CHIPS], Vec<super::Item>), String> {
+    Ok((v.totals()?, v.layout()))
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn v3_layout(v: &V3) -> Result<([u64; NUM_CHIPS], Vec<super::Item>), String> {
+    match *v {}
+}
+
+/// One table's columns from its pages of the items ([`super::sched2::items::eval_rel`]).
+#[cfg(feature = "canon-tiers")]
+fn v3_eval(v: &V3, rom: &RomMap, c: usize, pages: &[Page], r: &[FEE], width: usize) -> Vec<FEE> {
+    let mut ph = [0f64; 3];
+    super::sched2::items::eval_rel(
+        c, &v.items, &v.tmpls, &v.reds, pages, rom, r, width, &mut ph,
+    )
+    .0
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn v3_eval(v: &V3, _: &RomMap, _: usize, _: &[Page], _: &[FEE], _: usize) -> Vec<FEE> {
     match *v {}
 }
 
@@ -1265,11 +1310,28 @@ fn walk_schedule(
             key.path
         ));
     }
+    // Layout v3: the items over the walk's leaves (each group cut by the stand-in provider),
+    // checked to expand to them exactly.
+    let v3 = if super::L1_ORDER_VERSION == 3
+        && matches!(of, super::super::whir_block::PartsOf::Closed)
+    {
+        let v2 = ws
+            .v2
+            .as_ref()
+            .ok_or("design B verify: layout v3 needs the walk's units")?;
+        let (v3, line) = sched2::items::verifier_v3(plan, table, v2, &key.rom, workers)
+            .map_err(|e| format!("design B verify: {e}"))?;
+        eprintln!("DBV L1 V3: {line}");
+        Some(v3)
+    } else {
+        None
+    };
     Ok(EntrySchedule {
         entries: ws.entries,
         leaves: ws.leaves,
         units: ws.units,
         v2: ws.v2,
+        v3,
         lazy: OnceLock::new(),
     })
 }
@@ -1794,7 +1856,10 @@ pub(crate) fn level1_values(
     // word it resolves in [0, 2^64), every argument and literal lane it reads held). Else (or the
     // A/B `DBV_L3=check`) every leaf's entries.
     let units = units_of(sched);
-    let both = units.is_some() && l3_check();
+    // Layout v3: the paged chips from the items (the units' checks and B3L as under v2); the
+    // flat entries' A/B lays out in v2 and is not run.
+    let v3 = v3_of(sched);
+    let both = units.is_some() && l3_check() && v3.is_none();
     let entries: Option<&[Entry]> = if units.is_none() || both {
         Some(sched.entries()?)
     } else {
@@ -1864,6 +1929,22 @@ pub(crate) fn level1_values(
             ));
         }
     }
+    let v3_items: Option<Vec<super::Item>> = match v3 {
+        Some(v) => {
+            let (vt, items) = v3_layout(v)?;
+            for c in 0..NUM_CHIPS {
+                if vt[c] != rows.real[c] as u64 {
+                    return Err(format!(
+                        "design B verify: layout v3's items hold {} rows of chip {c}; level 1's \
+                         shape {}",
+                        vt[c], rows.real[c]
+                    ));
+                }
+            }
+            Some(items)
+        }
+        None => None,
+    };
     stamps.checks = t.elapsed().as_secs_f64();
     stamps.runs = stamps.checks;
     if std::env::var("DBV_TOP").is_ok_and(|v| v == "1") {
@@ -1888,12 +1969,21 @@ pub(crate) fn level1_values(
     // [`super::sched2::units::eval_v2`] sums each record's inner pages once); else (or for the
     // A/B) the entries' pages through each unit's inner layout ([`super::layout_v2_entries`]).
     let t = std::time::Instant::now();
-    let unit_pages: Option<Vec<Vec<Page>>> = units.map(|v| {
-        (0..NUM_CHIPS)
-            .into_par_iter()
-            .map(|c| super::layout_items_chip(units_items(v), c))
-            .collect()
-    });
+    let unit_pages: Option<Vec<Vec<Page>>> = match (&v3_items, units) {
+        (Some(items), _) => Some(
+            (0..NUM_CHIPS)
+                .into_par_iter()
+                .map(|c| super::layout_items_chip(items, c))
+                .collect(),
+        ),
+        (None, Some(v)) => Some(
+            (0..NUM_CHIPS)
+                .into_par_iter()
+                .map(|c| super::layout_items_chip(units_items(v), c))
+                .collect(),
+        ),
+        (None, None) => None,
+    };
     let flat_pages: Option<Vec<Vec<Page>>> = match entries {
         Some(e) => Some(
             super::layout_v2_entries(e, &sched.units, &key.rom)
@@ -1983,8 +2073,17 @@ pub(crate) fn level1_values(
         ),
         _ => None,
     };
-    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = match (&unit_pages, units) {
-        (Some(pages), Some(v)) => Some(
+    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = match (&unit_pages, v3, units) {
+        (Some(pages), Some(v), _) => Some(
+            jobs_of(pages)?
+                .par_iter()
+                .map(|(c, t, ps)| {
+                    let k = point_of[*t].expect("a digested table");
+                    (*t, v3_eval(v, &key.rom, *c, ps, &points[k], rows.width[*c]))
+                })
+                .collect(),
+        ),
+        (Some(pages), None, Some(v)) => Some(
             jobs_of(pages)?
                 .par_iter()
                 .map(|(c, t, ps)| {
@@ -2286,6 +2385,8 @@ mod tests {
             units: Vec::new(),
             #[cfg(feature = "canon-tiers")]
             v2: None,
+            #[cfg(feature = "canon-tiers")]
+            v3: None,
             #[cfg(feature = "canon-tiers")]
             lazy: OnceLock::new(),
         }

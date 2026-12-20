@@ -5549,6 +5549,13 @@ fn cross_check_level1(
         }
     }
     eprintln!("DBV CROSS: {bad} of {} tables differ", tables.len());
+    if bad > 0 {
+        return Err(format!(
+            "design B verify: level 1 from the key and the paged program differ in {bad} of {} \
+             tables",
+            tables.len()
+        ));
+    }
     Ok(())
 }
 

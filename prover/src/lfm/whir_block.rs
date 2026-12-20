@@ -3345,7 +3345,27 @@ impl WhirBlockPlan {
         }
         let mut b = self.leaf_builder();
         let mut marks = LeafMarks::default();
-        emit_leaf_over(
+        // Layout v3 (a paged level 1): the groups' stand-in cuts on threads of their own, beside
+        // the emission.
+        #[cfg(feature = "designb-v3")]
+        let paged = super::builder::census_hook::ON.with(|o| o.get());
+        #[cfg(feature = "designb-v3")]
+        let (emitted, cuts) = std::thread::scope(|sc| {
+            let cuts = paged.then(|| sc.spawn(|| super::designb_host::v3_cuts_of(self)));
+            let emitted = emit_leaf_over(
+                &mut b,
+                self,
+                self.partition.leaf(0),
+                true,
+                true,
+                LeafChecks::ALL,
+                Some(&mut marks),
+            );
+            let cuts = cuts.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+            (emitted, cuts)
+        });
+        #[cfg(not(feature = "designb-v3"))]
+        let emitted = emit_leaf_over(
             &mut b,
             self,
             self.partition.leaf(0),
@@ -3353,7 +3373,8 @@ impl WhirBlockPlan {
             true,
             LeafChecks::ALL,
             Some(&mut marks),
-        )?;
+        );
+        emitted?;
         let source = b.finish();
         let walk = t.elapsed().as_secs_f64();
         // PoC (design B piece 5): a caller that turned the census on gets level 1 paged: the order
@@ -3364,6 +3385,12 @@ impl WhirBlockPlan {
                 hook::ON.with(|o| o.set(false));
                 let census = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
                 super::compiler::set_paged_marks(census);
+                #[cfg(feature = "designb-v3")]
+                match cuts {
+                    Some(Ok(cuts)) => super::compiler::set_paged_cuts(cuts),
+                    Some(Err(e)) => eprintln!("PAGED L1 V3: no cuts ({e}): page order v2"),
+                    None => {}
+                }
             }
         }
         let t = std::time::Instant::now();

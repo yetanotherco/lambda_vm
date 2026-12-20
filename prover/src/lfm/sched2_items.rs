@@ -361,6 +361,15 @@ pub(crate) fn eval_rel(
     (out, work)
 }
 
+/// A leaf template's rows per chip, if held (the verifier: its key's ROM, [`rom_rows`]; the
+/// prover: its own leaves').
+pub(crate) type RowsOf<'a> = &'a (dyn Fn(u128) -> Option<[u32; NUM_CHIPS]> + Sync);
+
+/// [`RowsOf`] of a ROM.
+pub(crate) fn rom_rows(rom: &RomMap) -> impl Fn(u128) -> Option<[u32; NUM_CHIPS]> + Sync + '_ {
+    move |b| rom.get(&b).map(|x| x.rows)
+}
+
 /// A group's call: a piece call with its template (leaves `lo..hi`), or glue (a miss included).
 pub(crate) struct GCall {
     pub(crate) lo: usize,
@@ -370,8 +379,9 @@ pub(crate) struct GCall {
     pub(crate) run: Option<Vec<i64>>,
 }
 
-/// A piece template: the call's leaves, every word its own lane.
-pub(crate) fn piece_tmpl(fl: &Flat, lo: usize, hi: usize, rom: &RomMap) -> Tmpl {
+/// A piece template: the call's leaves, every word its own lane (a leaf template the ROM does not
+/// hold is refused).
+pub(crate) fn piece_tmpl(fl: &Flat, lo: usize, hi: usize, rom: RowsOf<'_>) -> Result<Tmpl, String> {
     let mut t = Tmpl {
         bodies: Vec::new(),
         woff: Vec::new(),
@@ -391,7 +401,12 @@ pub(crate) fn piece_tmpl(fl: &Flat, lo: usize, hi: usize, rom: &RomMap) -> Tmpl 
             t.nl += 1;
         }
         t.first.push(acc);
-        let r = &rom[&fl.bodies[k]].rows;
+        let r = rom(fl.bodies[k]).ok_or_else(|| {
+            format!(
+                "layout v3: leaf template {:032x} is not in the key: refused",
+                fl.bodies[k]
+            )
+        })?;
         for c in 0..NUM_CHIPS {
             acc[c] += r[c];
         }
@@ -401,7 +416,7 @@ pub(crate) fn piece_tmpl(fl: &Flat, lo: usize, hi: usize, rom: &RomMap) -> Tmpl 
     for c in 0..NUM_CHIPS {
         t.rows[c] = acc[c] as u64;
     }
-    t
+    Ok(t)
 }
 
 /// Rule M: the call joins the open item iff its lanes are repeat 0's + n x delta, exactly in the
@@ -567,7 +582,10 @@ impl V3 {
         for (ii, it) in self.items.iter().enumerate() {
             let t = &self.tmpls[it.tmpl];
             if it.leaf0 != at {
-                return Err(format!("layout v3: item {ii} starts at leaf {}, not {at}", it.leaf0));
+                return Err(format!(
+                    "layout v3: item {ii} starts at leaf {}, not {at}",
+                    it.leaf0
+                ));
             }
             let nb = t.bodies.len();
             for q in 0..it.n as usize {
@@ -578,7 +596,9 @@ impl V3 {
                     };
                     let (a, b) = (t.woff[j] as usize, t.woff[j + 1] as usize);
                     if body != t.bodies[j] || words.len() != b - a {
-                        return Err(format!("layout v3: item {ii} repeat {q} leaf {j}: another body"));
+                        return Err(format!(
+                            "layout v3: item {ii} repeat {q} leaf {j}: another body"
+                        ));
                     }
                     for (w, li) in (a..b).enumerate() {
                         let lane = t.lane[li] as usize;
@@ -597,7 +617,10 @@ impl V3 {
             at += it.n as usize * nb;
         }
         if at != leaves.len() {
-            return Err(format!("layout v3: the items hold {at} leaves, the walk {}", leaves.len()));
+            return Err(format!(
+                "layout v3: the items hold {at} leaves, the walk {}",
+                leaves.len()
+            ));
         }
         Ok(at)
     }
@@ -614,7 +637,7 @@ pub(crate) fn l1_items_v3(
     parts: &[Flat],
     cuts: &[Option<Vec<V3Call>>],
     kinds: Option<&[Vec<u8>]>,
-    rom: &RomMap,
+    rom: RowsOf<'_>,
 ) -> Result<V3, String> {
     if parts.len() < 2 || cuts.len() != parts.len() - 2 {
         return Err(format!(
@@ -667,7 +690,7 @@ pub(crate) fn l1_items_v3(
                     Some((a, b)) if b == c.lo => hint = Some((a, c.hi)),
                     _ => {
                         if let Some((a, b)) = hint.take() {
-                            hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls);
+                            hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
                         }
                         glue(at, c.lo, &mut calls);
                         hint = Some((c.lo, c.hi));
@@ -677,7 +700,7 @@ pub(crate) fn l1_items_v3(
                 continue;
             }
             if let Some((a, b)) = hint.take() {
-                hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls);
+                hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
             }
             glue(at, c.lo, &mut calls);
             let ti = match piece_t.get(&c.key) {
@@ -690,7 +713,7 @@ pub(crate) fn l1_items_v3(
                     ti
                 }
                 None => {
-                    let t = piece_tmpl(fl, c.lo, c.hi, rom);
+                    let t = piece_tmpl(fl, c.lo, c.hi, rom)?;
                     let ti = *same_body
                         .entry((t.bodies.clone(), t.woff.clone()))
                         .or_insert_with(|| {
@@ -710,7 +733,7 @@ pub(crate) fn l1_items_v3(
             at = c.hi;
         }
         if let Some((a, b)) = hint.take() {
-            hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls);
+            hint_items(fl, a, b, rom, &mut same_body, &mut v.tmpls, &mut calls)?;
         }
         glue(at, n, &mut calls);
         for c in calls.iter().filter(|c| c.tmpl.is_none()) {
@@ -719,7 +742,7 @@ pub(crate) fn l1_items_v3(
                 if body_t.contains_key(&body) {
                     continue;
                 }
-                let b = rom.get(&body).ok_or_else(|| {
+                let rows = rom(body).ok_or_else(|| {
                     format!("layout v3: leaf template {body:032x} is not in the key: refused")
                 })?;
                 let nl = fl.words_of(x).len();
@@ -728,12 +751,12 @@ pub(crate) fn l1_items_v3(
                     woff: vec![0, nl as u32],
                     lane: (0..nl as u32).collect(),
                     cst_off: vec![0; nl],
-                    first: vec![[0; NUM_CHIPS], b.rows],
+                    first: vec![[0; NUM_CHIPS], rows],
                     rows: [0; NUM_CHIPS],
                     nl,
                 };
                 for c in 0..NUM_CHIPS {
-                    t.rows[c] = u64::from(b.rows[c]);
+                    t.rows[c] = u64::from(rows[c]);
                 }
                 v.tmpls.push(t);
                 body_t.insert(body, v.tmpls.len() - 1);
@@ -758,15 +781,15 @@ fn hint_items(
     fl: &Flat,
     lo: usize,
     hi: usize,
-    rom: &RomMap,
+    rom: RowsOf<'_>,
     same_body: &mut HashMap<(Vec<u128>, Vec<u32>), usize>,
     tmpls: &mut Vec<Tmpl>,
     calls: &mut Vec<GCall>,
-) {
+) -> Result<(), String> {
     let per: Vec<(u128, &[u64])> = (lo..hi).map(|k| (fl.bodies[k], fl.words_of(k))).collect();
     for e in affine_runs(&per, |p| p.0, |p| p.1) {
         let l = lo + e.first_seg;
-        let t = piece_tmpl(fl, l, l + 1, rom);
+        let t = piece_tmpl(fl, l, l + 1, rom)?;
         let ti = *same_body
             .entry((t.bodies.clone(), t.woff.clone()))
             .or_insert_with(|| {
@@ -780,4 +803,125 @@ fn hint_items(
             run: Some(e.stride.clone()),
         });
     }
+    Ok(())
+}
+
+/// ★ The verifier's layout v3 of level 1 from its walk: the walk's leaves ([`expand_parts`]),
+/// each word's recipe kind (the front and the tail: outside cells), the groups' cuts from the
+/// stand-in provider ([`super::pcut::standin_cuts`]), the items ([`l1_items_v3`]) checked to
+/// expand to the walk's leaves exactly (refused otherwise) and their reductions. Returns the
+/// items and a line of stage timings.
+pub(crate) fn verifier_v3(
+    plan: &WhirBlockPlan,
+    table: &'static ShapeTable,
+    v2: &units::V2,
+    rom: &RomMap,
+    workers: usize,
+) -> Result<(V3, String), String> {
+    let t = Instant::now();
+    let parts = v2
+        .parts
+        .as_ref()
+        .ok_or("layout v3: the units hold no walk")?;
+    let flats = expand_parts(parts, workers, &mut Stats::default());
+    let expand_ms = t.elapsed().as_secs_f64() * 1e3;
+    let n = flats.len();
+    let mut kinds: Vec<Vec<u8>> = Vec::with_capacity(n);
+    kinds.push(vec![3; flats[0].words.len()]);
+    for (g, fl) in parts.groups.iter().zip(&flats[1..n - 1]) {
+        let k = super::pcut::word_kinds(&g.rec);
+        if k.len() != fl.words.len() {
+            return Err("layout v3: a group's recipe kinds do not cover its words".into());
+        }
+        kinds.push(k);
+    }
+    kinds.push(vec![3; flats[n - 1].words.len()]);
+    let leaves: Vec<usize> = flats[1..n - 1].iter().map(Flat::len).collect();
+    let (raw, st) = match super::pcut::standin_lib()? {
+        Some(lib) => super::pcut::standin_cuts(plan, table, lib, workers)?,
+        None => (vec![None; leaves.len()], Default::default()),
+    };
+    let (cuts, dropped) = super::pcut::fit_cuts(&raw, &leaves)?;
+    let t = Instant::now();
+    let rows_of = rom_rows(rom);
+    let mut v = l1_items_v3(&flats, &cuts, Some(&kinds), &rows_of)?;
+    let items_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let checked = v.check_expansion(&flats)?;
+    let check_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    v.reds = reductions(&mut v.items, &v.tmpls);
+    let red_ms = t.elapsed().as_secs_f64() * 1e3;
+    let line = format!(
+        "expand {expand_ms:.1} ms | stand-in cut {:.1} ms ({} groups cut, {} skipped, {dropped} dropped, {} \
+         calls) | \
+         items {items_ms:.1} ms ({} items, {} templates) | expansion check {check_ms:.1} ms \
+         ({checked} leaves EQUAL) | reductions {red_ms:.1} ms",
+        st.ms,
+        st.cut,
+        st.skipped,
+        st.calls,
+        v.items.len(),
+        v.tmpls.len()
+    );
+    Ok((v, line))
+}
+
+/// ★ The prover's layout v3 of level 1 over its own leaves (`per`: each leaf's template, words,
+/// rows per chip, program order): the parts the verifier's walk has (the front, each group's
+/// unit, the tail; no leaf between two units), the cuts that fit the units ([`super::pcut::fit_cuts`]),
+/// the items ([`l1_items_v3`], each template's rows its leaves'). Returns each item as (first
+/// leaf, leaves per repeat, rows per repeat, repeats) for [`super::super::page_order_v3`].
+#[allow(clippy::type_complexity)]
+pub(crate) fn prover_v3_items(
+    per: &[(u128, Vec<u64>, [u32; NUM_CHIPS])],
+    units: &[(usize, usize)],
+    raw: &super::pcut::RawCuts,
+) -> Result<Vec<(usize, usize, [u64; NUM_CHIPS], u32)>, String> {
+    for w in units.windows(2) {
+        if w[0].1 != w[1].0 {
+            return Err("layout v3: leaves between two groups".into());
+        }
+    }
+    let first = units.first().map_or(per.len(), |u| u.0);
+    let last = units.last().map_or(first, |u| u.1);
+    let flat_of = |a: usize, b: usize| {
+        let mut f = Flat::default();
+        f.off.push(0);
+        for p in &per[a..b] {
+            f.bodies.push(p.0);
+            f.words.extend_from_slice(&p.1);
+            f.off.push(f.words.len() as u32);
+        }
+        f
+    };
+    let mut parts: Vec<Flat> = Vec::with_capacity(units.len() + 2);
+    parts.push(flat_of(0, first));
+    parts.extend(
+        units
+            .par_iter()
+            .map(|&(a, b)| flat_of(a, b))
+            .collect::<Vec<_>>(),
+    );
+    parts.push(flat_of(last, per.len()));
+    let leaves: Vec<usize> = units.iter().map(|u| u.1 - u.0).collect();
+    let (cuts, _) = super::pcut::fit_cuts(raw, &leaves)?;
+    let mut rows: HashMap<u128, [u32; NUM_CHIPS]> = HashMap::new();
+    for p in per {
+        if *rows.entry(p.0).or_insert(p.2) != p.2 {
+            return Err(format!(
+                "layout v3: template {:032x} with two row counts",
+                p.0
+            ));
+        }
+    }
+    let rows_of = |b: u128| rows.get(&b).copied();
+    let v = l1_items_v3(&parts, &cuts, None, &rows_of)?;
+    Ok(v.items
+        .iter()
+        .map(|it| {
+            let t = &v.tmpls[it.tmpl];
+            (it.leaf0, t.bodies.len(), t.rows, it.n)
+        })
+        .collect())
 }

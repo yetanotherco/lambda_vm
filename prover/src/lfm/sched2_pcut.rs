@@ -383,3 +383,217 @@ pub(crate) fn piece_key(label: &str, fl: &Flat, kinds: &[u8], lo: usize, hi: usi
     }
     *blake3::hash(&v).as_bytes()
 }
+
+/// Layout v3's stand-in piece library (M1a, until the pinned piece release's frozen cuts replace
+/// it): the census's live piece keys (`"<hex key> <label> <calls>"` a line, the harness's
+/// `KC_PIECE_LIB` form) from the file this names, a release artifact like the key's ROM. Unset:
+/// no group has a cut (every leaf glue).
+pub(crate) const PIECE_LIB_ENV: &str = "LAMBDA_DESIGNB_PIECE_LIB";
+
+/// The stand-in library: its live piece keys and whether it holds a hint key.
+#[derive(Default)]
+pub(crate) struct StandinLib {
+    pub(crate) keys: std::collections::HashSet<[u8; 32]>,
+    pub(crate) hint: Option<[u8; 32]>,
+    /// BLAKE3 over the bytes parsed.
+    pub(crate) digest: [u8; 32],
+}
+
+/// Parses a key list ([`PIECE_LIB_ENV`]'s form); a malformed line is refused.
+pub(crate) fn parse_standin_lib(text: &str) -> Result<StandinLib, String> {
+    let mut lib = StandinLib {
+        digest: *blake3::hash(text.as_bytes()).as_bytes(),
+        ..Default::default()
+    };
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut w = line.split(' ');
+        let (Some(hex), Some(label)) = (w.next(), w.next()) else {
+            return Err(format!(
+                "piece library line {}: not '<key> <label> <n>'",
+                i + 1
+            ));
+        };
+        if hex.len() != 64 {
+            return Err(format!(
+                "piece library line {}: a key of {} hex digits",
+                i + 1,
+                hex.len()
+            ));
+        }
+        let mut key = [0u8; 32];
+        for (j, b) in key.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&hex[2 * j..2 * j + 2], 16)
+                .map_err(|e| format!("piece library line {}: {e}", i + 1))?;
+        }
+        if label == "hint" {
+            lib.hint = Some(key);
+        } else {
+            lib.keys.insert(key);
+        }
+    }
+    Ok(lib)
+}
+
+/// The process's stand-in library ([`PIECE_LIB_ENV`]), read once; `None` when unset.
+pub(crate) fn standin_lib() -> Result<Option<&'static StandinLib>, String> {
+    static LIB: std::sync::OnceLock<Result<Option<StandinLib>, String>> =
+        std::sync::OnceLock::new();
+    LIB.get_or_init(|| {
+        let Ok(path) = std::env::var(PIECE_LIB_ENV) else {
+            return Ok(None);
+        };
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("piece library {path}: {e}"))?;
+        let lib = parse_standin_lib(&text)?;
+        eprintln!(
+            "DB PIECE LIB: {path}: {} piece keys{}, digest {}",
+            lib.keys.len(),
+            if lib.hint.is_some() {
+                " + the hint key"
+            } else {
+                ""
+            },
+            lib.digest[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        Ok(Some(lib))
+    })
+    .as_ref()
+    .map(Option::as_ref)
+    .map_err(Clone::clone)
+}
+
+/// One group's layout v3 cut from its live piece cut, as the hybrid harness converts it: each
+/// run of leaves with one owner span is a piece call when the span is a live call whose exact key
+/// the library holds, a hint call when the span is a hint and the library holds the hint key
+/// (stand-in: the harness checks each hint's structural key, which needs the walk's recipe kinds;
+/// the census holds one hint key), else glue (no call).
+pub(crate) fn v3_calls(pc: &PCut, lib: &StandinLib) -> Vec<super::items::V3Call> {
+    let mut out = Vec::new();
+    let n = pc.of.len();
+    let mut k = 0usize;
+    while k < n {
+        let mut e = k + 1;
+        while e < n && pc.of[e] == pc.of[k] {
+            e += 1;
+        }
+        if let Some(si) = pc.of[k] {
+            let si = si as usize;
+            match (pc.keys[si], lib.hint) {
+                (Some(key), _) if lib.keys.contains(&key) => out.push(super::items::V3Call {
+                    lo: k,
+                    hi: e,
+                    key,
+                    hint: false,
+                }),
+                (None, Some(h)) if pc.spans[si].2 == "hint" => out.push(super::items::V3Call {
+                    lo: k,
+                    hi: e,
+                    key: h,
+                    hint: true,
+                }),
+                _ => {}
+            }
+        }
+        k = e;
+    }
+    out
+}
+
+/// The stand-in cut's counts: groups cut, skipped (the cut failed), calls, and the stage's wall ms.
+#[derive(Default, Debug)]
+pub(crate) struct StandinStats {
+    pub(crate) cut: usize,
+    pub(crate) skipped: usize,
+    pub(crate) calls: usize,
+    pub(crate) ms: f64,
+}
+
+/// Per group (plan order) its stand-in cut: its leaf count and its v3 calls, or none.
+pub(crate) type RawCuts = Vec<Option<(usize, Vec<super::items::V3Call>)>>;
+
+/// ★ Layout v3's stand-in cut provider, shared by the prover and the verifier: per group of the
+/// closed program (plan order) its leaf count and v3 cut, for the F / W / P groups (as the hybrid
+/// harness) by [`piece_cut`] (live, no boundary marks: today's leaf cut) and [`v3_calls`]; `None`
+/// for every other group and for a group whose cut fails. [`fit_cuts`] then keeps a cut only when
+/// its leaves are the group's. Groups on `workers` threads of their own (the cut's census hooks
+/// are thread-local).
+pub(crate) fn standin_cuts(
+    plan: &WhirBlockPlan,
+    table: &'static ShapeTable,
+    lib: &StandinLib,
+    workers: usize,
+) -> Result<(RawCuts, StandinStats), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let t = Instant::now();
+    let groups = plan.s2_groups_of(PartsOf::Closed)?;
+    let classes = plan.group_classes_of(&groups);
+    let next = AtomicUsize::new(0);
+    let out: std::sync::Mutex<RawCuts> = std::sync::Mutex::new(vec![None; groups.len()]);
+    let skipped = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..workers.min(groups.len()).max(1) {
+            sc.spawn(|| {
+                loop {
+                    let u = next.fetch_add(1, Ordering::SeqCst);
+                    if u >= groups.len() {
+                        break;
+                    }
+                    if !matches!(classes[u], 'F' | 'W' | 'P') {
+                        continue;
+                    }
+                    match piece_cut(plan, table, groups[u], PIECE_LABELS, true, false) {
+                        Ok(pc) => {
+                            out.lock().unwrap()[u] = Some((pc.leaves.len(), v3_calls(&pc, lib)));
+                        }
+                        Err(_) => {
+                            skipped.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let cuts = out.into_inner().unwrap();
+    let st = StandinStats {
+        cut: cuts.iter().filter(|c| c.is_some()).count(),
+        skipped: skipped.into_inner(),
+        calls: cuts.iter().flatten().map(|c| c.1.len()).sum(),
+        ms: t.elapsed().as_secs_f64() * 1e3,
+    };
+    Ok((cuts, st))
+}
+
+/// The cuts whose leaves are the groups' (`leaves[g]`: the walk's, the prover's unit); every other
+/// group glue. Returns them and how many cuts were dropped.
+pub(crate) fn fit_cuts(
+    raw: &RawCuts,
+    leaves: &[usize],
+) -> Result<(Vec<Option<Vec<super::items::V3Call>>>, usize), String> {
+    if raw.len() != leaves.len() {
+        return Err(format!(
+            "layout v3: {} groups' cuts for {} groups",
+            raw.len(),
+            leaves.len()
+        ));
+    }
+    let mut dropped = 0usize;
+    let cuts = raw
+        .iter()
+        .zip(leaves)
+        .map(|(c, &n)| match c {
+            Some((m, calls)) if *m == n => Some(calls.clone()),
+            Some(_) => {
+                dropped += 1;
+                None
+            }
+            None => None,
+        })
+        .collect();
+    Ok((cuts, dropped))
+}

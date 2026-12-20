@@ -1096,7 +1096,8 @@ pub(super) fn hybrid(
                             let ti = match piece_t.get(&key) {
                                 Some(&ti) => ti,
                                 None => {
-                                    let t = piece_tmpl(fl, k, e, rom);
+                                    let t = piece_tmpl(fl, k, e, &rom_rows(rom))
+                                        .expect("a held template");
                                     let ti = *same_body
                                         .entry((t.bodies.clone(), t.woff.clone()))
                                         .or_insert_with(|| {
@@ -1947,7 +1948,7 @@ fn hint_runs(
         let l = lo + e.first_seg;
         let key = piece_key("hint", fl, kinds, l, l + 1);
         let ti = *piece_t.entry(key).or_insert_with(|| {
-            p_tmpls.push(piece_tmpl(fl, l, l + 1, rom));
+            p_tmpls.push(piece_tmpl(fl, l, l + 1, &rom_rows(rom)).expect("a held template"));
             p_tmpls.len() - 1
         });
         calls.push(GCall {
