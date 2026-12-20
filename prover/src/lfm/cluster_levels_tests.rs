@@ -248,6 +248,10 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
 /// so that case is `production_pin::a_range_file_refuses_a_changed_join_point`,
 /// over a real block's file at the production posture.
 #[test]
+#[cfg_attr(
+    feature = "canon-tiers",
+    ignore = "the fixture is a version 0x88 file, the build without features'"
+)]
 fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
     let elf = include_bytes!("testdata/range-levels-v88.elf");
     let bytes = include_bytes!("testdata/range-levels-v88.wproof");
@@ -273,6 +277,10 @@ fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
 /// digest; and a leaf's point set given to the other leaf is refused or
 /// digests differently.
 #[test]
+#[cfg_attr(
+    feature = "canon-tiers",
+    ignore = "the fixture is a version 0x88 file, the build without features'"
+)]
 fn the_range_leaves_in_pieces_are_their_whole_builds() {
     let elf = include_bytes!("testdata/range-levels-v88.elf");
     let bytes = include_bytes!("testdata/range-levels-v88.wproof");
@@ -334,6 +342,10 @@ fn the_range_leaves_in_pieces_are_their_whole_builds() {
 /// out of order before `expand_group_points` / `derive_digest_words` in
 /// `verify_range_compression`.
 #[test]
+#[cfg_attr(
+    feature = "canon-tiers",
+    ignore = "the fixture is a version 0x88 file, the build without features'"
+)]
 fn the_range_fixture_refuses_its_leaves_points_exchanged() {
     let elf = include_bytes!("testdata/range-levels-v88.elf");
     let bytes = include_bytes!("testdata/range-levels-v88.wproof");
