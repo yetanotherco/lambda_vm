@@ -1217,6 +1217,7 @@ fn walk_schedule(
             // Layout v3: the pinned piece library's templates the walk stamps.
             if super::L1_ORDER_VERSION == 3 {
                 sched2::stamp::load(&key.rom, &key.facts)?;
+                sched2::kcclose::load_tmpls(&key.rom)?;
             }
             Ok(WalkState {
                 rom: std::sync::Mutex::new(
@@ -1322,7 +1323,8 @@ fn walk_schedule(
          leaves, {} leaves one by one) + ids {:.0} + units {:.0} | {} groups: {} emitted, {} captured by the \
          release macros ({} misfits, {} by structure), {} leaves emitted, {} instrs, {} new shapes | CPU ms: emit \
          {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0}) | {} of {} \
-         piece calls stamped, {} leaves stamped, {} groups back to full emission, {} checked \
+         piece calls stamped ({} not in the release: {} instrs; {} held, their body run: {} instrs), {} \
+         leaves stamped, {} groups back to full emission, {} checked \
          against it",
         st.front_ms,
         st.groups_ms,
@@ -1350,6 +1352,10 @@ fn walk_schedule(
         pp[4],
         st.stamped,
         st.v3_calls,
+        st.ran_missed.0,
+        st.ran_missed.1,
+        st.ran_held.0,
+        st.ran_held.1,
         st.stamped_leaves,
         st.stamp_fallback,
         st.stamp_checked

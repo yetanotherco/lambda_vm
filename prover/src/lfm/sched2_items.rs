@@ -32,9 +32,15 @@ pub(crate) struct Tmpl {
     pub(crate) nl: usize,
 }
 
+impl AsRef<Tmpl> for Tmpl {
+    fn as_ref(&self) -> &Tmpl {
+        self
+    }
+}
+
 impl Tmpl {
     /// The same leaves with every word a lane of its own.
-    fn words(&self) -> Self {
+    pub(super) fn words(&self) -> Self {
         let nl = self.lane.len();
         Tmpl {
             lane: (0..nl as u32).collect(),
@@ -95,13 +101,17 @@ impl Red {
 }
 
 /// The reduction of every template from its items (in this block).
-pub(crate) fn reductions(items: &mut [It], tmpls: &[Tmpl]) -> Vec<Red> {
+pub(crate) fn reductions(items: &mut [It], tmpls: &[impl AsRef<Tmpl>]) -> Vec<Red> {
     reductions_but(items, tmpls, &[])
 }
 
 /// [`reductions`] but for the templates `made` gives with their reduction (their items' reduced
 /// lanes held already).
-fn reductions_but(items: &mut [It], tmpls: &[Tmpl], made: &[(usize, &Red)]) -> Vec<Red> {
+fn reductions_but(
+    items: &mut [It],
+    tmpls: &[impl AsRef<Tmpl>],
+    made: &[(usize, &Red)],
+) -> Vec<Red> {
     let mut held: Vec<Option<&Red>> = vec![None; tmpls.len()];
     for &(ti, r) in made {
         held[ti] = Some(r);
@@ -118,7 +128,7 @@ fn reductions_but(items: &mut [It], tmpls: &[Tmpl], made: &[(usize, &Red)]) -> V
             reds.push(r.clone());
             continue;
         }
-        let nl = tmpls[ti].nl;
+        let nl = tmpls[ti].as_ref().nl;
         if its.is_empty() {
             reds.push(Red {
                 map: vec![RL::Const(0); nl],
@@ -374,7 +384,7 @@ fn red_sums(
 pub(crate) fn eval_rel(
     c: usize,
     items: &[It],
-    tmpls: &[Tmpl],
+    tmpls: &[impl AsRef<Tmpl>],
     reds: &[Red],
     pages: &[super::super::Page],
     rom: &RomMap,
@@ -427,7 +437,7 @@ pub(crate) fn eval_rel(
         .iter()
         .map(|((ti, start, d), _)| {
             red_sums(
-                &tmpls[*ti],
+                tmpls[*ti].as_ref(),
                 &reds[*ti],
                 rom,
                 c,
@@ -657,7 +667,7 @@ pub(crate) fn assemble(
     body_t: &HashMap<u128, usize>,
     items: &mut Vec<It>,
     mode: u8,
-    tmpls: &[Tmpl],
+    tmpls: &[impl AsRef<Tmpl>],
 ) {
     // The open item, and its leaves' template with every word a lane.
     let mut open: Option<(usize, usize)> = None;
@@ -700,7 +710,7 @@ pub(crate) fn assemble(
                     let lanes = match &c.stamp {
                         Some(g) if same => &g.lanes[..],
                         Some(g) => {
-                            words = word_lanes(&tmpls[g.tmpl], &g.lanes);
+                            words = word_lanes(tmpls[g.tmpl].as_ref(), &g.lanes);
                             &words
                         }
                         None => &fl.words[fl.off[c.lo] as usize..fl.off[c.hi] as usize],
@@ -710,7 +720,7 @@ pub(crate) fn assemble(
                             continue;
                         }
                     } else {
-                        let mut w = word_item(it, &tmpls[it.tmpl], ti);
+                        let mut w = word_item(it, tmpls[it.tmpl].as_ref(), ti);
                         if rule_m(&mut w, lanes) {
                             *it = w;
                             continue;
@@ -724,7 +734,7 @@ pub(crate) fn assemble(
                         lanes: g.lanes.clone(),
                         delta: vec![0; g.lanes.len()],
                         leaf0: leaf0 + c.lo,
-                        per: tmpls[g.tmpl].bodies.len(),
+                        per: tmpls[g.tmpl].as_ref().bodies.len(),
                         kinds: g.kinds.clone(),
                         red: Vec::new(),
                     });
@@ -784,7 +794,7 @@ pub(crate) struct V3Call {
 #[derive(Default)]
 pub(crate) struct V3 {
     pub(crate) items: Vec<It>,
-    pub(crate) tmpls: Vec<Tmpl>,
+    pub(crate) tmpls: Vec<Arc<Tmpl>>,
     pub(crate) reds: Vec<Red>,
     /// K / C groups that took their release macro's closed items, those whose leaves did not fit
     /// them (glue), and (the verifier) those of the first that more than one record of their
@@ -1017,7 +1027,11 @@ pub(crate) fn l1_items_v3(
                 let ti = match known {
                     Some(ti) => ti,
                     None => {
-                        v.tmpls.push(tmpl_of(it.bodies(), it.woff(), rom)?);
+                        v.tmpls
+                            .push(match it.class().and_then(super::kcclose::class_tmpl) {
+                                Some(t) => Arc::clone(t),
+                                None => Arc::new(tmpl_of(it.bodies(), it.woff(), rom)?),
+                            });
                         let ti = v.tmpls.len() - 1;
                         if let Some(x) = it.class() {
                             if class_t.len() <= x {
@@ -1068,7 +1082,7 @@ pub(crate) fn l1_items_v3(
                 let ti = *same_body
                     .entry((t.bodies.clone(), t.woff.clone()))
                     .or_insert_with(|| {
-                        v.tmpls.push(t);
+                        v.tmpls.push(Arc::new(t));
                         v.tmpls.len() - 1
                     });
                 let (a, b) = (fl.off[at] as usize, fl.off[at + per] as usize);
@@ -1168,10 +1182,10 @@ pub(crate) fn l1_items_v3(
                         let word = *same_body
                             .entry((i.tmpl.bodies.clone(), i.tmpl.woff.clone()))
                             .or_insert_with(|| {
-                                v.tmpls.push(i.tmpl.words());
+                                v.tmpls.push(Arc::clone(&i.words));
                                 v.tmpls.len() - 1
                             });
-                        v.tmpls.push(i.tmpl.clone());
+                        v.tmpls.push(Arc::clone(&i.tmpl));
                         let t = (word, v.tmpls.len() - 1);
                         stamp_t.insert(i.digest, t);
                         t
@@ -1210,7 +1224,7 @@ pub(crate) fn l1_items_v3(
                     let ti = *same_body
                         .entry((t.bodies.clone(), t.woff.clone()))
                         .or_insert_with(|| {
-                            v.tmpls.push(t);
+                            v.tmpls.push(Arc::new(t));
                             v.tmpls.len() - 1
                         });
                     piece_t.insert(c.key, ti);
@@ -1258,7 +1272,7 @@ pub(crate) fn l1_items_v3(
                 for c in 0..NUM_CHIPS {
                     t.rows[c] = u64::from(rows[c]);
                 }
-                v.tmpls.push(t);
+                v.tmpls.push(Arc::new(t));
                 body_t.insert(body, v.tmpls.len() - 1);
             }
         }
@@ -1348,7 +1362,10 @@ fn hint_items<'g>(
         &mut usize,
     ),
     rom: RowsOf<'_>,
-    (same_body, tmpls): (&mut HashMap<(Vec<u128>, Vec<u32>), usize>, &mut Vec<Tmpl>),
+    (same_body, tmpls): (
+        &mut HashMap<(Vec<u128>, Vec<u32>), usize>,
+        &mut Vec<Arc<Tmpl>>,
+    ),
     calls: &mut Vec<GCall>,
 ) -> Result<(), String> {
     let mut held: Vec<&super::stamp::CallPart> = Vec::new();
@@ -1390,7 +1407,7 @@ fn hint_items<'g>(
             let ti = *same_body
                 .entry((t.bodies.clone(), t.woff.clone()))
                 .or_insert_with(|| {
-                    tmpls.push(t);
+                    tmpls.push(Arc::new(t));
                     tmpls.len() - 1
                 });
             calls.push(GCall {
@@ -1420,7 +1437,7 @@ fn hint_items<'g>(
         let ti = *same_body
             .entry((t.bodies.clone(), t.woff.clone()))
             .or_insert_with(|| {
-                tmpls.push(t);
+                tmpls.push(Arc::new(t));
                 tmpls.len() - 1
             });
         calls.push(GCall {
@@ -1936,7 +1953,7 @@ mod tests {
             .expect("the group's item");
         let mut m = V3 {
             items: v.items.iter().map(clone_it).collect(),
-            tmpls: v.tmpls.iter().map(clone_tmpl).collect(),
+            tmpls: v.tmpls.clone(),
             ..V3::default()
         };
         m.items[gi].n += 1;
@@ -1965,18 +1982,6 @@ mod tests {
             per: it.per,
             kinds: it.kinds.clone(),
             red: it.red.clone(),
-        }
-    }
-
-    fn clone_tmpl(t: &Tmpl) -> Tmpl {
-        Tmpl {
-            bodies: t.bodies.clone(),
-            woff: t.woff.clone(),
-            lane: t.lane.clone(),
-            cst_off: t.cst_off.clone(),
-            first: t.first.clone(),
-            rows: t.rows,
-            nl: t.nl,
         }
     }
 

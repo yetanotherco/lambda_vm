@@ -676,6 +676,37 @@ impl ClosedLib {
     }
 }
 
+static CLASS_TMPLS: OnceLock<Vec<Option<Arc<super::items::Tmpl>>>> = OnceLock::new();
+
+/// Makes the template of every leaf class of the release's closed items under the key's ROM, once a
+/// process at the key's load (a class with a leaf the ROM does not hold has none: the items refuse
+/// it by name where a group takes it).
+pub(crate) fn load_tmpls(rom: &RomMap) -> Result<(), String> {
+    let Some(lib) = closed_lib()? else {
+        return Ok(());
+    };
+    CLASS_TMPLS.get_or_init(|| {
+        let mut out: Vec<Option<Arc<super::items::Tmpl>>> = vec![None; lib.reds.len()];
+        let rows = super::items::rom_rows(rom);
+        for it in lib.by_key.values().flat_map(|c| &c.items) {
+            if let Some(slot) = it.class().and_then(|x| out.get_mut(x))
+                && slot.is_none()
+            {
+                *slot = super::items::tmpl_of(&it.bodies, &it.woff, &rows)
+                    .ok()
+                    .map(Arc::new);
+            }
+        }
+        out
+    });
+    Ok(())
+}
+
+/// Leaf class `x`'s template ([`load_tmpls`]).
+pub(crate) fn class_tmpl(x: usize) -> Option<&'static Arc<super::items::Tmpl>> {
+    CLASS_TMPLS.get()?.get(x)?.as_ref()
+}
+
 /// The release macros' closed items ([`ClosedLib`]); `None` with no release macros.
 pub(crate) fn closed_lib() -> Result<Option<&'static ClosedLib>, String> {
     static LIB: OnceLock<Result<Option<ClosedLib>, String>> = OnceLock::new();

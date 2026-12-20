@@ -1290,6 +1290,10 @@ pub(crate) struct Stats {
     whole: Option<GroupRec>,
     pub(crate) stamped_leaves: usize,
     pub(crate) stamp_fallback: usize,
+    /// Piece calls that ran their body (calls, instructions): of a key the release does not hold (or
+    /// whose constants are other words here), and of one held that was not stamped.
+    pub(crate) ran_missed: (usize, usize),
+    pub(crate) ran_held: (usize, usize),
     pub(crate) stamp_checked: usize,
     /// Missed groups: emission ms and post-processing (selects, cut, digests) ms, summed.
     pub(crate) emit_ms: f64,
@@ -1765,6 +1769,22 @@ fn record_group(
     let raw = cut_raw(instrs.len(), &marks)?;
     st.post_parts[1] += tp.elapsed().as_secs_f64() * 1e3;
     let stamps: &[stamp::StampCall] = v3_lib.as_ref().map_or(&[], |l| &l.stamps);
+    if let Some(l) = &v3_lib {
+        let mut held = stamps.iter().map(|c| c.at).peekable();
+        for &(lo, hi, _, id) in &l.calls {
+            while held.next_if(|&at| at < lo).is_some() {}
+            if held.next_if_eq(&lo).is_none() {
+                let hit = l.ids.get(id as usize).is_some_and(|x| x.1);
+                let n = if hit {
+                    &mut st.ran_held
+                } else {
+                    &mut st.ran_missed
+                };
+                n.0 += 1;
+                n.1 += hi - lo;
+            }
+        }
+    }
     if !stamps.iter().all(|c| c.selects_hold(&|a| !unread_of(a))) {
         return Err(stamp::SELECTS.into());
     }
@@ -3282,6 +3302,13 @@ fn walk_parts(
         st.stamped += gst.stamped;
         st.stamped_leaves += gst.stamped_leaves;
         st.stamp_fallback += gst.stamp_fallback;
+        for (a, b) in [
+            (&mut st.ran_missed, gst.ran_missed),
+            (&mut st.ran_held, gst.ran_held),
+        ] {
+            a.0 += b.0;
+            a.1 += b.1;
+        }
         st.stamp_checked += gst.stamp_checked;
         st.group_strip.push(gst.strip_ms);
         st.segs.extend(gst.segs.iter().copied());

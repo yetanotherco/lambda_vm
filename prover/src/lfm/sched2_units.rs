@@ -194,14 +194,18 @@ impl Prep {
             return Self::of(&g.rec, rom, facts);
         }
         let mut p = Self::shape(&g.rec, rom, PremPlan::of_group(g, facts)?)?;
-        let mut seen = std::collections::HashSet::new();
+        // The templates by their address (each the release's one).
+        let mut seen: IdMap<usize, ()> = IdMap::default();
         for c in &g.calls {
             let t = &c.info.prep;
             for x in 0..NUM_CHIPS {
                 p.rows[x] += c.n as u64 * t.rows[x];
             }
             p.leaves += c.leaves();
-            if seen.insert(c.info.digest) {
+            if seen
+                .insert(std::ptr::from_ref(c.info) as usize, ())
+                .is_none()
+            {
                 p.called.extend(t.bruns.iter().map(|b| b.0));
             }
         }
@@ -338,7 +342,7 @@ struct PremWalk<'a> {
     one_by_one: usize,
     leaf: u32,
     /// The stamped calls' reads below the group taken already (address, length).
-    seen: std::collections::HashSet<(u64, u64)>,
+    seen: IdMap<(u64, u64), ()>,
 }
 
 impl<'a> PremWalk<'a> {
@@ -386,14 +390,14 @@ impl<'a> PremWalk<'a> {
                     }
                 }
                 None => {
-                    if self.seen.insert((a, len)) {
+                    if self.seen.insert((a, len), ()).is_none() {
                         self.outside.push((leaf, Rc::Val(a), 0, 1, len));
                     }
                 }
             }
         }
         for &(v, len) in &i.val_reads {
-            if self.seen.insert((v, len)) {
+            if self.seen.insert((v, len), ()).is_none() {
                 self.outside.push((leaf, Rc::Val(v), 0, 1, len));
             }
         }

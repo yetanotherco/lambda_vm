@@ -512,7 +512,9 @@ pub(crate) struct StampInfo {
     pub(super) rec: Arc<GroupRec>,
     pub(super) prep: units::Prep,
     /// Its leaves, each word a base of the call plus a constant, or a constant.
-    pub(super) tmpl: items::Tmpl,
+    pub(super) tmpl: Arc<items::Tmpl>,
+    /// The same leaves with every word a lane of its own.
+    pub(super) words: Arc<items::Tmpl>,
     comps: Vec<Comp>,
     consts: Vec<u64>,
     /// The ports and the release addresses its leaves read, with the lengths read (each once).
@@ -746,7 +748,8 @@ impl StampInfo {
             digest,
             rec,
             prep,
-            tmpl,
+            words: Arc::new(tmpl.words()),
+            tmpl: Arc::new(tmpl),
             comps,
             consts,
             port_reads,
