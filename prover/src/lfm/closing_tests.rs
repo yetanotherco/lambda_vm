@@ -1198,22 +1198,27 @@ fn a_tier_chains_last_level_proves_under_the_artifacts_its_verifier_rebuilds() {
 /// the wrap any more ([`super::designb_tier`]'s test has a released one), and the chain took its
 /// stop decision before the recut. Here a wrap of no polynomial stands for that stop: nothing fits
 /// it. The entry is taken; with another closing root or identity it is refused.
+/// The level below is built at its natural tables, outside the levels' canonical tier choice, so the
+/// test runs in the tier-key builds, whose release tool this is, as in the plain one.
 #[test]
-#[cfg(not(any(feature = "blake2b-320", feature = "canon-tiers")))]
+#[cfg(not(feature = "blake2b-320"))]
 fn a_rebuild_holds_a_last_level_the_wraps_stop_would_not_take() {
     use super::designb_tier::{OldEntry, TierEntry, level1_tier};
     use super::last_level::ProofCompression;
     use super::levels::{ChainKind, LevelStop, build_level_admitting, holds_old_last};
     use super::route2_key::LastShape;
+    use super::wlfm::canon_tiers::{Mode, trial};
     let fast = test_format::set(Some(2));
     let last = ProofCompression::Two.last();
-    let below = build_wlfm_under(
-        &super::b3l_wlfm_tests::honest(),
-        super::hash::HasherKind::Poseidon1W16,
-        WlfmRate::Two,
-        WlfmLevers::with_prep(WlfmPrep::Closing),
-        true,
-    )
+    let below = trial(Mode::Natural, || {
+        build_wlfm_under(
+            &super::b3l_wlfm_tests::honest(),
+            super::hash::HasherKind::Poseidon1W16,
+            WlfmRate::Two,
+            WlfmLevers::with_prep(WlfmPrep::Closing),
+            true,
+        )
+    })
     .expect("the lean fixture builds");
     let child = WlfmChild {
         artifacts: below.artifacts.without_columns(),
