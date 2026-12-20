@@ -563,7 +563,7 @@ pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> 
         (chip::MUX, 3),    // BIT, IN_L, IN_R
         (chip::CAP, 1),    // the node
         (chip::CAP_READ, 2), // the handle, the index
-        (chip::B2L, 12),   // h (4) | the block (8)
+        (chip::B2L, 13),   // h (4) | the block (8) | the data-counter word
     ];
     let reads = receives_per_row.iter().fold(0u64, |acc, &(c, per_row)| {
         acc.saturating_add((rows[c] as u64).saturating_mul(per_row))
