@@ -370,9 +370,17 @@ pub(crate) fn relabelled(parts: &Parts, check: &'static str) -> Vec<Tamper> {
                 file.header[4] = block_file_version(level);
             }
             // Design W's old last level is refused by name before any rule is compared.
-            let check = match is_w_before_grind(level.last()) {
-                true => W_BEFORE_GRIND,
-                false => check,
+            // So is compression 3 on two cards where the range tier file is not design W's.
+            let no_w = parts.range
+                && W_LAST_GRIND.is_some()
+                && level == ProofCompression::Three
+                && !super::cluster_levels::w_on();
+            let check = if is_w_before_grind(level.last()) {
+                W_BEFORE_GRIND
+            } else if no_w {
+                "does not state design W's rule"
+            } else {
+                check
             };
             Tamper {
                 name: format!("compression {} relabelled {level}", parts.level),
