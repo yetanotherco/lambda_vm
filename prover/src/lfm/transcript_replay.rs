@@ -13,7 +13,6 @@
 
 use crate::tables::types::{EXT_DEGREE, FE};
 
-use super::builder::kc_piece::{OutCounts, OutForm};
 use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
 use super::edsl::{self, WrapHash};
 use super::keccak_host::{BYTES_PER_HALF, SQUEEZE_LEN};
@@ -33,7 +32,7 @@ pub(crate) const POST_SQUEEZE_LEN: usize = CARRY_LEN + SQUEEZE_LEN;
 pub(crate) const POST_SQUEEZE_HALVES: usize = POST_SQUEEZE_LEN / BYTES_PER_HALF;
 
 /// Bytes in one 64-bit candidate.
-const CANDIDATE_BYTES: usize = 8;
+pub(crate) const CANDIDATE_BYTES: usize = 8;
 
 /// Candidates one squeeze yields.
 const CANDIDATES_PER_SQUEEZE: usize = SQUEEZE_LEN / CANDIDATE_BYTES;
@@ -139,29 +138,6 @@ impl kc_body::piece::PieceOut<LfmBuilder> for SqueezedState {
     }
 }
 
-/// A state's structure as [`TranscriptReplay::from_squeezed_state`] resumes it: one squeeze's
-/// halves, the buffer's words when it has one, and a cursor at a candidate, past the last without a
-/// buffer. Whether the cursor stands inside a word of the buffer.
-fn state_fits(w: &mut OutCounts<'_>) -> Option<bool> {
-    let count = |w: &mut OutCounts<'_>, kind, n: usize| {
-        (w.tag()? == n as u64).then_some(())?;
-        w.wires(kind, n)
-    };
-    count(w, 0, POST_SQUEEZE_HALVES)?;
-    let buf = match w.tag()? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    if buf {
-        count(w, 3, DIGEST_WORDS)?;
-    }
-    let out_pos = usize::try_from(w.tag()?).ok()?;
-    let at_candidate = out_pos <= SQUEEZE_LEN && out_pos.is_multiple_of(CANDIDATE_BYTES);
-    (at_candidate && (buf || out_pos == SQUEEZE_LEN)).then_some(())?;
-    Some(buf && half_read_word(out_pos).is_some())
-}
-
 /// [`SqueezedState`] with the lanes of the buffer word a draw left half read (its other candidate
 /// is the next one), so a transcript resumed from it emits what the one it was taken from would: a
 /// piece's port and output ([`kc_body::tr::Transcript::State`]). Every other word of the buffer is
@@ -184,17 +160,9 @@ impl kc_body::piece::PieceOut<LfmBuilder> for DrawnState {
     }
 }
 
-impl OutForm for DrawnState {
-    fn fits(w: &mut OutCounts<'_>) -> Option<()> {
-        let lanes = if state_fits(w)? { 4 } else { 0 };
-        (w.tag()? == lanes as u64).then_some(())?;
-        w.wires(0, lanes)
-    }
-}
-
 /// The buffer word the candidate at `out_pos` reads, when the one before it read its other half
 /// ([`TranscriptReplay::half`]: two candidates a word, the last word first).
-fn half_read_word(out_pos: usize) -> Option<usize> {
+pub(crate) fn half_read_word(out_pos: usize) -> Option<usize> {
     let i = out_pos / CANDIDATE_BYTES;
     (i % 2 == 1 && i < CANDIDATES_PER_SQUEEZE).then(|| 2 * (CANDIDATES_PER_SQUEEZE - 1 - i) / 4)
 }

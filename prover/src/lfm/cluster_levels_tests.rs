@@ -2855,7 +2855,9 @@ fn proved_leaves(plan: &WhirBlockPlan, base: &BlockWhirProof) -> Vec<ProvedLeaf>
 /// `last_level::compression_file_parts`.
 #[test]
 fn range_and_default_readers_refuse_other_versions_before_derivation() {
-    use crate::lfm::last_level::{CLUSTER_LAST_FILE_VERSION, LAST_FILE_VERSION_POINTS};
+    use crate::lfm::last_level::{
+        CLUSTER_LAST_FILE_VERSION, LAST_FILE_VERSION_COMPRESSION, LAST_FILE_VERSION_POINTS,
+    };
 
     let f = fixture();
     let file = join_file();

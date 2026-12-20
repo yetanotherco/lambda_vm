@@ -37,7 +37,11 @@ use math::field::traits::IsPrimeField;
 
 use super::super::designb_host::L1_ORDER_VERSION;
 use super::super::designb_host::sched2::stamp::{Stamp, StampCall, Stamped, loaded};
-use super::super::transcript_replay::DrawnState;
+use super::super::keccak_host::SQUEEZE_LEN;
+use super::super::layout::b3l::DIGEST_WORDS;
+use super::super::transcript_replay::{
+    CANDIDATE_BYTES, DrawnState, POST_SQUEEZE_HALVES, half_read_word,
+};
 use super::super::word::ext_word;
 use super::{Addr, Bit, Cell, Ext, Felt, Instr, LfmBuilder, NO_WORD, census_hook};
 use crate::tables::types::{FE, FEE, GoldilocksField};
@@ -887,6 +891,37 @@ impl<X: OutForm, Y: OutForm> OutForm for (X, Y) {
     fn fits(w: &mut OutCounts<'_>) -> Option<()> {
         X::fits(w)?;
         Y::fits(w)
+    }
+}
+
+/// A state's structure as `TranscriptReplay::from_squeezed_state` resumes it: one squeeze's
+/// halves, the buffer's words when it has one, and a cursor at a candidate, past the last without a
+/// buffer. Whether the cursor stands inside a word of the buffer.
+fn state_fits(w: &mut OutCounts<'_>) -> Option<bool> {
+    let count = |w: &mut OutCounts<'_>, kind, n: usize| {
+        (w.tag()? == n as u64).then_some(())?;
+        w.wires(kind, n)
+    };
+    count(w, 0, POST_SQUEEZE_HALVES)?;
+    let buf = match w.tag()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    if buf {
+        count(w, 3, DIGEST_WORDS)?;
+    }
+    let out_pos = usize::try_from(w.tag()?).ok()?;
+    let at_candidate = out_pos <= SQUEEZE_LEN && out_pos.is_multiple_of(CANDIDATE_BYTES);
+    (at_candidate && (buf || out_pos == SQUEEZE_LEN)).then_some(())?;
+    Some(buf && half_read_word(out_pos).is_some())
+}
+
+impl OutForm for DrawnState {
+    fn fits(w: &mut OutCounts<'_>) -> Option<()> {
+        let lanes = if state_fits(w)? { 4 } else { 0 };
+        (w.tag()? == lanes as u64).then_some(())?;
+        w.wires(0, lanes)
     }
 }
 
