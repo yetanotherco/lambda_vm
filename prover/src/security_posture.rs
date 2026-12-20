@@ -256,6 +256,15 @@ mod tests {
                     &[114, 57, 39, 29, 24],
                     &[147, 74, 49, 37, 30],
                 )
+            } else if crate::lfm::last_level::W_LAST_GRIND.is_some() {
+                // Design W's own query grind: more work a round, fewer positions, one target.
+                (
+                    "Final compression 3",
+                    final_level(ProofCompression::Three),
+                    &[3, 5, 7, 9, 11],
+                    &[70, 42, 31, 24, 20],
+                    &[92, 55, 40, 31, 26],
+                )
             } else {
                 (
                     "Final compression 3",
@@ -293,7 +302,16 @@ mod tests {
             };
             assert_eq!(rounds.security_bits(), active_target, "{name} target");
             assert_eq!(rounds.union_rounds(), 7, "{name} round union");
-            assert_eq!(config.grind.query, 18, "{name} query grind");
+            let grind = match crate::lfm::last_level::W_LAST_GRIND {
+                Some(_) if name == "Final compression 3" => 27,
+                _ => 18,
+            };
+            assert_eq!(config.grind.query, grind, "{name} query grind");
+            assert_eq!(
+                (config.grind.folding, config.grind.ood),
+                (0, 0),
+                "{name}: the query grind alone"
+            );
             let openings = config
                 .final_round(VARS)
                 .map_or(config.rounds(VARS), |(r, _)| r + 1);

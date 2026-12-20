@@ -1880,8 +1880,11 @@ impl TierBuilder {
         if !crate::lfm::designb_tier::TIER_KEY {
             return Err("the tier file is built by a change-U build (feature tier-key)".into());
         }
+        let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
+        // No verifier takes a chain that ends in design W's old last level, so no file states one.
+        crate::lfm::last_level::refuse_w_before_grind(compression.last())?;
         Ok(Self {
-            compression: crate::lfm::last_level::ProofCompression::from_compression_code(code)?,
+            compression,
             entries: Vec::new(),
             seen: Default::default(),
             totals: Vec::new(),
@@ -2084,52 +2087,69 @@ impl TierBuilder {
         let file = TierFile::from_bytes(bytes)?;
         let old = file.entries.get(index).ok_or("no such tier entry")?;
         let bits = cl::WPlanBits::of(plan);
-        let (rule, leaves) = self.rebuilt_rule(&file, list.as_ref(), &bits)?;
+        let (rule, leaves, old_last) = self.rebuilt_rule(&file, list.as_ref(), &bits)?;
+        let held = crate::lfm::designb_tier::OldEntry {
+            entry: old,
+            last: old_last,
+        };
         let new = match &list {
             Some(list) => {
                 w_release_reads_no_list()?;
                 cl::set_w_release();
-                cl::w_range_entry_of_list(&bits, old, list, leaves, self.compression)?
+                cl::w_range_entry_of_list(&bits, held, list, leaves, self.compression)?
             }
             None if file.first == 2 => {
-                cl::range_tier_entry_of_shape(plan, old, leaves, self.compression)?
+                cl::range_tier_entry_of_shape(plan, held, leaves, self.compression)?
             }
-            None => super::super::levels::tier_entry_of_shape(plan, old, self.compression)?,
+            None => super::super::levels::tier_entry_of_shape(plan, held, self.compression)?,
         };
-        let line = moves_only_the_last_cut(old, &new).map_err(|e| format!("entry {index}: {e}"))?;
+        let regrind = old_last != self.compression.last();
+        let line = moves_only_the_last_cut(old, &new, regrind)
+            .map_err(|e| format!("entry {index}: {e}"))?;
         let file = TierFile::new_at(file.first, rule, vec![new])?;
         Ok((line, file.to_bytes()))
     }
 
-    /// The rule a rebuild of `file` writes, and its leaf count (1: one card): this build's, which
-    /// the file must state with or without the last level's recut.
+    /// The rule a rebuild of `file` writes, its leaf count (1: one card) and the last level of the
+    /// file's own rule. The rule is this build's, which the file must state with or without the last
+    /// level's recut and with or without its query grind ([`LastLevel::grind`]), the two changes a
+    /// rebuild of the last levels makes.
+    ///
+    /// [`LastLevel::grind`]: crate::lfm::last_level::LastLevel::grind
     fn rebuilt_rule(
         &self,
         file: &crate::lfm::designb_tier::TierFile,
         list: Option<&crate::lfm::cluster_levels::WList>,
         bits: &crate::lfm::cluster_levels::WPlanBits,
-    ) -> Result<(Vec<u8>, usize), String> {
-        use crate::lfm::designb_tier::TierFile;
+    ) -> Result<(Vec<u8>, usize, crate::lfm::last_level::LastLevel), String> {
+        use crate::lfm::{designb_tier::TierFile, last_level::LastLevel};
         let (stop, last) = (self.compression.stop(), self.compression.last());
-        // The rule a range file of `n` leaves states. The leaf count is read back from it.
-        let range_rule = |n: usize| match list {
+        // The rule of a file of `n` leaves (1: one card) whose last level is `last`.
+        let rule_of = |last: LastLevel, n: usize| match list {
+            _ if n == 1 => TierFile::rule(stop, last),
             Some(list) => crate::lfm::cluster_levels::w_rule(stop, last, n, &list.digest(), bits),
             None => TierFile::range_rule(stop, last, n),
         };
-        let is = |rule: &[u8]| TierFile::is_rule_or_before_recut(&file.rule, rule);
-        let (rule, leaves) = if file.first == 1 && list.is_none() {
-            (Some(TierFile::rule(stop, last)).filter(|r| is(r)), 1)
-        } else if file.first == 2 {
-            let n = (2..=crate::lfm::levels::MAX_LEVELS).find(|&n| is(&range_rule(n)));
-            (n.map(range_rule), n.unwrap_or(0))
-        } else {
-            return Err("a W list beside a one-card tier file: refused".into());
+        // The leaf count of a range file is read back from its rule.
+        let leaves = match (file.first, list) {
+            (1, None) => 1..=1,
+            (2, _) => 2..=crate::lfm::levels::MAX_LEVELS,
+            _ => return Err("a W list beside a one-card tier file: refused".into()),
         };
-        let rule = rule.ok_or(
-            "the tier file's rule is not this build's, with or without the last level's recut: \
-             refused",
-        )?;
-        Ok((rule, leaves))
+        let before_grind = LastLevel {
+            grind: None,
+            ..last
+        };
+        [last, before_grind]
+            .into_iter()
+            .flat_map(|old| leaves.clone().map(move |n| (old, n)))
+            .find(|&(old, n)| TierFile::is_rule_or_before_recut(&file.rule, &rule_of(old, n)))
+            .map(|(old, n)| (rule_of(last, n), n, old))
+            .ok_or_else(|| {
+                "the tier file's rule is not this build's, with or without the last level's recut \
+                 and query grind: refused"
+                    .into()
+            })
     }
 
     /// A one-entry file `done` an earlier run of [`Self::rebuild_entry`] left for entry `index` of
@@ -2153,7 +2173,8 @@ impl TierBuilder {
         let list = w_list.map(cl::WList::from_bytes).transpose()?;
         let file = TierFile::from_bytes(bytes)?;
         let old = file.entries.get(index).ok_or("no such tier entry")?;
-        let (rule, _) = self.rebuilt_rule(&file, list.as_ref(), &cl::WPlanBits::of(plan))?;
+        let (rule, _, old_last) =
+            self.rebuilt_rule(&file, list.as_ref(), &cl::WPlanBits::of(plan))?;
         let done = TierFile::from_bytes(done)?;
         let [new] = &done.entries[..] else {
             return Err(format!(
@@ -2166,7 +2187,8 @@ impl TierBuilder {
                 "entry {index}: a leftover of another rule: refused"
             ));
         }
-        moves_only_the_last_cut(old, new).map_err(|e| format!("entry {index}: a leftover: {e}"))
+        moves_only_the_last_cut(old, new, old_last != self.compression.last())
+            .map_err(|e| format!("entry {index}: a leftover: {e}"))
     }
 
     /// Rows `c`'s level-1 tier on the anchor under the release tier file (`LAMBDA_DESIGNB_TIERS`):
@@ -2232,11 +2254,14 @@ fn recuts_last_levels() -> Result<(), String> {
 }
 
 /// What a rebuild did to entry `old`'s last level, `new` being the rebuilt entry; refused where it
-/// has another key or moves more than the cut of the last level's lean tables.
+/// has another key or moves more than the cut of the last level's lean tables. With `regrind` the
+/// rebuild also gives the last level its own query grind: its identity, which hashes the grind,
+/// must then move, in a kept shape too, and a kept shape's closing roots must not.
 #[cfg(not(feature = "blake2b-320"))]
 fn moves_only_the_last_cut(
     old: &crate::lfm::designb_tier::TierEntry,
     new: &crate::lfm::designb_tier::TierEntry,
+    regrind: bool,
 ) -> Result<String, String> {
     fn below(
         e: &crate::lfm::designb_tier::TierEntry,
@@ -2248,8 +2273,11 @@ fn moves_only_the_last_cut(
         return Err("another entry's key: refused".into());
     }
     let kept = new.last == old.last;
-    if kept && new != old {
+    if kept && (new.last_roots != old.last_roots || (!regrind && new != old)) {
         return Err("kept in its shape with another root or identity: refused".into());
+    }
+    if regrind && new.last_id()? == old.last_id()? {
+        return Err("another query grind under the old identity: refused".into());
     }
     if new.levels != old.levels
         || below(new) != below(old)
@@ -2381,6 +2409,7 @@ pub fn range_tier_build(
     let mut lines = Vec::new();
     for bytes in proofs {
         let (compression, file) = BlockLevelsFile::from_range_published(bytes, None)?;
+        crate::lfm::last_level::refuse_w_before_grind(compression.last())?;
         let t = Instant::now();
         let built = crate::lfm::cluster_levels::range_tier_built(
             elf,
@@ -2436,6 +2465,7 @@ pub fn w_range_tier_build(
     let mut bits_of = None;
     for bytes in proofs {
         let (compression, file) = BlockLevelsFile::from_range_published(bytes, None)?;
+        crate::lfm::last_level::refuse_w_before_grind(compression.last())?;
         let built = crate::lfm::cluster_levels::range_tier_built(
             elf,
             file.statement.view(),

@@ -516,6 +516,12 @@ pub(crate) fn fixed_level1_shape(plan: &WhirBlockPlan) -> Result<(Vec<u8>, Vec<u
 
 /// [`levers_bound`] before its keyed cuts.
 fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLevers {
+    // Compression 3's own query grind is design W's ([`super::last_level::W_LAST_GRIND`]): the
+    // fixed chain of the same profile keeps the format's.
+    let last = LastLevel {
+        grind: last.grind.filter(|_| !kind.is_fixed()),
+        ..last
+    };
     match kind {
         // Design B change U: one closing stack a level, the last host-verified on its roots.
         ChainKind::TierClosing if !is_last => WlfmLevers {
@@ -4415,12 +4421,10 @@ pub(super) fn verify_blake3_block_compression_using(
     compression: ProofCompression,
     key: KeyMode<'_>,
 ) -> Result<(), String> {
-    use super::last_level::{
-        LAST_FILE_VERSION_COMPRESSION, compression_file_parts, take_group_point_sets,
-    };
+    use super::last_level::{block_file_version, compression_file_parts, take_group_point_sets};
 
     let mut lap = Lap::start();
-    let body = compression_file_parts(file, compression, LAST_FILE_VERSION_COMPRESSION)?;
+    let body = compression_file_parts(file, compression, block_file_version(compression))?;
     let (sets, body) = take_group_point_sets(body, 1, MAX_LEVELS - 1)?;
     lap.stamp("decode group points");
     let points: Vec<_> = sets.iter().map(Vec::as_slice).collect();
@@ -5186,6 +5190,7 @@ pub(crate) fn tier_upper_last(
     stop: LevelStop,
     last_level: LastLevel,
 ) -> Result<WlfmArtifacts, String> {
+    super::last_level::refuse_w_before_grind(last_level)?;
     if tiers.file.rule != tiers.rule {
         return Err(
             "the tier file was built under another chain rule (compression, stop, last level, \
@@ -6016,11 +6021,11 @@ pub(crate) fn designb_tier_entry(
 /// form and the word layout.
 pub(crate) fn tier_entry_of_shape(
     plan: &WhirBlockPlan,
-    old: &super::designb_tier::TierEntry,
+    old: super::designb_tier::OldEntry<'_>,
     compression: ProofCompression,
 ) -> Result<super::designb_tier::TierEntry, String> {
     let (stop, last) = (compression.stop(), compression.last());
-    let build = stated_level(plan, &old.l1, (stop, 1), last)?;
+    let build = stated_level(plan, &old.entry.l1, (stop, 1), last)?;
     let child = child_of_build(plan, &build, 1);
     tier_chain_from(plan, child, 1, plan.greedy_lean_tail, stop, last, Some(old))
 }
@@ -6140,16 +6145,17 @@ pub(crate) fn tier_chain(
 /// level's, of `levels` levels) proved at the entry's stated tables must give the entry's closing
 /// roots and identity. The roots commit to every instruction of the program, whose constants are
 /// the level below's identity and roots, so this anchors the whole chain, one with no level between
-/// the base and the last included: only the cut of the last level can then differ.
+/// the base and the last included: only the cut of the last level can then differ, and its query
+/// grind where the entry's rule is the one before it (the entry is held at its own rule's).
 pub(crate) fn holds_old_last(
     program: &LfmProgram,
     rounds: Option<u8>,
     at: (LevelStop, usize),
-    last: LastLevel,
     kind: ChainKind,
-    old: &super::designb_tier::TierEntry,
+    old: super::designb_tier::OldEntry<'_>,
 ) -> Result<(), String> {
     use super::wlfm::canon_tiers::{self as ct, Mode};
+    let super::designb_tier::OldEntry { entry: old, last } = old;
     if at.1 != usize::from(old.levels) {
         return Err(format!(
             "the rebuilt chain has {} levels and the entry {}: refused",
@@ -6173,6 +6179,11 @@ pub(crate) fn holds_old_last(
     };
     let lfm = s.lfm_chunks.iter().map(|c| u(c)).collect();
     let mode = Mode::Stated(ct::register_stated(ct::Stated { lfm, b3l }));
+    // Built as the level known to be the last. The chain takes its stop decision before the last
+    // level is recut, and an entry that is recut already states the shape after it: read through
+    // the wrap's stop, its padded tables may not fit the wrap, and the level would be built as one
+    // that has another above it, with other levers and so another root.
+    let at = (LevelStop::Levels(at.1), at.1);
     let a = ct::trial(mode, || {
         build_of_program(program, rounds, true, at, last, kind)
     })?
@@ -6205,7 +6216,7 @@ pub(crate) fn tier_chain_from(
     greedy_lean_tail: bool,
     stop: LevelStop,
     last: LastLevel,
-    old: Option<&super::designb_tier::TierEntry>,
+    old: Option<super::designb_tier::OldEntry<'_>>,
 ) -> Result<super::designb_tier::TierEntry, String> {
     if !super::designb_tier::id_as_cells(&child.artifacts) {
         return Err("a tier chain stands on a digested base level under change U".into());
@@ -6240,7 +6251,7 @@ pub(crate) fn tier_chain_from(
             if let Some(old) = old {
                 let kind = ChainKind::after(&child.artifacts);
                 let rounds = child.artifacts.rounds;
-                holds_old_last(&program, rounds, (stop, index), last, kind, old)?;
+                holds_old_last(&program, rounds, (stop, index), kind, old)?;
             }
             let stated = if super::designb_tier::TIER_LAST_EVALUATED {
                 if !build.artifacts.prep.is_evaluated() {
@@ -9460,7 +9471,8 @@ fn prove_levels_from_level1(
     // here, before level 1 proves, as the verifier would refuse the file).
     if super::designb_tier::TIER_KEY {
         let file = super::designb_tier::required_tiers()?;
-        file.check_rule(stop, last)
+        super::last_level::refuse_w_before_grind(last)
+            .and_then(|()| file.check_rule(stop, last))
             .map_err(|e| format!("level 1 (design B change U): {e}"))?;
         file.lookup(&super::designb_tier::level1_tier(
             &levels[0].build.artifacts,
