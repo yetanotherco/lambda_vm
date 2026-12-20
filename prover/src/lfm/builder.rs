@@ -2018,6 +2018,11 @@ pub(crate) mod census_hook {
         /// generation, `kc_bundle::collect_record`; set by code only, never by a proof or env).
         pub(crate) static OVR_LABEL: Cell<Option<u64>> = const { Cell::new(None) };
         pub(crate) static OVR_FORK: Cell<Option<u64>> = const { Cell::new(None) };
+        /// While set, the K / C decoded arm's buses (the group's own and its class buses) take
+        /// every affine coefficient and constant as its marker (`kc_shape::marked_bus`), to
+        /// locate each literal lane's affine source at release (the K / C bundle's generation;
+        /// set by code only, never by a proof or env).
+        pub(crate) static OVR_AFF: Cell<bool> = const { Cell::new(false) };
         /// kcreplay (test only): `(base, add)`: a CPU table whose timestamp base is `base` takes
         /// `base + add` when its interactions are built.
         #[cfg(test)]

@@ -452,17 +452,20 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
     BUNDLE
         .get_or_init(|| match std::env::var(KC_BUNDLE_ENV) {
             Ok(path) => {
+                let t0 = std::time::Instant::now();
                 let bytes = std::fs::read(&path)
                     .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 let b = KcBundle::parse(&bytes)
                     .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 eprintln!(
                     "DBV KC BUNDLE: {path}: {} bus decisions, {} fixed-row lists, {} records, \
-                     digest {}",
+                     digest {}, {} bytes read and parsed in {:.2} ms",
                     b.buses.len(),
                     b.rows.len(),
                     b.records.len(),
-                    hex(&b.file_digest)
+                    hex(&b.file_digest),
+                    bytes.len(),
+                    t0.elapsed().as_secs_f64() * 1e3
                 );
                 Ok(Some((path, b)))
             }
@@ -508,27 +511,18 @@ pub(crate) struct Collect {
     pub(crate) records: BTreeMap<[u8; 32], GenRec>,
 }
 
-/// The release generation's state of one K / C key's record: the first group of the key gives the
-/// structure, its lanes, the commit label's and the fork index's byte places (runs of the K / C
-/// body with the absorbed label / fork index moved, `census_hook::OVR_*`) and each lane's affine
-/// candidates (an instance-kind table's own lane of equal value); every later group of the key
-/// narrows the candidates to those equal in it too and marks the lanes whose rest varies.
+/// The release generation's state of one K / C key's record. The key's first group derives it
+/// ([`GenRec::derive`]): its structure, its constants, the commit label's and the fork index's
+/// byte places (runs of the K / C body with the absorbed label / fork index moved,
+/// `census_hook::OVR_LABEL / OVR_FORK`) and each literal lane's affine source (a run with every
+/// affine coefficient and constant of the group's buses moved to its marker,
+/// `census_hook::OVR_AFF`: a lane that moves is that one source's value, else the key gets no
+/// record). Every later group of the key must give the record's own lanes
+/// ([`KcRecord::lanes_of`]) and structure, else the key gets no record.
 pub(crate) struct GenRec {
-    pub(crate) stream: [u8; 32],
-    pub(crate) addrs: u64,
-    pub(crate) outputs: Vec<(u64, u64)>,
-    pub(crate) cap0: Vec<u64>,
-    pub(crate) label0: u64,
-    pub(crate) fork0: u64,
-    /// The label's and the fork index's byte places, by slot.
-    pub(crate) places: BTreeMap<u32, Places>,
-    /// The affine candidates, by slot.
-    pub(crate) cands: BTreeMap<u32, Vec<(u32, AffId, u8)>>,
-    /// The slots whose value less its label / fork part varied between groups.
-    pub(crate) varies: std::collections::BTreeSet<u32>,
+    /// The key's record, or why it has none (its groups keep capture).
+    pub(crate) rec: Result<KcRecord, String>,
     pub(crate) groups: u32,
-    /// Why the key gets no record (it is left out: its groups keep capture).
-    pub(crate) bad: Option<String>,
 }
 
 /// A slot's label and fork-index byte places (`(pos, i)`: byte `i` at byte `pos`).
@@ -540,82 +534,137 @@ fn placed(pairs: &[(u8, u8)], x: u64) -> u64 {
     })
 }
 
+/// A stripped run's structure: its stream digest, address count and outputs (own offsets).
+pub(crate) type Structure<'a> = (Option<&'a [u8; 32]>, u64, &'a [(u64, u64)]);
+
+/// What a key's first group gives the generation: its stripped run's structure (stream digest,
+/// address count, outputs), its literal lanes `cap`, its plan values (`label`, `fork`, `lanes`),
+/// the label / fork byte places by slot, and its literal lanes with every affine source at its
+/// marker (`marked`: same structure, the caller checked).
+pub(crate) struct FirstGroup<'a> {
+    pub(crate) stream: [u8; 32],
+    pub(crate) addrs: u64,
+    pub(crate) outputs: &'a [(u64, u64)],
+    pub(crate) cap: &'a [u64],
+    pub(crate) label: u64,
+    pub(crate) fork: u64,
+    pub(crate) lanes: &'a [(AffId, [u64; 4])],
+    pub(crate) places: BTreeMap<u32, Places>,
+    pub(crate) marked: &'a [u64],
+}
+
 impl GenRec {
-    /// Slot `j`'s value less its label / fork part under `label` and `fork`.
-    pub(crate) fn rest(&self, j: u32, v: u64, label: u64, fork: u64) -> u64 {
-        match self.places.get(&j) {
+    /// The key's record from its first group: a lane whose marked value differs from its own is
+    /// derived from the one affine source whose marker it then equals (less its label / fork
+    /// part), and its own value must be that source's (no constant part); a lane that moves with
+    /// no source, or with one whose value is not the lane's, gives no record.
+    pub(crate) fn derive(f: FirstGroup<'_>) -> Self {
+        Self {
+            rec: Self::derive_rec(f),
+            groups: 1,
+        }
+    }
+
+    fn derive_rec(f: FirstGroup<'_>) -> Result<KcRecord, String> {
+        use super::kc_shape::aff_marker;
+        if f.marked.len() != f.cap.len() {
+            return Err("moving the affine sources changes the literal count".into());
+        }
+        let mut by_marker: HashMap<u64, (u32, AffId, u8)> = HashMap::new();
+        for (a, (id, _)) in f.lanes.iter().enumerate() {
+            for c in 0..crate::tables::types::EXT_DEGREE {
+                if by_marker
+                    .insert(aff_marker(*id, c), (a as u32, *id, c as u8))
+                    .is_some()
+                {
+                    return Err("two affine sources share a marker".into());
+                }
+            }
+        }
+        let rest = |j: u32, v: u64| match f.places.get(&j) {
             Some((lab, fk)) => v
-                .wrapping_sub(placed(lab, label))
-                .wrapping_sub(placed(fk, fork)),
+                .wrapping_sub(placed(lab, f.label))
+                .wrapping_sub(placed(fk, f.fork)),
             None => v,
-        }
-    }
-
-    /// One more group of the key (its stripped run fits the key's structure: the caller checked
-    /// its stream, address count and outputs against the first's).
-    pub(crate) fn narrow(
-        &mut self,
-        cap: &[u64],
-        label: u64,
-        fork: u64,
-        lanes: &[(AffId, [u64; 4])],
-    ) {
-        self.groups += 1;
-        if cap.len() != self.cap0.len() {
-            self.bad = Some(format!(
-                "{} literal lanes, its first group {}",
-                cap.len(),
-                self.cap0.len()
-            ));
-            return;
-        }
-        for (j, &v) in cap.iter().enumerate() {
-            let j = j as u32;
-            let r = self.rest(j, v, label, fork);
-            if r != self.rest(j, self.cap0[j as usize], self.label0, self.fork0) {
-                self.varies.insert(j);
-            }
-            if let Some(c) = self.cands.get_mut(&j) {
-                c.retain(|&(a, id, k)| {
-                    lanes
-                        .get(a as usize)
-                        .is_some_and(|(at, lane)| *at == id && lane[k as usize] == r)
-                });
-            }
-        }
-    }
-
-    /// The key's record, or why it has none.
-    pub(crate) fn finish(&self) -> Result<KcRecord, String> {
-        if let Some(why) = &self.bad {
-            return Err(why.clone());
-        }
+        };
         let mut derived = Vec::new();
-        for j in 0..self.cap0.len() as u32 {
-            let r0 = self.rest(j, self.cap0[j as usize], self.label0, self.fork0);
-            let (lab, fork) = self.places.get(&j).cloned().unwrap_or_default();
-            let aff = self.cands.get(&j).and_then(|c| c.first().copied());
-            if aff.is_none() && self.varies.contains(&j) {
-                return Err(format!("literal lane {j} varies with no plan source"));
-            }
+        for (j, (&v, &m)) in f.cap.iter().zip(f.marked).enumerate() {
+            let j = j as u32;
+            let aff = if m == v {
+                None
+            } else {
+                let Some(&(a, id, c)) = by_marker.get(&rest(j, m)) else {
+                    return Err(format!(
+                        "literal lane {j} moves with the affine sources but is no one source"
+                    ));
+                };
+                if f.lanes[a as usize].1[c as usize] != rest(j, v) {
+                    return Err(format!(
+                        "literal lane {j}: its affine source {a} ({id:?}, component {c}) is not \
+                         its value"
+                    ));
+                }
+                Some((a, id, c))
+            };
+            let (lab, fork) = f.places.get(&j).cloned().unwrap_or_default();
             if aff.is_some() || !lab.is_empty() || !fork.is_empty() {
                 derived.push(Derived {
                     slot: j,
-                    // An affine candidate equals the lane's rest exactly.
-                    k: if aff.is_some() { 0 } else { r0 },
+                    k: if aff.is_some() { 0 } else { rest(j, v) },
                     lab,
                     fork,
                     aff,
                 });
             }
         }
-        Ok(KcRecord {
-            stream: self.stream,
-            addrs: self.addrs,
-            outputs: self.outputs.clone(),
-            consts: self.cap0.clone(),
+        let rec = KcRecord {
+            stream: f.stream,
+            addrs: f.addrs,
+            outputs: f.outputs.to_vec(),
+            consts: f.cap.to_vec(),
             derived,
-        })
+        };
+        // The record reproduces the group it came from.
+        if rec.lanes_of(f.label, f.fork, f.lanes)? != f.cap {
+            return Err("the record does not reproduce its first group".into());
+        }
+        Ok(rec)
+    }
+
+    /// One more group of the key: its structure and its literal lanes must be the record's.
+    pub(crate) fn narrow(
+        &mut self,
+        (stream, addrs, outputs): Structure<'_>,
+        cap: &[u64],
+        label: u64,
+        fork: u64,
+        lanes: &[(AffId, [u64; 4])],
+    ) {
+        self.groups += 1;
+        let group = self.groups;
+        let Ok(rec) = &self.rec else {
+            return;
+        };
+        if stream != Some(&rec.stream) || addrs != rec.addrs || outputs != rec.outputs {
+            self.rec = Err(format!("group {group} of the key differs in structure"));
+            return;
+        }
+        match rec.lanes_of(label, fork, lanes) {
+            Ok(v) if v == cap => {}
+            Ok(v) => {
+                let at = v.iter().zip(cap).position(|(a, b)| a != b);
+                self.rec = Err(format!(
+                    "group {group}'s literal lanes are not its record's (first difference at \
+                     {at:?})"
+                ));
+            }
+            Err(e) => self.rec = Err(format!("group {group}: {e}")),
+        }
+    }
+
+    /// The key's record, or why it has none.
+    pub(crate) fn finish(&self) -> Result<KcRecord, String> {
+        self.rec.clone()
     }
 }
 
@@ -896,11 +945,13 @@ mod tests {
         m
     }
 
-    /// The generation's record: label / fork byte places, an affine candidate narrowed to the
-    /// lane that follows a group's own value, a constant kept; the record's lanes reproduce every
-    /// group's; a lane that varies with no plan source gives no record.
+    /// The generation's record: label / fork byte places, the affine source located by its marker
+    /// (two sources of equal value told apart), a constant kept; the record's lanes reproduce
+    /// every group's, in and out of sample; a lane that moves to no source, a lane with a
+    /// constant part on its source, a later group off the record: no record.
     #[test]
     fn kc_genrec_derives_and_narrows() {
+        use super::super::kc_shape::aff_marker;
         let id = |interaction: u32| AffId {
             set: 0,
             table: 0,
@@ -908,8 +959,9 @@ mod tests {
             component: 0,
             part: 1,
         };
-        // Lane 0: a constant; lane 1: the label's byte 0 at byte 0, plus 5; lane 2: affine lane 1
-        // (both affine lanes equal in the first group); lane 3: the fork index's byte 0 at byte 1.
+        // Lane 0: a constant; lane 1: the label's byte 0 at byte 0, plus 5; lane 2: affine
+        // source 1 (both sources equal in the first group); lane 3: the fork index's byte 0 at
+        // byte 1.
         let group = |label: u64, fork: u64, a0: u64, a1: u64| {
             let lanes = vec![(id(0), [a0, 0, 0, 0]), (id(1), [a1, 0, 0, 0])];
             let cap = vec![42, 5 + (label & 0xff), a1, (fork & 0xff) << 8];
@@ -919,39 +971,65 @@ mod tests {
         let mut places = BTreeMap::new();
         places.insert(1u32, (vec![(0u8, 0u8)], Vec::new()));
         places.insert(3u32, (Vec::new(), vec![(1u8, 0u8)]));
-        let mut cands = BTreeMap::new();
-        cands.insert(2u32, vec![(0u32, id(0), 0u8), (1u32, id(1), 0u8)]);
-        let mut g = GenRec {
-            stream: [1; 32],
-            addrs: 9,
-            outputs: Vec::new(),
-            cap0: cap0.clone(),
-            label0: 3,
-            fork0: 2,
-            places,
-            cands,
-            varies: Default::default(),
-            groups: 1,
-            bad: None,
+        let none: Vec<(u64, u64)> = Vec::new();
+        let first = |marked: &[u64]| {
+            GenRec::derive(FirstGroup {
+                stream: [1; 32],
+                addrs: 9,
+                outputs: &none,
+                cap: &cap0,
+                label: 3,
+                fork: 2,
+                lanes: &lanes0,
+                places: places.clone(),
+                marked,
+            })
         };
-        let (cap1, lanes1) = group(7, 4, 800, 1_000);
-        g.narrow(&cap1, 7, 4, &lanes1);
-        assert_eq!(
-            g.cands[&2],
-            vec![(1, id(1), 0)],
-            "narrowed to the lane that follows"
-        );
+        let mut marked = cap0.clone();
+        marked[2] = aff_marker(id(1), 0);
+        let mut g = first(&marked);
         let rec = g.finish().expect("a record");
+        let d2 = rec.derived.iter().find(|d| d.slot == 2).expect("lane 2");
+        assert_eq!(
+            (d2.k, d2.aff),
+            (0, Some((1, id(1), 0))),
+            "source 1 by its marker"
+        );
+        let (cap1, lanes1) = group(7, 4, 800, 1_000);
+        g.narrow((Some(&[1; 32]), 9, &none), &cap1, 7, 4, &lanes1);
+        let rec = g.finish().expect("still a record");
         for (cap, label, fork, lanes) in [(&cap0, 3, 2, &lanes0), (&cap1, 7, 4, &lanes1)] {
             assert_eq!(&rec.lanes_of(label, fork, lanes).unwrap(), cap);
         }
         let (cap2, lanes2) = group(1, 1, 5, 6);
         assert_eq!(rec.lanes_of(1, 1, &lanes2).unwrap(), cap2, "out of sample");
-        // A constant lane that varies (no candidate): no record.
+        // A lane that moves to no source's marker.
+        let mut wrong = marked.clone();
+        wrong[0] = 7;
+        assert!(
+            first(&wrong)
+                .finish()
+                .unwrap_err()
+                .contains("no one source")
+        );
+        // A lane that moves to a source whose value is not its own (a constant part).
+        let mut off = marked.clone();
+        off[1] = 3 + aff_marker(id(0), 0);
+        assert!(
+            first(&off)
+                .finish()
+                .unwrap_err()
+                .contains("is not its value")
+        );
+        // A constant lane that varies in a later group (no source moves it).
         let mut bad = cap1.clone();
         bad[0] = 43;
-        g.narrow(&bad, 7, 4, &lanes1);
-        assert!(g.finish().unwrap_err().contains("varies"));
+        g.narrow((Some(&[1; 32]), 9, &none), &bad, 7, 4, &lanes1);
+        assert!(g.finish().unwrap_err().contains("not its record's"));
+        // A later group of another structure.
+        let mut h = first(&marked);
+        h.narrow((Some(&[2; 32]), 9, &none), &cap1, 7, 4, &lanes1);
+        assert!(h.finish().unwrap_err().contains("structure"));
     }
 
     /// A record round-trips, its lanes follow the label, the fork index and the affine lane, an

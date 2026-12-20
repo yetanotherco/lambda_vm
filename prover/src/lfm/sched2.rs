@@ -1899,9 +1899,11 @@ fn kc_replay_fits(
 
 /// The release generation (`lean_plan kcbundle`, the process maps as the decoded arm's source):
 /// group `g`, whose decoded arm reproduced its capture, adds to its key's record. The key's first
-/// group runs the decoded arm four more times with the absorbed commit label / fork index moved
-/// (`census_hook::OVR_*`: each literal's label and fork bytes and their places); every group
-/// narrows the affine candidates ([`super::super::kc_bundle::GenRec`]).
+/// group runs the decoded arm five more times: with the absorbed commit label / fork index moved
+/// (`census_hook::OVR_LABEL / OVR_FORK`: each literal's label and fork bytes and their places),
+/// and with every affine coefficient and constant of its buses at its marker
+/// (`census_hook::OVR_AFF`: each literal's affine source); it derives the record
+/// ([`super::super::kc_bundle::GenRec::derive`]). Every later group must give the record's lanes.
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]
 fn kc_collect_record(
@@ -1915,19 +1917,13 @@ fn kc_collect_record(
     prologue: &[u8; 32],
     (cap, stream, addrs, outs): CaptureOut<'_>,
 ) -> Result<(), String> {
-    use super::super::kc_bundle::{COLLECT, DecodeFrom, GenRec};
+    use super::super::kc_bundle::{COLLECT, DecodeFrom, FirstGroup, GenRec};
     use super::super::whir_block::kc::KcVerdict;
     use std::collections::BTreeMap;
     let KcVerdict::Eligible(call) = plan.kc_classify(front, g, b, prologue)? else {
         return Ok(());
     };
     let digest = call.shape.digest();
-    let narrow = |rec: &mut GenRec| {
-        if Some(&rec.stream) != stream || rec.addrs != addrs || rec.outputs != outs {
-            rec.bad = Some("two groups of the key differ in structure".into());
-        }
-        rec.narrow(cap, call.label, call.fork, &call.lanes);
-    };
     {
         let mut c = COLLECT
             .lock()
@@ -1936,35 +1932,55 @@ fn kc_collect_record(
             return Ok(());
         };
         if let Some(rec) = c.records.get_mut(&digest) {
-            narrow(rec);
+            rec.narrow(
+                (stream, addrs, outs),
+                cap,
+                call.label,
+                call.fork,
+                &call.lanes,
+            );
             return Ok(());
         }
     }
-    // The key's first group: the label's and the fork index's byte places.
+    // The key's first group: the label's and the fork index's byte places, then the affine
+    // sources.
     const M: u64 = 0x8877_6655_4433_2211;
-    let mut moved = |label: Option<u64>, fork: Option<u64>| -> Result<Vec<u64>, String> {
-        hook::OVR_LABEL.with(|x| x.set(label));
-        hook::OVR_FORK.with(|x| x.set(fork));
-        let r = kc_decoded_run(
-            b,
-            plan,
-            front,
-            g,
-            args,
-            front_end,
-            absolute,
-            DecodeFrom::Process,
-        );
-        hook::OVR_LABEL.with(|x| x.set(None));
-        hook::OVR_FORK.with(|x| x.set(None));
-        match r? {
-            Some((v, s, a, o)) if s.as_ref() == stream && a == addrs && o == outs => Ok(v),
-            Some(_) => Err("a moved label or fork index changes its structure".into()),
-            None => Err("not decodable with a moved label or fork index".into()),
-        }
+    let mut moved =
+        |label: Option<u64>, fork: Option<u64>, aff: bool| -> Result<Vec<u64>, String> {
+            hook::OVR_LABEL.with(|x| x.set(label));
+            hook::OVR_FORK.with(|x| x.set(fork));
+            hook::OVR_AFF.with(|x| x.set(aff));
+            let r = kc_decoded_run(
+                b,
+                plan,
+                front,
+                g,
+                args,
+                front_end,
+                absolute,
+                DecodeFrom::Process,
+            );
+            hook::OVR_LABEL.with(|x| x.set(None));
+            hook::OVR_FORK.with(|x| x.set(None));
+            hook::OVR_AFF.with(|x| x.set(false));
+            match r? {
+                Some((v, s, a, o)) if s.as_ref() == stream && a == addrs && o == outs => Ok(v),
+                Some(_) => {
+                    Err("a moved label, fork index or affine source changes its structure".into())
+                }
+                None => Err("not decodable with a moved label, fork index or affine source".into()),
+            }
+        };
+    let mut all_runs = || -> Result<_, String> {
+        Ok((
+            moved(Some(M), None, false)?,
+            moved(Some(0), None, false)?,
+            moved(None, Some(M), false)?,
+            moved(None, Some(0), false)?,
+            moved(None, None, true)?,
+        ))
     };
-    let (l1, l0) = (moved(Some(M), None)?, moved(Some(0), None)?);
-    let (f1, f0) = (moved(None, Some(M))?, moved(None, Some(0))?);
+    let runs = all_runs();
     let decode = |d: u64| -> Option<Vec<(u8, u8)>> {
         let mut m = Vec::new();
         for pos in 0..8u8 {
@@ -1977,80 +1993,58 @@ fn kc_collect_record(
         }
         Some(m)
     };
-    let mut bad: Option<String> = None;
-    let mut places = BTreeMap::new();
-    for j in 0..cap.len() {
+    let derived = runs.and_then(|(l1, l0, f1, f0, marked)| {
         if [l1.len(), l0.len(), f1.len(), f0.len()]
             .iter()
             .any(|&n| n != cap.len())
         {
-            bad = Some("the literal count follows the label or the fork index".into());
-            break;
+            return Err("the literal count follows the label or the fork index".to_string());
         }
-        let (Some(lab), Some(fork)) = (
-            decode(l1[j].wrapping_sub(l0[j])),
-            decode(f1[j].wrapping_sub(f0[j])),
-        ) else {
-            bad = Some(format!(
-                "literal lane {j}: label or fork bytes not byte-placed"
-            ));
-            break;
-        };
-        if !lab.is_empty() || !fork.is_empty() {
-            places.insert(j as u32, (lab, fork));
-        }
-    }
-    // Affine candidates: an instance-kind table's own lanes (set 0), by value (zero and values
-    // more than 64 lanes share left out: those stay constants).
-    let kinds = plan.kc_facts(front, g, b, None)?.kinds;
-    let mut by_value: HashMap<u64, Vec<(u32, super::super::kc_shape::AffId, u8)>> = HashMap::new();
-    for (a, (id, lane)) in call.lanes.iter().enumerate() {
-        let instance = id.set == 0
-            && kinds.get(id.table as usize).is_some_and(|k| {
-                matches!(
-                    k.as_str(),
-                    "CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P"
-                )
-            });
-        if !instance {
-            continue;
-        }
-        for (c, &v) in lane.iter().enumerate() {
-            if v != 0 {
-                by_value
-                    .entry(v)
-                    .or_default()
-                    .push((a as u32, *id, c as u8));
+        let mut places = BTreeMap::new();
+        for j in 0..cap.len() {
+            let (Some(lab), Some(fork)) = (
+                decode(l1[j].wrapping_sub(l0[j])),
+                decode(f1[j].wrapping_sub(f0[j])),
+            ) else {
+                return Err(format!(
+                    "literal lane {j}: label or fork bytes not byte-placed"
+                ));
+            };
+            if !lab.is_empty() || !fork.is_empty() {
+                places.insert(j as u32, (lab, fork));
             }
         }
-    }
-    let mut rec = GenRec {
-        stream: stream.copied().unwrap_or([0; 32]),
-        addrs,
-        outputs: outs.to_vec(),
-        cap0: cap.to_vec(),
-        label0: call.label,
-        fork0: call.fork,
-        places,
-        cands: BTreeMap::new(),
-        varies: Default::default(),
+        let Some(stream) = stream else {
+            return Err("no stream digest".to_string());
+        };
+        Ok(GenRec::derive(FirstGroup {
+            stream: *stream,
+            addrs,
+            outputs: outs,
+            cap,
+            label: call.label,
+            fork: call.fork,
+            lanes: &call.lanes,
+            places,
+            marked: &marked,
+        }))
+    });
+    let rec = derived.unwrap_or_else(|why| GenRec {
+        rec: Err(why),
         groups: 1,
-        bad: bad.or_else(|| stream.is_none().then(|| "no stream digest".to_string())),
-    };
-    for (j, &v) in cap.iter().enumerate() {
-        let r = rec.rest(j as u32, v, call.label, call.fork);
-        if let Some(list) = by_value.get(&r)
-            && list.len() <= 64
-        {
-            rec.cands.insert(j as u32, list.clone());
-        }
-    }
+    });
     let mut c = COLLECT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(c) = c.as_mut() {
         match c.records.get_mut(&digest) {
-            Some(prev) => narrow(prev),
+            Some(prev) => prev.narrow(
+                (stream, addrs, outs),
+                cap,
+                call.label,
+                call.fork,
+                &call.lanes,
+            ),
             None => {
                 c.records.insert(digest, rec);
             }

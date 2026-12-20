@@ -1706,17 +1706,32 @@ impl WhirBlockPlan {
         match (&d.buses.local, classes) {
             (None, None) => Ok(None),
             (Some((tables, global, local)), Some(c)) => {
-                let class = |k: &KeyClass, real: &super::super::whir_batch::ClassShapes| {
-                    super::super::whir_batch::ClassShapes {
-                        members: k.members.clone(),
-                        buses: real.buses.clone(),
-                        plan: k.plan.clone(),
-                    }
-                };
+                // The release generation (`census_hook::OVR_AFF`): each class bus with its affine
+                // values as markers (sets 1 and 2, as the classifier's lanes name them).
+                #[cfg(any(test, feature = "canon-tiers"))]
+                let marked = super::super::builder::census_hook::OVR_AFF.with(std::cell::Cell::get);
+                #[cfg(not(any(test, feature = "canon-tiers")))]
+                let marked = false;
+                let class =
+                    |set: u8, k: &KeyClass, real: &super::super::whir_batch::ClassShapes| {
+                        super::super::whir_batch::ClassShapes {
+                            members: k.members.clone(),
+                            buses: if marked {
+                                real.buses
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(b, bus)| kc_shape::marked_bus(set, b as u32, bus))
+                                    .collect()
+                            } else {
+                                real.buses.clone()
+                            },
+                            plan: k.plan.clone(),
+                        }
+                    };
                 Ok(Some(GroupClasses {
                     tables: *tables,
-                    global: class(global, &c.global),
-                    local: class(local, &c.local),
+                    global: class(1, global, &c.global),
+                    local: class(2, local, &c.local),
                     src: None,
                 }))
             }

@@ -10663,13 +10663,27 @@ fn emit_kc_group(
         .transpose()?;
     // The bus values are ports (the key holds their decisions, the lanes their values): each
     // table keeps its own bus; its DAG, factors and dimensions are the release's.
+    // The release generation (`census_hook::OVR_AFF`): each table's bus with its affine values
+    // as markers, the body's structure (the key's decisions) unchanged.
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    let marked: Option<
+        Vec<Vec<stark::multilinear_logup::InteractionShape<GoldilocksExtension>>>,
+    > = (rebuilt.is_some() && super::builder::census_hook::OVR_AFF.with(std::cell::Cell::get))
+        .then(|| {
+            shapes
+                .iter()
+                .enumerate()
+                .map(|(t, s)| super::kc_shape::marked_bus(0, t as u32, s.bus))
+                .collect()
+        });
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let rebuilt_shapes = rebuilt.as_ref().map(|o| {
         o.table_shapes()
             .into_iter()
             .zip(shapes)
-            .map(|(mut r, s)| {
-                r.bus = s.bus;
+            .enumerate()
+            .map(|(t, (mut r, s))| {
+                r.bus = marked.as_ref().map_or(s.bus, |m| &m[t][..]);
                 r
             })
             .collect::<Vec<_>>()
