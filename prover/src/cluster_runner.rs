@@ -69,7 +69,7 @@ use crate::{
         levels::FixedRequest,
         levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
         proof::block_base_options_under,
-        release_files::ReleaseFiles,
+        release_files::{ReleaseFiles, hold_chain},
         verifier_key::VerifierKey,
     },
     zf_format::ZfFormat,
@@ -243,8 +243,10 @@ impl ResidentCoordinator {
         crate::setup::install();
         install_range_format()?;
         hold_release_files(&elf, key)?;
+        let topology = Topology::read(topology)?;
+        hold_chain(compression, topology.workers())?;
         Ok(Self {
-            topology: Topology::read(topology)?,
+            topology,
             session: Session::new(elf, key.is_some())?,
             options: BlockOptions::production(),
             compression,
@@ -434,6 +436,7 @@ pub fn prove(
         }
         return Ok(());
     }
+    hold_chain(settings.compression, topology.workers())?;
     prove_runs(
         &topology,
         &elf_bytes,

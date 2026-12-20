@@ -234,6 +234,19 @@ impl TierFile {
         rule
     }
 
+    /// Whether this range tier file states the chain of `leaves` leaves under `stop` and `last`:
+    /// [`Self::range_rule`], which design W's rule starts with too.
+    pub(crate) fn is_range_chain(
+        &self,
+        stop: super::levels::LevelStop,
+        last: super::last_level::LastLevel,
+        leaves: usize,
+    ) -> bool {
+        self.rule
+            .strip_prefix(&Self::range_rule(stop, last, leaves)[..])
+            .is_some_and(|rest| rest.first().is_none_or(|b| !b.is_ascii_digit()))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(if self.first == 2 { MAGIC_RANGE } else { MAGIC });
