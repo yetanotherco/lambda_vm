@@ -4244,6 +4244,25 @@ const W_LIST_CLASS_TAG: u64 = 0x5717;
 /// list, so the list the verifier reads is the catalog the circuit enforces.
 const W_ROOT_WORDS: usize = super::designb_tier::ID_WORDS;
 
+/// A node of the W list as its catalog holds it: 32 bytes. [`WList::from_bytes`] refuses every
+/// list of a BLAKE2b-320 build, so no such node is ever converted.
+#[cfg(not(feature = "blake2b-320"))]
+fn w_digest(node: &Commitment) -> [u8; 32] {
+    *node
+}
+#[cfg(not(feature = "blake2b-320"))]
+fn w_commitment(root: [u8; 32]) -> Commitment {
+    root
+}
+#[cfg(feature = "blake2b-320")]
+fn w_digest(_: &Commitment) -> [u8; 32] {
+    unreachable!("no W list under blake2b-320")
+}
+#[cfg(feature = "blake2b-320")]
+fn w_commitment(_: [u8; 32]) -> Commitment {
+    unreachable!("no W list under blake2b-320")
+}
+
 /// Design W's leaf list: each covered leaf tier's closing wrap (level 2 over that one leaf: its
 /// shape, identity and closing roots), a tier file keyed by the leaf tier (two levels, the wrap's
 /// identity its one upper identity), and the catalog its entries make in file order (each entry
@@ -4276,6 +4295,9 @@ impl WList {
     }
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if cfg!(feature = "blake2b-320") {
+            return Err("design W's list has 32-byte digests: refused under blake2b-320".into());
+        }
         let file = super::designb_tier::TierFile::from_bytes(bytes)?;
         if file.first != 1 || file.rule != Self::rule() {
             return Err("the W list is not a W leaf list: refused".into());
@@ -4285,7 +4307,7 @@ impl WList {
         }
         // One wrap identity, one wrap: entries (of two leaf tiers) that share a wrap identity
         // state the same shape and closing roots.
-        let mut by_id: std::collections::BTreeMap<[u8; 32], &super::designb_tier::TierEntry> =
+        let mut by_id: std::collections::BTreeMap<Commitment, &super::designb_tier::TierEntry> =
             Default::default();
         for e in &file.entries {
             if let Some(p) = by_id.insert(e.upper_ids[0], e)
@@ -4324,8 +4346,8 @@ impl WList {
 
     fn entry_of(e: &super::designb_tier::TierEntry) -> super::route2_catalog::Entry {
         super::route2_catalog::Entry {
-            id: e.upper_ids[0],
-            roots: e.last_roots.clone(),
+            id: w_digest(&e.upper_ids[0]),
+            roots: e.last_roots.iter().map(w_digest).collect(),
         }
     }
 
@@ -4384,7 +4406,7 @@ impl WList {
 
     /// The catalog root's words the verifier supplies as the join's last published word.
     fn root_words(&self) -> Vec<super::LfmWord> {
-        super::designb_tier::id_words(&self.catalog.root())
+        super::designb_tier::id_words(&w_commitment(self.catalog.root()))
     }
 
     /// The entry (and its index) of the leaf `leaf`'s tier, or a refusal by name.
