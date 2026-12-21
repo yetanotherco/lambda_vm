@@ -1819,7 +1819,7 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         // Route 2, marks only (part ends, stage marks, a fault probe's address range): no emission reads them.
         ("route2_bin.rs", "charge", ".instrs()", 2),
         ("route2_bin.rs", "emit_tuple_bin_gated", ".instrs()", 1),
-        ("route2_phase_c.rs", "emit_rank_binding", ".next_addr()", 2),
+        ("route2_phase_c.rs", "emit_rank_binding", ".next_addr()", 1),
         // Takes no builder: it reads the finished rows of one it made, to place the hints.
         ("route2_open.rs", "envelope_layout", ".instrs()", 1),
         // The walk's drivers (held below).
