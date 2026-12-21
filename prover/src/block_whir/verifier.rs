@@ -103,7 +103,7 @@ pub(crate) fn block_frame(
 }
 
 /// The host verifier's statement step: [`block_frame`], then route-2 admission
-/// ([`slot_plan::route2_admit`](crate::block_whir::slot_plan::route2_admit)) before anything is
+/// ([`slot_plan::l1_admit`](crate::block_whir::slot_plan::l1_admit)) before anything is
 /// built from the groups. Returns the frame and each group's commit-time label, the verifier's own
 /// derivation from the admitted statement (class and rank; positional with route 2 off).
 pub(crate) fn admit_block_statement(
@@ -114,8 +114,7 @@ pub(crate) fn admit_block_statement(
 ) -> Result<(BlockFrame, Vec<usize>), Error> {
     let frame = block_frame(statement, elf_bytes, proof_options, format)?;
     let labels = if crate::block_whir::ROUTE2_SLOT_GROUPS {
-        crate::block_whir::slot_plan::route2_admit(&frame, format)
-            .map_err(Error::InvalidTableCounts)?
+        crate::block_whir::slot_plan::l1_admit(&frame, format).map_err(Error::InvalidTableCounts)?
     } else if frame.split.is_some() {
         return Err(Error::InvalidTableCounts(
             "a pair's split record without route 2's slot groups".into(),
@@ -541,7 +540,7 @@ pub(crate) fn frame_stacks(
     })
 }
 
-/// What route 2's AIR-free frame reads of a record kind (design N3; the fixed key's kind record):
+/// What route 2's AIR-free frame reads of a record kind (design N3; in the verifier, from the release shape table's kind records):
 /// its width, whether it receives on a local bus and whether it sends on one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KindFacts {
@@ -617,7 +616,9 @@ pub(crate) fn keyed_frame_from(
         .iter()
         .map(|kind| {
             facts(kind).ok_or_else(|| {
-                Error::InvalidTableCounts(format!("kind {kind} is not in the fixed key"))
+                Error::InvalidTableCounts(format!(
+                    "kind {kind} has no kind facts (the release shape table's kind records)"
+                ))
             })
         })
         .collect::<Result<_, _>>()?;

@@ -21,7 +21,7 @@ use crate::tables::{decode, page::PageConfig, page_w, trace_builder::Traces};
 /// Version 1: entries only. Version 2 adds the inputs index
 /// ([`VerifierKey::inputs`]). Version 3 adds, after the ELF digest, the digest
 /// of the design B release macros the key pins ([`VerifierKey::designb_macros`]);
-/// it is written only for a key that pins them. All three are read.
+/// it is written only for a key that pins them. Every version, 1 to 7, is read.
 const MAGIC_V1: &[u8; 8] = b"LVKEY\0\0\x01";
 const MAGIC: &[u8; 8] = b"LVKEY\0\0\x02";
 const MAGIC_V3: &[u8; 8] = b"LVKEY\0\0\x03";
@@ -602,13 +602,14 @@ impl VerifierKey {
 
     /// How a verification reads this key: by each stack's inputs, refusing a stack the key
     /// lacks by name, when the design B release key is given (its verifier builds no prepared
-    /// column, [`KeyMode::Strict`]); else [`KeyMode::Read`].
+    /// column, [`KeyMode::Strict`]); else [`KeyMode::Read`]. The ROM file is not parsed here: a
+    /// verify holds it to this key's pin first ([`super::designb_host::verify::check_rom_pin`]).
     pub(crate) fn read_mode(&self) -> KeyMode<'_> {
         #[cfg(all(
             feature = "parallel",
             any(not(feature = "blake2b-320"), feature = "canon-tiers")
         ))]
-        if matches!(super::designb_host::verify::release_key(), Ok(Some(_))) {
+        if super::designb_host::verify::rom_given() {
             return KeyMode::Strict(self);
         }
         KeyMode::Read(self)

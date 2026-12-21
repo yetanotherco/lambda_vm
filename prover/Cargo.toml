@@ -7,23 +7,18 @@ license.workspace = true
 [features]
 # PoC (Design B): the canonical tier layout of every level program (src/lfm/wlfm/canon_tiers.rs).
 canon-tiers = []
-# PoC (Design B change U): levels 2 on bound by tier key (src/lfm/designb_tier.rs); a file format of
-# its own (the level-1 identity a public word, levels 2 on closing stacks from the release key).
-tier-key = ["canon-tiers"]
-# PoC (Design B change U, the A/B of the last level): the tier chain's last level evaluated by the
-# host (its program derived from the tier file's level below it) instead of host-verified on closing
-# roots: today's file size.
-tier-eval = ["tier-key"]
-# PoC (Design B layout v3, milestone M1a): level 1 in page order version 3 (items: a group's piece
-# calls by template); a file format of its own (each build refuses the other's file by name).
-designb-v3 = ["tier-key"]
+# Design B, the release format: level 1 in page order version 3 (items: a group's piece calls by
+# template), levels 2 on bound by tier key (src/lfm/designb_tier.rs: the level-1 identity a public
+# word, levels 2 on closing stacks from the release key). The 128-bit release under BLAKE3; with
+# `blake2b-320` design B's one-card 160-bit build. `canon-tiers` alone is the 160-bit suite's only.
+designb-v3 = ["canon-tiers"]
 # PoC: the WHIR hash (see crypto/src/hash/blake2b.rs).
 blake2b-256 = ["stark/blake2b-256", "multilinear/blake2b-256", "crypto/blake2b-256"]
 blake2b-320 = ["stark/blake2b-320", "multilinear/blake2b-320", "crypto/blake2b-320"]
 # PoC: derive every WHIR chain's queries for a 160-bit target.
 security-160 = []
-# PoC: route 2's fixed chain under the 160-bit suite (slot groups, governance and the fixed leaf
-# with `blake2b-320`). Off: a 160-bit build refuses route 2 by name.
+# PoC: route 2's slot groups and governance under the 160-bit suite (with `blake2b-320`). Off: a
+# 160-bit build keeps its own grouping and no statement is route 2's.
 route2-160 = ["blake2b-320"]
 # PoC: the challenge field is the quartic Goldilocks extension Fp[v]/(v^4 - 7)
 # (`Degree4GoldilocksExtensionField`) instead of the cubic. Base WHIR proof on
@@ -44,9 +39,6 @@ parallel = [
 cuda = ["stark/cuda", "multilinear/cuda"]
 diagnostics = ["stark/diagnostics", "multilinear/diagnostics"]
 test-faults = ["stark/test-faults", "multilinear/test-faults"]
-# Route 2, B7a prototype only: the packer test fault `ZF_R2_FAULT` (piece 10 / item 5
-# real-data negatives). Dies with the `ZF_R2_LEAF` switch; never in a PR or a shipped binary.
-r2-fault = []
 test-cuda-faults = ["cuda", "test-faults", "multilinear/test-cuda-faults", "stark/test-cuda-faults"]
 debug-checks = ["stark/debug-checks"]
 instruments = ["stark/instruments"]

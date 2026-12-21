@@ -126,8 +126,11 @@ fn the_older_emitters_have_not_moved() {
     assert_eq!(h.finalize().to_hex().as_str(), OLDER_EMITTERS);
 }
 
-/// [`the_older_emitters_have_not_moved`]'s digest, taken on 38d1a8244.
-const OLDER_EMITTERS: &str = "3ba157fb9c779c5b5f4901486ad1d9d54a21197b38c15eebdab74e235c00698d";
+/// [`the_older_emitters_have_not_moved`]'s digest, taken on 38d1a8244 and moved on zf/designB-simplify:
+/// the legacy batched hint lost the route 2 leaf's stream tail field (the same hints, `take` still runs),
+/// its text form that field, and one path names `l1_counts` for `route2_counts`. The emission is the
+/// same: the K / C bundles made from the release recordings are the release's but for the stamp.
+const OLDER_EMITTERS: &str = "9f0e1ef16bdfff9c344b1542e955adf19b4e40b22fa7302cd8a08cc6f5b852e8";
 
 /// The public API, one item a line: every `pub` line, and every item of the builder trait.
 fn api() -> String {

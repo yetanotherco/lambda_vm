@@ -1231,12 +1231,13 @@ pub(crate) fn levels_leg_program_marked(
     leg_program_marked(child)
 }
 
-/// Route 2, C2b (default off): a leg whose child is a catalog entry. The
+/// A catalog leg (route 2's C2b; design W's join takes it over the W list): a leg whose child is
+/// a catalog entry. The
 /// child's program id and closing roots (every stack's roots, in stack order)
 /// are not program constants: they are cells of an arena of their own
 /// ([`leg_catalog_arena`]), hashed into the entry's leaf and walked up a hinted
 /// Merkle path to `r1`, the program's one constant
-/// ([`super::route2_catalog::emit_membership`]). The very same cells feed the
+/// ([`super::l1_catalog::emit_membership`]). The very same cells feed the
 /// child's statement head, its roots block and its prepared openings, so the
 /// entry proved a member is the one verified. A leg of this mode is one
 /// program for every child of the same shapes.
@@ -1310,18 +1311,10 @@ fn emit_leg_entry(
         (0..c.depth).map(|_| digest(b, &mut word)).collect();
     let root = match &c.r1 {
         Some(r1) => {
-            super::route2_catalog::emit_membership(
-                b,
-                c.class_tag,
-                id,
-                &roots,
-                &bits,
-                &siblings,
-                r1,
-            );
+            super::l1_catalog::emit_membership(b, c.class_tag, id, &roots, &bits, &siblings, r1);
             None
         }
-        None => Some(super::route2_catalog::emit_membership_root(
+        None => Some(super::l1_catalog::emit_membership_root(
             b,
             c.class_tag,
             id,
@@ -1347,7 +1340,7 @@ pub(crate) fn leg_catalog_words(a: &WlfmArtifacts, depth: usize) -> usize {
 /// and roots, the index's bits low first, the path's siblings leaf level first.
 #[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
 pub(crate) fn leg_catalog_arena(
-    entry: &super::route2_catalog::Entry,
+    entry: &super::l1_catalog::Entry,
     index: usize,
     path: &[[u8; 32]],
 ) -> Vec<LfmWord> {
@@ -1371,8 +1364,8 @@ pub(crate) fn leg_catalog_arena(
 /// BLAKE3's 32-byte prototype; it is not built under `blake2b-320`.
 #[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
 #[cfg(not(feature = "blake2b-320"))]
-pub(crate) fn leg_entry_of(a: &WlfmArtifacts) -> super::route2_catalog::Entry {
-    super::route2_catalog::Entry {
+pub(crate) fn leg_entry_of(a: &WlfmArtifacts) -> super::l1_catalog::Entry {
+    super::l1_catalog::Entry {
         id: a.program_id,
         roots: a
             .stacks

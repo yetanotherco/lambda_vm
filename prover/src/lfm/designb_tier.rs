@@ -1,4 +1,4 @@
-//! ★ Design B change U (feature `tier-key`): levels 2 on bound by level 1's TIER, not derived per
+//! ★ Design B change U (feature `designb-v3`): levels 2 on bound by level 1's TIER, not derived per
 //! block.
 //!
 //! Level 2's program is a function of level 1's shape (its stated chunks, from the canonical
@@ -28,21 +28,16 @@
 
 use multilinear::whir_commit::Commitment;
 
-use super::route2_key::LastShape;
+use super::l1_key::LastShape;
 use super::wire::Reader;
 use super::wlfm::{WlfmArtifacts, WlfmPrep};
 use super::word::LfmWord;
 
-/// Whether the build is under change U: a verifier constant (the `tier-key` feature). Under the
-/// 160-bit suite one card only: two cards and design W are the 128-bit suite's.
-pub(crate) const TIER_KEY: bool = cfg!(feature = "tier-key");
-
-/// Under U, whether the tier chain's last level is evaluated by the host (feature `tier-eval`): its
-/// program derived per block from the tier entry's level below it, its instruction columns
-/// evaluated at the proof's points as today's last level is; the entry's `last` / `last_roots`
-/// then state the level BELOW the last. Off: the last level is host-verified on its closing roots
-/// ([`super::wlfm::WlfmPrep::ClosingHost`]), and the entry states the last level itself.
-pub(crate) const TIER_LAST_EVALUATED: bool = TIER_KEY && cfg!(feature = "tier-eval");
+/// Whether the build is under change U: a verifier constant (the release format, feature
+/// `designb-v3`; under the 160-bit suite (`blake2b-320`) one card only: two cards and design W are
+/// the 128-bit suite's). The tier chain's last level is host-verified on its closing roots
+/// ([`super::wlfm::WlfmPrep::ClosingHost`]), and a tier entry states the last level itself.
+pub(crate) const TIER_KEY: bool = cfg!(feature = "designb-v3");
 
 /// The words level 1's identity is published as (a node's words of `u32` lanes).
 pub(crate) const ID_WORDS: usize = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
@@ -215,8 +210,7 @@ fn last_price(
         rounds,
         vec![[0; std::mem::size_of::<Commitment>()]],
     )?;
-    let body =
-        super::wire::tight_bytes_max(&super::wire::TightShape::of(&a)?, ID_WORDS, None)?.total();
+    let body = super::wire::tight_bytes_max(&super::wire::TightShape::of(&a)?, ID_WORDS)?.total();
     let stacked = a.stacked_shapes(&a.airs())?;
     let polys = stark::multilinear_table::global_layout(&stacked, a.config.format.stack)
         .map_err(|e| format!("the last level's layout: {e:?}"))?
@@ -238,7 +232,7 @@ pub(crate) fn last_recut(
     index: usize,
     rounds: Option<u8>,
 ) -> Option<super::b3l_tables::B3lShape> {
-    if !TIER_KEY || TIER_LAST_EVALUATED {
+    if !TIER_KEY {
         return None;
     }
     recut_from(RECUT_BODY_LINE, lfm, b3l, last, index, rounds)
@@ -300,9 +294,6 @@ impl TierFile {
 
     /// The last level's recut as the rule states it.
     fn recut_words() -> String {
-        if TIER_LAST_EVALUATED {
-            return String::new();
-        }
         format!(
             " | last level recut v1: heads and selects one table each, rounds in \
              2^{RECUT_ROUND_LOG} chunks and one rounded remainder, where its body is bounded at \
@@ -314,7 +305,7 @@ impl TierFile {
     /// with or without the last level's recut: the only difference a rebuild of its last levels
     /// may have ([`super::lean_plan::TierBuilder::rebuild_entry`]). Never a verifier's: it holds
     /// a file to the whole rule.
-    #[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+    #[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
     pub(crate) fn is_rule_or_before_recut(old: &[u8], rule: &[u8]) -> bool {
         let words = Self::recut_words();
         let before = rule
@@ -333,16 +324,11 @@ impl TierFile {
         let tiers = super::wlfm::canon_tiers::rule_digest();
         format!(
             "design B tier chain v1 | stop {stop:?} | last {last:?} | levers {:?} | canon {} | \
-             lean tail {:?} / {:?}{}",
+             lean tail {:?} / {:?}",
             last.levers(),
             tiers.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             super::levels::level_lean_tail(1),
             super::levels::level_lean_tail(2),
-            if TIER_LAST_EVALUATED {
-                " | last level evaluated (entries state the level below it)"
-            } else {
-                ""
-            },
         )
         .into_bytes()
     }
@@ -789,7 +775,7 @@ mod tests {
     }
 
     /// The shards of a rebuild merge to a file of the old file's keys, every one and no other.
-    #[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+    #[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
     #[test]
     fn a_rebuild_merges_to_the_old_files_keys() {
         let file = |e: Vec<TierEntry>| TierFile::new(b"r".to_vec(), e).unwrap().to_bytes();
@@ -836,8 +822,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A two-level entry under `tier-eval` (its last level stands on level 1: no level below
-    /// stated, no roots) reads back as written; its level count must match its identities.
+    /// A two-level entry with no level below its last stated and no roots reads back as written; its level count must match its identities.
     #[test]
     fn a_two_level_entry_round_trips() {
         let two = TierEntry {
@@ -959,7 +944,7 @@ mod tests {
     /// program's columns and its proof, and one card's last level, which reaches the same check but
     /// cannot be prepared from counts alone.
     #[test]
-    #[cfg(all(feature = "tier-key", not(feature = "tier-eval")))]
+    #[cfg(feature = "designb-v3")]
     fn compression_one_refuses_several_chains_before_it_proves() {
         use crate::lfm::last_level::ProofCompression;
         use crate::lfm::levels::{ChainKind, build_level_shape};
@@ -1162,7 +1147,7 @@ mod tests {
         // A rebuild of the last levels reads a file of this rule or of the rule before the recut
         // (a one-card and a range file's), and of no other compression or leaf count.
         // Not under blake2b-320: that build has no tier file tools.
-        #[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
         {
             let range = |c: ProofCompression, n| TierFile::range_rule(c.stop(), c.last(), n);
             let of_two = String::from_utf8(range(c4, 2)).unwrap();
@@ -1182,7 +1167,7 @@ mod tests {
             format!("in 2^{RECUT_ROUND_LOG} chunks"),
             format!("bounded at {RECUT_BODY_LINE} bytes"),
         ] {
-            assert_eq!(rule.contains(&word), !TIER_LAST_EVALUATED, "{rule}");
+            assert!(rule.contains(&word), "{rule}");
         }
         let e = f4.check_rule(c3.stop(), c3.last()).unwrap_err();
         assert!(e.contains("another chain rule"), "{e}");

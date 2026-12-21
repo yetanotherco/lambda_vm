@@ -488,8 +488,7 @@ fn chip_cut(chip: Option<usize>, cut: u32, cuts: &ChipCuts) -> u32 {
 }
 
 // The narrow-chips knob is a prover's choice read from the environment, so it
-// lives outside the format's functions, which read no environment
-// (`the_wlfm_format_reads_no_environment`). This module does read prover-side
+// lives outside the format's functions, which read no environment. This module does read prover-side
 // scheduling knobs (`narrow_store` and the others near the end of the file).
 pub use super::wlfm_knobs::{
     CHIP_RECORDS_ENV, LEAN_BESIDE_ENV, NARROW_CHIPS_ENV, chip_records, lean_beside, narrow_chips,
@@ -1262,6 +1261,13 @@ pub(crate) fn closing_artifacts_from_shape(
     if !levers.prep.is_closing() {
         return Err("a stated level shape is a closing level's".into());
     }
+    // The AIRs below are the set without `LFM_LANES`' witness-multiplicity gates, so artifacts
+    // that said `witness_mult` would name a level these AIRs do not check. No chain kind sets the
+    // lever on a closing level (`levels::level1_witness_mult`: statement-bound, evaluated levels
+    // only); refused here so that stays true.
+    if levers.witness_mult {
+        return Err("a stated closing level takes no witness multiplicities".into());
+    }
     if !stated_heights_within_format(&lfm_chunks, &b3l) {
         return Err("a stated table is taller than the format's cut".into());
     }
@@ -1283,7 +1289,7 @@ pub(crate) fn closing_artifacts_from_shape(
         return Err("a stated lean chunk is not a power of two".into());
     }
     let tables = lfm_chunks.iter().map(Vec::len).sum::<usize>() + lean_rows.count();
-    if tables > super::route2_key::MAX_STATED_TABLES {
+    if tables > super::l1_key::MAX_STATED_TABLES {
         return Err(format!("the stated level has {tables} tables"));
     }
     let lfm = whir_lfm_airs(&air_options());
@@ -1936,8 +1942,7 @@ fn commit_under(
             .map(WlfmPrepared::held)
             .collect());
     }
-    // ⛔ THE CARD, as `program_census::build_artifacts_counted` holds it for a
-    // STARK build: the prepared commits run on the device, so concurrent
+    // ⛔ THE CARD: the prepared commits run on the device, so concurrent
     // siblings serialize them. Inert unless a driver armed it. Taken once,
     // here, for every stack's commit.
     let _card = super::device_permit::hold_labeled("build_artifacts");
@@ -2500,29 +2505,6 @@ impl WlfmPrebuild {
     pub(crate) fn with_frontier(mut self) -> Result<Self, String> {
         self.artifacts = self.artifacts.with_frontier()?;
         Ok(self)
-    }
-
-    /// Share the resident columns, packs and retired tree tops between proofs.
-    /// Device allocation and revival still use the current card budget.
-    pub(super) fn copy_closing_prebuild(&self) -> Self {
-        assert_eq!(self.artifacts.prep, WlfmPrep::Closing);
-        Self {
-            artifacts: self.artifacts.clone(),
-            prove_layouts: self.prove_layouts.clone(),
-            stacks: self.stacks.clone(),
-            secs: 0.0,
-            split: [0.0; 3],
-            chip_prefixes: self.chip_prefixes.clone(),
-            chip_prefix_secs: 0.0,
-        }
-    }
-
-    /// Let copies of this host preparation reuse roots and tree tops after a
-    /// successful retired commit. Each opening still revives on its own card.
-    pub(super) fn share_retired_closing_stacks(&mut self) {
-        for stack in self.stacks.iter_mut().flatten() {
-            stack.retired = Some(std::sync::Arc::default());
-        }
     }
 
     /// The artifacts as prepared: every field but the prepared stacks' views
@@ -4744,45 +4726,6 @@ pub(crate) fn prove_wlfm_traces_observed(
         .ok_or_else(|| "a whole W-LFM prove returned no proof".into())
 }
 
-/// The assembler's split prove: the proof, and whether the observer saw an
-/// assembled proof that the check then refused (the check runs beside the
-/// observer's consumers, speculatively). Under `restream` the proof returned
-/// is the repaired one (the peer's groups opened here), the pieces the
-/// observer saw are not it, and the caller must discard what it built from
-/// them (or fail the attempt) before anything is written.
-pub(crate) struct SplitProved {
-    pub proof: WlfmProof,
-    pub restream: bool,
-}
-
-/// [`prove_wlfm_traces_observed`] with the level's groups split between this
-/// process and its peer ([`GroupExchange`]): `None` when this process only
-/// contributes its groups and the peer assembles the proof. The assembled
-/// proof is the one-process prove's byte for byte, and `on_group` sees the
-/// same groups in the same order (a closing level's closing opening last),
-/// once every group is in.
-pub(crate) fn prove_wlfm_traces_split(
-    build: &WlfmBuild,
-    filled: LfmFilled,
-    exchange: &mut dyn GroupExchange,
-    on_group: WlfmObserver<'_>,
-) -> Result<Option<SplitProved>, String> {
-    if build.released {
-        return Err("a build whose prover half was let go proves no more".into());
-    }
-    let stacks = &build.stacks;
-    Ok(prove_traces_under(
-        build,
-        stacks,
-        filled,
-        true,
-        WlfmProving::Streamed,
-        on_group,
-        Some(exchange),
-    )?
-    .map(|(proof, restream)| SplitProved { proof, restream }))
-}
-
 /// One process's side of a W-LFM level whose groups two processes prove
 /// (route 2's pair, stage 2: level 1 on both cards; the 160-bit branch's
 /// final join split, D-160-JOIN-SPLIT, is the same machinery). Each process
@@ -4801,15 +4744,6 @@ pub(crate) fn prove_wlfm_traces_split(
 pub(crate) trait GroupExchange: Send {
     /// This process's groups of the level's `groups`, ascending, each once.
     fn own(&self, groups: usize) -> Vec<usize>;
-    /// The worker's groups, when an end learns them from the level both
-    /// processes built ([`split_worker_groups`]) rather than holding its own.
-    fn assign(&mut self, _worker: &[usize]) {}
-    /// The coordinator's decision, at its level's prove, to split it with
-    /// `worker` (empty: the level does not split): true only when the peer is
-    /// ready now; otherwise the coordinator proves the level alone, at once.
-    fn go(&mut self, worker: &[usize]) -> bool {
-        !worker.is_empty()
-    }
     /// Whether this process assembles the proof (the coordinator); the other
     /// process sends its opened groups and proves nothing more.
     fn assembles(&self) -> bool;
@@ -4847,52 +4781,6 @@ pub(crate) trait GroupExchange: Send {
 }
 
 pub(crate) use stark::multilinear_block::replica::{Committed, GroupParts, SealedPlan};
-
-/// Price the trace groups in microseconds using Box B's warm RTX 5090 samples.
-/// Commit used 86 µs per million stacked cells and 5.57 ms per table.
-/// Opening used 788 µs per million full-width cells and 59 ms per group.
-/// The coordinator's closing fork runs after the trace group assignment.
-fn pair_group_prices(artifacts: &WlfmArtifacts) -> Vec<u64> {
-    let shapes = artifacts.shapes(&artifacts.airs());
-    let Ok(stacked) = stacked_shapes(artifacts.prep, &shapes, &artifacts.counts) else {
-        return level_group_prices(artifacts);
-    };
-    artifacts
-        .groups()
-        .iter()
-        .map(|group| {
-            let cells = |shapes: &[(usize, usize)]| -> u64 {
-                group
-                    .iter()
-                    .map(|&table| {
-                        let (width, num_vars) = shapes[table];
-                        (width as u64) << num_vars
-                    })
-                    .sum()
-            };
-            let commit = 86 * cells(&stacked) / 1_000_000 + 5_570 * group.len() as u64;
-            let open = 788 * cells(&shapes) / 1_000_000 + 59_000;
-            commit + open
-        })
-        .collect()
-}
-
-/// Both processes derive the worker's groups by assigning the groups with
-/// the highest estimated commit and open costs first. An empty side leaves
-/// the whole level with the coordinator.
-pub(crate) fn split_worker_groups(artifacts: &WlfmArtifacts) -> Vec<usize> {
-    let prices = pair_group_prices(artifacts);
-    let worker: Vec<usize> = stark::phase_b_split::assign_cards(&prices, &[])
-        .iter()
-        .enumerate()
-        .filter(|&(_, &card)| card == 1)
-        .map(|(g, _)| g)
-        .collect();
-    if worker.is_empty() || worker.len() == prices.len() {
-        return Vec::new();
-    }
-    worker
-}
 
 /// One opened group as the exchange carries it: its canonical index, its
 /// parts and its per-column claims (what a closing level's closing opening
@@ -4948,7 +4836,7 @@ struct SplitStamps {
     phase_a: f64,
     phase_b: f64,
     groups: Vec<multilinear_block::GroupStamps>,
-    /// The observer saw an assembled proof the check refused ([`SplitProved`]).
+    /// The observer saw an assembled proof the check refused (set in [`prove_split`]).
     restream: bool,
 }
 

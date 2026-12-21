@@ -14,12 +14,13 @@
 //! per instance), so the field value of each word is the integer one, as the flat evaluator's.
 
 #[cfg(test)]
+use super::super::piece_sums;
+#[cfg(test)]
 use super::super::verify::Facts;
 use super::super::verify::{Prog, covers, prog};
-use super::super::{
-    Item, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip, piece_sums,
-};
+use super::super::{Item, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip};
 use super::*;
+#[cfg(test)]
 use crate::lfm::builder::WordMap;
 use crate::lfm::designb_host::RomMap;
 use crate::lfm::designb_host::verify::FactsMap;
@@ -1442,9 +1443,11 @@ pub(crate) fn v2_of(
 
 /// The harness's phase clocks of [`eval_v2`] (ns, summed over chips): the flat entries, the
 /// keys and body pieces, the inner sums, the instances.
+#[cfg(test)]
 pub(crate) static PHASE_NS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+#[cfg(test)]
 fn phase(i: usize, t0: Instant) {
     PHASE_NS[i].fetch_add(
         t0.elapsed().as_nanos() as u64,
@@ -1454,7 +1457,9 @@ fn phase(i: usize, t0: Instant) {
 
 /// Chip `c`'s columns at `r` over `pages` (placed in one table of `2^r.len()` rows): the
 /// entries' pages by the flat evaluator, the units' by their inner sums (each computed once per
-/// record and piece, at this point).
+/// record and piece, at this point). Page order version 2's units: the tests' and the gate
+/// harness's (the release evaluates layout v3's items).
+#[cfg(test)]
 pub(crate) fn eval_v2(
     v: &V2,
     rom: &RomMap,

@@ -1,4 +1,5 @@
-//! Layout v3, one-card file version 23: a K / C group's CLOSED items, read from its release macro
+//! Layout v3 (one-card file version 44, design W's 45; 23 is retired and refused by name): a K / C
+//! group's CLOSED items, read from its release macro
 //! record (design B M1 step 1). A record's items (leaves per repeat, repeats) are made the first
 //! time a group takes it, once a process ([`ClosedLib::get`]), from the record alone, never from a
 //! block's values: the top level of desc1t's greedy

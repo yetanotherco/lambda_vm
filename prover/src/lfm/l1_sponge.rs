@@ -29,11 +29,8 @@
 //! byte-reversed, as the replay's squeeze needs. [`super::transcript_replay::TranscriptReplay`]
 //! takes a bounded tail through `append_bounded_halves`; its squeeze and state read call
 //! [`bounded_hash_inner`] (a two-length tail: [`two_case_hash_inner`]).
-#![allow(
-    dead_code,
-    reason = "route-2 PoC: items kept for the staged pieces and their tests"
-)]
 
+#![cfg_attr(feature = "blake2b-320", allow(dead_code))]
 use crypto::hash::blake3::BLAKE3_IV;
 use crypto::hash::blake3::chain::{self, BLOCK_LEN};
 
@@ -353,6 +350,7 @@ impl TwoCaseMutation {
     }
 
     /// Whether the transcript drops the canonical-zero rule.
+    #[cfg(test)]
     pub(crate) fn drops_dead_zero(self) -> bool {
         matches!(self, Self::NoDeadZero | Self::ShortReadsTailNoDeadZero)
     }
@@ -543,31 +541,21 @@ pub(crate) enum CursorMutation {
     AssumeStarted,
     /// A seeded sponge that has not compressed a block: its first compression from the IV with
     /// `CHUNK_START`, the seed's chaining value unread.
+    #[allow(dead_code)]
     SeedWithStartFlag,
     /// A seeded sponge without the zero assert on the pending halves at and past the cursor.
+    #[allow(dead_code)]
     NoPendingZero,
     /// A seeded sponge without `Σ s_c = 1`: a cursor outside the set executes with every
     /// indicator zero.
+    #[allow(dead_code)]
     NoCursorSum,
-}
-
-/// The front seed's cells (route 2, D-ROUTE2-FRONT-S ruling B): the transcript's state after the
-/// block statement, as the descriptor's FRONT record holds it
-/// ([`super::route2_front::FrontSeed`]): the chaining value as eight `u32` lanes, the pending block
-/// as sixteen halves and the cursor in halves. The caller binds every cell (the descriptor digest).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SeedCells {
-    pub cv: [Felt; 8],
-    pub pending: [Felt; HALVES_PER_BLOCK],
-    pub cursor: Felt,
 }
 
 /// The front seed's cells of the build's sponge: [`SeedCells`] (BLAKE3), [`B2SeedCells`] under
 /// `blake2b-320`.
 #[cfg(feature = "blake2b-320")]
 pub(crate) type FrontSeedCells = B2SeedCells;
-#[cfg(not(feature = "blake2b-320"))]
-pub(crate) type FrontSeedCells = SeedCells;
 
 /// One BLAKE3 segment absorbed as a sequence of pieces, each present or not by a cell, at a
 /// cursor that is therefore a runtime value (route 2, B2c; D-ROUTE2-T2-astra "carry CV/pending
@@ -619,68 +607,6 @@ impl CursorSponge {
             started: Flag::Const(false),
             pending: [zero; HALVES_PER_BLOCK],
             cursor: vec![(0, one)],
-            mutation,
-        }
-    }
-
-    /// The segment resumed from the front seed `seed`: a block has been compressed (`started`
-    /// constant true, so no `CHUNK_START` follows); the cursor one-hot is derived from the one
-    /// cursor cell over [`super::route2_front::FRONT_CURSORS`] (`2, 4, ..., 16`) with its sum
-    /// asserted one, so a cursor outside the set has no execution; every pending half at or past
-    /// the cursor is asserted zero (`pending[j]·Σ_{c ≤ j} [cursor = c] = 0`).
-    ///
-    /// No range check is added: every seed lane a compression reads is recomposed from
-    /// range-checked bytes or limbs by the lean chip's head (the cv as `h`, a live pending half as
-    /// a message lane whose merged value is the half itself), and the caller's descriptor digest
-    /// binds each cell to the native value.
-    pub(crate) fn seeded(b: &mut LfmBuilder, seed: &SeedCells) -> Self {
-        Self::seeded_with_mutation(b, seed, CursorMutation::Honest)
-    }
-
-    pub(crate) fn seeded_with_mutation(
-        b: &mut LfmBuilder,
-        seed: &SeedCells,
-        mutation: CursorMutation,
-    ) -> Self {
-        let cursors = super::route2_front::FRONT_CURSORS;
-        assert!(
-            cursors.iter().all(|&c| (1..=HALVES_PER_BLOCK).contains(&c)),
-            "a seed's cursor lies in 1..=16 halves: 0 would finalize an empty block"
-        );
-        let zero = b.felt_const(FE::zero());
-        // The sum is asserted whatever the set's size (a single position's rotation never reads
-        // its indicator, so the sum is then all that ties the cell to it).
-        let sum_rule = if mutation == CursorMutation::NoCursorSum {
-            Mutation::NoLengthSum
-        } else {
-            Mutation::Honest
-        };
-        let sel = length_one_hot(b, seed.cursor, &cursors, sum_rule);
-        if mutation != CursorMutation::NoPendingZero {
-            for (j, &half) in seed.pending.iter().enumerate() {
-                let at_or_past: Vec<usize> =
-                    (0..cursors.len()).filter(|&i| cursors[i] <= j).collect();
-                if at_or_past.is_empty() {
-                    continue;
-                }
-                let dead = group_sum(b, &sel, &at_or_past);
-                let junk = b.mul(half, dead);
-                b.assert_eq(junk, zero);
-            }
-        }
-        let cv = core::array::from_fn(|w| {
-            b.pack_word([
-                seed.cv[4 * w],
-                seed.cv[4 * w + 1],
-                seed.cv[4 * w + 2],
-                seed.cv[4 * w + 3],
-            ])
-        });
-        CursorSponge {
-            cv,
-            started: Flag::Const(mutation != CursorMutation::SeedWithStartFlag),
-            pending: seed.pending,
-            cursor: cursors.iter().copied().zip(sel).collect(),
             mutation,
         }
     }

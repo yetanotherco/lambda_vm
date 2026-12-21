@@ -125,7 +125,7 @@ pub(crate) struct Derived {
 }
 
 /// A K / C key's record (section (c)): what this build's K / C body emits for any group of that
-/// key, made at release ([`collect_record`]).
+/// key, made at release ([`KcRecord::derive`], gathered by [`collect_finish`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KcRecord {
     /// The structural stream digest (`DBSTREAM02`), the address count and the bus outputs (own
@@ -215,7 +215,9 @@ impl KcRecord {
 
     /// A record from its bytes; `None` unless they are one canonical record (slots in range and
     /// strictly increasing, each 0 among the literal lanes, byte places and indices below 8, a
-    /// component below 4, nothing after).
+    /// component below 4, nothing after) whose lanes are field elements for every plan value: each
+    /// literal lane's constant below the modulus, and no derived lane able to reach it
+    /// ([`Self::check_no_wrap`], which the generation asks too).
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Rd { b: bytes, at: 0 };
         let stream = r.d32("").ok()?;
@@ -284,13 +286,15 @@ impl KcRecord {
                 aff,
             });
         }
-        (r.at == bytes.len()).then_some(Self {
+        let rec = Self {
             stream,
             addrs,
             outputs,
             consts,
             derived,
-        })
+        };
+        let canonical = rec.consts.iter().all(|&c| u128::from(c) < P);
+        (r.at == bytes.len() && canonical && rec.check_no_wrap().is_ok()).then_some(rec)
     }
 }
 
@@ -1010,25 +1014,46 @@ pub(crate) fn gate_walk(add: impl FnOnce(&mut GateWalks)) {
 }
 
 impl GateWalks {
-    /// How many of the bundle's `templates` (digest, label) some full-emission walk cross-checked,
-    /// and by name the ones it never did: for those the release rests on their recording alone.
-    pub(crate) fn templates_checked(&self, templates: &[([u8; 32], String)]) -> Vec<String> {
+    /// How many of the bundle's `templates` (digest, label, whether it holds leaves) some
+    /// full-emission walk cross-checked, and by name the ones it never did. A template with
+    /// leaves that no walk stamped fails the gate: a verifier would give its calls leaves that
+    /// nothing here compared with their body's. One without leaves is never stamped (its calls
+    /// run the body), so it is named and fails nothing.
+    pub(crate) fn templates_checked(
+        &self,
+        templates: &[([u8; 32], String, bool)],
+    ) -> Result<Vec<String>, String> {
         let never: Vec<_> = templates
             .iter()
-            .filter(|(d, _)| !self.stamped.contains_key(d))
+            .filter(|(d, _, _)| !self.stamped.contains_key(d))
             .collect();
+        let unchecked = never.iter().filter(|(_, _, leaves)| *leaves).count();
         let mut lines = vec![format!(
             "KC RELEASE GATE: {} of {} piece templates stamped at least once under the full \
-             emission ({} calls), {} never",
+             emission ({} calls), {} never ({} of them without leaves)",
             templates.len() - never.len(),
             templates.len(),
             self.stamped.values().sum::<u64>(),
-            never.len()
+            never.len(),
+            never.len() - unchecked
         )];
-        lines.extend(never.iter().map(|(d, label)| {
-            format!("KC RELEASE GATE: never stamped: {label} {}", &hex(d)[..16])
+        lines.extend(never.iter().map(|(d, label, leaves)| {
+            format!(
+                "KC RELEASE GATE: never stamped{}: {label} {}",
+                if *leaves { ", with leaves" } else { "" },
+                &hex(d)[..16]
+            )
         }));
-        lines
+        if unchecked > 0 {
+            return Err(format!(
+                "{}\nKC RELEASE GATE: FAIL: {unchecked} of {} piece templates hold leaves that no \
+                 proof here stamped under the full emission: add proofs that call them, or make \
+                 the bundle without them",
+                lines.join("\n"),
+                templates.len()
+            ));
+        }
+        Ok(lines)
     }
 
     /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
@@ -1613,6 +1638,33 @@ mod tests {
         assert!(r.check_no_wrap().unwrap_err().contains("can reach p"));
     }
 
+    /// A record whose lanes could leave the field is refused when the bundle is read, not only
+    /// when it is made: a literal lane's constant at the modulus, and a derived lane that can
+    /// reach it.
+    #[test]
+    fn kc_record_decode_refuses_lanes_that_leave_the_field() {
+        let rec = sample_record();
+        assert_eq!(KcRecord::decode(&rec.encode()), Some(rec.clone()));
+        let plain = (0..rec.consts.len())
+            .find(|&i| rec.derived.iter().all(|d| d.slot as usize != i))
+            .expect("a lane with no derived part");
+        let mut r = rec.clone();
+        r.consts[plain] = (P - 1) as u64;
+        assert_eq!(KcRecord::decode(&r.encode()), Some(r.clone()));
+        r.consts[plain] = P as u64;
+        assert_eq!(KcRecord::decode(&r.encode()), None, "a constant at p");
+        let mut r = rec.clone();
+        r.derived[0].k = (P - 1 - 0xff - 0xff00 - (0xff << 32)) as u64;
+        assert_eq!(KcRecord::decode(&r.encode()), Some(r.clone()), "at p - 1");
+        r.derived[0].k += 1;
+        assert!(r.check_no_wrap().is_err());
+        assert_eq!(
+            KcRecord::decode(&r.encode()),
+            None,
+            "a lane that can reach p"
+        );
+    }
+
     /// Review R-KCREPLAY-RO F1's generation gate: the record the written bundle parses to must
     /// reproduce its key's stored group (structure and lanes), else the generation is refused.
     #[test]
@@ -1704,18 +1756,34 @@ mod tests {
     }
 
     /// The release gate counts the templates a full emission cross-checked and names the others.
+    /// One that holds leaves and was never stamped fails it; one without leaves does not.
     #[test]
-    fn the_gate_names_the_templates_it_never_stamped() {
+    fn the_gate_fails_on_a_template_with_leaves_it_never_stamped() {
         use super::GateWalks;
-        let all = [([1u8; 32], "one".to_string()), ([2u8; 32], "two".into())];
+        let t = |d: u8, label: &str, leaves: bool| ([d; 32], label.to_string(), leaves);
+        let all = [t(1, "one", true), t(2, "two", false)];
         let mut w = GateWalks::default();
         w.stamped.insert([1; 32], 3);
-        let lines = w.templates_checked(&all);
+        // The one never stamped holds no leaves: named, and the gate goes on.
+        let lines = w
+            .templates_checked(&all)
+            .expect("only a leafless one is left");
         assert!(lines[0].contains("1 of 2 piece templates") && lines[0].contains("(3 calls), 1"));
         assert_eq!(lines.len(), 2);
         assert!(lines[1].ends_with("never stamped: two 0202020202020202"));
+        // The same one with leaves: the gate fails, and still names it.
+        let with_leaves = [t(1, "one", true), t(2, "two", true)];
+        let why = w.templates_checked(&with_leaves).unwrap_err();
+        assert!(
+            why.contains("never stamped, with leaves: two 0202020202020202")
+                && why.contains("FAIL: 1 of 2 piece templates hold leaves"),
+            "{why}"
+        );
+        // Nothing stamped at all (a gate whose walks called no piece): every template with leaves.
+        let why = GateWalks::default().templates_checked(&all).unwrap_err();
+        assert!(why.contains("FAIL: 1 of 2"), "{why}");
         w.stamped.insert([2; 32], 1);
-        assert_eq!(w.templates_checked(&all).len(), 1);
+        assert_eq!(w.templates_checked(&with_leaves).map(|l| l.len()), Ok(1));
     }
 
     /// Review R-KCREPLAY-RO F1: the bundle's source digest is this build's chain-code stamp, whose
@@ -1758,7 +1826,7 @@ mod tests {
     #[test]
     fn kc_bundle_is_bound_to_the_chain_code() {
         use crate::chain_code::{chain_crates, chain_digest, chain_files, read_all};
-        assert_eq!(KC_SOURCE_DIGEST, super::super::route2_key::chain_code());
+        assert_eq!(KC_SOURCE_DIGEST, super::super::l1_key::chain_code());
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let ws = manifest.parent().unwrap().to_path_buf();
         let crates = chain_crates(&manifest, &[ws.join("bin/cli")]).unwrap();

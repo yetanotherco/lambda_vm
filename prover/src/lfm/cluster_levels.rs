@@ -2,7 +2,9 @@
 //! level-1 program. Level 2 verifies the leaves and closes the block bus.
 //!
 //! The verifier derives the leaves and join from the ELF, block statement
-//! and canonical leaf map. Only the coordinator's shipment check can opt in
+//! and canonical leaf map; under design B (`designb-v3`, the cli's default) each leaf's level 1
+//! comes from the release ROM of bodies and the levels above from the pinned tier files (see
+//! [`super::levels`]). Only the coordinator's shipment check can opt in
 //! to committing the levels' prepared stacks on the card. Its only proof
 //! check is the last level. The soundness ledger's per-proof convention applies to each proof;
 //! the optional union bound over the chain counts M + 2 proofs.
@@ -1020,9 +1022,9 @@ fn range_leaf_from_keyed(
         tables,
         points,
     )?;
-    // Diagnostic (`DBV_CROSS=1`), as level 1's on one card: the digested columns against the
-    // leaf's whole paged program.
-    if std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") {
+    // The gates' full check ([`super::designb_host::full_check`]), as level 1's on one card: the
+    // digested columns against the leaf's whole paged program.
+    if super::designb_host::full_check() {
         let whole = paged_leaf_level(plan, leaf, cluster_bounds(plan)?.leaves[leaf])?;
         let name = format!("range leaf {leaf}");
         levels::cross_check_tables(&name, &whole.build.artifacts, tables, points, &values)?;
@@ -1295,7 +1297,7 @@ pub(crate) fn prove_closed_leaf(
     )
 }
 
-/// Each leaf's group points in leaf order: what a 0x85 range file carries
+/// Each leaf's group points in leaf order: what a range file carries
 /// (`last_level::CLUSTER_COMPRESSION_FILE_VERSION`). Empty for stacked leaves.
 pub(crate) type LeafPoints = Vec<Vec<Vec<crate::tables::types::FEE>>>;
 
@@ -1342,7 +1344,7 @@ impl JoinFormat {
     }
 }
 
-/// A 0x85 file's plan, its leaf map's bounds and its leaves' point sets,
+/// A range file's plan, its leaf map's bounds and its leaves' point sets,
 /// as `check_range_compression` reads them (tests: the leaves in pieces
 /// against their whole builds).
 #[cfg(all(test, feature = "test-security"))]
@@ -1378,11 +1380,11 @@ fn range_file_leaves(
     (plan, bounds, points)
 }
 
-/// A test's edit of a 0x85 file's point sets ([`range_file_with_edited_points`]).
+/// A test's edit of a range file's point sets ([`range_file_with_edited_points`]).
 #[cfg(test)]
 type PointsEdit = Box<dyn Fn(&mut LeafPoints)>;
 
-/// A 0x85 file's leaf map, point sets and final body, after checking that it
+/// A range file's leaf map, point sets and final body, after checking that it
 /// verifies under `level`; then each point set in `sets`, one coordinate
 /// changed, verified again: the refusals in order.
 #[cfg(test)]
@@ -1408,7 +1410,7 @@ fn range_file_with_a_changed_point(
     (leaves, points.len(), refusals)
 }
 
-/// A 0x85 file's leaf count and point sets, after checking that it verifies
+/// A range file's leaf count and point sets, after checking that it verifies
 /// under `level`; then the file with each of `edits` applied to its point
 /// sets (its map and final body kept), verified again: the verdicts in order.
 #[cfg(test)]
@@ -1740,7 +1742,7 @@ fn beside_the_prove<T: Send>(work: impl FnOnce() -> Result<T, String> + Send) ->
 #[cfg(feature = "parallel")]
 const CLAIMS_LANE_THREADS: usize = 4;
 
-/// Test only: the 0x85 range file of `leaves` under `plan` and `map`, their
+/// Test only: the range file of `leaves` under `plan` and `map`, their
 /// join proved at `compression`'s format, then its wrap, as the range
 /// reference ships it.
 #[cfg(all(test, feature = "test-security"))]
@@ -2099,7 +2101,7 @@ fn check_range_compression(
         // ★ Design B change U on two cards: the leaves and the join derived as above (the join's
         // identity its own), the levels above the join looked up by the JOIN's tier in the
         // release's range tier file ([`super::designb_tier::TierFile::range_rule`]), the last
-        // level rebuilt from its entry (or, under `tier-eval`, derived from it).
+        // level rebuilt from its entry.
         if super::designb_tier::TIER_KEY {
             let leaves = map.num_leaves();
             let join_child =
@@ -2124,29 +2126,9 @@ fn check_range_compression(
                 });
                 return Ok(());
             }
-            // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the
-            // expected leaf-0 or join identity with one bit flipped (the mutation test of the
-            // identity words' binding: an honest range proof must then be refused).
-            #[cfg(feature = "r2-fault")]
-            let fault = super::route2_open::r2_fault_word();
-            #[cfg(not(feature = "r2-fault"))]
-            let fault: Option<String> = None;
-            let flipped = |what: &str, id: &Commitment| -> Commitment {
-                let mut id = *id;
-                if fault.as_deref() == Some(what) {
-                    id[0] ^= 1;
-                    eprintln!("R2FAULT {what}: the verifier expects a flipped identity");
-                }
-                id
-            };
             // The join publishes each leaf's identity after the leaves' digests.
-            for (k, child) in children.iter().enumerate() {
-                let id = if k == 0 {
-                    flipped("range-leaf-id-flip", &child.artifacts.program_id)
-                } else {
-                    child.artifacts.program_id
-                };
-                digests.extend(super::designb_tier::id_words(&id));
+            for child in children.iter() {
+                digests.extend(super::designb_tier::id_words(&child.artifacts.program_id));
             }
             let final_artifacts = if artifacts.prep == WlfmPrep::Digested {
                 if points.len() != leaves + 1 {
@@ -2157,22 +2139,16 @@ fn check_range_compression(
                 }
                 let expanded = expand_group_points(&artifacts, &points[leaves])?;
                 digests.extend(derive_digest_words(&artifacts, &expanded)?);
-                digests.extend(super::designb_tier::id_words(&flipped(
-                    "range-join-id-flip",
-                    &artifacts.program_id,
-                )));
+                digests.extend(super::designb_tier::id_words(&artifacts.program_id));
                 drop(artifacts);
                 lap.stamp("range check join digest");
                 let file = super::designb_tier::required_range_tiers()?;
                 let last_artifacts = levels::tier_upper_last(
-                    &plan,
                     &join_child,
                     levels::TierBase {
                         file,
                         rule: super::designb_tier::TierFile::range_rule(stop, last, leaves),
-                        greedy_lean_tail: false,
                     },
-                    stop,
                     last,
                 )?;
                 lap.stamp("range tier lookup");
@@ -2199,7 +2175,7 @@ fn check_range_compression(
             return Ok(());
         }
         if tier_build.is_some() {
-            return Err("a range tier build needs design B change U (feature tier-key)".into());
+            return Err("a range tier build needs design B change U (feature designb-v3)".into());
         }
         let mut remaining = points[map.num_leaves()..].iter();
         for index in 2..=levels::MAX_LEVELS {
@@ -2446,7 +2422,6 @@ fn prove_filled_join(
                 t0,
                 opts,
                 None,
-                false,
                 false,
             )
         });
@@ -3064,7 +3039,7 @@ enum FileCheck<'a> {
 /// What a range tier build ([`FileCheck::TierBuild`]) writes.
 pub(crate) struct RangeTierBuilt {
     /// The join's tier: the range tier file's key.
-    pub(crate) tier: super::route2_key::LastShape,
+    pub(crate) tier: super::l1_key::LastShape,
     pub(crate) leaves: usize,
     /// The chain above the join, when built.
     pub(crate) entry: Option<super::designb_tier::TierEntry>,
@@ -3115,7 +3090,7 @@ pub(crate) struct RangeJoinShape {
     pub(crate) leaf_tier_rows: Vec<u64>,
     /// The join's tier (the range tier file's key) under the process's range tier file: natural
     /// when `LAMBDA_DESIGNB_RANGE_TIERS` is unset, else the covered one (padded) or a refusal.
-    pub(crate) tier: super::route2_key::LastShape,
+    pub(crate) tier: super::l1_key::LastShape,
     /// The join program's rows by chip (a ceiling's input).
     pub(crate) rows: [usize; super::compiler::NUM_CHIPS],
 }
@@ -3223,7 +3198,7 @@ pub(crate) fn range_join_ceiling(
     key: &super::verifier_key::VerifierKey,
 ) -> Result<
     (
-        super::route2_key::LastShape,
+        super::l1_key::LastShape,
         Option<super::designb_tier::TierEntry>,
     ),
     String,
@@ -3406,8 +3381,8 @@ pub struct UncheckedClusterFile<'elf> {
     proved_at: Instant,
 }
 
-/// The published file a shipment's check reads: a 0x85 range file under
-/// `map`, or with no map (one range) a version-9 file.
+/// The published file a shipment's check reads: a range file under
+/// `map`, or with no map (one range) a one-card file.
 struct ShipmentCheck {
     map: Option<LeafMap>,
     compression: ProofCompression,
@@ -3542,7 +3517,7 @@ fn shipment_key(
     key.map_or(super::verifier_key::KeyMode::Host, |key| key.read_mode())
 }
 
-/// The coordinator's check of a 0x85 range file: the public verifier's
+/// The coordinator's check of a range file: the public verifier's
 /// derivation on the host, under the coordinator's map, which the file must
 /// carry.
 pub(crate) fn check_range_shipment(
@@ -3651,14 +3626,8 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             &format,
             options,
             compression,
-            super::levels::FixedRequest::Off,
         )
-        .and_then(|(outcome, clock, cycles)| match outcome {
-            cluster_tcp::RangeOutcome::Levels(levels) => Ok((*levels, clock, cycles)),
-            cluster_tcp::RangeOutcome::Fixed(_) => Err(crate::Error::Prover(
-                "a range attempt took the fixed chain unasked".into(),
-            )),
-        })
+        .map(|(cluster_tcp::RangeOutcome::Levels(levels), clock, cycles)| (*levels, clock, cycles))
     };
     let ((statement, map, proof, points, join_level, plan), clock, cycles) =
         match retry_disconnected(resident, run) {
@@ -3715,44 +3684,6 @@ pub(crate) fn prove_cluster_attempt<'elf>(
         clock,
         cycles,
     )
-}
-
-/// Route 2 pair, piece 5: one pair attempt on the fixed chain (`fixed`, not off): the published
-/// fixed file's bytes (outer version 8), the attempt's clock and the guest's cycles. No local
-/// fallback and no retry yet (piece 6).
-pub(crate) fn prove_cluster_fixed_attempt(
-    guest: ClusterGuest<'_>,
-    input: &[u8],
-    options: &BlockOptions,
-    topology: &Topology,
-    compression: ProofCompression,
-    fixed: super::levels::FixedRequest,
-) -> Result<(Vec<u8>, Clock, u64), String> {
-    if fixed == super::levels::FixedRequest::Off {
-        return Err("a fixed pair attempt without the fixed request".into());
-    }
-    let format = crate::block_whir::BlockFormat::DEFAULT;
-    #[cfg(not(test))]
-    crate::zf_format::ZfFormat::install(format.zf)?;
-    let opts = super::proof::block_base_options_under(&format.zf);
-    crate::base_only::refuse_recursion()?;
-    let (outcome, clock, cycles) = cluster_tcp::prove_range_levels(
-        topology,
-        guest,
-        input,
-        &opts,
-        &format,
-        options,
-        compression,
-        fixed,
-    )
-    .map_err(|e| e.to_string())?;
-    match outcome {
-        cluster_tcp::RangeOutcome::Fixed(bytes) => Ok((bytes, clock, cycles)),
-        cluster_tcp::RangeOutcome::Levels(_) => {
-            Err("route 2 pair: the attempt proved range levels, not the fixed chain".into())
-        }
-    }
 }
 
 /// The errors a resident coordinator with `fallback local` answers with its own proof: the worker
@@ -4214,9 +4145,20 @@ impl WPlanBits {
     /// The plan bits as the W rule states them: a release built under other bits is refused by
     /// the rule's comparison, by name, before any lookup.
     fn rule_words(&self) -> String {
+        // The layout written as the release's W tier files state it: `BlockLayout`'s debug form of
+        // the day, its descriptor words (removed since, always 0) included. The rule's text is a
+        // pinned format: it must not move with the struct.
+        let l = &self.child_layout;
         format!(
-            "plan bits: top {} child layout {:?} cap mux {:?} greedy lean tail {} rounds {:?}",
-            self.top, self.child_layout, self.cap_mux, self.greedy_lean_tail, self.rounds
+            "plan bits: top {} child layout BlockLayout {{ state_words: {}, out_halves: {}, \
+             desc_words: 0, has_sum: {} }} cap mux {:?} greedy lean tail {} rounds {:?}",
+            self.top,
+            l.state_words,
+            l.out_halves,
+            l.has_sum,
+            self.cap_mux,
+            self.greedy_lean_tail,
+            self.rounds
         )
     }
 
@@ -4269,7 +4211,7 @@ fn w_commitment(_: [u8; 32]) -> Commitment {
 /// Design W's leaf list: each covered leaf tier's closing wrap (level 2 over that one leaf: its
 /// shape, identity and closing roots), a tier file keyed by the leaf tier (two levels, the wrap's
 /// identity its one upper identity), and the catalog its entries make in file order (each entry
-/// a leaf of [`super::route2_catalog`] under [`W_LIST_CLASS_TAG`]). The join's catalog legs prove
+/// a leaf of [`super::l1_catalog`] under [`W_LIST_CLASS_TAG`]). The join's catalog legs prove
 /// each wrap's identity and closing roots members of the catalog's root, a constant of the join's
 /// program; the join publishes each wrap's identity and the verifier compares it with the list's
 /// entry of that leaf's tier. The range tier file's rule names the list's digest, so the key's pin
@@ -4277,7 +4219,7 @@ fn w_commitment(_: [u8; 32]) -> Commitment {
 pub(crate) struct WList {
     file: super::designb_tier::TierFile,
     digest: [u8; 32],
-    catalog: super::route2_catalog::Catalog,
+    catalog: super::l1_catalog::Catalog,
 }
 
 impl WList {
@@ -4326,11 +4268,11 @@ impl WList {
         let leaves: Vec<[u8; 32]> = file
             .entries
             .iter()
-            .map(|e| super::route2_catalog::leaf_of(W_LIST_CLASS_TAG, &Self::entry_of(e)))
+            .map(|e| super::l1_catalog::leaf_of(W_LIST_CLASS_TAG, &Self::entry_of(e)))
             .collect();
         Ok(Self {
             digest: super::designb_tier::TierFile::digest(bytes),
-            catalog: super::route2_catalog::Catalog::build(&leaves),
+            catalog: super::l1_catalog::Catalog::build(&leaves),
             file,
         })
     }
@@ -4347,8 +4289,8 @@ impl WList {
         self.digest
     }
 
-    fn entry_of(e: &super::designb_tier::TierEntry) -> super::route2_catalog::Entry {
-        super::route2_catalog::Entry {
+    fn entry_of(e: &super::designb_tier::TierEntry) -> super::l1_catalog::Entry {
+        super::l1_catalog::Entry {
             id: w_digest(&e.upper_ids[0]),
             roots: e.last_roots.iter().map(w_digest).collect(),
         }
@@ -4357,14 +4299,14 @@ impl WList {
     /// The list entry of the wrap `a` over a leaf of tier `l1`: two levels, the wrap's identity
     /// its one upper identity, its shape and its closing roots.
     pub(crate) fn entry_of_wrap(
-        l1: super::route2_key::LastShape,
+        l1: super::l1_key::LastShape,
         a: &WlfmArtifacts,
     ) -> super::designb_tier::TierEntry {
         super::designb_tier::TierEntry {
             l1,
             levels: 2,
             upper_ids: vec![a.program_id],
-            last: super::route2_key::LastShape::of(a),
+            last: super::l1_key::LastShape::of(a),
             last_roots: a
                 .stacks
                 .iter()
@@ -4442,7 +4384,7 @@ impl WList {
 
     /// The range tier file's key for leaves `leaves`: their wraps' shapes (the list's entries of
     /// their tiers), leaf order.
-    fn pair_key(&self, leaves: &[WlfmChild]) -> Result<super::route2_key::LastShape, String> {
+    fn pair_key(&self, leaves: &[WlfmChild]) -> Result<super::l1_key::LastShape, String> {
         let shapes = leaves
             .iter()
             .map(|c| self.lookup(&c.artifacts).map(|(_, e)| e.last.clone()))
@@ -5091,7 +5033,6 @@ fn w_prove_join_streaming(
                 opts,
                 None,
                 false,
-                false,
             )
         });
         let proof = prove_filled_level_observed(level, filled, clock, "join", &|opened| {
@@ -5132,8 +5073,8 @@ pub(crate) fn w_wrap_level(
 /// of wrap 0 then a separator then wrap 1's). The key's round form is wrap 0's; each later wrap's
 /// round form is the second word of the LFM separator before its chunks (`u32::MAX` for none), so
 /// every wrap's whole shape is in the key.
-pub(crate) fn w_pair_key(shapes: &[super::route2_key::LastShape]) -> super::route2_key::LastShape {
-    let mut key = super::route2_key::LastShape {
+pub(crate) fn w_pair_key(shapes: &[super::l1_key::LastShape]) -> super::l1_key::LastShape {
+    let mut key = super::l1_key::LastShape {
         lfm_chunks: Vec::new(),
         b3l: Default::default(),
         rounds: shapes[0].rounds,
@@ -5155,11 +5096,11 @@ pub(crate) fn w_pair_key(shapes: &[super::route2_key::LastShape]) -> super::rout
 }
 
 /// Design W's range tier file key of the wraps `wraps` (leaf order): their shapes.
-pub(crate) fn w_wraps_key(wraps: &[WlfmArtifacts]) -> super::route2_key::LastShape {
+pub(crate) fn w_wraps_key(wraps: &[WlfmArtifacts]) -> super::l1_key::LastShape {
     w_pair_key(
         &wraps
             .iter()
-            .map(super::route2_key::LastShape::of)
+            .map(super::l1_key::LastShape::of)
             .collect::<Vec<_>>(),
     )
 }
@@ -5335,7 +5276,7 @@ pub(crate) fn w_release_join(
         l1: key,
         levels: levels_n,
         upper_ids,
-        last: super::route2_key::LastShape::of(&top),
+        last: super::l1_key::LastShape::of(&top),
         last_roots: top
             .stacks
             .iter()
@@ -5492,7 +5433,6 @@ pub(crate) fn w_stream_wrap(
         stream_opts(),
         Some(early),
         bits.greedy_lean_tail,
-        false,
     )
     .map(WStreamedWrap)
 }
@@ -5553,7 +5493,7 @@ mod w_tests {
     #[test]
     fn a_w_list_refuses_one_wrap_identity_with_two_wraps() {
         use super::super::designb_tier::TierEntry;
-        let shape = |x: u32| crate::lfm::route2_key::LastShape {
+        let shape = |x: u32| crate::lfm::l1_key::LastShape {
             lfm_chunks: vec![vec![x]],
             b3l: Default::default(),
             rounds: Some(3),
@@ -5587,7 +5527,7 @@ mod w_tests {
     /// leaf's rows), and a leaf above every ceiling is refused by name. The leaves are built from
     /// rows as the release builds its list ([`w_release_leaf_of_rows`]'s shape-only build, the
     /// verifier's derivation of a leaf), on this thread's test list.
-    #[cfg(all(feature = "tier-key", not(feature = "blake2b-320")))]
+    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
     #[test]
     fn a_w_leaf_above_the_list_pads_to_a_ceiling_and_above_every_ceiling_is_refused() {
         use super::super::designb_tier::{TierEntry, TierFile, level1_tier, tier_bytes, tier_rows};
@@ -5670,7 +5610,7 @@ mod w_tests {
     /// the plan bits every W level is built under (other bits, another rule).
     #[test]
     fn the_w_key_holds_every_wraps_rounds_and_the_rule_its_plan_bits() {
-        let shape = |rounds: Option<u8>| crate::lfm::route2_key::LastShape {
+        let shape = |rounds: Option<u8>| crate::lfm::l1_key::LastShape {
             lfm_chunks: vec![vec![64], vec![32, 16]],
             b3l: [vec![8], vec![], vec![], vec![], vec![], vec![], vec![]],
             rounds,
@@ -5691,7 +5631,6 @@ mod w_tests {
             child_layout: BlockLayout {
                 state_words: 2,
                 out_halves: 4,
-                desc_words: 0,
                 has_sum: true,
             },
             cap_mux: None,
@@ -5702,6 +5641,13 @@ mod w_tests {
         let rule =
             |bits: &WPlanBits| w_rule(LevelStop::Levels(3), LastLevel::pinned(), 2, &list, bits);
         assert_eq!(rule(&bits), rule(&bits), "the rule is a function");
+        // The plan bits' words are the release W tier files': the layout as its debug form stated
+        // it when they were made (descriptor words 0 included).
+        assert_eq!(
+            bits.rule_words(),
+            "plan bits: top 12 child layout BlockLayout { state_words: 2, out_halves: 4, \
+             desc_words: 0, has_sum: true } cap mux None greedy lean tail false rounds Some(3)"
+        );
         for other in [
             WPlanBits {
                 rounds: None,
@@ -5738,7 +5684,6 @@ mod w_tests {
             child_layout: BlockLayout {
                 state_words: 2,
                 out_halves: 4,
-                desc_words: 0,
                 has_sum: true,
             },
             cap_mux: None,

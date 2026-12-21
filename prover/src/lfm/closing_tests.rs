@@ -171,7 +171,7 @@ fn a_catalog_leg_verifies_its_entry_and_refuses_another() {
 
 #[cfg(not(feature = "blake2b-320"))]
 fn catalog_leg_case(prep: WlfmPrep) {
-    use super::route2_catalog::{Catalog, Entry, leaf_of};
+    use super::l1_catalog::{Catalog, Entry, leaf_of};
     use super::wlfm_leg::{LegCatalog, leg_catalog_arena, leg_entry_of, wlfm_leg_program_catalog};
     let _fast = test_format::set(Some(2));
     let program = super::b3l_wlfm_tests::honest();
@@ -315,226 +315,25 @@ fn catalog_leg_case(prep: WlfmPrep) {
     }
 }
 
-/// Closing chain piece 2 (the closing binding out of PoC status; review R-G2 L1, L2, L4): the
-/// lean fixture under the FIXED chain's level-1 levers (`ChainKind::FixedClosing`: closing, the
-/// route-2 keyed cuts) proves, verifies natively and its leg executes; every closing table's
-/// prefix is its first `count` columns (L1, `check_closing_prefix`, now asserted on both sides);
-/// and a caller that skips the closing check is refused by name at the block check (L2).
-#[test]
-fn the_fixed_chains_closing_level_round_trips_and_the_block_check_needs_its_closing_check() {
-    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
-    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, level_cuts, levers_bound};
-    use super::wlfm::CLOSING_CHECK_SKIPPED_FOR_TEST;
-    let _fast = test_format::set(Some(2));
-    let program = super::b3l_wlfm_tests::honest();
-    let levers = levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false);
-    assert_eq!(levers.prep, WlfmPrep::Closing);
-    assert_eq!(levers.cuts, level_cuts(1), "the route-2 keyed cuts");
-    let build = build_wlfm_under(
-        &program,
+/// The lean fixture's build under the fixed chain's level-1 levers (closing).
+fn fixed_closing_build(program: &super::compiler::LfmProgram) -> super::wlfm::WlfmBuild {
+    use super::levels::{DEFAULT_BLOCK_LAST, level_cuts, levers_for};
+    // A non-last level on one closing stack under the format's levers and level 1's keyed cuts
+    // (what the removed fixed chain's level 1 took; the tier chain's closing levels share the
+    // binding).
+    let levers = super::wlfm::WlfmLevers {
+        prep: WlfmPrep::Closing,
+        cuts: level_cuts(1),
+        ..levers_for(DEFAULT_BLOCK_LAST, false)
+    };
+    build_wlfm_under(
+        program,
         super::hash::HasherKind::Poseidon1W16,
         WlfmRate::Two,
         levers,
         true,
     )
-    .expect("the lean fixture builds under the fixed chain's level-1 levers");
-    let a = &build.artifacts;
-    let proof = prove_wlfm(&program, &build, &[]).expect("proves");
-    verify_wlfm(a, &proof, &proof.public_words).expect("verifies natively");
-    let child = WlfmChild {
-        artifacts: a.without_columns(),
-        num_public_words: proof.public_words.len(),
-        cap_mux: None,
-    };
-    let leg = wlfm_leg_program(&child).expect("the leg emits (its closing prefix checked)");
-    let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
-    execute(&leg, &[arena]).expect("the leg accepts the honest proof");
-    // L2: the same honest proof, with the closing branch telling the block check that no closing
-    // check follows: refused by name.
-    CLOSING_CHECK_SKIPPED_FOR_TEST.with(|c| c.set(true));
-    let skipped = verify_wlfm(a, &proof, &proof.public_words);
-    CLOSING_CHECK_SKIPPED_FOR_TEST.with(|c| c.set(false));
-    let e = skipped.expect_err("a closing level without its closing check");
-    assert!(e.contains("without its closing check"), "{e}");
-    verify_wlfm(a, &proof, &proof.public_words).expect("and verifies again with it");
-}
-
-/// Closing chain piece 3 (laptop half): the fixed chain's level 1 (the lean fixture under
-/// `ChainKind::FixedClosing`'s levers) with a FORGED statement (word 0 claimed and absorbed one
-/// more than the trace published): refused natively, and the parent's leg refuses it in-guest.
-/// The honest proof under one changed word is refused too. The mutant: the leg without its bus
-/// closure (`Fault::SkipClosure`) ACCEPTS the forged word, so the closure is what refuses it. And
-/// the fixed chain proves on one card only, by name.
-#[test]
-fn the_fixed_chains_leg_refuses_a_forged_word_and_only_its_closure_does() {
-    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
-    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, fixed_on_one_card, levers_bound};
-    use super::wlfm::FORGE_PUBLIC_WORD_FOR_TEST;
-    use super::wlfm_leg::faults::{Fault, set};
-    let _fast = test_format::set(Some(2));
-    let program = super::b3l_wlfm_tests::honest();
-    let build = build_wlfm_under(
-        &program,
-        super::hash::HasherKind::Poseidon1W16,
-        WlfmRate::Two,
-        levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false),
-        true,
-    )
-    .expect("the lean fixture builds under the fixed chain's level-1 levers");
-    let a = &build.artifacts;
-    let honest = prove_wlfm(&program, &build, &[]).expect("proves");
-    verify_wlfm(a, &honest, &honest.public_words).expect("the honest proof verifies");
-    let mut changed = honest.public_words.clone();
-    changed[0].1[0] += FE::one();
-    assert!(
-        verify_wlfm(a, &honest, &changed).is_err(),
-        "the honest proof under one changed word"
-    );
-    FORGE_PUBLIC_WORD_FOR_TEST.with(|c| c.set(Some(0)));
-    let forged = prove_wlfm(&program, &build, &[]);
-    FORGE_PUBLIC_WORD_FOR_TEST.with(|c| c.set(None));
-    let forged = forged.expect("the forged statement proves (the prover lies)");
-    assert_eq!(
-        forged.public_words, changed,
-        "the forged proof claims the changed word"
-    );
-    assert!(
-        verify_wlfm(a, &forged, &forged.public_words).is_err(),
-        "natively, the forged word is refused"
-    );
-    let child = WlfmChild {
-        artifacts: a.without_columns(),
-        num_public_words: honest.public_words.len(),
-        cap_mux: None,
-    };
-    let leg = wlfm_leg_program(&child).expect("the leg emits");
-    execute(&leg, &[wlfm_leg_arena(&child, &honest).expect("arena")])
-        .expect("the leg accepts the honest proof");
-    let forged_arena = wlfm_leg_arena(&child, &forged).expect("the forged arena builds");
-    assert!(
-        execute(&leg, &[forged_arena.clone()]).is_err(),
-        "the leg accepted the forged word"
-    );
-    let skip = {
-        let _f = set(Fault::SkipClosure);
-        wlfm_leg_program(&child).expect("the mutant leg emits")
-    };
-    execute(&skip, &[forged_arena])
-        .expect("the mutant (no closure) accepts the forged word: the closure is load-bearing");
-    // One card only, by name.
-    fixed_on_one_card(ChainKind::FixedClosing, false, false).expect("one card");
-    for (indexed, split) in [(true, false), (false, true)] {
-        let e = fixed_on_one_card(ChainKind::FixedClosing, indexed, split)
-            .expect_err("the fixed chain on two cards");
-        assert!(e.contains("one card only"), "{e}");
-        fixed_on_one_card(
-            ChainKind::Bound([1; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
-            indexed,
-            split,
-        )
-        .expect("today's chain");
-    }
-}
-
-/// Closing chain piece 3 (box CPU half): the fixed chain end to end on the lean fixture: level 1
-/// closing, level 2 (the leg over it) closing, level 3 (the leg over level 2) evaluated, each
-/// proved and verified natively; the child's words come out unchanged through the two legs; one
-/// level-1 word changed is refused by the last level under the honest words.
-#[test]
-#[ignore = "proves two leg levels; box CPU"]
-fn the_fixed_chain_proves_three_levels_closing_closing_evaluated() {
-    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, levers_bound};
-    let _fast = test_format::set(Some(2));
-    let hasher = super::hash::HasherKind::Poseidon1W16;
-    let last = DEFAULT_BLOCK_LAST;
-    let program = super::b3l_wlfm_tests::honest();
-    let mut builds = vec![
-        build_wlfm_under(
-            &program,
-            hasher,
-            WlfmRate::Two,
-            levers_bound(last, ChainKind::FixedClosing, 1, false),
-            true,
-        )
-        .expect("level 1 builds"),
-    ];
-    let mut proofs = vec![prove_wlfm(&program, &builds[0], &[]).expect("level 1 proves")];
-    for index in 2..=3usize {
-        let (cb, cp) = (&builds[index - 2], &proofs[index - 2]);
-        let kind = ChainKind::after(&cb.artifacts);
-        assert_eq!(
-            kind,
-            ChainKind::FixedClosing,
-            "level {index}: above a closing level"
-        );
-        let child = WlfmChild {
-            artifacts: cb.artifacts.without_columns(),
-            num_public_words: cp.public_words.len(),
-            cap_mux: None,
-        };
-        let leg = wlfm_leg_program(&child).expect("the leg emits");
-        let arena = wlfm_leg_arena(&child, cp).expect("the arena builds");
-        let build = build_wlfm_under(
-            &leg,
-            hasher,
-            WlfmRate::Two,
-            levers_bound(last, kind, index, index == 3),
-            true,
-        )
-        .unwrap_or_else(|e| panic!("level {index} builds: {e}"));
-        let want = if index == 3 {
-            WlfmPrep::Evaluated
-        } else {
-            WlfmPrep::Closing
-        };
-        assert_eq!(build.artifacts.prep, want, "level {index}'s binding");
-        let proof = prove_wlfm(&leg, &build, &[arena])
-            .unwrap_or_else(|e| panic!("level {index} proves: {e}"));
-        builds.push(build);
-        proofs.push(proof);
-    }
-    for (k, (b, p)) in builds.iter().zip(&proofs).enumerate() {
-        verify_wlfm(&b.artifacts, p, &p.public_words)
-            .unwrap_or_else(|e| panic!("level {} verifies: {e}", k + 1));
-        println!(
-            "FIXED3 level {}: {:?} · {} words · {} groups",
-            k + 1,
-            b.artifacts.prep,
-            p.public_words.len(),
-            b.artifacts.sizes.len()
-        );
-    }
-    let words = |p: &super::wlfm::WlfmProof| -> Vec<super::word::LfmWord> {
-        p.public_words.iter().map(|(_, w)| *w).collect()
-    };
-    let w1 = words(&proofs[0]);
-    for k in 1..3 {
-        assert_eq!(
-            words(&proofs[k])[..w1.len()],
-            w1[..],
-            "level {}: the child's words unchanged",
-            k + 1
-        );
-    }
-    let mut changed = proofs[2].public_words.clone();
-    changed[0].1[0] += FE::one();
-    assert!(
-        verify_wlfm(&builds[2].artifacts, &proofs[2], &changed).is_err(),
-        "the last level under one changed level-1 word"
-    );
-}
-
-/// The lean fixture's build under the fixed chain's level-1 levers (closing).
-fn fixed_closing_build(program: &super::compiler::LfmProgram) -> super::wlfm::WlfmBuild {
-    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, levers_bound};
-    build_wlfm_under(
-        program,
-        super::hash::HasherKind::Poseidon1W16,
-        WlfmRate::Two,
-        levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false),
-        true,
-    )
-    .expect("the lean fixture builds under the fixed chain's level-1 levers")
+    .expect("the lean fixture builds under level-1 closing levers")
 }
 
 /// F4 T6 (review R-ROUTE2-F4 MED-2, MED-3): a VALID execution of a twin program that differs
@@ -867,58 +666,6 @@ fn f4_the_closing_fork_tag_is_v2() {
     assert_eq!(&head[32..], &3u64.to_le_bytes());
 }
 
-/// F4 T7 / mutant M3 on REAL shapes (box CPU; `CENSUS_ELF`, `F4_FIXED_FILE` a fixed-chain file of
-/// 25475471, whose level 1 cuts 4 groups on the full widths and 3 on the stacked ones): the fixed
-/// chain's level-1 artifacts are cut on the stacked shapes, the two cuts differ, and the old cut
-/// (full widths) against the new key is refused: the verifier frame refuses those artifacts by
-/// name, and their identity is not the key's. Under M3 (the old cut in `wlfm_shape`) the build's
-/// cut is the full one and this test turns red.
-#[cfg(not(feature = "blake2b-320"))] // the 128 suite's file and cut (`wlfm::CLOSING_CUT_FULL`)
-#[test]
-#[ignore = "needs CENSUS_ELF and F4_FIXED_FILE; box CPU"]
-fn f4_level1_on_real_shapes_cuts_on_stacked_widths_and_refuses_the_old_cut() {
-    use super::last_level::ProofCompression;
-    use super::wlfm::{check_verifier_frame, wlfm_group_polys, wlfm_program_id};
-    use stark::multilinear_block::block_groups;
-    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
-    let elf = std::fs::read(env("CENSUS_ELF")).expect("elf");
-    let c = ProofCompression::Four;
-    let bytes = std::fs::read(env("F4_FIXED_FILE")).expect("fixed file");
-    let (_, file) = super::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(c))
-        .expect("a version-6 file");
-    let format = crate::block_whir::BlockFormat::DEFAULT;
-    let a = super::levels::fixed_level1_artifacts(&elf, &format, file.statement.view(), c)
-        .expect("level 1's artifacts");
-    assert_eq!(a.prep, WlfmPrep::Closing);
-    let airs = a.airs();
-    let full = a.shapes(&airs);
-    let stacked = a.stacked_shapes(&airs).expect("stacked shapes");
-    let cap = a.config.format.stack;
-    let full_cut = block_groups(&full, cap, wlfm_group_polys()).expect("the full cut");
-    let stacked_cut = block_groups(&stacked, cap, wlfm_group_polys()).expect("the stacked cut");
-    println!(
-        "F4 L1 CUT: stacked {} groups {stacked_cut:?} | full {} groups {full_cut:?} | sizes {:?}",
-        stacked_cut.len(),
-        full_cut.len(),
-        a.sizes
-    );
-    assert_ne!(full_cut, stacked_cut, "this statement's two cuts differ");
-    assert_eq!(a.sizes, stacked_cut, "level 1 is cut on the stacked shapes");
-    check_verifier_frame(&a).expect("the key's own artifacts pass the frame");
-    let mut old = a.clone();
-    old.sizes = full_cut;
-    let e = check_verifier_frame(&old).expect_err("the old cut against the new key");
-    assert!(
-        e.contains("the artifacts' groups are not their shapes'"),
-        "{e}"
-    );
-    assert_ne!(
-        wlfm_program_id(&old),
-        a.program_id,
-        "the old cut's identity is not the key's"
-    );
-}
-
 /// Design W's join composition of catalog legs (each wrap's leg arena then its entry arena, the
 /// entry's id cells published after the legs, then the one catalog root both legs walked to, as
 /// `cluster_levels::w_join_program` lays them out) on the closing fixture: the honest entries
@@ -931,7 +678,7 @@ fn f4_level1_on_real_shapes_cuts_on_stacked_widths_and_refuses_the_old_cut() {
 #[cfg(not(feature = "blake2b-320"))]
 fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
     let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
-    use super::route2_catalog::{Catalog, Entry, leaf_of};
+    use super::l1_catalog::{Catalog, Entry, leaf_of};
     use super::wlfm_leg::{LegCatalog, emit_wlfm_leg_catalog, leg_catalog_arena, leg_entry_of};
     let _fast = test_format::set(Some(2));
     let program = super::b3l_wlfm_tests::honest();
@@ -1147,9 +894,9 @@ fn a_w_list_entry_is_held_to_its_shape_and_roots() {
 fn a_tier_chains_last_level_proves_under_the_artifacts_its_verifier_rebuilds() {
     let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::designb_tier::{TierEntry, level1_tier};
+    use super::l1_key::LastShape;
     use super::last_level::ProofCompression;
     use super::levels::{ChainKind, LevelStop, build_level_admitting, tier_last_artifacts};
-    use super::route2_key::LastShape;
     use multilinear::whir_chain::PathForm;
     // Two queries on the level below alone: a last level's counts are its round form's own.
     let fast = test_format::set(Some(2));
@@ -1211,14 +958,14 @@ fn a_tier_chains_last_level_proves_under_the_artifacts_its_verifier_rebuilds() {
 /// stop decision before the recut. Here a wrap of no polynomial stands for that stop: nothing fits
 /// it. The entry is taken; with another closing root or identity it is refused.
 /// The level below is built at its natural tables, outside the levels' canonical tier choice, so the
-/// test runs in the tier-key builds, whose release tool this is, as in the plain one.
+/// test runs in the release build, whose release tool this is, as in the plain one.
 #[test]
 #[cfg(not(feature = "blake2b-320"))]
 fn a_rebuild_holds_a_last_level_the_wraps_stop_would_not_take() {
     use super::designb_tier::{OldEntry, TierEntry, level1_tier};
+    use super::l1_key::LastShape;
     use super::last_level::ProofCompression;
     use super::levels::{ChainKind, LevelStop, build_level_admitting, holds_old_last};
-    use super::route2_key::LastShape;
     use super::wlfm::canon_tiers::{Mode, trial};
     let fast = test_format::set(Some(2));
     let last = ProofCompression::Two.last();

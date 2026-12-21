@@ -25,6 +25,7 @@ use super::*;
 
 /// An admitted K or C group: its key and the values its literal lanes are built from.
 pub(crate) struct KcCall {
+    #[allow(dead_code)]
     pub(crate) class: char,
     pub(crate) shape: KcShape,
     /// The commit label the group's commit-time prefix absorbs ([`WhirBlockPlan::commit_label`]).
@@ -554,6 +555,7 @@ pub(crate) fn fixed_rows_digest(rows: &[Option<u64>]) -> [u8; 32] {
 /// A group's pooled-request rows ([`super::KcRows`]) in the key's grammar (tag 13): each table's
 /// fixed rows by digest ([`fixed_rows_digest`]), then the bus ids', the chain's and the codes'
 /// rows, each list its count, then each row a presence byte and the row.
+#[cfg(test)]
 pub(crate) fn put_rows(w: &mut KeyW, rows: &super::KcRows) {
     let fixed: Vec<[u8; 32]> = rows.fixed.iter().map(|r| fixed_rows_digest(r)).collect();
     put_rows_keyed(w, &fixed, rows);
@@ -645,12 +647,17 @@ pub(crate) fn decode_rows(section: &[u8]) -> Option<super::KcRows> {
 /// ladder capacity).
 #[derive(Clone, Debug)]
 pub(crate) struct KcHead {
+    #[allow(dead_code)]
     pub(crate) class: u8,
+    #[allow(dead_code)]
     pub(crate) settings: [u8; 6],
+    #[allow(dead_code)]
     pub(crate) from_table: bool,
     pub(crate) tables: Vec<(String, (usize, usize), u8)>,
     pub(crate) layout: multilinear::stacking::StackedLayout,
+    #[allow(dead_code)]
     pub(crate) trees: usize,
+    #[allow(dead_code)]
     pub(crate) answer_slots: usize,
     pub(crate) digest_words: usize,
     pub(crate) ladder_cap: Option<usize>,
@@ -1046,18 +1053,10 @@ impl WhirBlockPlan {
             .iter()
             .map(|&t| route_of(self, refs[t], t, front.first_page).map(|r| route_tag(&r)))
             .collect::<Result<_, _>>()?;
-        let r2_front = front.r2_desc.is_some()
-            || front.r2_out.is_some()
-            || front.r2_digest.is_some()
-            || front.r2_ts.is_some()
-            || front.r2_page.is_some()
-            || front.r2_labels.is_some()
-            || front.r2_presence.is_some();
         Ok(KcFacts {
             class,
             kinds,
             routes,
-            route2: self.route2_leaf.is_some() || self.routed(g).is_some() || r2_front,
             gated: b.gate().is_some(),
             uniform: b.uniform_literals(),
             pool_closed: b.pool_closed(),
@@ -1384,7 +1383,7 @@ impl WhirBlockPlan {
         let len = w.written() - section;
         w.usize(len);
         // The commit label as the emitter takes it ([`super::group_commit_label`]): a constant.
-        let Ok(super::super::route2_open::CommitLabel::Const(label)) =
+        let Ok(super::super::l1_open::CommitLabel::Const(label)) =
             super::group_commit_label(self, Some(front), g)
         else {
             return Ok(KcVerdict::NotEligible("a commit label cell"));

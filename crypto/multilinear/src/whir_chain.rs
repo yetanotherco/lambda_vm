@@ -434,7 +434,7 @@ pub struct ChainFormat {
 }
 
 /// The text a derived `Debug` gives, with `paths` named only when it is not today's: release keys
-/// hash a config's text (`lfm::route2_key`), and theirs is the text before the field.
+/// hash a config's text (`lfm::l1_key`), and theirs is the text before the field.
 impl std::fmt::Debug for ChainFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {

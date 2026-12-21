@@ -192,8 +192,6 @@ pub struct TableWalk {
     /// Route 2 (B7a mode, a routed group): the fork as phase C's last constraint round left it,
     /// before the factor values' absorb: the carried opening's entry (piece 10's differential).
     pub entry: Option<super::whir_transcript::WhirTranscript>,
-    /// Route 2 (the `rect` differential): phase C's native values at the tap.
-    pub(crate) native: Option<super::whir_batch::NativePhaseC>,
 }
 
 impl TableWalk {

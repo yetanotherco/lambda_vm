@@ -179,7 +179,7 @@ if [ "$need_build" = "1" ]; then
         "$WT/crypto/math-cuda/Cargo.toml"
       echo "    cudarc pinned to ${CUDARC_PIN}"
     fi
-    if ! ( cd "$WT" && cargo build --release -p cli --features "$BENCH_FEATURES" >"$WORK/build_$2.log" 2>&1 ); then
+    if ! ( cd "$WT" && cargo build --release -p cli --no-default-features --features "$BENCH_FEATURES" >"$WORK/build_$2.log" 2>&1 ); then
       echo "ERROR: cargo build failed for $2 (@ ${1:0:10}). Tail of $WORK/build_$2.log:" >&2
       tail -40 "$WORK/build_$2.log" >&2
       exit 1

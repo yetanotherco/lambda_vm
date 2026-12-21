@@ -4,11 +4,11 @@
 //! `cli prove --topology` publishes each run's proof file at OUTPUT first and
 //! checks it right after, including when a range join uses early leaf
 //! artifacts. Neither OUTPUT nor its marker carries trust. A run publishes a
-//! 0x85 range file (a version-9 file when the block ends as one range); a
+//! range file (a one-card file when the block ends as one range); a
 //! consumer compares its statement with the one it expects (program, input,
 //! outputs) and verifies it with
 //! `BlockLevelsFile::verify_range_compression_ethrex` (or
-//! `verify_compression_ethrex` for a version-9 file), which checks the ethrex
+//! `verify_compression_ethrex` for a one-card file), which checks the ethrex
 //! output's chain configuration hash before the proof.
 //! `cli verify FILE ELF --statement STATEMENT` ([`verify`]) checks a published
 //! file and the statement the consumer expects on the command line: the proof
@@ -62,11 +62,9 @@ use crate::{
     lfm::{
         cluster_levels::{
             UncheckedClusterFile, VerifiedClusterFile, check_shipment, prove_cluster_attempt,
-            prove_cluster_block_compression_unchecked, prove_cluster_fixed_attempt,
-            prove_range_compression_reference_unchecked,
+            prove_cluster_block_compression_unchecked, prove_range_compression_reference_unchecked,
         },
         last_level::{ProofCompression, compression_setting},
-        levels::FixedRequest,
         levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
         proof::block_base_options_under,
         release_files::{ReleaseFiles, hold_chain},
@@ -177,8 +175,6 @@ pub fn resident_worker(
 }
 
 fn require_cards(cards: &str) -> Result<(), RunError> {
-    // Route 2 pair, piece 5: a fixed series' coordinator runs on the process's default card with
-    // no card list (the fixed chain's closing levels are one card's, never indexed cards').
     if cards.is_empty() {
         return Ok(());
     }
@@ -219,19 +215,15 @@ fn hold_release_files(elf: &[u8], key: Option<&VerifierKey>) -> Result<(), RunEr
 /// A build that proves under release files takes `fallback local` only with the release's key. A
 /// local proof rests on this coordinator's own files alone, and without the key nothing says that
 /// they are the release's.
-/// The fixed chain takes no key and has no fallback, so there the line itself has to go.
-fn fallback_has_a_key(fallback: bool, keyed: bool, fixed: bool) -> Result<(), RunError> {
+fn fallback_has_a_key(fallback: bool, keyed: bool) -> Result<(), RunError> {
     if !crate::lfm::release_files::RELEASE_BUILD || !fallback || keyed {
         return Ok(());
     }
-    Err(if fixed {
-        "`fallback local` in the topology: the fixed chain has no local fallback; drop that line: \
-         refused"
-    } else {
+    Err(
         "`fallback local` needs --verifier-key in this build, which holds this coordinator's own \
          release files to the release; give the key or drop the line: refused"
-    }
-    .into())
+            .into(),
+    )
 }
 
 /// An in-process coordinator that accepts different private inputs.
@@ -258,15 +250,13 @@ impl ResidentCoordinator {
         compression: ProofCompression,
         cards: &str,
         key: Option<&VerifierKey>,
-        fixed: FixedRequest,
     ) -> Result<Self, RunError> {
         require_cards(cards)?;
         crate::setup::install();
         install_range_format()?;
         hold_release_files(&elf, key)?;
         let topology = Topology::read(topology)?;
-        let chain_fixed = fixed != FixedRequest::Off;
-        fallback_has_a_key(topology.local_fallback(), key.is_some(), chain_fixed)?;
+        fallback_has_a_key(topology.local_fallback(), key.is_some())?;
         hold_chain(compression, topology.workers())?;
         Ok(Self {
             topology,
@@ -345,41 +335,6 @@ impl ResidentCoordinator {
         result
     }
 
-    /// Route 2 pair, piece 5: read a private input within the wire limit, prove it on the pair's
-    /// fixed chain (`fixed`, not off) and publish the fixed file (outer version 8) at `output`,
-    /// unchecked: the caller verifies it with the fixed-key verifier. Returns the seconds from the
-    /// proving call to the file's bytes in memory, and the cycles.
-    pub fn prove_fixed_file_to(
-        &mut self,
-        input: &Path,
-        output: &Path,
-        fixed: FixedRequest,
-    ) -> Result<(f64, u64), RunError> {
-        let input = read_limited_file(input, INPUT_LIMIT)?;
-        ensure_absent(output)?;
-        let result = (|| -> Result<(f64, u64), RunError> {
-            let start = std::time::Instant::now();
-            let (bytes, clock, cycles) = prove_cluster_fixed_attempt(
-                ClusterGuest::Session(&self.session),
-                &input,
-                &self.options,
-                &self.topology,
-                self.compression,
-                fixed,
-            )?;
-            let proving_seconds = start.elapsed().as_secs_f64();
-            publish_new(output, &bytes)?;
-            clock.mark("PUBLISHED");
-            Ok((proving_seconds, cycles))
-        })();
-        if result.is_err() {
-            self.session.close_peers();
-            // A failed job keeps nothing, as in [`Self::prove_file_unchecked_to`].
-            crate::alloc_purge::purge_resident_job(false);
-        }
-        result
-    }
-
     /// Return the freed host pages of the last job.
     pub fn purge(&self) {
         crate::alloc_purge::purge_resident_job(true);
@@ -425,7 +380,6 @@ pub fn prove(
     output: &Path,
     runs: NonZeroUsize,
     compression: Option<ProofCompression>,
-    fixed: FixedRequest,
     key: Option<&VerifierKey>,
 ) -> Result<(), RunError> {
     crate::setup::install();
@@ -442,28 +396,7 @@ pub fn prove(
         None => Vec::new(),
     };
     hold_release_files(&elf_bytes, key)?;
-    // Route 2 pair, piece 5: each run one fixed attempt, its file written at `output`.
-    if fixed != FixedRequest::Off {
-        for run in 1..=runs.get() {
-            let start = Instant::now();
-            let (bytes, _, cycles) = prove_cluster_fixed_attempt(
-                ClusterGuest::OneShot(&elf_bytes),
-                &input_bytes,
-                &options,
-                &topology,
-                settings.compression,
-                fixed,
-            )?;
-            let seconds = start.elapsed().as_secs_f64();
-            fs::write(output, &bytes)?;
-            println!(
-                "CLUSTER FIXED RUN {run}: proving {seconds:.3}s · cycles {cycles} · file {} B",
-                bytes.len()
-            );
-        }
-        return Ok(());
-    }
-    fallback_has_a_key(topology.local_fallback(), key.is_some(), false)?;
+    fallback_has_a_key(topology.local_fallback(), key.is_some())?;
     hold_chain(settings.compression, topology.workers())?;
     prove_runs(
         &topology,
@@ -569,13 +502,13 @@ fn chain_config_report(public_output: &[u8]) -> (&'static str, String) {
 }
 
 /// `cli verify FILE ELF --statement STATEMENT`: FILE a published block proof
-/// (`LVBLOCK3`: a 0x85 range file, or a version-9 file), STATEMENT the
+/// (`LVBLOCK3`: a range file, or a one-card file), STATEMENT the
 /// statement the caller expects as an archived `OwnedBlockStatement`, or `-`
 /// for the statement published with FILE, whose public output the caller
 /// then compares with what it expects (printed on acceptance). Any other
 /// FILE is refused before anything is derived, and so is a FILE published
 /// for another statement; then the public verifier alone decides: a 0x85
-/// file by `verify_range_compression`, a version-9 file by
+/// file by `verify_range_compression`, a one-card file by
 /// `verify_blake3_block_compression`, each under the profile its header
 /// names. Both check the proof only, for any guest: an ethrex block's
 /// consumer compares the chain configuration the accept line reports
@@ -932,17 +865,9 @@ mod tests {
     /// Only a build under release files needs the key, and only for the fallback.
     #[test]
     fn a_local_fallback_under_release_files_needs_the_key() {
-        fallback_has_a_key(false, false, false).unwrap();
-        fallback_has_a_key(true, true, false).unwrap();
-        // The command line takes no key with --fixed, so that refusal must not ask for one.
-        if let Err(e) = fallback_has_a_key(true, false, true) {
-            let e = e.to_string();
-            assert!(
-                !e.contains("--verifier-key") && e.contains("drop that line"),
-                "{e}"
-            );
-        }
-        let refused = fallback_has_a_key(true, false, false);
+        fallback_has_a_key(false, false).unwrap();
+        fallback_has_a_key(true, true).unwrap();
+        let refused = fallback_has_a_key(true, false);
         assert_eq!(refused.is_err(), crate::lfm::release_files::RELEASE_BUILD);
     }
 
@@ -1587,7 +1512,7 @@ mod tests {
             compare_runs(&[2], Refusal::None);
         }
 
-        /// Where a published 0x85 file keeps its parts: the leaf map's first
+        /// Where a published range file keeps its parts: the leaf map's first
         /// byte (after the `LVBLOCK3` header, the statement, the last-level
         /// header and the map's one-byte length), and the final body's
         /// middle byte.
@@ -1600,7 +1525,7 @@ mod tests {
             )
         }
 
-        /// ★ `cli verify FILE ELF --statement STATEMENT`: the 0x85 range file
+        /// ★ `cli verify FILE ELF --statement STATEMENT`: the range file
         /// of two leaves the one-process range prover publishes is accepted,
         /// under the statement given and under `-` (the statement published
         /// with it); one byte flipped in its leaf map or in its final proof is

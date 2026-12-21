@@ -43,8 +43,19 @@ pub mod executor;
 pub mod hash;
 pub mod instr;
 pub mod keccak_host;
+pub(crate) mod l1_admit;
+pub(crate) mod l1_catalog;
+pub(crate) mod l1_counts;
+pub(crate) mod l1_descriptor;
+pub(crate) mod l1_key;
+pub(crate) mod l1_kind_records;
+pub(crate) mod l1_ladder_bin;
+pub(crate) mod l1_open;
+pub(crate) mod l1_phase_c;
 /// The release constants today's level-1 leaf interns first.
 pub(crate) mod l1_release;
+pub(crate) mod l1_routing;
+pub(crate) mod l1_sponge;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
 pub mod last_level;
@@ -68,47 +79,17 @@ mod pieces_oracle_tests;
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 #[cfg(all(test, feature = "parallel"))]
 mod pieces_tests;
-/// G0 PoC: the pinned chain's per-block-key verifier (measure only).
-#[cfg(feature = "parallel")]
-pub mod pinned_poc;
 /// Where level 1's streamed execution ran (a report).
 #[cfg(feature = "parallel")]
 pub mod placement;
 pub mod preprocessed;
 pub mod program_budget;
-pub(crate) mod program_cache;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
-#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
-mod r3d_walk;
 /// The release files a design B prover loaded, by digest: what a cluster's two sides must share.
 #[cfg(feature = "parallel")]
 pub mod release_files;
-pub(crate) mod route2_admit;
-pub(crate) mod route2_bin;
-pub(crate) mod route2_catalog;
-pub mod route2_ceiling;
-pub(crate) mod route2_counts;
-pub(crate) mod route2_descriptor;
-pub(crate) mod route2_digests;
-#[cfg(test)]
-pub(crate) mod route2_direct;
-pub mod route2_fixed;
-pub(crate) mod route2_front;
-pub(crate) mod route2_key;
-pub(crate) mod route2_key_build;
-pub mod route2_key_catalog;
-pub(crate) mod route2_open;
-pub(crate) mod route2_phase_c;
-pub(crate) mod route2_routing;
-mod route2_shape_key;
-pub(crate) mod route2_sponge;
-#[cfg(test)]
-mod s0_census;
-// The canonical-tier census's own copy of the S0 census (zf/designB-canon3).
-#[cfg(test)]
-mod s0_census_canon;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
 /// The concrete lowering of the value-blind K / C body ([`kc_body::KcBuild`] for [`builder::LfmBuilder`]).
 pub(crate) mod kc_adapter;
@@ -120,8 +101,7 @@ mod kc_gates_tests;
 pub mod kc_release;
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) mod kc_shape;
-#[allow(dead_code)]
-pub(crate) mod route2_b2;
+pub(crate) mod l1_b2_tails;
 pub mod statement;
 pub mod trace;
 pub mod transcript_replay;
@@ -192,8 +172,6 @@ mod chip_records_tests;
 mod close160_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod closing_tests;
-#[cfg(test)]
-mod level_split_probe;
 #[cfg(all(test, feature = "parallel"))]
 pub(crate) mod level_split_tests;
 
@@ -203,7 +181,7 @@ pub(crate) mod default_block_tests;
 #[cfg(test)]
 mod exec_identity_tests;
 #[cfg(all(test, feature = "parallel"))]
-#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 pub(crate) mod file_tamper_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod last_level_tests;
@@ -223,6 +201,12 @@ mod witness_mult_prove_tests;
 mod witness_mult_tests;
 
 #[cfg(test)]
+mod l1_160_tests;
+#[cfg(all(test, not(feature = "blake2b-320")))]
+pub(crate) mod l1_kinds_tests;
+#[cfg(all(test, not(feature = "blake2b-320")))]
+mod l1_leverb_tests;
+#[cfg(test)]
 mod preprocessed_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod program_fast_tests;
@@ -234,12 +218,6 @@ pub(crate) mod round_form_cases;
 #[cfg(all(test, feature = "parallel"))]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod round_form_level_tests;
-#[cfg(test)]
-mod route2_160_tests;
-#[cfg(all(test, not(feature = "blake2b-320")))]
-pub(crate) mod route2_kinds_tests;
-#[cfg(all(test, not(feature = "blake2b-320")))]
-mod route2_leverb_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
 #[cfg(all(test, feature = "parallel", feature = "cuda"))]
@@ -294,11 +272,3 @@ mod reach_profile;
 mod tests;
 #[cfg(test)]
 mod trace_identity_tests;
-
-#[cfg(all(
-    test,
-    feature = "test-security",
-    feature = "tiled-p2",
-    feature = "ext4"
-))]
-mod tiled_p2;

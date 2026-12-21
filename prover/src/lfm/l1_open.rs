@@ -24,11 +24,7 @@
     clippy::type_complexity,
     reason = "route-2 PoC: tuple shapes kept as written"
 )]
-#![allow(
-    dead_code,
-    reason = "route-2 PoC: items kept for the staged pieces and their tests"
-)]
-
+#![cfg_attr(not(test), allow(unused_imports))]
 use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
 use super::whir_transcript::WhirTranscript;
 use crate::tables::types::{FE, FEE};
@@ -346,6 +342,7 @@ pub(crate) fn emit_pieces_within_t(
 ///   weight `emit_run_weight(at_high, γ, start, w, ord0 + a) · eq_counted(r, at_low)`, claim
 ///   `γ^{ord0}·(S[a + w] − S[a])` over the prefix sums `S[i] = Σ_{j<i} γ^j·v_j`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_member_share(
     b: &mut LfmBuilder,
     at: &AtTable,
@@ -598,6 +595,7 @@ pub(crate) const MEMBER_PIECES: usize = crate::block_whir::slot_plan::MAXP;
 
 /// Words a slot's member record takes: its first ordinal, then [`MEMBER_PIECES`] pieces
 /// `(poly, start, width)` (an absent slot's are zeros, as are unused pieces).
+#[cfg(test)]
 pub(crate) const MEMBER_RECORD_WORDS: usize = 1 + 3 * MEMBER_PIECES;
 
 /// D-ROUTE2-OPENINGS piece 8b (host): the member record of every slot of `schedule` (B1's records
@@ -605,6 +603,7 @@ pub(crate) const MEMBER_RECORD_WORDS: usize = 1 + 3 * MEMBER_PIECES;
 /// in the group's layout order (`ord0`, the column count of the earlier members) and its pieces
 /// ([`member_pieces`] over the group's `global_layout`). What the verifier derives from the
 /// admitted statement for descriptor v4. A named refusal past [`MEMBER_PIECES`].
+#[cfg(test)]
 pub(crate) fn member_record(
     frame: &crate::block_whir::BlockFrame,
     schedule: &crate::block_whir::slot_plan::SlotSchedule,
@@ -620,6 +619,7 @@ pub(crate) fn member_record(
 
 /// [`member_record`] from the parts it reads (the admission core's caller passes its own
 /// layouts): the group sizes, the stated order, each group's stack and every table's shape.
+#[cfg(test)]
 pub(crate) fn member_record_of(
     sizes: &[usize],
     order: &[usize],
@@ -698,6 +698,7 @@ fn route2_member_record_admits_a_piece_in_each_polynomial() {
 
 /// A slot's member cells read from descriptor v4's member record (the presence is B1's cell).
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub(crate) struct MemberRecordCells {
     pub ord0: Felt,
     pub pieces: Vec<[Felt; 3]>,
@@ -708,6 +709,7 @@ pub(crate) struct MemberRecordCells {
 /// words to hash. Nothing else is asserted here: the cells are bound by the descriptor digest the
 /// verifier compares, and their consumers range-check what they use (the pieces' polynomial bits
 /// and run bounds in [`emit_member_share`], the ordinal by the stream table's size).
+#[cfg(test)]
 pub(crate) fn emit_member_record_cells(
     b: &mut LfmBuilder,
     arena: super::instr::ArenaId,
@@ -767,6 +769,7 @@ pub(crate) enum EntryMutation {
 
 /// A group's member slots for its opening: each slot's descriptor cells (B1's presence, v4's
 /// ordinal and pieces) and its kind's compiled width (a program constant, `≥ 1`).
+#[cfg(test)]
 pub(crate) type OpeningSlot<'a> = (&'a MemberOpenCells, usize);
 
 /// Review R-ROUTE2-8C (high): the descriptor's member cells bind the group's column stream.
@@ -788,6 +791,7 @@ pub(crate) type OpeningSlot<'a> = (&'a MemberOpenCells, usize);
 /// columns (the member order) is the descriptor's, bound by its digest at the outer verifier
 /// (the verifier rebuilds it from the admitted statement); this walk makes any accepted record a
 /// partition. Returns `count`.
+#[cfg(test)]
 pub(crate) fn emit_member_partition(
     b: &mut LfmBuilder,
     slots: &[OpeningSlot<'_>],
@@ -893,6 +897,7 @@ pub(crate) fn emit_member_partition(
 /// ([`emit_member_partition`]); each slot's consumers read its columns at its first ordinal
 /// ([`emit_member_columns`]). The carried chain's `γ′` follows at once ([`emit_answer_share`]).
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_opening_entry(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -910,12 +915,14 @@ pub(crate) fn emit_opening_entry(
 /// ([`emit_stream_table`]): the copy check ([`emit_carried_absorb`]) and every live read
 /// ([`emit_member_columns`]) take this, so no caller can pair a slice with another slice's table.
 pub(crate) struct StreamTable {
+    #[cfg_attr(not(test), allow(dead_code))]
     doubled: Vec<Ext>,
     handle: super::builder::CapHandle,
 }
 
 impl StreamTable {
     /// The stream's cells (`2·nmax`; the first `nmax` the member-ordered columns).
+    #[cfg(test)]
     pub(crate) fn doubled(&self) -> &[Ext] {
         &self.doubled
     }
@@ -1099,6 +1106,7 @@ pub(crate) enum CarriedMutation {
 /// - [`emit_stream_absorb`] hashes the first `2·C` cells after the seed and draws `γ`; its count
 ///   bound `2 ≤ 2·C ≤ 2·nmax` gives `1 ≤ C ≤ nmax` (a read past the table is no execution
 ///   either).
+#[cfg(test)]
 pub(crate) fn emit_carried_absorb(
     b: &mut LfmBuilder,
     tr: &mut WhirTranscript,
@@ -1186,23 +1194,21 @@ pub(crate) fn carried_absorb_rows_by_chip(
 
 /// The final block's live length `(32 + 24·count) mod 64` (64 for a multiple) by `count mod 8`,
 /// and the number of full blocks before it beyond `3·(count >> 3)`.
+#[cfg(test)]
 const STREAM_FINAL_LEN: [usize; 8] = [32, 56, 16, 40, 64, 24, 48, 8];
+#[cfg(test)]
 const STREAM_FINAL_AT: [u64; 8] = [0, 0, 1, 1, 1, 2, 2, 3];
 
 /// Blocks [`emit_stream_absorb`] chains for a stream of `nmax` extensions after the seed.
+#[cfg(test)]
 pub(crate) fn stream_blocks(nmax: usize) -> usize {
     (8 + 6 * nmax).div_ceil(16)
-}
-
-/// The final block `f` of a stream of `count` extensions after the seed (computed in the circuit
-/// from the count's bits; there is no block unary since item 5).
-pub(crate) fn stream_final_block(count: usize) -> usize {
-    3 * (count / 8) + STREAM_FINAL_AT[count % 8] as usize
 }
 
 /// The default entry's column capacity `nmax` of a routed class's carried stream (D7: the
 /// rectangle with the single F column cap; the staircase's tight per-position caps are entry
 /// parameters). A verifier constant of the entry.
+#[cfg(test)]
 pub(crate) fn column_cap(class: char) -> Option<usize> {
     match class {
         'F' => Some(10_240),
@@ -1244,6 +1250,7 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
 }
 
 /// PairSix's carried capacities, in the order of the six F groups.
+#[cfg(test)]
 pub(crate) const PAIR_SIX_F_CAPS: [usize; 6] = [4_096, 5_120, 5_120, 4_096, 5_120, 5_120];
 
 /// D8 (lead, 2026-12-12): in the REPLACING mode the carried absorb replaces the native one only
@@ -1262,6 +1269,7 @@ pub(crate) const PAIR_SIX_F_CAPS: [usize; 6] = [4_096, 5_120, 5_120, 4_096, 5_12
 /// is a full K's `5 · w + w_lb` = 7,407, from the slot plan's constants (one source). A K group
 /// before the last (a full K) keeps the native absorb. `table_cols` is not read for K: the
 /// caller's column check refuses a group past the cap.
+#[cfg(test)]
 pub(crate) fn replace_cap(
     class: char,
     last_k: bool,
@@ -1291,17 +1299,18 @@ pub(crate) fn carried_caps(
     classes: &[Option<char>],
     group_cols: &[Vec<usize>],
 ) -> Result<Vec<Option<usize>>, String> {
-    carried_caps_at(classes, group_cols, super::route2_routing::R2Profile::Tight)
+    carried_caps_at(classes, group_cols, super::l1_routing::R2Profile::Tight)
 }
 
+#[cfg(test)]
 pub(crate) fn carried_caps_at(
     classes: &[Option<char>],
     group_cols: &[Vec<usize>],
-    profile: super::route2_routing::R2Profile,
+    profile: super::l1_routing::R2Profile,
 ) -> Result<Vec<Option<usize>>, String> {
     let default_f_cap = column_cap('F').expect("the F cap");
     let n_f = classes.iter().filter(|c| **c == Some('F')).count();
-    let pair_six = profile == super::route2_routing::R2Profile::PairSix;
+    let pair_six = profile == super::l1_routing::R2Profile::PairSix;
     if pair_six && n_f != PAIR_SIX_F_CAPS.len() {
         return Err("route 2: the PairSix profile takes exactly six F ranks".into());
     }
@@ -1342,99 +1351,13 @@ pub(crate) fn carried_caps_at(
     Ok(out)
 }
 
-/// ★ Piece 10, first slice (B7a mode, `ZF_R2_LEAF`, a routed group of the real leaf): the carried
-/// opening's entry on the group's column stream, from `entry`, the fork exactly as phase C's last
-/// constraint round left it (`TableWalk::entry`: the actual same-fork output, not a 32-byte
-/// stand-in). `values` are the walk's column values in member order (the cells phase C's
-/// residual and the native stacked verifier read); the second occurrence is `C` arena cells the
-/// packer writes (`route2_open::push_second_occurrence`), held to the first by the periodic copy
-/// check of [`emit_carried_absorb`] over ONE [`StreamTable`] at the entry's capacity `nmax` (the
-/// class's [`column_cap`]: the doubled stream is the `C` walk cells then `2·nmax − C` arena cells,
-/// the periodic extension to `C + nmax` and canonical zeros past it). The count is a program
-/// constant of the plan here (the tuple program's comes from the presence cells, with its own
-/// negative: review R-ROUTE2-ADMISSION condition 7). Returns `γ`, the stream table and the
-/// outgoing transcript; the differential asserts `γ` equal to the native opening's on the same
-/// proof, the replacing mode runs the native chains on the outgoing transcript.
-pub(crate) fn emit_carried_entry_in_leaf(
-    b: &mut LfmBuilder,
-    arena: super::instr::ArenaId,
-    at: &mut u32,
-    entry: WhirTranscript,
-    values: &[Ext],
-    nmax: usize,
-    mutation: CarriedMutation,
-) -> Result<(Ext, StreamTable, WhirTranscript), String> {
-    let table = hint_carried_stream(b, arena, at, values, nmax)?;
-    let count = b.felt_const(FE::from(values.len() as u64));
-    let (gamma, out) = emit_carried_entry_on(b, entry, &table, count, mutation);
-    Ok((gamma, table, out))
-}
-
-/// [`emit_carried_entry_in_leaf`]'s stream half: the doubled stream (the `C` walk cells, then
-/// `2·nmax − C` arena cells) and its ONE table, built before phase C so phase C's typed bodies
-/// read their factor values from the table the carried absorb then hashes (review R-ROUTE2-8C-R2
-/// piece 10: one stream producer). Hints the same arena cells, in the same place, as the entry.
-pub(crate) fn hint_carried_stream(
-    b: &mut LfmBuilder,
-    arena: super::instr::ArenaId,
-    at: &mut u32,
-    values: &[Ext],
-    nmax: usize,
-) -> Result<StreamTable, String> {
-    let c = values.len();
-    if !(2..=nmax).contains(&c) {
-        return Err(format!(
-            "route 2: a carried stream of {c} columns at capacity {nmax}"
-        ));
-    }
-    let mut doubled = values.to_vec();
-    for _ in c..2 * nmax {
-        doubled.push(b.hint_word(arena, *at).as_ext());
-        *at += 1;
-    }
-    Ok(emit_stream_table(b, &doubled))
-}
-
-/// Lane r2e2e-25 (the leaf tail): [`hint_carried_stream`] from cells already hinted in ONE block
-/// with the factor values (`tail`, [`super::whir_batch::hint_batched_after_g_stream`]): the same
-/// `C`-range refusal, the stream the values followed by the tail (`2·nmax` cells).
-pub(crate) fn carried_stream_from(
-    b: &mut LfmBuilder,
-    values: &[Ext],
-    tail: &[Ext],
-    nmax: usize,
-) -> Result<StreamTable, String> {
-    let c = values.len();
-    if !(2..=nmax).contains(&c) || c + tail.len() != 2 * nmax {
-        return Err(format!(
-            "route 2: a carried stream of {c} columns and {} tail cells at capacity {nmax}",
-            tail.len()
-        ));
-    }
-    let mut doubled = values.to_vec();
-    doubled.extend_from_slice(tail);
-    Ok(emit_stream_table(b, &doubled))
-}
-
-/// [`emit_carried_entry_in_leaf`]'s absorb half on a built stream: `count` the stream's column
-/// count (a plan constant, or the partition walk's count over the slots' presence cells).
-pub(crate) fn emit_carried_entry_on(
-    b: &mut LfmBuilder,
-    mut entry: WhirTranscript,
-    table: &StreamTable,
-    count: Felt,
-    mutation: CarriedMutation,
-) -> (Ext, WhirTranscript) {
-    let gamma = emit_carried_absorb(b, &mut entry, table, count, mutation);
-    (gamma, entry)
-}
-
 /// Review R-ROUTE2-8C-R2 piece 10 / R-ROUTE2-ADMISSION condition 8: the checkpoints beyond `γ`,
 /// from a transcript right after its `γ` draw: the next draw (`γ′` where the group has commit-time
 /// answers) and, after appending it, the draw after that (an actual next append). The route-2
 /// differential runs this on the carried transcript and on the native one and asserts both pairs
 /// equal: an equal `γ` fixes the segment's bytes, these read the squeeze cursor and the chaining
 /// state every later draw comes from. Equal to the host transcript's (`carried_tests`).
+#[cfg(test)]
 pub(crate) fn emit_checkpoints_beyond_gamma(
     b: &mut LfmBuilder,
     tr: &mut WhirTranscript,
@@ -1444,564 +1367,6 @@ pub(crate) fn emit_checkpoints_beyond_gamma(
     [gamma_p, tr.sample_ext(b)]
 }
 
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): EVERY `ZF_R2_FAULT`
-/// word any reader acts on, the packer's cell arms and the program arms. Every reader takes the
-/// word through [`r2_fault_word`], which refuses a word off this list, so no arm can be accepted by
-/// one reader and refused by another (three card arms were lost to two lists).
-#[cfg(feature = "r2-fault")]
-pub(crate) const R2_FAULT_WORDS: &[&str] = &[
-    // Design B change U (tierkey lane): the verifier expects level 1's identity with one bit
-    // flipped in the final proof's published words (an honest proof must then be refused: the
-    // identity cells are part of the verified statement).
-    "tier-id-flip",
-    // Design B change U on two cards (u2card lane): the range verifier expects leaf 0's identity,
-    // or the join's, with one bit flipped in the final proof's published words (an honest range
-    // proof must then be refused: those identity cells are part of the verified statement).
-    "range-leaf-id-flip",
-    "range-join-id-flip",
-    // Design B change U on two cards (u2cov lane): the PROVER pads the range join to the LARGEST
-    // covering entry of the range tier file, not the least (the verifier, deriving the least, must
-    // refuse the proof: the padded tier is the block's, not the prover's pick).
-    "range-join-pad-larger",
-    // Design W: the PROVER pads a range leaf to the LARGEST covering entry of the W list, not the
-    // least (the verifier, deriving the least, must refuse the proof).
-    "range-leaf-pad-larger",
-    // D13 piece 4 (lane r2e2e-26): the `-chain` front's sponge reads a SECOND hinted seed (25 arena
-    // words after the descriptor), not descriptor v5's hashed FRONT cells. `front-shadow-seed`: the
-    // shadow is the honest seed with cv[0] + 1 (the bound digest unchanged; must FAIL at level 1:
-    // z moved, the differential's z assert or the replacing mode's first check); its twin
-    // `front-shadow-seed-same`: the shadow equals the honest seed (must PROVE: the extra words and
-    // hints are not what fails).
-    "front-shadow-seed",
-    "front-shadow-seed-same",
-    // The CURSOR reviewer's arm (piece 4): the FRONT record's cv[0] + 1 AND the digest rebuilt over
-    // it (the bind passes): must FAIL at level 1 (the differential's z assert; the replacing mode's
-    // base-proof checks).
-    "front-seed-rehash",
-    // D13 piece 5 (the tail from v5's cells), in the prover's words, the digest unchanged: the
-    // OUTPUT record's byte 0 plus one (`-commitconst`: the COMMIT target from the constants), the
-    // ID record's limbs 0 and 1 swapped. Under `-commitconst` and `id-limb-swap` the prover also
-    // writes its tight file over ITS OWN public words (a cheating prover's file; the honest encoder
-    // refuses words that are not the derived ones). D13 piece 6: `verify-desc-zero`, the verifier
-    // expecting zero descriptor words (an honest proof must be refused).
-    "out-byte-bump",
-    "out-byte-bump-commitconst",
-    "id-limb-swap",
-    "verify-desc-zero",
-    // M4 (lane r2e2e-25): the first PRESENT PAGE_Z / PAGE_P slot's OFFSET leg value plus one (must
-    // FAIL at level 1); its twin drops the legs' value asserts (must PROVE: the barrier). The
-    // first PAGE_W slot's pinned aux plus one (must FAIL); its twin drops the aux pin (PROVES).
-    "m4-ramp-bump",
-    "m4-ramp-bump-noassert",
-    "m4-pagew-aux-bump",
-    "m4-pagew-aux-bump-nopin",
-    // M4 (lane r2e2e-25, review R-ROUTE2-LEGS): the first PRESENT CPU slot's TIMESTAMP leg value
-    // plus one in each typed group (must FAIL); its twin drops the value asserts (PROVES).
-    "m4-ts-bump",
-    "m4-ts-bump-noassert",
-    // SHARES H2 (lane r2e2e-25): the opening's members are the slot list; the first ABSENT slot
-    // claimed present there (must FAIL at level 1: the share's width check `a = present·W`).
-    "h2-absent-present",
-    // LEGS M2's C item (lane r2e2e-25): the prepared gather by slot reads the first prepared table
-    // one column on (must FAIL at level 1: the prepared opening).
-    "prep-slot-ord-bump",
-    // Lane r2e2e-25 (the leaf tail's group side): the last routed position's bus fraction set to
-    // (1, 1) (must FAIL: the bus closure).
-    "pos-frac-last-one",
-    // Review R-ROUTE2-ROUNDS M1 / L2 (lane r2e2e-25): a live round's padding value set to 1 (must
-    // FAIL: the bounded absorb's zero tail); junk in a dead slot's block-1 value (must PROVE); a
-    // present slot claimed absent in the opening (must FAIL); a live position read at the next id in
-    // the fractions only (must FAIL).
-    "rounds-pad-nonzero",
-    "rounds-dead-junk",
-    "h2-present-absent",
-    "pos-frac-live-move",
-    // Piece A.2a (lane r2e2e-21): an ABSENT slot's rank word set to 1 (the rank binding must refuse);
-    // its twin with the rank asserts dropped (must prove: the absent term is gated by presence).
-    "slot-absent-rank",
-    "slot-absent-rank-noassert",
-    // D12.1 (lane r2e2e-21): an ABSENT local unit's bin and position read the first unit's presence
-    // (the local stream must refuse at the equality to native); its twin drops those asserts.
-    "local-presence-swap",
-    "local-presence-swap-noassert",
-    // D12.1: unit 0's output p plus one in the data-shape copy only (the equality to native must
-    // refuse; its twin drops those asserts and must prove: nothing else reads the copy in the
-    // differential).
-    "local-output-bump",
-    "local-output-bump-noassert",
-    // D12.1: the first local member's data-shape claim p plus one after the stream (only the
-    // equality to native can refuse).
-    "local-claim-bump",
-    "local-claim-bump-noassert",
-    // D12.2 (lane r2e2e-22): the first local group's first member whose kind has two admitted
-    // heights selects the next height's digest (the differential's (z_g, alpha_g) equality must
-    // refuse; its twin drops that equality and must prove; the replacing mode must refuse).
-    "local-digest-height",
-    "local-digest-height-noassert",
-    // D12.3a (lane r2e2e-22): the replacing mode's first ABSENT local unit's hinted output p is one
-    // (the canonical-zero assert must refuse; -noassert drops it: the local balance must refuse;
-    // -nobalance drops both and must prove: nothing else reads an absent unit's output).
-    "local-absent-output",
-    "local-absent-output-noassert",
-    "local-absent-output-nobalance",
-    // D12.3b (lane r2e2e-22): the replacing mode's conditional local-state absorb with any_local
-    // replaced by one (a group with no local table absorbs its speculative state) or by zero (a
-    // local group drops its state): each moves the fork's transcript off the native one.
-    "local-absorb-always",
-    "local-absorb-never",
-    // D12.3b part 1's (c) twins (lane r2e2e-23): the same replacement applied ONLY where it equals
-    // the honest any_local (always on a local group, never on a group with no local table): must
-    // prove (the failures above are the branch flip, not the mechanism).
-    "local-absorb-always-noop",
-    "local-absorb-never-noop",
-    // D12.3b part 2 (lane r2e2e-23): phase C's stride mux with any_local replaced by one (stride
-    // five on a group with no local table) / zero (stride three on a local group): each must be
-    // refused; the -noop twins apply it only where it equals the honest value and must prove.
-    "phasec-stride-five",
-    "phasec-stride-five-noop",
-    "phasec-stride-three",
-    "phasec-stride-three-noop",
-    // D12.3b condition 4 (lane r2e2e-23): the first local F group's LOCAL_BYTES slot moved from
-    // present to absent in the prover's descriptor words (presence, height, offset, aux and the
-    // unary bits zeroed: B1's own asserts hold; the digest unchanged): the bind must refuse;
-    // -nobind drops the bind (the structural any_local = KECCAK_RND_0 assert must refuse);
-    // -nostruct drops the bind and the structural asserts (informative: what refuses next).
-    "local-presence-move",
-    "local-presence-move-nobind",
-    "local-presence-move-nostruct",
-    // D10 REGISTER (lane r2e2e-23): REGISTER's final_pc_ts cell plus 4 (the canonical body's bus
-    // fingerprint moves): level 1 must refuse.
-    "d10-fpts-bump",
-    // D10 PAGE_* (lane r2e2e-23): the first two page members of one kind in a group exchange their
-    // base cells (phase C's rebuilt = residual must refuse); -noassert drops that assert and must
-    // prove (nothing else reads a page term's extras).
-    "d10-page-swap",
-    "d10-page-swap-noassert",
-    // Review R-ROUTE2-LOCALARGUE L1 (lane r2e2e-23): the replacing mode's first local member's
-    // stream claim p plus one before phase C reads it: level 1 must refuse.
-    "local-stream-claim-bump",
-    // D12.4 (lane r2e2e-23): units 0 and 1's by-position local pairs exchanged before phase C
-    // (a group with a local table): level 1 must refuse.
-    "local-pos-swap",
-    "local-split-off-by-one",
-    "local-split-off-by-one-noassert",
-    "local-rows-mask-short",
-    "local-rows-mask-short-noassert",
-    "local-rows-mask-long",
-    "local-absent-claim-nonzero",
-    // Review R-ROUTE2-D10B L1 (lane r2e2e-23): base_hi without the sign term (must refuse on the
-    // stack page); base_hi plus one with base_lo kept; d10-fpts-bump with phase C's rebuilt =
-    // residual dropped (must prove: that assert is the barrier).
-    "d10-page-nosign",
-    "d10-page-hi-bump",
-    "d10-fpts-bump-noassert",
-    "none",
-    "dead",
-    "periodic",
-    "swap",
-    "last",
-    "single",
-    "single-noassert",
-    "prepared-fresh",
-    "cursor",
-    "cursor-gammaonly",
-    "share-ordinal",
-    "chain-word",
-    "chain-dead",
-    "only-claim",
-    "only-gp",
-    "only-weight",
-    "only-final",
-    "only-next",
-    "site-r0-last",
-    "site-r1-sibling",
-    "site-opt-root",
-    "site-final-value",
-    "site-tail",
-    "site-final-nonce",
-    "phasec-fullwidth",
-    "phasec-deadadvance",
-    "phasec-bump",
-    "phasec-bump-noassert",
-    "phasec-slot-claimswap",
-    "phasec-slot-claimswap-noassert",
-    "desc-open",
-    "desc-open-noassert",
-    "desc-height",
-    "desc-height-noassert",
-    "phasec-rank-swap",
-    "phasec-rank-swap-noassert",
-    "phasec-rank-swap-norebuilt",
-    "phasec-rank-swap-bare",
-    "desc-open-t",
-    "desc-open-t-noassert",
-    "closing-opt-ungated",
-    "closing-tail-ungated",
-    "closing-rows-ungated",
-    "phasec-walk-swap",
-    "routed-slot-move",
-    "routed-slot-move-noassert",
-    "routed-slot-move-notie",
-    "routed-present-flip",
-    "routed-present-flip-noassert",
-    "routed-present-flip-notie",
-    "desc-open-t-noentry",
-    "desc-open-t-entryonly",
-    "desc-open-t-none",
-    "closing-eq-ungated",
-    "phasec-walk-swap-notierank",
-    "phasec-walk-swap-partonly",
-    "phasec-walk-swap-rebuiltonly",
-    "phasec-walk-swap-bare",
-    "d10-ts-swap",
-    "routed-present-flip-nochunk",
-    "routed-present-flip-nochunknotie",
-    "routed-local-slot-move",
-    "routed-local-slot-move-noassert",
-    "routed-local-slot-move-notie",
-    "routed-local-present-flip-nochunk",
-    "routed-local-present-flip-nochunknotie",
-    "phasec-fullwidth-p",
-    "phasec-fullwidth-p-norebuilt",
-    "routed-page-slot-move",
-    "routed-page-slot-move-noassert",
-    "routed-page-slot-move-notie",
-    "routed-local-f-slot-move",
-    "routed-local-f-slot-move-notie",
-    "desc-open-t-nofront",
-    "chain-env-dead-a-index",
-    "chain-env-dead-a-index-noassert",
-    "chain-env-dead-a-tail",
-    "chain-env-dead-a-tail-noassert",
-    "chain-env-dead-b",
-    // Lane r2e2e-28 (D14's card gate): the F ladder capacity 13 on both sides (`route2_counts::cap_of`):
-    // 26427147's 14-step F bin is then not governed (straight ladders, today's leaf).
-    "gov-fcap-13",
-];
-
-/// The `ZF_R2_FAULT` word, `None` when unset; a word off [`R2_FAULT_WORDS`] panics (in every reader
-/// alike).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_word() -> Option<String> {
-    let w = std::env::var("ZF_R2_FAULT").ok()?;
-    assert!(
-        R2_FAULT_WORDS.contains(&w.as_str()),
-        "ZF_R2_FAULT={w}: not one of {R2_FAULT_WORDS:?}"
-    );
-    Some(w)
-}
-
-/// TEST FAULT (feature `r2-fault`, B7a prototype only; must not exist in any PR): the checkpoint
-/// arms of `ZF_R2_FAULT` for the differential's checkpoints beyond `γ`: `cursor` = one extra draw
-/// on the carried transcript after `γ` (`γ` unchanged, the squeeze cursor moved: level 1 must
-/// fail at the checkpoints), `cursor-gammaonly` = the same with only `γ` asserted (its twin: level
-/// 1 must then EXECUTE, so the checkpoints are what refuse `cursor`). Returns (skew, assert the
-/// checkpoints).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_checkpoint() -> (bool, bool) {
-    match r2_fault_word().as_deref() {
-        Some("cursor") => (true, true),
-        Some("cursor-gammaonly") => (true, false),
-        _ => (false, true),
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, B7a prototype only; must not exist in any PR): the bounded
-/// chain's data-shape closing arm of `ZF_R2_FAULT`: `share-ordinal` = every member share of a
-/// `-chain` group weighs its columns from `γ^0` ([`ShareMutation::OrdinalZero`]: claim and weight
-/// both moved): level 1 must fail at the chain's final check.
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_share() -> ShareMutation {
-    match r2_fault_word().as_deref() {
-        Some("share-ordinal") => ShareMutation::OrdinalZero,
-        _ => ShareMutation::Honest,
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): item 3's descriptor
-/// arms. `desc-open`: the prover's descriptor arena carries the first variable group's opening
-/// `h` moved to another in-envelope height (the digest the leaf binds stays the true one);
-/// `desc-open-noassert`: the same with the digest bind dropped (the chain alone must refuse).
-/// Returns (move the opening, drop the bind).
-/// `desc-height[-noassert]` (item 3 (b)): the first present F slot's B1 height (its record word
-/// and unary bits) moved up by one in the prover's words: phase C, nv and the opening share all
-/// read that ONE copy. Returns (move the opening, move a height, drop the bind).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_desc() -> (bool, bool, bool) {
-    match r2_fault_word().as_deref() {
-        Some("desc-open") => (true, false, false),
-        Some("desc-open-noassert") => (true, false, true),
-        Some("desc-height") => (false, true, false),
-        Some("desc-height-noassert") => (false, true, true),
-        Some(
-            "desc-open-t-noassert"
-            | "desc-open-t-noentry"
-            | "desc-open-t-entryonly"
-            | "desc-open-t-none"
-            | "desc-open-t-nofront"
-            | "routed-slot-move-noassert"
-            | "routed-slot-move-notie"
-            | "routed-present-flip-noassert"
-            | "routed-present-flip-notie"
-            | "routed-present-flip-nochunk"
-            | "routed-present-flip-nochunknotie"
-            | "routed-local-slot-move-noassert"
-            | "routed-local-slot-move-notie"
-            | "routed-local-present-flip-nochunk"
-            | "routed-local-present-flip-nochunknotie"
-            | "routed-page-slot-move-noassert"
-            | "routed-page-slot-move-notie"
-            | "routed-local-f-slot-move-notie"
-            | "local-presence-move-nobind"
-            | "local-presence-move-nostruct",
-        ) => (false, false, true),
-        _ => (false, false, false),
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): D12.3b condition 4's
-/// arms `local-presence-move[-nobind|-nostruct]`. Returns (move the slot, drop the structural
-/// asserts).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_local_presence() -> (bool, bool) {
-    match r2_fault_word().as_deref() {
-        Some("local-presence-move" | "local-presence-move-nobind") => (true, false),
-        Some("local-presence-move-nostruct") => (true, true),
-        _ => (false, false),
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): review
-/// R-ROUTE2-DESC-LEAF M1's descriptor arms: `Some(false)` moves a routed member's slot word,
-/// `Some(true)` marks a table-less unit present (see `Route2Leaf::with_descriptor`); the
-/// `routed-local-*` words (LOCALC M2) apply in the first LOCAL routed group
-/// ([`r2_fault_routed_local`]).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_routed() -> Option<bool> {
-    match r2_fault_word().as_deref() {
-        Some(
-            "routed-slot-move"
-            | "routed-slot-move-noassert"
-            | "routed-slot-move-notie"
-            | "routed-local-slot-move"
-            | "routed-local-slot-move-noassert"
-            | "routed-local-slot-move-notie"
-            | "routed-page-slot-move"
-            | "routed-page-slot-move-noassert"
-            | "routed-page-slot-move-notie"
-            | "routed-local-f-slot-move"
-            | "routed-local-f-slot-move-notie",
-        ) => Some(false),
-        Some("routed-local-present-flip-nochunk" | "routed-local-present-flip-nochunknotie") => {
-            Some(true)
-        }
-        Some(
-            "routed-present-flip"
-            | "routed-present-flip-noassert"
-            | "routed-present-flip-notie"
-            | "routed-present-flip-nochunk"
-            | "routed-present-flip-nochunknotie",
-        ) => Some(true),
-        _ => None,
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): whether the routed
-/// arm applies in a LOCAL group (LOCALC M2's tie) rather than a non-local one.
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_routed_local() -> bool {
-    r2_fault_word().is_some_and(|w| w.starts_with("routed-local-"))
-}
-
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the routed arm's
-/// class when it is aimed at one (`routed-page-*`: the P group, review R-ROUTE2-PAGE's real-data
-/// negative; `routed-local-f-*`: a local F group), else any routed group of the arm's locality.
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_routed_class() -> Option<char> {
-    let w = r2_fault_word()?;
-    if w.starts_with("routed-page-") {
-        Some('P')
-    } else if w.starts_with("routed-local-f-") {
-        // Review R-ROUTE2-LASTK L4: one local slot-move arm stays on a local F group (the
-        // `routed-local-*` words now land in the last K, the first local routed group).
-        Some('F')
-    } else {
-        None
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): review
-/// R-ROUTE2-DESC-LEAF H1's card arm: `desc-open-t[-noassert]` moves ONLY the first variable
-/// group's opening `t` (to another value of its envelope; `h` kept) in the prover's descriptor
-/// words, the digest the leaf binds kept (`-noassert`: the bind dropped, so the commit-OOD entry,
-/// round 0's `[t > p]` and the closing alone must refuse).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_desc_t() -> bool {
-    matches!(
-        r2_fault_word().as_deref(),
-        Some(
-            "desc-open-t"
-                | "desc-open-t-noassert"
-                | "desc-open-t-noentry"
-                | "desc-open-t-entryonly"
-                | "desc-open-t-none"
-                | "desc-open-t-nofront"
-        )
-    )
-}
-
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): which consumers of
-/// a bounded group's opening cells read the layout's `(h, t)` as constants instead (the t-only
-/// arm's factorial): `(entry, chain and closing)`.
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_t_consumers() -> (bool, bool) {
-    match r2_fault_word().as_deref() {
-        Some("desc-open-t-noentry") => (true, false),
-        Some("desc-open-t-entryonly") => (false, true),
-        Some("desc-open-t-none" | "desc-open-t-nofront") => (true, true),
-        _ => (false, false),
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the front at data
-/// shape's twin of the t-only arm: `desc-open-t-nofront` = every consumer (the entry and the local
-/// continuation, the chain and the closing, AND the front's answer absorb) reads the layout's
-/// `(h, t)` as constants, so no consumer reads the moved `t`: every level must PROVE. The host's
-/// words check then refuses the file ("tight proof does not publish the derived words in order":
-/// the published descriptor words carry the moved `t`), an extra layer outside the levels; the
-/// twin's pass is "every level proves", not the cli's exit status. `desc-open-t-none` leaves the
-/// front reading it (must FAIL at level 1 once the front is at data shape).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_t_front_constant() -> bool {
-    matches!(r2_fault_word().as_deref(), Some("desc-open-t-nofront"))
-}
-
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): D13 piece 4's shadow
-/// seed: `Some(bump)` under `front-shadow-seed` (`true`: cv[0] + 1) or `front-shadow-seed-same`
-/// (`false`: the honest values).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_front_shadow() -> Option<bool> {
-    match r2_fault_word().as_deref() {
-        Some("front-shadow-seed") => Some(true),
-        Some("front-shadow-seed-same") => Some(false),
-        _ => None,
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the closing's
-/// data-row arms ([`DataRowMutation`]) on every bounded group.
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_data_row() -> DataRowMutation {
-    match r2_fault_word().as_deref() {
-        Some("closing-opt-ungated") => DataRowMutation::OptionalUngated,
-        Some("closing-tail-ungated") => DataRowMutation::TailUngated,
-        Some("closing-rows-ungated") => DataRowMutation::RowsUngated,
-        Some("closing-eq-ungated") => DataRowMutation::EqUngated,
-        _ => DataRowMutation::Honest,
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, B7a prototype only; must not exist in any PR): the bisect arms
-/// of the `-chain` differential: `ZF_R2_FAULT=only-claim | only-gp | only-weight | only-final |
-/// only-next` asserts that one of its five pairs alone.
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_only_pair() -> Option<usize> {
-    match r2_fault_word().as_deref() {
-        Some("only-claim") => Some(0),
-        Some("only-gp") => Some(1),
-        Some("only-weight") => Some(2),
-        Some("only-final") => Some(3),
-        Some("only-next") => Some(4),
-        _ => None,
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, B7a prototype only; must not exist in any PR): the phase-C
-/// differential's arms: `ZF_R2_FAULT=phasec-fullwidth`: the counted rounds absorb `D_cap` values a
-/// live slot whatever the degree ([`super::route2_phase_c::RoundsMutation::FullWidth`]; VACUOUS on a
-/// group of degree 4 = `D_cap`, which 25475471's one differential group is: card 16:29Z);
-/// `phasec-deadadvance`: a dead round slot's transcript state kept
-/// ([`super::route2_phase_c::RoundsMutation::DeadRoundAdvances`]; every group has dead slots past
-/// its rounds below K = 27), level 1 must fail at the differential's draw.
-/// `phasec-fullwidth-p` (review R-ROUTE2-PHASEC-LEAF L4 with D11's routed P): the same full-width
-/// absorb in the P group only (degree 2, so the arm is not vacuous there); every other group honest;
-/// in both the differential and the replacing mode (R-ROUTE2-PAGE L1). `phasec-fullwidth-p-norebuilt`:
-/// the same with the `rebuilt = residual` assert dropped (its factorial twin).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_phase_c_in(class: char) -> super::route2_phase_c::RoundsMutation {
-    match r2_fault_word().as_deref() {
-        Some(w @ ("phasec-fullwidth-p" | "phasec-fullwidth-p-norebuilt")) if class == 'P' => {
-            eprintln!("R2FAULT {w}: the P group absorbs D_cap values a live round");
-            super::route2_phase_c::RoundsMutation::FullWidth
-        }
-        Some("phasec-fullwidth-p" | "phasec-fullwidth-p-norebuilt") => {
-            super::route2_phase_c::RoundsMutation::Honest
-        }
-        _ => r2_fault_phase_c(),
-    }
-}
-
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_phase_c() -> super::route2_phase_c::RoundsMutation {
-    match r2_fault_word().as_deref() {
-        Some("phasec-fullwidth") => super::route2_phase_c::RoundsMutation::FullWidth,
-        Some("phasec-deadadvance") => super::route2_phase_c::RoundsMutation::DeadRoundAdvances,
-        _ => super::route2_phase_c::RoundsMutation::Honest,
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, B7a prototype only; must not exist in any PR): review
-/// R-ROUTE2-PHASEC-LEAF item 4: `phasec-bump` = the data-shape rebuilt sum plus one with the
-/// transcript intact (level 1 must fail at phase C's `rebuilt = residual`); `phasec-bump-noassert` =
-/// the same with that assert dropped (its twin: level 1 must then EXECUTE, so that assert is what
-/// refuses the bump).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_rebuilt() -> super::route2_phase_c::RebuiltFault {
-    match r2_fault_word().as_deref() {
-        Some("phasec-bump") => super::route2_phase_c::RebuiltFault::Bump,
-        Some("phasec-bump-noassert") => super::route2_phase_c::RebuiltFault::BumpNoAssert,
-        Some("phasec-slot-claimswap") => super::route2_phase_c::RebuiltFault::ClaimSwap,
-        Some("phasec-slot-claimswap-noassert") => {
-            super::route2_phase_c::RebuiltFault::ClaimSwapNoAssert
-        }
-        // Item 3 (c)'s factorial: the rebuilt sum's assert dropped (no bump).
-        Some(
-            "phasec-rank-swap-norebuilt"
-            | "phasec-fullwidth-p-norebuilt"
-            | "phasec-rank-swap-bare"
-            | "phasec-walk-swap-partonly"
-            | "phasec-walk-swap-bare"
-            | "d10-page-swap-noassert"
-            | "d10-fpts-bump-noassert"
-            | "local-split-off-by-one-noassert"
-            | "local-rows-mask-short-noassert",
-        ) => super::route2_phase_c::RebuiltFault::NoAssert,
-        _ => super::route2_phase_c::RebuiltFault::Honest,
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, B7a prototype only; must not exist in any PR): with
-/// TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): with
-/// `ZF_R2_FAULT_GROUP=<g>`, the group-selecting arms (`h2-*`, `slot-absent-rank*`,
-/// `phasec-rank-swap*`, `desc-open*`, `desc-open-t*`) act on group `g` only (KEY_VERSION 4's W
-/// twins: a short walk group is no longer the first F group the arms used to reach).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_target(g: usize) -> bool {
-    std::env::var("ZF_R2_FAULT_GROUP")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .is_none_or(|x| x == g)
-}
-
-/// `ZF_R2_ONLYGROUP=<g>`, only group g takes the bounded chain (every other group native).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_only_group(g: usize) -> bool {
-    std::env::var("ZF_R2_ONLYGROUP")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .is_none_or(|x| x == g)
-}
-
 /// Review R-ROUTE2-CHAIN M2: word offsets of named live cells in one run's round words (the order
 /// [`super::whir_chain::RoundStorage::hint`] reads, mirrored from
 /// [`super::whir_chain::round_words`]'s terms; each round's walk is asserted equal to its word
@@ -2009,6 +1374,7 @@ pub(crate) fn r2_fault_only_group(g: usize) -> bool {
 /// sibling word, the optional round's successor root (only where the final round is 3), the final
 /// round's first sent value, the tail's first message word and the final query nonce.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct ChainSites {
     pub r0_last_value: usize,
     pub r1_sibling: usize,
@@ -2018,6 +1384,7 @@ pub(crate) struct ChainSites {
     pub final_nonce: usize,
 }
 
+#[cfg(test)]
 pub(crate) fn chain_sites(shape: &super::whir_chain::ChainShape) -> ChainSites {
     let dw = shape.digest_words;
     let rf = (0..shape.rounds())
@@ -2072,200 +1439,6 @@ pub(crate) fn chain_sites(shape: &super::whir_chain::ChainShape) -> ChainSites {
     out
 }
 
-/// TEST FAULT (feature `r2-fault`, B7a prototype only; must not exist in any PR): the packer arms
-/// of `ZF_R2_FAULT` on the FIRST F group's chain words (`words`: that group's chains as
-/// `push_chains` wrote them, the run's final value first): `chain-word` = round 0's first
-/// sumcheck coefficient changed (a live word of the bounded chain: level 1 must fail);
-/// `chain-dead` = the run's native final-value word changed (under `stair-replace-chain` no
-/// instruction reads it: the proof must verify; under `rect-chain` the differential asserts it).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_chain(
-    words: &mut [super::word::LfmWord],
-    shape: &super::whir_chain::ChainShape,
-) {
-    let junk = super::word::ext_word(&FEE::new([
-        FE::from(0xC4A1u64),
-        FE::from(7u64),
-        FE::from(9u64),
-    ]));
-    // Rounds start after the run's final value (word 0). A changed word keeps its kind: a felt's
-    // lane 0 moved by one (a value, a nonce), a digest word's lane 0 flipped below 2^32.
-    let sites = chain_sites(shape);
-    let bump = |w: &mut super::word::LfmWord| w[0] += FE::one();
-    let flip = |w: &mut super::word::LfmWord| {
-        use math::field::traits::IsPrimeField;
-        let x = crate::tables::types::GoldilocksField::canonical(w[0].value()) ^ 1;
-        w[0] = FE::from(x);
-    };
-    let at = |k: usize| 1 + k;
-    match r2_fault_word().as_deref() {
-        Some("chain-word") => words[1] = junk,
-        Some("chain-dead") => words[0] = junk,
-        Some("site-r0-last") => bump(&mut words[at(sites.r0_last_value)]),
-        Some("site-r1-sibling") => flip(&mut words[at(sites.r1_sibling)]),
-        Some("site-opt-root") => {
-            if let Some(k) = sites.optional_root {
-                flip(&mut words[at(k)]);
-            }
-        }
-        Some("site-final-value") => bump(&mut words[at(sites.final_value)]),
-        Some("site-tail") => {
-            if let Some(k) = sites.tail_message {
-                bump(&mut words[at(k)]);
-            }
-        }
-        Some("site-final-nonce") => bump(&mut words[at(sites.final_nonce)]),
-        _ => {}
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`, B7a prototype only; must not exist in any PR): the program-side
-/// arms of `ZF_R2_FAULT` for the in-leaf carried entry (review L1): `single` = the carried absorb
-/// hashes ONE occurrence (`CarriedMutation::SingleCopy`: the periodic-copy check kept, the message
-/// changed), `single-noassert` = the same with the gamma assertion skipped (its twin: level 1 must
-/// then EXECUTE, so the gamma assertion is what refuses `single`). Returns (mutation, assert).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_program() -> (CarriedMutation, bool) {
-    match r2_fault_word().as_deref() {
-        Some("single") => (CarriedMutation::SingleCopy, true),
-        Some("single-noassert") => (CarriedMutation::SingleCopy, false),
-        _ => (CarriedMutation::Honest, true),
-    }
-}
-
-/// The test fault's prepared arm (feature `r2-fault`; MUST NOT EXIST IN ANY PR): with
-/// `ZF_R2_FAULT=prepared-fresh`, a replaced group's prepared opening runs on a FRESH fork (the
-/// phase-C tap, before the carried absorb) instead of the carried chain's outgoing fork: review
-/// R-ROUTE2-ADMISSION condition 6's real-data PreparedFreshFork (level 1 must fail: the prepared
-/// opening's checks under other challenges have no execution).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_prepared_fresh() -> bool {
-    r2_fault_word().as_deref() == Some("prepared-fresh")
-}
-
-/// ★ Piece 9 / 10 (B7a mode, the page group of the real leaf): the prepared append on `fork`,
-/// the fork the carried opening's chain left (the outgoing carried fork, fed straight in: a
-/// post-squeeze state), its values gathered by [`emit_prepared_gather`] from the SAME stream
-/// table the carried entry hashed: DECODE at ordinal 0, each prepared page at its member's
-/// ordinal (`decode` / `pages`: `(column ordinal, prefix)` in prepared layout order, per-block
-/// constants here, the descriptor's cells in the tuple program). Returns the prepared `γ` (no
-/// `γ′`: the prepared roots carry no answers); the caller asserts it equal to the native
-/// prepared opening's `γ`.
-pub(crate) fn emit_prepared_append_in_leaf(
-    b: &mut LfmBuilder,
-    mut fork: WhirTranscript,
-    table: &StreamTable,
-    decode: (usize, usize),
-    pages: &[(usize, usize)],
-) -> Result<Ext, String> {
-    let page_prefix = pages.first().map_or(0, |p| p.1);
-    if decode.0 != 0 || pages.iter().any(|p| p.1 != page_prefix) {
-        return Err(format!(
-            "route 2: a prepared stack not at DECODE's ordinal 0 or of two page prefixes ({decode:?}, {pages:?})"
-        ));
-    }
-    let one = b.felt_const(FE::one());
-    let cell = |b: &mut LfmBuilder, ord: usize| MemberOpenCells {
-        present: one,
-        ord0: b.felt_const(FE::from(ord as u64)),
-        pieces: Vec::new(),
-    };
-    let decode_cells = cell(b, decode.0);
-    let page_cells: Vec<MemberOpenCells> = pages.iter().map(|p| cell(b, p.0)).collect();
-    let refs: Vec<&MemberOpenCells> = page_cells.iter().collect();
-    let values = emit_prepared_gather(
-        b,
-        table,
-        &decode_cells,
-        decode.1,
-        &refs,
-        page_prefix,
-        PreparedMutation::Honest,
-    );
-    for v in &values {
-        fork.absorb_ext(b, *v);
-    }
-    Ok(fork.sample_ext(b))
-}
-
-/// TEST FAULT (feature `r2-fault`, B7a prototype only; must not exist in any PR: it dies with the
-/// `ZF_R2_LEAF` switch): `ZF_R2_FAULT` varies the packed cells of [`push_second_occurrence`]
-/// (`tail` = the doubled stream's positions `[C, 2·nmax)`), never the emitted program:
-/// - `none`: nothing (the control arm, same binary);
-/// - `dead`: junk (valid extension words) in every raw cell past `C + nmax` (the full dead blocks:
-///   the proof must verify with the unpoisoned proof's level-1 outputs);
-/// - `periodic`: the required periodic cell `C + nmax − 1` changed (prove must fail);
-/// - `swap`: the second occurrence's first two cells swapped (a factor-only order: must fail);
-/// - `last`: the last live half `2C − 1` changed (must fail).
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault(
-    tail: &mut [super::word::LfmWord],
-    c: usize,
-    nmax: usize,
-) -> Result<(), String> {
-    let Some(fault) = r2_fault_word() else {
-        return Ok(());
-    };
-    let junk = |p: usize| {
-        let f = |k: u64| {
-            FE::from(
-                (p as u64)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    .wrapping_add(k)
-                    >> 3,
-            )
-        };
-        super::word::ext_word(&FEE::new([f(1), f(2), f(3)]))
-    };
-    let at = |p: usize| p - c;
-    if matches!(fault.as_str(), "dead" | "periodic" | "swap" | "last") {
-        eprintln!(
-            "R2FAULT {fault}: carried tail cells C {c} nmax {nmax}{}",
-            if fault == "periodic" && nmax <= c {
-                " (vacuous: no periodic cell)"
-            } else {
-                ""
-            }
-        );
-    }
-    match fault.as_str() {
-        "none" => {}
-        "dead" => {
-            for p in c + nmax..2 * nmax {
-                tail[at(p)] = junk(p);
-            }
-        }
-        "periodic" if nmax > c => tail[at(c + nmax - 1)] = junk(0xBAD),
-        "periodic" => {}
-        "swap" => tail.swap(at(c), at(c + 1)),
-        "last" => tail[at(2 * c - 1)] = junk(0x1A57),
-        // Every other word is a program-side arm (the one list, `R2_FAULT_WORDS`, checked by
-        // `r2_fault_word`): the packed cells are honest.
-        _ => {}
-    }
-    Ok(())
-}
-
-/// The packer's side of [`emit_carried_entry_in_leaf`]: after the first occurrence (the group's
-/// phase-C factor values in member order, = its column values: no shifted table is admitted),
-/// the doubled stream's other `2·nmax − C` cells: the periodic extension up to `C + nmax`, then
-/// canonical zeros.
-pub(crate) fn push_second_occurrence(
-    words: &mut Vec<super::word::LfmWord>,
-    factor_values: &[Vec<FEE>],
-    nmax: usize,
-) {
-    let first: Vec<&FEE> = factor_values.iter().flatten().collect();
-    let c = first.len();
-    for k in c..2 * nmax {
-        if k < c + nmax {
-            words.push(super::word::ext_word(first[k % c]));
-        } else {
-            words.push(super::word::ext_word(&FEE::zero()));
-        }
-    }
-}
-
 /// D-ROUTE2-OPENINGS piece 8c: a post-squeeze transcript appends the first `count` of `stream`
 /// (extensions in NATIVE order: the group's members in member order, each member's columns
 /// contiguous) and draws. The segment is the 32-byte seed then `24·count` bytes, so its length is
@@ -2289,6 +1462,7 @@ pub(crate) fn push_second_occurrence(
 ///
 /// The caller binds `count` (a function of the descriptor's presence cells). Returns the draw;
 /// `tr` leaves after it (the native buffer and cursor).
+#[cfg(test)]
 pub(crate) fn emit_stream_absorb(
     b: &mut LfmBuilder,
     tr: &mut WhirTranscript,
@@ -2301,8 +1475,16 @@ pub(crate) fn emit_stream_absorb(
     // Under BLAKE2b: one final compression at the segment's length, a cell (the data-counter
     // head); the test mutations are BLAKE3's.
     if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
-        return super::route2_b2::emit_stream_absorb_b2(b, tr, stream, count);
+        return super::l1_b2_tails::emit_stream_absorb_b2(b, tr, stream, count);
     }
+    // BLAKE3's arm is the cubic's: three coordinates (24 bytes) a value, here and in
+    // [`stream_blocks`] and [`STREAM_FINAL_AT`]. Under the quartic it would leave every value's
+    // fourth coordinate out of the transcript, so it is refused at emission.
+    assert_eq!(
+        crate::tables::types::EXT_DEGREE,
+        3,
+        "the BLAKE3 stream absorb takes three coordinates a value: not under the quartic extension"
+    );
     let seed = tr
         .squeezed_halves()
         .expect("the stream absorb follows a draw");
@@ -3617,9 +2799,10 @@ mod tests {
 /// group, class P) holding DECODE at the group's first position and the ELF's dense page tables
 /// contiguous after a data offset; its shapes, stack variables and polynomial count are
 /// constants of the ELF (MEASURED one shape over the 51 v0.3.1 statements:
-/// `route2_routing::tests::route2_prepared_stacks_of_fresh_statements`), so its roots and its
+/// `l1_routing::tests::route2_prepared_stacks_of_fresh_statements`), so its roots and its
 /// chain are the entry's constants and only the offset of the first dense page is data.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct PreparedShape {
     /// DECODE's prepared `(columns, variables)`.
     pub decode: (usize, usize),
@@ -3637,6 +2820,7 @@ pub(crate) struct PreparedShape {
 /// is not P, DECODE not first or not at position 0, a non-page table after it, pages not
 /// contiguous, pages of two shapes. `n_stack` and `polys` are the stack's layout's (functions of
 /// the shapes); the entry compares the whole shape with its constant.
+#[cfg(test)]
 pub(crate) fn check_prepared_stacks(
     stacks: &[(usize, char, Vec<(usize, String, (usize, usize))>)],
     groups: usize,
@@ -3690,150 +2874,6 @@ pub(crate) fn check_prepared_stacks(
     ))
 }
 
-/// D-ROUTE2-OPENINGS piece 9: the entry's prepared-stack constants, entry data built offline with
-/// the catalog from the release ELF ([`prepared_entry_of`]): the admitted shape and the stack's
-/// round-0 roots in tree order. The tuple program emits these roots as digest constants (natively
-/// the leaf's `p.roots`), so the program id commits to them; the verifier admits a statement only
-/// when the prepared stack it derives itself, from the ELF it holds and the admitted statement
-/// (DECODE from the ELF's text, the dense pages from its pinned page configs), is this one
-/// ([`check_prepared_entry`]). A height or a shape alone never selects the roots: two inputs with
-/// the same prepared shape have different roots (review R-ROUTE2-8C-R2, piece 9).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PreparedEntry {
-    pub shape: PreparedShape,
-    pub roots: Vec<multilinear::whir_commit::Commitment>,
-}
-
-/// A test-only deviation of [`check_prepared_entry`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum PreparedKeyMutation {
-    Honest,
-    /// The entry selected by its shape (heights) alone: the roots are not compared.
-    HeightOnly,
-}
-
-/// The statement's prepared stacks as [`check_prepared_stacks`] takes them, from a derived plan's
-/// stacks (`(group, tables (slot, AIR, prefix), vars)`) and the admitted frame; with the stack's
-/// layout's `n_stack` and polynomial count (one stack, else zero: the shape check refuses).
-#[allow(clippy::type_complexity)]
-pub(crate) fn prepared_rows(
-    frame: &crate::block_whir::BlockFrame,
-    stacks: &[(
-        usize,
-        &[(usize, usize, usize)],
-        &[usize],
-        &multilinear::stacking::StackedLayout,
-    )],
-) -> Result<
-    (
-        Vec<(usize, char, Vec<(usize, String, (usize, usize))>)>,
-        usize,
-        usize,
-    ),
-    String,
-> {
-    let classes: Vec<char> = crate::block_whir::slot_plan::slot_schedule(frame)?
-        .classes
-        .chars()
-        .collect();
-    let refs = frame.airs.air_refs();
-    let rows = stacks
-        .iter()
-        .map(|&(group, tables, vars, _)| {
-            (
-                group,
-                classes.get(group).copied().unwrap_or('?'),
-                tables
-                    .iter()
-                    .zip(vars)
-                    .map(|(&(slot, air, n), &v)| {
-                        (
-                            slot,
-                            crate::block_whir::slot_plan::kind_of(refs[air].name()),
-                            (n, v),
-                        )
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-    let (n_stack, polys) = match stacks {
-        [(_, _, _, layout)] => (layout.n_stack(), layout.num_polys()),
-        _ => (0, 0),
-    };
-    Ok((rows, n_stack, polys))
-}
-
-/// Offline (the catalog build, C1): the entry's prepared constants from the release ELF's derived
-/// stack (`roots` the derived round-0 roots, in tree order).
-#[allow(clippy::type_complexity)]
-pub(crate) fn prepared_entry_of(
-    frame: &crate::block_whir::BlockFrame,
-    stacks: &[(
-        usize,
-        &[(usize, usize, usize)],
-        &[usize],
-        &multilinear::stacking::StackedLayout,
-    )],
-    roots: &[multilinear::whir_commit::Commitment],
-) -> Result<PreparedEntry, String> {
-    let (rows, n_stack, polys) = prepared_rows(frame, stacks)?;
-    let (shape, _) = check_prepared_stacks(&rows, frame.sizes.len(), n_stack, polys)?;
-    Ok(PreparedEntry {
-        shape,
-        roots: roots.to_vec(),
-    })
-}
-
-/// ★ Admission (piece 9): the verifier's own prepared stack (derived from the ELF it holds and the
-/// admitted statement, never read from a proof) must be the entry's: the admitted shape
-/// ([`check_prepared_stacks`]) equal to the entry's, and the derived roots equal to the entry's,
-/// in order. Returns the first dense page's position in the page group (the one prepared datum
-/// the tuple program reads as a cell). A named refusal otherwise.
-#[allow(clippy::type_complexity)]
-pub(crate) fn check_prepared_entry(
-    entry: &PreparedEntry,
-    frame: &crate::block_whir::BlockFrame,
-    stacks: &[(
-        usize,
-        &[(usize, usize, usize)],
-        &[usize],
-        &multilinear::stacking::StackedLayout,
-    )],
-    derived_roots: &[multilinear::whir_commit::Commitment],
-    mutation: PreparedKeyMutation,
-) -> Result<usize, String> {
-    let (rows, n_stack, polys) = prepared_rows(frame, stacks)?;
-    let (shape, first) = check_prepared_stacks(&rows, frame.sizes.len(), n_stack, polys)?;
-    if shape != entry.shape {
-        return Err(format!(
-            "route 2: the statement's prepared stack {shape:?} is not the entry's {:?}",
-            entry.shape
-        ));
-    }
-    if mutation == PreparedKeyMutation::HeightOnly {
-        return Ok(first);
-    }
-    if derived_roots.len() != entry.roots.len() {
-        return Err(format!(
-            "route 2: the derived prepared stack has {} roots, the entry {}",
-            derived_roots.len(),
-            entry.roots.len()
-        ));
-    }
-    if let Some(i) = derived_roots
-        .iter()
-        .zip(&entry.roots)
-        .position(|(d, e)| d != e)
-    {
-        return Err(format!(
-            "route 2: prepared root {i} derived from the ELF is not the entry's"
-        ));
-    }
-    Ok(first)
-}
-
 /// A test-only deviation of [`emit_prepared_gather`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3858,6 +2898,7 @@ pub(crate) enum PreparedMutation {
 /// present, and the values are the stream table's reads at each slot's ordinal (the same cells
 /// the partition walk checked, [`emit_member_partition`]); the caller hands them to the native
 /// stacked verifier with the constant layout and roots.
+#[cfg(test)]
 pub(crate) fn emit_prepared_gather(
     b: &mut LfmBuilder,
     table: &StreamTable,
@@ -4104,6 +3145,7 @@ pub(crate) struct ChainCase {
 impl ChainCase {
     /// The rounds that open a tree and check queries: round 0 through the final-polynomial round
     /// (every round without one).
+    #[cfg(test)]
     pub(crate) fn queried(&self) -> std::ops::Range<usize> {
         0..self.final_at.map_or(self.schedule.len(), |(r, _)| r + 1)
     }
@@ -4114,12 +3156,14 @@ impl ChainCase {
     }
 
     /// Round `r`'s path siblings `d − c`.
+    #[cfg(test)]
     pub(crate) fn siblings(&self, r: usize) -> usize {
         self.depth(r) - self.caps[r]
     }
 }
 
 /// [`ChainCase`] at `(h, t)` under `config` (the frame's: the leaf's own chain config).
+#[cfg(test)]
 pub(crate) fn chain_case(
     config: &multilinear::whir_chain::ChainConfig,
     h: usize,
@@ -4141,7 +3185,9 @@ pub(crate) fn chain_case(
 
 /// The stack cap the opening envelope is written for (the BLAKE3 base's).
 pub(crate) const OPENING_STACK_CAP: usize = 27;
+#[cfg(test)]
 const SHORT_F_MIN_HEIGHT: usize = 15;
+#[cfg(test)]
 const REGULAR_F_MIN_HEIGHT: usize = 21;
 
 /// D-ROUTE2-OPENINGS section 2: the admitted `(h, t)` of a group's carried opening, by class and
@@ -4149,6 +3195,7 @@ const REGULAR_F_MIN_HEIGHT: usize = 21;
 /// at `(27, 4)`. The last K group is at 27 with 1–4 polynomials, W at 21–27 with 1–4,
 /// and P at 26 or 27 with one. F adds single-polynomial openings at heights 15–20
 /// to its regular heights of 21–27 with 1–4 polynomials. Returns the selector ranges.
+#[cfg(test)]
 pub(crate) fn opening_envelope(
     class: char,
     last_k: bool,
@@ -4167,6 +3214,7 @@ pub(crate) fn opening_envelope(
 }
 
 /// Whether the descriptor can carry this opening. Short F groups are single-polynomial.
+#[cfg(test)]
 pub(crate) fn opening_allowed(class: char, last_k: bool, h: usize, t: usize) -> bool {
     opening_envelope(class, last_k).is_some_and(|(hs, ts)| hs.contains(&h) && ts.contains(&t))
         && (class != 'F' || h >= REGULAR_F_MIN_HEIGHT || t == 1)
@@ -4176,6 +3224,7 @@ pub(crate) fn opening_allowed(class: char, last_k: bool, h: usize, t: usize) -> 
 /// tables' shapes at the format's stack cap) inside its class's envelope ([`opening_envelope`]);
 /// returns them in group order. A named refusal otherwise ("route 2: group g (class c) opens 2^h
 /// in t polynomials, outside the entry's envelope"), and for a format whose stack cap is not 27.
+#[cfg(test)]
 pub(crate) fn check_opening_shapes(
     frame: &crate::block_whir::BlockFrame,
 ) -> Result<Vec<(usize, usize)>, String> {
@@ -4216,6 +3265,7 @@ pub(crate) fn check_opening_shapes(
 /// `(h, t)`: every F and W, the P, the last K; full K, C and E are pinned at `(27, 4)`). The ONE
 /// definition: [`opening_groups`], the leaf's and the packer's
 /// [`super::whir_block::r2_variable_group`] and the descriptor's opening cells all call it.
+#[cfg(test)]
 pub(crate) fn is_variable_class(class: char, last_k: bool) -> bool {
     opening_envelope(class, last_k)
         .is_some_and(|(hs, ts)| hs.start() != hs.end() || ts.start() != ts.end())
@@ -4224,6 +3274,7 @@ pub(crate) fn is_variable_class(class: char, last_k: bool) -> bool {
 /// The groups whose opening `(h, t)` is data, in group order, with their envelopes: the last K,
 /// every F and W, and the P (full K, C and E are pinned at `(27, 4)` and carry no record).
 #[allow(clippy::type_complexity)]
+#[cfg(test)]
 pub(crate) fn opening_groups(
     classes: &str,
 ) -> Vec<(
@@ -4246,6 +3297,7 @@ pub(crate) fn opening_groups(
 /// The descriptor's opening record (D-ROUTE2-OPENINGS section 2): `h, t` for each group of
 /// [`opening_groups`], in group order. `openings` is every group's `(h, t)` (the admitted
 /// layout's); a pinned group must be at its pin. A named refusal otherwise.
+#[cfg(test)]
 pub(crate) fn opening_record(
     classes: &str,
     openings: &[(usize, usize)],
@@ -4282,11 +3334,14 @@ pub(crate) fn opening_record(
 /// from `t`'s one-hot.
 #[derive(Clone, Debug)]
 pub(crate) struct OpeningCells {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub group: usize,
     pub h: Felt,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub t: Felt,
     pub h_onehot: Vec<(usize, Felt)>,
     pub t_onehot: Vec<(usize, Felt)>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub index_vars: Felt,
 }
 
@@ -4346,6 +3401,7 @@ pub(crate) fn chain_t_onehot(b: &mut LfmBuilder, t_onehot: &[(usize, Felt)]) -> 
 
 /// The opening record's cells for `classes` from arena words `*at..` ([`opening_record`]'s
 /// order); returns each variable group's cells and the words to hash.
+#[cfg(test)]
 pub(crate) fn emit_opening_cells(
     b: &mut LfmBuilder,
     arena: super::instr::ArenaId,
@@ -4888,7 +3944,7 @@ pub(crate) fn emit_index_sumcheck(
     mutation: IndexMutation,
 ) -> IndexSumcheck {
     use super::builder::Bit;
-    use super::route2_counts::mux_squeezed_state;
+    use super::l1_counts::mux_squeezed_state;
     assert_eq!(
         messages.len(),
         R0_DATA_MESSAGES + R0_INDEX_MESSAGES,
@@ -4994,6 +4050,7 @@ pub(crate) fn emit_index_sumcheck(
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CommitLabel {
     Const(u64),
+    #[cfg_attr(not(test), allow(dead_code))]
     Cell(Felt),
 }
 
@@ -5018,6 +4075,7 @@ impl CommitLabel {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_commit_ood_entry(
     b: &mut LfmBuilder,
     label: CommitLabel,
@@ -5186,6 +4244,7 @@ pub(crate) fn emit_r0_path(
 /// `c = min(8, d, ⌈log₂ Q⌉)` with `Q` 57 / 46 / 39 (piece 1's oracle asserts it per site). The
 /// program reads each site's height off the admitted cases ([`site_cap`]): at 160 bits round 1's
 /// is 7 (`Q₁ = 74`), so no emission reads this constant; the 128-bit tests do.
+#[cfg(test)]
 pub(crate) const SITE_CAP: usize = 6;
 
 /// The cap height of a site's tree, the native `ChainShape::caps` at the round `round_of` names,
@@ -5233,6 +4292,7 @@ pub(crate) enum Site {
     /// Round 2 where the final round is 3 (inert where the final round is 2).
     Optional,
     /// The final-polynomial round (1, 2 or 3 by `h`).
+    #[cfg_attr(not(test), allow(dead_code))]
     Final,
 }
 
@@ -5688,6 +4748,7 @@ pub(crate) struct SuccessorOut {
     pub ood_gamma: Ext,
     pub ood_point: Vec<Ext>,
     pub next_cap: super::merkle_cap::CapCells,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub folds: Vec<Ext>,
     pub shift: Vec<(Ext, Vec<Felt>)>,
 }
@@ -6187,10 +5248,12 @@ pub(crate) struct ChainOut {
     pub data0: Vec<Ext>,
     pub rho: [Ext; R0_INDEX_MESSAGES],
     pub eqs: [Ext; R0_MAX_POLYS],
+    #[allow(dead_code)]
     pub r0: SuccessorOut,
     pub first: SuccessorOut,
     pub optional: SuccessorOut,
     pub final_alphas: Vec<Ext>,
+    #[allow(dead_code)]
     pub fin: FinalOut,
     pub tail: Tail,
     pub final_value: Ext,
@@ -6224,9 +5287,6 @@ pub(crate) fn emit_chain_bounded(
     let cap0 =
         super::merkle_cap::CapCells::authenticate_at_live(b, w.r0_cap, R0_CAP, root_lanes, None)
             .with_word_tables(b);
-    #[cfg(feature = "r2-fault")]
-    let (index_mutation, tail_mutation) = r2_fault_dead_a();
-    #[cfg(not(feature = "r2-fault"))]
     let (index_mutation, tail_mutation) = (IndexMutation::Honest, TailMutation::Honest);
     let idx = emit_index_sumcheck(b, tr, claimed, w.r0_messages, &s.leaf, index_mutation);
     let r0 = emit_round0_body(
@@ -6416,6 +5476,7 @@ impl DeadSlot {
     }
 
     /// Class (b)'s categories (the junk tests' one-at-a-time list).
+    #[cfg(test)]
     pub(crate) const FREE: [Self; 7] = [
         Self::R0Value,
         Self::R0Sibling,
@@ -6434,7 +5495,9 @@ impl DeadSlot {
 /// constants unless `asserted` is set (then hinted too: junk there must be refused).
 pub(crate) enum DeadCells {
     /// Zero constants; the zero digest word packed once (as the leaf always had it).
+    #[cfg_attr(not(test), allow(dead_code))]
     Zero(Option<super::builder::Cell>),
+    #[cfg_attr(not(test), allow(dead_code))]
     Hinted {
         arena: super::instr::ArenaId,
         at: u32,
@@ -6572,21 +5635,6 @@ impl ChainWiresOwned {
             },
             tail: &self.tail,
         }
-    }
-
-    /// B7a (per block): the bounded wires of a native run's chain (`rounds` at `shape`, the run's
-    /// true `(h, t)`), its cells placed at the envelope's widest slots (`cases`): round 0's index
-    /// messages at their slots, its leaf values padded to four blocks, its path right-aligned;
-    /// successor and final paths left-aligned; the final values padded to 512; the optional round
-    /// all zero where this `h` has none; the tail's messages padded to nine. Every dead cell is a
-    /// zero constant (canonical).
-    pub(crate) fn from_native(
-        b: &mut LfmBuilder,
-        rounds: &[super::whir_chain::ChainRoundWires<'_>],
-        shape: &super::whir_chain::ChainShape,
-        cases: &[(usize, ChainCase)],
-    ) -> Result<Self, String> {
-        Self::from_native_with(b, rounds, shape, cases, &mut DeadCells::Zero(None))
     }
 
     /// [`Self::from_native`] with the dead slots from `dead` (zero constants, or hinted cells).
@@ -6797,6 +5845,7 @@ impl ChainWiresOwned {
 /// Packer / arena layout (review R-ROUTE2-H1-CLOSING M2): a successor site's cells in the ONE
 /// canonical order ([`ChainWiresOwned::walk`]).
 impl SuccessorOwned {
+    #[cfg(test)]
     fn walk(
         &self,
         f: &mut dyn FnMut(Cell) -> Cell,
@@ -6833,6 +5882,7 @@ impl SuccessorOwned {
     }
 }
 
+#[cfg(test)]
 fn walk_digest(
     d: super::edsl::WrapDigest,
     f: &mut dyn FnMut(Cell) -> Cell,
@@ -6843,6 +5893,7 @@ fn walk_digest(
     super::edsl::WrapDigest::from_cells(&cells)
 }
 
+#[cfg(test)]
 fn walk_digests(
     v: &[super::edsl::WrapDigest],
     f: &mut dyn FnMut(Cell) -> Cell,
@@ -6852,6 +5903,7 @@ fn walk_digests(
     v.iter().map(|&d| walk_digest(d, f, lens)).collect()
 }
 
+#[cfg(test)]
 fn walk_ext2(
     v: &[Vec<Ext>],
     f: &mut dyn FnMut(Cell) -> Cell,
@@ -6873,12 +5925,14 @@ impl ChainWiresOwned {
     /// [`Self::from_native_with`] put each native word) and `lens` records every vector's length
     /// and every digest's width in the same order (the envelope's dims: equal at every admitted
     /// `(h, t)` of a class).
+    #[cfg(test)]
     pub(crate) fn walk(&self, f: &mut dyn FnMut(Cell) -> Cell, lens: &mut Vec<usize>) -> Self {
         self.walk_labeled(f, lens, &mut |_, _| {})
     }
 
     /// [`Self::walk`], with `label(site, field)` called before each field (the tests' per-field
     /// live-word arms).
+    #[cfg(test)]
     pub(crate) fn walk_labeled(
         &self,
         f: &mut dyn FnMut(Cell) -> Cell,
@@ -6959,6 +6013,7 @@ impl ChainWiresOwned {
     }
 
     /// Each canonical cell's (site, field) label.
+    #[cfg(test)]
     pub(crate) fn cell_labels(&self) -> Vec<(&'static str, &'static str)> {
         let cur = std::cell::Cell::new(("", ""));
         let mut out = Vec::new();
@@ -6974,6 +6029,7 @@ impl ChainWiresOwned {
     }
 
     /// Every cell in the canonical order.
+    #[cfg(test)]
     pub(crate) fn cells(&self) -> Vec<Cell> {
         let mut out = Vec::new();
         self.walk(
@@ -6987,6 +6043,7 @@ impl ChainWiresOwned {
     }
 
     /// The envelope's dims (every length in the canonical order).
+    #[cfg(test)]
     pub(crate) fn dims(&self) -> Vec<usize> {
         let mut lens = Vec::new();
         self.walk(&mut |c| c, &mut lens);
@@ -6998,6 +6055,7 @@ impl ChainWiresOwned {
 /// (as [`super::whir_chain::try_push_round_words`] writes them), or a dead slot (the packer writes
 /// zero, the canonical value; class (a) slots must be zero, class (b) are free).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) enum EnvelopeSlot {
     Native(u32),
     Dead(DeadSlot, DeadKind),
@@ -7008,11 +6066,13 @@ pub(crate) enum EnvelopeSlot {
 /// never emitted): the leaf hints a struct of that shape at fixed arena offsets
 /// ([`hint_envelope`]); `slots[k]` is envelope word `k`'s source at one native `(h, t)`, read off
 /// [`ChainWiresOwned::from_native_with`] itself (the reviewed placement; no second copy).
+#[cfg(test)]
 pub(crate) struct EnvelopeLayout {
     pub(crate) template: ChainWiresOwned,
     pub(crate) slots: Vec<EnvelopeSlot>,
 }
 
+#[cfg(test)]
 impl EnvelopeLayout {
     /// The envelope's words (one per cell): the arena a variable group's chain takes in X.
     pub(crate) fn words(&self) -> usize {
@@ -7021,6 +6081,7 @@ impl EnvelopeLayout {
 }
 
 /// A run's shape at `t` polynomials (the run itself for one).
+#[cfg(test)]
 pub(crate) fn run_shape_at(
     shape: &super::whir_chain::ChainShape,
     t: usize,
@@ -7028,6 +6089,7 @@ pub(crate) fn run_shape_at(
     if t > 1 { shape.run(t) } else { shape.clone() }
 }
 
+#[cfg(test)]
 type LayoutCache = std::sync::Mutex<Vec<(String, std::sync::Arc<EnvelopeLayout>)>>;
 
 /// [`EnvelopeLayout`] of a native run at `run_shape` (its true `(h, t)`) inside `cases` (the
@@ -7036,6 +6098,7 @@ type LayoutCache = std::sync::Mutex<Vec<(String, std::sync::Arc<EnvelopeLayout>)
 /// placed by [`ChainWiresOwned::from_native_with`] with every dead cell hinted from arena 1, then
 /// each canonical cell traced back to its hint. Refuses a placement that drops or repeats a native
 /// word (every proof word lands in exactly one live slot).
+#[cfg(test)]
 pub(crate) fn envelope_layout(
     run_shape: &super::whir_chain::ChainShape,
     cases: &[(usize, ChainCase)],
@@ -7121,6 +6184,7 @@ pub(crate) fn envelope_layout(
 /// the chain shape at a height; `polys`: the class's admitted counts). Its template's dims are the
 /// envelope's at every admitted `(h, t)` (refused otherwise, so the arena a variable group takes is
 /// a class constant).
+#[cfg(test)]
 pub(crate) fn envelope_of(
     shape_at: &dyn Fn(usize) -> super::whir_chain::ChainShape,
     cases: &[(usize, ChainCase)],
@@ -7145,6 +6209,7 @@ pub(crate) fn envelope_of(
 /// The leaf's side of the arena layout: a variable group's chain wires hinted at the envelope's
 /// fixed offsets (`at` advances by the class constant [`EnvelopeLayout::words`]), every slot a
 /// witness cell, in the canonical order the packer ([`push_envelope_chain`]) writes.
+#[cfg(test)]
 pub(crate) fn hint_envelope(
     b: &mut LfmBuilder,
     arena: super::instr::ArenaId,
@@ -7164,6 +6229,7 @@ pub(crate) fn hint_envelope(
 /// The packer's side: a native run's round words (`native`, as
 /// [`super::whir_chain::try_push_round_words`] wrote them, without the run's final value) placed at
 /// the envelope's slots (`layout` at that run's `(h, t)`); every dead slot zero.
+#[cfg(test)]
 pub(crate) fn push_envelope_chain(
     words: &mut Vec<super::word::LfmWord>,
     native: &[super::word::LfmWord],
@@ -7182,7 +6248,7 @@ pub(crate) fn push_envelope_chain(
 
 /// A junk word of a dead cell's kind (the junk tests and the `chain-env-dead-b` fault): a felt's
 /// lane 0, an extension's three lanes, a digest word's four `u32` lanes.
-#[cfg(any(test, feature = "r2-fault"))]
+#[cfg(test)]
 pub(crate) fn dead_junk(kind: DeadKind, i: u64) -> super::word::LfmWord {
     let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD00D;
     match kind {
@@ -7194,21 +6260,6 @@ pub(crate) fn dead_junk(kind: DeadKind, i: u64) -> super::word::LfmWord {
             FE::zero(),
         ],
         DeadKind::Word => core::array::from_fn(|l| FE::from((x >> (8 * l)) & 0xFFFF_FFFF)),
-    }
-}
-
-/// TEST FAULT (feature `r2-fault`; MUST NOT EXIST IN ANY PR): the class (a) asserts dropped by the
-/// packer / arena layout's factorial arms (`chain-env-dead-a-index-noassert`: round 0's dead index
-/// messages' `(1 - live)·v = 0`; `chain-env-dead-a-tail-noassert`: the tail's). Returns (index,
-/// tail) mutations.
-#[cfg(feature = "r2-fault")]
-pub(crate) fn r2_fault_dead_a() -> (IndexMutation, TailMutation) {
-    match r2_fault_word().as_deref() {
-        Some("chain-env-dead-a-index-noassert") => {
-            (IndexMutation::NoDeadZero, TailMutation::Honest)
-        }
-        Some("chain-env-dead-a-tail-noassert") => (IndexMutation::Honest, TailMutation::NoDeadZero),
-        _ => (IndexMutation::Honest, TailMutation::Honest),
     }
 }
 
@@ -7541,6 +6592,14 @@ pub(crate) fn emit_final_hash(
     }
     #[allow(unreachable_code)]
     let full = |l: usize| 3 * l / 8;
+    // BLAKE3's arm is the cubic's: `3L/8` full blocks of 24-byte values. `halves` above holds
+    // every coordinate, so under the quartic the blocks would be cut in the wrong places: refused
+    // at emission.
+    assert_eq!(
+        crate::tables::types::EXT_DEGREE,
+        3,
+        "the BLAKE3 final hash takes 24 bytes a value: not under the quartic extension"
+    );
     let word = |b: &mut LfmBuilder, at: usize| {
         b.pack_word([halves[at], halves[at + 1], halves[at + 2], halves[at + 3]])
     };
@@ -7691,6 +6750,14 @@ fn final_hash_b2(
         let (at, end) = (BLOCK_HALVES * full(l), len_halves(l));
         let live = &halves[at..end];
         let with_nonce: Vec<Felt> = live.iter().copied().chain(nb).collect();
+        // `pack` reads one block: a last block with no room for the nonce's eight bytes would
+        // be packed without them. Every admitted `L` leaves room (10 halves live at 40-byte
+        // nodes, 8 at 32); a new size that does not is refused here, at emission.
+        assert!(
+            with_nonce.len() <= BLOCK_HALVES,
+            "the final message's last block ({} halves at L = {l}) has no room for the nonce",
+            live.len()
+        );
         let t = (4 * end) as u64;
         let (seed_halves, seed_t) = if mutation == FinalMutation::NonceBeforeSeed {
             (with_nonce.as_slice(), t + 8)
@@ -7971,8 +7038,10 @@ pub(crate) fn emit_tile_values(
 /// What the final round hands the tail: the normalized values (512 slots, zero past `L`), and
 /// the tiled values' power coefficients (one max-width transform: zero above `2^v`).
 pub(crate) struct FinalOut {
+    #[allow(dead_code)]
     pub values: Vec<Ext>,
     pub tiled: Vec<Ext>,
+    #[allow(dead_code)]
     pub coefficients: Vec<Ext>,
 }
 
@@ -8129,7 +7198,7 @@ pub(crate) fn emit_tail(
     mutation: TailMutation,
 ) -> Tail {
     use super::builder::Bit;
-    use super::route2_counts::mux_squeezed_state;
+    use super::l1_counts::mux_squeezed_state;
     assert_eq!(messages.len(), TAIL_SLOTS, "the tail's slots");
     assert!(
         v_onehot
@@ -12785,15 +11854,13 @@ mod carried_tests {
         let tuple = "KKCFP";
         let classes: Vec<Option<char>> = tuple.chars().map(Some).collect();
         let full_k: Vec<usize> = std::iter::repeat_n(1_480, 5).chain([7]).collect();
-        let routed: Vec<usize> = super::super::route2_routing::routed_groups(
-            tuple,
-            super::super::route2_routing::route_caps,
-        )
-        .expect("routed groups")
-        .into_iter()
-        .filter(|x| x.1 == 'K')
-        .map(|x| x.0)
-        .collect();
+        let routed: Vec<usize> =
+            super::super::l1_routing::routed_groups(tuple, super::super::l1_routing::route_caps)
+                .expect("routed groups")
+                .into_iter()
+                .filter(|x| x.1 == 'K')
+                .map(|x| x.0)
+                .collect();
         assert_eq!(routed, vec![1], "the last K alone is routed");
         for r in 1..=5usize {
             let last: Vec<usize> = std::iter::repeat_n(1_480, r).chain([7]).collect();

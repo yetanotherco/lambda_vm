@@ -1965,7 +1965,7 @@ fn route2_bounded_ladder_compressions_are_the_cost_models() {
     ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
 )]
 fn a_routed_group_walk_is_the_host() {
-    use super::route2_routing::{
+    use super::l1_routing::{
         RouteCaps, emit_route_cells, emit_routed_group_g, hint_routed_wires, push_routed_words,
         route_arena_at, route_of_plan,
     };
@@ -2152,14 +2152,14 @@ fn a_routed_group_walk_is_the_host() {
 }
 
 /// ★ Route 2, B6 (kinds slice 5b in production form): a table's C-phase term at a data height
-/// (`route2_phase_c::emit_term_at_height`: unary height cells, admitted heights `2..=6`) equals
+/// (`l1_phase_c::emit_term_at_height`: unary height cells, admitted heights `2..=6`) equals
 /// the leg's own `emit_table_term` at the table's height, for four kinds (a shifted table, an
 /// unshifted one, fans of 5 and 7 interactions) at heights 2..=6, under pseudo-random challenges,
 /// claim point, factor values and padding. A height below the kind's lowest admitted one has no
 /// execution.
 #[test]
 fn a_term_at_a_data_height_is_the_legs_term() {
-    use super::route2_phase_c::emit_term_at_height;
+    use super::l1_phase_c::emit_term_at_height;
     use super::whir_batch::{PairWires, TablePairWires, TermContext, emit_table_term};
     use super::whir_poly::emit_challenge_powers;
     use super::word::base_word;
@@ -2306,12 +2306,12 @@ fn a_term_at_a_data_height_is_the_legs_term() {
     ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
 )]
 fn a_routed_group_phase_c_at_data_shape_is_the_host() {
-    use super::route2_phase_c::{
+    use super::l1_phase_c::{
         ClaimedMutation, RebuiltMutation, RoundsMutation, SplitMutation, emit_claim_split,
         emit_claimed_sum, emit_counted_rounds, emit_degree_onehot, emit_rebuilt_sum,
         emit_term_at_height,
     };
-    use super::route2_routing::{
+    use super::l1_routing::{
         RouteCaps, RouteMutation, emit_phase_c_entry, emit_route_cells, emit_routed_stream,
         hint_routed_wires, push_routed_words, route_arena_at, route_of_plan,
     };

@@ -238,17 +238,13 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     // The published file: `LVBLOCK3`, its version, the default profile's code,
     // its last level's tight body; the profile's chain stop and last level.
     // Version 14 since level 1's page order version 2; 15 under the canonical
-    // tiers, 32 under design B change U and 44 under its layout v3 (a format
-    // each, refused by the other builds by name).
+    // tiers and 44 under design B (a format each, refused by the other builds
+    // by name).
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
     let version = if cfg!(all(feature = "blake2b-320", feature = "canon-tiers")) {
-        48
-    } else if cfg!(feature = "tier-eval") {
-        if cfg!(feature = "designb-v3") { 46 } else { 36 }
+        if cfg!(feature = "designb-v3") { 50 } else { 48 }
     } else if cfg!(feature = "designb-v3") {
         44
-    } else if cfg!(feature = "tier-key") {
-        32
     } else if cfg!(feature = "canon-tiers") {
         15
     } else {
@@ -256,11 +252,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     };
     assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, version);
     // A tier chain's file closes with its Merkle frontiers; every other file carries paths.
-    let wire = if cfg!(feature = "tier-key") && !cfg!(feature = "tier-eval") {
-        4
-    } else {
-        3
-    };
+    let wire = if cfg!(feature = "designb-v3") { 4 } else { 3 };
     assert_eq!(super::last_level::BLOCK_WIRE_CODE, wire);
     assert_eq!(super::last_level::TIGHT_WIRE_CODE, 3);
     assert_eq!(ProofCompression::DEFAULT, ProofCompression::One);
@@ -446,7 +438,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
             ][..],
         ),
         (
-            "prove_blake3_block_compression_fixed",
+            "prove_blake3_block_compression",
             &[
                 "let format = crate::block_whir::BlockFormat::DEFAULT;",
                 "compression.stop(),",
@@ -475,7 +467,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
     }
     let prove = body(cli, "prove_block_to");
     for call in [
-        "prove_blake3_block_compression_fixed(elf, input, level, stream_wrap, fixed)",
+        "prove_blake3_block_compression(elf, input, level, stream_wrap)",
         "BlockLevelsFile::of_compression(&run, level)?",
         "file.to_published_bytes(level)?",
     ] {
@@ -915,14 +907,7 @@ fn the_default_block_entry_in_its_own_process() {
             // The small guest's output is not the entry's 192 bytes (rule 2): the pin off on
             // this thread so governance reaches the statement rules.
             super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
-            let g = super::whir_block::r2_leaf_governs(
-                elf.as_slice().into(),
-                &frame,
-                &m.view(),
-                &format,
-                &opts,
-            )
-            .err();
+            let g = super::whir_block::r2_governs_in(&frame, &m.view(), &format).err();
             super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
             let g = g.unwrap_or_else(|| panic!("{name}: not governed"));
             assert!(
@@ -3611,7 +3596,7 @@ fn the_word_chips_in_their_own_process() {
 
 /// ★ D14 condition (c) (box CPU): a statement route-2 governance does not govern proves and
 /// verifies end to end on the default path with STRAIGHT ladders (main's), and the former refusal
-/// (`route2_counts::ladder_caps`, the default verifier's on this branch before D14) refuses it. The
+/// (`l1_counts::ladder_caps`, the default verifier's on this branch before D14) refuses it. The
 /// F class capacity is lowered to 0 and the output pin is off on this thread (every F bin is over
 /// the capacity), so governance's reason on this thread is the ladder steps (or the statement
 /// rules, printed); a derivation on another thread sees the real pin and does not govern this
@@ -3620,8 +3605,8 @@ fn the_word_chips_in_their_own_process() {
 #[test]
 #[ignore = "proves a small block under the default format; box CPU"]
 fn an_over_cap_statement_proves_and_verifies_with_straight_ladders() {
-    use super::route2_counts::{CAP_OVERRIDE, ladder_caps};
-    use super::whir_block::{R2_GOV_RULES, r2_leaf_governs};
+    use super::l1_counts::{CAP_OVERRIDE, ladder_caps};
+    use super::whir_block::{R2_GOV_RULES, r2_governs_in};
     let level = ProofCompression::DEFAULT;
     let format = BlockFormat::DEFAULT;
     let opts = super::proof::block_base_options_under(&format.zf);
@@ -3641,15 +3626,9 @@ fn an_over_cap_statement_proves_and_verifies_with_straight_ladders() {
     let (frame, _) =
         crate::block_whir::admit_block_statement(file.statement.view(), &elf, &opts, &format)
             .expect("admitted");
-    let reason = r2_leaf_governs(
-        elf.as_slice().into(),
-        &frame,
-        &file.statement.view(),
-        &format,
-        &opts,
-    )
-    .err()
-    .expect("not governed");
+    let reason = r2_governs_in(&frame, &file.statement.view(), &format)
+        .err()
+        .expect("not governed");
     let old = ladder_caps(&frame, &format).err();
     CAP_OVERRIDE.with(|c| c.set(None));
     super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));

@@ -269,7 +269,7 @@ fn each_groups_local_challenges_are_the_host_verifiers() {
     let arena: Vec<Vec<LfmWord>> = super::whir_block::leaf_arena_under(
         &proof.proof.roots,
         &proof.commit_ood,
-        plan.r2_descriptor_words(),
+        &[],
         Vec::new(),
         plan.wrap_hash(),
     );

@@ -104,26 +104,6 @@ impl TightParts {
             + self.reduces
             + self.answers
     }
-
-    pub(crate) fn named(&self) -> [(&'static str, usize); 15] {
-        [
-            ("state", self.state),
-            ("roots", self.roots),
-            ("whir_msgs", self.whir_msgs),
-            ("successor", self.successor),
-            ("nonces", self.nonces),
-            ("open_values", self.open_values),
-            ("path_bitmaps", self.path_bitmaps),
-            ("merkle", self.merkle),
-            ("final_value", self.final_value),
-            ("bus_sparse", self.bus_sparse),
-            ("gkr_sparse", self.gkr_sparse),
-            ("sumchecks", self.sumchecks),
-            ("factors", self.factors),
-            ("reduces", self.reduces),
-            ("answers", self.answers),
-        ]
-    }
 }
 
 macro_rules! part {
@@ -597,7 +577,7 @@ wire_struct!(BatchedArgue<E> { bus_outputs, gkr, constraint, factor_values, redu
 #[cfg(all(
     test,
     feature = "parallel",
-    any(not(feature = "blake2b-320"), feature = "tier-key")
+    any(not(feature = "blake2b-320"), feature = "designb-v3")
 ))]
 thread_local! {
     static FIRST_TIGHT_PATH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -606,7 +586,7 @@ thread_local! {
 #[cfg(all(
     test,
     feature = "parallel",
-    any(not(feature = "blake2b-320"), feature = "tier-key")
+    any(not(feature = "blake2b-320"), feature = "designb-v3")
 ))]
 pub(crate) fn take_first_tight_path_offset() -> Option<usize> {
     FIRST_TIGHT_PATH.with(std::cell::Cell::take)
@@ -615,7 +595,7 @@ pub(crate) fn take_first_tight_path_offset() -> Option<usize> {
 #[cfg(all(
     test,
     feature = "parallel",
-    any(not(feature = "blake2b-320"), feature = "tier-key")
+    any(not(feature = "blake2b-320"), feature = "designb-v3")
 ))]
 thread_local! {
     /// Where each round's query nonce starts in the tight proofs decoded on this thread, in order.
@@ -625,7 +605,7 @@ thread_local! {
 #[cfg(all(
     test,
     feature = "parallel",
-    any(not(feature = "blake2b-320"), feature = "tier-key")
+    any(not(feature = "blake2b-320"), feature = "designb-v3")
 ))]
 thread_local! {
     /// On this thread, the tight decoder leaves out the last opening of the `k`-th round that has a
@@ -639,7 +619,7 @@ thread_local! {
 #[cfg(all(
     test,
     feature = "parallel",
-    any(not(feature = "blake2b-320"), feature = "tier-key")
+    any(not(feature = "blake2b-320"), feature = "designb-v3")
 ))]
 fn drop_an_opening(openings: &mut RoundOpenings<F, E>) {
     let last = match DROP_AN_OPENING.get() {
@@ -659,7 +639,7 @@ fn drop_an_opening(openings: &mut RoundOpenings<F, E>) {
 #[cfg(all(
     test,
     feature = "parallel",
-    any(not(feature = "blake2b-320"), feature = "tier-key")
+    any(not(feature = "blake2b-320"), feature = "designb-v3")
 ))]
 pub(crate) fn take_query_nonce_offsets() -> Vec<usize> {
     QUERY_NONCES.with(|at| std::mem::take(&mut *at.borrow_mut()))
@@ -746,7 +726,7 @@ impl Wire for crypto::merkle_tree::proof::Proof<Commitment> {
         #[cfg(all(
             test,
             feature = "parallel",
-            any(not(feature = "blake2b-320"), feature = "tier-key")
+            any(not(feature = "blake2b-320"), feature = "designb-v3")
         ))]
         if r.tight && n != 0 {
             FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
@@ -1007,21 +987,8 @@ impl TightShape {
                         multilinear::gkr_lockstep::ladder_steps(&heights, ladder)
                     })
                     .collect();
-                let bin_trees = plan
-                    .bins
-                    .iter()
-                    .map(|bin| {
-                        bin.iter()
-                            .flat_map(|&t| {
-                                let first = plan.first_tree(t);
-                                (0..plan.chunks[t].count).map(move |j| first + j)
-                            })
-                            .collect()
-                    })
-                    .collect();
                 Ok(TightArgue {
                     trees: plan.trees(),
-                    bin_trees,
                     bins,
                     rounds: plan.num_vars,
                     degree: plan.degree,
@@ -1106,8 +1073,6 @@ impl TightShape {
 #[derive(Clone)]
 struct TightArgue {
     trees: usize,
-    /// Per bin, each ladder position's tree in bus-output order.
-    bin_trees: Vec<Vec<usize>>,
     /// The claim reductions' bytes (every shifted table's [`reduce_proof_bytes`]): fixed by the
     /// table layouts for an honest proof.
     reduce_bytes: usize,
@@ -1566,7 +1531,7 @@ impl TightRound {
         #[cfg(all(
             test,
             feature = "parallel",
-            any(not(feature = "blake2b-320"), feature = "tier-key")
+            any(not(feature = "blake2b-320"), feature = "designb-v3")
         ))]
         if self.query_nonce {
             QUERY_NONCES.with(|at| at.borrow_mut().push(r.at));
@@ -1581,7 +1546,7 @@ impl TightRound {
             not(all(
                 test,
                 feature = "parallel",
-                any(not(feature = "blake2b-320"), feature = "tier-key")
+                any(not(feature = "blake2b-320"), feature = "designb-v3")
             )),
             allow(unused_mut)
         )]
@@ -1630,7 +1595,7 @@ impl TightRound {
         #[cfg(all(
             test,
             feature = "parallel",
-            any(not(feature = "blake2b-320"), feature = "tier-key")
+            any(not(feature = "blake2b-320"), feature = "designb-v3")
         ))]
         if self.query_nonce {
             drop_an_opening(&mut openings);
@@ -1749,7 +1714,6 @@ pub(crate) fn encode_tight_parts(
 pub(crate) fn tight_bytes_max(
     shape: &TightShape,
     state_words: usize,
-    known_zero: Option<&KnownZeros>,
 ) -> Result<TightParts, String> {
     use multilinear::whir_chain::Round0Trees;
     let mut p = TightParts {
@@ -1798,306 +1762,23 @@ pub(crate) fn tight_bytes_max(
     }
     let idx = varint_len(p.merkle_new.saturating_sub(1) as u64);
     p.merkle = NODE_BYTES * p.merkle_new + idx * (p.merkle_slots - p.merkle_new);
-    for (a, argue) in shape.argues.iter().enumerate() {
-        let zero_tree = |tree: usize| {
-            known_zero
-                .and_then(|z| z.trees.get(a))
-                .and_then(|z| z.get(tree))
-                .copied()
-                .unwrap_or(false)
-        };
+    for argue in &shape.argues {
         let n = 2 * argue.trees;
-        let pinned = (0..argue.trees).filter(|&t| zero_tree(t)).count();
-        p.bus_sparse += n.div_ceil(8) + EXT_BYTES * (n - pinned);
-        for (bin, trees) in argue.bins.iter().zip(&argue.bin_trees) {
+        p.bus_sparse += n.div_ceil(8) + EXT_BYTES * n;
+        for bin in &argue.bins {
             for step in bin {
                 p.sumchecks += EXT_BYTES * step.parent * step.degree;
                 let n = 4 * step.halves();
-                let pinned: usize = step
-                    .relations
-                    .iter()
-                    .filter(|&&(u, _)| trees.get(u).is_some_and(|&tree| zero_tree(tree)))
-                    .map(|&(_, rel)| 2 * rel.halves())
-                    .sum();
-                p.gkr_sparse += n.div_ceil(8) + EXT_BYTES * (n - pinned);
+                p.gkr_sparse += n.div_ceil(8) + EXT_BYTES * n;
             }
         }
         p.sumchecks += EXT_BYTES * argue.rounds * argue.degree;
-        for (j, &(width, _)) in argue.factors.iter().enumerate() {
-            // Values the verifier pins to zero (an all-zero held program column) cost nothing;
-            // every other value is charged nonzero, the most expensive case (more zeros only
-            // lower a vector's cost).
-            let k = known_zero
-                .and_then(|z| z.factors.get(a))
-                .and_then(|z| z.get(j))
-                .map_or(0, |m| m.iter().filter(|&&b| b).count());
-            p.factors += if k == width {
-                1
-            } else if EXT_BYTES * k > width.div_ceil(8) {
-                1 + width.div_ceil(8) + EXT_BYTES * (width - k)
-            } else {
-                1 + EXT_BYTES * width
-            };
+        for &(width, _) in &argue.factors {
+            // Every value is charged nonzero, the most expensive case.
+            p.factors += 1 + EXT_BYTES * width;
         }
     }
     Ok(p)
-}
-
-/// Depth-3 guard probe (tightened bound): the values pinned to zero by the program alone.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct KnownZeros {
-    /// Per argue, per factor vector, per value.
-    pub factors: Vec<Vec<Vec<bool>>>,
-    /// Per argue, per tree (bus-output order): every multiplicity of the tree's interactions is a
-    /// held program column that is zero on every row, so its numerator layer is the zero
-    /// polynomial: its bus output's numerator and every half's `p_lo`, `p_hi` are zero in an
-    /// honest proof.
-    pub trees: Vec<Vec<bool>>,
-    /// Per argue, per tree: its table, chunk and multiplicities (probe print).
-    pub tree_desc: Vec<Vec<String>>,
-    /// Per argue, per factor vector, per value: the value reads a held program column (the
-    /// verifier recomputes it).
-    pub held: Vec<Vec<Vec<bool>>>,
-}
-
-/// A factor vector's bytes on the tight wire with `nonzero` of `n` values nonzero.
-#[cfg(test)]
-pub(crate) fn factor_vector_bytes(n: usize, nonzero: usize) -> usize {
-    let zeroes = n - nonzero;
-    if zeroes == n {
-        1
-    } else if EXT_BYTES * zeroes > n.div_ceil(8) {
-        1 + n.div_ceil(8) + EXT_BYTES * nonzero
-    } else {
-        1 + EXT_BYTES * n
-    }
-}
-
-impl KnownZeros {
-    #[cfg(test)]
-    pub(crate) fn count(&self) -> (usize, usize) {
-        (
-            self.factors
-                .iter()
-                .flatten()
-                .flatten()
-                .filter(|&&b| b)
-                .count(),
-            self.trees.iter().flatten().filter(|&&b| b).count(),
-        )
-    }
-}
-
-/// Senders and receivers per bus over `refs`' interactions.
-pub(crate) fn bus_sides(
-    refs: &[super::airs::DynLfmAir<'_>],
-) -> std::collections::BTreeMap<u64, (usize, usize)> {
-    let mut sides: std::collections::BTreeMap<u64, (usize, usize)> = Default::default();
-    for air in refs {
-        for i in air.bus_interactions() {
-            let e = sides.entry(i.bus_id).or_default();
-            if i.is_sender {
-                e.0 += 1;
-            } else {
-                e.1 += 1;
-            }
-        }
-    }
-    sides
-}
-
-/// The idle buses of an AIR set: received by some table, sent by none, and with no public term
-/// ([`super::proof::PUBLIC_TERM_BUSES`]). The balance leaves every multiplicity on such a bus
-/// zero in an honest proof. Derived from the interactions, never from a bus's name: a future
-/// sender un-pins the bus.
-pub(crate) fn idle_buses(refs: &[super::airs::DynLfmAir<'_>]) -> std::collections::BTreeSet<u64> {
-    bus_sides(refs)
-        .into_iter()
-        .filter(|&(bus, (senders, receivers))| {
-            senders == 0
-                && receivers > 0
-                && !super::proof::PUBLIC_TERM_BUSES
-                    .iter()
-                    .any(|b| *b as u64 == bus)
-        })
-        .map(|(bus, _)| bus)
-        .collect()
-}
-
-/// Depth-3 guard probe (tightened bound): per argue, per factor vector, whether the value is
-/// pinned to zero for every proof the verifier accepts. Under an evaluated preparation the
-/// verifier holds each table's program columns (`artifacts.evaluated`) and checks every
-/// preprocessed factor value against its own evaluation at the table's point
-/// (`statement_with_preprocessed`); a held column that is zero on every row evaluates to zero at
-/// every point, so its factor value is zero in every accepted proof, whatever the witness.
-pub(crate) fn known_zero_factors(
-    artifacts: &super::wlfm::WlfmArtifacts,
-) -> Result<KnownZeros, String> {
-    use multilinear::whir_chain::ArgueFormat;
-    use stark::lookup::Multiplicity;
-    use stark::multilinear_table::batched::{ArgueShape, argue_plan_packed};
-    let mut out = KnownZeros::default();
-    if !artifacts.prep.is_evaluated() {
-        return Ok(out);
-    }
-    let ArgueFormat::Batched {
-        bin_log_cells,
-        pack,
-        ..
-    } = artifacts.config.format.argue
-    else {
-        return Ok(out);
-    };
-    let airs = artifacts.airs();
-    let refs = airs.air_refs();
-    let shapes = artifacts.shapes(&airs);
-    let idle = idle_buses(&refs);
-    let one_sided = |bus: u64| idle.contains(&bus);
-    for group in artifacts.groups() {
-        let mut factors = Vec::new();
-        let mut shapes_of_argue = Vec::new();
-        let mut zero_mults = Vec::new();
-        let mut helds = Vec::new();
-        let mut descs: Vec<(usize, String, Vec<String>)> = Vec::new();
-        for t in group {
-            let (columns, vars) = shapes[t];
-            let layout = crate::multilinear_prove::layout_of(refs[t], columns, vars)
-                .map_err(|e| format!("tight table layout: {e:?}"))?;
-            let held = artifacts.evaluated.get(t).map_or(&[][..], Vec::as_slice);
-            let zero_col = |c: usize| {
-                held.get(c)
-                    .is_some_and(|m| m.evals().iter().all(|v| *v == FieldElement::<F>::zero()))
-            };
-            let statement0 = layout.statement();
-            let idle_cols: Vec<usize> = statement0
-                .interactions
-                .iter()
-                .filter(|i| one_sided(i.bus_id))
-                .filter_map(|i| match i.multiplicity {
-                    Multiplicity::Column(c) => Some(c),
-                    _ => None,
-                })
-                .collect();
-            factors.push(
-                layout
-                    .kinds()
-                    .iter()
-                    .filter_map(|kind| kind.source())
-                    .map(|src| zero_col(src.column) || idle_cols.contains(&src.column))
-                    .collect::<Vec<bool>>(),
-            );
-            helds.push(
-                layout
-                    .kinds()
-                    .iter()
-                    .filter_map(|kind| kind.source())
-                    .map(|src| src.column < held.len())
-                    .collect::<Vec<bool>>(),
-            );
-            let statement = layout.statement();
-            let tag = |c: usize| {
-                if c >= held.len() {
-                    format!("{c}:main")
-                } else if zero_col(c) {
-                    format!("{c}:held0")
-                } else {
-                    format!("{c}:held")
-                }
-            };
-            descs.push((
-                t,
-                refs[t].name().to_string(),
-                statement
-                    .interactions
-                    .iter()
-                    .map(|i| {
-                        let cols: Vec<usize> = match &i.multiplicity {
-                            Multiplicity::One => vec![],
-                            Multiplicity::Column(c) | Multiplicity::Negated(c) => vec![*c],
-                            Multiplicity::Sum(a, b) | Multiplicity::Diff(a, b) => vec![*a, *b],
-                            Multiplicity::Sum3(a, b, c) => vec![*a, *b, *c],
-                            Multiplicity::Linear(terms) => terms
-                                .iter()
-                                .filter_map(|t| match t {
-                                    stark::lookup::LinearTerm::Column { column, .. }
-                                    | stark::lookup::LinearTerm::ColumnUnsigned {
-                                        column, ..
-                                    } => Some(*column),
-                                    _ => None,
-                                })
-                                .collect(),
-                        };
-                        let kind = format!("{:?}", i.multiplicity);
-                        let kind = kind.split('(').next().unwrap_or("").to_string();
-                        format!(
-                            "{}{}[{}]",
-                            if i.is_sender { "S" } else { "R" },
-                            kind,
-                            cols.into_iter().map(tag).collect::<Vec<_>>().join(",")
-                        )
-                    })
-                    .collect::<Vec<String>>(),
-            ));
-            zero_mults.push(
-                statement
-                    .interactions
-                    .iter()
-                    .map(|i| {
-                        matches!(i.multiplicity, Multiplicity::Column(c)
-                            if zero_col(c) || one_sided(i.bus_id))
-                    })
-                    .collect::<Vec<bool>>(),
-            );
-            shapes_of_argue.push(ArgueShape::of(&statement));
-        }
-        let plan = argue_plan_packed(&shapes_of_argue, bin_log_cells, pack);
-        let mut trees = Vec::new();
-        let mut tree_desc = Vec::new();
-        for (k, chunking) in plan.chunks.iter().enumerate() {
-            let m = zero_mults[k].len();
-            for j in 0..chunking.count {
-                let range = chunking.range(j, m);
-                tree_desc.push(format!(
-                    "table {} {} rows 2^{} chunk {j}/{} interactions {range:?} of {m}: {}",
-                    descs[k].0,
-                    descs[k].1,
-                    shapes_of_argue[k].num_vars,
-                    chunking.count,
-                    descs[k].2[range.clone()].join(" ")
-                ));
-                trees.push(!range.is_empty() && zero_mults[k][range].iter().all(|&z| z));
-            }
-        }
-        out.factors.push(factors);
-        out.trees.push(trees);
-        out.tree_desc.push(tree_desc);
-        out.held.push(helds);
-    }
-    Ok(out)
-}
-
-/// Depth-3 guard probe: one line per part, bound vs exact.
-#[cfg(test)]
-pub(crate) fn tight_parts_report(label: &str, exact: &TightParts, bound: &TightParts) -> String {
-    let mut s = format!(
-        "D3G {label} TOTAL exact {} bound {} slack {} | chains {} trees {} merkle slots {} new exact {} new max {} nonces {}\n",
-        exact.total(),
-        bound.total(),
-        bound.total() as i64 - exact.total() as i64,
-        bound.chains,
-        bound.trees,
-        exact.merkle_slots,
-        exact.merkle_new,
-        bound.merkle_new,
-        bound.nonce_count,
-    );
-    for ((name, e), (_, b)) in exact.named().iter().zip(bound.named()) {
-        s += &format!(
-            "D3G {label} part {name:<12} exact {e:>7} bound {b:>7} slack {:>6}\n",
-            b as i64 - *e as i64
-        );
-    }
-    s
 }
 
 pub(crate) fn decode_tight(
@@ -2159,7 +1840,7 @@ pub(crate) fn decode_tight(
         #[cfg(all(
             test,
             feature = "parallel",
-            any(not(feature = "blake2b-320"), feature = "tier-key")
+            any(not(feature = "blake2b-320"), feature = "designb-v3")
         ))]
         FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
         // Every byte left is a node, so nothing is allocated past the file's own size; how many
@@ -2448,42 +2129,6 @@ mod state_width_tests {
 
 #[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
-    /// The W-LFM AIR set's idle buses (received, never sent, no public term) are exactly
-    /// LfmRange: the depth-3 guard probe charges their multiplicities as zero, so a new sender
-    /// on LfmRange (or a new idle bus) must show up here.
-    #[test]
-    fn the_wlfm_idle_buses_are_lfm_range_only() {
-        use crate::tables::types::BusId;
-        let options = crate::lfm::wlfm::air_options();
-        let b3l = crate::lfm::b3l_tables::B3lShape {
-            muxes: vec![256],
-            caps: vec![256],
-            cap_reads: vec![256],
-            ..crate::lfm::b3l_tables::B3lShape::of(1)
-        };
-        let airs = crate::lfm::wlfm::WlfmAirs {
-            lfm: crate::lfm::wlfm::whir_lfm_airs(&options),
-            lfm_chunks: Vec::new(),
-            b3l: crate::lfm::b3l_tables::B3lAirs::new(&b3l, &options),
-        };
-        let refs = airs.air_refs();
-        let sides = super::bus_sides(&refs);
-        let one_sided: Vec<String> = sides
-            .iter()
-            .filter(|(_, (s, r))| (*s == 0) != (*r == 0))
-            .map(|(b, (s, r))| {
-                let name = BusId::try_from(*b).map_or("?", |id| id.name());
-                format!("{name}({b}) senders {s} receivers {r}")
-            })
-            .collect();
-        println!("one-sided buses: {one_sided:?}");
-        assert_eq!(
-            super::idle_buses(&refs).into_iter().collect::<Vec<_>>(),
-            vec![BusId::LfmRange as u64],
-            "{one_sided:?}"
-        );
-    }
-
     use super::*;
 
     fn get<T: Wire>(bytes: &[u8]) -> Result<T, String> {

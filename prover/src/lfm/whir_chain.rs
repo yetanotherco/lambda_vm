@@ -1666,18 +1666,6 @@ pub(crate) mod onechain_steps {
         (out, marks)
     }
 
-    /// The instruction that wrote a `DivByZero`'s address (a failed `assert_eq`'s difference),
-    /// `None` for any other refusal.
-    pub(crate) fn failed_index(program: &LfmProgram, error: &LfmExecError) -> Option<usize> {
-        let LfmExecError::DivByZero { addr } = error else {
-            return None;
-        };
-        program.instrs.iter().position(|i| match i {
-            Instr::BaseAlu { out, .. } | Instr::ExtAlu { out, .. } => out.0 == *addr,
-            _ => false,
-        })
-    }
-
     /// The chain (by its first polynomial) and the step whose assert failed:
     /// the instruction that wrote a `DivByZero`'s address, under the last chain
     /// mark and the last step mark at or before it. `None` for any other

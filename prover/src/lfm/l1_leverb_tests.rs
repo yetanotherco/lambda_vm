@@ -10,7 +10,7 @@ use super::builder::{Bit, Ext, Felt, LfmBuilder};
 use super::compiler::{LfmProgram, NUM_CHIPS, chip_rows_of, compile};
 use super::edsl::WrapHash;
 use super::executor::execute;
-use super::route2_sponge::TwoCaseMutation;
+use super::l1_sponge::TwoCaseMutation;
 use super::whir_poly::{MixedRoundMutation, emit_sumcheck_round, emit_sumcheck_round_3_or_5};
 use super::whir_transcript::WhirTranscript;
 use super::word::{LfmWord, base_word, ext_word, word_as_ext};

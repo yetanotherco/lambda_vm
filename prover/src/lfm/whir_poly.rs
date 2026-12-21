@@ -185,6 +185,7 @@ pub(crate) enum MixedRoundMutation {
 /// equal to [`emit_sumcheck_round`] over `evaluations[..3]` or `evaluations[..5]`. `g(4)` and
 /// `g(5)` reach the result only through `Δ⁴, Δ⁵`, which the cubic arm does not read.
 /// `mutation` is a test-only deviation ([`MixedRoundMutation`]).
+#[cfg(test)]
 pub(crate) fn emit_sumcheck_round_3_or_5(
     b: &mut LfmBuilder,
     claim: Ext,
@@ -259,6 +260,7 @@ pub fn emit_sumcheck_rounds(
 
 /// `u_j = (r − j)/(j + 1)`, one `MulAdd` against two interned constants. The value-blind body's
 /// ([`kc_body::poly::emit_newton_step`]).
+#[cfg(test)]
 fn emit_newton_step(b: &mut LfmBuilder, r: Ext, j: usize) -> Ext {
     kc_body::poly::emit_newton_step(b, r, j)
 }

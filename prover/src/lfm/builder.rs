@@ -632,31 +632,6 @@ impl LfmBuilder {
         Some(*counter)
     }
 
-    /// Tiled P3 census: take the interned-constant pool, leaving it empty, so the
-    /// next part interns its own literals (body-local literals).
-    #[cfg(all(
-        test,
-        feature = "parallel",
-        feature = "tiled-p2",
-        not(feature = "blake2b-320")
-    ))]
-    pub(crate) fn take_const_pool(&mut self) -> WordMap<[u64; 4], Addr> {
-        self.closed_words = Vec::new();
-        core::mem::take(&mut self.const_pool)
-    }
-
-    /// Tiled P3 census: put a pool taken by [`Self::take_const_pool`] back.
-    #[cfg(all(
-        test,
-        feature = "parallel",
-        feature = "tiled-p2",
-        not(feature = "blake2b-320")
-    ))]
-    pub(crate) fn set_const_pool(&mut self, pool: WordMap<[u64; 4], Addr>) {
-        self.closed_words = Vec::new();
-        self.const_pool = pool;
-    }
-
     /// Every instruction emitted, sealed or not.
     pub fn emitted(&self) -> usize {
         self.sealed + self.instrs.len()
@@ -1222,12 +1197,12 @@ impl LfmBuilder {
         self.const_pool.get(&key) == Some(&addr)
     }
 
-    /// Lane 134: gate every later division by the boolean presence cell `p` (`None`: ungated).
+    /// Tests only: gate every later division by the boolean presence cell `p` (`None`: ungated).
     /// The caller binds `p`; an absent position's checks then hold whatever its witness, and its
-    /// outputs must be masked by the caller.
+    /// outputs must be masked by the caller. No shipped build sets a gate.
+    #[cfg(test)]
     pub(crate) fn set_gate(&mut self, p: Option<Felt>) {
         // A gated division and `known_bool` see only pooled constants; a fresh row is not one.
-        // Gates are set only on route-2 leaves, which keep the uniform form off.
         assert!(
             p.is_none() || !self.uniform,
             "a gate on a uniform-literal builder: its fresh rows are not pooled constants"
@@ -1262,12 +1237,8 @@ impl LfmBuilder {
         }
     }
 
-    /// Lane 134: public words emitted so far (a gated region must emit none).
-    pub(crate) fn public_count(&self) -> u32 {
-        self.public_len
-    }
-
-    /// Lane 134: the gate's presence cell, when one is set.
+    /// The gate's presence cell, when one is set (only a test sets one).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn gate(&self) -> Option<Felt> {
         self.gate.map(|g| g.0)
     }
@@ -2252,7 +2223,7 @@ pub(crate) mod census_hook {
         pub(crate) static CAPTURE: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
         /// The value the commit label's / the fork index's absorbed bytes take instead of the
         /// plan's, to locate each literal's bytes at release (tests, and the K / C bundle's
-        /// generation, `kc_bundle::collect_record`; set by code only, never by a proof or env).
+        /// generation, `sched2::kc_collect_record`; set by code only, never by a proof or env).
         pub(crate) static OVR_LABEL: Cell<Option<u64>> = const { Cell::new(None) };
         pub(crate) static OVR_FORK: Cell<Option<u64>> = const { Cell::new(None) };
         /// While set, the K / C decoded arm's buses (the group's own and its class buses) take

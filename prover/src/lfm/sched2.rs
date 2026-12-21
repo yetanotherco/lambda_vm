@@ -1,4 +1,5 @@
-//! Round 3d piece 3: `schedule_of_v2` (design B, 128; test only, box CPU).
+//! Round 3d piece 3: `schedule_of_v2` (design B, 128): the release verifier's level-1 walk in
+//! every `canon-tiers` build, and the tests'.
 //!
 //! The level-1 schedule (per leaf: body, words) without emitting what is already known:
 //!
@@ -11,8 +12,9 @@
 //!   counters advance by the recorded sizes. Otherwise the closure runs on a builder of its own
 //!   (groups in parallel, at part-relative addresses), the part is cut into leaves as v1 cuts it,
 //!   and each leaf's body comes from a structural digest of its relocated instructions (no
-//!   compile: `derive` runs only on a digest not seen before). A key is confirmed after two
-//!   recordings agree (template, words and sizes); one that disagrees never hits.
+//!   compile: `derive` runs only on a digest not seen before). While the walk learns (the
+//!   release sweep), a key is confirmed after two recordings agree (template, words and sizes);
+//!   one that disagrees never hits. A release verify reads the frozen memo and learns nothing.
 //! * The tail is emitted last at the true addresses; the front's one-output selects are decided
 //!   with every later part's reads.
 //! * Check: the expanded per-leaf list equals v1's leaf for leaf; the columns evaluated from it
@@ -59,7 +61,8 @@ pub(crate) mod prec;
 #[path = "sched2_stamp.rs"]
 pub(crate) mod stamp;
 
-/// Layout v3 (file version 23): a K / C group's closed items, from its release macro record.
+/// Layout v3 ([`super::last_level::LAST_FILE_VERSION_DESIGNB_V3`]; 45 for design W): a K / C group's
+/// closed items, from its release macro record.
 #[path = "sched2_kcclose.rs"]
 pub(crate) mod kcclose;
 
@@ -1217,8 +1220,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) table: &'static ShapeTable,
     /// Instruction and read-count buffers kept across groups and blocks (a verifier's pool).
     pub(crate) scratch: &'a Mutex<Vec<(Vec<Instr>, Vec<u64>)>>,
-    /// Whether a recorded group enters the memo. Off: the memo is frozen (the release key's,
-    /// [`load_memo`]); a group it does not hold is emitted and nothing is learned.
+    /// Whether a recorded group enters the memo. Off: the memo is frozen (the release key's, read
+    /// lazily through [`Self::disk`]); a group it does not hold is emitted and nothing is learned.
     pub(crate) learn: bool,
     /// A lean memo (the release sweep's): a first recording keeps its digest only, a second
     /// equal one (an instance group's literal lanes aside) is confirmed and kept, so only
@@ -4120,9 +4123,8 @@ pub(crate) fn schedule_entries(
     // Under the units (page order v2 evaluated from the records) the entries are not on the
     // schedule's path: the shape takes its rows from the units, the premises make the entries
     // beside the upper levels ([`units::V2::walk_entries`]).
-    let sched_check = std::env::var("DBV_SCHED_CHECK").is_ok_and(|v| v == "1");
     let t = Instant::now();
-    let (entries, leaves, literal) = if units_with.is_none() || sched_check {
+    let (entries, leaves, literal) = if units_with.is_none() {
         entries_of_parts(&parts, workers)?
     } else {
         (Vec::new(), units::leaves_of(&parts), 0)
@@ -4149,31 +4151,12 @@ pub(crate) fn schedule_entries(
         .collect();
     missing.sort_unstable();
     st.flat_ms += t.elapsed().as_secs_f64() * 1e3;
-    if sched_check {
-        let flats = expand_parts(&parts, workers, st);
-        let (want, n) = leaf_runs(&flats);
-        let r = entries_equal(&entries, &want).and_then(|()| {
-            (n == leaves)
-                .then_some(())
-                .ok_or_else(|| format!("{leaves} leaves against {n}"))
-        });
-        eprintln!(
-            "DBV SCHED CHECK: {} entries over {leaves} leaves against the expanded leaves' affine \
-             runs: {}",
-            entries.len(),
-            match &r {
-                Ok(()) => "EQUAL".to_string(),
-                Err(e) => format!("DIFFER ({e})"),
-            }
-        );
-        r.map_err(|e| format!("design B verify: the walk's entries differ from its leaves': {e}"))?;
-    }
     super::super::kc_bundle::gate_walk(|w| {
         w.misfits[0] += st.capture_mismatch;
         w.misfits[1] += st.stream_mismatch;
     });
     // With the release macros: also against the walk with every group emitted.
-    if ctx.capture && (sched_check || items::full_check()) {
+    if ctx.capture && items::full_check() {
         let (fparts, taken) = full_emission(ctx, plan, of, workers)?;
         let mine = expand_parts(&parts, workers, &mut Stats::default());
         let full = expand_parts(&fparts, workers, &mut Stats::default());
@@ -4197,18 +4180,6 @@ pub(crate) fn schedule_entries(
                 *w.stamped.entry(c.info.digest).or_default() += 1;
             }
         });
-        if sched_check {
-            let (fentries, fleaves, _) = entries_of_parts(&fparts, workers)?;
-            entries_equal(&entries, &fentries)
-                .and_then(|()| {
-                    (fleaves == leaves)
-                        .then_some(())
-                        .ok_or_else(|| format!("{leaves} leaves against {fleaves}"))
-                })
-                .map_err(|e| {
-                    format!("design B verify: the macros' entries differ from emission: {e}")
-                })?;
-        }
     }
     let units = units_of_parts(&parts);
     let t = Instant::now();
@@ -5710,11 +5681,11 @@ mod tests {
     fn statement_of(path: &std::path::Path) -> crate::block_whir::OwnedBlockStatement {
         let bytes = std::fs::read(path).expect("proof file");
         use crate::lfm::levels_file::BlockLevelsFile as F;
-        let (_, f) = F::from_fixed_published(&bytes, None)
-            .or_else(|_| F::from_published(&bytes, None))
+        let mut s = F::from_published(&bytes, None)
             .or_else(|_| F::from_range_published(&bytes, None))
+            .map(|(_, f)| f.statement)
+            .or_else(|_| crate::lfm::levels_file::statement_of_any_version(&bytes))
             .expect("a block file");
-        let mut s = f.statement;
         s.split = None;
         s
     }

@@ -6,9 +6,10 @@
 //!   constant or a word plus an offset) by its template id. Read once per process from the file
 //!   [`KEY_ENV`] names. A leaf whose template the key does not hold is refused by name.
 //! * The schedule ([`level1_schedule`]): per leaf of level 1, its template id and its words
-//!   (write base, B3L base, B2L base, outside words, value slots). ONE function, so the walk
-//!   (`sched2`) replaces the stand-in in one line; the stand-in today emits the program and cuts
-//!   it with the prover's own leaf cut ([`super::leaf_cut`]).
+//!   (write base, B3L base, B2L base, outside words, value slots). ONE function: the walk
+//!   (`sched2`) in every `canon-tiers` build (which `designb-v3` implies); only without
+//!   `canon-tiers`, the stand-in, which emits the program and cuts it with the prover's own leaf
+//!   cut ([`super::leaf_cut`]).
 //! * The layout is the prover's: the same affine runs ([`super::affine_runs`]) and pages
 //!   ([`super::layout`]) as [`super::order_fast_full`], B3L in emission order
 //!   ([`super::B3L_PAGED`]).
@@ -17,7 +18,6 @@
 //!   tables); the B3L chip's tables from its rows in emission order, made from the bodies; the
 //!   fixed tables as the pieces fold makes them ([`super::super::pieces::fixed_sums`]).
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
@@ -76,12 +76,10 @@ pub(crate) fn check_every_release_macro() -> Result<usize, String> {
         release_macros()?.ok_or("no design B release macros (LAMBDA_DESIGNB_MACROS)")?;
     let named = |e: String| format!("the design B release macros {path}: {e}");
     let n = super::sched2::units::check_macros(file, &rom.rom, &rom.facts).map_err(named)?;
-    if super::L1_ORDER_VERSION == 3 {
-        let lib = super::sched2::kcclose::closed_lib()?.ok_or("no release macros")?;
-        let closed = lib.check_every(file.keys()).map_err(named)?;
-        if closed != n {
-            return Err(named(format!("{closed} records closed of {n}")));
-        }
+    let lib = super::sched2::kcclose::closed_lib()?.ok_or("no release macros")?;
+    let closed = lib.check_every(file.keys()).map_err(named)?;
+    if closed != n {
+        return Err(named(format!("{closed} records closed of {n}")));
     }
     Ok(n)
 }
@@ -133,21 +131,33 @@ pub(crate) fn check_macros_pin(
 }
 
 /// ★ The level-1 ROM ([`KEY_ENV`]) is taken only if the verifier key pins the digest of the bytes
-/// this process parsed (a version-6 key, [`super::super::verifier_key::VerifierKey::designb_rom`]):
-/// a ROM under no key, under a key that pins none, or whose parsed bytes are not the pinned ones is
-/// refused by name. The path is never read again: the digest is [`ReleaseKey::file_digest`], of the
-/// bytes [`parse_rom`] read. No ROM given: nothing (the key's pin, if any, names no file in use).
+/// this process read (a version-6 key, [`super::super::verifier_key::VerifierKey::designb_rom`]):
+/// a ROM under no key, under a key that pins none, or whose bytes are not the pinned ones is
+/// refused by name, BEFORE one of its bytes is parsed ([`pin_then_parse`]): the parser only ever
+/// reads a file the key vouches for. A file that holds the pin is parsed here (once a process),
+/// so one that does not parse is refused here too. The path is never read again: the digest is
+/// of the bytes [`rom_as_read`] read, the same bytes [`parse_rom`] then takes. No ROM given:
+/// nothing (the key's pin, if any, names no file in use).
 pub(crate) fn check_rom_pin(
     key: Option<&super::super::verifier_key::VerifierKey>,
 ) -> Result<(), String> {
-    match release_key()? {
-        Some(rom) => rom_pin_holds(
-            &rom.path,
-            &rom.file_digest,
-            key.and_then(|k| k.designb_rom()),
-        ),
+    match rom_as_read()? {
+        Some(file) => pin_then_parse(file, key.and_then(|k| k.designb_rom()), || {
+            release_key().map(|_| ())
+        }),
         None => Ok(()),
     }
+}
+
+/// [`check_rom_pin`]'s order: the digest of the file's bytes against the key's `pin` first, and
+/// only a file that holds it reaches `parse`.
+fn pin_then_parse(
+    file: &RomRead,
+    pin: Option<[u8; 32]>,
+    parse: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    rom_pin_holds(&file.path, &file.digest, pin)?;
+    parse()
 }
 
 /// [`check_rom_pin`]'s rule: the parsed ROM's digest `digest` (of the file at `path`) against the
@@ -196,6 +206,28 @@ pub(crate) fn bundle_is_for(
     Ok(())
 }
 
+/// [`check_kc_pin`]'s rule for a bundle given under a key that pins one: the parsed bytes' digest
+/// is the key's `pin`, and the bundle was made for the key's release ([`bundle_is_for`]). It
+/// touches no state, so the release gate asks it before it reads a proof.
+#[cfg(all(feature = "parallel", feature = "canon-tiers"))]
+pub(crate) fn kc_pin_holds(
+    path: &str,
+    b: &super::super::kc_bundle::KcBundle,
+    pin: [u8; 32],
+    key: &super::super::verifier_key::VerifierKey,
+) -> Result<(), String> {
+    use super::super::kc_bundle::hex;
+    if pin != b.file_digest {
+        return Err(format!(
+            "the design B K / C bundle {path} (digest {}) is not the one the verifier key pins \
+             ({}): refused",
+            hex(&b.file_digest),
+            hex(&pin)
+        ));
+    }
+    bundle_is_for(path, b, key)
+}
+
 /// ★ kcsound stage 3: the K / C bundle ([`super::super::kc_bundle::KC_BUNDLE_ENV`]) is taken only
 /// under a version-7 verifier key that pins the digest of the bytes this process parsed
 /// ([`super::super::verifier_key::VerifierKey::designb_kc_bundle`]); a key that pins one needs the
@@ -228,16 +260,7 @@ pub(crate) fn check_kc_pin(
                 ));
             }
             (Some((path, b)), Some(pin)) => {
-                if pin != b.file_digest {
-                    return Err(format!(
-                        "the design B K / C bundle {path} (digest {}) is not the one the verifier \
-                         key pins ({}): refused",
-                        hex(&b.file_digest),
-                        hex(&pin)
-                    ));
-                }
-                let key = key.expect("a pin has a key");
-                bundle_is_for(path, b, key)?;
+                kc_pin_holds(path, b, pin, key.expect("a pin has a key"))?;
                 KC_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
@@ -266,31 +289,88 @@ pub(crate) struct ReleaseKey {
     pub(crate) path: String,
 }
 
-/// The key [`KEY_ENV`] names, read once per process; `None` when the variable is unset.
-pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
-    static KEY: OnceLock<Result<Option<ReleaseKey>, String>> = OnceLock::new();
-    KEY.get_or_init(|| match std::env::var(KEY_ENV) {
+/// The ROM file [`KEY_ENV`] names, as read: its path, the BLAKE3 of its bytes, and the bytes
+/// themselves until [`release_key`] parses them. Nothing here looks inside the file.
+pub(crate) struct RomRead {
+    path: String,
+    digest: [u8; 32],
+    read: std::time::Duration,
+    bytes: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+impl RomRead {
+    fn of(path: String, bytes: Vec<u8>, read: std::time::Duration) -> Self {
+        Self {
+            path,
+            digest: *blake3::hash(&bytes).as_bytes(),
+            read,
+            bytes: std::sync::Mutex::new(Some(bytes)),
+        }
+    }
+
+    /// The bytes, once: the parser's.
+    fn take(&self) -> Option<Vec<u8>> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// The file [`KEY_ENV`] names, read and hashed once a process and not parsed; `None` when the
+/// variable is unset. A verify holds its digest to the key's pin before [`release_key`] parses it
+/// ([`check_rom_pin`]).
+fn rom_as_read() -> Result<Option<&'static RomRead>, String> {
+    static FILE: OnceLock<Result<Option<RomRead>, String>> = OnceLock::new();
+    FILE.get_or_init(|| match std::env::var(KEY_ENV) {
         Ok(path) => {
             let t = std::time::Instant::now();
             let bytes = std::fs::read(&path)
                 .map_err(|e| format!("the design B release key {path}: {e}"))?;
-            let rom =
-                parse_rom(&bytes).map_err(|e| format!("the design B release key {path}: {e}"))?;
-            let facts = rom.par_iter().map(|(h, b)| (*h, Facts::of(b))).collect();
-            eprintln!(
-                "DBV KEY: the release key read in {:.0} ms ({} bodies; ids, order and digest \
-                 checked; made once a process)",
-                t.elapsed().as_secs_f64() * 1e3,
-                rom.len()
-            );
-            Ok(Some(ReleaseKey {
-                rom,
-                facts,
-                file_digest: *blake3::hash(&bytes).as_bytes(),
-                path,
-            }))
+            let read = t.elapsed();
+            Ok(Some(RomRead::of(path, bytes, read)))
         }
         Err(_) => Ok(None),
+    })
+    .as_ref()
+    .map(Option::as_ref)
+    .map_err(Clone::clone)
+}
+
+/// Whether a ROM file is named and was read ([`KEY_ENV`]). Parses nothing.
+pub(crate) fn rom_given() -> bool {
+    matches!(rom_as_read(), Ok(Some(_)))
+}
+
+/// The key [`KEY_ENV`] names, parsed once per process from the bytes [`rom_as_read`] read; `None`
+/// when the variable is unset. A verify entry asks [`check_rom_pin`] first, which parses only a
+/// file the verifier key pins; a caller with no key (a prover, a release tool) parses its own
+/// file.
+pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
+    static KEY: OnceLock<Result<Option<ReleaseKey>, String>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let Some(file) = rom_as_read()? else {
+            return Ok(None);
+        };
+        let path = &file.path;
+        let t = std::time::Instant::now();
+        let bytes = file.take().ok_or_else(|| {
+            format!("the design B release key {path}: its bytes were parsed already")
+        })?;
+        let rom = parse_rom(&bytes).map_err(|e| format!("the design B release key {path}: {e}"))?;
+        let facts = rom.par_iter().map(|(h, b)| (*h, Facts::of(b))).collect();
+        eprintln!(
+            "DBV KEY: the release key read in {:.0} ms ({} bodies; ids, order and digest \
+             checked; made once a process)",
+            (file.read + t.elapsed()).as_secs_f64() * 1e3,
+            rom.len()
+        );
+        Ok(Some(ReleaseKey {
+            rom,
+            facts,
+            file_digest: file.digest,
+            path: path.clone(),
+        }))
     })
     .as_ref()
     .map(Option::as_ref)
@@ -301,14 +381,19 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
 /// bytes), the body count, then per body its template id (u128), label, instruction count, word
 /// count, first value word, and per chip its rows, width and cells (a canonical u64 constant and
 /// a u32 word each). Refuses a truncated or overlong file, a repeated id, a chip whose cells are
-/// not rows times width, a cell whose word is past the body's words, a body stored under an id
-/// that is not its template's ([`super::body_id`]), bodies out of positional order and a digest
-/// that differs from the one recomputed ([`super::rom_digest_of`]).
+/// not rows times width, a cell whose word is past the body's words, a constant that is not below
+/// the field's modulus (each constant has one encoding), a body stored under an id that is not its
+/// template's ([`super::body_id`]), bodies out of positional order and a digest that differs from
+/// the one recomputed ([`super::rom_digest_of`]). Every length is checked against the bytes left
+/// before anything is reserved for it, and no sum or product of lengths can wrap.
 pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
+    /// The Goldilocks modulus.
+    const P: u64 = 0xffff_ffff_0000_0001;
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> {
-        let s = d
-            .get(at..at + n)
+        let s = at
+            .checked_add(n)
+            .and_then(|end| d.get(at..end))
             .ok_or_else(|| format!("truncated at byte {at}"))?;
         at += n;
         Ok(s)
@@ -340,14 +425,21 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
         for c in 0..NUM_CHIPS {
             rows[c] = u32_(take(4)?);
             width[c] = u32_(take(4)?) as usize;
-            let k = u64_(take(8)?) as usize;
-            if k != rows[c] as usize * width[c] {
+            let k = u64_(take(8)?);
+            // Two u32 factors: their product fits a u64.
+            if k != u64::from(rows[c]) * width[c] as u64 {
                 return Err(format!(
                     "body {b} ({h:032x}) chip {c}: {k} cells for {} rows of {}",
                     rows[c], width[c]
                 ));
             }
-            let cells = take(k * 12)?;
+            let size = usize::try_from(k)
+                .ok()
+                .and_then(|k| k.checked_mul(12))
+                .ok_or_else(|| format!("body {b} ({h:032x}) chip {c}: {k} cells"))?;
+            // The cells are in the file before room is made for them.
+            let cells = take(size)?;
+            let k = size / 12;
             cst[c].reserve(k);
             word[c].reserve(k);
             for cell in cells.chunks_exact(12) {
@@ -357,7 +449,14 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
                         "body {b} ({h:032x}) chip {c}: a cell of word {w} of {n_words}"
                     ));
                 }
-                cst[c].push(FE::from(u64_(&cell[..8])));
+                let v = u64_(&cell[..8]);
+                if v >= P {
+                    return Err(format!(
+                        "body {b} ({h:032x}) chip {c}: a constant {v:#x} that is not below the \
+                         field's modulus"
+                    ));
+                }
+                cst[c].push(FE::from(v));
                 word[c].push(w);
             }
         }
@@ -505,32 +604,11 @@ pub(crate) fn covers(progs: &[Prog], lo: u64, hi: u64) -> bool {
 ///
 /// Under the walk's units (page order v2) the units' premises are checked from their records
 /// ([`super::sched2::units::check_premises_v2`]: a record's own structure once, each instance at
-/// its interface), the front's and the tail's entries here; `DBV_PREM=entries` takes every
-/// leaf's entries instead, `DBV_PREM=check` both, refused unless their verdicts agree.
+/// its interface), the front's and the tail's entries here.
 pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<usize, String> {
     #[cfg(feature = "canon-tiers")]
     if let Some(v) = &sched.v2 {
-        let mode = std::env::var("DBV_PREM").unwrap_or_default();
-        if mode != "entries" {
-            let units = super::sched2::units::check_premises_v2(key, v);
-            if mode == "check" {
-                let flat = premises_entries(key, sched.entries()?, &mut Vec::new(), &mut 0);
-                eprintln!(
-                    "DBV PREM CHECK: the units' premises {} / the entries' {}",
-                    units
-                        .as_ref()
-                        .map_or_else(|e| format!("REFUSE ({e})"), |_| "ACCEPT".into()),
-                    flat.as_ref()
-                        .map_or_else(|e| format!("REFUSE ({e})"), |_| "ACCEPT".into())
-                );
-                if units.is_ok() != flat.is_ok() {
-                    return Err(
-                        "design B verify: the units' and the entries' premises disagree".into(),
-                    );
-                }
-            }
-            return units;
-        }
+        return super::sched2::units::check_premises_v2(key, v);
     }
     premises_entries(key, sched.entries()?, &mut Vec::new(), &mut 0)
 }
@@ -997,16 +1075,6 @@ struct WalkState {
     preps: super::sched2::units::PrepCache,
 }
 
-/// Diagnostic A/B of change L3 (`DBV_L3=flat`): level 1's paged chips evaluated from the flat
-/// entries ([`super::layout_v2_entries`], [`super::eval_chip`]) in place of the units'
-/// inner sums ([`super::sched2::units::eval_v2`]); `DBV_L3=check` evaluates both and refuses
-/// unless EQUAL. The units are the default.
-#[cfg(feature = "canon-tiers")]
-fn l3_mode() -> &'static str {
-    static MODE: OnceLock<String> = OnceLock::new();
-    MODE.get_or_init(|| std::env::var("DBV_L3").unwrap_or_else(|_| "units".into()))
-}
-
 /// The walk's units of a schedule (page order v2 from the records), when it has them.
 #[cfg(feature = "canon-tiers")]
 type Units = super::sched2::units::V2;
@@ -1020,15 +1088,6 @@ fn units_of(sched: &EntrySchedule) -> Option<&Units> {
 #[cfg(not(feature = "canon-tiers"))]
 fn units_of(_: &EntrySchedule) -> Option<&Units> {
     None
-}
-
-#[cfg(feature = "canon-tiers")]
-fn l3_check() -> bool {
-    l3_mode() == "check"
-}
-#[cfg(not(feature = "canon-tiers"))]
-fn l3_check() -> bool {
-    false
 }
 
 /// The front's and the tail's entries.
@@ -1082,15 +1141,6 @@ fn units_totals<'k>(
     _: &'k ReleaseKey,
     v: &Units,
 ) -> Result<([usize; NUM_CHIPS], usize, Vec<&'k Body>), String> {
-    match *v {}
-}
-
-#[cfg(feature = "canon-tiers")]
-fn units_items(v: &Units) -> &[super::Item] {
-    &v.items
-}
-#[cfg(not(feature = "canon-tiers"))]
-fn units_items(v: &Units) -> &[super::Item] {
     match *v {}
 }
 
@@ -1148,29 +1198,6 @@ fn v3_eval(v: &V3, _: &RomMap, _: usize, _: &[Page], _: &[FEE], _: usize) -> Vec
     match *v {}
 }
 
-#[cfg(feature = "canon-tiers")]
-fn units_eval(
-    v: &Units,
-    rom: &RomMap,
-    c: usize,
-    pages: &[Page],
-    r: &[FEE],
-    width: usize,
-) -> Result<Vec<FEE>, String> {
-    super::sched2::units::eval_v2(v, rom, c, pages, r, width)
-}
-#[cfg(not(feature = "canon-tiers"))]
-fn units_eval(
-    v: &Units,
-    _: &RomMap,
-    _: usize,
-    _: &[Page],
-    _: &[FEE],
-    _: usize,
-) -> Result<Vec<FEE>, String> {
-    match *v {}
-}
-
 /// The leaves holding rows of chip `c` (B3L or B2L, in emission order), in program order, as
 /// entries.
 #[cfg(feature = "canon-tiers")]
@@ -1197,9 +1224,7 @@ fn walk_schedule(
     let state = STATE
         .get_or_init(|| {
             // Layout v3: the pinned piece library's templates the walk stamps.
-            if super::L1_ORDER_VERSION == 3 {
-                sched2::stamp::load(&key.rom, &key.facts)?;
-            }
+            sched2::stamp::load(&key.rom, &key.facts)?;
             Ok(WalkState {
                 rom: std::sync::Mutex::new(
                     key.rom
@@ -1280,7 +1305,7 @@ fn walk_schedule(
     let workers = rayon::current_num_threads();
     let t_walk = std::time::Instant::now();
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
-    let with_units = (l3_mode() != "flat").then_some((&key.rom, &key.facts, &state.preps));
+    let with_units = Some((&key.rom, &key.facts, &state.preps));
     let ws =
         sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units)?;
     let walk_ms = t_walk.elapsed().as_secs_f64() * 1e3;
@@ -1393,18 +1418,14 @@ fn walk_schedule(
     sched2::prec::on_walk(&ctx, plan, of)?;
     // Layout v3: the items over the walk's leaves (each group cut by the stand-in provider),
     // checked to expand to them exactly.
-    let v3 = if super::L1_ORDER_VERSION == 3 {
-        let v2 = ws
-            .v2
-            .as_ref()
-            .ok_or("design B verify: layout v3 needs the walk's units")?;
-        let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &key.rom, workers)
-            .map_err(|e| format!("design B verify: {e}"))?;
-        eprintln!("DBV L1 V3: {line}");
-        Some(v3)
-    } else {
-        None
-    };
+    let v2 = ws
+        .v2
+        .as_ref()
+        .ok_or("design B verify: layout v3 needs the walk's units")?;
+    let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &key.rom, workers)
+        .map_err(|e| format!("design B verify: {e}"))?;
+    eprintln!("DBV L1 V3: {line}");
+    let v3 = Some(v3);
     Ok(EntrySchedule {
         entries: ws.entries,
         leaves: ws.leaves,
@@ -1970,14 +1991,12 @@ pub(crate) fn level1_values(
     // Under the walk's units (page order v2 evaluated from the records) no leaf of a unit is an
     // entry: the front's and the tail's entries are checked as entries, each unit by its record
     // (`Prep`: every template held, its word count the run's) and its interface (`Iface`: every
-    // word it resolves in [0, 2^64), every argument and literal lane it reads held). Else (or the
-    // A/B `DBV_L3=check`) every leaf's entries.
+    // word it resolves in [0, 2^64), every argument and literal lane it reads held). Else every
+    // leaf's entries.
     let units = units_of(sched);
-    // Layout v3: the paged chips from the items (the units' checks and B3L as under v2); the
-    // flat entries' A/B lays out in v2 and is not run.
+    // Layout v3: the paged chips from the items (the units' checks and B3L as under v2).
     let v3 = v3_of(sched);
-    let both = units.is_some() && l3_check() && v3.is_none();
-    let entries: Option<&[Entry]> = if units.is_none() || both {
+    let entries: Option<&[Entry]> = if units.is_none() {
         Some(sched.entries()?)
     } else {
         None
@@ -2064,43 +2083,16 @@ pub(crate) fn level1_values(
     };
     stamps.checks = t.elapsed().as_secs_f64();
     stamps.runs = stamps.checks;
-    if std::env::var("DBV_TOP").is_ok_and(|v| v == "1") {
-        // Diagnostic: the bodies this block uses most (the refusal runs mutate one of them).
-        let mut uses: HashMap<u128, u64> = HashMap::new();
-        for e in checked {
-            *uses.entry(e.body).or_default() += u64::from(e.count);
-        }
-        let mut uses: Vec<(u128, u64)> = uses.into_iter().collect();
-        uses.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        for (h, n) in uses.iter().take(8) {
-            eprintln!("DBV TOP: {h:032x} x{n} rows {:?}", key.rom[h].rows);
-        }
-        let b3l = uses
-            .iter()
-            .find(|(h, _)| key.rom[h].rows[compiler::chip::B3L] > 0);
-        if let Some((h, n)) = b3l {
-            eprintln!("DBV TOP B3L: {h:032x} x{n} rows {:?}", key.rom[h].rows);
-        }
-    }
-    // Page order version 2 (change L3): under the walk, the units' pages (one item a unit,
-    // [`super::sched2::units::eval_v2`] sums each record's inner pages once); else (or for the
-    // A/B) the entries' pages through each unit's inner layout ([`super::layout_v2_entries`]).
+    // Under the walk, layout v3's items' pages; else (the stand-in schedule of a build without
+    // the walk) the entries' pages in page order version 2 through each unit's inner layout
+    // ([`super::layout_v2_entries`]).
     let t = std::time::Instant::now();
-    let unit_pages: Option<Vec<Vec<Page>>> = match (&v3_items, units) {
-        (Some(items), _) => Some(
-            (0..NUM_CHIPS)
-                .into_par_iter()
-                .map(|c| super::layout_items_chip(items, c))
-                .collect(),
-        ),
-        (None, Some(v)) => Some(
-            (0..NUM_CHIPS)
-                .into_par_iter()
-                .map(|c| super::layout_items_chip(units_items(v), c))
-                .collect(),
-        ),
-        (None, None) => None,
-    };
+    let unit_pages: Option<Vec<Vec<Page>>> = v3_items.as_ref().map(|items| {
+        (0..NUM_CHIPS)
+            .into_par_iter()
+            .map(|c| super::layout_items_chip(items, c))
+            .collect()
+    });
     let flat_pages: Option<Vec<Vec<Page>>> = match entries {
         Some(e) => Some(
             super::layout_v2_entries(e, &sched.units, &key.rom)
@@ -2191,8 +2183,8 @@ pub(crate) fn level1_values(
         ),
         _ => None,
     };
-    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = match (&unit_pages, v3, units) {
-        (Some(pages), Some(v), _) => Some(
+    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = match (&unit_pages, v3) {
+        (Some(pages), Some(v)) => Some(
             jobs_of(pages)?
                 .par_iter()
                 .map(|(c, t, ps)| {
@@ -2201,39 +2193,8 @@ pub(crate) fn level1_values(
                 })
                 .collect(),
         ),
-        (Some(pages), None, Some(v)) => Some(
-            jobs_of(pages)?
-                .par_iter()
-                .map(|(c, t, ps)| {
-                    let k = point_of[*t].expect("a digested table");
-                    let width = rows.width[*c];
-                    units_eval(v, &key.rom, *c, ps, &points[k], width)
-                        .map(|v| (*t, v))
-                        .map_err(|e| format!("design B verify: level 1's units: {e}"))
-                })
-                .collect::<Result<_, String>>()?,
-        ),
         _ => None,
     };
-    if let (Some(f), Some(u)) = (&flat_values, &unit_values) {
-        let bad = f
-            .iter()
-            .zip(u)
-            .filter(|(a, b)| a.0 != b.0 || a.1 != b.1)
-            .count();
-        eprintln!(
-            "DBV L3 CHECK: {} paged tables, the units' evaluation against the flat entries': {}",
-            f.len(),
-            if bad == 0 && f.len() == u.len() {
-                "EQUAL".to_string()
-            } else {
-                format!("{bad} DIFFER")
-            }
-        );
-        if bad != 0 || f.len() != u.len() {
-            return Err("design B verify: level 1's units and entries evaluate apart".into());
-        }
-    }
     let paged = unit_values
         .or(flat_values)
         .ok_or("design B verify: level 1's paged chips have no evaluation")?;
@@ -2331,6 +2292,47 @@ mod tests {
         let e = rom_pin_holds("rom.bin", &parsed, Some(other)).unwrap_err();
         assert!(e.contains("is not the one the verifier key pins"), "{e}");
         assert!(rom_pin_holds("rom.bin", &parsed, Some(parsed)).is_ok());
+    }
+
+    /// ★ The K / C bundle's rule under a key that pins one, as the verify entries and the release
+    /// gate ask it: a bundle whose bytes are not the pinned ones is refused, and so is the pinned
+    /// bundle of another release (its ELF, ROM or macros are not the key's own).
+    #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
+    #[test]
+    fn a_bundle_off_the_keys_pin_or_release_is_refused() {
+        use super::super::super::kc_bundle::{
+            KC_SOURCE_DIGEST, KcBundle, ReleaseIds, write_bundle,
+        };
+        use super::super::super::verifier_key::VerifierKey;
+        let elf = b"the guest";
+        let ids = ReleaseIds {
+            elf: *blake3::hash(elf).as_bytes(),
+            shape_table: [2; 32],
+            rom: [3; 32],
+            macros: [4; 32],
+        };
+        let none = std::collections::BTreeMap::new();
+        let bytes = write_bundle(&ids, &KC_SOURCE_DIGEST, &none, &none, &none, &[]);
+        let b = KcBundle::parse(&bytes).expect("an empty bundle of this build");
+        let key = |elf: &[u8], rom: u8| {
+            VerifierKey::new(elf)
+                .with_designb_rom([rom; 32])
+                .with_designb_macros([4; 32])
+                .with_designb_kc_bundle(b.file_digest)
+        };
+        assert_eq!(
+            kc_pin_holds("kc.bin", &b, b.file_digest, &key(elf, 3)),
+            Ok(())
+        );
+        let why = kc_pin_holds("kc.bin", &b, [9; 32], &key(elf, 3)).unwrap_err();
+        assert!(
+            why.contains("is not the one the verifier key pins"),
+            "{why}"
+        );
+        let why = kc_pin_holds("kc.bin", &b, b.file_digest, &key(b"another guest", 3)).unwrap_err();
+        assert!(why.contains("was made for another ELF"), "{why}");
+        let why = kc_pin_holds("kc.bin", &b, b.file_digest, &key(elf, 5)).unwrap_err();
+        assert!(why.contains("was made for another ROM"), "{why}");
     }
 
     /// A one-chip body (chip CONST) of one row: `cells` as (constant, word), `n_words` words.
@@ -2728,7 +2730,7 @@ mod tests {
     fn rom_bytes(bodies: &[&Body]) -> Vec<u8> {
         let ided: Vec<(u128, &Body)> = bodies.iter().map(|b| (body_id(b), *b)).collect();
         let (digest, order) = rom_digest_of(ided.iter().copied());
-        let by_id: HashMap<u128, &Body> = ided.into_iter().collect();
+        let by_id: std::collections::HashMap<u128, &Body> = ided.into_iter().collect();
         let placed: Vec<(u128, &Body)> = order.iter().map(|h| (*h, by_id[h])).collect();
         rom_file(&placed, digest)
     }
@@ -2782,6 +2784,74 @@ mod tests {
         // A changed cell constant under the honest body's id.
         let a2 = body(&[(0, 0), (2, 0)], 3);
         assert!(refused(&rom_file(&[(ia, &a2)], digest)).contains("not its template's id"));
+    }
+
+    /// The key reader refuses a constant that is not below the field's modulus (the same value
+    /// has one encoding only), and cell counts whose byte size wraps, without reserving for them.
+    #[test]
+    fn rom_reader_refuses_a_constant_past_the_modulus_and_a_wrapping_size() {
+        const P: u64 = 0xffff_ffff_0000_0001;
+        let a = body(&[(5, 0), (1, 0)], 3);
+        let good = rom_bytes(&[&a]);
+        parse_rom(&good).expect("a well-formed key");
+        // The first cell's constant, 5, written as 5 + p: the same field element.
+        let five = good
+            .windows(8)
+            .position(|w| w == 5u64.to_le_bytes())
+            .expect("the constant 5");
+        let mut big = good.clone();
+        big[five..five + 8].copy_from_slice(&(5 + P).to_le_bytes());
+        assert_eq!(FE::from(5 + P), FE::from(5u64));
+        assert!(refused(&big).contains("not below the field's modulus"));
+        // Chip 0 with 2^31 rows of 2^31: 2^62 cells, whose 12 bytes each wrap to 0 in a u64.
+        // Before: `take(0)` passed and 2^62 cells were reserved. Now the size is refused.
+        let mut v = b"DBROM002".to_vec();
+        v.extend_from_slice(&[0; 32]);
+        v.extend_from_slice(&1u64.to_le_bytes());
+        v.extend_from_slice(&0u128.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        for word in [1u32, 1, 1, 1 << 31, 1 << 31] {
+            v.extend_from_slice(&word.to_le_bytes());
+        }
+        v.extend_from_slice(&(1u64 << 62).to_le_bytes());
+        assert!(refused(&v).contains("4611686018427387904 cells"));
+        // A label length past the file's end reads as truncated.
+        let mut long = b"DBROM002".to_vec();
+        long.extend_from_slice(&[0; 32]);
+        long.extend_from_slice(&1u64.to_le_bytes());
+        long.extend_from_slice(&0u128.to_le_bytes());
+        long.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(refused(&long).contains("truncated"));
+    }
+
+    /// ★ The ROM is held to the key's pin before it is parsed: under a key that pins no ROM, or
+    /// another one, the refusal is the pin's and the parser is never called (the file's bytes
+    /// are still held, whatever they are); under the key that pins these bytes it is called.
+    #[test]
+    fn a_rom_off_the_keys_pin_is_refused_before_it_is_parsed() {
+        let file = RomRead::of(
+            "rom.bin".into(),
+            b"no parser takes this".to_vec(),
+            std::time::Duration::ZERO,
+        );
+        let parsed = std::cell::Cell::new(0);
+        let parse = || {
+            parsed.set(parsed.get() + 1);
+            parse_rom(&file.take().expect("the bytes, once")).map(|_| ())
+        };
+        let other = *blake3::hash(b"another ROM").as_bytes();
+        let why = pin_then_parse(&file, Some(other), parse).unwrap_err();
+        assert!(
+            why.contains("is not the one the verifier key pins"),
+            "{why}"
+        );
+        let why = pin_then_parse(&file, None, parse).unwrap_err();
+        assert!(why.contains("pins no ROM"), "{why}");
+        assert_eq!(parsed.get(), 0, "an unpinned file reached the parser");
+        // Under its own pin the file is parsed, and refused for what it holds.
+        let why = pin_then_parse(&file, Some(file.digest), parse).unwrap_err();
+        assert_eq!((parsed.get(), why.as_str()), (1, "not a DBROM002 file"));
+        assert!(file.take().is_none());
     }
 
     /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.

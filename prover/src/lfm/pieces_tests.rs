@@ -1817,11 +1817,6 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("kc_adapter.rs", "ext_const_use", ".next_addr()", 1),
         ("kc_adapter.rs", "felt_const_use", ".next_addr()", 1),
         // Route 2, marks only (part ends, stage marks, a fault probe's address range): no emission reads them.
-        ("route2_bin.rs", "charge", ".instrs()", 2),
-        ("route2_bin.rs", "emit_tuple_bin_gated", ".instrs()", 1),
-        ("route2_phase_c.rs", "emit_rank_binding", ".next_addr()", 2),
-        // Takes no builder: it reads the finished rows of one it made, to place the hints.
-        ("route2_open.rs", "envelope_layout", ".instrs()", 1),
         // The walk's drivers (held below).
         ("sched2.rs", "kc_decoded_run", ".next_addr()", 2),
         ("sched2.rs", "kc_decoded_run", ".seal()", 1),
@@ -1837,9 +1832,6 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("sched2_prec.rs", "group_stamps", ".seal()", 2),
         ("sched2_prec.rs", "record_group", ".next_addr()", 1),
         ("sched2_prec.rs", "record_group", ".seal()", 1),
-        // The tiled P3 / level-1 census (a test-only module): its parts' instruction and address ranges.
-        ("tiled_p3.rs", "emit", ".emitted()", 2),
-        ("tiled_p3.rs", "emit", ".next_addr()", 2),
         ("whir_block.rs", "chip_loads_by_emission", ".instrs()", 1),
         (
             "whir_block.rs",
@@ -1857,8 +1849,6 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("whir_block.rs", "count_parts_chunked", ".next_addr()", 3),
         ("whir_block.rs", "count_parts_chunked", ".read_counts()", 3),
         ("whir_block.rs", "emit_front_alone", ".seal()", 1),
-        // The rows the carried entry took, reported, never emitted.
-        ("whir_block.rs", "emit_leaf_group_inner", ".emitted()", 2),
         ("whir_block.rs", "emit_leaf_over", ".instrs()", 3),
         ("whir_block.rs", "emit_leaf_tail", ".instrs()", 1),
         ("whir_block.rs", "emit_part_alone", ".next_addr()", 1),

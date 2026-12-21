@@ -80,8 +80,11 @@ fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
     }
     let (name, env) = FILES[BUNDLE];
     Err(format!(
-        "layout v3: no {name} ({env}): a verifier whose key pins one refuses this proof. To make \
-         a new bundle's recordings, prove with --no-kc-bundle: refused"
+        "layout v3: no {name} ({env}): a verifier whose key pins one refuses this proof. Either \
+         take the release files of this guest (README.md, section \"Release files\"), or, for a \
+         program that has none, build the format without design B (`cargo build -p cli \
+         --no-default-features`). To make a new bundle's recordings, prove with --no-kc-bundle: \
+         refused"
     ))
 }
 
@@ -282,7 +285,8 @@ impl ReleaseFiles {
         #[cfg(feature = "canon-tiers")]
         {
             use super::{cluster_levels, designb_host::verify, designb_tier, kc_bundle};
-            let read: [fn() -> Result<Option<[u8; 32]>, String>; FILES.len()] = [
+            type DigestRead = fn() -> Result<Option<[u8; 32]>, String>;
+            let read: [DigestRead; FILES.len()] = [
                 || Ok(verify::release_macros()?.map(|(_, m)| m.digest)),
                 || Ok(kc_bundle::release_bundle()?.map(|(_, b)| b.file_digest)),
                 || Ok(verify::release_key()?.map(|k| k.file_digest)),
@@ -521,7 +525,7 @@ pub(crate) mod tests {
     /// bundle and a missing tier file are each refused by name, and so is a W list the range tier
     /// file's rule does not name.
     #[test]
-    #[cfg(all(feature = "tier-key", not(feature = "blake2b-320")))]
+    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
     fn a_key_takes_only_the_release_files_it_pins() {
         let key = VerifierKey::new(b"elf")
             .with_designb_macros([1; 32])

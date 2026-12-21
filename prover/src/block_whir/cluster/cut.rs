@@ -107,14 +107,6 @@ impl Weights {
         coordinator: 419_000,
         prefix: 0,
     };
-
-    /// Route 2 pair (the fixed chain, a grid-cut attempt): the worker proves no leaf (its
-    /// level-1 words stream beside its openings), so its fixed term (a leaf's transfer) is
-    /// gone; the coordinator keeps its global tables' term. The model then picks the grid cut
-    /// (36 or 48 on 26427147) that balances the machines' openings, not their leaves.
-    pub(super) const fn pair_fixed(self) -> Self {
-        Self { worker: 0, ..self }
-    }
 }
 
 /// A block's counts, a window each.
@@ -158,20 +150,6 @@ pub(super) const FLOOR_CYCLES: usize = 1 << 24;
 /// [`FLOOR_CYCLES`] in windows (at least one).
 pub(super) fn floor_windows(window: usize) -> usize {
     (FLOOR_CYCLES / window).max(1)
-}
-
-/// Route 2 pair (G0a, measured +0.04 s mean on box B): the pair's cut on a multiple of 12 windows
-/// of 2^20 cycles (6 CPU tables of 2^21 rows), so the prefix range closes only full CPU groups.
-const GRID_CYCLES: usize = 12 << 20;
-
-/// The grid in windows: 1 (no grid) off a route-2 pair attempt (`grid` false: the attempt's
-/// [`super::range::LateCut::grid`]), or when the window does not divide it.
-fn grid_windows(window: usize, grid: bool) -> usize {
-    if grid && window > 0 && GRID_CYCLES.is_multiple_of(window) {
-        GRID_CYCLES / window
-    } else {
-        1
-    }
 }
 
 /// The most cycles a count runs: the block's clock limit, past which no block
@@ -368,13 +346,7 @@ fn short_block(n: usize, workers: usize, lowest: usize) -> (Vec<usize>, Vec<usiz
 /// whose largest modelled time is smallest; the first on a tie. A block of
 /// fewer windows than machines takes [`short_block`]'s cuts. Integer
 /// arithmetic only: the same counts give the same cut on every machine.
-#[cfg(test)]
 pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights) -> Placed {
-    place_on(counts, workers, window, w, 1)
-}
-
-/// [`place`] on a grid of `g` windows (1: no grid): two machines' cut is the best grid cut.
-fn place_on(counts: &Counts, workers: usize, window: usize, w: &Weights, g: usize) -> Placed {
     let n = counts.windows();
     let machines = workers + 1;
     let cost: Vec<u64> = (0..n).map(|i| counts.cost(i, window, w)).collect();
@@ -440,14 +412,6 @@ fn place_on(counts: &Counts, workers: usize, window: usize, w: &Weights, g: usiz
     let cuts = if workers == 1 {
         let first = (lowest..cuts[0]).find(|&c| time(0, 0, c) <= hi && time(1, c, n) <= hi);
         vec![first.unwrap_or(cuts[0])]
-    } else {
-        cuts
-    };
-    let cuts = if workers == 1 && g > 1 {
-        (lowest..n)
-            .filter(|c| c % g == 0)
-            .min_by_key(|&c| time(0, 0, c).max(time(1, c, n)))
-            .map_or(cuts, |c| vec![c])
     } else {
         cuts
     };
@@ -833,13 +797,7 @@ fn staged_time(m: &Staged, sums: &StagedSums, bounds: &[usize]) -> (u64, Vec<u64
 /// and after Bind summed), then the model times the whole. A block of fewer
 /// windows than machines takes [`short_block`]'s cuts. Integer arithmetic
 /// only.
-#[cfg(test)]
 pub(super) fn place_staged(counts: &Counts, workers: usize, window: usize, m: &Staged) -> Placed {
-    place_staged_on(counts, workers, window, m, 1)
-}
-
-/// [`place_staged`] on a grid of `g` windows (1: no grid).
-fn place_staged_on(counts: &Counts, workers: usize, window: usize, m: &Staged, g: usize) -> Placed {
     let n = counts.windows();
     let machines = workers + 1;
     let sums = StagedSums::new(counts, window, m);
@@ -851,11 +809,7 @@ fn place_staged_on(counts: &Counts, workers: usize, window: usize, m: &Staged, g
         return Placed { cuts, times };
     }
     let mut best: Option<(u64, Vec<usize>, Vec<u64>)> = None;
-    let on_grid = (lowest.max(workers)..n).any(|c| c % g == 0);
     for c in (lowest.max(workers))..n {
-        if on_grid && c % g != 0 {
-            continue;
-        }
         let cuts = if workers == 1 {
             vec![c]
         } else {
@@ -986,20 +940,12 @@ fn placed_cuts(
     window: usize,
     rule: &CutRule,
     seconds: f64,
-    g: usize,
 ) -> Vec<usize> {
     let placed = match rule.placement() {
-        // A grid cut is a route-2 pair-fixed attempt's: its worker sends no leaf.
-        Placement::Sum(w) if g > 1 => place_on(counts, workers, window, &w.pair_fixed(), g),
-        Placement::Sum(w) => place_on(counts, workers, window, w, g),
-        Placement::Staged(m) => place_staged_on(counts, workers, window, m, g),
+        Placement::Sum(w) => place(counts, workers, window, w),
+        Placement::Staged(m) => place_staged(counts, workers, window, m),
     };
-    let weights = if g > 1 {
-        format!("{} (pair-fixed grid of {g} windows)", rule.id())
-    } else {
-        rule.id().to_string()
-    };
-    eprintln!("{}", describe(counts, &placed, seconds, &weights));
+    eprintln!("{}", describe(counts, &placed, seconds, rule.id()));
     placed.cuts
 }
 
@@ -1022,7 +968,6 @@ pub(crate) fn rule_cuts(
             window,
             rule,
             t.elapsed().as_secs_f64(),
-            1,
         )),
         Err(CountEnd::Refused(refused)) => {
             even_cuts(program, input, window, workers, &refused, stop)
@@ -1184,9 +1129,7 @@ pub(super) fn place_late(
             Placement::Sum(w) => lower.advance(counts, window, workers, w),
             Placement::Staged(m) => staged.advance(counts, window, workers, m),
         };
-        // On the grid the best cut is the best grid cut at or above the bound's grid floor
-        // (below the bound the modelled join start falls with every window).
-        late.set_lower(bound - bound % grid_windows(window, late.grid()));
+        late.set_lower(bound);
     });
     let placed = match counts {
         Ok(counts) => Ok(placed_cuts(
@@ -1195,7 +1138,6 @@ pub(super) fn place_late(
             window,
             rule,
             t.elapsed().as_secs_f64(),
-            grid_windows(window, late.grid()),
         )),
         Err(CountEnd::Refused(refused)) => {
             even_cuts(program, input, window, workers, &refused, stop)
@@ -1272,22 +1214,6 @@ mod tests {
             cycles: vec![window as u64; n],
             calls: vec![EcallCounts::default(); n],
         }
-    }
-
-    /// Route 2 pair: on the 12-window grid the pair-fixed weights (no worker leaf term) give the
-    /// worker more of a flat block than the leaf-balancing weights do (60 against 48 of 102
-    /// windows), and both cuts lie on the grid; off the grid the weights are today's.
-    #[test]
-    fn the_pair_fixed_grid_cut_balances_openings() {
-        let counts = flat(102, 1 << 20);
-        let w = Weights::FITTED;
-        assert_eq!(place_on(&counts, 1, 1 << 20, &w, 12).cuts, vec![48]);
-        assert_eq!(
-            place_on(&counts, 1, 1 << 20, &w.pair_fixed(), 12).cuts,
-            vec![60]
-        );
-        assert_eq!(w.pair_fixed().worker, 0);
-        assert_eq!(w.pair_fixed().coordinator, w.coordinator);
     }
 
     /// The word memory format's call classes weigh in the cut, each call of

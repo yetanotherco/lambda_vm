@@ -174,12 +174,23 @@ one-candidate union bound: a loose upper bound for this schedule.
 
 ## 7. Production WHIR security
 
-**128-bit target.** The weakest round has 129.06 bits under
+**128-bit target.**
+
+**Design B's release formats** (one card at compression 4, two-card design W
+at compression 3): each WHIR opening chain targets 128 bits; summed over all
+opening chains and all other soundness terms of a whole proof, using proven
+bounds only (Johnson radius, DKT26 Theorem 4.4), the 324 proofs we counted give
+a median of 124.8 bits on one card and 124.5 on two cards, and the lowest gives
+123.6 (under BCHKS25 Theorem 4.6 as printed: 118.1, 118.0 and 116.8); the
+collision resistance of BLAKE3 is assumed and not part of the sum.
+
+**The general format** (a build without design B): the weakest round has 129.06 bits under
 [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
 (mutual correlated agreement up to the Johnson radius), whose bound is proven
 in [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked
 in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in
-the default published block proof gives about 123 bits. BLAKE3's 256-bit output
+the default published block proof gives about 123 bits (general format, not
+recounted for this release). BLAKE3's 256-bit output
 caps the claim at 128 bits.
 
 ## 8. Witness multiplicities
@@ -200,7 +211,7 @@ proof field feeds, for the BLAKE3 suite and for design B's 160-bit build
 `LEVEL1_WITNESS_MULT` is false under `blake2b-256` and in the 160-bit build
 without `canon-tiers`:
 
-- **With a release key** (features `tier-key` and up: the verifier holds a
+- **With a release key** (feature `designb-v3`: the verifier holds a
   pinned file of level-1 bodies and a pinned file of the levels above): level 1
   alone, which on two cards is each range's leaf. Every level above it is a
   closing level (`ChainKind::TierClosing`): its instruction columns, send
@@ -211,13 +222,13 @@ without `canon-tiers`:
 - **Without one**: every level of the ordinary (statement-bound) chain whose
   columns the verifier evaluates (`WlfmPrep` `Evaluated`, `Digested` or
   `EvaluatedBound`): level 1, the upper levels, the cluster join and the last
-  level. (A `canon-tiers` build without `tier-key` mixes the two: level 1 from
-  the stored bodies, the levels above derived for each block.)
+  level.
 
 Every builder of a level under the lever reserves the sink (the leaf, and
 without a release key the legs in `wlfm_leg.rs` and the cluster join). Off on
 the fixed chain (its leaf reserves no sink; `fold_in_pieces` refuses the lever
-with a fixed-chain plan), the giant leaf (`FixedClosingHost`) and the unbound
+with a fixed-chain plan), the fixed kinds (`FixedClosing`, `FixedClosingHost`, kept for
+refusals and tests) and the unbound
 chain.
 
 **The free-column mask.** The verifier takes the free columns from its own

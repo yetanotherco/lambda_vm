@@ -286,7 +286,7 @@ pub(crate) fn bus_id_use(s: &Shape, pool: &dyn Fn(&[u64; 4]) -> Option<u64>) -> 
     pool(&key).map_or(ConstUse::Fresh, ConstUse::Release)
 }
 
-/// Where an affine literal source sits in a group's shapes ([`AffineLane`] form): the shape set
+/// Where an affine literal source sits in a group's shapes (the form [`affine_lanes`] gives): the shape set
 /// (0 the group's own buses, 1 its global class, 2 its local class), the table (its position in
 /// the group, or among the class members), the interaction, the component (0 the numerator,
 /// `1 + e` element `e`) and the part (`j < terms` the `j`-th coefficient, `terms` the constant).
@@ -450,8 +450,6 @@ pub(crate) struct KcFacts {
     pub(crate) kinds: Vec<String>,
     /// Each table's route tag ([`RouteTag`]), in group order.
     pub(crate) routes: Vec<RouteTag>,
-    /// Route 2 anywhere: a route-2 leaf, a routed group, or any route-2 cell in the front.
-    pub(crate) route2: bool,
     /// A gate is set on the builder.
     pub(crate) gated: bool,
     /// The builder's literal form: uniform literals, closed pool.
@@ -523,9 +521,6 @@ pub(crate) fn kc_admit(f: &KcFacts) -> Result<char, &'static str> {
     }) {
         return Err("a table on a value-folding route");
     }
-    if f.route2 {
-        return Err("route 2");
-    }
     if f.gated {
         return Err("gated");
     }
@@ -562,7 +557,6 @@ mod tests {
             class: Some(class),
             kinds,
             routes,
-            route2: false,
             gated: false,
             uniform: true,
             pool_closed: true,
@@ -611,7 +605,6 @@ mod tests {
                 "JumpdestStep",
                 Box::new(|f: &mut KcFacts| f.routes[0] = RouteTag::JumpdestStep),
             ),
-            ("route 2", Box::new(|f: &mut KcFacts| f.route2 = true)),
             ("gated", Box::new(|f: &mut KcFacts| f.gated = true)),
             (
                 "interned literals",

@@ -1,5 +1,6 @@
-//! Design B (128, round 3), the host side: every level-1 instruction column at a point, from a ROM
-//! of bodies and a per-block schedule, against the unrolled program's columns (test only, box CPU).
+//! Design B (128, round 3), the host side: every level-1 instruction column at a point, from the
+//! release ROM of bodies and a per-block schedule. It is the release verifier's level-1 path
+//! ([`verify`]); comparing it with the unrolled program's columns is its test.
 //!
 //! * `schedule_of`: today's leaf (Ladders, uniform literals) emitted with the census scopes on, cut
 //!   at the innermost scope into segments; each segment becomes (body, context words). A body is the
@@ -3603,6 +3604,20 @@ pub(crate) fn eval_jobs(jobs: &[EvalJob]) -> (f64, f64, Vec<Vec<Vec<FEE>>>) {
     (lay, ev, out)
 }
 
+/// The test and gate arm: the verifier also builds level 1's items from every group's expanded
+/// leaves and refuses unless they are its direct items and those expand to every leaf
+/// (`sched2::items::verifier_v3`), and checks level 1's digested columns against its whole paged
+/// program. Set in code by tests and the release tools.
+pub(crate) static FULL_CHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the full checks run ([`FULL_CHECK`], or `DBV_CROSS=1`: the release chain's gates run the
+/// shipped cli's verify with it, which has no other way in; it adds checks and never accepts more).
+pub(crate) fn full_check() -> bool {
+    std::env::var("DBV_CROSS").is_ok_and(|v| v == "1")
+        || FULL_CHECK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Round 3d piece 3: schedule v2 (summary calls, group macros, expansion), the design B walk a
 /// key-reading verifier schedules level 1 with: in tests and under `canon-tiers` (its emitter
 /// hooks, `WhirBlockPlan::s2_*` and the census strip / capture, are built there).
@@ -3628,11 +3643,11 @@ pub(crate) mod tests {
             return s;
         }
         use crate::lfm::levels_file::BlockLevelsFile as F;
-        let (_, f) = F::from_fixed_published(&bytes, None)
-            .or_else(|_| F::from_published(&bytes, None))
+        let mut s = F::from_published(&bytes, None)
             .or_else(|_| F::from_range_published(&bytes, None))
+            .map(|(_, f)| f.statement)
+            .or_else(|_| crate::lfm::levels_file::statement_of_any_version(&bytes))
             .expect("a block file");
-        let mut s = f.statement;
         s.split = None;
         s
     }
@@ -5118,7 +5133,7 @@ pub(crate) mod tests {
     /// register tables, LOCAL_BYTES): the format's kinds less those.
     pub(crate) fn mix_kinds() -> Vec<&'static str> {
         let format = crate::block_whir::BlockFormat::DEFAULT;
-        super::super::route2_key_build::format_kinds(&format)
+        super::super::l1_kind_records::format_kinds(&format)
             .into_iter()
             .filter(|k| {
                 !(k.starts_with("PAGE")

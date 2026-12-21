@@ -92,21 +92,36 @@ boundaries.
 
 ### Prove
 
-Prove a RISC-V program with a BLAKE3 WHIR base and two BLAKE3 recursion levels.
-The first level verifies the base and the second verifies the first level.
-The output file contains the block statement, the second level's proof, and the
-points at which the verifier evaluates each digested level's instruction columns (a
-version-9 published file).
+Prove a RISC-V program with a BLAKE3 WHIR base and BLAKE3 recursion levels.
+The first level verifies the base and each level above verifies the one below.
+The output file contains the block statement, the last level's proof, and the
+points at which the verifier evaluates each digested level's instruction columns.
+The file version is the profile's (`block_file_version`): in the default design B build
+44 at compression 4 and 45 at compression 3 (design W) for one card, 0xac for two cards
+with 0xad on W's last level. Older versions are refused by name.
 For GPU proving, build with `cargo build --release -p cli --features cuda`.
+
+**Design B is the cli's default build** (`designb-v3`). Its prove and verify read the release
+files of the Ethereum guest (`LAMBDA_DESIGNB_*`, listed in the release folder's README and in the
+top-level [README](../../README.md#release-files)); a prove without them is refused by name, and a
+verify needs a verifier key that pins them. For another program, or to run the commands below with
+no release file, build the general format: `cargo build --release -p cli --no-default-features`.
 
 The format is fixed. The 7-round BLAKE3 base runs at blowup 2 with the WHIR round form and
 checks RAM by aligned 8-byte words. Both commands refuse environment overrides for the
 proof format. Each compression level has fixed recursion parameters.
 
-**128-bit security target.** The weakest round is 129.06 bits under [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
+**128-bit security target.** Design B's release formats (one card at compression 4, two-card
+design W at compression 3): each WHIR opening chain targets 128 bits; summed over all opening
+chains and all other soundness terms of a whole proof, using proven bounds only (Johnson radius,
+DKT26 Theorem 4.4), the 324 proofs we counted give a median of 124.8 bits on one card and 124.5 on
+two cards, and the lowest gives 123.6 (under BCHKS25 Theorem 4.6 as printed: 118.1, 118.0 and
+116.8); the collision resistance of BLAKE3 is assumed and not part of the sum.
+
+The general format (`--no-default-features`): the weakest round is 129.06 bits under [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
 (mutual correlated agreement up to the Johnson radius), whose bound is proven in [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056)
 and machine-checked in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the default published block proof gives
-about 123 bits. BLAKE3's 256-bit output caps the claim at 128 bits.
+about 123 bits (general format, not recounted for this release). BLAKE3's 256-bit output caps the claim at 128 bits.
 
 Run `verify` on the proof file.
 
@@ -128,10 +143,11 @@ Levels 2–4 stop when the final recursion program fits one group of at most two
 stacked polynomials. Usually this takes three recursion levels. Larger inputs
 can add an ordinary level. The wrap uses blowup 4, 8 or 16 (levels 2, 3 and 4
 respectively) and produces near-constant file sizes. The help reports sizes
-for mainnet blocks 25475471 (median) and 25481021 (large), in decimal KB.
-Added time is relative to compression level 1.
+in decimal KB: for levels 1 and 2, mainnet blocks 25475471 (median) and 25481021 (large),
+with added time relative to compression level 1; for levels 3 and 4, the range measured over
+the 151 mainnet blocks of the design B release (design W on two cards, and one card).
 
-The levels files use a flat statement and a tight version-9 proof encoding.
+The levels files use a flat statement and a tight proof encoding (the versions above).
 The verifier reads the compression level from the file header. The
 environment only selects a level when proving.
 
@@ -181,8 +197,22 @@ them for the openings (live regeneration, `LAMBDA_VM_BLOCK_REGEN`) is off in thi
 ### Verify
 
 ```sh
-cli verify <block.proof> <guest.elf> [--chain-config-hash <HEX>] [--compression 1|2|3|4] [--time]
+cli verify <block.proof> <guest.elf> [--chain-config-hash <HEX>] [--compression 1|2|3|4] [--verifier-key <KEY>] [--time]
 ```
+
+In the default design B build the verify also needs the release words (`LAMBDA_DESIGNB_KEY`,
+`LAMBDA_DESIGNB_MACROS`, `LAMBDA_DESIGNB_TIERS`, `LAMBDA_DESIGNB_RANGE_TIERS`, `LAMBDA_DESIGNB_KC_BUNDLE`
+and, for design W, `LAMBDA_DESIGNB_W_LIST`) and `--verifier-key` with a key that pins those files;
+without them it is refused. The commands for one card (compression 4) and for design W (compression
+3) are in the top-level [README](../../README.md#release-files) and in the release folder's README.
+A pinning key is made by `lean_plan kcpin` from a key without a bundle; `cli verifier-key` makes a
+key of the general format, which pins no release file. A `--no-default-features` build verifies the
+general format and takes `--verifier-key` as an option.
+
+How verifier keys are made is temporary: today a design B key is made by `lean_plan kcpin` from a
+key without a bundle, and `cli verifier-key` makes general-format keys. Both will be replaced within
+days by one generic verifying key plus a small program-specific part; expect the key files and these
+commands to change.
 
 The ELF is the trusted ethrex guest built from this tree:
 `executor/program_artifacts/rust/ethrex_gp2.elf` (ethrex's guest-program-v2, the
@@ -204,8 +234,10 @@ cd tooling/ethrex-tests && cargo run --release --example chain_config_hash -- <g
 
 The verifier prints `Chain configuration hash: 0x…` and then `Output: …`.
 
-The verifier derives the recursion programs from the trusted ELF and the claimed
-block statement. It evaluates the instruction columns of each ordinary level
+The verifier derives the recursion programs from the trusted ELF, the claimed
+block statement and, in the design B build, the release files the verifier key pins (level 1
+from the release ROM of bodies, the levels above as closing levels from the pinned tier files).
+It evaluates the instruction columns of each ordinary level
 at the group's point and compares the resulting digest with the one the final
 proof publishes. It then verifies the final proof and checks the statement's
 claim. An optional `--compression` requires the file to declare that level.

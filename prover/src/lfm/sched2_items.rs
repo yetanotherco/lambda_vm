@@ -5,7 +5,6 @@
 //! order and the verifier's evaluation share one item function.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use super::super::{NONE, affine_runs, fe_i64};
@@ -1687,15 +1686,7 @@ fn hint_items<'g>(
     Ok(())
 }
 
-/// The test and gate arm (set in code, never from the environment): the verifier also builds level
-/// 1's items from every group's expanded leaves and refuses unless they are its direct items and
-/// those expand to every leaf ([`verifier_v3`]).
-pub(crate) static FULL_CHECK: AtomicBool = AtomicBool::new(false);
-
-/// Whether the full checks run ([`FULL_CHECK`], or the diagnostic `DBV_CROSS=1`).
-pub(crate) fn full_check() -> bool {
-    std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") || FULL_CHECK.load(Ordering::Relaxed)
-}
+pub(crate) use super::super::full_check;
 
 /// The first item where `a` and `b` differ: templates compare by their leaves and each item by its
 /// words (a template may take its words from fewer lanes; the kinds only steer the reductions).

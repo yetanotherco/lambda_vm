@@ -1,4 +1,6 @@
-//! The block statement and the last-level proof. Published version-9 files
+//! The block statement and the last-level proof. Published files (version
+//! [`super::last_level::block_file_version`] of the profile: 44 / 45 one card, 0xac two cards in
+//! the design B build)
 //! use a flat statement encoding and extend the tight inner proof to EOF.
 
 use super::last_level::{ProofCompression, compression_file};
@@ -78,42 +80,6 @@ fn check_split(split: &crate::block_whir::slot_plan::Split) -> Result<(), String
     Ok(())
 }
 
-/// The split record after a pair statement.
-fn take_split(r: &mut Reader<'_>) -> Result<crate::block_whir::slot_plan::Split, String> {
-    let split: crate::block_whir::slot_plan::Split = r
-        .take(5)?
-        .try_into()
-        .map_err(|_| "a truncated split record".to_string())?;
-    check_split(&split)?;
-    Ok(split)
-}
-
-/// D-ROUTE2-DEPTH3-GUARD: the most statement bytes route 2's fixed route admits, a rule of the
-/// fixed route (the depth guard charges the statement at this cap). A statement over it is not
-/// fixed: it proves on today's chain. Costs completeness of route 2 only, never soundness.
-pub(crate) const FIXED_STATEMENT_CAP: usize = 2_048;
-
-/// [`FIXED_STATEMENT_CAP`]'s check: ONE function for the fixed route's admission (the verifier and
-/// the key build, `route2_fixed::FixedRouteKey::fixed_route`) and the fixed file's writer.
-pub(crate) fn fixed_statement_capped(s: &OwnedBlockStatement) -> Result<(), String> {
-    let n = statement_bytes(s)?.len();
-    if n > FIXED_STATEMENT_CAP {
-        return Err(format!(
-            "route 2: the statement is {n} B, over the fixed route's statement cap of \
-             {FIXED_STATEMENT_CAP} B"
-        ));
-    }
-    Ok(())
-}
-
-/// A statement's bytes alone (the published file's statement encoding): route 2's fixed-key entry
-/// holds S0 this way (closing chain piece 6).
-pub(crate) fn statement_bytes(s: &OwnedBlockStatement) -> Result<Vec<u8>, String> {
-    let mut out = Out::new(false);
-    put_statement(s, &mut out)?;
-    Ok(out.into_bytes())
-}
-
 /// Measurement only (the lean plan's example): the statement of an ordinary published file of
 /// any version, its proof not read (an earlier design B format's statement sets).
 pub(crate) fn statement_of_any_version(bytes: &[u8]) -> Result<OwnedBlockStatement, String> {
@@ -123,19 +89,6 @@ pub(crate) fn statement_of_any_version(bytes: &[u8]) -> Result<OwnedBlockStateme
     }
     reader.take(2)?;
     take_statement(&mut reader)
-}
-
-/// [`statement_bytes`]' reader: refuses trailing bytes.
-pub(crate) fn statement_from_bytes(bytes: &[u8]) -> Result<OwnedBlockStatement, String> {
-    let mut r = Reader::new(bytes);
-    let mut s = take_statement(&mut r)?;
-    if r.left() == 5 {
-        s.split = Some(take_split(&mut r)?);
-    }
-    if r.left() != 0 {
-        return Err(format!("{} bytes after the statement", r.left()));
-    }
-    Ok(s)
 }
 
 fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
@@ -250,7 +203,8 @@ pub struct BlockLevelsFile {
 }
 
 impl BlockLevelsFile {
-    /// The statement and version-9 last-level file for a compression profile.
+    /// The statement and last-level file (the profile's [`super::last_level::block_file_version`])
+    /// for a compression profile.
     pub fn of_compression(run: &LevelsRun, compression: ProofCompression) -> Result<Self, String> {
         Ok(Self {
             statement: run.base_proof.statement().to_owned(),
@@ -258,7 +212,7 @@ impl BlockLevelsFile {
         })
     }
 
-    /// Publish a flat statement and the version-9 proof, with no padding.
+    /// Publish a flat statement and the last-level proof, with no padding.
     pub fn to_published_bytes(&self, compression: ProofCompression) -> Result<Vec<u8>, String> {
         Self::write_published(
             &self.statement,
@@ -274,10 +228,9 @@ impl BlockLevelsFile {
         compression: ProofCompression,
         version: u8,
     ) -> Result<Vec<u8>, String> {
-        if statement.split.is_some() != super::last_level::is_fixed_pair_version(version) {
+        if statement.split.is_some() {
             return Err(format!(
-                "a block file of version {version:#x} with{} a pair's split record",
-                if statement.split.is_some() { "" } else { "out" }
+                "a block file of version {version:#x} with a pair's split record"
             ));
         }
         let mut out = Out::new(false);
@@ -301,65 +254,7 @@ impl BlockLevelsFile {
         Self::read_published(bytes, expected, version)
     }
 
-    /// Closing chain piece 4: publish route 2's fixed-chain file (outer version
-    /// [`super::last_level::FIXED_FILE_VERSION`]; `last_level` from
-    /// [`super::last_level::fixed_file`]).
-    pub(crate) fn to_fixed_published_bytes(
-        &self,
-        compression: ProofCompression,
-    ) -> Result<Vec<u8>, String> {
-        fixed_statement_capped(&self.statement)?;
-        Self::write_published(
-            &self.statement,
-            &self.last_level,
-            compression,
-            super::last_level::fixed_outer_version(
-                self.committed_final(),
-                self.statement.split.is_some(),
-            ),
-        )
-    }
-
-    /// Closing chain piece 4: read route 2's fixed-chain file. Refuses any other version (today's
-    /// file among them); its last level is read by [`super::last_level::fixed_file_body`].
-    pub(crate) fn from_fixed_published(
-        bytes: &[u8],
-        expected: Option<ProofCompression>,
-    ) -> Result<(ProofCompression, Self), String> {
-        use super::last_level::{
-            FIXED_COMMITTED_FILE_VERSION, FIXED_COMMITTED_PAIR_FILE_VERSION, FIXED_FILE_VERSION,
-            fixed_file_body, is_fixed_file_version,
-        };
-        let version = bytes
-            .get(FILE_MAGIC.len())
-            .copied()
-            .unwrap_or(FIXED_FILE_VERSION);
-        #[cfg(test)]
-        let ignore_version = super::last_level::test_fixed::ignores_version();
-        #[cfg(not(test))]
-        let ignore_version = false;
-        let version = if ignore_version || is_fixed_file_version(version) {
-            version
-        } else {
-            FIXED_FILE_VERSION
-        };
-        let (compression, file) = Self::read_published(bytes, expected, version)?;
-        fixed_file_body(&file.last_level, compression)?;
-        let committed = matches!(
-            version,
-            FIXED_COMMITTED_FILE_VERSION | FIXED_COMMITTED_PAIR_FILE_VERSION
-        );
-        if !ignore_version && file.committed_final() != committed {
-            return Err("the fixed proof's inner and outer versions disagree".into());
-        }
-        Ok((compression, file))
-    }
-
-    pub(crate) fn committed_final(&self) -> bool {
-        self.last_level.get(4) == Some(&super::last_level::FIXED_COMMITTED_FILE_VERSION)
-    }
-
-    /// Read a version-0x85 published range archive.
+    /// Read a published range archive.
     pub fn from_range_published(
         bytes: &[u8],
         expected: Option<ProofCompression>,
@@ -423,13 +318,8 @@ impl BlockLevelsFile {
                 header[0]
             ));
         }
-        // Only the fixed chain's files (one machine or a pair, by version) may name c5w3 (review
-        // R-160-C5W3 F1); ordinary and range files never do.
-        let compression = if super::last_level::is_fixed_file_version(version) {
-            ProofCompression::from_fixed_compression_code(header[1])?
-        } else {
-            ProofCompression::from_compression_code(header[1])?
-        };
+        // No block file names c5w3 (review R-160-C5W3 F1).
+        let compression = ProofCompression::from_compression_code(header[1])?;
         if let Some(expected) = expected
             && expected != compression
         {
@@ -437,10 +327,7 @@ impl BlockLevelsFile {
                 "block proof compression level {compression}, expected {expected}"
             ));
         }
-        let mut statement = take_statement(&mut reader)?;
-        if super::last_level::is_fixed_pair_version(version) {
-            statement.split = Some(take_split(&mut reader)?);
-        }
+        let statement = take_statement(&mut reader)?;
         let last_level = reader.rest().to_vec();
         Ok((
             compression,
@@ -462,7 +349,7 @@ impl BlockLevelsFile {
         Ok((body.len(), all.len() - body.len()))
     }
 
-    /// Verify an ordinary version-9 proof under the compression profile, for
+    /// Verify an ordinary one-card proof under the compression profile, for
     /// any guest.
     ///
     /// Checks the proof only, never a chain configuration: a caller verifying
@@ -609,25 +496,6 @@ mod tests {
                         (41, pieces),
                     ],
                 )
-            } else if cfg!(feature = "tier-key") {
-                let order = "paged in page order version 3";
-                let glue = "before the K / C groups' closed items";
-                (
-                    32,
-                    &[
-                        (14, tiers),
-                        (15, change_u),
-                        (21, recut),
-                        (22, glue),
-                        (23, recut),
-                        (27, paths),
-                        (28, paths),
-                        (33, pieces),
-                        (41, pieces),
-                        (44, order),
-                        (45, order),
-                    ],
-                )
             } else if cfg!(feature = "canon-tiers") {
                 (15, &[(14, tiers), (21, recut), (28, paths), (32, change_u)])
             } else {
@@ -663,29 +531,6 @@ mod tests {
                         (0xa7, pieces),
                         (0xa8, order),
                         (0xa9, pieces),
-                    ],
-                )
-            } else if cfg!(feature = "tier-key") {
-                let order = "paged in page order version 3";
-                (
-                    0xa0,
-                    &[
-                        (0x88, tiers),
-                        (0x89, change_u),
-                        (0x95, recut),
-                        (0x98, recut),
-                        (0x99, recut),
-                        (0x9a, recut),
-                        (0x9b, paths),
-                        (0x9d, paths),
-                        (0x9e, paths),
-                        (0x9f, paths),
-                        (0xa1, pieces),
-                        (0xa2, grind),
-                        (0xa3, grind),
-                        (0xa9, pieces),
-                        (0xac, order),
-                        (0xad, order),
                     ],
                 )
             } else if cfg!(feature = "canon-tiers") {
@@ -756,16 +601,14 @@ mod tests {
         }
     }
 
-    /// ★ Review R-160-C5W3 F1: c5w3's code (6) is the fixed route's own. The ordinary reader and
+    /// ★ Review R-160-C5W3 F1: c5w3's code (6) was the fixed route's own. The ordinary reader and
     /// the range reader refuse a header naming it, by name, in the 160-bit build (and as an unknown
-    /// code elsewhere), and so does an ordinary or range file's inner final header; the fixed
-    /// reader alone takes it (in the 160-bit build).
+    /// code elsewhere), and so does an ordinary or range file's inner final header.
     #[test]
-    fn only_the_fixed_reader_takes_the_c5w3_code() {
+    fn the_ordinary_readers_refuse_the_c5w3_code() {
         use crate::lfm::last_level::{
-            CLUSTER_COMPRESSION_FILE_VERSION, FIXED_FILE_VERSION, LAST_FILE_MAGIC,
-            LAST_FILE_VERSION_COMPRESSION, ProofCompression, SEC160_WIDE_C3,
-            compression_file_parts,
+            CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION,
+            ProofCompression, SEC160_WIDE_C3, compression_file_parts,
         };
         let outer = |version: u8| {
             let mut b = super::FILE_MAGIC.to_vec();
@@ -804,70 +647,6 @@ mod tests {
             let e = compression_file_parts(&inner(version), ProofCompression::Five, version)
                 .expect_err("an ordinary or range inner final");
             assert!(named(&e), "inner {version}: {e}");
-        }
-        // The fixed reader's outer header reads code 6 in the 160-bit build (it fails later, on
-        // this synthetic statement, never on the code).
-        let fixed =
-            BlockLevelsFile::read_published(&outer(FIXED_FILE_VERSION), None, FIXED_FILE_VERSION);
-        match fixed {
-            Ok((c, _)) => assert_eq!(Some(c), ProofCompression::WIDE),
-            Err(e) => assert!(
-                !e.contains("compression level 6") || !SEC160_WIDE_C3,
-                "fixed: {e}"
-            ),
-        }
-    }
-
-    /// The pair's fixed file (outer version 8) is a fixed file: in the 160-bit build it carries
-    /// c5w3's code and the fixed reader takes it (a two-host fixed chain closing on c5w3 was
-    /// refused at the coordinator's read-back before the reader checked both fixed versions). The
-    /// same bytes relabelled as an ordinary or range file are still refused by name.
-    #[test]
-    fn the_pair_fixed_file_carries_the_c5w3_code() {
-        use crate::lfm::last_level::{
-            CLUSTER_COMPRESSION_FILE_VERSION, FIXED_PAIR_FILE_VERSION,
-            LAST_FILE_VERSION_COMPRESSION, ProofCompression, fixed_file, fixed_file_body,
-        };
-        let Some(wide) = ProofCompression::WIDE else {
-            // No c5w3 outside the 160-bit build: the pair's fixed file refuses code 6 there.
-            let mut b = super::FILE_MAGIC.to_vec();
-            b.extend_from_slice(&[FIXED_PAIR_FILE_VERSION, 6]);
-            b.extend_from_slice(&[0u8; 64]);
-            let e = BlockLevelsFile::from_fixed_published(&b, None).unwrap_err();
-            assert!(e.contains("unknown proof compression level 6"), "{e}");
-            return;
-        };
-        let body: Vec<u8> = (0..200u32).map(|i| (i * 11 + 2) as u8).collect();
-        let mut pair = BlockLevelsFile {
-            statement: statement(),
-            last_level: fixed_file(wide, &body).expect("inner"),
-        };
-        pair.statement.split = Some([1, 2, 0, 0, 1]);
-        let bytes = pair.to_fixed_published_bytes(wide).expect("write");
-        assert_eq!(bytes[super::FILE_MAGIC.len()], FIXED_PAIR_FILE_VERSION);
-        assert_eq!(bytes[super::FILE_MAGIC.len() + 1], wide.code());
-        let (c, read) = BlockLevelsFile::from_fixed_published(&bytes, Some(wide))
-            .expect("the fixed reader takes the pair's c5w3 file");
-        assert_eq!(c, wide);
-        assert_eq!(read.statement.split, Some([1, 2, 0, 0, 1]));
-        assert_eq!(fixed_file_body(&read.last_level, wide).unwrap(), &body[..]);
-        assert_eq!(read.to_fixed_published_bytes(wide).unwrap(), bytes);
-        // The same bytes under an ordinary or range version: refused, by the c5w3 name.
-        for (version, reader) in [
-            (
-                LAST_FILE_VERSION_COMPRESSION,
-                BlockLevelsFile::from_published
-                    as fn(&[u8], Option<ProofCompression>) -> Result<_, String>,
-            ),
-            (
-                CLUSTER_COMPRESSION_FILE_VERSION,
-                BlockLevelsFile::from_range_published,
-            ),
-        ] {
-            let mut relabelled = bytes.clone();
-            relabelled[super::FILE_MAGIC.len()] = version;
-            let e = reader(&relabelled, None).unwrap_err();
-            assert!(e.contains("fixed route's own"), "version {version}: {e}");
         }
     }
 
@@ -983,278 +762,6 @@ mod tests {
                 assert!(error.contains(why), "{error}");
             }
         }
-    }
-
-    /// Review feedback (one fixed-route decision): the decision before level 1 takes the fixed
-    /// route only for a governed statement with no unkeyed call kind, a 192-byte output and a
-    /// statement within the cap (exactly the cap admitted, one byte
-    /// more refused). Every refusal sends the whole proof to today's leaf, chain and file.
-    #[test]
-    fn the_fixed_route_decision_takes_only_an_eligible_statement() {
-        use super::super::levels::{FIXED_OUTPUT_BYTES, fixed_statement_decision};
-        use super::{FIXED_STATEMENT_CAP, statement_bytes};
-        let mut s = statement();
-        s.public_output = vec![7; FIXED_OUTPUT_BYTES];
-        let pad = FIXED_STATEMENT_CAP - statement_bytes(&s).expect("bytes").len();
-        // One byte a table height (the count's varint stays two bytes past 127 entries).
-        s.table_num_vars.extend(std::iter::repeat_n(1, pad - 1));
-        assert_eq!(
-            statement_bytes(&s).expect("bytes").len(),
-            FIXED_STATEMENT_CAP
-        );
-        // Design B change U has no fixed route: the same statement is refused by name.
-        if cfg!(feature = "tier-key") {
-            let e = fixed_statement_decision(true, s.view()).expect_err("no fixed route under U");
-            assert!(e.contains("is not in a design B change U build"), "{e}");
-            return;
-        }
-        fixed_statement_decision(true, s.view()).expect("governed, keyed, 192 bytes, at the cap");
-        let refused = |s: &OwnedBlockStatement, governed: bool, why: &str| {
-            let e = fixed_statement_decision(governed, s.view()).expect_err(why);
-            assert!(e.contains(why), "{why}: {e}");
-        };
-        refused(&s, false, "does not govern");
-        let mut over = s.clone();
-        over.table_num_vars.push(1);
-        refused(&over, true, "statement cap");
-        for kind in [9, 10] {
-            let mut unkeyed = s.clone();
-            unkeyed.call_tables.push([kind, 1]);
-            unkeyed
-                .table_num_vars
-                .truncate(unkeyed.table_num_vars.len() - 2);
-            refused(&unkeyed, true, &format!("call kind {kind}"));
-        }
-        for len in [0, FIXED_OUTPUT_BYTES - 1, FIXED_OUTPUT_BYTES + 1] {
-            let mut output = s.clone();
-            output.public_output = vec![7; len];
-            output.table_num_vars.truncate(10);
-            refused(&output, true, "the fixed route's is 192");
-        }
-    }
-
-    #[test]
-    fn route2_admits_a_two_kib_statement_with_the_fixed_output() {
-        use super::super::levels::{FIXED_OUTPUT_BYTES, fixed_statement_decision};
-
-        let mut s = statement();
-        s.public_output = vec![7; FIXED_OUTPUT_BYTES];
-        let len = super::statement_bytes(&s).expect("statement bytes").len();
-        // Adding heights increases their count prefix from one byte to two.
-        s.table_num_vars
-            .extend(std::iter::repeat_n(1, 2_048 - len - 1));
-        assert_eq!(
-            super::statement_bytes(&s).expect("statement bytes").len(),
-            2_048
-        );
-        let decision = fixed_statement_decision(true, s.view());
-        // Design B change U has no fixed route: the same statement is refused by name.
-        if cfg!(feature = "tier-key") {
-            let e = decision.expect_err("no fixed route under U");
-            assert!(e.contains("is not in a design B change U build"), "{e}");
-        } else {
-            decision.expect("the fixed route admits a 2 KiB statement");
-        }
-    }
-
-    /// D-ROUTE2-DEPTH3-GUARD test (i): a statement of exactly the fixed route's cap is admitted;
-    /// one byte more is refused by name, by the cap check and by the fixed file's writer.
-    #[test]
-    fn the_fixed_statement_cap_admits_the_cap_and_refuses_one_byte_more() {
-        use super::{FIXED_STATEMENT_CAP, fixed_statement_capped, statement_bytes};
-        let c = super::ProofCompression::Two;
-        let mut s = statement();
-        // An output of 128..16384 bytes keeps its length varint at 2 bytes.
-        s.public_output = vec![7; 200];
-        let base = statement_bytes(&s).expect("bytes").len();
-        s.public_output = vec![7; 200 + FIXED_STATEMENT_CAP - base];
-        assert_eq!(
-            statement_bytes(&s).expect("bytes").len(),
-            FIXED_STATEMENT_CAP
-        );
-        fixed_statement_capped(&s).expect("a statement at the cap is admitted");
-        let file = |statement| BlockLevelsFile {
-            statement,
-            last_level: super::super::last_level::fixed_file(c, &[1, 2, 3]).expect("inner"),
-        };
-        file(s.clone())
-            .to_fixed_published_bytes(c)
-            .expect("a statement at the cap is written");
-        s.public_output.push(7);
-        assert_eq!(
-            statement_bytes(&s).expect("bytes").len(),
-            FIXED_STATEMENT_CAP + 1
-        );
-        let e = fixed_statement_capped(&s).expect_err("one byte over the cap");
-        assert!(e.contains("statement cap"), "{e}");
-        let e = file(s)
-            .to_fixed_published_bytes(c)
-            .expect_err("the writer refuses it too");
-        assert!(e.contains("statement cap"), "{e}");
-    }
-
-    /// Closing chain piece 4: the fixed chain's file round trips (outer and inner version 6, zero
-    /// point sets, the body); it is refused truncated, under another version, with a point set;
-    /// today's reader (outer and inner) refuses the fixed file and the fixed reader refuses today's
-    /// file, and the PoC's file (today's version, zero point sets). The mutant: a fixed reader that
-    /// ignores the version accepts the PoC's file, so the version check is load-bearing.
-    /// Route 2 pair: a statement with a split record round-trips in the pair's fixed file (version
-    /// 8) and alone; the one-machine file keeps version 6 and its bytes; an all-zero record, a
-    /// split in today's file and a version-6 header over a pair's statement are refused.
-    #[test]
-    fn a_pair_statement_round_trips_under_its_own_version() {
-        use super::super::last_level::{FIXED_FILE_VERSION, FIXED_PAIR_FILE_VERSION, fixed_file};
-        use super::{FILE_MAGIC, ProofCompression};
-        let c = ProofCompression::Two;
-        let body: Vec<u8> = (0..200u32).map(|i| (i * 5 + 1) as u8).collect();
-        let one = BlockLevelsFile {
-            statement: statement(),
-            last_level: fixed_file(c, &body).expect("inner"),
-        };
-        let one_bytes = one.to_fixed_published_bytes(c).expect("write");
-        assert_eq!(one_bytes[FILE_MAGIC.len()], FIXED_FILE_VERSION);
-        let mut pair = one.clone();
-        pair.statement.split = Some([1, 2, 0, 0, 1]);
-        let bytes = pair.to_fixed_published_bytes(c).expect("write");
-        assert_eq!(bytes[FILE_MAGIC.len()], FIXED_PAIR_FILE_VERSION);
-        assert_eq!(bytes.len(), one_bytes.len() + 5);
-        let (_, read) = BlockLevelsFile::from_fixed_published(&bytes, Some(c)).expect("read");
-        assert_eq!(read.statement.split, Some([1, 2, 0, 0, 1]));
-        assert_eq!(read.to_fixed_published_bytes(c).unwrap(), bytes);
-        let alone = super::statement_bytes(&pair.statement).unwrap();
-        assert_eq!(
-            super::statement_from_bytes(&alone).unwrap().split,
-            Some([1, 2, 0, 0, 1])
-        );
-        assert_eq!(
-            super::statement_bytes(&one.statement).unwrap().len() + 5,
-            alone.len()
-        );
-        // A version-6 header over the pair's statement: the split is read as the inner file.
-        let mut relabelled = bytes.clone();
-        relabelled[FILE_MAGIC.len()] = FIXED_FILE_VERSION;
-        assert!(BlockLevelsFile::from_fixed_published(&relabelled, Some(c)).is_err());
-        // An all-zero record is refused at write and at read.
-        let mut zero = pair.clone();
-        zero.statement.split = Some([0; 5]);
-        assert!(zero.to_fixed_published_bytes(c).is_err());
-        let mut zeroed = bytes.clone();
-        let at = FILE_MAGIC.len() + 2 + super::statement_bytes(&one.statement).unwrap().len();
-        zeroed[at..at + 5].fill(0);
-        assert!(
-            BlockLevelsFile::from_fixed_published(&zeroed, Some(c))
-                .unwrap_err()
-                .contains("all zeros")
-        );
-        // Today's file never carries a split.
-        assert!(
-            BlockLevelsFile::write_published(
-                &pair.statement,
-                &pair.last_level,
-                c,
-                super::super::last_level::LAST_FILE_VERSION_COMPRESSION
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn the_fixed_file_round_trips_and_the_two_readers_refuse_each_others_files() {
-        use super::super::last_level::{
-            BLOCK_WIRE_CODE, FIXED_FILE_VERSION, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION,
-            TIGHT_WIRE_CODE, compression_file_parts, fixed_file, fixed_file_body,
-            put_group_point_sets, test_fixed,
-        };
-        use super::{FILE_MAGIC, ProofCompression};
-        let c = ProofCompression::Two;
-        let body: Vec<u8> = (0..200u32).map(|i| (i * 7 + 3) as u8).collect();
-        let fixed = BlockLevelsFile {
-            statement: statement(),
-            last_level: fixed_file(c, &body).expect("the fixed inner file"),
-        };
-        let bytes = fixed.to_fixed_published_bytes(c).expect("write");
-        assert_eq!(bytes[FILE_MAGIC.len()], FIXED_FILE_VERSION);
-        let (level, read) = BlockLevelsFile::from_fixed_published(&bytes, Some(c)).expect("read");
-        assert_eq!(level, c);
-        assert_eq!(
-            fixed_file_body(&read.last_level, c).expect("body"),
-            &body[..]
-        );
-        assert_eq!(
-            read.to_fixed_published_bytes(c).unwrap(),
-            bytes,
-            "byte-identical"
-        );
-        // Truncated: the body gone, or the header cut.
-        let header = read.last_level.len() - body.len();
-        assert!(
-            fixed_file_body(&read.last_level[..header], c).is_err(),
-            "no body"
-        );
-        assert!(
-            fixed_file_body(&read.last_level[..5], c).is_err(),
-            "cut header"
-        );
-        assert!(
-            BlockLevelsFile::from_fixed_published(&bytes[..FILE_MAGIC.len() + 1], None).is_err()
-        );
-        // Another inner version, another compression.
-        let mut other = read.last_level.clone();
-        other[4] = LAST_FILE_VERSION_COMPRESSION;
-        assert!(
-            fixed_file_body(&other, c)
-                .unwrap_err()
-                .contains("LVLF version")
-        );
-        assert!(fixed_file_body(&read.last_level, ProofCompression::One).is_err());
-        // A nonzero point-set count.
-        let mut with_points = LAST_FILE_MAGIC.to_vec();
-        with_points.extend_from_slice(&[FIXED_FILE_VERSION, c.code(), TIGHT_WIRE_CODE]);
-        put_group_point_sets(&mut with_points, &[vec![vec![]]]).expect("one set");
-        with_points.extend_from_slice(&body);
-        let e = fixed_file_body(&with_points, c).unwrap_err();
-        assert!(e.contains("group-point sets"), "{e}");
-        // Today's reader refuses the fixed file, outer and inner.
-        let e = BlockLevelsFile::from_published(&bytes, None).unwrap_err();
-        assert!(
-            e.contains(&format!(
-                "version 0x6, expected {LAST_FILE_VERSION_COMPRESSION:#x}"
-            )),
-            "{e}"
-        );
-        assert!(
-            compression_file_parts(&read.last_level, c, LAST_FILE_VERSION_COMPRESSION).is_err()
-        );
-        // The fixed reader refuses today's file and the PoC's (today's version, no points).
-        let today = BlockLevelsFile {
-            statement: statement(),
-            last_level: vec![9; 13],
-        }
-        .to_published_bytes(c)
-        .unwrap();
-        assert!(BlockLevelsFile::from_fixed_published(&today, None).is_err());
-        let mut poc_inner = LAST_FILE_MAGIC.to_vec();
-        poc_inner.extend_from_slice(&[LAST_FILE_VERSION_COMPRESSION, c.code(), BLOCK_WIRE_CODE]);
-        put_group_point_sets(&mut poc_inner, &[]).unwrap();
-        poc_inner.extend_from_slice(&body);
-        let poc = BlockLevelsFile {
-            statement: statement(),
-            last_level: poc_inner,
-        }
-        .to_published_bytes(c)
-        .unwrap();
-        let e = BlockLevelsFile::from_fixed_published(&poc, None).unwrap_err();
-        assert!(
-            e.contains(&format!(
-                "version {LAST_FILE_VERSION_COMPRESSION:#x}, expected 0x6"
-            )),
-            "{e}"
-        );
-        // The mutant: ignore the version and the PoC's file is read as a fixed one.
-        test_fixed::set_ignore_version(true);
-        let accepted = BlockLevelsFile::from_fixed_published(&poc, None);
-        test_fixed::set_ignore_version(false);
-        accepted.expect("a reader that ignores the version takes today's file");
     }
 
     #[test]
@@ -1394,7 +901,7 @@ mod tests {
     /// the network, with or without a supplied hash; an unknown chain ID is
     /// refused without the trusted hash and, with it, reaches the proof check
     /// (here a junk last level, refused for itself); ethrex's 160-byte output
-    /// without the hash is refused. `verify`'s entries: version 9 and the 0x85
+    /// without the hash is refused. `verify`'s entries: the one-card file and the
     /// range file.
     #[test]
     fn the_ethrex_entries_check_the_chain_configuration_before_the_proof() {

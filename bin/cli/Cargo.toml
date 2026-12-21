@@ -24,14 +24,14 @@ blake3 = { version = "1.8.5", default-features = false, features = ["std"] }
 env_logger = "0.11"
 
 [features]
+# The released program: design B's proof format (layout v3). A plain `cargo build -p cli` makes
+# it; `--features cuda` adds the card. `--no-default-features` builds the format without design B,
+# which no release ships (the prover crate's own tests run it).
+default = ["designb-v3"]
 # PoC (Design B): the canonical tier layout (prover and verifier alike).
 canon-tiers = ["prover/canon-tiers"]
-tier-key = ["prover/tier-key"]
-tier-eval = ["prover/tier-eval"]
 designb-v3 = ["prover/designb-v3"]
 test-faults = ["prover/test-faults"]
-# Route 2, B7a prototype only (see prover/Cargo.toml); never in a shipped binary.
-r2-fault = ["prover/r2-fault"]
 # Performance diagnostics: the forced host paths, cross-checks and probes
 # listed in scripts/profiling/README.md. Never in a shipped binary.
 diagnostics = ["prover/diagnostics"]
@@ -44,7 +44,7 @@ blake2b-320 = ["prover/blake2b-320"]
 ext4 = ["prover/ext4"]
 # PoC: WHIR queries for a 160-bit target.
 security-160 = ["prover/security-160"]
-# PoC: route 2's fixed chain under the 160-bit suite.
+# PoC: route 2's slot groups under the 160-bit suite (`blake2b-320`).
 route2-160 = ["prover/route2-160"]
 jemalloc-stats = []
 instruments = ["prover/instruments", "stark/instruments"]

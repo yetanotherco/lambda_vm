@@ -5,14 +5,25 @@
 //! # Production security
 //!
 //! The default WHIR target is 128 bits. The `security-160` Cargo feature sizes
-//! WHIR queries for 160 with 18 query-grinding bits. The default posture's
+//! WHIR queries for 160 with 18 query-grinding bits.
+//!
+//! Design B's release formats (one card at compression 4, two-card design W at
+//! compression 3): each WHIR opening chain targets 128 bits; summed over all
+//! opening chains and all other soundness terms of a whole proof, using proven
+//! bounds only (Johnson radius, DKT26 Theorem 4.4), the 324 proofs we counted
+//! give a median of 124.8 bits on one card and 124.5 on two cards, and the
+//! lowest gives 123.6 (under BCHKS25 Theorem 4.6 as printed: 118.1, 118.0 and
+//! 116.8); the collision resistance of BLAKE3 is assumed and not part of the
+//! sum.
+//!
+//! The general format (a build without design B): the default posture's
 //! weakest round has 129.06 bits under
 //! [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
 //! (mutual correlated agreement up to the Johnson radius), whose bound is
 //! proven in [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked in
 //! [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the default published
-//! block proof gives about 123 bits. BLAKE3's 256-bit output caps the claim at
-//! 128 bits.
+//! block proof gives about 123 bits (general format, not recounted for this
+//! release). BLAKE3's 256-bit output caps the claim at 128 bits.
 //!
 //! # What the test posture changes
 //!
@@ -21,7 +32,8 @@
 //! - every WHIR chain (the base proof's and the W-LFM levels'): its query
 //!   count is sized for [`TEST_CHAIN_SECURITY_BITS`] instead of
 //!   [`crate::multilinear_prove::CHAIN_SECURITY_BITS`], and it grinds at most
-//!   [`TEST_GRIND_BITS`] bits instead of the format's 18 (or 20). The W-LFM
+//!   [`TEST_GRIND_BITS`] bits instead of the format's 18 (or 20; 27 in design W's
+//!   compression-3 last level, `last_level::W_LAST_GRIND`). The W-LFM
 //!   blowup-4 count is then derived by the same rule rather than pinned at
 //!   [`crate::lfm::wlfm::WLFM_B4_QUERIES`].
 //! - every STARK proof whose options come from

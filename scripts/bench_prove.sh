@@ -62,7 +62,7 @@ build_branch() {
     echo -e "${GREEN}[$label] Checking out $branch...${NC}"
     git -C "$ROOT_DIR" checkout "$branch"
     echo -e "${GREEN}[$label] Building release CLI (with jemalloc-stats)...${NC}"
-    cargo build --release -p cli --features jemalloc-stats --manifest-path "$ROOT_DIR/Cargo.toml" 2>&1 | tail -1
+    cargo build --release -p cli --no-default-features --features jemalloc-stats --manifest-path "$ROOT_DIR/Cargo.toml" 2>&1 | tail -1
     cp "$ROOT_DIR/target/release/cli" "$TMP_DIR/cli-$label"
     echo -e "${GREEN}[$label] Binary saved.${NC}"
 }
@@ -253,7 +253,7 @@ if $INSTRUMENTS; then
     echo ""
     echo -e "${BOLD}=== Instruments Breakdown ===${NC}"
     echo -e "${GREEN}Building with --features instruments...${NC}"
-    cargo build --release -p cli --features instruments --manifest-path "$ROOT_DIR/Cargo.toml" 2>&1 | tail -1
+    cargo build --release -p cli --no-default-features --features instruments --manifest-path "$ROOT_DIR/Cargo.toml" 2>&1 | tail -1
 
     INSTRUMENTS_OUTPUT="$TMP_DIR/instruments.txt"
     echo -e "${GREEN}Running instrumented prove...${NC}"

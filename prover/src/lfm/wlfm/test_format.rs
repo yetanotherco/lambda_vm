@@ -325,20 +325,6 @@ thread_local! {
     static CANON: std::cell::RefCell<Vec<CanonPlan>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Every W-LFM shape on this thread from rows matching one of `plans` takes that plan until the
-/// guard drops.
-pub(crate) struct CanonOverride(Vec<CanonPlan>);
-
-impl Drop for CanonOverride {
-    fn drop(&mut self) {
-        CANON.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
-    }
-}
-
-pub(crate) fn set_canon(plans: Vec<CanonPlan>) -> CanonOverride {
-    CanonOverride(CANON.with(|c| std::mem::replace(&mut *c.borrow_mut(), plans)))
-}
-
 /// The plan for rows `real`, if any.
 pub(super) fn canon_for(real: &[usize]) -> Option<CanonPlan> {
     CANON.with(|c| c.borrow().iter().find(|p| p.real == real).cloned())

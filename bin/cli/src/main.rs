@@ -13,7 +13,6 @@ use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use prover::cluster_runner;
 use prover::lfm::last_level::{ProofCompression, compression_setting};
 use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
-use prover::lfm::route2_key_catalog::CatalogDigest;
 use prover::lfm::verifier_key::VerifierKey;
 
 use clap::{Parser, Subcommand, ValueHint};
@@ -269,25 +268,6 @@ enum Commands {
         #[arg(long, conflicts_with = "topology")]
         digest: bool,
 
-        /// Prove on route 2's fixed chain and write its file (version 6) when the
-        /// statement is eligible (route 2 governs it, its call kinds are keyed, it
-        /// is within the 2 KiB statement cap and its output is 192 bytes);
-        /// otherwise prove today's chain and file, with one line saying why.
-        /// `--fixed=require` refuses an ineligible statement before level 1.
-        /// With `--topology` (one worker): the pair's fixed chain (route 2 pair,
-        /// stage 1; no fallback yet, so prefer is require) and its file (version 8).
-        #[arg(
-            long,
-            num_args = 0..=1,
-            default_missing_value = "prefer",
-            value_parser = ["prefer", "require", "require-committed"]
-        )]
-        fixed: Option<String>,
-
-        /// Prove under a fixed-key ceiling, with missing groups masked
-        #[arg(long, value_hint = ValueHint::FilePath, requires = "fixed", conflicts_with = "topology")]
-        ceiling_key: Option<PathBuf>,
-
         /// Coordinate this TCP topology's workers (the file `worker` reads)
         #[arg(long, value_hint = ValueHint::FilePath)]
         topology: Option<PathBuf>,
@@ -305,7 +285,7 @@ enum Commands {
         /// build that reads release files needs the key for that: without it the file is
         /// published, reported as NOT CHECKED and the exit code is 3. With `--inputs` the files
         /// are not checked here
-        #[arg(long, value_hint = ValueHint::FilePath, requires = "topology", conflicts_with = "fixed")]
+        #[arg(long, value_hint = ValueHint::FilePath, requires = "topology")]
         verifier_key: Option<PathBuf>,
 
         /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
@@ -359,8 +339,9 @@ enum Commands {
     ///
     /// The public output must be the ethrex guest's, under the chain
     /// configuration hash of its network or `--chain-config-hash`. The
-    /// verifier derives both recursion programs from the trusted ELF and
-    /// the claimed statement, checks the first level's instruction columns at
+    /// verifier derives the recursion programs from the trusted ELF, the
+    /// claimed statement and, in the default design B build, the release
+    /// files the verifier key pins, checks the first level's instruction columns at
     /// the file's points against the digest the last proof publishes, and
     /// verifies the last proof. Its time grows with the stated execution.
     #[command(alias = "verify-block")]
@@ -388,12 +369,13 @@ enum Commands {
         #[arg(long, value_parser = block_pipeline, default_value = "levels")]
         pipeline: String,
 
-        /// Require this compression profile. With `--fixed-key` and no `--compression`, the
-        /// profile is the one the entry names (never the environment's).
+        /// Require this compression profile.
         #[arg(long, value_parser = compression_parser(), conflicts_with = "statement")]
         compression: Option<ProofCompression>,
 
-        /// Trusted key file, recommended for one-shot verification.
+        /// Trusted key file. Required by the default (design B) build: it pins
+        /// the release files (`LAMBDA_DESIGNB_*`), and such a key is made by
+        /// `lean_plan kcpin`. Optional in a `--no-default-features` build.
         ///
         /// Trust it like the verifier binary and the guest ELF. A wrong root
         /// can let a proof for another program pass. Never take roots from a
@@ -409,56 +391,16 @@ enum Commands {
         #[arg(long, conflicts_with = "statement")]
         time: bool,
 
-        /// Verify a route-2 fixed-chain file against this fixed-key entry. With a trusted
-        /// `--key-manifest`, the keyed load builds the last level from the entry's stated
-        /// predecessor. The 160-bit suite also supports keyed load without a manifest when
-        /// the caller already trusts the entry like a verifying key.
-        /// A full derivation checks every recorded field against the ELF and the entry's
-        /// statement. The 128-bit suite derives without a manifest. Both suites derive with
-        /// `--check-key`, a missing predecessor, a stale stamp or a chain environment setting.
-        /// With `--time` the entry load and proof verification are timed separately.
-        /// Without `--compression` the entry's profile supplies it.
-        #[arg(long, group = "fixed_verification", value_hint = ValueHint::FilePath, conflicts_with_all = ["statement", "verifier_key", "fixed_catalog_root"])]
-        fixed_key: Option<PathBuf>,
-
-        /// Trust this suite-width catalog root and authenticate --entry with --path before loading it
-        #[arg(long, group = "fixed_verification", value_name = "HEX", value_parser = fixed_catalog_root, requires_all = ["entry", "path"], conflicts_with_all = ["statement", "verifier_key"])]
-        fixed_catalog_root: Option<CatalogDigest>,
-
-        /// Fixed-key entry to authenticate under the trusted catalog root
-        #[arg(long, requires = "fixed_catalog_root", value_hint = ValueHint::FilePath)]
-        entry: Option<PathBuf>,
-
-        /// Membership path for --entry
-        #[arg(long, requires = "fixed_catalog_root", value_hint = ValueHint::FilePath)]
-        path: Option<PathBuf>,
-
-        /// With fixed verification: verify the file this many more times in the process (the entry
-        /// stays loaded) and print the warm median.
-        #[arg(long, default_value_t = 0, requires = "fixed_verification")]
-        repeat: usize,
-
-        /// More files verified after the first in the same process, each with its own verdict:
-        /// with fixed verification under the same loaded entry; else (block levels) with the
-        /// process's caches warm, as a resident verifier sees them. The first refusal stops.
+        /// More files verified after the first in the same process, each with its own verdict,
+        /// with the process's caches warm, as a resident verifier sees them. The first refusal stops.
         #[arg(long, num_args = 1.., value_hint = ValueHint::FilePath, conflicts_with = "statement")]
         more_proofs: Vec<PathBuf>,
-
-        /// With fixed verification: audit the entry: re-derive the chain from the ELF and the entry's
-        /// statement and compare every recorded field (slow), instead of the keyed load.
-        #[arg(long, requires = "fixed_verification")]
-        check_key: bool,
-
-        /// With `--fixed-key`: a key manifest (`sha256sum` output, one line per entry,
-        /// `<sha256>  <name>`; the names are advisory, `K-C-W-E-F-P.r2fk` by convention). The
-        /// entry's sha256 must be one of its digests, or the verify is refused before the load.
-        /// Required for the 128-bit keyed load. Use the trusted manifest published by the
-        /// deployment supplying the entries.
-        #[arg(long, value_hint = ValueHint::FilePath, requires = "fixed_key")]
-        key_manifest: Option<PathBuf>,
     },
 
-    /// Build a trusted verifier key from the guest ELF
+    /// Build a trusted verifier key of the general format from the guest ELF
+    ///
+    /// The key pins no design B release file, so a design B verify refuses
+    /// it; design B's keys ship with the release files (`lean_plan kcpin`).
     VerifierKey {
         /// Path to the trusted guest ELF
         #[arg(value_hint = ValueHint::FilePath)]
@@ -471,66 +413,6 @@ enum Commands {
         /// Where to write the verifier key
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
-    },
-
-    /// Build a route 2 fixed key from a trusted ELF and a proof statement or a shape
-    FixedKey {
-        /// Path to the trusted guest ELF
-        #[arg(value_hint = ValueHint::FilePath)]
-        elf: PathBuf,
-
-        /// A fixed-chain file whose statement the entry is built from
-        #[arg(long, value_hint = ValueHint::FilePath, required_unless_present = "tuple", conflicts_with = "tuple")]
-        proof: Option<PathBuf>,
-
-        /// Group counts in K-C-W-E-F-P order
-        #[arg(long, value_parser = fixed_key_tuple, requires = "profile")]
-        tuple: Option<[u8; 6]>,
-
-        /// Enroll the shape with a joint committed final.
-        #[arg(long, requires = "tuple")]
-        committed_final: bool,
-
-        /// Capacity profile for a shape (Tight, Overflow, Pair, Pair-Six)
-        #[arg(long, requires = "tuple")]
-        profile: Option<String>,
-
-        /// The proof's compression, or the suite's default fixed profile for a shape, when omitted.
-        #[arg(long, value_parser = compression_parser())]
-        compression: Option<ProofCompression>,
-
-        /// A provenance label: the block number
-        #[arg(long, default_value_t = 0)]
-        block: u64,
-
-        /// Build a ceiling entry that verifies admitted tuples within its group limits
-        #[arg(long)]
-        ceiling: bool,
-
-        /// Comma-separated group boundaries of a joined fixed proof, including 0 and the group count
-        #[arg(
-            long,
-            value_delimiter = ',',
-            num_args = 1,
-            requires = "proof",
-            conflicts_with = "ceiling"
-        )]
-        leaf_cuts: Vec<usize>,
-
-        /// Where to write the entry
-        #[arg(short, long, value_hint = ValueHint::FilePath)]
-        output: PathBuf,
-    },
-
-    /// Build a trusted fixed-key catalog and write one authentication path per input entry
-    FixedCatalog {
-        /// Fixed-key entries to enroll. Paths are numbered in input order, starting at zero
-        #[arg(required = true, value_hint = ValueHint::FilePath)]
-        entries: Vec<PathBuf>,
-
-        /// New directory for the authentication paths and the root
-        #[arg(short, long, value_hint = ValueHint::DirPath)]
-        output_dir: PathBuf,
     },
 
     /// Prove a program's WHIR base and verify it on the host
@@ -632,6 +514,39 @@ fn removed_proof_flag<'a>(
         })
 }
 
+/// A word of route 2's fixed chain, which this program no longer has: the commands `fixed-key` and
+/// `fixed-catalog`, and their flags of `prove` and `verify`. Refused by name before parsing, so
+/// that an old script stops with the reason instead of a parser error.
+fn removed_fixed_chain_word<'a>(
+    command: Option<&'a str>,
+    args: &'a [std::ffi::OsString],
+) -> Option<&'a str> {
+    match command {
+        Some(word @ ("fixed-key" | "fixed-catalog")) => Some(word),
+        Some("prove" | "verify") => args
+            .iter()
+            .skip(2)
+            .take_while(|arg| *arg != "--")
+            .filter_map(|arg| arg.to_str())
+            .map(|arg| arg.split('=').next().unwrap_or(arg))
+            .find(|flag| {
+                matches!(
+                    *flag,
+                    "--fixed"
+                        | "--ceiling-key"
+                        | "--fixed-key"
+                        | "--fixed-catalog-root"
+                        | "--entry"
+                        | "--path"
+                        | "--repeat"
+                        | "--check-key"
+                        | "--key-manifest"
+                )
+            }),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     env_logger::init();
     prover::alloc_purge::install(allocator::HOOKS);
@@ -651,23 +566,14 @@ fn main() -> ExitCode {
         eprintln!("{flag} was removed");
         return ExitCode::FAILURE;
     }
-    let cli = Cli::parse_from(args);
-    if let Commands::Prove {
-        ceiling_key: Some(path),
-        fixed,
-        ..
-    } = &cli.command
-    {
-        match prover::lfm::route2_fixed::read_fixed_key_file(path).and_then(|bytes| {
-            prover::lfm::route2_ceiling::set_ceiling_key(&bytes, fixed_request(fixed.as_deref()))
-        }) {
-            Ok(tuple) => eprintln!("CEILING KEY {tuple}: {}", path.display()),
-            Err(e) => {
-                eprintln!("--ceiling-key: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
+    if let Some(word) = removed_fixed_chain_word(command, &args) {
+        eprintln!(
+            "{word} was removed with route 2's fixed chain: this program proves and verifies \
+             the release's chain only"
+        );
+        return ExitCode::FAILURE;
     }
+    let cli = Cli::parse_from(args);
     // Before the first proof: the posture bounds the block prover's memory
     // and selects its grind search.
     if matches!(
@@ -675,7 +581,6 @@ fn main() -> ExitCode {
         Commands::Prove { .. }
             | Commands::Verify { .. }
             | Commands::VerifierKey { .. }
-            | Commands::FixedKey { .. }
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
             | Commands::KcReleaseGate { .. }
@@ -742,7 +647,6 @@ fn main() -> ExitCode {
             compression,
             topology: Some(topology),
             runs,
-            fixed,
             verifier_key,
             ..
         } => report_runner(
@@ -756,7 +660,6 @@ fn main() -> ExitCode {
                         &output,
                         runs,
                         compression,
-                        fixed_request(fixed.as_deref()),
                         key.as_ref(),
                     )
                 }),
@@ -767,7 +670,6 @@ fn main() -> ExitCode {
             output_dir: Some(output_dir),
             compression,
             topology: Some(topology),
-            fixed,
             verifier_key,
             ..
         } => report_block_levels(cmd_prove_cluster_series(
@@ -776,7 +678,6 @@ fn main() -> ExitCode {
             &output_dir,
             &topology,
             compression,
-            fixed_request(fixed.as_deref()),
             verifier_key.as_deref(),
         )),
         Commands::Prove {
@@ -787,7 +688,6 @@ fn main() -> ExitCode {
             digest,
             compression,
             topology: None,
-            fixed,
             ..
         } => report_block_levels(cmd_prove_block_series(
             &elf,
@@ -796,7 +696,6 @@ fn main() -> ExitCode {
             time,
             digest,
             compression,
-            fixed_request(fixed.as_deref()),
         )),
         Commands::Prove {
             elf,
@@ -806,7 +705,6 @@ fn main() -> ExitCode {
             digest,
             compression,
             topology: None,
-            fixed,
             ..
         } => report_block_levels(cmd_prove_block_levels(
             &elf,
@@ -815,7 +713,6 @@ fn main() -> ExitCode {
             time,
             digest,
             compression,
-            fixed_request(fixed.as_deref()),
         )),
         // Clap requires `--output` unless `--inputs` is given, `--inputs`
         // requires `--output-dir` and conflicts with `--topology`.
@@ -867,39 +764,6 @@ fn main() -> ExitCode {
             chain_config_hash,
             time,
             compression,
-            fixed_key,
-            fixed_catalog_root,
-            entry,
-            path,
-            repeat,
-            more_proofs,
-            check_key,
-            key_manifest,
-            statement: None,
-            ..
-        } if fixed_key.is_some() || fixed_catalog_root.is_some() => report_block_levels((|| {
-            let entry = fixed_key.or(entry).ok_or("missing fixed-key entry")?;
-            cmd_verify_fixed(
-                &proof,
-                &more_proofs,
-                &elf,
-                &entry,
-                time,
-                chain_config_hash,
-                compression,
-                repeat,
-                check_key,
-                key_manifest.as_deref(),
-                fixed_catalog_root.as_ref().zip(path.as_deref()),
-            )
-        })(
-        )),
-        Commands::Verify {
-            proof,
-            elf,
-            chain_config_hash,
-            time,
-            compression,
             verifier_key,
             more_proofs,
             statement: None,
@@ -913,54 +777,6 @@ fn main() -> ExitCode {
             compression,
             verifier_key.as_deref(),
         )),
-        Commands::FixedKey {
-            elf,
-            proof,
-            tuple,
-            committed_final,
-            profile,
-            compression,
-            block,
-            ceiling,
-            leaf_cuts,
-            output,
-        } => report_block_levels((|| -> Result<(), String> {
-            let elf = std::fs::read(&elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-            use prover::lfm::route2_fixed::{
-                build_ceiling_key_entry, build_fixed_giant_key_entry, build_fixed_key_entry,
-                build_fixed_shape_key_entry,
-            };
-            let (bytes, line) = match (proof, tuple, profile) {
-                (Some(proof), None, None) => {
-                    let file = read_block_proof(&proof)?;
-                    if !leaf_cuts.is_empty() {
-                        build_fixed_giant_key_entry(&elf, &file, compression, &leaf_cuts, block)?
-                    } else if ceiling {
-                        build_ceiling_key_entry(&elf, &file, compression, block)?
-                    } else {
-                        build_fixed_key_entry(&elf, &file, compression, block)?
-                    }
-                }
-                (None, Some(tuple), Some(profile)) => build_fixed_shape_key_entry(
-                    &elf,
-                    tuple,
-                    &profile,
-                    compression,
-                    block,
-                    committed_final,
-                    ceiling,
-                )?,
-                _ => return Err("provide either --proof or --tuple with --profile".into()),
-            };
-            std::fs::write(&output, &bytes)
-                .map_err(|e| format!("Failed to write {}: {e}", output.display()))?;
-            println!("{line} | {}", output.display());
-            Ok(())
-        })()),
-        Commands::FixedCatalog {
-            entries,
-            output_dir,
-        } => report_block_levels(cmd_fixed_catalog(&entries, &output_dir)),
         Commands::VerifierKey { elf, proof, output } => {
             report_block_levels(cmd_verifier_key(&elf, &proof, &output))
         }
@@ -1033,17 +849,6 @@ fn report_block_levels(result: Result<(), String>) -> ExitCode {
     }
 }
 
-/// `prove --fixed`'s word as the prover's request (none: today's chain).
-fn fixed_request(word: Option<&str>) -> prover::lfm::levels::FixedRequest {
-    use prover::lfm::levels::FixedRequest;
-    match word {
-        None => FixedRequest::Off,
-        Some("require") => FixedRequest::Require,
-        Some("require-committed") => FixedRequest::RequireCommitted,
-        Some(_) => FixedRequest::Prefer,
-    }
-}
-
 fn cmd_prove_block_levels(
     elf: &Path,
     input: Option<&PathBuf>,
@@ -1051,7 +856,6 @@ fn cmd_prove_block_levels(
     time: bool,
     digest: bool,
     compression: Option<ProofCompression>,
-    fixed: prover::lfm::levels::FixedRequest,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
@@ -1068,7 +872,6 @@ fn cmd_prove_block_levels(
         digest,
         level,
         stream_wrap,
-        fixed,
     )?;
     #[cfg(feature = "jemalloc-stats")]
     println!("Peak heap: {} MB", tracker.stop() / (1024 * 1024));
@@ -1093,7 +896,6 @@ fn cmd_prove_block_series(
     time: bool,
     digest: bool,
     compression: Option<ProofCompression>,
-    fixed: prover::lfm::levels::FixedRequest,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
@@ -1134,7 +936,6 @@ fn cmd_prove_block_series(
                     digest,
                     level,
                     stream_wrap,
-                    fixed,
                 )
             });
         let wall = wall.elapsed().as_secs_f64();
@@ -1271,7 +1072,6 @@ fn cmd_prove_cluster_series(
     output_dir: &Path,
     topology: &Path,
     compression: Option<ProofCompression>,
-    fixed: prover::lfm::levels::FixedRequest,
     verifier_key: Option<&Path>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
@@ -1284,17 +1084,9 @@ fn cmd_prove_cluster_series(
     let (stdin, total, blocks) = series_blocks(inputs, output_dir)?;
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
-    // Route 2 pair, piece 5: a fixed series' coordinator may run with no card list (its closing
-    // levels are one card's); every other series names card 0.
-    let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| {
-        if fixed == prover::lfm::levels::FixedRequest::Off {
-            "0".into()
-        } else {
-            String::new()
-        }
-    });
+    let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| "0".into());
     let mut coordinator =
-        cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref(), fixed)
+        cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
             .map_err(|e| format!("cluster: {e}"))?;
     let series = Instant::now();
     let mut count = 0;
@@ -1317,12 +1109,7 @@ fn cmd_prove_cluster_series(
         let size = std::fs::metadata(&input).map_or(0, |m| m.len());
         let pair = estimated_mcycles(size) >= PAIR_ALONE_BELOW_MCYCLES;
         let mode = if pair { "pair" } else { "alone" };
-        let proved = if pair && fixed != prover::lfm::levels::FixedRequest::Off {
-            // Route 2 pair, piece 5: the pair's fixed chain and its file (version 8).
-            coordinator
-                .prove_fixed_file_to(&input, &output, fixed)
-                .map_err(|e| e.to_string())
-        } else if pair {
+        let proved = if pair {
             coordinator
                 .prove_file_unchecked_to(&input, &output)
                 .map_err(|e| e.to_string())
@@ -1338,7 +1125,6 @@ fn cmd_prove_cluster_series(
                         false,
                         level,
                         stream_wrap,
-                        fixed,
                     )
                 })
         };
@@ -1492,15 +1278,14 @@ fn prove_block_to(
     digest: bool,
     level: ProofCompression,
     stream_wrap: bool,
-    fixed: prover::lfm::levels::FixedRequest,
 ) -> Result<(f64, u64), String> {
-    use prover::lfm::levels::prove_blake3_block_compression_fixed;
+    use prover::lfm::levels::prove_blake3_block_compression;
     use prover::lfm::levels_file::BlockLevelsFile;
 
     if let ProofOutput::New(output) = output {
         cluster_runner::ensure_absent(output).map_err(|e| e.to_string())?;
     }
-    let run = prove_blake3_block_compression_fixed(elf, input, level, stream_wrap, fixed)
+    let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
     let end = run.proving_seconds();
     // G0 (measure only): per level its prove, its build (prepare, commit of
@@ -1523,21 +1308,10 @@ fn prove_block_to(
             build.map(|b| b.place),
         );
     }
-    // The file follows the run's chain (one decision with its leaf and chain): route 2's fixed
-    // file (version 6) for a fixed run, today's otherwise.
-    let pinned = run.is_fixed();
-    let (bytes, file) = if pinned {
-        (
-            prover::lfm::pinned_poc::pinned_poc_report(elf, &run, level)?,
-            None,
-        )
-    } else {
-        let file = BlockLevelsFile::of_compression(&run, level)?;
-        (file.to_published_bytes(level)?, Some(file))
-    };
+    let file = BlockLevelsFile::of_compression(&run, level)?;
+    let bytes = file.to_published_bytes(level)?;
     println!(
-        "G0 RESULT: mode {} proving {end:.3} file_bytes {}",
-        if pinned { "pinned" } else { "control" },
+        "G0 RESULT: mode control proving {end:.3} file_bytes {}",
         bytes.len()
     );
     let output = match output {
@@ -1553,47 +1327,16 @@ fn prove_block_to(
         }
     };
     eprintln!("Block proof written to {output:?} ({} bytes)", bytes.len());
-    if let Some(file) = &file {
-        println!("Output: {}", hex(&file.statement.public_output));
-        if digest {
-            println!(
-                "BLOCK LAST LEVEL DIGEST: {} (blake3 of the last-level file's {} bytes)",
-                &blake3::hash(&file.last_level).to_hex()[..32],
-                file.last_level.len()
-            );
-        }
+    println!("Output: {}", hex(&file.statement.public_output));
+    if digest {
+        println!(
+            "BLOCK LAST LEVEL DIGEST: {} (blake3 of the last-level file's {} bytes)",
+            &blake3::hash(&file.last_level).to_hex()[..32],
+            file.last_level.len()
+        );
     }
     let (time, series_timing) = timing;
     if time {
-        if pinned {
-            // Each opening holds one WHIR chain per polynomial or folded run.
-            let base = (&run.base_proof.proof, &run.base_proof.prepared);
-            let levels = run
-                .proofs
-                .iter()
-                .map(|level| (&level.proof, &level.prepared));
-            let chains: Vec<usize> = std::iter::once(base)
-                .chain(levels)
-                .map(|(proof, prepared)| {
-                    proof
-                        .columns
-                        .iter()
-                        .chain(prepared)
-                        .chain(proof.preprocessed.iter())
-                        .map(|opening| opening.polys.len())
-                        .sum()
-                })
-                .collect();
-            let total: usize = chains.iter().sum();
-            eprintln!("BLOCK WHIR CHAINS: M {total} · base and levels {chains:?}");
-            if cfg!(all(feature = "security-160", feature = "route2-160"))
-                && level.requested() == ProofCompression::Five
-                && total > 0
-            {
-                let floor = 160.77 - (total as f64).log2();
-                eprintln!("BLOCK WHIR JOHNSON FLOOR: {floor:.4} bits over {total} chains");
-            }
-        }
         let base = &run.base_stamps;
         eprintln!("BLOCK BASE: {:.3}s", run.times.base);
         eprintln!(
@@ -1760,149 +1503,6 @@ fn read_verifier_key(path: Option<&Path>) -> Result<Option<VerifierKey>, String>
             .map_err(|e| format!("Invalid verifier key {}: {e}", path.display()))
     })
     .transpose()
-}
-
-fn fixed_key_tuple(word: &str) -> Result<[u8; 6], String> {
-    let error = || "expected six counts (0–255) in K-C-W-E-F-P order".to_owned();
-    word.split('-')
-        .map(str::parse::<u8>)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| error())?
-        .try_into()
-        .map_err(|_| error())
-}
-
-fn fixed_catalog_root(word: &str) -> Result<CatalogDigest, String> {
-    let width = prover::lfm::route2_key_catalog::DIGEST_BYTES * 2;
-    let error = || format!("expected a {width}-digit hexadecimal fixed catalog root");
-    if word.len() != width || !word.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(error());
-    }
-    let mut root = [0; prover::lfm::route2_key_catalog::DIGEST_BYTES];
-    for (i, byte) in root.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&word[2 * i..2 * i + 2], 16).map_err(|_| error())?;
-    }
-    Ok(root)
-}
-
-fn cmd_fixed_catalog(entries: &[PathBuf], output: &Path) -> Result<(), String> {
-    use prover::lfm::route2_fixed::read_fixed_key_file;
-    use prover::lfm::route2_key_catalog::FixedCatalog;
-
-    let start = Instant::now();
-    let bytes = entries
-        .iter()
-        .map(|path| read_fixed_key_file(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    let catalog = FixedCatalog::build(&bytes)?;
-    let build_ms = start.elapsed().as_secs_f64() * 1e3;
-    std::fs::create_dir(output)
-        .map_err(|e| format!("fixed catalog directory {}: {e}", output.display()))?;
-    for (i, path) in catalog.paths.iter().enumerate() {
-        let file = output.join(format!("{i}.r2cp"));
-        std::fs::write(&file, path)
-            .map_err(|e| format!("fixed catalog path {}: {e}", file.display()))?;
-    }
-    let root = hex(&catalog.root);
-    std::fs::write(output.join("root"), format!("{root}\n"))
-        .map_err(|e| format!("fixed catalog root: {e}"))?;
-    println!(
-        "FIXED CATALOG ROOT: {root} | {} entries | build {build_ms:.3} ms",
-        entries.len()
-    );
-    Ok(())
-}
-
-/// `verify --fixed-key`: route 2's fixed-key verifier (piece 9). The entry is loaded once; each
-/// file (the first, then `--more-proofs`) prints `FIXED VERIFY ACCEPTED`; with `--time`, the
-/// read, the entry's load, and each file's first verify and warm median.
-#[allow(clippy::too_many_arguments)]
-fn cmd_verify_fixed(
-    proof: &Path,
-    more: &[PathBuf],
-    elf: &Path,
-    entry: &Path,
-    time: bool,
-    chain_config_hash: Option<ChainConfigHash>,
-    expected: Option<ProofCompression>,
-    repeat: usize,
-    check_key: bool,
-    key_manifest: Option<&Path>,
-    catalog: Option<(&CatalogDigest, &Path)>,
-) -> Result<(), String> {
-    use prover::lfm::route2_fixed::LoadedFixedKey;
-    use prover::lfm::route2_key_catalog::{authenticate_entry, read_path};
-
-    let read = Instant::now();
-    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-    let entry = prover::lfm::route2_fixed::read_fixed_key_file(entry)?;
-    let authenticated = if let Some((root, path)) = catalog {
-        let start = Instant::now();
-        let authenticated = authenticate_entry(root, &entry, &read_path(path)?)?;
-        if time {
-            let ms = start.elapsed().as_secs_f64() * 1e3;
-            println!("FIXED CATALOG AUTH: {ms:.3} ms");
-        }
-        Some(authenticated)
-    } else {
-        None
-    };
-    let manifest = key_manifest
-        .map(prover::lfm::route2_fixed::read_key_manifest_file)
-        .transpose()?;
-    let read = read.elapsed().as_secs_f64();
-    let load = Instant::now();
-    let key = match authenticated {
-        Some(entry) => LoadedFixedKey::load_with_catalog(entry, &elf, expected, check_key)?,
-        None => LoadedFixedKey::load_with_manifest(
-            &entry,
-            &elf,
-            expected,
-            check_key,
-            manifest.as_deref(),
-        )?,
-    };
-    let load_s = load.elapsed().as_secs_f64();
-    if time {
-        println!(
-            "FIXED KEY LOAD: read {read:.4} s | entry load {load_s:.3} s | check-key {check_key} \
-             | keyed {} | tuple {} | entry {} B | RAYON_NUM_THREADS {}",
-            key.keyed(),
-            key.tuple_name(),
-            entry.len(),
-            std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into())
-        );
-    }
-    for path in std::iter::once(proof).chain(more.iter().map(PathBuf::as_path)) {
-        // Bounded like today's verify (final reviews, Opus M4): at most the published cap is read.
-        let bytes = read_block_proof(path)?;
-        let (first_s, warm, accepted) = prover::lfm::route2_fixed::time_fixed_verify_samples(
-            &key,
-            &bytes,
-            chain_config_hash,
-            repeat,
-        )
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-        let warm_s = warm.get(warm.len() / 2).copied().unwrap_or(first_s);
-        let warm_max = warm.last().copied().unwrap_or(first_s);
-        println!(
-            "FIXED VERIFY ACCEPTED ({} B) {}",
-            bytes.len(),
-            path.display()
-        );
-        println!("Chain configuration hash: {}", accepted.chain_config_hash);
-        println!("Output: {}", hex(&accepted.output));
-        if time {
-            println!(
-                "FIXED VERIFY TIME: {} | first verify {:.2} ms | warm median {:.2} ms over {repeat} | warm max {:.2} ms",
-                path.display(),
-                first_s * 1e3,
-                warm_s * 1e3,
-                warm_max * 1e3,
-            );
-        }
-    }
-    Ok(())
 }
 
 fn cmd_verify_block_levels(
@@ -2576,7 +2176,6 @@ mod tests {
             false,
             ProofCompression::DEFAULT,
             false,
-            prover::lfm::levels::FixedRequest::Off,
         )
         .unwrap_err();
         assert!(error.contains("already exists"), "{error}");
@@ -2584,7 +2183,7 @@ mod tests {
     }
 
     /// `verify` checks the chain configuration on both compression paths: the
-    /// CLI calls the version-9 and range entries only in their `_ethrex`
+    /// CLI calls the one-card and range entries only in their `_ethrex`
     /// forms, never the proof-only ones. (The names are split so that this
     /// test's own text matches neither.)
     #[test]
@@ -2726,7 +2325,6 @@ mod tests {
     /// `prove` still needs `--output`. `worker --guest` serves resident.
     #[test]
     fn the_series_prove_takes_a_list_and_a_directory() {
-        use prover::lfm::levels::FixedRequest;
         let ok = |args: &[&str]| Cli::try_parse_from(args).is_ok();
         let series = [
             "cli",
@@ -2763,37 +2361,26 @@ mod tests {
             "cli", "worker", "t", "0", "--guest", "g.elf", "--runs", "2"
         ]));
         assert!(ok(&["cli", "prove", "g.elf", "-o", "p"]));
-        // `--fixed`: prefer by default, `require` on request, no other word.
-        for (args, want) in [
-            (&["cli", "prove", "g.elf", "-o", "p"][..], FixedRequest::Off),
-            (
-                &["cli", "prove", "g.elf", "-o", "p", "--fixed"][..],
-                FixedRequest::Prefer,
-            ),
-            (
-                &["cli", "prove", "g.elf", "-o", "p", "--fixed=require"][..],
-                FixedRequest::Require,
-            ),
+        // Route 2's fixed chain is gone: its words are refused by name before parsing.
+        let words = |v: &[&str]| -> Vec<std::ffi::OsString> { v.iter().map(Into::into).collect() };
+        for args in [
+            &["cli", "prove", "g.elf", "-o", "p", "--fixed"][..],
+            &["cli", "prove", "g.elf", "-o", "p", "--fixed=require"],
+            &["cli", "prove", "g.elf", "-o", "p", "--ceiling-key", "k"],
+            &["cli", "verify", "p", "g.elf", "--fixed-key", "k"],
+            &["cli", "verify", "p", "g.elf", "--key-manifest=m"],
+            &["cli", "fixed-key", "g.elf", "-o", "k"],
+            &["cli", "fixed-catalog", "k", "-o", "d"],
         ] {
-            match Cli::try_parse_from(args).map(|c| c.command) {
-                Ok(Commands::Prove { fixed, .. }) => {
-                    assert_eq!(fixed_request(fixed.as_deref()), want, "{args:?}");
-                }
-                _ => panic!("{args:?} parses"),
-            }
+            let args = words(args);
+            assert!(
+                removed_fixed_chain_word(args[1].to_str(), &args).is_some(),
+                "{args:?}"
+            );
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
         }
-        assert!(!ok(&["cli", "prove", "g.elf", "-o", "p", "--fixed=always"]));
-        // Route 2 pair, piece 5: a topology takes `--fixed` (the pair's fixed chain).
-        assert!(ok(&[
-            "cli",
-            "prove",
-            "g.elf",
-            "-o",
-            "p",
-            "--fixed",
-            "--topology",
-            "t"
-        ]));
+        let plain = words(&["cli", "prove", "g.elf", "-o", "p", "--", "--fixed"]);
+        assert_eq!(removed_fixed_chain_word(Some("prove"), &plain), None);
         match Cli::try_parse_from(series).map(|c| c.command) {
             Ok(Commands::Prove {
                 inputs: Some(inputs),

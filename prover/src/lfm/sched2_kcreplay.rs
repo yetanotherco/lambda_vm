@@ -54,7 +54,7 @@ struct DLit {
     k: u64,
     lab: Vec<(u8, u8)>,
     fork: Vec<(u8, u8)>,
-    /// Stage 1: an `AffineLane`, the group's own shape constant that carries a CPU table's
+    /// Stage 1: an affine lane (`kc_shape::affine_lanes`, its id an `AffId`), the group's own shape constant that carries a CPU table's
     /// timestamp base (`cpu_start` included: the AIR's own), by its index among the classifier's
     /// lanes and its id (checked at replay). No name lookup, no recomputed base.
     ts: Option<(u32, AffId)>,
@@ -1056,7 +1056,7 @@ fn kcreplay() {
                                     if ds[j].ts.is_some() {
                                         bad.push(format!("slot {j}: two CPU bases"));
                                     }
-                                    // The AffineLane: a constant of this table's own shapes that
+                                    // The affine lane: a constant of this table's own shapes that
                                     // moved by ADD with its base, preferring one equal to the lane.
                                     let moved: Vec<usize> = (0..lanes0.len())
                                         .filter(|&a| {
@@ -1118,7 +1118,7 @@ fn kcreplay() {
                 }
             }
         }
-        // `KC_DLIT_OUT`: the derived table for a measurement verifier build (`DBV_KCREPLAY`).
+        // `KC_DLIT_OUT`: the derived table, for measurements.
         if let Ok(path) = std::env::var("KC_DLIT_OUT") {
             use std::fmt::Write as _;
             let mut out = String::new();

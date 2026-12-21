@@ -17,8 +17,6 @@
 //!   statement head and closing openings (C2b), so the entry it proves membership of is the one it
 //!   verifies.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crypto::hash::blake3::blake3_chain;
 
 use super::builder::{Bit, Cell, Felt, LfmBuilder};

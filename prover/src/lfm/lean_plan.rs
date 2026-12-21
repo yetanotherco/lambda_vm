@@ -21,9 +21,7 @@ pub fn statement_of_published(bytes: &[u8]) -> Result<OwnedBlockStatement, Strin
         s.split = None;
         return Ok(s);
     }
-    let read = F::from_fixed_published(bytes, None)
-        .or_else(|_| F::from_published(bytes, None))
-        .or_else(|_| F::from_range_published(bytes, None));
+    let read = F::from_published(bytes, None).or_else(|_| F::from_range_published(bytes, None));
     let mut s = match read {
         Ok((_, f)) => f.statement,
         // An earlier format's file: its statement alone.
@@ -74,13 +72,12 @@ pub fn profile_today(
         .as_ref()
         .map_or(0, |l| l.classes.iter().filter(|c| c.is_some()).count());
     out.push_str(&format!(
-        "first plan (roots committed) {commit_s:.3}s | groups {} tables {} local groups {} ladder_caps {:?} route2_labels {} route2_leaf {}\n",
+        "first plan (roots committed) {commit_s:.3}s | groups {} tables {} local groups {} ladder_caps {:?} route2_labels {}\n",
         first.groups.len(),
         first.frame.order.len(),
         local_groups,
         first.ladder_caps,
         first.commit_labels.is_some(),
-        first.route2_leaf.is_some(),
     ));
     let parsed = executor::elf::Elf::load(elf).map_err(|e| format!("{e}"))?;
     let mut parts: [Vec<f64>; 6] = Default::default();
@@ -135,18 +132,11 @@ pub fn profile_today(
         }
         let t = Instant::now();
         if crate::block_whir::ROUTE2_SLOT_GROUPS {
-            let _ = crate::block_whir::slot_plan::route2_admit(&frame, &format)?;
+            let _ = crate::block_whir::slot_plan::l1_admit(&frame, &format)?;
         }
         admit.push(t.elapsed().as_secs_f64());
         let t = Instant::now();
-        let g = r2_governs_in(
-            R2GovMode::Ladders,
-            crate::block_whir::BlockProgram::loaded(elf, &parsed),
-            &frame,
-            &st,
-            &format,
-            &opts,
-        );
+        let g = r2_governs_in(&frame, &st, &format);
         gov.push(t.elapsed().as_secs_f64());
         if let Err(e) = &g
             && !flaps.contains_key("gov_reason")
@@ -179,7 +169,7 @@ pub fn profile_today(
         ));
     }
     out.push_str(&format!(
-        "  route2_admit {:.1} ms, governance {:.1} ms\n",
+        "  l1_admit {:.1} ms, governance {:.1} ms\n",
         median(&mut admit) * 1e3,
         median(&mut gov) * 1e3
     ));
@@ -189,7 +179,7 @@ pub fn profile_today(
 // ============================ the lean plan ============================
 
 use crate::block_whir::{KeyedFrame, KindFacts};
-use crate::lfm::route2_key::KindRecord;
+use crate::lfm::l1_key::KindRecord;
 use stark::lookup::BusInteraction;
 
 /// The largest table height (in variables) the table enumerates.
@@ -421,10 +411,10 @@ impl ShapeTable {
             &format,
         )?));
         let records =
-            super::super::route2_key_build::canonical_kind_records(elf, &decoded, &format)?;
-        let facts = super::super::route2_admit::kind_facts(&records);
+            super::super::l1_kind_records::canonical_kind_records(elf, &decoded, &format)?;
+        let facts = super::super::l1_admit::kind_facts(&records);
         let d10: &'static D10Bodies = Box::leak(Box::new(d10_bodies(&opts)?));
-        let kinds: Vec<&'static str> = super::super::route2_key_build::format_kinds(&format);
+        let kinds: Vec<&'static str> = super::super::l1_kind_records::format_kinds(&format);
         // Each kind on its own thread, built at the first height its AIR admits: a layout and its
         // buses read no height ([`TableLayout::at_num_vars`]), a digest does.
         let per_kind: Vec<Vec<(ShapeKey, ShapeEntry)>> =
@@ -812,7 +802,7 @@ pub struct LeanPrepared {
 /// The prepared stacks of `statement` (DECODE and the dense genesis pages, as
 /// `block_whir::prepared_table_list` and `group_prepared` find them), from the keyed frame and the
 /// table's ELF facts: the routing reads each page's nonzero count from the ELF's pages by base
-/// (route 2's `route2_fixed` reading), never a page's bytes per statement.
+/// (as route 2's removed fixed key read it), never a page's bytes per statement.
 fn lean_prepared(
     table: &ShapeTable,
     frame: &KeyedFrame,
@@ -928,8 +918,8 @@ pub(crate) fn release_table(elf: &[u8]) -> Result<&'static ShapeTable, String> {
     Ok(table)
 }
 
-/// Governance in the verifier's mode ([`R2GovMode::Ladders`]: rules 0-4) over the statement's
-/// keyed descriptor (`route2_admit::Desc::of_statement_keyed`, each kind's facts and record from
+/// Governance (rules 0-4) over the statement's
+/// keyed descriptor (`l1_admit::Desc::of_statement_keyed`, each kind's facts and record from
 /// the release table) in place of the AIR frame's (`Desc::of_frame`): the same rules in the same
 /// order, the same verdict (route 2's design N3: the keyed frame is the AIR frame's; compared by
 /// [`compare_verifier_plans`]). As [`r2_governs_in`], a rule that panics makes the statement not
@@ -943,7 +933,7 @@ pub(crate) fn lean_governs(
         let named = |rule: usize| move |e: String| format!("{}: {e}", R2_GOV_RULES[rule]);
         r2_rules_0_to_2(format, statement.public_output, true, true)?;
         let kinds: Vec<KindRecord> = table.kinds.values().cloned().collect();
-        let (_, desc) = super::super::route2_admit::Desc::of_statement_keyed(
+        let (_, desc) = super::super::l1_admit::Desc::of_statement_keyed(
             *statement,
             &table.genesis,
             format,
@@ -951,19 +941,14 @@ pub(crate) fn lean_governs(
             &table.facts,
         )
         .map_err(named(3))?;
-        let desc = desc.with_pair(super::super::route2_routing::statement_pair(statement));
-        let admitted = super::super::route2_admit::admit(
+        let admitted = super::super::l1_admit::admit(
             &desc,
-            super::super::route2_admit::Enforce {
-                rule4: true,
-                rule5: false,
-            },
+            super::super::l1_admit::Enforce { rule4: true },
             None,
         )
         .map_err(|(rule, e)| named(rule)(e))?;
         Ok(R2Governed {
             ladder_caps: admitted.caps,
-            kinds: None,
         })
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(rules)) {
@@ -992,7 +977,7 @@ pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<Le
         check_round_form_height(format_args!("table {t}"), usize::from(num_vars))?;
     }
     let kinds: Vec<KindRecord> = table.kinds.values().cloned().collect();
-    let (frame, desc) = super::super::route2_admit::Desc::of_statement_keyed(
+    let (frame, desc) = super::super::l1_admit::Desc::of_statement_keyed(
         statement,
         &table.genesis,
         &format,
@@ -1030,16 +1015,12 @@ pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<Le
     lap(1);
     // Governance in the ladders mode: rules 0-2, then the admission core's caps; a statement it
     // does not govern takes straight ladders.
-    let desc = desc.with_pair(super::super::route2_routing::statement_pair(&statement));
     let ladder_caps = r2_rules_0_to_2(&format, statement.public_output, true, true)
         .ok()
         .and_then(|()| {
-            super::super::route2_admit::admit(
+            super::super::l1_admit::admit(
                 &desc,
-                super::super::route2_admit::Enforce {
-                    rule4: true,
-                    rule5: false,
-                },
+                super::super::l1_admit::Enforce { rule4: true },
                 None,
             )
             .ok()
@@ -1582,7 +1563,7 @@ fn classes_diff(
 /// full derivation, [`PreparedRootsFrom::Verifier`]; `lean`: [`PreparedRootsFrom::VerifierLean`]):
 /// the frame's order, sizes, shapes, stack layouts and domains, the statement's calls and output,
 /// the groups, the prepared stacks (roots included), the partition, the labels, the ladder caps,
-/// the route-2 leaf (none), the statement's identity and the local lookups (buses, digests, class
+/// the statement's identity and the local lookups (buses, digests, class
 /// splits with their constants). Not the group costs: the lean plan derives none.
 pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan) -> Vec<String> {
     // Every field by name: a new one does not compile here until it is compared below or joins
@@ -1595,14 +1576,12 @@ pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan
         public_output: _,
         groups: _,
         prepared: _,
-        stack_v2: _,
         partition: _,
         commit_labels: _,
         leaf_query: _,
         id: _,
         local: _,
         ladder_caps: _,
-        route2_leaf: _,
         // Not compared: the root cache's bookkeeping, and the costs and measured rows, which the
         // lean plan leaves at zero and one leaf's partition does not read.
         pending_roots: _,
@@ -1695,7 +1674,6 @@ pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan
             .collect()
     };
     check("prepared stacks", prepared(today) == prepared(lean));
-    check("stack v2", today.stack_v2 == lean.stack_v2);
     check("partition", today.partition == lean.partition);
     check("labels", today.commit_labels == lean.commit_labels);
     if today.ladder_caps != lean.ladder_caps {
@@ -1703,9 +1681,6 @@ pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan
             "ladder caps {:?} vs {:?}",
             today.ladder_caps, lean.ladder_caps
         ));
-    }
-    if today.route2_leaf.is_some() || lean.route2_leaf.is_some() {
-        diffs.push("a route-2 leaf".into());
     }
     match (&today.local, &lean.local) {
         (None, None) => {}
@@ -1770,7 +1745,7 @@ pub fn compare_key_plans(
 /// design B ROM `LAMBDA_DESIGNB_KEY` names: the count pass's over the full plan
 /// ([`WhirBlockPlan::count_parts`], `pieces::plan_pieces`) and the walk's schedule's over the lean
 /// plan (`LeafSchedule::totals`, the key path's): `(count, walk, count seconds, walk seconds)`.
-#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 pub fn compare_key_rows(
     elf: &[u8],
     statement: BlockStatement<'_>,
@@ -1815,7 +1790,7 @@ pub fn compare_key_rows(
 /// Design B change U census: level 1's rows by chip by the count pass under the strict release
 /// verifier key `key`, then its tier key ([`super::super::levels::designb_tier_key`]):
 /// `(tier key, level 1's id, rows by chip, level 2's instructions when asked, seconds)`.
-#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 #[allow(clippy::type_complexity)]
 pub fn tier_key_census(
     elf: &[u8],
@@ -1862,7 +1837,7 @@ pub fn tier_key_census(
 /// statement's level-1 tier (level 1's rows by chip by the count pass under the strict release
 /// verifier key, its shape as the verifier's key path builds it), each new tier's chain derived,
 /// admitted and committed once.
-#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 pub struct TierBuilder {
     compression: crate::lfm::last_level::ProofCompression,
     entries: Vec<crate::lfm::designb_tier::TierEntry>,
@@ -1873,12 +1848,12 @@ pub struct TierBuilder {
     anchor: Option<WhirBlockPlan>,
 }
 
-#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 impl TierBuilder {
     /// A builder under compression `code` (the cli's `--compression`).
     pub fn new(code: u8) -> Result<Self, String> {
         if !crate::lfm::designb_tier::TIER_KEY {
-            return Err("the tier file is built by a change-U build (feature tier-key)".into());
+            return Err("the tier file is built by a change-U build (feature designb-v3)".into());
         }
         let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
         // No verifier takes a chain that ends in design W's old last level, so no file states one.
@@ -2078,7 +2053,6 @@ impl TierBuilder {
     ) -> Result<(String, Vec<u8>), String> {
         use crate::lfm::cluster_levels as cl;
         use crate::lfm::designb_tier::TierFile;
-        recuts_last_levels()?;
         let plan = self
             .anchor
             .as_ref()
@@ -2176,7 +2150,6 @@ impl TierBuilder {
     ) -> Result<String, String> {
         use crate::lfm::cluster_levels as cl;
         use crate::lfm::designb_tier::TierFile;
-        recuts_last_levels()?;
         let plan = self
             .anchor
             .as_ref()
@@ -2252,23 +2225,11 @@ impl TierBuilder {
     }
 }
 
-/// Refuses a tier-eval build by name: its entries state the level below an evaluated last level and
-/// it recuts none, so a tier file has nothing to rebuild there.
-#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
-fn recuts_last_levels() -> Result<(), String> {
-    if crate::lfm::designb_tier::TIER_LAST_EVALUATED {
-        return Err(
-            "a tier-eval build recuts no last level, so it rebuilds no tier file: refused".into(),
-        );
-    }
-    Ok(())
-}
-
 /// What a rebuild did to entry `old`'s last level, `new` being the rebuilt entry; refused where it
 /// has another key or moves more than the cut of the last level's lean tables. With `regrind` the
 /// rebuild also gives the last level its own query grind: its identity, which hashes the grind,
 /// must then move, in a kept shape too, and a kept shape's closing roots must not.
-#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 fn moves_only_the_last_cut(
     old: &crate::lfm::designb_tier::TierEntry,
     new: &crate::lfm::designb_tier::TierEntry,
@@ -2316,7 +2277,7 @@ fn moves_only_the_last_cut(
 /// (`drop`: the entry removed; `root`: a byte of its last closing root flipped, its last identity
 /// kept; `rootid`: the same flip with the last identity recomputed from the shape and the flipped
 /// roots; `swap`: the entry's chain replaced by another entry's). Compression `code`.
-#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 pub fn tier_tamper(
     elf: &[u8],
     statement: BlockStatement<'_>,
@@ -2338,7 +2299,7 @@ pub fn tier_tamper(
 /// [`tier_tamper`]'s edit of `f`'s entry of `tier` by `mode`.
 fn tamper_entry(
     f: &mut crate::lfm::designb_tier::TierFile,
-    tier: &crate::lfm::route2_key::LastShape,
+    tier: &crate::lfm::l1_key::LastShape,
     mode: &str,
     compression: crate::lfm::last_level::ProofCompression,
 ) -> Result<(), String> {
@@ -2591,7 +2552,7 @@ pub fn w_range_tier_build(
         Default::default();
     for wrap in wraps.values() {
         shapes
-            .entry(tier_bytes(&crate::lfm::route2_key::LastShape::of(wrap)))
+            .entry(tier_bytes(&crate::lfm::l1_key::LastShape::of(wrap)))
             .or_insert_with(|| wrap.clone());
     }
     let reps: Vec<&crate::lfm::wlfm::WlfmArtifacts> = shapes.values().collect();
@@ -3001,7 +2962,7 @@ pub fn range_tier_tamper(
 /// chain (a check of the builds), the same chain rule in every file. With `old`, the file the
 /// shards rebuild ([`TierBuilder::rebuild_entry`]): the merged file must have that file's keys,
 /// every one and no other.
-#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 pub fn merge_tier_files(files: &[Vec<u8>], old: Option<&[u8]>) -> Result<(Vec<u8>, usize), String> {
     use crate::lfm::designb_tier::TierFile;
     let mut rule = None;
@@ -3046,7 +3007,7 @@ pub fn merge_tier_files(files: &[Vec<u8>], old: Option<&[u8]>) -> Result<(Vec<u8
 
 /// `statement`'s plan under the strict release verifier key and level 1's rows by chip by the
 /// count pass.
-#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 fn level1_totals(
     elf: &[u8],
     statement: BlockStatement<'_>,
@@ -3071,7 +3032,7 @@ fn level1_totals(
 }
 
 /// [`compare_key_rows`] under `blake2b-320`: design B's key path is the BLAKE3 build's.
-#[cfg(all(feature = "blake2b-320", not(feature = "tier-key")))]
+#[cfg(all(feature = "blake2b-320", not(feature = "designb-v3")))]
 pub fn compare_key_rows(
     _: &[u8],
     _: BlockStatement<'_>,
@@ -3176,7 +3137,7 @@ pub fn range_join_tier_of_rows(
 #[cfg(not(feature = "blake2b-320"))]
 pub fn range_coverage_file(tiers: &[String], leaves: usize, code: u8) -> Result<Vec<u8>, String> {
     use crate::lfm::designb_tier::{TierEntry, TierFile};
-    use crate::lfm::route2_key::LastShape;
+    use crate::lfm::l1_key::LastShape;
     let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
     let entries = tiers
         .iter()
@@ -3233,7 +3194,7 @@ mod tests {
             canonical_kind_airs(elf.into(), &decoded, &opts, &format).expect("the kind AIRs"),
         ));
         let d10: &'static D10Bodies = Box::leak(Box::new(d10_bodies(&opts).expect("D10")));
-        let kinds = super::super::super::route2_key_build::format_kinds(&format);
+        let kinds = super::super::super::l1_kind_records::format_kinds(&format);
         let held = on_plan_threads(kinds.len(), |k| -> Result<usize, String> {
             let kind = kinds[k];
             let air = release_air(kind, catalog, d10)?;
@@ -3282,7 +3243,7 @@ mod tests {
     use crate::block_whir::slot_plan;
     use crate::lfm::cluster_levels::{LeafMap, cluster_plan_from, range_leaf_source};
     use crate::lfm::designb_host::tests::{Spec, spec_statement, two_card_map};
-    use crate::lfm::route2_front::FRONT_OUTPUT_LEN;
+    use crate::lfm::whir_block::FRONT_OUTPUT_LEN;
 
     const ELF: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
 
@@ -3586,14 +3547,14 @@ mod tests {
     /// cap set at the block's tallest bin (governed) and one step under it (refused by rule 4).
     #[test]
     fn lean_governance_is_the_frames_over_the_faults_and_at_the_cap_edges() {
-        use crate::lfm::route2_counts::{CAP_OVERRIDE, cap_of, counted_bins};
+        use crate::lfm::l1_counts::{CAP_OVERRIDE, cap_of, counted_bins};
         let table = release_table(ELF).expect("the release table");
-        let (format, opts) = base();
+        let (format, _) = base();
         let rule = |e: &str| R2_GOV_RULES.iter().position(|r| e.starts_with(r));
         // `Ok`: the caps; `Err`: the rule that refused (both sides').
         let both = |name: &str, st: &OwnedBlockStatement, frame: &BlockFrame| {
             let s = st.view();
-            let full = r2_governs_in(R2GovMode::Ladders, ELF.into(), frame, &s, &format, &opts);
+            let full = r2_governs_in(frame, &s, &format);
             let lean = lean_governs(table, &s, &format);
             match (full, lean) {
                 (Ok(f), Ok(l)) => {

@@ -76,7 +76,8 @@ pub(crate) fn production_regen() -> Option<RegenMode> {
 /// The production default (#1013's 1a9853790): unset, regeneration is `auto`:
 /// whenever it arms, the tables phase B can build again (the streamed chunks,
 /// KECCAK_RND's and LT's) are dropped and rebuilt in phase B, and the rest
-/// stays. A set knob is read when the prove starts (`None`, so a value it does
+/// stays; except under the slot plan, where `auto` holds every table and the
+/// memory plan refuses a block past its target ([`regen_off`]). A set knob is read when the prove starts (`None`, so a value it does
 /// not know refuses the prove).
 pub(crate) fn production_regen_from(regen: Option<&str>) -> Option<RegenMode> {
     match regen {
