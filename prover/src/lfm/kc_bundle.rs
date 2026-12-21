@@ -1368,13 +1368,22 @@ mod tests {
         let mut t = bytes.clone();
         t[8] = 1;
         assert!(refused(&t, "version").contains("format version"));
+        // The other key suite's bundle (its ids another width): refused by both suites' names.
+        let mut t = bytes.clone();
+        let other = KC_BUNDLE_VERSION ^ (160 << 16);
+        t[8..12].copy_from_slice(&other.to_le_bytes());
+        let e = refused(&t, "suite");
+        assert!(
+            e.contains(version_suite(other)) && e.contains(version_suite(KC_BUNDLE_VERSION)),
+            "{e}"
+        );
         // Trailing bytes, and a truncation.
         let mut t = bytes.clone();
         t.push(0);
         assert!(refused(&t, "trailing").contains("trailing"));
         assert!(refused(&bytes[..bytes.len() - 1], "truncated").contains("truncated"));
         // Out of order / repeated: the fixed-row section written in reverse, then doubled.
-        let head = 8 + 4 + 4 + KC_SHAPE_DOMAIN.len() + 32 + 4 * 32;
+        let head = 8 + 4 + 4 + KC_SHAPE_DOMAIN.len() + 32 + 32 + 3 * KEY_DIGEST_BYTES;
         let mut sec_a = Vec::new();
         sec_a.extend_from_slice(&(buses.len() as u32).to_le_bytes());
         for (d, v) in &buses {
