@@ -1237,23 +1237,22 @@ fn lean_diff_local_bytes() {
 /// builds it with `EmptyConstraints` -- so what there is to compare is the three `REG`
 /// interactions, the column count, and the trace itself. The AIR takes `final_pc_ts` as a
 /// constant that changes with every proof, so the two sides have to agree on one value: the
-/// model exports at `REGISTER.exportFinalPcTs`, repeated here.
+/// model exports at `REGISTER.exportFinalPcTs`, which `register_trace.json` carries.
 ///
 /// The trace is `generate_trace` on the register file and `final_ts` map the export carries,
 /// and it is compared cell by cell with `REGISTER.traceRow` on the same inputs: that is what
 /// ties `padding_cancels` and the `IS_PC` lemmas, which are about `traceRow`, to the Rust. The
 /// same rows are then the honest rows of `compare`, so the three interactions are evaluated on
-/// the real rows, the PC row and the padding included.
+/// the real rows, the PC row and the padding included. `register_base_address` is compared
+/// with `REGISTER.registerBaseAddress` on the 34 registers.
 #[test]
 fn lean_diff_register() {
     use stark::constraints::builder::EmptyConstraints;
 
-    use crate::tables::register::inrow::{NUM_ROWS, bus_interactions, cols, generate_trace};
-    use crate::tables::register::{NUM_REGISTERS, WORDS_PER_REGISTER};
-
-    // `LambdaVM.REGISTER.exportFinalPcTs`. Neither 0 nor 1, the values a model is most likely
-    // to have hardcoded in place of the parameter (`1` is the initial token's timestamp).
-    const FINAL_PC_TS: u64 = 1_234_567;
+    use crate::tables::register::inrow::{
+        NUM_ROWS, bus_interactions, cols, generate_trace, register_of_row,
+    };
+    use crate::tables::register::{NUM_REGISTERS, WORDS_PER_REGISTER, register_base_address};
 
     let json = load_export("register_trace");
     let as_u64s = |v: &Value| -> Vec<u64> {
@@ -1273,7 +1272,20 @@ fn lean_diff_register() {
         Some(NUM_REGISTERS as u64),
         "[REGISTER] numRegisters"
     );
-    let pc_row = json["pcRow"].as_u64().expect("pcRow") as usize;
+    // `LambdaVM.REGISTER.exportFinalPcTs`. Neither 0 nor 1, the values a model is most likely
+    // to have hardcoded in place of the parameter (`1` is the initial token's timestamp).
+    let final_pc_ts = json["finalPcTs"].as_u64().expect("finalPcTs");
+    assert!(final_pc_ts > 1, "[REGISTER] finalPcTs is neither 0 nor 1");
+    let base_address = as_u64s(&json["baseAddress"]);
+    assert_eq!(base_address.len(), NUM_REGISTERS, "[REGISTER] baseAddress");
+    for (row, &lean) in base_address.iter().enumerate() {
+        let reg = u8::try_from(register_of_row(row)).expect("a register index");
+        assert_eq!(
+            register_base_address(reg),
+            lean,
+            "[REGISTER] base address of x{reg}"
+        );
+    }
     let words = NUM_REGISTERS * WORDS_PER_REGISTER;
     let to_u32s = |v: &Value| -> Vec<u32> {
         as_u64s(v)
@@ -1324,24 +1336,12 @@ fn lean_diff_register() {
             "[REGISTER] row {r}: traceRow against generate_trace"
         );
     }
-    // What the lemmas about `traceRow` rest on, read off the Rust trace: `IS_PC` is one on the
-    // PC's row and nowhere else, and every padding row is all zero but `TS = 1`.
-    assert_eq!(pc_row, 33, "[REGISTER] the PC's row");
-    for (r, row) in honest.iter().enumerate() {
-        let expected = u64::from(r == pc_row);
-        assert_eq!(
-            row[cols::IS_PC].canonical_u64(),
-            expected,
-            "[REGISTER] row {r}: IS_PC"
-        );
-    }
-    let padding: Vec<FE> = [0, 0, 0, 0, 0, 0, 1].into_iter().map(FE::from).collect();
-    for (r, row) in honest.iter().enumerate().skip(NUM_REGISTERS) {
-        assert_eq!(row, &padding, "[REGISTER] padding row {r}");
-    }
+    // With the trace equal to `traceRow`, what the Lean lemmas prove about `traceRow` -- `IS_PC`
+    // one on the PC's row alone, the padding all zero but `TS = 1` -- holds of it too, so it is
+    // not asserted again here.
 
     let lean = load_lean("register");
-    let interactions = bus_interactions(FINAL_PC_TS);
+    let interactions = bus_interactions(final_pc_ts);
     assert_eq!(interactions.len(), 3, "[REGISTER] three REG interactions");
     let report = compare(
         "REGISTER",
