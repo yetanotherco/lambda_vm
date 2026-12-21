@@ -1846,7 +1846,10 @@ mod fixed_file_tests {
             (13, true),
         ] {
             let refusal = earlier_format_refusal(v).expect("a fixed-chain file is refused");
-            assert!(refusal.contains("route 2 fixed-chain file"), "{v}: {refusal}");
+            assert!(
+                refusal.contains("route 2 fixed-chain file"),
+                "{v}: {refusal}"
+            );
             assert_eq!(refusal.contains("(a pair's)"), pair, "{v}: {refusal}");
         }
         // This build's own committed numbers are among them.
@@ -1871,7 +1874,10 @@ mod fixed_file_tests {
                 LAST_FILE_VERSION_COMPRESSION,
             )
             .expect_err("a fixed-chain header is refused");
-            assert!(refusal.contains("route 2 fixed-chain file"), "{v}: {refusal}");
+            assert!(
+                refusal.contains("route 2 fixed-chain file"),
+                "{v}: {refusal}"
+            );
         }
     }
 }

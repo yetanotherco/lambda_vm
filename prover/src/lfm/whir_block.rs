@@ -6798,7 +6798,7 @@ fn push_rank_words(
 fn push_walk_words(words: &mut Vec<LfmWord>, slot: &[usize], slots: usize) {
     // Piece A.2a: one step a SLOT of the list: the members' slots in member order (live), then
     // the absent slots in list order (dead steps).
-        let walk: Vec<usize> = slot
+    let walk: Vec<usize> = slot
         .iter()
         .copied()
         .chain((0..slots).filter(|s| !slot.contains(s)))
@@ -9367,7 +9367,7 @@ fn emit_r2_local_stream_diff(
     let zero = b.felt_const(FE::zero());
     let zero_e = b.ext_const(&FEE::zero());
     let width = 2 * k_cap + 2;
-        let outputs = Vec::with_capacity(u_cap);
+    let outputs = Vec::with_capacity(u_cap);
     let mut bins = Vec::with_capacity(u_cap);
     let mut members = Vec::with_capacity(u_cap);
     for u in 0..u_cap {
@@ -9442,7 +9442,7 @@ fn emit_r2_local_stream_diff(
     // TEST FAULT (D12.1; must not exist in any PR): `local-claim-bump[-noassert]` moves the first
     // local member's data-shape claim p by one AFTER the stream (the ladder's own checks pass: the
     // pre-stream arms above are refused by them first), so only the equality to native refuses.
-        let claims = claims;
+    let claims = claims;
     if drop_asserts {
         return Ok(Some(u_cap));
     }
@@ -12400,7 +12400,6 @@ pub(crate) fn r2_chain_envelope_inner(
         .ok_or_else(|| format!("group {g}: a variable group without an envelope"))?;
     super::route2_open::envelope_of(&|h| plan.chain_shape(h), &cases, polys).map(Some)
 }
-
 
 /// The packer's second column occurrence of a group (route 2, B7a), at capacity `nmax` (the
 /// emission's: the differential's class cap, or the replacing mode's [`super::route2_open::replace_cap`]).

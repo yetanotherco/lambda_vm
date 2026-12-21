@@ -617,7 +617,9 @@ pub(crate) fn keyed_frame_from(
         .iter()
         .map(|kind| {
             facts(kind).ok_or_else(|| {
-                Error::InvalidTableCounts(format!("kind {kind} has no kind facts (the release shape table's kind records)"))
+                Error::InvalidTableCounts(format!(
+                    "kind {kind} has no kind facts (the release shape table's kind records)"
+                ))
             })
         })
         .collect::<Result<_, _>>()?;

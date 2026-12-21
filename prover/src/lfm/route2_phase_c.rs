@@ -1706,7 +1706,6 @@ fn walk_tie_dropped() -> bool {
     false
 }
 
-
 fn partition_dropped() -> bool {
     false
 }

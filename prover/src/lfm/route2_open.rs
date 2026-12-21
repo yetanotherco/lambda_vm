@@ -1444,26 +1444,6 @@ pub(crate) fn emit_checkpoints_beyond_gamma(
     [gamma_p, tr.sample_ext(b)]
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 /// Review R-ROUTE2-CHAIN M2: word offsets of named live cells in one run's round words (the order
 /// [`super::whir_chain::RoundStorage::hint`] reads, mirrored from
 /// [`super::whir_chain::round_words`]'s terms; each round's walk is asserted equal to its word
@@ -1534,9 +1514,6 @@ pub(crate) fn chain_sites(shape: &super::whir_chain::ChainShape) -> ChainSites {
     out
 }
 
-
-
-
 /// ★ Piece 9 / 10 (B7a mode, the page group of the real leaf): the prepared append on `fork`,
 /// the fork the carried opening's chain left (the outgoing carried fork, fed straight in: a
 /// post-squeeze state), its values gathered by [`emit_prepared_gather`] from the SAME stream
@@ -1581,7 +1558,6 @@ pub(crate) fn emit_prepared_append_in_leaf(
     }
     Ok(fork.sample_ext(b))
 }
-
 
 /// The packer's side of [`emit_carried_entry_in_leaf`]: after the first occurrence (the group's
 /// phase-C factor values in member order, = its column values: no shifted table is admitted),
@@ -6530,7 +6506,6 @@ pub(crate) fn dead_junk(kind: DeadKind, i: u64) -> super::word::LfmWord {
         DeadKind::Word => core::array::from_fn(|l| FE::from((x >> (8 * l)) & 0xFFFF_FFFF)),
     }
 }
-
 
 /// B7a's native-order data point of a bounded chain at the per-block `(h, t)` (`shape`): round 0's
 /// data challenges, its index challenges, round 1's, the optional round's where this `h` has it,
