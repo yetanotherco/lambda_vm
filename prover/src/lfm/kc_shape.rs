@@ -450,8 +450,6 @@ pub(crate) struct KcFacts {
     pub(crate) kinds: Vec<String>,
     /// Each table's route tag ([`RouteTag`]), in group order.
     pub(crate) routes: Vec<RouteTag>,
-    /// Route 2 anywhere: a route-2 leaf, a routed group, or any route-2 cell in the front.
-    pub(crate) route2: bool,
     /// A gate is set on the builder.
     pub(crate) gated: bool,
     /// The builder's literal form: uniform literals, closed pool.
@@ -523,9 +521,6 @@ pub(crate) fn kc_admit(f: &KcFacts) -> Result<char, &'static str> {
     }) {
         return Err("a table on a value-folding route");
     }
-    if f.route2 {
-        return Err("route 2");
-    }
     if f.gated {
         return Err("gated");
     }
@@ -562,7 +557,6 @@ mod tests {
             class: Some(class),
             kinds,
             routes,
-            route2: false,
             gated: false,
             uniform: true,
             pool_closed: true,
@@ -611,7 +605,6 @@ mod tests {
                 "JumpdestStep",
                 Box::new(|f: &mut KcFacts| f.routes[0] = RouteTag::JumpdestStep),
             ),
-            ("route 2", Box::new(|f: &mut KcFacts| f.route2 = true)),
             ("gated", Box::new(|f: &mut KcFacts| f.gated = true)),
             (
                 "interned literals",

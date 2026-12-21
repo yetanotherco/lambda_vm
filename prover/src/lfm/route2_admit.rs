@@ -237,7 +237,6 @@ impl Desc {
 #[derive(Clone, Debug)]
 pub(crate) struct AdmitOut {
     pub schedule: SlotSchedule,
-    pub classes: Vec<Option<char>>,
     /// Each group's stack (its opening shape is `(n_stack, num_polys)`).
     pub layouts: Vec<multilinear::stacking::StackedLayout>,
     pub caps: Vec<Option<usize>>,
@@ -743,130 +742,11 @@ pub(crate) fn admit(
     }
     Ok(AdmitOut {
         schedule,
-        classes,
         layouts,
         caps,
         routes,
         profile,
     })
-}
-
-/// Which late rules the core enforces (governance's mutants leave one out).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct EnforceLate {
-    pub rule6: bool,
-    pub rule7: bool,
-    pub rule9: bool,
-    pub rule10: bool,
-}
-
-/// ★ Governance rules 6, 7, 9 and 10 over the core's outputs: the carried caps (staircase), the
-/// member record, the routed streams' arenas at the stair caps, the kind heights and REGISTER
-/// present. Returns the member record (descriptor v5's input).
-pub(crate) fn admit_late(
-    d: &Desc,
-    out: &AdmitOut,
-    enforce: EnforceLate,
-) -> Result<Vec<u64>, Refusal> {
-    let width = |air: usize| d.tmpls.get(air).map_or(0, |t| t.width);
-    if enforce.rule6 {
-        let mut at = 0usize;
-        let group_cols: Vec<Vec<usize>> = d
-            .sizes
-            .iter()
-            .map(|&size| {
-                let cols = d.order[at..at + size].iter().map(|&t| width(t)).collect();
-                at += size;
-                cols
-            })
-            .collect();
-        crate::lfm::route2_open::carried_caps_at(&out.classes, &group_cols, out.profile)
-            .map_err(|e| (6usize, e))?;
-    }
-    let shapes: Vec<(usize, usize)> = (0..d.vars.len()).map(|a| (width(a), d.vars[a])).collect();
-    let members = if enforce.rule7 {
-        crate::lfm::route2_open::member_record_of(
-            &d.sizes,
-            &d.order,
-            &out.layouts,
-            &shapes,
-            &out.schedule,
-        )
-        .map_err(|e| (7usize, e))?
-    } else {
-        Vec::new()
-    };
-    if enforce.rule9 {
-        for route in &out.routes {
-            let caps = (out.profile.stair_caps())(route.class)
-                .ok_or_else(|| (9usize, format!("class {} has no caps", route.class)))?;
-            route2_routing::route_arena_at(route, caps).map_err(|e| (9usize, e))?;
-        }
-    }
-    if enforce.rule10 {
-        check_kind_heights(d).map_err(|e| (10usize, e))?;
-    }
-    Ok(members)
-}
-
-/// Rule 10 from kinds and heights (`whir_block::r2_check_kind_heights`' rule): REGISTER present;
-/// every stated table's kind has a capacity, its log height within its kind's floor and
-/// capacity, a fixed-height kind exactly at its capacity.
-pub(crate) fn check_kind_heights(d: &Desc) -> Result<(), String> {
-    if !d.order.iter().any(|&air| d.kinds[air] == "REGISTER") {
-        return Err("no REGISTER table: the fixed program's REGISTER leg needs one".into());
-    }
-    for &air in &d.order {
-        let kind = &d.kinds[air];
-        let h = d.vars[air];
-        let cap = crate::lfm::route2_phase_c::kind_capacity(kind)
-            .ok_or_else(|| format!("table {air}: kind {kind} has no capacity"))?;
-        if h > cap {
-            return Err(format!(
-                "table {air} ({kind}) at 2^{h} rows is above its kind's capacity 2^{cap}"
-            ));
-        }
-        let lo = crate::lfm::route2_phase_c::kind_lo(kind);
-        if h < lo {
-            return Err(format!(
-                "table {air} ({kind}) at 2^{h} rows is below its kind's floor 2^{lo}"
-            ));
-        }
-        if crate::lfm::whir_block::R2_FIXED_HEIGHT_KINDS.contains(&kind.as_str()) && h != cap {
-            return Err(format!(
-                "table {air} ({kind}) at 2^{h} rows, not its kind's fixed height 2^{cap}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn route2_admits_production_dvrm_and_arith256_heights() {
-    let config = crate::block_whir::BlockFormat::DEFAULT.group_chain_config(&[(30, 20)]);
-    let mut desc = Desc {
-        kinds: vec!["REGISTER".into(), String::new()],
-        vars: vec![6, 0],
-        tmpls: Vec::new(),
-        order: vec![0, 1],
-        sizes: Vec::new(),
-        page_bases: Vec::new(),
-        first_page: 2,
-        local: true,
-        argue: config.format.argue,
-        stack: config.format.stack,
-        pair: false,
-    };
-    let refusals: Vec<_> = [("DVRM", 17), ("ARITH256", 18)]
-        .into_iter()
-        .filter_map(|(kind, height)| {
-            desc.kinds[1] = kind.into();
-            desc.vars[1] = height;
-            check_kind_heights(&desc).err()
-        })
-        .collect();
-    assert!(refusals.is_empty(), "{refusals:?}");
 }
 
 #[cfg(all(test, not(feature = "blake2b-320")))]

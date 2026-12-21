@@ -84,7 +84,6 @@ pub(crate) mod route2_bin;
 pub(crate) mod route2_catalog;
 pub(crate) mod route2_counts;
 pub(crate) mod route2_descriptor;
-pub(crate) mod route2_digests;
 pub(crate) mod route2_front;
 pub(crate) mod route2_key;
 pub(crate) mod route2_key_build;

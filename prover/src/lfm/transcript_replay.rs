@@ -213,37 +213,6 @@ pub struct TranscriptReplay {
     /// candidate is replaced by zero before the canonicity check, so an inactive two-miss is not a
     /// refusal; the inert body's draws are dead. `None`: every draw is live (today's emission).
     live: Option<Felt>,
-    /// Route 2's front (D-ROUTE2-FRONT-S ruling B): the first segment continues the transcript's
-    /// state after the block statement, held in these cells. A seeded segment is hashed by the
-    /// cursor sponge from the seed ([`super::route2_sponge::CursorSponge::seeded`]); the seed is
-    /// cleared at the first squeeze, as the native hasher is reset there.
-    seed: Option<FrontSeed>,
-}
-
-/// A front seed and the test-only deviations of its sponge and of this replay's rules.
-#[derive(Clone, Copy, Debug)]
-struct FrontSeed {
-    cells: super::route2_sponge::FrontSeedCells,
-    // Read by the BLAKE3 cursor sponge only; the 160-bit suite's front resumes BLAKE2b.
-    #[cfg_attr(feature = "blake2b-320", allow(dead_code))]
-    sponge: super::route2_sponge::CursorMutation,
-    rule: SeedRule,
-}
-
-/// A test-only deviation from the seeded replay's rules (each drops one; see the tests).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum SeedRule {
-    Honest,
-    /// The squeeze and the state read take the cursor path only for a conditional piece, as
-    /// before the seed: a seeded segment of fixed appends is hashed from the IV.
-    GateOnConditionalOnly,
-    /// A bounded tail is accepted after the seed (it is hashed from the IV).
-    AllowBoundedTail,
-    /// `squeezed_halves` reads a seeded segment of one squeeze's length as a post-squeeze state.
-    SqueezedHalvesWhileSeeded,
-    /// The seed survives the first squeeze.
-    KeepSeedAfterSqueeze,
 }
 
 impl TranscriptReplay {
@@ -251,7 +220,7 @@ impl TranscriptReplay {
     /// emission follows. The pending segment's appends (kind and length: constant bytes' values
     /// are literal lanes, packed by position alone), its byte length, the cursor (`out_pos`, an
     /// emit-time constant), whether a buffer is held and which of its unpacks are cached, and
-    /// whether a bounded tail, a live cell or a front seed is set.
+    /// whether a bounded tail or a live cell is set.
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn kc_shape(&self, w: &mut super::kc_shape::KeyW) {
         w.usize(self.segment_len);
@@ -284,7 +253,8 @@ impl TranscriptReplay {
         }
         w.bool(self.bounded.is_some());
         w.bool(self.live.is_some());
-        w.bool(self.seed.is_some());
+        // Was: a front seed set (never, since the route-2 leaf left); the key's bytes are kept.
+        w.bool(false);
     }
 
     /// Review R-KCREPLAY-RO N1: whether the state holds a plan value its K / C key
@@ -298,7 +268,6 @@ impl TranscriptReplay {
             .any(|a| matches!(a, Append::Const(_) | Append::Cond { .. }))
             || self.bounded.is_some()
             || self.live.is_some()
-            || self.seed.is_some()
     }
 
     /// `DefaultTranscript::new(seed)` — an empty sponge with `seed` absorbed.
@@ -313,61 +282,14 @@ impl TranscriptReplay {
             out_pos: SQUEEZE_LEN,
             bounded: None,
             live: None,
-            seed: None,
         };
         t.append_const_bytes(seed);
         t
     }
 
-    /// Route 2's front: the transcript resumed from the front seed's cells (the state after the
-    /// block statement), nothing appended yet. The first segment is hashed by
-    /// [`super::route2_sponge::CursorSponge::seeded`] whatever is appended to it; the caller binds
-    /// the cells (the descriptor's FRONT record).
-    pub(crate) fn seeded(cells: super::route2_sponge::FrontSeedCells) -> Self {
-        Self::seeded_with(
-            cells,
-            super::route2_sponge::CursorMutation::Honest,
-            SeedRule::Honest,
-        )
-    }
-
-    pub(crate) fn seeded_with(
-        cells: super::route2_sponge::FrontSeedCells,
-        sponge: super::route2_sponge::CursorMutation,
-        rule: SeedRule,
-    ) -> Self {
-        Self {
-            segment: Vec::new(),
-            segment_len: 0,
-            buf: None,
-            out_pos: SQUEEZE_LEN,
-            bounded: None,
-            live: None,
-            seed: Some(FrontSeed {
-                cells,
-                sponge,
-                rule,
-            }),
-        }
-    }
-
-    /// Whether the pending segment is hashed at a runtime cursor: it continues a front seed or
-    /// holds a conditional piece.
+    /// Whether the pending segment is hashed at a runtime cursor: it holds a conditional piece.
     fn at_cursor(&self) -> bool {
-        let seeded = self
-            .seed
-            .is_some_and(|s| s.rule != SeedRule::GateOnConditionalOnly);
-        seeded || self.has_conditional()
-    }
-
-    /// A bounded tail hashes the segment from the IV: refuse it after a front seed (an append
-    /// after a runtime cursor's bounded tail is not built).
-    fn assert_no_seed(&self) {
-        assert!(
-            self.seed
-                .is_none_or(|s| s.rule == SeedRule::AllowBoundedTail),
-            "a bounded tail after a front seed is not built"
-        );
+        self.has_conditional()
     }
 
     /// Append four little-endian bytes per half at a four-byte cursor boundary. Use
@@ -449,7 +371,6 @@ impl TranscriptReplay {
     /// by the caller.
     pub fn append_bounded_halves(&mut self, halves: &[Felt], len: Felt, reachable: &[usize]) {
         self.assert_no_bounded_tail();
-        self.assert_no_seed();
         self.assert_appendable();
         assert!(
             !self.has_conditional(),
@@ -487,7 +408,6 @@ impl TranscriptReplay {
         mutation: super::route2_sponge::TwoCaseMutation,
     ) {
         self.assert_no_bounded_tail();
-        self.assert_no_seed();
         self.assert_appendable();
         assert!(
             !self.has_conditional(),
@@ -548,12 +468,7 @@ impl TranscriptReplay {
             panic!("route 2's runtime-cursor and bounded-tail sponges hash BLAKE3 only");
         }
         use super::route2_sponge::{CursorSponge, Flag};
-        let mut sponge = match self.seed {
-            Some(seed) if self.at_cursor() => {
-                CursorSponge::seeded_with_mutation(b, &seed.cells, seed.sponge)
-            }
-            _ => CursorSponge::new(b),
-        };
+        let mut sponge = CursorSponge::new(b);
         let mut run: Vec<SegPiece> = Vec::new();
         let flush = |b: &mut LfmBuilder, run: &mut Vec<SegPiece>, sponge: &mut CursorSponge| {
             if run.is_empty() {
@@ -671,10 +586,7 @@ impl TranscriptReplay {
     #[cfg(feature = "blake2b-320")]
     fn b2_segment(&self, b: &mut LfmBuilder, want_rev: bool) -> super::builder::B2Out {
         use super::route2_sponge::{B2CursorSponge, Flag};
-        let mut sponge = match self.seed {
-            Some(seed) if self.at_cursor() => B2CursorSponge::seeded(b, &seed.cells),
-            _ => B2CursorSponge::new(b),
-        };
+        let mut sponge = B2CursorSponge::new(b);
         let mut run: Vec<SegPiece> = Vec::new();
         let flush = |b: &mut LfmBuilder, run: &mut Vec<SegPiece>, sponge: &mut B2CursorSponge| {
             if run.is_empty() {
@@ -807,13 +719,6 @@ impl TranscriptReplay {
         );
         self.segment = vec![Append::Bytes { halves }];
         self.segment_len = len;
-        // The native hasher is reset at the squeeze: the next segment does not continue the seed.
-        if self
-            .seed
-            .is_some_and(|s| s.rule != SeedRule::KeepSeedAfterSqueeze)
-        {
-            self.seed = None;
-        }
         (plain, rev)
     }
 
@@ -947,13 +852,6 @@ impl TranscriptReplay {
         if self.bounded.is_some() {
             return None;
         }
-        // A seeded segment continues the statement's state: never a post-squeeze one.
-        if self
-            .seed
-            .is_some_and(|s| s.rule != SeedRule::SqueezedHalvesWhileSeeded)
-        {
-            return None;
-        }
         match self.segment.as_slice() {
             [Append::Bytes { halves }]
                 if self.segment_len == POST_SQUEEZE_LEN && halves.len() == POST_SQUEEZE_HALVES =>
@@ -976,7 +874,6 @@ impl TranscriptReplay {
             out_pos: SQUEEZE_LEN,
             bounded: None,
             live: None,
-            seed: None,
         }
     }
 
@@ -1017,7 +914,6 @@ impl TranscriptReplay {
             out_pos: state.out_pos,
             bounded: None,
             live: None,
-            seed: None,
         }
     }
 

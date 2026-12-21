@@ -51,26 +51,6 @@ impl WhirTranscript {
         }
     }
 
-    /// Route 2's front: the WHIR transcript resumed after the block statement from the front
-    /// seed's cells ([`TranscriptReplay::seeded`]); the caller binds them.
-    pub(crate) fn seeded(cells: super::route2_sponge::FrontSeedCells) -> Self {
-        Self {
-            t: TranscriptReplay::seeded(cells),
-        }
-    }
-
-    /// [`Self::seeded`] with a test-only deviation of the sponge or the replay's seed rules.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn seeded_with(
-        cells: super::route2_sponge::FrontSeedCells,
-        sponge: super::route2_sponge::CursorMutation,
-        rule: super::transcript_replay::SeedRule,
-    ) -> Self {
-        Self {
-            t: TranscriptReplay::seeded_with(cells, sponge, rule),
-        }
-    }
-
     /// Append a constant byte run.
     #[cfg_attr(test, track_caller)]
     pub fn absorb_const_bytes(&mut self, bytes: &[u8]) {

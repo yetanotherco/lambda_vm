@@ -395,19 +395,6 @@ pub(crate) fn emit_argue_rest(
 pub(crate) struct Tap<'a> {
     pub fork: &'a mut Option<WhirTranscript>,
     pub replace: bool,
-    /// Review R-ROUTE2-PHASEC-LEAF L1: phase C's native values, for the data-shape differential.
-    pub native: &'a mut Option<NativePhaseC>,
-}
-
-/// Phase C's native values at the tap (review R-ROUTE2-PHASEC-LEAF L1): `λ`, the claimed sum, the
-/// residual, each table's padded term (before its `λ^{s·t}` weight) and the rebuilt sum.
-#[derive(Clone, Debug)]
-pub(crate) struct NativePhaseC {
-    pub lambda: Ext,
-    pub claimed: Ext,
-    pub residual: Ext,
-    pub terms: Vec<Ext>,
-    pub rebuilt: Ext,
 }
 
 /// Route 2, B7a: phase G's results handed to a walk by a routed stream
@@ -548,7 +535,6 @@ pub(crate) fn emit_argue_rest_xi(
     let max_roots = shapes.iter().map(|s| s.ir.num_roots()).max().unwrap_or(0);
     let betas = emit_challenge_powers(b, beta, max_roots);
     let mut rebuilt: Option<Ext> = None;
-    let mut native_terms = Vec::with_capacity(n);
     for (t, shape) in shapes.iter().enumerate() {
         let _s = super::builder::census_hook::Scope::new("xi_rebuild");
         let padding = match suffix[shape.num_vars] {
@@ -569,7 +555,6 @@ pub(crate) fn emit_argue_rest_xi(
             },
             padding,
         );
-        native_terms.push(term);
         #[cfg(test)]
         super::verify_stamps::poc_mark(|| format!("term t{t} nv{}", shape.num_vars), b.emitted());
         rebuilt = Some(match rebuilt {
@@ -586,13 +571,6 @@ pub(crate) fn emit_argue_rest_xi(
     let mut replaced = false;
     if let Some(tap) = entry {
         *tap.fork = Some(transcript.clone());
-        *tap.native = Some(NativePhaseC {
-            lambda,
-            claimed,
-            residual,
-            terms: native_terms,
-            rebuilt,
-        });
         replaced = tap.replace;
     }
     // Review R-ROUTE2-REPLACE L1, fail closed at emission: a replaced argue skips the factor
@@ -771,7 +749,6 @@ fn table_walk(walk: kc_body::argue::Walk<Ext>) -> super::whir_epoch::TableWalk {
         widths: walk.widths,
         values: walk.values,
         entry: None,
-        native: None,
     }
 }
 
@@ -1523,10 +1500,6 @@ pub(crate) struct BatchedStore {
     pub(crate) factor_values: Vec<Vec<Ext>>,
     /// Per table, a shifted table's reduction rounds and column values.
     reduce_parts: Vec<Option<ReduceParts>>,
-    /// Route 2 (lane r2e2e-25, the leaf tail): a typed group's carried stream cells past its
-    /// factor values, hinted in the SAME block as them ([`hint_batched_after_g_at`] with a stream
-    /// size), so the hint count is the stream's, not the block's column count.
-    pub(crate) stream_tail: Option<Vec<Ext>>,
 }
 
 /// A reduction's rounds and column values, as wires.
@@ -1694,7 +1667,6 @@ pub(crate) fn hint_batched_after_g_stream(
         constraint: w.constraint,
         factor_values: w.factor_values,
         reduce_parts: w.reduce_parts,
-        stream_tail: w.stream_tail,
     }
 }
 
@@ -2059,7 +2031,6 @@ pub(crate) fn emit_batched_walk_classed(
         .collect();
     let reduces = store.reduces();
     let mut entry = None;
-    let mut native = None;
     let tables = emit_argue_rest_xi(
         b,
         transcript,
@@ -2079,7 +2050,6 @@ pub(crate) fn emit_batched_walk_classed(
         tap.map(|replace| Tap {
             fork: &mut entry,
             replace,
-            native: &mut native,
         }),
     );
     let mut walk = super::whir_epoch::TableWalk {
@@ -2088,7 +2058,6 @@ pub(crate) fn emit_batched_walk_classed(
         widths: Vec::with_capacity(n),
         values: Vec::new(),
         entry,
-        native,
     };
     for (t, (point, columns)) in tables.into_iter().enumerate() {
         super::whir_epoch::emit_preprocessed_leg_at(
@@ -2178,7 +2147,6 @@ pub(crate) fn emit_batched_walk(
         reduces: &reduces,
     };
     let mut entry = None;
-    let mut native = None;
     let verdict = match routed {
         None => emit_batched_argue(
             b,
@@ -2194,7 +2162,6 @@ pub(crate) fn emit_batched_walk(
             tap.map(|replace| Tap {
                 fork: &mut entry,
                 replace,
-                native: &mut native,
             }),
         ),
         // Route 2, B7a: phase G was the routed stream's; phase C onward as [`emit_batched_argue`].
@@ -2226,7 +2193,6 @@ pub(crate) fn emit_batched_walk(
                 tap.map(|replace| Tap {
                     fork: &mut entry,
                     replace,
-                    native: &mut native,
                 }),
             );
             BatchedVerdictWires {
@@ -2241,7 +2207,6 @@ pub(crate) fn emit_batched_walk(
         widths: Vec::with_capacity(shapes.len()),
         values: Vec::new(),
         entry,
-        native,
     };
     for (t, ((point, columns), output)) in verdict
         .tables
@@ -3097,13 +3062,12 @@ pub(crate) mod legacy_hints {
     /// A batched store's wires as text (the port test's comparison).
     pub(crate) fn store_text(s: &BatchedStore) -> String {
         format!(
-            "{:?} [{}] {:?} {:?} {:?} {:?}",
+            "{:?} [{}] {:?} {:?} {:?}",
             s.bus_outputs,
             ladders_text(&s.gkr),
             s.constraint,
             s.factor_values,
             s.reduce_parts,
-            s.stream_tail
         )
     }
 
@@ -3174,10 +3138,10 @@ pub(crate) mod legacy_hints {
         };
         let factor_values: Vec<Vec<Ext>> =
             shapes.iter().map(|s| take(b, s.sources().len())).collect();
-        let stream_tail = stream_cells.map(|total| {
+        if let Some(total) = stream_cells {
             let c: usize = factor_values.iter().map(Vec::len).sum();
-            take(b, total.saturating_sub(c))
-        });
+            take(b, total.saturating_sub(c));
+        }
         let reduce_parts = shapes
             .iter()
             .enumerate()
@@ -3196,7 +3160,6 @@ pub(crate) mod legacy_hints {
             constraint,
             factor_values,
             reduce_parts,
-            stream_tail,
         }
     }
 

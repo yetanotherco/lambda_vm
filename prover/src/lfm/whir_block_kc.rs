@@ -1046,18 +1046,10 @@ impl WhirBlockPlan {
             .iter()
             .map(|&t| route_of(self, refs[t], t, front.first_page).map(|r| route_tag(&r)))
             .collect::<Result<_, _>>()?;
-        let r2_front = front.r2_desc.is_some()
-            || front.r2_out.is_some()
-            || front.r2_digest.is_some()
-            || front.r2_ts.is_some()
-            || front.r2_page.is_some()
-            || front.r2_labels.is_some()
-            || front.r2_presence.is_some();
         Ok(KcFacts {
             class,
             kinds,
             routes,
-            route2: self.route2_leaf.is_some() || self.routed(g).is_some() || r2_front,
             gated: b.gate().is_some(),
             uniform: b.uniform_literals(),
             pool_closed: b.pool_closed(),

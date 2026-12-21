@@ -913,14 +913,7 @@ fn the_default_block_entry_in_its_own_process() {
             // The small guest's output is not the entry's 192 bytes (rule 2): the pin off on
             // this thread so governance reaches the statement rules.
             super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
-            let g = super::whir_block::r2_leaf_governs(
-                elf.as_slice().into(),
-                &frame,
-                &m.view(),
-                &format,
-                &opts,
-            )
-            .err();
+            let g = super::whir_block::r2_governs_in(&frame, &m.view(), &format).err();
             super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
             let g = g.unwrap_or_else(|| panic!("{name}: not governed"));
             assert!(
@@ -3618,7 +3611,7 @@ fn the_word_chips_in_their_own_process() {
 #[ignore = "proves a small block under the default format; box CPU"]
 fn an_over_cap_statement_proves_and_verifies_with_straight_ladders() {
     use super::route2_counts::{CAP_OVERRIDE, ladder_caps};
-    use super::whir_block::{R2_GOV_RULES, r2_leaf_governs};
+    use super::whir_block::{R2_GOV_RULES, r2_governs_in};
     let level = ProofCompression::DEFAULT;
     let format = BlockFormat::DEFAULT;
     let opts = super::proof::block_base_options_under(&format.zf);
@@ -3638,15 +3631,9 @@ fn an_over_cap_statement_proves_and_verifies_with_straight_ladders() {
     let (frame, _) =
         crate::block_whir::admit_block_statement(file.statement.view(), &elf, &opts, &format)
             .expect("admitted");
-    let reason = r2_leaf_governs(
-        elf.as_slice().into(),
-        &frame,
-        &file.statement.view(),
-        &format,
-        &opts,
-    )
-    .err()
-    .expect("not governed");
+    let reason = r2_governs_in(&frame, &file.statement.view(), &format)
+        .err()
+        .expect("not governed");
     let old = ladder_caps(&frame, &format).err();
     CAP_OVERRIDE.with(|c| c.set(None));
     super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));

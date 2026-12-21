@@ -287,16 +287,9 @@ impl From<Option<multilinear::whir_commit::Commitment>> for ChainKind {
     }
 }
 
-/// Level 1's chain kind for `plan`: route 2's fixed chain when the plan's level 1 is the fixed
-/// leaf ([`WhirBlockPlan::r2_fixed`]), else today's chain, bound to the plan's statement. The leaf
-/// and the chain follow ONE decision ([`fixed_plan_decision`]): the file version follows the run's
-/// chain ([`LevelsRun::is_fixed`]).
+/// Level 1's chain kind for `plan`: today's chain, bound to the plan's statement.
 pub(crate) fn level1_kind(plan: &WhirBlockPlan) -> ChainKind {
-    if plan.r2_fixed() {
-        ChainKind::FixedClosing
-    } else {
-        ChainKind::Bound(*plan.id())
-    }
+    ChainKind::Bound(*plan.id())
 }
 
 #[cfg(test)]
@@ -555,37 +548,6 @@ pub(crate) fn fixed_last_from_prev(
         return Err(format!("the fixed chain's level {index} is not its last"));
     }
     Ok(build.artifacts)
-}
-
-/// Tests only (F4): the fixed chain's level-1 artifacts for `statement`, built as
-/// [`fixed_chain`] builds them (the same plan, program, rounds and levers; the closing stack
-/// committed on the host).
-#[cfg(test)]
-pub(crate) fn fixed_level1_artifacts(
-    elf: &[u8],
-    format: &crate::block_whir::BlockFormat,
-    statement: crate::block_whir::BlockStatement<'_>,
-    compression: ProofCompression,
-) -> Result<WlfmArtifacts, String> {
-    let options = super::proof::block_base_options_under(&format.zf);
-    let plan = level_plan_with(
-        elf.into(),
-        &options,
-        format,
-        statement,
-        PreparedRootsFrom::KeyBuild,
-        None,
-        false,
-    )?;
-    let (program, _, _) = plan.closed_block_program_marked_timed(true)?;
-    let (stop, last) = (compression.stop(), compression.last());
-    let rounds = level_rounds(&plan);
-    let _canon =
-        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
-    let pre = prepare_as_level_bound(stop, 1, last, ChainKind::FixedClosing, |rate, levers| {
-        prepare_level_packs_as(&program, rate, levers, rounds, false, false)
-    })?;
-    Ok(pre.commit(StackPlace::Host)?.artifacts)
 }
 
 #[cfg(test)]
@@ -6517,16 +6479,8 @@ pub(crate) fn fold_in_pieces<'a>(
         )
     });
     // Design B1 (`SOUNDNESS.md` section 8): under witness multiplicities the front must leave the
-    // sink, address 0, unwritten, and the lever never meets a fixed-chain plan (whose leaf
-    // reserves no sink).
+    // sink, address 0, unwritten.
     if build.artifacts.witness_mult {
-        if plan.r2_fixed() {
-            return Err(
-                "not admissible (level 1 in pieces): witness multiplicities on a fixed-chain \
-                 plan"
-                    .into(),
-            );
-        }
         join.require_sink();
     }
     let sums = join
@@ -6830,13 +6784,6 @@ pub struct LevelsRun<B = crate::block_whir::BlockWhirProof> {
 }
 
 impl<B> LevelsRun<B> {
-    /// Whether this run proved on route 2's fixed chain (its level 1 the fixed leaf, its levels
-    /// closing): its file is the fixed file (version [`super::last_level::FIXED_FILE_VERSION`]),
-    /// else today's. The same decision as the run's leaf and chain ([`fixed_plan_decision`]).
-    pub fn is_fixed(&self) -> bool {
-        self.plan.r2_fixed()
-    }
-
     /// The levels clock when the final proof is in memory.
     pub fn proving_seconds(&self) -> f64 {
         self.times
@@ -7853,8 +7800,8 @@ pub(crate) fn prove_levels_with_base<T>(
                 {
                     let front = super::whir_block::leaf_arena_under(
                         roots,
-                        &plan.r2_front_answers(answers)?,
-                        plan.r2_descriptor_words(),
+                        answers,
+                        &[],
                         Vec::new(),
                         plan.wrap_hash(),
                     )

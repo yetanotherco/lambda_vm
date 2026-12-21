@@ -581,14 +581,7 @@ mod tests {
             let govern = || {
                 let frame =
                     crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
-                crate::lfm::whir_block::r2_leaf_governs(
-                    elf.as_slice().into(),
-                    &frame,
-                    &st.view(),
-                    &format,
-                    &opts,
-                )
-                .err()
+                crate::lfm::whir_block::r2_governs_in(&frame, &st.view(), &format).err()
             };
             derive().unwrap_or_else(|e| panic!("{block}: derives at the production caps: {e}"));
             assert_eq!(govern(), None, "{block}: governed at the production caps");

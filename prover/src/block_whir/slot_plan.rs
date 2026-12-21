@@ -2616,14 +2616,7 @@ mod tests {
             // at both entries and NOT GOVERNED (today's leaf), by the rule's name.
             let govern = |m: &crate::block_whir::OwnedBlockStatement| {
                 let frame = frame_of(m).expect("the frame takes it");
-                crate::lfm::whir_block::r2_leaf_governs(
-                    elf.as_slice().into(),
-                    &frame,
-                    &m.view(),
-                    &format,
-                    &opts,
-                )
-                .err()
+                crate::lfm::whir_block::r2_governs_in(&frame, &m.view(), &format).err()
             };
             let rules = crate::lfm::whir_block::R2_GOV_RULES[3];
             if canon.iter().enumerate().any(|(i, &p)| i != p) {

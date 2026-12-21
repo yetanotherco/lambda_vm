@@ -74,13 +74,12 @@ pub fn profile_today(
         .as_ref()
         .map_or(0, |l| l.classes.iter().filter(|c| c.is_some()).count());
     out.push_str(&format!(
-        "first plan (roots committed) {commit_s:.3}s | groups {} tables {} local groups {} ladder_caps {:?} route2_labels {} route2_leaf {}\n",
+        "first plan (roots committed) {commit_s:.3}s | groups {} tables {} local groups {} ladder_caps {:?} route2_labels {}\n",
         first.groups.len(),
         first.frame.order.len(),
         local_groups,
         first.ladder_caps,
         first.commit_labels.is_some(),
-        first.route2_leaf.is_some(),
     ));
     let parsed = executor::elf::Elf::load(elf).map_err(|e| format!("{e}"))?;
     let mut parts: [Vec<f64>; 6] = Default::default();
@@ -139,14 +138,7 @@ pub fn profile_today(
         }
         admit.push(t.elapsed().as_secs_f64());
         let t = Instant::now();
-        let g = r2_governs_in(
-            R2GovMode::Ladders,
-            crate::block_whir::BlockProgram::loaded(elf, &parsed),
-            &frame,
-            &st,
-            &format,
-            &opts,
-        );
+        let g = r2_governs_in(&frame, &st, &format);
         gov.push(t.elapsed().as_secs_f64());
         if let Err(e) = &g
             && !flaps.contains_key("gov_reason")
@@ -928,7 +920,7 @@ pub(crate) fn release_table(elf: &[u8]) -> Result<&'static ShapeTable, String> {
     Ok(table)
 }
 
-/// Governance in the verifier's mode ([`R2GovMode::Ladders`]: rules 0-4) over the statement's
+/// Governance (rules 0-4) over the statement's
 /// keyed descriptor (`route2_admit::Desc::of_statement_keyed`, each kind's facts and record from
 /// the release table) in place of the AIR frame's (`Desc::of_frame`): the same rules in the same
 /// order, the same verdict (route 2's design N3: the keyed frame is the AIR frame's; compared by
@@ -963,7 +955,6 @@ pub(crate) fn lean_governs(
         .map_err(|(rule, e)| named(rule)(e))?;
         Ok(R2Governed {
             ladder_caps: admitted.caps,
-            kinds: None,
         })
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(rules)) {
@@ -1582,7 +1573,7 @@ fn classes_diff(
 /// full derivation, [`PreparedRootsFrom::Verifier`]; `lean`: [`PreparedRootsFrom::VerifierLean`]):
 /// the frame's order, sizes, shapes, stack layouts and domains, the statement's calls and output,
 /// the groups, the prepared stacks (roots included), the partition, the labels, the ladder caps,
-/// the route-2 leaf (none), the statement's identity and the local lookups (buses, digests, class
+/// the statement's identity and the local lookups (buses, digests, class
 /// splits with their constants). Not the group costs: the lean plan derives none.
 pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan) -> Vec<String> {
     // Every field by name: a new one does not compile here until it is compared below or joins
@@ -1595,14 +1586,12 @@ pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan
         public_output: _,
         groups: _,
         prepared: _,
-        stack_v2: _,
         partition: _,
         commit_labels: _,
         leaf_query: _,
         id: _,
         local: _,
         ladder_caps: _,
-        route2_leaf: _,
         // Not compared: the root cache's bookkeeping, and the costs and measured rows, which the
         // lean plan leaves at zero and one leaf's partition does not read.
         pending_roots: _,
@@ -1695,7 +1684,6 @@ pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan
             .collect()
     };
     check("prepared stacks", prepared(today) == prepared(lean));
-    check("stack v2", today.stack_v2 == lean.stack_v2);
     check("partition", today.partition == lean.partition);
     check("labels", today.commit_labels == lean.commit_labels);
     if today.ladder_caps != lean.ladder_caps {
@@ -1703,9 +1691,6 @@ pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan
             "ladder caps {:?} vs {:?}",
             today.ladder_caps, lean.ladder_caps
         ));
-    }
-    if today.route2_leaf.is_some() || lean.route2_leaf.is_some() {
-        diffs.push("a route-2 leaf".into());
     }
     match (&today.local, &lean.local) {
         (None, None) => {}
@@ -3589,12 +3574,12 @@ mod tests {
     fn lean_governance_is_the_frames_over_the_faults_and_at_the_cap_edges() {
         use crate::lfm::route2_counts::{CAP_OVERRIDE, cap_of, counted_bins};
         let table = release_table(ELF).expect("the release table");
-        let (format, opts) = base();
+        let (format, _) = base();
         let rule = |e: &str| R2_GOV_RULES.iter().position(|r| e.starts_with(r));
         // `Ok`: the caps; `Err`: the rule that refused (both sides').
         let both = |name: &str, st: &OwnedBlockStatement, frame: &BlockFrame| {
             let s = st.view();
-            let full = r2_governs_in(R2GovMode::Ladders, ELF.into(), frame, &s, &format, &opts);
+            let full = r2_governs_in(frame, &s, &format);
             let lean = lean_governs(table, &s, &format);
             match (full, lean) {
                 (Ok(f), Ok(l)) => {

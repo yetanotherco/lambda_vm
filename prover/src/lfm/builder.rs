@@ -1197,12 +1197,12 @@ impl LfmBuilder {
         self.const_pool.get(&key) == Some(&addr)
     }
 
-    /// Lane 134: gate every later division by the boolean presence cell `p` (`None`: ungated).
+    /// Tests only: gate every later division by the boolean presence cell `p` (`None`: ungated).
     /// The caller binds `p`; an absent position's checks then hold whatever its witness, and its
-    /// outputs must be masked by the caller.
+    /// outputs must be masked by the caller. No shipped build sets a gate.
+    #[cfg(test)]
     pub(crate) fn set_gate(&mut self, p: Option<Felt>) {
         // A gated division and `known_bool` see only pooled constants; a fresh row is not one.
-        // Gates are set only on route-2 leaves, which keep the uniform form off.
         assert!(
             p.is_none() || !self.uniform,
             "a gate on a uniform-literal builder: its fresh rows are not pooled constants"
@@ -1235,11 +1235,6 @@ impl LfmBuilder {
             }
             _ => bit,
         }
-    }
-
-    /// Lane 134: public words emitted so far (a gated region must emit none).
-    pub(crate) fn public_count(&self) -> u32 {
-        self.public_len
     }
 
     /// Lane 134: the gate's presence cell, when one is set.
