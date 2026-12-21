@@ -2012,10 +2012,16 @@ mod tests {
         );
         // Review R-KCREPLAY-RO C2: the replay's bundle travels in the walk's context
         // (`sched2::Ctx::kc`), which only the verifier's walk fills: the mode is made in one place,
-        // `walk_schedule`, and a bundle-carrying mode is built only by `KcWalk::of`.
+        // `walk_on` (called by `walk_schedule` alone), and a bundle-carrying mode is built only by
+        // `KcWalk::of`.
         let of = sites(concat!("KcWalk", "::of("), concat!("fn ", "x"));
         assert_eq!(
             of,
+            vec![("lfm/designb_host/verify.rs".into(), "walk_on".into())]
+        );
+        let on = sites(concat!("walk_on", "("), concat!("fn ", "walk_on"));
+        assert_eq!(
+            on,
             vec![("lfm/designb_host/verify.rs".into(), "walk_schedule".into())]
         );
         // ... and `walk_schedule` makes a bundle-carrying mode only with the verify entry's pin
@@ -2085,12 +2091,12 @@ mod tests {
                 concat!("KcWalk", "::Replay("),
                 &[
                     ("lfm/sched2.rs", "walk_parts"),
-                    ("lfm/designb_host/verify.rs", "walk_schedule"),
+                    ("lfm/designb_host/verify.rs", "walk_on"),
                 ][..],
             ),
             (
                 concat!("KcWalk", "::Shadow("),
-                &[("lfm/designb_host/verify.rs", "walk_schedule")][..],
+                &[("lfm/designb_host/verify.rs", "walk_on")][..],
             ),
         ] {
             for (f, func) in sites(v, concat!("fn ", "x")) {
@@ -2181,7 +2187,7 @@ mod tests {
             entries.into_iter().collect::<Vec<_>>(),
             vec![(
                 "lfm/designb_host/verify.rs".to_string(),
-                "walk_schedule".to_string()
+                "walk_on".to_string()
             )]
         );
     }
