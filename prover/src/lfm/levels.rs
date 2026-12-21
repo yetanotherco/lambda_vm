@@ -5319,6 +5319,27 @@ pub(crate) fn tier_closing_artifacts(
     )
 }
 
+/// ★ A build without the BLAKE2b tables refuses a tier that states them (`B2L_ROUND`, `B2L_HEAD`),
+/// never drops them: a 128-bit verifier would otherwise build a closing level without the tables
+/// the prover committed. (Under a BLAKE2b hash they are read, [`stated_b3l`].)
+#[cfg(all(test, not(any(feature = "blake2b-256", feature = "blake2b-320"))))]
+mod blake2b_tier_tests {
+    #[test]
+    fn a_blake3_build_refuses_a_tier_stating_blake2b_tables() {
+        for at in [5, 6] {
+            let mut s = super::super::route2_key::LastShape {
+                lfm_chunks: Vec::new(),
+                b3l: Default::default(),
+                rounds: Some(2),
+            };
+            s.b3l[at] = vec![1];
+            let last = super::ProofCompression::Three.last();
+            let e = super::tier_closing_artifacts(&s, Vec::new(), last, 2).unwrap_err();
+            assert!(e.contains("states BLAKE2b tables"), "{e}");
+        }
+    }
+}
+
 /// The lean tables' shape a tier states (`LastShape::b3l`: BLAKE3's rounds, heads, muxes, caps
 /// and cap reads, then under a BLAKE2b hash `B2L_ROUND` and `B2L_HEAD`, as
 /// [`super::designb_tier::level1_tier`] writes them).
