@@ -1171,6 +1171,7 @@ impl OwnedLabeler {
 
 /// The split record of a pair statement's groups from their labels (by statement place): per
 /// [`SPLIT_CLASSES`] the count of owner-1 groups; `None` when there is none (one machine).
+#[cfg(test)]
 pub(crate) fn split_of_labels(labels: &[usize]) -> Result<Option<Split>, String> {
     let mut split = [0u8; 5];
     for &label in labels {

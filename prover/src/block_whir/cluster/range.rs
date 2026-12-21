@@ -1409,55 +1409,6 @@ pub(super) fn order(metas: &[Metadata], by_owner: bool) -> Vec<(usize, usize)> {
     windows.chain(finish).collect()
 }
 
-/// [`pair_order`]'s answer: the stated groups' (owner, group) order and the pair's split.
-type PairOrder = (
-    Vec<(usize, usize)>,
-    Option<crate::block_whir::slot_plan::Split>,
-);
-
-/// Route 2 pair: (range, local group index) in the statement's canonical order, and the split
-/// record. Each range's groups are labelled as its packer labelled them (class from the group's
-/// tables, owner 0 the prefix range and 1 the terminal, rank in close order:
-/// [`crate::block_whir::slot_plan::OwnedLabeler`]); the groups are stated sorted by label, and the
-/// split counts the terminal's groups of each class. The verifier's
-/// [`crate::block_whir::slot_plan::split_labels`] over the stated groups gives back the same labels
-/// (checked here).
-fn pair_order(metas: &[Metadata], format: &BlockFormat) -> Result<PairOrder, Error> {
-    use crate::block_whir::slot_plan;
-    let cap = format.chain_config(&[]).format.stack;
-    let mut labelled = Vec::new();
-    for (owner, meta) in metas.iter().enumerate() {
-        let mut labeler = slot_plan::OwnedLabeler::new(owner);
-        for (k, group) in meta.groups.iter().enumerate() {
-            let tables: Vec<(String, usize, usize)> = group
-                .iter()
-                .map(|&t| {
-                    let (name, shape) = &meta.tables[t as usize];
-                    (slot_plan::kind_of(name), shape.0, shape.1)
-                })
-                .collect();
-            let shapes: Vec<(usize, usize)> = tables.iter().map(|t| (t.1, t.2)).collect();
-            let polys = stark::multilinear_table::global_layout(&shapes, cap)
-                .map_err(|e| invalid(&format!("route 2 pair: {e:?}")))?
-                .num_polys();
-            let kinds: Vec<(String, usize)> = tables.iter().map(|t| (t.0.clone(), t.2)).collect();
-            let class = slot_plan::class_of(&kinds, polys);
-            let label = labeler.label(class).map_err(|e| invalid(&e))?;
-            labelled.push((label, (owner, k), class));
-        }
-    }
-    labelled.sort_by_key(|&(label, ..)| label);
-    let labels: Vec<usize> = labelled.iter().map(|&(label, ..)| label).collect();
-    let split = slot_plan::split_of_labels(&labels).map_err(|e| invalid(&e))?;
-    let classes: Vec<Option<char>> = labelled.iter().map(|&(.., class)| class).collect();
-    if slot_plan::split_labels(&classes, split.as_ref()).map_err(|e| invalid(&e))? != labels {
-        return Err(invalid(
-            "route 2 pair: the stated groups' labels are not the packers'",
-        ));
-    }
-    Ok((labelled.into_iter().map(|(_, at, _)| at).collect(), split))
-}
-
 /// Sort LOCAL_BYTES tables by their groups' final block order ([`order`]). `check_local_groups`
 /// pairs the j-th group with local sends to the j-th LOCAL_BYTES table. Range order would put
 /// finish tables before some streamed groups under index labels.
@@ -1583,15 +1534,9 @@ pub(super) fn assemble(
     opts: &ProofOptions,
     format: &BlockFormat,
     by_owner: bool,
-    pair: bool,
 ) -> Result<(Laid, Plan), Error> {
     if metas.len() != cuts.len() + 1 {
         return Err(invalid("missing range receipt"));
-    }
-    if pair && (metas.len() != 2 || by_owner) {
-        return Err(invalid(
-            "route 2 pair: two ranges, one statement with no map",
-        ));
     }
     check_table_count(metas.iter().map(|list| list.tables.len()).sum())?;
     let last = metas.len() - 1;
@@ -1717,12 +1662,7 @@ pub(super) fn assemble(
     airs.with_call_tables(opts, &calls)?;
     let local_count = n("LOCAL_BYTES");
     airs.with_local_bytes(opts, local_count);
-    let (order, split) = if pair {
-        let (order, split) = pair_order(metas, format)?;
-        (order, split)
-    } else {
-        (order(metas, by_owner), None)
-    };
+    let order = order(metas, by_owner);
     if let Some(locals) = tables.get_mut("LOCAL_BYTES") {
         local_bytes_in_block_order(metas, &order, locals)?;
     }
@@ -1776,7 +1716,7 @@ pub(super) fn assemble(
         busy: 0.0,
         layout: LayoutStamps::default(),
         streamed_air: Vec::new(),
-        split,
+        split: None,
     };
     let heights = laid
         .shapes
@@ -2004,7 +1944,6 @@ pub(in crate::block_whir) fn statement_local(
         opts,
         format,
         true,
-        false,
     )?;
     let cycles = metas[cuts.len()].end as u64;
     let owners = crate::lfm::cluster_levels::LeafMap::from_owners(&plan.owners, cuts.len() + 1)
@@ -2133,7 +2072,6 @@ pub(in crate::block_whir) fn prove_local(
         opts,
         format,
         by_owner,
-        false,
     )?;
     stamps.executor.cycles = metas[cuts.len()].end as u64;
     let verify_base = !by_owner;
@@ -2425,7 +2363,6 @@ mod tests {
                 &self.opts,
                 format,
                 false,
-                false,
             )
             .map(drop)
             .map_err(|e| e.to_string());
@@ -2439,7 +2376,6 @@ mod tests {
                 &self.opts,
                 format,
                 true,
-                false,
             )
             .map(drop)
             .map_err(|e| e.to_string());
@@ -2608,7 +2544,6 @@ mod tests {
         for by_owner in [false, true] {
             let (laid, _) = assemble(
                 &metas, &cuts, window, &terminal, &f.elf, &f.program, &f.opts, &f.format, by_owner,
-                false,
             )
             .expect("honest receipts assemble");
             let heights: Vec<u8> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
@@ -3660,66 +3595,5 @@ mod tests {
             };
             assert!(compact.expand().is_err(), "{values:?}");
         }
-    }
-}
-
-#[cfg(test)]
-mod pair_order_tests {
-    use super::*;
-    use crate::block_whir::slot_plan;
-
-    fn meta(tables: &[(&str, usize, usize)], groups: Vec<Vec<u32>>) -> Metadata {
-        Metadata {
-            start: 0,
-            end: 0,
-            tables: tables
-                .iter()
-                .map(|&(n, w, v)| (n.to_string(), (w, v)))
-                .collect(),
-            streamed: 0,
-            finish: groups.len(),
-            groups,
-            call_counts: Vec::new(),
-        }
-    }
-
-    /// ★ Route 2 pair, piece 4: the two ranges' groups are stated in label order (class, owner,
-    /// close order), the split counts the terminal's groups of each class, and the verifier's
-    /// split-aware labels over the stated classes give back the packers' labels; P stays owner 0.
-    #[test]
-    fn the_pair_states_its_groups_in_label_order_with_their_split() {
-        let format = BlockFormat::DEFAULT;
-        let cpu = ("CPU", 42, 21);
-        let mut prefix_tables = vec![cpu; 6];
-        prefix_tables.extend([
-            ("BRANCH", 20, 18),
-            ("KECCAK_RND", 1480, 16),
-            ("LOCAL_BYTES", 7, 16),
-        ]);
-        // Prefix: C, then F (BRANCH + a short KECCAK_RND + its closer).
-        let prefix = meta(&prefix_tables, vec![(0..6).collect(), vec![6, 7, 8]]);
-        let mut terminal_tables = vec![cpu; 12];
-        terminal_tables.extend([("EQ", 20, 18), ("LOCAL_BYTES", 7, 16), ("DECODE", 10, 16)]);
-        // Terminal: C, C, F (EQ + closer), P (DECODE).
-        let terminal = meta(
-            &terminal_tables,
-            vec![(0..6).collect(), (6..12).collect(), vec![12, 13], vec![14]],
-        );
-        let (order, split) = pair_order(&[prefix, terminal], &format).expect("ordered");
-        assert_eq!(order, vec![(0, 0), (1, 0), (1, 1), (0, 1), (1, 2), (1, 3)]);
-        // K, C, W, E, F: two terminal C groups, one terminal F group.
-        assert_eq!(split, Some([0, 2, 0, 0, 1]));
-        let classes = [
-            Some('C'),
-            Some('C'),
-            Some('C'),
-            Some('F'),
-            Some('F'),
-            Some('P'),
-        ];
-        let labels = slot_plan::split_labels(&classes, split.as_ref()).expect("labels");
-        assert_eq!(labels[5], slot_plan::class_label('P', 0).unwrap());
-        assert_eq!(labels[1] >> slot_plan::OWNER_BIT & 1, 1);
-        assert_eq!(labels[0] >> slot_plan::OWNER_BIT & 1, 0);
     }
 }
