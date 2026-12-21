@@ -116,6 +116,25 @@ pub(crate) struct GroupRec {
     /// Change L: the recording's structural stream digest ([`hook::StreamDigest`]; zeros: none,
     /// never captured). A stripped run takes the record only when its own stream has this digest.
     stream: [u8; 32],
+    /// [`GroupRec::slot_words`], counted at its first use: a record's runs never change once it
+    /// is made (they are set once, before any use, in [`record_group`]).
+    slot_words: SlotWords,
+}
+
+/// A count made at its first use, kept beside the record. Records compare (and print) without it.
+#[derive(Clone, Default)]
+pub(crate) struct SlotWords(std::sync::OnceLock<usize>);
+
+impl PartialEq for SlotWords {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for SlotWords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("..")
+    }
 }
 
 /// A run of leaves of one body whose words are affine in the repeat: leaf `q`'s word `w` is
@@ -267,10 +286,14 @@ impl GroupRec {
 
     /// The literal lanes a replay takes (`Rc::Slot` words), whether stored or captured.
     fn slot_words(&self) -> usize {
-        self.runs
-            .iter()
-            .map(|r| r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count())
-            .sum()
+        *self.slot_words.0.get_or_init(|| {
+            self.runs
+                .iter()
+                .map(|r| {
+                    r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count()
+                })
+                .sum()
+        })
     }
 
     /// The record's digest, its label aside (the lean memo's first recording).
@@ -1852,6 +1875,7 @@ fn record_group(
         label: args.label,
         label_fixed: true,
         stream,
+        slot_words: SlotWords::default(),
     };
     let mut rb = RunsBuilder::default();
     let mut recipes: Vec<Rc> = Vec::new();
@@ -1951,9 +1975,11 @@ fn record_group(
         ));
     }
     (rec.runs, rec.slots) = (rb.runs, rb.slots);
+    rec.slot_words = SlotWords::default();
     st.whole = whole.map(|w| GroupRec {
         runs: w.runs,
         slots: w.slots,
+        slot_words: SlotWords::default(),
         ..rec.clone()
     });
     st.calls = calls;
@@ -4404,6 +4430,7 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
         label,
         label_fixed,
         stream,
+        slot_words: SlotWords::default(),
     })
 }
 
@@ -5163,6 +5190,7 @@ mod tests {
             label: 5,
             label_fixed: false,
             stream: [7; 32],
+            slot_words: SlotWords::default(),
         }
     }
 
@@ -5395,6 +5423,7 @@ mod tests {
             label: 0,
             label_fixed: false,
             stream,
+            slot_words: SlotWords::default(),
         };
         // The walk's stripped run of the same structure digests the same, whatever the value.
         for v in [2, 4, 1 << 40] {

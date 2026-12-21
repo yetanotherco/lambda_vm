@@ -995,6 +995,7 @@ pub(crate) fn test_rec(reps: u32) -> GroupRec {
         label: 0,
         label_fixed: false,
         stream: [0; 32],
+        slot_words: SlotWords::default(),
     }
 }
 

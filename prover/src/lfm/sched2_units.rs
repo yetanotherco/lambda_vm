@@ -2148,6 +2148,7 @@ pub(crate) mod tests {
             label: 0,
             label_fixed: true,
             stream: [0; 32],
+            slot_words: SlotWords::default(),
         }
     }
 
@@ -2246,6 +2247,7 @@ pub(crate) mod tests {
         let k = key2();
         let sound = || GroupRec {
             stream: [1; 32],
+            slot_words: SlotWords::default(),
             ..honest()
         };
         let check = |recs: &[(String, GroupRec)]| {

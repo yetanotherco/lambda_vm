@@ -689,6 +689,7 @@ impl StampInfo {
             label: 0,
             label_fixed: true,
             stream: [0; 32],
+            slot_words: SlotWords::default(),
         });
         let prep = units::Prep::of(&rec, rom, facts)?;
         if prep.rows[compiler::chip::B3L] != s.b3 || prep.rows[compiler::chip::B2L] != s.b2 {
@@ -1129,6 +1130,7 @@ mod tests {
         let rec = GroupRec {
             runs: rb.runs,
             addrs: 8,
+            slot_words: SlotWords::default(),
             ..(*i.rec).clone()
         };
         let mut w = walk(rec, 3, vec![1]);
