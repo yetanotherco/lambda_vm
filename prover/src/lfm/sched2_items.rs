@@ -497,6 +497,7 @@ fn lane_ends(pairs: &[(u32, u32, FEE)]) -> Vec<(u32, u32)> {
 ///   `t` terms the integer sum is exactly `lo + wraps · 2^128` with `wraps <= t`;
 /// - `wraps` is a u64: it cannot overflow before 2^64 terms. Here the terms of one lane are the
 ///   pages of one template piece, at most `pages.len()`, which the u32 page indices bound by 2^32.
+///
 /// [`Self::value`] reduces `lo + wraps · 2^128` with field operations only.
 #[derive(Clone, Copy)]
 struct WordSum {
