@@ -11,10 +11,12 @@
 //! reads each column's canonical u64 at that row, byte-swaps it into a
 //! Keccak lane, absorbs lane-by-lane, and squeezes 32 bytes per leaf.
 //!
-//! For ext3 columns the layout is `[col*3*col_stride + k*col_stride + row]`,
+//! For ext3 columns the layout is `[col*EXT_DEGREE*col_stride + k*col_stride + row]`,
 //! three base-field components per ext3 column, indexed by `k ∈ {0,1,2}`,
 //! and the kernel reads three u64s per column in component order 0,1,2
 //! to match `FieldElement::<Ext3>::write_bytes_be`.
+
+use crate::EXT_DEGREE;
 
 use cudarc::driver::{
     CudaFunction, CudaSlice, CudaStream, CudaViewMut, LaunchConfig, PushKernelArg,
@@ -80,7 +82,7 @@ pub fn keccak_leaves_base(
 }
 
 /// Ext3 variant. Columns interleaved as three base slabs per ext3 column.
-/// `columns.len() >= num_cols * 3 * col_stride`. `rows_per_leaf` as in
+/// `columns.len() >= num_cols * EXT_DEGREE * col_stride`. `rows_per_leaf` as in
 /// [`keccak_leaves_base`].
 pub fn keccak_leaves_ext3(
     columns: &[u64],
@@ -104,9 +106,9 @@ pub fn keccak_leaves_ext3(
         "col_stride must be >= num_rows to keep per-column reads in-bounds"
     );
     let total = num_cols
-        .checked_mul(3)
+        .checked_mul(EXT_DEGREE)
         .and_then(|v| v.checked_mul(col_stride))
-        .expect("num_cols * 3 * col_stride overflows usize");
+        .expect("num_cols * EXT_DEGREE * col_stride overflows usize");
     assert!(columns.len() >= total);
     let be = backend()?;
     let stream = be.next_stream();
@@ -501,7 +503,7 @@ pub fn read_cap_dev(
 
 /// Build the composition Merkle tree on device. `parts_interleaved` is
 /// `num_parts` slices, each an ext3 LDE column interleaved as
-/// `[a0,a1,a2, b0,b1,b2, ...]` of length `3*lde_size`. Leaves hash row pairs, so
+/// `[a0,a1,a2, b0,b1,b2, ...]` of length `EXT_DEGREE*lde_size`. Leaves hash row pairs, so
 /// `num_leaves = lde_size / 2`. Returns the device node buffer, the leaf count,
 /// and the stream it was built on. Used by the device keep wrapper below.
 fn build_comp_poly_tree_nodes_dev(
@@ -514,14 +516,14 @@ fn build_comp_poly_tree_nodes_dev(
     );
     assert!(!parts_interleaved.is_empty());
     let m = parts_interleaved.len();
-    let ext3_elems = parts_interleaved[0].len() / 3;
+    let ext3_elems = parts_interleaved[0].len() / EXT_DEGREE;
     assert_eq!(
         parts_interleaved[0].len(),
-        3 * ext3_elems,
-        "ext3 buffer length must be 3 * lde_size"
+        EXT_DEGREE * ext3_elems,
+        "ext3 buffer length must be EXT_DEGREE * lde_size"
     );
     for p in parts_interleaved.iter() {
-        assert_eq!(p.len(), 3 * ext3_elems);
+        assert_eq!(p.len(), EXT_DEGREE * ext3_elems);
     }
     let lde_size = ext3_elems;
     assert!(lde_size.is_power_of_two() && lde_size >= 2);
@@ -533,7 +535,7 @@ fn build_comp_poly_tree_nodes_dev(
     let staging_slot = be.pinned_staging();
 
     // Stage: de-interleave each part into 3 base slabs in pinned memory.
-    let mb = 3 * m;
+    let mb = EXT_DEGREE * m;
     let mut staging = staging_slot.lock().unwrap();
     staging.ensure_capacity(mb * lde_size, &be.ctx)?;
     let pinned = unsafe { staging.as_mut_slice(mb * lde_size) };
@@ -590,8 +592,8 @@ fn build_comp_poly_tree_nodes_dev(
 }
 
 /// Build the composition Merkle tree straight from a device-resident slab
-/// buffer (`3*m` slabs of `lde_size` u64s, component `k` of part `c` at
-/// `(c*3 + k) * lde_size` — the [`crate::lde::GpuLdeExt3`] layout). No host
+/// buffer (`EXT_DEGREE*m` slabs of `lde_size` u64s, component `k` of part `c` at
+/// `(c*EXT_DEGREE + k) * lde_size` — the [`crate::lde::GpuLdeExt3`] layout). No host
 /// staging and no H2D: the leaves kernel reads `buf` in place on `stream`.
 pub fn build_comp_poly_tree_from_slabs_dev(
     stream: &Arc<CudaStream>,
@@ -619,7 +621,7 @@ pub fn build_comp_poly_tree_from_slabs_dev_rpl(
     crate::faults::check_sticky(&crate::faults::FAULT_COMP_TREE_STICKY)?;
     assert!(m > 0);
     assert!(lde_size.is_power_of_two() && lde_size >= 2);
-    assert_eq!(buf.len(), 3 * m * lde_size, "slab buffer shape");
+    assert_eq!(buf.len(), EXT_DEGREE * m * lde_size, "slab buffer shape");
     let num_leaves = lde_size / rows_per_leaf;
     let tight_total_nodes = 2 * num_leaves - 1;
     let be = backend()?;
@@ -711,7 +713,7 @@ pub fn build_fri_layer_tree_from_evals_ext3(evals: &[u64]) -> Result<Vec<u8>> {
         evals.len().is_multiple_of(6),
         "evals must hold whole pair-leaves"
     );
-    let num_evals = evals.len() / 3;
+    let num_evals = evals.len() / EXT_DEGREE;
     let num_leaves = num_evals / 2;
     assert!(num_leaves.is_power_of_two() && num_leaves >= 2);
     let tight_total_nodes = 2 * num_leaves - 1;

@@ -640,6 +640,7 @@ fn a_call_with_a_wrong_offset_reads_words_nothing_minted() {
 
 /// The BLAKE3 digest of an AIR's captured constraint program (its
 /// constraints and its LogUp emission), as the recursion reads it.
+#[cfg(not(feature = "ext4"))]
 fn program_digest(
     air: &dyn stark::traits::AIR<
         Field = super::types::GoldilocksField,
@@ -647,7 +648,7 @@ fn program_digest(
         PublicInputs = (),
     >,
 ) -> String {
-    let artifact = stark::constraint_ir::ConstraintArtifact::capture(air);
+    let artifact = stark::constraint_ir::ConstraintArtifact::<3>::capture(air);
     let bytes = artifact.to_bytes().expect("the artifact serializes");
     blake3::hash(&bytes).to_hex().to_string()
 }
@@ -656,6 +657,7 @@ fn program_digest(
 /// sponge rules' code (`keccak::emit_sponge_rules`) that moves KECCAK_W's
 /// program, or to any of the word chips', fails here.
 #[test]
+#[cfg(not(feature = "ext4"))]
 fn the_keccak_and_word_chip_constraint_programs_are_pinned() {
     let opts = stark::proof::options::ProofOptions::default_test_options();
     let got = [

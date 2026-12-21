@@ -865,7 +865,7 @@ fn column_ops(ops: &mut Ops, cells: u64, terms: u64) {
 fn fold_ops(ops: &mut Ops, tables: u64, indices: u64) {
     ops.ext_mul += tables * indices;
     ops.ext_add += 2 * tables * indices;
-    ops.bytes += 48 * tables * indices;
+    ops.bytes += 2 * crate::gpu::EXT_BYTES as u64 * tables * indices;
 }
 
 /// `count` base factors of `cells` rows evaluated at a point, as
@@ -882,14 +882,14 @@ fn bound_ops(ops: &mut Ops, count: u64, cells: u64) {
     let rest = half - 1;
     ops.ext_mul += count * rest;
     ops.ext_add += count * 2 * rest;
-    ops.bytes += count * 48 * rest;
+    ops.bytes += count * 2 * crate::gpu::EXT_BYTES as u64 * rest;
 }
 
 /// `walks` walks of a batch program at nodes `t ≥ 1` — every read
 /// interpolated, the sum accumulated — as today's kernel walks them.
 fn walk_ops(ops: &mut Ops, mix: &Mix, walks: u64) {
     ops.node_reads += walks * mix.var;
-    ops.bytes += walks * 48 * mix.var;
+    ops.bytes += walks * 2 * crate::gpu::EXT_BYTES as u64 * mix.var;
     ops.ext_add += walks * (mix.adds() + 1);
     ops.ext_mul += walks * mix.mul;
     ops.steps += walks * mix.steps();
@@ -902,12 +902,12 @@ fn gruen_ops(ops: &mut Ops, mix: &Mix, roots: u64, selected: u64, d: u64, indice
     let walks = indices * d;
     let interpolated = indices * (d - 1);
     ops.node_reads += interpolated * mix.var;
-    ops.bytes += indices * 24 * mix.var + interpolated * 48 * mix.var;
+    ops.bytes += (indices + 2 * interpolated) * crate::gpu::EXT_BYTES as u64 * mix.var;
     ops.ext_add += walks * (mix.adds() + roots + 1) + 2 * indices;
     ops.ext_mul += walks * (mix.mul + roots + selected + 1) + 2 * indices;
     ops.steps += walks * (mix.steps() + 2 * roots + selected);
     // The two weights, and `L`'s two halves.
-    ops.bytes += indices * (24 + 24 + 48);
+    ops.bytes += indices * 4 * crate::gpu::EXT_BYTES as u64;
 }
 
 /// `rounds` messages out of their parts ([`message`]) — the host's side of a
@@ -970,7 +970,7 @@ fn grid_ops(
     // `U`, and the two weights.
     ops.ext_mul += 4 * groups;
     ops.ext_add += 4 * groups;
-    ops.bytes += groups * (96 + 48);
+    ops.bytes += groups * 6 * crate::gpu::EXT_BYTES as u64;
 }
 
 /// Today's round loop over `program`: at every index, every node `1..=degree`,

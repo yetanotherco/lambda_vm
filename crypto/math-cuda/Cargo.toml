@@ -42,6 +42,7 @@ libloading = { version = "0.8", optional = true }
 
 [features]
 default = []
+ext4 = []
 # Test-only fault injection (`fri`, `faults`) and test overrides of settings
 # (`test_setting!` in `src/lib.rs`). Production builds leave this off so the
 # hooks are fully elided at compile time.
@@ -50,8 +51,15 @@ test-faults = []
 # stark/prover layers). Zero-cost when disabled; when enabled but
 # libnvToolsExt is absent at runtime, every call is a cheap no-op.
 nvtx = ["dep:libloading"]
+# PoC: the WHIR trees, joint leaves and grind under BLAKE2b with 32- or 40-byte
+# nodes (`src/blake2b_whir.rs`). The `DeviceHash::Blake3` WHIR arm loads the
+# BLAKE2b module instead; 320 wins when both are on.
+blake2b-256 = []
+blake2b-320 = []
 
 [dev-dependencies]
+# PoC: the BLAKE2b reference for `tests/blake2b_whir.rs`.
+blake2 = "0.10.6"
 # Standard BLAKE3, so it anchors the BLAKE3 kernels from outside this tree —
 # the same dev-only role it has in `prover/Cargo.toml`.
 blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }

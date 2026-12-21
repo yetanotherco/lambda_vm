@@ -32,13 +32,13 @@ use stark::proof::options::GoldilocksCubicProofOptions;
 use stark::table::TableView;
 use stark::traits::{AIR, TransitionEvaluationContext};
 
-use crate::tables::types::{GoldilocksExtension, GoldilocksField};
+use crate::tables::types::{EXT_DEGREE, GoldilocksExtension, GoldilocksField};
 use crate::test_utils::*;
 
 type Gl = GoldilocksField;
-type Ext3 = GoldilocksExtension;
+type Ext = GoldilocksExtension;
 type Fp = FieldElement<Gl>;
-type Fp3 = FieldElement<Ext3>;
+type FpExt = FieldElement<Ext>;
 
 const TRIALS: usize = 100;
 
@@ -52,32 +52,27 @@ impl SplitMix64 {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-    fn fp3(&mut self) -> Fp3 {
-        Fp3::new([
-            Fp::from(self.next_u64()),
-            Fp::from(self.next_u64()),
-            Fp::from(self.next_u64()),
-        ])
+    fn fp_ext(&mut self) -> FpExt {
+        FpExt::new(std::array::from_fn(|_| Fp::from(self.next_u64())))
     }
 }
 
-/// Extension element → raw `[u64; 3]` limbs (the device representation).
-fn enc(x: &Fp3) -> [u64; 3] {
-    let limbs = x.value();
-    [*limbs[0].value(), *limbs[1].value(), *limbs[2].value()]
+/// Extension element → raw `[u64; EXT_DEGREE]` limbs (the device representation).
+fn enc(x: &FpExt) -> [u64; EXT_DEGREE] {
+    x.value().map(|limb| *limb.value())
 }
 
 /// One production AIR's serialized-artifact differential. Returns the artifact's
 /// measured size for the size report.
 fn check_air_artifact(
-    air: &dyn AIR<Field = Gl, FieldExtension = Ext3, PublicInputs = ()>,
+    air: &dyn AIR<Field = Gl, FieldExtension = Ext, PublicInputs = ()>,
     label: &str,
 ) -> ArtifactSize {
     let n = air.context().num_transition_constraints;
     let num_base = air.num_base_transition_constraints();
     let (n_main, n_aux) = air.trace_layout();
 
-    let artifact = ConstraintArtifact::capture(air);
+    let artifact = ConstraintArtifact::<EXT_DEGREE>::capture(air);
     artifact
         .validate_against(air)
         .unwrap_or_else(|e| panic!("[{label}] freshly captured artifact rejected: {e}"));
@@ -87,14 +82,14 @@ fn check_air_artifact(
     let bytes = artifact
         .to_bytes()
         .unwrap_or_else(|e| panic!("[{label}] serialize failed: {e}"));
-    let artifact = ConstraintArtifact::from_bytes(&bytes)
+    let artifact = ConstraintArtifact::<EXT_DEGREE>::from_bytes(&bytes)
         .unwrap_or_else(|e| panic!("[{label}] deserialize failed: {e}"));
     artifact
         .validate_against(air)
         .unwrap_or_else(|e| panic!("[{label}] deserialized artifact rejected: {e}"));
 
-    let prog = artifact.program();
-    let dev = artifact.device_program();
+    let prog = artifact.program::<Ext>();
+    let dev = artifact.device_program::<Ext>();
 
     // Structural identity against the capture the AIR itself would produce.
     let captured = air.constraint_program();
@@ -136,13 +131,15 @@ fn check_air_artifact(
     for trial in 0..TRIALS {
         let mk_step = |rng: &mut SplitMix64| {
             let main: Vec<Fp> = (0..n_main).map(|_| Fp::from(rng.next_u64())).collect();
-            let aux: Vec<Fp3> = (0..n_aux).map(|_| rng.fp3()).collect();
+            let aux: Vec<FpExt> = (0..n_aux).map(|_| rng.fp_ext()).collect();
             TableView::new(vec![main], vec![aux])
         };
-        let frame = Frame::<Gl, Ext3>::new(vec![mk_step(&mut rng), mk_step(&mut rng)]);
-        let challenges = vec![rng.fp3(), rng.fp3()]; // [z, alpha]
-        let alphas: Vec<Fp3> = (0..air.max_bus_elements() + 2).map(|_| rng.fp3()).collect();
-        let offset = rng.fp3();
+        let frame = Frame::<Gl, Ext>::new(vec![mk_step(&mut rng), mk_step(&mut rng)]);
+        let challenges = vec![rng.fp_ext(), rng.fp_ext()]; // [z, alpha]
+        let alphas: Vec<FpExt> = (0..air.max_bus_elements() + 2)
+            .map(|_| rng.fp_ext())
+            .collect();
+        let offset = rng.fp_ext();
 
         let ctx = TransitionEvaluationContext::new_prover(
             frame.as_row_frame(),
@@ -153,12 +150,12 @@ fn check_air_artifact(
 
         // --- oracle: the compiled prover folder ---
         let mut f_base = vec![Fp::zero(); num_base];
-        let mut f_ext = vec![Fp3::zero(); n];
+        let mut f_ext = vec![FpExt::zero(); n];
         air.compute_transition_prover(&ctx, &mut f_base, &mut f_ext);
 
         // --- path 1: generic interpreter over the deserialized program ---
         let mut i_base = vec![Fp::zero(); num_base];
-        let mut i_ext = vec![Fp3::zero(); n];
+        let mut i_ext = vec![FpExt::zero(); n];
         eval_program(&prog, &ctx, &mut i_base, &mut i_ext);
 
         for c in 0..num_base {
@@ -183,7 +180,7 @@ fn check_air_artifact(
                     .collect()
             })
             .collect();
-        let aux_raw: Vec<Vec<[u64; 3]>> = (0..2)
+        let aux_raw: Vec<Vec<[u64; EXT_DEGREE]>> = (0..2)
             .map(|off| {
                 let step = frame.get_evaluation_step(off);
                 (0..n_aux)
@@ -191,11 +188,11 @@ fn check_air_artifact(
                     .collect()
             })
             .collect();
-        let rap_raw: Vec<[u64; 3]> = challenges.iter().map(enc).collect();
-        let alpha_raw: Vec<[u64; 3]> = alphas.iter().map(enc).collect();
+        let rap_raw: Vec<[u64; EXT_DEGREE]> = challenges.iter().map(enc).collect();
+        let alpha_raw: Vec<[u64; EXT_DEGREE]> = alphas.iter().map(enc).collect();
 
         let mut d_base = vec![0u64; num_base];
-        let mut d_ext = vec![[0u64; 3]; n];
+        let mut d_ext = vec![[0u64; EXT_DEGREE]; n];
         eval_device_program(
             &dev,
             &main_raw,
@@ -222,20 +219,20 @@ fn check_air_artifact(
         }
 
         // --- path 3: the verifier/OOD shape, i.e. the recursion path ---
-        let embed = |step: &TableView<Gl, Ext3>| -> TableView<Ext3, Ext3> {
-            let main: Vec<Fp3> = (0..n_main)
+        let embed = |step: &TableView<Gl, Ext>| -> TableView<Ext, Ext> {
+            let main: Vec<FpExt> = (0..n_main)
                 .map(|c| step.get_main_evaluation_element(0, c).to_extension())
                 .collect();
-            let aux: Vec<Fp3> = (0..n_aux)
+            let aux: Vec<FpExt> = (0..n_aux)
                 .map(|c| *step.get_aux_evaluation_element(0, c))
                 .collect();
             TableView::new(vec![main], vec![aux])
         };
-        let vframe: Frame<Ext3, Ext3> = Frame::new(vec![
+        let vframe: Frame<Ext, Ext> = Frame::new(vec![
             embed(frame.get_evaluation_step(0)),
             embed(frame.get_evaluation_step(1)),
         ]);
-        let vctx = TransitionEvaluationContext::<Gl, Ext3>::new_verifier(
+        let vctx = TransitionEvaluationContext::<Gl, Ext>::new_verifier(
             &vframe,
             &challenges,
             &alphas,
@@ -243,7 +240,7 @@ fn check_air_artifact(
         );
 
         let v_folder = air.compute_transition(&vctx);
-        let mut v_interp = vec![Fp3::zero(); n];
+        let mut v_interp = vec![FpExt::zero(); n];
         eval_program_verifier(&prog, &vctx, &mut v_interp);
         for c in 0..n {
             assert_eq!(
@@ -415,7 +412,7 @@ fn constraint_op_census() {
     let mut t_constraints = 0usize;
 
     for (label, air) in &airs {
-        let artifact = ConstraintArtifact::capture(&**air);
+        let artifact = ConstraintArtifact::<EXT_DEGREE>::capture(&**air);
         let nodes = &artifact.nodes;
 
         // Verifier-side dim: base ONLY for constant-only subtrees, because the
@@ -522,7 +519,7 @@ fn constraint_op_census() {
     let mut distinct_words: std::collections::BTreeSet<[u64; 4]> =
         std::collections::BTreeSet::new();
     for (_, air) in &airs {
-        let artifact = ConstraintArtifact::capture(&**air);
+        let artifact = ConstraintArtifact::<EXT_DEGREE>::capture(&**air);
         let nodes = &artifact.nodes;
 
         let mut uses = vec![0u32; nodes.len()];
@@ -622,8 +619,8 @@ fn artifacts_are_invariant_across_proof_options() {
     let airs4 = production_airs(&opts4);
 
     for ((label, a2), (_, a4)) in airs2.iter().zip(airs4.iter()) {
-        let art2 = ConstraintArtifact::capture(&**a2);
-        let art4 = ConstraintArtifact::capture(&**a4);
+        let art2 = ConstraintArtifact::<EXT_DEGREE>::capture(&**a2);
+        let art4 = ConstraintArtifact::<EXT_DEGREE>::capture(&**a4);
         assert_eq!(
             art2, art4,
             "[{label}] the constraint artifact differs between blowup 2 and 4; it would have to \
@@ -649,7 +646,7 @@ fn artifacts_are_invariant_across_proof_options() {
 /// on the trait, whose value the artifact stores divided through by `n`. That
 /// division is only sound if the bound is exactly linear, so this sweeps a wide
 /// range of `n` per table rather than trusting the two probe points
-/// `ConstraintArtifact::capture` checks. A table whose bound had any constant
+/// `ConstraintArtifact::<EXT_DEGREE>::capture` checks. A table whose bound had any constant
 /// term or any non-linearity would be misrepresented by the stored multiplier,
 /// and would show up here.
 #[test]
@@ -659,7 +656,7 @@ fn artifacts_are_invariant_across_trace_length() {
     assert_eq!(airs.len(), NUM_PRODUCTION_AIRS);
 
     for (label, air) in &airs {
-        let artifact = ConstraintArtifact::capture(&**air);
+        let artifact = ConstraintArtifact::<EXT_DEGREE>::capture(&**air);
         let k = artifact.shape.composition_degree_multiplier as usize;
 
         for log_n in 4usize..=24 {
@@ -676,7 +673,7 @@ fn artifacts_are_invariant_across_trace_length() {
         // Nothing else on the artifact can vary with the trace length, but pin
         // capture determinism so a future source of nondeterminism (map
         // iteration order in the constant tables, say) is caught here.
-        let again = ConstraintArtifact::capture(&**air);
+        let again = ConstraintArtifact::<EXT_DEGREE>::capture(&**air);
         assert_eq!(artifact, again, "[{label}] capture is not deterministic");
     }
 }
@@ -702,16 +699,20 @@ fn parameterized_airs_vary_per_parameter_value() {
     let opts = GoldilocksCubicProofOptions::with_blowup(2).expect("blowup=2 valid");
 
     // (label, artifact at parameter A, artifact at parameter B)
-    let cases: Vec<(&str, ConstraintArtifact, ConstraintArtifact)> = vec![
+    let cases: Vec<(
+        &str,
+        ConstraintArtifact<EXT_DEGREE>,
+        ConstraintArtifact<EXT_DEGREE>,
+    )> = vec![
         (
             "CPU",
-            ConstraintArtifact::capture(&create_cpu_air(&opts, 0)),
-            ConstraintArtifact::capture(&create_cpu_air(&opts, 4 << 21)),
+            ConstraintArtifact::<EXT_DEGREE>::capture(&create_cpu_air(&opts, 0)),
+            ConstraintArtifact::<EXT_DEGREE>::capture(&create_cpu_air(&opts, 4 << 21)),
         ),
         (
             "REGISTER",
-            ConstraintArtifact::capture(&create_register_air(&opts, 17)),
-            ConstraintArtifact::capture(&create_register_air(&opts, (4 << 21) + 1)),
+            ConstraintArtifact::<EXT_DEGREE>::capture(&create_register_air(&opts, 17)),
+            ConstraintArtifact::<EXT_DEGREE>::capture(&create_register_air(&opts, (4 << 21) + 1)),
         ),
     ];
 
@@ -782,7 +783,7 @@ fn an_artifact_does_not_validate_against_a_different_table() {
 
     let mut checked = 0usize;
     for (i, (label_i, air_i)) in airs.iter().enumerate() {
-        let artifact = ConstraintArtifact::capture(&**air_i);
+        let artifact = ConstraintArtifact::<EXT_DEGREE>::capture(&**air_i);
         for (j, (label_j, air_j)) in airs.iter().enumerate() {
             if i == j {
                 continue;
@@ -817,8 +818,8 @@ fn production_airs_accept_a_precaptured_program() {
     let opts = GoldilocksCubicProofOptions::with_blowup(2).expect("blowup=2 valid");
 
     // Build the artifact from one instance, install it into a fresh one.
-    let artifact = ConstraintArtifact::capture(&create_cpu_air(&opts, 0));
-    let air = create_cpu_air(&opts, 0).with_precaptured(artifact.program());
+    let artifact = ConstraintArtifact::<EXT_DEGREE>::capture(&create_cpu_air(&opts, 0));
+    let air = create_cpu_air(&opts, 0).with_precaptured(artifact.program::<Ext>());
 
     let supplied = air
         .precaptured_constraint_program()
@@ -836,13 +837,15 @@ fn production_airs_accept_a_precaptured_program() {
     for _ in 0..16 {
         let mk_step = |rng: &mut SplitMix64| {
             let main: Vec<Fp> = (0..n_main).map(|_| Fp::from(rng.next_u64())).collect();
-            let aux: Vec<Fp3> = (0..n_aux).map(|_| rng.fp3()).collect();
+            let aux: Vec<FpExt> = (0..n_aux).map(|_| rng.fp_ext()).collect();
             TableView::new(vec![main], vec![aux])
         };
-        let frame = Frame::<Gl, Ext3>::new(vec![mk_step(&mut rng), mk_step(&mut rng)]);
-        let challenges = vec![rng.fp3(), rng.fp3()];
-        let alphas: Vec<Fp3> = (0..air.max_bus_elements() + 2).map(|_| rng.fp3()).collect();
-        let offset = rng.fp3();
+        let frame = Frame::<Gl, Ext>::new(vec![mk_step(&mut rng), mk_step(&mut rng)]);
+        let challenges = vec![rng.fp_ext(), rng.fp_ext()];
+        let alphas: Vec<FpExt> = (0..air.max_bus_elements() + 2)
+            .map(|_| rng.fp_ext())
+            .collect();
+        let offset = rng.fp_ext();
         let ctx = TransitionEvaluationContext::new_prover(
             frame.as_row_frame(),
             &challenges,
@@ -851,11 +854,11 @@ fn production_airs_accept_a_precaptured_program() {
         );
 
         let mut f_base = vec![Fp::zero(); num_base];
-        let mut f_ext = vec![Fp3::zero(); n];
+        let mut f_ext = vec![FpExt::zero(); n];
         air.compute_transition_prover(&ctx, &mut f_base, &mut f_ext);
 
         let mut i_base = vec![Fp::zero(); num_base];
-        let mut i_ext = vec![Fp3::zero(); n];
+        let mut i_ext = vec![FpExt::zero(); n];
         eval_program(supplied, &ctx, &mut i_base, &mut i_ext);
 
         assert_eq!(f_base, i_base);

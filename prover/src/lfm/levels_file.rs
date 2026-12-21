@@ -1,7 +1,9 @@
-//! The block statement and the last-level proof. Published version-5 files
+//! The block statement and the last-level proof. Published files (version
+//! [`super::last_level::block_file_version`] of the profile: 44 / 45 one card, 0xac two cards in
+//! the design B build)
 //! use a flat statement encoding and extend the tight inner proof to EOF.
 
-use super::last_level::{LAST_FILE_VERSION_COMPRESSION, ProofCompression, compression_file};
+use super::last_level::{ProofCompression, compression_file};
 use super::levels::{LevelsRun, verify_blake3_block_compression};
 use super::wire::{Out, Reader, Wire};
 use crate::block_whir::{
@@ -60,7 +62,33 @@ fn put_statement(s: &OwnedBlockStatement, out: &mut Out) -> Result<(), String> {
     s.fused_memory.put(out);
     s.word_memory.put(out);
     s.call_tables.put(out);
+    // Route 2 pair: the split record last, only when present; a reader knows it is there from the
+    // file version ([`super::last_level::FIXED_PAIR_FILE_VERSION`]) or, for the statement alone,
+    // from its five bytes left.
+    if let Some(split) = &s.split {
+        check_split(split)?;
+        out.extend_from_slice(split);
+    }
     Ok(())
+}
+
+/// A present split record is never all zero (one encoding of a one-machine statement).
+fn check_split(split: &crate::block_whir::slot_plan::Split) -> Result<(), String> {
+    if *split == [0; 5] {
+        return Err("route 2 pair: a split record of all zeros".into());
+    }
+    Ok(())
+}
+
+/// Measurement only (the lean plan's example): the statement of an ordinary published file of
+/// any version, its proof not read (an earlier design B format's statement sets).
+pub(crate) fn statement_of_any_version(bytes: &[u8]) -> Result<OwnedBlockStatement, String> {
+    let mut reader = Reader::new(bytes);
+    if reader.take(FILE_MAGIC.len())? != FILE_MAGIC {
+        return Err("missing LVBLOCK3 header".into());
+    }
+    reader.take(2)?;
+    take_statement(&mut reader)
 }
 
 fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
@@ -160,6 +188,7 @@ fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
         fused_memory: Wire::get(r)?,
         word_memory: Wire::get(r)?,
         call_tables: r.vec(crate::call_tables::CallTable::ALL.len())?,
+        split: None,
     })
 }
 
@@ -174,7 +203,8 @@ pub struct BlockLevelsFile {
 }
 
 impl BlockLevelsFile {
-    /// The statement and version-5 last-level file for a compression profile.
+    /// The statement and last-level file (the profile's [`super::last_level::block_file_version`])
+    /// for a compression profile.
     pub fn of_compression(run: &LevelsRun, compression: ProofCompression) -> Result<Self, String> {
         Ok(Self {
             statement: run.base_proof.statement().to_owned(),
@@ -182,13 +212,13 @@ impl BlockLevelsFile {
         })
     }
 
-    /// Publish a flat statement and the version-5 proof, with no padding.
+    /// Publish a flat statement and the last-level proof, with no padding.
     pub fn to_published_bytes(&self, compression: ProofCompression) -> Result<Vec<u8>, String> {
         Self::write_published(
             &self.statement,
             &self.last_level,
             compression,
-            LAST_FILE_VERSION_COMPRESSION,
+            super::last_level::block_file_version(compression),
         )
     }
 
@@ -198,6 +228,11 @@ impl BlockLevelsFile {
         compression: ProofCompression,
         version: u8,
     ) -> Result<Vec<u8>, String> {
+        if statement.split.is_some() {
+            return Err(format!(
+                "a block file of version {version:#x} with a pair's split record"
+            ));
+        }
         let mut out = Out::new(false);
         out.extend_from_slice(FILE_MAGIC);
         out.extend_from_slice(&[version, compression.code()]);
@@ -213,10 +248,13 @@ impl BlockLevelsFile {
         bytes: &[u8],
         expected: Option<ProofCompression>,
     ) -> Result<(ProofCompression, Self), String> {
-        Self::read_published(bytes, expected, LAST_FILE_VERSION_COMPRESSION)
+        // The version of the profile the header names (design W's one-card file has its own).
+        let version =
+            super::last_level::block_file_version_of_code(bytes.get(FILE_MAGIC.len() + 1).copied());
+        Self::read_published(bytes, expected, version)
     }
 
-    /// Read a version-0x83 published range archive.
+    /// Read a published range archive.
     pub fn from_range_published(
         bytes: &[u8],
         expected: Option<ProofCompression>,
@@ -269,12 +307,18 @@ impl BlockLevelsFile {
             return Err("missing LVBLOCK3 header".into());
         }
         let header = reader.take(2)?;
-        if header[0] != version {
+        if header[0] != version && !super::last_level::earlier_read_ok(header[0], version) {
+            if let Some(refusal) = super::last_level::before_w_grind_refusal(header[0], header[1])
+                .or_else(|| super::last_level::earlier_format_refusal(header[0]))
+            {
+                return Err(refusal);
+            }
             return Err(format!(
                 "block proof version {:#x}, expected {version:#x}",
                 header[0]
             ));
         }
+        // No block file names c5w3 (review R-160-C5W3 F1).
         let compression = ProofCompression::from_compression_code(header[1])?;
         if let Some(expected) = expected
             && expected != compression
@@ -305,7 +349,7 @@ impl BlockLevelsFile {
         Ok((body.len(), all.len() - body.len()))
     }
 
-    /// Verify an ordinary version-5 proof under the compression profile, for
+    /// Verify an ordinary one-card proof under the compression profile, for
     /// any guest.
     ///
     /// Checks the proof only, never a chain configuration: a caller verifying
@@ -338,6 +382,7 @@ impl BlockLevelsFile {
             compression,
             key,
         )
+        .map_err(super::release_files::last_proof_refusal)
     }
 
     /// Verify the ethrex statement and the proof under the trusted guest ELF:
@@ -378,6 +423,242 @@ mod tests {
     use super::BlockLevelsFile;
     use crate::block_whir::OwnedBlockStatement;
 
+    /// The header refuses, by name, a file of the format before the Pack-lane relocation rule
+    /// (9, 0x85) and one of every other build (each tier rule, design B change U, each page order
+    /// of layout v3), and takes its own version.
+    #[test]
+    fn the_header_names_the_pack_lane_and_tier_formats() {
+        use crate::lfm::last_level::{
+            CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED,
+            LAST_FILE_VERSION_COMPRESSION, LAST_FILE_VERSION_COMPRESSION_PACK_SHARED,
+        };
+        let outer = |version: u8| {
+            let mut b = super::FILE_MAGIC.to_vec();
+            b.extend_from_slice(&[version, 1]);
+            b.extend_from_slice(&[0u8; 64]);
+            b
+        };
+        assert_eq!(LAST_FILE_VERSION_COMPRESSION_PACK_SHARED, 9);
+        let Err(e) = BlockLevelsFile::from_published(
+            &outer(LAST_FILE_VERSION_COMPRESSION_PACK_SHARED),
+            None,
+        ) else {
+            panic!("a version 9 file read");
+        };
+        assert!(e.contains("Pack-lane relocation rule"), "{e}");
+        let Err(e) = BlockLevelsFile::from_range_published(
+            &outer(CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED),
+            None,
+        ) else {
+            panic!("a 0x85 file read");
+        };
+        assert!(e.contains("Pack-lane relocation rule"), "{e}");
+        // Every other build's file, refused by what that build does otherwise. The versions are
+        // written out: a version that moves is read here and its refusal added, since a file no
+        // rule names would be refused only as an unknown version, if at all.
+        let tiers = "canonical tier rule";
+        let change_u = "design B change U";
+        let recut = "before its last level's tables were recut";
+        let paths = "before each tree's canonical frontier";
+        let pieces = "before the ladder's steps and the chain's rounds were piece calls";
+        let grind = "before its last level's own query grind";
+        let (own, others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
+            let order = "paged in page order version 2";
+            let glue = "before the K / C groups' closed items";
+            (
+                44,
+                &[
+                    (14, tiers),
+                    (15, change_u),
+                    (21, recut),
+                    (22, glue),
+                    (23, recut),
+                    (27, paths),
+                    (28, paths),
+                    (32, order),
+                    (33, pieces),
+                    (40, order),
+                    (41, pieces),
+                ],
+            )
+        } else if cfg!(feature = "canon-tiers") {
+            (15, &[(14, tiers), (21, recut), (28, paths), (32, change_u)])
+        } else {
+            (14, &[(15, tiers)])
+        };
+        let (range_own, range_others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
+            let order = "paged in page order version 2";
+            (
+                0xac,
+                &[
+                    (0x88, tiers),
+                    (0x89, change_u),
+                    (0x95, recut),
+                    (0x98, recut),
+                    (0x99, recut),
+                    (0x9a, recut),
+                    (0x9b, paths),
+                    (0x9d, paths),
+                    (0x9e, paths),
+                    (0x9f, paths),
+                    (0xa0, order),
+                    (0xa1, pieces),
+                    (0xa2, grind),
+                    (0xa3, grind),
+                    (0xa5, pieces),
+                    (0xa7, pieces),
+                    (0xa8, order),
+                    (0xa9, pieces),
+                ],
+            )
+        } else if cfg!(feature = "canon-tiers") {
+            (
+                0x89,
+                &[
+                    (0x88, tiers),
+                    (0x95, recut),
+                    (0x9e, paths),
+                    (0xa0, change_u),
+                ],
+            )
+        } else {
+            (0x88, &[(0x89, tiers)])
+        };
+        assert_eq!(LAST_FILE_VERSION_COMPRESSION, own);
+        assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, range_own);
+        for &(version, why) in others {
+            let Err(e) = BlockLevelsFile::from_published(&outer(version), None) else {
+                panic!("another build's version {version} file read");
+            };
+            assert!(e.contains(why), "version {version}: {e}");
+        }
+        for &(version, why) in range_others {
+            let Err(e) = BlockLevelsFile::from_range_published(&outer(version), None) else {
+                panic!("another build's {version:#x} range file read");
+            };
+            assert!(e.contains(why), "{version:#x}: {e}");
+        }
+    }
+
+    /// Change L3: a file of level 1's page order version 1 (10 / 11, 0x86 / 0x87, the format
+    /// before every group was one unit) is refused at the header by name, in either build.
+    #[test]
+    fn the_header_names_page_order_v1() {
+        use crate::lfm::last_level::{
+            CLUSTER_COMPRESSION_FILE_VERSION, CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1,
+            LAST_FILE_VERSION_COMPRESSION, LAST_FILE_VERSION_COMPRESSION_ORDER_V1,
+        };
+        let outer = |version: u8| {
+            let mut b = super::FILE_MAGIC.to_vec();
+            b.extend_from_slice(&[version, 1]);
+            b.extend_from_slice(&[0u8; 64]);
+            b
+        };
+        assert_eq!(LAST_FILE_VERSION_COMPRESSION_ORDER_V1, [10, 11, 20]);
+        assert_eq!(
+            CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1,
+            [0x86, 0x87, 0x94]
+        );
+        // This build's own file is of a later page order (its exact version, and the other
+        // builds', are pinned by `the_header_names_the_pack_lane_and_tier_formats`).
+        assert!(!LAST_FILE_VERSION_COMPRESSION_ORDER_V1.contains(&LAST_FILE_VERSION_COMPRESSION));
+        assert!(
+            !CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1.contains(&CLUSTER_COMPRESSION_FILE_VERSION)
+        );
+        for v in LAST_FILE_VERSION_COMPRESSION_ORDER_V1 {
+            let Err(e) = BlockLevelsFile::from_published(&outer(v), None) else {
+                panic!("a version {v} file read");
+            };
+            assert!(e.contains("page order version 1"), "{e}");
+        }
+        for v in CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1 {
+            let Err(e) = BlockLevelsFile::from_range_published(&outer(v), None) else {
+                panic!("a {v:#x} file read");
+            };
+            assert!(e.contains("page order version 1"), "{e}");
+        }
+    }
+
+    /// ★ Review R-160-C5W3 F1: c5w3's code (6) was the fixed route's own. The ordinary reader and
+    /// the range reader refuse a header naming it, by name, in the 160-bit build (and as an unknown
+    /// code elsewhere), and so does an ordinary or range file's inner final header.
+    #[test]
+    fn the_ordinary_readers_refuse_the_c5w3_code() {
+        use crate::lfm::last_level::{
+            CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION,
+            ProofCompression, SEC160_WIDE_C3, compression_file_parts,
+        };
+        let outer = |version: u8| {
+            let mut b = super::FILE_MAGIC.to_vec();
+            b.extend_from_slice(&[version, 6]);
+            b.extend_from_slice(&[0u8; 64]);
+            b
+        };
+        let named = |e: &str| {
+            if SEC160_WIDE_C3 {
+                e.contains("fixed route's own")
+            } else {
+                e.contains("unknown proof compression level 6")
+            }
+        };
+        let Err(e) = BlockLevelsFile::from_published(&outer(LAST_FILE_VERSION_COMPRESSION), None)
+        else {
+            panic!("the ordinary reader takes code 6");
+        };
+        assert!(named(&e), "ordinary: {e}");
+        let Err(e) =
+            BlockLevelsFile::from_range_published(&outer(CLUSTER_COMPRESSION_FILE_VERSION), None)
+        else {
+            panic!("the range reader takes code 6");
+        };
+        assert!(named(&e), "range: {e}");
+        let inner = |version: u8| {
+            let mut b = LAST_FILE_MAGIC.to_vec();
+            b.extend_from_slice(&[version, 6, 3]);
+            b.extend_from_slice(&[0u8; 16]);
+            b
+        };
+        for version in [
+            LAST_FILE_VERSION_COMPRESSION,
+            CLUSTER_COMPRESSION_FILE_VERSION,
+        ] {
+            let e = compression_file_parts(&inner(version), ProofCompression::Five, version)
+                .expect_err("an ordinary or range inner final");
+            assert!(named(&e), "inner {version}: {e}");
+        }
+    }
+
+    /// KEY_VERSION 4, design review L1: a base proof made under the version-3 class rule (a short
+    /// walk group labelled F) of a statement with a short walk group is refused by today's default
+    /// verifier (its commit labels, which open each group's OOD transcript, follow `class_of`);
+    /// one with no short walk group still verifies. `CENSUS_ELF`; `L1_OLD_SHORT_WALK` (e.g.
+    /// 25481021's base proof at 08cb2ebfb) and `L1_OLD_CONTROL` (25475471's at the same head).
+    #[test]
+    #[ignore = "needs CENSUS_ELF, L1_OLD_SHORT_WALK and L1_OLD_CONTROL (base proofs of the old rule)"]
+    fn an_old_rule_base_proof_of_a_short_walk_block_is_refused() {
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let check = |var: &str| {
+            let bytes = std::fs::read(std::env::var(var).expect(var)).expect("proof");
+            let (level, file) = BlockLevelsFile::from_published(&bytes, None).expect("decode");
+            file.verify_compression_ethrex(&elf, level, None)
+        };
+        let control = check("L1_OLD_CONTROL");
+        assert!(
+            control.is_ok(),
+            "no short walk group: accepted ({:?})",
+            control.err()
+        );
+        let short = check("L1_OLD_SHORT_WALK");
+        println!(
+            "R2L1 old-rule short-walk base proof: {:?}",
+            short.as_ref().err()
+        );
+        assert!(
+            short.is_err(),
+            "a short-walk block's old-rule base proof must be refused"
+        );
+    }
+
     fn statement() -> OwnedBlockStatement {
         OwnedBlockStatement {
             table_num_vars: vec![21, 16, 6],
@@ -416,6 +697,48 @@ mod tests {
             fused_memory: [0, 0],
             word_memory: [1, 1, 1, 1, 1, 1, 2],
             call_tables: vec![[1, 1], [4, 1]],
+            split: None,
+        }
+    }
+
+    /// Format cutovers: the files of the formats before route 2 (main's version 5 and range 0x83)
+    /// and before design B's level-1 emitters (version 7 and range 0x84) and page order (range
+    /// 0x85), kept as they shipped,
+    /// are refused at the header, by both readers, as a proof of an earlier format version,
+    /// before their statement is read.
+    #[test]
+    fn a_file_of_the_earlier_format_is_refused_at_the_header() {
+        let earlier =
+            "a proof of an earlier format version; verify it with the release that made it";
+        let files = [
+            (
+                &include_bytes!("testdata/basic-program-levels-v5.wproof")[..],
+                earlier,
+            ),
+            (
+                &include_bytes!("testdata/range-levels-v83.wproof")[..],
+                earlier,
+            ),
+            (
+                &include_bytes!("testdata/basic-program-levels-v7.wproof")[..],
+                earlier,
+            ),
+            (
+                &include_bytes!("testdata/range-levels-v84.wproof")[..],
+                earlier,
+            ),
+            (
+                &include_bytes!("testdata/range-levels-v85.wproof")[..],
+                "level 1 paged before the Pack-lane relocation rule",
+            ),
+        ];
+        for (bytes, why) in files {
+            for error in [
+                BlockLevelsFile::from_published(bytes, None).unwrap_err(),
+                BlockLevelsFile::from_range_published(bytes, None).unwrap_err(),
+            ] {
+                assert!(error.contains(why), "{error}");
+            }
         }
     }
 
@@ -556,7 +879,7 @@ mod tests {
     /// the network, with or without a supplied hash; an unknown chain ID is
     /// refused without the trusted hash and, with it, reaches the proof check
     /// (here a junk last level, refused for itself); ethrex's 160-byte output
-    /// without the hash is refused. `verify`'s entries: version 5 and the 0x83
+    /// without the hash is refused. `verify`'s entries: the one-card file and the
     /// range file.
     #[test]
     fn the_ethrex_entries_check_the_chain_configuration_before_the_proof() {

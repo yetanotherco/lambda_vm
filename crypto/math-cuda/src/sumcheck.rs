@@ -11,6 +11,14 @@
 //! `crypto/multilinear/src/gpu.rs`, which is also where the op tags are
 //! defined.
 
+use crate::{EXT_BYTES, EXT_DEGREE};
+
+const EXT_ONE: [u64; EXT_DEGREE] = {
+    let mut limbs = [0; EXT_DEGREE];
+    limbs[0] = 1;
+    limbs
+};
+
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
@@ -114,13 +122,13 @@ impl SumcheckSession {
         assert!(!factors.is_empty(), "a sumcheck needs a factor");
         assert!(nodes.len().is_multiple_of(2), "two u64 per step");
         assert!(
-            consts.len().is_multiple_of(3),
+            consts.len().is_multiple_of(EXT_DEGREE),
             "three u64 per ext3 constant"
         );
-        let stride = factors[0].len() / 3;
+        let stride = factors[0].len() / EXT_DEGREE;
         assert!(stride.is_power_of_two(), "the cube is a power of two");
         assert!(
-            factors.iter().all(|f| f.len() == stride * 3),
+            factors.iter().all(|f| f.len() == stride * EXT_DEGREE),
             "every factor spans the same cube"
         );
         assert!(num_slots > 0, "a program writes at least one slot");
@@ -129,9 +137,9 @@ impl SumcheckSession {
         let stream = be.next_stream();
 
         let width = factors.len();
-        let mut buffer = unsafe { alloc_or_trim::<u64>(&stream, width * stride * 3) }?;
+        let mut buffer = unsafe { alloc_or_trim::<u64>(&stream, width * stride * EXT_DEGREE) }?;
         for (k, factor) in factors.iter().enumerate() {
-            let at = k * stride * 3;
+            let at = k * stride * EXT_DEGREE;
             let mut slab = buffer.slice_mut(at..at + factor.len());
             stream.memcpy_htod(*factor, &mut slab)?;
         }
@@ -142,7 +150,7 @@ impl SumcheckSession {
         let addresses: Vec<u64> = {
             let (base, _record) = buffer.device_ptr(&stream);
             (0..width)
-                .map(|k| base + (k * stride * 3 * 8) as u64)
+                .map(|k| base + (k * stride * EXT_DEGREE * 8) as u64)
                 .collect()
         };
         let factor_ptrs = crate::device::htod_or_trim(&stream, &addresses)?;
@@ -162,12 +170,15 @@ impl SumcheckSession {
                 consts
             },
         )?;
-        let slots = unsafe { alloc_or_trim::<u64>(&stream, num_slots * 3 * num_threads as usize) }?;
+        let slots = unsafe {
+            alloc_or_trim::<u64>(&stream, num_slots * EXT_DEGREE * num_threads as usize)
+        }?;
         // Every partial the round reads is one the round wrote.
-        let partials = unsafe { alloc_or_trim::<u64>(&stream, MAX_NODES * widest as usize * 3) }?;
-        let t_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
-        let r_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, 3)?;
-        let sums = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
+        let partials =
+            unsafe { alloc_or_trim::<u64>(&stream, MAX_NODES * widest as usize * EXT_DEGREE) }?;
+        let t_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * EXT_DEGREE)?;
+        let r_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, EXT_DEGREE)?;
+        let sums = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * EXT_DEGREE)?;
 
         Ok(Self {
             stream,
@@ -238,7 +249,7 @@ impl SumcheckSession {
         assert!(len.is_power_of_two(), "the cube is a power of two");
         assert!(nodes.len().is_multiple_of(2), "two u64 per step");
         assert!(
-            consts.len().is_multiple_of(3),
+            consts.len().is_multiple_of(EXT_DEGREE),
             "three u64 per ext3 constant"
         );
         assert!(num_slots > 0, "a program writes at least one slot");
@@ -262,11 +273,14 @@ impl SumcheckSession {
                 consts
             },
         )?;
-        let slots = unsafe { alloc_or_trim::<u64>(&stream, num_slots * 3 * num_threads as usize) }?;
-        let partials = unsafe { alloc_or_trim::<u64>(&stream, MAX_NODES * widest as usize * 3) }?;
-        let t_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
-        let r_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, 3)?;
-        let sums = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
+        let slots = unsafe {
+            alloc_or_trim::<u64>(&stream, num_slots * EXT_DEGREE * num_threads as usize)
+        }?;
+        let partials =
+            unsafe { alloc_or_trim::<u64>(&stream, MAX_NODES * widest as usize * EXT_DEGREE) }?;
+        let t_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * EXT_DEGREE)?;
+        let r_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, EXT_DEGREE)?;
+        let sums = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * EXT_DEGREE)?;
         let _ = be;
 
         Ok(Self {
@@ -295,10 +309,10 @@ impl SumcheckSession {
 
     /// Bytes this session holds on device, for admission control.
     pub fn device_bytes(factors: usize, cube: usize, num_slots: usize) -> u64 {
-        let per_thread = num_slots as u64 * 3 * 8;
+        let per_thread = num_slots as u64 * EXT_BYTES as u64;
         let (grid, block) = launch_shape(thread_ceiling(num_slots), (cube / 2) as u64);
         let threads = grid as u64 * block as u64;
-        factors as u64 * cube as u64 * 24 + threads * per_thread
+        factors as u64 * cube as u64 * (EXT_BYTES as u64) + threads * per_thread
     }
 
     /// Bytes a session over factors that are already on the card allocates
@@ -311,7 +325,8 @@ impl SumcheckSession {
         let threads = grid as u64 * block as u64;
         let widest = widest_grid(ceiling, (cube / 2) as u64) as u64;
         let nodes = MAX_NODES as u64;
-        threads * num_slots as u64 * 24 + (nodes * widest + 2 * nodes + 1) * 24
+        threads * num_slots as u64 * (EXT_BYTES as u64)
+            + (nodes * widest + 2 * nodes + 1) * (EXT_BYTES as u64)
     }
 
     /// A second session over this one's factors, walking another program:
@@ -362,7 +377,7 @@ impl SumcheckSession {
     /// One round: the program's sum over the cube at each interpolation node.
     ///
     /// `t` holds the nodes as ext3 (three u64 each). Returns one ext3 sum per
-    /// node, as `t.len()/3` triples.
+    /// node, as `t.len()/EXT_DEGREE` triples.
     pub fn round(&mut self, t: &[u64]) -> Result<Vec<u64>> {
         let num_t = self.round_enqueue(t)?;
         self.round_collect(num_t)
@@ -375,8 +390,11 @@ impl SumcheckSession {
     /// trees each run a session and share one challenge a round. Returns the
     /// node count `round_collect` reads.
     pub fn round_enqueue(&mut self, t: &[u64]) -> Result<usize> {
-        assert!(t.len().is_multiple_of(3), "three u64 per ext3 node");
-        let num_t = t.len() / 3;
+        assert!(
+            t.len().is_multiple_of(EXT_DEGREE),
+            "three u64 per ext3 node"
+        );
+        let num_t = t.len() / EXT_DEGREE;
         assert!(num_t > 0 && num_t <= MAX_NODES, "nodes per round");
         assert!(self.len >= 2, "a round needs a variable to bind");
 
@@ -406,13 +424,16 @@ impl SumcheckSession {
             grid_dim: (grid, nodes_wide, 1),
             block_dim: (block, 1, 1),
             // One ext3 accumulator per thread, reduced one node at a time.
-            shared_mem_bytes: block * 3 * 8,
+            shared_mem_bytes: block * (crate::EXT_BYTES as u32),
         };
         let num_nodes = self.num_nodes as u64;
         let num_t_u32 = num_t as u32;
         // Integer nodes take the componentwise multiply — only when
         // every node is `(k, 0, 0)`, where the two are the same value.
-        let kernel = if int_nodes() && t.chunks_exact(3).all(|n| n[1] == 0 && n[2] == 0) {
+        let kernel = if int_nodes()
+            && t.chunks_exact(EXT_DEGREE)
+                .all(|n| n[1..].iter().all(|&limb| limb == 0))
+        {
             &be.sumcheck_round_ext3_int
         } else {
             &be.sumcheck_round_ext3
@@ -448,7 +469,7 @@ impl SumcheckSession {
                 .launch(LaunchConfig {
                     grid_dim: (num_t as u32, 1, 1),
                     block_dim: (reduce_block, 1, 1),
-                    shared_mem_bytes: reduce_block * 3 * 8,
+                    shared_mem_bytes: reduce_block * (crate::EXT_BYTES as u32),
                 })?;
         }
         Ok(num_t)
@@ -457,14 +478,15 @@ impl SumcheckSession {
     /// The answer of the round [`round_enqueue`](Self::round_enqueue) queued:
     /// three u64 per interpolation node, read back once the stream is idle.
     pub fn round_collect(&self, num_t: usize) -> Result<Vec<u64>> {
-        let sums = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..num_t * 3))?;
+        let sums =
+            crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..num_t * EXT_DEGREE))?;
         self.stream.synchronize()?;
         Ok(sums)
     }
 
     /// Binds the round's variable to `r` (ext3, three u64) in every factor.
     pub fn fold(&mut self, r: &[u64]) -> Result<()> {
-        assert_eq!(r.len(), 3, "an ext3 challenge");
+        assert_eq!(r.len(), EXT_DEGREE, "an ext3 challenge");
         assert!(self.len >= 2, "a fold needs a variable to bind");
         let be = backend()?;
         let half = (self.len / 2) as u64;
@@ -494,7 +516,7 @@ impl SumcheckSession {
     /// and takes the cube down with them: for a shadow whose other factors a
     /// leader folds where they lie ([`crate::gkr::GruenLayer::shadow`]).
     pub fn fold_first(&mut self, count: usize, r: &[u64]) -> Result<()> {
-        assert_eq!(r.len(), 3, "an ext3 challenge");
+        assert_eq!(r.len(), EXT_DEGREE, "an ext3 challenge");
         assert!(self.len >= 2, "a fold needs a variable to bind");
         assert!(count <= self.width, "the factors to fold are the session's");
         let be = backend()?;
@@ -537,14 +559,14 @@ impl SumcheckSession {
         self.stream.context().bind_to_thread()?;
         let mut out = Vec::with_capacity(self.addresses.len());
         for address in &self.addresses {
-            let mut values = vec![0u64; self.len * 3];
+            let mut values = vec![0u64; self.len * EXT_DEGREE];
             // SAFETY: the address is a factor's base and the cube it spans is
             // `len` elements wide, the stream being idle (synchronized above).
             unsafe {
                 cudarc::driver::sys::cuMemcpyDtoH_v2(
                     values.as_mut_ptr() as *mut core::ffi::c_void,
                     *address,
-                    self.len * 24,
+                    self.len * EXT_BYTES,
                 )
                 .result()?;
             }
@@ -562,7 +584,7 @@ impl SumcheckSession {
     /// session's end is at most a megabyte or so.
     pub fn values_gathered(&self) -> Result<Vec<Vec<u64>>> {
         let be = backend()?;
-        let span = self.len * 3;
+        let span = self.len * EXT_DEGREE;
         let total = self.width * span;
         // SAFETY: the kernel writes every word of it, one thread per word.
         let mut out = unsafe { alloc_or_trim::<u64>(&self.stream, total) }?;
@@ -596,14 +618,14 @@ impl SumcheckSession {
         self.stream.synchronize()?;
         // Raw driver calls: bind the stream's context first.
         self.stream.context().bind_to_thread()?;
-        let mut values = vec![0u64; self.len * 3];
+        let mut values = vec![0u64; self.len * EXT_DEGREE];
         // SAFETY: as in `values`: the address is factor `k`'s base, it spans
         // `len` elements, and the stream is idle.
         unsafe {
             cudarc::driver::sys::cuMemcpyDtoH_v2(
                 values.as_mut_ptr() as *mut core::ffi::c_void,
                 self.addresses[k],
-                self.len * 24,
+                self.len * EXT_BYTES,
             )
             .result()?;
         }
@@ -613,7 +635,7 @@ impl SumcheckSession {
     /// Writes `value` over cell `index` of factor `k`: the way in for a fault
     /// that corrupts a table the card built, so the checks on it can be shown
     /// to see one.
-    pub fn set_cell(&self, k: usize, index: usize, value: &[u64; 3]) -> Result<()> {
+    pub fn set_cell(&self, k: usize, index: usize, value: &[u64; EXT_DEGREE]) -> Result<()> {
         assert!(index < self.len, "the cell is inside the cube");
         self.stream.synchronize()?;
         // A raw driver call: bind the stream's context first.
@@ -622,9 +644,9 @@ impl SumcheckSession {
         // stream is idle, so nothing reads or writes it meanwhile.
         unsafe {
             cudarc::driver::sys::cuMemcpyHtoD_v2(
-                self.addresses[k] + (index * 24) as u64,
+                self.addresses[k] + (index * EXT_BYTES) as u64,
                 value.as_ptr() as *const core::ffi::c_void,
-                24,
+                EXT_BYTES,
             )
             .result()?;
         }
@@ -632,12 +654,12 @@ impl SumcheckSession {
     }
 
     /// What each factor has been bound to, once every variable is gone.
-    pub fn bound_values(&self) -> Result<Vec<[u64; 3]>> {
+    pub fn bound_values(&self) -> Result<Vec<[u64; EXT_DEGREE]>> {
         assert_eq!(self.len, 1, "a factor is bound once every variable is");
         Ok(self
             .values()?
             .into_iter()
-            .map(|value| [value[0], value[1], value[2]])
+            .map(|value| value[..EXT_DEGREE].try_into().unwrap())
             .collect())
     }
 
@@ -651,10 +673,10 @@ impl SumcheckSession {
         let factors = &self.held[0];
         let mut out = Vec::with_capacity(self.width);
         for k in 0..self.width {
-            let at = k * self.stride * 3;
+            let at = k * self.stride * EXT_DEGREE;
             out.push(crate::readback::clone_dtoh(
                 &self.stream,
-                &factors.slice(at..at + self.len * 3),
+                &factors.slice(at..at + self.len * EXT_DEGREE),
             )?);
         }
         self.stream.synchronize()?;
@@ -693,7 +715,7 @@ pub fn force_int_nodes(on: Option<bool>) {
 /// slot file is per thread, so it is the thread count that gives way to a wider
 /// program.
 pub fn thread_ceiling(num_slots: usize) -> u64 {
-    let per_thread = num_slots as u64 * 3 * 8;
+    let per_thread = num_slots as u64 * EXT_BYTES as u64;
     (SLOT_BUDGET_BYTES / per_thread.max(1))
         .min(MAX_THREADS)
         .max(MIN_BLOCK as u64)
@@ -730,12 +752,15 @@ fn widest_grid(ceiling: u64, first_half: u64) -> u32 {
 /// `table` is `2^point_len` ext3 values interleaved, `point` three u64 per
 /// coordinate. Mirrors `Mle::evaluate_at`: the same folds in the same order,
 /// with the table halving under them.
-pub fn evaluate_mle_ext3(table: &[u64], point: &[u64]) -> Result<[u64; 3]> {
-    assert!(point.len().is_multiple_of(3), "three u64 per coordinate");
-    let vars = point.len() / 3;
+pub fn evaluate_mle_ext3(table: &[u64], point: &[u64]) -> Result<[u64; EXT_DEGREE]> {
+    assert!(
+        point.len().is_multiple_of(EXT_DEGREE),
+        "three u64 per coordinate"
+    );
+    let vars = point.len() / EXT_DEGREE;
     assert_eq!(
         table.len(),
-        (1usize << vars) * 3,
+        (1usize << vars) * EXT_DEGREE,
         "the table spans the point"
     );
     assert!(vars > 0, "a point with no coordinates is the table itself");
@@ -745,16 +770,19 @@ pub fn evaluate_mle_ext3(table: &[u64], point: &[u64]) -> Result<[u64; 3]> {
     let mut values = crate::device::htod_or_trim(&stream, table)?;
     let stride = 1u64 << vars;
     fold_to_one(&stream, be, &mut values, stride, point)?;
-    let out = crate::readback::clone_dtoh(&stream, &values.slice(0..3))?;
+    let out = crate::readback::clone_dtoh(&stream, &values.slice(0..EXT_DEGREE))?;
     stream.synchronize()?;
-    Ok([out[0], out[1], out[2]])
+    Ok(out[..EXT_DEGREE].try_into().unwrap())
 }
 
 /// The same for a base-field table at a point in the extension: the first fold
 /// lifts, the rest stay up.
-pub fn evaluate_mle_base(table: &[u64], point: &[u64]) -> Result<[u64; 3]> {
-    assert!(point.len().is_multiple_of(3), "three u64 per coordinate");
-    let vars = point.len() / 3;
+pub fn evaluate_mle_base(table: &[u64], point: &[u64]) -> Result<[u64; EXT_DEGREE]> {
+    assert!(
+        point.len().is_multiple_of(EXT_DEGREE),
+        "three u64 per coordinate"
+    );
+    let vars = point.len() / EXT_DEGREE;
     assert_eq!(table.len(), 1usize << vars, "the table spans the point");
     assert!(vars > 0, "a point with no coordinates is the table itself");
 
@@ -762,9 +790,9 @@ pub fn evaluate_mle_base(table: &[u64], point: &[u64]) -> Result<[u64; 3]> {
     let stream = be.next_stream();
     let base = crate::device::htod_or_trim(&stream, table)?;
     let half = table.len() / 2;
-    let r = crate::device::htod_or_trim(&stream, &point[..3])?;
+    let r = crate::device::htod_or_trim(&stream, &point[..EXT_DEGREE])?;
     // SAFETY: the kernel writes every element of the half it produces.
-    let mut values = unsafe { stream.alloc::<u64>(half * 3) }?;
+    let mut values = unsafe { stream.alloc::<u64>(half * EXT_DEGREE) }?;
     let half_arg = half as u64;
     unsafe {
         stream
@@ -776,10 +804,10 @@ pub fn evaluate_mle_base(table: &[u64], point: &[u64]) -> Result<[u64; 3]> {
             .launch(LaunchConfig::for_num_elems(half as u32))?;
     }
     drop(base);
-    fold_to_one(&stream, be, &mut values, half as u64, &point[3..])?;
-    let out = crate::readback::clone_dtoh(&stream, &values.slice(0..3))?;
+    fold_to_one(&stream, be, &mut values, half as u64, &point[EXT_DEGREE..])?;
+    let out = crate::readback::clone_dtoh(&stream, &values.slice(0..EXT_DEGREE))?;
     stream.synchronize()?;
-    Ok([out[0], out[1], out[2]])
+    Ok(out[..EXT_DEGREE].try_into().unwrap())
 }
 
 /// Every base-field table's value at `point`, in one pass per level.
@@ -789,14 +817,17 @@ pub fn evaluate_mle_base(table: &[u64], point: &[u64]) -> Result<[u64; 3]> {
 /// argument into hundreds of round trips over the same trace; here the columns
 /// go up together and every level is one launch for all of them.
 ///
-/// `columns` are base-field slices of `2^point.len()/3` values each. Returns
+/// `columns` are base-field slices of `2^point.len()/EXT_DEGREE` values each. Returns
 /// one ext3 value per column, in order.
 pub fn evaluate_many_base(
     columns: crate::columns::Columns<'_>,
     point: &[u64],
-) -> Result<Vec<[u64; 3]>> {
-    assert!(point.len().is_multiple_of(3), "three u64 per coordinate");
-    let vars = point.len() / 3;
+) -> Result<Vec<[u64; EXT_DEGREE]>> {
+    assert!(
+        point.len().is_multiple_of(EXT_DEGREE),
+        "three u64 per coordinate"
+    );
+    let vars = point.len() / EXT_DEGREE;
     let rows = 1usize << vars;
     assert!(vars > 0, "a point with no coordinates is the table itself");
     if columns.is_empty() {
@@ -848,9 +879,9 @@ pub fn evaluate_many_base(
                 uploaded.slice(0..group_len * rows)
             }
         };
-        let r = crate::device::htod_or_trim(&stream, &point[..3])?;
+        let r = crate::device::htod_or_trim(&stream, &point[..EXT_DEGREE])?;
         // SAFETY: the kernel writes every element of the halves it produces.
-        let mut values = unsafe { alloc_or_trim::<u64>(&stream, group_len * half * 3) }?;
+        let mut values = unsafe { alloc_or_trim::<u64>(&stream, group_len * half * EXT_DEGREE) }?;
         let half_arg = half as u64;
         let tables = group_len as u64;
         let total = half_arg * tables;
@@ -877,13 +908,14 @@ pub fn evaluate_many_base(
             let addresses: Vec<u64> = {
                 let (at, _guard) = values.device_ptr(&stream);
                 (0..group_len)
-                    .map(|k| at + (k * half * 3 * 8) as u64)
+                    .map(|k| at + (k * half * EXT_DEGREE * 8) as u64)
                     .collect()
             };
             let mut factors = crate::device::htod_or_trim(&stream, &addresses)?;
             let mut span = half;
-            let mut r_dev = crate::device::htod_or_trim(&stream, &point[3..6])?;
-            for coordinate in point[3..].chunks_exact(3) {
+            let mut r_dev =
+                crate::device::htod_or_trim(&stream, &point[EXT_DEGREE..2 * EXT_DEGREE])?;
+            for coordinate in point[EXT_DEGREE..].chunks_exact(EXT_DEGREE) {
                 let fold_half = (span / 2) as u64;
                 if fold_half == 0 {
                     break;
@@ -917,8 +949,8 @@ pub fn evaluate_many_base(
         // stream synchronize apiece for twenty-four bytes.
         let heads: Vec<u32> = (0..group_len).map(|k| (k * half) as u32).collect();
         let packed = crate::fri::gather_ext3_at(&values, &heads, &stream)?;
-        for head in packed.chunks_exact(3) {
-            out.push([head[0], head[1], head[2]]);
+        for head in packed.chunks_exact(EXT_DEGREE) {
+            out.push(head[..EXT_DEGREE].try_into().unwrap());
         }
     }
     Ok(out)
@@ -942,15 +974,19 @@ pub fn eq_dot_many_base(
     hi: &[u64],
     lo: &[u64],
     lo_bits: u32,
-) -> Result<Vec<[u64; 3]>> {
+) -> Result<Vec<[u64; EXT_DEGREE]>> {
     if width == 0 {
         return Ok(Vec::new());
     }
     assert!(store.is_run(first, width), "the columns are one run");
     let rows = store.span(first).1;
-    assert_eq!(lo.len(), 3 << lo_bits, "the low half spans its bits");
     assert_eq!(
-        (hi.len() / 3) << lo_bits,
+        lo.len(),
+        EXT_DEGREE << lo_bits,
+        "the low half spans its bits"
+    );
+    assert_eq!(
+        (hi.len() / EXT_DEGREE) << lo_bits,
         rows,
         "the halves span the column"
     );
@@ -966,8 +1002,9 @@ pub fn eq_dot_many_base(
         let columns = (width - start).min(EQ_DOT_MAX_COLUMNS);
         // SAFETY: every partial is written by its block, every sum by the
         // reduction, before either is read.
-        let mut partials = unsafe { alloc_or_trim::<u64>(&stream, columns * blocks as usize * 3) }?;
-        let mut sums = unsafe { alloc_or_trim::<u64>(&stream, columns * 3) }?;
+        let mut partials =
+            unsafe { alloc_or_trim::<u64>(&stream, columns * blocks as usize * EXT_DEGREE) }?;
+        let mut sums = unsafe { alloc_or_trim::<u64>(&stream, columns * EXT_DEGREE) }?;
         let view = store.view(first + start, columns);
         unsafe {
             stream
@@ -981,7 +1018,7 @@ pub fn eq_dot_many_base(
                 .launch(LaunchConfig {
                     grid_dim: (blocks, columns as u32, 1),
                     block_dim: (BLOCK_DIM, 1, 1),
-                    shared_mem_bytes: BLOCK_DIM * 3 * 8,
+                    shared_mem_bytes: BLOCK_DIM * (crate::EXT_BYTES as u32),
                 })?;
             stream
                 .launch_builder(&be.sum_partials_ext3)
@@ -991,12 +1028,15 @@ pub fn eq_dot_many_base(
                 .launch(LaunchConfig {
                     grid_dim: (columns as u32, 1, 1),
                     block_dim: (BLOCK_DIM, 1, 1),
-                    shared_mem_bytes: BLOCK_DIM * 3 * 8,
+                    shared_mem_bytes: BLOCK_DIM * (crate::EXT_BYTES as u32),
                 })?;
         }
         let host = crate::readback::clone_dtoh(&stream, &sums)?;
         stream.synchronize()?;
-        out.extend(host.chunks_exact(3).map(|v| [v[0], v[1], v[2]]));
+        out.extend(
+            host.chunks_exact(EXT_DEGREE)
+                .map(|v| <[u64; EXT_DEGREE]>::try_from(v).unwrap()),
+        );
     }
     Ok(out)
 }
@@ -1035,8 +1075,8 @@ fn fold_to_one(
     let point_dev = crate::device::htod_or_trim(stream, point)?;
     let width = 1u64;
     let mut half = len / 2;
-    for at in (0..point.len()).step_by(3) {
-        let r = point_dev.slice(at..at + 3);
+    for at in (0..point.len()).step_by(EXT_DEGREE) {
+        let r = point_dev.slice(at..at + EXT_DEGREE);
         let cfg = LaunchConfig::for_num_elems((half * width) as u32);
         unsafe {
             stream
@@ -1088,12 +1128,15 @@ impl DeviceFactors {
     pub fn upload(factors: &[&[u64]]) -> Result<Self> {
         assert!(!factors.is_empty(), "a table has factors");
         let span = factors[0].len();
-        assert!(span.is_multiple_of(3), "three u64 per ext3 element");
+        assert!(
+            span.is_multiple_of(EXT_DEGREE),
+            "three u64 per ext3 element"
+        );
         assert!(
             factors.iter().all(|f| f.len() == span),
             "every factor spans the same cube"
         );
-        let len = span / 3;
+        let len = span / EXT_DEGREE;
 
         let be = backend()?;
         let Some(room) = be.reserve(factors.len() as u64 * span as u64 * 8) else {
@@ -1168,7 +1211,7 @@ impl DeviceFactors {
         let be = backend()?;
         // What stays: the factors. The base columns they are gathered from are
         // a third of that and are freed as soon as the gather has read them.
-        let Some(room) = be.reserve(width as u64 * rows as u64 * 24) else {
+        let Some(room) = be.reserve(width as u64 * rows as u64 * (EXT_BYTES as u64)) else {
             crate::device::note_device_fallback();
             return Err(cudarc::driver::DriverError(
                 cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY,
@@ -1176,11 +1219,11 @@ impl DeviceFactors {
         };
         crate::argue_probe::note_device(
             crate::argue_probe::Surface::Sumcheck,
-            width as u64 * rows as u64 * 24,
+            width as u64 * rows as u64 * (EXT_BYTES as u64),
         );
         let stream = be.next_stream();
 
-        let span = rows * 3;
+        let span = rows * EXT_DEGREE;
         // SAFETY: every cell is written below — the public slots by their
         // copies, the rest by the kernel, which covers every (factor, row).
         let mut buffer = unsafe { alloc_or_trim::<u64>(&stream, width * span) }?;
@@ -1258,7 +1301,7 @@ impl DeviceFactors {
         FactorView {
             stream: &self.stream,
             ptrs: &self.factor_ptrs,
-            stride: 3,
+            stride: EXT_DEGREE as u64,
             rows: self.len,
             width: self.addresses.len(),
         }
@@ -1295,11 +1338,11 @@ impl DeviceFactors {
     ) -> Result<()> {
         assert!(nodes.len().is_multiple_of(2), "two u64 per step");
         assert!(
-            consts.len().is_multiple_of(3),
+            consts.len().is_multiple_of(EXT_DEGREE),
             "three u64 per ext3 constant"
         );
         assert!(
-            out.len() >= (offset + self.len) * 3,
+            out.len() >= (offset + self.len) * EXT_DEGREE,
             "the output holds the rows"
         );
 
@@ -1317,9 +1360,9 @@ impl DeviceFactors {
         )?;
         let mut slots = unsafe {
             self.stream
-                .alloc::<u64>(num_slots * 3 * num_threads as usize)
+                .alloc::<u64>(num_slots * EXT_DEGREE * num_threads as usize)
         }?;
-        let mut target = out.slice_mut(offset * 3..(offset + self.len) * 3);
+        let mut target = out.slice_mut(offset * EXT_DEGREE..(offset + self.len) * EXT_DEGREE);
         let rows = self.len as u64;
         let num_nodes = (nodes.len() / 2) as u64;
         let cfg = LaunchConfig {
@@ -1388,7 +1431,7 @@ impl DeviceFactors {
         root_slot: u32,
         spread: usize,
     ) -> Result<SumcheckSession> {
-        let span = self.len * 3;
+        let span = self.len * EXT_DEGREE;
         let mut addresses = self.addresses.clone();
         let mut held = vec![self.buffer.clone()];
         if !extra.is_empty() {
@@ -1398,7 +1441,8 @@ impl DeviceFactors {
                         assert_eq!(table.len(), span, "every factor spans the same cube")
                     }
                     Extra::Eq(point) => assert!(
-                        point.len().is_multiple_of(3) && 1usize << (point.len() / 3) == self.len,
+                        point.len().is_multiple_of(EXT_DEGREE)
+                            && 1usize << (point.len() / EXT_DEGREE) == self.len,
                         "an eq weight's point spans the cube"
                     ),
                 }
@@ -1414,7 +1458,7 @@ impl DeviceFactors {
                         self.stream.memcpy_htod(*table, &mut slab)?;
                     }
                     Extra::Eq(point) => {
-                        eq_expand_into(&self.stream, &mut buffer, k * self.len, point, &[1, 0, 0])?
+                        eq_expand_into(&self.stream, &mut buffer, k * self.len, point, &EXT_ONE)?
                     }
                 }
             }
@@ -1446,13 +1490,13 @@ pub fn fill_ext3(
     count: usize,
     value: &[u64],
 ) -> Result<()> {
-    assert_eq!(value.len(), 3, "an ext3 value");
+    assert_eq!(value.len(), EXT_DEGREE, "an ext3 value");
     if count == 0 {
         return Ok(());
     }
     let be = backend()?;
     let value_dev = crate::device::htod_or_trim(stream, value)?;
-    let mut target = dst.slice_mut(offset * 3..(offset + count) * 3);
+    let mut target = dst.slice_mut(offset * EXT_DEGREE..(offset + count) * EXT_DEGREE);
     let count_arg = count as u64;
     unsafe {
         stream
@@ -1475,12 +1519,12 @@ pub fn eq_table_ext3(
     len: usize,
 ) -> Result<CudaSlice<u64>> {
     assert_eq!(
-        1usize << (point.len() / 3),
+        1usize << (point.len() / EXT_DEGREE),
         len,
         "the point spans the table"
     );
-    let mut table = alloc_zeros_or_trim::<u64>(stream, len * 3)?;
-    eq_expand_into(stream, &mut table, 0, point, &[1, 0, 0])?;
+    let mut table = alloc_zeros_or_trim::<u64>(stream, len * EXT_DEGREE)?;
+    eq_expand_into(stream, &mut table, 0, point, &EXT_ONE)?;
     Ok(table)
 }
 
@@ -1493,12 +1537,12 @@ pub fn eq_table_ext3_on(
     len: usize,
 ) -> Result<CudaSlice<u64>> {
     assert_eq!(
-        1usize << (point.len() / 3),
+        1usize << (point.len() / EXT_DEGREE),
         len,
         "the point spans the table"
     );
-    let mut table = crate::device::alloc_zeros_or_trim_on::<u64>(be, stream, len * 3)?;
-    eq_expand_into_on(be, stream, &mut table, 0, point, &[1, 0, 0])?;
+    let mut table = crate::device::alloc_zeros_or_trim_on::<u64>(be, stream, len * EXT_DEGREE)?;
+    eq_expand_into_on(be, stream, &mut table, 0, point, &EXT_ONE)?;
     Ok(table)
 }
 
@@ -1514,10 +1558,16 @@ pub fn eq_expand_into(
     point: &[u64],
     seed: &[u64],
 ) -> Result<()> {
-    assert!(point.len().is_multiple_of(3), "three u64 per coordinate");
-    assert_eq!(seed.len(), 3, "an ext3 seed");
-    let len = 1usize << (point.len() / 3);
-    assert!(dst.len() >= (offset + len) * 3, "the range holds the table");
+    assert!(
+        point.len().is_multiple_of(EXT_DEGREE),
+        "three u64 per coordinate"
+    );
+    assert_eq!(seed.len(), EXT_DEGREE, "an ext3 seed");
+    let len = 1usize << (point.len() / EXT_DEGREE);
+    assert!(
+        dst.len() >= (offset + len) * EXT_DEGREE,
+        "the range holds the table"
+    );
     expand_levels(backend()?, None, stream, dst, offset, point, seed)
 }
 
@@ -1530,10 +1580,16 @@ pub fn eq_expand_into_on(
     point: &[u64],
     seed: &[u64],
 ) -> Result<()> {
-    assert!(point.len().is_multiple_of(3), "three u64 per coordinate");
-    assert_eq!(seed.len(), 3, "an ext3 seed");
-    let len = 1usize << (point.len() / 3);
-    assert!(dst.len() >= (offset + len) * 3, "the range holds the table");
+    assert!(
+        point.len().is_multiple_of(EXT_DEGREE),
+        "three u64 per coordinate"
+    );
+    assert_eq!(seed.len(), EXT_DEGREE, "an ext3 seed");
+    let len = 1usize << (point.len() / EXT_DEGREE);
+    assert!(
+        dst.len() >= (offset + len) * EXT_DEGREE,
+        "the range holds the table"
+    );
     #[cfg(test)]
     crate::device::owner_probe::note(be);
     expand_levels(be, Some(be), stream, dst, offset, point, seed)
@@ -1550,9 +1606,9 @@ fn expand_levels(
     point: &[u64],
     seed: &[u64],
 ) -> Result<()> {
-    let len = 1usize << (point.len() / 3);
+    let len = 1usize << (point.len() / EXT_DEGREE);
     {
-        let mut head = dst.slice_mut(offset * 3..offset * 3 + 3);
+        let mut head = dst.slice_mut(offset * EXT_DEGREE..offset * EXT_DEGREE + EXT_DEGREE);
         stream.memcpy_htod(seed, &mut head)?;
     }
     // The whole point goes up once and each level reads its coordinate where
@@ -1562,12 +1618,12 @@ fn expand_levels(
         Some(owner) => crate::device::htod_or_trim_on(owner, stream, point)?,
         None => crate::device::htod_or_trim(stream, point)?,
     };
-    let vars = point.len() / 3;
+    let vars = point.len() / EXT_DEGREE;
     for level in 0..vars {
-        let at = (vars - 1 - level) * 3;
-        let r = point_dev.slice(at..at + 3);
+        let at = (vars - 1 - level) * EXT_DEGREE;
+        let r = point_dev.slice(at..at + EXT_DEGREE);
         let filled = 1u64 << level;
-        let mut range = dst.slice_mut(offset * 3..(offset + len) * 3);
+        let mut range = dst.slice_mut(offset * EXT_DEGREE..(offset + len) * EXT_DEGREE);
         unsafe {
             stream
                 .launch_builder(&be.eq_expand_level_ext3)
@@ -1594,7 +1650,7 @@ fn expand_levels(
 pub fn eq_expand_shares_ext3(
     stream: &Arc<CudaStream>,
     dst: &mut CudaSlice<u64>,
-    shares: &[(usize, Vec<u64>, [u64; 3])],
+    shares: &[(usize, Vec<u64>, [u64; EXT_DEGREE])],
 ) -> Result<()> {
     if shares.is_empty() {
         return Ok(());
@@ -1608,17 +1664,20 @@ pub fn eq_expand_shares_ext3(
 
     let mut table = Vec::with_capacity(order.len() * 3);
     let mut points = Vec::new();
-    let mut scales = Vec::with_capacity(order.len() * 3);
+    let mut scales = Vec::with_capacity(order.len() * EXT_DEGREE);
     for &i in &order {
         let (offset, point, scale) = &shares[i];
-        assert!(point.len().is_multiple_of(3), "three u64 per coordinate");
+        assert!(
+            point.len().is_multiple_of(EXT_DEGREE),
+            "three u64 per coordinate"
+        );
         table.push(*offset as u64);
-        table.push((point.len() / 3) as u64);
-        table.push((points.len() / 3) as u64);
+        table.push((point.len() / EXT_DEGREE) as u64);
+        table.push((points.len() / EXT_DEGREE) as u64);
         points.extend_from_slice(point);
         scales.extend_from_slice(scale);
     }
-    let max_vars = shares[order[0]].1.len() / 3;
+    let max_vars = shares[order[0]].1.len() / EXT_DEGREE;
 
     let table_dev = crate::device::htod_or_trim(stream, &table)?;
     let scales_dev = crate::device::htod_or_trim(stream, &scales)?;
@@ -1646,7 +1705,7 @@ pub fn eq_expand_shares_ext3(
         // The prefix still doubling: `vars > level`, and the list is sorted.
         let active = order
             .iter()
-            .take_while(|i| shares[**i].1.len() / 3 > level)
+            .take_while(|i| shares[**i].1.len() / EXT_DEGREE > level)
             .count() as u64;
         if active == 0 {
             break;
@@ -1700,10 +1759,10 @@ pub fn reduce_session(
     root_slot: u32,
 ) -> Result<SumcheckSession> {
     assert!(
-        alpha.len().is_multiple_of(3) && !alpha.is_empty(),
+        alpha.len().is_multiple_of(EXT_DEGREE) && !alpha.is_empty(),
         "a point of at least one coordinate, three u64 each"
     );
-    let len = 1usize << (alpha.len() / 3);
+    let len = 1usize << (alpha.len() / EXT_DEGREE);
     assert!(
         store.is_run(first, width) && store.span(first).1 == len,
         "the columns are a run spanning the cube"
@@ -1713,7 +1772,7 @@ pub fn reduce_session(
         assert!(!members.is_empty(), "an offset has a column reading at it");
         assert_eq!(
             weights.len(),
-            members.len() * 3,
+            members.len() * EXT_DEGREE,
             "one ext3 weight per member"
         );
         assert!(
@@ -1724,7 +1783,7 @@ pub fn reduce_session(
 
     let be = backend()?;
     let stream = be.next_stream();
-    let span = len * 3;
+    let span = len * EXT_DEGREE;
     // SAFETY: every slab is written below — a shift slab by `eq(alpha)` or by
     // its two copies, a batched slab by the kernel, which covers every row.
     let mut buffer = unsafe { alloc_or_trim::<u64>(&stream, 2 * groups.len() * span) }?;
@@ -1732,7 +1791,7 @@ pub fn reduce_session(
     // and a table of its own, freed once copied, otherwise.
     let in_place = groups[0].0.is_multiple_of(len);
     let own = if in_place {
-        eq_expand_into(&stream, &mut buffer, 0, alpha, &[1, 0, 0])?;
+        eq_expand_into(&stream, &mut buffer, 0, alpha, &EXT_ONE)?;
         None
     } else {
         Some(eq_table_ext3(&stream, alpha, len)?)
@@ -1772,8 +1831,16 @@ pub fn reduce_session(
             // head, and the rest after it.
             let k = offset % len;
             let shift_at = base + (2 * i * span * 8) as u64;
-            copy(shift_at + (k * 24) as u64, eq_at, (len - k) * 24)?;
-            copy(shift_at, eq_at + ((len - k) * 24) as u64, k * 24)?;
+            copy(
+                shift_at + (k * EXT_BYTES) as u64,
+                eq_at,
+                (len - k) * EXT_BYTES,
+            )?;
+            copy(
+                shift_at,
+                eq_at + ((len - k) * EXT_BYTES) as u64,
+                k * EXT_BYTES,
+            )?;
         }
         let members_dev = crate::device::htod_or_trim(&stream, members)?;
         let weights_dev = crate::device::htod_or_trim(&stream, weights)?;
@@ -1821,18 +1888,21 @@ pub fn evaluate_resident_ext3(
     values: &mut CudaSlice<u64>,
     len: usize,
     point: &[u64],
-) -> Result<[u64; 3]> {
-    assert!(point.len().is_multiple_of(3), "three u64 per coordinate");
+) -> Result<[u64; EXT_DEGREE]> {
+    assert!(
+        point.len().is_multiple_of(EXT_DEGREE),
+        "three u64 per coordinate"
+    );
     assert_eq!(
-        1usize << (point.len() / 3),
+        1usize << (point.len() / EXT_DEGREE),
         len,
         "the point spans the table"
     );
     let be = backend()?;
     fold_to_one(stream, be, values, len as u64, point)?;
-    let out = crate::readback::clone_dtoh(stream, &values.slice(0..3))?;
+    let out = crate::readback::clone_dtoh(stream, &values.slice(0..EXT_DEGREE))?;
     stream.synchronize()?;
-    Ok([out[0], out[1], out[2]])
+    Ok(out[..EXT_DEGREE].try_into().unwrap())
 }
 
 #[cfg(test)]

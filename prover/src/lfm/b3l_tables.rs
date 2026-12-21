@@ -38,12 +38,22 @@ pub const CHUNK_LOG: u32 = lean::MAX_CHUNK_LOG;
 /// The smallest chunk a remainder is padded up to.
 pub const MIN_CHUNK_LOG: u32 = lean::MIN_CHUNK_LOG;
 
+/// The `B2L_ROUND` chunk cap, 2^18 rows. A format constant (prover and
+/// verifier both cut through [`LeanFamily::chunk_log`]). The round's 482
+/// interactions pad to a 512-slot GKR tree whose quartic hand-back promise is
+/// 64 * rows * (482 + 256) bytes: 23.06 GiB at 2^19, over one 32 GB card's
+/// levels budget, 11.53 GiB at 2^18, so each full chunk fits its own bin.
+pub const B2L_ROUND_CHUNK_LOG: u32 = 18;
+
 pub const ROUND_NAME: &str = "B3L_ROUND";
 pub const HEAD_NAME: &str = "B3L_HEAD";
 pub const TABLE_NAME: &str = "B3L_XOR";
 pub const MUX_NAME: &str = "LEAN_MUX";
 pub const CAP_NAME: &str = "LEAN_CAP";
 pub const CAP_READ_NAME: &str = "LEAN_CAP_READ";
+pub const B2L_ROUND_NAME: &str = "B2L_ROUND";
+pub const B2L_HEAD_NAME: &str = "B2L_HEAD";
+pub const B2L_SPREAD_NAME: &str = "B2L_SPREAD";
 
 /// The largest `LEAN_MUX` chunk, in rows: the LFM chips' cut (`wlfm`'s
 /// `WLFM_CHUNK_LOG`).
@@ -53,10 +63,25 @@ pub const MUX_CHUNK_LOG: u32 = 22;
 /// tables would each cost a full set of column claims.
 pub const TAIL_LOG: u32 = 12;
 
+/// Route 2's level-1 lean tail log ([`super::levels::level_lean_tail`]): each lean family's
+/// remainder below 2^16 consolidated in one padded chunk, fewer opening tables at level 1 (the
+/// kinds pricing in ROUTE2-PROTO-log).
+pub const ROUTE2_L1_TAIL_LOG: u32 = 16;
+
+/// Route 2's fixed chain's lean tail log from level 3 on ([`super::levels::chain_lean_tail`]):
+/// level 1's, so the final level's lean families take one padded chunk each below 2^16 (fewer
+/// tables, and the final file carries 1 + 24 B a column of each table).
+pub const ROUTE2_FIXED_UPPER_TAIL_LOG: u32 = ROUTE2_L1_TAIL_LOG;
+
 // The tail is a chunk under each family's cap, and above the smallest chunk
 // (at or under it the rule is the greedy cut).
 const _: () =
     assert!(TAIL_LOG > MIN_CHUNK_LOG && TAIL_LOG <= CHUNK_LOG && TAIL_LOG <= MUX_CHUNK_LOG);
+const _: () = assert!(
+    ROUTE2_L1_TAIL_LOG > MIN_CHUNK_LOG
+        && ROUTE2_L1_TAIL_LOG <= CHUNK_LOG
+        && ROUTE2_L1_TAIL_LOG <= MUX_CHUNK_LOG
+);
 
 /// The tail rule's log a shape is cut with: [`TAIL_LOG`], or in a mutant's
 /// prover process another ([`test_tail::set_in_a_mutant_process`]).
@@ -82,6 +107,10 @@ pub enum LeanFamily {
     Caps,
     /// `LEAN_CAP_READ`: one row a cap read.
     CapReads,
+    /// `B2L_ROUND`: twelve rows a BLAKE2b compression.
+    B2lRounds,
+    /// `B2L_HEAD`: one row a BLAKE2b compression.
+    B2lHeads,
 }
 
 impl LeanFamily {
@@ -95,10 +124,12 @@ impl LeanFamily {
     ];
 
     /// The family's chunk cap, a log: [`CHUNK_LOG`] for the rounds and heads,
-    /// [`MUX_CHUNK_LOG`] for the selects and the cap tables and reads.
+    /// [`B2L_ROUND_CHUNK_LOG`] for the BLAKE2b rounds, [`MUX_CHUNK_LOG`] for
+    /// the selects and the cap tables and reads.
     pub const fn chunk_log(self) -> u32 {
         match self {
-            LeanFamily::Rounds | LeanFamily::Heads => CHUNK_LOG,
+            LeanFamily::Rounds | LeanFamily::Heads | LeanFamily::B2lHeads => CHUNK_LOG,
+            LeanFamily::B2lRounds => B2L_ROUND_CHUNK_LOG,
             LeanFamily::Muxes | LeanFamily::Caps | LeanFamily::CapReads => MUX_CHUNK_LOG,
         }
     }
@@ -121,9 +152,32 @@ pub struct B3lShape {
     /// compressions, after the mux chunks, each cut as the mux's.
     pub caps: Vec<usize>,
     pub cap_reads: Vec<usize>,
+    /// The `B2L_ROUND` chunks, then the `B2L_HEAD` chunks (after the BLAKE3
+    /// heads, before the byte table). Fields only under a BLAKE2b hash: the
+    /// shape is archived, and the default build's bytes stay today's.
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    pub b2l_rounds: Vec<usize>,
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    pub b2l_heads: Vec<usize>,
 }
 
 impl B3lShape {
+    /// The `B2L_ROUND` chunks: none outside a BLAKE2b hash.
+    pub fn b2l_rounds(&self) -> &[usize] {
+        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        return &self.b2l_rounds;
+        #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+        &[]
+    }
+
+    /// The `B2L_HEAD` chunks: none outside a BLAKE2b hash.
+    pub fn b2l_heads(&self) -> &[usize] {
+        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        return &self.b2l_heads;
+        #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+        &[]
+    }
+
     /// Cut one lean family using the common format rule. Keep [`Self::of`] and [`Self::of_program`]
     /// on this path so proof shape and the actual fill agree.
     pub fn cut(family: LeanFamily, rows: usize) -> Vec<usize> {
@@ -134,7 +188,32 @@ impl B3lShape {
         lean::chunk_rows_tail(rows, family.chunk_log(), MIN_CHUNK_LOG, tail)
     }
 
+    /// One table of every family this build has.
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    fn one_of_each() -> Self {
+        Self {
+            rounds: vec![1],
+            heads: vec![1],
+            muxes: vec![1],
+            caps: vec![1],
+            cap_reads: vec![1],
+            #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+            b2l_rounds: vec![1],
+            #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+            b2l_heads: vec![1],
+            ..Self::default()
+        }
+    }
+
     /// The shape of `compressions` compressions and no one-output select.
+    // The B2L fields exist only under a BLAKE2b hash.
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
     pub fn of(compressions: usize) -> Self {
         if compressions == 0 {
             return Self::default();
@@ -145,6 +224,7 @@ impl B3lShape {
             muxes: Vec::new(),
             caps: Vec::new(),
             cap_reads: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -153,13 +233,23 @@ impl B3lShape {
     /// by [`Self::cut`].
     pub fn of_program(program: &LfmProgram) -> Self {
         let g = &program.groups;
-        Self::of_rows_with_tail(
+        let mut shape = Self::of_rows_with_tail(
             g.b3l.real_rows,
+            g.b2l.real_rows,
             g.mux.real_rows,
             g.cap.real_rows,
             g.cap_read.real_rows,
             program.greedy_lean_tail,
-        )
+            program.lean_tail,
+        );
+        #[cfg(feature = "parallel")]
+        if super::wlfm::canon_tiers::CANON_TIERS {
+            super::wlfm::canon_tiers::apply_lean(
+                &super::wlfm::ProgramRows::of(program),
+                &mut shape,
+            );
+        }
+        shape
     }
 
     /// A program's, from its `B3L_HEAD`, `LEAN_MUX`, `LEAN_CAP` and
@@ -167,28 +257,40 @@ impl B3lShape {
     /// each family cut by [`Self::cut`] and nothing else (a verifier
     /// deriving a level in pieces builds its shape here).
     pub fn of_rows(compressions: usize, muxes: usize, caps: usize, cap_reads: usize) -> Self {
-        Self::of_rows_at(compressions, muxes, caps, cap_reads, tail_log())
+        Self::of_rows_at(compressions, 0, muxes, caps, cap_reads, tail_log())
     }
 
     pub(super) fn of_rows_with_tail(
         compressions: usize,
+        b2l_compressions: usize,
         muxes: usize,
         caps: usize,
         cap_reads: usize,
         greedy: bool,
+        lean_tail: Option<u32>,
     ) -> Self {
-        let tail = if greedy { MIN_CHUNK_LOG } else { tail_log() };
-        Self::of_rows_at(compressions, muxes, caps, cap_reads, tail)
+        let tail = if greedy {
+            MIN_CHUNK_LOG
+        } else {
+            lean_tail.unwrap_or_else(tail_log)
+        };
+        Self::of_rows_at(compressions, b2l_compressions, muxes, caps, cap_reads, tail)
     }
 
     fn of_rows_at(
         compressions: usize,
+        b2l_compressions: usize,
         muxes: usize,
         caps: usize,
         cap_reads: usize,
         tail: u32,
     ) -> Self {
-        if compressions == 0 {
+        #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+        assert_eq!(
+            b2l_compressions, 0,
+            "BLAKE2b compressions in a build without a BLAKE2b hash"
+        );
+        if compressions == 0 && b2l_compressions == 0 {
             return Self::default();
         }
         Self {
@@ -197,11 +299,25 @@ impl B3lShape {
             muxes: Self::cut_at(LeanFamily::Muxes, muxes, tail),
             caps: Self::cut_at(LeanFamily::Caps, caps, tail),
             cap_reads: Self::cut_at(LeanFamily::CapReads, cap_reads, tail),
+            #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+            b2l_rounds: Self::cut_at(
+                LeanFamily::B2lRounds,
+                super::blake2b_lean::ROUNDS * b2l_compressions,
+                tail,
+            ),
+            #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+            b2l_heads: Self::cut_at(LeanFamily::B2lHeads, b2l_compressions, tail),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.heads.is_empty()
+        self.heads.is_empty() && self.b2l_heads().is_empty()
+    }
+
+    /// The `B2L_SPREAD` table, right after the byte table: whenever B2L rows
+    /// exist (the B2L rounds' only provider).
+    pub fn has_spread(&self) -> bool {
+        !self.b2l_heads().is_empty()
     }
 
     /// The tables this shape adds: the round chunks, the head chunks, the
@@ -212,7 +328,10 @@ impl B3lShape {
         } else {
             self.rounds.len()
                 + self.heads.len()
+                + self.b2l_rounds().len()
+                + self.b2l_heads().len()
                 + 1
+                + usize::from(self.has_spread())
                 + self.muxes.len()
                 + self.caps.len()
                 + self.cap_reads.len()
@@ -227,8 +346,14 @@ impl B3lShape {
         self.rounds
             .iter()
             .chain(&self.heads)
+            .chain(self.b2l_rounds())
+            .chain(self.b2l_heads())
             .map(|rows| rows.trailing_zeros() as u8)
             .chain([table::ROWS.trailing_zeros() as u8])
+            .chain(
+                self.has_spread()
+                    .then_some(super::blake2b_lean::spread::ROWS.trailing_zeros() as u8),
+            )
             .chain(
                 self.muxes
                     .iter()
@@ -247,7 +372,10 @@ impl B3lShape {
 pub struct B3lAirs {
     rounds: Vec<LfmAir<RoundConstraints>>,
     heads: Vec<LfmAir<HeadConstraints>>,
+    b2l_rounds: Vec<LfmAir<super::blake2b_lean::RoundConstraints>>,
+    b2l_heads: Vec<LfmAir<super::blake2b_lean::HeadConstraints>>,
     table: Option<LfmAir<EmptyConstraints>>,
+    spread: Option<LfmAir<EmptyConstraints>>,
     muxes: Vec<LfmAir<MuxConstraints>>,
     caps: Vec<LfmAir<CapConstraints>>,
     cap_reads: Vec<LfmAir<EmptyConstraints>>,
@@ -257,6 +385,39 @@ impl B3lAirs {
     pub fn new(shape: &B3lShape, options: &ProofOptions) -> Self {
         let (rounds, heads) = (RoundConstraints::default(), HeadConstraints::default());
         Self::with_constraints(shape, options, rounds, heads)
+    }
+
+    /// [`Self::new`] under [`super::wlfm::air_options`]. An added table's AIR depends on its kind
+    /// alone, never on the shape, so one of each kind is made once a process, its constraint
+    /// program captured, and cloned for each table (the clones share it).
+    pub(crate) fn of_level(shape: &B3lShape) -> Self {
+        // A test's mutant of the cap tables is its thread's alone, so never the process's.
+        #[cfg(test)]
+        if test_cap::get().is_some() {
+            return Self::new(shape, &super::wlfm::air_options());
+        }
+        static ONE: std::sync::OnceLock<B3lAirs> = std::sync::OnceLock::new();
+        let one = ONE.get_or_init(|| {
+            let airs = Self::new(&B3lShape::one_of_each(), &super::wlfm::air_options());
+            for air in airs.refs() {
+                let _ = air.constraint_program();
+            }
+            airs
+        });
+        fn of<T: Clone>(one: &[T], n: usize) -> Vec<T> {
+            (0..n).map(|_| one[0].clone()).collect()
+        }
+        Self {
+            rounds: of(&one.rounds, shape.rounds.len()),
+            heads: of(&one.heads, shape.heads.len()),
+            b2l_rounds: of(&one.b2l_rounds, shape.b2l_rounds().len()),
+            b2l_heads: of(&one.b2l_heads, shape.b2l_heads().len()),
+            table: one.table.clone().filter(|_| !shape.is_empty()),
+            spread: one.spread.clone().filter(|_| shape.has_spread()),
+            muxes: of(&one.muxes, shape.muxes.len()),
+            caps: of(&one.caps, shape.caps.len()),
+            cap_reads: of(&one.cap_reads, shape.cap_reads.len()),
+        }
     }
 
     /// [`Self::new`] with the round and head constraint sets given: a test's
@@ -299,6 +460,38 @@ impl B3lAirs {
                     )
                 })
                 .collect(),
+            b2l_rounds: shape
+                .b2l_rounds()
+                .iter()
+                .map(|_| {
+                    use super::blake2b_lean as b2;
+                    build_lfm_air(
+                        b2::round::NUM_COLUMNS,
+                        b2::round_interactions(),
+                        options,
+                        b2::RoundConstraints,
+                        B2L_ROUND_NAME,
+                        zero,
+                        b2::round::PREP_WIDTH,
+                    )
+                })
+                .collect(),
+            b2l_heads: shape
+                .b2l_heads()
+                .iter()
+                .map(|_| {
+                    use super::blake2b_lean as b2;
+                    build_lfm_air(
+                        b2::head::NUM_COLUMNS,
+                        b2::head_interactions(),
+                        options,
+                        b2::HeadConstraints::new(b2l_outlen()),
+                        B2L_HEAD_NAME,
+                        zero,
+                        b2::head::PREP_WIDTH,
+                    )
+                })
+                .collect(),
             table: (!shape.is_empty()).then(|| {
                 build_lfm_air(
                     table::NUM_COLUMNS,
@@ -308,6 +501,18 @@ impl B3lAirs {
                     TABLE_NAME,
                     zero,
                     table::PREP_WIDTH,
+                )
+            }),
+            spread: shape.has_spread().then(|| {
+                use super::blake2b_lean as b2;
+                build_lfm_air(
+                    b2::spread::NUM_COLUMNS,
+                    b2::spread_interactions(),
+                    options,
+                    EmptyConstraints,
+                    B2L_SPREAD_NAME,
+                    zero,
+                    b2::spread::PREP_WIDTH,
                 )
             }),
             muxes: shape
@@ -365,7 +570,12 @@ impl B3lAirs {
             Vec::with_capacity(self.rounds.len() + self.heads.len() + 1);
         v.extend(self.rounds.iter().map(|a| a as DynLfmAir<'_>));
         v.extend(self.heads.iter().map(|a| a as DynLfmAir<'_>));
+        v.extend(self.b2l_rounds.iter().map(|a| a as DynLfmAir<'_>));
+        v.extend(self.b2l_heads.iter().map(|a| a as DynLfmAir<'_>));
         if let Some(t) = &self.table {
+            v.push(t);
+        }
+        if let Some(t) = &self.spread {
             v.push(t);
         }
         v.extend(self.muxes.iter().map(|a| a as DynLfmAir<'_>));
@@ -386,6 +596,17 @@ impl B3lAirs {
                 traces.cap_reads.len(),
                 self.caps.len(),
                 self.cap_reads.len()
+            ));
+        }
+        if traces.b2l_rounds.len() != self.b2l_rounds.len()
+            || traces.b2l_heads.len() != self.b2l_heads.len()
+        {
+            return Err(format!(
+                "the lean traces are {} B2L round and {} B2L head chunks, the AIR set {} and {}",
+                traces.b2l_rounds.len(),
+                traces.b2l_heads.len(),
+                self.b2l_rounds.len(),
+                self.b2l_heads.len()
             ));
         }
         if traces.rounds.len() != self.rounds.len()
@@ -413,7 +634,18 @@ impl B3lAirs {
         for (air, t) in self.heads.iter().zip(traces.heads.iter_mut()) {
             v.push((air, t));
         }
+        for (air, t) in self.b2l_rounds.iter().zip(traces.b2l_rounds.iter_mut()) {
+            v.push((air, t));
+        }
+        for (air, t) in self.b2l_heads.iter().zip(traces.b2l_heads.iter_mut()) {
+            v.push((air, t));
+        }
         v.push((table_air, &mut traces.table));
+        match (&self.spread, traces.spread.as_mut()) {
+            (Some(air), Some(t)) => v.push((air, t)),
+            (None, None) => {}
+            _ => return Err("the lean traces and the AIR set disagree on B2L_SPREAD".into()),
+        }
         for (air, t) in self.muxes.iter().zip(traces.muxes.iter_mut()) {
             v.push((air, t));
         }
@@ -515,6 +747,137 @@ impl multilinear::records::TableRecords for B3lRoundRecords {
             });
         })?;
         Some(packed)
+    }
+}
+
+/// A `B2L_ROUND` chunk held as the compressions that reach into it: rows
+/// `[skip, skip + rows)` of the table they make, 12 rows a compression, rows
+/// past the last zero. The card fills its columns from them
+/// (`math_cuda::fill`, `fill_b2l_round`); a host reader gets the narrow fill
+/// of the same rows ([`b2l_fill_narrow`]'s).
+#[derive(Debug)]
+pub struct B2lRoundRecords {
+    /// The compressions `lo .. hi` of `ops` are this chunk's (every chunk
+    /// shares one list).
+    ops: std::sync::Arc<Vec<multilinear::records::B2lRoundOp>>,
+    lo: usize,
+    hi: usize,
+    skip: usize,
+    rows: usize,
+}
+
+impl B2lRoundRecords {
+    fn ops(&self) -> &[multilinear::records::B2lRoundOp] {
+        &self.ops[self.lo..self.hi]
+    }
+}
+
+impl multilinear::records::TableRecords for B2lRoundRecords {
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn cols(&self) -> usize {
+        super::blake2b_lean::round::NUM_COLUMNS
+    }
+
+    fn fill(&self) -> multilinear::records::RecordsFill<'_> {
+        multilinear::records::RecordsFill::B2lRound {
+            ops: self.ops(),
+            skip: self.skip,
+        }
+    }
+
+    fn host_fill(&self) -> Option<multilinear::narrow::NarrowColumns> {
+        use super::blake2b_lean as b2;
+        let ops = self.ops();
+        let rw = b2::round::NUM_COLUMNS;
+        let total = b2::ROUNDS * ops.len();
+        let (packed, _) = fill_narrow(self.rows, &b2l_round_widths(), |first, len, scratch, _| {
+            let lo = self.skip + first;
+            let hi = (lo + len).min(total);
+            let written = (hi.saturating_sub(lo) * rw).min(scratch.len());
+            scratch[written..].iter_mut().for_each(|v| *v = FE::zero());
+            if lo >= hi {
+                return;
+            }
+            let mut rows = zeroed_fe_vec(b2::ROUNDS * rw);
+            for (k, op) in ops
+                .iter()
+                .enumerate()
+                .take(hi.div_ceil(b2::ROUNDS))
+                .skip(lo / b2::ROUNDS)
+            {
+                b2::fill_op_rounds(&mut rows, op);
+                for (r, row) in rows.chunks(rw).enumerate() {
+                    let global = b2::ROUNDS * k + r;
+                    if (lo..hi).contains(&global) {
+                        let at = (global - lo) * rw;
+                        scratch[at..at + rw].copy_from_slice(row);
+                    }
+                }
+            }
+        })?;
+        Some(packed)
+    }
+}
+
+/// `B2L_SPREAD` held as every compression's round records: the card writes
+/// its preprocessed `K`, `S` and counts every round row's spread lookups into
+/// `M`, `M2` (`fill_b2l_spread_prep`, `fill_b2l_spread_count`); a host reader
+/// gets [`b2l_spread_table`]'s columns.
+#[derive(Debug)]
+pub struct B2lSpreadRecords {
+    ops: std::sync::Arc<Vec<multilinear::records::B2lRoundOp>>,
+}
+
+impl multilinear::records::TableRecords for B2lSpreadRecords {
+    fn rows(&self) -> usize {
+        super::blake2b_lean::spread::ROWS
+    }
+
+    fn cols(&self) -> usize {
+        super::blake2b_lean::spread::NUM_COLUMNS
+    }
+
+    fn fill(&self) -> multilinear::records::RecordsFill<'_> {
+        multilinear::records::RecordsFill::B2lSpread { ops: &self.ops }
+    }
+
+    fn host_fill(&self) -> Option<multilinear::narrow::NarrowColumns> {
+        use super::blake2b_lean as b2;
+        let hist = spread_hist(self.ops.len(), |k, h| b2::count_op_spread(&self.ops[k], h));
+        let words: Vec<u64> = b2::spread_rows(&hist).into_iter().flatten().collect();
+        multilinear::narrow::NarrowColumns::pack_row_major(&words, b2::spread::NUM_COLUMNS)
+    }
+}
+
+/// The spread counts of `n` compressions, `count(k, hist)` counting
+/// compression `k`'s, in parallel.
+fn spread_hist(
+    n: usize,
+    count: impl Fn(usize, &mut super::blake2b_lean::SpreadHist) + Sync,
+) -> super::blake2b_lean::SpreadHist {
+    use super::blake2b_lean as b2;
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        (0..n)
+            .into_par_iter()
+            .with_min_len(1 << 12)
+            .fold(b2::SpreadHist::default, |mut h, k| {
+                count(k, &mut h);
+                h
+            })
+            .reduce(b2::SpreadHist::default, |a, b| a.merge(&b))
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let mut h = b2::SpreadHist::default();
+        for k in 0..n {
+            count(k, &mut h);
+        }
+        h
     }
 }
 
@@ -689,7 +1052,13 @@ impl HeldTable {
 pub struct B3lTraces {
     pub rounds: Vec<HeldTable>,
     pub heads: Vec<HeldTable>,
+    /// The `B2L_ROUND` and `B2L_HEAD` chunks ([`add_b2l_traces`]): empty
+    /// outside a BLAKE2b hash.
+    pub b2l_rounds: Vec<HeldTable>,
+    pub b2l_heads: Vec<HeldTable>,
     pub table: HeldTable,
+    /// The `B2L_SPREAD` table ([`add_b2l_traces`]): whenever B2L rows exist.
+    pub spread: Option<HeldTable>,
     /// The `LEAN_MUX` chunks ([`build_mux_tables`]).
     pub muxes: Vec<HeldTable>,
     /// The `LEAN_CAP` and `LEAN_CAP_READ` chunks ([`build_cap_tables`]).
@@ -723,11 +1092,590 @@ pub(crate) fn round_prep(i: usize, n: usize) -> [u64; 3] {
     }
 }
 
+/// The digest length the B2L head's parameter block names: 40 bytes under
+/// BLAKE2b-320, else 32.
+pub(crate) fn b2l_outlen() -> usize {
+    if cfg!(feature = "blake2b-320") {
+        40
+    } else {
+        32
+    }
+}
+
+/// The `B2L_ROUND` rows' instruction columns at round-table row `i` of `n`
+/// compressions (`MU`, `TAG`, `RND`, the one-hot `E`), zero past the last
+/// round: a function of `(i, n)` alone, as [`round_prep`].
+pub(crate) fn b2l_round_prep(i: usize, n: usize) -> [u64; super::blake2b_lean::round::PREP_WIDTH] {
+    use super::blake2b_lean as b2;
+    if i < b2::ROUNDS * n {
+        b2::round_prep(l::tag_for_row(i / b2::ROUNDS), i % b2::ROUNDS)
+    } else {
+        [0; b2::round::PREP_WIDTH]
+    }
+}
+
+/// A linear form on a row's columns, compiled from a bus value.
+struct LinForm {
+    terms: Vec<(usize, FE)>,
+    constant: FE,
+}
+
+impl LinForm {
+    fn of(value: &stark::lookup::BusValue) -> Self {
+        use stark::lookup::{BusValue, LinearTerm};
+        let BusValue::Linear(terms) = value else {
+            panic!("a byte-table send's values are linear");
+        };
+        let mut form = LinForm {
+            terms: Vec::new(),
+            constant: FE::zero(),
+        };
+        for t in terms {
+            match *t {
+                LinearTerm::Column {
+                    coefficient,
+                    column,
+                } => form.terms.push((column, FE::from(coefficient))),
+                LinearTerm::ColumnUnsigned {
+                    coefficient,
+                    column,
+                } => form.terms.push((column, FE::from(coefficient))),
+                LinearTerm::Constant(c) => form.constant += FE::from(c),
+            }
+        }
+        form
+    }
+
+    #[inline]
+    fn eval(&self, row: &[FE]) -> FE {
+        self.terms
+            .iter()
+            .fold(self.constant, |acc, &(c, k)| acc + row[c] * k)
+    }
+}
+
+/// The `B3L_XOR` sends of a table's interactions (the B2L tables' byte-table
+/// lookups) compiled once: each send's multiplicity and its `(op, a, b)` as
+/// linear forms, so a row's count allocates nothing (`count_xor_sends`'s
+/// counts).
+pub(crate) struct XorSends(Vec<(stark::lookup::Multiplicity, [LinForm; 3])>);
+
+impl XorSends {
+    pub(crate) fn of(interactions: Vec<stark::lookup::BusInteraction>) -> Self {
+        XorSends(
+            xor_sends(interactions)
+                .into_iter()
+                .map(|i| {
+                    assert!(i.values.len() >= 3, "a byte-table send is (op, a, b, ...)");
+                    let vals = core::array::from_fn(|k| LinForm::of(&i.values[k]));
+                    (i.multiplicity, vals)
+                })
+                .collect(),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Every send's lookup of one filled `row` counted into `hist`.
+    pub(crate) fn count(&self, row: &[FE], hist: &mut TableHist) {
+        use math::field::traits::IsPrimeField;
+        for (mult, [op, a, b]) in &self.0 {
+            let m = GoldilocksField::canonical(mult.evaluate_with(|c| row[c]).value());
+            if m == 0 {
+                continue;
+            }
+            let at = |f: &LinForm| GoldilocksField::canonical(f.eval(row).value()) as usize;
+            let (op, a, b) = (at(op), at(a), at(b));
+            debug_assert!(a < 256 && b < 256, "a byte-table operand out of range");
+            hist.counts[op][a | (b << 8)] += m;
+        }
+    }
+}
+
+/// Count every `B3L_XOR` lookup `interactions` (the B2L tables' byte-table
+/// sends) make from one filled `row` into `hist`: the reference the compiled
+/// count ([`XorSends`]) is tested against.
+#[cfg(all(test, any(feature = "blake2b-256", feature = "blake2b-320")))]
+pub(crate) fn count_xor_sends(
+    interactions: &[stark::lookup::BusInteraction],
+    row: &[FE],
+    hist: &mut TableHist,
+) {
+    use math::field::traits::IsPrimeField;
+    for i in interactions {
+        let m = GoldilocksField::canonical(i.multiplicity.evaluate_with(|c| row[c]).value());
+        if m == 0 {
+            continue;
+        }
+        let vals: Vec<FE> = i
+            .values
+            .iter()
+            .flat_map(|v| v.combine_from(|c| row[c]))
+            .collect();
+        let at = |k: usize| GoldilocksField::canonical(vals[k].value()) as usize;
+        let (op, a, b) = (at(0), at(1), at(2));
+        debug_assert!(a < 256 && b < 256, "a byte-table operand out of range");
+        hist.counts[op][a | (b << 8)] += m;
+    }
+}
+
+/// The byte table's counts as a held table carries them.
+fn hist_of(table: &HeldTable) -> TableHist {
+    use math::field::traits::IsPrimeField;
+    let mut hist = TableHist::default();
+    for (op, counts) in hist.counts.iter_mut().enumerate() {
+        for (r, c) in table.column(table::M_XOR + op).into_iter().enumerate() {
+            counts[r] = GoldilocksField::canonical(c.value());
+        }
+    }
+    hist
+}
+
+/// Add a program's `B2L_ROUND` and `B2L_HEAD` chunks to its lean tables
+/// (`b3l`, `None` for a program with no BLAKE3 compression) from the
+/// executor's B2L records, their byte lookups counted into the byte table.
+/// The B2L tables are held as `hold` says: under the records hold in a cuda
+/// build, the round chunks and `B2L_SPREAD` as their round records, filled on
+/// the card ([`b2l_fill_records`]); otherwise a narrow hold (and the records
+/// hold without the card) fills every chunk block by block straight into its
+/// narrow columns ([`b2l_fill_narrow`]), falling back to the wide fill
+/// ([`b2l_fill_wide`]) if a value outgrows its column (never on an honest fill).
+pub fn add_b2l_traces(
+    b3l: Option<B3lTraces>,
+    program: &LfmProgram,
+    records: &[super::blake2b_lean::B2lValues],
+    hold: B3lHold,
+) -> Option<B3lTraces> {
+    let n = program.groups.b2l.real_rows;
+    assert_eq!(
+        records.len(),
+        n,
+        "one B2L_HEAD record a compression: the executor and the compiler disagree"
+    );
+    if n == 0 {
+        return b3l;
+    }
+    let t_all = std::time::Instant::now();
+    // The card's path (a cuda build under the records hold): the round chunks
+    // and the spread table held as their records, the heads narrow. A build
+    // without the card fills them narrow on the host.
+    let card = if hold == B3lHold::Records && cfg!(feature = "cuda") {
+        b2l_fill_records(program, records)
+    } else {
+        None
+    };
+    let (b2l_rounds, b2l_heads, hist, spread) = match card {
+        Some((rounds, heads, hist, spread)) => (rounds, heads, hist, Some(spread)),
+        None => {
+            let narrow = match hold {
+                B3lHold::Wide => None,
+                B3lHold::Narrow | B3lHold::Records => b2l_fill_narrow(program, records),
+            };
+            let (rounds, heads, hist) =
+                narrow.unwrap_or_else(|| b2l_fill_wide(program, records, hold));
+            (rounds, heads, hist, None)
+        }
+    };
+    let rounds_heads_s = t_all.elapsed().as_secs_f64();
+    let t_table = std::time::Instant::now();
+    let (mut traces, hist) = match b3l {
+        Some(t) => {
+            let merged = hist_of(&t.table).merge(&hist);
+            (t, merged)
+        }
+        None => (
+            B3lTraces {
+                rounds: Vec::new(),
+                heads: Vec::new(),
+                b2l_rounds: Vec::new(),
+                b2l_heads: Vec::new(),
+                spread: None,
+                table: HeldTable::Wide(Box::new(TraceTable::new_main(Vec::new(), 1, 1))),
+                muxes: Vec::new(),
+                caps: Vec::new(),
+                cap_reads: Vec::new(),
+            },
+            hist,
+        ),
+    };
+    let table = lean::table_trace(&hist);
+    traces.table = match hold {
+        B3lHold::Wide => HeldTable::Wide(Box::new(table)),
+        B3lHold::Narrow | B3lHold::Records => HeldTable::from_rows(
+            table.main_table.row_major_data().to_vec(),
+            table::NUM_COLUMNS,
+            hold,
+        ),
+    };
+    traces.b2l_rounds = b2l_rounds;
+    traces.b2l_heads = b2l_heads;
+    let table_s = t_table.elapsed().as_secs_f64();
+    let t_spread = std::time::Instant::now();
+    let card = spread.is_some();
+    traces.spread = Some(spread.unwrap_or_else(|| b2l_spread_table(program, records, hold)));
+    // `LAMBDA_VM_TRACE=b2lfill`: where a level's B2L fill goes.
+    if math::trace::on("b2lfill") {
+        eprintln!(
+            "B2L FILL: compressions {n} · round chunks {} · {} · rounds+heads {rounds_heads_s:.3} · \
+             byte table {table_s:.3} · spread {:.3} · total {:.3}",
+            traces.b2l_rounds.len(),
+            if card { "card records" } else { "host narrow" },
+            t_spread.elapsed().as_secs_f64(),
+            t_all.elapsed().as_secs_f64()
+        );
+    }
+    Some(traces)
+}
+
+/// [`add_b2l_traces`]' card path: the `B2L_ROUND` chunks and `B2L_SPREAD`
+/// held as the compressions' round records (one list every chunk shares), the
+/// head chunks filled narrow ([`b2l_heads_narrow`]) with the byte table's
+/// counts: the round rows send nothing to the byte table, so the counts are
+/// the narrow path's. `None` (the narrow path runs) if a round row ever did,
+/// or a head value outgrows its column.
+pub(crate) fn b2l_fill_records(
+    program: &LfmProgram,
+    records: &[super::blake2b_lean::B2lValues],
+) -> Option<(Vec<HeldTable>, Vec<HeldTable>, TableHist, HeldTable)> {
+    use super::blake2b_lean as b2;
+    use multilinear::records::{B2lRoundOp, Records};
+    use std::sync::Arc;
+    if !xor_sends(b2::round_interactions()).is_empty() {
+        return None;
+    }
+    let g = &program.groups.b2l;
+    let n = g.real_rows;
+    let shape = B3lShape::of_program(program);
+    let op_of = |k: usize| b2::round_op(&g.data[k * g.width..(k + 1) * g.width], &records[k]);
+    #[cfg(feature = "parallel")]
+    let ops: Vec<B2lRoundOp> = {
+        use rayon::prelude::*;
+        (0..n)
+            .into_par_iter()
+            .with_min_len(1 << 12)
+            .map(op_of)
+            .collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let ops: Vec<B2lRoundOp> = (0..n).map(op_of).collect();
+    let ops = Arc::new(ops);
+    let total = b2::ROUNDS * n;
+    let mut rounds = Vec::with_capacity(shape.b2l_rounds().len());
+    let mut start = 0usize;
+    for &size in shape.b2l_rounds() {
+        let end = (start + size).min(total);
+        let (lo, hi) = if start < end {
+            (start / b2::ROUNDS, end.div_ceil(b2::ROUNDS))
+        } else {
+            (n, n)
+        };
+        rounds.push(HeldTable::Records(Records(Arc::new(B2lRoundRecords {
+            ops: Arc::clone(&ops),
+            lo,
+            hi,
+            skip: start.saturating_sub(b2::ROUNDS * lo),
+            rows: size,
+        }))));
+        start += size;
+    }
+    let t_heads = std::time::Instant::now();
+    let (heads, hist) = b2l_heads_narrow(program, records)?;
+    if math::trace::on("b2lfill") {
+        eprintln!(
+            "B2L FILL records: heads {:.3}",
+            t_heads.elapsed().as_secs_f64()
+        );
+    }
+    let spread = HeldTable::Records(Records(Arc::new(B2lSpreadRecords { ops })));
+    Some((rounds, heads, hist, spread))
+}
+
+/// The `B3L_XOR` sends of `interactions` (the B2L tables' byte-table lookups).
+fn xor_sends(v: Vec<stark::lookup::BusInteraction>) -> Vec<stark::lookup::BusInteraction> {
+    v.into_iter()
+        .filter(|i| i.bus_id == lean::XOR_BUS)
+        .collect()
+}
+
+/// The B2L round and head chunks and their byte-table counts, every
+/// compression filled wide (all round rows at once), then cut into chunks
+/// held as `hold` says (records as narrow). The narrow fill's fallback.
+pub(crate) fn b2l_fill_wide(
+    program: &LfmProgram,
+    records: &[super::blake2b_lean::B2lValues],
+    hold: B3lHold,
+) -> (Vec<HeldTable>, Vec<HeldTable>, TableHist) {
+    use super::blake2b_lean as b2;
+    let g = &program.groups.b2l;
+    let n = g.real_rows;
+    let shape = B3lShape::of_program(program);
+    let (rw, hw) = (b2::round::NUM_COLUMNS, b2::head::NUM_COLUMNS);
+    let (round_sends, head_sends) = (
+        XorSends::of(b2::round_interactions()),
+        XorSends::of(b2::head_interactions()),
+    );
+    let mut rounds_all = zeroed_fe_vec(b2::ROUNDS * n * rw);
+    let mut heads_all = zeroed_fe_vec(n * hw);
+    let fill = |k: usize, rrows: &mut [FE], hrow: &mut [FE], h: &mut TableHist| {
+        let prep = &g.data[k * g.width..(k + 1) * g.width];
+        b2::fill_compression(hrow, rrows, prep, &records[k]);
+        if !round_sends.is_empty() {
+            for r in rrows.chunks(rw) {
+                round_sends.count(r, h);
+            }
+        }
+        head_sends.count(hrow, h);
+    };
+    #[cfg(feature = "parallel")]
+    let hist = {
+        use rayon::prelude::*;
+        rounds_all
+            .par_chunks_mut(b2::ROUNDS * rw)
+            .zip(heads_all.par_chunks_mut(hw))
+            .enumerate()
+            .fold(TableHist::default, |mut h, (k, (rrows, hrow))| {
+                fill(k, rrows, hrow, &mut h);
+                h
+            })
+            .reduce(TableHist::default, |a, b| a.merge(&b))
+    };
+    #[cfg(not(feature = "parallel"))]
+    let hist = {
+        let mut h = TableHist::default();
+        for (k, (rrows, hrow)) in rounds_all
+            .chunks_mut(b2::ROUNDS * rw)
+            .zip(heads_all.chunks_mut(hw))
+            .enumerate()
+        {
+            fill(k, rrows, hrow, &mut h);
+        }
+        h
+    };
+    let hold_b2 = if hold == B3lHold::Records {
+        B3lHold::Narrow
+    } else {
+        hold
+    };
+    let chunked = |all: &[FE], width: usize, real: usize, chunks: &[usize]| -> Vec<HeldTable> {
+        let mut start = 0usize;
+        chunks
+            .iter()
+            .map(|&rows| {
+                let c = chunk_of(all, width, real, start, rows);
+                start += rows;
+                HeldTable::from_rows(c.data, width, hold_b2)
+            })
+            .collect()
+    };
+    let b2l_rounds = chunked(&rounds_all, rw, b2::ROUNDS * n, shape.b2l_rounds());
+    drop(rounds_all);
+    let b2l_heads = chunked(&heads_all, hw, n, shape.b2l_heads());
+    (b2l_rounds, b2l_heads, hist)
+}
+
+/// The bytes each `B2L_ROUND` column's values need: the tag, the halves and
+/// the `S16`/`S15`/`S12` plane pieces four, the `S8` pieces two, the rest one
+/// (the `S4` pieces, `ZX`'s top bits, carries, `MU`, `RND`, the one-hot `E`).
+fn b2l_round_widths() -> Vec<u8> {
+    use super::blake2b_lean::round as r;
+    let mut w = vec![1u8; r::NUM_COLUMNS];
+    w[r::TAG] = 4;
+    // The incoming halves and planes and the message: `AI..G0`.
+    for c in w.iter_mut().take(r::G0).skip(r::AI) {
+        *c = 4;
+    }
+    for g in 0..8 {
+        let base = r::g_base(g);
+        for c in w.iter_mut().skip(base).take(20) {
+            *c = 4; // A1, C1, A2, C2, D1X
+        }
+        for h in 0..2 {
+            w[base + r::B1X + 4 * h] = 4;
+            w[base + r::B1X + 4 * h + 1] = 4;
+        }
+        for c in w.iter_mut().skip(base + r::D2X).take(8) {
+            *c = 2;
+        }
+        for c in w.iter_mut().skip(base + r::ZX).take(4) {
+            *c = 4;
+        }
+    }
+    w
+}
+
+/// The bytes each `B2L_HEAD` column's values need: addresses and the
+/// canonicity inverses eight, the tag, `v12`'s halves, the read counts and
+/// the counter transition four, everything else one (bytes, flags, the
+/// counter carry).
+fn b2l_head_widths() -> Vec<u8> {
+    use super::blake2b_lean::head as h;
+    let mut w = vec![1u8; h::NUM_COLUMNS];
+    w[h::TAG] = 4;
+    w[h::V12] = 4;
+    w[h::V12 + 1] = 4;
+    // `HADDR`, `MADDR`, `OADDR`: sixteen addresses.
+    for c in w.iter_mut().take(h::OCNT).skip(h::HADDR) {
+        *c = 8;
+    }
+    for c in w.iter_mut().skip(h::OCNT).take(4) {
+        *c = 4;
+    }
+    w[h::TADDR] = 8;
+    w[h::TCNT] = 4;
+    for j in 0..2 {
+        w[h::RADDR + j] = 8;
+        w[h::RCNT + j] = 4;
+    }
+    for c in w.iter_mut().skip(h::CG).take(16) {
+        *c = 8;
+    }
+    w[h::CADDR] = 8;
+    w[h::DT] = 4;
+    w
+}
+
+/// The B2L round and head chunks filled block by block straight into their
+/// narrow columns ([`fill_narrow`]), blocks in parallel, with their
+/// byte-table counts: no wide copy of the table is ever held. A round block
+/// fills each compression that reaches into it and keeps (and counts) its
+/// rows there; a head block computes each compression's final state natively.
+/// `None` when a value does not fit its column's width.
+pub(crate) fn b2l_fill_narrow(
+    program: &LfmProgram,
+    records: &[super::blake2b_lean::B2lValues],
+) -> Option<(Vec<HeldTable>, Vec<HeldTable>, TableHist)> {
+    use super::blake2b_lean as b2;
+    let g = &program.groups.b2l;
+    let n = g.real_rows;
+    let shape = B3lShape::of_program(program);
+    let rw = b2::round::NUM_COLUMNS;
+    let round_sends = XorSends::of(b2::round_interactions());
+    let prep = |k: usize| &g.data[k * g.width..(k + 1) * g.width];
+    let total = b2::ROUNDS * n;
+    let mut hist = TableHist::default();
+    let widths = b2l_round_widths();
+    let mut rounds = Vec::with_capacity(shape.b2l_rounds().len());
+    let mut start = 0usize;
+    for &size in shape.b2l_rounds() {
+        let chunk_start = start;
+        let (packed, part) = fill_narrow(size, &widths, |first, len, scratch, hists| {
+            let lo = chunk_start + first;
+            let hi = (lo + len).min(total);
+            let written = (hi.saturating_sub(lo) * rw).min(scratch.len());
+            scratch[written..].iter_mut().for_each(|v| *v = FE::zero());
+            if lo >= hi {
+                return;
+            }
+            let mut rows = zeroed_fe_vec(b2::ROUNDS * rw);
+            let (k_lo, k_hi) = (lo / b2::ROUNDS, hi.div_ceil(b2::ROUNDS));
+            for (k, record) in records.iter().enumerate().take(k_hi).skip(k_lo) {
+                b2::fill_compression_rounds(&mut rows, prep(k), record);
+                for (r, row) in rows.chunks(rw).enumerate() {
+                    let global = b2::ROUNDS * k + r;
+                    if (lo..hi).contains(&global) {
+                        round_sends.count(row, &mut hists.counted);
+                        let at = (global - lo) * rw;
+                        scratch[at..at + rw].copy_from_slice(row);
+                    }
+                }
+            }
+        })?;
+        hist = hist.merge(&part);
+        rounds.push(HeldTable::Narrow(packed));
+        start += size;
+    }
+    let t_heads = std::time::Instant::now();
+    let (heads, part) = b2l_heads_narrow(program, records)?;
+    if math::trace::on("b2lfill") {
+        eprintln!(
+            "B2L FILL narrow: heads {:.3}",
+            t_heads.elapsed().as_secs_f64()
+        );
+    }
+    Some((rounds, heads, hist.merge(&part)))
+}
+
+/// The B2L head chunks filled block by block straight into their narrow
+/// columns, blocks in parallel, each compression's final state computed
+/// natively, with their byte-table counts. `None` when a value does not fit
+/// its column's width.
+fn b2l_heads_narrow(
+    program: &LfmProgram,
+    records: &[super::blake2b_lean::B2lValues],
+) -> Option<(Vec<HeldTable>, TableHist)> {
+    use super::blake2b_lean as b2;
+    let g = &program.groups.b2l;
+    let n = g.real_rows;
+    let shape = B3lShape::of_program(program);
+    let hw = b2::head::NUM_COLUMNS;
+    let head_sends = XorSends::of(b2::head_interactions());
+    let prep = |k: usize| &g.data[k * g.width..(k + 1) * g.width];
+    let mut hist = TableHist::default();
+    let widths = b2l_head_widths();
+    let mut heads = Vec::with_capacity(shape.b2l_heads().len());
+    let mut start = 0usize;
+    for &size in shape.b2l_heads() {
+        let chunk_start = start;
+        let (packed, part) = fill_narrow_turns(
+            size,
+            &widths,
+            HEAD_BLOCKS_PER_TURN,
+            |first, len, scratch, hists| {
+                let lo = chunk_start + first;
+                let hi = (lo + len).min(n);
+                // Every row zeroed before its fill (a head fill leaves one of
+                // `CZ`/`CG` unwritten a felt), the padding rows too.
+                scratch.iter_mut().for_each(|v| *v = FE::zero());
+                for k in lo..hi {
+                    let row = &mut scratch[(k - lo) * hw..(k - lo + 1) * hw];
+                    b2::fill_compression_head_uninverted(row, prep(k), &records[k]);
+                }
+                lean::invert_head_witnesses(scratch, hw, b2::head::CG, 16);
+                for row in scratch[..hi.saturating_sub(lo) * hw].chunks_exact(hw) {
+                    head_sends.count(row, &mut hists.counted);
+                }
+            },
+        )?;
+        hist = hist.merge(&part);
+        heads.push(HeldTable::Narrow(packed));
+        start += size;
+    }
+    Some((heads, hist))
+}
+
+/// The `B2L_SPREAD` table of a program's B2L rounds: every round's spread
+/// lookups counted (each compression's rounds refilled natively, in
+/// parallel), held as `hold` says (records as narrow).
+pub(crate) fn b2l_spread_table(
+    program: &LfmProgram,
+    records: &[super::blake2b_lean::B2lValues],
+    hold: B3lHold,
+) -> HeldTable {
+    use super::blake2b_lean as b2;
+    let g = &program.groups.b2l;
+    let hist = spread_hist(records.len(), |k, h| {
+        b2::count_compression_spread(&g.data[k * g.width..(k + 1) * g.width], &records[k], h);
+    });
+    let data: Vec<FE> = b2::spread_rows(&hist)
+        .iter()
+        .flat_map(|r| r.map(FE::from))
+        .collect();
+    let hold = if hold == B3lHold::Records {
+        B3lHold::Narrow
+    } else {
+        hold
+    };
+    HeldTable::from_rows(data, b2::spread::NUM_COLUMNS, hold)
+}
+
 /// Rows `[start, start + rows)` of a row-major `width`-wide matrix whose
 /// first `real` rows are `data`'s, the rest zero.
 fn chunk_of(data: &[FE], width: usize, real: usize, start: usize, rows: usize) -> ColumnGroup {
     let end = (start + rows).min(real.max(start));
-    let mut out = data[start * width..end * width].to_vec();
+    let from = start.min(real);
+    let mut out = data[from * width..end.min(real).max(from) * width].to_vec();
     out.resize(rows * width, FE::zero());
     ColumnGroup {
         width,
@@ -767,6 +1715,31 @@ pub fn b3l_prep_groups(program: &LfmProgram) -> Vec<ColumnGroup> {
         out.push(chunk_of(&g.data, g.width, g.real_rows, start, rows));
         start += rows;
     }
+    let n2 = program.groups.b2l.real_rows;
+    let mut start = 0usize;
+    for &rows in shape.b2l_rounds() {
+        let width = super::blake2b_lean::round::PREP_WIDTH;
+        let mut data = Vec::with_capacity(rows * width);
+        for i in start..start + rows {
+            data.extend(b2l_round_prep(i, n2).map(FE::from));
+        }
+        let real = (super::blake2b_lean::ROUNDS * n2)
+            .saturating_sub(start)
+            .min(rows);
+        out.push(ColumnGroup {
+            width,
+            real_rows: real,
+            padded_rows: rows,
+            data,
+        });
+        start += rows;
+    }
+    let g = &program.groups.b2l;
+    let mut start = 0usize;
+    for &rows in shape.b2l_heads() {
+        out.push(chunk_of(&g.data, g.width, g.real_rows, start, rows));
+        start += rows;
+    }
     let cols = lean::table_prep_columns();
     let mut data = Vec::with_capacity(table::ROWS * table::PREP_WIDTH);
     for r in 0..table::ROWS {
@@ -778,6 +1751,15 @@ pub fn b3l_prep_groups(program: &LfmProgram) -> Vec<ColumnGroup> {
         padded_rows: table::ROWS,
         data,
     });
+    if shape.has_spread() {
+        use super::blake2b_lean::spread;
+        out.push(ColumnGroup {
+            width: spread::PREP_WIDTH,
+            real_rows: spread::ROWS,
+            padded_rows: spread::ROWS,
+            data: super::blake2b_lean::spread_prep_data(),
+        });
+    }
     for (g, chunks) in [
         (&program.groups.mux, &shape.muxes),
         (&program.groups.cap, &shape.caps),
@@ -795,6 +1777,15 @@ pub fn b3l_prep_groups(program: &LfmProgram) -> Vec<ColumnGroup> {
 /// The cap tables' constraint set and whether their node read is dropped:
 /// today's, or a test's mutant.
 fn cap_mutant() -> (CapConstraints, bool) {
+    #[cfg(test)]
+    if let Some(m) = test_cap::get() {
+        return (
+            CapConstraints {
+                drop_real_gate: m.drop_real_gate,
+            },
+            m.drop_node_read,
+        );
+    }
     (CapConstraints::default(), false)
 }
 
@@ -1047,7 +2038,9 @@ pub fn build_b3l_traces_held(
     let mut heads = Vec::with_capacity(shape.heads.len());
     let mut start = 0usize;
     for &size in &shape.heads {
-        let end = (start + size).min(n);
+        // A chunk wholly past the last compression (a padded tier, design B change U) holds
+        // padding rows only: no live row, never an underflow.
+        let end = (start + size).min(n).max(start);
         let mut data = zeroed_fe_vec(size * head::NUM_COLUMNS);
         let fill = |k: usize, hrow: &mut [FE], hist: &mut TableHist| {
             let (prep, block_len, flags) = consts(k);
@@ -1090,6 +2083,9 @@ pub fn build_b3l_traces_held(
     Some(B3lTraces {
         rounds,
         heads,
+        b2l_rounds: Vec::new(),
+        b2l_heads: Vec::new(),
+        spread: None,
         table,
         muxes: Vec::new(),
         caps: Vec::new(),
@@ -1109,6 +2105,11 @@ const WRITE_TILE: usize = 8;
 /// so a turn must be many compressions long.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 const BLOCKS_PER_WORKER_TURN: usize = 32;
+
+/// [`BLOCKS_PER_WORKER_TURN`] for narrow head chunks: a head row is one
+/// compression, so 32 blocks a turn left a 2^18-row chunk 16 turns, the fill
+/// on 16 of the pool's threads past the level's execution.
+const HEAD_BLOCKS_PER_TURN: usize = 4;
 
 /// The fewest compressions the records path counts in one turn, for the same
 /// reason.
@@ -1164,6 +2165,21 @@ fn head_widths() -> Vec<u8> {
 fn fill_narrow<Fill>(
     rows: usize,
     widths: &[u8],
+    fill: Fill,
+) -> Option<(multilinear::narrow::NarrowColumns, TableHist)>
+where
+    Fill: Fn(usize, usize, &mut [FE], &mut FillHists) + Sync,
+{
+    fill_narrow_turns(rows, widths, BLOCKS_PER_WORKER_TURN, fill)
+}
+
+/// [`fill_narrow`] with `turn` blocks the fewest a worker fills in one turn.
+/// The columns are written by row and the counts summed, so any `turn` gives
+/// the same columns and counts.
+fn fill_narrow_turns<Fill>(
+    rows: usize,
+    widths: &[u8],
+    #[cfg_attr(not(feature = "parallel"), allow(unused_variables))] turn: usize,
     fill: Fill,
 ) -> Option<(multilinear::narrow::NarrowColumns, TableHist)>
 where
@@ -1255,7 +2271,7 @@ where
         by_block
             .into_par_iter()
             .enumerate()
-            .with_min_len(BLOCKS_PER_WORKER_TURN)
+            .with_min_len(turn)
             .try_fold(fresh, one)
             .map(|state| state.map(|(hists, _)| hists.counted))
             .try_reduce(TableHist::default, |a, b| Some(a.merge(&b)))?
@@ -1341,6 +2357,9 @@ fn fill_narrow_direct<'p>(
     Some(B3lTraces {
         rounds,
         heads,
+        b2l_rounds: Vec::new(),
+        b2l_heads: Vec::new(),
+        spread: None,
         table,
         muxes: Vec::new(),
         caps: Vec::new(),
@@ -1430,26 +2449,31 @@ fn fill_heads_narrow<'p>(
     let mut start = 0usize;
     for &size in &shape.heads {
         let chunk_start = start;
-        let (packed, part) = fill_narrow(size, &widths, |first, len, scratch, hists| {
-            let lo = chunk_start + first;
-            let hi = (lo + len).min(n);
-            // The scratch is the worker's last block's: every row zeroed
-            // before its fill, the padding rows past the last compression too.
-            scratch.iter_mut().for_each(|v| *v = FE::zero());
-            for (k, record) in records.iter().enumerate().take(hi).skip(lo) {
-                let (prep, block_len, flags) = consts(k);
-                let fs = lean::final_state(record, block_len, flags);
-                let at = (k - lo) * width;
-                lean::fill_head_uninverted(
-                    &mut scratch[at..at + width],
-                    prep,
-                    record,
-                    &fs,
-                    &mut hists.counted,
-                );
-            }
-            lean::invert_heads(scratch);
-        })?;
+        let (packed, part) = fill_narrow_turns(
+            size,
+            &widths,
+            HEAD_BLOCKS_PER_TURN,
+            |first, len, scratch, hists| {
+                let lo = chunk_start + first;
+                let hi = (lo + len).min(n);
+                // The scratch is the worker's last block's: every row zeroed
+                // before its fill, the padding rows past the last compression too.
+                scratch.iter_mut().for_each(|v| *v = FE::zero());
+                for (k, record) in records.iter().enumerate().take(hi).skip(lo) {
+                    let (prep, block_len, flags) = consts(k);
+                    let fs = lean::final_state(record, block_len, flags);
+                    let at = (k - lo) * width;
+                    lean::fill_head_uninverted(
+                        &mut scratch[at..at + width],
+                        prep,
+                        record,
+                        &fs,
+                        &mut hists.counted,
+                    );
+                }
+                lean::invert_heads(scratch);
+            },
+        )?;
         hist = hist.merge(&part);
         heads.push(HeldTable::Narrow(packed));
         start += size;
@@ -1538,6 +2562,9 @@ fn fill_records<'p>(
     Some(B3lTraces {
         rounds,
         heads,
+        b2l_rounds: Vec::new(),
+        b2l_heads: Vec::new(),
+        spread: None,
         table: byte_table(&hist),
         muxes: Vec::new(),
         caps: Vec::new(),
@@ -1726,6 +2753,9 @@ pub fn build_b3l_traces_prefilled(
     Some(B3lTraces {
         rounds,
         heads,
+        b2l_rounds: Vec::new(),
+        b2l_heads: Vec::new(),
+        spread: None,
         table: byte_table(&hist),
         muxes: Vec::new(),
         caps: Vec::new(),
@@ -1787,5 +2817,39 @@ pub(crate) mod test_hold {
 
     pub(super) fn get() -> Option<B3lHold> {
         HOLD.with(Cell::get)
+    }
+}
+
+/// A TEST-ONLY mutant of the cap tables (their padding gate, or their node
+/// read, dropped), per thread, restored when the guard drops; it reaches
+/// prover and verifier alike.
+#[cfg(test)]
+pub(crate) mod test_cap {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct CapMutant {
+        pub(crate) drop_real_gate: bool,
+        pub(crate) drop_node_read: bool,
+    }
+
+    thread_local! {
+        static CAP: Cell<Option<CapMutant>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct Override(Option<CapMutant>);
+
+    impl Drop for Override {
+        fn drop(&mut self) {
+            CAP.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(crate) fn set(mutant: CapMutant) -> Override {
+        Override(CAP.with(|c| c.replace(Some(mutant))))
+    }
+
+    pub(super) fn get() -> Option<CapMutant> {
+        CAP.with(Cell::get)
     }
 }

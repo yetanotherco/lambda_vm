@@ -39,8 +39,11 @@ fn lane_words(b: &mut LfmBuilder, block: &[u8; 64]) -> [Cell; 4] {
 /// every digest published. `flags_last` is the parent's flags: a forged twin
 /// changes it and keeps every table's height.
 pub(super) fn program(flags_last: u8) -> LfmProgram {
+    program_in(LfmBuilder::new(), flags_last)
+}
+
+fn program_in(mut b: LfmBuilder, flags_last: u8) -> LfmProgram {
     use crypto::hash::blake3::chain::{block_flags, block_len_of, num_blocks};
-    let mut b = LfmBuilder::new();
     // 1. Blake3Std over 150 bytes: three blocks, the last partial.
     let msg: Vec<u8> = (0..150u32).map(|i| (i * 7 + 3) as u8).collect();
     let n = num_blocks(msg.len());
@@ -104,10 +107,19 @@ pub(super) fn honest() -> LfmProgram {
     program(crypto::hash::blake3::chain::FLAGS_ONE_BLOCK as u8)
 }
 
+/// [`honest`] with address 0 kept as the sink, as a level bound to a statement needs it.
+pub(super) fn honest_with_the_sink() -> LfmProgram {
+    program_in(
+        LfmBuilder::new().with_witness_mult(),
+        crypto::hash::blake3::chain::FLAGS_ONE_BLOCK as u8,
+    )
+}
+
 /// The head's instruction group in the trace is the program's, column for
 /// column, and the round rows carry `(1, k + 1, r)`.
 #[test]
 fn the_lean_prefixes_are_the_programs() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = honest();
     let mut filled = execute_and_fill(&program, &[], HASHER).expect("executes");
     let t = filled.b3l_mut().expect("lean tables");
@@ -136,6 +148,7 @@ fn the_lean_prefixes_are_the_programs() {
 /// chunks and blocks, with lane and felt blocks, IV and chained rows.
 #[test]
 fn the_direct_narrow_fill_is_the_wide_fill() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::{B3lHold, build_b3l_traces_held};
     // 700 compressions: 4,900 round rows, two round chunks under the tail
     // rule (2^12, then the 804 left folded into 2^10).
@@ -226,6 +239,7 @@ fn the_direct_narrow_fill_is_the_wide_fill() {
 /// shapes `of` and `of_program` are its chunks, family by family.
 #[test]
 fn every_lean_family_is_cut_by_the_one_function() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::{CHUNK_LOG, LeanFamily, MIN_CHUNK_LOG, MUX_CHUNK_LOG, TAIL_LOG};
     use super::blake3_lean::chunk_rows_tail;
     for family in LeanFamily::ALL {

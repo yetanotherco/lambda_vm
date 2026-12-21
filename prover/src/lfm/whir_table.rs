@@ -28,6 +28,7 @@ use super::whir_transcript::{SpongeEntry, SpongeSchedule};
 ///
 /// If exemptions exceed the number of rows, matching the host's shape refusal.
 pub fn emit_selector(b: &mut LfmBuilder, selector: Selector, point: &[Ext]) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_selector");
     let num_vars = point.len();
     let size = 1usize << num_vars;
     assert!(
@@ -177,6 +178,89 @@ impl TableShape<'_> {
     }
 }
 
+/// The table as the value-blind argue reads it ([`kc_body::argue::TableIn`]): its DAG mapped as it
+/// is read (the pool resolves its constants), its roots, its public selectors' exempt tails and its
+/// factor list.
+impl kc_body::argue::TableIn<FEE> for TableShape<'_> {
+    fn num_vars(&self) -> usize {
+        self.num_vars
+    }
+    fn num_columns(&self) -> usize {
+        self.num_columns
+    }
+    fn steps(&self) -> impl ExactSizeIterator<Item = kc_body::air::Step<FEE>> {
+        self.ir
+            .steps_as_ops()
+            .into_iter()
+            .map(|op| super::whir_program::step_in(&op))
+    }
+    fn roots(&self) -> impl ExactSizeIterator<Item = (u32, Option<usize>)> {
+        self.ir
+            .root_steps()
+            .iter()
+            .copied()
+            .zip(self.ir.selector_of_root().iter().copied())
+            .take(self.ir.num_roots())
+    }
+    fn selectors(&self) -> impl ExactSizeIterator<Item = usize> {
+        self.ir
+            .public_selectors()
+            .iter()
+            .map(|selector| selector.end_exemptions)
+    }
+    fn kinds(&self) -> impl ExactSizeIterator<Item = Option<kc_body::argue::Source>> + Clone {
+        self.kinds.iter().map(|kind| {
+            kind.source().map(|s| kc_body::argue::Source {
+                column: s.column,
+                offset: s.offset,
+            })
+        })
+    }
+}
+
+/// A K / C group's table as its body reads it: the table's [`kc_body::argue::TableIn`] with each
+/// DAG constant as its row says (`rows`, one per constant in step order, decided before the body
+/// over a closed pool: [`super::whir_block::KcRows`]); with no rows, as the table reads (the pool
+/// resolves each constant).
+pub(crate) struct KcTable<'s, 'a> {
+    pub(crate) shape: &'s TableShape<'a>,
+    pub(crate) rows: Option<&'s [Option<u64>]>,
+}
+
+impl kc_body::argue::TableIn<FEE> for KcTable<'_, '_> {
+    fn num_vars(&self) -> usize {
+        self.shape.num_vars
+    }
+    fn num_columns(&self) -> usize {
+        self.shape.num_columns
+    }
+    fn steps(&self) -> impl ExactSizeIterator<Item = kc_body::air::Step<FEE>> {
+        let rows = self.rows;
+        let mut at = 0usize;
+        self.shape
+            .ir
+            .steps_as_ops()
+            .into_iter()
+            .map(move |op| match (&op, rows) {
+                (multilinear::program::Op::Fixed(value), Some(rows)) => {
+                    let row = rows[at];
+                    at += 1;
+                    kc_body::air::Step::Fixed(super::whir_block::decided(row, *value))
+                }
+                _ => super::whir_program::step_in(&op),
+            })
+    }
+    fn roots(&self) -> impl ExactSizeIterator<Item = (u32, Option<usize>)> {
+        kc_body::argue::TableIn::<FEE>::roots(self.shape)
+    }
+    fn selectors(&self) -> impl ExactSizeIterator<Item = usize> {
+        kc_body::argue::TableIn::<FEE>::selectors(self.shape)
+    }
+    fn kinds(&self) -> impl ExactSizeIterator<Item = Option<kc_body::argue::Source>> + Clone {
+        kc_body::argue::TableIn::<FEE>::kinds(self.shape)
+    }
+}
+
 /// What a table's verify leaves for the caller.
 pub struct TableVerdictWires {
     /// The table's share of the bus, for the caller to sum.
@@ -247,12 +331,8 @@ pub(crate) fn newton_constants(degree: usize) -> Vec<FEE> {
         let inv = FE::from((j + 1) as u64)
             .inv()
             .expect("j + 1 is a small nonzero Goldilocks element");
-        values.push(FEE::new([inv, FE::zero(), FE::zero()]));
-        values.push(FEE::new([
-            FE::zero() - FE::from(j as u64) * inv,
-            FE::zero(),
-            FE::zero(),
-        ]));
+        values.push(inv.to_extension());
+        values.push((FE::zero() - FE::from(j as u64) * inv).to_extension());
     }
     values
 }

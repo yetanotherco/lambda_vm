@@ -191,7 +191,9 @@ fn the_chain_steps_are_on_by_default() {
 /// which the selects' part refuses).
 #[test]
 fn a_failing_part_fails_the_fill_at_once_as_in_series() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = program(true);
+    super::wlfm::canon_tiers::publish_natural(&program);
     let words = arena();
     let message = |at_once: bool| -> String {
         let mut exec = execute(&program, std::slice::from_ref(&words)).expect("executes");
@@ -304,6 +306,7 @@ fn the_tiled_columns_are_the_columns() {
 /// several chunks, under both families.
 #[test]
 fn a_tiled_prepare_is_the_prepare() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::wlfm::{StackPlace, WlfmLevers, WlfmRate, prepare_wlfm_tiled};
     let _chunks = test_format::set_chunk_log(2);
     {
@@ -345,6 +348,7 @@ fn a_tiled_prepare_is_the_prepare() {
 /// the prover's program.
 #[test]
 fn every_column_build_is_the_verifiers() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::last_level::LastLevel;
     use super::wlfm::{ColumnBuild, StackPlace, WlfmLevers, WlfmRate, prepare_wlfm_built};
     let _chunks = test_format::set_chunk_log(2);
@@ -449,6 +453,7 @@ fn the_tiled_columns_on_the_pool_are_the_tiled_columns() {
 /// note says which.
 #[test]
 fn a_prepare_watching_the_base_is_the_prepare() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::wlfm::{
         StackPlace, WlfmLevers, WlfmRate, prepare_wlfm_tiled, take_whole_pool_note, watch_base,
     };
@@ -511,6 +516,7 @@ fn a_prepare_watching_the_base_is_the_prepare() {
 /// stack, under both families, and the knob's words.
 #[test]
 fn the_packs_at_once_are_the_packs_in_turn() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::levels::{PACKS_BESIDE_ENV, packs_beside, prepare_level_packs};
     use super::wlfm::set_narrow_commit_for_test;
     struct Restore;
@@ -580,9 +586,11 @@ fn pieces_in(order: &[usize]) -> std::sync::mpsc::Receiver<(usize, Vec<LfmWord>)
 /// channel closed.
 #[test]
 fn a_failing_prepare_fails_level_2_beside_without_hanging() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::levels::{StreamOpts, prepare_and_stream, prepare_level};
 
     let program = program(true);
+    super::wlfm::canon_tiers::publish_natural(&program);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     // A round form no chain takes: the preparation refuses it.
     let err = prepare_and_stream(
@@ -654,4 +662,223 @@ fn in_order_waves_tap_every_compression_once() {
         assert_eq!(rows.len(), n, "{order:?}: none twice");
         assert_eq!(level, in_order, "{order:?}: the level-order waves' taps");
     }
+}
+
+/// ★ Route 2's keyed per-family cuts ([`super::wlfm::ChipCuts`], S2): a level whose levers cut one
+/// chip (the base ALU) below the build's cut lays that chip out in several tables and every other
+/// chip as before; it proves and verifies natively, and its parent's leg executes over its proof
+/// (the parent reads the cut from the child's artifacts). The cut is a verifier constant: the
+/// uncut levers' artifacts (another shape, another identity) refuse the keyed proof, and the keyed
+/// artifacts refuse the uncut proof. Production's levels take theirs from
+/// [`super::levels::level_cuts`]: level 1 the base ALU at 2^20, level 2 the extension ALU at 2^19.
+/// A program's lean tail ([`LfmProgram::lean_tail`], route 2's level 1 at 2^16) cuts its lean
+/// tables at both sides: a tailed fixture level proves and verifies natively, its identity differs,
+/// and the untailed artifacts refuse its proof (and the tailed ones the untailed proof). The
+/// fixture's lean families are short, so the tail that moves them is the largest below the format's
+/// that changes the shape; [`super::b3l_tables::ROUTE2_L1_TAIL_LOG`] against the format's on rows
+/// in [2^12, 2^16) is the unit check after it.
+#[test]
+fn a_lean_tail_proves_verifies_and_binds_the_shape() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
+    use super::b3l_tables::{B3lShape, MIN_CHUNK_LOG, ROUTE2_L1_TAIL_LOG, TAIL_LOG};
+    use super::wlfm::{WlfmLevers, WlfmRate, build_wlfm_under, prove_wlfm, verify_wlfm};
+    let _fast = test_format::set(Some(2));
+    let fixture = |t: Option<u32>| super::b3l_wlfm_tests::honest().with_lean_tail(t);
+    let plain_program = fixture(None);
+    let shape_at = |t: Option<u32>| B3lShape::of_program(&fixture(t));
+    let tail = (MIN_CHUNK_LOG + 1..=ROUTE2_L1_TAIL_LOG)
+        .rev()
+        .find(|&t| shape_at(Some(t)) != shape_at(None))
+        .expect("some tail moves the fixture's lean shape");
+    let tailed_program = fixture(Some(tail));
+    let build = |p: &LfmProgram| {
+        build_wlfm_under(p, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT, true)
+            .expect("the lean fixture builds")
+    };
+    let (plain, tailed) = (build(&plain_program), build(&tailed_program));
+    println!(
+        "LEAN TAIL 2^{tail}: {:?} (format {:?})",
+        tailed.artifacts.b3l, plain.artifacts.b3l
+    );
+    assert_ne!(
+        tailed.artifacts.b3l, plain.artifacts.b3l,
+        "the tail moves the lean shape"
+    );
+    assert_ne!(
+        tailed.artifacts.program_id, plain.artifacts.program_id,
+        "the identity folds the lean shape"
+    );
+    let proof = prove_wlfm(&tailed_program, &tailed, &[]).expect("the tailed level proves");
+    verify_wlfm(&tailed.artifacts, &proof, &proof.public_words).expect("and verifies natively");
+    assert!(
+        verify_wlfm(&plain.artifacts, &proof, &proof.public_words).is_err(),
+        "the untailed artifacts refuse the tailed proof"
+    );
+    let other = prove_wlfm(&plain_program, &plain, &[]).expect("the untailed level proves");
+    assert!(
+        verify_wlfm(&tailed.artifacts, &other, &other.public_words).is_err(),
+        "the tailed artifacts refuse the untailed proof"
+    );
+    // Route 2's tail against the format's where it matters: a family between 2^12 and 2^16 rows
+    // is greedy chunks under the format, one padded chunk under 2^16.
+    let n = 1500; // 10,500 round rows, 1,500 head rows
+    let format = B3lShape::of_rows_with_tail(n, 0, 5000, 4100, 9000, false, None);
+    let wide = B3lShape::of_rows_with_tail(n, 0, 5000, 4100, 9000, false, Some(ROUTE2_L1_TAIL_LOG));
+    assert_eq!(TAIL_LOG, 12);
+    assert_eq!(wide.rounds, vec![1 << 14]);
+    assert_eq!(wide.muxes, vec![1 << 13]);
+    assert_eq!(wide.cap_reads, vec![1 << 14]);
+    assert!(format.rounds.len() > 1 && format.muxes.len() > 1 && format.cap_reads.len() > 1);
+    assert_eq!(wide.heads, format.heads, "under 2^12 both take one chunk");
+}
+
+#[test]
+fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
+    use super::compiler::{NUM_CHIPS, chip};
+    use super::executor::execute;
+    use super::wlfm::{
+        ChipCuts, WlfmLevers, WlfmRate, build_wlfm_under, prove_wlfm, test_format, verify_wlfm,
+    };
+    use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_program};
+    let _fast = test_format::set(Some(2));
+    let program = super::b3l_wlfm_tests::honest();
+    let build_under = |cuts: ChipCuts| {
+        build_wlfm_under(
+            &program,
+            HASHER,
+            WlfmRate::Two,
+            WlfmLevers {
+                cuts,
+                ..WlfmLevers::DEFAULT
+            },
+            true,
+        )
+        .expect("the lean fixture builds")
+    };
+    let plain = build_under(ChipCuts::NONE);
+    // The fixture's tallest LFM chip (the first eight entries are chips CONST..PUBLIC, in chip
+    // order; the ninth is the fixed range group), keyed at half its height.
+    let (big, rows) = (0..=chip::PUBLIC)
+        .map(|c| (c, plain.artifacts.lfm_chunks[c][0]))
+        .max_by_key(|&(c, n)| (n, std::cmp::Reverse(c)))
+        .expect("a chip");
+    assert!(rows >= 2, "a chip of two rows or more: {rows}");
+    let log = rows.trailing_zeros() - 1;
+    let mut keyed = [None; NUM_CHIPS];
+    keyed[big] = Some(log as u8);
+    let cut = build_under(ChipCuts(keyed, false));
+    let (a, b) = (&cut.artifacts, &plain.artifacts);
+    println!(
+        "KEYED CUT chip {big} at 2^{log}: {:?} (uncut {:?})",
+        a.lfm_chunks[big], b.lfm_chunks[big]
+    );
+    assert!(
+        a.lfm_chunks[big].len() > 1 && a.lfm_chunks[big].iter().all(|&n| n <= 1 << log),
+        "the keyed chip is cut at its own cut"
+    );
+    for c in 0..a.lfm_chunks.len() {
+        if c != big {
+            assert_eq!(
+                a.lfm_chunks[c], b.lfm_chunks[c],
+                "chip {c}: the build's cut"
+            );
+        }
+    }
+    assert_eq!(b.lfm_chunks[big].len(), 1, "uncut, one table");
+    assert_ne!(a.program_id, b.program_id, "the identity folds the shape");
+    assert_eq!(
+        a.levers().cuts,
+        ChipCuts(keyed, false),
+        "the artifacts keep the lever"
+    );
+
+    let proof = prove_wlfm(&program, &cut, &[]).expect("the keyed level proves");
+    verify_wlfm(a, &proof, &proof.public_words).expect("and verifies natively");
+    let other = prove_wlfm(&program, &plain, &[]).expect("the uncut level proves");
+    assert!(
+        verify_wlfm(b, &proof, &proof.public_words).is_err(),
+        "the uncut verifier accepted the keyed proof"
+    );
+    assert!(
+        verify_wlfm(a, &other, &other.public_words).is_err(),
+        "the keyed verifier accepted the uncut proof"
+    );
+
+    // The parent: the leg over the keyed child executes over its proof.
+    let child = WlfmChild {
+        artifacts: a.without_columns(),
+        num_public_words: proof.public_words.len(),
+        cap_mux: None,
+    };
+    let leg = wlfm_leg_program(&child).expect("the leg emits");
+    let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
+    execute(&leg, &[arena]).expect("the parent's leg accepts the keyed proof");
+
+    // Split remainders (any saving, the fixture's chips are small): some chip takes two tables
+    // where it took one, the level proves and verifies, and the unsplit artifacts refuse it.
+    {
+        let _min = test_format::set_split_min_saving(1);
+        let split = build_under(ChipCuts([None; NUM_CHIPS], true));
+        let (s, p) = (&split.artifacts, &plain.artifacts);
+        let moved: Vec<usize> = (0..=chip::PUBLIC)
+            .filter(|&c| s.lfm_chunks[c] != p.lfm_chunks[c])
+            .collect();
+        println!(
+            "SPLIT chips {moved:?}: {:?}",
+            moved
+                .iter()
+                .map(|&c| (&p.lfm_chunks[c], &s.lfm_chunks[c]))
+                .collect::<Vec<_>>()
+        );
+        assert!(!moved.is_empty(), "some chip splits its remainder");
+        for &c in &moved {
+            assert_eq!(
+                s.lfm_chunks[c].len(),
+                p.lfm_chunks[c].len() + 1,
+                "chip {c}: one more table"
+            );
+            assert!(
+                s.lfm_chunks[c].iter().sum::<usize>() < p.lfm_chunks[c].iter().sum::<usize>(),
+                "chip {c}: fewer padded rows"
+            );
+        }
+        assert_ne!(
+            s.program_id, p.program_id,
+            "the identity folds the split shape"
+        );
+        let proof = prove_wlfm(&program, &split, &[]).expect("the split level proves");
+        verify_wlfm(s, &proof, &proof.public_words).expect("and verifies natively");
+        assert!(
+            verify_wlfm(p, &proof, &proof.public_words).is_err(),
+            "the unsplit artifacts refuse the split proof"
+        );
+    }
+
+    // The production key: level 1 base and extension ALU and lanes 2^20 with split remainders,
+    // level 2 extension ALU 2^19, nothing else.
+    let l1 = super::levels::level_cuts(1);
+    let l2 = super::levels::level_cuts(2);
+    if crate::block_whir::ROUTE2_SLOT_GROUPS {
+        assert_eq!(l1.log_for(Some(chip::BALU), 22), 20);
+        assert_eq!(l1.log_for(Some(chip::XALU), 22), 20);
+        assert_eq!(l1.log_for(Some(chip::LANES), 22), 20);
+        assert!(l1.1, "level 1 splits its remainders");
+        assert!(!l2.1, "level 2 does not");
+        assert_eq!(l2.log_for(Some(chip::XALU), 22), 19);
+        assert_eq!(l1.log_for(Some(chip::SELECT), 22), 22);
+        assert_eq!(l2.log_for(Some(chip::BALU), 22), 22);
+        assert_eq!(super::levels::level_cuts(3), ChipCuts::NONE);
+    }
+    assert_eq!(
+        super::levels::levers_bound(
+            super::levels::DEFAULT_BLOCK_LAST,
+            super::levels::ChainKind::Unbound,
+            1,
+            false
+        )
+        .cuts,
+        ChipCuts::NONE,
+        "an unbound chain takes no keyed cut"
+    );
 }

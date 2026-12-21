@@ -19,16 +19,17 @@
 //! [`ConstraintArtifact::validate_against`] handle data in the guest.
 
 use math::field::element::FieldElement;
-use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as GoldilocksExtension;
 use math::field::goldilocks::GoldilocksField;
+use math::field::traits::{IsField, IsSubFieldOf};
 
-use super::device::DeviceProgram;
+use super::device::{DeviceProgram, FpE, decode_ext, encode_ext};
 use super::ir::{ConstraintProgram, Dim, Op};
 use crate::constraints::builder::{ConstraintMeta, RootKind};
 use crate::traits::AIR;
 
 type Gl = GoldilocksField;
-type Ext3 = GoldilocksExtension;
+// Cubic artifacts predate this header and keep their original byte format.
+const EXTENSION_HEADER: &[u8; 8] = b"LVCAEXT\x01";
 
 /// Trace lengths used to probe `AIR::composition_poly_degree_bound`. Two of
 /// them, so [`ConstraintArtifact::capture`] can check the bound really is linear
@@ -183,22 +184,23 @@ pub struct AirShape {
 // The artifact
 // =============================================================================
 
-/// Build-time bundle of one AIR's transition constraints. Read its program
-/// with [`ConstraintArtifact::program`] in the guest.
+/// Build-time bundle of one AIR's transition constraints with extension
+/// degree `D`. Read its program with [`ConstraintArtifact::program`] in the
+/// guest using the AIR's extension field.
 ///
 /// The program shares structurally identical nodes. Count operands and
 /// [`Self::roots`] as consumers before fusing a node into a parent. A shared
 /// node would be recomputed per parent, and removing a root would drop a
 /// value the quotient needs.
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub struct ConstraintArtifact {
+pub struct ConstraintArtifact<const D: usize = 3> {
     /// Topologically ordered flat instruction list (id `i` references only
     /// `< i`) — see [`ArtifactNode`].
     pub nodes: Vec<ArtifactNode>,
     /// Base-field constant table, raw canonical limbs.
     pub base_consts: Vec<u64>,
     /// Extension-field constant table, raw canonical limbs.
-    pub ext_consts: Vec<[u64; 3]>,
+    pub ext_consts: Vec<[u64; D]>,
     /// Per-constraint root node ids.
     pub roots: Vec<u32>,
     /// Number of leading base-field-rooted constraints.
@@ -248,7 +250,7 @@ where
     }
 }
 
-impl ConstraintArtifact {
+impl<const D: usize> ConstraintArtifact<D> {
     /// Capture an AIR's constraints into a serializable artifact.
     ///
     /// BUILD TIME ONLY: this calls `AIR::constraint_program`, which hash-conses
@@ -263,7 +265,8 @@ impl ConstraintArtifact {
     /// composition bound.
     pub fn capture<A>(air: &A) -> Self
     where
-        A: AIR<Field = Gl, FieldExtension = Ext3> + ?Sized,
+        A: AIR<Field = Gl> + ?Sized,
+        A::FieldExtension: IsField<BaseType = [FpE; D]>,
     {
         use super::device::{
             OP_ADD, OP_ALPHA_POW, OP_CONST_BASE, OP_CONST_EXT, OP_EMBED, OP_MUL, OP_NEG,
@@ -311,14 +314,7 @@ impl ConstraintArtifact {
             .collect();
 
         let base_consts: Vec<u64> = prog.base_consts.iter().map(|c| *c.value()).collect();
-        let ext_consts: Vec<[u64; 3]> = prog
-            .ext_consts
-            .iter()
-            .map(|x| {
-                let limbs = x.value();
-                [*limbs[0].value(), *limbs[1].value(), *limbs[2].value()]
-            })
-            .collect();
+        let ext_consts = prog.ext_consts.iter().map(encode_ext).collect();
 
         let (main_width, aux_width) = air.trace_layout();
 
@@ -390,12 +386,16 @@ impl ConstraintArtifact {
     ///
     /// Guest-safe: `program()` is a POD walk and `lower()` is a liveness scan;
     /// neither captures nor hashes.
-    pub fn device_program(&self) -> DeviceProgram {
+    pub fn device_program<E>(&self) -> DeviceProgram<E, D>
+    where
+        E: IsField<BaseType = [FpE; D]>,
+        Gl: IsSubFieldOf<E>,
+    {
         DeviceProgram::lower(&self.program())
     }
 
-    /// Lift back to a [`ConstraintProgram`] — the exact inverse of
-    /// [`DeviceProgram::lower`], so the generic CPU interpreters
+    /// Lift the stored node IDs and constants into a [`ConstraintProgram`]
+    /// for the generic CPU interpreters
     /// ([`eval_program`](super::interp::eval_program) /
     /// [`eval_program_verifier`](super::interp::eval_program_verifier)) can run
     /// a deserialized artifact.
@@ -406,7 +406,11 @@ impl ConstraintArtifact {
     ///
     /// On an unknown op tag or dim tag — a corrupt program must not evaluate to
     /// something plausible.
-    pub fn program(&self) -> ConstraintProgram<Gl, Ext3> {
+    pub fn program<E>(&self) -> ConstraintProgram<Gl, E>
+    where
+        E: IsField<BaseType = [FpE; D]>,
+        Gl: IsSubFieldOf<E>,
+    {
         use super::device::{
             OP_ADD, OP_ALPHA_POW, OP_CONST_BASE, OP_CONST_EXT, OP_EMBED, OP_MUL, OP_NEG,
             OP_RAP_CHALLENGE, OP_SUB, OP_TABLE_OFFSET, OP_VAR, unpack_var,
@@ -455,17 +459,7 @@ impl ConstraintArtifact {
                 .iter()
                 .map(|c| FieldElement::<Gl>::from_raw(*c))
                 .collect(),
-            ext_consts: self
-                .ext_consts
-                .iter()
-                .map(|limbs| {
-                    FieldElement::<Ext3>::from_raw([
-                        FieldElement::<Gl>::from_raw(limbs[0]),
-                        FieldElement::<Gl>::from_raw(limbs[1]),
-                        FieldElement::<Gl>::from_raw(limbs[2]),
-                    ])
-                })
-                .collect(),
+            ext_consts: self.ext_consts.iter().copied().map(decode_ext).collect(),
             roots: self.roots.clone(),
             num_base: self.num_base as usize,
             emit_faults: Vec::new(),
@@ -599,7 +593,8 @@ impl ConstraintArtifact {
     /// drift test is what covers that case, and it is not optional.
     pub fn validate_against<A>(&self, air: &A) -> Result<(), ArtifactError>
     where
-        A: AIR<Field = Gl, FieldExtension = Ext3> + ?Sized,
+        A: AIR<Field = Gl> + ?Sized,
+        A::FieldExtension: IsField<BaseType = [FpE; D]>,
     {
         self.validate_self()?;
 
@@ -676,14 +671,31 @@ impl ConstraintArtifact {
     /// Serialize to the on-disk / in-guest byte form (rkyv, matching the
     /// proof format's own encoding).
     pub fn to_bytes(&self) -> Result<Vec<u8>, ArtifactError> {
-        rkyv::to_bytes::<rkyv::rancor::Error>(self)
-            .map(|b| b.to_vec())
-            .map_err(|e| ArtifactError::Codec(e.to_string()))
+        let payload = rkyv::to_bytes::<rkyv::rancor::Error>(self)
+            .map_err(|e| ArtifactError::Codec(e.to_string()))?;
+        if D == 3 {
+            return Ok(payload.to_vec());
+        }
+
+        let mut bytes = Vec::with_capacity(16 + payload.len());
+        bytes.extend_from_slice(EXTENSION_HEADER);
+        bytes.extend_from_slice(&(D as u64).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        Ok(bytes)
     }
 
-    /// Deserialize, then check internal consistency. Guest-safe.
+    /// Deserialize, check the extension degree and validate internal consistency.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
-        let artifact = rkyv::from_bytes::<Self, rkyv::rancor::Error>(bytes)
+        let payload = match bytes.strip_prefix(EXTENSION_HEADER) {
+            Some(tagged) if D != 3 && tagged.starts_with(&(D as u64).to_le_bytes()) => &tagged[8..],
+            None if D == 3 => bytes,
+            _ => {
+                return Err(ArtifactError::Codec(format!(
+                    "expected extension degree {D}"
+                )));
+            }
+        };
+        let artifact = rkyv::from_bytes::<Self, rkyv::rancor::Error>(payload)
             .map_err(|e| ArtifactError::Codec(e.to_string()))?;
         artifact.validate_self()?;
         Ok(artifact)

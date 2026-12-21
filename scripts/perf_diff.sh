@@ -113,7 +113,7 @@ if [ "$need_build" = "1" ]; then
   build_cli() { # $1=sha $2=out
     echo "==> Building cli @ ${1:0:10} -> $2"
     git -C "$WT" checkout --quiet "$1"
-    if ! ( cd "$WT" && CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release -p cli --features jemalloc-stats >"$WORK/build_$2.log" 2>&1 ); then
+    if ! ( cd "$WT" && CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release -p cli --no-default-features --features jemalloc-stats >"$WORK/build_$2.log" 2>&1 ); then
       echo "ERROR: build failed for $2. Tail of $WORK/build_$2.log:" >&2
       tail -40 "$WORK/build_$2.log" >&2
       exit 1

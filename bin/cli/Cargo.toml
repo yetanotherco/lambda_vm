@@ -20,16 +20,32 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6", default-features = false }
 # `prove --digest`: the proof bytes' blake3, the digest the box gates
 # compare (the prover's tests print the same).
-blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }
+blake3 = { version = "1.8.5", default-features = false, features = ["std"] }
 env_logger = "0.11"
 
 [features]
+# The released program: design B's proof format (layout v3). A plain `cargo build -p cli` makes
+# it; `--features cuda` adds the card. `--no-default-features` builds the format without design B,
+# which no release ships (the prover crate's own tests run it).
+default = ["designb-v3"]
+# PoC (Design B): the canonical tier layout (prover and verifier alike).
+canon-tiers = ["prover/canon-tiers"]
+designb-v3 = ["prover/designb-v3"]
 test-faults = ["prover/test-faults"]
 # Performance diagnostics: the forced host paths, cross-checks and probes
 # listed in scripts/profiling/README.md. Never in a shipped binary.
 diagnostics = ["prover/diagnostics"]
 # Build the CUDA backend for the WHIR base and recursion levels.
 cuda = ["prover/cuda"]
+# PoC: the WHIR base proof under BLAKE2b-256 / BLAKE2b-320 (40-byte nodes).
+blake2b-256 = ["prover/blake2b-256"]
+blake2b-320 = ["prover/blake2b-320"]
+# PoC: the quartic challenge extension.
+ext4 = ["prover/ext4"]
+# PoC: WHIR queries for a 160-bit target.
+security-160 = ["prover/security-160"]
+# PoC: route 2's slot groups under the 160-bit suite (`blake2b-320`).
+route2-160 = ["prover/route2-160"]
 jemalloc-stats = []
 instruments = ["prover/instruments", "stark/instruments"]
 # GPU profiling build (Nsight): CUDA prover + instruments spans + NVTX ranges.

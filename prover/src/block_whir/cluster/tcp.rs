@@ -8,10 +8,11 @@ use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
 use super::{super::*, Owned, Plan, range};
 use crate::lfm::{
     block_node::BlockLayout,
-    cluster_levels::{self, BuiltJoin, LeafArena, LeafMap, LeafPrebuild},
+    cluster_levels::{self, BuiltJoin, LeafArena, LeafInput, LeafMap, LeafPrebuild},
     last_level::{LastLevel, ProofCompression},
     levels::level_rounds,
     merkle_cap::CapMux,
+    release_files::ReleaseFiles,
     whir_block::{WhirBlockPlan, group_arena_words, leaf_arena_under},
     wlfm::{LeafArtifacts, WlfmProof},
     wlfm_leg::WlfmChild,
@@ -22,6 +23,7 @@ use rkyv::util::AlignedVec;
 use stark::multilinear_block::replica::{self, Committed, GroupParts, GroupShape, SealedPlan};
 use std::{
     cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -90,6 +92,10 @@ struct Endpoint {
 /// handshake. Worker copies may replace every other token with `-`.
 /// The optional `deadlines-ms` line sets startup, commit and opening limits
 /// (defaults: 5 s, 30 s and 30 s). Set larger limits for larger workloads.
+/// A design B worker reads its release files (hundreds of megabytes) before it
+/// opens its port, and its handshake needs their digests: a one-shot
+/// coordinator dials again until startup ends, so that limit must cover a
+/// worker's read from a cold disk when the two start together.
 /// A worker serving several attempts (`cli worker --runs N`) waits startup
 /// for the first and the optional `next-attempt-ms` limit (default 600 s)
 /// for each later one, from the end of the attempt before: long enough for
@@ -389,16 +395,266 @@ impl Topology {
 pub(crate) struct Session {
     guest: SessionGuest,
     peers: Mutex<Vec<Connection>>,
+    /// What this session knows of each worker, by its id.
+    seen: Mutex<Vec<Seen>>,
+    /// The workers the last attempt could not use though they answered a dial.
+    away: Mutex<BTreeMap<usize, Away>>,
+    /// Whether this coordinator's own release files were held to a verifier key at its start.
+    keyed: bool,
+}
+
+/// A worker as a resident coordinator last saw it. A worker's first start may take the whole
+/// startup limit. After that, or once it answered, a worker nobody answers for is gone: with a
+/// local proof to turn to, waiting that limit out again only delays the block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Seen {
+    /// No connection yet in this process.
+    #[default]
+    Never,
+    /// It answered, and somebody was at its address since ([`nobody_there`]).
+    Up,
+    /// Nobody was there for [`REFUSED_PATIENCE`], or for the startup limit if it never answered,
+    /// the first time at `since` (Unix milliseconds).
+    /// Each attempt dials it once, so a restarted worker is taken at the next one.
+    Gone { since: u64 },
+}
+
+/// How long a refusing port is dialled again once its worker has answered in this session.
+const REFUSED_PATIENCE: Duration = Duration::from_secs(2);
+
+impl Seen {
+    /// Until when a refused connection is tried again, of an attempt that connects by `deadline`.
+    fn refused_until(self, deadline: Instant, local_proof: bool) -> Instant {
+        match self {
+            Self::Up if local_proof => deadline.min(Instant::now() + REFUSED_PATIENCE),
+            Self::Gone { .. } if local_proof => Instant::now(),
+            _ => deadline,
+        }
+    }
+
+    /// The worker after a dial begun at `at`: `refused` is an address where nobody was to the end
+    /// ([`nobody_there`]).
+    fn after(self, refused: bool, at: u64) -> Self {
+        match (self, refused) {
+            (_, false) => Self::Up,
+            (Self::Gone { since }, true) => Self::Gone { since },
+            // One that never answered too: its first start had the whole startup limit, and a
+            // wrong address in the topology must not cost every block without a word.
+            (_, true) => Self::Gone { since: at },
+        }
+    }
+}
+
+/// The log line of a block proved locally because worker `id` is gone. Its words are fixed: a
+/// watchdog matches `CLUSTER WORKER GONE`.
+fn worker_gone_line(id: usize, since: u64, now: u64) -> String {
+    format!(
+        "CLUSTER WORKER GONE W{id} since_unix_ms={since} for_s={} PROVING LOCALLY",
+        now.saturating_sub(since) / 1000
+    )
+}
+
+/// Whether the dial's error says that nobody is at the address: its port refuses, or no route
+/// leads to the host.
+fn nobody_there(error: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionRefused, HostUnreachable, NetworkDown, NetworkUnreachable};
+    matches!(
+        error.kind(),
+        ConnectionRefused | HostUnreachable | NetworkDown | NetworkUnreachable
+    )
+}
+
+/// Why a worker that can be dialled is not used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Away {
+    /// Its last handshake failed, with [`worker_refused_line`]'s word.
+    Refused(String),
+    /// It did not answer within a limit: in the handshake (`startup`) or after it (`job`). Until
+    /// an attempt succeeds with it, it gets [`REFUSED_PATIENCE`] for each first answer, not the
+    /// whole limit again.
+    Stalled(&'static str),
+    /// It reported that its part of the last attempt failed, with its reason. Its connection is
+    /// closed on both sides; the next attempt connects again, so a worker that can still serve
+    /// is used, and one that cannot costs that attempt the time to its next report.
+    Failed(String),
+}
+
+/// The log line of a block proved locally because worker `id` reported that its part failed. Its
+/// words up to the colon are fixed: a watchdog matches `CLUSTER WORKER FAILED`. The worker's
+/// reason follows the colon, in its own words. `CLUSTER WORKER BACK W<id>` follows the first
+/// block it proves again.
+fn worker_failed_line(id: usize, reason: &str) -> String {
+    format!("CLUSTER WORKER FAILED W{id} PROVING LOCALLY: {reason}")
+}
+
+/// The log line of a block proved locally because worker `id` did not answer within a limit. Its
+/// words are fixed: a watchdog matches `CLUSTER WORKER STALLED`. `why` is `startup` (it did not
+/// take the connection or never ended the handshake) or `job` (it was authenticated and stopped
+/// answering after that). `CLUSTER WORKER BACK W<id>` follows the first block it proves again.
+fn worker_stalled_line(id: usize, why: &str) -> String {
+    format!("CLUSTER WORKER STALLED W{id} why={why} PROVING LOCALLY")
+}
+
+/// The log line of a block proved locally because worker `id` answered and was turned away. Its
+/// words are fixed: a watchdog matches `CLUSTER WORKER REFUSED`. `why` is one word: the release
+/// files that differ, by their environment words and joined by commas; `build-or-settings`
+/// (another executable, other proof options, guest, topology or token); or `closed-in-handshake`
+/// (it hung up before it was authenticated, as a build of another frame version does).
+/// `CLUSTER WORKER BACK W<id>` follows once it is accepted.
+fn worker_refused_line(id: usize, why: &str) -> String {
+    format!("CLUSTER WORKER REFUSED W{id} why={why} PROVING LOCALLY")
+}
+
+/// [`worker_refused_line`]'s word for the failed handshake `error`; `None`: a limit passed.
+fn refusal_word(error: &io::Error) -> Option<String> {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    if let Some(refused) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<wire::Refused>())
+    {
+        return Some(refused.why.clone());
+    }
+    matches!(
+        error.kind(),
+        BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+    )
+    .then(|| "closed-in-handshake".into())
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis() as u64)
 }
 
 impl Session {
-    pub(crate) fn new(elf: Vec<u8>) -> Result<Self, Error> {
+    /// `keyed`: the caller held this process's release files to a verifier key.
+    pub(crate) fn new(elf: Vec<u8>, keyed: bool) -> Result<Self, Error> {
         let guest = SessionGuest::new(elf)?;
+        // Read here, before the first block: every connection compares them.
+        ReleaseFiles::loaded_to_prove().map_err(fail)?;
         lock_block_pool();
         Ok(Self {
             guest,
             peers: Mutex::new(Vec::new()),
+            seen: Mutex::new(Vec::new()),
+            away: Mutex::new(BTreeMap::new()),
+            keyed,
         })
+    }
+
+    /// Connects to worker `id` by `deadline`, a refusing port dialled again for as long as what
+    /// this session saw of the worker allows ([`Seen::refused_until`]).
+    fn dial(
+        &self,
+        id: usize,
+        address: SocketAddr,
+        deadline: Instant,
+        local_proof: bool,
+    ) -> WireResult<TcpStream> {
+        let at = unix_ms();
+        let seen = self.seen.lock().unwrap().get(id).copied();
+        let seen = seen.unwrap_or_default();
+        let made = connect(address, deadline, seen.refused_until(deadline, local_proof));
+        let refused = made.as_ref().is_err_and(nobody_there);
+        match &made {
+            Err(error) if passed_limit(error) => {
+                let stalled = Away::Stalled("startup");
+                self.away.lock().unwrap().insert(id, stalled);
+            }
+            Err(_) => {
+                self.away.lock().unwrap().remove(&id);
+            }
+            Ok(_) => {}
+        }
+        if made.is_ok() || refused {
+            if made.is_ok() && matches!(seen, Seen::Gone { .. }) {
+                eprintln!("CLUSTER WORKER BACK W{id}");
+            }
+            let mut all = self.seen.lock().unwrap();
+            if all.len() <= id {
+                all.resize(id + 1, Seen::default());
+            }
+            all[id] = seen.after(refused, at);
+        }
+        made
+    }
+
+    /// Keeps what the handshake with worker `id` ended in. One that stalled before is not back
+    /// yet: its listener answers for a driver that may still hang.
+    fn shook_hands(&self, id: usize, failed: Option<&io::Error>) {
+        let mut all = self.away.lock().unwrap();
+        match (failed.map(refusal_word), all.get(&id)) {
+            (Some(Some(why)), _) => {
+                all.insert(id, Away::Refused(why));
+            }
+            (Some(None), _) => {
+                all.insert(id, Away::Stalled("startup"));
+            }
+            (None, Some(Away::Refused(_))) => {
+                all.remove(&id);
+                eprintln!("CLUSTER WORKER BACK W{id}");
+            }
+            (None, Some(Away::Stalled(_))) => {
+                all.insert(id, Away::Stalled("job"));
+            }
+            (None, Some(Away::Failed(_)) | None) => {}
+        }
+    }
+
+    /// Whether worker `id` stalled and has not proved since.
+    fn stalled(&self, id: usize) -> bool {
+        matches!(self.away.lock().unwrap().get(&id), Some(Away::Stalled(_)))
+    }
+
+    /// An attempt ended because worker `id` passed a limit (`None`: one of the `workers`). The
+    /// dial and the handshake keep theirs, so one not named yet stopped after them.
+    pub(crate) fn passed_a_limit(&self, id: Option<usize>, workers: usize) {
+        let mut all = self.away.lock().unwrap();
+        for id in id.map_or(0..workers, |id| id..id + 1) {
+            if !matches!(all.get(&id), Some(Away::Stalled(_))) {
+                all.insert(id, Away::Stalled("job"));
+            }
+        }
+    }
+
+    /// An attempt ended because worker `id` (`None`: one of the `workers`) reported `reason`.
+    pub(crate) fn reported(&self, id: Option<usize>, workers: usize, reason: &str) {
+        let mut all = self.away.lock().unwrap();
+        for id in id.map_or(0..workers, |id| id..id + 1) {
+            all.insert(id, Away::Failed(reason.to_string()));
+        }
+    }
+
+    /// An attempt succeeded: every worker is back.
+    pub(crate) fn all_back(&self) {
+        for id in std::mem::take(&mut *self.away.lock().unwrap()).into_keys() {
+            eprintln!("CLUSTER WORKER BACK W{id}");
+        }
+    }
+
+    /// Whether the release files of this coordinator are known to be the release's.
+    pub(crate) fn keyed(&self) -> bool {
+        self.keyed
+    }
+
+    /// Says in the log, one line a worker, which workers the block is proved without: those turned
+    /// away ([`worker_refused_line`]), those that stopped answering ([`worker_stalled_line`]),
+    /// those that reported a failure ([`worker_failed_line`]) and those gone ([`worker_gone_line`]).
+    pub(crate) fn log_missing_workers(&self) {
+        for (&id, away) in self.away.lock().unwrap().iter() {
+            let line = match away {
+                Away::Refused(why) => worker_refused_line(id, why),
+                Away::Stalled(why) => worker_stalled_line(id, why),
+                Away::Failed(reason) => worker_failed_line(id, reason),
+            };
+            eprintln!("{line}");
+        }
+        for (id, seen) in self.seen.lock().unwrap().iter().enumerate() {
+            if let Seen::Gone { since } = seen {
+                eprintln!("{}", worker_gone_line(id, *since, unix_ms()));
+            }
+        }
     }
 
     pub(crate) fn close_peers(&self) {
@@ -584,7 +840,14 @@ struct Start {
     input_len: usize,
     elf_hash: Digest32,
     input_hash: Digest32,
+    /// Route 2's fixed chain request, removed: always [`FIXED_OFF`]. The byte keeps its place in
+    /// the frame, so that a start from an older coordinator that asks for the fixed chain is
+    /// refused by name ([`validate_start`]) instead of being misread.
+    fixed: u8,
 }
+
+/// [`Start::fixed`]: today's range leaves and join, the only value this build sends or takes.
+pub(crate) const FIXED_OFF: u8 = 0;
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct JobStart {
@@ -594,6 +857,7 @@ struct JobStart {
     settings: Vec<Option<String>>,
     input_len: usize,
     input_hash: Digest32,
+    fixed: u8,
 }
 
 impl JobStart {
@@ -607,6 +871,7 @@ impl JobStart {
             input_len: self.input_len,
             elf_hash: guest.digest,
             input_hash: self.input_hash,
+            fixed: self.fixed,
         }
     }
 }
@@ -705,34 +970,38 @@ fn mark_plan_done(clock: Clock) {
 struct Bind {
     leaf_statement: OwnedBlockStatement,
     plan: SealedPlan<E>,
-    digest: Digest32,
+    digest: PlanSeal,
     challenges: replica::Challenges<E>,
 }
 
+/// A sealed plan's identity ([`SealedPlan::digest`]): one node, 40 bytes
+/// under `blake2b-320` and 32 (today's bytes) otherwise.
+type PlanSeal = multilinear::whir_commit::Commitment;
+
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct LeafArtifactsReply {
-    plan: Digest32,
+    plan: PlanSeal,
     artifacts: LeafArtifacts,
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct LeafProofReply {
-    plan: Digest32,
+    plan: PlanSeal,
     proof: WlfmProof,
 }
 
-/// A piece of the join's leg arena over a worker's leaf ([`LEAF_PIECES`]):
+/// A piece of the join's leg arena over a worker's leaf:
 /// its index (the front 0, group `g` at `g + 1`) and its words, each lane
 /// canonical.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct LeafPieceReply {
-    plan: Digest32,
+    plan: PlanSeal,
     index: u32,
     words: Vec<[u64; 4]>,
 }
 
 impl LeafPieceReply {
-    fn new(plan: Digest32, index: usize, words: &[crate::lfm::LfmWord]) -> Self {
+    fn new(plan: PlanSeal, index: usize, words: &[crate::lfm::LfmWord]) -> Self {
         Self {
             plan,
             index: index as u32,
@@ -769,25 +1038,35 @@ fn fail(error: impl std::fmt::Display) -> Error {
 
 fn peer_io(error: io::Error) -> Error {
     use io::ErrorKind::{
-        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected,
-        UnexpectedEof,
+        BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
     };
-    let socket_error = error
+    let context = error
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<IoContext>())
-        .map_or(&error, |context| &context.error);
+        .and_then(|inner| inner.downcast_ref::<IoContext>());
+    let worker = context.and_then(|context| context.worker);
+    let socket_error = context.map_or(&error, |context| &context.error);
+    let refused = socket_error
+        .get_ref()
+        .is_some_and(|e| e.is::<wire::Refused>());
+    if refused {
+        return Error::ClusterRefused(format!("cluster TCP: {error}"));
+    }
+    let reported = socket_error
+        .get_ref()
+        .is_some_and(|e| e.is::<wire::Reported>());
+    if reported {
+        return Error::ClusterFailed(worker, format!("cluster TCP: {error}"));
+    }
     if socket_error.raw_os_error() == Some(libc::ETIMEDOUT)
+        || nobody_there(socket_error)
         || matches!(
             socket_error.kind(),
-            BrokenPipe
-                | ConnectionAborted
-                | ConnectionRefused
-                | ConnectionReset
-                | NotConnected
-                | UnexpectedEof
+            BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected | UnexpectedEof
         )
     {
         Error::ClusterTransport(format!("cluster TCP: {error}"))
+    } else if passed_limit(socket_error) {
+        Error::ClusterStalled(worker, format!("cluster TCP: {error}"))
     } else {
         fail(error)
     }
@@ -795,6 +1074,8 @@ fn peer_io(error: io::Error) -> Error {
 
 #[derive(Debug)]
 struct IoContext {
+    /// The worker the failed call was with.
+    worker: Option<usize>,
     context: String,
     error: io::Error,
 }
@@ -807,14 +1088,45 @@ impl std::fmt::Display for IoContext {
 
 impl std::error::Error for IoContext {}
 
+#[cfg(test)]
 fn io_context(error: io::Error, context: impl std::fmt::Display) -> io::Error {
+    with_context(error, None, context)
+}
+
+/// `error` of a call with worker `id` in phase `phase`.
+fn worker_context(error: io::Error, id: usize, phase: &str) -> io::Error {
+    with_context(error, Some(id), format_args!("worker {id} {phase}"))
+}
+
+fn with_context(
+    error: io::Error,
+    worker: Option<usize>,
+    context: impl std::fmt::Display,
+) -> io::Error {
     io::Error::new(
         error.kind(),
         IoContext {
+            worker,
             context: context.to_string(),
             error,
         },
     )
+}
+
+/// Whether `error` is a limit of ours that passed: a phase's, or the socket's, which is set to
+/// what is left of it. The kernel's own timeout is a lost connection.
+fn passed_limit(error: &io::Error) -> bool {
+    use io::ErrorKind::{TimedOut, WouldBlock};
+    matches!(error.kind(), TimedOut | WouldBlock) && error.raw_os_error() != Some(libc::ETIMEDOUT)
+}
+
+/// [`peer_io`] of a call with worker `id`, which a passed limit or its own report then names.
+fn peer_io_of(id: usize) -> impl Fn(io::Error) -> Error {
+    move |error| match peer_io(error) {
+        Error::ClusterStalled(_, message) => Error::ClusterStalled(Some(id), message),
+        Error::ClusterFailed(_, message) => Error::ClusterFailed(Some(id), message),
+        other => other,
+    }
 }
 
 fn hash(bytes: &[u8]) -> Digest32 {
@@ -854,13 +1166,18 @@ impl Drop for CloseOnDrop<'_> {
     }
 }
 
-fn connect(address: SocketAddr, deadline: Instant) -> WireResult<TcpStream> {
+/// Connects by `deadline`; a refused connection is tried again until `refused_until`.
+fn connect(
+    address: SocketAddr,
+    deadline: Instant,
+    refused_until: Instant,
+) -> WireResult<TcpStream> {
     let mut left = wire::remaining(deadline)?;
     loop {
         match TcpStream::connect_timeout(&address, left) {
             Ok(stream) => return Ok(stream),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                let Ok(wait) = wire::remaining(deadline) else {
+                let Ok(wait) = wire::remaining(deadline.min(refused_until)) else {
                     return Err(e);
                 };
                 std::thread::sleep(wait.min(Duration::from_millis(20)));
@@ -902,6 +1219,7 @@ fn start_peers(
         ));
     }
     build_id()?;
+    let release = &ReleaseFiles::loaded_to_prove().map_err(wire::invalid)?;
     clock.mark("input-checked");
     on_checked(clock);
     let deadline = Instant::now() + topology.startup;
@@ -919,6 +1237,7 @@ fn start_peers(
         settings: start.settings.clone(),
         input_len: start.input_len,
         input_hash: start.input_hash,
+        fixed: start.fixed,
     });
     let job = job.as_ref();
     std::thread::scope(|scope| {
@@ -942,13 +1261,35 @@ fn start_peers(
                                     )?,
                                     None => topology.context(id, &profile)?,
                                 };
-                                let socket = wire::authenticate(
-                                    connect(endpoint.address, deadline)?,
-                                    deadline,
+                                // One that stalled on an earlier block costs this one little.
+                                let brief = session.is_some_and(|s| s.stalled(id))
+                                    && topology.local_fallback();
+                                let by = if brief {
+                                    deadline.min(Instant::now() + REFUSED_PATIENCE)
+                                } else {
+                                    deadline
+                                };
+                                let stream = match session {
+                                    Some(session) => session.dial(
+                                        id,
+                                        endpoint.address,
+                                        by,
+                                        topology.local_fallback(),
+                                    )?,
+                                    None => connect(endpoint.address, by, by)?,
+                                };
+                                let shaken = wire::authenticate(
+                                    stream,
+                                    by,
                                     endpoint.token.as_ref().unwrap(),
                                     &context,
+                                    release,
                                     true,
-                                )?;
+                                );
+                                if let Some(session) = session {
+                                    session.shook_hands(id, shaken.as_ref().err());
+                                }
+                                let socket = shaken?;
                                 if session.is_some() {
                                     socket.session_keepalive()?;
                                 }
@@ -964,9 +1305,10 @@ fn start_peers(
                         if !send_inputs {
                             return Ok(socket);
                         }
+                        let by = Instant::now() + topology.commit;
                         let request = send_requested_inputs(
                             &socket,
-                            Instant::now() + topology.commit,
+                            (by, by),
                             attempt,
                             session.is_none().then_some(elf),
                             input,
@@ -979,7 +1321,7 @@ fn start_peers(
                         }
                         Ok(socket)
                     };
-                    run().map_err(|error| io_context(error, format_args!("worker {id} startup")))
+                    run().map_err(|error| worker_context(error, id, "startup"))
                 })
             })
             .collect();
@@ -1000,6 +1342,8 @@ pub(in crate::block_whir) struct Coordinator<'a> {
     compression: ProofCompression,
     finished: AtomicBool,
     resident: bool,
+    /// By worker: whether it stalled on an earlier block ([`Away::Stalled`]).
+    brief: Vec<bool>,
 }
 
 impl<'a> Coordinator<'a> {
@@ -1053,7 +1397,11 @@ impl<'a> Coordinator<'a> {
             input_len: input.len(),
             elf_hash: session.map_or_else(|| hash(elf), |session| session.guest.digest),
             input_hash: hash(input),
+            fixed: FIXED_OFF,
         };
+        let brief = (0..topology.workers())
+            .map(|id| topology.fallback && session.is_some_and(|s| s.stalled(id)))
+            .collect();
         let peers = start_peers(
             topology,
             attempt,
@@ -1083,6 +1431,7 @@ impl<'a> Coordinator<'a> {
             compression,
             finished: AtomicBool::new(false),
             resident: session.is_some(),
+            brief,
         })
     }
 
@@ -1205,22 +1554,27 @@ impl Phase<'_> {
             }
             drop(tx);
             let result = (|| {
-                let mut remaining = self.peers.len();
-                while remaining > 0 {
-                    let (id, event) = rx.recv_timeout(wire::remaining(deadline)?).map_err(|e| {
-                        wire::invalid(format!(
-                            "{} deadline or disconnected readers: {e}",
-                            self.name
-                        ))
+                let mut open: BTreeSet<usize> = (0..self.peers.len()).collect();
+                while let Some(&waited) = open.first() {
+                    let limit = deadline.saturating_duration_since(Instant::now());
+                    let (id, event) = rx.recv_timeout(limit).map_err(|e| {
+                        let kind = match e {
+                            mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+                            mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::InvalidData,
+                        };
+                        let what = format!("{} deadline or disconnected readers: {e}", self.name);
+                        worker_context(io::Error::new(kind, what), waited, self.name)
                     })?;
                     match event {
                         Event::Frame(frame, kind, bytes) => admit(id, frame, kind, &bytes)
                             .map_err(|e| {
                                 wire::invalid(format!("worker {id} {}: {e}", self.name))
                             })?,
-                        Event::Done => remaining -= 1,
+                        Event::Done => {
+                            open.remove(&id);
+                        }
                         Event::Failed(e) => {
-                            return Err(io_context(e, format_args!("worker {id} {}", self.name)));
+                            return Err(worker_context(e, id, self.name));
                         }
                     }
                 }
@@ -1250,6 +1604,11 @@ type RangeLevels = (
     Option<cluster_levels::JoinLevel>,
     Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
 );
+
+/// What a range attempt proved: today's range levels.
+pub(crate) enum RangeOutcome {
+    Levels(Box<RangeLevels>),
+}
 
 type OpenedLevels = (
     WlfmProof,
@@ -1439,7 +1798,7 @@ fn prove_as<'a>(
     format: &BlockFormat,
     stamps: &mut BlockStamps,
     own_commits: impl FnOnce() -> Result<Owned<'a>, Error>,
-) -> Result<RangeLevels, Error> {
+) -> Result<Option<RangeLevels>, Error> {
     let begin = Instant::now();
     let clock = coordinator.clock;
     let Coordinator {
@@ -1502,6 +1861,7 @@ fn prove_as<'a>(
     let mut settled = Vec::with_capacity(prepared.len());
     for p in &prepared {
         settled.push(multilinear_block::BlockPreparedCheck {
+            joint_prefix: false,
             group: p.group,
             tables: p.tables.clone(),
             roots: &p.roots,
@@ -1725,6 +2085,7 @@ fn prove_as<'a>(
             {
                 let start = shapes[*group].0.start;
                 openings.push(multilinear_block::BlockPrepared {
+                    joint_prefix: false,
                     card: 0,
                     group: slot,
                     tables: p
@@ -1762,7 +2123,6 @@ fn prove_as<'a>(
         );
         Ok(())
     };
-    let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
     let deadline = Instant::now() + topology.open;
     std::thread::scope(|scope| {
         let sealed = &sealed;
@@ -1783,6 +2143,7 @@ fn prove_as<'a>(
         }
         Ok::<_, Error>(())
     })?;
+    let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
     let derive_plan = || {
         let plan = cluster_levels::cluster_plan_from(
             program,
@@ -1806,14 +2167,14 @@ fn prove_as<'a>(
         open_local,
         &mut join_level,
     )?;
-    Ok((
+    Ok(Some((
         statement.to_owned(),
         map,
         proof,
         points,
         join_level,
         wrap_plan,
-    ))
+    )))
 }
 
 fn finish_peers(coordinator: &Coordinator<'_>) {
@@ -1881,7 +2242,7 @@ fn range_leaf_inputs(
     let build = move || {
         let (plan, leaf) = derive()?;
         let (roots, answers) = bind.plan.front();
-        let front = leaf_arena_under(&roots, &answers, Vec::new(), plan.wrap_hash())
+        let front = leaf_arena_under(&roots, &answers, &[], Vec::new(), plan.wrap_hash())
             .pop()
             .expect("one leaf arena");
         let expected = plan.partition().leaf(leaf);
@@ -1935,7 +2296,8 @@ fn range_leaf_inputs(
             return Ok((plan, leaf, pre, LeafArena::Whole(vec![arena])));
         }
         let (pre, arena) =
-            cluster_levels::prepare_range_leaf(&plan, leaf, clock, pieces).map_err(fail)?;
+            cluster_levels::prepare_range_leaf(&plan, leaf, clock, LeafInput::Pieces(pieces))
+                .map_err(fail)?;
         clock.mark("leaf-arena-done");
         Ok((plan, leaf, pre, arena))
     };
@@ -2046,7 +2408,7 @@ fn worker_child(
     groups: usize,
     layout: &BlockLayout,
     rounds: Option<u8>,
-    bound: stark::config::Commitment,
+    bound: multilinear::whir_commit::Commitment,
 ) -> Result<WlfmChild, Error> {
     if !artifacts.within_format_heights() {
         return Err(fail(
@@ -2156,6 +2518,71 @@ fn build_join_from_artifacts(
     Ok(level)
 }
 
+/// What the coordinator's join thread returns: today's early join, or design W's proved join
+/// ([`cluster_levels::w_prove`]).
+enum JoinOut {
+    Built(Box<BuiltJoin>),
+    W(Box<WJoined>),
+}
+
+/// Design W's join: its proof, the leaves' points, the level kept for the wrap loop.
+type WJoined = (
+    WlfmProof,
+    cluster_levels::JoinPoints,
+    cluster_levels::JoinLevel,
+);
+
+/// Design W ([`cluster_levels::w_on`]): the leaves' children as the early join takes them,
+/// then each leaf's wrap, the join over the wraps and the level above it
+/// ([`cluster_levels::w_prove`]).
+#[allow(clippy::too_many_arguments)]
+fn build_w_join(
+    artifacts: mpsc::Receiver<JoinArtifact>,
+    owners: &[usize],
+    local_leaf: usize,
+    workers: usize,
+    compression: ProofCompression,
+    clock: Clock,
+    proofs: mpsc::Receiver<cluster_levels::JoinInput>,
+    local_free: mpsc::Receiver<()>,
+    bits: mpsc::Receiver<cluster_levels::WPlanBits>,
+) -> Result<JoinOut, Error> {
+    let mut local = None;
+    let mut remote: Vec<_> = (0..workers).map(|_| None).collect();
+    for artifact in artifacts.iter().take(owners.len()) {
+        match artifact {
+            JoinArtifact::Local(child, layout, rounds, groups, bounds) => {
+                local = Some((*child, layout, rounds, groups, bounds));
+            }
+            JoinArtifact::Worker(id, artifacts) => remote[id] = Some(artifacts),
+        }
+    }
+    let (local, layout, rounds, groups, bounds) =
+        local.ok_or_else(|| fail("missing local leaf artifacts"))?;
+    let children = leaves_in_order(owners, local_leaf, local, &mut remote, |leaf, artifacts| {
+        worker_child(
+            artifacts,
+            groups[leaf],
+            &layout,
+            rounds,
+            bounds.leaves[leaf],
+        )
+    })?;
+    clock.mark("leaf-artifacts-ready");
+    let bits = bits.recv().map_err(|_| fail("missing the W plan bits"))?;
+    let (proof, points, level) = cluster_levels::w_prove(
+        children,
+        local_leaf,
+        bits,
+        compression,
+        clock,
+        proofs,
+        local_free,
+    )
+    .map_err(fail)?;
+    Ok(JoinOut::W(Box::new((proof, points, level))))
+}
+
 /// Test hook: the early join build panics or returns an error once every leaf's
 /// artifacts are in, so the tests can show either one ends in the fallback.
 #[cfg(test)]
@@ -2206,9 +2633,24 @@ fn open_levels(
         let local_proofs = proof_tx.clone();
         // A panic in the join build is an error of this attempt: the fallback
         // runs, the process does not unwind.
+        let w = cluster_levels::w_on();
+        let (bits_tx, bits_rx) = mpsc::channel();
         let join = (!closed).then(|| {
             scope.spawn(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if w {
+                        return build_w_join(
+                            artifacts_rx,
+                            owners,
+                            local_leaf,
+                            local,
+                            coordinator.compression,
+                            clock,
+                            proof_rx,
+                            free_rx,
+                            bits_rx,
+                        );
+                    }
                     build_join_from_artifacts(
                         artifacts_rx,
                         owners,
@@ -2219,6 +2661,7 @@ fn open_levels(
                         proof_rx,
                         free_rx,
                     )
+                    .map(|built| JoinOut::Built(Box::new(built)))
                 }))
                 .unwrap_or_else(|_| Err(fail("join build thread panicked")))
             })
@@ -2250,6 +2693,9 @@ fn open_levels(
                     arena,
                     clock,
                     |child| {
+                        if w {
+                            let _ = bits_tx.send(cluster_levels::WPlanBits::of(&plan));
+                        }
                         if let Some(tx) = local_artifacts.as_ref() {
                             clock.mark("leaf-artifacts-local");
                             let artifact = JoinArtifact::Local(
@@ -2361,6 +2807,24 @@ fn open_levels(
                     let Some(artifact_bytes) = received_artifacts[id] else {
                         return Err(wire::invalid("leaf proof arrived before its artifacts"));
                     };
+                    // Design W: a worker's second leaf frame is its wrap's proof.
+                    if w && streamed_proofs[id].is_some() {
+                        let reply: LeafProofReply = wire::decode(bytes)?;
+                        if reply.plan != bind.digest {
+                            return Err(wire::invalid("a W wrap proof for another plan"));
+                        }
+                        let leaf = owners
+                            .iter()
+                            .position(|&owner| owner == id)
+                            .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
+                        clock.mark(format_args!("w-wrap-received-W{id}"));
+                        handoff(format_args!(" target=w-join leaf={leaf}"));
+                        let _ = tx.send(cluster_levels::JoinInput::Proof(
+                            cluster_levels::W_WRAP_TAG + leaf,
+                            reply.proof,
+                        ));
+                        return Ok(());
+                    }
                     if artifact_bytes + bytes.len() > Kind::Leaf.limit() {
                         return Err(wire::invalid("leaf exceeds its combined byte limit"));
                     }
@@ -2424,11 +2888,17 @@ fn open_levels(
     if let Some(proof) = closed_proof {
         return Ok((proof, cluster_levels::JoinPoints::ready(Vec::new()), None));
     }
-    built_join
-        .ok_or_else(|| fail("missing early join"))?
-        .prove_streamed(clock, retained)
-        .map(|(proof, points)| (proof, points, Some(Box::new(plan))))
-        .map_err(fail)
+    match built_join.ok_or_else(|| fail("missing early join"))? {
+        JoinOut::Built(built) => built
+            .prove_streamed(clock, retained)
+            .map(|(proof, points)| (proof, points, Some(Box::new(plan))))
+            .map_err(fail),
+        JoinOut::W(w) => {
+            let (proof, points, level) = *w;
+            *retained = Some(level);
+            Ok((proof, points, Some(Box::new(plan))))
+        }
+    }
 }
 
 // An empty range uses the regular frame. Nonempty counts use the compact
@@ -2518,9 +2988,9 @@ pub(super) fn counts_digest(counts: &range::Counts) -> Result<Digest32, Error> {
 fn take_leaf_reply<R>(
     replies: &mut [Option<R>],
     owners: &[usize],
-    bound: &Digest32,
+    bound: &PlanSeal,
     id: usize,
-    plan: Digest32,
+    plan: PlanSeal,
     reply: R,
 ) -> WireResult<()> {
     if plan != *bound || !owners.contains(&id) || replies.get(id).is_none_or(Option::is_some) {
@@ -2997,7 +3467,7 @@ impl Worker<'_> {
             let (plan, leaf, pre, arena) =
                 range_leaf_inputs(derive_plan, open_groups, &bind, self.clock)?;
             // Test faults exercise the order and validation of artifact and proof frames.
-            let send_artifacts = |plan: Digest32, artifacts: LeafArtifacts, stage: &str| {
+            let send_artifacts = |plan: PlanSeal, artifacts: LeafArtifacts, stage: &str| {
                 self.socket
                     .send_sized_marked(
                         deadline,
@@ -3016,7 +3486,47 @@ impl Worker<'_> {
             // the complete proof, after the leaf level and its card are released.
             let (socket, attempt, clock, id) = (self.socket, self.attempt, self.clock, self.id);
             let plan_digest = bind.digest;
-            let (_child, proof, (pieces, piece_bytes)) = std::thread::scope(|scope| {
+            // Design W ([`cluster_levels::w_on`]: the range tier file states the W rule): this
+            // card proves its leaf's wrap too; no leaf pieces stream (the join takes the wrap's
+            // proof whole).
+            let w = cluster_levels::w_on();
+            let w_bits = cluster_levels::WPlanBits::of(&plan);
+            let (_child, proof, (pieces, piece_bytes), w_wrap) = std::thread::scope(|scope| {
+                let (wrap_tx, wrap_rx) = mpsc::channel::<crate::lfm::wlfm_leg::WlfmChild>();
+                // The W wrap streamed over this leaf's arena pieces beside the leaf's prove, its
+                // prebuild committed on this card as soon as it exists.
+                let (wpiece_tx, wpiece_rx) = mpsc::channel::<(usize, Vec<crate::lfm::LfmWord>)>();
+                let wrap_pre = w.then(|| {
+                    scope.spawn(move || {
+                        let child = wrap_rx
+                            .recv()
+                            .map_err(|_| "the W wrap's leaf never built".to_string())?;
+                        let (early_tx, early_rx) = mpsc::sync_channel(1);
+                        std::thread::scope(|inner| {
+                            let committer = inner.spawn(move || {
+                                early_rx
+                                    .recv()
+                                    .ok()
+                                    .map(|pre: crate::lfm::wlfm::WlfmPrebuild| {
+                                        pre.commit(crate::lfm::wlfm::StackPlace::Card)
+                                    })
+                                    .transpose()
+                            });
+                            let streamed = cluster_levels::w_stream_wrap(
+                                child.clone(),
+                                &w_bits,
+                                cluster_levels::W_WRAP_PROFILE,
+                                wpiece_rx,
+                                early_tx,
+                            );
+                            let build = committer
+                                .join()
+                                .unwrap_or_else(|_| Err("the W wrap commit panicked".into()));
+                            clock.mark("w-wrap-stream-done");
+                            Ok::<_, String>((child, streamed?, build?))
+                        })
+                    })
+                });
                 let (out_tx, out_rx) = mpsc::channel::<(usize, Vec<crate::lfm::LfmWord>)>();
                 let sender = scope.spawn(move || -> Result<_, Error> {
                     let (mut pieces, mut piece_bytes) = (0usize, 0usize);
@@ -3048,6 +3558,10 @@ impl Worker<'_> {
                     if fault_is("early-proof-first") {
                         return;
                     }
+                    if w {
+                        let _ = wpiece_tx.send((index, words));
+                        return;
+                    }
                     let _ = out_tx.send((index, words));
                 };
                 let proved = cluster_levels::prove_leaf_with_artifacts(
@@ -3057,6 +3571,9 @@ impl Worker<'_> {
                     arena,
                     self.clock,
                     |child| {
+                        if w {
+                            let _ = wrap_tx.send(child.clone());
+                        }
                         #[cfg(test)]
                         if fault_is("early-proof-first") {
                             return Ok(());
@@ -3111,11 +3628,22 @@ impl Worker<'_> {
                 )
                 .map_err(fail);
                 drop(out_tx);
+                drop(wpiece_tx);
+                drop(wrap_tx);
                 let stats = sender
                     .join()
                     .map_err(|_| fail("leaf piece sender panicked"))??;
                 let (child, proof) = proved?;
-                Ok::<_, Error>((child, proof, stats))
+                let w_wrap = match wrap_pre {
+                    Some(handle) => Some(
+                        handle
+                            .join()
+                            .map_err(|_| fail("the W wrap prebuild panicked"))?
+                            .map_err(fail)?,
+                    ),
+                    None => None,
+                };
+                Ok::<_, Error>((child, proof, stats, w_wrap))
             })?;
             if !skip_proof {
                 #[cfg(any(test, feature = "test-faults"))]
@@ -3127,19 +3655,63 @@ impl Worker<'_> {
                     proof
                 };
                 clock.mark("leaf-send-start");
-                let proof_bytes = socket
-                    .send_sized_marked(
-                        deadline,
-                        attempt,
-                        Kind::Leaf,
-                        &LeafProofReply {
-                            plan: plan_digest,
-                            proof,
-                        },
-                        Some((clock, &"leaf-proof")),
-                    )
-                    .map_err(fail)?;
-                clock.mark("leaf-sent");
+                // The wrap's leaf (for the unstreamed fallback): this leaf's proof, kept.
+                let w_wrap = w_wrap
+                    .map(|(wchild, streamed, build)| (wchild, streamed, build, proof.clone()));
+                let send_leaf = move || {
+                    socket
+                        .send_sized_marked(
+                            deadline,
+                            attempt,
+                            Kind::Leaf,
+                            &LeafProofReply {
+                                plan: plan_digest,
+                                proof,
+                            },
+                            Some((clock, &"leaf-proof")),
+                        )
+                        .map_err(fail)
+                };
+                let proof_bytes = if let Some((wchild, streamed, build, leaf_proof)) = w_wrap {
+                    let (sent, wrap) = std::thread::scope(|scope| {
+                        let sent = scope.spawn(send_leaf);
+                        let wrap = cluster_levels::w_prove_streamed_wrap(
+                            streamed,
+                            build,
+                            (&wchild, &leaf_proof),
+                            clock,
+                            None,
+                        )
+                        .map(|(proof, _)| proof)
+                        .map_err(fail);
+                        (
+                            sent.join()
+                                .unwrap_or_else(|_| Err(fail("the leaf sender panicked"))),
+                            wrap,
+                        )
+                    });
+                    let sent = sent?;
+                    let wrap = wrap?;
+                    clock.mark("leaf-sent");
+                    let wrap_bytes = socket
+                        .send_sized_marked(
+                            deadline,
+                            attempt,
+                            Kind::Leaf,
+                            &LeafProofReply {
+                                plan: plan_digest,
+                                proof: wrap,
+                            },
+                            Some((clock, &"w-wrap-proof")),
+                        )
+                        .map_err(fail)?;
+                    clock.mark_with("w-wrap-sent", format_args!(" bytes={wrap_bytes}"));
+                    sent
+                } else {
+                    let sent = send_leaf()?;
+                    clock.mark("leaf-sent");
+                    sent
+                };
                 eprintln!(
                     "CLUSTER TCP: worker {id} leaf: {pieces} pieces {piece_bytes} bytes, then the whole proof {proof_bytes} bytes"
                 );
@@ -3185,7 +3757,7 @@ impl Worker<'_> {
 fn faulted_shapes(
     artifacts: LeafArtifacts,
     rounds: Option<u8>,
-    bound: Option<stark::config::Commitment>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<LeafArtifacts, String> {
     if fault_is("oversized-leaf") {
         // One chip table a variable above the format's chip cut.
@@ -3206,7 +3778,7 @@ fn faulted_shapes(
 fn faulted_shapes(
     artifacts: LeafArtifacts,
     _: Option<u8>,
-    _: Option<stark::config::Commitment>,
+    _: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<LeafArtifacts, String> {
     Ok(artifacts)
 }
@@ -3223,7 +3795,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// Test only: on the coordinator's thread, the sealed plan's digest of
     /// its last attempt.
-    pub(crate) static SEAL_DIGEST: std::cell::Cell<Option<Digest32>> =
+    pub(crate) static SEAL_DIGEST: std::cell::Cell<Option<PlanSeal>> =
         const { std::cell::Cell::new(None) };
     /// Test only: on the coordinator's thread, its id and its groups' labels
     /// by owner, as it committed them.
@@ -3486,6 +4058,7 @@ struct WorkerListener<'a> {
     listener: TcpListener,
     token: &'a Digest32,
     context: Digest32,
+    release: ReleaseFiles,
     id: usize,
     last_rejection: Option<Instant>,
 }
@@ -3546,6 +4119,7 @@ impl<'a> WorkerListener<'a> {
             )));
         }
         check_memory_format(format)?;
+        let release = ReleaseFiles::loaded_to_prove().map_err(fail)?;
         lock_block_pool();
         let profile = profile(opts, format);
         let context = match guest {
@@ -3559,6 +4133,7 @@ impl<'a> WorkerListener<'a> {
             listener,
             token,
             context,
+            release,
             id,
             last_rejection: None,
         })
@@ -3572,7 +4147,14 @@ impl<'a> WorkerListener<'a> {
     ) -> Option<Connection> {
         let result = (|| {
             stream.set_nonblocking(false)?;
-            let socket = wire::authenticate(stream, deadline, self.token, &self.context, false)?;
+            let socket = wire::authenticate(
+                stream,
+                deadline,
+                self.token,
+                &self.context,
+                &self.release,
+                false,
+            )?;
             if resident {
                 socket.session_keepalive()?;
             }
@@ -3776,12 +4358,9 @@ fn serve_attempt(
             if btx.send(message).is_err() {
                 return;
             }
+            let finish_by = Instant::now() + topology.open + topology.startup;
             let finish = reader
-                .receive(
-                    Instant::now() + topology.open + topology.startup,
-                    Some(attempt),
-                    &[Kind::Finish],
-                )
+                .receive(finish_by, Some(attempt), &[Kind::Finish])
                 .map(|_| ());
             if finish.is_err() {
                 cancelled.store(true, Ordering::Relaxed);
@@ -3947,7 +4526,7 @@ pub(crate) fn prove_range_levels(
     format: &BlockFormat,
     options: &BlockOptions,
     compression: ProofCompression,
-) -> Result<(RangeLevels, Clock, u64), Error> {
+) -> Result<(RangeOutcome, Clock, u64), Error> {
     let elf = guest.program().elf;
     let session = guest.session();
     let cuts: &[usize] = topology.range_cuts();
@@ -4038,7 +4617,7 @@ fn prove_ranges_as(
     options: &BlockOptions,
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
-) -> Result<(RangeLevels, u64), Error> {
+) -> Result<(RangeOutcome, u64), Error> {
     crate::block_whir::checked_base(&format.zf.base)?;
     prove_ranges_with(
         coordinator,
@@ -4250,7 +4829,7 @@ fn prove_ranges_with(
     options: &BlockOptions,
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
-) -> Result<(RangeLevels, u64), Error> {
+) -> Result<(RangeOutcome, u64), Error> {
     let start = Instant::now();
     let clock = coordinator.clock;
     let guest = BlockProgram::loaded(elf, program);
@@ -4344,20 +4923,26 @@ fn prove_ranges_with(
                     let read = || {
                         // The worker's inputs and BeginCommit, beside the
                         // coordinator's own range.
+                        let now = Instant::now();
+                        let by = now + coordinator.topology.commit;
+                        let answer_by = match coordinator.brief.get(id) {
+                            Some(true) => by.min(now + REFUSED_PATIENCE),
+                            _ => by,
+                        };
                         let request = send_requested_inputs(
                             peer,
-                            Instant::now() + coordinator.topology.commit,
+                            (answer_by, by),
                             attempt,
                             (!coordinator.resident).then_some(elf),
                             input,
                         )
-                        .map_err(peer_io)?;
+                        .map_err(peer_io_of(id))?;
                         clock.mark_with(
                             format_args!("input-sent-W{id}"),
                             format_args!(" elf={} input={}", request.elf, request.input),
                         );
                         peer.write_frame(deadline, Kind::BeginCommit, attempt, &[])
-                            .map_err(peer_io)?;
+                            .map_err(peer_io_of(id))?;
                         let mut reader = peer.reader();
                         // The counts frame may come
                         // before the stream's close or the range's
@@ -4371,7 +4956,7 @@ fn prove_ranges_with(
                             }
                             let (_, kind, bytes) = reader
                                 .receive(deadline, Some(attempt), &kinds)
-                                .map_err(peer_io)?;
+                                .map_err(peer_io_of(id))?;
                             if kind == want {
                                 return Ok::<_, Error>(bytes);
                             }
@@ -4395,7 +4980,7 @@ fn prove_ranges_with(
                             None => {
                                 let (_, kind, bytes) = reader
                                     .receive(deadline, Some(attempt), COUNT_KINDS)
-                                    .map_err(peer_io)?;
+                                    .map_err(peer_io_of(id))?;
                                 clock.mark(format_args!("range-counts-received-W{id}"));
                                 (kind, bytes)
                             }
@@ -4449,7 +5034,10 @@ fn prove_ranges_with(
             return Err(cause.clone());
         }
         let mut metas = metas
-            .ok_or_else(|| fail("missing range receipt"))
+            .ok_or_else(|| match Instant::now() >= deadline {
+                true => Error::ClusterStalled(None, "cluster TCP: no range receipt in time".into()),
+                false => fail("missing range receipt"),
+            })
             .map_err(stop)?;
         clock.mark("range-metas-done");
         // Which earlier ranges state SHA-256 call tables: each one's
@@ -4587,7 +5175,8 @@ fn prove_ranges_with(
             stamps,
             join_commits,
         )
-        .map(|proof| (proof, cycles))
+        .and_then(|proof| proof.ok_or_else(|| fail("range levels: no proof")))
+        .map(|proof| (RangeOutcome::Levels(Box::new(proof)), cycles))
         .map_err(stop)
     })
 }
@@ -5047,15 +5636,16 @@ struct InputRequest {
     input: bool,
 }
 
+/// `answer_by`: when the worker's first answer to the job is due; `deadline`: when its inputs are.
 fn send_requested_inputs(
     socket: &Connection,
-    deadline: Instant,
+    (answer_by, deadline): (Instant, Instant),
     attempt: Attempt,
     elf: Option<&[u8]>,
     input: &[u8],
 ) -> WireResult<InputRequest> {
     let mut reader = socket.reader();
-    let (_, _, bytes) = reader.receive(deadline, Some(attempt), &[Kind::InputRequest])?;
+    let (_, _, bytes) = reader.receive(answer_by, Some(attempt), &[Kind::InputRequest])?;
     let request: InputRequest = wire::decode(&bytes)?;
     if request.elf && elf.is_none() {
         return Err(wire::invalid("worker requested the fixed session ELF"));
@@ -5093,6 +5683,13 @@ fn validate_start(
     range::validate_cuts(&start.cuts, window, options.max_rows.cpu)?;
     if start.elf_len == 0 || start.elf_len > ELF_LIMIT || start.input_len > INPUT_LIMIT {
         return Err(fail("ELF or private input exceeds cluster limits"));
+    }
+    if start.fixed != FIXED_OFF {
+        return Err(fail(format!(
+            "the start asks for route 2's fixed chain (request byte {}), which this build no \
+             longer has: refused",
+            start.fixed
+        )));
     }
     Ok(window)
 }
@@ -5248,6 +5845,7 @@ mod input_tests {
             input_len: input.len(),
             elf_hash: hash(elf),
             input_hash: hash(input),
+            fixed: FIXED_OFF,
         }
     }
 
@@ -5320,9 +5918,14 @@ mod input_tests {
                 coordinator
                     .send(deadline, attempt, Kind::Start, &start_for(elf, input))
                     .unwrap();
-                let request =
-                    send_requested_inputs(&coordinator, deadline, attempt, Some(elf), input)
-                        .unwrap();
+                let request = send_requested_inputs(
+                    &coordinator,
+                    (deadline, deadline),
+                    attempt,
+                    Some(elf),
+                    input,
+                )
+                .unwrap();
                 assert_eq!(
                     request,
                     InputRequest {
@@ -5457,6 +6060,7 @@ windows 2",
                 listener: listener.try_clone().unwrap(),
                 token,
                 context,
+                release: ReleaseFiles::default(),
                 id,
                 last_rejection: None,
             };
@@ -5565,6 +6169,7 @@ mod resident_transport_tests {
                 listener,
                 token: &TOKEN,
                 context: CONTEXT,
+                release: ReleaseFiles::default(),
                 id: 0,
                 last_rejection: None,
             },
@@ -5574,10 +6179,11 @@ mod resident_transport_tests {
     fn coordinator(address: SocketAddr) -> Connection {
         let deadline = Instant::now() + Duration::from_secs(2);
         wire::authenticate(
-            connect(address, deadline).unwrap(),
+            connect(address, deadline, deadline).unwrap(),
             deadline,
             &TOKEN,
             &CONTEXT,
+            &ReleaseFiles::default(),
             true,
         )
         .unwrap()
@@ -5597,6 +6203,139 @@ mod resident_transport_tests {
         );
         drop(state);
         sessions.idle(None).unwrap()
+    }
+
+    /// A worker never met gets the whole startup limit, as does any worker when no local proof can
+    /// take its place. One that answered is dialled for [`REFUSED_PATIENCE`] after its port
+    /// refuses, then once an attempt; the first refusal's time stays until it answers again.
+    #[test]
+    fn a_refusing_port_is_waited_for_only_before_its_worker_first_answers() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = port.local_addr().unwrap();
+        drop(port);
+        let dial = |seen: Seen, limit: Duration, local_proof: bool| {
+            let (t, deadline) = (Instant::now(), Instant::now() + limit);
+            let made = connect(address, deadline, seen.refused_until(deadline, local_proof));
+            let refused = made.unwrap_err().kind() == io::ErrorKind::ConnectionRefused;
+            assert!(refused, "{seen:?}");
+            t.elapsed()
+        };
+        let (short, long) = (Duration::from_millis(400), Duration::from_secs(60));
+        let gone = Seen::Gone { since: 5 };
+        assert!(dial(Seen::Never, short, true) >= short - Duration::from_millis(50));
+        for seen in [Seen::Up, gone] {
+            assert!(dial(seen, short, false) >= short - Duration::from_millis(50));
+        }
+        let up = dial(Seen::Up, long, true);
+        assert!(up >= REFUSED_PATIENCE - Duration::from_millis(50) && up < 2 * REFUSED_PATIENCE);
+        assert!(dial(gone, long, true) < REFUSED_PATIENCE / 2);
+
+        // A worker never met that nobody answers for after a whole limit is gone as well.
+        assert_eq!(Seen::Never.after(true, 9), Seen::Gone { since: 9 });
+        for (code, nobody) in [
+            (libc::ECONNREFUSED, true),
+            (libc::EHOSTUNREACH, true),
+            (libc::ENETUNREACH, true),
+            (libc::ECONNRESET, false),
+            (libc::ETIMEDOUT, false),
+        ] {
+            let error = io::Error::from_raw_os_error(code);
+            assert_eq!(nobody_there(&error), nobody, "{error}");
+        }
+        assert_eq!(Seen::Up.after(true, 9), Seen::Gone { since: 9 });
+        assert_eq!(gone.after(true, 9), gone);
+        assert_eq!(gone.after(false, 9), Seen::Up);
+        assert_eq!(
+            worker_gone_line(0, 1_000, 63_500),
+            "CLUSTER WORKER GONE W0 since_unix_ms=1000 for_s=62 PROVING LOCALLY"
+        );
+        assert_eq!(
+            worker_refused_line(0, "LAMBDA_DESIGNB_KC_BUNDLE"),
+            "CLUSTER WORKER REFUSED W0 why=LAMBDA_DESIGNB_KC_BUNDLE PROVING LOCALLY"
+        );
+        assert_eq!(
+            worker_stalled_line(0, "job"),
+            "CLUSTER WORKER STALLED W0 why=job PROVING LOCALLY"
+        );
+        assert_eq!(
+            worker_failed_line(0, "out of memory"),
+            "CLUSTER WORKER FAILED W0 PROVING LOCALLY: out of memory"
+        );
+    }
+
+    /// A worker of another build is turned away as [`Error::ClusterRefused`], kept for the log
+    /// line, and forgotten once a right one is accepted; a worker that hangs up in the handshake
+    /// stays a lost connection, which is retried, with its own word.
+    #[test]
+    fn a_refused_worker_is_named_until_a_right_one_is_accepted() {
+        let session = Session {
+            guest: SessionGuest {
+                elf: Vec::new(),
+                program: Elf {
+                    entry_point: 0,
+                    data: Vec::new(),
+                },
+                digest: [0; 32],
+            },
+            peers: Default::default(),
+            seen: Default::default(),
+            away: Default::default(),
+            keyed: false,
+        };
+        let (address, mut worker) = listener();
+        let shake = |context: &Digest32| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let stream = connect(address, deadline, deadline).unwrap();
+            let none = ReleaseFiles::default();
+            let made = wire::authenticate(stream, deadline, &TOKEN, context, &none, true);
+            session.shook_hands(0, made.as_ref().err());
+            made.err()
+        };
+        let word = || session.away.lock().unwrap().get(&0).cloned();
+        std::thread::scope(|scope| {
+            let served = scope.spawn(|| worker.accept(Instant::now() + STARTUP).map(|_| ()));
+            let error = shake(&[38; 32]).expect("another build");
+            assert!(matches!(
+                peer_io(io_context(error, "worker 0 startup")),
+                Error::ClusterRefused(message) if message.starts_with("cluster TCP: worker 0 ")
+            ));
+            assert_eq!(word(), Some(Away::Refused(wire::BUILD_OR_SETTINGS.into())));
+            assert!(shake(&CONTEXT).is_none());
+            assert_eq!(word(), None);
+            // A stalled one's listener may answer for it: only a proved block clears it.
+            session.passed_a_limit(Some(0), 1);
+            session.shook_hands(0, None);
+            assert!(session.stalled(0));
+            session.all_back();
+            assert!(!session.stalled(0));
+            // So does one that reported a failure, but it keeps the whole limits.
+            session.reported(Some(0), 1, "out of memory");
+            session.shook_hands(0, None);
+            assert_eq!(word(), Some(Away::Failed("out of memory".into())));
+            assert!(!session.stalled(0));
+            // Failed on one block and silent on the next: the second line says stalled, and the
+            // one after that block gets the short limits. The other way round it says failed.
+            session.passed_a_limit(Some(0), 1);
+            assert_eq!(word(), Some(Away::Stalled("job")));
+            assert!(session.stalled(0));
+            session.reported(Some(0), 1, "out of memory");
+            assert_eq!(word(), Some(Away::Failed("out of memory".into())));
+            session.all_back();
+            assert_eq!(word(), None);
+            served.join().unwrap().unwrap();
+        });
+        let hung_up = TcpListener::bind("127.0.0.1:0").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| drop(hung_up.accept().unwrap()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let stream = connect(hung_up.local_addr().unwrap(), deadline, deadline).unwrap();
+            let none = ReleaseFiles::default();
+            let error = wire::authenticate(stream, deadline, &TOKEN, &CONTEXT, &none, true)
+                .err()
+                .unwrap();
+            assert_eq!(refusal_word(&error).as_deref(), Some("closed-in-handshake"));
+            assert!(matches!(peer_io(error), Error::ClusterTransport(_)));
+        });
     }
 
     #[test]
@@ -5776,6 +6515,7 @@ mod repeat_tests {
             deadline,
             topology.endpoints[0].token.as_ref().unwrap(),
             &topology.context(0, &profile(opts, format)).unwrap(),
+            &ReleaseFiles::loaded().unwrap(),
             true,
         )
     }
@@ -5792,14 +6532,14 @@ mod repeat_tests {
             let deadline = Instant::now() + topology.startup;
             let address = topology.endpoints[0].address;
             let socket = authenticate_worker(
-                connect(address, deadline).unwrap(),
+                connect(address, deadline, deadline).unwrap(),
                 deadline,
                 &topology,
                 &opts,
                 &format,
             )
             .unwrap();
-            let queued = connect(address, deadline).unwrap();
+            let queued = connect(address, deadline, deadline).unwrap();
             let attempt = [1; 16];
             let start = Start {
                 cuts: vec![2],
@@ -5810,6 +6550,7 @@ mod repeat_tests {
                 input_len: 0,
                 elf_hash: hash(&[]),
                 input_hash: hash(&[]),
+                fixed: FIXED_OFF,
             };
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
             let error = socket
@@ -5860,6 +6601,7 @@ mod repeat_tests {
                 None,
             )
             .unwrap();
+            let RangeOutcome::Levels(proof) = proof;
             assert!(proof.1.is_some(), "two leaves");
         };
         std::thread::scope(|scope| {
@@ -5889,7 +6631,7 @@ mod repeat_tests {
             let attempt = wire::random().unwrap();
             assert_ne!(attempt, earlier);
             let deadline = Instant::now() + topology.startup;
-            let stream = connect(topology.endpoints[0].address, deadline).unwrap();
+            let stream = connect(topology.endpoints[0].address, deadline, deadline).unwrap();
             let socket = authenticate_worker(stream, deadline, &topology, &opts, &format).unwrap();
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
             // The worker discards the earlier Assign while it waits for its
@@ -5906,6 +6648,7 @@ mod repeat_tests {
                 compression: ProofCompression::DEFAULT,
                 finished: AtomicBool::new(false),
                 resident: false,
+                brief: Vec::new(),
             });
             worker.join().unwrap().unwrap();
         });
@@ -6075,6 +6818,26 @@ mod tests {
 
     #[test]
     fn peer_io_retries_only_kernel_timeouts() {
+        // A worker's own report names it and is not a lost connection; a host that cannot be
+        // reached is one.
+        let (coordinator, worker) = wire::tests::authenticated_pair();
+        report_error(&worker, [7; 16], &fail("out of\nmemory"));
+        let error = coordinator
+            .reader()
+            .receive(
+                Instant::now() + Duration::from_secs(2),
+                Some([7; 16]),
+                &[Kind::Leaf],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            peer_io(worker_context(error, 0, "leaf")),
+            Error::ClusterFailed(Some(0), message) if message.ends_with("out ofmemory")
+        ));
+        assert!(matches!(
+            peer_io(io::Error::from_raw_os_error(libc::EHOSTUNREACH)),
+            Error::ClusterTransport(_)
+        ));
         let kernel_timeout = || io::Error::from_raw_os_error(libc::ETIMEDOUT);
         assert!(matches!(
             peer_io(kernel_timeout()),
@@ -6087,13 +6850,13 @@ mod tests {
 
         let deadline = wire::remaining(Instant::now()).unwrap_err();
         assert!(matches!(
-            peer_io(io_context(deadline, "worker 0 startup")),
-            Error::Prover(_)
+            peer_io(worker_context(deadline, 0, "startup")),
+            Error::ClusterStalled(Some(0), _)
         ));
         let would_block = io::Error::from_raw_os_error(libc::EAGAIN);
         assert!(matches!(
             peer_io(io_context(would_block, "worker 0 startup")),
-            Error::Prover(_)
+            Error::ClusterStalled(None, _)
         ));
     }
 
@@ -6206,11 +6969,54 @@ mod tests {
         assert_eq!(HOST_LANE_THREADS.load(Ordering::Relaxed), started);
     }
 
+    /// The plan seal Bind and every leaf reply carry is one node of the
+    /// build's hash (40 bytes under `blake2b-320`, its tail hash output) and
+    /// survives the wire whole: a seal that differs in its last byte, or a plan
+    /// whose root or answer differs in its last byte or coordinate, is another
+    /// plan, and a leaf reply under it is refused.
+    #[test]
+    fn a_plan_seal_is_one_node_and_its_last_byte_is_checked() {
+        const NODE: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+        let answer = FieldElement::<E>::from(7u64);
+        let plan = || SealedPlan::<E> {
+            statement: vec![vec![1, 2, 3]],
+            groups: vec![Committed {
+                roots: vec![[5; NODE]],
+                answers: vec![answer, answer],
+                prepared_roots: Vec::new(),
+                local_digests: vec![[6; NODE]],
+            }],
+            derived: Vec::new(),
+        };
+        let seal: PlanSeal = plan().digest();
+        assert_eq!(seal.len(), NODE);
+        #[cfg(feature = "blake2b-320")]
+        assert_ne!(seal[32..], [0u8; 8], "the seal's tail is hash output");
+        let reply = LeafPieceReply::new(seal, 0, &[]);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&reply).unwrap();
+        let back: LeafPieceReply = wire::decode(&bytes).unwrap();
+        assert_eq!(back.plan, seal, "the whole seal crosses the wire");
+        let mut moved = plan();
+        moved.groups[0].roots[0][NODE - 1] ^= 1;
+        assert_ne!(moved.digest(), seal, "a root's last byte");
+        let mut moved = plan();
+        let mut coords = *moved.groups[0].answers[1].value();
+        let last = coords.len() - 1;
+        coords[last] += FieldElement::<math::field::goldilocks::GoldilocksField>::one();
+        moved.groups[0].answers[1] = FieldElement::<E>::new(coords);
+        assert_ne!(moved.digest(), seal, "an answer's last coordinate");
+        let mut other = seal;
+        other[NODE - 1] ^= 1;
+        let mut replies = vec![None; 1];
+        assert!(take_leaf_reply(&mut replies, &[0], &seal, 0, other, ()).is_err());
+        assert!(take_leaf_reply(&mut replies, &[0], &seal, 0, seal, ()).is_ok());
+    }
+
     #[test]
     fn a_worker_leaf_is_refused_unless_once_from_an_owner_for_the_bound_plan() {
         // Three workers and the coordinator (machine 3); worker 1 owns no leaf.
         let owners = [3, 0, 2];
-        let bound = [7; 32];
+        let bound = [7; multilinear::whir_hash::WHIR_DIGEST_BYTES];
         let refused = |replies: &mut [Option<u32>], id, plan, reply| {
             let before = replies.to_vec();
             let error = take_leaf_reply(replies, &owners, &bound, id, plan, reply).unwrap_err();
@@ -6225,7 +7031,12 @@ mod tests {
         let mut replies = vec![None; 3];
         take_leaf_reply(&mut replies, &owners, &bound, 0, bound, 10).unwrap();
         // Stale: another attempt's plan.
-        refused(&mut replies, 2, [8; 32], 12);
+        refused(
+            &mut replies,
+            2,
+            [8; multilinear::whir_hash::WHIR_DIGEST_BYTES],
+            12,
+        );
         // Duplicate: a second leaf from worker 0.
         refused(&mut replies, 0, bound, 11);
         // Unexpected: worker 1 owns no leaf.
@@ -6285,10 +7096,11 @@ mod tests {
                 let deadline = Instant::now() + topology.startup;
                 let endpoint = &topology.endpoints[0];
                 let socket = wire::authenticate(
-                    connect(endpoint.address, deadline).unwrap(),
+                    connect(endpoint.address, deadline, deadline).unwrap(),
                     deadline,
                     endpoint.token.as_ref().unwrap(),
                     &topology.context(0, &profile(&opts, &format)).unwrap(),
+                    &ReleaseFiles::loaded().unwrap(),
                     true,
                 )
                 .unwrap();
@@ -6305,11 +7117,13 @@ mod tests {
                     input_len: 0,
                     elf_hash: [0; 32],
                     input_hash: hash(&[]),
+                    fixed: FIXED_OFF,
                 };
                 socket.send(deadline, attempt, Kind::Start, &start).unwrap();
                 let error = if want == "input digests disagree" {
                     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-                    send_requested_inputs(&socket, deadline, attempt, Some(&elf), &[]).unwrap_err()
+                    send_requested_inputs(&socket, (deadline, deadline), attempt, Some(&elf), &[])
+                        .unwrap_err()
                 } else {
                     socket
                         .reader()
@@ -6362,6 +7176,10 @@ mod tests {
     /// Mutation: the worker waits only startup for the second attempt, gives
     /// up before it is dialed, and the second proof fails.
     #[test]
+    #[cfg_attr(
+        feature = "canon-tiers",
+        ignore = "proves two range files: these builds prove one only with their release files"
+    )]
     fn a_repeated_worker_serves_an_attempt_started_after_its_startup_limit() {
         let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
         let sockets = [reserve(), reserve()];
@@ -6397,8 +7215,9 @@ mod tests {
                     &options,
                     &topology,
                     ProofCompression::DEFAULT,
+                    false,
                 )
-                .and_then(cluster_levels::check_shipment)
+                .and_then(|shipment| cluster_levels::check_shipment(shipment, None))
             };
             prove().expect("the first attempt proves");
             std::thread::sleep(between);
