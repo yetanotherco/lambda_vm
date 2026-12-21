@@ -3,7 +3,6 @@ module
 public import LambdaVM.Field
 public import LambdaVM.Mu
 public import LambdaVM.Buses.Reg
-public import LambdaVM.Templates.Add
 
 @[expose] public section
 
@@ -26,8 +25,8 @@ constant `final_pc_ts` on the PC's.
 So there is no `circuit` here, for the same reason as in `Tables/Decode.lean`: soundness over
 an empty constraint set is `True`, and writing it would assert nothing. What the model states
 is the table's shape and the three interactions, and `lean_diff_register` differentiates the
-interactions against `register.rs:279`, and `traceRow` against `generate_trace`, cell by cell,
-on the register file `Export.lean` builds.
+interactions against `register::inrow::bus_interactions`, and `traceRow` against
+`generate_trace`, cell by cell, on the register file `Export.lean` builds.
 
 ## What binds INIT and FINI
 
@@ -63,13 +62,19 @@ def wordsPerRegister : ℕ := 2
 def registerOfRow (row : ℕ) : ℕ :=
   if row = 32 then 254 else if row = 33 then 255 else row
 
-/-- `register_base_address`: where a register's two words start. `x254` and `x255` sit at the
-top of the address space so that `x0`-`x31` keep `2 * i`. -/
+/-- `register_base_address`: where a register's two words start. The Rust spells out `x254` and
+`x255` as their own cases, 508 and 510, but those are `2 * 254` and `2 * 255`: the function is
+`2 * reg` on every register (`registerBaseAddress_eq`). `lean_diff_register` compares it with
+`register_base_address` on the 34 registers. -/
 def registerBaseAddress (reg : ℕ) : ℕ :=
   if reg = 254 then 508 else if reg = 255 then 510 else 2 * reg
 
 /-- The row the PC lives on. `preprocessed_columns` writes `IS_PC = (row == 33)`. -/
 def pcRow : ℕ := 33
+
+theorem registerBaseAddress_eq (reg : ℕ) : registerBaseAddress reg = 2 * reg := by
+  simp only [registerBaseAddress]
+  split_ifs <;> omega
 
 theorem registerOfRow_lt {row : ℕ} (h : row < numRegisters) : registerOfRow row < 256 := by
   simp only [registerOfRow, numRegisters] at *
@@ -83,13 +88,12 @@ theorem registerOfRow_injective {a b : ℕ} (ha : a < numRegisters) (hb : b < nu
   simp only [registerOfRow, numRegisters] at *
   split_ifs at h <;> omega
 
-/-- The two words of distinct registers do not overlap, which is what lets `x254` and `x255`
-sit at 508 and 510 rather than at `2 * 254`. Stated on the registers this table holds. -/
-theorem registerBaseAddress_injective {a b : ℕ} (ha : a < numRegisters) (hb : b < numRegisters)
-    (h : registerBaseAddress (registerOfRow a) = registerBaseAddress (registerOfRow b)) :
-    a = b := by
-  simp only [registerBaseAddress, registerOfRow, numRegisters] at *
-  split_ifs at h <;> omega
+/-- Distinct registers start at distinct addresses, for every register and not only the 34 this
+table holds; with every base even (`registerBaseAddress_eq`), their two words do not overlap. -/
+theorem registerBaseAddress_injective {a b : ℕ}
+    (h : registerBaseAddress a = registerBaseAddress b) : a = b := by
+  rw [registerBaseAddress_eq, registerBaseAddress_eq] at h
+  omega
 
 /-- Every register word sits below 512. Note that `NUM_REGISTER_ADDRESSES` is `34 * 2 = 68`,
 the *count* of addresses, not the span: `x0`-`x31` take 0-63 and `x254`, `x255` take 508-511,
@@ -125,7 +129,7 @@ def finalMsg {F : Type} (r : Row F) : Reg.Msg F :=
 def finalPcMsg {F : Type} (finalPcTs : F) (r : Row F) : Reg.Msg F :=
   ⟨r.offset, finalPcTs, ⟨r.fini0, r.fini1⟩⟩
 
-/-- The chip's interactions (`register.rs:279`). `finalPcTs` is the constant the AIR is built
+/-- The chip's interactions (`register::inrow::bus_interactions`). `finalPcTs` is the constant the AIR is built
 with: where the last CPU row produces its `next_pc` token (`cpu::final_pc_timestamp`). It
 changes with every proof's CPU row count, which is why `create_register_air` is never cached.
 
@@ -222,7 +226,7 @@ very token it pulls: `is_pc` is zero there, so the `final_pc_ts` pull has multip
 the `T` pull has `1`, the same as the push. The honest trace's padding adds nothing to the
 `REG` balance.
 
-`register.rs:177` states this in prose. Here it is both halves: the multiplicities (`is_pc` is
+The doc of `register::inrow` states this in prose. Here it is both halves: the multiplicities (`is_pc` is
 zero, so the push and the `T` pull both count once and the PC pull not at all) and the
 messages (the pushed and the pulled token are equal).
 
@@ -239,23 +243,23 @@ theorem padding_cancels (init fini : ℕ → ℕ) (finalTs : ℕ → Option ℕ)
 
 /-- **What any padding row puts on the bus, whatever its `TS`.** The verifier fixes the six
 preprocessed columns, so a padding row has `reg`, `init`, `fini` and `is_pc` zero, but `TS` is
-committed and unconstrained. With `is_pc` zero the `final_pc_ts` pull has multiplicity zero,
-and the two tokens the row does move -- the push at timestamp `1` and the pull at `TS` -- are
-both for `x0` and both carry the value zero.
+committed and unconstrained. With `is_pc` zero the `final_pc_ts` pull has multiplicity `0` and
+the `T` pull `1 - is_pc = 1`, and the two tokens the row does move -- the push at timestamp `1`
+and the pull at `TS` -- are both for `x0` and both carry the value zero.
 
 When `TS ≠ 1` the two do not cancel: the row opens a token for `x0` at timestamp `1` and closes
-one at `TS`, both of value zero. The argument that this is harmless is that `x0` reads zero at
-every timestamp, so an extra zero token for it tells a reader of `x0` nothing it could not
-already rely on. That argument is about the `REG` chain as a whole and is not proven here. -/
+one at `TS`, both of value zero. Why that is harmless is an argument about the `REG` chain as a
+whole -- what the other users of the bus may put on it for `x0` -- and it is neither proven nor
+checked here; it is left for when that chain is modelled. -/
 theorem padding_tokens (r : Row (F p))
     (hoff : r.offset = 0) (hinit0 : r.init0 = 0) (hinit1 : r.init1 = 0)
-    (hfini0 : r.fini0 = 0) (hfini1 : r.fini1 = 0) :
-    initMsg r = ⟨0, 1, ⟨0, 0⟩⟩ ∧ finalMsg r = ⟨0, r.ts, ⟨0, 0⟩⟩ := by
-  simp [initMsg, finalMsg, hoff, hinit0, hinit1, hfini0, hfini1]
+    (hfini0 : r.fini0 = 0) (hfini1 : r.fini1 = 0) (hpc : r.isPc = 0) :
+    1 - r.isPc = 1 ∧ initMsg r = ⟨0, 1, ⟨0, 0⟩⟩ ∧ finalMsg r = ⟨0, r.ts, ⟨0, 0⟩⟩ := by
+  simp [initMsg, finalMsg, hoff, hinit0, hinit1, hfini0, hfini1, hpc]
 
 /-- The `final_pc_ts` the export is taken at. The AIR's constant changes with every proof, so
-the differential has to agree on one value; `lean_diff_register` calls
-`register::inrow::bus_interactions` with this one. It is deliberately neither `0` nor `1`,
+the differential has to agree on one value; `register_trace.json` carries this one and
+`lean_diff_register` calls `register::inrow::bus_interactions` with it. It is deliberately neither `0` nor `1`,
 the two values a model is most likely to have written in place of the parameter: `1` is the
 initial token's timestamp. At either, such a model would match the export; at `1234567` it
 does not. -/

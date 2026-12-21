@@ -405,12 +405,11 @@ theorem eval_vget {n : ℕ} (env : Environment (F p)) (v : fields n (Expression 
 /-! ### From bytes to lanes
 
 Every hypothesis the circuit hands over is about one byte. Every statement the `Core` makes is
-about one 64-bit lane. These three carry one to the other, and they are the only place that
-crossing happens. -/
+about one 64-bit lane. These lemmas carry one to the other, together with `laneOf_xor`,
+`laneOf_xor_of` and `laneOf_and_of` below. -/
 
 /-- Eight byte equations compose into one lane equation, for any of the three bitwise
-operations: `ofBytes` is `horner`, and `BytewiseCore.compose` is the composition law. This is
-the only place the model crosses from a byte to a lane. -/
+operations: `ofBytes` is `horner`, and `BytewiseCore.compose` is the composition law. -/
 theorem lane_of_bytes {g f} (hg : BytewiseCore.Bitwise g f)
     (hlt : ∀ x y, x < 2 ^ 8 → y < 2 ^ 8 → g x y < 2 ^ 8) {a b c : ℕ → ℕ}
     (ha : ∀ i < 8, a i < 2 ^ 8) (hb : ∀ i < 8, b i < 2 ^ 8)
@@ -1254,9 +1253,10 @@ round is the permutation with a zero constant, since `rcOf` is `0` there. That a
 never reaches the output is the job of whatever counts the rounds, not of this row.
 
 Nothing is assumed of the `start` bytes. They are free witness, but every one of them enters
-a `LOCAL_BYTE_ALU[XOR]` lookup (lanes `y = 0` and `y = 1` through the parity chain's first stage,
-the rest through θ's final XOR), and `LOCAL_BYTE_ALU`'s operands are bytes, so their range is a
-conclusion too, and so is that of the `chi` and `iota` bytes the chip pulls. They are stated:
+a `LOCAL_BYTE_ALU[XOR]` lookup of the parity chain (lane `y = 0` as stage `0`'s first operand,
+lane `y ≥ 1` as stage `y − 1`'s second), and `LOCAL_BYTE_ALU`'s operands are bytes, so their
+range is a conclusion too, and so is that of the `chi` and `iota` bytes the chip pulls. They are
+stated:
 `inState` and `outState` are lanes read from those bytes, so without the ranges the lane
 equation would not pin the 200 bytes on the `KECCAK` wire. That is what makes
 `Buses/Keccak.lean`'s `Guarantees = True` harmless: the chip owes nothing to its puller and

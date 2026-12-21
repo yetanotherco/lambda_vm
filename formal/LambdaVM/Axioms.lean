@@ -97,7 +97,6 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.KECCAK_ROUND.wireToLane_statePos
 #print axioms LambdaVM.Keccak.statePos_eq_stateCol_iff
 
-
 -- DECODE. The chip has no constraints and no `circuit`, the way `KeccakRc` has none: its
 -- value columns are preprocessed from the program and its one interaction carries them
 -- unchanged. So `table` is what the model asserts, and the three lines after it are the
@@ -113,10 +112,11 @@ soundness theorem or global row theorem.
 -- chip's whole content is its three `REG` interactions, which `lean_diff_register` pins, and
 -- the table's shape, which these lines do. `registerOfRow_injective` is the one that matters
 -- for balance -- each register has one initial and one final token among its 34 rows -- and
--- `registerBaseAddress_injective` is its counterpart on the word addresses, where `x254` and
--- `x255` sit apart from `x0`-`x31`.
+-- `registerBaseAddress_injective` is its counterpart on the word addresses, which are `2 * reg`
+-- for every register (`registerBaseAddress_eq`).
 #print axioms LambdaVM.REGISTER.registerOfRow_injective
 #print axioms LambdaVM.REGISTER.registerOfRow_lt
+#print axioms LambdaVM.REGISTER.registerBaseAddress_eq
 #print axioms LambdaVM.REGISTER.registerBaseAddress_injective
 #print axioms LambdaVM.REGISTER.registerBaseAddress_lt
 -- And what `generate_trace` writes, which is where the four `precomputed = true` entries of
