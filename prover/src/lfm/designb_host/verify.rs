@@ -107,31 +107,38 @@ pub(crate) fn check_macros_pin(
 ) -> Result<(), String> {
     #[cfg(feature = "canon-tiers")]
     if let Some((path, file)) = release_macros()? {
-        let digest = &file.digest;
-        match key.and_then(|k| k.designb_macros()) {
-            Some(pin) if pin == *digest => {
-                MACROS_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            Some(pin) => {
-                return Err(format!(
-                    "the design B release macros {path} (digest {}) are not the ones the verifier \
-                     key pins ({}): refused",
-                    hex32(digest),
-                    hex32(&pin)
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "the design B release macros {path} (digest {}): the verifier key pins no \
-                     release macros: refused",
-                    hex32(digest)
-                ));
-            }
-        }
+        macros_pin_holds(path, &file.digest, key)?;
+        MACROS_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     #[cfg(not(feature = "canon-tiers"))]
     let _ = key;
     Ok(())
+}
+
+/// [`check_macros_pin`]'s rule: the release macros of digest `digest` (the file at `path`) against
+/// the pin of `key`. It touches no state and is built in every test set, so each refusal is
+/// tested without the release files.
+#[cfg(any(test, feature = "canon-tiers"))]
+fn macros_pin_holds(
+    path: &str,
+    digest: &[u8; 32],
+    key: Option<&super::super::verifier_key::VerifierKey>,
+) -> Result<(), String> {
+    let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    match key.and_then(|k| k.designb_macros()) {
+        Some(pin) if pin == *digest => Ok(()),
+        Some(pin) => Err(format!(
+            "the design B release macros {path} (digest {}) are not the ones the verifier key \
+             pins ({}): refused",
+            hex(digest),
+            hex(&pin)
+        )),
+        None => Err(format!(
+            "the design B release macros {path} (digest {}): the verifier key pins no release \
+             macros: refused",
+            hex(digest)
+        )),
+    }
 }
 
 /// ★ The level-1 ROM ([`KEY_ENV`]) is taken only if the verifier key pins the digest of the bytes
@@ -2814,6 +2821,38 @@ mod tests {
         let why = pin_then_parse(&file, Some(file.digest), parse).unwrap_err();
         assert_eq!((parsed.get(), why.as_str()), (1, "not a DBROM002 file"));
         assert!(file.take().is_none());
+    }
+
+    /// ★ The release macros are taken only under a key that pins their digest: with no key, under
+    /// a key that pins no macros, and under a key that pins other macros they are refused by name;
+    /// under the key that pins them they are taken.
+    #[test]
+    fn macros_pin_refuses_no_key_no_pin_and_another_pin() {
+        use super::super::super::verifier_key::VerifierKey;
+        let digest = [0xab; 32];
+        let ab = "ab".repeat(32);
+        let why = macros_pin_holds("m.bin", &digest, None).unwrap_err();
+        let unpinned = format!(
+            "the design B release macros m.bin (digest {ab}): the verifier key pins no release \
+             macros: refused"
+        );
+        assert_eq!(why, unpinned);
+        let bare = VerifierKey::new(b"elf");
+        assert_eq!(
+            macros_pin_holds("m.bin", &digest, Some(&bare)).unwrap_err(),
+            unpinned
+        );
+        let other = VerifierKey::new(b"elf").with_designb_macros([0xcd; 32]);
+        assert_eq!(
+            macros_pin_holds("m.bin", &digest, Some(&other)).unwrap_err(),
+            format!(
+                "the design B release macros m.bin (digest {ab}) are not the ones the verifier \
+                 key pins ({}): refused",
+                "cd".repeat(32)
+            )
+        );
+        let pinned = VerifierKey::new(b"elf").with_designb_macros(digest);
+        assert_eq!(macros_pin_holds("m.bin", &digest, Some(&pinned)), Ok(()));
     }
 
     /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.
