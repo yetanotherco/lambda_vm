@@ -35,6 +35,9 @@ public import LambdaVM.Buses.Reg
 public import LambdaVM.Tables.MemwR
 public import LambdaVM.Tables.Cpu32
 public import LambdaVM.Tables.Register
+public import LambdaVM.Buses.Ecall
+public import LambdaVM.Buses.MemWord
+public import LambdaVM.Buses.MemWordMsg
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
 public import LambdaVM.Buses.Canonical
