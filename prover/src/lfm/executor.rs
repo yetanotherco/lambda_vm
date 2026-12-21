@@ -1447,7 +1447,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         setup_fast: bool,
         in_order: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, in_order, None)
+        Self::pieced_with(
+            program, pieces, lean_tap, bucketed, setup_fast, in_order, None,
+        )
     }
 
     /// [`Self::new_pieced_in_order`] with its setup (the need pass and the schedule) already made
