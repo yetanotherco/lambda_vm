@@ -476,8 +476,8 @@ constrain those flags to be bits. They are bits because `MSB16` returned them.
 nothing, so `component_rows_correct` discharges `witness.Assumptions` rather
 than leaving it to the caller, and the conclusion is about rows: for any witness
 whose constraints hold, whose channels carry few enough interactions for the
-balance check and whose channels balance, every `DVRM` row carries the quotient
-and remainder of its two operands, signed or unsigned, with the division-by-zero
+balance check and whose channels balance, every active `DVRM` row (`μ ≠ 0`)
+carries the quotient and remainder of its two operands, signed or unsigned, with the division-by-zero
 and overflow cases the spec names. That is the shape `eq_rows_correct` has and
 `LtStaged` still lacks.
 
@@ -551,9 +551,11 @@ Scope limits, not bugs. Each is also noted where it applies.
   the Sail results of 22 RV64 shift, set-less-than and branch-condition
   instructions, assuming the operands the CPU sends. The CPU is not modelled,
   and the stand-in consumers inside `LtStaged` and `DvrmStaged` conclude `True`,
-  so they keep the ensemble theorems from being vacuous without saying anything
-  about meaning. "Proved against the spec" means `spec/main@2eaf1f080`, not the
-  `spec/` copy in this repository.
+  so they make active rows admissible without saying anything about meaning.
+  No lemma here exhibits a balanced witness with an active row: the consumer
+  removes the reason the theorems were vacuous, but non-vacuity is not proven.
+  "Proved against the spec" means `spec/main@2eaf1f080`, not the `spec/` copy
+  in this repository.
 
 ## Known differences from the Rust prover
 
