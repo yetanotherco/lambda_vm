@@ -251,10 +251,9 @@ theorem hwOf_rotl64 {a s : ℕ} (ha : a < 2 ^ 64) (hs : s < 16) :
     (hwslLeft_add_hwslRight_lt (h := hwOf a 3) (hwOf_lt a 2) (le_of_lt hs))
 
 /-- A rotation by any amount below 64 stays a lane. -/
-theorem rotl64_lt' {a t : ℕ} (ha : a < 2 ^ 64) (ht : t < 64) : rotl64 a t < 2 ^ 64 := by
+theorem rotl64_lt {a t : ℕ} (ha : a < 2 ^ 64) (ht : t < 64) : rotl64 a t < 2 ^ 64 := by
   rw [rotl64_eq ha ht]
   have hsplit : 2 ^ (64 - t) * 2 ^ t = 2 ^ 64 := by rw [← pow_add]; congr 1; omega
-  have hsplit' : 2 ^ t * 2 ^ (64 - t) = 2 ^ 64 := by rw [Nat.mul_comm]; exact hsplit
   have hX : a % 2 ^ (64 - t) < 2 ^ (64 - t) := Nat.mod_lt _ (Nat.two_pow_pos _)
   have hY : a / 2 ^ (64 - t) < 2 ^ t := Nat.div_lt_of_lt_mul (by rw [hsplit]; exact ha)
   calc a % 2 ^ (64 - t) * 2 ^ t + a / 2 ^ (64 - t)
@@ -280,7 +279,7 @@ theorem rotl64_comp_halfwords {a s k : ℕ} (ha : a < 2 ^ 64) (hs : s < 16) (hk 
       + 2 ^ 32 * (hwslLeft (hwOf a ((6 - k) % 4)) s + hwslRight (hwOf a ((5 - k) % 4)) s)
       + 2 ^ 48 * (hwslLeft (hwOf a ((7 - k) % 4)) s + hwslRight (hwOf a ((6 - k) % 4)) s) := by
   obtain ⟨e0, e1, e2, e3⟩ := hwOf_rotl64 ha hs
-  rw [rotl64_shift16 (rotl64_lt' ha (by omega)) hk]
+  rw [rotl64_shift16 (rotl64_lt ha (by omega)) hk]
   interval_cases k <;> norm_num [e0, e1, e2, e3]
 
 /-! ### Rotation by bits
@@ -325,9 +324,9 @@ Proved on bit indices. The direct statement is out of reach for `omega`, which l
 just add. -/
 theorem rotl64_comp {a s u : ℕ} (ha : a < 2 ^ 64) (hs : s < 64) (hu : u < 64)
     (hsu : s + u < 64) : rotl64 (rotl64 a s) u = rotl64 a (s + u) := by
-  have hrs : rotl64 a s < 2 ^ 64 := rotl64_lt' ha hs
-  have hsum : rotl64 a (s + u) < 2 ^ 64 := rotl64_lt' ha hsu
-  have hlhs : rotl64 (rotl64 a s) u < 2 ^ 64 := rotl64_lt' hrs hu
+  have hrs : rotl64 a s < 2 ^ 64 := rotl64_lt ha hs
+  have hsum : rotl64 a (s + u) < 2 ^ 64 := rotl64_lt ha hsu
+  have hlhs : rotl64 (rotl64 a s) u < 2 ^ 64 := rotl64_lt hrs hu
   refine Nat.eq_of_testBit_eq fun i => ?_
   by_cases hi : i < 64
   · rw [testBit_rotl64 hrs hu hi, testBit_rotl64 ha hs (Nat.mod_lt _ (by norm_num)),
@@ -434,8 +433,8 @@ theorem ofBytes_recombine_one {a : ℕ} (ha : a < 2 ^ 64) {l : ℕ → ℕ} {bit
 /-! ### Why `KeccakRndForm::Lean` may drop the twenty `Cxz_left` checks
 
 `bus_interactions_of` sends 1,031 interactions under `Full` and 1,011 under `Lean`; the
-twenty missing ones are the `ARE_BYTES` pairs on `Cxz_left`. `keccak_rnd.rs:1057` argues they
-are implied, and this is that argument, checked.
+twenty missing ones are the `ARE_BYTES` pairs on `Cxz_left`. `KeccakRndForm::Lean`'s doc in
+`keccak_rnd.rs` argues they are implied, and this is that argument, checked.
 
 What survives without them: every `Cxz_left` byte still enters a `BYTE_ALU[XOR]` lookup on
 the `D` side, as itself for odd bytes and plus a carry bit for even ones, and `BYTE_ALU`'s
