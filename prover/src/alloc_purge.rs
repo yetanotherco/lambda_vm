@@ -233,7 +233,7 @@ pub fn purge_point(point: &str) -> Option<Purge> {
             None
         }
     };
-    let resident = crate::lfm::program_budget::resident_bytes();
+    let resident = resident_bytes();
     let room = has_room(no_disk, resident);
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     match decide(setting.as_deref(), point, pressure, room) {
@@ -462,7 +462,7 @@ fn watch(
         if *stopped {
             return (fires, secs);
         }
-        let resident = crate::lfm::program_budget::resident_bytes();
+        let resident = resident_bytes();
         let stats = (hooks.stats)();
         if let (Some(rss), Some(st)) = (resident, stats) {
             let mut peak = PEAK.lock().unwrap_or_else(|e| e.into_inner());
@@ -488,7 +488,7 @@ fn watch(
         let Some(purge) = purge_with(hooks) else {
             continue;
         };
-        let after = crate::lfm::program_budget::resident_bytes();
+        let after = resident_bytes();
         let back = returned(&purge);
         fires += 1;
         secs += purge.secs;
@@ -1043,6 +1043,22 @@ fn jemalloc_purge_all() -> bool {
         eprintln!("ALLOC PURGE: arena.4096.purge returned {rc}");
     }
     rc == 0
+}
+
+/// This process's resident bytes (`VmRSS`), on Linux.
+pub fn resident_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib: u64 = status
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    // The page-locked pool's unused part is resident from its lock on, but it
+    // is the room the block's later allocations take: counted once, as they
+    // are taken.
+    Some((kib << 10).saturating_sub(multilinear::pinned::unused_pool_bytes()))
 }
 
 #[cfg(test)]
@@ -1714,7 +1730,7 @@ mod tests {
         let w = start_watermark(u64::MAX).expect("the test build reads its jemalloc");
         std::thread::sleep(WATERMARK_TICK * 3);
         // The window needs a VmRSS reading (Linux's /proc); elsewhere it stays empty.
-        if crate::lfm::program_budget::resident_bytes().is_some() {
+        if resident_bytes().is_some() {
             let peak = peak_window().expect("a reading after three ticks");
             assert!(peak.contains("jemalloc allocated"), "{peak}");
         }
