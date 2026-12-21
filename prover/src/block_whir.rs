@@ -9283,7 +9283,7 @@ fn prove_streamed_on_host<'a>(
                     !armed.as_ref().is_some_and(|regen| regen.is_armed())
                         && crate::alloc_purge::has_room(
                             line,
-                            crate::lfm::program_budget::resident_bytes()
+                            crate::alloc_purge::resident_bytes()
                                 .map(|resident| resident.saturating_add(bytes as u64)),
                         )
                 }) as crate::tables::trace_builder::RecordsRoom
@@ -9618,7 +9618,7 @@ fn prove_streamed_on_host<'a>(
                     // prefix already exceeds the budget, stop before the
                     // rest of the walk can materialize its traces.
                     if planned_auto && own.windows.is_multiple_of(16) {
-                        let rss = crate::lfm::program_budget::resident_bytes().unwrap_or(0);
+                        let rss = crate::alloc_purge::resident_bytes().unwrap_or(0);
                         let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
                         let memory = regen::MemoryPlan::new(
                             cycles, mapped_pool, locked_pool, rss, workspace, target,
