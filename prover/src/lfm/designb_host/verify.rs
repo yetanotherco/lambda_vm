@@ -80,12 +80,10 @@ pub(crate) fn check_every_release_macro() -> Result<usize, String> {
         release_macros()?.ok_or("no design B release macros (LAMBDA_DESIGNB_MACROS)")?;
     let named = |e: String| format!("the design B release macros {path}: {e}");
     let n = super::sched2::units::check_macros(file, &rom.rom, &rom.facts).map_err(named)?;
-    if super::L1_ORDER_VERSION == 3 {
-        let lib = super::sched2::kcclose::closed_lib()?.ok_or("no release macros")?;
-        let closed = lib.check_every(file.keys()).map_err(named)?;
-        if closed != n {
-            return Err(named(format!("{closed} records closed of {n}")));
-        }
+    let lib = super::sched2::kcclose::closed_lib()?.ok_or("no release macros")?;
+    let closed = lib.check_every(file.keys()).map_err(named)?;
+    if closed != n {
+        return Err(named(format!("{closed} records closed of {n}")));
     }
     Ok(n)
 }
@@ -1150,15 +1148,6 @@ fn units_totals<'k>(
     match *v {}
 }
 
-#[cfg(feature = "canon-tiers")]
-fn units_items(v: &Units) -> &[super::Item] {
-    &v.items
-}
-#[cfg(not(feature = "canon-tiers"))]
-fn units_items(v: &Units) -> &[super::Item] {
-    match *v {}
-}
-
 /// Layout v3's items of a schedule (under [`super::L1_ORDER_VERSION`] 3).
 #[cfg(feature = "canon-tiers")]
 type V3 = super::sched2::items::V3;
@@ -1213,29 +1202,6 @@ fn v3_eval(v: &V3, _: &RomMap, _: usize, _: &[Page], _: &[FEE], _: usize) -> Vec
     match *v {}
 }
 
-#[cfg(feature = "canon-tiers")]
-fn units_eval(
-    v: &Units,
-    rom: &RomMap,
-    c: usize,
-    pages: &[Page],
-    r: &[FEE],
-    width: usize,
-) -> Result<Vec<FEE>, String> {
-    super::sched2::units::eval_v2(v, rom, c, pages, r, width)
-}
-#[cfg(not(feature = "canon-tiers"))]
-fn units_eval(
-    v: &Units,
-    _: &RomMap,
-    _: usize,
-    _: &[Page],
-    _: &[FEE],
-    _: usize,
-) -> Result<Vec<FEE>, String> {
-    match *v {}
-}
-
 /// The leaves holding B3L rows, in program order, as entries.
 #[cfg(feature = "canon-tiers")]
 fn units_b3l(v: &Units, rom: &RomMap) -> Result<Vec<Entry>, String> {
@@ -1261,9 +1227,7 @@ fn walk_schedule(
     let state = STATE
         .get_or_init(|| {
             // Layout v3: the pinned piece library's templates the walk stamps.
-            if super::L1_ORDER_VERSION == 3 {
-                sched2::stamp::load(&key.rom, &key.facts)?;
-            }
+            sched2::stamp::load(&key.rom, &key.facts)?;
             Ok(WalkState {
                 rom: std::sync::Mutex::new(
                     key.rom
@@ -1457,18 +1421,14 @@ fn walk_schedule(
     sched2::prec::on_walk(&ctx, plan, of)?;
     // Layout v3: the items over the walk's leaves (each group cut by the stand-in provider),
     // checked to expand to them exactly.
-    let v3 = if super::L1_ORDER_VERSION == 3 {
-        let v2 = ws
-            .v2
-            .as_ref()
-            .ok_or("design B verify: layout v3 needs the walk's units")?;
-        let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &key.rom, workers)
-            .map_err(|e| format!("design B verify: {e}"))?;
-        eprintln!("DBV L1 V3: {line}");
-        Some(v3)
-    } else {
-        None
-    };
+    let v2 = ws
+        .v2
+        .as_ref()
+        .ok_or("design B verify: layout v3 needs the walk's units")?;
+    let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &key.rom, workers)
+        .map_err(|e| format!("design B verify: {e}"))?;
+    eprintln!("DBV L1 V3: {line}");
+    let v3 = Some(v3);
     Ok(EntrySchedule {
         entries: ws.entries,
         leaves: ws.leaves,
@@ -2089,25 +2049,16 @@ pub(crate) fn level1_values(
     };
     stamps.checks = t.elapsed().as_secs_f64();
     stamps.runs = stamps.checks;
-    // Page order version 2 (change L3): under the walk, the units' pages (one item a unit,
-    // [`super::sched2::units::eval_v2`] sums each record's inner pages once); else (or for the
-    // A/B) the entries' pages through each unit's inner layout ([`super::layout_v2_entries`]).
+    // Under the walk, layout v3's items' pages; else (the stand-in schedule of a build without
+    // the walk) the entries' pages in page order version 2 through each unit's inner layout
+    // ([`super::layout_v2_entries`]).
     let t = std::time::Instant::now();
-    let unit_pages: Option<Vec<Vec<Page>>> = match (&v3_items, units) {
-        (Some(items), _) => Some(
-            (0..NUM_CHIPS)
-                .into_par_iter()
-                .map(|c| super::layout_items_chip(items, c))
-                .collect(),
-        ),
-        (None, Some(v)) => Some(
-            (0..NUM_CHIPS)
-                .into_par_iter()
-                .map(|c| super::layout_items_chip(units_items(v), c))
-                .collect(),
-        ),
-        (None, None) => None,
-    };
+    let unit_pages: Option<Vec<Vec<Page>>> = v3_items.as_ref().map(|items| {
+        (0..NUM_CHIPS)
+            .into_par_iter()
+            .map(|c| super::layout_items_chip(items, c))
+            .collect()
+    });
     let flat_pages: Option<Vec<Vec<Page>>> = match entries {
         Some(e) => Some(
             super::layout_v2_entries(e, &sched.units, &key.rom)
@@ -2197,8 +2148,8 @@ pub(crate) fn level1_values(
         ),
         _ => None,
     };
-    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = match (&unit_pages, v3, units) {
-        (Some(pages), Some(v), _) => Some(
+    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = match (&unit_pages, v3) {
+        (Some(pages), Some(v)) => Some(
             jobs_of(pages)?
                 .par_iter()
                 .map(|(c, t, ps)| {
@@ -2207,39 +2158,8 @@ pub(crate) fn level1_values(
                 })
                 .collect(),
         ),
-        (Some(pages), None, Some(v)) => Some(
-            jobs_of(pages)?
-                .par_iter()
-                .map(|(c, t, ps)| {
-                    let k = point_of[*t].expect("a digested table");
-                    let width = rows.width[*c];
-                    units_eval(v, &key.rom, *c, ps, &points[k], width)
-                        .map(|v| (*t, v))
-                        .map_err(|e| format!("design B verify: level 1's units: {e}"))
-                })
-                .collect::<Result<_, String>>()?,
-        ),
         _ => None,
     };
-    if let (Some(f), Some(u)) = (&flat_values, &unit_values) {
-        let bad = f
-            .iter()
-            .zip(u)
-            .filter(|(a, b)| a.0 != b.0 || a.1 != b.1)
-            .count();
-        eprintln!(
-            "DBV L3 CHECK: {} paged tables, the units' evaluation against the flat entries': {}",
-            f.len(),
-            if bad == 0 && f.len() == u.len() {
-                "EQUAL".to_string()
-            } else {
-                format!("{bad} DIFFER")
-            }
-        );
-        if bad != 0 || f.len() != u.len() {
-            return Err("design B verify: level 1's units and entries evaluate apart".into());
-        }
-    }
     let paged = unit_values
         .or(flat_values)
         .ok_or("design B verify: level 1's paged chips have no evaluation")?;
