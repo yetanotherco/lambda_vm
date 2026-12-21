@@ -543,13 +543,22 @@ Eight more files put the pieces together:
   trees' `Gkr.Placed` and `Chunks.Padded`, `Slots.lean`) and its rows
   covered by Rust's (`Covers`); the tables' degree; every tree fits in its
   bin's steps; the verifier publishes `out` (`Publishes`); and WHIR and
-  Fiat-Shamir.
+  Fiat-Shamir. The ensemble owes the rest: it is sound for `logUpUpTo N`
+  (`hsound`) and its Clean heights, not Rust's, meet its `Assumptions`
+  (`hassm`); no Clean lookups (`hlookups`); distinct bus ids (`hbus`);
+  messages fit in `L` (`hL`), constraints in `m` (`hm`). The theorem is
+  about Rust's verifier when `committed` are the fixed columns the prover
+  commits; nothing in it ties them to `rows`. The bins may be in any order
+  (`loc`); Rust runs the local ones first, so an instance numbers them
+  first.
 - `Static.lean`: `Fixed` and `StaticLookupChannel`. Rust commits BITWISE as
   `2^n` rows of fixed columns and a multiplicity column; the model has one
   row of multiplicities (`countedPushStatic`). If the verifier's own columns
   spell the static table, the committed table's leaves add up message by
   message to the idealized provider's, except with probability `n/|K|` over
-  the fixed-column check (`static_sound`).
+  the fixed-column check (`static_sound`). It is not in `spec_e2e`'s chain:
+  there `card_fixed_le` counts wrong fixed columns, and with the verifier's
+  columns BITWISE's rows are slots of `Slotted` like any table's.
 - `Chips.lean`: the facts the ensembles owe these theorems. No component of
   `eqLookup` or `LtStaged` uses Clean's lookups (`hlookups`), and both fit
   under the statement checks for counted pulls (`TableBound`, with `2^20 +

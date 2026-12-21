@@ -56,7 +56,10 @@ which `Slotted.lplaced`, `Slotted.gplaced` and `Slotted.padded` give `block_e2e`
 `Gkr.Placed` and `Chunks.Padded`, whatever the bins' order, `Slots.lean`), and the Rust tables'
 rows cover it (`Covers`): that the prover's data are some Clean witness is a hypothesis, the
 correspondence with the Rust code that `lean_diff` tests. Then the tables' degree, every tree
-reaching its leaves within its bin's steps, and the verifier publishing `out` (`Publishes`). A
+reaching its leaves within its bin's steps, and the verifier publishing `out` (`Publishes`). The
+ensemble owes the rest: it is sound for `logUpUpTo N` (`hsound`) and its heights, Clean's, not
+Rust's, meet its `Assumptions` (`hassm`); it has no Clean lookups (`hlookups`); its bus ids are
+distinct (`hbus`); messages fit in `L` (`hL`) and constraints per table in `m` (`hm`). A
 table with no interaction of a class keeps that class's rules with zero sides (`real = univ`),
 which Rust omits; both add nothing to the sumcheck.
 -/
@@ -595,7 +598,9 @@ witness, `Covers`; the interactions sit at their slots of the tables, `Slotted`,
 `block_e2e`'s trees and padding) is assumed only when they are the same. If the public input
 fails the ensemble's `Spec` (and its heights meet `Assumptions`), the block verifier, the
 fixed-column check included (`FixedCheck`), accepts for at most the fraction of `block_e2e` plus
-`Σ_g rounds_g / |K|` of its challenges (`card_fixed_le`). -/
+`Σ_g rounds_g / |K|` of its challenges (`card_fixed_le`). Nothing ties `committed` to `rows`,
+`num` or `den`: the theorem holds for any `committed`, and it is about Rust's verifier when
+`committed` are the fixed columns the prover commits. -/
 theorem spec_e2e [Fintype K] [DecidableEq K] (busId : String → F)
     (hbus : DistinctBusIds busId ens.channels) (L : ℕ) (hL : ∀ c ∈ ens.channels, c.arity + 1 ≤ L)
     (witness : EnsembleWitness ens) (cls : Fin witness.interactions.length → Option G)

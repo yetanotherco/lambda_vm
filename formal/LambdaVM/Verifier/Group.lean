@@ -31,7 +31,11 @@ bins' fractions and the sumcheck's.
 
 The local class runs its own bins on its own `(α_g, z_g)` (`verify_local`) and checks that their
 outputs add up to zero; the global outputs go to the block's balance. Here a bin is local or not
-by `loc`, and `Block.class_sound` adds the local class' LogUp check.
+by `loc`, and `Block.class_sound` adds the local class' LogUp check. The theorems hold for any
+`loc` and any order of the bins, each bin's prover seeing the challenges before it. In Rust the
+local bins run first, and their transcript's state goes into the group's fork before the global
+ones (`own.state()` in `verify_opened_group`), so an instantiation that follows Rust numbers the
+local bins first.
 -/
 
 namespace LambdaVM.Verifier.Group
