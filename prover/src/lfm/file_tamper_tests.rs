@@ -587,6 +587,18 @@ fn every_tamper_is_refused(
                      rule under two levels): {why}"
                 )
             }
+            // The 160-bit suite has no two-card files: a one-card file sent as a range file of no
+            // leaf goes to the range reader, which needs a range tier file no 160 release has. Named
+            // and counted, never dropped: it must still be refused.
+            (Err(why), Some(_))
+                if cfg!(feature = "blake2b-320") && !range && name.as_str() == "an empty leaf map" =>
+            {
+                not_testable += 1;
+                format!(
+                    "refused ({sets} point sets), its check NOT TESTABLE here (the range reader \
+                     needs a range tier file; two cards are not ported to the 160-bit suite): {why}"
+                )
+            }
             (verdict, check) => {
                 wrong.push(name);
                 match (verdict, check) {
