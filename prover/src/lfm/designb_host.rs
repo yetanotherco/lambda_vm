@@ -5128,7 +5128,7 @@ pub(crate) mod tests {
     /// register tables, LOCAL_BYTES): the format's kinds less those.
     pub(crate) fn mix_kinds() -> Vec<&'static str> {
         let format = crate::block_whir::BlockFormat::DEFAULT;
-        super::super::route2_key_build::format_kinds(&format)
+        super::super::l1_kind_records::format_kinds(&format)
             .into_iter()
             .filter(|k| {
                 !(k.starts_with("PAGE")

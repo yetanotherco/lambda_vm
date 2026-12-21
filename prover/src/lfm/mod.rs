@@ -43,8 +43,19 @@ pub mod executor;
 pub mod hash;
 pub mod instr;
 pub mod keccak_host;
+pub(crate) mod l1_admit;
+pub(crate) mod l1_catalog;
+pub(crate) mod l1_counts;
+pub(crate) mod l1_descriptor;
+pub(crate) mod l1_key;
+pub(crate) mod l1_kind_records;
+pub(crate) mod l1_ladder_bin;
+pub(crate) mod l1_open;
+pub(crate) mod l1_phase_c;
 /// The release constants today's level-1 leaf interns first.
 pub(crate) mod l1_release;
+pub(crate) mod l1_routing;
+pub(crate) mod l1_sponge;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
 pub mod last_level;
@@ -79,17 +90,6 @@ pub mod proof_arena;
 /// The release files a design B prover loaded, by digest: what a cluster's two sides must share.
 #[cfg(feature = "parallel")]
 pub mod release_files;
-pub(crate) mod route2_admit;
-pub(crate) mod route2_bin;
-pub(crate) mod route2_catalog;
-pub(crate) mod route2_counts;
-pub(crate) mod route2_descriptor;
-pub(crate) mod route2_key;
-pub(crate) mod route2_key_build;
-pub(crate) mod route2_open;
-pub(crate) mod route2_phase_c;
-pub(crate) mod route2_routing;
-pub(crate) mod route2_sponge;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
 /// The concrete lowering of the value-blind K / C body ([`kc_body::KcBuild`] for [`builder::LfmBuilder`]).
 pub(crate) mod kc_adapter;
@@ -101,7 +101,7 @@ mod kc_gates_tests;
 pub mod kc_release;
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) mod kc_shape;
-pub(crate) mod route2_b2;
+pub(crate) mod l1_b2_tails;
 pub mod statement;
 pub mod trace;
 pub mod transcript_replay;
@@ -201,6 +201,12 @@ mod witness_mult_prove_tests;
 mod witness_mult_tests;
 
 #[cfg(test)]
+mod l1_160_tests;
+#[cfg(all(test, not(feature = "blake2b-320")))]
+pub(crate) mod l1_kinds_tests;
+#[cfg(all(test, not(feature = "blake2b-320")))]
+mod l1_leverb_tests;
+#[cfg(test)]
 mod preprocessed_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod program_fast_tests;
@@ -209,12 +215,6 @@ mod public_tree_tests;
 #[cfg(all(test, feature = "parallel"))]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod round_form_level_tests;
-#[cfg(test)]
-mod route2_160_tests;
-#[cfg(all(test, not(feature = "blake2b-320")))]
-pub(crate) mod route2_kinds_tests;
-#[cfg(all(test, not(feature = "blake2b-320")))]
-mod route2_leverb_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
 #[cfg(all(test, feature = "parallel", feature = "cuda"))]

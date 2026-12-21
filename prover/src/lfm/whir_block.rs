@@ -385,7 +385,7 @@ pub struct WhirBlockPlan {
     /// without them. The leaf's format is the deriver's, never the proof's.
     local: Option<PlanLocal>,
     /// Route 2 (prototype): each group's ladder step capacity under the bounded counted-step form
-    /// (`route2_counts::ladder_caps`: F groups), derived from the admitted statement; empty when
+    /// (`l1_counts::ladder_caps`: F groups), derived from the admitted statement; empty when
     /// the form is off (today's straight ladders).
     ladder_caps: Vec<Option<usize>>,
 }
@@ -537,11 +537,10 @@ fn r2_governs_parts(
     let named = |rule: usize| move |e: String| format!("{}: {e}", R2_GOV_RULES[rule]);
     r2_rules_0_to_2(format, statement.public_output, on(1), on(2))?;
     // Rules 3 and 4: ONE call of the admission core through its frame front end
-    // (`route2_admit`, design N2): the schedule and the statement rules, and the ladder caps.
-    let desc = super::route2_admit::Desc::of_frame(frame).map_err(named(3))?;
-    let admitted =
-        super::route2_admit::admit(&desc, super::route2_admit::Enforce { rule4: on(4) }, None)
-            .map_err(|(rule, e)| named(rule)(e))?;
+    // (`l1_admit`, design N2): the schedule and the statement rules, and the ladder caps.
+    let desc = super::l1_admit::Desc::of_frame(frame).map_err(named(3))?;
+    let admitted = super::l1_admit::admit(&desc, super::l1_admit::Enforce { rule4: on(4) }, None)
+        .map_err(|(rule, e)| named(rule)(e))?;
     Ok(R2Governed {
         ladder_caps: admitted.caps,
     })
@@ -554,8 +553,8 @@ pub(crate) const R2_FIXED_HEIGHT_KINDS: [&str; 4] =
     ["KECCAK_RC", "SHA256_K", "REGISTER", "JUMPDEST_STEP"];
 
 /// Governance's kind heights: every table's kind has a capacity
-/// (`route2_phase_c::kind_capacity`, what the typed walk refuses past) and the table's log height
-/// is at most it and at least its kind's floor (`route2_phase_c::kind_lo`: one row for HALT, two
+/// (`l1_phase_c::kind_capacity`, what the typed walk refuses past) and the table's log height
+/// is at most it and at least its kind's floor (`l1_phase_c::kind_lo`: one row for HALT, two
 /// for every other kind); a kind of [`R2_FIXED_HEIGHT_KINDS`] sits exactly at its capacity.
 #[cfg(test)]
 pub(crate) fn r2_check_kind_heights(frame: &BlockFrame) -> Result<(), String> {
@@ -572,7 +571,7 @@ pub(crate) fn r2_check_kind_heights(frame: &BlockFrame) -> Result<(), String> {
     for &air in &frame.order {
         let kind = crate::block_whir::slot_plan::kind_of(refs[air].name());
         let h = frame.shapes[air].1;
-        let cap = super::route2_phase_c::kind_capacity(&kind)
+        let cap = super::l1_phase_c::kind_capacity(&kind)
             .ok_or_else(|| format!("{}: kind {kind} has no capacity", refs[air].name()))?;
         if h > cap {
             return Err(format!(
@@ -580,7 +579,7 @@ pub(crate) fn r2_check_kind_heights(frame: &BlockFrame) -> Result<(), String> {
                 refs[air].name()
             ));
         }
-        let lo = super::route2_phase_c::kind_lo(&kind);
+        let lo = super::l1_phase_c::kind_lo(&kind);
         if h < lo {
             return Err(format!(
                 "{} at 2^{h} rows is below its kind's floor 2^{lo}",
@@ -982,7 +981,7 @@ impl WhirBlockPlan {
         // derived from the groups; the labels come from the admitted frame.
         let route2_labels = match regime {
             LabelRegime::Block if crate::block_whir::ROUTE2_SLOT_GROUPS => {
-                Some(crate::block_whir::slot_plan::route2_admit(&frame, format)?)
+                Some(crate::block_whir::slot_plan::l1_admit(&frame, format)?)
             }
             LabelRegime::Block => None,
             // A range map's labels replace these ([`Self::with_cluster_leaf_map`]); a statement
@@ -3826,7 +3825,7 @@ fn route_for(
 
 /// [`route_for`]'s routes read from the AIR alone (its name and its preprocessed columns): the
 /// CPU's TIMESTAMP, BITWISE, LOCAL_BYTES, the constant tables and JUMPDEST_STEP. Also the key build's grid
-/// (`route2_key_build`, audit pin N4-8), which runs it on canonical kind AIRs outside a statement.
+/// (`l1_kind_records`, audit pin N4-8), which runs it on canonical kind AIRs outside a statement.
 pub(crate) fn route_for_air(air: &DynAir<'_>, table: usize) -> Result<Route, String> {
     // A CPU table's TIMESTAMP is checked by its closed form, by name and with its
     // AIR's one preprocessed column: never materialised (2^21 rows a table).
@@ -3988,7 +3987,7 @@ fn hint_front(
 /// answers, then `z, α, β`. With `live` (route 2's front at data shape, one entry an answer
 /// slot: `None` a slot live in every statement of the tuple, `Some([t > p])` a variable group's
 /// slot from its descriptor opening cells) the live answers are compacted in group order
-/// ([`super::route2_routing::emit_compact_exts`]) and absorbed as ONE bounded tail of `Σ t`
+/// ([`super::l1_routing::emit_compact_exts`]) and absorbed as ONE bounded tail of `Σ t`
 /// values before the draws: the native bytes in the native order.
 ///
 /// With `seed` (D13 piece 4, route 2's `-chain` leaf; `live` is then `Some`) the sponge starts
@@ -4166,7 +4165,7 @@ fn legacy_emit_commit_ood_transcript(
 /// with the label's eight absorbed from its cell (route 2: the descriptor's LABEL cell).
 pub(crate) fn emit_commit_ood_transcript_labelled(
     b: &mut LfmBuilder,
-    label: super::route2_open::CommitLabel,
+    label: super::l1_open::CommitLabel,
     layout: &multilinear::stacking::StackedLayout,
     config: &multilinear::whir_chain::ChainConfig,
     roots: &[Cell],
@@ -4176,7 +4175,7 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
     // a label cell (route 2) and the 160-bit suite (BLAKE2b) keep the form below.
     if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
         && !kc_legacy()
-        && let super::route2_open::CommitLabel::Const(c) = label
+        && let super::l1_open::CommitLabel::Const(c) = label
     {
         let prefix = stark::multilinear_block::commit_ood_prefix(
             super::builder::census_hook::absorbed_label(c) as usize,
@@ -4195,8 +4194,8 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
         return (point, transcript);
     }
     let _cs = super::builder::census_hook::Scope::new("emit_commit_ood_transcript_labelled");
-    let super::route2_open::CommitLabel::Cell(_) = label else {
-        let super::route2_open::CommitLabel::Const(c) = label else {
+    let super::l1_open::CommitLabel::Cell(_) = label else {
+        let super::l1_open::CommitLabel::Const(c) = label else {
             unreachable!()
         };
         let prefix = stark::multilinear_block::commit_ood_prefix(
@@ -4247,8 +4246,8 @@ fn group_commit_label(
     plan: &WhirBlockPlan,
     _front: Option<&LeafFront>,
     g: usize,
-) -> Result<super::route2_open::CommitLabel, String> {
-    Ok(super::route2_open::CommitLabel::Const(
+) -> Result<super::l1_open::CommitLabel, String> {
+    Ok(super::l1_open::CommitLabel::Const(
         plan.commit_label(g) as u64
     ))
 }
@@ -4363,7 +4362,7 @@ fn emit_local_challenges(
     local: &PlanLocal,
     roots: &[Cell],
     answers: &[Ext],
-    label: super::route2_open::CommitLabel,
+    label: super::l1_open::CommitLabel,
 ) -> Result<LocalChallenges, String> {
     let _cs = super::builder::census_hook::Scope::new("emit_local_challenges");
     let config = &plan.frame.config;
@@ -4447,7 +4446,7 @@ pub(crate) fn local_challenges_program(
     let answer_at = plan.answer_start(g);
     let roots = &front.carried[dw * root_at..dw * (root_at + plan.trees(layout).len())];
     let answers = &front.answers[answer_at..answer_at + layout.num_polys()];
-    let label = super::route2_open::CommitLabel::Const(plan.commit_label(g) as u64);
+    let label = super::l1_open::CommitLabel::Const(plan.commit_label(g) as u64);
     let drawn = emit_local_challenges(&mut b, plan, g, local, roots, answers, label)?;
     for e in [drawn.z, drawn.alpha] {
         b.public(e.as_cell());
@@ -4497,11 +4496,11 @@ fn emit_local_argue(
     answers: &[Ext],
     arena: super::instr::ArenaId,
     at: &mut u32,
-    label: super::route2_open::CommitLabel,
+    label: super::l1_open::CommitLabel,
 ) -> Result<LocalLeaf, String> {
     // The value-blind body's ([`kc_body::block::emit_local_argue`]): a constant label, a local
     // tree, BLAKE3; a test's mutant keeps the pre-port form.
-    if let super::route2_open::CommitLabel::Const(c) = label
+    if let super::l1_open::CommitLabel::Const(c) = label
         && !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
         && classes.local.plan.trees() > 0
         && !local_fault_any()
@@ -4896,7 +4895,7 @@ fn emit_leaf_over(
 
 /// Route 2, the front at data shape: the main transcript's absorb of the commit-time answers.
 /// The live slots (`None` always, `Some(a)` the boolean `[t > p]`) are compacted in slot order
-/// ([`super::route2_routing::emit_compact_exts`]) and absorbed as ONE bounded tail of `Σ live`
+/// ([`super::l1_routing::emit_compact_exts`]) and absorbed as ONE bounded tail of `Σ live`
 /// values, the segment's last piece before the draws: the native bytes (the live answers, group
 /// by group, nothing between) in the native order. The tail's length is hashed into the sponge
 /// (the bounded segment's length binding), so another count is another state.
@@ -4910,7 +4909,7 @@ pub(crate) fn emit_front_answer_tail(
     assert_eq!(live.len(), answers.len(), "a live bit an answer slot");
     let items: Vec<(Ext, Option<super::builder::Felt>)> =
         answers.iter().copied().zip(live.iter().copied()).collect();
-    let (packed, count) = super::route2_routing::emit_compact_exts(b, &items);
+    let (packed, count) = super::l1_routing::emit_compact_exts(b, &items);
     let fixed = live.iter().filter(|l| l.is_none()).count();
     let reachable: Vec<usize> = (fixed..=live.len()).collect();
     transcript.absorb_exts_bounded(b, &packed, count, &reachable);
@@ -4953,7 +4952,7 @@ fn emit_leaf_front(
 }
 
 /// M4 (reviews R-ROUTE2-BYPOS M4, R-ROUTE2-D10B M2): every list position's preprocessed leg in
-/// data form, by KIND ([`super::route2_phase_c::SlotLeg`]), with today's per-table routes
+/// data form, by KIND ([`super::l1_phase_c::SlotLeg`]), with today's per-table routes
 /// (`routes`, member order) kept as an EMISSION-TIME differential: a present slot's leg must
 /// check exactly the columns its table's route checks (no instruction). The constants:
 /// KECCAK_RC / SHA256_K the canonical kind AIR's (block-independent); REGISTER the skeleton of
@@ -5022,12 +5021,12 @@ pub(crate) fn kind_leg(kind: &str, npre: usize) -> Result<KindLeg, String> {
 /// `kind_airs_tests::a_slot_leg_checks_its_tables_route`).
 #[cfg(test)]
 pub(crate) fn r2_leg_checks_route(
-    leg: &super::route2_phase_c::SlotLeg,
+    leg: &super::l1_phase_c::SlotLeg,
     route: &Route,
     npre: usize,
     committed: u32,
 ) -> bool {
-    use super::route2_phase_c::{FixedLeg, SlotLeg};
+    use super::l1_phase_c::{FixedLeg, SlotLeg};
     match (leg, route) {
         (SlotLeg::None, Route::None) => true,
         (SlotLeg::Prepared, Route::Prepared { settled, .. }) => *settled == npre,
@@ -5707,7 +5706,7 @@ pub(crate) fn r2_kind_air_check<'a>(
     }
     // Review R-ROUTE2-KINDAIRS L2: the fixed program compiles the body at the kind's capacity:
     // equal there too.
-    if let Some(cap) = super::route2_phase_c::kind_capacity(&kind).filter(|&cap| cap != vars) {
+    if let Some(cap) = super::l1_phase_c::kind_capacity(&kind).filter(|&cap| cap != vars) {
         let at_cap = |air: &'a DynAir<'a>| Shapes::build(&[air], &[(width, cap)], &[0]);
         if !r2_same_body(&at_cap(canon)?, &at_cap(inst)?) {
             return refuse("constraint program at the kind's capacity");
@@ -5789,7 +5788,7 @@ pub(crate) fn r2_check_kind_airs(frame: &BlockFrame, kinds: &KindAirs) -> Result
 /// presence, with `prefix` the KECCAK_RND presences asserted non-increasing (the one structural
 /// check with its own effect: without it `[0, 1, 0, 0]` gives `any = 0` with a local table
 /// present) and `tie` LOCAL_BYTES' presence asserted equal to the first KECCAK_RND's (REDUNDANT,
-/// KEPT: the local stream asserts bin 0's liveness = `any`, `route2_routing.rs`
+/// KEPT: the local stream asserts bin 0's liveness = `any`, `l1_routing.rs`
 /// `emit_routed_stream_entry`). With both, `any` is the OR of every local presence.
 #[cfg(test)]
 fn emit_local_any(
@@ -6294,8 +6293,7 @@ fn emit_kc_group(
         return Ok(None);
     }
     // A label or cap the pre-port sequence would refuse is refused there.
-    let Ok(super::route2_open::CommitLabel::Const(label)) =
-        group_commit_label(plan, Some(front), g)
+    let Ok(super::l1_open::CommitLabel::Const(label)) = group_commit_label(plan, Some(front), g)
     else {
         return Ok(None);
     };
@@ -8043,7 +8041,7 @@ mod d10_tests {
         };
         let cb = bus_of(&canon);
         // Review R-ROUTE2-D10 L2: `δ` and the extras from the emission's own code paths
-        // ([`r2_cpu_instance_delta`], [`route2_phase_c::emit_cpu_extras`]).
+        // ([`r2_cpu_instance_delta`], [`l1_phase_c::emit_cpu_extras`]).
         let (delta, _) = r2_cpu_instance_delta(&*canon, &*unit, &*canon, width, vars, 0)
             .expect("the canonical is its own instance at ts_base 0");
         let on: usize = delta.iter().flatten().filter(|&&x| x).count();
@@ -8074,9 +8072,8 @@ mod d10_tests {
                 .map(|i| b.hint_word(a, (3 + iv + i) as u32).as_ext())
                 .collect();
             let powers = super::super::whir_poly::emit_challenge_powers(&mut b, alpha, np);
-            let ex: Option<Vec<Ext>> = extras.then(|| {
-                super::super::route2_phase_c::emit_cpu_extras(&mut b, &delta, theta, &powers)
-            });
+            let ex: Option<Vec<Ext>> = extras
+                .then(|| super::super::l1_phase_c::emit_cpu_extras(&mut b, &delta, theta, &powers));
             let out = super::super::whir_bus::emit_claim_statements_with(
                 &mut b,
                 shapes,
@@ -8131,7 +8128,7 @@ mod d10_tests {
         );
         // Review R-ROUTE2-D10 section D, mutants (a) and (b) of the extras: each executes, to
         // another value than the native instance's at the same ts_base.
-        use super::super::route2_phase_c::{D10_MUTANT, D10Mutant};
+        use super::super::l1_phase_c::{D10_MUTANT, D10Mutant};
         let native_big = run(&program(&bus_of(&air(big)), false), 0);
         for mutant in [
             D10Mutant::ExtraDropped,
@@ -8155,7 +8152,7 @@ mod d10_tests {
         );
     }
 
-    /// Review R-ROUTE2-D10 L2 and mutants (c)-(e): [`route2_phase_c::emit_cpu_ts_bases`] on hinted
+    /// Review R-ROUTE2-D10 L2 and mutants (c)-(e): [`l1_phase_c::emit_cpu_ts_bases`] on hinted
     /// B1 cells (classes `CFFP`: six CPU slots, then five in each F group with other kinds
     /// between) equals `tables::cpu::timestamp_bases` over the present CPU slots in record order,
     /// with absent CPU slots before present ones (inside an F group and across groups) and
@@ -8163,8 +8160,8 @@ mod d10_tests {
     /// `θ` in reversed record order, an absent slot's rows counted, `θ` without the stride.
     #[test]
     fn cpu_ts_bases_on_hinted_b1_cells_are_the_timestamp_bases() {
-        use super::super::route2_descriptor::{HEIGHT_CAP, SlotCells, slots_of};
-        use super::super::route2_phase_c::{D10_MUTANT, D10Mutant, emit_cpu_ts_bases};
+        use super::super::l1_descriptor::{HEIGHT_CAP, SlotCells, slots_of};
+        use super::super::l1_phase_c::{D10_MUTANT, D10Mutant, emit_cpu_ts_bases};
         let classes = "CFFP";
         let kinds = slots_of(classes).expect("slots");
         let cpu = crate::block_whir::slot_plan::RECORD_KINDS
@@ -8595,7 +8592,7 @@ mod d10_tests {
                 .unwrap_or_else(|e| panic!("{shape}: the frame takes the mutant: {e:?}"));
             let sched = slot_schedule(&frame).expect("the schedule takes the mutant");
             check_f_degrees(&frame, &sched.classes).expect("the F degrees take the mutant");
-            crate::lfm::route2_phase_c::check_no_shift(&frame).expect("no shift");
+            crate::lfm::l1_phase_c::check_no_shift(&frame).expect("no shift");
             let e = r2_statement_checks(&frame, &format).expect_err("refused by the rule");
             assert!(e.contains(NAME), "{shape}: refused by name: {e}");
             // D14: governance, not a refusal. The host entry and the recursion plan's derivation
@@ -8632,14 +8629,14 @@ mod d10_tests {
     /// D10 for PAGE_* (the lead's ruling, conditions (2) and (4)): a frame whose page table sits at
     /// a base that is not a sign-extended 44-bit address (bit 43 clear with upper bits set; bit 43
     /// set with the upper bits clear) or off 4096 is refused by route-2 admission, by name. Both
-    /// governed entries run `route2_admit` (the host's statement step, `block_whir/verifier.rs`,
+    /// governed entries run `l1_admit` (the host's statement step, `block_whir/verifier.rs`,
     /// and the recursion plan's derivation: [`cpu_tables_out_of_air_order_are_refused_at_admission`]
     /// shows both refuse through it). The page table is moved in the admitted frame itself: a
     /// statement cannot move a page past the others without reordering its tables (the small
     /// statement has no page above 2^32).
     #[test]
     fn page_bases_off_the_sign_extended_range_are_refused_at_admission() {
-        use crate::block_whir::slot_plan::{r2_statement_checks, route2_admit};
+        use crate::block_whir::slot_plan::{l1_admit, r2_statement_checks};
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let (elf, st) = words_tests::route2_small_statement(2, false);
@@ -8664,7 +8661,7 @@ mod d10_tests {
             let e = r2_statement_checks(&frame, &format).expect_err("refused by the rule");
             assert!(e.contains(name), "{base:#x}: refused by name: {e}");
             // D14: route-2 admission refuses nothing; governance does not govern it, by name.
-            route2_admit(&frame, &format).expect("admitted");
+            l1_admit(&frame, &format).expect("admitted");
             let reason = governance_reason(elf, &st, &frame, &format, &opts).expect("not governed");
             assert!(
                 reason.starts_with(R2_GOV_RULES[3]) && reason.contains(name),
@@ -8679,7 +8676,7 @@ mod d10_tests {
     /// another `ts_base` (one CPU row more) is refused by name, and so is one whose last page
     /// table names another ADMITTED base (2^22 up: the page-base rule passes it) than its AIR's.
     /// The twin: CPU[1] rebuilt the same way at its own `ts_base` is admitted (the replacement is
-    /// not what is refused). Both governed entries run `route2_admit`
+    /// not what is refused). Both governed entries run `l1_admit`
     /// ([`cpu_tables_out_of_air_order_are_refused_at_admission`] shows both refuse through it).
     #[test]
     fn d10_instances_are_checked_at_admission() {
@@ -8800,7 +8797,7 @@ mod r2_gov_tests {
     /// statement's result with the pin off is printed (the census on real statements is the box's).
     #[test]
     fn governance_refuses_by_rule_and_each_rule_is_load_bearing() {
-        use crate::lfm::route2_counts::CAP_OVERRIDE;
+        use crate::lfm::l1_counts::CAP_OVERRIDE;
         let format = BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let (elf, st) = words_tests::route2_small_statement(2, false);
@@ -9005,7 +9002,7 @@ mod r2_gov_tests {
     /// order, goes with it): a frame failing every statement rule is admitted with its labels.
     #[test]
     fn route2_admission_refuses_nothing() {
-        use crate::block_whir::slot_plan::{frame_labels, r2_statement_checks, route2_admit};
+        use crate::block_whir::slot_plan::{frame_labels, l1_admit, r2_statement_checks};
         let (elf, st) = words_tests::route2_small_statement(4, true);
         let mut moved = st.clone();
         moved.groups.rotate_right(1);
@@ -9014,7 +9011,7 @@ mod r2_gov_tests {
         let format = BlockFormat::DEFAULT;
         r2_statement_checks(&frame, &format).expect_err("the statement rules refuse it");
         assert_eq!(
-            route2_admit(&frame, &format).expect("admitted"),
+            l1_admit(&frame, &format).expect("admitted"),
             frame_labels(&frame)
         );
     }
@@ -9404,7 +9401,7 @@ mod kind_airs_tests {
 
     #[test]
     fn a_slot_leg_checks_its_tables_route() {
-        use super::super::route2_phase_c::{FixedLeg, SlotLeg};
+        use super::super::l1_phase_c::{FixedLeg, SlotLeg};
         let cfg = crate::tables::page::PageConfig::with_data(0x20_0000, vec![7u8; 64]);
         let cols = crate::tables::page_w::preprocessed_columns(&cfg);
         let sparse = SlotLeg::Fixed {
@@ -9587,7 +9584,7 @@ mod kind_airs_tests {
             }
             let canon = kinds.get(&kind).expect("a canonical AIR");
             let width = stark::traits::AIR::trace_layout(air).0;
-            let cap = crate::lfm::route2_phase_c::kind_capacity(&kind).unwrap_or(4);
+            let cap = crate::lfm::l1_phase_c::kind_capacity(&kind).unwrap_or(4);
             for vars in [4usize, cap.max(4)] {
                 r2_kind_air_check(canon, air, width, vars)
                     .unwrap_or_else(|e| panic!("{} at 2^{vars}: {e}", air.name()));

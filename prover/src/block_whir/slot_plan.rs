@@ -7,7 +7,7 @@
 //! wins), each group's content in height-descending order (offsets are a running sum), every
 //! non-last tail group pinned at 4 polynomials x 2^27, the last at its own polynomial count.
 //! It is part of the proof format: the prover commits under the plan's group labels, and the
-//! verifier derives the same plan from the statement and admits it (`route2_admit`). Under the
+//! verifier derives the same plan from the statement and admits it (`l1_admit`). Under the
 //! slot plan no table is dropped for live regeneration (`regen::regen_off`).
 #![allow(
     clippy::type_complexity,
@@ -1342,7 +1342,7 @@ pub(crate) fn frame_class(frame: &crate::block_whir::BlockFrame, g: usize) -> Op
 /// Each statement group's commit-time label, the verifier's own: its class from its tables, its rank
 /// among the earlier groups of that class in statement order.
 /// With a pair's split record the labels are [`split_labels`]'; a split it refuses gives today's
-/// labels here (which no proof under the split matches): [`route2_admit`] is the refusing entry.
+/// labels here (which no proof under the split matches): [`l1_admit`] is the refusing entry.
 #[cfg(test)]
 pub(crate) fn frame_labels(frame: &crate::block_whir::BlockFrame) -> Vec<usize> {
     let classes = frame_classes(frame);
@@ -1506,7 +1506,7 @@ const _: () = assert!(multilinear::whir_chain::MAX_INDEX_POLYS >= MAXP);
 /// lead's ruling D14): the statement rules only the route-2 leaf needs ([`r2_statement_checks`])
 /// are GOVERNANCE (`whir_block::r2_leaf_governs`): a statement failing one is not governed and
 /// takes today's leaf, so the default verifier's accept set is main's.
-pub(crate) fn route2_admit(
+pub(crate) fn l1_admit(
     frame: &crate::block_whir::BlockFrame,
     format: &crate::block_whir::BlockFormat,
 ) -> Result<Vec<usize>, String> {
@@ -1522,7 +1522,7 @@ pub(crate) fn route2_admit(
 /// every group a class (an F over the cell budget has none), its members within the class's slot
 /// multiplicities and in canonical order, the classes sorted `K* C* W* E* F* P` with exactly one
 /// P, last; the F certificate's degree premise ([`check_f_degrees`]); no table reads a shifted row
-/// (`route2_phase_c::check_no_shift`: the fixed entry has no claim reduction); the CPU tables in
+/// (`l1_phase_c::check_no_shift`: the fixed entry has no claim reduction); the CPU tables in
 /// record order are the CPU AIR order ([`check_cpu_record_order`], D10); the page bases
 /// ([`check_page_bases`]); and D10's instance check (`whir_block::r2_admit_d10_instances`).
 /// Returns the slot schedule. Every caller is governance or one of its parts (the ladder counts).
@@ -1536,7 +1536,7 @@ pub(crate) fn r2_statement_checks(
     }
     let schedule = slot_schedule(frame)?;
     check_f_degrees(frame, &schedule.classes)?;
-    crate::lfm::route2_phase_c::check_no_shift(frame)?;
+    crate::lfm::l1_phase_c::check_no_shift(frame)?;
     check_cpu_record_order(frame, &schedule)?;
     check_page_bases(frame)?;
     // Review R-ROUTE2-D10B M1 (a): D10's instance check as a statement check (every CPU,
@@ -1552,7 +1552,7 @@ pub(crate) fn r2_statement_checks(
 /// D10 for PAGE_* (piece B; the lead's ruling 12-13 ~03:05Z, option (b); C4's admission list and
 /// D2's rebuild list): B1's aux word of a page table is `(base >> 12) as u32`, bits 12..43 of
 /// the base, and the fixed program derives the base's two bus halves from it
-/// ([`page_base_of_aux`], in-circuit `route2_phase_c::emit_page_base_halves`). That is injective
+/// ([`page_base_of_aux`], in-circuit `l1_phase_c::emit_page_base_halves`). That is injective
 /// and exact exactly over the bases this rule admits: (i) a multiple of 4096 (page bases are
 /// multiples of the page size 2^18 by construction, `page_w::check_page_base` and
 /// `check_page_table`; asserted anyway) and (ii) sign-extended from bit 43 (bits 44..63 all equal
@@ -1759,7 +1759,7 @@ mod page_base_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lfm::route2_open::emit_run_weight;
+    use crate::lfm::l1_open::emit_run_weight;
 
     /// A block's tables in group order: (group, Tab).
     pub(crate) type Census = Vec<(usize, Tab)>;
@@ -3994,12 +3994,12 @@ mod tests {
 
     /// T2 slice 1: the bins of `groups` (class, member AIRs) as the host verifier plans them: per
     /// group, per stream (local before global), the packed plan at the format's cap and pack, each
-    /// bin's ladder. `route2_counts::counted_bins`' loop over caller-given groups (the inventory's
+    /// bin's ladder. `l1_counts::counted_bins`' loop over caller-given groups (the inventory's
     /// slot-packed groups have no admitted frame order).
     fn t2_bins_of(
         frame: &Frame,
         groups: &[(char, Vec<usize>)],
-    ) -> Vec<crate::lfm::route2_counts::CountedBin> {
+    ) -> Vec<crate::lfm::l1_counts::CountedBin> {
         use multilinear::gkr_lockstep::ladder_steps;
         use stark::multilinear_table::batched::ClassTables;
         use stark::multilinear_table::{ArgueShape, argue_plan_packed};
@@ -4046,7 +4046,7 @@ mod tests {
                         .flat_map(|&t| std::iter::repeat_n(plan.tree_vars(t), plan.chunks[t].count))
                         .collect();
                     let steps = ladder_steps(&input_vars, ladder);
-                    out.push(crate::lfm::route2_counts::CountedBin {
+                    out.push(crate::lfm::l1_counts::CountedBin {
                         group: g,
                         class: *class,
                         local: *local,
@@ -4082,7 +4082,7 @@ mod tests {
         dyn FnMut(&mut [usize; crate::lfm::compiler::NUM_CHIPS], &'static str, usize, usize) + 'a;
 
     fn t2_envelope(
-        bins: &[crate::lfm::route2_counts::CountedBin],
+        bins: &[crate::lfm::l1_counts::CountedBin],
         env: &mut BTreeMap<T2Key, T2Site>,
         trees: &mut BTreeMap<(char, bool, usize), Vec<usize>>,
     ) {
@@ -4114,7 +4114,7 @@ mod tests {
     #[test]
     fn route2_lever_m_site_model_against_the_emitted_straight_ladder() {
         use crate::lfm::compiler::NUM_CHIPS;
-        use crate::lfm::route2_counts::{CountedBin, class_step_cap};
+        use crate::lfm::l1_counts::{CountedBin, class_step_cap};
         use multilinear::gkr_lockstep::ladder_steps;
         use multilinear::whir_chain::GkrLadder;
         let names = [
@@ -4146,7 +4146,7 @@ mod tests {
                 false,
                 &mut BTreeMap::new(),
             );
-            let (emitted, wires) = crate::lfm::route2_bin::straight_bin_rows(&heights, cap);
+            let (emitted, wires) = crate::lfm::l1_ladder_bin::straight_bin_rows(&heights, cap);
             let rounds: usize = ladder_steps(&heights, GkrLadder::DoubleC2)
                 .iter()
                 .map(|s| s.parent)
@@ -4179,7 +4179,7 @@ mod tests {
     /// cost model's own estimate (`SpongeSchedule::rows`).
     #[allow(clippy::too_many_lines)]
     fn t2_price(
-        bins: &[crate::lfm::route2_counts::CountedBin],
+        bins: &[crate::lfm::l1_counts::CountedBin],
         positions: &[char],
         env: &BTreeMap<T2Key, T2Site>,
         trees: &BTreeMap<(char, bool, usize), Vec<usize>>,
@@ -4187,7 +4187,7 @@ mod tests {
         detail: &mut BTreeMap<&'static str, usize>,
     ) -> [usize; crate::lfm::compiler::NUM_CHIPS] {
         use crate::lfm::compiler::{NUM_CHIPS, chip};
-        use crate::lfm::route2_counts::class_step_cap;
+        use crate::lfm::l1_counts::class_step_cap;
         use crate::lfm::whir_batch::priced_step;
         use multilinear::gkr_lockstep::{LadderStep, Relation};
         use multilinear::whir_chain::GkrLadder;
@@ -4670,9 +4670,9 @@ mod tests {
     /// D7's "tight" F column cap (DERIVED from the census `route2_f_columns_by_position` on the 51
     /// v0.3.1 statements, 213 F groups): per (F count, position) the maximum + 25 % where the cell
     /// holds 5 samples or more (3 and 4 F groups), else the position's maximum over every F count
-    /// + 25 %. Now the staircase entry's data ([`crate::lfm::route2_open::tight_f_column_cap`]).
+    /// + 25 %. Now the staircase entry's data ([`crate::lfm::l1_open::tight_f_column_cap`]).
     fn t2_tight_f_cap(n_f: usize, pos: usize) -> usize {
-        crate::lfm::route2_open::tight_f_column_cap(n_f, pos)
+        crate::lfm::l1_open::tight_f_column_cap(n_f, pos)
     }
 
     /// D-ROUTE2-KINDS (e): the scalar context cells a bank slot gathers from its F group besides
@@ -4761,7 +4761,7 @@ mod tests {
             name: String,
             plan: WhirBlockPlan,
             positions: Vec<char>,
-            bins: Vec<crate::lfm::route2_counts::CountedBin>,
+            bins: Vec<crate::lfm::l1_counts::CountedBin>,
             totals: [usize; NUM_CHIPS],
             parts: Vec<[usize; NUM_CHIPS]>,
             frame: Frame,
@@ -4825,7 +4825,7 @@ mod tests {
                 super::stated_groups(&st.groups, &canon, frame0.local_base.unwrap_or(usize::MAX));
             let frame =
                 crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
-            let bins = crate::lfm::route2_counts::counted_bins(&frame, &format).expect("counted");
+            let bins = crate::lfm::l1_counts::counted_bins(&frame, &format).expect("counted");
             let classes = super::frame_classes(&frame);
             let mut at = 0usize;
             let groups: Vec<(char, Vec<usize>)> = frame
@@ -5136,13 +5136,13 @@ mod tests {
         let t1_emitted = std::env::var("T2_T1").as_deref() == Ok("emitted");
         // `T2_FRECT=stair`: F at D4's per-bin staircase (`route_caps_stair`), the same builder at
         // another entry parameter; any other value: the rectangle.
-        let f_caps: Option<fn(char) -> Option<crate::lfm::route2_routing::RouteCaps>> =
+        let f_caps: Option<fn(char) -> Option<crate::lfm::l1_routing::RouteCaps>> =
             match std::env::var("T2_FRECT").as_deref() {
-                Ok("stair") => Some(crate::lfm::route2_routing::route_caps_stair),
-                Ok(_) => Some(crate::lfm::route2_routing::route_caps),
+                Ok("stair") => Some(crate::lfm::l1_routing::route_caps_stair),
+                Ok(_) => Some(crate::lfm::l1_routing::route_caps),
                 Err(_) => None,
             };
-        let desc_caps = f_caps.unwrap_or(crate::lfm::route2_routing::route_caps);
+        let desc_caps = f_caps.unwrap_or(crate::lfm::l1_routing::route_caps);
         let mut straight_memo: BTreeMap<(Vec<usize>, Option<usize>), ([usize; NUM_CHIPS], usize)> =
             BTreeMap::new();
         for (tag, e, t) in [
@@ -5173,7 +5173,7 @@ mod tests {
                 let last_k = last_k_by(b.positions.iter().map(|&c| Some(c)));
                 let is_fixed =
                     |g: usize, c: char| fixed.contains(&c) && (c != 'K' || Some(g) != last_k);
-                let var_bins: Vec<crate::lfm::route2_counts::CountedBin> = b
+                let var_bins: Vec<crate::lfm::l1_counts::CountedBin> = b
                     .bins
                     .iter()
                     .filter(|x| !is_fixed(x.group, x.class))
@@ -5182,11 +5182,11 @@ mod tests {
                 let mut t1 = if t1_emitted {
                     let mut r = [0usize; NUM_CHIPS];
                     for x in &var_bins {
-                        let cap = crate::lfm::route2_counts::class_step_cap(x.class);
+                        let cap = crate::lfm::l1_counts::class_step_cap(x.class);
                         let (rows, _) = *straight_memo
                             .entry((x.input_vars.clone(), cap))
                             .or_insert_with(|| {
-                                crate::lfm::route2_bin::straight_bin_rows(&x.input_vars, cap)
+                                crate::lfm::l1_ladder_bin::straight_bin_rows(&x.input_vars, cap)
                             });
                         for i in 0..NUM_CHIPS {
                             r[i] += rows[i];
@@ -5216,7 +5216,7 @@ mod tests {
                                 let trees = caps.trees_at(beta);
                                 let (r, h) =
                                     *bin_memo.entry((trees, caps.slots)).or_insert_with(|| {
-                                        crate::lfm::route2_bin::tuple_bin_rows(trees, caps.slots)
+                                        crate::lfm::l1_ladder_bin::tuple_bin_rows(trees, caps.slots)
                                     });
                                 for i in 0..NUM_CHIPS {
                                     emitted[i] += r[i];
@@ -5235,7 +5235,7 @@ mod tests {
                                 .count();
                             let (r, h) =
                                 *bin_memo.entry((heights.len(), cap)).or_insert_with(|| {
-                                    crate::lfm::route2_bin::tuple_bin_rows(heights.len(), cap)
+                                    crate::lfm::l1_ladder_bin::tuple_bin_rows(heights.len(), cap)
                                 });
                             for i in 0..NUM_CHIPS {
                                 emitted[i] += r[i];
@@ -5457,14 +5457,14 @@ mod tests {
                             let live: usize = members.iter().map(|&a| b.frame.shapes[a].0).sum();
                             let cap = match (*c, carry_mode.as_deref()) {
                                 ('F', Some("tight")) => t2_tight_f_cap(n_f, rank),
-                                _ => crate::lfm::route2_open::column_cap(*c).expect("a cap"),
+                                _ => crate::lfm::l1_open::column_cap(*c).expect("a cap"),
                             };
                             let carried = *carry_memo.entry((cap, None)).or_insert_with(|| {
-                                crate::lfm::route2_open::carried_absorb_rows_by_chip(cap, None)
+                                crate::lfm::l1_open::carried_absorb_rows_by_chip(cap, None)
                             });
                             let native =
                                 *carry_memo.entry((cap, Some(live))).or_insert_with(|| {
-                                    crate::lfm::route2_open::carried_absorb_rows_by_chip(
+                                    crate::lfm::l1_open::carried_absorb_rows_by_chip(
                                         cap,
                                         Some(live),
                                     )
@@ -5529,7 +5529,7 @@ mod tests {
                             // list slot beyond the model's one (CAP_READ, BALU) and the eight
                             // per-polynomial adds there (XALU).
                             if std::env::var("T2_K5").is_ok() && kind == "ECREC_W" {
-                                let m = crate::lfm::route2_kinds_tests::ecrec_w_slot_rows();
+                                let m = crate::lfm::l1_kinds_tests::ecrec_w_slot_rows();
                                 let mut x = m;
                                 x[chip::LANES] = r[chip::LANES];
                                 x[chip::B3L] = r[chip::B3L];
@@ -5639,7 +5639,7 @@ mod tests {
                     );
                 }
                 // D2 (i): authenticated indexed routing on CAP / CAP_READ for every global F and W
-                // stream, at the rows `route2_sponge::tests::d2_routing_price` emits (CAP nodes,
+                // stream, at the rows `l1_sponge::tests::d2_routing_price` emits (CAP nodes,
                 // CAP_READ, index BALU): `rect` = the rectangular caps (F 40 units / 154 positions,
                 // W 20 / 24), `bins` = the census's per-bin-ordinal maxima (F 100, W 21 positions).
                 if let Ok(route) = std::env::var("T2_ROUTE") {
@@ -5685,11 +5685,8 @@ mod tests {
                         let layout =
                             stark::multilinear_table::global_layout(&shapes, cap).expect("layout");
                         let (h, tp) = (layout.n_stack(), layout.num_polys());
-                        let case = crate::lfm::route2_open::chain_case(
-                            &format.chain_config(&[(1, h)]),
-                            h,
-                            tp,
-                        );
+                        let case =
+                            crate::lfm::l1_open::chain_case(&format.chain_config(&[(1, h)]), h, tp);
                         let cols: usize = shapes.iter().map(|s| s.0).sum();
                         println!(
                             "R2OPEN {} g {g} {c}{} h {h} t {tp} C {cols} tables {} Q {:?} schedule {:?} final {:?}",
@@ -5713,9 +5710,9 @@ mod tests {
                     let v4 = std::env::var("T2_DESC").as_deref() == Ok("4");
                     let rows = desc_memo.entry(classes.clone()).or_insert_with(|| {
                         if v4 {
-                            crate::lfm::route2_routing::descriptor_v4_rows(&classes, desc_caps)
+                            crate::lfm::l1_routing::descriptor_v4_rows(&classes, desc_caps)
                         } else {
-                            crate::lfm::route2_routing::descriptor_v2_rows(&classes, desc_caps)
+                            crate::lfm::l1_routing::descriptor_v2_rows(&classes, desc_caps)
                         }
                     });
                     match rows {
@@ -6351,8 +6348,8 @@ mod tests {
     #[test]
     #[ignore = "route-2 e2e A2: needs CENSUS_ELF + CENSUS_FILES (fresh route-2 proofs)"]
     fn route2_e2e_fresh_census() {
+        use crate::lfm::l1_descriptor as desc;
         use crate::lfm::levels_file::BlockLevelsFile;
-        use crate::lfm::route2_descriptor as desc;
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
@@ -6445,7 +6442,7 @@ mod tests {
                 Err((false, why)) => ("refusal", why),
             };
             *verdicts.entry(verdict.0).or_default() += 1;
-            let bins = crate::lfm::route2_counts::counted_bins(&frame, &format).expect("bins");
+            let bins = crate::lfm::l1_counts::counted_bins(&frame, &format).expect("bins");
             let mut steps: BTreeMap<char, usize> = BTreeMap::new();
             for bin in &bins {
                 let e = steps.entry(bin.class).or_default();
@@ -6504,7 +6501,7 @@ mod tests {
         println!("R2A2 F KINDS a group max {f_kind_max:?}; past FINISH_LIST: {over_list:?}");
         let caps: BTreeMap<char, Option<usize>> = steps_max
             .keys()
-            .map(|&c| (c, crate::lfm::route2_counts::class_step_cap(c)))
+            .map(|&c| (c, crate::lfm::l1_counts::class_step_cap(c)))
             .collect();
         println!("R2A2 LADDER steps max {steps_max:?} against caps {caps:?}");
     }
@@ -7089,7 +7086,7 @@ mod tests {
 
     #[test]
     fn route2_refusal_regression_nine_private_pages_fit_p() {
-        use crate::lfm::route2_open::{carried_caps, opening_envelope};
+        use crate::lfm::l1_open::{carried_caps, opening_envelope};
         use crate::tables::{bitwise, decode, halt, keccak_rc, page_w, register, sha256_k};
         use stark::multilinear_table::global_layout;
 
@@ -7141,21 +7138,21 @@ mod tests {
     #[test]
     fn route2_wide_arithmetic_has_one_typed_finish_slot() {
         use crate::call_tables::ARITHMETIC_ROWS_PER_TABLE;
-        use crate::lfm::{route2_descriptor, route2_phase_c};
+        use crate::lfm::{l1_descriptor, l1_phase_c};
 
         let kind = crate::tables::arith256_wide::NAME;
         let table = (kind.to_string(), 5);
         assert_eq!(class_of(std::slice::from_ref(&table), 1), Some('F'));
         assert_eq!(class_of(&[table.clone(), table], 1), None);
-        let slots = route2_descriptor::slots_of("FW").expect("registered slot kinds");
+        let slots = l1_descriptor::slots_of("FW").expect("registered slot kinds");
         let wide_slots: Vec<char> = slots
             .into_iter()
             .filter_map(|(class, id)| (RECORD_KINDS[id as usize] == kind).then_some(class))
             .collect();
         assert_eq!(wide_slots, ['F']);
-        assert_eq!(route2_phase_c::kind_degree(kind), Some(3));
+        assert_eq!(l1_phase_c::kind_degree(kind), Some(3));
         assert_eq!(
-            route2_phase_c::kind_capacity(kind),
+            l1_phase_c::kind_capacity(kind),
             Some(ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize)
         );
     }
@@ -7479,7 +7476,7 @@ mod wclass_probe {
             }
             // A statement of the old rule can hold a short walk group after an E group: its groups
             // put into today's canonical order (class rank, then statement order) for the counts.
-            let bins = match crate::lfm::route2_counts::counted_bins(&frame, &format) {
+            let bins = match crate::lfm::l1_counts::counted_bins(&frame, &format) {
                 Ok(b) => b,
                 Err(e) => {
                     println!("R2WC {block} reordered for the counts ({e})");
@@ -7506,7 +7503,7 @@ mod wclass_probe {
                     frame.sizes = sizes;
                     frame.order = order;
                     frame.stack_layouts = layouts;
-                    crate::lfm::route2_counts::counted_bins(&frame, &format).expect("bins")
+                    crate::lfm::l1_counts::counted_bins(&frame, &format).expect("bins")
                 }
             };
             let w_steps = bins
@@ -7585,7 +7582,7 @@ mod wclass_probe {
             for pos in 0..nf {
                 assert_eq!(
                     derive(&cols_new, nf, pos),
-                    crate::lfm::route2_open::tight_f_column_cap(nf, pos),
+                    crate::lfm::l1_open::tight_f_column_cap(nf, pos),
                     "v4 ({nf}, {pos})"
                 );
                 assert_eq!(derive(&cols_old, nf, pos), v3(nf, pos), "v3 ({nf}, {pos})");

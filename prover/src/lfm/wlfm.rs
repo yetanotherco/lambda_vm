@@ -1286,7 +1286,7 @@ pub(crate) fn closing_artifacts_from_shape(
         return Err("a stated lean chunk is not a power of two".into());
     }
     let tables = lfm_chunks.iter().map(Vec::len).sum::<usize>() + lean_rows.count();
-    if tables > super::route2_key::MAX_STATED_TABLES {
+    if tables > super::l1_key::MAX_STATED_TABLES {
         return Err(format!("the stated level has {tables} tables"));
     }
     let lfm = whir_lfm_airs(&air_options());

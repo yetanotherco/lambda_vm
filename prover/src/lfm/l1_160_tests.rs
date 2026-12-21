@@ -142,7 +142,7 @@ fn a_carried_post_squeeze_state_resumes_the_host_sponge() {
 
 mod draws {
     use super::*;
-    use crate::lfm::route2_routing::{DRAW_KEEPS_CURSOR, emit_counted_draws};
+    use crate::lfm::l1_routing::{DRAW_KEEPS_CURSOR, emit_counted_draws};
     use crate::lfm::word::{LfmWord, base_word};
 
     /// Combine-draw slots of the test's bin.
@@ -223,11 +223,11 @@ mod draws {
 mod openings {
     use super::*;
     use crate::lfm::edsl::{NODE_HALVES, NODE_WORDS, WrapDigest};
-    use crate::lfm::merkle_cap::{CAP_MUX_OVERRIDE, CapCells, CapMux};
-    use crate::lfm::route2_open::{
+    use crate::lfm::l1_open::{
         LeafMutation, R0_BLOCK, R0_MAX_POLYS, emit_round0_leaf, emit_round0_setup,
         emit_value_onehot,
     };
+    use crate::lfm::merkle_cap::{CAP_MUX_OVERRIDE, CapCells, CapMux};
     use crate::lfm::word::{LfmWord, base_word};
     use crate::tables::types::GoldilocksField;
     use crypto::merkle_tree::traits::IsMerkleTreeBackend;
@@ -331,7 +331,7 @@ mod openings {
     /// `L` values (a cell; junk past it), the work check and the query squeeze, two positions and
     /// a draw. Published: the work seed's words, the positions' bits, the draw.
     fn final_program() -> crate::lfm::compiler::LfmProgram {
-        use crate::lfm::route2_open::{FINAL_MAX_VALUES, FinalMutation, emit_final_hash};
+        use crate::lfm::l1_open::{FINAL_MAX_VALUES, FinalMutation, emit_final_hash};
         let mut b = builder();
         let a = b.declare_arena(2 + FINAL_MAX_VALUES as u32);
         let l = b.hint_felt(a, 0);

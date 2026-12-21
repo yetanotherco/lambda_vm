@@ -54,7 +54,7 @@ use super::builder::Felt;
 use super::builder::{Ext, LfmBuilder};
 use super::compiler::{NUM_CHIPS, compile};
 use super::executor::execute;
-use super::route2_counts::check_counts;
+use super::l1_counts::check_counts;
 use super::whir_batch::{
     PairWires, TablePairWires, TermContext, emit_direct_columns, emit_table_term,
     emit_table_term_at,
@@ -462,7 +462,7 @@ struct RouteOut {
     piece: Rows,
 }
 
-use super::route2_open::emit_pow_bits;
+use super::l1_open::emit_pow_bits;
 
 /// The admitted statement's view of one group (5c): its stack, its ECREC_W member's heavy list
 /// position, factor start and height, and the heights of the light columns ahead of and after it.
@@ -1209,7 +1209,7 @@ fn run_fixture(full: bool) -> Rows {
     marginal
 }
 
-pub(crate) use super::route2_open::emit_run_weight;
+pub(crate) use super::l1_open::emit_run_weight;
 
 /// The ten heavy kinds of the bank and each one's capacity (the kind's reference height,
 /// `T2_BANK_REF` of the slot-plan census).
@@ -1249,7 +1249,7 @@ fn term_check_from(
     lo: usize,
     cap: usize,
 ) -> String {
-    use super::route2_phase_c::{TermMutation, emit_term_at_height_with};
+    use super::l1_phase_c::{TermMutation, emit_term_at_height_with};
     use super::whir_block::Shapes;
     use super::word::{base_word, ext_word, word_as_ext};
     let refs = frame.airs.air_refs();
@@ -1416,7 +1416,7 @@ fn term_check_from(
 /// ★ Route 2, B6 for every heavy kind (kinds slice 5b in production form, the release AIRs): ONE
 /// program a kind evaluates the C-phase term of a member whose height is data (unary cells) and
 /// whose claim row point is data (`cap` cells, zero past the height), with
-/// [`super::route2_phase_c::emit_term_at_height`] compiled at the kind's capacity; at every
+/// [`super::l1_phase_c::emit_term_at_height`] compiled at the kind's capacity; at every
 /// tested height `n` in `HEAVY_LO..=cap` it equals the leg's [`emit_table_term`] at `n` (the
 /// release AIR's layout at `n`, same challenges, claim, factors and padding). A height below the
 /// floor has no execution. Load-bearing mutants, each a kind: the `ξ` and the row `eq` products
@@ -1524,9 +1524,9 @@ enum FactorRead {
 /// (height-descending: slot 1, slot 0, slot 2; slot 3 absent) is not its slot order. ONE program
 /// at data shape: the partition walk over the presence / ordinal cells gives the count, the
 /// carried absorb hashes the doubled stream and draws `γ`, each slot's factor values are read from
-/// that SAME stream table at its ordinal ([`super::route2_phase_c::emit_slot_terms_from_stream`]),
+/// that SAME stream table at its ordinal ([`super::l1_phase_c::emit_slot_terms_from_stream`]),
 /// its term evaluated at its data height and padded by the counted padding, and the rebuilt sum
-/// weighs each member at its native index ([`super::route2_phase_c::emit_rebuilt_sum_member_rank`]).
+/// weighs each member at its native index ([`super::l1_phase_c::emit_rebuilt_sum_member_rank`]).
 /// Native: the leg's [`emit_table_term`] of each member at its own height with its own columns
 /// and `Π_{n ≤ j < nv} r_j`, summed at `λ^{3k}` in member order; `γ` after both occurrences.
 ///
@@ -1538,11 +1538,11 @@ enum FactorRead {
 /// slot one above its capacity with a sum other than the native one at that height.
 #[test]
 fn phase_c_factor_reads_come_from_the_one_stream_table() {
-    use super::route2_open::{
+    use super::l1_open::{
         CarriedMutation, EntryMutation, MemberOpenCells, emit_carried_absorb,
         emit_member_partition, emit_stream_table,
     };
-    use super::route2_phase_c::{
+    use super::l1_phase_c::{
         PhaseCSlot, RankMutation, SlotTermMutation, emit_rebuilt_sum_member_rank, emit_slot_term,
         emit_slot_terms_from_stream,
     };
@@ -1788,7 +1788,7 @@ fn phase_c_factor_reads_come_from_the_one_stream_table() {
                     let (values, m) = if read == FactorRead::Hinted {
                         (hinted[s].clone(), SlotTermMutation::Honest)
                     } else {
-                        let v = super::route2_open::emit_member_columns(
+                        let v = super::l1_open::emit_member_columns(
                             &mut b,
                             &stream,
                             slot.present,
@@ -1992,7 +1992,7 @@ fn phase_c_factor_reads_come_from_the_one_stream_table() {
 }
 
 /// Review R-ROUTE2-SLOTS M2 (the slot iteration's minimum evidence on the laptop): phase C's typed
-/// terms ([`super::route2_phase_c::emit_typed_terms`]) over a SLOT LIST with an ABSENT slot before a
+/// terms ([`super::l1_phase_c::emit_typed_terms`]) over a SLOT LIST with an ABSENT slot before a
 /// present one, a member order different from slot order and the descriptor-style cells by
 /// position, rank and walk hinted: the rebuilt sum is the native one over the present tables
 /// (the leg's terms at their own heights and columns), for the full list (4 positions, slot 0
@@ -2002,10 +2002,10 @@ fn phase_c_factor_reads_come_from_the_one_stream_table() {
 /// rank binding).
 #[test]
 fn typed_terms_over_a_slot_list_with_an_absent_slot_are_the_native_sum() {
-    use super::route2_descriptor::SlotCells;
-    use super::route2_open::emit_stream_table;
-    use super::route2_phase_c::{GroupCells, TypedPhaseC, emit_typed_terms};
-    use super::route2_routing::{MemberClaim, RoutedMember};
+    use super::l1_descriptor::SlotCells;
+    use super::l1_open::emit_stream_table;
+    use super::l1_phase_c::{GroupCells, TypedPhaseC, emit_typed_terms};
+    use super::l1_routing::{MemberClaim, RoutedMember};
     use super::whir_block::Shapes;
     use super::word::{LfmWord, base_word, ext_word, word_as_ext};
     const K: usize = 8;
@@ -2222,8 +2222,8 @@ fn typed_terms_over_a_slot_list_with_an_absent_slot_are_the_native_sum() {
         let gmark = vec![true; ns];
         let lmark = vec![false; ns];
         let class_bus: Vec<(
-            Vec<super::route2_phase_c::BusShape>,
-            Vec<super::route2_phase_c::BusShape>,
+            Vec<super::l1_phase_c::BusShape>,
+            Vec<super::l1_phase_c::BusShape>,
         )> = (0..ns).map(|_| (Vec::new(), Vec::new())).collect();
         let ty = TypedPhaseC {
             cap_shapes: &cap_list,

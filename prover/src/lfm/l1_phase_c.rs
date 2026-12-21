@@ -1,5 +1,5 @@
 //! Route 2, B5: phase C's consumers at bounded size, after a routed stream's phase G and
-//! [`super::route2_routing::emit_phase_c_entry`] (`ξ`, the claims, `λ`).
+//! [`super::l1_routing::emit_phase_c_entry`] (`ξ`, the claims, `λ`).
 //!
 //! **Counted constraint rounds** ([`emit_counted_rounds`]). Natively `sumcheck::verify` runs
 //! `num_vars_max` rounds of `degree_max` evaluations each (the value at 0 recovered from the
@@ -25,14 +25,14 @@
 #![cfg_attr(not(test), allow(unused_imports))]
 
 use super::builder::{Bit, Ext, Felt, LfmBuilder};
-use super::route2_counts::mux_squeezed_state;
+use super::l1_counts::mux_squeezed_state;
 use super::whir_poly::emit_sumcheck_round;
 use super::whir_transcript::WhirTranscript;
 use crate::tables::types::FE;
 
 /// The batched-rule degree `D_T = max(d_C + 1, 2)` (`ArgueShape::degree`) of a record kind's table.
 /// MEASURED one value a kind over the 51 v0.3.1 statements
-/// (`route2_routing::tests::route2_b5_kind_degrees_of_fresh_statements`); a verifier constant,
+/// (`l1_routing::tests::route2_b5_kind_degrees_of_fresh_statements`); a verifier constant,
 /// and admission refuses a table whose degree differs ([`check_kind_degrees`]).
 #[cfg(test)]
 pub(crate) fn kind_degree(kind: &str) -> Option<usize> {
@@ -119,7 +119,7 @@ pub(crate) fn check_kind_degrees(frame: &crate::block_whir::BlockFrame) -> Resul
 /// claim reduction (natively only a shifted table keeps one), so every member's column claims
 /// are its factor values at its row point (`emit_direct_columns` in its typed body). MEASURED: no
 /// table of the 51 v0.3.1 statements is shifted
-/// (`route2_routing::tests::route2_b5_kind_degrees_of_fresh_statements`); `ArgueShape::shifted`
+/// (`l1_routing::tests::route2_b5_kind_degrees_of_fresh_statements`); `ArgueShape::shifted`
 /// is a property of the kind's constraints, not of its height. A shifted kind is a completeness
 /// refusal, never a soundness one.
 #[cfg(test)]
@@ -206,7 +206,7 @@ pub(crate) fn reads_shifted_row(
 #[cfg(test)]
 pub(crate) fn emit_group_degree(
     b: &mut LfmBuilder,
-    slots: &[super::route2_descriptor::SlotCells],
+    slots: &[super::l1_descriptor::SlotCells],
     kinds: &[&str],
     reachable: &[usize],
 ) -> Result<Vec<Felt>, String> {
@@ -250,7 +250,7 @@ pub(crate) fn emit_group_degree(
         .collect())
 }
 
-/// A test-only deviation (see `route2_sponge::Mutation`).
+/// A test-only deviation (see `l1_sponge::Mutation`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum RoundsMutation {
@@ -681,7 +681,7 @@ pub(crate) enum SplitMutation {
 /// The native claim point is `s' ‖ point[..tree]` (`ℓ` combine coordinates, then the tree's);
 /// its first `k` coordinates are the interaction's and the last `n` the rows' (`ℓ + tree = k +
 /// n`, a property of the admitted statement's routing: the verifier rebuilds the descriptor).
-/// Here `claim` is a routed member's ([`super::route2_routing::MemberClaim`]: `s'` front-padded
+/// Here `claim` is a routed member's ([`super::l1_routing::MemberClaim`]: `s'` front-padded
 /// to `L_cap` with zeros, `point` zero-padded), `chunks` its chunk count in unary (`C_cap` cells
 /// `[c > j]`, the descriptor's), `k` the kind's interaction count (a program constant of the
 /// typed body), `unary` its row height in unary (`[n > i]`, B1's cells). `ℓ = ⌈log₂ c⌉` is
@@ -693,7 +693,7 @@ pub(crate) enum SplitMutation {
 #[cfg(test)]
 pub(crate) fn emit_claim_split(
     b: &mut LfmBuilder,
-    claim: &super::route2_routing::MemberClaim,
+    claim: &super::l1_routing::MemberClaim,
     chunks: &[Felt],
     k: usize,
     unary: &[Felt],
@@ -762,7 +762,7 @@ pub(crate) enum RebuiltMutation {
 ///   present members are a prefix (each `present` a boolean cell the caller binds), so member
 ///   `t`'s weight is the fixed power `λ^{s·t}`; an absent member is multiplied by zero.
 /// - `heights[t]` is member `t`'s row variables in unary (`K` cells, its B1 slot's) and `nv` the
-///   group's `num_vars_max` in unary over the same `K` slots ([`super::route2_routing::
+///   group's `num_vars_max` in unary over the same `K` slots ([`super::l1_routing::
 ///   group_height_unary`] over the group's slots, so `[n_t > j] ≤ [nv > j]`), `r` the `K` round
 ///   challenges. The padding factor at slot `j` is `1 + ([nv > j] − [n_t > j])·(r_j − 1)`: `r_j`
 ///   where the group has a live round past the member's variables, else one (the difference is
@@ -839,7 +839,7 @@ pub(crate) enum RankMutation {
 /// order is member order; most F groups and every P and W group differ (census
 /// `route2_member_order_vs_slot_order`). Here `slot_terms[s]` is slot `s`'s term with its padding
 /// factor applied (an absent slot's is never read by a live step), and `walk` / `live` are the
-/// partition walk's own cells ([`super::route2_open::emit_member_partition`]: step `i` visits slot
+/// partition walk's own cells ([`super::l1_open::emit_member_partition`]: step `i` visits slot
 /// `walk[i]`, the `i`-th member in member order, and authenticates the index as a row `0..S`), so
 /// the live step `i` weighs its member's term by `stride^i`. One lookup table over the slot terms,
 /// read at `walk[i]` on every step; a dead step's read is multiplied by zero. Returns
@@ -999,10 +999,10 @@ pub(crate) fn emit_slot_term(
 }
 
 /// Condition 8 / review R-ROUTE2-8C-R2 piece 10 ("ONE stream producer for phase-C factors"): every
-/// typed slot's term with its factor values read from the group's ONE [`super::route2_open::
-/// StreamTable`] at the slot's first ordinal ([`super::route2_open::emit_member_columns`], gated by
+/// typed slot's term with its factor values read from the group's ONE [`super::l1_open::
+/// StreamTable`] at the slot's first ordinal ([`super::l1_open::emit_member_columns`], gated by
 /// presence), the same table the carried absorb hashes and copy-checks
-/// ([`super::route2_open::emit_carried_absorb`]) and the partition walk tiles. A kind's factors
+/// ([`super::l1_open::emit_carried_absorb`]) and the partition walk tiles. A kind's factors
 /// are its columns at offset zero in column order (the unshifted release: `TraceLeaves::record`;
 /// asserted here per kind, a static property, and a shifted table is refused at admission), so
 /// factor `j` of a slot is stream cell `ord0 + j`. The caller sums the returned slot terms at
@@ -1012,7 +1012,7 @@ pub(crate) fn emit_slot_term(
 #[cfg(test)]
 pub(crate) fn emit_slot_terms_from_stream(
     b: &mut LfmBuilder,
-    stream: &super::route2_open::StreamTable,
+    stream: &super::l1_open::StreamTable,
     slots: &[PhaseCSlot<'_, '_>],
     nv: &[Felt],
     z: Ext,
@@ -1032,7 +1032,7 @@ pub(crate) fn emit_slot_terms_from_stream(
                 "a typed slot's factors are its columns, unshifted, in column order"
             );
             let values =
-                super::route2_open::emit_member_columns(b, stream, slot.present, slot.ord0, width);
+                super::l1_open::emit_member_columns(b, stream, slot.present, slot.ord0, width);
             emit_slot_term(
                 b,
                 slot,
@@ -1051,7 +1051,7 @@ pub(crate) fn emit_slot_terms_from_stream(
 /// the kind's capacity ([`kind_capacity`]), its factor values read from the group's ONE stream
 /// table at its first ordinal ([`emit_slot_terms_from_stream`]), the members laid out as slots in
 /// B1 record order (kind-major) and the rebuilt sum taken at member rank over the walk
-/// ([`emit_rebuilt_sum_member_rank`]), the walk also tiling the stream ([`super::route2_open::
+/// ([`emit_rebuilt_sum_member_rank`]), the walk also tiling the stream ([`super::l1_open::
 /// emit_member_partition`]: its count is the carried absorb's). Per block the ordinals, the walk
 /// and the heights are plan constants (item 3 makes them descriptor cells).
 #[cfg(test)]
@@ -1071,7 +1071,7 @@ pub(crate) struct TypedPhaseC<'a, 'b> {
     /// slot's pairs in a local group.
     pub class_bus: &'a [(Vec<BusShape>, Vec<BusShape>)],
     /// The group's ONE stream table (the carried absorb's).
-    pub stream: &'a super::route2_open::StreamTable,
+    pub stream: &'a super::l1_open::StreamTable,
     /// Per member (table order): its position in the slot list.
     pub slot: &'a [usize],
     /// Per list position: its position in the group's class range (the [`GroupCells`] index of
@@ -1084,7 +1084,7 @@ pub(crate) struct TypedPhaseC<'a, 'b> {
     pub rank: Option<&'a [Felt]>,
     /// Review R-ROUTE2-DESC-LEAF H2: the partition walk's cells, the prover's (hinted after the
     /// rank cells): `walk[i]` the slot step `i` visits and `live[i]` the step's liveness, a prefix
-    /// unary (boolean, non-increasing: [`super::route2_open::emit_member_partition`]). The walk
+    /// unary (boolean, non-increasing: [`super::l1_open::emit_member_partition`]). The walk
     /// is bound by the partition alone (live steps visit present slots at the running position,
     /// so in ordinal order, each once, all of them), so no descriptor word carries it. `None`:
     /// the walk is the plan's constants (the differential).
@@ -1153,9 +1153,9 @@ fn d10_mutant() -> D10Mutant {
 pub(crate) fn emit_cpu_ts_bases(
     b: &mut LfmBuilder,
     classes: &str,
-    slots: &[super::route2_descriptor::SlotCells],
+    slots: &[super::l1_descriptor::SlotCells],
 ) -> Result<Vec<Option<Felt>>, String> {
-    let kinds = super::route2_descriptor::slots_of(classes)?;
+    let kinds = super::l1_descriptor::slots_of(classes)?;
     if kinds.len() != slots.len() {
         return Err(format!(
             "route 2 D10: {} slot kinds for {} slot cells",
@@ -1283,7 +1283,7 @@ pub(crate) fn emit_cpu_extras(
 #[cfg(test)]
 pub(crate) fn emit_walk_tie(
     b: &mut LfmBuilder,
-    members: &[super::route2_routing::RoutedMember],
+    members: &[super::l1_routing::RoutedMember],
     walk: &[Felt],
     live: &[Felt],
     records: &[usize],
@@ -1390,7 +1390,7 @@ fn pairing_mutant() -> PairingMutant {
 #[cfg(test)]
 pub(crate) fn emit_local_steps(
     b: &mut LfmBuilder,
-    members: &[super::route2_routing::RoutedMember],
+    members: &[super::l1_routing::RoutedMember],
     claims: &[(Ext, Ext)],
     walk: &[Felt],
     live: &[Felt],
@@ -1478,7 +1478,7 @@ pub(crate) fn emit_local_steps(
 #[cfg(test)]
 pub(crate) fn emit_walk_tie_local(
     b: &mut LfmBuilder,
-    members: &[super::route2_routing::RoutedMember],
+    members: &[super::l1_routing::RoutedMember],
     walk: &[Felt],
     live: &[Felt],
     records: &[usize],
@@ -1496,7 +1496,7 @@ pub(crate) fn emit_walk_tie_local(
 #[cfg(test)]
 pub(crate) fn emit_walk_tie_local_at(
     b: &mut LfmBuilder,
-    members: &[super::route2_routing::RoutedMember],
+    members: &[super::l1_routing::RoutedMember],
     steps: &LocalSteps,
     records: &[usize],
     dropped: bool,
@@ -1816,7 +1816,7 @@ pub(crate) fn emit_group_stride(b: &mut LfmBuilder, lambda: Ext, any: Option<Fel
 /// cell, for a local-only table too, and it gates the global pair, the local pair and the term.
 #[cfg(test)]
 pub(crate) struct GroupCells<'a> {
-    pub slots: &'a [super::route2_descriptor::SlotCells],
+    pub slots: &'a [super::l1_descriptor::SlotCells],
     #[allow(dead_code)]
     pub kinds: &'a [&'a str],
     #[allow(dead_code)]
@@ -1931,7 +1931,7 @@ pub(crate) fn emit_rank_binding(
 
 /// M4 (reviews R-ROUTE2-BYPOS M4 and R-ROUTE2-D10B M2): one slot's preprocessed leg in data form,
 /// by its KIND (never by the block's present tables). Every leg reads the slot's preprocessed
-/// columns from the group's ONE stream table at its first ordinal ([`super::route2_open::
+/// columns from the group's ONE stream table at its first ordinal ([`super::l1_open::
 /// emit_member_columns`]: presence-gated, an absent slot reads zeros) and asserts each equal to
 /// presence times the column's multilinear extension at the slot's row point `r[..h]`, `h` its
 /// data height (the phase-C point's prefix, as the native leg's `point[..num_vars]`).
@@ -2102,7 +2102,7 @@ fn emit_eq_at_row(b: &mut LfmBuilder, point: &[Ext], row: usize) -> Ext {
 pub(crate) fn emit_slot_leg(
     b: &mut LfmBuilder,
     leg: &SlotLeg,
-    stream: &super::route2_open::StreamTable,
+    stream: &super::l1_open::StreamTable,
     present: Felt,
     ord0: Felt,
     unary: &[Felt],
@@ -2134,7 +2134,7 @@ pub(crate) fn emit_slot_leg(
     if r.len() < unary.len() {
         return Err("route 2 M4: a leg's point is shorter than its height cells".into());
     }
-    let values = super::route2_open::emit_member_columns(b, stream, present, ord0, leg.columns());
+    let values = super::l1_open::emit_member_columns(b, stream, present, ord0, leg.columns());
     let expected: Vec<Ext> = match leg {
         SlotLeg::Ramp => vec![emit_ramp_at_height(b, r, unary)],
         SlotLeg::Timestamp => {
@@ -2263,8 +2263,8 @@ pub(crate) fn emit_slot_leg(
 pub(crate) fn emit_typed_terms(
     b: &mut LfmBuilder,
     ty: &TypedPhaseC<'_, '_>,
-    members: &[super::route2_routing::RoutedMember],
-    claims: &[super::route2_routing::MemberClaim],
+    members: &[super::l1_routing::RoutedMember],
+    claims: &[super::l1_routing::MemberClaim],
     shapes: &[super::whir_table::TableShape<'_>],
     heights: &[Vec<Felt>],
     presence: &[Felt],
@@ -2278,7 +2278,7 @@ pub(crate) fn emit_typed_terms(
     local_steps: Option<&LocalSteps>,
     claim_swap: bool,
 ) -> Result<(Vec<Ext>, Ext, Felt), String> {
-    use super::route2_open::{EntryMutation, MemberOpenCells, OpeningSlot, emit_member_partition};
+    use super::l1_open::{EntryMutation, MemberOpenCells, OpeningSlot, emit_member_partition};
     use crate::tables::types::FEE;
     // Piece A.2a: `n` tables (members), `ns` positions of the slot list (every slot of the class
     // range under the tuple slot iteration; the present slots otherwise, `ns = n`). "By table"
@@ -2883,7 +2883,7 @@ mod walk_cap_tests {
     #[test]
     fn route2_walk_tie_refuses_a_present_unit_past_the_w_steps() {
         use crate::block_whir::slot_plan::WALK_LIST;
-        use crate::lfm::route2_routing::{RoutedMember, route_caps};
+        use crate::lfm::l1_routing::{RoutedMember, route_caps};
 
         let steps: usize = WALK_LIST.iter().map(|&(_, count)| count).sum();
         let units = route_caps('W').expect("W caps").units;
@@ -2942,7 +2942,7 @@ mod tests {
     /// consistent with it.
     #[test]
     fn each_partition_check_alone_refuses_a_wrong_walk() {
-        use crate::lfm::route2_open::{EntryMutation, MemberOpenCells, emit_member_partition};
+        use crate::lfm::l1_open::{EntryMutation, MemberOpenCells, emit_member_partition};
         let widths = [3usize, 1, 2, 4, 2];
         let presence = [1u64, 1, 1, 1, 0];
         let ord0 = [2u64, 9, 0, 5, 0];
@@ -3039,8 +3039,8 @@ mod tests {
     /// and executed with the dead-step assert dropped (the tie alone reads units 0..2 only).
     #[test]
     fn the_walk_tie_refuses_a_live_step_past_the_unit_cap() {
-        use crate::lfm::route2_open::{EntryMutation, MemberOpenCells, emit_member_partition};
-        use crate::lfm::route2_routing::RoutedMember;
+        use crate::lfm::l1_open::{EntryMutation, MemberOpenCells, emit_member_partition};
+        use crate::lfm::l1_routing::RoutedMember;
         let widths = [3usize, 1, 2, 4, 2];
         let records = [10usize, 11, 12, 13, 14];
         let n = widths.len();
@@ -3119,8 +3119,8 @@ mod tests {
     /// word are refused (the moved slot word executes with the tie dropped).
     #[test]
     fn the_walk_tie_binds_every_routed_unit_on_hinted_cells() {
-        use crate::lfm::route2_open::{EntryMutation, MemberOpenCells, emit_member_partition};
-        use crate::lfm::route2_routing::RoutedMember;
+        use crate::lfm::l1_open::{EntryMutation, MemberOpenCells, emit_member_partition};
+        use crate::lfm::l1_routing::RoutedMember;
         let widths = [3usize, 1, 2, 4, 2];
         let presence = [1u64, 1, 1, 1, 0];
         let ord0 = [2u64, 9, 0, 5, 0];
@@ -3225,8 +3225,8 @@ mod tests {
     /// marked absent.
     #[test]
     fn the_local_walk_tie_binds_the_global_units_on_hinted_cells() {
-        use crate::lfm::route2_open::{EntryMutation, MemberOpenCells, emit_member_partition};
-        use crate::lfm::route2_routing::RoutedMember;
+        use crate::lfm::l1_open::{EntryMutation, MemberOpenCells, emit_member_partition};
+        use crate::lfm::l1_routing::RoutedMember;
         let widths = [3usize, 1, 2, 4, 2, 1];
         let presence = [1u64, 1, 1, 1, 1, 0];
         let walk = [2u64, 1, 0, 4, 3, 5];
@@ -3325,8 +3325,8 @@ mod tests {
     /// live step that is local-only.
     #[test]
     fn each_local_tie_assert_is_load_bearing_and_the_edge_counts() {
-        use crate::lfm::route2_open::{EntryMutation, MemberOpenCells, emit_member_partition};
-        use crate::lfm::route2_routing::RoutedMember;
+        use crate::lfm::l1_open::{EntryMutation, MemberOpenCells, emit_member_partition};
+        use crate::lfm::l1_routing::RoutedMember;
         // Fixture: (widths, presence, walk, live, ord0, global marks, records).
         struct Fx {
             widths: Vec<usize>,
@@ -3479,7 +3479,7 @@ mod tests {
     /// the native formula over the tables in walk order, each slot's row index is its step's rank.
     #[test]
     fn the_local_pairing_sites_read_the_global_rank_of_the_step() {
-        use crate::lfm::route2_routing::RoutedMember;
+        use crate::lfm::l1_routing::RoutedMember;
         use crate::tables::types::FEE;
         let global = [true, true, false, true, true, false];
         let walk = [0u64, 3, 2, 4, 1, 5];
@@ -3675,7 +3675,7 @@ mod tests {
     /// refused. Both mutants are non-vacuous: the value they compute differs from native.
     #[test]
     fn the_group_stride_is_muxed_on_any_local() {
-        use crate::lfm::route2_routing::RoutedMember;
+        use crate::lfm::l1_routing::RoutedMember;
         use crate::tables::types::FEE;
         let global = [true, true, true, false, true];
         let units = 4usize;
@@ -3933,7 +3933,7 @@ mod tests {
     /// position's presence counts A twice (another sum).
     #[test]
     fn the_local_sites_read_positions_at_the_walk() {
-        use crate::lfm::route2_routing::RoutedMember;
+        use crate::lfm::l1_routing::RoutedMember;
         use crate::tables::types::FEE;
         let global = [true, true, false, true, true, false];
         let presence = [1u64, 0, 1, 1, 1, 1];
@@ -4097,7 +4097,7 @@ mod tests {
 
     #[test]
     fn the_partition_and_the_rank_binding_on_hinted_walk_cells() {
-        use crate::lfm::route2_open::{EntryMutation, MemberOpenCells, emit_member_partition};
+        use crate::lfm::l1_open::{EntryMutation, MemberOpenCells, emit_member_partition};
         // Slot widths (kind constants); members 0..4 at slots [2, 0, 3, 1]; slot 4 absent.
         let widths = [3usize, 1, 2, 4, 2];
         let presence = [1u64, 1, 1, 1, 0];
@@ -4485,10 +4485,10 @@ mod tests {
     /// it publishes is the host's, and a presence flipped in the arena publishes another.
     #[test]
     fn a_groups_degree_comes_from_its_present_kinds() {
-        use crate::lfm::route2_descriptor::{
+        use crate::lfm::l1_descriptor::{
             descriptor_arena, descriptor_of, emit_descriptor, slots_of,
         };
-        use crate::lfm::route2_routing::group_slots;
+        use crate::lfm::l1_routing::group_slots;
         const CLASSES: &str = "FFP";
         const REACH: [usize; 3] = [2, 3, 4];
         let slots = slots_of(CLASSES).expect("slots");
@@ -4499,8 +4499,7 @@ mod tests {
         let mut b = LfmBuilder::new()
             .with_wrap_hash(WrapHash::Blake3)
             .with_b3_lean(true);
-        let a =
-            b.declare_arena((slots.len() * crate::lfm::route2_descriptor::SLOT_ARENA_WORDS) as u32);
+        let a = b.declare_arena((slots.len() * crate::lfm::l1_descriptor::SLOT_ARENA_WORDS) as u32);
         let (cells, _) = emit_descriptor(&mut b, a, 0, CLASSES).expect("B1 cells");
         for g in 0..2 {
             let r = group_slots(CLASSES, g).expect("group");
@@ -4558,11 +4557,11 @@ mod tests {
             // A presence flipped (with its height kept consistent at zero): another digest.
             if let Some(&s) = present.first() {
                 let mut forged = arena.clone();
-                let at = s * crate::lfm::route2_descriptor::SLOT_ARENA_WORDS;
+                let at = s * crate::lfm::l1_descriptor::SLOT_ARENA_WORDS;
                 forged[at + 1] = base_word(FE::zero());
                 forged[at + 2] = base_word(FE::zero());
-                for k in 0..crate::lfm::route2_descriptor::HEIGHT_CAP {
-                    forged[at + crate::lfm::route2_descriptor::RECORD_WORDS + k] =
+                for k in 0..crate::lfm::l1_descriptor::HEIGHT_CAP {
+                    forged[at + crate::lfm::l1_descriptor::RECORD_WORDS + k] =
                         base_word(FE::zero());
                 }
                 let honest = execute(&program, &[arena]).expect("executes");
@@ -4860,7 +4859,7 @@ mod tests {
     /// two members (each starts off its running position).
     #[test]
     fn the_rebuilt_sum_weighs_each_member_at_its_native_index() {
-        use crate::lfm::route2_open::{EntryMutation, MemberOpenCells, emit_member_partition};
+        use crate::lfm::l1_open::{EntryMutation, MemberOpenCells, emit_member_partition};
         const S: usize = 5;
         let widths = [2usize, 3, 1, 2, 4];
         let present = [1u64, 1, 0, 1, 1];
@@ -4975,7 +4974,7 @@ mod tests {
         use crate::lfm::compiler::{NUM_CHIPS, chip_rows_of};
         use crate::lfm::levels_file::BlockLevelsFile;
         use std::collections::BTreeMap;
-        const KK: usize = super::super::route2_descriptor::HEIGHT_CAP;
+        const KK: usize = super::super::l1_descriptor::HEIGHT_CAP;
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
@@ -5037,7 +5036,7 @@ mod tests {
                         .max(1))
                         .map(|_| ext(&mut b))
                         .collect();
-                    let claim = crate::lfm::route2_routing::MemberClaim {
+                    let claim = crate::lfm::l1_routing::MemberClaim {
                         combine: (0..l_cap).map(|_| ext(&mut b)).collect(),
                         point: (0..2 * KK).map(|_| ext(&mut b)).collect(),
                         p: ext(&mut b),
@@ -5052,7 +5051,7 @@ mod tests {
                     let nv: Vec<Felt> = (0..KK).map(|_| felt(&mut b)).collect();
                     let present_c = felt(&mut b);
                     let ord0 = felt(&mut b);
-                    let stream = super::super::route2_open::emit_stream_table(&mut b, &doubled);
+                    let stream = super::super::l1_open::emit_stream_table(&mut b, &doubled);
                     let l2 = b.emul(lambda, lambda);
                     let l3 = b.emul(l2, lambda);
                     let from = b.instrs().len();
@@ -5198,7 +5197,7 @@ mod slot_leg_tests {
     use crate::lfm::word::{LfmWord, base_word, ext_word, word_as_ext};
     use crate::tables::types::FEE;
 
-    const K: usize = super::super::route2_descriptor::HEIGHT_CAP;
+    const K: usize = super::super::l1_descriptor::HEIGHT_CAP;
     /// The stream's width and the slot's first ordinal in it (columns at `ORD0..`).
     const CELLS: usize = 16;
     const ORD0: usize = 3;
@@ -5524,7 +5523,7 @@ mod slot_leg_tests {
         let cells: Vec<Ext> = (0..CELLS)
             .map(|c| b.hint_word(a, (2 * K + 3 + c) as u32).as_ext())
             .collect();
-        let table = super::super::route2_open::emit_stream_table(&mut b, &cells);
+        let table = super::super::l1_open::emit_stream_table(&mut b, &cells);
         let leg = leg_of(&mut b);
         emit_slot_leg(
             &mut b, &leg, &table, p, ord0, &unary, aux, &r, mutation, false,

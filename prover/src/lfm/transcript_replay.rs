@@ -50,7 +50,7 @@ enum Append {
     /// little-endian: every producer appends whole halves.
     Bytes { halves: Vec<Felt> },
     /// Route 2, B2c: halves absorbed only where `present` (a boolean cell) is one. A segment that
-    /// holds one is hashed by [`super::route2_sponge::CursorSponge`].
+    /// holds one is hashed by [`super::l1_sponge::CursorSponge`].
     Cond { halves: Vec<Felt>, present: Felt },
 }
 
@@ -182,13 +182,13 @@ enum TailLen {
     /// A cell, one of `reachable` (B2a's one-hot, capped chain, selected final, zero tail).
     Cell { len: Felt, reachable: Vec<usize> },
     /// One of two byte counts by a boolean cell the caller binds (`long_len` iff `long = 1`):
-    /// [`super::route2_sponge::two_case_hash_inner`].
+    /// [`super::l1_sponge::two_case_hash_inner`].
     #[cfg_attr(not(test), allow(dead_code))]
     TwoCase {
         long: Felt,
         short_len: usize,
         long_len: usize,
-        mutation: super::route2_sponge::TwoCaseMutation,
+        mutation: super::l1_sponge::TwoCaseMutation,
     },
 }
 
@@ -367,7 +367,7 @@ impl TranscriptReplay {
     /// Route 2, B2: absorb the first `L` bytes of `halves` (four a half, little-endian), `L` the
     /// cell `len`, one of `reachable` (distinct byte counts, each within `halves`). The tail ends
     /// the segment: the next squeeze or state read hashes the fixed bytes before it followed by
-    /// exactly `L` live bytes ([`super::route2_sponge::bounded_hash_inner`]), refusing a length
+    /// exactly `L` live bytes ([`super::l1_sponge::bounded_hash_inner`]), refusing a length
     /// outside the set and a nonzero byte of the final block past `L`. The cell `len` must be bound
     /// by the caller.
     pub fn append_bounded_halves(&mut self, halves: &[Felt], len: Felt, reachable: &[usize]) {
@@ -398,7 +398,7 @@ impl TranscriptReplay {
     /// halves), the long count iff the boolean cell `long` is one. The caller holds `long` boolean
     /// and binds it. Like [`Self::append_bounded_halves`] it ends the segment; the next squeeze or
     /// state read hashes the fixed bytes before it and the tail through
-    /// [`super::route2_sponge::two_case_hash_inner`] (shared blocks once, each arm's final block
+    /// [`super::l1_sponge::two_case_hash_inner`] (shared blocks once, each arm's final block
     /// with constant zeros past its length, digests selected by `long`).
     #[cfg(test)]
     pub(crate) fn append_two_case_halves(
@@ -407,7 +407,7 @@ impl TranscriptReplay {
         long: Felt,
         short_len: usize,
         long_len: usize,
-        mutation: super::route2_sponge::TwoCaseMutation,
+        mutation: super::l1_sponge::TwoCaseMutation,
     ) {
         self.assert_no_bounded_tail();
         self.assert_appendable();
@@ -428,14 +428,14 @@ impl TranscriptReplay {
                 mutation,
             },
         });
-        if mutation != super::route2_sponge::TwoCaseMutation::KeepBufferedCandidatesOnAbsorb {
+        if mutation != super::l1_sponge::TwoCaseMutation::KeepBufferedCandidatesOnAbsorb {
             self.out_pos = SQUEEZE_LEN;
             self.buf = None;
         }
     }
 
     /// Route 2, B2c: absorb `halves` only if `present` (a cell, held boolean by the hash) is one.
-    /// The segment is then hashed at a runtime cursor ([`super::route2_sponge::CursorSponge`]):
+    /// The segment is then hashed at a runtime cursor ([`super::l1_sponge::CursorSponge`]):
     /// every piece before and after stays in its own cells, so a consumer reads what the sponge
     /// hashed. Fixed appends around it must keep the segment on whole halves. The caller binds
     /// `present` (the descriptor's presence cell).
@@ -469,7 +469,7 @@ impl TranscriptReplay {
         if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
             panic!("route 2's runtime-cursor and bounded-tail sponges hash BLAKE3 only");
         }
-        use super::route2_sponge::{CursorSponge, Flag};
+        use super::l1_sponge::{CursorSponge, Flag};
         let mut sponge = CursorSponge::new(b);
         let mut run: Vec<SegPiece> = Vec::new();
         let flush = |b: &mut LfmBuilder, run: &mut Vec<SegPiece>, sponge: &mut CursorSponge| {
@@ -507,7 +507,7 @@ impl TranscriptReplay {
 
     /// The bounded segment's digest: the fixed prefix's packed halves, then the tail's, hashed at
     /// the tail's length (a cell over its reachable set, or one of two counts by a bit).
-    /// Under BLAKE2b ([`super::route2_b2::b2_bounded_hash`], the data-counter head): one final
+    /// Under BLAKE2b ([`super::l1_b2_tails::b2_bounded_hash`], the data-counter head): one final
     /// compression at the segment's length; the two-case tail is the bounded one over its two
     /// lengths (`len = short + long·(long_len − short_len)`, `long` boolean by the caller). The
     /// third value is the squeeze's carried tail word under `blake2b-320`.
@@ -545,7 +545,7 @@ impl TranscriptReplay {
                 .max()
                 .expect("a reachable length");
             stream.truncate(max_blocks * 128 / BYTES_PER_HALF);
-            let o = super::route2_b2::b2_bounded_hash(b, &stream, len, &reachable, want_rev);
+            let o = super::l1_b2_tails::b2_bounded_hash(b, &stream, len, &reachable, want_rev);
             return (edsl::b2_digest32(&o), o.rev, o.tail);
         }
         let (d, rev) = match &tail.len {
@@ -554,13 +554,13 @@ impl TranscriptReplay {
                 let len = b.add(fixed, *len);
                 let reachable: Vec<usize> =
                     reachable.iter().map(|l| self.segment_len + l).collect();
-                super::route2_sponge::bounded_hash_inner(
+                super::l1_sponge::bounded_hash_inner(
                     b,
                     &stream,
                     len,
                     &reachable,
                     want_rev,
-                    super::route2_sponge::Mutation::Honest,
+                    super::l1_sponge::Mutation::Honest,
                 )
             }
             TailLen::TwoCase {
@@ -568,7 +568,7 @@ impl TranscriptReplay {
                 short_len,
                 long_len,
                 mutation,
-            } => super::route2_sponge::two_case_hash_inner(
+            } => super::l1_sponge::two_case_hash_inner(
                 b,
                 &stream,
                 *long,
@@ -582,12 +582,12 @@ impl TranscriptReplay {
     }
 
     /// Under `blake2b-320`: the pending segment through the BLAKE2b-320 cursor sponge
-    /// ([`super::route2_sponge::B2CursorSponge`]), resumed from the front seed when seeded: fixed
+    /// ([`super::l1_sponge::B2CursorSponge`]), resumed from the front seed when seeded: fixed
     /// runs packed (whole halves), conditional pieces where present. The final compression's
     /// output (`h'`, its tail word, the reversed digest). A bounded tail is [`Self::tail_hash`]'s.
     #[cfg(feature = "blake2b-320")]
     fn b2_segment(&self, b: &mut LfmBuilder, want_rev: bool) -> super::builder::B2Out {
-        use super::route2_sponge::{B2CursorSponge, Flag};
+        use super::l1_sponge::{B2CursorSponge, Flag};
         let mut sponge = B2CursorSponge::new(b);
         let mut run: Vec<SegPiece> = Vec::new();
         let flush = |b: &mut LfmBuilder, run: &mut Vec<SegPiece>, sponge: &mut B2CursorSponge| {

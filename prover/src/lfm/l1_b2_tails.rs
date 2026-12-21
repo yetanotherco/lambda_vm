@@ -7,8 +7,8 @@
 //! constant counters `128(k + 1)` (every block before the final one is full, whatever the length),
 //! select the final block's chaining value and bytes by the length, zero the final block past the
 //! length (BLAKE2b's padding), and run ONE final compression whose counter is the length itself, a
-//! cell read by the head's data-counter mode. The BLAKE3 twins (`route2_sponge::bounded_hash_inner`,
-//! `route2_open::emit_stream_absorb`) need one final compression per reachable (length, flags) pair
+//! cell read by the head's data-counter mode. The BLAKE3 twins (`l1_sponge::bounded_hash_inner`,
+//! `l1_open::emit_stream_absorb`) need one final compression per reachable (length, flags) pair
 //! instead.
 
 use super::builder::{B2Count, B2Cv, B2Half, B2Out, Bit, Cell, Felt, LfmBuilder};
@@ -103,7 +103,7 @@ fn final_compression(
 }
 
 /// The one-hot of `len` over `reachable` (distinct): `s_c = 1 − [len ≠ L_c]`, `Σ s_c = 1`
-/// asserted (route2_sponge's `length_one_hot`).
+/// asserted (l1_sponge's `length_one_hot`).
 fn length_one_hot(b: &mut LfmBuilder, len: Felt, reachable: &[usize]) -> Vec<Felt> {
     let one = b.felt_const(FE::one());
     let mut sum = b.felt_const(FE::zero());
@@ -251,7 +251,7 @@ pub(crate) fn b2_bounded_hash(
     final_compression(b, final_cv, &final_block, len, want_rev)
 }
 
-/// The carried column stream's absorb under BLAKE2b ([`super::route2_open::emit_stream_absorb`]'s
+/// The carried column stream's absorb under BLAKE2b ([`super::l1_open::emit_stream_absorb`]'s
 /// twin): a post-squeeze transcript (its `seed` halves: the carried bytes and the reversed digest)
 /// appends the first `count` of the `per`-byte values whose halves are `values` (`per / 4` halves
 /// each, `nmax` values) and squeezes. The segment's length `L = S + per·count` (`S` the seed's
@@ -316,7 +316,7 @@ pub(crate) fn b2_stream_absorb(
         .collect();
     // count's bits: r its low p_bits, a the rest.
     let nbits = p_bits + 1 + (usize::BITS - nmax.leading_zeros()) as usize;
-    let bits = super::route2_open::emit_at_most(b, count, nmax, nbits);
+    let bits = super::l1_open::emit_at_most(b, count, nmax, nbits);
     let mut a = zero;
     for (k, bit) in bits.iter().enumerate().skip(p_bits) {
         let w = b.felt_const(FE::from(1u64 << (k - p_bits)));
@@ -389,7 +389,7 @@ fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// [`super::route2_open::emit_stream_absorb`] under BLAKE2b: the post-squeeze transcript `tr`
+/// [`super::l1_open::emit_stream_absorb`] under BLAKE2b: the post-squeeze transcript `tr`
 /// appends the first `count` of `stream` (each value's [`super::whir_transcript::COORDINATES_PER_EXT`]
 /// coordinates, eight big-endian bytes each) and draws ([`b2_stream_absorb`]). `tr` leaves after
 /// the draw (the native buffer and cursor). The caller binds `count`. Needs the replay's

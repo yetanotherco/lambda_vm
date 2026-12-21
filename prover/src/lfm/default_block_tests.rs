@@ -3601,7 +3601,7 @@ fn the_word_chips_in_their_own_process() {
 
 /// ★ D14 condition (c) (box CPU): a statement route-2 governance does not govern proves and
 /// verifies end to end on the default path with STRAIGHT ladders (main's), and the former refusal
-/// (`route2_counts::ladder_caps`, the default verifier's on this branch before D14) refuses it. The
+/// (`l1_counts::ladder_caps`, the default verifier's on this branch before D14) refuses it. The
 /// F class capacity is lowered to 0 and the output pin is off on this thread (every F bin is over
 /// the capacity), so governance's reason on this thread is the ladder steps (or the statement
 /// rules, printed); a derivation on another thread sees the real pin and does not govern this
@@ -3610,7 +3610,7 @@ fn the_word_chips_in_their_own_process() {
 #[test]
 #[ignore = "proves a small block under the default format; box CPU"]
 fn an_over_cap_statement_proves_and_verifies_with_straight_ladders() {
-    use super::route2_counts::{CAP_OVERRIDE, ladder_caps};
+    use super::l1_counts::{CAP_OVERRIDE, ladder_caps};
     use super::whir_block::{R2_GOV_RULES, r2_governs_in};
     let level = ProofCompression::DEFAULT;
     let format = BlockFormat::DEFAULT;

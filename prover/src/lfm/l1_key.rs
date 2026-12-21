@@ -23,7 +23,7 @@
 
 #![cfg_attr(feature = "blake2b-320", allow(dead_code))]
 #![cfg_attr(not(test), allow(unused_imports))]
-use crate::lfm::route2_admit::KindTemplate;
+use crate::lfm::l1_admit::KindTemplate;
 use crate::lfm::wire::Reader;
 
 #[cfg(feature = "blake2b-320")]

@@ -132,7 +132,7 @@ pub fn profile_today(
         }
         let t = Instant::now();
         if crate::block_whir::ROUTE2_SLOT_GROUPS {
-            let _ = crate::block_whir::slot_plan::route2_admit(&frame, &format)?;
+            let _ = crate::block_whir::slot_plan::l1_admit(&frame, &format)?;
         }
         admit.push(t.elapsed().as_secs_f64());
         let t = Instant::now();
@@ -169,7 +169,7 @@ pub fn profile_today(
         ));
     }
     out.push_str(&format!(
-        "  route2_admit {:.1} ms, governance {:.1} ms\n",
+        "  l1_admit {:.1} ms, governance {:.1} ms\n",
         median(&mut admit) * 1e3,
         median(&mut gov) * 1e3
     ));
@@ -179,7 +179,7 @@ pub fn profile_today(
 // ============================ the lean plan ============================
 
 use crate::block_whir::{KeyedFrame, KindFacts};
-use crate::lfm::route2_key::KindRecord;
+use crate::lfm::l1_key::KindRecord;
 use stark::lookup::BusInteraction;
 
 /// The largest table height (in variables) the table enumerates.
@@ -411,10 +411,10 @@ impl ShapeTable {
             &format,
         )?));
         let records =
-            super::super::route2_key_build::canonical_kind_records(elf, &decoded, &format)?;
-        let facts = super::super::route2_admit::kind_facts(&records);
+            super::super::l1_kind_records::canonical_kind_records(elf, &decoded, &format)?;
+        let facts = super::super::l1_admit::kind_facts(&records);
         let d10: &'static D10Bodies = Box::leak(Box::new(d10_bodies(&opts)?));
-        let kinds: Vec<&'static str> = super::super::route2_key_build::format_kinds(&format);
+        let kinds: Vec<&'static str> = super::super::l1_kind_records::format_kinds(&format);
         // Each kind on its own thread, built at the first height its AIR admits: a layout and its
         // buses read no height ([`TableLayout::at_num_vars`]), a digest does.
         let per_kind: Vec<Vec<(ShapeKey, ShapeEntry)>> =
@@ -919,7 +919,7 @@ pub(crate) fn release_table(elf: &[u8]) -> Result<&'static ShapeTable, String> {
 }
 
 /// Governance (rules 0-4) over the statement's
-/// keyed descriptor (`route2_admit::Desc::of_statement_keyed`, each kind's facts and record from
+/// keyed descriptor (`l1_admit::Desc::of_statement_keyed`, each kind's facts and record from
 /// the release table) in place of the AIR frame's (`Desc::of_frame`): the same rules in the same
 /// order, the same verdict (route 2's design N3: the keyed frame is the AIR frame's; compared by
 /// [`compare_verifier_plans`]). As [`r2_governs_in`], a rule that panics makes the statement not
@@ -933,7 +933,7 @@ pub(crate) fn lean_governs(
         let named = |rule: usize| move |e: String| format!("{}: {e}", R2_GOV_RULES[rule]);
         r2_rules_0_to_2(format, statement.public_output, true, true)?;
         let kinds: Vec<KindRecord> = table.kinds.values().cloned().collect();
-        let (_, desc) = super::super::route2_admit::Desc::of_statement_keyed(
+        let (_, desc) = super::super::l1_admit::Desc::of_statement_keyed(
             *statement,
             &table.genesis,
             format,
@@ -941,9 +941,9 @@ pub(crate) fn lean_governs(
             &table.facts,
         )
         .map_err(named(3))?;
-        let admitted = super::super::route2_admit::admit(
+        let admitted = super::super::l1_admit::admit(
             &desc,
-            super::super::route2_admit::Enforce { rule4: true },
+            super::super::l1_admit::Enforce { rule4: true },
             None,
         )
         .map_err(|(rule, e)| named(rule)(e))?;
@@ -977,7 +977,7 @@ pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<Le
         check_round_form_height(format_args!("table {t}"), usize::from(num_vars))?;
     }
     let kinds: Vec<KindRecord> = table.kinds.values().cloned().collect();
-    let (frame, desc) = super::super::route2_admit::Desc::of_statement_keyed(
+    let (frame, desc) = super::super::l1_admit::Desc::of_statement_keyed(
         statement,
         &table.genesis,
         &format,
@@ -1018,9 +1018,9 @@ pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<Le
     let ladder_caps = r2_rules_0_to_2(&format, statement.public_output, true, true)
         .ok()
         .and_then(|()| {
-            super::super::route2_admit::admit(
+            super::super::l1_admit::admit(
                 &desc,
-                super::super::route2_admit::Enforce { rule4: true },
+                super::super::l1_admit::Enforce { rule4: true },
                 None,
             )
             .ok()
@@ -2302,7 +2302,7 @@ pub fn tier_tamper(
 /// [`tier_tamper`]'s edit of `f`'s entry of `tier` by `mode`.
 fn tamper_entry(
     f: &mut crate::lfm::designb_tier::TierFile,
-    tier: &crate::lfm::route2_key::LastShape,
+    tier: &crate::lfm::l1_key::LastShape,
     mode: &str,
     compression: crate::lfm::last_level::ProofCompression,
 ) -> Result<(), String> {
@@ -2567,7 +2567,7 @@ pub fn w_range_tier_build(
         Default::default();
     for wrap in wraps.values() {
         shapes
-            .entry(tier_bytes(&crate::lfm::route2_key::LastShape::of(wrap)))
+            .entry(tier_bytes(&crate::lfm::l1_key::LastShape::of(wrap)))
             .or_insert_with(|| wrap.clone());
     }
     let reps: Vec<&crate::lfm::wlfm::WlfmArtifacts> = shapes.values().collect();
@@ -3152,7 +3152,7 @@ pub fn range_join_tier_of_rows(
 #[cfg(not(feature = "blake2b-320"))]
 pub fn range_coverage_file(tiers: &[String], leaves: usize, code: u8) -> Result<Vec<u8>, String> {
     use crate::lfm::designb_tier::{TierEntry, TierFile};
-    use crate::lfm::route2_key::LastShape;
+    use crate::lfm::l1_key::LastShape;
     let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
     let entries = tiers
         .iter()
@@ -3209,7 +3209,7 @@ mod tests {
             canonical_kind_airs(elf.into(), &decoded, &opts, &format).expect("the kind AIRs"),
         ));
         let d10: &'static D10Bodies = Box::leak(Box::new(d10_bodies(&opts).expect("D10")));
-        let kinds = super::super::super::route2_key_build::format_kinds(&format);
+        let kinds = super::super::super::l1_kind_records::format_kinds(&format);
         let held = on_plan_threads(kinds.len(), |k| -> Result<usize, String> {
             let kind = kinds[k];
             let air = release_air(kind, catalog, d10)?;
@@ -3562,7 +3562,7 @@ mod tests {
     /// cap set at the block's tallest bin (governed) and one step under it (refused by rule 4).
     #[test]
     fn lean_governance_is_the_frames_over_the_faults_and_at_the_cap_edges() {
-        use crate::lfm::route2_counts::{CAP_OVERRIDE, cap_of, counted_bins};
+        use crate::lfm::l1_counts::{CAP_OVERRIDE, cap_of, counted_bins};
         let table = release_table(ELF).expect("the release table");
         let (format, _) = base();
         let rule = |e: &str| R2_GOV_RULES.iter().position(|r| e.starts_with(r));

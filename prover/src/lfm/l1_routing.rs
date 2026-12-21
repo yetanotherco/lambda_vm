@@ -36,14 +36,14 @@
 #![cfg_attr(not(test), allow(unused_imports))]
 use super::builder::{Ext, Felt, LfmBuilder};
 #[cfg(test)]
-use super::route2_descriptor::DescDigest;
+use super::l1_descriptor::DescDigest;
 use super::whir_transcript::WhirTranscript;
 use crate::block_whir::slot_plan;
 use stark::multilinear_table::batched::ClassTables;
 use stark::multilinear_table::{ArgueShape, argue_plan_packed};
 
 /// The descriptor encoding's version under route 2's routing (prefix bytes `32..40`). A verifier
-/// constant; [`super::route2_descriptor::DESCRIPTOR_VERSION`] (1) is B1's.
+/// constant; [`super::l1_descriptor::DESCRIPTOR_VERSION`] (1) is B1's.
 #[cfg(test)]
 pub(crate) const DESCRIPTOR_V2: u64 = 2;
 
@@ -58,7 +58,7 @@ pub(crate) struct RouteCaps {
     pub draws: usize,
     pub coords: usize,
     pub chunks: usize,
-    /// The bins' ladder slots `K`: the class's ladder STEP cap (`route2_counts::class_step_cap`),
+    /// The bins' ladder slots `K`: the class's ladder STEP cap (`l1_counts::class_step_cap`),
     /// not B1's slot count; a leaf is `2K + 2` words.
     pub slots: usize,
     /// Positions a bin by bin index (D4's staircase; C1: the caps are a parameter of the catalog
@@ -139,7 +139,7 @@ fn route_caps_overflow_eight(class: char) -> Option<RouteCaps> {
 /// Route 2 pair (lane 123's PoC caps, the 160-bit pair port): a pair statement's F rectangle, 64
 /// units in 7 bins of 32 trees for both rule 5 and the leaf's arenas (Astra's coverage design
 /// suggested 8 bins of 32; 7 for now, the one-machine bin count). Its F groups take the single
-/// carried cap ([`super::route2_open::column_cap`], 10,240). Verifier constants of the entry.
+/// carried cap ([`super::l1_open::column_cap`], 10,240). Verifier constants of the entry.
 #[cfg(test)]
 pub(crate) const PAIR_F_UNITS: usize = 64;
 #[cfg(test)]
@@ -164,7 +164,7 @@ pub(crate) fn route_caps_pair(class: char) -> Option<RouteCaps> {
 
 /// D-160-R2-COVERAGE piece 2: the fixed leaf's entry profile. TIGHT is the staircase entry (rule 5
 /// at [`route_caps`] and rule 9 at [`route_caps_stair`]); OVERFLOW the margin entry (F at
-/// [`route_caps_overflow`] for rules 5 and 9). Rule 6 uses [`super::route2_open::carried_caps_at`].
+/// [`route_caps_overflow`] for rules 5 and 9). Rule 6 uses [`super::l1_open::carried_caps_at`].
 /// A statement's profile is a function of its
 /// admitted frame ([`R2Profile::select`]): the first of [`R2_PROFILES`] whose rules 5, 6 and 9
 /// admit it. The profile is a key-entry field and the descriptor prefix's profile byte; it is
@@ -254,7 +254,7 @@ impl R2Profile {
                 .ok_or_else(|| (5usize, format!("class {} has no caps", route.class)))?;
             check_caps(route, rect).map_err(|e| (5usize, e))?;
         }
-        super::route2_open::carried_caps_at(classes, group_cols, self).map_err(|e| (6usize, e))?;
+        super::l1_open::carried_caps_at(classes, group_cols, self).map_err(|e| (6usize, e))?;
         for route in routes {
             let caps = (self.stair_caps())(route.class)
                 .ok_or_else(|| (9usize, format!("class {} has no caps", route.class)))?;
@@ -274,7 +274,7 @@ impl R2Profile {
     ) -> Self {
         if pair {
             if R2_PROFILES.contains(&Self::PairSix)
-                && super::route2_open::carried_caps_at(classes, group_cols, Self::PairSix).is_ok()
+                && super::l1_open::carried_caps_at(classes, group_cols, Self::PairSix).is_ok()
             {
                 return Self::PairSix;
             }
@@ -307,7 +307,7 @@ pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
             draws: 4,
             coords: 3,
             chunks: 8,
-            slots: super::route2_counts::F_STEP_CAP,
+            slots: super::l1_counts::F_STEP_CAP,
             stair: None,
         }),
         'W' => Some(RouteCaps {
@@ -317,7 +317,7 @@ pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
             draws: 4,
             coords: 3,
             chunks: 8,
-            slots: super::route2_counts::W_STEP_CAP,
+            slots: super::l1_counts::W_STEP_CAP,
             stair: None,
         }),
         // D11 (the lead, 12-12): the page group is routed like F (its native tree order is member
@@ -339,7 +339,7 @@ pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
                 draws: 1,
                 coords: 0,
                 chunks: 1,
-                slots: super::route2_counts::P_STEP_CAP,
+                slots: super::l1_counts::P_STEP_CAP,
                 stair: None,
             })
         }
@@ -539,10 +539,10 @@ fn stream_routes_at(
         return Err("route 2 routes a batched argue only".to_string());
     };
     if checked {
-        super::route2_phase_c::check_kind_degrees(frame)?;
+        super::l1_phase_c::check_kind_degrees(frame)?;
         check_full_k(schedule)?;
         check_last_k_senders(schedule)?;
-        super::route2_open::check_opening_shapes(frame)?;
+        super::l1_open::check_opening_shapes(frame)?;
     }
     let last_k = slot_plan::last_k(&schedule.classes);
     let buses: &[u64] = if frame.local_base.is_some() {
@@ -846,7 +846,7 @@ pub(crate) fn hint_routed_wires(
     heads: Vec<(Felt, Vec<RoutedPosition>, Vec<Felt>)>,
     caps: RouteCaps,
 ) -> (Vec<(Ext, Ext)>, Vec<RoutedBin>) {
-    use super::route2_bin::BinSlotWires;
+    use super::l1_ladder_bin::BinSlotWires;
     let mut ext = |b: &mut LfmBuilder| {
         *at += 1;
         b.hint_word(arena, *at - 1).as_ext()
@@ -910,7 +910,7 @@ pub(crate) fn emit_routed_group_g(
 }
 
 /// [`emit_routed_group_g`], also returning the routed stream's per-member claims (route 2's
-/// phase C at data shape reads them: [`super::route2_phase_c::emit_phase_c_in_leaf`]).
+/// phase C at data shape reads them: [`super::l1_phase_c::emit_phase_c_in_leaf`]).
 #[allow(clippy::type_complexity)]
 #[cfg(test)]
 pub(crate) fn emit_routed_group_g_members(
@@ -1054,7 +1054,7 @@ pub(crate) fn check_fixed_route(route: &StreamRoute, fixed: &StreamRoute) -> Res
 #[cfg(test)]
 pub(crate) fn emit_fixed_class_cells(
     b: &mut LfmBuilder,
-    slots: &[super::route2_descriptor::SlotCells],
+    slots: &[super::l1_descriptor::SlotCells],
     class: char,
 ) -> Option<()> {
     use crate::tables::types::FE;
@@ -1125,7 +1125,7 @@ pub(crate) fn check_full_k(schedule: &slot_plan::SlotSchedule) -> Result<(), Str
 /// [`FULL_K_ROW`]), so the straight ladder compiled for those heights verifies it. Another
 /// presence or height has no execution.
 #[cfg(test)]
-pub(crate) fn emit_full_k_cells(b: &mut LfmBuilder, slots: &[super::route2_descriptor::SlotCells]) {
+pub(crate) fn emit_full_k_cells(b: &mut LfmBuilder, slots: &[super::l1_descriptor::SlotCells]) {
     use crate::tables::types::FE;
     assert_eq!(slots.len(), 6, "a K group's six slots");
     let one = b.felt_const(FE::one());
@@ -1381,17 +1381,17 @@ pub(crate) fn route_arena_at(
 /// The descriptor v2 prefix: B1's, version 2, the profile byte at 54.
 #[cfg(test)]
 pub(crate) fn descriptor_v2_prefix(classes: &str, profile: u8) -> Result<[u8; 64], String> {
-    let mut prefix = super::route2_descriptor::descriptor_prefix(classes)?;
+    let mut prefix = super::l1_descriptor::descriptor_prefix(classes)?;
     prefix[32..40]
-        .copy_from_slice(&super::route2_descriptor::suite_version(DESCRIPTOR_V2).to_be_bytes());
+        .copy_from_slice(&super::l1_descriptor::suite_version(DESCRIPTOR_V2).to_be_bytes());
     prefix[54] = profile;
     Ok(prefix)
 }
 
 /// Descriptor v2: the version-2 prefix, then the admitted statement's identity
-/// ([`super::route2_descriptor::identity_words`]: four big-endian words of its 32 bytes; its ten
+/// ([`super::l1_descriptor::identity_words`]: four big-endian words of its 32 bytes; its ten
 /// `u32` limbs in a 40-byte build), B1's record words and every routed stream's hashed words
-/// ([`route_arena`]); its digest ([`super::route2_descriptor::desc_hash`]); and the arena level 1
+/// ([`route_arena`]); its digest ([`super::l1_descriptor::desc_hash`]); and the arena level 1
 /// reads ([`emit_descriptor_v2`]).
 #[cfg(test)]
 pub(crate) fn descriptor_v2(
@@ -1413,11 +1413,11 @@ pub(crate) fn descriptor_v2_with(
     routes: &[StreamRoute],
     caps_of: fn(char) -> Option<RouteCaps>,
 ) -> Result<(Vec<u64>, DescDigest, Vec<u64>), String> {
-    let b1 = super::route2_descriptor::descriptor_of(schedule)?;
+    let b1 = super::l1_descriptor::descriptor_of(schedule)?;
     let prefix = descriptor_v2_prefix(&schedule.classes, profile)?;
-    let mut words: Vec<u64> = super::route2_descriptor::identity_words(statement_id);
+    let mut words: Vec<u64> = super::l1_descriptor::identity_words(statement_id);
     let mut arena = words.clone();
-    arena.extend(super::route2_descriptor::descriptor_arena(&b1.words));
+    arena.extend(super::l1_descriptor::descriptor_arena(&b1.words));
     words.extend_from_slice(&b1.words);
     let routed: Vec<(usize, char)> = routed_groups(&schedule.classes, caps_of)?
         .into_iter()
@@ -1434,7 +1434,7 @@ pub(crate) fn descriptor_v2_with(
         arena.extend(a);
         words.extend(h);
     }
-    let digest = super::route2_descriptor::desc_hash(&prefix, &words);
+    let digest = super::l1_descriptor::desc_hash(&prefix, &words);
     Ok((words, digest, arena))
 }
 
@@ -1561,7 +1561,7 @@ pub(crate) fn emit_route_cells(
 
 /// Level 1's descriptor v2 for the class sequence `classes` from `arena` words `base..`
 /// ([`descriptor_v2`]'s arena): the statement identity's four words, B1's slot cells
-/// ([`super::route2_descriptor::read_slot_cells`]), each F and W group's routed-stream cells
+/// ([`super::l1_descriptor::read_slot_cells`]), each F and W group's routed-stream cells
 /// ([`emit_route_cells`]), hashed under the v2 prefix (a program constant); the digest is
 /// published. Returns the slot cells, each routed stream's cells and the digest.
 #[allow(clippy::type_complexity)]
@@ -1574,7 +1574,7 @@ pub(crate) fn emit_descriptor_v2(
     profile: u8,
 ) -> Result<
     (
-        Vec<super::route2_descriptor::SlotCells>,
+        Vec<super::l1_descriptor::SlotCells>,
         Vec<(
             Vec<(Felt, Vec<RoutedPosition>, Vec<Felt>)>,
             Vec<RoutedMember>,
@@ -1590,7 +1590,7 @@ pub(crate) fn emit_descriptor_v2(
 /// Descriptor v2's level-1 cells ([`emit_descriptor_v2_with`]).
 #[cfg(test)]
 pub(crate) struct DescriptorV2Cells {
-    pub slots: Vec<super::route2_descriptor::SlotCells>,
+    pub slots: Vec<super::l1_descriptor::SlotCells>,
     /// Each routed stream's (group, bins' heads, members), in group order.
     pub routes: Vec<(
         Vec<(Felt, Vec<RoutedPosition>, Vec<Felt>)>,
@@ -1615,7 +1615,7 @@ pub(crate) fn emit_descriptor_v2_with(
 ) -> Result<DescriptorV2Cells, String> {
     let prefix = descriptor_v2_prefix(classes, profile)?;
     let (hashed, body) = emit_descriptor_body(b, arena, base, classes, caps_of)?;
-    let digest = super::route2_descriptor::emit_desc_hash(b, &prefix, &hashed);
+    let digest = super::l1_descriptor::emit_desc_hash(b, &prefix, &hashed);
     for &cell in digest.cells() {
         b.public(cell);
     }
@@ -1626,10 +1626,10 @@ pub(crate) fn emit_descriptor_v2_with(
 #[cfg(test)]
 pub(crate) const DESCRIPTOR_V3: u64 = 3;
 
-/// Descriptor v3: v2's words, then the opening record ([`super::route2_open::opening_record`])
+/// Descriptor v3: v2's words, then the opening record ([`super::l1_open::opening_record`])
 /// under the version-3 prefix; its digest; and the arena level 1 reads
 /// ([`emit_descriptor_v3_with`]). `openings` is every group's `(h, t)`
-/// ([`super::route2_open::check_opening_shapes`]).
+/// ([`super::l1_open::check_opening_shapes`]).
 #[cfg(test)]
 pub(crate) fn descriptor_v3_with(
     statement_id: &DescDigest,
@@ -1641,29 +1641,29 @@ pub(crate) fn descriptor_v3_with(
 ) -> Result<(Vec<u64>, DescDigest, Vec<u64>), String> {
     let (mut words, _, mut arena) =
         descriptor_v2_with(statement_id, profile, schedule, routes, caps_of)?;
-    let record = super::route2_open::opening_record(&schedule.classes, openings)?;
+    let record = super::l1_open::opening_record(&schedule.classes, openings)?;
     words.extend_from_slice(&record);
     arena.extend_from_slice(&record);
     let prefix = versioned_prefix(&schedule.classes, profile, DESCRIPTOR_V3)?;
-    let digest = super::route2_descriptor::desc_hash(&prefix, &words);
+    let digest = super::l1_descriptor::desc_hash(&prefix, &words);
     Ok((words, digest, arena))
 }
 
 /// Descriptor v2's prefix under the version `v` (v3, v4, v5 share its layout), in the build's
-/// version space ([`super::route2_descriptor::suite_version`]).
+/// version space ([`super::l1_descriptor::suite_version`]).
 #[cfg(test)]
 pub(crate) fn versioned_prefix(classes: &str, profile: u8, v: u64) -> Result<[u8; 64], String> {
     let mut prefix = descriptor_v2_prefix(classes, profile)?;
-    prefix[32..40].copy_from_slice(&super::route2_descriptor::suite_version(v).to_be_bytes());
+    prefix[32..40].copy_from_slice(&super::l1_descriptor::suite_version(v).to_be_bytes());
     Ok(prefix)
 }
 
 /// The descriptor encoding with the member record (D-ROUTE2-OPENINGS piece 8b): v3 and every
-/// slot's member ordinal and pieces ([`super::route2_open::member_record`]).
+/// slot's member ordinal and pieces ([`super::l1_open::member_record`]).
 #[cfg(test)]
 pub(crate) const DESCRIPTOR_V4: u64 = 4;
 
-/// Descriptor v4: v3's words, then the member record ([`super::route2_open::member_record`] of
+/// Descriptor v4: v3's words, then the member record ([`super::l1_open::member_record`] of
 /// the admitted frame), hashed under the version-4 prefix; the arena level 1 reads
 /// ([`emit_descriptor_v4_with`]).
 #[cfg(test)]
@@ -1681,7 +1681,7 @@ pub(crate) fn descriptor_v4_with(
     words.extend_from_slice(members);
     arena.extend_from_slice(members);
     let prefix = versioned_prefix(&schedule.classes, profile, DESCRIPTOR_V4)?;
-    let digest = super::route2_descriptor::desc_hash(&prefix, &words);
+    let digest = super::l1_descriptor::desc_hash(&prefix, &words);
     Ok((words, digest, arena))
 }
 
@@ -1689,7 +1689,7 @@ pub(crate) fn descriptor_v4_with(
 #[cfg(test)]
 pub(crate) struct DescriptorV4Cells {
     pub v3: DescriptorV3Cells,
-    pub members: Vec<super::route2_open::MemberRecordCells>,
+    pub members: Vec<super::l1_open::MemberRecordCells>,
 }
 
 /// Level 1's descriptor v4 ([`descriptor_v4_with`]'s arena from `base`): v2's cells, the opening
@@ -1728,14 +1728,14 @@ pub(crate) fn emit_descriptor_v4_cells(
         base,
         classes,
         caps_of,
-        super::route2_descriptor::IDENTITY_WORDS as u32,
+        super::l1_descriptor::IDENTITY_WORDS as u32,
     )?;
-    let digest = super::route2_descriptor::emit_desc_hash(b, &prefix, &hashed);
+    let digest = super::l1_descriptor::emit_desc_hash(b, &prefix, &hashed);
     Ok(records.with_digest(digest))
 }
 
 /// Descriptor v4's records from arena words `base..`, after `identity` identity words (v4:
-/// [`super::route2_descriptor::IDENTITY_WORDS`]; v5: the identity's `u32` limbs): the slot cells, the routed streams, the opening record and
+/// [`super::l1_descriptor::IDENTITY_WORDS`]; v5: the identity's `u32` limbs): the slot cells, the routed streams, the opening record and
 /// the member record, with the cells to hash in that order. The caller hashes them under its
 /// prefix (v4's: [`emit_descriptor_v4_cells`]).
 #[cfg(test)]
@@ -1750,9 +1750,9 @@ pub(crate) fn emit_v4_records(
     let (mut hashed, mut body) =
         emit_descriptor_body_after(b, arena, base, classes, caps_of, identity)?;
     let mut at = body.end;
-    let (openings, words) = super::route2_open::emit_opening_cells(b, arena, &mut at, classes)?;
+    let (openings, words) = super::l1_open::emit_opening_cells(b, arena, &mut at, classes)?;
     hashed.extend(words);
-    let (members, words) = super::route2_open::emit_member_record_cells(b, arena, &mut at, classes);
+    let (members, words) = super::l1_open::emit_member_record_cells(b, arena, &mut at, classes);
     hashed.extend(words);
     body.end = at;
     Ok((
@@ -1769,8 +1769,8 @@ pub(crate) fn emit_v4_records(
 #[cfg(test)]
 pub(crate) struct V4Records {
     body: DescriptorBody,
-    openings: Vec<super::route2_open::OpeningCells>,
-    members: Vec<super::route2_open::MemberRecordCells>,
+    openings: Vec<super::l1_open::OpeningCells>,
+    members: Vec<super::l1_open::MemberRecordCells>,
 }
 
 #[cfg(test)]
@@ -1791,12 +1791,12 @@ impl V4Records {
 #[cfg(test)]
 pub(crate) struct DescriptorV3Cells {
     pub v2: DescriptorV2Cells,
-    pub openings: Vec<super::route2_open::OpeningCells>,
+    pub openings: Vec<super::l1_open::OpeningCells>,
 }
 
 /// Level 1's descriptor v3 ([`descriptor_v3_with`]'s arena from `base`): v2's cells
 /// ([`emit_descriptor_v2_with`]'s, unhashed there), then the opening record
-/// ([`super::route2_open::emit_opening_cells`]), all hashed under the v3 prefix; the digest is
+/// ([`super::l1_open::emit_opening_cells`]), all hashed under the v3 prefix; the digest is
 /// published.
 #[cfg(test)]
 pub(crate) fn emit_descriptor_v3_with(
@@ -1810,10 +1810,10 @@ pub(crate) fn emit_descriptor_v3_with(
     let prefix = versioned_prefix(classes, profile, DESCRIPTOR_V3)?;
     let (mut hashed, mut body) = emit_descriptor_body(b, arena, base, classes, caps_of)?;
     let mut at = body.end;
-    let (openings, words) = super::route2_open::emit_opening_cells(b, arena, &mut at, classes)?;
+    let (openings, words) = super::l1_open::emit_opening_cells(b, arena, &mut at, classes)?;
     hashed.extend(words);
     body.end = at;
-    let digest = super::route2_descriptor::emit_desc_hash(b, &prefix, &hashed);
+    let digest = super::l1_descriptor::emit_desc_hash(b, &prefix, &hashed);
     for &cell in digest.cells() {
         b.public(cell);
     }
@@ -1826,7 +1826,7 @@ pub(crate) fn emit_descriptor_v3_with(
 /// [`emit_descriptor_body`]'s cells, before the digest.
 #[cfg(test)]
 struct DescriptorBody {
-    slots: Vec<super::route2_descriptor::SlotCells>,
+    slots: Vec<super::l1_descriptor::SlotCells>,
     #[allow(clippy::type_complexity)]
     routes: Vec<(
         Vec<(Felt, Vec<RoutedPosition>, Vec<Felt>)>,
@@ -1866,12 +1866,12 @@ fn emit_descriptor_body(
         base,
         classes,
         caps_of,
-        super::route2_descriptor::IDENTITY_WORDS as u32,
+        super::l1_descriptor::IDENTITY_WORDS as u32,
     )
 }
 
 /// [`emit_descriptor_body`] after `identity` hinted identity words (v2-v4:
-/// [`super::route2_descriptor::IDENTITY_WORDS`]; v5: the identity's `u32` limbs).
+/// [`super::l1_descriptor::IDENTITY_WORDS`]; v5: the identity's `u32` limbs).
 #[cfg(test)]
 fn emit_descriptor_body_after(
     b: &mut LfmBuilder,
@@ -1881,7 +1881,7 @@ fn emit_descriptor_body_after(
     caps_of: fn(char) -> Option<RouteCaps>,
     identity: u32,
 ) -> Result<(Vec<Felt>, DescriptorBody), String> {
-    use super::route2_descriptor::{SLOT_ARENA_WORDS, read_slot_cells, slots_of};
+    use super::l1_descriptor::{SLOT_ARENA_WORDS, read_slot_cells, slots_of};
     let mut hashed: Vec<Felt> = (0..identity)
         .map(|i| b.hint_felt(arena, base + i))
         .collect();
@@ -1952,7 +1952,7 @@ pub(crate) fn descriptor_v4_rows(
 }
 
 /// The admitted statement's identity: the descriptor hash
-/// ([`super::route2_descriptor::desc_hash_bytes`]: `Blake3Std`; BLAKE2b at the node width in a
+/// ([`super::l1_descriptor::desc_hash_bytes`]: `Blake3Std`; BLAKE2b at the node width in a
 /// BLAKE2b build) over its absorb calls, each framed by its length (eight big-endian bytes). The
 /// calls are `block_statement_calls`' (the verifier's own).
 #[cfg(test)]
@@ -1962,7 +1962,7 @@ pub(crate) fn statement_identity(calls: &[Vec<u8>]) -> DescDigest {
         framed.extend_from_slice(&(c.len() as u64).to_be_bytes());
         framed.extend_from_slice(c);
     }
-    super::route2_descriptor::desc_hash_bytes(&framed)
+    super::l1_descriptor::desc_hash_bytes(&framed)
 }
 
 /// A routed stream's bin position as level 1 reads it: the descriptor's live bit and unit id, and
@@ -1982,7 +1982,7 @@ pub(crate) struct RoutedPosition {
 pub(crate) struct RoutedBin {
     pub live: Felt,
     pub positions: Vec<RoutedPosition>,
-    pub slots: Vec<super::route2_bin::BinSlotWires>,
+    pub slots: Vec<super::l1_ladder_bin::BinSlotWires>,
     pub draws: Vec<Felt>,
 }
 
@@ -2143,7 +2143,7 @@ impl DualState {
 
     fn mux(b: &mut LfmBuilder, a: Felt, old: &Self, new: &Self) -> Self {
         use super::builder::Bit;
-        use super::route2_counts::mux_squeezed_state;
+        use super::l1_counts::mux_squeezed_state;
         if DRAW_KEEPS_CURSOR {
             let state = mux_squeezed_state(b, Bit(a.addr()), &old.even, &new.even);
             return Self::single(b, state);
@@ -2173,7 +2173,7 @@ pub(crate) fn emit_counted_draws(
     more: &[Felt],
 ) -> (Vec<Ext>, DualState) {
     use super::builder::Bit;
-    use super::route2_counts::mux_squeezed_state;
+    use super::l1_counts::mux_squeezed_state;
     assert!(!more.is_empty(), "a draw slot a bin at least");
     let mut cur = transcript
         .squeezed_state()
@@ -2215,7 +2215,7 @@ pub(crate) fn emit_counted_draws(
 }
 
 /// The record range of group `g`'s B1 slots in a class sequence's slot records
-/// ([`super::route2_descriptor::slots_of`]: each class's list, in group order).
+/// ([`super::l1_descriptor::slots_of`]: each class's list, in group order).
 #[cfg(test)]
 pub(crate) fn group_slots(classes: &str, g: usize) -> Result<std::ops::Range<usize>, String> {
     let mut at = 0usize;
@@ -2235,11 +2235,11 @@ pub(crate) fn group_slots(classes: &str, g: usize) -> Result<std::ops::Range<usi
 #[cfg(test)]
 pub(crate) fn group_height_unary(
     b: &mut LfmBuilder,
-    slots: &[super::route2_descriptor::SlotCells],
+    slots: &[super::l1_descriptor::SlotCells],
 ) -> Vec<Felt> {
     use crate::tables::types::FE;
     let one = b.felt_const(FE::one());
-    let cap = super::route2_descriptor::HEIGHT_CAP;
+    let cap = super::l1_descriptor::HEIGHT_CAP;
     (0..cap)
         .map(|k| {
             let mut none = one;
@@ -2526,7 +2526,7 @@ fn local_compaction_dropped() -> bool {
     false
 }
 
-/// A test-only deviation (see `route2_sponge::Mutation`).
+/// A test-only deviation (see `l1_sponge::Mutation`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum RouteMutation {
@@ -2550,7 +2550,7 @@ pub(crate) enum RouteMutation {
 /// `U_cap` of them (zeros past `U`), already bound by the caller where the native transcript binds
 /// them, which is here: each bin absorbs its positions' outputs, read from one CAP table (OUT)
 /// at `2·id`, `2·id + 1` (a dead position at the zero sentinel pair `2·U_cap`), as one bounded segment of
-/// `2·T_β` values, then runs [`super::route2_bin::emit_tuple_bin_gated`] on those same read cells.
+/// `2·T_β` values, then runs [`super::l1_ladder_bin::emit_tuple_bin_gated`] on those same read cells.
 /// A dead bin (past `B`) runs on junk and its transcript state is muxed back to the state before
 /// it (bin 0 must be live). After a live bin's ladder come its tables' combine draws, natively
 /// `ℓ_t` a multi-chunk table in table order: level 1 draws `D_cap` in sequence and keeps the state
@@ -2610,7 +2610,7 @@ pub(crate) fn emit_routed_stream_entry(
     entry: &StreamEntry,
 ) -> (Vec<MemberClaim>, DualState) {
     use super::builder::Cell;
-    use super::route2_bin::{BinMutation, emit_tuple_bin_gated};
+    use super::l1_ladder_bin::{BinMutation, emit_tuple_bin_gated};
     use crate::tables::types::{FE, FEE};
     let u_cap = outputs.len();
     // Bin β has `T_β` positions: the entry's rectangle or staircase (`RouteCaps::trees_at`).
@@ -2996,9 +2996,9 @@ mod tests {
                     let t = b.hint_felt(a, at);
                     let shadow = b.hint_felt(a, at + 1);
                     at += 2;
-                    let oh = super::super::route2_open::emit_value_onehot(&mut b, t, &[1, 2, 3, 4]);
+                    let oh = super::super::l1_open::emit_value_onehot(&mut b, t, &[1, 2, 3, 4]);
                     let sh =
-                        super::super::route2_open::emit_value_onehot(&mut b, shadow, &[1, 2, 3, 4]);
+                        super::super::l1_open::emit_value_onehot(&mut b, shadow, &[1, 2, 3, 4]);
                     onehots.push(Some((oh, sh)));
                 } else {
                     onehots.push(None);
@@ -3393,7 +3393,7 @@ mod tests {
     /// Review R-ROUTE2-PAGE M1: P's routed caps are B1's page slot list (one source): a P route of
     /// `page_slots_total()` units in one bin is within the caps and lays out; one more unit is a
     /// named refusal. Admission never reaches it: a page kind past its own list is refused by
-    /// `slot_schedule` (route2_admit) and by the packer (`slot_pack`, shown here).
+    /// `slot_schedule` (l1_admit) and by the packer (`slot_pack`, shown here).
     #[test]
     fn the_p_route_caps_are_b1s_page_slot_list() {
         let caps = route_caps('P').expect("P caps");
@@ -3486,10 +3486,10 @@ mod tests {
         let Some(r) = routes.first() else { return };
         // Offsets of the first routed stream's sections in the arena.
         let caps = route_caps(r.class).expect("caps");
-        let b1 = crate::lfm::route2_descriptor::slots_of(classes)
+        let b1 = crate::lfm::l1_descriptor::slots_of(classes)
             .expect("slots")
             .len()
-            * crate::lfm::route2_descriptor::SLOT_ARENA_WORDS;
+            * crate::lfm::l1_descriptor::SLOT_ARENA_WORDS;
         let bins_at = 4 + b1 + 4;
         let pos_at = bins_at + caps.bins * (1 + caps.draws);
         let pos_words = 3 + 2 * caps.slots;
@@ -3526,7 +3526,7 @@ mod tests {
     /// has no execution.
     #[test]
     fn lever_a_fixed_classes_are_constants() {
-        use crate::lfm::route2_descriptor::{
+        use crate::lfm::l1_descriptor::{
             HEIGHT_CAP, RECORD_WORDS, SLOT_ARENA_WORDS, descriptor_arena, descriptor_of,
             emit_descriptor, slots_of,
         };
@@ -3603,7 +3603,7 @@ mod tests {
     /// refusal; a tuple with no K routes none.
     #[test]
     fn only_the_last_k_group_is_routed_at_structural_caps() {
-        use crate::lfm::route2_descriptor::slots_of;
+        use crate::lfm::l1_descriptor::slots_of;
         let caps = route_caps('K').expect("the last K is routed");
         assert_eq!(
             (
@@ -3691,7 +3691,7 @@ mod tests {
     ///   has no execution for an absent slot or a slot at another height.
     #[test]
     fn lever_a_full_k_groups_are_constants() {
-        use crate::lfm::route2_descriptor::{
+        use crate::lfm::l1_descriptor::{
             SLOT_ARENA_WORDS, descriptor_arena, descriptor_of, emit_descriptor, slots_of,
         };
         use crate::lfm::word::{LfmWord, base_word};
@@ -3898,7 +3898,7 @@ mod tests {
             let (frame, _) =
                 crate::block_whir::admit_block_statement(st.view(), &elf, &opts, &format)
                     .expect("admitted");
-            crate::lfm::route2_phase_c::check_no_shift(&frame)
+            crate::lfm::l1_phase_c::check_no_shift(&frame)
                 .unwrap_or_else(|e| panic!("{path}: {e}"));
             // D10 (PAGE_*, the lead's condition (4)): the page-base rule's census, and REGISTER's
             // committed_bytes (FINI's x254 = the public output's length) over the statements.
@@ -3922,7 +3922,7 @@ mod tests {
                 }
             }
             committed.insert(st.view().public_output.len());
-            slot_plan::route2_admit(&frame, &format).unwrap_or_else(|e| panic!("{path}: {e}"));
+            slot_plan::l1_admit(&frame, &format).unwrap_or_else(|e| panic!("{path}: {e}"));
             // D14: governance per statement (the census count the lead asked for).
             match crate::lfm::whir_block::r2_governs_in(&frame, &st.view(), &format) {
                 Ok(_) => {
@@ -4009,7 +4009,7 @@ mod tests {
                 crate::block_whir::admit_block_statement(st.view(), &elf, &opts, &format)
                     .expect("admitted");
             let t = std::time::Instant::now();
-            crate::lfm::route2_phase_c::check_no_shift(&frame)
+            crate::lfm::l1_phase_c::check_no_shift(&frame)
                 .unwrap_or_else(|e| panic!("{path}: {e}"));
             ms.push(t.elapsed().as_secs_f64() * 1e3);
             let refs = frame.airs.air_refs();
@@ -4047,7 +4047,7 @@ mod tests {
                         seen.len()
                     );
                     assert_eq!(
-                        crate::lfm::route2_phase_c::reads_shifted_row(refs[air]),
+                        crate::lfm::l1_phase_c::reads_shifted_row(refs[air]),
                         shifted,
                         "{path}: {}: the admission predicate and the layout differ",
                         refs[air].name()
@@ -4311,7 +4311,7 @@ mod tests {
                 }
             };
             let mut fails: Vec<String> = Vec::new();
-            if let Err(e) = super::super::route2_phase_c::check_kind_degrees(&frame) {
+            if let Err(e) = super::super::l1_phase_c::check_kind_degrees(&frame) {
                 fails.push(format!("DEGREE {e}"));
             }
             if let Err(e) = check_full_k(&schedule) {
@@ -4343,7 +4343,7 @@ mod tests {
                 let caps = route_caps(r.class).expect("routed");
                 let widest = r.bins.iter().map(Vec::len).max().unwrap_or(0);
                 let tallest = r.units.iter().map(|u| u.tree_vars).max().unwrap_or(0);
-                let slots = super::super::route2_counts::class_step_cap(r.class).unwrap_or(0);
+                let slots = super::super::l1_counts::class_step_cap(r.class).unwrap_or(0);
                 if r.units.len() > caps.units || r.bins.len() > caps.bins || widest > caps.trees {
                     fails.push(format!(
                         "RECT {}{}: {} units {} bins {} trees (caps {}/{}/{})",
@@ -4412,9 +4412,9 @@ mod tests {
                 crate::block_whir::admit_block_statement(st.view(), &elf, &opts, &format)
                     .expect("admitted");
             let schedule = slot_plan::slot_schedule(&frame).expect("schedule");
-            let bins = crate::lfm::route2_counts::counted_bins(&frame, &format).expect("bins");
+            let bins = crate::lfm::l1_counts::counted_bins(&frame, &format).expect("bins");
             let last_k = slot_plan::last_k(&schedule.classes);
-            let slots = crate::lfm::route2_descriptor::slots_of(&schedule.classes).expect("slots");
+            let slots = crate::lfm::l1_descriptor::slots_of(&schedule.classes).expect("slots");
             for (g, class) in schedule.classes.chars().enumerate() {
                 if class != 'K' {
                     continue;
@@ -4518,7 +4518,7 @@ mod tests {
 
     /// Route-2 typed-body census: each kind's lowest and tallest log height by class over the
     /// fresh statements (`CENSUS_ELF`, `CENSUS_FILES`): the prototype profile of phase C's
-    /// capacity bodies (`route2_phase_c::kind_capacity`).
+    /// capacity bodies (`l1_phase_c::kind_capacity`).
     #[test]
     #[ignore = "route-2 phase C: needs CENSUS_ELF + CENSUS_FILES (fresh route-2 proofs)"]
     fn route2_kind_heights_of_fresh_statements() {
@@ -4562,7 +4562,7 @@ mod tests {
         // capacity is a route-2 refusal (completeness), counted here.
         let mut over = 0usize;
         for ((c, k), (lo, hi, n)) in &by {
-            let cap = super::super::route2_phase_c::kind_capacity(k);
+            let cap = super::super::l1_phase_c::kind_capacity(k);
             let flag = match cap {
                 Some(cap) if *hi > cap => {
                     over += 1;
@@ -4726,11 +4726,11 @@ mod tests {
             blocks += 1;
             // D-ROUTE2-OPENINGS piece 1: every group inside its class's envelope, and the frame's
             // own chain at each group's (h, t) is the oracle's at the pinned format.
-            let admitted = crate::lfm::route2_open::check_opening_shapes(&frame)
+            let admitted = crate::lfm::l1_open::check_opening_shapes(&frame)
                 .unwrap_or_else(|e| panic!("{path}: {e}"));
             for &(h, t) in &admitted {
-                let own = crate::lfm::route2_open::chain_case(&frame.config, h, t);
-                let pinned = crate::lfm::route2_open::chain_case(
+                let own = crate::lfm::l1_open::chain_case(&frame.config, h, t);
+                let pinned = crate::lfm::l1_open::chain_case(
                     &crate::block_whir::BlockFormat::DEFAULT.chain_config(&[(1, h)]),
                     h,
                     t,
@@ -4826,7 +4826,7 @@ mod tests {
         );
         println!("R2ST groups under four polynomials by class and place: {few:?}");
         println!("R2ST admitted opening cases (h, t), each the oracle's: {cases:?}");
-        let prepared = crate::lfm::route2_open::chain_case(
+        let prepared = crate::lfm::l1_open::chain_case(
             &crate::block_whir::BlockFormat::DEFAULT.chain_config(&[(1, 25)]),
             25,
             1,
@@ -4922,7 +4922,7 @@ mod tests {
                 let mut ord = 0usize;
                 for &a in &frame.order[at..at + size] {
                     let (w, n) = frame.shapes[a];
-                    let k = crate::lfm::route2_open::member_pieces(layout, ord, w, n).len();
+                    let k = crate::lfm::l1_open::member_pieces(layout, ord, w, n).len();
                     let e = pieces.entry(class).or_default();
                     *e = (*e).max(k);
                     ord += w;
@@ -5096,7 +5096,7 @@ mod tests {
             let layout =
                 stark::multilinear_table::global_layout(&stack_shapes, frame.config.format.stack)
                     .expect("layout");
-            let (shape, first) = crate::lfm::route2_open::check_prepared_stacks(
+            let (shape, first) = crate::lfm::l1_open::check_prepared_stacks(
                 &rows,
                 frame.sizes.len(),
                 layout.n_stack(),
@@ -5143,8 +5143,8 @@ mod tests {
         use crate::lfm::compiler::compile;
         use crate::lfm::edsl::WrapHash;
         use crate::lfm::executor::execute;
+        use crate::lfm::l1_open::{MEMBER_RECORD_WORDS, member_record};
         use crate::lfm::levels_file::BlockLevelsFile;
-        use crate::lfm::route2_open::{MEMBER_RECORD_WORDS, member_record};
         use crate::lfm::word::base_word;
         use crate::tables::types::FE;
         use std::collections::BTreeMap;
@@ -5169,10 +5169,10 @@ mod tests {
                     .expect("admitted");
             let schedule = slot_plan::slot_schedule(&frame).expect("schedule");
             let routes = stream_routes(&frame, &schedule).expect("within the caps");
-            let openings = crate::lfm::route2_open::check_opening_shapes(&frame).expect("envelope");
+            let openings = crate::lfm::l1_open::check_opening_shapes(&frame).expect("envelope");
             let members = member_record(&frame, &schedule).expect("within the member piece budget");
             // Every present slot's pieces cover its kind's width; absent slots are zero.
-            let b1 = crate::lfm::route2_descriptor::descriptor_of(&schedule).expect("b1");
+            let b1 = crate::lfm::l1_descriptor::descriptor_of(&schedule).expect("b1");
             assert_eq!(
                 b1.words.len() / 6 * MEMBER_RECORD_WORDS,
                 members.len(),
@@ -5276,7 +5276,7 @@ mod tests {
     /// the leaf front's), its digest asserted equal to arena 1's lanes (the digest as an INPUT of
     /// the run: the per-block leaf binds a constant at [`bind_descriptor_v4`], the tuple program
     /// the published digest), then every variable group's chain setup
-    /// ([`super::super::route2_open::emit_chain_setup`], the bounded chain's) driven by THAT
+    /// ([`super::super::l1_open::emit_chain_setup`], the bounded chain's) driven by THAT
     /// group's descriptor one-hots (`t` padded by `chain_t_onehot`, as `emit_bounded_run` does).
     /// Every statement of a tuple runs on the one program and publishes its own `[h = v]`,
     /// round 0's `[t = v]` and `[t > p]`; so does a synthetic statement of the tuple at another
@@ -5293,11 +5293,11 @@ mod tests {
         use crate::lfm::compiler::{LfmProgram, compile};
         use crate::lfm::edsl::WrapHash;
         use crate::lfm::executor::execute;
-        use crate::lfm::levels_file::BlockLevelsFile;
-        use crate::lfm::route2_open::{
+        use crate::lfm::l1_open::{
             chain_case, chain_t_onehot, emit_chain_setup, emit_value_onehot, member_record,
             opening_groups,
         };
+        use crate::lfm::levels_file::BlockLevelsFile;
         use crate::lfm::word::{base_word, word_as_base};
         use crate::tables::types::FE;
         use std::collections::BTreeMap;
@@ -5331,7 +5331,7 @@ mod tests {
                     .expect("admitted");
             let schedule = slot_plan::slot_schedule(&frame).expect("schedule");
             let routes = stream_routes(&frame, &schedule).expect("within the caps");
-            let openings = crate::lfm::route2_open::check_opening_shapes(&frame).expect("envelope");
+            let openings = crate::lfm::l1_open::check_opening_shapes(&frame).expect("envelope");
             let members = member_record(&frame, &schedule).expect("within the member piece budget");
             let id = statement_identity(&[bytes.clone()]);
             let (_, digest, arena) =
@@ -5407,7 +5407,7 @@ mod tests {
             compile(b.finish())
         };
         let lanes_of = |digest: &[u8; 32]| -> Vec<_> {
-            crate::lfm::route2_catalog::digest_lanes(digest)
+            crate::lfm::l1_catalog::digest_lanes(digest)
                 .iter()
                 .flatten()
                 .map(|&l| base_word(FE::from(u64::from(l))))
@@ -5563,7 +5563,7 @@ mod tests {
 
     /// ★ Review R-ROUTE2-DESC-LEAF H1, on the 51 v0.3.1 statements: ONE instruction stream a
     /// tuple runs, for every variable group, the commit-OOD entry
-    /// ([`super::super::route2_open::emit_commit_ood_entry`]: the descriptor's h / t cells
+    /// ([`super::super::l1_open::emit_commit_ood_entry`]: the descriptor's h / t cells
     /// absorbed, z0 refused in the domain by h's one-hot), round 0's answer share and the bounded
     /// run's CLOSING at the descriptor's (h, t): the data row from the chain's fixed slots
     /// (`emit_data_row`), the AtTable at data shape (rows past t zeroed, reads shifted by the h
@@ -5584,9 +5584,8 @@ mod tests {
         use crate::lfm::compiler::{LfmProgram, compile};
         use crate::lfm::edsl::{WrapDigest, WrapHash};
         use crate::lfm::executor::execute;
-        use crate::lfm::levels_file::BlockLevelsFile;
-        use crate::lfm::route2_descriptor::{RECORD_WORDS, SLOT_ARENA_WORDS, slots_of};
-        use crate::lfm::route2_open::{
+        use crate::lfm::l1_descriptor::{RECORD_WORDS, SLOT_ARENA_WORDS, slots_of};
+        use crate::lfm::l1_open::{
             DataRowMutation, DataSlots, LeafMutation, MEMBER_RECORD_WORDS, MemberOpenCells,
             ShareMutation, Site, chain_case, chain_t_onehot, emit_answer_share, emit_at_table,
             emit_at_table_at_data, emit_chain_setup, emit_commit_ood_entry, emit_data_row,
@@ -5594,6 +5593,7 @@ mod tests {
             emit_pieces_within_t, emit_round0_setup, emit_stream_table, emit_value_onehot,
             member_record, opening_groups,
         };
+        use crate::lfm::levels_file::BlockLevelsFile;
         use crate::lfm::word::{LfmWord, base_word, ext_word};
         use crate::tables::types::{FE, FEE};
         use std::collections::BTreeMap;
@@ -5638,7 +5638,7 @@ mod tests {
             }
             let schedule = slot_plan::slot_schedule(&frame).expect("schedule");
             let routes = stream_routes(&frame, &schedule).expect("within the caps");
-            let openings = crate::lfm::route2_open::check_opening_shapes(&frame).expect("envelope");
+            let openings = crate::lfm::l1_open::check_opening_shapes(&frame).expect("envelope");
             let members = member_record(&frame, &schedule).expect("within the member piece budget");
             let id = statement_identity(&[bytes.clone()]);
             let (_, digest, arena) =
@@ -5832,7 +5832,7 @@ mod tests {
                     let setup = emit_chain_setup(&mut b, &h_oh_c, &t_oh, &cases, grind);
                     let (pt, mut tr) = emit_commit_ood_entry(
                         &mut b,
-                        crate::lfm::route2_open::CommitLabel::Const(*g as u64),
+                        crate::lfm::l1_open::CommitLabel::Const(*g as u64),
                         h_e,
                         &h_oh_e,
                         t_e,
@@ -5908,7 +5908,7 @@ mod tests {
             compile(b.finish())
         };
         let lanes_of = |digest: &[u8; 32]| -> Vec<LfmWord> {
-            crate::lfm::route2_catalog::digest_lanes(digest)
+            crate::lfm::l1_catalog::digest_lanes(digest)
                 .iter()
                 .flatten()
                 .map(|&l| base_word(FE::from(u64::from(l))))
@@ -6811,9 +6811,9 @@ mod tests {
                     .expect("admitted");
             let schedule = slot_plan::slot_schedule(&frame).expect("schedule");
             let routes = stream_routes(&frame, &schedule).expect("within the caps");
-            let openings = crate::lfm::route2_open::check_opening_shapes(&frame).expect("envelope");
-            let record = crate::lfm::route2_open::opening_record(&schedule.classes, &openings)
-                .expect("record");
+            let openings = crate::lfm::l1_open::check_opening_shapes(&frame).expect("envelope");
+            let record =
+                crate::lfm::l1_open::opening_record(&schedule.classes, &openings).expect("record");
             let id = statement_identity(&[bytes.clone()]);
             let (_, digest, arena) =
                 descriptor_v3_with(&id, 0, &schedule, &routes, route_caps, &openings).expect("v3");
@@ -7281,7 +7281,7 @@ mod profile_tests {
     #[cfg(feature = "route2-160")]
     #[test]
     fn six_f_pair_requires_each_carried_rank_to_fit() {
-        use super::super::route2_open::carried_caps_at;
+        use super::super::l1_open::carried_caps_at;
 
         let classes = [Some('F'); 6];
         let limits = [4_096, 5_120, 5_120, 4_096, 5_120, 5_120];

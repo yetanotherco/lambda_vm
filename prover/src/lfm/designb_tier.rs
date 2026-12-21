@@ -28,7 +28,7 @@
 
 use multilinear::whir_commit::Commitment;
 
-use super::route2_key::LastShape;
+use super::l1_key::LastShape;
 use super::wire::Reader;
 use super::wlfm::{WlfmArtifacts, WlfmPrep};
 use super::word::LfmWord;

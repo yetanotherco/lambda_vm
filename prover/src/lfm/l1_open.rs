@@ -1299,18 +1299,18 @@ pub(crate) fn carried_caps(
     classes: &[Option<char>],
     group_cols: &[Vec<usize>],
 ) -> Result<Vec<Option<usize>>, String> {
-    carried_caps_at(classes, group_cols, super::route2_routing::R2Profile::Tight)
+    carried_caps_at(classes, group_cols, super::l1_routing::R2Profile::Tight)
 }
 
 #[cfg(test)]
 pub(crate) fn carried_caps_at(
     classes: &[Option<char>],
     group_cols: &[Vec<usize>],
-    profile: super::route2_routing::R2Profile,
+    profile: super::l1_routing::R2Profile,
 ) -> Result<Vec<Option<usize>>, String> {
     let default_f_cap = column_cap('F').expect("the F cap");
     let n_f = classes.iter().filter(|c| **c == Some('F')).count();
-    let pair_six = profile == super::route2_routing::R2Profile::PairSix;
+    let pair_six = profile == super::l1_routing::R2Profile::PairSix;
     if pair_six && n_f != PAIR_SIX_F_CAPS.len() {
         return Err("route 2: the PairSix profile takes exactly six F ranks".into());
     }
@@ -1475,7 +1475,7 @@ pub(crate) fn emit_stream_absorb(
     // Under BLAKE2b: one final compression at the segment's length, a cell (the data-counter
     // head); the test mutations are BLAKE3's.
     if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
-        return super::route2_b2::emit_stream_absorb_b2(b, tr, stream, count);
+        return super::l1_b2_tails::emit_stream_absorb_b2(b, tr, stream, count);
     }
     // BLAKE3's arm is the cubic's: three coordinates (24 bytes) a value, here and in
     // [`stream_blocks`] and [`STREAM_FINAL_AT`]. Under the quartic it would leave every value's
@@ -2799,7 +2799,7 @@ mod tests {
 /// group, class P) holding DECODE at the group's first position and the ELF's dense page tables
 /// contiguous after a data offset; its shapes, stack variables and polynomial count are
 /// constants of the ELF (MEASURED one shape over the 51 v0.3.1 statements:
-/// `route2_routing::tests::route2_prepared_stacks_of_fresh_statements`), so its roots and its
+/// `l1_routing::tests::route2_prepared_stacks_of_fresh_statements`), so its roots and its
 /// chain are the entry's constants and only the offset of the first dense page is data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg(test)]
@@ -3944,7 +3944,7 @@ pub(crate) fn emit_index_sumcheck(
     mutation: IndexMutation,
 ) -> IndexSumcheck {
     use super::builder::Bit;
-    use super::route2_counts::mux_squeezed_state;
+    use super::l1_counts::mux_squeezed_state;
     assert_eq!(
         messages.len(),
         R0_DATA_MESSAGES + R0_INDEX_MESSAGES,
@@ -7198,7 +7198,7 @@ pub(crate) fn emit_tail(
     mutation: TailMutation,
 ) -> Tail {
     use super::builder::Bit;
-    use super::route2_counts::mux_squeezed_state;
+    use super::l1_counts::mux_squeezed_state;
     assert_eq!(messages.len(), TAIL_SLOTS, "the tail's slots");
     assert!(
         v_onehot
@@ -11854,15 +11854,13 @@ mod carried_tests {
         let tuple = "KKCFP";
         let classes: Vec<Option<char>> = tuple.chars().map(Some).collect();
         let full_k: Vec<usize> = std::iter::repeat_n(1_480, 5).chain([7]).collect();
-        let routed: Vec<usize> = super::super::route2_routing::routed_groups(
-            tuple,
-            super::super::route2_routing::route_caps,
-        )
-        .expect("routed groups")
-        .into_iter()
-        .filter(|x| x.1 == 'K')
-        .map(|x| x.0)
-        .collect();
+        let routed: Vec<usize> =
+            super::super::l1_routing::routed_groups(tuple, super::super::l1_routing::route_caps)
+                .expect("routed groups")
+                .into_iter()
+                .filter(|x| x.1 == 'K')
+                .map(|x| x.0)
+                .collect();
         assert_eq!(routed, vec![1], "the last K alone is routed");
         for r in 1..=5usize {
             let last: Vec<usize> = std::iter::repeat_n(1_480, r).chain([7]).collect();

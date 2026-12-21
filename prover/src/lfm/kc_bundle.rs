@@ -1829,7 +1829,7 @@ mod tests {
     #[test]
     fn kc_bundle_is_bound_to_the_chain_code() {
         use crate::chain_code::{chain_crates, chain_digest, chain_files, read_all};
-        assert_eq!(KC_SOURCE_DIGEST, super::super::route2_key::chain_code());
+        assert_eq!(KC_SOURCE_DIGEST, super::super::l1_key::chain_code());
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let ws = manifest.parent().unwrap().to_path_buf();
         let crates = chain_crates(&manifest, &[ws.join("bin/cli")]).unwrap();

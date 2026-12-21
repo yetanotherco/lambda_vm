@@ -36,8 +36,8 @@
 )]
 #![cfg_attr(not(test), allow(unused_imports))]
 use super::builder::{Bit, Ext, Felt, LfmBuilder};
-use super::route2_counts::mux_squeezed_state;
-use super::route2_sponge::TwoCaseMutation;
+use super::l1_counts::mux_squeezed_state;
+use super::l1_sponge::TwoCaseMutation;
 #[cfg(test)]
 use super::whir_poly::emit_sumcheck_round_3_or_5;
 use super::whir_poly::{MixedRoundMutation, emit_eq_eval};
@@ -64,7 +64,7 @@ pub(crate) struct BinLeaf {
     pub q: Ext,
 }
 
-/// A test-only deviation (see `route2_sponge::Mutation`).
+/// A test-only deviation (see `l1_sponge::Mutation`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum BinMutation {
@@ -652,8 +652,8 @@ mod tests {
     use crate::lfm::compiler::{LfmProgram, compile};
     use crate::lfm::edsl::WrapHash;
     use crate::lfm::executor::execute;
+    use crate::lfm::l1_phase_c::ClaimedMutation;
     use crate::lfm::mask;
-    use crate::lfm::route2_phase_c::ClaimedMutation;
     use crate::lfm::word::{LfmWord, base_word, ext_word, word_as_ext};
     use crate::tables::types::GoldilocksExtension;
 
@@ -928,7 +928,7 @@ mod tests {
     /// - mutants that leave the native answer (refused or another answer) on the gate vectors:
     ///   `ShortReadsTailNoDeadZero` (with junk), `CubicReadsHigh`, `HashUsesWrongDegree`,
     ///   `NewtonUsesWrongDegree`, `DeadZeroUsesWrongDegree`, `QuinticIgnoresV4`, `QuinticIgnoresV5`.
-    ///   The draw-level and arithmetic-level differences are isolated in `route2_leverb_tests`.
+    ///   The draw-level and arithmetic-level differences are isolated in `l1_leverb_tests`.
     #[test]
     fn a_mixed_round_reads_only_its_degrees_values() {
         let honest = program(BinMutation::Honest);
@@ -1437,7 +1437,7 @@ mod tests {
             t5.absorb_ext(&mut b, e);
         }
         let r5 = t5.sample_ext(&mut b);
-        let s = crate::lfm::route2_counts::mux_squeezed_state(
+        let s = crate::lfm::l1_counts::mux_squeezed_state(
             &mut b,
             Bit(five.addr()),
             &t3.squeezed_state().expect("squeezed"),
@@ -1697,7 +1697,7 @@ mod tests {
                 host.append_field_element(&c.q);
             }
             lambda = Some(host.sample_field_element());
-            xis.resize(crate::lfm::route2_descriptor::HEIGHT_CAP, FEE::zero());
+            xis.resize(crate::lfm::l1_descriptor::HEIGHT_CAP, FEE::zero());
         }
         host.append_bytes(b"end");
         let next = host.sample_field_element();
@@ -1835,19 +1835,14 @@ mod tests {
         a
     }
 
-    fn routed_program(mutation: crate::lfm::route2_routing::RouteMutation) -> LfmProgram {
+    fn routed_program(mutation: crate::lfm::l1_routing::RouteMutation) -> LfmProgram {
         routed_program_xi(mutation, 0)
     }
 
     /// [`routed_program`] with `xi` draws on the [`DualState`] before the next append; they are
     /// published after the claims.
-    fn routed_program_xi(
-        mutation: crate::lfm::route2_routing::RouteMutation,
-        xi: usize,
-    ) -> LfmProgram {
-        use crate::lfm::route2_routing::{
-            RoutedBin, RoutedMember, RoutedPosition, emit_routed_stream,
-        };
+    fn routed_program_xi(mutation: crate::lfm::l1_routing::RouteMutation, xi: usize) -> LfmProgram {
+        use crate::lfm::l1_routing::{RoutedBin, RoutedMember, RoutedPosition, emit_routed_stream};
         let mut b = LfmBuilder::new()
             .with_wrap_hash(WrapHash::Blake3)
             .with_b3_lean(true);
@@ -2049,7 +2044,7 @@ mod tests {
     /// padding chunks' term.
     #[test]
     fn a_routed_stream_replays_its_native_bins_under_any_route() {
-        use crate::lfm::route2_routing::RouteMutation;
+        use crate::lfm::l1_routing::RouteMutation;
         let program = routed_program(RouteMutation::Honest);
         let cases = routed_cases();
         for (heights, tables, route) in &cases {
@@ -2103,7 +2098,7 @@ mod tests {
     /// parity.
     #[test]
     fn xi_draws_follow_a_routed_stream_with_no_append() {
-        use crate::lfm::route2_routing::RouteMutation;
+        use crate::lfm::l1_routing::RouteMutation;
         let cases = routed_cases();
         for xi in 1..=3 {
             let program = routed_program_xi(RouteMutation::Honest, xi);
@@ -2130,7 +2125,7 @@ mod tests {
     /// The phase-C test's schedule: `FFP` with group 0's slots 0 and 3 present at heights 6 and 9,
     /// group 1's first slot at 4 (`num_vars_max` 9 and 4).
     fn phase_c_schedule() -> crate::block_whir::slot_plan::SlotSchedule {
-        use crate::lfm::route2_routing::group_slots;
+        use crate::lfm::l1_routing::group_slots;
         let mut s = absent_schedule(WIRED_CLASSES);
         let g1 = group_slots(WIRED_CLASSES, 1).expect("group 1").start;
         for (slot, h) in [(0usize, 6u8), (3, 9), (g1, 4)] {
@@ -2149,7 +2144,7 @@ mod tests {
     /// `ξ` slot instead of the count's.
     #[test]
     fn phase_c_entry_follows_a_routed_stream() {
-        use crate::lfm::route2_routing::RouteMutation;
+        use crate::lfm::l1_routing::RouteMutation;
         let cases = routed_cases();
         let schedule = phase_c_schedule();
         let host = |i: usize, g: usize| stream_route(g, &cases[i].0, &cases[i].1, &cases[i].2);
@@ -2193,15 +2188,15 @@ mod tests {
                 // Review R-ROUTE2-WALK L4: the first table-less unit of stream 0 marked present
                 // with no chunk: refused; executes with the chunk-presence assert dropped.
                 {
-                    use crate::lfm::route2_routing::{chunk_presence, route_member_word};
+                    use crate::lfm::l1_routing::{chunk_presence, route_member_word};
                     let caps = small_caps('F').expect("F caps");
                     let u = cases[i].1.len();
                     assert!(u < caps.units, "a table-less unit");
-                    let nslots = crate::lfm::route2_descriptor::slots_of(WIRED_CLASSES)
+                    let nslots = crate::lfm::l1_descriptor::slots_of(WIRED_CLASSES)
                         .expect("slots")
                         .len();
                     let w = 4
-                        + nslots * crate::lfm::route2_descriptor::SLOT_ARENA_WORDS
+                        + nslots * crate::lfm::l1_descriptor::SLOT_ARENA_WORDS
                         + route_member_word(caps, u);
                     let mut bad = arena.clone();
                     assert_eq!(bad[w], base_word(FE::zero()), "an absent unit's presence");
@@ -2222,11 +2217,10 @@ mod tests {
                     );
                 }
                 // A slot's height word and unary cells changed (9 → 8): executes, another digest.
-                let at = 4 + 3 * crate::lfm::route2_descriptor::SLOT_ARENA_WORDS;
+                let at = 4 + 3 * crate::lfm::l1_descriptor::SLOT_ARENA_WORDS;
                 let mut forged = arena.clone();
                 forged[at + 2] = base_word(FE::from(8u64));
-                forged[at + crate::lfm::route2_descriptor::RECORD_WORDS + 8] =
-                    base_word(FE::zero());
+                forged[at + crate::lfm::l1_descriptor::RECORD_WORDS + 8] = base_word(FE::zero());
                 assert!(
                     run_wired(&program, forged, 2).map_or(true, |(d, _)| d != digest),
                     "a slot height changed"
@@ -2256,8 +2250,8 @@ mod tests {
 
     /// The wired test's caps: F routed at the fixture's small caps (5 units, 3 bins of 3, `CAP`
     /// slots); nothing else routed.
-    fn small_caps(class: char) -> Option<crate::lfm::route2_routing::RouteCaps> {
-        (class == 'F').then_some(crate::lfm::route2_routing::RouteCaps {
+    fn small_caps(class: char) -> Option<crate::lfm::l1_routing::RouteCaps> {
+        (class == 'F').then_some(crate::lfm::l1_routing::RouteCaps {
             units: R_UNITS,
             bins: R_BINS,
             trees: R_TREES,
@@ -2275,7 +2269,7 @@ mod tests {
     /// A synthetic admitted schedule for `classes`: every slot absent (kind and class as the tuple
     /// fixes them).
     fn absent_schedule(classes: &str) -> crate::block_whir::slot_plan::SlotSchedule {
-        let slots = crate::lfm::route2_descriptor::slots_of(classes).expect("slots");
+        let slots = crate::lfm::l1_descriptor::slots_of(classes).expect("slots");
         let mut records = Vec::new();
         for (class, kind) in slots {
             records.extend([kind, 0, 0, class as u8]);
@@ -2296,8 +2290,8 @@ mod tests {
         heights: &[Option<usize>],
         tables: &[Vec<usize>],
         route: &[Vec<usize>],
-    ) -> crate::lfm::route2_routing::StreamRoute {
-        use crate::lfm::route2_routing::{StreamRoute, Unit};
+    ) -> crate::lfm::l1_routing::StreamRoute {
+        use crate::lfm::l1_routing::{StreamRoute, Unit};
         let mut units = vec![None; heights.len()];
         for (m, t) in tables.iter().enumerate() {
             for (c, &u) in t.iter().enumerate() {
@@ -2329,7 +2323,7 @@ mod tests {
     /// each stream's outputs and bin wires (`junk` fills the dead bins' wires).
     fn wired_arena(
         id: &[u8; 32],
-        streams: &[(&Routed, crate::lfm::route2_routing::StreamRoute)],
+        streams: &[(&Routed, crate::lfm::l1_routing::StreamRoute)],
         junk: Option<(u64, bool)>,
     ) -> Result<(Vec<LfmWord>, [u8; 32], usize), String> {
         wired_arena_with(&absent_schedule(WIRED_CLASSES), id, streams, junk)
@@ -2338,7 +2332,7 @@ mod tests {
     fn wired_arena_with(
         schedule: &crate::block_whir::slot_plan::SlotSchedule,
         id: &[u8; 32],
-        streams: &[(&Routed, crate::lfm::route2_routing::StreamRoute)],
+        streams: &[(&Routed, crate::lfm::l1_routing::StreamRoute)],
         junk: Option<(u64, bool)>,
     ) -> Result<(Vec<LfmWord>, [u8; 32], usize), String> {
         wired_arena_caps(schedule, id, streams, junk, small_caps)
@@ -2348,13 +2342,13 @@ mod tests {
     fn wired_arena_caps(
         schedule: &crate::block_whir::slot_plan::SlotSchedule,
         id: &[u8; 32],
-        streams: &[(&Routed, crate::lfm::route2_routing::StreamRoute)],
+        streams: &[(&Routed, crate::lfm::l1_routing::StreamRoute)],
         junk: Option<(u64, bool)>,
-        caps_of: fn(char) -> Option<crate::lfm::route2_routing::RouteCaps>,
+        caps_of: fn(char) -> Option<crate::lfm::l1_routing::RouteCaps>,
     ) -> Result<(Vec<LfmWord>, [u8; 32], usize), String> {
         let routes: Vec<_> = streams.iter().map(|(_, r)| r.clone()).collect();
         let (_, digest, desc) =
-            crate::lfm::route2_routing::descriptor_v2_with(id, 0, schedule, &routes, caps_of)?;
+            crate::lfm::l1_routing::descriptor_v2_with(id, 0, schedule, &routes, caps_of)?;
         let caps = caps_of('F').expect("F caps");
         let widths: Vec<usize> = (0..caps.bins).map(|beta| caps.trees_at(beta)).collect();
         let mut a: Vec<LfmWord> = desc.iter().map(|&w| base_word(FE::from(w))).collect();
@@ -2377,7 +2371,7 @@ mod tests {
     /// draws masked to `ξ` and `λ` after its claims.
     fn wired_program_with(
         desc_len: usize,
-        phase_c: Option<(crate::lfm::route2_routing::RouteMutation, ClaimedMutation)>,
+        phase_c: Option<(crate::lfm::l1_routing::RouteMutation, ClaimedMutation)>,
     ) -> LfmProgram {
         wired_program_caps(desc_len, phase_c, small_caps)
     }
@@ -2385,10 +2379,10 @@ mod tests {
     /// [`wired_program_with`] at the entry caps `caps_of` (bin β has `trees_at(β)` positions).
     fn wired_program_caps(
         desc_len: usize,
-        phase_c: Option<(crate::lfm::route2_routing::RouteMutation, ClaimedMutation)>,
-        caps_of: fn(char) -> Option<crate::lfm::route2_routing::RouteCaps>,
+        phase_c: Option<(crate::lfm::l1_routing::RouteMutation, ClaimedMutation)>,
+        caps_of: fn(char) -> Option<crate::lfm::l1_routing::RouteCaps>,
     ) -> LfmProgram {
-        use crate::lfm::route2_routing::{
+        use crate::lfm::l1_routing::{
             RouteMutation, RoutedBin, emit_descriptor_v2_with, emit_phase_c_entry,
             group_height_unary, group_slots,
         };
@@ -2440,7 +2434,7 @@ mod tests {
             let mut t = WhirTranscript::for_builder(&mut b);
             t.absorb_const_bytes(b"r2-b4b-stream");
             let _ = t.sample_ext(&mut b);
-            let (claims, dual) = crate::lfm::route2_routing::emit_routed_stream(
+            let (claims, dual) = crate::lfm::l1_routing::emit_routed_stream(
                 &mut b,
                 &mut t,
                 &outputs,
@@ -2463,7 +2457,7 @@ mod tests {
                     // B5: the group's claimed sum (global pairs, stride 3).
                     let present: Vec<Felt> = members.iter().map(|x| x.present).collect();
                     let pairs: Vec<(Ext, Ext)> = claims.iter().map(|c| (c.p, c.q)).collect();
-                    tail.push(crate::lfm::route2_phase_c::emit_claimed_sum(
+                    tail.push(crate::lfm::l1_phase_c::emit_claimed_sum(
                         &mut b, lambda, &present, &pairs, None, m.1,
                     ));
                     t
@@ -2527,8 +2521,8 @@ mod tests {
 
     /// The wired fixture's F caps as a staircase (D4 / C1: positions a bin are a parameter of the
     /// catalog entry): bins of 3, 2 and 1 positions instead of the rectangle 3 x 3.
-    fn stair_caps(class: char) -> Option<crate::lfm::route2_routing::RouteCaps> {
-        small_caps(class).map(|c| crate::lfm::route2_routing::RouteCaps {
+    fn stair_caps(class: char) -> Option<crate::lfm::l1_routing::RouteCaps> {
+        small_caps(class).map(|c| crate::lfm::l1_routing::RouteCaps {
             stair: Some(&[3, 2, 1]),
             ..c
         })
@@ -2545,7 +2539,7 @@ mod tests {
     /// rectangle's stride (`β·T + π`) instead of the staircase's prefix leaves the native claims.
     #[test]
     fn staircase_caps_are_entry_data() {
-        use crate::lfm::route2_routing::route_arena_at;
+        use crate::lfm::l1_routing::route_arena_at;
         let cases = routed_cases();
         let natives: Vec<Routed> = cases.iter().map(|(h, t, r)| routed(h, t, r)).collect();
         let host = |i: usize, g: usize| stream_route(g, &cases[i].0, &cases[i].1, &cases[i].2);
@@ -2616,10 +2610,10 @@ mod tests {
         // Case 2's unit 4 sits at (bin 2, position 0): LEAF index 5 under [3, 2, 1], 6 at the
         // rectangle's stride (the sentinel row here). Only that start moved.
         let (arena, _, _) = arena_of(2, 0, true);
-        let b1 = crate::lfm::route2_descriptor::slots_of(WIRED_CLASSES)
+        let b1 = crate::lfm::l1_descriptor::slots_of(WIRED_CLASSES)
             .expect("slots")
             .len()
-            * crate::lfm::route2_descriptor::SLOT_ARENA_WORDS;
+            * crate::lfm::l1_descriptor::SLOT_ARENA_WORDS;
         let members_at =
             4 + b1 + 4 + stair.bins * (1 + stair.draws) + stair.positions() * (3 + 2 * stair.slots);
         let member_words = 3 + 2 * stair.chunks + stair.coords;
@@ -2654,7 +2648,7 @@ mod tests {
     /// routes that are not the tuple's streams.
     #[test]
     fn descriptor_v2_drives_the_routed_streams_in_one_program() {
-        use crate::lfm::route2_routing::{descriptor_v2_with, route_arena_at};
+        use crate::lfm::l1_routing::{descriptor_v2_with, route_arena_at};
         let cases = routed_cases();
         let natives: Vec<Routed> = cases.iter().map(|(h, t, r)| routed(h, t, r)).collect();
         let host = |i: usize, g: usize| stream_route(g, &cases[i].0, &cases[i].1, &cases[i].2);
@@ -2698,10 +2692,10 @@ mod tests {
             None,
         )
         .expect("arena");
-        let b1 = crate::lfm::route2_descriptor::slots_of(WIRED_CLASSES)
+        let b1 = crate::lfm::l1_descriptor::slots_of(WIRED_CLASSES)
             .expect("slots")
             .len()
-            * crate::lfm::route2_descriptor::SLOT_ARENA_WORDS;
+            * crate::lfm::l1_descriptor::SLOT_ARENA_WORDS;
         let route_at = 4 + b1;
         let caps = small_caps('F').expect("caps");
         let route_len = route_arena_at(&host(0, 0), caps).expect("arena").0.len();

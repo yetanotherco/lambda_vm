@@ -3113,7 +3113,7 @@ enum FileCheck<'a> {
 /// What a range tier build ([`FileCheck::TierBuild`]) writes.
 pub(crate) struct RangeTierBuilt {
     /// The join's tier: the range tier file's key.
-    pub(crate) tier: super::route2_key::LastShape,
+    pub(crate) tier: super::l1_key::LastShape,
     pub(crate) leaves: usize,
     /// The chain above the join, when built.
     pub(crate) entry: Option<super::designb_tier::TierEntry>,
@@ -3164,7 +3164,7 @@ pub(crate) struct RangeJoinShape {
     pub(crate) leaf_tier_rows: Vec<u64>,
     /// The join's tier (the range tier file's key) under the process's range tier file: natural
     /// when `LAMBDA_DESIGNB_RANGE_TIERS` is unset, else the covered one (padded) or a refusal.
-    pub(crate) tier: super::route2_key::LastShape,
+    pub(crate) tier: super::l1_key::LastShape,
     /// The join program's rows by chip (a ceiling's input).
     pub(crate) rows: [usize; super::compiler::NUM_CHIPS],
 }
@@ -3272,7 +3272,7 @@ pub(crate) fn range_join_ceiling(
     key: &super::verifier_key::VerifierKey,
 ) -> Result<
     (
-        super::route2_key::LastShape,
+        super::l1_key::LastShape,
         Option<super::designb_tier::TierEntry>,
     ),
     String,
@@ -4276,7 +4276,7 @@ fn w_commitment(_: [u8; 32]) -> Commitment {
 /// Design W's leaf list: each covered leaf tier's closing wrap (level 2 over that one leaf: its
 /// shape, identity and closing roots), a tier file keyed by the leaf tier (two levels, the wrap's
 /// identity its one upper identity), and the catalog its entries make in file order (each entry
-/// a leaf of [`super::route2_catalog`] under [`W_LIST_CLASS_TAG`]). The join's catalog legs prove
+/// a leaf of [`super::l1_catalog`] under [`W_LIST_CLASS_TAG`]). The join's catalog legs prove
 /// each wrap's identity and closing roots members of the catalog's root, a constant of the join's
 /// program; the join publishes each wrap's identity and the verifier compares it with the list's
 /// entry of that leaf's tier. The range tier file's rule names the list's digest, so the key's pin
@@ -4284,7 +4284,7 @@ fn w_commitment(_: [u8; 32]) -> Commitment {
 pub(crate) struct WList {
     file: super::designb_tier::TierFile,
     digest: [u8; 32],
-    catalog: super::route2_catalog::Catalog,
+    catalog: super::l1_catalog::Catalog,
 }
 
 impl WList {
@@ -4333,11 +4333,11 @@ impl WList {
         let leaves: Vec<[u8; 32]> = file
             .entries
             .iter()
-            .map(|e| super::route2_catalog::leaf_of(W_LIST_CLASS_TAG, &Self::entry_of(e)))
+            .map(|e| super::l1_catalog::leaf_of(W_LIST_CLASS_TAG, &Self::entry_of(e)))
             .collect();
         Ok(Self {
             digest: super::designb_tier::TierFile::digest(bytes),
-            catalog: super::route2_catalog::Catalog::build(&leaves),
+            catalog: super::l1_catalog::Catalog::build(&leaves),
             file,
         })
     }
@@ -4354,8 +4354,8 @@ impl WList {
         self.digest
     }
 
-    fn entry_of(e: &super::designb_tier::TierEntry) -> super::route2_catalog::Entry {
-        super::route2_catalog::Entry {
+    fn entry_of(e: &super::designb_tier::TierEntry) -> super::l1_catalog::Entry {
+        super::l1_catalog::Entry {
             id: w_digest(&e.upper_ids[0]),
             roots: e.last_roots.iter().map(w_digest).collect(),
         }
@@ -4364,14 +4364,14 @@ impl WList {
     /// The list entry of the wrap `a` over a leaf of tier `l1`: two levels, the wrap's identity
     /// its one upper identity, its shape and its closing roots.
     pub(crate) fn entry_of_wrap(
-        l1: super::route2_key::LastShape,
+        l1: super::l1_key::LastShape,
         a: &WlfmArtifacts,
     ) -> super::designb_tier::TierEntry {
         super::designb_tier::TierEntry {
             l1,
             levels: 2,
             upper_ids: vec![a.program_id],
-            last: super::route2_key::LastShape::of(a),
+            last: super::l1_key::LastShape::of(a),
             last_roots: a
                 .stacks
                 .iter()
@@ -4449,7 +4449,7 @@ impl WList {
 
     /// The range tier file's key for leaves `leaves`: their wraps' shapes (the list's entries of
     /// their tiers), leaf order.
-    fn pair_key(&self, leaves: &[WlfmChild]) -> Result<super::route2_key::LastShape, String> {
+    fn pair_key(&self, leaves: &[WlfmChild]) -> Result<super::l1_key::LastShape, String> {
         let shapes = leaves
             .iter()
             .map(|c| self.lookup(&c.artifacts).map(|(_, e)| e.last.clone()))
@@ -5138,8 +5138,8 @@ pub(crate) fn w_wrap_level(
 /// of wrap 0 then a separator then wrap 1's). The key's round form is wrap 0's; each later wrap's
 /// round form is the second word of the LFM separator before its chunks (`u32::MAX` for none), so
 /// every wrap's whole shape is in the key.
-pub(crate) fn w_pair_key(shapes: &[super::route2_key::LastShape]) -> super::route2_key::LastShape {
-    let mut key = super::route2_key::LastShape {
+pub(crate) fn w_pair_key(shapes: &[super::l1_key::LastShape]) -> super::l1_key::LastShape {
+    let mut key = super::l1_key::LastShape {
         lfm_chunks: Vec::new(),
         b3l: Default::default(),
         rounds: shapes[0].rounds,
@@ -5161,11 +5161,11 @@ pub(crate) fn w_pair_key(shapes: &[super::route2_key::LastShape]) -> super::rout
 }
 
 /// Design W's range tier file key of the wraps `wraps` (leaf order): their shapes.
-pub(crate) fn w_wraps_key(wraps: &[WlfmArtifacts]) -> super::route2_key::LastShape {
+pub(crate) fn w_wraps_key(wraps: &[WlfmArtifacts]) -> super::l1_key::LastShape {
     w_pair_key(
         &wraps
             .iter()
-            .map(super::route2_key::LastShape::of)
+            .map(super::l1_key::LastShape::of)
             .collect::<Vec<_>>(),
     )
 }
@@ -5341,7 +5341,7 @@ pub(crate) fn w_release_join(
         l1: key,
         levels: levels_n,
         upper_ids,
-        last: super::route2_key::LastShape::of(&top),
+        last: super::l1_key::LastShape::of(&top),
         last_roots: top
             .stacks
             .iter()
@@ -5558,7 +5558,7 @@ mod w_tests {
     #[test]
     fn a_w_list_refuses_one_wrap_identity_with_two_wraps() {
         use super::super::designb_tier::TierEntry;
-        let shape = |x: u32| crate::lfm::route2_key::LastShape {
+        let shape = |x: u32| crate::lfm::l1_key::LastShape {
             lfm_chunks: vec![vec![x]],
             b3l: Default::default(),
             rounds: Some(3),
@@ -5675,7 +5675,7 @@ mod w_tests {
     /// the plan bits every W level is built under (other bits, another rule).
     #[test]
     fn the_w_key_holds_every_wraps_rounds_and_the_rule_its_plan_bits() {
-        let shape = |rounds: Option<u8>| crate::lfm::route2_key::LastShape {
+        let shape = |rounds: Option<u8>| crate::lfm::l1_key::LastShape {
             lfm_chunks: vec![vec![64], vec![32, 16]],
             b3l: [vec![8], vec![], vec![], vec![], vec![], vec![], vec![]],
             rounds,

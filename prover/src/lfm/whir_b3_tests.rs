@@ -2667,7 +2667,7 @@ enum E1Mode {
     /// no MUX).
     Straight,
     /// Derived and published, and `m` asserted equal to this verifier-derived count in the program
-    /// (`route2_counts::emit_count_is`: the verifier-constant form of review M-R2.1).
+    /// (`l1_counts::emit_count_is`: the verifier-constant form of review M-R2.1).
     Checked(u64),
 }
 
@@ -2770,7 +2770,7 @@ fn e1_program(mode: E1Mode, cap: usize) -> LfmProgram {
         E1Mode::Straight => Vec::new(),
         E1Mode::Derived | E1Mode::Unpublished => e1_active_bits(&mut b, m, cap, E1_BITS),
         E1Mode::Checked(want) => {
-            super::route2_counts::emit_count_is(&mut b, m, want);
+            super::l1_counts::emit_count_is(&mut b, m, want);
             e1_active_bits(&mut b, m, cap, E1_BITS)
         }
         E1Mode::FreeBits => (0..cap)
@@ -3164,10 +3164,10 @@ fn e2_arena(
 enum E2Counts {
     /// The verifier-constant form: the program the verifier derives from the statement (the tree
     /// heights) asserts each stated `m` equal to the pinned planner's count
-    /// (`route2_counts::ladder_counts`, `route2_counts::emit_count_is`).
+    /// (`l1_counts::ladder_counts`, `l1_counts::emit_count_is`).
     Checked,
     /// The public-vector form alone: `m` is published and only the verifier's
-    /// `route2_counts::check_counts` compares it.
+    /// `l1_counts::check_counts` compares it.
     Published,
 }
 
@@ -3196,9 +3196,9 @@ fn e2_program(counts: E2Counts) -> LfmProgram {
     };
     let ms: Vec<Felt> = (0..steps.len()).map(|_| next(&mut b).0).map(Felt).collect();
     if counts == E2Counts::Checked {
-        let want = super::route2_counts::ladder_counts(&E2_HEIGHTS, GkrLadder::Double);
+        let want = super::l1_counts::ladder_counts(&E2_HEIGHTS, GkrLadder::Double);
         for (&m, &w) in ms.iter().zip(&want) {
-            super::route2_counts::emit_count_is(&mut b, m, w);
+            super::l1_counts::emit_count_is(&mut b, m, w);
         }
     }
     let outputs: Vec<(Ext, Ext)> = (0..E2_HEIGHTS.len())
@@ -3370,14 +3370,14 @@ fn route2_piece8e_mixed_ladder_and_combine() {
         assert_eq!(ms, [0, 2]);
         assert_eq!((host.odd.point.len(), host.even.point.len()), (3, 4));
         // The verifier's derivation from the statement (the heights) through the pinned planner.
-        let derived = super::route2_counts::ladder_counts(&E2_HEIGHTS, GkrLadder::Double);
+        let derived = super::l1_counts::ladder_counts(&E2_HEIGHTS, GkrLadder::Double);
         assert_eq!(derived, ms.to_vec());
         let program = e2_program(E2Counts::Checked);
         validate(&program).expect("admissible");
         let w = run_program(&program, &[e2_arena(&proof, &outputs, ms)]);
         let (pms, [odd, even, comb], (c1, c2), r_next, state) = e2_split(&w);
         assert_eq!(pms, ms.to_vec(), "the counts published");
-        super::route2_counts::check_counts("E2 bin", &pms, &derived)
+        super::l1_counts::check_counts("E2 bin", &pms, &derived)
             .expect("the verifier accepts the statement's counts");
         for (name, l1, h) in [
             ("odd exit", &odd, &host.odd),
@@ -3418,9 +3418,8 @@ fn route2_piece8e_mixed_ladder_and_combine() {
             Err(e) => println!("R2P8E E2 m_1 = 1 refused in execution: {e:?}"),
             Ok(x) => {
                 let w: Vec<LfmWord> = x.public_words.iter().map(|(_, w)| *w).collect();
-                let refused =
-                    super::route2_counts::check_counts("E2 bin", &e2_split(&w).0, &derived)
-                        .expect_err("the verifier refuses the stated counts");
+                let refused = super::l1_counts::check_counts("E2 bin", &e2_split(&w).0, &derived)
+                    .expect_err("the verifier refuses the stated counts");
                 println!("R2P8E E2 m_1 = 1: {refused}");
             }
         }
@@ -3444,7 +3443,7 @@ fn route2_piece8e_mixed_ladder_and_combine() {
 ///   count, so `m = 1` has no execution, while `m = 2` runs host-equal.
 #[test]
 fn route2_counts_are_compared_at_the_verifier() {
-    use super::route2_counts::{check_counts, ladder_counts};
+    use super::l1_counts::{check_counts, ladder_counts};
     use multilinear::whir_chain::GkrLadder;
     under_lean(|_| {
         let derived = ladder_counts(&E2_HEIGHTS, GkrLadder::Double);
@@ -3909,7 +3908,7 @@ fn pb_arena(
 /// q̃; s′; ξ; λ; the state. Returns the program and the exit cursor and buffer presence just before
 /// s′ (an emit-time property).
 fn pb_program(heights: &[usize], mode: PbMode) -> (LfmProgram, (usize, bool)) {
-    use super::route2_counts::{emit_active_bits, mux_squeezed_state};
+    use super::l1_counts::{emit_active_bits, mux_squeezed_state};
     use super::whir_batch::{emit_combine_chunks, emit_line, emit_relation};
     use super::whir_poly::{emit_challenge_powers, emit_eq_eval};
     use multilinear::gkr_lockstep::Relation;
@@ -4146,7 +4145,7 @@ fn pb_run(program: &LfmProgram, arena: Vec<LfmWord>) -> (Vec<FEE>, [u8; 32]) {
 /// tail's is zero.
 #[test]
 fn route2_parity_every_step_draws_c2() {
-    use super::route2_counts::{check_counts, ladder_counts, relation_vector};
+    use super::l1_counts::{check_counts, ladder_counts, relation_vector};
     use multilinear::whir_chain::GkrLadder;
     under_lean(|_| {
         let odd = [3usize, 3, 3];
@@ -4259,7 +4258,7 @@ mod route2_chain {
     use std::sync::Arc;
 
     use super::super::instr::Instr;
-    use super::super::route2_open::{
+    use super::super::l1_open::{
         self as r2, DeadCells, DeadKind, DeadSlot, EnvelopeSlot, ShareMutation, Site,
     };
     use super::super::whir_block::stage_marks;

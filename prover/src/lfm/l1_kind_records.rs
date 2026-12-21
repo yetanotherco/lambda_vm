@@ -7,8 +7,8 @@
 use crate::block_whir::BlockFrame;
 use crate::block_whir::slot_plan;
 #[cfg(test)]
-use crate::lfm::route2_admit::KindKey;
-use crate::lfm::route2_key::KindRecord;
+use crate::lfm::l1_admit::KindKey;
+use crate::lfm::l1_key::KindRecord;
 
 /// The kind records of S0's frame: one per record kind, sorted by name, each its template (front
 /// end F's, refused if two tables of one kind disagree), whether it receives on a local bus and its
@@ -75,7 +75,7 @@ pub(crate) fn format_kinds(format: &crate::block_whir::BlockFormat) -> Vec<&'sta
 }
 
 /// One kind's record from its AIR at `num_vars` variables, read as [`kind_records`] reads a table
-/// of S0: the template as front end F reads it (`route2_admit::frame_templates`: the local buses
+/// of S0: the template as front end F reads it (`l1_admit::frame_templates`: the local buses
 /// only under local lookups), whether it receives on a local bus, its preprocessed count.
 fn record_of_air(
     kind: &str,
@@ -105,7 +105,7 @@ fn record_of_air(
         u32::try_from(layout.preprocessed_count()).map_err(|_| "a preprocessed count past u32")?;
     Ok(KindRecord {
         kind: kind.to_string(),
-        tmpl: crate::lfm::route2_admit::KindTemplate {
+        tmpl: crate::lfm::l1_admit::KindTemplate {
             width: w,
             local_m: on_local.len(),
             global_m: rest.len(),
@@ -136,7 +136,7 @@ pub(crate) fn canonical_kind_records(
         let num_vars = if kind == "DECODE" {
             decoded.num_vars()
         } else {
-            crate::lfm::route2_phase_c::kind_capacity(kind)
+            crate::lfm::l1_phase_c::kind_capacity(kind)
                 .ok_or_else(|| format!("the key build: kind {kind} has no capacity"))?
         };
         let record = match d10.record_air(kind) {

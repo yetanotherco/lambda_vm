@@ -32,6 +32,6 @@ lfm::whir_block::words_tests::the_default_blocks_level_1_program_with_the_field_
 lfm::whir_block::words_tests::the_default_blocks_level_1_program_with_the_bn254_tables_is_pinned
 lfm::whir_block::words_tests::the_default_blocks_level_1_program_with_the_bn254_call_table_alone_is_pinned
 lfm::cluster_levels::production_pin::two_leaf_program_ids_are_pinned_at_the_production_posture
-lfm::route2_open::successor_tests::an_inert_optional_round_changes_nothing
+lfm::l1_open::successor_tests::an_inert_optional_round_changes_nothing
 # Two fixed leaves and their join built twice (the honest entry, then the altered cut): about 60 s, 10 GiB.
-lfm::route2_key_build::committed_tests::route2_giant_entry_rederives_and_refuses_an_altered_cut
+lfm::l1_kind_records::committed_tests::route2_giant_entry_rederives_and_refuses_an_altered_cut

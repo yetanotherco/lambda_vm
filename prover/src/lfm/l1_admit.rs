@@ -24,7 +24,7 @@ use stark::multilinear_table::{ArgueShape, argue_plan_packed};
 
 use crate::block_whir::BlockFrame;
 use crate::block_whir::slot_plan::{self, SlotSchedule};
-use crate::lfm::route2_counts::CountedBin;
+use crate::lfm::l1_counts::CountedBin;
 
 /// One table's template: what the per-statement rules read from its AIR at its height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +157,7 @@ impl Desc {
 /// interactions and does not receive (only LOCAL_BYTES receives, and the frame refuses any other
 /// receiver).
 pub(crate) fn kind_facts(
-    kinds: &[crate::lfm::route2_key::KindRecord],
+    kinds: &[crate::lfm::l1_key::KindRecord],
 ) -> HashMap<String, crate::block_whir::KindFacts> {
     kinds
         .iter()
@@ -182,7 +182,7 @@ impl Desc {
         statement: crate::block_whir::BlockStatement<'_>,
         genesis: &[crate::tables::page::PageConfig],
         format: &crate::block_whir::BlockFormat,
-        kinds: &[crate::lfm::route2_key::KindRecord],
+        kinds: &[crate::lfm::l1_key::KindRecord],
         facts: &HashMap<String, crate::block_whir::KindFacts>,
     ) -> Result<(crate::block_whir::KeyedFrame, Self), String> {
         let kf =
@@ -550,7 +550,7 @@ pub(crate) fn admit(
             }
         }
     }
-    let cap_of = crate::lfm::route2_counts::cap_of;
+    let cap_of = crate::lfm::l1_counts::cap_of;
     if enforce.rule4
         && let Some((b, cap)) = bins.iter().find_map(|b| {
             cap_of(b.class)
@@ -665,7 +665,7 @@ pub(crate) mod tests {
         elf: &[u8],
         frame: &BlockFrame,
         format: &BlockFormat,
-        kinds: &[crate::lfm::route2_key::KindRecord],
+        kinds: &[crate::lfm::l1_key::KindRecord],
         facts: &HashMap<String, crate::block_whir::KindFacts>,
     ) -> Vec<String> {
         let program = executor::elf::Elf::load(elf).expect("elf");
@@ -723,7 +723,7 @@ pub(crate) mod tests {
                 crate::lfm::whir_block::words_tests::route2_small_statement(cpus, alone);
             let frame = crate::block_whir::block_frame(st.view(), elf, &opts, &format)
                 .expect("the AIR frame");
-            let kinds = crate::lfm::route2_key_build::kind_records(&frame).expect("kind records");
+            let kinds = crate::lfm::l1_kind_records::kind_records(&frame).expect("kind records");
             let facts = kind_facts(&kinds);
             let diff = keyed_differs(st.view(), elf, &frame, &format, &kinds, &facts);
             assert!(
@@ -744,7 +744,7 @@ pub(crate) mod tests {
         let (elf, st) = crate::lfm::whir_block::words_tests::route2_small_statement(2, false);
         let frame =
             crate::block_whir::block_frame(st.view(), elf, &opts, &format).expect("the AIR frame");
-        let kinds = crate::lfm::route2_key_build::kind_records(&frame).expect("kind records");
+        let kinds = crate::lfm::l1_kind_records::kind_records(&frame).expect("kind records");
         let facts = kind_facts(&kinds);
         let cpu = frame
             .airs

@@ -131,7 +131,7 @@ impl WhirTranscript {
         long_bit: Felt,
         short: usize,
         long: usize,
-        mutation: super::route2_sponge::TwoCaseMutation,
+        mutation: super::l1_sponge::TwoCaseMutation,
     ) {
         assert!(
             short < long && long <= values.len(),
@@ -141,7 +141,7 @@ impl WhirTranscript {
             let one = b.felt_const(crate::tables::types::FE::one());
             let zero_e = b.ext_const(&crate::tables::types::FEE::zero());
             let short_bit =
-                if mutation == super::route2_sponge::TwoCaseMutation::DeadZeroUsesWrongDegree {
+                if mutation == super::l1_sponge::TwoCaseMutation::DeadZeroUsesWrongDegree {
                     long_bit
                 } else {
                     b.sub(one, long_bit)
@@ -547,7 +547,7 @@ impl kc_body::tr::Transcript<LfmBuilder> for WhirTranscript {
             "a state is selected with no half-read word"
         );
         super::transcript_replay::DrawnState {
-            state: super::route2_counts::mux_squeezed_state(b, bit, &old.state, &new.state),
+            state: super::l1_counts::mux_squeezed_state(b, bit, &old.state, &new.state),
             lanes: None,
         }
     }

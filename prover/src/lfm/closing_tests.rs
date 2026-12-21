@@ -171,7 +171,7 @@ fn a_catalog_leg_verifies_its_entry_and_refuses_another() {
 
 #[cfg(not(feature = "blake2b-320"))]
 fn catalog_leg_case(prep: WlfmPrep) {
-    use super::route2_catalog::{Catalog, Entry, leaf_of};
+    use super::l1_catalog::{Catalog, Entry, leaf_of};
     use super::wlfm_leg::{LegCatalog, leg_catalog_arena, leg_entry_of, wlfm_leg_program_catalog};
     let _fast = test_format::set(Some(2));
     let program = super::b3l_wlfm_tests::honest();
@@ -678,7 +678,7 @@ fn f4_the_closing_fork_tag_is_v2() {
 #[cfg(not(feature = "blake2b-320"))]
 fn w_join_composition_publishes_entry_ids_and_refuses_wrong_entries() {
     let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
-    use super::route2_catalog::{Catalog, Entry, leaf_of};
+    use super::l1_catalog::{Catalog, Entry, leaf_of};
     use super::wlfm_leg::{LegCatalog, emit_wlfm_leg_catalog, leg_catalog_arena, leg_entry_of};
     let _fast = test_format::set(Some(2));
     let program = super::b3l_wlfm_tests::honest();
@@ -894,9 +894,9 @@ fn a_w_list_entry_is_held_to_its_shape_and_roots() {
 fn a_tier_chains_last_level_proves_under_the_artifacts_its_verifier_rebuilds() {
     let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::designb_tier::{TierEntry, level1_tier};
+    use super::l1_key::LastShape;
     use super::last_level::ProofCompression;
     use super::levels::{ChainKind, LevelStop, build_level_admitting, tier_last_artifacts};
-    use super::route2_key::LastShape;
     use multilinear::whir_chain::PathForm;
     // Two queries on the level below alone: a last level's counts are its round form's own.
     let fast = test_format::set(Some(2));
@@ -963,9 +963,9 @@ fn a_tier_chains_last_level_proves_under_the_artifacts_its_verifier_rebuilds() {
 #[cfg(not(feature = "blake2b-320"))]
 fn a_rebuild_holds_a_last_level_the_wraps_stop_would_not_take() {
     use super::designb_tier::{OldEntry, TierEntry, level1_tier};
+    use super::l1_key::LastShape;
     use super::last_level::ProofCompression;
     use super::levels::{ChainKind, LevelStop, build_level_admitting, holds_old_last};
-    use super::route2_key::LastShape;
     use super::wlfm::canon_tiers::{Mode, trial};
     let fast = test_format::set(Some(2));
     let last = ProofCompression::Two.last();

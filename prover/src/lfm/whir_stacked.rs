@@ -774,10 +774,10 @@ pub(crate) fn emit_stacked_verify_chains_any(
 }
 
 /// Route 2, B7a (`ZF_R2_LEAF=…-chain`): a variable-shape group's chain verified by the composed
-/// data-shape chain ([`super::route2_open::emit_chain_bounded`]) at its class's envelope
-/// (`cases`: each admitted `h`'s [`super::route2_open::ChainCase`] at the frame's config).
+/// data-shape chain ([`super::l1_open::emit_chain_bounded`]) at its class's envelope
+/// (`cases`: each admitted `h`'s [`super::l1_open::ChainCase`] at the frame's config).
 pub(crate) struct BoundedChain<'a> {
-    pub(crate) cases: Vec<(usize, super::route2_open::ChainCase)>,
+    pub(crate) cases: Vec<(usize, super::l1_open::ChainCase)>,
     /// Both chains run and the bounded one's outgoing state and final value are asserted equal to
     /// the native one's; off: the bounded chain replaces the native one.
     pub(crate) differential: bool,
@@ -791,38 +791,38 @@ pub(crate) struct BoundedChain<'a> {
     pub(crate) row_point: Option<Vec<Ext>>,
     /// The replacing mode's carried stream table (its first `C` cells are the group's column
     /// values); `None` (the differential): a table over the column values is built here.
-    pub(crate) stream: Option<&'a super::route2_open::StreamTable>,
+    pub(crate) stream: Option<&'a super::l1_open::StreamTable>,
     /// Bits of a column ordinal (`2^ord_bits` above the class's column capacity).
     pub(crate) ord_bits: usize,
     /// The tests' program arm (`share-ordinal`); `Honest` otherwise.
-    pub(crate) share: super::route2_open::ShareMutation,
+    pub(crate) share: super::l1_open::ShareMutation,
     /// The chain's dead slots: zero constants in the leaf; hinted junk in the composed test.
-    pub(crate) dead: std::cell::RefCell<super::route2_open::DeadCells>,
+    pub(crate) dead: std::cell::RefCell<super::l1_open::DeadCells>,
     /// Item 3 (review R-ROUTE2-CHAIN H1): the group's opening cells from descriptor v4 (the leaf);
     /// `h` and `t`'s one-hots drive every selector of the chain. `None` (the composed test): the
     /// layout's `(h, t)` as program constants.
-    pub(crate) opening: Option<super::route2_open::OpeningCells>,
+    pub(crate) opening: Option<super::l1_open::OpeningCells>,
     /// Item 3 (b): each member's descriptor cells (member order): B1's presence and unary height
     /// (the SAME cells phase C reads) and the member record's ordinal and pieces. `None` (the
     /// composed test): plan constants.
     pub(crate) member_cells: Option<
         Vec<(
-            super::route2_open::MemberOpenCells,
+            super::l1_open::MemberOpenCells,
             Vec<crate::lfm::builder::Felt>,
         )>,
     >,
-    /// The closing's data-row test fault ([`super::route2_open::DataRowMutation`]); `Honest`
+    /// The closing's data-row test fault ([`super::l1_open::DataRowMutation`]); `Honest`
     /// otherwise.
-    pub(crate) data_row: super::route2_open::DataRowMutation,
+    pub(crate) data_row: super::l1_open::DataRowMutation,
     /// Route 2's front at data shape: the group's commit-time answer SLOTS (its class's `t_cap`
     /// front cells, dead ones held zero by the answer share's `[t > p]` assert); `None` (the
     /// composed test, a Rust-shaped front): the `t` answers padded with constant zeros.
     pub(crate) answer_slots: Option<&'a [Ext]>,
     /// Packer / arena layout (review R-ROUTE2-H1-CLOSING M2): the replacing mode's chain wires,
-    /// hinted at the class envelope's fixed offsets ([`super::route2_open::hint_envelope`]; taken
-    /// once). `None`: placed from the native chain's wires ([`super::route2_open::ChainWiresOwned::from_native_with`]:
+    /// hinted at the class envelope's fixed offsets ([`super::l1_open::hint_envelope`]; taken
+    /// once). `None`: placed from the native chain's wires ([`super::l1_open::ChainWiresOwned::from_native_with`]:
     /// the differential and the composed test's native-hint modes).
-    pub(crate) wires: std::cell::RefCell<Option<super::route2_open::ChainWiresOwned>>,
+    pub(crate) wires: std::cell::RefCell<Option<super::l1_open::ChainWiresOwned>>,
 }
 
 /// What [`emit_bounded_run`] hands the differential.
@@ -838,13 +838,13 @@ struct BoundedRunOut {
 }
 
 /// Route 2, B7a (`-chain`): one variable-shape run's opening at data shape, closed. Round 0's
-/// claim from the members' claim halves ([`super::route2_open::emit_member_claim`]: each member's
+/// claim from the members' claim halves ([`super::l1_open::emit_member_claim`]: each member's
 /// columns read from the group's ONE stream table at its ordinal) and the answers' share
-/// ([`super::route2_open::emit_answer_share`], which draws `γ′`); the composed chain
-/// ([`super::route2_open::emit_chain_bounded`]); the layout weight at the chain's data point from
-/// the members' weight halves ([`super::route2_open::emit_member_weight`]) over an
-/// [`super::route2_open::AtTable`] of that point (left-padded to the opening stack cap), the
-/// answers' `eq(z, data)` and round 0's `e_p` ([`super::route2_open::emit_opening_closing`]); the
+/// ([`super::l1_open::emit_answer_share`], which draws `γ′`); the composed chain
+/// ([`super::l1_open::emit_chain_bounded`]); the layout weight at the chain's data point from
+/// the members' weight halves ([`super::l1_open::emit_member_weight`]) over an
+/// [`super::l1_open::AtTable`] of that point (left-padded to the opening stack cap), the
+/// answers' `eq(z, data)` and round 0's `e_p` ([`super::l1_open::emit_opening_closing`]); the
 /// chain's final check. The member cells (presence, ordinal, pieces, unary height) are plan
 /// constants here (per block); the tuple program reads them from the descriptor.
 #[allow(clippy::too_many_arguments)]
@@ -863,7 +863,7 @@ fn emit_bounded_run(
     bc: &BoundedChain<'_>,
 ) -> BoundedRunOut {
     let _cs = super::builder::census_hook::Scope::new("emit_bounded_run");
-    use super::route2_open as r2;
+    use super::l1_open as r2;
     use crate::tables::types::FE;
     let run_shape = if run.len() > 1 {
         shape.run(run.len())
@@ -926,7 +926,7 @@ fn emit_bounded_run(
     // The group's row point: every member's point is its first `n` coordinates (phase C reads a
     // table at `r[..n_T]`); zeros past it up to the height cap (read only under a zero unary cell).
     let np = r2::R0_MAX_POLYS;
-    let cap = super::route2_descriptor::HEIGHT_CAP;
+    let cap = super::l1_descriptor::HEIGHT_CAP;
     let nstack_max = r2::OPENING_STACK_CAP;
     // Heights 0..=27: a one-row member (height 0) is real (P groups). (`LoOneNoFloor`: the
     // review's wrong-fix mutant, test only.)

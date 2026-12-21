@@ -2173,7 +2173,7 @@ pub(in crate::block_whir) fn prove_local(
     // else each group's place.
     let block_labels = || -> Result<Vec<usize>, _> {
         if crate::block_whir::ROUTE2_SLOT_GROUPS {
-            crate::block_whir::slot_plan::route2_admit(&frame, format).map_err(|e| invalid(&e))
+            crate::block_whir::slot_plan::l1_admit(&frame, format).map_err(|e| invalid(&e))
         } else {
             Ok((0..plan.owners.len()).collect())
         }

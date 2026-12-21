@@ -689,7 +689,7 @@ fn cover_in(
     use super::wlfm::canon_tiers::{self as ct, Mode};
     let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts)?;
     let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
-    let tier = super::route2_key::LastShape {
+    let tier = super::l1_key::LastShape {
         lfm_chunks: lfm.iter().map(|c| v(c)).collect(),
         b3l: [
             v(&b3l.rounds),
@@ -4611,7 +4611,7 @@ fn tier_evaluated_last(
 /// stated shape `s` and closing roots `roots` under this verifier's own levers at the levels' rate
 /// (the level's identity recomputed from them; the caller holds it to the one it was told).
 pub(crate) fn tier_closing_artifacts(
-    s: &super::route2_key::LastShape,
+    s: &super::l1_key::LastShape,
     roots: Vec<multilinear::whir_commit::Commitment>,
     last_level: LastLevel,
     index: usize,
@@ -5354,7 +5354,7 @@ pub(crate) fn tier_entry_of_shape(
 /// level enters no level above it under change U.
 pub(crate) fn stated_level(
     plan: &WhirBlockPlan,
-    l1: &super::route2_key::LastShape,
+    l1: &super::l1_key::LastShape,
     at: (LevelStop, usize),
     last: LastLevel,
 ) -> Result<WlfmBuild, String> {
@@ -5512,7 +5512,7 @@ pub(crate) fn holds_old_last(
         .iter()
         .flat_map(|s| s.roots.iter().copied())
         .collect();
-    if super::route2_key::LastShape::of(&a) != old.last
+    if super::l1_key::LastShape::of(&a) != old.last
         || roots != old.last_roots
         || a.program_id != old.last_id()?
     {
@@ -5589,7 +5589,7 @@ pub(crate) fn tier_chain_from(
                         l1,
                         levels: u8::try_from(index).map_err(|_| "levels")?,
                         upper_ids,
-                        last: super::route2_key::LastShape {
+                        last: super::l1_key::LastShape {
                             lfm_chunks: Vec::new(),
                             b3l: Default::default(),
                             rounds: None,
@@ -5613,7 +5613,7 @@ pub(crate) fn tier_chain_from(
                 l1,
                 levels: u8::try_from(index).map_err(|_| "levels")?,
                 upper_ids,
-                last: super::route2_key::LastShape::of(&stated),
+                last: super::l1_key::LastShape::of(&stated),
                 last_roots: stated
                     .stacks
                     .iter()
