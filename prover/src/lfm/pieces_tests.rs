@@ -1817,11 +1817,6 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("kc_adapter.rs", "ext_const_use", ".next_addr()", 1),
         ("kc_adapter.rs", "felt_const_use", ".next_addr()", 1),
         // Route 2, marks only (part ends, stage marks, a fault probe's address range): no emission reads them.
-        ("l1_ladder_bin.rs", "charge", ".instrs()", 2),
-        ("l1_ladder_bin.rs", "emit_tuple_bin_gated", ".instrs()", 1),
-        ("l1_phase_c.rs", "emit_rank_binding", ".next_addr()", 1),
-        // Takes no builder: it reads the finished rows of one it made, to place the hints.
-        ("l1_open.rs", "envelope_layout", ".instrs()", 1),
         // The walk's drivers (held below).
         ("sched2.rs", "kc_decoded_run", ".next_addr()", 2),
         ("sched2.rs", "kc_decoded_run", ".seal()", 1),
@@ -1854,8 +1849,6 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("whir_block.rs", "count_parts_chunked", ".next_addr()", 3),
         ("whir_block.rs", "count_parts_chunked", ".read_counts()", 3),
         ("whir_block.rs", "emit_front_alone", ".seal()", 1),
-        // The rows the carried entry took, reported, never emitted.
-        ("whir_block.rs", "emit_leaf_group_inner", ".emitted()", 2),
         ("whir_block.rs", "emit_leaf_over", ".instrs()", 3),
         ("whir_block.rs", "emit_leaf_tail", ".instrs()", 1),
         ("whir_block.rs", "emit_part_alone", ".next_addr()", 1),
