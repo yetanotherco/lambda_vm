@@ -95,8 +95,8 @@ fn take_split(r: &mut Reader<'_>) -> Result<crate::block_whir::slot_plan::Split,
 /// fixed: it proves on today's chain. Costs completeness of route 2 only, never soundness.
 pub(crate) const FIXED_STATEMENT_CAP: usize = 2_048;
 
-/// [`FIXED_STATEMENT_CAP`]'s check: ONE function for the fixed route's admission (the verifier and
-/// the key build, `route2_fixed::FixedRouteKey::fixed_route`) and the fixed file's writer.
+/// [`FIXED_STATEMENT_CAP`]'s check, for the fixed file's writer (the fixed route's admission that
+/// also called it is removed).
 pub(crate) fn fixed_statement_capped(s: &OwnedBlockStatement) -> Result<(), String> {
     let n = statement_bytes(s)?.len();
     if n > FIXED_STATEMENT_CAP {

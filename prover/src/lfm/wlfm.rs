@@ -488,8 +488,7 @@ fn chip_cut(chip: Option<usize>, cut: u32, cuts: &ChipCuts) -> u32 {
 }
 
 // The narrow-chips knob is a prover's choice read from the environment, so it
-// lives outside the format's functions, which read no environment
-// (`the_wlfm_format_reads_no_environment`). This module does read prover-side
+// lives outside the format's functions, which read no environment. This module does read prover-side
 // scheduling knobs (`narrow_store` and the others near the end of the file).
 pub use super::wlfm_knobs::{
     CHIP_RECORDS_ENV, LEAN_BESIDE_ENV, NARROW_CHIPS_ENV, chip_records, lean_beside, narrow_chips,
@@ -1933,8 +1932,7 @@ fn commit_under(
             .map(WlfmPrepared::held)
             .collect());
     }
-    // ⛔ THE CARD, as `program_census::build_artifacts_counted` holds it for a
-    // STARK build: the prepared commits run on the device, so concurrent
+    // ⛔ THE CARD: the prepared commits run on the device, so concurrent
     // siblings serialize them. Inert unless a driver armed it. Taken once,
     // here, for every stack's commit.
     let _card = super::device_permit::hold_labeled("build_artifacts");
@@ -4823,7 +4821,7 @@ struct SplitStamps {
     phase_a: f64,
     phase_b: f64,
     groups: Vec<multilinear_block::GroupStamps>,
-    /// The observer saw an assembled proof the check refused ([`SplitProved`]).
+    /// The observer saw an assembled proof the check refused (set in [`prove_split`]).
     restream: bool,
 }
 

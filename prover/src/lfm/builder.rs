@@ -2227,7 +2227,7 @@ pub(crate) mod census_hook {
         pub(crate) static CAPTURE: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
         /// The value the commit label's / the fork index's absorbed bytes take instead of the
         /// plan's, to locate each literal's bytes at release (tests, and the K / C bundle's
-        /// generation, `kc_bundle::collect_record`; set by code only, never by a proof or env).
+        /// generation, `sched2::kc_collect_record`; set by code only, never by a proof or env).
         pub(crate) static OVR_LABEL: Cell<Option<u64>> = const { Cell::new(None) };
         pub(crate) static OVR_FORK: Cell<Option<u64>> = const { Cell::new(None) };
         /// While set, the K / C decoded arm's buses (the group's own and its class buses) take

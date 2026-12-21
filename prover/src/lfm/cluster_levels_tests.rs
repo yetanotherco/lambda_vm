@@ -614,7 +614,7 @@ fn refused_binding(layout: &BlockLayout, words: &[Vec<LfmWord>], check: &str) {
     );
 }
 
-/// A 0x85 file's header at [`PROFILE`] and `map`'s bytes as given (no
+/// A range file's header at [`PROFILE`] and `map`'s bytes as given (no
 /// check), then `rest` (its point sets and its final body).
 fn headers(map: &[u8], rest: &[u8]) -> Vec<u8> {
     use crate::lfm::wire::{Out, Wire};
@@ -632,7 +632,7 @@ fn headers(map: &[u8], rest: &[u8]) -> Vec<u8> {
     file
 }
 
-/// A 0x85 file's leaf map, its point sets and its final body.
+/// A range file's leaf map, its point sets and its final body.
 fn range_parts(file: &[u8], groups: usize) -> (LeafMap, LeafPoints, Vec<u8>) {
     let body = compression_file_parts(file, PROFILE, CLUSTER_COMPRESSION_FILE_VERSION).unwrap();
     let mut reader = Reader::new(body);
@@ -643,7 +643,7 @@ fn range_parts(file: &[u8], groups: usize) -> (LeafMap, LeafPoints, Vec<u8>) {
     (map, points, wire.to_vec())
 }
 
-/// The 0x85 file of `map`'s bytes, `points` and the final body `body`.
+/// The range file of `map`'s bytes, `points` and the final body `body`.
 fn range_file(map: &[u8], points: &LeafPoints, body: &[u8]) -> Result<Vec<u8>, String> {
     let mut file = headers(map, &[]);
     put_group_point_sets(&mut file, points)?;
@@ -715,9 +715,9 @@ fn a_leaf_map_that_returns_to_an_earlier_leaf_is_refused() {
     assert!(LeafMap::from_owners(&[0, 0, 1], 2).is_ok());
 }
 
-/// The 0x85 reader refuses, before any program is derived, a map that
+/// The range reader refuses, before any program is derived, a map that
 /// returns to an earlier leaf, a map of another length than the statement's
-/// groups, and an empty map (a block of one range ships a version-9 file);
+/// groups, and an empty map (a block of one range ships a one-card file);
 /// and the coordinator's own check refuses a file under any other map than
 /// its own, before deriving.
 fn the_range_reader_refuses_a_bad_map_before_any_derivation() {
@@ -1152,7 +1152,7 @@ fn a_group_proved_in_two_leaves_is_refused_at_the_public_entry() {
     refuse_coverage(true);
 }
 
-/// The two-leaf fixture's 0x85 file at [`PROFILE`] and its join's proof.
+/// The two-leaf fixture's range file at [`PROFILE`] and its join's proof.
 fn join_proved() -> &'static (Vec<u8>, WlfmProof) {
     static JOIN: OnceLock<(Vec<u8>, WlfmProof)> = OnceLock::new();
     JOIN.get_or_init(|| {
@@ -2457,7 +2457,7 @@ fn a_wrong_key_in_the_second_ecrec_table_is_refused() {
 /// ★ The control of the forged-ECREC refusals on the range levels: test_ecrec
 /// cut at [`ECREC_CUTS`] (an ECREC call in each range) proves through the
 /// range levels, untampered: both leaves execute over its base, the file is
-/// two leaves' (a 0x85 file of a two-leaf map), and the public verifier
+/// two leaves' (a range file of a two-leaf map), and the public verifier
 /// accepts it.
 #[test]
 #[ignore = "GPU tier: the range levels of test_ecrec"]
@@ -2739,7 +2739,7 @@ fn two_leaf_program_ids_are_pinned() {
         ]
     );
     // The shipped join: the default profile's stop and last level, as the
-    // 0x85 file's verifier derives it.
+    // range file's verifier derives it.
     let join = join_level(
         &children,
         &f.plan.child_layout(),
@@ -2791,7 +2791,7 @@ fn two_leaf_program_ids_are_pinned() {
 /// block's one SHA256_K in its last global group). For each cut, in order:
 /// the archived statement (its call-table list included), and the two
 /// leaves' and the join's program ids (the join at the pinned last level),
-/// once the two-leaf 0x85 range file of the cut verifies.
+/// once the two-leaf range file of the cut verifies.
 #[test]
 fn calls_blocks_statements_programs_and_files_are_pinned() {
     if deterministic_pin_process(
@@ -3187,7 +3187,7 @@ fn a_malformed_file_is_an_error_at_the_cluster_entry() {
 /// Range mode has no one-leaf file: the first range always owns its cycles'
 /// groups and the last range the finishing tables', so even a first range
 /// that runs every cycle ships two leaves. One active owner would ship a
-/// version-9 file.
+/// one-card file.
 #[test]
 fn a_range_that_runs_every_cycle_still_ships_two_leaves() {
     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
@@ -3566,14 +3566,14 @@ fn the_join_build_cost_of_every_admitted_worker_shape() {
     }
 }
 
-/// A shipped file's leaf map: a 0x85 file's, none for a version-9 file (a
+/// A shipped file's leaf map: a range file's, none for a one-card file (a
 /// block that ended as one range).
 fn shipped_map(file: &[u8], groups: usize) -> Option<LeafMap> {
     (file.get(4) == Some(&CLUSTER_COMPRESSION_FILE_VERSION)).then(|| range_parts(file, groups).0)
 }
 
-/// The public verifier of a shipped file at [`PROFILE`]: a 0x85 file's, or
-/// a version-9 file's.
+/// The public verifier of a shipped file at [`PROFILE`]: a range file's, or
+/// a one-card file's.
 fn verify_shipped(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> Result<(), String> {
     match shipped_map(file, statement.groups.len()) {
         Some(_) => verify_file(elf, statement, file),
@@ -4423,7 +4423,7 @@ mod tcp {
     /// ★ A halt in the first window: under windows of 256 cycles the block's
     /// one window is the coordinator's (the last range owns the halting
     /// window), the worker's range owns none, and the block ends as one range:
-    /// the coordinator proves it alone and ships a version-9 file (no map). With the
+    /// the coordinator proves it alone and ships a one-card file (no map). With the
     /// empty-middle-range tests it covers the two facts the owner labels'
     /// first-use check (`range::Job::owner_leaf`) leaves to the executor: a
     /// worker never records the halting window (its range stops before it),

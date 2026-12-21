@@ -990,7 +990,7 @@ struct LeafProofReply {
     proof: WlfmProof,
 }
 
-/// A piece of the join's leg arena over a worker's leaf ([`LEAF_PIECES`]):
+/// A piece of the join's leg arena over a worker's leaf:
 /// its index (the front 0, group `g` at `g + 1`) and its words, each lane
 /// canonical.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -2548,7 +2548,7 @@ type WJoined = (
     cluster_levels::JoinLevel,
 );
 
-/// PoC, design W ([`cluster_levels::w_poc`]): the leaves' children as the early join takes them,
+/// Design W ([`cluster_levels::w_on`]): the leaves' children as the early join takes them,
 /// then each leaf's wrap, the join over the wraps and the level above it
 /// ([`cluster_levels::w_prove`]).
 #[allow(clippy::too_many_arguments)]

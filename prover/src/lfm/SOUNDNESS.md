@@ -224,7 +224,8 @@ false under `blake2b-256` and `blake2b-320`):
 Every builder of a level under the lever reserves the sink (the leaf, and
 without a release key the legs in `wlfm_leg.rs` and the cluster join). Off on
 the fixed chain (its leaf reserves no sink; `fold_in_pieces` refuses the lever
-with a fixed-chain plan), the giant leaf (`FixedClosingHost`) and the unbound
+with a fixed-chain plan), the fixed kinds (`FixedClosing`, `FixedClosingHost`, kept for
+refusals and tests) and the unbound
 chain.
 
 **The free-column mask.** The verifier takes the free columns from its own

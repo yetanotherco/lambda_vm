@@ -4,11 +4,11 @@
 //! `cli prove --topology` publishes each run's proof file at OUTPUT first and
 //! checks it right after, including when a range join uses early leaf
 //! artifacts. Neither OUTPUT nor its marker carries trust. A run publishes a
-//! 0x85 range file (a version-9 file when the block ends as one range); a
+//! range file (a one-card file when the block ends as one range); a
 //! consumer compares its statement with the one it expects (program, input,
 //! outputs) and verifies it with
 //! `BlockLevelsFile::verify_range_compression_ethrex` (or
-//! `verify_compression_ethrex` for a version-9 file), which checks the ethrex
+//! `verify_compression_ethrex` for a one-card file), which checks the ethrex
 //! output's chain configuration hash before the proof.
 //! `cli verify FILE ELF --statement STATEMENT` ([`verify`]) checks a published
 //! file and the statement the consumer expects on the command line: the proof
@@ -502,13 +502,13 @@ fn chain_config_report(public_output: &[u8]) -> (&'static str, String) {
 }
 
 /// `cli verify FILE ELF --statement STATEMENT`: FILE a published block proof
-/// (`LVBLOCK3`: a 0x85 range file, or a version-9 file), STATEMENT the
+/// (`LVBLOCK3`: a range file, or a one-card file), STATEMENT the
 /// statement the caller expects as an archived `OwnedBlockStatement`, or `-`
 /// for the statement published with FILE, whose public output the caller
 /// then compares with what it expects (printed on acceptance). Any other
 /// FILE is refused before anything is derived, and so is a FILE published
 /// for another statement; then the public verifier alone decides: a 0x85
-/// file by `verify_range_compression`, a version-9 file by
+/// file by `verify_range_compression`, a one-card file by
 /// `verify_blake3_block_compression`, each under the profile its header
 /// names. Both check the proof only, for any guest: an ethrex block's
 /// consumer compares the chain configuration the accept line reports
@@ -1512,7 +1512,7 @@ mod tests {
             compare_runs(&[2], Refusal::None);
         }
 
-        /// Where a published 0x85 file keeps its parts: the leaf map's first
+        /// Where a published range file keeps its parts: the leaf map's first
         /// byte (after the `LVBLOCK3` header, the statement, the last-level
         /// header and the map's one-byte length), and the final body's
         /// middle byte.
@@ -1525,7 +1525,7 @@ mod tests {
             )
         }
 
-        /// ★ `cli verify FILE ELF --statement STATEMENT`: the 0x85 range file
+        /// ★ `cli verify FILE ELF --statement STATEMENT`: the range file
         /// of two leaves the one-process range prover publishes is accepted,
         /// under the statement given and under `-` (the statement published
         /// with it); one byte flipped in its leaf map or in its final proof is

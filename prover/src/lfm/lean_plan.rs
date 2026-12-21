@@ -812,7 +812,7 @@ pub struct LeanPrepared {
 /// The prepared stacks of `statement` (DECODE and the dense genesis pages, as
 /// `block_whir::prepared_table_list` and `group_prepared` find them), from the keyed frame and the
 /// table's ELF facts: the routing reads each page's nonzero count from the ELF's pages by base
-/// (route 2's `route2_fixed` reading), never a page's bytes per statement.
+/// (as route 2's removed fixed key read it), never a page's bytes per statement.
 fn lean_prepared(
     table: &ShapeTable,
     frame: &KeyedFrame,

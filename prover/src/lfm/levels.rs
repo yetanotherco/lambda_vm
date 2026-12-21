@@ -731,11 +731,10 @@ pub(crate) fn fixed_depth3_fits(last: &WlfmArtifacts) -> Result<bool, String> {
 /// cards, the levels' two-card split or the cluster's levels, which bind today's chain). Refused by
 /// name when either card mode is on.
 ///
-/// The one environment read left on the fixed verifier's load (final reviews M3 / M2, kept on
-/// purpose): in a cuda build the two card modes come from the card words
+/// The one environment read on a fixed-kind build: in a cuda build the two card modes come from the card words
 /// (`multilinear::gpu::has_indexed_cards`, `levels_split_acts`); a set word can only make the load
-/// refuse by this name, never change the derived chain. A cuda-less build (the published verifier)
-/// answers both with constants.
+/// refuse by this name, never change the derived chain. A cuda-less build answers both with
+/// constants.
 pub(crate) fn fixed_on_one_card(
     kind: ChainKind,
     indexed_cards: bool,
@@ -4080,7 +4079,7 @@ pub(crate) fn prove_levels(
 /// The last-level format of the CLI's BLAKE3 block proof.
 pub const DEFAULT_BLOCK_LAST: LastLevel = LastLevel::pinned();
 
-/// Verify a version-9 file under the profile named by its header.
+/// Verify a one-card file under the profile named by its header.
 ///
 /// Proof only: no chain configuration policy is applied. For the ethrex
 /// guest, [`super::levels_file::BlockLevelsFile::verify_compression_ethrex`]
@@ -6836,7 +6835,7 @@ pub struct LevelBuild {
 /// A block proved to its last level.
 pub struct LevelsRun<B = crate::block_whir::BlockWhirProof> {
     /// The base proof (no local argues under a format without local lookups); a pair
-    /// coordinator's run holds the merged statement instead ([`prove_pair_fixed_levels`]).
+    /// coordinator's run holds the merged statement instead.
     pub base_proof: B,
     pub base_stamps: crate::block_whir::BlockStamps,
     pub plan: WhirBlockPlan,
@@ -8433,9 +8432,8 @@ fn short_hex(id: &[u8]) -> String {
 
 /// Route 2's fixed file of a fixed chain's levels (`levels`, `proofs`: every level closing but
 /// the last) over `statement`: the published header and statement, the fixed last-level header
-/// with no digested points, the tight last proof; read back before it is handed on. The
-/// one-machine run ([`super::pinned_poc::pinned_poc_report`]) and a pair's coordinator (over the
-/// merged statement, [`prove_levels_with_base`]) both write it here.
+/// with no digested points, the tight last proof; read back before it is handed on. The fixed
+/// chain's runners that wrote it are removed and nothing calls it now.
 pub fn fixed_file_of(
     plan: &WhirBlockPlan,
     statement: &crate::block_whir::OwnedBlockStatement,

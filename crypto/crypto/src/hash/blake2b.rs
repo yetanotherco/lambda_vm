@@ -88,7 +88,7 @@ impl FixedOutputReset for Blake2b320Sponge {
 // =========================================================================
 //
 // The `blake2` crate keeps its state private, so a transcript's state after a
-// prefix (the fixed verifier's FRONT: the sponge after the statement) cannot be
+// prefix (route 2's front: the sponge after the statement) cannot be
 // read off it or resumed from. [`Blake2bChain`] is the same sequential RFC 7693
 // hash written out, with its state as a [`B2Midstate`]: the chaining value, the
 // bytes compressed so far, and the pending block. Like the crate it keeps a full

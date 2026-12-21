@@ -708,8 +708,8 @@ pub(crate) fn r2_governs_in(
     }
 }
 
-/// Governance rules 0-2 (the format is route 2's, local lookups, the output pin): ONE function for
-/// the deriver's governance and route 2's fixed-key verifier (`route2_fixed::fixed_route`).
+/// Governance rules 0-2 (the format is route 2's, local lookups, the output pin), for the deriver's
+/// governance (route 2's fixed-key verifier, which also called it, is removed).
 /// `rule1` / `rule2`: tests' mutants leave one out (production passes `true`).
 pub(crate) fn r2_rules_0_to_2(
     format: &BlockFormat,

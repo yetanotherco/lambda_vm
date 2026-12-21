@@ -48,7 +48,7 @@ blake2b-320 = ["prover/blake2b-320"]
 ext4 = ["prover/ext4"]
 # PoC: WHIR queries for a 160-bit target.
 security-160 = ["prover/security-160"]
-# PoC: route 2's fixed chain under the 160-bit suite.
+# PoC: route 2's slot groups under the 160-bit suite (`blake2b-320`).
 route2-160 = ["prover/route2-160"]
 jemalloc-stats = []
 instruments = ["prover/instruments", "stark/instruments"]

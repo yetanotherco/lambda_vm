@@ -286,7 +286,7 @@ pub(crate) fn bus_id_use(s: &Shape, pool: &dyn Fn(&[u64; 4]) -> Option<u64>) -> 
     pool(&key).map_or(ConstUse::Fresh, ConstUse::Release)
 }
 
-/// Where an affine literal source sits in a group's shapes ([`AffineLane`] form): the shape set
+/// Where an affine literal source sits in a group's shapes (the form [`affine_lanes`] gives): the shape set
 /// (0 the group's own buses, 1 its global class, 2 its local class), the table (its position in
 /// the group, or among the class members), the interaction, the component (0 the numerator,
 /// `1 + e` element `e`) and the part (`j < terms` the `j`-th coefficient, `terms` the constant).

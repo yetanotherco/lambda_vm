@@ -22,8 +22,8 @@ blake2b-256 = ["stark/blake2b-256", "multilinear/blake2b-256", "crypto/blake2b-2
 blake2b-320 = ["stark/blake2b-320", "multilinear/blake2b-320", "crypto/blake2b-320"]
 # PoC: derive every WHIR chain's queries for a 160-bit target.
 security-160 = []
-# PoC: route 2's fixed chain under the 160-bit suite (slot groups, governance and the fixed leaf
-# with `blake2b-320`). Off: a 160-bit build refuses route 2 by name.
+# PoC: route 2's slot groups and governance under the 160-bit suite (with `blake2b-320`). Off: a
+# 160-bit build keeps its own grouping and no statement is route 2's.
 route2-160 = ["blake2b-320"]
 # PoC: the challenge field is the quartic Goldilocks extension Fp[v]/(v^4 - 7)
 # (`Degree4GoldilocksExtensionField`) instead of the cubic. Base WHIR proof on

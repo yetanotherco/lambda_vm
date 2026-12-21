@@ -230,8 +230,8 @@ pub(crate) fn chain_code() -> [u8; 32] {
 /// and W-LFM knobs `LAMBDA_VM_LEVELS_*` / `LAMBDA_VM_WLFM_*`, the PoC words `ZF_R2_*` / `ZF_POC_*`,
 /// and `DEFAULT_BLOCK_CHILD`). The stamp cannot fold the environment: with any of them set, the
 /// keyed load is not taken (the derivation compares every field instead) and no key is built.
-/// `LAMBDA_VM_COMPRESSION` is not one: the fixed verifier's profile is its flag or the entry's,
-/// never the environment (route2_fixed `fixed_entry_compression`).
+/// `LAMBDA_VM_COMPRESSION` is not one: an entry's profile is its flag or the entry's, never the
+/// environment.
 pub(crate) const CHAIN_ENV_PREFIXES: &[&str] = &[
     "LAMBDA_VM_ZF_",
     "LAMBDA_VM_LAST_LEVEL_",

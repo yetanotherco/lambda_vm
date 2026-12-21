@@ -21,7 +21,7 @@ use crate::tables::{decode, page::PageConfig, page_w, trace_builder::Traces};
 /// Version 1: entries only. Version 2 adds the inputs index
 /// ([`VerifierKey::inputs`]). Version 3 adds, after the ELF digest, the digest
 /// of the design B release macros the key pins ([`VerifierKey::designb_macros`]);
-/// it is written only for a key that pins them. All three are read.
+/// it is written only for a key that pins them. Every version, 1 to 7, is read.
 const MAGIC_V1: &[u8; 8] = b"LVKEY\0\0\x01";
 const MAGIC: &[u8; 8] = b"LVKEY\0\0\x02";
 const MAGIC_V3: &[u8; 8] = b"LVKEY\0\0\x03";

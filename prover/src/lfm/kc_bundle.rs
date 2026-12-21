@@ -128,7 +128,7 @@ pub(crate) struct Derived {
 }
 
 /// A K / C key's record (section (c)): what this build's K / C body emits for any group of that
-/// key, made at release ([`collect_record`]).
+/// key, made at release ([`KcRecord::derive`], gathered by [`collect_finish`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KcRecord {
     /// The structural stream digest (`DBSTREAM02`), the address count and the bus outputs (own
