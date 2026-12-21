@@ -22,8 +22,8 @@
 //! (mutual correlated agreement up to the Johnson radius), whose bound is
 //! proven in [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked in
 //! [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the default published
-//! block proof gives about 123 bits. BLAKE3's 256-bit output caps the claim at
-//! 128 bits.
+//! block proof gives about 123 bits (general format, not recounted for this
+//! release). BLAKE3's 256-bit output caps the claim at 128 bits.
 //!
 //! # What the test posture changes
 //!
