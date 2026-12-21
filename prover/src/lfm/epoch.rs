@@ -132,6 +132,7 @@ impl RootCells {
 /// Skipping the check would not merely be untidy: the nonce is absorbed, so
 /// the query indices depend on it, and an unchecked nonce is a free re-roll of
 /// every query index at zero cost.
+#[cfg(test)]
 pub(super) fn emit_grinding_check(
     b: &mut LfmBuilder,
     // The transcript state: two words.

@@ -52,6 +52,7 @@ pub(crate) mod l1_key;
 pub(crate) mod l1_kind_records;
 #[cfg(test)]
 pub(crate) mod l1_ladder_bin;
+#[cfg(test)]
 pub(crate) mod l1_open;
 #[cfg(test)]
 pub(crate) mod l1_phase_c;
@@ -59,6 +60,7 @@ pub(crate) mod l1_phase_c;
 pub(crate) mod l1_release;
 #[cfg(test)]
 pub(crate) mod l1_routing;
+#[cfg(test)]
 pub(crate) mod l1_sponge;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
@@ -71,6 +73,7 @@ pub mod levels;
 #[cfg(feature = "parallel")]
 pub mod levels_file;
 /// The batched argue as a machine leg (D-BATCH B-4a).
+#[cfg(test)]
 pub mod mask;
 pub mod merkle_cap;
 pub mod per_table_aggregator;
@@ -88,6 +91,7 @@ mod pieces_tests;
 pub mod placement;
 pub mod preprocessed;
 pub mod program_budget;
+#[cfg(test)]
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
@@ -105,6 +109,7 @@ mod kc_gates_tests;
 pub mod kc_release;
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) mod kc_shape;
+#[cfg(test)]
 pub(crate) mod l1_b2_tails;
 pub mod statement;
 pub mod trace;

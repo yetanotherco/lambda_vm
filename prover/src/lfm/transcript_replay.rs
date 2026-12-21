@@ -11,7 +11,9 @@
 //! The program fixes candidate consumption. If all candidates for a coordinate miss, the host
 //! redraws and the machine has no witness.
 
-use crate::tables::types::{EXT_DEGREE, FE};
+use crate::tables::types::EXT_DEGREE;
+#[cfg(test)]
+use crate::tables::types::FE;
 
 use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
 use super::edsl::{self, WrapHash};
@@ -50,7 +52,8 @@ enum Append {
     /// little-endian: every producer appends whole halves.
     Bytes { halves: Vec<Felt> },
     /// Route 2, B2c: halves absorbed only where `present` (a boolean cell) is one. A segment that
-    /// holds one is hashed by [`super::l1_sponge::CursorSponge`].
+    /// holds one is hashed by [`super::l1_sponge::CursorSponge`]. Built by test code only.
+    #[cfg_attr(not(test), allow(dead_code))]
     Cond { halves: Vec<Felt>, present: Felt },
 }
 
@@ -171,6 +174,7 @@ pub(crate) fn half_read_word(out_pos: usize) -> Option<usize> {
 /// which the first `len` bytes are absorbed, `len` a cell equal to one of `reachable`. It ends the
 /// segment: nothing is appended after it before the squeeze or state read that hashes it.
 #[derive(Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
 struct BoundedTail {
     halves: Vec<Felt>,
     len: TailLen,
@@ -178,12 +182,13 @@ struct BoundedTail {
 
 /// How a bounded tail's live length is given.
 #[derive(Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
 enum TailLen {
     /// A cell, one of `reachable` (B2a's one-hot, capped chain, selected final, zero tail).
     Cell { len: Felt, reachable: Vec<usize> },
     /// One of two byte counts by a boolean cell the caller binds (`long_len` iff `long = 1`):
     /// [`super::l1_sponge::two_case_hash_inner`].
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     TwoCase {
         long: Felt,
         short_len: usize,
@@ -369,7 +374,8 @@ impl TranscriptReplay {
     /// the segment: the next squeeze or state read hashes the fixed bytes before it followed by
     /// exactly `L` live bytes ([`super::l1_sponge::bounded_hash_inner`]), refusing a length
     /// outside the set and a nonzero byte of the final block past `L`. The cell `len` must be bound
-    /// by the caller.
+    /// by the caller. Test only (route 2's leaf left the shipped build).
+    #[cfg(test)]
     pub fn append_bounded_halves(&mut self, halves: &[Felt], len: Felt, reachable: &[usize]) {
         self.assert_no_bounded_tail();
         self.assert_appendable();
@@ -439,6 +445,7 @@ impl TranscriptReplay {
     /// every piece before and after stays in its own cells, so a consumer reads what the sponge
     /// hashed. Fixed appends around it must keep the segment on whole halves. The caller binds
     /// `present` (the descriptor's presence cell).
+    #[cfg(test)]
     pub fn append_halves_if(&mut self, present: Felt, halves: &[Felt]) {
         self.assert_no_bounded_tail();
         self.assert_appendable();
@@ -458,7 +465,32 @@ impl TranscriptReplay {
             .any(|a| matches!(a, Append::Cond { .. }))
     }
 
-    #[cfg(not(feature = "blake2b-320"))]
+    /// Outside tests no segment holds a conditional piece or a bounded tail (their appends are
+    /// test code), so the runtime-cursor and bounded-tail sponges are test code too.
+    #[cfg(all(not(test), not(feature = "blake2b-320")))]
+    fn cursor_hash(&self, _: &mut LfmBuilder, _: bool) -> (edsl::WrapDigest, Option<[Cell; 2]>) {
+        unreachable!("a conditional piece is appended by test code only")
+    }
+
+    /// [`Self::cursor_hash`]'s note.
+    #[cfg(not(test))]
+    #[allow(clippy::type_complexity)]
+    fn tail_hash(
+        &self,
+        _: &mut LfmBuilder,
+        _: &BoundedTail,
+        _: bool,
+    ) -> (edsl::WrapDigest, Option<[Cell; DIGEST_WORDS]>, Option<Cell>) {
+        unreachable!("a bounded tail is appended by test code only")
+    }
+
+    /// [`Self::cursor_hash`]'s note.
+    #[cfg(all(not(test), feature = "blake2b-320"))]
+    fn b2_segment(&self, _: &mut LfmBuilder, _: bool) -> super::builder::B2Out {
+        unreachable!("a conditional piece is appended by test code only")
+    }
+
+    #[cfg(all(test, not(feature = "blake2b-320")))]
     /// The pending segment through the runtime-cursor sponge: fixed runs packed as today (each a
     /// whole number of halves), conditional pieces absorbed where present.
     fn cursor_hash(
@@ -512,6 +544,7 @@ impl TranscriptReplay {
     /// lengths (`len = short + long·(long_len − short_len)`, `long` boolean by the caller). The
     /// third value is the squeeze's carried tail word under `blake2b-320`.
     #[allow(clippy::type_complexity)]
+    #[cfg(test)]
     fn tail_hash(
         &self,
         b: &mut LfmBuilder,
@@ -585,7 +618,7 @@ impl TranscriptReplay {
     /// ([`super::l1_sponge::B2CursorSponge`]), resumed from the front seed when seeded: fixed
     /// runs packed (whole halves), conditional pieces where present. The final compression's
     /// output (`h'`, its tail word, the reversed digest). A bounded tail is [`Self::tail_hash`]'s.
-    #[cfg(feature = "blake2b-320")]
+    #[cfg(all(test, feature = "blake2b-320"))]
     fn b2_segment(&self, b: &mut LfmBuilder, want_rev: bool) -> super::builder::B2Out {
         use super::l1_sponge::{B2CursorSponge, Flag};
         let mut sponge = B2CursorSponge::new(b);
@@ -952,6 +985,7 @@ impl TranscriptReplay {
 
     /// Mark every later field draw live under `live` (a boolean cell), or always (`None`): see
     /// the field's doc. Route 2's inert-capable bodies set it for their own draws only.
+    #[cfg(test)]
     pub(crate) fn set_live(&mut self, live: Option<Felt>) {
         self.live = live;
     }
