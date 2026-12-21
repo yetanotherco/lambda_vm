@@ -208,7 +208,7 @@ Where it is on (`levels::level1_witness_mult`), a verifier constant that no
 proof field feeds, and only for the BLAKE3 suite (`LEVEL1_WITNESS_MULT` is
 false under `blake2b-256` and `blake2b-320`):
 
-- **With a release key** (features `tier-key` and up: the verifier holds a
+- **With a release key** (feature `designb-v3`: the verifier holds a
   pinned file of level-1 bodies and a pinned file of the levels above): level 1
   alone, which on two cards is each range's leaf. Every level above it is a
   closing level (`ChainKind::TierClosing`): its instruction columns, send
@@ -219,8 +219,7 @@ false under `blake2b-256` and `blake2b-320`):
 - **Without one**: every level of the ordinary (statement-bound) chain whose
   columns the verifier evaluates (`WlfmPrep` `Evaluated`, `Digested` or
   `EvaluatedBound`): level 1, the upper levels, the cluster join and the last
-  level. (A `canon-tiers` build without `tier-key` mixes the two: level 1 from
-  the stored bodies, the levels above derived for each block.)
+  level.
 
 Every builder of a level under the lever reserves the sink (the leaf, and
 without a release key the legs in `wlfm_leg.rs` and the cluster join). Off on

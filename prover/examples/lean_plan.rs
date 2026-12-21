@@ -298,7 +298,7 @@ fn main() {
         }
         Some("tierbuild") => {
             // `lean_plan tierbuild <verifier key> <jobs.tsv> <compression> <out>`: design B change
-            // U's tier file over every statement (a change-U build, feature tier-key).
+            // U's tier file over every statement (a change-U build, feature designb-v3).
             let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
                 .expect("a verifier key");
@@ -592,7 +592,7 @@ fn main() {
         Some(cmd @ ("rangetier" | "wrangetier")) => {
             // `lean_plan rangetier <verifier key> <elf> <out> <range proof>...`: design B change U's
             // RANGE tier file (two cards: the chain above each proof's join, keyed by the join's
-            // tier; a change-U build, feature tier-key). `wrangetier`, same arguments: design W's
+            // tier; a change-U build, feature designb-v3). `wrangetier`, same arguments: design W's
             // range tier file and its W list (`<out>.wlist`), from U or W range files.
             let w = cmd == "wrangetier";
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
@@ -761,7 +761,7 @@ fn main() {
         Some("rangecensus") => {
             // `lean_plan rangecensus <verifier key> <elf> <topology> <compression> <input>...`:
             // design B change U on two cards, each block's cut, leaves and range join tier under
-            // the release topology, nothing proved (a change-U build, feature tier-key).
+            // the release topology, nothing proved (a change-U build, feature designb-v3).
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
                 &std::fs::read(&args[2]).expect("the verifier key reads"),
             )
@@ -941,7 +941,7 @@ fn main() {
         }
         Some("kcbundle") => {
             // `lean_plan kcbundle <key> <elf> <out> <proof>...` (built with `--features
-            // canon-tiers`; the design B environment set as for a verify: LAMBDA_DESIGNB_KEY,
+            // designb-v3`; the design B environment set as for a verify: LAMBDA_DESIGNB_KEY,
             // LAMBDA_DESIGNB_MACROS, and the tier files for change-U proofs): the K / C bundle of
             // the census proofs, made by this build's classifier (kcsound stage 3).
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(

@@ -2172,7 +2172,7 @@ fn check_range_compression(
         // ★ Design B change U on two cards: the leaves and the join derived as above (the join's
         // identity its own), the levels above the join looked up by the JOIN's tier in the
         // release's range tier file ([`super::designb_tier::TierFile::range_rule`]), the last
-        // level rebuilt from its entry (or, under `tier-eval`, derived from it).
+        // level rebuilt from its entry.
         if super::designb_tier::TIER_KEY {
             let leaves = map.num_leaves();
             let join_child =
@@ -2249,7 +2249,7 @@ fn check_range_compression(
             return Ok(());
         }
         if tier_build.is_some() {
-            return Err("a range tier build needs design B change U (feature tier-key)".into());
+            return Err("a range tier build needs design B change U (feature designb-v3)".into());
         }
         let mut remaining = points[map.num_leaves()..].iter();
         for index in 2..=levels::MAX_LEVELS {
@@ -5592,7 +5592,7 @@ mod w_tests {
     /// leaf's rows), and a leaf above every ceiling is refused by name. The leaves are built from
     /// rows as the release builds its list ([`w_release_leaf_of_rows`]'s shape-only build, the
     /// verifier's derivation of a leaf), on this thread's test list.
-    #[cfg(all(feature = "tier-key", not(feature = "blake2b-320")))]
+    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
     #[test]
     fn a_w_leaf_above_the_list_pads_to_a_ceiling_and_above_every_ceiling_is_refused() {
         use super::super::designb_tier::{TierEntry, TierFile, level1_tier, tier_bytes, tier_rows};

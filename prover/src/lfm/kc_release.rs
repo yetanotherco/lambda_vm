@@ -78,7 +78,7 @@ pub fn kc_bundle_of_proofs(
     )))]
     {
         let _ = (elf, key, proofs);
-        Err("kcbundle needs the design B walk (build with --features canon-tiers)".into())
+        Err("kcbundle needs the design B walk (build with --features designb-v3)".into())
     }
 }
 
@@ -257,7 +257,7 @@ pub fn kc_release_gate(
     {
         let _ = (elf, prover_bundle, proofs);
         Err(
-            "the K / C release gate needs the design B walk (build with --features canon-tiers)"
+            "the K / C release gate needs the design B walk (build with --features designb-v3)"
                 .into(),
         )
     }

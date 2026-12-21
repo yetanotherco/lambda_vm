@@ -501,7 +501,7 @@ pub(crate) mod tests {
     /// bundle and a missing tier file are each refused by name, and so is a W list the range tier
     /// file's rule does not name.
     #[test]
-    #[cfg(all(feature = "tier-key", not(feature = "blake2b-320")))]
+    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
     fn a_key_takes_only_the_release_files_it_pins() {
         let key = VerifierKey::new(b"elf")
             .with_designb_macros([1; 32])

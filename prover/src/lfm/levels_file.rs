@@ -481,25 +481,6 @@ mod tests {
                     (41, pieces),
                 ],
             )
-        } else if cfg!(feature = "tier-key") {
-            let order = "paged in page order version 3";
-            let glue = "before the K / C groups' closed items";
-            (
-                32,
-                &[
-                    (14, tiers),
-                    (15, change_u),
-                    (21, recut),
-                    (22, glue),
-                    (23, recut),
-                    (27, paths),
-                    (28, paths),
-                    (33, pieces),
-                    (41, pieces),
-                    (44, order),
-                    (45, order),
-                ],
-            )
         } else if cfg!(feature = "canon-tiers") {
             (15, &[(14, tiers), (21, recut), (28, paths), (32, change_u)])
         } else {
@@ -528,29 +509,6 @@ mod tests {
                     (0xa7, pieces),
                     (0xa8, order),
                     (0xa9, pieces),
-                ],
-            )
-        } else if cfg!(feature = "tier-key") {
-            let order = "paged in page order version 3";
-            (
-                0xa0,
-                &[
-                    (0x88, tiers),
-                    (0x89, change_u),
-                    (0x95, recut),
-                    (0x98, recut),
-                    (0x99, recut),
-                    (0x9a, recut),
-                    (0x9b, paths),
-                    (0x9d, paths),
-                    (0x9e, paths),
-                    (0x9f, paths),
-                    (0xa1, pieces),
-                    (0xa2, grind),
-                    (0xa3, grind),
-                    (0xa9, pieces),
-                    (0xac, order),
-                    (0xad, order),
                 ],
             )
         } else if cfg!(feature = "canon-tiers") {

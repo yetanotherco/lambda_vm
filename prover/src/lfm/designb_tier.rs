@@ -1,4 +1,4 @@
-//! ★ Design B change U (feature `tier-key`): levels 2 on bound by level 1's TIER, not derived per
+//! ★ Design B change U (feature `designb-v3`): levels 2 on bound by level 1's TIER, not derived per
 //! block.
 //!
 //! Level 2's program is a function of level 1's shape (its stated chunks, from the canonical
@@ -33,16 +33,11 @@ use super::wire::Reader;
 use super::wlfm::{WlfmArtifacts, WlfmPrep};
 use super::word::LfmWord;
 
-/// Whether the build is under change U: a verifier constant (the `tier-key` feature, the 128-bit
-/// BLAKE3 suite only).
-pub(crate) const TIER_KEY: bool = cfg!(all(feature = "tier-key", not(feature = "blake2b-320")));
-
-/// Under U, whether the tier chain's last level is evaluated by the host (feature `tier-eval`): its
-/// program derived per block from the tier entry's level below it, its instruction columns
-/// evaluated at the proof's points as today's last level is; the entry's `last` / `last_roots`
-/// then state the level BELOW the last. Off: the last level is host-verified on its closing roots
-/// ([`super::wlfm::WlfmPrep::ClosingHost`]), and the entry states the last level itself.
-pub(crate) const TIER_LAST_EVALUATED: bool = TIER_KEY && cfg!(feature = "tier-eval");
+/// Whether the build is under change U: a verifier constant (the release format, feature
+/// `designb-v3`, the 128-bit BLAKE3 suite only). The tier chain's last level is host-verified on
+/// its closing roots ([`super::wlfm::WlfmPrep::ClosingHost`]), and a tier entry states the last
+/// level itself.
+pub(crate) const TIER_KEY: bool = cfg!(all(feature = "designb-v3", not(feature = "blake2b-320")));
 
 /// The words level 1's identity is published as (a node's words of `u32` lanes).
 pub(crate) const ID_WORDS: usize = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
@@ -237,7 +232,7 @@ pub(crate) fn last_recut(
     index: usize,
     rounds: Option<u8>,
 ) -> Option<super::b3l_tables::B3lShape> {
-    if !TIER_KEY || TIER_LAST_EVALUATED {
+    if !TIER_KEY {
         return None;
     }
     recut_from(RECUT_BODY_LINE, lfm, b3l, last, index, rounds)
@@ -299,9 +294,6 @@ impl TierFile {
 
     /// The last level's recut as the rule states it.
     fn recut_words() -> String {
-        if TIER_LAST_EVALUATED {
-            return String::new();
-        }
         format!(
             " | last level recut v1: heads and selects one table each, rounds in \
              2^{RECUT_ROUND_LOG} chunks and one rounded remainder, where its body is bounded at \
@@ -332,16 +324,11 @@ impl TierFile {
         let tiers = super::wlfm::canon_tiers::rule_digest();
         format!(
             "design B tier chain v1 | stop {stop:?} | last {last:?} | levers {:?} | canon {} | \
-             lean tail {:?} / {:?}{}",
+             lean tail {:?} / {:?}",
             last.levers(),
             tiers.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             super::levels::level_lean_tail(1),
             super::levels::level_lean_tail(2),
-            if TIER_LAST_EVALUATED {
-                " | last level evaluated (entries state the level below it)"
-            } else {
-                ""
-            },
         )
         .into_bytes()
     }
@@ -826,8 +813,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A two-level entry under `tier-eval` (its last level stands on level 1: no level below
-    /// stated, no roots) reads back as written; its level count must match its identities.
+    /// A two-level entry with no level below its last stated and no roots reads back as written; its level count must match its identities.
     #[test]
     fn a_two_level_entry_round_trips() {
         let two = TierEntry {
@@ -949,7 +935,7 @@ mod tests {
     /// program's columns and its proof, and one card's last level, which reaches the same check but
     /// cannot be prepared from counts alone.
     #[test]
-    #[cfg(all(feature = "tier-key", not(feature = "tier-eval")))]
+    #[cfg(feature = "designb-v3")]
     fn compression_one_refuses_several_chains_before_it_proves() {
         use crate::lfm::last_level::ProofCompression;
         use crate::lfm::levels::{ChainKind, build_level_shape};
@@ -1168,7 +1154,7 @@ mod tests {
             format!("in 2^{RECUT_ROUND_LOG} chunks"),
             format!("bounded at {RECUT_BODY_LINE} bytes"),
         ] {
-            assert_eq!(rule.contains(&word), !TIER_LAST_EVALUATED, "{rule}");
+            assert!(rule.contains(&word), "{rule}");
         }
         let e = f4.check_rule(c3.stop(), c3.last()).unwrap_err();
         assert!(e.contains("another chain rule"), "{e}");

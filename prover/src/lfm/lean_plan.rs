@@ -1853,7 +1853,7 @@ impl TierBuilder {
     /// A builder under compression `code` (the cli's `--compression`).
     pub fn new(code: u8) -> Result<Self, String> {
         if !crate::lfm::designb_tier::TIER_KEY {
-            return Err("the tier file is built by a change-U build (feature tier-key)".into());
+            return Err("the tier file is built by a change-U build (feature designb-v3)".into());
         }
         let compression = crate::lfm::last_level::ProofCompression::from_compression_code(code)?;
         // No verifier takes a chain that ends in design W's old last level, so no file states one.
@@ -2053,7 +2053,6 @@ impl TierBuilder {
     ) -> Result<(String, Vec<u8>), String> {
         use crate::lfm::cluster_levels as cl;
         use crate::lfm::designb_tier::TierFile;
-        recuts_last_levels()?;
         let plan = self
             .anchor
             .as_ref()
@@ -2140,7 +2139,6 @@ impl TierBuilder {
     ) -> Result<String, String> {
         use crate::lfm::cluster_levels as cl;
         use crate::lfm::designb_tier::TierFile;
-        recuts_last_levels()?;
         let plan = self
             .anchor
             .as_ref()
@@ -2214,18 +2212,6 @@ impl TierBuilder {
         )?
         .to_bytes())
     }
-}
-
-/// Refuses a tier-eval build by name: its entries state the level below an evaluated last level and
-/// it recuts none, so a tier file has nothing to rebuild there.
-#[cfg(not(feature = "blake2b-320"))]
-fn recuts_last_levels() -> Result<(), String> {
-    if crate::lfm::designb_tier::TIER_LAST_EVALUATED {
-        return Err(
-            "a tier-eval build recuts no last level, so it rebuilds no tier file: refused".into(),
-        );
-    }
-    Ok(())
 }
 
 /// What a rebuild did to entry `old`'s last level, `new` being the rebuilt entry; refused where it

@@ -30,8 +30,6 @@ env_logger = "0.11"
 default = ["designb-v3"]
 # PoC (Design B): the canonical tier layout (prover and verifier alike).
 canon-tiers = ["prover/canon-tiers"]
-tier-key = ["prover/tier-key"]
-tier-eval = ["prover/tier-eval"]
 designb-v3 = ["prover/designb-v3"]
 test-faults = ["prover/test-faults"]
 # Performance diagnostics: the forced host paths, cross-checks and probes

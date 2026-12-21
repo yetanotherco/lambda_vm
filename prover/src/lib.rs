@@ -8,6 +8,15 @@
 #[cfg(all(target_arch = "riscv64", feature = "test-faults"))]
 compile_error!("the RISC-V verifier cannot be built with test-faults");
 
+// The canonical tiers without design B's release format are the 160-bit suite's only: under BLAKE3
+// `canon-tiers` comes with `designb-v3` (no release ships the set alone).
+#[cfg(all(
+    feature = "canon-tiers",
+    not(feature = "designb-v3"),
+    not(feature = "blake2b-320")
+))]
+compile_error!("feature canon-tiers without designb-v3 is the 160-bit suite's (with blake2b-320)");
+
 /// Refuse to ship a host executable linked to the fault-enabled prover.
 #[doc(hidden)]
 #[macro_export]

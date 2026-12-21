@@ -229,7 +229,7 @@ pub(crate) enum ChainKind {
     /// ([`WlfmPrep::Digested`]), the last evaluated with its identity bound
     /// ([`WlfmPrep::EvaluatedBound`]); the keyed cuts ([`level_cuts`]).
     Bound(multilinear::whir_commit::Commitment),
-    /// ★ Design B change U ([`super::designb_tier`], feature `tier-key`): the levels above a
+    /// ★ Design B change U ([`super::designb_tier`], feature `designb-v3`): the levels above a
     /// digested level 1. Every non-last level on one closing stack ([`WlfmPrep::Closing`]), the
     /// last host-verified on its closing roots ([`WlfmPrep::ClosingHost`]); the keyed cuts and
     /// today's chain's lean tails and wrap rule; level 1's identity reaches them as published
@@ -381,11 +381,6 @@ fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLe
             prep: WlfmPrep::Closing,
             ..level_levers()
         },
-        // Feature `tier-eval`: the last level as the format's last (evaluated by the host, its
-        // identity its program's: no statement is bound).
-        ChainKind::TierClosing if super::designb_tier::TIER_LAST_EVALUATED => {
-            levers_for(last, true)
-        }
         ChainKind::TierClosing => WlfmLevers {
             prep: WlfmPrep::ClosingHost,
             ..levers_for(last, true)
@@ -971,11 +966,9 @@ pub(crate) fn check_frontier_chains(a: &WlfmArtifacts) -> Result<(), String> {
 /// published file's, paths elsewhere. A constant of the build and the kind, which both sides
 /// derive; a file version has ONE form ([`super::last_level::check_block_form`]).
 pub(crate) fn last_path_form(kind: ChainKind) -> multilinear::whir_chain::PathForm {
-    use super::designb_tier::{TIER_KEY, TIER_LAST_EVALUATED};
+    use super::designb_tier::TIER_KEY;
     use multilinear::whir_chain::PathForm;
     match kind {
-        // Feature `tier-eval`: files of its own versions, with paths.
-        _ if TIER_LAST_EVALUATED => PathForm::Capped,
         ChainKind::TierClosing => PathForm::Frontier,
         // Two cards: the range join, when it is the last level.
         ChainKind::Bound(_) if TIER_KEY => PathForm::Frontier,
@@ -4318,8 +4311,7 @@ fn verify_levels_with_points(
     let child = child_of_build(plan, shape.build(), 1);
     // Design B change U ([`super::designb_tier`]): levels 2 on looked up by level 1's tier in the
     // release's tier file, never derived; the last level's artifacts rebuilt from the entry.
-    // Feature `tier-eval`: the last level's program derived beside level 1 (the upper closure).
-    let tier_last = if super::designb_tier::TIER_KEY && !super::designb_tier::TIER_LAST_EVALUATED {
+    let tier_last = if super::designb_tier::TIER_KEY {
         Some(tier_last_level(
             plan,
             &child,
@@ -4334,15 +4326,7 @@ fn verify_levels_with_points(
     // Design B with the release key: level 1 from the key (the memory premises on its schedule,
     // its digest at the file's points) in place of the pieces fold, beside levels 2 on.
     let level1 = |shape, lap: &mut Lap| level1_check(plan, key, stop, last_level, shape, lap);
-    let upper = |lap: &mut Lap| {
-        if super::designb_tier::TIER_LAST_EVALUATED {
-            let tier = tier_last_level(plan, &child, stop, last_level, points.len());
-            lap.stamp("tier lookup and last level derived");
-            tier
-        } else {
-            upper_levels(plan, stop, last_level, last, points, grouped, child, lap)
-        }
-    };
+    let upper = |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
     let (folded, upper) = if let Some(tier) = tier_last {
         // Every thread on level 1: nothing above it is derived.
         (level1(shape, &mut lap), (Ok(tier), Vec::new(), Vec::new()))
@@ -4506,7 +4490,7 @@ pub(crate) struct TierBase<'a> {
 /// ★ Design B change U: the last level of the tier chain above `base` (level 1's child on one
 /// card, the range join's on two; its index is `tiers.file.first`): the entry by `base`'s tier
 /// (refused by name when absent, or when the file's rule is not `tiers.rule`), the last level's
-/// artifacts rebuilt from the entry (closing-host) or its program derived from it (`tier-eval`).
+/// artifacts rebuilt from the entry (closing-host).
 pub(crate) fn tier_upper_last(
     plan: &WhirBlockPlan,
     base: &WlfmChild,
@@ -4525,91 +4509,7 @@ pub(crate) fn tier_upper_last(
     let entry = tiers
         .file
         .lookup(&super::designb_tier::level1_tier(&base.artifacts))?;
-    if super::designb_tier::TIER_LAST_EVALUATED {
-        tier_evaluated_last(
-            plan,
-            base,
-            usize::from(tiers.file.first),
-            tiers.greedy_lean_tail,
-            entry,
-            stop,
-            last_level,
-        )
-    } else {
-        tier_last_artifacts(entry, last_level)
-    }
-}
-
-/// Feature `tier-eval`: the last level of a tier entry evaluated by the host. The level below it
-/// rebuilt from the entry's stated shape and closing roots under this verifier's own levers (its
-/// identity recomputed and held to the entry's), the last level's program emitted over it as the
-/// prover emits it ([`next_program`]), admitted and built with its columns
-/// ([`build_level_admitting`]), its identity held to the entry's last. A two-level chain's last
-/// level stands on level 1 (`level1`, the verifier's own derivation): the entry states no level
-/// below it, and the last program is emitted over level 1's shape.
-///
-/// On two cards the chain stands on the range join (`first` 2, `level1` the join's child): a
-/// three-level range chain's last stands on the join as a two-level chain's on level 1.
-fn tier_evaluated_last(
-    plan: &WhirBlockPlan,
-    level1: &WlfmChild,
-    first: usize,
-    greedy_lean_tail: bool,
-    entry: &super::designb_tier::TierEntry,
-    stop: LevelStop,
-    last_level: LastLevel,
-) -> Result<WlfmArtifacts, String> {
-    let index = usize::from(entry.levels);
-    let derive_last = |child: &WlfmChild| -> Result<WlfmArtifacts, String> {
-        let (program, _) = next_program(child, index, greedy_lean_tail)?;
-        let Level { program, build } = build_level_admitting(
-            program,
-            child.artifacts.rounds,
-            (stop, index),
-            last_level,
-            ChainKind::after(&child.artifacts),
-        )?;
-        drop(program);
-        if build.artifacts.program_id != entry.last_id()? {
-            return Err(
-                "the tier entry's last identity is not the one its derived program gives: refused"
-                    .into(),
-            );
-        }
-        Ok(build.artifacts)
-    };
-    if index == first + 1 {
-        if !entry.last.lfm_chunks.is_empty()
-            || entry.last.b3l.iter().any(|c| !c.is_empty())
-            || entry.last.rounds.is_some()
-            || !entry.last_roots.is_empty()
-        {
-            return Err("a two-level evaluated tier entry states a level below its last".into());
-        }
-        return derive_last(level1);
-    }
-    if index < first + 2 {
-        return Err("an evaluated tier chain states a closing level below its last".into());
-    }
-    let below =
-        tier_closing_artifacts(&entry.last, entry.last_roots.clone(), last_level, index - 1)?;
-    if below.program_id != entry.upper_ids[index - first - 2] {
-        return Err(
-            "the tier entry's level below the last is not the one its shape and roots give: \
-             refused"
-                .into(),
-        );
-    }
-    // The level below the last republishes the base's words and the base's columns digest and
-    // identity (one card: the block's words and level 1's; two cards: the join's and the join's).
-    let child = WlfmChild {
-        artifacts: below,
-        num_public_words: level1.num_public_words
-            + super::wlfm_leg::DIGEST_PUBLIC_WORDS
-            + super::designb_tier::ID_WORDS,
-        cap_mux: plan.cap_mux(),
-    };
-    derive_last(&child)
+    tier_last_artifacts(entry, last_level)
 }
 
 /// A non-last tier-closing level `index`'s artifacts in a chain ending in `last_level`, from its
@@ -5554,8 +5454,6 @@ pub(crate) fn tier_chain_from(
         chain_census(&child.artifacts)?
     );
     let mut upper_ids = Vec::new();
-    // The level below the current one (feature `tier-eval`: the entry states it).
-    let mut below: Option<WlfmArtifacts> = None;
     for index in first + 1..=MAX_LEVELS {
         let (program, _) = next_program(&child, index, greedy_lean_tail)?;
         let level = build_level_admitting(
@@ -5577,43 +5475,13 @@ pub(crate) fn tier_chain_from(
                 let rounds = child.artifacts.rounds;
                 holds_old_last(&program, rounds, (stop, index), kind, old)?;
             }
-            let stated = if super::designb_tier::TIER_LAST_EVALUATED {
-                if !build.artifacts.prep.is_evaluated() {
-                    return Err(format!(
-                        "the tier chain's last level is under {:?}, not evaluated by the host",
-                        build.artifacts.prep
-                    ));
-                }
-                // A two-level chain: the last level stands on level 1 (on two cards: the join),
-                // which the verifier derives itself; the entry states no level below it.
-                if index == first + 1 {
-                    if below.is_some() {
-                        return Err("a two-level tier chain with a closing level below".into());
-                    }
-                    return Ok(super::designb_tier::TierEntry {
-                        l1,
-                        levels: u8::try_from(index).map_err(|_| "levels")?,
-                        upper_ids,
-                        last: super::l1_key::LastShape {
-                            lfm_chunks: Vec::new(),
-                            b3l: Default::default(),
-                            rounds: None,
-                        },
-                        last_roots: Vec::new(),
-                    });
-                }
-                below
-                    .take()
-                    .ok_or("an evaluated last level states the level below it: none")?
-            } else {
-                if build.artifacts.prep != WlfmPrep::ClosingHost {
-                    return Err(format!(
-                        "the tier chain's last level is under {:?}, not host-verified on its roots",
-                        build.artifacts.prep
-                    ));
-                }
-                build.artifacts.without_columns()
-            };
+            if build.artifacts.prep != WlfmPrep::ClosingHost {
+                return Err(format!(
+                    "the tier chain's last level is under {:?}, not host-verified on its roots",
+                    build.artifacts.prep
+                ));
+            }
+            let stated = build.artifacts.without_columns();
             return Ok(super::designb_tier::TierEntry {
                 l1,
                 levels: u8::try_from(index).map_err(|_| "levels")?,
@@ -5626,7 +5494,6 @@ pub(crate) fn tier_chain_from(
                     .collect(),
             });
         }
-        below = Some(build.artifacts.without_columns());
         // Every closing level republishes the base's words, the base's columns digest and its
         // identity (one card: [`child_of_build`]'s count; two cards: the join's words on).
         child = WlfmChild {

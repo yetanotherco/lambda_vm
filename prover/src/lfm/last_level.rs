@@ -92,19 +92,17 @@ pub const SEC160_WIDE_C3: bool = cfg!(feature = "security-160");
 /// [`SEC160_WIDE_C3`]: one group of at most three 2^27 polynomials.
 pub const SEC160_C3_WRAP_POLYS: usize = 3;
 
-/// ★ FORMAT (design B's release builds only, feature `tier-key`): the query grind's bits in every
+/// ★ FORMAT (design B's release builds only, feature `designb-v3`): the query grind's bits in every
 /// round of compression 3's last level, design W's, on two cards and on one. The query counts
 /// follow by the production rule at the same per-chain target
 /// ([`multilinear::query_count::num_queries`]), so a round opens fewer positions and the published
 /// file is about 17 KB smaller. A constant of the build: no file and no environment word names it.
-/// `None` in every other build, whose compression 3 is unchanged, and in the experimental build
-/// whose last level the host evaluates.
-pub(crate) const W_LAST_GRIND: Option<u8> =
-    if super::designb_tier::TIER_KEY && !super::designb_tier::TIER_LAST_EVALUATED {
-        Some(27)
-    } else {
-        None
-    };
+/// `None` in every other build, whose compression 3 is unchanged.
+pub(crate) const W_LAST_GRIND: Option<u8> = if super::designb_tier::TIER_KEY {
+    Some(27)
+} else {
+    None
+};
 
 /// The polynomials [`ProofCompression::FiveWide`]'s last level may stack: one group of at most
 /// three 2^27 polynomials at blowup 8.
@@ -726,33 +724,24 @@ pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 /// (paged) layout (the format cutover from [`LAST_FILE_VERSION_COMPRESSION_ORDER_V1`]);
 /// 15 in a build with the canonical tier rule (`canon-tiers`): the tier rule
 /// is a rule of the version, so each build refuses the other's file by name
-/// ([`earlier_format_refusal`]).
-pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_LAST_EVALUATED {
-    LAST_FILE_VERSIONS_TIER_EVAL[DESIGNB_V3 as usize]
-} else if super::designb_tier::TIER_KEY {
-    if DESIGNB_V3 {
-        LAST_FILE_VERSION_DESIGNB_V3
-    } else {
-        LAST_FILE_VERSION_TIER_KEY
-    }
+/// ([`earlier_format_refusal`]). The release's ([`super::designb_tier::TIER_KEY`]):
+/// [`LAST_FILE_VERSION_DESIGNB_V3`].
+pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_KEY {
+    LAST_FILE_VERSION_DESIGNB_V3
 } else if super::wlfm::canon_tiers::CANON_TIERS {
     15
 } else {
     14
 };
 
-/// [`LAST_FILE_VERSION_COMPRESSION`] under design B change U (feature `tier-key`,
-/// [`super::designb_tier`]): level 1's identity a published word, levels 2 on closing levels from
-/// the release's tier file, one point set. A build with and a build without the change refuse
-/// each other's file by name ([`earlier_format_refusal`]). 32 since the last proof carries its
-/// trees' canonical Merkle frontiers ([`FRONTIER_WIRE_CODE`]; 27 was the recut last level's with a
-/// path an opening, [`LAST_FILE_VERSIONS_BEFORE_FRONTIER`], 21 change U in page order version 2
-/// before the recut, 20 in page order version 1).
+/// The retired one-card file of design B change U in page order version 2 (the retired `tier-key`
+/// build; [`super::designb_tier`]): level 1's identity a published word, levels 2 on closing levels
+/// from the release's tier file, one point set, the last proof with its trees' canonical Merkle
+/// frontiers (27 was the recut last level's with a path an opening,
+/// [`LAST_FILE_VERSIONS_BEFORE_FRONTIER`], 21 before the recut, 20 in page order version 1). No
+/// reader reads it; the release refuses it at the header by name ([`earlier_format_refusal`]) and it
+/// is named so no new file takes its number.
 pub const LAST_FILE_VERSION_TIER_KEY: u8 = 32;
-
-/// Whether this build pages level 1 in layout v3 (feature `designb-v3`,
-/// [`super::designb_host::L1_ORDER_VERSION`] 3).
-const DESIGNB_V3: bool = cfg!(feature = "designb-v3");
 
 /// [`LAST_FILE_VERSION_TIER_KEY`] under design B layout v3 (feature `designb-v3`): level 1 in
 /// page order version 3 (its items: a group's piece calls by template, a K / C group's release
@@ -814,9 +803,7 @@ const LAST_FILE_VERSION_W_ORDERS: [u8; 2] = [40, 45];
 /// or design W's own where its last level has its own query grind. A version names one format.
 pub const fn block_file_version(compression: ProofCompression) -> u8 {
     match compression {
-        ProofCompression::Three if W_LAST_GRIND.is_some() => {
-            LAST_FILE_VERSION_W_ORDERS[DESIGNB_V3 as usize]
-        }
+        ProofCompression::Three if W_LAST_GRIND.is_some() => LAST_FILE_VERSION_W_ORDERS[1],
         _ => LAST_FILE_VERSION_COMPRESSION,
     }
 }
@@ -896,24 +883,11 @@ pub(crate) fn refuse_w_last_without_w(last: LastLevel, w: bool) -> Result<(), St
     Ok(())
 }
 
-/// The releases' versions of change U and design W: one card, the range files and design W's, each in
-/// page order version 2 and layout v3.
-const RELEASE_FILE_VERSIONS: [u8; 8] = [
-    LAST_FILE_VERSION_TIER_KEY,
-    LAST_FILE_VERSION_DESIGNB_V3,
-    LAST_FILE_VERSION_W_ORDERS[0],
-    LAST_FILE_VERSION_W_ORDERS[1],
-    CLUSTER_FILE_VERSIONS | LAST_FILE_VERSION_TIER_KEY,
-    CLUSTER_FILE_VERSIONS | CLUSTER_DESIGNB_V3,
-    CLUSTER_W_ORDERS[0],
-    CLUSTER_W_ORDERS[1],
-];
-
-/// The versions of the experimental build whose last level the host evaluates (feature `tier-eval`),
-/// in page order version 2 and layout v3: one card (36, 46) and, with the cluster bit, the range
-/// files (0xa4, 0xae); then design W's (0xa6, 0xaf). Its last proof carries paths, so it never
-/// shares a number with a release build's files, which close with frontiers: a version has one
-/// form ([`check_block_form`]).
+/// The versions of the retired experimental build whose last level the host evaluates (its feature
+/// `tier-eval` is gone), in page order version 2 and layout v3: one card (36, 46) and, with the
+/// cluster bit, the range files (0xa4, 0xae); then design W's (0xa6, 0xaf). Its last proof carried
+/// paths. No reader reads them; they are refused at the header by name ([`earlier_format_refusal`])
+/// and named so no new file takes their numbers.
 pub const LAST_FILE_VERSIONS_TIER_EVAL: [u8; 4] = [36, 46, 38, 47];
 
 /// The experimental build's layout v3 numbers before the step and round pieces
@@ -922,15 +896,8 @@ pub const LAST_FILE_VERSIONS_TIER_EVAL: [u8; 4] = [36, 46, 38, 47];
 const LAST_FILE_VERSIONS_TIER_EVAL_BEFORE_STEP_PIECES: [u8; 2] = [37, 39];
 
 /// Layout v3's one-card file with every K / C leaf glue (before the closed items): refused by name
-/// by every tier-key build.
+/// by the release build.
 const LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE: u8 = 22;
-
-/// The one-card file of the tier-key build on the other side of layout v3.
-const LAST_FILE_VERSION_OTHER_ORDER: u8 = if DESIGNB_V3 {
-    LAST_FILE_VERSION_TIER_KEY
-} else {
-    LAST_FILE_VERSION_DESIGNB_V3
-};
 
 /// The canonical-tier version a change-U build refuses, and the change-U version a canonical-tier
 /// build refuses, by name.
@@ -1033,12 +1000,8 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// layout (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1`]);
 /// 0x89 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
 pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
-    | if super::designb_tier::TIER_LAST_EVALUATED {
-        LAST_FILE_VERSIONS_TIER_EVAL[DESIGNB_V3 as usize]
-    } else if DESIGNB_V3 {
+    | if super::designb_tier::TIER_KEY {
         CLUSTER_DESIGNB_V3
-    } else if super::designb_tier::TIER_KEY {
-        LAST_FILE_VERSION_TIER_KEY
     } else if super::wlfm::canon_tiers::CANON_TIERS {
         9
     } else {
@@ -1059,18 +1022,11 @@ const CLUSTER_W_ORDERS: [u8; 2] = [
     CLUSTER_FILE_VERSIONS | LAST_FILE_VERSION_W_ORDERS[1],
 ];
 
-/// The two-card files of the tier-key build on the other side of layout v3: change U's, design W's.
-const CLUSTER_FILE_VERSIONS_OTHER_ORDER: [u8; 2] = if DESIGNB_V3 {
-    [
-        CLUSTER_FILE_VERSIONS | LAST_FILE_VERSION_TIER_KEY,
-        CLUSTER_W_ORDERS[0],
-    ]
-} else {
-    [
-        CLUSTER_FILE_VERSIONS | CLUSTER_DESIGNB_V3,
-        CLUSTER_W_ORDERS[1],
-    ]
-};
+/// The retired two-card files of change U in page order version 2: change U's, design W's.
+const CLUSTER_FILE_VERSIONS_ORDER_V2: [u8; 2] = [
+    CLUSTER_FILE_VERSIONS | LAST_FILE_VERSION_TIER_KEY,
+    CLUSTER_W_ORDERS[0],
+];
 
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`] of the build on the other side of design B change U.
 const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_U: u8 = CLUSTER_FILE_VERSIONS
@@ -1127,11 +1083,8 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION_W_POC: u8 = CLUSTER_FILE_VERSIONS | 2
 /// wraps by catalog legs): the range file's layout, each leaf's points only, the join's words
 /// ending in each wrap's identity and the W list's catalog root. A verifier takes it when, and
 /// only when, the range tier file its key pins states the W rule.
-pub const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 = if super::designb_tier::TIER_LAST_EVALUATED {
-    CLUSTER_FILE_VERSIONS | LAST_FILE_VERSIONS_TIER_EVAL[2 + DESIGNB_V3 as usize]
-} else {
-    CLUSTER_W_ORDERS[DESIGNB_V3 as usize]
-};
+pub const CLUSTER_COMPRESSION_FILE_VERSION_W: u8 =
+    CLUSTER_W_ORDERS[super::designb_tier::TIER_KEY as usize];
 
 /// The refusal of a file whose version is one of the formats before the
 /// current one (the cutovers at [`LAST_FILE_VERSION_COMPRESSION`] and
@@ -1205,19 +1158,10 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
              steps and the chain's rounds were piece calls; verify it with the release that made it"
         ));
     }
-    if !super::designb_tier::TIER_LAST_EVALUATED
-        && LAST_FILE_VERSIONS_TIER_EVAL.contains(&(version & !CLUSTER_FILE_VERSIONS))
-    {
+    if LAST_FILE_VERSIONS_TIER_EVAL.contains(&(version & !CLUSTER_FILE_VERSIONS)) {
         return Some(format!(
             "block proof version {version:#x}: made by the experimental build whose last level the \
              host evaluates (feature tier-eval); no release reads it"
-        ));
-    }
-    if super::designb_tier::TIER_LAST_EVALUATED && RELEASE_FILE_VERSIONS.contains(&version) {
-        return Some(format!(
-            "block proof version {version:#x}: a design B release's file (its last proof closes \
-             with Merkle frontiers); this is the experimental build whose last level the host \
-             evaluates (feature tier-eval): verify it with the release that made it"
         ));
     }
     if LAST_FILE_VERSIONS_BEFORE_FRONTIER.contains(&version) {
@@ -1235,30 +1179,24 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
         ));
     }
     if super::designb_tier::TIER_KEY && version == LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE {
-        let this = if DESIGNB_V3 {
-            "layout v3 with the K / C groups' closed items"
-        } else {
-            "page order version 2"
-        };
         return Some(format!(
             "block proof version {version:#x}: level 1 paged in layout v3 with every K / C leaf \
-             glue (before the K / C groups' closed items); this verifier reads level 1 in {this}; \
-             verify it with the release that made it"
+             glue (before the K / C groups' closed items); this verifier reads level 1 in layout \
+             v3 with the K / C groups' closed items; verify it with the release that made it"
         ));
     }
     if CLUSTER_W_VERSIONS_BEFORE_GRIND.contains(&version) {
         return before_w_grind_refusal(version, ProofCompression::Three.code());
     }
     if super::designb_tier::TIER_KEY
-        && (version == LAST_FILE_VERSION_OTHER_ORDER
-            || version == LAST_FILE_VERSION_W_ORDERS[!DESIGNB_V3 as usize]
-            || CLUSTER_FILE_VERSIONS_OTHER_ORDER.contains(&version))
+        && (version == LAST_FILE_VERSION_TIER_KEY
+            || version == LAST_FILE_VERSION_W_ORDERS[0]
+            || CLUSTER_FILE_VERSIONS_ORDER_V2.contains(&version))
     {
-        let (made, this) = if DESIGNB_V3 { (2, 3) } else { (3, 2) };
         return Some(format!(
-            "block proof version {version:#x}: level 1 paged in page order version {made}; this \
-             verifier reads level 1 in page order version {this} (design B layout v3 is the \
-             build feature designb-v3); verify it with the release that made it"
+            "block proof version {version:#x}: level 1 paged in page order version 2; this \
+             verifier reads level 1 in page order version 3 (design B layout v3); verify it with \
+             the release that made it"
         ));
     }
     // (A BLAKE2b-320 build pages no level and reads no design B file.)
@@ -1500,12 +1438,11 @@ pub(crate) const FRONTIER_WIRE_CODE: u8 = 4;
 
 /// The wire code of this build's ordinary and range files. It says the form of every last level
 /// they can end in ([`super::levels::last_path_form`], held by [`check_block_form`]).
-pub(crate) const BLOCK_WIRE_CODE: u8 =
-    if super::designb_tier::TIER_KEY && !super::designb_tier::TIER_LAST_EVALUATED {
-        FRONTIER_WIRE_CODE
-    } else {
-        TIGHT_WIRE_CODE
-    };
+pub(crate) const BLOCK_WIRE_CODE: u8 = if super::designb_tier::TIER_KEY {
+    FRONTIER_WIRE_CODE
+} else {
+    TIGHT_WIRE_CODE
+};
 
 /// ★ One version, one form: the last level `a` of this build's ordinary or range file sends its
 /// authentication nodes as the file's version and wire code say ([`BLOCK_WIRE_CODE`]). `a` is the
@@ -1757,34 +1694,26 @@ mod fixed_chain_tests {
     }
 }
 
-#[cfg(all(test, feature = "tier-key"))]
+#[cfg(all(test, feature = "designb-v3"))]
 mod order_version_tests {
     use super::*;
 
-    /// ★ A tier-key build reads its own page order's one-card file and refuses the other's (layout
-    /// v3 under `designb-v3`, version 2 without) by name.
+    /// ★ The release build reads its own page order's one-card file (layout v3) and refuses the
+    /// retired page order version 2's by name.
     #[test]
     fn the_other_page_orders_file_is_refused_by_name() {
-        let (own_order, other_order) = if DESIGNB_V3 { (3, 2) } else { (2, 3) };
-        assert_eq!(super::super::designb_host::L1_ORDER_VERSION, own_order);
+        let other_order = 2;
+        assert_eq!(super::super::designb_host::L1_ORDER_VERSION, 3);
         assert!(earlier_format_refusal(LAST_FILE_VERSION_COMPRESSION).is_none());
-        let other = if DESIGNB_V3 {
-            LAST_FILE_VERSION_TIER_KEY
-        } else {
-            LAST_FILE_VERSION_DESIGNB_V3
-        };
+        let other = LAST_FILE_VERSION_TIER_KEY;
         let refusal = earlier_format_refusal(other).expect("the other order's file is refused");
         assert!(
             refusal.contains(&format!("page order version {other_order}")),
             "{refusal}"
         );
-        // Two cards: change U's file (0xa0 / 0xac) and design W's (0xa8 / 0xad), the same way; then
-        // design W's one-card file (40 / 45).
-        let (own, other) = if DESIGNB_V3 {
-            ([0xac, 0xad, 45], [0xa0, 0xa8, 40])
-        } else {
-            ([0xa0, 0xa8, 40], [0xac, 0xad, 45])
-        };
+        // Two cards: change U's file (0xac; 0xa0 in page order 2) and design W's (0xad; 0xa8), the
+        // same way; then design W's one-card file (45; 40).
+        let (own, other) = ([0xac, 0xad, 45], [0xa0, 0xa8, 40]);
         assert_eq!(
             own,
             [
@@ -1804,7 +1733,7 @@ mod order_version_tests {
                 "{refusal}"
             );
         }
-        // Layout v3's file with every K / C leaf glue (22) is refused by both builds by name.
+        // Layout v3's file with every K / C leaf glue (22) is refused by name.
         assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 44);
         let refusal = earlier_format_refusal(LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE)
             .expect("the glue K / C file is refused");
@@ -1822,8 +1751,7 @@ mod w_grind_tests {
     #[test]
     fn compression_3_alone_has_its_own_query_grind() {
         use super::super::levels::{ChainKind, levers_bound};
-        let w = super::super::designb_tier::TIER_KEY
-            && !super::super::designb_tier::TIER_LAST_EVALUATED;
+        let w = super::super::designb_tier::TIER_KEY;
         assert_eq!(W_LAST_GRIND, w.then_some(27));
         for level in ProofCompression::ALL {
             let last = level.last();
@@ -1901,7 +1829,7 @@ mod w_grind_tests {
         let mut file = LAST_FILE_MAGIC.to_vec();
         // Compression 3's number before the grind: compression 4's of that day, which has moved
         // since in layout v3 (33, now 44).
-        let before = if W_LAST_GRIND.is_some() && DESIGNB_V3 {
+        let before = if W_LAST_GRIND.is_some() {
             33
         } else {
             LAST_FILE_VERSION_COMPRESSION
@@ -2072,22 +2000,19 @@ mod block_form_tests {
         for version in &block[..2] {
             assert!(forms.contains_key(version), "{version:#x} ends in no kind");
         }
-        // No number of the experimental build is a release build's, nor one retired.
-        let evaluated = super::super::designb_tier::TIER_LAST_EVALUATED;
+        // No number of the retired experimental build is this build's, nor one retired.
         for version in block {
             let number = version & !CLUSTER_FILE_VERSIONS;
-            assert_eq!(LAST_FILE_VERSIONS_TIER_EVAL.contains(&number), evaluated);
+            assert!(!LAST_FILE_VERSIONS_TIER_EVAL.contains(&number));
             assert!(!LAST_FILE_VERSIONS_BEFORE_FRONTIER.contains(&version));
             assert!(!LAST_FILE_VERSIONS_BEFORE_RECUT.contains(&version));
             assert!(!LAST_FILE_VERSIONS_BEFORE_STEP_PIECES.contains(&version));
             assert!(!LAST_FILE_VERSIONS_TIER_EVAL_BEFORE_STEP_PIECES.contains(&number));
         }
-        if !evaluated {
-            for number in LAST_FILE_VERSIONS_TIER_EVAL {
-                for version in [number, CLUSTER_FILE_VERSIONS | number] {
-                    let why = earlier_format_refusal(version).expect("refused by name");
-                    assert!(why.contains("tier-eval"), "{why}");
-                }
+        for number in LAST_FILE_VERSIONS_TIER_EVAL {
+            for version in [number, CLUSTER_FILE_VERSIONS | number] {
+                let why = earlier_format_refusal(version).expect("refused by name");
+                assert!(why.contains("tier-eval"), "{why}");
             }
         }
     }

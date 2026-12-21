@@ -958,7 +958,7 @@ fn a_tier_chains_last_level_proves_under_the_artifacts_its_verifier_rebuilds() {
 /// stop decision before the recut. Here a wrap of no polynomial stands for that stop: nothing fits
 /// it. The entry is taken; with another closing root or identity it is refused.
 /// The level below is built at its natural tables, outside the levels' canonical tier choice, so the
-/// test runs in the tier-key builds, whose release tool this is, as in the plain one.
+/// test runs in the release build, whose release tool this is, as in the plain one.
 #[test]
 #[cfg(not(feature = "blake2b-320"))]
 fn a_rebuild_holds_a_last_level_the_wraps_stop_would_not_take() {
