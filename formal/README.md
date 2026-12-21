@@ -322,8 +322,8 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   register table (`prover/src/tables/register_residual.rs`): the chip that does
   what a CPU row cannot. It is the **only** receiver of `MEMW`, a bus eleven
   modules build a send on, `cpu32` among them,
-  so it is what gives that bus an answerer. Its rows are register writes from
-  outside the CPU and *keep-alives*, which advance a register's clock without
+  so it is what gives that bus an answerer. Its rows are register reads and
+  writes from outside the CPU and *keep-alives*, which advance a register's clock without
   changing its value when the CPU's step range is too small to span the gap. A
   keep-alive has no `MEMW` requester at all — the prover adds the row itself —
   so nothing outside says what the new value should be, and `MU_KEEP · (OLDᵢ −
@@ -353,8 +353,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `MAX_ROWS_TOTAL`, **a verifier constant rather than a constraint**:
   `timestamps_do_not_wrap` states it as an implication so a reader sees exactly
   what has to hold outside the circuit — the AIR has no column counting rows.
-  `equations_independent_of_reg` proves what is usually only asserted: nothing
-  here bounds the register index, which `memw_r.toml` types a `Byte` but
+  `honest_independent_of_reg` proves what is usually only asserted: nothing
+  here bounds the register index (neither `RowSpec` nor `Honest` mentions it, so
+  by completeness `main` accepts a row whatever its `reg`), which `memw_r.toml` types a `Byte` but
   declares `auxiliary` rather than `precomputed`, unlike REGISTER's. What keeps
   a row from naming a register no REGISTER row opened is the `REG` balance. Like
   `register.toml`, **`memw_r.toml` exists only in PR #1049**; the vendored spec

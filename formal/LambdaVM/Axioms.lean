@@ -139,9 +139,9 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.MEMW_R.flags_onehot
 #print axioms LambdaVM.MEMW_R.timestamps_do_not_wrap
 #print axioms LambdaVM.MEMW_R.step_bounds
-#print axioms LambdaVM.MEMW_R.equations_independent_of_reg
+#print axioms LambdaVM.MEMW_R.honest_independent_of_reg
 #print axioms LambdaVM.MEMW_R.padding_is_inert
-#print axioms LambdaVM.MEMW_R.padding_equations
+#print axioms LambdaVM.MEMW_R.padRow_honest
 
 -- The verifier's checks (`Verifier/`). Each line covers the lemmas below it in its file.
 #print axioms LambdaVM.Verifier.LogUp.card_bad_challenges_le
