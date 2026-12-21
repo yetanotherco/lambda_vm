@@ -1271,8 +1271,13 @@ fn chunk_columns(
 ) -> Vec<Vec<FieldElement<F>>> {
     use rayon::prelude::*;
     const BLOCK: usize = 1 << 12;
+    let col_bytes = rows.saturating_mul(std::mem::size_of::<FieldElement<F>>());
     let mut cols: Vec<Vec<FieldElement<F>>> = (0..width)
-        .map(|_| crate::tables::types::zeroed_fe_vec(rows))
+        .map(|_| {
+            multilinear::pinned::with_pinned(col_bytes, || {
+                crate::tables::types::zeroed_fe_vec(rows)
+            })
+        })
         .collect();
     let real = height.saturating_sub(start).min(rows);
     let mut by_block: Vec<Vec<&mut [FieldElement<F>]>> = (0..real.div_ceil(BLOCK))
@@ -3956,7 +3961,23 @@ fn prove_traces_under(
             // The row-major traces transposed by tiles (`columns_blocked`):
             // each row's cache lines read once, not once a column.
             TableIn::Wide(trace) => {
-                let mut columns = trace.main_table.columns_blocked();
+                let mut columns = if trace.main_table.width > 0
+                    && trace
+                        .main_table
+                        .height
+                        .saturating_mul(std::mem::size_of::<FieldElement<F>>())
+                        >= (1 << 20)
+                {
+                    chunk_columns(
+                        trace.main_table.row_major_data(),
+                        trace.main_table.width,
+                        trace.main_table.height,
+                        0,
+                        trace.main_table.height,
+                    )
+                } else {
+                    trace.main_table.columns_blocked()
+                };
                 CommittedTable::from_layout(layout, |col| {
                     core::mem::take(&mut columns[col as usize])
                 })
@@ -3967,7 +3988,23 @@ fn prove_traces_under(
             TableIn::Records(records) => CommittedTable::from_records(layout, records),
             TableIn::Held(held) => match held.take() {
                 super::b3l_tables::HeldTable::Wide(trace) => {
-                    let mut columns = trace.main_table.columns_blocked();
+                    let mut columns = if trace.main_table.width > 0
+                        && trace
+                            .main_table
+                            .height
+                            .saturating_mul(std::mem::size_of::<FieldElement<F>>())
+                            >= (1 << 20)
+                    {
+                        chunk_columns(
+                            trace.main_table.row_major_data(),
+                            trace.main_table.width,
+                            trace.main_table.height,
+                            0,
+                            trace.main_table.height,
+                        )
+                    } else {
+                        trace.main_table.columns_blocked()
+                    };
                     CommittedTable::from_layout(layout, |col| {
                         core::mem::take(&mut columns[col as usize])
                     })

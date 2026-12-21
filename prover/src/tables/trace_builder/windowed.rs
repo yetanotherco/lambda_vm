@@ -2930,7 +2930,7 @@ impl WalkCounts {
     ) -> Result<(), Error> {
         self.settle(decode)?;
         if let Some(mine) = self.histogram {
-            histogram.merge(&mine);
+            histogram.merge_owned(mine);
         }
         decode::add_row_counts(decode_trace, &self.decode_rows).map_err(|row| {
             Error::Prover(format!(
