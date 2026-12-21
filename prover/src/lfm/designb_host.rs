@@ -3638,11 +3638,11 @@ pub(crate) mod tests {
             return s;
         }
         use crate::lfm::levels_file::BlockLevelsFile as F;
-        let (_, f) = F::from_fixed_published(&bytes, None)
-            .or_else(|_| F::from_published(&bytes, None))
+        let mut s = F::from_published(&bytes, None)
             .or_else(|_| F::from_range_published(&bytes, None))
+            .map(|(_, f)| f.statement)
+            .or_else(|_| crate::lfm::levels_file::statement_of_any_version(&bytes))
             .expect("a block file");
-        let mut s = f.statement;
         s.split = None;
         s
     }

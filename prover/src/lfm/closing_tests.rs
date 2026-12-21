@@ -315,226 +315,25 @@ fn catalog_leg_case(prep: WlfmPrep) {
     }
 }
 
-/// Closing chain piece 2 (the closing binding out of PoC status; review R-G2 L1, L2, L4): the
-/// lean fixture under the FIXED chain's level-1 levers (`ChainKind::FixedClosing`: closing, the
-/// route-2 keyed cuts) proves, verifies natively and its leg executes; every closing table's
-/// prefix is its first `count` columns (L1, `check_closing_prefix`, now asserted on both sides);
-/// and a caller that skips the closing check is refused by name at the block check (L2).
-#[test]
-fn the_fixed_chains_closing_level_round_trips_and_the_block_check_needs_its_closing_check() {
-    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
-    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, level_cuts, levers_bound};
-    use super::wlfm::CLOSING_CHECK_SKIPPED_FOR_TEST;
-    let _fast = test_format::set(Some(2));
-    let program = super::b3l_wlfm_tests::honest();
-    let levers = levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false);
-    assert_eq!(levers.prep, WlfmPrep::Closing);
-    assert_eq!(levers.cuts, level_cuts(1), "the route-2 keyed cuts");
-    let build = build_wlfm_under(
-        &program,
+/// The lean fixture's build under the fixed chain's level-1 levers (closing).
+fn fixed_closing_build(program: &super::compiler::LfmProgram) -> super::wlfm::WlfmBuild {
+    use super::levels::{DEFAULT_BLOCK_LAST, level_cuts, levers_for};
+    // A non-last level on one closing stack under the format's levers and level 1's keyed cuts
+    // (what the removed fixed chain's level 1 took; the tier chain's closing levels share the
+    // binding).
+    let levers = super::wlfm::WlfmLevers {
+        prep: WlfmPrep::Closing,
+        cuts: level_cuts(1),
+        ..levers_for(DEFAULT_BLOCK_LAST, false)
+    };
+    build_wlfm_under(
+        program,
         super::hash::HasherKind::Poseidon1W16,
         WlfmRate::Two,
         levers,
         true,
     )
-    .expect("the lean fixture builds under the fixed chain's level-1 levers");
-    let a = &build.artifacts;
-    let proof = prove_wlfm(&program, &build, &[]).expect("proves");
-    verify_wlfm(a, &proof, &proof.public_words).expect("verifies natively");
-    let child = WlfmChild {
-        artifacts: a.without_columns(),
-        num_public_words: proof.public_words.len(),
-        cap_mux: None,
-    };
-    let leg = wlfm_leg_program(&child).expect("the leg emits (its closing prefix checked)");
-    let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
-    execute(&leg, &[arena]).expect("the leg accepts the honest proof");
-    // L2: the same honest proof, with the closing branch telling the block check that no closing
-    // check follows: refused by name.
-    CLOSING_CHECK_SKIPPED_FOR_TEST.with(|c| c.set(true));
-    let skipped = verify_wlfm(a, &proof, &proof.public_words);
-    CLOSING_CHECK_SKIPPED_FOR_TEST.with(|c| c.set(false));
-    let e = skipped.expect_err("a closing level without its closing check");
-    assert!(e.contains("without its closing check"), "{e}");
-    verify_wlfm(a, &proof, &proof.public_words).expect("and verifies again with it");
-}
-
-/// Closing chain piece 3 (laptop half): the fixed chain's level 1 (the lean fixture under
-/// `ChainKind::FixedClosing`'s levers) with a FORGED statement (word 0 claimed and absorbed one
-/// more than the trace published): refused natively, and the parent's leg refuses it in-guest.
-/// The honest proof under one changed word is refused too. The mutant: the leg without its bus
-/// closure (`Fault::SkipClosure`) ACCEPTS the forged word, so the closure is what refuses it. And
-/// the fixed chain proves on one card only, by name.
-#[test]
-fn the_fixed_chains_leg_refuses_a_forged_word_and_only_its_closure_does() {
-    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
-    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, fixed_on_one_card, levers_bound};
-    use super::wlfm::FORGE_PUBLIC_WORD_FOR_TEST;
-    use super::wlfm_leg::faults::{Fault, set};
-    let _fast = test_format::set(Some(2));
-    let program = super::b3l_wlfm_tests::honest();
-    let build = build_wlfm_under(
-        &program,
-        super::hash::HasherKind::Poseidon1W16,
-        WlfmRate::Two,
-        levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false),
-        true,
-    )
-    .expect("the lean fixture builds under the fixed chain's level-1 levers");
-    let a = &build.artifacts;
-    let honest = prove_wlfm(&program, &build, &[]).expect("proves");
-    verify_wlfm(a, &honest, &honest.public_words).expect("the honest proof verifies");
-    let mut changed = honest.public_words.clone();
-    changed[0].1[0] += FE::one();
-    assert!(
-        verify_wlfm(a, &honest, &changed).is_err(),
-        "the honest proof under one changed word"
-    );
-    FORGE_PUBLIC_WORD_FOR_TEST.with(|c| c.set(Some(0)));
-    let forged = prove_wlfm(&program, &build, &[]);
-    FORGE_PUBLIC_WORD_FOR_TEST.with(|c| c.set(None));
-    let forged = forged.expect("the forged statement proves (the prover lies)");
-    assert_eq!(
-        forged.public_words, changed,
-        "the forged proof claims the changed word"
-    );
-    assert!(
-        verify_wlfm(a, &forged, &forged.public_words).is_err(),
-        "natively, the forged word is refused"
-    );
-    let child = WlfmChild {
-        artifacts: a.without_columns(),
-        num_public_words: honest.public_words.len(),
-        cap_mux: None,
-    };
-    let leg = wlfm_leg_program(&child).expect("the leg emits");
-    execute(&leg, &[wlfm_leg_arena(&child, &honest).expect("arena")])
-        .expect("the leg accepts the honest proof");
-    let forged_arena = wlfm_leg_arena(&child, &forged).expect("the forged arena builds");
-    assert!(
-        execute(&leg, &[forged_arena.clone()]).is_err(),
-        "the leg accepted the forged word"
-    );
-    let skip = {
-        let _f = set(Fault::SkipClosure);
-        wlfm_leg_program(&child).expect("the mutant leg emits")
-    };
-    execute(&skip, &[forged_arena])
-        .expect("the mutant (no closure) accepts the forged word: the closure is load-bearing");
-    // One card only, by name.
-    fixed_on_one_card(ChainKind::FixedClosing, false, false).expect("one card");
-    for (indexed, split) in [(true, false), (false, true)] {
-        let e = fixed_on_one_card(ChainKind::FixedClosing, indexed, split)
-            .expect_err("the fixed chain on two cards");
-        assert!(e.contains("one card only"), "{e}");
-        fixed_on_one_card(
-            ChainKind::Bound([1; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
-            indexed,
-            split,
-        )
-        .expect("today's chain");
-    }
-}
-
-/// Closing chain piece 3 (box CPU half): the fixed chain end to end on the lean fixture: level 1
-/// closing, level 2 (the leg over it) closing, level 3 (the leg over level 2) evaluated, each
-/// proved and verified natively; the child's words come out unchanged through the two legs; one
-/// level-1 word changed is refused by the last level under the honest words.
-#[test]
-#[ignore = "proves two leg levels; box CPU"]
-fn the_fixed_chain_proves_three_levels_closing_closing_evaluated() {
-    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, levers_bound};
-    let _fast = test_format::set(Some(2));
-    let hasher = super::hash::HasherKind::Poseidon1W16;
-    let last = DEFAULT_BLOCK_LAST;
-    let program = super::b3l_wlfm_tests::honest();
-    let mut builds = vec![
-        build_wlfm_under(
-            &program,
-            hasher,
-            WlfmRate::Two,
-            levers_bound(last, ChainKind::FixedClosing, 1, false),
-            true,
-        )
-        .expect("level 1 builds"),
-    ];
-    let mut proofs = vec![prove_wlfm(&program, &builds[0], &[]).expect("level 1 proves")];
-    for index in 2..=3usize {
-        let (cb, cp) = (&builds[index - 2], &proofs[index - 2]);
-        let kind = ChainKind::after(&cb.artifacts);
-        assert_eq!(
-            kind,
-            ChainKind::FixedClosing,
-            "level {index}: above a closing level"
-        );
-        let child = WlfmChild {
-            artifacts: cb.artifacts.without_columns(),
-            num_public_words: cp.public_words.len(),
-            cap_mux: None,
-        };
-        let leg = wlfm_leg_program(&child).expect("the leg emits");
-        let arena = wlfm_leg_arena(&child, cp).expect("the arena builds");
-        let build = build_wlfm_under(
-            &leg,
-            hasher,
-            WlfmRate::Two,
-            levers_bound(last, kind, index, index == 3),
-            true,
-        )
-        .unwrap_or_else(|e| panic!("level {index} builds: {e}"));
-        let want = if index == 3 {
-            WlfmPrep::Evaluated
-        } else {
-            WlfmPrep::Closing
-        };
-        assert_eq!(build.artifacts.prep, want, "level {index}'s binding");
-        let proof = prove_wlfm(&leg, &build, &[arena])
-            .unwrap_or_else(|e| panic!("level {index} proves: {e}"));
-        builds.push(build);
-        proofs.push(proof);
-    }
-    for (k, (b, p)) in builds.iter().zip(&proofs).enumerate() {
-        verify_wlfm(&b.artifacts, p, &p.public_words)
-            .unwrap_or_else(|e| panic!("level {} verifies: {e}", k + 1));
-        println!(
-            "FIXED3 level {}: {:?} · {} words · {} groups",
-            k + 1,
-            b.artifacts.prep,
-            p.public_words.len(),
-            b.artifacts.sizes.len()
-        );
-    }
-    let words = |p: &super::wlfm::WlfmProof| -> Vec<super::word::LfmWord> {
-        p.public_words.iter().map(|(_, w)| *w).collect()
-    };
-    let w1 = words(&proofs[0]);
-    for k in 1..3 {
-        assert_eq!(
-            words(&proofs[k])[..w1.len()],
-            w1[..],
-            "level {}: the child's words unchanged",
-            k + 1
-        );
-    }
-    let mut changed = proofs[2].public_words.clone();
-    changed[0].1[0] += FE::one();
-    assert!(
-        verify_wlfm(&builds[2].artifacts, &proofs[2], &changed).is_err(),
-        "the last level under one changed level-1 word"
-    );
-}
-
-/// The lean fixture's build under the fixed chain's level-1 levers (closing).
-fn fixed_closing_build(program: &super::compiler::LfmProgram) -> super::wlfm::WlfmBuild {
-    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, levers_bound};
-    build_wlfm_under(
-        program,
-        super::hash::HasherKind::Poseidon1W16,
-        WlfmRate::Two,
-        levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false),
-        true,
-    )
-    .expect("the lean fixture builds under the fixed chain's level-1 levers")
+    .expect("the lean fixture builds under level-1 closing levers")
 }
 
 /// F4 T6 (review R-ROUTE2-F4 MED-2, MED-3): a VALID execution of a twin program that differs

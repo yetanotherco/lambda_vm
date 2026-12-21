@@ -20,12 +20,11 @@
 use std::collections::HashMap;
 
 use multilinear::whir_chain::{ArgueFormat, StackVars};
-use stark::multilinear_table::{ArguePlan, ArgueShape, argue_plan_packed};
+use stark::multilinear_table::{ArgueShape, argue_plan_packed};
 
 use crate::block_whir::BlockFrame;
 use crate::block_whir::slot_plan::{self, SlotSchedule};
 use crate::lfm::route2_counts::CountedBin;
-use crate::lfm::route2_routing::{self, StreamRoute};
 
 /// One table's template: what the per-statement rules read from its AIR at its height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,18 +124,9 @@ pub(crate) struct Desc {
     pub local: bool,
     pub argue: ArgueFormat,
     pub stack: StackVars,
-    /// Route 2 pair: the statement carries a split ([`route2_routing::statement_pair`]); selects
-    /// [`route2_routing::R2Profile::Pair`]. The frame front ends set it from the statement
-    /// ([`Self::with_pair`]); the keyed front end from its own statement.
-    pub pair: bool,
 }
 
 impl Desc {
-    /// This description for a statement that is (`pair`) or is not a pair statement.
-    pub(crate) fn with_pair(self, pair: bool) -> Self {
-        Self { pair, ..self }
-    }
-
     fn of_frame_with(frame: &BlockFrame, tmpls: Vec<KindTemplate>) -> Result<Self, String> {
         let refs = frame.airs.air_refs();
         Ok(Self {
@@ -151,7 +141,6 @@ impl Desc {
             local: frame.local_base.is_some(),
             argue: frame.config.format.argue,
             stack: frame.config.format.stack,
-            pair: false,
         })
     }
 
@@ -226,7 +215,6 @@ impl Desc {
             local: kf.local_base.is_some(),
             argue: kf.stacks.config.format.argue,
             stack: kf.stacks.config.format.stack,
-            pair: route2_routing::statement_pair(&statement),
         };
         Ok((kf, desc))
     }
@@ -236,14 +224,7 @@ impl Desc {
 /// group's class.
 #[derive(Clone, Debug)]
 pub(crate) struct AdmitOut {
-    pub schedule: SlotSchedule,
-    /// Each group's stack (its opening shape is `(n_stack, num_polys)`).
-    pub layouts: Vec<multilinear::stacking::StackedLayout>,
     pub caps: Vec<Option<usize>>,
-    pub routes: Vec<StreamRoute>,
-    /// The statement's entry profile ([`route2_routing::R2Profile::select`]); rules 5, 6 and 9
-    /// are enforced at its caps.
-    pub profile: route2_routing::R2Profile,
 }
 
 /// Which rules the core enforces (tests' mutants leave rule 4 or 5 out, as governance's `skip`).
@@ -251,18 +232,11 @@ pub(crate) struct AdmitOut {
 pub(crate) struct Enforce {
     /// Rule 4: no bin over its class's step capacity.
     pub rule4: bool,
-    /// Rule 5: kind degrees, full K, last-K senders, opening envelopes, the fixed routes, the
-    /// local leaf's plan and the routed streams' caps. Off: every route is returned unchecked
-    /// (`stream_routes_checked(.., false)`).
-    pub rule5: bool,
 }
 
 impl Enforce {
     #[cfg(test)]
-    pub(crate) const ALL: Self = Self {
-        rule4: true,
-        rule5: true,
-    };
+    pub(crate) const ALL: Self = Self { rule4: true };
 }
 
 /// Per-part seconds of [`admit`] (stacks + classes, rule 3, rule 4, rule 5).
@@ -305,22 +279,6 @@ fn class_shapes(
         });
     }
     (idx, shapes)
-}
-
-/// D12 routes the native first-fit bins, with one tree per local member.
-pub(crate) fn local_plan_fits_leaf(plan: &ArguePlan, members: usize) -> bool {
-    let mut seen = vec![false; members];
-    plan.chunks.len() == members
-        && plan.chunks.iter().all(|c| c.count == 1)
-        && plan.bins.iter().all(|bin| {
-            !bin.is_empty()
-                && bin.windows(2).all(|w| w[0] < w[1])
-                && bin.iter().all(|&member| {
-                    seen.get_mut(member)
-                        .is_some_and(|used| !std::mem::replace(used, true))
-                })
-        })
-        && seen.into_iter().all(|used| used)
 }
 
 /// ★ Governance rules 3, 4 and 5 (without D10's instance check, which sits beside rule 8): the
@@ -542,9 +500,6 @@ pub(crate) fn admit(
 
     // ---- Rule 4: every bin's ladder, the class caps (`counted_bins`, `ladder_caps`).
     let r4 = |e: String| (4usize, e);
-    let r5 = |e: String| (5usize, e);
-    let last_k = slot_plan::last_k(&schedule.classes);
-    let mut unsupported_local = None;
     let mut bins = Vec::new();
     let mut plans: Vec<Option<(Vec<usize>, stark::multilinear_table::ArguePlan)>> =
         (0..groups.len()).map(|_| None).collect();
@@ -572,19 +527,6 @@ pub(crate) fn admit(
         for &(local, which) in streams {
             let (idx, shapes) = class_shapes(&ms, which);
             let plan = argue_plan_packed(&shapes, bin_log_cells, pack);
-            if enforce.rule5
-                && local
-                && (class == 'F' || Some(g) == last_k)
-                && unsupported_local.is_none()
-                && !local_plan_fits_leaf(&plan, idx.len())
-            {
-                unsupported_local = Some(r5(format!(
-                    "route 2 D12: group {g}'s native local plan is outside the one-tree-per-member \
-                     route ({} members, bins {:?})",
-                    idx.len(),
-                    plan.bins
-                )));
-            }
             for (k, bin) in plan.bins.iter().enumerate() {
                 let input_vars: Vec<usize> = bin
                     .iter()
@@ -627,110 +569,6 @@ pub(crate) fn admit(
     let caps: Vec<Option<usize>> = classes.iter().map(|c| c.and_then(cap_of)).collect();
     let t3 = std::time::Instant::now();
 
-    // ---- Rule 5: local plan, kind degrees, full K, last-K senders, opening shapes, routes.
-    if let Some(refusal) = unsupported_local {
-        return Err(refusal);
-    }
-    if enforce.rule5 {
-        for &air in &d.order {
-            let t = tm(air).map_err(r5)?;
-            let kind = &d.kinds[air];
-            if crate::lfm::route2_phase_c::kind_degree(kind) != Some(t.degree) {
-                return Err(r5(format!(
-                    "route 2: table {air} (kind {kind}) has degree {}, the kind's is {:?}",
-                    t.degree,
-                    crate::lfm::route2_phase_c::kind_degree(kind)
-                )));
-            }
-            if t.shifted {
-                return Err(r5(format!(
-                    "route 2: table {air} (kind {kind}) reads a shifted row"
-                )));
-            }
-        }
-        route2_routing::check_full_k(&schedule).map_err(r5)?;
-        route2_routing::check_last_k_senders(&schedule).map_err(r5)?;
-        if d.stack.get() != crate::lfm::route2_open::OPENING_STACK_CAP {
-            return Err(r5(format!(
-                "route 2: a stack cap of {}, the openings' envelope is written for {}",
-                d.stack.get(),
-                crate::lfm::route2_open::OPENING_STACK_CAP
-            )));
-        }
-        for (g, layout) in layouts.iter().enumerate() {
-            let (h, t) = (layout.n_stack(), layout.num_polys());
-            let class = classes[g].ok_or_else(|| r5(format!("route 2: group {g}: no class")))?;
-            let ok = crate::lfm::route2_open::opening_allowed(class, Some(g) == last_k, h, t);
-            if !ok {
-                return Err(r5(format!(
-                    "route 2: group {g} (class {class}) opens 2^{h} in {t} polynomials, outside \
-                     the entry's envelope"
-                )));
-            }
-        }
-    }
-    let mut routes = Vec::new();
-    // Piece 2: the routed (not fixed) streams, every check but the caps passed; the profile is
-    // selected over them, then rule 5's caps are checked at it.
-    let mut routed = Vec::new();
-    for (g, _) in groups.iter().enumerate() {
-        let class = classes[g].ok_or_else(|| r5(format!("group {g}: no class")))?;
-        let fixed = if class == 'K' && Some(g) != last_k {
-            Some(route2_routing::full_k_route())
-        } else {
-            route2_routing::fixed_route(class)
-        };
-        let rcaps = route2_routing::route_caps(class);
-        if rcaps.is_none() && fixed.is_none() {
-            continue;
-        }
-        let (idx, plan) = plans[g]
-            .as_ref()
-            .ok_or_else(|| r5(format!("group {g}: no plan")))?;
-        let route = route2_routing::route_of_plan(
-            g,
-            class,
-            plan,
-            idx,
-            &schedule.member_slots[g],
-            bin_log_cells,
-        );
-        if !enforce.rule5 {
-            if fixed.is_none() {
-                routed.push(route.clone());
-            }
-            routes.push(route);
-            continue;
-        }
-        if let Some(f) = fixed {
-            route2_routing::check_fixed_route(&route, &f).map_err(r5)?;
-            continue;
-        }
-        rcaps.ok_or_else(|| r5("a routed class without caps".into()))?;
-        route2_routing::check_route(&route).map_err(r5)?;
-        routed.push(route);
-    }
-    let group_cols: Vec<Vec<usize>> = {
-        let width = |air: usize| d.tmpls.get(air).map_or(0, |t| t.width);
-        let mut at = 0usize;
-        d.sizes
-            .iter()
-            .map(|&size| {
-                let cols = d.order[at..at + size].iter().map(|&t| width(t)).collect();
-                at += size;
-                cols
-            })
-            .collect()
-    };
-    let profile = route2_routing::R2Profile::select(d.pair, &classes, &group_cols, &routed);
-    if enforce.rule5 {
-        for route in routed {
-            let rcaps = (profile.rect_caps())(route.class)
-                .ok_or_else(|| r5("a routed class without caps".into()))?;
-            route2_routing::check_caps(&route, rcaps).map_err(r5)?;
-            routes.push(route);
-        }
-    }
     let t4 = std::time::Instant::now();
     if let Some(l) = laps {
         *l = [
@@ -740,13 +578,7 @@ pub(crate) fn admit(
             (t4 - t3).as_secs_f64(),
         ];
     }
-    Ok(AdmitOut {
-        schedule,
-        layouts,
-        caps,
-        routes,
-        profile,
-    })
+    Ok(AdmitOut { caps })
 }
 
 #[cfg(all(test, not(feature = "blake2b-320")))]
@@ -781,7 +613,6 @@ pub(crate) mod tests {
             local: true,
             argue: config.format.argue,
             stack: config.format.stack,
-            pair: false,
         };
         let named = "group 0: class W with a local sender";
         match admit(&desc(0), Enforce::ALL, None) {
@@ -982,12 +813,9 @@ pub(crate) mod census {
                     .or_else(|_| {
                         crate::lfm::levels_file::BlockLevelsFile::from_range_published(&bytes, None)
                     })
-                    .or_else(|_| {
-                        crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(&bytes, None)
-                    })
-                    .ok()?
-                    .1
-                    .statement;
+                    .map(|(_, f)| f.statement)
+                    .or_else(|_| crate::lfm::levels_file::statement_of_any_version(&bytes))
+                    .ok()?;
                 let name = path
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())

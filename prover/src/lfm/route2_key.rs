@@ -420,58 +420,6 @@ impl PrevShape {
             cap_mux,
         })
     }
-
-    /// ★ The fixed chain's LAST level (level `level_count`) built from this shape alone: the level
-    /// below's artifacts under the verifier's OWN rate and levers (code constants, never the
-    /// entry's) and `roots` (the provenance's closing roots of that level), their identity
-    /// required to be `prev_id`; then the last level's program emitted over them and its columns
-    /// built ([`crate::lfm::levels::fixed_last_from_prev`]). No lower level is derived.
-    pub(crate) fn last_artifacts(
-        &self,
-        compression: ProofCompression,
-        level_count: usize,
-        prev_id: &Node,
-        roots: Vec<Node>,
-    ) -> Result<crate::lfm::wlfm::WlfmArtifacts, String> {
-        use crate::lfm::levels::{ChainKind, LEVEL_RATE, fixed_last_from_prev, levers_bound};
-        use crate::lfm::merkle_cap::CapMux;
-        if level_count < 2 {
-            return Err("a fixed chain of one level has no level below its last".into());
-        }
-        let last = compression.last();
-        let index = level_count - 1;
-        let levers = levers_bound(last, ChainKind::FixedClosing, index, false);
-        let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-        let b3l = stated_hash_shape(&self.b3l)?;
-        let prev = crate::lfm::wlfm::closing_artifacts_from_shape(
-            self.lfm_chunks.iter().map(|c| u(c)).collect(),
-            b3l,
-            LEVEL_RATE,
-            levers,
-            self.rounds,
-            roots,
-        )?;
-        if &prev.program_id != prev_id {
-            return Err(
-                "the entry's stated level below the last is not its recorded identity (KEY \
-                 MISMATCH)"
-                    .into(),
-            );
-        }
-        let cap_mux = match self.cap_mux {
-            0 => None,
-            1 => Some(CapMux::Plain),
-            2 => Some(CapMux::Packed),
-            _ => Some(CapMux::Indexed),
-        };
-        fixed_last_from_prev(
-            prev,
-            self.num_public_words as usize,
-            cap_mux,
-            level_count,
-            compression,
-        )
-    }
 }
 
 /// Rebuild only hash-table geometry supported by this suite.
@@ -574,39 +522,6 @@ impl LastShape {
             b3l,
             rounds,
         })
-    }
-
-    /// ★ The last level's artifacts: this shape under the verifier's OWN rate and levers for the
-    /// last level of a `level_count`-level fixed chain at `compression` (code constants, never the
-    /// entry's), and `roots`, the provenance's last closing roots. No program is derived.
-    pub(crate) fn artifacts(
-        &self,
-        compression: ProofCompression,
-        level_count: usize,
-        roots: Vec<Node>,
-    ) -> Result<crate::lfm::wlfm::WlfmArtifacts, String> {
-        use crate::lfm::levels::{ChainKind, levers_bound};
-        let last = compression.last();
-        let levers = levers_bound(last, ChainKind::FixedClosingHost, level_count, true);
-        // The identity binds the effective round form, so the stored form must match it.
-        if let Some(shrink) = levers.shrink
-            && self.rounds != Some(shrink)
-        {
-            return Err(format!(
-                "the committed final's round form must match its shrink {shrink} (KEY MISMATCH)"
-            ));
-        }
-        let rate = last.rate;
-        let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-        let b3l = stated_hash_shape(&self.b3l)?;
-        crate::lfm::wlfm::closing_artifacts_from_shape(
-            self.lfm_chunks.iter().map(|c| u(c)).collect(),
-            b3l,
-            rate,
-            levers,
-            self.rounds,
-            roots,
-        )
     }
 }
 

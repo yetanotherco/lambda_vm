@@ -229,13 +229,6 @@ pub(crate) enum ChainKind {
     /// ([`WlfmPrep::Digested`]), the last evaluated with its identity bound
     /// ([`WlfmPrep::EvaluatedBound`]); the keyed cuts ([`level_cuts`]).
     Bound(multilinear::whir_commit::Commitment),
-    /// Route 2's fixed chain: every non-last level on one closing stack ([`WlfmPrep::Closing`]:
-    /// its identity holds its own roots, no statement), the last evaluated
-    /// ([`WlfmPrep::Evaluated`]); the keyed cuts ([`level_cuts`]). The statement is bound only
-    /// through the published words (ruling D-a).
-    FixedClosing,
-    /// The same inner chain with a separate opening of the final instruction prefix.
-    FixedClosingHost,
     /// ★ Design B change U ([`super::designb_tier`], feature `tier-key`): the levels above a
     /// digested level 1. Every non-last level on one closing stack ([`WlfmPrep::Closing`]), the
     /// last host-verified on its closing roots ([`WlfmPrep::ClosingHost`]); the keyed cuts and
@@ -247,15 +240,11 @@ pub(crate) enum ChainKind {
 }
 
 impl ChainKind {
-    fn is_fixed(self) -> bool {
-        matches!(self, Self::FixedClosing | Self::FixedClosingHost)
-    }
-
     /// The statement a bound chain's levels are bound to.
     pub(crate) fn statement(self) -> Option<multilinear::whir_commit::Commitment> {
         match self {
             Self::Bound(id) => Some(id),
-            Self::FixedClosing | Self::FixedClosingHost | Self::TierClosing | Self::Unbound => None,
+            Self::TierClosing | Self::Unbound => None,
         }
     }
 
@@ -274,7 +263,6 @@ impl ChainKind {
         }
         match child.bound {
             Some(id) => Self::Bound(id),
-            None if child.prep == WlfmPrep::Closing => Self::FixedClosing,
             None => Self::Unbound,
         }
     }
@@ -292,13 +280,6 @@ pub(crate) fn level1_kind(plan: &WhirBlockPlan) -> ChainKind {
     ChainKind::Bound(*plan.id())
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Piece 1's mutant: on this thread, the keyed cuts follow today's rule (a statement-bound
-    /// chain only), so the fixed chain takes none.
-    pub(crate) static CUTS_ON_STATEMENT_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// The levers level `index` proves under, the last when `is_last`, in a chain of kind `kind`
 /// ([`ChainKind`]): its binding ([`levers_bound_uncut`]) and its keyed cuts, [`level_cuts`] for
 /// today's chain and the fixed chain alike (D-b: cost only; the identity folds the shape), none
@@ -313,13 +294,8 @@ pub(crate) fn levers_bound(
     let levers = levers_bound_uncut(last, kind, is_last);
     // Design B1: today's chain's digested level 1 takes its send counts as witness.
     let witness_mult = level1_witness_mult(kind, index, is_last, levers.prep);
-    #[cfg(test)]
-    let statement_only = CUTS_ON_STATEMENT_ONLY.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let statement_only = false;
     let cut = match kind {
         ChainKind::Bound(_) | ChainKind::TierClosing => true,
-        ChainKind::FixedClosing | ChainKind::FixedClosingHost => !statement_only,
         ChainKind::Unbound => false,
     };
     WlfmLevers {
@@ -380,38 +356,20 @@ pub(crate) fn level_lean_tail(index: usize) -> Option<u32> {
 }
 
 /// ★ The lean tail log of level `index` (from 1) of a chain of `kind`, a verifier constant of the
-/// level: route 2's fixed chain ([`ChainKind::FixedClosing`]) cuts every level from
-/// [`FIXED_DEPTH3_LEVEL`] on at [`super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG`] (each lean
-/// family's remainder below 2^16 in one padded chunk: fewer tables in the final, 24 B a column of
-/// each); every other level takes [`level_lean_tail`] (today's chain and the fixed chain's levels 1
-/// and 2 unchanged). ONE function: [`next_program`] applies it to every level program above level
-/// 1, so the prover's chain driver, the key build and the key loader's re-derivation
-/// ([`fixed_chain`]) make the same program, and the depth-3 guard ([`fixed_depth3_fits`]) reads
-/// the level prepared from that program: the layout it bounds is the one the proof has.
-///
-/// The fixed chain's rule does not read the slot grouping ([`crate::block_whir::ROUTE2_SLOT_GROUPS`],
-/// a level-1 matter, off under `blake2b-320` until the 160-bit leaf is ported): a closing chain's
-/// upper levels are leg programs, the same under either grouping.
+/// level: [`level_lean_tail`] for every kind. ONE function: [`next_program`] applies it to every
+/// level program above level 1.
 pub(crate) fn chain_lean_tail(kind: ChainKind, index: usize) -> Option<u32> {
-    match kind {
-        kind if kind.is_fixed() && index >= FIXED_DEPTH3_LEVEL => {
-            Some(super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG)
-        }
-        // PoC (design B full): today's chain's upper levels keep level_lean_tail. The 2^16 tail
-        // (int2-poc) together with canon-tiers pushed the two-card level 3 past the c4 wrap
-        // bound (4 levels, +0.5-0.8 s); either alone keeps 3 levels, canon-tiers alone is faster.
-        _ => level_lean_tail(index),
-    }
+    // PoC (design B full): today's chain's upper levels keep level_lean_tail. The 2^16 tail
+    // (int2-poc) together with canon-tiers pushed the two-card level 3 past the c4 wrap
+    // bound (4 levels, +0.5-0.8 s); either alone keeps 3 levels, canon-tiers alone is faster.
+    let _ = kind;
+    level_lean_tail(index)
 }
 
 /// [`levers_bound`] before its keyed cuts.
 fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLevers {
     // Compression 3's own query grind is design W's ([`super::last_level::W_LAST_GRIND`]): the
     // fixed chain of the same profile keeps the format's.
-    let last = LastLevel {
-        grind: last.grind.filter(|_| !kind.is_fixed()),
-        ..last
-    };
     match kind {
         // Design B change U: one closing stack a level, the last host-verified on its roots.
         ChainKind::TierClosing if !is_last => WlfmLevers {
@@ -430,18 +388,6 @@ fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLe
         ChainKind::Bound(_) if !is_last => WlfmLevers {
             prep: WlfmPrep::Digested,
             ..level_levers()
-        },
-        // The fixed chain's non-last levels on ONE closing stack each (the G2 form).
-        kind if kind.is_fixed() && !is_last => WlfmLevers {
-            prep: WlfmPrep::Closing,
-            ..levers_for(last, is_last)
-        },
-        // Lane 125 (160-bit suite): the fixed chain's LAST level commits its instruction prefix on
-        // one closing stack too, verified by the host against the key's closing roots
-        // ([`WlfmPrep::ClosingHost`]): the verifier holds no column and derives none.
-        ChainKind::FixedClosingHost => WlfmLevers {
-            prep: WlfmPrep::ClosingHost,
-            ..levers_for(last, is_last)
         },
         _ => {
             let levers = levers_for(last, is_last);
@@ -512,212 +458,8 @@ fn poc_plan_chain(
     Err(format!("G2 PLAN: no last level in {MAX_LEVELS}"))
 }
 
-/// ★ Lane 125: the fixed chain's LAST level (level `index`) from the level below it alone, as
-/// [`fixed_chain`] builds it: the W-leg over `prev` (a closing level's shape-only artifacts, its
-/// stated public word count and cap check), prepared under the chain's own stop and levers at
-/// `compression`. No lower level is derived. `Err` when the level so built is not the chain's last.
-pub(crate) fn fixed_last_from_prev(
-    prev: WlfmArtifacts,
-    num_public_words: usize,
-    cap_mux: Option<super::merkle_cap::CapMux>,
-    index: usize,
-    compression: ProofCompression,
-) -> Result<WlfmArtifacts, String> {
-    if prev.prep != WlfmPrep::Closing || ChainKind::after(&prev) != ChainKind::FixedClosing {
-        return Err("the fixed chain's last level is emitted over a closing level".into());
-    }
-    let (stop, last) = (compression.stop(), compression.last());
-    let rounds = prev.rounds;
-    let child = WlfmChild {
-        artifacts: prev,
-        num_public_words,
-        cap_mux,
-    };
-    let (program, _) = next_program(&child, index, false)?;
-    let _canon =
-        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
-    let pre = prepare_as_level_bound(
-        stop,
-        index,
-        last,
-        ChainKind::FixedClosing,
-        |rate, levers| prepare_level_packs_as(&program, rate, levers, rounds, false, false),
-    )?;
-    let build = pre.commit(StackPlace::Host)?;
-    if level_more(stop, index, &build) {
-        return Err(format!("the fixed chain's level {index} is not its last"));
-    }
-    Ok(build.artifacts)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tests only: on this thread, [`fixed_chain`]'s level 1 is replaced by an inadmissible one
-    /// ([`inadmissible_for_test`]) before the validator.
-    pub(crate) static FIXED_L1_INADMISSIBLE_FOR_TEST: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-/// N6 (D-ROUTE2-FIXED-ADMISSION section 4, the file line): the first level that may take the
-/// wrap, a verifier constant of the chain kind: level 2 for today's chain (unchanged), level 3 for
-/// route 2's fixed chain (its level 2 is a closing level). The fixed chain wraps at level 3 only
-/// under the depth-3 guard ([`fixed_depth3_fits`]); otherwise at level 4, as before.
-pub(crate) fn wrap_min_level(kind: ChainKind) -> usize {
-    match kind {
-        ChainKind::FixedClosing | ChainKind::FixedClosingHost => FIXED_DEPTH3_LEVEL,
-        ChainKind::Bound(_) | ChainKind::TierClosing | ChainKind::Unbound => 2,
-    }
-}
-
-/// D-ROUTE2-DEPTH3-GUARD: the guarded level of route 2's fixed chain (a wrap there must pass
-/// [`fixed_depth3_fits`]; a wrap at a later level is not guarded).
-pub(crate) const FIXED_DEPTH3_LEVEL: usize = 3;
-
-/// The level at which route 2's fixed chain may take [`ProofCompression::FiveWide`]'s final
-/// (the 160-bit build): where compression 5's two-polynomial final does not fit and a fifth level
-/// would follow.
-pub(crate) const FIXED_WIDE_LEVEL: usize = 4;
-
-/// ★ The c5w3 selector, ONE rule for the prover's chain, the key build and `--check-key`: a
-/// fixed chain asked for compression 5 (`stop`, `last` its) whose level-4 candidate `a` misses
-/// compression 5's two-polynomial final takes [`ProofCompression::FiveWide`]'s there when it fits
-/// that final's three polynomials. `Some(FiveWide)` then; `None` keeps compression 5 (and the
-/// chain goes on). A function of the candidate's shapes and verifier constants; a fixed tuple's
-/// chain is one program per level, so the choice is the tuple's (the key records it).
-pub(crate) fn fixed_wide_final(
-    stop: LevelStop,
-    last: LastLevel,
-    kind: ChainKind,
-    index: usize,
-    a: &WlfmArtifacts,
-) -> Result<Option<ProofCompression>, String> {
-    let Some(wide) = ProofCompression::WIDE else {
-        return Ok(None);
-    };
-    let five = ProofCompression::Five;
-    let LevelStop::Wrap { polys: five_polys } = five.stop() else {
-        return Ok(None);
-    };
-    if !kind.is_fixed()
-        || index != FIXED_WIDE_LEVEL
-        || stop != five.stop()
-        || last != five.last()
-        || fits_wrap(a, last.rate, five_polys)?
-    {
-        return Ok(None);
-    }
-    let LevelStop::Wrap { polys } = wide.stop() else {
-        return Ok(None);
-    };
-    Ok(fits_wrap(a, wide.last().rate, polys)?.then_some(wide))
-}
-
-/// D-ROUTE2-DEPTH3-GUARD: the fixed file's size line (300 KiB), a prover-side target that decides
-/// the depth; the verifier refuses only past [`super::levels_file::MAX_PUBLISHED_BYTES`]. Under
-/// `security-160` (PoC, D-160-FASTVERIFY section 3): the c5 candidate line, 600 KiB, priced beside
-/// the actual files before it is pinned (160-bit ordinary c5 files are 540-569 kB, so the 128 line
-/// would send every 160 chain to level 4).
-#[cfg(not(feature = "security-160"))]
-pub(crate) const FIXED_FILE_LINE: usize = 307_200;
-#[cfg(feature = "security-160")]
-pub(crate) const FIXED_FILE_LINE: usize = 614_400;
-
-/// The fixed file's bytes outside the statement and the tight body: the outer header (`LVBLOCK3`
-/// magic 8, version 1, compression 1) and the last level's (`LVLF` magic 4, version, compression and
-/// wire code 3, the point-set count `varint(0)` 1).
-pub(crate) const FIXED_FILE_FRAME: usize = 8 + 2 + 4 + 3 + 1;
-
-#[cfg(test)]
-thread_local! {
-    /// Tests only (the guard's mutant): on this thread, [`fixed_depth3_fits`]'s verdict is flipped.
-    pub(crate) static DEPTH3_GUARD_FLIPPED_FOR_TEST: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-/// The depth-3 line in bytes: whether `frame + statement cap + bound` is at or under `line`.
-/// Pure arithmetic, so the boundary has its own test.
-pub(crate) fn fits_under(bound: usize, line: usize) -> bool {
-    FIXED_FILE_FRAME + super::levels_file::FIXED_STATEMENT_CAP + bound <= line
-}
-
-/// The depth-3 guard's body bound ([`fixed_depth3_fits`]): [`super::wire::tight_bytes_max`] of
-/// `last`'s tight shape, its tables (and so its lean tail, [`chain_lean_tail`]) the prepared
-/// level's own. Shape only.
-pub(crate) fn fixed_depth3_body_bound(last: &WlfmArtifacts) -> Result<usize, String> {
-    let shape = super::wire::TightShape::of(last)?;
-    let zeros = super::wire::known_zero_factors(last)?;
-    let state = super::whir_block::FixedWordsShape::of_fixed_leaf().state_words;
-    let parts = super::wire::tight_bytes_max(&shape, state, Some(&zeros))?;
-    let named: Vec<String> = parts
-        .named()
-        .iter()
-        .filter(|(_, b)| *b != 0)
-        .map(|(n, b)| format!("{n} {b}"))
-        .collect();
-    eprintln!(
-        "R2 DEPTH3 BOUND parts: {} | tables {} groups {} tables/group {:?}",
-        named.join(" · "),
-        last.table_num_vars.len(),
-        last.sizes.len(),
-        last.sizes,
-    );
-    Ok(parts.total())
-}
-
-/// ★ D-ROUTE2-DEPTH3-GUARD: whether route 2's fixed chain takes the wrap at level 3, given level
-/// 3's artifacts prepared as the last level. The file's most bytes, from the shape alone: the frame,
-/// the statement cap and [`super::wire::tight_bytes_max`] of the last level's tight shape (every
-/// per-proof choice at its most expensive, values the verifier pins to zero charged as zero), at or
-/// under [`FIXED_FILE_LINE`]. A pure function of the artifacts and verifier constants: no
-/// environment word, no proof, no file. ONE function for the prover's chain driver, the key build
-/// and the loader's re-derivation ([`prepare_as_level_bound`]).
-pub(crate) fn fixed_depth3_fits(last: &WlfmArtifacts) -> Result<bool, String> {
-    let t = std::time::Instant::now();
-    let bound = fixed_depth3_body_bound(last)?;
-    let fits = fits_under(bound, FIXED_FILE_LINE);
-    #[cfg(test)]
-    let fits = fits != DEPTH3_GUARD_FLIPPED_FOR_TEST.with(std::cell::Cell::get);
-    eprintln!(
-        "R2 DEPTH3 GUARD bound {} B (frame {FIXED_FILE_FRAME} + statement cap {} + body {bound}) \
-         line {FIXED_FILE_LINE}: wrap at level {} ({:.1} ms)",
-        FIXED_FILE_FRAME + super::levels_file::FIXED_STATEMENT_CAP + bound,
-        super::levels_file::FIXED_STATEMENT_CAP,
-        if fits { 3 } else { 4 },
-        t.elapsed().as_secs_f64() * 1e3
-    );
-    Ok(fits)
-}
-
-/// Closing chain piece 3: route 2's fixed chain proves on ONE card only (the G2 path: its closing
-/// stacks are committed and opened on the one card; the closing binding was never built for indexed
-/// cards, the levels' two-card split or the cluster's levels, which bind today's chain). Refused by
-/// name when either card mode is on.
-///
-/// The one environment read on a fixed-kind build: in a cuda build the two card modes come from the card words
-/// (`multilinear::gpu::has_indexed_cards`, `levels_split_acts`); a set word can only make the load
-/// refuse by this name, never change the derived chain. A cuda-less build answers both with
-/// constants.
-pub(crate) fn fixed_on_one_card(
-    kind: ChainKind,
-    indexed_cards: bool,
-    two_card_split: bool,
-) -> Result<(), String> {
-    if kind.is_fixed() && (indexed_cards || two_card_split) {
-        return Err(format!(
-            "route 2's fixed chain proves on one card only (indexed cards {indexed_cards}, the \
-             levels' two-card split {two_card_split})"
-        ));
-    }
-    Ok(())
-}
-
-/// Whether this process names more than one card (`LAMBDA_VM_CARDS`). Route 2 pair, piece 5: a
-/// cluster process names its ONE card there, which is one card for the fixed chain. A cuda-less
-/// build (the published verifier) has no indexed card.
-fn several_explicit_cards() -> bool {
-    multilinear::gpu::has_indexed_cards()
-        && std::env::var("LAMBDA_VM_CARDS").map_or(true, |cards| cards.contains(','))
-}
+/// The first level that may take the wrap: level 2 (level 1 is the block's leaf).
+pub(crate) const WRAP_MIN_LEVEL: usize = 2;
 
 /// Tests only: [`prepare_as_level_bound`] with no statement (the unbound
 /// chain).
@@ -773,7 +515,7 @@ fn canon_choose(
         let polys = layouts.iter().map(|l| l.num_polys()).sum();
         let is_last = match stop {
             LevelStop::Wrap { polys } => {
-                index >= wrap_min_level(kind) && fits_wrap_shapes(&f.shapes, last.rate, polys)?
+                index >= WRAP_MIN_LEVEL && fits_wrap_shapes(&f.shapes, last.rate, polys)?
             }
             _ => is_last_level(stop, index, f.sizes.len()),
         };
@@ -790,7 +532,7 @@ fn canon_choose(
             let slow_polys: usize = layouts.iter().map(|l| l.num_polys()).sum();
             let slow_last = match stop {
                 LevelStop::Wrap { polys } => {
-                    index >= wrap_min_level(kind) && fits_wrap(a, last.rate, polys)?
+                    index >= WRAP_MIN_LEVEL && fits_wrap(a, last.rate, polys)?
                 }
                 _ => is_last_level(stop, index, a.sizes.len()),
             };
@@ -1135,7 +877,6 @@ pub(crate) fn prepare_as_level_bound(
 ) -> Result<WlfmPrebuild, String> {
     let kind: ChainKind = kind.into();
     let bound = kind.statement();
-    fixed_on_one_card(kind, several_explicit_cards(), levels_split_acts())?;
     check_last_level_format(last)?;
     let format_at = |last: LastLevel, is_last: bool| level_format(index, last, kind, is_last);
     let (rate, levers) = format_at(last, known_last(stop, index));
@@ -1147,8 +888,6 @@ pub(crate) fn prepare_as_level_bound(
     let a = pre.artifacts();
     // The polynomial bound a wrap was taken under (the stop's).
     let mut wrap_polys = None;
-    // The final this level takes when it is the last: the chain's, or the c5w3 selector's.
-    let mut final_last = last;
     let is_last = match stop {
         LevelStop::Wrap { polys } => {
             if kind == ChainKind::Unbound || !last.evaluated {
@@ -1156,23 +895,13 @@ pub(crate) fn prepare_as_level_bound(
                     "a wrap needs evaluated binding and a host-evaluated last level".into(),
                 );
             }
-            // c5w3's own wrap is taken from level 4 on only (where the selector takes it).
+            // c5w3's own wrap was taken from level 4 on only (by the removed fixed chain's
+            // selector); kept so that a c5w3 ask derives as before.
             let wide_own = ProofCompression::WIDE.is_some_and(|w| last == w.last());
-            let min = if wide_own {
-                wrap_min_level(kind).max(FIXED_WIDE_LEVEL)
-            } else {
-                wrap_min_level(kind)
-            };
-            let mut fits = index >= min && fits_wrap(a, last.rate, polys)?;
+            let min = if wide_own { 4 } else { WRAP_MIN_LEVEL };
+            let fits = index >= min && fits_wrap(a, last.rate, polys)?;
             if fits {
                 wrap_polys = Some(polys);
-            } else if let Some(wide) = fixed_wide_final(stop, last, kind, index, a)? {
-                fits = true;
-                final_last = wide.last();
-                wrap_polys = Some(match wide.stop() {
-                    LevelStop::Wrap { polys } => polys,
-                    _ => polys,
-                });
             }
             if !fits && index >= MAX_LEVELS {
                 return Err(format!(
@@ -1183,9 +912,6 @@ pub(crate) fn prepare_as_level_bound(
         }
         _ => is_last_level(stop, index, a.sizes.len()),
     };
-    if final_last != last {
-        check_last_level_format(final_last)?;
-    }
     // Design B: the recut last level's shape, only now that the level is known to be the last.
     let recut = super::wlfm::canon_tiers::CANON_TIERS
         && !super::wlfm::canon_tiers::in_trial()
@@ -1198,7 +924,7 @@ pub(crate) fn prepare_as_level_bound(
         }
         super::wlfm::canon_tiers::bind_recut();
     }
-    let (want_rate, want_levers) = format_at(final_last, is_last);
+    let (want_rate, want_levers) = format_at(last, is_last);
     let finish = |mut pre: WlfmPrebuild| -> Result<WlfmPrebuild, String> {
         if pre.artifacts().prep.is_bound() {
             pre.bind(bound.ok_or("a bound level is bound to a statement")?)?;
@@ -1212,30 +938,13 @@ pub(crate) fn prepare_as_level_bound(
         }
         Ok(pre)
     };
-    // The depth-3 guard: route 2's fixed chain wraps at level 3 only when the file is bounded
-    // under the line; otherwise this level is not the last (the prebuild under every level's
-    // levers, `pre`, which is never prepared as the last: `known_last` is false under a wrap stop),
-    // and the chain goes on to level 4, as before the guard.
-    let guarded = is_last && kind.is_fixed() && index == FIXED_DEPTH3_LEVEL;
     if !recut && (a.rate, a.levers()) == (want_rate, want_levers) {
-        if guarded && !fixed_depth3_fits(pre.artifacts())? {
-            // Unreachable in production (the last level is evaluated, every other closing): a
-            // level 3 whose last prebuild is its every-level one cannot go on to level 4.
-            return Err(
-                "the fixed chain: level 3 is over the depth-3 line and has no non-last \
-                        prebuild"
-                    .into(),
-            );
-        }
         if let Some(p) = wrap_polys {
             check_wrap_shape(pre.artifacts(), p)?;
         }
         return finish(pre);
     }
     let last_pre = prepare(want_rate, want_levers)?;
-    if guarded && !fixed_depth3_fits(last_pre.artifacts())? {
-        return finish(pre);
-    }
     if let Some(p) = wrap_polys {
         check_wrap_shape(last_pre.artifacts(), p)?;
     }
@@ -1265,10 +974,7 @@ pub(crate) fn last_path_form(kind: ChainKind) -> multilinear::whir_chain::PathFo
         ChainKind::TierClosing => PathForm::Frontier,
         // Two cards: the range join, when it is the last level.
         ChainKind::Bound(_) if TIER_KEY => PathForm::Frontier,
-        ChainKind::Bound(_)
-        | ChainKind::FixedClosing
-        | ChainKind::FixedClosingHost
-        | ChainKind::Unbound => PathForm::Capped,
+        ChainKind::Bound(_) | ChainKind::Unbound => PathForm::Capped,
     }
 }
 
@@ -8325,50 +8031,6 @@ struct Worded {
 /// The first eight bytes of an id, in hex (a refusal's text).
 fn short_hex(id: &[u8]) -> String {
     id[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Route 2's fixed file of a fixed chain's levels (`levels`, `proofs`: every level closing but
-/// the last) over `statement`: the published header and statement, the fixed last-level header
-/// with no digested points, the tight last proof; read back before it is handed on. The fixed
-/// chain's runners that wrote it are removed and nothing calls it now.
-pub fn fixed_file_of(
-    plan: &WhirBlockPlan,
-    statement: &crate::block_whir::OwnedBlockStatement,
-    levels: &[Level],
-    proofs: &[WlfmProof],
-    compression: ProofCompression,
-) -> Result<Vec<u8>, String> {
-    let preps: Vec<WlfmPrep> = levels.iter().map(|l| l.build.artifacts.prep).collect();
-    if levels.len() < 2
-        || levels[..levels.len() - 1]
-            .iter()
-            .any(|l| l.build.artifacts.prep != WlfmPrep::Closing)
-    {
-        return Err(format!(
-            "a fixed file over levels that are not all closing but the last: {preps:?}"
-        ));
-    }
-    let final_level = &levels.last().ok_or("no last level")?.build.artifacts;
-    let final_proof = proofs.last().ok_or("no last proof")?;
-    let top = plan.top_layout().total();
-    if final_proof.public_words.len() != top {
-        return Err(format!(
-            "the last proof publishes {} words, the block's are {top}",
-            final_proof.public_words.len()
-        ));
-    }
-    let body = super::last_level::encode_wrap(plan, final_level, final_proof, &[])?;
-    let file = super::levels_file::BlockLevelsFile {
-        statement: statement.clone(),
-        last_level: super::last_level::fixed_file_with_final(
-            compression,
-            &body,
-            final_level.prep == WlfmPrep::ClosingHost,
-        )?,
-    };
-    let bytes = file.to_fixed_published_bytes(compression)?;
-    super::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(compression))?;
-    Ok(bytes)
 }
 
 /// How the levels above level 1 run, as the driver read its knobs on its own thread

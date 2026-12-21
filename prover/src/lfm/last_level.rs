@@ -983,29 +983,6 @@ pub const FIXED_FILE_VERSION: u8 = 6;
 /// The fixed outer envelope for a pair. The inner version remains 6.
 pub const FIXED_PAIR_FILE_VERSION: u8 = 8;
 
-/// The fixed terminal with a joint prefix opening.
-pub(crate) const FIXED_COMMITTED_FILE_VERSION: u8 = if cfg!(feature = "blake2b-320") {
-    12
-} else {
-    16
-};
-
-/// The pair envelope for version 12.
-pub(crate) const FIXED_COMMITTED_PAIR_FILE_VERSION: u8 = if cfg!(feature = "blake2b-320") {
-    13
-} else {
-    17
-};
-
-pub(crate) const fn fixed_outer_version(committed: bool, pair: bool) -> u8 {
-    match (committed, pair) {
-        (false, false) => FIXED_FILE_VERSION,
-        (false, true) => FIXED_PAIR_FILE_VERSION,
-        (true, false) => FIXED_COMMITTED_FILE_VERSION,
-        (true, true) => FIXED_COMMITTED_PAIR_FILE_VERSION,
-    }
-}
-
 /// The suites whose route 2 files had a joint committed final (the fixed chain is gone; its files
 /// are still recognised, so that they are refused by name).
 pub(crate) const INTEGRATED_FIXED_SUITE: bool = cfg!(feature = "route2-160")
@@ -1015,21 +992,6 @@ pub(crate) const INTEGRATED_FIXED_SUITE: bool = cfg!(feature = "route2-160")
         feature = "ext4",
         feature = "security-160"
     ));
-
-pub(crate) const fn is_fixed_pair_version(version: u8) -> bool {
-    version == FIXED_PAIR_FILE_VERSION
-        || (INTEGRATED_FIXED_SUITE && version == FIXED_COMMITTED_PAIR_FILE_VERSION)
-}
-
-pub(crate) const fn is_fixed_inner_version(version: u8) -> bool {
-    version == FIXED_FILE_VERSION
-        || (INTEGRATED_FIXED_SUITE && version == FIXED_COMMITTED_FILE_VERSION)
-}
-
-/// Only fixed outer headers may name the c5w3 compression code.
-pub(crate) const fn is_fixed_file_version(version: u8) -> bool {
-    is_fixed_inner_version(version) || is_fixed_pair_version(version)
-}
 
 /// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
@@ -1640,28 +1602,13 @@ pub(crate) fn encode_wrap(
     let shape = super::wire::TightShape::of(artifacts)?;
     let (words, state) = super::whir_block::tight_public_words(plan, digests);
     let wire = super::wire::encode_tight(final_proof, &shape, &words, state.clone())?;
-    // Depth-3 guard probe (piece 1, tests (a)/(b)): on every tight proof a test makes, the exact
-    // walker's parts sum to the body and the shape-only bound covers every part.
+    // On every tight proof a test makes, the exact walker's parts sum to the body.
     #[cfg(test)]
     {
         let (again, exact) =
             super::wire::encode_tight_parts(final_proof, &shape, &words, state.clone())?;
         assert_eq!(again, wire);
         assert_eq!(exact.total(), wire.len(), "the exact walker misses bytes");
-        let zeros = super::wire::known_zero_factors(artifacts)?;
-        for z in [None, Some(&zeros)] {
-            let bound = super::wire::tight_bytes_max(&shape, state.len(), z)?;
-            assert_eq!(
-                bound.reduces, exact.reduces,
-                "the reductions' bytes are not the shape's"
-            );
-            for ((name, e), (_, b)) in exact.named().iter().zip(bound.named()) {
-                assert!(
-                    b >= *e,
-                    "the bound's {name} ({b}) is under its exact bytes ({e})"
-                );
-            }
-        }
     }
     // The prover decodes what it wrote and re-encodes it in the full wire
     // format before publishing, so a writer bug fails here instead of at a
@@ -1678,68 +1625,6 @@ pub(crate) fn encode_wrap(
         );
     }
     Ok(wire)
-}
-
-/// Closing chain piece 4: the fixed chain's inner file over its tight last proof `body`
-/// ([`encode_wrap`] with no digested words): [`FIXED_FILE_VERSION`]'s header, a point-set count
-/// of zero, the body.
-#[cfg(test)]
-pub(crate) fn fixed_file(compression: ProofCompression, body: &[u8]) -> Result<Vec<u8>, String> {
-    fixed_file_with_final(compression, body, false)
-}
-
-pub(crate) fn fixed_file_with_final(
-    compression: ProofCompression,
-    body: &[u8],
-    committed: bool,
-) -> Result<Vec<u8>, String> {
-    let mut file = LAST_FILE_MAGIC.to_vec();
-    let version = fixed_outer_version(committed, false);
-    file.extend_from_slice(&[version, compression.code(), TIGHT_WIRE_CODE]);
-    put_group_point_sets(&mut file, &[])?;
-    file.extend_from_slice(body);
-    Ok(file)
-}
-
-/// Closing chain piece 4: the fixed file's tight last proof, refused unless the header is
-/// [`FIXED_FILE_VERSION`]'s at `expected` and the file carries no group-point set.
-pub(crate) fn fixed_file_body(file: &[u8], expected: ProofCompression) -> Result<&[u8], String> {
-    let version = file.get(4).copied().unwrap_or(FIXED_FILE_VERSION);
-    #[cfg(test)]
-    let accepts_version = test_fixed::ignores_version() || is_fixed_inner_version(version);
-    #[cfg(not(test))]
-    let accepts_version = is_fixed_inner_version(version);
-    let version = if accepts_version {
-        version
-    } else {
-        FIXED_FILE_VERSION
-    };
-    let rest = compression_file_parts(file, expected, version)?;
-    let (sets, body) = take_group_point_sets(rest, 0, 0)
-        .map_err(|e| format!("the fixed file carries group-point sets: {e}"))?;
-    if !sets.is_empty() {
-        return Err("the fixed file carries group-point sets".into());
-    }
-    if body.is_empty() {
-        return Err("the fixed file has no last proof".into());
-    }
-    Ok(body)
-}
-
-/// Piece 4's mutant (test only): a fixed reader that takes whatever version the file names.
-#[cfg(test)]
-pub(crate) mod test_fixed {
-    std::thread_local! {
-        static IGNORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    pub(crate) fn ignores_version() -> bool {
-        IGNORE.with(std::cell::Cell::get)
-    }
-
-    pub(crate) fn set_ignore_version(on: bool) {
-        IGNORE.with(|c| c.set(on));
-    }
 }
 
 pub(crate) fn compression_file_parts(
@@ -1765,22 +1650,14 @@ pub(crate) fn compression_file_parts(
             header[4]
         ));
     }
-    // The fixed chain's file (its version) may name c5w3; an ordinary or range file never does.
-    let actual = if is_fixed_inner_version(version) {
-        ProofCompression::from_fixed_compression_code(header[5])?
-    } else {
-        ProofCompression::from_compression_code(header[5])?
-    };
+    // No ordinary or range file names c5w3.
+    let actual = ProofCompression::from_compression_code(header[5])?;
     if actual != expected {
         return Err(format!(
             "LVLF compression level {actual}, expected {expected}"
         ));
     }
-    let wire = if is_fixed_inner_version(version) {
-        TIGHT_WIRE_CODE
-    } else {
-        BLOCK_WIRE_CODE
-    };
+    let wire = BLOCK_WIRE_CODE;
     if header[6] != wire {
         let name = if wire == FRONTIER_WIRE_CODE {
             "tight with Merkle frontiers"
@@ -1828,8 +1705,8 @@ pub(crate) mod test_last {
     }
 }
 
-#[cfg(test)]
-mod fixed_file_tests {
+#[cfg(all(test, feature = "tier-key"))]
+mod order_version_tests {
     use super::*;
 
     /// Route 2's fixed chain is gone; its files (6, a pair's 8; the committed final's 16 / 17,
@@ -1855,8 +1732,14 @@ mod fixed_file_tests {
         // This build's own committed numbers are among them.
         assert!(FIXED_CHAIN_VERSIONS.contains(&FIXED_FILE_VERSION));
         assert!(FIXED_CHAIN_VERSIONS.contains(&FIXED_PAIR_FILE_VERSION));
-        assert!(FIXED_CHAIN_VERSIONS.contains(&FIXED_COMMITTED_FILE_VERSION));
-        assert!(FIXED_CHAIN_PAIR_VERSIONS.contains(&FIXED_COMMITTED_PAIR_FILE_VERSION));
+        // The retired committed-final versions (12 and 13 at 160 bits, 16 and 17 at 128).
+        let (committed, committed_pair) = if cfg!(feature = "blake2b-320") {
+            (12, 13)
+        } else {
+            (16, 17)
+        };
+        assert!(FIXED_CHAIN_VERSIONS.contains(&committed));
+        assert!(FIXED_CHAIN_PAIR_VERSIONS.contains(&committed_pair));
         // No current file of this build takes one of them.
         for v in FIXED_CHAIN_VERSIONS {
             assert_ne!(v, LAST_FILE_VERSION_COMPRESSION, "{v}");
@@ -1880,11 +1763,6 @@ mod fixed_file_tests {
             );
         }
     }
-}
-
-#[cfg(all(test, feature = "tier-key"))]
-mod order_version_tests {
-    use super::*;
 
     /// ★ A tier-key build reads its own page order's one-card file and refuses the other's (layout
     /// v3 under `designb-v3`, version 2 without) by name.
@@ -1970,8 +1848,6 @@ mod w_grind_tests {
                     ChainKind::Bound([7; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
                     own,
                 ),
-                (ChainKind::FixedClosing, None),
-                (ChainKind::FixedClosingHost, None),
             ] {
                 assert_eq!(
                     levers_bound(last, kind, 3, true).grind,
@@ -2100,6 +1976,7 @@ mod block_form_tests {
                 }
             }
         }
+
         // What follows a test module is read.
         let text = "a\n#[cfg(test)]\nmod t {\n    b {\n    }\n}\nc\n#[cfg(test)]\nfn d() {\n}\n";
         let read = outside_test_modules(text).join(" ");
@@ -2163,8 +2040,6 @@ mod block_form_tests {
         for kind in [
             ChainKind::Bound(ID),
             ChainKind::TierClosing,
-            ChainKind::FixedClosing,
-            ChainKind::FixedClosingHost,
             ChainKind::Unbound,
         ] {
             let versions: &[u8] = match kind {
@@ -2172,9 +2047,6 @@ mod block_form_tests {
                 ChainKind::Bound(_) if tier => &block[1..2],
                 ChainKind::Bound(_) => &block[..2],
                 ChainKind::TierClosing if tier => &block,
-                ChainKind::FixedClosing | ChainKind::FixedClosingHost => {
-                    &[FIXED_FILE_VERSION, FIXED_COMMITTED_FILE_VERSION]
-                }
                 // No file of this build ends in one.
                 ChainKind::TierClosing | ChainKind::Unbound => &[],
             };
@@ -2191,7 +2063,7 @@ mod block_form_tests {
             }
         }
         for (version, kinds) in &forms {
-            let said = if is_fixed_inner_version(*version) || !block.contains(version) {
+            let said = if !block.contains(version) {
                 TIGHT_WIRE_CODE
             } else {
                 BLOCK_WIRE_CODE

@@ -21,9 +21,7 @@ pub fn statement_of_published(bytes: &[u8]) -> Result<OwnedBlockStatement, Strin
         s.split = None;
         return Ok(s);
     }
-    let read = F::from_fixed_published(bytes, None)
-        .or_else(|_| F::from_published(bytes, None))
-        .or_else(|_| F::from_range_published(bytes, None));
+    let read = F::from_published(bytes, None).or_else(|_| F::from_range_published(bytes, None));
     let mut s = match read {
         Ok((_, f)) => f.statement,
         // An earlier format's file: its statement alone.
@@ -943,13 +941,9 @@ pub(crate) fn lean_governs(
             &table.facts,
         )
         .map_err(named(3))?;
-        let desc = desc.with_pair(super::super::route2_routing::statement_pair(statement));
         let admitted = super::super::route2_admit::admit(
             &desc,
-            super::super::route2_admit::Enforce {
-                rule4: true,
-                rule5: false,
-            },
+            super::super::route2_admit::Enforce { rule4: true },
             None,
         )
         .map_err(|(rule, e)| named(rule)(e))?;
@@ -1021,16 +1015,12 @@ pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<Le
     lap(1);
     // Governance in the ladders mode: rules 0-2, then the admission core's caps; a statement it
     // does not govern takes straight ladders.
-    let desc = desc.with_pair(super::super::route2_routing::statement_pair(&statement));
     let ladder_caps = r2_rules_0_to_2(&format, statement.public_output, true, true)
         .ok()
         .and_then(|()| {
             super::super::route2_admit::admit(
                 &desc,
-                super::super::route2_admit::Enforce {
-                    rule4: true,
-                    rule5: false,
-                },
+                super::super::route2_admit::Enforce { rule4: true },
                 None,
             )
             .ok()

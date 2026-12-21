@@ -215,8 +215,7 @@ fn last_price(
         rounds,
         vec![[0; std::mem::size_of::<Commitment>()]],
     )?;
-    let body =
-        super::wire::tight_bytes_max(&super::wire::TightShape::of(&a)?, ID_WORDS, None)?.total();
+    let body = super::wire::tight_bytes_max(&super::wire::TightShape::of(&a)?, ID_WORDS)?.total();
     let stacked = a.stacked_shapes(&a.airs())?;
     let polys = stark::multilinear_table::global_layout(&stacked, a.config.format.stack)
         .map_err(|e| format!("the last level's layout: {e:?}"))?
