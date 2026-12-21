@@ -1231,7 +1231,8 @@ pub(crate) fn levels_leg_program_marked(
     leg_program_marked(child)
 }
 
-/// Route 2, C2b (default off): a leg whose child is a catalog entry. The
+/// A catalog leg (route 2's C2b; design W's join takes it over the W list): a leg whose child is
+/// a catalog entry. The
 /// child's program id and closing roots (every stack's roots, in stack order)
 /// are not program constants: they are cells of an arena of their own
 /// ([`leg_catalog_arena`]), hashed into the entry's leaf and walked up a hinted

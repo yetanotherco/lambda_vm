@@ -1,5 +1,6 @@
-//! Design B (128, round 3), the host side: every level-1 instruction column at a point, from a ROM
-//! of bodies and a per-block schedule, against the unrolled program's columns (test only, box CPU).
+//! Design B (128, round 3), the host side: every level-1 instruction column at a point, from the
+//! release ROM of bodies and a per-block schedule. It is the release verifier's level-1 path
+//! ([`verify`]); comparing it with the unrolled program's columns is its test.
 //!
 //! * `schedule_of`: today's leaf (Ladders, uniform literals) emitted with the census scopes on, cut
 //!   at the innermost scope into segments; each segment becomes (body, context words). A body is the

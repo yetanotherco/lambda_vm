@@ -174,7 +174,17 @@ one-candidate union bound: a loose upper bound for this schedule.
 
 ## 7. Production WHIR security
 
-**128-bit target.** The weakest round has 129.06 bits under
+**128-bit target.**
+
+**Design B's release formats** (one card at compression 4, two-card design W
+at compression 3): each WHIR opening chain targets 128 bits; summed over all
+opening chains and all other soundness terms of a whole proof, using proven
+bounds only (Johnson radius, DKT26 Theorem 4.4), the 324 proofs we counted give
+a median of 124.8 bits on one card and 124.5 on two cards, and the lowest gives
+123.6 (under BCHKS25 Theorem 4.6 as printed: 118.1, 118.0 and 116.8); the
+collision resistance of BLAKE3 is assumed and not part of the sum.
+
+**The general format** (a build without design B): the weakest round has 129.06 bits under
 [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
 (mutual correlated agreement up to the Johnson radius), whose bound is proven
 in [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked

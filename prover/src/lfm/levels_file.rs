@@ -1,4 +1,6 @@
-//! The block statement and the last-level proof. Published version-9 files
+//! The block statement and the last-level proof. Published files (version
+//! [`super::last_level::block_file_version`] of the profile: 44 / 45 one card, 0xac two cards in
+//! the design B build)
 //! use a flat statement encoding and extend the tight inner proof to EOF.
 
 use super::last_level::{ProofCompression, compression_file};
@@ -237,7 +239,8 @@ pub struct BlockLevelsFile {
 }
 
 impl BlockLevelsFile {
-    /// The statement and version-9 last-level file for a compression profile.
+    /// The statement and last-level file (the profile's [`super::last_level::block_file_version`])
+    /// for a compression profile.
     pub fn of_compression(run: &LevelsRun, compression: ProofCompression) -> Result<Self, String> {
         Ok(Self {
             statement: run.base_proof.statement().to_owned(),
@@ -245,7 +248,7 @@ impl BlockLevelsFile {
         })
     }
 
-    /// Publish a flat statement and the version-9 proof, with no padding.
+    /// Publish a flat statement and the last-level proof, with no padding.
     pub fn to_published_bytes(&self, compression: ProofCompression) -> Result<Vec<u8>, String> {
         Self::write_published(
             &self.statement,
@@ -346,7 +349,7 @@ impl BlockLevelsFile {
         self.last_level.get(4) == Some(&super::last_level::FIXED_COMMITTED_FILE_VERSION)
     }
 
-    /// Read a version-0x85 published range archive.
+    /// Read a published range archive.
     pub fn from_range_published(
         bytes: &[u8],
         expected: Option<ProofCompression>,
@@ -449,7 +452,7 @@ impl BlockLevelsFile {
         Ok((body.len(), all.len() - body.len()))
     }
 
-    /// Verify an ordinary version-9 proof under the compression profile, for
+    /// Verify an ordinary one-card proof under the compression profile, for
     /// any guest.
     ///
     /// Checks the proof only, never a chain configuration: a caller verifying
@@ -1217,7 +1220,7 @@ mod tests {
     /// the network, with or without a supplied hash; an unknown chain ID is
     /// refused without the trusted hash and, with it, reaches the proof check
     /// (here a junk last level, refused for itself); ethrex's 160-byte output
-    /// without the hash is refused. `verify`'s entries: version 9 and the 0x85
+    /// without the hash is refused. `verify`'s entries: the one-card file and the
     /// range file.
     #[test]
     fn the_ethrex_entries_check_the_chain_configuration_before_the_proof() {

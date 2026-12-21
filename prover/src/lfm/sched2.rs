@@ -1,4 +1,5 @@
-//! Round 3d piece 3: `schedule_of_v2` (design B, 128; test only, box CPU).
+//! Round 3d piece 3: `schedule_of_v2` (design B, 128): the release verifier's level-1 walk in
+//! every `canon-tiers` build, and the tests'.
 //!
 //! The level-1 schedule (per leaf: body, words) without emitting what is already known:
 //!
@@ -11,8 +12,9 @@
 //!   counters advance by the recorded sizes. Otherwise the closure runs on a builder of its own
 //!   (groups in parallel, at part-relative addresses), the part is cut into leaves as v1 cuts it,
 //!   and each leaf's body comes from a structural digest of its relocated instructions (no
-//!   compile: `derive` runs only on a digest not seen before). A key is confirmed after two
-//!   recordings agree (template, words and sizes); one that disagrees never hits.
+//!   compile: `derive` runs only on a digest not seen before). While the walk learns (the
+//!   release sweep), a key is confirmed after two recordings agree (template, words and sizes);
+//!   one that disagrees never hits. A release verify reads the frozen memo and learns nothing.
 //! * The tail is emitted last at the true addresses; the front's one-output selects are decided
 //!   with every later part's reads.
 //! * Check: the expanded per-leaf list equals v1's leaf for leaf; the columns evaluated from it
@@ -59,7 +61,8 @@ pub(crate) mod prec;
 #[path = "sched2_stamp.rs"]
 pub(crate) mod stamp;
 
-/// Layout v3 (file version 23): a K / C group's closed items, from its release macro record.
+/// Layout v3 ([`super::last_level::LAST_FILE_VERSION_DESIGNB_V3`]; 45 for design W): a K / C group's
+/// closed items, from its release macro record.
 #[path = "sched2_kcclose.rs"]
 pub(crate) mod kcclose;
 
@@ -1194,8 +1197,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) table: &'static ShapeTable,
     /// Instruction and read-count buffers kept across groups and blocks (a verifier's pool).
     pub(crate) scratch: &'a Mutex<Vec<(Vec<Instr>, Vec<u64>)>>,
-    /// Whether a recorded group enters the memo. Off: the memo is frozen (the release key's,
-    /// [`load_memo`]); a group it does not hold is emitted and nothing is learned.
+    /// Whether a recorded group enters the memo. Off: the memo is frozen (the release key's, read
+    /// lazily through [`Self::disk`]); a group it does not hold is emitted and nothing is learned.
     pub(crate) learn: bool,
     /// A lean memo (the release sweep's): a first recording keeps its digest only, a second
     /// equal one (an instance group's literal lanes aside) is confirmed and kept, so only

@@ -2,7 +2,9 @@
 //! level-1 program. Level 2 verifies the leaves and closes the block bus.
 //!
 //! The verifier derives the leaves and join from the ELF, block statement
-//! and canonical leaf map. Only the coordinator's shipment check can opt in
+//! and canonical leaf map; under design B (`designb-v3`, the cli's default) each leaf's level 1
+//! comes from the release ROM of bodies and the levels above from the pinned tier files (see
+//! [`super::levels`]). Only the coordinator's shipment check can opt in
 //! to committing the levels' prepared stacks on the card. Its only proof
 //! check is the last level. The soundness ledger's per-proof convention applies to each proof;
 //! the optional union bound over the chain counts M + 2 proofs.

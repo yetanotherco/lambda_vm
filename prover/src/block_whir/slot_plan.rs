@@ -1,5 +1,4 @@
-//! Route-2 prototype, piece 1 (plan only, test-only): the slot list as a constant table and
-//! `slot_pack`, a line-for-line port of the census packer (`census/py/slotlist.py` and `more.py`,
+//! The slot plan (route 2): the slot list as a constant table and `slot_pack`, a line-for-line port of the census packer (`census/py/slotlist.py` and `more.py`,
 //! variant "no ECDAS full group": ECDAS goes to the tail with two slots).
 //!
 //! A block's tables split into full groups (KECCAK_RND x 5 + its LOCAL_BYTES closer at 2^16, CPU x 6 at
@@ -7,14 +6,16 @@
 //! share one slot list. Tail groups are packed first-fit decreasing (three orders, fewest groups
 //! wins), each group's content in height-descending order (offsets are a running sum), every
 //! non-last tail group pinned at 4 polynomials x 2^27, the last at its own polynomial count.
-//! Nothing here changes a proof: it only prices the plan.
+//! It is part of the proof format: the prover commits under the plan's group labels, and the
+//! verifier derives the same plan from the statement and admits it (`route2_admit`). Under the
+//! slot plan no table is dropped for live regeneration (`regen::regen_off`).
 #![allow(
     clippy::type_complexity,
-    reason = "route-2 PoC: tuple shapes kept as written"
+    reason = "route 2's slot plan: tuple shapes kept as written"
 )]
 #![allow(
     dead_code,
-    reason = "route-2 PoC: items kept for the staged pieces and their tests"
+    reason = "route 2's slot plan: items kept for the pieces that read them and their tests"
 )]
 
 use std::collections::BTreeMap;

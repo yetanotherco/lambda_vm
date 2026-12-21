@@ -6,9 +6,10 @@
 //!   constant or a word plus an offset) by its template id. Read once per process from the file
 //!   [`KEY_ENV`] names. A leaf whose template the key does not hold is refused by name.
 //! * The schedule ([`level1_schedule`]): per leaf of level 1, its template id and its words
-//!   (write base, B3L base, B2L base, outside words, value slots). ONE function, so the walk
-//!   (`sched2`) replaces the stand-in in one line; the stand-in today emits the program and cuts
-//!   it with the prover's own leaf cut ([`super::leaf_cut`]).
+//!   (write base, B3L base, B2L base, outside words, value slots). ONE function: the walk
+//!   (`sched2`) in every `canon-tiers` build (which `designb-v3` implies); only without
+//!   `canon-tiers`, the stand-in, which emits the program and cuts it with the prover's own leaf
+//!   cut ([`super::leaf_cut`]).
 //! * The layout is the prover's: the same affine runs ([`super::affine_runs`]) and pages
 //!   ([`super::layout`]) as [`super::order_fast_full`], B3L in emission order
 //!   ([`super::B3L_PAGED`]).

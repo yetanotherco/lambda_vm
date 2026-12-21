@@ -15,6 +15,11 @@
 //!   schedule it gives;
 //! - **a final polynomial** ([`FinalPoly::Vars`]): each chain stops committing
 //!   once at most `v` variables remain and sends that polynomial.
+//! - **closing roots** (design B's release chain, [`super::levels::ChainKind::TierClosing`]):
+//!   the last level is host-verified on its closing stack ([`WlfmPrep::ClosingHost`]), whose
+//!   roots come from the tier file the verifier key pins; no column is derived per block;
+//! - **a query grind** ([`W_LAST_GRIND`], design W's compression-3 last level): 27 bits before
+//!   each round's positions, the query counts following at the same per-chain target.
 //!
 //! # Pinned verifier format
 //!
@@ -26,8 +31,8 @@
 //! # The file
 //!
 //! The last level's file opens with a header: the magic
-//! [`LAST_FILE_MAGIC`], the file version ([`LAST_FILE_VERSION_COMPRESSION`]
-//! for the published file), the compression profile's code and the tight
+//! [`LAST_FILE_MAGIC`], the file version ([`block_file_version`] of the
+//! profile), the compression profile's code and the tight
 //! encoding's code; then each digested level's group points and the tight
 //! final proof ([`compression_file`]). A reader is given the profile it
 //! checks and refuses a file of another version, profile or encoding before

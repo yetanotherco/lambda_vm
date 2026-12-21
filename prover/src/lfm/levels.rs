@@ -31,6 +31,12 @@
 //! derived columns there and feeds their digest to the last proof as its
 //! public input, committing nothing.
 //!
+//! Under design B (feature `designb-v3`, the cli's default) the verifier derives less per block:
+//! level 1's instruction columns come from the release ROM of bodies the verifier key pins
+//! ([`level1_from_key`], [`super::designb_host::verify`]), and every level above it is a closing
+//! level ([`ChainKind::TierClosing`]) whose prepared roots come from the pinned tier file
+//! ([`super::designb_tier`]).
+//!
 //! # The format is a constant
 //!
 //! Every level proves at [`LEVEL_RATE`] with BLAKE3. The in-guest verifier
