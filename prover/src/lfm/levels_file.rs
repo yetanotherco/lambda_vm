@@ -621,16 +621,14 @@ mod tests {
         }
     }
 
-    /// ★ Review R-160-C5W3 F1: c5w3's code (6) is the fixed route's own. The ordinary reader and
+    /// ★ Review R-160-C5W3 F1: c5w3's code (6) was the fixed route's own. The ordinary reader and
     /// the range reader refuse a header naming it, by name, in the 160-bit build (and as an unknown
-    /// code elsewhere), and so does an ordinary or range file's inner final header; the fixed
-    /// reader alone takes it (in the 160-bit build).
+    /// code elsewhere), and so does an ordinary or range file's inner final header.
     #[test]
-    fn only_the_fixed_reader_takes_the_c5w3_code() {
+    fn the_ordinary_readers_refuse_the_c5w3_code() {
         use crate::lfm::last_level::{
-            CLUSTER_COMPRESSION_FILE_VERSION, FIXED_FILE_VERSION, LAST_FILE_MAGIC,
-            LAST_FILE_VERSION_COMPRESSION, ProofCompression, SEC160_WIDE_C3,
-            compression_file_parts,
+            CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION,
+            ProofCompression, SEC160_WIDE_C3, compression_file_parts,
         };
         let outer = |version: u8| {
             let mut b = super::FILE_MAGIC.to_vec();
@@ -669,17 +667,6 @@ mod tests {
             let e = compression_file_parts(&inner(version), ProofCompression::Five, version)
                 .expect_err("an ordinary or range inner final");
             assert!(named(&e), "inner {version}: {e}");
-        }
-        // The fixed reader's outer header reads code 6 in the 160-bit build (it fails later, on
-        // this synthetic statement, never on the code).
-        let fixed =
-            BlockLevelsFile::read_published(&outer(FIXED_FILE_VERSION), None, FIXED_FILE_VERSION);
-        match fixed {
-            Ok((c, _)) => assert_eq!(Some(c), ProofCompression::WIDE),
-            Err(e) => assert!(
-                !e.contains("compression level 6") || !SEC160_WIDE_C3,
-                "fixed: {e}"
-            ),
         }
     }
 

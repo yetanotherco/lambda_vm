@@ -249,12 +249,11 @@ impl ChainKind {
     }
 
     /// The kind of the level above a level whose artifacts are `child`: bound to the child's
-    /// statement when it is bound; the fixed chain when the child is on a closing stack (only the
-    /// fixed chain prepares one, [`levers_bound`]); otherwise unbound.
+    /// statement when it is bound, otherwise unbound.
     ///
     /// Under design B change U ([`super::designb_tier::TIER_KEY`]) the level above a digested level
-    /// and above a closing level is [`Self::TierClosing`]: route 2's fixed chain is refused in
-    /// such a build ([`fixed_statement_decision`]), so a closing level is a tier chain's.
+    /// and above a closing level is [`Self::TierClosing`]. Closing levers come only from a tier
+    /// chain ([`levers_bound`]), so outside change U no child is on a closing stack.
     pub(crate) fn after(child: &super::wlfm::WlfmArtifacts) -> Self {
         if super::designb_tier::TIER_KEY
             && matches!(child.prep, WlfmPrep::Digested | WlfmPrep::Closing)
@@ -263,7 +262,13 @@ impl ChainKind {
         }
         match child.bound {
             Some(id) => Self::Bound(id),
-            None => Self::Unbound,
+            None => {
+                debug_assert!(
+                    !matches!(child.prep, WlfmPrep::Closing),
+                    "a closing level outside a tier chain"
+                );
+                Self::Unbound
+            }
         }
     }
 }

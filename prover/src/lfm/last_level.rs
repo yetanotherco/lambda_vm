@@ -182,8 +182,10 @@ impl ProofCompression {
     }
 
     /// The profile named by a FIXED-chain file's headers (outer and inner) or a fixed key's
-    /// entry: the asked-for formats and, in the 160-bit build, [`Self::FiveWide`].
-    pub fn from_fixed_compression_code(code: u8) -> Result<Self, String> {
+    /// entry: the asked-for formats and, in the 160-bit build, [`Self::FiveWide`]. Tests only:
+    /// the fixed chain's readers are gone.
+    #[cfg(test)]
+    pub(crate) fn from_fixed_compression_code(code: u8) -> Result<Self, String> {
         Self::from_code(code, true)
     }
 
@@ -1695,8 +1697,8 @@ pub(crate) mod test_last {
     }
 }
 
-#[cfg(all(test, feature = "tier-key"))]
-mod order_version_tests {
+#[cfg(test)]
+mod fixed_chain_tests {
     use super::*;
 
     /// Route 2's fixed chain is gone; its files (6, a pair's 8; the committed final's 16 / 17,
@@ -1753,6 +1755,11 @@ mod order_version_tests {
             );
         }
     }
+}
+
+#[cfg(all(test, feature = "tier-key"))]
+mod order_version_tests {
+    use super::*;
 
     /// ★ A tier-key build reads its own page order's one-card file and refuses the other's (layout
     /// v3 under `designb-v3`, version 2 without) by name.

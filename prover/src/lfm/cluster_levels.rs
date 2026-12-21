@@ -5696,7 +5696,6 @@ mod w_tests {
             child_layout: BlockLayout {
                 state_words: 2,
                 out_halves: 4,
-                desc_words: 0,
                 has_sum: true,
             },
             cap_mux: None,
@@ -5743,7 +5742,6 @@ mod w_tests {
             child_layout: BlockLayout {
                 state_words: 2,
                 out_halves: 4,
-                desc_words: 0,
                 has_sum: true,
             },
             cap_mux: None,
