@@ -96,18 +96,40 @@ pub const KC_GATE_ENV: [&str; 7] = [
     "LAMBDA_DESIGNB_KC_BUNDLE",
 ];
 
+/// What the release gate refuses before it reads a release file or a proof: no proof at all (no
+/// record would be visited and no template stamped, so nothing would be checked), a key that is
+/// not this verifier's or not `elf`'s ([`VerifierKey::check`]), and a key that pins no bundle.
+fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), String> {
+    if proofs == 0 {
+        return Err(
+            "KC RELEASE GATE: refused: no proof given (a gate over no proof checks no record and \
+             no template)"
+                .into(),
+        );
+    }
+    key.check(elf)
+        .map_err(|e| format!("KC RELEASE GATE: refused: {e}"))?;
+    if key.designb_kc_bundle().is_none() {
+        return Err("KC RELEASE GATE: refused: the verifier key pins no K / C bundle".into());
+    }
+    Ok(())
+}
+
 /// Review R-KCREPLAY-RO C1, the release gate, run by the shipped verifier binary (`cli
 /// kc-release-gate`): each of `proofs` (name, published bytes) verified under `key` (a version-7
 /// key pinning the bundle `LAMBDA_DESIGNB_KC_BUNDLE` names) with the K / C walk in its shadow arm
 /// (capture, and the bundle's replay must equal it, else the proof is refused). Passes when every
 /// proof verifies (0 differences), no group that has a release macro misses it
-/// ([`super::kc_bundle::GateWalks`]), every walk's leaves are its full emission's (the piece
-/// templates that stamped one are counted, the others named, which fails nothing: a template no
-/// proof here takes rests on its recording), every record of the bundle is visited by some proof, every
-/// release macro passes the checks a verify runs on the ones it uses, and the environment holds
-/// only [`KC_GATE_ENV`]. `Ok`: the macros checked, per record its groups and the proofs that cover
-/// it, then the summary line. Needs the walk (`canon-tiers`). First of all, `prover_bundle`, the
-/// bundle the prover's build reads, must equal this build's in every byte but the stamp
+/// ([`super::kc_bundle::GateWalks`]), every walk's leaves are its full emission's, every piece
+/// template that holds leaves stamped a call of some such walk (a template without leaves is
+/// never stamped, its calls run the body: named, and it fails nothing), every record of the
+/// bundle is visited by some proof, every release macro passes the checks a verify runs on the
+/// ones it uses, and the environment holds only [`KC_GATE_ENV`]. `Ok`: the macros checked, per
+/// record its groups and the proofs that cover it, then the summary line. Needs the walk
+/// (`canon-tiers`). Before any proof is read: at least one proof is given, `key` is this
+/// verifier's and `elf`'s and pins the ROM, the release macros and the bundle this process
+/// loaded, the bundle was made for the key's release, and `prover_bundle`, the bundle the
+/// prover's build reads, equals this build's in every byte but the stamp
 /// ([`super::kc_bundle::same_after_the_stamp`]).
 pub fn kc_release_gate(
     elf: &[u8],
@@ -126,9 +148,7 @@ pub fn kc_release_gate(
             KC_GATE_ENV.join(", ")
         ));
     }
-    if key.designb_kc_bundle().is_none() {
-        return Err("KC RELEASE GATE: refused: the verifier key pins no K / C bundle".into());
-    }
+    refused_up_front(elf, key, proofs.len())?;
     #[cfg(all(
         feature = "parallel",
         feature = "canon-tiers",
@@ -141,7 +161,16 @@ pub fn kc_release_gate(
         use super::levels_file::BlockLevelsFile;
         use std::collections::BTreeMap;
         use std::sync::atomic::Ordering;
+        let refused = |e: String| format!("KC RELEASE GATE: refused: {e}");
+        // The release files are the key's before one of them is used: the ROM and the macros
+        // (`check_every_release_macro` below reads both), then the bundle, which must also be of
+        // the key's release. A verify holds each proof to the same pins; here they are asked
+        // once, up front, so a wrong key or file is named before any proof is read.
+        super::designb_host::verify::check_rom_pin(Some(key)).map_err(refused)?;
+        super::designb_host::verify::check_macros_pin(Some(key)).map_err(refused)?;
         let (path, own) = release_bundle()?.ok_or("KC RELEASE GATE: refused: no bundle named")?;
+        let pin = key.designb_kc_bundle().expect("checked up front");
+        super::designb_host::verify::kc_pin_holds(path, own, pin, key).map_err(refused)?;
         let read = std::fs::read(path).map_err(|e| format!("KC RELEASE GATE: {path}: {e}"))?;
         if *blake3::hash(&read).as_bytes() != own.file_digest {
             return Err(format!(
@@ -192,13 +221,19 @@ pub fn kc_release_gate(
         let records: Vec<[u8; 32]> = b.records.keys().copied().collect();
         let mut lines = gate_verdict(&records, &visits, uncovered)?;
         let templates = b.pieces.as_ref().map_or_else(Vec::new, |p| p.labels());
-        let checked = std::cell::RefCell::new(Vec::new());
+        // Every template that holds leaves stamped a call under the full emission, or the gate
+        // fails: the walks' tally is the only thing that compares a template's leaves with its
+        // body's.
+        let checked = std::cell::RefCell::new(Ok(Vec::new()));
         walks(&|w| {
-            let done = w.as_ref().map(|w| w.templates_checked(&templates));
-            *checked.borrow_mut() = done.unwrap_or_default();
+            *checked.borrow_mut() = match w.as_ref() {
+                Some(w) => w.templates_checked(&templates),
+                None => Err("KC RELEASE GATE: FAIL: the walks' tally is gone".into()),
+            };
         });
+        let checked = checked.into_inner()?;
         let at = lines.len() - 1;
-        lines.splice(at..at, checked.into_inner());
+        lines.splice(at..at, checked);
         lines.insert(
             0,
             format!("KC RELEASE GATE: {macros} release macros checked, structure and premises"),
@@ -225,5 +260,32 @@ pub fn kc_release_gate(
             "the K / C release gate needs the design B walk (build with --features canon-tiers)"
                 .into(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The release gate refuses, before it reads a file or a proof: no proof at all, a key of
+    /// another ELF, and a key that pins no K / C bundle. With one proof, the ELF's key and a
+    /// pinned bundle it goes on.
+    #[test]
+    fn the_gate_refuses_no_proof_another_elf_and_a_key_without_a_bundle() {
+        let elf = b"the guest";
+        let key = VerifierKey::new(elf).with_designb_kc_bundle([7; 32]);
+        assert_eq!(refused_up_front(elf, &key, 1), Ok(()));
+        let why = refused_up_front(elf, &key, 0).unwrap_err();
+        assert!(why.contains("refused: no proof given"), "{why}");
+        let why = refused_up_front(b"another guest", &key, 1).unwrap_err();
+        assert!(
+            why.contains("refused: verifier key ELF digest differs"),
+            "{why}"
+        );
+        let why = refused_up_front(elf, &VerifierKey::new(elf), 1).unwrap_err();
+        assert!(why.contains("pins no K / C bundle"), "{why}");
+        // No proof is refused first, whatever the key: nothing else is read for it.
+        let why = refused_up_front(b"another guest", &VerifierKey::new(elf), 0).unwrap_err();
+        assert!(why.contains("no proof given"), "{why}");
     }
 }

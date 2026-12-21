@@ -1616,6 +1616,14 @@ pub(crate) fn emit_stream_absorb(
     if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
         return super::route2_b2::emit_stream_absorb_b2(b, tr, stream, count);
     }
+    // BLAKE3's arm is the cubic's: three coordinates (24 bytes) a value, here and in
+    // [`stream_blocks`] and [`STREAM_FINAL_AT`]. Under the quartic it would leave every value's
+    // fourth coordinate out of the transcript, so it is refused at emission.
+    assert_eq!(
+        crate::tables::types::EXT_DEGREE,
+        3,
+        "the BLAKE3 stream absorb takes three coordinates a value: not under the quartic extension"
+    );
     let seed = tr
         .squeezed_halves()
         .expect("the stream absorb follows a draw");
@@ -6836,6 +6844,14 @@ pub(crate) fn emit_final_hash(
     }
     #[allow(unreachable_code)]
     let full = |l: usize| 3 * l / 8;
+    // BLAKE3's arm is the cubic's: `3L/8` full blocks of 24-byte values. `halves` above holds
+    // every coordinate, so under the quartic the blocks would be cut in the wrong places: refused
+    // at emission.
+    assert_eq!(
+        crate::tables::types::EXT_DEGREE,
+        3,
+        "the BLAKE3 final hash takes 24 bytes a value: not under the quartic extension"
+    );
     let word = |b: &mut LfmBuilder, at: usize| {
         b.pack_word([halves[at], halves[at + 1], halves[at + 2], halves[at + 3]])
     };
@@ -6986,6 +7002,14 @@ fn final_hash_b2(
         let (at, end) = (BLOCK_HALVES * full(l), len_halves(l));
         let live = &halves[at..end];
         let with_nonce: Vec<Felt> = live.iter().copied().chain(nb).collect();
+        // `pack` reads one block: a last block with no room for the nonce's eight bytes would
+        // be packed without them. Every admitted `L` leaves room (10 halves live at 40-byte
+        // nodes, 8 at 32); a new size that does not is refused here, at emission.
+        assert!(
+            with_nonce.len() <= BLOCK_HALVES,
+            "the final message's last block ({} halves at L = {l}) has no room for the nonce",
+            live.len()
+        );
         let t = (4 * end) as u64;
         let (seed_halves, seed_t) = if mutation == FinalMutation::NonceBeforeSeed {
             (with_nonce.as_slice(), t + 8)

@@ -4630,6 +4630,18 @@ pub(crate) fn emit_r2_local_tail(
 ) -> Result<(), String> {
     use super::transcript_replay::felt_be_halves;
     const PER_EXT: usize = 24;
+    // The strings below take three coordinates (24 bytes) an answer: the cubic's. Under the
+    // quartic the native local sponge absorbs four, so this tail would draw `z_g` and `α_g` from
+    // another transcript than the prover's. The data-shape tail
+    // ([`super::route2_digests::emit_local_digest_tail`]) is the one written for both; this one
+    // is refused there by name, not emitted.
+    if crate::tables::types::EXT_DEGREE != 3 {
+        return Err(
+            "route 2: the local continuation's tail absorbs three coordinates an answer, the \
+             cubic's: not emitted under the quartic extension"
+                .into(),
+        );
+    }
     if !suffix.len().is_multiple_of(4) {
         return Err(format!(
             "route 2: the local continuation's suffix of {} bytes is not whole halves",

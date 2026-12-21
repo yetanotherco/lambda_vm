@@ -602,10 +602,11 @@ impl VerifierKey {
 
     /// How a verification reads this key: by each stack's inputs, refusing a stack the key
     /// lacks by name, when the design B release key is given (its verifier builds no prepared
-    /// column, [`KeyMode::Strict`]); else [`KeyMode::Read`].
+    /// column, [`KeyMode::Strict`]); else [`KeyMode::Read`]. The ROM file is not parsed here: a
+    /// verify holds it to this key's pin first ([`super::designb_host::verify::check_rom_pin`]).
     pub(crate) fn read_mode(&self) -> KeyMode<'_> {
         #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
-        if matches!(super::designb_host::verify::release_key(), Ok(Some(_))) {
+        if super::designb_host::verify::rom_given() {
             return KeyMode::Strict(self);
         }
         KeyMode::Read(self)

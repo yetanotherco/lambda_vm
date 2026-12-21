@@ -1258,6 +1258,13 @@ pub(crate) fn closing_artifacts_from_shape(
     if !levers.prep.is_closing() {
         return Err("a stated level shape is a closing level's".into());
     }
+    // The AIRs below are the set without `LFM_LANES`' witness-multiplicity gates, so artifacts
+    // that said `witness_mult` would name a level these AIRs do not check. No chain kind sets the
+    // lever on a closing level (`levels::level1_witness_mult`: statement-bound, evaluated levels
+    // only); refused here so that stays true.
+    if levers.witness_mult {
+        return Err("a stated closing level takes no witness multiplicities".into());
+    }
     if !stated_heights_within_format(&lfm_chunks, &b3l) {
         return Err("a stated table is taller than the format's cut".into());
     }
