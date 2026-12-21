@@ -34,6 +34,7 @@ use crate::tables::types::{FE, FEE, GoldilocksExtension as E, GoldilocksField as
 const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
 
 /// Available encodings for W-LFM proofs.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WireFormat {
     /// The rkyv archive (today's file).
@@ -788,6 +789,7 @@ pub fn decode(bytes: &[u8]) -> Result<WlfmProof, String> {
 
 /// `proof`'s compact bytes with every repeated Merkle sibling referenced
 /// ([`WireFormat::Dedup`]).
+#[cfg(test)]
 pub fn encode_dedup(proof: &WlfmProof) -> Vec<u8> {
     let mut out = Out::new(true);
     proof.put(&mut out);
@@ -795,6 +797,7 @@ pub fn encode_dedup(proof: &WlfmProof) -> Vec<u8> {
 }
 
 /// [`decode`] for [`encode_dedup`]'s bytes.
+#[cfg(test)]
 pub fn decode_dedup(bytes: &[u8]) -> Result<WlfmProof, String> {
     check_wire_len(bytes)?;
     let mut r = Reader::dedup(bytes);
@@ -805,6 +808,7 @@ pub fn decode_dedup(bytes: &[u8]) -> Result<WlfmProof, String> {
 
 /// `proof` in `wire`'s encoding (`None` for [`WireFormat::Rkyv`], which the
 /// file writes itself).
+#[cfg(test)]
 pub fn encode_as(proof: &WlfmProof, wire: WireFormat) -> Option<Vec<u8>> {
     match wire {
         WireFormat::Rkyv => None,
@@ -1832,6 +1836,7 @@ pub(crate) fn decode_tight(
 /// ([`encode`]'s, no framing), the parts summing to the compact total, beside
 /// the whole proof's rkyv archive and dedup encoding. A measurement, off the
 /// clock: nothing here reaches a proof.
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Census {
     /// `(component, bytes)` in a fixed order; their sum is [`Self::compact`].
@@ -1847,6 +1852,7 @@ pub struct Census {
     pub queries: Vec<Vec<usize>>,
 }
 
+#[cfg(test)]
 impl Census {
     /// `component bytes` pairs, space-separated, for one log line.
     pub fn line(&self) -> String {
@@ -1858,6 +1864,7 @@ impl Census {
     }
 }
 
+#[cfg(test)]
 fn bytes_of<T: Wire>(v: &T) -> usize {
     let mut out = Out::new(false);
     v.put(&mut out);
@@ -1868,6 +1875,7 @@ fn bytes_of<T: Wire>(v: &T) -> usize {
 /// rounds' values and paths, the sumcheck messages, the rest of each round
 /// (successor root, out-of-domain answer, nonces, tags and lengths), the
 /// final value; and each round's query count.
+#[cfg(test)]
 fn chain_census(chain: &ChainProof<F, E>, acc: &mut [usize; 7]) -> Vec<usize> {
     let mut queries = Vec::with_capacity(chain.rounds.len());
     for (r, round) in chain.rounds.iter().enumerate() {
@@ -1905,6 +1913,7 @@ fn chain_census(chain: &ChainProof<F, E>, acc: &mut [usize; 7]) -> Vec<usize> {
 
 /// The opened values' and the paths' bytes of one round's blocks, and its
 /// query count (current blocks).
+#[cfg(test)]
 fn openings_census<C, N>(
     current: &[CosetOpening<C>],
     next: &[CosetOpening<N>],
@@ -1929,6 +1938,7 @@ where
 }
 
 /// ★ The per-component byte census of a W-LFM proof ([`Census`]).
+#[cfg(test)]
 pub fn census(proof: &WlfmProof) -> Census {
     let mut parts: Vec<(&'static str, usize)> = Vec::new();
     let mut queries = Vec::new();
