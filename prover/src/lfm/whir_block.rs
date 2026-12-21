@@ -1869,13 +1869,12 @@ impl WhirBlockPlan {
         }
         let _ = write!(
             k,
-            "|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routed{}",
+            "|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routedfalse",
             self.trees(layout).len(),
             self.answer_slots(g),
             self.digest_words(),
             self.ladder_cap(g),
             first_cpu_ts.map(|x| x == 0),
-            false,
         );
         match self.local_classes(g) {
             Some(c) => {
@@ -2021,13 +2020,12 @@ impl WhirBlockPlan {
         };
         let _ = write!(
             k,
-            "|L{ltext}|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routed{}",
+            "|L{ltext}|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routedfalse",
             self.trees(layout).len(),
             self.answer_slots(g),
             self.digest_words(),
             self.ladder_cap(g),
             first_cpu_ts.map(|x| x == 0),
-            false,
         );
         laps[1] += t1.elapsed().as_nanos() as f64;
         let t2 = std::time::Instant::now();
