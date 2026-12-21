@@ -11022,74 +11022,71 @@ fn prove_streamed_on_host<'a>(
                 if let Some(ledger) = ledger {
                     ledger.thread("layout");
                 }
-                let packer =
-                    Packer {
+                let packer = Packer {
+                    open: Vec::new(),
+                    witness: Vec::new(),
+                    open_shapes: Vec::new(),
+                    open_keys: Vec::new(),
+                    group_keys: Vec::new(),
+                    out: gtx,
+                    cap,
+                    max_polys: format.group_polys,
+                    max_groups: format.max_groups,
+                    start,
+                    closed_at: Vec::new(),
+                    blocked: 0.0,
+                    replicated,
+                    range: range.map(|job| RangePack {
+                        job,
+                        globals: Vec::new(),
+                        prepared: None,
+                    }),
+                    ledger,
+                    open_bytes: 0,
+                    own: own_groups.then(|| OwnGroups {
                         open: Vec::new(),
                         witness: Vec::new(),
-                        open_shapes: Vec::new(),
-                        open_keys: Vec::new(),
-                        group_keys: Vec::new(),
-                        out: gtx,
-                        cap,
-                        max_polys: format.group_polys,
-                        max_groups: format.max_groups,
-                        start,
-                        closed_at: Vec::new(),
-                        blocked: 0.0,
-                        replicated,
-                        range: range.map(|job| RangePack {
-                            job,
-                            globals: Vec::new(),
-                            prepared: None,
-                        }),
-                        ledger,
-                        open_bytes: 0,
-                        own: own_groups.then(|| OwnGroups {
-                            open: Vec::new(),
-                            witness: Vec::new(),
-                            shapes: Vec::new(),
-                            keys: Vec::new(),
-                            places: Vec::new(),
-                            bytes: 0,
-                            main_places: Vec::new(),
-                            placed: 0,
-                            recorder,
-                        }),
-                        close_ahead: close_ahead.clone(),
-                        local: format.local_lookups().then(|| LocalPack {
-                            air: stream_airs.local_bytes.as_ref(),
-                            fault: deviations.local_bytes,
-                            open: None,
-                            own: None,
-                            made: 0,
-                            places: local_places.clone(),
-                        }),
-                        labels: (ROUTE2_SLOT_GROUPS && range.is_none())
-                            .then(|| PackLabels {
-                                run_airs,
-                                labeler: slot_plan::Labeler::default(),
-                                table: pack_labels,
-                                fault: deviations.class_label_fault,
-                                hold: deviations.hold_class,
-                                held: Vec::new(),
-                                item_class: None,
-                            }),
-                        slot: (ROUTE2_SLOT_GROUPS && range.is_none())
-                            .then(|| SlotBuf {
-                                run_airs,
-                                stream: slot_plan::SlotStream::new(cap.get(), format.group_polys),
-                                items: Vec::new(),
-                                pending: Vec::new(),
-                                last_close: 0.0,
-                                classes: String::new(),
-                                sent: 0,
-                                // The retry starts where the up-front choice leaves the plan
-                                // with no slot group sent ([`Packer::leave_slots`]).
-                                decided: packing == SlotPacking::Ordinary
-                                    || skip_group_cap_choice(deviations),
-                                ordinary: packing == SlotPacking::Ordinary,
-                            }),
-                    };
+                        shapes: Vec::new(),
+                        keys: Vec::new(),
+                        places: Vec::new(),
+                        bytes: 0,
+                        main_places: Vec::new(),
+                        placed: 0,
+                        recorder,
+                    }),
+                    close_ahead: close_ahead.clone(),
+                    local: format.local_lookups().then(|| LocalPack {
+                        air: stream_airs.local_bytes.as_ref(),
+                        fault: deviations.local_bytes,
+                        open: None,
+                        own: None,
+                        made: 0,
+                        places: local_places.clone(),
+                    }),
+                    labels: (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| PackLabels {
+                        run_airs,
+                        labeler: slot_plan::Labeler::default(),
+                        table: pack_labels,
+                        fault: deviations.class_label_fault,
+                        hold: deviations.hold_class,
+                        held: Vec::new(),
+                        item_class: None,
+                    }),
+                    slot: (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| SlotBuf {
+                        run_airs,
+                        stream: slot_plan::SlotStream::new(cap.get(), format.group_polys),
+                        items: Vec::new(),
+                        pending: Vec::new(),
+                        last_close: 0.0,
+                        classes: String::new(),
+                        sent: 0,
+                        // The retry starts where the up-front choice leaves the plan
+                        // with no slot group sent ([`Packer::leave_slots`]).
+                        decided: packing == SlotPacking::Ordinary
+                            || skip_group_cap_choice(deviations),
+                        ordinary: packing == SlotPacking::Ordinary,
+                    }),
+                };
                 // Off the inline path, the prepared columns wait until the
                 // groups are sent.
                 let inline = options.layout_workers == 0;
