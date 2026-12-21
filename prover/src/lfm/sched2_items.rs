@@ -11,6 +11,7 @@ use std::time::Instant;
 use super::super::{NONE, affine_runs, fe_i64};
 use super::*;
 use crate::lfm::builder::WordMap;
+use crate::tables::types::EXT_DEGREE;
 
 /// `b - a` as an exact i64, if it is one.
 #[inline(always)]
@@ -484,6 +485,43 @@ fn lane_ends(pairs: &[(u32, u32, FEE)]) -> Vec<(u32, u32)> {
     out
 }
 
+/// A sum of products `a · b` (`a` a word, `b` an extension value) kept as integers: per
+/// coordinate the 128-bit sum of `a` times the coordinate's representative and how often that sum
+/// wrapped, reduced once by [`Self::value`]. The field is exact, so the value is the sum of the
+/// field products `FE::from(a) · b`; only the reductions move to the end.
+#[derive(Clone, Copy)]
+struct WordSum {
+    lo: [u128; EXT_DEGREE],
+    wraps: [u64; EXT_DEGREE],
+}
+
+impl WordSum {
+    const ZERO: Self = Self {
+        lo: [0; EXT_DEGREE],
+        wraps: [0; EXT_DEGREE],
+    };
+
+    #[inline(always)]
+    fn add(&mut self, a: u64, b: &FEE) {
+        for (i, x) in b.value().iter().enumerate() {
+            let (s, wrapped) = self.lo[i].overflowing_add(u128::from(a) * u128::from(*x.value()));
+            self.lo[i] = s;
+            self.wraps[i] += u64::from(wrapped);
+        }
+    }
+
+    /// The sum in the field: `lo + wraps · 2^128`, with `2^64 = 2^32 - 1` and
+    /// `2^128 = (2^32 - 1)^2` modulo the prime.
+    fn value(&self) -> FEE {
+        let two64 = FE::from(u64::from(u32::MAX));
+        let two128 = two64 * two64;
+        FEE::new(core::array::from_fn(|i| {
+            let lo = self.lo[i];
+            FE::from(lo as u64) + FE::from((lo >> 64) as u64) * two64 + FE::from(self.wraps[i]) * two128
+        }))
+    }
+}
+
 /// Adds each lane's `acc` times its pairs' sums to their columns.
 fn add_lanes(out: &mut [FEE], pairs: &[(u32, u32, FEE)], ends: &[(u32, u32)], acc: &[FEE]) {
     let mut at = 0usize;
@@ -557,7 +595,7 @@ pub(crate) fn eval_rel(
         let mut a = FEE::zero();
         let mut bsum = FEE::zero();
         let (lanes, dlanes) = (lane_ends(rp), lane_ends(dp));
-        let mut acc = vec![FEE::zero(); lanes.len()];
+        let mut acc = vec![WordSum::ZERO; lanes.len()];
         let mut accd = vec![FEE::zero(); dlanes.len()];
         for &pi in pis {
             let p = &pages[pi as usize];
@@ -566,7 +604,7 @@ pub(crate) fn eval_rel(
             let top = top_of(k + d, p.offset >> (k + d));
             let it = &items[p.e as usize];
             for (slot, (x, _)) in acc.iter_mut().zip(&lanes) {
-                *slot += &FE::from(it.red[*x as usize]) * &top;
+                slot.add(it.red[*x as usize], &top);
             }
             work += lanes.len();
             a += top;
@@ -594,6 +632,7 @@ pub(crate) fn eval_rel(
             out[col] += &s0[col] * &a;
             out[col] += &d0[col] * &bsum;
         }
+        let acc: Vec<FEE> = acc.iter().map(WordSum::value).collect();
         add_lanes(&mut out, rp, &lanes, &acc);
         add_lanes(&mut out, dp, &dlanes, &accd);
     }
