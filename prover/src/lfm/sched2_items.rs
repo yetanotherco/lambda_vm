@@ -606,6 +606,9 @@ pub(crate) fn eval_rel(
         let (lanes, dlanes) = (lane_ends(rp), lane_ends(dp));
         let mut acc = vec![WordSum::ZERO; lanes.len()];
         let mut accd = vec![FEE::zero(); dlanes.len()];
+        // The piece's index sums by block size `k`: `Σ_j 2^j · r[n - d - 1 - j]` over `j < k`
+        // (the middle variables of a page of `2^k` repeats), each made once for the piece.
+        let mut mids: [Option<FEE>; 65] = [None; 65];
         for &pi in pis {
             let p = &pages[pi as usize];
             let (k, d) = (p.k as usize, p.d as usize);
@@ -620,13 +623,16 @@ pub(crate) fn eval_rel(
             if k == 0 && p.q0 == 0 {
                 continue;
             }
-            let mid = &r[h..h + k];
-            let mut index = FEE::from(p.q0 as u64);
-            let mut weight = FE::one();
-            for bit in mid.iter().rev() {
-                index += &weight * bit;
-                weight = &weight + &weight;
-            }
+            let mid = *mids[k].get_or_insert_with(|| {
+                let mut sum = FEE::zero();
+                let mut weight = FE::one();
+                for bit in r[h..h + k].iter().rev() {
+                    sum += &weight * bit;
+                    weight = &weight + &weight;
+                }
+                sum
+            });
+            let index = FEE::from(p.q0 as u64) + mid;
             let ti = &top * &index;
             if fold {
                 bsum += ti;
