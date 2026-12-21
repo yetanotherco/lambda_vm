@@ -90,7 +90,10 @@ mod pieces_tests;
 #[cfg(feature = "parallel")]
 pub mod placement;
 pub mod preprocessed;
-pub mod program_budget;
+/// [`crate::alloc_purge::resident_bytes`] under its earlier path.
+pub mod program_budget {
+    pub use crate::alloc_purge::resident_bytes;
+}
 #[cfg(test)]
 pub mod programs;
 pub mod proof;
