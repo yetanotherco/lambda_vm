@@ -258,7 +258,7 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   (`rotatedCVal_lt`, the ℕ twin of `cxzLeft_byte_of_theta`); and a `pi` byte
   stays a byte because its two sources sit a halfword apart and their bits never
   collide inside one (`piVal_lt`). Without them χ's lookups would carry operands
-  `BYTE_ALU` has no row for.
+  `LOCAL_BYTE_ALU` has no row for.
 - `LambdaVM/Tables/DecodeCore.lean` and `Tables/Decode.lean` — the DECODE table,
   which like KECCAK_RC is a static lookup channel and not a chip: `decode.rs`
   emits no constraint and one interaction, and its five value columns are
