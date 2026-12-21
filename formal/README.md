@@ -252,7 +252,13 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   with its 1,010 pulls answered takes, when active, the state it pushes to the
   state it pulls by one round of Keccak-f[1600].
   Completeness: an honest row meets the constraints and every pull it makes is
-  legal. The Keccak arithmetic is written once, in `rowSpec_of_honest`:
+  legal. Completeness here is the framework's: an honest, fully filled row is
+  accepted; it does not say that every valid round has an accepting row. The
+  row statement allows round indices up to 31: indices 24-31 use a zero round
+  constant, and the real system excludes them through the sponge's constants,
+  which are outside this model. No test in this repository yet ties the Lean
+  round to Keccak-f[1600] on concrete inputs; a known-answer test is a
+  follow-up. The Keccak arithmetic is written once, in `rowSpec_of_honest`:
   soundness derives `Honest` from the lookups and applies it, completeness
   assumes `Honest` and owes the constraints instead, so what the two proofs
   share is that structure and not the lemma. Two facts the chip relies on and nothing had stated
@@ -663,8 +669,9 @@ branch; naming the disjunct and clearing the conjunction took it from 15s to 9s.
 Scope limits, not bugs. Each is also noted where it applies.
 
 - **KECCAK_ROUND is in no ensemble.** The chip itself is proven: `circuit`
-  carries soundness and completeness over 1,480 columns, 141 constraints and
-  1,011 interactions. What it has no counterpart for is its `KECCAK` push, which
+  carries soundness and completeness (an honest row is accepted) over 1,480
+  columns, 141 constraints and 1,011 interactions, for round indices below 32;
+  that the index is below 24 comes from the sponge, which is not modelled. What it has no counterpart for is its `KECCAK` push, which
   `keccak_w.rs` — the sponge — answers in the prover and which no model pulls.
   An ensemble holding this chip alone would push messages nothing pulls, a
   balanced witness would force `μ = 0` on every row, and all three row theorems
