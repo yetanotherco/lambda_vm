@@ -192,14 +192,16 @@ meta def registerFini (i : ℕ) : ℕ :=
   else (i * 40503 + 777) % 2 ^ 32
 
 /-- A register's final timestamp, or none for every fifth one, which was never accessed, so
-both branches of `traceRow`'s `getD 1` appear. -/
+both branches of `traceRow`'s `getD 1` appear. The PC is excepted, though `255 % 5 = 0`, so that
+its row's `TS` is not the `1` of the initial token. -/
 meta def registerFinalTs (reg : ℕ) : Option ℕ :=
-  if reg % 5 = 0 then none else some (reg * 977 + 3)
+  if reg % 5 = 0 ∧ reg ≠ 255 then none else some (reg * 977 + 3)
 
 /-- `REGISTER.traceRow` on every row of the table, with the inputs it was taken at, so
 `lean_diff_register` can run `generate_trace` on the same inputs and compare cell by cell.
 `padding_cancels` and the `IS_PC` lemmas are about `traceRow`; this is what ties it to the
-Rust. -/
+Rust. It also carries `exportFinalPcTs`, the constant `register.json` is taken at, and
+`registerBaseAddress` on each register row, for `register_base_address` to be compared with. -/
 meta def exportRegisterTrace : IO Unit := do
   let words := REGISTER.numRegisters * REGISTER.wordsPerRegister
   let rows := (List.range REGISTER.numRows).map fun r =>
@@ -209,11 +211,14 @@ meta def exportRegisterTrace : IO Unit := do
   let finalTs := (List.range REGISTER.numRegisters).map fun row =>
     let reg := REGISTER.registerOfRow row
     Json.arr #[toJson reg, match registerFinalTs reg with | some t => toJson t | none => Json.null]
+  let baseAddress := (List.range REGISTER.numRegisters).map fun row =>
+    REGISTER.registerBaseAddress (REGISTER.registerOfRow row)
   let json := Json.mkObj [("name", "register_trace"), ("numRows", REGISTER.numRows),
-    ("numRegisters", REGISTER.numRegisters), ("pcRow", REGISTER.pcRow),
+    ("numRegisters", REGISTER.numRegisters), ("finalPcTs", REGISTER.exportFinalPcTs),
     ("init", toJson ((List.range words).map registerInit)),
     ("fini", toJson ((List.range words).map registerFini)),
-    ("finalTs", Json.arr finalTs.toArray), ("rows", toJson rows)]
+    ("finalTs", Json.arr finalTs.toArray), ("baseAddress", toJson baseAddress),
+    ("rows", toJson rows)]
   IO.FS.writeFile "export/register_trace.json" json.compress
   IO.println "wrote export/register_trace.json"
 
