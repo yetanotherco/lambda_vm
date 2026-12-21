@@ -354,9 +354,13 @@ harmless before only because their counts were pinned to 0.
 
 **Error terms.** The counts are base-field columns bound before `(z, α)` (§1).
 The LogUp term is of the same order as without the lever, and the lanes gates
-add five degree-2 zerocheck terms; both are over the cubic extension and
-negligible. §7's total is unchanged.
+add five degree-2 zerocheck terms; both are over the challenge extension (the
+cubic, and the quartic in the 160-bit build, `ext4`) and negligible. §7's total
+is unchanged.
 
-**Not covered.** `B2L_HEAD` (the BLAKE2b suites' compression): its rows are
-refused by `check_witness_mult`, and the lever is off under both BLAKE2b
-features.
+**`B2L_HEAD`** (the BLAKE2b suites' compression): in design B's 160-bit build
+(`blake2b-320` with `canon-tiers`) the lever is on, and `check_witness_mult`
+counts `B2L_HEAD`'s send slots as `B3L_HEAD`'s (the validator's own rule, as
+above). Under `blake2b-256`, and under `blake2b-320` without `canon-tiers`,
+the lever is off (`LEVEL1_WITNESS_MULT` is false) and the send counts stay
+program text.

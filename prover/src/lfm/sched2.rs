@@ -3561,9 +3561,10 @@ impl Pieces {
 
 /// Run `run`'s words resolved at the group's true bases as one affine piece (`base`, `stride`),
 /// when every recipe resolves affinely and exactly: `Own` / `B3` / `B2` / `Val` / `FrontEnd`
-/// with their strides, `Carried` / `Answer` / `Aff` with stride 0. `false` (nothing pushed)
-/// otherwise: a literal lane, a strided argument cell, or a word outside `[0, 2^64)`; the run's
-/// leaves are then taken one by one ([`leaf_words`]).
+/// with their strides, `Carried` / `Answer` / `Aff` with stride 0. `false` otherwise: a literal
+/// lane, a strided argument cell, or a word outside `[0, 2^64)`; part of the lists may then have
+/// been pushed, which the caller ignores (the next call clears them), and the run's leaves are
+/// taken one by one ([`leaf_words`]).
 fn resolve_run(
     run: &Run,
     g: &GroupPart,

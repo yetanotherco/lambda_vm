@@ -476,6 +476,9 @@ mod tests {
                 ];
                 let mut v = vec![(14, tiers), (15, before_wm)];
                 v.extend(all.iter().copied().filter(|(n, _)| *n != own));
+                if crate::lfm::last_level::SEC160_LAST_GRIND.is_some() {
+                    v.push((53, "paged in page order version 2"));
+                }
                 (own, v.leak())
             } else if cfg!(feature = "designb-v3") {
                 let order = "paged in page order version 2";

@@ -4268,7 +4268,8 @@ struct LocalChallenges {
 /// `answers[..t] ‖ suffix` (the label and the table digests, constants) as ONE bounded tail of
 /// the local sponge's segment: each reachable `t`'s byte string built from the answer slots'
 /// halves and the suffix's, the strings muxed by `t`'s one-hot (`(t, bit)` pairs, the
-/// descriptor's opening cells), the length `24·t + |suffix|` the same one-hot's sum. A dead slot
+/// descriptor's opening cells), the length `8·EXT_DEGREE·t + |suffix|` (`24·t` under the cubic,
+/// `32·t` under the quartic) the same one-hot's sum. A dead slot
 /// enters no candidate (the answer share holds it zero).
 #[cfg(test)]
 pub(crate) fn emit_r2_local_tail(

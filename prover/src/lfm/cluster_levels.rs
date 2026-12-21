@@ -1856,6 +1856,18 @@ pub(super) fn verify_range_compression_using(
     )
 }
 
+/// Design B's 160-bit build verifies one-card files alone: two cards (the range join, its range
+/// tier file, design W) are not ported to the 160-bit suite, so a range file is refused by name
+/// before anything of it is read, as the release builder refuses to make one.
+fn refuse_two_cards_at_160() -> Result<(), String> {
+    if cfg!(all(feature = "blake2b-320", feature = "designb-v3")) {
+        return Err("a two-card (range) file: design B's 160-bit build verifies one-card files \
+                    alone (two cards are not ported to the 160-bit suite): refused"
+            .into());
+    }
+    Ok(())
+}
+
 fn check_range_compression(
     program: BlockProgram<'_>,
     statement: BlockStatement<'_>,
@@ -1864,6 +1876,7 @@ fn check_range_compression(
     check: FileCheck<'_>,
     key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
+    refuse_two_cards_at_160()?;
     // Design B change U on two cards: the range tier file is taken only under a verifier key that
     // pins it (a tier build reads none: it writes the entry the file will hold).
     if !matches!(check, FileCheck::TierBuild { .. }) {
@@ -5603,6 +5616,27 @@ mod w_tests {
             e.contains("range leaf") && e.contains("the release needs a ceiling tier above it"),
             "{e}"
         );
+    }
+
+    /// Design B's 160-bit build refuses a two-card file by name, and the range check asks that
+    /// first, before the range tier file's pin or anything of the file; every other build goes on.
+    #[test]
+    fn a_160_design_b_build_refuses_a_two_card_file_by_name() {
+        let r = refuse_two_cards_at_160();
+        if cfg!(all(feature = "blake2b-320", feature = "designb-v3")) {
+            let e = r.unwrap_err();
+            assert!(e.contains("two-card") && e.ends_with("refused"), "{e}");
+        } else {
+            r.unwrap();
+        }
+        let src = include_str!("cluster_levels.rs");
+        let body = src
+            .split("fn check_range_compression(")
+            .nth(1)
+            .expect("the range check");
+        let asked = body.find("refuse_two_cards_at_160()?").expect("asked");
+        let pin = body.find("check_range_tiers_pin").expect("the pin");
+        assert!(asked < pin, "asked before the range tier file's pin");
     }
 
     /// Design W: the range tier file's key holds every wrap's whole shape, its round form included

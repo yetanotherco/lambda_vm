@@ -1246,6 +1246,14 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
              own query grind (design B change U); this verifier is built without it"
         ));
     }
+    if SEC160_LAST_GRIND.is_some() && version == SEC160_GRIND_VERSIONS[0] {
+        return Some(format!(
+            "block proof version {version:#x}: a 160-bit compression-3 file paged in page order \
+             version 2 (the retired tier-key build's); this release reads layout v3's ({:#x}): \
+             verify it with the release that made it",
+            SEC160_GRIND_VERSIONS[1]
+        ));
+    }
     if super::levels::SEC160_WITNESS_MULT
         && let Some(at) = LAST_FILE_VERSIONS_SEC160
             .iter()
