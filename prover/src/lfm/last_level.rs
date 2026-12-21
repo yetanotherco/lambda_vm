@@ -2005,8 +2005,9 @@ mod w_grind_tests {
         assert_eq!(W_LAST_GRIND, w.then_some(27));
         for level in ProofCompression::ALL {
             let last = level.last();
+            // Design W's at 128, the 160-bit last level's under change U.
             let own = if level == ProofCompression::Three {
-                W_LAST_GRIND
+                W_LAST_GRIND.or(SEC160_LAST_GRIND)
             } else {
                 None
             };
@@ -2160,6 +2161,12 @@ mod w_grind_tests {
         file[5] = c4;
         of(&file, ProofCompression::Four).expect("compression 4 keeps its version");
         assert!(before_w_grind_refusal(file[4], c4).is_none());
+        if SEC160_LAST_GRIND.is_some() {
+            // The 160-bit build's compression 3 before its own grind had compression 2's number.
+            let e = old.unwrap_err();
+            assert!(e.contains("before its own query grind"), "{e}");
+            return;
+        }
         if W_LAST_GRIND.is_none() {
             return old.expect("compression 3 keeps its version");
         }
