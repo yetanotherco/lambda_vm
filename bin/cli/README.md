@@ -209,6 +209,11 @@ A pinning key is made by `lean_plan kcpin` from a key without a bundle; `cli ver
 key of the general format, which pins no release file. A `--no-default-features` build verifies the
 general format and takes `--verifier-key` as an option.
 
+How verifier keys are made is temporary: today a design B key is made by `lean_plan kcpin` from a
+key without a bundle, and `cli verifier-key` makes general-format keys. Both will be replaced within
+days by one generic verifying key plus a small program-specific part; expect the key files and these
+commands to change.
+
 The ELF is the trusted ethrex guest built from this tree:
 `executor/program_artifacts/rust/ethrex_gp2.elf` (ethrex's guest-program-v2, the
 default), or the legacy `executor/program_artifacts/rust/ethrex.elf`. Both commit

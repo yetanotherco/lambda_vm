@@ -167,6 +167,8 @@ Its prove and verify take the commands above with no release word (the format th
 
 The verifier key of this release is tied to the Ethereum block guest: it pins that program and the release files made from it. The key API will change soon so that one generic verifying key plus a small program-specific part works for other guest programs; the caller then checks that the proof's program hash is the one it expects.
 
+How verifier keys are made is temporary: today a design B key is made by `lean_plan kcpin` from a key without a bundle, and `cli verifier-key` makes general-format keys. Both will be replaced within days by one generic verifying key plus a small program-specific part; expect the key files and these commands to change.
+
 A design B verify needs a verifier key that pins the release files: the release folder ships one per arm and side (`<arm>-verifier-<1card|2card>.key`, arm `w` = compression 3, `u` = compression 4). Such a key is made from a key without a bundle by `lean_plan kcpin <key without a bundle> <bundle> <key>` (the prover's `lean_plan` example, as the release folder's README says); `cli verifier-key` and `make .../ethrex_gp2.vkey` make keys of the general format, which pin no release file. Take the key of whoever proved the file: a pair's coordinator proves a small block on its own card, and that file needs the 2card key. Current file versions: one card 44 (compression 4) and 45 (compression 3), two cards 0xac, with 0xad on W's last level; older numbers are refused by name.
 
 Verifying a release file of the Ethereum guest, one card, compression 4 (`$ROM`, `$MACROS` and `$GUEST` are the ROM, the release macros and the guest the release folder's README names):
