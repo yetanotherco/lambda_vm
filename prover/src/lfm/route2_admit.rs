@@ -38,10 +38,12 @@ pub(crate) struct KindTemplate {
 
 /// The per-ELF key of front end K: a template per record kind.
 #[derive(Clone, Debug, Default)]
+#[cfg(test)]
 pub(crate) struct KindKey {
     pub kinds: HashMap<String, KindTemplate>,
 }
 
+#[cfg(test)]
 impl KindKey {
     /// Adds every table of `frame` (the key builder's job, once per ELF). Returns the kinds whose
     /// template disagrees with one already in the key.

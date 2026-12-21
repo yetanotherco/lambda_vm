@@ -183,6 +183,7 @@ enum TailLen {
     Cell { len: Felt, reachable: Vec<usize> },
     /// One of two byte counts by a boolean cell the caller binds (`long_len` iff `long = 1`):
     /// [`super::route2_sponge::two_case_hash_inner`].
+    #[cfg_attr(not(test), allow(dead_code))]
     TwoCase {
         long: Felt,
         short_len: usize,
@@ -399,6 +400,7 @@ impl TranscriptReplay {
     /// state read hashes the fixed bytes before it and the tail through
     /// [`super::route2_sponge::two_case_hash_inner`] (shared blocks once, each arm's final block
     /// with constant zeros past its length, digests selected by `long`).
+    #[cfg(test)]
     pub(crate) fn append_two_case_halves(
         &mut self,
         halves: &[Felt],

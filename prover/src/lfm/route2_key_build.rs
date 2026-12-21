@@ -3,19 +3,17 @@
 //! read them; the release's lean plan reads them now ([`canonical_kind_records`],
 //! [`format_kinds`]).
 
-#![allow(
-    dead_code,
-    reason = "route-2 PoC: items kept for the staged pieces and their tests"
-)]
-
+#![cfg_attr(not(test), allow(unused_imports))]
 use crate::block_whir::BlockFrame;
 use crate::block_whir::slot_plan;
+#[cfg(test)]
 use crate::lfm::route2_admit::KindKey;
 use crate::lfm::route2_key::KindRecord;
 
 /// The kind records of S0's frame: one per record kind, sorted by name, each its template (front
 /// end F's, refused if two tables of one kind disagree), whether it receives on a local bus and its
 /// preprocessed count (from its AIR, as the frame checks and the prepared shapes read them).
+#[cfg(test)]
 pub(crate) fn kind_records(frame: &BlockFrame) -> Result<Vec<KindRecord>, String> {
     let mut key = KindKey::default();
     let bad = key.absorb(frame)?;

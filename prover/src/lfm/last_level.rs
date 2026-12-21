@@ -983,16 +983,6 @@ pub const FIXED_FILE_VERSION: u8 = 6;
 /// The fixed outer envelope for a pair. The inner version remains 6.
 pub const FIXED_PAIR_FILE_VERSION: u8 = 8;
 
-/// The suites whose route 2 files had a joint committed final (the fixed chain is gone; its files
-/// are still recognised, so that they are refused by name).
-pub(crate) const INTEGRATED_FIXED_SUITE: bool = cfg!(feature = "route2-160")
-    || !cfg!(any(
-        feature = "blake2b-256",
-        feature = "blake2b-320",
-        feature = "ext4",
-        feature = "security-160"
-    ));
-
 /// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
 /// decompositions (the programs before the nonzero test). No reader reads

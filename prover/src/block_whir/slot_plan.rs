@@ -13,10 +13,6 @@
     clippy::type_complexity,
     reason = "route 2's slot plan: tuple shapes kept as written"
 )]
-#![allow(
-    dead_code,
-    reason = "route 2's slot plan: items kept for the pieces that read them and their tests"
-)]
 
 use std::collections::BTreeMap;
 
@@ -46,6 +42,7 @@ pub(crate) const PAGES: [&str; 3] = ["PAGE_W", "PAGE_Z", "PAGE_P"];
 /// The tail slot list: (kind, slots a tail group, nominal log height = the corpus's largest).
 /// 45 kind slots + 1 LOCAL_BYTES closer slot = 46 a tail group. Slot counts: the census's corpus-max
 /// m_K (ECDAS raised to 2 when it leaves the full groups).
+#[cfg(test)]
 pub(crate) const TAIL_SLOTS: [(&str, usize, usize); 35] = [
     ("ARITH256", 1, 16),
     ("ARITH256_DIV", 1, 13),
@@ -113,6 +110,7 @@ pub(crate) const PAGE_SLOTS: [(&str, usize); 9] = [
 /// Route 2: the tuple's LAST K group, by POSITION (the one K group whose KECCAK_RND count is
 /// data; every K group before it is full). ONE rule for every consumer: the routed groups, the
 /// carried cap, the opening envelope and the leaf's flags (review R-ROUTE2-LASTK L2).
+#[cfg(test)]
 pub(crate) fn last_k_by(classes: impl IntoIterator<Item = Option<char>>) -> Option<usize> {
     let mut last = None;
     for (g, c) in classes.into_iter().enumerate() {
@@ -124,19 +122,23 @@ pub(crate) fn last_k_by(classes: impl IntoIterator<Item = Option<char>>) -> Opti
 }
 
 /// [`last_k_by`] over a class string.
+#[cfg(test)]
 pub(crate) fn last_k(classes: &str) -> Option<usize> {
     last_k_by(classes.chars().map(Some))
 }
 
 /// [`last_k_by`] over a frame's per-group classes.
+#[cfg(test)]
 pub(crate) fn last_k_of(classes: &[Option<char>]) -> Option<usize> {
     last_k_by(classes.iter().copied())
 }
 
+#[cfg(test)]
 pub(crate) fn tail_slots_per_group() -> usize {
     TAIL_SLOTS.iter().map(|s| s.1).sum::<usize>() + 1
 }
 
+#[cfg(test)]
 pub(crate) fn page_slots_total() -> usize {
     PAGE_SLOTS.iter().map(|s| s.1).sum()
 }
@@ -152,6 +154,7 @@ pub(crate) struct Tab {
 }
 
 impl Tab {
+    #[cfg(test)]
     fn cells(&self) -> u128 {
         (self.width as u128) << self.vars
     }
@@ -225,6 +228,7 @@ pub(crate) fn tail_stack(group: &[Tab]) -> Vec<(usize, usize)> {
 
 /// Split into full groups (nominal height only, first tables in statement order) and the rest.
 /// LOCAL_BYTES is dropped (regenerated a sender group).
+#[cfg(test)]
 pub(crate) fn split(tables: &[Tab]) -> (BTreeMap<&'static str, usize>, Vec<Tab>, Vec<Vec<Tab>>) {
     let tabs: Vec<&Tab> = tables.iter().filter(|t| t.kind != "LOCAL_BYTES").collect();
     let mut full = BTreeMap::new();
@@ -259,6 +263,7 @@ pub(crate) fn split(tables: &[Tab]) -> (BTreeMap<&'static str, usize>, Vec<Tab>,
     (full, rest, full_groups)
 }
 
+#[cfg(test)]
 fn full_committed(full: &BTreeMap<&'static str, usize>) -> u128 {
     let mut tot = 0;
     for &(kind, n, hn, w) in &FULL {
@@ -272,12 +277,14 @@ fn full_committed(full: &BTreeMap<&'static str, usize>) -> u128 {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(test)]
 enum Order {
     Height,
     Cells,
     Width,
 }
 
+#[cfg(test)]
 fn pack_tail_one(
     rest: &[Tab],
     slots: &BTreeMap<&str, usize>,
@@ -354,6 +361,7 @@ fn pack_tail_one(
     Some(groups.into_iter().map(|g| g.0).collect())
 }
 
+#[cfg(test)]
 fn pack_tail(
     rest: &[Tab],
     slots: &BTreeMap<&str, usize>,
@@ -379,6 +387,7 @@ fn pack_tail(
 
 /// A block's slot plan.
 #[derive(Debug)]
+#[cfg(test)]
 pub(crate) struct SlotPlan {
     /// (K, CPU, ECDAS full = 0, T, last tail group's polys).
     pub tuple: (usize, usize, usize, usize, usize),
@@ -397,6 +406,7 @@ pub(crate) struct SlotPlan {
 }
 
 /// The slot plan, or `Err` when a table has no slot or a slot list overflows (does not fit).
+#[cfg(test)]
 pub(crate) fn slot_pack(tables: &[Tab]) -> Result<SlotPlan, String> {
     let (full, rest, full_groups) = split(tables);
     let page: Vec<Tab> = {
@@ -468,6 +478,7 @@ pub(crate) fn slot_pack(tables: &[Tab]) -> Result<SlotPlan, String> {
 /// The prover's slot packing of the tables outside the full groups (route 2): tail groups (largest first,
 /// each height-descending) and the page group (height-descending). A kind outside the slot list gets one
 /// slot a tail group (said once).
+#[cfg(test)]
 pub(crate) fn pack_rest(
     rest: &[Tab],
     cap: usize,
@@ -1315,6 +1326,7 @@ pub(crate) fn frame_classes(frame: &crate::block_whir::BlockFrame) -> Vec<Option
 
 /// [`frame_classes`]' entry of group `g` alone (`None` past the frame's groups), without the
 /// other groups' tables.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn frame_class(frame: &crate::block_whir::BlockFrame, g: usize) -> Option<char> {
     let at: usize = frame.sizes.get(..g)?.iter().sum();
     let size = *frame.sizes.get(g)?;
@@ -1331,6 +1343,7 @@ pub(crate) fn frame_class(frame: &crate::block_whir::BlockFrame, g: usize) -> Op
 /// among the earlier groups of that class in statement order.
 /// With a pair's split record the labels are [`split_labels`]'; a split it refuses gives today's
 /// labels here (which no proof under the split matches): [`route2_admit`] is the refusing entry.
+#[cfg(test)]
 pub(crate) fn frame_labels(frame: &crate::block_whir::BlockFrame) -> Vec<usize> {
     let classes = frame_classes(frame);
     split_labels(&classes, frame.split.as_ref())
@@ -1353,6 +1366,7 @@ pub(crate) struct SlotSchedule {
 /// (its exact partition over the ELF's and the runtime's pages, its stacks). Refuses a group no class
 /// admits, a group not in canonical order (log heights non-increasing, a LOCAL_BYTES closer last), and a
 /// kind past its class list.
+#[cfg(test)]
 pub(crate) fn slot_schedule(frame: &crate::block_whir::BlockFrame) -> Result<SlotSchedule, String> {
     let refs = frame.airs.air_refs();
     let first_page =
@@ -1512,6 +1526,7 @@ pub(crate) fn route2_admit(
 /// record order are the CPU AIR order ([`check_cpu_record_order`], D10); the page bases
 /// ([`check_page_bases`]); and D10's instance check (`whir_block::r2_admit_d10_instances`).
 /// Returns the slot schedule. Every caller is governance or one of its parts (the ladder counts).
+#[cfg(test)]
 pub(crate) fn r2_statement_checks(
     frame: &crate::block_whir::BlockFrame,
     format: &crate::block_whir::BlockFormat,
@@ -1558,6 +1573,7 @@ pub(crate) fn page_base_admitted(base: u64) -> Result<(), String> {
 }
 
 /// [`page_base_admitted`] over every page table of the statement.
+#[cfg(test)]
 pub(crate) fn check_page_bases(frame: &crate::block_whir::BlockFrame) -> Result<(), String> {
     for t in &frame.page_tables {
         page_base_admitted(t.base).map_err(|e| format!("{}: {e}", t.name()))?;
@@ -1567,6 +1583,7 @@ pub(crate) fn check_page_bases(frame: &crate::block_whir::BlockFrame) -> Result<
 
 /// The page base B1's aux word stands for under [`page_base_admitted`]: bits 12..43 from `aux`,
 /// bits 44..63 copies of bit 43 (aux's bit 31).
+#[cfg(test)]
 pub(crate) fn page_base_of_aux(aux: u32) -> u64 {
     let v = u64::from(aux) << 12;
     if aux >> 31 == 1 {
@@ -1584,6 +1601,7 @@ pub(crate) fn page_base_of_aux(aux: u32) -> u64 {
 /// The two agree exactly when the orders do; under mixed coverage another order could give two
 /// slots overlapping timestamp ranges (ECREC's unique-key premise, `ecrec.rs`). A statement-level
 /// rule, so it holds when the verifier no longer emits the level-1 program per block.
+#[cfg(test)]
 pub(crate) fn check_cpu_record_order(
     frame: &crate::block_whir::BlockFrame,
     schedule: &SlotSchedule,
@@ -1631,6 +1649,7 @@ pub(crate) const F_CERT_DMAX: usize = 6;
 /// The F certificate's degree premise at admission: every member of an F group has a batched-rule
 /// degree at most [`F_CERT_DMAX`] at its stated height. (The cell premise is [`class_of`]'s
 /// four-polynomial limit.)
+#[cfg(test)]
 pub(crate) fn check_f_degrees(
     frame: &crate::block_whir::BlockFrame,
     classes: &str,
@@ -1660,6 +1679,7 @@ pub(crate) fn check_f_degrees(
 }
 
 /// Today's committed cells: each stated group at its own layout.
+#[cfg(test)]
 pub(crate) fn today_committed(groups: &[Vec<(usize, usize)>]) -> u128 {
     groups.iter().map(|g| layout(g, None).2).sum()
 }

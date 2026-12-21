@@ -1629,7 +1629,7 @@ fn hint_items<'g>(
     Ok(())
 }
 
-pub(crate) use super::super::{FULL_CHECK, full_check};
+pub(crate) use super::super::full_check;
 
 /// The first item where `a` and `b` differ: templates compare by their leaves and each item by its
 /// words (a template may take its words from fewer lanes; the kinds only steer the reductions).

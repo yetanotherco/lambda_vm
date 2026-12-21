@@ -49,10 +49,6 @@
     clippy::type_complexity,
     reason = "route-2 PoC: tuple shapes kept as written"
 )]
-#![allow(
-    dead_code,
-    reason = "route-2 PoC: items kept for the staged pieces and their tests"
-)]
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -120,29 +116,6 @@ pub fn emit_share(b: &mut LfmBuilder, p: Ext, q: Ext) -> Ext {
 pub struct BlockPartition {
     leaves: Vec<Vec<usize>>,
     num_units: usize,
-}
-
-pub(super) fn fixed_leaf_partition(
-    cuts: &[usize],
-    group_count: usize,
-) -> Result<BlockPartition, String> {
-    validate_fixed_leaf_cuts(cuts, group_count)?;
-    let leaves = cuts
-        .windows(2)
-        .map(|pair| (pair[0]..pair[1]).collect())
-        .collect();
-    BlockPartition::new(leaves, group_count)
-}
-
-pub(super) fn validate_fixed_leaf_cuts(cuts: &[usize], group_count: usize) -> Result<(), String> {
-    if cuts.first() != Some(&0)
-        || cuts.last() != Some(&group_count)
-        || cuts.len() < 3
-        || cuts.windows(2).any(|pair| pair[0] >= pair[1])
-    {
-        return Err("fixed leaf cuts must cover the original groups once, in order".into());
-    }
-    Ok(())
 }
 
 impl BlockPartition {
@@ -463,8 +436,11 @@ impl WhirBlockPlan {
     }
 }
 
+/// The public output's length the entry pins (192 bytes, the ethrex guest's): governance's rule 2.
+pub(crate) const FRONT_OUTPUT_LEN: usize = 192;
+
 /// D13 piece 6 (the lead's ruling): whether the route-2 leaf governs a statement with this public
-/// output: exactly the entry's pinned length ([`super::route2_front::FRONT_OUTPUT_LEN`], 192
+/// output: exactly the entry's pinned length ([`FRONT_OUTPUT_LEN`], 192
 /// bytes). Any other length takes today's leaf (not a refusal). A verifier constant of the
 /// admitted statement, the same at the prover's and the verifier's derivation.
 pub(crate) fn route2_output_governed(output: &[u8]) -> bool {
@@ -472,7 +448,7 @@ pub(crate) fn route2_output_governed(output: &[u8]) -> bool {
     if R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.get()) {
         return true;
     }
-    output.len() == super::route2_front::FRONT_OUTPUT_LEN
+    output.len() == FRONT_OUTPUT_LEN
 }
 
 /// What governance hands the derivation of a governed statement ([`r2_governs_in`]): the ladder
@@ -539,7 +515,7 @@ pub(crate) fn r2_rules_0_to_2(
             "{}: the public output is {} bytes, not the entry's {}",
             R2_GOV_RULES[2],
             public_output.len(),
-            super::route2_front::FRONT_OUTPUT_LEN
+            FRONT_OUTPUT_LEN
         ));
     }
     Ok(())
@@ -573,6 +549,7 @@ fn r2_governs_parts(
 
 /// The record kinds whose height the fixed program pins (review R-ROUTE2-LEGS L1): their tables
 /// sit at exactly this log height (their kind's capacity).
+#[cfg(test)]
 pub(crate) const R2_FIXED_HEIGHT_KINDS: [&str; 4] =
     ["KECCAK_RC", "SHA256_K", "REGISTER", "JUMPDEST_STEP"];
 
@@ -580,6 +557,7 @@ pub(crate) const R2_FIXED_HEIGHT_KINDS: [&str; 4] =
 /// (`route2_phase_c::kind_capacity`, what the typed walk refuses past) and the table's log height
 /// is at most it and at least its kind's floor (`route2_phase_c::kind_lo`: one row for HALT, two
 /// for every other kind); a kind of [`R2_FIXED_HEIGHT_KINDS`] sits exactly at its capacity.
+#[cfg(test)]
 pub(crate) fn r2_check_kind_heights(frame: &BlockFrame) -> Result<(), String> {
     let refs = frame.airs.air_refs();
     // Review R-ROUTE2-EMITINPUTS M2: REGISTER present (the fixed program's REGISTER leg holds the
@@ -651,12 +629,6 @@ thread_local! {
     pub(crate) static R2_OUTPUT_PIN_OFF_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
-
-/// D13 piece 5: the descriptor digest's public words in the fixed mode: one node wide
-/// ([`super::route2_descriptor::DescDigest`]), two words of four `u32` lanes at 32-byte nodes,
-/// three under `blake2b-320` (the last `(h8, h9, 0, 0)`). A closed fixed block publishes
-/// `ID_WORDS + STATE_WORDS + 48 + R2_DESC_PUBLIC_WORDS` words: 54 at 128 bits, 57 at 160.
-pub(crate) const R2_DESC_PUBLIC_WORDS: usize = super::edsl::NODE_WORDS;
 
 /// Whether the test fault `local_faults::Fault::$name` is on: never outside
 /// the tests.
@@ -1729,7 +1701,8 @@ impl WhirBlockPlan {
     }
 
     /// Schedule v2 (test only): the leaf's front on `b` (release constants, then the front).
-    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    #[cfg(all(feature = "parallel", test))]
+    #[allow(dead_code)]
     pub(crate) fn s2_emit_front(
         &self,
         b: &mut LfmBuilder,
@@ -1764,7 +1737,8 @@ impl WhirBlockPlan {
     }
 
     /// Schedule v2 (test only): the closed block's tail over the groups' fractions.
-    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    #[cfg(all(feature = "parallel", test))]
+    #[allow(dead_code)]
     pub(crate) fn s2_emit_tail(
         &self,
         b: &mut LfmBuilder,
@@ -1802,7 +1776,8 @@ impl WhirBlockPlan {
     }
 
     /// Schedule v2 (test only): the closed block's groups, in emission order.
-    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+    #[cfg(all(feature = "parallel", test))]
+    #[allow(dead_code)]
     pub(crate) fn s2_groups(&self) -> Result<Vec<usize>, String> {
         self.s2_groups_of(PartsOf::Closed)
     }
@@ -1947,6 +1922,7 @@ impl WhirBlockPlan {
     /// cell being `poly << n_stack | offset` when the layout's columns follow the tables' widths.
     #[cfg(all(test, feature = "parallel"))]
     #[allow(clippy::type_complexity)]
+    #[allow(dead_code)]
     pub(crate) fn fpwexp_tables(
         &self,
         g: usize,
@@ -1979,6 +1955,7 @@ impl WhirBlockPlan {
     /// entry's key cached per process). Laps (ns): tables, layout..routed, local classes,
     /// prepared, branch keys.
     #[cfg(all(test, feature = "parallel"))]
+    #[allow(dead_code)]
     pub(crate) fn s2_group_key_fast(
         &self,
         g: usize,
@@ -2535,6 +2512,7 @@ impl WhirBlockPlan {
     }
 
     /// The guest ELF the plan was derived from (the design B walk's release shape table).
+    #[allow(dead_code)]
     pub(crate) fn elf_bytes(&self) -> &[u8] {
         self.frame.decoded.elf()
     }
@@ -2742,7 +2720,7 @@ impl WhirBlockPlan {
 
     /// Test only: each group's class of a one-leaf plan, in its emission order
     /// ([`Self::emit_closed_block_parts`]), `'?'` for an unclassed group.
-    #[cfg(any(test, feature = "canon-tiers"))]
+    #[cfg(test)]
     pub(crate) fn leaf_classes_for_test(&self) -> Vec<char> {
         let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
         self.partition
@@ -3236,37 +3214,6 @@ impl<'a> Shapes<'a> {
         Ok(Self { layouts, buses })
     }
 
-    /// [`Self::build`] over every listed body (`refs[s]` at `shapes[s]`), each distinct
-    /// `(body, width, variables)` derived once and cloned for its repeats: a class list holds many
-    /// slots of one kind's body at one capacity. The same layouts and buses.
-    pub(crate) fn build_dedup(
-        refs: &[&'a DynAir<'a>],
-        shapes: &[(usize, usize)],
-    ) -> Result<Self, String> {
-        let key = |s: usize| {
-            (
-                refs[s] as *const DynAir<'a> as *const () as usize,
-                shapes[s],
-            )
-        };
-        let mut first: Vec<usize> = Vec::with_capacity(refs.len());
-        let mut distinct: Vec<usize> = Vec::new();
-        for s in 0..refs.len() {
-            match distinct.iter().position(|&d| key(d) == key(s)) {
-                Some(i) => first.push(i),
-                None => {
-                    first.push(distinct.len());
-                    distinct.push(s);
-                }
-            }
-        }
-        let built = Self::build(refs, shapes, &distinct)?;
-        Ok(Self {
-            layouts: first.iter().map(|&i| built.layouts[i].clone()).collect(),
-            buses: first.iter().map(|&i| built.buses[i].clone()).collect(),
-        })
-    }
-
     /// Schedule v2 (test only): shapes assembled from a release table's layouts and buses.
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn from_parts(
@@ -3299,6 +3246,7 @@ impl<'a> Shapes<'a> {
     }
 
     /// Each table's bus, by reference.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn buses_ref(&self) -> Vec<&[InteractionShape<GoldilocksExtension>]> {
         self.buses.iter().map(Vec::as_slice).collect()
     }
@@ -3448,6 +3396,7 @@ pub(crate) struct GroupClasses {
     pub(crate) local: super::whir_batch::ClassShapes,
     /// Where the classes' buses come from, when that is release entries alone ([`ClassSrc`]);
     /// `None` otherwise (an instance kind's bus, a built shape): nothing is cached on it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) src: Option<ClassSrc>,
 }
 
@@ -4037,31 +3986,6 @@ fn hint_front(
     (carried, answers)
 }
 
-/// Lane 134: a ceiling front's carried roots, group by group (`groups[g]`: the group's first root
-/// and root count; `carried`: the roots' cells, one digest width each). A maskable group's roots
-/// are absorbed under its presence cell, every other group's always.
-pub(crate) fn absorb_ceiling_roots(
-    b: &mut LfmBuilder,
-    transcript: &mut WhirTranscript,
-    maskable: &[bool],
-    presence: &[super::builder::Felt],
-    groups: &[(usize, usize)],
-    carried: &[Cell],
-) {
-    let dw = super::edsl::digest_words(b) as usize;
-    for (g, &(at, n)) in groups.iter().enumerate() {
-        for r in 0..n {
-            let root = &carried[dw * (at + r)..dw * (at + r + 1)];
-            let digest = super::edsl::WrapDigest::from_cells(root);
-            if maskable[g] {
-                transcript.absorb_root_if(b, presence[g], digest);
-            } else {
-                transcript.absorb_root(b, digest);
-            }
-        }
-    }
-}
-
 /// The front's main transcript over the hinted cells: the statement, the roots, the commit-time
 /// answers, then `z, α, β`. With `live` (route 2's front at data shape, one entry an answer
 /// slot: `None` a slot live in every statement of the tuple, `Some([t > p])` a variable group's
@@ -4347,6 +4271,7 @@ struct LocalChallenges {
 /// halves and the suffix's, the strings muxed by `t`'s one-hot (`(t, bit)` pairs, the
 /// descriptor's opening cells), the length `24·t + |suffix|` the same one-hot's sum. A dead slot
 /// enters no candidate (the answer share holds it zero).
+#[cfg(test)]
 pub(crate) fn emit_r2_local_tail(
     b: &mut LfmBuilder,
     own: &mut WhirTranscript,
@@ -4977,6 +4902,7 @@ fn emit_leaf_over(
 /// values, the segment's last piece before the draws: the native bytes (the live answers, group
 /// by group, nothing between) in the native order. The tail's length is hashed into the sponge
 /// (the bounded segment's length binding), so another count is another state.
+#[cfg(test)]
 pub(crate) fn emit_front_answer_tail(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -4990,50 +4916,6 @@ pub(crate) fn emit_front_answer_tail(
     let fixed = live.iter().filter(|l| l.is_none()).count();
     let reachable: Vec<usize> = (fixed..=live.len()).collect();
     transcript.absorb_exts_bounded(b, &packed, count, &reachable);
-}
-
-/// [`r2_ceiling_live`] over each group's answer slot count `slots[g]`.
-pub(crate) fn r2_ceiling_live_slots(
-    b: &mut LfmBuilder,
-    slots: &[usize],
-    classes: &str,
-    presence: &[super::builder::Felt],
-    live: Vec<Option<super::builder::Felt>>,
-) -> Result<Vec<Option<super::builder::Felt>>, String> {
-    let maskable = super::route2_front::maskable_groups(classes);
-    let mut out = Vec::with_capacity(live.len());
-    let mut it = live.into_iter();
-    for (g, &n) in slots.iter().enumerate() {
-        for _ in 0..n {
-            let bit = it
-                .next()
-                .ok_or("route 2 ceiling: fewer live bits than answer slots")?;
-            out.push(match (maskable[g], bit) {
-                (false, bit) => bit,
-                (true, None) => Some(presence[g]),
-                (true, Some(l)) => Some(b.mul(l, presence[g])),
-            });
-        }
-    }
-    if it.next().is_some() {
-        return Err("route 2 ceiling: more live bits than answer slots".into());
-    }
-    Ok(out)
-}
-
-/// Lane 134: a ceiling fork's native index of position `g`, its rank among the present positions
-/// (`Σ_{q<g} p_q`, from `zero`).
-pub(crate) fn ceiling_fork_rank(
-    b: &mut LfmBuilder,
-    presence: &[super::builder::Felt],
-    g: usize,
-    zero: super::builder::Felt,
-) -> super::builder::Felt {
-    let mut n = zero;
-    for &p in &presence[..g] {
-        n = b.add(n, p);
-    }
-    n
 }
 
 /// A leaf's front ([`emit_front`]) on the leaf's arena, its hints from `at`.
@@ -5087,6 +4969,7 @@ fn emit_leaf_front(
 /// function: the builder and the laptop test that every kind of every class list has its leg
 /// (`kind_airs_tests::every_typed_kind_has_its_preprocessed_leg`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) enum KindLeg {
     None,
     Prepared,
@@ -5101,6 +4984,7 @@ pub(crate) enum KindLeg {
     PageW,
 }
 
+#[cfg(test)]
 pub(crate) fn kind_leg(kind: &str, npre: usize) -> Result<KindLeg, String> {
     let (leg, covers) = match kind {
         "PAGE_Z" | "PAGE_P" => (KindLeg::Ramp, 1),
@@ -5135,48 +5019,10 @@ pub(crate) fn kind_leg(kind: &str, npre: usize) -> Result<KindLeg, String> {
     Ok(leg)
 }
 
-/// The data-form leg of a kind whose leg reads no statement and no ELF page: BITWISE,
-/// LOCAL_BYTES, JUMPDEST_STEP at their fixed heights, and the constant tables (KECCAK_RC,
-/// SHA256_K) from their canonical AIR (`kinds`). Moved out of [`r2_slot_legs`] unchanged, so the
-/// key build's grid (audit pin N4-8) builds the same leg outside an emission.
-pub(crate) fn kind_fixed_leg(
-    leg: KindLeg,
-    kind: &str,
-    kinds: impl FnOnce() -> Result<Arc<KindAirs>, String>,
-) -> Result<super::route2_phase_c::SlotLeg, String> {
-    use super::route2_phase_c::{FixedLeg, SlotLeg};
-    Ok(match leg {
-        KindLeg::Bitwise => SlotLeg::Fixed {
-            vars: crate::tables::bitwise::NUM_VARS,
-            form: FixedLeg::Bitwise,
-        },
-        KindLeg::LocalBytes => SlotLeg::Fixed {
-            vars: crate::tables::local_bytes::LOG_ROWS,
-            form: FixedLeg::LocalBytes,
-        },
-        KindLeg::JumpdestStep => SlotLeg::Fixed {
-            vars: super::preprocessed::JUMPDEST_STEP_VARS,
-            form: FixedLeg::JumpdestStep,
-        },
-        KindLeg::Const => {
-            let kinds = kinds()?;
-            let canon = kinds.get(kind)?;
-            let cols = canon.precomputed_columns();
-            let vars = cols
-                .first()
-                .map_or(0, |c| c.len().trailing_zeros() as usize);
-            SlotLeg::Fixed {
-                vars,
-                form: FixedLeg::Const(cols),
-            }
-        }
-        other => return Err(format!("{kind}: the leg {other:?} is not a fixed kind's")),
-    })
-}
-
 /// M4's emission-time differential, one slot: its data-form leg checks exactly what its present
 /// table's per-table route checks (no instruction; a pure function, tested on the laptop:
 /// `kind_airs_tests::a_slot_leg_checks_its_tables_route`).
+#[cfg(test)]
 pub(crate) fn r2_leg_checks_route(
     leg: &super::route2_phase_c::SlotLeg,
     route: &Route,
@@ -5337,6 +5183,7 @@ pub(crate) fn d10_bodies(proof_options: &crate::ProofOptions) -> Result<D10Bodie
     })
 }
 
+#[cfg(test)]
 fn r2_cpu_ts_host(cpu_rows: &std::collections::BTreeMap<usize, u64>, rec: usize) -> u64 {
     crate::tables::cpu::TIMESTAMP_STRIDE * cpu_rows.range(..rec).map(|(_, &r)| r).sum::<u64>()
 }
@@ -5351,6 +5198,7 @@ fn r2_cpu_ts_host(cpu_rows: &std::collections::BTreeMap<usize, u64>, rec: usize)
 /// slot_plan::page_base_admitted`], and equal to its aux word's). The per-block emission check of
 /// [`r2_cpu_d10`] as a statement check that survives the fixed program (a verifier that no longer
 /// emits the leaf per block still runs it).
+#[cfg(test)]
 pub(crate) fn r2_admit_d10_instances(
     frame: &BlockFrame,
     member_slots: &[Vec<usize>],
@@ -5438,6 +5286,7 @@ pub(crate) fn r2_admit_d10_instances(
 /// the instance's); their buses have the same interactions, bus ids, numerators and element terms;
 /// `ts_base` 1 moves an element's constant by 0 or 1 (`δ`); the instance's constants are the
 /// canonical's plus `ts·δ`. Returns `δ` per interaction and the canonical's bus.
+#[cfg(test)]
 pub(crate) fn r2_cpu_instance_delta<'a>(
     canon: &'a DynAir<'a>,
     unit: &'a DynAir<'a>,
@@ -5458,6 +5307,7 @@ pub(crate) fn r2_cpu_instance_delta<'a>(
 /// element constant the canonical one plus `Σ_k values_k·δ_k`. Returns the `δ_k` and the
 /// canonical bus shapes.
 #[allow(clippy::type_complexity)]
+#[cfg(test)]
 pub(crate) fn r2_instance_deltas<'a>(
     canon: &'a DynAir<'a>,
     units: &[(&'a DynAir<'a>, u64)],
@@ -5545,6 +5395,7 @@ pub(crate) fn r2_instance_deltas<'a>(
 /// roots' steps and selectors, the public selectors, the degree and height, the factor kinds and
 /// slots, the column and preprocessed counts. Two tables with equal bodies run one zerocheck.
 /// ONE function for both emission checks ([`r2_cpu_instance_delta`], [`r2_kind_air_check`]).
+#[cfg(test)]
 fn r2_same_body(x: &Shapes<'_>, y: &Shapes<'_>) -> bool {
     let body = |s: &Shapes<'_>| {
         let l = &s.layouts[0];
@@ -5616,6 +5467,7 @@ thread_local! {
 }
 
 /// Whether the test-only mutant `m` is set (never outside tests).
+#[cfg(test)]
 fn r2_kind_moved(m: R2KindMutant) -> bool {
     #[cfg(test)]
     return R2_KIND_MUTANT.with(std::cell::Cell::get) == m;
@@ -5663,6 +5515,7 @@ impl KindAirs {
     }
 
     /// The catalog's kinds.
+    #[cfg(test)]
     pub(crate) fn kinds(&self) -> impl Iterator<Item = &str> {
         self.by_kind.keys().map(String::as_str)
     }
@@ -5818,6 +5671,7 @@ const SLOT_CPU_ROWS_LOG: usize = crate::block_whir::slot_plan::SLOT_CPU_VARS;
 /// preprocessed count and the same table digest at the table's height
 /// ([`stark::multilinear_block::table_digest`]: what the local lookups read of a table; FRONT M1
 /// reads local digests per (kind, height) from this check). A named refusal otherwise.
+#[cfg(test)]
 pub(crate) fn r2_kind_air_check<'a>(
     canon: &'a DynAir<'a>,
     inst: &'a DynAir<'a>,
@@ -5912,6 +5766,7 @@ pub(crate) fn r2_kind_air_check<'a>(
 /// The tables are checked on the plan's threads ([`on_plan_threads`]): each check reads only its
 /// table and its kind's AIR, and the first refusal in table order is the one returned, so the
 /// verdict and its reason are the serial loop's.
+#[cfg(test)]
 pub(crate) fn r2_check_kind_airs(frame: &BlockFrame, kinds: &KindAirs) -> Result<(), String> {
     let refs = frame.airs.air_refs();
     let check = |t: usize| -> Result<(), String> {
@@ -5938,6 +5793,7 @@ pub(crate) fn r2_check_kind_airs(frame: &BlockFrame, kinds: &KindAirs) -> Result
 /// present) and `tie` LOCAL_BYTES' presence asserted equal to the first KECCAK_RND's (REDUNDANT,
 /// KEPT: the local stream asserts bin 0's liveness = `any`, `route2_routing.rs`
 /// `emit_routed_stream_entry`). With both, `any` is the OR of every local presence.
+#[cfg(test)]
 fn emit_local_any(
     b: &mut LfmBuilder,
     presence: &[crate::lfm::builder::Felt],
@@ -5977,27 +5833,6 @@ fn emit_leaf_group(
 ) -> Result<Vec<(Ext, Ext)>, String> {
     let _cs = super::builder::census_hook::Scope::new("emit_leaf_group");
     emit_leaf_group_inner(b, plan, front, g, checks, at)
-}
-
-/// Lane 134: a gated position's bus shares leave as `(p·n, p·d + 1 − p)`: unchanged when present,
-/// zero over one when absent, whatever the absent witness.
-pub(crate) fn mask_shares(
-    b: &mut LfmBuilder,
-    p: super::builder::Felt,
-    outputs: Vec<(Ext, Ext)>,
-) -> Vec<(Ext, Ext)> {
-    let one = b.felt_const(FE::one());
-    let omp = b.sub(one, p);
-    let ext_one = b.ext_const(&FEE::one());
-    let eomp = b.emul_base(ext_one, omp);
-    outputs
-        .into_iter()
-        .map(|(n, d)| {
-            let n = b.emul_base(n, p);
-            let d = b.emul_base(d, p);
-            (n, b.eadd(d, eomp))
-        })
-        .collect()
 }
 
 /// The K / C body's stage marks ([`kc_body::block::BodyProbe`]): the test-only stage marks the
@@ -7507,37 +7342,6 @@ pub fn group_arena_words(
         derive
     );
     Ok(words)
-}
-
-/// Group `g`'s admitted chain cases (its class's envelope heights at the frame's config) and the
-/// class's admitted polynomial counts; `None` for a group with no envelope.
-pub(crate) fn r2_chain_cases(
-    plan: &WhirBlockPlan,
-    g: usize,
-) -> Option<(
-    Vec<(usize, super::route2_open::ChainCase)>,
-    std::ops::RangeInclusive<usize>,
-)> {
-    let classes = crate::block_whir::slot_plan::frame_classes(&plan.frame);
-    let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
-    let class = classes.get(g).copied().flatten()?;
-    let (hs, polys) = super::route2_open::opening_envelope(class, Some(g) == last_k)?;
-    Some((
-        hs.map(|h| (h, super::route2_open::chain_case(&plan.frame.config, h, 1)))
-            .collect(),
-        polys,
-    ))
-}
-
-/// The packer's second column occurrence of a group (route 2, B7a), at capacity `nmax` (the
-/// emission's: the differential's class cap, or the replacing mode's [`super::route2_open::replace_cap`]).
-fn push_second_occurrence_of(
-    words: &mut Vec<LfmWord>,
-    factor_values: &[Vec<crate::tables::types::FEE>],
-    nmax: usize,
-) -> Result<(), String> {
-    super::route2_open::push_second_occurrence(words, factor_values, nmax);
-    Ok(())
 }
 
 /// One opening's chains: per chain (a run of [`ChainShape::chains`]) its final

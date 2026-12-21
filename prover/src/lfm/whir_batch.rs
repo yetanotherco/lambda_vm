@@ -139,6 +139,7 @@ pub(crate) fn emit_combine_chunks(
 
 /// A cut table's chunk outputs as one fraction: `p/q = Σ_j p_j/q_j`, three rows
 /// a chunk after the first.
+#[cfg(test)]
 pub(crate) fn emit_add_fractions(b: &mut LfmBuilder, outputs: &[(Ext, Ext)]) -> (Ext, Ext) {
     kc_body::ladder::emit_add_fractions(b, outputs)
 }

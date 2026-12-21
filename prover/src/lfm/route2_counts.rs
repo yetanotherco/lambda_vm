@@ -14,17 +14,17 @@
 //!
 //! Prototype: outside the tests only the bounded ladder's helpers have a caller yet; the
 //! derivation and the comparisons are wired into a verifier entry with the class selection.
-#![cfg_attr(not(test), allow(dead_code))]
 
-use multilinear::gkr_lockstep::{LadderStep, ladder_steps};
-use multilinear::whir_chain::GkrLadder;
-
+#![cfg_attr(not(test), allow(unused_imports))]
 use super::builder::{Bit, Felt, LfmBuilder};
 use super::transcript_replay::SqueezedState;
 use crate::tables::types::FE;
+use multilinear::gkr_lockstep::{LadderStep, ladder_steps};
+use multilinear::whir_chain::GkrLadder;
 
 /// One bin's ladder counts, the host's own schedule from its tree heights alone: each step's
 /// round count (its parent layer), in step order. The step count is the vector's length.
+#[cfg(test)]
 pub(crate) fn ladder_counts(input_vars: &[usize], form: GkrLadder) -> Vec<u64> {
     ladder_steps(input_vars, form)
         .iter()
@@ -36,6 +36,7 @@ pub(crate) fn ladder_counts(input_vars: &[usize], form: GkrLadder) -> Vec<u64> {
 /// trees in order), the layers it descends there, `min(2, max(0, h_i − 2k))` (double ladder).
 /// It fixes each step's active trees, degree, halves and leaf points; the step count alone does
 /// not (heights 23 and 24 both run twelve steps).
+#[cfg(test)]
 pub(crate) fn relation_vector(input_vars: &[usize], cap: usize) -> Vec<u64> {
     (0..cap)
         .flat_map(|k| {
@@ -48,6 +49,7 @@ pub(crate) fn relation_vector(input_vars: &[usize], cap: usize) -> Vec<u64> {
 
 /// The verifier's comparison of the counts a program stated against the statement's: same length,
 /// equal at every position. The refusal names the first position that differs.
+#[cfg(test)]
 pub(crate) fn check_counts(what: &str, stated: &[u64], expected: &[u64]) -> Result<(), String> {
     if stated.len() != expected.len() {
         return Err(format!(
@@ -67,6 +69,7 @@ pub(crate) fn check_counts(what: &str, stated: &[u64], expected: &[u64]) -> Resu
 
 /// In-program form: the count cell `m` equals the verifier-derived `expected`, a constant of the
 /// program the verifier derives from the admitted statement.
+#[cfg(test)]
 pub(crate) fn emit_count_is(b: &mut LfmBuilder, m: Felt, expected: u64) {
     let want = b.felt_const(FE::from(expected));
     b.assert_eq(m, want);
@@ -75,6 +78,7 @@ pub(crate) fn emit_count_is(b: &mut LfmBuilder, m: Felt, expected: u64) {
 /// `active[j] = [m > j]` for `j < cap`, and `[m > cap]` asserted zero, over a counter range-checked
 /// to `bits` bits: `x_j = m + 2^bits − 1 − j < 2^(bits+1)`, whose bit `bits` is `[m ≥ j + 1]`. The
 /// bounded routine's live prefix: fixing `m` fixes the mask to `1^m 0^(cap−m)`.
+#[cfg(test)]
 pub(crate) fn emit_active_bits(b: &mut LfmBuilder, m: Felt, cap: usize, bits: usize) -> Vec<Bit> {
     assert!(cap < (1 << bits), "the capacity fits the counter's bits");
     let low = b.bit_dec(m, bits);
@@ -146,8 +150,10 @@ pub(crate) struct CountedBin {
     pub group: usize,
     pub class: char,
     /// The group's local stream (`true`) or its global one.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub local: bool,
     pub bin: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub input_vars: Vec<usize>,
     pub steps: Vec<LadderStep>,
 }
@@ -158,6 +164,7 @@ pub(crate) struct CountedBin {
 /// before global, as the verifier argues them), the packed plan at the format's cap and pack, and
 /// each bin's ladder at the format's ladder. Refuses a frame admission refuses and a format whose
 /// argue is not batched.
+#[cfg(test)]
 pub(crate) fn counted_bins(
     frame: &crate::block_whir::BlockFrame,
     format: &crate::block_whir::BlockFormat,
@@ -283,6 +290,7 @@ pub(crate) fn cap_of(class: char) -> Option<usize> {
 
 /// Each group's ladder step capacity under the bounded form: its class's ([`class_step_cap`]),
 /// `None` for the straight classes. Refuses a statement with a bin over its class's capacity.
+#[cfg(test)]
 pub(crate) fn ladder_caps(
     frame: &crate::block_whir::BlockFrame,
     format: &crate::block_whir::BlockFormat,
@@ -307,6 +315,7 @@ pub(crate) fn ladder_caps(
 
 /// Each group's class capacity ([`cap_of`]), `None` for the straight classes, without the bins'
 /// check ([`ladder_caps`] = the check, then this).
+#[cfg(test)]
 pub(crate) fn class_caps(frame: &crate::block_whir::BlockFrame) -> Vec<Option<usize>> {
     crate::block_whir::slot_plan::frame_classes(frame)
         .into_iter()
@@ -316,6 +325,7 @@ pub(crate) fn class_caps(frame: &crate::block_whir::BlockFrame) -> Vec<Option<us
 
 /// The count vector of the bins of `classes`, in [`counted_bins`]' order: per bin, its step
 /// count, then each step's round count. What a bounded program over those bins states.
+#[cfg(test)]
 pub(crate) fn count_vector(bins: &[CountedBin], classes: &str) -> Vec<u64> {
     bins.iter()
         .filter(|b| classes.contains(b.class))

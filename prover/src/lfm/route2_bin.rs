@@ -34,24 +34,22 @@
     clippy::type_complexity,
     reason = "route-2 PoC: tuple shapes kept as written"
 )]
-#![allow(
-    dead_code,
-    reason = "route-2 PoC: items kept for the staged pieces and their tests"
-)]
-
-use crate::tables::types::{FE, FEE};
-
+#![cfg_attr(not(test), allow(unused_imports))]
 use super::builder::{Bit, Ext, Felt, LfmBuilder};
 use super::route2_counts::mux_squeezed_state;
 use super::route2_sponge::TwoCaseMutation;
-use super::whir_poly::{MixedRoundMutation, emit_eq_eval, emit_sumcheck_round_3_or_5};
+#[cfg(test)]
+use super::whir_poly::emit_sumcheck_round_3_or_5;
+use super::whir_poly::{MixedRoundMutation, emit_eq_eval};
 use super::whir_transcript::WhirTranscript;
+use crate::tables::types::{FE, FEE};
 
 /// The wires of one step slot: `2k` rounds of five values (a degree-3 round's last two zero) and
 /// the proof's half tuples (`[p_lo, p_hi, q_lo, q_hi]`) as a compact stream of `2·trees` pieces:
 /// the live ones in the native order (tree by tree, a tree's first if it is active, its second if
 /// it descends two layers), then zeros.
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub(crate) struct BinSlotWires {
     pub rounds: Vec<[Ext; 5]>,
     pub stream: Vec<[Ext; 4]>,
@@ -59,6 +57,7 @@ pub(crate) struct BinSlotWires {
 
 /// A tree's input claim: its point zero-padded to `2K`, and `p`, `q`.
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub(crate) struct BinLeaf {
     pub point: Vec<Ext>,
     pub p: Ext,
@@ -102,6 +101,7 @@ pub(crate) enum BinMutation {
 
 impl BinMutation {
     /// The round hash's and the interpolation's deviations.
+    #[cfg(test)]
     fn round(self) -> (TwoCaseMutation, MixedRoundMutation) {
         let hash = match self {
             Self::ShortReadsTailNoDeadZero => TwoCaseMutation::ShortReadsTailNoDeadZero,
@@ -131,6 +131,7 @@ thread_local! {
 
 /// Charge the instructions `from..` to `section` (test builds only).
 #[allow(unused_variables)]
+#[cfg(test)]
 fn charge(b: &LfmBuilder, from: &mut usize, section: &'static str) {
     #[cfg(test)]
     BIN_SECTIONS.with(|m| {
@@ -145,6 +146,7 @@ fn charge(b: &LfmBuilder, from: &mut usize, section: &'static str) {
 }
 
 /// `(p_lo q_hi + p_hi q_lo, q_lo q_hi)`.
+#[cfg(test)]
 fn fraction(b: &mut LfmBuilder, h: [Ext; 4]) -> (Ext, Ext) {
     let [p_lo, p_hi, q_lo, q_hi] = h;
     let cross = b.emul(p_lo, q_hi);
@@ -154,11 +156,13 @@ fn fraction(b: &mut LfmBuilder, h: [Ext; 4]) -> (Ext, Ext) {
 }
 
 /// `lo + c·(hi − lo)`.
+#[cfg(test)]
 fn line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
     let spread = b.esub(hi, lo);
     b.emul_add(c, spread, lo)
 }
 
+#[cfg(test)]
 fn pick(b: &mut LfmBuilder, bit: Felt, if0: Ext, if1: Ext) -> Ext {
     b.select(Bit(bit.addr()), if0.as_cell(), if1.as_cell())
         .0
@@ -166,6 +170,7 @@ fn pick(b: &mut LfmBuilder, bit: Felt, if0: Ext, if1: Ext) -> Ext {
 }
 
 /// `1 − Π (1 − x_i)` over booleans: whether any is one.
+#[cfg(test)]
 fn any(b: &mut LfmBuilder, xs: &[Felt]) -> Felt {
     let one = b.felt_const(FE::one());
     let mut none = one;
@@ -180,6 +185,7 @@ fn any(b: &mut LfmBuilder, xs: &[Felt]) -> Felt {
 /// and non-increasing by the caller, `2K` cells a tree), the trees' outputs already absorbed by
 /// the caller, `slots` the `K` step slots' wires. Leaves the transcript post-squeeze at the last
 /// live slot's `c₂`; returns each tree's input claim.
+#[cfg(test)]
 pub(crate) fn emit_tuple_bin(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -195,6 +201,7 @@ pub(crate) fn emit_tuple_bin(
 /// [`emit_tuple_bin`] for a bin that may be dead (a routed stream's bin past its last, B4b):
 /// slot 0 is live iff `bin_live` (a descriptor bit). A dead bin's routine runs on junk and its
 /// result is discarded by the caller (its transcript state muxed back).
+#[cfg(test)]
 pub(crate) fn emit_tuple_bin_gated(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -699,6 +706,7 @@ mod tests {
     }
 
     struct Fixture {
+        #[allow(dead_code)]
         heights: Vec<usize>,
         outputs: Vec<(FEE, FEE)>,
         proof: LockstepProof<GoldilocksExtension>,

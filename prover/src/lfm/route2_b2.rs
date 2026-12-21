@@ -266,6 +266,7 @@ pub(crate) fn b2_bounded_hash(
 /// blocks before it hold live bytes only; later blocks feed only compressions whose outputs are
 /// never read. The caller binds `count`. Returns the final compression's output (the plain digest
 /// is its first two words, the next segment its tail word's two lanes then its reversed words).
+#[cfg(test)]
 pub(crate) fn b2_stream_absorb(
     b: &mut LfmBuilder,
     seed: &[Felt],
@@ -383,6 +384,7 @@ pub(crate) fn b2_stream_absorb(
     final_compression(b, prefix, &block, len, true)
 }
 
+#[cfg(test)]
 fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -393,6 +395,7 @@ fn gcd(a: usize, b: usize) -> usize {
 /// the draw (the native buffer and cursor). The caller binds `count`. Needs the replay's
 /// post-squeeze state at its BLAKE2b-320 shape (the carried 8 bytes then the reversed 32: ten
 /// halves, 40 bytes) from `squeezed_halves` and `from_squeezed_state`.
+#[cfg(test)]
 pub(crate) fn emit_stream_absorb_b2(
     b: &mut LfmBuilder,
     tr: &mut super::whir_transcript::WhirTranscript,

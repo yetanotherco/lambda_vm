@@ -183,7 +183,7 @@ pub fn kc_release_gate(
             .map_err(|e| format!("KC RELEASE GATE: FAIL: {e}"))?;
         KC_SHADOW_ARM.store(true, Ordering::SeqCst);
         // Every walk against its full emission too: what cross-checks the stamped templates.
-        super::designb_host::sched2::items::FULL_CHECK.store(true, Ordering::SeqCst);
+        super::designb_host::FULL_CHECK.store(true, Ordering::SeqCst);
         let take = || {
             GATE_HITS
                 .lock()

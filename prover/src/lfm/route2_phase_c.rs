@@ -22,10 +22,7 @@
     clippy::type_complexity,
     reason = "route-2 PoC: tuple shapes kept as written"
 )]
-#![allow(
-    dead_code,
-    reason = "route-2 PoC: items kept for the staged pieces and their tests"
-)]
+#![cfg_attr(not(test), allow(unused_imports))]
 
 use super::builder::{Bit, Ext, Felt, LfmBuilder};
 use super::route2_counts::mux_squeezed_state;
@@ -37,6 +34,7 @@ use crate::tables::types::FE;
 /// MEASURED one value a kind over the 51 v0.3.1 statements
 /// (`route2_routing::tests::route2_b5_kind_degrees_of_fresh_statements`); a verifier constant,
 /// and admission refuses a table whose degree differs ([`check_kind_degrees`]).
+#[cfg(test)]
 pub(crate) fn kind_degree(kind: &str) -> Option<usize> {
     Some(match kind {
         "ARITH256_WIDE" | "BLAKE2B" => 3,
@@ -96,12 +94,14 @@ pub(crate) fn kind_capacity(kind: &str) -> Option<usize> {
 /// A record kind's lowest admitted height in phase C (the one-hot's floor): 0 for HALT, the only
 /// kind with a one-row table (the lead's ruling 12-12: its presence comes from B1's presence
 /// cell, never the unary cells), 1 for every other kind (floor = presence).
+#[cfg(test)]
 pub(crate) fn kind_lo(kind: &str) -> usize {
     usize::from(kind != "HALT")
 }
 
 /// Admission (host): every table of the frame has its kind's degree ([`kind_degree`]) and reads
 /// no shifted row ([`check_table_kind`]); a named refusal otherwise.
+#[cfg(test)]
 pub(crate) fn check_kind_degrees(frame: &crate::block_whir::BlockFrame) -> Result<(), String> {
     use stark::multilinear_table::ArgueShape;
     let refs = frame.airs.air_refs();
@@ -122,6 +122,7 @@ pub(crate) fn check_kind_degrees(frame: &crate::block_whir::BlockFrame) -> Resul
 /// (`route2_routing::tests::route2_b5_kind_degrees_of_fresh_statements`); `ArgueShape::shifted`
 /// is a property of the kind's constraints, not of its height. A shifted kind is a completeness
 /// refusal, never a soundness one.
+#[cfg(test)]
 pub(crate) fn check_table_kind(
     name: &str,
     shape: &stark::multilinear_table::ArgueShape,
@@ -140,6 +141,7 @@ pub(crate) fn check_table_kind(
 /// The no-shift rule alone (review R-ROUTE2-8C): a table none of whose committed factors reads a
 /// shifted row, so its column claims are its factor values (the fixed entry's direct projection)
 /// and the carried opening's entry is phase C's factor occurrence followed by the columns.
+#[cfg(test)]
 pub(crate) fn no_shift(
     name: &str,
     shape: &stark::multilinear_table::ArgueShape,
@@ -159,6 +161,7 @@ pub(crate) fn no_shift(
 /// (CPU's AIR carries its timestamp base, REGISTER's its final PC timestamp; review
 /// R-ROUTE2-8C-R2 (b)), so no table is skipped by key. One of route 2's statement rules
 /// (`slot_plan::r2_statement_checks`), run by governance (`whir_block::r2_leaf_governs`, D14).
+#[cfg(test)]
 pub(crate) fn check_no_shift(frame: &crate::block_whir::BlockFrame) -> Result<(), String> {
     let refs = frame.airs.air_refs();
     for &air in &frame.order {
@@ -180,6 +183,7 @@ pub(crate) fn check_no_shift(frame: &crate::block_whir::BlockFrame) -> Result<()
 /// unshifted main columns), so this is the same predicate (checked equal on every release AIR
 /// variant and on a shifted one), at about 0.5 ms a statement against 10.7 ms through the
 /// layouts (MEASURED, laptop, 51 statements).
+#[cfg(test)]
 pub(crate) fn reads_shifted_row(
     air: &dyn stark::traits::AIR<
         Field = crate::tables::types::GoldilocksField,
@@ -199,6 +203,7 @@ pub(crate) fn reads_shifted_row(
 /// degrees (program constants of the tuple): `[D ≥ d] = OR` of the presence of the slots whose
 /// kind's degree is at least `d`, and `[D = d] = [D ≥ d] − [D ≥ next]`. Refuses (at build) a kind
 /// whose degree is outside `reachable`.
+#[cfg(test)]
 pub(crate) fn emit_group_degree(
     b: &mut LfmBuilder,
     slots: &[super::route2_descriptor::SlotCells],
@@ -260,6 +265,7 @@ pub(crate) enum RoundsMutation {
 /// boolean, summing to one; returns `D` as a cell. NOT YET BOUND: the caller must tie the bits to
 /// the admitted statement (natively `degree_max` over the group's tables, a function of which
 /// kinds are present: derivable from B1's presence cells and a per-kind degree constant).
+#[cfg(test)]
 pub(crate) fn emit_degree_onehot(b: &mut LfmBuilder, bits: &[Felt], reachable: &[usize]) -> Felt {
     assert_eq!(bits.len(), reachable.len(), "one bit a reachable degree");
     let one = b.felt_const(FE::one());
@@ -282,6 +288,7 @@ pub(crate) fn emit_degree_onehot(b: &mut LfmBuilder, bits: &[Felt], reachable: &
 /// `rounds[k]` slot `k`'s `D_cap = max(reachable)` values. The transcript is post-squeeze on
 /// entry (after `λ`) and stays so. Returns the `K` challenges (the first `num_vars_max` are the
 /// point) and the residual claim.
+#[cfg(test)]
 pub(crate) fn emit_counted_rounds(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -370,6 +377,7 @@ pub(crate) enum ClaimedMutation {
 /// present ones a prefix (each `present` a boolean cell the caller binds), so table `t`'s weight is
 /// the fixed power `λ^{s·t}`; an absent member is multiplied by zero. `local` holds each member's
 /// local pair where the group argues local lookups.
+#[cfg(test)]
 pub(crate) fn emit_claimed_sum(
     b: &mut LfmBuilder,
     lambda: Ext,
@@ -425,6 +433,7 @@ pub(crate) fn emit_claimed_sum(
 ///   [`emit_claim_split`]), and the bus statements
 ///   read the claim's interaction coordinates alone (`interaction`).
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_term_at_height(
     b: &mut LfmBuilder,
     shape: &super::whir_table::TableShape<'_>,
@@ -475,6 +484,7 @@ pub(crate) enum TermMutation {
 /// otherwise, [`emit_slot_term`]: an absent slot's unary cells are all zero, B1); at `lo = 0` the
 /// presence `floor` is the one-hot's top and nothing is asserted.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_term_at_height_with(
     b: &mut LfmBuilder,
     shape: &super::whir_table::TableShape<'_>,
@@ -513,6 +523,7 @@ pub(crate) fn emit_term_at_height_with(
 }
 
 /// A bus interaction's shape (the challenges factored out).
+#[cfg(test)]
 pub(crate) type BusShape =
     stark::multilinear_logup::InteractionShape<crate::tables::types::GoldilocksExtension>;
 
@@ -521,6 +532,7 @@ pub(crate) type BusShape =
 /// and the `α` powers of the class (route 2, item 1 (b): a group that argues local lookups gives a
 /// table a global pair, a local pair, or both).
 #[derive(Clone, Copy)]
+#[cfg(test)]
 pub(crate) struct TermPair<'a> {
     pub interaction: &'a [Ext],
     pub claim_row: &'a [Ext],
@@ -536,6 +548,7 @@ pub(crate) struct TermPair<'a> {
 /// natively `emit_table_term`'s `TablePairWires`): each present pair's row `eq` is counted by the
 /// unary cells and enters as the pair's weight slot, as the native leg's.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_term_at_height_pairs(
     b: &mut LfmBuilder,
     shape: &super::whir_table::TableShape<'_>,
@@ -677,6 +690,7 @@ pub(crate) enum SplitMutation {
 /// index (zero sentinels past the end). The row coordinates are returned at `unary.len()`
 /// entries; entries `i ≥ n` are whatever follows the point (unread: [`emit_term_at_height`]'s
 /// row `eq` takes `1` at an inactive coordinate, so no mask is paid here).
+#[cfg(test)]
 pub(crate) fn emit_claim_split(
     b: &mut LfmBuilder,
     claim: &super::route2_routing::MemberClaim,
@@ -754,6 +768,7 @@ pub(crate) enum RebuiltMutation {
 ///   where the group has a live round past the member's variables, else one (the difference is
 ///   boolean by the precondition). A dead slot's challenge never enters.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_rebuilt_sum(
     b: &mut LfmBuilder,
     lambda: Ext,
@@ -829,6 +844,7 @@ pub(crate) enum RankMutation {
 /// the live step `i` weighs its member's term by `stride^i`. One lookup table over the slot terms,
 /// read at `walk[i]` on every step; a dead step's read is multiplied by zero. Returns
 /// `Σ_i live_i · stride^i · T[walk[i]]`, stride `λ^5` local and `λ^3` global.
+#[cfg(test)]
 pub(crate) fn emit_rebuilt_sum_member_rank(
     b: &mut LfmBuilder,
     lambda: Ext,
@@ -849,6 +865,7 @@ pub(crate) fn emit_rebuilt_sum_member_rank(
 
 /// [`emit_rebuilt_sum_member_rank`] at a given `stride` ([`emit_group_stride`] in a group that
 /// runs the local form, D12.3b part 2).
+#[cfg(test)]
 pub(crate) fn emit_rebuilt_sum_member_rank_at(
     b: &mut LfmBuilder,
     stride: Ext,
@@ -882,6 +899,7 @@ pub(crate) fn emit_rebuilt_sum_member_rank_at(
 /// and its descriptor cells: B1's presence and height (`height[j] = [n > j]` over the group's `K`
 /// round slots), v4's first ordinal, and the member's claim split ([`emit_claim_split`]:
 /// `interaction`, `claim_row` at the capacity's cells).
+#[cfg(test)]
 pub(crate) struct PhaseCSlot<'a, 'b> {
     pub shape: &'a super::whir_table::TableShape<'b>,
     pub lo: usize,
@@ -918,6 +936,7 @@ pub(crate) enum SlotTermMutation {
 /// the term reads the first `cap` cells and the padding all `K`, so a taller slot would be
 /// evaluated at the capacity and padded at its own height.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_slot_term(
     b: &mut LfmBuilder,
     slot: &PhaseCSlot<'_, '_>,
@@ -990,6 +1009,7 @@ pub(crate) fn emit_slot_term(
 /// their members' native indices ([`emit_rebuilt_sum_member_rank`] over the partition walk's own
 /// cells) and asserts the sum equal to the counted rounds' residual.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_slot_terms_from_stream(
     b: &mut LfmBuilder,
     stream: &super::route2_open::StreamTable,
@@ -1027,22 +1047,6 @@ pub(crate) fn emit_slot_terms_from_stream(
         .collect()
 }
 
-/// What [`emit_phase_c_in_leaf`] hands the leaf's differential: the `K` constraint challenges (the
-/// first `num_vars_max` are the native point), `λ` and the transcript after the counted rounds
-/// (natively the phase-C tap: before the factor values' absorb); the claimed sum, the residual,
-/// each member's padded term (member order) and the rebuilt sum (review R-ROUTE2-PHASEC-LEAF L1);
-/// under the typed bodies the partition walk's column count.
-pub(crate) struct PhaseCInLeaf {
-    pub point: Vec<Ext>,
-    pub lambda: Ext,
-    pub transcript: WhirTranscript,
-    pub claimed: Ext,
-    pub residual: Ext,
-    pub terms: Vec<Ext>,
-    pub rebuilt: Ext,
-    pub count: Option<Felt>,
-}
-
 /// Item 1 (a), the typed capacity bodies (per block, B7a): each present member's kind compiled at
 /// the kind's capacity ([`kind_capacity`]), its factor values read from the group's ONE stream
 /// table at its first ordinal ([`emit_slot_terms_from_stream`]), the members laid out as slots in
@@ -1050,6 +1054,7 @@ pub(crate) struct PhaseCInLeaf {
 /// ([`emit_rebuilt_sum_member_rank`]), the walk also tiling the stream ([`super::route2_open::
 /// emit_member_partition`]: its count is the carried absorb's). Per block the ordinals, the walk
 /// and the heights are plan constants (item 3 makes them descriptor cells).
+#[cfg(test)]
 pub(crate) struct TypedPhaseC<'a, 'b> {
     /// Per position of the group's SLOT LIST (record order; piece A.2a: every slot of its class
     /// range under the tuple slot iteration, its present slots otherwise): its kind at the kind's
@@ -1103,6 +1108,7 @@ pub(crate) struct TypedPhaseC<'a, 'b> {
 /// D10: a slot's instance terms, each `(θ, δ)`: the cell and, per interaction of the canonical
 /// shape, the elements that move with it at slope one. The fingerprint extra is the sum over the
 /// terms of `θ·Σ_p δ_p·α^{p+1}`.
+#[cfg(test)]
 pub(crate) type D10Terms = Vec<(Felt, Vec<Vec<bool>>)>;
 
 /// A test-only deviation of [`emit_cpu_ts_bases`] or [`emit_cpu_extras`] (review R-ROUTE2-D10's
@@ -1131,6 +1137,7 @@ std::thread_local! {
         const { std::cell::Cell::new(D10Mutant::Honest) };
 }
 
+#[cfg(test)]
 fn d10_mutant() -> D10Mutant {
     #[cfg(test)]
     return D10_MUTANT.with(std::cell::Cell::get);
@@ -1142,6 +1149,7 @@ fn d10_mutant() -> D10Mutant {
 /// timestamp order: the canonical (group, record) order, census 51/51, and an admission rule,
 /// `slot_plan::check_cpu_record_order`): `θ_r = 4·Σ_{CPU r' < r} presence_{r'}·2^{h_{r'}}`,
 /// `2^h = Π_k (1 + u_k)` over the slot's unary height cells. `None` for a slot of another kind.
+#[cfg(test)]
 pub(crate) fn emit_cpu_ts_bases(
     b: &mut LfmBuilder,
     classes: &str,
@@ -1212,6 +1220,7 @@ pub(crate) fn emit_cpu_ts_bases(
 /// constants: `base_lo = 4096·low20`, `base_hi = mid11 + sign·0xFFFFF800` (bits 0..10 mid11, bit
 /// 11 and 12..31 the sign). An absent slot's aux is zero (B1's "absent states nothing"): every
 /// bit is zero, both halves zero, every assert holds.
+#[cfg(test)]
 pub(crate) fn emit_page_base_halves(b: &mut LfmBuilder, aux: Felt) -> (Felt, Felt) {
     use super::edsl::bits_to_felt;
     let bits = b.bit_dec(aux, 32);
@@ -1231,6 +1240,7 @@ pub(crate) fn emit_page_base_halves(b: &mut LfmBuilder, aux: Felt) -> (Felt, Fel
 /// fingerprint constant the canonical bus leaves out, `θ·Σ_p δ_p·α^{p+1}` (`alpha_powers[p + 1]`
 /// is element `p`'s power in `whir_bus::emit_interaction`). Always emitted, never folded:
 /// `θ = 0` is a cell too.
+#[cfg(test)]
 pub(crate) fn emit_cpu_extras(
     b: &mut LfmBuilder,
     delta: &[Vec<bool>],
@@ -1270,6 +1280,7 @@ pub(crate) fn emit_cpu_extras(
 /// With the partition, every routed presence the consumers read (phase G, the absorb's count,
 /// the claimed sum) is B1's, and a unit with no table is forced absent. `dropped` (test fault
 /// only): no tie.
+#[cfg(test)]
 pub(crate) fn emit_walk_tie(
     b: &mut LfmBuilder,
     members: &[super::route2_routing::RoutedMember],
@@ -1324,12 +1335,14 @@ pub(crate) fn emit_walk_tie(
 /// per-position global marks), `ρ_i = Σ_{i' < i} e_{i'}`; cap tables over the routed members'
 /// presence, slot word, `p` and `q` (one absent entry past the cap, so `ρ` may reach the unit
 /// count) and over the steps' `ρ` (read at a slot's rank cell).
+#[cfg(test)]
 pub(crate) struct LocalSteps {
     pub walk: Vec<Felt>,
     pub live: Vec<Felt>,
     pub e: Vec<Felt>,
     pub rho: Vec<Felt>,
     pub total: Felt,
+    #[allow(dead_code)]
     pub marks: Vec<bool>,
     pub rho_table: super::builder::CapHandle,
     pub present_table: super::builder::CapHandle,
@@ -1365,6 +1378,7 @@ std::thread_local! {
         const { std::cell::Cell::new(PairingMutant::Honest) };
 }
 
+#[cfg(test)]
 fn pairing_mutant() -> PairingMutant {
     #[cfg(test)]
     return PAIRING_MUTANT.with(std::cell::Cell::get);
@@ -1373,6 +1387,7 @@ fn pairing_mutant() -> PairingMutant {
 }
 
 /// [`LocalSteps`] over `walk` / `live` (the partition's cells) and the per-position marks.
+#[cfg(test)]
 pub(crate) fn emit_local_steps(
     b: &mut LfmBuilder,
     members: &[super::route2_routing::RoutedMember],
@@ -1460,6 +1475,7 @@ pub(crate) fn emit_local_steps(
 /// at its step's record in walk order, and every other unit is absent (the count, the presences
 /// being boolean): the tie forces the prefix itself. The member tables carry one entry past the cap (absent, slot 0): `ρ`
 /// after the last global step may equal the unit count. `dropped` (test fault only): no tie.
+#[cfg(test)]
 pub(crate) fn emit_walk_tie_local(
     b: &mut LfmBuilder,
     members: &[super::route2_routing::RoutedMember],
@@ -1477,6 +1493,7 @@ pub(crate) fn emit_walk_tie_local(
 }
 
 /// [`emit_walk_tie_local`] over a group's [`LocalSteps`].
+#[cfg(test)]
 pub(crate) fn emit_walk_tie_local_at(
     b: &mut LfmBuilder,
     members: &[super::route2_routing::RoutedMember],
@@ -1532,15 +1549,18 @@ pub(crate) fn emit_walk_tie_local_at(
 /// slot positions), as cap tables a step reads at `walk[i]`: each position's B1 presence cell, its
 /// local pair (zero for a kind without one) and the kind constant "has a local pair" (`lmark`,
 /// review R-ROUTE2-LOCALTIE M2: a kind constant, not a table list).
+#[cfg(test)]
 pub(crate) struct LocalPositions {
     pub presence: super::builder::CapHandle,
     pub pl: super::builder::CapHandle,
     pub ql: super::builder::CapHandle,
     pub lmark: super::builder::CapHandle,
+    #[allow(dead_code)]
     pub n: usize,
 }
 
 /// [`LocalPositions`] over `presence` and `local` (both by POSITION).
+#[cfg(test)]
 pub(crate) fn emit_local_positions(
     b: &mut LfmBuilder,
     presence: &[Felt],
@@ -1578,6 +1598,7 @@ pub(crate) fn emit_local_positions(
 }
 
 /// The index a step reads the position tables at: `walk[i]` (the mutant: the step index).
+#[cfg(test)]
 fn position_of(b: &mut LfmBuilder, steps: &LocalSteps, i: usize) -> Felt {
     if pairing_mutant() == PairingMutant::StepIndexed {
         b.felt_const(FE::from(i as u64))
@@ -1591,6 +1612,7 @@ fn position_of(b: &mut LfmBuilder, steps: &LocalSteps, i: usize) -> Felt {
 /// position's presence (B1's cell, read at `walk[i]`): `e_i·(present[ρ_i] − presence(walk[i])) =
 /// 0`. The one copy of a table's presence the routed stream reads, paired by `ρ`, never by a Rust
 /// table-to-member map.
+#[cfg(test)]
 pub(crate) fn emit_local_presence(b: &mut LfmBuilder, steps: &LocalSteps, pos: &LocalPositions) {
     let zero = b.felt_const(FE::zero());
     for i in 0..steps.walk.len() {
@@ -1607,6 +1629,7 @@ pub(crate) fn emit_local_presence(b: &mut LfmBuilder, steps: &LocalSteps, pos: &
 /// `i` is the local pair at `walk[i]`, gated by `live_i·lmark(walk[i])` (boolean: both are). The
 /// partition fixes the order (member order, the walk's), so no prover cell reorders two present
 /// local pairs; per block it is native's (every table's local pair in table order).
+#[cfg(test)]
 pub(crate) fn emit_local_step_list(
     b: &mut LfmBuilder,
     steps: &LocalSteps,
@@ -1630,6 +1653,7 @@ pub(crate) fn emit_local_step_list(
 /// global rank `ρ_i`, counted when `e_i = 1`; its local pair is the visited position's (read at
 /// `walk[i]`, zero for a kind without one), counted when `live_i = 1` (a live step visits a present
 /// slot; a dead step may point anywhere and counts nothing).
+#[cfg(test)]
 pub(crate) fn emit_local_claimed_sum(
     b: &mut LfmBuilder,
     lambda: Ext,
@@ -1642,6 +1666,7 @@ pub(crate) fn emit_local_claimed_sum(
 
 /// [`emit_local_claimed_sum`] at a given `stride` ([`emit_group_stride`]: `λ^5`, or muxed on the
 /// group's `any_local` in the replacing mode, D12.3b part 2).
+#[cfg(test)]
 pub(crate) fn emit_local_claimed_sum_at(
     b: &mut LfmBuilder,
     lambda: Ext,
@@ -1698,17 +1723,21 @@ fn tie_cap_dropped() -> bool {
     tie_cap::get()
 }
 #[cfg(not(test))]
+#[cfg(test)]
 fn tie_cap_dropped() -> bool {
     false
 }
 
+#[cfg(test)]
 fn walk_tie_dropped() -> bool {
     false
 }
 
+#[cfg(test)]
 fn partition_dropped() -> bool {
     false
 }
+#[cfg(test)]
 fn rank_assert_dropped() -> bool {
     false
 }
@@ -1718,6 +1747,7 @@ fn rank_assert_dropped() -> bool {
 /// stride `λ^5` with each table's `[global, local]` pairs. Per block the local argue is the
 /// native one (its claims here are its wires) and the local claims' splits are static: section
 /// G constants (the routed local stream is a later piece).
+#[cfg(test)]
 pub(crate) struct LocalPhaseC<'a> {
     /// Per table (table order): its routed global member (`None`: a local-only table).
     pub global_of: &'a [Option<usize>],
@@ -1745,10 +1775,13 @@ pub(crate) struct LocalPhaseC<'a> {
 /// native claim's rows padded with zeros, no per-block cut), and `p`, `q`; every value times the
 /// slot's presence (an absent position: zeros, as the per-table form's absent pairs).
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub(crate) struct LocalPos {
     pub interaction: Vec<Ext>,
     pub rows: Vec<Ext>,
+    #[allow(dead_code)]
     pub p: Ext,
+    #[allow(dead_code)]
     pub q: Ext,
 }
 
@@ -1759,6 +1792,7 @@ pub(crate) struct LocalPos {
 /// the group's `any_local` cell (boolean: a B1 presence): `λ^3 + any·(λ^5 − λ^3)`. `None` (a
 /// native local group outside the replacing mode): `λ^5`. ONE function for the claimed sum
 /// ([`emit_local_claimed_sum_at`]) and the rebuilt sum ([`emit_rebuilt_sum_member_rank_at`]).
+#[cfg(test)]
 pub(crate) fn emit_group_stride(b: &mut LfmBuilder, lambda: Ext, any: Option<Felt>) -> Ext {
     let l2 = b.emul(lambda, lambda);
     let l3 = b.emul(l2, lambda);
@@ -1774,36 +1808,18 @@ pub(crate) fn emit_group_stride(b: &mut LfmBuilder, lambda: Ext, any: Option<Fel
     }
 }
 
-/// A test-only deviation of [`emit_phase_c_in_leaf`]'s closing check (the tests'
-/// `phasec-bump` / `phasec-bump-noassert`): the rebuilt sum plus one, asserted or not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RebuiltFault {
-    Honest,
-    Bump,
-    BumpNoAssert,
-    /// Review R-ROUTE2-TYPED M2 (`phasec-slot-claimswap`): the typed path pairs the first two
-    /// tables of one kind (same capacity, interactions and width) with each other's claim split,
-    /// transcript intact; level 1 must fail at `rebuilt = residual`.
-    ClaimSwap,
-    /// Its twin: the same swap with that assert dropped (must prove).
-    ClaimSwapNoAssert,
-    /// Item 3 (c) (`phasec-rank-swap-norebuilt` / `-bare`): the `rebuilt = residual` assert dropped,
-    /// nothing bumped.
-    NoAssert,
-}
-
-/// The reachable batched-rule degrees ([`kind_degree`]'s values).
-pub(crate) const REACHABLE_DEGREES: [usize; 3] = [2, 3, 4];
-
 /// Item 3 (b): a routed group's descriptor v4 cells, the ONE copy phase C reads (and the leaf's
 /// opening share with it): the group's B1 slots and their kinds (every slot of its class list,
 /// absent ones included: nv is their heights' OR, the degree comes from their presence), each
 /// table's slot among them (table order), and each table's first column in the member-ordered
 /// stream from the member record. Review R-ROUTE2-LOCALC M1: a table's presence is its B1 slot's
 /// cell, for a local-only table too, and it gates the global pair, the local pair and the term.
+#[cfg(test)]
 pub(crate) struct GroupCells<'a> {
     pub slots: &'a [super::route2_descriptor::SlotCells],
+    #[allow(dead_code)]
     pub kinds: &'a [&'a str],
+    #[allow(dead_code)]
     pub table_slot: &'a [usize],
     pub ord0: &'a [Felt],
     /// Per slot of the class range (absent ones included): its member record's first-ordinal
@@ -1817,6 +1833,7 @@ pub(crate) struct GroupCells<'a> {
 /// the members) and the PLAN walk order (the differential's: the members' positions in member
 /// order, then the absent positions; live = the visited position's presence). ONE function for
 /// both readers ([`emit_phase_c_in_leaf`]'s local steps and [`emit_typed_terms`]).
+#[cfg(test)]
 fn slot_list_view(
     ty: &TypedPhaseC<'_, '_>,
     cells: Option<&GroupCells<'_>>,
@@ -1870,446 +1887,13 @@ fn slot_list_view(
     Ok((inv, presence, order))
 }
 
-/// ★ Route 2, item 2 (B7a, per block): a routed group's phase C at data shape in the real leaf,
-/// composed as `whir_batch_tests::a_routed_group_phase_c_at_data_shape_is_the_host` composes it:
-/// from the routed stream's [`super::route2_routing::DualState`], its per-member claims and the
-/// members' cells, `ξ` over `K = HEIGHT_CAP` slots counted by the group's height unary
-/// ([`super::route2_routing::emit_phase_c_entry`]), the claimed sum over present members
-/// ([`emit_claimed_sum`]), the counted constraint rounds ([`emit_counted_rounds`]: the native
-/// round values at `D_cap` per slot, zero past the group's rounds and the degree, the degree a
-/// one-hot), each member's term at its data height ([`emit_claim_split`] +
-/// [`emit_term_at_height`]; lo = 1, or 0 for a one-row member), the rebuilt sum with the counted
-/// padding ([`emit_rebuilt_sum`]) asserted equal to the residual. Per block the heights and the
-/// degree's one-hot are plan constants (the tuple program reads B1's cells); `constraint` is the
-/// native proof's round values (`num_vars_max` rounds of `degree` values).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_phase_c_in_leaf(
-    b: &mut LfmBuilder,
-    dual: &super::route2_routing::DualState,
-    members: &[super::route2_routing::RoutedMember],
-    claims: &[super::route2_routing::MemberClaim],
-    shapes: &[super::whir_table::TableShape<'_>],
-    constraint: &[Vec<Ext>],
-    degree: usize,
-    factor_values: &[Vec<Ext>],
-    z: Ext,
-    alpha_powers: &[Ext],
-    beta: Ext,
-    rounds_mutation: RoundsMutation,
-    rebuilt_fault: RebuiltFault,
-    typed: Option<&TypedPhaseC<'_, '_>>,
-    local: Option<&LocalPhaseC<'_>>,
-    cells: Option<&GroupCells<'_>>,
-    rounds_at_data: Option<usize>,
-) -> Result<PhaseCInLeaf, String> {
-    use crate::tables::types::FEE;
-    let k = super::route2_descriptor::HEIGHT_CAP;
-    let n = shapes.len();
-    let m_cap = members.len();
-    if claims.len() != m_cap || (n > m_cap && local.is_none()) || factor_values.len() != n {
-        return Err(format!(
-            "route 2 phase C: {n} tables, {m_cap} members, {} claims, {} factor sets",
-            claims.len(),
-            factor_values.len()
-        ));
-    }
-    // Lane r2e2e-25 (the leaf tail): with `rounds_at_data = Some(native rounds)` the hinted rounds
-    // are already at the data shape (`K` slots of `D_cap` values: the tuple's hint count), the
-    // native count kept for the emission checks below.
-    let d_cap_all = *REACHABLE_DEGREES.last().expect("a degree");
-    if rounds_at_data.is_some()
-        && (constraint.len() != k || constraint.iter().any(|r| r.len() != d_cap_all))
-    {
-        return Err(format!(
-            "route 2 phase C: {} hinted round slots, the data shape is {k} x {d_cap_all}",
-            constraint.len()
-        ));
-    }
-    let num_vars = rounds_at_data.unwrap_or(constraint.len());
-    if num_vars > k || shapes.iter().any(|s| s.num_vars > num_vars) {
-        return Err(format!(
-            "route 2 phase C: {num_vars} rounds past the cap {k}"
-        ));
-    }
-    // Review R-ROUTE2-PHASEC-LEAF L6: the hinted rounds are exactly the tallest member's height
-    // (natively `constraint.len() == plan.num_vars`), never more rounds than the members state.
-    let tallest = shapes.iter().map(|s| s.num_vars).max().unwrap_or(0);
-    if num_vars != tallest {
-        return Err(format!(
-            "route 2 phase C: {num_vars} hinted rounds, the tallest member has {tallest}"
-        ));
-    }
-    let d_cap = *REACHABLE_DEGREES.last().expect("a degree");
-    if !REACHABLE_DEGREES.contains(&degree)
-        || (rounds_at_data.is_none() && constraint.iter().any(|r| r.len() != degree))
-    {
-        return Err(format!(
-            "route 2 phase C: degree {degree} outside {REACHABLE_DEGREES:?}"
-        ));
-    }
-    let one = b.felt_const(FE::one());
-    let zero_f = b.felt_const(FE::zero());
-    let zero = b.ext_const(&FEE::zero());
-    // Per block: each member's height in unary (B1's cells in the tuple program), the group's
-    // height as their OR, the degree's one-hot.
-    // Rows of `heights`: the members (member m = table m) or, in a local group, the tables.
-    let rows = if local.is_some() { n } else { m_cap };
-    if let Some(l) = local {
-        let per_table = l.by_pos.is_none();
-        if typed.is_none()
-            || (per_table
-                && (l.global_of.len() != n
-                    || l.global_bus.len() != n
-                    || l.local.len() != n
-                    || l.global_of.iter().flatten().any(|&k| k >= m_cap)))
-            || l.by_pos.zip(typed).is_some_and(|(bp, ty)| {
-                bp.len() != ty.cap_shapes.len()
-                    || bp.iter().zip(ty.lmark).any(|(x, &lm)| x.is_some() != lm)
-            })
-        {
-            return Err(format!(
-                "route 2 phase C (local): {n} tables, {} / {} / {} per-table cells, typed {}",
-                l.global_of.len(),
-                l.global_bus.len(),
-                l.local.len(),
-                typed.is_some()
-            ));
-        }
-    }
-    // Item 3 (b): with the descriptor's cells, each table's height is its B1 slot's unary (ONE
-    // copy: the opening share reads the same cells), nv their OR over the group's slots and the
-    // degree from the slots' presence and kinds; otherwise (laptop tests) plan constants.
-    if let Some(c) = cells {
-        if c.table_slot.len() != n
-            || c.ord0.len() != n
-            || c.kinds.len() != c.slots.len()
-            || c.table_slot.iter().any(|&s| s >= c.slots.len())
-        {
-            return Err(format!(
-                "route 2 phase C: {n} tables, {} table slots, {} ordinals, {} slots, {} kinds",
-                c.table_slot.len(),
-                c.ord0.len(),
-                c.slots.len(),
-                c.kinds.len()
-            ));
-        }
-        // The degree the rounds are hinted at is the present kinds' (fails closed otherwise).
-        let mut host = 2;
-        for &s in c.table_slot {
-            let kind = c.kinds[s];
-            host = host.max(kind_degree(kind).ok_or_else(|| format!("{kind}: no kind degree"))?);
-        }
-        if host != degree {
-            return Err(format!(
-                "route 2 phase C: the present kinds' degree {host}, the group's {degree}"
-            ));
-        }
-    }
-    let heights: Vec<Vec<Felt>> = (0..rows)
-        .map(|m| match (cells, m < n) {
-            (Some(c), true) => c.slots[c.table_slot[m]].unary.clone(),
-            _ => {
-                let h = shapes.get(m).map_or(0, |s| s.num_vars);
-                (0..k).map(|i| if i < h { one } else { zero_f }).collect()
-            }
-        })
-        .collect();
-    let nv: Vec<Felt> = match cells {
-        Some(c) => super::route2_routing::group_height_unary(b, c.slots),
-        None => (0..k)
-            .map(|i| {
-                let mut none = one;
-                for h in &heights {
-                    let not = b.sub(one, h[i]);
-                    none = b.mul(none, not);
-                }
-                b.sub(one, none)
-            })
-            .collect(),
-    };
-    let bits: Vec<Felt> = match cells {
-        Some(c) => emit_group_degree(b, c.slots, c.kinds, &REACHABLE_DEGREES)?,
-        None => REACHABLE_DEGREES
-            .iter()
-            .map(|&d| if d == degree { one } else { zero_f })
-            .collect(),
-    };
-    let _ = emit_degree_onehot(b, &bits, &REACHABLE_DEGREES);
-    // Each table's presence: its B1 slot's cell (LOCALC M1), its routed member's cell asserted
-    // equal to it (one copy); without the descriptor the routed member's (a local-only table: 1).
-    // A local group (review R-ROUTE2-LOCALTIE M1): the routed member is paired with its table by
-    // the step's global rank (`LocalSteps`), never by Rust's table-to-member map.
-    let table_presence: Vec<Felt> = (0..n)
-        .map(|t| {
-            // D12.4: by position there is no per-table map (the value is read only without the
-            // descriptor's cells, the laptop form).
-            let member = match local {
-                None => Some(t),
-                Some(l) if l.by_pos.is_some() => None,
-                Some(l) => l.global_of[t],
-            };
-            match cells {
-                Some(c) => {
-                    let p = c.slots[c.table_slot[t]].presence;
-                    // Lane r2e2e-25 (one assert a PRESENT table: per-block instructions): with the
-                    // typed walk the tie (`emit_walk_tie`) already asserts every routed unit's
-                    // presence equal to its step's liveness, and the partition makes the live
-                    // steps exactly the present slots (a prefix of `n` steps), so unit `t < n` is
-                    // present = this slot's presence: implied, not emitted.
-                    if local.is_none() && typed.is_none_or(|ty| ty.walk.is_none()) {
-                        b.assert_eq(members[t].present, p);
-                    }
-                    p
-                }
-                None => member.map_or(one, |g| members[g].present),
-            }
-        })
-        .collect();
-    // Pieces A.2a / A.2b: the slot list's view (members at positions, presence by position, the
-    // plan walk), one copy for the local steps and the typed terms.
-    let slot_view = match typed {
-        Some(ty) => Some(slot_list_view(ty, cells, &table_presence)?),
-        None => None,
-    };
-    let local_steps: Option<LocalSteps> = match (local, typed, &slot_view) {
-        (Some(l), Some(ty), Some((inv, pos_presence, order))) => {
-            let ns = inv.len();
-            let (walk, live): (Vec<Felt>, Vec<Felt>) = match ty.walk {
-                Some((walk, live)) => (walk.to_vec(), live.to_vec()),
-                None => (
-                    order
-                        .iter()
-                        .map(|&s| b.felt_const(FE::from(s as u64)))
-                        .collect(),
-                    order.iter().map(|&s| pos_presence[s]).collect(),
-                ),
-            };
-            // Review R-ROUTE2-KINDAIRS L7: the marks are the slot KINDS' (every position, absent
-            // ones included), equal to the per-block classes at every present table.
-            if ty.gmark.len() != ns || ty.lmark.len() != ns {
-                return Err(format!(
-                    "route 2 phase C (local): {} / {} marks for {ns} slots",
-                    ty.gmark.len(),
-                    ty.lmark.len()
-                ));
-            }
-            for (m, &s) in ty.slot.iter().enumerate() {
-                if l.by_pos.is_some() {
-                    // D12.4: the marks are the slot kinds' (constants); no per-table map.
-                    break;
-                }
-                if ty.gmark[s] != l.global_of[m].is_some() || ty.lmark[s] != l.local[m].is_some() {
-                    return Err(format!(
-                        "route 2 phase C (local): table {m}'s classes (global {}, local {}) are not \
-                         its slot kind's ({}, {})",
-                        l.global_of[m].is_some(),
-                        l.local[m].is_some(),
-                        ty.gmark[s],
-                        ty.lmark[s]
-                    ));
-                }
-            }
-            let pairs: Vec<(Ext, Ext)> = claims.iter().map(|c| (c.p, c.q)).collect();
-            Some(emit_local_steps(
-                b, members, &pairs, &walk, &live, ty.gmark,
-            )?)
-        }
-        _ => None,
-    };
-    // Review R-ROUTE2-LOCALRANK M1: a local group's presence and local pairs by POSITION (the
-    // walk's index space: `ty.slot[m]` is table m's position), read at `walk[i]`.
-    // Piece A.2b: every position of the slot list; an ABSENT position of a kind with a local
-    // pair holds a zero pair (never counted: the local term and the step list are gated by the
-    // step's liveness, and a live step visits a present position).
-    let positions: Option<LocalPositions> = match (local, typed, &local_steps, &slot_view) {
-        (Some(l), Some(ty), Some(_), Some((inv, pos_presence, _))) => {
-            let pairs: Vec<Option<(Ext, Ext)>> = inv
-                .iter()
-                .enumerate()
-                .map(|(s, m)| match (l.by_pos, m) {
-                    (Some(bp), _) => bp[s].as_ref().map(|lp| (lp.p, lp.q)),
-                    (None, Some(m)) => l.local[*m].map(|(c, _)| (c.1, c.2)),
-                    (None, None) => ty.lmark[s].then_some((zero, zero)),
-                })
-                .collect();
-            Some(emit_local_positions(b, pos_presence, &pairs)?)
-        }
-        _ => None,
-    };
-    if let (Some(steps), Some(pos), Some(_)) = (&local_steps, &positions, cells) {
-        emit_local_presence(b, steps, pos);
-    }
-    let rounds: Vec<Vec<Ext>> = (0..k)
-        .map(|j| {
-            let mut v = constraint.get(j).cloned().unwrap_or_default();
-            v.resize(d_cap, zero);
-            v
-        })
-        .collect();
-    // A local group's local pairs, gathered after the present global pairs (review
-    // R-ROUTE2-DESC-LEAF M4): in STEP order, each gated by its step's liveness and its position's
-    // kind mark (review R-ROUTE2-LOCALRANK M2).
-    let local_values: Vec<(Ext, Ext, Felt)> = match (&local_steps, &positions) {
-        (Some(steps), Some(pos)) => emit_local_step_list(b, steps, pos),
-        _ => local
-            .map(|l| {
-                l.local
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(t, c)| c.map(|(c, _)| (c.1, c.2, table_presence[t])))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    };
-    // D12.4: the by-position form runs only through the steps (no per-table fallback).
-    if local.is_some_and(|l| l.by_pos.is_some()) && (local_steps.is_none() || positions.is_none()) {
-        return Err("route 2 phase C (by position): no walk steps or positions".into());
-    }
-    let (xis, lambda, mut t) = super::route2_routing::emit_phase_c_entry_local(
-        b,
-        dual,
-        &nv,
-        members,
-        claims,
-        &local_values,
-        super::route2_routing::RouteMutation::Honest,
-    );
-    let present: Vec<Felt> = members.iter().map(|m| m.present).collect();
-    let pairs: Vec<(Ext, Ext)> = claims.iter().map(|c| (c.p, c.q)).collect();
-    let claimed = match local {
-        None => emit_claimed_sum(b, lambda, &present, &pairs, None, ClaimedMutation::Honest),
-        Some(_) if local_steps.is_some() => {
-            let steps = local_steps.as_ref().expect("local steps");
-            let pos = positions
-                .as_ref()
-                .ok_or("route 2 phase C (local): positions")?;
-            let stride = emit_group_stride(b, lambda, local.and_then(|l| l.any));
-            emit_local_claimed_sum_at(b, lambda, stride, steps, pos)
-        }
-        Some(l) => {
-            // Natively `Σ_t λ^{5t}·(λ·p_t + λ²·q_t [global] + λ³·p^L_t + λ⁴·q^L_t [local])` over
-            // the TABLES; a global pair gated by its member's presence.
-            let l2 = b.emul(lambda, lambda);
-            let l3 = b.emul(l2, lambda);
-            let l4 = b.emul(l3, lambda);
-            let stride = emit_group_stride(b, lambda, l.any);
-            let weights = super::whir_poly::emit_challenge_powers(b, stride, n);
-            let mut acc = zero;
-            for tt in 0..n {
-                let mut inner = zero;
-                if let Some(k) = l.global_of[tt] {
-                    let lp = b.emul(lambda, claims[k].p);
-                    let g = b.emul_add(l2, claims[k].q, lp);
-                    inner = b.eadd(inner, g);
-                }
-                if let Some((c, _)) = l.local[tt] {
-                    inner = b.emul_add(l3, c.1, inner);
-                    inner = b.emul_add(l4, c.2, inner);
-                }
-                // Review R-ROUTE2-LOCALC M1: the table's ONE presence gates both pairs.
-                let inner = b.emul_base(inner, table_presence[tt]);
-                acc = b.emul_add(weights[tt], inner, acc);
-            }
-            acc
-        }
-    };
-    let (point, residual) = emit_counted_rounds(
-        b,
-        &mut t,
-        claimed,
-        &nv,
-        (&bits, &REACHABLE_DEGREES),
-        &rounds,
-        rounds_mutation,
-    );
-    let l2 = b.emul(lambda, lambda);
-    let l3 = b.emul(l2, lambda);
-    // Piece A.2a: over the slot bodies too (an absent slot's kind may have more roots than any
-    // present table).
-    let max_roots = shapes
-        .iter()
-        .map(|s| s.ir.num_roots())
-        .chain(
-            typed
-                .iter()
-                .flat_map(|t| t.cap_shapes.iter().map(|s| s.ir.num_roots())),
-        )
-        .max()
-        .unwrap_or(0);
-    let betas = super::whir_poly::emit_challenge_powers(b, beta, max_roots);
-    let ctx = super::whir_batch::TermContext {
-        r: &point,
-        xi: &xis,
-        betas: &betas,
-        lambdas: [lambda, l2, l3],
-        lambda4: local.map(|_| b.emul(l3, lambda)),
-    };
-    // Review R-ROUTE2-TYPED L5: the leaf always runs the typed bodies; the per-member own-shape
-    // form is gone (its pieces stay covered by their laptop tests).
-    let ty = typed.ok_or("route 2 phase C: the typed bodies are required")?;
-    let (terms, rebuilt, count) = match Some(ty) {
-        None => unreachable!("typed bodies"),
-        Some(ty) => {
-            let (terms, rebuilt, count) = emit_typed_terms(
-                b,
-                ty,
-                members,
-                claims,
-                shapes,
-                &heights,
-                &table_presence,
-                cells,
-                &nv,
-                &ctx,
-                z,
-                alpha_powers,
-                lambda,
-                local,
-                local_steps.as_ref(),
-                matches!(
-                    rebuilt_fault,
-                    RebuiltFault::ClaimSwap | RebuiltFault::ClaimSwapNoAssert
-                ),
-            )?;
-            (terms, rebuilt, Some(count))
-        }
-    };
-    // Test faults (review R-ROUTE2-PHASEC-LEAF, item 4): the rebuilt sum moved by one with the
-    // transcript intact; its twin also drops the assert.
-    let rebuilt = match rebuilt_fault {
-        RebuiltFault::Honest
-        | RebuiltFault::ClaimSwap
-        | RebuiltFault::ClaimSwapNoAssert
-        | RebuiltFault::NoAssert => rebuilt,
-        RebuiltFault::Bump | RebuiltFault::BumpNoAssert => {
-            let one_e = b.ext_const(&FEE::one());
-            b.eadd(rebuilt, one_e)
-        }
-    };
-    if !matches!(
-        rebuilt_fault,
-        RebuiltFault::BumpNoAssert | RebuiltFault::ClaimSwapNoAssert | RebuiltFault::NoAssert
-    ) {
-        b.assert_eq_ext(rebuilt, residual);
-    }
-    Ok(PhaseCInLeaf {
-        point,
-        lambda,
-        transcript: t,
-        claimed,
-        residual,
-        terms,
-        rebuilt,
-        count,
-    })
-}
-
 /// Item 3 (c), review R-ROUTE2-TYPED M2: the walk binds each visited slot's member-rank cell to
 /// its step: `ρ_{walk[i]} = i` on a live step (`live[i]`), read from ONE table over the rank
 /// cells at the walk cell; an absent slot's rank is zero (`ρ_s·(1 − present_s) = 0`). The walk
 /// tiles the member-ordered stream (`emit_member_partition`), so step `i` is member rank `i` and a
 /// slot whose claim is read at `ρ_s` reads its own member's. `dropped` (test fault only) emits
 /// nothing.
+#[cfg(test)]
 pub(crate) fn emit_rank_binding(
     b: &mut LfmBuilder,
     rank: &[Felt],
@@ -2352,6 +1936,7 @@ pub(crate) fn emit_rank_binding(
 /// presence times the column's multilinear extension at the slot's row point `r[..h]`, `h` its
 /// data height (the phase-C point's prefix, as the native leg's `point[..num_vars]`).
 #[derive(Clone)]
+#[cfg(test)]
 pub(crate) enum SlotLeg {
     /// No preprocessed column.
     None,
@@ -2374,6 +1959,7 @@ pub(crate) enum SlotLeg {
 
 /// [`SlotLeg::Fixed`]'s closed forms.
 #[derive(Clone)]
+#[cfg(test)]
 pub(crate) enum FixedLeg {
     Bitwise,
     LocalBytes,
@@ -2402,6 +1988,7 @@ pub(crate) enum FixedLeg {
     },
 }
 
+#[cfg(test)]
 impl SlotLeg {
     /// How many preprocessed columns the leg reads and checks (held equal to the body's count at
     /// emission; a prepared or pinned-absent slot reads none).
@@ -2448,12 +2035,10 @@ pub(crate) mod leg_faults {
     pub(crate) fn get() -> LegMutation {
         ON.with(std::cell::Cell::get)
     }
-    pub(crate) fn set(m: LegMutation) {
-        ON.with(|c| c.set(m));
-    }
 }
 
 /// The leg mutation in force: the thread's (tests), else honest.
+#[cfg(test)]
 fn leg_mutation() -> LegMutation {
     #[cfg(test)]
     if leg_faults::get() != LegMutation::Honest {
@@ -2464,6 +2049,7 @@ fn leg_mutation() -> LegMutation {
 
 /// Which slot's leg a mutation bumps: none (the card arms that chose one are removed).
 #[allow(unused_variables)]
+#[cfg(test)]
 fn leg_bump_at(legs: &[SlotLeg], present: &[bool]) -> Option<usize> {
     None
 }
@@ -2472,6 +2058,7 @@ fn leg_bump_at(legs: &[SlotLeg], present: &[bool]) -> Option<usize> {
 /// `r[..h]`) at a DATA height `h` given in unary (`unary[k] = [h > k]`, a non-increasing boolean
 /// prefix: B1's cells): Horner `acc ← acc + u_k·(acc + r_k)` over `k < unary.len()` doubles and
 /// adds exactly on the live coordinates and keeps `acc` past them; zero at `h = 0`.
+#[cfg(test)]
 pub(crate) fn emit_ramp_at_height(b: &mut LfmBuilder, r: &[Ext], unary: &[Felt]) -> Ext {
     use crate::tables::types::FEE;
     assert!(
@@ -2489,6 +2076,7 @@ pub(crate) fn emit_ramp_at_height(b: &mut LfmBuilder, r: &[Ext], unary: &[Felt])
 
 /// `eq(point, row)` with `point[0]` the row index's HIGH bit (the leg's order,
 /// [`super::preprocessed::emit_const_mle_at`]'s).
+#[cfg(test)]
 fn emit_eq_at_row(b: &mut LfmBuilder, point: &[Ext], row: usize) -> Ext {
     use crate::tables::types::FEE;
     let n = point.len();
@@ -2510,6 +2098,7 @@ fn emit_eq_at_row(b: &mut LfmBuilder, point: &[Ext], row: usize) -> Ext {
 /// PAGE_W leg only). Every assert holds for an ABSENT slot (presence 0: zero reads, zero unary
 /// cells) except PAGE_W's presence pin, which is the point of it.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_slot_leg(
     b: &mut LfmBuilder,
     leg: &SlotLeg,
@@ -2670,6 +2259,7 @@ pub(crate) fn emit_slot_leg(
 /// the rebuilt sum at member rank over the same walk cells. Returns the padded slot terms in
 /// member order, the rebuilt sum and the count.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_typed_terms(
     b: &mut LfmBuilder,
     ty: &TypedPhaseC<'_, '_>,

@@ -3258,7 +3258,7 @@ mod tests {
     use crate::block_whir::slot_plan;
     use crate::lfm::cluster_levels::{LeafMap, cluster_plan_from, range_leaf_source};
     use crate::lfm::designb_host::tests::{Spec, spec_statement, two_card_map};
-    use crate::lfm::route2_front::FRONT_OUTPUT_LEN;
+    use crate::lfm::whir_block::FRONT_OUTPUT_LEN;
 
     const ELF: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
 

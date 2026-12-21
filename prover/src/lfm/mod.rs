@@ -84,7 +84,6 @@ pub(crate) mod route2_bin;
 pub(crate) mod route2_catalog;
 pub(crate) mod route2_counts;
 pub(crate) mod route2_descriptor;
-pub(crate) mod route2_front;
 pub(crate) mod route2_key;
 pub(crate) mod route2_key_build;
 pub(crate) mod route2_open;
@@ -102,7 +101,6 @@ mod kc_gates_tests;
 pub mod kc_release;
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) mod kc_shape;
-#[allow(dead_code)]
 pub(crate) mod route2_b2;
 pub mod statement;
 pub mod trace;

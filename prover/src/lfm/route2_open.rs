@@ -24,11 +24,7 @@
     clippy::type_complexity,
     reason = "route-2 PoC: tuple shapes kept as written"
 )]
-#![allow(
-    dead_code,
-    reason = "route-2 PoC: items kept for the staged pieces and their tests"
-)]
-
+#![cfg_attr(not(test), allow(unused_imports))]
 use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
 use super::whir_transcript::WhirTranscript;
 use crate::tables::types::{FE, FEE};
@@ -346,6 +342,7 @@ pub(crate) fn emit_pieces_within_t(
 ///   weight `emit_run_weight(at_high, γ, start, w, ord0 + a) · eq_counted(r, at_low)`, claim
 ///   `γ^{ord0}·(S[a + w] − S[a])` over the prefix sums `S[i] = Σ_{j<i} γ^j·v_j`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_member_share(
     b: &mut LfmBuilder,
     at: &AtTable,
@@ -598,6 +595,7 @@ pub(crate) const MEMBER_PIECES: usize = crate::block_whir::slot_plan::MAXP;
 
 /// Words a slot's member record takes: its first ordinal, then [`MEMBER_PIECES`] pieces
 /// `(poly, start, width)` (an absent slot's are zeros, as are unused pieces).
+#[cfg(test)]
 pub(crate) const MEMBER_RECORD_WORDS: usize = 1 + 3 * MEMBER_PIECES;
 
 /// D-ROUTE2-OPENINGS piece 8b (host): the member record of every slot of `schedule` (B1's records
@@ -605,6 +603,7 @@ pub(crate) const MEMBER_RECORD_WORDS: usize = 1 + 3 * MEMBER_PIECES;
 /// in the group's layout order (`ord0`, the column count of the earlier members) and its pieces
 /// ([`member_pieces`] over the group's `global_layout`). What the verifier derives from the
 /// admitted statement for descriptor v4. A named refusal past [`MEMBER_PIECES`].
+#[cfg(test)]
 pub(crate) fn member_record(
     frame: &crate::block_whir::BlockFrame,
     schedule: &crate::block_whir::slot_plan::SlotSchedule,
@@ -620,6 +619,7 @@ pub(crate) fn member_record(
 
 /// [`member_record`] from the parts it reads (the admission core's caller passes its own
 /// layouts): the group sizes, the stated order, each group's stack and every table's shape.
+#[cfg(test)]
 pub(crate) fn member_record_of(
     sizes: &[usize],
     order: &[usize],
@@ -698,6 +698,7 @@ fn route2_member_record_admits_a_piece_in_each_polynomial() {
 
 /// A slot's member cells read from descriptor v4's member record (the presence is B1's cell).
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub(crate) struct MemberRecordCells {
     pub ord0: Felt,
     pub pieces: Vec<[Felt; 3]>,
@@ -708,6 +709,7 @@ pub(crate) struct MemberRecordCells {
 /// words to hash. Nothing else is asserted here: the cells are bound by the descriptor digest the
 /// verifier compares, and their consumers range-check what they use (the pieces' polynomial bits
 /// and run bounds in [`emit_member_share`], the ordinal by the stream table's size).
+#[cfg(test)]
 pub(crate) fn emit_member_record_cells(
     b: &mut LfmBuilder,
     arena: super::instr::ArenaId,
@@ -767,6 +769,7 @@ pub(crate) enum EntryMutation {
 
 /// A group's member slots for its opening: each slot's descriptor cells (B1's presence, v4's
 /// ordinal and pieces) and its kind's compiled width (a program constant, `≥ 1`).
+#[cfg(test)]
 pub(crate) type OpeningSlot<'a> = (&'a MemberOpenCells, usize);
 
 /// Review R-ROUTE2-8C (high): the descriptor's member cells bind the group's column stream.
@@ -788,6 +791,7 @@ pub(crate) type OpeningSlot<'a> = (&'a MemberOpenCells, usize);
 /// columns (the member order) is the descriptor's, bound by its digest at the outer verifier
 /// (the verifier rebuilds it from the admitted statement); this walk makes any accepted record a
 /// partition. Returns `count`.
+#[cfg(test)]
 pub(crate) fn emit_member_partition(
     b: &mut LfmBuilder,
     slots: &[OpeningSlot<'_>],
@@ -893,6 +897,7 @@ pub(crate) fn emit_member_partition(
 /// ([`emit_member_partition`]); each slot's consumers read its columns at its first ordinal
 /// ([`emit_member_columns`]). The carried chain's `γ′` follows at once ([`emit_answer_share`]).
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_opening_entry(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -910,12 +915,14 @@ pub(crate) fn emit_opening_entry(
 /// ([`emit_stream_table`]): the copy check ([`emit_carried_absorb`]) and every live read
 /// ([`emit_member_columns`]) take this, so no caller can pair a slice with another slice's table.
 pub(crate) struct StreamTable {
+    #[cfg_attr(not(test), allow(dead_code))]
     doubled: Vec<Ext>,
     handle: super::builder::CapHandle,
 }
 
 impl StreamTable {
     /// The stream's cells (`2·nmax`; the first `nmax` the member-ordered columns).
+    #[cfg(test)]
     pub(crate) fn doubled(&self) -> &[Ext] {
         &self.doubled
     }
@@ -1099,6 +1106,7 @@ pub(crate) enum CarriedMutation {
 /// - [`emit_stream_absorb`] hashes the first `2·C` cells after the seed and draws `γ`; its count
 ///   bound `2 ≤ 2·C ≤ 2·nmax` gives `1 ≤ C ≤ nmax` (a read past the table is no execution
 ///   either).
+#[cfg(test)]
 pub(crate) fn emit_carried_absorb(
     b: &mut LfmBuilder,
     tr: &mut WhirTranscript,
@@ -1186,23 +1194,21 @@ pub(crate) fn carried_absorb_rows_by_chip(
 
 /// The final block's live length `(32 + 24·count) mod 64` (64 for a multiple) by `count mod 8`,
 /// and the number of full blocks before it beyond `3·(count >> 3)`.
+#[cfg(test)]
 const STREAM_FINAL_LEN: [usize; 8] = [32, 56, 16, 40, 64, 24, 48, 8];
+#[cfg(test)]
 const STREAM_FINAL_AT: [u64; 8] = [0, 0, 1, 1, 1, 2, 2, 3];
 
 /// Blocks [`emit_stream_absorb`] chains for a stream of `nmax` extensions after the seed.
+#[cfg(test)]
 pub(crate) fn stream_blocks(nmax: usize) -> usize {
     (8 + 6 * nmax).div_ceil(16)
-}
-
-/// The final block `f` of a stream of `count` extensions after the seed (computed in the circuit
-/// from the count's bits; there is no block unary since item 5).
-pub(crate) fn stream_final_block(count: usize) -> usize {
-    3 * (count / 8) + STREAM_FINAL_AT[count % 8] as usize
 }
 
 /// The default entry's column capacity `nmax` of a routed class's carried stream (D7: the
 /// rectangle with the single F column cap; the staircase's tight per-position caps are entry
 /// parameters). A verifier constant of the entry.
+#[cfg(test)]
 pub(crate) fn column_cap(class: char) -> Option<usize> {
     match class {
         'F' => Some(10_240),
@@ -1244,6 +1250,7 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
 }
 
 /// PairSix's carried capacities, in the order of the six F groups.
+#[cfg(test)]
 pub(crate) const PAIR_SIX_F_CAPS: [usize; 6] = [4_096, 5_120, 5_120, 4_096, 5_120, 5_120];
 
 /// D8 (lead, 2026-12-12): in the REPLACING mode the carried absorb replaces the native one only
@@ -1262,6 +1269,7 @@ pub(crate) const PAIR_SIX_F_CAPS: [usize; 6] = [4_096, 5_120, 5_120, 4_096, 5_12
 /// is a full K's `5 · w + w_lb` = 7,407, from the slot plan's constants (one source). A K group
 /// before the last (a full K) keeps the native absorb. `table_cols` is not read for K: the
 /// caller's column check refuses a group past the cap.
+#[cfg(test)]
 pub(crate) fn replace_cap(
     class: char,
     last_k: bool,
@@ -1294,6 +1302,7 @@ pub(crate) fn carried_caps(
     carried_caps_at(classes, group_cols, super::route2_routing::R2Profile::Tight)
 }
 
+#[cfg(test)]
 pub(crate) fn carried_caps_at(
     classes: &[Option<char>],
     group_cols: &[Vec<usize>],
@@ -1342,99 +1351,13 @@ pub(crate) fn carried_caps_at(
     Ok(out)
 }
 
-/// ★ Piece 10, first slice (B7a mode, `ZF_R2_LEAF`, a routed group of the real leaf): the carried
-/// opening's entry on the group's column stream, from `entry`, the fork exactly as phase C's last
-/// constraint round left it (`TableWalk::entry`: the actual same-fork output, not a 32-byte
-/// stand-in). `values` are the walk's column values in member order (the cells phase C's
-/// residual and the native stacked verifier read); the second occurrence is `C` arena cells the
-/// packer writes (`route2_open::push_second_occurrence`), held to the first by the periodic copy
-/// check of [`emit_carried_absorb`] over ONE [`StreamTable`] at the entry's capacity `nmax` (the
-/// class's [`column_cap`]: the doubled stream is the `C` walk cells then `2·nmax − C` arena cells,
-/// the periodic extension to `C + nmax` and canonical zeros past it). The count is a program
-/// constant of the plan here (the tuple program's comes from the presence cells, with its own
-/// negative: review R-ROUTE2-ADMISSION condition 7). Returns `γ`, the stream table and the
-/// outgoing transcript; the differential asserts `γ` equal to the native opening's on the same
-/// proof, the replacing mode runs the native chains on the outgoing transcript.
-pub(crate) fn emit_carried_entry_in_leaf(
-    b: &mut LfmBuilder,
-    arena: super::instr::ArenaId,
-    at: &mut u32,
-    entry: WhirTranscript,
-    values: &[Ext],
-    nmax: usize,
-    mutation: CarriedMutation,
-) -> Result<(Ext, StreamTable, WhirTranscript), String> {
-    let table = hint_carried_stream(b, arena, at, values, nmax)?;
-    let count = b.felt_const(FE::from(values.len() as u64));
-    let (gamma, out) = emit_carried_entry_on(b, entry, &table, count, mutation);
-    Ok((gamma, table, out))
-}
-
-/// [`emit_carried_entry_in_leaf`]'s stream half: the doubled stream (the `C` walk cells, then
-/// `2·nmax − C` arena cells) and its ONE table, built before phase C so phase C's typed bodies
-/// read their factor values from the table the carried absorb then hashes (review R-ROUTE2-8C-R2
-/// piece 10: one stream producer). Hints the same arena cells, in the same place, as the entry.
-pub(crate) fn hint_carried_stream(
-    b: &mut LfmBuilder,
-    arena: super::instr::ArenaId,
-    at: &mut u32,
-    values: &[Ext],
-    nmax: usize,
-) -> Result<StreamTable, String> {
-    let c = values.len();
-    if !(2..=nmax).contains(&c) {
-        return Err(format!(
-            "route 2: a carried stream of {c} columns at capacity {nmax}"
-        ));
-    }
-    let mut doubled = values.to_vec();
-    for _ in c..2 * nmax {
-        doubled.push(b.hint_word(arena, *at).as_ext());
-        *at += 1;
-    }
-    Ok(emit_stream_table(b, &doubled))
-}
-
-/// Lane r2e2e-25 (the leaf tail): [`hint_carried_stream`] from cells already hinted in ONE block
-/// with the factor values (`tail`, [`super::whir_batch::hint_batched_after_g_stream`]): the same
-/// `C`-range refusal, the stream the values followed by the tail (`2·nmax` cells).
-pub(crate) fn carried_stream_from(
-    b: &mut LfmBuilder,
-    values: &[Ext],
-    tail: &[Ext],
-    nmax: usize,
-) -> Result<StreamTable, String> {
-    let c = values.len();
-    if !(2..=nmax).contains(&c) || c + tail.len() != 2 * nmax {
-        return Err(format!(
-            "route 2: a carried stream of {c} columns and {} tail cells at capacity {nmax}",
-            tail.len()
-        ));
-    }
-    let mut doubled = values.to_vec();
-    doubled.extend_from_slice(tail);
-    Ok(emit_stream_table(b, &doubled))
-}
-
-/// [`emit_carried_entry_in_leaf`]'s absorb half on a built stream: `count` the stream's column
-/// count (a plan constant, or the partition walk's count over the slots' presence cells).
-pub(crate) fn emit_carried_entry_on(
-    b: &mut LfmBuilder,
-    mut entry: WhirTranscript,
-    table: &StreamTable,
-    count: Felt,
-    mutation: CarriedMutation,
-) -> (Ext, WhirTranscript) {
-    let gamma = emit_carried_absorb(b, &mut entry, table, count, mutation);
-    (gamma, entry)
-}
-
 /// Review R-ROUTE2-8C-R2 piece 10 / R-ROUTE2-ADMISSION condition 8: the checkpoints beyond `γ`,
 /// from a transcript right after its `γ` draw: the next draw (`γ′` where the group has commit-time
 /// answers) and, after appending it, the draw after that (an actual next append). The route-2
 /// differential runs this on the carried transcript and on the native one and asserts both pairs
 /// equal: an equal `γ` fixes the segment's bytes, these read the squeeze cursor and the chaining
 /// state every later draw comes from. Equal to the host transcript's (`carried_tests`).
+#[cfg(test)]
 pub(crate) fn emit_checkpoints_beyond_gamma(
     b: &mut LfmBuilder,
     tr: &mut WhirTranscript,
@@ -1451,6 +1374,7 @@ pub(crate) fn emit_checkpoints_beyond_gamma(
 /// sibling word, the optional round's successor root (only where the final round is 3), the final
 /// round's first sent value, the tail's first message word and the final query nonce.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct ChainSites {
     pub r0_last_value: usize,
     pub r1_sibling: usize,
@@ -1460,6 +1384,7 @@ pub(crate) struct ChainSites {
     pub final_nonce: usize,
 }
 
+#[cfg(test)]
 pub(crate) fn chain_sites(shape: &super::whir_chain::ChainShape) -> ChainSites {
     let dw = shape.digest_words;
     let rf = (0..shape.rounds())
@@ -1514,71 +1439,6 @@ pub(crate) fn chain_sites(shape: &super::whir_chain::ChainShape) -> ChainSites {
     out
 }
 
-/// ★ Piece 9 / 10 (B7a mode, the page group of the real leaf): the prepared append on `fork`,
-/// the fork the carried opening's chain left (the outgoing carried fork, fed straight in: a
-/// post-squeeze state), its values gathered by [`emit_prepared_gather`] from the SAME stream
-/// table the carried entry hashed: DECODE at ordinal 0, each prepared page at its member's
-/// ordinal (`decode` / `pages`: `(column ordinal, prefix)` in prepared layout order, per-block
-/// constants here, the descriptor's cells in the tuple program). Returns the prepared `γ` (no
-/// `γ′`: the prepared roots carry no answers); the caller asserts it equal to the native
-/// prepared opening's `γ`.
-pub(crate) fn emit_prepared_append_in_leaf(
-    b: &mut LfmBuilder,
-    mut fork: WhirTranscript,
-    table: &StreamTable,
-    decode: (usize, usize),
-    pages: &[(usize, usize)],
-) -> Result<Ext, String> {
-    let page_prefix = pages.first().map_or(0, |p| p.1);
-    if decode.0 != 0 || pages.iter().any(|p| p.1 != page_prefix) {
-        return Err(format!(
-            "route 2: a prepared stack not at DECODE's ordinal 0 or of two page prefixes ({decode:?}, {pages:?})"
-        ));
-    }
-    let one = b.felt_const(FE::one());
-    let cell = |b: &mut LfmBuilder, ord: usize| MemberOpenCells {
-        present: one,
-        ord0: b.felt_const(FE::from(ord as u64)),
-        pieces: Vec::new(),
-    };
-    let decode_cells = cell(b, decode.0);
-    let page_cells: Vec<MemberOpenCells> = pages.iter().map(|p| cell(b, p.0)).collect();
-    let refs: Vec<&MemberOpenCells> = page_cells.iter().collect();
-    let values = emit_prepared_gather(
-        b,
-        table,
-        &decode_cells,
-        decode.1,
-        &refs,
-        page_prefix,
-        PreparedMutation::Honest,
-    );
-    for v in &values {
-        fork.absorb_ext(b, *v);
-    }
-    Ok(fork.sample_ext(b))
-}
-
-/// The packer's side of [`emit_carried_entry_in_leaf`]: after the first occurrence (the group's
-/// phase-C factor values in member order, = its column values: no shifted table is admitted),
-/// the doubled stream's other `2·nmax − C` cells: the periodic extension up to `C + nmax`, then
-/// canonical zeros.
-pub(crate) fn push_second_occurrence(
-    words: &mut Vec<super::word::LfmWord>,
-    factor_values: &[Vec<FEE>],
-    nmax: usize,
-) {
-    let first: Vec<&FEE> = factor_values.iter().flatten().collect();
-    let c = first.len();
-    for k in c..2 * nmax {
-        if k < c + nmax {
-            words.push(super::word::ext_word(first[k % c]));
-        } else {
-            words.push(super::word::ext_word(&FEE::zero()));
-        }
-    }
-}
-
 /// D-ROUTE2-OPENINGS piece 8c: a post-squeeze transcript appends the first `count` of `stream`
 /// (extensions in NATIVE order: the group's members in member order, each member's columns
 /// contiguous) and draws. The segment is the 32-byte seed then `24·count` bytes, so its length is
@@ -1602,6 +1462,7 @@ pub(crate) fn push_second_occurrence(
 ///
 /// The caller binds `count` (a function of the descriptor's presence cells). Returns the draw;
 /// `tr` leaves after it (the native buffer and cursor).
+#[cfg(test)]
 pub(crate) fn emit_stream_absorb(
     b: &mut LfmBuilder,
     tr: &mut WhirTranscript,
@@ -2941,6 +2802,7 @@ mod tests {
 /// `route2_routing::tests::route2_prepared_stacks_of_fresh_statements`), so its roots and its
 /// chain are the entry's constants and only the offset of the first dense page is data.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct PreparedShape {
     /// DECODE's prepared `(columns, variables)`.
     pub decode: (usize, usize),
@@ -2958,6 +2820,7 @@ pub(crate) struct PreparedShape {
 /// is not P, DECODE not first or not at position 0, a non-page table after it, pages not
 /// contiguous, pages of two shapes. `n_stack` and `polys` are the stack's layout's (functions of
 /// the shapes); the entry compares the whole shape with its constant.
+#[cfg(test)]
 pub(crate) fn check_prepared_stacks(
     stacks: &[(usize, char, Vec<(usize, String, (usize, usize))>)],
     groups: usize,
@@ -3011,150 +2874,6 @@ pub(crate) fn check_prepared_stacks(
     ))
 }
 
-/// D-ROUTE2-OPENINGS piece 9: the entry's prepared-stack constants, entry data built offline with
-/// the catalog from the release ELF ([`prepared_entry_of`]): the admitted shape and the stack's
-/// round-0 roots in tree order. The tuple program emits these roots as digest constants (natively
-/// the leaf's `p.roots`), so the program id commits to them; the verifier admits a statement only
-/// when the prepared stack it derives itself, from the ELF it holds and the admitted statement
-/// (DECODE from the ELF's text, the dense pages from its pinned page configs), is this one
-/// ([`check_prepared_entry`]). A height or a shape alone never selects the roots: two inputs with
-/// the same prepared shape have different roots (review R-ROUTE2-8C-R2, piece 9).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PreparedEntry {
-    pub shape: PreparedShape,
-    pub roots: Vec<multilinear::whir_commit::Commitment>,
-}
-
-/// A test-only deviation of [`check_prepared_entry`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum PreparedKeyMutation {
-    Honest,
-    /// The entry selected by its shape (heights) alone: the roots are not compared.
-    HeightOnly,
-}
-
-/// The statement's prepared stacks as [`check_prepared_stacks`] takes them, from a derived plan's
-/// stacks (`(group, tables (slot, AIR, prefix), vars)`) and the admitted frame; with the stack's
-/// layout's `n_stack` and polynomial count (one stack, else zero: the shape check refuses).
-#[allow(clippy::type_complexity)]
-pub(crate) fn prepared_rows(
-    frame: &crate::block_whir::BlockFrame,
-    stacks: &[(
-        usize,
-        &[(usize, usize, usize)],
-        &[usize],
-        &multilinear::stacking::StackedLayout,
-    )],
-) -> Result<
-    (
-        Vec<(usize, char, Vec<(usize, String, (usize, usize))>)>,
-        usize,
-        usize,
-    ),
-    String,
-> {
-    let classes: Vec<char> = crate::block_whir::slot_plan::slot_schedule(frame)?
-        .classes
-        .chars()
-        .collect();
-    let refs = frame.airs.air_refs();
-    let rows = stacks
-        .iter()
-        .map(|&(group, tables, vars, _)| {
-            (
-                group,
-                classes.get(group).copied().unwrap_or('?'),
-                tables
-                    .iter()
-                    .zip(vars)
-                    .map(|(&(slot, air, n), &v)| {
-                        (
-                            slot,
-                            crate::block_whir::slot_plan::kind_of(refs[air].name()),
-                            (n, v),
-                        )
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-    let (n_stack, polys) = match stacks {
-        [(_, _, _, layout)] => (layout.n_stack(), layout.num_polys()),
-        _ => (0, 0),
-    };
-    Ok((rows, n_stack, polys))
-}
-
-/// Offline (the catalog build, C1): the entry's prepared constants from the release ELF's derived
-/// stack (`roots` the derived round-0 roots, in tree order).
-#[allow(clippy::type_complexity)]
-pub(crate) fn prepared_entry_of(
-    frame: &crate::block_whir::BlockFrame,
-    stacks: &[(
-        usize,
-        &[(usize, usize, usize)],
-        &[usize],
-        &multilinear::stacking::StackedLayout,
-    )],
-    roots: &[multilinear::whir_commit::Commitment],
-) -> Result<PreparedEntry, String> {
-    let (rows, n_stack, polys) = prepared_rows(frame, stacks)?;
-    let (shape, _) = check_prepared_stacks(&rows, frame.sizes.len(), n_stack, polys)?;
-    Ok(PreparedEntry {
-        shape,
-        roots: roots.to_vec(),
-    })
-}
-
-/// ★ Admission (piece 9): the verifier's own prepared stack (derived from the ELF it holds and the
-/// admitted statement, never read from a proof) must be the entry's: the admitted shape
-/// ([`check_prepared_stacks`]) equal to the entry's, and the derived roots equal to the entry's,
-/// in order. Returns the first dense page's position in the page group (the one prepared datum
-/// the tuple program reads as a cell). A named refusal otherwise.
-#[allow(clippy::type_complexity)]
-pub(crate) fn check_prepared_entry(
-    entry: &PreparedEntry,
-    frame: &crate::block_whir::BlockFrame,
-    stacks: &[(
-        usize,
-        &[(usize, usize, usize)],
-        &[usize],
-        &multilinear::stacking::StackedLayout,
-    )],
-    derived_roots: &[multilinear::whir_commit::Commitment],
-    mutation: PreparedKeyMutation,
-) -> Result<usize, String> {
-    let (rows, n_stack, polys) = prepared_rows(frame, stacks)?;
-    let (shape, first) = check_prepared_stacks(&rows, frame.sizes.len(), n_stack, polys)?;
-    if shape != entry.shape {
-        return Err(format!(
-            "route 2: the statement's prepared stack {shape:?} is not the entry's {:?}",
-            entry.shape
-        ));
-    }
-    if mutation == PreparedKeyMutation::HeightOnly {
-        return Ok(first);
-    }
-    if derived_roots.len() != entry.roots.len() {
-        return Err(format!(
-            "route 2: the derived prepared stack has {} roots, the entry {}",
-            derived_roots.len(),
-            entry.roots.len()
-        ));
-    }
-    if let Some(i) = derived_roots
-        .iter()
-        .zip(&entry.roots)
-        .position(|(d, e)| d != e)
-    {
-        return Err(format!(
-            "route 2: prepared root {i} derived from the ELF is not the entry's"
-        ));
-    }
-    Ok(first)
-}
-
 /// A test-only deviation of [`emit_prepared_gather`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3179,6 +2898,7 @@ pub(crate) enum PreparedMutation {
 /// present, and the values are the stream table's reads at each slot's ordinal (the same cells
 /// the partition walk checked, [`emit_member_partition`]); the caller hands them to the native
 /// stacked verifier with the constant layout and roots.
+#[cfg(test)]
 pub(crate) fn emit_prepared_gather(
     b: &mut LfmBuilder,
     table: &StreamTable,
@@ -3425,6 +3145,7 @@ pub(crate) struct ChainCase {
 impl ChainCase {
     /// The rounds that open a tree and check queries: round 0 through the final-polynomial round
     /// (every round without one).
+    #[cfg(test)]
     pub(crate) fn queried(&self) -> std::ops::Range<usize> {
         0..self.final_at.map_or(self.schedule.len(), |(r, _)| r + 1)
     }
@@ -3435,12 +3156,14 @@ impl ChainCase {
     }
 
     /// Round `r`'s path siblings `d − c`.
+    #[cfg(test)]
     pub(crate) fn siblings(&self, r: usize) -> usize {
         self.depth(r) - self.caps[r]
     }
 }
 
 /// [`ChainCase`] at `(h, t)` under `config` (the frame's: the leaf's own chain config).
+#[cfg(test)]
 pub(crate) fn chain_case(
     config: &multilinear::whir_chain::ChainConfig,
     h: usize,
@@ -3462,7 +3185,9 @@ pub(crate) fn chain_case(
 
 /// The stack cap the opening envelope is written for (the BLAKE3 base's).
 pub(crate) const OPENING_STACK_CAP: usize = 27;
+#[cfg(test)]
 const SHORT_F_MIN_HEIGHT: usize = 15;
+#[cfg(test)]
 const REGULAR_F_MIN_HEIGHT: usize = 21;
 
 /// D-ROUTE2-OPENINGS section 2: the admitted `(h, t)` of a group's carried opening, by class and
@@ -3470,6 +3195,7 @@ const REGULAR_F_MIN_HEIGHT: usize = 21;
 /// at `(27, 4)`. The last K group is at 27 with 1–4 polynomials, W at 21–27 with 1–4,
 /// and P at 26 or 27 with one. F adds single-polynomial openings at heights 15–20
 /// to its regular heights of 21–27 with 1–4 polynomials. Returns the selector ranges.
+#[cfg(test)]
 pub(crate) fn opening_envelope(
     class: char,
     last_k: bool,
@@ -3488,6 +3214,7 @@ pub(crate) fn opening_envelope(
 }
 
 /// Whether the descriptor can carry this opening. Short F groups are single-polynomial.
+#[cfg(test)]
 pub(crate) fn opening_allowed(class: char, last_k: bool, h: usize, t: usize) -> bool {
     opening_envelope(class, last_k).is_some_and(|(hs, ts)| hs.contains(&h) && ts.contains(&t))
         && (class != 'F' || h >= REGULAR_F_MIN_HEIGHT || t == 1)
@@ -3497,6 +3224,7 @@ pub(crate) fn opening_allowed(class: char, last_k: bool, h: usize, t: usize) -> 
 /// tables' shapes at the format's stack cap) inside its class's envelope ([`opening_envelope`]);
 /// returns them in group order. A named refusal otherwise ("route 2: group g (class c) opens 2^h
 /// in t polynomials, outside the entry's envelope"), and for a format whose stack cap is not 27.
+#[cfg(test)]
 pub(crate) fn check_opening_shapes(
     frame: &crate::block_whir::BlockFrame,
 ) -> Result<Vec<(usize, usize)>, String> {
@@ -3537,6 +3265,7 @@ pub(crate) fn check_opening_shapes(
 /// `(h, t)`: every F and W, the P, the last K; full K, C and E are pinned at `(27, 4)`). The ONE
 /// definition: [`opening_groups`], the leaf's and the packer's
 /// [`super::whir_block::r2_variable_group`] and the descriptor's opening cells all call it.
+#[cfg(test)]
 pub(crate) fn is_variable_class(class: char, last_k: bool) -> bool {
     opening_envelope(class, last_k)
         .is_some_and(|(hs, ts)| hs.start() != hs.end() || ts.start() != ts.end())
@@ -3545,6 +3274,7 @@ pub(crate) fn is_variable_class(class: char, last_k: bool) -> bool {
 /// The groups whose opening `(h, t)` is data, in group order, with their envelopes: the last K,
 /// every F and W, and the P (full K, C and E are pinned at `(27, 4)` and carry no record).
 #[allow(clippy::type_complexity)]
+#[cfg(test)]
 pub(crate) fn opening_groups(
     classes: &str,
 ) -> Vec<(
@@ -3567,6 +3297,7 @@ pub(crate) fn opening_groups(
 /// The descriptor's opening record (D-ROUTE2-OPENINGS section 2): `h, t` for each group of
 /// [`opening_groups`], in group order. `openings` is every group's `(h, t)` (the admitted
 /// layout's); a pinned group must be at its pin. A named refusal otherwise.
+#[cfg(test)]
 pub(crate) fn opening_record(
     classes: &str,
     openings: &[(usize, usize)],
@@ -3603,11 +3334,14 @@ pub(crate) fn opening_record(
 /// from `t`'s one-hot.
 #[derive(Clone, Debug)]
 pub(crate) struct OpeningCells {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub group: usize,
     pub h: Felt,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub t: Felt,
     pub h_onehot: Vec<(usize, Felt)>,
     pub t_onehot: Vec<(usize, Felt)>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub index_vars: Felt,
 }
 
@@ -3667,6 +3401,7 @@ pub(crate) fn chain_t_onehot(b: &mut LfmBuilder, t_onehot: &[(usize, Felt)]) -> 
 
 /// The opening record's cells for `classes` from arena words `*at..` ([`opening_record`]'s
 /// order); returns each variable group's cells and the words to hash.
+#[cfg(test)]
 pub(crate) fn emit_opening_cells(
     b: &mut LfmBuilder,
     arena: super::instr::ArenaId,
@@ -4315,6 +4050,7 @@ pub(crate) fn emit_index_sumcheck(
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CommitLabel {
     Const(u64),
+    #[cfg_attr(not(test), allow(dead_code))]
     Cell(Felt),
 }
 
@@ -4339,6 +4075,7 @@ impl CommitLabel {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn emit_commit_ood_entry(
     b: &mut LfmBuilder,
     label: CommitLabel,
@@ -4507,6 +4244,7 @@ pub(crate) fn emit_r0_path(
 /// `c = min(8, d, ⌈log₂ Q⌉)` with `Q` 57 / 46 / 39 (piece 1's oracle asserts it per site). The
 /// program reads each site's height off the admitted cases ([`site_cap`]): at 160 bits round 1's
 /// is 7 (`Q₁ = 74`), so no emission reads this constant; the 128-bit tests do.
+#[cfg(test)]
 pub(crate) const SITE_CAP: usize = 6;
 
 /// The cap height of a site's tree, the native `ChainShape::caps` at the round `round_of` names,
@@ -4554,6 +4292,7 @@ pub(crate) enum Site {
     /// Round 2 where the final round is 3 (inert where the final round is 2).
     Optional,
     /// The final-polynomial round (1, 2 or 3 by `h`).
+    #[cfg_attr(not(test), allow(dead_code))]
     Final,
 }
 
@@ -5009,6 +4748,7 @@ pub(crate) struct SuccessorOut {
     pub ood_gamma: Ext,
     pub ood_point: Vec<Ext>,
     pub next_cap: super::merkle_cap::CapCells,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub folds: Vec<Ext>,
     pub shift: Vec<(Ext, Vec<Felt>)>,
 }
@@ -5508,10 +5248,12 @@ pub(crate) struct ChainOut {
     pub data0: Vec<Ext>,
     pub rho: [Ext; R0_INDEX_MESSAGES],
     pub eqs: [Ext; R0_MAX_POLYS],
+    #[allow(dead_code)]
     pub r0: SuccessorOut,
     pub first: SuccessorOut,
     pub optional: SuccessorOut,
     pub final_alphas: Vec<Ext>,
+    #[allow(dead_code)]
     pub fin: FinalOut,
     pub tail: Tail,
     pub final_value: Ext,
@@ -5734,6 +5476,7 @@ impl DeadSlot {
     }
 
     /// Class (b)'s categories (the junk tests' one-at-a-time list).
+    #[cfg(test)]
     pub(crate) const FREE: [Self; 7] = [
         Self::R0Value,
         Self::R0Sibling,
@@ -5752,7 +5495,9 @@ impl DeadSlot {
 /// constants unless `asserted` is set (then hinted too: junk there must be refused).
 pub(crate) enum DeadCells {
     /// Zero constants; the zero digest word packed once (as the leaf always had it).
+    #[cfg_attr(not(test), allow(dead_code))]
     Zero(Option<super::builder::Cell>),
+    #[cfg_attr(not(test), allow(dead_code))]
     Hinted {
         arena: super::instr::ArenaId,
         at: u32,
@@ -5890,21 +5635,6 @@ impl ChainWiresOwned {
             },
             tail: &self.tail,
         }
-    }
-
-    /// B7a (per block): the bounded wires of a native run's chain (`rounds` at `shape`, the run's
-    /// true `(h, t)`), its cells placed at the envelope's widest slots (`cases`): round 0's index
-    /// messages at their slots, its leaf values padded to four blocks, its path right-aligned;
-    /// successor and final paths left-aligned; the final values padded to 512; the optional round
-    /// all zero where this `h` has none; the tail's messages padded to nine. Every dead cell is a
-    /// zero constant (canonical).
-    pub(crate) fn from_native(
-        b: &mut LfmBuilder,
-        rounds: &[super::whir_chain::ChainRoundWires<'_>],
-        shape: &super::whir_chain::ChainShape,
-        cases: &[(usize, ChainCase)],
-    ) -> Result<Self, String> {
-        Self::from_native_with(b, rounds, shape, cases, &mut DeadCells::Zero(None))
     }
 
     /// [`Self::from_native`] with the dead slots from `dead` (zero constants, or hinted cells).
@@ -6115,6 +5845,7 @@ impl ChainWiresOwned {
 /// Packer / arena layout (review R-ROUTE2-H1-CLOSING M2): a successor site's cells in the ONE
 /// canonical order ([`ChainWiresOwned::walk`]).
 impl SuccessorOwned {
+    #[cfg(test)]
     fn walk(
         &self,
         f: &mut dyn FnMut(Cell) -> Cell,
@@ -6151,6 +5882,7 @@ impl SuccessorOwned {
     }
 }
 
+#[cfg(test)]
 fn walk_digest(
     d: super::edsl::WrapDigest,
     f: &mut dyn FnMut(Cell) -> Cell,
@@ -6161,6 +5893,7 @@ fn walk_digest(
     super::edsl::WrapDigest::from_cells(&cells)
 }
 
+#[cfg(test)]
 fn walk_digests(
     v: &[super::edsl::WrapDigest],
     f: &mut dyn FnMut(Cell) -> Cell,
@@ -6170,6 +5903,7 @@ fn walk_digests(
     v.iter().map(|&d| walk_digest(d, f, lens)).collect()
 }
 
+#[cfg(test)]
 fn walk_ext2(
     v: &[Vec<Ext>],
     f: &mut dyn FnMut(Cell) -> Cell,
@@ -6191,12 +5925,14 @@ impl ChainWiresOwned {
     /// [`Self::from_native_with`] put each native word) and `lens` records every vector's length
     /// and every digest's width in the same order (the envelope's dims: equal at every admitted
     /// `(h, t)` of a class).
+    #[cfg(test)]
     pub(crate) fn walk(&self, f: &mut dyn FnMut(Cell) -> Cell, lens: &mut Vec<usize>) -> Self {
         self.walk_labeled(f, lens, &mut |_, _| {})
     }
 
     /// [`Self::walk`], with `label(site, field)` called before each field (the tests' per-field
     /// live-word arms).
+    #[cfg(test)]
     pub(crate) fn walk_labeled(
         &self,
         f: &mut dyn FnMut(Cell) -> Cell,
@@ -6277,6 +6013,7 @@ impl ChainWiresOwned {
     }
 
     /// Each canonical cell's (site, field) label.
+    #[cfg(test)]
     pub(crate) fn cell_labels(&self) -> Vec<(&'static str, &'static str)> {
         let cur = std::cell::Cell::new(("", ""));
         let mut out = Vec::new();
@@ -6292,6 +6029,7 @@ impl ChainWiresOwned {
     }
 
     /// Every cell in the canonical order.
+    #[cfg(test)]
     pub(crate) fn cells(&self) -> Vec<Cell> {
         let mut out = Vec::new();
         self.walk(
@@ -6305,6 +6043,7 @@ impl ChainWiresOwned {
     }
 
     /// The envelope's dims (every length in the canonical order).
+    #[cfg(test)]
     pub(crate) fn dims(&self) -> Vec<usize> {
         let mut lens = Vec::new();
         self.walk(&mut |c| c, &mut lens);
@@ -6316,6 +6055,7 @@ impl ChainWiresOwned {
 /// (as [`super::whir_chain::try_push_round_words`] writes them), or a dead slot (the packer writes
 /// zero, the canonical value; class (a) slots must be zero, class (b) are free).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) enum EnvelopeSlot {
     Native(u32),
     Dead(DeadSlot, DeadKind),
@@ -6326,11 +6066,13 @@ pub(crate) enum EnvelopeSlot {
 /// never emitted): the leaf hints a struct of that shape at fixed arena offsets
 /// ([`hint_envelope`]); `slots[k]` is envelope word `k`'s source at one native `(h, t)`, read off
 /// [`ChainWiresOwned::from_native_with`] itself (the reviewed placement; no second copy).
+#[cfg(test)]
 pub(crate) struct EnvelopeLayout {
     pub(crate) template: ChainWiresOwned,
     pub(crate) slots: Vec<EnvelopeSlot>,
 }
 
+#[cfg(test)]
 impl EnvelopeLayout {
     /// The envelope's words (one per cell): the arena a variable group's chain takes in X.
     pub(crate) fn words(&self) -> usize {
@@ -6339,6 +6081,7 @@ impl EnvelopeLayout {
 }
 
 /// A run's shape at `t` polynomials (the run itself for one).
+#[cfg(test)]
 pub(crate) fn run_shape_at(
     shape: &super::whir_chain::ChainShape,
     t: usize,
@@ -6346,6 +6089,7 @@ pub(crate) fn run_shape_at(
     if t > 1 { shape.run(t) } else { shape.clone() }
 }
 
+#[cfg(test)]
 type LayoutCache = std::sync::Mutex<Vec<(String, std::sync::Arc<EnvelopeLayout>)>>;
 
 /// [`EnvelopeLayout`] of a native run at `run_shape` (its true `(h, t)`) inside `cases` (the
@@ -6354,6 +6098,7 @@ type LayoutCache = std::sync::Mutex<Vec<(String, std::sync::Arc<EnvelopeLayout>)
 /// placed by [`ChainWiresOwned::from_native_with`] with every dead cell hinted from arena 1, then
 /// each canonical cell traced back to its hint. Refuses a placement that drops or repeats a native
 /// word (every proof word lands in exactly one live slot).
+#[cfg(test)]
 pub(crate) fn envelope_layout(
     run_shape: &super::whir_chain::ChainShape,
     cases: &[(usize, ChainCase)],
@@ -6439,6 +6184,7 @@ pub(crate) fn envelope_layout(
 /// the chain shape at a height; `polys`: the class's admitted counts). Its template's dims are the
 /// envelope's at every admitted `(h, t)` (refused otherwise, so the arena a variable group takes is
 /// a class constant).
+#[cfg(test)]
 pub(crate) fn envelope_of(
     shape_at: &dyn Fn(usize) -> super::whir_chain::ChainShape,
     cases: &[(usize, ChainCase)],
@@ -6463,6 +6209,7 @@ pub(crate) fn envelope_of(
 /// The leaf's side of the arena layout: a variable group's chain wires hinted at the envelope's
 /// fixed offsets (`at` advances by the class constant [`EnvelopeLayout::words`]), every slot a
 /// witness cell, in the canonical order the packer ([`push_envelope_chain`]) writes.
+#[cfg(test)]
 pub(crate) fn hint_envelope(
     b: &mut LfmBuilder,
     arena: super::instr::ArenaId,
@@ -6482,6 +6229,7 @@ pub(crate) fn hint_envelope(
 /// The packer's side: a native run's round words (`native`, as
 /// [`super::whir_chain::try_push_round_words`] wrote them, without the run's final value) placed at
 /// the envelope's slots (`layout` at that run's `(h, t)`); every dead slot zero.
+#[cfg(test)]
 pub(crate) fn push_envelope_chain(
     words: &mut Vec<super::word::LfmWord>,
     native: &[super::word::LfmWord],
@@ -7290,8 +7038,10 @@ pub(crate) fn emit_tile_values(
 /// What the final round hands the tail: the normalized values (512 slots, zero past `L`), and
 /// the tiled values' power coefficients (one max-width transform: zero above `2^v`).
 pub(crate) struct FinalOut {
+    #[allow(dead_code)]
     pub values: Vec<Ext>,
     pub tiled: Vec<Ext>,
+    #[allow(dead_code)]
     pub coefficients: Vec<Ext>,
 }
 

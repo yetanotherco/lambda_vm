@@ -106,6 +106,7 @@ impl WhirTranscript {
     /// the stream's bytes little-endian in each), `len` a cell equal to one of `reachable`, as one
     /// bounded tail of the segment ([`TranscriptReplay::append_bounded_halves`]). The tail ends
     /// the segment; the caller binds `len`.
+    #[cfg(test)]
     pub(crate) fn absorb_halves_bounded(
         &mut self,
         halves: &[Felt],
@@ -122,6 +123,7 @@ impl WhirTranscript {
     /// The values past the short count are not hashed when `long_bit = 0`; they are dead data,
     /// and dead data is canonical zeros (the route-2 rule): `(1 − long_bit)·v = 0` is asserted for
     /// each (two `LFM_XALU` rows a value), so a witness with junk there has no execution.
+    #[cfg(test)]
     pub(crate) fn absorb_exts_two_case(
         &mut self,
         b: &mut LfmBuilder,
@@ -178,16 +180,6 @@ impl WhirTranscript {
     pub fn absorb_root(&mut self, b: &mut LfmBuilder, digest: WrapDigest) {
         let lanes: Vec<[Felt; 4]> = digest.iter().map(|cell| b.unpack(*cell)).collect();
         self.absorb_digest_lanes(b, &lanes);
-    }
-
-    /// Lane 134: [`Self::absorb_root`] if `present` (a boolean cell the caller binds), else
-    /// nothing ([`TranscriptReplay::append_halves_if`]).
-    pub(crate) fn absorb_root_if(&mut self, b: &mut LfmBuilder, present: Felt, digest: WrapDigest) {
-        let lanes: Vec<[Felt; 4]> = digest.iter().map(|cell| b.unpack(*cell)).collect();
-        assert_eq!(lanes.len(), super::edsl::NODE_WORDS, "a node");
-        let mut halves: Vec<Felt> = lanes.iter().flatten().copied().collect();
-        halves.truncate(super::edsl::NODE_HALVES);
-        self.t.append_halves_if(present, &halves);
     }
 
     /// `append_bytes(&own.binding_state())` of a transcript's state (re-applies zf/sec160's
