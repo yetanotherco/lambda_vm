@@ -786,8 +786,14 @@ enum Wait {
 /// The job is done: the next starts with no cycles seen and nothing known of
 /// its kept pages.
 pub(crate) fn job_done() {
-    JOB_CYCLES.store(0, std::sync::atomic::Ordering::Release);
-    kept_purge_resets(&KEPT_PURGE);
+    job_ends(&JOB_CYCLES, &KEPT_PURGE);
+}
+
+/// A job ends: no cycles seen in `cycles`, and `kept` reset under a fresh
+/// ticket ([`job_done`], [`JobEnd`]).
+fn job_ends(cycles: &std::sync::atomic::AtomicU64, kept: &std::sync::atomic::AtomicU64) {
+    cycles.store(0, std::sync::atomic::Ordering::Release);
+    kept_purge_resets(kept);
 }
 
 /// The most guest cycles the job in progress has seen, for a test.
@@ -819,8 +825,7 @@ impl JobEnd<'static> {
 
 impl Drop for JobEnd<'_> {
     fn drop(&mut self) {
-        self.0.store(0, std::sync::atomic::Ordering::Release);
-        kept_purge_resets(self.1);
+        job_ends(self.0, self.1);
     }
 }
 
@@ -853,10 +858,12 @@ fn kept_returned_for_admission(
     purge: impl FnOnce() -> Option<Purge>,
 ) -> bool {
     match step {
-        AdmissionStep::Go { crossed } => {
-            if crossed {
-                // This call made the job large with nothing kept to speak
-                // of: a later admission of the job has nothing to wait for.
+        AdmissionStep::Go { settles } => {
+            if settles {
+                // This call made the job large and read nothing kept to
+                // speak of: a later admission of the job has nothing to wait
+                // for. Without a reading nothing is recorded, and a later
+                // admission that finds pages kept counts them as held.
                 let ticket = kept_purge_begins(slot);
                 kept_purge_ends(slot, ticket, true);
             }
@@ -906,8 +913,9 @@ fn kept_returned_for_admission(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionStep {
     /// Nothing kept to speak of (or no allocator reading): no purge, no wait.
-    /// `crossed` when this call made the job large.
-    Go { crossed: bool },
+    /// `settles` when this call made the job large and the allocator read
+    /// under [`KEPT_NOTHING`]: the job's kept pages are recorded as returned.
+    Go { settles: bool },
     /// This call made the job large: it purges, on its own thread.
     Purge,
     /// A cycle crossing made the job large first: wait for its purge.
@@ -925,7 +933,8 @@ fn admission_step(crossed: bool, purgeable: Option<u64>) -> AdmissionStep {
                 AdmissionStep::Wait
             }
         }
-        _ => AdmissionStep::Go { crossed },
+        Some(_) => AdmissionStep::Go { settles: crossed },
+        None => AdmissionStep::Go { settles: false },
     }
 }
 
@@ -1092,15 +1101,16 @@ mod tests {
         );
         assert_eq!(
             admission_step(true, Some(KEPT_NOTHING - 1)),
-            AdmissionStep::Go { crossed: true }
+            AdmissionStep::Go { settles: true }
         );
         assert_eq!(
             admission_step(false, Some(0)),
-            AdmissionStep::Go { crossed: false }
+            AdmissionStep::Go { settles: false }
         );
         assert_eq!(
             admission_step(true, None),
-            AdmissionStep::Go { crossed: true }
+            AdmissionStep::Go { settles: false },
+            "no reading is no word on the kept pages"
         );
         use crate::tables::blake2b::{KEPT_PAGES_ROUNDS, purges_kept_pages};
         assert!(!purges_kept_pages(KEPT_PAGES_ROUNDS - 1));
@@ -1271,7 +1281,9 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         const GIB: u64 = 1 << 30;
         let gate = std::sync::Mutex::new(());
-        let limit = std::time::Duration::from_secs(1);
+        // Far past the crossing thread's 20 ms: a loaded runner cannot time
+        // the wait out.
+        let limit = std::time::Duration::from_secs(10);
         let unreached = || -> Option<Purge> { panic!("a waiting admission never purges") };
         // The crossing's purge, on its own thread, while the admission waits.
         let slot: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
@@ -1305,7 +1317,7 @@ mod tests {
         // has nothing to wait for.
         let nothing = AtomicU64::new(0);
         assert!(kept_returned_for_admission(
-            AdmissionStep::Go { crossed: true },
+            AdmissionStep::Go { settles: true },
             &nothing,
             &gate,
             limit,
@@ -1319,12 +1331,84 @@ mod tests {
             unreached
         ));
         assert!(kept_returned_for_admission(
-            AdmissionStep::Go { crossed: false },
+            AdmissionStep::Go { settles: false },
             &AtomicU64::new(0),
             &gate,
             limit,
             unreached
         ));
+    }
+
+    /// The admission that made the job large without an allocator reading
+    /// records nothing: a later admission of the job that finds pages kept
+    /// counts them as held. With a reading under 1 GiB it records them
+    /// returned, as before.
+    #[test]
+    fn an_admission_without_a_reading_records_no_returned_pages() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const GIB: u64 = 1 << 30;
+        let gate = std::sync::Mutex::new(());
+        let limit = std::time::Duration::from_secs(1);
+        let unreached = || -> Option<Purge> { panic!("this admission never purges") };
+        let blind = AtomicU64::new(0);
+        kept_purge_resets(&blind);
+        assert!(kept_returned_for_admission(
+            admission_step(true, None),
+            &blind,
+            &gate,
+            limit,
+            unreached
+        ));
+        assert_eq!(kept_state(blind.load(Ordering::Acquire)), KEPT_UNKNOWN);
+        let later = kept_returned_for_admission(
+            admission_step(false, Some(4 * GIB)),
+            &blind,
+            &gate,
+            limit,
+            unreached,
+        );
+        assert!(!later, "no purge ran: the kept pages count as held");
+        assert_eq!(admission_charge(later), 60 * GIB);
+        let read = AtomicU64::new(0);
+        assert!(kept_returned_for_admission(
+            admission_step(true, Some(KEPT_NOTHING - 1)),
+            &read,
+            &gate,
+            limit,
+            unreached
+        ));
+        assert_eq!(kept_state(read.load(Ordering::Acquire)), KEPT_RETURNED);
+    }
+
+    /// A job's end ([`job_done`], [`JobEnd`]) forgets the cycles it saw and
+    /// what its purge did, under a fresh ticket: a purge of the ended job
+    /// that settles after it writes nothing, and the next job's admission
+    /// that waits finds nothing returned.
+    #[test]
+    fn a_jobs_end_resets_its_cycles_and_its_purge() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let cycles = AtomicU64::new(0);
+        let kept = AtomicU64::new(0);
+        for settled in [Some(true), Some(false), None] {
+            assert!(first_crossing(&cycles, KEEP_CYCLES_MAX));
+            let ticket = kept_purge_begins(&kept);
+            if let Some(returned) = settled {
+                kept_purge_ends(&kept, ticket, returned);
+            }
+            job_ends(&cycles, &kept);
+            assert_eq!(cycles.load(Ordering::Acquire), 0);
+            assert_eq!(kept_state(kept.load(Ordering::Acquire)), KEPT_UNKNOWN);
+            kept_purge_ends(&kept, ticket, true);
+            assert_eq!(
+                kept_state(kept.load(Ordering::Acquire)),
+                KEPT_UNKNOWN,
+                "the ended job's purge writes nothing"
+            );
+            assert_eq!(
+                wait_for_crossing(&kept, &std::sync::Mutex::new(()), std::time::Duration::ZERO),
+                Wait::NotReturned
+            );
+        }
     }
 
     /// A purge of an earlier job that settles late writes nothing over the
