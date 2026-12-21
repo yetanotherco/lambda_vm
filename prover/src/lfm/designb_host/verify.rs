@@ -1256,11 +1256,35 @@ fn walk_schedule(
     // The walk's caches outlive one verify: a file that is refused leaves none of what it added,
     // and the shape map is dropped at its cap (a file refused after the walk adds to it too).
     trim_walk_caches(&state.rom, &state.dmap, &state.release, false, DMAP_CAP);
+    // Armed until the walk returns Ok: a refusal or a panic (caught upstream) trims on drop.
+    let mut trim = TrimUnlessAccepted {
+        rom: &state.rom,
+        dmap: &state.dmap,
+        release: &state.release,
+        armed: true,
+    };
     let walked = walk_on(state, t_state, plan, of, key, pin);
-    if walked.is_err() {
-        trim_walk_caches(&state.rom, &state.dmap, &state.release, true, DMAP_CAP);
-    }
+    trim.armed = walked.is_err();
     walked
+}
+
+/// Runs the refused trim of [`trim_walk_caches`] when dropped while `armed`: a walk that is
+/// refused or that unwinds leaves none of the cache entries it added.
+#[cfg(any(test, feature = "canon-tiers"))]
+struct TrimUnlessAccepted<'a> {
+    rom: &'a super::Rom,
+    dmap: &'a super::sched2::DMap,
+    release: &'a std::collections::HashSet<u128>,
+    armed: bool,
+}
+
+#[cfg(any(test, feature = "canon-tiers"))]
+impl Drop for TrimUnlessAccepted<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            trim_walk_caches(self.rom, self.dmap, self.release, true, DMAP_CAP);
+        }
+    }
 }
 
 /// The most shape map buckets a walk starts with: honest blocks level off at a few hundred.
@@ -1278,9 +1302,15 @@ fn trim_walk_caches(
     refused: bool,
     cap: usize,
 ) {
-    let mut dmap = dmap.lock().unwrap();
+    // A lock poisoned by a walk that panicked is taken anyway: both maps are caches, and this
+    // runs while that panic unwinds (a second panic here would abort).
+    let mut dmap = dmap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if refused {
-        rom.lock().unwrap().retain(|h, _| release.contains(h));
+        rom.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|h, _| release.contains(h));
         dmap.clear();
     } else if dmap.len() > cap {
         dmap.clear();
@@ -2935,6 +2965,49 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, [1, 2]);
         assert!(dmap.lock().unwrap().is_empty());
+
+        // A walk that panics holding the lock is trimmed as it unwinds; an accepted one is not.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _trim = TrimUnlessAccepted {
+                rom: &rom,
+                dmap: &dmap,
+                release: &release,
+                armed: true,
+            };
+            add(6);
+            let _held = rom.lock().unwrap();
+            panic!("a walk that panics");
+        }));
+        assert!(unwound.is_err());
+        let mut ids: Vec<u128> = rom
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2], "a panicking walk leaves no new rom entries");
+        assert!(
+            dmap.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        rom.clear_poison();
+        {
+            let mut trim = TrimUnlessAccepted {
+                rom: &rom,
+                dmap: &dmap,
+                release: &release,
+                armed: true,
+            };
+            add(7);
+            trim.armed = false;
+        }
+        assert_eq!(
+            rom.lock().unwrap().len(),
+            3,
+            "an accepted walk keeps its entries"
+        );
     }
 
     /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.
