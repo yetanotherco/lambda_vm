@@ -474,7 +474,7 @@ other four prove soundness and completeness:
   `q ≡ 1`). It is `mle_append` (`combine_holds`), and a false chunk claim
   survives for at most `ℓ/|K|` of the `s'` (`sound`).
 
-Seven more files put the pieces together:
+Eight more files put the pieces together:
 
 - `Ladder.lean`: the ladder's schedule, `ladder_steps` in Rust. Step `i`
   starts on layer `2i`; the active trees are those taller than `2i`, in the
@@ -522,6 +522,11 @@ Seven more files put the pieces together:
   if the witness does not satisfy `witness.Constraints` and
   `witness.Balanced`, the block is accepted with probability at most
   `((n·L + n) + m + Σ_g ε_g)/|K|`.
+- `Slots.lean`: a tree's leaf is a slot of a table (table, pair, chunk and
+  slot bits, row): `leafSlot` is injective onto the slots of the class'
+  trees, so interactions at distinct table slots, with `0/1` on the other
+  slots, are `Gkr.Placed` in the trees, whatever the bins' order
+  (`placed_pull`).
 - `EndToEnd.lean`: `witness_block_sound` with every group running
   `Group.lean`'s verifier, so `hgroup` and `hglobal` are theorems
   (`block_e2e`). Each group's prover also sees the other groups'
@@ -535,8 +540,9 @@ Seven more files put the pieces together:
   is accepted with at most the same probability plus `Σ_g rounds_g/|K|`,
   the fixed-column check (`FixedCheck`, `card_fixed_le`). What is left as
   hypotheses, when the fixed columns are the verifier's, is what the data
-  are: the prover's data are a Clean witness, its interactions at their
-  slots with `0/1` padding (`Gkr.Placed`, `Chunks.Padded`) and its rows
+  are: the prover's data are a Clean witness, each interaction at its own
+  slot of the tables with `0/1` on the others (`Slotted`, which gives the
+  trees' `Gkr.Placed` and `Chunks.Padded`, `Slots.lean`) and its rows
   covered by Rust's (`Covers`); the tables' degree; every tree fits in its
   bin's steps; the verifier publishes `out` (`Publishes`); and WHIR and
   Fiat-Shamir.

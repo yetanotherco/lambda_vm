@@ -1,7 +1,7 @@
 module
 
 public import LambdaVM.Verifier.BlockWitness
-public import LambdaVM.Verifier.Group
+public import LambdaVM.Verifier.Slots
 public import LambdaVM.Verifier.CommitWitness
 
 @[expose] public section
@@ -51,12 +51,14 @@ the ensemble's `Spec`, the block verifier accepts for at most that fraction plus
 
 What is left as hypotheses, besides WHIR and Fiat-Shamir, is what the data are. When the fixed
 columns are the verifier's, the sides the verifier reads are the interactions of a Clean
-witness at their slots, with `0 / 1` padding (`Gkr.Placed`, `Chunks.Padded`), and the Rust
-tables' rows cover it (`Covers`): that the prover's data are some Clean witness is a hypothesis,
-the gap `lean_diff` compares. Then the tables' degree, every tree reaching its leaves within its
-bin's steps, and the verifier publishing `out` (`Publishes`). A table with no interaction of a
-class keeps that class's rules with zero sides (`real = univ`), which Rust omits; both add
-nothing to the sumcheck.
+witness, each at its own slot of the tables, with `0 / 1` on the other slots (`Slotted`, from
+which `Slotted.lplaced`, `Slotted.gplaced` and `Slotted.padded` give `block_e2e`'s
+`Gkr.Placed` and `Chunks.Padded`, whatever the bins' order, `Slots.lean`), and the Rust tables'
+rows cover it (`Covers`): that the prover's data are some Clean witness is a hypothesis, the
+correspondence with the Rust code that `lean_diff` tests. Then the tables' degree, every tree
+reaching its leaves within its bin's steps, and the verifier publishing `out` (`Publishes`). A
+table with no interaction of a class keeps that class's rules with zero sides (`real = univ`),
+which Rust omits; both add nothing to the sumcheck.
 -/
 
 open LambdaVM.Verifier.Group LambdaVM.Verifier.BlockWitness
@@ -267,6 +269,149 @@ lemma length_le_leafCount (witness : EnsembleWitness ens)
   exact Nat.add_le_add (hnone.trans (Nat.add_le_add_left (Fintype.card_le_of_injective _ hg) _))
     (sum_le_sum fun g _ => Fintype.card_le_of_injective _ (hl g))
 
+/-! ## The slots -/
+
+section Slotted
+
+open Slots
+
+omit [Field K] [Algebra F K] [ComputableRingChar F] [Fintype G] [DecidableEq G] in
+lemma inTree_disjoint {k T : ℕ} {ly : Layout k T} {loc : ℕ → Bool} {s : Slot ly}
+    (h : InTree ly loc true s) (h' : InTree ly loc false s) : False := by
+  obtain ⟨j, -, hb, hl, -⟩ := h
+  obtain ⟨j', -, hb', hl', -⟩ := h'
+  obtain rfl : j = j' := Option.some.inj (hb.symm.trans hb')
+  rw [hl] at hl'
+  exact Bool.noConfusion hl'
+
+/-- A global tree leaf, as a slot of its group. -/
+def gleaf (σ : (x : GTree ly loc) × (Fin ((ly x.1).height (loc x.1) false x.2) → Bool)) :
+    (g : G) × Slot (ly g) :=
+  ⟨σ.1.1, leafSlot (ly σ.1.1) (loc σ.1.1) false ⟨σ.1.2, σ.2⟩⟩
+
+omit [Fintype G] [DecidableEq G] in
+lemma exists_gleaf (S : (g : G) × Slot (ly g)) (hS : InTree (ly S.1) (loc S.1) false S.2) :
+    ∃ σ, gleaf ly loc σ = S := by
+  obtain ⟨g, s⟩ := S
+  obtain ⟨⟨τ, y⟩, h⟩ := exists_leafSlot (ly g) (loc g) false s hS
+  exact ⟨⟨⟨g, τ⟩, y⟩, by rw [gleaf]; exact congrArg (Sigma.mk g) h⟩
+
+omit [Fintype G] [DecidableEq G] in
+lemma gleaf_injective : Function.Injective (gleaf ly loc) := by
+  rintro ⟨⟨g, τ⟩, y⟩ ⟨⟨g', τ'⟩, y'⟩ h
+  obtain ⟨rfl, h⟩ := Sigma.mk.inj_iff.1 h
+  have h' := leafSlot_injective (ly g) (loc g) false (eq_of_heq h)
+  obtain ⟨rfl, h'⟩ := Sigma.mk.inj_iff.1 h'
+  obtain rfl := eq_of_heq h'
+  rfl
+
+variable (busId : String → F) (witness : EnsembleWitness ens)
+  (cls : Fin witness.interactions.length → Option G) (mo : ℕ)
+
+/-- **Where the interactions sit, on the tables.** Each group's local interaction has its own
+slot in a local tree of the group (`lsl`), each table global interaction its own slot in a
+global tree of some group (`gsl`); the sides hold the interaction's fraction at its slot, with
+the class' challenges, and `0 / 1` at every other slot that is in a tree or in a chunk not built
+(`Slots.Padding`). Nothing here depends on the bins' order: `lplaced`, `gplaced` and `padded`
+derive what `block_e2e` asks of the trees. -/
+structure Slotted where
+  lsl : (g : G) → { k // cls k = some g } → Slot (ly g)
+  gsl : TableG witness cls mo → (g : G) × Slot (ly g)
+  lsl_inj : ∀ g, Function.Injective (lsl g)
+  gsl_inj : Function.Injective gsl
+  lsl_in : ∀ g k, InTree (ly g) (loc g) true (lsl g k)
+  gsl_in : ∀ k, InTree (ly (gsl k).1) (loc (gsl k).1) false (gsl k).2
+  lval : ∀ g αz αzg k, val (ly g) (num g αz αzg) (lsl g k) = classNum witness cls (some g) k ∧
+    val (ly g) (den g αz αzg) (lsl g k) =
+      αzg.2 - compress αzg.1 (classMsg busId witness cls (some g) k)
+  gval : ∀ αz (αzg : G → K × K) k,
+    val (ly (gsl k).1) (num (gsl k).1 αz (αzg (gsl k).1)) (gsl k).2 =
+        classNum witness cls none k.1 ∧
+      val (ly (gsl k).1) (den (gsl k).1 αz (αzg (gsl k).1)) (gsl k).2 =
+        αz.2 - compress αz.1 (classMsg busId witness cls none k.1)
+  pad : ∀ g αz αzg s, Padding (ly g) s → (∀ k, lsl g k ≠ s) → (∀ k, gsl k ≠ ⟨g, s⟩) →
+    val (ly g) (num g αz αzg) s = 0 ∧ val (ly g) (den g αz αzg) s = 1
+
+variable {ly loc num den busId witness cls mo} (sl : Slotted ly loc num den busId witness cls mo)
+
+/-- The tree leaf of each local interaction. -/
+noncomputable def Slotted.lslot (g : G) :
+    { k // cls k = some g } → (τ : (ly g).Trees (loc g) true) ×
+      (Fin ((ly g).height (loc g) true τ) → Bool) :=
+  pull (leafSlot (ly g) (loc g) true) (InTree (ly g) (loc g) true)
+    (exists_leafSlot (ly g) (loc g) true) (sl.lsl g) (sl.lsl_in g)
+
+/-- The tree leaf of each table global interaction. -/
+noncomputable def Slotted.gslot :
+    TableG witness cls mo →
+      (x : GTree ly loc) × (Fin ((ly x.1).height (loc x.1) false x.2) → Bool) :=
+  pull (gleaf ly loc) (fun S => InTree (ly S.1) (loc S.1) false S.2) (exists_gleaf ly loc) sl.gsl
+    sl.gsl_in
+
+omit [Fintype G] [DecidableEq G] in
+/-- The local trees hold the local interactions. -/
+lemma Slotted.lplaced (g : G) (αz : K × K) (β : K) (αzg : K × K) :
+    Gkr.Placed ((ly g).height (loc g) true)
+      (fun τ => (mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).leafP τ.1 τ.2)
+      (fun τ => (mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).leafQ τ.1 τ.2)
+      (classNum witness cls (some g))
+      (fun i => αzg.2 - compress αzg.1 (classMsg busId witness cls (some g) i)) (sl.lslot g) :=
+  placed_pull _ _ _ (leafSlot_injective (ly g) (loc g) true) (leafSlot_inTree (ly g) (loc g) true)
+    (val (ly g) (num g αz αzg)) (val (ly g) (den g αz αzg)) (fun _ => rfl) (fun _ => rfl) _ _
+    (sl.lsl g) (sl.lsl_inj g) (sl.lsl_in g) (fun k => (sl.lval g αz αzg k).1)
+    (fun k => (sl.lval g αz αzg k).2) fun s hs hk => by
+      refine sl.pad g αz αzg s ?_ hk fun k hk' => ?_
+      · obtain ⟨j, hj, hb, -, -⟩ := hs
+        exact Or.inr ⟨j, hj, hb⟩
+      · have h := sl.gsl_in k
+        rw [hk'] at h
+        exact inTree_disjoint hs h
+
+omit [Fintype G] [DecidableEq G] in
+/-- The global trees hold the table global interactions. -/
+lemma Slotted.gplaced (αz : K × K) (β : K) (αzg : G → K × K) :
+    Gkr.Placed (fun x : GTree ly loc => (ly x.1).height (loc x.1) false x.2)
+      (fun x => (mkSides (ly x.1) (consC ly comp rows x.1) (num x.1) (den x.1) αz β
+        (αzg x.1)).leafP x.2.1 x.2.2)
+      (fun x => (mkSides (ly x.1) (consC ly comp rows x.1) (num x.1) (den x.1) αz β
+        (αzg x.1)).leafQ x.2.1 x.2.2)
+      (fun i => classNum witness cls none i.1)
+      (fun i => αz.2 - compress αz.1 (classMsg busId witness cls none i.1)) sl.gslot :=
+  placed_pull _ _ _ (gleaf_injective ly loc)
+    (fun σ => leafSlot_inTree (ly σ.1.1) (loc σ.1.1) false ⟨σ.1.2, σ.2⟩)
+    (fun S => val (ly S.1) (num S.1 αz (αzg S.1)) S.2)
+    (fun S => val (ly S.1) (den S.1 αz (αzg S.1)) S.2) (fun _ => rfl) (fun _ => rfl) _ _ sl.gsl
+    sl.gsl_inj sl.gsl_in (fun k => (sl.gval αz αzg k).1) (fun k => (sl.gval αz αzg k).2)
+    fun S hS hk => by
+      obtain ⟨g, s⟩ := S
+      refine sl.pad g αz (αzg g) s ?_ (fun k hk' => ?_) hk
+      · obtain ⟨j, hj, hb, -, -⟩ := hS
+        exact Or.inr ⟨j, hj, hb⟩
+      · have h := sl.lsl_in g k
+        rw [hk'] at h
+        exact inTree_disjoint h hS
+
+omit [Fintype G] [DecidableEq G] in
+include sl in
+/-- The chunks not built are padding. -/
+lemma Slotted.padded (g : G) (αz : K × K) (β : K) (αzg : K × K) (t : Fin (T g)) (i : Fin (k g)) :
+    Chunks.Padded ((ly g).real t i)
+      ((mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).numL t i)
+      ((mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).denL t i) := by
+  intro jj hjj y
+  have hc := chunkOf_slotOf (ly g) ⟨t, i, jj⟩ y
+  refine sl.pad g αz αzg _ (Or.inl (by rw [hc]; exact hjj)) (fun k hk => ?_) fun k hk => ?_
+  · obtain ⟨-, -, -, -, h⟩ := sl.lsl_in g k
+    rw [hk, hc] at h
+    exact hjj h
+  · have h := sl.gsl_in k
+    rw [hk] at h
+    obtain ⟨-, -, -, -, h⟩ := h
+    rw [hc] at h
+    exact hjj h
+
+end Slotted
+
 /-! ## The fixed columns -/
 
 section Fixed
@@ -451,15 +596,16 @@ theorem not_valid_of_not_spec {N : ℕ}
     witness, rfl, rfl, hc, (balanced_upTo_iff witness N).2 hb⟩)
 
 open scoped Classical in
-/-- **The block verifier, up to the ensemble's spec.** `block_e2e` with the fixed-column check,
+/-- **The block verifier, against the ensemble's spec.** `block_e2e` with the fixed-column check,
 for an ensemble that is sound in Clean's sense for counted pulls (`logUpUpTo N`, every ensemble
 since counted pulls) and trees with fewer than `p / N` leaves (`leafCount`; for Goldilocks,
 `goldilocks_leafCount`). The groups' tables have fixed columns `committed`, which the prover
-commits, and the verifier has its own, `own`; what `block_e2e` assumes of the data (the rows
-cover the witness, the sides are the witness's interactions) is assumed only when they are the
-same. If the public input fails the ensemble's `Spec` (and its heights meet `Assumptions`), the
-block verifier, the fixed-column check included (`FixedCheck`), accepts for at most the fraction
-of `block_e2e` plus `Σ_g rounds_g / |K|` of its challenges (`card_fixed_le`). -/
+commits, and the verifier has its own, `own`; what is assumed of the data (the rows cover the
+witness, `Covers`; the interactions sit at their slots of the tables, `Slotted`, which gives
+`block_e2e`'s trees and padding) is assumed only when they are the same. If the public input
+fails the ensemble's `Spec` (and its heights meet `Assumptions`), the block verifier, the
+fixed-column check included (`FixedCheck`), accepts for at most the fraction of `block_e2e` plus
+`Σ_g rounds_g / |K|` of its challenges (`card_fixed_le`). -/
 theorem spec_e2e [Fintype K] [DecidableEq K] (busId : String → F)
     (hbus : DistinctBusIds busId ens.channels) (L : ℕ) (hL : ∀ c ∈ ens.channels, c.arity + 1 ≤ L)
     (witness : EnsembleWitness ens) (cls : Fin witness.interactions.length → Option G)
@@ -474,30 +620,11 @@ theorem spec_e2e [Fintype K] [DecidableEq K] (busId : String → F)
     (hsteps : ∀ g j (x : { x : (t : Fin (T g)) × (i : Fin (k g)) × (Fin ((ly g).cut t i) → Bool) //
       (ly g).bin x.1 x.2.1 = some j ∧ x.2.2 ∈ (ly g).real x.1 x.2.1 }),
       (ly g).b' x.1.1 x.1.2.1 + (ly g).n x.1.1 ≤ 2 * (ly g).L j)
-    (hpad : ∀ g αz β αzg t i, Chunks.Padded ((ly g).real t i)
-      ((mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).numL t i)
-      ((mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).denL t i))
     (Lc : G → ℕ) (hcut : ∀ g t i, (ly g).cut t i ≤ Lc g)
-    (lslot : (g : G) → { k // cls k = some g } →
-      (τ : (ly g).Trees (loc g) true) × (Fin ((ly g).height (loc g) true τ) → Bool))
-    (hlplaced : committed = own → ∀ g αz β αzg, Gkr.Placed ((ly g).height (loc g) true)
-      (fun τ => (mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).leafP τ.1 τ.2)
-      (fun τ => (mkSides (ly g) (consC ly comp rows g) (num g) (den g) αz β αzg).leafQ τ.1 τ.2)
-      (classNum witness cls (some g))
-      (fun i => αzg.2 - compress αzg.1 (classMsg busId witness cls (some g) i)) (lslot g))
     {ch : RawChannel F} {h : ch.arity = 2} (hbusC : busId ch.name = 21) {s mo : ℕ}
     {out : Fin mo → F} (hpub : CommitWitness.Publishes witness ch h s out)
     (hcls : ∀ k : Fin witness.interactions.length, k.1 < mo → cls k = none)
-    (gslot : TableG witness cls mo →
-      (x : GTree ly loc) × (Fin ((ly x.1).height (loc x.1) false x.2) → Bool))
-    (hgplaced : committed = own → ∀ αz β (αzg : G → K × K), Gkr.Placed
-      (fun x : GTree ly loc => (ly x.1).height (loc x.1) false x.2)
-      (fun x => (mkSides (ly x.1) (consC ly comp rows x.1) (num x.1) (den x.1) αz β
-        (αzg x.1)).leafP x.2.1 x.2.2)
-      (fun x => (mkSides (ly x.1) (consC ly comp rows x.1) (num x.1) (den x.1) αz β
-        (αzg x.1)).leafQ x.2.1 x.2.2)
-      (fun i => classNum witness cls none i.1)
-      (fun i => αz.2 - compress αz.1 (classMsg busId witness cls none i.1)) gslot)
+    (hslots : committed = own → Slotted ly loc num den busId witness cls mo)
     {N : ℕ} {Assumptions : PublicIO F → List ℕ → Prop} {Spec : PublicIO F → Prop}
     (hsound : ens.Soundness (Balance.logUpUpTo N) Assumptions Spec) (hN : 1 ≤ N)
     (hp : leafCount ly loc mo * N < ringChar F)
@@ -514,13 +641,16 @@ theorem spec_e2e [Fintype K] [DecidableEq K] (busId : String → F)
           ∑ g, (ly g).rounds) *
         (Fintype.card (K × K) * (Fintype.card K * Fintype.card ((g : G) → Omega (ly g) K))) := by
   by_cases hco : committed = own
-  · -- the right fixed columns: `block_e2e`
+  · -- the right fixed columns: `block_e2e`, with the trees' leaves from the slots
+    let sl := hslots hco
     refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun c hc => ⟨hc.1, hc.2.1⟩))
       (le_trans (block_e2e ly loc comp rows num den pr busId hbus L hL witness cls hlookups
-        (hcover hco) m hm d hn hdeg hsteps hpad Lc hcut lslot (hlplaced hco) hbusC hpub hcls gslot
-        (hgplaced hco) (not_valid_of_not_spec hsound hN witness (lt_of_le_of_lt
-          (Nat.mul_le_mul_right N (length_le_leafCount ly loc witness cls mo gslot
-            (hgplaced hco 0 0 fun _ => 0).inj lslot fun g => (hlplaced hco g 0 0 0).inj)) hp)
+        (hcover hco) m hm d hn hdeg hsteps (sl.padded comp rows) Lc hcut sl.lslot
+        (sl.lplaced comp rows) hbusC hpub hcls sl.gslot (sl.gplaced comp rows)
+        (not_valid_of_not_spec hsound hN witness (lt_of_le_of_lt
+          (Nat.mul_le_mul_right N (length_le_leafCount ly loc witness cls mo sl.gslot
+            (sl.gplaced comp rows 0 0 fun _ => 0).inj sl.lslot
+            fun g => (sl.lplaced comp rows g 0 0 0).inj)) hp)
           hassm hspec)) (Nat.mul_le_mul_right _ (Nat.le_add_right _ _)))
   · -- wrong fixed columns: the fixed-column check
     exact le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun c hc => hc.2.2))

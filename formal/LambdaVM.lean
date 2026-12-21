@@ -43,4 +43,5 @@ public import LambdaVM.Verifier.Chips
 public import LambdaVM.Verifier.BlockWitness
 public import LambdaVM.Verifier.Ladder
 public import LambdaVM.Verifier.Group
+public import LambdaVM.Verifier.Slots
 public import LambdaVM.Verifier.EndToEnd

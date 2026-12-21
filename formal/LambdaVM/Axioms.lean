@@ -124,6 +124,12 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Verifier.Group.outs_true
 #print axioms LambdaVM.Verifier.Group.group_sound
 #print axioms LambdaVM.Verifier.EndToEnd.global_passes
+#print axioms LambdaVM.Verifier.Slots.placed_pull
+#print axioms LambdaVM.Verifier.Slots.leafSlot_injective
+#print axioms LambdaVM.Verifier.Slots.exists_leafSlot
+#print axioms LambdaVM.Verifier.EndToEnd.Slotted.lplaced
+#print axioms LambdaVM.Verifier.EndToEnd.Slotted.gplaced
+#print axioms LambdaVM.Verifier.EndToEnd.Slotted.padded
 #print axioms LambdaVM.Verifier.EndToEnd.card_fixed_le
 #print axioms LambdaVM.Verifier.EndToEnd.length_le_leafCount
 #print axioms LambdaVM.Verifier.EndToEnd.block_e2e
