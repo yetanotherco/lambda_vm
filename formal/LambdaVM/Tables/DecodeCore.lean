@@ -26,15 +26,9 @@ the same element. Without that, CPU's unpacking constraints would pin nothing.
 
 ## Which spec this is
 
-`spec/src/decode.toml` is **identical** in all three revisions in play --
-`origin/main`, `origin/spec/main` and `zf/spec-update@402ad9389` (PR #1049) -- so the field
-layout here follows the `.rs`, with nothing to choose between. The PR does rewrite
-`cpu.toml` (125 lines added, 86 removed) and `cpu32.toml` (73 and 41), which is where this
-value is consumed;
-whoever models those chips has to read the PR's versions, not `main`'s.
-
-The bit layout is `packed_decode_shrunk` (`types.rs`), not the prose list in
-`decode.toml`, which stops at bit 57 and does not name the `alu_flags` interior.
+The bit layout is `packed_decode_shrunk` (`types.rs`), and the list in `spec/src/decode.toml`
+gives the same positions; it only does not name the interior of `alu_flags`. Which spec
+revisions are in play, and which consumers they change, is in `Decode.lean`.
 -/
 
 namespace LambdaVM.DecodeCore
@@ -44,15 +38,9 @@ namespace LambdaVM.DecodeCore
 The ten flags are one bit each, the six byte fields eight bits each: `10 + 6·8 = 58` bits in
 all, which is why the value fits a Goldilocks element with room to spare. -/
 
-/-- Bit position of each one-bit flag, in `pack`'s order. -/
-def flagPos : ℕ → ℕ := fun i => i
-
 /-- Bit position of each byte field: `rs1`, `rs2`, `rd`, `half_instruction_length`,
 `alu_flags`, `mem_flags`. -/
 def bytePos (i : ℕ) : ℕ := 10 + 8 * i
-
-theorem bytePos_lt (i : ℕ) (h : i < 6) : bytePos i < 58 := by
-  simp only [bytePos]; omega
 
 /-- A decoded instruction as DECODE commits it: ten flags and six bytes. The names are
 `ShrunkDecode`'s, in `pack`'s order. -/
@@ -131,53 +119,52 @@ value determines the sixteen fields CPU reads out of it. Each proof is the same 
 field sits in a window of the base-2 expansion that nothing else reaches -- so `omega` settles
 them once the bounds are in hand. -/
 
+/-- The sixteen bounds of `WellFormed`, at each index, in one conjunction `omega` can use. -/
+theorem Fields.WellFormed.bounds {f : Fields} (h : f.WellFormed) :
+    f.flag 0 < 2 ∧ f.flag 1 < 2 ∧ f.flag 2 < 2 ∧ f.flag 3 < 2 ∧ f.flag 4 < 2 ∧
+    f.flag 5 < 2 ∧ f.flag 6 < 2 ∧ f.flag 7 < 2 ∧ f.flag 8 < 2 ∧ f.flag 9 < 2 ∧
+    f.byte 0 < 2 ^ 8 ∧ f.byte 1 < 2 ^ 8 ∧ f.byte 2 < 2 ^ 8 ∧ f.byte 3 < 2 ^ 8 ∧
+    f.byte 4 < 2 ^ 8 ∧ f.byte 5 < 2 ^ 8 :=
+  ⟨h.flagBit 0 (by norm_num), h.flagBit 1 (by norm_num), h.flagBit 2 (by norm_num),
+    h.flagBit 3 (by norm_num), h.flagBit 4 (by norm_num), h.flagBit 5 (by norm_num),
+    h.flagBit 6 (by norm_num), h.flagBit 7 (by norm_num), h.flagBit 8 (by norm_num),
+    h.flagBit 9 (by norm_num), h.byteLt 0 (by norm_num), h.byteLt 1 (by norm_num),
+    h.byteLt 2 (by norm_num), h.byteLt 3 (by norm_num), h.byteLt 4 (by norm_num),
+    h.byteLt 5 (by norm_num)⟩
+
 theorem pack_lt {f : Fields} (h : f.WellFormed) : pack f < 2 ^ 58 := by
-  have b0 := h.byteLt 0 (by norm_num); have b1 := h.byteLt 1 (by norm_num)
-  have b2 := h.byteLt 2 (by norm_num); have b3 := h.byteLt 3 (by norm_num)
-  have b4 := h.byteLt 4 (by norm_num); have b5 := h.byteLt 5 (by norm_num)
-  have f0 := h.flagBit 0 (by norm_num); have f1 := h.flagBit 1 (by norm_num)
-  have f2 := h.flagBit 2 (by norm_num); have f3 := h.flagBit 3 (by norm_num)
-  have f4 := h.flagBit 4 (by norm_num); have f5 := h.flagBit 5 (by norm_num)
-  have f6 := h.flagBit 6 (by norm_num); have f7 := h.flagBit 7 (by norm_num)
-  have f8 := h.flagBit 8 (by norm_num); have f9 := h.flagBit 9 (by norm_num)
+  have := h.bounds
   simp only [pack]
   omega
 
 theorem unpackFlag_pack {f : Fields} (h : f.WellFormed) :
     ∀ i < 10, unpackFlag (pack f) i = f.flag i := by
-  have b0 := h.byteLt 0 (by norm_num); have b1 := h.byteLt 1 (by norm_num)
-  have b2 := h.byteLt 2 (by norm_num); have b3 := h.byteLt 3 (by norm_num)
-  have b4 := h.byteLt 4 (by norm_num); have b5 := h.byteLt 5 (by norm_num)
-  have f0 := h.flagBit 0 (by norm_num); have f1 := h.flagBit 1 (by norm_num)
-  have f2 := h.flagBit 2 (by norm_num); have f3 := h.flagBit 3 (by norm_num)
-  have f4 := h.flagBit 4 (by norm_num); have f5 := h.flagBit 5 (by norm_num)
-  have f6 := h.flagBit 6 (by norm_num); have f7 := h.flagBit 7 (by norm_num)
-  have f8 := h.flagBit 8 (by norm_num); have f9 := h.flagBit 9 (by norm_num)
+  have := h.bounds
   intro i hi
   simp only [unpackFlag, pack]
   interval_cases i <;> norm_num <;> omega
 
 theorem unpackByte_pack {f : Fields} (h : f.WellFormed) :
     ∀ i < 6, unpackByte (pack f) i = f.byte i := by
-  have b0 := h.byteLt 0 (by norm_num); have b1 := h.byteLt 1 (by norm_num)
-  have b2 := h.byteLt 2 (by norm_num); have b3 := h.byteLt 3 (by norm_num)
-  have b4 := h.byteLt 4 (by norm_num); have b5 := h.byteLt 5 (by norm_num)
-  have f0 := h.flagBit 0 (by norm_num); have f1 := h.flagBit 1 (by norm_num)
-  have f2 := h.flagBit 2 (by norm_num); have f3 := h.flagBit 3 (by norm_num)
-  have f4 := h.flagBit 4 (by norm_num); have f5 := h.flagBit 5 (by norm_num)
-  have f6 := h.flagBit 6 (by norm_num); have f7 := h.flagBit 7 (by norm_num)
-  have f8 := h.flagBit 8 (by norm_num); have f9 := h.flagBit 9 (by norm_num)
+  have := h.bounds
   intro i hi
   simp only [unpackByte, bytePos, pack]
   interval_cases i <;> norm_num <;> omega
 
 /-- **The packing is unambiguous.** Two well-formed field sets that pack to the same element
-agree on all sixteen fields. This is what lets CPU's unpacking constraints pin anything: the
+are the same field set. This is what lets CPU's unpacking constraints pin anything: the
 `packed_decode` it pulls out of DECODE names one instruction and no other. -/
 theorem pack_inj {f g : Fields} (hf : f.WellFormed) (hg : g.WellFormed) (h : pack f = pack g) :
-    (∀ i < 10, f.flag i = g.flag i) ∧ (∀ i < 6, f.byte i = g.byte i) := by
-  refine ⟨fun i hi => ?_, fun i hi => ?_⟩
-  · rw [← unpackFlag_pack hf i hi, ← unpackFlag_pack hg i hi, h]
-  · rw [← unpackByte_pack hf i hi, ← unpackByte_pack hg i hi, h]
+    f = g := by
+  have hF : ∀ i < 10, f.flag i = g.flag i := fun i hi => by
+    rw [← unpackFlag_pack hf i hi, ← unpackFlag_pack hg i hi, h]
+  have hB : ∀ i < 6, f.byte i = g.byte i := fun i hi => by
+    rw [← unpackByte_pack hf i hi, ← unpackByte_pack hg i hi, h]
+  cases f; cases g
+  simp only [Fields.mk.injEq]
+  exact ⟨hF 0 (by norm_num), hF 1 (by norm_num), hF 2 (by norm_num), hF 3 (by norm_num),
+    hF 4 (by norm_num), hF 5 (by norm_num), hF 6 (by norm_num), hF 7 (by norm_num),
+    hF 8 (by norm_num), hF 9 (by norm_num), hB 0 (by norm_num), hB 1 (by norm_num),
+    hB 2 (by norm_num), hB 3 (by norm_num), hB 4 (by norm_num), hB 5 (by norm_num)⟩
 
 end LambdaVM.DecodeCore
