@@ -1861,9 +1861,11 @@ pub(super) fn verify_range_compression_using(
 /// before anything of it is read, as the release builder refuses to make one.
 fn refuse_two_cards_at_160() -> Result<(), String> {
     if cfg!(all(feature = "blake2b-320", feature = "designb-v3")) {
-        return Err("a two-card (range) file: design B's 160-bit build verifies one-card files \
+        return Err(
+            "a two-card (range) file: design B's 160-bit build verifies one-card files \
                     alone (two cards are not ported to the 160-bit suite): refused"
-            .into());
+                .into(),
+        );
     }
     Ok(())
 }

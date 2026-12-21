@@ -23,8 +23,8 @@ use std::sync::{Arc, OnceLock};
 use rayon::prelude::*;
 
 use super::super::pieces::{LevelFrame, fixed_sums};
-use super::super::wlfm::{ProgramRows, TableRows, TableSource, WlfmArtifacts};
 use super::super::verifier_key::KeyDigest;
+use super::super::wlfm::{ProgramRows, TableRows, TableSource, WlfmArtifacts};
 use super::{Body, Entry, NONE, NUM_CHIPS, Page, RomMap, compiler};
 use crate::tables::types::{FE, FEE};
 

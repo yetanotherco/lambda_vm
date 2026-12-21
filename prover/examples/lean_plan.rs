@@ -48,7 +48,12 @@ fn rompin(args: &[String]) {
     )
     .expect("a verifier key");
     let rom = std::fs::read(&args[3]).expect("the ROM file reads");
-    pinned("ROMPIN rom", &args[4], vk.with_designb_rom(key_digest(&rom)), &rom);
+    pinned(
+        "ROMPIN rom",
+        &args[4],
+        vk.with_designb_rom(key_digest(&rom)),
+        &rom,
+    );
 }
 
 /// Writes the pinned key `vk` to `out` and prints `what`, the pin (the key suite's digest of

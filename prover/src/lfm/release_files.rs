@@ -364,7 +364,10 @@ impl ReleaseFiles {
         }
         let mut out = Self::default();
         for (slot, e) in out.0.iter_mut().zip(bytes.chunks_exact(ENTRY)) {
-            *slot = match (e[0], KeyDigest::try_from(&e[1..]).expect("a digest's bytes")) {
+            *slot = match (
+                e[0],
+                KeyDigest::try_from(&e[1..]).expect("a digest's bytes"),
+            ) {
                 (0, digest) if digest == [0; KEY_DIGEST_BYTES] => None,
                 (1, digest) => Some(digest),
                 _ => return Err("a release file list with a malformed entry".into()),

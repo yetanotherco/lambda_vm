@@ -431,10 +431,12 @@ impl VerifierKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(bytes);
         let magic = reader.take(MAGIC.len())?;
-        let legacy = [MAGIC_V1, MAGIC, MAGIC_V3, MAGIC_V4, MAGIC_V5, MAGIC_V6, MAGIC_V7]
-            .iter()
-            .position(|m| magic == *m)
-            .map(|at| at + 1);
+        let legacy = [
+            MAGIC_V1, MAGIC, MAGIC_V3, MAGIC_V4, MAGIC_V5, MAGIC_V6, MAGIC_V7,
+        ]
+        .iter()
+        .position(|m| magic == *m)
+        .map(|at| at + 1);
         // `flagged`: the flags byte's version (4 to 8); 0: none.
         let (indexed, pinned, flagged) = match legacy {
             Some(version) if THIS_SUITE != SUITE_128 => {
@@ -1063,7 +1065,11 @@ mod tests {
     fn a_128_verifier_refuses_a_version_8_key_by_its_suite() {
         let body = sample_key().to_bytes();
         for (suite, width, words) in [
-            (SUITE_160, 40u8, "the 160-bit suite (40-byte BLAKE2b-320 digests)"),
+            (
+                SUITE_160,
+                40u8,
+                "the 160-bit suite (40-byte BLAKE2b-320 digests)",
+            ),
             (SUITE_160, 32, "the 160-bit suite"),
             (SUITE_128, 32, "versions 1 to 7"),
             (0x07, 32, "an unknown suite 0x07"),
@@ -1142,9 +1148,7 @@ mod tests {
         );
         assert_eq!(back.to_bytes(), p);
         // One pin alone: its bit, its digest after the flags byte.
-        let kc = sample_key()
-            .with_designb_kc_bundle([0x55; 40])
-            .to_bytes();
+        let kc = sample_key().with_designb_kc_bundle([0x55; 40]).to_bytes();
         assert_eq!(kc[FLAGS_160], 16);
         assert_eq!(&kc[FLAGS_160 + 1..FLAGS_160 + 41], &[0x55; 40]);
         // An unknown flags bit is refused.
@@ -1156,7 +1160,12 @@ mod tests {
         // The ELF check holds the key's ELF digest to the BLAKE2b-320 of the ELF given.
         let elf_key = VerifierKey::new(b"some ELF");
         elf_key.check(b"some ELF").expect("its own ELF");
-        assert!(elf_key.check(b"another ELF").unwrap_err().contains("ELF digest"));
+        assert!(
+            elf_key
+                .check(b"another ELF")
+                .unwrap_err()
+                .contains("ELF digest")
+        );
     }
 
     /// A 160-bit verifier refuses by name, at read and so before any pin is compared: a 128-bit
@@ -1212,7 +1221,10 @@ mod tests {
             let at = FLAGS_160 + 1 + 40 * i;
             let mut k = p.clone();
             k.drain(at + 16..at + 24);
-            assert!(VerifierKey::from_bytes(&k).is_err(), "pin {i} cut to 32 bytes");
+            assert!(
+                VerifierKey::from_bytes(&k).is_err(),
+                "pin {i} cut to 32 bytes"
+            );
         }
         // Every header digest and pin 32 bytes wide (a 128-bit key's widths) under the 160 header.
         let narrow = |width: u8| {
@@ -1381,7 +1393,9 @@ mod tests {
                 let stacks = canonical_stacks(elf, b"pinned tag", &config).expect("fixture stacks");
                 let pairs: Vec<_> = stacks
                     .iter()
-                    .map(|(inputs, digest, _)| format!("{} -> {}", key_hex(inputs), key_hex(digest)))
+                    .map(|(inputs, digest, _)| {
+                        format!("{} -> {}", key_hex(inputs), key_hex(digest))
+                    })
                     .collect();
                 format!("{name}: {}", pairs.join(", "))
             })
@@ -1435,9 +1449,7 @@ mod tests {
         let mut checked = 0;
         for key in &keys {
             for (inputs, stack) in &key.inputs {
-                let found = both
-                    .roots_by_inputs(inputs)
-                    .expect("an indexed stack");
+                let found = both.roots_by_inputs(inputs).expect("an indexed stack");
                 assert_eq!(found, key.entries[stack].as_slice());
                 checked += 1;
             }
@@ -1446,10 +1458,7 @@ mod tests {
         let first = keys[0].entries.values().next().unwrap();
         let second = keys[1].entries.values().next().unwrap();
         assert_ne!(first, second, "the two fixtures share roots");
-        assert!(
-            both.roots_by_inputs(&[7; KEY_DIGEST_BYTES])
-                .is_none()
-        );
+        assert!(both.roots_by_inputs(&[7; KEY_DIGEST_BYTES]).is_none());
     }
 
     /// N1 (D-ROUTE2-FIXED-ADMISSION section 3, the key miss): a key built from the ELF ALONE
