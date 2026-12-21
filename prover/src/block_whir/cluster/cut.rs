@@ -968,7 +968,6 @@ pub(crate) fn rule_cuts(
             window,
             rule,
             t.elapsed().as_secs_f64(),
-            1,
         )),
         Err(CountEnd::Refused(refused)) => {
             even_cuts(program, input, window, workers, &refused, stop)

@@ -5089,7 +5089,6 @@ fn prove_ranges_with(
                 opts,
                 format,
                 true,
-                false,
             )?;
             if !plan
                 .owners

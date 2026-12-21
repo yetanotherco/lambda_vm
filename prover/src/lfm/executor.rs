@@ -1422,9 +1422,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         lean_tap: bool,
         bucketed: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(
-            program, pieces, lean_tap, bucketed, false, false, None, false,
-        )
+        Self::pieced_with(program, pieces, lean_tap, bucketed, false, false, None)
     }
 
     /// Optionally build the level schedule alongside the arena dependency pass. The fast setup must
@@ -1436,9 +1434,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         bucketed: bool,
         setup_fast: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(
-            program, pieces, lean_tap, bucketed, setup_fast, false, None, false,
-        )
+        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, false, None)
     }
 
     /// Optionally execute a wave in program order instead of by hash levels. In both cases a wave
@@ -1451,9 +1447,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         setup_fast: bool,
         in_order: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(
-            program, pieces, lean_tap, bucketed, setup_fast, in_order, None, false,
-        )
+        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, in_order, None)
     }
 
     /// [`Self::new_pieced_in_order`] with its setup (the need pass and the schedule) already made

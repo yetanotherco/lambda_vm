@@ -14,12 +14,13 @@
 //! per instance), so the field value of each word is the integer one, as the flat evaluator's.
 
 #[cfg(test)]
+use super::super::piece_sums;
+#[cfg(test)]
 use super::super::verify::Facts;
 use super::super::verify::{Prog, covers, prog};
-use super::super::{
-    Item, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip, piece_sums,
-};
+use super::super::{Item, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip};
 use super::*;
+#[cfg(test)]
 use crate::lfm::builder::WordMap;
 use crate::lfm::designb_host::RomMap;
 use crate::lfm::designb_host::verify::FactsMap;
