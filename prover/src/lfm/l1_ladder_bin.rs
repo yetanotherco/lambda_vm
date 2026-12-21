@@ -34,11 +34,9 @@
     clippy::type_complexity,
     reason = "route-2 PoC: tuple shapes kept as written"
 )]
-#![cfg_attr(not(test), allow(unused_imports))]
 use super::builder::{Bit, Ext, Felt, LfmBuilder};
 use super::l1_counts::mux_squeezed_state;
 use super::l1_sponge::TwoCaseMutation;
-#[cfg(test)]
 use super::whir_poly::emit_sumcheck_round_3_or_5;
 use super::whir_poly::{MixedRoundMutation, emit_eq_eval};
 use super::whir_transcript::WhirTranscript;
@@ -49,7 +47,6 @@ use crate::tables::types::{FE, FEE};
 /// the live ones in the native order (tree by tree, a tree's first if it is active, its second if
 /// it descends two layers), then zeros.
 #[derive(Clone, Debug)]
-#[cfg(test)]
 pub(crate) struct BinSlotWires {
     pub rounds: Vec<[Ext; 5]>,
     pub stream: Vec<[Ext; 4]>,
@@ -57,7 +54,6 @@ pub(crate) struct BinSlotWires {
 
 /// A tree's input claim: its point zero-padded to `2K`, and `p`, `q`.
 #[derive(Clone, Debug)]
-#[cfg(test)]
 pub(crate) struct BinLeaf {
     pub point: Vec<Ext>,
     pub p: Ext,
@@ -66,7 +62,6 @@ pub(crate) struct BinLeaf {
 
 /// A test-only deviation (see `l1_sponge::Mutation`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum BinMutation {
     Honest,
     /// Weights by tree index instead of rank among active trees.
@@ -121,7 +116,6 @@ impl BinMutation {
     }
 }
 
-#[cfg(test)]
 thread_local! {
     /// B7 price: rows by chip per section of [`emit_tuple_bin`] (test builds only).
     pub(crate) static BIN_SECTIONS: core::cell::RefCell<
@@ -131,7 +125,6 @@ thread_local! {
 
 /// Charge the instructions `from..` to `section` (test builds only).
 #[allow(unused_variables)]
-#[cfg(test)]
 fn charge(b: &LfmBuilder, from: &mut usize, section: &'static str) {
     #[cfg(test)]
     BIN_SECTIONS.with(|m| {
@@ -146,7 +139,6 @@ fn charge(b: &LfmBuilder, from: &mut usize, section: &'static str) {
 }
 
 /// `(p_lo q_hi + p_hi q_lo, q_lo q_hi)`.
-#[cfg(test)]
 fn fraction(b: &mut LfmBuilder, h: [Ext; 4]) -> (Ext, Ext) {
     let [p_lo, p_hi, q_lo, q_hi] = h;
     let cross = b.emul(p_lo, q_hi);
@@ -156,13 +148,11 @@ fn fraction(b: &mut LfmBuilder, h: [Ext; 4]) -> (Ext, Ext) {
 }
 
 /// `lo + c·(hi − lo)`.
-#[cfg(test)]
 fn line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
     let spread = b.esub(hi, lo);
     b.emul_add(c, spread, lo)
 }
 
-#[cfg(test)]
 fn pick(b: &mut LfmBuilder, bit: Felt, if0: Ext, if1: Ext) -> Ext {
     b.select(Bit(bit.addr()), if0.as_cell(), if1.as_cell())
         .0
@@ -170,7 +160,6 @@ fn pick(b: &mut LfmBuilder, bit: Felt, if0: Ext, if1: Ext) -> Ext {
 }
 
 /// `1 − Π (1 − x_i)` over booleans: whether any is one.
-#[cfg(test)]
 fn any(b: &mut LfmBuilder, xs: &[Felt]) -> Felt {
     let one = b.felt_const(FE::one());
     let mut none = one;
@@ -185,7 +174,6 @@ fn any(b: &mut LfmBuilder, xs: &[Felt]) -> Felt {
 /// and non-increasing by the caller, `2K` cells a tree), the trees' outputs already absorbed by
 /// the caller, `slots` the `K` step slots' wires. Leaves the transcript post-squeeze at the last
 /// live slot's `c₂`; returns each tree's input claim.
-#[cfg(test)]
 pub(crate) fn emit_tuple_bin(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -201,7 +189,6 @@ pub(crate) fn emit_tuple_bin(
 /// [`emit_tuple_bin`] for a bin that may be dead (a routed stream's bin past its last, B4b):
 /// slot 0 is live iff `bin_live` (a descriptor bit). A dead bin's routine runs on junk and its
 /// result is discarded by the caller (its transcript state muxed back).
-#[cfg(test)]
 pub(crate) fn emit_tuple_bin_gated(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -471,7 +458,6 @@ pub(crate) fn emit_tuple_bin_gated(
 /// rows (one a value: the unary cells, `2k` rounds of five values a slot, a stream of two half
 /// tuples a tree a slot). Native work is not counted: the outputs' absorbs and the hash under the
 /// first draw (`μ` of slot 0, measured on the same setup and one plain draw, then subtracted).
-#[cfg(test)]
 pub(crate) fn tuple_bin_rows(
     trees: usize,
     cap: usize,
@@ -548,7 +534,6 @@ pub(crate) fn tuple_bin_rows(
 /// F/W/P as the route-2 level 1 runs them), measured as [`tuple_bin_rows`] measures a tuple bin:
 /// the outputs' absorbs and the first draw's hash (native work) subtracted. Returns the rows and the
 /// compact wires (each step's `parent · degree` round values and four a half).
-#[cfg(test)]
 pub(crate) fn straight_bin_rows(
     heights: &[usize],
     cap: Option<usize>,

@@ -6,9 +6,9 @@
 //!
 //! One core, two front ends (design 1.5):
 //! - front end F ([`Desc::of_frame`]): every input read from the statement's own frame and AIRs
-//!   (each table's template from its own layout). Governance (`whir_block::r2_leaf_governs`) calls
+//!   (each table's template from its own layout). Governance (`whir_block::r2_governs_in`) calls
 //!   the core through it, so the default verifier and the prover derive rules 3-5 here.
-//! - front end K ([`Desc::of_frame_keyed`] today; the fixed-key verifier's ELF frame later): the
+//! - front end K ([`Desc::of_statement_keyed`]: the lean plan's keyed descriptor): the
 //!   templates from a per-ELF key ([`KindKey`], one template per record kind).
 //!
 //! D10's instance check is NOT here: it sits beside rule 8 (it compares AIRs).

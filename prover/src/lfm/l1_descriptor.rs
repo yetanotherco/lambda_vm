@@ -3,7 +3,7 @@
 //! A level-1 program shared by every statement of one tuple cannot take a statement's slots as
 //! program constants. It takes them as prover-supplied cells, and this module binds those cells:
 //!
-//! - **Host.** The verifier admits the statement, governance (`whir_block::r2_leaf_governs`,
+//! - **Host.** The verifier admits the statement, governance (`whir_block::r2_governs_in`,
 //!   D14) runs route 2's statement rules, the verifier derives its slot schedule
 //!   ([`slot_plan::slot_schedule`]: kind, presence, log height, class, first stacked cell and page
 //!   base of every slot, in canonical class order and class-list order) and from it the descriptor
@@ -27,7 +27,6 @@
     clippy::type_complexity,
     reason = "route-2 PoC: tuple shapes kept as written"
 )]
-#![cfg_attr(not(test), allow(unused_imports))]
 use super::builder::{Felt, LfmBuilder};
 use super::edsl::{self, Blake3Digest};
 use super::mask;
@@ -35,25 +34,18 @@ use crate::block_whir::slot_plan::{self, CLASS_ORDER, RECORD_BYTES, RECORD_KINDS
 use crate::tables::types::FE;
 
 /// The domain bytes of a descriptor's prefix (bytes `8..32`).
-#[cfg(test)]
 pub(crate) const DESCRIPTOR_DOMAIN: [u8; 24] = *b"LAMBDAVM_ROUTE2_DESCRIPT";
 
 /// The descriptor encoding's version (prefix bytes `32..40`). A verifier constant.
-#[cfg(test)]
 pub(crate) const DESCRIPTOR_VERSION: u64 = 1;
 
 /// Words a slot record takes: kind, presence, log height, class, first stacked cell, page base.
-#[cfg(test)]
 pub(crate) const RECORD_WORDS: usize = 6;
 
-/// The tallest log height a slot may state: a table's rows are at most `2^`[`HEIGHT_CAP`] (the
-/// product format's stack, `2^27` cells a polynomial). A verifier constant; the per-slot profile
-/// bound (piece C1) is at most this.
-pub(crate) const HEIGHT_CAP: usize = 27;
+pub(crate) use super::l1_kind_records::HEIGHT_CAP;
 
 /// One statement's descriptor: its class sequence, its records as words and their digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(test)]
 pub(crate) struct Descriptor {
     pub classes: String,
     pub words: Vec<u64>,
@@ -73,7 +65,6 @@ pub(crate) struct Descriptor {
 // is the tuple's).
 
 /// A descriptor digest, a statement identity: one node wide (32 bytes; 40 under `blake2b-320`).
-#[cfg(test)]
 pub(crate) type DescDigest = multilinear::whir_commit::Commitment;
 
 /// The node-width BLAKE2b the descriptors hash under in a BLAKE2b build.
@@ -84,7 +75,6 @@ pub(crate) type DescB2 = crypto::hash::blake2b::Blake2b256;
 
 /// The host's descriptor hash: `H(prefix ‖ each word's eight big-endian bytes)`, `H` the build's
 /// (module section above).
-#[cfg(test)]
 pub(crate) fn desc_hash(prefix: &[u8; 64], words: &[u64]) -> DescDigest {
     let mut bytes = Vec::with_capacity(64 + 8 * words.len());
     bytes.extend_from_slice(prefix);
@@ -95,7 +85,6 @@ pub(crate) fn desc_hash(prefix: &[u8; 64], words: &[u64]) -> DescDigest {
 }
 
 /// The build's descriptor hash of a byte string (the statement identity's framed calls too).
-#[cfg(test)]
 pub(crate) fn desc_hash_bytes(bytes: &[u8]) -> DescDigest {
     #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
     {
@@ -116,7 +105,6 @@ pub(crate) fn desc_hash_bytes(bytes: &[u8]) -> DescDigest {
 /// Level 1's [`desc_hash`] of `prefix` (a program constant) and the cells `values`, each value its
 /// canonical eight big-endian bytes: a node-width digest ([`super::edsl::NODE_WORDS`] words; under
 /// `blake2b-320` the third is the tail `(h8, h9, 0, 0)`).
-#[cfg(test)]
 pub(crate) fn emit_desc_hash(
     b: &mut LfmBuilder,
     prefix: &[u8; 64],
@@ -144,7 +132,6 @@ pub(crate) fn emit_desc_hash(
 /// A node-width digest's `u32` lanes as [`super::edsl::NODE_WORDS`] words of four, the bytes
 /// little-endian in each lane; a 40-byte digest's last word is `(h8, h9, 0, 0)`: its two spare
 /// lanes are zero, as the B2L head writes the tail word.
-#[cfg(test)]
 pub(crate) fn desc_lanes(d: &DescDigest) -> [[u32; 4]; edsl::NODE_WORDS] {
     core::array::from_fn(|w| {
         core::array::from_fn(|l| {
@@ -157,11 +144,9 @@ pub(crate) fn desc_lanes(d: &DescDigest) -> [[u32; 4]; edsl::NODE_WORDS] {
 
 /// `u32` limbs of a node-width digest (8; 10 under `blake2b-320`): each its own word, so no limb
 /// can alias another value modulo `p` the way a `u64` chunk can.
-#[cfg(test)]
 pub(crate) const DIGEST_LIMBS: usize = edsl::NODE_HALVES;
 
 /// A node-width digest as [`DIGEST_LIMBS`] little-endian `u32` limbs, one word each.
-#[cfg(test)]
 pub(crate) fn digest_limbs(d: &DescDigest) -> [u64; DIGEST_LIMBS] {
     core::array::from_fn(|i| {
         u64::from(u32::from_le_bytes(
@@ -173,7 +158,6 @@ pub(crate) fn digest_limbs(d: &DescDigest) -> [u64; DIGEST_LIMBS] {
 /// The identity words descriptors v2..v4 open with: the identity's four big-endian `u64` words at
 /// 32-byte nodes (today's encoding); its [`DIGEST_LIMBS`] limbs in a 40-byte build (a `u64` chunk
 /// of a digest can exceed `p`, and the circuit's cell would then not be the hashed word).
-#[cfg(test)]
 pub(crate) fn identity_words(id: &DescDigest) -> Vec<u64> {
     if cfg!(feature = "blake2b-320") {
         digest_limbs(id).to_vec()
@@ -185,7 +169,6 @@ pub(crate) fn identity_words(id: &DescDigest) -> Vec<u64> {
 }
 
 /// [`identity_words`]' count: 4, or [`DIGEST_LIMBS`] in a 40-byte build.
-#[cfg(test)]
 pub(crate) const IDENTITY_WORDS: usize = if cfg!(feature = "blake2b-320") {
     DIGEST_LIMBS
 } else {
@@ -195,7 +178,6 @@ pub(crate) const IDENTITY_WORDS: usize = if cfg!(feature = "blake2b-320") {
 /// A descriptor version as the build's prefix carries it: today's number at 32-byte nodes; under
 /// `blake2b-320` the number in a 160-bit space (`0xA0_0000 | v`), so no 160 descriptor prefix
 /// equals a 128 one whatever the hash.
-#[cfg(test)]
 pub(crate) const fn suite_version(v: u64) -> u64 {
     if cfg!(feature = "blake2b-320") {
         0x00A0_0000 | v
@@ -206,7 +188,6 @@ pub(crate) const fn suite_version(v: u64) -> u64 {
 
 /// The tuple a class sequence states: its groups of each class in [`CLASS_ORDER`]. Refuses a
 /// sequence that is not canonical (classes sorted, one page group, last) or a count past 255.
-#[cfg(test)]
 pub(crate) fn tuple_of(classes: &str) -> Result<[u8; 6], String> {
     let rank = |c: char| CLASS_ORDER.iter().position(|&k| k == c);
     let ranks: Vec<usize> = classes
@@ -229,7 +210,6 @@ pub(crate) fn tuple_of(classes: &str) -> Result<[u8; 6], String> {
 }
 
 /// The slots of a class sequence in record order: (class, kind id) for each.
-#[cfg(test)]
 pub(crate) fn slots_of(classes: &str) -> Result<Vec<(char, u8)>, String> {
     let mut slots = Vec::new();
     for class in classes.chars() {
@@ -250,7 +230,6 @@ pub(crate) fn slots_of(classes: &str) -> Result<Vec<(char, u8)>, String> {
 
 /// The descriptor's one-block prefix: `0xFF × 8` (no canonical value's big-endian bytes), the
 /// domain, the version, the record count and the tuple.
-#[cfg(test)]
 pub(crate) fn descriptor_prefix(classes: &str) -> Result<[u8; 64], String> {
     let tuple = tuple_of(classes)?;
     let records = slots_of(classes)?.len() as u64;
@@ -266,13 +245,11 @@ pub(crate) fn descriptor_prefix(classes: &str) -> Result<[u8; 64], String> {
 /// [`desc_hash`]`(prefix, words)`: what level 1 hashes ([`emit_desc_hash`]). At 32-byte nodes
 /// `Blake3Std`, the 7-round one-chunk chain (standard BLAKE3 up to 1,024 bytes, its own framing
 /// past one chunk), the hash level 1's compressions compute.
-#[cfg(test)]
 pub(crate) fn descriptor_digest(classes: &str, words: &[u64]) -> Result<DescDigest, String> {
     Ok(desc_hash(&descriptor_prefix(classes)?, words))
 }
 
 /// The descriptor of an admitted statement's slot schedule.
-#[cfg(test)]
 pub(crate) fn descriptor_of(schedule: &slot_plan::SlotSchedule) -> Result<Descriptor, String> {
     let slots = slots_of(&schedule.classes)?;
     if schedule.records.len() != slots.len() * RECORD_BYTES {
@@ -305,7 +282,6 @@ pub(crate) fn descriptor_of(schedule: &slot_plan::SlotSchedule) -> Result<Descri
 /// The verifier's comparison: the digest level 1 published (its [`edsl::NODE_WORDS`] words of four
 /// `u32` lanes) against the admitted statement's, every lane: a 40-byte digest's two spare lanes
 /// must be zero.
-#[cfg(test)]
 pub(crate) fn check_descriptor(
     published: &[[u64; 4]; edsl::NODE_WORDS],
     expected: &Descriptor,
@@ -330,7 +306,6 @@ pub(crate) fn check_descriptor(
 
 /// One slot's cells, as level 1's consumers read them: the cells the digest hashed.
 #[derive(Clone, Debug)]
-#[cfg(test)]
 pub(crate) struct SlotCells {
     pub presence: Felt,
     pub height: Felt,
@@ -343,12 +318,10 @@ pub(crate) struct SlotCells {
 
 /// Where a descriptor's hinted cells sit in the arena: each slot's six record words, then its
 /// [`HEIGHT_CAP`] unary bits.
-#[cfg(test)]
 pub(crate) const SLOT_ARENA_WORDS: usize = RECORD_WORDS + HEIGHT_CAP;
 
 /// The arena values for `words` (a descriptor's records): each record, then its unary height.
 /// A height past [`HEIGHT_CAP`] gets all-ones bits (the program refuses it).
-#[cfg(test)]
 pub(crate) fn descriptor_arena(words: &[u64]) -> Vec<u64> {
     let mut out = Vec::with_capacity(words.len() / RECORD_WORDS * SLOT_ARENA_WORDS);
     for r in words.chunks_exact(RECORD_WORDS) {
@@ -361,7 +334,6 @@ pub(crate) fn descriptor_arena(words: &[u64]) -> Vec<u64> {
 /// Level 1's descriptor for the class sequence `classes`, from `arena` words `base..`: every slot's
 /// cells checked as the module header says, the records hashed under the descriptor prefix, and the
 /// digest published. Emits the same code for every statement of the tuple.
-#[cfg(test)]
 pub(crate) fn emit_descriptor(
     b: &mut LfmBuilder,
     arena: super::instr::ArenaId,
@@ -379,7 +351,6 @@ pub(crate) fn emit_descriptor(
 
 /// [`emit_descriptor`]'s cells without the hash: every slot's record words checked as the module
 /// header says, and the words to hash in order (route 2, B4b: descriptor v2 hashes them too).
-#[cfg(test)]
 pub(crate) fn read_slot_cells(
     b: &mut LfmBuilder,
     arena: super::instr::ArenaId,
@@ -440,7 +411,6 @@ pub(crate) fn read_slot_cells(
 /// The chaining value after the descriptor's prefix block: the IV compressed over its 16
 /// little-endian words, counter 0, `block_len` 64, `CHUNK_START` (the first block of a longer
 /// message). A program constant: a hinted midstate would leave the prefix unbound.
-#[cfg(test)]
 pub(crate) fn prefix_midstate(prefix: &[u8; 64]) -> [u32; 8] {
     use crypto::hash::blake3::chain::{BLOCK_LEN, block_flags};
     use crypto::hash::blake3::{BLAKE3_IV, BLAKE3_STANDARD_ROUNDS, blake3_compress_rounds};

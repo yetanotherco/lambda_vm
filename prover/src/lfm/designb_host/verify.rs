@@ -904,7 +904,7 @@ impl LeafSchedule {
     }
 }
 
-/// Level 1's schedule as the prover pages it (page order version 2, change L3): its leaves'
+/// Level 1's schedule as the prover pages it (page order version 2 without the walk, layout v3 under it): its leaves'
 /// affine runs in program order, none crossing a unit edge, those outside the units EXACTLY each
 /// stretch's ([`super::affine_runs_v2`]), never one word a leaf; the units (the groups of the
 /// plan, leaf ranges); and under the walk its units as records at their interfaces (the

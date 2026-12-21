@@ -993,8 +993,7 @@ impl WhirBlockPlan {
         };
         // Route-2 GOVERNANCE (D14): ONE decision per statement, this call, the same at the
         // prover's and the verifier's derivation. A governed statement's leaf runs its F, W and P
-        // ladders in the bounded counted-step form at the returned capacities and, in the route-2
-        // leaf mode (the fixed-key builder's deriver, `KeyBuild`), is the route-2 leaf; a
+        // ladders in the bounded counted-step form at the returned capacities; a
         // statement it does not govern takes today's leaf with straight ladders (main's), the
         // reason printed. Nothing is refused here.
         let governed = match regime {
@@ -1492,7 +1491,7 @@ impl WhirBlockPlan {
     /// A leaf's builder: the tree's wrap hash (and under BLAKE3 the plan's
     /// compression rows).
     fn leaf_builder(&self) -> LfmBuilder {
-        // Today's leaf (no route-2 leaf) emits per-instance values as fresh rows and interns the
+        // Today's leaf emits per-instance values as fresh rows and interns the
         // release constants first, so its group bodies lay out the same on every block.
         let b = LfmBuilder::new()
             .with_wrap_hash(self.wrap_hash())
@@ -1699,18 +1698,7 @@ impl WhirBlockPlan {
         part(b, ClosedPart::Tail)
     }
 
-    /// Schedule v2 (test only): the leaf's front on `b` (release constants, then the front).
-    #[cfg(all(feature = "parallel", test))]
-    #[allow(dead_code)]
-    pub(crate) fn s2_emit_front(
-        &self,
-        b: &mut LfmBuilder,
-        at: &mut u32,
-    ) -> Result<LeafFront, String> {
-        self.s2_emit_front_of(PartsOf::Closed, b, at)
-    }
-
-    /// Schedule v2 (test only): [`Self::s2_emit_front`] for the program `of` names (a two-card
+    /// Schedule v2: the leaf's front (release constants, then the front) for the program `of` names (a two-card
     /// range leaf's front is the closed block's: [`emit_leaf_over`]).
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_emit_front_of(
@@ -1735,20 +1723,7 @@ impl WhirBlockPlan {
         emit_leaf_group(b, self, front, g, LeafChecks::ALL, at)
     }
 
-    /// Schedule v2 (test only): the closed block's tail over the groups' fractions.
-    #[cfg(all(feature = "parallel", test))]
-    #[allow(dead_code)]
-    pub(crate) fn s2_emit_tail(
-        &self,
-        b: &mut LfmBuilder,
-        front: &LeafFront,
-        outputs: &[(Ext, Ext)],
-        at: u32,
-    ) -> Result<(), String> {
-        self.s2_emit_tail_of(PartsOf::Closed, b, front, outputs, at)
-    }
-
-    /// Schedule v2 (test only): [`Self::s2_emit_tail`] for the program `of` names (a range leaf:
+    /// Schedule v2: the tail over the groups' fractions for the program `of` names (a range leaf:
     /// its carrier flag, never closed).
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_emit_tail_of(
@@ -1772,13 +1747,6 @@ impl WhirBlockPlan {
             None,
         );
         Ok(())
-    }
-
-    /// Schedule v2 (test only): the closed block's groups, in emission order.
-    #[cfg(all(feature = "parallel", test))]
-    #[allow(dead_code)]
-    pub(crate) fn s2_groups(&self) -> Result<Vec<usize>, String> {
-        self.s2_groups_of(PartsOf::Closed)
     }
 
     /// Schedule v2 (test only): the groups of the program `of` names, in emission order.
@@ -1946,122 +1914,6 @@ impl WhirBlockPlan {
                 (fam, w, v, page, t, cell)
             })
             .collect())
-    }
-
-    /// kcreplay (test only): [`Self::s2_group_key`]'s string, its bus branch keys taken per
-    /// table without cloning the shapes ([`lean_plan::ShapeTable::branch_key_for`]; `cache`: an
-    /// entry's key cached per process). Laps (ns): tables, layout..routed, local classes,
-    /// prepared, branch keys.
-    #[cfg(all(test, feature = "parallel"))]
-    #[allow(dead_code)]
-    pub(crate) fn s2_group_key_fast(
-        &self,
-        g: usize,
-        cache: bool,
-        laps: &mut [f64; 5],
-    ) -> Result<String, String> {
-        use std::fmt::Write as _;
-        let t0 = std::time::Instant::now();
-        let refs = self.frame.airs.air_refs();
-        let first_page = first_page_index(&self.frame.airs).map_err(|e| format!("{e:?}"))?;
-        let mut k = String::new();
-        let mut cpu_rows = 0u64;
-        let mut first_cpu_ts: Option<u64> = None;
-        let tables = &self.groups[g];
-        for (t, air) in refs.iter().enumerate() {
-            let name = air.name();
-            if name.split('[').next() == Some("CPU") {
-                if tables.contains(&t) && first_cpu_ts.is_none() {
-                    first_cpu_ts = Some(cpu_rows);
-                }
-                cpu_rows += 1u64 << self.frame.shapes[t].1;
-            }
-        }
-        for &t in tables {
-            let name = refs[t].name();
-            let fam = name.split(['[', ':']).next().unwrap_or(name);
-            let page = t
-                .checked_sub(first_page)
-                .filter(|_| fam.starts_with("PAGE"));
-            let _ = write!(k, "{fam}/{:?}/{:?};", self.frame.shapes[t], page);
-        }
-        laps[0] += t0.elapsed().as_nanos() as f64;
-        let t1 = std::time::Instant::now();
-        let layout = &self.frame.stack_layouts[g];
-        // With `cache`: the layout's Debug text from a process cache, found by equality of every
-        // field the derived Debug prints (stack size, polynomial count, placements).
-        type LKey = (usize, usize, Vec<multilinear::stacking::Placement>, String);
-        static LCACHE: std::sync::OnceLock<std::sync::Mutex<Vec<LKey>>> =
-            std::sync::OnceLock::new();
-        let ltext = if cache {
-            let c = LCACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-            let mut c = c.lock().unwrap();
-            let hit = c.iter().find(|e| {
-                e.0 == layout.n_stack()
-                    && e.1 == layout.num_polys()
-                    && e.2.as_slice() == layout.placements()
-            });
-            match hit {
-                Some(e) => e.3.clone(),
-                None => {
-                    let t = format!("{layout:?}");
-                    c.push((
-                        layout.n_stack(),
-                        layout.num_polys(),
-                        layout.placements().to_vec(),
-                        t.clone(),
-                    ));
-                    t
-                }
-            }
-        } else {
-            format!("{layout:?}")
-        };
-        let _ = write!(
-            k,
-            "|L{ltext}|T{}|A{}|D{}|cap{:?}|cpu0{:?}|routedfalse",
-            self.trees(layout).len(),
-            self.answer_slots(g),
-            self.digest_words(),
-            self.ladder_cap(g),
-            first_cpu_ts.map(|x| x == 0),
-        );
-        laps[1] += t1.elapsed().as_nanos() as f64;
-        let t2 = std::time::Instant::now();
-        match self.local_classes(g) {
-            Some(c) => {
-                for (n, cs) in [("g", &c.global), ("l", &c.local)] {
-                    let lens: Vec<usize> = cs.buses.iter().map(Vec::len).collect();
-                    let _ = write!(
-                        k,
-                        "|{n}{}:{:?}/{lens:?}/{:?}",
-                        c.tables, cs.members, cs.plan
-                    );
-                }
-            }
-            None => k.push_str("|nolocal"),
-        }
-        laps[2] += t2.elapsed().as_nanos() as f64;
-        let t3 = std::time::Instant::now();
-        for p in self.prepared.iter().filter(|p| p.group == g) {
-            let slots: Vec<(usize, usize)> = p.tables.iter().map(|x| (x.0, x.2)).collect();
-            let _ = write!(k, "|prep{slots:?}/{:?}", p.vars);
-        }
-        laps[3] += t3.elapsed().as_nanos() as f64;
-        let t4 = std::time::Instant::now();
-        let table = s2::SHAPES
-            .with(|s| s.get())
-            .ok_or("kcreplay: no release shape table")?;
-        k.push_str("|aff");
-        for &t in tables {
-            let _ = write!(
-                k,
-                "{:x},",
-                table.branch_key_for(&refs, &self.frame.shapes, t, cache)?
-            );
-        }
-        laps[4] += t4.elapsed().as_nanos() as f64;
-        Ok(k)
     }
 
     /// The program `of`'s front alone, sealed: the piece the one builder of
@@ -9018,7 +8870,7 @@ mod r2_gov_tests {
     }
 
     /// ★ The card gate's rules 6-10 on REAL statements (review R-ROUTE2-GOV: "a refusal plus
-    /// mutant through `r2_leaf_governs` for rules 6, 7, 8 and 9", rule 10 with the kind floor;
+    /// mutant through `r2_governs_in` for rules 6, 7, 8 and 9", rule 10 with the kind floor;
     /// the small fixture stops at rule 5). On the first governed census statement,
     /// per rule a bounded search over one family of frame mutations, each frame kept CONSISTENT
     /// (the groups' stacks and domains rebuilt from the mutated shapes, as admission builds them):

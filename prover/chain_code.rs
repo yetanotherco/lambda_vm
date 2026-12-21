@@ -9,7 +9,7 @@
 // Each file is folded as its path relative to the workspace and its bytes, in sorted path order.
 // Any read error fails (the build panics): no file is skipped silently. Test-only sources are kept
 // in: telling them apart needs every `cfg(test)` gate checked, and keeping them costs only a
-// re-derived key after a test-only change (fail closed).
+// re-cut K / C bundle after a test-only change (fail closed).
 
 #[allow(dead_code)]
 pub fn path_deps(manifest: &str) -> Vec<String> {
