@@ -1253,6 +1253,51 @@ fn walk_schedule(
         })
         .as_ref()
         .map_err(Clone::clone)?;
+    // The walk's caches outlive one verify: a file that is refused leaves none of what it added,
+    // and the shape map is dropped at its cap (a file refused after the walk adds to it too).
+    trim_walk_caches(&state.rom, &state.dmap, &state.release, false, DMAP_CAP);
+    let walked = walk_on(state, t_state, plan, of, key, pin);
+    if walked.is_err() {
+        trim_walk_caches(&state.rom, &state.dmap, &state.release, true, DMAP_CAP);
+    }
+    walked
+}
+
+/// The most shape map buckets a walk starts with: honest blocks level off at a few hundred.
+#[cfg(any(test, feature = "canon-tiers"))]
+const DMAP_CAP: usize = 1 << 16;
+
+/// Trim the walk's process caches. `refused`: `rom` keeps only the `release` ids and `dmap` is
+/// cleared. Otherwise `dmap` is cleared when it holds more than `cap` buckets. Both are caches: an
+/// entry dropped is derived again, and the release ids stay.
+#[cfg(any(test, feature = "canon-tiers"))]
+fn trim_walk_caches(
+    rom: &super::Rom,
+    dmap: &super::sched2::DMap,
+    release: &std::collections::HashSet<u128>,
+    refused: bool,
+    cap: usize,
+) {
+    let mut dmap = dmap.lock().unwrap();
+    if refused {
+        rom.lock().unwrap().retain(|h, _| release.contains(h));
+        dmap.clear();
+    } else if dmap.len() > cap {
+        dmap.clear();
+    }
+}
+
+/// [`walk_schedule`] on the process's walk state `state` (made from `t_state`).
+#[cfg(feature = "canon-tiers")]
+fn walk_on(
+    state: &WalkState,
+    t_state: std::time::Instant,
+    plan: &super::super::whir_block::WhirBlockPlan,
+    of: super::super::whir_block::PartsOf,
+    key: &ReleaseKey,
+    pin: Option<KcPin>,
+) -> Result<EntrySchedule, String> {
+    use super::sched2;
     // The release shape table of the plan's ELF, the plan's own (kept a process, by ELF).
     let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     // ★ The K / C replay (review R-KCREPLAY-RO C2): the walk's context carries the bundle the
@@ -2853,6 +2898,37 @@ mod tests {
         );
         let pinned = VerifierKey::new(b"elf").with_designb_macros(digest);
         assert_eq!(macros_pin_holds("m.bin", &digest, Some(&pinned)), Ok(()));
+    }
+
+    /// ★ A refused walk leaves nothing new in the process's caches: `rom` is back to the release
+    /// ids and the shape map is empty. An accepted walk keeps both, up to the shape map's cap.
+    #[test]
+    fn a_refused_walk_leaves_no_new_cache_entries() {
+        let release: std::collections::HashSet<u128> = [1, 2].into_iter().collect();
+        let rom: super::super::Rom =
+            std::sync::Mutex::new([(1, None), (2, None)].into_iter().collect());
+        let dmap: super::super::sched2::DMap = Default::default();
+        let add = |id: u128| {
+            rom.lock().unwrap().insert(id, None);
+            let shape: std::sync::Arc<[u64]> = std::sync::Arc::from(vec![id as u64]);
+            dmap.lock()
+                .unwrap()
+                .entry(id)
+                .or_default()
+                .push((shape, (id, 0)));
+        };
+        add(3);
+        add(4);
+        trim_walk_caches(&rom, &dmap, &release, false, 2);
+        assert_eq!((rom.lock().unwrap().len(), dmap.lock().unwrap().len()), (4, 2));
+        trim_walk_caches(&rom, &dmap, &release, false, 1);
+        assert!(dmap.lock().unwrap().is_empty(), "the shape map past its cap");
+        add(5);
+        trim_walk_caches(&rom, &dmap, &release, true, DMAP_CAP);
+        let mut ids: Vec<u128> = rom.lock().unwrap().keys().copied().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+        assert!(dmap.lock().unwrap().is_empty());
     }
 
     /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.
