@@ -24,7 +24,11 @@ fn main() {
 
 /// Design B's 160-bit build: the ROM pin alone so far (the other release tools are the 128-bit
 /// build's until they are ported).
-#[cfg(all(feature = "blake2b-320", feature = "canon-tiers", not(feature = "tier-key")))]
+#[cfg(all(
+    feature = "blake2b-320",
+    feature = "canon-tiers",
+    not(feature = "tier-key")
+))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -536,7 +540,9 @@ fn main() {
             let bytes = std::fs::read(&args[4]).expect("the proof reads");
             let st = lean_plan::statement_of_published(&bytes).expect("a statement");
             let file = std::fs::read(&args[5]).expect("the tier file reads");
-            let code: u8 = args.get(8).map_or(4, |c| c.parse().expect("a compression code"));
+            let code: u8 = args
+                .get(8)
+                .map_or(4, |c| c.parse().expect("a compression code"));
             let out = lean_plan::tier_tamper(&elf, st.view(), &vk, &file, &args[6], code)
                 .expect("the tampered file");
             std::fs::write(&args[7], &out).expect("writes");

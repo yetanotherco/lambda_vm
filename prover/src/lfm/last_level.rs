@@ -2105,7 +2105,10 @@ mod w_grind_tests {
                 .into_iter()
                 .chain(CLUSTER_W_VERSIONS_BEFORE_GRIND)
             {
-                assert!(before_w_grind_refusal(version, level.code()).is_none(), "{level}");
+                assert!(
+                    before_w_grind_refusal(version, level.code()).is_none(),
+                    "{level}"
+                );
             }
         }
     }

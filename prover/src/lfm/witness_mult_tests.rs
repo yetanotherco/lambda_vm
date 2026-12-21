@@ -663,7 +663,10 @@ fn the_validators_send_slots_are_the_airs() {
         senders.sort_unstable();
         let receives: Vec<&BusInteraction> = mem.iter().copied().filter(|i| !i.is_sender).collect();
         let Some((_, group, list)) = slots.iter().find(|(chip, ..)| chip == name) else {
-            assert!(senders.is_empty(), "{name}: sends on LfmMem with no slot list");
+            assert!(
+                senders.is_empty(),
+                "{name}: sends on LfmMem with no slot list"
+            );
             continue;
         };
         let own = group_of(&groups, name).expect("a slot list has a group");

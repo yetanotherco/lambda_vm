@@ -591,7 +591,9 @@ fn every_tamper_is_refused(
             // leaf goes to the range reader, which needs a range tier file no 160 release has. Named
             // and counted, never dropped: it must still be refused.
             (Err(why), Some(_))
-                if cfg!(feature = "blake2b-320") && !range && name.as_str() == "an empty leaf map" =>
+                if cfg!(feature = "blake2b-320")
+                    && !range
+                    && name.as_str() == "an empty leaf map" =>
             {
                 not_testable += 1;
                 format!(

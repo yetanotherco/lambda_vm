@@ -550,7 +550,11 @@ fn get_nodes(r: &mut Reader<'_>) -> Result<Vec<Commitment>, String> {
         return Err(format!("{n} roots, past the limit {MAX_NODES}"));
     }
     (0..n)
-        .map(|_| Ok(r.take(std::mem::size_of::<Commitment>())?.try_into().unwrap()))
+        .map(|_| {
+            Ok(r.take(std::mem::size_of::<Commitment>())?
+                .try_into()
+                .unwrap())
+        })
         .collect()
 }
 

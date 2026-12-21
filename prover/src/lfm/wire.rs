@@ -594,23 +594,39 @@ fn take_factors(r: &mut Reader<'_>, len: usize) -> Result<Vec<FEE>, String> {
 wire_struct!(LockstepLayer<E> { sumcheck, halves });
 wire_struct!(BatchedArgue<E> { bus_outputs, gkr, constraint, factor_values, reduces });
 
-#[cfg(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key")))]
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "tier-key")
+))]
 thread_local! {
     static FIRST_TIGHT_PATH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key")))]
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "tier-key")
+))]
 pub(crate) fn take_first_tight_path_offset() -> Option<usize> {
     FIRST_TIGHT_PATH.with(std::cell::Cell::take)
 }
 
-#[cfg(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key")))]
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "tier-key")
+))]
 thread_local! {
     /// Where each round's query nonce starts in the tight proofs decoded on this thread, in order.
     static QUERY_NONCES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-#[cfg(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key")))]
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "tier-key")
+))]
 thread_local! {
     /// On this thread, the tight decoder leaves out the last opening of the `k`-th round that has a
     /// query grind (counted over the rounds it decodes from here on). No file states an opening
@@ -620,7 +636,11 @@ thread_local! {
 }
 
 /// [`DROP_AN_OPENING`]: `openings` of the round decoded last.
-#[cfg(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key")))]
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "tier-key")
+))]
 fn drop_an_opening(openings: &mut RoundOpenings<F, E>) {
     let last = match DROP_AN_OPENING.get() {
         Some(0) => match openings {
@@ -636,7 +656,11 @@ fn drop_an_opening(openings: &mut RoundOpenings<F, E>) {
 }
 
 /// The query nonces' offsets since the last call.
-#[cfg(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key")))]
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "tier-key")
+))]
 pub(crate) fn take_query_nonce_offsets() -> Vec<usize> {
     QUERY_NONCES.with(|at| std::mem::take(&mut *at.borrow_mut()))
 }
@@ -719,7 +743,11 @@ impl Wire for crypto::merkle_tree::proof::Proof<Commitment> {
         if n > r.left() {
             return Err(format!("{n} siblings in {} bytes", r.left()));
         }
-        #[cfg(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key")))]
+        #[cfg(all(
+            test,
+            feature = "parallel",
+            any(not(feature = "blake2b-320"), feature = "tier-key")
+        ))]
         if r.tight && n != 0 {
             FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
         }
@@ -1535,7 +1563,11 @@ impl TightRound {
         let mut nonce =
             |sent: bool| -> Result<u64, String> { if sent { u64::get(r) } else { Ok(0) } };
         let (folding, ood) = (nonce(self.folding_nonce)?, nonce(self.ood_nonce)?);
-        #[cfg(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key")))]
+        #[cfg(all(
+            test,
+            feature = "parallel",
+            any(not(feature = "blake2b-320"), feature = "tier-key")
+        ))]
         if self.query_nonce {
             QUERY_NONCES.with(|at| at.borrow_mut().push(r.at));
         }
@@ -1546,7 +1578,11 @@ impl TightRound {
             query,
         };
         #[cfg_attr(
-            not(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key"))),
+            not(all(
+                test,
+                feature = "parallel",
+                any(not(feature = "blake2b-320"), feature = "tier-key")
+            )),
             allow(unused_mut)
         )]
         let mut openings = match (first, width, joint) {
@@ -1591,7 +1627,11 @@ impl TightRound {
                     .collect(),
             }),
         };
-        #[cfg(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key")))]
+        #[cfg(all(
+            test,
+            feature = "parallel",
+            any(not(feature = "blake2b-320"), feature = "tier-key")
+        ))]
         if self.query_nonce {
             drop_an_opening(&mut openings);
         }
@@ -2116,7 +2156,11 @@ pub(crate) fn decode_tight(
         .collect::<Result<_, _>>()?;
     let commit_ood = take_exact(&mut r, shape.answers)?;
     if shape.frontier() {
-        #[cfg(all(test, feature = "parallel", any(not(feature = "blake2b-320"), feature = "tier-key")))]
+        #[cfg(all(
+            test,
+            feature = "parallel",
+            any(not(feature = "blake2b-320"), feature = "tier-key")
+        ))]
         FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
         // Every byte left is a node, so nothing is allocated past the file's own size; how many
         // the chain's positions need is the verifier's to say.

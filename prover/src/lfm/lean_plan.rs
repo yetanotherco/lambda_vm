@@ -2108,7 +2108,9 @@ impl TierBuilder {
             Some(_) => return Err("a W list in a 160-bit build: design W is not ported".into()),
             #[cfg(feature = "blake2b-320")]
             None if file.first == 2 => {
-                return Err("a range tier file in a 160-bit build: two cards are not ported".into());
+                return Err(
+                    "a range tier file in a 160-bit build: two cards are not ported".into(),
+                );
             }
             None => super::super::levels::tier_entry_of_shape(plan, held, self.compression)?,
         };

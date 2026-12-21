@@ -311,7 +311,8 @@ mod tests {
             };
             assert_eq!(rounds.security_bits(), active_target, "{name} target");
             assert_eq!(rounds.union_rounds(), 7, "{name} round union");
-            let own = crate::lfm::last_level::W_LAST_GRIND.or(crate::lfm::last_level::SEC160_LAST_GRIND);
+            let own =
+                crate::lfm::last_level::W_LAST_GRIND.or(crate::lfm::last_level::SEC160_LAST_GRIND);
             let grind = match own {
                 Some(bits) if name == "Final compression 3" => bits,
                 _ => 18,

@@ -1670,7 +1670,11 @@ fn b3l_values(
 
 /// The chips kept in emission order (B3L, and B2L under the 160-bit suite) by name, for refusals.
 fn chip_name(c: usize) -> &'static str {
-    if c == compiler::chip::B2L { "B2L" } else { "B3L" }
+    if c == compiler::chip::B2L {
+        "B2L"
+    } else {
+        "B3L"
+    }
 }
 
 /// [`b3l_values`] for chip `c`: B3L, or B2L, which the prover keeps in emission order too (its
