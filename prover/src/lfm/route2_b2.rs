@@ -275,6 +275,10 @@ pub(crate) fn b2_stream_absorb(
 ) -> B2Out {
     let seed_len = BYTES_PER_HALF * seed.len();
     let per_halves = per / BYTES_PER_HALF;
+    // The final block's index is `(L - 1) / 128` from `L = S + per·count`, read off a table by
+    // `count`'s residue: with no seed a count of whole periods would take the block after the
+    // last. A post-squeeze transcript always carries its seed.
+    assert!(!seed.is_empty(), "a stream after a seed");
     assert!(
         per.is_multiple_of(BYTES_PER_HALF) && per > 0,
         "whole halves a value"

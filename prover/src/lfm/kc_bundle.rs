@@ -218,7 +218,9 @@ impl KcRecord {
 
     /// A record from its bytes; `None` unless they are one canonical record (slots in range and
     /// strictly increasing, each 0 among the literal lanes, byte places and indices below 8, a
-    /// component below 4, nothing after).
+    /// component below 4, nothing after) whose lanes are field elements for every plan value: each
+    /// literal lane's constant below the modulus, and no derived lane able to reach it
+    /// ([`Self::check_no_wrap`], which the generation asks too).
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Rd { b: bytes, at: 0 };
         let stream = r.d32("").ok()?;
@@ -287,13 +289,15 @@ impl KcRecord {
                 aff,
             });
         }
-        (r.at == bytes.len()).then_some(Self {
+        let rec = Self {
             stream,
             addrs,
             outputs,
             consts,
             derived,
-        })
+        };
+        let canonical = rec.consts.iter().all(|&c| u128::from(c) < P);
+        (r.at == bytes.len() && canonical && rec.check_no_wrap().is_ok()).then_some(rec)
     }
 }
 
@@ -1635,6 +1639,33 @@ mod tests {
         let mut r = rec.clone();
         r.derived[1].lab = vec![(0, 0)];
         assert!(r.check_no_wrap().unwrap_err().contains("can reach p"));
+    }
+
+    /// A record whose lanes could leave the field is refused when the bundle is read, not only
+    /// when it is made: a literal lane's constant at the modulus, and a derived lane that can
+    /// reach it.
+    #[test]
+    fn kc_record_decode_refuses_lanes_that_leave_the_field() {
+        let rec = sample_record();
+        assert_eq!(KcRecord::decode(&rec.encode()), Some(rec.clone()));
+        let plain = (0..rec.consts.len())
+            .find(|&i| rec.derived.iter().all(|d| d.slot as usize != i))
+            .expect("a lane with no derived part");
+        let mut r = rec.clone();
+        r.consts[plain] = (P - 1) as u64;
+        assert_eq!(KcRecord::decode(&r.encode()), Some(r.clone()));
+        r.consts[plain] = P as u64;
+        assert_eq!(KcRecord::decode(&r.encode()), None, "a constant at p");
+        let mut r = rec.clone();
+        r.derived[0].k = (P - 1 - 0xff - 0xff00 - (0xff << 32)) as u64;
+        assert_eq!(KcRecord::decode(&r.encode()), Some(r.clone()), "at p - 1");
+        r.derived[0].k += 1;
+        assert!(r.check_no_wrap().is_err());
+        assert_eq!(
+            KcRecord::decode(&r.encode()),
+            None,
+            "a lane that can reach p"
+        );
     }
 
     /// Review R-KCREPLAY-RO F1's generation gate: the record the written bundle parses to must

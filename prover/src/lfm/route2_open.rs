@@ -7002,6 +7002,14 @@ fn final_hash_b2(
         let (at, end) = (BLOCK_HALVES * full(l), len_halves(l));
         let live = &halves[at..end];
         let with_nonce: Vec<Felt> = live.iter().copied().chain(nb).collect();
+        // `pack` reads one block: a last block with no room for the nonce's eight bytes would
+        // be packed without them. Every admitted `L` leaves room (10 halves live at 40-byte
+        // nodes, 8 at 32); a new size that does not is refused here, at emission.
+        assert!(
+            with_nonce.len() <= BLOCK_HALVES,
+            "the final message's last block ({} halves at L = {l}) has no room for the nonce",
+            live.len()
+        );
         let t = (4 * end) as u64;
         let (seed_halves, seed_t) = if mutation == FinalMutation::NonceBeforeSeed {
             (with_nonce.as_slice(), t + 8)
