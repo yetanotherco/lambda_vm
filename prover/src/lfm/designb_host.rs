@@ -505,7 +505,10 @@ pub(crate) fn template_difference(held: &Body, derived: &Body) -> Option<String>
         ));
     }
     for c in 0..NUM_CHIPS {
-        let (a, b) = ((held.rows[c], held.width[c]), (derived.rows[c], derived.width[c]));
+        let (a, b) = (
+            (held.rows[c], held.width[c]),
+            (derived.rows[c], derived.width[c]),
+        );
         if a != b {
             return Some(format!(
                 "chip {c}: held with {} rows of width {}, the leaf derives {} of {}",

@@ -5608,7 +5608,10 @@ mod tests {
             let e = run(held).expect_err(why);
             let id = format!("template {h:032x}");
             assert!(e.contains("add leaf") && e.contains(&id), "{why}: {e}");
-            assert!(e.contains("another body than the leaf derives"), "{why}: {e}");
+            assert!(
+                e.contains("another body than the leaf derives"),
+                "{why}: {e}"
+            );
         };
         // One instruction differs: the template of `mul` at the same addresses, held under `add`'s
         // id. Its first value word and word count are the same, so only the full comparison sees it.
