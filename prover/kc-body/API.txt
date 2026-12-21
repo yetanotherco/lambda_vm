@@ -114,7 +114,7 @@ b2.rs: pub fn node<B: KcBuild>(b: &mut B, outlen: u8, o: &Out<B::Cell>) -> B::Di
 b2.rs: pub fn chain<B: KcBuild>(
 b2.rs: pub fn felts<B: KcBuild>(
 b2.rs: pub fn pair<B: KcBuild>(b: &mut B, outlen: u8, left: &[B::Cell], right: &[B::Cell]) -> B::Digest {
-b2.rs: pub fn pair40<B: KcBuild>(
+b2.rs: pub fn pair40<B: KcBuild>(b: &mut B, outlen: u8, left: &[B::Cell], right: &[B::Cell]) -> B::Digest {
 b2.rs: pub fn prefix_words<B: KcBuild>(b: &mut B, prefix: &[u32; 16]) -> [B::Cell; 4] {
 b3.rs: pub const BLOCK_LEN: usize = 64;
 b3.rs: pub const fn num_blocks(len_bytes: usize) -> usize {
