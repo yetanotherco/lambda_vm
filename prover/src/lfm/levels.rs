@@ -4312,13 +4312,7 @@ fn verify_levels_with_points(
     // Design B change U ([`super::designb_tier`]): levels 2 on looked up by level 1's tier in the
     // release's tier file, never derived; the last level's artifacts rebuilt from the entry.
     let tier_last = if super::designb_tier::TIER_KEY {
-        Some(tier_last_level(
-            plan,
-            &child,
-            stop,
-            last_level,
-            points.len(),
-        )?)
+        Some(tier_last_level(&child, stop, last_level, points.len())?)
     } else {
         None
     };
@@ -4326,7 +4320,8 @@ fn verify_levels_with_points(
     // Design B with the release key: level 1 from the key (the memory premises on its schedule,
     // its digest at the file's points) in place of the pieces fold, beside levels 2 on.
     let level1 = |shape, lap: &mut Lap| level1_check(plan, key, stop, last_level, shape, lap);
-    let upper = |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
+    let upper =
+        |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
     let (folded, upper) = if let Some(tier) = tier_last {
         // Every thread on level 1: nothing above it is derived.
         (level1(shape, &mut lap), (Ok(tier), Vec::new(), Vec::new()))
@@ -4447,7 +4442,6 @@ fn verify_levels_with_points(
 /// level 1's identity as the words the final proof publishes after level 1's columns digest. The
 /// file must carry exactly one point set (level 1's): no level above it is digested.
 fn tier_last_level(
-    plan: &WhirBlockPlan,
     child: &WlfmChild,
     stop: LevelStop,
     last_level: LastLevel,
@@ -4460,14 +4454,11 @@ fn tier_last_level(
     }
     let file = super::designb_tier::required_tiers()?;
     let last = tier_upper_last(
-        plan,
         child,
         TierBase {
             file,
             rule: super::designb_tier::TierFile::rule(stop, last_level),
-            greedy_lean_tail: plan.greedy_lean_tail,
         },
-        stop,
         last_level,
     )?;
     let id = child.artifacts.program_id;
@@ -4479,12 +4470,10 @@ fn tier_last_level(
 
 /// ★ Design B change U: where a tier chain stands. `file` is keyed by the base level
 /// ([`super::designb_tier::TierFile::first`]: level 1 on one card, the range join on two) and must
-/// state `rule`, the verifier's own; the chain's programs are cut with `greedy_lean_tail` as the
-/// prover cuts them above that base.
+/// state `rule`, the verifier's own.
 pub(crate) struct TierBase<'a> {
     pub(crate) file: &'a super::designb_tier::TierFile,
     pub(crate) rule: Vec<u8>,
-    pub(crate) greedy_lean_tail: bool,
 }
 
 /// ★ Design B change U: the last level of the tier chain above `base` (level 1's child on one
@@ -4492,10 +4481,8 @@ pub(crate) struct TierBase<'a> {
 /// (refused by name when absent, or when the file's rule is not `tiers.rule`), the last level's
 /// artifacts rebuilt from the entry (closing-host).
 pub(crate) fn tier_upper_last(
-    plan: &WhirBlockPlan,
     base: &WlfmChild,
     tiers: TierBase<'_>,
-    stop: LevelStop,
     last_level: LastLevel,
 ) -> Result<WlfmArtifacts, String> {
     super::last_level::refuse_w_before_grind(last_level)?;

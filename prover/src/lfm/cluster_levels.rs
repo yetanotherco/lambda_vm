@@ -2215,14 +2215,11 @@ fn check_range_compression(
                 lap.stamp("range check join digest");
                 let file = super::designb_tier::required_range_tiers()?;
                 let last_artifacts = levels::tier_upper_last(
-                    &plan,
                     &join_child,
                     levels::TierBase {
                         file,
                         rule: super::designb_tier::TierFile::range_rule(stop, last, leaves),
-                        greedy_lean_tail: false,
                     },
-                    stop,
                     last,
                 )?;
                 lap.stamp("range tier lookup");

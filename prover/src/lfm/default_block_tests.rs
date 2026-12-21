@@ -250,11 +250,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     };
     assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, version);
     // A tier chain's file closes with its Merkle frontiers; every other file carries paths.
-    let wire = if cfg!(feature = "designb-v3") {
-        4
-    } else {
-        3
-    };
+    let wire = if cfg!(feature = "designb-v3") { 4 } else { 3 };
     assert_eq!(super::last_level::BLOCK_WIRE_CODE, wire);
     assert_eq!(super::last_level::TIGHT_WIRE_CODE, 3);
     assert_eq!(ProofCompression::DEFAULT, ProofCompression::One);
