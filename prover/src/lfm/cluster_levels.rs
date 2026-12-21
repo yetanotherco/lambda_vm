@@ -4218,9 +4218,20 @@ impl WPlanBits {
     /// The plan bits as the W rule states them: a release built under other bits is refused by
     /// the rule's comparison, by name, before any lookup.
     fn rule_words(&self) -> String {
+        // The layout written as the release's W tier files state it: `BlockLayout`'s debug form of
+        // the day, its descriptor words (removed since, always 0) included. The rule's text is a
+        // pinned format: it must not move with the struct.
+        let l = &self.child_layout;
         format!(
-            "plan bits: top {} child layout {:?} cap mux {:?} greedy lean tail {} rounds {:?}",
-            self.top, self.child_layout, self.cap_mux, self.greedy_lean_tail, self.rounds
+            "plan bits: top {} child layout BlockLayout {{ state_words: {}, out_halves: {}, \
+             desc_words: 0, has_sum: {} }} cap mux {:?} greedy lean tail {} rounds {:?}",
+            self.top,
+            l.state_words,
+            l.out_halves,
+            l.has_sum,
+            self.cap_mux,
+            self.greedy_lean_tail,
+            self.rounds
         )
     }
 
@@ -5703,6 +5714,13 @@ mod w_tests {
         let rule =
             |bits: &WPlanBits| w_rule(LevelStop::Levels(3), LastLevel::pinned(), 2, &list, bits);
         assert_eq!(rule(&bits), rule(&bits), "the rule is a function");
+        // The plan bits' words are the release W tier files': the layout as its debug form stated
+        // it when they were made (descriptor words 0 included).
+        assert_eq!(
+            bits.rule_words(),
+            "plan bits: top 12 child layout BlockLayout { state_words: 2, out_halves: 4, \
+             desc_words: 0, has_sum: true } cap mux None greedy lean tail false rounds Some(3)"
+        );
         for other in [
             WPlanBits {
                 rounds: None,
