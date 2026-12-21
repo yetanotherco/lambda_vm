@@ -2920,9 +2920,15 @@ mod tests {
         add(3);
         add(4);
         trim_walk_caches(&rom, &dmap, &release, false, 2);
-        assert_eq!((rom.lock().unwrap().len(), dmap.lock().unwrap().len()), (4, 2));
+        assert_eq!(
+            (rom.lock().unwrap().len(), dmap.lock().unwrap().len()),
+            (4, 2)
+        );
         trim_walk_caches(&rom, &dmap, &release, false, 1);
-        assert!(dmap.lock().unwrap().is_empty(), "the shape map past its cap");
+        assert!(
+            dmap.lock().unwrap().is_empty(),
+            "the shape map past its cap"
+        );
         add(5);
         trim_walk_caches(&rom, &dmap, &release, true, DMAP_CAP);
         let mut ids: Vec<u128> = rom.lock().unwrap().keys().copied().collect();
