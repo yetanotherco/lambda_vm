@@ -1222,12 +1222,20 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
     false
 }
 
+/// Every version route 2's fixed chain wrote, in any build: one machine (6), a pair (8), and the
+/// committed final's, under BLAKE3 (16, a pair's 17) and under the 160-bit suite (12, a pair's
+/// 13). The chain is gone; each is refused by name ([`earlier_format_refusal`]).
+const FIXED_CHAIN_VERSIONS: [u8; 6] = [6, 8, 16, 17, 12, 13];
+
+/// The pairs' among [`FIXED_CHAIN_VERSIONS`].
+const FIXED_CHAIN_PAIR_VERSIONS: [u8; 3] = [8, 17, 13];
+
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
-    if version == FIXED_FILE_VERSION || version == FIXED_PAIR_FILE_VERSION {
+    if FIXED_CHAIN_VERSIONS.contains(&version) {
         return Some(format!(
             "block proof version {version:#x}: a route 2 fixed-chain file{}, which this release no \
              longer verifies; verify it with the release that made it",
-            if version == FIXED_PAIR_FILE_VERSION {
+            if FIXED_CHAIN_PAIR_VERSIONS.contains(&version) {
                 " (a pair's)"
             } else {
                 ""
@@ -1847,13 +1855,46 @@ pub(crate) mod test_last {
 mod fixed_file_tests {
     use super::*;
 
-    /// Route 2's fixed chain is gone; its files (6, a pair's 8) are refused by name, not as an
-    /// unknown version.
+    /// Route 2's fixed chain is gone; its files (6, a pair's 8; the committed final's 16 / 17,
+    /// and 12 / 13 under the 160-bit suite) are refused by name, not as an unknown version, by
+    /// both readers (the last level's header and the published file's).
     #[test]
     fn a_fixed_chain_file_is_refused_by_name() {
-        for v in [FIXED_FILE_VERSION, FIXED_PAIR_FILE_VERSION] {
+        for (v, pair) in [
+            (6, false),
+            (8, true),
+            (16, false),
+            (17, true),
+            (12, false),
+            (13, true),
+        ] {
             let refusal = earlier_format_refusal(v).expect("a fixed-chain file is refused");
-            assert!(refusal.contains("route 2 fixed-chain file"), "{refusal}");
+            assert!(refusal.contains("route 2 fixed-chain file"), "{v}: {refusal}");
+            assert_eq!(refusal.contains("(a pair's)"), pair, "{v}: {refusal}");
+        }
+        // This build's own committed numbers are among them.
+        assert!(FIXED_CHAIN_VERSIONS.contains(&FIXED_FILE_VERSION));
+        assert!(FIXED_CHAIN_VERSIONS.contains(&FIXED_PAIR_FILE_VERSION));
+        assert!(FIXED_CHAIN_VERSIONS.contains(&FIXED_COMMITTED_FILE_VERSION));
+        assert!(FIXED_CHAIN_PAIR_VERSIONS.contains(&FIXED_COMMITTED_PAIR_FILE_VERSION));
+        // No current file of this build takes one of them.
+        for v in FIXED_CHAIN_VERSIONS {
+            assert_ne!(v, LAST_FILE_VERSION_COMPRESSION, "{v}");
+            assert_ne!(v, block_file_version(ProofCompression::Three), "{v}");
+        }
+        // The last level's header reader names it.
+        for v in FIXED_CHAIN_VERSIONS {
+            let mut file = vec![0u8; LAST_FILE_HEADER + 8];
+            file[..4].copy_from_slice(&LAST_FILE_MAGIC);
+            file[4] = v;
+            file[5] = ProofCompression::Four.code();
+            let refusal = compression_file_parts(
+                &file,
+                ProofCompression::Four,
+                LAST_FILE_VERSION_COMPRESSION,
+            )
+            .expect_err("a fixed-chain header is refused");
+            assert!(refusal.contains("route 2 fixed-chain file"), "{v}: {refusal}");
         }
     }
 }
