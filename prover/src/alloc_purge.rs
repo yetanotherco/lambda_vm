@@ -617,9 +617,9 @@ fn first_crossing(seen: &std::sync::atomic::AtomicU64, cycles: u64) -> bool {
 /// block this large); that costs a rare block time, never a proof.
 pub(crate) fn note_job_cycles(cycles: u64) {
     if first_crossing(&JOB_CYCLES, cycles) {
-        CROSSING_PURGE.store(true, std::sync::atomic::Ordering::Release);
+        let ticket = kept_purge_begins(&KEPT_PURGE);
         let crossing = move || {
-            if let Some(purge) = crossing_purge(&CROSSING_PURGE, gated_purge) {
+            if let Some(purge) = settled_purge(&KEPT_PURGE, ticket, gated_purge) {
                 eprintln!(
                     "ALLOC PURGE: job past {cycles} cycles, kept pages returned in {:.3}s · \
                      jemalloc resident {} to {} bytes",
@@ -638,67 +638,156 @@ pub(crate) fn note_job_cycles(cycles: u64) {
     }
 }
 
-/// Clears a crossing's in-flight flag however its purge ends (a return or an
-/// unwind), so no admission waits on a purge that will never finish.
-struct CrossingDone<'a>(&'a std::sync::atomic::AtomicBool);
+/// What the purge that made the job large did with the pages the last
+/// boundary kept, for the job in progress: a ticket naming that purge and its
+/// state, in one word ([`kept_word`]). Only that purge's own success writes
+/// [`KEPT_RETURNED`]; a purge that fails or unwinds writes [`KEPT_FAILED`],
+/// and a job's end ([`job_done`], [`JobEnd`]) puts a fresh [`KEPT_UNKNOWN`].
+/// A purge of an earlier job that ends late finds another ticket there and
+/// writes nothing.
+static KEPT_PURGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-impl Drop for CrossingDone<'_> {
+/// The next ticket of [`KEPT_PURGE`].
+static KEPT_TICKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// No purge has made this job large yet (or the job has just ended).
+const KEPT_UNKNOWN: u64 = 0;
+/// The job's purge of its kept pages is running.
+const KEPT_IN_FLIGHT: u64 = 1;
+/// The job's purge of its kept pages ran (or there were none to speak of).
+const KEPT_RETURNED: u64 = 2;
+/// The job's purge of its kept pages failed or unwound: they may still be held.
+const KEPT_FAILED: u64 = 3;
+
+/// A ticket and a state in one word.
+fn kept_word(ticket: u64, state: u64) -> u64 {
+    (ticket << 2) | state
+}
+
+/// The state of a [`kept_word`].
+fn kept_state(word: u64) -> u64 {
+    word & 3
+}
+
+/// A purge of the kept pages starts: a fresh ticket, in flight.
+fn kept_purge_begins(slot: &std::sync::atomic::AtomicU64) -> u64 {
+    let ticket = KEPT_TICKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    slot.store(
+        kept_word(ticket, KEPT_IN_FLIGHT),
+        std::sync::atomic::Ordering::Release,
+    );
+    ticket
+}
+
+/// The purge of `ticket` ends: its result, unless the slot moved on.
+fn kept_purge_ends(slot: &std::sync::atomic::AtomicU64, ticket: u64, returned: bool) {
+    let state = if returned { KEPT_RETURNED } else { KEPT_FAILED };
+    let _ = slot.compare_exchange(
+        kept_word(ticket, KEPT_IN_FLIGHT),
+        kept_word(ticket, state),
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    );
+}
+
+/// A job ends: nothing known of the next one's kept pages.
+fn kept_purge_resets(slot: &std::sync::atomic::AtomicU64) {
+    let ticket = KEPT_TICKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    slot.store(
+        kept_word(ticket, KEPT_UNKNOWN),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// Settles a purge's ticket however the purge ends: a return with a purge
+/// is [`KEPT_RETURNED`]; no purge, or an unwind, is [`KEPT_FAILED`]. So no
+/// admission waits on a purge that will never finish, and none reads a failed
+/// one as success.
+struct KeptSettle<'a> {
+    slot: &'a std::sync::atomic::AtomicU64,
+    ticket: u64,
+    returned: bool,
+}
+
+impl Drop for KeptSettle<'_> {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
+        kept_purge_ends(self.slot, self.ticket, self.returned);
     }
 }
 
-/// Runs a crossing's purge with its in-flight flag cleared at every exit.
-fn crossing_purge(
-    in_flight: &std::sync::atomic::AtomicBool,
+/// Runs the purge of `ticket` and settles it at every exit ([`KeptSettle`]).
+fn settled_purge(
+    slot: &std::sync::atomic::AtomicU64,
+    ticket: u64,
     purge: impl FnOnce() -> Option<Purge>,
 ) -> Option<Purge> {
-    let _done = CrossingDone(in_flight);
-    purge()
+    let mut settle = KeptSettle {
+        slot,
+        ticket,
+        returned: false,
+    };
+    let purge = purge();
+    settle.returned = purge.is_some();
+    purge
 }
 
 /// How long an admission waits for a crossing's purge in flight: 2 s. Past
-/// it the admission goes ahead (it may then read up to [`kept_cap`] of kept
-/// pages as room; a job-end purge takes under half a second on today's
-/// hosts) and says so.
+/// it the admission goes ahead and counts the allocator's freed pages as held
+/// (a job-end purge takes under half a second on today's hosts) and says so.
 const CROSSING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Waits, through the gate, until `in_flight` clears or `limit` passes;
-/// whether it cleared. The gate is only tried, never waited on, so a purge
-/// that stalls holding it cannot hold the admission past `limit`.
+/// Waits, through the gate, until the job's purge in `slot` is no longer in
+/// flight or `limit` passes; how it ended ([`Wait`]). Only a purge that
+/// returned the kept pages is [`Wait::Returned`]: one that failed or unwound,
+/// none at all this job, or a wait past `limit` leaves the admission counting
+/// the freed pages as held. The gate
+/// is only tried, never waited on, so a purge that stalls holding it cannot
+/// hold the admission past `limit`.
 fn wait_for_crossing(
-    in_flight: &std::sync::atomic::AtomicBool,
+    slot: &std::sync::atomic::AtomicU64,
     gate: &std::sync::Mutex<()>,
     limit: std::time::Duration,
-) -> bool {
+) -> Wait {
     use std::sync::TryLockError;
-    let cleared = || !in_flight.load(std::sync::atomic::Ordering::Acquire);
+    let settled = || {
+        let state = kept_state(slot.load(std::sync::atomic::Ordering::Acquire));
+        (state != KEPT_IN_FLIGHT).then_some(state)
+    };
     let start = std::time::Instant::now();
     loop {
-        let done = match gate.try_lock() {
-            Ok(_held) => cleared(),
+        let state = match gate.try_lock() {
+            Ok(_held) => settled(),
             Err(TryLockError::Poisoned(held)) => {
                 let _held = held.into_inner();
-                cleared()
+                settled()
             }
-            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::WouldBlock) => None,
         };
-        if done {
-            return true;
+        match state {
+            Some(KEPT_RETURNED) => return Wait::Returned,
+            Some(_) => return Wait::NotReturned,
+            None if start.elapsed() >= limit => return Wait::TimedOut,
+            None => std::thread::sleep(std::time::Duration::from_millis(1)),
         }
-        if start.elapsed() >= limit {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
-/// A crossing's purge is spawned and not yet done ([`note_job_cycles`]).
-static CROSSING_PURGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How an admission's wait for the job's purge ended ([`wait_for_crossing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    /// The purge returned the kept pages.
+    Returned,
+    /// The purge failed or unwound, or none ran this job.
+    NotReturned,
+    /// The purge was still running at the limit.
+    TimedOut,
+}
 
-/// The job is done: the next starts with no cycles seen.
+/// The job is done: the next starts with no cycles seen and nothing known of
+/// its kept pages.
 pub(crate) fn job_done() {
     JOB_CYCLES.store(0, std::sync::atomic::Ordering::Release);
+    kept_purge_resets(&KEPT_PURGE);
 }
 
 /// The most guest cycles the job in progress has seen, for a test.
@@ -716,18 +805,22 @@ pub(crate) fn set_job_cycles(cycles: u64) {
 /// Ends the job however it leaves (a proof, an error, an unwind): the next
 /// job's first large reading purges again.
 #[must_use]
-pub(crate) struct JobEnd<'a>(&'a std::sync::atomic::AtomicU64);
+pub(crate) struct JobEnd<'a>(
+    &'a std::sync::atomic::AtomicU64,
+    &'a std::sync::atomic::AtomicU64,
+);
 
 impl JobEnd<'static> {
     /// The job in progress.
     pub(crate) fn job() -> Self {
-        JobEnd(&JOB_CYCLES)
+        JobEnd(&JOB_CYCLES, &KEPT_PURGE)
     }
 }
 
 impl Drop for JobEnd<'_> {
     fn drop(&mut self) {
         self.0.store(0, std::sync::atomic::Ordering::Release);
+        kept_purge_resets(self.1);
     }
 }
 
@@ -742,33 +835,70 @@ impl Drop for JobEnd<'_> {
 /// ([`crate::block_whir::held_bytes_after`]).
 pub(crate) fn purge_kept_before_admission() -> bool {
     let crossed = first_crossing(&JOB_CYCLES, KEEP_CYCLES_MAX);
-    match admission_step(crossed, stats().map(|s| purgeable(&s))) {
-        AdmissionStep::Go => true,
-        AdmissionStep::Purge => match gated_purge() {
-            Some(purge) => {
-                eprintln!(
-                    "ALLOC PURGE: kept pages returned before an admission in {:.3}s · \
-                     jemalloc resident {} to {} bytes",
-                    purge.secs, purge.resident_before, purge.resident_after,
-                );
-                true
+    let step = admission_step(crossed, stats().map(|s| purgeable(&s)));
+    kept_returned_for_admission(step, &KEPT_PURGE, &KEPT_GATE, CROSSING_WAIT, gated_purge)
+}
+
+/// [`purge_kept_before_admission`] after its step: `slot` holds what the
+/// job's purge of its kept pages did, `purge` is the purge this call runs
+/// when it made the job large. True only when the kept pages are back (or
+/// there were none to speak of); a purge that fails or unwinds, here or on
+/// the crossing's thread, leaves `slot` saying so, and this call, and every
+/// later admission of the job, returns false.
+fn kept_returned_for_admission(
+    step: AdmissionStep,
+    slot: &std::sync::atomic::AtomicU64,
+    gate: &std::sync::Mutex<()>,
+    limit: std::time::Duration,
+    purge: impl FnOnce() -> Option<Purge>,
+) -> bool {
+    match step {
+        AdmissionStep::Go { crossed } => {
+            if crossed {
+                // This call made the job large with nothing kept to speak
+                // of: a later admission of the job has nothing to wait for.
+                let ticket = kept_purge_begins(slot);
+                kept_purge_ends(slot, ticket, true);
             }
-            None => {
-                eprintln!("ALLOC PURGE: no purge before an admission: freed pages count as held");
+            true
+        }
+        AdmissionStep::Purge => {
+            let ticket = kept_purge_begins(slot);
+            match settled_purge(slot, ticket, purge) {
+                Some(purge) => {
+                    eprintln!(
+                        "ALLOC PURGE: kept pages returned before an admission in {:.3}s · \
+                         jemalloc resident {} to {} bytes",
+                        purge.secs, purge.resident_before, purge.resident_after,
+                    );
+                    true
+                }
+                None => {
+                    eprintln!(
+                        "ALLOC PURGE: no purge before an admission: freed pages count as held"
+                    );
+                    false
+                }
+            }
+        }
+        AdmissionStep::Wait => match wait_for_crossing(slot, gate, limit) {
+            Wait::Returned => true,
+            Wait::NotReturned => {
+                eprintln!(
+                    "ALLOC PURGE: the job's purge of its kept pages did not return them: freed \
+                     pages count as held"
+                );
                 false
             }
-        },
-        AdmissionStep::Wait => {
-            let waited = wait_for_crossing(&CROSSING_PURGE, &KEPT_GATE, CROSSING_WAIT);
-            if !waited {
+            Wait::TimedOut => {
                 eprintln!(
                     "ALLOC PURGE: an admission went ahead after {}s without the crossing's \
                      purge: freed pages count as held",
-                    CROSSING_WAIT.as_secs()
+                    limit.as_secs()
                 );
+                false
             }
-            waited
-        }
+        },
     }
 }
 
@@ -776,7 +906,8 @@ pub(crate) fn purge_kept_before_admission() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionStep {
     /// Nothing kept to speak of (or no allocator reading): no purge, no wait.
-    Go,
+    /// `crossed` when this call made the job large.
+    Go { crossed: bool },
     /// This call made the job large: it purges, on its own thread.
     Purge,
     /// A cycle crossing made the job large first: wait for its purge.
@@ -794,7 +925,7 @@ fn admission_step(crossed: bool, purgeable: Option<u64>) -> AdmissionStep {
                 AdmissionStep::Wait
             }
         }
-        _ => AdmissionStep::Go,
+        _ => AdmissionStep::Go { crossed },
     }
 }
 
@@ -961,10 +1092,16 @@ mod tests {
         );
         assert_eq!(
             admission_step(true, Some(KEPT_NOTHING - 1)),
-            AdmissionStep::Go
+            AdmissionStep::Go { crossed: true }
         );
-        assert_eq!(admission_step(false, Some(0)), AdmissionStep::Go);
-        assert_eq!(admission_step(true, None), AdmissionStep::Go);
+        assert_eq!(
+            admission_step(false, Some(0)),
+            AdmissionStep::Go { crossed: false }
+        );
+        assert_eq!(
+            admission_step(true, None),
+            AdmissionStep::Go { crossed: true }
+        );
         use crate::tables::blake2b::{KEPT_PAGES_ROUNDS, purges_kept_pages};
         assert!(!purges_kept_pages(KEPT_PAGES_ROUNDS - 1));
         assert!(purges_kept_pages(KEPT_PAGES_ROUNDS));
@@ -983,57 +1120,250 @@ mod tests {
         )));
     }
 
-    /// A crossing's purge that panics still clears its flag, and an admission
-    /// waiting on a flag that never clears goes ahead at its limit.
+    /// A crossing's purge that panics still settles its ticket, and an
+    /// admission waiting on a purge that never settles goes ahead at its
+    /// limit, counting the freed pages as held.
     #[test]
     fn a_crossing_purge_that_dies_never_blocks_an_admission() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let in_flight = AtomicBool::new(true);
+        use std::sync::atomic::AtomicU64;
+        let slot = AtomicU64::new(0);
+        let ticket = kept_purge_begins(&slot);
         let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crossing_purge(&in_flight, || panic!("the purge died"))
+            settled_purge(&slot, ticket, || panic!("the purge died"))
         }));
         assert!(died.is_err());
-        assert!(!in_flight.load(Ordering::Acquire), "the flag cleared");
         let gate = std::sync::Mutex::new(());
-        assert!(wait_for_crossing(
-            &in_flight,
-            &gate,
-            std::time::Duration::ZERO
-        ));
-        let stuck = AtomicBool::new(true);
+        assert_eq!(
+            wait_for_crossing(&slot, &gate, std::time::Duration::ZERO),
+            Wait::NotReturned
+        );
+        let stuck = AtomicU64::new(0);
+        kept_purge_begins(&stuck);
         let limit = std::time::Duration::from_millis(20);
         let start = std::time::Instant::now();
-        assert!(!wait_for_crossing(&stuck, &gate, limit), "it went ahead");
+        assert_eq!(
+            wait_for_crossing(&stuck, &gate, limit),
+            Wait::TimedOut,
+            "it went ahead"
+        );
         assert!(start.elapsed() >= limit);
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
         // A purge that stalls holding the gate: the wait still ends at its
-        // limit, even with the flag already clear.
+        // limit, even with the purge already settled.
+        let done = AtomicU64::new(0);
+        let ticket = kept_purge_begins(&done);
+        kept_purge_ends(&done, ticket, true);
         let held = gate.lock().unwrap();
         let start = std::time::Instant::now();
-        assert!(
-            !wait_for_crossing(&in_flight, &gate, limit),
+        assert_eq!(
+            wait_for_crossing(&done, &gate, limit),
+            Wait::TimedOut,
             "it went ahead"
         );
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
         drop(held);
-        assert!(wait_for_crossing(&in_flight, &gate, limit));
+        assert_eq!(wait_for_crossing(&done, &gate, limit), Wait::Returned);
     }
 
-    /// A job that fails still ends: its guard resets what it saw, so the next
-    /// job's first large reading fires again.
+    /// The pages a resident job holds when its kept pages may still be there:
+    /// 60 GiB resident, 21 GiB of them freed-and-dirty (the memory target
+    /// tests' reading). An admission that has them back charges 39 GiB, one
+    /// that does not charges all 60.
+    fn admission_charge(kept_returned: bool) -> u64 {
+        const GIB: usize = 1 << 30;
+        let stats = Some(AllocStats {
+            resident: 30 * GIB,
+            active: 9 * GIB,
+            ..AllocStats::default()
+        });
+        crate::block_whir::held_for(Some(60 * GIB), stats, kept_returned)
+    }
+
+    /// A purge that ran and returned the pages.
+    fn a_purge_that_returned() -> Option<Purge> {
+        Some(Purge {
+            secs: 0.0,
+            resident_before: 30 << 30,
+            resident_after: 9 << 30,
+        })
+    }
+
+    /// An admission that waits on the crossing's purge charges the full
+    /// resident set when that purge failed, by an error return or a panic:
+    /// only a purge that returned the pages takes them off. The purge that
+    /// made the job large, run by the admission itself, too.
+    #[test]
+    fn an_admission_after_a_failed_kept_purge_charges_the_full_resident_set() {
+        use std::sync::atomic::AtomicU64;
+        const GIB: u64 = 1 << 30;
+        let gate = std::sync::Mutex::new(());
+        let limit = std::time::Duration::from_secs(1);
+        let unreached = || -> Option<Purge> { panic!("a waiting admission never purges") };
+        // The crossing's thread: an error return, then a panic.
+        let failed = AtomicU64::new(0);
+        let ticket = kept_purge_begins(&failed);
+        assert!(settled_purge(&failed, ticket, || None).is_none());
+        let returned_back =
+            kept_returned_for_admission(AdmissionStep::Wait, &failed, &gate, limit, unreached);
+        assert!(!returned_back, "an error return is no purge");
+        assert_eq!(admission_charge(returned_back), 60 * GIB);
+        let died = AtomicU64::new(0);
+        let ticket = kept_purge_begins(&died);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            settled_purge(&died, ticket, || panic!("the purge died"))
+        }));
+        assert!(unwound.is_err());
+        let returned_back =
+            kept_returned_for_admission(AdmissionStep::Wait, &died, &gate, limit, unreached);
+        assert!(!returned_back, "a panic is no purge");
+        assert_eq!(admission_charge(returned_back), 60 * GIB);
+        // The admission that made the job large purges itself: an error
+        // return charges in full, there and at every later admission of the
+        // job; a panic leaves the slot failed for the job's later admissions.
+        let own = AtomicU64::new(0);
+        assert!(!kept_returned_for_admission(
+            AdmissionStep::Purge,
+            &own,
+            &gate,
+            limit,
+            || None
+        ));
+        assert!(!kept_returned_for_admission(
+            AdmissionStep::Wait,
+            &own,
+            &gate,
+            limit,
+            unreached
+        ));
+        let own_died = AtomicU64::new(0);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            kept_returned_for_admission(AdmissionStep::Purge, &own_died, &gate, limit, || {
+                panic!("the purge died")
+            })
+        }));
+        assert!(unwound.is_err());
+        assert!(!kept_returned_for_admission(
+            AdmissionStep::Wait,
+            &own_died,
+            &gate,
+            limit,
+            unreached
+        ));
+        // No purge of the kept pages this job at all: nothing says they are
+        // back.
+        let none = AtomicU64::new(0);
+        kept_purge_resets(&none);
+        assert!(!kept_returned_for_admission(
+            AdmissionStep::Wait,
+            &none,
+            &gate,
+            limit,
+            unreached
+        ));
+    }
+
+    /// A purge that returns the pages keeps #1107's admission: the wait for
+    /// the crossing's purge, the admission's own purge and an admission with
+    /// nothing kept all take the freed pages off the resident set, and a
+    /// later admission of the same job does too.
+    #[test]
+    fn an_admission_after_a_kept_purge_that_returned_them_is_unchanged() {
+        use std::sync::atomic::AtomicU64;
+        const GIB: u64 = 1 << 30;
+        let gate = std::sync::Mutex::new(());
+        let limit = std::time::Duration::from_secs(1);
+        let unreached = || -> Option<Purge> { panic!("a waiting admission never purges") };
+        // The crossing's purge, on its own thread, while the admission waits.
+        let slot: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let ticket = kept_purge_begins(slot);
+        let crossing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            settled_purge(slot, ticket, a_purge_that_returned)
+        });
+        let returned_back =
+            kept_returned_for_admission(AdmissionStep::Wait, slot, &gate, limit, unreached);
+        assert!(crossing.join().unwrap().is_some());
+        assert!(returned_back);
+        assert_eq!(admission_charge(returned_back), 39 * GIB);
+        // The admission's own purge, then a later admission of the job.
+        let own = AtomicU64::new(0);
+        assert!(kept_returned_for_admission(
+            AdmissionStep::Purge,
+            &own,
+            &gate,
+            limit,
+            a_purge_that_returned
+        ));
+        assert!(kept_returned_for_admission(
+            AdmissionStep::Wait,
+            &own,
+            &gate,
+            limit,
+            unreached
+        ));
+        // Nothing kept to speak of: no purge, and the job's later admission
+        // has nothing to wait for.
+        let nothing = AtomicU64::new(0);
+        assert!(kept_returned_for_admission(
+            AdmissionStep::Go { crossed: true },
+            &nothing,
+            &gate,
+            limit,
+            unreached
+        ));
+        assert!(kept_returned_for_admission(
+            AdmissionStep::Wait,
+            &nothing,
+            &gate,
+            limit,
+            unreached
+        ));
+        assert!(kept_returned_for_admission(
+            AdmissionStep::Go { crossed: false },
+            &AtomicU64::new(0),
+            &gate,
+            limit,
+            unreached
+        ));
+    }
+
+    /// A purge of an earlier job that settles late writes nothing over the
+    /// next job's: the job's end moved the ticket on.
+    #[test]
+    fn a_late_purge_of_an_earlier_job_settles_nothing() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let slot = AtomicU64::new(0);
+        let earlier = kept_purge_begins(&slot);
+        kept_purge_resets(&slot);
+        kept_purge_ends(&slot, earlier, true);
+        assert_eq!(kept_state(slot.load(Ordering::Acquire)), KEPT_UNKNOWN);
+        let now = kept_purge_begins(&slot);
+        kept_purge_ends(&slot, earlier, true);
+        assert_eq!(kept_state(slot.load(Ordering::Acquire)), KEPT_IN_FLIGHT);
+        kept_purge_ends(&slot, now, false);
+        assert_eq!(kept_state(slot.load(Ordering::Acquire)), KEPT_FAILED);
+    }
+
+    /// A job that fails still ends: its guard resets what it saw and what its
+    /// purge did, so the next job's first large reading fires again and its
+    /// admissions read nothing of this job's purge.
     #[test]
     fn a_failed_job_leaves_the_gate_reset() {
         use std::sync::atomic::{AtomicU64, Ordering};
         let seen = AtomicU64::new(0);
-        let job = |seen: &AtomicU64| -> Result<(), String> {
-            let _end = JobEnd(seen);
+        let kept = AtomicU64::new(0);
+        let job = |seen: &AtomicU64, kept: &AtomicU64| -> Result<(), String> {
+            let _end = JobEnd(seen, kept);
             assert!(first_crossing(seen, 2 * KEEP_CYCLES_MAX));
+            let ticket = kept_purge_begins(kept);
+            kept_purge_ends(kept, ticket, true);
             let proved: Result<(), String> = Err("the block did not prove".into());
             proved?;
             Ok(())
         };
-        assert!(job(&seen).is_err());
+        assert!(job(&seen, &kept).is_err());
         assert_eq!(seen.load(Ordering::Acquire), 0);
+        assert_eq!(kept_state(kept.load(Ordering::Acquire)), KEPT_UNKNOWN);
         assert!(first_crossing(&seen, KEEP_CYCLES_MAX), "the next job fires");
     }
 
