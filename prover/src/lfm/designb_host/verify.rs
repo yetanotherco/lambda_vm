@@ -138,21 +138,33 @@ pub(crate) fn check_macros_pin(
 }
 
 /// ★ The level-1 ROM ([`KEY_ENV`]) is taken only if the verifier key pins the digest of the bytes
-/// this process parsed (a version-6 key, [`super::super::verifier_key::VerifierKey::designb_rom`]):
-/// a ROM under no key, under a key that pins none, or whose parsed bytes are not the pinned ones is
-/// refused by name. The path is never read again: the digest is [`ReleaseKey::file_digest`], of the
-/// bytes [`parse_rom`] read. No ROM given: nothing (the key's pin, if any, names no file in use).
+/// this process read (a version-6 key, [`super::super::verifier_key::VerifierKey::designb_rom`]):
+/// a ROM under no key, under a key that pins none, or whose bytes are not the pinned ones is
+/// refused by name, BEFORE one of its bytes is parsed ([`pin_then_parse`]): the parser only ever
+/// reads a file the key vouches for. A file that holds the pin is parsed here (once a process),
+/// so one that does not parse is refused here too. The path is never read again: the digest is
+/// of the bytes [`rom_as_read`] read, the same bytes [`parse_rom`] then takes. No ROM given:
+/// nothing (the key's pin, if any, names no file in use).
 pub(crate) fn check_rom_pin(
     key: Option<&super::super::verifier_key::VerifierKey>,
 ) -> Result<(), String> {
-    match release_key()? {
-        Some(rom) => rom_pin_holds(
-            &rom.path,
-            &rom.file_digest,
-            key.and_then(|k| k.designb_rom()),
-        ),
+    match rom_as_read()? {
+        Some(file) => pin_then_parse(file, key.and_then(|k| k.designb_rom()), || {
+            release_key().map(|_| ())
+        }),
         None => Ok(()),
     }
+}
+
+/// [`check_rom_pin`]'s order: the digest of the file's bytes against the key's `pin` first, and
+/// only a file that holds it reaches `parse`.
+fn pin_then_parse(
+    file: &RomRead,
+    pin: Option<[u8; 32]>,
+    parse: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    rom_pin_holds(&file.path, &file.digest, pin)?;
+    parse()
 }
 
 /// [`check_rom_pin`]'s rule: the parsed ROM's digest `digest` (of the file at `path`) against the
@@ -284,31 +296,88 @@ pub(crate) struct ReleaseKey {
     pub(crate) path: String,
 }
 
-/// The key [`KEY_ENV`] names, read once per process; `None` when the variable is unset.
-pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
-    static KEY: OnceLock<Result<Option<ReleaseKey>, String>> = OnceLock::new();
-    KEY.get_or_init(|| match std::env::var(KEY_ENV) {
+/// The ROM file [`KEY_ENV`] names, as read: its path, the BLAKE3 of its bytes, and the bytes
+/// themselves until [`release_key`] parses them. Nothing here looks inside the file.
+pub(crate) struct RomRead {
+    path: String,
+    digest: [u8; 32],
+    read: std::time::Duration,
+    bytes: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+impl RomRead {
+    fn of(path: String, bytes: Vec<u8>, read: std::time::Duration) -> Self {
+        Self {
+            path,
+            digest: *blake3::hash(&bytes).as_bytes(),
+            read,
+            bytes: std::sync::Mutex::new(Some(bytes)),
+        }
+    }
+
+    /// The bytes, once: the parser's.
+    fn take(&self) -> Option<Vec<u8>> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// The file [`KEY_ENV`] names, read and hashed once a process and not parsed; `None` when the
+/// variable is unset. A verify holds its digest to the key's pin before [`release_key`] parses it
+/// ([`check_rom_pin`]).
+fn rom_as_read() -> Result<Option<&'static RomRead>, String> {
+    static FILE: OnceLock<Result<Option<RomRead>, String>> = OnceLock::new();
+    FILE.get_or_init(|| match std::env::var(KEY_ENV) {
         Ok(path) => {
             let t = std::time::Instant::now();
             let bytes = std::fs::read(&path)
                 .map_err(|e| format!("the design B release key {path}: {e}"))?;
-            let rom =
-                parse_rom(&bytes).map_err(|e| format!("the design B release key {path}: {e}"))?;
-            let facts = rom.par_iter().map(|(h, b)| (*h, Facts::of(b))).collect();
-            eprintln!(
-                "DBV KEY: the release key read in {:.0} ms ({} bodies; ids, order and digest \
-                 checked; made once a process)",
-                t.elapsed().as_secs_f64() * 1e3,
-                rom.len()
-            );
-            Ok(Some(ReleaseKey {
-                rom,
-                facts,
-                file_digest: *blake3::hash(&bytes).as_bytes(),
-                path,
-            }))
+            let read = t.elapsed();
+            Ok(Some(RomRead::of(path, bytes, read)))
         }
         Err(_) => Ok(None),
+    })
+    .as_ref()
+    .map(Option::as_ref)
+    .map_err(Clone::clone)
+}
+
+/// Whether a ROM file is named and was read ([`KEY_ENV`]). Parses nothing.
+pub(crate) fn rom_given() -> bool {
+    matches!(rom_as_read(), Ok(Some(_)))
+}
+
+/// The key [`KEY_ENV`] names, parsed once per process from the bytes [`rom_as_read`] read; `None`
+/// when the variable is unset. A verify entry asks [`check_rom_pin`] first, which parses only a
+/// file the verifier key pins; a caller with no key (a prover, a release tool) parses its own
+/// file.
+pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
+    static KEY: OnceLock<Result<Option<ReleaseKey>, String>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let Some(file) = rom_as_read()? else {
+            return Ok(None);
+        };
+        let path = &file.path;
+        let t = std::time::Instant::now();
+        let bytes = file.take().ok_or_else(|| {
+            format!("the design B release key {path}: its bytes were parsed already")
+        })?;
+        let rom = parse_rom(&bytes).map_err(|e| format!("the design B release key {path}: {e}"))?;
+        let facts = rom.par_iter().map(|(h, b)| (*h, Facts::of(b))).collect();
+        eprintln!(
+            "DBV KEY: the release key read in {:.0} ms ({} bodies; ids, order and digest \
+             checked; made once a process)",
+            (file.read + t.elapsed()).as_secs_f64() * 1e3,
+            rom.len()
+        );
+        Ok(Some(ReleaseKey {
+            rom,
+            facts,
+            file_digest: file.digest,
+            path: path.clone(),
+        }))
     })
     .as_ref()
     .map(Option::as_ref)
@@ -319,14 +388,19 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
 /// bytes), the body count, then per body its template id (u128), label, instruction count, word
 /// count, first value word, and per chip its rows, width and cells (a canonical u64 constant and
 /// a u32 word each). Refuses a truncated or overlong file, a repeated id, a chip whose cells are
-/// not rows times width, a cell whose word is past the body's words, a body stored under an id
-/// that is not its template's ([`super::body_id`]), bodies out of positional order and a digest
-/// that differs from the one recomputed ([`super::rom_digest_of`]).
+/// not rows times width, a cell whose word is past the body's words, a constant that is not below
+/// the field's modulus (each constant has one encoding), a body stored under an id that is not its
+/// template's ([`super::body_id`]), bodies out of positional order and a digest that differs from
+/// the one recomputed ([`super::rom_digest_of`]). Every length is checked against the bytes left
+/// before anything is reserved for it, and no sum or product of lengths can wrap.
 pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
+    /// The Goldilocks modulus.
+    const P: u64 = 0xffff_ffff_0000_0001;
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> {
-        let s = d
-            .get(at..at + n)
+        let s = at
+            .checked_add(n)
+            .and_then(|end| d.get(at..end))
             .ok_or_else(|| format!("truncated at byte {at}"))?;
         at += n;
         Ok(s)
@@ -358,14 +432,21 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
         for c in 0..NUM_CHIPS {
             rows[c] = u32_(take(4)?);
             width[c] = u32_(take(4)?) as usize;
-            let k = u64_(take(8)?) as usize;
-            if k != rows[c] as usize * width[c] {
+            let k = u64_(take(8)?);
+            // Two u32 factors: their product fits a u64.
+            if k != u64::from(rows[c]) * width[c] as u64 {
                 return Err(format!(
                     "body {b} ({h:032x}) chip {c}: {k} cells for {} rows of {}",
                     rows[c], width[c]
                 ));
             }
-            let cells = take(k * 12)?;
+            let size = usize::try_from(k)
+                .ok()
+                .and_then(|k| k.checked_mul(12))
+                .ok_or_else(|| format!("body {b} ({h:032x}) chip {c}: {k} cells"))?;
+            // The cells are in the file before room is made for them.
+            let cells = take(size)?;
+            let k = size / 12;
             cst[c].reserve(k);
             word[c].reserve(k);
             for cell in cells.chunks_exact(12) {
@@ -375,7 +456,14 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
                         "body {b} ({h:032x}) chip {c}: a cell of word {w} of {n_words}"
                     ));
                 }
-                cst[c].push(FE::from(u64_(&cell[..8])));
+                let v = u64_(&cell[..8]);
+                if v >= P {
+                    return Err(format!(
+                        "body {b} ({h:032x}) chip {c}: a constant {v:#x} that is not below the \
+                         field's modulus"
+                    ));
+                }
+                cst[c].push(FE::from(v));
                 word[c].push(w);
             }
         }
@@ -2799,6 +2887,74 @@ mod tests {
         // A changed cell constant under the honest body's id.
         let a2 = body(&[(0, 0), (2, 0)], 3);
         assert!(refused(&rom_file(&[(ia, &a2)], digest)).contains("not its template's id"));
+    }
+
+    /// The key reader refuses a constant that is not below the field's modulus (the same value
+    /// has one encoding only), and cell counts whose byte size wraps, without reserving for them.
+    #[test]
+    fn rom_reader_refuses_a_constant_past_the_modulus_and_a_wrapping_size() {
+        const P: u64 = 0xffff_ffff_0000_0001;
+        let a = body(&[(5, 0), (1, 0)], 3);
+        let good = rom_bytes(&[&a]);
+        parse_rom(&good).expect("a well-formed key");
+        // The first cell's constant, 5, written as 5 + p: the same field element.
+        let five = good
+            .windows(8)
+            .position(|w| w == 5u64.to_le_bytes())
+            .expect("the constant 5");
+        let mut big = good.clone();
+        big[five..five + 8].copy_from_slice(&(5 + P).to_le_bytes());
+        assert_eq!(FE::from(5 + P), FE::from(5u64));
+        assert!(refused(&big).contains("not below the field's modulus"));
+        // Chip 0 with 2^31 rows of 2^31: 2^62 cells, whose 12 bytes each wrap to 0 in a u64.
+        // Before: `take(0)` passed and 2^62 cells were reserved. Now the size is refused.
+        let mut v = b"DBROM002".to_vec();
+        v.extend_from_slice(&[0; 32]);
+        v.extend_from_slice(&1u64.to_le_bytes());
+        v.extend_from_slice(&0u128.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        for word in [1u32, 1, 1, 1 << 31, 1 << 31] {
+            v.extend_from_slice(&word.to_le_bytes());
+        }
+        v.extend_from_slice(&(1u64 << 62).to_le_bytes());
+        assert!(refused(&v).contains("4611686018427387904 cells"));
+        // A label length past the file's end reads as truncated.
+        let mut long = b"DBROM002".to_vec();
+        long.extend_from_slice(&[0; 32]);
+        long.extend_from_slice(&1u64.to_le_bytes());
+        long.extend_from_slice(&0u128.to_le_bytes());
+        long.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(refused(&long).contains("truncated"));
+    }
+
+    /// ★ The ROM is held to the key's pin before it is parsed: under a key that pins no ROM, or
+    /// another one, the refusal is the pin's and the parser is never called (the file's bytes
+    /// are still held, whatever they are); under the key that pins these bytes it is called.
+    #[test]
+    fn a_rom_off_the_keys_pin_is_refused_before_it_is_parsed() {
+        let file = RomRead::of(
+            "rom.bin".into(),
+            b"no parser takes this".to_vec(),
+            std::time::Duration::ZERO,
+        );
+        let parsed = std::cell::Cell::new(0);
+        let parse = || {
+            parsed.set(parsed.get() + 1);
+            parse_rom(&file.take().expect("the bytes, once")).map(|_| ())
+        };
+        let other = *blake3::hash(b"another ROM").as_bytes();
+        let why = pin_then_parse(&file, Some(other), parse).unwrap_err();
+        assert!(
+            why.contains("is not the one the verifier key pins"),
+            "{why}"
+        );
+        let why = pin_then_parse(&file, None, parse).unwrap_err();
+        assert!(why.contains("pins no ROM"), "{why}");
+        assert_eq!(parsed.get(), 0, "an unpinned file reached the parser");
+        // Under its own pin the file is parsed, and refused for what it holds.
+        let why = pin_then_parse(&file, Some(file.digest), parse).unwrap_err();
+        assert_eq!((parsed.get(), why.as_str()), (1, "not a DBROM002 file"));
+        assert!(file.take().is_none());
     }
 
     /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.
