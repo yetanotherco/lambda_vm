@@ -173,7 +173,10 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   selector, with virtual carries; the repacked sum `next_pc_unmasked` is virtual
   too. The low bit is cleared by a `BYTE_ALU[AND, unmasked_low_byte, 254]`
   lookup, so `next_pc_low[0]` has no constraint of its own: both its value and
-  its byte-ness come from that guarantee. No `BranchCore.lean`: the arithmetic
+  its byte-ness come from that guarantee. `branchResult` clears bit 0 on every
+  jump, where RISC-V clears it only for `JALR`; the two agree when the target is
+  even, which for branches and `JAL` the CPU and decoder guarantee outside this
+  model. No `BranchCore.lean`: the arithmetic
   is two carries and a bit-clear, smaller than LT's. The asymmetry that holds
   the chip up is that `ARE_BYTES[μ, next_pc_low[1]]` fires with multiplicity `1`
   on every row while `BYTE_ALU` and the three `IS_HALF` fire with `μ`, so the
