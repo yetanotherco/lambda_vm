@@ -526,7 +526,9 @@ impl WordSum {
         let two128 = two64 * two64;
         FEE::new(core::array::from_fn(|i| {
             let lo = self.lo[i];
-            FE::from(lo as u64) + FE::from((lo >> 64) as u64) * two64 + FE::from(self.wraps[i]) * two128
+            FE::from(lo as u64)
+                + FE::from((lo >> 64) as u64) * two64
+                + FE::from(self.wraps[i]) * two128
         }))
     }
 }
@@ -2151,7 +2153,9 @@ pub(crate) mod tests {
             assert_eq!(word_sum(&terms), field_sum(&terms), "{n} terms of p - 1");
         }
         for i in 0..EXT_DEGREE {
-            let one = FEE::new(core::array::from_fn(|j| if j == i { pm1 } else { FE::zero() }));
+            let one = FEE::new(core::array::from_fn(
+                |j| if j == i { pm1 } else { FE::zero() },
+            ));
             let terms = vec![(u64::MAX, one); 4097];
             assert_eq!(word_sum(&terms), field_sum(&terms), "coordinate {i}");
         }
