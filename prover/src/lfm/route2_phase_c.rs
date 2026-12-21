@@ -1196,19 +1196,6 @@ pub(crate) fn emit_cpu_ts_bases(
         .ok_or("route 2 D10: no REGISTER record kind")?;
     let total = b.mul(rows_before, stride);
     let fpts = b.add(total, one);
-    // TEST FAULT (feature `r2-fault`; must not exist in any PR): `d10-fpts-bump` moves REGISTER's
-    // cell by 4 (one CPU row): the bus fingerprint moves, level 1 must refuse.
-    #[cfg(feature = "r2-fault")]
-    let fpts = if matches!(
-        super::route2_open::r2_fault_word().as_deref(),
-        Some("d10-fpts-bump" | "d10-fpts-bump-noassert")
-    ) {
-        eprintln!("R2FAULT d10-fpts-bump: REGISTER final_pc_ts + 4");
-        let four = b.felt_const(FE::from(4u64));
-        b.add(fpts, four)
-    } else {
-        fpts
-    };
     for (r, k) in kinds.iter().enumerate() {
         if usize::from(k.1) == register {
             out[r] = Some(fpts);
@@ -1237,22 +1224,6 @@ pub(crate) fn emit_page_base_halves(b: &mut LfmBuilder, aux: Felt) -> (Felt, Fel
     let lo = b.mul(low20, page);
     let ext = b.felt_const(FE::from(0xFFFF_F800u64));
     let hi = b.mul_add(sign, ext, mid11);
-    // TEST FAULTS (feature `r2-fault`; must not exist in any PR; review R-ROUTE2-D10B L1):
-    // `d10-page-nosign` drops the sign term (base_hi = mid11: wrong only on the stack page);
-    // `d10-page-hi-bump` adds one to base_hi alone (base_lo kept).
-    #[cfg(feature = "r2-fault")]
-    let hi = match super::route2_open::r2_fault_word().as_deref() {
-        Some("d10-page-nosign") => {
-            eprintln!("R2FAULT d10-page-nosign: base_hi without the sign term");
-            mid11
-        }
-        Some("d10-page-hi-bump") => {
-            eprintln!("R2FAULT d10-page-hi-bump: base_hi + 1, base_lo kept");
-            let one = b.felt_const(FE::one());
-            b.add(hi, one)
-        }
-        _ => hi,
-    };
     (lo, hi)
 }
 
@@ -1731,62 +1702,14 @@ fn tie_cap_dropped() -> bool {
     false
 }
 
-/// Test fault (r2-fault `routed-*-notie`): the walk tie dropped.
-#[cfg(feature = "r2-fault")]
-fn walk_tie_dropped() -> bool {
-    matches!(
-        super::route2_open::r2_fault_word().as_deref(),
-        Some(
-            "routed-slot-move-notie"
-                | "routed-present-flip-notie"
-                | "routed-present-flip-nochunknotie"
-                | "routed-local-slot-move-notie"
-                | "routed-local-present-flip-nochunknotie"
-                | "routed-page-slot-move-notie"
-                | "routed-local-f-slot-move-notie"
-                | "phasec-walk-swap-notierank"
-                | "phasec-walk-swap-partonly"
-                | "phasec-walk-swap-rebuiltonly"
-                | "phasec-walk-swap-bare"
-        )
-    )
-}
-#[cfg(not(feature = "r2-fault"))]
 fn walk_tie_dropped() -> bool {
     false
 }
 
-/// Test fault (r2-fault `phasec-rank-swap-noassert`): the walk's rank asserts dropped.
-#[cfg(feature = "r2-fault")]
-fn rank_assert_dropped() -> bool {
-    matches!(
-        super::route2_open::r2_fault_word().as_deref(),
-        Some(
-            "phasec-rank-swap-noassert"
-                | "slot-absent-rank-noassert"
-                | "phasec-rank-swap-bare"
-                | "phasec-walk-swap-notierank"
-                | "phasec-walk-swap-partonly"
-                | "phasec-walk-swap-rebuiltonly"
-                | "phasec-walk-swap-bare"
-        )
-    )
-}
 
-/// Test fault (r2-fault `phasec-walk-swap-nopart*` / `-bare`): the partition's walk dropped
-/// (the count from the cells alone).
-#[cfg(feature = "r2-fault")]
-fn partition_dropped() -> bool {
-    matches!(
-        super::route2_open::r2_fault_word().as_deref(),
-        Some("phasec-walk-swap-rebuiltonly" | "phasec-walk-swap-bare")
-    )
-}
-#[cfg(not(feature = "r2-fault"))]
 fn partition_dropped() -> bool {
     false
 }
-#[cfg(not(feature = "r2-fault"))]
 fn rank_assert_dropped() -> bool {
     false
 }
@@ -1852,7 +1775,7 @@ pub(crate) fn emit_group_stride(b: &mut LfmBuilder, lambda: Ext, any: Option<Fel
     }
 }
 
-/// A test-only deviation of [`emit_phase_c_in_leaf`]'s closing check (the r2-fault arms
+/// A test-only deviation of [`emit_phase_c_in_leaf`]'s closing check (the tests'
 /// `phasec-bump` / `phasec-bump-noassert`): the rebuilt sum plus one, asserted or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RebuiltFault {
@@ -2387,7 +2310,7 @@ pub(crate) fn emit_phase_c_in_leaf(
 /// cells at the walk cell; an absent slot's rank is zero (`ρ_s·(1 − present_s) = 0`). The walk
 /// tiles the member-ordered stream (`emit_member_partition`), so step `i` is member rank `i` and a
 /// slot whose claim is read at `ρ_s` reads its own member's. `dropped` (test fault only) emits
-/// nothing. Prints the asserts' address range under the r2-fault build.
+/// nothing.
 pub(crate) fn emit_rank_binding(
     b: &mut LfmBuilder,
     rank: &[Felt],
@@ -2419,10 +2342,6 @@ pub(crate) fn emit_rank_binding(
             let z = b.mul(r, not);
             b.assert_eq(z, zero);
         }
-    }
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_word().is_some() {
-        eprintln!("R2FAULT rank asserts addr [{a0}, {})", b.next_addr());
     }
     let _ = a0;
 }
@@ -2535,59 +2454,18 @@ pub(crate) mod leg_faults {
     }
 }
 
-/// The leg mutation in force: the thread's (tests), or the card arms' words (feature `r2-fault`,
-/// prototype only; must not exist in any PR): `m4-ramp-bump-noassert` drops the value asserts,
-/// `m4-pagew-aux-bump-nopin` the aux pin.
+/// The leg mutation in force: the thread's (tests), else honest.
 fn leg_mutation() -> LegMutation {
     #[cfg(test)]
     if leg_faults::get() != LegMutation::Honest {
         return leg_faults::get();
     }
-    #[cfg(feature = "r2-fault")]
-    match super::route2_open::r2_fault_word().as_deref() {
-        Some("m4-ramp-bump-noassert" | "m4-ts-bump-noassert") => {
-            return LegMutation::NoValueAssert;
-        }
-        Some("m4-pagew-aux-bump-nopin") => return LegMutation::NoAuxPin,
-        _ => {}
-    }
     LegMutation::Honest
 }
 
-/// Card arms (feature `r2-fault`; must not exist in any PR): which slot's leg is bumped, by list
-/// position: `m4-ramp-bump[-noassert]` the first PRESENT ramp (PAGE_Z / PAGE_P) slot's OFFSET
-/// value plus one; `m4-pagew-aux-bump[-nopin]` the first PAGE_W slot's pinned aux plus one.
+/// Which slot's leg a mutation bumps: none (the card arms that chose one are removed).
 #[allow(unused_variables)]
 fn leg_bump_at(legs: &[SlotLeg], present: &[bool]) -> Option<usize> {
-    #[cfg(feature = "r2-fault")]
-    {
-        let word = super::route2_open::r2_fault_word();
-        let at = match word.as_deref() {
-            Some("m4-ramp-bump" | "m4-ramp-bump-noassert") => {
-                (0..legs.len()).find(|&s| matches!(legs[s], SlotLeg::Ramp) && present[s])
-            }
-            Some("m4-ts-bump" | "m4-ts-bump-noassert") => {
-                (0..legs.len()).find(|&s| matches!(legs[s], SlotLeg::Timestamp) && present[s])
-            }
-            Some("m4-pagew-aux-bump" | "m4-pagew-aux-bump-nopin") => (0..legs.len()).find(|&s| {
-                matches!(
-                    legs[s],
-                    SlotLeg::Fixed {
-                        form: FixedLeg::PageW { .. } | FixedLeg::PageWPrepared { .. },
-                        ..
-                    }
-                )
-            }),
-            _ => return None,
-        };
-        eprintln!(
-            "R2FAULT {}: slot {at:?} (present {:?})",
-            word.as_deref().unwrap_or(""),
-            at.map(|s| present[s])
-        );
-        return at;
-    }
-    #[cfg(not(feature = "r2-fault"))]
     None
 }
 

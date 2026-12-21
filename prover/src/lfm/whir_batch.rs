@@ -1788,35 +1788,6 @@ pub(crate) fn push_batched_words_after_g_at(
                 .into_iter()
                 .map(|v| v.map_or(zero, ext_word))
                 .collect();
-            // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR), review
-            // R-ROUTE2-ROUNDS M1: `rounds-pad-nonzero` writes 1 at value `d` of round 0 when its
-            // degree `d < D_cap` (a LIVE round's padding: the bounded absorb's zero tail must
-            // refuse); `rounds-dead-junk` writes junk at value `D_cap - 1` of the LAST slot when
-            // it is past the native rounds (a DEAD slot's block-1 cell: unread, must prove).
-            #[cfg(feature = "r2-fault")]
-            match super::route2_open::r2_fault_word().as_deref() {
-                Some("rounds-pad-nonzero") => {
-                    if let Some(d) = rounds.first().map(|r| r.len()).filter(|&d| d < d_cap) {
-                        eprintln!(
-                            "R2FAULT rounds-pad-nonzero: round 0 of degree {d}: value {d} set to 1 \
-                             ({} native rounds)",
-                            rounds.len()
-                        );
-                        packed[d] = ext_word(&crate::tables::types::FEE::one());
-                    }
-                }
-                Some("rounds-dead-junk") if rounds.len() < k => {
-                    eprintln!(
-                        "R2FAULT rounds-dead-junk: slot {} (dead: {} native rounds) value {} junk",
-                        k - 1,
-                        rounds.len(),
-                        d_cap - 1
-                    );
-                    packed[(k - 1) * d_cap + d_cap - 1] =
-                        ext_word(&crate::tables::types::FEE::from(0x5EED_u64));
-                }
-                _ => {}
-            }
             words.extend(packed);
         }
     }

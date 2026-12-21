@@ -278,14 +278,6 @@ pub(crate) fn cap_of(class: char) -> Option<usize> {
     {
         return Some(cap);
     }
-    // TEST FAULT (feature `r2-fault`; MUST NOT EXIST IN ANY PR): `gov-fcap-13` lowers the F
-    // capacity to 13 on BOTH sides (governance runs in the prover's and the verifier's derivation),
-    // so a real statement with a 14-step F bin (26427147) is NOT governed and proves and verifies
-    // with straight ladders and today's leaf (D14's owed end to end on the card).
-    #[cfg(feature = "r2-fault")]
-    if class == 'F' && super::route2_open::r2_fault_word().as_deref() == Some("gov-fcap-13") {
-        return Some(13);
-    }
     class_step_cap(class)
 }
 

@@ -2197,12 +2197,6 @@ fn check_range_compression(
                 });
                 return Ok(());
             }
-            // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the
-            // expected leaf-0 or join identity with one bit flipped (the mutation test of the
-            // identity words' binding: an honest range proof must then be refused).
-            #[cfg(feature = "r2-fault")]
-            let fault = super::route2_open::r2_fault_word();
-            #[cfg(not(feature = "r2-fault"))]
             let fault: Option<String> = None;
             let flipped = |what: &str, id: &Commitment| -> Commitment {
                 let mut id = *id;

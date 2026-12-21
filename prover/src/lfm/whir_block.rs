@@ -618,7 +618,7 @@ pub(crate) struct RoutedGroup {
 
 /// D13 piece 4: descriptor v5's identity words (eight `u32` limbs; v4 had four `u64` words), what
 /// the host arena's records are offset by.
-#[cfg_attr(not(feature = "r2-fault"), allow(dead_code))]
+#[allow(dead_code)]
 const R2_V5_IDENTITY_WORDS: usize = super::route2_front::DIGEST_LIMBS;
 
 /// D13 piece 4: the words descriptor v5 appends after v4's member record (FRONT, OUTPUT, ID).
@@ -1086,9 +1086,8 @@ impl Route2Leaf {
         self.cpu_d10 = Some(d10.cpu);
         self.register_d10 = Some(d10.register);
         self.page_d10 = Some(d10.pages);
-        #[cfg(not(feature = "r2-fault"))]
         let _ = local_groups;
-        #[cfg_attr(not(feature = "r2-fault"), allow(unused_variables))]
+        #[allow(unused_variables)]
         let R2V5Host {
             schedule,
             routes,
@@ -1136,242 +1135,6 @@ impl Route2Leaf {
                 Some((h as usize, t as usize));
         }
         self.rebuilt_openings = Some(rebuilt);
-        // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): `desc-open`
-        // moves the first two-height group's opening h, `desc-height` the first present F slot's
-        // B1 height, `desc-open-t` the first variable group's t (another of its envelope), in the
-        // prover's words; the digest unchanged.
-        #[cfg(feature = "r2-fault")]
-        let arena = {
-            let mut arena = arena;
-            if super::route2_open::r2_fault_desc().0 {
-                let groups = super::route2_open::opening_groups(&self.classes);
-                let k = groups
-                    .iter()
-                    .position(|(g, _, hs, _)| {
-                        hs.start() != hs.end() && super::route2_open::r2_fault_target(*g)
-                    })
-                    .ok_or("route 2 fault: no group of two heights")?;
-                let (g, c, hs, _) = &groups[k];
-                let at = arena.len()
-                    - R2_V5_TAIL_WORDS
-                    - self.classes.len()
-                    - members.len()
-                    - 2 * groups.len()
-                    + 2 * k;
-                let h = arena[at] as usize;
-                if (h, arena[at + 1] as usize) != self.openings[*g] {
-                    return Err(format!(
-                        "route 2 fault: group {g}'s record word is not its opening"
-                    ));
-                }
-                let moved = hs
-                    .clone()
-                    .find(|&x| x != h)
-                    .ok_or("route 2 fault: one height")?;
-                eprintln!("R2FAULT descriptor group {g} ({c}) opening h {h} -> {moved}");
-                arena[at] = moved as u64;
-            }
-            if super::route2_open::r2_fault_desc_t() {
-                // Prefer a group at an h with no optional round (the inert-optional chain).
-                let groups = super::route2_open::opening_groups(&self.classes);
-                let movable = |ts: &std::ops::RangeInclusive<usize>| ts.start() != ts.end();
-                let inert = |g: usize| {
-                    super::route2_open::chain_case(&frame.config, self.openings[g].0, 1)
-                        .site_round(super::route2_open::Site::Optional)
-                        .is_none()
-                };
-                let target = |g: usize| super::route2_open::r2_fault_target(g);
-                let k = groups
-                    .iter()
-                    .position(|(g, _, _, ts)| movable(ts) && inert(*g) && target(*g))
-                    .or_else(|| {
-                        groups
-                            .iter()
-                            .position(|(g, _, _, ts)| movable(ts) && target(*g))
-                    })
-                    .ok_or("route 2 fault: no group of two polynomial counts")?;
-                let (g, c, _, ts) = &groups[k];
-                let at = arena.len()
-                    - R2_V5_TAIL_WORDS
-                    - self.classes.len()
-                    - members.len()
-                    - 2 * groups.len()
-                    + 2 * k;
-                let t = arena[at + 1] as usize;
-                if (arena[at] as usize, t) != self.openings[*g] {
-                    return Err(format!(
-                        "route 2 fault: group {g}'s record word is not its opening"
-                    ));
-                }
-                let moved = ts
-                    .clone()
-                    .find(|&x| x != t)
-                    .ok_or("route 2 fault: one polynomial count")?;
-                eprintln!("R2FAULT descriptor group {g} ({c}) opening t {t} -> {moved}");
-                arena[at + 1] = moved as u64;
-            }
-            // Review R-ROUTE2-DESC-LEAF M1's arms: `routed-slot-move[-noassert|-notie]` moves the
-            // first non-local routed group's member 0 slot word (+1), `routed-present-flip[...]`
-            // marks its first unit with NO table present; `-noassert` drops the bind, `-notie`
-            // the bind and the walk tie.
-            if let Some(present) = super::route2_open::r2_fault_routed() {
-                use super::route2_routing::{route_arena_at, route_member_word};
-                let want_local = super::route2_open::r2_fault_routed_local();
-                let want_class = super::route2_open::r2_fault_routed_class();
-                let nslots = super::route2_descriptor::slots_of(&self.classes)?.len();
-                let mut at =
-                    R2_V5_IDENTITY_WORDS + nslots * super::route2_descriptor::SLOT_ARENA_WORDS;
-                let mut done = false;
-                for route in &routes {
-                    let caps = (self.caps_of)(route.class).ok_or("route 2 fault: caps")?;
-                    let len = route_arena_at(route, caps)?.0.len();
-                    let tables: Vec<&super::route2_routing::Unit> =
-                        route.units.iter().filter(|u| u.chunk == 0).collect();
-                    let u = if present { tables.len() } else { 0 };
-                    if !done
-                        && local_groups.get(route.group).copied() == Some(want_local)
-                        && want_class.is_none_or(|c| c == route.class)
-                        && u < caps.units
-                    {
-                        let w = at + route_member_word(caps, u);
-                        let want = if present {
-                            (0, 0)
-                        } else {
-                            (1, tables[0].slot as u64)
-                        };
-                        if (arena[w], arena[w + 1]) != want {
-                            return Err(format!(
-                                "route 2 fault: group {}'s unit {u} words {:?}, expected {want:?}",
-                                route.group,
-                                (arena[w], arena[w + 1])
-                            ));
-                        }
-                        if present {
-                            arena[w] = 1;
-                        } else {
-                            arena[w + 1] += 1;
-                        }
-                        eprintln!(
-                            "R2FAULT routed group {} unit {u} ({} tables): {}",
-                            route.group,
-                            tables.len(),
-                            if present {
-                                "present 0 -> 1"
-                            } else {
-                                "slot word +1"
-                            }
-                        );
-                        done = true;
-                    }
-                    at += len;
-                }
-                if !done {
-                    return Err(format!(
-                        "route 2 fault: no routed group (local {want_local}) for the arm"
-                    ));
-                }
-            }
-            if super::route2_open::r2_fault_desc().1 {
-                use super::route2_descriptor::{HEIGHT_CAP, RECORD_WORDS, SLOT_ARENA_WORDS};
-                let slots = super::route2_descriptor::slots_of(&self.classes)?;
-                let s = (0..slots.len())
-                    .find(|&s| {
-                        let at = R2_V5_IDENTITY_WORDS + s * SLOT_ARENA_WORDS;
-                        slots[s].0 == 'F'
-                            && arena[at + 1] == 1
-                            && (arena[at + 2] as usize) < HEIGHT_CAP
-                    })
-                    .ok_or("route 2 fault: no present F slot below the cap")?;
-                let at = R2_V5_IDENTITY_WORDS + s * SLOT_ARENA_WORDS;
-                let h = arena[at + 2] as usize;
-                eprintln!("R2FAULT descriptor B1 slot {s} height {h} -> {}", h + 1);
-                arena[at + 2] = (h + 1) as u64;
-                arena[at + RECORD_WORDS + h] = 1;
-            }
-            // D12.3b condition 4: the first local F group's LOCAL_BYTES slot made absent in the
-            // prover's words (record words p, h, offset, aux and the unary bits zeroed).
-            if super::route2_open::r2_fault_local_presence().0 {
-                use super::route2_descriptor::{HEIGHT_CAP, RECORD_WORDS, SLOT_ARENA_WORDS};
-                let slots = super::route2_descriptor::slots_of(&self.classes)?;
-                let fclass = crate::block_whir::slot_plan::frame_classes(frame);
-                let kind = |rec: usize| {
-                    slots
-                        .get(rec)
-                        .map(|k| crate::block_whir::slot_plan::RECORD_KINDS[k.1 as usize])
-                };
-                let (g, s) = (0..fclass.len())
-                    .filter(|&g| fclass[g] == Some('F') && local_groups.get(g) == Some(&true))
-                    .find_map(|g| {
-                        let recs = schedule.member_slots.get(g)?;
-                        let s = recs
-                            .iter()
-                            .copied()
-                            .find(|&r| kind(r) == Some("LOCAL_BYTES"))?;
-                        Some((g, s))
-                    })
-                    .ok_or("route 2 fault: no local F group with a LOCAL_BYTES slot")?;
-                let at = R2_V5_IDENTITY_WORDS + s * SLOT_ARENA_WORDS;
-                if arena[at + 1] != 1 {
-                    return Err(format!("route 2 fault: slot {s} is not present"));
-                }
-                eprintln!(
-                    "R2FAULT local-presence-move: group {g} LOCAL_BYTES slot {s} presence 1 -> 0 \
-                     (height {} offset {} aux {} cleared)",
-                    arena[at + 2],
-                    arena[at + 4],
-                    arena[at + 5]
-                );
-                for i in [1, 2, 4, 5] {
-                    arena[at + i] = 0;
-                }
-                for i in 0..HEIGHT_CAP {
-                    arena[at + RECORD_WORDS + i] = 0;
-                }
-            }
-            // D13 piece 5's tail arms, in the prover's words (the digest unchanged): the OUTPUT
-            // record's byte 0 plus one (`out-byte-bump[-commitconst]`), the ID record's limbs 0
-            // and 1 swapped (`id-limb-swap`). v5 ends with OUTPUT (192) then ID (8).
-            match super::route2_open::r2_fault_word().as_deref() {
-                Some("out-byte-bump" | "out-byte-bump-commitconst") => {
-                    let at = arena.len()
-                        - super::route2_front::ID_LIMBS
-                        - super::route2_front::FRONT_OUTPUT_LEN;
-                    eprintln!(
-                        "R2FAULT out-byte-bump: output byte 0 {} -> {} (arena word {at})",
-                        arena[at],
-                        arena[at] + 1
-                    );
-                    arena[at] += 1;
-                }
-                Some("id-limb-swap") => {
-                    let at = arena.len() - super::route2_front::ID_LIMBS;
-                    if arena[at] == arena[at + 1] {
-                        return Err("route 2 fault: id limbs 0 and 1 are equal".into());
-                    }
-                    eprintln!(
-                        "R2FAULT id-limb-swap: limbs 0 / 1 {} / {} swapped (arena word {at})",
-                        arena[at],
-                        arena[at + 1]
-                    );
-                    arena.swap(at, at + 1);
-                }
-                _ => {}
-            }
-            // D13 piece 4's shadow seed: 25 words after the descriptor's (cv[0] + 1 under
-            // `front-shadow-seed`, the honest seed under `-same`).
-            if let Some(bump) = super::route2_open::r2_fault_front_shadow() {
-                let mut words = seed.words().map(u64::from);
-                if bump {
-                    words[0] = (words[0] + 1) & 0xffff_ffff;
-                }
-                eprintln!(
-                    "R2FAULT front-shadow-seed: shadow cv[0] {} -> {} (cursor {})",
-                    seed.cv[0], words[0], seed.cursor
-                );
-                arena.extend_from_slice(&words);
-            }
-            arena
-        };
         self.descriptor = Some((arena, digest));
         Ok(self)
     }
@@ -1401,15 +1164,6 @@ impl Route2Leaf {
             super::route2_front::V5Mutation::Honest,
             self.ceiling,
         )?;
-        // TEST FAULT (`front-shadow-seed[-same]`): the host arena carries the shadow seed's words
-        // after the descriptor's; the front hints them.
-        #[cfg(feature = "r2-fault")]
-        let shadow = if super::route2_open::r2_fault_front_shadow().is_some() {
-            super::route2_front::FRONT_SEED_WORDS
-        } else {
-            0
-        };
-        #[cfg(not(feature = "r2-fault"))]
         let shadow = 0;
         // Emission-time count: the program hints exactly the host arena's words.
         if (cells.end - *at) as usize + shadow != words.len() {
@@ -4178,22 +3932,6 @@ pub(crate) fn r2_v5_host_from_presence(
         return Err("route 2: the statement's bytes are not its calls".into());
     }
     let seed = super::route2_front::front_seed(statement_bytes)?;
-    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
-    // `front-seed-rehash` moves the FRONT record's cv[0] by one AND rebuilds the digest over
-    // it (the bind passes): a seed that matches the digest but not the statement.
-    #[cfg(feature = "r2-fault")]
-    let seed = {
-        let mut seed = seed;
-        if super::route2_open::r2_fault_word().as_deref() == Some("front-seed-rehash") {
-            let moved = seed.cv[0].wrapping_add(1);
-            eprintln!(
-                "R2FAULT front-seed-rehash: cv[0] {} -> {moved}, digest rebuilt over it",
-                seed.cv[0]
-            );
-            seed.cv[0] = moved;
-        }
-        seed
-    };
     let legacy_id = crate::statement::elf_digest(statement_bytes);
     // The LABEL record: every group's commit-time label, the one split-aware derivation.
     let labels = match labels {
@@ -4379,12 +4117,6 @@ pub(crate) fn tight_public_words(
             .r2_descriptor_digest()
             .expect("route 2's fixed mode has its descriptor");
         let lanes = super::route2_descriptor::desc_lanes(digest);
-        // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
-        // `verify-desc-zero`: the verifier expects zero descriptor words (an honest proof must
-        // then be refused: the published digest is part of the verified statement).
-        #[cfg(feature = "r2-fault")]
-        let zero = super::route2_open::r2_fault_word().as_deref() == Some("verify-desc-zero");
-        #[cfg(not(feature = "r2-fault"))]
         let zero = false;
         words.extend((0..layout.desc_words).map(|h| {
             if zero {
@@ -5875,12 +5607,6 @@ fn emit_local_challenges(
     };
     if let Some(mut twin) = data_twin {
         let (zd, ad) = (twin.sample_ext(b), twin.sample_ext(b));
-        // TEST FAULT (D12.2; must not exist in any PR): `local-digest-height-noassert` drops the
-        // differential's equality (its twin `local-digest-height` must fail here).
-        #[cfg(feature = "r2-fault")]
-        let check =
-            super::route2_open::r2_fault_word().as_deref() != Some("local-digest-height-noassert");
-        #[cfg(not(feature = "r2-fault"))]
         let check = true;
         if check {
             b.assert_eq_ext(zd, z);
@@ -6544,9 +6270,6 @@ fn r2_front_live(
     let frame = &plan.frame;
     let classes = crate::block_whir::slot_plan::frame_classes(frame);
     let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
-    #[cfg(feature = "r2-fault")]
-    let constant = super::route2_open::r2_fault_t_front_constant();
-    #[cfg(not(feature = "r2-fault"))]
     let constant = false;
     let mut live = Vec::new();
     for (g, layout) in frame.stack_layouts.iter().enumerate() {
@@ -6575,7 +6298,7 @@ fn r2_front_live(
                 live.push(None);
                 continue;
             }
-            // TEST FAULT (feature `r2-fault`): `desc-open-t-nofront` reads the layout's `t`.
+            // Never on now (the card arm `desc-open-t-nofront` that read the layout's `t` is removed).
             if constant {
                 use crate::tables::types::FE;
                 live.push(Some(
@@ -6700,28 +6423,6 @@ fn emit_leaf_front(
             let (carried, answers) = hint_front(b, plan, arena, at);
             let desc = l.emit_descriptor(b, arena, at)?;
             let live = r2_front_live(b, plan, &desc.v4)?;
-            #[cfg(feature = "r2-fault")]
-            let seed = match super::route2_open::r2_fault_front_shadow() {
-                Some(_) => {
-                    // TEST FAULT (`front-shadow-seed`): the sponge reads a second hinted seed
-                    // (after the descriptor), not the hashed cells.
-                    let mut hint = || {
-                        *at += 1;
-                        b.hint_felt(arena, *at - 1)
-                    };
-                    let cv = core::array::from_fn(|_| hint());
-                    let pending = core::array::from_fn(|_| hint());
-                    let cursor = hint();
-                    eprintln!("R2FAULT front-shadow-seed: the sponge reads a second hinted seed");
-                    super::route2_sponge::SeedCells {
-                        cv,
-                        pending,
-                        cursor,
-                    }
-                }
-                None => desc.front,
-            };
-            #[cfg(not(feature = "r2-fault"))]
             let seed = desc.front;
             // Lane 134: a ceiling front's answer slots are live only in a present group.
             let live = match &desc.presence {
@@ -6878,36 +6579,12 @@ fn r2_stream_parts(
 
 /// D12.3b part 2: the `any_local` cell phase C's stride reads ([`super::route2_phase_c::
 /// emit_group_stride`]): the speculative local argue's (`lu.any`, LOCAL_BYTES' presence).
-/// TEST FAULT (feature `r2-fault`; must not exist in any PR): `phasec-stride-five` /
-/// `phasec-stride-three` replace it by one / zero in every group (stride five on a group with no
-/// local table, three on a local one: each must be refused where it changes the stride); the
-/// `-noop` twins apply it only where it equals the honest value (must prove).
 fn r2_stride_any(
     b: &mut LfmBuilder,
     plan: &WhirBlockPlan,
     g: usize,
     any: crate::lfm::builder::Felt,
 ) -> crate::lfm::builder::Felt {
-    #[cfg(feature = "r2-fault")]
-    {
-        let host = plan.local_classes(g).is_some();
-        let forced = match super::route2_open::r2_fault_word().as_deref() {
-            Some("phasec-stride-five") => Some(true),
-            Some("phasec-stride-five-noop") if host => Some(true),
-            Some("phasec-stride-three") => Some(false),
-            Some("phasec-stride-three-noop") if !host => Some(false),
-            _ => None,
-        };
-        if let Some(one) = forced {
-            eprintln!(
-                "R2FAULT phasec-stride: group {g} stride {} (any_local {})",
-                if one { 5 } else { 3 },
-                u8::from(host)
-            );
-            return b.felt_const(FE::from(u64::from(one)));
-        }
-    }
-    #[cfg(not(feature = "r2-fault"))]
     let _ = (b, plan, g);
     any
 }
@@ -7078,9 +6755,7 @@ impl R2GroupCells {
 }
 
 /// Item 3 (c): a carried group's member-rank words, slot order: slot `s` holds the rank of the
-/// table it lays out (`slot[m] = s`). TEST FAULT (feature `r2-fault`, prototype only; must not
-/// exist in any PR): `phasec-rank-swap[-noassert]` exchanges two same-kind tables' rank words
-/// (the pairing moved as data, the transcript intact).
+/// table it lays out (`slot[m] = s`).
 fn push_rank_words(
     g: usize,
     words: &mut Vec<LfmWord>,
@@ -7111,52 +6786,6 @@ fn push_rank_words(
             *r = 0;
         }
     }
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_target(g)
-        && matches!(
-            super::route2_open::r2_fault_word().as_deref(),
-            Some(
-                "phasec-rank-swap"
-                    | "phasec-rank-swap-noassert"
-                    | "phasec-rank-swap-norebuilt"
-                    | "phasec-rank-swap-bare"
-            )
-        )
-    {
-        let kind = |m: usize| crate::block_whir::slot_plan::kind_of(refs[tables[m]].name());
-        let pair = (0..n).find_map(|a| (a + 1..n).find(|&c| kind(a) == kind(c)).map(|c| (a, c)));
-        match pair {
-            Some((a, c)) => {
-                eprintln!(
-                    "R2FAULT phasec-rank-swap: tables {a} and {c} ({}) exchange rank words",
-                    kind(a)
-                );
-                rank.swap(slot[a], slot[c]);
-            }
-            None => eprintln!("R2FAULT phasec-rank-swap: no same-kind pair (vacuous)"),
-        }
-    }
-    // TEST FAULT (piece A.2a; must not exist in any PR): `slot-absent-rank[-noassert]` sets the
-    // first ABSENT slot's rank word to 1. The pair shows the rank assert `rho_s (1 - present_s)
-    // = 0` is reached and that an absent slot's rank has no other effect (review R-ROUTE2-SLOTS
-    // L2); it does NOT show the absent term gated: that term is not multiplied by presence (only
-    // its column reads are); it stays out of the rebuilt sum because only live steps count and a
-    // live step must visit a present slot (the partition).
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_target(g)
-        && super::route2_open::r2_fault_word()
-            .as_deref()
-            .is_some_and(|w| w.starts_with("slot-absent-rank"))
-    {
-        match (0..slots).find(|s| !slot.contains(s)) {
-            Some(s) => {
-                eprintln!("R2FAULT slot-absent-rank: absent slot {s} of {slots} gets rank 1");
-                rank[s] = 1;
-            }
-            None => eprintln!("R2FAULT slot-absent-rank: no absent slot (vacuous)"),
-        }
-    }
-    #[cfg(not(feature = "r2-fault"))]
     let _ = (g, refs, tables);
     words.extend(rank.iter().map(|&m| base_word(FE::from(m as u64))));
     Ok(())
@@ -7165,25 +6794,15 @@ fn push_rank_words(
 /// Review R-ROUTE2-DESC-LEAF H2: a carried routed group's partition-walk words after its rank
 /// words: step `i` visits table `i`'s slot (`slot[i]`: the tables are in member order, so the
 /// walk is in ordinal order), then each step's liveness (every table of a block is present: all
-/// ones; the tuple program's absent slots are its dead suffix). TEST FAULT (feature `r2-fault`,
-/// prototype only; must not exist in any PR): `phasec-walk-swap` exchanges the first two walk
-/// words (the partition must refuse).
+/// ones; the tuple program's absent slots are its dead suffix).
 fn push_walk_words(words: &mut Vec<LfmWord>, slot: &[usize], slots: usize) {
     // Piece A.2a: one step a SLOT of the list: the members' slots in member order (live), then
     // the absent slots in list order (dead steps).
-    #[cfg_attr(not(feature = "r2-fault"), allow(unused_mut))]
-    let mut walk: Vec<usize> = slot
+        let walk: Vec<usize> = slot
         .iter()
         .copied()
         .chain((0..slots).filter(|s| !slot.contains(s)))
         .collect();
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_word().is_some_and(|w| w.starts_with("phasec-walk-swap"))
-        && walk.len() >= 2
-    {
-        eprintln!("R2FAULT phasec-walk-swap: walk words 0 and 1 exchanged");
-        walk.swap(0, 1);
-    }
     words.extend(walk.iter().map(|&s| base_word(FE::from(s as u64))));
     words.extend((0..slots).map(|i| {
         base_word(if i < slot.len() {
@@ -8259,25 +7878,6 @@ fn r2_cpu_d10(
             .copied()
             .flatten()
             .ok_or_else(|| format!("route 2 D10: record {rec} has no ts_base cell"))?;
-        // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): `d10-ts-swap`
-        // gives the group's first CPU member the NEXT CPU record's ts_base cell.
-        #[cfg(feature = "r2-fault")]
-        let theta = if super::route2_open::r2_fault_word().as_deref() == Some("d10-ts-swap")
-            && out.iter().all(Option::is_none)
-        {
-            match ts_cells.iter().skip(rec + 1).flatten().next() {
-                Some(&next) => {
-                    eprintln!(
-                        "R2FAULT d10-ts-swap: group {g} (local {local}) record {rec} reads the next \
-                         CPU record's ts_base"
-                    );
-                    next
-                }
-                None => theta,
-            }
-        } else {
-            theta
-        };
         out.push(Some(vec![(theta, delta)]));
     }
     // The lead's condition (1): the page emission check ran on low pages and on the top region.
@@ -8316,55 +7916,6 @@ fn r2_cpu_d10(
                     .copied()
                     .unwrap_or(0)
             );
-        }
-    }
-    // TEST FAULT (feature `r2-fault`; must not exist in any PR): `d10-page-swap[-noassert]` gives
-    // the group's first two page members of one kind each other's base cells (the transcript
-    // intact; `-noassert` also drops phase C's rebuilt = residual).
-    #[cfg(feature = "r2-fault")]
-    if matches!(
-        super::route2_open::r2_fault_word().as_deref(),
-        Some("d10-page-swap" | "d10-page-swap-noassert")
-    ) {
-        let kinds: Vec<String> = tables
-            .iter()
-            .map(|&t| crate::block_whir::slot_plan::kind_of(refs[t].name()))
-            .collect();
-        let base_of = |m: usize| {
-            tables[m]
-                .checked_sub(first_page)
-                .and_then(|i| frame.page_tables.get(i))
-                .map_or(0, |p| p.base)
-        };
-        let pairs: Vec<(usize, usize)> = (0..tables.len())
-            .flat_map(|a| (a + 1..tables.len()).map(move |c| (a, c)))
-            .filter(|&(a, c)| {
-                kinds[a] == kinds[c]
-                    && kinds[a].starts_with("PAGE_")
-                    && out[a].is_some()
-                    && out[c].is_some()
-            })
-            .collect();
-        // Prefer a pair whose bases differ in base_hi too (a top-region page with a low one).
-        let pair = pairs
-            .iter()
-            .copied()
-            .find(|&(a, c)| base_of(a) >> 32 != base_of(c) >> 32)
-            .or_else(|| pairs.first().copied());
-        if let Some((a, c)) = pair {
-            eprintln!(
-                "R2FAULT d10-page-swap: group {g} members {a} and {c} ({}) exchange base cells \
-                 (bases {:#x} and {:#x}, base_hi {})",
-                kinds[a],
-                base_of(a),
-                base_of(c),
-                if base_of(a) >> 32 != base_of(c) >> 32 {
-                    "differs"
-                } else {
-                    "equal"
-                }
-            );
-            out.swap(a, c);
         }
     }
     Ok(Some(R2CpuD10 {
@@ -9164,22 +8715,6 @@ fn r2_local_digests<'a>(
             0
         }
     };
-    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
-    // `local-digest-height[-noassert]`: the first member whose kind has two admitted heights
-    // selects the next height's digest.
-    #[cfg(feature = "r2-fault")]
-    let fault_slot: Option<usize> = super::route2_open::r2_fault_word()
-        .filter(|w| w.starts_with("local-digest-height"))
-        .and_then(|_| {
-            list.slot.iter().copied().find(|&s| {
-                let kind = crate::block_whir::slot_plan::RECORD_KINDS
-                    [kinds_of_range[list.records[s]].1 as usize];
-                kind != "CPU"
-                    && super::route2_phase_c::kind_capacity(kind)
-                        .is_some_and(|c| c > super::route2_phase_c::kind_lo(kind))
-            })
-        });
-    #[cfg(not(feature = "r2-fault"))]
     let fault_slot: Option<usize> = None;
     let mut memo: std::collections::HashMap<&'static str, SlotDigest> = Default::default();
     let mut sources: Vec<SlotDigest> = Vec::with_capacity(ns);
@@ -9333,18 +8868,6 @@ fn push_r2_local_words(
     for (j, &u) in shape.unit_of.iter().enumerate() {
         outputs[u] = outs[j];
     }
-    // TEST FAULT (D12.3a, feature `r2-fault`; must not exist in any PR):
-    // `local-absent-output[-noassert|-nobalance]`: the first ABSENT unit's output p is one.
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_word().is_some_and(|w| w.starts_with("local-absent-output")) {
-        match (0..u_cap).find(|u| !shape.unit_of.contains(u)) {
-            Some(u) => {
-                eprintln!("R2FAULT local-absent-output: absent local unit {u}'s output p is one");
-                outputs[u].0 = FEE::one();
-            }
-            None => eprintln!("R2FAULT local-absent-output: every local unit present (vacuous)"),
-        }
-    }
     super::route2_routing::push_routed_words(
         words,
         &outputs,
@@ -9390,17 +8913,6 @@ fn emit_r2_local_stream(
     let bin_log_cells = batched_cap(&plan.frame.config)?.bin_log_cells;
     let (heads, leaf_at) = emit_local_first_fit(b, &lu.presence, &lu.unary, bin_log_cells, caps);
     let (outputs, bins) = super::route2_routing::hint_routed_wires(b, arena, at, heads, caps);
-    #[cfg(feature = "r2-fault")]
-    let word = super::route2_open::r2_fault_word();
-    #[cfg(feature = "r2-fault")]
-    let (canonical, balance) = (
-        !matches!(
-            word.as_deref(),
-            Some("local-absent-output-noassert" | "local-absent-output-nobalance")
-        ),
-        word.as_deref() != Some("local-absent-output-nobalance"),
-    );
-    #[cfg(not(feature = "r2-fault"))]
     let (canonical, balance) = (true, true);
     let mut absent = Vec::with_capacity(u_cap);
     for u in 0..u_cap {
@@ -9455,9 +8967,6 @@ fn emit_r2_local_stream(
     // D12.4: the local pairs BY LIST POSITION (no per-table map): unit u's claim at position
     // lslots[u], its interaction coordinates (the kind's bits) and its rows over the slot body's
     // capacity masked by the slot's height unary, every value times the unit's presence.
-    #[cfg(feature = "r2-fault")]
-    let any_print = u8::from(plan.local_classes(g).is_some());
-    #[cfg(not(feature = "r2-fault"))]
     let any_print = 0u8;
     let by_pos = r2_local_pairs_by_pos(b, g, &claims_u, lu, (zero, one, zero_e, one_e), any_print)?;
     Ok(R2LocalStreamOut {
@@ -9486,10 +8995,8 @@ fn r2_local_pairs_by_pos(
     ),
     any_print: u8,
 ) -> Result<Vec<Option<super::route2_phase_c::LocalPos>>, String> {
-    #[cfg(not(feature = "r2-fault"))]
     let _ = any_print;
     let (zero, one, zero_e, one_e) = consts;
-    #[cfg(not(feature = "r2-fault"))]
     let _ = one_e;
     let u_cap = lu.presence.len();
     if [
@@ -9518,40 +9025,7 @@ fn r2_local_pairs_by_pos(
                 c.point.len()
             ));
         }
-        // TEST FAULTS (feature `r2-fault`; must not exist in any PR; review R-ROUTE2-BYPOS M1 /
-        // L1, the lead's condition (2)): on unit 0, `local-split-off-by-one` reads the interaction
-        // coordinates one further on (`point[1..kl + 1]`, rows from `kl + 1`: lengths kept, the
-        // coordinate past the point zero) and `local-rows-mask-short` masks the rows by `[h - 1 >
-        // j]`: each changes a PRESENT unit's pair, level 1 must refuse (barrier: phase C's rebuilt
-        // = residual; the `-noassert` twins drop that assert and must PROVE: it is the only
-        // barrier). `local-rows-mask-long` masks by `[h + 1 > j]` (must PROVE: the claim's
-        // rows past the height are zero, the long side of the mask is redundant).
-        #[cfg(feature = "r2-fault")]
-        let (shift, mask_shift): (usize, i64) = match super::route2_open::r2_fault_word().as_deref()
-        {
-            Some("local-split-off-by-one" | "local-split-off-by-one-noassert") if u == 0 => (1, 0),
-            Some("local-rows-mask-short" | "local-rows-mask-short-noassert") if u == 0 => (0, 1),
-            Some("local-rows-mask-long") if u == 0 => (0, -1),
-            _ => (0, 0),
-        };
-        #[cfg(not(feature = "r2-fault"))]
         let (shift, mask_shift): (usize, i64) = (0, 0);
-        #[cfg(feature = "r2-fault")]
-        if (shift, mask_shift) != (0, 0) {
-            eprintln!(
-                "R2FAULT {}: group {g} local unit {u} (split at {}, mask [h {} > j]; any_local {}, \
-                 present local units {})",
-                super::route2_open::r2_fault_word().unwrap_or_default(),
-                kl + shift,
-                match mask_shift {
-                    1 => "- 1",
-                    -1 => "+ 1",
-                    _ => "+ 0",
-                },
-                any_print,
-                lu.unit_of.len()
-            );
-        }
         let coord = |i: usize| c.point.get(i).copied().unwrap_or(zero_e);
         let interaction: Vec<Ext> = (0..kl).map(|i| b.emul_base(coord(i + shift), pr)).collect();
         let mask = |j: usize| -> crate::lfm::builder::Felt {
@@ -9568,63 +9042,12 @@ fn r2_local_pairs_by_pos(
             .collect();
         let p = b.emul_base(c.p, pr);
         let q = b.emul_base(c.q, pr);
-        // TEST FAULT (feature `r2-fault`; must not exist in any PR; review R-ROUTE2-LOCALARGUE
-        // L1): `local-stream-claim-bump` adds one to unit 0's stream claim p (a present unit in a
-        // group with a local table) before phase C reads it: level 1 must refuse.
-        #[cfg(feature = "r2-fault")]
-        let p = if u == 0
-            && super::route2_open::r2_fault_word().as_deref() == Some("local-stream-claim-bump")
-        {
-            eprintln!(
-                "R2FAULT local-stream-claim-bump: group {g} local unit {u} p + 1 (any_local {})",
-                any_print
-            );
-            let one = b.ext_const(&FEE::one());
-            b.eadd(p, one)
-        } else {
-            p
-        };
         by_pos[lu.lslots[u]] = Some(super::route2_phase_c::LocalPos {
             interaction,
             rows,
             p,
             q,
         });
-    }
-    // TEST FAULT (feature `r2-fault`; must not exist in any PR; review R-ROUTE2-BYPOS L1):
-    // `local-absent-claim-nonzero` sets every ABSENT unit's by-position p to one (on the host's
-    // knowledge of absence: the units no native local member sits at, `unit_of`; fault only): no
-    // live step reads an absent position, so level 1 must PROVE. (Its first version took the
-    // present units as a prefix and hit LOCAL_BYTES, present after an absent KECCAK_RND.)
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_word().as_deref() == Some("local-absent-claim-nonzero") {
-        let absent: Vec<usize> = (0..u_cap).filter(|u| !lu.unit_of.contains(u)).collect();
-        for &u in &absent {
-            if let Some(lp) = by_pos[lu.lslots[u]].as_mut() {
-                lp.p = one_e;
-            }
-        }
-        if !absent.is_empty() {
-            eprintln!(
-                "R2FAULT local-absent-claim-nonzero: group {g} units {absent:?} absent of {u_cap}, \
-                 their p set to one (any_local {}, present units {:?})",
-                any_print, lu.unit_of
-            );
-        }
-    }
-    // TEST FAULT (feature `r2-fault`; must not exist in any PR; D12.4): `local-pos-swap` gives
-    // units 0 and 1 (two present KECCAK_RND units of a group with a local table) each other's
-    // position: phase C reads a pair at another slot than its unit's: level 1 must refuse.
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_word().as_deref() == Some("local-pos-swap")
-        && lu.unit_of.len() >= 2
-        && lu.unit_of[..2] == [0, 1]
-    {
-        eprintln!(
-            "R2FAULT local-pos-swap: group {g} units 0 and 1 (positions {} and {}) exchanged",
-            lu.lslots[0], lu.lslots[1]
-        );
-        by_pos.swap(lu.lslots[0], lu.lslots[1]);
     }
     Ok(by_pos)
 }
@@ -9721,11 +9144,6 @@ fn r2_local_units<'a>(
             shape.kinds
         ));
     }
-    // TEST FAULT (D12.3b condition 4; must not exist in any PR): `local-presence-move-nostruct`
-    // drops the structural asserts.
-    #[cfg(feature = "r2-fault")]
-    let structural = !super::route2_open::r2_fault_local_presence().1;
-    #[cfg(not(feature = "r2-fault"))]
     let structural = true;
     let any = emit_local_any(b, &presence, structural, structural);
     Ok(R2LocalUnits {
@@ -9949,8 +9367,7 @@ fn emit_r2_local_stream_diff(
     let zero = b.felt_const(FE::zero());
     let zero_e = b.ext_const(&FEE::zero());
     let width = 2 * k_cap + 2;
-    #[cfg_attr(not(feature = "r2-fault"), allow(unused_mut))]
-    let mut outputs = Vec::with_capacity(u_cap);
+        let outputs = Vec::with_capacity(u_cap);
     let mut bins = Vec::with_capacity(u_cap);
     let mut members = Vec::with_capacity(u_cap);
     for u in 0..u_cap {
@@ -10012,52 +9429,6 @@ fn emit_r2_local_stream_diff(
             draw_at: Vec::new(),
         });
     }
-    // TEST FAULT (D12.1; must not exist in any PR): `local-presence-swap[-noassert]` gives the
-    // first ABSENT local unit's bin and position the first unit's presence cell.
-    #[cfg(feature = "r2-fault")]
-    let drop_asserts = {
-        let w = super::route2_open::r2_fault_word();
-        if w.as_deref()
-            .is_some_and(|w| w.starts_with("local-presence-swap"))
-        {
-            match (0..u_cap).find(|&u| member_at(u).is_none()) {
-                Some(u) => {
-                    eprintln!(
-                        "R2FAULT local-presence-swap: group {g} unit {u} of {u_cap} reads unit 0's \
-                         presence"
-                    );
-                    let p0 = bins[0].live;
-                    bins[u].live = p0;
-                    bins[u].positions[0].live = p0;
-                    members[u].present = p0;
-                    members[u].chunks[0] = p0;
-                    // A live tree on zero wires has no execution (a zero denominator, the first
-                    // card's -noassert arm): unit 0's outputs, heights and ladder wires go along,
-                    // so the bin executes and only the equality to native can refuse it.
-                    outputs[u] = outputs[0];
-                    bins[u].positions[0].unary = bins[0].positions[0].unary.clone();
-                    bins[u].slots = bins[0].slots.clone();
-                }
-                None => eprintln!(
-                    "R2FAULT local-presence-swap: group {g}: every local unit present (vacuous)"
-                ),
-            }
-        }
-        if w.as_deref()
-            .is_some_and(|w| w.starts_with("local-output-bump"))
-        {
-            eprintln!(
-                "R2FAULT local-output-bump: group {g} unit 0's output p plus one (data copy)"
-            );
-            let one_e = b.ext_const(&FEE::one());
-            outputs[0].0 = b.eadd(outputs[0].0, one_e);
-        }
-        matches!(
-            w.as_deref(),
-            Some("local-presence-swap-noassert" | "local-output-bump-noassert")
-        )
-    };
-    #[cfg(not(feature = "r2-fault"))]
     let drop_asserts = false;
     let mut t = own.clone();
     let (claims, dual) = super::route2_routing::emit_routed_stream(
@@ -10071,24 +9442,7 @@ fn emit_r2_local_stream_diff(
     // TEST FAULT (D12.1; must not exist in any PR): `local-claim-bump[-noassert]` moves the first
     // local member's data-shape claim p by one AFTER the stream (the ladder's own checks pass: the
     // pre-stream arms above are refused by them first), so only the equality to native refuses.
-    #[cfg_attr(not(feature = "r2-fault"), allow(unused_mut))]
-    let mut claims = claims;
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_word()
-        .as_deref()
-        .is_some_and(|w| w.starts_with("local-claim-bump"))
-    {
-        eprintln!(
-            "R2FAULT local-claim-bump: group {g} unit {}'s claim p plus one",
-            unit_of[0]
-        );
-        let one_e = b.ext_const(&FEE::one());
-        let c = &mut claims[unit_of[0]];
-        c.p = b.eadd(c.p, one_e);
-    }
-    #[cfg(feature = "r2-fault")]
-    let drop_asserts = drop_asserts
-        || super::route2_open::r2_fault_word().as_deref() == Some("local-claim-bump-noassert");
+        let claims = claims;
     if drop_asserts {
         return Ok(Some(u_cap));
     }
@@ -10957,44 +10311,6 @@ fn emit_leaf_group_inner(
     // Review R-ROUTE2-DESC-LEAF H1: a bounded (variable-shape, `-chain`) group's opening cells,
     // read by its commit-OOD entry (local or not) and its chain.
     let r2_entry = r2_chain_opening(plan, front, g)?;
-    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the t-only arm's
-    // factorial (review R-ROUTE2-H1-CLOSING): `desc-open-t-noentry` = the entry reads the layout's
-    // (h, t) as constants, `-entryonly` = the chain and the closing read them, `-none` = both (no
-    // consumer reads the moved t: must prove).
-    #[cfg(feature = "r2-fault")]
-    let (r2_entry, r2_chain_cells) = {
-        let (entry_const, chain_const) = super::route2_open::r2_fault_t_consumers();
-        let layout = &frame.stack_layouts[g];
-        let konst = |b: &mut LfmBuilder, o: &super::route2_open::OpeningCells| {
-            let class = crate::block_whir::slot_plan::frame_classes(frame)[g].unwrap_or('?');
-            let last_k = crate::block_whir::slot_plan::last_k_of(
-                &crate::block_whir::slot_plan::frame_classes(frame),
-            );
-            let (hs, ts) = super::route2_open::opening_envelope(class, Some(g) == last_k)
-                .expect("a variable group's envelope");
-            let h = b.felt_const(FE::from(layout.n_stack() as u64));
-            let t = b.felt_const(FE::from(layout.num_polys() as u64));
-            let iv = b.felt_const(FE::from(
-                (usize::BITS - (layout.num_polys() - 1).leading_zeros()) as u64,
-            ));
-            super::route2_open::OpeningCells {
-                group: o.group,
-                h,
-                t,
-                h_onehot: super::route2_open::emit_value_onehot(b, h, &hs.collect::<Vec<_>>()),
-                t_onehot: super::route2_open::emit_value_onehot(b, t, &ts.collect::<Vec<_>>()),
-                index_vars: iv,
-            }
-        };
-        let e = r2_entry
-            .as_ref()
-            .map(|o| if entry_const { konst(b, o) } else { o.clone() });
-        let c = r2_entry
-            .as_ref()
-            .map(|o| if chain_const { konst(b, o) } else { o.clone() });
-        (e, c)
-    };
-    #[cfg(not(feature = "r2-fault"))]
     let r2_chain_cells = r2_entry.clone();
     // Route 2, D12.2: the local digest suffix at data shape (the replacing mode hints the
     // partition walk's cells here, before the local argue's words).
@@ -11136,46 +10452,6 @@ fn emit_leaf_group_inner(
                 // a 40-byte state's tail word without its two padding lanes.
                 let halves: Vec<crate::lfm::builder::Felt> =
                     super::edsl::node_halves(b, state.cells());
-                // TEST FAULT (D12.3b; must not exist in any PR): `local-absorb-always` /
-                // `local-absorb-never` replace `any_local` by one / zero.
-                #[cfg(feature = "r2-fault")]
-                let host_any = plan.local_classes(g).is_some();
-                #[cfg(feature = "r2-fault")]
-                let bit = match super::route2_open::r2_fault_word().as_deref() {
-                    // The (c) twins: the mutant applied only where it is a no-op (must prove).
-                    Some("local-absorb-always-noop") if host_any => {
-                        eprintln!(
-                            "R2FAULT local-absorb-always-noop: group {g} absorbs its local state \
-                             (any_local 1)"
-                        );
-                        b.felt_const(FE::one())
-                    }
-                    Some("local-absorb-never-noop") if !host_any => {
-                        eprintln!(
-                            "R2FAULT local-absorb-never-noop: group {g} drops its local state \
-                             (any_local 0)"
-                        );
-                        b.felt_const(FE::zero())
-                    }
-                    Some("local-absorb-always") => {
-                        eprintln!(
-                            "R2FAULT local-absorb-always: group {g} absorbs its local state \
-                             (any_local {})",
-                            u8::from(plan.local_classes(g).is_some())
-                        );
-                        b.felt_const(FE::one())
-                    }
-                    Some("local-absorb-never") => {
-                        eprintln!(
-                            "R2FAULT local-absorb-never: group {g} drops its local state \
-                             (any_local {})",
-                            u8::from(plan.local_classes(g).is_some())
-                        );
-                        b.felt_const(FE::zero())
-                    }
-                    _ => lu.any,
-                };
-                #[cfg(not(feature = "r2-fault"))]
                 let bit = lu.any;
                 Some((bit, halves))
             }
@@ -11298,9 +10574,6 @@ fn emit_leaf_group_inner(
             // leg, as the native walk does; the tap is the data-shape transcript after the rounds.
             let store = routed_store.take().ok_or("route 2: a routed store")?;
             // Review R-ROUTE2-PAGE L1: the class-aimed arms act in the replacing mode too.
-            #[cfg(feature = "r2-fault")]
-            let rounds_mutation = super::route2_open::r2_fault_phase_c_in(r2_class);
-            #[cfg(not(feature = "r2-fault"))]
             let rounds_mutation = super::route2_phase_c::RoundsMutation::Honest;
             // Each table's columns (direct: no shifted table is admitted), in member order: the
             // stream's first occurrence.
@@ -11522,9 +10795,6 @@ fn emit_leaf_group_inner(
                 beta,
                 rounds_mutation,
                 {
-                    #[cfg(feature = "r2-fault")]
-                    let f = super::route2_open::r2_fault_rebuilt();
-                    #[cfg(not(feature = "r2-fault"))]
                     let f = super::route2_phase_c::RebuiltFault::Honest;
                     f
                 },
@@ -11807,16 +11077,10 @@ fn emit_leaf_group_inner(
             &ladder,
             beta,
             {
-                #[cfg(feature = "r2-fault")]
-                let m = super::route2_open::r2_fault_phase_c_in(r2_class);
-                #[cfg(not(feature = "r2-fault"))]
                 let m = super::route2_phase_c::RoundsMutation::Honest;
                 m
             },
             {
-                #[cfg(feature = "r2-fault")]
-                let f = super::route2_open::r2_fault_rebuilt();
-                #[cfg(not(feature = "r2-fault"))]
                 let f = super::route2_phase_c::RebuiltFault::Honest;
                 f
             },
@@ -11881,14 +11145,6 @@ fn emit_leaf_group_inner(
         fork.absorb_state(b, local.state);
     }
 
-    // Route 2, piece 10 (B7a): the class, the test fault's program arms, and in the REPLACING mode
-    // the carried absorb from the phase-C tap right here: its `γ` and its outgoing fork are the
-    // ones the native chains, `γ'` and the prepared opening run on (the argue skipped the factor
-    // absorb; the chains skip the column absorb). Its second-occurrence cells come before the
-    // group's chain words (`group_arena_words` in the same mode).
-    #[cfg(feature = "r2-fault")]
-    let (r2_mutation, r2_assert) = super::route2_open::r2_fault_program();
-    #[cfg(not(feature = "r2-fault"))]
     let (r2_mutation, r2_assert) = (super::route2_open::CarriedMutation::Honest, true);
     let mut carried_gamma = None;
     let mut carried_table = None;
@@ -12074,9 +11330,6 @@ fn emit_leaf_group_inner(
             let nmax = r2_replaced
                 .or_else(|| super::route2_open::column_cap(r2_class))
                 .unwrap_or(walk.values.len());
-            #[cfg(feature = "r2-fault")]
-            let share = super::route2_open::r2_fault_share();
-            #[cfg(not(feature = "r2-fault"))]
             let share = super::route2_open::ShareMutation::Honest;
             // Item 3 (H1): the group's opening cells from descriptor v4 (`r2_entry`, the same
             // cells the commit-OOD entry absorbed; emission checks in `r2_chain_opening`).
@@ -12092,26 +11345,6 @@ fn emit_leaf_group_inner(
                         // SHARES H2: every list position, absent ones included (presence 0, zero
                         // unary, ordinal and pieces: their claims and weights are zero).
                         Some((_, positions)) => {
-                            // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any
-                            // PR): `h2-absent-present` claims the first ABSENT slot present in the
-                            // opening's members (its ordinal, pieces and unary still zero): the
-                            // share's width check must refuse it.
-                            // `h2-present-absent` (review R-ROUTE2-ROUNDS L2, the converse): the
-                            // first PRESENT slot claimed absent there: must be refused too.
-                            #[cfg(feature = "r2-fault")]
-                            let flip = match super::route2_open::r2_fault_word()
-                                .as_deref()
-                                .filter(|_| super::route2_open::r2_fault_target(g))
-                            {
-                                Some("h2-absent-present") => {
-                                    positions.iter().position(|p| !c.table_slot.contains(p))
-                                }
-                                Some("h2-present-absent") => {
-                                    positions.iter().position(|p| c.table_slot.contains(p))
-                                }
-                                _ => None,
-                            };
-                            #[cfg(not(feature = "r2-fault"))]
                             let flip: Option<usize> = None;
                             let flip_to_absent =
                                 flip.is_some_and(|i| c.table_slot.contains(&positions[i]));
@@ -12189,9 +11422,6 @@ fn emit_leaf_group_inner(
                     opening: r2_opening.clone(),
                     member_cells: r2_member_cells.clone(),
                     data_row: {
-                        #[cfg(feature = "r2-fault")]
-                        let m = super::route2_open::r2_fault_data_row();
-                        #[cfg(not(feature = "r2-fault"))]
                         let m = super::route2_open::DataRowMutation::Honest;
                         m
                     },
@@ -12277,20 +11507,6 @@ fn emit_leaf_group_inner(
     // differential below.
     let pre_prepared = plan.route2_leaf.as_ref().map(|_| fork.clone());
     let mut native_prepared_gamma = None;
-    // Its prepared stack, against the derived roots: each table's block at
-    // that table's point.
-    // The test fault's real-data PreparedFreshFork (feature `r2-fault` only): the prepared opening
-    // of a replaced group on the phase-C tap instead of the carried chain's outgoing fork.
-    #[cfg(feature = "r2-fault")]
-    if r2_replaced.is_some()
-        && super::route2_open::r2_fault_prepared_fresh()
-        && plan.prepared.iter().any(|p| p.group == g)
-    {
-        fork = walk
-            .entry
-            .clone()
-            .ok_or_else(|| format!("route 2 (fault): group {g} has no phase-C tap"))?;
-    }
     for p in plan.prepared.iter().filter(|p| p.group == g) {
         let shape = plan.chain_shape(p.layout.n_stack());
         let held = hint_group_chains_shaped(b, arena, at, p.layout.num_polys(), &shape);
@@ -12362,24 +11578,6 @@ fn emit_leaf_group_inner(
                         ));
                     }
                     points.extend(std::iter::repeat_n(&rp[..vars], n));
-                    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
-                    // `prep-slot-ord-bump` reads the first prepared table one column on (its
-                    // ordinal cell plus one): the prepared opening must refuse it.
-                    #[cfg(feature = "r2-fault")]
-                    let ord0 = if k == 0
-                        && super::route2_open::r2_fault_word().as_deref()
-                            == Some("prep-slot-ord-bump")
-                    {
-                        eprintln!(
-                            "R2FAULT prep-slot-ord-bump: group {g} prepared table 0 (list position \
-                             {s}) read one column on"
-                        );
-                        let one = b.felt_const(FE::one());
-                        b.add(cells.ord0_all[cp], one)
-                    } else {
-                        cells.ord0_all[cp]
-                    };
-                    #[cfg(not(feature = "r2-fault"))]
                     let ord0 = cells.ord0_all[cp];
                     values.extend(super::route2_open::emit_member_columns(
                         b,
@@ -12434,9 +11632,6 @@ fn emit_leaf_group_inner(
         let mut native_tr = native_after_gamma
             .take()
             .ok_or_else(|| format!("route 2: group {g} has no native transcript after gamma"))?;
-        #[cfg(feature = "r2-fault")]
-        let (skew, assert_checkpoints) = super::route2_open::r2_fault_checkpoint();
-        #[cfg(not(feature = "r2-fault"))]
         let (skew, assert_checkpoints) = (false, true);
         if skew {
             let _ = carried_tr.sample_ext(b);
@@ -12604,12 +11799,6 @@ fn emit_leaf_tail(
     if carrier && checks.target {
         let target = match r2_tail {
             Some((out, _)) => {
-                // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
-                // `out-byte-bump-commitconst` takes the COMMIT target from the program constants.
-                #[cfg(feature = "r2-fault")]
-                let constant = super::route2_open::r2_fault_word().as_deref()
-                    == Some("out-byte-bump-commitconst");
-                #[cfg(not(feature = "r2-fault"))]
                 let constant = false;
                 if constant {
                     eprintln!(
@@ -13094,18 +12283,6 @@ pub fn group_arena_words(
     derive[3] += t_d.elapsed().as_secs_f64();
     let mut native = Vec::new();
     push_chains(&mut native, opening, layout.num_polys(), &chain)?;
-    // TEST FAULT (feature `r2-fault`, B7a prototype only): the first F group's chain words under
-    // a `-chain` mode (on the native words, before any envelope placement).
-    #[cfg(feature = "r2-fault")]
-    if plan.route2_leaf.as_ref().is_some_and(|r| r.chain)
-        && crate::block_whir::slot_plan::frame_classes(frame)
-            .iter()
-            .position(|&c| c == Some('F'))
-            == Some(g)
-    {
-        let run_shape = super::route2_open::run_shape_at(&chain, layout.num_polys());
-        super::route2_open::r2_fault_chain(&mut native, &run_shape);
-    }
     match &envelope {
         None => words.extend(native),
         Some(env) => {
@@ -13133,8 +12310,6 @@ pub fn group_arena_words(
                 ));
             }
             super::route2_open::push_envelope_chain(&mut words, &native[1..], &at)?;
-            #[cfg(feature = "r2-fault")]
-            r2_fault_envelope(plan, g, &mut words[before..], &at);
             let _ = before;
         }
     }
@@ -13182,8 +12357,6 @@ pub(crate) fn r2_variable_group(plan: &WhirBlockPlan, g: usize) -> bool {
         .copied()
         .flatten()
         .is_some_and(|c| super::route2_open::is_variable_class(c, Some(g) == last_k));
-    #[cfg(feature = "r2-fault")]
-    let variable = variable && super::route2_open::r2_fault_only_group(g);
     variable
 }
 
@@ -13228,70 +12401,6 @@ pub(crate) fn r2_chain_envelope_inner(
     super::route2_open::envelope_of(&|h| plan.chain_shape(h), &cases, polys).map(Some)
 }
 
-/// TEST FAULT (feature `r2-fault`; MUST NOT EXIST IN ANY PR): the packer / arena layout's arms on
-/// the replacing leaf's envelope words. `chain-env-dead-a-index[-noassert]` /
-/// `chain-env-dead-a-tail[-noassert]`: lane 0 of the first class (a) cell (a dead round-0 index
-/// message / a dead tail message) set to one in the FIRST variable group (group order) whose
-/// layout has such a cell (level 1 must fail; the `-noassert` twin drops that assert);
-/// `chain-env-dead-b`: junk of each cell's kind in EVERY class (b) cell of every variable group
-/// (must prove). Logs where each arm lands.
-#[cfg(feature = "r2-fault")]
-fn r2_fault_envelope(
-    plan: &WhirBlockPlan,
-    g: usize,
-    words: &mut [LfmWord],
-    layout: &super::route2_open::EnvelopeLayout,
-) {
-    use super::route2_open::{DeadSlot, EnvelopeSlot};
-    let Some(word) = super::route2_open::r2_fault_word() else {
-        return;
-    };
-    let target = match word.as_str() {
-        "chain-env-dead-a-index" | "chain-env-dead-a-index-noassert" => DeadSlot::IndexMessage,
-        "chain-env-dead-a-tail" | "chain-env-dead-a-tail-noassert" => DeadSlot::TailMessage,
-        "chain-env-dead-b" => {
-            let mut n = 0usize;
-            for (k, slot) in layout.slots.iter().enumerate() {
-                if let EnvelopeSlot::Dead(s, kind) = *slot
-                    && !s.asserted()
-                {
-                    words[k] = super::route2_open::dead_junk(kind, k as u64);
-                    n += 1;
-                }
-            }
-            eprintln!("R2FAULT chain-env-dead-b: group {g}: {n} class (b) cells of junk");
-            return;
-        }
-        _ => return,
-    };
-    let has = |l: &super::route2_open::EnvelopeLayout| {
-        l.slots
-            .iter()
-            .position(|s| matches!(s, EnvelopeSlot::Dead(d, _) if *d == target))
-    };
-    // The first variable group (group order) whose layout at its (h, t) has a cell of the target.
-    let first = (0..plan.frame.stack_layouts.len()).find(|&x| {
-        r2_chain_envelope(plan, x).ok().flatten().is_some()
-            && r2_chain_cases(plan, x).is_some_and(|(cases, _)| {
-                let l = &plan.frame.stack_layouts[x];
-                let run =
-                    super::route2_open::run_shape_at(&plan.chain_shape(l.n_stack()), l.num_polys());
-                super::route2_open::envelope_layout(&run, &cases).is_ok_and(|at| has(&at).is_some())
-            })
-    });
-    if first != Some(g) {
-        // Logged once, from the first envelope group (group 0 never reaches this function).
-        let lowest = (0..plan.frame.stack_layouts.len())
-            .find(|&x| r2_chain_envelope(plan, x).ok().flatten().is_some());
-        if lowest == Some(g) && first.is_none() {
-            eprintln!("R2FAULT {word}: VACUOUS: no variable group has a {target:?} cell");
-        }
-        return;
-    }
-    let k = has(layout).expect("the target group's cell");
-    words[k][0] += FE::one();
-    eprintln!("R2FAULT {word}: group {g} envelope word {k} ({target:?}) set nonzero");
-}
 
 /// The packer's second column occurrence of a group (route 2, B7a), at capacity `nmax` (the
 /// emission's: the differential's class cap, or the replacing mode's [`super::route2_open::replace_cap`]).
@@ -13300,13 +12409,7 @@ fn push_second_occurrence_of(
     factor_values: &[Vec<crate::tables::types::FEE>],
     nmax: usize,
 ) -> Result<(), String> {
-    #[cfg(feature = "r2-fault")]
-    let c = factor_values.iter().map(Vec::len).sum();
-    #[cfg(feature = "r2-fault")]
-    let before = words.len();
     super::route2_open::push_second_occurrence(words, factor_values, nmax);
-    #[cfg(feature = "r2-fault")]
-    super::route2_open::r2_fault(&mut words[before..], c, nmax)?;
     Ok(())
 }
 

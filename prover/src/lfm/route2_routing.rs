@@ -1560,14 +1560,6 @@ pub(crate) fn emit_route_cells(
             let tie = !chunk_presence::get();
             #[cfg(not(test))]
             let tie = true;
-            // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the
-            // `routed-present-flip-nochunk*` arms drop this assert.
-            #[cfg(feature = "r2-fault")]
-            let tie = tie
-                && !super::route2_open::r2_fault_word().is_some_and(|w| {
-                    w.starts_with("routed-present-flip-nochunk")
-                        || w.starts_with("routed-local-present-flip-nochunk")
-                });
             if tie {
                 b.assert_eq(chunks[0], present);
             }
@@ -1740,12 +1732,6 @@ pub(crate) fn bind_descriptor_v4(
     host: &DescDigest,
 ) {
     use crate::tables::types::FE;
-    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the bind dropped.
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_desc().2 {
-        eprintln!("R2FAULT descriptor bind dropped");
-        return;
-    }
     // Every lane of every word, a 40-byte digest's two spare lanes (zero) included.
     let lanes = super::route2_descriptor::desc_lanes(host);
     assert_eq!(digest.len(), lanes.len(), "a node-width digest");
@@ -2649,19 +2635,6 @@ pub(crate) fn emit_position_fractions(
         for pos in &bin.positions {
             // A dead bin's positions: live gated by the bin's liveness too.
             let live = b.mul(pos.live, bin.live);
-            // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR), review
-            // R-ROUTE2-ROUNDS L2: `pos-frac-live-move` reads the FIRST position (live on every
-            // group with a unit) at the next unit's id in the fractions only: must be refused.
-            #[cfg(feature = "r2-fault")]
-            let id = if fractions.is_empty()
-                && super::route2_open::r2_fault_word().as_deref() == Some("pos-frac-live-move")
-            {
-                eprintln!("R2FAULT pos-frac-live-move: position 0 read at its id plus one");
-                b.add(pos.id, one)
-            } else {
-                pos.id
-            };
-            #[cfg(not(feature = "r2-fault"))]
             let id = pos.id;
             let at = b.mul(id, two);
             let off = b.sub(at, sentinel);
@@ -2671,21 +2644,6 @@ pub(crate) fn emit_position_fractions(
             let q = b.cap_read_at(out, idx1).as_ext();
             fractions.push((p, q));
         }
-    }
-    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
-    // `pos-frac-last-one` sets the LAST position's fraction (a dead position on real blocks: the
-    // positions past the live ones) to (1, 1): its share is 1, so the bus sum moves and the
-    // block's bus closure must refuse.
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_word().as_deref() == Some("pos-frac-last-one")
-        && let Some(last) = fractions.last_mut()
-    {
-        eprintln!(
-            "R2FAULT pos-frac-last-one: position {} of {} set to (1, 1)",
-            bins.iter().map(|x| x.positions.len()).sum::<usize>() - 1,
-            bins.iter().map(|x| x.positions.len()).sum::<usize>()
-        );
-        *last = (one_e, one_e);
     }
     fractions
 }

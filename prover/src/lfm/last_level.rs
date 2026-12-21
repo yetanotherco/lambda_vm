@@ -1639,29 +1639,6 @@ pub(crate) fn encode_wrap(
 ) -> Result<Vec<u8>, String> {
     let shape = super::wire::TightShape::of(artifacts)?;
     let (words, state) = super::whir_block::tight_public_words(plan, digests);
-    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): D13 pieces 5-6's
-    // arms `id-limb-swap` / `out-byte-bump-commitconst` write the tight file over the proof's OWN
-    // public words (what a cheating prover sends): the verifier, which derives the words, must
-    // refuse it at the last level's verification.
-    #[cfg(feature = "r2-fault")]
-    let words = if matches!(
-        super::route2_open::r2_fault_word().as_deref(),
-        Some("id-limb-swap" | "out-byte-bump-commitconst")
-    ) {
-        let own: Vec<super::LfmWord> = final_proof.public_words.iter().map(|(_, w)| *w).collect();
-        let moved = own
-            .iter()
-            .zip(&words)
-            .enumerate()
-            .filter(|(i, (a, b))| !state.contains(i) && a != b)
-            .count();
-        eprintln!(
-            "R2FAULT forged tight file: the proof's own public words ({moved} differ from the derived)"
-        );
-        own
-    } else {
-        words
-    };
     let wire = super::wire::encode_tight(final_proof, &shape, &words, state.clone())?;
     // Depth-3 guard probe (piece 1, tests (a)/(b)): on every tight proof a test makes, the exact
     // walker's parts sum to the body and the shape-only bound covers every part.

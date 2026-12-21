@@ -1040,16 +1040,6 @@ fn cover_in(
         ],
         rounds,
     };
-    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the range join
-    // (or, design W, a range leaf) padded to the largest covering entry (the mutation test of the
-    // least-cover rule).
-    #[cfg(feature = "r2-fault")]
-    let larger = match super::route2_open::r2_fault_word().as_deref() {
-        Some("range-join-pad-larger") => what == "range join",
-        Some("range-leaf-pad-larger") => what == "range leaf",
-        _ => false,
-    };
-    #[cfg(not(feature = "r2-fault"))]
     let larger = false;
     let entry = if larger {
         eprintln!("R2FAULT pad-larger: the prover pads the {what} to the largest cover");
@@ -3849,8 +3839,7 @@ pub(super) fn execute_level_filled_by<'p>(
     hasher: super::HasherKind,
 ) -> Result<super::proof::LfmFilled, String> {
     let t = std::time::Instant::now();
-    #[allow(unused_mut)]
-    let mut execution = super::executor::execute(program, arenas)
+        let execution = super::executor::execute(program, arenas)
         .map_err(|e| format!("the program does not execute: {e:?}"))?;
     let fill_program = fill_program()?;
     #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
@@ -4833,15 +4822,7 @@ fn tier_last_level(
         stop,
         last_level,
     )?;
-    #[cfg_attr(not(feature = "r2-fault"), allow(unused_mut))]
-    let mut id = child.artifacts.program_id;
-    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the expected
-    // level-1 identity with one bit flipped (the refusal test of the id words' binding).
-    #[cfg(feature = "r2-fault")]
-    if super::route2_open::r2_fault_word().as_deref() == Some("tier-id-flip") {
-        id[0] ^= 1;
-        eprintln!("R2FAULT tier-id-flip: the verifier expects a flipped level-1 identity");
-    }
+        let id = child.artifacts.program_id;
     Ok(UpperLevels {
         last,
         digests: super::designb_tier::id_words(&id),
@@ -6120,8 +6101,7 @@ pub(crate) fn shape_in_pieces<'a>(
     };
     let mut counts = plan.count_parts(of, count_workers)?;
     let b3_lean = plan.closed_block_builder().b3_lean();
-    #[allow(unused_mut)]
-    let mut pieces = plan_pieces(&counts, b3_lean)?;
+        let pieces = plan_pieces(&counts, b3_lean)?;
     let (count_stats, tail_held) = (std::mem::take(&mut counts.stats), counts.tail_held);
     #[cfg(test)]
     if fault == test_hooks::PiecesFault::CountOff
@@ -6216,8 +6196,7 @@ pub(crate) fn fold_in_pieces<'a>(
     // part before it (the front's it makes itself).
     let tail_index = groups.len() + 1;
     let seed_seats = &seats[..tail_index];
-    #[allow(unused_mut)]
-    let mut taken: Vec<([u64; 4], u64)> = seed_seats.iter().flatten().copied().collect();
+        let taken: Vec<([u64; 4], u64)> = seed_seats.iter().flatten().copied().collect();
     let ends: Vec<usize> = std::iter::once(0)
         .chain(seed_seats.iter().scan(0usize, |n, s| {
             *n += s.len();
@@ -6311,8 +6290,7 @@ pub(crate) fn fold_in_pieces<'a>(
         let folder = out.folder.ok_or("the group's folder")?;
         let made = folder.made().to_vec();
         let publishes = folder.publishes();
-        #[allow(unused_mut)]
-        let mut declared: Vec<u64> = out
+                let declared: Vec<u64> = out
             .outputs
             .iter()
             .flat_map(|(p, q)| [p.addr().0, q.addr().0])
@@ -6483,8 +6461,7 @@ pub(crate) fn fold_in_pieces<'a>(
         }
         consume(tail.piece, &pieces.starts[k], &frame, &[], &[]).map_err(|r| r.text())
     }));
-    #[allow(unused_mut)]
-    let mut tail_out = checked.unwrap_or_else(|panic| Err(panicked(k, panic)))?;
+        let tail_out = checked.unwrap_or_else(|panic| Err(panicked(k, panic)))?;
     if tail_out.rows != pieces.rows[k] {
         return Err(format!(
             "not admissible (level 1 in pieces): piece {k} has rows {:?} and the count pass \
@@ -7955,28 +7932,6 @@ pub(crate) fn prove_levels_with_base<T>(
             let execution = ex
                 .finish()
                 .map_err(|e| format!("level 1's execution: {e:?}"))?;
-            // TEST FAULT (feature `r2-fault`, B7a prototype only): level 1's public output, for the
-            // tail-poison differential's comparison of two proofs.
-            #[cfg(feature = "r2-fault")]
-            if std::env::var("ZF_R2_FAULT").is_ok() {
-                use math::field::traits::IsPrimeField;
-                let mut bytes = Vec::new();
-                for (i, w) in &execution.public_words {
-                    bytes.extend_from_slice(&i.to_le_bytes());
-                    for x in w {
-                        bytes.extend_from_slice(
-                            &crate::tables::types::GoldilocksField::canonical(x.value())
-                                .to_le_bytes(),
-                        );
-                    }
-                }
-                let d = crypto::hash::blake3::blake3_chain(&bytes);
-                println!(
-                    "R2FAULT L1 PUBLICS {} words {}",
-                    execution.public_words.len(),
-                    d.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                );
-            }
             let executed = now();
             if let Some((thread_from, process_from)) = usage_from {
                 super::placement::count_jobs(false);

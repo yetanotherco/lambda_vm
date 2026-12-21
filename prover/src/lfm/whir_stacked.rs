@@ -749,10 +749,6 @@ pub(crate) fn emit_stacked_verify_chains_any(
                 }
                 continue;
             }
-            // TEST FAULT (feature `r2-fault`): `ZF_R2_FAULT=only-<k>` asserts pair k alone.
-            #[cfg(feature = "r2-fault")]
-            let only = super::route2_open::r2_fault_only_pair();
-            #[cfg(not(feature = "r2-fault"))]
             let only: Option<usize> = None;
             for (k, (x, y)) in pairs.into_iter().enumerate() {
                 if only.is_none_or(|o| o == k) {
@@ -798,7 +794,7 @@ pub(crate) struct BoundedChain<'a> {
     pub(crate) stream: Option<&'a super::route2_open::StreamTable>,
     /// Bits of a column ordinal (`2^ord_bits` above the class's column capacity).
     pub(crate) ord_bits: usize,
-    /// The test fault's program arm (`ZF_R2_FAULT=share-ordinal`); `Honest` otherwise.
+    /// The tests' program arm (`share-ordinal`); `Honest` otherwise.
     pub(crate) share: super::route2_open::ShareMutation,
     /// The chain's dead slots: zero constants in the leaf; hinted junk in the composed test.
     pub(crate) dead: std::cell::RefCell<super::route2_open::DeadCells>,
