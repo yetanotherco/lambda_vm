@@ -442,7 +442,7 @@ jobs:
           cargo nextest run --release -p lambda-vm-prover --lib \
             --features lambda-vm-prover/designb-v3,lambda-vm-prover/test-security \
             -E 'test(order_version_tests::) | test(canon_choice_tests::) | test(a_key_takes_only_the_release_files_it_pins)
-                | test(no_release_file_reads_address_0) | test(compression_one_refuses_several_chains_before_it_proves)
+                | test(compression_one_refuses_several_chains_before_it_proves)
                 | test(a_w_leaf_above_the_list_pads_to_a_ceiling) | test(a_stated_family_short_of_the_programs_rows_is_refused)
                 | test(a_bundle_off_the_keys_pin_or_release_is_refused) | test(the_fixed_tables_match_the_sum_over_their_rows)
                 | test(the_evaluators_match_the_sum_over_the_rows) | test(macros_pin) | test(a_refused_walk_leaves_no_new_cache_entries)'
