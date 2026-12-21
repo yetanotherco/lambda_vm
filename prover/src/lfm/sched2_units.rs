@@ -1081,18 +1081,19 @@ fn run_entry(
     front_end: u64,
     at: usize,
     out: &mut Vec<Entry>,
+    (base, stride): &mut (Vec<u64>, Vec<i64>),
 ) -> Result<(), String> {
     let run = &g.rec.runs[ri];
     let n = run.base.len();
-    let (mut base, mut stride) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    if resolve_run(run, g, front_end, &mut base, &mut stride)? {
+    // Resolved into the caller's scratch lists: a run taken leaf by leaf allocates nothing here.
+    if resolve_run(run, g, front_end, base, stride)? {
         out.push(Entry {
             body: run.body,
             first_seg: at,
             count: run.count,
             seg_stride: 1,
-            base,
-            stride,
+            base: base.clone(),
+            stride: stride.clone(),
         });
         return Ok(());
     }
@@ -1199,6 +1200,7 @@ impl V2 {
             .zip(self.preps.par_iter().zip(&firsts))
             .map(|(g, (p, &first))| -> Result<Vec<Entry>, String> {
                 let mut out = Vec::new();
+                let mut sc = (Vec::new(), Vec::new());
                 let mut at = first;
                 let mut calls = g.calls.iter().peekable();
                 // A stamped call as a group of its own: its template's record at the call's bases,
@@ -1230,7 +1232,7 @@ impl V2 {
                             let mut l = at;
                             for (k, run) in own.rec.runs.iter().enumerate() {
                                 if has(&run.body) {
-                                    run_entry(&own, t, k, parts.front_end, l, &mut out)?;
+                                    run_entry(&own, t, k, parts.front_end, l, &mut out, &mut sc)?;
                                 }
                                 l += run.count as usize;
                             }
@@ -1241,7 +1243,7 @@ impl V2 {
                         break;
                     };
                     if has(&run.body) {
-                        run_entry(g, p, ri, parts.front_end, at, &mut out)?;
+                        run_entry(g, p, ri, parts.front_end, at, &mut out, &mut sc)?;
                     }
                     at += run.count as usize;
                 }
