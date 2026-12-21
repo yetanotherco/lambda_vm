@@ -518,6 +518,7 @@ stacked.rs: pub weight: E,
 stacked.rs: pub struct WeightPlan {
 stacked.rs: pub parents: Vec<Vec<usize>>,
 stacked.rs: pub groups: Vec<WeightGroup>,
+stacked.rs: pub per_bit: bool,
 stacked.rs: pub struct WeightGroup {
 stacked.rs: pub leader: usize,
 stacked.rs: pub prefix: usize,

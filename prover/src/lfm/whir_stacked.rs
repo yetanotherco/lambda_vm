@@ -364,6 +364,8 @@ fn weight_plan_by<K: PartialEq>(
     Some(kc_body::stacked::WeightPlan {
         parents: weight_tree_parents(layout, &columns),
         groups,
+        // The 160-bit suite's form ([`emit_weight_per_bit`]).
+        per_bit: cfg!(feature = "blake2b-320"),
     })
 }
 
