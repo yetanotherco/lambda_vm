@@ -1594,7 +1594,9 @@ fn bodies_fused(
     if si != stamps.len() {
         return Err("a stamped call without its row".into());
     }
-    unread.sort_unstable();
+    // Collected in instruction order, so mostly in runs that ascend: the stable sort merges runs
+    // (a number sorts the same either way).
+    unread.sort();
     Ok((out, val0s, unread, n3, n2, splices))
 }
 
@@ -1855,7 +1857,9 @@ fn record_group(
     for c in stamps {
         c.unread_into(first, &mut unread);
     }
-    unread.sort_unstable();
+    // The leaves' list (sorted) and each call's (sorted, at its anchor): the stable sort merges
+    // these runs where an unstable one sorts afresh (a number sorts the same either way).
+    unread.sort();
     st.stamped += stamps.len() - hinted;
     st.stamped_leaves += stamped;
     st.v3_cut = v3_cut;
