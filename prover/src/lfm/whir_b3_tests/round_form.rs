@@ -24,8 +24,7 @@ use crypto::fiat_shamir::is_transcript::IsTranscript;
 use multilinear::eq::eq_eval;
 use multilinear::whir::Domain;
 use multilinear::whir_chain::{
-    CapPolicy, ChainConfig, ChainProof, FinalPoly, FirstFold, GrindBits, LeafOrder, RoundOpenings,
-    WhirFolds, commit, ood_point, prove, verify,
+    CapPolicy, ChainConfig, ChainProof, LeafOrder, RoundOpenings, commit, ood_point, prove, verify,
 };
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
