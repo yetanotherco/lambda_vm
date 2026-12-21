@@ -8,10 +8,10 @@
 //!   `LP_FAULTS=0` skips the faults; `LP_CANONICAL=1` is the mutation run (instance tables read
 //!   their canonical bus and digest: the comparison must report the difference).
 
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
 use std::collections::HashMap;
 
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
 use lambda_vm_prover::lfm::whir_block::lean_plan;
 
 /// Design B's release tool: a BLAKE2b-320 build without design B has no key path, so nothing to
@@ -24,7 +24,7 @@ fn main() {
 
 /// Design B's 160-bit build: the ROM pin alone so far (the other release tools are the 128-bit
 /// build's until they are ported).
-#[cfg(all(feature = "blake2b-320", feature = "canon-tiers"))]
+#[cfg(all(feature = "blake2b-320", feature = "canon-tiers", not(feature = "tier-key")))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -56,7 +56,7 @@ fn rompin(args: &[String]) {
     );
 }
 
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -684,6 +684,7 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("wrangetierrows") => {
             // `lean_plan wrangetierrows <verifier key> <elf> <out> <topology> <anchor input>
             // <rows file> <rungs> <step> <files|bits> <range proof>...`: `wrangetier` with the W
@@ -744,6 +745,7 @@ fn main() {
                 t.elapsed().as_secs_f64()
             );
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("wlistcheck") => {
             // `lean_plan wlistcheck <W list>`: each entry's check as the verifier runs it on a
             // used entry (its wrap identity rebuilt from its shape and roots), timed.
@@ -764,6 +766,7 @@ fn main() {
                 times.iter().map(|t| t.0).max().unwrap_or(0)
             );
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("wleaftiers") => {
             // `lean_plan wleaftiers <verifier key> <elf> <topology> <anchor input> <rows file>`:
             // each rows line's range leaf tier on the anchor's plan (design W's coverage census
@@ -793,6 +796,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("rangecensus") => {
             // `lean_plan rangecensus <verifier key> <elf> <topology> <compression> <input>...`:
             // design B change U on two cards, each block's cut, leaves and range join tier under
@@ -818,6 +822,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("rangeceilrows") => {
             // `lean_plan rangeceilrows <rungs> <step> <rows file>`: the ceiling candidates (rows by
             // chip, one a line) of the join rows in <rows file> (one `a,b,..` a line).
@@ -836,6 +841,7 @@ fn main() {
                 );
             }
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("rangerows") => {
             // `lean_plan rangerows <verifier key> <elf> <topology> <anchor input> <compression>
             // <leaves> <rows file> all -`: each line's join tier on the anchor's plan, under
@@ -882,6 +888,7 @@ fn main() {
                 Err(e) => println!("RANGECEIL {i} ERROR {e}"),
             }
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("rangecovfile") => {
             // `lean_plan rangecovfile <compression> <leaves> <out> <tier hex file>`: a COVERAGE-ONLY
             // range tier file (placeholder chains; never pinned) for the census's cover check.
@@ -901,6 +908,7 @@ fn main() {
             std::fs::write(&args[4], &out).expect("writes");
             println!("RANGECOVFILE tiers {} bytes {}", tiers.len(), out.len());
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("rangetamper") => {
             // `lean_plan rangetamper <verifier key> <elf> <range proof> <range tiers in> <mode> <out>`.
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
@@ -915,6 +923,7 @@ fn main() {
             std::fs::write(&args[7], &out).expect("writes");
             println!("RANGETAMPER {} -> {} bytes", args[6], out.len());
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("wlisttamper") => {
             // `lean_plan wlisttamper <key> <elf> <proof> <W list> <range tier file> <mode> <out>`:
             // design W's refusal fixtures (`<out>.wlist`, `<out>.tiers`; modes id, root, swap).
@@ -1053,7 +1062,7 @@ fn main() {
 }
 
 /// Rows by chip, one `a,b,..` (or `[a, b, ..]`) a line.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
 fn read_rows(path: &str) -> Vec<[usize; 13]> {
     std::fs::read_to_string(path)
         .expect("the rows read")

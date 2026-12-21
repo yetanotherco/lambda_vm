@@ -728,7 +728,7 @@ pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 /// is a rule of the version, so each build refuses the other's file by name
 /// ([`earlier_format_refusal`]).
 pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::levels::SEC160_WITNESS_MULT {
-    LAST_FILE_VERSION_SEC160_WM
+    LAST_FILE_VERSIONS_SEC160[super::designb_tier::TIER_KEY as usize]
 } else if super::designb_tier::TIER_LAST_EVALUATED {
     LAST_FILE_VERSIONS_TIER_EVAL[DESIGNB_V3 as usize]
 } else if super::designb_tier::TIER_KEY {
@@ -749,6 +749,11 @@ pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::levels::SEC160_WITNESS_M
 /// `CLUSTER_FILE_VERSIONS | 48` (0xb0). The same build's files before (15, 0x89) are refused by name
 /// ([`SEC160_BEFORE_WM`]).
 pub const LAST_FILE_VERSION_SEC160_WM: u8 = 48;
+
+/// Design B's 160-bit one-card versions without and with change U (feature `tier-key`: levels 2 on
+/// closing levels from the release's tier file): 48 and 49; each build refuses the other's by name
+/// ([`earlier_format_refusal`]). Range files: 0xb0 and 0xb1 (two cards are not ported under change U).
+pub const LAST_FILE_VERSIONS_SEC160: [u8; 2] = [LAST_FILE_VERSION_SEC160_WM, 49];
 
 /// The versions design B's 160-bit build wrote while its send counts were program text: one card (15)
 /// and the range file (0x89). Refused by name in that build alone ([`earlier_format_refusal`]); the
@@ -1090,7 +1095,7 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// 0x89 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
 pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
     | if super::levels::SEC160_WITNESS_MULT {
-        LAST_FILE_VERSION_SEC160_WM
+        LAST_FILE_VERSIONS_SEC160[super::designb_tier::TIER_KEY as usize]
     } else if super::designb_tier::TIER_LAST_EVALUATED {
         LAST_FILE_VERSIONS_TIER_EVAL[DESIGNB_V3 as usize]
     } else if DESIGNB_V3 {
@@ -1240,6 +1245,20 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
             "block proof version {version:#x}: a 160-bit design B file whose send counts are \
              program text (before witness multiplicities at 160 bits); verify it with the release \
              that made it"
+        ));
+    }
+    let other_u = LAST_FILE_VERSIONS_SEC160[!super::designb_tier::TIER_KEY as usize];
+    if super::levels::SEC160_WITNESS_MULT
+        && (version == other_u || version == CLUSTER_FILE_VERSIONS | other_u)
+    {
+        let (made, this) = if super::designb_tier::TIER_KEY {
+            ("without", "with")
+        } else {
+            ("with", "without")
+        };
+        return Some(format!(
+            "block proof version {version:#x}: a 160-bit file made {made} design B change U (levels \
+             2 on by tier key); this verifier is built {this} it"
         ));
     }
     if LAST_FILE_VERSIONS_BEFORE_STEP_PIECES.contains(&version)

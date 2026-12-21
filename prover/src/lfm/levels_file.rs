@@ -580,7 +580,11 @@ mod tests {
             feature = "blake2b-320",
             feature = "canon-tiers"
         )) {
-            (48, &[(14, tiers), (15, before_wm)])
+            if cfg!(feature = "tier-key") {
+                (49, &[(14, tiers), (15, before_wm), (48, change_u)])
+            } else {
+                (48, &[(14, tiers), (15, before_wm), (49, change_u)])
+            }
         } else if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             let glue = "before the K / C groups' closed items";
@@ -628,7 +632,11 @@ mod tests {
             feature = "blake2b-320",
             feature = "canon-tiers"
         )) {
-            (0xb0, &[(0x88, tiers), (0x89, before_wm)])
+            if cfg!(feature = "tier-key") {
+                (0xb1, &[(0x88, tiers), (0x89, before_wm), (0xb0, change_u)])
+            } else {
+                (0xb0, &[(0x88, tiers), (0x89, before_wm), (0xb1, change_u)])
+            }
         } else if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             (

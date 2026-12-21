@@ -33,9 +33,9 @@ use super::wire::Reader;
 use super::wlfm::{WlfmArtifacts, WlfmPrep};
 use super::word::LfmWord;
 
-/// Whether the build is under change U: a verifier constant (the `tier-key` feature, the 128-bit
-/// BLAKE3 suite only).
-pub(crate) const TIER_KEY: bool = cfg!(all(feature = "tier-key", not(feature = "blake2b-320")));
+/// Whether the build is under change U: a verifier constant (the `tier-key` feature). Under the
+/// 160-bit suite one card only: two cards and design W are the 128-bit suite's.
+pub(crate) const TIER_KEY: bool = cfg!(feature = "tier-key");
 
 /// Under U, whether the tier chain's last level is evaluated by the host (feature `tier-eval`): its
 /// program derived per block from the tier entry's level below it, its instruction columns
@@ -314,7 +314,7 @@ impl TierFile {
     /// with or without the last level's recut: the only difference a rebuild of its last levels
     /// may have ([`super::lean_plan::TierBuilder::rebuild_entry`]). Never a verifier's: it holds
     /// a file to the whole rule.
-    #[cfg(not(feature = "blake2b-320"))]
+    #[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
     pub(crate) fn is_rule_or_before_recut(old: &[u8], rule: &[u8]) -> bool {
         let words = Self::recut_words();
         let before = rule
@@ -550,7 +550,7 @@ fn get_nodes(r: &mut Reader<'_>) -> Result<Vec<Commitment>, String> {
         return Err(format!("{n} roots, past the limit {MAX_NODES}"));
     }
     (0..n)
-        .map(|_| Ok(r.take(32)?.try_into().unwrap()))
+        .map(|_| Ok(r.take(std::mem::size_of::<Commitment>())?.try_into().unwrap()))
         .collect()
 }
 
@@ -785,7 +785,7 @@ mod tests {
     }
 
     /// The shards of a rebuild merge to a file of the old file's keys, every one and no other.
-    #[cfg(not(feature = "blake2b-320"))]
+    #[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
     #[test]
     fn a_rebuild_merges_to_the_old_files_keys() {
         let file = |e: Vec<TierEntry>| TierFile::new(b"r".to_vec(), e).unwrap().to_bytes();
@@ -973,7 +973,7 @@ mod tests {
                 greedy_lean_tail: false,
                 lean_tail: None,
             };
-            let kind = ChainKind::Bound([7; 32]);
+            let kind = ChainKind::Bound([7; multilinear::whir_hash::WHIR_DIGEST_BYTES]);
             build_level_shape(&rows, Some(3), (profile.stop(), 2), profile.last(), kind)
                 .map(|build| build.artifacts.config.format.paths)
         };
@@ -1158,7 +1158,7 @@ mod tests {
         // A rebuild of the last levels reads a file of this rule or of the rule before the recut
         // (a one-card and a range file's), and of no other compression or leaf count.
         // Not under blake2b-320: that build has no tier file tools.
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
         {
             let range = |c: ProofCompression, n| TierFile::range_rule(c.stop(), c.last(), n);
             let of_two = String::from_utf8(range(c4, 2)).unwrap();

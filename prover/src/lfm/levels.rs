@@ -5303,22 +5303,12 @@ pub(crate) fn tier_closing_artifacts(
 ) -> Result<WlfmArtifacts, String> {
     let levers = levers_bound(last_level, ChainKind::TierClosing, index, false);
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    // A build without the BLAKE2b tables cannot state them: refused, never dropped.
+    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
     if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
         return Err("a tier entry states BLAKE2b tables: refused".into());
     }
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
-    let b3l = super::b3l_tables::B3lShape {
-        rounds: u(&s.b3l[0]),
-        heads: u(&s.b3l[1]),
-        muxes: u(&s.b3l[2]),
-        caps: u(&s.b3l[3]),
-        cap_reads: u(&s.b3l[4]),
-        ..Default::default()
-    };
+    let b3l = stated_b3l(&s.b3l);
     super::wlfm::closing_artifacts_from_shape(
         s.lfm_chunks.iter().map(|c| u(c)).collect(),
         b3l,
@@ -5327,6 +5317,30 @@ pub(crate) fn tier_closing_artifacts(
         s.rounds,
         roots,
     )
+}
+
+/// The lean tables' shape a tier states (`LastShape::b3l`: BLAKE3's rounds, heads, muxes, caps
+/// and cap reads, then under a BLAKE2b hash `B2L_ROUND` and `B2L_HEAD`, as
+/// [`super::designb_tier::level1_tier`] writes them).
+fn stated_b3l(b: &[Vec<u32>; 7]) -> super::b3l_tables::B3lShape {
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    // The BLAKE2b suites' shape has two more fields.
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    super::b3l_tables::B3lShape {
+        rounds: u(&b[0]),
+        heads: u(&b[1]),
+        muxes: u(&b[2]),
+        caps: u(&b[3]),
+        cap_reads: u(&b[4]),
+        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        b2l_rounds: u(&b[5]),
+        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        b2l_heads: u(&b[6]),
+        ..Default::default()
+    }
 }
 
 /// The last level of a tier entry: its stated shape and closing roots under this verifier's own
@@ -5346,22 +5360,12 @@ pub(crate) fn tier_last_artifacts(
         ));
     }
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
-    let b3l = super::b3l_tables::B3lShape {
-        rounds: u(&s.b3l[0]),
-        heads: u(&s.b3l[1]),
-        muxes: u(&s.b3l[2]),
-        caps: u(&s.b3l[3]),
-        cap_reads: u(&s.b3l[4]),
-        ..Default::default()
-    };
+    // A build without the BLAKE2b tables cannot state them: refused, never dropped.
+    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
     if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
         return Err("a tier entry states BLAKE2b tables: refused".into());
     }
+    let b3l = stated_b3l(&s.b3l);
     let a = super::wlfm::closing_artifacts_from_shape(
         s.lfm_chunks.iter().map(|c| u(c)).collect(),
         b3l,
@@ -6045,23 +6049,13 @@ pub(crate) fn stated_level(
 ) -> Result<WlfmBuild, String> {
     use super::compiler::chip;
     use super::wlfm::canon_tiers::{self as ct, Mode};
+    // A build without the BLAKE2b tables cannot state them: refused, never dropped.
+    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
     if !l1.b3l[5].is_empty() || !l1.b3l[6].is_empty() {
         return Err("a base level's tier states BLAKE2b tables: refused".into());
     }
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
-    let b3l = super::b3l_tables::B3lShape {
-        rounds: u(&l1.b3l[0]),
-        heads: u(&l1.b3l[1]),
-        muxes: u(&l1.b3l[2]),
-        caps: u(&l1.b3l[3]),
-        cap_reads: u(&l1.b3l[4]),
-        ..Default::default()
-    };
+    let b3l = stated_b3l(&l1.b3l);
     // Every table of the tier filled: which rows are real is no part of a level's shape.
     let mut totals = [0usize; super::compiler::NUM_CHIPS];
     let groups = [
@@ -6088,6 +6082,12 @@ pub(crate) fn stated_level(
     // A compression has a row in the heads and seven in the rounds: as many as both hold.
     let rounds = b3l.rounds.iter().sum::<usize>() / super::blake3_lean::ROUNDS;
     totals[chip::B3L] = totals[chip::B3L].min(rounds);
+    // BLAKE2b's likewise: a row in its heads and twelve in its rounds.
+    totals[chip::B2L] = b3l
+        .b2l_heads()
+        .iter()
+        .sum::<usize>()
+        .min(b3l.b2l_rounds().iter().sum::<usize>() / super::blake2b_lean::ROUNDS);
     let stated = ct::Stated {
         lfm: l1.lfm_chunks.iter().map(|c| u(c)).collect(),
         b3l,
