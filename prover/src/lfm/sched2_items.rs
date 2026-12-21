@@ -489,6 +489,15 @@ fn lane_ends(pairs: &[(u32, u32, FEE)]) -> Vec<(u32, u32)> {
 /// coordinate the 128-bit sum of `a` times the coordinate's representative and how often that sum
 /// wrapped, reduced once by [`Self::value`]. The field is exact, so the value is the sum of the
 /// field products `FE::from(a) · b`; only the reductions move to the end.
+///
+/// Exact for any operands and any number of terms below 2^64, by these bounds:
+/// - `a` and a coordinate's representative are each at most 2^64 - 1 (any u64, canonical or
+///   not), so one product is at most (2^64 - 1)^2 = 2^128 - 2^65 + 1 < 2^128;
+/// - adding a value below 2^128 to a u128 wraps at most once, and each wrap is counted, so after
+///   `t` terms the integer sum is exactly `lo + wraps · 2^128` with `wraps <= t`;
+/// - `wraps` is a u64: it cannot overflow before 2^64 terms. Here the terms of one lane are the
+///   pages of one template piece, at most `pages.len()`, which the u32 page indices bound by 2^32.
+/// [`Self::value`] reduces `lo + wraps · 2^128` with field operations only.
 #[derive(Clone, Copy)]
 struct WordSum {
     lo: [u128; EXT_DEGREE],
@@ -2106,6 +2115,71 @@ pub(crate) mod tests {
     use super::*;
 
     use super::units::tests::{Case, Rng};
+
+    /// The plain field sum of `a · b`, as the page loop made it before [`WordSum`].
+    fn field_sum(terms: &[(u64, FEE)]) -> FEE {
+        terms
+            .iter()
+            .fold(FEE::zero(), |s, (a, b)| s + &FE::from(*a) * b)
+    }
+
+    fn word_sum(terms: &[(u64, FEE)]) -> FEE {
+        let mut w = WordSum::ZERO;
+        for (a, b) in terms {
+            w.add(*a, b);
+        }
+        w.value()
+    }
+
+    /// Worst case: every word 2^64 - 1, every coordinate p - 1, so every product is the largest
+    /// a canonical coordinate gives and the 128-bit sum wraps on about every term; 2^20 terms,
+    /// over a million wraps. Also the largest words with each coordinate p - 1 alone.
+    #[test]
+    fn word_sums_are_exact_at_the_largest_operands() {
+        let pm1 = FE::zero() - FE::one();
+        let all = FEE::new(core::array::from_fn(|_| pm1));
+        for n in [1usize, 2, 3, 1000, 1 << 20] {
+            let terms = vec![(u64::MAX, all); n];
+            assert_eq!(word_sum(&terms), field_sum(&terms), "{n} terms");
+            let terms = vec![(0xFFFF_FFFF_0000_0000u64, all); n];
+            assert_eq!(word_sum(&terms), field_sum(&terms), "{n} terms of p - 1");
+        }
+        for i in 0..EXT_DEGREE {
+            let one = FEE::new(core::array::from_fn(|j| if j == i { pm1 } else { FE::zero() }));
+            let terms = vec![(u64::MAX, one); 4097];
+            assert_eq!(word_sum(&terms), field_sum(&terms), "coordinate {i}");
+        }
+        let mut w = WordSum::ZERO;
+        assert_eq!(w.value(), FEE::zero());
+        w.add(u64::MAX, &all);
+        w.add(0, &all);
+        assert_eq!(w.value(), field_sum(&[(u64::MAX, all)]));
+    }
+
+    /// Random words and values (words often near 2^64 or p, values often p - 1) against the field sum.
+    #[test]
+    fn word_sums_match_the_field_sums() {
+        let mut g = Rng::new(0x5ead);
+        let pm1 = FE::zero() - FE::one();
+        for case in 0..200 {
+            let n = 1 + g.below(3000) as usize;
+            let terms: Vec<(u64, FEE)> = (0..n)
+                .map(|_| {
+                    let a = match g.below(4) {
+                        0 => u64::MAX - g.below(1 << 33),
+                        1 => g.below(1 << 20),
+                        _ => g.word(),
+                    };
+                    let b = FEE::new(core::array::from_fn(|_| match g.below(3) {
+                        0 => pm1,
+                        _ => FE::from(g.word()),
+                    }));
+                    (a, b)
+                })
+                .collect();
+            assert_eq!(word_sum(&terms), field_sum(&terms), "case {case}");
+        }
+    }
 
     /// The case's items as [`verifier_v3`] makes them, each group by one of its four ways: its
     /// record's closed items from the class reductions, the same over its expanded leaves, a cut
