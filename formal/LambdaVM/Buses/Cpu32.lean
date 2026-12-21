@@ -9,9 +9,18 @@ public import Clean.Air.CountedChannel
 /-!
 # CPU32 bus (`BusId::Cpu32`)
 
-`CPU32[timestamp, pc, half_instruction_length]`: CPU hands a `*W` instruction to the CPU32
-table (`prover/src/tables/cpu32.rs`), which is not modelled yet. `Guarantees` is `True` until
-it is: a CPU row that delegates learns nothing from the pull.
+`CPU32[timestamp, pc] -> half_instruction_length`: the CPU hands a `*W` instruction to the
+CPU32 table (`prover/src/tables/cpu32.rs`) and reads back how far `pc` advances. The table
+that answers is modelled, in `Tables/Cpu32.lean`; the puller, `cpu.rs`, is not, so on this
+branch the push has nobody asking. That is harmless -- a push without a puller forces no row
+-- but it is one of the two reasons the chip is in no ensemble. The other is that CPU32 pulls
+both `MEMW` channels, which share a name until a sender is modelled: see `Buses/Memw.lean`.
+
+`Guarantees` is `True`, and that gives up nothing. The message carries the half length and no
+result: what the instruction computes travels back over `MEMW`, as the write to `rd` at
+`T + 2`. So a CPU row that delegates would learn from this pull only that the delegation
+happened and how long the instruction was. The arithmetic is stated in the chip's own
+`RowSpec`, not on this wire.
 -/
 
 namespace LambdaVM.Cpu32
