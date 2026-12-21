@@ -1038,7 +1038,6 @@ impl HeldTable {
             HeldTable::Wide(Box::new(TraceTable::new_main(Vec::new(), 1, 1))),
         )
     }
-
 }
 
 /// A program's lean tables, filled.
