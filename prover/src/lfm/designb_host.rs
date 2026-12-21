@@ -3599,6 +3599,20 @@ pub(crate) fn eval_jobs(jobs: &[EvalJob]) -> (f64, f64, Vec<Vec<Vec<FEE>>>) {
     (lay, ev, out)
 }
 
+/// The test and gate arm: the verifier also builds level 1's items from every group's expanded
+/// leaves and refuses unless they are its direct items and those expand to every leaf
+/// (`sched2::items::verifier_v3`), and checks level 1's digested columns against its whole paged
+/// program. Set in code by tests and the release tools.
+pub(crate) static FULL_CHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the full checks run ([`FULL_CHECK`], or `DBV_CROSS=1`: the release chain's gates run the
+/// shipped cli's verify with it, which has no other way in; it adds checks and never accepts more).
+pub(crate) fn full_check() -> bool {
+    std::env::var("DBV_CROSS").is_ok_and(|v| v == "1")
+        || FULL_CHECK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Round 3d piece 3: schedule v2 (summary calls, group macros, expansion), the design B walk a
 /// key-reading verifier schedules level 1 with: in tests and under `canon-tiers` (its emitter
 /// hooks, `WhirBlockPlan::s2_*` and the census strip / capture, are built there).

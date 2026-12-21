@@ -4093,9 +4093,8 @@ pub(crate) fn schedule_entries(
     // Under the units (page order v2 evaluated from the records) the entries are not on the
     // schedule's path: the shape takes its rows from the units, the premises make the entries
     // beside the upper levels ([`units::V2::walk_entries`]).
-    let sched_check = std::env::var("DBV_SCHED_CHECK").is_ok_and(|v| v == "1");
     let t = Instant::now();
-    let (entries, leaves, literal) = if units_with.is_none() || sched_check {
+    let (entries, leaves, literal) = if units_with.is_none() {
         entries_of_parts(&parts, workers)?
     } else {
         (Vec::new(), units::leaves_of(&parts), 0)
@@ -4122,31 +4121,12 @@ pub(crate) fn schedule_entries(
         .collect();
     missing.sort_unstable();
     st.flat_ms += t.elapsed().as_secs_f64() * 1e3;
-    if sched_check {
-        let flats = expand_parts(&parts, workers, st);
-        let (want, n) = leaf_runs(&flats);
-        let r = entries_equal(&entries, &want).and_then(|()| {
-            (n == leaves)
-                .then_some(())
-                .ok_or_else(|| format!("{leaves} leaves against {n}"))
-        });
-        eprintln!(
-            "DBV SCHED CHECK: {} entries over {leaves} leaves against the expanded leaves' affine \
-             runs: {}",
-            entries.len(),
-            match &r {
-                Ok(()) => "EQUAL".to_string(),
-                Err(e) => format!("DIFFER ({e})"),
-            }
-        );
-        r.map_err(|e| format!("design B verify: the walk's entries differ from its leaves': {e}"))?;
-    }
     super::super::kc_bundle::gate_walk(|w| {
         w.misfits[0] += st.capture_mismatch;
         w.misfits[1] += st.stream_mismatch;
     });
     // With the release macros: also against the walk with every group emitted.
-    if ctx.capture && (sched_check || items::full_check()) {
+    if ctx.capture && items::full_check() {
         let (fparts, taken) = full_emission(ctx, plan, of, workers)?;
         let mine = expand_parts(&parts, workers, &mut Stats::default());
         let full = expand_parts(&fparts, workers, &mut Stats::default());
@@ -4170,18 +4150,6 @@ pub(crate) fn schedule_entries(
                 *w.stamped.entry(c.info.digest).or_default() += 1;
             }
         });
-        if sched_check {
-            let (fentries, fleaves, _) = entries_of_parts(&fparts, workers)?;
-            entries_equal(&entries, &fentries)
-                .and_then(|()| {
-                    (fleaves == leaves)
-                        .then_some(())
-                        .ok_or_else(|| format!("{leaves} leaves against {fleaves}"))
-                })
-                .map_err(|e| {
-                    format!("design B verify: the macros' entries differ from emission: {e}")
-                })?;
-        }
     }
     let units = units_of_parts(&parts);
     let t = Instant::now();

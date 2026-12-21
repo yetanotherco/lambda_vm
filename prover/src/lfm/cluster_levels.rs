@@ -1083,9 +1083,9 @@ fn range_leaf_from_keyed(
         tables,
         points,
     )?;
-    // Diagnostic (`DBV_CROSS=1`), as level 1's on one card: the digested columns against the
-    // leaf's whole paged program.
-    if std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") {
+    // The gates' full check ([`super::designb_host::full_check`]), as level 1's on one card: the
+    // digested columns against the leaf's whole paged program.
+    if super::designb_host::full_check() {
         let whole = paged_leaf_level(plan, leaf, cluster_bounds(plan)?.leaves[leaf])?;
         let name = format!("range leaf {leaf}");
         levels::cross_check_tables(&name, &whole.build.artifacts, tables, points, &values)?;

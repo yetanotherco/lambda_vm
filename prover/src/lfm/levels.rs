@@ -5077,7 +5077,7 @@ fn level1_from_key(
         tables,
         points,
     )?;
-    if std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") {
+    if super::designb_host::full_check() {
         cross_check_level1(plan, stop, last_level, tables, points, &mine)?;
     }
     let [e0, e1, e2] = verify::take_v3_eval_ms();

@@ -18,7 +18,6 @@
 //!   tables); the B3L chip's tables from its rows in emission order, made from the bodies; the
 //!   fixed tables as the pieces fold makes them ([`super::super::pieces::fixed_sums`]).
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
@@ -510,32 +509,11 @@ pub(crate) fn covers(progs: &[Prog], lo: u64, hi: u64) -> bool {
 ///
 /// Under the walk's units (page order v2) the units' premises are checked from their records
 /// ([`super::sched2::units::check_premises_v2`]: a record's own structure once, each instance at
-/// its interface), the front's and the tail's entries here; `DBV_PREM=entries` takes every
-/// leaf's entries instead, `DBV_PREM=check` both, refused unless their verdicts agree.
+/// its interface), the front's and the tail's entries here.
 pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<usize, String> {
     #[cfg(feature = "canon-tiers")]
     if let Some(v) = &sched.v2 {
-        let mode = std::env::var("DBV_PREM").unwrap_or_default();
-        if mode != "entries" {
-            let units = super::sched2::units::check_premises_v2(key, v);
-            if mode == "check" {
-                let flat = premises_entries(key, sched.entries()?, &mut Vec::new(), &mut 0);
-                eprintln!(
-                    "DBV PREM CHECK: the units' premises {} / the entries' {}",
-                    units
-                        .as_ref()
-                        .map_or_else(|e| format!("REFUSE ({e})"), |_| "ACCEPT".into()),
-                    flat.as_ref()
-                        .map_or_else(|e| format!("REFUSE ({e})"), |_| "ACCEPT".into())
-                );
-                if units.is_ok() != flat.is_ok() {
-                    return Err(
-                        "design B verify: the units' and the entries' premises disagree".into(),
-                    );
-                }
-            }
-            return units;
-        }
+        return super::sched2::units::check_premises_v2(key, v);
     }
     premises_entries(key, sched.entries()?, &mut Vec::new(), &mut 0)
 }
@@ -1002,16 +980,6 @@ struct WalkState {
     preps: super::sched2::units::PrepCache,
 }
 
-/// Diagnostic A/B of change L3 (`DBV_L3=flat`): level 1's paged chips evaluated from the flat
-/// entries ([`super::layout_v2_entries`], [`super::eval_chip`]) in place of the units'
-/// inner sums ([`super::sched2::units::eval_v2`]); `DBV_L3=check` evaluates both and refuses
-/// unless EQUAL. The units are the default.
-#[cfg(feature = "canon-tiers")]
-fn l3_mode() -> &'static str {
-    static MODE: OnceLock<String> = OnceLock::new();
-    MODE.get_or_init(|| std::env::var("DBV_L3").unwrap_or_else(|_| "units".into()))
-}
-
 /// The walk's units of a schedule (page order v2 from the records), when it has them.
 #[cfg(feature = "canon-tiers")]
 type Units = super::sched2::units::V2;
@@ -1025,15 +993,6 @@ fn units_of(sched: &EntrySchedule) -> Option<&Units> {
 #[cfg(not(feature = "canon-tiers"))]
 fn units_of(_: &EntrySchedule) -> Option<&Units> {
     None
-}
-
-#[cfg(feature = "canon-tiers")]
-fn l3_check() -> bool {
-    l3_mode() == "check"
-}
-#[cfg(not(feature = "canon-tiers"))]
-fn l3_check() -> bool {
-    false
 }
 
 /// The front's and the tail's entries.
@@ -1284,7 +1243,7 @@ fn walk_schedule(
     let workers = rayon::current_num_threads();
     let t_walk = std::time::Instant::now();
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
-    let with_units = (l3_mode() != "flat").then_some((&key.rom, &key.facts, &state.preps));
+    let with_units = Some((&key.rom, &key.facts, &state.preps));
     let ws =
         sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units)?;
     let walk_ms = t_walk.elapsed().as_secs_f64() * 1e3;
@@ -1937,14 +1896,12 @@ pub(crate) fn level1_values(
     // Under the walk's units (page order v2 evaluated from the records) no leaf of a unit is an
     // entry: the front's and the tail's entries are checked as entries, each unit by its record
     // (`Prep`: every template held, its word count the run's) and its interface (`Iface`: every
-    // word it resolves in [0, 2^64), every argument and literal lane it reads held). Else (or the
-    // A/B `DBV_L3=check`) every leaf's entries.
+    // word it resolves in [0, 2^64), every argument and literal lane it reads held). Else every
+    // leaf's entries.
     let units = units_of(sched);
-    // Layout v3: the paged chips from the items (the units' checks and B3L as under v2); the
-    // flat entries' A/B lays out in v2 and is not run.
+    // Layout v3: the paged chips from the items (the units' checks and B3L as under v2).
     let v3 = v3_of(sched);
-    let both = units.is_some() && l3_check() && v3.is_none();
-    let entries: Option<&[Entry]> = if units.is_none() || both {
+    let entries: Option<&[Entry]> = if units.is_none() {
         Some(sched.entries()?)
     } else {
         None
@@ -2031,24 +1988,6 @@ pub(crate) fn level1_values(
     };
     stamps.checks = t.elapsed().as_secs_f64();
     stamps.runs = stamps.checks;
-    if std::env::var("DBV_TOP").is_ok_and(|v| v == "1") {
-        // Diagnostic: the bodies this block uses most (the refusal runs mutate one of them).
-        let mut uses: HashMap<u128, u64> = HashMap::new();
-        for e in checked {
-            *uses.entry(e.body).or_default() += u64::from(e.count);
-        }
-        let mut uses: Vec<(u128, u64)> = uses.into_iter().collect();
-        uses.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        for (h, n) in uses.iter().take(8) {
-            eprintln!("DBV TOP: {h:032x} x{n} rows {:?}", key.rom[h].rows);
-        }
-        let b3l = uses
-            .iter()
-            .find(|(h, _)| key.rom[h].rows[compiler::chip::B3L] > 0);
-        if let Some((h, n)) = b3l {
-            eprintln!("DBV TOP B3L: {h:032x} x{n} rows {:?}", key.rom[h].rows);
-        }
-    }
     // Page order version 2 (change L3): under the walk, the units' pages (one item a unit,
     // [`super::sched2::units::eval_v2`] sums each record's inner pages once); else (or for the
     // A/B) the entries' pages through each unit's inner layout ([`super::layout_v2_entries`]).
@@ -2691,7 +2630,7 @@ mod tests {
     fn rom_bytes(bodies: &[&Body]) -> Vec<u8> {
         let ided: Vec<(u128, &Body)> = bodies.iter().map(|b| (body_id(b), *b)).collect();
         let (digest, order) = rom_digest_of(ided.iter().copied());
-        let by_id: HashMap<u128, &Body> = ided.into_iter().collect();
+        let by_id: std::collections::HashMap<u128, &Body> = ided.into_iter().collect();
         let placed: Vec<(u128, &Body)> = order.iter().map(|h| (*h, by_id[h])).collect();
         rom_file(&placed, digest)
     }

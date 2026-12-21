@@ -1237,7 +1237,8 @@ impl LfmBuilder {
         }
     }
 
-    /// Lane 134: the gate's presence cell, when one is set.
+    /// The gate's presence cell, when one is set (only a test sets one).
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn gate(&self) -> Option<Felt> {
         self.gate.map(|g| g.0)
     }
