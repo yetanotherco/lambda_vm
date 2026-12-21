@@ -57,6 +57,17 @@ pub fn chain_config(shapes: &[Shape]) -> ChainConfig {
 /// (`block_whir::check_bitwise_height`). Q moves only for a statement whose
 /// tallest stack is under 23, which only small test programs make.
 pub fn chain_config_under(format: &crate::zf_format::ZfFormat, shapes: &[Shape]) -> ChainConfig {
+    chain_config_under_trusted(format, shapes, None)
+}
+
+/// [`chain_config_under`] with a query grind the caller takes from a build constant, never from a
+/// format word: under `security-160` the format's grind is reset to the production one, except
+/// `trusted_query` (the 160-bit last level's own, `lfm::last_level::SEC160_LAST_GRIND`).
+pub(crate) fn chain_config_under_trusted(
+    format: &crate::zf_format::ZfFormat,
+    shapes: &[Shape],
+    trusted_query: Option<u8>,
+) -> ChainConfig {
     let tallest = tallest_stack(format, shapes);
     // The grind's bits come from the format with its nonce layout: P2's query
     // grind alone by default, all three under `LAMBDA_VM_ZF_WHIR_GRIND=all`. Q
@@ -71,9 +82,11 @@ pub fn chain_config_under(format: &crate::zf_format::ZfFormat, shapes: &[Shape])
             format.whir_grind_bits,
         ));
     if cfg!(feature = "security-160") {
-        // The profile fixes the query cost even under a measuring format.
-        grind.query =
-            crate::security_posture::whir_grind_bits(crate::zf_format::PRODUCTION_WHIR_GRIND_BITS);
+        // The profile fixes the query cost even under a measuring format; a trusted override is a
+        // build constant (the 160-bit last level's own grind).
+        grind.query = crate::security_posture::whir_grind_bits(
+            trusted_query.unwrap_or(crate::zf_format::PRODUCTION_WHIR_GRIND_BITS),
+        );
     }
     let config = ChainConfig::with_security_folds(
         format.whir_log_blowup(),

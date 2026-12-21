@@ -203,7 +203,7 @@ pub(crate) mod default_block_tests;
 #[cfg(test)]
 mod exec_identity_tests;
 #[cfg(all(test, feature = "parallel"))]
-#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
+#[cfg(any(not(feature = "blake2b-320"), feature = "tier-key"))]
 pub(crate) mod file_tamper_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod last_level_tests;

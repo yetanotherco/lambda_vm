@@ -248,7 +248,16 @@ mod tests {
             ),
             // Under `security-160` compression 3 takes compression 2's last
             // level (`last_level::SEC160_WIDE_C3`): blowup 4, its counts.
-            if crate::lfm::last_level::SEC160_WIDE_C3 {
+            if crate::lfm::last_level::SEC160_LAST_GRIND.is_some() {
+                // Its own query grind under change U (27 bits): fewer positions, one target.
+                (
+                    "Final compression 3",
+                    final_level(ProofCompression::Three),
+                    &[2, 4, 6, 8, 10],
+                    &[105, 53, 36, 27, 22],
+                    &[138, 69, 46, 35, 28],
+                )
+            } else if crate::lfm::last_level::SEC160_WIDE_C3 {
                 (
                     "Final compression 3",
                     final_level(ProofCompression::Three),
@@ -302,8 +311,9 @@ mod tests {
             };
             assert_eq!(rounds.security_bits(), active_target, "{name} target");
             assert_eq!(rounds.union_rounds(), 7, "{name} round union");
-            let grind = match crate::lfm::last_level::W_LAST_GRIND {
-                Some(_) if name == "Final compression 3" => 27,
+            let own = crate::lfm::last_level::W_LAST_GRIND.or(crate::lfm::last_level::SEC160_LAST_GRIND);
+            let grind = match own {
+                Some(bits) if name == "Final compression 3" => bits,
                 _ => 18,
             };
             assert_eq!(config.grind.query, grind, "{name} query grind");
@@ -501,7 +511,12 @@ mod tests {
                         panic!("{name} at {vars} has no round form");
                     };
                     assert_eq!(w.security_bits(), 160, "{name} at {vars}: target");
-                    assert_eq!(chain.grind.query, 18, "{name} at {vars}: query grind");
+                    // Compression 3's last level grinds its own bits under change U.
+                    let query = match crate::lfm::last_level::SEC160_LAST_GRIND {
+                        Some(bits) if name == "last c3" => bits,
+                        _ => 18,
+                    };
+                    assert_eq!(chain.grind.query, query, "{name} at {vars}: query grind");
                     assert_eq!(
                         chain.num_queries,
                         num_queries(chain.log_blowup, w.union_rounds(), 160, chain.grind.query),

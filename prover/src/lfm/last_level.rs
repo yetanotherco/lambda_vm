@@ -107,6 +107,28 @@ pub(crate) const W_LAST_GRIND: Option<u8> =
 /// has no design W. `blake2b-256` keeps them, as before.
 pub(crate) const W_SUITE: bool = !cfg!(feature = "blake2b-320");
 
+/// ★ FORMAT (design B's 160-bit one-card build under change U: `blake2b-320` with `tier-key`, the last
+/// level host-verified on its closing roots): the query grind's bits in every round of compression
+/// 3's last level (compression 2's last level otherwise, [`SEC160_WIDE_C3`]). The query counts
+/// follow by the production rule at the same per-chain target of 160
+/// ([`multilinear::query_count::num_queries`]: 138, 69, 46, 35, 28 against 147, 74, 49, 37, 30), so
+/// a round opens fewer positions. A constant of the build, as [`W_LAST_GRIND`] is at 128: no file
+/// and no environment word names it. Its files take versions of their own
+/// ([`SEC160_GRIND_VERSIONS`]); compression 2 keeps its last level and its version.
+pub(crate) const SEC160_LAST_GRIND: Option<u8> = if super::levels::SEC160_WITNESS_MULT
+    && super::designb_tier::TIER_KEY
+    && !super::designb_tier::TIER_LAST_EVALUATED
+{
+    Some(27)
+} else {
+    None
+};
+
+/// The one-card compression-3 versions under [`SEC160_LAST_GRIND`]: page order version 2 (53) and
+/// layout v3 (54). The same build's compression-3 files before the grind had its compression 2's
+/// number, and are refused by name ([`before_w_grind_refusal`]).
+pub const SEC160_GRIND_VERSIONS: [u8; 2] = [53, 54];
+
 /// The polynomials [`ProofCompression::FiveWide`]'s last level may stack: one group of at most
 /// three 2^27 polynomials at blowup 8.
 pub const FIVE_WIDE_WRAP_POLYS: usize = 3;
@@ -240,7 +262,10 @@ impl ProofCompression {
     /// (two polynomials at blowup 8, the 2^30 argue bin).
     pub fn last(self) -> LastLevel {
         if SEC160_WIDE_C3 && self == Self::Three {
-            return Self::Two.last();
+            return LastLevel {
+                grind: SEC160_LAST_GRIND,
+                ..Self::Two.last()
+            };
         }
         LastLevel {
             rate: match self {
@@ -430,7 +455,7 @@ impl LastLevel {
         .iter()
         .filter(|&&b| b)
         .count();
-        if self.grind.is_some() && self.grind != W_LAST_GRIND {
+        if self.grind.is_some() && self.grind != W_LAST_GRIND && self.grind != SEC160_LAST_GRIND {
             return false;
         }
         let legacy = Self {
@@ -856,6 +881,9 @@ pub const fn block_file_version(compression: ProofCompression) -> u8 {
         ProofCompression::Three if W_LAST_GRIND.is_some() => {
             LAST_FILE_VERSION_W_ORDERS[DESIGNB_V3 as usize]
         }
+        ProofCompression::Three if SEC160_LAST_GRIND.is_some() => {
+            SEC160_GRIND_VERSIONS[DESIGNB_V3 as usize]
+        }
         _ => LAST_FILE_VERSION_COMPRESSION,
     }
 }
@@ -882,6 +910,17 @@ const ONE_CARD_W_VERSIONS_BEFORE_GRIND: [u8; 2] = [32, 33];
 /// a two-card file by its version, a one-card file by its version and its header's compression
 /// byte, since it had compression 4's numbers.
 pub(crate) fn before_w_grind_refusal(version: u8, code: u8) -> Option<String> {
+    if SEC160_LAST_GRIND.is_some()
+        && code == ProofCompression::Three.code()
+        && version == LAST_FILE_VERSION_COMPRESSION
+    {
+        return Some(format!(
+            "block proof version {version:#x}: a 160-bit compression-3 file whose last level grinds \
+             18 bits before each round's positions (before its own query grind of {} bits); verify \
+             it with the release that made it",
+            SEC160_LAST_GRIND.unwrap_or(0)
+        ));
+    }
     if !W_SUITE {
         return None;
     }
@@ -1265,6 +1304,15 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
             "block proof version {version:#x}: a 160-bit design B file whose send counts are \
              program text (before witness multiplicities at 160 bits); verify it with the release \
              that made it"
+        ));
+    }
+    if super::levels::SEC160_WITNESS_MULT
+        && SEC160_LAST_GRIND.is_none()
+        && SEC160_GRIND_VERSIONS.contains(&version)
+    {
+        return Some(format!(
+            "block proof version {version:#x}: a 160-bit compression-3 file whose last level has its \
+             own query grind (design B change U); this verifier is built without it"
         ));
     }
     if super::levels::SEC160_WITNESS_MULT
@@ -1999,9 +2047,10 @@ mod w_grind_tests {
         }
     }
 
-    /// ★ The 160-bit suite has no design W: whatever the tier key, compression 3 and 2 keep today's
-    /// 160 rules (compression 3's last level is compression 2's, blowup 4, no own query grind), one
-    /// file version each, and none of design W's refusals reads them.
+    /// ★ The 160-bit suite has no design W: whatever the tier key, compression 3 and 2 keep the 160
+    /// rules (compression 3's last level is compression 2's, blowup 4), and none of design W's
+    /// refusals reads them. Under change U compression 3's last level has its own query grind
+    /// ([`SEC160_LAST_GRIND`]) and its own file version; the old one is refused by name.
     #[test]
     #[cfg(feature = "blake2b-320")]
     fn the_160_suite_keeps_its_compression_3_and_2_without_design_w() {
@@ -2017,13 +2066,40 @@ mod w_grind_tests {
             ..LastLevel::ON
         };
         assert_eq!(Two.last(), two);
-        assert_eq!(Three.last(), two);
+        // Compression 3's last level is compression 2's, with its own query grind under change U.
+        assert_eq!(
+            Three.last(),
+            LastLevel {
+                grind: SEC160_LAST_GRIND,
+                ..two
+            }
+        );
+        assert_eq!(
+            SEC160_LAST_GRIND,
+            (super::super::designb_tier::TIER_KEY
+                && !super::super::designb_tier::TIER_LAST_EVALUATED
+                && cfg!(feature = "canon-tiers"))
+            .then_some(27)
+        );
+        assert!(Three.last().is_tested());
+        assert_eq!(block_file_version(Two), LAST_FILE_VERSION_COMPRESSION);
+        assert_eq!(
+            block_file_version(Three),
+            if SEC160_LAST_GRIND.is_some() {
+                SEC160_GRIND_VERSIONS[DESIGNB_V3 as usize]
+            } else {
+                LAST_FILE_VERSION_COMPRESSION
+            }
+        );
+        // The old compression-3 number is refused by name in a grinding build, compression 2's kept.
+        let old = before_w_grind_refusal(LAST_FILE_VERSION_COMPRESSION, Three.code());
+        assert_eq!(old.is_some(), SEC160_LAST_GRIND.is_some());
+        assert!(before_w_grind_refusal(LAST_FILE_VERSION_COMPRESSION, Two.code()).is_none());
         for level in [Three, Two] {
             let last = level.last();
             assert!(!is_w_before_grind(last), "{level}");
             refuse_w_before_grind(last).unwrap();
             refuse_w_last_without_w(last, false).unwrap();
-            assert_eq!(block_file_version(level), LAST_FILE_VERSION_COMPRESSION, "{level}");
             for version in ONE_CARD_W_VERSIONS_BEFORE_GRIND
                 .into_iter()
                 .chain(CLUSTER_W_VERSIONS_BEFORE_GRIND)

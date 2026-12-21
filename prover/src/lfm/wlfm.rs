@@ -703,7 +703,10 @@ fn wlfm_config_first(
     // The levels' chains: the WHIR format's, one batched argue a group on
     // the one-layer ladder, one chain a run of a group's polynomials, the
     // format's round-0 leaf order and trees.
-    let mut config = crate::multilinear_prove::chain_config_under(&zf, shapes);
+    // The 160-bit last level's own query grind is a build constant: honoured where the format's
+    // grind is reset to the production one.
+    let trusted = grind.filter(|&b| Some(b) == super::last_level::SEC160_LAST_GRIND);
+    let mut config = crate::multilinear_prove::chain_config_under_trusted(&zf, shapes, trusted);
     config.format.argue = multilinear::whir_chain::ArgueFormat::BATCHED;
     config.format.group = multilinear::whir_chain::GroupFold::Indexed;
     config.format.leaves = zf.whir_leaves;
