@@ -3839,7 +3839,8 @@ pub(super) fn execute_level_filled_by<'p>(
     hasher: super::HasherKind,
 ) -> Result<super::proof::LfmFilled, String> {
     let t = std::time::Instant::now();
-    let execution = super::executor::execute(program, arenas)
+    #[allow(unused_mut)]
+    let mut execution = super::executor::execute(program, arenas)
         .map_err(|e| format!("the program does not execute: {e:?}"))?;
     let fill_program = fill_program()?;
     #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
@@ -6101,7 +6102,8 @@ pub(crate) fn shape_in_pieces<'a>(
     };
     let mut counts = plan.count_parts(of, count_workers)?;
     let b3_lean = plan.closed_block_builder().b3_lean();
-    let pieces = plan_pieces(&counts, b3_lean)?;
+    #[allow(unused_mut)]
+    let mut pieces = plan_pieces(&counts, b3_lean)?;
     let (count_stats, tail_held) = (std::mem::take(&mut counts.stats), counts.tail_held);
     #[cfg(test)]
     if fault == test_hooks::PiecesFault::CountOff
@@ -6196,7 +6198,8 @@ pub(crate) fn fold_in_pieces<'a>(
     // part before it (the front's it makes itself).
     let tail_index = groups.len() + 1;
     let seed_seats = &seats[..tail_index];
-    let taken: Vec<([u64; 4], u64)> = seed_seats.iter().flatten().copied().collect();
+    #[allow(unused_mut)]
+    let mut taken: Vec<([u64; 4], u64)> = seed_seats.iter().flatten().copied().collect();
     let ends: Vec<usize> = std::iter::once(0)
         .chain(seed_seats.iter().scan(0usize, |n, s| {
             *n += s.len();
@@ -6290,7 +6293,8 @@ pub(crate) fn fold_in_pieces<'a>(
         let folder = out.folder.ok_or("the group's folder")?;
         let made = folder.made().to_vec();
         let publishes = folder.publishes();
-        let declared: Vec<u64> = out
+        #[allow(unused_mut)]
+        let mut declared: Vec<u64> = out
             .outputs
             .iter()
             .flat_map(|(p, q)| [p.addr().0, q.addr().0])
@@ -6461,7 +6465,8 @@ pub(crate) fn fold_in_pieces<'a>(
         }
         consume(tail.piece, &pieces.starts[k], &frame, &[], &[]).map_err(|r| r.text())
     }));
-    let tail_out = checked.unwrap_or_else(|panic| Err(panicked(k, panic)))?;
+    #[allow(unused_mut)]
+    let mut tail_out = checked.unwrap_or_else(|panic| Err(panicked(k, panic)))?;
     if tail_out.rows != pieces.rows[k] {
         return Err(format!(
             "not admissible (level 1 in pieces): piece {k} has rows {:?} and the count pass \
