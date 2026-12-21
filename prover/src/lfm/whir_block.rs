@@ -5896,7 +5896,10 @@ pub(crate) fn emit_r2_local_tail(
     t_onehot: &[(usize, super::builder::Felt)],
 ) -> Result<(), String> {
     use super::transcript_replay::felt_be_halves;
-    const PER_EXT: usize = 24;
+    use crate::tables::types::EXT_DEGREE;
+    // An answer absorbs its EXT_DEGREE coordinates, eight big-endian bytes each (as the native
+    // local transcript does): 24 bytes under the cubic, 32 under the quartic (`ext4`).
+    const PER_EXT: usize = 8 * EXT_DEGREE;
     if !suffix.len().is_multiple_of(4) {
         return Err(format!(
             "route 2: the local continuation's suffix of {} bytes is not whole halves",
@@ -5915,7 +5918,7 @@ pub(crate) fn emit_r2_local_tail(
         .iter()
         .map(|a| {
             let lanes = b.unpack(a.as_cell());
-            lanes[..3]
+            lanes[..EXT_DEGREE]
                 .iter()
                 .flat_map(|&c| felt_be_halves(b, c))
                 .collect()
