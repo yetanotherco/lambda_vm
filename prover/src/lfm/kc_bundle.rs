@@ -35,10 +35,7 @@
 //! refuses the proof unless the replay's structure, outputs and lanes are capture's.
 
 // The generation (`collect_*`) and the source field are read by `kc_release` (canon-tiers).
-#![cfg_attr(
-    not(feature = "canon-tiers"),
-    allow(dead_code)
-)]
+#![cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
