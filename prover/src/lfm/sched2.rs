@@ -4076,9 +4076,9 @@ fn same_leaves(a: &[Flat], b: &[Flat]) -> Result<usize, String> {
     Ok(n)
 }
 
-/// ★ [`schedule_plan`] for a verifier: the walk's entries with no leaf expanded. `DBV_SCHED_CHECK=1`
-/// also expands every leaf and cuts its affine runs ([`leaf_runs`]): refused unless EQUAL. That and
-/// the full check hold its leaves to the full-emission walk's ([`full_emission`]).
+/// ★ [`schedule_plan`] for a verifier: the walk's entries with no leaf expanded. Under the full
+/// check ([`items::full_check`]: tests, gates, `DBV_CROSS=1`) its leaves are held to the
+/// full-emission walk's ([`full_emission`]).
 pub(crate) fn schedule_entries(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,

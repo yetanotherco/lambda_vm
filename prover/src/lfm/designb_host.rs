@@ -1115,13 +1115,6 @@ pub(crate) fn prep_dump(
     )
 }
 
-#[cfg(test)]
-/// The last schedule's census notes (distinct texts), for a census that collects the shapes a
-/// release grid emits.
-pub(crate) fn last_notes() -> Vec<String> {
-    LAST_NOTES.with(|l| l.borrow().clone())
-}
-
 fn release_mark(marks: &[(usize, &'static str, bool)]) -> Result<usize, String> {
     Ok(marks
         .iter()
