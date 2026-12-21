@@ -4043,16 +4043,7 @@ pub(crate) fn emit_index_sumcheck(
 /// point is returned at `h_max` coordinates (`z₀^(2^j)`; entries past `h` unread by a consumer
 /// that masks by `h`). Returns the point and the sponge.
 #[allow(clippy::too_many_arguments)]
-/// A group's commit-time label in level 1: a program constant (today's chains and tests), or the
-/// descriptor's own LABEL cell (route 2's leaf: one program serves every split of a tuple; review
-/// R-ROUTE2-PAIR-FMT F1 / F7). Absorbed as the native prefix's `label.to_le_bytes()`: a cell as
-/// the runtime halves `[label, 0]` (the bound digest fixes it below 2^32).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum CommitLabel {
-    Const(u64),
-    #[cfg_attr(not(test), allow(dead_code))]
-    Cell(Felt),
-}
+pub(crate) use super::whir_block::CommitLabel;
 
 impl CommitLabel {
     /// `COMMIT_OOD_LABEL` then the label's eight bytes, into `tr`.
