@@ -541,7 +541,7 @@ pub(crate) fn frame_stacks(
     })
 }
 
-/// What route 2's AIR-free frame reads of a record kind (design N3; the fixed key's kind record):
+/// What route 2's AIR-free frame reads of a record kind (design N3; in the verifier, from the release shape table's kind records):
 /// its width, whether it receives on a local bus and whether it sends on one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KindFacts {
@@ -617,7 +617,7 @@ pub(crate) fn keyed_frame_from(
         .iter()
         .map(|kind| {
             facts(kind).ok_or_else(|| {
-                Error::InvalidTableCounts(format!("kind {kind} is not in the fixed key"))
+                Error::InvalidTableCounts(format!("kind {kind} has no kind facts (the release shape table's kind records)"))
             })
         })
         .collect::<Result<_, _>>()?;

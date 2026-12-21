@@ -268,16 +268,16 @@ impl ProofCompression {
                 "Near-constant size, wrap of up to three polynomials at blowup 4 (the 160-bit build)."
             }
             Self::Three => {
-                "Near-constant size, wrap at blowup 8. About 288 KB median and 317 KB large. Adds 0.33 s median and 0.40 s large."
+                "Near-constant size, wrap at blowup 8. Design B release, design W on two cards: 299 to 305 KB over 151 mainnet blocks."
             }
             Self::Four => {
-                "Near-constant size, wrap at blowup 16. About 266 KB median and 294 KB large. Adds 0.46 s median and 0.53 s large."
+                "Near-constant size, wrap at blowup 16. Design B release, one card: 260 to 268 KB over 151 mainnet blocks."
             }
             Self::Five => {
                 "Near-constant size, wrap of up to two polynomials at blowup 8 (compression 3 of the 128-bit build; the 160-bit build's smallest file)."
             }
             Self::FiveWide => {
-                "Selected, never asked for: compression 5 with a three-polynomial wrap in the default argue bin, route 2's fixed chain's final where compression 5 would need a fifth level (the 160-bit build)."
+                "Never asked for: compression 5 with a three-polynomial wrap in the default argue bin, where compression 5 would need a fifth level (the 160-bit build). Every fixed-chain word is refused."
             }
         }
     }
@@ -291,12 +291,10 @@ impl std::str::FromStr for ProofCompression {
             .into_iter()
             .find(|mode| mode.word() == word)
             .ok_or_else(|| match Self::WIDE {
-                // c5w3 is never asked for: the fixed route selects it, and a fixed key names it.
-                Some(wide) if wide.word() == word => format!(
-                    "proof compression {word:?} is selected by the fixed route, never asked for: \
-                     ask for 5 (a fixed chain takes c5w3 where it needs it), and verify a fixed file \
-                     without --compression (its key names its profile)"
-                ),
+                // c5w3 is never asked for (the fixed chain that selected it is removed).
+                Some(wide) if wide.word() == word => {
+                    format!("proof compression {word:?} is never asked for: ask for 5")
+                }
                 _ => format!("unknown proof compression level {word:?}; expected 1 through 5"),
             })
     }

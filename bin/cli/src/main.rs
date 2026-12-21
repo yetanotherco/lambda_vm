@@ -339,8 +339,9 @@ enum Commands {
     ///
     /// The public output must be the ethrex guest's, under the chain
     /// configuration hash of its network or `--chain-config-hash`. The
-    /// verifier derives both recursion programs from the trusted ELF and
-    /// the claimed statement, checks the first level's instruction columns at
+    /// verifier derives the recursion programs from the trusted ELF, the
+    /// claimed statement and, in the default design B build, the release
+    /// files the verifier key pins, checks the first level's instruction columns at
     /// the file's points against the digest the last proof publishes, and
     /// verifies the last proof. Its time grows with the stated execution.
     #[command(alias = "verify-block")]
@@ -372,7 +373,9 @@ enum Commands {
         #[arg(long, value_parser = compression_parser(), conflicts_with = "statement")]
         compression: Option<ProofCompression>,
 
-        /// Trusted key file, recommended for one-shot verification.
+        /// Trusted key file. Required by the default (design B) build: it pins
+        /// the release files (`LAMBDA_DESIGNB_*`), and such a key is made by
+        /// `lean_plan kcpin`. Optional in a `--no-default-features` build.
         ///
         /// Trust it like the verifier binary and the guest ELF. A wrong root
         /// can let a proof for another program pass. Never take roots from a
@@ -394,7 +397,10 @@ enum Commands {
         more_proofs: Vec<PathBuf>,
     },
 
-    /// Build a trusted verifier key from the guest ELF
+    /// Build a trusted verifier key of the general format from the guest ELF
+    ///
+    /// The key pins no design B release file, so a design B verify refuses
+    /// it; design B's keys ship with the release files (`lean_plan kcpin`).
     VerifierKey {
         /// Path to the trusted guest ELF
         #[arg(value_hint = ValueHint::FilePath)]
