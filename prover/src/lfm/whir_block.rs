@@ -10797,10 +10797,7 @@ fn emit_leaf_group_inner(
                 &ladder,
                 beta,
                 rounds_mutation,
-                {
-                    let f = super::route2_phase_c::RebuiltFault::Honest;
-                    f
-                },
+                super::route2_phase_c::RebuiltFault::Honest,
                 typed.as_ref(),
                 local_c.as_ref(),
                 r2_cells.as_ref().map(R2GroupCells::view).as_ref(),
@@ -11079,14 +11076,8 @@ fn emit_leaf_group_inner(
             z,
             &ladder,
             beta,
-            {
-                let m = super::route2_phase_c::RoundsMutation::Honest;
-                m
-            },
-            {
-                let f = super::route2_phase_c::RebuiltFault::Honest;
-                f
-            },
+            super::route2_phase_c::RoundsMutation::Honest,
+            super::route2_phase_c::RebuiltFault::Honest,
             Some(&typed),
             local_c.as_ref(),
             r2_cells.as_ref().map(R2GroupCells::view).as_ref(),
@@ -11424,10 +11415,7 @@ fn emit_leaf_group_inner(
                     dead: std::cell::RefCell::new(super::route2_open::DeadCells::Zero(None)),
                     opening: r2_opening.clone(),
                     member_cells: r2_member_cells.clone(),
-                    data_row: {
-                        let m = super::route2_open::DataRowMutation::Honest;
-                        m
-                    },
+                    data_row: super::route2_open::DataRowMutation::Honest,
                     answer_slots: Some(&answers[answer_at..answer_at + plan.answer_slots(g)]),
                     wires: std::cell::RefCell::new(r2_envelope.clone()),
                 }),
@@ -12355,12 +12343,11 @@ pub(crate) fn r2_variable_group(plan: &WhirBlockPlan, g: usize) -> bool {
     }
     let classes = crate::block_whir::slot_plan::frame_classes(&plan.frame);
     let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
-    let variable = classes
+    classes
         .get(g)
         .copied()
         .flatten()
-        .is_some_and(|c| super::route2_open::is_variable_class(c, Some(g) == last_k));
-    variable
+        .is_some_and(|c| super::route2_open::is_variable_class(c, Some(g) == last_k))
 }
 
 /// Group `g`'s admitted chain cases (its class's envelope heights at the frame's config) and the
