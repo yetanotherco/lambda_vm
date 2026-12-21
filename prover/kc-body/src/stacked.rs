@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::chain::{ChainPlan, ChainProbe, ChainRoundWires, Step, emit_chain};
-use crate::hint::{NODE_WORDS, RoundStorage, RoundWords, hint_group_chains};
+use crate::hint::{RoundStorage, RoundWords, hint_group_chains};
 use crate::open::RootLanes;
 use crate::poly::{emit_challenge_powers, emit_eq_eval};
 use crate::tr::Transcript;
@@ -200,17 +200,18 @@ pub fn emit_stacked_chains<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
                 poly: run.polys.start,
             },
         );
+        let nw = B::HASH.node_words();
         assert_eq!(
             chain.roots.len(),
-            NODE_WORDS * run.chain.rounds[0].trees,
+            nw * run.chain.rounds[0].trees,
             "one root per round-0 tree of the run, a node each"
         );
         let roots: Vec<RootLanes<B::Felt>> = chain
             .roots
-            .chunks(NODE_WORDS)
+            .chunks(nw)
             .map(|w| {
                 b.enter("gamma_root_unpack");
-                let lanes = [b.unpack(w[0]), b.unpack(w[1])];
+                let lanes: RootLanes<B::Felt> = w.iter().map(|c| b.unpack(*c)).collect();
                 b.leave("gamma_root_unpack");
                 lanes
             })

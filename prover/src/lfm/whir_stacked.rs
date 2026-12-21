@@ -530,7 +530,7 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
         && gamma.is_none()
         && after_gamma.is_none()
         && bounded.is_none()
-        && shape.digest_words == kc_body::hint::NODE_WORDS;
+        && shape.digest_words == super::kc_adapter::KC_NODE_WORDS;
     if !typed {
         return emit_stacked_verify_chains_any(
             b,

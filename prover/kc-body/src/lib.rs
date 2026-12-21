@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 
 pub mod air;
 pub mod argue;
+pub mod b2;
 pub mod b3;
 pub mod block;
 pub mod bus;
@@ -52,6 +53,27 @@ pub enum Code {
     TwoInv,
 }
 
+/// The node hash a builder's programs prove with: a constant of the builder's type (the build's
+/// hash), never instance data. A body picks its Merkle and leaf emitters by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeHash {
+    /// BLAKE3 over the lean tables: a node is two words (32 bytes).
+    Blake3,
+    /// BLAKE2b with an `n`-byte digest over the lean tables: a node is two words at 32 bytes,
+    /// three at 40 (the third the tail `(h'8, h'9, 0, 0)`).
+    Blake2b(u8),
+}
+
+impl NodeHash {
+    /// Words one node (root, cap node, sibling) occupies.
+    pub const fn node_words(self) -> usize {
+        match self {
+            NodeHash::Blake3 => 2,
+            NodeHash::Blake2b(n) => (n as usize).div_ceil(16),
+        }
+    }
+}
+
 /// A pooled constant request. A K / C key resolves it before the body runs (`Release` or
 /// `Fresh`); a caller outside K / C leaves it to the builder's pool (`Pool`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +91,8 @@ pub enum ConstUse<L> {
 /// The builder a body emits through. Wires and literals are opaque; every operation returns a
 /// wire.
 pub trait KcBuild {
+    /// The node hash of this builder's programs ([`NodeHash`]).
+    const HASH: NodeHash;
     /// A base-field wire.
     type Felt: Copy;
     /// An extension-field wire.
@@ -84,7 +108,8 @@ pub trait KcBuild {
     /// One byte of a constant byte run (a domain tag, a label, a fork index): passed through,
     /// never read; [`KcBuild::lit_le`] packs a literal from a few of them.
     type LitByte: Copy;
-    /// A Merkle node (two words under BLAKE3): passed through; it lends its words, as wires.
+    /// A Merkle node ([`NodeHash::node_words`] words): passed through; it lends its words, as
+    /// wires.
     type Digest: Copy + AsRef<[Self::Cell]>;
     /// A lookup table of authenticated cap nodes (the lean tables' indexed read).
     type CapTable: Copy;
@@ -149,8 +174,8 @@ pub trait KcBuild {
     fn cell_felt(&mut self, c: Self::Cell) -> Self::Felt;
     /// An extension wire as a word cell (no instruction).
     fn ext_cell(&mut self, e: Self::Ext) -> Self::Cell;
-    /// Two words as a node (no instruction).
-    fn digest_of(&mut self, words: [Self::Cell; 2]) -> Self::Digest;
+    /// A node's words as a node (no instruction): [`NodeHash::node_words`] of them.
+    fn digest_of(&mut self, words: &[Self::Cell]) -> Self::Digest;
     /// An extension wire from its coordinates (the cubic's: three, its fourth lane the shared
     /// pooled zero).
     fn pack_ext(&mut self, coords: &[Self::Felt]) -> Self::Ext;
@@ -176,6 +201,27 @@ pub trait KcBuild {
         block_len: u8,
         flags: u8,
     ) -> [Self::Cell; 4];
+    /// One RFC 7693 BLAKE2b compression on the lean tables ([`b2`]): `cv` (the IV for an
+    /// `outlen`-byte digest, or four words), the 128-byte block as two halves, the byte counter,
+    /// the final flag. `h'` as four words.
+    fn b2_compress(
+        &mut self,
+        outlen: u8,
+        cv: b2::Cv<Self::Cell>,
+        halves: [b2::Half<Self::Cell>; 2],
+        count: b2::Count<Self::Cell>,
+        last: bool,
+    ) -> [Self::Cell; 4];
+    /// [`KcBuild::b2_compress`] that also writes the tail word `(h'8, h'9, 0, 0)` (a 40-byte
+    /// output's last block): `h'`'s four words, then the tail.
+    fn b2_compress_tail(
+        &mut self,
+        outlen: u8,
+        cv: b2::Cv<Self::Cell>,
+        halves: [b2::Half<Self::Cell>; 2],
+        count: b2::Count<Self::Cell>,
+        last: bool,
+    ) -> [Self::Cell; 5];
     /// A word's four lanes.
     fn unpack(&mut self, w: Self::Cell) -> [Self::Felt; 4];
     /// Four lanes as one word.

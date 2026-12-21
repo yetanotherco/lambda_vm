@@ -10612,8 +10612,17 @@ pub(crate) fn kc_code_words(
     let mut words = super::kc_adapter::kc_code_catalog().to_vec();
     for run in runs {
         if let Some(joint) = &run.chain.joint {
-            let cv = joint.midstate;
-            words.extend((0..2).map(|w| core::array::from_fn(|l| u64::from(cv[4 * w + l]))));
+            match &joint.prefix {
+                // BLAKE2b: the prefix block's four lane words (no midstate).
+                Some(p) => {
+                    words.extend((0..4).map(|w| core::array::from_fn(|l| u64::from(p[4 * w + l]))))
+                }
+                None => {
+                    let cv = joint.midstate;
+                    words
+                        .extend((0..2).map(|w| core::array::from_fn(|l| u64::from(cv[4 * w + l]))));
+                }
+            }
         }
     }
     for &cap in totals {

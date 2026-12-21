@@ -10,6 +10,25 @@ use crate::tables::types::{FE, FEE, GoldilocksExtension};
 use super::builder::{B3Block, B3Cv, Bit, CapHandle, Cell, Ext, Felt, LfmBuilder};
 use super::edsl::WrapDigest;
 
+/// The build's node hash as the K / C body names it: BLAKE3, or BLAKE2b at the base proof's
+/// node width under a BLAKE2b suite.
+pub(crate) const KC_HASH: kc_body::NodeHash =
+    if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
+        kc_body::NodeHash::Blake2b(super::edsl::B2_OUTLEN)
+    } else {
+        kc_body::NodeHash::Blake3
+    };
+
+/// Words in one node of the build's hash, as the body reads them.
+pub(crate) const KC_NODE_WORDS: usize = KC_HASH.node_words();
+const _: () = assert!(KC_NODE_WORDS == super::edsl::NODE_WORDS);
+
+/// Whether this build's groups and openings take the K / C body: BLAKE3, or BLAKE2b-320 in design
+/// B's 160-bit build (`canon-tiers`). The live 160-bit build (no `canon-tiers`) and `blake2b-256`
+/// keep the pre-port emitters.
+pub(crate) const KC_BODY_HASH_OK: bool = !cfg!(feature = "blake2b-256")
+    && (!cfg!(feature = "blake2b-320") || cfg!(feature = "canon-tiers"));
+
 fn code_fee(c: Code) -> FEE {
     match c {
         Code::Zero => FEE::zero(),
@@ -63,6 +82,31 @@ pub(crate) fn kc_code_catalog() -> &'static [[u64; 4]] {
 pub(crate) fn canonical(w: super::word::LfmWord) -> [u64; 4] {
     use math::field::traits::IsPrimeField;
     core::array::from_fn(|i| crate::tables::types::GoldilocksField::canonical(w[i].value()))
+}
+
+fn b2_args(
+    cv: kc_body::b2::Cv<Cell>,
+    halves: [kc_body::b2::Half<Cell>; 2],
+    count: kc_body::b2::Count<Cell>,
+) -> (
+    super::builder::B2Cv,
+    [super::builder::B2Half; 2],
+    super::builder::B2Count,
+) {
+    use super::builder::{B2Count, B2Cv, B2Half};
+    let cv = match cv {
+        kc_body::b2::Cv::Iv => B2Cv::Iv,
+        kc_body::b2::Cv::Words(w) => B2Cv::Words(w),
+    };
+    let halves = halves.map(|h| match h {
+        kc_body::b2::Half::Lanes(w) => B2Half::Lanes(w),
+        kc_body::b2::Half::Felts(w) => B2Half::Felts(w),
+    });
+    let count = match count {
+        kc_body::b2::Count::Imm(t) => B2Count::Imm(t),
+        kc_body::b2::Count::Word { base, delta } => B2Count::Word { base, delta },
+    };
+    (cv, halves, count)
 }
 
 fn b3_cv(cv: kc_body::b3::Cv<Cell>) -> B3Cv {
@@ -131,6 +175,7 @@ fn code_fe(c: Code) -> FE {
 }
 
 impl KcBuild for LfmBuilder {
+    const HASH: kc_body::NodeHash = KC_HASH;
     type Felt = Felt;
     type Ext = Ext;
     type Cell = Cell;
@@ -297,8 +342,13 @@ impl KcBuild for LfmBuilder {
     fn ext_cell(&mut self, e: Ext) -> Cell {
         e.as_cell()
     }
-    fn digest_of(&mut self, words: [Cell; 2]) -> WrapDigest {
-        WrapDigest::from_pair(words[0], words[1])
+    fn digest_of(&mut self, words: &[Cell]) -> WrapDigest {
+        assert_eq!(
+            words.len(),
+            KC_NODE_WORDS,
+            "a node is the build's hash's words"
+        );
+        WrapDigest::from_cells(words)
     }
     fn pack_ext(&mut self, coords: &[Felt]) -> Ext {
         let coords: [Felt; crate::tables::types::EXT_DEGREE] = coords
@@ -335,6 +385,30 @@ impl KcBuild for LfmBuilder {
         let ([d0, d1], [r0, r1]) =
             LfmBuilder::b3_compress_rev(self, b3_cv(cv), b3_block(block), block_len, flags);
         [d0, d1, r0, r1]
+    }
+    fn b2_compress(
+        &mut self,
+        outlen: u8,
+        cv: kc_body::b2::Cv<Cell>,
+        halves: [kc_body::b2::Half<Cell>; 2],
+        count: kc_body::b2::Count<Cell>,
+        last: bool,
+    ) -> [Cell; 4] {
+        let (cv, halves, count) = b2_args(cv, halves, count);
+        LfmBuilder::b2_compress_at(self, outlen, cv, halves, count, last, false, false).words
+    }
+    fn b2_compress_tail(
+        &mut self,
+        outlen: u8,
+        cv: kc_body::b2::Cv<Cell>,
+        halves: [kc_body::b2::Half<Cell>; 2],
+        count: kc_body::b2::Count<Cell>,
+        last: bool,
+    ) -> [Cell; 5] {
+        let (cv, halves, count) = b2_args(cv, halves, count);
+        let o = LfmBuilder::b2_compress_at(self, outlen, cv, halves, count, last, true, false);
+        let [w0, w1, w2, w3] = o.words;
+        [w0, w1, w2, w3, o.tail.expect("asked for its tail word")]
     }
     fn mul_add(&mut self, a: Felt, b: Felt, c: Felt) -> Felt {
         LfmBuilder::mul_add(self, a, b, c)

@@ -507,7 +507,7 @@ pub(crate) fn emit_group_walk_chains_gamma(
         && bounded.is_none()
         && groups
             .iter()
-            .all(|g| g.shape.digest_words == kc_body::hint::NODE_WORDS)
+            .all(|g| g.shape.digest_words == super::kc_adapter::KC_NODE_WORDS)
         && !super::whir_block::kc_legacy()
     {
         assert_eq!(groups.len(), sizes.len(), "one size per commitment group");
@@ -701,7 +701,7 @@ pub(crate) fn hint_group_chains_shaped(
     polys: usize,
     shape: &ChainShape,
 ) -> GroupChains {
-    if shape.digest_words != kc_body::hint::NODE_WORDS {
+    if shape.digest_words != super::kc_adapter::KC_NODE_WORDS {
         return hint_group_chains_any_width(b, arena, at, polys, shape);
     }
     let runs = shape.chains(polys);
@@ -729,7 +729,7 @@ pub(crate) fn hint_group_chains_shaped(
 pub(crate) fn opening_in_body(native: bool, shape: &ChainShape) -> bool {
     native
         && !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
-        && shape.digest_words == kc_body::hint::NODE_WORDS
+        && shape.digest_words == super::kc_adapter::KC_NODE_WORDS
         && !super::whir_block::kc_legacy()
 }
 
@@ -752,7 +752,7 @@ pub(crate) fn opening_plan(
         layout.n_stack(),
         "every stacked polynomial has the stack's variables"
     );
-    let dw = kc_body::hint::NODE_WORDS;
+    let dw = super::kc_adapter::KC_NODE_WORDS;
     assert_eq!(roots, dw * trees.len(), "a two-word root per round-0 tree");
     let runs = shape.chains(layout.num_polys());
     kc_body::stacked::OpeningPlan {

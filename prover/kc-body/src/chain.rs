@@ -387,7 +387,7 @@ pub fn tree_auth<B: KcBuild>(
 ) -> TreeAuth<B> {
     if cap_height == 0 {
         assert!(cap.is_empty(), "an uncapped tree carries no cap wires");
-        TreeAuth::Root(*root)
+        TreeAuth::Root(root.clone())
     } else {
         assert_eq!(cap.len(), 1usize << cap_height, "a cap is 2^c digests");
         TreeAuth::Cap(CapCells::authenticate(b, cap, root, mode))
@@ -674,7 +674,11 @@ fn query_body_key<L: Copy, E>(
     match &plan.joint {
         Some(leaf) if joint => {
             words.extend([1, leaf.blocks as u64, leaf.per_block as u64]);
-            words.extend(leaf.midstate.iter().map(|&w| u64::from(w)));
+            match &leaf.prefix {
+                // BLAKE2b: the prefix block's halves (no midstate).
+                Some(p) => words.extend(p.iter().map(|&w| u64::from(w))),
+                None => words.extend(leaf.midstate.iter().map(|&w| u64::from(w))),
+            }
         }
         _ => words.push(0),
     }
@@ -1165,8 +1169,8 @@ fn emit_successor<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     let ((lanes, (OutExt(gamma), point)), (OutExt(claim), exit)): Out<B::Ext, B::Felt, T::State> =
         b.piece(&key, &ports, |b, _| {
             let mut t = T::resumed(state);
-            let w = words::<B>(&root);
-            let lanes: RootLanes<B::Felt> = [b.unpack(w[0]), b.unpack(w[1])];
+            let w = words::<B>(&root).to_vec();
+            let lanes: RootLanes<B::Felt> = w.iter().map(|c| b.unpack(*c)).collect();
             t.absorb_digest_lanes(b, &lanes);
             let z0 = t.sample_ext(b);
             probe.ext(z0);
@@ -1189,7 +1193,7 @@ fn emit_successor<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     let lanes: Vec<B::Felt> = lanes.into_iter().map(|OutFelt(x)| x).collect();
     let word = |k: usize| core::array::from_fn(|i| lanes[4 * k + i]);
     (
-        [word(0), word(1)],
+        (0..lanes.len() / 4).map(word).collect(),
         gamma,
         point.into_iter().map(|OutExt(x)| x).collect(),
         claim,

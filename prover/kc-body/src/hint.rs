@@ -7,9 +7,6 @@ use crate::KcBuild;
 use crate::chain::{ChainRoundWires, RoundNonces};
 use crate::open::{BlockValues, QueryOpening, Siblings};
 
-/// Words in one Merkle node (root, cap node, sibling): a byte hash's two words.
-pub const NODE_WORDS: usize = 2;
-
 /// One WHIR round's arena words, in the order the packer writes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoundWords {
@@ -31,6 +28,9 @@ pub struct RoundWords {
     pub next: bool,
     /// The final-polynomial round's sent values (0 elsewhere).
     pub sent: usize,
+    /// Words in one Merkle node (root, cap node, sibling): the builder's
+    /// [`crate::NodeHash::node_words`] (checked where the words are read).
+    pub node: usize,
 }
 
 impl RoundWords {
@@ -39,9 +39,9 @@ impl RoundWords {
         let nonces = self.carries.iter().filter(|&&c| c).count();
         2 * self.messages
             + nonces
-            + self.openings * (self.block + NODE_WORDS * self.path)
-            + NODE_WORDS * self.cap_nodes
-            + if self.next { NODE_WORDS + 1 } else { 0 }
+            + self.openings * (self.block + self.node * self.path)
+            + self.node * self.cap_nodes
+            + if self.next { self.node + 1 } else { 0 }
             + self.sent
     }
 }
@@ -102,11 +102,14 @@ fn felt<B: KcBuild>(b: &mut B, w: &mut Words<'_, B::Ext>) -> B::Felt {
     b.cell_felt(c)
 }
 
-/// The next two words as a node.
+/// The next node's words as a node ([`crate::NodeHash::node_words`] of them).
 fn node<B: KcBuild>(b: &mut B, w: &mut Words<'_, B::Ext>) -> B::Digest {
-    let (w0, w1) = (w.next(), w.next());
-    let words = [b.ext_cell(w0), b.ext_cell(w1)];
-    b.digest_of(words)
+    let mut words = Vec::with_capacity(B::HASH.node_words());
+    for _ in 0..B::HASH.node_words() {
+        let e = w.next();
+        words.push(b.ext_cell(e));
+    }
+    b.digest_of(&words)
 }
 
 /// Words of one chain whose rounds are `rounds`.
@@ -118,6 +121,10 @@ impl<B: KcBuild> RoundStorage<B> {
     /// Every round's wires from `*at`, in the packer's order: one run of hints (nothing is
     /// emitted between them), served in order. `*at` advances by [`chain_words`].
     pub fn hint(b: &mut B, at: &mut B::Cursor, rounds: &[RoundWords]) -> Self {
+        assert!(
+            rounds.iter().all(|r| r.node == B::HASH.node_words()),
+            "the plan's nodes are the builder's hash's words"
+        );
         let pre = b.hint_run(at, chain_words(rounds));
         let mut w = Words { w: &pre, k: 0 };
         let mut out = Self {

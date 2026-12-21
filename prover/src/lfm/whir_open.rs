@@ -246,6 +246,21 @@ pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize)
 /// Bytes a base value streams as in a leaf: its canonical `u64`, big-endian.
 pub(crate) const BYTES_PER_BASE: usize = 8;
 
+/// Under a BLAKE2b suite, a joint leaf's prefix block (`joint_leaf_prefix` of `blocks` blocks of
+/// `per_block` values) as its sixteen little-endian `u32` halves: the K / C body hashes it afresh
+/// ([`kc_body::open::JointLeaf::prefix`]), as [`emit_blake3_joint_leaf`] does there. `None` under
+/// BLAKE3 (the body resumes from the midstate).
+pub(crate) fn b2_joint_prefix_halves(blocks: usize, per_block: usize) -> Option<[u32; 16]> {
+    if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
+        return None;
+    }
+    use crypto::merkle_tree::backends::blake3_joint::joint_leaf_prefix;
+    let prefix = joint_leaf_prefix(blocks as u64, per_block as u64, BYTES_PER_BASE as u64);
+    Some(core::array::from_fn(|h| {
+        u32::from_le_bytes(prefix[4 * h..4 * h + 4].try_into().expect("4 bytes"))
+    }))
+}
+
 /// Verify a WHIR opening using the transcript's low-to-high leaf bits and the caller's shared root
 /// lanes, in the builder's digest width. `assert_digest_eq_lanes` makes root equality a
 /// constraint, so a mismatched path has no satisfying witness.

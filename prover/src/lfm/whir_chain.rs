@@ -956,11 +956,15 @@ fn emit_chain(
     }
 }
 
-/// A BLAKE3 root's two words of lanes.
+/// A root's words of lanes (the build's node width).
 fn root_words(root: &RootLanes) -> kc_body::open::RootLanes<Felt> {
     let w = root.words();
-    assert_eq!(w.len(), 2, "a BLAKE3 root is two words");
-    [w[0], w[1]]
+    assert_eq!(
+        w.len(),
+        super::kc_adapter::KC_NODE_WORDS,
+        "a root is the build's node width"
+    );
+    w.to_vec()
 }
 
 /// The value-blind chain's plan ([`kc_body::chain::ChainPlan`]): each round's structure from
@@ -1065,6 +1069,7 @@ pub(crate) fn chain_plan(
                 per_block as u64,
                 super::whir_open::BYTES_PER_BASE as u64,
             ),
+            prefix: super::whir_open::b2_joint_prefix_halves(shape.trees, per_block),
         }
     });
     kc_body::chain::ChainPlan {
@@ -2277,6 +2282,7 @@ pub(crate) fn round_layout(shape: &ChainShape) -> Vec<kc_body::hint::RoundWords>
             path: shape.current_path(r),
             next: shape.next_depth(r).is_some(),
             sent: shape.final_vars_at(r).map_or(0, |rem| 1usize << rem),
+            node: shape.digest_words,
         })
         .collect()
 }
@@ -2296,7 +2302,7 @@ impl RoundStorage {
         base: u32,
         shape: &ChainShape,
     ) -> Self {
-        if shape.digest_words != kc_body::hint::NODE_WORDS {
+        if shape.digest_words != super::kc_adapter::KC_NODE_WORDS {
             return Self::hint_any_width(b, arena, base, shape);
         }
         let mut at = super::kc_adapter::ArenaAt::new(arena, base);
