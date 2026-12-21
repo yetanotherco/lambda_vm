@@ -75,8 +75,9 @@ theorem registerOfRow_lt {row : ℕ} (h : row < numRegisters) : registerOfRow ro
   simp only [registerOfRow, numRegisters] at *
   split_ifs <;> omega
 
-/-- Distinct rows name distinct registers: the row-to-register map is injective on the table's
-own rows, so each register has one initial token and one final token in the table. -/
+/-- Distinct rows name distinct registers: the row-to-register map is injective on the 34
+register rows, so each register has one initial and one final token among them. The padding
+rows past those add tokens of their own, all for `x0`; see `padding_tokens`. -/
 theorem registerOfRow_injective {a b : ℕ} (ha : a < numRegisters) (hb : b < numRegisters)
     (h : registerOfRow a = registerOfRow b) : a = b := by
   simp only [registerOfRow, numRegisters] at *
@@ -215,15 +216,20 @@ theorem traceRow_offset_lt (init fini : ℕ → ℕ) (finalTs : ℕ → Option �
   · rw [traceRow_of_ge (by omega)]
     simp [padRow, ZMod.val_zero]
 
-/-- **The padding rows cancel.** Past the 34 registers every preprocessed column is zero and
-`TS` is `1`, so the token this row pushes, `(0, 1, 0, 0)`, is the very token it pulls: `is_pc`
-is zero there, so the `final_pc_ts` pull has multiplicity `0` and the `T` pull has `1`, the
-same as the push. The row contributes nothing to the `REG` balance, which is what lets the
-table be padded to a power of two at all.
+/-- **The honest padding rows cancel.** Past the 34 registers `generate_trace` writes every
+preprocessed column zero and `TS = 1`, so the token the row pushes, `(0, 1, 0, 0)`, is the
+very token it pulls: `is_pc` is zero there, so the `final_pc_ts` pull has multiplicity `0` and
+the `T` pull has `1`, the same as the push. The honest trace's padding adds nothing to the
+`REG` balance.
 
 `register.rs:177` states this in prose. Here it is both halves: the multiplicities (`is_pc` is
 zero, so the push and the `T` pull both count once and the PC pull not at all) and the
-messages (the pushed and the pulled token are equal). -/
+messages (the pushed and the pulled token are equal).
+
+This is a statement about `traceRow`, the honest trace, and so a completeness fact: it is
+**not** what makes the padding sound. `TS` is the one committed column, nothing constrains it,
+and a prover may write any value there on a padding row. What holds for every value is
+`padding_tokens`. -/
 theorem padding_cancels (init fini : ℕ → ℕ) (finalTs : ℕ → Option ℕ) {row : ℕ}
     (h : numRegisters ≤ row) :
     (traceRow init fini finalTs row).isPc = 0 ∧
@@ -231,11 +237,28 @@ theorem padding_cancels (init fini : ℕ → ℕ) (finalTs : ℕ → Option ℕ)
   rw [traceRow_of_ge h]
   simp [padRow, initMsg, finalMsg]
 
+/-- **What any padding row puts on the bus, whatever its `TS`.** The verifier fixes the six
+preprocessed columns, so a padding row has `reg`, `init`, `fini` and `is_pc` zero, but `TS` is
+committed and unconstrained. With `is_pc` zero the `final_pc_ts` pull has multiplicity zero,
+and the two tokens the row does move -- the push at timestamp `1` and the pull at `TS` -- are
+both for `x0` and both carry the value zero.
+
+When `TS ≠ 1` the two do not cancel: the row opens a token for `x0` at timestamp `1` and closes
+one at `TS`, both of value zero. The argument that this is harmless is that `x0` reads zero at
+every timestamp, so an extra zero token for it tells a reader of `x0` nothing it could not
+already rely on. That argument is about the `REG` chain as a whole and is not proven here. -/
+theorem padding_tokens (r : Row (F p))
+    (hoff : r.offset = 0) (hinit0 : r.init0 = 0) (hinit1 : r.init1 = 0)
+    (hfini0 : r.fini0 = 0) (hfini1 : r.fini1 = 0) :
+    initMsg r = ⟨0, 1, ⟨0, 0⟩⟩ ∧ finalMsg r = ⟨0, r.ts, ⟨0, 0⟩⟩ := by
+  simp [initMsg, finalMsg, hoff, hinit0, hinit1, hfini0, hfini1]
+
 /-- The `final_pc_ts` the export is taken at. The AIR's constant changes with every proof, so
 the differential has to agree on one value; `lean_diff_register` calls
-`register::inrow::bus_interactions` with this one. It is deliberately neither `0` nor `1`:
-both appear elsewhere in the interactions -- `1` is the initial token's timestamp -- and a
-constant that collides with them would hide a swap between the two pulls. -/
+`register::inrow::bus_interactions` with this one. It is deliberately neither `0` nor `1`,
+the two values a model is most likely to have written in place of the parameter: `1` is the
+initial token's timestamp. At either, such a model would match the export; at `1234567` it
+does not. -/
 def exportFinalPcTs : ℕ := 1234567
 
 end LambdaVM.REGISTER
