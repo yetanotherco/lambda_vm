@@ -491,6 +491,47 @@ pub(crate) fn body_id(b: &Body) -> u128 {
     h.fin()
 }
 
+/// Where `held` differs from `derived` as a template, `None` when it does not: the first value
+/// word and the word count, then per chip what [`body_id`] hashes (the rows, each cell's canonical
+/// constant and word, the cell counts included) and the width. The label, the instruction count
+/// and the cell cache are not template content. A held body is selected by its 128-bit id alone;
+/// this is what makes the selection the derived template itself, not a body that shares its id.
+pub(crate) fn template_difference(held: &Body, derived: &Body) -> Option<String> {
+    if (held.val0, held.n_words) != (derived.val0, derived.n_words) {
+        return Some(format!(
+            "held with first value word {} of {} words, the leaf derives {} of {}",
+            held.val0, held.n_words, derived.val0, derived.n_words
+        ));
+    }
+    for c in 0..NUM_CHIPS {
+        let (a, b) = ((held.rows[c], held.width[c]), (derived.rows[c], derived.width[c]));
+        if a != b {
+            return Some(format!(
+                "chip {c}: held with {} rows of width {}, the leaf derives {} of {}",
+                a.0, a.1, b.0, b.1
+            ));
+        }
+        let (ca, cb) = (&held.cst[c], &derived.cst[c]);
+        let (wa, wb) = (&held.word[c], &derived.word[c]);
+        if ca.len() != cb.len() || wa.len() != wb.len() {
+            return Some(format!(
+                "chip {c}: held with {} constants and {} words, the leaf derives {} and {}",
+                ca.len(),
+                wa.len(),
+                cb.len(),
+                wb.len()
+            ));
+        }
+        if let Some(i) = (0..wa.len()).find(|&i| wa[i] != wb[i]) {
+            return Some(format!("chip {c}: cell {i}'s word differs"));
+        }
+        if let Some(i) = (0..ca.len()).find(|&i| canon(&ca[i]) != canon(&cb[i])) {
+            return Some(format!("chip {c}: cell {i}'s constant differs"));
+        }
+    }
+    None
+}
+
 /// Positional ROM: bodies ordered by (instructions, template bytes); one blake3 digest over
 /// every body in that order: its position, the id it is stored under and its cells, then the
 /// format constants a key carries (the canonical tier rule's, the release constant list). Also
