@@ -5728,11 +5728,12 @@ pub(crate) fn emit_commit_ood_transcript(
     n_stack: usize,
     log_size: usize,
 ) -> (Vec<Ext>, WhirTranscript) {
-    // The 160-bit suite (BLAKE2b, three-word nodes) keeps the emitter's own form; the
-    // value-blind body is BLAKE3's.
+    // A BLAKE2b suite outside design B's 160-bit build keeps the emitter's own form
+    // ([`super::kc_adapter::KC_BODY_HASH_OK`]).
     #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
-    return legacy_emit_commit_ood_transcript(b, prefix, roots, n_stack, log_size);
-    #[allow(unreachable_code)]
+    if !super::kc_adapter::KC_BODY_HASH_OK {
+        return legacy_emit_commit_ood_transcript(b, prefix, roots, n_stack, log_size);
+    }
     {
         let mut transcript = WhirTranscript::for_builder(b);
         let point =
@@ -5782,8 +5783,9 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
 ) -> (Vec<Ext>, WhirTranscript) {
     let (n_stack, log_size) = (layout.n_stack(), layout.n_stack() + config.log_blowup);
     // The value-blind body's ([`kc_body::block::emit_commit_ood_labelled`]) for a constant label;
-    // a label cell (route 2) and the 160-bit suite (BLAKE2b) keep the form below.
-    if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+    // a label cell (route 2) and a BLAKE2b suite outside design B's 160-bit build keep the form
+    // below.
+    if super::kc_adapter::KC_BODY_HASH_OK
         && !kc_legacy()
         && let super::route2_open::CommitLabel::Const(c) = label
     {
@@ -6278,9 +6280,10 @@ fn emit_local_argue(
     label: super::route2_open::CommitLabel,
 ) -> Result<LocalLeaf, String> {
     // The value-blind body's ([`kc_body::block::emit_local_argue`]): a constant label, no route-2
-    // entry or digests, a local tree, BLAKE3; a test's mutant keeps the pre-port form.
+    // entry or digests, a local tree, the build's hash ([`super::kc_adapter::KC_BODY_HASH_OK`]); a
+    // test's mutant keeps the pre-port form.
     if let super::route2_open::CommitLabel::Const(c) = label
-        && !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && super::kc_adapter::KC_BODY_HASH_OK
         && r2_entry.is_none()
         && r2_digests.is_none()
         && plan.route2_leaf.is_none()
@@ -10846,7 +10849,7 @@ fn emit_kc_group(
         || plan.routed(g).is_some()
         || local_fault_any()
         || kc_legacy()
-        || cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        || !super::kc_adapter::KC_BODY_HASH_OK
         || plan.prepared.iter().any(|p| p.group == g)
         || local.is_some_and(|classes| classes.local.plan.trees() == 0)
         || !super::whir_epoch::opening_in_body(opening, chain)

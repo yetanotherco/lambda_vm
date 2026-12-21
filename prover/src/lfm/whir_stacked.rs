@@ -527,8 +527,8 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
 ) -> Ext {
     // The value-blind body's ([`kc_body::stacked::emit_stacked_chains`]) for a native opening
     // (route 2's carried `γ`, its transcript after `γ` and its bounded run keep the pre-port
-    // form, as does the 160-bit suite).
-    let typed = !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+    // form, as does a BLAKE2b suite outside design B's 160-bit build).
+    let typed = super::kc_adapter::KC_BODY_HASH_OK
         && gamma.is_none()
         && after_gamma.is_none()
         && bounded.is_none()

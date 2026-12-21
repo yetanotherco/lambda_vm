@@ -1615,13 +1615,10 @@ impl WhirBlockPlan {
         b: &LfmBuilder,
     ) -> Result<Option<KcDecodedIn>, String> {
         // The release prologue as the builder holds it (tag 10's digest).
-        #[cfg(not(feature = "blake2b-320"))]
         let prologue = super::super::designb_host::sched2::prologue_digest_of(
             &b.closed_prologue()
                 .ok_or_else(|| format!("group {g}: an open pool"))?,
         );
-        #[cfg(feature = "blake2b-320")]
-        let prologue = [0u8; 32];
         let KcVerdict::Eligible(call) = self.kc_classify(front, g, b, &prologue)? else {
             return Ok(None);
         };

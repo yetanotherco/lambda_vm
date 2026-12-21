@@ -926,19 +926,22 @@ fn emit_chain(
     domain: &Domain<GoldilocksField>,
     weight_at: impl FnOnce(&mut LfmBuilder, &[Ext], &[Ext]) -> Ext,
 ) {
+    // A BLAKE2b suite outside design B's 160-bit build keeps the pre-port form
+    // ([`super::kc_adapter::KC_BODY_HASH_OK`]).
     #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
-    return legacy_emit_chain(
-        b,
-        transcript,
-        rounds,
-        roots,
-        final_value,
-        y,
-        shape,
-        domain,
-        weight_at,
-    );
-    #[allow(unreachable_code)]
+    if !super::kc_adapter::KC_BODY_HASH_OK {
+        return legacy_emit_chain(
+            b,
+            transcript,
+            rounds,
+            roots,
+            final_value,
+            y,
+            shape,
+            domain,
+            weight_at,
+        );
+    }
     {
         let plan = chain_plan(b, shape, domain);
         let roots: Vec<kc_body::open::RootLanes<Felt>> = roots.iter().map(root_words).collect();
