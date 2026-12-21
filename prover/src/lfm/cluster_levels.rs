@@ -4218,7 +4218,7 @@ fn w_commitment(_: [u8; 32]) -> Commitment {
 /// of the range tier file pins the list.
 pub(crate) struct WList {
     file: super::designb_tier::TierFile,
-    digest: [u8; 32],
+    digest: super::verifier_key::KeyDigest,
     catalog: super::l1_catalog::Catalog,
 }
 
@@ -4285,7 +4285,7 @@ impl WList {
         &self.file.entries
     }
 
-    pub(crate) fn digest(&self) -> [u8; 32] {
+    pub(crate) fn digest(&self) -> super::verifier_key::KeyDigest {
         self.digest
     }
 
@@ -4409,7 +4409,7 @@ pub(crate) fn w_list() -> Result<&'static WList, String> {
 
 /// The W list's digest (of the bytes parsed); `None` when none is named or this build reads none.
 #[cfg(feature = "canon-tiers")]
-pub(crate) fn w_list_digest() -> Result<Option<[u8; 32]>, String> {
+pub(crate) fn w_list_digest() -> Result<Option<super::verifier_key::KeyDigest>, String> {
     if !super::designb_tier::TIER_KEY || std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() {
         return Ok(None);
     }
@@ -5113,7 +5113,7 @@ pub(crate) fn w_rule(
     stop: LevelStop,
     last: LastLevel,
     leaves: usize,
-    list: &[u8; 32],
+    list: &super::verifier_key::KeyDigest,
     bits: &WPlanBits,
 ) -> Vec<u8> {
     let mut rule = super::designb_tier::TierFile::range_rule(stop, last, leaves);
@@ -5637,7 +5637,7 @@ mod w_tests {
             greedy_lean_tail: false,
             rounds: Some(3),
         };
-        let list = [7u8; 32];
+        let list = [7u8; super::super::verifier_key::KEY_DIGEST_BYTES];
         let rule =
             |bits: &WPlanBits| w_rule(LevelStop::Levels(3), LastLevel::pinned(), 2, &list, bits);
         assert_eq!(rule(&bits), rule(&bits), "the rule is a function");
@@ -5692,7 +5692,8 @@ mod w_tests {
         };
         let stop = LevelStop::Levels(3);
         let last = LastLevel::pinned();
-        assert!(is_w_rule(&w_rule(stop, last, 2, &[1u8; 32], &bits)));
+        let list = [1u8; super::super::verifier_key::KEY_DIGEST_BYTES];
+        assert!(is_w_rule(&w_rule(stop, last, 2, &list, &bits)));
         assert!(!is_w_rule(
             &super::super::designb_tier::TierFile::range_rule(stop, last, 2)
         ));

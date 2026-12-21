@@ -1904,7 +1904,7 @@ fn kcreplay() {
                 let key = ReleaseKey {
                     rom: romv.clone(),
                     facts: romv.iter().map(|(h, b)| (*h, Facts::of(b))).collect(),
-                    file_digest: [0; 32],
+                    file_digest: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
                     path: String::new(),
                 };
                 let all = |fls: &[Flat], sub: Option<&HashMap<usize, Vec<(u128, Vec<u64>)>>>| {

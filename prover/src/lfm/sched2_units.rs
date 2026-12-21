@@ -2128,7 +2128,7 @@ pub(crate) mod tests {
         super::super::super::verify::ReleaseKey {
             rom,
             facts,
-            file_digest: [0; 32],
+            file_digest: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
             path: "test".into(),
         }
     }

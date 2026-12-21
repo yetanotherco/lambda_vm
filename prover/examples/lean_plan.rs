@@ -48,17 +48,29 @@ fn rompin(args: &[String]) {
     )
     .expect("a verifier key");
     let rom = std::fs::read(&args[3]).expect("the ROM file reads");
-    let out = vk
-        .with_designb_rom(*blake3::hash(&rom).as_bytes())
-        .to_bytes();
-    std::fs::write(&args[4], &out).expect("the key writes");
+    pinned("ROMPIN rom", &args[4], vk.with_designb_rom(key_digest(&rom)), &rom);
+}
+
+/// Writes the pinned key `vk` to `out` and prints `what`, the pin (the key suite's digest of
+/// `file`), the key's size and the key's own digest in that suite.
+fn pinned(
+    what: &str,
+    out: &str,
+    vk: lambda_vm_prover::lfm::verifier_key::VerifierKey,
+    file: &[u8],
+) {
+    use lambda_vm_prover::lfm::verifier_key::key_hex;
+    let bytes = vk.to_bytes();
+    std::fs::write(out, &bytes).expect("the key writes");
     println!(
-        "ROMPIN rom {} -> key {} bytes, blake3 {}",
-        blake3::hash(&rom).to_hex(),
-        out.len(),
-        blake3::hash(&out).to_hex()
+        "{what} {} -> key {} bytes, digest {}",
+        key_hex(&key_digest(file)),
+        bytes.len(),
+        key_hex(&key_digest(&bytes))
     );
 }
+
+use lambda_vm_prover::lfm::verifier_key::key_digest;
 
 #[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 fn main() {
@@ -620,15 +632,11 @@ fn main() {
             )
             .expect("a verifier key");
             let tiers = std::fs::read(&args[3]).expect("the tier file reads");
-            let out = vk
-                .with_designb_tiers(*blake3::hash(&tiers).as_bytes())
-                .to_bytes();
-            std::fs::write(&args[4], &out).expect("the key writes");
-            println!(
-                "KEYPIN tiers {} -> key {} bytes, blake3 {}",
-                blake3::hash(&tiers).to_hex(),
-                out.len(),
-                blake3::hash(&out).to_hex()
+            pinned(
+                "KEYPIN tiers",
+                &args[4],
+                vk.with_designb_tiers(key_digest(&tiers)),
+                &tiers,
             );
         }
         Some(cmd @ ("rangetier" | "wrangetier")) => {
@@ -960,15 +968,11 @@ fn main() {
             )
             .expect("a verifier key");
             let tiers = std::fs::read(&args[3]).expect("the range tier file reads");
-            let out = vk
-                .with_designb_range_tiers(*blake3::hash(&tiers).as_bytes())
-                .to_bytes();
-            std::fs::write(&args[4], &out).expect("the key writes");
-            println!(
-                "RANGEPIN range tiers {} -> key {} bytes, blake3 {}",
-                blake3::hash(&tiers).to_hex(),
-                out.len(),
-                blake3::hash(&out).to_hex()
+            pinned(
+                "RANGEPIN range tiers",
+                &args[4],
+                vk.with_designb_range_tiers(key_digest(&tiers)),
+                &tiers,
             );
         }
         Some("rompin") => rompin(&args),
@@ -1000,15 +1004,28 @@ fn main() {
             )
             .expect("a verifier key");
             let bundle = std::fs::read(&args[3]).expect("the bundle reads");
-            let out = vk
-                .with_designb_kc_bundle(*blake3::hash(&bundle).as_bytes())
-                .to_bytes();
-            std::fs::write(&args[4], &out).expect("the key writes");
-            println!(
-                "KCPIN bundle {} -> key {} bytes, blake3 {}",
-                blake3::hash(&bundle).to_hex(),
-                out.len(),
-                blake3::hash(&out).to_hex()
+            pinned(
+                "KCPIN bundle",
+                &args[4],
+                vk.with_designb_kc_bundle(key_digest(&bundle)),
+                &bundle,
+            );
+        }
+        Some("macpin") => {
+            // `lean_plan macpin <key in> <macro file> <key out>`: the verifier key pinning the
+            // design B release macros (`LAMBDA_DESIGNB_MACROS`, `DBMAC003`; its other pins kept).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the key reads"),
+            )
+            .expect("a verifier key");
+            let macros = std::fs::read(&args[3]).expect("the macro file reads");
+            let pin = lambda_vm_prover::lfm::verifier_key::macro_file_pin(&macros)
+                .expect("a release macro file");
+            pinned(
+                "MACPIN macros",
+                &args[4],
+                vk.with_designb_macros(pin),
+                &macros[40..],
             );
         }
         Some("tiermerge") => {

@@ -29,6 +29,7 @@
 use multilinear::whir_commit::Commitment;
 
 use super::l1_key::LastShape;
+use super::verifier_key::KeyDigest;
 use super::wire::Reader;
 use super::wlfm::{WlfmArtifacts, WlfmPrep};
 use super::word::LfmWord;
@@ -394,9 +395,10 @@ impl TierFile {
         out
     }
 
-    /// The file's BLAKE3 digest (the release pins it).
-    pub fn digest(bytes: &[u8]) -> [u8; 32] {
-        *blake3::hash(bytes).as_bytes()
+    /// The file's digest in the key suite (the release pins it,
+    /// [`super::verifier_key::key_digest`]): BLAKE3, BLAKE2b-320 under `blake2b-320`.
+    pub fn digest(bytes: &[u8]) -> KeyDigest {
+        super::verifier_key::key_digest(bytes)
     }
 
     /// Reads a tier file: its magic, its trailing digest, every entry, the order (strictly
@@ -553,7 +555,7 @@ const RANGE_TIERS_ENV: &str = "LAMBDA_DESIGNB_RANGE_TIERS";
 /// A tier file as this process parsed it: the file, the digest of the bytes parsed and its path.
 pub(crate) struct LoadedTiers {
     pub(crate) file: TierFile,
-    digest: [u8; 32],
+    digest: KeyDigest,
     path: String,
 }
 
@@ -616,7 +618,7 @@ fn loaded_range_tiers() -> Result<Option<&'static LoadedTiers>, String> {
 
 /// The one-card tier file's digest (of the bytes parsed) in a build that reads it under U.
 #[cfg(feature = "canon-tiers")]
-pub(crate) fn tiers_digest() -> Result<Option<[u8; 32]>, String> {
+pub(crate) fn tiers_digest() -> Result<Option<KeyDigest>, String> {
     if !TIER_KEY {
         return Ok(None);
     }
@@ -625,7 +627,7 @@ pub(crate) fn tiers_digest() -> Result<Option<[u8; 32]>, String> {
 
 /// [`tiers_digest`] of the range tier file.
 #[cfg(feature = "canon-tiers")]
-pub(crate) fn range_tiers_digest() -> Result<Option<[u8; 32]>, String> {
+pub(crate) fn range_tiers_digest() -> Result<Option<KeyDigest>, String> {
     if !TIER_KEY {
         return Ok(None);
     }
@@ -649,12 +651,12 @@ pub(crate) fn release_range_tiers() -> Result<Option<&'static TierFile>, String>
 fn check_pin(
     env: &str,
     loaded: Option<&LoadedTiers>,
-    pin: Option<[u8; 32]>,
+    pin: Option<KeyDigest>,
     needs: &str,
 ) -> Result<(), String> {
     let loaded = loaded
         .ok_or_else(|| format!("design B change U reads the release's tier file: set {env}"))?;
-    let hex = |d: &[u8; 32]| {
+    let hex = |d: &KeyDigest| {
         d.iter()
             .take(8)
             .map(|b| format!("{b:02x}"))

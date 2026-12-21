@@ -7,7 +7,8 @@
 //! File (`LVKCB1`, little endian, canonical): the magic, a u32 format version, the key grammar's
 //! domain string (u32 length, then its bytes), the source digest of the build that made it
 //! ([`KC_SOURCE_DIGEST`]: the chain-code stamp), the release ids it was made for (ELF, release
-//! shape table, ROM file, release macros; 32 bytes each), then three sections, each a u32 count and its entries in
+//! shape table, ROM file, release macros: the shape table's id 32 bytes, the other three the key
+//! suite's digests, [`super::verifier_key::KEY_DIGEST_BYTES`], 32 or 40 bytes), then three sections, each a u32 count and its entries in
 //! strictly increasing digest order: (a) bus decisions: digest, u32 length, the bytes (tag 8's form
 //! of one bus); (b) fixed rows: digest, u32 length, the bytes (tag 14, then the row list); (c) K / C
 //! records: a key's digest ([`super::kc_shape::KcShape::digest`]), u32 length, the record
@@ -41,6 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::kc_shape::{AffId, KC_SHAPE_DOMAIN};
+use super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest, key_digest, key_hex};
 
 /// A process map's lookup by digest (the decoded arm's source outside a bundle).
 type Lookup<'a, T> = &'a dyn Fn(&[u8; 32]) -> Option<Arc<T>>;
@@ -48,9 +50,24 @@ type Lookup<'a, T> = &'a dyn Fn(&[u8; 32]) -> Option<Arc<T>>;
 /// A section's entries as parsed: each digest and its bytes.
 type Entries<'a> = Vec<([u8; 32], &'a [u8])>;
 
-/// The bundle's magic and its format version.
+/// The bundle's magic and its format version: 3, and under `blake2b-320` 3 with 160 in its third
+/// byte (its ELF, ROM and macros ids are the 160-bit key suite's 40-byte digests), so a bundle of
+/// one key suite is refused by the other's build by name.
 pub(crate) const KC_BUNDLE_MAGIC: &[u8; 8] = b"LVKCB1\0\0";
-pub(crate) const KC_BUNDLE_VERSION: u32 = 3;
+pub(crate) const KC_BUNDLE_VERSION: u32 = if cfg!(feature = "blake2b-320") {
+    3 | (160 << 16)
+} else {
+    3
+};
+
+/// The key suite a bundle format version `version` names.
+fn version_suite(version: u32) -> &'static str {
+    if version >> 16 == 160 {
+        "the 160-bit key suite's"
+    } else {
+        "the 128-bit key suite's"
+    }
+}
 
 /// The bundle file the verifier reads (pinned by the version-7 key).
 pub(crate) const KC_BUNDLE_ENV: &str = "LAMBDA_DESIGNB_KC_BUNDLE";
@@ -86,12 +103,23 @@ const fn nib(c: u8) -> u8 {
 }
 
 /// The release a bundle was made for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReleaseIds {
-    pub(crate) elf: [u8; 32],
+    pub(crate) elf: KeyDigest,
     pub(crate) shape_table: [u8; 32],
-    pub(crate) rom: [u8; 32],
-    pub(crate) macros: [u8; 32],
+    pub(crate) rom: KeyDigest,
+    pub(crate) macros: KeyDigest,
+}
+
+impl Default for ReleaseIds {
+    fn default() -> Self {
+        Self {
+            elf: [0; KEY_DIGEST_BYTES],
+            shape_table: [0; 32],
+            rom: [0; KEY_DIGEST_BYTES],
+            macros: [0; KEY_DIGEST_BYTES],
+        }
+    }
 }
 
 /// A parsed bundle: its maps, its ids and the digest of the bytes parsed (the key's pin is held
@@ -108,7 +136,7 @@ pub(crate) struct KcBundle {
     #[cfg(any(test, feature = "canon-tiers"))]
     pub(crate) pieces: Option<super::builder::kc_piece::PieceRelease>,
     pub(crate) pieces_len: usize,
-    pub(crate) file_digest: [u8; 32],
+    pub(crate) file_digest: KeyDigest,
 }
 
 /// A literal lane derived from the plan: `k` plus the commit label's little-endian byte `i` placed
@@ -321,7 +349,7 @@ pub(crate) fn write_bundle(
     out.extend_from_slice(&(KC_SHAPE_DOMAIN.len() as u32).to_le_bytes());
     out.extend_from_slice(KC_SHAPE_DOMAIN);
     out.extend_from_slice(source);
-    for id in [&ids.elf, &ids.shape_table, &ids.rom, &ids.macros] {
+    for id in [&ids.elf[..], &ids.shape_table, &ids.rom, &ids.macros] {
         out.extend_from_slice(id);
     }
     for section in [buses, rows, records] {
@@ -362,6 +390,9 @@ impl<'a> Rd<'a> {
     fn d32(&mut self, what: &str) -> Result<[u8; 32], String> {
         Ok(self.take(32, what)?.try_into().unwrap())
     }
+    fn dkey(&mut self, what: &str) -> Result<KeyDigest, String> {
+        Ok(self.take(KEY_DIGEST_BYTES, what)?.try_into().unwrap())
+    }
 }
 
 impl KcBundle {
@@ -378,7 +409,12 @@ impl KcBundle {
         }
         let version = r.u32("version")?;
         if version != KC_BUNDLE_VERSION {
-            return Err(format!("a K / C bundle of format version {version}"));
+            return Err(format!(
+                "a K / C bundle of format version {version} ({}; this build reads version \
+                 {KC_BUNDLE_VERSION}, {})",
+                version_suite(version),
+                version_suite(KC_BUNDLE_VERSION)
+            ));
         }
         let n = r.u32("domain length")? as usize;
         if r.take(n, "domain")? != KC_SHAPE_DOMAIN {
@@ -393,10 +429,10 @@ impl KcBundle {
             ));
         }
         let ids = ReleaseIds {
-            elf: r.d32("ELF id")?,
+            elf: r.dkey("ELF id")?,
             shape_table: r.d32("shape table id")?,
-            rom: r.d32("ROM id")?,
-            macros: r.d32("macros id")?,
+            rom: r.dkey("ROM id")?,
+            macros: r.dkey("macros id")?,
         };
         // `hashed`: an entry's digest is its bytes' (sections (a), (b)); a record's is its key's.
         let mut section = |name: &str, hashed: bool| -> Result<Entries<'_>, String> {
@@ -479,7 +515,7 @@ impl KcBundle {
             #[cfg(any(test, feature = "canon-tiers"))]
             pieces,
             pieces_len,
-            file_digest: *blake3::hash(bytes).as_bytes(),
+            file_digest: key_digest(bytes),
         })
     }
 }
@@ -519,7 +555,7 @@ pub(crate) fn loaded_name() -> Option<&'static str> {
     NAME.get_or_init(|| {
         let (path, bundle) = release_bundle().ok()??;
         let bytes = std::fs::read(path).ok()?;
-        let same = *blake3::hash(&bytes).as_bytes() == bundle.file_digest;
+        let same = key_digest(&bytes) == bundle.file_digest;
         let name = same.then(|| name_of(&bytes).ok()).flatten();
         Some(name.unwrap_or_else(|| "its file has changed since it was read".into()))
     })
@@ -554,8 +590,8 @@ pub(crate) fn same_after_the_stamp(prover: &[u8], verifier: &[u8]) -> Result<(),
     }
 }
 
-pub(crate) fn hex(d: &[u8; 32]) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
+pub(crate) fn hex(d: &[u8]) -> String {
+    key_hex(d)
 }
 
 /// The pinned bundle's piece library (section (d)): `None` when [`KC_BUNDLE_ENV`] is unset or the
@@ -1253,10 +1289,10 @@ mod tests {
         BTreeMap<[u8; 32], Vec<u8>>,
     ) {
         let ids = ReleaseIds {
-            elf: [1; 32],
+            elf: [1; KEY_DIGEST_BYTES],
             shape_table: [2; 32],
-            rom: [3; 32],
-            macros: [4; 32],
+            rom: [3; KEY_DIGEST_BYTES],
+            macros: [4; KEY_DIGEST_BYTES],
         };
         // One bus with no interaction (a valid tag-8 form: its count, zero) and two fixed-row
         // lists, each under its digest.
@@ -1292,7 +1328,7 @@ mod tests {
             let d = entry_digest(&super::super::whir_block::kc::fixed_rows_bytes(&list));
             assert_eq!(*b.rows[&d], list);
         }
-        assert_eq!(b.file_digest, *blake3::hash(&bytes).as_bytes());
+        assert_eq!(b.file_digest, key_digest(&bytes));
         let refused = |bad: &[u8], what: &str| {
             KcBundle::parse(bad)
                 .err()

@@ -31,6 +31,7 @@ use rayon::prelude::*;
 
 use crate::lfm::designb_host::RomMap;
 use crate::lfm::designb_host::verify::FactsMap;
+use crate::lfm::verifier_key::KeyDigest;
 
 use super::super::builder::{Ext, LfmBuilder, census_hook as hook, one_output_selects};
 use super::super::instr::{Addr, Instr};
@@ -4581,8 +4582,8 @@ fn macro_key_class(key: &str) -> Option<char> {
 #[cfg(test)]
 pub(crate) struct Macros {
     pub(crate) recs: HashMap<String, Arc<GroupRec>>,
-    /// BLAKE3 of the file after its magic and digest (as checked against its header).
-    pub(crate) digest: [u8; 32],
+    /// The verifier key's pin of the file ([`MacroFile::digest`]).
+    pub(crate) digest: KeyDigest,
 }
 
 /// A macro file ([`parse_macros`]) of `recs`, in the order given.
@@ -4609,8 +4610,10 @@ pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
 pub(crate) struct MacroFile {
     bytes: Vec<u8>,
     recs: HashMap<String, MacroAt>,
-    /// BLAKE3 of the file after its magic and digest (as checked against its header).
-    pub(crate) digest: [u8; 32],
+    /// What the verifier key pins the file by: the key suite's digest of the file after its magic
+    /// and digest. In the 128-bit suite that is the BLAKE3 the header holds (as checked against
+    /// it); under `blake2b-320` its BLAKE2b-320 ([`super::super::verifier_key::key_digest`]).
+    pub(crate) digest: KeyDigest,
 }
 
 /// One record of a [`MacroFile`]: its number, its bytes' place, and the record once decoded.
@@ -4628,14 +4631,7 @@ impl MacroFile {
     /// bytes after the last record. What a record holds is checked by [`Self::get`].
     pub(crate) fn open(bytes: Vec<u8>) -> Result<Self, String> {
         let d = bytes.as_slice();
-        if d.len() < 48 || &d[..8] != b"DBMAC003" {
-            return Err("not a DBMAC003 file".into());
-        }
-        let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
-        let digest = *blake3::hash(&d[40..]).as_bytes();
-        if digest != want {
-            return Err("the macro digest differs from its header".into());
-        }
+        let digest = super::super::verifier_key::macro_file_pin(d)?;
         let mut at = 40usize;
         let mut take = |n: usize| -> Result<std::ops::Range<usize>, String> {
             let end = at

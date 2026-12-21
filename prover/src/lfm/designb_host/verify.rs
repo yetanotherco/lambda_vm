@@ -24,6 +24,7 @@ use rayon::prelude::*;
 
 use super::super::pieces::{LevelFrame, fixed_sums};
 use super::super::wlfm::{ProgramRows, TableRows, TableSource, WlfmArtifacts};
+use super::super::verifier_key::KeyDigest;
 use super::{Body, Entry, NONE, NUM_CHIPS, Page, RomMap, compiler};
 use crate::tables::types::{FE, FEE};
 
@@ -85,8 +86,8 @@ pub(crate) fn check_every_release_macro() -> Result<usize, String> {
 }
 
 #[cfg(feature = "canon-tiers")]
-fn hex32(d: &[u8; 32]) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
+fn hex32(d: &[u8]) -> String {
+    super::super::verifier_key::key_hex(d)
 }
 
 /// Whether [`check_macros_pin`] accepted the release macros against the verifier key.
@@ -153,7 +154,7 @@ pub(crate) fn check_rom_pin(
 /// only a file that holds it reaches `parse`.
 fn pin_then_parse(
     file: &RomRead,
-    pin: Option<[u8; 32]>,
+    pin: Option<KeyDigest>,
     parse: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     rom_pin_holds(&file.path, &file.digest, pin)?;
@@ -162,8 +163,8 @@ fn pin_then_parse(
 
 /// [`check_rom_pin`]'s rule: the parsed ROM's digest `digest` (of the file at `path`) against the
 /// key's `pin`.
-fn rom_pin_holds(path: &str, digest: &[u8; 32], pin: Option<[u8; 32]>) -> Result<(), String> {
-    let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+fn rom_pin_holds(path: &str, digest: &KeyDigest, pin: Option<KeyDigest>) -> Result<(), String> {
+    let hex = super::super::verifier_key::key_hex;
     match pin {
         Some(pin) if pin == *digest => Ok(()),
         Some(pin) => Err(format!(
@@ -189,7 +190,7 @@ pub(crate) fn bundle_is_for(
 ) -> Result<(), String> {
     use super::super::kc_bundle::hex;
     let ids = [
-        ("ELF", Some(*key.elf_digest().as_bytes()), b.ids.elf),
+        ("ELF", Some(key.elf_digest()), b.ids.elf),
         ("ROM", key.designb_rom(), b.ids.rom),
         ("release macros", key.designb_macros(), b.ids.macros),
     ];
@@ -213,7 +214,7 @@ pub(crate) fn bundle_is_for(
 pub(crate) fn kc_pin_holds(
     path: &str,
     b: &super::super::kc_bundle::KcBundle,
-    pin: [u8; 32],
+    pin: KeyDigest,
     key: &super::super::verifier_key::VerifierKey,
 ) -> Result<(), String> {
     use super::super::kc_bundle::hex;
@@ -283,9 +284,10 @@ pub(crate) struct ReleaseKey {
     pub(crate) rom: RomMap,
     /// Each body's address facts ([`Facts`]), for the schedule's memory premises.
     pub(crate) facts: FactsMap,
-    /// BLAKE3 of the file as read and parsed: the verifier key's ROM pin is held to it
+    /// The key suite's digest of the file as read and parsed
+    /// ([`super::super::verifier_key::key_digest`]): the verifier key's ROM pin is held to it
     /// ([`check_rom_pin`]).
-    pub(crate) file_digest: [u8; 32],
+    pub(crate) file_digest: KeyDigest,
     pub(crate) path: String,
 }
 
@@ -293,7 +295,7 @@ pub(crate) struct ReleaseKey {
 /// themselves until [`release_key`] parses them. Nothing here looks inside the file.
 pub(crate) struct RomRead {
     path: String,
-    digest: [u8; 32],
+    digest: KeyDigest,
     read: std::time::Duration,
     bytes: std::sync::Mutex<Option<Vec<u8>>>,
 }
@@ -302,7 +304,7 @@ impl RomRead {
     fn of(path: String, bytes: Vec<u8>, read: std::time::Duration) -> Self {
         Self {
             path,
-            digest: *blake3::hash(&bytes).as_bytes(),
+            digest: super::super::verifier_key::key_digest(&bytes),
             read,
             bytes: std::sync::Mutex::new(Some(bytes)),
         }
@@ -2278,6 +2280,7 @@ pub(crate) fn level1_values(
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::verifier_key::{KEY_DIGEST_BYTES, key_digest};
     use super::super::{body_id, rom_digest_of};
     use super::*;
 
@@ -2285,8 +2288,8 @@ mod tests {
     /// ROM, or another ROM, is refused by name; the pinned digest is accepted.
     #[test]
     fn an_unpinned_or_substituted_rom_is_refused() {
-        let parsed = *blake3::hash(b"the ROM bytes parsed").as_bytes();
-        let other = *blake3::hash(b"a substituted ROM").as_bytes();
+        let parsed = key_digest(b"the ROM bytes parsed");
+        let other = key_digest(b"a substituted ROM");
         let e = rom_pin_holds("rom.bin", &parsed, None).unwrap_err();
         assert!(e.contains("pins no ROM"), "{e}");
         let e = rom_pin_holds("rom.bin", &parsed, Some(other)).unwrap_err();
@@ -2306,25 +2309,25 @@ mod tests {
         use super::super::super::verifier_key::VerifierKey;
         let elf = b"the guest";
         let ids = ReleaseIds {
-            elf: *blake3::hash(elf).as_bytes(),
+            elf: key_digest(elf),
             shape_table: [2; 32],
-            rom: [3; 32],
-            macros: [4; 32],
+            rom: [3; KEY_DIGEST_BYTES],
+            macros: [4; KEY_DIGEST_BYTES],
         };
         let none = std::collections::BTreeMap::new();
         let bytes = write_bundle(&ids, &KC_SOURCE_DIGEST, &none, &none, &none, &[]);
         let b = KcBundle::parse(&bytes).expect("an empty bundle of this build");
         let key = |elf: &[u8], rom: u8| {
             VerifierKey::new(elf)
-                .with_designb_rom([rom; 32])
-                .with_designb_macros([4; 32])
+                .with_designb_rom([rom; KEY_DIGEST_BYTES])
+                .with_designb_macros([4; KEY_DIGEST_BYTES])
                 .with_designb_kc_bundle(b.file_digest)
         };
         assert_eq!(
             kc_pin_holds("kc.bin", &b, b.file_digest, &key(elf, 3)),
             Ok(())
         );
-        let why = kc_pin_holds("kc.bin", &b, [9; 32], &key(elf, 3)).unwrap_err();
+        let why = kc_pin_holds("kc.bin", &b, [9; KEY_DIGEST_BYTES], &key(elf, 3)).unwrap_err();
         assert!(
             why.contains("is not the one the verifier key pins"),
             "{why}"
@@ -2505,7 +2508,7 @@ mod tests {
         ReleaseKey {
             rom,
             facts,
-            file_digest: [0; 32],
+            file_digest: [0; KEY_DIGEST_BYTES],
             path: "test".into(),
         }
     }
@@ -2839,7 +2842,7 @@ mod tests {
             parsed.set(parsed.get() + 1);
             parse_rom(&file.take().expect("the bytes, once")).map(|_| ())
         };
-        let other = *blake3::hash(b"another ROM").as_bytes();
+        let other = key_digest(b"another ROM");
         let why = pin_then_parse(&file, Some(other), parse).unwrap_err();
         assert!(
             why.contains("is not the one the verifier key pins"),

@@ -35,7 +35,7 @@ pub fn kc_bundle_of_proofs(
                 .map_err(|e| format!("census proof {i}: {e}"))?;
         }
         let ids = ReleaseIds {
-            elf: *blake3::hash(elf).as_bytes(),
+            elf: super::verifier_key::key_digest(elf),
             shape_table: super::whir_block::lean_plan::release_table(elf)?.digest(),
             rom: release_key()?
                 .ok_or("kcbundle: no ROM (LAMBDA_DESIGNB_KEY)")?
@@ -160,7 +160,7 @@ pub fn kc_release_gate(
         let pin = key.designb_kc_bundle().expect("checked up front");
         super::designb_host::verify::kc_pin_holds(path, own, pin, key).map_err(refused)?;
         let read = std::fs::read(path).map_err(|e| format!("KC RELEASE GATE: {path}: {e}"))?;
-        if *blake3::hash(&read).as_bytes() != own.file_digest {
+        if super::verifier_key::key_digest(&read) != own.file_digest {
             return Err(format!(
                 "KC RELEASE GATE: FAIL: {path} changed under the gate"
             ));
@@ -257,7 +257,8 @@ mod tests {
     #[test]
     fn the_gate_refuses_no_proof_another_elf_and_a_key_without_a_bundle() {
         let elf = b"the guest";
-        let key = VerifierKey::new(elf).with_designb_kc_bundle([7; 32]);
+        let key = VerifierKey::new(elf)
+            .with_designb_kc_bundle([7; super::super::verifier_key::KEY_DIGEST_BYTES]);
         assert_eq!(refused_up_front(elf, &key, 1), Ok(()));
         let why = refused_up_front(elf, &key, 0).unwrap_err();
         assert!(why.contains("refused: no proof given"), "{why}");

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::designb_tier::{TIER_KEY, TierFile};
 use super::last_level::ProofCompression;
-use super::verifier_key::VerifierKey;
+use super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest, VerifierKey};
 
 /// Whether this build proves every chain under release files that a verifier key pins.
 pub(crate) const RELEASE_BUILD: bool = TIER_KEY;
@@ -260,20 +260,21 @@ fn rule_from_the_difference(rule: &[u8], other: &[u8]) -> String {
 const MOST_MACHINES: usize = 16;
 
 /// A digest's first bytes, as the log names it.
-fn short(digest: &Option<[u8; 32]>) -> String {
+fn short(digest: &Option<KeyDigest>) -> String {
     match digest {
         Some(d) => d[..8].iter().map(|b| format!("{b:02x}")).collect(),
         None => "none".to_string(),
     }
 }
 
-/// A file's encoding: whether it is given, then its digest (zeros when it is not).
-const ENTRY: usize = 33;
+/// A file's encoding: whether it is given, then its digest in the key suite (zeros when it is
+/// not): 33 bytes, 41 under `blake2b-320`.
+const ENTRY: usize = 1 + KEY_DIGEST_BYTES;
 
 /// The release files of one process, in [`FILES`]' order: each one's digest, `None` when it is not
 /// given (or this build reads none).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ReleaseFiles([Option<[u8; 32]>; FILES.len()]);
+pub(crate) struct ReleaseFiles([Option<KeyDigest>; FILES.len()]);
 
 impl ReleaseFiles {
     pub(crate) const BYTES: usize = ENTRY * FILES.len();
@@ -285,7 +286,7 @@ impl ReleaseFiles {
         #[cfg(feature = "canon-tiers")]
         {
             use super::{cluster_levels, designb_host::verify, designb_tier, kc_bundle};
-            type DigestRead = fn() -> Result<Option<[u8; 32]>, String>;
+            type DigestRead = fn() -> Result<Option<KeyDigest>, String>;
             let read: [DigestRead; FILES.len()] = [
                 || Ok(verify::release_macros()?.map(|(_, m)| m.digest)),
                 || Ok(kc_bundle::release_bundle()?.map(|(_, b)| b.file_digest)),
@@ -363,8 +364,8 @@ impl ReleaseFiles {
         }
         let mut out = Self::default();
         for (slot, e) in out.0.iter_mut().zip(bytes.chunks_exact(ENTRY)) {
-            *slot = match (e[0], <[u8; 32]>::try_from(&e[1..]).expect("32 bytes")) {
-                (0, digest) if digest == [0; 32] => None,
+            *slot = match (e[0], KeyDigest::try_from(&e[1..]).expect("a digest's bytes")) {
+                (0, digest) if digest == [0; KEY_DIGEST_BYTES] => None,
                 (1, digest) => Some(digest),
                 _ => return Err("a release file list with a malformed entry".into()),
             };
@@ -465,7 +466,7 @@ pub(crate) mod tests {
     /// A list with file `i` at digest `d`, the others not given.
     pub(crate) fn with(i: usize, d: u8) -> ReleaseFiles {
         let mut files = ReleaseFiles::default();
-        files.0[i] = Some([d; 32]);
+        files.0[i] = Some([d; KEY_DIGEST_BYTES]);
         files
     }
 
@@ -528,16 +529,16 @@ pub(crate) mod tests {
     #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
     fn a_key_takes_only_the_release_files_it_pins() {
         let key = VerifierKey::new(b"elf")
-            .with_designb_macros([1; 32])
-            .with_designb_kc_bundle([2; 32])
-            .with_designb_tiers([4; 32])
-            .with_designb_range_tiers([5; 32]);
+            .with_designb_macros([1; KEY_DIGEST_BYTES])
+            .with_designb_kc_bundle([2; KEY_DIGEST_BYTES])
+            .with_designb_tiers([4; KEY_DIGEST_BYTES])
+            .with_designb_range_tiers([5; KEY_DIGEST_BYTES]);
         let mut files = ReleaseFiles::default();
         for (i, d) in [(MACROS, 1), (BUNDLE, 2), (TIERS, 4), (RANGE_TIERS, 5)] {
-            files.0[i] = Some([d; 32]);
+            files.0[i] = Some([d; KEY_DIGEST_BYTES]);
         }
         files.held_to(&key).expect("the pinned files");
-        let (other, v3) = (Some([9; 32]), cfg!(feature = "designb-v3"));
+        let (other, v3) = (Some([9; KEY_DIGEST_BYTES]), cfg!(feature = "designb-v3"));
         for (i, given, refused) in [
             (MACROS, other, true),
             (MACROS, None, v3),
@@ -558,14 +559,14 @@ pub(crate) mod tests {
         }
         assert!(unchecked_without(None).unwrap().is_some());
 
-        let hex = |d: u8| format!("{d:02x}").repeat(32);
+        let hex = |d: u8| format!("{d:02x}").repeat(KEY_DIGEST_BYTES);
         let rule = |d: u8| format!("chain | design W: wraps | W list {}", hex(d)).into_bytes();
         files
             .list_is_named(b"design U")
             .expect("no W rule, no list");
-        files.0[W_LIST] = Some([6; 32]);
+        files.0[W_LIST] = Some([6; KEY_DIGEST_BYTES]);
         files.list_is_named(&rule(6)).expect("the named list");
-        for other in [Some([7; 32]), None] {
+        for other in [Some([7; KEY_DIGEST_BYTES]), None] {
             files.0[W_LIST] = other;
             let e = files.list_is_named(&rule(6)).unwrap_err();
             assert!(e.contains(FILES[W_LIST].1), "{e}");

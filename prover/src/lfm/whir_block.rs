@@ -7542,7 +7542,7 @@ fn commit_prepared(
     });
     match (key, digest, capture_inputs) {
         (KeyMode::Capture(entries), Some(digest), _) => {
-            entries.insert(*digest.as_bytes(), roots.clone());
+            entries.insert(digest, roots.clone());
         }
         (KeyMode::CaptureInputs(k), Some(digest), Some(by)) => {
             k.lock()
@@ -7563,8 +7563,8 @@ pub(super) fn stack_digest(
     config: &ChainConfig,
     shapes: &[(usize, usize)],
     columns: &[Mle<GoldilocksField>],
-) -> blake3::Hash {
-    let mut hash = Blake3Hasher(blake3::Hasher::new());
+) -> super::verifier_key::KeyDigest {
+    let mut hash = super::verifier_key::KeyHasher::new();
     hash.write(&[size_of::<usize>() as u8]);
     hash.write(&1u16.to_ne_bytes());
     config.hash(&mut hash);
@@ -7582,19 +7582,7 @@ pub(super) fn stack_digest(
             hash.write(bytes);
         }
     }
-    hash.0.finalize()
-}
-
-struct Blake3Hasher(blake3::Hasher);
-
-impl Hasher for Blake3Hasher {
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    fn finish(&self) -> u64 {
-        u64::from_le_bytes(*self.0.finalize().as_bytes().first_chunk::<8>().unwrap())
-    }
+    hash.finalize()
 }
 
 /// The digest of what a prepared stack's columns are a function of: the
@@ -7616,7 +7604,7 @@ pub(super) fn stack_inputs_digest<'p>(
     config: &ChainConfig,
     shapes: &[(usize, usize)],
     pages: impl IntoIterator<Item = Option<&'p crate::tables::page::PageConfig>>,
-) -> blake3::Hash {
+) -> super::verifier_key::KeyDigest {
     // ★ BUMP RULE. A key hit skips building the columns, so a key written by
     // an older build keeps returning that build's roots. Bump this word
     // whenever the prepared columns computed from given inputs change: the
@@ -7628,8 +7616,8 @@ pub(super) fn stack_inputs_digest<'p>(
     // (`slot_plan::page_group_order`). `the_prepared_columns_of_a_fixture_elf_are_pinned`
     // (verifier_key.rs) reds on any such change.
     const DOMAIN: &[u8] = b"lambda-vm/prepared-stack-inputs/v2\0";
-    let mut hash = blake3::Hasher::new();
-    let len = |hash: &mut blake3::Hasher, n: usize| {
+    let mut hash = super::verifier_key::KeyHasher::new();
+    let len = |hash: &mut super::verifier_key::KeyHasher, n: usize| {
         hash.update(&(n as u64).to_le_bytes());
     };
     hash.update(DOMAIN);
