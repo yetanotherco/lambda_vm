@@ -6,8 +6,11 @@ Lean 4 project that models the Lambda VM arithmetization in
 What it covers: the AIR tables, the LogUp buses (Clean "channels"), the
 semantic specification of each table, and some of the verifier's checks (see
 `LambdaVM/Verifier/`, which includes the sumcheck, the zerocheck and GKR in
-their plain form and in the batched forms the block verifier runs). What it
-does not cover: WHIR, Fiat-Shamir, the executor, GPU code.
+their plain form and in the batched forms the block verifier runs). Those
+checks are proven one at a time: no theorem yet composes them into a bound on
+the block verifier (`verify_block_whir`) accepting a false statement. What it
+does not cover: WHIR, Fiat-Shamir, the executor, GPU code, reads of a row's
+neighbour (shifted factors), and that composition.
 
 ## Layout
 
@@ -464,7 +467,8 @@ other four prove soundness and completeness:
   is the sum of `eq(ρ,·)·N` over the rows (`mle_leaves`), so a false leaf
   claim or a row that breaks a constraint passes with probability at most
   `(N + ((2k+1)T − 1) + N·(d+1))/|K|`, plus `m/|K|` for `β` in
-  `sound_witness`, which concludes `witness.Constraints` and true leaf claims.
+  `sound_witness`, which concludes `witness.Constraints` and true leaf claims
+outside that probability, under the cover hypothesis `hcover` (below).
   That is the check `Gkr.lean` took as a hypothesis ("the claim on the leaves
   is checked").
 - `Chunks.lean`: `GkrPack::Chunks`, the default (`GkrPack::PRODUCTION`). A
