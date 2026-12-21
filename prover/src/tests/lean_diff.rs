@@ -459,8 +459,8 @@ const EDGE: [u64; 8] = [
 // Tables
 // =============================================================================
 
-/// The bus IDs the Lean verifier proofs use (`Verifier.rustBusId`, exported to
-/// `formal/export/bus_ids.json`) are the discriminants of `BusId`.
+/// The bus ID the Lean side gives each channel name (`Verifier.rustBusId`, exported to
+/// `formal/export/bus_ids.json`) is the discriminant of `BusId`.
 #[test]
 fn lean_diff_bus_ids() {
     let json = load_export("bus_ids");
@@ -1434,11 +1434,7 @@ fn lean_diff_decode() {
 
     let json = load_export("decode");
     let samples = json["samples"].as_array().expect("samples");
-    assert!(
-        samples.len() >= 100,
-        "[DECODE] expected the full sample set, got {}",
-        samples.len()
-    );
+    assert_eq!(samples.len(), 106, "[DECODE] the full sample set");
     let as_u64s = |v: &Value| -> Vec<u64> {
         v.as_array()
             .expect("array")
@@ -1472,7 +1468,7 @@ fn lean_diff_decode() {
     let challenges = Challenges::random(&mut SplitMix64(seed_of("DECODE")));
 
     let entries = json["entries"].as_array().expect("entries");
-    assert!(entries.len() >= 3, "[DECODE] expected the entry samples");
+    assert_eq!(entries.len(), 3, "[DECODE] the entry samples");
     for (i, entry) in entries.iter().enumerate() {
         let v = as_u64s(&entry["entry"]);
         assert_eq!(
@@ -1533,7 +1529,6 @@ fn lean_diff_decode() {
 #[test]
 fn lean_diff_decode_program() {
     use crate::tables::decode::{cols, generate_decode_trace, instructions_from_elf};
-    use crate::tables::types::ShrunkDecode;
     use executor::elf::{Elf, Segment};
     use executor::vm::instruction::decoding::Instruction;
 
@@ -1576,7 +1571,7 @@ fn lean_diff_decode_program() {
     };
     let instructions = instructions_from_elf(&elf).expect("the words decode");
     assert!(
-        instructions.keys().all(|pc| pc % 4 == 0 && *pc != 1),
+        instructions.keys().all(|pc| pc % 4 == 0),
         "[DECODE] instruction pcs are word aligned"
     );
     assert!(
@@ -1630,7 +1625,9 @@ fn lean_diff_decode_program() {
                 }
             }
             let packed = c(cols::PACKED_DECODE);
-            if packed >= 1 << 58 || ShrunkDecode::unpack(packed).pack() != packed {
+            // Below `2 ^ 58` every bit belongs to a field, so the fields are a flag and a byte
+            // each: `DecodeCore.Fields.WellFormed`.
+            if packed >= 1 << 58 {
                 return Err(format!(
                     "row {i}: packed_decode {packed:#x} is not well formed"
                 ));
