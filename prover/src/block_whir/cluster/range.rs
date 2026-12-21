@@ -29,10 +29,6 @@ pub(in crate::block_whir) struct Job<'a> {
     late: Option<(super::cut::LateSide, LateCut)>,
     /// A worker's counts sent at its finish ([`EarlyCounts`]), or `None`.
     counts_at_finish: Option<EarlyCounts>,
-    /// Route 2 on the two-machine pair: the range packed its tables by slot class and labelled its
-    /// groups by class, owner and rank ([`crate::block_whir::slot_plan::OwnedLabeler`]). Always
-    /// off: the fixed pair that set it is gone; the base's packing still reads it.
-    route2_pair: bool,
 }
 
 /// A cut the count pass sets while the range runs. Every cut is at least
@@ -48,9 +44,6 @@ pub(in crate::block_whir) struct LateCut {
     deadline: Instant,
     /// Set by [`Self::cancel`].
     cancelled: AtomicBool,
-    /// Route 2 pair: the attempt's cut on the 12-window grid. Always off: the fixed pair that set
-    /// it is gone; the cut code still reads it.
-    grid: bool,
 }
 
 /// How often [`LateCut::follow`] looks for its own cancellation.
@@ -64,13 +57,7 @@ impl LateCut {
             changed: std::sync::Condvar::new(),
             deadline,
             cancelled: AtomicBool::new(false),
-            grid: false,
         }
-    }
-
-    /// Whether this attempt's cut lies on the 12-window grid.
-    pub fn grid(&self) -> bool {
-        self.grid
     }
 
     /// The attempt's deadline for this cut.
@@ -255,14 +242,7 @@ impl<'a> Job<'a> {
             output: Mutex::new(Vec::new()),
             late: None,
             counts_at_finish: None,
-            route2_pair: false,
         }
-    }
-
-    /// Route 2's pair owner of this range: `Some(0)` the prefix range, `Some(1)` the terminal;
-    /// `None` off the pair's route-2 packing.
-    pub(in crate::block_whir) fn route2_pair_owner(&self) -> Option<usize> {
-        self.route2_pair.then(|| usize::from(self.terminal()))
     }
 
     /// The first range, its end set later by the count pass ([`LateCut`]).
@@ -758,9 +738,6 @@ pub(in crate::block_whir) struct Built<'a> {
     pub laid: Laid,
     pub groups: Vec<CommitAssignment<'a>>,
     pub committed: Owned<'a>,
-    /// Route 2 pair: each of this range's groups' class label (by local index), as its packer set
-    /// them ([`Job::route2_pair_owner`]); `None` off the pair's route-2 packing.
-    pub pair_labels: Option<Vec<Option<usize>>>,
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]

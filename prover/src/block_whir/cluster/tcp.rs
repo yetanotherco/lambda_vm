@@ -5018,21 +5018,10 @@ fn prove_ranges_with(
         let (global_tx, global_rx) = mpsc::sync_channel(1);
         // The coordinator's labelled finish groups can start committing
         // before the other ranges' descriptions and counts have arrived.
-        let labels = match &terminal.pair_labels {
-            // Route 2 pair: the packer's class labels (class, owner 1, rank).
-            Some(pair) => (0..terminal.groups.len())
-                .map(|k| {
-                    pair.get(k).copied().flatten().ok_or_else(|| {
-                        fail("route 2 pair: a terminal group without its class label")
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(stop)?,
-            None => (0..terminal.groups.len())
-                .map(|k| job.owner_label(k))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(stop)?,
-        };
+        let labels = (0..terminal.groups.len())
+            .map(|k| job.owner_label(k))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(stop)?;
         let (chain, globals) = own_chain(&mut terminal, &labels, streamed).map_err(stop)?;
         clock.mark("own-commits-spawned");
         let config = &config;
@@ -5191,25 +5180,6 @@ fn prove_ranges_with(
         .map(|proof| (RangeOutcome::Levels(Box::new(proof)), cycles))
         .map_err(stop)
     })
-}
-
-/// Route 2 pair: each of an owner's groups' place in the plan, which is sorted by label: the
-/// owner's `owned` plan positions (ascending) taken in its labels' rank order.
-fn places_by_label(labels: &[usize], owned: &[usize]) -> Result<Vec<usize>, Error> {
-    if labels.len() != owned.len() {
-        return Err(fail(
-            "route 2 pair: the plan's groups of a range disagree with its labels",
-        ));
-    }
-    let mut sorted = labels.to_vec();
-    sorted.sort_unstable();
-    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(fail("route 2 pair: two groups of a range share a label"));
-    }
-    Ok(labels
-        .iter()
-        .map(|label| owned[sorted.binary_search(label).expect("a label of the list")])
-        .collect())
 }
 
 fn group_count(bytes: &[u8], max: usize) -> WireResult<usize> {
@@ -5429,16 +5399,7 @@ fn owner_receipts<'a>(
     if fault_is("slow-final-commits") {
         std::thread::sleep(Duration::from_millis(500));
     }
-    // Route 2 pair: the packer's class labels, as the build committed the streamed groups.
-    let pair_labels = built.pair_labels.clone();
-    let label = |k: usize| match &pair_labels {
-        Some(labels) => labels
-            .get(k)
-            .copied()
-            .flatten()
-            .ok_or_else(|| fail("route 2 pair: a range group without its class label")),
-        None => job.owner_label(k),
-    };
+    let label = |k: usize| job.owner_label(k);
     let mut owned = std::mem::take(&mut built.committed);
     if owned.len() != meta.streamed
         || owned
@@ -5546,8 +5507,6 @@ fn serve_assigned(
     // Set when this thread fails while Assign is still awaited beside it.
     let abandon = AtomicBool::new(false);
     let owner_leaf = job.owner_leaf().map_err(|e| e.to_string());
-    // Route 2 pair: the plan is in label order, each group placed by its label.
-    let pair_labels = built.pair_labels.clone();
     // Assign read and checked against this range; what the rest needs.
     let take_assign = |assign: &mpsc::Receiver<WireResult<AlignedVec>>| {
         clock.mark("wait-assign");
@@ -5571,20 +5530,6 @@ fn serve_assigned(
             .enumerate()
             .filter_map(|(group, &owner)| (owner == worker.id).then_some(group))
             .collect();
-        let indices = match &pair_labels {
-            // The range's groups only: a worker's global groups went to its counts.
-            Some(labels) => {
-                let labels = labels
-                    .iter()
-                    .take(meta.groups.len())
-                    .map(|label| {
-                        label.ok_or_else(|| fail("route 2 pair: a group without its label"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                places_by_label(&labels, &indices)?
-            }
-            None => indices,
-        };
         if indices.len() != meta.groups.len()
             || !indices.iter().zip(&meta.groups).all(|(&index, group)| {
                 let assigned = &plan.groups[index];
@@ -5600,8 +5545,8 @@ fn serve_assigned(
             return Err(fail("index base assignment disagrees with range receipt"));
         }
         // Every receipt sent by its owner: the plan's map numbers this worker
-        // as its labels did (a pair's plan has no map).
-        if !indices.is_empty() && pair_labels.is_none() {
+        // as its labels did.
+        if !indices.is_empty() {
             let (_, leaves) = LeafMap::from_owners(&plan.owners, worker.machines).map_err(fail)?;
             if leaves.iter().position(|&id| id == worker.id)
                 != Some(owner_leaf.clone().map_err(fail)?)

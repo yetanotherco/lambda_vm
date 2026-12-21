@@ -178,31 +178,24 @@ pub struct LfmRecords {
 impl LfmRecords {
     /// Reserve each chip's exact witness length from `ColumnGroup::real_rows`. Each instruction of
     /// that chip contributes one record.
-    fn with_capacity(groups: &LfmColumnGroups, pinned: bool) -> Self {
-        fn records<T>(rows: usize, pinned: bool) -> Vec<T> {
-            let bytes = rows.saturating_mul(size_of::<T>());
-            // The prelocked pool carves extents within 1 GiB pieces. Leave
-            // room for allocator rounding and use the heap for larger tables.
-            if pinned && bytes <= 512 << 20 {
-                multilinear::pinned::with_pinned_logs(bytes, || Vec::with_capacity(rows))
-            } else {
-                Vec::with_capacity(rows)
-            }
+    fn with_capacity(groups: &LfmColumnGroups) -> Self {
+        fn records<T>(rows: usize) -> Vec<T> {
+            Vec::with_capacity(rows)
         }
         LfmRecords {
             num_consts: 0,
-            balu: records(groups.balu.real_rows, pinned),
-            xalu: records(groups.xalu.real_rows, pinned),
-            select: records(groups.select.real_rows, pinned),
-            bitdec: records(groups.bitdec.real_rows, pinned),
-            lanes: records(groups.lanes.real_rows, pinned),
-            hint: records(groups.hint.real_rows, pinned),
-            public: records(groups.public.real_rows, pinned),
-            b3l: records(groups.b3l.real_rows, pinned),
-            mux: records(groups.mux.real_rows, pinned),
-            cap: records(groups.cap.real_rows, pinned),
-            cap_read: records(groups.cap_read.real_rows, pinned),
-            b2l: records(groups.b2l.real_rows, pinned),
+            balu: records(groups.balu.real_rows),
+            xalu: records(groups.xalu.real_rows),
+            select: records(groups.select.real_rows),
+            bitdec: records(groups.bitdec.real_rows),
+            lanes: records(groups.lanes.real_rows),
+            hint: records(groups.hint.real_rows),
+            public: records(groups.public.real_rows),
+            b3l: records(groups.b3l.real_rows),
+            mux: records(groups.mux.real_rows),
+            cap: records(groups.cap.real_rows),
+            cap_read: records(groups.cap_read.real_rows),
+            b2l: records(groups.b2l.real_rows),
             paged_rows: false,
             bitdec_page: None,
         }
@@ -1109,7 +1102,7 @@ fn execute_inner(
         pieces: Vec::new(),
         caps: Vec::new(),
     };
-    let mut records = LfmRecords::with_capacity(&program.groups, false);
+    let mut records = LfmRecords::with_capacity(&program.groups);
     let mut public_words = Vec::with_capacity(program.groups.public.real_rows);
     split.setup = t.elapsed().as_secs_f64();
     split.record_bytes = LfmRecords::bytes(&program.groups);
@@ -1400,7 +1393,6 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             None,
             false,
             false,
-            false,
         )
     }
 
@@ -1476,17 +1468,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         setup_fast: bool,
         in_order: bool,
         beside: Option<PiecedSetup>,
-        pinned_records: bool,
     ) -> Result<Self, LfmExecError> {
         Self::pieced_with(
-            program,
-            pieces,
-            lean_tap,
-            bucketed,
-            setup_fast,
-            in_order,
-            beside,
-            pinned_records,
+            program, pieces, lean_tap, bucketed, setup_fast, in_order, beside,
         )
     }
 
@@ -1499,7 +1483,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         pieces: Vec<ArenaPiece>,
         lean_tap: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, false, false, false, None, false)
+        Self::pieced_with(program, pieces, lean_tap, false, false, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1511,7 +1495,6 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         setup_fast: bool,
         in_order: bool,
         beside: Option<PiecedSetup>,
-        pinned_records: bool,
     ) -> Result<Self, LfmExecError> {
         let schema = &program.arena_schema.lens;
         let mut sorted = pieces.clone();
@@ -1616,7 +1599,6 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             in_order_buckets,
             setup_fast,
             in_order,
-            pinned_records,
         )?;
         streamed.split.need_pass = need_pass;
         streamed.m.pieces = by_arena
@@ -1760,7 +1742,6 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         in_order_buckets: Option<Arc<WaveBuckets>>,
         cached_buckets: bool,
         in_order: bool,
-        pinned_records: bool,
     ) -> Result<Self, LfmExecError> {
         let schema = &program.arena_schema.lens;
         let t = Instant::now();
@@ -1801,7 +1782,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             pieces: Vec::new(),
             caps: Vec::new(),
         };
-        let records = LfmRecords::with_capacity(&program.groups, pinned_records);
+        let records = LfmRecords::with_capacity(&program.groups);
         let public_words = Vec::with_capacity(program.groups.public.real_rows);
         split.setup = t.elapsed().as_secs_f64();
         split.record_bytes = LfmRecords::bytes(&program.groups);

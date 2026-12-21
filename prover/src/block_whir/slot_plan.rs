@@ -727,6 +727,7 @@ impl SlotStream {
 
     /// The pair's prefix range: hold KECCAK_RND finish tables until a finish group with another kind
     /// can take them (see `hold_keccak`).
+    #[cfg(test)]
     pub(crate) fn holding_keccak(mut self) -> Self {
         self.hold_keccak = true;
         self
@@ -1140,12 +1141,15 @@ pub(crate) fn owned_class_label(class: char, owner: usize, rank: usize) -> Optio
 
 /// Labels a pair owner's groups one after another, by class and owner ([`owned_class_label`]); a group no
 /// class admits is refused (a pair statement has none: its rank would alias the other owner's).
+/// Tests only: the pair's packer is gone; the verifier's [`split_labels`] is held to it.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct OwnedLabeler {
     owner: usize,
     ranks: [usize; CLASS_ORDER.len()],
 }
 
+#[cfg(test)]
 impl OwnedLabeler {
     pub(crate) fn new(owner: usize) -> Self {
         Self {

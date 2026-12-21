@@ -7301,9 +7301,6 @@ pub(crate) fn prove_levels_with_base<T>(
                     true,
                     waves_in_order_on,
                     setup,
-                    // Pinned level-1 records: only the removed fixed pair's committed final
-                    // took them.
-                    false,
                 )
             })
             .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
