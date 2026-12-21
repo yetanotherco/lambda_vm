@@ -2043,6 +2043,11 @@ mod w_grind_tests {
             ProofCompression::Four.code(),
         );
         for version in [0xa2, 0xa3] {
+            // Design W's numbers mean nothing to the 160-bit suite, which has no design W.
+            if !W_SUITE {
+                assert!(before_w_grind_refusal(version, c3).is_none());
+                continue;
+            }
             assert!(before_w_grind_refusal(version, c3).unwrap().contains(why));
             assert!(earlier_format_refusal(version).unwrap().contains(why));
         }
