@@ -5,7 +5,9 @@
 //! reduction), one without — argued in one bin and in several, the leg run
 //! over the proof values, and its verdict compared with the host's
 //! `verify_argue`, under the BLAKE3 transcript. The closed form is gated on
-//! the BLAKE3 compressions against `batched_argue_cost`.
+//! the BLAKE3 compressions against `batched_argue_cost`. Under BLAKE2b-320 the
+//! module builds for its port tests (the hints and the ladders read no hash);
+//! the tests that run the leg on the BLAKE3 host's draws are ignored there.
 #![allow(
     clippy::type_complexity,
     reason = "route-2 PoC: tuple shapes kept as written"
@@ -633,6 +635,10 @@ fn table_outputs(run: &RunView<'_>) -> Vec<(FEE, FEE)> {
 /// one bin and with every table alone: the bus outputs, and every table's
 /// column point and values.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn the_batched_leg_computes_what_the_host_computes() {
     for cap in [27u8, 0] {
         with_run(
@@ -672,6 +678,10 @@ fn bump(value: &mut FEE) {
 /// argue executes, the host rejects each forgery, and the machine cannot
 /// execute it.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn the_batched_leg_refuses_what_the_host_rejects() {
     type Site = (&'static str, fn(&mut BatchedArgue<E>));
     let sites: Vec<Site> = vec![
@@ -815,6 +825,10 @@ fn packed_cuts(cap: u8) -> Vec<(usize, usize)> {
 /// each table's output its chunks' fractions added — in one bin and with
 /// every table alone.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn the_packed_leg_computes_what_the_host_computes() {
     for cap in [27u8, 0] {
         assert_eq!(
@@ -851,6 +865,10 @@ fn the_packed_leg_computes_what_the_host_computes() {
 /// table's chunk output (either side), a chunk's halves at a mid step, two
 /// chunks' outputs swapped, and a ladder round.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn the_packed_leg_refuses_what_the_host_rejects() {
     // FAN(5) is table 1, its trees 1–3; FAN(9) is table 3, its trees 5–9.
     type Site = (&'static str, fn(&mut BatchedArgue<E>));
@@ -996,6 +1014,10 @@ fn blake3_compressions(program: &LfmProgram) -> usize {
 /// times the rows the form names (printed below). Nothing plans from them
 /// under BLAKE3.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn the_leg_is_its_closed_form_under_blake3() {
     use super::edsl::WrapHash;
     for (name, fixture) in [
@@ -1072,6 +1094,10 @@ fn schedules(run: &RunView<'_>) -> Vec<Vec<multilinear::gkr_lockstep::LadderStep
 /// and over bins that close on a two-layer step (even tallest tree), an all one-layer step (odd)
 /// and a mixed one.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn the_two_layer_leg_is_the_host() {
     use multilinear::gkr_lockstep::Relation;
     let mut closes = std::collections::HashMap::<(GkrLadder, &str), usize>::new();
@@ -1382,6 +1408,10 @@ fn round_sites(bin: usize, step: usize, degree: usize, what: &str) -> Vec<(Strin
 /// alone (heights `[5]`): each value of its final step's one half, where the
 /// step is one layer for every tree (degree 3), and of that step's first round.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn the_two_layer_leg_refuses_what_the_host_rejects() {
     use multilinear::gkr_lockstep::Relation;
     for cap in [27u8, 0] {
@@ -1553,6 +1583,10 @@ fn the_two_layer_leg_refuses_a_forgery_only_the_residual_catches() {
 /// true claim on and execute it; the leg draws `c₂` on its own, and the next
 /// step refuses it — in the machine and on the host.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn the_two_layer_leg_refuses_the_diagonal_forgery() {
     let step_zero = |run: &RunView<'_>| -> Vec<FEE> {
         run.argue.gkr[0].layers[0]
@@ -1615,6 +1649,10 @@ fn the_two_layer_leg_refuses_the_diagonal_forgery() {
 /// Every ladder and draw rule, plain and packed, one bin and every table
 /// alone.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn the_leg_draws_the_hosts_stream_on_both_ladders() {
     for ladder in [GkrLadder::Single, GkrLadder::Double, GkrLadder::DoubleC2] {
         for (name, fixture) in [
@@ -1750,6 +1788,10 @@ fn bounded<R>(dead: usize, f: impl FnOnce() -> R) -> R {
 /// the ladder), both caps, mixed and closing one-layer steps among the slots — with 0, 1 and 3
 /// dead slots; the bounded program is larger than the straight one.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn route2_bounded_ladder_steps_are_the_host() {
     for (name, fixture) in [
         ("plain", Fixture::new as fn() -> Fixture),
@@ -1856,6 +1898,10 @@ thread_local! {
 /// model's (`batched_argue_cost_capped`) exactly, dead slots included — plain and packed, caps 27
 /// and 0, capacity the fixture's most two-layer steps and two past it.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn route2_bounded_ladder_compressions_are_the_cost_models() {
     use super::edsl::WrapHash;
     use super::whir_batch::batched_argue_cost_capped;
@@ -1914,6 +1960,10 @@ fn route2_bounded_ladder_compressions_are_the_cost_models() {
 /// with every table alone. A nonzero word in the dead bin's wires has no execution (the packer's
 /// canonical zeros are what level 1 accepts).
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn a_routed_group_walk_is_the_host() {
     use super::route2_routing::{
         RouteCaps, emit_route_cells, emit_routed_group_g, hint_routed_wires, push_routed_words,
@@ -2251,6 +2301,10 @@ fn a_term_at_a_data_height_is_the_legs_term() {
 /// and with every table alone, with spare (absent) members. A changed constraint round value has
 /// no execution.
 #[test]
+#[cfg_attr(
+    feature = "blake2b-320",
+    ignore = "executes the leg on a BLAKE3 host transcript's draws (BLAKE2b-320's leg draws its own)"
+)]
 fn a_routed_group_phase_c_at_data_shape_is_the_host() {
     use super::route2_phase_c::{
         ClaimedMutation, RebuiltMutation, RoundsMutation, SplitMutation, emit_claim_split,

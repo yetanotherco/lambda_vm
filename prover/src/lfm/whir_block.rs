@@ -16601,7 +16601,8 @@ mod kc_port_tests {
                     .with_wrap_hash(super::super::edsl::WrapHash::Blake3)
                     .with_uniform_literals(uniform);
                 let v: Vec<Ext> = (0..6).map(|i| b.ext_lit(&fee(10 + i))).collect();
-                let roots: Vec<Cell> = (0..4)
+                // Two roots, a node's words each (three under BLAKE2b-320).
+                let roots: Vec<Cell> = (0..2 * super::super::edsl::NODE_WORDS as u64)
                     .map(|i| b.felt_lit(FE::from(90 + i)).as_cell())
                     .collect();
                 let _ = if legacy {

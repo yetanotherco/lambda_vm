@@ -1699,10 +1699,15 @@ mod kc_port_tests {
                             weight: b.ext_lit(&fee(300 + column as u64)),
                         })
                         .collect();
-                    let _ = if legacy {
+                    // The older emitter: the tree form, and under BLAKE2b-320 the production
+                    // per-bit form ([`emit_weight_per_bit`]); the body takes its plan's form.
+                    let _ = if legacy && cfg!(feature = "blake2b-320") {
+                        emit_weight_at(&mut b, &layout, poly, &claims, &at)
+                    } else if legacy {
                         legacy_emit_weight_at(&mut b, &layout, poly, &claims, &at)
                     } else {
-                        emit_weight_at(&mut b, &layout, poly, &claims, &at)
+                        let plan = weight_plan(&layout, poly, |column| claims[column].point);
+                        kc_body::stacked::emit_weight_at(&mut b, plan.as_ref(), &claims, &at)
                     };
                     census_hook::ON.with(|o| o.set(false));
                     let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));

@@ -228,6 +228,9 @@ mod preprocessed_tests;
 mod program_fast_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod public_tree_tests;
+#[cfg(test)]
+#[path = "whir_b3_tests/round_form_cases.rs"]
+pub(crate) mod round_form_cases;
 #[cfg(all(test, feature = "parallel"))]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod round_form_level_tests;
@@ -246,7 +249,6 @@ pub(crate) mod whir_air_tests;
 #[cfg(test)]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod whir_b3_tests;
-#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 #[cfg(test)]
 mod whir_batch_tests;
 #[cfg(all(test, feature = "parallel"))]
@@ -263,6 +265,8 @@ mod whir_bus_tests;
 mod whir_chain_tests;
 #[cfg(test)]
 mod whir_fold_tests;
+#[cfg(all(test, feature = "parallel"))]
+mod whir_stacked_kc_tests;
 
 #[cfg(test)]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
