@@ -580,11 +580,12 @@ mod tests {
             feature = "blake2b-320",
             feature = "canon-tiers"
         )) {
-            if cfg!(feature = "tier-key") {
-                (49, &[(14, tiers), (15, before_wm), (48, change_u)])
-            } else {
-                (48, &[(14, tiers), (15, before_wm), (49, change_u)])
-            }
+            let other = "160-bit file of another design B build";
+            let own = crate::lfm::last_level::LAST_FILE_VERSION_COMPRESSION;
+            let all: &[(u8, &str)] = &[(48, other), (49, other), (50, other), (51, other), (52, other)];
+            let mut v = vec![(14, tiers), (15, before_wm)];
+            v.extend(all.iter().copied().filter(|(n, _)| *n != own));
+            (own, v.leak())
         } else if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             let glue = "before the K / C groups' closed items";
@@ -632,11 +633,11 @@ mod tests {
             feature = "blake2b-320",
             feature = "canon-tiers"
         )) {
-            if cfg!(feature = "tier-key") {
-                (0xb1, &[(0x88, tiers), (0x89, before_wm), (0xb0, change_u)])
-            } else {
-                (0xb0, &[(0x88, tiers), (0x89, before_wm), (0xb1, change_u)])
-            }
+            let other = "160-bit file of another design B build";
+            let own = crate::lfm::last_level::CLUSTER_COMPRESSION_FILE_VERSION;
+            let mut v = vec![(0x88, tiers), (0x89, before_wm)];
+            v.extend((0xb0..=0xb4).filter(|&n| n != own).map(|n| (n, other)));
+            (own, v.leak())
         } else if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             (

@@ -1351,21 +1351,9 @@ fn cover_in(
         )
     })?;
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
     let stated = ct::Stated {
         lfm: entry.l1.lfm_chunks.iter().map(|c| u(c)).collect(),
-        b3l: super::b3l_tables::B3lShape {
-            rounds: u(&entry.l1.b3l[0]),
-            heads: u(&entry.l1.b3l[1]),
-            muxes: u(&entry.l1.b3l[2]),
-            caps: u(&entry.l1.b3l[3]),
-            cap_reads: u(&entry.l1.b3l[4]),
-            ..Default::default()
-        },
+        b3l: stated_b3l(&entry.l1.b3l),
     };
     eprintln!(
         "DESIGNB TIER PAD {what}: tier rows {} not in the file; padded to an entry of {} rows \
@@ -5304,7 +5292,7 @@ pub(crate) fn tier_closing_artifacts(
     let levers = levers_bound(last_level, ChainKind::TierClosing, index, false);
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
     // A build without the BLAKE2b tables cannot state them: refused, never dropped.
-    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+    #[cfg(not(feature = "blake2b-320"))]
     if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
         return Err("a tier entry states BLAKE2b tables: refused".into());
     }
@@ -5322,7 +5310,7 @@ pub(crate) fn tier_closing_artifacts(
 /// ★ A build without the BLAKE2b tables refuses a tier that states them (`B2L_ROUND`, `B2L_HEAD`),
 /// never drops them: a 128-bit verifier would otherwise build a closing level without the tables
 /// the prover committed. (Under a BLAKE2b hash they are read, [`stated_b3l`].)
-#[cfg(all(test, not(any(feature = "blake2b-256", feature = "blake2b-320"))))]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod blake2b_tier_tests {
     #[test]
     fn a_blake3_build_refuses_a_tier_stating_blake2b_tables() {
@@ -5342,23 +5330,21 @@ mod blake2b_tier_tests {
 
 /// The lean tables' shape a tier states (`LastShape::b3l`: BLAKE3's rounds, heads, muxes, caps
 /// and cap reads, then under a BLAKE2b hash `B2L_ROUND` and `B2L_HEAD`, as
-/// [`super::designb_tier::level1_tier`] writes them).
-fn stated_b3l(b: &[Vec<u32>; 7]) -> super::b3l_tables::B3lShape {
+/// [`super::designb_tier::level1_tier`] writes them). The one reader of a stated shape: the closing
+/// and last levels, level 1's padding to a covering entry, the base level and the release rebuild.
+pub(crate) fn stated_b3l(b: &[Vec<u32>; 7]) -> super::b3l_tables::B3lShape {
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-    // The BLAKE2b suites' shape has two more fields.
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
+    // The 160-bit suite reads its B2L fields; `blake2b-256` keeps them empty, as before.
+    #[allow(clippy::needless_update)]
     super::b3l_tables::B3lShape {
         rounds: u(&b[0]),
         heads: u(&b[1]),
         muxes: u(&b[2]),
         caps: u(&b[3]),
         cap_reads: u(&b[4]),
-        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        #[cfg(feature = "blake2b-320")]
         b2l_rounds: u(&b[5]),
-        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        #[cfg(feature = "blake2b-320")]
         b2l_heads: u(&b[6]),
         ..Default::default()
     }
@@ -5382,7 +5368,7 @@ pub(crate) fn tier_last_artifacts(
     }
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
     // A build without the BLAKE2b tables cannot state them: refused, never dropped.
-    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+    #[cfg(not(feature = "blake2b-320"))]
     if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
         return Err("a tier entry states BLAKE2b tables: refused".into());
     }
@@ -6071,7 +6057,7 @@ pub(crate) fn stated_level(
     use super::compiler::chip;
     use super::wlfm::canon_tiers::{self as ct, Mode};
     // A build without the BLAKE2b tables cannot state them: refused, never dropped.
-    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+    #[cfg(not(feature = "blake2b-320"))]
     if !l1.b3l[5].is_empty() || !l1.b3l[6].is_empty() {
         return Err("a base level's tier states BLAKE2b tables: refused".into());
     }
@@ -6189,19 +6175,7 @@ pub(crate) fn holds_old_last(
     }
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
     let s = &old.last;
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
-    let b3l = super::b3l_tables::B3lShape {
-        rounds: u(&s.b3l[0]),
-        heads: u(&s.b3l[1]),
-        muxes: u(&s.b3l[2]),
-        caps: u(&s.b3l[3]),
-        cap_reads: u(&s.b3l[4]),
-        ..Default::default()
-    };
+    let b3l = stated_b3l(&s.b3l);
     let lfm = s.lfm_chunks.iter().map(|c| u(c)).collect();
     let mode = Mode::Stated(ct::register_stated(ct::Stated { lfm, b3l }));
     // Built as the level known to be the last. The chain takes its stop decision before the last

@@ -93,7 +93,7 @@ pub const SEC160_C3_WRAP_POLYS: usize = 3;
 /// ([`multilinear::query_count::num_queries`]), so a round opens fewer positions and the published
 /// file is about 17 KB smaller. A constant of the build: no file and no environment word names it.
 /// `None` in every other build, whose compression 3 is unchanged, in the experimental build whose
-/// last level the host evaluates, and in every BLAKE2b build ([`W_SUITE`]: design W is not ported
+/// last level the host evaluates, and in the 160-bit build ([`W_SUITE`]: design W is not ported
 /// to the 160-bit suite, whose compression 3 and 2 keep their own rules, [`SEC160_WIDE_C3`]).
 pub(crate) const W_LAST_GRIND: Option<u8> =
     if super::designb_tier::TIER_KEY && !super::designb_tier::TIER_LAST_EVALUATED && W_SUITE {
@@ -103,8 +103,9 @@ pub(crate) const W_LAST_GRIND: Option<u8> =
     };
 
 /// Whether design W's rules (its last level's own query grind [`W_LAST_GRIND`] and the refusals of
-/// the format before it) are this build's: the 128-bit BLAKE3 suite alone.
-pub(crate) const W_SUITE: bool = !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"));
+/// the format before it) are this build's: every build but the 160-bit suite (`blake2b-320`), which
+/// has no design W. `blake2b-256` keeps them, as before.
+pub(crate) const W_SUITE: bool = !cfg!(feature = "blake2b-320");
 
 /// The polynomials [`ProofCompression::FiveWide`]'s last level may stack: one group of at most
 /// three 2^27 polynomials at blowup 8.
@@ -728,7 +729,7 @@ pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 /// is a rule of the version, so each build refuses the other's file by name
 /// ([`earlier_format_refusal`]).
 pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::levels::SEC160_WITNESS_MULT {
-    LAST_FILE_VERSIONS_SEC160[super::designb_tier::TIER_KEY as usize]
+    LAST_FILE_VERSIONS_SEC160[SEC160_AT]
 } else if super::designb_tier::TIER_LAST_EVALUATED {
     LAST_FILE_VERSIONS_TIER_EVAL[DESIGNB_V3 as usize]
 } else if super::designb_tier::TIER_KEY {
@@ -750,10 +751,29 @@ pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::levels::SEC160_WITNESS_M
 /// ([`SEC160_BEFORE_WM`]).
 pub const LAST_FILE_VERSION_SEC160_WM: u8 = 48;
 
-/// Design B's 160-bit one-card versions without and with change U (feature `tier-key`: levels 2 on
-/// closing levels from the release's tier file): 48 and 49; each build refuses the other's by name
-/// ([`earlier_format_refusal`]). Range files: 0xb0 and 0xb1 (two cards are not ported under change U).
-pub const LAST_FILE_VERSIONS_SEC160: [u8; 2] = [LAST_FILE_VERSION_SEC160_WM, 49];
+/// Design B's 160-bit one-card versions: without change U (48), with change U (feature `tier-key`:
+/// levels 2 on closing levels from the release's tier file) in page order version 2 (49) and in
+/// layout v3 (50, feature `designb-v3`), and the same two with the last level evaluated on the
+/// host (51, 52, feature `tier-eval`); each build refuses the others' by name
+/// ([`earlier_format_refusal`]). Range files: 0xb0 to 0xb4 (two cards are not ported under
+/// change U).
+pub const LAST_FILE_VERSIONS_SEC160: [u8; 5] = [LAST_FILE_VERSION_SEC160_WM, 49, 50, 51, 52];
+
+/// This build's place in [`LAST_FILE_VERSIONS_SEC160`].
+const SEC160_AT: usize = if super::designb_tier::TIER_KEY {
+    1 + DESIGNB_V3 as usize + 2 * super::designb_tier::TIER_LAST_EVALUATED as usize
+} else {
+    0
+};
+
+/// What each of [`LAST_FILE_VERSIONS_SEC160`] holds, for a refusal.
+const SEC160_FORMATS: [&str; 5] = [
+    "without design B change U",
+    "under design B change U, level 1 in page order version 2",
+    "under design B change U, level 1 in layout v3",
+    "under design B change U, last level evaluated, level 1 in page order version 2",
+    "under design B change U, last level evaluated, level 1 in layout v3",
+];
 
 /// The versions design B's 160-bit build wrote while its send counts were program text: one card (15)
 /// and the range file (0x89). Refused by name in that build alone ([`earlier_format_refusal`]); the
@@ -1095,7 +1115,7 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// 0x89 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
 pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
     | if super::levels::SEC160_WITNESS_MULT {
-        LAST_FILE_VERSIONS_SEC160[super::designb_tier::TIER_KEY as usize]
+        LAST_FILE_VERSIONS_SEC160[SEC160_AT]
     } else if super::designb_tier::TIER_LAST_EVALUATED {
         LAST_FILE_VERSIONS_TIER_EVAL[DESIGNB_V3 as usize]
     } else if DESIGNB_V3 {
@@ -1247,18 +1267,16 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
              that made it"
         ));
     }
-    let other_u = LAST_FILE_VERSIONS_SEC160[!super::designb_tier::TIER_KEY as usize];
     if super::levels::SEC160_WITNESS_MULT
-        && (version == other_u || version == CLUSTER_FILE_VERSIONS | other_u)
+        && let Some(at) = LAST_FILE_VERSIONS_SEC160
+            .iter()
+            .position(|&v| v == version & !CLUSTER_FILE_VERSIONS)
+        && at != SEC160_AT
     {
-        let (made, this) = if super::designb_tier::TIER_KEY {
-            ("without", "with")
-        } else {
-            ("with", "without")
-        };
         return Some(format!(
-            "block proof version {version:#x}: a 160-bit file made {made} design B change U (levels \
-             2 on by tier key); this verifier is built {this} it"
+            "block proof version {version:#x}: a 160-bit file of another design B build ({}); \
+             this verifier reads files {}",
+            SEC160_FORMATS[at], SEC160_FORMATS[SEC160_AT]
         ));
     }
     if LAST_FILE_VERSIONS_BEFORE_STEP_PIECES.contains(&version)

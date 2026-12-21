@@ -740,6 +740,12 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
             shape.muxes = st.b3l.muxes.clone();
             shape.caps = st.b3l.caps.clone();
             shape.cap_reads = st.b3l.cap_reads.clone();
+            // The 160-bit suite's stated B2L chunks too (`levels::stated_b3l` reads them).
+            #[cfg(feature = "blake2b-320")]
+            {
+                shape.b2l_rounds = st.b3l.b2l_rounds.clone();
+                shape.b2l_heads = st.b3l.b2l_heads.clone();
+            }
             return;
         }
     };
