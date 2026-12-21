@@ -734,7 +734,7 @@ impl VerifierKey {
 
 /// Where the inputs index of a key with no pin starts in [`VerifierKey::to_bytes`]: after the
 /// magic, version 8's suite and width bytes, the format and ELF digests and version 8's flags byte.
-#[cfg(test)]
+#[cfg(all(test, any(feature = "test-security", feature = "blake2b-320")))]
 fn unpinned_index_at() -> usize {
     if THIS_SUITE == SUITE_128 {
         MAGIC.len() + 2 * KEY_DIGEST_BYTES
