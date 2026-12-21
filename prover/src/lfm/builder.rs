@@ -2097,6 +2097,26 @@ pub(crate) mod census_hook {
         /// Whether a timed census runs ([`start`] to [`stop`], any thread).
         pub(crate) static ON: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
+        pub(crate) fn start() {
+            ON.store(true, std::sync::atomic::Ordering::Relaxed);
+            ST.with(|s| {
+                *s.borrow_mut() = St {
+                    on: true,
+                    cyc: vec![0; LABELS.len()],
+                    calls: vec![0; LABELS.len()],
+                    runs: vec![0; LABELS.len()],
+                    ..St::default()
+                }
+            });
+        }
+        /// (cycles, calls, calls with hint runs as one) per label; stops.
+        pub(crate) fn stop() -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+            ON.store(false, std::sync::atomic::Ordering::Relaxed);
+            ST.with(|s| {
+                let s = std::mem::take(&mut *s.borrow_mut());
+                (s.cyc, s.calls, s.runs)
+            })
+        }
         #[inline(always)]
         pub(crate) fn mark(label: &'static str, enter: bool) {
             ST.with(|s| {
@@ -3066,6 +3086,9 @@ pub(crate) mod census_hook {
                     }
                 }
             });
+        }
+        pub(crate) fn take() -> State {
+            STATE.with(|s| std::mem::take(&mut *s.borrow_mut()))
         }
     }
 }
