@@ -527,8 +527,8 @@ fn main() {
             }
         }
         Some("tiertamper") => {
-            // `lean_plan tiertamper <verifier key> <elf> <proof> <tiers in> <mode> <out>`: the refusal
-            // tests' tier files (compression 4).
+            // `lean_plan tiertamper <verifier key> <elf> <proof> <tiers in> <mode> <out> [compression]`:
+            // the refusal tests' tier files (compression 4 unless given).
             let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
                 .expect("a verifier key");
@@ -536,7 +536,8 @@ fn main() {
             let bytes = std::fs::read(&args[4]).expect("the proof reads");
             let st = lean_plan::statement_of_published(&bytes).expect("a statement");
             let file = std::fs::read(&args[5]).expect("the tier file reads");
-            let out = lean_plan::tier_tamper(&elf, st.view(), &vk, &file, &args[6], 4)
+            let code: u8 = args.get(8).map_or(4, |c| c.parse().expect("a compression code"));
+            let out = lean_plan::tier_tamper(&elf, st.view(), &vk, &file, &args[6], code)
                 .expect("the tampered file");
             std::fs::write(&args[7], &out).expect("writes");
             println!("TIERTAMPER {} -> {} bytes", args[6], out.len());
