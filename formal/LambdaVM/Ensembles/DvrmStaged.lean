@@ -117,6 +117,65 @@ templates, the eight halves of its result, and the four `IS_B20` carries. -/
     dvrmComponent.circuit.channelsWithRequirements =
       [DVRM.AluC, DVRM.IsHalfC, DVRM.ZeroC] := rfl
 
+/-! ## The buses this ensemble uses -/
+
+/-- The six buses the nine components below touch. `BYTE_ALU`, `HWSL`, `BRANCH`, `KECCAK`,
+`KECCAK_RC` and the two local byte buses are in `Buses.modelChannels` and deliberately not here:
+no component of this ensemble interacts on them.
+
+This was `Buses.modelChannels` itself until now. That was shorter to write and cost a stage in
+`finished`, a case in `channel_covered` and an entry in two `rcases` for every bus the *model*
+gained -- seven mechanical edits, in a file that does not use the bus, paid once for `BRANCH`
+and again for `KECCAK`, `KECCAK_RC` and the two local byte buses. `Ensemble` only asks that the
+list cover the ensemble's own tables, so the list is the ensemble's own; `ownChannels_canonical`
+keeps every entry spelled the way the rest of the model spells it, which is the one thing the
+old definition bought. -/
+def ownChannels : List (RawChannel (F p)) :=
+  [ Alu.channelC                  -- "ALU"
+  , Bitwise.AreBytes.toRaw        -- "ARE_BYTES"
+  , Bitwise.IsB20.counted muMax   -- "IS_B20"
+  , Bitwise.IsHalf.counted muMax  -- "IS_HALF"
+  , Bitwise.Msb16.counted muMax   -- "MSB16"
+  , Bitwise.Zero.counted muMax ]  -- "ZERO"
+
+theorem ownChannels_unique_names :
+    ((ownChannels : List (RawChannel (F p))).map (·.name)).Nodup := by decide
+
+/-- Every entry is the `RawChannel` the model agrees on under that name, checked by the same
+macro `Buses/Canonical.lean` checks the chips with. A pull moved between `pullIf` and `pullUpTo`
+without the rest of the model moving with it still fails `lake build`, here. -/
+theorem ownChannels_canonical : Buses.Canonical (ownChannels : List (RawChannel (F p))) := by
+  canonical_channels
+
+/-! The six memberships, proved once. A chip names its buses through its own abbreviations
+(`MUL.IsHalfC`, `DVRM.AluC`, ...), all of which unfold to one of these, so `exact` closes each
+entry by unfolding one abbreviation instead of letting `simp` compare two channels -- whose
+`Guarantees` are closures into `Prop`, and whose comparison by `isDefEq` runs out of heartbeats
+on MUL's twenty-six. -/
+theorem mem_own_alu : (Alu.channelC : RawChannel (F p)) ∈ ownChannels := by simp [ownChannels]
+theorem mem_own_areBytes : (Bitwise.AreBytes.toRaw : RawChannel (F p)) ∈ ownChannels := by
+  simp [ownChannels]
+theorem mem_own_isB20 : (Bitwise.IsB20.counted muMax : RawChannel (F p)) ∈ ownChannels := by
+  simp [ownChannels]
+theorem mem_own_isHalf : (Bitwise.IsHalf.counted muMax : RawChannel (F p)) ∈ ownChannels := by
+  simp [ownChannels]
+theorem mem_own_msb16 : (Bitwise.Msb16.counted muMax : RawChannel (F p)) ∈ ownChannels := by
+  simp [ownChannels]
+theorem mem_own_zero : (Bitwise.Zero.counted muMax : RawChannel (F p)) ∈ ownChannels := by
+  simp [ownChannels]
+
+/-- Split a `⊆ ownChannels` goal into one membership per entry and close each by name. Fails
+naming the entry it could not place, which is the error worth getting: it means a chip pulls a
+bus this ensemble does not list. -/
+macro "own_subset" : tactic =>
+  `(tactic| (
+    simp only [List.append_subset, List.cons_subset, List.nil_subset, and_true]
+    and_intros <;>
+      first
+        | exact mem_own_alu | exact mem_own_areBytes | exact mem_own_isB20
+        | exact mem_own_isHalf | exact mem_own_msb16 | exact mem_own_zero
+        | fail "own_subset: this channel is not one of the ensemble's six buses"))
+
 def ensemble : Ensemble (F p) unit where
   tables :=
     [ pushStaticComponent Bitwise.areBytesTable
@@ -132,21 +191,13 @@ def ensemble : Ensemble (F p) unit where
       aluConsumer, LtStaged.countedConsumerComponent, LtStaged.countedConsumer, Alu.channel,
       DVRM.circuit, Bitwise.areBytesTable, Bitwise.isHalfTable, Bitwise.msb16Table,
       Bitwise.isB20Table, Bitwise.zeroTable]
-  -- the model's bus list, which is what `Buses/Canonical.lean` checks the chips against. Two
-  -- of its eight, `BYTE_ALU` and `HWSL`, are not touched here; a channel with no interaction
-  -- balances for free, and `finished` only has to be a subset.
-  channels := Buses.modelChannels
-  unique_channel_names := Buses.modelChannels_unique_names
-  -- the three chips are exactly what `model_channels_agree` says; the five providers push one
-  -- bus each and pull none; the consumer pulls and owes on `ALU` only
+  channels := ownChannels
+  unique_channel_names := ownChannels_unique_names
+  -- the five providers push one bus each and pull none; the three chips are normalised to raw
+  -- channels and matched against the six; the consumer pulls and owes on `ALU` only
   tables_channels := by
     intro table h
     simp only [List.mem_cons, List.not_mem_nil, or_false] at h
-    -- by name, not by position: `model_channels_agree` grows a conjunct with every chip
-    -- the model gains, and a positional pattern breaks on each one.
-    have hlt := Buses.subset_modelChannels Buses.lt_canonical
-    have hmul := Buses.subset_modelChannels Buses.mul_canonical
-    have hdvrm := Buses.subset_modelChannels Buses.dvrm_canonical
     rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
     -- the five providers push one bus each and pull none
     iterate 5
@@ -154,15 +205,21 @@ def ensemble : Ensemble (F p) unit where
         pushStaticComponent_channelsWithRequirements,
         countedPushStaticComponent_channelsWithGuarantees,
         countedPushStaticComponent_channelsWithRequirements]
-      simp [Buses.modelChannels]
-    -- the three chips are what the guard already checked
-    · exact hlt
-    · exact hmul
-    · exact hdvrm
+      simp [ownChannels]
+    -- LT: `ARE_BYTES`, six `IS_HALF`, three `MSB16` and `ALU`
+    · simp only [GeneralFormalCircuit.channels, LtStaged.ltComponent_guarantees,
+        LtStaged.ltComponent_requirements]
+      own_subset
+    -- MUL: the twenty-three pulls above and its three requirements
+    · simp only [GeneralFormalCircuit.channels, mulComponent_guarantees, mulComponent_requirements]
+      own_subset
+    -- DVRM: thirty-three guarantees over `ARE_BYTES`, `IS_HALF`, `ALU`, `ZERO` and `MSB16`
+    · simp only [GeneralFormalCircuit.channels, DVRM.circuit, circuit_norm, DVRM.elaborated]
+      own_subset
     -- the consumer, on `Alu.channelC` alone
     · simp only [GeneralFormalCircuit.channels, LtStaged.countedConsumerComponent_guarantees,
         LtStaged.countedConsumerComponent_requirements]
-      simp [Buses.modelChannels]
+      own_subset
   verifier_channels := by simp [circuit_norm]
 
 /-! ## The two classes of `ALU` messages
@@ -194,59 +251,38 @@ def finished : List (Stage (F p)) :=
   , { channel := Bitwise.IsB20.counted muMax }
   , { channel := Bitwise.Msb16.counted muMax }
   , { channel := Bitwise.IsHalf.counted muMax }
-  , { channel := Bitwise.ByteAlu.counted muMax }
-  , { channel := Bitwise.Hwsl.toRaw }
-  , { channel := Bitwise.AreBytes.toRaw }
-  -- `BRANCH`, `KECCAK`, `KECCAK_RC` and the two local byte buses, like `BYTE_ALU` and `HWSL`,
-  -- are here only so that the covering below reads off `modelChannels`; no component of this
-  -- ensemble touches them.
-  , { channel := Branch.channelC }
-  , { channel := Keccak.channelC }
-  , { channel := KeccakRc.channel.counted muMax }
-  , { channel := LocalBytes.LocalAreBytes.toRaw }
-  , { channel := LocalBytes.LocalByteAlu.counted muMax } ]
+  , { channel := Bitwise.AreBytes.toRaw } ]
 
 theorem finished_channels : ∀ s ∈ finished, s.channel ∈ ensemble.channels := by
   intro s hs
   simp only [finished, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl <;>
-    simp [ensemble, Buses.modelChannels, stageDivrem, stageQuery]
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [ensemble, ownChannels, stageDivrem, stageQuery]
 
 theorem consistent : ∀ s ∈ finished,
     s.channel.ConsistentUpTo (Balance.logUpUpTo (F := F p) muMax).pullBound := by
   intro s hs
   simp only [finished, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl <;>
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
     first
       | exact inferInstance
       | (show (Alu.channelC : RawChannel (F p)).ConsistentUpTo _; exact inferInstance)
 
-/-- Every bus of the model is the channel of a finished stage, and `ALU` of two whose classes
-between them hold every message. `BYTE_ALU`, `HWSL`, `BRANCH`, `KECCAK` and `KECCAK_RC` are here
-only so that this reads off `modelChannels` rather than off a hand-written list of what each
-chip receives on: the guard already proved the chips stay inside that list, and those, with
-`LOCAL_ARE_BYTES` and `LOCAL_BYTE_ALU`, are the entries no chip of this ensemble touches. -/
-theorem modelChannel_covered (c : RawChannel (F p)) (hc : c ∈ Buses.modelChannels)
+/-- Every bus this ensemble uses is the channel of a finished stage, and `ALU` of two whose
+classes between them hold every message. One case per entry of `ownChannels`, so a bus the
+*model* gains and this ensemble does not touch costs nothing here. -/
+theorem channel_covered (c : RawChannel (F p)) (hc : c ∈ (ownChannels : List (RawChannel (F p))))
     (msg : Array (F p)) : ∃ s ∈ finished, s.channel = c ∧ s.cls msg := by
-  simp only [Buses.modelChannels, List.mem_cons, List.not_mem_nil, or_false] at hc
-  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  simp only [ownChannels, List.mem_cons, List.not_mem_nil, or_false] at hc
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl
   · -- `ALU`: a message is `DIVREM` or it is not, and there is a stage for each
     by_cases h : IsDivrem msg
     · exact ⟨stageDivrem, by simp [finished], rfl, h⟩
     · exact ⟨stageQuery, by simp [finished], rfl, by simp [stageQuery, h]⟩
-  -- the rest are whole-channel stages, in the order `modelChannels` lists them
+  -- the rest are whole-channel stages, in the order `ownChannels` lists them
   · exact ⟨{ channel := Bitwise.AreBytes.toRaw }, by simp [finished], rfl, rfl⟩
-  · exact ⟨{ channel := Branch.channelC }, by simp [finished], rfl, rfl⟩
-  · exact ⟨{ channel := Bitwise.ByteAlu.counted muMax }, by simp [finished], rfl, rfl⟩
-  · exact ⟨{ channel := Bitwise.Hwsl.toRaw }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.IsB20.counted muMax }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.IsHalf.counted muMax }, by simp [finished], rfl, rfl⟩
-  · exact ⟨{ channel := Keccak.channelC }, by simp [finished], rfl, rfl⟩
-  · exact ⟨{ channel := KeccakRc.channel.counted muMax }, by simp [finished], rfl, rfl⟩
-  · exact ⟨{ channel := LocalBytes.LocalAreBytes.toRaw }, by simp [finished], rfl, rfl⟩
-  · exact ⟨{ channel := LocalBytes.LocalByteAlu.counted muMax }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.Msb16.counted muMax }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.Zero.counted muMax }, by simp [finished], rfl, rfl⟩
 
@@ -263,7 +299,7 @@ theorem covered : ∀ table : Table (F p), table.component ∈ ensemble.tables �
   -- covering holds for any message on it, pulled or not. Upstream weakened what it asks for
   -- here; nothing of what this proof had is lost.
   intro table h c hc i _ _
-  refine modelChannel_covered c ?_ i.msg
+  refine channel_covered c ?_ i.msg
   exact ensemble.tables_channels table.component h (List.mem_append_left _ hc)
 
 /-! ## Staged requirements
@@ -322,7 +358,7 @@ theorem lt_staged : ltComponent.StagedRequirementsOn finished := by
   refine ⟨easy _ (by simp) (by simp) (by simp),
     easy _ (by simp) (by simp) (by simp),
     ?_, ?_, counted (.inr rfl) (by simp), counted (.inl rfl) (by simp),
-    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
+    ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [LtStaged.ltComponent_requirements, Alu.channelC, LT.IsHalfC, LT.Msb16C,
@@ -417,7 +453,7 @@ theorem mul_staged : mulComponent.StagedRequirementsOn finished := by
   refine ⟨easy _ (by simp) (by simp) (by simp) (by simp),
     easy _ (by simp) (by simp) (by simp) (by simp),
     ?_, counted (.inr rfl) (by simp), ?_, counted (.inl rfl) (by simp),
-    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
+    ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [mulComponent_requirements, Alu.channelC, MUL.IsHalfC, MUL.IsB20C,
@@ -814,15 +850,15 @@ theorem dvrm_staged : dvrmComponent.StagedRequirementsOn finished := by
     ?_, ?_,
     counted (dvrm_requirementsAfter_isHalf
       (earlier := [Bitwise.AreBytes.toRaw]) (by simp)) (by simp),
-    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
+    ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [dvrmComponent_requirements, DVRM.AluC, DVRM.IsHalfC, DVRM.ZeroC,
       List.mem_cons, List.not_mem_nil, or_false, not_or]
     and_intros <;> channel_ne
 
-/-- The consumer's fourteen obligations. Its only requirement is on `ALU`, that its one pull is a
-count of one, which holds whatever is finished before; the twelve other stages are buses it does
+/-- The consumer's seven obligations. Its only requirement is on `ALU`, that its one pull is a
+count of one, which holds whatever is finished before; the five other stages are buses it does
 not require. -/
 theorem consumer_staged :
     (aluConsumer : Component (F p)).StagedRequirementsOn finished := by
@@ -843,7 +879,7 @@ theorem consumer_staged :
     have := h table h_comp assumptions constraints (by simp)
     rw [Table.channelRequirements_iff_forall] at this
     exact this i h_i
-  refine ⟨alu _ _, alu _ _, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
+  refine ⟨alu _ _, alu _ _, ?_, ?_, ?_, ?_, ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [LtStaged.countedConsumerComponent_requirements, List.mem_cons, List.not_mem_nil,
