@@ -111,7 +111,6 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Verifier.Chips.ltStaged_fitsUpTo
 #print axioms LambdaVM.Verifier.BlockWitness.balanced_of_classes
 #print axioms LambdaVM.Verifier.BlockWitness.hrows_of_covers
-#print axioms LambdaVM.Verifier.BlockWitness.placed_leaves
 #print axioms LambdaVM.Verifier.BlockWitness.witness_block_sound
 #print axioms LambdaVM.Verifier.Ladder.bad_of_not_good
 #print axioms LambdaVM.Verifier.Ladder.next_of_good

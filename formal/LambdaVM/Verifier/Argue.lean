@@ -57,9 +57,8 @@ here, against the columns' values at `r`. What is left as hypotheses: WHIR (the 
 `r` are the committed columns' extensions) and Fiat-Shamir. The reads of a row's neighbour
 (shifted factors and their claim reduction, `claim_reduce`) are not modelled: Clean's constraints
 are on one row. The in-guest emitter and the recursion of #1096 are not modelled either. That
-`num` and `den` hold the interactions of `Witness.lean`, one slot each with `0 / 1` padding, is a
-hypothesis of `EndToEnd.block_e2e` (`Gkr.Placed` on each chunk's leaves);
-`BlockWitness.placed_leaves` derives `Gkr.Placed` on the whole trees from the slots.
+`num` and `den` hold the interactions of `Witness.lean`, one slot each with `0 / 1` padding, is
+`EndToEnd.Slotted`, a hypothesis of `EndToEnd.spec_e2e`.
 -/
 
 namespace LambdaVM.Verifier.Argue

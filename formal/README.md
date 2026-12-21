@@ -513,10 +513,8 @@ Eight more files put the pieces together:
   (`group_sound`).
 - `BlockWitness.lean`: the block on a Clean witness. Each interaction is in
   the global class or one group's local class; if every class balances, the
-  witness does (`balanced_of_classes`). Sides with one slot per interaction
-  and `0/1` elsewhere give `Gkr.Placed` on the whole trees
-  (`placed_leaves`, on its own: `EndToEnd` takes `Placed` per chunk as a
-  hypothesis). The Rust tables cover the witness by row and by
+  witness does (`balanced_of_classes`). The Rust tables cover the witness by
+  row and by
   component (`Covers`), which holds with several groups, split chips, tables
   Rust omits when empty and BITWISE (no constraints). `witness_block_sound`:
   if the witness does not satisfy `witness.Constraints` and

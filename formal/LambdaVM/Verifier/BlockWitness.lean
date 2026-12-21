@@ -16,12 +16,10 @@ those of a Clean witness (`Witness.lean`), the way the block verifier splits the
   are a LogUp sum checked once per block, each group's local leaves one checked with its own
   `(α_g, z_g)`. `balanced_of_classes`: if every class balances, the witness balances in Clean's
   sense, whatever the split.
-* **The padding.** If the sides `num`, `den` the group's sumcheck reads hold one interaction
-  per slot and `0 / 1` on the slots no interaction uses, the whole trees `Argue.leaves` hold the
-  fractions (`placed_leaves`, a `Gkr.Placed`). This is a result on its own: `EndToEnd.block_e2e`
-  takes `Gkr.Placed` on each chunk's leaves and `Chunks.Padded` as hypotheses instead, and on
-  the true roots the check on the outputs is LogUp there (`Group.passes_of_check`,
-  `EndToEnd.global_passes`).
+* **The trees.** Where the interactions sit in the trees' leaves is `EndToEnd`'s: `block_e2e`
+  takes it as `Gkr.Placed` and `Chunks.Padded`, which `spec_e2e` derives from the tables' slots
+  (`EndToEnd.Slotted`, `Slots.lean`); on the true roots the check on the outputs is then LogUp
+  (`Group.passes_of_check`, `EndToEnd.global_passes`).
 * **The rows.** The Rust tables of the groups cover the witness by row and by component
   (`Covers`): every row of a witness table with constraints is a row of some Rust table of the
   same component, in some group. Unlike `Argue.sound_witness`'s `hcover`, this holds with
@@ -141,45 +139,6 @@ theorem hrows_of_covers [Fintype K] (witness : EnsembleWitness ens)
     ((card_combine_zero_le _ ⟨j, hj⟩).trans (hm g t))⟩
 
 end Witness
-
-/-! ## The padding -/
-
-section Placed
-
-variable {T : Type} {b n : T → ℕ}
-
-lemma append_injective {b n : ℕ} {j j' : Fin b → Bool} {w w' : Fin n → Bool}
-    (h : Fin.append j w = Fin.append j' w') : j = j' ∧ w = w' :=
-  ⟨funext fun i => by simpa using congrFun h (Fin.castAdd n i),
-    funext fun i => by simpa using congrFun h (Fin.natAdd b i)⟩
-
-/-- **The padding.** The interactions sit on slots of the trees, one each, with numerator
-`lnum i` and denominator `lden i`; every other slot is `0 / 1`. Then the trees whose leaves are
-the sides `num`, `den` of the group's sumcheck (`Argue.leaves`) hold the fractions
-(`Gkr.Placed`). -/
-theorem placed_leaves (num den : (t : T) → (Fin (b t) → Bool) → (Fin (n t) → K) → K) {ι : Type}
-    (lnum lden : ι → K) (slot : ι → (t : T) × (Fin (b t) → Bool) × (Fin (n t) → Bool))
-    (hinj : Function.Injective slot)
-    (hnum : ∀ i, num (slot i).1 (slot i).2.1 (boolPoint (slot i).2.2) = lnum i)
-    (hden : ∀ i, den (slot i).1 (slot i).2.1 (boolPoint (slot i).2.2) = lden i)
-    (hpad : ∀ t j w, (∀ i, slot i ≠ ⟨t, j, w⟩) →
-      num t j (boolPoint w) = 0 ∧ den t j (boolPoint w) = 1) :
-    Gkr.Placed (fun t => b t + n t) (fun t => Argue.leaves (num t)) (fun t => Argue.leaves (den t))
-      lnum lden fun i => ⟨(slot i).1, Fin.append (slot i).2.1 (slot i).2.2⟩ := by
-  refine ⟨fun i i' h => ?_, fun i => by simpa [Argue.leaves] using hnum i,
-    fun i => by simpa [Argue.leaves] using hden i, fun t x hx => ?_⟩
-  · rcases hs : slot i with ⟨t, j, w⟩
-    rcases hs' : slot i' with ⟨t', j', w'⟩
-    rw [hs, hs'] at h
-    obtain ⟨rfl, h⟩ := Sigma.mk.inj_iff.1 h
-    obtain ⟨rfl, rfl⟩ := append_injective (eq_of_heq h)
-    exact hinj (hs.trans hs'.symm)
-  · have hsplit := (Fin.append_castAdd_natAdd (f := x)).symm
-    have h := hpad t (fun i => x (Fin.castAdd (n t) i)) (fun i => x (Fin.natAdd (b t) i))
-      fun i hi => hx i (by rw [hi]; exact congrArg (Sigma.mk t) hsplit.symm)
-    simpa [Argue.leaves] using h
-
-end Placed
 
 /-! ## The block on a witness -/
 

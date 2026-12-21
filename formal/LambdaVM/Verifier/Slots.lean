@@ -105,6 +105,15 @@ built. -/
 def InTree (loc : ℕ → Bool) (b : Bool) (s : Slot ly) : Prop :=
   ∃ j, j < ly.nb ∧ ly.bin s.1 s.2.1 = some j ∧ loc j = b ∧ chunkOf ly s.2.2.1 ∈ ly.real s.1 s.2.1
 
+/-- A slot is in a tree of one class at most. -/
+lemma inTree_disjoint {loc : ℕ → Bool} {s : Slot ly} (h : InTree ly loc true s)
+    (h' : InTree ly loc false s) : False := by
+  obtain ⟨j, -, hb, hl, -⟩ := h
+  obtain ⟨j', -, hb', hl', -⟩ := h'
+  obtain rfl : j = j' := Option.some.inj (hb.symm.trans hb')
+  rw [hl] at hl'
+  exact Bool.noConfusion hl'
+
 /-- The slot must hold `0 / 1`, unless an interaction sits there: its chunk is not built, or its
 pair has a tree. -/
 def Padding (s : Slot ly) : Prop :=
@@ -125,12 +134,6 @@ def slotOf (x : (t : Fin T) × (i : Fin k) × (Fin (ly.cut t i) → Bool))
 def leafSlot (loc : ℕ → Bool) (b : Bool)
     (σ : (τ : ly.Trees loc b) × (Fin (ly.height loc b τ) → Bool)) : Slot ly :=
   slotOf ly (ly.ord σ.1.1 σ.1.2).1 σ.2
-
-lemma chunk_numL (sd : Sides K ly) (x : (t : Fin T) × (i : Fin k) × (Fin (ly.cut t i) → Bool))
-    (y : Fin (ly.b' x.1 x.2.1 + ly.n x.1) → Bool) :
-    Chunks.chunk (sd.numL x.1 x.2.1) x.2.2 y = val ly sd.num (slotOf ly x y) ∧
-      Chunks.chunk (sd.denL x.1 x.2.1) x.2.2 y = val ly sd.den (slotOf ly x y) :=
-  ⟨rfl, rfl⟩
 
 lemma chunkOf_slotOf (x : (t : Fin T) × (i : Fin k) × (Fin (ly.cut t i) → Bool))
     (y : Fin (ly.b' x.1 x.2.1 + ly.n x.1) → Bool) : chunkOf ly (slotOf ly x y).2.2.1 = x.2.2 :=

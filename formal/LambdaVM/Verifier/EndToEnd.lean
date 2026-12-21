@@ -275,15 +275,6 @@ section Slotted
 
 open Slots
 
-omit [Field K] [Algebra F K] [ComputableRingChar F] [Fintype G] [DecidableEq G] in
-lemma inTree_disjoint {k T : ℕ} {ly : Layout k T} {loc : ℕ → Bool} {s : Slot ly}
-    (h : InTree ly loc true s) (h' : InTree ly loc false s) : False := by
-  obtain ⟨j, -, hb, hl, -⟩ := h
-  obtain ⟨j', -, hb', hl', -⟩ := h'
-  obtain rfl : j = j' := Option.some.inj (hb.symm.trans hb')
-  rw [hl] at hl'
-  exact Bool.noConfusion hl'
-
 /-- A global tree leaf, as a slot of its group. -/
 def gleaf (σ : (x : GTree ly loc) × (Fin ((ly x.1).height (loc x.1) false x.2) → Bool)) :
     (g : G) × Slot (ly g) :=
@@ -324,10 +315,9 @@ structure Slotted where
   lval : ∀ g αz αzg k, val (ly g) (num g αz αzg) (lsl g k) = classNum witness cls (some g) k ∧
     val (ly g) (den g αz αzg) (lsl g k) =
       αzg.2 - compress αzg.1 (classMsg busId witness cls (some g) k)
-  gval : ∀ αz (αzg : G → K × K) k,
-    val (ly (gsl k).1) (num (gsl k).1 αz (αzg (gsl k).1)) (gsl k).2 =
-        classNum witness cls none k.1 ∧
-      val (ly (gsl k).1) (den (gsl k).1 αz (αzg (gsl k).1)) (gsl k).2 =
+  gval : ∀ αz αzg k,
+    val (ly (gsl k).1) (num (gsl k).1 αz αzg) (gsl k).2 = classNum witness cls none k.1 ∧
+      val (ly (gsl k).1) (den (gsl k).1 αz αzg) (gsl k).2 =
         αz.2 - compress αz.1 (classMsg busId witness cls none k.1)
   pad : ∀ g αz αzg s, Padding (ly g) s → (∀ k, lsl g k ≠ s) → (∀ k, gsl k ≠ ⟨g, s⟩) →
     val (ly g) (num g αz αzg) s = 0 ∧ val (ly g) (den g αz αzg) s = 1
@@ -365,7 +355,7 @@ lemma Slotted.lplaced (g : G) (αz : K × K) (β : K) (αzg : K × K) :
         exact Or.inr ⟨j, hj, hb⟩
       · have h := sl.gsl_in k
         rw [hk'] at h
-        exact inTree_disjoint hs h
+        exact inTree_disjoint _ hs h
 
 omit [Fintype G] [DecidableEq G] in
 /-- The global trees hold the table global interactions. -/
@@ -381,7 +371,7 @@ lemma Slotted.gplaced (αz : K × K) (β : K) (αzg : G → K × K) :
     (fun σ => leafSlot_inTree (ly σ.1.1) (loc σ.1.1) false ⟨σ.1.2, σ.2⟩)
     (fun S => val (ly S.1) (num S.1 αz (αzg S.1)) S.2)
     (fun S => val (ly S.1) (den S.1 αz (αzg S.1)) S.2) (fun _ => rfl) (fun _ => rfl) _ _ sl.gsl
-    sl.gsl_inj sl.gsl_in (fun k => (sl.gval αz αzg k).1) (fun k => (sl.gval αz αzg k).2)
+    sl.gsl_inj sl.gsl_in (fun k => (sl.gval αz _ k).1) (fun k => (sl.gval αz _ k).2)
     fun S hS hk => by
       obtain ⟨g, s⟩ := S
       refine sl.pad g αz (αzg g) s ?_ (fun k hk' => ?_) hk
@@ -389,7 +379,7 @@ lemma Slotted.gplaced (αz : K × K) (β : K) (αzg : G → K × K) :
         exact Or.inr ⟨j, hj, hb⟩
       · have h := sl.lsl_in g k
         rw [hk'] at h
-        exact inTree_disjoint h hS
+        exact inTree_disjoint _ h hS
 
 omit [Fintype G] [DecidableEq G] in
 include sl in
