@@ -383,7 +383,7 @@ pub(crate) fn held_bytes_after(kept_returned: bool) -> u64 {
 
 /// [`held_from`], the allocator's freed pages left in `rss` unless
 /// `kept_returned`.
-fn held_for(
+pub(crate) fn held_for(
     rss: Option<usize>,
     stats: Option<crate::alloc_purge::AllocStats>,
     kept_returned: bool,
