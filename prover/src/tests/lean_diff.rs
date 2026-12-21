@@ -1353,8 +1353,8 @@ fn lean_diff_register() {
     use crate::tables::register::inrow::{NUM_ROWS, bus_interactions, cols, generate_trace};
     use crate::tables::register::{NUM_REGISTERS, WORDS_PER_REGISTER};
 
-    // `LambdaVM.REGISTER.exportFinalPcTs`. Neither 0 nor 1: `1` is the initial token's
-    // timestamp, so a constant equal to it would hide a swap between the two pulls.
+    // `LambdaVM.REGISTER.exportFinalPcTs`. Neither 0 nor 1, the values a model is most likely
+    // to have hardcoded in place of the parameter (`1` is the initial token's timestamp).
     const FINAL_PC_TS: u64 = 1_234_567;
 
     let json = load_export("register_trace");

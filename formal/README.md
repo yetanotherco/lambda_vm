@@ -295,19 +295,23 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `REG` is the second non-lookup bus here after `KECCAK`: no table, no output,
   all four of its users pushing and pulling, so its `Guarantees` is `True` for
   the reason `Buses/Keccak.lean` gives. What the model proves about the table is
-  that `registerOfRow` and `registerBaseAddress` are injective on its own rows —
-  so each register has one initial and one final token in the table — and that
+  that `registerOfRow` and `registerBaseAddress` are injective on its 34 register
+  rows — so each register has one initial and one final token among them — and that
   every register word sits below 512. `traceRow` is what `generate_trace` writes,
   checked cell by cell by `lean_diff_register`, and
   it is where the four `precomputed = true` entries of `register.toml` land:
   `is_pc` being a `Bit` and `reg` a `Byte` are facts about the preprocessed
   columns and **not** about the AIR, which has no constraint at all, so the two
   multiplicities `is_pc` and `1 − is_pc` are complementary by construction.
-  `padding_cancels` is what makes the padding sound: past the 34 registers the
-  row pushes the very token it pulls, so it adds nothing to the `REG` balance —
-  `register.rs:177` says so in prose, and here it is proven whole: `is_pc` is
-  zero there, so push and `T` pull both count once, and the two messages are
-  equal. Note `NUM_REGISTER_ADDRESSES` is `34 · 2 = 68`,
+  `padding_cancels` says the honest padding cancels: past the 34 registers
+  `generate_trace`'s row pushes the very token it pulls, so it adds nothing to
+  the `REG` balance — `register.rs:177` says so in prose, and here it is proven
+  whole: `is_pc` is zero there, so push and `T` pull both count once, and the
+  two messages are equal. That is completeness, not soundness: `TS` is
+  committed and unconstrained, so a prover can put any value there on a padding
+  row. `padding_tokens` is what holds for every `TS`: both tokens are for `x0`
+  and carry zero. Why an unmatched pair of zero `x0` tokens is harmless is an
+  argument about the whole `REG` chain, and it is not proven here. Note `NUM_REGISTER_ADDRESSES` is `34 · 2 = 68`,
   the *count* of addresses rather than their span: `x0`-`x31` take 0-63 and
   `x254`, `x255` take 508-511, with a gap between, so a reader who takes that
   constant for a bound gets the wrong answer. Nothing in the AIR binds `init` or
@@ -322,8 +326,8 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   register table (`prover/src/tables/register_residual.rs`): the chip that does
   what a CPU row cannot. It is the **only** receiver of `MEMW`, a bus eleven
   modules build a send on, `cpu32` among them,
-  so it is what gives that bus an answerer. Its rows are register writes from
-  outside the CPU and *keep-alives*, which advance a register's clock without
+  so it is what gives that bus an answerer. Its rows are register reads and
+  writes from outside the CPU and *keep-alives*, which advance a register's clock without
   changing its value when the CPU's step range is too small to span the gap. A
   keep-alive has no `MEMW` requester at all — the prover adds the row itself —
   so nothing outside says what the new value should be, and `MU_KEEP · (OLDᵢ −
@@ -353,8 +357,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `MAX_ROWS_TOTAL`, **a verifier constant rather than a constraint**:
   `timestamps_do_not_wrap` states it as an implication so a reader sees exactly
   what has to hold outside the circuit — the AIR has no column counting rows.
-  `equations_independent_of_reg` proves what is usually only asserted: nothing
-  here bounds the register index, which `memw_r.toml` types a `Byte` but
+  `honest_independent_of_reg` proves what is usually only asserted: nothing
+  here bounds the register index (neither `RowSpec` nor `Honest` mentions it, so
+  by completeness `main` accepts a row whatever its `reg`), which `memw_r.toml` types a `Byte` but
   declares `auxiliary` rather than `precomputed`, unlike REGISTER's. What keeps
   a row from naming a register no REGISTER row opened is the `REG` balance. Like
   `register.toml`, **`memw_r.toml` exists only in PR #1049**; the vendored spec
@@ -565,13 +570,15 @@ enforces, on every PR:
   with `REGISTER.traceRow` on the same inputs, which is what ties
   `padding_cancels` and the `IS_PC` lemmas to the Rust; the test also asserts
   `IS_PC` is one on row 33 alone and every padding row is `[0,0,0,0,0,0,1]`.
-  The register file has `x0` zero, `x1` all ones, and a word pair of low limb
-  `0` and high limb `1` in both `init` and `fini`; every fifth register is left
+  The register file has `x0` zero in both `init` and `fini`, `x1` all ones in
+  `init`, and a register of low limb `0` and high limb `1` in each (`x3` in
+  `init`, `x2` in `fini`); every fifth register is left
   unaccessed, so both branches of the `final_ts` fallback appear.
   `final_pc_ts` is a constant the AIR is built with, so it has to be fixed on
   both sides; the export is taken at `1234567`, deliberately neither `0` nor
-  `1`, since `1` is the initial token's timestamp and a value shared with it
-  would hide a swap between the two pulls.
+  `1`, the values a model is most likely to have hardcoded in place of the
+  parameter (`1` is the initial token's timestamp): such a model would match an
+  export taken at either.
 
 Every modelled chip now has a test here. The three that landed without one,
 BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were
