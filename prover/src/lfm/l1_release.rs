@@ -516,10 +516,48 @@ const RELEASE: &[[u64; 4]] = &[
     [0xffffffff00000000, 0x0, 0x0, 0x0],
 ];
 
-/// [`RELEASE`] as words.
+/// [`RELEASE`] as words; under BLAKE2b-320 followed by [`joint_prefix_words_160`] (the ones
+/// [`RELEASE`] does not hold). Prover and verifier take this one list: the closed prologue of every
+/// level-1 program and the release key's prologue digest are made from it.
 pub(crate) fn release_words() -> Vec<LfmWord> {
-    RELEASE
+    let mut words: Vec<[u64; 4]> = RELEASE.to_vec();
+    if cfg!(feature = "blake2b-320") {
+        for w in joint_prefix_words_160() {
+            if !words.contains(&w) {
+                words.push(w);
+            }
+        }
+    }
+    words
         .iter()
         .map(|w| core::array::from_fn(|i| FE::from(w[i])))
         .collect()
+}
+
+/// Level 1's joint-leaf base values a block at 160 bits: 2^6 (its first fold, MEASURED on the
+/// 160-bit layout-v3 file of 25475471).
+const L1_JOINT_PER_BLOCK_160: usize = 1 << 6;
+
+/// ★ The 160-bit level 1's joint-leaf prefix words. BLAKE2b has no midstate, so a joint leaf hashes
+/// its 64-byte prefix block (`joint_leaf_prefix`) afresh, and the K / C body reads its four lane
+/// words as code constants ([`super::whir_block::kc_code_words`]); a K / C group is admitted only
+/// when every code constant sits in the closed prologue. [`RELEASE`] (a census of the 128-bit
+/// programs) holds BLAKE3's midstates instead. Derived from the format, not a census: every run of
+/// 1 to `MAX_INDEX_POLYS` polynomials at [`L1_JOINT_PER_BLOCK_160`], in order (the prefix's two
+/// domain words, then per run length its count word, then the block-width word), each once.
+fn joint_prefix_words_160() -> Vec<[u64; 4]> {
+    let mut out: Vec<[u64; 4]> = Vec::new();
+    for blocks in 1..=multilinear::whir_chain::MAX_INDEX_POLYS {
+        let Some(halves) = super::whir_open::b2_joint_prefix_halves(blocks, L1_JOINT_PER_BLOCK_160)
+        else {
+            return out;
+        };
+        for w in 0..4 {
+            let word: [u64; 4] = core::array::from_fn(|l| u64::from(halves[4 * w + l]));
+            if !out.contains(&word) {
+                out.push(word);
+            }
+        }
+    }
+    out
 }
