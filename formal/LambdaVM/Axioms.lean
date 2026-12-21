@@ -97,7 +97,6 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.KECCAK_ROUND.wireToLane_statePos
 #print axioms LambdaVM.Keccak.statePos_eq_stateCol_iff
 
-
 -- DECODE. The chip has no constraints and no `circuit`, the way `KeccakRc` has none: its
 -- value columns are preprocessed from the program and its one interaction carries them
 -- unchanged. So `table` is what the model asserts, and the three lines after it are the

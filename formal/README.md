@@ -258,7 +258,7 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   (`rotatedCVal_lt`, the ℕ twin of `cxzLeft_byte_of_theta`); and a `pi` byte
   stays a byte because its two sources sit a halfword apart and their bits never
   collide inside one (`piVal_lt`). Without them χ's lookups would carry operands
-  `BYTE_ALU` has no row for.
+  `LOCAL_BYTE_ALU` has no row for.
 - `LambdaVM/Tables/DecodeCore.lean` and `Tables/Decode.lean` — the DECODE table,
   which like KECCAK_RC is a static lookup channel and not a chip: `decode.rs`
   emits no constraint and one interaction, and its five value columns are
@@ -266,8 +266,8 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   and soundness over zero constraints would say nothing. What the model does say
   is where the content is. `DecodeCore.pack` is `packed_decode`: ten flag bits at
   positions 0..9 and six bytes at `10 + 8·i`, the layout
-  `ShrunkDecode::pack` in `types.rs` fixes — not the field order of the prose
-  list in `decode.toml`. `ShrunkDecode::pack` folds its shifted fields with `|`
+  `ShrunkDecode::pack` in `types.rs` fixes, and the positions `decode.toml`
+  lists. `ShrunkDecode::pack` folds its shifted fields with `|`
   and this with `+`, which agree only because no field reaches into another's
   bits — not assumed, but what `unpackFlag_pack` and `unpackByte_pack` say.
   `pack_inj` proves that packing is unambiguous, which is what lets CPU and
@@ -279,9 +279,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   are checked on the prover's table by `lean_diff_decode_program`, and
   `pcFunctional` holds only because no instruction sits at the padding's
   `pc = 1`: `generate_decode_trace` does not check that, and the ELF's word
-  alignment is what keeps it true. `packed` is the one value in the whole model that passes `2^40`: it packs
-  58 bits, so it needs the bound against `p` itself rather than the `2^40` helper
-  every other limb uses. `decode.toml` is identical in all three spec revisions;
+  alignment is what keeps it true. `packed` is the one value in the whole model
+  that passes `2^40`: it packs 58 bits, so it needs the bound against `p` itself
+  rather than the `2^40` helper every other limb uses. `decode.toml` is identical in all three spec revisions;
   PR #1049 rewrites `cpu.toml` and `cpu32.toml`, the consumers, instead.
 
 - `LambdaVM/Buses/Reg.lean` and `Tables/Register.lean` — the REGISTER chip,

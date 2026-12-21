@@ -95,10 +95,16 @@ meta def decodeSamples : List DecodeCore.Fields :=
     edges.map fun v => ofLists [] ((List.range 6).map fun j => if i = j then v else 0)
   -- every flag and every byte at once
   let full := ofLists (List.replicate 10 1) (List.replicate 6 0xFF)
+  -- each field of each sample drawn on its own, through SplitMix64's finalizer: a linear
+  -- `h` would tie the flags to the parity of `k + j` and each byte to the one before it
   let random := (List.range 64).map fun k =>
-    let h := fun (s : ℕ) => (k * 2654435761 + s * 40503 + 12345)
-    ofLists ((List.range 10).map fun j => h (j + 1) % 2)
-            ((List.range 6).map fun j => h (j + 20) % 256)
+    let h := fun (s : ℕ) =>
+      let x := (k * 16 + s + 1) * 0x9E3779B97F4A7C15 % 2 ^ 64
+      let x := (x ^^^ (x >>> 30)) * 0xBF58476D1CE4E5B9 % 2 ^ 64
+      let x := (x ^^^ (x >>> 27)) * 0x94D049BB133111EB % 2 ^ 64
+      x ^^^ (x >>> 31)
+    ofLists ((List.range 10).map fun j => h j % 2)
+            ((List.range 6).map fun j => h (j + 10) % 256)
   [zero, full] ++ singles ++ bytes ++ random
 
 /-- An entry with the one-entry `Program` that holds it. -/
@@ -170,7 +176,7 @@ meta def exportLocalBytes : IO Unit := do
   IO.FS.writeFile "export/local_bytes.json" json.compress
   IO.println "wrote export/local_bytes.json"
 
-/-- The bus IDs the verifier proofs use (`Verifier.rustBusId`), for the check against `BusId`. -/
+/-- The bus ID `Verifier.rustBusId` gives each channel name, for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
   let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "BRANCH",
     "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "REG", "LOCAL_ARE_BYTES",

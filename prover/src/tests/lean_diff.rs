@@ -496,8 +496,8 @@ const EDGE: [u64; 8] = [
 // Tables
 // =============================================================================
 
-/// The bus IDs the Lean verifier proofs use (`Verifier.rustBusId`, exported to
-/// `formal/export/bus_ids.json`) are the discriminants of `BusId`.
+/// The bus ID the Lean side gives each channel name (`Verifier.rustBusId`, exported to
+/// `formal/export/bus_ids.json`) is the discriminant of `BusId`.
 #[test]
 fn lean_diff_bus_ids() {
     let json = load_export("bus_ids");
@@ -799,6 +799,83 @@ fn lean_bitwise_row(i: usize) -> [u64; 11] {
     ]
 }
 
+/// The channel check shared by the static tables (BITWISE, LOCAL_BYTES): every Lean channel
+/// of the export is a bus with receivers in `interactions` serving the same messages at every
+/// sampled row, compared as LogUp fingerprints, and every receiver belongs to a Lean channel.
+/// Each channel holds one table entry per row and receiver on its bus. `rust_rows` are the
+/// sampled rows, `indices` their row numbers. Returns the number of channels.
+fn check_table_channels(
+    tag: &str,
+    json: &Value,
+    indices: &[usize],
+    rust_rows: &[Vec<FE>],
+    interactions: &[BusInteraction],
+    num_rows: usize,
+    challenges: &Challenges,
+) -> usize {
+    let as_u64s = |v: &Value| -> Vec<u64> {
+        v.as_array()
+            .expect("array")
+            .iter()
+            .map(|x| x.as_u64().expect("number"))
+            .collect()
+    };
+    let mut receivers: HashMap<u64, Vec<&BusInteraction>> = HashMap::new();
+    for i in interactions {
+        assert!(!i.is_sender, "[{tag}] only receives");
+        receivers.entry(i.bus_id).or_default().push(i);
+    }
+    let channels = json["channels"].as_array().expect("channels");
+    let mut seen: Vec<u64> = Vec::new();
+    for ch in channels {
+        let name = ch["channel"].as_str().expect("channel");
+        let bus = bus_id_of(name);
+        assert!(
+            !seen.contains(&bus),
+            "[{tag}] channel {name} exported twice"
+        );
+        seen.push(bus);
+        let rust = receivers
+            .get(&bus)
+            .unwrap_or_else(|| panic!("[{tag}] no Rust receiver for {name}"));
+        assert_eq!(
+            ch["size"].as_u64().expect("size") as usize,
+            num_rows * rust.len(),
+            "[{tag}] size of {name}"
+        );
+        let messages = ch["messages"].as_array().expect("messages");
+        assert_eq!(
+            messages.len(),
+            indices.len(),
+            "[{tag}] {name}: one message list per sampled row"
+        );
+        let progs: Vec<_> = rust.iter().map(|&r| capture_interaction(r)).collect();
+        for ((&i, row), lean) in indices.iter().zip(rust_rows).zip(messages) {
+            let mut lean: Vec<[u64; 3]> = lean
+                .as_array()
+                .expect("messages of a row")
+                .iter()
+                .map(|m| {
+                    let elements: Vec<FE> = as_u64s(m).into_iter().map(FE::from).collect();
+                    fp(&challenges.fingerprint(bus, &elements))
+                })
+                .collect();
+            let mut rust: Vec<[u64; 3]> = progs
+                .iter()
+                .map(|p| fp(&rust_interaction_at(p, row, challenges).1))
+                .collect();
+            lean.sort_unstable();
+            rust.sort_unstable();
+            assert_eq!(lean, rust, "[{tag}] {name} at row {i}");
+        }
+    }
+    let mut rust_buses: Vec<u64> = receivers.keys().copied().collect();
+    rust_buses.sort_unstable();
+    seen.sort_unstable();
+    assert_eq!(seen, rust_buses, "[{tag}] Lean channels vs Rust receivers");
+    seen.len()
+}
+
 #[test]
 fn lean_diff_bitwise() {
     use crate::tables::bitwise::{
@@ -859,71 +936,20 @@ fn lean_diff_bitwise() {
         })
         .collect();
 
-    // Every Lean channel is a bus with BITWISE receivers serving the same messages, and
-    // every BITWISE receiver belongs to a Lean channel.
     let interactions = bus_interactions();
-    let mut receivers: HashMap<u64, Vec<&BusInteraction>> = HashMap::new();
-    for i in &interactions {
-        assert!(!i.is_sender, "[BITWISE] only receives");
-        receivers.entry(i.bus_id).or_default().push(i);
-    }
-    let channels = json["channels"].as_array().expect("channels");
-    let mut seen: Vec<u64> = Vec::new();
-    for ch in channels {
-        let name = ch["channel"].as_str().expect("channel");
-        let bus = bus_id_of(name);
-        assert!(
-            !seen.contains(&bus),
-            "[BITWISE] channel {name} exported twice"
-        );
-        seen.push(bus);
-        let rust = receivers
-            .get(&bus)
-            .unwrap_or_else(|| panic!("[BITWISE] no Rust receiver for {name}"));
-        // One table entry per row and receiver: BYTE_ALU serves three per row.
-        assert_eq!(
-            ch["size"].as_u64().expect("size") as usize,
-            NUM_ROWS * rust.len(),
-            "[BITWISE] size of {name}"
-        );
-        let messages = ch["messages"].as_array().expect("messages");
-        assert_eq!(
-            messages.len(),
-            indices.len(),
-            "[BITWISE] {name}: one message list per sampled row"
-        );
-        // The messages as the LogUp fingerprints the receivers emit.
-        let progs: Vec<_> = rust.iter().map(|&r| capture_interaction(r)).collect();
-        for ((&i, row), lean) in indices.iter().zip(&rust_rows).zip(messages) {
-            let mut lean: Vec<[u64; 3]> = lean
-                .as_array()
-                .expect("messages of a row")
-                .iter()
-                .map(|m| {
-                    let elements: Vec<FE> = as_u64s(m).into_iter().map(FE::from).collect();
-                    fp(&challenges.fingerprint(bus, &elements))
-                })
-                .collect();
-            let mut rust: Vec<[u64; 3]> = progs
-                .iter()
-                .map(|p| fp(&rust_interaction_at(p, row, &challenges).1))
-                .collect();
-            lean.sort_unstable();
-            rust.sort_unstable();
-            assert_eq!(lean, rust, "[BITWISE] {name} at row {i}");
-        }
-    }
-    let mut rust_buses: Vec<u64> = receivers.keys().copied().collect();
-    rust_buses.sort_unstable();
-    seen.sort_unstable();
-    assert_eq!(
-        seen, rust_buses,
-        "[BITWISE] Lean channels vs Rust receivers"
+    let channels = check_table_channels(
+        "BITWISE",
+        &json,
+        &indices,
+        &rust_rows,
+        &interactions,
+        NUM_ROWS,
+        &challenges,
     );
     println!(
         "[BITWISE] {NUM_ROWS} rows against the row function, {} sampled rows, {} channels, {} receivers: exact match",
         indices.len(),
-        seen.len(),
+        channels,
         interactions.len()
     );
 }
@@ -1171,65 +1197,14 @@ fn lean_diff_local_bytes() {
         })
         .collect();
 
-    // Every Lean channel is a bus with LOCAL_BYTES receivers serving the same messages, and
-    // every receiver belongs to a Lean channel.
-    let interactions = bus_interactions();
-    let mut receivers: HashMap<u64, Vec<&BusInteraction>> = HashMap::new();
-    for i in &interactions {
-        assert!(!i.is_sender, "[LOCAL_BYTES] only receives");
-        receivers.entry(i.bus_id).or_default().push(i);
-    }
-    let channels = json["channels"].as_array().expect("channels");
-    let mut seen: Vec<u64> = Vec::new();
-    for ch in channels {
-        let name = ch["channel"].as_str().expect("channel");
-        let bus = bus_id_of(name);
-        assert!(
-            !seen.contains(&bus),
-            "[LOCAL_BYTES] channel {name} exported twice"
-        );
-        seen.push(bus);
-        let rust = receivers
-            .get(&bus)
-            .unwrap_or_else(|| panic!("[LOCAL_BYTES] no Rust receiver for {name}"));
-        // One table entry per row and receiver: LOCAL_BYTE_ALU serves two per row.
-        assert_eq!(
-            ch["size"].as_u64().expect("size") as usize,
-            NUM_ROWS * rust.len(),
-            "[LOCAL_BYTES] size of {name}"
-        );
-        let messages = ch["messages"].as_array().expect("messages");
-        assert_eq!(
-            messages.len(),
-            indices.len(),
-            "[LOCAL_BYTES] {name}: one message list per sampled row"
-        );
-        let progs: Vec<_> = rust.iter().map(|&r| capture_interaction(r)).collect();
-        for ((&i, row), lean) in indices.iter().zip(&rust_rows).zip(messages) {
-            let mut lean: Vec<[u64; 3]> = lean
-                .as_array()
-                .expect("messages of a row")
-                .iter()
-                .map(|m| {
-                    let elements: Vec<FE> = as_u64s(m).into_iter().map(FE::from).collect();
-                    fp(&challenges.fingerprint(bus, &elements))
-                })
-                .collect();
-            let mut rust: Vec<[u64; 3]> = progs
-                .iter()
-                .map(|p| fp(&rust_interaction_at(p, row, &challenges).1))
-                .collect();
-            lean.sort_unstable();
-            rust.sort_unstable();
-            assert_eq!(lean, rust, "[LOCAL_BYTES] {name} at row {i}");
-        }
-    }
-    let mut rust_buses: Vec<u64> = receivers.keys().copied().collect();
-    rust_buses.sort_unstable();
-    seen.sort_unstable();
-    assert_eq!(
-        seen, rust_buses,
-        "[LOCAL_BYTES] Lean channels vs Rust receivers"
+    check_table_channels(
+        "LOCAL_BYTES",
+        &json,
+        &indices,
+        &rust_rows,
+        &bus_interactions(),
+        NUM_ROWS,
+        &challenges,
     );
 }
 
@@ -1632,11 +1607,7 @@ fn lean_diff_decode() {
 
     let json = load_export("decode");
     let samples = json["samples"].as_array().expect("samples");
-    assert!(
-        samples.len() >= 100,
-        "[DECODE] expected the full sample set, got {}",
-        samples.len()
-    );
+    assert_eq!(samples.len(), 106, "[DECODE] the full sample set");
     let as_u64s = |v: &Value| -> Vec<u64> {
         v.as_array()
             .expect("array")
@@ -1670,7 +1641,7 @@ fn lean_diff_decode() {
     let challenges = Challenges::random(&mut SplitMix64(seed_of("DECODE")));
 
     let entries = json["entries"].as_array().expect("entries");
-    assert!(entries.len() >= 3, "[DECODE] expected the entry samples");
+    assert_eq!(entries.len(), 3, "[DECODE] the entry samples");
     for (i, entry) in entries.iter().enumerate() {
         let v = as_u64s(&entry["entry"]);
         assert_eq!(
@@ -1731,7 +1702,6 @@ fn lean_diff_decode() {
 #[test]
 fn lean_diff_decode_program() {
     use crate::tables::decode::{cols, generate_decode_trace, instructions_from_elf};
-    use crate::tables::types::ShrunkDecode;
     use executor::elf::{Elf, Segment};
     use executor::vm::instruction::decoding::Instruction;
 
@@ -1774,7 +1744,7 @@ fn lean_diff_decode_program() {
     };
     let instructions = instructions_from_elf(&elf).expect("the words decode");
     assert!(
-        instructions.keys().all(|pc| pc % 4 == 0 && *pc != 1),
+        instructions.keys().all(|pc| pc % 4 == 0),
         "[DECODE] instruction pcs are word aligned"
     );
     assert!(
@@ -1828,7 +1798,9 @@ fn lean_diff_decode_program() {
                 }
             }
             let packed = c(cols::PACKED_DECODE);
-            if packed >= 1 << 58 || ShrunkDecode::unpack(packed).pack() != packed {
+            // Below `2 ^ 58` every bit belongs to a field, so the fields are a flag and a byte
+            // each: `DecodeCore.Fields.WellFormed`.
+            if packed >= 1 << 58 {
                 return Err(format!(
                     "row {i}: packed_decode {packed:#x} is not well formed"
                 ));
