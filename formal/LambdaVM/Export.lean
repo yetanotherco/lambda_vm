@@ -95,10 +95,16 @@ meta def decodeSamples : List DecodeCore.Fields :=
     edges.map fun v => ofLists [] ((List.range 6).map fun j => if i = j then v else 0)
   -- every flag and every byte at once
   let full := ofLists (List.replicate 10 1) (List.replicate 6 0xFF)
+  -- each field of each sample drawn on its own, through SplitMix64's finalizer: a linear
+  -- `h` would tie the flags to the parity of `k + j` and each byte to the one before it
   let random := (List.range 64).map fun k =>
-    let h := fun (s : ℕ) => (k * 2654435761 + s * 40503 + 12345)
-    ofLists ((List.range 10).map fun j => h (j + 1) % 2)
-            ((List.range 6).map fun j => h (j + 20) % 256)
+    let h := fun (s : ℕ) =>
+      let x := (k * 16 + s + 1) * 0x9E3779B97F4A7C15 % 2 ^ 64
+      let x := (x ^^^ (x >>> 30)) * 0xBF58476D1CE4E5B9 % 2 ^ 64
+      let x := (x ^^^ (x >>> 27)) * 0x94D049BB133111EB % 2 ^ 64
+      x ^^^ (x >>> 31)
+    ofLists ((List.range 10).map fun j => h j % 2)
+            ((List.range 6).map fun j => h (j + 10) % 256)
   [zero, full] ++ singles ++ bytes ++ random
 
 /-- An entry with the one-entry `Program` that holds it. -/
@@ -170,7 +176,7 @@ meta def exportLocalBytes : IO Unit := do
   IO.FS.writeFile "export/local_bytes.json" json.compress
   IO.println "wrote export/local_bytes.json"
 
-/-- The bus IDs the verifier proofs use (`Verifier.rustBusId`), for the check against `BusId`. -/
+/-- The bus ID `Verifier.rustBusId` gives each channel name, for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
   let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "MEMW", "BRANCH",
     "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "CPU32", "REG", "LOCAL_ARE_BYTES",
@@ -192,14 +198,16 @@ meta def registerFini (i : ℕ) : ℕ :=
   else (i * 40503 + 777) % 2 ^ 32
 
 /-- A register's final timestamp, or none for every fifth one, which was never accessed, so
-both branches of `traceRow`'s `getD 1` appear. -/
+both branches of `traceRow`'s `getD 1` appear. The PC is excepted, though `255 % 5 = 0`, so that
+its row's `TS` is not the `1` of the initial token. -/
 meta def registerFinalTs (reg : ℕ) : Option ℕ :=
-  if reg % 5 = 0 then none else some (reg * 977 + 3)
+  if reg % 5 = 0 ∧ reg ≠ 255 then none else some (reg * 977 + 3)
 
 /-- `REGISTER.traceRow` on every row of the table, with the inputs it was taken at, so
 `lean_diff_register` can run `generate_trace` on the same inputs and compare cell by cell.
 `padding_cancels` and the `IS_PC` lemmas are about `traceRow`; this is what ties it to the
-Rust. -/
+Rust. It also carries `exportFinalPcTs`, the constant `register.json` is taken at, and
+`registerBaseAddress` on each register row, for `register_base_address` to be compared with. -/
 meta def exportRegisterTrace : IO Unit := do
   let words := REGISTER.numRegisters * REGISTER.wordsPerRegister
   let rows := (List.range REGISTER.numRows).map fun r =>
@@ -209,11 +217,14 @@ meta def exportRegisterTrace : IO Unit := do
   let finalTs := (List.range REGISTER.numRegisters).map fun row =>
     let reg := REGISTER.registerOfRow row
     Json.arr #[toJson reg, match registerFinalTs reg with | some t => toJson t | none => Json.null]
+  let baseAddress := (List.range REGISTER.numRegisters).map fun row =>
+    REGISTER.registerBaseAddress (REGISTER.registerOfRow row)
   let json := Json.mkObj [("name", "register_trace"), ("numRows", REGISTER.numRows),
-    ("numRegisters", REGISTER.numRegisters), ("pcRow", REGISTER.pcRow),
+    ("numRegisters", REGISTER.numRegisters), ("finalPcTs", REGISTER.exportFinalPcTs),
     ("init", toJson ((List.range words).map registerInit)),
     ("fini", toJson ((List.range words).map registerFini)),
-    ("finalTs", Json.arr finalTs.toArray), ("rows", toJson rows)]
+    ("finalTs", Json.arr finalTs.toArray), ("baseAddress", toJson baseAddress),
+    ("rows", toJson rows)]
   IO.FS.writeFile "export/register_trace.json" json.compress
   IO.println "wrote export/register_trace.json"
 
