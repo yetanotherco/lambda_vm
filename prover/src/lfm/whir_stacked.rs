@@ -676,7 +676,7 @@ pub(crate) fn emit_stacked_verify_chains_any(
                 RootLanes::unpack(b, WrapDigest::from_cells(cells))
             })
             .collect();
-        // Route 2, B7a (`ZF_R2_LEAF=…-chain`): the composed data-shape chain on the run's own
+        // Route 2, B7a: the composed data-shape chain on the run's own
         // wires, its claim and its layout weight from the members' data-shape shares; the
         // differential runs it on a fork, then the native chain, and asserts the claim, `γ′`, the
         // weight at the bounded point, the final value and the outgoing draw equal; otherwise it
@@ -773,7 +773,7 @@ pub(crate) fn emit_stacked_verify_chains_any(
     gamma
 }
 
-/// Route 2, B7a (`ZF_R2_LEAF=…-chain`): a variable-shape group's chain verified by the composed
+/// Route 2, B7a: a variable-shape group's chain verified by the composed
 /// data-shape chain ([`super::l1_open::emit_chain_bounded`]) at its class's envelope
 /// (`cases`: each admitted `h`'s [`super::l1_open::ChainCase`] at the frame's config).
 pub(crate) struct BoundedChain<'a> {
@@ -926,7 +926,7 @@ fn emit_bounded_run(
     // The group's row point: every member's point is its first `n` coordinates (phase C reads a
     // table at `r[..n_T]`); zeros past it up to the height cap (read only under a zero unary cell).
     let np = r2::R0_MAX_POLYS;
-    let cap = super::l1_descriptor::HEIGHT_CAP;
+    let cap = super::l1_kind_records::HEIGHT_CAP;
     let nstack_max = r2::OPENING_STACK_CAP;
     // Heights 0..=27: a one-row member (height 0) is real (P groups). (`LoOneNoFloor`: the
     // review's wrong-fix mutant, test only.)

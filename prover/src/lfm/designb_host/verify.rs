@@ -107,31 +107,38 @@ pub(crate) fn check_macros_pin(
 ) -> Result<(), String> {
     #[cfg(feature = "canon-tiers")]
     if let Some((path, file)) = release_macros()? {
-        let digest = &file.digest;
-        match key.and_then(|k| k.designb_macros()) {
-            Some(pin) if pin == *digest => {
-                MACROS_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            Some(pin) => {
-                return Err(format!(
-                    "the design B release macros {path} (digest {}) are not the ones the verifier \
-                     key pins ({}): refused",
-                    hex32(digest),
-                    hex32(&pin)
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "the design B release macros {path} (digest {}): the verifier key pins no \
-                     release macros: refused",
-                    hex32(digest)
-                ));
-            }
-        }
+        macros_pin_holds(path, &file.digest, key)?;
+        MACROS_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     #[cfg(not(feature = "canon-tiers"))]
     let _ = key;
     Ok(())
+}
+
+/// [`check_macros_pin`]'s rule: the release macros of digest `digest` (the file at `path`) against
+/// the pin of `key`. It touches no state and is built in every test set, so each refusal is
+/// tested without the release files.
+#[cfg(any(test, feature = "canon-tiers"))]
+fn macros_pin_holds(
+    path: &str,
+    digest: &[u8; 32],
+    key: Option<&super::super::verifier_key::VerifierKey>,
+) -> Result<(), String> {
+    let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    match key.and_then(|k| k.designb_macros()) {
+        Some(pin) if pin == *digest => Ok(()),
+        Some(pin) => Err(format!(
+            "the design B release macros {path} (digest {}) are not the ones the verifier key \
+             pins ({}): refused",
+            hex(digest),
+            hex(&pin)
+        )),
+        None => Err(format!(
+            "the design B release macros {path} (digest {}): the verifier key pins no release \
+             macros: refused",
+            hex(digest)
+        )),
+    }
 }
 
 /// ★ The level-1 ROM ([`KEY_ENV`]) is taken only if the verifier key pins the digest of the bytes
@@ -908,7 +915,7 @@ impl LeafSchedule {
     }
 }
 
-/// Level 1's schedule as the prover pages it (page order version 2, change L3): its leaves'
+/// Level 1's schedule as the prover pages it (page order version 2 without the walk, layout v3 under it): its leaves'
 /// affine runs in program order, none crossing a unit edge, those outside the units EXACTLY each
 /// stretch's ([`super::affine_runs_v2`]), never one word a leaf; the units (the groups of the
 /// plan, leaf ranges); and under the walk its units as records at their interfaces (the
@@ -1246,6 +1253,51 @@ fn walk_schedule(
         })
         .as_ref()
         .map_err(Clone::clone)?;
+    // The walk's caches outlive one verify: a file that is refused leaves none of what it added,
+    // and the shape map is dropped at its cap (a file refused after the walk adds to it too).
+    trim_walk_caches(&state.rom, &state.dmap, &state.release, false, DMAP_CAP);
+    let walked = walk_on(state, t_state, plan, of, key, pin);
+    if walked.is_err() {
+        trim_walk_caches(&state.rom, &state.dmap, &state.release, true, DMAP_CAP);
+    }
+    walked
+}
+
+/// The most shape map buckets a walk starts with: honest blocks level off at a few hundred.
+#[cfg(any(test, feature = "canon-tiers"))]
+const DMAP_CAP: usize = 1 << 16;
+
+/// Trim the walk's process caches. `refused`: `rom` keeps only the `release` ids and `dmap` is
+/// cleared. Otherwise `dmap` is cleared when it holds more than `cap` buckets. Both are caches: an
+/// entry dropped is derived again, and the release ids stay.
+#[cfg(any(test, feature = "canon-tiers"))]
+fn trim_walk_caches(
+    rom: &super::Rom,
+    dmap: &super::sched2::DMap,
+    release: &std::collections::HashSet<u128>,
+    refused: bool,
+    cap: usize,
+) {
+    let mut dmap = dmap.lock().unwrap();
+    if refused {
+        rom.lock().unwrap().retain(|h, _| release.contains(h));
+        dmap.clear();
+    } else if dmap.len() > cap {
+        dmap.clear();
+    }
+}
+
+/// [`walk_schedule`] on the process's walk state `state` (made from `t_state`).
+#[cfg(feature = "canon-tiers")]
+fn walk_on(
+    state: &WalkState,
+    t_state: std::time::Instant,
+    plan: &super::super::whir_block::WhirBlockPlan,
+    of: super::super::whir_block::PartsOf,
+    key: &ReleaseKey,
+    pin: Option<KcPin>,
+) -> Result<EntrySchedule, String> {
+    use super::sched2;
     // The release shape table of the plan's ELF, the plan's own (kept a process, by ELF).
     let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     // ★ The K / C replay (review R-KCREPLAY-RO C2): the walk's context carries the bundle the
@@ -2814,6 +2866,75 @@ mod tests {
         let why = pin_then_parse(&file, Some(file.digest), parse).unwrap_err();
         assert_eq!((parsed.get(), why.as_str()), (1, "not a DBROM002 file"));
         assert!(file.take().is_none());
+    }
+
+    /// ★ The release macros are taken only under a key that pins their digest: with no key, under
+    /// a key that pins no macros, and under a key that pins other macros they are refused by name;
+    /// under the key that pins them they are taken.
+    #[test]
+    fn macros_pin_refuses_no_key_no_pin_and_another_pin() {
+        use super::super::super::verifier_key::VerifierKey;
+        let digest = [0xab; 32];
+        let ab = "ab".repeat(32);
+        let why = macros_pin_holds("m.bin", &digest, None).unwrap_err();
+        let unpinned = format!(
+            "the design B release macros m.bin (digest {ab}): the verifier key pins no release \
+             macros: refused"
+        );
+        assert_eq!(why, unpinned);
+        let bare = VerifierKey::new(b"elf");
+        assert_eq!(
+            macros_pin_holds("m.bin", &digest, Some(&bare)).unwrap_err(),
+            unpinned
+        );
+        let other = VerifierKey::new(b"elf").with_designb_macros([0xcd; 32]);
+        assert_eq!(
+            macros_pin_holds("m.bin", &digest, Some(&other)).unwrap_err(),
+            format!(
+                "the design B release macros m.bin (digest {ab}) are not the ones the verifier \
+                 key pins ({}): refused",
+                "cd".repeat(32)
+            )
+        );
+        let pinned = VerifierKey::new(b"elf").with_designb_macros(digest);
+        assert_eq!(macros_pin_holds("m.bin", &digest, Some(&pinned)), Ok(()));
+    }
+
+    /// ★ A refused walk leaves nothing new in the process's caches: `rom` is back to the release
+    /// ids and the shape map is empty. An accepted walk keeps both, up to the shape map's cap.
+    #[test]
+    fn a_refused_walk_leaves_no_new_cache_entries() {
+        let release: std::collections::HashSet<u128> = [1, 2].into_iter().collect();
+        let rom: super::super::Rom =
+            std::sync::Mutex::new([(1, None), (2, None)].into_iter().collect());
+        let dmap: super::super::sched2::DMap = Default::default();
+        let add = |id: u128| {
+            rom.lock().unwrap().insert(id, None);
+            let shape: std::sync::Arc<[u64]> = std::sync::Arc::from(vec![id as u64]);
+            dmap.lock()
+                .unwrap()
+                .entry(id)
+                .or_default()
+                .push((shape, (id, 0)));
+        };
+        add(3);
+        add(4);
+        trim_walk_caches(&rom, &dmap, &release, false, 2);
+        assert_eq!(
+            (rom.lock().unwrap().len(), dmap.lock().unwrap().len()),
+            (4, 2)
+        );
+        trim_walk_caches(&rom, &dmap, &release, false, 1);
+        assert!(
+            dmap.lock().unwrap().is_empty(),
+            "the shape map past its cap"
+        );
+        add(5);
+        trim_walk_caches(&rom, &dmap, &release, true, DMAP_CAP);
+        let mut ids: Vec<u128> = rom.lock().unwrap().keys().copied().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+        assert!(dmap.lock().unwrap().is_empty());
     }
 
     /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.

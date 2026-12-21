@@ -62,9 +62,8 @@ fn put_statement(s: &OwnedBlockStatement, out: &mut Out) -> Result<(), String> {
     s.fused_memory.put(out);
     s.word_memory.put(out);
     s.call_tables.put(out);
-    // Route 2 pair: the split record last, only when present; a reader knows it is there from the
-    // file version ([`super::last_level::FIXED_PAIR_FILE_VERSION`]) or, for the statement alone,
-    // from its five bytes left.
+    // The split record of route 2's removed pair: no reader takes it, and a published file
+    // refuses a statement that has one.
     if let Some(split) = &s.split {
         check_split(split)?;
         out.extend_from_slice(split);

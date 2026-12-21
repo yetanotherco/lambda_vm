@@ -1242,7 +1242,7 @@ pub(crate) fn closing_stack_layout(
 }
 
 /// ★ Lane 125: a closing level's ([`WlfmPrep::Closing`]) shape-only artifacts from its STATED
-/// shape (each LFM chip's chunks and the lean tables' shape, from a fixed key) under the verifier's
+/// shape (each LFM chip's chunks and the lean tables' shape, from a tier file entry) under the verifier's
 /// own `rate`, `levers` and round form, and the closing stack's `roots` (a key constant): what a
 /// parent's program is emitted over. Every derived quantity (heights, counts, config, groups, the
 /// closing stack's tables, layout and domain) is computed here, never read; the identity folds

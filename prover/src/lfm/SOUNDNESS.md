@@ -216,6 +216,10 @@ false under `blake2b-256` and `blake2b-320`):
   file, so its counts are program text and §2's rule covers them. Those
   programs pass the validator when the file is made
   (`levels::build_level_admitting`), not for each block.
+  The pins are checked in two ways: the ROM is pinned before it is parsed
+  (`pin_then_parse`); the other release files (operator-named local files)
+  are parsed first, then refused before any use if their digest is not the
+  one the key pins.
 - **Without one**: every level of the ordinary (statement-bound) chain whose
   columns the verifier evaluates (`WlfmPrep` `Evaluated`, `Digested` or
   `EvaluatedBound`): level 1, the upper levels, the cluster join and the last
@@ -223,10 +227,7 @@ false under `blake2b-256` and `blake2b-320`):
 
 Every builder of a level under the lever reserves the sink (the leaf, and
 without a release key the legs in `wlfm_leg.rs` and the cluster join). Off on
-the fixed chain (its leaf reserves no sink; `fold_in_pieces` refuses the lever
-with a fixed-chain plan), the fixed kinds (`FixedClosing`, `FixedClosingHost`, kept for
-refusals and tests) and the unbound
-chain.
+the unbound chain (`ChainKind::Unbound`, tests).
 
 **The free-column mask.** The verifier takes the free columns from its own
 AIR, never from the proof: `wlfm::witness_mult_columns(interactions, count)` is
@@ -240,7 +241,7 @@ be freed.
 
 - **(Z) the sink.** No instruction writes address 0 and none reads it. The
   leaf builder reserves it (`LfmBuilder::with_witness_mult`, taken by
-  `whir_block`'s leaf builder for every leaf off the fixed chain while
+  `whir_block`'s leaf builder for every leaf while
   `level1_witness_mult_on()`, a superset of where the lever is on). An
   instruction's unused operand also holds 0: its receive gate is 0, so it is
   no read.

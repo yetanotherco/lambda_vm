@@ -28,7 +28,7 @@ env_logger = "0.11"
 # it; `--features cuda` adds the card. `--no-default-features` builds the format without design B,
 # which no release ships (the prover crate's own tests run it).
 default = ["designb-v3"]
-# PoC (Design B): the canonical tier layout (prover and verifier alike).
+# The 160-bit suite's canonical tiers (with `blake2b-320`); under BLAKE3 it comes with `designb-v3`.
 canon-tiers = ["prover/canon-tiers"]
 designb-v3 = ["prover/designb-v3"]
 test-faults = ["prover/test-faults"]

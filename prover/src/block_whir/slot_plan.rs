@@ -1509,7 +1509,7 @@ const _: () = assert!(multilinear::whir_chain::MAX_INDEX_POLYS >= MAXP);
 /// recursion plan's (`whir_block`'s `derive_under`) and the cluster's no-map path: each group's
 /// commit-time label ([`frame_labels`]), derived from the accepted frame. It refuses NOTHING (the
 /// lead's ruling D14): the statement rules only the route-2 leaf needs ([`r2_statement_checks`])
-/// are GOVERNANCE (`whir_block::r2_leaf_governs`): a statement failing one is not governed and
+/// are GOVERNANCE (`whir_block::r2_governs_in`): a statement failing one is not governed and
 /// takes today's leaf, so the default verifier's accept set is main's.
 pub(crate) fn l1_admit(
     frame: &crate::block_whir::BlockFrame,

@@ -68,9 +68,10 @@ pub const TAIL_LOG: u32 = 12;
 /// kinds pricing in ROUTE2-PROTO-log).
 pub const ROUTE2_L1_TAIL_LOG: u32 = 16;
 
-/// Route 2's fixed chain's lean tail log from level 3 on ([`super::levels::chain_lean_tail`]):
-/// level 1's, so the final level's lean families take one padded chunk each below 2^16 (fewer
-/// tables, and the final file carries 1 + 24 B a column of each table).
+/// The upper levels' lean tail log the 160-bit shape tests take (`close160_tests`): level 1's, so
+/// the final level's lean families take one padded chunk each below 2^16. Test only: the fixed
+/// chain that used it is gone.
+#[cfg(test)]
 pub const ROUTE2_FIXED_UPPER_TAIL_LOG: u32 = ROUTE2_L1_TAIL_LOG;
 
 // The tail is a chunk under each family's cap, and above the smallest chunk
@@ -1036,15 +1037,6 @@ impl HeldTable {
             self,
             HeldTable::Wide(Box::new(TraceTable::new_main(Vec::new(), 1, 1))),
         )
-    }
-
-    /// A wide table's cells, for a test that corrupts one: `None` if narrow.
-    #[cfg(test)]
-    pub fn wide_mut(&mut self) -> Option<&mut TraceTable<F, E>> {
-        match self {
-            HeldTable::Wide(t) => Some(t.as_mut()),
-            HeldTable::Narrow(_) | HeldTable::Records(_) => None,
-        }
     }
 }
 

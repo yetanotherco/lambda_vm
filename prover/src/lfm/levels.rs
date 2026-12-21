@@ -220,8 +220,7 @@ fn known_last(stop: LevelStop, index: usize) -> bool {
 }
 
 /// ★ A level chain's KIND (design `D-ROUTE2-CLOSING-fable` D-b): what binds each level and which
-/// keyed cuts it takes. A verifier constant of the chain: level 1's from the plan (and, for the
-/// fixed chain, the key), each later level's from its child's artifacts ([`Self::after`]); never
+/// keyed cuts it takes. A verifier constant of the chain: level 1's from the plan, each later level's from its child's artifacts ([`Self::after`]); never
 /// read from the environment or a proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChainKind {
@@ -287,8 +286,8 @@ pub(crate) fn level1_kind(plan: &WhirBlockPlan) -> ChainKind {
 
 /// The levers level `index` proves under, the last when `is_last`, in a chain of kind `kind`
 /// ([`ChainKind`]): its binding ([`levers_bound_uncut`]) and its keyed cuts, [`level_cuts`] for
-/// today's chain and the fixed chain alike (D-b: cost only; the identity folds the shape), none
-/// for the unbound chain.
+/// today's chain and the tier chain (`TierClosing`) alike (D-b: cost only; the identity folds the
+/// shape), none for the unbound chain.
 pub(crate) fn levers_bound(
     last: LastLevel,
     kind: impl Into<ChainKind>,
@@ -332,8 +331,8 @@ pub(crate) const fn level1_witness_mult_on() -> bool {
 /// The witness-multiplicity lever of level `index` of a chain of `kind` bound per `prep`: on for
 /// EVERY level of a statement-bound chain whose columns the verifier evaluates (`Evaluated`,
 /// `Digested`, `EvaluatedBound`: level 1, every upper level, the join and the last level; `index`
-/// and `is_last` do not enter), in a build where [`level1_witness_mult_on`]; off for the fixed
-/// chain, the unbound chain and a prepared-stack binding.
+/// and `is_last` do not enter), in a build where [`level1_witness_mult_on`]; off for the
+/// unbound chain and a prepared-stack binding.
 fn level1_witness_mult(kind: ChainKind, index: usize, is_last: bool, prep: WlfmPrep) -> bool {
     // PoC (review B2): every level of today's chain, the last included.
     let _ = (index, is_last);
@@ -373,8 +372,7 @@ pub(crate) fn chain_lean_tail(kind: ChainKind, index: usize) -> Option<u32> {
 
 /// [`levers_bound`] before its keyed cuts.
 fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLevers {
-    // Compression 3's own query grind is design W's ([`super::last_level::W_LAST_GRIND`]): the
-    // fixed chain of the same profile keeps the format's.
+    // Compression 3's own query grind is design W's ([`super::last_level::W_LAST_GRIND`]).
     match kind {
         // Design B change U: one closing stack a level, the last host-verified on its roots.
         ChainKind::TierClosing if !is_last => WlfmLevers {
@@ -2123,7 +2121,7 @@ fn level_more(stop: LevelStop, count: usize, last: &WlfmBuild) -> bool {
     match stop {
         LevelStop::Levels(n) => count < n.clamp(1, MAX_LEVELS),
         LevelStop::Groups(g) => count < MAX_LEVELS && last.artifacts.sizes.len() > g,
-        // Today's chain goes on past a digested level, the fixed chain past a closing one
+        // Today's chain goes on past a digested level, the tier chain (`TierClosing`) past a closing one
         // ([`ChainKind`]); the unbound chain's stacked levels never take the wrap.
         LevelStop::Wrap { .. } => {
             matches!(last.artifacts.prep, WlfmPrep::Digested | WlfmPrep::Closing)
@@ -2359,8 +2357,8 @@ pub const CARD_BUDGET_ENV: &str = "LAMBDA_VM_LEVELS_CARD_BUDGET_PCT";
 pub const LEVELS_CARD_BUDGET_DEFAULT_PCT: u64 = 85;
 
 /// The last level's share of the card while it proves, when the levels' share is the default
-/// (PoC, lane 121): 90 % under the 160-bit suite (`blake2b-320`), none elsewhere. The 160 fixed
-/// chain's last level argues every table in one c5 2^30-cells bin, whose GKR trees needed about
+/// (PoC, lane 121): 90 % under the 160-bit suite (`blake2b-320`), none elsewhere. Measured on the
+/// removed 160 fixed chain: its last level argues every table in one c5 2^30-cells bin, whose GKR trees needed about
 /// 0.6 GB more than 85 % gave them, and one was built on the host (+0.7 s a proof). At 88 % the
 /// fixed chain's Evaluated last level still built its last one or two small trees (25 MB promises,
 /// 11-17 MB left in the ledger) on the host, about 0.05 s each; at 90 % none, the pool's peak
@@ -7751,8 +7749,7 @@ pub(crate) fn prove_levels_with_base<T>(
 /// it proves.
 pub(crate) struct BaseSinks<'a> {
     /// The final statement and the prover's prepared roots, ONCE, as soon as both are final:
-    /// level 1's plan (the fixed route's decision among it, [`fixed_level_plan`]), program and
-    /// build start here.
+    /// level 1's plan, program and build start here.
     pub(crate) observe: crate::block_whir::StatementObserver<'a>,
     /// The base's predicted statement (one machine's early statement), when the driver asks for
     /// it (`None` otherwise); a base that has none never calls it.
