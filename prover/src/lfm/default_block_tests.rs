@@ -399,7 +399,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
                 "let format = crate::block_whir::BlockFormat::DEFAULT;",
                 "let last = compression.last();",
                 "compression.stop(),",
-                "CapMux::Packed",
+                "LEVEL_CAP_MUX",
             ][..],
         ),
         (
@@ -2892,7 +2892,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
         &elf,
         &crate::block_whir::BlockFormat::DEFAULT,
         file.statement.view(),
-        super::merkle_cap::CapMux::Packed,
+        super::merkle_cap::LEVEL_CAP_MUX,
     )
     .expect("the default verifier's plan");
     let t0 = std::time::Instant::now();
@@ -3025,7 +3025,7 @@ fn level_1_in_pieces_costs_on_a_real_block() {
         &elf,
         &crate::block_whir::BlockFormat::DEFAULT,
         file.statement.view(),
-        super::merkle_cap::CapMux::Packed,
+        super::merkle_cap::LEVEL_CAP_MUX,
     )
     .expect("the default verifier's plan");
     pieces_costs(&plan, &points, true, workers);
@@ -3239,7 +3239,7 @@ fn default_plan(
         elf,
         &crate::block_whir::BlockFormat::DEFAULT,
         statement,
-        super::merkle_cap::CapMux::Packed,
+        super::merkle_cap::LEVEL_CAP_MUX,
     )
     .expect("the default verifier's plan")
 }

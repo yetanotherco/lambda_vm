@@ -42,22 +42,30 @@ pub fn cap_root_permutations(nodes: usize) -> usize {
 }
 
 /// How a BLAKE3 opening is checked against its tree's cap: [`CapMux::Packed`]
-/// unless a deriver names another (`LfmBuilder::with_cap_mux`).
+/// unless a deriver names another (`LfmBuilder::with_cap_mux`); a block
+/// plan names [`LEVEL_CAP_MUX`] unless its deriver names another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapMux {
     /// A balanced `Select` tree over both digest words: `2·(2^c − 1)` rows an
     /// opening. The rollback.
     Plain,
     /// The same tree over PACKED digests ([`pack_digest`]): one word a node,
-    /// `2^c − 1` rows an opening. The default.
+    /// `2^c − 1` rows an opening. A builder's default; the range leaves'
+    /// (`cluster_levels`) check.
     Packed,
     /// An indexed read of a lookup table of the packed nodes
     /// (`LfmBuilder::cap_table` / `cap_read`): one `LEAN_CAP_READ` row and
     /// `c − 1` index `mul_add`s an opening, one `LEAN_CAP` row a node a tree.
     /// Lean BLAKE3 programs only (the tables are lean tables); any other
-    /// program takes [`CapMux::Packed`].
+    /// program takes [`CapMux::Packed`]. The levels' check ([`LEVEL_CAP_MUX`]).
     Indexed,
 }
+
+/// The cap check a block plan's programs take when its deriver names none:
+/// level 1's leaf and, through the plan's children, the legs above it. The
+/// levels prover derives with none and the levels verifier names this, so
+/// both derive the same programs.
+pub(crate) const LEVEL_CAP_MUX: CapMux = CapMux::Indexed;
 
 #[cfg(test)]
 thread_local! {
