@@ -15,11 +15,7 @@ pub fn kc_bundle_of_proofs(
     key: &VerifierKey,
     proofs: &[Vec<u8>],
 ) -> Result<(Vec<u8>, String), String> {
-    #[cfg(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    ))]
+    #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
     {
         use super::designb_host::verify::{check_every_release_macro, release_key, release_macros};
         use super::kc_bundle::{ReleaseIds, collect_begin, collect_finish};
@@ -71,11 +67,7 @@ pub fn kc_bundle_of_proofs(
         );
         Ok((out, line))
     }
-    #[cfg(not(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    )))]
+    #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
     {
         let _ = (elf, key, proofs);
         Err("kcbundle needs the design B walk (build with --features canon-tiers)".into())
@@ -129,11 +121,7 @@ pub fn kc_release_gate(
     if key.designb_kc_bundle().is_none() {
         return Err("KC RELEASE GATE: refused: the verifier key pins no K / C bundle".into());
     }
-    #[cfg(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    ))]
+    #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
     {
         use super::kc_bundle::{
             GATE_HITS, GATE_WALKS, GateWalks, KC_SHADOW_ARM, gate_verdict, release_bundle,
@@ -214,11 +202,7 @@ pub fn kc_release_gate(
         );
         Ok(lines)
     }
-    #[cfg(not(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    )))]
+    #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
     {
         let _ = (elf, prover_bundle, proofs);
         Err(

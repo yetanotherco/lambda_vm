@@ -36,7 +36,7 @@
 
 // The generation (`collect_*`) and the source field are read by `kc_release` (canon-tiers).
 #![cfg_attr(
-    not(all(feature = "canon-tiers", not(feature = "blake2b-320"))),
+    not(feature = "canon-tiers"),
     allow(dead_code)
 )]
 

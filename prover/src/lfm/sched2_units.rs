@@ -1322,7 +1322,7 @@ type PrepCell = std::sync::OnceLock<Result<Arc<Prep>, String>>;
 /// ([`MacroFile::get`]), then its structure under the ROM and its memory premises ([`Prep::of`]).
 /// A verify does this for the records its block asks for, so a release does it for all of them.
 /// Returns the number of records; a bad one is refused by its number.
-#[cfg(any(test, all(feature = "parallel", not(feature = "blake2b-320"))))]
+#[cfg(any(test, feature = "parallel"))]
 pub(crate) fn check_macros(
     file: &MacroFile,
     rom: &RomMap,

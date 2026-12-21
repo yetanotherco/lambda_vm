@@ -35,9 +35,9 @@ pub fn allow_no_bundle() -> Result<(), String> {
 /// The name of the bundle this process proves with ([`super::kc_bundle::loaded_name`]), for a
 /// prover's own log; `None` without one.
 pub fn bundle_name() -> Option<&'static str> {
-    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[cfg(feature = "canon-tiers")]
     return super::kc_bundle::loaded_name();
-    #[cfg(not(all(feature = "canon-tiers", not(feature = "blake2b-320"))))]
+    #[cfg(not(feature = "canon-tiers"))]
     None
 }
 
@@ -47,9 +47,9 @@ pub fn bundle_name() -> Option<&'static str> {
 /// causes and the pinned bundle's name are added there. Only words: the verdict is the caller's,
 /// and nothing is read from the file.
 pub(crate) fn last_proof_refusal(why: String) -> String {
-    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[cfg(feature = "canon-tiers")]
     let pinned = super::kc_bundle::pinned_bundle().and_then(|_| bundle_name());
-    #[cfg(not(all(feature = "canon-tiers", not(feature = "blake2b-320"))))]
+    #[cfg(not(feature = "canon-tiers"))]
     let pinned = None;
     with_both_causes(why, pinned)
 }
@@ -75,7 +75,7 @@ pub(crate) fn refuse_without_bundle() -> Result<(), String> {
 }
 
 fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
-    if !cfg!(all(feature = "designb-v3", not(feature = "blake2b-320"))) || given || allowed {
+    if !cfg!(feature = "designb-v3") || given || allowed {
         return Ok(());
     }
     let (name, env) = FILES[BUNDLE];
@@ -279,7 +279,7 @@ impl ReleaseFiles {
     /// one kept with the parsed bytes (no path is read again). A file that does not load is an
     /// error that names it.
     pub(crate) fn loaded() -> Result<Self, String> {
-        #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+        #[cfg(feature = "canon-tiers")]
         {
             use super::{cluster_levels, designb_host::verify, designb_tier, kc_bundle};
             let read: [fn() -> Result<Option<[u8; 32]>, String>; FILES.len()] = [
@@ -301,7 +301,7 @@ impl ReleaseFiles {
             }
             Ok(out)
         }
-        #[cfg(not(all(feature = "canon-tiers", not(feature = "blake2b-320"))))]
+        #[cfg(not(feature = "canon-tiers"))]
         Ok(Self::default())
     }
 
@@ -316,7 +316,7 @@ impl ReleaseFiles {
     /// pins, the bundle is given exactly when the key pins one, and what every proof of this build
     /// needs is there. An error names the file.
     pub(crate) fn held_to(&self, key: &VerifierKey) -> Result<(), String> {
-        let v3 = cfg!(all(feature = "designb-v3", not(feature = "blake2b-320")));
+        let v3 = cfg!(feature = "designb-v3");
         for (file, pin, needed) in [
             (MACROS, key.designb_macros(), v3),
             (BUNDLE, key.designb_kc_bundle(), false),
@@ -409,7 +409,7 @@ impl ReleaseFiles {
     pub(crate) fn hold_loaded(key: &VerifierKey) -> Result<(), String> {
         let files = Self::loaded()?;
         files.held_to(key)?;
-        #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+        #[cfg(feature = "canon-tiers")]
         if let Some((path, bundle)) = super::kc_bundle::release_bundle()? {
             super::designb_host::verify::bundle_is_for(path, bundle, key)?;
         }
@@ -668,7 +668,7 @@ pub(crate) mod tests {
         bundle_rule(true, false).unwrap();
         bundle_rule(false, true).unwrap();
         let refused = bundle_rule(false, false);
-        if cfg!(all(feature = "designb-v3", not(feature = "blake2b-320"))) {
+        if cfg!(feature = "designb-v3") {
             let e = refused.unwrap_err();
             assert!(
                 e.contains(FILES[BUNDLE].1) && e.contains("--no-kc-bundle"),

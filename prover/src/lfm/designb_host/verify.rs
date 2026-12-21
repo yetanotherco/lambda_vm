@@ -69,11 +69,7 @@ pub(crate) fn release_macros() -> Result<Option<&'static LoadedMacros>, String> 
 /// release ROM, and under layout v3 its closed items
 /// ([`super::sched2::kcclose::ClosedLib::check_every`]): the release's own check, since a verify
 /// checks only the records its block asks for. Returns the number of records.
-#[cfg(all(
-    feature = "parallel",
-    feature = "canon-tiers",
-    not(feature = "blake2b-320")
-))]
+#[cfg(all(feature = "parallel", feature = "canon-tiers"))]
 pub(crate) fn check_every_release_macro() -> Result<usize, String> {
     let rom = release_key()?.ok_or("no design B ROM (LAMBDA_DESIGNB_KEY)")?;
     let (path, file) =
