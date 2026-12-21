@@ -201,6 +201,28 @@ pub(crate) fn bundle_is_for(
     Ok(())
 }
 
+/// [`check_kc_pin`]'s rule for a bundle given under a key that pins one: the parsed bytes' digest
+/// is the key's `pin`, and the bundle was made for the key's release ([`bundle_is_for`]). It
+/// touches no state, so the release gate asks it before it reads a proof.
+#[cfg(all(feature = "parallel", feature = "canon-tiers"))]
+pub(crate) fn kc_pin_holds(
+    path: &str,
+    b: &super::super::kc_bundle::KcBundle,
+    pin: [u8; 32],
+    key: &super::super::verifier_key::VerifierKey,
+) -> Result<(), String> {
+    use super::super::kc_bundle::hex;
+    if pin != b.file_digest {
+        return Err(format!(
+            "the design B K / C bundle {path} (digest {}) is not the one the verifier key pins \
+             ({}): refused",
+            hex(&b.file_digest),
+            hex(&pin)
+        ));
+    }
+    bundle_is_for(path, b, key)
+}
+
 /// ★ kcsound stage 3: the K / C bundle ([`super::super::kc_bundle::KC_BUNDLE_ENV`]) is taken only
 /// under a version-7 verifier key that pins the digest of the bytes this process parsed
 /// ([`super::super::verifier_key::VerifierKey::designb_kc_bundle`]); a key that pins one needs the
@@ -233,16 +255,7 @@ pub(crate) fn check_kc_pin(
                 ));
             }
             (Some((path, b)), Some(pin)) => {
-                if pin != b.file_digest {
-                    return Err(format!(
-                        "the design B K / C bundle {path} (digest {}) is not the one the verifier \
-                         key pins ({}): refused",
-                        hex(&b.file_digest),
-                        hex(&pin)
-                    ));
-                }
-                let key = key.expect("a pin has a key");
-                bundle_is_for(path, b, key)?;
+                kc_pin_holds(path, b, pin, key.expect("a pin has a key"))?;
                 KC_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
@@ -2294,6 +2307,47 @@ mod tests {
         let e = rom_pin_holds("rom.bin", &parsed, Some(other)).unwrap_err();
         assert!(e.contains("is not the one the verifier key pins"), "{e}");
         assert!(rom_pin_holds("rom.bin", &parsed, Some(parsed)).is_ok());
+    }
+
+    /// ★ The K / C bundle's rule under a key that pins one, as the verify entries and the release
+    /// gate ask it: a bundle whose bytes are not the pinned ones is refused, and so is the pinned
+    /// bundle of another release (its ELF, ROM or macros are not the key's own).
+    #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
+    #[test]
+    fn a_bundle_off_the_keys_pin_or_release_is_refused() {
+        use super::super::super::kc_bundle::{
+            KC_SOURCE_DIGEST, KcBundle, ReleaseIds, write_bundle,
+        };
+        use super::super::super::verifier_key::VerifierKey;
+        let elf = b"the guest";
+        let ids = ReleaseIds {
+            elf: *blake3::hash(elf).as_bytes(),
+            shape_table: [2; 32],
+            rom: [3; 32],
+            macros: [4; 32],
+        };
+        let none = std::collections::BTreeMap::new();
+        let bytes = write_bundle(&ids, &KC_SOURCE_DIGEST, &none, &none, &none, &[]);
+        let b = KcBundle::parse(&bytes).expect("an empty bundle of this build");
+        let key = |elf: &[u8], rom: u8| {
+            VerifierKey::new(elf)
+                .with_designb_rom([rom; 32])
+                .with_designb_macros([4; 32])
+                .with_designb_kc_bundle(b.file_digest)
+        };
+        assert_eq!(
+            kc_pin_holds("kc.bin", &b, b.file_digest, &key(elf, 3)),
+            Ok(())
+        );
+        let why = kc_pin_holds("kc.bin", &b, [9; 32], &key(elf, 3)).unwrap_err();
+        assert!(
+            why.contains("is not the one the verifier key pins"),
+            "{why}"
+        );
+        let why = kc_pin_holds("kc.bin", &b, b.file_digest, &key(b"another guest", 3)).unwrap_err();
+        assert!(why.contains("was made for another ELF"), "{why}");
+        let why = kc_pin_holds("kc.bin", &b, b.file_digest, &key(elf, 5)).unwrap_err();
+        assert!(why.contains("was made for another ROM"), "{why}");
     }
 
     /// A one-chip body (chip CONST) of one row: `cells` as (constant, word), `n_words` words.

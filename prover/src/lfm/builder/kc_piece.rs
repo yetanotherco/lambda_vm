@@ -2007,12 +2007,15 @@ impl PieceRelease {
         (self.entries.len(), self.hints.len())
     }
 
-    /// Every template's key digest and label, in the entries' order.
+    /// Every template's key digest, label and whether it holds leaves (its release form's stamp: the
+    /// walk can give a call of it the template's leaves in place of its body), in the entries'
+    /// order. A template without leaves is never stamped: every call of it runs its body.
     #[cfg(feature = "canon-tiers")]
-    pub(crate) fn labels(&self) -> Vec<([u8; 32], String)> {
+    pub(crate) fn labels(&self) -> Vec<([u8; 32], String, bool)> {
         let label = |e: &PieceEntry| {
             let label = key_label(&e.words).expect("a parsed key starts with its label");
-            (e.digest, String::from_utf8_lossy(&label).into_owned())
+            let label = String::from_utf8_lossy(&label).into_owned();
+            (e.digest, label, e.t.stamp.is_some())
         };
         self.entries.iter().map(label).collect()
     }
