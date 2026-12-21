@@ -5607,11 +5607,8 @@ fn emit_local_challenges(
     };
     if let Some(mut twin) = data_twin {
         let (zd, ad) = (twin.sample_ext(b), twin.sample_ext(b));
-        let check = true;
-        if check {
-            b.assert_eq_ext(zd, z);
-            b.assert_eq_ext(ad, alpha);
-        }
+        b.assert_eq_ext(zd, z);
+        b.assert_eq_ext(ad, alpha);
     }
     Ok(LocalChallenges {
         point,
@@ -6270,7 +6267,6 @@ fn r2_front_live(
     let frame = &plan.frame;
     let classes = crate::block_whir::slot_plan::frame_classes(frame);
     let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
-    let constant = false;
     let mut live = Vec::new();
     for (g, layout) in frame.stack_layouts.iter().enumerate() {
         let slots = plan.answer_slots(g);
@@ -6296,14 +6292,6 @@ fn r2_front_live(
         for p in 0..slots {
             if p < *ts.start() {
                 live.push(None);
-                continue;
-            }
-            // Never on now (the card arm `desc-open-t-nofront` that read the layout's `t` is removed).
-            if constant {
-                use crate::tables::types::FE;
-                live.push(Some(
-                    b.felt_const(FE::from(u64::from(layout.num_polys() > p))),
-                ));
                 continue;
             }
             let mut bit = None;
@@ -9431,7 +9419,6 @@ fn emit_r2_local_stream_diff(
             draw_at: Vec::new(),
         });
     }
-    let drop_asserts = false;
     let mut t = own.clone();
     let (claims, dual) = super::route2_routing::emit_routed_stream(
         b,
@@ -9441,14 +9428,6 @@ fn emit_r2_local_stream_diff(
         &members,
         RouteMutation::Honest,
     );
-    // TEST FAULT (D12.1; must not exist in any PR): `local-claim-bump[-noassert]` moves the first
-    // local member's data-shape claim p by one AFTER the stream (the ladder's own checks pass: the
-    // pre-stream arms above are refused by them first), so only the equality to native refuses.
-    #[allow(unused_mut)]
-    let mut claims = claims;
-    if drop_asserts {
-        return Ok(Some(u_cap));
-    }
     for (j, (point, p, q)) in native.iter().enumerate() {
         let c = &claims[unit_of[j]];
         if !c.combine.is_empty() || c.point.len() < point.len() {
@@ -11789,17 +11768,7 @@ fn emit_leaf_tail(
     };
     if carrier && checks.target {
         let target = match r2_tail {
-            Some((out, _)) => {
-                let constant = false;
-                if constant {
-                    eprintln!(
-                        "R2FAULT out-byte-bump-commitconst: the COMMIT target from constants"
-                    );
-                    emit_expected(b, &plan.public_output, 0, z, alpha)
-                } else {
-                    emit_expected_cells(b, out, 0, z, alpha)
-                }
-            }
+            Some((out, _)) => emit_expected_cells(b, out, 0, z, alpha),
             None if b.uniform_literals() => {
                 // The output's bytes are literal slots; the fingerprint reads them as cells.
                 let out = out_byte_lits(b, &plan.public_output);
