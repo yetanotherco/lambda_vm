@@ -92,11 +92,19 @@ pub fn kc_bundle_of_proofs(
 
 /// The ROM pin a verifier key holds for the design B level-1 ROM file `rom` (`DBROM003`): its index
 /// digest, which covers every body through the body's own digest in the index (`lean_plan
-/// rompin`). Reads the header and the index only; a file whose index does not read is an error.
+/// rompin`). Given only for a file the verifier's reader takes whole: the index (ids strictly
+/// increasing, bodies tiling the file), every body held to its index digest, and every body's rules
+/// (lengths, cells, words, canonical constants, the body under its own template id).
 pub fn designb_rom_pin(rom: &[u8]) -> Result<[u8; 32], String> {
     #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
     {
-        super::designb_host::verify::rom_index(rom).map(|i| i.digest)
+        use super::designb_host::verify::{parse_rom, rom_index};
+        let index = rom_index(rom)?;
+        let bodies = parse_rom(rom)?;
+        if bodies.len() != index.bodies.len() {
+            return Err("the ROM's bodies are not its index's".into());
+        }
+        Ok(index.digest)
     }
     #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
     {

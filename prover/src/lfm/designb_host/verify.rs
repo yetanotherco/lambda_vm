@@ -305,9 +305,9 @@ pub(crate) struct ReleaseKey {
     pub(crate) path: String,
 }
 
-/// The ROM file [`KEY_ENV`] names, as read: its path, its index digest ([`rom_index`]: the header
-/// and the index only, no body; an error when they do not read), and the bytes themselves until
-/// [`release_key`] parses them.
+/// The ROM file [`KEY_ENV`] names, as read: its path, its index digest ([`index_pin`]: the index
+/// bytes hashed, nothing parsed; an error when the file is too short to hold the index its header
+/// counts), and the bytes themselves until [`release_key`] parses them.
 pub(crate) struct RomRead {
     path: String,
     digest: Result<[u8; 32], String>,
@@ -319,7 +319,7 @@ impl RomRead {
     fn of(path: String, bytes: Vec<u8>, read: std::time::Duration) -> Self {
         Self {
             path,
-            digest: rom_index(&bytes).map(|i| i.digest),
+            digest: index_pin(&bytes),
             read,
             bytes: std::sync::Mutex::new(Some(bytes)),
         }
@@ -420,27 +420,11 @@ pub(crate) struct RomIndex {
 /// header digest that is not the one recomputed, ids not strictly increasing, and body lengths
 /// that do not tile the rest of the file exactly. Looks at no body's bytes.
 pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
-    let magic = d.get(..8).ok_or("truncated at byte 0")?;
-    if magic == b"DBROM002" {
-        return Err(
-            "a DBROM002 file (the ROM format before per-body digests): refused; give the release's \
-             DBROM003 ROM"
-                .into(),
-        );
-    }
-    if magic != ROM_MAGIC {
-        return Err("not a DBROM003 file".into());
-    }
-    let head = d.get(8..48).ok_or("truncated at byte 8")?;
-    let want: [u8; 32] = head[..32].try_into().expect("32 bytes");
-    let n = u64::from_le_bytes(head[32..].try_into().expect("8 bytes"));
-    let index_len = usize::try_from(n)
-        .ok()
-        .and_then(|n| n.checked_mul(ROM_ENTRY))
-        .filter(|&l| l <= d.len() - 48)
-        .ok_or_else(|| format!("an index of {n} bodies past the file's end"))?;
+    let digest = index_pin(d)?;
+    let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
+    let n = u64::from_le_bytes(d[40..48].try_into().expect("8 bytes"));
+    let index_len = n as usize * ROM_ENTRY;
     let index = &d[48..48 + index_len];
-    let digest = index_digest(n, index);
     if digest != want {
         return Err("the ROM index digest differs from its header".into());
     }
@@ -469,6 +453,37 @@ pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
         return Err(format!("{} bytes past the last body", d.len() - at));
     }
     Ok(RomIndex { digest, bodies })
+}
+
+/// ★ The digest a verifier key's ROM pin holds for the `DBROM003` file `d`: the index bytes hashed
+/// ([`index_digest`]) as the header's count delimits them, with nothing else read (no id, length or
+/// body looked at), so the pin is checked before any structure of the file is parsed
+/// ([`pin_then_parse`]); [`rom_index`] then parses the index of a pinned file. Refuses another magic
+/// (`DBROM002` by name) and an index past the file's end.
+pub(crate) fn index_pin(d: &[u8]) -> Result<[u8; 32], String> {
+    let magic = d.get(..8).ok_or("truncated at byte 0")?;
+    if magic == b"DBROM002" {
+        return Err(
+            "a DBROM002 file (the ROM format before per-body digests): refused; give the release's \
+             DBROM003 ROM"
+                .into(),
+        );
+    }
+    if magic != ROM_MAGIC {
+        return Err("not a DBROM003 file".into());
+    }
+    let n = u64::from_le_bytes(
+        d.get(40..48)
+            .ok_or("truncated at byte 40")?
+            .try_into()
+            .expect("8 bytes"),
+    );
+    let index = usize::try_from(n)
+        .ok()
+        .and_then(|n| n.checked_mul(ROM_ENTRY))
+        .and_then(|l| d.get(48..48usize.checked_add(l)?))
+        .ok_or_else(|| format!("an index of {n} bodies past the file's end"))?;
+    Ok(index_digest(n, index))
 }
 
 /// ★ A `DBROM003` file's bodies ([`rom_index`] first): each body's bytes held to its index digest,
@@ -1671,7 +1686,12 @@ fn walk_on(
         .v2
         .as_ref()
         .ok_or("design B verify: layout v3 needs the walk's units")?;
-    let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &key.rom, workers)
+    // Shipped closed items only from the bundle this walk's pin put in its context.
+    #[cfg(feature = "parallel")]
+    let shipped = kc.bundle();
+    #[cfg(not(feature = "parallel"))]
+    let shipped = None;
+    let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &key.rom, workers, shipped)
         .map_err(|e| format!("design B verify: {e}"))?;
     eprintln!("DBV L1 V3: {line}");
     let v3 = Some(v3);
@@ -3055,6 +3075,42 @@ mod tests {
         assert_eq!(parsed.get(), 1);
         assert!(why.contains("not its index digest's"), "{why}");
         assert!(file.take().is_none());
+        // `rompin` gives no pin for that file: its bodies are checked first.
+        let tampered = {
+            let mut b = rom_file([(body_id(&a), &a)].into_iter());
+            let last = b.len() - 1;
+            b[last] ^= 1;
+            b
+        };
+        assert_eq!(index_pin(&tampered), Ok(pin));
+        let e = crate::lfm::kc_release::designb_rom_pin(&tampered).expect_err("no pin");
+        assert!(e.contains("not its index digest's"), "{e}");
+        let honest = rom_file([(body_id(&a), &a)].into_iter());
+        assert_eq!(crate::lfm::kc_release::designb_rom_pin(&honest), Ok(pin));
+        // The pin is taken over the index bytes before their structure is read: an index whose
+        // ids go back is refused by the pin under another key, and by the parser only under its
+        // own pin.
+        let b2 = body(&[(0, 3), (5, NONE)], 4);
+        let (lo, hi) = {
+            let (x, y) = ((body_id(&a), &a), (body_id(&b2), &b2));
+            if x.0 < y.0 { (x, y) } else { (y, x) }
+        };
+        let back = RomRead::of(
+            "rom.bin".into(),
+            rom_raw(&[(hi.0, body_bytes(hi.1)), (lo.0, body_bytes(lo.1))]),
+            std::time::Duration::ZERO,
+        );
+        let own = *back.digest.as_ref().expect("the index bytes hash");
+        let why = pin_then_parse(&back, Some(pin), || panic!("parsed")).unwrap_err();
+        assert!(
+            why.contains("is not the one the verifier key pins"),
+            "{why}"
+        );
+        let why = pin_then_parse(&back, Some(own), || {
+            parse_rom(&back.take().expect("the bytes")).map(|_| ())
+        })
+        .unwrap_err();
+        assert!(why.contains("not strictly increasing"), "{why}");
         // A file whose index does not read: refused by name, never parsed, whatever the pin.
         let junk = RomRead::of(
             "rom.bin".into(),

@@ -1672,6 +1672,7 @@ pub(crate) fn verifier_v3(
     v2: &units::V2,
     rom: &RomMap,
     workers: usize,
+    shipped: Option<&'static crate::lfm::kc_bundle::KcBundle>,
 ) -> Result<(V3, String), String> {
     let parts = v2
         .parts
@@ -1696,8 +1697,9 @@ pub(crate) fn verifier_v3(
          macros given: refused",
     )?;
     let before = lib.made();
-    // The pinned K / C bundle's shipped items, when it holds a record's: checked like a search's.
-    let closed = super::kcclose::closed_of(&keys, crate::lfm::kc_bundle::pinned_bundle())?;
+    // `shipped`: the K / C bundle the walk's pin put in its context; its items, when it holds a
+    // record's, are checked like a search's.
+    let closed = super::kcclose::closed_of(&keys, shipped)?;
     let reds = lib.reduced(&closed)?;
     let now = lib.made();
     // The full check also resolves every word of each item, to hold its class's reduction to them.

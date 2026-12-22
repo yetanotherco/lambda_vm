@@ -686,6 +686,10 @@ pub(crate) fn decode(d: &[u8], leaves: usize) -> Result<KcClosed, String> {
     };
     let u32_of = |x: u64| u32::try_from(x).map_err(|_| bad("a number past 32 bits"));
     let n_ids = count(&mut at, &mut var)?;
+    // Every listed body is some leaf's.
+    if n_ids > leaves {
+        return Err(bad("more bodies than the record's leaves"));
+    }
     let mut ids = Vec::with_capacity(n_ids);
     for _ in 0..n_ids {
         let s = d.get(at..at + 16).ok_or_else(|| bad("truncated"))?;
@@ -698,16 +702,24 @@ pub(crate) fn decode(d: &[u8], leaves: usize) -> Result<KcClosed, String> {
     }
     let mut used = vec![false; ids.len()];
     let n_items = count(&mut at, &mut var)?;
+    // Every reservation below is bounded by the record's leaf count (each item holds a leaf at
+    // least; the leaves of the items read so far never pass it), not by the entry's length.
+    if n_items > leaves {
+        return Err(bad("more items than the record's leaves"));
+    }
     let mut items = Vec::with_capacity(n_items);
+    let mut seen = 0usize;
     for _ in 0..n_items {
         let per = u32_of(var(&mut at)?)?;
         let n = u32_of(var(&mut at)?)?;
         if per == 0 || n == 0 {
             return Err(bad("an item of no leaf or no repeat"));
         }
-        if per as usize > d.len() - at {
-            return Err(bad("a count past the bytes left"));
-        }
+        seen = (per as usize)
+            .checked_mul(n as usize)
+            .and_then(|l| seen.checked_add(l))
+            .filter(|&s| s <= leaves)
+            .ok_or_else(|| bad("items of more leaves than the record's"))?;
         let mut it = CItem {
             per,
             n,
@@ -736,8 +748,6 @@ pub(crate) fn decode(d: &[u8], leaves: usize) -> Result<KcClosed, String> {
         if words > d.len() - at {
             return Err(bad("a count past the bytes left"));
         }
-        it.rc0.reserve(words);
-        it.delta.reserve(words);
         for _ in 0..words {
             let tag = *d.get(at).ok_or_else(|| bad("truncated"))?;
             at += 1;
@@ -756,7 +766,12 @@ pub(crate) fn decode(d: &[u8], leaves: usize) -> Result<KcClosed, String> {
             };
             let z = var(&mut at)?;
             it.rc0.push(r);
-            it.delta.push(((z >> 1) as i64) ^ -((z & 1) as i64));
+            let delta = ((z >> 1) as i64) ^ -((z & 1) as i64);
+            // One form per item: a single repeat has no step.
+            if n == 1 && delta != 0 {
+                return Err(bad("a step on an item of one repeat"));
+            }
+            it.delta.push(delta);
         }
         items.push(it);
     }
@@ -1495,6 +1510,19 @@ mod tests {
                 .expect("refused")
                 .contains("for a record of")
         );
+        // Room is made only up to the record's leaves: a record of fewer refuses before.
+        let e = decode(&bytes, 2).err().expect("refused");
+        assert!(e.contains("the record's"), "{e}");
+        // One form per item: a step on an item of one repeat (the (1, 1) item's word) is refused.
+        let mut one = c.clone();
+        let single = one
+            .items
+            .iter()
+            .position(|i| i.n == 1)
+            .expect("a (1, 1) item");
+        one.items[single].delta[0] = 3;
+        let e = decode(&encode(&one), r.leaves()).err().expect("refused");
+        assert!(e.contains("a step on an item of one repeat"), "{e}");
         assert!(
             decode(&bytes[..bytes.len() - 1], r.leaves())
                 .err()
