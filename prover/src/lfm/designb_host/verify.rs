@@ -30,7 +30,7 @@ use crate::tables::types::{FE, FEE};
 /// The environment variable that names the release key's level-1 ROM file (`DBROM002`).
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
-/// The environment variable that names the release macros of K and C groups (`DBMAC003`,
+/// The environment variable that names the release macros of K and C groups (`DBMAC004`,
 /// [`super::sched2::MacroFile`]). Unset: every group is emitted (the walk as before).
 pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
 
@@ -45,13 +45,11 @@ pub(crate) fn release_macros() -> Result<Option<&'static LoadedMacros>, String> 
         .get_or_init(|| match std::env::var(MACROS_ENV) {
             Ok(path) => {
                 let t = std::time::Instant::now();
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("the design B release macros {path}: {e}"))?;
-                let m = super::sched2::MacroFile::open(bytes)
+                let m = super::sched2::MacroFile::open_path(&path)
                     .map_err(|e| format!("the design B release macros {path}: {e}"))?;
                 eprintln!(
-                    "DBV MACROS: {} K / C / E macros read in {:.0} ms from {path} (digest {}; a \
-                     record is decoded and checked on first use)",
+                    "DBV MACROS: {} K / C / E macros indexed in {:.0} ms from {path} (header \
+                     digest {}; a record is read, hashed, decoded and checked on first use)",
                     m.len(),
                     t.elapsed().as_secs_f64() * 1e3,
                     hex32(&m.digest)
