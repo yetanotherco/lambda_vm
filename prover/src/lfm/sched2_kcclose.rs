@@ -586,6 +586,208 @@ fn expansion(c: &KcClosed) -> Result<Vec<(u128, Vec<Rc>)>, String> {
     Ok(out)
 }
 
+/// The shipped form of a record's closed items (the K / C bundle's section (e)): the record's
+/// distinct leaf bodies (a count, then each id), then per item its leaves a repeat, its repeats,
+/// per leaf its body's place in that list and its word count, then per word its recipe (a tag,
+/// then its payload) and its recipe delta (zigzag). Every number past the bodies is an LEB128
+/// varint. Canonical: [`decode`] refuses another form of the same items (an overlong varint, a
+/// body listed twice, out of order or unused, bytes left over), so the bytes are a function of the
+/// items.
+pub(crate) fn encode(c: &KcClosed) -> Vec<u8> {
+    let mut ids: Vec<u128> = c
+        .items
+        .iter()
+        .flat_map(|i| i.bodies.iter().copied())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut out = Vec::new();
+    let var = |out: &mut Vec<u8>, mut x: u64| loop {
+        let b = (x & 0x7f) as u8;
+        x >>= 7;
+        if x == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    };
+    var(&mut out, ids.len() as u64);
+    for h in &ids {
+        out.extend_from_slice(&h.to_le_bytes());
+    }
+    var(&mut out, c.items.len() as u64);
+    for it in &c.items {
+        var(&mut out, u64::from(it.per));
+        var(&mut out, u64::from(it.n));
+        for (j, b) in it.bodies.iter().enumerate() {
+            var(
+                &mut out,
+                ids.binary_search(b).expect("a listed body") as u64,
+            );
+            var(&mut out, u64::from(it.woff[j + 1] - it.woff[j]));
+        }
+        for (r, &d) in it.rc0.iter().zip(&it.delta) {
+            let (tag, a, b) = match *r {
+                Rc::Own(x) => (0, x, None),
+                Rc::B3(x) => (1, x, None),
+                Rc::B2(x) => (2, x, None),
+                Rc::Carried(x) => (3, u64::from(x), None),
+                Rc::Answer(x) => (4, u64::from(x), None),
+                Rc::FrontEnd(x) => (5, x, None),
+                Rc::Val(x) => (6, x, None),
+                Rc::Aff(x, y) => (7, x, Some(y)),
+                Rc::Slot(x) => (8, x, None),
+            };
+            out.push(tag);
+            var(&mut out, a);
+            if let Some(b) = b {
+                var(&mut out, b);
+            }
+            var(&mut out, ((d << 1) ^ (d >> 63)) as u64);
+        }
+    }
+    out
+}
+
+/// [`encode`]'s inverse for a record of `leaves` leaves, strict: refused by name when truncated,
+/// with bytes left over, an overlong or out-of-range number, a body list not strictly increasing,
+/// an unknown recipe tag, an item of no leaf or no repeat, a count past what the bytes left can
+/// hold, or items of another leaf count than `leaves`. The items it returns are NOT yet the
+/// record's: [`check`] holds them to it before any use.
+pub(crate) fn decode(d: &[u8], leaves: usize) -> Result<KcClosed, String> {
+    let bad = |what: &str| format!("shipped closed items: {what}: refused");
+    let mut at = 0usize;
+    let mut var = |at: &mut usize| -> Result<u64, String> {
+        let mut x = 0u64;
+        for k in 0..10 {
+            let b = *d.get(*at).ok_or_else(|| bad("truncated"))?;
+            *at += 1;
+            if k == 9 && b > 1 {
+                return Err(bad("a number past 64 bits"));
+            }
+            x |= u64::from(b & 0x7f) << (7 * k);
+            if b & 0x80 == 0 {
+                if b == 0 && k > 0 {
+                    return Err(bad("an overlong number"));
+                }
+                return Ok(x);
+            }
+        }
+        Err(bad("a number past 64 bits"))
+    };
+    // A count of things each at least one byte long, held to the bytes left.
+    let count = |at: &mut usize, var: &mut dyn FnMut(&mut usize) -> Result<u64, String>| {
+        let n = var(at)?;
+        usize::try_from(n)
+            .ok()
+            .filter(|&n| n <= d.len() - *at)
+            .ok_or_else(|| bad("a count past the bytes left"))
+    };
+    let u32_of = |x: u64| u32::try_from(x).map_err(|_| bad("a number past 32 bits"));
+    let n_ids = count(&mut at, &mut var)?;
+    let mut ids = Vec::with_capacity(n_ids);
+    for _ in 0..n_ids {
+        let s = d.get(at..at + 16).ok_or_else(|| bad("truncated"))?;
+        at += 16;
+        let h = u128::from_le_bytes(s.try_into().expect("16 bytes"));
+        if ids.last().is_some_and(|&l| l >= h) {
+            return Err(bad("the bodies are not strictly increasing"));
+        }
+        ids.push(h);
+    }
+    let mut used = vec![false; ids.len()];
+    let n_items = count(&mut at, &mut var)?;
+    let mut items = Vec::with_capacity(n_items);
+    for _ in 0..n_items {
+        let per = u32_of(var(&mut at)?)?;
+        let n = u32_of(var(&mut at)?)?;
+        if per == 0 || n == 0 {
+            return Err(bad("an item of no leaf or no repeat"));
+        }
+        if per as usize > d.len() - at {
+            return Err(bad("a count past the bytes left"));
+        }
+        let mut it = CItem {
+            per,
+            n,
+            bodies: Vec::with_capacity(per as usize),
+            woff: Vec::with_capacity(per as usize + 1),
+            rc0: Vec::new(),
+            delta: Vec::new(),
+            moved: Vec::new(),
+        };
+        it.woff.push(0);
+        for _ in 0..per {
+            let b = usize::try_from(var(&mut at)?).map_err(|_| bad("a body place"))?;
+            it.bodies.push(
+                *ids.get(b)
+                    .ok_or_else(|| bad("a body place past the list"))?,
+            );
+            used[b] = true;
+            let w = u32_of(var(&mut at)?)?;
+            let last = *it.woff.last().expect("one offset");
+            it.woff.push(
+                last.checked_add(w)
+                    .ok_or_else(|| bad("a word offset past 32 bits"))?,
+            );
+        }
+        let words = *it.woff.last().expect("one offset") as usize;
+        if words > d.len() - at {
+            return Err(bad("a count past the bytes left"));
+        }
+        it.rc0.reserve(words);
+        it.delta.reserve(words);
+        for _ in 0..words {
+            let tag = *d.get(at).ok_or_else(|| bad("truncated"))?;
+            at += 1;
+            let a = var(&mut at)?;
+            let r = match tag {
+                0 => Rc::Own(a),
+                1 => Rc::B3(a),
+                2 => Rc::B2(a),
+                3 => Rc::Carried(u32_of(a)?),
+                4 => Rc::Answer(u32_of(a)?),
+                5 => Rc::FrontEnd(a),
+                6 => Rc::Val(a),
+                7 => Rc::Aff(a, var(&mut at)?),
+                8 => Rc::Slot(a),
+                _ => return Err(bad("an unknown recipe tag")),
+            };
+            let z = var(&mut at)?;
+            it.rc0.push(r);
+            it.delta.push(((z >> 1) as i64) ^ -((z & 1) as i64));
+        }
+        items.push(it);
+    }
+    if at != d.len() {
+        return Err(bad("bytes past the last item"));
+    }
+    if used.contains(&false) {
+        return Err(bad("a listed body no item uses"));
+    }
+    let mut c = KcClosed {
+        items,
+        bodies: Vec::new(),
+        rec: None,
+    };
+    // Room for the leaves is made only for the record's own count.
+    let total = c.items.iter().try_fold(0usize, |s, i| {
+        s.checked_add((i.per as usize).checked_mul(i.n as usize)?)
+    });
+    if total != Some(leaves) {
+        return Err(bad(&format!(
+            "items of {total:?} leaves for a record of {leaves}"
+        )));
+    }
+    c.bodies.reserve(leaves);
+    for it in &c.items {
+        for _ in 0..it.n {
+            c.bodies.extend_from_slice(&it.bodies);
+        }
+    }
+    Ok(c)
+}
+
 /// ★ The load check: `c`'s items expand in recipe space to `rec`'s leaves, leaf for leaf (body and
 /// every word's recipe), a delta sits only on a word that moves its value, and a repeated item
 /// holds no literal lane (each repeat would take another one). Refused otherwise.
@@ -681,6 +883,8 @@ type Slot = OnceLock<Result<Arc<KcClosed>, String>>;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Made {
     pub(crate) records: usize,
+    /// Of `records`, those whose items came from the pinned K / C bundle (checked, not searched).
+    pub(crate) shipped: usize,
     pub(crate) items: usize,
     pub(crate) ms: [f64; 3],
 }
@@ -701,6 +905,17 @@ impl ClosedLib {
     /// record and checked against it ([`check`]) by the first caller while any other waits, then the same for all; a record that fails is refused to every caller. The first caller does
     /// all of it on its own thread: work handed to the pool could be a caller waiting on this one.
     pub(crate) fn get(&self, key: &str) -> Result<Option<Arc<KcClosed>>, String> {
+        self.get_from(key, None)
+    }
+
+    /// [`Self::get`], the items taken from `shipped` (the K / C bundle a verifier key pinned)
+    /// when it holds this key's: decoded ([`decode`]) and held to the record by the same
+    /// [`check`] as a search's, so only the search is skipped. A key the bundle lacks is searched.
+    pub(crate) fn get_from(
+        &self,
+        key: &str,
+        shipped: Option<&crate::lfm::kc_bundle::KcBundle>,
+    ) -> Result<Option<Arc<KcClosed>>, String> {
         let Some(rec) = (self.rec_of)(key) else {
             return Ok(None);
         };
@@ -710,15 +925,21 @@ impl ClosedLib {
             let mut m = self.by_key.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(m.entry(key.to_string()).or_default())
         };
-        slot.get_or_init(|| self.close(&rec).map(Arc::new).map_err(named))
+        let bytes = shipped.and_then(|b| b.closed_items(key));
+        slot.get_or_init(|| self.close(&rec, bytes).map(Arc::new).map_err(named))
             .clone()
             .map(Some)
     }
 
-    fn close(&self, rec: &Arc<GroupRec>) -> Result<KcClosed, String> {
+    /// The record's items: decoded from `shipped` if given, else searched ([`close`]); then
+    /// checked against the record ([`check`]) either way.
+    fn close(&self, rec: &Arc<GroupRec>, shipped: Option<&[u8]>) -> Result<KcClosed, String> {
         let t = Instant::now();
         let ms = || t.elapsed().as_secs_f64() * 1e3;
-        let mut c = close(rec, PMAX)?;
+        let mut c = match shipped {
+            Some(b) => decode(b, rec.leaves())?,
+            None => close(rec, PMAX)?,
+        };
         let found = ms();
         check(rec, &c)?;
         for it in &mut c.items {
@@ -731,6 +952,7 @@ impl ClosedLib {
         c.rec = Some(Arc::clone(rec));
         let mut m = self.made.lock().unwrap_or_else(|e| e.into_inner());
         m.records += 1;
+        m.shipped += usize::from(shipped.is_some());
         m.items += c.items.len();
         m.ms[0] += found;
         m.ms[1] += ms() - found;
@@ -776,6 +998,72 @@ impl ClosedLib {
             .collect::<Result<Vec<_>, String>>()?;
         self.reduced(&closed)?;
         Ok(closed.len())
+    }
+
+    /// ★ The release's check of the K / C bundle's shipped items (`b`'s section (e)) against
+    /// every release macro of `keys`: each record searched here ([`close`], never taken from the
+    /// bundle) and checked ([`check`]); the bundle must hold, for exactly these keys, the
+    /// encoding of those very items ([`encode`]), and each shipped entry must decode for its
+    /// record and pass the same check a verify runs on it. Returns how many.
+    pub(crate) fn check_shipped<'k>(
+        &self,
+        keys: impl Iterator<Item = &'k str>,
+        b: &crate::lfm::kc_bundle::KcBundle,
+    ) -> Result<usize, String> {
+        let keys: Vec<&str> = keys.collect();
+        if keys.len() != b.closed.len() {
+            return Err(format!(
+                "the K / C bundle ships closed items for {} records, the release macros hold {}",
+                b.closed.len(),
+                keys.len()
+            ));
+        }
+        keys.into_par_iter()
+            .map(|k| {
+                let named = |e: String| format!("macro {k}: {e}");
+                let own = self.get(k)?.ok_or_else(|| named("no record".into()))?;
+                let rec = own.rec.as_ref().ok_or_else(|| named("no record".into()))?;
+                let bytes = b
+                    .closed_items(k)
+                    .ok_or_else(|| named("the K / C bundle ships no closed items".into()))?;
+                if encode(&own) != bytes {
+                    return Err(named(
+                        "the K / C bundle's closed items are not the search's".into(),
+                    ));
+                }
+                let shipped = decode(bytes, rec.leaves()).map_err(named)?;
+                check(rec, &shipped).map_err(named)?;
+                if shipped.bodies != own.bodies
+                    || shipped.items.len() != own.items.len()
+                    || shipped.items.iter().zip(&own.items).any(|(a, b)| {
+                        (a.per, a.n, &a.bodies, &a.woff, &a.rc0, &a.delta)
+                            != (b.per, b.n, &b.bodies, &b.woff, &b.rc0, &b.delta)
+                    })
+                {
+                    return Err(named(
+                        "the K / C bundle's closed items decode to other items".into(),
+                    ));
+                }
+                Ok(())
+            })
+            .collect::<Result<Vec<()>, String>>()
+            .map(|v| v.len())
+    }
+
+    /// The shipped form of every record of `keys` ([`encode`]), each searched and checked
+    /// ([`Self::get`]), by the key's digest ([`crate::lfm::kc_bundle::closed_digest`]):
+    /// the K / C bundle's section (e) as the release generation writes it.
+    pub(crate) fn shipped_section<'k>(
+        &self,
+        keys: impl Iterator<Item = &'k str>,
+    ) -> Result<std::collections::BTreeMap<[u8; 32], Vec<u8>>, String> {
+        keys.map(|k| {
+            let c = self
+                .get(k)?
+                .ok_or_else(|| format!("macro {k}: no record"))?;
+            Ok((crate::lfm::kc_bundle::closed_digest(k), encode(&c)))
+        })
+        .collect()
     }
 
     /// What it closed so far.
@@ -911,6 +1199,7 @@ pub(crate) fn kc_keys(plan: &WhirBlockPlan, of: PartsOf) -> Result<Vec<Option<St
 /// the prover's and the verifier's one way to them. The distinct keys' beside each other.
 pub(crate) fn closed_of<K: AsRef<str>>(
     keys: &[Option<K>],
+    shipped: Option<&crate::lfm::kc_bundle::KcBundle>,
 ) -> Result<Vec<Option<Arc<KcClosed>>>, String> {
     let Some(lib) = closed_lib()? else {
         return Ok(vec![None; keys.len()]);
@@ -920,7 +1209,7 @@ pub(crate) fn closed_of<K: AsRef<str>>(
     let distinct: std::collections::BTreeSet<String> = keys.iter().filter_map(of).collect();
     let made = distinct
         .into_par_iter()
-        .map(|k| lib.get(&k).map(|c| (k, c)))
+        .map(|k| lib.get_from(&k, shipped).map(|c| (k, c)))
         .collect::<Result<HashMap<_, _>, String>>()?;
     Ok(keys
         .iter()
@@ -1116,5 +1405,134 @@ mod tests {
             let e = lib.check_every(["good", k].into_iter()).unwrap_err();
             assert!(e.contains(k) && e.contains(what), "{e}");
         }
+    }
+    /// A K / C bundle (format 4) whose section (e) is `closed` (nothing else in it).
+    fn bundle_of(
+        closed: &std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+    ) -> crate::lfm::kc_bundle::KcBundle {
+        use crate::lfm::kc_bundle::{KC_SOURCE_DIGEST, KcBundle, ReleaseIds, write_bundle_with};
+        let ids = ReleaseIds {
+            elf: [1; 32],
+            shape_table: [2; 32],
+            rom: [3; 32],
+            macros: [4; 32],
+        };
+        let none = std::collections::BTreeMap::new();
+        let bytes = write_bundle_with(&ids, &KC_SOURCE_DIGEST, &none, &none, &none, &[], closed);
+        KcBundle::parse(&bytes).expect("the bundle parses")
+    }
+
+    /// ★ Shipped closed items (the K / C bundle's section (e)): the shipped form round-trips to the
+    /// search's items, a verify that takes them from the bundle skips the search but not the
+    /// check (a shipped item tampered so it still decodes is refused by the check, by name; one cut
+    /// short or past its record's leaf count is refused by the decoder), a key the bundle lacks is
+    /// searched, and the release's check of the bundle refuses shipped items that are not the
+    /// search's, a missing entry and an extra one.
+    #[test]
+    fn shipped_closed_items_are_checked_like_searched_ones() {
+        let r = Arc::new(rec(10));
+        let c = close(&r, PMAX).expect("closed");
+        let bytes = encode(&c);
+        let back = decode(&bytes, r.leaves()).expect("decodes");
+        assert_eq!(
+            (back.items.clone(), back.bodies.clone()),
+            (c.items.clone(), c.bodies.clone())
+        );
+        assert_eq!(encode(&back), bytes);
+        assert!(
+            decode(&bytes, r.leaves() + 1)
+                .err()
+                .expect("refused")
+                .contains("for a record of")
+        );
+        assert!(
+            decode(&bytes[..bytes.len() - 1], r.leaves())
+                .err()
+                .expect("refused")
+                .contains("refused")
+        );
+        let mut long = bytes.clone();
+        long.push(0);
+        assert!(
+            decode(&long, r.leaves())
+                .err()
+                .expect("refused")
+                .contains("bytes past")
+        );
+        // The last word's delta moved by one (its zigzag varint's byte): it still decodes.
+        let mut moved = bytes.clone();
+        *moved.last_mut().expect("a byte") ^= 2;
+        let m = decode(&moved, r.leaves()).expect("still decodes");
+        assert!(check(&r, &m).err().expect("refused").contains("layout v3"));
+
+        let (a, o) = (Arc::clone(&r), Arc::new(rec(7)));
+        let o2 = Arc::clone(&o);
+        let lib_of = move || {
+            let (a, o) = (Arc::clone(&a), Arc::clone(&o2));
+            ClosedLib::new(move |k| match k {
+                "good" => Some(Ok(Arc::clone(&a))),
+                "other" => Some(Ok(Arc::clone(&o))),
+                _ => None,
+            })
+        };
+        let digest = crate::lfm::kc_bundle::closed_digest;
+        let mut sec = std::collections::BTreeMap::new();
+        sec.insert(digest("good"), bytes.clone());
+        sec.insert(digest("other"), encode(&close(&o, PMAX).expect("closed")));
+        let good = bundle_of(&sec);
+        // Taken from the bundle: the same items, the record's, counted as shipped.
+        let lib = lib_of();
+        let got = lib
+            .get_from("good", Some(&good))
+            .expect("taken")
+            .expect("held");
+        assert!(got.is_of(&r) && got.items == lib_of().get("good").unwrap().unwrap().items);
+        assert_eq!((lib.made().records, lib.made().shipped), (1, 1));
+        // A tampered shipped entry is refused by the verify's check, by name.
+        let mut bad = sec.clone();
+        bad.insert(digest("good"), moved.clone());
+        let e = lib_of()
+            .get_from("good", Some(&bundle_of(&bad)))
+            .err()
+            .expect("refused");
+        assert!(e.contains("macro good") && e.contains("layout v3"), "{e}");
+        // A key the bundle lacks is searched.
+        let mut only = sec.clone();
+        only.remove(&digest("other"));
+        let lib = lib_of();
+        assert!(
+            lib.get_from("other", Some(&bundle_of(&only)))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!((lib.made().records, lib.made().shipped), (1, 0));
+        // The release's check of section (e).
+        let keys = || ["good", "other"].into_iter();
+        assert_eq!(lib_of().check_shipped(keys(), &good), Ok(2));
+        assert_eq!(lib_of().shipped_section(keys()), Ok(sec.clone()));
+        let e = lib_of()
+            .check_shipped(keys(), &bundle_of(&bad))
+            .err()
+            .expect("refused");
+        assert!(
+            e.contains("macro good") && e.contains("not the search's"),
+            "{e}"
+        );
+        let e = lib_of()
+            .check_shipped(keys(), &bundle_of(&only))
+            .err()
+            .expect("refused");
+        assert!(e.contains("ships closed items for 1 records"), "{e}");
+        let mut swapped = sec.clone();
+        swapped.remove(&digest("other"));
+        swapped.insert(digest("another"), Vec::new());
+        let e = lib_of()
+            .check_shipped(keys(), &bundle_of(&swapped))
+            .err()
+            .expect("refused");
+        assert!(
+            e.contains("macro other") && e.contains("ships no closed items"),
+            "{e}"
+        );
     }
 }

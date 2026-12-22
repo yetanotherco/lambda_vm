@@ -1696,7 +1696,8 @@ pub(crate) fn verifier_v3(
          macros given: refused",
     )?;
     let before = lib.made();
-    let closed = super::kcclose::closed_of(&keys)?;
+    // The pinned K / C bundle's shipped items, when it holds a record's: checked like a search's.
+    let closed = super::kcclose::closed_of(&keys, crate::lfm::kc_bundle::pinned_bundle())?;
     let reds = lib.reduced(&closed)?;
     let now = lib.made();
     // The full check also resolves every word of each item, to hold its class's reduction to them.
@@ -1862,11 +1863,12 @@ pub(crate) fn verifier_v3(
     let line = format!(
         "expand {expand_ms:.1} ms | walk cuts ({cut_groups} groups cut, {cut_calls} calls, \
          digest {cut_digest}) | \
-         kc records {closed_ms:.1} ms ({} records closed now in {:.1} CPU ms; {} K / C groups \
-         closed, {} of them direct, {} not fitting) | \
+         kc records {closed_ms:.1} ms ({} records closed now ({} shipped) in {:.1} CPU ms; {} K / C \
+         groups closed, {} of them direct, {} not fitting) | \
          items {items_ms:.1} ms ({} items, {} templates) | expansion check {check_ms:.1} ms \
          ({checked} leaves EQUAL) | reductions {red_ms:.1} ms{cross}{full}",
         now.records - before.records,
+        now.shipped - before.shipped,
         now.ms.iter().sum::<f64>() - before.ms.iter().sum::<f64>(),
         v.kc.0,
         v.direct,
@@ -1935,7 +1937,7 @@ pub(crate) fn prover_v3_items(
         }
     }
     let rows_of = |b: u128| rows.get(&b).copied();
-    let closed = super::kcclose::closed_of(keys)?;
+    let closed = super::kcclose::closed_of(keys, None)?;
     let v = l1_items_v3(
         &parts,
         &cuts,
