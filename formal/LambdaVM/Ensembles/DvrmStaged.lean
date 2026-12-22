@@ -80,7 +80,6 @@ abbrev aluConsumer : Component (F p) := LtStaged.countedConsumerComponent Alu.ch
 @[circuit_norm] lemma byteAluTable_name : Bitwise.byteAluTable.name = "BYTE_ALU" := rfl
 @[circuit_norm] lemma hwslTable_name : Bitwise.hwslTable.name = "HWSL" := rfl
 @[circuit_norm] lemma keccakRcTable_name : KeccakRc.table.name = "KECCAK_RC" := rfl
-@[circuit_norm] lemma keccakChannel_name : (Keccak.channel : Channel (F p) Keccak.Msg).name = "KECCAK" := rfl
 
 /-- Two buses are different channels when their names differ, which is the only way to tell
 `counted` apart from `counted`: the other two fields are closures into `Prop`. -/
@@ -823,7 +822,7 @@ theorem dvrm_staged : dvrmComponent.StagedRequirementsOn finished := by
     and_intros <;> channel_ne
 
 /-- The consumer's fourteen obligations. Its only requirement is on `ALU`, that its one pull is a
-count of one, which holds whatever is finished before; the seven other stages are buses it does
+count of one, which holds whatever is finished before; the twelve other stages are buses it does
 not require. -/
 theorem consumer_staged :
     (aluConsumer : Component (F p)).StagedRequirementsOn finished := by

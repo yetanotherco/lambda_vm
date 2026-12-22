@@ -9,10 +9,13 @@ public import LambdaVM.Templates.IsBit
 @[expose] public section
 
 /-!
-# LOCAL_BYTES (spec/src/local_bytes.toml, PR #1049)
+# LOCAL_BYTES (`prover/src/tables/local_bytes.rs`)
+
+The source is the `.rs`: the spec's `spec/src/local_bytes.toml` exists only in PR #1049, which is
+open, and is not on this branch.
 
 Preprocessed table with one row per byte pair `(X, Y)`, indexed by `i = X + 2^8·Y`, exactly as
-`preprocessed_columns` in `prover/src/tables/local_bytes.rs`. Four columns — `X`, `Y`, `X ∧ Y`,
+`preprocessed_columns` in that file. Four columns — `X`, `Y`, `X ∧ Y`,
 `X ⊕ Y` — and three multiplicities. The chip has no constraints (`table_airs.rs` builds it with
 `EmptyConstraints`): every receiver tuple comes from fixed columns, so there is nothing to
 constrain.
