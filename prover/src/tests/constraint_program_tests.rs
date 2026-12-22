@@ -35,7 +35,7 @@ type Fp3 = FieldElement<Ext3>;
 const TRIALS: usize = 200;
 
 fn fp3(rng: &mut SplitMix64) -> Fp3 {
-    Fp3::new([
+    crate::tables::types::fee3([
         Fp::from(rng.next_u64()),
         Fp::from(rng.next_u64()),
         Fp::from(rng.next_u64()),

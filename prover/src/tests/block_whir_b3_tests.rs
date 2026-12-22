@@ -253,6 +253,33 @@ fn a_blake3_base_commits_one_tree_a_run_and_refuses_its_tampers() {
     });
 }
 
+/// ★ Route 2's draw rule (`DoubleC2`: every ladder step draws `c₂`, the BLAKE3 base's default)
+/// against the older two-layer rule (`Double`: `c₂` when used): a block proved under each verifies
+/// under its own format and is refused under the other's — by the statement tag (`/LC` against
+/// `/L2`) and the local LogUp label on every block, and by the transcript after every odd close.
+#[test]
+fn a_blake3_base_under_each_c2_rule_refuses_the_others_proof() {
+    use multilinear::whir_chain::{ArgueFormat, GkrLadder};
+    let elf = asm_elf_bytes("all_instructions_64");
+    let old = BlockFormat {
+        argue: ArgueFormat::BATCHED.with_ladder(GkrLadder::Double),
+        ..many_groups(BaseFormat::B3_WHIR)
+    };
+    let every = BlockFormat {
+        argue: ArgueFormat::BATCHED.with_ladder(GkrLadder::DoubleC2),
+        ..old
+    };
+    let when_used = prove(&elf, &old, 3);
+    let each = prove(&elf, &every, 3);
+    assert_eq!(refusal(&when_used, &elf, &old), None, "Double's own");
+    assert_eq!(refusal(&each, &elf, &every), None, "DoubleC2's own");
+    let a = refusal(&when_used, &elf, &every);
+    let b = refusal(&each, &elf, &old);
+    println!("B3 C2 RULE: Double proof under DoubleC2: {a:?}; DoubleC2 proof under Double: {b:?}");
+    assert!(a.is_some(), "a Double proof under the DoubleC2 verifier");
+    assert!(b.is_some(), "a DoubleC2 proof under the Double verifier");
+}
+
 // ───────────────────────────── the WHIR round form ───────────────────────────
 
 /// ★ A BLAKE3 base whose groups argue on the two-layer GKR ladder proves and

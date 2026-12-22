@@ -3885,6 +3885,7 @@ pub(super) fn words_statement_calling(
         fused_memory: [0, 0],
         word_memory: words,
         call_tables: crate::call_tables::stated_pairs(calls),
+        split: None,
     }
 }
 

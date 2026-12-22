@@ -451,7 +451,7 @@ fn measure_level_1_seeds() {
         ),
         (None, None) => (
             include_bytes!("testdata/basic-program.elf").to_vec(),
-            include_bytes!("testdata/basic-program-levels-v5.wproof").to_vec(),
+            include_bytes!("testdata/basic-program-levels-v14.wproof").to_vec(),
         ),
         _ => panic!("set both VP_SEED_BENCH_ELF and VP_SEED_BENCH_PROOF"),
     };

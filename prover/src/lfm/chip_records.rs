@@ -85,7 +85,7 @@ impl ChipKind {
     pub(crate) fn values(self) -> LfmValues {
         match self {
             ChipKind::Balu => LfmValues::Words(4),
-            ChipKind::Xalu => LfmValues::Words(12),
+            ChipKind::Xalu => LfmValues::Words(4 * crate::tables::types::EXT_DEGREE),
             ChipKind::Select => LfmValues::Words(17),
             ChipKind::Lanes | ChipKind::Hint | ChipKind::Public => LfmValues::Words(4),
             ChipKind::Bitdec => LfmValues::Bits,
@@ -143,7 +143,7 @@ impl ChipVec {
         unsafe {
             match self {
                 ChipVec::Balu(v) => cast::<BaluRow, 4>(v),
-                ChipVec::Xalu(v) => cast::<XaluRow, 12>(v),
+                ChipVec::Xalu(v) => cast::<XaluRow, { 4 * crate::tables::types::EXT_DEGREE }>(v),
                 ChipVec::Select(v) => cast::<SelectRow, 17>(v),
                 ChipVec::Words(v) => cast::<LfmWord, 4>(v),
                 ChipVec::Values(v) => v,
@@ -168,7 +168,7 @@ impl ChipVec {
 const _: () = {
     use std::mem::size_of;
     assert!(size_of::<BaluRow>() == 4 * 8);
-    assert!(size_of::<XaluRow>() == 12 * 8);
+    assert!(size_of::<XaluRow>() == 4 * crate::tables::types::EXT_DEGREE * 8);
     assert!(size_of::<SelectRow>() == 17 * 8);
     assert!(size_of::<LfmWord>() == 4 * 8);
 };
@@ -212,6 +212,9 @@ impl LfmChipValues {
         #[cfg(not(feature = "parallel"))]
         let values: Vec<u64> = bitdec.iter().map(value).collect();
         drop(bitdec);
+        #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+        let values =
+            super::designb_host::page_bitdec_values(values, records.bitdec_page.take().as_deref());
         let chips = ChipKind::ALL
             .iter()
             .map(|&kind| {
@@ -318,7 +321,9 @@ impl LfmChipRecords {
     /// The real rows' value words.
     fn value_words(&self) -> &[u64] {
         let w = self.kind.values().words_per_row();
-        &self.values.words()[self.start * w..(self.start + self.real) * w]
+        // A canonical tier's table may start past the chip's last real row (`real` 0).
+        let start = if self.real == 0 { 0 } else { self.start };
+        &self.values.words()[start * w..(start + self.real) * w]
     }
 
     /// Every column as the host writes it, canonical: the prefix's, then the
@@ -428,30 +433,41 @@ pub(crate) fn pack_prefix(columns: &[&[FE]]) -> Option<NarrowColumns> {
     if columns.iter().any(|c| c.len() != rows) {
         return None;
     }
-    let pack_one = |column: &&[FE]| -> (u8, Vec<u8>) {
-        let words: Vec<u64> = column.iter().map(FE::canonical).collect();
-        let max = words.iter().copied().max().unwrap_or(0);
-        let w = multilinear_width(max);
-        let mut bytes = Vec::with_capacity(rows * w as usize);
-        for word in &words {
-            bytes.extend_from_slice(&word.to_le_bytes()[..w as usize]);
-        }
-        (w, bytes)
+    // Each column's byte width from its largest canonical word, then every column written straight
+    // into its span of the one buffer (the same bytes as packing each column and concatenating).
+    let width_of = |column: &&[FE]| -> u8 {
+        multilinear_width(column.iter().map(FE::canonical).max().unwrap_or(0))
     };
     #[cfg(feature = "parallel")]
-    let packed: Vec<(u8, Vec<u8>)> = {
+    let widths: Vec<u8> = {
         use rayon::prelude::*;
-        columns.par_iter().map(pack_one).collect()
+        columns.par_iter().map(width_of).collect()
     };
     #[cfg(not(feature = "parallel"))]
-    let packed: Vec<(u8, Vec<u8>)> = columns.iter().map(pack_one).collect();
-    let total: usize = packed.iter().map(|(_, b)| b.len()).sum();
+    let widths: Vec<u8> = columns.iter().map(width_of).collect();
+    let total: usize = widths.iter().map(|&w| rows * w as usize).sum();
     let mut data = multilinear::pinned::with_pinned(total, || Vec::with_capacity(total));
-    let mut widths = Vec::with_capacity(packed.len());
-    for (w, bytes) in packed {
-        widths.push(w);
-        data.extend_from_slice(&bytes);
+    data.resize(total, 0u8);
+    let mut spans: Vec<(&mut [u8], u8, &[FE])> = Vec::with_capacity(columns.len());
+    let mut rest: &mut [u8] = &mut data;
+    for (&w, column) in widths.iter().zip(columns) {
+        let (span, tail) = rest.split_at_mut(rows * w as usize);
+        spans.push((span, w, column));
+        rest = tail;
     }
+    let write = |(span, w, column): (&mut [u8], u8, &[FE])| {
+        let w = w as usize;
+        for (out, x) in span.chunks_exact_mut(w).zip(column.iter()) {
+            out.copy_from_slice(&FE::canonical(x).to_le_bytes()[..w]);
+        }
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        spans.into_par_iter().for_each(write);
+    }
+    #[cfg(not(feature = "parallel"))]
+    spans.into_iter().for_each(write);
     NarrowColumns::from_parts(rows, widths, data)
 }
 
@@ -462,5 +478,52 @@ fn multilinear_width(max: u64) -> u8 {
         0x100..=0xffff => 2,
         0x1_0000..=0xffff_ffff => 4,
         _ => 8,
+    }
+}
+
+#[cfg(test)]
+mod pack_prefix_tests {
+    use super::*;
+
+    /// The direct writer's bytes equal packing each column and concatenating (the former form).
+    #[test]
+    fn pack_prefix_equals_per_column_concatenation() {
+        let rows = 1000usize;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let bounds = [0u64, 0xff, 0xffff, 0xffff_ffff, u64::MAX];
+        let cols: Vec<Vec<FE>> = (0..12)
+            .map(|c| {
+                let bound = bounds[c % bounds.len()];
+                (0..rows)
+                    .map(|_| FE::from(if bound == 0 { 0 } else { next() % bound.max(1) }))
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[FE]> = cols.iter().map(Vec::as_slice).collect();
+        let got = pack_prefix(&refs).expect("packed");
+        let mut widths = Vec::new();
+        let mut data = Vec::new();
+        for column in &refs {
+            let words: Vec<u64> = column.iter().map(FE::canonical).collect();
+            let w = multilinear_width(words.iter().copied().max().unwrap_or(0));
+            widths.push(w);
+            for word in &words {
+                data.extend_from_slice(&word.to_le_bytes()[..w as usize]);
+            }
+        }
+        assert_eq!(got.widths(), widths.as_slice());
+        assert_eq!(got.data(), data.as_slice());
+        assert!(
+            widths.contains(&1)
+                && widths.contains(&2)
+                && widths.contains(&4)
+                && widths.contains(&8)
+        );
     }
 }

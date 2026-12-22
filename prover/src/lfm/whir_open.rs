@@ -9,7 +9,7 @@
 //! BLAKE3 uses binary trees and two digest words. A joint opening starts from the constant prefix
 //! midstate, derived from the chain's shape by [`emit_joint_block_leaf`].
 
-use super::builder::{Bit, Ext, Felt, LfmBuilder};
+use super::builder::{Bit, Felt, LfmBuilder};
 use super::edsl::{self, MAX_DIGEST_CELLS, WrapDigest, WrapHash};
 
 /// A tree's root, unpacked once and compared against every opening of the
@@ -35,12 +35,12 @@ impl RootLanes {
         let first = b.unpack(digest[0]);
         // An unused slot repeats the first word, as `WrapDigest::from_cell`'s
         // does: nothing reads past `len`.
-        let second = match digest.cells() {
-            [_, second] => b.unpack(*second),
-            _ => first,
-        };
+        let mut words = [first; MAX_DIGEST_CELLS];
+        for (k, cell) in digest.cells().iter().enumerate().skip(1) {
+            words[k] = b.unpack(*cell);
+        }
         Self {
-            words: [first, second],
+            words,
             len: digest.len() as u8,
         }
     }
@@ -70,8 +70,8 @@ impl From<&RootLanes> for RootLanes {
     }
 }
 
-/// Base felts a cubic extension element decomposes to.
-const FELTS_PER_EXT: usize = 3;
+/// Base felts an extension element decomposes to (3 on the cubic, 4 under `ext4`).
+const FELTS_PER_EXT: usize = crate::tables::types::EXT_DEGREE;
 
 /// A rate block, in felts: eight (64 bytes, one BLAKE3 block).
 const RATE_FELTS: usize = 8;
@@ -80,37 +80,9 @@ const RATE_FELTS: usize = 8;
 const FELTS_PER_WORD: usize = 4;
 
 /// Preserve whether a block is base or extension. A base leaf absorbs one felt per value and an
-/// extension leaf absorbs three.
-#[derive(Clone, Copy)]
-pub enum BlockValues<'a> {
-    /// Round 0's current codeword, before any extension challenge has touched
-    /// it — `RoundOpenings::Base` on the host.
-    Base(&'a [Felt]),
-    /// Every successor block, and every current block after round 0.
-    Ext(&'a [Ext]),
-}
-
-impl BlockValues<'_> {
-    /// Values in the block: `2^k` for a fold of `k` variables.
-    pub fn len(&self) -> usize {
-        match self {
-            BlockValues::Base(v) => v.len(),
-            BlockValues::Ext(v) => v.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Base felts the leaf hashes.
-    pub fn felts(&self) -> usize {
-        match self {
-            BlockValues::Base(v) => v.len(),
-            BlockValues::Ext(v) => FELTS_PER_EXT * v.len(),
-        }
-    }
-}
+/// extension leaf absorbs three: round 0's current codeword (`RoundOpenings::Base` on the host),
+/// or every later block. The value-blind body's type ([`kc_body::open::BlockValues`]).
+pub type BlockValues<'a> = kc_body::open::BlockValues<'a, LfmBuilder>;
 
 /// INSTRUCTIONS [`emit_block_leaf`] emits over a block of `felts` felts reached
 /// through `unpacks` `Unpack` rows.
@@ -199,6 +171,7 @@ pub const fn cap_check_rows(cap: usize) -> usize {
 /// Share [`edsl::wrap_leaf_hash`] with the commitment builder so the same element stream gives the
 /// same digest.
 pub fn emit_block_leaf(b: &mut LfmBuilder, values: BlockValues<'_>) -> WrapDigest {
+    let _cs = super::builder::census_hook::Scope::new("emit_block_leaf");
     match values {
         BlockValues::Base(felts) => edsl::wrap_leaf_hash(b, felts),
         BlockValues::Ext(cells) => {
@@ -221,6 +194,7 @@ pub fn emit_joint_block_leaf(
     values: BlockValues<'_>,
     blocks: usize,
 ) -> WrapDigest {
+    let _cs = super::builder::census_hook::Scope::new("emit_joint_block_leaf");
     assert_eq!(
         b.wrap_hash(),
         WrapHash::Blake3,
@@ -236,6 +210,7 @@ pub fn emit_joint_block_leaf(
 /// so start from its interned midstate. Derive the prefix from the number and width of blocks in
 /// the verifier shape; a hinted midstate would leave the prefix unbound.
 pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize) -> WrapDigest {
+    let _cs = super::builder::census_hook::Scope::new("emit_blake3_joint_leaf");
     use crypto::merkle_tree::backends::blake3_joint::{JOINT_LEAF_PREFIX_LEN, joint_leaf_midstate};
     assert!(
         blocks >= 1 && !felts.is_empty() && felts.len().is_multiple_of(blocks),
@@ -243,6 +218,25 @@ pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize)
         felts.len()
     );
     let per_block = felts.len() / blocks;
+    // PoC: under BLAKE2b the base hashes the prefix afresh (`whir_hash::joint_leaf`, no midstate),
+    // so the leaf is the prefix's four lane words, then the values.
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    {
+        use crypto::merkle_tree::backends::blake3_joint::joint_leaf_prefix;
+        let prefix = joint_leaf_prefix(blocks as u64, per_block as u64, BYTES_PER_BASE as u64);
+        let words: [super::builder::Cell; 4] = core::array::from_fn(|w| {
+            let lanes = core::array::from_fn(|l| {
+                let at = 16 * w + 4 * l;
+                crate::tables::types::FE::from(u64::from(u32::from_le_bytes(
+                    prefix[at..at + 4].try_into().expect("4 bytes"),
+                )))
+            });
+            b.digest_const(lanes).as_cell()
+        });
+        let o = edsl::blake2b_felts(b, edsl::B2_OUTLEN, Some(words), felts);
+        return edsl::b2_digest(&o);
+    }
+    #[allow(unreachable_code)]
     let midstate = joint_leaf_midstate(blocks as u64, per_block as u64, BYTES_PER_BASE as u64);
     // The prefix is exactly the one block the midstate stands for.
     const _: () = assert!(JOINT_LEAF_PREFIX_LEN == super::blake3::chain::BLOCK_LEN);
@@ -250,7 +244,7 @@ pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize)
 }
 
 /// Bytes a base value streams as in a leaf: its canonical `u64`, big-endian.
-const BYTES_PER_BASE: usize = 8;
+pub(crate) const BYTES_PER_BASE: usize = 8;
 
 /// Verify a WHIR opening using the transcript's low-to-high leaf bits and the caller's shared root
 /// lanes, in the builder's digest width. `assert_digest_eq_lanes` makes root equality a
@@ -262,6 +256,7 @@ pub fn emit_verify_opening_at(
     siblings: &[WrapDigest],
     root: &RootLanes,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_verify_opening_at");
     assert_eq!(
         index_bits.len(),
         siblings.len(),
@@ -277,12 +272,9 @@ pub fn emit_verify_opening_at(
 /// the tree's root, and its one entry point walks, muxes and compares.
 pub use super::merkle_cap::CapCells;
 
-/// An opening's authentication path as the leaf takes it.
-#[derive(Clone, Copy)]
-pub enum Siblings<'a> {
-    /// Hinted with the round's other wires, in the proof's order.
-    Child(&'a [WrapDigest]),
-}
+/// An opening's authentication path as the leaf takes it: hinted with the round's other wires,
+/// in the proof's order ([`kc_body::open::Siblings`]).
+pub type Siblings<'a> = kc_body::open::Siblings<'a, LfmBuilder>;
 
 /// How one tree's openings are authenticated in-guest: against its root
 /// lanes (no cap — today's emission, instruction for instruction), or

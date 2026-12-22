@@ -84,7 +84,7 @@ impl Walk {
             Expr,
         }
         let (gty, ty) = if ext {
-            ("ZccRound", "Fe3")
+            ("ZccRound", "Fe")
         } else {
             ("ZccGrid", "uint64_t")
         };
@@ -124,7 +124,7 @@ impl Walk {
         let piece_head = |out: &mut String, n: usize| {
             writeln!(
                 out,
-                "__device__ __noinline__ void {name}_p{n}(const {gty} &g, const uint64_t *__restrict__ betas, {ty} *live, Fe3 &c) {{"
+                "__device__ __noinline__ void {name}_p{n}(const {gty} &g, const uint64_t *__restrict__ betas, {ty} *live, Fe &c) {{"
             )
             .unwrap();
         };
@@ -199,26 +199,29 @@ impl Walk {
                             })
                             .clone()
                     });
-                    let beta = format!("zcc_load_ext(betas + {}ull)", dst as u64 * 3);
+                    let beta = format!("zcc_load_ext(betas + {}ull * EXT_DEGREE)", dst as u64);
                     let term = match (v, sel, ext) {
                         (Err(0), _, _) => continue,
-                        (Err(c), None, _) => format!("ext3::mul_base({beta}, {})", k(c)),
+                        (Err(c), None, _) => format!("extension::mul_base({beta}, {})", k(c)),
                         (Err(c), Some(s), false) => {
-                            format!("ext3::mul_base({beta}, goldilocks::mul({s}, {}))", k(c))
+                            format!(
+                                "extension::mul_base({beta}, goldilocks::mul({s}, {}))",
+                                k(c)
+                            )
                         }
                         (Err(c), Some(s), true) => {
-                            format!("zcc_mul_ee({beta}, ext3::mul_base({s}, {}))", k(c))
+                            format!("zcc_mul_ee({beta}, extension::mul_base({s}, {}))", k(c))
                         }
-                        (Ok(v), None, false) => format!("ext3::mul_base({beta}, {v})"),
+                        (Ok(v), None, false) => format!("extension::mul_base({beta}, {v})"),
                         (Ok(v), Some(s), false) => {
-                            format!("ext3::mul_base({beta}, goldilocks::mul({v}, {s}))")
+                            format!("extension::mul_base({beta}, goldilocks::mul({v}, {s}))")
                         }
                         (Ok(v), None, true) => format!("zcc_mul_ee({beta}, {v})"),
                         (Ok(v), Some(s), true) => {
                             format!("zcc_mul_ee({beta}, zcc_mul_ee({v}, {s}))")
                         }
                     };
-                    writeln!(body, "    c = ext3::add(c, {term});").unwrap();
+                    writeln!(body, "    c = extension::add(c, {term});").unwrap();
                     continue;
                 }
                 _ => {}
@@ -238,12 +241,12 @@ impl Walk {
                 (4, _, Err(0)) | (4, Err(0), _) => Err(0),
                 (4, Ok(x), Err(1)) | (4, Err(1), Ok(x)) => Ok(x),
                 (2, Ok(x), Ok(y)) => Ok(if ext {
-                    format!("ext3::add({x}, {y})")
+                    format!("extension::add({x}, {y})")
                 } else {
                     format!("goldilocks::add({x}, {y})")
                 }),
                 (3, Ok(x), Ok(y)) => Ok(if ext {
-                    format!("ext3::sub({x}, {y})")
+                    format!("extension::sub({x}, {y})")
                 } else {
                     format!("goldilocks::sub({x}, {y})")
                 }),
@@ -253,7 +256,7 @@ impl Walk {
                     format!("goldilocks::mul({x}, {y})")
                 }),
                 (5, Ok(x), _) => Ok(if ext {
-                    format!("ext3::neg({x})")
+                    format!("extension::neg({x})")
                 } else {
                     format!("goldilocks::neg({x})")
                 }),
@@ -273,7 +276,7 @@ impl Walk {
                     format!("goldilocks::sub({}, {x})", k(c))
                 }),
                 (4, Ok(x), Err(c)) | (4, Err(c), Ok(x)) => Ok(if ext {
-                    format!("ext3::mul_base({x}, {})", k(c))
+                    format!("extension::mul_base({x}, {})", k(c))
                 } else {
                     format!("goldilocks::mul({x}, {})", k(c))
                 }),
@@ -295,7 +298,7 @@ impl Walk {
             out.push_str(&body);
             writeln!(
                 out,
-                "__device__ __forceinline__ Fe3 {name}(const {gty} &g, const uint64_t *__restrict__ betas) {{\n    {ty} live[{}];\n    Fe3 c = ext3::zero();",
+                "__device__ __forceinline__ Fe {name}(const {gty} &g, const uint64_t *__restrict__ betas) {{\n    {ty} live[{}];\n    Fe c = extension::zero();",
                 self.slots
             )
             .unwrap();
@@ -306,7 +309,7 @@ impl Walk {
         } else {
             writeln!(
                 out,
-                "__device__ __forceinline__ Fe3 {name}(const {gty} &g, const uint64_t *__restrict__ betas) {{\n    Fe3 c = ext3::zero();"
+                "__device__ __forceinline__ Fe {name}(const {gty} &g, const uint64_t *__restrict__ betas) {{\n    Fe c = extension::zero();"
             )
             .unwrap();
             out.push_str(&body);

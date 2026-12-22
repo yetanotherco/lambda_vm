@@ -26,7 +26,8 @@ pub mod balu {
     pub const NUM_SELECTORS: usize = 5;
 }
 
-/// `LFM_XALU` — Fp3 ALU (word lanes 0–2, `w³ = 2`).
+/// `LFM_XALU` — extension ALU (Fp3 on word lanes 0–2, `w³ = 2`; Fp4 on all four
+/// lanes, `v⁴ = 7`, under `ext4`).
 pub mod xalu {
     pub const A_ADDR: usize = 0;
     pub const B_ADDR: usize = 1;

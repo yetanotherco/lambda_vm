@@ -37,7 +37,7 @@ fn base(v: u64) -> FE {
 }
 
 fn ext(v: u64) -> FEE {
-    FEE::new([base(v), base(v ^ 0x5151), base(v.wrapping_add(7))])
+    crate::tables::types::fee3([base(v), base(v ^ 0x5151), base(v.wrapping_add(7))])
 }
 
 /// A base word `(v, 0, 0, 0)` — what a hinted base opening value must be, and
@@ -328,22 +328,27 @@ fn the_leaf_pins_a_hinted_base_value_to_its_low_lane() {
         "the control must execute, or the refusal below is a refusal of nothing"
     );
 
-    let mut smuggled = honest.clone();
-    smuggled[0][1] = FE::one();
-    let refusal = execute(
-        &program,
-        &[opening_arena(&smuggled, &siblings, &root, index)],
-    )
-    .expect_err(
-        "a base opening value with a nonzero lane 1 must have no execution: the leaf's \
-         Pack is what pins it, and the fold lifts these values through Felt::as_ext",
-    );
-    println!("smuggled lane 1 refused with: {refusal:?}");
-    assert!(
-        matches!(refusal, super::executor::LfmExecError::NotBaseWord(_)),
-        "the refusal must be the base-word check at the leaf's Pack, not some other \
-         failure that happens to also stop the program: got {refusal:?}"
-    );
+    // Each high lane in turn: under `ext4` the fold's lift reads all three as
+    // quartic coordinates, so each must be pinned.
+    for lane in 1..4 {
+        let mut smuggled = honest.clone();
+        smuggled[0][lane] = FE::one();
+        let refusal = execute(
+            &program,
+            &[opening_arena(&smuggled, &siblings, &root, index)],
+        )
+        .expect_err(
+            "a base opening value with a nonzero high lane must have no execution: the \
+             leaf's Pack is what pins it, and the fold lifts these values through \
+             Felt::as_ext",
+        );
+        println!("smuggled lane {lane} refused with: {refusal:?}");
+        assert!(
+            matches!(refusal, super::executor::LfmExecError::NotBaseWord(_)),
+            "the refusal must be the base-word check at the leaf's Pack, not some other \
+             failure that happens to also stop the program: got {refusal:?}"
+        );
+    }
 }
 
 // =============================================================================

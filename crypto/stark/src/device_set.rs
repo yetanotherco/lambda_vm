@@ -23,6 +23,7 @@ pub const BASE_BYTES: u64 = 8;
 
 /// Bytes per ext3 element on device — three adjacent base columns.
 pub const EXT3_BYTES: u64 = 3 * BASE_BYTES;
+const EXT_BYTES: u64 = (if cfg!(feature = "ext4") { 4 } else { 3 }) * BASE_BYTES;
 
 /// Bytes of one Merkle node. Every commitment hash the device dispatches on
 /// emits a 32-byte digest — a four-felt Goldilocks digest is exactly 32
@@ -59,6 +60,10 @@ pub const fn tree_bytes_for(lde_size: u64, rows_per_leaf: u64) -> u64 {
 /// Bytes of `cols` ext3 columns over `rows` rows.
 pub const fn ext3_bytes(rows: u64, cols: u64) -> u64 {
     rows.saturating_mul(cols).saturating_mul(EXT3_BYTES)
+}
+
+const fn extension_bytes(rows: u64, cols: u64) -> u64 {
+    rows.saturating_mul(cols).saturating_mul(EXT_BYTES)
 }
 
 /// Bytes of `cols` base columns over `rows` rows.
@@ -222,18 +227,18 @@ pub fn table_device_set_rpl(shape: TableShape, rows_per_leaf: usize) -> TableDev
     let aux_bytes = if aux == 0 {
         0
     } else {
-        ext3_bytes(lde, aux)
-            .saturating_add(ext3_bytes(n, aux + 1))
+        extension_bytes(lde, aux)
+            .saturating_add(extension_bytes(n, aux + 1))
             .saturating_add(tree_bytes_for(lde, rpl))
     };
     let composition_bytes = if parts == 0 {
         0
     } else {
-        ext3_bytes(lde, 1 + parts).saturating_add(tree_bytes_for(lde, rpl))
+        extension_bytes(lde, 1 + parts).saturating_add(tree_bytes_for(lde, rpl))
     };
-    let deep_fri_bytes = ext3_bytes(n, k)
-        .saturating_add(ext3_bytes(lde, 1 + k))
-        .saturating_add(ext3_bytes(lde, 2))
+    let deep_fri_bytes = extension_bytes(n, k)
+        .saturating_add(extension_bytes(lde, 1 + k))
+        .saturating_add(extension_bytes(lde, 2))
         .saturating_add(tree_bytes_for(lde, rpl));
     TableDeviceSet {
         main,

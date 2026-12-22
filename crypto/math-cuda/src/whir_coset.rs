@@ -1291,12 +1291,12 @@ pub fn coset_openings(
     let total_nodes = crate::tree_nodes(hash, leaves);
     // SAFETY: every byte is written before it is read — the leaves by the
     // kernel below, the inner nodes by the level loop after it.
-    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * 32) }?;
-    let leaves_offset = crate::leaves_offset(hash, leaves) * 32;
+    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * crate::NODE_BYTES) }?;
+    let leaves_offset = crate::leaves_offset(hash, leaves) * crate::NODE_BYTES;
     let leaves_u64 = leaves as u64;
     let block_u64 = block as u64;
     {
-        let mut region = nodes.slice_mut(leaves_offset..leaves_offset + leaves * 32);
+        let mut region = nodes.slice_mut(leaves_offset..leaves_offset + leaves * crate::NODE_BYTES);
         let (kernel, cfg) = crate::whir::coset_leaf_kernel(be, hash, true, leaves_u64)?;
         unsafe {
             stream
@@ -1416,10 +1416,10 @@ pub fn joint_coset_openings(
     let total_nodes = crate::tree_nodes(hash, leaves);
     // SAFETY: every byte is written before it is read — the leaves by the
     // kernel below, the inner nodes by the level loop after it.
-    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * 32) }?;
-    let leaves_offset = crate::leaves_offset(hash, leaves) * 32;
+    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * crate::NODE_BYTES) }?;
+    let leaves_offset = crate::leaves_offset(hash, leaves) * crate::NODE_BYTES;
     {
-        let mut region = nodes.slice_mut(leaves_offset..leaves_offset + leaves * 32);
+        let mut region = nodes.slice_mut(leaves_offset..leaves_offset + leaves * crate::NODE_BYTES);
         let buffers: Vec<&CudaSlice<u64>> = outs.iter().collect();
         crate::whir::launch_joint_leaves(
             &stream,

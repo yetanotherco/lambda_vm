@@ -247,6 +247,7 @@ pub struct Backend {
     pub gl_mul: CudaFunction,
     pub gl_neg: CudaFunction,
     pub ext3_mul: CudaFunction,
+    pub extension_square: CudaFunction,
     pub ext3_add: CudaFunction,
     pub ext3_sub: CudaFunction,
 
@@ -1318,6 +1319,7 @@ impl Backend {
             gl_mul: arith.load_function("gl_mul_kernel")?,
             gl_neg: arith.load_function("gl_neg_kernel")?,
             ext3_mul: arith.load_function("ext3_mul_kernel")?,
+            extension_square: arith.load_function("extension_square_kernel")?,
             ext3_add: arith.load_function("ext3_add_kernel")?,
             ext3_sub: arith.load_function("ext3_sub_kernel")?,
             bit_reverse_permute: ntt.load_function("bit_reverse_permute")?,

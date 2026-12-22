@@ -17,7 +17,7 @@
 //! runs with a zero-run page table), the hand-kept `production_airs`, the
 //! local-lookup KECCAK_RND and LOCAL_BYTES;
 //! and the recursion machine's
-//! set: the LFM chips and the lean BLAKE3 tables.
+//! set: the LFM chips, the lean BLAKE3 tables and the lean BLAKE2b ones.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,7 +35,9 @@ use super::word_memory_tests::{
     STACK_BASE, frame_with_chips, landed_calls, words_counts, words_statement_calling,
 };
 use crate::block_whir;
-use crate::lfm::b3l_tables::{B3lAirs, B3lShape};
+use crate::lfm::airs::build_lfm_air;
+use crate::lfm::b3l_tables::{B2L_HEAD_NAME, B2L_ROUND_NAME, B3lAirs, B3lShape, b2l_outlen};
+use crate::lfm::blake2b_lean as b2l;
 use crate::tables::ecdas::EcdasForm;
 use crate::tables::keccak_rnd::KeccakRndForm;
 
@@ -288,6 +290,9 @@ fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usi
     let local_rnd = crate::table_airs::create_keccak_rnd_air_for(&opts, KeccakRndForm::LeanLocal);
     let local_bytes = crate::table_airs::create_local_bytes_air(&opts);
     visit(Machine::Block, "local lookups", &[&local_rnd, &local_bytes]);
+    // Route 2's admission tests: HALT under a shifted constraint set (a test-only AIR).
+    let shifted_halt = crate::table_airs::create_shifted_halt_air(&opts);
+    visit(Machine::Block, "shifted HALT", &[&shifted_halt]);
 
     // The recursion machine: the chips, as the W-LFM levels build them.
     let chips = crate::lfm::wlfm::whir_lfm_airs(&opts);
@@ -297,6 +302,27 @@ fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usi
     let set = lean.refs();
     assert!(set.len() >= 6, "the lean set has {} tables", set.len());
     visit(Machine::Recursion, "lean tables", &set);
+    // The lean BLAKE2b tables, as [`B3lAirs`] builds them under a BLAKE2b hash. No shape of
+    // another build holds one, so they are built here for every build to check their bodies.
+    let b2l_round = build_lfm_air(
+        b2l::round::NUM_COLUMNS,
+        b2l::round_interactions(),
+        &opts,
+        b2l::RoundConstraints,
+        B2L_ROUND_NAME,
+        [0u8; 32],
+        b2l::round::PREP_WIDTH,
+    );
+    let b2l_head = build_lfm_air(
+        b2l::head::NUM_COLUMNS,
+        b2l::head_interactions(),
+        &opts,
+        b2l::HeadConstraints::new(b2l_outlen()),
+        B2L_HEAD_NAME,
+        [0u8; 32],
+        b2l::head::PREP_WIDTH,
+    );
+    visit(Machine::Recursion, "lean BLAKE2b", &[&b2l_round, &b2l_head]);
     visited
 }
 

@@ -19,13 +19,13 @@ use crate::tables::types::{FE, FEE, GoldilocksField};
 use super::builder::LfmProgramSource;
 use super::compiler::{LfmProgram, NUM_CHIPS, chip, chip_rows_of, compile};
 use super::instr::{Addr, Instr};
-use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, level_rounds};
+use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, level_cuts, level_rounds};
 use super::pieces::{
     Joiner, LevelFrame, PieceStart, Refusal, SealedPiece, consume, row_faults::RowFault,
 };
 use super::validator::{LfmViolation, validate};
 use super::whir_block::{ClosedPart, WhirBlockPlan};
-use super::wlfm::{ProgramRows, table_rows, wlfm_chunk_log};
+use super::wlfm::{ChipCuts, ProgramRows, table_rows, wlfm_chunk_log};
 
 /// The closed program emitted part by part: the whole program's source
 /// (finished: its select pass made), each part's instructions as emitted
@@ -33,6 +33,11 @@ use super::wlfm::{ProgramRows, table_rows, wlfm_chunk_log};
 struct Parts {
     source: LfmProgramSource,
     raw: Vec<Vec<Instr>>,
+    /// Each part's end address, as the builder handed addresses out: a part
+    /// may hold addresses no instruction writes (the witness-multiplicity
+    /// sink at 0, a one-output select's unused second address), so its span
+    /// is not its write count.
+    ends: Vec<u64>,
     declared: Vec<Vec<u64>>,
     b3_lean: bool,
 }
@@ -41,10 +46,12 @@ fn parts_of(plan: &WhirBlockPlan) -> Parts {
     let mut b = plan.closed_block_builder();
     let b3_lean = b.b3_lean();
     let mut raw = Vec::new();
+    let mut ends = Vec::new();
     let mut declared = Vec::new();
     let mut at = 0usize;
     plan.emit_closed_block_parts(&mut b, |b, part| {
         raw.push(b.instrs()[at..].to_vec());
+        ends.push(b.next_addr());
         at = b.instrs().len();
         declared.push(match part {
             ClosedPart::Group { outputs, .. } => outputs
@@ -59,27 +66,22 @@ fn parts_of(plan: &WhirBlockPlan) -> Parts {
     Parts {
         source: b.finish(),
         raw,
+        ends,
         declared,
         b3_lean,
     }
 }
 
-/// Pieces of the parts' instructions: each one's addresses (dense, in
-/// order), and its reads recounted as the builder counts them, its own by
-/// address and those below it by cell.
-fn split(raw: &[Vec<Instr>]) -> Vec<SealedPiece> {
+/// Pieces of the parts' instructions: each one's addresses (in order, up to
+/// its end as the builder handed them out), and its reads recounted as the
+/// builder counts them, its own by address and those below it by cell.
+fn split(raw: &[Vec<Instr>], ends: &[u64]) -> Vec<SealedPiece> {
+    assert_eq!(raw.len(), ends.len(), "one end address a part");
     let mut first = 0u64;
     let mut out = Vec::new();
     let mut buf = Vec::new();
-    for instrs in raw {
-        let mut writes = 0u64;
-        for i in instrs {
-            buf.clear();
-            i.writes_into(&mut buf);
-            writes += buf.len() as u64;
-        }
-        let end = first + writes;
-        let mut reads = vec![0u64; writes as usize];
+    for (instrs, &end) in raw.iter().zip(ends) {
+        let mut reads = vec![0u64; (end - first) as usize];
         let mut outside: BTreeMap<u64, u64> = BTreeMap::new();
         for i in instrs {
             buf.clear();
@@ -98,6 +100,7 @@ fn split(raw: &[Vec<Instr>]) -> Vec<SealedPiece> {
             instrs: instrs.clone(),
             reads,
             outside: outside.into_iter().collect(),
+            fresh: Vec::new(),
         });
         first = end;
     }
@@ -136,7 +139,11 @@ fn points_for(num_vars: &[u8], counts: &[usize], seed: u64) -> Vec<Vec<FEE>> {
         .iter()
         .zip(counts)
         .filter(|(_, c)| **c > 0)
-        .map(|(&n, _)| (0..n).map(|_| FEE::new([next(), next(), next()])).collect())
+        .map(|(&n, _)| {
+            (0..n)
+                .map(|_| crate::tables::types::fee3([next(), next(), next()]))
+                .collect()
+        })
         .collect()
 }
 
@@ -153,8 +160,19 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
-    let parts = parts_of(&plan);
+    fixture_of(&super::whir_block::words_tests::level_1_fixture_plan_ungoverned())
+}
+
+/// The fixture's plan with today's interned literals: its groups intern constants a later part
+/// reads (a seed), which the uniform literal form's release list leaves to the front.
+fn interned_fixture_plan() -> super::whir_block::WhirBlockPlan {
+    let mut plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
+    plan.interned_literals_for_test = true;
+    plan
+}
+
+fn fixture_of(plan: &super::whir_block::WhirBlockPlan) -> Fixture {
+    let parts = parts_of(plan);
     let source = LfmProgramSource {
         instrs: parts.source.instrs.clone(),
         num_addrs: parts.source.num_addrs,
@@ -162,16 +180,21 @@ fn fixture() -> Fixture {
         arena_schema: parts.source.arena_schema.clone(),
         public_len: parts.source.public_len,
     };
-    let program = compile(source);
+    // Level 1's lean tail, as the plan's programs take it.
+    let program = compile(source).with_lean_tail(super::levels::level_lean_tail(1));
     validate(&program).expect("the whole program is admissible");
     let closed = plan.closed_block_program().expect("the closed program");
+    assert_eq!(
+        program.lean_tail, closed.lean_tail,
+        "the closed program's lean tail"
+    );
     assert_eq!(
         super::whir_chain_tests::program_digest(&program),
         super::whir_chain_tests::program_digest(&closed),
         "the parts are the closed program's stream"
     );
     drop(closed);
-    let pieces = split(&parts.raw);
+    let pieces = split(&parts.raw, &parts.ends);
     // The recount is the builder's: each cell's reads, its piece's and the
     // later pieces', are the builder's count.
     let mut total = vec![0u64; program.num_addrs as usize];
@@ -195,10 +218,11 @@ fn fixture() -> Fixture {
         read_counts: parts.source.read_counts.clone(),
         arena_schema: parts.source.arena_schema.clone(),
         public_len: parts.source.public_len,
-    });
+    })
+    .with_lean_tail(super::levels::level_lean_tail(1));
     let level = build_level_bound(
         copy,
-        level_rounds(&plan),
+        level_rounds(plan),
         true,
         (LevelStop::DEFAULT, 1),
         DEFAULT_BLOCK_LAST,
@@ -220,7 +244,8 @@ fn fixture() -> Fixture {
 
 impl Fixture {
     fn frame(&self, points: &[Vec<FEE>]) -> LevelFrame {
-        let (tables, _, _) = table_rows(&self.rows, wlfm_chunk_log());
+        let (tables, _, _) =
+            table_rows(&self.rows, wlfm_chunk_log(), &level_cuts(1)).expect("the tables");
         LevelFrame::new(
             tables,
             &self.counts,
@@ -482,11 +507,12 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
         let b3_lean = plan.closed_block_builder().b3_lean();
         let pieces = plan_pieces(&counts, b3_lean).expect("the pieces plan");
         let seats = const_seats(&counts, &pieces).expect("the seats");
-        let widths = super::compiler::emit_rows(&[], 0)
+        let widths = super::compiler::emit_rows(&[], 0, 0)
             .into_array()
             .map(|b| b.width);
         let rows = ProgramRows {
             greedy_lean_tail: false,
+            lean_tail: super::levels::level_lean_tail(1),
             real: pieces.totals,
             width: widths,
         };
@@ -502,7 +528,9 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
         let points = points_for(&a.table_num_vars, &a.counts, 41);
         let frame = std::sync::Arc::new(
             LevelFrame::new(
-                table_rows(&rows, wlfm_chunk_log()).0,
+                table_rows(&rows, wlfm_chunk_log(), &level_cuts(1))
+                    .expect("the tables")
+                    .0,
                 &a.counts,
                 &points,
                 pieces.totals,
@@ -627,6 +655,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
 ///   is refused.
 #[test]
 fn the_folders_matrix_checks_refuse_their_mutants() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::pieces::{FOLD_CHUNK, PartFolder, consume_streamed};
     let f = fixture();
     let points = points_for(&f.num_vars, &f.counts, 51);
@@ -736,12 +765,14 @@ fn the_folders_matrix_checks_refuse_their_mutants() {
     }
     let hand_rows = ProgramRows {
         greedy_lean_tail: false,
+        lean_tail: None,
         real: rows,
-        width: super::compiler::emit_rows(&[], 0)
+        width: super::compiler::emit_rows(&[], 0, 0)
             .into_array()
             .map(|b| b.width),
     };
-    let (tables, _, _) = table_rows(&hand_rows, wlfm_chunk_log());
+    let (tables, _, _) =
+        table_rows(&hand_rows, wlfm_chunk_log(), &ChipCuts::NONE).expect("the tables");
     let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
     let num_vars: Vec<u8> = tables
         .iter()
@@ -834,7 +865,7 @@ enum Kind {
 fn kind_of_violation(v: &LfmViolation) -> Kind {
     use LfmViolation as V;
     match v {
-        V::DoubleWrite { .. } => Kind::Write,
+        V::DoubleWrite { .. } | V::SinkWritten | V::DoubleSendSlot { .. } => Kind::Write,
         V::ReadOfUnwritten { .. } | V::AddressOutOfRange { .. } | V::CyclicRead { .. } => {
             Kind::Read
         }
@@ -844,7 +875,9 @@ fn kind_of_violation(v: &LfmViolation) -> Kind {
         | V::GroupShapeMismatch { .. }
         | V::MalformedB3lRow { .. }
         | V::MalformedCapRow { .. }
-        | V::CapWithoutLeanTables => Kind::Rows,
+        | V::CapWithoutLeanTables
+        | V::B2lOffSuiteLength { .. }
+        | V::FreeQuotientRead { .. } => Kind::Rows,
         V::MultOutOfRange { .. } => Kind::Bound,
         V::ArenaOutOfBounds { .. } => Kind::Arena,
     }
@@ -935,7 +968,7 @@ fn is_balu(i: &Instr) -> bool {
 /// alone (its sums are not the whole program's).
 #[test]
 fn each_admission_check_refuses_in_pieces_as_in_the_whole_program() {
-    let f = fixture();
+    let f = fixture_of(&interned_fixture_plan());
     let points = points_for(&f.num_vars, &f.counts, 11);
     let frame = f.frame(&points);
     let pieces = &f.pieces;
@@ -1032,6 +1065,15 @@ fn each_admission_check_refuses_in_pieces_as_in_the_whole_program() {
         moved_to < b1_out,
         "the moved read stays below its instruction"
     );
+    // The front's first written cell: address 0 without the sink, the next one under witness
+    // multiplicities (the sink at 0 is written by no instruction).
+    let front_written = {
+        let mut writes = Vec::new();
+        for i in &pieces[0].instrs {
+            i.writes_into(&mut writes);
+        }
+        writes.iter().map(|a| a.0).min().expect("the front writes")
+    };
     let num_addrs = f.program.num_addrs;
     let ok = offset(k);
     let mut mutants: Vec<Mutant> = vec![
@@ -1043,8 +1085,8 @@ fn each_admission_check_refuses_in_pieces_as_in_the_whole_program() {
         },
         Mutant {
             name: "a write of a front cell from a group",
-            source: Box::new(move |s| set_out(&mut s.instrs[ok + b1], 0)),
-            pieces: Box::new(move |p| set_out(&mut p[k].instrs[b1], 0)),
+            source: Box::new(move |s| set_out(&mut s.instrs[ok + b1], front_written)),
+            pieces: Box::new(move |p| set_out(&mut p[k].instrs[b1], front_written)),
             row: None,
         },
         Mutant {
@@ -1336,7 +1378,7 @@ fn sealed_pieces_are_the_unsealed_program() {
     assert_eq!(b.next_addr(), parts.source.num_addrs);
     assert_eq!(b.emitted(), parts.source.instrs.len());
     assert_eq!(b.arena_schema().lens, parts.source.arena_schema.lens);
-    let split = split(&parts.raw);
+    let split = split(&parts.raw, &parts.ends);
     assert_eq!(sealed.len(), split.len());
     for (k, (s, p)) in sealed.iter().zip(&split).enumerate() {
         assert_eq!(
@@ -1365,7 +1407,7 @@ struct WholeLevel1 {
 }
 
 fn whole_level1(seed: u64) -> WholeLevel1 {
-    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
     let level = build_level_bound(
         plan.closed_block_program().expect("level 1"),
         level_rounds(&plan),
@@ -1427,6 +1469,15 @@ fn the_verifiers_level_1_in_pieces_is_the_whole_derivation() {
             w.artifacts.program_id, build.artifacts.program_id,
             "the identity"
         );
+        if seed == 21 {
+            println!(
+                "LEVEL 1 PIECES under {:?}, lean tail {:?}: chips {:?} | lean {:?}",
+                w.artifacts.levers().cuts,
+                super::levels::level_lean_tail(1),
+                build.artifacts.lfm_chunks,
+                build.artifacts.b3l
+            );
+        }
         assert_eq!(w.tables, tables, "the tables with instruction columns");
         assert_eq!(w.values, values, "seed {seed}: every column at its point");
     }
@@ -1517,28 +1568,30 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
     use super::levels::test_hooks::{self, PiecesFault};
     use super::levels::{refuse_a_panic, verifier_level_plan, verify_levels_digested};
     let w = whole_level1(31);
-    let (elf, statement) = super::whir_block::words_tests::default_level_1_fixture_statement();
-    let entries: Vec<super::wlfm::DigestedTable<'_>> = w
-        .tables
-        .iter()
-        .zip(&w.points)
-        .zip(&w.values)
-        .map(
-            |((&(table, num_vars, _), point), values)| super::wlfm::DigestedTable {
-                table,
-                num_vars,
-                point,
-                values,
-            },
-        )
-        .collect();
-    let digest = super::wlfm::digested_columns_digest(&w.artifacts.program_id, &entries)
+    {
+        let whole = super::whir_block::words_tests::level_1_fixture_plan_ungoverned()
+            .count_closed_block_parts_chunked(1, None)
+            .expect("held whole");
+        assert!(
+            whole
+                .groups
+                .iter()
+                .chain([&whole.tail])
+                .all(|p| p.consts.is_empty()),
+            "the closed pool: no part makes a constant of its own"
+        );
+    }
+    // `whole_level1`'s statement and format: the ungoverned fixture's.
+    let (elf, statement) = super::whir_block::words_tests::level_1_fixture_statement_ungoverned();
+    // The digest the leg publishes, by the host's rule (`digest_of_values`: the send counts left
+    // out under witness multiplicities, as the leg leaves them out).
+    let digest_words = super::wlfm::digest_of_values(&w.artifacts, &w.tables, &w.points, &w.values)
         .expect("the digest");
     let top = w.plan.top_layout().total();
     let mut words: Vec<(u32, super::LfmWord)> = (0..top)
         .map(|i| (i as u32, super::word::base_word(FE::zero())))
         .collect();
-    for (k, word) in super::wlfm::digest_words(&digest).into_iter().enumerate() {
+    for (k, word) in digest_words.into_iter().enumerate() {
         words.push(((top + k) as u32, word));
     }
     let proof = super::wlfm::WlfmProof {
@@ -1553,7 +1606,7 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
         commit_ood: Vec::new(),
         public_words: words,
     };
-    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let format = super::whir_block::words_tests::UNGOVERNED_FIXTURE_FORMAT;
     let verify = |points: &[Vec<FEE>]| -> (String, Vec<String>) {
         let (verdict, stamps) = super::verify_stamps::record(|| {
             refuse_a_panic(|| {
@@ -1592,17 +1645,23 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
         (PiecesFault::OutsideReadDropped, "reads recounted and"),
         (
             PiecesFault::CountMoved,
-            "the published columns digest differs from the host's",
+            // Under witness multiplicities (`SOUNDNESS.md` section 8) a send count is a free witness
+            // column, out of the digest: the moved count is inert at level 1.
+            if w.artifacts.witness_mult {
+                LAST_PROOF
+            } else {
+                "the published columns digest differs from the host's"
+            },
         ),
         (
             PiecesFault::PanicInPiece,
             "the verifier's derivation panicked on this statement (piece 1: a test's panic while \
              a piece is checked)",
         ),
-        (
-            PiecesFault::SeedMoved,
-            "did not match the constant made there by part",
-        ),
+        // Under the closed constant pool (today's leaf) no part makes a constant a later part
+        // is seeded with (asserted below): the seed has nothing to move and the stub's last
+        // level refuses. The seat rule itself stays for programs that intern.
+        (PiecesFault::SeedMoved, LAST_PROOF),
     ] {
         let (refused, _) = {
             let _fault = test_hooks::pieces_fault(fault);
@@ -1643,14 +1702,20 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
 
 /// ★ Test 7: no emitter reads what it emitted. A part counted alone is its
 /// count in the whole program only if no emitter's output depends on what
-/// it emitted before; outside the test files, a builder's instructions,
-/// read counts, emitted count and next address are read only where a
-/// part's rows are counted or a part's end is marked: the chip probe, the
-/// count pass, the leaf's and the leg's marks, the chains' test marks and
-/// the fold pass's final address; and a builder is sealed, or set counting,
-/// only by the builder itself, the count pass and the fold pass. Each use
-/// is counted per function, so a new one inside an allowed function moves
-/// the pin too.
+/// it emitted before. So outside test code a builder's instructions, read
+/// counts, emitted count and next address are read only
+/// - as a mark's argument: the mark functions return nothing (held below);
+/// - by a driver of the walk ([`DRIVERS`]): it emits through the plan alone
+///   and hands the emission nothing it read (held below);
+/// - by the decided-constant assertions of the K / C adapter (held below);
+/// - by the functions listed, where a part's rows are counted or its end is
+///   found: the chip probe, the count pass, the parts emitted alone and the
+///   fold pass's final address, and the marks of the leaf's and route 2's
+///   parts.
+///
+/// A builder is sealed, or set counting, only by itself, the count pass, the
+/// fold pass and the drivers. Each use is counted per function, so a new one
+/// inside an allowed function moves the pin too.
 ///
 /// A completeness aid, not a soundness check: every prediction the count
 /// pass makes is held to the fold pass before anything is accepted, so an
@@ -1658,18 +1723,67 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
 #[test]
 fn no_emitter_reads_the_instructions_it_emitted() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lfm");
+    let sources: std::collections::BTreeMap<String, String> = std::fs::read_dir(&root)
+        .expect("the lfm sources")
+        .filter_map(|entry| {
+            let path = entry.expect("an entry").path();
+            let name = path.file_name()?.to_str()?.to_string();
+            let read = name
+                .ends_with(".rs")
+                .then(|| std::fs::read_to_string(&path));
+            Some((name, read?.expect("a source file")))
+        })
+        .collect();
+    let test_attribute = |line: &str| {
+        let line = line.trim();
+        line == "#[test]" || line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,")
+    };
+    // The files a test-only `mod name;` declares (under its `#[path]`, if any).
+    let mut test_files = std::collections::BTreeSet::new();
+    for src in sources.values() {
+        let lines: Vec<&str> = src.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(module) = line.strip_suffix(';').and_then(|l| l.split("mod ").nth(1)) else {
+                continue;
+            };
+            let attributes = || lines[..i].iter().rev().take_while(|l| l.starts_with("#["));
+            if attributes().any(|l| test_attribute(l)) {
+                let path = attributes().find_map(|l| l.strip_prefix("#[path = \""));
+                test_files.insert(path.map_or(format!("{module}.rs"), |p| {
+                    p.trim_end_matches("\"]").to_string()
+                }));
+            }
+        }
+    }
+    // Whether the use at `at` is in test code: an inline test module, or a function that is a
+    // test or is compiled for tests only.
+    let in_test_code = |src: &str, at: usize, f: usize| {
+        let attributed = |item_at: usize| {
+            src[..src[..item_at].rfind('\n').unwrap_or(0)]
+                .lines()
+                .rev()
+                .take_while(|l| l.trim_start().starts_with("#[") || l.trim().starts_with("///"))
+                .any(test_attribute)
+        };
+        let module = src[..at].rmatch_indices("\nmod ").find_map(|(m, _)| {
+            let inline = src[m + 1..].lines().next()?.ends_with(" {");
+            (inline && !src[m..at].contains("\n}\n")).then_some(m + 1)
+        });
+        attributed(f) || module.is_some_and(attributed)
+    };
+    let mark = |src: &str, at: usize| {
+        let start = [";", "{\n", "}\n"]
+            .iter()
+            .filter_map(|end| src[..at].rfind(end))
+            .max()
+            .unwrap_or(0);
+        MARKS.iter().any(|m| src[start..at].contains(m))
+    };
     let mut found: std::collections::BTreeMap<(String, String, &str), usize> = Default::default();
-    for entry in std::fs::read_dir(&root).expect("the lfm sources") {
-        let path = entry.expect("an entry").path();
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
+    for (name, src) in &sources {
+        if name.ends_with("_tests.rs") || name == "tests.rs" || test_files.contains(name) {
             continue;
         }
-        let src = std::fs::read_to_string(&path).expect("a source file");
         for accessor in [
             ".instrs()",
             ".read_counts()",
@@ -1681,17 +1795,15 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ] {
             for (at, _) in src.match_indices(accessor) {
                 // The function the use sits in: the last `fn ` before it.
-                let before = &src[..at];
-                let f = before
-                    .rfind("fn ")
-                    .map(|k| {
-                        before[k + 3..]
-                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                            .next()
-                            .unwrap_or("")
-                            .to_string()
-                    })
-                    .unwrap_or_default();
+                let f = src[..at].rfind("fn ").unwrap_or(0);
+                if mark(src, at) || in_test_code(src, at, f) {
+                    continue;
+                }
+                let f = src[f + 3..at]
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
                 *found.entry((name.clone(), f, accessor)).or_insert(0) += 1;
             }
         }
@@ -1701,9 +1813,25 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("builder.rs", "finish_counting", ".seal()", 1),
         ("builder.rs", "finish_folding", ".seal()", 1),
         ("builder.rs", "push_instr", ".seal()", 1),
-        // Tests only: the oracle's reference, every part on one builder.
-        ("levels.rs", "level1_on_one_builder", ".next_addr()", 1),
-        ("levels.rs", "level1_on_one_builder", ".seal()", 1),
+        // Held below: compared with the fresh row's address, nothing else.
+        ("kc_adapter.rs", "ext_const_use", ".next_addr()", 1),
+        ("kc_adapter.rs", "felt_const_use", ".next_addr()", 1),
+        // Route 2, marks only (part ends, stage marks, a fault probe's address range): no emission reads them.
+        // The walk's drivers (held below).
+        ("sched2.rs", "kc_decoded_run", ".next_addr()", 2),
+        ("sched2.rs", "kc_decoded_run", ".seal()", 1),
+        ("sched2.rs", "record_group", ".next_addr()", 1),
+        ("sched2.rs", "record_group", ".seal()", 1),
+        ("sched2.rs", "walk_parts", ".next_addr()", 4),
+        ("sched2.rs", "walk_parts", ".seal()", 6),
+        ("sched2_pcut.rs", "group_cut_v3", ".next_addr()", 1),
+        ("sched2_pcut.rs", "group_cut_v3", ".seal()", 2),
+        ("sched2_pcut.rs", "piece_cut", ".next_addr()", 1),
+        ("sched2_pcut.rs", "piece_cut", ".seal()", 2),
+        ("sched2_prec.rs", "group_stamps", ".next_addr()", 1),
+        ("sched2_prec.rs", "group_stamps", ".seal()", 2),
+        ("sched2_prec.rs", "record_group", ".next_addr()", 1),
+        ("sched2_prec.rs", "record_group", ".seal()", 1),
         ("whir_block.rs", "chip_loads_by_emission", ".instrs()", 1),
         (
             "whir_block.rs",
@@ -1721,25 +1849,126 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("whir_block.rs", "count_parts_chunked", ".next_addr()", 3),
         ("whir_block.rs", "count_parts_chunked", ".read_counts()", 3),
         ("whir_block.rs", "emit_front_alone", ".seal()", 1),
+        ("whir_block.rs", "emit_leaf_over", ".instrs()", 3),
+        ("whir_block.rs", "emit_leaf_tail", ".instrs()", 1),
         ("whir_block.rs", "emit_part_alone", ".next_addr()", 1),
         ("whir_block.rs", "emit_part_alone", ".seal()", 2),
-        ("whir_block.rs", "emit_leaf_over", ".emitted()", 2),
-        ("whir_block.rs", "emit_leaf_over", ".instrs()", 1),
-        ("whir_block.rs", "emit_leaf_tail", ".instrs()", 1),
         ("whir_block.rs", "held_part_count", ".instrs()", 1),
         ("whir_block.rs", "held_part_count", ".next_addr()", 1),
         ("whir_block.rs", "held_part_count", ".read_counts()", 1),
         ("whir_chain.rs", "mark", ".instrs()", 1),
-        ("wlfm_leg.rs", "emit_wlfm_leg_digesting", ".emitted()", 2),
     ]
     .iter()
     .map(|&(file, f, a, n)| ((file.to_string(), f.to_string(), a), n))
     .collect();
     assert_eq!(
         found, allowed,
-        "the readers of a builder's emission outside the test files"
+        "the readers of a builder's emission outside test code"
     );
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = |file: &str, f: &str| -> String {
+        let src = &sources[file];
+        let at = src
+            .match_indices(&format!("fn {f}("))
+            .map(|(at, _)| at)
+            .find(|&at| !in_test_code(src, at, at))
+            .unwrap_or_else(|| panic!("{file}: fn {f}"));
+        let line = &src[src[..at].rfind('\n').map_or(0, |n| n + 1)..];
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let end = src[at..].find(&format!("\n{indent}}}\n")).expect("its end");
+        flat(&src[at..at + end])
+    };
+    // A mark returns nothing, so no emission can read it.
+    for (file, f) in [
+        ("verify_stamps.rs", "mark_part_end"),
+        ("verify_stamps.rs", "poc_mark"),
+        ("whir_block.rs", "mark"),
+    ] {
+        let src = flat(&sources[file]);
+        let at = src.find(&format!("fn {f}(")).expect("the mark");
+        let signature = &src[at..at + src[at..].find(" {").expect("its body")];
+        assert!(signature.ends_with(')'), "{file}: {signature}");
+    }
+    // A driver calls on its builder nothing that emits, and the plan's emission takes the
+    // builder, the front, the group and the arena cursor: no address or count the driver read.
+    for (file, f) in DRIVERS {
+        let body = body(file, f);
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        for builder in ["b.", "b0.", "bt."] {
+            for (at, _) in body.match_indices(builder) {
+                let after = &body[at + builder.len()..];
+                let method = after.split(|c| !word(c)).next().unwrap();
+                if body[..at].ends_with(word) || !after[method.len()..].starts_with('(') {
+                    continue; // Another name's end, or a field.
+                }
+                // `for b in glue..`: a recipe list, not the builder.
+                let recipes = ["push", "repeat"].contains(&method)
+                    && body[..at].contains("for b in glue.into_iter()");
+                assert!(
+                    DRIVER_CALLS.contains(&method) || recipes,
+                    "{file}: {f} calls `{builder}{method}(`"
+                );
+            }
+        }
+        let mut emissions = 0;
+        for (at, _) in body.match_indices("plan.s2_emit_") {
+            let call = &body[at..at + body[at..].find(')').unwrap() + 1];
+            assert!(DRIVER_EMISSIONS.contains(&call), "{file}: {f}: `{call}`");
+            emissions += 1;
+        }
+        assert!(emissions > 0, "{file}: {f} drives an emission");
+    }
+    // The K / C adapter's decided constants: the address read before a fresh row is only
+    // compared with the row's own.
+    for (f, row) in [("ext_const_use", "e"), ("felt_const_use", "f")] {
+        let body = body("kc_adapter.rs", f);
+        assert_eq!(body.matches("first").count(), 2, "{f}: {body}");
+        assert!(body.contains("let first = self.next_addr();"), "{f}");
+        assert!(
+            body.contains(&format!("assert!( {row}.addr().0 >= first,")),
+            "{f}"
+        );
+    }
 }
+
+/// The marks: what they are given goes to a thread's record, never back to an emission.
+const MARKS: [&str; 3] = ["poc_mark(", "stage_marks::mark(", "mark_part_end("];
+
+/// The level-1 walk's drivers, shared by the prover's page order and the verifier: each runs the
+/// plan's emission of one part on a builder of the walk and seals what came out.
+const DRIVERS: [(&str, &str); 7] = [
+    ("sched2.rs", "kc_decoded_run"),
+    ("sched2.rs", "record_group"),
+    ("sched2.rs", "walk_parts"),
+    ("sched2_pcut.rs", "group_cut_v3"),
+    ("sched2_pcut.rs", "piece_cut"),
+    ("sched2_prec.rs", "group_stamps"),
+    ("sched2_prec.rs", "record_group"),
+];
+
+/// The builder's methods a driver may call: none of them emits.
+const DRIVER_CALLS: [&str; 8] = [
+    "closed_prologue",
+    "is_release",
+    "next_addr",
+    "resume_at",
+    "s2_recycle",
+    "seal",
+    "set_pieces",
+    "take_pieces",
+];
+
+/// A driver's calls of the plan's emission, argument for argument.
+const DRIVER_EMISSIONS: [&str; 8] = [
+    "plan.s2_emit_group(b, front, g, &mut at)",
+    "plan.s2_emit_group(&mut b, &front, g, &mut at)",
+    "plan.s2_emit_group(&mut b, &fr, g, &mut at2)",
+    "plan.s2_emit_front_of(PartsOf::Closed, &mut b, &mut at)",
+    "plan.s2_emit_front_of(of, &mut b, &mut at)",
+    "plan.s2_emit_front_of(of, &mut b0, &mut at0)",
+    "plan.s2_emit_front_of(of, &mut bt, &mut at)",
+    "plan.s2_emit_tail_of(of, &mut bt, &front_t, &outputs, 0)",
+];
 
 // ======================= hand-built programs in pieces =======================
 
@@ -1750,6 +1979,8 @@ struct Hand {
     declared: Vec<Vec<u64>>,
     b3_lean: bool,
     arena_lens: Vec<u32>,
+    /// The join under witness multiplicities' sink rule (`Joiner::require_sink`).
+    sink: bool,
 }
 
 /// A lean BLAKE3 builder, as the levels' programs are built.
@@ -1766,6 +1997,7 @@ impl Hand {
             declared: Vec::new(),
             b3_lean: b.b3_lean(),
             arena_lens: Vec::new(),
+            sink: false,
         }
     }
 
@@ -1793,7 +2025,11 @@ impl Hand {
             }
             instrs.extend(p.instrs.iter().cloned());
         }
-        if b3_lean && instrs.iter().any(|i| matches!(i, Instr::B3l(_))) {
+        if b3_lean
+            && instrs
+                .iter()
+                .any(|i| matches!(i, Instr::B3l(_) | Instr::B2l(_)))
+        {
             super::builder::one_output_selects(&mut instrs, |a| {
                 counts.get(a.0 as usize).is_none_or(|&n| n == 0)
             });
@@ -1826,7 +2062,11 @@ impl Hand {
         // own counts, the front's on every read of its cells): the frame
         // follows the pieces, so a decision of theirs that differs from the
         // whole program's is not hidden behind another start.
-        let lean = self.b3_lean && source.instrs.iter().any(|i| matches!(i, Instr::B3l(_)));
+        let lean = self.b3_lean
+            && source
+                .instrs
+                .iter()
+                .any(|i| matches!(i, Instr::B3l(_) | Instr::B2l(_)));
         let mut front_counts = pieces.first().map(|p| p.reads.clone()).unwrap_or_default();
         for p in pieces.iter().skip(1) {
             for &(a, n) in &p.outside {
@@ -1862,12 +2102,14 @@ impl Hand {
         let whole = whole_verdict(source, whole_row);
         let rows = ProgramRows {
             greedy_lean_tail: false,
+            lean_tail: None,
             real: totals,
-            width: super::compiler::emit_rows(&[], 0)
+            width: super::compiler::emit_rows(&[], 0, 0)
                 .into_array()
                 .map(|b| b.width),
         };
-        let (tables, _, _) = table_rows(&rows, wlfm_chunk_log());
+        let (tables, _, _) =
+            table_rows(&rows, wlfm_chunk_log(), &ChipCuts::NONE).expect("the tables");
         let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
         let num_vars: Vec<u8> = tables
             .iter()
@@ -1878,6 +2120,9 @@ impl Hand {
             LevelFrame::new(tables, &counts, &points, totals, self.b3_lean).expect("the frame");
         let run = || -> Result<(), Refusal> {
             let mut join = Joiner::new();
+            if self.sink {
+                join.require_sink();
+            }
             for k in 1..pieces.len() {
                 let out = consume(pieces[k].clone(), &starts[k], &frame, &declared[k], &[])?;
                 join.add(out, &starts[k])?;
@@ -1929,6 +2174,7 @@ fn one_compression(b: &mut super::builder::LfmBuilder) {
 /// which is the net behind them).
 #[test]
 fn a_dropped_select_output_is_unwritten_in_pieces_as_in_the_whole_program() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     // A counted read of a dropped output (its count zeroed while a row of
     // its piece still reads it), and honest.
     let mut b = lean_builder();
@@ -2068,6 +2314,7 @@ fn the_joins_fences_refuse_what_they_hold() {
 /// and the rows would not be the whole program's).
 #[test]
 fn the_fronts_select_pass_is_decided_from_its_whole_count() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let mut b = lean_builder();
     let arena = b.declare_arena(2);
     let mut hand = Hand::new(&b);
@@ -2105,6 +2352,7 @@ fn the_fronts_select_pass_is_decided_from_its_whole_count() {
 /// pieces as whole, by the same kind of check.
 #[test]
 fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::instr::Instr;
     // Cap tables, one a piece.
     let mut b = lean_builder();
@@ -2147,6 +2395,86 @@ fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
     );
 }
 
+/// ★ F4(b) and F2: premise (Z) of witness multiplicities where the verifier joins level 1
+/// (`Joiner::require_sink`), on hand-built pieces (two hint words, each published by its own
+/// piece).
+/// - A front that writes address 0 (a builder that reserved no sink) is refused under the rule,
+///   by its text. MUTATION: the same front joined without the rule is admitted, so the refusal is
+///   the rule's and no other check holds it.
+/// - A sink-reserving builder's honest pieces are admitted under the rule.
+/// - Under the sink, a read of address 0, by the front or by a later piece, is refused as a read
+///   of an unwritten cell.
+#[test]
+fn the_join_holds_the_sink_unwritten_and_unread() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
+    use super::builder::Cell;
+    // `read_sink`: the piece (0 the front, 1 the later piece) that also publishes address 0.
+    let hand_of = |sink: bool, read_sink: Option<usize>| -> Hand {
+        let mut b = lean_builder();
+        if sink {
+            b = b.with_witness_mult();
+        }
+        let arena = b.declare_arena(2);
+        let mut hand = Hand::new(&b);
+        let l = b.hint_word(arena, 0);
+        let r = b.hint_word(arena, 1);
+        assert_eq!(
+            l.addr().0,
+            u64::from(sink),
+            "the first cell, past the sink if any"
+        );
+        b.public(l);
+        if read_sink == Some(0) {
+            b.public(Cell(Addr(0)));
+        }
+        hand.cut(&mut b, &[]);
+        b.public(r);
+        if read_sink == Some(1) {
+            b.public(Cell(Addr(0)));
+        }
+        hand.cut(&mut b, &[]);
+        hand.sink = sink;
+        hand
+    };
+    // A front that writes address 0, under the rule and (the mutation) without it.
+    let mut hand = hand_of(false, None);
+    hand.sink = true;
+    let (whole, written) = hand.verdicts(|_, _| {}, None);
+    println!(
+        "SINK a front that writes address 0, under the rule: whole {whole:?} · pieces {written:?}"
+    );
+    assert!(
+        matches!(&written, Err(Refusal::Piece(why))
+            if why.contains("witness multiplicities: the front writes address 0, the sink")),
+        "{written:?}"
+    );
+    hand.sink = false;
+    let (whole, unruled) = hand.verdicts(|_, _| {}, None);
+    println!("SINK the same front without the rule: whole {whole:?} · pieces {unruled:?}");
+    assert!(
+        whole.is_none() && unruled.is_ok(),
+        "without the rule the front is admitted: {unruled:?}"
+    );
+    // A sink-reserving builder, honest.
+    let (whole, honest) = hand_of(true, None).verdicts(|_, _| {}, None);
+    println!("SINK the sink reserved, honest: whole {whole:?} · pieces {honest:?}");
+    assert!(whole.is_none() && honest.is_ok(), "{honest:?}");
+    // A read of the sink, by the front and by a later piece.
+    for k in [0usize, 1] {
+        let (whole, read) = hand_of(true, Some(k)).verdicts(|_, _| {}, None);
+        println!("SINK a read of address 0 by piece {k}: whole {whole:?} · pieces {read:?}");
+        assert!(
+            matches!(
+                read,
+                Err(Refusal::Admission(LfmViolation::ReadOfUnwritten {
+                    addr: 0
+                }))
+            ),
+            "piece {k}: {read:?}"
+        );
+    }
+}
+
 /// The two emitter properties the pieces' new rules rest on, on `plan`'s
 /// level 1, each failing with its name:
 /// - "a part counted alone has the count it has in the program": the count
@@ -2166,7 +2494,7 @@ fn check_emitter_properties(plan: &WhirBlockPlan, fixture: &str) -> bool {
         arena_schema: parts.source.arena_schema.clone(),
         public_len: parts.source.public_len,
     });
-    let pieces = split(&parts.raw);
+    let pieces = split(&parts.raw, &parts.ends);
     let starts = starts_of(&program, &parts.raw);
     let counts = plan.count_closed_block_parts(1).expect("the count pass");
     let predicted = super::pieces::plan_pieces(&counts, parts.b3_lean).expect("the plan");
@@ -2364,8 +2692,14 @@ fn the_emitters_count_alone_and_read_only_what_they_declare() {
     );
     let several = super::whir_block::words_tests::several_groups_default_plan();
     assert!(several.num_groups() >= 3, "{} groups", several.num_groups());
+    check_emitter_properties(&several, "a block of several groups");
+    // The parts-alone mutant needs a later group that reads an earlier group's constant: under
+    // today's leaf's uniform literal form the release list puts those in the front, so the
+    // mutant runs on the same block with today's interned literals.
+    let mut interned = super::whir_block::words_tests::several_groups_default_plan();
+    interned.interned_literals_for_test = true;
     assert!(
-        check_emitter_properties(&several, "a block of several groups"),
+        check_emitter_properties(&interned, "a block of several groups, interned literals"),
         "a later group reads an earlier group's constant: the parts-alone mutant runs"
     );
 }
@@ -2448,6 +2782,7 @@ fn a_halfs_multiplicity_past_the_bound_is_refused_by_the_range_check() {
 ///   refused, in pieces as a write outside the piece, whole as a write twice.
 #[test]
 fn a_selects_output_is_held_to_written_once_as_emitted() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     // (a) A constant and a select's output on one address.
     let mut b = lean_builder();
     let arena = b.declare_arena(2);
@@ -2562,6 +2897,7 @@ fn a_sealed_builder_refuses_a_program_shape_change() {
 /// then heads above too), the shape from the row counts is the program's.
 #[test]
 fn the_lean_shape_from_row_counts_is_the_programs() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::B3lShape;
     for (compressions, selects) in [(700usize, 5000usize), (100, 300), (5000, 4100)] {
         let mut b = lean_builder();
@@ -2594,7 +2930,12 @@ fn the_lean_shape_from_row_counts_is_the_programs() {
         );
         // And the shape's tables are the build's (prepare_wlfm_built checks
         // its groups against the shape from the rows, row ranges included).
-        let (tables, _, b3l) = table_rows(&ProgramRows::of(&program), wlfm_chunk_log());
+        let (tables, _, b3l) = table_rows(
+            &ProgramRows::of(&program),
+            wlfm_chunk_log(),
+            &ChipCuts::NONE,
+        )
+        .expect("the tables");
         assert_eq!(b3l, whole);
         assert!(!tables.is_empty());
     }
@@ -2616,10 +2957,16 @@ fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
     use super::whir_block::words_tests::{
         default_level_1_fixture_plan, several_groups_default_plan, small_words_default_plan,
     };
+    // Today's leaf closes its constant pool after the release constants: no part of the three
+    // default fixtures makes a constant of its own, so the pinned fixture with interned literals
+    // covers a part that does.
+    let mut interned = default_level_1_fixture_plan();
+    interned.interned_literals_for_test = true;
     for (name, plan) in [
         ("the pinned level-1 fixture", default_level_1_fixture_plan()),
         ("the small word block", small_words_default_plan()),
         ("a block of several groups", several_groups_default_plan()),
+        ("the pinned level-1 fixture, interned literals", interned),
     ] {
         let whole = plan
             .count_closed_block_parts_chunked(1, None)
@@ -2634,9 +2981,10 @@ fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
             parts.iter().any(|p| p.front_reads.iter().any(|&n| n > 0)),
             "{name}: a part reading the front"
         );
-        assert!(
+        assert_eq!(
             parts.iter().any(|p| !p.consts.is_empty()),
-            "{name}: a part with constants of its own"
+            plan.interned_literals_for_test,
+            "{name}: a part with constants of its own iff the literals are interned"
         );
         let b3_lean = plan.closed_block_builder().b3_lean();
         let planned = super::pieces::plan_pieces(&whole, b3_lean).expect("the plan");
@@ -2792,8 +3140,10 @@ fn a_counting_builder_is_not_finished() {
 #[test]
 fn a_part_emitted_alone_from_a_wrong_seed_is_refused() {
     use super::whir_block::{PartAlone, PartsOf};
-    let f = fixture();
-    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let plan = interned_fixture_plan();
+    let f = fixture_of(&plan);
+    // The fixture's own plan (ungoverned, as `fixture` derives it, with today's interned
+    // literals): its whole columns are the reference the honest seeds are held to.
     let counts = plan.count_closed_block_parts(1).expect("the count pass");
     let predicted = super::pieces::plan_pieces(&counts, f.parts.b3_lean).expect("the plan");
     let seats = super::pieces::const_seats(&counts, &predicted).expect("the seats");
@@ -2991,4 +3341,345 @@ fn key_of(value: &super::LfmWord) -> [u64; 4] {
     core::array::from_fn(|i| {
         <GoldilocksField as math::field::traits::IsPrimeField>::canonical(value[i].value())
     })
+}
+
+/// The production (uniform literal) form's level 1, each part emitted alone as the fold pass
+/// emits it ([`super::levels`]' `fold_group` and tail): the front alone, every group alone from
+/// its honest seeds, the tail alone over the groups' bus fractions. Each sealed part carries its
+/// own fresh list, as the fold pass's parts do (the [`split`] recount's pieces carry none).
+struct UniformAlone {
+    plan: WhirBlockPlan,
+    f: Fixture,
+    seats: Vec<Seeds>,
+    /// Each part's honest seeds' end among every part's seats in order.
+    ends: Vec<usize>,
+    predicted: super::pieces::PiecesPlan,
+    /// The groups' bus fractions, each group emitted alone: what the tail reads.
+    outputs: Vec<(super::builder::Ext, super::builder::Ext)>,
+    /// The tail's first arena word.
+    tail_at: u32,
+    /// The front alone, then each later part alone from its honest seeds.
+    alone: Vec<SealedPiece>,
+}
+
+impl UniformAlone {
+    fn tail(&self) -> usize {
+        self.alone.len() - 1
+    }
+
+    /// The tail emitted alone from `seeds`, through the fold pass's steps: `resume_at` (inside
+    /// the emission), `check_seats`, then (with `seed_check`) `MadeConsts::check_seeds` of each
+    /// earlier part's slice against what the earlier parts made, then the pieces' checks and the
+    /// join with the other honest parts.
+    fn tail_from(
+        &self,
+        seeds: &[([u64; 4], u64)],
+        made: &super::pieces::MadeConsts,
+        seed_check: bool,
+        frame: &LevelFrame,
+    ) -> Result<Vec<Vec<FEE>>, String> {
+        use super::whir_block::{PartAlone, PartsOf};
+        let k = self.tail();
+        let alone = self
+            .plan
+            .emit_part_alone(
+                PartsOf::Closed,
+                PartAlone::Tail(&self.outputs),
+                &self.alone[0],
+                self.predicted.first_addrs[k],
+                self.predicted.starts[k].cap_tables,
+                seeds,
+                self.tail_at,
+                None,
+            )
+            .map_err(|e| format!("resume_at or the emission: {e}"))?;
+        super::pieces::check_seats(&alone.piece, &self.seats[k])
+            .map_err(|r| format!("check_seats: {}", r.text()))?;
+        if seed_check {
+            if seeds.len() != self.ends[k] {
+                return Err(format!(
+                    "check_seeds: {} seeds for {} seats",
+                    seeds.len(),
+                    self.ends[k]
+                ));
+            }
+            for (owner, range) in self.ends[..=k].windows(2).enumerate() {
+                made.check_seeds(owner, &seeds[range[0]..range[1]])
+                    .map_err(|r| format!("check_seeds: {}", r.text()))?;
+            }
+        }
+        let mut mutated = self.alone.clone();
+        mutated[k] = alone.piece;
+        self.f
+            .run(&mutated, &self.f.starts, &self.f.parts.declared, frame)
+            .map_err(|r| format!("the pieces' checks or the join: {}", r.text()))
+    }
+}
+
+/// The ungoverned fixture plan on the production form, its parts emitted alone.
+fn uniform_alone_parts() -> UniformAlone {
+    use super::whir_block::{PartAlone, PartsOf};
+    let plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
+    assert!(
+        !plan.interned_literals_for_test && plan.closed_block_builder().uniform_literals(),
+        "the fixture plan takes the uniform literal form"
+    );
+    let f = fixture_of(&plan);
+    let counts = plan.count_closed_block_parts(1).expect("the count pass");
+    let predicted = super::pieces::plan_pieces(&counts, f.parts.b3_lean).expect("the plan");
+    let seats = super::pieces::const_seats(&counts, &predicted).expect("the seats");
+    let taken: Seeds = seats.iter().flatten().copied().collect();
+    let mut ends = vec![0usize];
+    for s in &seats {
+        ends.push(ends.last().copied().unwrap_or(0) + s.len());
+    }
+    let groups = plan.partition().leaf(0).to_vec();
+    let (front, front_at) = plan
+        .emit_front_alone(PartsOf::Closed)
+        .expect("the front alone");
+    let mut alone = vec![front.clone()];
+    let mut outputs = Vec::new();
+    let mut at = front_at;
+    for (i, &g) in groups.iter().enumerate() {
+        let out = plan
+            .emit_part_alone(
+                PartsOf::Closed,
+                PartAlone::Group(g),
+                &front,
+                predicted.first_addrs[i + 1],
+                predicted.starts[i + 1].cap_tables,
+                &taken[..ends[i + 1]],
+                at,
+                None,
+            )
+            .expect("a group alone");
+        at += counts.groups[i].arena_words;
+        outputs.extend(out.outputs);
+        alone.push(out.piece);
+    }
+    let k = groups.len() + 1;
+    let tail = plan
+        .emit_part_alone(
+            PartsOf::Closed,
+            PartAlone::Tail(&outputs),
+            &front,
+            predicted.first_addrs[k],
+            predicted.starts[k].cap_tables,
+            &taken[..ends[k]],
+            at,
+            None,
+        )
+        .expect("the tail alone");
+    alone.push(tail.piece);
+    assert_eq!(alone.len(), f.pieces.len(), "a piece a part");
+    UniformAlone {
+        plan,
+        f,
+        seats,
+        ends,
+        predicted,
+        outputs,
+        tail_at: at,
+        alone,
+    }
+}
+
+/// A sealed part's fresh rows: `(address, value)`, as its pool keys values.
+fn fresh_rows(piece: &SealedPiece) -> Vec<(u64, [u64; 4])> {
+    piece
+        .instrs
+        .iter()
+        .filter_map(|i| match i {
+            Instr::Const { out, value, .. } if piece.fresh.binary_search(&out.0).is_ok() => {
+                Some((out.0, key_of(value)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// ★ U3 (1), on the production form: a seed that points at a FRESH row (a per-instance value the
+/// builder made outside its pool) is refused by `MadeConsts::check_seeds`, which holds only the
+/// interned constants the parts made. The level-1 pool is closed after the release constants, all
+/// made by the opening part, so an honest tail takes no seed at all; a forged one, at a fresh
+/// row's address with that row's own value, is refused directly (owned by the part that made the
+/// row) and through the fold pass's steps on the tail emitted alone (no part made a seat for it).
+/// Moved and altered seeds, on a form that has them: `a_part_emitted_alone_from_a_wrong_seed_is_refused`.
+#[test]
+fn a_seed_at_a_fresh_rows_address_is_refused_on_the_uniform_form() {
+    let u = uniform_alone_parts();
+    let k = u.tail();
+    let mut made = super::pieces::MadeConsts::default();
+    for (p, piece) in u.alone.iter().enumerate().take(k) {
+        made.add(p, &super::pieces::made_of(piece))
+            .expect("the honest parts make each constant once");
+        assert!(
+            p == 0 || super::pieces::made_of(piece).is_empty(),
+            "part {p} makes a pooled constant after the opening part's release constants"
+        );
+    }
+    assert_eq!(u.ends[k], 0, "the closed pool leaves the tail no seed");
+    // A fresh row of a part before the tail.
+    let (fresh_part, fresh_addr, fresh_value) = u.alone[..k]
+        .iter()
+        .enumerate()
+        .find_map(|(p, piece)| fresh_rows(piece).first().map(|&(a, v)| (p, a, v)))
+        .expect("a fresh row before the tail (the uniform form)");
+    let forged = [(fresh_value, fresh_addr)];
+    let why = made
+        .check_seeds(fresh_part, &forged)
+        .expect_err("a seed at a fresh row's address")
+        .text();
+    assert!(
+        why.contains("did not match the constant made there by part")
+            && why.contains("made there: None"),
+        "{why}"
+    );
+    let points = points_for(&u.f.num_vars, &u.f.counts, 19);
+    let frame = u.f.frame(&points);
+    let honest = u
+        .tail_from(&[], &made, true, &frame)
+        .expect("the honest tail is admitted");
+    assert_eq!(honest, u.f.whole(&points), "the honest tail's columns");
+    match u.tail_from(&forged, &made, true, &frame) {
+        Ok(_) => panic!("a seed at a fresh row's address: ACCEPTED"),
+        Err(why) => assert_eq!(why, "check_seeds: 1 seeds for 0 seats"),
+    }
+}
+
+/// ★ U3 (2), on the production form: a fresh row may hold the value of an interned constant (two
+/// rows, one value; the pool never hands the fresh one out). The fixture has such rows; every part
+/// emitted alone still holds exactly its seats (`check_seats`), its instructions, reads and
+/// addresses are the whole program's part, and the pieces joined give the whole program's columns.
+#[test]
+fn a_fresh_row_with_an_interned_value_keeps_the_pieces_the_whole_program() {
+    let u = uniform_alone_parts();
+    let f = &u.f;
+    let interned: std::collections::HashMap<[u64; 4], u64> =
+        u.alone.iter().flat_map(super::pieces::made_of).collect();
+    let mut fresh = 0usize;
+    let mut equal = 0usize;
+    for (k, piece) in u.alone.iter().enumerate() {
+        let whole = &f.pieces[k];
+        assert_eq!(
+            (piece.first_addr, piece.end_addr),
+            (whole.first_addr, whole.end_addr),
+            "part {k}'s addresses"
+        );
+        assert!(piece.instrs == whole.instrs, "part {k}'s instructions");
+        assert_eq!(piece.reads, whole.reads, "part {k}'s reads");
+        assert_eq!(piece.outside, whole.outside, "part {k}'s reads below it");
+        if k > 0 {
+            super::pieces::check_seats(piece, &u.seats[k])
+                .unwrap_or_else(|r| panic!("part {k}: {}", r.text()));
+        }
+        for (addr, value) in fresh_rows(piece) {
+            fresh += 1;
+            if let Some(&at) = interned.get(&value) {
+                assert_ne!(at, addr, "a fresh row is never the pool's row");
+                equal += 1;
+            }
+        }
+    }
+    println!(
+        "U3 SEATS {fresh} fresh rows, {equal} with an interned constant's value, {} parts",
+        u.alone.len()
+    );
+    assert!(
+        equal > 0,
+        "the fixture has a fresh row with an interned value"
+    );
+    let points = points_for(&f.num_vars, &f.counts, 23);
+    let frame = f.frame(&points);
+    let sums = f
+        .run(&u.alone, &f.starts, &f.parts.declared, &frame)
+        .unwrap_or_else(|r| panic!("the parts alone are refused: {}", r.text()));
+    assert_eq!(sums, f.whole(&points), "the whole program's columns");
+}
+
+/// One lean BLAKE2b compression at the build's digest length: a lean
+/// compression of the other family, which makes the select pass and the cap
+/// tables apply as a BLAKE3 one does.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+fn one_b2l_compression(b: &mut super::builder::LfmBuilder) {
+    use super::builder::{B2Cv, B2Half};
+    let w = b.digest_const([FE::from(5u64); 4]).as_cell();
+    b.b2_compress(
+        super::b3l_tables::b2l_outlen() as u8,
+        B2Cv::Iv,
+        [B2Half::Lanes([w; 4]), B2Half::Lanes([w; 4])],
+        128,
+        true,
+        false,
+        false,
+    );
+}
+
+/// ★ A lean program whose only compressions are BLAKE2b ones admits in
+/// pieces as whole, with one shape: cap tables beside it (the final join
+/// counts B3L or B2L rows as lean tables, as the frame and the whole
+/// validator do), and selects with one live output on opposite arms (each
+/// becomes a `LEAN_MUX` row on both paths). The pieces' rows are the whole
+/// program's, chip by chip.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn a_blake2b_only_lean_program_admits_in_pieces_as_whole() {
+    let mut b = lean_builder();
+    let arena = b.declare_arena(6);
+    let mut hand = Hand::new(&b);
+    let n: Vec<super::builder::Cell> = (0..4).map(|i| b.hint_word(arena, i)).collect();
+    let _ = b.cap_table(&n[..2]);
+    let l = b.hint_word(arena, 4);
+    let r = b.hint_word(arena, 5);
+    let bit = b.bit_const(true);
+    let (left_live, _) = b.select(bit, l, r);
+    let (_, right_live) = b.select(bit, l, r);
+    b.public(left_live);
+    b.public(right_live);
+    one_b2l_compression(&mut b);
+    hand.cut(&mut b, &[]);
+    let _ = b.cap_table(&n[2..]);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    println!("HAND a BLAKE2b-only lean program: whole {whole:?} · pieces {pieces:?}");
+    assert!(
+        whole.is_none() && pieces.is_ok(),
+        "honest: {whole:?} {pieces:?}"
+    );
+    let source = Hand::whole(&hand.pieces, hand.b3_lean, &hand.arena_lens);
+    let muxes = source
+        .instrs
+        .iter()
+        .filter(|i| matches!(i, Instr::Mux { .. }))
+        .count();
+    assert_eq!(
+        muxes, 2,
+        "both one-live-output selects become LEAN_MUX rows"
+    );
+    let program = compile(source);
+    let mut rows = [0usize; NUM_CHIPS];
+    for p in &hand.pieces {
+        let mut instrs = p.instrs.clone();
+        super::builder::one_output_selects(&mut instrs, |a| {
+            a.0.checked_sub(p.first_addr)
+                .and_then(|j| p.reads.get(j as usize))
+                .is_none_or(|&n| n == 0)
+        });
+        for i in &instrs {
+            let (c, k) = chip_rows_of(i);
+            rows[c] += k;
+        }
+    }
+    let whole_rows: Vec<usize> = program
+        .groups
+        .as_array()
+        .iter()
+        .map(|g| g.real_rows)
+        .collect();
+    assert_eq!(
+        rows.to_vec(),
+        whole_rows,
+        "the pieces' rows are the whole program's"
+    );
+    assert!(rows[chip::B2L] > 0 && rows[chip::B3L] == 0);
 }

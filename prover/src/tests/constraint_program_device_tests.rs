@@ -4,13 +4,10 @@
 //! blob ([`eval_device_program`]) is compared bit-for-bit against the compiled
 //! prover folder on random off-trace frames.
 //!
-//! This is the pre-GPU parity oracle: the CUDA kernel is a transliteration of
-//! [`eval_device_program`], so a bit-for-bit match here pins the on-device
-//! layout and control flow (op tags, `Var` packing, const side-tables, the
-//! base/ext output split) against the production path — across every real
-//! bus-interaction layout, `Multiplicity` variant, and LogUp suffix — *before*
-//! any CUDA exists. It complements the synthetic all-ops coverage in
-//! `stark::constraint_ir::device`'s own unit test.
+//! These tests check the flat program's op tags, variable packing, constant
+//! tables and base/extension output split across production bus interactions
+//! and LogUp constraints. The synthetic all-ops coverage lives in
+//! `stark::constraint_ir::device`.
 //!
 //! The folder (`compute_transition_prover`) is the oracle: it is the production
 //! prove path, independently pinned by the prove→verify suites and
@@ -24,35 +21,30 @@ use stark::table::TableView;
 use stark::traits::{AIR, TransitionEvaluationContext};
 
 use super::test_rng::SplitMix64;
-use crate::tables::types::{GoldilocksExtension, GoldilocksField};
+use crate::tables::types::{EXT_DEGREE, GoldilocksExtension, GoldilocksField};
 use crate::test_utils::*;
 
 type Gl = GoldilocksField;
-type Ext3 = GoldilocksExtension;
+type Ext = GoldilocksExtension;
 type Fp = FieldElement<Gl>;
-type Fp3 = FieldElement<Ext3>;
+type FpExt = FieldElement<Ext>;
 
 const TRIALS: usize = 200;
 
-fn fp3(rng: &mut SplitMix64) -> Fp3 {
-    Fp3::new([
-        Fp::from(rng.next_u64()),
-        Fp::from(rng.next_u64()),
-        Fp::from(rng.next_u64()),
-    ])
+fn fp_ext(rng: &mut SplitMix64) -> FpExt {
+    FpExt::new(std::array::from_fn(|_| Fp::from(rng.next_u64())))
 }
 
-/// Extension element → raw `[u64; 3]` limbs (the device representation).
-fn enc(x: &Fp3) -> [u64; 3] {
-    let limbs = x.value();
-    [*limbs[0].value(), *limbs[1].value(), *limbs[2].value()]
+/// Extension element → raw `[u64; EXT_DEGREE]` limbs (the device representation).
+fn enc(x: &FpExt) -> [u64; EXT_DEGREE] {
+    x.value().map(|limb| *limb.value())
 }
 
 /// Device differential for one production AIR: lower the captured program once,
 /// then assert on random two-step prover frames that the flat-blob walk matches
 /// the compiled folder, base and extension constraints alike.
 fn check_air_device(
-    air: &dyn AIR<Field = Gl, FieldExtension = Ext3, PublicInputs = ()>,
+    air: &dyn AIR<Field = Gl, FieldExtension = Ext, PublicInputs = ()>,
     label: &str,
 ) {
     let n = air.context().num_transition_constraints;
@@ -71,15 +63,15 @@ fn check_air_device(
     for trial in 0..TRIALS {
         let mk_step = |rng: &mut SplitMix64| {
             let main: Vec<Fp> = (0..n_main).map(|_| Fp::from(rng.next_u64())).collect();
-            let aux: Vec<Fp3> = (0..n_aux).map(|_| fp3(rng)).collect();
+            let aux: Vec<FpExt> = (0..n_aux).map(|_| fp_ext(rng)).collect();
             TableView::new(vec![main], vec![aux])
         };
-        let frame = Frame::<Gl, Ext3>::new(vec![mk_step(&mut rng), mk_step(&mut rng)]);
-        let challenges = vec![fp3(&mut rng), fp3(&mut rng)]; // [z, alpha]
-        let alphas: Vec<Fp3> = (0..air.max_bus_elements() + 2)
-            .map(|_| fp3(&mut rng))
+        let frame = Frame::<Gl, Ext>::new(vec![mk_step(&mut rng), mk_step(&mut rng)]);
+        let challenges = vec![fp_ext(&mut rng), fp_ext(&mut rng)]; // [z, alpha]
+        let alphas: Vec<FpExt> = (0..air.max_bus_elements() + 2)
+            .map(|_| fp_ext(&mut rng))
             .collect();
-        let offset = fp3(&mut rng);
+        let offset = fp_ext(&mut rng);
 
         // Raw-limb inputs for the device walk, extracted from the frame.
         let main_raw: Vec<Vec<u64>> = (0..2)
@@ -90,7 +82,7 @@ fn check_air_device(
                     .collect()
             })
             .collect();
-        let aux_raw: Vec<Vec<[u64; 3]>> = (0..2)
+        let aux_raw: Vec<Vec<[u64; EXT_DEGREE]>> = (0..2)
             .map(|off| {
                 let step = frame.get_evaluation_step(off);
                 (0..n_aux)
@@ -98,8 +90,8 @@ fn check_air_device(
                     .collect()
             })
             .collect();
-        let rap_raw: Vec<[u64; 3]> = challenges.iter().map(enc).collect();
-        let alpha_raw: Vec<[u64; 3]> = alphas.iter().map(enc).collect();
+        let rap_raw: Vec<[u64; EXT_DEGREE]> = challenges.iter().map(enc).collect();
+        let alpha_raw: Vec<[u64; EXT_DEGREE]> = alphas.iter().map(enc).collect();
         let off_raw = enc(&offset);
 
         // Oracle: the compiled prover folder.
@@ -110,12 +102,12 @@ fn check_air_device(
             &offset,
         );
         let mut f_base = vec![Fp::zero(); num_base];
-        let mut f_ext = vec![Fp3::zero(); n];
+        let mut f_ext = vec![FpExt::zero(); n];
         air.compute_transition_prover(&ctx, &mut f_base, &mut f_ext);
 
         // Device walk over the flat blob.
         let mut d_base = vec![0u64; num_base];
-        let mut d_ext = vec![[0u64; 3]; n];
+        let mut d_ext = vec![[0u64; EXT_DEGREE]; n];
         eval_device_program(
             &dev,
             &main_raw,

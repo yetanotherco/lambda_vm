@@ -75,40 +75,4 @@ __device__ __forceinline__ void adj_norm(const Fe3 &e, Fe3 &adj, uint64_t &norm)
     adj = ext3::make(a0, a1, a2);
 }
 
-// Invert d[0..M) in place with one base-field inversion. M is a compile-time
-// count so every array below stays in registers. Returns the product of the
-// norms, which is zero (possibly as the raw value p) exactly when some d[j] was.
-template <int M>
-__device__ __forceinline__ uint64_t batch_inv(Fe3 (&d)[M]) {
-    Fe3 adj[M];
-    uint64_t norm[M];
-    uint64_t prefix[M];
-#pragma unroll
-    for (int j = 0; j < M; ++j) {
-        adj_norm(d[j], adj[j], norm[j]);
-        prefix[j] = j == 0 ? norm[0] : goldilocks::mul(prefix[j - 1], norm[j]);
-    }
-    // inv = 1 / (norm[0]·…·norm[j]) as j walks down.
-    uint64_t inv = gl_inv(prefix[M - 1]);
-#pragma unroll
-    for (int j = M - 1; j > 0; --j) {
-        uint64_t norm_inv = goldilocks::mul(inv, prefix[j - 1]);
-        inv = goldilocks::mul(inv, norm[j]);
-        d[j] = ext3::mul_base(adj[j], norm_inv);
-    }
-    d[0] = ext3::mul_base(adj[0], inv);
-    return prefix[M - 1];
-}
-
-// `x - z` for base `x` and ext3 `z` (DenomSign::XMinusZ), exactly as the scan
-// path's `compute_denoms_ext3` builds it.
-__device__ __forceinline__ Fe3 x_minus_z(uint64_t x, const uint64_t *z) {
-    return ext3::make(goldilocks::sub(x, z[0]), goldilocks::neg(z[1]), goldilocks::neg(z[2]));
-}
-
-// `z - x` (DenomSign::ZMinusX), likewise.
-__device__ __forceinline__ Fe3 z_minus_x(uint64_t x, const uint64_t *z) {
-    return ext3::make(goldilocks::sub(z[0], x), z[1], z[2]);
-}
-
 }  // namespace ext3_inv
