@@ -281,15 +281,17 @@ theorem rowSpec_of_honest {r : Row (F p)} (h : Honest r) : RowSpec r := by
     norm_num
 
 /-- **Nothing in the AIR bounds `reg`.** `memw_r.toml` types it a `Byte`, but unlike
-REGISTER's it is an `auxiliary` and not `precomputed`, and neither what `circuit` proves of a
-row nor what it asks of the honest prover mentions it. By `circuit`'s completeness, a row that
-is `Honest` satisfies every constraint of `main` -- and so does the same row with any other
-`reg`. What keeps a row from naming a register outside `x0`-`x255` is the `REG` balance -- a
-token at an index no REGISTER row opened has nothing to cancel against -- not anything on this
-chip. -/
-theorem honest_independent_of_reg (r : Row (F p)) (reg' : F p) :
+REGISTER's it is an `auxiliary` and not `precomputed`. What `circuit` proves of a row does not
+mention it, and what it asks of the honest prover reads it only to tell the `pc` register,
+whose old value need not be two words, from the others. So a row that is `Honest` stays so
+under any other `reg` on the same side of that test, and by `circuit`'s completeness still
+satisfies every constraint of `main`. What keeps a row from naming a register outside
+`x0`-`x255` is the `REG` balance -- a token at an index no REGISTER row opened has nothing to
+cancel against -- not anything on this chip. -/
+theorem honest_independent_of_reg (r : Row (F p)) (reg' : F p)
+    (h : reg' = Reg.pcReg ↔ r.reg = Reg.pcReg) :
     (Honest { r with reg := reg' } ↔ Honest r) ∧ (RowSpec { r with reg := reg' } ↔ RowSpec r) :=
-  ⟨Iff.rfl, Iff.rfl⟩
+  ⟨by simp only [Honest, mu, ne_eq, h], Iff.rfl⟩
 
 /-- **A padding row sends nothing.** `main` sends its six interactions with multiplicities
 `mu r` (both `REG` and both `IS_HALF`), `r.muRead` and `r.muWrite`, and on the padding row all
