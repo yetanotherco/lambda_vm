@@ -1,0 +1,77 @@
+{"operations":
+ [{"assert":
+   {"type": "mul",
+    "rhs":
+    {"type": "add",
+     "rhs":
+     {"type": "mul",
+      "rhs": {"type": "var", "index": 7},
+      "lhs": {"value": 18446744069414584320, "type": "const"}},
+     "lhs": {"value": 1, "type": "const"}},
+    "lhs": {"type": "var", "index": 7}}},
+  {"interact":
+   {"multiplicity": {"type": "var", "index": 7},
+    "message": [{"type": "var", "index": 5}],
+    "direction": "pull",
+    "channel": "IS_HALF"}},
+  {"interact":
+   {"multiplicity": {"type": "var", "index": 7},
+    "message": [{"type": "var", "index": 6}],
+    "direction": "pull",
+    "channel": "IS_HALF"}},
+  {"interact":
+   {"multiplicity": {"type": "var", "index": 7},
+    "message":
+    [{"type": "var", "index": 0},
+     {"type": "var", "index": 1},
+     {"type": "add",
+      "rhs":
+      {"type": "mul",
+       "rhs":
+       {"type": "mul",
+        "rhs": {"type": "var", "index": 6},
+        "lhs": {"value": 65536, "type": "const"}},
+       "lhs": {"value": 18446744069414584320, "type": "const"}},
+      "lhs":
+      {"type": "add",
+       "rhs":
+       {"type": "mul",
+        "rhs": {"type": "var", "index": 5},
+        "lhs": {"value": 18446744069414584320, "type": "const"}},
+       "lhs":
+       {"type": "add",
+        "rhs":
+        {"type": "mul",
+         "rhs": {"value": 1, "type": "const"},
+         "lhs": {"value": 18446744069414584320, "type": "const"}},
+        "lhs": {"type": "var", "index": 2}}}},
+     {"type": "var", "index": 3},
+     {"type": "var", "index": 4}],
+    "direction": "pull",
+    "channel": "MEM_WORD"}},
+  {"interact":
+   {"multiplicity": {"type": "var", "index": 7},
+    "message":
+    [{"type": "var", "index": 0},
+     {"type": "var", "index": 1},
+     {"type": "var", "index": 2},
+     {"type": "var", "index": 3},
+     {"type": "var", "index": 4}],
+    "direction": "push",
+    "channel": "MEM_WORD"}},
+  {"interact":
+   {"multiplicity": {"type": "var", "index": 7},
+    "message":
+    [{"type": "var", "index": 2},
+     {"value": 0, "type": "const"},
+     {"type": "var", "index": 0},
+     {"type": "var", "index": 1},
+     {"value": 0, "type": "const"},
+     {"value": 0, "type": "const"},
+     {"value": 16, "type": "const"},
+     {"type": "var", "index": 3},
+     {"type": "var", "index": 4}],
+    "direction": "push",
+    "channel": "MEMORY"}}],
+ "name": "mem_load8",
+ "columns": 8}

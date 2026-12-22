@@ -184,6 +184,8 @@ fn bus_id_of(channel: &str) -> u64 {
         "DECODE" => BusId::Decode,
         "CPU32" => BusId::Cpu32,
         "MEMORY" => BusId::MemoryOp,
+        "MEM_WORD" => BusId::MemWord,
+        "MEM_WORD_MSG" | "MEM_WORD_ACCESS" => BusId::MemWordMsg,
         "ECALL" => BusId::Ecall,
         other => panic!("unknown channel {other}"),
     };
@@ -2207,4 +2209,429 @@ fn lean_diff_halt() {
         report.rust_interacts_unmatched.is_empty(),
         "[HALT] Rust-only interactions"
     );
+}
+
+fn assert_same(label: &str, report: &Report) {
+    assert!(
+        report.lean_asserts_unmatched.is_empty(),
+        "[{label}] Lean-only constraints"
+    );
+    assert!(
+        report.rust_constraints_unmatched.is_empty(),
+        "[{label}] Rust-only constraints"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty(),
+        "[{label}] Lean-only interactions"
+    );
+    assert!(
+        report.rust_interacts_unmatched.is_empty(),
+        "[{label}] Rust-only interactions"
+    );
+}
+
+/// Aligned word addresses for the word-memory tests: the ends of a low range, a high word,
+/// and random ones.
+fn word_addresses(rng: &mut SplitMix64, n: usize) -> Vec<u64> {
+    let mut out = vec![0, 8, (1 << 32) - 8, 1 << 32, 0xFFFF_FFFF_FFFF_FFF8];
+    while out.len() < n {
+        out.push(rng.next_u64() & !7);
+    }
+    out
+}
+
+/// A timestamp and an earlier one: the smallest step, the largest, and random ones.
+fn word_steps(rng: &mut SplitMix64, i: usize) -> (u64, u64) {
+    let ts = (1 << 33) + rng.next_u64() % (1 << 40);
+    let step = match i {
+        0 => 1,
+        1 => 1 << 32,
+        2 => 1 << 16,
+        _ => 1 + rng.next_u64() % (1 << 32),
+    };
+    (ts, ts - step)
+}
+
+#[test]
+fn lean_diff_mem_load8() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::mem_load8::{
+        Load8Row, MemLoad8Constraints, bus_interactions, cols, generate_mem_load8_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xC1);
+    let rows: Vec<Load8Row> = word_addresses(&mut rng, 13)
+        .into_iter()
+        .enumerate()
+        .map(|(i, address)| {
+            let (ts, old_ts) = word_steps(&mut rng, i);
+            let word = if i == 0 { 1 << 32 } else { rng.next_u64() };
+            Load8Row::new(address, ts, old_ts, word).expect("row")
+        })
+        .collect();
+    let trace = generate_mem_load8_trace_segments_as(&[&rows], TraceForm::Wide);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MEM_LOAD8", &honest, &[cols::MU]);
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 5, "[MEM_LOAD8] five interactions");
+    let report = compare(
+        "MEM_LOAD8",
+        &load_lean("mem_load8"),
+        &MemLoad8Constraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert_same("MEM_LOAD8", &report);
+}
+
+#[test]
+fn lean_diff_mem_store8() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::mem_store8::{
+        MemStore8Constraints, Store8Row, bus_interactions, cols,
+        generate_mem_store8_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xC2);
+    let rows: Vec<Store8Row> = word_addresses(&mut rng, 13)
+        .into_iter()
+        .enumerate()
+        .map(|(i, address)| {
+            let (ts, old_ts) = word_steps(&mut rng, i);
+            let new = if i == 0 {
+                0x0004_0003_0002_0001
+            } else {
+                rng.next_u64()
+            };
+            Store8Row::new(address, ts, old_ts, rng.next_u64(), new).expect("row")
+        })
+        .collect();
+    let trace = generate_mem_store8_trace_segments_as(&[&rows], TraceForm::Wide);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MEM_STORE8", &honest, &[cols::MU]);
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 9, "[MEM_STORE8] nine interactions");
+    let report = compare(
+        "MEM_STORE8",
+        &load_lean("mem_store8"),
+        &MemStore8Constraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert_same("MEM_STORE8", &report);
+}
+
+#[test]
+fn lean_diff_memw_w() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::memw_w::{
+        MemwWordConstraints, MemwWordRow, MessageKind, bus_interactions, cols,
+        generate_memw_w_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xC3);
+    let rows: Vec<MemwWordRow> = word_addresses(&mut rng, 13)
+        .into_iter()
+        .enumerate()
+        .map(|(i, address)| {
+            let (ts, old_ts) = word_steps(&mut rng, i);
+            let kind = if i % 2 == 0 {
+                MessageKind::Write
+            } else {
+                MessageKind::Access
+            };
+            MemwWordRow::new(kind, address, ts, old_ts, rng.next_u64(), rng.next_u64())
+                .expect("row")
+        })
+        .collect();
+    let trace = generate_memw_w_trace_segments_as(&[&rows], TraceForm::Wide);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MEMW_W", &honest, &[cols::MU_WRITE, cols::MU_ACCESS]);
+    for (name, col) in [("write", cols::MU_WRITE), ("access", cols::MU_ACCESS)] {
+        assert!(
+            honest.iter().any(|r| r[col] == FE::one()),
+            "[MEMW_W] no {name} row in the trace"
+        );
+    }
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 6, "[MEMW_W] six interactions");
+    let report = compare(
+        "MEMW_W",
+        &load_lean("memw_w"),
+        &MemwWordConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert_same("MEMW_W", &report);
+}
+
+#[test]
+fn lean_diff_mem_loadw() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::mem_loadw::{
+        LoadWRow, MemLoadWConstraints, bus_interactions, cols, generate_mem_loadw_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xC4);
+    let mut rows: Vec<LoadWRow> = Vec::new();
+    // Every width at every offset that keeps it inside the word, signed and not, on a word
+    // whose bytes alternate in sign.
+    let word = 0x80_7F_FF_01_80_7F_FF_01u64;
+    for (i, address) in word_addresses(&mut rng, 5).into_iter().enumerate() {
+        for width in [1u8, 2, 4] {
+            for offset in 0..=(8 - u64::from(width)) {
+                let (ts, old_ts) = word_steps(&mut rng, i + offset as usize);
+                let word = if i == 0 { word } else { rng.next_u64() };
+                for signed in [false, true] {
+                    rows.push(
+                        LoadWRow::new(address + offset, ts, old_ts, width, signed, word)
+                            .expect("row"),
+                    );
+                }
+            }
+        }
+    }
+    rows.pop();
+    let trace = generate_mem_loadw_trace_segments_as(&[&rows], TraceForm::Wide);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MEM_LOADW", &honest, &[cols::MU]);
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 12, "[MEM_LOADW] twelve interactions");
+    let report = compare(
+        "MEM_LOADW",
+        &load_lean("mem_loadw"),
+        &MemLoadWConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert_same("MEM_LOADW", &report);
+}
+
+#[test]
+fn lean_diff_mem_storew() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::mem_storew::{
+        MemStoreWConstraints, StoreWRow, bus_interactions, cols,
+        generate_mem_storew_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xC5);
+    let mut rows: Vec<StoreWRow> = Vec::new();
+    // Every width at every offset that keeps it inside the word.
+    for (i, address) in word_addresses(&mut rng, 5).into_iter().enumerate() {
+        for width in [1u8, 2, 4] {
+            for offset in 0..=(8 - u64::from(width)) {
+                let (ts, old_ts) = word_steps(&mut rng, i + offset as usize);
+                rows.push(
+                    StoreWRow::new(
+                        address + offset,
+                        ts,
+                        old_ts,
+                        width,
+                        rng.next_u64(),
+                        rng.next_u64(),
+                    )
+                    .expect("row"),
+                );
+            }
+        }
+    }
+    let trace = generate_mem_storew_trace_segments_as(&[&rows], TraceForm::Wide);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MEM_STOREW", &honest, &[cols::MU]);
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 11, "[MEM_STOREW] eleven interactions");
+    let report = compare(
+        "MEM_STOREW",
+        &load_lean("mem_storew"),
+        &MemStoreWConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert_same("MEM_STOREW", &report);
+}
+
+#[test]
+fn lean_diff_mem_load2w() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::mem_load2w::{
+        Load2WRow, MemLoad2WConstraints, bus_interactions, cols,
+        generate_mem_load2w_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xC6);
+    let mut rows: Vec<Load2WRow> = Vec::new();
+    // Every width at every offset that crosses, signed and not; the address list holds the
+    // last word of a low range, where the second key carries.
+    let bases = [0u64, 8, (1 << 32) - 8, 1 << 32, 0x7_FFFF_FFF8];
+    for (i, base) in bases.into_iter().enumerate() {
+        for width in [2u8, 4, 8] {
+            for offset in (9 - u64::from(width))..8 {
+                let (ts, old_ts) = word_steps(&mut rng, i + offset as usize);
+                let old_ts2 = ts - 1 - rng.next_u64() % (1 << 20);
+                let words = if i == 0 {
+                    [0x80_7F_FF_01_80_7F_FF_01, 0x7F_80_01_FF_7F_80_01_FF]
+                } else {
+                    [rng.next_u64(), rng.next_u64()]
+                };
+                for signed in [false, true] {
+                    rows.push(
+                        Load2WRow::new(base + offset, ts, [old_ts, old_ts2], width, signed, words)
+                            .expect("row"),
+                    );
+                }
+            }
+        }
+    }
+    rows.pop();
+    let trace = generate_mem_load2w_trace_segments_as(&[&rows], TraceForm::Wide);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MEM_LOAD2W", &honest, &[cols::MU]);
+    assert!(
+        honest.iter().any(|r| r[cols::CARRY] == FE::one()),
+        "[MEM_LOAD2W] no carrying row in the trace"
+    );
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 19, "[MEM_LOAD2W] nineteen interactions");
+    let report = compare(
+        "MEM_LOAD2W",
+        &load_lean("mem_load2w"),
+        &MemLoad2WConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert_same("MEM_LOAD2W", &report);
+}
+
+#[test]
+fn lean_diff_mem_store2w() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::mem_store2w::{
+        MemStore2WConstraints, Store2WRow, bus_interactions, cols,
+        generate_mem_store2w_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xC7);
+    let mut rows: Vec<Store2WRow> = Vec::new();
+    // Every width at every offset that crosses; the address list holds the last word of a
+    // low range, where the second key carries.
+    let bases = [0u64, 8, (1 << 32) - 8, 1 << 32, 0x7_FFFF_FFF8];
+    for (i, base) in bases.into_iter().enumerate() {
+        for width in [2u8, 4, 8] {
+            for offset in (9 - u64::from(width))..8 {
+                let (ts, old_ts) = word_steps(&mut rng, i + offset as usize);
+                let old_ts2 = ts - 1 - rng.next_u64() % (1 << 20);
+                rows.push(
+                    Store2WRow::new(
+                        base + offset,
+                        ts,
+                        [old_ts, old_ts2],
+                        width,
+                        rng.next_u64(),
+                        [rng.next_u64(), rng.next_u64()],
+                    )
+                    .expect("row"),
+                );
+            }
+        }
+    }
+    let trace = generate_mem_store2w_trace_segments_as(&[&rows], TraceForm::Wide);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MEM_STORE2W", &honest, &[cols::MU]);
+    assert!(
+        honest.iter().any(|r| r[cols::CARRY] == FE::one()),
+        "[MEM_STORE2W] no carrying row in the trace"
+    );
+    let interactions = bus_interactions();
+    assert_eq!(
+        interactions.len(),
+        21,
+        "[MEM_STORE2W] twenty-one interactions"
+    );
+    let report = compare(
+        "MEM_STORE2W",
+        &load_lean("mem_store2w"),
+        &MemStore2WConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert_same("MEM_STORE2W", &report);
+}
+
+/// The three kinds of page table against `PAGE_W.exportBase` and `PAGE_W.exportBlock`, the
+/// bases the model exports at. No constraints and no honest rows: the interactions are the
+/// whole chip.
+#[test]
+fn lean_diff_page_w() {
+    use stark::constraints::builder::EmptyConstraints;
+
+    use crate::tables::page::PageConfig;
+    use crate::tables::page_w::{
+        PageTable, PageTableKind, bus_interactions, cols, page_table_interactions, zero_cols,
+    };
+
+    let page_base = (3u64 << 32) + (1 << 32) - (1 << 18);
+    let interactions = bus_interactions(page_base, false).expect("page");
+    assert_eq!(interactions.len(), 2, "[PAGE_W] two interactions");
+    let report = compare(
+        "PAGE_W",
+        &load_lean("page_w"),
+        &EmptyConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &[],
+    );
+    assert_same("PAGE_W", &report);
+
+    let block_base = (5u64 << 32) + (1 << 32) - (1 << 19);
+    let private = PageTable {
+        kind: PageTableKind::Private,
+        base: block_base,
+        log_pages: 1,
+        first: 0,
+    };
+    let configs: Vec<PageConfig> = (0..2)
+        .map(|k| PageConfig {
+            page_base: block_base + (k << 18),
+            init_values: None,
+            is_private_input: true,
+        })
+        .collect();
+    let interactions = page_table_interactions(&private, &configs).expect("private block");
+    assert_eq!(interactions.len(), 6, "[PAGE_P] six interactions");
+    let report = compare(
+        "PAGE_P",
+        &load_lean("page_p"),
+        &EmptyConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &[],
+    );
+    assert_same("PAGE_P", &report);
+
+    let zero = PageTable {
+        kind: PageTableKind::Zero,
+        ..private
+    };
+    let configs: Vec<PageConfig> = (0..2)
+        .map(|k| PageConfig::zero_init(block_base + (k << 18)))
+        .collect();
+    let interactions = page_table_interactions(&zero, &configs).expect("zero block");
+    assert_eq!(interactions.len(), 2, "[PAGE_Z] two interactions");
+    let report = compare(
+        "PAGE_Z",
+        &load_lean("page_z"),
+        &EmptyConstraints,
+        &interactions,
+        zero_cols::NUM_COLUMNS,
+        &[],
+    );
+    assert_same("PAGE_Z", &report);
 }

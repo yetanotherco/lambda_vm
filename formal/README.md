@@ -405,9 +405,10 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   register (its register column is preprocessed). `ensemble` holds the
   four tables.
 - `LambdaVM/Tables/CpuRow.lean` and `Ensembles/Machine.lean` — the machine:
-  CPU in one ensemble with the eight static providers (`DECODE`'s among
+  CPU in one ensemble with the static providers (`DECODE`'s among
   them), the seven chips (LT, EQ, SHIFT, BYTEWISE, MUL, DVRM, BRANCH),
-  REGISTER, MEMW_R and HALT. `tableSoundness` holds, so
+  REGISTER, MEMW_R, HALT, and the memory: the six load and store tables,
+  MEMW_W and a list of page tables. `tableSoundness` holds, so
   `cpu_rows_correct`: in a proof whose constraints hold and whose buses
   balance, **every CPU row meets `CPU.RowSpec`**, with no register value
   assumed. `REG` is finished one timestamp at a time: a row that reads a
@@ -423,12 +424,61 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   What the witness is assumed to satisfy is what the AIR does not check:
   CPU's timestamps and REGISTER's columns are preprocessed, and of MEMW_R that
   the values its requesters send are words and that a row's step does not
-  wrap the field. `MEMORY`, `CPU32`, `ECALL` and `MEMW` have no table yet, so
-  in this ensemble nothing answers on them and a balanced witness has no
-  load, store, `*W` instruction or call.
+  wrap the field. `CPU32` has no table yet, so a balanced witness has no `*W`
+  instruction, and of `ECALL` only the exit call is answered.
+- `LambdaVM/Ensembles/MemoryParts.lean` — the memory in the machine.
+  `MEM_WORD` is finished one timestamp at a time, as `REG` is, and before
+  `MEMORY`: an aligned 8-byte load answers with the word of the token it
+  consumed, which is two 32-bit halves only because that token was vouched
+  for. `Access` is what the order needs of a table that consumes and produces
+  tokens, and each of the seven meets it: a pull's requirement follows from
+  the constraints alone, the token it produces is at the row's timestamp, and
+  the ones it consumes are below. `Machine.rows_correct` reads the result per
+  component, so **every load, store and page row of a proof meets its spec**,
+  and a CPU row's `MEMORY` answer is one of them. Assumed of the witness: that
+  an access's consumed timestamp is below the produced one on naturals
+  (`NoWrap`; the AIR bounds a row's step and the verifier the rows), that
+  MEMW_W's requesters send words, and the page tables' preprocessed columns.
+  The page tables are a list with names of their own (`PagesNamed`).
+- `LambdaVM/Buses/MemChain.lean` and `Ensembles/MemFile.lean` — what balance on
+  `MEM_WORD` means: **a memory read sees the last write**. `MemChain` is
+  `RegChain` for word tokens: the register is the address, the clock the
+  timestamp. `MemFile` gives each table's row its tokens (a page row mints one
+  and consumes the last, an access row makes one access a `MemWord.check`, two
+  when it spans two words), shows they sort the row's interactions, and applies
+  `TokenChain.consumes_latest`. `Machine.memory_read_sees_last_write` is that
+  at the machine ensemble: no token produced at an address lies strictly
+  between the one an access consumes and the one it produces. Assumed: `NoWrap`
+  again, and one initial token an address, which is the verifier's check that
+  the page tables' offsets are distinct and the tables do not overlap.
 - `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
   interactions, so there is nothing to prove of a row. It is here for the
   differential check and for the `pc` bridge the chain needs.
+- `LambdaVM/Buses/MemWord.lean` and `Buses/MemWordMsg.lean` — the word memory's
+  two buses. `MEM_WORD` carries one aligned 8-byte word as a timestamped token
+  `(address_lo, address_hi, timestamp, lo, hi)`; its guarantee is that the key
+  is an aligned address and the word is two 32-bit halves. `MEM_WORD_MSG`
+  carries a chip's request to MEMW_W in two shapes under one bus id, so the
+  access is a second channel, `MEM_WORD_ACCESS`.
+- `LambdaVM/Tables/MemLoad8.lean`, `MemStore8.lean`, `MemLoadW.lean`,
+  `MemStoreW.lean`, `MemLoad2W.lean`, `MemStore2W.lean` — the CPU's six load and
+  store tables, the receivers of `MEMORY`, each sound and complete. An access
+  consumes the word's token and produces one at the dispatch's timestamp, a
+  step in `[1, 2^32]` later. The partial-word tables split the word into
+  checked bytes and pick with a one-hot offset: `MEM_LOADW.Loads` says the
+  result is the bytes from the offset and then the sign extension,
+  `MEM_STOREW.Stores` that the new word is the old one with those bytes
+  replaced. The offset is the address mod 8 because the token's key is
+  aligned. The two-word tables do the same over sixteen bytes and prove the
+  second word's key is the first plus 8, carry included (`MemWord.next_key`).
+- `LambdaVM/Tables/MemwW.lean` — MEMW_W, the word accesses of the chips that
+  are not the CPU. It assumes the word it is asked to write is two 32-bit
+  halves, as MEMW_R does of its requesters.
+- `LambdaVM/Tables/PageW.lean` — the page tables, which mint each word's token
+  at timestamp 0 and consume the last one: a program page (preprocessed
+  initial halves), a private-input block (committed halves under `IS_HALF`)
+  and a zero block. `key_ok` is where the aligned key comes from: the base is
+  aligned to the table's span and `OFFSET` is preprocessed.
 
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
@@ -581,6 +631,12 @@ enforces, on every PR:
   checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
   `instructions_from_elf` on an ELF made in the test, and that a map with an
   instruction at `pc = 1` breaks them.
+- The word memory: `lean_diff_mem_load8`, `_mem_store8`, `_mem_loadw`,
+  `_mem_storew`, `_mem_load2w`, `_mem_store2w` and `_memw_w` match every
+  constraint and interaction on random rows and on honest traces that hold
+  every width at every offset it can take, a row that carries into the high
+  half of the key, and padding. `lean_diff_page_w` matches the three kinds of
+  page table at the bases the model exports.
 - MEMW_R: `lean_diff_memw_r` matches the six constraints and the six
   interactions on the random rows, which is what catches a dropped `D1` or two
   multiplicities confused, and evaluates both on an honest trace holding a read,
