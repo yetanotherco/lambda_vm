@@ -22,6 +22,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use math_cuda::device::backend;
 use math_cuda::gkr::{DeviceFractionTree, GruenLayer, InputPlan};
+use math_cuda::{EXT_BYTES, EXT_DEGREE};
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -52,9 +53,15 @@ impl Rng {
         }
     }
 
-    fn ext(&mut self) -> [u64; 3] {
-        [self.limb(), self.limb(), self.limb()]
+    fn ext(&mut self) -> [u64; EXT_DEGREE] {
+        std::array::from_fn(|_| self.limb())
     }
+}
+
+fn lifted(v: u64) -> [u64; EXT_DEGREE] {
+    let mut out = [0; EXT_DEGREE];
+    out[0] = v;
+    out
 }
 
 /// An input layer of `interactions` slots rounded up to a power of two, `rows`
@@ -64,15 +71,15 @@ fn padded_layer(interactions: usize, rows: usize, seed: u64) -> (Vec<u64>, Vec<u
     let full = interactions.next_power_of_two() * rows;
     let real = interactions * rows;
     let mut rng = Rng(seed | 1);
-    let mut p = Vec::with_capacity(full * 3);
-    let mut q = Vec::with_capacity(full * 3);
+    let mut p = Vec::with_capacity(full * EXT_DEGREE);
+    let mut q = Vec::with_capacity(full * EXT_DEGREE);
     for _ in 0..real {
         p.extend_from_slice(&rng.ext());
         q.extend_from_slice(&rng.ext());
     }
     for _ in real..full {
-        p.extend_from_slice(&[0, 0, 0]);
-        q.extend_from_slice(&[1, 0, 0]);
+        p.extend_from_slice(&lifted(0));
+        q.extend_from_slice(&lifted(1));
     }
     (p, q)
 }
@@ -98,8 +105,8 @@ fn both_trees(
     let stream = be.next_stream();
     let kept = DeviceFractionTree::from_truncated_input(
         stream.clone(),
-        upload(&stream, &p[..real * 3]),
-        upload(&stream, &q[..real * 3]),
+        upload(&stream, &p[..real * EXT_DEGREE]),
+        upload(&stream, &q[..real * EXT_DEGREE]),
         real,
         full.trailing_zeros() as usize,
     )
@@ -111,8 +118,8 @@ fn both_trees(
 /// each round, then the halves.
 fn run_layer(
     layer: &mut GruenLayer,
-    lambda: &[u64; 3],
-    challenges: &[[u64; 3]],
+    lambda: &[u64; EXT_DEGREE],
+    challenges: &[[u64; EXT_DEGREE]],
     h0: impl Fn(usize) -> bool,
 ) -> (Vec<Vec<u64>>, Vec<u64>) {
     let mut sums = Vec::new();
@@ -185,7 +192,7 @@ fn a_kept_layer_runs_todays_rounds_limb_for_limb() {
             let mut rng = Rng(seed ^ 0x77);
             let point: Vec<u64> = (0..m).flat_map(|_| rng.ext()).collect();
             let lambda = rng.ext();
-            let challenges: Vec<[u64; 3]> = (0..m).map(|_| rng.ext()).collect();
+            let challenges: Vec<[u64; EXT_DEGREE]> = (0..m).map(|_| rng.ext()).collect();
             let h0_of = |j: usize| h0 == 1 || (h0 == 2 && j % 2 == 1);
             let mut a = whole.layer_gruen(input, &point, low).unwrap();
             let mut b = kept.layer_gruen(input, &point, low).unwrap();
@@ -228,7 +235,7 @@ fn a_kept_layer_runs_todays_rounds_at_production_shapes() {
         let mut rng = Rng(0xBEEF);
         let point: Vec<u64> = (0..num_vars - 1).flat_map(|_| rng.ext()).collect();
         let lambda = rng.ext();
-        let challenges: Vec<[u64; 3]> = (0..num_vars).map(|_| rng.ext()).collect();
+        let challenges: Vec<[u64; EXT_DEGREE]> = (0..num_vars).map(|_| rng.ext()).collect();
         let low = 6;
         let run = |tree: &DeviceFractionTree| {
             let input = tree.num_layers() - 1;
@@ -251,8 +258,8 @@ fn a_kept_layer_runs_todays_rounds_at_production_shapes() {
             let stream = be.next_stream();
             let tree = DeviceFractionTree::from_truncated_input(
                 stream.clone(),
-                upload(&stream, &p[..real * 3]),
-                upload(&stream, &q[..real * 3]),
+                upload(&stream, &p[..real * EXT_DEGREE]),
+                upload(&stream, &q[..real * EXT_DEGREE]),
                 real,
                 num_vars,
             )
@@ -289,7 +296,7 @@ fn todays_session_and_the_shadow_refuse_a_kept_layer() {
     let (_whole, kept, _, _) = both_trees(5, 1 << 8, 0x51);
     let input = kept.num_layers() - 1;
     let m = kept.layer_num_vars(input) - 1;
-    let point = vec![7u64; m * 3];
+    let point = vec![7u64; m * EXT_DEGREE];
     let refused = kept.layer_sumcheck(input, &point, &[], &[], 1, 0);
     assert_eq!(
         refused.err().map(|e| e.0),
@@ -303,7 +310,7 @@ fn todays_session_and_the_shadow_refuse_a_kept_layer() {
         "the shadow refuses it"
     );
     let above = kept
-        .layer_gruen(input - 1, &point[3..], 4)
+        .layer_gruen(input - 1, &point[EXT_DEGREE..], 4)
         .expect("a level above opens as before");
     assert!(!above.truncated(), "the levels above are whole");
 }
@@ -333,7 +340,7 @@ fn a_kept_tree_of_a_shape_no_count_gives_is_refused() {
         .map(|e| e.0)
     };
     assert_eq!(
-        attempt(&p[..32 * 3], &q[..32 * 3], 32),
+        attempt(&p[..32 * EXT_DEGREE], &q[..32 * EXT_DEGREE], 32),
         Some(invalid),
         "half the cube"
     );
@@ -343,19 +350,19 @@ fn a_kept_tree_of_a_shape_no_count_gives_is_refused() {
         "less than half"
     );
     let mut longer = p.clone();
-    longer.extend_from_slice(&[0, 0, 0]);
+    longer.extend_from_slice(&lifted(0));
     assert_eq!(
         attempt(&longer, &longer, 65),
         Some(invalid),
         "more than the cube"
     );
     assert_eq!(
-        attempt(&p[..40 * 3], &q[..41 * 3], 40),
+        attempt(&p[..40 * EXT_DEGREE], &q[..41 * EXT_DEGREE], 40),
         Some(invalid),
         "halves that disagree"
     );
     assert!(
-        attempt(&p[..40 * 3], &q[..40 * 3], 40).is_none(),
+        attempt(&p[..40 * EXT_DEGREE], &q[..40 * EXT_DEGREE], 40).is_none(),
         "the real shape builds"
     );
 }
@@ -381,8 +388,8 @@ fn a_kept_tree_holds_less_than_todays() {
         let stream = be.next_stream();
         let (dp, dq) = if kept {
             (
-                upload(&stream, &p[..real * 3]),
-                upload(&stream, &q[..real * 3]),
+                upload(&stream, &p[..real * EXT_DEGREE]),
+                upload(&stream, &q[..real * EXT_DEGREE]),
             )
         } else {
             (upload(&stream, &p), upload(&stream, &q))
@@ -401,8 +408,10 @@ fn a_kept_tree_holds_less_than_todays() {
         .unwrap();
         let input = tree.num_layers() - 1;
         let m = tree.layer_num_vars(input) - 1;
-        let mut layer = tree.layer_gruen(input, &vec![5u64; m * 3], 6).unwrap();
-        run_layer(&mut layer, &[3, 0, 0], &vec![[2, 0, 0]; m], |_| false);
+        let mut layer = tree
+            .layer_gruen(input, &vec![5u64; m * EXT_DEGREE], 6)
+            .unwrap();
+        run_layer(&mut layer, &lifted(3), &vec![lifted(2); m], |_| false);
         stream.synchronize().unwrap();
         drop(layer);
         drop(tree);
@@ -427,7 +436,11 @@ fn a_kept_tree_holds_less_than_todays() {
 
 /// What one tree hands back: its output fraction, its input layer's sums
 /// round by round, and the halves after the last round.
-type LayerValues = (([u64; 3], [u64; 3]), Vec<Vec<u64>>, Vec<u64>);
+type LayerValues = (
+    ([u64; EXT_DEGREE], [u64; EXT_DEGREE]),
+    Vec<Vec<u64>>,
+    Vec<u64>,
+);
 
 /// Median, min and max of a sample, as `median/min/max` in milliseconds.
 fn median_min_max(mut v: Vec<f64>) -> String {
@@ -459,8 +472,8 @@ fn columns_and_plan(
         // numerator: ± multiplicity
         let column = (rng.next() as usize) % width;
         terms.extend_from_slice(&[(column * rows) as u64, 0]);
-        coeffs.extend_from_slice(&[rng.next() % 3 + 1, 0, 0]);
-        constants.extend_from_slice(&[0, 0, 0]);
+        coeffs.extend_from_slice(&lifted(rng.next() % 3 + 1));
+        constants.extend_from_slice(&lifted(0));
         side_start.push((terms.len() / 2) as u32);
         // denominator: z − fingerprint
         for _ in 0..2 + rng.next() % 3 {
@@ -536,7 +549,7 @@ fn the_kept_input_layer_at_production_shapes() {
         let mut rng = Rng(0xD00D);
         let point: Vec<u64> = (0..num_vars - 1).flat_map(|_| rng.ext()).collect();
         let lambda = rng.ext();
-        let challenges: Vec<[u64; 3]> = (0..num_vars).map(|_| rng.ext()).collect();
+        let challenges: Vec<[u64; EXT_DEGREE]> = (0..num_vars).map(|_| rng.ext()).collect();
         let low = 6;
         let mut values: Vec<LayerValues> = Vec::new();
         let mut medians = Vec::new();
@@ -545,8 +558,8 @@ fn the_kept_input_layer_at_production_shapes() {
             let form = if kept { "kept" } else { "whole" };
             let stream = be.next_stream();
             let cells = if kept { real } else { full };
-            let pristine_p = upload(&stream, &p[..cells * 3]);
-            let pristine_q = upload(&stream, &q[..cells * 3]);
+            let pristine_p = upload(&stream, &p[..cells * EXT_DEGREE]);
+            let pristine_q = upload(&stream, &q[..cells * EXT_DEGREE]);
             stream.synchronize().unwrap();
             let (mut folds, mut rounds, mut first3) = (Vec::new(), Vec::new(), Vec::new());
             let mut peak = 0u64;
@@ -634,7 +647,7 @@ fn the_kept_input_layer_at_production_shapes() {
         );
         println!(
             "ARGUE MEM shape={name} promise_whole_mib={} promise_kept_mib={} pool_peak_whole_mib={} pool_peak_kept_mib={}",
-            ((4 * full) as u64 * 24) >> 20,
+            ((4 * full) as u64 * EXT_BYTES as u64) >> 20,
             math_cuda::gkr::truncated_peak_bytes(real, full) >> 20,
             peaks[0] >> 20,
             peaks[1] >> 20

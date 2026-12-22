@@ -112,7 +112,8 @@ echo -e "${BOLD}=== Ethrex Block Benchmarks: Lambda VM ===${NC}"
 echo ""
 
 echo -e "${GREEN}[Lambda VM] Building CLI...${NC}"
-cargo build --release -p cli --manifest-path "$ROOT_DIR/Cargo.toml" 2>&1 | tail -5
+# The general format: the cli's default (design B) needs the release files.
+cargo build --release -p cli --no-default-features --manifest-path "$ROOT_DIR/Cargo.toml" 2>&1 | tail -5
 
 if $REBUILD_ELF; then
     echo -e "${GREEN}[Lambda VM] Rebuilding ethrex guest ELF...${NC}"

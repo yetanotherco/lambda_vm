@@ -10,13 +10,16 @@
 //! `crypto/multilinear/tests/whir_group_device.rs`.
 
 use math::field::element::FieldElement;
-use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
+#[cfg(not(feature = "ext4"))]
+use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Extension;
+#[cfg(feature = "ext4")]
+use math::field::extensions_goldilocks::Degree4GoldilocksExtensionField as Extension;
 use math::field::goldilocks::GoldilocksField as Gl;
-use math_cuda::whir_open::OpeningSession;
+use math_cuda::{EXT_DEGREE, whir_open::OpeningSession};
 use multilinear::whir::Domain;
 
 type FE = FieldElement<Gl>;
-type FE3 = FieldElement<Ext3>;
+type ExtElement = FieldElement<Extension>;
 
 const P: u64 = 0xFFFF_FFFF_0000_0001;
 
@@ -38,9 +41,15 @@ impl Rng {
     }
 }
 
-fn ext(raw: &[u64]) -> Vec<FE3> {
-    raw.chunks_exact(3)
-        .map(|l| FE3::new([FE::from(l[0]), FE::from(l[1]), FE::from(l[2])]))
+fn lifted(v: u64) -> [u64; EXT_DEGREE] {
+    let mut out = [0; EXT_DEGREE];
+    out[0] = v;
+    out
+}
+
+fn ext(raw: &[u64]) -> Vec<ExtElement> {
+    raw.chunks_exact(EXT_DEGREE)
+        .map(|l| ExtElement::new(std::array::from_fn(|i| FE::from(l[i]))))
         .collect()
 }
 
@@ -63,18 +72,18 @@ fn the_slots_are_the_parts_in_order(
     let mut want_weight = Vec::new();
     let mut want_message = Vec::new();
     for _ in 0..parts {
-        let weight: Vec<u64> = (0..len * 3).map(|_| rng.next()).collect();
+        let weight: Vec<u64> = (0..len * EXT_DEGREE).map(|_| rng.next()).collect();
         let message: Vec<u64> = (0..len).map(|_| rng.next()).collect();
         let mut session = OpeningSession::new(&weight, &message)
             .unwrap_or_else(|e| panic!("session (needs a GPU): {e:?}"));
         session.bound(bound);
-        want_weight.extend_from_slice(&weight[..live * 3]);
+        want_weight.extend_from_slice(&weight[..live * EXT_DEGREE]);
         // The message is lifted on the card: `[v, 0, 0]`.
-        want_message.extend(message[..live].iter().flat_map(|&v| [v, 0, 0]));
+        want_message.extend(message[..live].iter().flat_map(|&v| lifted(v)));
         sessions.push(session);
     }
-    want_weight.resize((live * 3) << index_vars, 0);
-    want_message.resize((live * 3) << index_vars, 0);
+    want_weight.resize((live * EXT_DEGREE) << index_vars, 0);
+    want_message.resize((live * EXT_DEGREE) << index_vars, 0);
     let gathered = OpeningSession::gather_slots(sessions, index_vars).expect("gather");
     assert_eq!(gathered.len(), live << index_vars, "the slots' cube");
     let (weight, message) = gathered.tables_to_host().expect("read back");
@@ -107,7 +116,7 @@ fn gathering_more_parts_than_slots_or_unequal_cubes_is_refused() {
     let mut rng = Rng(5);
     let session = |rng: &mut Rng, num_vars: usize| {
         let len = 1usize << num_vars;
-        let weight: Vec<u64> = (0..len * 3).map(|_| rng.next()).collect();
+        let weight: Vec<u64> = (0..len * EXT_DEGREE).map(|_| rng.next()).collect();
         let message: Vec<u64> = (0..len).map(|_| rng.next()).collect();
         OpeningSession::new(&weight, &message)
             .unwrap_or_else(|e| panic!("session (needs a GPU): {e:?}"))
@@ -157,7 +166,7 @@ fn the_combined_successor_is_the_scaled_sum_at(
     let len = 1usize << num_vars;
     let domain = Domain::<Gl>::new(num_vars + log_blowup).expect("domain");
     let (two_inv, g_invs) = fold_scalars(*domain.generator(), levels);
-    let alphas: Vec<u64> = (0..levels * 3).map(|_| rng.next()).collect();
+    let alphas: Vec<u64> = (0..levels * EXT_DEGREE).map(|_| rng.next()).collect();
     let folds: Vec<math_cuda::whir::DeviceCodeword> = (0..parts)
         .map(|_| {
             let evals: Vec<u64> = (0..len).map(|_| rng.next()).collect();
@@ -173,20 +182,20 @@ fn the_combined_successor_is_the_scaled_sum_at(
                 .expect("fused fold")
         })
         .collect();
-    let scales: Vec<[u64; 3]> = (0..parts)
-        .map(|_| [rng.next(), rng.next(), rng.next()])
+    let scales: Vec<[u64; EXT_DEGREE]> = (0..parts)
+        .map(|_| std::array::from_fn(|_| rng.next()))
         .collect();
     let refs: Vec<&math_cuda::whir::DeviceCodeword> = folds.iter().collect();
     let combined = math_cuda::whir::combine_codewords(&refs, &scales).expect("combine");
     assert!(!combined.is_base(), "the successor is extension-valued");
     assert_eq!(combined.elements(), folds[0].elements());
 
-    let host_folds: Vec<Vec<FE3>> = folds
+    let host_folds: Vec<Vec<ExtElement>> = folds
         .iter()
         .map(|f| ext(&f.to_host().expect("read back")))
         .collect();
-    let scaled_sum = |scales: &[[u64; 3]]| -> Vec<FE3> {
-        let mut sum = vec![FE3::zero(); host_folds[0].len()];
+    let scaled_sum = |scales: &[[u64; EXT_DEGREE]]| -> Vec<ExtElement> {
+        let mut sum = vec![ExtElement::zero(); host_folds[0].len()];
         for (fold, scale) in host_folds.iter().zip(scales) {
             let scale = ext(scale)[0];
             for (acc, v) in sum.iter_mut().zip(fold) {
@@ -235,7 +244,7 @@ fn combining_codewords_of_two_lengths_or_a_base_one_is_refused() {
     };
     let base = commit(&mut rng, 14);
     let other = commit(&mut rng, 14);
-    let scale = [[1, 0, 0], [2, 0, 0]];
+    let scale = [lifted(1), lifted(2)];
     assert!(
         math_cuda::whir::combine_codewords(&[&base, &other], &scale).is_err(),
         "base codewords"
@@ -243,7 +252,8 @@ fn combining_codewords_of_two_lengths_or_a_base_one_is_refused() {
     let domain = |n: usize| Domain::<Gl>::new(n + 2).expect("domain");
     let fold = |c: &math_cuda::whir::DeviceCodeword, n: usize| {
         let (two_inv, g_invs) = fold_scalars(*domain(n).generator(), 6);
-        math_cuda::whir::fold_resident_fused(c, two_inv, &g_invs, &[3u64; 18]).expect("fold")
+        math_cuda::whir::fold_resident_fused(c, two_inv, &g_invs, &[3u64; 6 * EXT_DEGREE])
+            .expect("fold")
     };
     let short = commit(&mut rng, 13);
     let (a, b) = (fold(&base, 14), fold(&short, 13));

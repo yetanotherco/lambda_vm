@@ -214,7 +214,7 @@ struct Challenges {
 }
 
 fn random_fee(rng: &mut SplitMix64) -> FEE {
-    FEE::new([
+    crate::tables::types::fee3([
         FE::from(rng.next_u64()),
         FE::from(rng.next_u64()),
         FE::from(rng.next_u64()),
@@ -505,8 +505,8 @@ const EDGE: [u64; 8] = [
 // Tables
 // =============================================================================
 
-/// The bus IDs the Lean verifier proofs use (`Verifier.rustBusId`, exported to
-/// `formal/export/bus_ids.json`) are the discriminants of `BusId`.
+/// The bus ID the Lean side gives each channel name (`Verifier.rustBusId`, exported to
+/// `formal/export/bus_ids.json`) is the discriminant of `BusId`.
 #[test]
 fn lean_diff_bus_ids() {
     let json = load_export("bus_ids");
@@ -808,6 +808,83 @@ fn lean_bitwise_row(i: usize) -> [u64; 11] {
     ]
 }
 
+/// The channel check shared by the static tables (BITWISE, LOCAL_BYTES): every Lean channel
+/// of the export is a bus with receivers in `interactions` serving the same messages at every
+/// sampled row, compared as LogUp fingerprints, and every receiver belongs to a Lean channel.
+/// Each channel holds one table entry per row and receiver on its bus. `rust_rows` are the
+/// sampled rows, `indices` their row numbers. Returns the number of channels.
+fn check_table_channels(
+    tag: &str,
+    json: &Value,
+    indices: &[usize],
+    rust_rows: &[Vec<FE>],
+    interactions: &[BusInteraction],
+    num_rows: usize,
+    challenges: &Challenges,
+) -> usize {
+    let as_u64s = |v: &Value| -> Vec<u64> {
+        v.as_array()
+            .expect("array")
+            .iter()
+            .map(|x| x.as_u64().expect("number"))
+            .collect()
+    };
+    let mut receivers: HashMap<u64, Vec<&BusInteraction>> = HashMap::new();
+    for i in interactions {
+        assert!(!i.is_sender, "[{tag}] only receives");
+        receivers.entry(i.bus_id).or_default().push(i);
+    }
+    let channels = json["channels"].as_array().expect("channels");
+    let mut seen: Vec<u64> = Vec::new();
+    for ch in channels {
+        let name = ch["channel"].as_str().expect("channel");
+        let bus = bus_id_of(name);
+        assert!(
+            !seen.contains(&bus),
+            "[{tag}] channel {name} exported twice"
+        );
+        seen.push(bus);
+        let rust = receivers
+            .get(&bus)
+            .unwrap_or_else(|| panic!("[{tag}] no Rust receiver for {name}"));
+        assert_eq!(
+            ch["size"].as_u64().expect("size") as usize,
+            num_rows * rust.len(),
+            "[{tag}] size of {name}"
+        );
+        let messages = ch["messages"].as_array().expect("messages");
+        assert_eq!(
+            messages.len(),
+            indices.len(),
+            "[{tag}] {name}: one message list per sampled row"
+        );
+        let progs: Vec<_> = rust.iter().map(|&r| capture_interaction(r)).collect();
+        for ((&i, row), lean) in indices.iter().zip(rust_rows).zip(messages) {
+            let mut lean: Vec<[u64; 3]> = lean
+                .as_array()
+                .expect("messages of a row")
+                .iter()
+                .map(|m| {
+                    let elements: Vec<FE> = as_u64s(m).into_iter().map(FE::from).collect();
+                    fp(&challenges.fingerprint(bus, &elements))
+                })
+                .collect();
+            let mut rust: Vec<[u64; 3]> = progs
+                .iter()
+                .map(|p| fp(&rust_interaction_at(p, row, challenges).1))
+                .collect();
+            lean.sort_unstable();
+            rust.sort_unstable();
+            assert_eq!(lean, rust, "[{tag}] {name} at row {i}");
+        }
+    }
+    let mut rust_buses: Vec<u64> = receivers.keys().copied().collect();
+    rust_buses.sort_unstable();
+    seen.sort_unstable();
+    assert_eq!(seen, rust_buses, "[{tag}] Lean channels vs Rust receivers");
+    seen.len()
+}
+
 #[test]
 fn lean_diff_bitwise() {
     use crate::tables::bitwise::{
@@ -868,71 +945,20 @@ fn lean_diff_bitwise() {
         })
         .collect();
 
-    // Every Lean channel is a bus with BITWISE receivers serving the same messages, and
-    // every BITWISE receiver belongs to a Lean channel.
     let interactions = bus_interactions();
-    let mut receivers: HashMap<u64, Vec<&BusInteraction>> = HashMap::new();
-    for i in &interactions {
-        assert!(!i.is_sender, "[BITWISE] only receives");
-        receivers.entry(i.bus_id).or_default().push(i);
-    }
-    let channels = json["channels"].as_array().expect("channels");
-    let mut seen: Vec<u64> = Vec::new();
-    for ch in channels {
-        let name = ch["channel"].as_str().expect("channel");
-        let bus = bus_id_of(name);
-        assert!(
-            !seen.contains(&bus),
-            "[BITWISE] channel {name} exported twice"
-        );
-        seen.push(bus);
-        let rust = receivers
-            .get(&bus)
-            .unwrap_or_else(|| panic!("[BITWISE] no Rust receiver for {name}"));
-        // One table entry per row and receiver: BYTE_ALU serves three per row.
-        assert_eq!(
-            ch["size"].as_u64().expect("size") as usize,
-            NUM_ROWS * rust.len(),
-            "[BITWISE] size of {name}"
-        );
-        let messages = ch["messages"].as_array().expect("messages");
-        assert_eq!(
-            messages.len(),
-            indices.len(),
-            "[BITWISE] {name}: one message list per sampled row"
-        );
-        // The messages as the LogUp fingerprints the receivers emit.
-        let progs: Vec<_> = rust.iter().map(|&r| capture_interaction(r)).collect();
-        for ((&i, row), lean) in indices.iter().zip(&rust_rows).zip(messages) {
-            let mut lean: Vec<[u64; 3]> = lean
-                .as_array()
-                .expect("messages of a row")
-                .iter()
-                .map(|m| {
-                    let elements: Vec<FE> = as_u64s(m).into_iter().map(FE::from).collect();
-                    fp(&challenges.fingerprint(bus, &elements))
-                })
-                .collect();
-            let mut rust: Vec<[u64; 3]> = progs
-                .iter()
-                .map(|p| fp(&rust_interaction_at(p, row, &challenges).1))
-                .collect();
-            lean.sort_unstable();
-            rust.sort_unstable();
-            assert_eq!(lean, rust, "[BITWISE] {name} at row {i}");
-        }
-    }
-    let mut rust_buses: Vec<u64> = receivers.keys().copied().collect();
-    rust_buses.sort_unstable();
-    seen.sort_unstable();
-    assert_eq!(
-        seen, rust_buses,
-        "[BITWISE] Lean channels vs Rust receivers"
+    let channels = check_table_channels(
+        "BITWISE",
+        &json,
+        &indices,
+        &rust_rows,
+        &interactions,
+        NUM_ROWS,
+        &challenges,
     );
     println!(
         "[BITWISE] {NUM_ROWS} rows against the row function, {} sampled rows, {} channels, {} receivers: exact match",
         indices.len(),
-        seen.len(),
+        channels,
         interactions.len()
     );
 }
@@ -1274,65 +1300,14 @@ fn lean_diff_local_bytes() {
         })
         .collect();
 
-    // Every Lean channel is a bus with LOCAL_BYTES receivers serving the same messages, and
-    // every receiver belongs to a Lean channel.
-    let interactions = bus_interactions();
-    let mut receivers: HashMap<u64, Vec<&BusInteraction>> = HashMap::new();
-    for i in &interactions {
-        assert!(!i.is_sender, "[LOCAL_BYTES] only receives");
-        receivers.entry(i.bus_id).or_default().push(i);
-    }
-    let channels = json["channels"].as_array().expect("channels");
-    let mut seen: Vec<u64> = Vec::new();
-    for ch in channels {
-        let name = ch["channel"].as_str().expect("channel");
-        let bus = bus_id_of(name);
-        assert!(
-            !seen.contains(&bus),
-            "[LOCAL_BYTES] channel {name} exported twice"
-        );
-        seen.push(bus);
-        let rust = receivers
-            .get(&bus)
-            .unwrap_or_else(|| panic!("[LOCAL_BYTES] no Rust receiver for {name}"));
-        // One table entry per row and receiver: LOCAL_BYTE_ALU serves two per row.
-        assert_eq!(
-            ch["size"].as_u64().expect("size") as usize,
-            NUM_ROWS * rust.len(),
-            "[LOCAL_BYTES] size of {name}"
-        );
-        let messages = ch["messages"].as_array().expect("messages");
-        assert_eq!(
-            messages.len(),
-            indices.len(),
-            "[LOCAL_BYTES] {name}: one message list per sampled row"
-        );
-        let progs: Vec<_> = rust.iter().map(|&r| capture_interaction(r)).collect();
-        for ((&i, row), lean) in indices.iter().zip(&rust_rows).zip(messages) {
-            let mut lean: Vec<[u64; 3]> = lean
-                .as_array()
-                .expect("messages of a row")
-                .iter()
-                .map(|m| {
-                    let elements: Vec<FE> = as_u64s(m).into_iter().map(FE::from).collect();
-                    fp(&challenges.fingerprint(bus, &elements))
-                })
-                .collect();
-            let mut rust: Vec<[u64; 3]> = progs
-                .iter()
-                .map(|p| fp(&rust_interaction_at(p, row, &challenges).1))
-                .collect();
-            lean.sort_unstable();
-            rust.sort_unstable();
-            assert_eq!(lean, rust, "[LOCAL_BYTES] {name} at row {i}");
-        }
-    }
-    let mut rust_buses: Vec<u64> = receivers.keys().copied().collect();
-    rust_buses.sort_unstable();
-    seen.sort_unstable();
-    assert_eq!(
-        seen, rust_buses,
-        "[LOCAL_BYTES] Lean channels vs Rust receivers"
+    check_table_channels(
+        "LOCAL_BYTES",
+        &json,
+        &indices,
+        &rust_rows,
+        &bus_interactions(),
+        NUM_ROWS,
+        &challenges,
     );
 }
 
@@ -1340,23 +1315,22 @@ fn lean_diff_local_bytes() {
 /// builds it with `EmptyConstraints` -- so what there is to compare is the three `REG`
 /// interactions, the column count, and the trace itself. The AIR takes `final_pc_ts` as a
 /// constant that changes with every proof, so the two sides have to agree on one value: the
-/// model exports at `REGISTER.exportFinalPcTs`, repeated here.
+/// model exports at `REGISTER.exportFinalPcTs`, which `register_trace.json` carries.
 ///
 /// The trace is `generate_trace` on the register file and `final_ts` map the export carries,
 /// and it is compared cell by cell with `REGISTER.traceRow` on the same inputs: that is what
 /// ties `padding_cancels` and the `IS_PC` lemmas, which are about `traceRow`, to the Rust. The
 /// same rows are then the honest rows of `compare`, so the three interactions are evaluated on
-/// the real rows, the PC row and the padding included.
+/// the real rows, the PC row and the padding included. `register_base_address` is compared
+/// with `REGISTER.registerBaseAddress` on the 34 registers.
 #[test]
 fn lean_diff_register() {
     use stark::constraints::builder::EmptyConstraints;
 
-    use crate::tables::register::inrow::{NUM_ROWS, bus_interactions, cols, generate_trace};
-    use crate::tables::register::{NUM_REGISTERS, WORDS_PER_REGISTER};
-
-    // `LambdaVM.REGISTER.exportFinalPcTs`. Neither 0 nor 1: `1` is the initial token's
-    // timestamp, so a constant equal to it would hide a swap between the two pulls.
-    const FINAL_PC_TS: u64 = 1_234_567;
+    use crate::tables::register::inrow::{
+        NUM_ROWS, bus_interactions, cols, generate_trace, register_of_row,
+    };
+    use crate::tables::register::{NUM_REGISTERS, WORDS_PER_REGISTER, register_base_address};
 
     let json = load_export("register_trace");
     let as_u64s = |v: &Value| -> Vec<u64> {
@@ -1376,7 +1350,20 @@ fn lean_diff_register() {
         Some(NUM_REGISTERS as u64),
         "[REGISTER] numRegisters"
     );
-    let pc_row = json["pcRow"].as_u64().expect("pcRow") as usize;
+    // `LambdaVM.REGISTER.exportFinalPcTs`. Neither 0 nor 1, the values a model is most likely
+    // to have hardcoded in place of the parameter (`1` is the initial token's timestamp).
+    let final_pc_ts = json["finalPcTs"].as_u64().expect("finalPcTs");
+    assert!(final_pc_ts > 1, "[REGISTER] finalPcTs is neither 0 nor 1");
+    let base_address = as_u64s(&json["baseAddress"]);
+    assert_eq!(base_address.len(), NUM_REGISTERS, "[REGISTER] baseAddress");
+    for (row, &lean) in base_address.iter().enumerate() {
+        let reg = u8::try_from(register_of_row(row)).expect("a register index");
+        assert_eq!(
+            register_base_address(reg),
+            lean,
+            "[REGISTER] base address of x{reg}"
+        );
+    }
     let words = NUM_REGISTERS * WORDS_PER_REGISTER;
     let to_u32s = |v: &Value| -> Vec<u32> {
         as_u64s(v)
@@ -1427,24 +1414,12 @@ fn lean_diff_register() {
             "[REGISTER] row {r}: traceRow against generate_trace"
         );
     }
-    // What the lemmas about `traceRow` rest on, read off the Rust trace: `IS_PC` is one on the
-    // PC's row and nowhere else, and every padding row is all zero but `TS = 1`.
-    assert_eq!(pc_row, 33, "[REGISTER] the PC's row");
-    for (r, row) in honest.iter().enumerate() {
-        let expected = u64::from(r == pc_row);
-        assert_eq!(
-            row[cols::IS_PC].canonical_u64(),
-            expected,
-            "[REGISTER] row {r}: IS_PC"
-        );
-    }
-    let padding: Vec<FE> = [0, 0, 0, 0, 0, 0, 1].into_iter().map(FE::from).collect();
-    for (r, row) in honest.iter().enumerate().skip(NUM_REGISTERS) {
-        assert_eq!(row, &padding, "[REGISTER] padding row {r}");
-    }
+    // With the trace equal to `traceRow`, what the Lean lemmas prove about `traceRow` -- `IS_PC`
+    // one on the PC's row alone, the padding all zero but `TS = 1` -- holds of it too, so it is
+    // not asserted again here.
 
     let lean = load_lean("register");
-    let interactions = bus_interactions(FINAL_PC_TS);
+    let interactions = bus_interactions(final_pc_ts);
     assert_eq!(interactions.len(), 3, "[REGISTER] three REG interactions");
     let report = compare(
         "REGISTER",
@@ -1735,11 +1710,7 @@ fn lean_diff_decode() {
 
     let json = load_export("decode");
     let samples = json["samples"].as_array().expect("samples");
-    assert!(
-        samples.len() >= 100,
-        "[DECODE] expected the full sample set, got {}",
-        samples.len()
-    );
+    assert_eq!(samples.len(), 106, "[DECODE] the full sample set");
     let as_u64s = |v: &Value| -> Vec<u64> {
         v.as_array()
             .expect("array")
@@ -1773,7 +1744,7 @@ fn lean_diff_decode() {
     let challenges = Challenges::random(&mut SplitMix64(seed_of("DECODE")));
 
     let entries = json["entries"].as_array().expect("entries");
-    assert!(entries.len() >= 3, "[DECODE] expected the entry samples");
+    assert_eq!(entries.len(), 3, "[DECODE] the entry samples");
     for (i, entry) in entries.iter().enumerate() {
         let v = as_u64s(&entry["entry"]);
         assert_eq!(
@@ -1834,7 +1805,6 @@ fn lean_diff_decode() {
 #[test]
 fn lean_diff_decode_program() {
     use crate::tables::decode::{cols, generate_decode_trace, instructions_from_elf};
-    use crate::tables::types::ShrunkDecode;
     use executor::elf::{Elf, Segment};
     use executor::vm::instruction::decoding::Instruction;
 
@@ -1877,7 +1847,7 @@ fn lean_diff_decode_program() {
     };
     let instructions = instructions_from_elf(&elf).expect("the words decode");
     assert!(
-        instructions.keys().all(|pc| pc % 4 == 0 && *pc != 1),
+        instructions.keys().all(|pc| pc % 4 == 0),
         "[DECODE] instruction pcs are word aligned"
     );
     assert!(
@@ -1931,7 +1901,9 @@ fn lean_diff_decode_program() {
                 }
             }
             let packed = c(cols::PACKED_DECODE);
-            if packed >= 1 << 58 || ShrunkDecode::unpack(packed).pack() != packed {
+            // Below `2 ^ 58` every bit belongs to a field, so the fields are a flag and a byte
+            // each: `DecodeCore.Fields.WellFormed`.
+            if packed >= 1 << 58 {
                 return Err(format!(
                     "row {i}: packed_decode {packed:#x} is not well formed"
                 ));

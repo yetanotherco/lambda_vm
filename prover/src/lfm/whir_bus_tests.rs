@@ -50,7 +50,7 @@ fn pseudo(seed: u64, count: usize) -> Vec<FEE> {
         FE::from(state >> 2)
     };
     (0..count)
-        .map(|_| FEE::new([next(), next(), next()]))
+        .map(|_| crate::tables::types::fee3([next(), next(), next()]))
         .collect()
 }
 
@@ -317,8 +317,8 @@ fn challenges() -> Vec<(FEE, FEE)> {
     vec![
         (FEE::from(7u64), FEE::from(11u64)),
         (
-            FEE::new([FE::from(3u64), FE::from(5u64), FE::from(9u64)]),
-            FEE::new([FE::from(2u64), FE::from(0u64), FE::from(4u64)]),
+            crate::tables::types::fee3([FE::from(3u64), FE::from(5u64), FE::from(9u64)]),
+            crate::tables::types::fee3([FE::from(2u64), FE::from(0u64), FE::from(4u64)]),
         ),
         (pseudo(0xD00Du64, 1)[0], pseudo(0xFEEDu64, 1)[0]),
     ]

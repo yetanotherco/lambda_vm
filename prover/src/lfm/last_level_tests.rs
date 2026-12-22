@@ -314,7 +314,14 @@ fn a_wrap_that_never_fits_is_refused_at_level_eight() {
     use super::wlfm::{ProgramRows, test_format};
 
     let _stack = test_format::set_stack_log(12);
-    let mut builder = LfmBuilder::new().with_b3_lean(true);
+    let builder = LfmBuilder::new().with_b3_lean(true);
+    // A bound chain's level 1 takes its send counts as witness (design B1): its program reserves
+    // the sink at address 0, as the leaf builder's does.
+    let mut builder = if super::levels::level1_witness_mult_on() {
+        builder.with_witness_mult()
+    } else {
+        builder
+    };
     let arena = builder.declare_arena(1);
     let mut value = builder.hint_felt(arena, 0);
     let step = builder.felt_const(FE::one());
@@ -324,30 +331,186 @@ fn a_wrap_that_never_fits_is_refused_at_level_eight() {
     builder.public(value.as_cell());
     let program = compile(builder.finish());
     let rows = ProgramRows::of(&program);
-    let profile = ProofCompression::Two;
-    let stop = profile.stop();
-    let last = profile.last();
-    let bound = Some([0; 32]);
+    let bound = Some([0; multilinear::whir_hash::WHIR_DIGEST_BYTES]);
 
     // Give every candidate the same unfit layout. Both preparation paths
-    // can build the digested levels, then must refuse the eighth candidate.
-    for index in 1..=MAX_LEVELS {
-        let at = (stop, index);
-        let prover = prepare_level_program(&program, Some(SHRINK), at, last, bound)
-            .map(|pre| pre.artifacts().prep);
-        let verifier = build_level_shape(&rows, Some(SHRINK), at, last, bound)
-            .map(|build| build.artifacts.prep);
-        for (path, result) in [("prover", prover), ("verifier", verifier)] {
-            if index < MAX_LEVELS {
-                assert_eq!(result, Ok(WlfmPrep::Digested), "{path} level {index}");
-            } else {
-                assert_eq!(
-                    result.as_ref().err().map(String::as_str),
-                    Some("no wrap of at most 2 polynomials in 8 levels"),
-                    "{path} level {index}"
-                );
+    // can build the digested levels at the same rate, then must refuse the
+    // eighth candidate under the profile's own stop (compression 3's is
+    // three polynomials in the 160-bit build, `SEC160_WIDE_C3`).
+    for profile in [ProofCompression::Two, ProofCompression::Three] {
+        let stop = profile.stop();
+        let last = profile.last();
+        let LevelStop::Wrap { polys } = stop else {
+            panic!("compression {profile} wraps")
+        };
+        for index in 1..=MAX_LEVELS {
+            let at = (stop, index);
+            let prover = prepare_level_program(&program, Some(SHRINK), at, last, bound)
+                .map(|pre| (pre.artifacts().prep, pre.artifacts().rate));
+            let verifier = build_level_shape(&rows, Some(SHRINK), at, last, bound)
+                .map(|build| (build.artifacts.prep, build.artifacts.rate));
+            for (path, result) in [("prover", prover), ("verifier", verifier)] {
+                if index < MAX_LEVELS {
+                    assert_eq!(
+                        result,
+                        Ok((WlfmPrep::Digested, super::levels::LEVEL_RATE)),
+                        "{path} level {index} of compression {profile}"
+                    );
+                } else {
+                    let want = format!("no wrap of at most {polys} polynomials in 8 levels");
+                    assert_eq!(
+                        result.as_ref().err(),
+                        Some(&want),
+                        "{path} level {index} of compression {profile}"
+                    );
+                }
             }
         }
+    }
+}
+
+/// ★ Compression 3's stop and last level are one rule of the build
+/// ([`ProofCompression::stop`], [`ProofCompression::last`]), read by the
+/// prover's chain and the verifier's derivation alike: under `security-160`
+/// a wrap of three polynomials at compression 2's blowup-4 last level, else
+/// today's two at blowup 8 with the 2^30 argue bin. The other profiles do
+/// not move. The last level's round-0 count is the query rule's at its own
+/// blowup and target, not a pin.
+#[test]
+fn compression_three_wraps_by_the_build_rule() {
+    use super::last_level::{ProofCompression, SEC160_C3_WRAP_POLYS, SEC160_WIDE_C3};
+
+    let c3 = ProofCompression::Three;
+    for other in [ProofCompression::Two, ProofCompression::Four] {
+        assert_eq!(other.stop(), LevelStop::Wrap { polys: 2 }, "{other}");
+    }
+    assert_eq!(ProofCompression::Two.last().rate, WlfmRate::Four);
+    assert_eq!(ProofCompression::Four.last().rate, WlfmRate::Sixteen);
+    if SEC160_WIDE_C3 {
+        assert_eq!(
+            c3.stop(),
+            LevelStop::Wrap {
+                polys: SEC160_C3_WRAP_POLYS
+            }
+        );
+        assert_eq!(SEC160_C3_WRAP_POLYS, 3);
+        assert_eq!(c3.last(), ProofCompression::Two.last());
+    } else {
+        assert_eq!(c3.stop(), LevelStop::Wrap { polys: 2 });
+        assert_eq!(c3.last().rate, WlfmRate::Eight);
+        assert_eq!(c3.last().argue_bin, Some(30));
+    }
+    assert!(c3.last().is_tested(), "{}", c3.last());
+    let last = c3.last();
+    let config = wlfm_config_levers(last.rate, &last.levers(), Some(SHRINK), &PRODUCTION_SHAPES)
+        .expect("compression 3's last level config");
+    assert_eq!(
+        config.log_blowup,
+        last.rate.factor().trailing_zeros() as usize
+    );
+    let RoundForm::Whir(w) = config.format.rounds else {
+        panic!("the last level is under the round form")
+    };
+    assert_eq!(
+        config.num_queries,
+        multilinear::query_count::num_queries(
+            config.log_blowup,
+            w.union_rounds(),
+            w.security_bits(),
+            config.grind.query,
+        ),
+        "the last level's round-0 count is the rule's at its blowup"
+    );
+    assert_eq!(
+        w.security_bits(),
+        crate::security_posture::chain_security_bits()
+    );
+}
+
+/// ★ Compression 5 is the narrow blowup-8 wrap in every build: a stop of at
+/// most two polynomials, blowup 8, shrink 2 and the 2^30 argue bin, the
+/// 128-bit build's compression 3 (so under `security-160` it is not
+/// compression 3, which wraps three at blowup 4). The prover's chain and the
+/// verifier's derivation both read [`ProofCompression::stop`] and
+/// [`ProofCompression::last`]; the file header names it by code 5 and the
+/// round-0 count is the query rule's at blowup 8 and the build's target.
+#[test]
+fn compression_five_is_the_narrow_blowup_eight_wrap() {
+    use super::last_level::{ProofCompression, SEC160_WIDE_C3};
+
+    let c5 = ProofCompression::Five;
+    assert_eq!(c5.code(), 5);
+    assert_eq!(ProofCompression::from_compression_code(5), Ok(c5));
+    assert_eq!("5".parse::<ProofCompression>(), Ok(c5));
+    // Code 6 is c5w3 on the fixed route of the 160-bit build only (review R-160-C5W3 F1/F3): an
+    // ordinary or range header refuses it in every build, by name where it exists.
+    assert!(ProofCompression::from_compression_code(6).is_err());
+    if SEC160_WIDE_C3 {
+        let e = ProofCompression::from_compression_code(6).unwrap_err();
+        assert!(e.contains("fixed route's own"), "{e}");
+        assert_eq!(
+            ProofCompression::from_fixed_compression_code(6),
+            Ok(ProofCompression::FiveWide)
+        );
+    } else {
+        assert!(ProofCompression::from_fixed_compression_code(6).is_err());
+    }
+    assert!(ProofCompression::from_fixed_compression_code(7).is_err());
+    assert_eq!(c5.stop(), LevelStop::Wrap { polys: 2 });
+    let last = c5.last();
+    assert_eq!(last.rate, WlfmRate::Eight);
+    assert_eq!(last.shrink, Some(2));
+    assert_eq!(last.argue_bin, Some(30));
+    assert_eq!(
+        (last.evaluated, last.first_fold, last.final_poly),
+        (
+            LastLevel::ON.evaluated,
+            LastLevel::ON.first_fold,
+            LastLevel::ON.final_poly
+        )
+    );
+    assert!(last.is_tested(), "{last}");
+    let c3 = ProofCompression::Three;
+    if SEC160_WIDE_C3 {
+        assert_ne!((c5.stop(), c5.last()), (c3.stop(), c3.last()));
+    } else if let Some(bits) = crate::lfm::last_level::W_LAST_GRIND {
+        // Design B's release builds: compression 3's last level (design W's) has its own query
+        // grind, the one difference.
+        let w = LastLevel {
+            grind: Some(bits),
+            ..c5.last()
+        };
+        assert_eq!((c5.stop(), w), (c3.stop(), c3.last()));
+    } else {
+        assert_eq!((c5.stop(), c5.last()), (c3.stop(), c3.last()));
+    }
+    let config = wlfm_config_levers(last.rate, &last.levers(), Some(SHRINK), &PRODUCTION_SHAPES)
+        .expect("compression 5's last level config");
+    assert_eq!(config.log_blowup, 3);
+    let RoundForm::Whir(w) = config.format.rounds else {
+        panic!("the last level is under the round form")
+    };
+    assert_eq!(
+        w.security_bits(),
+        crate::security_posture::chain_security_bits()
+    );
+    assert_eq!(
+        config.num_queries,
+        multilinear::query_count::num_queries(
+            3,
+            w.union_rounds(),
+            w.security_bits(),
+            config.grind.query
+        ),
+    );
+    // The design table's round-0 counts at blowup 8 (D-160BIT-BLAKE2B-astra §1).
+    let pinned = match (w.security_bits(), config.grind.query) {
+        (160, 18) => Some(98),
+        (128, 18) => Some(76),
+        _ => None,
+    };
+    if let Some(pinned) = pinned {
+        assert_eq!(config.num_queries, pinned, "round-0 count at blowup 8");
     }
 }
 
@@ -524,6 +687,7 @@ fn compact(proof: &WlfmProof) -> usize {
 /// compact total.
 #[test]
 fn the_lean_fixture_proves_under_each_last_level_lever() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = honest();
     let today = build_last(&program, LastLevel::OFF);
     assert_eq!(
@@ -640,6 +804,7 @@ fn forge(program: &super::compiler::LfmProgram, build: &WlfmBuild) -> WlfmProof 
 /// off (a mutation) the same proof verifies.
 #[test]
 fn a_forged_lean_head_column_is_refused_by_the_last_levels_evaluation() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let honest = honest();
     let forged = program(crypto::hash::blake3::chain::FLAGS_ONE_BLOCK as u8 ^ 0x10);
     let build = build_last(&honest, ALL_ON);
@@ -668,6 +833,7 @@ fn a_forged_lean_head_column_is_refused_by_the_last_levels_evaluation() {
 /// not. The identity is held as it was, so the check is all that moves.
 #[test]
 fn every_lean_tables_derived_columns_are_bound_by_the_evaluation() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = honest();
     let build = build_last(&program, ALL_ON);
     let proof = prove_last(&program, &build);
@@ -750,6 +916,7 @@ fn every_kind() -> super::compiler::LfmProgram {
 /// names every kind.
 #[test]
 fn every_lean_table_kinds_columns_are_bound_by_the_last_levels_evaluation() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::b3l_tables::{CAP_NAME, CAP_READ_NAME, HEAD_NAME, MUX_NAME, ROUND_NAME, TABLE_NAME};
     let program = every_kind();
     super::validator::validate(&program).expect("admissible");
@@ -806,6 +973,7 @@ fn every_lean_table_kinds_columns_are_bound_by_the_last_levels_evaluation() {
 /// The final polynomial is bound: one value of it changed is refused.
 #[test]
 fn a_changed_final_polynomial_value_is_refused() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use multilinear::whir_chain::RoundOpenings;
     let program = honest();
     let build = build_last(&program, ALL_ON);
@@ -837,6 +1005,7 @@ fn a_changed_final_polynomial_value_is_refused() {
 /// verifies the last level.
 #[test]
 fn a_w_leg_refuses_a_child_under_the_last_levels_levers() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = honest();
     for (name, last) in settings() {
         let build = build_last(&program, last);

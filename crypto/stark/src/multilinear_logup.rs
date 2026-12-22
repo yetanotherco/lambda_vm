@@ -191,6 +191,7 @@ where
 /// ★ The numerator is not challenge-dependent in any part: `interactions`
 /// builds it from `multiplicity.evaluate_with` alone, so it is repeated here
 /// verbatim and a caller may intern its coefficients as constants.
+#[derive(Clone, Debug)]
 pub struct InteractionShape<E: IsField> {
     /// Exactly what [`interactions`] builds, at any `z` and `alpha`.
     pub numerator: Affine<E>,

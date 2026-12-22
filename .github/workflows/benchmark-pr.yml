@@ -174,7 +174,7 @@ jobs:
           done
 
       - name: Build CLI (PR)
-        run: cargo build --release -p cli --features jemalloc-stats
+        run: cargo build --release -p cli --no-default-features --features jemalloc-stats
 
       - name: Determine run count
         id: config
@@ -508,7 +508,7 @@ jobs:
           # point would be a fabricated delta. Put the PR's copy back.
           git checkout "$PR_SHA" -- executor/tests/ethrex_bench_4.bin
 
-          cargo build --release -p cli --features jemalloc-stats
+          cargo build --release -p cli --no-default-features --features jemalloc-stats
 
           PROVE_COMMAND=prove
           if ! ./target/release/cli --help | grep -E '^[[:space:]]+prove-base[[:space:]]' >/dev/null; then

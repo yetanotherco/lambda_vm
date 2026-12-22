@@ -48,23 +48,9 @@ pub const fn eq_eval_rows_again(n: usize) -> usize {
 const INTERNED_ONE: usize = 1;
 
 /// Evaluate the equality polynomial. Form each factor with one `MulAdd` and multiply the factors
-/// together.
+/// together. The value-blind body's ([`kc_body::poly::emit_eq_eval`]).
 pub fn emit_eq_eval(b: &mut LfmBuilder, r: &[Ext], x: &[Ext]) -> Ext {
-    assert_eq!(
-        r.len(),
-        x.len(),
-        "eq's two points must have the same number of variables"
-    );
-    let one = b.ext_const(&FEE::one());
-    let mut acc = one;
-    for (i, (&ri, &xi)) in r.iter().zip(x).enumerate() {
-        let rx = b.emul(ri, xi);
-        let not_r = b.esub(one, ri);
-        let not_x = b.esub(one, xi);
-        let term = b.emul_add(not_r, not_x, rx);
-        acc = if i == 0 { term } else { b.emul(acc, term) };
-    }
-    acc
+    kc_body::poly::emit_eq_eval(b, r, x)
 }
 
 /// INSTRUCTIONS one [`emit_sumcheck_round`] emits at degree `d`, once the
@@ -122,17 +108,27 @@ pub fn sumcheck_round_constants(degree: usize) -> Vec<LfmWord> {
 
 /// Share this Newton pair derivation with [`emit_newton_step`] so the predicted constant pool
 /// matches emission.
-fn newton_step_constants(j: usize) -> [FEE; 2] {
-    let inv = FE::from((j + 1) as u64)
-        .inv()
-        .expect("j + 1 is a small nonzero Goldilocks element");
+pub(crate) fn newton_step_constants(j: usize) -> [FEE; 2] {
+    // `1 / (j + 1)` for the small `j` every round takes, inverted once a process.
+    static SMALL: std::sync::OnceLock<Vec<FE>> = std::sync::OnceLock::new();
+    let small = SMALL.get_or_init(|| {
+        (0..32u64)
+            .map(|j| {
+                FE::from(j + 1)
+                    .inv()
+                    .expect("j + 1 is a small nonzero Goldilocks element")
+            })
+            .collect()
+    });
+    let inv = match small.get(j) {
+        Some(v) => *v,
+        None => FE::from((j + 1) as u64)
+            .inv()
+            .expect("j + 1 is a small nonzero Goldilocks element"),
+    };
     [
-        FEE::new([inv, FE::zero(), FE::zero()]),
-        FEE::new([
-            FE::zero() - FE::from(j as u64) * inv,
-            FE::zero(),
-            FE::zero(),
-        ]),
+        inv.to_extension(),
+        (FE::zero() - FE::from(j as u64) * inv).to_extension(),
     ]
 }
 
@@ -156,19 +152,59 @@ pub fn emit_sumcheck_round(
     evaluations: &[Ext],
     challenge: Ext,
 ) -> Ext {
-    let d = evaluations.len();
-    assert!(
-        d >= 1,
-        "a sumcheck round sends at least one evaluation; the host clamps the degree to 1"
-    );
+    kc_body::poly::emit_sumcheck_round(b, claim, evaluations, challenge)
+}
 
-    // `g(0)` is recovered, not sent.
-    let mut level = Vec::with_capacity(d + 1);
+/// A test-only deviation of [`emit_sumcheck_round_3_or_5`]: each breaks one rule so a test can
+/// show it is load-bearing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum MixedRoundMutation {
+    Honest,
+    /// The quintic inner level (`Δ⁴`, `Δ⁵`) whatever the bit.
+    CubicReadsHigh,
+    /// `g(4)` read as zero.
+    QuinticIgnoresV4,
+    /// `g(5)` read as zero.
+    QuinticIgnoresV5,
+    /// The inner level selected by the negated bit.
+    WrongDegree,
+}
+
+/// Route-2 cost lever B: one round of degree 3 or 5 by the boolean cell `five` (the caller holds
+/// it boolean and binds it), `evaluations` the five wired values `g(1)..g(5)`. The two degrees
+/// share `g(0)`, the difference triangle's heads `Δ¹..Δ³` (they read `g(0)..g(3)` only), the
+/// Newton steps and the outer three stages of the nest; only the innermost level differs:
+///
+/// ```text
+///     inner = Δ³                         (cubic)
+///     inner = Δ³ + u_3·(Δ⁴ + u_4·Δ⁵)     (quintic)
+///     g(r)  = Δ⁰ + u_0·(Δ¹ + u_1·(Δ² + u_2·inner))
+/// ```
+///
+/// equal to [`emit_sumcheck_round`] over `evaluations[..3]` or `evaluations[..5]`. `g(4)` and
+/// `g(5)` reach the result only through `Δ⁴, Δ⁵`, which the cubic arm does not read.
+/// `mutation` is a test-only deviation ([`MixedRoundMutation`]).
+#[cfg(test)]
+pub(crate) fn emit_sumcheck_round_3_or_5(
+    b: &mut LfmBuilder,
+    claim: Ext,
+    evaluations: &[Ext],
+    challenge: Ext,
+    five: super::builder::Felt,
+    mutation: MixedRoundMutation,
+) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_sumcheck_round_3_or_5");
+    assert_eq!(evaluations.len(), 5, "five wired values a round");
+    let mut level = Vec::with_capacity(6);
     level.push(b.esub(claim, evaluations[0]));
     level.extend_from_slice(evaluations);
-
-    // The difference triangle, keeping `Δ^k y_0` — the head of every level.
-    let mut deltas = Vec::with_capacity(d + 1);
+    match mutation {
+        MixedRoundMutation::QuinticIgnoresV4 => level[4] = b.ext_const(&FEE::zero()),
+        MixedRoundMutation::QuinticIgnoresV5 => level[5] = b.ext_const(&FEE::zero()),
+        _ => {}
+    }
+    let mut deltas = Vec::with_capacity(6);
     deltas.push(level[0]);
     while level.len() > 1 {
         let next: Vec<Ext> = level
@@ -178,18 +214,25 @@ pub fn emit_sumcheck_round(
         deltas.push(next[0]);
         level = next;
     }
-
-    // The nest, from the innermost level out.
-    let mut acc = deltas[d];
-    for k in (0..d).rev() {
-        let u = if k == 0 {
-            challenge
-        } else {
-            emit_newton_step(b, challenge, k)
-        };
-        acc = b.emul_add(u, acc, deltas[k]);
-    }
-    acc
+    let u: Vec<Ext> = (1..5).map(|k| emit_newton_step(b, challenge, k)).collect();
+    let high = b.emul_add(u[3], deltas[5], deltas[4]);
+    let quintic = b.emul_add(u[2], high, deltas[3]);
+    let (cubic_arm, quintic_arm) = match mutation {
+        MixedRoundMutation::CubicReadsHigh => (quintic, quintic),
+        MixedRoundMutation::WrongDegree => (quintic, deltas[3]),
+        _ => (deltas[3], quintic),
+    };
+    let inner = b
+        .select(
+            super::builder::Bit(five.addr()),
+            cubic_arm.as_cell(),
+            quintic_arm.as_cell(),
+        )
+        .0
+        .as_ext();
+    let acc = b.emul_add(u[1], inner, deltas[2]);
+    let acc = b.emul_add(u[0], acc, deltas[1]);
+    b.emul_add(challenge, acc, deltas[0])
 }
 
 /// A group of rounds against a running claim, which is what every caller of
@@ -202,6 +245,7 @@ pub fn emit_sumcheck_rounds(
     rounds: &[Vec<Ext>],
     challenges: &[Ext],
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_sumcheck_rounds");
     assert_eq!(
         rounds.len(),
         challenges.len(),
@@ -214,12 +258,11 @@ pub fn emit_sumcheck_rounds(
     current
 }
 
-/// `u_j = (r − j)/(j + 1)`, one `MulAdd` against two interned constants.
+/// `u_j = (r − j)/(j + 1)`, one `MulAdd` against two interned constants. The value-blind body's
+/// ([`kc_body::poly::emit_newton_step`]).
+#[cfg(test)]
 fn emit_newton_step(b: &mut LfmBuilder, r: Ext, j: usize) -> Ext {
-    let [scale, shift] = newton_step_constants(j);
-    let scale = b.ext_const(&scale);
-    let shift = b.ext_const(&shift);
-    b.emul_add(r, scale, shift)
+    kc_body::poly::emit_newton_step(b, r, j)
 }
 
 /// The three kernels a shift step can read.
@@ -341,6 +384,7 @@ pub fn shift_eval_rows(n: usize, k: usize) -> usize {
 /// literal `1` and costs no multiply. That specialisation is why `k = 0`
 /// collapses to exactly [`emit_eq_eval`]'s shape.
 pub fn emit_shift_eval(b: &mut LfmBuilder, x: &[Ext], y: &[Ext], k: usize) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_shift_eval");
     assert_eq!(
         x.len(),
         y.len(),
@@ -423,13 +467,160 @@ pub const fn challenge_powers_rows(count: usize) -> usize {
 
 /// Derive the verifier's batching weights as powers of the sampled challenge, starting from one.
 pub fn emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) -> Vec<Ext> {
+    // The port test's KC_LEGACY arm takes the pre-port form (the K / C body's oracle).
+    #[cfg(test)]
+    if super::whir_block::kc_legacy() {
+        return legacy_emit_challenge_powers(b, gamma, count);
+    }
+    kc_body::poly::emit_challenge_powers(b, gamma, count)
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+/// Evaluate the equality polynomial. Form each factor with one `MulAdd` and multiply the factors
+/// together.
+fn legacy_emit_eq_eval(b: &mut LfmBuilder, r: &[Ext], x: &[Ext]) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_eq_eval");
+    assert_eq!(
+        r.len(),
+        x.len(),
+        "eq's two points must have the same number of variables"
+    );
+    let one = b.ext_const(&FEE::one());
+    let mut acc = one;
+    for (i, (&ri, &xi)) in r.iter().zip(x).enumerate() {
+        let rx = b.emul(ri, xi);
+        let not_r = b.esub(one, ri);
+        let not_x = b.esub(one, xi);
+        let term = b.emul_add(not_r, not_x, rx);
+        acc = if i == 0 { term } else { b.emul(acc, term) };
+    }
+    acc
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+/// `u_j = (r − j)/(j + 1)`, one `MulAdd` against two interned constants.
+fn legacy_emit_newton_step(b: &mut LfmBuilder, r: Ext, j: usize) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_newton_step");
+    let [scale, shift] = newton_step_constants(j);
+    let scale = b.ext_const(&scale);
+    let shift = b.ext_const(&shift);
+    b.emul_add(r, scale, shift)
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_challenge_powers");
     let mut powers = Vec::with_capacity(count);
     let mut acc = b.ext_const(&FEE::one());
     for i in 0..count {
         if i > 0 {
+            let _s = super::builder::census_hook::Scope::new("power_step");
             acc = b.emul(acc, gamma);
         }
         powers.push(acc);
     }
     powers
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_emit_sumcheck_round(
+    b: &mut LfmBuilder,
+    claim: Ext,
+    evaluations: &[Ext],
+    challenge: Ext,
+) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_sumcheck_round");
+    let d = evaluations.len();
+    assert!(
+        d >= 1,
+        "a sumcheck round sends at least one evaluation; the host clamps the degree to 1"
+    );
+
+    // `g(0)` is recovered, not sent.
+    let mut level = Vec::with_capacity(d + 1);
+    level.push(b.esub(claim, evaluations[0]));
+    level.extend_from_slice(evaluations);
+
+    // The difference triangle, keeping `Δ^k y_0` — the head of every level.
+    let mut deltas = Vec::with_capacity(d + 1);
+    deltas.push(level[0]);
+    while level.len() > 1 {
+        let next: Vec<Ext> = level
+            .windows(2)
+            .map(|pair| b.esub(pair[1], pair[0]))
+            .collect();
+        deltas.push(next[0]);
+        level = next;
+    }
+
+    // The nest, from the innermost level out.
+    let mut acc = deltas[d];
+    for k in (0..d).rev() {
+        let u = if k == 0 {
+            challenge
+        } else {
+            emit_newton_step(b, challenge, k)
+        };
+        acc = b.emul_add(u, acc, deltas[k]);
+    }
+    acc
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+    use crate::tables::types::{FE, GoldilocksExtension};
+
+    /// The ported polynomial emitters are the pre-port ones instruction for instruction and
+    /// scope mark for scope mark, on interned and uniform builders.
+    #[test]
+    fn ported_poly_emitters_match_the_legacy_ones() {
+        use super::super::builder::census_hook;
+        let fee = |x: u64| FE::from(x).to_extension::<GoldilocksExtension>();
+        for uniform in [false, true] {
+            let run = |legacy: bool| {
+                census_hook::ON.with(|o| o.set(true));
+                census_hook::N.with(|n| n.set(0));
+                census_hook::MARKS.with(|m| m.borrow_mut().clear());
+                let mut b = LfmBuilder::new().with_uniform_literals(uniform);
+                let v: Vec<Ext> = (0..6).map(|i| b.ext_lit(&fee(100 + i))).collect();
+                for count in [0usize, 1, 5] {
+                    let _ = if legacy {
+                        legacy_emit_challenge_powers(&mut b, v[0], count)
+                    } else {
+                        emit_challenge_powers(&mut b, v[0], count)
+                    };
+                }
+                for n in [0usize, 1, 3] {
+                    let _ = if legacy {
+                        legacy_emit_eq_eval(&mut b, &v[..n], &v[3..3 + n])
+                    } else {
+                        emit_eq_eval(&mut b, &v[..n], &v[3..3 + n])
+                    };
+                }
+                for d in 1..=4usize {
+                    let _ = if legacy {
+                        legacy_emit_sumcheck_round(&mut b, v[0], &v[1..1 + d], v[5])
+                    } else {
+                        emit_sumcheck_round(&mut b, v[0], &v[1..1 + d], v[5])
+                    };
+                }
+                for j in [0usize, 1, 4, 40] {
+                    let _ = if legacy {
+                        legacy_emit_newton_step(&mut b, v[1], j)
+                    } else {
+                        emit_newton_step(&mut b, v[1], j)
+                    };
+                }
+                census_hook::ON.with(|o| o.set(false));
+                let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                format!("{:?} {:?}", b.instrs(), marks)
+            };
+            assert_eq!(run(true), run(false), "uniform {uniform}");
+        }
+    }
 }

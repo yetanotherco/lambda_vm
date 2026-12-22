@@ -12,7 +12,7 @@
 /// The block's sponge: the transcript `whir_hash`'s trees are proved under.
 type Transcript = crypto::fiat_shamir::default_transcript::DefaultTranscript<
     E,
-    crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
+    multilinear::whir_hash::WhirTranscriptHash,
 >;
 
 use math::field::element::FieldElement;

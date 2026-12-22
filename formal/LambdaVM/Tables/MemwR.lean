@@ -17,7 +17,7 @@ The chip that does what a CPU row cannot. `register_residual.rs:1` puts it plain
 handle their own register tokens on `REG`, and this table picks up the two cases they leave
 behind.
 
-**Register writes from outside the CPU.** It is the only receiver of `MEMW`, and in `main`
+**Register accesses from outside the CPU.** It is the only receiver of `MEMW`, and in `main`
 eleven chips send on that bus -- `cpu32` and ten accelerator and syscall tables, listed in
 `Buses/Memw.lean`. They want to touch a register and are not CPU rows, so they ask here.
 
@@ -58,7 +58,8 @@ that the circuit assumes, like `check_preprocessed` in `Tables/Decode.lean`.
 ## Padding
 
 Rows past the last are all-zero, so the three flags are zero, `μ` is zero, and every one of
-the six interactions is sent zero times. `padding_is_inert` says so. Unlike REGISTER, whose
+the six interactions is sent zero times. `padding_is_inert` says so, and `padRow_honest` that
+the row is accepted. Unlike REGISTER, whose
 padding row pushes and pulls a token that cancels, here a padding row sends nothing at all.
 
 ## Which spec this is
@@ -72,7 +73,7 @@ The TOML cites `register_residual.rs:18, :49, :70, :143` and its five auxiliary 
 three multiplicities, three virtuals, six constraints and six interactions are what is
 written below. Note it types `reg` as a `Byte` **auxiliary**, not `precomputed`: unlike
 REGISTER's, this chip's register index is committed, and nothing in the AIR bounds it. See
-`equations_independent_of_reg` below.
+`honest_independent_of_reg` below.
 -/
 
 namespace LambdaVM.MEMW_R
@@ -107,7 +108,7 @@ theorem timestamps_do_not_wrap {rows : ℕ} (h : rows ≤ maxRowsTotal) :
     omega
   · norm_num [p, Goldilocks.fieldSize]
 
-/-- One residual register row, in column order (`register_residual.rs:19`). -/
+/-- One residual register row, in column order (`register_residual.rs:18`). -/
 structure Row (F : Type) where
   reg : F
   ts0 : F
@@ -162,25 +163,6 @@ theorem step_bounds {d0 d1 : ℕ} (h0 : d0 < 2 ^ 16) (h1 : d1 < 2 ^ 16) :
     1 ≤ 1 + d0 + 2 ^ 16 * d1 ∧ 1 + d0 + 2 ^ 16 * d1 ≤ maxStep := by
   simp only [maxStep]; omega
 
-/-- The six `equations` of `memw_r.toml`, as polynomials in a row: `IS_BIT` on each flag and
-on their sum, and the keep-alive's two. Written out so that what the AIR constrains can be
-asked about directly. -/
-def equations (r : Row (F p)) : List (F p) :=
-  [ r.muRead * (1 - r.muRead)
-  , r.muWrite * (1 - r.muWrite)
-  , r.muKeep * (1 - r.muKeep)
-  , mu r * (1 - mu r)
-  , r.muKeep * (r.old0 - r.val0)
-  , r.muKeep * (r.old1 - r.val1) ]
-
-/-- **Nothing in the AIR bounds `reg`.** `memw_r.toml` types it a `Byte`, but unlike
-REGISTER's it is an `auxiliary` and not `precomputed`, and no constraint mentions it: change
-the column and every equation is the one it was. What keeps a row from naming a register
-outside `x0`-`x255` is the `REG` balance -- a token at an index no REGISTER row opened has
-nothing to cancel against -- not anything on this chip. -/
-theorem equations_independent_of_reg (r : Row (F p)) (reg' : F p) :
-    equations { r with reg := reg' } = equations r := rfl
-
 /-- A padding row. `generate_residual_trace_segments_as` writes the rows in order and then
 zeroes out to the next power of two of at least four. -/
 def padRow : Row (F p) where
@@ -196,18 +178,6 @@ def padRow : Row (F p) where
   muRead := 0
   muWrite := 0
   muKeep := 0
-
-/-- **A padding row sends nothing.** All three flags are zero, so `μ` is zero and every one of
-the six interactions goes out zero times. That is a stronger statement than REGISTER's
-`padding_cancels`, where the padding row does push and pull a token and they cancel; here
-there is no token at all. Its equations hold trivially, which `padding_equations` says. -/
-theorem padding_is_inert :
-    mu (padRow : Row (F p)) = 0 ∧ (padRow : Row (F p)).muRead = 0
-      ∧ (padRow : Row (F p)).muWrite = 0 := by
-  simp [padRow, mu]
-
-theorem padding_equations : equations (padRow : Row (F p)) = [0, 0, 0, 0, 0, 0] := by
-  simp [equations, padRow, mu]
 
 /-- The counted spelling of `IS_HALF`, the one lookup of this chip that carries a
 guarantee the chip reads a bound from. `MEMW` carries none: see `Buses/Memw.lean`. -/
@@ -244,8 +214,8 @@ def main (r : Var Row (F p)) : Circuit (F p) Unit := do
 
 /-! ## The circuit
 
-The chip has six equations and six interactions, and only one of those interactions carries a
-guarantee back: `IS_HALF`. `REG` and `MEMW` are balance-only buses, so soundness gets nothing
+The chip has six equations and six interactions, and only one bus among them carries a
+guarantee back: `IS_HALF`, pulled twice. `REG` and `MEMW` are balance-only buses, so soundness gets nothing
 from them and completeness owes them nothing beyond sending the right message.
 -/
 
@@ -277,7 +247,7 @@ further back than `maxStep`, which is what makes a register's chain a forward wa
 cannot replay a token the register has already passed. Only this last claim needs the row
 active: it comes from the two `IS_HALF` pulls, which are made with multiplicity `μ`.
 
-Nothing is claimed of `reg`: see `equations_independent_of_reg`. Nothing is claimed about the
+Nothing is claimed of `reg`: see `honest_independent_of_reg`. Nothing is claimed about the
 `MEMW` message either -- the chip owes its requester the shape of the message, not its
 content, and that shape is checked against `register_residual.rs` by `lean_diff_memw_r`. -/
 def RowSpec (r : Row (F p)) : Prop :=
@@ -309,6 +279,32 @@ theorem rowSpec_of_honest {r : Row (F p)} (h : Honest r) : RowSpec r := by
     rw [ZMod.natCast_zmod_val, ZMod.natCast_zmod_val]
     simp only [prevTsVal]
     norm_num
+
+/-- **Nothing in the AIR bounds `reg`.** `memw_r.toml` types it a `Byte`, but unlike
+REGISTER's it is an `auxiliary` and not `precomputed`, and neither what `circuit` proves of a
+row nor what it asks of the honest prover mentions it. By `circuit`'s completeness, a row that
+is `Honest` satisfies every constraint of `main` -- and so does the same row with any other
+`reg`. What keeps a row from naming a register outside `x0`-`x255` is the `REG` balance -- a
+token at an index no REGISTER row opened has nothing to cancel against -- not anything on this
+chip. -/
+theorem honest_independent_of_reg (r : Row (F p)) (reg' : F p) :
+    (Honest { r with reg := reg' } ↔ Honest r) ∧ (RowSpec { r with reg := reg' } ↔ RowSpec r) :=
+  ⟨Iff.rfl, Iff.rfl⟩
+
+/-- **A padding row sends nothing.** `main` sends its six interactions with multiplicities
+`mu r` (both `REG` and both `IS_HALF`), `r.muRead` and `r.muWrite`, and on the padding row all
+three are zero, so every interaction goes out zero times. That is a stronger statement than
+REGISTER's `padding_cancels`, where the padding row does push and pull a token and they cancel;
+here there is no token at all. And the row is accepted: see `padRow_honest`. -/
+theorem padding_is_inert :
+    mu (padRow : Row (F p)) = 0 ∧ (padRow : Row (F p)).muRead = 0
+      ∧ (padRow : Row (F p)).muWrite = 0 := by
+  simp [padRow, mu]
+
+/-- The padding row is `Honest`, so by `circuit`'s completeness it satisfies every constraint
+of `main`. -/
+theorem padRow_honest : Honest (padRow : Row (F p)) := by
+  simp [Honest, padRow, mu, IsBool]
 
 /-- The MEMW_R row. Its multiplicities are the three bit flags and their sum, so every
 interaction goes out at most once; the `counted muMax` spelling is the one the bus uses. -/
