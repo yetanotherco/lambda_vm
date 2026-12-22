@@ -996,7 +996,8 @@ theorem privatePage_push (pg : PageTable) {input : Var PAGE_W.Row (F p)} {offset
 def fixedNames : List String :=
   ["ARE_BYTES", "IS_HALF", "MSB16", "IS_B20", "ZERO", "BYTE_ALU", "HWSL", "DECODE", "LT", "EQ",
     "SHIFT", "BYTEWISE", "MUL", "DVRM", "BRANCH", "REGISTER", "CPU", "MEMW_R", "HALT", "MSB8",
-    "MEM_LOAD8", "MEM_STORE8", "MEM_LOADW", "MEM_STOREW", "MEM_LOAD2W", "MEM_STORE2W", "MEMW_W"]
+    "MEM_LOAD8", "MEM_STORE8", "MEM_LOADW", "MEM_STOREW", "MEM_LOAD2W", "MEM_STORE2W", "MEMW_W",
+    "CPU32"]
 
 /-- The page tables have names of their own. -/
 structure PagesNamed (pages : List PageTable) : Prop where

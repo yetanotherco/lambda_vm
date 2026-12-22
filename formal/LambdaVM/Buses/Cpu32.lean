@@ -9,9 +9,14 @@ public import Clean.Air.CountedChannel
 /-!
 # CPU32 bus (`BusId::Cpu32`)
 
-`CPU32[timestamp, pc, half_instruction_length]`: CPU hands a `*W` instruction to the CPU32
-table (`prover/src/tables/cpu32.rs`), which is not modelled yet. `Guarantees` is `True` until
-it is: a CPU row that delegates learns nothing from the pull.
+`CPU32[timestamp, pc] -> half_instruction_length`: the CPU hands a `*W` instruction to the
+CPU32 table (`Tables/Cpu32.lean`), which reads the registers, computes and writes back on its
+own, and reads back how far `pc` advances.
+
+`Guarantees` is `True`, and that gives up nothing. The message carries the half length and no
+result: what the instruction computes travels back over `MEMW`, as the write to `rd` at
+`T + 2`. So a CPU row that delegates learns from this pull only that a CPU32 row answered it.
+The arithmetic is stated in the chip's own `RowSpec`, not on this wire.
 -/
 
 namespace LambdaVM.Cpu32

@@ -424,8 +424,12 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   What the witness is assumed to satisfy is what the AIR does not check:
   CPU's timestamps and REGISTER's columns are preprocessed, and of MEMW_R that
   the values its requesters send are words and that a row's step does not
-  wrap the field. `CPU32` has no table yet, so a balanced witness has no `*W`
-  instruction, and of `ECALL` only the exit call is answered.
+  wrap the field. CPU32 is in the ensemble too (`Ensembles/Cpu32Parts.lean`),
+  so a `*W` instruction a CPU row hands over is run by a CPU32 row that meets
+  `CPU32.RowSpec` (`cpu32_rows_correct`). Its bus has no guarantee, so a row
+  owes only bit multiplicities, which its constraints give; the two source
+  signs are looked up at `signed`, a bit only once `BYTE_ALU` has answered. Of
+  `ECALL` only the exit call is answered.
 - `LambdaVM/Ensembles/MemoryParts.lean` — the memory in the machine.
   `MEM_WORD` is finished one timestamp at a time, as `REG` is, and before
   `MEMORY`: an aligned 8-byte load answers with the word of the token it
@@ -480,6 +484,34 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   and a zero block. `key_ok` is where the aligned key comes from: the base is
   aligned to the table's span and `OFFSET` is preprocessed.
 
+- `LambdaVM/Buses/Cpu32.lean` and `Tables/Cpu32.lean` — CPU32, the chip that
+  runs RV64's `*W` instructions (`prover/src/tables/cpu32.rs`), the first chip
+  of the CPU itself. The main CPU hands each `*W` instruction over the `CPU32`
+  bus and this chip answers: it pulls its own `DECODE` entry, reads up to two
+  registers and writes `rd` over `MEMW`, sign- or zero-extends the low word of
+  each source, takes the `ADD`/`SUB` fast path or asks the `ALU`, and writes the
+  low word of the result sign-extended. 38 columns, 33 constraints and 23
+  interactions. The `circuit` is taken against any committed program and
+  carries both obligations. **Soundness** turns the equations and the pulls into
+  `RowSpec`. On every row the flags and `μ` are bits, and a padding row reads,
+  writes and looks up nothing. On an active row, the row is the program's
+  instruction at `pc`, `signed` is bit 5 of
+  `alu_flags`, the two operands are the right extensions of the sources — or the
+  immediate, when `rs2` is not read — the written value is the result's low
+  word sign-extended, and the result is the sum, the difference, or whatever the
+  `ALU` bus guarantees for the operation the flags name. **Completeness** owes
+  all of it back from an honest row. Two things are worth knowing.
+  `signed` has **no `IS_BIT`**: it is a bit only because
+  `BYTE_ALU[AND, 32, alu_flags]` returns `32·signed`, and `signed_of_and` is
+  where that is proved. And nothing is claimed about the register values read:
+  `MEMW` carries no guarantee, so what ties `rv1` and `rv2` to the register file
+  is the ensemble's balance, not this row. CPU32 is in the machine ensemble
+  (`Ensembles/Machine.lean`): CPU pulls its `CPU32` push and MEMW_R answers its
+  `MEMW` requests. The model follows
+  **`cpu32.toml` in PR #1049**, which differs from `main` in exactly the places
+  the prover changed — `MEMW` instead of the older register buses, the five
+  `(1 − μ)·flag` padding constraints, `ARE_BYTES[x, 0]` instead of `IS_BYTE`.
+
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
 - Precompute the `ElaboratedCircuit` instance (`instance elaborated := by
@@ -517,7 +549,7 @@ The Lean circuits are hand transcriptions of `prover/src/tables/*.rs`. The check
 that they are the same polynomials and the same bus interactions is mechanical:
 
 1. `lake env lean --run LambdaVM/Export.lean` writes
-   `export/{lt,eq,shift,bytewise,mul,dvrm,branch,keccak_round}.json`:
+   `export/{lt,eq,shift,bytewise,mul,dvrm,branch,keccak_round,register,memw_r,cpu32}.json`:
    every `assert` as an expression tree and every `interact` with its channel,
    direction, multiplicity and message, variables numbered in Rust column order.
    Multiplicities are nonnegative; the direction carries the sign. It also writes
@@ -647,6 +679,15 @@ enforces, on every PR:
   differential does not pin arity as such: trailing zeros would not show. One
   row takes a step whose high limb is non-zero and one the smallest step a row
   can take, and `x0` and the two high registers are included.
+- CPU32: `lean_diff_cpu32` pins the 33 constraints and the 23 interactions on
+  fifteen operations and one padding row. The rows are built as
+  `Cpu32Operation`s and run through the prover's own `compute_aux`, so the
+  derived columns are the generator's, not the test's. The test asserts the
+  trace holds an `ADD` row, a `SUB` row, an `ALU` row, a signed and an unsigned
+  row, and a negative source and result, so the honest-row checks cover each
+  path and both extensions; a swapped carry template or a sign gated on the
+  wrong flag is caught on the random rows already. One row is `ADDIW`-shaped, with no second register and a negative
+  immediate, and one is compressed and writes nowhere.
 - REGISTER: no constraints and no circuit either. `lean_diff_register` matches
   the three `REG` interactions and their multiplicities -- `1`, `IS_PC`,
   `1 − IS_PC` -- on the random rows, as every test does, and also on the 64 rows
