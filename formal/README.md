@@ -209,10 +209,11 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `Tables/KeccakRound.lean` — the KECCAK_ROUND chip, one Keccak-f[1600] round per
   row: **1,480 columns, 141 constraints and 1,011 bus interactions**, an order of
   magnitude past DVRM, which has 35. The `Core` is the arithmetic on naturals,
-  and its load-bearing result is that the chip's two-step ρ — `hwsl` by the
+  and its central result is that the chip's two-step ρ — `hwsl` by the
   nibble `rnc`, then π reading bytes a halfword offset `rbc` away — is
-  `rotl64 _ (KECCAK_RHO[x][y])`, the rotation the reference asks for
-  (`rho_two_steps`). It gets there through bit indices rather than arithmetic:
+  `rotl64 _ (16·rbc + rnc)`, which `rho_split` makes `KECCAK_RHO[x][y]`, the
+  rotation the reference asks for (`rotl64_eq_recombine_shifted`; on lanes,
+  `rho_two_steps`). It gets there through bit indices rather than arithmetic:
   `rotl64`'s definition multiplies by `2^s` before reducing, and `omega` loses
   the `% 2^64` of a product the size of `2^95`, while on bit indices a rotation
   is a cyclic shift and composing two is adding them (`testBit_rotl64`,
@@ -245,7 +246,8 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `keccak_rnd.rs:819` gives for dropping the sends, and soundness now runs
   through it rather than citing it.
   **Both directions are proven.** Soundness: a row meeting the 141 constraints
-  with its 1,011 pulls answered sends, when active, one round of Keccak-f[1600].
+  with its 1,010 pulls answered takes, when active, the state it pushes to the
+  state it pulls by one round of Keccak-f[1600].
   Completeness: an honest row meets the constraints and every pull it makes is
   legal. The Keccak arithmetic is written once, in `rowSpec_of_honest`:
   soundness derives `Honest` from the lookups and applies it, completeness
@@ -332,7 +334,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `signatures.toml` declares it twice, once with an eight-word output and once
   without, as it also does for `MEM_WORD_MSG`, the only two repeated tags among
   its 42 entries — because a write states what it stores and a read has to be
-  told what was there. In logUp a 16-tuple and a 24-tuple never cancel, so the
+  told what was there. The two never cancel against each other in logUp, not
+  because of their lengths (the fingerprint has no length term) but because
+  element 8 is a constant that differs: `1` on a read, `0` on a write. So the
   two live on one `BusId` as independent balances, and the model carries two
   channels: the read is named `MEMW_READ` and the write `MEMW`, because an
   ensemble holds one channel per name, and `lean_diff` maps both to
@@ -479,7 +483,13 @@ that they are the same polynomials and the same bus interactions is mechanical:
    `export/bitwise.json`: the size of the BITWISE table and of every static
    lookup channel, and a sample of the table (every `z` with edge bytes, which
    includes the last row, and 256 pseudo-random rows) with the precomputed
-   columns of each row and the message every channel serves there.
+   columns of each row and the message every channel serves there, and
+   `export/local_bytes.json`, the same for the LOCAL_BYTES table. Last, it
+   writes `export/keccak_rc.json` (the whole KECCAK_RC table),
+   `export/decode.json` (DECODE's packing samples and three of its table
+   entries), `export/register_trace.json` (a register file, its `final_ts` map
+   and REGISTER's trace on them) and `export/bus_ids.json` (the bus ID of every channel the verifier
+   proofs name).
 2. `prover/src/tests/lean_diff.rs` is the prover test that reads them:
    `cargo test -p lambda-vm-prover lean_diff -- --nocapture`.
 
@@ -515,10 +525,14 @@ enforces, on every PR:
   `lt.rs`.
 - BITWISE: same size, all 2^20 rows, 656 sampled rows and 8 channels (10 Rust
   receivers), exact match.
+- LOCAL_BYTES: same size, all 2^16 rows, 281 sampled rows and 2 channels (3 Rust
+  receivers), exact match on the messages. As in BITWISE, the receivers'
+  multiplicities are not compared: only their fingerprints are.
 - KECCAK_RC: no constraints at all, one channel, 32 messages — the whole table,
   padding included, not a sample, since it fits. Each is checked against
   `generate_row`, and every row of `generate_keccak_rc_trace` against the
-  exported one.
+  exported one, and each message against `bus_interactions()` evaluated on that
+  row, which pins the bus, the direction and the multiplicity.
 - BYTEWISE: 0 constraints and 10 interactions, over 26 columns, exact match.
   `lean_diff_bytewise` feeds repeated operations so the rows carry `μ > 1` and
   one of them crosses `MU_MAX` into two rows, which is the only way to exercise
@@ -568,7 +582,8 @@ enforces, on every PR:
   flags off, all on, each flag alone, each byte field at `1`, `0x1F`, `0x7F`,
   `0x80` and `0xFF`, and 64 pseudo-random fillings. It also takes three messages
   out of `DECODE.table` itself and checks them against `bus_interactions()`
-  evaluated on the row the generator writes, which pins the bus, the direction,
+  evaluated on a row laid out by hand in `decode.rs`'s columns, which pins the
+  bus, the direction,
   the multiplicity and the order of the five elements — the first entry's are
   pairwise distinct, so a permuted `Msg` would show. `lean_diff_decode_program`
   checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
