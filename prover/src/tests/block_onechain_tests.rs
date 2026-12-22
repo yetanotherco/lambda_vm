@@ -911,8 +911,9 @@ fn prepared_roots_on_the_host_cost() {
             let stack = || GroupStack {
                 group: 0,
                 tables: tables.clone(),
-                columns: columns.clone(),
+                columns: std::sync::Arc::new(columns.clone()),
                 packed: None,
+                retired: None,
             };
             let mut format = BlockFormat::pinned();
             format.zf.whir_trees = round0;

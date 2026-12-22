@@ -18,29 +18,25 @@
 // Launch: grid = (num_cols, 1, 1), block = (BARY_BLOCK_DIM, 1, 1).
 
 #include "goldilocks.cuh"
-#include "ext3.cuh"
+#include "extension.cuh"
 
 // 256 threads/block. One ext3 accumulator per thread in shmem => 6 KiB.
 #define BARY_BLOCK_DIM 256
 
-__device__ __forceinline__ ext3::Fe3 block_reduce_ext3(ext3::Fe3 my) {
-    __shared__ uint64_t shm_a[BARY_BLOCK_DIM];
-    __shared__ uint64_t shm_b[BARY_BLOCK_DIM];
-    __shared__ uint64_t shm_c[BARY_BLOCK_DIM];
+__device__ __forceinline__ extension::Fe block_reduce_ext3(extension::Fe my) {
+    __shared__ uint64_t sums[EXT_DEGREE * BARY_BLOCK_DIM];
     uint32_t tid = threadIdx.x;
-    shm_a[tid] = my.a;
-    shm_b[tid] = my.b;
-    shm_c[tid] = my.c;
+    extension::store(sums + tid, my, BARY_BLOCK_DIM);
     __syncthreads();
     for (uint32_t s = BARY_BLOCK_DIM / 2; s > 0; s >>= 1) {
         if (tid < s) {
-            shm_a[tid] = goldilocks::add(shm_a[tid], shm_a[tid + s]);
-            shm_b[tid] = goldilocks::add(shm_b[tid], shm_b[tid + s]);
-            shm_c[tid] = goldilocks::add(shm_c[tid], shm_c[tid + s]);
+            auto lo = extension::load(sums + tid, BARY_BLOCK_DIM);
+            auto hi = extension::load(sums + tid + s, BARY_BLOCK_DIM);
+            extension::store(sums + tid, extension::add(lo, hi), BARY_BLOCK_DIM);
         }
         __syncthreads();
     }
-    return ext3::make(shm_a[0], shm_b[0], shm_c[0]);
+    return extension::load(sums, BARY_BLOCK_DIM);
 }
 
 /// Base-column variant: M base-field columns, each `col_stride` u64 apart.
@@ -57,24 +53,19 @@ extern "C" __global__ void barycentric_base_batched(
     uint64_t col = blockIdx.x;
     const uint64_t *col_data = columns + col * col_stride;
 
-    ext3::Fe3 acc = ext3::zero();
+    extension::Fe acc = extension::zero();
     for (uint64_t i = threadIdx.x; i < n; i += BARY_BLOCK_DIM) {
         uint64_t eval  = col_data[i];
         uint64_t point = coset_points[i];
         uint64_t pe    = goldilocks::mul(point, eval);   // F * F -> F
-        ext3::Fe3 inv_d = ext3::make(
-            inv_denoms[i * 3 + 0],
-            inv_denoms[i * 3 + 1],
-            inv_denoms[i * 3 + 2]);
-        ext3::Fe3 term = ext3::mul_base(inv_d, pe);      // E * F -> E
-        acc = ext3::add(acc, term);
+        extension::Fe inv_d = extension::load(inv_denoms + i * EXT_DEGREE);
+        extension::Fe term = extension::mul_base(inv_d, pe);      // E * F -> E
+        acc = extension::add(acc, term);
     }
 
-    ext3::Fe3 sum = block_reduce_ext3(acc);
+    extension::Fe sum = block_reduce_ext3(acc);
     if (threadIdx.x == 0) {
-        out_ext3_int[col * 3 + 0] = sum.a;
-        out_ext3_int[col * 3 + 1] = sum.b;
-        out_ext3_int[col * 3 + 2] = sum.c;
+        extension::store(out_ext3_int + col * EXT_DEGREE, sum);
     }
 }
 
@@ -95,29 +86,24 @@ extern "C" __global__ void barycentric_base_batched_strided(
     uint64_t col = blockIdx.x;
     const uint64_t *col_data = columns + col * col_stride;
 
-    ext3::Fe3 acc = ext3::zero();
+    extension::Fe acc = extension::zero();
     for (uint64_t i = threadIdx.x; i < n; i += BARY_BLOCK_DIM) {
         uint64_t eval  = col_data[i * row_stride];
         uint64_t point = coset_points[i];
         uint64_t pe    = goldilocks::mul(point, eval);
-        ext3::Fe3 inv_d = ext3::make(
-            inv_denoms[i * 3 + 0],
-            inv_denoms[i * 3 + 1],
-            inv_denoms[i * 3 + 2]);
-        ext3::Fe3 term = ext3::mul_base(inv_d, pe);
-        acc = ext3::add(acc, term);
+        extension::Fe inv_d = extension::load(inv_denoms + i * EXT_DEGREE);
+        extension::Fe term = extension::mul_base(inv_d, pe);
+        acc = extension::add(acc, term);
     }
 
-    ext3::Fe3 sum = block_reduce_ext3(acc);
+    extension::Fe sum = block_reduce_ext3(acc);
     if (threadIdx.x == 0) {
-        out_ext3_int[col * 3 + 0] = sum.a;
-        out_ext3_int[col * 3 + 1] = sum.b;
-        out_ext3_int[col * 3 + 2] = sum.c;
+        extension::store(out_ext3_int + col * EXT_DEGREE, sum);
     }
 }
 
 /// Ext3-column variant: M ext3 columns stored as 3M base slabs. Column `c`
-/// lives at `columns[(c*3+k)*col_stride + i]` for component `k` in 0..3.
+/// lives at `columns[(c*EXT_DEGREE+k)*col_stride + i]` for component `k` in 0..3.
 extern "C" __global__ void barycentric_ext3_batched(
     const uint64_t *columns,
     uint64_t col_stride,
@@ -127,30 +113,23 @@ extern "C" __global__ void barycentric_ext3_batched(
     uint64_t *out_ext3_int
 ) {
     uint64_t col = blockIdx.x;
-    const uint64_t *slab_a = columns + (col * 3 + 0) * col_stride;
-    const uint64_t *slab_b = columns + (col * 3 + 1) * col_stride;
-    const uint64_t *slab_c = columns + (col * 3 + 2) * col_stride;
+    const uint64_t *slabs = columns + col * EXT_DEGREE * col_stride;
 
-    ext3::Fe3 acc = ext3::zero();
+    extension::Fe acc = extension::zero();
     for (uint64_t i = threadIdx.x; i < n; i += BARY_BLOCK_DIM) {
-        ext3::Fe3 eval = ext3::make(slab_a[i], slab_b[i], slab_c[i]);
+        extension::Fe eval = extension::load(slabs + i, col_stride);
         uint64_t point = coset_points[i];
         // F * E -> E. Point times eval, componentwise on the 3 base components.
-        ext3::Fe3 pe = ext3::mul_base(eval, point);
+        extension::Fe pe = extension::mul_base(eval, point);
         // E * E -> E
-        ext3::Fe3 inv_d = ext3::make(
-            inv_denoms[i * 3 + 0],
-            inv_denoms[i * 3 + 1],
-            inv_denoms[i * 3 + 2]);
-        ext3::Fe3 term = ext3::mul(pe, inv_d);
-        acc = ext3::add(acc, term);
+        extension::Fe inv_d = extension::load(inv_denoms + i * EXT_DEGREE);
+        extension::Fe term = extension::mul(pe, inv_d);
+        acc = extension::add(acc, term);
     }
 
-    ext3::Fe3 sum = block_reduce_ext3(acc);
+    extension::Fe sum = block_reduce_ext3(acc);
     if (threadIdx.x == 0) {
-        out_ext3_int[col * 3 + 0] = sum.a;
-        out_ext3_int[col * 3 + 1] = sum.b;
-        out_ext3_int[col * 3 + 2] = sum.c;
+        extension::store(out_ext3_int + col * EXT_DEGREE, sum);
     }
 }
 
@@ -165,29 +144,22 @@ extern "C" __global__ void barycentric_ext3_batched_strided(
     uint64_t *out_ext3_int
 ) {
     uint64_t col = blockIdx.x;
-    const uint64_t *slab_a = columns + (col * 3 + 0) * col_stride;
-    const uint64_t *slab_b = columns + (col * 3 + 1) * col_stride;
-    const uint64_t *slab_c = columns + (col * 3 + 2) * col_stride;
+    const uint64_t *slabs = columns + col * EXT_DEGREE * col_stride;
 
-    ext3::Fe3 acc = ext3::zero();
+    extension::Fe acc = extension::zero();
     for (uint64_t i = threadIdx.x; i < n; i += BARY_BLOCK_DIM) {
         uint64_t lde_i = i * row_stride;
-        ext3::Fe3 eval = ext3::make(slab_a[lde_i], slab_b[lde_i], slab_c[lde_i]);
+        extension::Fe eval = extension::load(slabs + lde_i, col_stride);
         uint64_t point = coset_points[i];
-        ext3::Fe3 pe = ext3::mul_base(eval, point);
-        ext3::Fe3 inv_d = ext3::make(
-            inv_denoms[i * 3 + 0],
-            inv_denoms[i * 3 + 1],
-            inv_denoms[i * 3 + 2]);
-        ext3::Fe3 term = ext3::mul(pe, inv_d);
-        acc = ext3::add(acc, term);
+        extension::Fe pe = extension::mul_base(eval, point);
+        extension::Fe inv_d = extension::load(inv_denoms + i * EXT_DEGREE);
+        extension::Fe term = extension::mul(pe, inv_d);
+        acc = extension::add(acc, term);
     }
 
-    ext3::Fe3 sum = block_reduce_ext3(acc);
+    extension::Fe sum = block_reduce_ext3(acc);
     if (threadIdx.x == 0) {
-        out_ext3_int[col * 3 + 0] = sum.a;
-        out_ext3_int[col * 3 + 1] = sum.b;
-        out_ext3_int[col * 3 + 2] = sum.c;
+        extension::store(out_ext3_int + col * EXT_DEGREE, sum);
     }
 }
 
@@ -225,27 +197,25 @@ extern "C" __global__ void barycentric_base_strided_multi(
     uint64_t start = chunk * chunk_len;
     uint64_t end = start + chunk_len < n ? start + chunk_len : n;
 
-    ext3::Fe3 acc[BARY_MAX_K];
-    for (uint32_t k = 0; k < k_points; ++k) acc[k] = ext3::zero();
+    extension::Fe acc[BARY_MAX_K];
+    for (uint32_t k = 0; k < k_points; ++k) acc[k] = extension::zero();
 
     for (uint64_t i = start + threadIdx.x; i < end; i += BARY_BLOCK_DIM) {
         uint64_t eval  = col_data[i * row_stride];
         uint64_t point = coset_points[i];
         uint64_t pe    = goldilocks::mul(point, eval);
         for (uint32_t k = 0; k < k_points; ++k) {
-            const uint64_t *inv = inv_denoms + (uint64_t)k * 3 * n + i * 3;
-            ext3::Fe3 inv_d = ext3::make(inv[0], inv[1], inv[2]);
-            acc[k] = ext3::add(acc[k], ext3::mul_base(inv_d, pe));
+            const uint64_t *inv = inv_denoms + (uint64_t)k * EXT_DEGREE * n + i * EXT_DEGREE;
+            extension::Fe inv_d = extension::load(inv);
+            acc[k] = extension::add(acc[k], extension::mul_base(inv_d, pe));
         }
     }
 
     for (uint32_t k = 0; k < k_points; ++k) {
-        ext3::Fe3 sum = block_reduce_ext3(acc[k]);
+        extension::Fe sum = block_reduce_ext3(acc[k]);
         if (threadIdx.x == 0) {
-            uint64_t o = ((k * gridDim.x + col) * num_chunks + chunk) * 3;
-            partials[o + 0] = sum.a;
-            partials[o + 1] = sum.b;
-            partials[o + 2] = sum.c;
+            uint64_t o = ((k * gridDim.x + col) * num_chunks + chunk) * EXT_DEGREE;
+            extension::store(partials + o, sum);
         }
         // block_reduce_ext3 reuses its shared buffers: every thread must be
         // done reading round k's result before round k+1 overwrites them.
@@ -266,35 +236,31 @@ extern "C" __global__ void barycentric_ext3_strided_multi(
 ) {
     uint64_t col = blockIdx.x;
     uint64_t chunk = blockIdx.y;
-    const uint64_t *slab_a = columns + (col * 3 + 0) * col_stride;
-    const uint64_t *slab_b = columns + (col * 3 + 1) * col_stride;
-    const uint64_t *slab_c = columns + (col * 3 + 2) * col_stride;
+    const uint64_t *slabs = columns + col * EXT_DEGREE * col_stride;
     uint64_t chunk_len = (n + num_chunks - 1) / num_chunks;
     uint64_t start = chunk * chunk_len;
     uint64_t end = start + chunk_len < n ? start + chunk_len : n;
 
-    ext3::Fe3 acc[BARY_MAX_K];
-    for (uint32_t k = 0; k < k_points; ++k) acc[k] = ext3::zero();
+    extension::Fe acc[BARY_MAX_K];
+    for (uint32_t k = 0; k < k_points; ++k) acc[k] = extension::zero();
 
     for (uint64_t i = start + threadIdx.x; i < end; i += BARY_BLOCK_DIM) {
         uint64_t lde_i = i * row_stride;
-        ext3::Fe3 eval = ext3::make(slab_a[lde_i], slab_b[lde_i], slab_c[lde_i]);
+        extension::Fe eval = extension::load(slabs + lde_i, col_stride);
         uint64_t point = coset_points[i];
-        ext3::Fe3 pe = ext3::mul_base(eval, point);
+        extension::Fe pe = extension::mul_base(eval, point);
         for (uint32_t k = 0; k < k_points; ++k) {
-            const uint64_t *inv = inv_denoms + (uint64_t)k * 3 * n + i * 3;
-            ext3::Fe3 inv_d = ext3::make(inv[0], inv[1], inv[2]);
-            acc[k] = ext3::add(acc[k], ext3::mul(pe, inv_d));
+            const uint64_t *inv = inv_denoms + (uint64_t)k * EXT_DEGREE * n + i * EXT_DEGREE;
+            extension::Fe inv_d = extension::load(inv);
+            acc[k] = extension::add(acc[k], extension::mul(pe, inv_d));
         }
     }
 
     for (uint32_t k = 0; k < k_points; ++k) {
-        ext3::Fe3 sum = block_reduce_ext3(acc[k]);
+        extension::Fe sum = block_reduce_ext3(acc[k]);
         if (threadIdx.x == 0) {
-            uint64_t o = ((k * gridDim.x + col) * num_chunks + chunk) * 3;
-            partials[o + 0] = sum.a;
-            partials[o + 1] = sum.b;
-            partials[o + 2] = sum.c;
+            uint64_t o = ((k * gridDim.x + col) * num_chunks + chunk) * EXT_DEGREE;
+            extension::store(partials + o, sum);
         }
         __syncthreads();
     }
@@ -312,14 +278,12 @@ extern "C" __global__ void barycentric_combine_partials(
 ) {
     uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
-    const uint64_t *row = partials + idx * num_chunks * 3;
-    ext3::Fe3 acc = ext3::zero();
+    const uint64_t *row = partials + idx * num_chunks * EXT_DEGREE;
+    extension::Fe acc = extension::zero();
     for (uint64_t c = 0; c < num_chunks; ++c) {
-        acc = ext3::add(acc, ext3::make(row[c * 3 + 0], row[c * 3 + 1], row[c * 3 + 2]));
+        acc = extension::add(acc, extension::load(row + c * EXT_DEGREE));
     }
-    out_ext3_int[idx * 3 + 0] = acc.a;
-    out_ext3_int[idx * 3 + 1] = acc.b;
-    out_ext3_int[idx * 3 + 2] = acc.c;
+    extension::store(out_ext3_int + idx * EXT_DEGREE, acc);
 }
 
 // Gather full rows from a device-resident base-field LDE (`buf[col*col_stride +
@@ -343,8 +307,8 @@ extern "C" __global__ void gather_rows_base(
     }
 }
 
-// Ext3 variant: M ext3 columns as 3M base slabs, `columns[(col*3+k)*col_stride +
-// row]`. Output interleaved ext3: `out[(q*num_cols + col)*3 + k]`.
+// Ext3 variant: M ext3 columns as 3M base slabs, `columns[(col*EXT_DEGREE+k)*col_stride +
+// row]`. Output interleaved ext3: `out[(q*num_cols + col)*EXT_DEGREE + k]`.
 extern "C" __global__ void gather_rows_ext3(
     const uint64_t *__restrict__ columns,
     uint64_t col_stride,
@@ -357,9 +321,8 @@ extern "C" __global__ void gather_rows_ext3(
     if (q >= num_rows) return;
     uint64_t row = rows[q];
     for (uint64_t col = threadIdx.x; col < num_cols; col += blockDim.x) {
-        uint64_t o = (q * num_cols + col) * 3;
-        out[o + 0] = columns[(col * 3 + 0) * col_stride + row];
-        out[o + 1] = columns[(col * 3 + 1) * col_stride + row];
-        out[o + 2] = columns[(col * 3 + 2) * col_stride + row];
+        uint64_t o = (q * num_cols + col) * EXT_DEGREE;
+        extension::store(out + o, extension::load(
+            columns + col * EXT_DEGREE * col_stride + row, col_stride));
     }
 }

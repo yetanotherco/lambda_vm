@@ -27,7 +27,7 @@ fn point(n: usize, seed: u64) -> Vec<EE> {
     (0..n as u64)
         .map(|i| {
             let x = i.wrapping_add(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            EE::new([
+            crate::tables::types::fee3([
                 FieldElement::from(x >> 7),
                 FieldElement::from(x >> 11),
                 FieldElement::from(x >> 3),

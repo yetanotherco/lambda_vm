@@ -37,6 +37,8 @@ uint64_t shared[3 * 1024];
 
 #include "sumcheck.cu"
 
+using ext3::Fe3;
+
 namespace {
 
 int failures = 0;

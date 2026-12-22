@@ -141,10 +141,13 @@ pub struct LfmColumnGroups {
     /// `LEAN_CAP_READ`'s instruction group: one row an [`Instr::CapRead`]
     /// ([`layout::cap_read`]), on the same terms as [`Self::b3l`].
     pub cap_read: ColumnGroup,
+    /// `B2L_HEAD`'s instruction group: one row an [`Instr::B2l`]
+    /// ([`super::blake2b_lean::head`]), on the same terms as [`Self::b3l`].
+    pub b2l: ColumnGroup,
 }
 
 /// The chips with an instruction group, in [`LfmColumnGroups`]' order.
-pub(crate) const NUM_CHIPS: usize = 12;
+pub(crate) const NUM_CHIPS: usize = 13;
 
 /// Each chip's index in [`LfmColumnGroups`]' order ([`LfmColumnGroups::as_array`]).
 pub(crate) mod chip {
@@ -160,6 +163,7 @@ pub(crate) mod chip {
     pub(crate) const MUX: usize = 9;
     pub(crate) const CAP: usize = 10;
     pub(crate) const CAP_READ: usize = 11;
+    pub(crate) const B2L: usize = 12;
 }
 
 impl LfmColumnGroups {
@@ -179,6 +183,7 @@ impl LfmColumnGroups {
             mux,
             cap,
             cap_read,
+            b2l,
         ] = groups;
         Self {
             const_,
@@ -193,6 +198,7 @@ impl LfmColumnGroups {
             mux,
             cap,
             cap_read,
+            b2l,
         }
     }
 
@@ -213,9 +219,10 @@ impl LfmColumnGroups {
             mux,
             cap,
             cap_read,
+            b2l,
         } = self;
         [
-            const_, balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read,
+            const_, balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read, b2l,
         ]
     }
 
@@ -234,6 +241,7 @@ impl LfmColumnGroups {
             &self.mux,
             &self.cap,
             &self.cap_read,
+            &self.b2l,
         ]
     }
 }
@@ -252,9 +260,41 @@ pub(crate) fn chip_rows_of(instr: &Instr) -> (usize, usize) {
         Instr::Hint { .. } => (chip::HINT, 1),
         Instr::Public { .. } => (chip::PUBLIC, 1),
         Instr::B3l(_) => (chip::B3L, 1),
+        Instr::B2l(_) => (chip::B2L, 1),
         Instr::Mux { .. } => (chip::MUX, 1),
         Instr::CapTable(t) => (chip::CAP, t.nodes.len()),
         Instr::CapRead { .. } => (chip::CAP_READ, 1),
+    }
+}
+
+/// Design B: a paged program's page order (`order[chip][row]` = the emission row placed at `row`,
+/// a permutation of the chip's real rows) and, when the executor writes each record straight to
+/// its paged row, its inverse. Owned by the program it pages and captured with it for a whole
+/// execution: no other compile, prove or verify in the process can change it.
+#[derive(Debug)]
+pub(crate) struct PageOrder {
+    pub(crate) order: Vec<Vec<u32>>,
+    pub(crate) inv: Option<Vec<Vec<u32>>>,
+}
+
+impl PageOrder {
+    /// Every chip's order covers exactly its real rows (and so does its inverse): the executor
+    /// writes records at `inv[chip][row]` into slots reserved for the chip's real rows.
+    pub(crate) fn assert_covers(&self, groups: &LfmColumnGroups) {
+        for (c, g) in groups.as_array().iter().enumerate() {
+            assert_eq!(
+                self.order[c].len(),
+                g.real_rows,
+                "the page order of chip {c}"
+            );
+            if let Some(inv) = &self.inv {
+                assert_eq!(
+                    inv[c].len(),
+                    g.real_rows,
+                    "the inverse page order of chip {c}"
+                );
+            }
+        }
     }
 }
 
@@ -270,12 +310,24 @@ pub struct LfmProgram {
     /// The cluster's version 2 and mapless range reference use the original
     /// greedy cuts for lean tables. The entry point fixes this policy.
     pub(crate) greedy_lean_tail: bool,
+    /// The lean tables' tail log when not the format's ([`super::b3l_tables::TAIL_LOG`]): route
+    /// 2's level 1 ([`super::levels::level_lean_tail`]). The program's maker fixes it, on both
+    /// sides; a proof never carries it.
+    pub(crate) lean_tail: Option<u32>,
+    /// Design B: the page order its rows were placed by, if it is paged ([`PageOrder`]).
+    pub(crate) page: Option<std::sync::Arc<PageOrder>>,
 }
 
 impl LfmProgram {
     #[cfg(feature = "parallel")]
     pub(crate) fn with_greedy_lean_tail(mut self, greedy: bool) -> Self {
         self.greedy_lean_tail = greedy;
+        self
+    }
+
+    /// The program's lean tail log ([`Self::lean_tail`]).
+    pub(crate) fn with_lean_tail(mut self, tail: Option<u32>) -> Self {
+        self.lean_tail = tail;
         self
     }
 
@@ -366,6 +418,19 @@ pub(crate) fn backfill(instr: &mut Instr, take_mult: &mut impl FnMut(Addr) -> u6
                 }
             }
         }
+        Instr::B2l(k) => {
+            for i in 0..4 {
+                k.mults[i] = take_mult(k.outs[i]);
+            }
+            if let Some((a, m)) = &mut k.tail {
+                *m = take_mult(*a);
+            }
+            if let Some(rev) = &mut k.rev {
+                for i in 0..2 {
+                    rev.mults[i] = take_mult(rev.outs[i]);
+                }
+            }
+        }
         Instr::Public { .. } => {}
     }
 }
@@ -420,11 +485,221 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
 
     LfmProgram {
         greedy_lean_tail: false,
+        lean_tail: None,
+        page: None,
         instrs,
         num_addrs,
         arena_schema,
         public_len,
         groups,
+    }
+}
+
+/// A level-1 walk's census marks: (instruction position, scope label, enter).
+pub(crate) type CensusMarks = Vec<(usize, &'static str, bool)>;
+
+#[cfg(feature = "parallel")]
+std::thread_local! {
+    /// PoC (design B piece 5): the census marks the next parallel compile on this thread pages
+    /// its rows by (the page order derived from them).
+    static PAGED_JOIN: std::cell::RefCell<Option<CensusMarks>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Layout v3's cuts, made beside the emission ([`super::designb_host::with_v3_cuts`]).
+#[cfg(feature = "parallel")]
+type CutsRx = std::sync::mpsc::Receiver<Result<paging::V3Cuts, String>>;
+
+#[cfg(feature = "parallel")]
+std::thread_local! {
+    /// Layout v3: where the next parallel compile on this thread receives the cuts it pages level 1
+    /// by (beside the census marks; [`super::designb_host::V3Cuts`]).
+    static PAGED_CUTS: std::cell::RefCell<Option<CutsRx>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Layout v3: the next [`compile_parallel_beside`] on this thread pages level 1 by the cuts `rx`
+/// delivers (none: `None`, its old cuts dropped).
+#[cfg(all(feature = "parallel", feature = "designb-v3"))]
+pub(crate) fn set_paged_cuts(rx: Option<CutsRx>) {
+    PAGED_CUTS.with(|p| *p.borrow_mut() = rx);
+}
+
+std::thread_local! {
+    static SPLIT_NOTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// PoC: the next [`compile_parallel_beside`] on this thread prints its split (level 1's).
+pub(crate) fn note_split() {
+    SPLIT_NOTE.with(|n| n.set(true));
+}
+
+/// PoC: the next [`compile_parallel_beside`] on this thread pages level 1: the page order derived
+/// from these census marks beside its row pass, and its join in that order.
+pub(crate) fn set_paged_marks(marks: Vec<(usize, &'static str, bool)>) {
+    #[cfg(feature = "parallel")]
+    PAGED_JOIN.with(|p| *p.borrow_mut() = Some(marks));
+    #[cfg(not(feature = "parallel"))]
+    let _ = marks;
+}
+
+/// Level 1's paging (design B): the host's schedule, under every build that pages. A BLAKE2b-320
+/// build pages nothing (no leaf hands its census marks on), so its stand-in derives no order.
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+pub(super) use super::designb_host as paging;
+#[cfg(all(feature = "parallel", feature = "blake2b-320"))]
+pub(super) mod paging {
+    use super::{Instr, NUM_CHIPS};
+    pub(super) type V3Cuts = ();
+    /// Who pages a program: nobody here.
+    pub(in crate::lfm) enum PagedBy {
+        Prover,
+        Verifier,
+    }
+    pub(in crate::lfm) fn with_v3_cuts<R>(
+        _: &super::super::whir_block::WhirBlockPlan,
+        _: PagedBy,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        f()
+    }
+    type Marks = [(usize, &'static str, bool)];
+    pub(super) fn order_fast_full(
+        _: &[Instr],
+        _: &Marks,
+        _: u64,
+        _: Option<V3Cuts>,
+    ) -> Result<(Vec<Vec<u32>>, Vec<(usize, usize)>, Vec<[u32; NUM_CHIPS]>), String> {
+        Err("level-1 paging is off under blake2b-320".into())
+    }
+    pub(super) fn order_fast(
+        _: &[Instr],
+        _: &Marks,
+        _: u64,
+        _: Option<V3Cuts>,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        Err("level-1 paging is off under blake2b-320".into())
+    }
+    pub(super) fn inverse(_: &[Vec<u32>]) -> Vec<Vec<u32>> {
+        unreachable!("no page order under blake2b-320")
+    }
+}
+
+/// Lever (a): the rows emitted over slices of whole leaves, each row written straight to its
+/// page position (`inv[c][emission row]`): no join. `seg_rows` = each leaf's rows per chip.
+#[cfg(feature = "parallel")]
+fn rows_paged(
+    instrs: &[Instr],
+    order: &[Vec<u32>],
+    leaves: &[(usize, usize)],
+    seg_rows: &[[u32; NUM_CHIPS]],
+    inv: &[Vec<u32>],
+) -> Vec<ColumnGroup> {
+    use rayon::prelude::*;
+    const SLICE: usize = 1 << 16;
+    let mut cuts: Vec<(usize, usize, [u32; NUM_CHIPS])> = Vec::new();
+    let mut at = [0u32; NUM_CHIPS];
+    let (mut lo, mut start, mut n) = (0usize, at, 0usize);
+    for (i, (&(a, b), r)) in leaves.iter().zip(seg_rows).enumerate() {
+        n += b - a;
+        for c in 0..NUM_CHIPS {
+            at[c] += r[c];
+        }
+        if n >= SLICE || i + 1 == leaves.len() {
+            cuts.push((lo, i + 1, start));
+            (lo, start, n) = (i + 1, at, 0);
+        }
+    }
+    for c in 0..NUM_CHIPS {
+        assert_eq!(
+            at[c] as usize,
+            order[c].len(),
+            "leaf rows of chip {c} vs the order"
+        );
+    }
+    let widths: Vec<usize> = emit_rows(&[], 0, 0)
+        .into_array()
+        .iter()
+        .map(|g| g.width)
+        .collect();
+    let mut outs: Vec<Vec<FE>> = (0..NUM_CHIPS)
+        .map(|c| vec![FE::zero(); padded_rows(order[c].len()) * widths[c]])
+        .collect();
+    let ptrs: Vec<usize> = outs.iter_mut().map(|o| o.as_mut_ptr() as usize).collect();
+    cuts.par_iter().for_each(|&(l0, l1, st)| {
+        let (i0, i1) = (leaves[l0].0, leaves[l1 - 1].1);
+        let g = emit_rows(
+            &instrs[i0..i1],
+            st[chip::B3L] as usize,
+            st[chip::B2L] as usize,
+        )
+        .into_array();
+        for c in 0..NUM_CHIPS {
+            let (w, r) = (widths[c], g[c].real_rows);
+            let want: u32 = seg_rows[l0..l1].iter().map(|x| x[c]).sum();
+            assert_eq!(r, want as usize, "slice rows of chip {c}");
+            if w == 0 {
+                continue;
+            }
+            let base = st[c] as usize;
+            let out = ptrs[c] as *mut FE;
+            let src = g[c].data.as_ptr();
+            for k in 0..r {
+                let dst = inv[c][base + k] as usize;
+                // SAFETY: `inv[c]` is a permutation of the chip's real rows, so each slice writes
+                // its own rows of `outs[c]`, inside its real part.
+                unsafe { std::ptr::copy_nonoverlapping(src.add(k * w), out.add(dst * w), w) };
+            }
+        }
+    });
+    outs.into_iter()
+        .zip(order)
+        .zip(widths)
+        .map(|((data, o), width)| ColumnGroup {
+            width,
+            real_rows: o.len(),
+            padded_rows: padded_rows(o.len()),
+            data,
+        })
+        .collect()
+}
+
+#[cfg(feature = "parallel")]
+/// [`join_slices`] with the real rows placed by `order` (row `i` takes emission row `order[i]`):
+/// the same one copy of each cell, read through the order.
+fn join_slices_paged(slices: Vec<ColumnGroupBuilder>, order: &[u32]) -> ColumnGroup {
+    use rayon::prelude::*;
+    let width = slices[0].width;
+    let real_rows: usize = slices.iter().map(|b| b.real_rows).sum();
+    if width == 0 || order.len() != real_rows {
+        return join_slices(slices);
+    }
+    let padded = padded_rows(real_rows);
+    // Row ends of the slices: one lookup a row, then the row copied whole.
+    let ends: Vec<usize> = slices
+        .iter()
+        .scan(0usize, |at, b| {
+            *at += b.real_rows;
+            Some(*at)
+        })
+        .collect();
+    let mut data = vec![FE::zero(); padded * width];
+    data[..real_rows * width]
+        .par_chunks_mut(width * 256)
+        .enumerate()
+        .for_each(|(chunk, out)| {
+            for (j, row) in out.chunks_exact_mut(width).enumerate() {
+                let src = order[chunk * 256 + j] as usize;
+                let k = ends.partition_point(|&end| end <= src);
+                let b = &slices[k];
+                let local = src + b.real_rows - ends[k];
+                row.copy_from_slice(&b.data[local * width..(local + 1) * width]);
+            }
+        });
+    ColumnGroup {
+        width,
+        real_rows,
+        padded_rows: padded,
+        data,
     }
 }
 
@@ -485,6 +760,18 @@ pub fn take_compile_split() -> Option<[f64; 3]> {
 /// [`compile_parallel`] at `slice` instructions a slice.
 #[cfg(feature = "parallel")]
 pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) -> LfmProgram {
+    compile_parallel_beside(source, slice, None::<fn(&[Instr], u64)>).0
+}
+
+/// [`compile_parallel`] with `beside` run on a thread of its own over the instructions and the
+/// address count once the first pass has written the multiplicities (the last write to the
+/// instructions), beside the rows and the join: the same program, and what `beside` returned.
+#[cfg(feature = "parallel")]
+pub(crate) fn compile_parallel_beside<T: Send>(
+    source: LfmProgramSource,
+    slice: usize,
+    beside: Option<impl FnOnce(&[Instr], u64) -> T + Send>,
+) -> (LfmProgram, Option<T>) {
     use rayon::prelude::*;
     let t = std::time::Instant::now();
     let LfmProgramSource {
@@ -504,50 +791,206 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
     });
     drop(read_counts);
     let multiplicities = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
-    // Pass 2: each slice's rows from where its ordinal-bound group starts.
-    let counts: Vec<usize> = instrs
-        .par_chunks(slice)
-        .map(|c| c.iter().filter(|i| matches!(i, Instr::B3l(_))).count())
-        .collect();
-    let mut at = 0usize;
-    let starts: Vec<usize> = counts
-        .iter()
-        .map(|&b| {
-            let start = at;
-            at += b;
-            start
-        })
-        .collect();
-    let mut parts: Vec<[ColumnGroupBuilder; NUM_CHIPS]> = instrs
-        .par_chunks(slice)
-        .zip(starts.par_iter())
-        .map(|(c, &b)| emit_rows(c, b).into_array())
-        .collect();
-    if parts.is_empty() {
-        parts.push(emit_rows(&[], 0).into_array());
-    }
-    let rows = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
-    // Chip by chip, the slices' rows in order, padded: each cell copied once,
-    // in parallel, into the group's one buffer.
-    let mut by_chip: Vec<Vec<ColumnGroupBuilder>> = (0..NUM_CHIPS).map(|_| Vec::new()).collect();
-    for part in parts {
-        for (chip, builder) in part.into_iter().enumerate() {
-            by_chip[chip].push(builder);
+    let paged_marks = PAGED_JOIN.with(|p| p.borrow_mut().take());
+    let paged_cuts = PAGED_CUTS.with(|p| p.borrow_mut().take());
+    let note = SPLIT_NOTE.with(|n| n.replace(false));
+    let (groups, beside, page) = std::thread::scope(|scope| {
+        let instrs = &instrs;
+        let beside = beside.map(|f| scope.spawn(move || f(instrs, num_addrs)));
+        // Lever (a): the schedule first, then the rows written straight to their page positions.
+        let (paged_marks, pre) = match paged_marks {
+            Some(marks) => {
+                let t = std::time::Instant::now();
+                // Layout v3: the cuts made beside the emission (waited for here). A page order made
+                // without them is not the one the verifier derives: refused, no file written.
+                let v3 = paged_cuts.is_some();
+                let cuts = paged_cuts.map(|rx| match rx.recv() {
+                    Ok(Ok(cuts)) => cuts,
+                    Ok(Err(e)) => {
+                        panic!("layout v3 (the closed program of a one-card file): no cuts ({e}): refused")
+                    }
+                    Err(_) => {
+                        panic!(
+                            "layout v3 (the closed program of a one-card file): the cut thread stopped: refused"
+                        )
+                    }
+                });
+                match paging::order_fast_full(instrs, &marks, num_addrs, cuts) {
+                    Ok(made) => {
+                        eprintln!(
+                            "PAGED L1: schedule + order {:.3}s before the row pass",
+                            t.elapsed().as_secs_f64()
+                        );
+                        (None, Some(made))
+                    }
+                    Err(e) if v3 => {
+                        panic!(
+                            "layout v3 (the closed program of a one-card file): no page order ({e}): refused"
+                        )
+                    }
+                    Err(e) => {
+                        eprintln!("PAGED L1: no order ({e}): emission order kept");
+                        (None, None)
+                    }
+                }
+            }
+            other => (other, None),
+        };
+        if let Some((order, leaves, seg_rows)) = pre {
+            let t = std::time::Instant::now();
+            // Checked: every chip's order is a permutation (the scatter below and the
+            // executor's record writes rely on it).
+            let inv = paging::inverse(&order);
+            let inv_secs = t.elapsed().as_secs_f64();
+            let joined = rows_paged(instrs, &order, &leaves, &seg_rows, &inv);
+            let rows = t.elapsed().as_secs_f64();
+            std::thread::spawn(move || drop((leaves, seg_rows)));
+            let page = PageOrder {
+                order,
+                inv: Some(inv),
+            };
+            let groups = GroupBuilders::groups_from(joined);
+            if note {
+                eprintln!(
+                    "PAGED L1 SPLIT: pass1 {multiplicities:.3}s inverse {inv_secs:.3}s rows straight to pages {rows:.3}s (lever a)"
+                );
+            }
+            LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, 0.0])));
+            let t_b = std::time::Instant::now();
+            let beside = beside.map(|h| {
+                h.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            });
+            if note {
+                eprintln!(
+                    "PAGED L1 SPLIT: beside waited {:.3}s after the rows",
+                    t_b.elapsed().as_secs_f64()
+                );
+            }
+            return (groups, beside, Some(page));
         }
+        let order_job = paged_marks.map(|marks| {
+            scope.spawn(move || {
+                let t = std::time::Instant::now();
+                let order = paging::order_fast(instrs, &marks, num_addrs, None);
+                (order, t.elapsed().as_secs_f64())
+            })
+        });
+        let t = std::time::Instant::now();
+        // Pass 2: each slice's rows from where its ordinal-bound group starts.
+        let counts: Vec<(usize, usize)> = instrs
+            .par_chunks(slice)
+            .map(|c| {
+                let b3 = c.iter().filter(|i| matches!(i, Instr::B3l(_))).count();
+                let b2 = c.iter().filter(|i| matches!(i, Instr::B2l(_))).count();
+                (b3, b2)
+            })
+            .collect();
+        let mut at = (0usize, 0usize);
+        let starts: Vec<(usize, usize)> = counts
+            .iter()
+            .map(|&(b3, b2)| {
+                let start = at;
+                at.0 += b3;
+                at.1 += b2;
+                start
+            })
+            .collect();
+        let mut parts: Vec<[ColumnGroupBuilder; NUM_CHIPS]> = instrs
+            .par_chunks(slice)
+            .zip(starts.par_iter())
+            .map(|(c, &(b3, b2))| emit_rows(c, b3, b2).into_array())
+            .collect();
+        if parts.is_empty() {
+            parts.push(emit_rows(&[], 0, 0).into_array());
+        }
+        let rows = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        // Chip by chip, the slices' rows in order, padded: each cell copied once,
+        // in parallel, into the group's one buffer.
+        let mut by_chip: Vec<Vec<ColumnGroupBuilder>> =
+            (0..NUM_CHIPS).map(|_| Vec::new()).collect();
+        for part in parts {
+            for (chip, builder) in part.into_iter().enumerate() {
+                by_chip[chip].push(builder);
+            }
+        }
+        let paged = order_job.and_then(|h| {
+            let t = std::time::Instant::now();
+            let (order, secs) = h
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            eprintln!(
+                "PAGED L1: schedule + order {secs:.3}s beside the row pass (waited {:.3}s)",
+                t.elapsed().as_secs_f64()
+            );
+            match order {
+                Ok(order) => Some(order),
+                Err(e) => {
+                    eprintln!("PAGED L1: no order ({e}): emission order kept");
+                    None
+                }
+            }
+        });
+        let t_join = std::time::Instant::now();
+        let join_all = || -> Vec<ColumnGroup> {
+            by_chip
+                .into_iter()
+                .enumerate()
+                .map(|(c, slices)| match &paged {
+                    Some(order) => join_slices_paged(slices, &order[c]),
+                    None => join_slices(slices),
+                })
+                .collect()
+        };
+        // Lever (b): the inverse order made beside the join, for the executor's record rows.
+        let (joined, inv) = match &paged {
+            Some(order) => {
+                let (j, inv) = rayon::join(join_all, || paging::inverse(order));
+                (j, Some(inv))
+            }
+            None => (join_all(), None),
+        };
+        let join_secs = t_join.elapsed().as_secs_f64();
+        let page = paged.map(|order| PageOrder { order, inv });
+        let groups = GroupBuilders::groups_from(joined);
+        if note {
+            eprintln!(
+                "PAGED L1 SPLIT: pass1 {multiplicities:.3}s rows {rows:.3}s join {join_secs:.3}s ({}) total {:.3}s",
+                if page.is_some() { "paged" } else { "emission" },
+                t.elapsed().as_secs_f64() + rows
+            );
+        }
+        LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, t.elapsed().as_secs_f64()])));
+        let t_b = std::time::Instant::now();
+        let beside = beside.map(|h| {
+            h.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        if note {
+            eprintln!(
+                "PAGED L1 SPLIT: beside waited {:.3}s after the join",
+                t_b.elapsed().as_secs_f64()
+            );
+        }
+        (groups, beside, page)
+    });
+    if let Some(page) = &page {
+        page.assert_covers(&groups);
     }
-    let joined: Vec<ColumnGroup> = by_chip.into_iter().map(join_slices).collect();
-    let groups = GroupBuilders::groups_from(joined);
-    LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, t.elapsed().as_secs_f64()])));
-    LfmProgram {
-        greedy_lean_tail: false,
-        instrs,
-        num_addrs,
-        arena_schema,
-        public_len,
-        groups,
-    }
+    (
+        LfmProgram {
+            greedy_lean_tail: false,
+            lean_tail: None,
+            page: page.map(std::sync::Arc::new),
+            instrs,
+            num_addrs,
+            arena_schema,
+            public_len,
+            groups,
+        },
+        beside,
+    )
 }
 
 fn fe(v: u64) -> FE {
@@ -569,6 +1012,7 @@ pub(crate) struct GroupBuilders {
     mux: ColumnGroupBuilder,
     cap: ColumnGroupBuilder,
     cap_read: ColumnGroupBuilder,
+    b2l: ColumnGroupBuilder,
 }
 
 impl GroupBuilders {
@@ -587,6 +1031,7 @@ impl GroupBuilders {
             self.mux,
             self.cap,
             self.cap_read,
+            self.b2l,
         ]
     }
 
@@ -608,10 +1053,11 @@ impl GroupBuilders {
             mux: next(),
             cap: next(),
             cap_read: next(),
+            b2l: next(),
         }
     }
 
-    fn finish(self) -> LfmColumnGroups {
+    pub(crate) fn finish(self) -> LfmColumnGroups {
         LfmColumnGroups {
             const_: self.const_.finish(),
             balu: self.balu.finish(),
@@ -625,6 +1071,7 @@ impl GroupBuilders {
             mux: self.mux.finish(),
             cap: self.cap.finish(),
             cap_read: self.cap_read.finish(),
+            b2l: self.b2l.finish(),
         }
     }
 }
@@ -632,20 +1079,21 @@ impl GroupBuilders {
 /// Pass 2: partition instructions per chip (program order preserved) and lay
 /// out each chip's instruction fields per [`super::layout`].
 fn emit_column_groups(instrs: &[Instr], _public_len: u32) -> LfmColumnGroups {
-    emit_rows(instrs, 0).finish()
+    emit_rows(instrs, 0, 0).finish()
 }
 
 /// Pass 2 over a slice of a program whose lean head rows start at the group's
-/// row `b3l_first` (the one group whose rows bind their ordinal).
-pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
-    let mut groups = GroupBuilders::new(b3l_first);
+/// row `b3l_first` and whose `B2L_HEAD` rows start at `b2l_first` (the groups whose rows bind
+/// their ordinal).
+pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize, b2l_first: usize) -> GroupBuilders {
+    let mut groups = GroupBuilders::new(b3l_first, b2l_first);
     emit_rows_into(&mut groups, instrs);
     groups
 }
 
 impl GroupBuilders {
     /// Every chip's builder, empty, the lean heads' rows from `b3l_first`.
-    pub(crate) fn new(b3l_first: usize) -> Self {
+    pub(crate) fn new(b3l_first: usize, b2l_first: usize) -> Self {
         GroupBuilders {
             const_: ColumnGroupBuilder::new(layout::const_::PREP_WIDTH),
             balu: ColumnGroupBuilder::new(layout::balu::PREP_WIDTH),
@@ -659,6 +1107,7 @@ impl GroupBuilders {
             mux: ColumnGroupBuilder::new(layout::mux::PREP_WIDTH),
             cap: ColumnGroupBuilder::new(layout::cap::PREP_WIDTH),
             cap_read: ColumnGroupBuilder::new(layout::cap_read::PREP_WIDTH),
+            b2l: ColumnGroupBuilder::starting_at(super::blake2b_lean::head::PREP_WIDTH, b2l_first),
         }
     }
 
@@ -676,6 +1125,7 @@ impl GroupBuilders {
             &mut self.mux,
             &mut self.cap,
             &mut self.cap_read,
+            &mut self.b2l,
         ]
     }
 
@@ -698,7 +1148,7 @@ impl GroupBuilders {
     /// [`Self::take_groups`]) for their capacity, the lean heads' rows from
     /// `b3l_first`.
     #[cfg(feature = "parallel")]
-    pub(crate) fn restore(&mut self, groups: LfmColumnGroups, b3l_first: usize) {
+    pub(crate) fn restore(&mut self, groups: LfmColumnGroups, b3l_first: usize, b2l_first: usize) {
         let LfmColumnGroups {
             const_,
             balu,
@@ -712,9 +1162,10 @@ impl GroupBuilders {
             mux,
             cap,
             cap_read,
+            b2l,
         } = groups;
         let given = [
-            const_, balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read,
+            const_, balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read, b2l,
         ];
         for (b, g) in self.all_mut().into_iter().zip(given) {
             b.data = g.data;
@@ -722,6 +1173,7 @@ impl GroupBuilders {
             b.real_rows = 0;
         }
         self.b3l.first = b3l_first;
+        self.b2l.first = b2l_first;
     }
 }
 
@@ -740,6 +1192,7 @@ pub(crate) fn emit_rows_into(groups: &mut GroupBuilders, instrs: &[Instr]) {
         mux,
         cap,
         cap_read,
+        b2l,
     } = groups;
 
     for instr in instrs {
@@ -927,6 +1380,64 @@ pub(crate) fn emit_rows_into(groups: &mut GroupBuilders, instrs: &[Instr]) {
                     for j in 0..l::DIGEST_WORDS {
                         b3l.set(r, l::raddr(j), fe(rev.outs[j].0));
                         b3l.set(r, l::rcnt(j), fe(rev.mults[j]));
+                    }
+                }
+            }
+            Instr::B2l(op) => {
+                use super::blake2b_lean::head as l;
+                use super::instr::{B2lCv, B2lHalf};
+                // The tag is the row ordinal + 1, as B3L's: uniqueness is structural and the
+                // round rows' preprocessed cells follow from the row number alone.
+                let tag = layout::b3l::tag_for_row(b2l.next_row());
+                let r = b2l.open_row();
+                b2l.set(r, l::MU, FE::one());
+                b2l.set(r, l::TAG, fe(tag));
+                match &op.cv {
+                    B2lCv::Iv => b2l.set(r, l::IVF, FE::one()),
+                    B2lCv::Words(w) => {
+                        for (j, a) in w.iter().enumerate() {
+                            b2l.set(r, l::HADDR + j, fe(a.0));
+                        }
+                    }
+                }
+                for (k, half) in op.halves.iter().enumerate() {
+                    let (flag, words): (usize, &[super::instr::Addr]) = match half {
+                        B2lHalf::Lanes(w) => (l::LANES + k, w),
+                        B2lHalf::Felts(w) => (l::FELTS + k, w),
+                    };
+                    b2l.set(r, flag, FE::one());
+                    for (j, a) in words.iter().enumerate() {
+                        b2l.set(r, l::MADDR + 4 * k + j, fe(a.0));
+                    }
+                }
+                match op.ctr {
+                    // The immediate mode: `v12 = IV[4] ⊕ t` is the program's.
+                    None => {
+                        let v12 = executor::blake2::IV[4] ^ op.t;
+                        b2l.set(r, l::V12, fe(v12 & 0xFFFF_FFFF));
+                        b2l.set(r, l::V12 + 1, fe(v12 >> 32));
+                    }
+                    // The data-counter mode: the word's count plus the transition `t`;
+                    // `V12` stays zero.
+                    Some(word) => {
+                        b2l.set(r, l::CTR, FE::one());
+                        b2l.set(r, l::CADDR, fe(word.0));
+                        b2l.set(r, l::DT, fe(op.t));
+                    }
+                }
+                b2l.set(r, l::FINAL, fe(u64::from(op.last)));
+                for j in 0..4 {
+                    b2l.set(r, l::OADDR + j, fe(op.outs[j].0));
+                    b2l.set(r, l::OCNT + j, fe(op.mults[j]));
+                }
+                if let Some((a, m)) = op.tail {
+                    b2l.set(r, l::TADDR, fe(a.0));
+                    b2l.set(r, l::TCNT, fe(m));
+                }
+                if let Some(rev) = &op.rev {
+                    for j in 0..2 {
+                        b2l.set(r, l::RADDR + j, fe(rev.outs[j].0));
+                        b2l.set(r, l::RCNT + j, fe(rev.mults[j]));
                     }
                 }
             }

@@ -97,6 +97,70 @@ impl B3lOperands {
     }
 }
 
+/// The chaining value an [`Instr::B2l`] compression starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum B2lCv {
+    /// The parameter-block IV for the operands' output length: nothing read.
+    Iv,
+    /// Four words of four `u32` lanes: `h[0..8]` as little-endian halves.
+    Words([Addr; 4]),
+}
+
+/// One 64-byte half of an [`Instr::B2l`] block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum B2lHalf {
+    /// Four words of four `u32` lanes, each little-endian in the block.
+    Lanes([Addr; 4]),
+    /// Two words of four field elements, each its canonical value's eight big-endian bytes.
+    Felts([Addr; 2]),
+}
+
+/// [`Instr::B2l`]: one RFC 7693 BLAKE2b compression (twelve rounds) on the lean tables
+/// (`lfm::blake2b_lean`). Program constants fix the output length and the final flag; the byte
+/// counter is a constant too (the immediate mode) or a counter word's count plus a constant
+/// transition (the data-counter mode, `ctr`). It writes `h'` as four words, optionally the tail
+/// word `(h'_8, h'_9, 0, 0)` and the first 32 digest bytes reversed as two words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct B2lOperands {
+    /// The digest length the parameter block names: 32 or 40.
+    pub outlen: u8,
+    pub cv: B2lCv,
+    pub halves: [B2lHalf; 2],
+    /// The byte counter after this block (the immediate mode), or the transition `Δ < 2^32`
+    /// added to the counter word's count (the data-counter mode).
+    pub t: u64,
+    /// The data-counter mode's counter word `(base_lo, base_hi, 0, 0)` (`u32` lanes): the byte
+    /// counter is `base + t`. `None`: the immediate mode.
+    pub ctr: Option<Addr>,
+    pub last: bool,
+    pub outs: [Addr; 4],
+    pub mults: [u64; 4],
+    pub tail: Option<(Addr, u64)>,
+    pub rev: Option<B3lReversed>,
+}
+
+impl B2lOperands {
+    /// The words this compression reads: the chaining value's (none under the IV), then the
+    /// block's, half by half, then the counter word (the data-counter mode only).
+    pub fn read_words(&self) -> impl Iterator<Item = Addr> + '_ {
+        let cv: &[Addr] = match &self.cv {
+            B2lCv::Iv => &[],
+            B2lCv::Words(w) => w,
+        };
+        let half = |h: &B2lHalf| -> Vec<Addr> {
+            match h {
+                B2lHalf::Lanes(w) => w.to_vec(),
+                B2lHalf::Felts(w) => w.to_vec(),
+            }
+        };
+        cv.iter()
+            .copied()
+            .chain(half(&self.halves[0]))
+            .chain(half(&self.halves[1]))
+            .chain(self.ctr)
+    }
+}
+
 /// One authenticated Merkle cap as a lookup table ([`Instr::CapTable`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapTableOperands {
@@ -221,6 +285,9 @@ pub enum Instr {
     /// Boxed: the operand arrays would grow every instruction in the program
     /// vector.
     B3l(Box<B3lOperands>),
+    /// One BLAKE2b compression on the lean tables (`B2L_HEAD`, `B2L_ROUND`, `B3L_XOR`), which
+    /// only the block prover (W-LFM) proves. Boxed, as [`Instr::B3l`].
+    B2l(Box<B2lOperands>),
     Public {
         addr: Addr,
         index: u32,
@@ -252,6 +319,15 @@ impl Instr {
             }
             Instr::B3l(k) => {
                 out.extend_from_slice(&k.outs);
+                if let Some(rev) = &k.rev {
+                    out.extend_from_slice(&rev.outs);
+                }
+            }
+            Instr::B2l(k) => {
+                out.extend_from_slice(&k.outs);
+                if let Some((a, _)) = k.tail {
+                    out.push(a);
+                }
                 if let Some(rev) = &k.rev {
                     out.extend_from_slice(&rev.outs);
                 }
@@ -305,6 +381,7 @@ impl Instr {
             // The chaining value's words unless the IV, then the block's words:
             // exactly the head's memory receives, each gated by its mode.
             Instr::B3l(k) => out.extend(k.read_words()),
+            Instr::B2l(k) => out.extend(k.read_words()),
             Instr::Public { addr, .. } => out.push(*addr),
         }
     }

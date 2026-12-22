@@ -136,6 +136,8 @@ pub fn challenge_powers<F: IsField>(gamma: &FieldElement<F>, count: usize) -> Ve
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
+    #[error("invalid joint prefix opening: {0}")]
+    JointPrefix(&'static str),
     #[error("in-process cluster protocol: {0}")]
     ClusterProtocol(&'static str),
     #[error("expected a power-of-two number of evaluations, got {0}")]
@@ -202,6 +204,11 @@ pub enum Error {
     /// column is not the program's.
     #[error("preprocessed column {column} at its table's reduced point is not the verifier's")]
     PreprocessedMismatch { column: usize },
+    /// A closing level's instruction prefix left out of its group's stack
+    /// (the block path's `outside` counts) is not one the block's shape
+    /// admits; the reason names the rule.
+    #[error("outside prefix: {0}")]
+    OutsidePrefix(&'static str),
     #[error("eq(z, alpha) vanished, leaving the evaluation unconstrained")]
     DegenerateEvaluationPoint,
     #[error("the out-of-domain point landed inside the evaluation domain")]
@@ -336,4 +343,21 @@ pub enum Error {
     /// proof carries no successor block there.
     #[error("round {round} opens its successor, which the round form never does")]
     SuccessorOpened { round: usize },
+    /// A chain's frontiers ([`whir_chain::PathForm::Frontier`]) are not laid out as the format
+    /// puts them, or the chain is not one that takes them.
+    #[error("the chain's Merkle frontier: {0}")]
+    FrontierShape(&'static str),
+    /// A tree's openings and its frontier do not hash up to its root: a leaf, a node or their
+    /// order differs, a repeated position carries two leaves, or nodes are missing.
+    #[error("a tree of {depth} levels: its openings and frontier do not give its root")]
+    FrontierRejected { depth: usize },
+    /// The chain carries more frontier nodes than its trees take.
+    #[error("{nodes} frontier nodes belong to no tree of the chain")]
+    FrontierLeftover { nodes: usize },
 }
+
+// PoC: under `cuda` the blake2b-* features run the WHIR trees, joint leaves
+// and grind on `math_cuda::blake2b_whir` (the `DeviceHash::Blake3` WHIR arm
+// loads it), with `math_cuda::NODE_BYTES` = `WHIR_DIGEST_BYTES`.
+#[cfg(feature = "cuda")]
+const _: () = assert!(math_cuda::NODE_BYTES == crate::whir_hash::WHIR_DIGEST_BYTES);

@@ -14,7 +14,7 @@
 // lane value.
 
 #include <cstdint>
-#include "goldilocks.cuh"
+#include "extension.cuh"
 
 __device__ __constant__ uint64_t KECCAK_RC[24] = {
     0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL,
@@ -285,9 +285,9 @@ extern "C" __global__ void keccak256_leaves_ext3_coset(const uint64_t *__restric
 
     uint32_t rate_pos = 0;
     for (uint64_t t = 0; t < block; ++t) {
-        const uint64_t *at = codeword + (tid + t * num_leaves) * 3;
+        const uint64_t *at = codeword + (tid + t * num_leaves) * EXT_DEGREE;
 #pragma unroll
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < EXT_DEGREE; ++k) {
             absorb_lane(st, rate_pos, bswap64(goldilocks::canonical(at[k])));
         }
     }
@@ -343,7 +343,7 @@ extern "C" __global__ void keccak256_leaves_base_row_pair_batched(
 // Goldilocks EXT3 leaf hashing (3 base-field components per ext3 element).
 //
 // Components live in three separate base-field slabs (our de-interleaved
-// layout). Column `c` component `k` is at `columns_base_ptr[(c*3 + k)*col_stride
+// layout). Column `c` component `k` is at `columns_base_ptr[(c*EXT_DEGREE + k)*col_stride
 // + br]`. Per-element BE bytes are `[comp0, comp1, comp2]` each 8 BE bytes
 // (matches `FieldElement::<Ext3>::write_bytes_be`).
 // ---------------------------------------------------------------------------
@@ -365,8 +365,8 @@ extern "C" __global__ void keccak256_leaves_ext3_batched(
     uint32_t rate_pos = 0;
     for (uint64_t c = 0; c < num_cols; ++c) {
         #pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            uint64_t v = columns_base_ptr[(c * 3 + (uint64_t)k) * col_stride + br];
+        for (int k = 0; k < EXT_DEGREE; ++k) {
+            uint64_t v = columns_base_ptr[(c * EXT_DEGREE + (uint64_t)k) * col_stride + br];
             uint64_t canon = goldilocks::canonical(v);
             uint64_t lane = bswap64(canon);
             absorb_lane(st, rate_pos, lane);
@@ -385,7 +385,7 @@ extern "C" __global__ void keccak256_leaves_ext3_batched(
 // part 0..K-1) order. Each ext3 value is 3 base components × 8 BE bytes.
 //
 // Columns arrive in the de-interleaved 3-slab layout: part `p` component
-// `k` is at `parts_base_ptr[(p*3 + k) * col_stride + row]`.
+// `k` is at `parts_base_ptr[(p*EXT_DEGREE + k) * col_stride + row]`.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void keccak_comp_poly_leaves_ext3(
     const uint64_t *parts_base_ptr,
@@ -409,8 +409,8 @@ extern "C" __global__ void keccak_comp_poly_leaves_ext3(
     // First row (br_0): part 0..K-1 × 3 components each.
     for (uint64_t p = 0; p < num_parts; ++p) {
         #pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            uint64_t v = parts_base_ptr[(p * 3 + (uint64_t)k) * col_stride + br_0];
+        for (int k = 0; k < EXT_DEGREE; ++k) {
+            uint64_t v = parts_base_ptr[(p * EXT_DEGREE + (uint64_t)k) * col_stride + br_0];
             uint64_t canon = goldilocks::canonical(v);
             absorb_lane(st, rate_pos, bswap64(canon));
         }
@@ -418,8 +418,8 @@ extern "C" __global__ void keccak_comp_poly_leaves_ext3(
     // Second row (br_1).
     for (uint64_t p = 0; p < num_parts; ++p) {
         #pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            uint64_t v = parts_base_ptr[(p * 3 + (uint64_t)k) * col_stride + br_1];
+        for (int k = 0; k < EXT_DEGREE; ++k) {
+            uint64_t v = parts_base_ptr[(p * EXT_DEGREE + (uint64_t)k) * col_stride + br_1];
             uint64_t canon = goldilocks::canonical(v);
             absorb_lane(st, rate_pos, bswap64(canon));
         }
@@ -437,7 +437,7 @@ extern "C" __global__ void keccak_comp_poly_leaves_ext3(
 // The input is a single interleaved ext3 eval vector `[a0,a1,a2,b0,b1,b2,...]`.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void keccak_fri_leaves_ext3(
-    const uint64_t *evals_interleaved,  // 3 * num_evals u64s (ext3 interleaved)
+    const uint64_t *evals_interleaved,  // EXT_DEGREE * num_evals u64s (ext3 interleaved)
     uint64_t num_leaves,                 // = num_evals / 2
     uint8_t *leaves_out) {
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -448,15 +448,15 @@ extern "C" __global__ void keccak_fri_leaves_ext3(
     for (int i = 0; i < 25; ++i) st[i] = 0;
     uint32_t rate_pos = 0;
 
-    const uint64_t *left = evals_interleaved + 2 * tid * 3;  // 3 u64s
-    const uint64_t *right = left + 3;
+    const uint64_t *left = evals_interleaved + 2 * tid * EXT_DEGREE;  // 3 u64s
+    const uint64_t *right = left + EXT_DEGREE;
     #pragma unroll
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < EXT_DEGREE; ++i) {
         uint64_t canon = goldilocks::canonical(left[i]);
         absorb_lane(st, rate_pos, bswap64(canon));
     }
     #pragma unroll
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < EXT_DEGREE; ++i) {
         uint64_t canon = goldilocks::canonical(right[i]);
         absorb_lane(st, rate_pos, bswap64(canon));
     }
@@ -469,13 +469,13 @@ extern "C" __global__ void keccak_fri_leaves_ext3(
 //
 // Leaf `tid` hashes the `group` consecutive ext3 values
 // `evals[tid*group .. (tid+1)*group]` of an interleaved eval vector — the
-// `3*group` contiguous u64s at `evals_interleaved + tid*group*3` — each value
+// `EXT_DEGREE*group` contiguous u64s at `evals_interleaved + tid*group*EXT_DEGREE` — each value
 // as its three components in canonical big-endian order. That is the host
 // `Batched` leaf over the group (`hash_data_from_slices(group, [])`), and at
 // `group = 2` exactly `keccak_fri_leaves_ext3`'s byte stream. No bit reversal.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void keccak_fri_group_leaves_ext3(
-    const uint64_t *evals_interleaved,  // 3 * num_leaves * group u64s
+    const uint64_t *evals_interleaved,  // EXT_DEGREE * num_leaves * group u64s
     uint64_t num_leaves,
     uint64_t group,                      // ext3 values per leaf (2^d)
     uint8_t *leaves_out) {
@@ -487,8 +487,8 @@ extern "C" __global__ void keccak_fri_group_leaves_ext3(
     for (int i = 0; i < 25; ++i) st[i] = 0;
     uint32_t rate_pos = 0;
 
-    const uint64_t *g = evals_interleaved + tid * group * 3;
-    for (uint64_t i = 0; i < 3 * group; ++i) {
+    const uint64_t *g = evals_interleaved + tid * group * EXT_DEGREE;
+    for (uint64_t i = 0; i < EXT_DEGREE * group; ++i) {
         absorb_lane(st, rate_pos, bswap64(goldilocks::canonical(g[i])));
     }
 

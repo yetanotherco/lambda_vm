@@ -37,7 +37,7 @@ does rewrite `cpu.toml` and `cpu32.toml`, which consume `packed_decode`; whoever
 has to read the PR's versions.
 
 The bit layout of `packed_decode` is `packed_decode_shrunk` in `prover/src/tables/types.rs`,
-not the prose list in `decode.toml`, which stops at bit 57 and does not name the interior of
+and the list in `decode.toml` gives the same positions; it only does not name the interior of
 `alu_flags`. It lives in `DecodeCore`, with `pack_inj`: the value names one instruction and no
 other, which is what lets CPU's unpacking constraints pin anything.
 -/
@@ -78,9 +78,6 @@ structure WellFormed (e : Entry) : Prop where
   immLoLt : e.immLo < 2 ^ 32
   immHiLt : e.immHi < 2 ^ 32
   fieldsWf : e.fields.WellFormed
-
-theorem packed_lt {e : Entry} (h : e.WellFormed) : (toMsg e).packed < 2 ^ 58 :=
-  pack_lt h.fieldsWf
 
 end Entry
 
@@ -144,16 +141,12 @@ def table (prog : Program) : StaticLookupChannel (F p) Msg where
       m.immLo.val = e.immLo ∧ m.immHi.val = e.immHi ∧
       m.packed.val = pack e.fields
   guarantees_iff := by
+    have cast {x : F p} {n : ℕ} (h : x.val = n) : (n : F p) = x := h ▸ ZMod.natCast_zmod_val x
     rintro ⟨pcLo, pcHi, immLo, immHi, packed⟩
     simp only [List.mem_map, Program.mem_rows_iff, Msg.mk.injEq]
     constructor
     · rintro ⟨e, he, h0, h1, h2, h3, hp⟩
-      refine ⟨e.toMsg, ⟨e, he, rfl⟩, ?_, ?_, ?_, ?_, ?_⟩
-      · simp only [Entry.toMsg]; rw [← h0]; exact ZMod.natCast_zmod_val pcLo
-      · simp only [Entry.toMsg]; rw [← h1]; exact ZMod.natCast_zmod_val pcHi
-      · simp only [Entry.toMsg]; rw [← h2]; exact ZMod.natCast_zmod_val immLo
-      · simp only [Entry.toMsg]; rw [← h3]; exact ZMod.natCast_zmod_val immHi
-      · simp only [Entry.toMsg]; rw [← hp]; exact ZMod.natCast_zmod_val packed
+      exact ⟨e.toMsg, ⟨e, he, rfl⟩, cast h0, cast h1, cast h2, cast h3, cast hp⟩
     · rintro ⟨m, ⟨e, he, rfl⟩, h0, h1, h2, h3, hp⟩
       subst h0; subst h1; subst h2; subst h3; subst hp
       have hw := prog.wellFormed e he

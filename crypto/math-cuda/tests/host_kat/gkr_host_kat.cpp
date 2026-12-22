@@ -51,6 +51,8 @@ uint64_t shared[3 * 1024];
 
 #include "sumcheck.cu"
 
+using ext3::Fe3;
+
 // ── the two kernels as they were before the kept layer ─────────────────────
 // A frozen copy of `gkr_round_gruen` and `gkr_gruen_finish` from `sumcheck.cu`,
 // renamed. Check 1 above runs them beside the shipped ones.

@@ -35,3 +35,13 @@ pub type PairBlake3Backend<F> = FieldElementPairBackend<F, Blake3Chain, 32>;
 /// [`BatchBlake3Backend`] at 7 rounds ([`Blake3Std`]) in every build: the
 /// WHIR base proof's BLAKE3 arm. Same leaf bytes, same parent framing.
 pub type BatchBlake3StdBackend<F> = FieldElementVectorBackend<F, Blake3Std, 32>;
+
+/// PoC: the WHIR base proof's BLAKE2b-256 arm (32-byte nodes).
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+pub type BatchBlake2b256Backend<F> =
+    FieldElementVectorBackend<F, crate::hash::blake2b::Blake2b256, 32>;
+
+/// PoC: the WHIR base proof's BLAKE2b-320 arm (40-byte nodes).
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+pub type BatchBlake2b320Backend<F> =
+    FieldElementVectorBackend<F, crate::hash::blake2b::Blake2b320, 40>;

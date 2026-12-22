@@ -1,7 +1,7 @@
 //! Gates for the claim-reduce leg.
 //!
 //! The proof under test is a real one: `claim_reduce::prove` over real columns,
-//! under the BLAKE3 transcript the machine replays, with the factor values taken
+//! under the configured WHIR transcript the machine replays, with the factor values taken
 //! from the host's own `evaluate_source` so the claim being reduced is the one
 //! the columns actually hold.
 //!
@@ -15,10 +15,9 @@
 //! machine would refuse a proof the host accepts, which is what the first gate
 //! asserts cannot happen.
 
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash;
 use multilinear::claim_reduce::{self, FactorSource, ReduceProof, ReducedClaim};
 use multilinear::mle::Mle;
+use multilinear::whir_hash::whir_sponge;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -32,7 +31,6 @@ use super::word::{LfmWord, ext_word, word_as_ext};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
-type HostTranscript = DefaultTranscript<E, Blake3StdTranscriptHash>;
 
 fn pseudo(seed: u64, count: usize) -> Vec<FE> {
     let mut state = seed | 1;
@@ -49,7 +47,7 @@ fn pseudo(seed: u64, count: usize) -> Vec<FE> {
 fn ext_point(seed: u64, n: usize) -> Vec<FEE> {
     pseudo(seed, 3 * n)
         .chunks(3)
-        .map(|c| FEE::new([c[0], c[1], c[2]]))
+        .map(|c| crate::tables::types::fee3([c[0], c[1], c[2]]))
         .collect()
 }
 
@@ -114,7 +112,7 @@ fn fixture(num_vars: usize, num_columns: usize, sources: &[FactorSource]) -> Fix
         })
         .collect();
 
-    let mut proving = HostTranscript::new(&[]);
+    let mut proving = whir_sponge();
     let (proof, _) = claim_reduce::prove::<F, E, _, _>(
         &columns,
         sources,
@@ -125,7 +123,7 @@ fn fixture(num_vars: usize, num_columns: usize, sources: &[FactorSource]) -> Fix
     )
     .expect("the reduction proves");
 
-    let mut verifying = HostTranscript::new(&[]);
+    let mut verifying = whir_sponge();
     let claim = claim_reduce::verify::<E, _>(
         &proof,
         sources,
@@ -295,7 +293,7 @@ fn a_tampered_reduction_cannot_execute() {
             _ => factor_values[2] += FEE::one(),
         }
 
-        let mut verifying = HostTranscript::new(&[]);
+        let mut verifying = whir_sponge();
         assert!(
             claim_reduce::verify::<E, _>(
                 &forged,
