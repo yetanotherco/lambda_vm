@@ -792,7 +792,10 @@ mod tests {
         let e = with(MAX_KEY_CHUNKS + 1, 4).unwrap_err();
         assert!(e.contains("2049 key chunks, past the limit 2048"), "{e}");
         let e = with(600, MAX_STATED_TABLES + 1).unwrap_err();
-        assert!(e.contains("513 last-level chunks, past the limit 512"), "{e}");
+        assert!(
+            e.contains("513 last-level chunks, past the limit 512"),
+            "{e}"
+        );
     }
 
     /// The shards of a rebuild merge to a file of the old file's keys, every one and no other.
