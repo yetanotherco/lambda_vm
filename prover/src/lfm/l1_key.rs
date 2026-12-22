@@ -34,6 +34,13 @@ pub(crate) fn chain_code() -> [u8; 32] {
 /// load ([`LastShape::get`]), before any program is emitted.
 pub(crate) const MAX_STATED_TABLES: usize = 512;
 
+/// The most chunks one list of a tier entry's key (level 1's shape, or the range join's) may
+/// state when parsed ([`LastShape::get`]). A load bound only: it caps the reservation made from a
+/// stated count before the list's bytes are read. The key's lists grow with the block (b2l_rounds:
+/// 592 chunks at the 160-bit ceiling rung 3, about 1,400 at rung 8), so they get their own bound;
+/// the last level keeps [`MAX_STATED_TABLES`].
+pub(crate) const MAX_KEY_CHUNKS: usize = 2048;
+
 /// Geometry of the committed final program. Its roots come from the last level record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LastShape {
@@ -81,9 +88,11 @@ impl LastShape {
         }
     }
 
-    pub(crate) fn get(r: &mut Reader<'_>) -> Result<Self, String> {
+    /// Reads a shape whose lists state at most `max_chunks` chunks each: [`MAX_KEY_CHUNKS`] for
+    /// a tier entry's key, [`MAX_STATED_TABLES`] for its last level. `what` names the refusal.
+    pub(crate) fn get(r: &mut Reader<'_>, max_chunks: usize, what: &str) -> Result<Self, String> {
         let list = |r: &mut Reader<'_>| -> Result<Vec<u32>, String> {
-            let n = get_count(r, MAX_STATED_TABLES, "last-level chunks")?;
+            let n = get_count(r, max_chunks, what)?;
             (0..n).map(|_| get_u32(r)).collect()
         };
         let n = get_count(r, 64, "last-level chips")?;

@@ -519,10 +519,16 @@ fn main() {
                     seeds.push(e.path());
                 }
             }
+            // A seed that does not read or parse is skipped with a warning: one bad file in the
+            // out dir must not stop every later job (it only costs a rebuild of its tiers).
             for s in &seeds {
-                builder
-                    .seed(&std::fs::read(s).expect("a seed reads"))
-                    .expect("a seed tier file");
+                match std::fs::read(s)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| builder.seed(&b))
+                {
+                    Ok(_) => {}
+                    Err(e) => eprintln!("WARN skipping seed tier file {}: {e}", s.display()),
+                }
             }
             let t = std::time::Instant::now();
             match builder.build_one(c) {

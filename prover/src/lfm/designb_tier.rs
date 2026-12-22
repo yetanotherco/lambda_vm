@@ -28,7 +28,7 @@
 
 use multilinear::whir_commit::Commitment;
 
-use super::l1_key::LastShape;
+use super::l1_key::{LastShape, MAX_KEY_CHUNKS, MAX_STATED_TABLES};
 use super::verifier_key::KeyDigest;
 use super::wire::Reader;
 use super::wlfm::{WlfmArtifacts, WlfmPrep};
@@ -137,10 +137,10 @@ impl TierEntry {
     /// An entry of a file whose key level is level `first` (1: level 1's tier; 2: a range join's,
     /// [`TierFile::first`]): its upper identities are levels `first + 1` to its last.
     fn get(r: &mut Reader<'_>, first: u8) -> Result<Self, String> {
-        let l1 = LastShape::get(r)?;
+        let l1 = LastShape::get(r, MAX_KEY_CHUNKS, "key chunks")?;
         let levels = r.take(1)?[0];
         let upper_ids = get_nodes(r)?;
-        let last = LastShape::get(r)?;
+        let last = LastShape::get(r, MAX_STATED_TABLES, "last-level chunks")?;
         let last_roots = get_nodes(r)?;
         if usize::from(levels) != upper_ids.len() + usize::from(first)
             || !(first + 1..=8).contains(&levels)
@@ -774,6 +774,25 @@ mod tests {
         let mut other = entry(16);
         other.last_roots = vec![node(8)];
         assert!(TierFile::new(b"r".to_vec(), vec![entry(16), other]).is_err());
+    }
+
+    /// A key list has its own bound (`MAX_KEY_CHUNKS`): a 600-chunk key list parses (the
+    /// 160-bit ceiling rung 3 states 592), one past the bound is refused by name, and the last
+    /// level keeps `MAX_STATED_TABLES`.
+    #[test]
+    fn key_lists_and_last_level_lists_have_their_own_bounds() {
+        let with = |key: usize, last: usize| {
+            let mut e = entry(64);
+            e.l1.b3l[5] = vec![1; key];
+            e.last.b3l[5] = vec![1; last];
+            TierFile::from_bytes(&TierFile::new(b"r".to_vec(), vec![e]).unwrap().to_bytes())
+        };
+        assert_eq!(with(600, 4).unwrap().entries[0].l1.b3l[5].len(), 600);
+        assert!(with(MAX_KEY_CHUNKS, MAX_STATED_TABLES).is_ok());
+        let e = with(MAX_KEY_CHUNKS + 1, 4).unwrap_err();
+        assert!(e.contains("2049 key chunks, past the limit 2048"), "{e}");
+        let e = with(600, MAX_STATED_TABLES + 1).unwrap_err();
+        assert!(e.contains("513 last-level chunks, past the limit 512"), "{e}");
     }
 
     /// The shards of a rebuild merge to a file of the old file's keys, every one and no other.

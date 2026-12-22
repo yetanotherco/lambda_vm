@@ -3147,7 +3147,7 @@ pub fn range_coverage_file(tiers: &[String], leaves: usize, code: u8) -> Result<
                 .collect::<Result<Vec<u8>, _>>()
                 .map_err(|e| format!("a tier's hex: {e}"))?;
             let mut r = crate::lfm::wire::Reader::new(&bytes);
-            let l1 = LastShape::get(&mut r)?;
+            let l1 = LastShape::get(&mut r, crate::lfm::l1_key::MAX_KEY_CHUNKS, "key chunks")?;
             if r.left() != 0 {
                 return Err("bytes after a tier".to_string());
             }
