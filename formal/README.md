@@ -315,9 +315,11 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   keep-alive has no `MEMW` requester at all — the prover adds the row itself —
   so nothing outside says what the new value should be, and `MU_KEEP · (OLDᵢ −
   VALᵢ) = 0` is what stops it from being a write in disguise. `step_forward` is
-  the other half: with both step limbs halfwords, a row moves the clock forward
-  by between 1 and 2³², so it cannot run a register backwards and replay a token
-  already consumed. `MEMW` carries **two shapes under one tag** —
+  the other half: with both step limbs halfwords, a row advances the clock by
+  between 1 and 2³², modulo `p`. Reading that as integer order, so that a row
+  cannot run a register backwards, needs the consumed timestamp to be more than
+  2³² below `p`: `prev_lt_of_no_wrap` takes that as a hypothesis, since it is a
+  fact about the whole `REG` chain and not about a row. `MEMW` carries **two shapes under one tag** —
   `signatures.toml` declares it twice, once with an eight-word output and once
   without, the only tag the vendored file repeats — because a write states what
   it stores and a read has to be told what was there. The two never cancel
@@ -332,8 +334,8 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `circuit` carries both obligations. **Soundness** turns the six equations and
   the two `IS_HALF` pulls into `RowSpec`. On every row, padding included, at most
   one of the three relations is selected and a keep-alive produces the value it
-  consumed; on an active row, the token it consumes also sits strictly before
-  the one it produces and no further back than 2³².
+  consumed; on an active row, the timestamp it produces is also the one it
+  consumes plus a step in [1, 2³²], modulo `p`.
   **Completeness** owes the equations back from an honest row. `IS_HALF`
   bounds the step, and `REG` says the token consumed holds two words, which a
   keep-alive hands on; off a keep-alive the value is the requester's, and that
