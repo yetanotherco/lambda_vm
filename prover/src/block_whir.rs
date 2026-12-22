@@ -1800,7 +1800,7 @@ static POOL_EXEC_LOGS_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic:
 
 /// Tests only: [`pool_exec_logs`] forced for the whole process (`None`
 /// restores the knob). A test that sets it runs alone.
-#[doc(hidden)]
+#[cfg(test)]
 pub fn set_pool_exec_logs_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,

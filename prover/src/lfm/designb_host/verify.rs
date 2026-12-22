@@ -1304,16 +1304,28 @@ fn trim_walk_caches(
 ) {
     // A lock poisoned by a walk that panicked is taken anyway: both maps are caches, and this
     // runs while that panic unwinds (a second panic here would abort).
-    let mut dmap = dmap
+    let mut dmap_g = dmap
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if refused {
-        rom.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|h, _| release.contains(h));
-        dmap.clear();
-    } else if dmap.len() > cap {
-        dmap.clear();
+    let mut rom_g = rom
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A poisoned map gets the refused trim too, whatever `refused` says: what the panicking walk
+    // left in it is not trusted.
+    if refused || rom.is_poisoned() || dmap.is_poisoned() {
+        rom_g.retain(|h, _| release.contains(h));
+        dmap_g.clear();
+        // Both maps are back to their clean state (release ids only, no shapes) and both guards
+        // are still held, so no walk can lock either map between the restore and the clear: the
+        // next lock sees clean, unpoisoned maps. Without the clear every later `lock().unwrap()`
+        // of the walk (sched2's `leaf_body`, `derive_leaf`) panics and the verifier refuses
+        // every file until the process restarts. A walk on another thread that locks between
+        // the panicking guard's drop (which sets the poison) and this trim panics in turn; it is
+        // refused and trimmed like the first.
+        rom.clear_poison();
+        dmap.clear_poison();
+    } else if dmap_g.len() > cap {
+        dmap_g.clear();
     }
 }
 
@@ -2992,7 +3004,20 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_empty()
         );
-        rom.clear_poison();
+        // The trim cleared the poison: a later walk's plain `lock().unwrap()` works.
+        assert!(!rom.is_poisoned() && !dmap.is_poisoned(), "the trim clears the poison");
+        assert!(rom.lock().is_ok() && dmap.lock().is_ok());
+        // A poisoned map is trimmed even by the accepted-walk call (`refused` false).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            add(8);
+            let _held = dmap.lock().unwrap();
+            panic!("a walk that panics holding the shape map");
+        }));
+        assert!(dmap.is_poisoned());
+        trim_walk_caches(&rom, &dmap, &release, false, DMAP_CAP);
+        assert!(!rom.is_poisoned() && !dmap.is_poisoned());
+        assert_eq!(rom.lock().unwrap().len(), 2);
+        assert!(dmap.lock().unwrap().is_empty());
         {
             let mut trim = TrimUnlessAccepted {
                 rom: &rom,
