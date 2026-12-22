@@ -4895,6 +4895,7 @@ fn record4_of(d: &[u8]) -> Result<GroupRec, String> {
         label,
         label_fixed,
         stream,
+        slot_words: SlotWords::default(),
     })
 }
 
