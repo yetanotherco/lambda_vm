@@ -305,6 +305,51 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   header of `Tables/Register.lean` has the details, including why
   `register.toml` exists only in PR #1049.
 
+- `LambdaVM/Buses/Memw.lean` and `Tables/MemwR.lean` — MEMW_R, the residual
+  register table (`prover/src/tables/register_residual.rs`): the chip that does
+  what a CPU row cannot. It is the **only** receiver of `MEMW`, a bus eleven
+  modules build a send on, `cpu32` among them,
+  so it is what gives that bus an answerer. Its rows are register reads and
+  writes from outside the CPU and *keep-alives*, which advance a register's clock without
+  changing its value when the CPU's step range is too small to span the gap. A
+  keep-alive has no `MEMW` requester at all — the prover adds the row itself —
+  so nothing outside says what the new value should be, and `MU_KEEP · (OLDᵢ −
+  VALᵢ) = 0` is what stops it from being a write in disguise. `step_forward` is
+  the other half: with both step limbs halfwords, a row advances the clock by
+  between 1 and 2³², modulo `p`. Reading that as integer order, so that a row
+  cannot run a register backwards, needs the consumed timestamp to be more than
+  2³² below `p`: `prev_lt_of_no_wrap` takes that as a hypothesis, since it is a
+  fact about the whole `REG` chain and not about a row. `MEMW` carries **two shapes under one tag** —
+  `signatures.toml` declares it twice, once with an eight-word output and once
+  without, the only tag the vendored file repeats — because a write states what
+  it stores and a read has to be told what was there. The two never cancel
+  against each other in logUp, not because of their lengths (the fingerprint
+  has no length term) but because
+  element 8 is a constant that differs: `1` on a read, `0` on a write. So the
+  two live on one `BusId` as independent balances, and the model carries two
+  channels under the one name. That is a tension to settle before an ensemble
+  holds either, since `Buses/Canonical.lean` keys on the name; neither is
+  registered in `modelChannels`, so nothing forces the question yet. Note also
+  that the read's wire order is `output ++ input`, not the other way round. The
+  `circuit` carries both obligations. **Soundness** turns the six equations and
+  the two `IS_HALF` pulls into `RowSpec`. On every row, padding included, at most
+  one of the three relations is selected and a keep-alive produces the value it
+  consumed; on an active row, the timestamp it produces is also the one it
+  consumes plus a step in [1, 2³²], modulo `p`.
+  **Completeness** owes the equations back from an honest row. Only `IS_HALF`
+  carries a guarantee here — `REG` and `MEMW` are balance-only buses, so
+  soundness takes nothing from them. What the proofs do **not** cover is
+  `MAX_ROWS_TOTAL`, **a verifier constant rather than a constraint**:
+  `timestamps_do_not_wrap` states it as an implication so a reader sees exactly
+  what has to hold outside the circuit — the AIR has no column counting rows.
+  `honest_independent_of_reg` proves what is usually only asserted: nothing
+  here bounds the register index (neither `RowSpec` nor `Honest` mentions it, so
+  by completeness `main` accepts a row whatever its `reg`), which `memw_r.toml` types a `Byte` but
+  declares `auxiliary` rather than `precomputed`, unlike REGISTER's. What keeps
+  a row from naming a register no REGISTER row opened is the `REG` balance. Like
+  `register.toml`, **`memw_r.toml` exists only in PR #1049**; the vendored spec
+  and `spec/main` describe an architecture the prover no longer has.
+
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
 - Precompute the `ElaboratedCircuit` instance (`instance elaborated := by
@@ -456,6 +501,16 @@ enforces, on every PR:
   checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
   `instructions_from_elf` on an ELF made in the test, and that a map with an
   instruction at `pc = 1` breaks them.
+- MEMW_R: `lean_diff_memw_r` matches the six constraints and the six
+  interactions on the random rows, which is what catches a dropped `D1` or two
+  multiplicities confused, and evaluates both on an honest trace holding a read,
+  a write, a keep-alive and a padding row, which the test asserts are all there
+  rather than trusting the generator: every constraint vanishes on each kind,
+  the keep-alive's `OLD = VAL` among them. The two `MEMW` shapes are told apart
+  by a constant, element 8, not by their length (see `Buses/Memw.lean`), so the
+  differential does not pin arity as such: trailing zeros would not show. One
+  row takes a step whose high limb is non-zero and one the smallest step a row
+  can take, and `x0` and the two high registers are included.
 - REGISTER: no constraints and no circuit either. `lean_diff_register` matches
   the three `REG` interactions and their multiplicities -- `1`, `IS_PC`,
   `1 − IS_PC` -- on the random rows, as every test does, and also on the 64 rows
