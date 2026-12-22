@@ -274,6 +274,7 @@ fn the_groups_phase_b_hands_over_build_every_leafs_arena() {
             let streamed = leaf_arena_under(
                 &seen[0].roots,
                 &seen[0].commit_ood,
+                &[],
                 plan.partition()
                     .leaf(k)
                     .iter()
@@ -366,8 +367,9 @@ fn whir_block_leaves_execute_and_close_the_bus() {
         let mut sum = FEE::zero();
         for w in &words {
             assert_eq!(w.len(), layout.total());
-            assert_eq!(w[layout.id(0)], id[0]);
-            assert_eq!(w[layout.id(1)], id[1]);
+            for h in 0..super::block_node::ID_WORDS {
+                assert_eq!(w[layout.id(h)], id[h]);
+            }
             assert_eq!(
                 w[layout.state(0)],
                 words[0][layout.state(0)],
@@ -796,8 +798,9 @@ fn batched_block_leaves_execute_and_close_the_bus() {
         let id = id_words(plan.id());
         let mut sum = FEE::zero();
         for w in &words {
-            assert_eq!(w[layout.id(0)], id[0]);
-            assert_eq!(w[layout.id(1)], id[1]);
+            for h in 0..super::block_node::ID_WORDS {
+                assert_eq!(w[layout.id(h)], id[h]);
+            }
             assert_eq!(w[layout.state(0)], words[0][layout.state(0)]);
             sum += ext_of(&w[layout.sum()]);
         }
@@ -1021,6 +1024,7 @@ pub(crate) fn front_draws_the_hosts_challenges(
     let arena = leaf_arena_under(
         &proof.proof.roots,
         &proof.commit_ood,
+        &[],
         Vec::new(),
         plan.wrap_hash(),
     )
@@ -1055,6 +1059,7 @@ pub(crate) fn front_draws_the_hosts_challenges(
         &proof.table_num_vars,
         &frame.config,
         &proof.groups,
+        proof.split.as_ref(),
     );
     for root in proof.proof.roots.iter().chain(&derived) {
         t.append_bytes(root);

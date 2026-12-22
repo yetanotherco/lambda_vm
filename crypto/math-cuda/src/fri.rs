@@ -9,6 +9,8 @@
 //! Mirrors `commit_phase_from_evaluations` at
 //! `crypto/stark/src/fri/mod.rs`.
 
+use crate::EXT_DEGREE;
+
 use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
@@ -60,7 +62,7 @@ pub struct FriCommitState {
 }
 
 impl FriCommitState {
-    /// H2D the starting evals (ext3 interleaved, 3 * n0 u64) and the
+    /// H2D the starting evals (ext3 interleaved, EXT_DEGREE * n0 u64) and the
     /// initial inv_twiddles (base field, n0/2 u64). `n0` must be a power of
     /// two and >= 2.
     pub fn new(
@@ -70,14 +72,14 @@ impl FriCommitState {
         hash: DeviceHash,
     ) -> Result<Self> {
         assert!(n0 >= 2 && n0.is_power_of_two());
-        assert_eq!(evals_host.len(), 3 * n0);
+        assert_eq!(evals_host.len(), EXT_DEGREE * n0);
         assert_eq!(inv_tw_host.len(), n0 / 2);
 
         let be = backend()?;
         let stream = be.next_stream();
 
         // SAFETY: every byte of evals is overwritten by the H2D below.
-        let mut evals = unsafe { stream.alloc::<u64>(3 * n0) }?;
+        let mut evals = unsafe { stream.alloc::<u64>(EXT_DEGREE * n0) }?;
         stream.memcpy_htod(evals_host, &mut evals)?;
         let inv_tw = stream.clone_htod(inv_tw_host)?;
 
@@ -99,7 +101,7 @@ impl FriCommitState {
     ) -> Result<Self> {
         let crate::deep::GpuDeepCodeword { buf, n, stream } = codeword;
         assert!(n >= 2 && n.is_power_of_two());
-        assert_eq!(buf.len(), 3 * n);
+        assert_eq!(buf.len(), EXT_DEGREE * n);
         assert_eq!(inv_tw_host.len(), n / 2);
 
         let inv_tw = stream.clone_htod(inv_tw_host)?;
@@ -123,7 +125,7 @@ impl FriCommitState {
     #[allow(clippy::type_complexity)]
     pub fn fold_and_commit_layer(
         &mut self,
-        zeta_raw: [u64; 3],
+        zeta_raw: [u64; EXT_DEGREE],
         want_host: bool,
     ) -> Result<(
         Option<Vec<u64>>,
@@ -158,8 +160,8 @@ impl FriCommitState {
 
         // Fresh output buffer per layer: it is retained by the caller for the
         // query phase and becomes the next fold's input.
-        // SAFETY: the fold kernel writes all 3 * n_out slots before any read.
-        let mut out = unsafe { self.stream.alloc::<u64>(3 * n_out) }?;
+        // SAFETY: the fold kernel writes all EXT_DEGREE * n_out slots before any read.
+        let mut out = unsafe { self.stream.alloc::<u64>(EXT_DEGREE * n_out) }?;
         let input_evals: &CudaSlice<u64> = self.current.as_ref();
         unsafe {
             self.stream
@@ -251,7 +253,7 @@ impl FriCommitState {
         // Layer evals to host only when a host copy is wanted (fallback
         // consumers), staged through the per-worker pinned slab (async DMA);
         // the wait is deferred past the root copy below.
-        let n_evals = 3 * n_out;
+        let n_evals = EXT_DEGREE * n_out;
         let pending = if want_host {
             Some(crate::device::async_dtoh_via(
                 &self.stream,
@@ -295,7 +297,11 @@ impl FriCommitState {
     /// buffer (the same `fri_fold_ext3` launch as [`Self::fold_and_commit_layer`]),
     /// then the twiddle update for the halved domain. The output becomes the
     /// current codeword; the input is released once no caller holds it.
-    fn fold_once(&mut self, be: &crate::device::Backend, zeta_raw: [u64; 3]) -> Result<()> {
+    fn fold_once(
+        &mut self,
+        be: &crate::device::Backend,
+        zeta_raw: [u64; EXT_DEGREE],
+    ) -> Result<()> {
         let n_out = self.current_n / 2;
         assert!(n_out >= 1, "fold_once: nothing left to fold");
         let zeta_dev = self.stream.clone_htod(&zeta_raw)?;
@@ -305,8 +311,8 @@ impl FriCommitState {
             shared_mem_bytes: 0,
         };
         let n_out_u64 = n_out as u64;
-        // SAFETY: the fold kernel writes all 3 * n_out slots before any read.
-        let mut out = unsafe { self.stream.alloc::<u64>(3 * n_out) }?;
+        // SAFETY: the fold kernel writes all EXT_DEGREE * n_out slots before any read.
+        let mut out = unsafe { self.stream.alloc::<u64>(EXT_DEGREE * n_out) }?;
         unsafe {
             self.stream
                 .launch_builder(&be.fri_fold_ext3)
@@ -362,7 +368,7 @@ impl FriCommitState {
     #[allow(clippy::type_complexity)]
     pub fn fold_and_commit_group(
         &mut self,
-        zeta_powers: &[[u64; 3]],
+        zeta_powers: &[[u64; EXT_DEGREE]],
         group_log: u32,
         want_host: bool,
     ) -> Result<(
@@ -391,7 +397,7 @@ impl FriCommitState {
             1u64 << group_log,
         )?;
 
-        let n_evals = 3 * n;
+        let n_evals = EXT_DEGREE * n;
         let pending = if want_host {
             Some(crate::device::async_dtoh_via(
                 &self.stream,
@@ -425,7 +431,7 @@ impl FriCommitState {
     /// Fold the current codeword `zeta_powers.len()` times (fold `ℓ` with
     /// `zeta_powers[ℓ]`) and copy the result to the host, with no commitment:
     /// the S3 fold into the terminal codeword after the last committed layer.
-    pub fn fold_to_host(&mut self, zeta_powers: &[[u64; 3]]) -> Result<Vec<u64>> {
+    pub fn fold_to_host(&mut self, zeta_powers: &[[u64; EXT_DEGREE]]) -> Result<Vec<u64>> {
         #[cfg(feature = "test-faults")]
         check_fault_injection()?;
         let be = backend()?;
@@ -450,7 +456,7 @@ fn commit_group_leaves(
     group: u64,
 ) -> Result<CudaSlice<u8>> {
     assert!(num_leaves >= 2 && num_leaves.is_power_of_two());
-    assert!(evals.len() as u64 >= 3 * num_leaves as u64 * group);
+    assert!(evals.len() as u64 >= EXT_DEGREE as u64 * num_leaves as u64 * group);
     let tight_total_nodes = crate::tree_nodes(hash, num_leaves);
     // SAFETY: the leaf kernel writes the leaves (the buffer's tail) and the
     // inner-level walk every node before them, before any read.
@@ -506,8 +512,8 @@ pub fn build_fri_group_tree_from_evals_ext3(
     group_log: u32,
     hash: DeviceHash,
 ) -> Result<Vec<u8>> {
-    assert!(evals.len().is_multiple_of(3));
-    let n = evals.len() / 3;
+    assert!(evals.len().is_multiple_of(EXT_DEGREE));
+    let n = evals.len() / EXT_DEGREE;
     let num_leaves = n >> group_log;
     assert!(num_leaves << group_log == n, "whole groups only");
     let be = backend()?;
@@ -537,13 +543,15 @@ pub fn gather_ext3_at(
     // this catches a caller bug host-side before it becomes device garbage
     // (matching `gather_merkle_paths_dev`).
     assert!(
-        positions.iter().all(|&p| (p as usize) < evals.len() / 3),
+        positions
+            .iter()
+            .all(|&p| (p as usize) < evals.len() / EXT_DEGREE),
         "gather_ext3_at: position >= evals length"
     );
     let be = backend()?;
     let pos_dev = stream.clone_htod(positions)?;
-    // SAFETY: the gather kernel writes all 3 * q slots.
-    let mut out_dev = unsafe { stream.alloc::<u64>(3 * q) }?;
+    // SAFETY: the gather kernel writes all EXT_DEGREE * q slots.
+    let mut out_dev = unsafe { stream.alloc::<u64>(EXT_DEGREE * q) }?;
     let cfg = LaunchConfig {
         grid_dim: ((q as u32).div_ceil(128), 1, 1),
         block_dim: (128, 1, 1),

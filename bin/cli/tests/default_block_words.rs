@@ -217,9 +217,12 @@ fn the_compression_flag_overrides_the_prover_word_and_the_verifier_ignores_it() 
         !ok && stderr.contains("Failed to read ELF file"),
         "{stderr}"
     );
+    // The verifier stops at its first missing file, past the word: the design B build (the
+    // cli's default) reads the ELF before the proof.
     let (ok, stderr) = run(&["verify", missing, missing], &extra);
     assert!(
-        !ok && stderr.contains("Failed to read block proof"),
+        !ok && (stderr.contains("Failed to read block proof")
+            || stderr.contains("Failed to read ELF file")),
         "{stderr}"
     );
 }

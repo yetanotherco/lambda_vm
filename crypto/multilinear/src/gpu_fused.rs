@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use math::field::{element::FieldElement, traits::IsField};
 
-use crate::{fused::Constraints, logup::Interaction, program::Op};
+use crate::{fused::Constraints, gpu::EXT_DEGREE, logup::Interaction, program::Op};
 
 /// The `ACC` op and its no-selector marker. MUST stay in sync with
 /// `crypto/math-cuda/kernels/sumcheck.cu`.
@@ -269,7 +269,9 @@ fn lower_fused_part<B: IsField + 'static>(
                         let raw = base_raw(c)?;
                         let k = base_consts.len() as u32;
                         base_consts.push(raw);
-                        ext_consts.extend_from_slice(&[raw, 0, 0]);
+                        let mut lifted = [0; EXT_DEGREE];
+                        lifted[0] = raw;
+                        ext_consts.extend_from_slice(&lifted);
                         (crate::gpu::op::FIXED, k, 0, [None, None])
                     }
                     Op::Var(slot) => (crate::gpu::op::VAR, slot, 0, [None, None]),
@@ -925,7 +927,7 @@ where
     pub(crate) fn finish(
         self,
     ) -> Result<Result<FusedStepper<'f, E>, crate::Error>, ZerocheckDecline> {
-        use crate::gpu::ext3_from_raw;
+        use crate::gpu::extension_from_raw;
         let Self {
             session,
             queued,
@@ -966,22 +968,22 @@ where
             }
             CORNER_CHECKS.fetch_add(1, Ordering::Relaxed);
         }
-        let from = |limbs: &[u64]| ext3_from_raw::<E>(limbs);
+        let from = |limbs: &[u64]| extension_from_raw::<E>(limbs);
         let side = d + 1;
         let t = if grid_split {
             let mut grid = std::array::from_fn(|_| std::array::from_fn(|_| FieldElement::zero()));
-            for (&(a, b), limbs) in points.iter().zip(t_sums.chunks_exact(3)) {
+            for (&(a, b), limbs) in points.iter().zip(t_sums.chunks_exact(EXT_DEGREE)) {
                 grid[a as usize][b as usize] = from(limbs);
             }
             let low = std::array::from_fn(|i| {
-                let at = (points.len() + i) * 3;
-                from(&t_sums[at..at + 3])
+                let at = (points.len() + i) * EXT_DEGREE;
+                from(&t_sums[at..at + EXT_DEGREE])
             });
             add_low_grid(&mut grid, &low);
             grid.into_iter().map(Vec::from).collect()
         } else {
             let mut grid = vec![vec![FieldElement::<E>::zero(); side]; side];
-            for (&(a, b), limbs) in points.iter().zip(t_sums.chunks_exact(3)) {
+            for (&(a, b), limbs) in points.iter().zip(t_sums.chunks_exact(EXT_DEGREE)) {
                 if a >= 2 || b >= 2 || keep {
                     grid[a as usize][b as usize] = from(limbs);
                 }
@@ -989,7 +991,9 @@ where
             grid
         };
         let u: [[FieldElement<E>; 2]; 2] = core::array::from_fn(|b| {
-            core::array::from_fn(|c| from(&u_sums[(2 * b + c) * 3..(2 * b + c) * 3 + 3]))
+            core::array::from_fn(|c| {
+                from(&u_sums[(2 * b + c) * EXT_DEGREE..(2 * b + c) * EXT_DEGREE + EXT_DEGREE])
+            })
         });
         let second = match second_rho {
             None => None,
@@ -1000,7 +1004,12 @@ where
                 Some(SecondState {
                     rho: rho2,
                     u: core::array::from_fn(|b| {
-                        core::array::from_fn(|c| from(&u2[(2 * b + c) * 3..(2 * b + c) * 3 + 3]))
+                        core::array::from_fn(|c| {
+                            from(
+                                &u2[(2 * b + c) * EXT_DEGREE
+                                    ..(2 * b + c) * EXT_DEGREE + EXT_DEGREE],
+                            )
+                        })
                     }),
                     e_rho: FieldElement::one(),
                 })
@@ -1088,15 +1097,17 @@ where
         B: IsField + math::field::traits::IsSubFieldOf<E> + 'static,
     {
         use crate::fused::BusColumn;
-        use crate::gpu::ext3_raw;
-        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
+        use crate::gpu::extension_raw;
+        use math_cuda::ExtensionField as DeviceExtension;
         use std::time::Instant;
 
         let unsupported = || ZerocheckDecline::new("unsupported fused zerocheck", 0);
 
         // Three rules, or five with a second bus.
         let rules = if input.second.is_some() { 5 } else { 3 };
-        if std::any::TypeId::of::<E>() != std::any::TypeId::of::<Ext3>() || lambdas.len() != rules {
+        if std::any::TypeId::of::<E>() != std::any::TypeId::of::<DeviceExtension>()
+            || lambdas.len() != rules
+        {
             return Err(unsupported());
         }
         let started = Instant::now();
@@ -1172,9 +1183,9 @@ where
             return Err(unsupported());
         }
 
-        let raw = |v: &FieldElement<E>| ext3_raw(v);
+        let raw = |v: &FieldElement<E>| extension_raw(v);
         let flat = |vs: &[FieldElement<E>]| -> Option<Vec<u64>> {
-            let mut out = Vec::with_capacity(vs.len() * 3);
+            let mut out = Vec::with_capacity(vs.len() * EXT_DEGREE);
             for v in vs {
                 out.extend_from_slice(&raw(v)?);
             }
@@ -1373,7 +1384,7 @@ where
     /// The round under way's message: its polynomial at `1..=d + 1`.
     pub(crate) fn message(&mut self) -> Result<Vec<FieldElement<E>>, crate::Error> {
         use crate::fused;
-        use crate::gpu::ext3_from_raw;
+        use crate::gpu::extension_from_raw;
         let failed = |stage| crate::Error::DeviceFailed { stage };
         let j = self.bound.len();
         if j >= self.there {
@@ -1429,7 +1440,7 @@ where
             }
             _ => {
                 let tick = std::time::Instant::now();
-                let from = |limbs: &[u64]| ext3_from_raw::<E>(limbs);
+                let from = |limbs: &[u64]| extension_from_raw::<E>(limbs);
                 let rows = match self.queued.take() {
                     Some(rows) => rows,
                     None => self
@@ -1443,18 +1454,18 @@ where
                     .map_err(|_| failed("fused round"))?;
                 let mut a = vec![FieldElement::<E>::zero(); d + 1];
                 for (k, &node) in self.walked.iter().enumerate() {
-                    a[node as usize] = from(&sums[k * 3..k * 3 + 3]);
+                    a[node as usize] = from(&sums[k * EXT_DEGREE..k * EXT_DEGREE + EXT_DEGREE]);
                 }
                 let nb = self.walked.len();
                 let b = [
-                    from(&sums[nb * 3..nb * 3 + 3]),
-                    from(&sums[nb * 3 + 3..nb * 3 + 6]),
+                    from(&sums[nb * EXT_DEGREE..nb * EXT_DEGREE + EXT_DEGREE]),
+                    from(&sums[nb * EXT_DEGREE + EXT_DEGREE..(nb + 2) * EXT_DEGREE]),
                 ];
                 // The second bus's two sums follow the first's.
                 let b2: Option<[FieldElement<E>; 2]> = self.second.as_ref().map(|_| {
                     [
-                        from(&sums[(nb + 2) * 3..(nb + 2) * 3 + 3]),
-                        from(&sums[(nb + 3) * 3..(nb + 3) * 3 + 3]),
+                        from(&sums[(nb + 2) * EXT_DEGREE..(nb + 2) * EXT_DEGREE + EXT_DEGREE]),
+                        from(&sums[(nb + 3) * EXT_DEGREE..(nb + 3) * EXT_DEGREE + EXT_DEGREE]),
                     ]
                 });
                 let (r_j, rho_j) = (&r[j], &rho[j]);
@@ -1470,7 +1481,7 @@ where
                     // `E^r_j·r_j` vanished: the claim says nothing about `A(1)`, so
                     // it is walked.
                     Err(_) => match self.session.round(&[1]) {
-                        Ok(direct) => from(&direct[0..3]),
+                        Ok(direct) => from(&direct[0..EXT_DEGREE]),
                         Err(_) => return Err(failed("fused round")),
                     },
                 };
@@ -1492,7 +1503,7 @@ where
     /// prefix products, and the fold on the card.
     pub(crate) fn bind(&mut self, s: &FieldElement<E>) -> Result<(), crate::Error> {
         use crate::fused;
-        use crate::gpu::ext3_raw;
+        use crate::gpu::extension_raw;
         let failed = |stage| crate::Error::DeviceFailed { stage };
         let j = self.bound.len();
         let g = self.pending.take().ok_or(failed("fused bind"))?;
@@ -1512,21 +1523,23 @@ where
                 // ── both folds at once ──
                 let tick = std::time::Instant::now();
                 let (s0, s1) = (&self.bound[0], &self.bound[1]);
-                let mut w = [0u64; 12];
+                let mut w = [0u64; 4 * EXT_DEGREE];
                 for a in 0..2u64 {
                     for b in 0..2u64 {
                         let wab = fused::eq1(s0, &FieldElement::<E>::from(a))
                             * fused::eq1(s1, &FieldElement::<E>::from(b));
-                        let at = (2 * a + b) as usize * 3;
-                        let limbs = ext3_raw(&wab).ok_or(failed("fused weights"))?;
-                        w[at..at + 3].copy_from_slice(&limbs);
+                        let at = (2 * a + b) as usize * EXT_DEGREE;
+                        let limbs = extension_raw(&wab).ok_or(failed("fused weights"))?;
+                        w[at..at + EXT_DEGREE].copy_from_slice(&limbs);
                     }
                 }
                 // Rounds 0 and 1's challenges: the rows' bus values are folded by
                 // them (`argue_fused::bus_rows`).
-                let mut challenges = [0u64; 6];
-                challenges[..3].copy_from_slice(&ext3_raw(s0).ok_or(failed("fused weights"))?);
-                challenges[3..].copy_from_slice(&ext3_raw(s1).ok_or(failed("fused weights"))?);
+                let mut challenges = [0u64; 2 * EXT_DEGREE];
+                challenges[..EXT_DEGREE]
+                    .copy_from_slice(&extension_raw(s0).ok_or(failed("fused weights"))?);
+                challenges[EXT_DEGREE..]
+                    .copy_from_slice(&extension_raw(s1).ok_or(failed("fused weights"))?);
                 self.session
                     .fold2(&w, &challenges)
                     .map_err(|_| failed("fused double fold"))?;
@@ -1534,7 +1547,7 @@ where
             }
             _ => {
                 let tick = std::time::Instant::now();
-                let limbs = ext3_raw(s).ok_or(failed("fused challenge"))?;
+                let limbs = extension_raw(s).ok_or(failed("fused challenge"))?;
                 self.session
                     .fold(&limbs, j + 1 < self.there)
                     .map_err(|_| failed("fused fold"))?;
@@ -1550,7 +1563,7 @@ where
     pub(crate) fn into_factors(
         mut self,
     ) -> Result<(Vec<crate::mle::Mle<E>>, FusedTimes), crate::Error> {
-        use crate::gpu::ext3_from_raw;
+        use crate::gpu::extension_from_raw;
         let failed = |stage| crate::Error::DeviceFailed { stage };
         if self.bound.len() != self.there {
             return Err(failed("fused factor values"));
@@ -1562,8 +1575,13 @@ where
         let mut factors: Vec<crate::mle::Mle<E>> = Vec::with_capacity(values.len() + 2);
         for factor in &values {
             factors.push(
-                crate::mle::Mle::new(factor.chunks_exact(3).map(ext3_from_raw::<E>).collect())
-                    .map_err(|_| failed("fused factor values"))?,
+                crate::mle::Mle::new(
+                    factor
+                        .chunks_exact(EXT_DEGREE)
+                        .map(extension_from_raw::<E>)
+                        .collect(),
+                )
+                .map_err(|_| failed("fused factor values"))?,
             );
         }
         let mut weights = vec![
@@ -1696,7 +1714,9 @@ mod tests {
         // 2 roots → 2 ACC nodes; 6 steps.
         assert_eq!(lowered.nodes.len(), 2 * 8);
         assert_eq!(lowered.base_consts, vec![3]);
-        assert_eq!(lowered.ext_consts, vec![3, 0, 0]);
+        let mut expected = [0; EXT_DEGREE];
+        expected[0] = 3;
+        assert_eq!(lowered.ext_consts, expected);
         for (x, y, s) in [(2u64, 5u64, 1u64), (7, 7, 0), (4, 9, 3)] {
             let want = (FB::from(x) * FB::from(y) + FB::from(3u64))
                 + FB::from(10u64) * (FB::from(x) - FB::from(y)) * FB::from(s);
