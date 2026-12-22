@@ -4591,11 +4591,12 @@ pub(crate) struct Macros {
 const MACROS_MAGIC: &[u8; 8] = b"DBMAC004";
 
 /// The width in bytes of the suite's macro digests (the header's and each record's). A file
-/// states its width (the byte after the magic); a file of another width is refused by name.
-pub(crate) const MACRO_DIGEST: usize = 32;
+/// states its width (the byte after the magic); a file of another width is refused by name. The
+/// key suite's width: 32 (BLAKE3), 40 under `blake2b-320` (BLAKE2b-320).
+pub(crate) const MACRO_DIGEST: usize = crate::lfm::verifier_key::KEY_DIGEST_BYTES;
 
-/// A macro digest of the suite.
-pub(crate) type MacroDigest = [u8; MACRO_DIGEST];
+/// A macro digest of the suite: the key suite's digest, what a verifier key pins the file by.
+pub(crate) type MacroDigest = KeyDigest;
 
 /// The bytes before a macro file's header: the magic, the digest width, the header's digest and
 /// the header's length.
@@ -4609,16 +4610,32 @@ enum MacroPart {
 }
 
 /// The suite's digest of `pieces` (concatenated) as `part`: the one place a macro file's hash is
-/// chosen (BLAKE3 in its derive-key mode, a context per part).
+/// chosen. The 128-bit suite: BLAKE3 in its derive-key mode, a context per part. The 160-bit suite
+/// (`blake2b-320`): BLAKE2b-320 of a keyed prefix, the context's length (one byte) and the context,
+/// then the pieces; the two contexts have the same length and differ, so neither part's input is
+/// a prefix of the other's.
 fn macro_hash(part: MacroPart, pieces: &[&[u8]]) -> MacroDigest {
-    let mut h = blake3::Hasher::new_derive_key(match part {
+    let context = match part {
         MacroPart::Header => "lambda-vm DBMAC004 header",
         MacroPart::Record => "lambda-vm DBMAC004 record",
-    });
-    for p in pieces {
-        h.update(p);
+    };
+    #[cfg(not(feature = "blake2b-320"))]
+    {
+        let mut h = blake3::Hasher::new_derive_key(context);
+        for p in pieces {
+            h.update(p);
+        }
+        *h.finalize().as_bytes()
     }
-    *h.finalize().as_bytes()
+    #[cfg(feature = "blake2b-320")]
+    {
+        let mut h = crate::lfm::verifier_key::KeyHasher::new();
+        h.update(&[context.len() as u8]).update(context.as_bytes());
+        for p in pieces {
+            h.update(p);
+        }
+        h.finalize()
+    }
 }
 
 /// A header's digest: of the magic, the digest width, the header's length and the header.
@@ -5696,17 +5713,20 @@ mod tests {
         let mut d = good.clone();
         d[MACROS_TOP - 8] ^= 1;
         assert!(refused(&d).contains(differs));
+        // The other suite's width (40 in the 128-bit suite, 32 in the 160-bit one) is refused by
+        // name.
+        let other = if MACRO_DIGEST == 32 { 40 } else { 32 };
         let mut d = good.clone();
-        d[8] = 40;
-        assert!(refused(&d).contains("a DBMAC004 file of 40-byte digests"));
+        d[8] = other;
+        assert!(refused(&d).contains(&format!("a DBMAC004 file of {other}-byte digests")));
         // The header's digest is of its own domain: the same bytes hashed as a record (or with
-        // plain BLAKE3) are not it.
+        // the plain suite hash) are not it.
         let hl = u64::from_le_bytes(good[MACROS_TOP - 8..MACROS_TOP].try_into().unwrap()) as usize;
         let head = &good[MACROS_TOP..MACROS_TOP + hl];
         let header = macro_header_digest(head);
         assert_eq!(good[9..9 + MACRO_DIGEST], header);
         assert_ne!(macro_hash(MacroPart::Record, &[head]), header);
-        assert_ne!(*blake3::hash(head).as_bytes(), header);
+        assert_ne!(crate::lfm::verifier_key::key_digest(head), header);
         let mut d = good.clone();
         d[0] = b'X';
         assert!(refused(&d).contains("not a DBMAC004 file"));

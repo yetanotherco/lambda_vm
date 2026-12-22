@@ -115,23 +115,6 @@ pub fn key_digest(bytes: &[u8]) -> KeyDigest {
     KeyHasher::new().update(bytes).finalize()
 }
 
-/// What a key pins a release macro file (`DBMAC003`) by: the key suite's digest of the file after
-/// its magic and its header digest, once that header (the BLAKE3 of the same bytes) is checked.
-/// In the 128-bit suite it is that BLAKE3 itself, as every 128-bit key pins it.
-pub fn macro_file_pin(file: &[u8]) -> Result<KeyDigest, String> {
-    if file.len() < 48 || &file[..8] != b"DBMAC003" {
-        return Err("not a DBMAC003 file".into());
-    }
-    let header: [u8; 32] = file[8..40].try_into().expect("32 bytes");
-    if *blake3::hash(&file[40..]).as_bytes() != header {
-        return Err("the macro digest differs from its header".into());
-    }
-    #[cfg(not(feature = "blake2b-320"))]
-    return Ok(header);
-    #[cfg(feature = "blake2b-320")]
-    Ok(key_digest(&file[40..]))
-}
-
 /// A digest in lowercase hex.
 pub fn key_hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()

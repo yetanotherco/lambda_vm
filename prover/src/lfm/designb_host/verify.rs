@@ -116,10 +116,10 @@ pub(crate) fn check_macros_pin(
 #[cfg(any(test, feature = "canon-tiers"))]
 fn macros_pin_holds(
     path: &str,
-    digest: &[u8; 32],
+    digest: &KeyDigest,
     key: Option<&super::super::verifier_key::VerifierKey>,
 ) -> Result<(), String> {
-    let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hex = |d: &KeyDigest| super::super::verifier_key::key_hex(d);
     match key.and_then(|k| k.designb_macros()) {
         Some(pin) if pin == *digest => Ok(()),
         Some(pin) => Err(format!(
@@ -2954,9 +2954,10 @@ mod tests {
     /// under the key that pins them they are taken.
     #[test]
     fn macros_pin_refuses_no_key_no_pin_and_another_pin() {
+        use super::super::super::verifier_key::KEY_DIGEST_BYTES;
         use super::super::super::verifier_key::VerifierKey;
-        let digest = [0xab; 32];
-        let ab = "ab".repeat(32);
+        let digest = [0xab; KEY_DIGEST_BYTES];
+        let ab = "ab".repeat(KEY_DIGEST_BYTES);
         let why = macros_pin_holds("m.bin", &digest, None).unwrap_err();
         let unpinned = format!(
             "the design B release macros m.bin (digest {ab}): the verifier key pins no release \
@@ -2968,13 +2969,13 @@ mod tests {
             macros_pin_holds("m.bin", &digest, Some(&bare)).unwrap_err(),
             unpinned
         );
-        let other = VerifierKey::new(b"elf").with_designb_macros([0xcd; 32]);
+        let other = VerifierKey::new(b"elf").with_designb_macros([0xcd; KEY_DIGEST_BYTES]);
         assert_eq!(
             macros_pin_holds("m.bin", &digest, Some(&other)).unwrap_err(),
             format!(
                 "the design B release macros m.bin (digest {ab}) are not the ones the verifier \
                  key pins ({}): refused",
-                "cd".repeat(32)
+                "cd".repeat(KEY_DIGEST_BYTES)
             )
         );
         let pinned = VerifierKey::new(b"elf").with_designb_macros(digest);
