@@ -322,9 +322,11 @@ fn prove_retry(pause: RetryPause) -> BlockProved<Fp, Ext> {
     let proved = prove_committed(committed, &config, honest()).expect("phase B");
     let pinned = bytes(&reference);
     use sha3::{Digest, Sha3_256};
+    // Last moved by route 2's canonical first-fit bins (table order, no size sort) in
+    // `argue_plan_packed`: this config's 2^2-cell bins pack in another order.
     assert_eq!(
         format!("{:x}", Sha3_256::digest(&pinned)),
-        "df4a9e10be4e9a720b7229b2e0c76ce2d23c937d6d1e0cfe8278196cf0e3a8d4",
+        "47b3d4800f3b938991c9c489047de79b931161f9388b873d1fc3f7ca3df3b0eb",
     );
     assert_eq!(bytes(&proved), pinned);
     verify_local(&airs, &block, &config, &proved).expect("proof verifies");

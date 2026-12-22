@@ -164,6 +164,39 @@ pub const B3L_ROUND_ROWS_PER_OP: usize = 7;
 /// Threads a block for the lean round kernel.
 const B3L_BLOCK: u32 = 128;
 
+/// One twelve-round BLAKE2b compression as the lean `B2L_ROUND` fill reads it
+/// (`multilinear::records::B2lRoundOp`): its chaining value, its 16 message
+/// words, the counter's low word, the final flag (0 or 1) and its tag on the
+/// round chain. Round 0's work vector is `h ‖ IV` with `t` and the flag
+/// folded in (RFC 7693 `init`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct B2lOpC {
+    pub h: [u64; 8],
+    pub m: [u64; 16],
+    pub t: u64,
+    pub last: u64,
+    pub tag: u64,
+}
+
+const _: () = {
+    assert!(size_of::<B2lOpC>() == 216);
+    assert!(std::mem::offset_of!(B2lOpC, t) == 192);
+    assert!(std::mem::offset_of!(B2lOpC, tag) == 208);
+};
+
+/// `B2L_ROUND`'s columns (`prover/src/lfm/blake2b_lean.rs`,
+/// `round::NUM_COLUMNS`).
+pub const B2L_ROUND_COLUMNS: usize = 461;
+/// Rows a BLAKE2b compression fills in the round table.
+pub const B2L_ROUND_ROWS_PER_OP: usize = 12;
+/// `B2L_SPREAD`'s columns and rows (`blake2b_lean::spread`): `K`, `S`, `M`,
+/// `M2` over 2^17 rows.
+pub const B2L_SPREAD_COLUMNS: usize = 4;
+pub const B2L_SPREAD_ROWS: usize = 1 << 17;
+/// Threads a block for the B2L kernels.
+const B2L_BLOCK: u32 = 128;
+
 /// One SHIFT op (the prover's `ShiftOperation`): the full shift amount, the
 /// input as four 16-bit halves, the amount's low byte, and flags 0 or 1.
 #[repr(C)]
@@ -204,6 +237,7 @@ unsafe impl DeviceRepr for DecodeRunC {}
 unsafe impl DeviceRepr for KeccakOpC {}
 unsafe impl DeviceRepr for KeccakOpInC {}
 unsafe impl DeviceRepr for B3lOpC {}
+unsafe impl DeviceRepr for B2lOpC {}
 unsafe impl DeviceRepr for ShiftOpC {}
 
 impl DecodeRunC {
@@ -237,6 +271,9 @@ struct Module {
     keccak_rnd: CudaFunction,
     keccak_rnd_in: CudaFunction,
     b3l_round: CudaFunction,
+    b2l_round: CudaFunction,
+    b2l_spread_prep: CudaFunction,
+    b2l_spread_count: CudaFunction,
     lfm_values: CudaFunction,
     lfm_bitdec: CudaFunction,
 }
@@ -255,6 +292,9 @@ fn module() -> Result<&'static Module> {
         keccak_rnd: module.load_function("fill_keccak_rnd")?,
         keccak_rnd_in: module.load_function("fill_keccak_rnd_in")?,
         b3l_round: module.load_function("fill_b3l_round")?,
+        b2l_round: module.load_function("fill_b2l_round")?,
+        b2l_spread_prep: module.load_function("fill_b2l_spread_prep")?,
+        b2l_spread_count: module.load_function("fill_b2l_spread_count")?,
         lfm_values: module.load_function("fill_lfm_values")?,
         lfm_bitdec: module.load_function("fill_lfm_bitdec")?,
         _module: module,
@@ -554,6 +594,16 @@ pub enum RecordsInput<'a> {
         skip: usize,
         rows: usize,
     },
+    /// `B2L_ROUND`'s rows `[skip, skip + rows)` of the table `ops` make, 12
+    /// rows an op; rows past the last op zero.
+    B2lRound {
+        ops: &'a [B2lOpC],
+        skip: usize,
+        rows: usize,
+    },
+    /// `B2L_SPREAD` (`rows` = 2^17): its preprocessed `K`, `S` and the
+    /// counts of every spread lookup of the round rows `ops` make, 12 an op.
+    B2lSpread { ops: &'a [B2lOpC], rows: usize },
     /// An LFM recursion chip's `rows` rows: `prefix` (its preprocessed
     /// columns, packed narrow, every row) widened into the first columns, then
     /// the columns `kind` writes from `values` (`real` rows of
@@ -608,6 +658,8 @@ impl std::fmt::Debug for RecordsInput<'_> {
             Self::Cpu { .. } => "CPU",
             Self::Shift { .. } => "SHIFT",
             Self::B3lRound { .. } => "B3L_ROUND",
+            Self::B2lRound { .. } => "B2L_ROUND",
+            Self::B2lSpread { .. } => "B2L_SPREAD",
             Self::LfmChip { .. } => "LFM_CHIP",
         };
         write!(
@@ -627,6 +679,8 @@ impl RecordsInput<'_> {
             | Self::Cpu { rows, .. }
             | Self::Shift { rows, .. }
             | Self::B3lRound { rows, .. }
+            | Self::B2lRound { rows, .. }
+            | Self::B2lSpread { rows, .. }
             | Self::LfmChip { rows, .. } => *rows,
         }
     }
@@ -639,6 +693,8 @@ impl RecordsInput<'_> {
             Self::Cpu { .. } => CPU_IN_ROW_COLUMNS,
             Self::Shift { .. } => SHIFT_COLUMNS,
             Self::B3lRound { .. } => B3L_ROUND_COLUMNS,
+            Self::B2lRound { .. } => B2L_ROUND_COLUMNS,
+            Self::B2lSpread { .. } => B2L_SPREAD_COLUMNS,
             Self::LfmChip { prefix, kind, .. } => prefix.cols() + kind.cols(),
         }
     }
@@ -654,6 +710,7 @@ impl RecordsInput<'_> {
             }
             Self::Shift { records, .. } => records.iter().map(|piece| size_of_val(*piece)).sum(),
             Self::B3lRound { ops, .. } => size_of_val(*ops),
+            Self::B2lRound { ops, .. } | Self::B2lSpread { ops, .. } => size_of_val(*ops),
             Self::LfmChip { prefix, values, .. } => {
                 let (data, offsets, widths) = prefix.parts();
                 size_of_val(data)
@@ -671,6 +728,7 @@ impl RecordsInput<'_> {
             Self::Cpu { logs, .. } => logs.iter().map(|piece| piece.len()).sum(),
             Self::Shift { records, .. } => records.iter().map(|piece| piece.len()).sum(),
             Self::B3lRound { ops, .. } => ops.len(),
+            Self::B2lRound { ops, .. } | Self::B2lSpread { ops, .. } => ops.len(),
             Self::LfmChip { real, .. } => *real,
         }
     }
@@ -837,7 +895,10 @@ fn source_of(records: &RecordsInput<'_>) -> crate::pinned::UploadSource {
     use crate::pinned::UploadSource as S;
     match records {
         RecordsInput::Cpu { .. } => S::CpuLogs,
-        RecordsInput::KeccakRnd { .. } | RecordsInput::B3lRound { .. } => S::RoundOps,
+        RecordsInput::KeccakRnd { .. }
+        | RecordsInput::B3lRound { .. }
+        | RecordsInput::B2lRound { .. }
+        | RecordsInput::B2lSpread { .. } => S::RoundOps,
         RecordsInput::LfmChip { .. } => S::LfmChip,
         _ => S::MemoryRows,
     }
@@ -859,7 +920,10 @@ fn fill_col_major_into_counted(
         records.len() <= records.rows()
             || matches!(
                 records,
-                RecordsInput::KeccakRnd { .. } | RecordsInput::B3lRound { .. }
+                RecordsInput::KeccakRnd { .. }
+                    | RecordsInput::B3lRound { .. }
+                    | RecordsInput::B2lRound { .. }
+                    | RecordsInput::B2lSpread { .. }
             )
     );
     if records.rows() == 0 {
@@ -925,6 +989,16 @@ fn fill_col_major_into_counted(
             let ops_dev = upload(stream, ops)?;
             launch_b3l_round(stream, &m.b3l_round, &ops_dev, nops, skip, rows, dst)
         }
+        RecordsInput::B2lRound { ops, skip, rows } => {
+            let nops = u32::try_from(ops.len()).map_err(|_| crate::invalid_value())?;
+            let ops_dev = upload(stream, ops)?;
+            launch_b2l_round(stream, m, &ops_dev, nops, skip, rows, dst)
+        }
+        RecordsInput::B2lSpread { ops, rows } => {
+            let nops = u32::try_from(ops.len()).map_err(|_| crate::invalid_value())?;
+            let ops_dev = upload(stream, ops)?;
+            launch_b2l_spread(stream, m, &ops_dev, nops, rows, dst)
+        }
         RecordsInput::LfmChip { .. } => {
             let staged = stage(stream, records)?;
             launch_staged(stream, &staged, records.rows(), dst, checks)
@@ -982,6 +1056,79 @@ fn launch_b3l_round(
     Ok(())
 }
 
+/// `B2L_ROUND`'s launch over ops already on the card: one thread a row, so a
+/// column's stores coalesce.
+fn launch_b2l_round(
+    stream: &Arc<CudaStream>,
+    m: &Module,
+    ops: &CudaSlice<B2lOpC>,
+    nops: u32,
+    skip: usize,
+    rows: usize,
+    dst: &mut CudaViewMut<u64>,
+) -> Result<()> {
+    let (skip_u64, rows_u64) = (skip as u64, rows as u64);
+    unsafe {
+        stream
+            .launch_builder(&m.b2l_round)
+            .arg(ops)
+            .arg(&nops)
+            .arg(&skip_u64)
+            .arg(&rows_u64)
+            .arg(dst)
+            .launch(LaunchConfig {
+                grid_dim: (row_grid(rows, B2L_BLOCK)?, 1, 1),
+                block_dim: (B2L_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+    }
+    Ok(())
+}
+
+/// `B2L_SPREAD`'s launches over ops already on the card: its `K`, `S` and
+/// zeroed counts, one thread a row; then every round row's spread lookups
+/// added into the counts, one thread a round row (12 an op).
+fn launch_b2l_spread(
+    stream: &Arc<CudaStream>,
+    m: &Module,
+    ops: &CudaSlice<B2lOpC>,
+    nops: u32,
+    rows: usize,
+    dst: &mut CudaViewMut<u64>,
+) -> Result<()> {
+    ensure_eq!(rows, B2L_SPREAD_ROWS, "B2L_SPREAD's rows");
+    let rows_u64 = rows as u64;
+    unsafe {
+        stream
+            .launch_builder(&m.b2l_spread_prep)
+            .arg(&rows_u64)
+            .arg(&mut *dst)
+            .launch(LaunchConfig {
+                grid_dim: (row_grid(rows, B2L_BLOCK)?, 1, 1),
+                block_dim: (B2L_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+    }
+    let round_rows = nops as usize * B2L_ROUND_ROWS_PER_OP;
+    if round_rows == 0 {
+        return Ok(());
+    }
+    unsafe {
+        stream
+            .launch_builder(&m.b2l_spread_count)
+            .arg(ops)
+            .arg(&nops)
+            .arg(&rows_u64)
+            .arg(dst)
+            .launch(LaunchConfig {
+                grid_dim: (row_grid(round_rows, B2L_BLOCK)?, 1, 1),
+                block_dim: (B2L_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+    }
+    Ok(())
+}
+
 /// A CPU table's logs on the card: copied up for this table, or a CPU chunk
 /// the card-rows cache holds ([`crate::card_rows`]), by its address.
 pub(crate) enum CpuLogsOnCard {
@@ -1012,6 +1159,15 @@ pub(crate) enum Staged<'a> {
         ops: CudaSlice<B3lOpC>,
         nops: u32,
         skip: usize,
+    },
+    B2lRound {
+        ops: CudaSlice<B2lOpC>,
+        nops: u32,
+        skip: usize,
+    },
+    B2lSpread {
+        ops: CudaSlice<B2lOpC>,
+        nops: u32,
     },
     /// An LFM chip table's prefix (its packed bytes, offsets and widths) and
     /// values on the card ([`RecordsInput::LfmChip`]).
@@ -1057,6 +1213,15 @@ fn stage_counted<'a>(stream: &Arc<CudaStream>, records: RecordsInput<'a>) -> Res
             nops: u32::try_from(ops.len()).map_err(|_| crate::invalid_value())?,
             ops: upload(stream, ops)?,
             skip,
+        },
+        RecordsInput::B2lRound { ops, skip, .. } => Staged::B2lRound {
+            nops: u32::try_from(ops.len()).map_err(|_| crate::invalid_value())?,
+            ops: upload(stream, ops)?,
+            skip,
+        },
+        RecordsInput::B2lSpread { ops, .. } => Staged::B2lSpread {
+            nops: u32::try_from(ops.len()).map_err(|_| crate::invalid_value())?,
+            ops: upload(stream, ops)?,
         },
         RecordsInput::LfmChip {
             prefix,
@@ -1142,6 +1307,10 @@ pub(crate) fn launch_staged(
         Staged::B3lRound { ops, nops, skip } => {
             launch_b3l_round(stream, &m.b3l_round, ops, *nops, *skip, rows, dst)
         }
+        Staged::B2lRound { ops, nops, skip } => {
+            launch_b2l_round(stream, m, ops, *nops, *skip, rows, dst)
+        }
+        Staged::B2lSpread { ops, nops } => launch_b2l_spread(stream, m, ops, *nops, rows, dst),
         Staged::LfmChip {
             data,
             offsets,

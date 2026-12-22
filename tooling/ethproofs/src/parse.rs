@@ -77,7 +77,7 @@ pub(crate) fn converted_hash(stdout: &str) -> Option<BlockHash> {
     block_hash(line.split_once(" state root ")?.0)
 }
 
-/// The compression profile in a published proof's header (1 to 4).
+/// The compression profile in a published proof's header (1 to 5).
 pub(crate) fn proof_profile(proof: &[u8]) -> Option<u8> {
     match proof.strip_prefix(b"LVBLOCK3")? {
         [5 | 0x83, profile, ..] => Some(*profile),

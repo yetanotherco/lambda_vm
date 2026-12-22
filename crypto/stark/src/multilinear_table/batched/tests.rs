@@ -364,8 +364,9 @@ fn shape(num_vars: usize, input_vars: usize) -> ArgueShape {
 
 // ─── the plan ─────────────────────────────────────────────────────────────
 
-/// First-fit-decreasing by `k`, ties by index; a table at or over the cap
-/// alone; bins in the order they open, each in table order.
+/// First-fit in table order (route 2's canonical first-fit, piece 4: no size
+/// sort); a table at or over the cap alone; bins in the order they open, each
+/// in table order.
 #[test]
 fn the_plan_packs_first_fit_decreasing() {
     let shapes = [
@@ -378,9 +379,10 @@ fn the_plan_packs_first_fit_decreasing() {
         shape(3, 5),  // 32
     ];
     let plan = argue_plan(&shapes, 6); // cap 64
-    // Order: 5 (alone), 1 (64 fills a bin), 3 (32), 6 (32 joins 3), 0 (16),
-    // 4 (8 joins 0), 2 (4 joins 0).
-    assert_eq!(plan.bins, vec![vec![5], vec![1], vec![3, 6], vec![0, 2, 4]]);
+    // Table order (piece 4 dropped the size sort; this pin was left stale):
+    // 0 (16) opens a bin, 1 (64) one of its own, 2 (4), 3 (32) and 4 (8) join
+    // 0's (60 of 64), 5 alone (over the cap), 6 (32) fits no open bin.
+    assert_eq!(plan.bins, vec![vec![0, 2, 3, 4], vec![1], vec![5], vec![6]]);
     assert_eq!(plan.num_vars, 8);
     assert_eq!(plan.degree, 2);
     // A roomy cap puts every table in one bin.
@@ -388,18 +390,10 @@ fn the_plan_packs_first_fit_decreasing() {
         argue_plan(&shapes, 27).bins,
         vec![vec![0, 1, 2, 3, 4, 5, 6]]
     );
-    // A cap of one cell: every table alone, largest first.
+    // A cap of one cell: every table alone, in table order (piece 4).
     assert_eq!(
         argue_plan(&shapes, 0).bins,
-        vec![
-            vec![5],
-            vec![1],
-            vec![3],
-            vec![6],
-            vec![0],
-            vec![4],
-            vec![2]
-        ]
+        (0..7).map(|t| vec![t]).collect::<Vec<_>>()
     );
 }
 

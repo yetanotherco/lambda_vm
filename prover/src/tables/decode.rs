@@ -481,7 +481,7 @@ fn decode_rows(instructions: usize) -> usize {
 /// and then handed out as copies ([`Self::columns`]).
 pub(crate) struct Decoded {
     elf: Arc<[u8]>,
-    elf_digest: std::sync::OnceLock<[u8; 32]>,
+    elf_digest: std::sync::OnceLock<multilinear::whir_commit::Commitment>,
     instructions: Instructions,
     columns: std::sync::OnceLock<Vec<Vec<FE>>>,
 }
@@ -501,7 +501,7 @@ impl Decoded {
     }
 
     /// The transcript digest of the same ELF whose bytes key the cache.
-    pub(crate) fn elf_digest(&self) -> &[u8; 32] {
+    pub(crate) fn elf_digest(&self) -> &multilinear::whir_commit::Commitment {
         self.elf_digest
             .get_or_init(|| crate::statement::elf_digest(&self.elf))
     }

@@ -226,6 +226,7 @@ where
             None,
             CsProbe::default(),
             local,
+            None,
         )?;
         let mut tables = block.tables.into_iter();
         let mut digests = block.local.as_ref().map(|local| local.digests.iter());
@@ -274,6 +275,8 @@ where
                     indexed_level: false,
                     inproc: None,
                     owner_admission: false,
+                    canon: None,
+                    argued_hook: None,
                 },
             ));
         }

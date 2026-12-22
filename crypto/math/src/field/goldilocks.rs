@@ -318,6 +318,45 @@ pub(crate) fn dot_product_3(a0: u64, b0: u64, a1: u64, b1: u64, a2: u64, b2: u64
     reduced
 }
 
+/// Compute a0*b0 + a1*b1 + a2*b2 + a3*b3 mod p in a single reduction pass.
+///
+/// Accumulates four u128 products, tracking overflow count (at most 3).
+/// Each overflow adds 2^128 mod p = EPSILON^2 to the result. This is the
+/// building block for the quartic extension's multiplication.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn dot_product_4(
+    a0: u64,
+    b0: u64,
+    a1: u64,
+    b1: u64,
+    a2: u64,
+    b2: u64,
+    a3: u64,
+    b3: u64,
+) -> u64 {
+    let prod0 = (a0 as u128) * (b0 as u128);
+    let prod1 = (a1 as u128) * (b1 as u128);
+    let prod2 = (a2 as u128) * (b2 as u128);
+    let prod3 = (a3 as u128) * (b3 as u128);
+
+    let (s01, o1) = prod0.overflowing_add(prod1);
+    let (s012, o2) = s01.overflowing_add(prod2);
+    let (s0123, o3) = s012.overflowing_add(prod3);
+    let overflow_count = (o1 as u64) + (o2 as u64) + (o3 as u64);
+
+    let mut reduced = reduce128(s0123);
+    if overflow_count > 0 {
+        // Safety: reduced < 2^64 and EPSILON_SQ < p on every add.
+        branch_hint();
+        const EPSILON_SQ: u64 = EPSILON.wrapping_mul(EPSILON);
+        for _ in 0..overflow_count {
+            reduced = unsafe { add_no_canonicalize_trashing_input(reduced, EPSILON_SQ) };
+        }
+    }
+    reduced
+}
+
 /// Multiply a raw u64 field element by 7 (the Fp2 non-residue).
 /// Uses 7 = 8 - 1 for a straight-line computation.
 #[inline(always)]

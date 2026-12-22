@@ -196,8 +196,9 @@ fn group_with_a_short_table(
         .expect("a group with a short constrained table")
 }
 
-/// ★ The block round-trips under the batched argue at one group and at many,
-/// carrying one argue a group and no per-table argument. The format is the
+/// ★ The block round-trips under the batched argue at two groups (the least
+/// the slot plan makes: the page group stands alone) and at many, carrying one
+/// argue a group and no per-table argument. The format is the
 /// verifier's: a batched proof under the per-table format is refused, and the
 /// reverse.
 #[test]
@@ -208,7 +209,7 @@ fn a_block_argued_batched_proves_and_verifies() {
         &one_group(BATCHED),
         &options(MaxRowsConfig::default(), 16),
     );
-    assert_eq!(proof.argues.len(), 1);
+    assert_eq!((proof.argues.len(), proof.groups.len()), (2, 2));
     assert!(proof.proof.tables.is_empty());
     assert!(verify(&proof, &elf, &one_group(BATCHED)));
     assert!(!verify(&proof, &elf, &one_group(PER_TABLE)));

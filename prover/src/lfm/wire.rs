@@ -21,7 +21,7 @@ use multilinear::gkr::{GkrProof, LayerProof};
 use multilinear::gkr_lockstep::{LockstepLayer, LockstepProof, TreeHalves};
 use multilinear::stacked_eval::StackedProof;
 use multilinear::sumcheck::{RoundProof as SumcheckRound, SumcheckProof};
-use multilinear::whir_chain::{ChainProof, ChainRound, RoundNonces, RoundOpenings};
+use multilinear::whir_chain::{ChainProof, ChainRound, PathForm, RoundNonces, RoundOpenings};
 use multilinear::whir_commit::{Commitment, CosetOpening};
 use multilinear::whir_round::{GroupedRoundProof, RoundProof};
 use stark::multilinear_table::batched::BatchedArgue;
@@ -53,6 +53,87 @@ pub struct Out {
     seen: Option<std::collections::BTreeMap<Commitment, u64>>,
     tight: bool,
     path_len: Option<usize>,
+    /// Depth-3 guard probe: the tight body's bytes by part.
+    pub(crate) acc: TightParts,
+}
+
+/// Depth-3 guard probe (D-ROUTE2-DEPTH3-GUARD piece 1): a tight body's bytes by part. The exact
+/// side is measured while [`encode_tight`] writes; the bound side is [`tight_bytes_max`]'s walk
+/// over the shape alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TightParts {
+    pub state: usize,
+    pub roots: usize,
+    pub whir_msgs: usize,
+    pub successor: usize,
+    pub nonces: usize,
+    pub open_values: usize,
+    pub path_bitmaps: usize,
+    pub merkle: usize,
+    pub final_value: usize,
+    pub bus_sparse: usize,
+    pub gkr_sparse: usize,
+    pub sumchecks: usize,
+    pub factors: usize,
+    pub reduces: usize,
+    pub answers: usize,
+    /// Diagnostics, not bytes: digests on the wire, new digests (exact) or the most that can be new
+    /// (bound), trees, nonces, sparse and factor slots.
+    pub merkle_slots: usize,
+    pub merkle_new: usize,
+    pub trees: usize,
+    pub nonce_count: usize,
+    pub chains: usize,
+}
+
+impl TightParts {
+    pub(crate) fn total(&self) -> usize {
+        self.state
+            + self.roots
+            + self.whir_msgs
+            + self.successor
+            + self.nonces
+            + self.open_values
+            + self.path_bitmaps
+            + self.merkle
+            + self.final_value
+            + self.bus_sparse
+            + self.gkr_sparse
+            + self.sumchecks
+            + self.factors
+            + self.reduces
+            + self.answers
+    }
+}
+
+macro_rules! part {
+    ($out:expr, $f:ident, $e:expr) => {{
+        let before = $out.bytes.len();
+        let r = $e;
+        $out.acc.$f += $out.bytes.len() - before;
+        r
+    }};
+}
+
+fn varint_len(v: u64) -> usize {
+    (64 - v.leading_zeros() as usize).div_ceil(7).max(1)
+}
+
+/// A digest (a root or a Merkle node) on the tight wire: 32 bytes, 40 under `blake2b-320`
+/// ([`Commitment`]'s [`Wire`]).
+const NODE_BYTES: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+
+/// An extension element on the wire: 24 bytes (cubic), 32 under `ext4` ([`FEE`]'s [`Wire`]).
+const EXT_BYTES: usize = 8 * crate::tables::types::EXT_DEGREE;
+
+/// A claim reduction's bytes on the wire (`ReduceProof`'s generic [`Wire`]) for a table of
+/// `num_vars` variables and `columns` committed columns: a degree-2 sumcheck of `num_vars` rounds
+/// (`claim_reduce::verify` checks two evaluations a round) and one value per column.
+fn reduce_proof_bytes(num_vars: usize, columns: usize) -> usize {
+    varint_len(num_vars as u64)
+        + num_vars * (varint_len(2) + 2 * EXT_BYTES)
+        + varint_len(columns as u64)
+        + EXT_BYTES * columns
 }
 
 impl Out {
@@ -62,6 +143,7 @@ impl Out {
             seen: dedup.then(std::collections::BTreeMap::new),
             tight: false,
             path_len: None,
+            acc: TightParts::default(),
         }
     }
 
@@ -244,14 +326,15 @@ impl Wire for u32 {
 }
 
 impl Wire for Commitment {
-    const MIN_BYTES: usize = 32;
+    const MIN_BYTES: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
 
     fn put(&self, out: &mut Out) {
         out.extend_from_slice(self);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, String> {
-        let mut d = [0u8; 32];
-        d.copy_from_slice(r.take(32)?);
+        // The node width: 32 bytes, 40 under `blake2b-320` (what `put` writes).
+        let mut d = [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
+        d.copy_from_slice(r.take(multilinear::whir_hash::WHIR_DIGEST_BYTES)?);
         Ok(d)
     }
 }
@@ -275,7 +358,7 @@ impl Wire for FE {
 }
 
 impl Wire for FEE {
-    const MIN_BYTES: usize = 24;
+    const MIN_BYTES: usize = 8 * crate::tables::types::EXT_DEGREE;
 
     fn put(&self, out: &mut Out) {
         for c in self.value() {
@@ -283,11 +366,11 @@ impl Wire for FEE {
         }
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, String> {
-        Ok(FieldElement::<E>::new([
-            FE::get(r)?,
-            FE::get(r)?,
-            FE::get(r)?,
-        ]))
+        let mut c = [FE::zero(); crate::tables::types::EXT_DEGREE];
+        for x in c.iter_mut() {
+            *x = FE::get(r)?;
+        }
+        Ok(FieldElement::<E>::new(c))
     }
 }
 
@@ -456,7 +539,7 @@ fn factor_mode(values: &[FEE]) -> u8 {
     let zeroes = values.iter().filter(|v| **v == FEE::zero()).count();
     if zeroes == values.len() {
         0
-    } else if 24 * zeroes > values.len().div_ceil(8) {
+    } else if 8 * crate::tables::types::EXT_DEGREE * zeroes > values.len().div_ceil(8) {
         1
     } else {
         2
@@ -491,14 +574,51 @@ fn take_factors(r: &mut Reader<'_>, len: usize) -> Result<Vec<FEE>, String> {
 wire_struct!(LockstepLayer<E> { sumcheck, halves });
 wire_struct!(BatchedArgue<E> { bus_outputs, gkr, constraint, factor_values, reduces });
 
-#[cfg(all(test, feature = "parallel", feature = "test-security"))]
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
 thread_local! {
     static FIRST_TIGHT_PATH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(test, feature = "parallel", feature = "test-security"))]
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
 pub(crate) fn take_first_tight_path_offset() -> Option<usize> {
     FIRST_TIGHT_PATH.with(std::cell::Cell::take)
+}
+
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+thread_local! {
+    /// Where each round's query nonce starts in the tight proofs decoded on this thread, in order.
+    static QUERY_NONCES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+thread_local! {
+    /// On this thread, the tight decoder leaves out the last opening of the `k`-th round that has a
+    /// query grind (counted over the rounds it decodes from here on). No file states an opening
+    /// count, so a proof with too few of them is made here and not in a file's bytes.
+    pub(crate) static DROP_AN_OPENING: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`DROP_AN_OPENING`]: `openings` of the round decoded last.
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+fn drop_an_opening(openings: &mut RoundOpenings<F, E>) {
+    let last = match DROP_AN_OPENING.get() {
+        Some(0) => match openings {
+            RoundOpenings::Base(p) => p.current.pop().is_some(),
+            RoundOpenings::Extension(p) => p.current.pop().is_some(),
+            RoundOpenings::BaseGrouped(p) => p.current.pop().is_some(),
+            RoundOpenings::BaseJoint(p) => p.current.pop().is_some(),
+        },
+        _ => true,
+    };
+    assert!(last, "an opening to leave out");
+    DROP_AN_OPENING.set(DROP_AN_OPENING.get().and_then(|k| k.checked_sub(1)));
+}
+
+/// The query nonces' offsets since the last call.
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+pub(crate) fn take_query_nonce_offsets() -> Vec<usize> {
+    QUERY_NONCES.with(|at| std::mem::take(&mut *at.borrow_mut()))
 }
 
 /// A Merkle path. Under [`WireFormat::Dedup`] each sibling is a varint: 0 and
@@ -529,12 +649,18 @@ impl Wire for crypto::merkle_tree::proof::Proof<Commitment> {
                     }
                 })
                 .collect();
-            Bitmap::write(indices.iter().map(Option::is_some), indices.len(), out);
+            part!(
+                out,
+                path_bitmaps,
+                Bitmap::write(indices.iter().map(Option::is_some), indices.len(), out)
+            );
+            out.acc.merkle_slots += indices.len();
+            out.acc.merkle_new += indices.iter().filter(|i| i.is_none()).count();
             for (d, index) in self.merkle_path.iter().zip(indices) {
                 if let Some(i) = index {
-                    i.put(out);
+                    part!(out, merkle, i.put(out));
                 } else {
-                    d.put(out);
+                    part!(out, merkle, d.put(out));
                 }
             }
             return;
@@ -573,7 +699,7 @@ impl Wire for crypto::merkle_tree::proof::Proof<Commitment> {
         if n > r.left() {
             return Err(format!("{n} siblings in {} bytes", r.left()));
         }
-        #[cfg(all(test, feature = "parallel", feature = "test-security"))]
+        #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
         if r.tight && n != 0 {
             FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
         }
@@ -689,12 +815,14 @@ pub fn encode_as(proof: &WlfmProof, wire: WireFormat) -> Option<Vec<u8>> {
 
 /// Only sizes derived by the block and WHIR verifiers. Neither the writer nor
 /// the reader takes a shape from the proof.
+#[derive(Clone)]
 pub(crate) struct TightShape {
     roots: usize,
     answers: usize,
     groups: Vec<Vec<(usize, usize)>>,
     argues: Vec<TightArgue>,
     config: multilinear::whir_chain::ChainConfig,
+    prefix: Option<multilinear::whir_chain::JointPrefix>,
 }
 
 impl TightShape {
@@ -710,8 +838,9 @@ impl TightShape {
         else {
             return Err("tight proof encoding needs batched argues".into());
         };
-        if !artifacts.prep.is_evaluated()
-            || !artifacts.stacks.is_empty()
+        let closing_host = artifacts.prep == super::wlfm::WlfmPrep::ClosingHost;
+        if !(artifacts.prep.is_evaluated() && artifacts.stacks.is_empty()
+            || closing_host && artifacts.stacks.len() <= 1)
             || !matches!(config.format.rounds, RoundForm::Whir(_))
         {
             return Err("tight proof encoding needs the evaluated BLAKE3 round form".into());
@@ -719,12 +848,56 @@ impl TightShape {
         let airs = artifacts.airs();
         let refs = airs.air_refs();
         let shapes = artifacts.shapes(&airs);
+        // The groups' layouts over what each group stacks (the full shapes but on a closing
+        // level, whose prefix is on the closing stack only).
+        let stacked = artifacts.stacked_shapes(&airs)?;
         let layouts = stark::multilinear_table::global_layouts(
-            &shapes,
+            &stacked,
             &artifacts.sizes,
             config.format.stack,
         )
         .map_err(|e| format!("tight stack layout: {e:?}"))?;
+        // The closing stack's layout from the shape alone (a prebuild has no stack yet; the
+        // depth-3 guard sizes one), and the committed stack's when there is one.
+        let prefix = if closing_host {
+            use multilinear::whir::Domain;
+            let [main] = layouts.as_slice() else {
+                return Err("joint terminal needs a single carried group".into());
+            };
+            let (_, fixed) = super::wlfm::closing_stack_layout(
+                &artifacts.counts,
+                &artifacts.table_num_vars,
+                &config,
+            )?;
+            if fixed.num_polys() != 1
+                || artifacts.stacks.first().is_some_and(|stack| {
+                    stack.layout.n_stack() != fixed.n_stack()
+                        || stack.layout.placements() != fixed.placements()
+                        || stack.roots.len() != 1
+                })
+            {
+                return Err("joint terminal needs one native fixed polynomial".into());
+            }
+            let shape = multilinear::whir_chain::JointPrefix {
+                main_width: main.num_polys(),
+                fixed_vars: fixed.n_stack(),
+            };
+            let domain = |vars| {
+                Domain::<F>::new(vars + config.log_blowup)
+                    .map_err(|e| format!("joint terminal domain: {e:?}"))
+            };
+            shape
+                .lift(
+                    main.n_stack(),
+                    &domain(main.n_stack())?,
+                    &domain(fixed.n_stack())?,
+                    &config,
+                )
+                .map_err(|e| format!("joint terminal layout: {e:?}"))?;
+            Some(shape)
+        } else {
+            None
+        };
         let mut roots = 0;
         let mut answers = 0;
         let mut groups = Vec::with_capacity(layouts.len());
@@ -732,12 +905,17 @@ impl TightShape {
             let polys = layout.num_polys();
             roots += round0_trees(polys, &config).len();
             answers += polys;
-            groups.push(
-                index_chains(polys, config.format.group)
-                    .into_iter()
-                    .map(|run| (layout.n_stack(), run.len()))
-                    .collect(),
-            );
+            let mut group: Vec<_> = index_chains(polys, config.format.group)
+                .into_iter()
+                .map(|run| (layout.n_stack(), run.len()))
+                .collect();
+            if prefix.is_some() {
+                group[0].1 += 1;
+            }
+            groups.push(group);
+        }
+        if config.format.paths == PathForm::Frontier {
+            check_one_frontier_chain(groups.iter().map(Vec::len).sum())?;
         }
         let argues = artifacts
             .groups()
@@ -746,11 +924,13 @@ impl TightShape {
                 use stark::multilinear_table::batched::{ArgueShape, argue_plan_packed};
                 let mut shapes_of_argue = Vec::new();
                 let mut factors = Vec::new();
+                let mut reduce_bytes = 0;
                 for t in group {
                     let (columns, vars) = shapes[t];
                     let layout = crate::multilinear_prove::layout_of(refs[t], columns, vars)
                         .map_err(|e| format!("tight table layout: {e:?}"))?;
-                    let shape = ArgueShape::of(&layout.statement());
+                    let statement = layout.statement();
+                    let shape = ArgueShape::of(&statement);
                     factors.push((
                         layout
                             .kinds()
@@ -759,6 +939,10 @@ impl TightShape {
                             .count(),
                         shape.shifted,
                     ));
+                    if shape.shifted {
+                        reduce_bytes +=
+                            reduce_proof_bytes(statement.num_vars, statement.slot_of.len());
+                    }
                     shapes_of_argue.push(shape);
                 }
                 let plan = argue_plan_packed(&shapes_of_argue, bin_log_cells, pack);
@@ -781,6 +965,7 @@ impl TightShape {
                     rounds: plan.num_vars,
                     degree: plan.degree,
                     factors,
+                    reduce_bytes,
                 })
             })
             .collect::<Result<_, String>>()?;
@@ -790,12 +975,79 @@ impl TightShape {
             groups,
             argues,
             config,
+            prefix,
         })
+    }
+
+    fn rounds(&self, vars: usize, width: usize) -> Result<Vec<TightRound>, String> {
+        let mut rounds = tight_rounds(&self.config, vars, width)?;
+        if let Some(prefix) = self.prefix {
+            let first = rounds
+                .first_mut()
+                .ok_or("joint terminal needs round zero")?;
+            let depth = first.depth - (vars - prefix.fixed_vars);
+            let cap_height = (first.depth - first.siblings).min(depth);
+            let cap = if cap_height == 0 {
+                0
+            } else {
+                crypto::merkle_tree::cap::cap_len(depth, cap_height)
+                    .ok_or("the joint cap does not fit the native tree")?
+            };
+            first.prefix = Some(TightPath {
+                depth,
+                siblings: depth - cap_height,
+                cap,
+            });
+        }
+        Ok(rounds)
     }
 }
 
+/// Refused by name: a last level of several chains in a file that closes with Merkle frontiers. The
+/// nodes carry no count, so the body holds one chain's. A wrap's last level is always one; only the
+/// two-level profile, on a large block, gives more. Said by the prover when it prepares its last
+/// level, by the writer and by the verifier.
+pub(crate) fn check_one_frontier_chain(chains: usize) -> Result<(), String> {
+    if chains != 1 {
+        return Err(format!(
+            "the last level opens {chains} chains, and a file that closes with Merkle frontiers \
+             carries one: compression 1 (two levels, the default when neither --compression nor \
+             LAMBDA_VM_COMPRESSION is set) does not take this block; set either to 3 or 4: refused"
+        ));
+    }
+    Ok(())
+}
+
+impl TightShape {
+    /// This shape under the frontier form, its chains not checked: what the writer and the reader
+    /// must refuse by themselves.
+    #[cfg(test)]
+    pub(crate) fn under_frontiers(mut self) -> Self {
+        self.config.format.paths = PathForm::Frontier;
+        self
+    }
+
+    /// Whether the body carries each tree's canonical frontier ([`PathForm::Frontier`]), after
+    /// everything else and up to its end, in place of a path at each opening.
+    ///
+    /// No count is sent, so one chain alone can own the nodes ([`check_one_frontier_chain`]): they
+    /// end where the body ends, and the verifier takes exactly what its positions need.
+    fn frontier(&self) -> bool {
+        self.config.format.paths == PathForm::Frontier
+    }
+
+    /// The opening chains of every group.
+    fn chains(&self) -> usize {
+        self.groups.iter().map(Vec::len).sum()
+    }
+}
+
+#[derive(Clone)]
 struct TightArgue {
     trees: usize,
+    /// The claim reductions' bytes (every shifted table's [`reduce_proof_bytes`]): fixed by the
+    /// table layouts for an honest proof.
+    reduce_bytes: usize,
     bins: Vec<Vec<multilinear::gkr_lockstep::LadderStep>>,
     rounds: usize,
     degree: usize,
@@ -839,22 +1091,30 @@ impl TightArgue {
             .iter()
             .flat_map(|&(p, q)| [p, q])
             .collect();
-        write_sparse(&values, out);
+        part!(out, bus_sparse, write_sparse(&values, out));
         expect_size("GKR bins", argue.gkr.len(), self.bins.len())?;
         for (proof, bin) in argue.gkr.iter().zip(&self.bins) {
             expect_size("GKR layers", proof.layers.len(), bin.len())?;
             for (layer, step) in proof.layers.iter().zip(bin) {
-                put_sumcheck(&layer.sumcheck, step.parent, step.degree, out)?;
+                part!(
+                    out,
+                    sumchecks,
+                    put_sumcheck(&layer.sumcheck, step.parent, step.degree, out)
+                )?;
                 expect_size("GKR halves", layer.halves.len(), step.halves())?;
                 let values: Vec<_> = layer
                     .halves
                     .iter()
                     .flat_map(|h| [h.p_lo, h.p_hi, h.q_lo, h.q_hi])
                     .collect();
-                write_sparse(&values, out);
+                part!(out, gkr_sparse, write_sparse(&values, out));
             }
         }
-        put_sumcheck(&argue.constraint, self.rounds, self.degree, out)?;
+        part!(
+            out,
+            sumchecks,
+            put_sumcheck(&argue.constraint, self.rounds, self.degree, out)
+        )?;
         expect_size(
             "factor vectors",
             argue.factor_values.len(),
@@ -863,11 +1123,11 @@ impl TightArgue {
         expect_size("reductions", argue.reduces.len(), self.factors.len())?;
         for (values, &(width, _)) in argue.factor_values.iter().zip(&self.factors) {
             expect_size("factor vector", values.len(), width)?;
-            put_factors(values, out);
+            part!(out, factors, put_factors(values, out));
         }
         for (reduce, &(_, shifted)) in argue.reduces.iter().zip(&self.factors) {
             match (shifted, reduce) {
-                (true, Some(reduce)) => reduce.put(out),
+                (true, Some(reduce)) => part!(out, reduces, reduce.put(out)),
                 (false, None) => {}
                 _ => return Err("claim reduction disagrees with the table shape".into()),
             }
@@ -927,7 +1187,40 @@ impl TightArgue {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TightPath {
+    depth: usize,
+    siblings: usize,
+    cap: usize,
+}
+
+impl TightPath {
+    fn len(self, query: usize) -> usize {
+        self.siblings + if query == 0 { self.cap } else { 0 }
+    }
+
+    fn bound(self, p: &mut TightParts, queries: usize, trees: usize) {
+        if queries == 0 {
+            return;
+        }
+        let bitmaps: usize = (0..queries).map(|i| self.len(i).div_ceil(8)).sum();
+        let slots = queries * self.siblings + self.cap;
+        let new = self.cap
+            + (0..self.siblings)
+                .map(|h| {
+                    let level = self.depth - h;
+                    queries.min(1usize.checked_shl(level as u32).unwrap_or(usize::MAX))
+                })
+                .sum::<usize>();
+        p.trees += trees;
+        p.path_bitmaps += trees * bitmaps;
+        p.merkle_slots += trees * slots;
+        p.merkle_new += trees * new.min(slots);
+    }
+}
+
 struct TightRound {
+    depth: usize,
     messages: usize,
     queries: usize,
     block: usize,
@@ -938,6 +1231,9 @@ struct TightRound {
     folding_nonce: bool,
     ood_nonce: bool,
     query_nonce: bool,
+    prefix: Option<TightPath>,
+    /// No opening carries a path ([`TightShape::frontier`]).
+    frontier: bool,
 }
 
 fn tight_rounds(
@@ -966,6 +1262,7 @@ fn tight_rounds(
                 cap_len(depth, caps[r]).ok_or("a tight proof cap does not fit its tree")?
             };
             Ok(TightRound {
+                depth,
                 messages: messages[r],
                 queries: if tail { 0 } else { queries[r] },
                 block: 1 << fold,
@@ -978,6 +1275,8 @@ fn tight_rounds(
                 folding_nonce: config.grind.folding != 0,
                 ood_nonce: successor && config.grind.ood != 0,
                 query_nonce: !tail && config.grind.query != 0,
+                prefix: None,
+                frontier: config.format.paths == PathForm::Frontier,
             })
         })
         .collect()
@@ -1008,17 +1307,21 @@ fn take_exact<T: Wire>(r: &mut Reader<'_>, n: usize) -> Result<Vec<T>, String> {
 }
 
 /// The path owner is the first opening of each tree in each WHIR round.
-/// Path dimensions are independent of the sampled query indices.
+/// Path dimensions are independent of the sampled query indices. `None`: no path here, the
+/// chain's frontiers close the body ([`encode_tight_parts`] checks that no other path is there).
 fn put_open<T: math::field::traits::IsField>(
     opening: &CosetOpening<T>,
     values: usize,
-    siblings: usize,
+    siblings: Option<usize>,
     out: &mut Out,
 ) -> Result<(), String>
 where
     FieldElement<T>: Wire,
 {
-    put_exact(&opening.values, values, out)?;
+    part!(out, open_values, put_exact(&opening.values, values, out))?;
+    let Some(siblings) = siblings else {
+        return Ok(());
+    };
     expect_size("Merkle path", opening.proof.merkle_path.len(), siblings)?;
     if siblings > 0 {
         out.path_len = Some(siblings);
@@ -1031,12 +1334,13 @@ where
 fn take_open<T: math::field::traits::IsField>(
     r: &mut Reader<'_>,
     values: usize,
-    siblings: usize,
+    siblings: Option<usize>,
 ) -> Result<CosetOpening<T>, String>
 where
     FieldElement<T>: Wire,
 {
     let values = take_exact(r, values)?;
+    let siblings = siblings.unwrap_or(0);
     let proof = if siblings == 0 {
         crypto::merkle_tree::proof::Proof {
             merkle_path: Vec::new(),
@@ -1051,8 +1355,21 @@ where
 }
 
 impl TightRound {
-    fn path(&self, query: usize) -> usize {
-        self.siblings + if query == 0 { self.cap } else { 0 }
+    fn main_path(&self) -> TightPath {
+        TightPath {
+            depth: self.depth,
+            siblings: self.siblings,
+            cap: self.cap,
+        }
+    }
+
+    /// The siblings the opening of `query` carries; `None` under the frontier.
+    fn path(&self, query: usize) -> Option<usize> {
+        self.path_of(self.main_path(), query)
+    }
+
+    fn path_of(&self, path: TightPath, query: usize) -> Option<usize> {
+        (!self.frontier).then(|| path.len(query))
     }
 
     fn put_blocks<T: math::field::traits::IsField>(
@@ -1094,12 +1411,12 @@ impl TightRound {
     ) -> Result<(), String> {
         expect_size("WHIR sumcheck", round.sumcheck.len(), self.messages)?;
         for message in &round.sumcheck {
-            put_exact(&message.evaluations, 2, out)?;
+            part!(out, whir_msgs, put_exact(&message.evaluations, 2, out))?;
         }
         match (self.successor, &round.next_root, &round.ood_value) {
             (true, Some(root), Some(value)) => {
-                root.put(out);
-                value.put(out);
+                part!(out, successor, root.put(out));
+                part!(out, successor, value.put(out));
             }
             (false, None, None) => {}
             _ => return Err("WHIR successor disagrees with the schedule".into()),
@@ -1110,10 +1427,26 @@ impl TightRound {
             (round.nonces.query, self.query_nonce),
         ] {
             if sent {
-                nonce.put(out);
+                part!(out, nonces, nonce.put(out));
+                out.acc.nonce_count += 1;
             } else if nonce != 0 {
                 return Err("an unspent WHIR nonce is nonzero".into());
             }
+        }
+        if let Some(prefix) = self.prefix {
+            let RoundOpenings::BaseGrouped(openings) = &round.openings else {
+                return Err("a joint terminal needs one opening from each root".into());
+            };
+            expect_size("joint queries", openings.current.len(), self.queries)?;
+            expect_size("successor openings", openings.next.len(), 0)?;
+            for (query, leaves) in openings.current.iter().enumerate() {
+                let [main, fixed] = leaves.as_slice() else {
+                    return Err("a joint terminal needs one opening from each root".into());
+                };
+                put_open(main, self.block * (width - 1), self.path(query), out)?;
+                put_open(fixed, self.block, self.path_of(prefix, query), out)?;
+            }
+            return Ok(());
         }
         match (&round.openings, first, width, joint) {
             (RoundOpenings::Base(p), true, 1, _) => {
@@ -1138,7 +1471,7 @@ impl TightRound {
                 self.put_blocks(&p.current, 1, out)?;
                 if self.final_poly != 0 {
                     expect_size("final polynomial", p.next.len(), 1)?;
-                    put_open(&p.next[0], self.final_poly, 0, out)?;
+                    put_open(&p.next[0], self.final_poly, Some(0), out)?;
                 } else {
                     expect_size("successor openings", p.next.len(), 0)?;
                 }
@@ -1166,12 +1499,36 @@ impl TightRound {
         let ood_value = self.successor.then(|| FEE::get(r)).transpose()?;
         let mut nonce =
             |sent: bool| -> Result<u64, String> { if sent { u64::get(r) } else { Ok(0) } };
+        let (folding, ood) = (nonce(self.folding_nonce)?, nonce(self.ood_nonce)?);
+        #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+        if self.query_nonce {
+            QUERY_NONCES.with(|at| at.borrow_mut().push(r.at));
+        }
+        let query = if self.query_nonce { u64::get(r)? } else { 0 };
         let nonces = RoundNonces {
-            folding: nonce(self.folding_nonce)?,
-            ood: nonce(self.ood_nonce)?,
-            query: nonce(self.query_nonce)?,
+            folding,
+            ood,
+            query,
         };
-        let openings = match (first, width, joint) {
+        #[cfg_attr(
+            not(all(test, feature = "parallel", not(feature = "blake2b-320"))),
+            allow(unused_mut)
+        )]
+        let mut openings = match (first, width, joint) {
+            (true, _, _) if self.prefix.is_some() => {
+                let prefix = self.prefix.ok_or("missing fixed path geometry")?;
+                RoundOpenings::BaseGrouped(GroupedRoundProof {
+                    current: (0..self.queries)
+                        .map(|q| {
+                            Ok(vec![
+                                take_open(r, self.block * (width - 1), self.path(q))?,
+                                take_open(r, self.block, self.path_of(prefix, q))?,
+                            ])
+                        })
+                        .collect::<Result<_, String>>()?,
+                    next: Vec::new(),
+                })
+            }
             (true, 1, _) => RoundOpenings::Base(RoundProof {
                 current: self.take_blocks(r, 1)?,
                 next: Vec::new(),
@@ -1193,12 +1550,16 @@ impl TightRound {
             (false, _, _) => RoundOpenings::Extension(RoundProof {
                 current: self.take_blocks(r, 1)?,
                 next: (self.final_poly != 0)
-                    .then(|| take_open(r, self.final_poly, 0))
+                    .then(|| take_open(r, self.final_poly, Some(0)))
                     .transpose()?
                     .into_iter()
                     .collect(),
             }),
         };
+        #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+        if self.query_nonce {
+            drop_an_opening(&mut openings);
+        }
         Ok(ChainRound {
             sumcheck,
             next_root,
@@ -1215,6 +1576,17 @@ pub(crate) fn encode_tight(
     words: &[super::word::LfmWord],
     state: std::ops::Range<usize>,
 ) -> Result<Vec<u8>, String> {
+    encode_tight_parts(proof, shape, words, state).map(|(b, _)| b)
+}
+
+/// Depth-3 guard probe: [`encode_tight`] with its bytes by part (the exact walker; the parts sum
+/// to the body's length).
+pub(crate) fn encode_tight_parts(
+    proof: &WlfmProof,
+    shape: &TightShape,
+    words: &[super::word::LfmWord],
+    state: std::ops::Range<usize>,
+) -> Result<(Vec<u8>, TightParts), String> {
     use math::field::traits::IsPrimeField;
     use multilinear::whir_chain::Round0Trees;
     if !proof.proof.tables.is_empty()
@@ -1224,6 +1596,10 @@ pub(crate) fn encode_tight(
         return Err("tight proof carries data outside the evaluated batched format".into());
     }
     expect_size("tight public words", proof.public_words.len(), words.len())?;
+    // By name and before anything else: the shape says how many chains the body would hold.
+    if shape.frontier() {
+        check_one_frontier_chain(shape.chains())?;
+    }
     let mut out = Out::new(true);
     out.tight = true;
     for (i, (&(at, word), &derived)) in proof.public_words.iter().zip(words).enumerate() {
@@ -1234,11 +1610,15 @@ pub(crate) fn encode_tight(
             for lane in word {
                 let compact = u32::try_from(F::canonical(lane.value()))
                     .map_err(|_| "a BLAKE3 state lane is wider than u32")?;
-                out.extend_from_slice(&compact.to_le_bytes());
+                part!(out, state, out.extend_from_slice(&compact.to_le_bytes()));
             }
         }
     }
-    put_exact(&proof.proof.roots, shape.roots, &mut out)?;
+    part!(
+        out,
+        roots,
+        put_exact(&proof.proof.roots, shape.roots, &mut out)
+    )?;
     expect_size(
         "opening groups",
         proof.proof.columns.len(),
@@ -1247,21 +1627,118 @@ pub(crate) fn encode_tight(
     for (stack, group) in proof.proof.columns.iter().zip(&shape.groups) {
         expect_size("WHIR chains", stack.polys.len(), group.len())?;
         for (chain, &(vars, width)) in stack.polys.iter().zip(group) {
-            let rounds = tight_rounds(&shape.config, vars, width)?;
+            let rounds = shape.rounds(vars, width)?;
             expect_size("WHIR rounds", chain.rounds.len(), rounds.len())?;
             let joint = shape.config.format.round0 == Round0Trees::One;
             for (r, (shape, round)) in rounds.iter().zip(&chain.rounds).enumerate() {
                 shape.put(round, r == 0, width, joint, &mut out)?;
             }
-            chain.final_value.put(&mut out);
+            out.acc.chains += 1;
+            part!(out, final_value, chain.final_value.put(&mut out));
         }
     }
     expect_size("batched argues", proof.argues.len(), shape.argues.len())?;
     for (argue, shape) in proof.argues.iter().zip(&shape.argues) {
         shape.put(argue, &mut out)?;
     }
-    put_exact(&proof.commit_ood, shape.answers, &mut out)?;
-    Ok(out.into_bytes())
+    part!(
+        out,
+        answers,
+        put_exact(&proof.commit_ood, shape.answers, &mut out)
+    )?;
+    if shape.frontier() {
+        let nodes = (proof.proof.columns.iter().flat_map(|group| &group.polys))
+            .next()
+            .ok_or("a Merkle frontier without a chain")?
+            .frontier()
+            .map_err(|e| e.to_string())?;
+        part!(out, merkle, put_exact(nodes, nodes.len(), &mut out))?;
+        out.acc.merkle_slots += nodes.len();
+        out.acc.merkle_new += nodes.len();
+    }
+    let acc = out.acc;
+    Ok((out.into_bytes(), acc))
+}
+
+/// Depth-3 guard probe (D-ROUTE2-DEPTH3-GUARD piece 1): the most bytes a tight body of `shape`
+/// can take, part by part, from the shape alone. Merkle siblings: per tree at most
+/// `C + sum_h min(Q, 2^(depth-h))` new digests ([`NODE_BYTES`]), every other slot a reference of at most
+/// `varint_len(new_total - 1)` B. Nonces 10 B; sparse values and factor vectors all nonzero / dense.
+/// `state_words` is the tight state range's length; the claim reductions are charged at the
+/// layouts' sizes ([`reduce_proof_bytes`]), which an honest proof meets exactly.
+///
+/// Merkle bytes are charged as paths to the caps whatever the shape's [`PathForm`]. It bounds a
+/// frontier too (at most one node a query and level, and fewer above a cap than the cap holds), and
+/// the recut rule of the last level ([`super::designb_tier::last_recut`]) is stated over this
+/// price: charging frontiers less would move the rule, and with it the release's tier files.
+pub(crate) fn tight_bytes_max(
+    shape: &TightShape,
+    state_words: usize,
+) -> Result<TightParts, String> {
+    use multilinear::whir_chain::Round0Trees;
+    let mut p = TightParts {
+        state: state_words * 16,
+        roots: NODE_BYTES * shape.roots,
+        reduces: shape.argues.iter().map(|a| a.reduce_bytes).sum(),
+        answers: EXT_BYTES * shape.answers,
+        ..TightParts::default()
+    };
+    let joint = shape.config.format.round0 == Round0Trees::One;
+    for group in &shape.groups {
+        for &(vars, width) in group {
+            p.chains += 1;
+            for (r, round) in shape.rounds(vars, width)?.iter().enumerate() {
+                p.whir_msgs += 2 * EXT_BYTES * round.messages;
+                if round.successor {
+                    p.successor += NODE_BYTES + EXT_BYTES;
+                }
+                let nonces = [round.folding_nonce, round.ood_nonce, round.query_nonce]
+                    .iter()
+                    .filter(|&&b| b)
+                    .count();
+                p.nonces += 10 * nonces;
+                p.nonce_count += nonces;
+                let q = round.queries;
+                let (trees, values_per_open) = if r == 0 {
+                    if width == 1 || joint {
+                        (1, round.block * width * 8)
+                    } else {
+                        (width, round.block * 8)
+                    }
+                } else {
+                    (1, round.block * EXT_BYTES)
+                };
+                p.open_values += trees * q * values_per_open;
+                if round.final_poly != 0 {
+                    p.open_values += EXT_BYTES * round.final_poly;
+                }
+                round.main_path().bound(&mut p, q, trees);
+                if let Some(prefix) = round.prefix {
+                    prefix.bound(&mut p, q, 1);
+                }
+            }
+            p.final_value += EXT_BYTES;
+        }
+    }
+    let idx = varint_len(p.merkle_new.saturating_sub(1) as u64);
+    p.merkle = NODE_BYTES * p.merkle_new + idx * (p.merkle_slots - p.merkle_new);
+    for argue in &shape.argues {
+        let n = 2 * argue.trees;
+        p.bus_sparse += n.div_ceil(8) + EXT_BYTES * n;
+        for bin in &argue.bins {
+            for step in bin {
+                p.sumchecks += EXT_BYTES * step.parent * step.degree;
+                let n = 4 * step.halves();
+                p.gkr_sparse += n.div_ceil(8) + EXT_BYTES * n;
+            }
+        }
+        p.sumchecks += EXT_BYTES * argue.rounds * argue.degree;
+        for &(width, _) in &argue.factors {
+            // Every value is charged nonzero, the most expensive case.
+            p.factors += 1 + EXT_BYTES * width;
+        }
+    }
+    Ok(p)
 }
 
 pub(crate) fn decode_tight(
@@ -1272,6 +1749,10 @@ pub(crate) fn decode_tight(
 ) -> Result<WlfmProof, String> {
     use multilinear::whir_chain::Round0Trees;
     check_wire_len(bytes)?;
+    // By name and before anything else: the shape says how many chains the body would hold.
+    if shape.frontier() {
+        check_one_frontier_chain(shape.chains())?;
+    }
     let mut r = Reader::dedup(bytes);
     r.tight = true;
     for i in state {
@@ -1287,14 +1768,15 @@ pub(crate) fn decode_tight(
         .collect();
     let roots = take_exact(&mut r, shape.roots)?;
     let joint = shape.config.format.round0 == Round0Trees::One;
-    let columns = shape
+    let mut columns = shape
         .groups
         .iter()
         .map(|group| {
             let polys = group
                 .iter()
                 .map(|&(vars, width)| {
-                    let rounds = tight_rounds(&shape.config, vars, width)?
+                    let rounds = shape
+                        .rounds(vars, width)?
                         .iter()
                         .enumerate()
                         .map(|(at, shape)| shape.take(&mut r, at == 0, width, joint))
@@ -1307,13 +1789,31 @@ pub(crate) fn decode_tight(
                 .collect::<Result<_, String>>()?;
             Ok(StackedProof { polys })
         })
-        .collect::<Result<_, String>>()?;
+        .collect::<Result<Vec<StackedProof<F, E>>, String>>()?;
     let argues = shape
         .argues
         .iter()
         .map(|shape| shape.take(&mut r))
         .collect::<Result<_, _>>()?;
     let commit_ood = take_exact(&mut r, shape.answers)?;
+    if shape.frontier() {
+        #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+        FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
+        // Every byte left is a node, so nothing is allocated past the file's own size; how many
+        // the chain's positions need is the verifier's to say.
+        let left = r.left();
+        if !left.is_multiple_of(NODE_BYTES) {
+            return Err(format!(
+                "a Merkle frontier of {left} bytes is not whole nodes"
+            ));
+        }
+        let nodes = take_exact(&mut r, left / NODE_BYTES)?;
+        (columns.iter_mut().flat_map(|group| &mut group.polys))
+            .next()
+            .ok_or("a Merkle frontier without a chain")?
+            .set_frontier(nodes)
+            .map_err(|e| e.to_string())?;
+    }
     r.finish()?;
     Ok(WlfmProof {
         proof: MultiProof {
@@ -1506,7 +2006,84 @@ pub fn census(proof: &WlfmProof) -> Census {
     }
 }
 
+/// Built under every hash, `blake2b-320` included (unlike [`tests`]).
 #[cfg(test)]
+mod state_width_tests {
+    use super::*;
+
+    /// The published transcript state travels the tight file whole at the
+    /// build's state width (three words, a 40-byte BLAKE2b-320 state, under
+    /// `blake2b-320`): it round-trips, and a byte changed in the state's last
+    /// eight decodes to another public word, which the final proof's check
+    /// then refuses (the state is no derived word: only the file carries it).
+    #[test]
+    fn a_node_width_state_round_trips_the_tight_file() {
+        use super::super::edsl::WrapHash;
+        use super::super::proof_arena::commitment_words_for;
+        use super::super::whir_block::STATE_WORDS;
+        let width = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+        let state_bytes: Vec<u8> = (0..width as u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let state_words = commitment_words_for(&state_bytes, WrapHash::Blake3);
+        assert_eq!(
+            state_words.len(),
+            STATE_WORDS,
+            "one word per 16 state bytes"
+        );
+        let id = [FE::from(7u64); 4];
+        let out = [FE::from(9u64); 4];
+        let mut published = vec![id, id];
+        published.extend(&state_words);
+        published.push(out);
+        let state = 2..2 + STATE_WORDS;
+        let mut derived = published.clone();
+        for w in state.clone() {
+            derived[w] = [FE::zero(); 4];
+        }
+        let proof = WlfmProof {
+            proof: MultiProof {
+                roots: Vec::new(),
+                tables: Vec::new(),
+                columns: Vec::new(),
+                preprocessed: None,
+            },
+            argues: Vec::new(),
+            prepared: Vec::new(),
+            commit_ood: Vec::new(),
+            public_words: published
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (i as u32, *w))
+                .collect(),
+        };
+        let shape = TightShape {
+            roots: 0,
+            answers: 0,
+            groups: Vec::new(),
+            argues: Vec::new(),
+            config: crate::block_whir::BlockFormat::DEFAULT.chain_config(&[]),
+            prefix: None,
+        };
+        let file = encode_tight(&proof, &shape, &derived, state.clone()).expect("encodes");
+        assert_eq!(
+            file.len(),
+            16 * STATE_WORDS,
+            "the file carries every state lane"
+        );
+        let back = decode_tight(&file, &shape, derived.clone(), state.clone()).expect("decodes");
+        assert_eq!(back.public_words, proof.public_words);
+        // The state's last byte: byte 39 under `blake2b-320` (the tail word's
+        // second lane), byte 31 at 32-byte nodes.
+        let last = width - 1;
+        let mut tampered = file.clone();
+        tampered[4 * (last / 4) + last % 4] ^= 1;
+        let moved = decode_tight(&tampered, &shape, derived, state).expect("decodes");
+        assert_ne!(moved.public_words, proof.public_words);
+    }
+}
+
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
 
@@ -1547,7 +2124,7 @@ mod tests {
         let x = FE::from(0x1234_5678_9abc_def0u64);
         assert_eq!(get::<FE>(&put(&x)), Ok(x));
         assert_eq!(put(&x).len(), 8);
-        let e = FEE::new([FE::from(1u64), FE::from(2u64), FE::from(3u64)]);
+        let e = crate::tables::types::fee3([FE::from(1u64), FE::from(2u64), FE::from(3u64)]);
         assert_eq!(get::<FEE>(&put(&e)), Ok(e));
         assert_eq!(put(&e).len(), 24);
         assert!(get::<FE>(&GOLDILOCKS.to_le_bytes()).is_err());
@@ -1659,7 +2236,7 @@ mod tests {
 
         let a = [0u8; 32];
         let proof = Path {
-            merkle_path: vec![a, a],
+            merkle_path: vec![crate::b2h::from32(a), a],
         };
         let mut out = Out::new(true);
         out.tight = true;

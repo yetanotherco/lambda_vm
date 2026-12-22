@@ -12,6 +12,8 @@
 //! A slot is 128 u64: the sums at `[0, 96)` (32 rows of three), then the
 //! sequence word at [`SEQ`]; the words after it are unused.
 
+use crate::{EXT_BYTES, EXT_DEGREE};
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,9 +23,9 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use crate::Result;
 
 /// Words a slot spans.
-pub const SLOT_WORDS: usize = 128;
+pub const SLOT_WORDS: usize = (SEQ + 1).next_power_of_two();
 /// Where the last block writes the launch's sequence number, after the sums.
-pub const SEQ: usize = 96;
+pub const SEQ: usize = MAX_ROWS * EXT_DEGREE;
 /// Rows a slot holds.
 pub const MAX_ROWS: usize = 32;
 
@@ -41,7 +43,7 @@ pub enum RoundSlot {
 /// Shared memory a `_slot` kernel's block asks for: its own reduction's, or
 /// the last block's 256 lanes when that is more, and the last block's flag.
 pub fn shared_bytes(block: u32) -> u32 {
-    block.max(256) * 24 + 16
+    block.max(256) * EXT_BYTES as u32 + 16
 }
 
 static SLOT_ROUNDS: AtomicU64 = AtomicU64::new(0);
@@ -144,7 +146,7 @@ pub(crate) unsafe fn wait_on(
         }
     }
     std::sync::atomic::fence(Ordering::Acquire);
-    let sums = (0..3 * rows)
+    let sums = (0..EXT_DEGREE * rows)
         .map(|i| unsafe { std::ptr::read_volatile(words.add(i)) })
         .collect();
     Ok((sums, fell_back))

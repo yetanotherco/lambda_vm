@@ -287,13 +287,14 @@ fn balu_constraints() -> balu::BaluConstraints {
     balu::BaluConstraints::default()
 }
 
+#[derive(Clone)]
 pub struct LfmAirs {
     const_: LfmAir<EmptyConstraints>,
     balu: LfmAir<balu::BaluConstraints>,
     xalu: LfmAir<xalu::XaluConstraints>,
     select: LfmAir<select::SelectConstraints>,
     bitdec: LfmAir<bitdec::BitDecConstraints>,
-    lanes: LfmAir<EmptyConstraints>,
+    lanes: LfmAir<lanes::LanesConstraints>,
     hint: LfmAir<EmptyConstraints>,
     public: LfmAir<EmptyConstraints>,
     range: LfmAir<EmptyConstraints>,
@@ -350,6 +351,17 @@ impl LfmAirs {
     /// Builds the chip set against the supplied instruction-column-group roots,
     /// in the frozen order.
     pub fn new(roots: &[Commitment; NUM_LFM_CHIPS], options: &ProofOptions) -> Self {
+        Self::new_with(roots, options, false)
+    }
+
+    /// [`Self::new`] with `LFM_LANES`' witness-multiplicity gates on when
+    /// `witness_mult` ([`lanes::LanesConstraints`]): the set a level under the
+    /// `witness_mult` lever proves and is verified against. Off is today's set.
+    pub fn new_with(
+        roots: &[Commitment; NUM_LFM_CHIPS],
+        options: &ProofOptions,
+        witness_mult: bool,
+    ) -> Self {
         LfmAirs {
             const_: build_air(
                 const_::cols::NUM_COLUMNS,
@@ -400,7 +412,7 @@ impl LfmAirs {
                 lanes::cols::NUM_COLUMNS,
                 lanes::bus_interactions(),
                 options,
-                EmptyConstraints,
+                lanes::constraints(witness_mult),
                 LFM_CHIP_NAMES[5],
                 roots[5],
                 layout::lanes::PREP_WIDTH,
