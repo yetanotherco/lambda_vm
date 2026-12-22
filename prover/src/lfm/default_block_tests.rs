@@ -175,7 +175,8 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         ("leaf_query", "Lean"),
         (
             "argue",
-            "Batched { bin_log_cells: 26, pack: Chunks { tree_log_cells: 22 }, ladder: Double }",
+            // Route 2's draw rule (D-ROUTE2-PARITY option b): every step draws c₂.
+            "Batched { bin_log_cells: 26, pack: Chunks { tree_log_cells: 22 }, ladder: DoubleC2 }",
         ),
         ("group", "Indexed"),
         ("keccak_rnd", "LeanLocal"),
@@ -195,7 +196,8 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert!(wrong.is_empty(), "the default format moved: {wrong:#?}");
     assert_eq!(
         String::from_utf8(crate::block_whir::block_format_tag(&f)).expect("an ASCII tag"),
-        "LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3/B3R7/C8/F9/G4/W3/Cq/L2/LL1",
+        // `/LC`: route 2's ladder, every step drawing c₂ (was `/L2`, c₂ when used).
+        "LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3/B3R7/C8/F9/G4/W3/Cq/LC/LL1/CL1",
         "the default block's statement tag"
     );
     assert!(
@@ -233,10 +235,23 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
-    // The published file: `LVBLOCK3`, version 5, the default profile's code,
+    // The published file: `LVBLOCK3`, its version, the default profile's code,
     // its last level's tight body; the profile's chain stop and last level.
+    // Version 14 since level 1's page order version 2; 15 under the canonical
+    // tiers and 44 under design B (a format each, refused by the other builds
+    // by name).
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
-    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, 5);
+    let version = if cfg!(feature = "designb-v3") {
+        44
+    } else if cfg!(feature = "canon-tiers") {
+        15
+    } else {
+        14
+    };
+    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, version);
+    // A tier chain's file closes with its Merkle frontiers; every other file carries paths.
+    let wire = if cfg!(feature = "designb-v3") { 4 } else { 3 };
+    assert_eq!(super::last_level::BLOCK_WIRE_CODE, wire);
     assert_eq!(super::last_level::TIGHT_WIRE_CODE, 3);
     assert_eq!(ProofCompression::DEFAULT, ProofCompression::One);
     assert_eq!(ProofCompression::DEFAULT.code(), 1);
@@ -286,10 +301,15 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
 
     // The security target, and at production the base chain's round-0
     // queries and grind at its tallest stack.
-    assert_eq!(crate::multilinear_prove::CHAIN_SECURITY_BITS, 128);
+    let (target, queries) = if cfg!(feature = "security-160") {
+        (160, 294)
+    } else {
+        (128, 229)
+    };
+    assert_eq!(crate::multilinear_prove::CHAIN_SECURITY_BITS, target);
     if !crate::security_posture::TEST_POSTURE {
         let config = f.chain_config(&[(1, 27)]);
-        assert_eq!((config.num_queries, config.grind.query), (229, 18));
+        assert_eq!((config.num_queries, config.grind.query), (queries, 18));
     }
 
     // The levels' own chain, by name: every level's levers and the last
@@ -302,7 +322,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     // At production, the three chains of the default block at a 2^27 stack
     // (the base's, level 1's, the last level's under the base's round form):
     // each one's fold word, every round's query count, its grind and its cap.
-    if !crate::security_posture::TEST_POSTURE {
+    if !crate::security_posture::TEST_POSTURE && !cfg!(feature = "security-160") {
         let shapes = [(1usize, 27usize)];
         let rounds = Some(3u8);
         let level = |levers: &super::wlfm::WlfmLevers| {
@@ -340,7 +360,12 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     let bound = |index, is_last| {
         format!(
             "{:?}",
-            super::levels::levers_bound(DEFAULT_BLOCK_LAST, true, index, is_last)
+            super::levels::levers_bound(
+                DEFAULT_BLOCK_LAST,
+                super::levels::ChainKind::Bound([0; 32]),
+                index,
+                is_last,
+            )
         )
     };
     assert_eq!(bound(1, false), LEVEL_1_BOUND_LEVERS, "level 1's levers");
@@ -352,19 +377,27 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
 }
 
 /// [`super::levels::level_levers`] under BLAKE3, as `Debug` prints it.
-const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, shrink: None, argue_bin: None, grind: None }";
+// `cuts`: route 2's keyed per-family cuts lever (S2); none on an unbound level.
+const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {}, witness_mult: false }";
 
 /// Level 1's levers under the default block's binding, as `Debug` prints them.
+// `witness_mult`: design B1, level 1's send counts are witness columns (`SOUNDNESS.md` section 8).
+// `cuts`: route 2's keyed cuts, level 1's base ALU (chip 1) at 2^20 (S2), its extension ALU
+// (chip 2) at 2^20 (T2 slice 1: clears the 2^22 + 2^21 cliff of the tuple program's XALU), its
+// lanes (chip 5) at 2^20 and split remainders (kinds pricing: the bank's two remainder cliffs).
 const LEVEL_1_BOUND_LEVERS: &str = "WlfmLevers { prep: Digested, final_poly: Off, fold: None, \
-     first_fold: None, shrink: None, argue_bin: None, grind: None }";
+     first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {1: 20, 2: 20, 5: 20} + split remainders, witness_mult: true }";
 
 /// The last level's levers under the default block's binding.
+// `cuts`: route 2's keyed cut, level 2's extension ALU (chip 2) at 2^19 (S2).
+// `witness_mult`: design B, every level of today's chain (`SOUNDNESS.md` section 8).
 const LAST_LEVEL_BOUND_LEVERS: &str = "WlfmLevers { prep: EvaluatedBound, final_poly: Vars(9), \
-     fold: None, first_fold: Some(4), shrink: None, argue_bin: None, grind: None }";
+     fold: None, first_fold: Some(4), shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {2: 19}, witness_mult: true }";
 
 /// [`DEFAULT_BLOCK_LAST`]'s levers under BLAKE3, as `Debug` prints them.
+// `cuts`: none on an unbound level (S2's lever).
 const LAST_LEVEL_LEVERS: &str = "WlfmLevers { prep: Evaluated, final_poly: Vars(9), fold: None, \
-     first_fold: Some(4), shrink: None, argue_bin: None, grind: None }";
+     first_fold: Some(4), shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {}, witness_mult: false }";
 
 /// At production, the base's, level 1's and the last level's chain configs at
 /// a 2^27 stack: fold word, per-round query counts, grind and cap.
@@ -486,14 +519,14 @@ fn the_default_prover_refuses_the_shared_test_process() {
 #[test]
 fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
     use super::levels::{DERIVATION_PANICS_FOR_TEST, verify_blake3_block_compression};
-    // A version-5 header and one empty group-point set, so the file's reader
+    // A version-9 header and one empty group-point set, so the file's reader
     // does not refuse before the derivation.
     let level = ProofCompression::DEFAULT;
     let mut file = super::last_level::LAST_FILE_MAGIC.to_vec();
     file.extend_from_slice(&[
         super::last_level::LAST_FILE_VERSION_COMPRESSION,
         level.code(),
-        super::last_level::TIGHT_WIRE_CODE,
+        super::last_level::BLOCK_WIRE_CODE,
     ]);
     super::last_level::put_group_point_sets(&mut file, &[Vec::new()]).expect("one empty set");
     let counts = crate::TableCounts {
@@ -531,6 +564,7 @@ fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
         fused_memory: [0, 0],
         word_memory: [0; 7],
         call_tables: Vec::new(),
+        split: None,
     };
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
     DERIVATION_PANICS_FOR_TEST.with(|c| c.set(true));
@@ -662,8 +696,10 @@ const ACCEPT_GUEST: &str = "test_commit_4";
 ///   coordinate added or dropped, a coordinate at the modulus, the set count
 ///   and the point count above their caps, no set, two sets, the points cut
 ///   short;
-/// - each statement field: an output byte, a height, a count, two tables of a
-///   group swapped, a group cut in two, the private input's page count, a
+/// - each statement field: an output byte, a height, a count, the two groups
+///   swapped and two tables of a group out of height order (route-2
+///   admission, by name), two equal-height tables of a group swapped, a group
+///   cut in two, the private input's page count, a
 ///   page range, a word count, a non-zero fused pair, 1,025 groups, and
 ///   hostile shapes;
 /// - another ELF, and a statement and a last level swapped between two
@@ -840,6 +876,45 @@ fn the_default_block_entry_in_its_own_process() {
     // Each row: what changed, the verdict, and the one text that names the
     // check that owns it (or ACCEPTED).
     let v = |f: &BlockLevelsFile| verdict(f.verify_compression(&elf, level));
+    // The reader names its own version, which `the_default_block_format_is_pinned_…` pins.
+    let own = super::last_level::LAST_FILE_VERSION_COMPRESSION;
+    let other_version =
+        [0, 1, 2, 3, 4].map(|v| format!("LVLF version {v}, expected version {own}"));
+    // D14: the two route-2 tampers below are admitted by the host entry and
+    // not governed, by the statement rules' check named.
+    {
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = super::proof::block_base_options_under(&format.zf);
+        for (name, edit, want) in [
+            (
+                "the two groups swapped",
+                (|s: &mut crate::block_whir::OwnedBlockStatement| s.groups.swap(0, 1))
+                    as fn(&mut crate::block_whir::OwnedBlockStatement),
+                "not in canonical order",
+            ),
+            (
+                "a group's first two tables swapped",
+                |s: &mut crate::block_whir::OwnedBlockStatement| s.groups[0].swap(0, 1),
+                "not in canonical (height-descending) order",
+            ),
+        ] {
+            let m = with_statement(&file, edit).statement;
+            let (frame, _) =
+                crate::block_whir::admit_block_statement(m.view(), &elf, &opts, &format)
+                    .unwrap_or_else(|e| panic!("{name}: admitted: {e:?}"));
+            // The small guest's output is not the entry's 192 bytes (rule 2): the pin off on
+            // this thread so governance reaches the statement rules.
+            super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
+            let g = super::whir_block::r2_governs_in(&frame, &m.view(), &format).err();
+            super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+            let g = g.unwrap_or_else(|| panic!("{name}: not governed"));
+            assert!(
+                g.starts_with(super::whir_block::R2_GOV_RULES[3]) && g.contains(want),
+                "{name}: {g}"
+            );
+            println!("R2GOV tamper {name}: admitted, not governed: {g}");
+        }
+    }
     // Level 1 of this block is one group: the file states one point, every
     // table of the group takes a prefix of it in the verifier's own table
     // order (`wlfm::expand_group_points`), so there is no order of points
@@ -906,32 +981,32 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "version 0",
             v(&with_last_level(&file, |b| b[4] = 0)),
-            "LVLF version 0, expected version 5",
+            &other_version[0],
         ),
         (
             "version 1",
             v(&with_last_level(&file, |b| b[4] = 1)),
-            "LVLF version 1, expected version 5",
+            &other_version[1],
         ),
         (
             "version 2",
             v(&with_last_level(&file, |b| b[4] = 2)),
-            "LVLF version 2, expected version 5",
+            &other_version[2],
         ),
         (
             "version 3",
             v(&with_last_level(&file, |b| b[4] = 3)),
-            "LVLF version 3, expected version 5",
+            &other_version[3],
         ),
         (
             "version 4",
             v(&with_last_level(&file, |b| b[4] = 4)),
-            "LVLF version 4, expected version 5",
+            &other_version[4],
         ),
         (
             "version 0x83",
             v(&with_last_level(&file, |b| b[4] = 0x83)),
-            "LVLF version 131, expected version 5",
+            "block proof version 0x83: a proof of an earlier format version",
         ),
         (
             "profile 2's code",
@@ -1056,8 +1131,9 @@ fn the_default_block_entry_in_its_own_process() {
         ),
     ]);
     // Each statement field. Group 0 holds at least two tables and the block
-    // states a page range, so every row below runs; a test-sized block is
-    // one group at the default format, so two groups cannot be swapped.
+    // states a page range, so every row below runs. Under route-2 admission a
+    // test-sized block is two groups at the default format: its tables, then
+    // the page group (class P, exactly one, last), so the two can be swapped.
     assert!(
         file.statement.groups[0].len() >= 2,
         "group 0 holds two tables"
@@ -1068,10 +1144,31 @@ fn the_default_block_entry_in_its_own_process() {
     );
     assert_eq!(
         file.statement.groups.len(),
-        1,
-        "one group at the default format: the group partition rows stand for a swap"
+        if crate::block_whir::ROUTE2_SLOT_GROUPS {
+            2
+        } else {
+            1
+        },
+        "route 2 states the page group apart: the tables' group, then P"
+    );
+    println!(
+        "DEFAULT BLOCK GROUPS: {:?}",
+        file.statement
+            .groups
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>()
     );
     let tables = file.statement.table_num_vars.len() as u32;
+    // Two adjacent members of group 0 at one height: a swap route-2
+    // admission cannot see (its order is height-descending only).
+    let equal_heights = {
+        let (g, h) = (&file.statement.groups[0], &file.statement.table_num_vars);
+        (0..g.len() - 1)
+            .find(|&i| h[g[i] as usize] == h[g[i + 1] as usize] && g[i] != g[i + 1])
+            .map(|i| (i, i + 1))
+            .expect("group 0 holds two tables at one height")
+    };
     cases.extend([
         // The output moves the block's id, so level 1's identity and the
         // last proof's public words: the last proof refuses it.
@@ -1117,11 +1214,32 @@ fn the_default_block_entry_in_its_own_process() {
             })),
             "MalformedPageLayout",
         ),
-        // A partition moves level 1's program, so its columns (the last
-        // proof) or its group point's shape (here its group's tallest table).
+        // D14 (review R-ROUTE2-GOV M1): route-2 admission refuses nothing. A
+        // swap of the two groups (classes out of order) and a group's first
+        // two tables swapped (out of height order) are ADMITTED, NOT GOVERNED
+        // by the statement rules (checked by name below: today's leaf with
+        // straight ladders on the branch's base format), and refused after
+        // the statement step: the levels the verifier derives are not the
+        // proof's.
+        (
+            "the two groups swapped",
+            v(&with_statement(&file, |s| s.groups.swap(0, 1))),
+            NOT_GOVERNED_REFUSED,
+        ),
         (
             "a group's first two tables swapped",
             v(&with_statement(&file, |s| s.groups[0].swap(0, 1))),
+            NOT_GOVERNED_REFUSED,
+        ),
+        // A partition admission accepts still moves level 1's program, so its
+        // columns (the last proof) or its group point's shape (here its
+        // group's tallest table).
+        (
+            "two equal-height tables of a group swapped",
+            v(&with_statement(&file, |s| {
+                let (a, b) = equal_heights;
+                s.groups[0].swap(a, b)
+            })),
             DOES_NOT_VERIFY,
         ),
         (
@@ -1224,12 +1342,18 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "the outer version 4",
             published(&with_bytes(&|b| b[8] = 4), None),
-            "block proof version 0x4, expected 0x5",
+            Box::leak(
+                format!(
+                    "block proof version 0x4, expected {:#x}",
+                    super::last_level::LAST_FILE_VERSION_COMPRESSION
+                )
+                .into_boxed_str(),
+            ),
         ),
         (
             "the outer version 0x83",
             published(&with_bytes(&|b| b[8] = 0x83), None),
-            "block proof version 0x83, expected 0x5",
+            "block proof version 0x83: a proof of an earlier format version; verify it with the release that made it",
         ),
         (
             "the outer profile 2 over the inner profile 1",
@@ -1276,6 +1400,12 @@ fn the_default_block_entry_in_its_own_process() {
                 && (got.contains("the encoding ends at byte")
                     || (got.contains(" elements in ") && got.contains(" bytes"))
                     || (got.contains("a length of ") && got.contains(", past the limit ")))
+        } else if *expected == NOT_GOVERNED_REFUSED {
+            // Past the statement step (admitted, not governed), refused by a
+            // later check.
+            got.starts_with("REFUSED")
+                && !got.contains("route 2 refuses")
+                && !got.contains("statement:")
         } else if *expected == LAST_LEVEL {
             // A raw byte of the tight body: what it is (a value, a sibling, a
             // length, a reference into the dedup table, a presence bit) falls
@@ -1322,6 +1452,11 @@ const TRUNCATED: &str = "the decoder, at a body cut short";
 /// blocks.
 #[cfg(feature = "test-security")]
 const SECOND_GUEST: &str = "basic_program";
+
+/// D14: a statement route 2's rules refuse is admitted and not governed, then
+/// refused past the statement step (the derived levels are not the proof's).
+#[cfg(feature = "test-security")]
+const NOT_GOVERNED_REFUSED: &str = "admitted, not governed, refused later";
 
 // ======================= one constant moved by the prover ===================
 
@@ -1374,7 +1509,7 @@ struct Change {
     /// the rule), `b3l_tables::test_tail`.
     tail_log: Option<u32>,
     /// The last level's version byte written in place of the published
-    /// file's (`None`: version 5, which the child asserts).
+    /// file's (`None`: version 9, which the child asserts).
     file_version: Option<u8>,
     /// The BLAKE3 base's cap height and final polynomial moved in the prover
     /// alone (`block_whir::test_base`; `None`: the format's constants).
@@ -1466,6 +1601,17 @@ fn lean_tail_moves(run: &super::levels::LevelsRun, t: u32) -> Vec<(usize, &'stat
     }
     moves
 }
+
+/// What this build's reader says of a file under version 2.
+const OLD_VERSION_2: &str = match super::last_level::LAST_FILE_VERSION_COMPRESSION {
+    14 => "LVLF version 2, expected version 14",
+    15 => "LVLF version 2, expected version 15",
+    32 => "LVLF version 2, expected version 32",
+    44 => "LVLF version 2, expected version 44",
+    36 => "LVLF version 2, expected version 36",
+    46 => "LVLF version 2, expected version 46",
+    _ => panic!("a new file version: say here what its reader answers"),
+};
 
 /// What the default verifier must do with a mutant's file.
 #[derive(Clone, Copy, Debug)]
@@ -2255,7 +2401,7 @@ const MUTANTS: &[Mutant] = &[
             c.tail_log = Some(0);
             c.file_version = Some(2);
         },
-        expect: Expect::Refused(&["LVLF version 2, expected version 5"]),
+        expect: Expect::Refused(&[OLD_VERSION_2]),
     },
     // One cell of the prover's own level-1 columns changed after level 1's
     // prove (its columns and its trace's prefix disagree, as under a fill
@@ -2659,7 +2805,22 @@ fn the_verifiers_level_columns_read_no_word() {
         body("build_level").contains("build_level_bound(program, rounds, on_host, at, last, None)"),
         "build_level is the bound build with no statement"
     );
-    let build_level = body("build_level_bound");
+    for (name, call) in [
+        (
+            "build_level_bound",
+            "build_of_program(&program, rounds, on_host, at, last, bound)?",
+        ),
+        (
+            "build_level_admitting",
+            "build_of_program(&program, rounds, true, at, last, bound)",
+        ),
+    ] {
+        assert!(
+            body(name).contains(call) && !body(name).contains("prepare_wlfm"),
+            "{name} must build through `{call}`"
+        );
+    }
+    let build_level = body("build_of_program");
     for call in [
         "(StackPlace::Host, super::wlfm::ColumnBuild::VERIFIER)",
         "(StackPlace::Card, super::wlfm::ColumnBuild::process())",
@@ -2667,12 +2828,12 @@ fn the_verifiers_level_columns_read_no_word() {
     ] {
         assert!(
             build_level.contains(call),
-            "build_level must contain `{call}`"
+            "build_of_program must contain `{call}`"
         );
     }
     assert!(
         !build_level.contains("prepare_wlfm_rounds("),
-        "build_level builds through the process's words"
+        "build_of_program builds through the process's words"
     );
     let mut ids: Vec<(&str, String)> = Vec::new();
     for (scenario, words) in COLUMN_WORD_CHILDREN {
@@ -2761,7 +2922,7 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
         // columns themselves, every value, are compared.
         {
             let digested = super::levels::build_level_bound(
-                super::b3l_wlfm_tests::honest(),
+                super::b3l_wlfm_tests::honest_with_the_sink(),
                 None,
                 true,
                 (LevelStop::DEFAULT, index),
@@ -2922,7 +3083,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
                         crate::tables::types::FE::from(s.wrapping_mul(0x9E37_79B9_7F4A_7C15))
                     };
                     let base = (k as u64) << 32 | j as u64;
-                    crate::tables::types::FEE::new([v(base + 1), v(base + 2), v(base + 3)])
+                    crate::tables::types::fee3([v(base + 1), v(base + 2), v(base + 3)])
                 })
                 .collect()
         })
@@ -3122,12 +3283,18 @@ fn pieces_costs(
         let pieces = super::pieces::plan_pieces(&counts, b3_lean).expect("the plan");
         let rows = super::wlfm::ProgramRows {
             greedy_lean_tail: false,
+            lean_tail: super::levels::level_lean_tail(1),
             real: pieces.totals,
-            width: super::compiler::emit_rows(&[], 0)
+            width: super::compiler::emit_rows(&[], 0, 0)
                 .into_array()
                 .map(|b| b.width),
         };
-        let (tables, _, _) = super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log());
+        let (tables, _, _) = super::wlfm::table_rows(
+            &rows,
+            super::wlfm::wlfm_chunk_log(),
+            &super::levels::level_cuts(1),
+        )
+        .expect("the tables");
         let counts_of: Vec<usize> = {
             let build = super::levels::build_level_shape(
                 &rows,
@@ -3204,7 +3371,7 @@ fn level_1_in_pieces_costs_on_the_fixture() {
             (0..n)
                 .map(|j| {
                     let v = crate::tables::types::FE::from(j as u64 + 3);
-                    crate::tables::types::FEE::new([v, v + v, v * v])
+                    crate::tables::types::fee3([v, v + v, v * v])
                 })
                 .collect()
         })
@@ -3422,4 +3589,53 @@ fn the_word_chips_in_their_own_process() {
         }
         other => panic!("no scenario {other}"),
     }
+}
+
+/// ★ D14 condition (c) (box CPU): a statement route-2 governance does not govern proves and
+/// verifies end to end on the default path with STRAIGHT ladders (main's), and the former refusal
+/// (`l1_counts::ladder_caps`, the default verifier's on this branch before D14) refuses it. The
+/// F class capacity is lowered to 0 and the output pin is off on this thread (every F bin is over
+/// the capacity), so governance's reason on this thread is the ladder steps (or the statement
+/// rules, printed); a derivation on another thread sees the real pin and does not govern this
+/// small block either (its output is not 192 bytes), so prover and verifier take the same
+/// straight form.
+#[test]
+#[ignore = "proves a small block under the default format; box CPU"]
+fn an_over_cap_statement_proves_and_verifies_with_straight_ladders() {
+    use super::l1_counts::{CAP_OVERRIDE, ladder_caps};
+    use super::whir_block::{R2_GOV_RULES, r2_governs_in};
+    let level = ProofCompression::DEFAULT;
+    let format = BlockFormat::DEFAULT;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
+    // The output pin off on this thread too (the small guest's output is not the entry's 192
+    // bytes), so this thread's governance reaches the ladder steps.
+    super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
+    CAP_OVERRIDE.with(|c| c.set(Some(('F', 0))));
+    let run = super::levels::prove_blake3_block_compression(&elf, &[], level, true)
+        .unwrap_or_else(|e| panic!("the default prover proves {ACCEPT_GUEST}: {e}"));
+    let bytes = BlockLevelsFile::of_compression(&run, level)
+        .and_then(|f| f.to_published_bytes(level))
+        .expect("the CLI's file");
+    let (_, file) = BlockLevelsFile::from_published(&bytes, None).expect("the file reads");
+    file.verify_compression(&elf, level)
+        .expect("the default verifier accepts the over-cap statement (straight ladders)");
+    let (frame, _) =
+        crate::block_whir::admit_block_statement(file.statement.view(), &elf, &opts, &format)
+            .expect("admitted");
+    let reason = r2_governs_in(&frame, &file.statement.view(), &format)
+        .err()
+        .expect("not governed");
+    let old = ladder_caps(&frame, &format).err();
+    CAP_OVERRIDE.with(|c| c.set(None));
+    super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+    println!("R2GOV over-cap statement: {reason}; the former refusal: {old:?}");
+    assert!(
+        reason.starts_with(R2_GOV_RULES[3]) || reason.starts_with(R2_GOV_RULES[4]),
+        "not governed by the statement rules or the ladder steps: {reason}"
+    );
+    assert!(
+        old.is_some_and(|e| e.contains("ladder steps, over")),
+        "the former refusal refuses it"
+    );
 }

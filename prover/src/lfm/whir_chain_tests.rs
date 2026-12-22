@@ -318,6 +318,7 @@ fn the_production_default_chain_is_first6_under_the_auto_cap() {
             round0: multilinear::whir_chain::Round0Trees::Each,
             final_poly: multilinear::whir_chain::FinalPoly::Off,
             rounds: production.format.rounds,
+            paths: multilinear::whir_chain::PathForm::Capped,
         },
         log_blowup: 1,
         ..config(229, 0)
@@ -355,6 +356,7 @@ fn the_blowup_opt_out_chain_config_is_pinned() {
             round0: multilinear::whir_chain::Round0Trees::Each,
             final_poly: multilinear::whir_chain::FinalPoly::Off,
             rounds: at4.format.rounds,
+            paths: multilinear::whir_chain::PathForm::Capped,
         },
         ..config(114, 0)
     };
@@ -388,6 +390,7 @@ fn the_grind_bits_opt_out_chain_config_is_pinned() {
             round0: multilinear::whir_chain::Round0Trees::Each,
             final_poly: multilinear::whir_chain::FinalPoly::Off,
             rounds: at20.format.rounds,
+            paths: multilinear::whir_chain::PathForm::Capped,
         },
         ..config(112, 0)
     };
@@ -422,6 +425,7 @@ fn the_grind_opt_out_chain_config_is_pinned() {
             round0: multilinear::whir_chain::Round0Trees::Each,
             final_poly: multilinear::whir_chain::FinalPoly::Off,
             rounds: opt_out.format.rounds,
+            paths: multilinear::whir_chain::PathForm::Capped,
         },
         ..config(112, 20)
     };

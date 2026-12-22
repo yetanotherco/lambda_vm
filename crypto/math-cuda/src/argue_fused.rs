@@ -12,6 +12,8 @@
 //! today's rounds can still run over them afterwards, which is what the
 //! cross-check does.
 
+use crate::{EXT_BYTES, EXT_DEGREE};
+
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
@@ -103,7 +105,7 @@ pub struct FusedProgram<'a> {
 pub struct FusedBus<'a> {
     pub slots: &'a [u32],
     pub coeffs: &'a [u64],
-    pub constant: [u64; 3],
+    pub constant: [u64; EXT_DEGREE],
 }
 
 /// A second bus column (a table's local lookups, argued at their own point):
@@ -250,7 +252,7 @@ fn slot_words(rows: usize, num_slots: usize, grid_rows: usize, gruen_rows: usize
     let words = |work: u64, rows: usize, per: u64| -> u64 {
         fit(work, rows, per, u64::MAX).map_or(0, |(g, b)| g as u64 * b as u64 * rows as u64 * per)
     };
-    words(q, grid_rows, s).max(words((q / 2).max(1), gruen_rows, 3 * s)) as usize
+    words(q, grid_rows, s).max(words((q / 2).max(1), gruen_rows, EXT_DEGREE as u64 * s)) as usize
 }
 
 /// Where a queued grid pass's sums sit ([`FusedZerocheck::grid_queue`]): `T`'s
@@ -299,10 +301,10 @@ impl<'f> FusedZerocheck<'f> {
     ) -> u64 {
         let q = (rows / 4) as u64;
         let buses = 1 + u64::from(second);
-        let folded = (width as u64 + buses) * q * 24;
-        let weights = (1 + buses) * q * 24;
+        let folded = (width as u64 + buses) * q * (EXT_BYTES as u64);
+        let weights = (1 + buses) * q * (EXT_BYTES as u64);
         let slots = slot_words(rows, num_slots, grid_rows, gruen_rows) as u64 * 8;
-        let partials = (MAX_ROWS as u64) * (MAX_GRID as u64) * 24;
+        let partials = (MAX_ROWS as u64) * (MAX_GRID as u64) * (EXT_BYTES as u64);
         folded + weights + slots + partials + (1 << 20)
     }
 
@@ -332,13 +334,13 @@ impl<'f> FusedZerocheck<'f> {
             "the grid needs four rows a group"
         );
         assert_eq!(
-            1usize << (r_tail.len() / 3),
+            1usize << (r_tail.len() / EXT_DEGREE),
             rows / 4,
             "r[2..] spans a quarter"
         );
         assert_eq!(r_tail.len(), rho_tail.len(), "ρ[2..] spans a quarter");
         assert_eq!(
-            bus.slots.len() * 3,
+            bus.slots.len() * EXT_DEGREE,
             bus.coeffs.len(),
             "three u64 a coefficient"
         );
@@ -349,7 +351,7 @@ impl<'f> FusedZerocheck<'f> {
                 "ρ'[2..] spans a quarter"
             );
             assert_eq!(
-                second.bus.slots.len() * 3,
+                second.bus.slots.len() * EXT_DEGREE,
                 second.bus.coeffs.len(),
                 "three u64 a coefficient"
             );
@@ -370,7 +372,11 @@ impl<'f> FusedZerocheck<'f> {
             return Ok(None);
         }
         let from_rows = bus_rows::enabled();
-        let extra = if from_rows { rows as u64 * 24 } else { 0 };
+        let extra = if from_rows {
+            rows as u64 * (EXT_BYTES as u64)
+        } else {
+            0
+        };
         let Some(room) = reserve(
             be,
             Self::device_bytes_with(
@@ -425,34 +431,36 @@ impl<'f> FusedZerocheck<'f> {
         };
         // SAFETY: every slab is written by `fold2` and `zc_bus_column` before any
         // round reads it.
-        let folded = unsafe { alloc_or_trim_on::<u64>(be, &stream, (width + buses) * q * 3) }?;
+        let folded =
+            unsafe { alloc_or_trim_on::<u64>(be, &stream, (width + buses) * q * EXT_DEGREE) }?;
         let addresses: Vec<u64> = {
             let (base, _record) = folded.device_ptr(&stream);
             (0..width + buses)
-                .map(|k| base + (k * q * 24) as u64)
+                .map(|k| base + (k * q * EXT_BYTES) as u64)
                 .collect()
         };
         let folded_ptrs = htod_or_trim_on(be, &stream, &addresses[..width])?;
         let fold_ptrs = htod_or_trim_on(be, &stream, &addresses)?;
         // SAFETY: a thread writes a slot before it reads it.
         let slots = unsafe { alloc_or_trim_on::<u64>(be, &stream, words) }?;
-        let partials =
-            unsafe { alloc_or_trim_on::<u64>(be, &stream, MAX_ROWS * MAX_GRID as usize * 3) }?;
+        let partials = unsafe {
+            alloc_or_trim_on::<u64>(be, &stream, MAX_ROWS * MAX_GRID as usize * EXT_DEGREE)
+        }?;
         // A round's rows, or a queued grid pass's `T`, `U` and `U'` ([`GridQueued`]).
-        let sums = alloc_zeros_or_trim_on::<u64>(be, &stream, (MAX_ROWS + 8) * 3)?;
+        let sums = alloc_zeros_or_trim_on::<u64>(be, &stream, (MAX_ROWS + 8) * EXT_DEGREE)?;
         let points = alloc_zeros_or_trim_on::<u64>(be, &stream, MAX_ROWS)?;
         let node_ints = alloc_zeros_or_trim_on::<u32>(be, &stream, MAX_ROWS)?;
-        let scratch = alloc_zeros_or_trim_on::<u64>(be, &stream, 12)?;
+        let scratch = alloc_zeros_or_trim_on::<u64>(be, &stream, 4 * EXT_DEGREE)?;
         let violation = alloc_zeros_or_trim_on::<u64>(be, &stream, 1)?;
         let rows_l = if from_rows {
             // SAFETY: `zc_bus_u_store` writes every row before the folds read it.
-            let values = unsafe { alloc_or_trim_on::<u64>(be, &stream, rows * 3) }?;
+            let values = unsafe { alloc_or_trim_on::<u64>(be, &stream, rows * EXT_DEGREE) }?;
             let address = {
                 let (at, _record) = values.device_ptr(&stream);
                 at
             };
             let table = htod_or_trim_on(be, &stream, &[address])?;
-            let challenges = alloc_zeros_or_trim_on::<u64>(be, &stream, 6)?;
+            let challenges = alloc_zeros_or_trim_on::<u64>(be, &stream, 2 * EXT_DEGREE)?;
             Some((values, table, challenges))
         } else {
             None
@@ -516,7 +524,9 @@ impl<'f> FusedZerocheck<'f> {
         let be = self.be;
         crate::round_slot::note_second_launch();
         let reduce_block = 256u32;
-        let mut out = self.sums.slice_mut(at * 3..(at + rows) * 3);
+        let mut out = self
+            .sums
+            .slice_mut(at * EXT_DEGREE..(at + rows) * EXT_DEGREE);
         unsafe {
             self.stream
                 .launch_builder(&be.sum_partials_ext3)
@@ -526,7 +536,7 @@ impl<'f> FusedZerocheck<'f> {
                 .launch(LaunchConfig {
                     grid_dim: (rows as u32, 1, 1),
                     block_dim: (reduce_block, 1, 1),
-                    shared_mem_bytes: reduce_block * 3 * 8,
+                    shared_mem_bytes: reduce_block * (crate::EXT_BYTES as u32),
                 })?;
         }
         Ok(())
@@ -534,7 +544,8 @@ impl<'f> FusedZerocheck<'f> {
 
     /// The `rows` sums a queued launch left, read back once the stream is idle.
     pub fn collect(&self, rows: usize) -> Result<Vec<u64>> {
-        let out = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows * 3))?;
+        let out =
+            crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows * EXT_DEGREE))?;
         self.stream.synchronize()?;
         Ok(out)
     }
@@ -591,16 +602,17 @@ impl<'f> FusedZerocheck<'f> {
     /// The sums a [`grid_queue`](Self::grid_queue) left, read back once the
     /// stream is idle.
     pub fn grid_read(&self, queued: GridQueued) -> Result<GridSums> {
-        let u_at = queued.t_rows * 3;
+        let u_at = queued.t_rows * EXT_DEGREE;
         let rows = queued.t_rows + 4 + if queued.second { 4 } else { 0 };
-        let mut sums = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows * 3))?;
+        let mut sums =
+            crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows * EXT_DEGREE))?;
         let violation = if queued.violation {
             Some(crate::readback::clone_dtoh(&self.stream, &self.violation)?)
         } else {
             None
         };
         self.stream.synchronize()?;
-        let second = queued.second.then(|| sums.split_off(u_at + 12));
+        let second = queued.second.then(|| sums.split_off(u_at + 4 * EXT_DEGREE));
         let u = sums.split_off(u_at);
         Ok(GridSums {
             t: sums,
@@ -614,7 +626,7 @@ impl<'f> FusedZerocheck<'f> {
     fn queue_bus_u(&mut self, at: usize) -> Result<()> {
         let be = self.be;
         let q = (self.rows / 4) as u64;
-        let config = bus_launch(q, self.num_terms, 12);
+        let config = bus_launch(q, self.num_terms, 4 * EXT_DEGREE as u32);
         let grid = config.grid_dim.0;
         let factors = self.source.ptrs;
         unsafe {
@@ -672,7 +684,7 @@ impl<'f> FusedZerocheck<'f> {
         };
         let be = self.be;
         let q = (self.rows / 4) as u64;
-        let config = bus_launch(q, second.num_terms, 12);
+        let config = bus_launch(q, second.num_terms, 4 * EXT_DEGREE as u32);
         let grid = config.grid_dim.0;
         unsafe {
             self.stream
@@ -834,7 +846,7 @@ impl<'f> FusedZerocheck<'f> {
         let config = LaunchConfig {
             grid_dim: (grid, num_points as u32, 1),
             block_dim: (block, 1, 1),
-            shared_mem_bytes: block * 3 * 8,
+            shared_mem_bytes: block * (crate::EXT_BYTES as u32),
         };
         // The compiled walk runs point-major (`ZCC_GRID`): same partials.
         let point_major = LaunchConfig {
@@ -895,7 +907,11 @@ impl<'f> FusedZerocheck<'f> {
     /// the quarter-size copy; then `L` there, and the weights halved to round
     /// 2's `eq(·_{>2})`. `challenges` are `s₀` then `s₁` (three u64 each), which
     /// the rows' bus values are folded by ([`bus_rows`]).
-    pub fn fold2(&mut self, w: &[u64; 12], challenges: &[u64; 6]) -> Result<()> {
+    pub fn fold2(
+        &mut self,
+        w: &[u64; 4 * EXT_DEGREE],
+        challenges: &[u64; 2 * EXT_DEGREE],
+    ) -> Result<()> {
         assert_eq!(self.len, 0, "the double fold is the first");
         let be = self.be;
         let q = (self.rows / 4) as u64;
@@ -938,8 +954,8 @@ impl<'f> FusedZerocheck<'f> {
         let be = self.be;
         let rows = self.len as u64;
         let q = self.rows / 4;
-        let at = (self.width + 1) * q * 3;
-        let mut l = self.folded.slice_mut(at..at + q * 3);
+        let at = (self.width + 1) * q * EXT_DEGREE;
+        let mut l = self.folded.slice_mut(at..at + q * EXT_DEGREE);
         unsafe {
             self.stream
                 .launch_builder(&be.zc_bus_column)
@@ -950,14 +966,14 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&second.num_terms)
                 .arg(&second.constant)
                 .arg(&mut l)
-                .launch(bus_launch(rows, second.num_terms, 3))?;
+                .launch(bus_launch(rows, second.num_terms, EXT_DEGREE as u32))?;
         }
         Ok(())
     }
 
     /// `L` from the rows' bus values: folded by `s₀` (the high variable) and
     /// then `s₁` in place, and the first quarter copied into `L`'s slab.
-    fn bus_from_rows(&mut self, challenges: &[u64; 6]) -> Result<()> {
+    fn bus_from_rows(&mut self, challenges: &[u64; 2 * EXT_DEGREE]) -> Result<()> {
         let be = self.be;
         let q = (self.rows / 4) as u64;
         let Some((values, table, limbs)) = self.rows_l.as_mut() else {
@@ -972,7 +988,7 @@ impl<'f> FusedZerocheck<'f> {
         for &(round, half) in folds {
             let one = 1u64;
             let grid = half.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32;
-            let s = limbs.slice(round * 3..round * 3 + 3);
+            let s = limbs.slice(round * EXT_DEGREE..round * EXT_DEGREE + EXT_DEGREE);
             unsafe {
                 self.stream
                     .launch_builder(&be.sumcheck_fold_ext3)
@@ -989,8 +1005,11 @@ impl<'f> FusedZerocheck<'f> {
         }
         let width = self.width;
         let qs = q as usize;
-        let mut l = self.folded.slice_mut(width * qs * 3..(width + 1) * qs * 3);
-        self.stream.memcpy_dtod(&values.slice(0..qs * 3), &mut l)?;
+        let mut l = self
+            .folded
+            .slice_mut(width * qs * EXT_DEGREE..(width + 1) * qs * EXT_DEGREE);
+        self.stream
+            .memcpy_dtod(&values.slice(0..qs * EXT_DEGREE), &mut l)?;
         Ok(())
     }
 
@@ -1001,7 +1020,7 @@ impl<'f> FusedZerocheck<'f> {
         let q = self.rows / 4;
         let mut l = self
             .folded
-            .slice_mut(self.width * q * 3..(self.width + 1) * q * 3);
+            .slice_mut(self.width * q * EXT_DEGREE..(self.width + 1) * q * EXT_DEGREE);
         unsafe {
             self.stream
                 .launch_builder(&be.zc_bus_column)
@@ -1012,7 +1031,7 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&self.num_terms)
                 .arg(&self.constant)
                 .arg(&mut l)
-                .launch(bus_launch(rows, self.num_terms, 3))?;
+                .launch(bus_launch(rows, self.num_terms, EXT_DEGREE as u32))?;
         }
         Ok(())
     }
@@ -1088,15 +1107,15 @@ impl<'f> FusedZerocheck<'f> {
         function: Option<&cudarc::driver::CudaFunction>,
     ) -> Result<()> {
         let be = self.be;
-        let (grid, block) = self.shape(half, rows, 3 * self.num_slots as u64)?;
+        let (grid, block) = self.shape(half, rows, EXT_DEGREE as u64 * self.num_slots as u64)?;
         let q = self.rows / 4;
         let l = self
             .folded
-            .slice(self.width * q * 3..(self.width + 1) * q * 3);
+            .slice(self.width * q * EXT_DEGREE..(self.width + 1) * q * EXT_DEGREE);
         let config = LaunchConfig {
             grid_dim: (grid, rows as u32, 1),
             block_dim: (block, 1, 1),
-            shared_mem_bytes: block * 3 * 8,
+            shared_mem_bytes: block * (crate::EXT_BYTES as u32),
         };
         // The compiled walk runs node-major (`ZCC_ROUND`): same partials.
         let node_major = LaunchConfig {
@@ -1149,10 +1168,10 @@ impl<'f> FusedZerocheck<'f> {
     /// over `L'` and its weight.
     fn second_round_enqueue(&mut self, half: u64, at: usize) -> Result<()> {
         let be = self.be;
-        let (grid, block) = self.shape(half, 2, 3 * self.num_slots as u64)?;
+        let (grid, block) = self.shape(half, 2, EXT_DEGREE as u64 * self.num_slots as u64)?;
         let q = self.rows / 4;
-        let from = (self.width + 1) * q * 3;
-        let l = self.folded.slice(from..from + q * 3);
+        let from = (self.width + 1) * q * EXT_DEGREE;
+        let l = self.folded.slice(from..from + q * EXT_DEGREE);
         let none = 0u32;
         let Some(second) = self.second.as_ref() else {
             return Ok(());
@@ -1176,7 +1195,7 @@ impl<'f> FusedZerocheck<'f> {
                 .launch(LaunchConfig {
                     grid_dim: (grid, 2, 1),
                     block_dim: (block, 1, 1),
-                    shared_mem_bytes: block * 3 * 8,
+                    shared_mem_bytes: block * (crate::EXT_BYTES as u32),
                 })?;
         }
         self.reduce_enqueue_at(2, grid, at)
@@ -1184,12 +1203,12 @@ impl<'f> FusedZerocheck<'f> {
 
     /// Binds the round's variable to `s` (three u64) in every folded factor and
     /// in `L`; the weights follow when `more` rounds are left on the card.
-    pub fn fold(&mut self, s: &[u64; 3], more: bool) -> Result<()> {
+    pub fn fold(&mut self, s: &[u64; EXT_DEGREE], more: bool) -> Result<()> {
         assert!(self.len >= 2, "a fold needs a variable to bind");
         let be = self.be;
         let half = (self.len / 2) as u64;
         self.stream
-            .memcpy_htod(&s[..], &mut self.scratch.slice_mut(0..3))?;
+            .memcpy_htod(&s[..], &mut self.scratch.slice_mut(0..EXT_DEGREE))?;
         // The factors and `L` (and `L'`), through the one pointer table.
         let width = (self.width + 1 + usize::from(self.second.is_some())) as u64;
         let total = width * half;
@@ -1227,7 +1246,7 @@ impl<'f> FusedZerocheck<'f> {
     /// gathered on the card and read back in one copy.
     pub fn values(&self) -> Result<Vec<Vec<u64>>> {
         let be = self.be;
-        let span = self.len * 3;
+        let span = self.len * EXT_DEGREE;
         let total = self.width * span;
         // SAFETY: the kernel writes every word of it, one thread per word.
         let mut out = unsafe { alloc_or_trim_on::<u64>(self.be, &self.stream, total) }?;
@@ -1257,9 +1276,11 @@ impl<'f> FusedZerocheck<'f> {
     /// `L`'s remaining values (a test's view).
     pub fn bus_values(&self) -> Result<Vec<u64>> {
         let q = self.rows / 4;
-        let at = self.width * q * 3;
-        let out =
-            crate::readback::clone_dtoh(&self.stream, &self.folded.slice(at..at + self.len * 3))?;
+        let at = self.width * q * EXT_DEGREE;
+        let out = crate::readback::clone_dtoh(
+            &self.stream,
+            &self.folded.slice(at..at + self.len * EXT_DEGREE),
+        )?;
         self.stream.synchronize()?;
         Ok(out)
     }
@@ -1299,7 +1320,7 @@ pub(crate) mod probe {
         rows: usize,
         grid: u32,
     ) -> crate::Result<()> {
-        let n = rows * grid as usize * 3;
+        let n = rows * grid as usize * crate::EXT_DEGREE;
         let mut head = partials.slice_mut(0..n);
         stream.memcpy_htod(&vec![SENTINEL; n], &mut head)?;
         Ok(())
@@ -1317,7 +1338,7 @@ impl FusedZerocheck<'_> {
     ) -> Result<()> {
         self.probe.launches[kind as usize][usize::from(compiled)] += 1;
         if self.probe.capture {
-            let n = rows * grid as usize * 3;
+            let n = rows * grid as usize * EXT_DEGREE;
             let out = crate::readback::clone_dtoh(&self.stream, &self.partials.slice(0..n))?;
             self.stream.synchronize()?;
             self.probe.partials.push((kind, out));

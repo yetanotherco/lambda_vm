@@ -792,6 +792,129 @@ fn a_batched_tree_recovers_room_after_the_bin_snapshot() {
     assert!(fallback.0 == carried.0, "host fallback proof bytes differ");
 }
 
+/// A refused tree attempt that lifted its table's factors for itself gives
+/// that lift back before the opening's wait, so the retry after the release
+/// writes the tree from the resident columns on the card. The opening gives
+/// back room for the tree but not for the tree and a kept lift: with the lift
+/// kept the tree goes to the host. The same proof bytes.
+///
+/// ```text
+/// cargo test --release -p stark --features cuda,multilinear/cuda --lib -- \
+///     multilinear_table::batched::tests::pack::a_refused_attempts_lift_is_given_back_before_the_retry \
+///     --exact --ignored --nocapture
+/// ```
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs CUDA and changes the process-wide ledger budget; run alone"]
+fn a_refused_attempts_lift_is_given_back_before_the_retry() {
+    use multilinear::gpu;
+    use std::{sync::mpsc, time::Duration};
+
+    let _switches = card_switches();
+    assert!(a_device(), "run on a CUDA device with multilinear/cuda");
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            gpu::set_reserve_budget(self.0);
+            gpu::set_hand_back_threshold_for_tests(None);
+            AFTER_TREE_PLAN.with(|hook| drop(hook.take()));
+            BEFORE_TREE_WAIT.with(|hook| drop(hook.take()));
+        }
+    }
+    let rows = 1 << 12;
+    let slots = 8;
+    let cells = rows * slots;
+    let hand_back = math_cuda::gkr::padded_peak_bytes(cells, cells);
+    let air = fan_air(slots);
+    let cols = fan_columns(12, 1);
+    let cfg = unpacked(27);
+    let run = |pressure: bool| {
+        let committed = commit(vec![table(&air, &cols)], &cfg);
+        assert_eq!(plan_of(&committed, &cfg).bins, vec![vec![0]]);
+        let trace = &committed.tables()[0].trace;
+        assert!(trace.device_factors().is_none(), "no lift before the argue");
+        // The lift's promise, measured and given back.
+        let held = gpu::ledger_reserved();
+        assert!(trace.reside_from_columns().is_some(), "the table lifts");
+        let lift = gpu::ledger_reserved() - held;
+        trace.release_device();
+        assert_eq!(gpu::ledger_reserved(), held, "the lift's promise is back");
+        assert!(
+            lift > 1 && lift < hand_back,
+            "lift {lift} B, tree {hand_back} B"
+        );
+        let restore = Restore(gpu::reserve_budget());
+        gpu::set_hand_back_threshold_for_tests(Some(0));
+        let before = (gpu::gkr_tree_host_builds(), refused_lifts_released());
+        let mut transcript = DefaultTranscript::<Ext>::new(SEED);
+        let mut prove = || {
+            prove_batched_on(
+                &committed,
+                &cfg,
+                &mut transcript,
+                None,
+                ProverFaults::default(),
+                Where::Device,
+            )
+            .expect("the proof is built")
+        };
+        let proof = if pressure {
+            std::thread::scope(|scope| {
+                let (done, release) = mpsc::channel();
+                let (hold, room) = mpsc::channel();
+                let (waiting, wait) = mpsc::channel();
+                let (finished, end) = mpsc::channel::<()>();
+                scope.spawn(move || {
+                    let (part, rest) = room.recv_timeout(Duration::from_secs(2)).unwrap();
+                    if wait.recv_timeout(Duration::from_secs(2)).is_ok() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    drop(part);
+                    drop(done);
+                    let _ = end.recv_timeout(Duration::from_secs(60));
+                    drop(rest);
+                });
+                AFTER_TREE_PLAN.with(|hook| {
+                    hook.set(Some(Box::new(move |_| {
+                        // The tree misses by a byte; the opening gives back half a lift.
+                        let short = gpu::reserve_budget() - gpu::ledger_reserved() - hand_back + 1;
+                        let rest = gpu::reserve_room(short - lift / 2).unwrap();
+                        let part = gpu::reserve_room(lift / 2).unwrap();
+                        hold.send((part, rest)).unwrap();
+                    })));
+                });
+                BEFORE_TREE_WAIT.with(|hook| {
+                    hook.set(Some(Box::new(move || waiting.send(()).unwrap())));
+                });
+                let proof = multilinear::gpu_fused::with_opening_release(Some(release), prove);
+                BEFORE_TREE_WAIT.with(|hook| drop(hook.take()));
+                drop(finished);
+                proof
+            })
+        } else {
+            prove()
+        };
+        drop(restore);
+        verify(&committed, &proof, &cfg).expect("the proof verifies");
+        let host = gpu::gkr_tree_host_builds() - before.0;
+        let released = refused_lifts_released() - before.1;
+        eprintln!(
+            "pressure {pressure}: lift {lift} B · host trees {host} · lifts given back {released}"
+        );
+        (
+            bincode::serialize(&proof).expect("proof bytes"),
+            host,
+            released,
+        )
+    };
+    let free = run(false);
+    assert_eq!((free.1, free.2), (0, 0), "no pressure, nothing given back");
+    let pressed = run(true);
+    assert!(pressed.2 > 0, "the refused attempt lifted and gave it back");
+    assert_eq!(pressed.1, 0, "the retry built the tree on the card");
+    assert!(pressed.0 == free.0, "proof bytes differ");
+}
+
 /// ★ A card tree whose input layer cannot be written again for its last
 /// sumcheck (faulted here on every rewrite: the bins forced to hand back, and
 /// the padded chunks kept without their padding) has it written on the host

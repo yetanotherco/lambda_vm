@@ -189,8 +189,9 @@ $(RUST_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(RUST_ARTIFACTS_DIR)
 # wherever CARGO_TARGET_DIR puts it.
 VKEY_CLI := $(or $(CARGO_TARGET_DIR),target)/release/cli
 
+# The general format (--no-default-features): design B, the cli's default, needs the release files.
 $(VKEY_CLI): FORCE
-	cargo build --release -p cli
+	cargo build --release -p cli --no-default-features
 
 $(RUST_ARTIFACTS_DIR)/ethrex_gp2.vkey: $(RUST_ARTIFACTS_DIR)/ethrex_gp2.elf $(VKEY_CLI)
 	$(word 2,$^) verifier-key $< -o $@
@@ -477,7 +478,10 @@ test-ethrex-crypto:
 	cd crypto/ethrex-crypto && cargo test --locked --release
 
 test: compile-programs test-syscalls test-ethrex-crypto
-	cargo test
+	# The cli's default feature (designb-v3, the released format) would reach every crate of
+	# one workspace build: the prover's tests run its plain set, the cli's tests their own.
+	cargo test --workspace --exclude cli
+	cargo test -p cli
 	# The hash counters compile to nothing unless the feature is on, so their
 	# own tests only execute here. See the `lint` target for why an instrument
 	# nobody runs is worth a line in the build.
@@ -950,6 +954,9 @@ lint:
 	# cubin stubs when nvcc is absent, so this checks on a GPU-less host (CI lint runner, dev laptop)
 	# too — no GPU required. Catches cuda-gated breakage that the non-cuda passes above miss.
 	cargo clippy --workspace --all-targets --features lambda-vm-prover/cuda -- -D warnings -A clippy::op_ref
+	# The cli's default (designb-v3) reaches the prover in every workspace pass above, so the
+	# prover's plain set with cuda is linted on its own here.
+	cargo clippy -p lambda-vm-prover --all-targets --features cuda -- -D warnings -A clippy::op_ref
 	# `hash-metrics` is host-only and off by default, so no pass above compiles it.
 	# Without this line the feature can rot untouched. Lints, does not run:
 	# its tests are in the `test` target.
@@ -1000,10 +1007,11 @@ check-production-binaries:
 # runs the ethrex guest over every checksummed mainnet input in
 # scripts/bench_mainnet_blocks.tsv.
 .PHONY: bench-mainnet-blocks bench-mainnet-blocks-legacy bench-mainnet-blocks-clis
+# The general format (--no-default-features): design B, the cli's default, needs the release files.
 bench-mainnet-blocks-clis:
-	cargo build --release --locked -p cli
+	cargo build --release --locked -p cli --no-default-features
 	cp target/release/cli target/release/cli-verify-cpu
-	cargo build --release --locked -p cli --features cuda
+	cargo build --release --locked -p cli --no-default-features --features cuda
 
 bench-mainnet-blocks: executor/program_artifacts/rust/ethrex_gp2.elf ethrex-gp2-real-block-input bench-mainnet-blocks-clis
 	python3 -u scripts/bench_mainnet_blocks.py --cli target/release/cli \

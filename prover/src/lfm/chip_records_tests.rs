@@ -7,7 +7,7 @@
 
 use math::field::traits::IsPrimeField;
 
-use crate::tables::types::{FE, FEE, GoldilocksField};
+use crate::tables::types::{FE, GoldilocksField};
 
 use super::builder::{Cell, LfmBuilder};
 use super::chip_records::{ChipKind, LfmChipValues};
@@ -55,8 +55,16 @@ pub(super) fn every_chip(n: u64, last: u64) -> LfmProgram {
     let _ = b.bit_dec(zero, 1);
     let bits = b.bit_dec(acc, 8);
     let [hi, lo] = b.bit_dec_be_halves(acc);
-    let e1 = b.ext_const(&FEE::new([FE::from(1u64), FE::from(2u64), FE::from(3u64)]));
-    let e2 = b.ext_const(&FEE::new([FE::from(4u64), FE::from(5u64), FE::from(6u64)]));
+    let e1 = b.ext_const(&crate::tables::types::fee3([
+        FE::from(1u64),
+        FE::from(2u64),
+        FE::from(3u64),
+    ]));
+    let e2 = b.ext_const(&crate::tables::types::fee3([
+        FE::from(4u64),
+        FE::from(5u64),
+        FE::from(6u64),
+    ]));
     let p = b.emul(e1, e2);
     let pb = b.emul_base(p, acc);
     let (l, r) = b.select(bits[0], h[0], h[1]);
@@ -114,6 +122,7 @@ fn the_chip_records_are_on_by_default() {
 /// (`p − 1`), a zero, and nonzero `GINV`s.
 #[test]
 fn chip_records_host_fill_is_chip_trace() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _cut = test_format::set_chunk_log(3);
     let program = every_chip(37, 77);
     let mut built = build(&program);

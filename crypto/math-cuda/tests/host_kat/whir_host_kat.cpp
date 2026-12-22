@@ -56,6 +56,8 @@ uint64_t shared[3 * 1024];
 
 #include "whir_fold.cu"
 
+using ext3::Fe3;
+
 namespace {
 
 int failures = 0;

@@ -5,6 +5,8 @@
 //! one NTT onto the blown-up domain, then the strided-coset leaf hash and the
 //! Merkle tree. Parity against that pipeline is checked by `tests/whir_commit.rs`.
 
+use crate::EXT_DEGREE;
+
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, Once, Weak};
 
@@ -869,8 +871,8 @@ mod fold_transient_tests {
                 stepped as f64 / codeword as f64,
                 fused as f64 / codeword as f64
             );
-            assert_eq!(stepped * 4, codeword * 9);
-            assert_eq!(fused * 64, codeword * 3);
+            assert_eq!(stepped * 4, codeword * 3 * crate::EXT_DEGREE as u64);
+            assert_eq!(fused * 64, codeword * crate::EXT_DEGREE as u64);
             assert!(fused * 48 == stepped);
         }
         assert_eq!(
@@ -912,6 +914,14 @@ pub(crate) fn build_inner_tree_levels(
     hash: crate::DeviceHash,
 ) -> Result<()> {
     match hash {
+        crate::DeviceHash::Blake3 if crate::WHIR_BLAKE2B => {
+            crate::blake2b_whir::build_inner_levels(
+                crate::NODE_BYTES,
+                stream,
+                nodes_dev,
+                leaves_len,
+            )
+        }
         crate::DeviceHash::Blake3 => {
             crate::blake3_whir::build_inner_tree_levels(stream, nodes_dev, leaves_len)
         }
@@ -933,6 +943,15 @@ pub(crate) fn coset_leaf_kernel(
         (crate::DeviceHash::Keccak256, false) => &be.keccak256_leaves_ext3_coset,
         // Standard 7-round BLAKE3 (`crate::blake3_whir`), not the STARK
         // cubin's build-count kernels.
+        (crate::DeviceHash::Blake3, base) if crate::WHIR_BLAKE2B => {
+            let k = crate::blake2b_whir::kernels()?;
+            let kernel = if base {
+                &k.leaves_base_coset
+            } else {
+                &k.leaves_ext3_coset
+            };
+            return Ok((kernel, crate::blake2b_whir::launch_cfg(num_leaves)));
+        }
         (crate::DeviceHash::Blake3, base) => {
             let k = crate::blake3_whir::kernels()?;
             let kernel = if base {
@@ -955,6 +974,9 @@ fn gather_paths(
     positions: &[u32],
     stream: &Arc<CudaStream>,
 ) -> Result<Vec<u8>> {
+    if crate::WHIR_BLAKE2B {
+        return crate::blake2b_whir::gather_paths(nodes, num_leaves, positions, stream);
+    }
     crate::merkle::gather_merkle_paths_dev(nodes, num_leaves, positions, stream)
 }
 
@@ -1052,14 +1074,18 @@ impl DeviceCodeword {
     }
 
     /// The first value, which is what the last fold leaves behind.
-    pub fn first(&self) -> Result<[u64; 3]> {
-        let limbs = if self.base { 1 } else { 3 };
+    pub fn first(&self) -> Result<[u64; EXT_DEGREE]> {
+        let limbs = if self.base { 1 } else { EXT_DEGREE };
         let head = crate::readback::clone_dtoh(&self.stream, &self.buffer.slice(0..limbs))?;
         self.stream.synchronize()?;
         Ok(if self.base {
-            [head[0], 0, 0]
+            {
+                let mut lifted = [0; EXT_DEGREE];
+                lifted[0] = head[0];
+                lifted
+            }
         } else {
-            [head[0], head[1], head[2]]
+            head[..EXT_DEGREE].try_into().unwrap()
         })
     }
 
@@ -1079,9 +1105,10 @@ impl DeviceCodeword {
         let total_nodes = crate::tree_nodes(hash, num_leaves);
         // SAFETY: every byte is written before it is read — the leaves by the
         // kernel below, the inner nodes by the level loop after it.
-        let mut nodes =
-            unsafe { crate::device::alloc_or_trim::<u8>(&self.stream, total_nodes * 32) }?;
-        let leaves_offset = crate::leaves_offset(hash, num_leaves) * 32;
+        let mut nodes = unsafe {
+            crate::device::alloc_or_trim::<u8>(&self.stream, total_nodes * crate::NODE_BYTES)
+        }?;
+        let leaves_offset = crate::leaves_offset(hash, num_leaves) * crate::NODE_BYTES;
         // ★ THE ONE BRANCH THIS CHANGE ADDS. A matching layer means the leaf
         // pass is a device-to-device copy instead of a hash of every element;
         // the inner levels below are built either way, so `build_tree` still
@@ -1091,7 +1118,8 @@ impl DeviceCodeword {
             self.serve_retained_leaves(&mut nodes, leaves_offset, num_leaves, log_folding, hash)?;
         if !served {
             {
-                let mut leaves = nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * 32);
+                let mut leaves =
+                    nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
                 let num_leaves_u64 = num_leaves as u64;
                 let block = 1u64 << log_folding;
                 // ★ The hash is chosen HERE, not by the host backend that will
@@ -1118,6 +1146,10 @@ impl DeviceCodeword {
                             return Err(crate::invalid_value());
                         }
                         let (kernel, cfg) = match hash {
+                            crate::DeviceHash::Blake3 if crate::WHIR_BLAKE2B => (
+                                &crate::blake2b_whir::kernels()?.leaves_base_coset_rev,
+                                crate::blake2b_whir::launch_cfg(num_leaves_u64),
+                            ),
                             crate::DeviceHash::Blake3 => (
                                 &crate::blake3_whir::kernels()?.leaves_base_coset_rev,
                                 crate::blake3_whir::launch_cfg(num_leaves_u64),
@@ -1187,13 +1219,14 @@ impl DeviceCodeword {
         ) {
             return Ok(false);
         }
-        let mut region = nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * 32);
+        let mut region =
+            nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
         if kept.whole {
             // A whole tree's leaves sit at the same offset in its own buffer.
             let leaves = kept
                 .nodes
                 .buffer()
-                .slice(leaves_offset..leaves_offset + num_leaves * 32);
+                .slice(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
             self.stream.memcpy_dtod(&leaves, &mut region)?;
         } else {
             self.stream.memcpy_dtod(kept.nodes.buffer(), &mut region)?;
@@ -1247,7 +1280,7 @@ impl DeviceCodeword {
             return Some(nodes);
         }
         // `tree_bytes` for a binary tree.
-        let bytes = (crate::tree_nodes(hash, num_leaves) * 32) as u64;
+        let bytes = (crate::tree_nodes(hash, num_leaves) * crate::NODE_BYTES) as u64;
         RETAIN_BYTES_ASKED.fetch_add(bytes, Ordering::Relaxed);
         let kept = match KeptNodes::promise(nodes, bytes, &self.room) {
             Ok(kept) => kept,
@@ -1314,11 +1347,13 @@ impl DeviceCodeword {
         if held.is_some() {
             return;
         }
-        let bytes = (num_leaves as u64) * 32;
+        let bytes = (num_leaves as u64) * crate::NODE_BYTES as u64;
         RETAIN_BYTES_ASKED.fetch_add(bytes, Ordering::Relaxed);
         // SAFETY: every byte is written by the copy below before anything reads
         // it, and the slice is dropped on every path that does not copy.
-        let Ok(copy) = (unsafe { alloc_or_trim::<u8>(&self.stream, num_leaves * 32) }) else {
+        let Ok(copy) =
+            (unsafe { alloc_or_trim::<u8>(&self.stream, num_leaves * crate::NODE_BYTES) })
+        else {
             Self::note_refusal();
             return;
         };
@@ -1326,7 +1361,7 @@ impl DeviceCodeword {
             Self::note_refusal();
             return;
         };
-        let region = nodes.slice(leaves_offset..leaves_offset + num_leaves * 32);
+        let region = nodes.slice(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
         if self.stream.memcpy_dtod(&region, kept.buffer_mut()).is_err() {
             // Dropping it gives the promise back.
             drop(kept);
@@ -1434,7 +1469,7 @@ impl DeviceCodeword {
             // without the switch (a no-op when a layer is already held).
             self.capture_leaves(
                 &nodes,
-                crate::leaves_offset(hash, num_leaves) * 32,
+                crate::leaves_offset(hash, num_leaves) * crate::NODE_BYTES,
                 num_leaves,
                 log_folding,
                 hash,
@@ -1499,11 +1534,16 @@ impl DeviceCodeword {
     /// by default, or its leaf layer — because the other thing anyone wants
     /// from it is a path per query, and building it again then would cost a
     /// second leaf-hash pass over the whole codeword ([`with_tree`](Self::with_tree)).
-    pub fn commit(&self, log_folding: usize, hash: crate::DeviceHash) -> Result<[u8; 32]> {
+    pub fn commit(
+        &self,
+        log_folding: usize,
+        hash: crate::DeviceHash,
+    ) -> Result<[u8; crate::NODE_BYTES]> {
         self.with_tree(log_folding, hash, |nodes, _| {
-            let head = crate::readback::clone_dtoh(&self.stream, &nodes.slice(0..32))?;
+            let head =
+                crate::readback::clone_dtoh(&self.stream, &nodes.slice(0..crate::NODE_BYTES))?;
             self.stream.synchronize()?;
-            let mut root = [0u8; 32];
+            let mut root = [0u8; crate::NODE_BYTES];
             root.copy_from_slice(&head);
             Ok(root)
         })
@@ -1536,7 +1576,10 @@ impl DeviceCodeword {
             );
             #[cfg(feature = "test-faults")]
             check_top_readback_fault()?;
-            let out = crate::readback::clone_dtoh(&self.stream, &tree.slice(0..nodes * 32))?;
+            let out = crate::readback::clone_dtoh(
+                &self.stream,
+                &tree.slice(0..nodes * crate::NODE_BYTES),
+            )?;
             self.stream.synchronize()?;
             Ok(out)
         })
@@ -1582,8 +1625,8 @@ impl DeviceCodeword {
                 "a cap of height {cap_height} does not fit a tree of {num_leaves} leaves"
             );
             let (start, end) = (
-                ((1usize << cap_height) - 1) * 32,
-                ((2usize << cap_height) - 1) * 32,
+                ((1usize << cap_height) - 1) * crate::NODE_BYTES,
+                ((2usize << cap_height) - 1) * crate::NODE_BYTES,
             );
             let paths = gather_paths(hash, nodes, num_leaves, positions, &self.stream)?;
             let cap = crate::readback::clone_dtoh(&self.stream, &nodes.slice(start..end))?;
@@ -1599,7 +1642,7 @@ impl DeviceCodeword {
     /// for a base codeword and three for an extension one.
     pub fn cosets(&self, indices: &[u64], num_leaves: usize, block: usize) -> Result<Vec<u64>> {
         assert!(!indices.is_empty(), "a round opens at least one block");
-        let limbs = if self.base { 1usize } else { 3 };
+        let limbs = if self.base { 1usize } else { EXT_DEGREE };
         let be = backend()?;
         let index_dev = self.stream.clone_htod(indices)?;
         let total = indices.len() * block;
@@ -1680,7 +1723,7 @@ impl DeviceCodeword {
         );
         let last = *indices.last().expect("at least one leaf");
         indices.resize(leaves, last);
-        let limbs = if self.base { 1u64 } else { 3 };
+        let limbs = if self.base { 1u64 } else { EXT_DEGREE as u64 };
         let block = 1u64 << log_folding;
         let be = backend()?;
         let index_dev = self.stream.clone_htod(&indices)?;
@@ -1704,10 +1747,12 @@ impl DeviceCodeword {
         let total_nodes = crate::tree_nodes(hash, leaves);
         // SAFETY: every byte is written before it is read — the leaves by the
         // kernel below, the inner nodes by the level loop after it.
-        let mut nodes = unsafe { alloc_or_trim::<u8>(&self.stream, total_nodes * 32) }?;
-        let leaves_offset = crate::leaves_offset(hash, leaves) * 32;
+        let mut nodes =
+            unsafe { alloc_or_trim::<u8>(&self.stream, total_nodes * crate::NODE_BYTES) }?;
+        let leaves_offset = crate::leaves_offset(hash, leaves) * crate::NODE_BYTES;
         {
-            let mut out = nodes.slice_mut(leaves_offset..leaves_offset + leaves * 32);
+            let mut out =
+                nodes.slice_mut(leaves_offset..leaves_offset + leaves * crate::NODE_BYTES);
             let (kernel, cfg) = coset_leaf_kernel(be, hash, self.base, leaves_u64)?;
             unsafe {
                 self.stream
@@ -1752,7 +1797,7 @@ pub fn commit_codeword_parts(
     log_folding: usize,
     transient: bool,
     hash: crate::DeviceHash,
-) -> Result<(DeviceCodeword, [u8; 32])> {
+) -> Result<(DeviceCodeword, [u8; crate::NODE_BYTES])> {
     commit_codeword_parts_placed(
         parts,
         log_evals,
@@ -1773,7 +1818,7 @@ pub fn commit_codeword_parts_placed(
     transient: bool,
     hash: crate::DeviceHash,
     placement: LeafPlacement,
-) -> Result<(DeviceCodeword, [u8; 32])> {
+) -> Result<(DeviceCodeword, [u8; crate::NODE_BYTES])> {
     commit_from(
         Source::Parts { parts, log_evals },
         log_blowup,
@@ -1795,7 +1840,7 @@ pub fn commit_codeword_resident(
     log_folding: usize,
     transient: bool,
     hash: crate::DeviceHash,
-) -> Result<(DeviceCodeword, [u8; 32])> {
+) -> Result<(DeviceCodeword, [u8; crate::NODE_BYTES])> {
     commit_codeword_resident_placed(
         store,
         parts,
@@ -1819,7 +1864,7 @@ pub fn commit_codeword_resident_placed(
     transient: bool,
     hash: crate::DeviceHash,
     placement: LeafPlacement,
-) -> Result<(DeviceCodeword, [u8; 32])> {
+) -> Result<(DeviceCodeword, [u8; crate::NODE_BYTES])> {
     commit_from(
         Source::Resident {
             store,
@@ -1954,7 +1999,7 @@ pub fn commit_codeword(
     log_folding: usize,
     transient: bool,
     hash: crate::DeviceHash,
-) -> Result<(DeviceCodeword, [u8; 32])> {
+) -> Result<(DeviceCodeword, [u8; crate::NODE_BYTES])> {
     commit_from(
         Source::Whole(evals),
         log_blowup,
@@ -1972,7 +2017,7 @@ fn commit_from(
     transient: bool,
     hash: crate::DeviceHash,
     placement: LeafPlacement,
-) -> Result<(DeviceCodeword, [u8; 32])> {
+) -> Result<(DeviceCodeword, [u8; crate::NODE_BYTES])> {
     let log_n = source.log_evals() + log_blowup as u64;
     assert!(
         log_folding as u64 <= log_n,
@@ -2361,7 +2406,10 @@ pub fn encode_successor_sized(
     len: usize,
 ) -> Result<DeviceCodeword> {
     assert!(len.is_power_of_two(), "the bound message spans a cube");
-    assert!(message.len() >= len * 3, "three u64 per ext3 value");
+    assert!(
+        message.len() >= len * EXT_DEGREE,
+        "three u64 per ext3 value"
+    );
     assert!(
         elements >> levels >= len && elements >> levels << levels == elements,
         "{levels} folds of {elements} elements do not cover a message of {len}"
@@ -2377,10 +2425,10 @@ pub fn encode_successor_sized(
 
     let be = backend()?;
     // SAFETY: the three scatters below write every limb of every element.
-    let mut out = unsafe { alloc_or_trim::<u64>(stream, n_out * 3) }?;
+    let mut out = unsafe { alloc_or_trim::<u64>(stream, n_out * EXT_DEGREE) }?;
     let len_arg = len as u64;
     let n_out_arg = n_out as u64;
-    for limb in 0..3u32 {
+    for limb in 0..EXT_DEGREE as u32 {
         // SAFETY: the gather writes every element.
         let mut plane = unsafe { alloc_or_trim::<u64>(stream, len) }?;
         unsafe {
@@ -2430,7 +2478,10 @@ pub fn encode_successor_sized(
 ///
 /// The same field values as the host's combination of the same folds; raw
 /// limbs agree wherever both are canonical.
-pub fn combine_codewords(parts: &[&DeviceCodeword], scales: &[[u64; 3]]) -> Result<DeviceCodeword> {
+pub fn combine_codewords(
+    parts: &[&DeviceCodeword],
+    scales: &[[u64; EXT_DEGREE]],
+) -> Result<DeviceCodeword> {
     ensure!(
         !parts.is_empty() && parts.len() == scales.len(),
         "one scale a part"
@@ -2446,7 +2497,7 @@ pub fn combine_codewords(parts: &[&DeviceCodeword], scales: &[[u64; 3]]) -> Resu
     for part in parts {
         part.stream.synchronize()?;
     }
-    let mut out = crate::device::alloc_zeros_or_trim::<u64>(&stream, n * 3)?;
+    let mut out = crate::device::alloc_zeros_or_trim::<u64>(&stream, n * EXT_DEGREE)?;
     let count = n as u64;
     for (part, scale) in parts.iter().zip(scales) {
         let scale_dev = crate::device::htod_or_trim(&stream, scale)?;
@@ -2482,7 +2533,7 @@ pub fn combine_codewords(parts: &[&DeviceCodeword], scales: &[[u64; 3]]) -> Resu
 /// `2^log_out` elements from a message of `2^log_evals`: the interleaved
 /// successor, one limb's plane and one limb's encoding.
 pub const fn encode_successor_transient_bytes(log_out: usize, log_evals: usize) -> u64 {
-    (24u64 << log_out) + (8u64 << log_out) + (8u64 << log_evals)
+    ((crate::EXT_BYTES as u64) << log_out) + (8u64 << log_out) + (8u64 << log_evals)
 }
 
 /// Whether a chain's first successor is encoded from its bound message
@@ -2947,7 +2998,7 @@ pub fn fold_codeword_base(
 ) -> Result<Vec<u64>> {
     let levels = g_invs.len();
     assert!(levels > 0, "a fold needs a level");
-    assert_eq!(alphas.len(), levels * 3, "three u64 per challenge");
+    assert_eq!(alphas.len(), levels * EXT_DEGREE, "three u64 per challenge");
     assert!(
         codeword.len().is_power_of_two(),
         "a codeword is a power of two"
@@ -2965,7 +3016,7 @@ pub fn fold_codeword_base(
     let alpha = stream.clone_htod(alphas)?;
 
     // SAFETY: the kernel writes every element of the half it produces.
-    let mut current = unsafe { alloc_or_trim::<u64>(&stream, half * 3) }?;
+    let mut current = unsafe { alloc_or_trim::<u64>(&stream, half * EXT_DEGREE) }?;
     let half_arg = half as u64;
     let g_inv = g_invs[0];
     unsafe {
@@ -2975,7 +3026,7 @@ pub fn fold_codeword_base(
             .arg(&half_arg)
             .arg(&two_inv)
             .arg(&g_inv)
-            .arg(&alpha.slice(0..3))
+            .arg(&alpha.slice(0..EXT_DEGREE))
             .arg(&mut current)
             .launch(LaunchConfig::for_num_elems(half as u32))?;
     }
@@ -2984,7 +3035,7 @@ pub fn fold_codeword_base(
     for (level, g_inv) in g_invs.iter().enumerate().skip(1) {
         half /= 2;
         // SAFETY: as above.
-        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * 3) }?;
+        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * EXT_DEGREE) }?;
         let half_arg = half as u64;
         unsafe {
             stream
@@ -2993,7 +3044,7 @@ pub fn fold_codeword_base(
                 .arg(&half_arg)
                 .arg(&two_inv)
                 .arg(g_inv)
-                .arg(&alpha.slice(level * 3..level * 3 + 3))
+                .arg(&alpha.slice(level * EXT_DEGREE..level * EXT_DEGREE + EXT_DEGREE))
                 .arg(&mut next)
                 .launch(LaunchConfig::for_num_elems(half as u32))?;
         }
@@ -3017,7 +3068,7 @@ pub fn fold_resident(
 ) -> Result<DeviceCodeword> {
     let levels = g_invs.len();
     assert!(levels > 0, "a fold needs a level");
-    assert_eq!(alphas.len(), levels * 3, "three u64 per challenge");
+    assert_eq!(alphas.len(), levels * EXT_DEGREE, "three u64 per challenge");
     assert!(
         codeword.elements >> levels >= 1,
         "{levels} folds do not fit"
@@ -3029,7 +3080,7 @@ pub fn fold_resident(
     let mut half = codeword.elements / 2;
 
     // SAFETY: the kernel writes every element of the half it produces.
-    let mut current = unsafe { alloc_or_trim::<u64>(&stream, half * 3) }?;
+    let mut current = unsafe { alloc_or_trim::<u64>(&stream, half * EXT_DEGREE) }?;
     let half_arg = half as u64;
     let kernel = if codeword.base {
         &be.whir_fold_base_ext3
@@ -3043,7 +3094,7 @@ pub fn fold_resident(
             .arg(&half_arg)
             .arg(&two_inv)
             .arg(&g_invs[0])
-            .arg(&alpha.slice(0..3))
+            .arg(&alpha.slice(0..EXT_DEGREE))
             .arg(&mut current)
             .launch(LaunchConfig::for_num_elems(half as u32))?;
     }
@@ -3051,7 +3102,7 @@ pub fn fold_resident(
     for (level, g_inv) in g_invs.iter().enumerate().skip(1) {
         half /= 2;
         // SAFETY: as above.
-        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * 3) }?;
+        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * EXT_DEGREE) }?;
         let half_arg = half as u64;
         unsafe {
             stream
@@ -3060,7 +3111,7 @@ pub fn fold_resident(
                 .arg(&half_arg)
                 .arg(&two_inv)
                 .arg(g_inv)
-                .arg(&alpha.slice(level * 3..level * 3 + 3))
+                .arg(&alpha.slice(level * EXT_DEGREE..level * EXT_DEGREE + EXT_DEGREE))
                 .arg(&mut next)
                 .launch(LaunchConfig::for_num_elems(half as u32))?;
         }
@@ -3098,16 +3149,17 @@ pub const FUSED_MAX_FOLD: usize = 6;
 /// fused, only the output (`3·8·2^(N−levels)`).
 pub const fn fold_transient_bytes(log_elements: usize, levels: usize, fused: bool) -> u64 {
     if fused || levels == 1 {
-        24u64 << (log_elements - levels)
+        (crate::EXT_BYTES as u64) << (log_elements - levels)
     } else {
-        (24u64 << (log_elements - 1)) + (24u64 << (log_elements - 2))
+        ((crate::EXT_BYTES as u64) << (log_elements - 1))
+            + ((crate::EXT_BYTES as u64) << (log_elements - 2))
     }
 }
 
 /// Bytes a Merkle tree over `2^log_leaves` leaves holds while it is built:
 /// `2·2^log_leaves − 1` nodes of 32 bytes, the host's layout.
 pub const fn tree_bytes(log_leaves: usize) -> u64 {
-    32 * ((2u64 << log_leaves) - 1)
+    crate::NODE_BYTES as u64 * ((2u64 << log_leaves) - 1)
 }
 
 /// ★ The most one commit of a `2^log_evals` polynomial holds on the card beside
@@ -3160,7 +3212,7 @@ pub fn fold_resident_fused(
         (1..=FUSED_MAX_FOLD).contains(&levels),
         "a fused fold takes 1..={FUSED_MAX_FOLD} levels, not {levels}"
     );
-    assert_eq!(alphas.len(), levels * 3, "three u64 per challenge");
+    assert_eq!(alphas.len(), levels * EXT_DEGREE, "three u64 per challenge");
     assert!(
         codeword.elements >> levels >= 1,
         "{levels} folds do not fit"
@@ -3172,7 +3224,7 @@ pub fn fold_resident_fused(
     let alpha = crate::device::htod_or_trim(&stream, alphas)?;
     let n_out = codeword.elements >> levels;
     // SAFETY: the kernel writes every output element.
-    let mut out = unsafe { alloc_or_trim::<u64>(&stream, n_out * 3) }?;
+    let mut out = unsafe { alloc_or_trim::<u64>(&stream, n_out * EXT_DEGREE) }?;
     let n_out_arg = n_out as u64;
     let levels_arg = levels as u32;
     let kernel = if codeword.base {
@@ -3225,12 +3277,12 @@ pub fn fold_codeword_ext3(
 ) -> Result<Vec<u64>> {
     let levels = g_invs.len();
     assert!(levels > 0, "a fold needs a level");
-    assert_eq!(alphas.len(), levels * 3, "three u64 per challenge");
+    assert_eq!(alphas.len(), levels * EXT_DEGREE, "three u64 per challenge");
     assert!(
-        codeword.len().is_multiple_of(3),
+        codeword.len().is_multiple_of(EXT_DEGREE),
         "three u64 per ext3 element"
     );
-    let elements = codeword.len() / 3;
+    let elements = codeword.len() / EXT_DEGREE;
     assert!(elements.is_power_of_two(), "a codeword is a power of two");
     assert!(elements >> levels >= 1, "{levels} folds do not fit");
 
@@ -3242,7 +3294,7 @@ pub fn fold_codeword_ext3(
 
     for (level, g_inv) in g_invs.iter().enumerate() {
         // SAFETY: the kernel writes every element of the half it produces.
-        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * 3) }?;
+        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * EXT_DEGREE) }?;
         let half_arg = half as u64;
         unsafe {
             stream
@@ -3251,7 +3303,7 @@ pub fn fold_codeword_ext3(
                 .arg(&half_arg)
                 .arg(&two_inv)
                 .arg(g_inv)
-                .arg(&alpha.slice(level * 3..level * 3 + 3))
+                .arg(&alpha.slice(level * EXT_DEGREE..level * EXT_DEGREE + EXT_DEGREE))
                 .arg(&mut next)
                 .launch(LaunchConfig::for_num_elems(half as u32))?;
         }
@@ -3275,10 +3327,10 @@ pub fn commit_codeword_ext3(
     hash: crate::DeviceHash,
 ) -> Result<Vec<u8>> {
     assert!(
-        codeword.len().is_multiple_of(3),
+        codeword.len().is_multiple_of(EXT_DEGREE),
         "three u64 per ext3 element"
     );
-    let elements = codeword.len() / 3;
+    let elements = codeword.len() / EXT_DEGREE;
     assert!(elements.is_power_of_two(), "a codeword is a power of two");
     assert!(
         log_folding <= elements.trailing_zeros() as usize,
@@ -3294,10 +3346,11 @@ pub fn commit_codeword_ext3(
     let total_nodes = crate::tree_nodes(hash, num_leaves);
     // SAFETY: every byte is written before it is read — the leaves by the
     // kernel below, the inner nodes by the level loop after it.
-    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * 32) }?;
+    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * crate::NODE_BYTES) }?;
     {
-        let leaves_offset = crate::leaves_offset(hash, num_leaves) * 32;
-        let mut leaves = nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * 32);
+        let leaves_offset = crate::leaves_offset(hash, num_leaves) * crate::NODE_BYTES;
+        let mut leaves =
+            nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
         let num_leaves_u64 = num_leaves as u64;
         let block = 1u64 << log_folding;
         let (kernel, cfg) = coset_leaf_kernel(be, hash, false, num_leaves_u64)?;
@@ -3351,6 +3404,10 @@ pub(crate) fn launch_joint_leaves(
         "a joint leaf's codeword is short"
     );
     let (kernel, cfg) = match hash {
+        crate::DeviceHash::Blake3 if crate::WHIR_BLAKE2B => (
+            &crate::blake2b_whir::kernels()?.leaves_base_coset_joint,
+            crate::blake2b_whir::launch_cfg(num_leaves as u64),
+        ),
         crate::DeviceHash::Blake3 => (
             &crate::blake3_whir::kernels()?.leaves_base_coset_joint,
             crate::blake3_whir::launch_cfg(num_leaves as u64),
@@ -3414,7 +3471,10 @@ impl JointTree {
         );
         #[cfg(feature = "test-faults")]
         check_top_readback_fault()?;
-        let out = crate::readback::clone_dtoh(&self.stream, &self.nodes.slice(0..nodes * 32))?;
+        let out = crate::readback::clone_dtoh(
+            &self.stream,
+            &self.nodes.slice(0..nodes * crate::NODE_BYTES),
+        )?;
         self.stream.synchronize()?;
         Ok(out)
     }
@@ -3443,8 +3503,8 @@ impl JointTree {
             "a cap taller than the tree"
         );
         let (start, end) = (
-            ((1usize << cap_height) - 1) * 32,
-            ((2usize << cap_height) - 1) * 32,
+            ((1usize << cap_height) - 1) * crate::NODE_BYTES,
+            ((2usize << cap_height) - 1) * crate::NODE_BYTES,
         );
         let paths = self.paths(positions)?;
         let cap = crate::readback::clone_dtoh(&self.stream, &self.nodes.slice(start..end))?;
@@ -3463,7 +3523,7 @@ pub fn commit_joint(
     log_folding: usize,
     hash: crate::DeviceHash,
     placement: LeafPlacement,
-) -> Result<(JointTree, [u8; 32])> {
+) -> Result<(JointTree, [u8; crate::NODE_BYTES])> {
     ensure!(has_joint_leaf(hash), "a joint tree is 7-round BLAKE3's");
     ensure!(
         (2..=4).contains(&codewords.len()),
@@ -3487,14 +3547,15 @@ pub fn commit_joint(
     let total_nodes = crate::tree_nodes(hash, num_leaves);
     // SAFETY: every byte is written before it is read — the leaves by the
     // kernel below, the inner nodes by the level loop after it.
-    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * 32) }?;
-    let leaves_offset = crate::leaves_offset(hash, num_leaves) * 32;
+    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * crate::NODE_BYTES) }?;
+    let leaves_offset = crate::leaves_offset(hash, num_leaves) * crate::NODE_BYTES;
     let leaf_bits = match placement {
         LeafPlacement::Natural => 0,
         LeafPlacement::Reversed => num_leaves.trailing_zeros(),
     };
     {
-        let mut region = nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * 32);
+        let mut region =
+            nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
         let buffers: Vec<&CudaSlice<u64>> = codewords.iter().map(|c| c.buffer.as_ref()).collect();
         launch_joint_leaves(
             &stream,
@@ -3509,9 +3570,9 @@ pub fn commit_joint(
     LEAF_HASH_CALLS.fetch_add(1, Ordering::Relaxed);
     build_inner_tree_levels(stream.as_ref(), be, &mut nodes, num_leaves, hash)?;
     TREE_BUILDS.fetch_add(1, Ordering::Relaxed);
-    let head = crate::readback::clone_dtoh(&stream, &nodes.slice(0..32))?;
+    let head = crate::readback::clone_dtoh(&stream, &nodes.slice(0..crate::NODE_BYTES))?;
     stream.synchronize()?;
-    let mut root = [0u8; 32];
+    let mut root = [0u8; crate::NODE_BYTES];
     root.copy_from_slice(&head);
     Ok((
         JointTree {
@@ -3744,7 +3805,7 @@ pub fn commit_joint_streamed(
     hash: crate::DeviceHash,
     placement: LeafPlacement,
     mut encode: impl FnMut(usize, Option<crate::device::DeviceReservation>) -> Option<DeviceCodeword>,
-) -> Result<(JointTree, [u8; 32])> {
+) -> Result<(JointTree, [u8; crate::NODE_BYTES])> {
     commit_joint_streamed_encoded(
         blocks,
         elements,
@@ -3770,6 +3831,9 @@ pub struct StreamedJointStep<'a> {
     blocks: u64,
     step: u64,
     leaf_bits: u32,
+    /// PoC: the BLAKE2b chain between steps (`blake2b_whir::STATE_WORDS` a
+    /// leaf), allocated by the first step.
+    b2_state: &'a mut Option<CudaSlice<u64>>,
 }
 
 /// Proof that a step has initialized or advanced its leaf slots.
@@ -3857,7 +3921,9 @@ impl StreamedJointStep<'_> {
         transient: bool,
         carried: Option<crate::device::DeviceReservation>,
     ) -> Result<StreamedJointAbsorbed> {
-        if !ntt_last_pass_hashes(self.elements.trailing_zeros(), self.log_folding, log_blowup) {
+        if crate::WHIR_BLAKE2B
+            || !ntt_last_pass_hashes(self.elements.trailing_zeros(), self.log_folding, log_blowup)
+        {
             let codeword = encode_from(source, log_blowup, transient, carried)?;
             self.absorb(&codeword)?;
             return Ok(StreamedJointAbsorbed(codeword_promise_of(codeword)));
@@ -3867,7 +3933,7 @@ impl StreamedJointStep<'_> {
         let count = self.elements >> self.log_folding;
         let mut region = self
             .nodes
-            .slice_mut(self.leaves_offset..self.leaves_offset + count * 32);
+            .slice_mut(self.leaves_offset..self.leaves_offset + count * crate::NODE_BYTES);
         let (out, _guard) = cudarc::driver::DevicePtrMut::device_ptr_mut(&mut region, self.stream);
         let target = crate::lde_cm::NttLeafTarget {
             out,
@@ -3895,11 +3961,41 @@ impl StreamedJointStep<'_> {
         codeword.stream.synchronize()?;
         let num_leaves = (self.elements >> self.log_folding) as u64;
         let log_folding = self.log_folding as u32;
+        if crate::WHIR_BLAKE2B {
+            if self.b2_state.is_none() {
+                *self.b2_state = Some(unsafe {
+                    crate::device::alloc_or_trim::<u64>(
+                        self.stream,
+                        num_leaves as usize * crate::blake2b_whir::STATE_WORDS,
+                    )
+                }?);
+            }
+            let kernel = &crate::blake2b_whir::kernels()?.leaves_base_coset_joint_step;
+            let cfg = crate::blake2b_whir::launch_cfg(num_leaves);
+            let mut region = self.nodes.slice_mut(
+                self.leaves_offset..self.leaves_offset + num_leaves as usize * crate::NODE_BYTES,
+            );
+            let state = self.b2_state.as_mut().expect("allocated above");
+            unsafe {
+                self.stream
+                    .launch_builder(kernel)
+                    .arg(codeword.buffer.as_ref())
+                    .arg(&self.blocks)
+                    .arg(&self.step)
+                    .arg(&num_leaves)
+                    .arg(&log_folding)
+                    .arg(&self.leaf_bits)
+                    .arg(&mut region)
+                    .arg(state)
+                    .launch(cfg)?;
+            }
+            return self.stream.synchronize();
+        }
         let kernel = &crate::blake3_whir::kernels()?.leaves_base_coset_joint_step;
         let cfg = crate::blake3_whir::launch_cfg(num_leaves);
-        let mut region = self
-            .nodes
-            .slice_mut(self.leaves_offset..self.leaves_offset + num_leaves as usize * 32);
+        let mut region = self.nodes.slice_mut(
+            self.leaves_offset..self.leaves_offset + num_leaves as usize * crate::NODE_BYTES,
+        );
         unsafe {
             self.stream
                 .launch_builder(kernel)
@@ -3936,7 +4032,7 @@ pub fn commit_joint_streamed_encoded(
         Option<crate::device::DeviceReservation>,
         StreamedJointStep<'_>,
     ) -> Result<Option<StreamedJointAbsorbed>>,
-) -> Result<(JointTree, [u8; 32])> {
+) -> Result<(JointTree, [u8; crate::NODE_BYTES])> {
     ensure!(
         hash == crate::DeviceHash::Blake3,
         "a joint tree is streamed under 7-round BLAKE3 only"
@@ -3956,14 +4052,16 @@ pub fn commit_joint_streamed_encoded(
     let total_nodes = crate::tree_nodes(hash, num_leaves);
     // SAFETY: every leaf slot is written by step 0 before a later step reads
     // it, and the inner nodes by the level loop after the last step.
-    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * 32) }?;
-    let leaves_offset = crate::leaves_offset(hash, num_leaves) * 32;
+    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * crate::NODE_BYTES) }?;
+    let leaves_offset = crate::leaves_offset(hash, num_leaves) * crate::NODE_BYTES;
     let leaf_bits = match placement {
         LeafPlacement::Natural => 0,
         LeafPlacement::Reversed => num_leaves.trailing_zeros(),
     };
+    let mut b2_state: Option<CudaSlice<u64>> = None;
     let last = stream_commit_steps(blocks, |k, carried| {
         let step = StreamedJointStep {
+            b2_state: &mut b2_state,
             stream: &stream,
             nodes: &mut nodes,
             leaves_offset,
@@ -3987,17 +4085,17 @@ pub fn commit_joint_streamed_encoded(
     // (about 0.25 GiB an earlier tree at a 2^27 stack, blowup 2, first fold 6),
     // so the group's growth, and a plan read from it, is over by that: the
     // safe side.
-    let node_bytes = (total_nodes * 32) as u64;
+    let node_bytes = (total_nodes * crate::NODE_BYTES) as u64;
     let room = last.inspect(|room| room.shrink(room.bytes().saturating_sub(node_bytes)));
     LEAF_HASH_CALLS.fetch_add(1, Ordering::Relaxed);
     build_inner_tree_levels(stream.as_ref(), be, &mut nodes, num_leaves, hash)?;
     TREE_BUILDS.fetch_add(1, Ordering::Relaxed);
-    let head = crate::readback::clone_dtoh(&stream, &nodes.slice(0..32))?;
+    let head = crate::readback::clone_dtoh(&stream, &nodes.slice(0..crate::NODE_BYTES))?;
     stream.synchronize()?;
     // Counted once the root is home: a run whose read-back fails commits
     // batched, and is not a streamed build.
     JOINT_STREAMED_BUILDS[crate::device::current_slot().min(1)].fetch_add(1, Ordering::Relaxed);
-    let mut root = [0u8; 32];
+    let mut root = [0u8; crate::NODE_BYTES];
     root.copy_from_slice(&head);
     Ok((
         JointTree {
@@ -4083,10 +4181,10 @@ pub fn joint_block_subtrees(
     }
     let total_nodes = crate::tree_nodes(hash, leaves);
     // SAFETY: every byte is written before it is read.
-    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * 32) }?;
-    let leaves_offset = crate::leaves_offset(hash, leaves) * 32;
+    let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * crate::NODE_BYTES) }?;
+    let leaves_offset = crate::leaves_offset(hash, leaves) * crate::NODE_BYTES;
     {
-        let mut region = nodes.slice_mut(leaves_offset..leaves_offset + leaves * 32);
+        let mut region = nodes.slice_mut(leaves_offset..leaves_offset + leaves * crate::NODE_BYTES);
         let buffers: Vec<&CudaSlice<u64>> = gathered.iter().collect();
         launch_joint_leaves(&stream, &buffers, leaves, log_folding, 0, hash, &mut region)?;
     }
