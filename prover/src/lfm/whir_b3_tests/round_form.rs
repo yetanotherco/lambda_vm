@@ -51,8 +51,8 @@ type E = GoldilocksExtension;
 /// One small chain's parameters: the security target the counts are sized
 /// for is small, so the chains open tens of positions, not hundreds.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Case {
-    pub(super) n: usize,
+pub(crate) struct Case {
+    pub(crate) n: usize,
     pub(super) lb: usize,
     pub(super) first: Option<usize>,
     pub(super) k: usize,
@@ -82,7 +82,7 @@ impl Case {
 /// The config the host proves and verifies `c` under: the counts sized by
 /// `with_security_folds`, then the round form's target (which
 /// `check_round_form` holds to round 0's count).
-pub(super) fn config(c: &Case) -> ChainConfig {
+pub(crate) fn config(c: &Case) -> ChainConfig {
     let folds = c.first.map_or(WhirFolds::Uniform, |k| {
         WhirFolds::First(FirstFold::new(k).expect("a tested first fold"))
     });
@@ -119,7 +119,7 @@ pub(super) fn config(c: &Case) -> ChainConfig {
 /// (rate 1/2, first fold 4, four a round, shrink 3) at a small size, a first fold of 6,
 /// natural and coset leaves, uncapped, a fixed and the automatic cap, grind
 /// off and on, and a final polynomial.
-pub(super) fn cases() -> Vec<Case> {
+pub(crate) fn cases() -> Vec<Case> {
     let c = |n, lb, first, k, shrink, grind, cap, leaves, final_vars| Case {
         n,
         lb,
@@ -215,7 +215,7 @@ pub(super) fn cases() -> Vec<Case> {
 fn point(n: usize) -> Vec<FEE> {
     (0..n)
         .map(|i| {
-            FEE::new([
+            crate::tables::types::fee3([
                 FE::from(201 + i as u64),
                 FE::from(5 * i as u64 + 9),
                 FE::from(i as u64 + 4),

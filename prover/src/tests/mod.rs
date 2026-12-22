@@ -41,10 +41,12 @@ pub mod commit_ood_host_tests;
 #[cfg(test)]
 pub mod compute_commit_bus_offset_tests;
 #[cfg(test)]
+#[cfg(not(feature = "ext4"))] // cubic-only: constraint artifacts / explicit Degree3
 pub mod constraint_artifact_tests;
 #[cfg(test)]
 pub mod constraint_emit_tests;
 #[cfg(test)]
+#[cfg(not(feature = "ext4"))] // cubic-only: constraint artifacts / explicit Degree3
 pub mod constraint_program_device_tests;
 #[cfg(test)]
 pub mod constraint_program_tests;
@@ -105,6 +107,8 @@ pub mod mul_mu_carrier_poc;
 #[cfg(test)]
 pub mod mul_tests;
 #[cfg(test)]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
+#[cfg(not(feature = "ext4"))] // cubic-only: constraint artifacts / explicit Degree3
 pub mod multilinear_table_tests;
 #[cfg(test)]
 pub mod ood_window_ir_tests;
@@ -112,6 +116,9 @@ pub mod ood_window_ir_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
 pub mod blake2b_block_tests;
+#[cfg(test)]
+#[cfg(feature = "parallel")]
+pub mod blake2b_route2_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
 pub mod bn254_block_tests;
@@ -155,6 +162,7 @@ pub mod windowed_builder_tests;
 pub mod word_chunks_block_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 pub mod word_memory_block_tests;
 
 pub mod shift_tests;
@@ -181,6 +189,7 @@ pub mod verifier_device_poison_tests;
 #[cfg(test)]
 pub mod verifier_pin_tests;
 #[cfg(test)]
+#[cfg(not(feature = "ext4"))] // cubic-only: constraint artifacts / explicit Degree3
 pub mod whir_identity_tests;
 #[cfg(test)]
 pub mod zc_compiled_programs;

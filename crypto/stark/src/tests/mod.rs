@@ -8,6 +8,7 @@ pub mod grinding_tests;
 pub mod local_lane_tests;
 pub mod local_lookup_tests;
 pub mod log_read_only_program_tests;
+pub mod outside_prefix_tests;
 pub mod phase_a_cs_probe_tests;
 pub mod phase_a_lanes_tests;
 pub mod phase_b_overlap_tests;

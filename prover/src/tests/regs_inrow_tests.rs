@@ -158,6 +158,7 @@ fn the_block_frame_caps_the_rows_its_residual_register_tables_state() {
                 fused_memory: [0, 0],
                 word_memory: [0; 7],
                 call_tables: &[],
+                split: None,
             },
             &elf,
             &opts,

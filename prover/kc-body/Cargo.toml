@@ -1,0 +1,9 @@
+[package]
+name = "kc-body"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Design B's K / C group body, value-blind by construction: generic over an opaque builder."
+
+# No features and no dependencies: the body crate's gates (lfm::kc_gates_tests) refuse either.
+[dependencies]

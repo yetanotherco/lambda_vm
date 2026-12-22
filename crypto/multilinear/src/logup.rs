@@ -286,10 +286,10 @@ pub fn input_plan<E: IsField + 'static>(
                 plan.terms.push((source.column * rows) as u64);
                 plan.terms.push((source.offset % rows.max(1)) as u64);
                 plan.coeffs
-                    .extend_from_slice(&crate::gpu::ext3_raw(coefficient)?);
+                    .extend_from_slice(&crate::gpu::extension_raw(coefficient)?);
             }
             plan.constants
-                .extend_from_slice(&crate::gpu::ext3_raw(side.constant_term())?);
+                .extend_from_slice(&crate::gpu::extension_raw(side.constant_term())?);
             plan.side_start
                 .push(u32::try_from(plan.terms.len() / 2).ok()?);
         }
@@ -455,11 +455,11 @@ pub fn public_plan<E: IsField + 'static>(
                 }
                 let mut column = Vec::with_capacity(rows);
                 for value in table.evals() {
-                    let [base, x, y] = crate::gpu::ext3_raw(value)?;
-                    if x != 0 || y != 0 {
+                    let limbs = crate::gpu::extension_raw(value)?;
+                    if limbs[1..].iter().any(|&limb| limb != 0) {
                         return None;
                     }
-                    column.push(base);
+                    column.push(limbs[0]);
                 }
                 if PUBLIC_SELECTOR_SHIFT.with(std::cell::Cell::get) {
                     column.rotate_left(1);

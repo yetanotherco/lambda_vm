@@ -3,7 +3,7 @@
 // are bit-identical to the CPU path.
 
 #include "goldilocks.cuh"
-#include "ext3.cuh"
+#include "extension.cuh"
 
 using goldilocks::add;
 using goldilocks::sub;
@@ -54,18 +54,16 @@ extern "C" __global__ void gl_neg_kernel(const uint64_t *a,
 // Input/output arrays are interleaved [a_0, b_0, c_0, a_1, b_1, c_1, ...].
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void ext3_mul_kernel(const uint64_t *a_int,
+extern "C" __global__ void __launch_bounds__(1024) ext3_mul_kernel(const uint64_t *a_int,
                                            const uint64_t *b_int,
                                            uint64_t *c_int,
                                            uint64_t n) {
     uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= n) return;
-    ext3::Fe3 a = ext3::make(a_int[tid*3 + 0], a_int[tid*3 + 1], a_int[tid*3 + 2]);
-    ext3::Fe3 b = ext3::make(b_int[tid*3 + 0], b_int[tid*3 + 1], b_int[tid*3 + 2]);
-    ext3::Fe3 r = ext3::mul(a, b);
-    c_int[tid*3 + 0] = r.a;
-    c_int[tid*3 + 1] = r.b;
-    c_int[tid*3 + 2] = r.c;
+    extension::Fe a = extension::load(a_int + tid * EXT_DEGREE);
+    extension::Fe b = extension::load(b_int + tid * EXT_DEGREE);
+    extension::Fe r = extension::mul(a, b);
+    extension::store(c_int + tid*EXT_DEGREE, r);
 }
 
 extern "C" __global__ void ext3_add_kernel(const uint64_t *a_int,
@@ -74,12 +72,10 @@ extern "C" __global__ void ext3_add_kernel(const uint64_t *a_int,
                                            uint64_t n) {
     uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= n) return;
-    ext3::Fe3 a = ext3::make(a_int[tid*3 + 0], a_int[tid*3 + 1], a_int[tid*3 + 2]);
-    ext3::Fe3 b = ext3::make(b_int[tid*3 + 0], b_int[tid*3 + 1], b_int[tid*3 + 2]);
-    ext3::Fe3 r = ext3::add(a, b);
-    c_int[tid*3 + 0] = r.a;
-    c_int[tid*3 + 1] = r.b;
-    c_int[tid*3 + 2] = r.c;
+    extension::Fe a = extension::load(a_int + tid * EXT_DEGREE);
+    extension::Fe b = extension::load(b_int + tid * EXT_DEGREE);
+    extension::Fe r = extension::add(a, b);
+    extension::store(c_int + tid*EXT_DEGREE, r);
 }
 
 extern "C" __global__ void ext3_sub_kernel(const uint64_t *a_int,
@@ -88,12 +84,10 @@ extern "C" __global__ void ext3_sub_kernel(const uint64_t *a_int,
                                            uint64_t n) {
     uint64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= n) return;
-    ext3::Fe3 a = ext3::make(a_int[tid*3 + 0], a_int[tid*3 + 1], a_int[tid*3 + 2]);
-    ext3::Fe3 b = ext3::make(b_int[tid*3 + 0], b_int[tid*3 + 1], b_int[tid*3 + 2]);
-    ext3::Fe3 r = ext3::sub(a, b);
-    c_int[tid*3 + 0] = r.a;
-    c_int[tid*3 + 1] = r.b;
-    c_int[tid*3 + 2] = r.c;
+    extension::Fe a = extension::load(a_int + tid * EXT_DEGREE);
+    extension::Fe b = extension::load(b_int + tid * EXT_DEGREE);
+    extension::Fe r = extension::sub(a, b);
+    extension::store(c_int + tid*EXT_DEGREE, r);
 }
 
 // Widen a packed main trace (crypto/stark/src/narrow.rs): column c holds `rows`
@@ -179,4 +173,12 @@ extern "C" __global__ void widen_narrow_col_major(const uint8_t *data,
     uint64_t v = 0;
     for (uint32_t i = 0; i < w; i++) v |= (uint64_t)p[i] << (8 * i);
     out[tid] = v;
+}
+
+extern "C" __global__ void extension_square_kernel(const uint64_t *input, uint64_t *output,
+                                                     uint64_t n) {
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= n) return;
+    uint64_t at = tid * EXT_DEGREE;
+    extension::store(output + at, extension::square(extension::load(input + at)));
 }

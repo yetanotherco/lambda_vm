@@ -12,6 +12,8 @@
 //!
 //! Constants read nothing and run at depth zero.
 
+use std::sync::Arc;
+
 use super::compiler::LfmProgram;
 use super::instr::{Addr, Instr};
 
@@ -94,8 +96,33 @@ impl LevelSchedule {
 /// Use `merge = 1` in production. Merged levels exist for a rejection test because they can put a
 /// hash and its dependency into one batch.
 pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
+    build_on(&program.instrs, program.num_addrs, merge).finish(program)
+}
+
+/// A schedule built from a program's instructions before its columns are compiled (they read only
+/// each instruction's reads, writes and kind, and the address count): [`Self::finish`] checks its
+/// chip rows against the compiled program's census, as [`build_with_merge`] does.
+#[derive(Clone)]
+pub(crate) struct ScheduleBeside(Arc<LevelSchedule>, ChipRows);
+
+impl ScheduleBeside {
+    /// The schedule, its chip rows checked against `program`'s census.
+    pub(crate) fn finish(self, program: &LfmProgram) -> LevelSchedule {
+        Arc::unwrap_or_clone(self.finish_shared(program))
+    }
+
+    /// Run the census check before passing the cached schedule to a proof.
+    pub(crate) fn finish_shared(self, program: &LfmProgram) -> Arc<LevelSchedule> {
+        self.1.assert_matches_census(program);
+        self.0
+    }
+}
+
+/// [`build_with_merge`] over `instrs` and `num_addrs`, its census check left to
+/// [`ScheduleBeside::finish`].
+pub(crate) fn build_on(instrs: &[Instr], num_addrs: u64, merge: u32) -> ScheduleBeside {
     assert!(merge >= 1, "a level merge factor is at least 1");
-    let n = program.instrs.len();
+    let n = instrs.len();
     assert!(
         u32::try_from(n).is_ok(),
         "the schedule indexes instructions in a u32; this program has {n}"
@@ -103,12 +130,12 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
 
     // Store depth directly per address. An unwritten operand still reaches the executor's read
     // check.
-    let mut addr_depth = vec![0u32; program.num_addrs as usize];
+    let mut addr_depth = vec![0u32; num_addrs as usize];
     let mut depth = vec![0u32; n];
     let (mut hash_counts, mut other_counts) = (vec![0u32; 1], vec![0u32; 1]);
     let mut scratch: Vec<Addr> = Vec::with_capacity(32);
 
-    for (i, instr) in program.instrs.iter().enumerate() {
+    for (i, instr) in instrs.iter().enumerate() {
         scratch.clear();
         instr.reads_into(&mut scratch);
         let mut d = 0u32;
@@ -184,7 +211,7 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
     let mut row = 0u32;
     let mut record_row = vec![0u32; n];
     let mut chip_rows = ChipRows::default();
-    for (i, instr) in program.instrs.iter().enumerate() {
+    for (i, instr) in instrs.iter().enumerate() {
         let level = depth[i] as usize;
         record_row[i] = chip_rows.take(instr);
         if matches!(instr, Instr::B3l(_)) {
@@ -199,21 +226,22 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
             *at += 1;
         }
     }
-    chip_rows.assert_matches_census(program);
-
-    LevelSchedule {
-        hash_rows,
-        hash_starts,
-        hash_instr,
-        other,
-        other_starts,
-        record_row,
-    }
+    ScheduleBeside(
+        Arc::new(LevelSchedule {
+            hash_rows,
+            hash_starts,
+            hash_instr,
+            other,
+            other_starts,
+            record_row,
+        }),
+        chip_rows,
+    )
 }
 
 /// Count each chip's assigned record slots and compare with the compiler census. Vector lengths
 /// cannot check slot coverage after publishing spare capacity.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ChipRows {
     const_: u32,
     balu: u32,
@@ -227,6 +255,7 @@ struct ChipRows {
     mux: u32,
     cap: u32,
     cap_read: u32,
+    b2l: u32,
 }
 
 impl ChipRows {
@@ -252,6 +281,7 @@ impl ChipRows {
             Instr::Hint { .. } => &mut self.hint,
             Instr::Public { .. } => &mut self.public,
             Instr::B3l(_) => &mut self.b3l,
+            Instr::B2l(_) => &mut self.b2l,
             Instr::Mux { .. } => &mut self.mux,
             Instr::CapRead { .. } => &mut self.cap_read,
             Instr::CapTable(_) => unreachable!("taken above"),
