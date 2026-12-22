@@ -2,9 +2,9 @@
 //!
 //! `formal/export/<table>.json` holds the operations of each Lean row circuit:
 //! the constraint polynomials (`assert`) and the bus interactions (`interact`),
-//! with variables numbered in Rust column order. For each of LT, EQ, SHIFT,
-//! BYTEWISE, MUL, DVRM, BRANCH and CPU this test evaluates them on random rows next
-//! to what the verifier enforces,
+//! with variables numbered in Rust column order. For each table with such an
+//! export (the `lean_diff_*` tests below) this test evaluates them on random
+//! rows next to what the verifier enforces,
 //! the captured Rust `ConstraintSet` program and, per interaction of
 //! `bus_interactions()`, the multiplicity and LogUp fingerprint expressions of
 //! `emit_multiplicity` and `emit_fingerprint` at fixed challenges, and matches
@@ -13,9 +13,9 @@
 //! checks that the Lean constraints vanish on honest Rust traces, padding rows
 //! included, and that on each honest row the two sides send the same
 //! interactions. The random rows are the strong check; the honest rows add
-//! readable diagnostics on the cases a test builds by hand. These tables read the current row only; a constraint on
-//! another row or an aux column fails in `eval_program_roots`, it is not
-//! skipped.
+//! readable diagnostics on the cases a test builds by hand. These tables read
+//! the current row only; a constraint on another row or an aux column fails in
+//! `eval_program_roots`, it is not skipped.
 //!
 //! `formal/export/bitwise.json` holds the size of the Lean BITWISE table and of
 //! each static lookup channel, and a sample of the table: the precomputed
@@ -24,6 +24,15 @@
 //! `bitwise::bus_interactions()`. Every one of the 2^20 rows is also checked
 //! against a transcription of the Lean row function, pinned to the Lean export
 //! on the sampled rows.
+//!
+//! `formal/export/local_bytes.json` is the same check for the LOCAL_BYTES table,
+//! against `local_bytes::preprocessed_columns` and the receivers of
+//! `local_bytes::bus_interactions()`.
+//!
+//! `formal/export/keccak_rc.json` holds the whole KECCAK_RC table and
+//! `formal/export/decode.json` DECODE's packing samples and three of its table
+//! entries, and `formal/export/register_trace.json` a register file with
+//! REGISTER's trace on it; their tests say what each is checked against.
 //!
 //! `formal/export/bus_ids.json` holds the bus ID of each channel in the Lean
 //! verifier proofs, checked against `BusId`.
@@ -168,8 +177,8 @@ fn bus_id_of(channel: &str) -> u64 {
         // `formal/LambdaVM/Buses/Reg.lean`.
         "REG" => BusId::Reg,
         // Carries two shapes under one tag -- a read is 24 elements and a write 16 -- which
-        // never cancel against each other in logUp. The model names the read `MEMW_READ`. See
-        // `formal/LambdaVM/Buses/Memw.lean`.
+        // never cancel against each other in logUp: element 8 is `1` on a read and `0` on a
+        // write. The model names the read `MEMW_READ`. See `formal/LambdaVM/Buses/Memw.lean`.
         "MEMW" | "MEMW_READ" => BusId::Memw,
         "COMMIT" => BusId::Commit,
         "DECODE" => BusId::Decode,
@@ -1203,6 +1212,130 @@ fn lean_diff_memw_r() {
     }
 }
 
+/// LOCAL_BYTES, checked the way BITWISE is: every row of `preprocessed_columns` against a
+/// transcription of the Lean row function, the sampled rows of the export against both, and
+/// every Lean channel against the fingerprints of the Rust receivers on the same bus.
+#[test]
+fn lean_diff_local_bytes() {
+    use crate::tables::local_bytes::{
+        NUM_PRECOMPUTED_COLS, NUM_ROWS, bus_interactions, cols, preprocessed_columns,
+    };
+    let json = load_export("local_bytes");
+    let challenges = Challenges::random(&mut SplitMix64(seed_of("LOCAL_BYTES")));
+    let as_u64s = |v: &Value| -> Vec<u64> {
+        v.as_array()
+            .expect("array")
+            .iter()
+            .map(|x| x.as_u64().expect("number"))
+            .collect()
+    };
+    // `LocalBytes.row`: `x = i % 2^8`, `y = i / 2^8 % 2^8`, then `x ∧ y` and `x ⊕ y`.
+    let lean_row = |i: usize| -> [u64; NUM_PRECOMPUTED_COLS] {
+        let (x, y) = ((i % 256) as u64, (i / 256 % 256) as u64);
+        [x, y, x & y, x ^ y]
+    };
+    let indices: Vec<usize> = as_u64s(&json["indices"])
+        .into_iter()
+        .map(|i| i as usize)
+        .collect();
+    let lean_rows = json["rows"].as_array().expect("rows");
+    assert_eq!(
+        lean_rows.len(),
+        indices.len(),
+        "[LOCAL_BYTES] one row per index"
+    );
+    assert_eq!(
+        json["numRows"].as_u64().expect("numRows") as usize,
+        NUM_ROWS,
+        "[LOCAL_BYTES] table size"
+    );
+
+    // All 2^16 rows: Rust against the transcribed Lean row function.
+    let columns = preprocessed_columns();
+    let rust_row = |i: usize| -> Vec<FE> { columns.iter().map(|c| c[i]).collect() };
+    for i in 0..NUM_ROWS {
+        let lean: Vec<FE> = lean_row(i).into_iter().map(FE::from).collect();
+        assert_eq!(rust_row(i), lean, "[LOCAL_BYTES] row {i}");
+    }
+
+    // The precomputed columns of every sampled row, pinned to the export.
+    let rust_rows: Vec<Vec<FE>> = indices
+        .iter()
+        .zip(lean_rows)
+        .map(|(&i, lean)| {
+            assert_eq!(
+                as_u64s(lean),
+                lean_row(i).to_vec(),
+                "[LOCAL_BYTES] transcription of the Lean row function, row {i}"
+            );
+            let mut row = vec![FE::zero(); cols::NUM_COLUMNS];
+            row[..NUM_PRECOMPUTED_COLS].copy_from_slice(&rust_row(i));
+            row
+        })
+        .collect();
+
+    // Every Lean channel is a bus with LOCAL_BYTES receivers serving the same messages, and
+    // every receiver belongs to a Lean channel.
+    let interactions = bus_interactions();
+    let mut receivers: HashMap<u64, Vec<&BusInteraction>> = HashMap::new();
+    for i in &interactions {
+        assert!(!i.is_sender, "[LOCAL_BYTES] only receives");
+        receivers.entry(i.bus_id).or_default().push(i);
+    }
+    let channels = json["channels"].as_array().expect("channels");
+    let mut seen: Vec<u64> = Vec::new();
+    for ch in channels {
+        let name = ch["channel"].as_str().expect("channel");
+        let bus = bus_id_of(name);
+        assert!(
+            !seen.contains(&bus),
+            "[LOCAL_BYTES] channel {name} exported twice"
+        );
+        seen.push(bus);
+        let rust = receivers
+            .get(&bus)
+            .unwrap_or_else(|| panic!("[LOCAL_BYTES] no Rust receiver for {name}"));
+        // One table entry per row and receiver: LOCAL_BYTE_ALU serves two per row.
+        assert_eq!(
+            ch["size"].as_u64().expect("size") as usize,
+            NUM_ROWS * rust.len(),
+            "[LOCAL_BYTES] size of {name}"
+        );
+        let messages = ch["messages"].as_array().expect("messages");
+        assert_eq!(
+            messages.len(),
+            indices.len(),
+            "[LOCAL_BYTES] {name}: one message list per sampled row"
+        );
+        let progs: Vec<_> = rust.iter().map(|&r| capture_interaction(r)).collect();
+        for ((&i, row), lean) in indices.iter().zip(&rust_rows).zip(messages) {
+            let mut lean: Vec<[u64; 3]> = lean
+                .as_array()
+                .expect("messages of a row")
+                .iter()
+                .map(|m| {
+                    let elements: Vec<FE> = as_u64s(m).into_iter().map(FE::from).collect();
+                    fp(&challenges.fingerprint(bus, &elements))
+                })
+                .collect();
+            let mut rust: Vec<[u64; 3]> = progs
+                .iter()
+                .map(|p| fp(&rust_interaction_at(p, row, &challenges).1))
+                .collect();
+            lean.sort_unstable();
+            rust.sort_unstable();
+            assert_eq!(lean, rust, "[LOCAL_BYTES] {name} at row {i}");
+        }
+    }
+    let mut rust_buses: Vec<u64> = receivers.keys().copied().collect();
+    rust_buses.sort_unstable();
+    seen.sort_unstable();
+    assert_eq!(
+        seen, rust_buses,
+        "[LOCAL_BYTES] Lean channels vs Rust receivers"
+    );
+}
+
 /// REGISTER has no constraints at all -- `create_register_air` in `prover/src/table_airs.rs`
 /// builds it with `EmptyConstraints` -- so what there is to compare is the three `REG`
 /// interactions, the column count, and the trace itself. The AIR takes `final_pc_ts` as a
@@ -1340,21 +1473,14 @@ fn lean_diff_register() {
 }
 
 /// KECCAK_ROUND is the largest chip modelled: 1,480 columns, 141 constraints and 1,011
-/// interactions, against DVRM's 35. The trace below mixes six operations -- the all-zeros and
-/// all-ones states among them, which the parity chain, the rotation carries and chi's
-/// complement each need and a random state reaches on no byte -- and pads to 256 rows, so the
-/// padding row is checked without being asked for.
+/// interactions, against DVRM's 35. The trace below mixes six operations and pads to 256 rows,
+/// so the padding row is checked without being asked for.
 #[test]
 fn lean_diff_keccak_round() {
     use crate::tables::keccak_rnd::{
         KeccakRndConstraints, KeccakRndForm, KeccakRoundOperation, bus_interactions_for, cols,
         generate_keccak_rnd_trace,
     };
-    // The model is `LeanLocal`, the form `block_whir::format::B3_BASE_KECCAK_RND` pins on the
-    // BLAKE3 base: the lean list with each `AreBytes` send on `LocalAreBytes` and each
-    // `ByteAlu` send on `LocalByteAlu`, which `BlockFormat::DEFAULT` runs. `bus_interactions()`
-    // is `Full`, the whole-run builder's form, so comparing against it would check another list.
-    let bus_interactions = || bus_interactions_for(KeccakRndForm::LeanLocal);
     use executor::vm::instruction::execution::keccak_f1600;
 
     let mut rng = SplitMix64(0xC5);
@@ -1386,7 +1512,11 @@ fn lean_diff_keccak_round() {
     // being asked for them.
     let trace = generate_keccak_rnd_trace(&ops);
     let lean = load_lean("keccak_round");
-    let interactions = bus_interactions();
+    // The model is `LeanLocal`, the form `BlockFormat::DEFAULT` runs
+    // (`block_whir::format::B3_BASE_KECCAK_RND`): the lean list with each `AreBytes` send on
+    // `LocalAreBytes` and each `ByteAlu` send on `LocalByteAlu`. `bus_interactions()` is
+    // `Full`, whose 1,031 would leave twenty Rust-only interactions here.
+    let interactions = bus_interactions_for(KeccakRndForm::LeanLocal);
     let honest = rows_of(&trace, cols::NUM_COLUMNS);
     assert_has_padding("KECCAK_ROUND", &honest, &[cols::MU]);
     assert_eq!(
@@ -1403,9 +1533,6 @@ fn lean_diff_keccak_round() {
         cols::NUM_COLUMNS,
         &honest,
     );
-    // The Lean model is the `LeanLocal` form, the one `BlockFormat::DEFAULT` runs, so both sides
-    // carry the same 1,011 interactions and agree exactly. Comparing it against `Full`'s
-    // 1,031 would leave twenty Rust-only interactions here, not Lean-only ones.
     assert!(
         report.lean_asserts_unmatched.is_empty(),
         "[KECCAK_ROUND] Lean-only constraints"
@@ -1666,7 +1793,10 @@ fn lean_diff_decode() {
             .collect();
         assert_eq!(lean.len(), 5, "[DECODE] entry {i}: five bus elements");
 
-        // The row `generate_decode_trace` writes for this entry, answering three times.
+        // A row laid out by hand in `decode.rs`'s columns for this entry, answering three
+        // times. It is not taken from `generate_decode_trace`; `lean_diff_decode_program`
+        // reads the generator's table through the same columns, but does not compare it
+        // with these entries.
         let mut row = vec![FE::zero(); cols::NUM_COLUMNS];
         row[cols::PC_0] = FE::from(v[0]);
         row[cols::PC_1] = FE::from(v[1]);

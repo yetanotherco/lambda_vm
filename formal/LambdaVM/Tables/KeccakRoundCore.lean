@@ -2,8 +2,6 @@ module
 
 public import LambdaVM.Tables.KeccakRc
 public import LambdaVM.Tables.BytewiseCore
-public import Mathlib.Data.Nat.Bitwise
-public import Mathlib.Tactic.Ring
 
 @[expose] public section
 
@@ -37,9 +35,11 @@ The chip's decomposition differs from `keccak_f1600`
   turns that bound into uniqueness of the `(left, right)` decomposition.
 
   `rotl64_comp` then closes it: rotations compose, so `rotl64_eq_recombine_shifted` gives
-  the rotation by `16·rbc + rnc` as that recombination, and `rho_two_steps` says the chip's
-  two steps are `rotl64 _ (rho x y)`, the rotation Keccak-f[1600] asks for. ρ's columns are
-  tied to the reference rotation, not merely to each other.
+  the rotation by `16·rbc + rnc` as that recombination, and `ofBytes_recombine` carries it
+  down to the byte columns; that is the route the chip's proof takes, with `rho_split` making
+  `16·rbc + rnc` the whole offset. `rho_two_steps` states the same fact on lanes, as the
+  chip's two steps being `rotl64 _ (rho x y)`. ρ's columns are tied to the reference
+  rotation, not merely to each other.
 
   The route matters, because the direct statement is out of reach: `omega` loses the
   `% 2 ^ 64` of a product the size of `2 ^ 95`, and 64 cases of it time out. On bit indices
@@ -63,13 +63,11 @@ index" while `KeccakRoundOperation` carries a single `timestamp: u64` that `set_
 splits into two limbs; the description, not the type, is what to ask about before relying on
 it.
 
-A second gap matters more than the names. `keccak_rnd.rs` on `main` is not the file these
-definitions were read against: it gained `KeccakRndForm::{Full, Lean, LeanLocal}`, and the
-block presets pin `LeanLocal`, whose 1,011 bus interactions drop the twenty `Cxz_left` checks
-that `Full`'s 1,031 keep, on the argument that the bound is inherited from the XOR of `D`. That
-argument is exactly the kind a proof should check rather than take, and `cxzLeft_byte_of_theta`
-below is where it is checked. The arithmetic is unaffected -- Keccak did not change -- but the
-circuit has to be modelled against `main` and against a chosen form.
+The circuit, `Tables/KeccakRound.lean`, models `KeccakRndForm::LeanLocal`, whose 1,011 bus
+interactions drop the twenty `Cxz_left` checks that `Full`'s 1,031 keep, on the argument that
+the bound is inherited from the XOR of `D`. That argument is the kind a proof should check
+rather than take, and `cxzLeft_byte_of_theta` below is where it is checked. The arithmetic does
+not depend on the form.
 -/
 
 namespace LambdaVM.KeccakRoundCore
@@ -81,19 +79,17 @@ one has its bottom `s` bits clear -- so addition is `|||` here. -/
 def rotl64 (a s : ℕ) : ℕ := a * 2 ^ (s % 64) % 2 ^ 64 + a / 2 ^ (64 - s % 64)
 
 /-- Halfword `hw` of a lane: 16 bits, little-endian, as `(theta_lane >> (hw*16)) & 0xFFFF`
-of `keccak_rnd.rs:388`. -/
+of `fill_op`'s ρ step in `keccak_rnd.rs`. -/
 def hwOf (a hw : ℕ) : ℕ := a / 2 ^ (16 * hw) % 2 ^ 16
 
-/-- `hwsl`'s first component (`keccak_rnd.rs:223`): the halfword shifted left, truncated. -/
+/-- `hwsl`'s first component (`fn hwsl` in `keccak_rnd.rs`): the halfword shifted left,
+truncated. -/
 def hwslLeft (h s : ℕ) : ℕ := h * 2 ^ s % 2 ^ 16
 
 /-- `hwsl`'s second component: what shifts out the top. The Rust takes `s = 0` as a separate
 case because `h >> 16` is undefined on a `u16`; on naturals the general form already gives
-`0`, which is `hwslRight_zero`. -/
+`0` for a halfword `h`. -/
 def hwslRight (h s : ℕ) : ℕ := h / 2 ^ (16 - s)
-
-theorem hwslRight_zero {h : ℕ} (hh : h < 2 ^ 16) : hwslRight h 0 = 0 :=
-  Nat.div_eq_of_lt hh
 
 theorem hwslLeft_lt (h s : ℕ) : hwslLeft h s < 2 ^ 16 := Nat.mod_lt _ (by norm_num)
 
@@ -144,7 +140,8 @@ theorem lane_eq_halfwords {a : ℕ} (ha : a < 2 ^ 64) :
 
 /-- **Bridge 1.** The chip's recombination is the rotation: byte `b` of `rotated_Cxz` is
 `Cxz_left[b]` plus, when `b` is even, the carry bit of halfword `(b/2 + 3) % 4`
-(`keccak_rnd.rs:341`). Written per halfword, that is this sum, and it equals `rotl64 a s`. -/
+(`cols::cxz_right_bit_for_byte`). Written per halfword, that is this sum, and it equals
+`rotl64 a s`. -/
 theorem rotl64_eq_recombine {a s : ℕ} (ha : a < 2 ^ 64) (hs : s < 16) :
     rotl64 a s =
       (hwslLeft (hwOf a 0) s + hwslRight (hwOf a 3) s)
@@ -253,15 +250,18 @@ theorem hwOf_rotl64 {a s : ℕ} (ha : a < 2 ^ 64) (hs : s < 16) :
     (hwslLeft_add_hwslRight_lt (h := hwOf a 2) (hwOf_lt a 1) (le_of_lt hs))
     (hwslLeft_add_hwslRight_lt (h := hwOf a 3) (hwOf_lt a 2) (le_of_lt hs))
 
-/-- A rotation by less than a halfword stays a lane: each recombined halfword is bounded. -/
-theorem rotl64_lt {a s : ℕ} (ha : a < 2 ^ 64) (hs : s < 16) : rotl64 a s < 2 ^ 64 := by
-  have hb0 := hwslLeft_add_hwslRight_lt (h := hwOf a 0) (hwOf_lt a 3) (le_of_lt hs)
-  have hb1 := hwslLeft_add_hwslRight_lt (h := hwOf a 1) (hwOf_lt a 0) (le_of_lt hs)
-  have hb2 := hwslLeft_add_hwslRight_lt (h := hwOf a 2) (hwOf_lt a 1) (le_of_lt hs)
-  have hb3 := hwslLeft_add_hwslRight_lt (h := hwOf a 3) (hwOf_lt a 2) (le_of_lt hs)
-  rw [rotl64_eq_recombine ha hs]
-  norm_num
-  omega
+/-- A rotation by any amount below 64 stays a lane. -/
+theorem rotl64_lt' {a t : ℕ} (ha : a < 2 ^ 64) (ht : t < 64) : rotl64 a t < 2 ^ 64 := by
+  rw [rotl64_eq ha ht]
+  have hsplit : 2 ^ (64 - t) * 2 ^ t = 2 ^ 64 := by rw [← pow_add]; congr 1; omega
+  have hsplit' : 2 ^ t * 2 ^ (64 - t) = 2 ^ 64 := by rw [Nat.mul_comm]; exact hsplit
+  have hX : a % 2 ^ (64 - t) < 2 ^ (64 - t) := Nat.mod_lt _ (Nat.two_pow_pos _)
+  have hY : a / 2 ^ (64 - t) < 2 ^ t := Nat.div_lt_of_lt_mul (by rw [hsplit]; exact ha)
+  calc a % 2 ^ (64 - t) * 2 ^ t + a / 2 ^ (64 - t)
+      < a % 2 ^ (64 - t) * 2 ^ t + 2 ^ t := by omega
+    _ = (a % 2 ^ (64 - t) + 1) * 2 ^ t := by ring
+    _ ≤ 2 ^ (64 - t) * 2 ^ t := Nat.mul_le_mul_right _ hX
+    _ = 2 ^ 64 := hsplit
 
 /-- **What the chip computes for ρ.** The chip rotates in two steps: `hwsl` shifts each
 halfword by `rnc` (the `rot_left`/`rot_right` columns), and π then reads those bytes at a
@@ -280,7 +280,7 @@ theorem rotl64_comp_halfwords {a s k : ℕ} (ha : a < 2 ^ 64) (hs : s < 16) (hk 
       + 2 ^ 32 * (hwslLeft (hwOf a ((6 - k) % 4)) s + hwslRight (hwOf a ((5 - k) % 4)) s)
       + 2 ^ 48 * (hwslLeft (hwOf a ((7 - k) % 4)) s + hwslRight (hwOf a ((6 - k) % 4)) s) := by
   obtain ⟨e0, e1, e2, e3⟩ := hwOf_rotl64 ha hs
-  rw [rotl64_shift16 (rotl64_lt ha hs) hk]
+  rw [rotl64_shift16 (rotl64_lt' ha (by omega)) hk]
   interval_cases k <;> norm_num [e0, e1, e2, e3]
 
 /-! ### Rotation by bits
@@ -294,34 +294,8 @@ composing two of those is adding the shifts. -/
 `Y`, the rest from `X`. -/
 theorem testBit_add_mul {X Y t i : ℕ} (hY : Y < 2 ^ t) :
     (X * 2 ^ t + Y).testBit i = if t ≤ i then X.testBit (i - t) else Y.testBit i := by
-  have hpos : 0 < 2 ^ t := Nat.two_pow_pos t
-  have hcomm : X * 2 ^ t + Y = Y + 2 ^ t * X := by ring
-  have hdiv : (X * 2 ^ t + Y) / 2 ^ t = X := by
-    rw [hcomm, Nat.add_mul_div_left _ _ hpos, Nat.div_eq_of_lt hY, Nat.zero_add]
-  have hmod : (X * 2 ^ t + Y) % 2 ^ t = Y := by
-    rw [hcomm, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hY]
-  by_cases h : t ≤ i
-  · simp only [h, reduceIte]
-    have hb := Nat.testBit_div_two_pow (n := t) (X * 2 ^ t + Y) (i - t)
-    rw [hdiv, Nat.sub_add_cancel h] at hb
-    exact hb.symm
-  · simp only [h, reduceIte]
-    have hb := Nat.testBit_mod_two_pow (X * 2 ^ t + Y) t i
-    rw [hmod] at hb
-    simpa [Nat.lt_of_not_le h] using hb.symm
-
-/-- A rotation by any amount below 64 stays a lane. -/
-theorem rotl64_lt' {a t : ℕ} (ha : a < 2 ^ 64) (ht : t < 64) : rotl64 a t < 2 ^ 64 := by
-  rw [rotl64_eq ha ht]
-  have hsplit : 2 ^ (64 - t) * 2 ^ t = 2 ^ 64 := by rw [← pow_add]; congr 1; omega
-  have hsplit' : 2 ^ t * 2 ^ (64 - t) = 2 ^ 64 := by rw [Nat.mul_comm]; exact hsplit
-  have hX : a % 2 ^ (64 - t) < 2 ^ (64 - t) := Nat.mod_lt _ (Nat.two_pow_pos _)
-  have hY : a / 2 ^ (64 - t) < 2 ^ t := Nat.div_lt_of_lt_mul (by rw [hsplit]; exact ha)
-  calc a % 2 ^ (64 - t) * 2 ^ t + a / 2 ^ (64 - t)
-      < a % 2 ^ (64 - t) * 2 ^ t + 2 ^ t := by omega
-    _ = (a % 2 ^ (64 - t) + 1) * 2 ^ t := by ring
-    _ ≤ 2 ^ (64 - t) * 2 ^ t := Nat.mul_le_mul_right _ hX
-    _ = 2 ^ 64 := hsplit
+  rw [Nat.mul_comm, Nat.testBit_two_pow_mul_add _ hY]
+  by_cases h : t ≤ i <;> simp [h, Nat.not_lt.mpr, Nat.lt_of_not_le]
 
 /-- **A rotation is a cyclic shift of bit indices.** Bit `i` of `rotl64 a t` is bit
 `(i + 64 − t) % 64` of `a`. With this, two rotations compose by adding their shifts, with no
@@ -385,10 +359,11 @@ theorem rotl64_eq_recombine_shifted {a k s : ℕ} (ha : a < 2 ^ 64) (hk : k < 4)
 /-! ### From halfwords to bytes
 
 The chip does not commit halfwords. `Cxz_left`, `rot_left` and `rot_right` are **byte**
-columns, two per halfword, little-endian (`keccak_rnd.rs:382`), and the recombination above
-is performed one byte at a time: `rotated_Cxz[z] = Cxz_left[z] + (1 - z%2) * Cxz_right[...]`
-for θ, and `pi[x][y][z] = rot_left[src][l_byte] + rot_right[src][r_byte]` for ρ. These two
-lemmas say the byte-level sum is the halfword-level one, so the lane it spells is `rotl64`.
+columns, two per halfword, little-endian (`fill_op` writes them with `set_dword_bl`), and the
+recombination above is performed one byte at a time:
+`rotated_Cxz[z] = Cxz_left[z] + (1 - z%2) * Cxz_right[...]` for θ, and
+`pi[x][y][z] = rot_left[src][l_byte] + rot_right[src][r_byte]` for ρ. These two lemmas say the
+byte-level sum is the halfword-level one, so the lane it spells is `rotl64`.
 
 Nothing here needs the bytes to be bounded: the recombination is linear, and the hypotheses
 say what each byte pair spells. The bounds matter elsewhere -- `ARE_BYTES` is what stops a
@@ -433,10 +408,10 @@ theorem ofBytes_recombine {a k s : ℕ} (ha : a < 2 ^ 64) (hk : k < 4) (hs : s <
   norm_num at e0 e1 e2 e3 f0 f1 f2 f3 ⊢
   interval_cases k <;> norm_num <;> omega
 
-/-- θ's recombination, the `k = 0` instance, spelled the way `keccak_rnd.rs:341` writes it:
-byte `b` of `rotated_Cxz` is `Cxz_left[b]` plus, when `b` is even, the carry bit of halfword
-`(b/2 + 3) % 4`. The odd bytes of a shift by one are zero (`hwslRight_one_lt`), which is why
-the chip holds the carries in four `Bit` columns rather than eight byte columns. -/
+/-- θ's recombination, the `k = 0` instance, spelled the way `cols::cxz_right_bit_for_byte`
+writes it: byte `b` of `rotated_Cxz` is `Cxz_left[b]` plus, when `b` is even, the carry bit of
+halfword `(b/2 + 3) % 4`. The odd bytes of a shift by one are zero (`hwslRight_one_lt`), which
+is why the chip holds the carries in four `Bit` columns rather than eight byte columns. -/
 theorem ofBytes_recombine_one {a : ℕ} (ha : a < 2 ^ 64) {l : ℕ → ℕ} {bit : ℕ → ℕ}
     (hl : spellsHalfwords l fun hw => hwslLeft (hwOf a hw) 1)
     (hbit : ∀ hw < 4, bit hw = hwslRight (hwOf a hw) 1) :
@@ -522,10 +497,10 @@ theorem cxzLeft_byte_of_theta {lo hi inp carry rgt : F p}
 /-- The state of the permutation, lane `x y`, each a 64-bit value. -/
 abbrev St := ℕ → ℕ → ℕ
 
-/-- The parity chain `Cxz[x][stage]` the chip commits (`keccak_rnd.rs:296`): stage `0` is
-`start[x][0] ^^^ start[x][1]`, and each later stage folds in one more lane. The reference
-takes the five-way XOR in one go; the chip needs the intermediate values because every XOR
-is a `BYTE_ALU` lookup. -/
+/-- The parity chain `Cxz[x][stage]` the chip commits (the "Theta: Cxz chain" group of
+`bus_interactions_of`): stage `0` is `start[x][0] ^^^ start[x][1]`, and each later stage folds
+in one more lane. The reference takes the five-way XOR in one go; the chip needs the
+intermediate values because every XOR is a `BYTE_ALU` lookup. -/
 def cxz (s : St) (x : ℕ) : ℕ → ℕ
   | 0 => s x 0 ^^^ s x 1
   | (k + 1) => cxz s x k ^^^ s x (k + 2)
@@ -536,7 +511,7 @@ def cOf (s : St) (x : ℕ) : ℕ := cxz s x 3
 theorem cOf_eq (s : St) (x : ℕ) :
     cOf s x = s x 0 ^^^ s x 1 ^^^ s x 2 ^^^ s x 3 ^^^ s x 4 := rfl
 
-/-- `D[x] = C[x-1] ^^^ rotl64 C[x+1] 1`, as `keccak_rnd.rs:352`. -/
+/-- `D[x] = C[x-1] ^^^ rotl64 C[x+1] 1`, as `fill_op` computes it. -/
 def dOf (s : St) (x : ℕ) : ℕ := cOf s ((x + 4) % 5) ^^^ rotl64 (cOf s ((x + 1) % 5)) 1
 
 /-- θ: every lane of column `x` takes `D[x]`. -/
@@ -544,7 +519,7 @@ def theta (s : St) : St := fun x y => s x y ^^^ dOf s x
 
 /-! ## ρ and π -/
 
-/-- `KECCAK_RHO`, `executor/src/vm/instruction/execution.rs:1029`, read as `rho x y`. -/
+/-- `KECCAK_RHO` (`executor/src/vm/instruction/execution.rs`), read as `rho x y`. -/
 def rhoTable : List (List ℕ) :=
   [ [0, 36, 3, 41, 18]
   , [1, 44, 10, 45, 2]
@@ -586,8 +561,8 @@ theorem rho_two_steps {a : ℕ} (ha : a < 2 ^ 64) {x y : ℕ} (hx : x < 5) (hy :
   rw [rho_split]
   omega
 
-/-- π as the trace writes it: lane `(x,y)` lands on `(y, (2x+3y) % 5)`
-(`keccak_rnd.rs:412`). -/
+/-- π as the trace writes it: lane `(x,y)` lands on `(y, (2x+3y) % 5)` (`fill_op`'s
+`pi_lanes`). -/
 def piDst (x y : ℕ) : ℕ × ℕ := (y, (2 * x + 3 * y) % 5)
 
 /-- π as `cols::pi_src_cols` reads it: the lane that lands on `(x,y)` is `((x+3y)%5, x)`.
@@ -605,6 +580,13 @@ theorem piSrc_rightInverse : ∀ x < 5, ∀ y < 5, piDst (piSrc x y).1 (piSrc x 
 def rhoPi (s : St) : St := fun x y =>
   rotl64 (s (piSrc x y).1 (piSrc x y).2) (rho (piSrc x y).1 (piSrc x y).2)
 
+/-- `rhoPi` is the reference's ρ∘π: lane `(x,y)`, rotated by `KECCAK_RHO[x][y]`, lands on
+`piDst x y`, as `keccak_f1600` writes it. The chip reads π through `piSrc`; this is what ties
+that "pull" form back to the "push" form of the specification. -/
+theorem rhoPi_piDst (s : St) {x y : ℕ} (hx : x < 5) (hy : y < 5) :
+    rhoPi s (piDst x y).1 (piDst x y).2 = rotl64 (s x y) (rho x y) := by
+  simp only [rhoPi, piSrc_leftInverse x hx y hy]
+
 /-! ## χ and ι -/
 
 /-- `!a` on a 64-bit lane. The chip never forms this on a lane: χ's complement happens
@@ -615,7 +597,7 @@ def compl64 (a : ℕ) : ℕ := a ^^^ (2 ^ 64 - 1)
 theorem compl_byte {b : ℕ} (hb : b < 2 ^ 8) : b ^^^ 255 = 255 - b := by
   interval_cases b <;> decide
 
-/-- χ, as `keccak_rnd.rs:422`. The chip commits the AND separately (`chi_ands`) because it is
+/-- χ, as `fill_op` computes it. The chip commits the AND separately (`chi_ands`) because it is
 a `BYTE_ALU` lookup of its own. -/
 def chiAnd (s : St) : St := fun x y => compl64 (s ((x + 1) % 5) y) &&& s ((x + 2) % 5) y
 

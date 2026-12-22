@@ -68,8 +68,9 @@ def channel : Channel (F p) Msg where
   Guarantees m _ := Guarantees m
 
 /-- The counted spelling. Every multiplicity on this bus is `1` or a bit -- REGISTER's are
-`1`, `is_pc` and `1 − is_pc`, `halt.rs` uses `1`, and `register_residual.rs` the sum of its
-three selectors, a bit by its own constraint -- so `pushIf`/`pullIf` would do. It is still
+`1`, `is_pc` and `1 − is_pc`, `cpu.rs` uses its flags and `1` for the pc, `halt.rs` uses
+`1`, and `register_residual.rs` the sum of its three selectors, a bit by its own constraint --
+so `pushIf`/`pullIf` would do. It is still
 spelled `counted muMax`, the spelling `Buses/Canonical.lean` holds for the other chip-to-chip
 buses, because a second spelling of a bus is a second channel under one name, which no
 ensemble can hold. See `Buses/Branch.lean`. `REG` is not in `modelChannels` yet, and
