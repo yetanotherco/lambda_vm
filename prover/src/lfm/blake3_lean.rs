@@ -1317,11 +1317,14 @@ pub fn fill_head_uninverted(
 /// in one batch: every nonzero `CG` cell. A zero one is a slot whose `CZ` is
 /// set, or a padding row's, and stays zero.
 pub fn invert_heads(rows: &mut [FE]) {
-    let width = head::NUM_COLUMNS;
+    invert_head_witnesses(rows, head::NUM_COLUMNS, head::CG, 8);
+}
+
+pub(super) fn invert_head_witnesses(rows: &mut [FE], width: usize, cg: usize, slots: usize) {
     debug_assert_eq!(rows.len() % width, 0, "whole head rows");
     let zero = FE::zero();
     let at: Vec<usize> = (0..rows.len() / width)
-        .flat_map(|r| (0..8).map(move |f| r * width + head::CG + f))
+        .flat_map(|r| (0..slots).map(move |f| r * width + cg + f))
         .filter(|&i| rows[i] != zero)
         .collect();
     let mut values: Vec<FE> = at.iter().map(|&i| rows[i]).collect();

@@ -184,6 +184,8 @@ enum Commands {
     /// (`worker`): each run's file is published at the output, then checked;
     /// a refused file is recorded in `OUTPUT.refused` and replaced with a
     /// checked local proof. Run `verify --statement` on that file.
+    /// Exit code 3: every file was published, but not checked, because this
+    /// build needs `--verifier-key` for the check and none was given.
     #[command(alias = "prove-block")]
     Prove {
         /// Path to the guest ELF
@@ -271,9 +273,27 @@ enum Commands {
         topology: Option<PathBuf>,
 
         /// Prove the block this many times with `--topology`, each run
-        /// published and checked before the next starts
+        /// published and, if it can be (`--verifier-key`), checked before the
+        /// next starts
         #[arg(long, requires = "topology", default_value = "1")]
         runs: NonZeroUsize,
+
+        /// The release's verifier key, with `--topology`: the release files this coordinator
+        /// loaded must be the ones it pins, or it does not start. A build that reads release
+        /// files takes `fallback local` only with the key. With `--output`, each
+        /// published file is then checked under it, and one that cannot be checked is an error; a
+        /// build that reads release files needs the key for that: without it the file is
+        /// published, reported as NOT CHECKED and the exit code is 3. With `--inputs` the files
+        /// are not checked here
+        #[arg(long, value_hint = ValueHint::FilePath, requires = "topology")]
+        verifier_key: Option<PathBuf>,
+
+        /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
+        /// bundle is made from (both sides of a topology take it). A verifier whose key pins a
+        /// bundle refuses these proofs. Without the flag such a prove is refused at its start,
+        /// and the flag is refused when a bundle is named
+        #[arg(long)]
+        no_kc_bundle: bool,
     },
 
     /// Serve a TCP topology's `prove --topology` coordinator as one worker
@@ -306,14 +326,22 @@ enum Commands {
         /// match. With this option omitted, all input bytes are streamed.
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         input_dir: Option<PathBuf>,
+
+        /// Prove under layout v3 with no K / C and piece bundle: only for the recordings a new
+        /// bundle is made from (both sides of a topology take it). A verifier whose key pins a
+        /// bundle refuses these proofs. Without the flag such a prove is refused at its start,
+        /// and the flag is refused when a bundle is named
+        #[arg(long)]
+        no_kc_bundle: bool,
     },
 
     /// Verify an ethrex block proof produced by `prove`
     ///
     /// The public output must be the ethrex guest's, under the chain
     /// configuration hash of its network or `--chain-config-hash`. The
-    /// verifier derives both recursion programs from the trusted ELF and
-    /// the claimed statement, checks the first level's instruction columns at
+    /// verifier derives the recursion programs from the trusted ELF, the
+    /// claimed statement and, in the default design B build, the release
+    /// files the verifier key pins, checks the first level's instruction columns at
     /// the file's points against the digest the last proof publishes, and
     /// verifies the last proof. Its time grows with the stated execution.
     #[command(alias = "verify-block")]
@@ -345,7 +373,9 @@ enum Commands {
         #[arg(long, value_parser = compression_parser(), conflicts_with = "statement")]
         compression: Option<ProofCompression>,
 
-        /// Trusted key file, recommended for one-shot verification.
+        /// Trusted key file. Required by the default (design B) build: it pins
+        /// the release files (`LAMBDA_DESIGNB_*`), and such a key is made by
+        /// `lean_plan kcpin`. Optional in a `--no-default-features` build.
         ///
         /// Trust it like the verifier binary and the guest ELF. A wrong root
         /// can let a proof for another program pass. Never take roots from a
@@ -360,9 +390,17 @@ enum Commands {
         /// seconds and the process's resident set and peak after it
         #[arg(long, conflicts_with = "statement")]
         time: bool,
+
+        /// More files verified after the first in the same process, each with its own verdict,
+        /// with the process's caches warm, as a resident verifier sees them. The first refusal stops.
+        #[arg(long, num_args = 1.., value_hint = ValueHint::FilePath, conflicts_with = "statement")]
+        more_proofs: Vec<PathBuf>,
     },
 
-    /// Build a trusted verifier key from the guest ELF
+    /// Build a trusted verifier key of the general format from the guest ELF
+    ///
+    /// The key pins no design B release file, so a design B verify refuses
+    /// it; design B's keys ship with the release files (`lean_plan kcpin`).
     VerifierKey {
         /// Path to the trusted guest ELF
         #[arg(value_hint = ValueHint::FilePath)]
@@ -405,6 +443,29 @@ enum Commands {
         /// The base hash (b3).
         #[arg(long, value_parser = block_base_family, default_value = "b3")]
         base: String,
+    },
+
+    /// Release gate of a design B K / C bundle: verify each proof under a version-7 key with the
+    /// K / C walk in its shadow arm (the bundle's replay must equal capture). Passes when every
+    /// proof verifies and every record of the bundle is visited; run it under `env -i` with only
+    /// PATH and the design B paths (anything else refuses)
+    KcReleaseGate {
+        /// Path to the trusted guest ELF
+        #[arg(value_hint = ValueHint::FilePath)]
+        elf: PathBuf,
+
+        /// The version-7 verifier key that pins the bundle
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        verifier_key: PathBuf,
+
+        /// The same release's bundle for the prover's build (the one the pair's coordinator and
+        /// workers read): it must equal this build's in every byte but the build's stamp
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        prover_bundle: PathBuf,
+
+        /// The published block proofs (the release corpus)
+        #[arg(required = true, num_args = 1.., value_hint = ValueHint::FilePath)]
+        proofs: Vec<PathBuf>,
     },
 }
 
@@ -453,6 +514,39 @@ fn removed_proof_flag<'a>(
         })
 }
 
+/// A word of route 2's fixed chain, which this program no longer has: the commands `fixed-key` and
+/// `fixed-catalog`, and their flags of `prove` and `verify`. Refused by name before parsing, so
+/// that an old script stops with the reason instead of a parser error.
+fn removed_fixed_chain_word<'a>(
+    command: Option<&'a str>,
+    args: &'a [std::ffi::OsString],
+) -> Option<&'a str> {
+    match command {
+        Some(word @ ("fixed-key" | "fixed-catalog")) => Some(word),
+        Some("prove" | "verify") => args
+            .iter()
+            .skip(2)
+            .take_while(|arg| *arg != "--")
+            .filter_map(|arg| arg.to_str())
+            .map(|arg| arg.split('=').next().unwrap_or(arg))
+            .find(|flag| {
+                matches!(
+                    *flag,
+                    "--fixed"
+                        | "--ceiling-key"
+                        | "--fixed-key"
+                        | "--fixed-catalog-root"
+                        | "--entry"
+                        | "--path"
+                        | "--repeat"
+                        | "--check-key"
+                        | "--key-manifest"
+                )
+            }),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     env_logger::init();
     prover::alloc_purge::install(allocator::HOOKS);
@@ -472,6 +566,13 @@ fn main() -> ExitCode {
         eprintln!("{flag} was removed");
         return ExitCode::FAILURE;
     }
+    if let Some(word) = removed_fixed_chain_word(command, &args) {
+        eprintln!(
+            "{word} was removed with route 2's fixed chain: this program proves and verifies \
+             the release's chain only"
+        );
+        return ExitCode::FAILURE;
+    }
     let cli = Cli::parse_from(args);
     // Before the first proof: the posture bounds the block prover's memory
     // and selects its grind search.
@@ -482,6 +583,7 @@ fn main() -> ExitCode {
             | Commands::VerifierKey { .. }
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
+            | Commands::KcReleaseGate { .. }
     ) {
         // A LAMBDA_VM_* or LFM_* word this build does not read refuses the
         // command before anything runs (`prover::env_words`).
@@ -492,6 +594,18 @@ fn main() -> ExitCode {
         for line in posture_lines() {
             eprintln!("{line}");
         }
+    }
+
+    if let Commands::Prove {
+        no_kc_bundle: true, ..
+    }
+    | Commands::Worker {
+        no_kc_bundle: true, ..
+    } = &cli.command
+        && let Err(why) = prover::lfm::release_files::allow_no_bundle()
+    {
+        eprintln!("{why}");
+        return ExitCode::FAILURE;
     }
 
     match cli.command {
@@ -533,21 +647,30 @@ fn main() -> ExitCode {
             compression,
             topology: Some(topology),
             runs,
+            verifier_key,
             ..
-        } => report_runner(cluster_runner::prove(
-            &topology,
-            &elf,
-            input.as_deref(),
-            &output,
-            runs,
-            compression,
-        )),
+        } => report_runner(
+            read_verifier_key(verifier_key.as_deref())
+                .map_err(Into::into)
+                .and_then(|key| {
+                    cluster_runner::prove(
+                        &topology,
+                        &elf,
+                        input.as_deref(),
+                        &output,
+                        runs,
+                        compression,
+                        key.as_ref(),
+                    )
+                }),
+        ),
         Commands::Prove {
             elf,
             inputs: Some(inputs),
             output_dir: Some(output_dir),
             compression,
             topology: Some(topology),
+            verifier_key,
             ..
         } => report_block_levels(cmd_prove_cluster_series(
             &elf,
@@ -555,6 +678,7 @@ fn main() -> ExitCode {
             &output_dir,
             &topology,
             compression,
+            verifier_key.as_deref(),
         )),
         Commands::Prove {
             elf,
@@ -614,6 +738,7 @@ fn main() -> ExitCode {
             runs,
             input_dir,
             guest: None,
+            ..
         } => report_runner(cluster_runner::worker_with_inputs(
             &topology,
             id,
@@ -640,10 +765,12 @@ fn main() -> ExitCode {
             time,
             compression,
             verifier_key,
+            more_proofs,
             statement: None,
             ..
         } => report_block_levels(cmd_verify_block_levels(
             &proof,
+            &more_proofs,
             &elf,
             time,
             chain_config_hash,
@@ -656,12 +783,47 @@ fn main() -> ExitCode {
         Commands::ProveBase {
             elf, input, output, ..
         } => cmd_prove_block_base(elf, input, output),
+        Commands::KcReleaseGate {
+            elf,
+            verifier_key,
+            prover_bundle,
+            proofs,
+        } => report_block_levels(cmd_kc_release_gate(
+            &elf,
+            &verifier_key,
+            &prover_bundle,
+            &proofs,
+        )),
     }
+}
+
+/// `kc-release-gate`: the K / C bundle's release gate (`prover::lfm::kc_release::kc_release_gate`).
+fn cmd_kc_release_gate(
+    elf: &Path,
+    key: &Path,
+    prover_bundle: &Path,
+    proofs: &[PathBuf],
+) -> Result<(), String> {
+    let prover_bundle = std::fs::read(prover_bundle)
+        .map_err(|e| format!("Failed to read {}: {e}", prover_bundle.display()))?;
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let key = read_verifier_key(Some(key))?.ok_or("no verifier key")?;
+    let proofs = proofs
+        .iter()
+        .map(|p| Ok((p.display().to_string(), read_block_proof(p)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    for line in prover::lfm::kc_release::kc_release_gate(&elf, &key, &prover_bundle, &proofs)? {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// The exit code of a topology prove that published files it could not check.
+const EXIT_NOT_CHECKED: u8 = 3;
 
 /// The TCP runner's exit: its error on stderr, prefixed `cluster:`.
 fn report_runner(result: Result<(), cluster_runner::RunError>) -> ExitCode {
@@ -669,6 +831,9 @@ fn report_runner(result: Result<(), cluster_runner::RunError>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("cluster: {e}");
+            if e.is::<cluster_runner::NotChecked>() {
+                return ExitCode::from(EXIT_NOT_CHECKED);
+            }
             ExitCode::FAILURE
         }
     }
@@ -790,8 +955,9 @@ fn cmd_prove_block_series(
                 // A stdin series is resident: its one-time pool lock is left out.
                 let levels = (levels - lock).max(0.0);
                 println!(
-                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · proof {}",
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles}{} · proof {}",
                     input.display(),
+                    bundle_field(),
                     output.display()
                 );
             }
@@ -892,6 +1058,13 @@ fn estimated_mcycles(input_bytes: u64) -> f64 {
 // Below 14 million estimated cycles, the coordinator proves on its own card.
 const PAIR_ALONE_BELOW_MCYCLES: f64 = 14.0;
 
+/// The piece bundle a block was proved with, as a verifier's refusal names it.
+fn bundle_field() -> String {
+    prover::lfm::release_files::bundle_name()
+        .map(|name| format!(" · bundle {name}"))
+        .unwrap_or_default()
+}
+
 /// Prove the input series with one resident coordinator and workers.
 fn cmd_prove_cluster_series(
     elf: &Path,
@@ -899,9 +1072,11 @@ fn cmd_prove_cluster_series(
     output_dir: &Path,
     topology: &Path,
     compression: Option<ProofCompression>,
+    verifier_key: Option<&Path>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
+    let key = read_verifier_key(verifier_key)?;
     // Read once, within the cluster's limit: the pair and the local blocks
     // prove the same bytes ([`cluster_runner::ResidentCoordinator::elf`]).
     let elf =
@@ -910,8 +1085,9 @@ fn cmd_prove_cluster_series(
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
     let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| "0".into());
-    let mut coordinator = cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards)
-        .map_err(|e| format!("cluster: {e}"))?;
+    let mut coordinator =
+        cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
+            .map_err(|e| format!("cluster: {e}"))?;
     let series = Instant::now();
     let mut count = 0;
     let mut failed = 0;
@@ -965,8 +1141,9 @@ fn cmd_prove_cluster_series(
                 // One resident coordinator: a one-time pool lock is left out.
                 let levels = (levels - lock).max(0.0);
                 println!(
-                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · {mode} · input {size} B · proof {}",
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · {mode} · input {size} B{} · proof {}",
                     input.display(),
+                    bundle_field(),
                     output.display()
                 );
             }
@@ -1092,6 +1269,7 @@ enum ProofOutput<'a> {
 
 /// Prove one block and write its published file to `output`, with `prove`'s
 /// lines. Returns the levels driver's raw clock and the guest cycle count.
+#[allow(clippy::too_many_arguments)]
 fn prove_block_to(
     elf: &[u8],
     input: &[u8],
@@ -1110,8 +1288,32 @@ fn prove_block_to(
     let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
     let end = run.proving_seconds();
+    // G0 (measure only): per level its prove, its build (prepare, commit of
+    // the prepared stacks, cells, place), its rows and binding, both modes.
+    for (k, level) in run.levels.iter().enumerate() {
+        let a = &level.build.artifacts;
+        let rows: u64 = a.table_num_vars.iter().map(|&v| 1u64 << v).sum();
+        let clock = run.times.levels.get(k);
+        let build = run.times.builds.get(k);
+        println!(
+            "G0 LEVEL {}: prep {:?} rows {rows} tables {} prove {:.3} end {:.3} | build prepare {:.3} commit {:.3} cells {} place {:?}",
+            k + 1,
+            a.prep,
+            a.table_num_vars.len(),
+            clock.map_or(0.0, |c| c.prove),
+            clock.map_or(0.0, |c| c.end),
+            build.map_or(0.0, |b| b.prepare),
+            build.map_or(0.0, |b| b.commit),
+            build.map_or(0, |b| b.cells),
+            build.map(|b| b.place),
+        );
+    }
     let file = BlockLevelsFile::of_compression(&run, level)?;
     let bytes = file.to_published_bytes(level)?;
+    println!(
+        "G0 RESULT: mode control proving {end:.3} file_bytes {}",
+        bytes.len()
+    );
     let output = match output {
         ProofOutput::Replace(output) => {
             std::fs::write(output, &bytes)
@@ -1136,6 +1338,7 @@ fn prove_block_to(
     let (time, series_timing) = timing;
     if time {
         let base = &run.base_stamps;
+        eprintln!("BLOCK BASE: {:.3}s", run.times.base);
         eprintln!(
             "BLOCK PHASES: execute {:.3} · build {:.3} · prep {:.3} · A {:.3} · B {:.3}",
             base.execute, base.build, base.prep, base.phase_a, base.phase_b,
@@ -1150,6 +1353,65 @@ fn prove_block_to(
                 level.end,
             );
         }
+        // Level 1's chain on the driver's clock (route-2 B7a diagnostics): when the base ended,
+        // the plan and the program were ready (walk, compile, validation), when its execution
+        // started and its pieces landed (the packer's words and each wave), and the executor's
+        // own split.
+        {
+            let t = &run.times;
+            let l = &t.landing;
+            let l1 = t.levels.first();
+            let busy: f64 = l.landed.iter().map(|&(_, _, s)| s).sum();
+            let last = l
+                .landed
+                .iter()
+                .map(|&(_, at, s)| at + s)
+                .fold(l.front.0 + l.front.1, f64::max);
+            let last_arrival = l.arrivals.iter().map(|&(_, at)| at).fold(0.0, f64::max);
+            eprintln!(
+                "BLOCK LEVEL 1 CHAIN: base end {:.3} · planned {:.3} · emitted {:.3} · emit walk/compile/validate {:.3}/{:.3}/{:.3} · plan split {:?} · compile split {:?} · builder end {:?} · execute from {:.3} · setup {:.3} · front at {:.3} wave {:.3} · last arrival {:.3} · words {} groups {:.3}s · pieces {} waves {:.3}s · last piece end {:.3} · executed {:.3} · execute tail {:.3}",
+                t.base,
+                t.planned,
+                t.emitted,
+                t.emit_split.0,
+                t.emit_split.1,
+                t.emit_split.2,
+                t.plan_split,
+                t.compile_split,
+                t.builder_end,
+                l1.map_or(0.0, |x| x.execute_from),
+                l.setup,
+                l.front.0,
+                l.front.1,
+                last_arrival,
+                l.words.0,
+                l.words.1,
+                l.landed.len(),
+                busy,
+                last,
+                l1.map_or(0.0, |x| x.executed),
+                t.execute_tail,
+            );
+            if let Some(x) = &t.level1_exec {
+                eprintln!("BLOCK LEVEL 1 EXEC SPLIT: {x:?}");
+            }
+        }
+        for (index, level) in run.levels.iter().enumerate() {
+            let nv = &level.build.artifacts.table_num_vars;
+            let padded: u64 = nv.iter().map(|&v| 1u64 << v).sum();
+            eprintln!(
+                "BLOCK LEVEL {} ROWS: {} instrs · padded rows {padded} over {} tables · largest 2^{}",
+                index + 1,
+                level.program.instrs.len(),
+                nv.len(),
+                nv.iter().max().copied().unwrap_or(0)
+            );
+        }
+        let bins = format!("{:?}", prover::block_whir::BlockFormat::DEFAULT.argue);
+        let base_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&run.base_proof)
+            .map(|b| b.len())
+            .unwrap_or(0);
+        eprintln!("BLOCK BASE BYTES: {base_bytes} · argue {bins}");
         for (name, rows) in run.call_table_rows() {
             eprintln!("BLOCK CALL TABLE {name}: {rows} rows");
         }
@@ -1245,6 +1507,7 @@ fn read_verifier_key(path: Option<&Path>) -> Result<Option<VerifierKey>, String>
 
 fn cmd_verify_block_levels(
     proof: &Path,
+    more: &[PathBuf],
     elf: &Path,
     time: bool,
     chain_config_hash: Option<ChainConfigHash>,
@@ -1254,38 +1517,57 @@ fn cmd_verify_block_levels(
     use prover::lfm::verify_stamps;
 
     let read = Instant::now();
-    let bytes = read_block_proof(proof)?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let key = read_verifier_key(verifier_key)?;
-    let read = read.elapsed().as_secs_f64();
-    let start = Instant::now();
-    let (range, level, file) = parse_block_proof(&bytes, expected)?;
-    // The public output's chain configuration is checked before the proof.
-    let verify = || {
-        if let Some(key) = &key {
-            key.verify_ethrex(&elf, &file, level, range, chain_config_hash)
-        } else if range {
-            file.verify_range_compression_ethrex(&elf, level, chain_config_hash)
+    let mut read = Some(read);
+    for (i, proof) in std::iter::once(proof)
+        .chain(more.iter().map(PathBuf::as_path))
+        .enumerate()
+    {
+        let t_read = read.take().unwrap_or_else(Instant::now);
+        let bytes = read_block_proof(proof)?;
+        let read = t_read.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let (range, level, file) = parse_block_proof(&bytes, expected)?;
+        // The public output's chain configuration is checked before the proof.
+        let verify = || {
+            if let Some(key) = &key {
+                key.verify_ethrex(&elf, &file, level, range, chain_config_hash)
+            } else if range {
+                file.verify_range_compression_ethrex(&elf, level, chain_config_hash)
+            } else {
+                file.verify_compression_ethrex(&elf, level, chain_config_hash)
+            }
+        };
+        let chains_before = prover::chains_verified();
+        let verdict = if time {
+            let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
+            print_verify_steps(read, &stamps);
+            for line in &census {
+                println!("VERIFY CENSUS: {line}");
+            }
+            verdict
         } else {
-            file.verify_compression_ethrex(&elf, level, chain_config_hash)
+            verify()
+        };
+        let output = verdict.map_err(|e| format!("Verification failed: {e}"))?;
+        eprintln!("Verification succeeded!");
+        println!(
+            "WHIR opening chains verified: {}",
+            prover::chains_verified() - chains_before
+        );
+        println!("Chain configuration hash: {}", output.chain_config_hash);
+        println!("Output: {}", hex(&file.statement.public_output));
+        if time {
+            println!("Verification time: {:.3}s", start.elapsed().as_secs_f64());
         }
-    };
-    let verdict = if time {
-        let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
-        print_verify_steps(read, &stamps);
-        for line in &census {
-            println!("VERIFY CENSUS: {line}");
+        if !more.is_empty() {
+            println!(
+                "VERIFY FILE {i} {}: verified in {:.3}s",
+                proof.display(),
+                start.elapsed().as_secs_f64()
+            );
         }
-        verdict
-    } else {
-        verify()
-    };
-    let output = verdict.map_err(|e| format!("Verification failed: {e}"))?;
-    eprintln!("Verification succeeded!");
-    println!("Chain configuration hash: {}", output.chain_config_hash);
-    println!("Output: {}", hex(&file.statement.public_output));
-    if time {
-        println!("Verification time: {:.3}s", start.elapsed().as_secs_f64());
     }
     Ok(())
 }
@@ -1901,7 +2183,7 @@ mod tests {
     }
 
     /// `verify` checks the chain configuration on both compression paths: the
-    /// CLI calls the version-5 and range entries only in their `_ethrex`
+    /// CLI calls the one-card and range entries only in their `_ethrex`
     /// forms, never the proof-only ones. (The names are split so that this
     /// test's own text matches neither.)
     #[test]
@@ -2070,11 +2352,35 @@ mod tests {
             assert!(!ok(&[&series[..], extra].concat()), "{extra:?}");
         }
         assert!(ok(&[&series[..], &["--topology", "t"]].concat()));
+        // The coordinator's own release files are held to the key at its start.
+        let keyed = ["--topology", "t", "--verifier-key", "k"];
+        assert!(ok(&[&series[..], &keyed].concat()));
+        assert!(!ok(&[&series[..], &keyed[2..]].concat()));
         assert!(ok(&["cli", "worker", "t", "0", "--guest", "g.elf"]));
         assert!(!ok(&[
             "cli", "worker", "t", "0", "--guest", "g.elf", "--runs", "2"
         ]));
         assert!(ok(&["cli", "prove", "g.elf", "-o", "p"]));
+        // Route 2's fixed chain is gone: its words are refused by name before parsing.
+        let words = |v: &[&str]| -> Vec<std::ffi::OsString> { v.iter().map(Into::into).collect() };
+        for args in [
+            &["cli", "prove", "g.elf", "-o", "p", "--fixed"][..],
+            &["cli", "prove", "g.elf", "-o", "p", "--fixed=require"],
+            &["cli", "prove", "g.elf", "-o", "p", "--ceiling-key", "k"],
+            &["cli", "verify", "p", "g.elf", "--fixed-key", "k"],
+            &["cli", "verify", "p", "g.elf", "--key-manifest=m"],
+            &["cli", "fixed-key", "g.elf", "-o", "k"],
+            &["cli", "fixed-catalog", "k", "-o", "d"],
+        ] {
+            let args = words(args);
+            assert!(
+                removed_fixed_chain_word(args[1].to_str(), &args).is_some(),
+                "{args:?}"
+            );
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
+        let plain = words(&["cli", "prove", "g.elf", "-o", "p", "--", "--fixed"]);
+        assert_eq!(removed_fixed_chain_word(Some("prove"), &plain), None);
         match Cli::try_parse_from(series).map(|c| c.command) {
             Ok(Commands::Prove {
                 inputs: Some(inputs),

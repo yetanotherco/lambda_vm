@@ -10,8 +10,6 @@
 //! every derived challenge differ and verification reject.
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
-use digest::Digest;
 
 #[cfg(test)]
 use crate::RuntimePageRange;
@@ -41,11 +39,11 @@ use crate::table_airs::E;
 pub(crate) const DOMAIN_TAG: &[u8] = b"LAMBDAVM_STARK_STATEMENT_V7";
 
 /// Canonical full-ELF identity digest — exactly what [`absorb_statement`] binds
-/// into the transcript.
-pub(crate) fn elf_digest(elf: &[u8]) -> [u8; 32] {
-    let mut h = Keccak256::new();
-    h.update(elf);
-    h.finalize().into()
+/// into the transcript: [`crate::b2h::bind_digest`], one node wide (Keccak-256 at
+/// 32-byte nodes, today's bytes; BLAKE2b-320 under `blake2b-320`, where a
+/// 32-byte digest would cap the ELF's binding at 128 bits).
+pub(crate) fn elf_digest(elf: &[u8]) -> multilinear::whir_commit::Commitment {
+    crate::b2h::bind_digest(elf)
 }
 
 /// Which statement is being bound. Selects the leading domain tag and whether an
@@ -101,7 +99,7 @@ pub(crate) fn absorb_statement(
 pub(crate) fn absorb_statement_with_digest(
     t: &mut impl IsTranscript<E>,
     kind: StatementKind,
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     public_output: &[u8],
     table_counts: &TableCounts,
     num_private_input_pages: usize,
@@ -117,7 +115,8 @@ pub(crate) fn absorb_statement_with_digest(
     };
     t.append_bytes(domain_tag);
 
-    // ELF: fixed 32-byte digest — no length prefix needed.
+    // ELF: a fixed one-node digest (32 bytes; 40 under blake2b-320) — no length
+    // prefix needed.
     t.append_bytes(elf_digest);
 
     // public_output: variable length → length-prefix to prevent boundary collisions.

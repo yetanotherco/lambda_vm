@@ -419,6 +419,7 @@ fn a_streamed_block_counts_the_tables_of_the_rule_in_effect() {
                 &o,
                 &Deviations {
                     stream_keccak_rnd: Some(false),
+                    regen_under_slots: true,
                     ..Deviations::default()
                 },
             )

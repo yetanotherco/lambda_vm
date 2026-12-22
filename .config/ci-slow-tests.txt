@@ -29,8 +29,8 @@ lambda-vm-prover tests::block_whir_tests::keccak_rnd_in_its_own_groups_proves_an
 lambda-vm-prover tests::block_whir_tests::keccak_rnd_in_its_own_groups_keeps_the_regenerators_ranks  # 51.4 s on N12: full block proofs with KECCAK_RND in separate groups
 lambda-vm-prover tests::block_whir_tests::the_head_log_stamps_the_head_and_moves_no_byte  # 52.1 s on N12: full proofs with and without the stamped head
 lambda-vm-prover tests::block_whir_tests::keccak_rnd_streamed_during_the_windows_proves_and_verifies  # 41.7 s on N12: full streamed KECCAK proof
-lambda-vm-prover tests::block_whir_tests::pages_first_moves_the_partition_and_verifies  # 41.5 s on N12: page-first full proofs and partition comparison
-lambda-vm-prover tests::block_whir_tests::keccak_rnd_first_is_the_default_moves_the_partition_and_verifies  # 41.5 s on N12: full KECCAK proofs and partition comparison
+lambda-vm-prover tests::block_whir_tests::the_page_group_does_not_follow_pages_first  # 41.5 s on N12: page-first full proofs and partition comparison
+lambda-vm-prover tests::block_whir_tests::keccak_rnd_first_leaves_its_groups_and_the_page_group_alone  # 41.5 s on N12: full KECCAK proofs and partition comparison
 lambda-vm-prover lfm::round_form_level_tests::the_last_levels_levers_reach_the_last_level_alone  # 46.5 s on CPU at TEST posture: a live base proof and five level derivations
 lambda-vm-prover lfm::cluster_levels::tests::calls_blocks_statements_programs_and_files_are_pinned  # 58-83 s on 16 threads at TEST posture: two range-level files of a block with calls
 
@@ -68,7 +68,7 @@ lambda-vm-prover tests::block_whir_tests::a_block_missing_an_instance_is_refused
 lambda-vm-prover tests::block_whir_tests::a_wrongly_committed_prepared_stack_is_refused  # 174 s
 lambda-vm-prover tests::block_batched_tests::a_block_argued_batched_proves_and_verifies  # 163 s
 lambda-vm-prover tests::block_onechain_tests::an_indexed_coset_block_is_refused_by_a_natural_verifier  # 144 s
-lambda-vm-prover tests::block_whir_tests::the_prover_refuses_a_partition_over_the_group_maximum  # 142 s
+lambda-vm-prover tests::block_whir_tests::a_block_over_the_group_maximum_is_proved_with_the_ordinary_packing  # 142 s
 lambda-vm-prover tests::block_whir_tests::split_copy_chains_are_keyed_on_the_bus  # 140 s
 lambda-vm-prover tests::block_whir_tests::a_block_at_blowup_2_is_refused_by_a_verifier_at_blowup_4  # 134 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_uploading_ahead_proves_and_verifies  # 130 s

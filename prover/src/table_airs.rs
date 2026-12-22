@@ -263,6 +263,48 @@ pub fn create_halt_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConst
     )
 }
 
+/// HALT's constraint set in a shifted variant: one transition reads column 0 on the NEXT row
+/// (`next = this` on every row but the last), so its statement keeps a claim reduction
+/// (`ArgueShape::shifted`). A concrete shifted AIR for the route-2 admission tests: the release's
+/// HALT has no constraint.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct ShiftedHaltConstraints;
+
+#[cfg(test)]
+impl ConstraintSet<F, E> for ShiftedHaltConstraints {
+    fn max_degree(&self) -> usize {
+        1
+    }
+
+    fn eval<B: stark::constraints::builder::ConstraintBuilder<F, E>>(&self, b: &mut B) {
+        let this = b.main(0, 0);
+        let next = b.main(1, 0);
+        b.emit_base_rows(
+            0,
+            stark::constraints::builder::RowDomain::except_last(1),
+            next - this,
+        );
+    }
+}
+
+/// HALT's AIR (its columns and interactions) under [`ShiftedHaltConstraints`]: a shifted variant
+/// of a release table, named by the caller. Never cached.
+#[cfg(test)]
+pub(crate) fn create_shifted_halt_air(
+    proof_options: &ProofOptions,
+) -> ConcreteVmAir<ShiftedHaltConstraints> {
+    build_air_maybe_cached(
+        halt_cols::NUM_COLUMNS,
+        crate::tables::halt::bus_interactions(),
+        proof_options,
+        1,
+        ShiftedHaltConstraints,
+        "HALT~shifted",
+        false,
+    )
+}
+
 /// Create Bitwise AIR with bus interactions.
 pub fn create_bitwise_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
     build_air(

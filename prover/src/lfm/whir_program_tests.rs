@@ -12,7 +12,7 @@ use super::whir_program::{emit_program, program_rows};
 use super::word::{ext_word, word_as_ext};
 
 fn fee(v: u64) -> FEE {
-    FEE::new([
+    crate::tables::types::fee3([
         FE::from(v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 9),
         FE::from(v ^ 0x5A5A),
         FE::from(v.wrapping_add(11)),

@@ -283,6 +283,13 @@ pub fn sends_local(interactions: &[BusInteraction]) -> bool {
         .any(|i| i.is_sender && LOCAL_BUSES.contains(&i.bus_id))
 }
 
+/// Whether a table with these interactions receives on a local bus (only LOCAL_BYTES does).
+pub fn receives_local(interactions: &[BusInteraction]) -> bool {
+    interactions
+        .iter()
+        .any(|i| !i.is_sender && LOCAL_BUSES.contains(&i.bus_id))
+}
+
 /// A laid-out table's local sends counted, wherever its data is: a
 /// KECCAK_RND table held as its records by replaying its rounds (`form`'s),
 /// any other from its packed or its host columns through its interactions

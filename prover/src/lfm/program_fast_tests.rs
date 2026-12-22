@@ -74,6 +74,7 @@ fn sources() -> Vec<(&'static str, SourceFn)> {
 /// every multiplicity, every group's rows and tags, and the program's shape.
 #[test]
 fn the_parallel_compile_is_the_compile_at_every_slicing() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     for (name, source) in sources() {
         let want = format!("{:?}", compile(source()));
         for slice in [1usize, 3, 7, 4096, 1 << 20] {
@@ -130,9 +131,11 @@ fn the_beside_nice_knob_is_named_and_off_by_default() {
 /// prefixes, committed.
 #[test]
 fn the_beside_pool_prepares_the_same_level() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     use super::levels::{prepare_level, prepare_level_beside, set_beside_nice_for_test};
     use super::wlfm::StackPlace;
     let program = super::b3l_wlfm_tests::honest();
+    super::wlfm::canon_tiers::publish_natural(&program);
     // Today's chains and the round form's.
     for rounds in [None, Some(3)] {
         let plain = prepare_level(&program, rounds).expect("prepares");
