@@ -5,6 +5,7 @@
 
 use crypto::merkle_tree::{
     cap::{CappedRoot, embed_cap},
+    frontier::frontier_of_paths,
     merkle::MerkleTree,
     proof::Proof,
     traits::IsMerkleTreeBackend,
@@ -20,14 +21,14 @@ use math::{
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use crate::{Error, whir::Domain};
+use crate::{Error, whir::Domain, whir_chain::PathForm, whir_round::RoundCaps};
 
 /// 32-byte commitments, matching the rest of the prover.
 ///
 /// ★ **The width is fixed** at the BLAKE3 digest's 32 bytes: every type below
 /// and above this one keeps its layout, its rkyv derives and its serialized
 /// length.
-pub type Commitment = [u8; 32];
+pub type Commitment = [u8; crate::whir_hash::WHIR_DIGEST_BYTES];
 type Backend<F> = crate::whir_hash::WhirBackend<F>;
 type Tree<F> = MerkleTree<Backend<F>>;
 
@@ -473,16 +474,13 @@ impl<F: IsField> Codeword<F> {
 }
 
 /// One opened block, with its authentication path.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+// PoC: serde has no impl for a 40-byte array; the proof travels by rkyv.
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub struct CosetOpening<F: IsField> {
     /// The `2^k` codeword values, in coset order.
     pub values: Vec<FieldElement<F>>,
@@ -1227,6 +1225,9 @@ where
         // `Err` is a card that declined, naming the rung; an inner error is a
         // real one (a mismatch).
         let on_card = || -> Result<Result<PathsAndValues<F>, Error>, &'static str> {
+            if crate::gpu::declines_all_at_once() {
+                return Err(DECLINED_REENCODE);
+            }
             let devices = stacks
                 .iter()
                 .map(|stack| stack.encode())
@@ -1254,12 +1255,71 @@ where
         };
         let (paths, values) = match on_card() {
             Ok(done) => done?,
-            Err(declined) => {
-                self.host_reencoded_top_paths(&stacks, top, indices, &wanted, declined)?
-            }
+            // With no room for every codeword at once, the card re-encodes one stack at a time and
+            // hands back only the queried blocks' leaves; the host re-hashes them as its own
+            // fallback does. The host re-encode is the last rung.
+            Err(declined) => match self.card_stackwise_top_paths(&stacks, top, indices, &wanted) {
+                Some(done) => done?,
+                None => self.host_reencoded_top_paths(&stacks, top, indices, &wanted, declined)?,
+            },
         };
         sources[0].keep(wanted.into_iter().zip(values).collect());
         Ok(paths)
+    }
+
+    /// [`Self::host_reencoded_top_paths`] with each stack re-encoded on the card, one at a time
+    /// (one codeword on the card at once, not every stack's), its queried blocks' leaves and the
+    /// queried values read back before the next; the subtrees re-hashed on the host. `None` when
+    /// the card declines a stack's re-encode or its gather (the host then re-encodes); the same
+    /// leaves, so the same paths and values, as the host's.
+    fn card_stackwise_top_paths(
+        &self,
+        stacks: &[&crate::gpu::CosetSource],
+        top: &TreeTop,
+        indices: &[usize],
+        wanted: &[usize],
+    ) -> Option<Result<PathsAndValues<F>, Error>> {
+        if stacks.len() != self.blocks() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let (blocks, leaves) = self.queried_blocks(top, indices);
+        let positions = self.positions(&leaves);
+        let block = 1usize << self.log_folding;
+        let mut leaf_values: Vec<Vec<FieldElement<F>>> = vec![Vec::new(); positions.len()];
+        let mut values: Vec<Vec<FieldElement<F>>> = vec![Vec::new(); wanted.len()];
+        for stack in stacks {
+            // One codeword on the card at a time: it is freed at the end of this block.
+            let (leaf_blocks, value_blocks) = {
+                let device = stack.encode()?;
+                (
+                    device.cosets::<F>(&positions, self.num_leaves(), block)?,
+                    device.cosets::<F>(wanted, self.num_leaves(), block)?,
+                )
+            };
+            if leaf_blocks.len() != positions.len() || value_blocks.len() != wanted.len() {
+                return Some(Err(Error::DeviceFailed {
+                    stage: "a stackwise re-encode's blocks came back the wrong length",
+                }));
+            }
+            for (row, b) in leaf_values.iter_mut().zip(leaf_blocks) {
+                row.extend(b);
+            }
+            for (row, b) in values.iter_mut().zip(value_blocks) {
+                row.extend(b);
+            }
+        }
+        let paths = match self.rehashed_paths(top, indices, &blocks, &leaf_values) {
+            Ok(paths) => paths,
+            Err(e) => return Some(Err(e)),
+        };
+        eprintln!(
+            "[whir] a round-0 opening re-encoded {} stack(s) on the card one at a time in {:.2} s \
+             (no room for all at once)",
+            stacks.len(),
+            started.elapsed().as_secs_f64()
+        );
+        Some(Ok((paths, values)))
     }
 
     /// When device openings and re-encoding both decline, read each stack back
@@ -1708,6 +1768,32 @@ where
             .collect();
         crate::whir_split::add(&crate::whir_split::OPEN_ASSEMBLE, __wq_assemble);
         Ok(openings)
+    }
+
+    /// Opens every block a round asks for as its chain's [`PathForm`] carries them: paths cut to
+    /// the cap ([`open_many_capped`](Self::open_many_capped)), or the openings' frontier
+    /// ([`crypto::merkle_tree::frontier`]) on the first one's path and no path on the others.
+    pub(crate) fn open_round(
+        &self,
+        indices: &[usize],
+        caps: RoundCaps,
+    ) -> Result<Vec<CosetOpening<F>>, Error> {
+        match caps.form {
+            PathForm::Capped => self.open_many_capped(indices, caps.current, caps.current_owner),
+            PathForm::Frontier => {
+                let mut openings = self.open_many(indices)?;
+                let paths: Vec<_> = (openings.iter_mut())
+                    .map(|o| std::mem::take(&mut o.proof.merkle_path))
+                    .collect();
+                let nodes = frontier_of_paths(self.depth(), &self.positions(indices), &paths)
+                    .ok_or(Error::FrontierShape("a path is not one of its tree"))?;
+                let first = openings
+                    .first_mut()
+                    .ok_or(Error::FrontierShape("a round opens nothing"))?;
+                first.proof.merkle_path = nodes;
+                Ok(openings)
+            }
+        }
     }
 
     /// One authentication path per index, from wherever the tree is.

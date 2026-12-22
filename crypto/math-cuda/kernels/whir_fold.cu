@@ -18,9 +18,9 @@
 // uses.
 
 #include "goldilocks.cuh"
-#include "ext3.cuh"
+#include "extension.cuh"
 
-using ext3::Fe3;
+using extension::Fe;
 
 __device__ __forceinline__ uint64_t pow_base(uint64_t base, uint64_t exp) {
     uint64_t acc = 1;
@@ -51,11 +51,9 @@ extern "C" __global__ void whir_fold_base_ext3(const uint64_t *__restrict__ in, 
     // `odd·alpha` with `odd` in the base field, then `even +` it: the two
     // mixed-field shortcuts the tower gives, both bit-identical to the full
     // ext3 ops on the embedded operand.
-    Fe3 term = ext3::mul_base(ext3::make(alpha[0], alpha[1], alpha[2]), odd);
-    uint64_t *at = out + j * 3;
-    at[0] = goldilocks::add(even, term.a);
-    at[1] = term.b;
-    at[2] = term.c;
+    Fe term = extension::mul_base(extension::load(alpha), odd);
+    uint64_t *at = out + j * EXT_DEGREE;
+    extension::store(at, extension::add_base(term, even));
 }
 
 extern "C" __global__ void whir_fold_ext3(const uint64_t *__restrict__ in, uint64_t half,
@@ -65,19 +63,17 @@ extern "C" __global__ void whir_fold_ext3(const uint64_t *__restrict__ in, uint6
     uint64_t j = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= half) return;
 
-    const uint64_t *lo = in + j * 3;
-    const uint64_t *hi = in + (j + half) * 3;
-    Fe3 a = ext3::make(lo[0], lo[1], lo[2]);
-    Fe3 b = ext3::make(hi[0], hi[1], hi[2]);
-    Fe3 even = ext3::mul_base(ext3::add(a, b), two_inv);
+    const uint64_t *lo = in + j * EXT_DEGREE;
+    const uint64_t *hi = in + (j + half) * EXT_DEGREE;
+    Fe a = extension::load(lo);
+    Fe b = extension::load(hi);
+    Fe even = extension::mul_base(extension::add(a, b), two_inv);
     uint64_t scale = goldilocks::mul(two_inv, pow_base(g_inv, j));
-    Fe3 odd = ext3::mul_base(ext3::sub(a, b), scale);
-    Fe3 res = ext3::add(even, ext3::mul(odd, ext3::make(alpha[0], alpha[1], alpha[2])));
+    Fe odd = extension::mul_base(extension::sub(a, b), scale);
+    Fe res = extension::add(even, extension::mul(odd, extension::load(alpha)));
 
-    uint64_t *at = out + j * 3;
-    at[0] = res.a;
-    at[1] = res.b;
-    at[2] = res.c;
+    uint64_t *at = out + j * EXT_DEGREE;
+    extension::store(at, res);
 }
 
 // The fold blocks a round's queries open, gathered into one buffer:
@@ -174,22 +170,22 @@ __device__ __forceinline__ uint64_t whir_pow_from_squares(const uint64_t *square
 }
 
 // `whir_fold_base_ext3`'s arithmetic for one pair, `x_pow = g^{-pos}`.
-__device__ __forceinline__ Fe3 whir_fold_pair_base(uint64_t a, uint64_t b, uint64_t two_inv,
-                                                   uint64_t x_pow, const Fe3 &alpha) {
+__device__ __forceinline__ Fe whir_fold_pair_base(uint64_t a, uint64_t b, uint64_t two_inv,
+                                                   uint64_t x_pow, const Fe &alpha) {
     uint64_t even = goldilocks::mul(two_inv, goldilocks::add(a, b));
     uint64_t scale = goldilocks::mul(two_inv, x_pow);
     uint64_t odd = goldilocks::mul(scale, goldilocks::sub(a, b));
-    Fe3 term = ext3::mul_base(alpha, odd);
-    return ext3::make(goldilocks::add(even, term.a), term.b, term.c);
+    Fe term = extension::mul_base(alpha, odd);
+    return extension::add_base(term, even);
 }
 
 // `whir_fold_ext3`'s arithmetic for one pair.
-__device__ __forceinline__ Fe3 whir_fold_pair_ext3(const Fe3 &a, const Fe3 &b, uint64_t two_inv,
-                                                   uint64_t x_pow, const Fe3 &alpha) {
-    Fe3 even = ext3::mul_base(ext3::add(a, b), two_inv);
+__device__ __forceinline__ Fe whir_fold_pair_ext3(const Fe &a, const Fe &b, uint64_t two_inv,
+                                                   uint64_t x_pow, const Fe &alpha) {
+    Fe even = extension::mul_base(extension::add(a, b), two_inv);
     uint64_t scale = goldilocks::mul(two_inv, x_pow);
-    Fe3 odd = ext3::mul_base(ext3::sub(a, b), scale);
-    return ext3::add(even, ext3::mul(odd, alpha));
+    Fe odd = extension::mul_base(extension::sub(a, b), scale);
+    return extension::add(even, extension::mul(odd, alpha));
 }
 
 // The squares `pow_base(g_inv, ·)` walks for level `level`'s inverse
@@ -207,24 +203,24 @@ __device__ __forceinline__ void whir_fold_squares(uint64_t *squares, uint32_t le
 // Output `j` of a `k`-level fold of `in` (`n_out · 2^k` values, base-field when
 // `base`), level `L` at challenge `alphas[3L..3L+3]` and at the inverse
 // generator whose squares are `squares[L·WHIR_POW_BITS ..]`.
-__device__ Fe3 whir_fold_coset(const uint64_t *__restrict__ in, bool base, uint64_t j,
+__device__ Fe whir_fold_coset(const uint64_t *__restrict__ in, bool base, uint64_t j,
                                uint64_t n_out, uint32_t k, uint64_t two_inv,
                                const uint64_t *squares, const uint64_t *__restrict__ alphas) {
-    Fe3 pending[WHIR_MAX_FOLD];
+    Fe pending[WHIR_MAX_FOLD];
     const uint32_t leaf_half = 1u << (k - 1);
-    Fe3 v = ext3::zero();
+    Fe v = extension::zero();
     for (uint32_t m = 0; m < leaf_half; ++m) {
         // Level 0: the pair `(t0, t0 + 2^(k−1))` of the coset.
         uint32_t t0 = whir_reverse_low_bits(m, k - 1);
         uint64_t lo = j + (uint64_t)t0 * n_out;
         uint64_t hi = j + (uint64_t)(t0 + leaf_half) * n_out;
         uint64_t x_pow = whir_pow_from_squares(squares, lo);
-        Fe3 alpha0 = ext3::make(alphas[0], alphas[1], alphas[2]);
+        Fe alpha0 = extension::load(alphas);
         if (base) {
             v = whir_fold_pair_base(in[lo], in[hi], two_inv, x_pow, alpha0);
         } else {
-            v = whir_fold_pair_ext3(ext3::make(in[lo * 3], in[lo * 3 + 1], in[lo * 3 + 2]),
-                                    ext3::make(in[hi * 3], in[hi * 3 + 1], in[hi * 3 + 2]),
+            v = whir_fold_pair_ext3(extension::load(in + lo * EXT_DEGREE),
+                                    extension::load(in + hi * EXT_DEGREE),
                                     two_inv, x_pow, alpha0);
         }
         // Merge up while `v` is the right half of a pair whose left is pending:
@@ -236,7 +232,7 @@ __device__ Fe3 whir_fold_coset(const uint64_t *__restrict__ in, bool base, uint6
             uint32_t t_left = whir_reverse_low_bits(2u * (m >> level), k - level);
             uint64_t pos = j + (uint64_t)t_left * n_out;
             uint64_t xl = whir_pow_from_squares(squares + level * WHIR_POW_BITS, pos);
-            Fe3 alpha = ext3::make(alphas[3 * level], alphas[3 * level + 1], alphas[3 * level + 2]);
+            Fe alpha = extension::load(alphas + EXT_DEGREE * level);
             v = whir_fold_pair_ext3(pending[level], v, two_inv, xl, alpha);
             counter >>= 1;
             ++level;
@@ -262,10 +258,8 @@ __device__ __forceinline__ void whir_fold_k_kernel(const uint64_t *__restrict__ 
     __syncthreads();
     uint64_t j = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n_out) return;
-    Fe3 v = whir_fold_coset(in, base, j, n_out, k, two_inv, squares, alphas);
-    out[j * 3] = v.a;
-    out[j * 3 + 1] = v.b;
-    out[j * 3 + 2] = v.c;
+    Fe v = whir_fold_coset(in, base, j, n_out, k, two_inv, squares, alphas);
+    extension::store(out + j * EXT_DEGREE, v);
 }
 
 extern "C" __global__ void whir_fold_k_base_ext3(const uint64_t *__restrict__ in, uint64_t n_out,
@@ -317,7 +311,7 @@ extern "C" __global__ void whir_fold_k_ext3(const uint64_t *__restrict__ in, uin
 // ─────────────────────────────────────────────────────────────────────────────
 
 #define WHIR_LEAN_NONE 0xFFFFu
-#define WHIR_LEAN_SHARE_WORDS 9
+#define WHIR_LEAN_SHARE_WORDS (6 + EXT_DEGREE)
 #define WHIR_LEAN_MAX_T 4
 
 // The share holding each stack position, by binary search over the shares'
@@ -349,10 +343,10 @@ __device__ __forceinline__ void whir_lean_value(const uint16_t *__restrict__ col
                                                 const uint64_t *__restrict__ shares,
                                                 const uint64_t *__restrict__ eqbuf,
                                                 const uint64_t *__restrict__ data, uint64_t x,
-                                                Fe3 &w, uint64_t &f) {
+                                                Fe &w, uint64_t &f) {
     uint16_t id = colmap[x];
     if (id == WHIR_LEAN_NONE) {
-        w = ext3::zero();
+        w = extension::zero();
         f = 0;
         return;
     }
@@ -360,11 +354,11 @@ __device__ __forceinline__ void whir_lean_value(const uint16_t *__restrict__ col
     uint64_t row = x - share[0];
     f = data[share[1] + row];
     uint64_t lo_bits = share[2];
-    uint64_t hi_at = (share[3] + (row >> lo_bits)) * 3;
-    uint64_t lo_at = (share[4] + (row & ((1ull << lo_bits) - 1))) * 3;
-    Fe3 eq = ext3::mul(ext3::make(eqbuf[hi_at], eqbuf[hi_at + 1], eqbuf[hi_at + 2]),
-                       ext3::make(eqbuf[lo_at], eqbuf[lo_at + 1], eqbuf[lo_at + 2]));
-    w = ext3::mul(ext3::make(share[5], share[6], share[7]), eq);
+    uint64_t hi_at = (share[3] + (row >> lo_bits)) * EXT_DEGREE;
+    uint64_t lo_at = (share[4] + (row & ((1ull << lo_bits) - 1))) * EXT_DEGREE;
+    Fe eq = extension::mul(extension::load(eqbuf + hi_at),
+                       extension::load(eqbuf + lo_at));
+    w = extension::mul(extension::load(share + 5), eq);
 }
 
 // One rest-position's share of round `s` (1-based) over `n` variables: the
@@ -377,29 +371,29 @@ __device__ void whir_lean_round_at(const uint16_t *__restrict__ colmap,
                                    const uint64_t *__restrict__ data, uint32_t n, uint32_t s,
                                    const uint64_t *__restrict__ eqc,
                                    const uint64_t *__restrict__ d_t, uint32_t num_t,
-                                   uint64_t rest, Fe3 *acc) {
+                                   uint64_t rest, Fe *acc) {
     uint32_t below = n - s;  // bits under the round's variable
     uint64_t half = 1ull << below;
-    Fe3 w_lo = ext3::zero(), w_hi = ext3::zero(), f_lo = ext3::zero(), f_hi = ext3::zero();
+    Fe w_lo = extension::zero(), w_hi = extension::zero(), f_lo = extension::zero(), f_hi = extension::zero();
     uint64_t prefixes = 1ull << (s - 1);
     for (uint64_t p = 0; p < prefixes; ++p) {
-        Fe3 c = ext3::make(eqc[p * 3], eqc[p * 3 + 1], eqc[p * 3 + 2]);
+        Fe c = extension::load(eqc + p * EXT_DEGREE);
         uint64_t x_lo = (p << (below + 1)) | rest;
-        Fe3 w;
+        Fe w;
         uint64_t f;
         whir_lean_value(colmap, shares, eqbuf, data, x_lo, w, f);
-        w_lo = ext3::add(w_lo, ext3::mul(c, w));
-        f_lo = ext3::add(f_lo, ext3::mul_base(c, f));
+        w_lo = extension::add(w_lo, extension::mul(c, w));
+        f_lo = extension::add(f_lo, extension::mul_base(c, f));
         whir_lean_value(colmap, shares, eqbuf, data, x_lo | half, w, f);
-        w_hi = ext3::add(w_hi, ext3::mul(c, w));
-        f_hi = ext3::add(f_hi, ext3::mul_base(c, f));
+        w_hi = extension::add(w_hi, extension::mul(c, w));
+        f_hi = extension::add(f_hi, extension::mul_base(c, f));
     }
-    Fe3 w_d = ext3::sub(w_hi, w_lo), f_d = ext3::sub(f_hi, f_lo);
+    Fe w_d = extension::sub(w_hi, w_lo), f_d = extension::sub(f_hi, f_lo);
     for (uint32_t ti = 0; ti < num_t; ++ti) {
-        Fe3 t = ext3::make(d_t[ti * 3], d_t[ti * 3 + 1], d_t[ti * 3 + 2]);
-        Fe3 w_t = ext3::add(w_lo, ext3::mul(t, w_d));
-        Fe3 f_t = ext3::add(f_lo, ext3::mul(t, f_d));
-        acc[ti] = ext3::add(acc[ti], ext3::mul(w_t, f_t));
+        Fe t = extension::load(d_t + ti * EXT_DEGREE);
+        Fe w_t = extension::add(w_lo, extension::mul(t, w_d));
+        Fe f_t = extension::add(f_lo, extension::mul(t, f_d));
+        acc[ti] = extension::add(acc[ti], extension::mul(w_t, f_t));
     }
 }
 
@@ -412,8 +406,8 @@ extern "C" __global__ void whir_lean_round(const uint16_t *__restrict__ colmap,
                                            uint32_t s, const uint64_t *__restrict__ eqc,
                                            const uint64_t *__restrict__ d_t, uint32_t num_t,
                                            uint64_t *__restrict__ d_partials) {
-    Fe3 acc[WHIR_LEAN_MAX_T];
-    for (uint32_t ti = 0; ti < num_t; ++ti) acc[ti] = ext3::zero();
+    Fe acc[WHIR_LEAN_MAX_T];
+    for (uint32_t ti = 0; ti < num_t; ++ti) acc[ti] = extension::zero();
     uint64_t rests = 1ull << (n - s);
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
     for (uint64_t rest = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; rest < rests;
@@ -422,29 +416,20 @@ extern "C" __global__ void whir_lean_round(const uint16_t *__restrict__ colmap,
     }
     extern __shared__ uint64_t shared[];
     for (uint32_t ti = 0; ti < num_t; ++ti) {
-        shared[threadIdx.x * 3 + 0] = acc[ti].a;
-        shared[threadIdx.x * 3 + 1] = acc[ti].b;
-        shared[threadIdx.x * 3 + 2] = acc[ti].c;
+        extension::store(shared + threadIdx.x * EXT_DEGREE, acc[ti]);
         __syncthreads();
         for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
             if (threadIdx.x < width) {
-                Fe3 x = ext3::make(shared[threadIdx.x * 3], shared[threadIdx.x * 3 + 1],
-                                   shared[threadIdx.x * 3 + 2]);
-                Fe3 y = ext3::make(shared[(threadIdx.x + width) * 3],
-                                   shared[(threadIdx.x + width) * 3 + 1],
-                                   shared[(threadIdx.x + width) * 3 + 2]);
-                Fe3 sum = ext3::add(x, y);
-                shared[threadIdx.x * 3 + 0] = sum.a;
-                shared[threadIdx.x * 3 + 1] = sum.b;
-                shared[threadIdx.x * 3 + 2] = sum.c;
+                Fe x = extension::load(shared + threadIdx.x * EXT_DEGREE);
+                Fe y = extension::load(shared + (threadIdx.x + width) * EXT_DEGREE);
+                Fe sum = extension::add(x, y);
+                extension::store(shared + threadIdx.x * EXT_DEGREE, sum);
             }
             __syncthreads();
         }
         if (threadIdx.x == 0) {
-            uint64_t at = ((uint64_t)ti * gridDim.x + blockIdx.x) * 3;
-            d_partials[at + 0] = shared[0];
-            d_partials[at + 1] = shared[1];
-            d_partials[at + 2] = shared[2];
+            uint64_t at = ((uint64_t)ti * gridDim.x + blockIdx.x) * EXT_DEGREE;
+            extension::store(d_partials + at, extension::load(shared));
         }
         __syncthreads();
     }
@@ -458,17 +443,17 @@ __device__ void whir_lean_materialize_at(const uint16_t *__restrict__ colmap,
                                          const uint64_t *__restrict__ eqbuf,
                                          const uint64_t *__restrict__ data, uint32_t n,
                                          uint32_t bound, const uint64_t *__restrict__ eqfull,
-                                         uint64_t y, Fe3 &w_out, Fe3 &f_out) {
+                                         uint64_t y, Fe &w_out, Fe &f_out) {
     uint32_t below = n - bound;
-    Fe3 w_acc = ext3::zero(), f_acc = ext3::zero();
+    Fe w_acc = extension::zero(), f_acc = extension::zero();
     uint64_t prefixes = 1ull << bound;
     for (uint64_t p = 0; p < prefixes; ++p) {
-        Fe3 c = ext3::make(eqfull[p * 3], eqfull[p * 3 + 1], eqfull[p * 3 + 2]);
-        Fe3 w;
+        Fe c = extension::load(eqfull + p * EXT_DEGREE);
+        Fe w;
         uint64_t f;
         whir_lean_value(colmap, shares, eqbuf, data, (p << below) | y, w, f);
-        w_acc = ext3::add(w_acc, ext3::mul(c, w));
-        f_acc = ext3::add(f_acc, ext3::mul_base(c, f));
+        w_acc = extension::add(w_acc, extension::mul(c, w));
+        f_acc = extension::add(f_acc, extension::mul_base(c, f));
     }
     w_out = w_acc;
     f_out = f_acc;
@@ -485,14 +470,10 @@ extern "C" __global__ void whir_lean_materialize(const uint16_t *__restrict__ co
     uint64_t len = 1ull << (n - bound);
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
     for (uint64_t y = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; y < len; y += stride) {
-        Fe3 w, f;
+        Fe w, f;
         whir_lean_materialize_at(colmap, shares, eqbuf, data, n, bound, eqfull, y, w, f);
-        out_w[y * 3] = w.a;
-        out_w[y * 3 + 1] = w.b;
-        out_w[y * 3 + 2] = w.c;
-        out_f[y * 3] = f.a;
-        out_f[y * 3 + 1] = f.b;
-        out_f[y * 3 + 2] = f.c;
+        extension::store(out_w + y * EXT_DEGREE, w);
+        extension::store(out_f + y * EXT_DEGREE, f);
     }
 }
 
@@ -542,14 +523,12 @@ extern "C" __global__ void whir_lean_materialize(const uint16_t *__restrict__ co
 #define WHIR_TILE_MAX_SLOTS 8
 #define WHIR_TILE_NO_SLOT 0xFFFFFFFFFFFFFFFFull
 
-__device__ __forceinline__ Fe3 whir_load3(const uint64_t *__restrict__ at) {
-    return ext3::make(at[0], at[1], at[2]);
+__device__ __forceinline__ Fe whir_load3(const uint64_t *__restrict__ at) {
+    return extension::load(at);
 }
 
-__device__ __forceinline__ void whir_store3(uint64_t *__restrict__ at, const Fe3 &v) {
-    at[0] = v.a;
-    at[1] = v.b;
-    at[2] = v.c;
+__device__ __forceinline__ void whir_store3(uint64_t *__restrict__ at, const Fe &v) {
+    extension::store(at, v);
 }
 
 // One column of tiles: its slots — `slot_lo[col·slots + κ]`, the class of slot
@@ -569,7 +548,7 @@ __device__ void whir_tile_plan_at(const uint16_t *__restrict__ tilemap,
         uint64_t tile = q * cols + col;
         uint16_t id = tilemap[tile];
         uint32_t slot = slots;
-        Fe3 weight = ext3::zero();
+        Fe weight = extension::zero();
         if (id != WHIR_LEAN_NONE) {
             const uint64_t *share = shares + (uint64_t)id * WHIR_LEAN_SHARE_WORDS;
             uint64_t lo_at = share[4];
@@ -579,12 +558,12 @@ __device__ void whir_tile_plan_at(const uint16_t *__restrict__ tilemap,
                 found[used] = lo_at;
                 ++used;
             }
-            uint64_t hi_at = (share[3] + (tile - (share[0] >> u))) * 3;
-            weight = ext3::mul(ext3::make(share[5], share[6], share[7]), whir_load3(eqbuf + hi_at));
+            uint64_t hi_at = (share[3] + (tile - (share[0] >> u))) * EXT_DEGREE;
+            weight = extension::mul(extension::load(share + 5), whir_load3(eqbuf + hi_at));
         }
         for (uint32_t s = 0; s < slots; ++s) {
-            whir_store3(omega + ((uint64_t)s * tiles + tile) * 3,
-                        s == slot ? weight : ext3::zero());
+            whir_store3(omega + ((uint64_t)s * tiles + tile) * EXT_DEGREE,
+                        s == slot ? weight : extension::zero());
         }
     }
     for (uint32_t s = 0; s < slots; ++s) {
@@ -616,8 +595,8 @@ __device__ void whir_tile_contract_at(const uint16_t *__restrict__ tilemap,
                                       const uint64_t *__restrict__ data,
                                       const uint64_t *__restrict__ slot_lo, uint32_t nu,
                                       uint32_t lean, uint32_t u, uint32_t slots, uint64_t tile,
-                                      uint64_t first, uint64_t step, Fe3 *acc) {
-    for (uint32_t s = 0; s < slots; ++s) acc[s] = ext3::zero();
+                                      uint64_t first, uint64_t step, Fe *acc) {
+    for (uint32_t s = 0; s < slots; ++s) acc[s] = extension::zero();
     uint16_t id = tilemap[tile];
     if (id == WHIR_LEAN_NONE) return;
     const uint64_t *share = shares + (uint64_t)id * WHIR_LEAN_SHARE_WORDS;
@@ -627,14 +606,14 @@ __device__ void whir_tile_contract_at(const uint16_t *__restrict__ tilemap,
     const uint64_t *lo[WHIR_TILE_MAX_SLOTS];
     uint32_t used = 0;
     while (used < slots && lo_of[used] != WHIR_TILE_NO_SLOT) {
-        lo[used] = eqbuf + lo_of[used] * 3;
+        lo[used] = eqbuf + lo_of[used] * EXT_DEGREE;
         ++used;
     }
     uint64_t cells = 1ull << u;
     for (uint64_t j = first; j < cells; j += step) {
         uint64_t f = from[j];
         for (uint32_t s = 0; s < used; ++s) {
-            acc[s] = ext3::add(acc[s], ext3::mul_base(whir_load3(lo[s] + j * 3), f));
+            acc[s] = extension::add(acc[s], extension::mul_base(whir_load3(lo[s] + j * EXT_DEGREE), f));
         }
     }
 }
@@ -651,26 +630,26 @@ extern "C" __global__ void whir_tile_contract(const uint16_t *__restrict__ tilem
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
     for (uint64_t tile = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; tile < tiles;
          tile += stride) {
-        Fe3 acc[WHIR_TILE_MAX_SLOTS];
+        Fe acc[WHIR_TILE_MAX_SLOTS];
         whir_tile_contract_at(tilemap, shares, eqbuf, data, slot_lo, nu, lean, u, slots, tile, 0,
                               1, acc);
         for (uint32_t s = 0; s < slots; ++s) {
-            whir_store3(phi + ((uint64_t)s * tiles + tile) * 3, acc[s]);
+            whir_store3(phi + ((uint64_t)s * tiles + tile) * EXT_DEGREE, acc[s]);
         }
     }
 }
 
 // The block's threads' values summed into thread 0's `out`. Every thread of
 // the block calls it, with its own `value`.
-__device__ __forceinline__ void whir_tile_block_sum(const Fe3 &value, Fe3 &out) {
+__device__ __forceinline__ void whir_tile_block_sum(const Fe &value, Fe &out) {
     extern __shared__ uint64_t shared[];
-    whir_store3(shared + threadIdx.x * 3, value);
+    whir_store3(shared + threadIdx.x * EXT_DEGREE, value);
     __syncthreads();
     for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
         if (threadIdx.x < width) {
-            Fe3 sum = ext3::add(whir_load3(shared + threadIdx.x * 3),
-                                whir_load3(shared + (threadIdx.x + width) * 3));
-            whir_store3(shared + threadIdx.x * 3, sum);
+            Fe sum = extension::add(whir_load3(shared + threadIdx.x * EXT_DEGREE),
+                                whir_load3(shared + (threadIdx.x + width) * EXT_DEGREE));
+            whir_store3(shared + threadIdx.x * EXT_DEGREE, sum);
         }
         __syncthreads();
     }
@@ -690,14 +669,14 @@ extern "C" __global__ void whir_tile_contract_wide(const uint16_t *__restrict__ 
                                                    uint32_t slots, uint64_t *__restrict__ phi) {
     uint64_t tiles = 1ull << nu;
     for (uint64_t tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
-        Fe3 acc[WHIR_TILE_MAX_SLOTS];
+        Fe acc[WHIR_TILE_MAX_SLOTS];
         whir_tile_contract_at(tilemap, shares, eqbuf, data, slot_lo, nu, lean, u, slots, tile,
                               threadIdx.x, blockDim.x, acc);
         for (uint32_t s = 0; s < slots; ++s) {
-            Fe3 sum = ext3::zero();
+            Fe sum = extension::zero();
             whir_tile_block_sum(acc[s], sum);
             if (threadIdx.x == 0) {
-                whir_store3(phi + ((uint64_t)s * tiles + tile) * 3, sum);
+                whir_store3(phi + ((uint64_t)s * tiles + tile) * EXT_DEGREE, sum);
             }
         }
     }
@@ -710,18 +689,18 @@ __device__ void whir_tile_round_at(const uint64_t *__restrict__ omega,
                                    const uint64_t *__restrict__ phi, uint64_t stride,
                                    uint32_t slots, uint64_t half,
                                    const uint64_t *__restrict__ d_t, uint32_t num_t, uint64_t i,
-                                   Fe3 *acc) {
+                                   Fe *acc) {
     for (uint32_t s = 0; s < slots; ++s) {
-        const uint64_t *w = omega + (uint64_t)s * stride * 3;
-        const uint64_t *f = phi + (uint64_t)s * stride * 3;
-        Fe3 w_lo = whir_load3(w + i * 3), w_hi = whir_load3(w + (i + half) * 3);
-        Fe3 f_lo = whir_load3(f + i * 3), f_hi = whir_load3(f + (i + half) * 3);
-        Fe3 w_d = ext3::sub(w_hi, w_lo), f_d = ext3::sub(f_hi, f_lo);
+        const uint64_t *w = omega + (uint64_t)s * stride * EXT_DEGREE;
+        const uint64_t *f = phi + (uint64_t)s * stride * EXT_DEGREE;
+        Fe w_lo = whir_load3(w + i * EXT_DEGREE), w_hi = whir_load3(w + (i + half) * EXT_DEGREE);
+        Fe f_lo = whir_load3(f + i * EXT_DEGREE), f_hi = whir_load3(f + (i + half) * EXT_DEGREE);
+        Fe w_d = extension::sub(w_hi, w_lo), f_d = extension::sub(f_hi, f_lo);
         for (uint32_t ti = 0; ti < num_t; ++ti) {
-            Fe3 t = whir_load3(d_t + ti * 3);
-            Fe3 w_t = ext3::add(w_lo, ext3::mul(t, w_d));
-            Fe3 f_t = ext3::add(f_lo, ext3::mul(t, f_d));
-            acc[ti] = ext3::add(acc[ti], ext3::mul(w_t, f_t));
+            Fe t = whir_load3(d_t + ti * EXT_DEGREE);
+            Fe w_t = extension::add(w_lo, extension::mul(t, w_d));
+            Fe f_t = extension::add(f_lo, extension::mul(t, f_d));
+            acc[ti] = extension::add(acc[ti], extension::mul(w_t, f_t));
         }
     }
 }
@@ -733,17 +712,17 @@ extern "C" __global__ void whir_tile_round(const uint64_t *__restrict__ omega,
                                            uint32_t slots, uint64_t half,
                                            const uint64_t *__restrict__ d_t, uint32_t num_t,
                                            uint64_t *__restrict__ d_partials) {
-    Fe3 acc[WHIR_LEAN_MAX_T];
-    for (uint32_t ti = 0; ti < num_t; ++ti) acc[ti] = ext3::zero();
+    Fe acc[WHIR_LEAN_MAX_T];
+    for (uint32_t ti = 0; ti < num_t; ++ti) acc[ti] = extension::zero();
     uint64_t step = (uint64_t)gridDim.x * blockDim.x;
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < half; i += step) {
         whir_tile_round_at(omega, phi, stride, slots, half, d_t, num_t, i, acc);
     }
     for (uint32_t ti = 0; ti < num_t; ++ti) {
-        Fe3 sum = ext3::zero();
+        Fe sum = extension::zero();
         whir_tile_block_sum(acc[ti], sum);
         if (threadIdx.x == 0) {
-            whir_store3(d_partials + ((uint64_t)ti * gridDim.x + blockIdx.x) * 3, sum);
+            whir_store3(d_partials + ((uint64_t)ti * gridDim.x + blockIdx.x) * EXT_DEGREE, sum);
         }
     }
 }
@@ -751,23 +730,23 @@ extern "C" __global__ void whir_tile_round(const uint64_t *__restrict__ omega,
 // `x[i] ← x[i] + r·(x[i + half] − x[i])`: one table bound at a round's
 // challenge, in place, the order `Mle::fix_first_variable` binds in.
 __device__ __forceinline__ void whir_tile_fold_at(uint64_t *__restrict__ x, uint64_t half,
-                                                  uint64_t i, const Fe3 &r) {
-    Fe3 lo = whir_load3(x + i * 3), hi = whir_load3(x + (i + half) * 3);
-    whir_store3(x + i * 3, ext3::add(lo, ext3::mul(r, ext3::sub(hi, lo))));
+                                                  uint64_t i, const Fe &r) {
+    Fe lo = whir_load3(x + i * EXT_DEGREE), hi = whir_load3(x + (i + half) * EXT_DEGREE);
+    whir_store3(x + i * EXT_DEGREE, extension::add(lo, extension::mul(r, extension::sub(hi, lo))));
 }
 
 // Every slot table of `Ω` and of `Φ` bound at `r`.
 extern "C" __global__ void whir_tile_fold(uint64_t *__restrict__ omega, uint64_t *__restrict__ phi,
                                           uint64_t stride, uint32_t slots, uint64_t half,
                                           const uint64_t *__restrict__ r) {
-    Fe3 challenge = whir_load3(r);
+    Fe challenge = whir_load3(r);
     uint64_t tasks = 2ull * slots * half;
     uint64_t step = (uint64_t)gridDim.x * blockDim.x;
     for (uint64_t task = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; task < tasks;
          task += step) {
         uint64_t table = task / half;
         uint64_t i = task - table * half;
-        uint64_t *x = table < slots ? omega + table * stride * 3 : phi + (table - slots) * stride * 3;
+        uint64_t *x = table < slots ? omega + table * stride * EXT_DEGREE : phi + (table - slots) * stride * EXT_DEGREE;
         whir_tile_fold_at(x, half, i, challenge);
     }
 }
@@ -787,22 +766,22 @@ __device__ void whir_tile_materialize_at(const uint16_t *__restrict__ tilemap,
                                          const uint64_t *__restrict__ omega, uint32_t n,
                                          uint32_t lean, uint32_t u, uint32_t slots,
                                          uint32_t bound, const uint64_t *__restrict__ eqfull,
-                                         uint64_t y, Fe3 &w_out, Fe3 &f_out) {
+                                         uint64_t y, Fe &w_out, Fe &f_out) {
     uint32_t nu = n - u;
     uint64_t tiles = 1ull << nu;
     uint64_t tile = y >> u, j = y & ((1ull << u) - 1);
     uint64_t column = tile & ((1ull << (nu - lean)) - 1);  // below the lean rounds' bits
     const uint64_t *lo_of = slot_lo + column * slots;
-    Fe3 w = ext3::zero();
+    Fe w = extension::zero();
     for (uint32_t s = 0; s < slots && lo_of[s] != WHIR_TILE_NO_SLOT; ++s) {
-        w = ext3::add(w, ext3::mul(whir_load3(omega + ((uint64_t)s * tiles + tile) * 3),
-                                   whir_load3(eqbuf + (lo_of[s] + j) * 3)));
+        w = extension::add(w, extension::mul(whir_load3(omega + ((uint64_t)s * tiles + tile) * EXT_DEGREE),
+                                   whir_load3(eqbuf + (lo_of[s] + j) * EXT_DEGREE)));
     }
     uint32_t below = n - bound;
-    Fe3 f_acc = ext3::zero();
+    Fe f_acc = extension::zero();
     uint64_t prefixes = 1ull << bound;
     for (uint64_t p = 0; p < prefixes; ++p) {
-        Fe3 c = whir_load3(eqfull + p * 3);
+        Fe c = whir_load3(eqfull + p * EXT_DEGREE);
         uint64_t x = (p << below) | y;
         uint16_t id = tilemap[x >> u];
         uint64_t f = 0;
@@ -810,7 +789,7 @@ __device__ void whir_tile_materialize_at(const uint16_t *__restrict__ tilemap,
             const uint64_t *share = shares + (uint64_t)id * WHIR_LEAN_SHARE_WORDS;
             f = data[share[1] + (x - share[0])];
         }
-        f_acc = ext3::add(f_acc, ext3::mul_base(c, f));
+        f_acc = extension::add(f_acc, extension::mul_base(c, f));
     }
     w_out = w;
     f_out = f_acc;
@@ -826,11 +805,11 @@ extern "C" __global__ void whir_tile_materialize(
     uint64_t len = 1ull << (n - bound);
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
     for (uint64_t y = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; y < len; y += stride) {
-        Fe3 w, f;
+        Fe w, f;
         whir_tile_materialize_at(tilemap, shares, eqbuf, data, slot_lo, omega, n, lean, u, slots,
                                  bound, eqfull, y, w, f);
-        whir_store3(out_w + y * 3, w);
-        whir_store3(out_f + y * 3, f);
+        whir_store3(out_w + y * EXT_DEGREE, w);
+        whir_store3(out_f + y * EXT_DEGREE, f);
     }
 }
 
@@ -847,14 +826,14 @@ extern "C" __global__ void whir_tile_materialize_check(
     uint64_t len = 1ull << (n - bound);
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
     for (uint64_t y = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; y < len; y += stride) {
-        Fe3 w, f;
+        Fe w, f;
         whir_tile_materialize_at(tilemap, shares, eqbuf, data, slot_lo, omega, n, lean, u, slots,
                                  bound, eqfull, y, w, f);
-        Fe3 mw = ext3::canonical(w), mf = ext3::canonical(f);
-        Fe3 tw = ext3::canonical(whir_load3(table_w + y * 3));
-        Fe3 tf = ext3::canonical(whir_load3(table_f + y * 3));
-        if (mw.a != tw.a || mw.b != tw.b || mw.c != tw.c || mf.a != tf.a || mf.b != tf.b ||
-            mf.c != tf.c) {
+        Fe mw = extension::canonical(w), mf = extension::canonical(f);
+        Fe tw = extension::canonical(whir_load3(table_w + y * EXT_DEGREE));
+        Fe tf = extension::canonical(whir_load3(table_f + y * EXT_DEGREE));
+        if (extension::has_nonzero_limb(extension::canonical(extension::sub(mw, tw))) ||
+            extension::has_nonzero_limb(extension::canonical(extension::sub(mf, tf)))) {
             atomicAdd(differing, 1ull);
         }
     }
@@ -878,7 +857,7 @@ extern "C" __global__ void ext3_limb_gather(const uint64_t *__restrict__ values,
                                             uint32_t limb, uint64_t *__restrict__ plane) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    plane[i] = values[i * 3 + limb];
+    plane[i] = values[i * EXT_DEGREE + limb];
 }
 
 // `values[3·i + limb] = plane[i]` for `i < n`.
@@ -886,5 +865,5 @@ extern "C" __global__ void ext3_limb_scatter(const uint64_t *__restrict__ plane,
                                              uint32_t limb, uint64_t *__restrict__ values) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    values[i * 3 + limb] = plane[i];
+    values[i * EXT_DEGREE + limb] = plane[i];
 }

@@ -279,6 +279,7 @@ fn search(arm: Arm, inner: &[u64; 4], grinding_factor: u8, knobs: Knobs) -> Opti
     let be = backend().ok()?;
     let (kernel, block_dim) = match arm {
         Arm::Keccak256 => (&be.grind_search, BLOCK_DIM),
+        Arm::Blake3Std if crate::WHIR_BLAKE2B => crate::blake2b_whir::grind_kernel().ok()?,
         Arm::Blake3Std => crate::blake3_whir::grind_kernel().ok()?,
     };
     let stream = be.next_stream();

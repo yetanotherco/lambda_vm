@@ -623,9 +623,10 @@ pub(crate) enum LabelFault {
     /// The first owner's first group and the second owner's first group
     /// committed under each other's label.
     Swapped,
-    /// Every group under its place in the block, the default format's
-    /// labels: a base the default block verifier reads, for the tests of
-    /// the base alone.
+    /// Every group under the default block verifier's labels (route-2
+    /// admission's class and rank under the slot groups, else its place in
+    /// the block): a base that verifier reads, for the tests of the base
+    /// alone. The range reference derives them from the base's frame.
     ByPlace,
 }
 
@@ -634,9 +635,6 @@ impl LabelFault {
     /// `labels` (each group's, in block order) as this fault commits them;
     /// `owners` names each group's owner.
     pub(crate) fn apply(self, labels: &[usize], owners: &[usize]) -> Vec<usize> {
-        if self == Self::ByPlace {
-            return (0..labels.len()).collect();
-        }
         let mut faulted = labels.to_vec();
         let second = owners
             .iter()
@@ -659,7 +657,7 @@ impl LabelFault {
                 }
             }
             Self::Swapped => faulted.swap(0, second),
-            Self::ByPlace => unreachable!("handled above"),
+            Self::ByPlace => unreachable!("the range reference takes the block verifier's labels"),
         }
         faulted
     }
@@ -1324,6 +1322,7 @@ pub(super) fn build<'a>(
         format,
         options,
         &Deviations::default(),
+        crate::block_whir::SlotPacking::Plan,
         Pass::Range(job),
         airs,
         &|_, _| {},
@@ -1694,6 +1693,7 @@ pub(super) fn assemble(
         busy: 0.0,
         layout: LayoutStamps::default(),
         streamed_air: Vec::new(),
+        split: None,
     };
     let heights = laid
         .shapes
@@ -1844,6 +1844,96 @@ pub(in crate::block_whir) fn configured() -> Result<Option<Vec<usize>>, Error> {
     }
 }
 
+/// ★ Design B change U on two cards, the corpus census: the range statement and leaf owners a
+/// range attempt over `cuts` assembles ([`prove_local`]'s ranges built and described, then
+/// [`assemble`] by owner), with nothing committed or proved. The statement is a function of the
+/// ranges' table shapes and groups alone (no root), so it is the one the coordinator's attempt
+/// over the same cuts publishes.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::block_whir) fn statement_local(
+    cuts: &[usize],
+    program: &Elf,
+    elf: &[u8],
+    input: &[u8],
+    window: usize,
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+) -> Result<
+    (
+        OwnedBlockStatement,
+        crate::lfm::cluster_levels::LeafOwners,
+        u64,
+    ),
+    Error,
+> {
+    validate_cuts(cuts, window, options.max_rows.cpu)?;
+    let seed = seed()?;
+    let jobs: Vec<_> = (0..=cuts.len())
+        .map(|id| Job::new(cuts, id, None))
+        .collect();
+    let airs: Vec<_> = jobs
+        .iter()
+        .map(|job| airs(job, window, seed, opts, format, options))
+        .collect();
+    checked_base_only(&format.zf.base)?;
+    let mut built: Vec<_> = jobs
+        .iter()
+        .zip(&airs)
+        .map(|(job, airs)| {
+            build(
+                job, airs, program, elf, input, window, opts, format, options,
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    let mut metas = Vec::with_capacity(built.len());
+    let mut counts = Vec::new();
+    for (id, (range, job)) in built.iter_mut().zip(&jobs).enumerate() {
+        let (meta, owned_counts) = range.describe(job)?;
+        if !job.terminal() {
+            sha256_count_agrees(id, states_sha256_calls(&meta), &owned_counts)?;
+        }
+        metas.push(meta);
+        if !owned_counts.bitwise.is_empty() {
+            counts.push(owned_counts);
+        }
+    }
+    if let Some((terminal, earlier)) = metas.split_last_mut() {
+        with_block_sha256_k(terminal, earlier);
+    }
+    let sha256_k = airs
+        .last()
+        .ok_or_else(|| invalid("missing terminal range"))?
+        .sha256_k_air(opts)?;
+    let terminal = built
+        .last_mut()
+        .ok_or_else(|| invalid("missing terminal range"))?;
+    for counts in &counts {
+        terminal.add_counts(counts, Some(sha256_k))?;
+    }
+    let (laid, plan) = assemble(
+        &metas,
+        cuts,
+        window,
+        &terminal.laid,
+        elf,
+        program,
+        opts,
+        format,
+        true,
+    )?;
+    let cycles = metas[cuts.len()].end as u64;
+    let owners = crate::lfm::cluster_levels::LeafMap::from_owners(&plan.owners, cuts.len() + 1)
+        .map_err(|e| invalid(&e))?;
+    let heights = laid
+        .shapes
+        .iter()
+        .map(|&(_, n)| n as u8)
+        .collect::<Vec<_>>();
+    let statement = laid.statement(&heights).to_owned();
+    Ok((statement, owners, cycles))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::block_whir) fn prove_local(
     cuts: &[usize],
@@ -1947,8 +2037,7 @@ pub(in crate::block_whir) fn prove_local(
         terminal.add_counts(counts, Some(sha256_k))?;
     }
     // Range levels (a map asked for) label each group by owner, as the TCP
-    // owners do; the base alone keeps the default format's labels, the
-    // group indices.
+    // owners do; the base alone takes its host verifier's labels.
     let by_owner = cluster_map.is_some();
     let (laid, plan) = assemble(
         &metas,
@@ -1967,17 +2056,15 @@ pub(in crate::block_whir) fn prove_local(
         Some(map) => {
             *map = crate::lfm::cluster_levels::LeafMap::from_owners(&plan.owners, cuts.len() + 1)
                 .map_err(|e| invalid(&e))?;
-            // Rebuild commitment labels from the range map in verifier order. Without a map, the
-            // sole leaf uses block group indices.
-            crate::lfm::whir_block::range_labels(map.0.as_ref(), plan.owners.len())
-                .map_err(|e| invalid(&e))?
+            // Rebuild commitment labels from the range map in verifier order.
+            Some(
+                crate::lfm::whir_block::range_labels(map.0.as_ref(), plan.owners.len())
+                    .map_err(|e| invalid(&e))?,
+            )
         }
-        None => (0..plan.owners.len()).collect(),
-    };
-    #[cfg(all(test, feature = "test-security"))]
-    let labels = match LABEL_FAULT.with(std::cell::Cell::get) {
-        Some(fault) => fault.apply(&labels, &plan.owners),
-        None => labels,
+        // Without a map the sole leaf is the host verifier's block: its labels are that
+        // verifier's, from the admitted frame below (route-2 admission, class and rank).
+        None => None,
     };
     let mut pending: Vec<_> = built
         .into_iter()
@@ -1997,6 +2084,26 @@ pub(in crate::block_whir) fn prove_local(
         None,
     )?;
     crate::block_whir::checked_base(&format.zf.base)?;
+    // The host block verifier's labels: route-2 admission's (class and rank) under the slot groups,
+    // else each group's place.
+    let block_labels = || -> Result<Vec<usize>, _> {
+        if crate::block_whir::ROUTE2_SLOT_GROUPS {
+            crate::block_whir::slot_plan::l1_admit(&frame, format).map_err(|e| invalid(&e))
+        } else {
+            Ok((0..plan.owners.len()).collect())
+        }
+    };
+    let labels = match labels {
+        Some(labels) => labels,
+        None => block_labels()?,
+    };
+    #[cfg(all(test, feature = "test-security"))]
+    let labels = match LABEL_FAULT.with(std::cell::Cell::get) {
+        // A base the default block verifier reads: that verifier's labels, whatever the map.
+        Some(LabelFault::ByPlace) => block_labels()?,
+        Some(fault) => fault.apply(&labels, &plan.owners),
+        None => labels,
+    };
     {
         let mut parts = Vec::with_capacity(laid.groups.len());
         for (index, (id, k)) in order(&metas, by_owner).into_iter().enumerate() {
@@ -2031,6 +2138,7 @@ pub(in crate::block_whir) fn prove_local(
             .iter()
             .zip(&borrowed)
             .map(|(p, columns)| multilinear_block::BlockPrepared {
+                joint_prefix: false,
                 card: 0,
                 group: p.group,
                 tables: p.tables.clone(),
@@ -2109,6 +2217,7 @@ pub(in crate::block_whir) fn prove_local(
             word_memory: laid.word_memory,
             call_tables: laid.call_tables,
             local,
+            split: None,
         };
         if !verify_base {
             return Ok(proof);

@@ -754,6 +754,8 @@ impl ZfFormat {
             // Stamped by the config (`ChainConfig::with_security_folds`,
             // `BlockFormat::chain_config`), which knows the chain heights.
             rounds: multilinear::whir_chain::RoundForm::Unset,
+            // A tier chain's last level alone takes another (`WlfmArtifacts::with_frontier`).
+            paths: multilinear::whir_chain::PathForm::Capped,
         }
     }
 
@@ -1951,6 +1953,7 @@ mod tests {
                 round0: multilinear::whir_chain::Round0Trees::Each,
                 final_poly: multilinear::whir_chain::FinalPoly::Off,
                 rounds: multilinear::whir_chain::RoundForm::Unset,
+                paths: multilinear::whir_chain::PathForm::Capped,
             },
         };
         let opt_out = parse(&[

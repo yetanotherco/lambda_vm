@@ -61,7 +61,8 @@ PROVE_ARGS+=(${EXTRA_PROVE_ARGS:-})
 if [[ "$BUILD" == 1 ]]; then
   echo "==> Building cli (frame pointers on — required for clean fp stacks)"
   CARGO_PROFILE_RELEASE_DEBUG=1 RUSTFLAGS="${RUSTFLAGS:-} -Cforce-frame-pointers=yes" \
-    cargo build --release -p cli --features "$FEATURES"
+    # The general format: the cli's default (design B) needs the release files.
+    cargo build --release -p cli --no-default-features --features "$FEATURES"
 fi
 CLI="$ROOT/target/release/cli"
 

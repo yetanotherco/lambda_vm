@@ -19,7 +19,7 @@ type F = GoldilocksField;
 type E = GoldilocksExtension;
 
 fn fee(v: u64) -> FEE {
-    FEE::new([
+    crate::tables::types::fee3([
         FE::from(v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 7),
         FE::from(v ^ 0x1234),
         FE::from(v.wrapping_add(5)),

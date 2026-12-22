@@ -7,6 +7,8 @@
 //! `(z^N - g^N) * 1/N * 1/g^N` to get the final OOD value. That scaling is
 //! one ext3 mul per column and stays on host.
 
+use crate::EXT_DEGREE;
+
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
@@ -30,7 +32,7 @@ pub fn barycentric_base(
     num_cols: usize,
 ) -> Result<Vec<u64>> {
     assert_eq!(coset_points.len(), n);
-    assert_eq!(inv_denoms_ext3.len(), 3 * n);
+    assert_eq!(inv_denoms_ext3.len(), EXT_DEGREE * n);
     assert!(columns.len() >= num_cols * col_stride);
     // Kernel reads col_data[0..n] per column, so col_stride must cover at
     // least n u64s. Smaller strides would read past the column boundary.
@@ -39,7 +41,7 @@ pub fn barycentric_base(
         "col_stride {col_stride} < n {n}: kernel reads col_data[0..n] but stride is shorter"
     );
     if num_cols == 0 || n == 0 {
-        return Ok(vec![0; 3 * num_cols]);
+        return Ok(vec![0; EXT_DEGREE * num_cols]);
     }
 
     let be = backend()?;
@@ -50,7 +52,7 @@ pub fn barycentric_base(
         stream.clone_htod(coset_points)?,
         stream.clone_htod(inv_denoms_ext3)?,
     );
-    let mut out_dev = stream.alloc_zeros::<u64>(3 * num_cols)?;
+    let mut out_dev = stream.alloc_zeros::<u64>(EXT_DEGREE * num_cols)?;
 
     let col_stride_u64 = col_stride as u64;
     let n_u64 = n as u64;
@@ -76,8 +78,8 @@ pub fn barycentric_base(
 }
 
 /// Same as [`barycentric_base`] but `columns` holds M ext3 columns in the
-/// de-interleaved layout: slab `c*3 + k` at offset `(c*3+k)*col_stride`.
-/// `columns.len() >= num_cols * 3 * col_stride`.
+/// de-interleaved layout: slab `c*EXT_DEGREE + k` at offset `(c*EXT_DEGREE+k)*col_stride`.
+/// `columns.len() >= num_cols * EXT_DEGREE * col_stride`.
 pub fn barycentric_ext3(
     columns: &[u64],
     col_stride: usize,
@@ -87,8 +89,8 @@ pub fn barycentric_ext3(
     num_cols: usize,
 ) -> Result<Vec<u64>> {
     assert_eq!(coset_points.len(), n);
-    assert_eq!(inv_denoms_ext3.len(), 3 * n);
-    assert!(columns.len() >= num_cols * 3 * col_stride);
+    assert_eq!(inv_denoms_ext3.len(), EXT_DEGREE * n);
+    assert!(columns.len() >= num_cols * EXT_DEGREE * col_stride);
     // Each ext3 slab is read at indices [0..n), so col_stride must cover at
     // least n u64s. Smaller strides would read past the slab boundary.
     assert!(
@@ -96,18 +98,18 @@ pub fn barycentric_ext3(
         "col_stride {col_stride} < n {n}: kernel reads slab[0..n] but stride is shorter"
     );
     if num_cols == 0 || n == 0 {
-        return Ok(vec![0; 3 * num_cols]);
+        return Ok(vec![0; EXT_DEGREE * num_cols]);
     }
 
     let be = backend()?;
     let stream = be.next_stream();
 
     let (cols_dev, points_dev, inv_dev) = (
-        stream.clone_htod(&columns[..num_cols * 3 * col_stride])?,
+        stream.clone_htod(&columns[..num_cols * EXT_DEGREE * col_stride])?,
         stream.clone_htod(coset_points)?,
         stream.clone_htod(inv_denoms_ext3)?,
     );
-    let mut out_dev = stream.alloc_zeros::<u64>(3 * num_cols)?;
+    let mut out_dev = stream.alloc_zeros::<u64>(EXT_DEGREE * num_cols)?;
 
     let col_stride_u64 = col_stride as u64;
     let n_u64 = n as u64;
@@ -146,10 +148,10 @@ pub fn barycentric_base_on_device(
     #[cfg(feature = "test-faults")]
     crate::faults::check_sticky(&crate::faults::FAULT_BARYCENTRIC_STICKY)?;
     assert_eq!(coset_points.len(), n);
-    assert_eq!(inv_denoms_ext3.len(), 3 * n);
+    assert_eq!(inv_denoms_ext3.len(), EXT_DEGREE * n);
     let num_cols = main_handle.m;
     if num_cols == 0 || n == 0 {
-        return Ok(vec![0; 3 * num_cols]);
+        return Ok(vec![0; EXT_DEGREE * num_cols]);
     }
     let col_stride = main_handle.lde_size;
 
@@ -161,7 +163,7 @@ pub fn barycentric_base_on_device(
         stream.clone_htod(coset_points)?,
         stream.clone_htod(inv_denoms_ext3)?,
     );
-    let mut out_dev = stream.alloc_zeros::<u64>(3 * num_cols)?;
+    let mut out_dev = stream.alloc_zeros::<u64>(EXT_DEGREE * num_cols)?;
 
     let col_stride_u64 = col_stride as u64;
     let row_stride_u64 = row_stride as u64;
@@ -196,7 +198,7 @@ pub fn barycentric_base_on_device(
 /// `inv_denoms_dev` is the full multi-eval-point buffer from
 /// `compute_and_invert_denoms_ext3_dev`. `inv_offset_u64` is the start
 /// of this eval point's block (in u64s), so the kernel reads
-/// `inv_denoms_dev[inv_offset_u64 .. inv_offset_u64 + 3*n]`.
+/// `inv_denoms_dev[inv_offset_u64 .. inv_offset_u64 + EXT_DEGREE*n]`.
 ///
 /// The sums run on the row-chunked multi kernel at one point
 /// ([`barycentric_base_chunked_with_dev_inv_denoms`], `num_cols × chunks`
@@ -241,17 +243,17 @@ pub fn barycentric_base_one_block_with_dev_inv_denoms(
     main_handle.wait_ready_on(stream)?;
     assert!(coset_points_dev.len() >= n);
     let inv_end = inv_offset_u64
-        .checked_add(3 * n)
+        .checked_add(EXT_DEGREE * n)
         .expect("barycentric inv_denoms range overflow");
     assert!(inv_end <= inv_denoms_dev.len());
     let num_cols = main_handle.m;
     if num_cols == 0 || n == 0 {
-        return Ok(vec![0; 3 * num_cols]);
+        return Ok(vec![0; EXT_DEGREE * num_cols]);
     }
     let col_stride = main_handle.lde_size;
 
     let be = backend()?;
-    let mut out_dev = stream.alloc_zeros::<u64>(3 * num_cols)?;
+    let mut out_dev = stream.alloc_zeros::<u64>(EXT_DEGREE * num_cols)?;
     let inv_view = inv_denoms_dev.slice(inv_offset_u64..inv_end);
     let points_view = coset_points_dev.slice(0..n);
 
@@ -292,10 +294,10 @@ pub fn barycentric_ext3_on_device(
     #[cfg(feature = "test-faults")]
     crate::faults::check_sticky(&crate::faults::FAULT_BARYCENTRIC_STICKY)?;
     assert_eq!(coset_points.len(), n);
-    assert_eq!(inv_denoms_ext3.len(), 3 * n);
+    assert_eq!(inv_denoms_ext3.len(), EXT_DEGREE * n);
     let num_cols = aux_handle.m;
     if num_cols == 0 || n == 0 {
-        return Ok(vec![0; 3 * num_cols]);
+        return Ok(vec![0; EXT_DEGREE * num_cols]);
     }
     let col_stride = aux_handle.lde_size;
 
@@ -307,7 +309,7 @@ pub fn barycentric_ext3_on_device(
         stream.clone_htod(coset_points)?,
         stream.clone_htod(inv_denoms_ext3)?,
     );
-    let mut out_dev = stream.alloc_zeros::<u64>(3 * num_cols)?;
+    let mut out_dev = stream.alloc_zeros::<u64>(EXT_DEGREE * num_cols)?;
 
     let col_stride_u64 = col_stride as u64;
     let row_stride_u64 = row_stride as u64;
@@ -373,17 +375,17 @@ pub fn barycentric_ext3_one_block_with_dev_inv_denoms(
     aux_handle.wait_ready_on(stream)?;
     assert!(coset_points_dev.len() >= n);
     let inv_end = inv_offset_u64
-        .checked_add(3 * n)
+        .checked_add(EXT_DEGREE * n)
         .expect("barycentric inv_denoms range overflow");
     assert!(inv_end <= inv_denoms_dev.len());
     let num_cols = aux_handle.m;
     if num_cols == 0 || n == 0 {
-        return Ok(vec![0; 3 * num_cols]);
+        return Ok(vec![0; EXT_DEGREE * num_cols]);
     }
     let col_stride = aux_handle.lde_size;
 
     let be = backend()?;
-    let mut out_dev = stream.alloc_zeros::<u64>(3 * num_cols)?;
+    let mut out_dev = stream.alloc_zeros::<u64>(EXT_DEGREE * num_cols)?;
     let inv_view = inv_denoms_dev.slice(inv_offset_u64..inv_end);
     let points_view = coset_points_dev.slice(0..n);
 
@@ -427,12 +429,12 @@ pub fn barycentric_base_chunked_with_dev_inv_denoms(
     main_handle.wait_ready_on(stream)?;
     assert!(coset_points_dev.len() >= n);
     let inv_end = inv_offset_u64
-        .checked_add(3 * n)
+        .checked_add(EXT_DEGREE * n)
         .expect("barycentric inv_denoms range overflow");
     assert!(inv_end <= inv_denoms_dev.len());
     let num_cols = main_handle.m;
     if num_cols == 0 || n == 0 {
-        return Ok(vec![0; 3 * num_cols]);
+        return Ok(vec![0; EXT_DEGREE * num_cols]);
     }
     let be = backend()?;
     launch_multi(
@@ -463,12 +465,12 @@ pub fn barycentric_ext3_chunked_with_dev_inv_denoms(
     aux_handle.wait_ready_on(stream)?;
     assert!(coset_points_dev.len() >= n);
     let inv_end = inv_offset_u64
-        .checked_add(3 * n)
+        .checked_add(EXT_DEGREE * n)
         .expect("barycentric inv_denoms range overflow");
     assert!(inv_end <= inv_denoms_dev.len());
     let num_cols = aux_handle.m;
     if num_cols == 0 || n == 0 {
-        return Ok(vec![0; 3 * num_cols]);
+        return Ok(vec![0; EXT_DEGREE * num_cols]);
     }
     let be = backend()?;
     launch_multi(
@@ -535,8 +537,8 @@ fn launch_multi(
 ) -> Result<Vec<u64>> {
     let be = backend()?;
     let total = k_points * num_cols;
-    let mut partials = stream.alloc_zeros::<u64>(total * num_chunks * 3)?;
-    let mut out_dev = stream.alloc_zeros::<u64>(3 * total)?;
+    let mut partials = stream.alloc_zeros::<u64>(total * num_chunks * EXT_DEGREE)?;
+    let mut out_dev = stream.alloc_zeros::<u64>(EXT_DEGREE * total)?;
     let col_stride_u64 = col_stride as u64;
     let row_stride_u64 = row_stride as u64;
     let n_u64 = n as u64;
@@ -586,7 +588,7 @@ fn launch_multi(
 /// column data computes the barycentric sums for ALL `k_points` evaluation
 /// points (their inv_denom blocks live contiguously in `inv_denoms_dev`, the
 /// layout `compute_and_invert_denoms_ext3_dev` produces). Returns
-/// `3 * k_points * num_cols` u64: `k_points` concatenated per-column blocks,
+/// `EXT_DEGREE * k_points * num_cols` u64: `k_points` concatenated per-column blocks,
 /// each in the same layout as the single-point kernels.
 pub fn barycentric_base_multi_on_device(
     stream: &Arc<CudaStream>,
@@ -600,10 +602,10 @@ pub fn barycentric_base_multi_on_device(
     main_handle.wait_ready_on(stream)?;
     assert!((1..=BARY_MAX_EVAL_POINTS).contains(&k_points));
     assert!(coset_points_dev.len() >= n);
-    assert!(inv_denoms_dev.len() >= k_points * 3 * n);
+    assert!(inv_denoms_dev.len() >= k_points * EXT_DEGREE * n);
     let num_cols = main_handle.m;
     if num_cols == 0 || n == 0 {
-        return Ok(vec![0; 3 * k_points * num_cols]);
+        return Ok(vec![0; EXT_DEGREE * k_points * num_cols]);
     }
     let be = backend()?;
     launch_multi(
@@ -614,7 +616,7 @@ pub fn barycentric_base_multi_on_device(
         num_cols,
         row_stride,
         &coset_points_dev.slice(0..n),
-        &inv_denoms_dev.slice(0..k_points * 3 * n),
+        &inv_denoms_dev.slice(0..k_points * EXT_DEGREE * n),
         n,
         k_points,
         multi_num_chunks(num_cols, n),
@@ -634,10 +636,10 @@ pub fn barycentric_ext3_multi_on_device(
     aux_handle.wait_ready_on(stream)?;
     assert!((1..=BARY_MAX_EVAL_POINTS).contains(&k_points));
     assert!(coset_points_dev.len() >= n);
-    assert!(inv_denoms_dev.len() >= k_points * 3 * n);
+    assert!(inv_denoms_dev.len() >= k_points * EXT_DEGREE * n);
     let num_cols = aux_handle.m;
     if num_cols == 0 || n == 0 {
-        return Ok(vec![0; 3 * k_points * num_cols]);
+        return Ok(vec![0; EXT_DEGREE * k_points * num_cols]);
     }
     let be = backend()?;
     launch_multi(
@@ -648,7 +650,7 @@ pub fn barycentric_ext3_multi_on_device(
         num_cols,
         row_stride,
         &coset_points_dev.slice(0..n),
-        &inv_denoms_dev.slice(0..k_points * 3 * n),
+        &inv_denoms_dev.slice(0..k_points * EXT_DEGREE * n),
         n,
         k_points,
         multi_num_chunks(num_cols, n),
@@ -697,7 +699,7 @@ pub fn gather_rows_base_on_device(
 }
 
 /// Ext3 sibling of [`gather_rows_base_on_device`]: returns `rows.len() * aux.m *
-/// 3` u64, interleaved ext3 (`out[(q*num_cols + col)*3 + k]`).
+/// EXT_DEGREE` u64, interleaved ext3 (`out[(q*num_cols + col)*EXT_DEGREE + k]`).
 pub fn gather_rows_ext3_on_device(
     aux: &GpuLdeExt3,
     rows: &[u32],
@@ -710,7 +712,7 @@ pub fn gather_rows_ext3_on_device(
     }
     let be = backend()?;
     let rows_dev = stream.clone_htod(rows)?;
-    let mut out = stream.alloc_zeros::<u64>(rows.len() * num_cols * 3)?;
+    let mut out = stream.alloc_zeros::<u64>(rows.len() * num_cols * EXT_DEGREE)?;
     let col_stride = aux.lde_size as u64;
     let num_cols_u64 = num_cols as u64;
     let num_rows_u64 = rows.len() as u64;

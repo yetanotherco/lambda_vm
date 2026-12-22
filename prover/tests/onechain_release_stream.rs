@@ -117,13 +117,17 @@ fn grouped_leg_stream(heights: &[usize], n_stack: usize) -> (usize, u64) {
 /// stream's `(instructions, FNV-1a)`.
 type StreamPin = (&'static [usize], usize, (usize, u64));
 
-/// The cases both builds are held to, each with its stream's pin: five
+/// The cases a release build is held to, each with its stream's pin: five
 /// polynomials split [4, 1] and six split [4, 2] whose short columns'
-/// selectors run past `k0`. A pin moves only with the emitted program; move it
-/// in both files together.
+/// selectors run past `k0`. A pin moves only with the emitted program.
+///
+/// The second pin moved from `(5802, 0xc2e9_cdd3_0a9b_1174)` when the stacked
+/// weight started forming its corner indicators as a prefix tree
+/// (`whir_stacked::emit_weight_at`): the same field value, other rows. The
+/// first case has no short column, so no corner indicator, and did not move.
 const GROUPED_LEG_STREAMS: [StreamPin; 2] = [
     (&[8; 5], 8, (5808, 0xe222_df77_9968_4f4f)),
-    (&[8, 3, 8, 2, 4, 8], 8, (5802, 0xc2e9_cdd3_0a9b_1174)),
+    (&[8, 3, 8, 2, 4, 8], 8, (5812, 0xf5c3_80ef_4fe9_940a)),
 ];
 
 #[test]
