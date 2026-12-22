@@ -115,6 +115,14 @@ pub fn key_digest(bytes: &[u8]) -> KeyDigest {
     KeyHasher::new().update(bytes).finalize()
 }
 
+/// What a key pins a release macro file (`DBMAC004`) by: the digest of its header, in the key
+/// suite's width, once the file's magic, width and header are checked against it (the records are
+/// checked as a verifier reads them, each against its digest in the header).
+#[cfg(feature = "canon-tiers")]
+pub fn macro_file_pin(file: &[u8]) -> Result<KeyDigest, String> {
+    super::designb_host::sched2::MacroFile::open(file.to_vec()).map(|m| m.digest)
+}
+
 /// A digest in lowercase hex.
 pub fn key_hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()

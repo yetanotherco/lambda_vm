@@ -1022,9 +1022,12 @@ fn main() {
                 &bundle,
             );
         }
+        #[cfg(feature = "canon-tiers")]
         Some("macpin") => {
             // `lean_plan macpin <key in> <macro file> <key out>`: the verifier key pinning the
-            // design B release macros (`LAMBDA_DESIGNB_MACROS`, `DBMAC003`; its other pins kept).
+            // design B release macros (`LAMBDA_DESIGNB_MACROS`, `DBMAC004`: its header digest; its
+            // other pins kept).
+            use lambda_vm_prover::lfm::verifier_key::key_hex;
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
                 &std::fs::read(&args[2]).expect("the key reads"),
             )
@@ -1032,11 +1035,13 @@ fn main() {
             let macros = std::fs::read(&args[3]).expect("the macro file reads");
             let pin = lambda_vm_prover::lfm::verifier_key::macro_file_pin(&macros)
                 .expect("a release macro file");
-            pinned(
-                "MACPIN macros",
-                &args[4],
-                vk.with_designb_macros(pin),
-                &macros[40..],
+            let bytes = vk.with_designb_macros(pin).to_bytes();
+            std::fs::write(&args[4], &bytes).expect("the key writes");
+            println!(
+                "MACPIN macros {} -> key {} bytes, digest {}",
+                key_hex(&pin),
+                bytes.len(),
+                key_hex(&key_digest(&bytes))
             );
         }
         Some("tiermerge") => {
