@@ -42,9 +42,11 @@ prev = T − 1 − step[0] − 2^16·step[1]        T = timestamp[0] + 2^32·tim
 ```
 
 The `IS_HALF` lookups on `step[0]` and `step[1]` are what make the step **positive and at most
-`2^32`**: `prev = T − 1 − step` with both limbs halfwords puts `prev` strictly below `T` and no
-further than `2^32` away. Without them a row could run a register's clock backwards and replay
-a token it had already consumed.
+`2^32`**. Without them a row could run a register's clock backwards and replay a token it had
+already consumed. The equation is one in the field, though: a row with `T = 0` and a zero step
+consumes a token at `p − 1`. That `prev` is below `T` **as an integer** takes a bound on `prev`
+that no single row carries; `prev_lt_of_no_wrap` states it, and the next section says where it
+comes from.
 
 ## The bound the AIR does not carry
 
@@ -184,10 +186,9 @@ def prevTsVal (r : Row (F p)) : F p := tsVal r - 1 - r.d0 - 65536 * r.d1
 
 /-- **What the two `IS_HALF` lookups buy.** The step a row takes is
 `T − prev = 1 + step[0] + 2^16·step[1]`, so with both limbs halfwords it lies in
-`[1, maxStep]`: a row can only move a register's clock **forward**, and no further than
-`2^32`. Without these lookups a row could run the clock backwards and replay a token the
-register had already consumed. The bound is on a natural, where it is the claim; reading the
-timestamps themselves as integers is sound by `timestamps_do_not_wrap`. -/
+`[1, maxStep]`. Without these lookups the step could be any field element, a backwards one
+included. The bound is on the step, a natural; the equation is in the field, so by itself it
+does not order the two timestamps as integers. That is `prev_lt_of_no_wrap`. -/
 theorem step_forward {r : Row (F p)} (h0 : r.d0.val < 2 ^ 16) (h1 : r.d1.val < 2 ^ 16) :
     ∃ s : ℕ, 1 ≤ s ∧ s ≤ maxStep ∧ tsVal r = prevTsVal r + (s : F p) := by
   refine ⟨1 + r.d0.val + 2 ^ 16 * r.d1.val, by omega, by simp only [maxStep]; omega, ?_⟩
@@ -241,10 +242,11 @@ included: that is what makes a row a read, a write or a keep-alive and never two
 three bits alone could add to two -- and what keeps a padding row from sending `+1` on one
 `MEMW` channel and `−1` on the other. A keep-alive produces the value it consumed, also on
 every row, which is what stops a row with no `MEMW` requester from being a write in disguise.
-And on an active row the token it consumes sits **strictly before** the one it produces and no
-further back than `maxStep`, which is what makes a register's chain a forward walk -- a row
-cannot replay a token the register has already passed. Only this last claim needs the row
-active: it comes from the two `IS_HALF` pulls, which are made with multiplicity `μ`.
+And on an active row the timestamp it produces is the one it consumes plus a step in
+`[1, maxStep]`, **modulo `p`**. Only this last claim needs the row active: it comes from the two
+`IS_HALF` pulls, which are made with multiplicity `μ`. It does not say on its own that the
+consumed token is the earlier one, nor that a token cannot be replayed: the first needs the
+bound in `prev_lt_of_no_wrap`, the second the whole `REG` chain.
 
 Nothing is claimed of `reg`: see `honest_independent_of_reg`. Nothing is claimed about the
 `MEMW` message either -- the chip owes its requester the shape of the message, not its
@@ -272,6 +274,22 @@ on active rows only. -/
 theorem rowSpec_of_honest {r : Row (F p)} (h : Honest r) : RowSpec r := by
   obtain ⟨hr, hw, hk, hs, h0, h1, hkeep⟩ := h
   exact ⟨hr, hw, hk, hs, hkeep, fun _ => step_forward h0 h1⟩
+
+/-- **When the step is forward as an integer.** `RowSpec` relates the two timestamps modulo `p`,
+which a row at `T = 0` consuming a token at `p − 1` satisfies. If the consumed timestamp is
+more than `maxStep` below `p`, the sum does not wrap, and the token consumed sits strictly
+before the one produced and no further back than `maxStep`. The hypothesis is not the row's to
+prove: it is a fact about the whole `REG` chain, which starts at REGISTER's token and is kept
+short by the verifier's row cap (`timestamps_do_not_wrap`). That chain argument is not
+formalized here. -/
+theorem prev_lt_of_no_wrap {r : Row (F p)} (h : RowSpec r) (hmu : mu r ≠ 0)
+    (hprev : (prevTsVal r).val + maxStep < p) :
+    (prevTsVal r).val < (tsVal r).val ∧ (tsVal r).val ≤ (prevTsVal r).val + maxStep := by
+  obtain ⟨s, h1, hs, e⟩ := h.2.2.2.2.2 hmu
+  have hv : (tsVal r).val = (prevTsVal r).val + s := by
+    rw [e, ← ZMod.val_natCast_of_lt (show (prevTsVal r).val + s < p by omega), Nat.cast_add,
+      ZMod.natCast_zmod_val]
+  omega
 
 /-- **Nothing in the AIR bounds `reg`.** `memw_r.toml` types it a `Byte`, but unlike
 REGISTER's it is an `auxiliary` and not `precomputed`, and neither what `circuit` proves of a
