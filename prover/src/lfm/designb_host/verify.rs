@@ -38,25 +38,68 @@ pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
 #[cfg(feature = "canon-tiers")]
 type LoadedMacros = (String, super::sched2::MacroFile);
 
+/// The release macros [`MACROS_ENV`] names, read up to their header once a process and the header
+/// checked against its stated digest, nothing parsed: (path, header digest, the top until
+/// [`release_macros`] parses it).
+#[cfg(feature = "canon-tiers")]
+type ReadMacros = (
+    String,
+    super::sched2::MacroDigest,
+    std::sync::Mutex<Option<super::sched2::MacroTop>>,
+);
+
+#[cfg(feature = "canon-tiers")]
+fn macros_as_read() -> Result<Option<&'static ReadMacros>, String> {
+    static TOP: OnceLock<Result<Option<ReadMacros>, String>> = OnceLock::new();
+    TOP.get_or_init(|| match std::env::var(MACROS_ENV) {
+        Ok(path) => {
+            let top = super::sched2::MacroTop::of_path(&path)
+                .map_err(|e| format!("the design B release macros {path}: {e}"))?;
+            Ok(Some((path, top.digest, std::sync::Mutex::new(Some(top)))))
+        }
+        Err(_) => Ok(None),
+    })
+    .as_ref()
+    .map(Option::as_ref)
+    .map_err(Clone::clone)
+}
+
+/// The header digest of the release macros [`MACROS_ENV`] names (checked against the file, its
+/// header not parsed); `None` when the variable is unset.
+#[cfg(feature = "canon-tiers")]
+pub(crate) fn release_macros_digest() -> Result<Option<[u8; 32]>, String> {
+    Ok(macros_as_read()?.map(|(_, d, _)| *d))
+}
+
+/// The release macros [`MACROS_ENV`] names, their header parsed once a process from the top
+/// [`macros_as_read`] read. A verify entry asks [`check_macros_pin`] first, which parses only a
+/// header the verifier key pins; a caller with no key (a prover, a release tool) parses its own.
 #[cfg(feature = "canon-tiers")]
 pub(crate) fn release_macros() -> Result<Option<&'static LoadedMacros>, String> {
     static MACROS: OnceLock<Result<Option<LoadedMacros>, String>> = OnceLock::new();
     MACROS
-        .get_or_init(|| match std::env::var(MACROS_ENV) {
-            Ok(path) => {
-                let t = std::time::Instant::now();
-                let m = super::sched2::MacroFile::open_path(&path)
-                    .map_err(|e| format!("the design B release macros {path}: {e}"))?;
-                eprintln!(
-                    "DBV MACROS: {} K / C / E macros indexed in {:.0} ms from {path} (header \
-                     digest {}; a record is read, hashed, decoded and checked on first use)",
-                    m.len(),
-                    t.elapsed().as_secs_f64() * 1e3,
-                    hex32(&m.digest)
-                );
-                Ok(Some((path, m)))
-            }
-            Err(_) => Ok(None),
+        .get_or_init(|| {
+            let Some((path, _, top)) = macros_as_read()? else {
+                return Ok(None);
+            };
+            let t = std::time::Instant::now();
+            let top = top
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| {
+                    format!("the design B release macros {path}: its header was parsed already")
+                })?;
+            let m = super::sched2::MacroFile::of_top(top)
+                .map_err(|e| format!("the design B release macros {path}: {e}"))?;
+            eprintln!(
+                "DBV MACROS: {} K / C / E macros indexed in {:.0} ms from {path} (header \
+                 digest {}; a record is read, hashed, decoded and checked on first use)",
+                m.len(),
+                t.elapsed().as_secs_f64() * 1e3,
+                hex32(&m.digest)
+            );
+            Ok(Some((path.clone(), m)))
         })
         .as_ref()
         .map(Option::as_ref)
@@ -98,14 +141,18 @@ static MACROS_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// ★ The release macros ([`MACROS_ENV`]) are taken only if the verifier key pins their digest
 /// (a version-3 key, [`super::super::verifier_key::VerifierKey::designb_macros`]). A macro file
 /// with no key, under a key that pins none, or whose digest is not the pinned one is refused by
-/// name. A key's pin with no macro file given is fine (every group is emitted). Without
-/// `canon-tiers` the walk is not built and no macro is read.
+/// name, BEFORE its header is parsed ([`release_macros`] parses only after the pin held). A key's
+/// pin with no macro file given is fine (every group is emitted). Without `canon-tiers` the walk
+/// is not built and no macro is read.
 pub(crate) fn check_macros_pin(
     key: Option<&super::super::verifier_key::VerifierKey>,
 ) -> Result<(), String> {
     #[cfg(feature = "canon-tiers")]
-    if let Some((path, file)) = release_macros()? {
-        macros_pin_holds(path, &file.digest, key)?;
+    if let Some((path, digest, _)) = macros_as_read()? {
+        // The pin is compared with the digest of the header as read, before the header is
+        // parsed: the parser only reads a header the key vouches for.
+        macros_pin_holds(path, digest, key)?;
+        release_macros()?;
         MACROS_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     #[cfg(not(feature = "canon-tiers"))]
