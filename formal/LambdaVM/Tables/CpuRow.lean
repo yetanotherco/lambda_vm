@@ -167,8 +167,8 @@ theorem reg_requirements (hprog : Shape prog) {k : ℕ}
           obtain ⟨e, he, -, -, -, -, ep⟩ := g_dec (by rw [hw0, sub_zero]; exact countUpTo_one)
           obtain ⟨wf, hv⟩ := packed_val hrr1 hrr2 hwr hw halu hadd hsub hmem hbr hec
             b1.1 b1.2 b2.1 b2.2 b3.1 b3.2
-          have ef := fields_eq (DecodeCore.pack_inj wf (prog.wellFormed e he).fieldsWf
-            (hv.symm.trans ep))
+          have ef := DecodeCore.pack_inj wf (prog.wellFormed e he).fieldsWf
+            (hv.symm.trans ep)
           have h0 := ((hprog.regs e he).2 (by rw [← ef]; simp [hb, val_one_eq])
             (by rw [← ef]; simp [hj])).1
           rw [← ef] at h0
