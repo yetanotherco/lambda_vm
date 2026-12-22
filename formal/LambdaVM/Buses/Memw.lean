@@ -21,10 +21,9 @@ send on it: `arith256`, `blake2b`, `bswap64`, `copy_w`, `cpu32`, `ecrec`, `fp381
 ## Two shapes under one tag
 
 `spec/src/signatures.toml` carries the tag `MEMW` **twice**: once with an
-`output = ["BaseField", 8]` and once without. That is not a slip -- `MEM_WORD_MSG` is
-spelled the same way, and those two are the only repeated tags among the file's 42 entries,
-40 distinct tags. A write states what it stores and needs nothing back; a read has to be told
-what was there.
+`output = ["BaseField", 8]` and once without. That is not a slip: a write states what it
+stores and needs nothing back; a read has to be told what was there. It is the only tag the
+vendored file repeats; at `402ad9389` (PR #1049) `MEM_WORD_MSG` is repeated too.
 
 The two shapes do not cancel against each other, but not because their lengths differ: the
 fingerprint has no length term, so a 24-tuple whose last eight elements are zero would match

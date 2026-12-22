@@ -314,15 +314,15 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   changing its value when the CPU's step range is too small to span the gap. A
   keep-alive has no `MEMW` requester at all — the prover adds the row itself —
   so nothing outside says what the new value should be, and `MU_KEEP · (OLDᵢ −
-  VALᵢ) = 0` is what stops it from being a write in disguise. `step_bounds` is
+  VALᵢ) = 0` is what stops it from being a write in disguise. `step_forward` is
   the other half: with both step limbs halfwords, a row moves the clock forward
   by between 1 and 2³², so it cannot run a register backwards and replay a token
   already consumed. `MEMW` carries **two shapes under one tag** —
   `signatures.toml` declares it twice, once with an eight-word output and once
-  without, as it also does for `MEM_WORD_MSG`, the only two repeated tags among
-  its 42 entries — because a write states what it stores and a read has to be
-  told what was there. The two never cancel against each other in logUp, not
-  because of their lengths (the fingerprint has no length term) but because
+  without, the only tag the vendored file repeats — because a write states what
+  it stores and a read has to be told what was there. The two never cancel
+  against each other in logUp, not because of their lengths (the fingerprint
+  has no length term) but because
   element 8 is a constant that differs: `1` on a read, `0` on a write. So the
   two live on one `BusId` as independent balances, and the model carries two
   channels under the one name. That is a tension to settle before an ensemble
