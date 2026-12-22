@@ -179,7 +179,7 @@ meta def exportLocalBytes : IO Unit := do
 /-- The bus ID `Verifier.rustBusId` gives each channel name, for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
   let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "MEMW", "BRANCH",
-    "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "REG", "LOCAL_ARE_BYTES",
+    "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "CPU32", "REG", "LOCAL_ARE_BYTES",
     "LOCAL_BYTE_ALU"]
   let json := Json.mkObj (names.map fun n => (n, toJson (Verifier.rustBusId n).val))
   IO.FS.writeFile "export/bus_ids.json" (json.pretty 100)
@@ -239,6 +239,7 @@ public meta def main : IO Unit := do
   exportCircuit "keccak_round" KECCAK_ROUND.main
   exportCircuit "register" (REGISTER.main (REGISTER.exportFinalPcTs : F p))
   exportCircuit "memw_r" MEMW_R.main
+  exportCircuit "cpu32" (CPU32.main CPU32.exportProgram)
   exportRegisterTrace
   exportBitwise
   exportKeccakRc

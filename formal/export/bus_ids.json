@@ -11,6 +11,7 @@
  "IS_B20": 2,
  "HWSL": 9,
  "DECODE": 18,
+ "CPU32": 27,
  "COMMIT": 21,
  "BYTE_ALU": 24,
  "BRANCH": 17,
