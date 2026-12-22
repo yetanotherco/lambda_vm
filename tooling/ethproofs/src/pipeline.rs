@@ -68,7 +68,7 @@ pub struct BlockJob {
     pub witness: Witness,
     /// Dedicated directory for this block's input, proof, logs and proved body.
     pub work_dir: PathBuf,
-    /// `cli prove --compression` (1 to 4).
+    /// `cli prove --compression` (1 to 5).
     pub compression: u8,
     /// Wall-clock deadline for the proving subprocess.
     pub prove_timeout: Duration,
@@ -667,9 +667,9 @@ fn fetch_witness(
 }
 
 fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Prepared, String> {
-    if !(1..=4).contains(&job.compression) {
+    if !(1..=5).contains(&job.compression) {
         return Err(format!(
-            "compression {} is not a profile (1 to 4)",
+            "compression {} is not a profile (1 to 5)",
             job.compression
         ));
     }

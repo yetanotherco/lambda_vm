@@ -261,6 +261,66 @@ impl Blake3Chain {
     }
 }
 
+/// The chain's whole state between two `update` calls, past its round count:
+/// the chaining value, the pending block as 16 little-endian words (zero past
+/// `block_len`), the pending byte count and whether a block was compressed.
+///
+/// What a consumer that resumes the transcript after a known prefix carries
+/// (route 2's front seed): the chain is one chunk at every length, so this is
+/// the hash's entire state after any prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainMidstate {
+    pub cv: [u32; 8],
+    pub block: [u32; 16],
+    pub block_len: usize,
+    pub started: bool,
+}
+
+impl Blake3Chain {
+    /// The state after the bytes absorbed so far ([`ChainMidstate`]).
+    pub fn midstate(&self) -> ChainMidstate {
+        ChainMidstate {
+            cv: self.cv,
+            block: self.block_words(),
+            block_len: self.block_len,
+            started: self.started,
+        }
+    }
+
+    /// A hasher at `rounds` in the state `m`, or `None` when `m` is malformed:
+    /// a pending count above 64, a nonzero byte at or past it, a chaining value
+    /// other than the IV before any block was compressed, or an empty pending
+    /// block after one was (`update` compresses a full block only when more
+    /// input follows, so it never leaves that state).
+    ///
+    /// It does NOT show that `m` is reachable: once a block was compressed any
+    /// chaining value is accepted. The caller vouches for the state (route 2:
+    /// a test resuming from a seed it computed from a known prefix), so this is
+    /// never to be applied to proof data.
+    pub fn from_midstate_rounds(m: &ChainMidstate, rounds: usize) -> Option<Self> {
+        if m.block_len > BLOCK_LEN
+            || (!m.started && m.cv != BLAKE3_IV)
+            || (m.started && m.block_len == 0)
+        {
+            return None;
+        }
+        let mut block = [0u8; BLOCK_LEN];
+        for (i, w) in m.block.iter().enumerate() {
+            block[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        if block[m.block_len..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        Some(Self {
+            cv: m.cv,
+            block,
+            block_len: m.block_len,
+            started: m.started,
+            rounds,
+        })
+    }
+}
+
 /// ★ A 64-byte Merkle parent in ONE compression, with no sponge around it.
 ///
 /// **This is exact because** a 64-byte message is a
@@ -360,6 +420,16 @@ impl Blake3Std {
     /// The 32-byte digest of the message absorbed so far.
     pub fn finalize_digest(&self) -> [u8; 32] {
         self.0.finalize_digest()
+    }
+
+    /// The state after the bytes absorbed so far ([`Blake3Chain::midstate`]).
+    pub fn midstate(&self) -> ChainMidstate {
+        self.0.midstate()
+    }
+
+    /// A 7-round hasher in the state `m` ([`Blake3Chain::from_midstate_rounds`]).
+    pub fn from_midstate(m: &ChainMidstate) -> Option<Self> {
+        Blake3Chain::from_midstate_rounds(m, super::BLAKE3_STANDARD_ROUNDS).map(Self)
     }
 }
 

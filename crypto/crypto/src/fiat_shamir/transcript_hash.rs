@@ -48,6 +48,13 @@ pub trait TranscriptHash: 'static {
     /// A power-of-two query bound makes that threshold zero independently of
     /// this field-coordinate schedule. The batch size must be nonzero.
     const CANDIDATES_PER_COORDINATE: Option<NonZeroUsize>;
+
+    /// The whole digest of what `digest` has absorbed, without advancing it:
+    /// the binding state ([`crate::fiat_shamir::is_transcript::IsTranscript::binding_state`]).
+    /// The 32-byte finalization for every 32-byte hash.
+    fn binding_state(digest: &Self::Digest) -> alloc::vec::Vec<u8> {
+        digest.clone().finalize().to_vec()
+    }
 }
 
 /// The Keccak-256 configuration used by a default `DefaultTranscript`.
@@ -105,4 +112,38 @@ impl TranscriptHash for Blake3StdTranscriptHash {
 
     /// [`Blake3TranscriptHash`]'s schedule, for the same reason.
     const CANDIDATES_PER_COORDINATE: Option<NonZeroUsize> = NonZeroUsize::new(2);
+}
+
+/// PoC: the BLAKE2b-256 Fiat-Shamir configuration, with BLAKE3's sampling
+/// conventions (reversed squeeze, two candidates a coordinate) so the two
+/// differ by the hash alone.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blake2b256TranscriptHash;
+
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+impl TranscriptHash for Blake2b256TranscriptHash {
+    type Digest = crate::hash::blake2b::Blake2b256;
+    const NAME: &'static str = "blake2b-256";
+    const REVERSES_SQUEEZE: bool = true;
+    const CANDIDATES_PER_COORDINATE: Option<NonZeroUsize> = NonZeroUsize::new(2);
+}
+
+/// PoC: the BLAKE2b-320 Fiat-Shamir configuration: a 32-byte squeeze over a
+/// 40-byte chain ([`crate::hash::blake2b::Blake2b320Sponge`]).
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blake2b320TranscriptHash;
+
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+impl TranscriptHash for Blake2b320TranscriptHash {
+    type Digest = crate::hash::blake2b::Blake2b320Sponge;
+    const NAME: &'static str = "blake2b-320";
+    const REVERSES_SQUEEZE: bool = true;
+    const CANDIDATES_PER_COORDINATE: Option<NonZeroUsize> = NonZeroUsize::new(2);
+
+    /// All 40 bytes: the squeeze is 32, but a binding state is the whole digest.
+    fn binding_state(digest: &Self::Digest) -> alloc::vec::Vec<u8> {
+        digest.state40().to_vec()
+    }
 }

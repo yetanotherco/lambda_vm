@@ -181,7 +181,14 @@ fn a_round0_opening_the_card_cannot_serve_falls_back_to_the_host_with_its_bytes(
             let (host_roots, host_proof) = stack.on_the_host(&cfg);
             let trees = stack.trees(&cfg);
             let polys = stack.layout.num_polys() as u64;
-            for mode in [gpu::CosetDecline::Openings, gpu::CosetDecline::Everything] {
+            // AllAtOnce: no room for every stack's codeword at once, so a joint tree's stacks are
+            // re-encoded on the card one at a time (the stackwise rung), one card re-encode a
+            // stack, nothing on the host; a tree a polynomial re-encodes its one stack as before.
+            for mode in [
+                gpu::CosetDecline::Openings,
+                gpu::CosetDecline::AllAtOnce,
+                gpu::CosetDecline::Everything,
+            ] {
                 let label = format!(
                     "{}, {round0:?}, revived at drop 4, the card declining {mode:?}",
                     stack.name
@@ -197,7 +204,7 @@ fn a_round0_opening_the_card_cannot_serve_falls_back_to_the_host_with_its_bytes(
                 let (now_trees, now_stacks, _) = gpu::open_host_reencodes();
                 assert_eq!(gpu::host_fallbacks(), fallbacks, "{label}: no host commit");
                 let (card, host) = match mode {
-                    gpu::CosetDecline::Openings => (polys, (0, 0)),
+                    gpu::CosetDecline::Openings | gpu::CosetDecline::AllAtOnce => (polys, (0, 0)),
                     _ => (0, (trees, polys)),
                 };
                 assert_eq!(

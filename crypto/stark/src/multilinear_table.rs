@@ -64,7 +64,7 @@ pub use batched::{
 /// Keeping the construction in one place is the point: if the two sides laid
 /// out factors separately they could assign a column a different slot, and
 /// every claim would then be about a different table than the one committed.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TableLayout<'a, F, E>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E>,
@@ -148,6 +148,58 @@ where
         })
     }
 
+    /// Expose the leading, unshifted instruction columns as public factors.
+    /// The original slots still address AIR and bus operands.
+    #[cfg(feature = "tiled-p2")]
+    pub fn with_tiled_prefix(
+        mut self,
+        columns: Vec<multilinear_air::TiledColumn<E>>,
+    ) -> Result<Self, MlError> {
+        let count = columns.len();
+        if count != self.preprocessed_count
+            || count >= self.num_columns()
+            || self.shape.tiled_prefix_len() != 0
+            || columns
+                .iter()
+                .any(|col| col.body.num_vars() > self.num_vars)
+        {
+            return Err(MlError::OutsidePrefix("invalid tiled instruction prefix"));
+        }
+        for kind in &mut self.kinds {
+            if let FactorKind::Committed(source) = kind {
+                if source.column < count {
+                    if source.offset != 0 {
+                        return Err(MlError::OutsidePrefix("shifted tiled instruction column"));
+                    }
+                    *kind = FactorKind::Public;
+                } else {
+                    source.column -= count;
+                }
+            }
+        }
+        self.preprocessed_count = 0;
+        self.shape.set_tiled_prefix(columns);
+        Ok(self)
+    }
+
+    /// This layout at `num_vars` variables: what [`Self::new`] gives for the same arguments at
+    /// that height. The construction stores the height and reads it nowhere: the slots, the
+    /// factor kinds, the compiled steps and the degree come from the program, the constraint
+    /// metadata and the width alone. Refuses a layout with a tiled prefix, whose bodies are
+    /// checked against the height.
+    pub fn at_num_vars(&self, num_vars: usize) -> Self {
+        assert_eq!(
+            self.shape.tiled_prefix_len(),
+            0,
+            "a tiled prefix is bound to its height"
+        );
+        let mut layout = self.clone();
+        layout.num_vars = num_vars;
+        layout.leaves.set_num_vars(num_vars);
+        layout.shape.set_num_vars(num_vars);
+        layout
+    }
+
     /// Keep a layout after its AIR goes away.
     pub fn into_owned(self) -> TableLayout<'static, F, E> {
         TableLayout {
@@ -202,6 +254,7 @@ where
             slot_of: &self.slot_of,
             preprocessed,
             num_preprocessed: preprocessed.len(),
+            free: &[],
             kinds: &self.kinds,
             num_vars: self.num_vars,
         }
@@ -218,6 +271,20 @@ where
     /// table whose program columns are exactly what binds the proof to its
     /// program. Taking the count from the AIR is what makes an unsettled prefix
     /// a refusal instead of an unchecked column.
+    /// [`Self::statement_with_preprocessed`] with the prefix columns `free`
+    /// left to the argument ([`TableStatement::free`]): every other column is
+    /// compared with the verifier's copy.
+    pub fn statement_with_preprocessed_free<'s>(
+        &'s self,
+        preprocessed: &'s [Mle<F>],
+        free: &'s [usize],
+    ) -> TableStatement<'s, F, E> {
+        TableStatement {
+            free,
+            ..self.statement_with_preprocessed(preprocessed)
+        }
+    }
+
     pub fn statement_with_prepared_prefix(&self, count: usize) -> TableStatement<'_, F, E> {
         TableStatement {
             shape: &self.shape,
@@ -225,6 +292,7 @@ where
             slot_of: &self.slot_of,
             preprocessed: &[],
             num_preprocessed: count,
+            free: &[],
             kinds: &self.kinds,
             num_vars: self.num_vars,
         }
@@ -249,12 +317,12 @@ where
 
     /// How many columns get committed — main columns only.
     pub fn num_columns(&self) -> usize {
-        self.leaves.num_columns()
+        self.column_keys().len()
     }
 
     /// The columns to commit, in the order they must be materialized.
     pub fn column_keys(&self) -> &[ColumnKey] {
-        self.leaves.column_keys()
+        &self.leaves.column_keys()[self.shape.tiled_prefix_len()..]
     }
 }
 
@@ -289,6 +357,16 @@ where
 {
     layout: TableLayout<'a, F, E>,
     trace: TraceData<F, E>,
+    /// The leading columns that are in no group's stack of the block path:
+    /// a closing level's instruction prefix, opened once on the closing
+    /// fork. 0 everywhere else, and then the group's stack holds every
+    /// column, as before.
+    outside: usize,
+    /// ⛔ A test's fault (F4's commit-differs case): the group's stack holds,
+    /// in place of this table's LAST column, the column before it, while the
+    /// argue reads the true one. The group's opening must refuse it.
+    #[cfg(test)]
+    commit_differs_last: bool,
 }
 
 impl<'a, F, E> CommittedTable<'a, F, E>
@@ -364,7 +442,13 @@ where
             layout.kinds().to_vec(),
             layout.shape().public_tables()?,
         )?;
-        Ok(Self { layout, trace })
+        Ok(Self {
+            layout,
+            trace,
+            outside: 0,
+            #[cfg(test)]
+            commit_differs_last: false,
+        })
     }
 
     /// [`Self::from_layout`] over columns held narrow from the start: `packed`
@@ -396,7 +480,13 @@ where
             layout.kinds().to_vec(),
             layout.shape().public_tables()?,
         )?;
-        Ok(Self { layout, trace })
+        Ok(Self {
+            layout,
+            trace,
+            outside: 0,
+            #[cfg(test)]
+            commit_differs_last: false,
+        })
     }
 
     /// [`Self::from_narrow`] over columns held as the records their rows come
@@ -425,7 +515,13 @@ where
             layout.kinds().to_vec(),
             layout.shape().public_tables()?,
         )?;
-        Ok(Self { layout, trace })
+        Ok(Self {
+            layout,
+            trace,
+            outside: 0,
+            #[cfg(test)]
+            commit_differs_last: false,
+        })
     }
 
     /// The structure alone — what the verifier holds.
@@ -460,6 +556,47 @@ where
         self.trace.num_columns()
     }
 
+    /// This table with its leading `count` columns left out of its group's
+    /// stack in the block path (a closing level's instruction prefix, which
+    /// the closing stack holds once). Refuses `count >= width`: a table must
+    /// keep a column in its group (the per-table path's rule for `settled`).
+    pub fn with_outside_prefix(mut self, count: usize) -> Result<Self, MlError> {
+        if count >= self.num_committed_columns() {
+            return Err(MlError::OutsidePrefix(
+                "a table's prefix is its whole width (count >= width)",
+            ));
+        }
+        self.outside = count;
+        Ok(self)
+    }
+
+    /// The leading columns in no group's stack ([`Self::with_outside_prefix`]).
+    pub fn outside(&self) -> usize {
+        self.outside
+    }
+
+    /// The columns this table's group stack holds: `outside()..width`.
+    pub fn stacked_columns(&self) -> usize {
+        self.num_committed_columns() - self.outside
+    }
+
+    /// The trace column the group's stack holds at this table's column
+    /// `index`: `index` itself, except under a test's commit-differs fault.
+    pub(crate) fn stacked_source(&self, index: usize) -> usize {
+        #[cfg(test)]
+        if self.commit_differs_last && index + 1 == self.num_committed_columns() && index > 0 {
+            return index - 1;
+        }
+        index
+    }
+
+    /// ⛔ A test's fault: see `commit_differs_last`.
+    #[cfg(test)]
+    pub(crate) fn with_commit_differs_last(mut self) -> Self {
+        self.commit_differs_last = true;
+        self
+    }
+
     /// Points the table's columns at a device copy of them (see
     /// [`TraceData::set_resident`]) — the block prover's per-group store.
     pub(crate) fn set_resident(
@@ -482,6 +619,9 @@ where
         Self {
             layout: self.layout.clone(),
             trace: self.trace.probe_view(host_columns),
+            outside: self.outside,
+            #[cfg(test)]
+            commit_differs_last: self.commit_differs_last,
         }
     }
 
@@ -741,7 +881,11 @@ pub fn stack_height(shapes: &[(usize, usize)], cap: StackVars) -> usize {
 /// `settled[k]` columns are left out: table `k`'s columns `settled[k]..width`,
 /// which sit at `firsts[k] + settled[k]..firsts[k] + width` in a store that
 /// keeps every table's columns contiguous.
-fn settled_column_map(widths: &[usize], firsts: &[usize], settled: &[usize]) -> Vec<usize> {
+pub(crate) fn settled_column_map(
+    widths: &[usize],
+    firsts: &[usize],
+    settled: &[usize],
+) -> Vec<usize> {
     widths
         .iter()
         .zip(firsts)
@@ -753,7 +897,7 @@ fn settled_column_map(widths: &[usize], firsts: &[usize], settled: &[usize]) -> 
 /// A group's claims with each table's leading `settled[k]` columns left out,
 /// gathered from the global per-column lists: the points and values the group's
 /// stack opens under policy B. `starts[k]` is table `k`'s first global column.
-fn unsettled_claims<E: IsField>(
+pub(crate) fn unsettled_claims<E: IsField>(
     widths: &[usize],
     starts: &[usize],
     settled: &[usize],
@@ -1012,8 +1156,22 @@ pub struct TableStatement<'a, F: IsFFTField + IsPrimeField, E: IsField> {
     /// every preprocessed column is either opened out of band or recomputed
     /// here, never neither.
     pub num_preprocessed: usize,
+    /// Preprocessed columns (ascending, each `< num_preprocessed`) the verifier
+    /// does NOT compare with its own copy: witness columns that sit in the
+    /// prefix (a recursion level's send counts under witness multiplicities),
+    /// settled by the argument alone. Empty: every preprocessed column is
+    /// compared (today's format).
+    pub free: &'a [usize],
     pub kinds: &'a [FactorKind],
     pub num_vars: usize,
+}
+
+impl<F: IsFFTField + IsPrimeField + IsSubFieldOf<E>, E: IsField + 'static>
+    TableStatement<'_, F, E>
+{
+    pub fn num_committed_columns(&self) -> usize {
+        self.slot_of.len() - self.shape.tiled_prefix_len()
+    }
 }
 
 /// Every field is a reference or a length, so copying is free — spelled out
@@ -1269,16 +1427,12 @@ where
 }
 
 /// Every table's argument, and the **one** opening that settles all of them.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub struct MultiProof<F: IsField, E: IsField> {
     /// One per stacked polynomial. The verifier absorbs these before any
     /// challenge is drawn, so a prover cannot choose a commitment after seeing
@@ -1684,7 +1838,7 @@ where
     let reduced = constraint_argument::verify_core(
         &proof.constraint,
         statement.kinds,
-        statement.slot_of.len(),
+        statement.num_committed_columns(),
         num_vars,
         &[zerocheck, bus.numerator, bus.denominator],
         &[
@@ -1772,8 +1926,24 @@ where
     }
     // Each unsettled column's claimed value, read through its slot; then
     // every one of them evaluated at once.
+    // ★ Free columns (witness columns in the prefix) are the argument's alone:
+    // neither claimed nor evaluated. A free list must be ascending and inside
+    // the prefix, or the table is refused.
+    let free = statement.free;
+    if free.windows(2).any(|w| w[0] >= w[1]) || free.last().is_some_and(|&c| c >= count) {
+        return Err(MlError::QueryCountMismatch {
+            expected: count,
+            got: free.last().map_or(0, |&c| c + 1),
+        });
+    }
+    let kept = |col: &usize| free.binary_search(col).is_err();
     let mut claims = Vec::new();
-    for col in (0..statement.preprocessed.len()).skip(settled_out_of_band) {
+    let mut kept_cols = Vec::new();
+    for col in (0..statement.preprocessed.len())
+        .skip(settled_out_of_band)
+        .filter(kept)
+    {
+        kept_cols.push(col);
         let factor = slot(statement.slot_of, col)?;
         // A preprocessed column is read unshifted by construction: `TableLayout`
         // registers every main column that way. Anything else means the two
@@ -1805,6 +1975,16 @@ where
         .preprocessed
         .get(settled_out_of_band..)
         .unwrap_or(&[]);
+    let kept_owned: Vec<Mle<F>>;
+    let unsettled: &[Mle<F>] = if free.is_empty() {
+        unsettled
+    } else {
+        kept_owned = kept_cols
+            .iter()
+            .map(|&c| statement.preprocessed[c].clone())
+            .collect();
+        &kept_owned
+    };
     // One claim a column, or nothing is compared past the shorter side.
     if claims.len() != unsettled.len() {
         return Err(MlError::PreprocessedClaimCount {
@@ -1825,7 +2005,7 @@ where
         .position(|(value, claimed)| value != *claimed)
     {
         return Err(MlError::PreprocessedMismatch {
-            column: settled_out_of_band + k,
+            column: kept_cols[k],
         });
     }
     Ok(())
@@ -1870,7 +2050,7 @@ fn prepared_runs(at: &[PreparedColumn]) -> Result<Vec<(usize, usize)>, MlError> 
 /// bound on a type alias is not enforced, and `FieldElement`'s own is checked
 /// at every use. That is the form `sumcheck::RoundGroup` and
 /// `batch::ResidentProof` already take in this workspace.
-type PreparedClaims<E> = (Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>);
+pub(crate) type PreparedClaims<E> = (Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>);
 
 /// The points and claimed values a prepared opening is settled against, gathered
 /// in stack order.
@@ -2139,7 +2319,7 @@ where
         settled_counts.push(settled);
         let (output, reduced) = verify(table, *statement, &z, &alpha, &beta, transcript, settled)?;
         balance += contribution(&output).ok_or(MlError::BusImbalance)?;
-        for _ in 0..statement.slot_of.len() {
+        for _ in 0..statement.num_committed_columns() {
             points.push(reduced.point.clone());
         }
         values.extend(reduced.column_values);
@@ -2436,7 +2616,7 @@ where
     {
         let width: usize = statements[statement_at..statement_at + size]
             .iter()
-            .map(|s| s.slot_of.len())
+            .map(TableStatement::num_committed_columns)
             .sum();
         // One root a round-0 tree: a polynomial's, or a joint run's.
         let trees = stacked_eval::round0_trees(layout.num_polys(), config).len();
@@ -2451,7 +2631,7 @@ where
             // prefix the prepared opening settles, and these are its claims.
             let widths: Vec<usize> = statements[statement_at..statement_at + size]
                 .iter()
-                .map(|s| s.slot_of.len())
+                .map(TableStatement::num_committed_columns)
                 .collect();
             let (at_points, at_values) = unsettled_claims(
                 &widths,
@@ -2545,7 +2725,7 @@ mod tests {
     /// The block's sponge: the transcript `whir_hash`'s trees are proved under.
     type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
         E,
-        crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
+        multilinear::whir_hash::WhirTranscriptHash,
     >;
 
     /// ★ The verifier evaluates a table's preprocessed columns on the host:

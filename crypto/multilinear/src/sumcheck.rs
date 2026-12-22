@@ -109,9 +109,7 @@ where
 {
     let half = 1usize << (poly.num_vars() - 1);
     let first = usize::from(!with_zero);
-    let steps: Vec<FieldElement<F>> = (first..=degree)
-        .map(|t| FieldElement::<F>::from(t as u64))
-        .collect();
+    let nodes = degree + 1 - first;
 
     // A slice of the cube, summed independently. The rounds are the whole cost
     // of the prover, and every index is independent, so this is where the cores
@@ -121,7 +119,7 @@ where
         // Buffers for the whole slice. Collecting a fresh `Vec` per cube index
         // would be one heap allocation per index, which on a real trace is
         // millions of them per round and dwarfs the arithmetic.
-        let mut totals = vec![FieldElement::<F>::zero(); steps.len()];
+        let mut totals = vec![FieldElement::<F>::zero(); nodes];
         let mut lo = vec![FieldElement::<F>::zero(); width];
         let mut hi = vec![FieldElement::<F>::zero(); width];
         let mut delta = vec![FieldElement::<F>::zero(); width];
@@ -135,16 +133,14 @@ where
                 hi[k] = p.evals()[j + half].clone();
                 delta[k] = &hi[k] - &lo[k];
             }
-            for (total, t) in totals.iter_mut().zip(&steps) {
-                // `t = 0` and `t = 1` are the halves as they are, so they skip
-                // the multiplication entirely.
-                if t == &FieldElement::<F>::zero() {
-                    values.clone_from(&lo);
-                } else if t == &FieldElement::<F>::one() {
-                    values.clone_from(&hi);
-                } else {
-                    for (v, (l, d)) in values.iter_mut().zip(lo.iter().zip(&delta)) {
-                        *v = l + t * d;
+            // The nodes are consecutive integers, so each node's values are
+            // the previous node's plus `hi − lo`: additions only, the same
+            // field values as `lo + t·(hi − lo)`.
+            values.clone_from(if first == 0 { &lo } else { &hi });
+            for (s, total) in totals.iter_mut().enumerate() {
+                if s > 0 {
+                    for (v, d) in values.iter_mut().zip(&delta) {
+                        *v = &*v + d;
                     }
                 }
                 *total += poly.combine_in(&values, &mut scratch);
@@ -170,7 +166,7 @@ where
             .into_par_iter()
             .step_by(chunk)
             .map(|start| slice(start..(start + chunk).min(half)))
-            .reduce(|| vec![FieldElement::<F>::zero(); steps.len()], add)
+            .reduce(|| vec![FieldElement::<F>::zero(); nodes], add)
     }
     #[cfg(not(feature = "parallel"))]
     {

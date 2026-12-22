@@ -207,6 +207,39 @@ pub(crate) fn genesis_stack_plan_with_count(
     num_vars: usize,
     genesis_pages: usize,
 ) -> GenesisStackPlan {
+    let pages: Vec<GenesisPage> = configs
+        .iter()
+        .map(|config| GenesisPage {
+            page_base: config.page_base,
+            is_private_input: config.is_private_input,
+            nonzero: if config.is_private_input {
+                0
+            } else {
+                nonzero_entries(config)
+            },
+        })
+        .collect();
+    genesis_stack_plan_of_pages(&pages, num_vars, genesis_pages)
+}
+
+/// What the genesis routing reads of a page: its base, whether it is private, and (when not
+/// private) its count of nonzero genesis bytes ([`nonzero_entries`]). Route 2's AIR-free frame
+/// gives the count from its key's ELF frame (computed at key build from the ELF's bytes), never by
+/// scanning the page per proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GenesisPage {
+    pub page_base: u64,
+    pub is_private_input: bool,
+    pub nonzero: usize,
+}
+
+/// [`genesis_stack_plan_with_count`] over the pages as the routing reads them: ONE implementation
+/// for the frame (its page configs) and route 2's AIR-free frame (its key's page counts).
+pub(crate) fn genesis_stack_plan_of_pages(
+    configs: &[GenesisPage],
+    num_vars: usize,
+    genesis_pages: usize,
+) -> GenesisStackPlan {
     // Both passes charge at the height implied by the public genesis count, before any page is
     // selected.
     let n_fixed = fixed_stack_vars(num_vars, genesis_pages);
@@ -218,7 +251,7 @@ pub(crate) fn genesis_stack_plan_with_count(
         // ⛔ The private filter comes FIRST and is not the threshold's business;
         // see the section header for what a threshold reading those bytes does.
         let has_init = !config.is_private_input;
-        let nonzero = if has_init { nonzero_entries(config) } else { 0 };
+        let nonzero = if has_init { config.nonzero } else { 0 };
         let candidate = has_init && is_candidate(num_vars, n_fixed, nonzero);
         if candidate {
             savings += page_savings(num_vars, n_fixed, nonzero);
