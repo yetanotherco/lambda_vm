@@ -220,8 +220,7 @@ fn known_last(stop: LevelStop, index: usize) -> bool {
 }
 
 /// ★ A level chain's KIND (design `D-ROUTE2-CLOSING-fable` D-b): what binds each level and which
-/// keyed cuts it takes. A verifier constant of the chain: level 1's from the plan (and, for the
-/// fixed chain, the key), each later level's from its child's artifacts ([`Self::after`]); never
+/// keyed cuts it takes. A verifier constant of the chain: level 1's from the plan, each later level's from its child's artifacts ([`Self::after`]); never
 /// read from the environment or a proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChainKind {
@@ -287,8 +286,8 @@ pub(crate) fn level1_kind(plan: &WhirBlockPlan) -> ChainKind {
 
 /// The levers level `index` proves under, the last when `is_last`, in a chain of kind `kind`
 /// ([`ChainKind`]): its binding ([`levers_bound_uncut`]) and its keyed cuts, [`level_cuts`] for
-/// today's chain and the fixed chain alike (D-b: cost only; the identity folds the shape), none
-/// for the unbound chain.
+/// today's chain and the tier chain (`TierClosing`) alike (D-b: cost only; the identity folds the
+/// shape), none for the unbound chain.
 pub(crate) fn levers_bound(
     last: LastLevel,
     kind: impl Into<ChainKind>,
@@ -340,8 +339,8 @@ pub(crate) const fn level1_witness_mult_on() -> bool {
 /// The witness-multiplicity lever of level `index` of a chain of `kind` bound per `prep`: on for
 /// EVERY level of a statement-bound chain whose columns the verifier evaluates (`Evaluated`,
 /// `Digested`, `EvaluatedBound`: level 1, every upper level, the join and the last level; `index`
-/// and `is_last` do not enter), in a build where [`level1_witness_mult_on`]; off for the fixed
-/// chain, the unbound chain and a prepared-stack binding.
+/// and `is_last` do not enter), in a build where [`level1_witness_mult_on`]; off for the
+/// unbound chain and a prepared-stack binding.
 fn level1_witness_mult(kind: ChainKind, index: usize, is_last: bool, prep: WlfmPrep) -> bool {
     // PoC (review B2): every level of today's chain, the last included.
     let _ = (index, is_last);
@@ -381,8 +380,7 @@ pub(crate) fn chain_lean_tail(kind: ChainKind, index: usize) -> Option<u32> {
 
 /// [`levers_bound`] before its keyed cuts.
 fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLevers {
-    // Compression 3's own query grind is design W's ([`super::last_level::W_LAST_GRIND`]): the
-    // fixed chain of the same profile keeps the format's.
+    // Compression 3's own query grind is design W's ([`super::last_level::W_LAST_GRIND`]).
     match kind {
         // Design B change U: one closing stack a level, the last host-verified on its roots.
         ChainKind::TierClosing if !is_last => WlfmLevers {
@@ -410,60 +408,6 @@ fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLe
             }
         }
     }
-}
-
-/// PoC only (G2, never merged): `ZF_POC_PLAN=1`: the chain's level plans
-/// derived from level 1's build, each next level's program emitted over the
-/// one below's shape and built with its stacks committed on the host, no
-/// proof: per level its binding, rows, groups, polynomials per group and
-/// whether it takes the wrap.
-fn poc_plan_chain(
-    plan: &WhirBlockPlan,
-    level1: &WlfmBuild,
-    stop: LevelStop,
-    last: LastLevel,
-    greedy_lean_tail: bool,
-) -> Result<(), String> {
-    let print = |index: usize, a: &WlfmArtifacts| -> Result<(), String> {
-        let rows: u64 = a.table_num_vars.iter().map(|&v| 1u64 << v).sum();
-        let shapes = a.stacked_shapes(&a.airs())?;
-        let layouts = crate::multilinear_prove::stacks(&shapes, &a.sizes, &a.config)
-            .map_err(|e| format!("{e:?}"))?
-            .0;
-        let polys: Vec<usize> = layouts.iter().map(|l| l.num_polys()).collect();
-        let stack_polys: Vec<usize> = a.stacks.iter().map(|s| s.layout.num_polys()).collect();
-        let (wrap2, wrap4) = (
-            fits_wrap(a, last.rate, 2).unwrap_or(false),
-            fits_wrap(a, last.rate, 4).unwrap_or(false),
-        );
-        println!(
-            "G2 PLAN level {index}: prep {:?} rows {rows} tables {} groups {} polys {polys:?} prepared stacks {stack_polys:?} fits_wrap(2) {wrap2} fits_wrap(4) {wrap4}",
-            a.prep,
-            a.table_num_vars.len(),
-            a.sizes.len(),
-        );
-        Ok(())
-    };
-    print(1, &level1.artifacts)?;
-    let mut child = child_of_build(plan, level1, 1);
-    for index in 2..=MAX_LEVELS {
-        let (program, _) = next_program(&child, index, greedy_lean_tail)?;
-        let rounds = child.artifacts.rounds;
-        let bound = ChainKind::after(&child.artifacts);
-        let _canon =
-            super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
-        let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
-            prepare_level_as(&program, rate, levers, rounds)
-        })?;
-        let build = pre.commit(StackPlace::Host)?;
-        print(index, &build.artifacts)?;
-        if !level_more(stop, index, &build) {
-            println!("G2 PLAN levels {index}");
-            return Ok(());
-        }
-        child = child_of_build(plan, &build, index);
-    }
-    Err(format!("G2 PLAN: no last level in {MAX_LEVELS}"))
 }
 
 /// The first level that may take the wrap: level 2 (level 1 is the block's leaf).
@@ -1163,6 +1107,7 @@ static LANES_FOR_TEST: std::sync::Mutex<Option<stark::multilinear_block::PhaseAL
 /// Tests only: every level's phase-A lanes for the process, whatever the
 /// knob says (`None` restores the knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_commits_by_card_for_test(lanes: Option<stark::multilinear_block::PhaseALanes>) {
     *LANES_FOR_TEST.lock().unwrap_or_else(|e| e.into_inner()) = lanes;
 }
@@ -1177,6 +1122,7 @@ thread_local! {
 /// Tests only: the phase-A lanes of every level proved on this thread
 /// (`None` restores the process's).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_commits_by_card_on_thread_for_test(
     lanes: Option<stark::multilinear_block::PhaseALanes>,
 ) {
@@ -1410,6 +1356,7 @@ std::thread_local! {
 /// Tests only: [`fill_parts`] forced on this thread (`None` restores the
 /// default). The driver reads it on its own thread.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_fill_parts_for_test(on: Option<bool>) {
     FILL_PARTS_FOR_TEST.with(|c| c.set(on));
 }
@@ -1434,6 +1381,7 @@ std::thread_local! {
 /// Tests only: [`commit_next_early`] forced on this thread (`None` restores
 /// the default). The driver reads it on its own thread.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_commit_next_early_for_test(on: Option<bool>) {
     COMMIT_NEXT_EARLY_FOR_TEST.with(|c| c.set(on));
 }
@@ -1506,6 +1454,7 @@ std::thread_local! {
 /// Tests only: [`waves_in_order`] forced on this thread (`None` restores the
 /// default). The driver reads it on its own thread.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_waves_in_order_for_test(on: Option<bool>) {
     WAVES_IN_ORDER_FOR_TEST.with(|c| c.set(on));
 }
@@ -1709,6 +1658,7 @@ static VALIDATE_AT_ONCE_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomi
 /// Tests only: [`validate_at_once`] forced for the process (`None` restores
 /// the knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_validate_at_once_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -1746,6 +1696,7 @@ static VALIDATE_AFTER_FILL_FOR_TEST: std::sync::atomic::AtomicU8 =
 /// Tests only: [`validate_after_fill`] forced for the process (`None`
 /// restores the knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_validate_after_fill_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -2026,6 +1977,7 @@ static PACKS_BESIDE_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::A
 /// the knob): a level's prepare runs on threads of the driver's own. A test
 /// that sets it runs alone.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_packs_beside_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -2119,7 +2071,7 @@ fn level_more(stop: LevelStop, count: usize, last: &WlfmBuild) -> bool {
     match stop {
         LevelStop::Levels(n) => count < n.clamp(1, MAX_LEVELS),
         LevelStop::Groups(g) => count < MAX_LEVELS && last.artifacts.sizes.len() > g,
-        // Today's chain goes on past a digested level, the fixed chain past a closing one
+        // Today's chain goes on past a digested level, the tier chain (`TierClosing`) past a closing one
         // ([`ChainKind`]); the unbound chain's stacked levels never take the wrap.
         LevelStop::Wrap { .. } => {
             matches!(last.artifacts.prep, WlfmPrep::Digested | WlfmPrep::Closing)
@@ -2182,6 +2134,7 @@ std::thread_local! {
 /// Tests only: [`next_beside`] forced on this thread (`None` restores the
 /// default). The driver reads it on its own thread.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_next_beside_for_test(on: Option<bool>) {
     NEXT_BESIDE_FOR_TEST.with(|c| c.set(on));
 }
@@ -2355,8 +2308,8 @@ pub const CARD_BUDGET_ENV: &str = "LAMBDA_VM_LEVELS_CARD_BUDGET_PCT";
 pub const LEVELS_CARD_BUDGET_DEFAULT_PCT: u64 = 85;
 
 /// The last level's share of the card while it proves, when the levels' share is the default
-/// (PoC, lane 121): 90 % under the 160-bit suite (`blake2b-320`), none elsewhere. The 160 fixed
-/// chain's last level argues every table in one c5 2^30-cells bin, whose GKR trees needed about
+/// (PoC, lane 121): 90 % under the 160-bit suite (`blake2b-320`), none elsewhere. Measured on the
+/// removed 160 fixed chain: its last level argues every table in one c5 2^30-cells bin, whose GKR trees needed about
 /// 0.6 GB more than 85 % gave them, and one was built on the host (+0.7 s a proof). At 88 % the
 /// fixed chain's Evaluated last level still built its last one or two small trees (25 MB promises,
 /// 11-17 MB left in the ledger) on the host, about 0.05 s each; at 90 % none, the pool's peak
@@ -2669,6 +2622,7 @@ static FREE_BESIDE_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::At
 /// Tests only: [`free_beside`] forced for the process (`None` restores the
 /// knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_free_beside_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -2872,6 +2826,7 @@ thread_local! {
 /// Tests only: [`settle_late`] forced on this thread (`None` restores the
 /// knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_settle_late_for_test(on: Option<bool>) {
     SETTLE_LATE_FOR_TEST.with(|c| c.set(on));
 }
@@ -7746,8 +7701,7 @@ pub(crate) fn prove_levels_with_base<T>(
 /// it proves.
 pub(crate) struct BaseSinks<'a> {
     /// The final statement and the prover's prepared roots, ONCE, as soon as both are final:
-    /// level 1's plan (the fixed route's decision among it, [`fixed_level_plan`]), program and
-    /// build start here.
+    /// level 1's plan, program and build start here.
     pub(crate) observe: crate::block_whir::StatementObserver<'a>,
     /// The base's predicted statement (one machine's early statement), when the driver asks for
     /// it (`None` otherwise); a base that has none never calls it.
@@ -7965,10 +7919,6 @@ fn prove_levels_from_level1(
             &levels[0].build.artifacts,
         ))
         .map_err(|e| format!("level 1 (design B change U): {e}"))?;
-    }
-    if std::env::var("ZF_POC_PLAN").is_ok_and(|v| v == "1") {
-        poc_plan_chain(plan, &levels[0].build, stop, last, greedy_lean_tail)?;
-        return Err("ZF_POC_PLAN: plan only, nothing proved".into());
     }
 
     // Level 1: fill and prove; then each level over the one below, its

@@ -22,7 +22,6 @@
     clippy::type_complexity,
     reason = "route-2 PoC: tuple shapes kept as written"
 )]
-#![cfg_attr(not(test), allow(unused_imports))]
 
 use super::builder::{Bit, Ext, Felt, LfmBuilder};
 use super::l1_counts::mux_squeezed_state;
@@ -34,7 +33,6 @@ use crate::tables::types::FE;
 /// MEASURED one value a kind over the 51 v0.3.1 statements
 /// (`l1_routing::tests::route2_b5_kind_degrees_of_fresh_statements`); a verifier constant,
 /// and admission refuses a table whose degree differs ([`check_kind_degrees`]).
-#[cfg(test)]
 pub(crate) fn kind_degree(kind: &str) -> Option<usize> {
     Some(match kind {
         "ARITH256_WIDE" | "BLAKE2B" => 3,
@@ -51,57 +49,17 @@ pub(crate) fn kind_degree(kind: &str) -> Option<usize> {
     })
 }
 
-/// A record kind's capacity: the tallest log height its typed phase-C body is compiled at (the
-/// slot's `shape.num_vars`). It covers the production chunk limits and the reachable heights
-/// of unchunked tables under their class's stack envelope.
-pub(crate) fn kind_capacity(kind: &str) -> Option<usize> {
-    use crate::block_whir::slot_plan::{CAP, GROUP_CELLS};
-    use crate::call_tables::{ARITHMETIC_ROWS_PER_TABLE, BN254_CALL_MAX_VARS, FIELD_CALL_MAX_VARS};
-    use crate::tables::{decode, ecrec_w, sha256};
-
-    // Use the block producer's cuts. DECODE and ECREC_W are unchunked,
-    // so bound their typed bodies by the cells their class can open.
-    Some(match kind {
-        "HALT" => 0,
-        "KECCAK_RC" => 5,
-        "REGISTER" | "SHA256_K" => 6,
-        "ARITH256" | "ARITH256_DIV" | "ARITH256_WIDE" => ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize,
-        "BLAKE2B" => crate::tables::blake2b::CALL_CUT_LOG2,
-        "BLAKE2B_ROUND" => crate::tables::blake2b::ROUND_CUT_LOG2,
-        "BN254" => BN254_CALL_MAX_VARS,
-        "DECODE" => ((1usize << CAP) / decode::cols::NUM_COLUMNS).ilog2() as usize,
-        "ECREC_W" => (GROUP_CELLS / ecrec_w::cols::NUM_COLUMNS as u128).ilog2() as usize,
-        "FP254" => FIELD_CALL_MAX_VARS,
-        "SHA256" => sha256::CUT_LOG2,
-        "JUMPDEST_STEP" => 14,
-        "KECCAK_RND" | "LOCAL_BYTES" => 16,
-        "ECDAS" | "ECDAS_BN254" | "JUMPDEST" | "KECCAK_W" | "SHA256_ROUND" | "SHA256_SCHEDULE" => {
-            17
-        }
-        "FP2_254" | "FP2_381" | "FP381" => 18,
-        "BSWAP64" | "PAGE_P" | "PAGE_Z" => 19,
-        "BITWISE" | "COPY_W" => 20,
-        "BRANCH" | "BYTEWISE" | "CPU32" | "DVRM" | "LT" | "MEM_STORE2W" | "MEM_STOREW" => {
-            crate::block_whir::BLOCK_MAX_ROWS.ilog2() as usize
-        }
-        "CPU" | "EQ" | "MEMW_R" | "MEMW_W" | "MEM_LOAD2W" | "MEM_LOAD8" | "MEM_LOADW"
-        | "MEM_STORE8" | "MUL" | "SHIFT" => 21,
-        "PAGE_W" => 15,
-        _ => return None,
-    })
-}
+pub(crate) use super::l1_kind_records::kind_capacity;
 
 /// A record kind's lowest admitted height in phase C (the one-hot's floor): 0 for HALT, the only
 /// kind with a one-row table (the lead's ruling 12-12: its presence comes from B1's presence
 /// cell, never the unary cells), 1 for every other kind (floor = presence).
-#[cfg(test)]
 pub(crate) fn kind_lo(kind: &str) -> usize {
     usize::from(kind != "HALT")
 }
 
 /// Admission (host): every table of the frame has its kind's degree ([`kind_degree`]) and reads
 /// no shifted row ([`check_table_kind`]); a named refusal otherwise.
-#[cfg(test)]
 pub(crate) fn check_kind_degrees(frame: &crate::block_whir::BlockFrame) -> Result<(), String> {
     use stark::multilinear_table::ArgueShape;
     let refs = frame.airs.air_refs();
@@ -122,7 +80,6 @@ pub(crate) fn check_kind_degrees(frame: &crate::block_whir::BlockFrame) -> Resul
 /// (`l1_routing::tests::route2_b5_kind_degrees_of_fresh_statements`); `ArgueShape::shifted`
 /// is a property of the kind's constraints, not of its height. A shifted kind is a completeness
 /// refusal, never a soundness one.
-#[cfg(test)]
 pub(crate) fn check_table_kind(
     name: &str,
     shape: &stark::multilinear_table::ArgueShape,
@@ -141,7 +98,6 @@ pub(crate) fn check_table_kind(
 /// The no-shift rule alone (review R-ROUTE2-8C): a table none of whose committed factors reads a
 /// shifted row, so its column claims are its factor values (the fixed entry's direct projection)
 /// and the carried opening's entry is phase C's factor occurrence followed by the columns.
-#[cfg(test)]
 pub(crate) fn no_shift(
     name: &str,
     shape: &stark::multilinear_table::ArgueShape,
@@ -160,8 +116,7 @@ pub(crate) fn no_shift(
 /// property of the AIR's constraint program, and one (name, width) can denote several programs
 /// (CPU's AIR carries its timestamp base, REGISTER's its final PC timestamp; review
 /// R-ROUTE2-8C-R2 (b)), so no table is skipped by key. One of route 2's statement rules
-/// (`slot_plan::r2_statement_checks`), run by governance (`whir_block::r2_leaf_governs`, D14).
-#[cfg(test)]
+/// (`slot_plan::r2_statement_checks`), run by governance (`whir_block::r2_governs_in`, D14).
 pub(crate) fn check_no_shift(frame: &crate::block_whir::BlockFrame) -> Result<(), String> {
     let refs = frame.airs.air_refs();
     for &air in &frame.order {
@@ -183,7 +138,6 @@ pub(crate) fn check_no_shift(frame: &crate::block_whir::BlockFrame) -> Result<()
 /// unshifted main columns), so this is the same predicate (checked equal on every release AIR
 /// variant and on a shifted one), at about 0.5 ms a statement against 10.7 ms through the
 /// layouts (MEASURED, laptop, 51 statements).
-#[cfg(test)]
 pub(crate) fn reads_shifted_row(
     air: &dyn stark::traits::AIR<
         Field = crate::tables::types::GoldilocksField,
@@ -203,7 +157,6 @@ pub(crate) fn reads_shifted_row(
 /// degrees (program constants of the tuple): `[D ≥ d] = OR` of the presence of the slots whose
 /// kind's degree is at least `d`, and `[D = d] = [D ≥ d] − [D ≥ next]`. Refuses (at build) a kind
 /// whose degree is outside `reachable`.
-#[cfg(test)]
 pub(crate) fn emit_group_degree(
     b: &mut LfmBuilder,
     slots: &[super::l1_descriptor::SlotCells],
@@ -252,7 +205,6 @@ pub(crate) fn emit_group_degree(
 
 /// A test-only deviation (see `l1_sponge::Mutation`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum RoundsMutation {
     Honest,
     /// A dead round slot's transcript state is kept (not muxed back).
@@ -265,7 +217,6 @@ pub(crate) enum RoundsMutation {
 /// boolean, summing to one; returns `D` as a cell. NOT YET BOUND: the caller must tie the bits to
 /// the admitted statement (natively `degree_max` over the group's tables, a function of which
 /// kinds are present: derivable from B1's presence cells and a per-kind degree constant).
-#[cfg(test)]
 pub(crate) fn emit_degree_onehot(b: &mut LfmBuilder, bits: &[Felt], reachable: &[usize]) -> Felt {
     assert_eq!(bits.len(), reachable.len(), "one bit a reachable degree");
     let one = b.felt_const(FE::one());
@@ -288,7 +239,6 @@ pub(crate) fn emit_degree_onehot(b: &mut LfmBuilder, bits: &[Felt], reachable: &
 /// `rounds[k]` slot `k`'s `D_cap = max(reachable)` values. The transcript is post-squeeze on
 /// entry (after `λ`) and stays so. Returns the `K` challenges (the first `num_vars_max` are the
 /// point) and the residual claim.
-#[cfg(test)]
 pub(crate) fn emit_counted_rounds(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -362,7 +312,6 @@ pub(crate) fn emit_counted_rounds(
 
 /// A test-only deviation of [`emit_claimed_sum`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum ClaimedMutation {
     Honest,
     /// An absent member's claim enters the sum (its `p = 0, q = 1` give `λ²` a slot).
@@ -377,7 +326,6 @@ pub(crate) enum ClaimedMutation {
 /// present ones a prefix (each `present` a boolean cell the caller binds), so table `t`'s weight is
 /// the fixed power `λ^{s·t}`; an absent member is multiplied by zero. `local` holds each member's
 /// local pair where the group argues local lookups.
-#[cfg(test)]
 pub(crate) fn emit_claimed_sum(
     b: &mut LfmBuilder,
     lambda: Ext,
@@ -433,7 +381,6 @@ pub(crate) fn emit_claimed_sum(
 ///   [`emit_claim_split`]), and the bus statements
 ///   read the claim's interaction coordinates alone (`interaction`).
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
 pub(crate) fn emit_term_at_height(
     b: &mut LfmBuilder,
     shape: &super::whir_table::TableShape<'_>,
@@ -467,7 +414,6 @@ pub(crate) fn emit_term_at_height(
 
 /// A test-only deviation of [`emit_term_at_height`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum TermMutation {
     Honest,
     /// The one-hot reads one height up (`[n > h] − [n > h + 1]`): the selectors of height `h`
@@ -484,7 +430,6 @@ pub(crate) enum TermMutation {
 /// otherwise, [`emit_slot_term`]: an absent slot's unary cells are all zero, B1); at `lo = 0` the
 /// presence `floor` is the one-hot's top and nothing is asserted.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
 pub(crate) fn emit_term_at_height_with(
     b: &mut LfmBuilder,
     shape: &super::whir_table::TableShape<'_>,
@@ -523,7 +468,6 @@ pub(crate) fn emit_term_at_height_with(
 }
 
 /// A bus interaction's shape (the challenges factored out).
-#[cfg(test)]
 pub(crate) type BusShape =
     stark::multilinear_logup::InteractionShape<crate::tables::types::GoldilocksExtension>;
 
@@ -532,7 +476,6 @@ pub(crate) type BusShape =
 /// and the `α` powers of the class (route 2, item 1 (b): a group that argues local lookups gives a
 /// table a global pair, a local pair, or both).
 #[derive(Clone, Copy)]
-#[cfg(test)]
 pub(crate) struct TermPair<'a> {
     pub interaction: &'a [Ext],
     pub claim_row: &'a [Ext],
@@ -548,7 +491,6 @@ pub(crate) struct TermPair<'a> {
 /// natively `emit_table_term`'s `TablePairWires`): each present pair's row `eq` is counted by the
 /// unary cells and enters as the pair's weight slot, as the native leg's.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
 pub(crate) fn emit_term_at_height_pairs(
     b: &mut LfmBuilder,
     shape: &super::whir_table::TableShape<'_>,
@@ -666,7 +608,6 @@ pub(crate) fn emit_term_at_height_pairs(
 
 /// A test-only deviation of [`emit_claim_split`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum SplitMutation {
     Honest,
     /// The combine coordinates' count ignored (`ℓ` read as zero: the reads start at `L_cap`).
@@ -690,7 +631,6 @@ pub(crate) enum SplitMutation {
 /// index (zero sentinels past the end). The row coordinates are returned at `unary.len()`
 /// entries; entries `i ≥ n` are whatever follows the point (unread: [`emit_term_at_height`]'s
 /// row `eq` takes `1` at an inactive coordinate, so no mask is paid here).
-#[cfg(test)]
 pub(crate) fn emit_claim_split(
     b: &mut LfmBuilder,
     claim: &super::l1_routing::MemberClaim,
@@ -741,7 +681,6 @@ pub(crate) fn emit_claim_split(
 
 /// A test-only deviation of [`emit_rebuilt_sum`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum RebuiltMutation {
     Honest,
     /// An absent member's term enters the sum.
@@ -768,7 +707,6 @@ pub(crate) enum RebuiltMutation {
 ///   where the group has a live round past the member's variables, else one (the difference is
 ///   boolean by the precondition). A dead slot's challenge never enters.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
 pub(crate) fn emit_rebuilt_sum(
     b: &mut LfmBuilder,
     lambda: Ext,
@@ -825,7 +763,6 @@ pub(crate) fn emit_rebuilt_sum(
 
 /// A test-only deviation of [`emit_rebuilt_sum_member_rank`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum RankMutation {
     Honest,
     /// Step `i` weighs slot `i`'s term (the slot position as the rank, [`emit_rebuilt_sum`]'s
@@ -844,7 +781,6 @@ pub(crate) enum RankMutation {
 /// the live step `i` weighs its member's term by `stride^i`. One lookup table over the slot terms,
 /// read at `walk[i]` on every step; a dead step's read is multiplied by zero. Returns
 /// `Σ_i live_i · stride^i · T[walk[i]]`, stride `λ^5` local and `λ^3` global.
-#[cfg(test)]
 pub(crate) fn emit_rebuilt_sum_member_rank(
     b: &mut LfmBuilder,
     lambda: Ext,
@@ -865,7 +801,6 @@ pub(crate) fn emit_rebuilt_sum_member_rank(
 
 /// [`emit_rebuilt_sum_member_rank`] at a given `stride` ([`emit_group_stride`] in a group that
 /// runs the local form, D12.3b part 2).
-#[cfg(test)]
 pub(crate) fn emit_rebuilt_sum_member_rank_at(
     b: &mut LfmBuilder,
     stride: Ext,
@@ -899,7 +834,6 @@ pub(crate) fn emit_rebuilt_sum_member_rank_at(
 /// and its descriptor cells: B1's presence and height (`height[j] = [n > j]` over the group's `K`
 /// round slots), v4's first ordinal, and the member's claim split ([`emit_claim_split`]:
 /// `interaction`, `claim_row` at the capacity's cells).
-#[cfg(test)]
 pub(crate) struct PhaseCSlot<'a, 'b> {
     pub shape: &'a super::whir_table::TableShape<'b>,
     pub lo: usize,
@@ -919,7 +853,6 @@ pub(crate) struct PhaseCSlot<'a, 'b> {
 
 /// A test-only deviation of [`emit_slot_term`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum SlotTermMutation {
     Honest,
     /// The height cell past the kind's capacity not asserted zero.
@@ -936,7 +869,6 @@ pub(crate) enum SlotTermMutation {
 /// the term reads the first `cap` cells and the padding all `K`, so a taller slot would be
 /// evaluated at the capacity and padded at its own height.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
 pub(crate) fn emit_slot_term(
     b: &mut LfmBuilder,
     slot: &PhaseCSlot<'_, '_>,
@@ -1009,7 +941,6 @@ pub(crate) fn emit_slot_term(
 /// their members' native indices ([`emit_rebuilt_sum_member_rank`] over the partition walk's own
 /// cells) and asserts the sum equal to the counted rounds' residual.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
 pub(crate) fn emit_slot_terms_from_stream(
     b: &mut LfmBuilder,
     stream: &super::l1_open::StreamTable,
@@ -1054,7 +985,6 @@ pub(crate) fn emit_slot_terms_from_stream(
 /// ([`emit_rebuilt_sum_member_rank`]), the walk also tiling the stream ([`super::l1_open::
 /// emit_member_partition`]: its count is the carried absorb's). Per block the ordinals, the walk
 /// and the heights are plan constants (item 3 makes them descriptor cells).
-#[cfg(test)]
 pub(crate) struct TypedPhaseC<'a, 'b> {
     /// Per position of the group's SLOT LIST (record order; piece A.2a: every slot of its class
     /// range under the tuple slot iteration, its present slots otherwise): its kind at the kind's
@@ -1108,13 +1038,11 @@ pub(crate) struct TypedPhaseC<'a, 'b> {
 /// D10: a slot's instance terms, each `(θ, δ)`: the cell and, per interaction of the canonical
 /// shape, the elements that move with it at slope one. The fingerprint extra is the sum over the
 /// terms of `θ·Σ_p δ_p·α^{p+1}`.
-#[cfg(test)]
 pub(crate) type D10Terms = Vec<(Felt, Vec<Vec<bool>>)>;
 
 /// A test-only deviation of [`emit_cpu_ts_bases`] or [`emit_cpu_extras`] (review R-ROUTE2-D10's
 /// mutants, section D); `Honest` outside tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum D10Mutant {
     Honest,
     /// `θ` summed over the CPU records in reversed record order.
@@ -1131,25 +1059,19 @@ pub(crate) enum D10Mutant {
     AlphaP,
 }
 
-#[cfg(test)]
 std::thread_local! {
     pub(crate) static D10_MUTANT: std::cell::Cell<D10Mutant> =
         const { std::cell::Cell::new(D10Mutant::Honest) };
 }
 
-#[cfg(test)]
 fn d10_mutant() -> D10Mutant {
-    #[cfg(test)]
-    return D10_MUTANT.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    D10Mutant::Honest
+    D10_MUTANT.with(std::cell::Cell::get)
 }
 
 /// D10 (CPU): every CPU slot's `ts_base` cell from B1's cells, in record order (the native
 /// timestamp order: the canonical (group, record) order, census 51/51, and an admission rule,
 /// `slot_plan::check_cpu_record_order`): `θ_r = 4·Σ_{CPU r' < r} presence_{r'}·2^{h_{r'}}`,
 /// `2^h = Π_k (1 + u_k)` over the slot's unary height cells. `None` for a slot of another kind.
-#[cfg(test)]
 pub(crate) fn emit_cpu_ts_bases(
     b: &mut LfmBuilder,
     classes: &str,
@@ -1220,7 +1142,6 @@ pub(crate) fn emit_cpu_ts_bases(
 /// constants: `base_lo = 4096·low20`, `base_hi = mid11 + sign·0xFFFFF800` (bits 0..10 mid11, bit
 /// 11 and 12..31 the sign). An absent slot's aux is zero (B1's "absent states nothing"): every
 /// bit is zero, both halves zero, every assert holds.
-#[cfg(test)]
 pub(crate) fn emit_page_base_halves(b: &mut LfmBuilder, aux: Felt) -> (Felt, Felt) {
     use super::edsl::bits_to_felt;
     let bits = b.bit_dec(aux, 32);
@@ -1240,7 +1161,6 @@ pub(crate) fn emit_page_base_halves(b: &mut LfmBuilder, aux: Felt) -> (Felt, Fel
 /// fingerprint constant the canonical bus leaves out, `θ·Σ_p δ_p·α^{p+1}` (`alpha_powers[p + 1]`
 /// is element `p`'s power in `whir_bus::emit_interaction`). Always emitted, never folded:
 /// `θ = 0` is a cell too.
-#[cfg(test)]
 pub(crate) fn emit_cpu_extras(
     b: &mut LfmBuilder,
     delta: &[Vec<bool>],
@@ -1280,7 +1200,6 @@ pub(crate) fn emit_cpu_extras(
 /// With the partition, every routed presence the consumers read (phase G, the absorb's count,
 /// the claimed sum) is B1's, and a unit with no table is forced absent. `dropped` (test fault
 /// only): no tie.
-#[cfg(test)]
 pub(crate) fn emit_walk_tie(
     b: &mut LfmBuilder,
     members: &[super::l1_routing::RoutedMember],
@@ -1335,7 +1254,6 @@ pub(crate) fn emit_walk_tie(
 /// per-position global marks), `ρ_i = Σ_{i' < i} e_{i'}`; cap tables over the routed members'
 /// presence, slot word, `p` and `q` (one absent entry past the cap, so `ρ` may reach the unit
 /// count) and over the steps' `ρ` (read at a slot's rank cell).
-#[cfg(test)]
 pub(crate) struct LocalSteps {
     pub walk: Vec<Felt>,
     pub live: Vec<Felt>,
@@ -1355,7 +1273,6 @@ pub(crate) struct LocalSteps {
 /// the routed member read at the TABLE index's Rust rank (counting absent global slots, as
 /// `global_of` over slot positions would) instead of the step's `ρ`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum PairingMutant {
     Honest,
     /// The local tie's presence assert dropped (slot and count asserts kept).
@@ -1372,22 +1289,16 @@ pub(crate) enum PairingMutant {
     LocalByPresence,
 }
 
-#[cfg(test)]
 std::thread_local! {
     pub(crate) static PAIRING_MUTANT: std::cell::Cell<PairingMutant> =
         const { std::cell::Cell::new(PairingMutant::Honest) };
 }
 
-#[cfg(test)]
 fn pairing_mutant() -> PairingMutant {
-    #[cfg(test)]
-    return PAIRING_MUTANT.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    PairingMutant::Honest
+    PAIRING_MUTANT.with(std::cell::Cell::get)
 }
 
 /// [`LocalSteps`] over `walk` / `live` (the partition's cells) and the per-position marks.
-#[cfg(test)]
 pub(crate) fn emit_local_steps(
     b: &mut LfmBuilder,
     members: &[super::l1_routing::RoutedMember],
@@ -1475,7 +1386,6 @@ pub(crate) fn emit_local_steps(
 /// at its step's record in walk order, and every other unit is absent (the count, the presences
 /// being boolean): the tie forces the prefix itself. The member tables carry one entry past the cap (absent, slot 0): `ρ`
 /// after the last global step may equal the unit count. `dropped` (test fault only): no tie.
-#[cfg(test)]
 pub(crate) fn emit_walk_tie_local(
     b: &mut LfmBuilder,
     members: &[super::l1_routing::RoutedMember],
@@ -1493,7 +1403,6 @@ pub(crate) fn emit_walk_tie_local(
 }
 
 /// [`emit_walk_tie_local`] over a group's [`LocalSteps`].
-#[cfg(test)]
 pub(crate) fn emit_walk_tie_local_at(
     b: &mut LfmBuilder,
     members: &[super::l1_routing::RoutedMember],
@@ -1549,7 +1458,6 @@ pub(crate) fn emit_walk_tie_local_at(
 /// slot positions), as cap tables a step reads at `walk[i]`: each position's B1 presence cell, its
 /// local pair (zero for a kind without one) and the kind constant "has a local pair" (`lmark`,
 /// review R-ROUTE2-LOCALTIE M2: a kind constant, not a table list).
-#[cfg(test)]
 pub(crate) struct LocalPositions {
     pub presence: super::builder::CapHandle,
     pub pl: super::builder::CapHandle,
@@ -1560,7 +1468,6 @@ pub(crate) struct LocalPositions {
 }
 
 /// [`LocalPositions`] over `presence` and `local` (both by POSITION).
-#[cfg(test)]
 pub(crate) fn emit_local_positions(
     b: &mut LfmBuilder,
     presence: &[Felt],
@@ -1598,7 +1505,6 @@ pub(crate) fn emit_local_positions(
 }
 
 /// The index a step reads the position tables at: `walk[i]` (the mutant: the step index).
-#[cfg(test)]
 fn position_of(b: &mut LfmBuilder, steps: &LocalSteps, i: usize) -> Felt {
     if pairing_mutant() == PairingMutant::StepIndexed {
         b.felt_const(FE::from(i as u64))
@@ -1612,7 +1518,6 @@ fn position_of(b: &mut LfmBuilder, steps: &LocalSteps, i: usize) -> Felt {
 /// position's presence (B1's cell, read at `walk[i]`): `e_i·(present[ρ_i] − presence(walk[i])) =
 /// 0`. The one copy of a table's presence the routed stream reads, paired by `ρ`, never by a Rust
 /// table-to-member map.
-#[cfg(test)]
 pub(crate) fn emit_local_presence(b: &mut LfmBuilder, steps: &LocalSteps, pos: &LocalPositions) {
     let zero = b.felt_const(FE::zero());
     for i in 0..steps.walk.len() {
@@ -1629,7 +1534,6 @@ pub(crate) fn emit_local_presence(b: &mut LfmBuilder, steps: &LocalSteps, pos: &
 /// `i` is the local pair at `walk[i]`, gated by `live_i·lmark(walk[i])` (boolean: both are). The
 /// partition fixes the order (member order, the walk's), so no prover cell reorders two present
 /// local pairs; per block it is native's (every table's local pair in table order).
-#[cfg(test)]
 pub(crate) fn emit_local_step_list(
     b: &mut LfmBuilder,
     steps: &LocalSteps,
@@ -1653,7 +1557,6 @@ pub(crate) fn emit_local_step_list(
 /// global rank `ρ_i`, counted when `e_i = 1`; its local pair is the visited position's (read at
 /// `walk[i]`, zero for a kind without one), counted when `live_i = 1` (a live step visits a present
 /// slot; a dead step may point anywhere and counts nothing).
-#[cfg(test)]
 pub(crate) fn emit_local_claimed_sum(
     b: &mut LfmBuilder,
     lambda: Ext,
@@ -1666,7 +1569,6 @@ pub(crate) fn emit_local_claimed_sum(
 
 /// [`emit_local_claimed_sum`] at a given `stride` ([`emit_group_stride`]: `λ^5`, or muxed on the
 /// group's `any_local` in the replacing mode, D12.3b part 2).
-#[cfg(test)]
 pub(crate) fn emit_local_claimed_sum_at(
     b: &mut LfmBuilder,
     lambda: Ext,
@@ -1706,7 +1608,6 @@ pub(crate) fn emit_local_claimed_sum_at(
 }
 
 /// Test only (the S > U_cap fixture's twin): the dead-step assert past the unit cap dropped.
-#[cfg(test)]
 pub(crate) mod tie_cap {
     std::thread_local! {
         static DROPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1718,26 +1619,17 @@ pub(crate) mod tie_cap {
         DROPPED.with(|c| c.set(on));
     }
 }
-#[cfg(test)]
 fn tie_cap_dropped() -> bool {
     tie_cap::get()
 }
-#[cfg(not(test))]
-#[cfg(test)]
-fn tie_cap_dropped() -> bool {
-    false
-}
 
-#[cfg(test)]
 fn walk_tie_dropped() -> bool {
     false
 }
 
-#[cfg(test)]
 fn partition_dropped() -> bool {
     false
 }
-#[cfg(test)]
 fn rank_assert_dropped() -> bool {
     false
 }
@@ -1747,7 +1639,6 @@ fn rank_assert_dropped() -> bool {
 /// stride `λ^5` with each table's `[global, local]` pairs. Per block the local argue is the
 /// native one (its claims here are its wires) and the local claims' splits are static: section
 /// G constants (the routed local stream is a later piece).
-#[cfg(test)]
 pub(crate) struct LocalPhaseC<'a> {
     /// Per table (table order): its routed global member (`None`: a local-only table).
     pub global_of: &'a [Option<usize>],
@@ -1775,7 +1666,6 @@ pub(crate) struct LocalPhaseC<'a> {
 /// native claim's rows padded with zeros, no per-block cut), and `p`, `q`; every value times the
 /// slot's presence (an absent position: zeros, as the per-table form's absent pairs).
 #[derive(Clone, Debug)]
-#[cfg(test)]
 pub(crate) struct LocalPos {
     pub interaction: Vec<Ext>,
     pub rows: Vec<Ext>,
@@ -1792,7 +1682,6 @@ pub(crate) struct LocalPos {
 /// the group's `any_local` cell (boolean: a B1 presence): `λ^3 + any·(λ^5 − λ^3)`. `None` (a
 /// native local group outside the replacing mode): `λ^5`. ONE function for the claimed sum
 /// ([`emit_local_claimed_sum_at`]) and the rebuilt sum ([`emit_rebuilt_sum_member_rank_at`]).
-#[cfg(test)]
 pub(crate) fn emit_group_stride(b: &mut LfmBuilder, lambda: Ext, any: Option<Felt>) -> Ext {
     let l2 = b.emul(lambda, lambda);
     let l3 = b.emul(l2, lambda);
@@ -1814,7 +1703,6 @@ pub(crate) fn emit_group_stride(b: &mut LfmBuilder, lambda: Ext, any: Option<Fel
 /// table's slot among them (table order), and each table's first column in the member-ordered
 /// stream from the member record. Review R-ROUTE2-LOCALC M1: a table's presence is its B1 slot's
 /// cell, for a local-only table too, and it gates the global pair, the local pair and the term.
-#[cfg(test)]
 pub(crate) struct GroupCells<'a> {
     pub slots: &'a [super::l1_descriptor::SlotCells],
     #[allow(dead_code)]
@@ -1833,7 +1721,6 @@ pub(crate) struct GroupCells<'a> {
 /// the members) and the PLAN walk order (the differential's: the members' positions in member
 /// order, then the absent positions; live = the visited position's presence). ONE function for
 /// both readers ([`emit_phase_c_in_leaf`]'s local steps and [`emit_typed_terms`]).
-#[cfg(test)]
 fn slot_list_view(
     ty: &TypedPhaseC<'_, '_>,
     cells: Option<&GroupCells<'_>>,
@@ -1893,7 +1780,6 @@ fn slot_list_view(
 /// tiles the member-ordered stream (`emit_member_partition`), so step `i` is member rank `i` and a
 /// slot whose claim is read at `ρ_s` reads its own member's. `dropped` (test fault only) emits
 /// nothing.
-#[cfg(test)]
 pub(crate) fn emit_rank_binding(
     b: &mut LfmBuilder,
     rank: &[Felt],
@@ -1936,7 +1822,6 @@ pub(crate) fn emit_rank_binding(
 /// presence times the column's multilinear extension at the slot's row point `r[..h]`, `h` its
 /// data height (the phase-C point's prefix, as the native leg's `point[..num_vars]`).
 #[derive(Clone)]
-#[cfg(test)]
 pub(crate) enum SlotLeg {
     /// No preprocessed column.
     None,
@@ -1959,7 +1844,6 @@ pub(crate) enum SlotLeg {
 
 /// [`SlotLeg::Fixed`]'s closed forms.
 #[derive(Clone)]
-#[cfg(test)]
 pub(crate) enum FixedLeg {
     Bitwise,
     LocalBytes,
@@ -1988,7 +1872,6 @@ pub(crate) enum FixedLeg {
     },
 }
 
-#[cfg(test)]
 impl SlotLeg {
     /// How many preprocessed columns the leg reads and checks (held equal to the body's count at
     /// emission; a prepared or pinned-absent slot reads none).
@@ -2011,7 +1894,6 @@ impl SlotLeg {
 /// A test-only deviation of [`emit_slot_leg`] (each drops one barrier: the mutants of the leg's
 /// refusal tests).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum LegMutation {
     Honest,
     /// No value assert.
@@ -2026,7 +1908,6 @@ pub(crate) enum LegMutation {
 
 /// Test only: the leg mutation every [`emit_slot_leg`] of the thread takes (the laptop refusal
 /// tests' mutants).
-#[cfg(test)]
 pub(crate) mod leg_faults {
     use super::LegMutation;
     std::thread_local! {
@@ -2038,7 +1919,6 @@ pub(crate) mod leg_faults {
 }
 
 /// The leg mutation in force: the thread's (tests), else honest.
-#[cfg(test)]
 fn leg_mutation() -> LegMutation {
     #[cfg(test)]
     if leg_faults::get() != LegMutation::Honest {
@@ -2049,7 +1929,6 @@ fn leg_mutation() -> LegMutation {
 
 /// Which slot's leg a mutation bumps: none (the card arms that chose one are removed).
 #[allow(unused_variables)]
-#[cfg(test)]
 fn leg_bump_at(legs: &[SlotLeg], present: &[bool]) -> Option<usize> {
     None
 }
@@ -2058,7 +1937,6 @@ fn leg_bump_at(legs: &[SlotLeg], present: &[bool]) -> Option<usize> {
 /// `r[..h]`) at a DATA height `h` given in unary (`unary[k] = [h > k]`, a non-increasing boolean
 /// prefix: B1's cells): Horner `acc ← acc + u_k·(acc + r_k)` over `k < unary.len()` doubles and
 /// adds exactly on the live coordinates and keeps `acc` past them; zero at `h = 0`.
-#[cfg(test)]
 pub(crate) fn emit_ramp_at_height(b: &mut LfmBuilder, r: &[Ext], unary: &[Felt]) -> Ext {
     use crate::tables::types::FEE;
     assert!(
@@ -2076,7 +1954,6 @@ pub(crate) fn emit_ramp_at_height(b: &mut LfmBuilder, r: &[Ext], unary: &[Felt])
 
 /// `eq(point, row)` with `point[0]` the row index's HIGH bit (the leg's order,
 /// [`super::preprocessed::emit_const_mle_at`]'s).
-#[cfg(test)]
 fn emit_eq_at_row(b: &mut LfmBuilder, point: &[Ext], row: usize) -> Ext {
     use crate::tables::types::FEE;
     let n = point.len();
@@ -2098,7 +1975,6 @@ fn emit_eq_at_row(b: &mut LfmBuilder, point: &[Ext], row: usize) -> Ext {
 /// PAGE_W leg only). Every assert holds for an ABSENT slot (presence 0: zero reads, zero unary
 /// cells) except PAGE_W's presence pin, which is the point of it.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
 pub(crate) fn emit_slot_leg(
     b: &mut LfmBuilder,
     leg: &SlotLeg,
@@ -2259,7 +2135,6 @@ pub(crate) fn emit_slot_leg(
 /// the rebuilt sum at member rank over the same walk cells. Returns the padded slot terms in
 /// member order, the rebuilt sum and the count.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
 pub(crate) fn emit_typed_terms(
     b: &mut LfmBuilder,
     ty: &TypedPhaseC<'_, '_>,
@@ -2872,7 +2747,6 @@ pub(crate) fn emit_typed_terms(
     Ok((terms, rebuilt, count))
 }
 
-#[cfg(test)]
 mod walk_cap_tests {
     use super::*;
     use crate::lfm::compiler::compile;

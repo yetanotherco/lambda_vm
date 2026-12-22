@@ -76,6 +76,7 @@ pub mod tables;
 pub mod test_utils;
 #[cfg(test)]
 pub mod tests;
+#[cfg(test)]
 pub mod whir_identity;
 pub mod zf_format;
 

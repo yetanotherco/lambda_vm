@@ -1,6 +1,5 @@
-//! Lane 125: the chain-code stamp (rule and coverage in `chain_code.rs`). A fixed key records the
-//! stamp of the build that wrote it; a verifier loads a key by the keyed path only when the stamps
-//! are equal, and re-derives the chain otherwise. Any read error fails the build.
+//! Lane 125: the chain-code stamp (rule and coverage in `chain_code.rs`). The stamp is the K / C
+//! bundle's source digest (`kc_bundle::KC_SOURCE_DIGEST`). Any read error fails the build.
 
 include!("chain_code.rs");
 

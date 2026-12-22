@@ -1383,8 +1383,7 @@ impl WhirBlockPlan {
         let len = w.written() - section;
         w.usize(len);
         // The commit label as the emitter takes it ([`super::group_commit_label`]): a constant.
-        let Ok(super::super::l1_open::CommitLabel::Const(label)) =
-            super::group_commit_label(self, Some(front), g)
+        let Ok(super::CommitLabel::Const(label)) = super::group_commit_label(self, Some(front), g)
         else {
             return Ok(KcVerdict::NotEligible("a commit label cell"));
         };

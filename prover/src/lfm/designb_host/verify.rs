@@ -31,7 +31,7 @@ use crate::tables::types::{FE, FEE};
 /// The environment variable that names the release key's level-1 ROM file (`DBROM002`).
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
-/// The environment variable that names the release macros of K and C groups (`DBMAC003`,
+/// The environment variable that names the release macros of K and C groups (`DBMAC004`,
 /// [`super::sched2::MacroFile`]). Unset: every group is emitted (the walk as before).
 pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
 
@@ -46,13 +46,11 @@ pub(crate) fn release_macros() -> Result<Option<&'static LoadedMacros>, String> 
         .get_or_init(|| match std::env::var(MACROS_ENV) {
             Ok(path) => {
                 let t = std::time::Instant::now();
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("the design B release macros {path}: {e}"))?;
-                let m = super::sched2::MacroFile::open(bytes)
+                let m = super::sched2::MacroFile::open_path(&path)
                     .map_err(|e| format!("the design B release macros {path}: {e}"))?;
                 eprintln!(
-                    "DBV MACROS: {} K / C / E macros read in {:.0} ms from {path} (digest {}; a \
-                     record is decoded and checked on first use)",
+                    "DBV MACROS: {} K / C / E macros indexed in {:.0} ms from {path} (header \
+                     digest {}; a record is read, hashed, decoded and checked on first use)",
                     m.len(),
                     t.elapsed().as_secs_f64() * 1e3,
                     hex32(&m.digest)
@@ -104,31 +102,38 @@ pub(crate) fn check_macros_pin(
 ) -> Result<(), String> {
     #[cfg(feature = "canon-tiers")]
     if let Some((path, file)) = release_macros()? {
-        let digest = &file.digest;
-        match key.and_then(|k| k.designb_macros()) {
-            Some(pin) if pin == *digest => {
-                MACROS_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            Some(pin) => {
-                return Err(format!(
-                    "the design B release macros {path} (digest {}) are not the ones the verifier \
-                     key pins ({}): refused",
-                    hex32(digest),
-                    hex32(&pin)
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "the design B release macros {path} (digest {}): the verifier key pins no \
-                     release macros: refused",
-                    hex32(digest)
-                ));
-            }
-        }
+        macros_pin_holds(path, &file.digest, key)?;
+        MACROS_PINNED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     #[cfg(not(feature = "canon-tiers"))]
     let _ = key;
     Ok(())
+}
+
+/// [`check_macros_pin`]'s rule: the release macros of digest `digest` (the file at `path`) against
+/// the pin of `key`. It touches no state and is built in every test set, so each refusal is
+/// tested without the release files.
+#[cfg(any(test, feature = "canon-tiers"))]
+fn macros_pin_holds(
+    path: &str,
+    digest: &[u8; 32],
+    key: Option<&super::super::verifier_key::VerifierKey>,
+) -> Result<(), String> {
+    let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    match key.and_then(|k| k.designb_macros()) {
+        Some(pin) if pin == *digest => Ok(()),
+        Some(pin) => Err(format!(
+            "the design B release macros {path} (digest {}) are not the ones the verifier key \
+             pins ({}): refused",
+            hex(digest),
+            hex(&pin)
+        )),
+        None => Err(format!(
+            "the design B release macros {path} (digest {}): the verifier key pins no release \
+             macros: refused",
+            hex(digest)
+        )),
+    }
 }
 
 /// ★ The level-1 ROM ([`KEY_ENV`]) is taken only if the verifier key pins the digest of the bytes
@@ -906,7 +911,7 @@ impl LeafSchedule {
     }
 }
 
-/// Level 1's schedule as the prover pages it (page order version 2, change L3): its leaves'
+/// Level 1's schedule as the prover pages it (page order version 2 without the walk, layout v3 under it): its leaves'
 /// affine runs in program order, none crossing a unit edge, those outside the units EXACTLY each
 /// stretch's ([`super::affine_runs_v2`]), never one word a leaf; the units (the groups of the
 /// plan, leaf ranges); and under the walk its units as records at their interfaces (the
@@ -1245,6 +1250,93 @@ fn walk_schedule(
         })
         .as_ref()
         .map_err(Clone::clone)?;
+    // The walk's caches outlive one verify: a file that is refused leaves none of what it added,
+    // and the shape map is dropped at its cap (a file refused after the walk adds to it too).
+    trim_walk_caches(&state.rom, &state.dmap, &state.release, false, DMAP_CAP);
+    // Armed until the walk returns Ok: a refusal or a panic (caught upstream) trims on drop.
+    let mut trim = TrimUnlessAccepted {
+        rom: &state.rom,
+        dmap: &state.dmap,
+        release: &state.release,
+        armed: true,
+    };
+    let walked = walk_on(state, t_state, plan, of, key, pin);
+    trim.armed = walked.is_err();
+    walked
+}
+
+/// Runs the refused trim of [`trim_walk_caches`] when dropped while `armed`: a walk that is
+/// refused or that unwinds leaves none of the cache entries it added.
+#[cfg(any(test, feature = "canon-tiers"))]
+struct TrimUnlessAccepted<'a> {
+    rom: &'a super::Rom,
+    dmap: &'a super::sched2::DMap,
+    release: &'a std::collections::HashSet<u128>,
+    armed: bool,
+}
+
+#[cfg(any(test, feature = "canon-tiers"))]
+impl Drop for TrimUnlessAccepted<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            trim_walk_caches(self.rom, self.dmap, self.release, true, DMAP_CAP);
+        }
+    }
+}
+
+/// The most shape map buckets a walk starts with: honest blocks level off at a few hundred.
+#[cfg(any(test, feature = "canon-tiers"))]
+const DMAP_CAP: usize = 1 << 16;
+
+/// Trim the walk's process caches. `refused`: `rom` keeps only the `release` ids and `dmap` is
+/// cleared. Otherwise `dmap` is cleared when it holds more than `cap` buckets. Both are caches: an
+/// entry dropped is derived again, and the release ids stay.
+#[cfg(any(test, feature = "canon-tiers"))]
+fn trim_walk_caches(
+    rom: &super::Rom,
+    dmap: &super::sched2::DMap,
+    release: &std::collections::HashSet<u128>,
+    refused: bool,
+    cap: usize,
+) {
+    // A lock poisoned by a walk that panicked is taken anyway: both maps are caches, and this
+    // runs while that panic unwinds (a second panic here would abort).
+    let mut dmap_g = dmap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut rom_g = rom
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A poisoned map gets the refused trim too, whatever `refused` says: what the panicking walk
+    // left in it is not trusted.
+    if refused || rom.is_poisoned() || dmap.is_poisoned() {
+        rom_g.retain(|h, _| release.contains(h));
+        dmap_g.clear();
+        // Both maps are back to their clean state (release ids only, no shapes) and both guards
+        // are still held, so no walk can lock either map between the restore and the clear: the
+        // next lock sees clean, unpoisoned maps. Without the clear every later `lock().unwrap()`
+        // of the walk (sched2's `leaf_body`, `derive_leaf`) panics and the verifier refuses
+        // every file until the process restarts. A walk on another thread that locks between
+        // the panicking guard's drop (which sets the poison) and this trim panics in turn; it is
+        // refused and trimmed like the first.
+        rom.clear_poison();
+        dmap.clear_poison();
+    } else if dmap_g.len() > cap {
+        dmap_g.clear();
+    }
+}
+
+/// [`walk_schedule`] on the process's walk state `state` (made from `t_state`).
+#[cfg(feature = "canon-tiers")]
+fn walk_on(
+    state: &WalkState,
+    t_state: std::time::Instant,
+    plan: &super::super::whir_block::WhirBlockPlan,
+    of: super::super::whir_block::PartsOf,
+    key: &ReleaseKey,
+    pin: Option<KcPin>,
+) -> Result<EntrySchedule, String> {
+    use super::sched2;
     // The release shape table of the plan's ELF, the plan's own (kept a process, by ELF).
     let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     // ★ The K / C replay (review R-KCREPLAY-RO C2): the walk's context carries the bundle the
@@ -2855,6 +2947,134 @@ mod tests {
         let why = pin_then_parse(&file, Some(file.digest), parse).unwrap_err();
         assert_eq!((parsed.get(), why.as_str()), (1, "not a DBROM002 file"));
         assert!(file.take().is_none());
+    }
+
+    /// ★ The release macros are taken only under a key that pins their digest: with no key, under
+    /// a key that pins no macros, and under a key that pins other macros they are refused by name;
+    /// under the key that pins them they are taken.
+    #[test]
+    fn macros_pin_refuses_no_key_no_pin_and_another_pin() {
+        use super::super::super::verifier_key::VerifierKey;
+        let digest = [0xab; 32];
+        let ab = "ab".repeat(32);
+        let why = macros_pin_holds("m.bin", &digest, None).unwrap_err();
+        let unpinned = format!(
+            "the design B release macros m.bin (digest {ab}): the verifier key pins no release \
+             macros: refused"
+        );
+        assert_eq!(why, unpinned);
+        let bare = VerifierKey::new(b"elf");
+        assert_eq!(
+            macros_pin_holds("m.bin", &digest, Some(&bare)).unwrap_err(),
+            unpinned
+        );
+        let other = VerifierKey::new(b"elf").with_designb_macros([0xcd; 32]);
+        assert_eq!(
+            macros_pin_holds("m.bin", &digest, Some(&other)).unwrap_err(),
+            format!(
+                "the design B release macros m.bin (digest {ab}) are not the ones the verifier \
+                 key pins ({}): refused",
+                "cd".repeat(32)
+            )
+        );
+        let pinned = VerifierKey::new(b"elf").with_designb_macros(digest);
+        assert_eq!(macros_pin_holds("m.bin", &digest, Some(&pinned)), Ok(()));
+    }
+
+    /// ★ A refused walk leaves nothing new in the process's caches: `rom` is back to the release
+    /// ids and the shape map is empty. An accepted walk keeps both, up to the shape map's cap.
+    #[test]
+    fn a_refused_walk_leaves_no_new_cache_entries() {
+        let release: std::collections::HashSet<u128> = [1, 2].into_iter().collect();
+        let rom: super::super::Rom =
+            std::sync::Mutex::new([(1, None), (2, None)].into_iter().collect());
+        let dmap: super::super::sched2::DMap = Default::default();
+        let add = |id: u128| {
+            rom.lock().unwrap().insert(id, None);
+            let shape: std::sync::Arc<[u64]> = std::sync::Arc::from(vec![id as u64]);
+            dmap.lock()
+                .unwrap()
+                .entry(id)
+                .or_default()
+                .push((shape, (id, 0)));
+        };
+        add(3);
+        add(4);
+        trim_walk_caches(&rom, &dmap, &release, false, 2);
+        assert_eq!(
+            (rom.lock().unwrap().len(), dmap.lock().unwrap().len()),
+            (4, 2)
+        );
+        trim_walk_caches(&rom, &dmap, &release, false, 1);
+        assert!(
+            dmap.lock().unwrap().is_empty(),
+            "the shape map past its cap"
+        );
+        add(5);
+        trim_walk_caches(&rom, &dmap, &release, true, DMAP_CAP);
+        let mut ids: Vec<u128> = rom.lock().unwrap().keys().copied().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+        assert!(dmap.lock().unwrap().is_empty());
+
+        // A walk that panics holding the lock is trimmed as it unwinds; an accepted one is not.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _trim = TrimUnlessAccepted {
+                rom: &rom,
+                dmap: &dmap,
+                release: &release,
+                armed: true,
+            };
+            add(6);
+            let _held = rom.lock().unwrap();
+            panic!("a walk that panics");
+        }));
+        assert!(unwound.is_err());
+        let mut ids: Vec<u128> = rom
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2], "a panicking walk leaves no new rom entries");
+        assert!(
+            dmap.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        // The trim cleared the poison: a later walk's plain `lock().unwrap()` works.
+        assert!(
+            !rom.is_poisoned() && !dmap.is_poisoned(),
+            "the trim clears the poison"
+        );
+        assert!(rom.lock().is_ok() && dmap.lock().is_ok());
+        // A poisoned map is trimmed even by the accepted-walk call (`refused` false).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            add(8);
+            let _held = dmap.lock().unwrap();
+            panic!("a walk that panics holding the shape map");
+        }));
+        assert!(dmap.is_poisoned());
+        trim_walk_caches(&rom, &dmap, &release, false, DMAP_CAP);
+        assert!(!rom.is_poisoned() && !dmap.is_poisoned());
+        assert_eq!(rom.lock().unwrap().len(), 2);
+        assert!(dmap.lock().unwrap().is_empty());
+        {
+            let mut trim = TrimUnlessAccepted {
+                rom: &rom,
+                dmap: &dmap,
+                release: &release,
+                armed: true,
+            };
+            add(7);
+            trim.armed = false;
+        }
+        assert_eq!(
+            rom.lock().unwrap().len(),
+            3,
+            "an accepted walk keeps its entries"
+        );
     }
 
     /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.

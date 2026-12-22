@@ -136,7 +136,7 @@ pub(crate) fn canonical_kind_records(
         let num_vars = if kind == "DECODE" {
             decoded.num_vars()
         } else {
-            crate::lfm::l1_phase_c::kind_capacity(kind)
+            kind_capacity(kind)
                 .ok_or_else(|| format!("the key build: kind {kind} has no capacity"))?
         };
         let record = match d10.record_air(kind) {
@@ -147,4 +147,50 @@ pub(crate) fn canonical_kind_records(
     }
     out.sort_by(|a, b| a.kind.cmp(&b.kind));
     Ok(out)
+}
+
+/// The tallest log height a slot may state: a table's rows are at most `2^`[`HEIGHT_CAP`] (the
+/// product format's stack, `2^27` cells a polynomial). A verifier constant; the per-slot profile
+/// bound (piece C1) is at most this.
+#[cfg(test)]
+pub(crate) const HEIGHT_CAP: usize = 27;
+
+/// A record kind's capacity: the tallest log height its typed phase-C body is compiled at (the
+/// slot's `shape.num_vars`). It covers the production chunk limits and the reachable heights
+/// of unchunked tables under their class's stack envelope.
+pub(crate) fn kind_capacity(kind: &str) -> Option<usize> {
+    use crate::block_whir::slot_plan::{CAP, GROUP_CELLS};
+    use crate::call_tables::{ARITHMETIC_ROWS_PER_TABLE, BN254_CALL_MAX_VARS, FIELD_CALL_MAX_VARS};
+    use crate::tables::{decode, ecrec_w, sha256};
+
+    // Use the block producer's cuts. DECODE and ECREC_W are unchunked,
+    // so bound their typed bodies by the cells their class can open.
+    Some(match kind {
+        "HALT" => 0,
+        "KECCAK_RC" => 5,
+        "REGISTER" | "SHA256_K" => 6,
+        "ARITH256" | "ARITH256_DIV" | "ARITH256_WIDE" => ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize,
+        "BLAKE2B" => crate::tables::blake2b::CALL_CUT_LOG2,
+        "BLAKE2B_ROUND" => crate::tables::blake2b::ROUND_CUT_LOG2,
+        "BN254" => BN254_CALL_MAX_VARS,
+        "DECODE" => ((1usize << CAP) / decode::cols::NUM_COLUMNS).ilog2() as usize,
+        "ECREC_W" => (GROUP_CELLS / ecrec_w::cols::NUM_COLUMNS as u128).ilog2() as usize,
+        "FP254" => FIELD_CALL_MAX_VARS,
+        "SHA256" => sha256::CUT_LOG2,
+        "JUMPDEST_STEP" => 14,
+        "KECCAK_RND" | "LOCAL_BYTES" => 16,
+        "ECDAS" | "ECDAS_BN254" | "JUMPDEST" | "KECCAK_W" | "SHA256_ROUND" | "SHA256_SCHEDULE" => {
+            17
+        }
+        "FP2_254" | "FP2_381" | "FP381" => 18,
+        "BSWAP64" | "PAGE_P" | "PAGE_Z" => 19,
+        "BITWISE" | "COPY_W" => 20,
+        "BRANCH" | "BYTEWISE" | "CPU32" | "DVRM" | "LT" | "MEM_STORE2W" | "MEM_STOREW" => {
+            crate::block_whir::BLOCK_MAX_ROWS.ilog2() as usize
+        }
+        "CPU" | "EQ" | "MEMW_R" | "MEMW_W" | "MEM_LOAD2W" | "MEM_LOAD8" | "MEM_LOADW"
+        | "MEM_STORE8" | "MUL" | "SHIFT" => 21,
+        "PAGE_W" => 15,
+        _ => return None,
+    })
 }

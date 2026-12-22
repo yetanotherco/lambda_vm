@@ -81,8 +81,6 @@ digest = "0.10.7"
 # LFM and LFM_HASH socket implementations. Not "pure": the crate's AVX-512 / AVX2
 # assembly hashes about twice as fast as its Rust intrinsics (same digests).
 blake3 = { version = "1.8.5", default-features = false, features = ["std"] }
-# Lane 125: the fixed-key manifest digest (`verify --fixed-key --key-manifest`).
-sha2 = { version = "0.10", default-features = false }
 # pointer_width_64: 32-bit rel-ptrs cap an archive at ~2 GiB, which large
 # continuation proofs exceed. Keep in sync across all proof-format crates.
 rkyv = { version = "0.8.10", default-features = false, features = ["alloc", "bytecheck", "aligned", "pointer_width_64"] }

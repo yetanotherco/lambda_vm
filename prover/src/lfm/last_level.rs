@@ -152,11 +152,9 @@ pub enum ProofCompression {
     /// 3's geometry before [`SEC160_WIDE_C3`] (and still in the 128-bit
     /// build).
     Five = 5,
-    /// "c5w3", the 160-bit build only: compression 5's final with a THREE-polynomial wrap in the
-    /// default argue bin (2^26), taken by route 2's fixed chain at level 4 where compression 5's
-    /// two-polynomial final does not fit there (the chain would need a fifth level;
-    /// [`super::levels::fixed_wide_final`]). Never asked for: a chain asked for compression 5
-    /// selects it, and the file and the fixed key's entry record it.
+    /// "c5w3", the 160-bit build only: the build's selected final (compression 5's final with a
+    /// THREE-polynomial wrap in the default argue bin, 2^26). Never asked for: a chain asked for
+    /// compression 5 selects it, and the file records it.
     FiveWide = 6,
 }
 
@@ -200,15 +198,14 @@ impl ProofCompression {
     }
 
     /// The profile named by an ORDINARY or RANGE file's header: the asked-for formats only.
-    /// [`Self::FiveWide`]'s code is refused by name there: it is the fixed route's own, selected
-    /// inside a fixed chain and never asked for (review R-160-C5W3 F1).
+    /// [`Self::FiveWide`]'s code is refused by name there: it is selected inside a chain, never
+    /// asked for.
     pub fn from_compression_code(code: u8) -> Result<Self, String> {
         Self::from_code(code, false)
     }
 
-    /// The profile named by a FIXED-chain file's headers (outer and inner) or a fixed key's
-    /// entry: the asked-for formats and, in the 160-bit build, [`Self::FiveWide`]. Tests only:
-    /// the fixed chain's readers are gone.
+    /// The asked-for formats and, in the 160-bit build, [`Self::FiveWide`]. Tests only: the
+    /// removed fixed chain's files named it in their headers.
     #[cfg(test)]
     pub(crate) fn from_fixed_compression_code(code: u8) -> Result<Self, String> {
         Self::from_code(code, true)

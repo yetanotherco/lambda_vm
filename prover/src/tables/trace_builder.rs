@@ -3823,18 +3823,6 @@ fn collect_copy_register_ops(
     Ok(ops)
 }
 
-/// Test hook for the schedule, so the COPY unit tests can pin it.
-#[cfg(test)]
-pub fn copy_row_width_for_test(
-    src: u64,
-    dst: u64,
-    offset: u64,
-    remaining: u64,
-    is_write: bool,
-) -> u8 {
-    executor::vm::instruction::execution::copy_row_width(src, dst, offset, remaining, is_write)
-}
-
 /// [`collect_keccak256_ops`] under the word memory format: the same register
 /// reads and rows, the rows' memory as words
 /// ([`word_walk::keccak256_words`]): KECCAK_W's words on the rows and the
