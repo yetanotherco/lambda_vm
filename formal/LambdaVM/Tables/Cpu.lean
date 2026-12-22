@@ -264,33 +264,6 @@ lemma packed_val {b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 y0 y1 y2 y3 y4 y5 : F p}
   push_cast
   simp only [ZMod.natCast_zmod_val]
 
-/-- Sixteen fields that agree flag by flag and byte by byte are equal: `DecodeCore.pack_inj`'s
-conclusion, as an equation. -/
-lemma fields_eq {f g : DecodeCore.Fields}
-    (h : (∀ i < 10, f.flag i = g.flag i) ∧ ∀ i < 6, f.byte i = g.byte i) : f = g := by
-  obtain ⟨hf, hb⟩ := h
-  cases f; cases g
-  have f0 := hf 0 (by norm_num)
-  have f1 := hf 1 (by norm_num)
-  have f2 := hf 2 (by norm_num)
-  have f3 := hf 3 (by norm_num)
-  have f4 := hf 4 (by norm_num)
-  have f5 := hf 5 (by norm_num)
-  have f6 := hf 6 (by norm_num)
-  have f7 := hf 7 (by norm_num)
-  have f8 := hf 8 (by norm_num)
-  have f9 := hf 9 (by norm_num)
-  have b0 := hb 0 (by norm_num)
-  have b1 := hb 1 (by norm_num)
-  have b2 := hb 2 (by norm_num)
-  have b3 := hb 3 (by norm_num)
-  have b4 := hb 4 (by norm_num)
-  have b5 := hb 5 (by norm_num)
-  simp only [DecodeCore.Fields.flag] at f0 f1 f2 f3 f4 f5 f6 f7 f8 f9
-  simp only [DecodeCore.Fields.byte] at b0 b1 b2 b3 b4 b5
-  simp only [DecodeCore.Fields.mk.injEq]
-  exact ⟨f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, b0, b1, b2, b3, b4, b5⟩
-
 /-- Two halves that repack to a bit: the low one is the bit and the high one is zero. -/
 lemma half_pair_bit {a b : F p} {n : ℕ} (ha : a.val < 2^16) (hb : b.val < 2^16) (hn : n < 2)
     (h : a + 65536 * b = (n : F p)) : IsBool a := by
@@ -541,7 +514,7 @@ theorem soundness (prog : DECODE.Program) (hprog : Shape prog) (tsBase : F p) :
     obtain ⟨wf, hv⟩ := packed_val hrr1 hrr2 hwr hw halu hadd hsub hmem hbr hec
       b_rs1 b_rs2 b_rd b_hl b_af b_mf
     exact ⟨e, he, e0, e1, e2, e3,
-      fields_eq (DecodeCore.pack_inj wf (prog.wellFormed e he).fieldsWf (hv.symm.trans ep))⟩
+      DecodeCore.pack_inj wf (prog.wellFormed e he).fieldsWf (hv.symm.trans ep)⟩
   have himm : input_f_wordInstr = 0 → input_f_imm0.val < 2^32 ∧ input_f_imm1.val < 2^32 := by
     intro h
     obtain ⟨e, he, -, -, e2, e3, -⟩ := hfetch h

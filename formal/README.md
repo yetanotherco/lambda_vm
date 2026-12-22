@@ -343,8 +343,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `timestamps_do_not_wrap` states it as an implication so a reader sees exactly
   what has to hold outside the circuit — the AIR has no column counting rows.
   `honest_independent_of_reg` proves what is usually only asserted: nothing
-  here bounds the register index (neither `RowSpec` nor `Honest` mentions it, so
-  by completeness `main` accepts a row whatever its `reg`), which `memw_r.toml` types a `Byte` but
+  here bounds the register index (`RowSpec` does not mention it and `Honest`
+  only asks whether it is the `pc` register, so by completeness `main` accepts
+  a row under any other `reg` on the same side of that test), which `memw_r.toml` types a `Byte` but
   declares `auxiliary` rather than `precomputed`, unlike REGISTER's. What keeps
   a row from naming a register no REGISTER row opened is the `REG` balance. Like
   `register.toml`, **`memw_r.toml` exists only in PR #1049**; the vendored spec
