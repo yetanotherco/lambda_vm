@@ -608,9 +608,11 @@ pub(crate) fn emit_stacked_verify_chains_any(
     // data-shape claim and weight replace it); the differential's bounded run takes a fork BEFORE
     // `γ′`, which its answer share draws itself.
     let native = bounded.is_none_or(|bc| bc.differential);
+    #[cfg(test)]
     let mut bounded_fork = bounded
         .filter(|bc| bc.differential)
         .map(|_| transcript.clone());
+    #[cfg(test)]
     let ood_wires = ood;
     let weights = if native {
         emit_challenge_powers(b, gamma, values.len())
@@ -680,7 +682,8 @@ pub(crate) fn emit_stacked_verify_chains_any(
         // wires, its claim and its layout weight from the members' data-shape shares; the
         // differential runs it on a fork, then the native chain, and asserts the claim, `γ′`, the
         // weight at the bounded point, the final value and the outgoing draw equal; otherwise it
-        // replaces the native chain.
+        // replaces the native chain. Test only: outside tests no bounded chain exists.
+        #[cfg(test)]
         if let Some(bc) = bounded {
             let tr: &mut WhirTranscript = match bounded_fork.as_mut() {
                 Some(fork) => fork,
@@ -773,9 +776,20 @@ pub(crate) fn emit_stacked_verify_chains_any(
     gamma
 }
 
+/// Outside tests no [`BoundedChain`] can be built (route 2's leaf left the shipped build): every
+/// shipped caller passes `None`.
+#[cfg(not(test))]
+#[allow(dead_code)]
+pub(crate) struct BoundedChain<'a> {
+    pub(crate) differential: bool,
+    never: std::convert::Infallible,
+    life: std::marker::PhantomData<&'a ()>,
+}
+
 /// Route 2, B7a: a variable-shape group's chain verified by the composed
 /// data-shape chain ([`super::l1_open::emit_chain_bounded`]) at its class's envelope
 /// (`cases`: each admitted `h`'s [`super::l1_open::ChainCase`] at the frame's config).
+#[cfg(test)]
 pub(crate) struct BoundedChain<'a> {
     pub(crate) cases: Vec<(usize, super::l1_open::ChainCase)>,
     /// Both chains run and the bounded one's outgoing state and final value are asserted equal to
@@ -826,6 +840,7 @@ pub(crate) struct BoundedChain<'a> {
 }
 
 /// What [`emit_bounded_run`] hands the differential.
+#[cfg(test)]
 struct BoundedRunOut {
     claimed: Ext,
     gamma_p: Ext,
@@ -848,6 +863,7 @@ struct BoundedRunOut {
 /// chain's final check. The member cells (presence, ordinal, pieces, unary height) are plan
 /// constants here (per block); the tuple program reads them from the descriptor.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn emit_bounded_run(
     b: &mut LfmBuilder,
     tr: &mut WhirTranscript,
@@ -1233,6 +1249,7 @@ fn emit_one_run(
 /// `k0..k0 + m`) with round 0's `eqs` (empty for one polynomial): the native closures of
 /// [`emit_one_run`] as one function, for the bounded chain's closing.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn run_layout_weight(
     b: &mut LfmBuilder,
     layout: &StackedLayout,

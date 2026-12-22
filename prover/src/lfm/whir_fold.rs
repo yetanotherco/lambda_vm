@@ -106,6 +106,7 @@ pub(crate) fn fold_point_factors(domain: &Domain<GoldilocksField>, bits: usize) 
 /// [`emit_fold_coset_lean`] from its point `x_0⁻¹` already computed (a cell): the levels'
 /// strides `η^(−t)` are `domain`'s `2^levels`-th roots, the same for every domain of at least
 /// `2^levels` points, so a caller whose domain is data (route 2) passes any such one.
+#[cfg(test)]
 pub(crate) fn emit_fold_coset_lean_at(
     b: &mut LfmBuilder,
     values: &[Ext],
@@ -238,6 +239,7 @@ impl RoundFold {
     }
 
     /// [`Self::fold`] at a point computed by the caller ([`emit_fold_coset_lean_at`]).
+    #[cfg(test)]
     pub(crate) fn fold_at(
         &self,
         b: &mut LfmBuilder,
