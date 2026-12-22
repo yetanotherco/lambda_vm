@@ -15,6 +15,7 @@
 //! non-canonical representations).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use math::field::element::FieldElement;
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as GoldilocksExtension;
@@ -39,6 +40,58 @@ impl Expr {
     }
 }
 
+/// The hash-consing map's hasher: a folded multiply over the key's small fields. The keys are
+/// the AIR's own nodes (never proof data) and the map is only probed, never iterated, so neither
+/// DoS resistance nor the order matters; SipHash was most of a node push's cost.
+#[derive(Default)]
+struct CseHash(u64);
+
+impl CseHash {
+    #[inline(always)]
+    fn mix(&mut self, v: u64) {
+        let p = u128::from(self.0 ^ v) * u128::from(0x9E37_79B9_7F4A_7C15_u64);
+        self.0 = (p as u64) ^ ((p >> 64) as u64);
+    }
+}
+
+impl Hasher for CseHash {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let p = u128::from(self.0) * u128::from(0xA076_1D64_78BD_642F_u64);
+        (p as u64) ^ ((p >> 64) as u64)
+    }
+    #[inline(always)]
+    fn write(&mut self, b: &[u8]) {
+        for &x in b {
+            self.mix(u64::from(x));
+        }
+    }
+    #[inline(always)]
+    fn write_u8(&mut self, v: u8) {
+        self.mix(u64::from(v));
+    }
+    #[inline(always)]
+    fn write_u16(&mut self, v: u16) {
+        self.mix(u64::from(v));
+    }
+    #[inline(always)]
+    fn write_u32(&mut self, v: u32) {
+        self.mix(u64::from(v));
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, v: u64) {
+        self.mix(v);
+    }
+    #[inline(always)]
+    fn write_usize(&mut self, v: usize) {
+        self.mix(v as u64);
+    }
+    #[inline(always)]
+    fn write_isize(&mut self, v: isize) {
+        self.mix(v as u64);
+    }
+}
+
 /// Builds a [`ConstraintProgram`] from explicit node-construction calls.
 ///
 /// Nodes are appended in topological order (id `i` references only `< i`) and
@@ -50,7 +103,7 @@ impl Expr {
 pub struct IrBuilder<F: IsField = GoldilocksField, E: IsField = GoldilocksExtension> {
     nodes: Vec<Op>,
     dims: Vec<Dim>,
-    cse: HashMap<(Op, Dim), u32>,
+    cse: HashMap<(Op, Dim), u32, BuildHasherDefault<CseHash>>,
     base_consts: Vec<FieldElement<F>>,
     ext_consts: Vec<FieldElement<E>>,
     roots: Vec<u32>,
@@ -70,7 +123,7 @@ impl<F: IsField, E: IsField> IrBuilder<F, E> {
         let mut b = IrBuilder {
             nodes: Vec::new(),
             dims: Vec::new(),
-            cse: HashMap::new(),
+            cse: HashMap::default(),
             base_consts: Vec::new(),
             ext_consts: Vec::new(),
             roots: Vec::new(),

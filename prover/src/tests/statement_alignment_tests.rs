@@ -228,7 +228,8 @@ impl<T: TranscriptHash> IsTranscript<E> for WindowRecorder<T> {
 // The closed forms, written from the field lists rather than from the code
 // -------------------------------------------------------------------------
 
-const DIGEST: usize = 32;
+/// The ELF digest: one node (40 bytes under `blake2b-320`).
+const DIGEST: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
 const U64: usize = 8;
 /// `log_blowup`, `log_folding`, `num_queries`.
 const CONFIG: usize = 3 * U64;
@@ -352,7 +353,7 @@ fn the_statement_ends_on_a_field_element_boundary() {
         let mut rec = WindowRecorder::<KeccakTranscriptHash>::new();
         crate::multilinear_prove::absorb(
             &mut rec,
-            &[7u8; 32],
+            &[7u8; multilinear::whir_hash::WHIR_DIGEST_BYTES],
             &public_output,
             &counts(),
             3,
@@ -429,7 +430,7 @@ fn the_monolithic_statement_ends_on_a_field_element_boundary() {
         let mut rec = WindowRecorder::<KeccakTranscriptHash>::new();
         crate::multilinear_prove::absorb(
             &mut rec,
-            &[4u8; 32],
+            &[4u8; multilinear::whir_hash::WHIR_DIGEST_BYTES],
             &public_output,
             &counts(),
             2,
@@ -472,8 +473,8 @@ fn padding_only_the_fixed_prefix_would_not_align_the_roots() {
     // The fixed prefix is the body with every variable field empty, pinned as a
     // count-free base plus the per-table-kind term: how many per-table counts a
     // statement binds grows with the table set, while the rest of the prefix
-    // belongs to the encoding.
-    const COUNT_FREE_PREFIX: usize = 124;
+    // belongs to the encoding. 124 at a 32-byte ELF digest: 92 and the digest.
+    const COUNT_FREE_PREFIX: usize = 92 + DIGEST;
     let fixed = monolithic_expected(0, 0, 0).body;
     assert_eq!(
         fixed,
@@ -538,7 +539,7 @@ fn committed(
 fn seed_with_statement(t: &mut impl IsTranscript<E>, table_num_vars: &[u8], po: &[u8]) -> usize {
     crate::multilinear_prove::absorb(
         t,
-        &[1u8; 32],
+        &[1u8; multilinear::whir_hash::WHIR_DIGEST_BYTES],
         po,
         &counts(),
         0,

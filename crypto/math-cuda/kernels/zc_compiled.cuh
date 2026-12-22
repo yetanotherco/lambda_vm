@@ -5,24 +5,26 @@
 // registers. Field sums are exact, so the partials are the interpreter's.
 
 #include "goldilocks.cuh"
-#include "ext3.cuh"
+#include "extension.cuh"
 
-using ext3::Fe3;
+using extension::Fe;
 
-__device__ __forceinline__ Fe3 zcc_load_ext(const uint64_t *p) { return ext3::make(p[0], p[1], p[2]); }
+__device__ __forceinline__ Fe zcc_load_ext(const uint64_t *p) { return extension::load(p); }
 
 // ext3 op base (the base operand a constant-derived value).
-__device__ __forceinline__ Fe3 zcc_add_eb(const Fe3 &x, uint64_t s) {
-    return ext3::make(goldilocks::add(x.a, s), x.b, x.c);
+__device__ __forceinline__ Fe zcc_add_eb(const Fe &x, uint64_t s) {
+    return extension::add_base(x, s);
 }
-__device__ __forceinline__ Fe3 zcc_sub_eb(const Fe3 &x, uint64_t s) {
-    return ext3::make(goldilocks::sub(x.a, s), x.b, x.c);
+__device__ __forceinline__ Fe zcc_sub_eb(const Fe &x, uint64_t s) {
+    Fe result = x;
+    result[0] = goldilocks::sub(result[0], s);
+    return result;
 }
-__device__ __forceinline__ Fe3 zcc_sub_be(uint64_t s, const Fe3 &x) {
-    return ext3::make(goldilocks::sub(s, x.a), goldilocks::neg(x.b), goldilocks::neg(x.c));
+__device__ __forceinline__ Fe zcc_sub_be(uint64_t s, const Fe &x) {
+    return extension::sub(extension::from_base(s), x);
 }
 
-#define zcc_mul_ee ext3::mul
+#define zcc_mul_ee extension::mul
 
 // The grid pass's factor at point (a, b) of group x (`grid_value`).
 struct ZccGrid {
@@ -49,41 +51,34 @@ struct ZccGrid {
 struct ZccRound {
     const uint64_t *const *__restrict__ f;
     uint64_t j, half, k;
-    __device__ __forceinline__ Fe3 factor(uint32_t i) const {
+    __device__ __forceinline__ Fe factor(uint32_t i) const {
         const uint64_t *column = f[i];
-        Fe3 lo = zcc_load_ext(column + j * 3);
+        Fe lo = zcc_load_ext(column + j * EXT_DEGREE);
         if (!k) return lo;
-        Fe3 hi = zcc_load_ext(column + (j + half) * 3);
-        return ext3::add(lo, ext3::mul_base(ext3::sub(hi, lo), k));
+        Fe hi = zcc_load_ext(column + (j + half) * EXT_DEGREE);
+        return extension::add(lo, extension::mul_base(extension::sub(hi, lo), k));
     }
 };
 
-__device__ __forceinline__ void zcc_block_reduce(Fe3 acc, uint64_t *__restrict__ d_partials,
+__device__ __forceinline__ void zcc_block_reduce(Fe acc, uint64_t *__restrict__ d_partials,
                                                  uint64_t at) {
     extern __shared__ uint64_t shared[];
-    shared[threadIdx.x * 3 + 0] = acc.a;
-    shared[threadIdx.x * 3 + 1] = acc.b;
-    shared[threadIdx.x * 3 + 2] = acc.c;
+    extension::store(shared + threadIdx.x * EXT_DEGREE, acc);
     __syncthreads();
     for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
         if (threadIdx.x < width) {
-            Fe3 sum = ext3::add(zcc_load_ext(shared + threadIdx.x * 3),
-                                zcc_load_ext(shared + (threadIdx.x + width) * 3));
-            shared[threadIdx.x * 3 + 0] = sum.a;
-            shared[threadIdx.x * 3 + 1] = sum.b;
-            shared[threadIdx.x * 3 + 2] = sum.c;
+            Fe sum = extension::add(zcc_load_ext(shared + threadIdx.x * EXT_DEGREE),
+                                zcc_load_ext(shared + (threadIdx.x + width) * EXT_DEGREE));
+            extension::store(shared + threadIdx.x * EXT_DEGREE, sum);
         }
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        at *= 3;
-        d_partials[at + 0] = shared[0];
-        d_partials[at + 1] = shared[1];
-        d_partials[at + 2] = shared[2];
+        extension::store(d_partials + at * EXT_DEGREE, extension::load(shared));
     }
 }
 
-// `zc_grid01` with WALK(const ZccGrid &g, const uint64_t *betas) -> Fe3 `c`, launched
+// `zc_grid01` with WALK(const ZccGrid &g, const uint64_t *betas) -> Fe `c`, launched
 // point-major (`blockIdx.x` the point, `blockIdx.y` the chunk; see `ZCC_ROUND`).
 #define ZCC_GRID(NAME, WALK)                                                                       \
     extern "C" __global__ __launch_bounds__(256) void NAME(                                        \
@@ -99,24 +94,24 @@ __device__ __forceinline__ void zcc_block_reduce(Fe3 acc, uint64_t *__restrict__
         g.b = point >> 32;                                                                         \
         g.stride = stride;                                                                         \
         bool corner = g.a < 2 && g.b < 2;                                                          \
-        Fe3 t_acc = ext3::zero();                                                                  \
+        Fe t_acc = extension::zero();                                                                  \
         for (uint64_t x = (uint64_t)blockIdx.y * blockDim.x + threadIdx.x; x < q;                  \
              x += (uint64_t)gridDim.y * blockDim.x) {                                              \
             g.x = x;                                                                               \
-            Fe3 c = WALK(g, d_betas);                                                              \
+            Fe c = WALK(g, d_betas);                                                              \
             if (corner && !keep_corners) {                                                         \
-                Fe3 k = ext3::canonical(c);                                                        \
-                if (k.a | k.b | k.c) {                                                             \
+                Fe k = extension::canonical(c);                                                        \
+                if (extension::has_nonzero_limb(k)) {                                                             \
                     atomicMin(d_violation, (unsigned long long)(g.a * 2 * q + g.b * q + x));       \
                 }                                                                                  \
                 continue;                                                                          \
             }                                                                                      \
-            t_acc = ext3::add(t_acc, ext3::mul(zcc_load_ext(d_eq_r + x * 3), c));                  \
+            t_acc = extension::add(t_acc, extension::mul(zcc_load_ext(d_eq_r + x * EXT_DEGREE), c));                  \
         }                                                                                          \
         zcc_block_reduce(t_acc, d_partials, (uint64_t)blockIdx.x * gridDim.y + blockIdx.y);                                                       \
     }
 
-// `zc_round_gruen` with WALK(const ZccRound &r, const uint64_t *betas) -> Fe3 `c`,
+// `zc_round_gruen` with WALK(const ZccRound &r, const uint64_t *betas) -> Fe `c`,
 // launched node-major: `blockIdx.x` is the row (node or bus row) and
 // `blockIdx.y` the cube chunk, so the blocks that read the same rows at
 // different nodes run side by side and share their reads in L2. The partials
@@ -133,7 +128,7 @@ __device__ __forceinline__ void zcc_block_reduce(Fe3 acc, uint64_t *__restrict__
         const uint32_t chunks = gridDim.y;                                                         \
         uint64_t start = (uint64_t)chunk * blockDim.x + threadIdx.x;                               \
         uint64_t step = (uint64_t)chunks * blockDim.x;                                             \
-        Fe3 acc = ext3::zero();                                                                    \
+        Fe acc = extension::zero();                                                                    \
         if (row < num_a) {                                                                         \
             ZccRound r;                                                                            \
             r.f = d_factors;                                                                       \
@@ -141,14 +136,14 @@ __device__ __forceinline__ void zcc_block_reduce(Fe3 acc, uint64_t *__restrict__
             r.k = d_node_ints[row];                                                                \
             for (uint64_t j = start; j < half; j += step) {                                        \
                 r.j = j;                                                                           \
-                Fe3 c = WALK(r, d_betas);                                                          \
-                acc = ext3::add(acc, ext3::mul(zcc_load_ext(d_eq_r + j * 3), c));                  \
+                Fe c = WALK(r, d_betas);                                                          \
+                acc = extension::add(acc, extension::mul(zcc_load_ext(d_eq_r + j * EXT_DEGREE), c));                  \
             }                                                                                      \
         } else {                                                                                   \
             uint64_t b = row - num_a;                                                              \
             for (uint64_t j = start; j < half; j += step) {                                        \
-                acc = ext3::add(acc, ext3::mul(zcc_load_ext(d_eq_rho + j * 3),                     \
-                                               zcc_load_ext(d_l + (j + b * half) * 3)));           \
+                acc = extension::add(acc, extension::mul(zcc_load_ext(d_eq_rho + j * EXT_DEGREE),                     \
+                                               zcc_load_ext(d_l + (j + b * half) * EXT_DEGREE)));           \
             }                                                                                      \
         }                                                                                          \
         zcc_block_reduce(acc, d_partials, (uint64_t)row * chunks + chunk);                         \

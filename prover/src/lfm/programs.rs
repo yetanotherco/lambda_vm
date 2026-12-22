@@ -24,8 +24,8 @@ pub fn trivial_program_source() -> LfmProgramSource {
     b.assert_eq(q, x);
 
     // Fp3 leg: product, Horner step, base scaling.
-    let e1 = b.ext_const(&FEE::new([FE::from(1u64), FE::from(2u64), FE::from(3u64)]));
-    let e2 = b.ext_const(&FEE::new([FE::from(4u64), FE::from(5u64), FE::from(6u64)]));
+    let e1 = b.ext_const(&FEE::new(core::array::from_fn(|i| FE::from(i as u64 + 1))));
+    let e2 = b.ext_const(&FEE::new(core::array::from_fn(|i| FE::from(i as u64 + 4))));
     let p = b.emul(e1, e2);
     let pm = b.emul_add(p, e1, e2);
     let _pb = b.emul_base(pm, q);
@@ -171,15 +171,16 @@ pub fn append_felt_program_source() -> LfmProgramSource {
     b.finish()
 }
 
-/// The same for one CUBIC-EXTENSION element: coordinates 0, 1, 2, each 8 bytes
-/// big-endian, 24 bytes total.
+/// The same for one extension element: coordinates 0, 1, .., each 8 bytes
+/// big-endian, 24 bytes total on the cubic (32 under `ext4`).
 pub fn append_ext_program_source() -> LfmProgramSource {
     use super::builder::Felt;
     use super::transcript_replay::TranscriptReplay;
 
     let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
-    let arena = b.declare_arena(3);
-    let coords: [Felt; 3] = core::array::from_fn(|i| b.hint_felt(arena, i as u32));
+    const D: usize = crate::tables::types::EXT_DEGREE;
+    let arena = b.declare_arena(D as u32);
+    let coords: [Felt; D] = core::array::from_fn(|i| b.hint_felt(arena, i as u32));
     let mut t = TranscriptReplay::new(TRANSCRIPT_SEED);
     t.append_ext(&mut b, coords);
     let s = t.sample(&mut b);

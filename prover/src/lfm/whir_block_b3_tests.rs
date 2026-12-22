@@ -183,8 +183,9 @@ fn blake3_leaves_execute_and_close_the_bus() {
                 let mut sum = FEE::zero();
                 for w in &words {
                     assert_eq!(w.len(), layout.total(), "{label}");
-                    assert_eq!(w[layout.id(0)], id[0]);
-                    assert_eq!(w[layout.id(1)], id[1]);
+                    for h in 0..super::block_node::ID_WORDS {
+                        assert_eq!(w[layout.id(h)], id[h]);
+                    }
                     for s in 0..plan.digest_words() {
                         assert_eq!(
                             w[layout.state(s)],
@@ -624,6 +625,7 @@ fn a_round_form_leaf_refuses_a_table_taller_than_its_stack_bound() {
         fused_memory: [0; 2],
         word_memory: [0; 7],
         call_tables: &[],
+        split: None,
     };
     // No ELF: the refusal comes before anything reads one.
     let elf: Vec<u8> = Vec::new();

@@ -99,7 +99,9 @@ fn sample_point_n(seed: u64, n: usize) -> Vec<FEE> {
         state ^= state << 17;
         FE::from(state >> 2)
     };
-    (0..n).map(|_| FEE::new([next(), next(), next()])).collect()
+    (0..n)
+        .map(|_| crate::tables::types::fee3([next(), next(), next()]))
+        .collect()
 }
 
 /// The two real continuation-epoch tables this route serves, with their columns
@@ -742,7 +744,7 @@ fn the_jumpdest_step_closed_form_is_its_columns_extension() {
                 let x = seed
                     .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                     .wrapping_add(i * 7919 + 3);
-                FEE::new([FE::from(x), FE::from(x >> 7), FE::from(i + 1)])
+                crate::tables::types::fee3([FE::from(x), FE::from(x >> 7), FE::from(i + 1)])
             })
             .collect()
     };

@@ -225,6 +225,7 @@ fn the_lean_fill_beside_follows_the_tail_and_its_own_knob_is_on_for_one_alone() 
 /// byte table), over a program whose compressions straddle round chunks.
 #[test]
 fn the_lean_fill_beside_is_the_records_fill_column_for_column() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let program = program();
     let words = arena();
     let reference = execute(&program, std::slice::from_ref(&words)).expect("executes");
@@ -353,6 +354,7 @@ fn a_row_past_the_program_is_refused() {
 /// prove.
 #[test]
 fn a_doubled_wave_handed_on_unchecked_proves_nothing_that_verifies() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
     let _fast = test_format::set(Some(2));
     let _records = test_hold::set(B3lHold::Records);
     let program = program();

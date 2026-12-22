@@ -10,7 +10,7 @@ use multilinear::constraint_argument::{FactorKind, TraceData};
 use multilinear::narrow::{ColumnOf, NarrowColumns};
 use multilinear::stacking::StackedLayout;
 
-use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
+use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -57,7 +57,11 @@ fn a_narrow_tables_answers_end_and_match_its_widened_columns() {
             let columns: Vec<&ColumnOf<'_, TraceData<F, E>>> = handles.iter().collect();
             let layout =
                 StackedLayout::build(&[NUM_VARS; COLUMNS], NUM_VARS + 6).expect("the layout packs");
-            let z0 = FEE::new([FE::from(7 + round as u64), FE::from(11), FE::from(13)]);
+            let z0 = crate::tables::types::fee3([
+                FE::from(7 + round as u64),
+                FE::from(11),
+                FE::from(13),
+            ]);
             let (claims, counts) =
                 multilinear::stacked_eval::ood_claims::<F, E, _>(&layout, &columns, None, &z0)
                     .expect("the answers");

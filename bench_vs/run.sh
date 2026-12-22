@@ -288,7 +288,8 @@ LAMBDA_ELF="$LAMBDA_DIR/target/riscv64im-lambda-vm-elf/release/fibonacci-bench"
 
 if $RUN_LAMBDA; then
     echo -e "${GREEN}[Lambda VM] Building CLI...${NC}"
-    cargo build --release -p cli --manifest-path "$ROOT_DIR/Cargo.toml" 2>&1 | tail -5
+    # The general format: the cli's default (design B) needs the release files.
+    cargo build --release -p cli --no-default-features --manifest-path "$ROOT_DIR/Cargo.toml" 2>&1 | tail -5
 fi
 
 if $RUN_LAMBDA; then

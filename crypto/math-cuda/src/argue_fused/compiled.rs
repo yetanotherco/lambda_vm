@@ -10,6 +10,8 @@
 //! the tables and regenerated). A program that changed no longer matches and
 //! falls back; that test fails until the export is regenerated.
 
+use crate::EXT_DEGREE;
+
 use std::sync::{Arc, Mutex};
 
 use cudarc::driver::{CudaFunction, CudaModule};
@@ -74,15 +76,14 @@ pub fn key(nodes: &[u64], consts: &[u64], slots: usize) -> u64 {
     h
 }
 
-/// The interpreter's later rounds read each constant as three words; the
-/// walks embed the base word. They agree only when every ext3 constant is the
-/// base one lifted, `[c, 0, 0]`.
+/// The generated walks embed a base word for each constant. The interpreter
+/// reads the same constant as an extension element with zero upper limbs.
 fn ext_consts_are_lifted(base: &[u64], ext: &[u64]) -> bool {
-    ext.len() == 3 * base.len()
+    ext.len() == EXT_DEGREE * base.len()
         && base
             .iter()
-            .zip(ext.chunks_exact(3))
-            .all(|(&c, e)| e == [c, 0, 0])
+            .zip(ext.chunks_exact(EXT_DEGREE))
+            .all(|(&c, e)| e[0] == c && e[1..].iter().all(|&limb| limb == 0))
 }
 
 /// The generated program `live` is, if any: the key is only the first filter,
@@ -246,7 +247,14 @@ mod tests {
     }
 
     fn lifted(consts: &[u64]) -> Vec<u64> {
-        consts.iter().flat_map(|&c| [c, 0, 0]).collect()
+        consts
+            .iter()
+            .flat_map(|&c| {
+                let mut out = [0; EXT_DEGREE];
+                out[0] = c;
+                out
+            })
+            .collect()
     }
 
     fn live(p: &CompiledProgram, ext: &[u64]) -> FusedProgram<'static> {
@@ -322,11 +330,11 @@ mod tests {
                 assert_eq!(find(all, &changed, p.key), None, "constant");
                 let mut ext2 = ext.clone();
                 ext2[1] = 1;
-                assert_eq!(find(all, &live(p, &ext2), p.key), None, "ext3 triple");
+                assert_eq!(find(all, &live(p, &ext2), p.key), None, "extension value");
                 assert_eq!(
-                    find(all, &live(p, &ext[..ext.len() - 3]), p.key),
+                    find(all, &live(p, &ext[..ext.len() - EXT_DEGREE]), p.key),
                     None,
-                    "ext3 length"
+                    "extension length"
                 );
             }
 
@@ -362,7 +370,10 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             if name.starts_with("zcc_") && name.ends_with(".cu") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                assert!(!text.contains(" * 3)"), "{name}: a 32-bit offset");
+                assert!(
+                    !text.contains(&format!(" * {EXT_DEGREE})")),
+                    "{name}: a 32-bit offset"
+                );
                 assert!(text.contains("betas + "), "{name}: no beta read");
                 seen += 1;
             }
@@ -459,11 +470,11 @@ mod tests {
     }
 
     /// The corner value `Σ β_i·root_i` (ext3) of a row.
-    fn corner_value(roots: &[u64], betas: &[u64]) -> [u64; 3] {
-        let mut c = [0u64; 3];
+    fn corner_value(roots: &[u64], betas: &[u64]) -> [u64; EXT_DEGREE] {
+        let mut c = [0u64; EXT_DEGREE];
         for (i, &r) in roots.iter().enumerate() {
             for (j, c) in c.iter_mut().enumerate() {
-                *c = fadd(*c, fmul(betas[3 * i + j], r));
+                *c = fadd(*c, fmul(betas[EXT_DEGREE * i + j], r));
             }
         }
         c
@@ -580,7 +591,9 @@ mod tests {
                     Rows::LateViolation if r == late => rng.fe(),
                     _ => row[k],
                 };
-                if stride == 3 { vec![v, 0, 0] } else { vec![v] }
+                let mut cell = vec![0; stride as usize];
+                cell[0] = v;
+                cell
             })
             .collect();
         let buffer = crate::device::htod_or_trim(&stream, &cells).unwrap();
@@ -599,19 +612,19 @@ mod tests {
             width,
         };
         let vars = (rows / 4).trailing_zeros() as usize;
-        let mut betas = rng.fes(3 * roots.max(1));
+        let mut betas = rng.fes(EXT_DEGREE * roots.max(1));
         if mode != Rows::Random {
             // Solve one root's beta (each limb) so the repeated row's corner
             // value is zero.
             let r = roots_at(p, &row);
             if let Some(pivot) = r.iter().position(|&x| x != 0) {
-                for j in 0..3 {
-                    betas[3 * pivot + j] = 0;
+                for j in 0..EXT_DEGREE {
+                    betas[EXT_DEGREE * pivot + j] = 0;
                     let rest = corner_value(&r, &betas)[j];
-                    betas[3 * pivot + j] = fmul(fneg(rest), finv(r[pivot]));
+                    betas[EXT_DEGREE * pivot + j] = fmul(fneg(rest), finv(r[pivot]));
                 }
             }
-            assert_eq!(corner_value(&r, &betas), [0; 3], "the solved row");
+            assert_eq!(corner_value(&r, &betas), [0; EXT_DEGREE], "the solved row");
         }
         let ext = lifted(p.consts);
         let program = FusedProgram {
@@ -621,24 +634,24 @@ mod tests {
             betas: &betas,
             num_slots: p.slots,
         };
-        let coeffs = rng.fes(6);
+        let coeffs = rng.fes(2 * EXT_DEGREE);
         let bus = super::super::FusedBus {
             slots: &[0, (width - 1) as u32],
             coeffs: &coeffs,
-            constant: [rng.fe(), rng.fe(), rng.fe()],
+            constant: std::array::from_fn(|_| rng.fe()),
         };
-        let coeffs2 = rng.fes(6);
-        let rho2 = rng.fes(3 * vars);
+        let coeffs2 = rng.fes(2 * EXT_DEGREE);
+        let rho2 = rng.fes(EXT_DEGREE * vars);
         let second = super::super::SecondBus {
             bus: super::super::FusedBus {
                 slots: &[(width / 2) as u32, 0],
                 coeffs: &coeffs2,
-                constant: [rng.fe(), rng.fe(), rng.fe()],
+                constant: std::array::from_fn(|_| rng.fe()),
             },
             rho_tail: &rho2,
         };
-        let r_tail = rng.fes(3 * vars);
-        let rho_tail = rng.fes(3 * vars);
+        let r_tail = rng.fes(EXT_DEGREE * vars);
+        let rho_tail = rng.fes(EXT_DEGREE * vars);
         let mut sums = Vec::new();
         let role = crate::device::current_role();
         let (violation, probe, rounds) = with_interpreter(interpreted, || {
@@ -710,9 +723,9 @@ mod tests {
             sums.push(canon(&grid.u));
             sums.push(canon(&grid.second.expect("the second bus")));
             sums.push(vec![grid.violation.unwrap_or(u64::MAX)]);
-            let mut w = [0u64; 12];
+            let mut w = [0u64; 4 * EXT_DEGREE];
             w.iter_mut().for_each(|x| *x = rng.fe());
-            let mut ch = [0u64; 6];
+            let mut ch = [0u64; 2 * EXT_DEGREE];
             ch.iter_mut().for_each(|x| *x = rng.fe());
             zc.fold2(&w, &ch).unwrap();
             let nodes: Vec<u32> = std::iter::once(0).chain(2..=degree.max(2) as u32).collect();
@@ -721,7 +734,7 @@ mod tests {
                 sums.push(canon(&zc.round(&nodes).unwrap()));
                 sums.push(canon(&zc.round(&[1]).unwrap()));
                 rounds += 1;
-                let s = [rng.fe(), rng.fe(), rng.fe()];
+                let s = std::array::from_fn(|_| rng.fe());
                 let more = zc.len() / 2 >= 2;
                 zc.fold(&s, more).unwrap();
             }
@@ -863,7 +876,11 @@ mod tests {
             } else {
                 &[Rows::Random]
             };
-            for (rows, stride) in [(1usize << 6, 1u64), (1 << 11, 3), (1 << 13, 1)] {
+            for (rows, stride) in [
+                (1usize << 6, 1u64),
+                (1 << 11, EXT_DEGREE as u64),
+                (1 << 13, 1),
+            ] {
                 for &mode in modes {
                     let seed = 0x9E37_79B9 ^ (i as u64) << 20 ^ rows as u64 ^ stride;
                     case(p, rows, stride, seed, mode);
@@ -916,7 +933,7 @@ mod tests {
             arm
         };
         let mut lines = Vec::new();
-        for (rows, stride) in [(1usize << 11, 3u64), (1 << 13, 1)] {
+        for (rows, stride) in [(1usize << 11, EXT_DEGREE as u64), (1 << 13, 1)] {
             let warm = on(0, split, rows, stride, Rows::Random);
             let other = on(1, split, rows, stride, Rows::Random);
             let again = on(0, split, rows, stride, Rows::Random);
@@ -990,7 +1007,7 @@ mod tests {
             .find(|p| p.split.is_some() && p.round)
             .expect("a split program");
         for (owner, other) in [(0usize, 1usize), (1, 0)] {
-            let (rows, stride, seed) = (1usize << 11, 3u64, 0xA11A5 ^ owner as u64);
+            let (rows, stride, seed) = (1usize << 11, EXT_DEGREE as u64, 0xA11A5 ^ owner as u64);
             in_indexed_card(owner, || {
                 owner_probe::take();
                 let switched =

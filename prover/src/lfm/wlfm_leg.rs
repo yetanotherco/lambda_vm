@@ -89,8 +89,8 @@ use super::whir_epoch::{
 use super::whir_stacked::{OodWires, StackedChainWires};
 use super::whir_transcript::WhirTranscript;
 use super::wlfm::{
-    WlfmArtifacts, WlfmPrep, WlfmProof, check_bound, check_coverage, digested_columns_head,
-    digested_table_head, statement_head_for,
+    WlfmArtifacts, WlfmPrep, WlfmProof, check_bound, check_closing_coverage, check_coverage,
+    closing_head, digested_columns_head, digested_table_head, statement_head_for,
 };
 use super::word::{LfmWord, ext_word};
 
@@ -120,6 +120,12 @@ pub const fn wlfm_wrap_hash() -> WrapHash {
     WrapHash::Blake3
 }
 
+/// The bus ids a W-leg interns before its front ([`emit_wlfm_leg_digesting`]): every id below.
+const LEG_BUS_IDS: u64 = 64;
+// Every bus id is below the prologue's bound (the largest today; `leg_bus_ids_cover_every_bus`
+// checks the whole enum).
+const _: () = assert!((crate::tables::types::BusId::B2lSpread as u64) < LEG_BUS_IDS);
+
 /// A W-leg's builder with BLAKE3 and the lean tables' compressions.
 pub fn wlfm_leg_builder() -> LfmBuilder {
     LfmBuilder::new()
@@ -130,9 +136,17 @@ pub fn wlfm_leg_builder() -> LfmBuilder {
 /// [`wlfm_leg_builder`] for `child`, with the cap check its deriver named.
 fn child_leg_builder(child: &WlfmChild) -> LfmBuilder {
     let b = wlfm_leg_builder();
-    match child.cap_mux {
+    let b = match child.cap_mux {
         Some(mode) => b.with_cap_mux(mode),
         None => b,
+    };
+    // PoC (review B2): a leg of today's chain (a statement-bound child) reserves the sink, as
+    // its level takes witness multiplicities ([`super::levels::levers_bound`]). Last option:
+    // it allocates address 0.
+    if child.artifacts.bound.is_some() && super::levels::level1_witness_mult_on() {
+        b.with_witness_mult()
+    } else {
+        b
     }
 }
 
@@ -149,7 +163,7 @@ fn trees(layout: &StackedLayout, config: &ChainConfig) -> Vec<std::ops::Range<us
 /// polynomial or fold otherwise than the pinned chain.
 fn child_frame(
     a: &WlfmArtifacts,
-    shapes: &[(usize, usize)],
+    airs: &super::wlfm::WlfmAirs,
 ) -> Result<
     (
         Vec<StackedLayout>,
@@ -157,8 +171,35 @@ fn child_frame(
     ),
     String,
 > {
+    // Review R-ROUTE2-F4 LOW-2: the child's counts are its AIRs' (the native
+    // frame's check), since they now cut the groups' stacks too.
+    let refs = airs.air_refs();
+    if refs.len() != a.counts.len() {
+        return Err(format!(
+            "the child's AIR set has {} tables and its artifacts {} counts",
+            refs.len(),
+            a.counts.len()
+        ));
+    }
+    for (air, &count) in refs.iter().zip(&a.counts) {
+        if air.num_precomputed_columns() != count {
+            return Err(format!(
+                "{}: the child's artifacts count {count} preprocessed columns and the AIR {}",
+                air.name(),
+                air.num_precomputed_columns()
+            ));
+        }
+    }
     match a.prep {
         WlfmPrep::Stacked => {}
+        WlfmPrep::Closing => {
+            let plan: Vec<(usize, &[(usize, usize)])> = a
+                .stacks
+                .iter()
+                .map(|s| (s.group, s.tables.as_slice()))
+                .collect();
+            check_closing_coverage(&a.counts, &a.sizes, &plan)?;
+        }
         WlfmPrep::Digested => {
             check_bound(a)?;
         }
@@ -167,6 +208,9 @@ fn child_frame(
                 "a W-leg verifies a child whose columns are stacked or digested, not evaluated"
                     .into(),
             );
+        }
+        WlfmPrep::ClosingHost => {
+            return Err("a W-leg never verifies a host-verified closing level".into());
         }
     }
     use super::wlfm::WlfmRate;
@@ -187,7 +231,11 @@ fn child_frame(
             .collect();
         check_coverage(&a.counts, &a.sizes, &plan)?;
     }
-    let (layouts, domains) = stacks(shapes, &a.sizes, &a.config).map_err(|e| format!("{e:?}"))?;
+    // The groups' layouts over what each group stacks, derived here from the
+    // child's own artifacts ([`super::wlfm::stacked_shapes`]), so no caller can
+    // hand in the full shapes of a closing child.
+    let stacked = a.stacked_shapes(airs)?;
+    let (layouts, domains) = stacks(&stacked, &a.sizes, &a.config).map_err(|e| format!("{e:?}"))?;
     // No chain emitted under a round form the host refuses.
     super::wlfm::check_wlfm_round_form(a, &layouts)?;
     // Nor a run whose index domain the field lacks: the host verifier refuses
@@ -240,7 +288,7 @@ pub fn emit_wlfm_leg_marked(
     marks: Option<&mut Vec<u32>>,
 ) -> Result<LegCells, String> {
     refuse_digested(child)?;
-    emit_wlfm_leg_digesting(b, child, arena, marks).map(|(leg, _)| leg)
+    emit_wlfm_leg_digesting(b, child, arena, marks, None).map(|(leg, _, _)| leg)
 }
 
 /// ⛔ A digested child ([`WlfmPrep::Digested`]) is verified by the levels'
@@ -258,6 +306,16 @@ fn refuse_digested(child: &WlfmChild) -> Result<(), String> {
     Ok(())
 }
 
+/// What a leg's emission hands its caller: its cells, a digested child's columns digest (`None`
+/// for a stacked one) and, under design B change U, a digested child's identity cells
+/// ([`super::designb_tier::id_as_cells`]): the caller publishes the digest after the child's
+/// words, then the identity ([`publish_leg`]).
+type LegEmitted = (
+    LegCells,
+    Option<super::edsl::WrapDigest>,
+    Option<super::edsl::WrapDigest>,
+);
+
 /// [`emit_wlfm_leg_marked`] for a child of either binding, with the columns
 /// digest of a digested child (`None` for a stacked one), which the caller
 /// must publish after the child's words.
@@ -265,9 +323,28 @@ fn emit_wlfm_leg_digesting(
     b: &mut LfmBuilder,
     child: &WlfmChild,
     arena: ArenaId,
+    marks: Option<&mut Vec<u32>>,
+    catalog: Option<&LegCatalog>,
+) -> Result<LegEmitted, String> {
+    emit_wlfm_leg_entry(b, child, arena, marks, catalog).map(|(emitted, _)| emitted)
+}
+
+/// A catalog leg's entry cells its caller reads: the id (the very cells the child's statement
+/// absorbs) and the walked catalog root when the catalog's root is not a constant.
+type LegEntryCells = (super::edsl::WrapDigest, Option<super::edsl::WrapDigest>);
+
+/// [`emit_wlfm_leg_digesting`], with a catalog leg's entry cells ([`LegEntryCells`]; `None`
+/// without a catalog).
+fn emit_wlfm_leg_entry(
+    b: &mut LfmBuilder,
+    child: &WlfmChild,
+    arena: ArenaId,
     mut marks: Option<&mut Vec<u32>>,
-) -> Result<(LegCells, Option<super::edsl::WrapDigest>), String> {
+    catalog: Option<&LegCatalog>,
+) -> Result<(LegEmitted, Option<LegEntryCells>), String> {
     let a = &child.artifacts;
+    // PoC B census (tests only): the leg's front, each group and the tail as scopes.
+    let census_front = super::builder::census_hook::Scope::new("emit_leaf_front");
     // ⛔ The in-guest walk replays the child's family's hash and no other: a
     // builder under another hash is refused, never walked under the wrong one.
     if b.wrap_hash() != wlfm_wrap_hash() {
@@ -284,12 +361,27 @@ fn emit_wlfm_leg_digesting(
     }
     // A root is the family's digest width in words: one, or two under BLAKE3.
     let dw = super::edsl::digest_words(b) as usize;
+    // Design B: every bus id interned up front, so no table term's body holds a fresh constant
+    // row that depends on which table first reads that bus (leg format change).
+    {
+        let _s = super::builder::census_hook::Scope::new("leg_bus_ids");
+        for id in 0..LEG_BUS_IDS {
+            let _ = b.ext_const(&crate::tables::types::FEE::from(id));
+        }
+    }
     let airs = a.airs();
     let refs = airs.air_refs();
     let shapes = a.shapes(&airs);
-    let (layouts, domains) = child_frame(a, &shapes)?;
+    let (layouts, domains) = child_frame(a, &airs)?;
     let cap = child_planning(&a.config)?;
     let mut at = 0u32;
+    // Route 2, C2b: the child's entry (its id and closing roots) as cells of an
+    // arena of its own, proved a member of the catalog R1; the same cells feed
+    // the statement head, the roots block and every prepared opening below.
+    let entry = match catalog {
+        Some(c) => Some(emit_leg_entry(b, a, c, dw)?),
+        None => None,
+    };
 
     // ---- 1. the front: the public words, the roots (one a round-0 tree), the
     // answers (one a stacked polynomial).
@@ -305,6 +397,20 @@ fn emit_wlfm_leg_digesting(
             }
         })
         .collect();
+    // Design B change U: a digested child's identity as hinted cells, after its words: absorbed
+    // where the constants were (the statement head and the columns-digest head) and published
+    // after the columns digest ([`super::designb_tier`]).
+    let id_cells: Option<super::edsl::WrapDigest> =
+        (super::designb_tier::id_as_cells(a) && entry.is_none()).then(|| {
+            let cells: Vec<Cell> = (0..dw)
+                .map(|_| {
+                    let cell = b.hint_word(arena, at);
+                    at += 1;
+                    cell
+                })
+                .collect();
+            super::edsl::WrapDigest::from_cells(&cells)
+        });
     let num_roots: usize = layouts.iter().map(|l| trees(l, &a.config).len()).sum();
     let num_answers: usize = layouts.iter().map(StackedLayout::num_polys).sum();
     let carried: Vec<Cell> = (0..num_roots * dw)
@@ -328,8 +434,25 @@ fn emit_wlfm_leg_digesting(
     // ---- 2. the statement (the id a constant, the words their lanes), the
     // roots block, the answers, then (z, α, β).
     let mut transcript = WhirTranscript::for_builder(b);
-    for call in statement_head_for(&a.program_id, child.num_public_words) {
-        transcript.absorb_const_bytes(&call);
+    let head = statement_head_for(&a.program_id, child.num_public_words);
+    match (&entry, id_cells) {
+        (None, None) => {
+            for call in &head {
+                transcript.absorb_const_bytes(call);
+            }
+        }
+        // Design B change U: the id call is the hinted id cells (the same 32 bytes).
+        (None, Some(id)) => {
+            transcript.absorb_const_bytes(&head[0]);
+            transcript.absorb_root(b, id);
+            transcript.absorb_const_bytes(&head[2]);
+        }
+        // The id call is the entry's id cells (one 32-byte call, as native).
+        (Some(e), _) => {
+            transcript.absorb_const_bytes(&head[0]);
+            transcript.absorb_root(b, e.id);
+            transcript.absorb_const_bytes(&head[2]);
+        }
     }
     // Each word one 32-byte call of its four lanes' canonical big-endian bytes
     // (`wlfm::word_bytes`).
@@ -341,15 +464,30 @@ fn emit_wlfm_leg_digesting(
     let derived: Vec<LfmWord> = a
         .derived_roots()
         .iter()
-        .flat_map(|root| super::proof_arena::commitment_words_for(root, wrap))
+        .flat_map(|root| super::proof_arena::commitment_words_for(&root[..], wrap))
         .collect();
-    emit_absorb_roots(b, &mut transcript, &carried, &derived);
+    match &entry {
+        None => emit_absorb_roots(b, &mut transcript, &carried, &derived),
+        // The derived roots are the entry's (every stack's roots in order; none
+        // for a closing child, whose roots open on the closing fork).
+        Some(e) => {
+            emit_absorb_roots(b, &mut transcript, &carried, &[]);
+            if a.prep != WlfmPrep::Closing {
+                for root in e.roots.chunks(dw) {
+                    transcript.absorb_root(b, super::edsl::WrapDigest::from_cells(root));
+                }
+            }
+        }
+    }
     #[cfg(test)]
     let late = faults::get() == faults::Fault::AnswersAfterDraws;
     #[cfg(not(test))]
     let late = false;
     if !late {
         for answer in &answers {
+            // Design B census (tests only): one scope per absorbed answer (their count is the
+            // child's polynomial count).
+            let _s = super::builder::census_hook::Scope::new("absorb_answer");
             transcript.absorb_ext(b, *answer);
         }
     }
@@ -366,9 +504,23 @@ fn emit_wlfm_leg_digesting(
     // identity, the number of tables with instruction columns), then each
     // table as its group reaches it.
     let digested = a.digested_tables();
+    // A closing child's per-table prefix counts, in no group's stack (the
+    // native verifier's `outside`, from the same rule); empty elsewhere.
+    let outside = a.outside();
     let mut digest = (a.prep == WlfmPrep::Digested).then(|| {
         let mut d = WhirTranscript::for_builder(b);
-        d.absorb_const_bytes(&digested_columns_head(&a.program_id, digested.len()));
+        let head = digested_columns_head(&a.program_id, digested.len());
+        match id_cells {
+            None => d.absorb_const_bytes(&head),
+            // Design B change U: the identity's 32 bytes from the hinted cells (the tag is a
+            // multiple of four bytes, so the cells' halves land as they stand).
+            Some(id) => {
+                let tag = head.len() - a.program_id.len() - 8;
+                d.absorb_const_bytes(&head[..tag]);
+                d.absorb_root(b, id);
+                d.absorb_const_bytes(&head[tag + a.program_id.len()..]);
+            }
+        }
         d
     });
     #[cfg(test)]
@@ -383,11 +535,18 @@ fn emit_wlfm_leg_digesting(
     let mut digested_at = 0usize;
 
     super::verify_stamps::mark_part_end(b.emitted());
+    #[cfg(test)]
+    super::verify_stamps::poc_mark(|| "front".into(), b.emitted());
 
     // ---- 3. every group, on its fork.
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
+    // A closing child: each table's point and prefix values, kept for the
+    // closing fork after the last group (`WlfmPrep::Closing`).
+    let mut closing_entries: Vec<(usize, u8, Vec<Ext>, Vec<Ext>)> = Vec::new();
     let (mut root_at, mut answer_at) = (0usize, 0usize);
+    drop(census_front);
     for (g, tables) in a.groups().iter().enumerate() {
+        let _census_group = super::builder::census_hook::Scope::new("emit_leaf_group");
         let start = a.group_start(g);
         let owned = Shapes::build(&refs, &shapes, tables)?;
         let table_shapes = owned.table_shapes();
@@ -405,7 +564,7 @@ fn emit_wlfm_leg_digesting(
                     .flat_map(|s| s.tables.iter())
                     .find(|&&(table, _)| table == t)
                     .map_or(0, |&(_, n)| n);
-                if a.prep == WlfmPrep::Digested {
+                if matches!(a.prep, WlfmPrep::Digested | WlfmPrep::Closing) {
                     return Ok(PreprocessedPlan {
                         settled: 0,
                         route: PreprocessedRoute::None,
@@ -453,7 +612,12 @@ fn emit_wlfm_leg_digesting(
             z,
             &ladder,
             beta,
+            None,
+            None,
+            None,
         );
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| format!("g{g}.argue"), b.emitted());
 
         // The group's opening, against its own root cells, its answers carried
         // at its own commit-time point — the front's cells, never a second copy.
@@ -498,22 +662,33 @@ fn emit_wlfm_leg_digesting(
                 }
             })
             .collect();
-        emit_group_walk_chains(
-            b,
-            &mut fork,
-            &[GroupChainWires {
-                layout,
-                chains: &chains,
-                shape: &chain,
-                domain: &domains[g],
-                ood: Some(OodWires {
-                    point: &point,
-                    answers: group_answers,
-                }),
-            }],
-            &[tables.len()],
-            &walk,
-        );
+        let group_wires = GroupChainWires {
+            layout,
+            chains: &chains,
+            shape: &chain,
+            domain: &domains[g],
+            ood: Some(OodWires {
+                point: &point,
+                answers: group_answers,
+            }),
+        };
+        if outside.is_empty() {
+            emit_group_walk_chains(b, &mut fork, &[group_wires], &[tables.len()], &walk);
+        } else {
+            // A closing child: the group's stack holds each table's columns
+            // `count..width` ([`super::wlfm::stacked_shapes`]); its prefix
+            // claims are the closing opening's, below.
+            let kept: Vec<usize> = tables.iter().map(|&t| outside[t]).collect();
+            super::whir_epoch::emit_group_walk_chains_kept(
+                b,
+                &mut fork,
+                &group_wires,
+                &walk,
+                &kept,
+            )?;
+        }
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| format!("g{g}.open"), b.emitted());
 
         // A digested child: each of the group's tables with instruction
         // columns into the columns digest, in table order: its index, height
@@ -521,9 +696,20 @@ fn emit_wlfm_leg_digesting(
         // it, each column read where the host's evaluated check reads it.
         if let Some(d) = digest.as_mut() {
             while digested_at < digested.len() && tables.contains(&digested[digested_at].0) {
+                // Design B census (tests only): one scope per digested table.
+                let _s = super::builder::census_hook::Scope::new("digest_table");
                 let (t, num_vars, count) = digested[digested_at];
                 let slot = t - start;
                 let targets = super::wlfm::prefix_targets(&owned.layouts[slot], count)?;
+                // Under witness multiplicities the send counts stay out of the
+                // digest (`wlfm::digested_columns`, the host's rule too).
+                let keep = super::wlfm::digested_columns(
+                    a.witness_mult,
+                    owned.layouts[slot].interactions(),
+                    count,
+                )?;
+                let targets: Vec<usize> = keep.iter().map(|&c| targets[c]).collect();
+                let count = targets.len();
                 let column_at = walk.column_at(slot);
                 let point: Vec<Ext> = walk.points[slot].clone();
                 let values: Vec<Ext> = targets
@@ -574,19 +760,43 @@ fn emit_wlfm_leg_digesting(
             }
         }
 
+        if a.prep == WlfmPrep::Closing {
+            for &t in tables {
+                let count = a.counts[t];
+                if count == 0 {
+                    continue;
+                }
+                let slot = t - start;
+                // Review R-G2 L1: the closing claim takes the table's first `count` committed
+                // columns as its prefix; that holds only while each preprocessed column is read
+                // at its own index (the native check's rule, `check_closing_prefix`).
+                super::wlfm::check_closing_prefix(t, &owned.layouts[slot], count)?;
+                let column_at = walk.column_at(slot);
+                closing_entries.push((
+                    t,
+                    a.table_num_vars[t],
+                    walk.points[slot].clone(),
+                    walk.values[column_at..column_at + count].to_vec(),
+                ));
+            }
+        }
+
         // Its prepared stack, against the derived roots held as constants:
         // each table's prefix at that table's point. Prepared roots carry no
         // answers: the verifier derives them, so each is a codeword.
-        for stack in a.stacks.iter().filter(|s| s.group == g) {
+        for (k, stack) in a.stacks.iter().enumerate().filter(|(_, s)| s.group == g) {
             let shape = wlfm_chain_shape(&a.config, stack.layout.n_stack());
             let held =
                 hint_group_chains_shaped(b, arena, &mut at, stack.layout.num_polys(), &shape);
-            let roots: Vec<Cell> = stack
-                .roots
-                .iter()
-                .flat_map(|root| super::proof_arena::commitment_words_for(root, wrap))
-                .map(|word| b.digest_const(word).as_cell())
-                .collect();
+            let roots: Vec<Cell> = match &entry {
+                Some(e) => e.stack_roots(a, k, dw),
+                None => stack
+                    .roots
+                    .iter()
+                    .flat_map(|root| super::proof_arena::commitment_words_for(&root[..], wrap))
+                    .map(|word| b.digest_const(word).as_cell())
+                    .collect(),
+            };
             let openings: Vec<_> = held
                 .storage
                 .iter()
@@ -639,15 +849,131 @@ fn emit_wlfm_leg_digesting(
             m.push(at);
         }
         super::verify_stamps::mark_part_end(b.emitted());
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| format!("g{g}.end"), b.emitted());
+    }
+
+    let _census_tail = super::builder::census_hook::Scope::new("emit_leaf_tail");
+    // ---- 3b. a closing child's one prepared stack (`WlfmPrep::Closing`), on
+    // the closing fork (index = the group count): every table's head, point
+    // and prefix values absorbed, then one stacked opening against the
+    // derived roots held as constants.
+    if a.prep == WlfmPrep::Closing {
+        let [stack] = a.stacks.as_slice() else {
+            return Err("a closing child has one prepared stack".into());
+        };
+        let want: Vec<(usize, usize)> = closing_entries
+            .iter()
+            .map(|(t, _, _, values)| (*t, values.len()))
+            .collect();
+        if want != stack.tables {
+            return Err(format!(
+                "the closing absorb lists {want:?}; the closing stack settles {:?}",
+                stack.tables
+            ));
+        }
+        #[cfg(test)]
+        super::whir_chain::onechain_steps::mark(
+            b,
+            super::whir_chain::onechain_steps::Step::Closing,
+        );
+        let mut fork = transcript.clone();
+        fork.absorb_const_bytes(&(a.sizes.len() as u64).to_le_bytes());
+        fork.absorb_const_bytes(&closing_head(closing_entries.len()));
+        for (t, num_vars, point, values) in &closing_entries {
+            fork.absorb_const_bytes(&digested_table_head(*t, *num_vars, values.len()));
+            if !fork.on_word_boundary() {
+                return Err(format!(
+                    "the closing fork reaches table {t}'s point off a 4-byte boundary"
+                ));
+            }
+            for coordinate in point {
+                fork.absorb_ext(b, *coordinate);
+            }
+            for value in values {
+                fork.absorb_ext(b, *value);
+            }
+        }
+        let shape = wlfm_chain_shape(&a.config, stack.layout.n_stack());
+        let held = hint_group_chains_shaped(b, arena, &mut at, stack.layout.num_polys(), &shape);
+        let roots: Vec<Cell> = match &entry {
+            Some(e) => e.stack_roots(a, 0, dw),
+            None => stack
+                .roots
+                .iter()
+                .flat_map(|root| super::proof_arena::commitment_words_for(root, wrap))
+                .map(|word| b.digest_const(word).as_cell())
+                .collect(),
+        };
+        let openings: Vec<_> = held
+            .storage
+            .iter()
+            .map(super::whir_chain::RoundStorage::openings)
+            .collect();
+        let rounds: Vec<Vec<super::whir_chain::ChainRoundWires<'_>>> = held
+            .storage
+            .iter()
+            .zip(&openings)
+            .map(|(chain, (current, next))| chain.wires(current, next))
+            .collect();
+        let stack_trees = trees(&stack.layout, &a.config);
+        let chains: Vec<StackedChainWires<'_>> = held
+            .runs
+            .iter()
+            .enumerate()
+            .map(|(i, run)| {
+                let at = run_trees(&stack_trees, run);
+                StackedChainWires {
+                    rounds: &rounds[i],
+                    roots: &roots[dw * at.start..dw * at.end],
+                    final_value: held.finals[i],
+                }
+            })
+            .collect();
+        let mut points: Vec<&[Ext]> = Vec::new();
+        let mut values: Vec<Ext> = Vec::new();
+        for (_, _, point, vals) in &closing_entries {
+            points.extend(std::iter::repeat_n(point.as_slice(), vals.len()));
+            values.extend_from_slice(vals);
+        }
+        #[cfg(test)]
+        let checked = faults::get() != faults::Fault::SkipClosingOpening;
+        #[cfg(not(test))]
+        let checked = true;
+        if checked {
+            super::whir_stacked::emit_stacked_verify_chains(
+                b,
+                &mut fork,
+                &stack.layout,
+                &chains,
+                &points,
+                &values,
+                None,
+                &shape,
+                &stack.domain,
+            );
+        }
+        if let Some(m) = marks {
+            m.push(at);
+        }
+        super::verify_stamps::mark_part_end(b.emitted());
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| "closing".into(), b.emitted());
     }
 
     // ---- 4. the closure, against the PUBLIC balance of the hinted words.
     let mut sum = b.ext_const(&FEE::zero());
     for (p, q) in &outputs {
+        // Design B census (tests only): one scope per group's share.
+        let _s = super::builder::census_hook::Scope::new("tail_share");
         let share = emit_share(b, *p, *q);
         sum = b.eadd(sum, share);
     }
-    let target = emit_public_balance(b, &publics, z, alpha);
+    let target = {
+        // Design B census (tests only): the balance of the hinted words, a body of its own.
+        let _s = super::builder::census_hook::Scope::new("public_balance");
+        emit_public_balance(b, &publics, z, alpha)
+    };
     #[cfg(test)]
     let closed = faults::get() != faults::Fault::SkipClosure;
     #[cfg(not(test))]
@@ -661,18 +987,28 @@ fn emit_wlfm_leg_digesting(
             digested.len()
         ));
     }
-    let digest = digest.as_mut().map(|d| d.state_digest(b));
+    let digest = digest.as_mut().map(|d| {
+        // Design B census (tests only): the columns digest's squeeze, a body of its own.
+        let _s = super::builder::census_hook::Scope::new("digest_final");
+        d.state_digest_wide(b)
+    });
+    #[cfg(test)]
+    super::verify_stamps::poc_mark(|| "closure".into(), b.emitted());
     b.set_arena_len(arena, at);
     #[cfg(test)]
     if let Some(fresh) = fresh_arena {
         b.set_arena_len(fresh, fresh_at);
     }
     Ok((
-        LegCells {
-            publics,
-            z_alpha: (z, alpha),
-        },
-        digest,
+        (
+            LegCells {
+                publics,
+                z_alpha: (z, alpha),
+            },
+            digest,
+            id_cells,
+        ),
+        entry.map(|e| (e.id, e.root)),
     ))
 }
 
@@ -684,7 +1020,7 @@ pub fn wlfm_leg_arena(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWor
     let airs = a.airs();
     let refs = airs.air_refs();
     let shapes = a.shapes(&airs);
-    let (layouts, _) = child_frame(a, &shapes)?;
+    let (layouts, _) = child_frame(a, &airs)?;
     let cap = child_planning(&a.config)?;
     if proof.public_words.len() != child.num_public_words {
         return Err(format!(
@@ -710,13 +1046,16 @@ pub fn wlfm_leg_arena(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWor
         return Err("the proof's groups or prepared openings are not the child's".into());
     }
     let mut words: Vec<LfmWord> = proof.public_words.iter().map(|(_, w)| *w).collect();
+    if super::designb_tier::id_as_cells(a) {
+        words.extend(super::designb_tier::id_words(&a.program_id));
+    }
     let wrap = wlfm_wrap_hash();
     words.extend(
         proof
             .proof
             .roots
             .iter()
-            .flat_map(|root| super::proof_arena::commitment_words_for(root, wrap)),
+            .flat_map(|root| super::proof_arena::commitment_words_for(&root[..], wrap)),
     );
     words.extend(proof.commit_ood.iter().map(ext_word));
     for (g, tables) in a.groups().iter().enumerate() {
@@ -750,6 +1089,28 @@ pub fn wlfm_leg_arena(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWor
             )?;
         }
     }
+    if a.prep == WlfmPrep::Closing {
+        words.extend(wlfm_leg_closing(child, &proof.prepared[0])?);
+    }
+    Ok(words)
+}
+
+/// A closing child's last arena part ([`WlfmPrep::Closing`]): its one
+/// closing opening's chains, after every group's words.
+pub fn wlfm_leg_closing(
+    child: &WlfmChild,
+    opening: &multilinear::stacked_eval::StackedProof<GoldilocksField, GoldilocksExtension>,
+) -> Result<Vec<LfmWord>, String> {
+    let a = &child.artifacts;
+    let [stack] = a.stacks.as_slice() else {
+        return Err("a closing child has one prepared stack".into());
+    };
+    if a.prep != WlfmPrep::Closing || stack.group != a.sizes.len() {
+        return Err("not a closing child".into());
+    }
+    let shape = wlfm_chain_shape(&a.config, stack.layout.n_stack());
+    let mut words = Vec::new();
+    push_chains(&mut words, opening, stack.layout.num_polys(), &shape)?;
     Ok(words)
 }
 
@@ -764,8 +1125,7 @@ pub fn wlfm_leg_front(
 ) -> Result<Vec<LfmWord>, String> {
     let a = &child.artifacts;
     let airs = a.airs();
-    let shapes = a.shapes(&airs);
-    let (layouts, _) = child_frame(a, &shapes)?;
+    let (layouts, _) = child_frame(a, &airs)?;
     if public_words.len() != child.num_public_words {
         return Err(format!(
             "the proof publishes {} words and the child {}",
@@ -784,11 +1144,14 @@ pub fn wlfm_leg_front(
         ));
     }
     let mut words: Vec<LfmWord> = public_words.iter().map(|(_, w)| *w).collect();
+    if super::designb_tier::id_as_cells(a) {
+        words.extend(super::designb_tier::id_words(&a.program_id));
+    }
     let wrap = wlfm_wrap_hash();
     words.extend(
         roots
             .iter()
-            .flat_map(|root| super::proof_arena::commitment_words_for(root, wrap)),
+            .flat_map(|root| super::proof_arena::commitment_words_for(&root[..], wrap)),
     );
     words.extend(answers.iter().map(ext_word));
     Ok(words)
@@ -811,7 +1174,7 @@ pub fn wlfm_leg_group(
     let airs = a.airs();
     let refs = airs.air_refs();
     let shapes = a.shapes(&airs);
-    let (layouts, _) = child_frame(a, &shapes)?;
+    let (layouts, _) = child_frame(a, &airs)?;
     let cap = child_planning(&a.config)?;
     let tables = a
         .groups()
@@ -868,14 +1231,198 @@ pub(crate) fn levels_leg_program_marked(
     leg_program_marked(child)
 }
 
+/// A catalog leg (route 2's C2b; design W's join takes it over the W list): a leg whose child is
+/// a catalog entry. The
+/// child's program id and closing roots (every stack's roots, in stack order)
+/// are not program constants: they are cells of an arena of their own
+/// ([`leg_catalog_arena`]), hashed into the entry's leaf and walked up a hinted
+/// Merkle path to `r1`, the program's one constant
+/// ([`super::l1_catalog::emit_membership`]). The very same cells feed the
+/// child's statement head, its roots block and its prepared openings, so the
+/// entry proved a member is the one verified. A leg of this mode is one
+/// program for every child of the same shapes.
+#[derive(Clone, Debug)]
+pub(crate) struct LegCatalog {
+    /// The level-1 class tag of the catalog's leaves.
+    pub class_tag: u64,
+    /// The catalog root as the program's constant, or `None`: the walked root is handed to the
+    /// caller, who binds it (design W's join publishes it and the verifier supplies the root of
+    /// the pinned list as that word, so the program does not depend on the list).
+    pub r1: Option<[u8; 32]>,
+    /// The catalog's depth (path length).
+    pub depth: usize,
+}
+
+/// The entry's cells a catalog leg reads ([`emit_leg_entry`]).
+struct LegEntry {
+    id: super::edsl::WrapDigest,
+    /// The walked catalog root when the catalog's root is not a constant ([`LegCatalog::r1`]).
+    root: Option<super::edsl::WrapDigest>,
+    /// Every stack's roots in stack order, `dw` cells a root.
+    roots: Vec<Cell>,
+}
+
+impl LegEntry {
+    /// Stack `k`'s root cells.
+    fn stack_roots(&self, a: &WlfmArtifacts, k: usize, dw: usize) -> Vec<Cell> {
+        let from: usize = a.stacks[..k].iter().map(|s| s.roots.len()).sum();
+        self.roots[from * dw..(from + a.stacks[k].roots.len()) * dw].to_vec()
+    }
+}
+
+/// The child's entry as cells of a new arena (the id, every stack's roots,
+/// the index bits low first, the siblings leaf level first), its leaf proved a
+/// member of `c.r1`. Refuses a digested child (its columns digest names the
+/// id as a constant).
+fn emit_leg_entry(
+    b: &mut LfmBuilder,
+    a: &WlfmArtifacts,
+    c: &LegCatalog,
+    dw: usize,
+) -> Result<LegEntry, String> {
+    if a.prep == WlfmPrep::Digested {
+        return Err("a catalog leg takes a stacked or closing child, not a digested one".into());
+    }
+    if dw != 2 {
+        return Err("a catalog leg reads two-word BLAKE3 digests".into());
+    }
+    let n_roots: usize = a.stacks.iter().map(|s| s.roots.len()).sum();
+    let arena = b.declare_arena(leg_catalog_words(a, c.depth) as u32);
+    let mut at = 0u32;
+    let mut word = |b: &mut LfmBuilder| {
+        at += 1;
+        b.hint_word(arena, at - 1)
+    };
+    let digest = |b: &mut LfmBuilder, word: &mut dyn FnMut(&mut LfmBuilder) -> Cell| {
+        let cells = [word(b), word(b)];
+        super::edsl::WrapDigest::from_cells(&cells)
+    };
+    let id = digest(b, &mut word);
+    let roots: Vec<super::edsl::WrapDigest> = (0..n_roots).map(|_| digest(b, &mut word)).collect();
+    let bits: Vec<super::builder::Bit> = (0..c.depth)
+        .map(|_| {
+            let x = super::builder::Felt(word(b).0);
+            let sq = b.mul(x, x);
+            b.assert_eq(sq, x);
+            super::builder::Bit(x.addr())
+        })
+        .collect();
+    let siblings: Vec<super::edsl::WrapDigest> =
+        (0..c.depth).map(|_| digest(b, &mut word)).collect();
+    let root = match &c.r1 {
+        Some(r1) => {
+            super::l1_catalog::emit_membership(b, c.class_tag, id, &roots, &bits, &siblings, r1);
+            None
+        }
+        None => Some(super::l1_catalog::emit_membership_root(
+            b,
+            c.class_tag,
+            id,
+            &roots,
+            &bits,
+            &siblings,
+        )),
+    };
+    Ok(LegEntry {
+        id,
+        root,
+        roots: roots.iter().flat_map(|r| r.cells().to_vec()).collect(),
+    })
+}
+
+/// A catalog leg's entry arena's length.
+pub(crate) fn leg_catalog_words(a: &WlfmArtifacts, depth: usize) -> usize {
+    let n_roots: usize = a.stacks.iter().map(|s| s.roots.len()).sum();
+    2 + 2 * n_roots + depth + 2 * depth
+}
+
+/// The entry arena of a catalog leg over `a` ([`LegCatalog`]): the entry's id
+/// and roots, the index's bits low first, the path's siblings leaf level first.
+#[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
+pub(crate) fn leg_catalog_arena(
+    entry: &super::l1_catalog::Entry,
+    index: usize,
+    path: &[[u8; 32]],
+) -> Vec<LfmWord> {
+    let wrap = wlfm_wrap_hash();
+    let mut words: Vec<LfmWord> = Vec::new();
+    for d in std::iter::once(&entry.id).chain(&entry.roots) {
+        words.extend(super::proof_arena::commitment_words_for(d, wrap));
+    }
+    for l in 0..path.len() {
+        words.push(super::word::base_word(crate::tables::types::FE::from(
+            ((index >> l) & 1) as u64,
+        )));
+    }
+    for d in path {
+        words.extend(super::proof_arena::commitment_words_for(d, wrap));
+    }
+    words
+}
+
+/// The child's catalog entry: its program id and every stack's roots in order. The catalog is
+/// BLAKE3's 32-byte prototype; it is not built under `blake2b-320`.
+#[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn leg_entry_of(a: &WlfmArtifacts) -> super::l1_catalog::Entry {
+    super::l1_catalog::Entry {
+        id: a.program_id,
+        roots: a
+            .stacks
+            .iter()
+            .flat_map(|s| s.roots.iter().copied())
+            .collect(),
+    }
+}
+
+/// Design W: a catalog leg over the closing child `child` emitted into the caller's builder over
+/// `arena`, its entry arena declared right after it ([`leg_catalog_arena`]'s words); returns the
+/// leg's cells and the entry's cells ([`LegEntryCells`]): the child's identity, the very cells its
+/// statement head absorbed and its entry's leaf hashed, for the caller to publish, and the walked
+/// catalog root when `catalog` states none, for the caller to bind.
+pub(crate) fn emit_wlfm_leg_catalog(
+    b: &mut LfmBuilder,
+    child: &WlfmChild,
+    arena: ArenaId,
+    catalog: &LegCatalog,
+) -> Result<(LegCells, LegEntryCells), String> {
+    refuse_digested(child)?;
+    let ((leg, _, _), entry) = emit_wlfm_leg_entry(b, child, arena, None, Some(catalog))?;
+    Ok((leg, entry.ok_or("a catalog leg without its entry")?))
+}
+
+/// The catalog leg's program over `child` ([`LegCatalog`]): [`wlfm_leg_program`]
+/// with the entry as data. Its arenas: the leg's ([`wlfm_leg_arena`]), then the
+/// entry's ([`leg_catalog_arena`]).
+#[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
+pub(crate) fn wlfm_leg_program_catalog(
+    child: &WlfmChild,
+    catalog: &LegCatalog,
+) -> Result<LfmProgram, String> {
+    if catalog.r1.is_none() {
+        return Err("a catalog leg's own program binds a constant catalog root".into());
+    }
+    let mut b = child_leg_builder(child);
+    let arena = b.declare_arena(0);
+    let (leg, digest, id) = emit_wlfm_leg_digesting(&mut b, child, arena, None, Some(catalog))?;
+    publish_leg(&mut b, &leg, digest, id);
+    finish_program(b)
+}
+
+/// The arena's parts a leg over `child` lands: its front, each group, and a
+/// closing child's closing opening.
+pub(crate) fn arena_parts(child: &WlfmChild) -> usize {
+    child.artifacts.sizes.len() + 1 + usize::from(child.artifacts.prep == WlfmPrep::Closing)
+}
+
 fn leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
     let mut marks = Vec::new();
-    let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks))?;
-    publish_leg(&mut b, &leg, digest);
+    let (leg, digest, id) = emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks), None)?;
+    publish_leg(&mut b, &leg, digest, id);
     let program = finish_program(b)?;
-    if marks.len() != child.artifacts.sizes.len() + 1
+    if marks.len() != arena_parts(child)
         || marks.last().copied() != program.arena_schema.lens.first().copied()
     {
         return Err(format!(
@@ -895,8 +1442,8 @@ pub(crate) fn leg_arena_marks(child: &WlfmChild) -> Result<Vec<u32>, String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
     let mut marks = Vec::new();
-    emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks))?;
-    if marks.len() != child.artifacts.sizes.len() + 1 {
+    emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks), None)?;
+    if marks.len() != arena_parts(child) {
         return Err(format!(
             "the leg's arena marks {marks:?} are not its front and its {} groups",
             child.artifacts.sizes.len()
@@ -917,17 +1464,25 @@ pub(crate) fn cluster_join_leg(
     b: &mut LfmBuilder,
     child: &WlfmChild,
     arena: ArenaId,
-) -> Result<(LegCells, super::edsl::WrapDigest), String> {
+) -> Result<
+    (
+        LegCells,
+        super::edsl::WrapDigest,
+        Option<super::edsl::WrapDigest>,
+    ),
+    String,
+> {
     if child.artifacts.prep != WlfmPrep::Digested {
         return Err(format!(
             "the range join's digesting leg takes a digested leaf, not one under {:?}",
             child.artifacts.prep
         ));
     }
-    let (leg, digest) = emit_wlfm_leg_digesting(b, child, arena, None)?;
+    let (leg, digest, id) = emit_wlfm_leg_digesting(b, child, arena, None, None)?;
     Ok((
         leg,
         digest.ok_or("a digested leaf's leg yields its columns digest")?,
+        id,
     ))
 }
 
@@ -968,20 +1523,26 @@ pub(crate) fn levels_leg_program_unadmitted(child: &WlfmChild) -> Result<LfmProg
 fn leg_builder(child: &WlfmChild) -> Result<LfmBuilder, String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
-    let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, None)?;
-    publish_leg(&mut b, &leg, digest);
+    let (leg, digest, id) = emit_wlfm_leg_digesting(&mut b, child, arena, None, None)?;
+    publish_leg(&mut b, &leg, digest, id);
     Ok(b)
 }
 
 /// A leg's program's publics: the child's words in order, each as a whole
-/// word, then, for a digested child, its columns digest's words.
-fn publish_leg(b: &mut LfmBuilder, leg: &LegCells, digest: Option<super::edsl::WrapDigest>) {
+/// word, then, for a digested child, its columns digest's words, then, under design B change U,
+/// the child's identity cells ([`super::designb_tier`]).
+fn publish_leg(
+    b: &mut LfmBuilder,
+    leg: &LegCells,
+    digest: Option<super::edsl::WrapDigest>,
+    id: Option<super::edsl::WrapDigest>,
+) {
     for word in &leg.publics {
         let packed = b.pack_word([word.lanes[0], word.lanes[1], word.lanes[2], word.lanes[3]]);
         b.public(packed);
     }
-    if let Some(digest) = digest {
-        for &cell in digest.cells() {
+    for extra in [digest, id].into_iter().flatten() {
+        for &cell in extra.cells() {
             b.public(cell);
         }
     }
@@ -995,14 +1556,20 @@ pub fn wlfm_leg_words(child: &WlfmChild) -> usize {
             WlfmPrep::Digested => DIGEST_PUBLIC_WORDS,
             _ => 0,
         }
+        + if super::designb_tier::id_as_cells(&child.artifacts) {
+            super::designb_tier::ID_WORDS
+        } else {
+            0
+        }
 }
 
-/// The words a digested child's columns digest is published as: a BLAKE3
-/// digest's two words of four `u32` lanes, all 256 bits of the transcript's
-/// state. Not fewer: the prover influences both inputs the host compares, so
-/// the digest must resist collisions at twice the 128-bit target
+/// The words a digested child's columns digest is published as: the
+/// transcript's node-width state in words of four `u32` lanes, two (256 bits)
+/// at 32-byte nodes and three (the whole 320-bit BLAKE2b-320 state) under
+/// `blake2b-320`. Not fewer: the prover influences both inputs the host
+/// compares, so the digest must resist collisions at the security target
 /// (`wlfm::digested_columns_digest`).
-pub const DIGEST_PUBLIC_WORDS: usize = 2;
+pub const DIGEST_PUBLIC_WORDS: usize = super::edsl::NODE_WORDS;
 
 /// A W-LFM child's batched planning: its argue batched, its GKR ladder one
 /// tree layer a step. The W-LFM levels prove under the pinned block format's
@@ -1035,6 +1602,11 @@ pub(crate) mod faults {
         /// The closure's assert (the tables' shares against the words'
         /// `LfmPublic` balance) left out.
         SkipClosure,
+        /// A closing child's closing opening (piece 3b) left unchecked: its
+        /// words still read, its chains not verified (F4's mutant, review
+        /// R-ROUTE2-F4 MED-2: the closing piece is the leg's only check of
+        /// the instruction prefix).
+        SkipClosingOpening,
     }
 
     std::thread_local! {
@@ -1043,6 +1615,20 @@ pub(crate) mod faults {
 
     pub(crate) fn get() -> Fault {
         FAULT.with(std::cell::Cell::get)
+    }
+
+    /// Sets this thread's fault until the guard drops (closing chain piece 3's mutant).
+    pub(crate) fn set(fault: Fault) -> FaultGuard {
+        FAULT.with(|f| f.set(fault));
+        FaultGuard
+    }
+
+    pub(crate) struct FaultGuard;
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            FAULT.with(|f| f.set(Fault::None));
+        }
     }
 
     /// A digested child's columns digest, mutated: each fault a test must
@@ -1121,6 +1707,26 @@ mod ladder_tests {
             double.format.argue = config.format.argue.with_ladder(GkrLadder::Double);
             let refused = super::child_planning(&double).expect_err("refused");
             assert!(refused.contains("one tree layer"), "{rate:?}: {refused}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bus_id_tests {
+    /// Every bus id the enum knows is below the leg's prologue bound, so no table term's bus id
+    /// is interned outside the prologue.
+    #[test]
+    fn leg_bus_ids_cover_every_bus() {
+        use crate::tables::types::BusId;
+        let ids: Vec<u64> = (0..4096u64)
+            .filter(|&v| BusId::try_from(v).is_ok())
+            .collect();
+        assert!(!ids.is_empty());
+        for v in ids {
+            assert!(
+                v < super::LEG_BUS_IDS,
+                "bus id {v} is past the leg prologue"
+            );
         }
     }
 }

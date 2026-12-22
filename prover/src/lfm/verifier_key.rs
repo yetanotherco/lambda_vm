@@ -19,9 +19,29 @@ use crate::genesis::genesis_stack_plan_with_count;
 use crate::tables::{decode, page::PageConfig, page_w, trace_builder::Traces};
 
 /// Version 1: entries only. Version 2 adds the inputs index
-/// ([`VerifierKey::inputs`]). Both are read.
+/// ([`VerifierKey::inputs`]). Version 3 adds, after the ELF digest, the digest
+/// of the design B release macros the key pins ([`VerifierKey::designb_macros`]);
+/// it is written only for a key that pins them. Every version, 1 to 7, is read.
 const MAGIC_V1: &[u8; 8] = b"LVKEY\0\0\x01";
 const MAGIC: &[u8; 8] = b"LVKEY\0\0\x02";
+const MAGIC_V3: &[u8; 8] = b"LVKEY\0\0\x03";
+/// Version 4 (design B change U, [`super::designb_tier`]): after the ELF digest a flags byte (bit 0:
+/// a macro pin, bit 1: a tier-file pin), then the macros' digest and the tier file's digest, each
+/// when flagged; the rest as version 2. Written only for a key that pins a tier file.
+const MAGIC_V4: &[u8; 8] = b"LVKEY\0\0\x04";
+/// Version 5 (design B change U on two cards): version 4's layout, its flags byte with bit 2 (a
+/// RANGE tier-file pin, [`super::designb_tier::TierFile::range_rule`]) set and that file's digest
+/// after the tier file's. Written only for a key that pins a range tier file.
+const MAGIC_V5: &[u8; 8] = b"LVKEY\0\0\x05";
+/// Version 6 (design B's level-1 ROM pinned): version 5's layout, its flags byte with bit 3 (a ROM
+/// pin, [`VerifierKey::designb_rom`]) set and the ROM file's digest after the range tier file's;
+/// bits 0 to 2 as version 5's, each optional. Written only for a key that pins a ROM.
+const MAGIC_V6: &[u8; 8] = b"LVKEY\0\0\x06";
+/// Version 7 (design B's K / C bundle pinned, kcsound stage 3): version 6's layout, its flags byte
+/// with bit 4 (a K / C bundle pin, [`VerifierKey::designb_kc_bundle`]) set and the bundle file's
+/// digest after the ROM's; bits 0 to 3 as version 6's, each optional. Written only for a key that
+/// pins a bundle.
+const MAGIC_V7: &[u8; 8] = b"LVKEY\0\0\x07";
 
 pub(crate) type KeyEntries = BTreeMap<[u8; 32], Vec<Commitment>>;
 
@@ -31,6 +51,25 @@ pub(crate) enum KeyMode<'a> {
     Host,
     Read(&'a VerifierKey),
     Capture(&'a mut KeyEntries),
+    /// Design B's key verifier: [`Self::Read`] by the stack's inputs alone, and a stack the
+    /// key's inputs index lacks is refused by name (no column is built, nothing committed).
+    Strict(&'a VerifierKey),
+    /// Design B's release key build: a stack the key lacks is committed on the host and
+    /// recorded in the key by its inputs and its column digest (the release sweep's statements,
+    /// whatever their page-group order). Only that sweep, a test, makes it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    CaptureInputs(&'a std::sync::Mutex<VerifierKey>),
+}
+
+impl KeyMode<'_> {
+    /// The trusted key this mode reads, if any.
+    #[cfg_attr(feature = "blake2b-320", allow(dead_code))]
+    pub(crate) fn verifier_key(&self) -> Option<&VerifierKey> {
+        match self {
+            KeyMode::Read(k) | KeyMode::Strict(k) => Some(k),
+            _ => None,
+        }
+    }
 }
 
 /// A key file is trusted like the verifier binary and the guest ELF. A
@@ -38,9 +77,11 @@ pub(crate) enum KeyMode<'a> {
 /// from a proof file. A key entry is found by its stack's inputs (the ELF,
 /// tag, config, shapes and page configs, [`stack_inputs_digest`]) without
 /// building any column, or else by the digest of the full stack (config,
-/// shapes and columns). Both rely on BLAKE3 collision resistance; the inputs
-/// lookup also relies on this build's column builders being the ones that
-/// wrote the key, which the inputs digest's bump rule keeps.
+/// shapes and columns). Both rely on BLAKE3 second-preimage resistance
+/// against the key's trusted entries: a proof can only lead the verifier to
+/// a digest of verifier-built data, never choose an entry. The inputs lookup
+/// also relies on this build's column builders being the ones that wrote the
+/// key, which the inputs digest's bump rule keeps.
 #[derive(Debug)]
 pub struct VerifierKey {
     format: blake3::Hash,
@@ -50,6 +91,23 @@ pub struct VerifierKey {
     /// each to its entry's stack digest. A verifier that finds its stack here
     /// takes the entry's roots without building the stack's columns.
     inputs: BTreeMap<[u8; 32], [u8; 32]>,
+    /// The digest of the design B release macros this key pins (a `DBMAC003` file's,
+    /// `designb_host::sched2::MacroFile`); `None`: no macro file is accepted with it.
+    designb_macros: Option<[u8; 32]>,
+    /// The digest of the design B change-U tier file this key pins (a `DBTIER01` file's,
+    /// [`super::designb_tier::TierFile::digest`]); `None`: no tier file is accepted with it.
+    designb_tiers: Option<[u8; 32]>,
+    /// The digest of the design B change-U RANGE tier file this key pins (a `DBTIERR1` file's:
+    /// the chain above a two-card range join); `None`: no range tier file is accepted with it.
+    designb_range_tiers: Option<[u8; 32]>,
+    /// BLAKE3 of the design B level-1 ROM file (`DBROM002`, `LAMBDA_DESIGNB_KEY`) this key pins:
+    /// the bytes the verifier parses are held to it
+    /// ([`super::designb_host::verify::check_rom_pin`]); `None`: no ROM is accepted with it.
+    designb_rom: Option<[u8; 32]>,
+    /// BLAKE3 of the design B K / C bundle file (`LVKCB1`, `LAMBDA_DESIGNB_KC_BUNDLE`) this key
+    /// pins: the bytes the verifier parses are held to it
+    /// ([`super::designb_host::verify::check_kc_pin`]); `None`: no bundle is accepted with it.
+    designb_kc_bundle: Option<[u8; 32]>,
 }
 
 /// Both published envelopes and compression profiles use the same base
@@ -110,19 +168,33 @@ fn canonical_stacks(
         .collect()
 }
 
-/// One prepared stack: the dense pages in base order, then DECODE, in the
-/// one prepared group. Only the shapes and columns enter its column digest.
+/// One prepared stack: DECODE and the dense pages in the page group's order
+/// ([`crate::block_whir::slot_plan::page_group_order`]: tallest first, ties in AIR order, DECODE
+/// before the pages, the pages in base order), the order the verifier lists the statement's
+/// prepared group in (N1, the key miss). Only the shapes and columns enter its column digest.
 fn prepared_stack(
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
     config: &ChainConfig,
     dense: &[&PageConfig],
     instructions: &decode::Instructions,
 ) -> Result<(blake3::Hash, blake3::Hash, GroupStack), String> {
-    let prepared: Vec<_> = dense
-        .iter()
-        .map(|page| page_w::preprocessed_columns(page))
-        .chain(std::iter::once(decode::preprocessed_columns(instructions)))
+    let mut tables: Vec<(Option<&PageConfig>, Vec<Vec<crate::tables::types::FE>>)> =
+        std::iter::once((None, decode::preprocessed_columns(instructions)))
+            .chain(
+                dense
+                    .iter()
+                    .map(|&page| (Some(page), page_w::preprocessed_columns(page))),
+            )
+            .collect();
+    crate::block_whir::slot_plan::page_group_order(&mut tables, |(_, cols)| {
+        cols.first()
+            .map_or(0, |c| c.len().trailing_zeros() as usize)
+    });
+    let pages: Vec<Option<&PageConfig>> = tables.iter().map(|(page, _)| *page).collect();
+    let prepared: Vec<_> = tables
+        .into_iter()
+        .map(|(_, cols)| cols)
         .enumerate()
         .collect();
     let group = (0..prepared.len() as u32).collect();
@@ -131,16 +203,7 @@ fn prepared_stack(
     let stack = stacks.pop().expect("the canonical stack includes DECODE");
     let shapes = stack.shapes();
     let digest = stack_digest(config, &shapes, &stack.columns);
-    let inputs = stack_inputs_digest(
-        elf_digest,
-        tag,
-        config,
-        &shapes,
-        dense
-            .iter()
-            .map(|&page| Some(page))
-            .chain(std::iter::once(None)),
-    );
+    let inputs = stack_inputs_digest(elf_digest, tag, config, &shapes, pages);
     Ok((inputs, digest, stack))
 }
 
@@ -152,7 +215,72 @@ impl VerifierKey {
             elf: blake3::hash(elf),
             entries: BTreeMap::new(),
             inputs: BTreeMap::new(),
+            designb_macros: None,
+            designb_tiers: None,
+            designb_range_tiers: None,
+            designb_rom: None,
+            designb_kc_bundle: None,
         }
+    }
+
+    /// The digest of the design B K / C bundle file this key pins, if any.
+    pub fn designb_kc_bundle(&self) -> Option<[u8; 32]> {
+        self.designb_kc_bundle
+    }
+
+    /// This key pinning the design B K / C bundle file of BLAKE3 digest `digest` (a version-7 key).
+    pub fn with_designb_kc_bundle(mut self, digest: [u8; 32]) -> Self {
+        self.designb_kc_bundle = Some(digest);
+        self
+    }
+
+    /// The ELF digest this key was made for.
+    pub fn elf_digest(&self) -> blake3::Hash {
+        self.elf
+    }
+
+    /// The digest of the design B level-1 ROM file this key pins, if any.
+    pub fn designb_rom(&self) -> Option<[u8; 32]> {
+        self.designb_rom
+    }
+
+    /// This key pinning the design B level-1 ROM file of BLAKE3 digest `digest` (a version-6 key).
+    pub fn with_designb_rom(mut self, digest: [u8; 32]) -> Self {
+        self.designb_rom = Some(digest);
+        self
+    }
+
+    /// The digest of the design B change-U range tier file this key pins, if any.
+    pub fn designb_range_tiers(&self) -> Option<[u8; 32]> {
+        self.designb_range_tiers
+    }
+
+    /// This key pinning the design B range tier file of digest `digest` (a version-5 key).
+    pub fn with_designb_range_tiers(mut self, digest: [u8; 32]) -> Self {
+        self.designb_range_tiers = Some(digest);
+        self
+    }
+
+    /// The digest of the design B change-U tier file this key pins, if any.
+    pub fn designb_tiers(&self) -> Option<[u8; 32]> {
+        self.designb_tiers
+    }
+
+    /// This key pinning the design B tier file of digest `digest` (a version-4 key).
+    pub fn with_designb_tiers(mut self, digest: [u8; 32]) -> Self {
+        self.designb_tiers = Some(digest);
+        self
+    }
+
+    /// The digest of the design B release macros this key pins, if any.
+    pub fn designb_macros(&self) -> Option<[u8; 32]> {
+        self.designb_macros
+    }
+
+    /// This key pinning the design B release macros of digest `digest` (a version-3 key).
+    pub fn with_designb_macros(mut self, digest: [u8; 32]) -> Self {
+        self.designb_macros = Some(digest);
+        self
     }
 
     /// Commit the canonical prepared stacks for this ELF under the published format.
@@ -185,14 +313,26 @@ impl VerifierKey {
     /// digests. Version 2 then has a little-endian u32 count of inputs pairs,
     /// each a 32-byte inputs digest and the 32-byte stack digest of an entry.
     /// Each entry to EOF has a 32-byte stack digest, a little-endian u32 root
-    /// count and that many 32-byte roots.
+    /// count and that many roots of the build's node width (32 bytes, 40
+    /// under `blake2b-320`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(bytes);
         let magic = reader.take(MAGIC.len())?;
-        let indexed = if magic == MAGIC {
-            true
+        // `flagged`: the flags byte's version (4 to 7); 0: none.
+        let (indexed, pinned, flagged) = if magic == MAGIC {
+            (true, false, 0)
+        } else if magic == MAGIC_V3 {
+            (true, true, 0)
+        } else if magic == MAGIC_V4 {
+            (true, false, 4)
+        } else if magic == MAGIC_V5 {
+            (true, false, 5)
+        } else if magic == MAGIC_V6 {
+            (true, false, 6)
+        } else if magic == MAGIC_V7 {
+            (true, false, 7)
         } else if magic == MAGIC_V1 {
-            false
+            (false, false, 0)
         } else {
             return Err("unknown verifier key magic or version".into());
         };
@@ -203,6 +343,62 @@ impl VerifierKey {
         };
         let format = digest(&mut reader)?;
         let elf = digest(&mut reader)?;
+        let flags = match flagged {
+            4 => {
+                let f = reader.take(1)?[0];
+                if f & !3 != 0 || f & 2 == 0 {
+                    return Err(format!("a version-4 verifier key's flags byte {f:#x}"));
+                }
+                f
+            }
+            5 => {
+                let f = reader.take(1)?[0];
+                if f & !7 != 0 || f & 4 == 0 {
+                    return Err(format!("a version-5 verifier key's flags byte {f:#x}"));
+                }
+                f
+            }
+            6 => {
+                let f = reader.take(1)?[0];
+                if f & !15 != 0 || f & 8 == 0 {
+                    return Err(format!("a version-6 verifier key's flags byte {f:#x}"));
+                }
+                f
+            }
+            7 => {
+                let f = reader.take(1)?[0];
+                if f & !31 != 0 || f & 16 == 0 {
+                    return Err(format!("a version-7 verifier key's flags byte {f:#x}"));
+                }
+                f
+            }
+            _ => u8::from(pinned),
+        };
+        let designb_macros = if flags & 1 != 0 {
+            Some(*digest(&mut reader)?.as_bytes())
+        } else {
+            None
+        };
+        let designb_tiers = if flags & 2 != 0 {
+            Some(*digest(&mut reader)?.as_bytes())
+        } else {
+            None
+        };
+        let designb_range_tiers = if flags & 4 != 0 {
+            Some(*digest(&mut reader)?.as_bytes())
+        } else {
+            None
+        };
+        let designb_rom = if flags & 8 != 0 {
+            Some(*digest(&mut reader)?.as_bytes())
+        } else {
+            None
+        };
+        let designb_kc_bundle = if flags & 16 != 0 {
+            Some(*digest(&mut reader)?.as_bytes())
+        } else {
+            None
+        };
         let mut inputs = BTreeMap::new();
         if indexed {
             let count = u32::from_le_bytes(reader.take(4)?.try_into().unwrap());
@@ -218,10 +414,15 @@ impl VerifierKey {
         while reader.left() != 0 {
             let stack = *digest(&mut reader)?.as_bytes();
             let count = u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) as usize;
-            let len = count.checked_mul(32).ok_or("too many verifier key roots")?;
+            // A root is a whole WHIR node: 32 bytes, 40 under `blake2b-320`
+            // ([`Self::to_bytes`] writes each root whole).
+            let width = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+            let len = count
+                .checked_mul(width)
+                .ok_or("too many verifier key roots")?;
             let roots = reader
                 .take(len)?
-                .chunks_exact(32)
+                .chunks_exact(width)
                 .map(|root| root.try_into().unwrap())
                 .collect();
             if entries.insert(stack, roots).is_some() {
@@ -239,14 +440,59 @@ impl VerifierKey {
             elf,
             entries,
             inputs,
+            designb_macros,
+            designb_tiers,
+            designb_range_tiers,
+            designb_rom,
+            designb_kc_bundle,
         })
     }
 
     /// Encode the key, ordering the unique entries by stack digest.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = MAGIC.to_vec();
+        let mut bytes = match (
+            self.designb_macros,
+            self.designb_tiers,
+            self.designb_range_tiers,
+            self.designb_rom,
+        ) {
+            _ if self.designb_kc_bundle.is_some() => MAGIC_V7.to_vec(),
+            (_, _, _, Some(_)) => MAGIC_V6.to_vec(),
+            (_, _, Some(_), None) => MAGIC_V5.to_vec(),
+            (_, Some(_), None, None) => MAGIC_V4.to_vec(),
+            (Some(_), None, None, None) => MAGIC_V3.to_vec(),
+            (None, None, None, None) => MAGIC.to_vec(),
+        };
         bytes.extend_from_slice(self.format.as_bytes());
         bytes.extend_from_slice(self.elf.as_bytes());
+        if self.designb_tiers.is_some()
+            || self.designb_range_tiers.is_some()
+            || self.designb_rom.is_some()
+            || self.designb_kc_bundle.is_some()
+        {
+            bytes.push(
+                u8::from(self.designb_macros.is_some())
+                    | (u8::from(self.designb_tiers.is_some()) << 1)
+                    | (u8::from(self.designb_range_tiers.is_some()) << 2)
+                    | (u8::from(self.designb_rom.is_some()) << 3)
+                    | (u8::from(self.designb_kc_bundle.is_some()) << 4),
+            );
+        }
+        if let Some(m) = &self.designb_macros {
+            bytes.extend_from_slice(m);
+        }
+        if let Some(t) = &self.designb_tiers {
+            bytes.extend_from_slice(t);
+        }
+        if let Some(t) = &self.designb_range_tiers {
+            bytes.extend_from_slice(t);
+        }
+        if let Some(r) = &self.designb_rom {
+            bytes.extend_from_slice(r);
+        }
+        if let Some(k) = &self.designb_kc_bundle {
+            bytes.extend_from_slice(k);
+        }
         let count = u32::try_from(self.inputs.len()).expect("a key's inputs count fits");
         bytes.extend_from_slice(&count.to_le_bytes());
         for (by, stack) in &self.inputs {
@@ -262,7 +508,7 @@ impl VerifierKey {
         bytes
     }
 
-    fn check(&self, elf: &[u8]) -> Result<(), String> {
+    pub(crate) fn check(&self, elf: &[u8]) -> Result<(), String> {
         if self.format != verifier_format() {
             return Err("verifier key format differs from this verifier's".into());
         }
@@ -274,6 +520,29 @@ impl VerifierKey {
 
     pub(super) fn roots(&self, digest: &blake3::Hash) -> Option<&[Commitment]> {
         self.entries.get(digest.as_bytes()).map(Vec::as_slice)
+    }
+
+    /// Records a stack committed on the host: its roots under its column digest, and its
+    /// inputs digest pointing at that entry ([`KeyMode::CaptureInputs`]).
+    pub(crate) fn insert_by_inputs(
+        &mut self,
+        inputs: &blake3::Hash,
+        stack: &blake3::Hash,
+        roots: Vec<Commitment>,
+    ) -> Result<(), String> {
+        if let Some(old) = self.entries.get(stack.as_bytes())
+            && *old != roots
+        {
+            return Err("one stack digest with two sets of roots".into());
+        }
+        if let Some(old) = self.inputs.get(inputs.as_bytes())
+            && old != stack.as_bytes()
+        {
+            return Err("one inputs digest for two stacks".into());
+        }
+        self.entries.insert(*stack.as_bytes(), roots);
+        self.inputs.insert(*inputs.as_bytes(), *stack.as_bytes());
+        Ok(())
     }
 
     /// The roots of the entry whose stack has these inputs
@@ -311,7 +580,7 @@ impl VerifierKey {
         range: bool,
     ) -> Result<&'a [u8], String> {
         self.check(elf)?;
-        file.verify_prepared(elf, compression, range, KeyMode::Read(self))?;
+        file.verify_prepared(elf, compression, range, self.read_mode())?;
         Ok(&file.statement.public_output)
     }
 
@@ -327,8 +596,20 @@ impl VerifierKey {
         self.check(elf)?;
         let output = EthrexOutput::decode(&file.statement.public_output)?;
         output.check_chain_config(chain_config_hash)?;
-        file.verify_prepared(elf, compression, range, KeyMode::Read(self))?;
+        file.verify_prepared(elf, compression, range, self.read_mode())?;
         Ok(output)
+    }
+
+    /// How a verification reads this key: by each stack's inputs, refusing a stack the key
+    /// lacks by name, when the design B release key is given (its verifier builds no prepared
+    /// column, [`KeyMode::Strict`]); else [`KeyMode::Read`]. The ROM file is not parsed here: a
+    /// verify holds it to this key's pin first ([`super::designb_host::verify::check_rom_pin`]).
+    pub(crate) fn read_mode(&self) -> KeyMode<'_> {
+        #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+        if super::designb_host::verify::rom_given() {
+            return KeyMode::Strict(self);
+        }
+        KeyMode::Read(self)
     }
 }
 
@@ -450,13 +731,194 @@ pub(super) fn check_default_proof(
 mod tests {
     use super::*;
 
+    /// A key round-trips its roots whole at the build's node width: several
+    /// distinct roots whose every byte, the tail of a 40-byte node included,
+    /// is nonzero and differs, come back equal (the reader once took 32 bytes
+    /// a root while the writer wrote 40), and a cut last byte is refused.
+    #[test]
+    fn a_key_round_trips_whole_node_width_roots() {
+        let root = |seed: u8| -> Commitment {
+            core::array::from_fn(|i| seed.wrapping_mul(31).wrapping_add(i as u8 + 1))
+        };
+        let mut entries = KeyEntries::new();
+        entries.insert([1u8; 32], vec![root(1), root(2), root(3)]);
+        entries.insert([2u8; 32], vec![root(4)]);
+        let key = VerifierKey {
+            format: blake3::hash(b"format"),
+            elf: blake3::hash(b"elf"),
+            entries,
+            inputs: BTreeMap::from([([9u8; 32], [2u8; 32])]),
+            designb_macros: None,
+            designb_tiers: None,
+            designb_range_tiers: None,
+            designb_rom: None,
+            designb_kc_bundle: None,
+        };
+        let bytes = key.to_bytes();
+        assert_eq!(
+            &bytes[..8],
+            MAGIC,
+            "a key without a macro pin stays version 2"
+        );
+        let back = VerifierKey::from_bytes(&bytes).expect("a written key reads back");
+        assert_eq!(back.entries, key.entries);
+        assert_eq!(back.inputs, key.inputs);
+        assert_eq!(back.designb_macros, None);
+        assert_eq!(back.to_bytes(), bytes);
+        assert!(VerifierKey::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        // A version-3 key: the macro pin after the ELF digest, the rest as version 2.
+        let pinned = VerifierKey::from_bytes(&bytes)
+            .expect("the key")
+            .with_designb_macros([7u8; 32]);
+        let v3 = pinned.to_bytes();
+        assert_eq!(&v3[..8], MAGIC_V3);
+        assert_eq!(&v3[8 + 64..8 + 96], &[7u8; 32]);
+        assert_eq!(&v3[8 + 96..], &bytes[8 + 64..]);
+        let back = VerifierKey::from_bytes(&v3).expect("a version-3 key reads back");
+        assert_eq!(back.designb_macros(), Some([7u8; 32]));
+        assert_eq!((back.entries, back.inputs), (key.entries, key.inputs));
+        assert!(VerifierKey::from_bytes(&v3[..8 + 80]).is_err());
+        // A version-4 key: the flags byte, the macro pin, the tier pin, the rest as version 2;
+        // with no macro pin, the tier pin alone.
+        let v4 = VerifierKey::from_bytes(&v3)
+            .expect("the key")
+            .with_designb_tiers([9u8; 32])
+            .to_bytes();
+        assert_eq!(&v4[..8], MAGIC_V4);
+        assert_eq!(v4[8 + 64], 3);
+        assert_eq!(&v4[8 + 65..8 + 97], &[7u8; 32]);
+        assert_eq!(&v4[8 + 97..8 + 129], &[9u8; 32]);
+        assert_eq!(&v4[8 + 129..], &bytes[8 + 64..]);
+        let back = VerifierKey::from_bytes(&v4).expect("a version-4 key reads back");
+        assert_eq!(back.designb_macros(), Some([7u8; 32]));
+        assert_eq!(back.designb_tiers(), Some([9u8; 32]));
+        assert_eq!(back.to_bytes(), v4);
+        let tiers_only = VerifierKey::from_bytes(&bytes)
+            .expect("the key")
+            .with_designb_tiers([9u8; 32])
+            .to_bytes();
+        assert_eq!(tiers_only[8 + 64], 2);
+        let back = VerifierKey::from_bytes(&tiers_only).expect("reads back");
+        assert_eq!(
+            (back.designb_macros(), back.designb_tiers()),
+            (None, Some([9u8; 32]))
+        );
+        // A flags byte with no tier pin, or an unknown bit, is refused.
+        for f in [0u8, 1, 4, 6] {
+            let mut bad = tiers_only.clone();
+            bad[8 + 64] = f;
+            assert!(VerifierKey::from_bytes(&bad).is_err(), "flags {f}");
+        }
+        // A version-5 key: the range tier pin after the tier pin; a version-4 key reads no range
+        // pin, and a version-5 flags byte without bit 2 is refused.
+        let v5 = VerifierKey::from_bytes(&v4)
+            .expect("the key")
+            .with_designb_range_tiers([5u8; 32])
+            .to_bytes();
+        assert_eq!(&v5[..8], MAGIC_V5);
+        assert_eq!(v5[8 + 64], 7);
+        assert_eq!(&v5[8 + 97..8 + 129], &[9u8; 32]);
+        assert_eq!(&v5[8 + 129..8 + 161], &[5u8; 32]);
+        assert_eq!(&v5[8 + 161..], &bytes[8 + 64..]);
+        let back = VerifierKey::from_bytes(&v5).expect("a version-5 key reads back");
+        assert_eq!(
+            (
+                back.designb_macros(),
+                back.designb_tiers(),
+                back.designb_range_tiers()
+            ),
+            (Some([7u8; 32]), Some([9u8; 32]), Some([5u8; 32]))
+        );
+        assert_eq!(back.to_bytes(), v5);
+        assert_eq!(
+            VerifierKey::from_bytes(&v4).unwrap().designb_range_tiers(),
+            None
+        );
+        for f in [3u8, 8, 15] {
+            let mut bad = v5.clone();
+            bad[8 + 64] = f;
+            assert!(VerifierKey::from_bytes(&bad).is_err(), "v5 flags {f}");
+        }
+        // A version-6 key: the ROM pin after the range tier pin; with the ROM pin alone, the flags
+        // byte is 8 and the ROM digest follows it; a version-6 flags byte without bit 3, or with
+        // an unknown bit, is refused; a version-5 key reads no ROM pin.
+        let v6 = VerifierKey::from_bytes(&v5)
+            .expect("the key")
+            .with_designb_rom([3u8; 32])
+            .to_bytes();
+        assert_eq!(&v6[..8], MAGIC_V6);
+        assert_eq!(v6[8 + 64], 15);
+        assert_eq!(&v6[8 + 129..8 + 161], &[5u8; 32]);
+        assert_eq!(&v6[8 + 161..8 + 193], &[3u8; 32]);
+        assert_eq!(&v6[8 + 193..], &bytes[8 + 64..]);
+        let back = VerifierKey::from_bytes(&v6).expect("a version-6 key reads back");
+        assert_eq!(back.designb_rom(), Some([3u8; 32]));
+        assert_eq!(back.designb_range_tiers(), Some([5u8; 32]));
+        assert_eq!(back.to_bytes(), v6);
+        assert_eq!(VerifierKey::from_bytes(&v5).unwrap().designb_rom(), None);
+        let rom_only = VerifierKey::from_bytes(&bytes)
+            .expect("the key")
+            .with_designb_rom([3u8; 32])
+            .to_bytes();
+        assert_eq!((&rom_only[..8], rom_only[8 + 64]), (&MAGIC_V6[..], 8));
+        assert_eq!(&rom_only[8 + 65..8 + 97], &[3u8; 32]);
+        let back = VerifierKey::from_bytes(&rom_only).expect("reads back");
+        assert_eq!(
+            (
+                back.designb_macros(),
+                back.designb_tiers(),
+                back.designb_rom()
+            ),
+            (None, None, Some([3u8; 32]))
+        );
+        for f in [7u8, 16, 24] {
+            let mut bad = v6.clone();
+            bad[8 + 64] = f;
+            assert!(VerifierKey::from_bytes(&bad).is_err(), "v6 flags {f}");
+        }
+        // A version-7 key: the K / C bundle pin after the ROM pin (flags bit 4); a version-7
+        // flags byte without bit 4, or with an unknown bit, is refused; a version-6 key reads no
+        // bundle pin (and one with bit 4 set is refused above).
+        let v7 = VerifierKey::from_bytes(&v6)
+            .expect("the key")
+            .with_designb_kc_bundle([6u8; 32])
+            .to_bytes();
+        assert_eq!(&v7[..8], MAGIC_V7);
+        assert_eq!(v7[8 + 64], 31);
+        assert_eq!(&v7[8 + 161..8 + 193], &[3u8; 32]);
+        assert_eq!(&v7[8 + 193..8 + 225], &[6u8; 32]);
+        assert_eq!(&v7[8 + 225..], &bytes[8 + 64..]);
+        let back = VerifierKey::from_bytes(&v7).expect("a version-7 key reads back");
+        assert_eq!(
+            (back.designb_rom(), back.designb_kc_bundle()),
+            (Some([3u8; 32]), Some([6u8; 32]))
+        );
+        assert_eq!(back.to_bytes(), v7);
+        assert_eq!(
+            VerifierKey::from_bytes(&v6).unwrap().designb_kc_bundle(),
+            None
+        );
+        for f in [15u8, 32, 47] {
+            let mut bad = v7.clone();
+            bad[8 + 64] = f;
+            assert!(VerifierKey::from_bytes(&bad).is_err(), "v7 flags {f}");
+        }
+        // A version-6 key relabelled version 7 (its flags byte lacks bit 4): refused.
+        let mut mix = v6.clone();
+        mix[..8].copy_from_slice(MAGIC_V7);
+        assert!(
+            VerifierKey::from_bytes(&mix).is_err(),
+            "a v6 body under the v7 magic"
+        );
+    }
+
     /// Every input of a prepared stack's columns moves its inputs digest:
     /// the ELF, the tag, the config, the shapes, the table order and kinds, and each
     /// page's base, privacy and bytes. A key hit is then a hit on the same
     /// columns.
     #[test]
     fn the_stack_inputs_digest_reads_every_input() {
-        let elf = [5u8; 32];
+        let elf = [5u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
         let tag = block_format_tag(&BlockFormat::DEFAULT);
         let config = BlockFormat::DEFAULT.chain_config(&[]);
         let page = PageConfig::with_data(0x1000, vec![1, 2, 3]);
@@ -472,7 +934,7 @@ mod tests {
         );
         let mut changed = Vec::new();
         changed.push(stack_inputs_digest(
-            &[6u8; 32],
+            &[6u8; multilinear::whir_hash::WHIR_DIGEST_BYTES],
             &tag,
             &config,
             &shapes,
@@ -563,12 +1025,12 @@ mod tests {
     /// stack with two dense pages beside a fixture's DECODE, under a fixed
     /// tag and config (so the pins do not depend on the security posture).
     const PINNED: [&str; 3] = [
-        "basic-program: e375118ecc582c913fc5ea701b164d9ffa335d4a7565e212044ac352fc2443f0 -> \
+        "basic-program: 7ddb741fe34963a8302a4a852c22ae336bc39df1139d89d99aba55241660a359 -> \
          1b1cf39291874d52395c1d3e7fac5d0dd629c39bf5f596ee0ed3d96f2548d613",
-        "poc_rodata_commit: 814a8ef90cb3f3f5aad994741e3a87741567cc1a5c42f58c6cd08710ee29d3ad -> \
+        "poc_rodata_commit: b89515366b1c60fbcf21e02d9f3a37c0ee7b70e35483de6e9443a326a0b5854b -> \
          89377acab95d7c712893f5301a2b14aec4983b66ca11d2186410692f019dcbae",
         "dense pages + basic-program DECODE: \
-         a05f5c1bc4ff61b87fd47e9b471043958697aab5a82f3113941ee0cb7ff8cac7 -> \
+         799ee47672bd1bc3e2cf70b7848fc2421b68f1b1c87aa9cbc7ef45220ed70276 -> \
          a272a2a70cd573ded0aef598fe0e2c3cc2cd90bb2bdd4d51876bb2bf01c2e41d",
     ];
 
@@ -605,7 +1067,7 @@ mod tests {
                     PageConfig::with_data(0x5_0000, bytes[..1000].to_vec()),
                 ];
                 let (inputs, digest, _) = prepared_stack(
-                    &[9; 32],
+                    &[9; multilinear::whir_hash::WHIR_DIGEST_BYTES],
                     b"pinned tag",
                     &config,
                     &[&pages[0], &pages[1]],
@@ -657,5 +1119,61 @@ mod tests {
             both.roots_by_inputs(&blake3::Hash::from_bytes([7; 32]))
                 .is_none()
         );
+    }
+
+    /// N1 (D-ROUTE2-FIXED-ADMISSION section 3, the key miss): a key built from the ELF ALONE
+    /// (`CENSUS_ELF`) holds one entry and finds each census proof's (`CENSUS_FILES`) prepared
+    /// stack by its inputs (no column built, no host commit), and the keyed verifier accepts. Prints
+    /// `N1KEY` with the warm median of the plan's `plan base fixed columns` part (`N1_ITERS` runs).
+    #[test]
+    #[ignore = "N1: needs CENSUS_ELF + CENSUS_FILES; verifies census proofs; box CPU"]
+    fn an_elf_only_key_finds_the_census_stacks_by_their_inputs() {
+        use super::super::verify_stamps::record_with_census;
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let iters: usize = std::env::var("N1_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let key = VerifierKey::from_elf(&elf).expect("the ELF key");
+        let key = VerifierKey::from_bytes(&key.to_bytes()).expect("the serialized key");
+        assert_eq!(key.stack_count(), 1, "one entry");
+        println!(
+            "N1KEY key: {} entries, {} inputs, {} B",
+            key.stack_count(),
+            key.inputs.len(),
+            key.to_bytes().len()
+        );
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let (compression, file) =
+                BlockLevelsFile::from_published(&bytes, None).expect("a block proof");
+            let mut fixed = Vec::new();
+            for it in 0..iters {
+                let (verdict, stamps, census) =
+                    record_with_census(|| key.verify(&elf, &file, compression, false));
+                verdict.unwrap_or_else(|e| panic!("{path}: the keyed verifier accepts: {e}"));
+                assert!(
+                    census.contains(&"plan prepared stacks found by their inputs: 1".to_string()),
+                    "{path}: found by inputs: {census:?}"
+                );
+                let part = stamps
+                    .iter()
+                    .find(|s| s.step == "plan base fixed columns")
+                    .map(|s| s.secs)
+                    .expect("the plan's base fixed columns part");
+                if it > 0 || iters == 1 {
+                    fixed.push(part);
+                }
+            }
+            fixed.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "N1KEY {path}: found by inputs 1; plan base fixed columns warm median {:.4} s (n {})",
+                fixed[fixed.len() / 2],
+                fixed.len()
+            );
+        }
     }
 }

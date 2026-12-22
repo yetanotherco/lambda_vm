@@ -816,6 +816,7 @@ fn statement_with_heap_at(
         fused_memory: [0, 0],
         word_memory: CPU_WORD_TABLES,
         call_tables: Vec::new(),
+        split: None,
     };
     (statement, tables)
 }

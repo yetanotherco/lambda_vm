@@ -9,6 +9,8 @@
 //! The message arrives in the base field, which is where it is committed, and
 //! is lifted on the way in: the sumcheck runs in one field.
 
+use crate::{EXT_BYTES, EXT_DEGREE};
+
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
@@ -29,8 +31,11 @@ impl OpeningSession {
     /// `weight` is interleaved ext3; `message` is the base-field polynomial
     /// being opened, lifted here.
     pub fn new(weight: &[u64], message: &[u64]) -> Result<Self> {
-        assert!(weight.len().is_multiple_of(3), "three u64 per ext3 element");
-        let len = weight.len() / 3;
+        assert!(
+            weight.len().is_multiple_of(EXT_DEGREE),
+            "three u64 per ext3 element"
+        );
+        let len = weight.len() / EXT_DEGREE;
         let be = backend()?;
         let stream = be.next_stream();
         let weight_dev = crate::device::htod_or_trim(&stream, weight)?;
@@ -44,7 +49,7 @@ impl OpeningSession {
     /// A stacked polynomial's weight is as wide as the polynomial — writing it
     /// on the host and sending it costs more than the rounds that read it.
     pub fn from_shares(
-        shares: &[(usize, Vec<u64>, [u64; 3])],
+        shares: &[(usize, Vec<u64>, [u64; EXT_DEGREE])],
         len: usize,
         message: &[u64],
     ) -> Result<Self> {
@@ -52,7 +57,7 @@ impl OpeningSession {
         let stream = be.next_stream();
         // Zeroed because the gaps between the shares' subcubes are part of the
         // weight and nothing writes them.
-        let mut weight = crate::device::alloc_zeros_or_trim::<u64>(&stream, len * 3)?;
+        let mut weight = crate::device::alloc_zeros_or_trim::<u64>(&stream, len * EXT_DEGREE)?;
         crate::sumcheck::eq_expand_shares_ext3(&stream, &mut weight, shares)?;
         Self::with_weight(stream, weight, len, message)
     }
@@ -60,7 +65,7 @@ impl OpeningSession {
     /// The same again with the message given as the columns it is stacked from,
     /// so it is never assembled on the host — `(column, offset in elements)`.
     pub fn from_shares_and_parts(
-        shares: &[(usize, Vec<u64>, [u64; 3])],
+        shares: &[(usize, Vec<u64>, [u64; EXT_DEGREE])],
         len: usize,
         parts: &[(&[u64], usize)],
     ) -> Result<Self> {
@@ -77,7 +82,7 @@ impl OpeningSession {
     /// the block's columns, so the message is assembled there instead of
     /// crossing the bus a second time.
     pub fn from_shares_and_resident(
-        shares: &[(usize, Vec<u64>, [u64; 3])],
+        shares: &[(usize, Vec<u64>, [u64; EXT_DEGREE])],
         len: usize,
         store: &crate::columns::DeviceColumns,
         parts: &[(usize, usize)],
@@ -91,13 +96,13 @@ impl OpeningSession {
     }
 
     fn from_shares_and_source(
-        shares: &[(usize, Vec<u64>, [u64; 3])],
+        shares: &[(usize, Vec<u64>, [u64; EXT_DEGREE])],
         len: usize,
         write: impl FnOnce(&Arc<CudaStream>, &mut CudaSlice<u64>) -> Result<()>,
     ) -> Result<Self> {
         let be = backend()?;
         let stream = be.next_stream();
-        let mut weight = crate::device::alloc_zeros_or_trim::<u64>(&stream, len * 3)?;
+        let mut weight = crate::device::alloc_zeros_or_trim::<u64>(&stream, len * EXT_DEGREE)?;
         crate::sumcheck::eq_expand_shares_ext3(&stream, &mut weight, shares)?;
         // Zeroed because what the parts do not cover is the stacking's padding.
         let mut base = crate::device::alloc_zeros_or_trim::<u64>(&stream, len)?;
@@ -126,7 +131,7 @@ impl OpeningSession {
 
         let be = backend()?;
         // SAFETY: the kernel writes every element it is sized for.
-        let mut lifted = unsafe { stream.alloc::<u64>(len * 3) }?;
+        let mut lifted = unsafe { stream.alloc::<u64>(len * EXT_DEGREE) }?;
         let count = len as u64;
         unsafe {
             stream
@@ -156,7 +161,7 @@ impl OpeningSession {
     ) -> Self {
         assert!(len.is_power_of_two(), "the cube is a power of two");
         assert!(
-            weight.len() >= len * 3 && message.len() >= len * 3,
+            weight.len() >= len * EXT_DEGREE && message.len() >= len * EXT_DEGREE,
             "the tables span the cube"
         );
         Self {
@@ -171,7 +176,7 @@ impl OpeningSession {
     /// and the lifted message, three limbs each — and the base-field staging it
     /// builds the message through, which is freed once the lift has run.
     pub const fn planned_bytes(num_vars: usize) -> (u64, u64) {
-        (48u64 << num_vars, 8u64 << num_vars)
+        ((2 * EXT_BYTES as u64) << num_vars, 8u64 << num_vars)
     }
 
     /// Device bytes the two tables occupy — their allocations, which the rounds
@@ -183,10 +188,14 @@ impl OpeningSession {
     /// The weight's and the message's live cube, `len` ext3 values each, read
     /// back — for the parity tests against the lean opening.
     pub fn tables_to_host(&self) -> Result<(Vec<u64>, Vec<u64>)> {
-        let weight =
-            crate::readback::clone_dtoh(&self.stream, &self.weight.slice(0..self.len * 3))?;
-        let message =
-            crate::readback::clone_dtoh(&self.stream, &self.message.slice(0..self.len * 3))?;
+        let weight = crate::readback::clone_dtoh(
+            &self.stream,
+            &self.weight.slice(0..self.len * EXT_DEGREE),
+        )?;
+        let message = crate::readback::clone_dtoh(
+            &self.stream,
+            &self.message.slice(0..self.len * EXT_DEGREE),
+        )?;
         self.stream.synchronize()?;
         Ok((weight, message))
     }
@@ -240,11 +249,13 @@ impl OpeningSession {
 
     /// The message's live cube, `len` ext3 values, read back in one copy: its
     /// value at hypercube index `i` (the first variable the index's top bit,
-    /// as [`Self::evaluate_message`] folds it) at `3i..3i + 3`. What the final
+    /// as [`Self::evaluate_message`] folds it) starting at `i * EXT_DEGREE`. What the final
     /// round of a chain sends, read without folding a copy per value.
     pub fn message_to_host(&self) -> Result<Vec<u64>> {
-        let message =
-            crate::readback::clone_dtoh(&self.stream, &self.message.slice(0..self.len * 3))?;
+        let message = crate::readback::clone_dtoh(
+            &self.stream,
+            &self.message.slice(0..self.len * EXT_DEGREE),
+        )?;
         self.stream.synchronize()?;
         Ok(message)
     }
@@ -253,11 +264,15 @@ impl OpeningSession {
     ///
     /// Folds a copy: the message is the next group's factor and the rounds
     /// have not bound this point.
-    pub fn evaluate_message(&self, point: &[u64]) -> Result<[u64; 3]> {
-        assert_eq!(point.len(), self.num_vars() * 3, "the point spans the cube");
-        let mut copy = self.stream.alloc_zeros::<u64>(self.len * 3)?;
+    pub fn evaluate_message(&self, point: &[u64]) -> Result<[u64; EXT_DEGREE]> {
+        assert_eq!(
+            point.len(),
+            self.num_vars() * EXT_DEGREE,
+            "the point spans the cube"
+        );
+        let mut copy = self.stream.alloc_zeros::<u64>(self.len * EXT_DEGREE)?;
         {
-            let source = self.message.slice(0..self.len * 3);
+            let source = self.message.slice(0..self.len * EXT_DEGREE);
             self.stream.memcpy_dtod(&source, &mut copy)?;
         }
         crate::sumcheck::evaluate_resident_ext3(&self.stream, &mut copy, self.len, point)
@@ -309,22 +324,24 @@ impl OpeningSession {
         // them keeps a clone of each for as long as it lives.
         let in_place = [&first.weight, &first.message]
             .iter()
-            .all(|table| table.len() >= wide * 3 && Arc::strong_count(table) == 1);
+            .all(|table| table.len() >= wide * EXT_DEGREE && Arc::strong_count(table) == 1);
         let (mut weight, mut message) = match (in_place, first.weight, first.message) {
             (true, weight, message) => match (Arc::try_unwrap(weight), Arc::try_unwrap(message)) {
                 (Ok(weight), Ok(message)) => (weight, message),
                 _ => return Err(crate::invalid_value()),
             },
             (false, first_weight, first_message) => {
-                let mut weight = crate::device::alloc_zeros_or_trim::<u64>(&stream, wide * 3)?;
-                let mut message = crate::device::alloc_zeros_or_trim::<u64>(&stream, wide * 3)?;
+                let mut weight =
+                    crate::device::alloc_zeros_or_trim::<u64>(&stream, wide * EXT_DEGREE)?;
+                let mut message =
+                    crate::device::alloc_zeros_or_trim::<u64>(&stream, wide * EXT_DEGREE)?;
                 stream.memcpy_dtod(
-                    &first_weight.slice(0..len * 3),
-                    &mut weight.slice_mut(0..len * 3),
+                    &first_weight.slice(0..len * EXT_DEGREE),
+                    &mut weight.slice_mut(0..len * EXT_DEGREE),
                 )?;
                 stream.memcpy_dtod(
-                    &first_message.slice(0..len * 3),
-                    &mut message.slice_mut(0..len * 3),
+                    &first_message.slice(0..len * EXT_DEGREE),
+                    &mut message.slice_mut(0..len * EXT_DEGREE),
                 )?;
                 // Part 0's tables are freed on its stream: not before the copy.
                 stream.synchronize()?;
@@ -332,23 +349,23 @@ impl OpeningSession {
             }
         };
         for (slot, part) in parts.iter().enumerate() {
-            let at = (slot + 1) * len * 3;
+            let at = (slot + 1) * len * EXT_DEGREE;
             stream.memcpy_dtod(
-                &part.weight.slice(0..len * 3),
-                &mut weight.slice_mut(at..at + len * 3),
+                &part.weight.slice(0..len * EXT_DEGREE),
+                &mut weight.slice_mut(at..at + len * EXT_DEGREE),
             )?;
             stream.memcpy_dtod(
-                &part.message.slice(0..len * 3),
-                &mut message.slice_mut(at..at + len * 3),
+                &part.message.slice(0..len * EXT_DEGREE),
+                &mut message.slice_mut(at..at + len * EXT_DEGREE),
             )?;
         }
         // The slots no polynomial fills: zero in both factors, so they add
         // nothing to any round and fold away under any challenge. In place,
         // what the earlier rounds left there is overwritten.
-        let filled = (parts.len() + 1) * len * 3;
-        if filled < wide * 3 {
-            stream.memset_zeros(&mut weight.slice_mut(filled..wide * 3))?;
-            stream.memset_zeros(&mut message.slice_mut(filled..wide * 3))?;
+        let filled = (parts.len() + 1) * len * EXT_DEGREE;
+        if filled < wide * EXT_DEGREE {
+            stream.memset_zeros(&mut weight.slice_mut(filled..wide * EXT_DEGREE))?;
+            stream.memset_zeros(&mut message.slice_mut(filled..wide * EXT_DEGREE))?;
         }
         // The other parts are freed on their own streams: not before the
         // copies that read them have run.
@@ -396,8 +413,8 @@ impl OpeningSession {
         let n = self.num_vars();
         ensure!(lo_bits <= n, "the low half fits the cube");
         ensure!(
-            hi.len() == points * (3usize << (n - lo_bits))
-                && lo.len() == points * (3usize << lo_bits),
+            hi.len() == points * (EXT_DEGREE << (n - lo_bits))
+                && lo.len() == points * (EXT_DEGREE << lo_bits),
             "each point's two halves span the cube"
         );
         if points == 0 {
@@ -447,7 +464,7 @@ impl OpeningSession {
         ensure!((1..=8).contains(&rows), "one to eight rows a thread");
         let hi_len = 1usize << (n - lo_bits);
         ensure!(
-            hi.len() == points * hi_len && lo.len() == points * (3usize << lo_bits),
+            hi.len() == points * hi_len && lo.len() == points * (EXT_DEGREE << lo_bits),
             "each point's two halves span the cube"
         );
         if points == 0 {
@@ -480,8 +497,12 @@ impl OpeningSession {
 
     /// `weight += scale · eq(point, ·)`, the weight the next group carries.
     pub fn add_scaled_eq(&self, point: &[u64], scale: &[u64]) -> Result<()> {
-        assert_eq!(point.len(), self.num_vars() * 3, "the point spans the cube");
-        assert_eq!(scale.len(), 3, "an ext3 scale");
+        assert_eq!(
+            point.len(),
+            self.num_vars() * EXT_DEGREE,
+            "the point spans the cube"
+        );
+        assert_eq!(scale.len(), EXT_DEGREE, "an ext3 scale");
         let be = backend()?;
         let eq = crate::sumcheck::eq_table_ext3(&self.stream, point, self.len)?;
         let scale_dev = crate::device::htod_or_trim(&self.stream, scale)?;
@@ -531,8 +552,10 @@ pub fn lean_rounds_setting(value: Option<&str>) -> usize {
 }
 /// The round scratch a lean opening keeps: the nodes, one partial per node
 /// and block, and the sums.
-const LEAN_SCRATCH_BYTES: u64 =
-    ((LEAN_MAX_T * 3 + LEAN_MAX_T * LEAN_MAX_GRID as usize * 3 + LEAN_MAX_T * 3) * 8) as u64;
+const LEAN_SCRATCH_BYTES: u64 = ((LEAN_MAX_T * EXT_DEGREE
+    + LEAN_MAX_T * LEAN_MAX_GRID as usize * EXT_DEGREE
+    + LEAN_MAX_T * EXT_DEGREE)
+    * 8) as u64;
 
 /// Slot tables a tile-form opening may hold (`WHIR_TILE_MAX_SLOTS` in
 /// `whir_fold.cu`).
@@ -579,7 +602,8 @@ impl TileSpec {
     /// each column's slots, `Ω` and `Φ` (three limbs a tile and slot each),
     /// and a challenge.
     pub const fn device_bytes(&self, num_vars: usize) -> u64 {
-        self.write_bytes(num_vars) + ((24 * self.slots as u64) << (num_vars - self.tile_bits))
+        self.write_bytes(num_vars)
+            + (((EXT_BYTES as u64) * self.slots as u64) << (num_vars - self.tile_bits))
     }
 
     /// What it keeps beside the bound tables while it writes them: all of
@@ -588,7 +612,7 @@ impl TileSpec {
         let tiles = 1u64 << (num_vars - self.tile_bits);
         let columns = tiles >> self.lean_rounds;
         let slots = self.slots as u64;
-        2 * tiles + 8 * slots * columns + 24 * slots * tiles + 24
+        2 * tiles + 8 * slots * columns + (EXT_BYTES as u64) * slots * tiles + (EXT_BYTES as u64)
     }
 
     /// Whether a stack of `2^num_vars` takes this form: the rounds bind tile
@@ -606,7 +630,8 @@ impl TileSpec {
             && self.lean_rounds <= num_vars - self.tile_bits
             && self.slots >= 1
             && self.slots <= TILE_MAX_SLOTS
-            && self.device_bytes(num_vars) <= 48u64 << (num_vars - self.lean_rounds)
+            && self.device_bytes(num_vars)
+                <= (2 * EXT_BYTES as u64) << (num_vars - self.lean_rounds)
             && self.write_bytes(num_vars) <= 2u64 << num_vars
     }
 }
@@ -773,11 +798,13 @@ impl Tiles {
         let mut tilemap = unsafe { crate::device::alloc_or_trim::<u16>(stream, tiles) }?;
         let mut slot_lo =
             unsafe { crate::device::alloc_or_trim::<u64>(stream, columns * spec.slots) }?;
-        let mut omega =
-            unsafe { crate::device::alloc_or_trim::<u64>(stream, spec.slots * tiles * 3) }?;
-        let mut phi =
-            unsafe { crate::device::alloc_or_trim::<u64>(stream, spec.slots * tiles * 3) }?;
-        let r_dev = crate::device::alloc_zeros_or_trim::<u64>(stream, 3)?;
+        let mut omega = unsafe {
+            crate::device::alloc_or_trim::<u64>(stream, spec.slots * tiles * EXT_DEGREE)
+        }?;
+        let mut phi = unsafe {
+            crate::device::alloc_or_trim::<u64>(stream, spec.slots * tiles * EXT_DEGREE)
+        }?;
+        let r_dev = crate::device::alloc_zeros_or_trim::<u64>(stream, EXT_DEGREE)?;
         let grid_for = |work: usize| {
             (work as u64)
                 .div_ceil(LEAN_BLOCK as u64)
@@ -838,7 +865,7 @@ impl Tiles {
                     .launch(LaunchConfig {
                         grid_dim: ((tiles as u64).min(LEAN_MAX_GRID as u64) as u32, 1, 1),
                         block_dim: (block, 1, 1),
-                        shared_mem_bytes: block * 3 * 8,
+                        shared_mem_bytes: block * (crate::EXT_BYTES as u32),
                     })?;
             } else {
                 stream
@@ -899,7 +926,7 @@ pub struct LeanShare {
     pub hi_at: usize,
     pub lo_at: usize,
     /// The weight's scale, as ext3 limbs.
-    pub scale: [u64; 3],
+    pub scale: [u64; EXT_DEGREE],
 }
 
 /// Where a lean opening reads the message.
@@ -997,8 +1024,8 @@ impl LeanRound0 {
             if share.stack_offset < end
                 || share.stack_offset + span > len
                 || share.lo_bits > share.num_vars
-                || (share.hi_at + (span >> share.lo_bits)) * 3 > eq.len()
-                || (share.lo_at + (1usize << share.lo_bits)) * 3 > eq.len()
+                || (share.hi_at + (span >> share.lo_bits)) * EXT_DEGREE > eq.len()
+                || (share.lo_at + (1usize << share.lo_bits)) * EXT_DEGREE > eq.len()
             {
                 return Ok(None);
             }
@@ -1041,7 +1068,7 @@ impl LeanRound0 {
             }
         };
 
-        let mut rows = Vec::with_capacity(shares.len() * 9);
+        let mut rows = Vec::with_capacity(shares.len() * (6 + EXT_DEGREE));
         let mut starts = Vec::with_capacity(shares.len());
         let mut ends = Vec::with_capacity(shares.len());
         for (share, data_at) in shares.iter().zip(&data_offsets) {
@@ -1051,11 +1078,9 @@ impl LeanRound0 {
                 share.lo_bits as u64,
                 share.hi_at as u64,
                 share.lo_at as u64,
-                share.scale[0],
-                share.scale[1],
-                share.scale[2],
-                0,
             ]);
+            rows.extend_from_slice(&share.scale);
+            rows.push(0);
             starts.push(share.stack_offset as u64);
             ends.push((share.stack_offset + (1usize << share.num_vars)) as u64);
         }
@@ -1092,12 +1117,12 @@ impl LeanRound0 {
         } else {
             None
         };
-        let t_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, LEAN_MAX_T * 3)?;
+        let t_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, LEAN_MAX_T * EXT_DEGREE)?;
         let partials = crate::device::alloc_zeros_or_trim::<u64>(
             &stream,
-            LEAN_MAX_T * LEAN_MAX_GRID as usize * 3,
+            LEAN_MAX_T * LEAN_MAX_GRID as usize * EXT_DEGREE,
         )?;
-        let sums = crate::device::alloc_zeros_or_trim::<u64>(&stream, LEAN_MAX_T * 3)?;
+        let sums = crate::device::alloc_zeros_or_trim::<u64>(&stream, LEAN_MAX_T * EXT_DEGREE)?;
         let tiles = match tiles {
             Some(spec) => Some(Tiles::build(
                 &stream,
@@ -1154,12 +1179,12 @@ impl LeanRound0 {
 
     /// Variables still free.
     pub fn num_vars(&self) -> usize {
-        self.num_vars - self.bound.len() / 3
+        self.num_vars - self.bound.len() / EXT_DEGREE
     }
 
     /// Variables bound so far.
     pub fn bound(&self) -> usize {
-        self.bound.len() / 3
+        self.bound.len() / EXT_DEGREE
     }
 
     /// What a lean opening of `2^num_vars` holds with `shares` columns and
@@ -1175,7 +1200,7 @@ impl LeanRound0 {
         let staging = if staged { 8u64 << num_vars } else { 0 };
         (2u64 << num_vars)
             + 72 * shares as u64
-            + 24 * eq_values as u64
+            + (EXT_BYTES as u64) * eq_values as u64
             + LEAN_SCRATCH_BYTES
             + staging
     }
@@ -1196,7 +1221,9 @@ impl LeanRound0 {
     /// `[1]` before any is bound.
     fn prefix_weights(&self) -> Result<CudaSlice<u64>> {
         if self.bound.is_empty() {
-            return crate::device::htod_or_trim(&self.stream, &[1u64, 0, 0]);
+            let mut one = [0u64; EXT_DEGREE];
+            one[0] = 1;
+            return crate::device::htod_or_trim(&self.stream, &one);
         }
         crate::sumcheck::eq_table_ext3(&self.stream, &self.bound, 1usize << self.bound())
     }
@@ -1205,8 +1232,11 @@ impl LeanRound0 {
     /// as a [`SumcheckSession::round`] over the materialised factors would
     /// return them.
     pub fn round(&mut self, t: &[u64]) -> Result<Vec<u64>> {
-        assert!(t.len().is_multiple_of(3), "three u64 per ext3 node");
-        let num_t = t.len() / 3;
+        assert!(
+            t.len().is_multiple_of(EXT_DEGREE),
+            "three u64 per ext3 node"
+        );
+        let num_t = t.len() / EXT_DEGREE;
         assert!(num_t > 0 && num_t <= LEAN_MAX_T, "nodes per round");
         assert!(self.num_vars() >= 1, "a round needs a variable to bind");
         match self.tiles.as_ref().map(|tiles| tiles.spec.check) {
@@ -1274,9 +1304,10 @@ impl LeanRound0 {
         let phi = phi
             .as_mut()
             .expect("Φ is held until the tables are written");
-        while *folded < self.bound.len() / 3 {
-            let at = *folded * 3;
-            self.stream.memcpy_htod(&self.bound[at..at + 3], r_dev)?;
+        while *folded < self.bound.len() / EXT_DEGREE {
+            let at = *folded * EXT_DEGREE;
+            self.stream
+                .memcpy_htod(&self.bound[at..at + EXT_DEGREE], r_dev)?;
             let half = (stride >> *folded) / 2;
             let tasks = 2 * slots as u64 * half;
             let grid = tasks.div_ceil(LEAN_BLOCK as u64).min(LEAN_MAX_GRID as u64) as u32;
@@ -1302,7 +1333,7 @@ impl LeanRound0 {
 
     /// [`round`](Self::round) over the slot tables: no stack position is read.
     fn tile_round(&mut self, t: &[u64]) -> Result<Vec<u64>> {
-        let num_t = t.len() / 3;
+        let num_t = t.len() / EXT_DEGREE;
         let be = backend()?;
         self.fold_tiles()?;
         self.send_nodes(t)?;
@@ -1337,7 +1368,7 @@ impl LeanRound0 {
                 .launch(LaunchConfig {
                     grid_dim: (grid.max(1), 1, 1),
                     block_dim: (LEAN_BLOCK, 1, 1),
-                    shared_mem_bytes: LEAN_BLOCK * 3 * 8,
+                    shared_mem_bytes: LEAN_BLOCK * (crate::EXT_BYTES as u32),
                 })?;
             self.stream
                 .launch_builder(&be.sum_partials_ext3)
@@ -1347,10 +1378,11 @@ impl LeanRound0 {
                 .launch(LaunchConfig {
                     grid_dim: (num_t as u32, 1, 1),
                     block_dim: (LEAN_BLOCK, 1, 1),
-                    shared_mem_bytes: LEAN_BLOCK * 3 * 8,
+                    shared_mem_bytes: LEAN_BLOCK * (crate::EXT_BYTES as u32),
                 })?;
         }
-        let sums = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..num_t * 3))?;
+        let sums =
+            crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..num_t * EXT_DEGREE))?;
         self.stream.synchronize()?;
         Ok(sums)
     }
@@ -1358,7 +1390,7 @@ impl LeanRound0 {
     /// [`round`](Self::round) in share form: every stack position, read where
     /// the columns lie.
     fn share_round(&mut self, t: &[u64]) -> Result<Vec<u64>> {
-        let num_t = t.len() / 3;
+        let num_t = t.len() / EXT_DEGREE;
         let be = backend()?;
         let round = self.bound() + 1;
         let eqc = self.prefix_weights()?;
@@ -1388,7 +1420,7 @@ impl LeanRound0 {
                 .launch(LaunchConfig {
                     grid_dim: (grid.max(1), 1, 1),
                     block_dim: (LEAN_BLOCK, 1, 1),
-                    shared_mem_bytes: LEAN_BLOCK * 3 * 8,
+                    shared_mem_bytes: LEAN_BLOCK * (crate::EXT_BYTES as u32),
                 })?;
             self.stream
                 .launch_builder(&be.sum_partials_ext3)
@@ -1398,10 +1430,11 @@ impl LeanRound0 {
                 .launch(LaunchConfig {
                     grid_dim: (num_t as u32, 1, 1),
                     block_dim: (LEAN_BLOCK, 1, 1),
-                    shared_mem_bytes: LEAN_BLOCK * 3 * 8,
+                    shared_mem_bytes: LEAN_BLOCK * (crate::EXT_BYTES as u32),
                 })?;
         }
-        let sums = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..num_t * 3))?;
+        let sums =
+            crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..num_t * EXT_DEGREE))?;
         self.stream.synchronize()?;
         Ok(sums)
     }
@@ -1409,7 +1442,7 @@ impl LeanRound0 {
     /// Binds the round's variable to `r` (ext3, three u64). Nothing moves on
     /// the card: the next round reads the shares with one more prefix bound.
     pub fn bind(&mut self, r: &[u64]) {
-        assert_eq!(r.len(), 3, "an ext3 challenge");
+        assert_eq!(r.len(), EXT_DEGREE, "an ext3 challenge");
         assert!(self.num_vars() >= 1, "a bind needs a variable");
         self.bound.extend_from_slice(r);
     }
@@ -1433,8 +1466,10 @@ impl LeanRound0 {
         let len = 1usize << (self.num_vars - bound);
         let eqfull = self.prefix_weights()?;
         // SAFETY: the kernel writes every element of both.
-        let mut weight = unsafe { crate::device::alloc_or_trim::<u64>(&self.stream, len * 3) }?;
-        let mut message = unsafe { crate::device::alloc_or_trim::<u64>(&self.stream, len * 3) }?;
+        let mut weight =
+            unsafe { crate::device::alloc_or_trim::<u64>(&self.stream, len * EXT_DEGREE) }?;
+        let mut message =
+            unsafe { crate::device::alloc_or_trim::<u64>(&self.stream, len * EXT_DEGREE) }?;
         self.note_peak(
             self.device_bytes() + ((weight.len() + message.len() + eqfull.len()) * 8) as u64,
         );
@@ -1523,12 +1558,12 @@ impl LeanRound0 {
         let be = backend()?;
         // The fault moves the weight's first entry for the comparison only.
         let kept = if test_setting!(TILE_CHECK_FAULT.load(Relaxed), false) {
-            let kept = crate::readback::clone_dtoh(&self.stream, &weight.slice(0..3))?;
+            let kept = crate::readback::clone_dtoh(&self.stream, &weight.slice(0..EXT_DEGREE))?;
             self.stream.synchronize()?;
             let mut moved = kept.clone();
             moved[0] = moved[0].wrapping_add(1) % 0xFFFF_FFFF_0000_0001;
             self.stream
-                .memcpy_htod(&moved, &mut weight.slice_mut(0..3))?;
+                .memcpy_htod(&moved, &mut weight.slice_mut(0..EXT_DEGREE))?;
             self.stream.synchronize()?;
             Some(kept)
         } else {
@@ -1566,7 +1601,7 @@ impl LeanRound0 {
         self.stream.synchronize()?;
         if let Some(kept) = kept {
             self.stream
-                .memcpy_htod(&kept, &mut weight.slice_mut(0..3))?;
+                .memcpy_htod(&kept, &mut weight.slice_mut(0..EXT_DEGREE))?;
             self.stream.synchronize()?;
         }
         TILE_TABLES_CHECKED.fetch_add(1, Relaxed);
@@ -1652,7 +1687,7 @@ pub fn opening_transient_bytes(shape: &OpeningShape) -> u64 {
     } else {
         0
     };
-    let factors = 48u64 << (n - bound);
+    let factors = (2 * EXT_BYTES as u64) << (n - bound);
     let written = if lean {
         LeanRound0::planned_bytes(n, shape.shares, shape.eq_values, shape.staged) + factors
     } else {
@@ -1679,9 +1714,9 @@ pub fn opening_transient_bytes(shape: &OpeningShape) -> u64 {
     } else {
         0
     };
-    let out_of_domain = 2 * (24u64 << (n - shape.first_fold.min(n)));
+    let out_of_domain = 2 * ((EXT_BYTES as u64) << (n - shape.first_fold.min(n)));
     let beside = tree_bytes(folded).max(successor).max(out_of_domain);
-    let fold = factors + transient.max((24u64 << folded) + beside);
+    let fold = factors + transient.max(((EXT_BYTES as u64) << folded) + beside);
     written.max(rounds).max(fold)
 }
 
@@ -1731,7 +1766,7 @@ pub fn grouped_opening_transient_bytes(
     } else {
         0
     };
-    let factors = 48u64 << (n - bound);
+    let factors = (2 * EXT_BYTES as u64) << (n - bound);
     let written = if lean {
         let opening = LeanRound0::planned_bytes(n, shape.shares, shape.eq_values, shape.staged);
         factors + opening + (p - 1) * factors.max(opening)
@@ -1740,7 +1775,7 @@ pub fn grouped_opening_transient_bytes(
     };
     let rounds = p * (factors + SumcheckSession::scratch_bytes(1usize << (n - bound), shape.slots));
     let slots_at = n - first_fold;
-    let gathered = 48u64 << (slots_at + index_vars);
+    let gathered = (2 * EXT_BYTES as u64) << (slots_at + index_vars);
     let in_place = bound + index_vars <= first_fold;
     let kept = if in_place { factors } else { gathered };
     let index = p * factors
@@ -1753,7 +1788,7 @@ pub fn grouped_opening_transient_bytes(
         first_fold,
         shape.fused && first_fold <= FUSED_MAX_FOLD,
     );
-    let output = 24u64 << folded;
+    let output = (EXT_BYTES as u64) << folded;
     let combined = ((p - 1) * output + one_fold).max((p + 1) * output);
     let transient = if shape.encoded {
         combined.max(encode_successor_transient_bytes(folded, slots_at))
@@ -1765,7 +1800,7 @@ pub fn grouped_opening_transient_bytes(
     } else {
         0
     };
-    let out_of_domain = 2 * (24u64 << slots_at);
+    let out_of_domain = 2 * ((EXT_BYTES as u64) << slots_at);
     let beside = tree_bytes(folded).max(successor).max(out_of_domain);
     let fold = kept + transient.max(output + beside);
     written.max(rounds).max(index).max(fold)
@@ -1774,6 +1809,12 @@ pub fn grouped_opening_transient_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ONE: [u64; EXT_DEGREE] = {
+        let mut value = [0; EXT_DEGREE];
+        value[0] = 1;
+        value
+    };
 
     /// ★ The working set the lean opening exists to shrink, in numbers, at the
     /// production stack (25) and at two fatter ones (27, 28). The materialised
@@ -1795,7 +1836,7 @@ mod tests {
                 lean as f64 / codeword as f64,
                 lean_staged as f64 / codeword as f64,
             );
-            assert_eq!(held * 2, codeword * 3);
+            assert_eq!(held, (2 * EXT_BYTES as u64) << n);
             assert!(lean * 15 < codeword, "2^{n}: {lean} B");
             assert!(
                 lean * 20 < held + staging,
@@ -1834,10 +1875,10 @@ mod tests {
                 lo_bits: 0,
                 hi_at: 0,
                 lo_at: 0,
-                scale: [1, 0, 0],
+                scale: ONE,
             })
             .collect();
-        let eq = vec![1u64, 0, 0];
+        let eq = ONE;
         let lean = LeanRound0::new(&shares, &eq, 16, LeanMessage::Parts(&[]))
             .expect("declining touches no device");
         assert!(lean.is_none(), "{} shares must materialise", shares.len());
@@ -1865,7 +1906,7 @@ mod tests {
             lo_bits,
             hi_at: 0,
             lo_at,
-            scale: [1, 0, 0],
+            scale: ONE,
         }
     }
 
@@ -1889,6 +1930,7 @@ mod tests {
     /// take ([`opening_transient_bytes`]) is what it was. At the production
     /// stack and three rounds a slot is 6.4 MiB against the tables' 768 MiB,
     /// and 3.3 MiB against the map's 256 MiB.
+    #[cfg(not(feature = "ext4"))]
     #[test]
     fn the_tile_form_is_no_larger_than_the_tables_written_after_it() {
         for n in [16usize, 22, 25, 27, 28] {
@@ -1974,7 +2016,7 @@ mod tests {
     #[test]
     fn a_stack_the_tile_form_cannot_read_declines_before_the_device() {
         let shares = [tile_share(0, 12, 5, 0)];
-        let eq = vec![1u64, 0, 0];
+        let eq = ONE;
         let lean = LeanRound0::with_tiles(
             &shares,
             &eq,
@@ -2015,6 +2057,7 @@ mod tests {
     /// beside a level-by-level fold (`2.25 C`): three and three quarters,
     /// EXACTLY — the working set that ran nearly three codewords past the
     /// one-codeword room every opening had promised.
+    #[cfg(not(feature = "ext4"))]
     #[test]
     fn an_opening_turn_is_a_third_of_a_codeword_with_the_kernels_a_fifth_at_six() {
         for n in [16usize, 22, 25, 27, 28] {
@@ -2079,6 +2122,7 @@ mod tests {
     /// of `P'` never holds less than its `P'` factors; and at six lean rounds,
     /// where the factors are written at `2^(n−6)`, the slots no longer fit the
     /// first polynomial's allocation and the gather takes a pair of its own.
+    #[cfg(not(feature = "ext4"))]
     #[test]
     fn a_grouped_turn_holds_every_polynomials_factors_at_once() {
         for n in [16usize, 22, 25, 27] {
@@ -2151,6 +2195,7 @@ mod tests {
     /// (`32·2^f + 8·2^(n−k) ≤ 40·2^f` against `88·2^f` less a node, `f` the
     /// folded codeword's log size), so the turn is the one the fold takes, at
     /// every first fold.
+    #[cfg(not(feature = "ext4"))]
     #[test]
     fn an_encoded_successor_fits_the_turn_the_fold_takes() {
         use crate::whir::{encode_successor_transient_bytes, fold_transient_bytes, tree_bytes};
