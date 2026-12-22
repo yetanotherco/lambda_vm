@@ -3005,7 +3005,10 @@ mod tests {
                 .is_empty()
         );
         // The trim cleared the poison: a later walk's plain `lock().unwrap()` works.
-        assert!(!rom.is_poisoned() && !dmap.is_poisoned(), "the trim clears the poison");
+        assert!(
+            !rom.is_poisoned() && !dmap.is_poisoned(),
+            "the trim clears the poison"
+        );
         assert!(rom.lock().is_ok() && dmap.lock().is_ok());
         // A poisoned map is trimmed even by the accepted-walk call (`refused` false).
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
