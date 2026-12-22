@@ -291,7 +291,6 @@
 0.171	lambda-vm-prover	tables::bn254::tests::bn_honest_benches_are_accepted
 0.171	lambda-vm-prover	tables::copy_w_tests::honest_calls_of_every_offset_shift_and_length_are_accepted
 0.170	lambda-vm-prover	tables::word_memory_tests::an_elf_page_init_word_is_the_verifiers
-0.169	lambda-vm-prover	lfm::program_budget::tests::the_streaming_emitter_delivers_in_order_under_adversarial_completion
 0.167	lambda-vm-prover	block_whir::cluster::range::tests::assemble_refuses_each_bad_range_receipt
 0.166	lambda-vm-prover	tests::ecrec_tests::zero_hashes_and_equal_points_are_computed_rows
 0.166	stark	tests::local_lane_tests::the_local_lane_moves_no_byte
@@ -482,7 +481,6 @@
 0.034	lambda-vm-prover	tables::trace_builder::windowed::regen_tests::a_slicer_that_drops_an_op_is_caught
 0.034	lambda-vm-prover	tests::ecrec_tests::a_scalar_of_one_with_another_seed_point_is_refused_by_the_bus
 0.034	lambda-vm-prover	tests::windowed_builder_tests::the_streamed_fixtures_drop_each_table_family
-0.033	lambda-vm-prover	lfm::program_budget::tests::a_one_byte_budget_cannot_deadlock_the_tree
 0.032	lambda-vm-prover	lfm::whir_batch_tests::the_packed_leg_refuses_what_the_host_rejects
 0.032	lambda-vm-prover	paged_mem::tests::a_run_set_at_once_is_the_run_set_a_cell_at_a_time
 0.032	lambda-vm-prover	tables::trace_builder::finish::stream_tests::a_table_handed_on_last_streams_under_a_one_byte_budget
@@ -875,9 +873,6 @@
 0.007	lambda-vm-prover	lfm::pieces_tests::a_sealed_builder_refuses_a_program_shape_change
 0.007	lambda-vm-prover	lfm::preprocessed_tests::a_table_above_the_cap_is_refused
 0.007	lambda-vm-prover	lfm::preprocessed_tests::the_timestamp_ramp_emits_its_closed_form
-0.007	lambda-vm-prover	lfm::program_budget::tests::a_program_never_jumps_a_lower_waiter
-0.007	lambda-vm-prover	lfm::program_budget::tests::the_budget_line_names_its_reading
-0.007	lambda-vm-prover	lfm::program_budget::tests::the_knob_reads_auto_off_or_a_size_and_refuses_nonsense
 0.007	lambda-vm-prover	lfm::program_fast_tests::an_admissible_program_passes_the_beside_validator
 0.007	lambda-vm-prover	lfm::round_form_level_tests::a_level_config_is_its_round_forms_alone
 0.007	lambda-vm-prover	lfm::sampler_range_tests::a_coordinate_costs_twelve_balu_rows_no_bitdec_and_two_selects
@@ -1093,12 +1088,6 @@
 0.006	lambda-vm-prover	lfm::preprocessed_tests::the_sparse_leg_emits_its_row_form
 0.006	lambda-vm-prover	lfm::preprocessed_tests::the_sparse_legs_bit_order_is_observable
 0.006	lambda-vm-prover	lfm::preprocessed_tests::the_timestamp_ramp_computes_what_the_hosts_cpu_fold_computes
-0.006	lambda-vm-prover	lfm::program_budget::tests::a_failed_budget_wakes_every_waiter
-0.006	lambda-vm-prover	lfm::program_budget::tests::room_admits_and_a_full_budget_refuses_all_but_the_next_to_be_taken
-0.006	lambda-vm-prover	lfm::program_budget::tests::the_live_reading_admits_into_freed_pages_and_a_short_host_still_refuses
-0.006	lambda-vm-prover	lfm::program_budget::tests::the_live_reading_takes_off_what_a_purge_could_return_and_no_more
-0.006	lambda-vm-prover	lfm::program_budget::tests::the_share_knob_reads_a_share_and_refuses_nonsense
-0.006	lambda-vm-prover	lfm::program_budget::tests::the_streaming_emitter_stops_at_an_error
 0.006	lambda-vm-prover	lfm::program_fast_tests::the_beside_nice_knob_is_named_and_off_by_default
 0.006	lambda-vm-prover	lfm::reach_profile::tests::a_const_depends_on_nothing_so_hoisting_it_is_sound
 0.006	lambda-vm-prover	lfm::tests::canonical_helper_sanity
@@ -1440,8 +1429,6 @@
 0.005	lambda-vm-prover	lfm::levels_tests::the_rta_posture_word_must_be_the_builds
 0.005	lambda-vm-prover	lfm::preprocessed_tests::the_offset_ramp_emits_its_closed_form
 0.005	lambda-vm-prover	lfm::preprocessed_tests::the_timestamp_ramp_is_wrong_under_the_reversed_bit_order
-0.005	lambda-vm-prover	lfm::program_budget::tests::auto_admits_by_room_exactly_up_to_the_share_line
-0.005	lambda-vm-prover	lfm::program_budget::tests::auto_counts_the_resident_set_and_the_programs_not_yet_emitted
 0.005	lambda-vm-prover	lfm::tests::assert_lowering_pass_and_fail
 0.005	lambda-vm-prover	lfm::tests::compiler_panics_on_double_assignment
 0.005	lambda-vm-prover	lfm::tests::compiler_panics_on_undrained_read_counts

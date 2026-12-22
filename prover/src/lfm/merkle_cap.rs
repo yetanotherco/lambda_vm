@@ -199,6 +199,7 @@ impl CapCells {
     /// an authenticated node; [`Self::verify_walked`] compares all four lanes of each of the three
     /// words read (the tail word's two padding lanes too) with the walked node. A no-op unless the
     /// node is three words, the program is lean and the cap is checked Plain.
+    #[cfg(test)]
     pub(crate) fn with_word_tables(mut self, b: &mut LfmBuilder) -> Self {
         if edsl::NODE_WORDS == 3 && b.b3_lean() && self.packed.is_none() && self.table.is_none() {
             let tables = (0..edsl::NODE_WORDS)
@@ -216,6 +217,7 @@ impl CapCells {
     /// `fallback`'s where it is zero, each node, packed word and (indexed) table entry selected
     /// from the two authenticated caps (each bound to its root by its own builder), so every word
     /// the result offers is an authenticated node of the selected tree. Same height and lowering.
+    #[cfg(test)]
     pub(crate) fn select_live(
         b: &mut LfmBuilder,
         bit: Bit,
@@ -368,6 +370,7 @@ impl CapCells {
     /// the gate selects lane by lane, so a live site compares every `u32` lane exactly, the tail
     /// word's two padding lanes too (canonical zero), and an inert one compares the node with
     /// itself.
+    #[cfg(test)]
     pub(crate) fn verify_walked_at(
         &self,
         b: &mut LfmBuilder,

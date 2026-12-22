@@ -6200,17 +6200,12 @@ fn prove_closing_stack(
     // A retired stack's columns go up once, narrow (its packed bytes when the
     // commit kept them), for its revive and its opening both.
     let store = match &stack.hold {
-        PreparedHold::Retired(_) if closing_store() > 0 => match &stack.packed {
+        PreparedHold::Retired(_) => match &stack.packed {
             Some(p) if p.fits(&columns) => multilinear::gpu::upload_packed_store(p),
             _ => multilinear::gpu::upload_store_columns_narrow(&columns),
         }
         .map(|(store, _)| store),
-        PreparedHold::Held(_) if closing_store() > 1 => match &stack.packed {
-            Some(p) if p.fits(&columns) => multilinear::gpu::upload_packed_store(p),
-            _ => multilinear::gpu::upload_store_columns_narrow(&columns),
-        }
-        .map(|(store, _)| store),
-        _ => None,
+        PreparedHold::Held(_) => None,
     };
     let stored = store.is_some();
     let revived;
@@ -6255,20 +6250,6 @@ fn prove_closing_stack(
         t.elapsed().as_secs_f64(),
     );
     Ok(proof)
-}
-
-/// PoC (G2): whether a retired closing stack goes up once as a narrow store
-/// for its revive and opening (`ZF_POC_CLOSING_STORE=0` keeps the host's
-/// columns, the first G2 run's form).
-/// `ZF_POC_CLOSING_STORE=all` puts a held stack's columns up as a store for
-/// its opening too.
-fn closing_store() -> u8 {
-    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("ZF_POC_CLOSING_STORE").as_deref() {
-        Ok("0") => 0,
-        Ok("all") => 2,
-        _ => 1,
-    })
 }
 
 /// The closing opening as one more observed piece ([`WlfmPrep::Closing`]):
@@ -7119,6 +7100,7 @@ thread_local! {
 /// Tests only: [`overlap_planned`] forced on this thread (`None` restores the
 /// default).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_overlap_planned_for_test(on: Option<bool>) {
     OVERLAP_PLANNED_FOR_TEST.with(|c| c.set(on));
 }
@@ -7138,6 +7120,7 @@ pub fn overlap_planned() -> bool {
 /// Tests only: this thread's streamed W-LFM proves take `faults` in phase B
 /// (the default, none, restores them).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_overlap_faults_for_test(faults: multilinear_block::OverlapFaults) {
     OVERLAP_FAULTS_FOR_TEST.with(|c| c.set(faults));
 }
@@ -7158,6 +7141,7 @@ std::thread_local! {
 /// (`LAMBDA_VM_TWO_CARD_LEVELS`) does over two cards: the split's schedule,
 /// forks and assembly without a second card (`false` restores today's).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_levels_split_on_host_for_test(on: bool) {
     LEVELS_SPLIT_ON_HOST_FOR_TEST.with(|c| c.set(on));
 }
@@ -7175,6 +7159,7 @@ thread_local! {
 /// Tests only: [`upload_once`] forced on this thread (`None` restores the
 /// default).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_upload_once_for_test(on: Option<bool>) {
     UPLOAD_ONCE_FOR_TEST.with(|c| c.set(on));
 }
@@ -7202,6 +7187,7 @@ thread_local! {
 /// Tests only: [`overlap_resident`] forced on this thread (`None` restores
 /// the default).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_overlap_resident_for_test(on: Option<bool>) {
     OVERLAP_RESIDENT_FOR_TEST.with(|c| c.set(on));
 }
@@ -7240,6 +7226,7 @@ thread_local! {
 /// Tests only: [`narrow_store`] forced on this thread (`None` restores the
 /// knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_narrow_store_for_test(on: Option<bool>) {
     NARROW_STORE_FOR_TEST.with(|c| c.set(on));
 }
@@ -7311,6 +7298,7 @@ thread_local! {
 /// Tests only: [`narrow_commit_staged`] forced on this thread (`None`
 /// restores the knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_narrow_commit_staged_for_test(on: Option<bool>) {
     NARROW_COMMIT_STAGED_FOR_TEST.with(|c| c.set(on));
 }
@@ -7323,6 +7311,7 @@ thread_local! {
 /// Tests only: [`narrow_commit`] forced on this thread (`None` restores the
 /// knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_narrow_commit_for_test(on: Option<bool>) {
     NARROW_COMMIT_FOR_TEST.with(|c| c.set(on));
 }
@@ -7344,6 +7333,7 @@ thread_local! {
 /// Tests only: [`overlap_next_columns`] forced on this thread (`None`
 /// restores the default).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_overlap_next_columns_for_test(on: Option<bool>) {
     OVERLAP_NEXT_COLUMNS_FOR_TEST.with(|c| c.set(on));
 }
@@ -7456,6 +7446,7 @@ static BUILDER_WHOLE_POOL_FOR_TEST: std::sync::atomic::AtomicU8 =
 /// Tests only: [`builder_whole_pool`] forced for the whole process (`None`
 /// restores the knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_builder_whole_pool_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
