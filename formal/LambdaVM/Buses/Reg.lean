@@ -21,9 +21,12 @@ file is threaded through the proof as a chain of timestamped tokens rather than 
 anywhere. REGISTER opens the chain and closes it; `cpu.rs`, `halt.rs` and
 `register_residual.rs` are the links.
 
-So `Guarantees` is `True`, deliberately, for the reason `Buses/Keccak.lean` gives at length:
-a puller learns nothing because the pushers prove nothing. What is true of a register's
-history is a fact about the ensemble's balance, not about one message.
+`Guarantees` says one thing a pusher can vouch for by itself: the value is two words, on
+every register but the `pc`'s (`x255`). REGISTER's initial values are preprocessed, a CPU row
+writes range-checked halves or hands on what it read, and MEMW_R hands on what its requester
+sent. The `pc` is left out because a fall-through `next_pc` is held by a carry pair alone; its
+range comes from `DECODE` when the next row fetches at it. What a register's history is stays
+a fact about the ensemble's balance (`Buses/RegChain.lean`), not about one message.
 
 ## Direction, and the Rust names for it
 
@@ -53,8 +56,12 @@ structure Msg (F : Type) where
   value : DWordWL F
 deriving ProvableStruct
 
-/-- Nothing. A pull is matched by a push that proves nothing, so it grants nothing. -/
-def Guarantees (_m : Msg (F p)) : Prop := True
+/-- The register number of the `pc` token. -/
+def pcReg : F p := 255
+
+/-- Off the `pc`, the value is two words. -/
+def Guarantees (m : Msg (F p)) : Prop :=
+  m.reg ≠ pcReg → m.value.lo.val < 2^32 ∧ m.value.hi.val < 2^32
 
 def channel : Channel (F p) Msg where
   name := "REG"
@@ -70,5 +77,37 @@ ensemble can hold. See `Buses/Branch.lean`. `REG` is not in `modelChannels` yet,
 REGISTER, having no `circuit`, has no `canonical` check: that entry comes with the first
 ensemble that holds the bus. -/
 abbrev channelC : RawChannel (F p) := channel.counted muMax
+
+/-! ## The timestamp of a message on the bus
+
+An ensemble finishes this bus one timestamp at a time (`Ensembles/Machine.lean`), so it has to
+read the timestamp off a message as the bus carries it. -/
+
+/-- The timestamp of a `REG` message, as a natural: its second element. -/
+def tsOf (msg : Array (F p)) : ℕ := (msg.getD 1 0).val
+
+lemma tsOf_emitted (env : Environment (F p)) (N : ℕ) (mult r t a b : Expression (F p)) :
+    tsOf (AbstractInteraction.eval env (Channel.emittedUpTo N channel mult ⟨r, t, ⟨a, b⟩⟩)).msg
+      = (Expression.eval env t).val := by
+  simp [tsOf, AbstractInteraction.eval, Channel.emittedUpTo, circuit_norm, explicit_provable_type]
+  rw [Vector.getElem_append_right (by omega) (by omega),
+    Vector.getElem_append_left (by omega)]
+  simp
+
+lemma tsOf_pulled (env : Environment (F p)) (N : ℕ) (mult r t a b : Expression (F p)) :
+    tsOf (AbstractInteraction.eval env (Channel.pulledUpTo N channel mult ⟨r, t, ⟨a, b⟩⟩)).msg
+      = (Expression.eval env t).val := by
+  simp [tsOf, AbstractInteraction.eval, Channel.pulledUpTo, circuit_norm, explicit_provable_type]
+  rw [Vector.getElem_append_right (by omega) (by omega),
+    Vector.getElem_append_left (by omega)]
+  simp
+
+/-- Subtracting a small step from a timestamp that is at least as large does not wrap. -/
+lemma val_of_step {old new : F p} {d : ℕ} (hd : (new - old).val = d) (hle : d ≤ new.val) :
+    old.val = new.val - d := by
+  have e : old = ((new.val - d : ℕ) : F p) := by
+    rw [Nat.cast_sub hle, ZMod.natCast_zmod_val, ← hd, ZMod.natCast_zmod_val]; ring
+  rw [e]
+  exact ZMod.val_natCast_of_lt (lt_of_le_of_lt (Nat.sub_le _ _) (ZMod.val_lt new))
 
 end LambdaVM.Reg

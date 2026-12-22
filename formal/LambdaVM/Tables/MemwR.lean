@@ -173,7 +173,7 @@ def padRow : Row (F p) where
   muKeep := 0
 
 /-- The counted spelling of `IS_HALF`, the one lookup of this chip that carries a
-guarantee. `REG` and `MEMW` carry none: see `Buses/Reg.lean` and `Buses/Memw.lean`. -/
+guarantee the chip reads a bound from. `MEMW` carries none: see `Buses/Memw.lean`. -/
 abbrev IsHalfC : RawChannel (F p) := IsHalf.counted muMax
 
 /-- The row's timestamp as one field element, `TS_0 + 2^32·TS_1` (`ts_terms`). The value
@@ -232,7 +232,13 @@ three flags zero. The Rust generator itself is not formalized. -/
 def Honest (r : Row (F p)) : Prop :=
   IsBool r.muRead ∧ IsBool r.muWrite ∧ IsBool r.muKeep ∧ IsBool (mu r) ∧
   r.d0.val < 2^16 ∧ r.d1.val < 2^16 ∧
-  (r.muKeep ≠ 0 → r.old0 = r.val0 ∧ r.old1 = r.val1)
+  (r.muKeep ≠ 0 → r.old0 = r.val0 ∧ r.old1 = r.val1) ∧
+  (r.reg ≠ Reg.pcReg → r.old0.val < 2^32 ∧ r.old1.val < 2^32)
+
+/-- What the chip cannot check and its requester must: off a keep-alive, the value it is
+asked to store is two words. The requesters are not modelled, so this is assumed of the row. -/
+def RequestIsWords (r : Row (F p)) : Prop :=
+  r.muKeep = 0 → r.reg ≠ Reg.pcReg → r.val0.val < 2^32 ∧ r.val1.val < 2^32
 
 /-- **What a row establishes.** This is the meaning of the chip; the columns and the
 equations are the apparatus that enforces it.
@@ -272,7 +278,7 @@ theorem flags_onehot {r : Row (F p)} (h : RowSpec r) :
 `IS_HALF` pulls deliver nothing and `Honest` is not derivable, so it calls `step_forward` itself,
 on active rows only. -/
 theorem rowSpec_of_honest {r : Row (F p)} (h : Honest r) : RowSpec r := by
-  obtain ⟨hr, hw, hk, hs, h0, h1, hkeep⟩ := h
+  obtain ⟨hr, hw, hk, hs, h0, h1, hkeep, -⟩ := h
   exact ⟨hr, hw, hk, hs, hkeep, fun _ => step_forward h0 h1⟩
 
 /-- **When the step is forward as an integer.** `RowSpec` relates the two timestamps modulo `p`,
@@ -292,15 +298,17 @@ theorem prev_lt_of_no_wrap {r : Row (F p)} (h : RowSpec r) (hmu : mu r ≠ 0)
   omega
 
 /-- **Nothing in the AIR bounds `reg`.** `memw_r.toml` types it a `Byte`, but unlike
-REGISTER's it is an `auxiliary` and not `precomputed`, and neither what `circuit` proves of a
-row nor what it asks of the honest prover mentions it. By `circuit`'s completeness, a row that
-is `Honest` satisfies every constraint of `main` -- and so does the same row with any other
-`reg`. What keeps a row from naming a register outside `x0`-`x255` is the `REG` balance -- a
-token at an index no REGISTER row opened has nothing to cancel against -- not anything on this
-chip. -/
-theorem honest_independent_of_reg (r : Row (F p)) (reg' : F p) :
+REGISTER's it is an `auxiliary` and not `precomputed`. What `circuit` proves of a row does not
+mention it, and what it asks of the honest prover reads it only to tell the `pc` register,
+whose old value need not be two words, from the others. So a row that is `Honest` stays so
+under any other `reg` on the same side of that test, and by `circuit`'s completeness still
+satisfies every constraint of `main`. What keeps a row from naming a register outside
+`x0`-`x255` is the `REG` balance -- a token at an index no REGISTER row opened has nothing to
+cancel against -- not anything on this chip. -/
+theorem honest_independent_of_reg (r : Row (F p)) (reg' : F p)
+    (h : reg' = Reg.pcReg ↔ r.reg = Reg.pcReg) :
     (Honest { r with reg := reg' } ↔ Honest r) ∧ (RowSpec { r with reg := reg' } ↔ RowSpec r) :=
-  ⟨Iff.rfl, Iff.rfl⟩
+  ⟨by simp only [Honest, mu, ne_eq, h], Iff.rfl⟩
 
 /-- **A padding row sends nothing.** `main` sends its six interactions with multiplicities
 `mu r` (both `REG` and both `IS_HALF`), `r.muRead` and `r.muWrite`, and on the padding row all
@@ -322,6 +330,7 @@ interaction goes out at most once; the `counted muMax` spelling is the one the b
 def circuit : GeneralFormalCircuit (F p) Row unit where
   name := "MEMW_R"
   main
+  Assumptions r _ := RequestIsWords r
   Spec r _ _ := RowSpec r
   ProverAssumptions r _ _ := Honest r
   channelsWithRequirements := [Reg.channelC, IsHalfC, Memw.readChannelC, Memw.writeChannelC]
@@ -337,8 +346,8 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
   soundness := by
     circuit_proof_start [main, isBit, mu, ts, prevTs, req, oldWords, RowSpec, Reg.channel,
       Reg.Guarantees, Memw.readChannel, Memw.writeChannel, Memw.Guarantees,
-      Bitwise.isHalfTable]
-    obtain ⟨hr, hw, hk, hsum, hkv0, hkv1, h_d0, h_d1⟩ := h_holds
+      Bitwise.isHalfTable, RequestIsWords]
+    obtain ⟨hr, hw, hk, hsum, hkv0, hkv1, h_old, h_d0, h_d1⟩ := h_holds
     -- the three flags and their sum are bits
     have hrb : IsBool input_muRead := mul_one_sub_eq_zero_iff.mp hr
     have hwb : IsBool input_muWrite := mul_one_sub_eq_zero_iff.mp hw
@@ -352,7 +361,20 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       · exact Or.inl h0
       · exact Or.inr (countUpTo_of_ne_zero_of_val_le h0
           (by have := IsBool.val_lt_two hsb; simp only [muMax]; omega))
-    refine ⟨⟨hrb, hwb, hkb, hsb, ?_, ?_⟩, hcount⟩
+    have hkeep : input_muKeep ≠ 0 → input_old0 = input_val0 ∧ input_old1 = input_val1 :=
+      fun hkne => ⟨sub_eq_zero.mp ((mul_eq_zero.mp hkv0).resolve_left hkne),
+        sub_eq_zero.mp ((mul_eq_zero.mp hkv1).resolve_left hkne)⟩
+    -- the token it produces carries words: the requester's off a keep-alive, and on one the
+    -- words of the token it consumed
+    have hpush : ¬input_muRead + input_muWrite + input_muKeep = 0 → ¬input_reg = Reg.pcReg →
+        input_val0.val < 2 ^ 32 ∧ input_val1.val < 2 ^ 32 := by
+      intro h0 hreg
+      by_cases hk0 : input_muKeep = 0
+      · exact h_assumptions hk0 hreg
+      · obtain ⟨e0, e1⟩ := hkeep hk0
+        rw [← e0, ← e1]
+        exact h_old (hcount.resolve_left h0) hreg
+    refine ⟨⟨hrb, hwb, hkb, hsb, ?_, ?_⟩, hcount, hpush, hcount⟩
     -- a keep-alive produces the value it consumed, on every row
     · intro hkne
       exact ⟨sub_eq_zero.mp ((mul_eq_zero.mp hkv0).resolve_left hkne),
@@ -366,10 +388,10 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     circuit_proof_start [main, isBit, mu, ts, prevTs, req, oldWords, Honest, tsVal, prevTsVal,
       Reg.channel, Reg.Guarantees, Memw.readChannel, Memw.writeChannel, Memw.Guarantees,
       Bitwise.isHalfTable]
-    obtain ⟨hrb, hwb, hkb, hsb, hd0, hd1, hkeep⟩ := h_assumptions
+    obtain ⟨hrb, hwb, hkb, hsb, hd0, hd1, hkeep, hold⟩ := h_assumptions
     refine ⟨mul_one_sub_eq_zero_iff.mpr hrb, mul_one_sub_eq_zero_iff.mpr hwb,
       mul_one_sub_eq_zero_iff.mpr hkb, mul_one_sub_eq_zero_iff.mpr hsb, ?_, ?_,
-      fun _ => hd0, fun _ => hd1⟩
+      fun _ => hold, fun _ => hd0, fun _ => hd1⟩
     -- the keep-alive equations: vacuous off a keep-alive, and `OLD = VAL` on one
     all_goals by_cases h : input_muKeep = 0 <;> simp [h, hkeep]
 

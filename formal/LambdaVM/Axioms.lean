@@ -174,3 +174,46 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Verifier.Gkr.root_ratio
 #print axioms LambdaVM.Verifier.Gkr.witness_passes_iff_rootsCheck
 #print axioms LambdaVM.Verifier.Gkr.check_iff_rootsCheck
+
+-- CPU: the row's two proofs, and the lemma that reads `packed_decode` back.
+#print axioms LambdaVM.CPU.circuit
+#print axioms LambdaVM.CPU.soundness
+#print axioms LambdaVM.CPU.completeness
+#print axioms LambdaVM.CPU.packed_val
+
+-- The `REG` token chain: a read sees the last write, and the final token is the last one.
+#print axioms LambdaVM.TokenChain.consumes_latest
+#print axioms LambdaVM.TokenChain.final_latest
+#print axioms LambdaVM.RegChain.lawful_of_step
+#print axioms LambdaVM.RegChain.lawful_bridge
+#print axioms LambdaVM.CPU.slot1_lawful
+#print axioms LambdaVM.CPU.slot2_lawful
+#print axioms LambdaVM.CPU.slotD_lawful
+#print axioms LambdaVM.CPU.pc_lawful
+#print axioms LambdaVM.RegChain.read_sees_last_write
+#print axioms LambdaVM.CPU.reg_tokens
+#print axioms LambdaVM.CPU.regAccesses_lawful
+#print axioms LambdaVM.HALT.reg_tokens
+#print axioms LambdaVM.HALT.bridge_lawful
+#print axioms LambdaVM.REGISTER.reg_tokens
+#print axioms LambdaVM.MEMW_R.reg_tokens
+#print axioms LambdaVM.MEMW_R.access_lawful
+#print axioms LambdaVM.RegChain.Sorted.flatMap
+#print axioms LambdaVM.RegChain.Sorted.read_sees_last_write
+#print axioms LambdaVM.Ensembles.RegFile.witness_read_sees_last_write
+#print axioms LambdaVM.Ensembles.RegFile.registerCircuit
+#print axioms LambdaVM.Ensembles.RegFile.haltCircuit
+#print axioms LambdaVM.Ensembles.RegFile.register_sorted
+#print axioms LambdaVM.Ensembles.RegFile.cpu_sorted
+#print axioms LambdaVM.Ensembles.RegFile.memwR_sorted
+#print axioms LambdaVM.Ensembles.RegFile.halt_sorted
+#print axioms LambdaVM.Ensembles.RegFile.read_sees_last_write
+#print axioms LambdaVM.Ensembles.RegFile.ensemble
+#print axioms LambdaVM.Ensembles.RegFile.ensemble_onlyUsers
+#print axioms LambdaVM.CPU.reg_requirements
+#print axioms LambdaVM.CPU.flag_requirements
+#print axioms LambdaVM.CPU.branch_requirement_or_guarantee
+#print axioms LambdaVM.Ensembles.Machine.ensemble
+#print axioms LambdaVM.Ensembles.Machine.tableSoundness
+#print axioms LambdaVM.Ensembles.Machine.cpu_rows_correct
+#print axioms LambdaVM.Ensembles.Machine.read_sees_last_write

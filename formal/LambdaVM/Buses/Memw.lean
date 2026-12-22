@@ -31,18 +31,13 @@ its 16-element prefix. What separates them is element 8, a constant on both side
 read (the write message's `is_register`, behind the eight-word output) and `0` on a write,
 where it is the value's sixth word and every sender fills it with zero.
 `PINNED_TWO_LENGTH_BUSES` in `prover/src/tables/air_index_sweep_tests.rs` pins exactly that.
-The model carries two channels under the one name, `memwRead` and `memwWrite`, mirroring the
-two signatures.
+The model carries two channels, `readChannel` and `writeChannel`, mirroring the two
+signatures.
 
-**This is a tension to settle before an ensemble holds either.** `Buses/Canonical.lean` keys
-on the name and holds one channel per name, and these two share one. Neither is registered in
-`modelChannels` yet, which is also why nothing forces the question today: this chip answers
-the bus and no modelled chip asks on it, so registering one would leave a push nothing pulls
--- the vacuity `Ensembles/DvrmStaged.lean` was built to rule out. It is more than `Canonical`:
-`MEMW_R.circuit` already holds two channels named `MEMW`, so no ensemble holding the chip can
-meet `unique_channel_names`, and the verifier's `DistinctBusIds` fails the same way. When a
-sender is modelled, the faithful fold is one 24-element channel with the write padded by
-eight zeros: by the paragraph above it has the same fingerprint as the Rust's 16 elements.
+An `Ensemble` holds one channel per name, so the read is named `MEMW_READ` and the write keeps
+`MEMW`. Both are the prover's `BusId::Memw`; `lean_diff.rs` maps the two names to it. The
+other way to hold both is one 24-element channel with the write padded by eight zeros, which
+by the paragraph above has the same fingerprint as the Rust's 16 elements.
 
 ## The wire order puts the output first
 
@@ -101,7 +96,7 @@ deriving ProvableStruct
 def Guarantees {M : Type → Type} (_m : M (F p)) : Prop := True
 
 def readChannel : Channel (F p) ReadMsg where
-  name := "MEMW"
+  name := "MEMW_READ"
   Guarantees m _ := Guarantees m
 
 def writeChannel : Channel (F p) Req where

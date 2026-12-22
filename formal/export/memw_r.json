@@ -170,7 +170,7 @@
      {"value": 0, "type": "const"},
      {"value": 0, "type": "const"}],
     "direction": "push",
-    "channel": "MEMW"}},
+    "channel": "MEMW_READ"}},
   {"interact":
    {"multiplicity": {"type": "var", "index": 10},
     "message":
