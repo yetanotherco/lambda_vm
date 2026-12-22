@@ -148,6 +148,7 @@ fn rc_payload(r: &Rc) -> (u8, u64) {
 }
 
 /// `r` with its payload moved by `d` (an `Aff` or a `Slot` is never moved).
+#[inline]
 fn rc_moved(r: &Rc, d: i64) -> Rc {
     let m = |x: u64| x.wrapping_add(d as u64);
     match *r {

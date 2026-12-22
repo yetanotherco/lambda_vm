@@ -307,6 +307,7 @@ fn moving(r: &Rc) -> Option<(u8, u64)> {
 }
 
 /// The record's leaves in recipe form (each run's leaf `q`: its base moved by `q x stride`).
+#[inline]
 pub(super) fn recipe_leaves(rec: &GroupRec) -> Vec<(u128, Vec<Rc>)> {
     let mut out = Vec::with_capacity(rec.leaves());
     for run in &rec.runs {
