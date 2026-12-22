@@ -789,6 +789,43 @@ pub(crate) fn decode(d: &[u8], leaves: usize) -> Result<KcClosed, String> {
     Ok(c)
 }
 
+/// ★ Every repeat of every item is exact in the integers: for each item of two repeats or more and
+/// each word with a delta, its payload plus `(n - 1) x delta`, computed in i128, stays in
+/// `[0, 2^64)` (so every repeat between does). [`check`] compares recipes modulo 2^64
+/// ([`rc_moved`] wraps), so without this an item whose delta wraps (leaves `Val(1)` and
+/// `Val(2^63 + 10)` as one item of 2 repeats) passes it while the direct path adds the wrapped
+/// delta in the field: a level-1 word that is not the record's. Together with [`check`]'s equality
+/// at every repeat, each repeat is the record's leaf in the integers. The search ([`close`]) only
+/// joins leaves whose steps are exact, so its items always pass; the shipped ones are held to it.
+pub(crate) fn exact(c: &KcClosed) -> Result<(), String> {
+    for it in c.items.iter().filter(|it| it.n >= 2) {
+        let last = i128::from(it.n) - 1;
+        for (r, &d) in it.rc0.iter().zip(&it.delta).filter(|(_, d)| **d != 0) {
+            let (_, x) =
+                moving(r).ok_or("layout v3: a closed item moves a word that does not move")?;
+            let end = i128::from(x) + last * i128::from(d);
+            if !(0..1i128 << 64).contains(&end) {
+                return Err(format!(
+                    "layout v3: a closed item's word leaves the integers over its {} repeats \
+                     (payload {x}, delta {d}): refused",
+                    it.n
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether two closings are the same items, item for item (the value deltas aside: they follow).
+fn same_items(a: &KcClosed, b: &KcClosed) -> bool {
+    a.bodies == b.bodies
+        && a.items.len() == b.items.len()
+        && a.items.iter().zip(&b.items).all(|(x, y)| {
+            (x.per, x.n, &x.bodies, &x.woff, &x.rc0, &x.delta)
+                == (y.per, y.n, &y.bodies, &y.woff, &y.rc0, &y.delta)
+        })
+}
+
 /// ★ The load check: `c`'s items expand in recipe space to `rec`'s leaves, leaf for leaf (body and
 /// every word's recipe), a delta sits only on a word that moves its value, and a repeated item
 /// holds no literal lane (each repeat would take another one). Refused otherwise.
@@ -943,6 +980,16 @@ impl ClosedLib {
         };
         let found = ms();
         check(rec, &c)?;
+        exact(&c)?;
+        // Under the full check (gates, DBV_CROSS), shipped items are also the search's, item for
+        // item: a closing is not unique ((2, 10) or (2, 5) + (2, 5)), and another one, sound by
+        // `check` + `exact`, only changes the layout (an honest proof refused), which this names.
+        if shipped.is_some() && super::items::full_check() {
+            let own = close(rec, PMAX)?;
+            if !same_items(&own, &c) {
+                return Err("the shipped closed items are not the search's: refused".into());
+            }
+        }
         for it in &mut c.items {
             let moved = it.rc0.iter().zip(&it.delta);
             it.moved = moved
@@ -1002,10 +1049,12 @@ impl ClosedLib {
     }
 
     /// ★ The release's check of the K / C bundle's shipped items (`b`'s section (e)) against
-    /// every release macro of `keys`: each record searched here ([`close`], never taken from the
-    /// bundle) and checked ([`check`]); the bundle must hold, for exactly these keys, the
-    /// encoding of those very items ([`encode`]), and each shipped entry must decode for its
-    /// record and pass the same check a verify runs on it. Returns how many.
+    /// every release macro of `keys`: each record searched afresh here ([`close`]; never the
+    /// library's items, which a verify in this process may have taken from the bundle) and
+    /// checked ([`check`]); the bundle must hold, for exactly these keys, the encoding of those
+    /// very items ([`encode`]), and each shipped entry must decode for its record, pass the
+    /// checks a verify runs on it ([`check`], [`exact`]) and be the search's items, item for item.
+    /// Returns how many.
     pub(crate) fn check_shipped<'k>(
         &self,
         keys: impl Iterator<Item = &'k str>,
@@ -1022,8 +1071,13 @@ impl ClosedLib {
         keys.into_par_iter()
             .map(|k| {
                 let named = |e: String| format!("macro {k}: {e}");
-                let own = self.get(k)?.ok_or_else(|| named("no record".into()))?;
-                let rec = own.rec.as_ref().ok_or_else(|| named("no record".into()))?;
+                // A fresh search of the record, never the library's items (a verify in this
+                // process may have taken the shipped ones).
+                let rec = (self.rec_of)(k)
+                    .ok_or_else(|| named("no record".into()))?
+                    .map_err(named)?;
+                let own = close(&rec, PMAX).map_err(named)?;
+                check(&rec, &own).map_err(named)?;
                 let bytes = b
                     .closed_items(k)
                     .ok_or_else(|| named("the K / C bundle ships no closed items".into()))?;
@@ -1033,14 +1087,9 @@ impl ClosedLib {
                     ));
                 }
                 let shipped = decode(bytes, rec.leaves()).map_err(named)?;
-                check(rec, &shipped).map_err(named)?;
-                if shipped.bodies != own.bodies
-                    || shipped.items.len() != own.items.len()
-                    || shipped.items.iter().zip(&own.items).any(|(a, b)| {
-                        (a.per, a.n, &a.bodies, &a.woff, &a.rc0, &a.delta)
-                            != (b.per, b.n, &b.bodies, &b.woff, &b.rc0, &b.delta)
-                    })
-                {
+                check(&rec, &shipped).map_err(named)?;
+                exact(&shipped).map_err(named)?;
+                if !same_items(&own, &shipped) {
                     return Err(named(
                         "the K / C bundle's closed items decode to other items".into(),
                     ));
@@ -1530,6 +1579,95 @@ mod tests {
             .expect_err("refused");
         assert!(
             e.contains("macro other") && e.contains("ships no closed items"),
+            "{e}"
+        );
+    }
+    /// ★ Review condition C1: an item whose delta wraps modulo 2^64 passes today's [`check`] alone
+    /// and is refused by [`exact`], on its own and on the shipped path. The record: two one-leaf
+    /// runs of one body, words `Val(1)` and `Val(2^63 + 10)` (a step past an i64: the search never
+    /// joins them). The shipped item: one leaf, 2 repeats, `Val(1)`, the wrapped delta.
+    #[test]
+    fn a_shipped_item_whose_delta_wraps_is_refused() {
+        let run = |v: u64| Run {
+            body: 0xb,
+            count: 1,
+            base: vec![Rc::Val(v)],
+            stride: vec![0],
+        };
+        let far = (1u64 << 63) + 10;
+        let r = Arc::new(GroupRec {
+            runs: vec![run(1), run(far)],
+            ..test_rec(1)
+        });
+        let own = close(&r, PMAX).expect("closed");
+        assert_eq!(own.items.len(), 2, "the search keeps the two leaves apart");
+        assert_eq!((check(&r, &own), exact(&own)), (Ok(()), Ok(())));
+        let wrapped = far.wrapping_sub(1) as i64;
+        assert!(wrapped < 0, "the delta wraps");
+        let it = CItem {
+            per: 1,
+            n: 2,
+            bodies: vec![0xb],
+            woff: vec![0, 1],
+            rc0: vec![Rc::Val(1)],
+            delta: vec![wrapped],
+            moved: Vec::new(),
+        };
+        let bad = KcClosed {
+            items: vec![it],
+            bodies: vec![0xb, 0xb],
+            rec: None,
+        };
+        // Today's check alone takes it: the new check is the one refusing.
+        assert_eq!(check(&r, &bad), Ok(()));
+        let e = exact(&bad).expect_err("refused");
+        assert!(e.contains("leaves the integers"), "{e}");
+        // The shipped path: decoded, checked, refused by name.
+        let a = Arc::clone(&r);
+        let lib = ClosedLib::new(move |_| Some(Ok(Arc::clone(&a))));
+        let mut sec = std::collections::BTreeMap::new();
+        sec.insert(crate::lfm::kc_bundle::closed_digest("k"), encode(&bad));
+        let e = lib
+            .get_from("k", Some(&bundle_of(&sec)))
+            .err()
+            .expect("refused");
+        assert!(
+            e.contains("macro k") && e.contains("leaves the integers"),
+            "{e}"
+        );
+    }
+
+    /// Review condition C4(c): the release's check of section (e) searches each record afresh. A
+    /// library that already took another closing of the record from the bundle ((2, 5) + (2, 5)
+    /// for the search's (2, 10): sound by `check` and `exact`, a different layout) still refuses
+    /// that bundle against the search.
+    #[test]
+    fn the_release_check_compares_with_a_fresh_search() {
+        let r = Arc::new(rec(10));
+        let own = close(&r, PMAX).expect("closed");
+        assert_eq!((own.items[0].per, own.items[0].n), (2, 10));
+        let mut alt = own.clone();
+        let first = alt.items[0].clone();
+        let mut second = first.clone();
+        for (x, &d) in second.rc0.iter_mut().zip(&first.delta) {
+            *x = rc_moved(x, d * 5);
+        }
+        alt.items[0].n = 5;
+        second.n = 5;
+        alt.items.insert(1, second);
+        assert_eq!((check(&r, &alt), exact(&alt)), (Ok(()), Ok(())));
+        let a = Arc::clone(&r);
+        let lib = ClosedLib::new(move |_| Some(Ok(Arc::clone(&a))));
+        let mut sec = std::collections::BTreeMap::new();
+        sec.insert(crate::lfm::kc_bundle::closed_digest("k"), encode(&alt));
+        let b = bundle_of(&sec);
+        let took = lib.get_from("k", Some(&b)).expect("taken").expect("held");
+        assert_eq!(took.items.len(), 4);
+        let e = lib
+            .check_shipped(["k"].into_iter(), &b)
+            .expect_err("refused");
+        assert!(
+            e.contains("macro k") && e.contains("not the search's"),
             "{e}"
         );
     }
