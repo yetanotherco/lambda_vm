@@ -319,7 +319,9 @@ theorem opsel_ne {a b : ℕ} (ha : a < 2 ^ 40) (hb : b < 2 ^ 40) (hne : a ≠ b)
 
 /-- **What a row establishes.**
 
-On every row, padding included, the six flags and `μ` are bits. And a padding row (`μ = 0`)
+On every row, padding included, the six flags and `μ` are bits; a source that is not read has
+its three value columns zero; and when `rs2` is read the immediate is zero, so the second
+operand is one or the other and never their sum. And a padding row (`μ = 0`)
 reads no register, writes none, sends no `ALU` lookup and has `signed` and `res_sign` zero:
 the `MEMW` and `ALU` interactions go out with the flags as multiplicities, not `μ`, so without
 this a padding row could send a register request nobody accounts for. These come from the
@@ -329,7 +331,8 @@ On an active row, the row runs the instruction the program holds at `pc`: the `D
 the committed table whose `pc` and immediate are the row's and whose packed fields are the
 row's flags and bytes; the bytes are bytes and the eight halves (`rv1`, `rv2` and `res`, low
 limbs first) are below `2^16`, so `lo1`, `lo2`, `resLo` and `resVal` are the words they name.
-`signed` is bit 5 of `alu_flags`. The two operands are the low words of
+`signed` is bit 5 of `alu_flags`. The two operands are each two words below `2^32` -- the
+pair `ALU` receives -- and are the low words of
 the sources extended by `signed` -- or, when `rs2` is not read, the immediate -- and the value
 written back is the low word of the result, sign-extended. The result itself is the sum on the
 `ADD` path, the difference on the `SUB` path, and on the `ALU` path whatever the ALU bus
@@ -341,6 +344,9 @@ balance, not this row. -/
 def RowSpec (prog : DECODE.Program) (r : Row (F p)) : Prop :=
   IsBool r.src1.read ∧ IsBool r.src2.read ∧ IsBool r.writeRegister ∧
   IsBool r.alu ∧ IsBool r.add ∧ IsBool r.sub ∧ IsBool r.mu ∧
+  (r.src1.read = 0 → r.src1.h0 = 0 ∧ r.src1.h1 = 0 ∧ r.src1.w1 = 0) ∧
+  (r.src2.read = 0 → r.src2.h0 = 0 ∧ r.src2.h1 = 0 ∧ r.src2.w1 = 0) ∧
+  (r.src2.read ≠ 0 → r.imm.lo = 0 ∧ r.imm.hi = 0) ∧
   (r.mu = 0 → r.src1.read = 0 ∧ r.src2.read = 0 ∧ r.writeRegister = 0 ∧
     r.alu = 0 ∧ r.signed = 0 ∧ r.resSign = 0) ∧
   (r.mu ≠ 0 →
@@ -355,6 +361,8 @@ def RowSpec (prog : DECODE.Program) (r : Row (F p)) : Prop :=
     r.res.x0.val < 2 ^ 16 ∧ r.res.x1.val < 2 ^ 16 ∧
     r.res.x2.val < 2 ^ 16 ∧ r.res.x3.val < 2 ^ 16 ∧
     r.signed.val = r.aluFlags.val / 32 % 2 ∧
+    r.arg1.lo.val < 2 ^ 32 ∧ r.arg1.hi.val < 2 ^ 32 ∧
+    r.arg2.lo.val < 2 ^ 32 ∧ r.arg2.hi.val < 2 ^ 32 ∧
     dword r.arg1.lo r.arg1.hi = ext r.signed.val (lo1 r) ∧
     (r.src2.read = 0 → dword r.arg2.lo r.arg2.hi = dword r.imm.lo r.imm.hi) ∧
     (r.src2.read ≠ 0 → dword r.arg2.lo r.arg2.hi = ext r.signed.val (lo2 r)) ∧
@@ -462,6 +470,16 @@ def circuit (prog : DECODE.Program) : GeneralFormalCircuit (F p) Row unit where
     have halub := mul_one_sub_eq_zero_iff.mp halu
     have haddb := mul_one_sub_eq_zero_iff.mp hadd
     have hsubb := mul_one_sub_eq_zero_iff.mp hsub
+    -- the guarded zeros: an unread source is zero, and a read `rs2` leaves no immediate
+    have U1 : input_src1_read = 0 →
+        input_src1_h0 = 0 ∧ input_src1_h1 = 0 ∧ input_src1_w1 = 0 := fun h =>
+      ⟨by simpa [h] using hu10, by simpa [h] using hu11, by simpa [h] using hu1w⟩
+    have U2 : input_src2_read = 0 →
+        input_src2_h0 = 0 ∧ input_src2_h1 = 0 ∧ input_src2_w1 = 0 := fun h =>
+      ⟨by simpa [h] using hu20, by simpa [h] using hu21, by simpa [h] using hu2w⟩
+    have I2 : input_src2_read ≠ 0 → input_imm_lo = 0 ∧ input_imm_hi = 0 := fun h => by
+      have hr := (or_iff_right h).mp hr2b
+      exact ⟨by simpa [hr] using hi0, by simpa [hr] using hi1⟩
     rcases mul_one_sub_eq_zero_iff.mp hmu with hm0 | hm1'
     · -- a padding row: every flag the padding constraints name is zero, and the spec is vacuous
       subst hm0
@@ -471,7 +489,7 @@ def circuit (prog : DECODE.Program) : GeneralFormalCircuit (F p) Row unit where
       have hw0 : input_writeRegister = 0 := by simpa using hpw
       have ha0 : input_alu = 0 := by simpa using hpa
       have hrs0 : input_resSign = 0 := by simpa using hpr
-      refine ⟨⟨hr1b, hr2b, hwrb, halub, haddb, hsubb, Or.inl rfl,
+      refine ⟨⟨hr1b, hr2b, hwrb, halub, haddb, hsubb, Or.inl rfl, U1, U2, I2,
         fun _ => ⟨h10, h20, hw0, ha0, hs0, hrs0⟩, fun h => (h rfl).elim⟩, ?_⟩
       simp [hs0, h10, h20, hw0, ha0]
     subst hm1'
@@ -576,9 +594,11 @@ def circuit (prog : DECODE.Program) : GeneralFormalCircuit (F p) Row unit where
       · rw [(va2.2 h0).2]; have := sgv hsg2b; interval_cases input_src2_sgn.val <;> omega
     have a1hb : input_arg1_hi.val < 2 ^ 32 := by
       rw [va1h]; have := sgv hsg1b; interval_cases input_src1_sgn.val <;> omega
-    refine ⟨⟨hr1b, hr2b, hwrb, halub, haddb, hsubb, Or.inr rfl,
+    have a1lb : input_arg1_lo.val < 2 ^ 32 := by rw [va1l]; omega
+    refine ⟨⟨hr1b, hr2b, hwrb, halub, haddb, hsubb, Or.inr rfl, U1, U2, I2,
       fun h => absurd h one_ne_zero, fun _ => ⟨hd, (hb1 rfl).1, hfl, (hb3 rfl).1,
-      (hb4 rfl).1, (hb5 rfl).1, b10, b11, b20, b21, bx0, bx1, bx2, bx3, hsv, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩⟩, ?_⟩
+      (hb4 rfl).1, (hb5 rfl).1, b10, b11, b20, b21, bx0, bx1, bx2, bx3, hsv,
+      a1lb, a1hb, a2lb, a2hb, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩⟩, ?_⟩
     · -- arg1
       rw [va1l, va1h]
       exact ext_of_sign b10 b11 hsg1
