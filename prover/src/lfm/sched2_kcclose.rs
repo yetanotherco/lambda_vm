@@ -1464,7 +1464,7 @@ mod tests {
         let mut moved = bytes.clone();
         *moved.last_mut().expect("a byte") ^= 2;
         let m = decode(&moved, r.leaves()).expect("still decodes");
-        assert!(check(&r, &m).err().expect("refused").contains("layout v3"));
+        assert!(check(&r, &m).expect_err("refused").contains("layout v3"));
 
         let (a, o) = (Arc::clone(&r), Arc::new(rec(7)));
         let o2 = Arc::clone(&o);
@@ -1513,24 +1513,21 @@ mod tests {
         assert_eq!(lib_of().shipped_section(keys()), Ok(sec.clone()));
         let e = lib_of()
             .check_shipped(keys(), &bundle_of(&bad))
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert!(
             e.contains("macro good") && e.contains("not the search's"),
             "{e}"
         );
         let e = lib_of()
             .check_shipped(keys(), &bundle_of(&only))
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert!(e.contains("ships closed items for 1 records"), "{e}");
         let mut swapped = sec.clone();
         swapped.remove(&digest("other"));
         swapped.insert(digest("another"), Vec::new());
         let e = lib_of()
             .check_shipped(keys(), &bundle_of(&swapped))
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert!(
             e.contains("macro other") && e.contains("ships no closed items"),
             "{e}"
