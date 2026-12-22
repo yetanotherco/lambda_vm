@@ -4641,7 +4641,15 @@ fn record4_bytes(r: &GroupRec) -> Vec<u8> {
     for x in [r.addrs, r.b3, r.b2] {
         put_var(&mut v, x);
     }
-    vars(&mut v, &mut r.outputs.iter().flat_map(|&(a, b)| [a, b]).collect::<Vec<_>>().into_iter());
+    vars(
+        &mut v,
+        &mut r
+            .outputs
+            .iter()
+            .flat_map(|&(a, b)| [a, b])
+            .collect::<Vec<_>>()
+            .into_iter(),
+    );
     let mut prev = 0u64;
     let deltas: Vec<u64> = r
         .unread
@@ -4862,8 +4870,10 @@ struct MacroAt {
 impl MacroFile {
     /// ★ Opens a release macro file held in memory. See [`Self::open_header`].
     pub(crate) fn open(bytes: Vec<u8>) -> Result<Self, String> {
-        let (digest, recs) =
-            Self::open_header(|at, n| bytes.get(at..at + n).map(<[u8]>::to_vec), bytes.len())?;
+        let (digest, recs) = Self::open_header(
+            |at, n| bytes.get(at..at + n).map(<[u8]>::to_vec),
+            bytes.len(),
+        )?;
         Ok(Self {
             src: MacroSrc::Bytes(bytes),
             recs,
@@ -4929,7 +4939,8 @@ impl MacroFile {
                 .ok_or_else(|| format!("truncated at byte {}", 48 + at))?;
             Ok(std::mem::replace(&mut at, end)..end)
         };
-        let u64_ = |r: std::ops::Range<usize>| u64::from_le_bytes(d[r].try_into().expect("8 bytes"));
+        let u64_ =
+            |r: std::ops::Range<usize>| u64::from_le_bytes(d[r].try_into().expect("8 bytes"));
         let n = u64_(take(8)?) as usize;
         let mut recs = HashMap::with_capacity(n.min(1 << 16));
         let mut pos = (48 + hl) as u64;
@@ -4950,7 +4961,15 @@ impl MacroFile {
             }
             let rec = Default::default();
             if recs
-                .insert(key, MacroAt { no, at, digest, rec })
+                .insert(
+                    key,
+                    MacroAt {
+                        no,
+                        at,
+                        digest,
+                        rec,
+                    },
+                )
                 .is_some()
             {
                 return Err(format!("macro {no}: a key twice"));
@@ -5599,7 +5618,10 @@ mod tests {
         let f = MacroFile::open(d).expect("the header holds");
         assert_eq!(*f.get(C_KEY).expect("held").expect("untouched"), rec);
         let e = f.get(E_KEY).expect("held").expect_err("refused");
-        assert_eq!(e, "macro 2: the record differs from its digest in the header");
+        assert_eq!(
+            e,
+            "macro 2: the record differs from its digest in the header"
+        );
         // A record with an unknown recipe tag (the first run's first recipe; the record's
         // digest is the header's).
         let mut bad = record4_bytes(&rec);
@@ -5617,7 +5639,11 @@ mod tests {
         let mut bad = good4.clone();
         bad.push(0);
         assert!(record4_of(&bad).unwrap_err().contains("bytes after"));
-        assert!(record4_of(&[0xff; 11]).unwrap_err().contains("over 64 bits"));
+        assert!(
+            record4_of(&[0xff; 11])
+                .unwrap_err()
+                .contains("over 64 bits")
+        );
         // Every recipe kind, a stride below zero, an unread list out of order round trip.
         let mut all = rec.clone();
         all.runs[0].base = vec![
@@ -5708,7 +5734,10 @@ mod tests {
         let f = MacroFile::open_path(&p4).expect("a DBMAC004 file");
         assert_eq!(f.len(), old.len(), "record count");
         for (k, r) in &old {
-            let got = f.get(k).expect("the key is held").expect("the record is sound");
+            let got = f
+                .get(k)
+                .expect("the key is held")
+                .expect("the record is sound");
             assert!(*got == *r, "macro {k:.80}: decodes differently");
         }
         let n4 = std::fs::metadata(&p4).unwrap().len();
@@ -5718,7 +5747,10 @@ mod tests {
              digest {})",
             old.len(),
             d3.len(),
-            f.digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            f.digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         );
     }
 
