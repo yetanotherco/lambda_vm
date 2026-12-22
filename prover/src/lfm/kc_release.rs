@@ -90,6 +90,21 @@ pub fn kc_bundle_of_proofs(
     }
 }
 
+/// The ROM pin a verifier key holds for the design B level-1 ROM file `rom` (`DBROM003`): its index
+/// digest, which covers every body through the body's own digest in the index (`lean_plan
+/// rompin`). Reads the header and the index only; a file whose index does not read is an error.
+pub fn designb_rom_pin(rom: &[u8]) -> Result<[u8; 32], String> {
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    {
+        super::designb_host::verify::rom_index(rom).map(|i| i.digest)
+    }
+    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
+    {
+        let _ = rom;
+        Err("the design B ROM needs the parallel BLAKE3 build".into())
+    }
+}
+
 /// The environment words the release gate accepts: `PATH` and the design B paths a verify reads
 /// (the ROM, the release macros, the tier tables, design W's list, the K / C bundle). Anything
 /// else refuses the gate, so it runs with the scrubbed environment it claims (review

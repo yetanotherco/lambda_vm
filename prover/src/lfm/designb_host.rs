@@ -5692,38 +5692,37 @@ pub(crate) mod tests {
         )
     }
 
-    /// Writes `rom` to `path` in positional order (`order`, from [`rom_digest`]): the digest,
-    /// then per body its id (u128), label, instruction count, word counts, then per chip rows,
-    /// width and cells (constant as a canonical u64, word as u32). Little endian.
+    /// Writes `rom` to `path` as the release ROM file (`DBROM003`, [`verify::rom_file`]), after the
+    /// whole-ROM checks a verifier no longer runs: `order` must be the positional order of
+    /// [`rom_digest`] (the release build's), and every body is stored under its own id.
     pub(crate) fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
-        let mut v: Vec<u8> = Vec::new();
-        v.extend_from_slice(b"DBROM002");
-        v.extend_from_slice(&rom_digest(rom).0);
-        v.extend_from_slice(&(order.len() as u64).to_le_bytes());
-        for h in order {
-            let b = rom[h].as_ref().expect("a held body");
-            v.extend_from_slice(&h.to_le_bytes());
-            v.extend_from_slice(&(b.label.len() as u32).to_le_bytes());
-            v.extend_from_slice(b.label.as_bytes());
-            v.extend_from_slice(&b.n_instrs.to_le_bytes());
-            v.extend_from_slice(&b.n_words.to_le_bytes());
-            v.extend_from_slice(&b.val0.to_le_bytes());
-            for c in 0..NUM_CHIPS {
-                v.extend_from_slice(&b.rows[c].to_le_bytes());
-                v.extend_from_slice(&(b.width[c] as u32).to_le_bytes());
-                v.extend_from_slice(&(b.cst[c].len() as u64).to_le_bytes());
-                for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
-                    v.extend_from_slice(&canon(x).to_le_bytes());
-                    v.extend_from_slice(&w.to_le_bytes());
-                }
-            }
+        assert_eq!(rom_digest(rom).1, order, "the positional order");
+        let held = rom
+            .iter()
+            .filter_map(|(h, b)| b.as_deref().map(|b| (*h, b)));
+        for (h, b) in held.clone() {
+            assert_eq!(body_id(b), h, "a body under its own id");
         }
-        std::fs::write(path, v).expect("write the ROM");
+        std::fs::write(path, verify::rom_file(held)).expect("write the ROM");
     }
 
-    /// Reads a ROM [`save_rom`] wrote, refusing one whose body is stored under an id that is not
-    /// its template's, whose bodies are out of positional order, or whose digest differs.
+    /// Reads a release ROM file: `DBROM003` by the verifier's reader ([`verify::parse_rom`]), and
+    /// a `DBROM002` file (the format before per-body digests, for converting old release files)
+    /// with its whole-ROM checks ([`load_rom2`]).
     pub(crate) fn load_rom(path: &str) -> Result<HashMap<u128, Option<Arc<Body>>>, String> {
+        let d = std::fs::read(path).map_err(|e| format!("read the ROM: {e}"))?;
+        if d.starts_with(b"DBROM002") {
+            return load_rom2(path);
+        }
+        Ok(verify::parse_rom(&d)?
+            .into_iter()
+            .map(|(h, b)| (h, Some(b)))
+            .collect())
+    }
+
+    /// Reads a `DBROM002` ROM, refusing one whose body is stored under an id that is not
+    /// its template's, whose bodies are out of positional order, or whose digest differs.
+    pub(crate) fn load_rom2(path: &str) -> Result<HashMap<u128, Option<Arc<Body>>>, String> {
         let d = std::fs::read(path).map_err(|e| format!("read the ROM: {e}"))?;
         if d.len() < 48 || &d[..8] != b"DBROM002" {
             return Err("not a version 2 ROM file".into());
@@ -6442,8 +6441,35 @@ mod release_rule_tests {
         assert!(r.is_err(), "the ROM build refuses it");
     }
 
-    /// A ROM file names each body by its own template id under the release digest: a body stored
-    /// under another body's id, a changed cell or a changed header digest is refused at load.
+    /// Test release files only (`--ignored`; the release build writes `DBROM003` itself): the
+    /// `DBROM002` ROM `KCROM_ROM_IN`, read with every whole-ROM check (ids, positional order, the
+    /// recomputed digest), written as `DBROM003` to `KCROM_ROM_OUT` and read back by the verifier's
+    /// reader.
+    #[test]
+    #[ignore = "converts the ROM file the environment names"]
+    fn kcrom_rom3_from_rom2() {
+        use super::tests::{load_rom, rom_digest, save_rom};
+        let get = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+        let (from, to) = (get("KCROM_ROM_IN"), get("KCROM_ROM_OUT"));
+        assert!(std::fs::read(&from).unwrap().starts_with(b"DBROM002"));
+        let rom = load_rom(&from).expect("a DBROM002 ROM");
+        let (dig, order) = rom_digest(&rom);
+        save_rom(&to, &rom, &order);
+        let back = load_rom(&to).expect("the DBROM003 ROM reads");
+        assert_eq!(rom_digest(&back).0, dig);
+        let pin = verify::rom_index(&std::fs::read(&to).unwrap())
+            .expect("an index")
+            .digest;
+        println!(
+            "KCROM ROM: {} bodies, pin {}",
+            back.len(),
+            pin.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+    }
+
+    /// The release ROM file round-trips through the verifier's reader, and a changed header
+    /// digest or a changed cell is refused at load (the reader's own refusals:
+    /// `verify::tests::rom_reader_refuses_malformed_keys`).
     #[test]
     fn rom_identity_is_checked_at_load() {
         use super::tests::{load_rom, rom_digest, save_rom};
@@ -6463,25 +6489,13 @@ mod release_rule_tests {
         let back = load_rom(p).expect("an honest ROM");
         assert_eq!(rom_digest(&back).0, dig);
         let bytes = std::fs::read(p).unwrap();
-        // Two bodies' stored ids swapped: each stored under the other's id.
-        let mut swapped = bytes.clone();
-        let first = 48;
-        let second = bytes
-            .windows(16)
-            .position(|w| w == order[1].to_le_bytes())
-            .unwrap();
-        swapped[first..first + 16].copy_from_slice(&order[1].to_le_bytes());
-        swapped[second..second + 16].copy_from_slice(&order[0].to_le_bytes());
-        std::fs::write(p, &swapped).unwrap();
-        let e = load_rom(p).err().expect("refused");
-        assert!(e.contains("not its own"), "{e}");
         // One header digest byte changed.
         let mut dig_changed = bytes.clone();
         dig_changed[8] ^= 1;
         std::fs::write(p, &dig_changed).unwrap();
         let e = load_rom(p).err().expect("refused");
         assert!(e.contains("digest differs"), "{e}");
-        // The last cell's constant changed (the id no longer matches the body).
+        // The last cell's constant changed (its bytes no longer its index digest's).
         let mut cell = bytes.clone();
         let at = cell.len() - 12;
         cell[at] ^= 1;

@@ -922,19 +922,20 @@ fn main() {
         }
         Some("rompin") => {
             // `lean_plan rompin <key in> <ROM file> <key out>`: the verifier key pinning the design
-            // B level-1 ROM file (`LAMBDA_DESIGNB_KEY`, a version-6 key; its other pins kept).
+            // B level-1 ROM file's index digest (`LAMBDA_DESIGNB_KEY`, `DBROM003`, a version-6 key;
+            // its other pins kept).
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
                 &std::fs::read(&args[2]).expect("the key reads"),
             )
             .expect("a verifier key");
             let rom = std::fs::read(&args[3]).expect("the ROM file reads");
-            let out = vk
-                .with_designb_rom(*blake3::hash(&rom).as_bytes())
-                .to_bytes();
+            let pin = lambda_vm_prover::lfm::kc_release::designb_rom_pin(&rom)
+                .expect("a DBROM003 ROM file");
+            let out = vk.with_designb_rom(pin).to_bytes();
             std::fs::write(&args[4], &out).expect("the key writes");
             println!(
-                "ROMPIN rom {} -> key {} bytes, blake3 {}",
-                blake3::hash(&rom).to_hex(),
+                "ROMPIN rom index digest {} -> key {} bytes, blake3 {}",
+                pin.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                 out.len(),
                 blake3::hash(&out).to_hex()
             );
