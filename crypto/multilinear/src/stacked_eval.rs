@@ -820,16 +820,12 @@ where
 
 /// One weighted, chained evaluation proof per chain: per stacked polynomial,
 /// or per run of them under [`GroupFold::Indexed`] ([`index_chains`]).
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub struct StackedProof<F: IsField, E: IsField> {
     pub polys: Vec<ChainProof<F, E>>,
 }
@@ -1504,7 +1500,10 @@ impl Refusal {
         match self {
             Refusal::Before(e) => e,
             Refusal::Chain { cause, poly, .. } => match cause {
-                Error::GroupedShape(_) => cause,
+                Error::GroupedShape(_)
+                | Error::FrontierShape(_)
+                | Error::FrontierRejected { .. }
+                | Error::FrontierLeftover { .. } => cause,
                 _ => Error::ColumnOpeningRejected { column: poly },
             },
         }
@@ -1685,6 +1684,321 @@ where
     }
 
     Ok(())
+}
+
+/// Full reduced claims in table order. The prefix and suffix stacks consume
+/// disjoint slices of that order, sharing one sequence of batching powers.
+pub struct JointClaims<'a, E: IsField> {
+    pub widths: &'a [(usize, usize)],
+    pub points: &'a [Vec<FieldElement<E>>],
+    pub values: &'a [FieldElement<E>],
+}
+
+struct WeightedColumns<E: IsField> {
+    points: Vec<Vec<FieldElement<E>>>,
+    weights: Vec<FieldElement<E>>,
+    values: Vec<FieldElement<E>>,
+}
+
+impl<E: IsField + 'static> JointClaims<'_, E> {
+    fn batch<T: IsTranscript<E>>(
+        &self,
+        main: &StackedLayout,
+        fixed: &StackedLayout,
+        roots: &[Commitment; 2],
+        transcript: &mut T,
+    ) -> Result<[WeightedColumns<E>; 2], Error> {
+        let counts = [main.placements().len(), fixed.placements().len()];
+        if self.widths.iter().any(|&(width, prefix)| prefix >= width)
+            || self
+                .widths
+                .iter()
+                .map(|&(width, prefix)| width - prefix)
+                .sum::<usize>()
+                != counts[0]
+            || self.widths.iter().map(|&(_, prefix)| prefix).sum::<usize>() != counts[1]
+            || self.points.len() != counts.iter().sum::<usize>()
+            || self.values.len() != self.points.len()
+        {
+            return Err(Error::JointPrefix(
+                "the claim partition does not cover the two stacks",
+            ));
+        }
+        transcript.append_bytes(b"WHIR JOINT PREFIX V1");
+        for (layout, root) in [main, fixed].into_iter().zip(roots) {
+            transcript.append_bytes(root);
+            transcript.append_bytes(&(layout.n_stack() as u64).to_le_bytes());
+            transcript.append_bytes(&(layout.num_polys() as u64).to_le_bytes());
+        }
+        transcript.append_bytes(&(self.widths.len() as u64).to_le_bytes());
+        let mut at = 0;
+        for &(width, prefix) in self.widths {
+            let point = &self.points[at];
+            transcript.append_bytes(&(width as u64).to_le_bytes());
+            transcript.append_bytes(&(prefix as u64).to_le_bytes());
+            transcript.append_bytes(&(point.len() as u64).to_le_bytes());
+            for coordinate in point {
+                transcript.append_field_element(coordinate);
+            }
+            for col in at..at + width {
+                if &self.points[col] != point {
+                    return Err(Error::JointPrefix(
+                        "table columns have different reduced points",
+                    ));
+                }
+                transcript.append_field_element(&self.values[col]);
+            }
+            at += width;
+        }
+        let theta = transcript.sample_field_element();
+        let weights = challenge_powers(&theta, self.values.len());
+        let mut out = counts.map(|len| WeightedColumns {
+            points: Vec::with_capacity(len),
+            weights: Vec::with_capacity(len),
+            values: Vec::with_capacity(len),
+        });
+        let mut col = 0;
+        for &(width, prefix) in self.widths {
+            for offset in 0..width {
+                let dest = &mut out[usize::from(offset < prefix)];
+                dest.points.push(self.points[col].clone());
+                dest.weights.push(weights[col].clone());
+                dest.values.push(self.values[col].clone());
+                col += 1;
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn joint_roots(main: &[Commitment], fixed: &[Commitment]) -> Result<[Commitment; 2], Error> {
+    match (main, fixed) {
+        ([main], [fixed]) => Ok([*main, *fixed]),
+        _ => Err(Error::JointPrefix(
+            "expected one carried root and one fixed root",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prove_joint_prefix<F, E, T, C>(
+    main: &StackedCommitment<F>,
+    main_columns: &[&C],
+    main_store: Option<(&crate::gpu::ResidentColumns, ColumnsAt<'_>)>,
+    fixed: &StackedCommitment<F>,
+    fixed_columns: &[&Mle<F>],
+    fixed_store: Option<&crate::gpu::ResidentColumns>,
+    claims: JointClaims<'_, E>,
+    ood: Option<&OodClaims<E>>,
+    config: &ChainConfig,
+    transcript: &mut T,
+) -> Result<StackedProof<F, E>, Error>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: IsTranscript<E>,
+    C: HostColumn<F>,
+{
+    let roots = joint_roots(&main.roots(), &fixed.roots())?;
+    let [main_tree] = main.commitments.as_slice() else {
+        return Err(Error::JointPrefix("expected one carried tree"));
+    };
+    let [fixed_tree] = fixed.commitments.as_slice() else {
+        return Err(Error::JointPrefix("expected one fixed tree"));
+    };
+    if fixed.layout.num_polys() != 1
+        || main_columns.len() != main.layout.placements().len()
+        || fixed_columns.len() != fixed.layout.placements().len()
+    {
+        return Err(Error::JointPrefix("unexpected stack shape"));
+    }
+    let [main_claims, fixed_claims] =
+        claims.batch(&main.layout, &fixed.layout, &roots, transcript)?;
+    let main_points = Claimed::PerColumn(&main_claims.points);
+    let fixed_points = Claimed::PerColumn(&fixed_claims.points);
+    let overlay = ood.map(|claims| ood_scales(&claims.z0, &main.layout, transcript));
+    let overlays = match (ood, &overlay) {
+        (Some(ood), Some((at, scales))) => {
+            if ood.answers.len() != main.layout.num_polys()
+                || ood.columns.len() != main_columns.len()
+            {
+                return Err(Error::JointPrefix("wrong carried answer count"));
+            }
+            Some(
+                scales
+                    .iter()
+                    .enumerate()
+                    .map(|(p, scale)| {
+                        Ok(crate::commit_ood::Overlay {
+                            point: at,
+                            scale: scale.clone(),
+                            partial: crate::commit_ood::partial(
+                                &main.layout,
+                                p,
+                                at,
+                                &ood.columns,
+                                crate::commit_ood::partial_vars(&main.layout, p),
+                            )?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?,
+            )
+        }
+        _ => None,
+    };
+    let mut sources = Vec::new();
+    let mut shares = Vec::new();
+    for p in 0..main.layout.num_polys() {
+        let parts = main.layout.parts_of(p);
+        sources.push(whir_chain::Stacked {
+            parts: parts
+                .iter()
+                .map(|&(col, at)| (main_columns[col] as &dyn HostColumn<F>, at))
+                .collect(),
+            resident: main_store.as_ref().map(|(store, map)| {
+                (
+                    *store,
+                    parts
+                        .iter()
+                        .map(|&(col, at)| (map.store_column(col), at))
+                        .collect(),
+                )
+            }),
+            num_vars: main.layout.n_stack(),
+        });
+        shares.push(weight_shares(
+            &main.layout,
+            p,
+            &main_points,
+            &main_claims.weights,
+        )?);
+    }
+    let parts = fixed.layout.parts_of(0);
+    let fixed_source = whir_chain::Stacked {
+        parts: parts
+            .iter()
+            .map(|&(col, at)| (fixed_columns[col] as &dyn HostColumn<F>, at))
+            .collect(),
+        resident: fixed_store.map(|store| (store, parts)),
+        num_vars: fixed.layout.n_stack(),
+    };
+    let fixed_shares = weight_shares(&fixed.layout, 0, &fixed_points, &fixed_claims.weights)?;
+    let fixed_claim = claimed(
+        &fixed.layout,
+        0,
+        &fixed_claims.values,
+        &fixed_claims.weights,
+    )?;
+    let proof = whir_chain::prove_joint_prefix(
+        &sources,
+        &shares,
+        overlays.as_deref(),
+        &fixed_source,
+        &fixed_shares,
+        fixed_claim,
+        &[main_tree, fixed_tree],
+        &main.domain,
+        &fixed.domain,
+        config,
+        transcript,
+    )?;
+    Ok(StackedProof { polys: vec![proof] })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_joint_prefix<F, E, T>(
+    proof: &StackedProof<F, E>,
+    main: &StackedLayout,
+    main_roots: &[Commitment],
+    main_domain: &Domain<F>,
+    fixed: &StackedLayout,
+    fixed_roots: &[Commitment],
+    fixed_domain: &Domain<F>,
+    claims: JointClaims<'_, E>,
+    ood: Option<CommitOod<'_, E>>,
+    config: &ChainConfig,
+    transcript: &mut T,
+) -> Result<(), Error>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: IsTranscript<E>,
+{
+    let [proof] = proof.polys.as_slice() else {
+        return Err(Error::JointPrefix("expected one opening chain"));
+    };
+    if fixed.num_polys() != 1
+        || ood
+            .as_ref()
+            .is_some_and(|ood| ood.answers.len() != main.num_polys())
+    {
+        return Err(Error::JointPrefix(
+            "unexpected fixed width or carried answers",
+        ));
+    }
+    let roots = joint_roots(main_roots, fixed_roots)?;
+    let prefix = whir_chain::JointPrefix {
+        main_width: main.num_polys(),
+        fixed_vars: fixed.n_stack(),
+    };
+    let lift = prefix.lift(main.n_stack(), main_domain, fixed_domain, config)?;
+    let [a, b] = claims.batch(main, fixed, &roots, transcript)?;
+    let main_points = Claimed::PerColumn(&a.points);
+    let fixed_points = Claimed::PerColumn(&b.points);
+    let ood = ood.map(|ood| (ood.answers, ood_scales(ood.z0, main, transcript)));
+    let mut y = claimed(fixed, 0, &b.values, &b.weights)?;
+    for p in 0..main.num_polys() {
+        y += claimed(main, p, &a.values, &a.weights)?;
+        if let Some((answers, (_, scales))) = &ood {
+            y += &answers[p] * &scales[p];
+        }
+    }
+    let k = config.schedule(main.n_stack())[0];
+    let m = index_vars(main.num_polys() + 1);
+    let weight = |at: &[FieldElement<E>]| -> Result<FieldElement<E>, Error> {
+        if at.len() != main.n_stack() + m {
+            return Err(Error::JointPrefix("wrong joint challenge count"));
+        }
+        let (head, rest) = at.split_at(k);
+        let (rho, tail) = rest.split_at(m);
+        let data: Vec<_> = head.iter().chain(tail).cloned().collect();
+        let selector = data[..lift]
+            .iter()
+            .fold(FieldElement::<E>::one(), |acc, r| {
+                acc * (FieldElement::<E>::one() - r)
+            });
+        let mut total = eq_index(rho, main.num_polys())
+            * selector
+            * weight_at(fixed, 0, &fixed_points, &b.weights, &data[lift..])?;
+        let overlay = ood
+            .as_ref()
+            .map(|(_, (point, scales))| eq_eval(point, &data).map(|eq| (eq, scales)))
+            .transpose()?;
+        for p in 0..main.num_polys() {
+            let mut weight = weight_at(main, p, &main_points, &a.weights, &data)?;
+            if let Some((eq, scales)) = &overlay {
+                weight += &scales[p] * eq;
+            }
+            total += eq_index(rho, p) * weight;
+        }
+        Ok(total)
+    };
+    whir_chain::verify_joint_prefix(
+        proof,
+        &roots,
+        prefix,
+        weight,
+        y,
+        main.n_stack(),
+        main_domain,
+        fixed_domain,
+        config,
+        transcript,
+    )
 }
 
 #[cfg(test)]

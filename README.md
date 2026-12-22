@@ -117,26 +117,28 @@ cargo run -p cli --release -- execute executor/program_artifacts/asm/add.elf
 
 #### Prove
 
-Generate a block proof of the execution: a BLAKE3 WHIR base and two BLAKE3 recursion levels. The input is the guest's private input.
+`cargo build --release -p cli` builds design B, the cli's default (see "Release files" below): its prove and verify need the release files of the Ethereum guest and a verifier key that pins them, and a prove without them is refused by name. The commands in this section are the general format, for any program and with no release file: build the cli with `--no-default-features` (and `--features cuda` for the card).
+
+Generate a block proof of the execution: a BLAKE3 WHIR base and BLAKE3 recursion levels. The input is the guest's private input.
 
 ```sh
 make compile-programs-rust ethrex-gp2-real-block-input
-cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex_gp2.elf \
+cargo run -p cli --release --no-default-features -- prove executor/program_artifacts/rust/ethrex_gp2.elf \
     --input executor/tests/ethrex_gp2_mainnet_25368371.bin -o /tmp/proof.bin
 ```
 
-`make executor/program_artifacts/rust/ethrex_gp2.vkey` generates the trusted verifier key beside the GP2 ELF.
-Regenerate it whenever the ELF, the verifier format or the prover build changes, and pass it to `cli verify --verifier-key`.
+`make executor/program_artifacts/rust/ethrex_gp2.vkey` generates a verifier key of the general format beside the GP2 ELF (it runs `cli verifier-key` from a `--no-default-features` build). Pass it to that build's `cli verify --verifier-key`. It pins no release file, so a design B verify refuses it: design B's keys ship in the release folder (see "Release files").
+Regenerate it whenever the ELF, the verifier format or the prover build changes.
 The key finds a stack's roots by the stack's inputs without rebuilding its columns, so a build that changes how DECODE or ELF-page columns are built must bump the inputs digest's domain word (`stack_inputs_digest`); a pinned unit test fails until it does.
 
 The legacy guest `executor/program_artifacts/rust/ethrex.elf` (rkyv input, e.g. `executor/tests/ethrex_empty_block.bin`) is still built and proves the same 192-byte statement.
 
 #### Verify
 
-Verify a proof against the trusted ELF. `verify` accepts only the ethrex guest's output, under the chain configuration hash of its network or the one given with `--chain-config-hash`. The command exits `0` on success and `1` on failure:
+Verify a proof against the trusted ELF. `verify` accepts only the ethrex guest's output, under the chain configuration hash of its network or the one given with `--chain-config-hash`. The command exits `0` on success and `1` on failure. The general format (a `--no-default-features` build):
 
 ```sh
-cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/rust/ethrex_gp2.elf
+cargo run -p cli --release --no-default-features -- verify /tmp/proof.bin executor/program_artifacts/rust/ethrex_gp2.elf
 ```
 
 The block is on mainnet, so its configuration hash is built in. A block of another chain, such as the legacy guest's test-chain fixtures, needs `--chain-config-hash <HEX>` from its genesis file; see [`bin/cli/README.md`](./bin/cli/README.md#verify).
@@ -144,11 +146,49 @@ The block is on mainnet, so its configuration hash is built in. A block of anoth
 For block proofs, `cli prove --compression 1|2|3|4` selects a
 compression level. The default is 1. Set `LAMBDA_VM_COMPRESSION` to choose a level without
 passing the flag. The verifier reads the level from the file, and
-`cli verify --compression` can require a specific level.
+`cli verify --compression` can require a specific level. Design B's release files are made for
+compression 3 (design W, two cards) and compression 4 (one card).
 
 `cli prove --topology` (the multi-machine coordinator) takes the same
 `--compression` flag and also reads `LAMBDA_VM_COMPRESSION`. The range archive it writes
 verifies with `cli verify`.
+
+#### Release files
+
+`cargo build --release -p cli` builds the released program: design B's proof format (the `designb-v3` feature is the cli's default; add `--features cuda` for the card). Its prove and verify read release files that are not in the repository: the K / C and piece bundle, the release macros, the ROM, the tier files and, for design W, its list. Each release's folder holds them with a README.md that names every file and the words that point at them (`LAMBDA_DESIGNB_KC_BUNDLE`, `LAMBDA_DESIGNB_MACROS`, `LAMBDA_DESIGNB_KEY`, `LAMBDA_DESIGNB_TIERS`, `LAMBDA_DESIGNB_RANGE_TIERS`, `LAMBDA_DESIGNB_W_LIST`), and the verifier keys that pin them. The release files are made for the Ethereum guest (`ethrex_gp2`): a prove without them is refused by name.
+
+**Another program** has no release files. Build the cli without design B, which needs none:
+
+```sh
+cargo build --release -p cli --no-default-features
+```
+
+Its prove and verify take the commands above with no release word (the format the prover crate's own tests prove). A file it makes is refused by a design B build, and the other way round.
+
+The verifier key of this release is tied to the Ethereum block guest: it pins that program and the release files made from it. The key API will change soon so that one generic verifying key plus a small program-specific part works for other guest programs; the caller then checks that the proof's program hash is the one it expects.
+
+How verifier keys are made is temporary: today a design B key is made by `lean_plan kcpin` from a key without a bundle, and `cli verifier-key` makes general-format keys. Both will be replaced within days by one generic verifying key plus a small program-specific part; expect the key files and these commands to change.
+
+A design B verify needs a verifier key that pins the release files: the release folder ships one per arm and side (`<arm>-verifier-<1card|2card>.key`, arm `w` = compression 3, `u` = compression 4). Such a key is made from a key without a bundle by `lean_plan kcpin <key without a bundle> <bundle> <key>` (the prover's `lean_plan` example, as the release folder's README says); `cli verifier-key` and `make .../ethrex_gp2.vkey` make keys of the general format, which pin no release file. Take the key of whoever proved the file: a pair's coordinator proves a small block on its own card, and that file needs the 2card key. Current file versions: one card 44 (compression 4) and 45 (compression 3), two cards 0xac, with 0xad on W's last level; older numbers are refused by name.
+
+Verifying a release file of the Ethereum guest, one card, compression 4 (`$ROM`, `$MACROS` and `$GUEST` are the ROM, the release macros and the guest the release folder's README names):
+
+```sh
+LAMBDA_DESIGNB_KEY=$ROM LAMBDA_DESIGNB_MACROS=$MACROS LAMBDA_DESIGNB_TIERS=u-closing-v3.tiers \
+LAMBDA_DESIGNB_RANGE_TIERS=u2-range-v3.tiers LAMBDA_DESIGNB_KC_BUNDLE=bundle-verifier-1card.bin \
+cli verify block.proof $GUEST --compression 4 --verifier-key u-verifier-1card.key
+```
+
+Design W, made by a pair, compression 3:
+
+```sh
+LAMBDA_DESIGNB_KEY=$ROM LAMBDA_DESIGNB_MACROS=$MACROS LAMBDA_DESIGNB_TIERS=w-closing3-w27.tiers \
+LAMBDA_DESIGNB_RANGE_TIERS=w-range-w27.tiers LAMBDA_DESIGNB_W_LIST=w-range-w27.tiers.wlist \
+LAMBDA_DESIGNB_KC_BUNDLE=bundle-verifier-2card.bin \
+cli verify block.proof $GUEST --compression 3 --verifier-key w-verifier-2card.key
+```
+
+A design B prove takes the same words with the prover's bundle (`bundle-prover-<1card|2card>.bin`) and without `LAMBDA_DESIGNB_KEY`; both machines of a pair take the 2card bundle.
 
 For the full CLI reference — including private inputs, base-only format options, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
 
@@ -165,7 +205,7 @@ To add a new Rust guest, drop a project under `executor/programs/rust/<name>/` a
 - **128-bit security target.** The weakest round is 129.06 bits under [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
   (mutual correlated agreement up to the Johnson radius), whose bound is proven in
   [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the default
-  published block proof gives about 123 bits. BLAKE3's 256-bit output caps the claim at 128 bits.
+  published block proof gives about 123 bits (general format, not recounted for this release). BLAKE3's 256-bit output caps the claim at 128 bits.
 - The codebase of the whole project must be simple and minimalistic
 
 ## Design principles

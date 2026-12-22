@@ -192,15 +192,17 @@ pub fn argue_plan(shapes: &[ArgueShape], bin_log_cells: u8) -> ArguePlan {
 ///
 /// Each table's trees are [`chunking`]'s under `pack`, one unit of
 /// `c·2^{n_T+b}` input cells (`2^{k_T}` under [`GkrPack::Off`]). Bins: units
-/// sorted by `(cells desc, index asc)`, first-fit-decreasing under
-/// `Σ cells ≤ 2^{bin_log_cells}`; a unit at or over the cap sits alone. Bins
-/// run in the order they open, each in table order.
+/// in table order (route 2's canonical first-fit: the group's table order is
+/// its slot order), first-fit under `Σ cells ≤ 2^{bin_log_cells}`; a unit at or
+/// over the cap sits alone. Bins run in the order they open, each in table
+/// order.
 pub fn argue_plan_packed(shapes: &[ArgueShape], bin_log_cells: u8, pack: GkrPack) -> ArguePlan {
     let cap = 1u128 << bin_log_cells.min(127);
     let chunks: Vec<Chunking> = shapes.iter().map(|shape| chunking(shape, pack)).collect();
     let unit = |t: usize| chunks[t].cells(&shapes[t]);
-    let mut order: Vec<usize> = (0..shapes.len()).collect();
-    order.sort_by(|&a, &b| unit(b).cmp(&unit(a)).then(a.cmp(&b)));
+    // Route-2 prototype: canonical first-fit, units in table order (no size sort), under the same cap
+    // (Run C measured it free). The group's table order is its slot order.
+    let order: Vec<usize> = (0..shapes.len()).collect();
     // (tables, cells used, open to more)
     let mut bins: Vec<(Vec<usize>, u128, bool)> = Vec::new();
     for t in order {
@@ -331,16 +333,12 @@ impl<E: IsField> LocalClaims<E> {
 /// keep their bytes: the byte gates serialize `MultiProof` through rkyv, which
 /// writes a discriminant for an enum. The openings are the same code and the
 /// same fields.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub struct BatchedMultiProof<F: IsField, E: IsField> {
     pub roots: Vec<Commitment>,
     pub argue: BatchedArgue<E>,
@@ -2130,13 +2128,44 @@ where
             };
             let rows = 1 << trace.num_vars();
             let slots = interactions.len();
-            let (mut on_card, mut refused) =
-                multilinear::gpu::batched_tree_attempt(hand_back, || try_card(hand_back));
+            // A refused attempt takes its own lift with it. The table's
+            // factors lifted for this tree (`reside_from_columns`, the whole
+            // table at 32 B a cell) are a cache the columns writer does not
+            // need; kept, they are charged against the retry after the
+            // opening's release, which then skips that writer, and against
+            // every later bin. A lift the table held before stays. The same
+            // trees, so the same proof. The first attempt is in the bin's
+            // planned layout; a retry's drains stay unplanned.
+            let lifted_before = trace.device_factors().is_some();
+            let mut attempt = |hand_back: bool, planned: bool| {
+                let (tree, refused) = if planned {
+                    multilinear::gpu::batched_tree_attempt_as_planned(hand_back, || {
+                        try_card(hand_back)
+                    })
+                } else {
+                    multilinear::gpu::batched_tree_attempt(hand_back, || try_card(hand_back))
+                };
+                if let Some(asked) = refused
+                    && tree.is_none()
+                    && !lifted_before
+                    && trace.device_factors().is_some()
+                {
+                    trace.release_device();
+                    let count = REFUSED_LIFTS_RELEASED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    eprintln!(
+                        "BATCHED ARGUE TREE LIFT RELEASED: bin {b} · table {t} · {rows} rows · \
+                         {slots} interactions · refused promise {asked} B · released lifts {count}",
+                    );
+                }
+                (tree, refused)
+            };
+            let (mut on_card, mut refused) = attempt(hand_back, true);
             if on_card.is_none() && !hand_back && multilinear::gpu::reserve_budget() != 0 {
                 // The ledger can grow after the bin's initial estimate.
                 // Recheck this tree with the trim and lighter layout.
-                let (tree, refusal) =
-                    multilinear::gpu::batched_tree_attempt(true, || try_card(true));
+                let (tree, refusal) = attempt(true, false);
                 on_card = tree;
                 refused = refusal.or(refused);
             }
@@ -2149,8 +2178,7 @@ where
                 });
             }
             if on_card.is_none() && multilinear::gpu::wait_for_batched_tree_opening(rows, slots) {
-                let (tree, refusal) =
-                    multilinear::gpu::batched_tree_attempt(true, || try_card(true));
+                let (tree, refusal) = attempt(true, false);
                 on_card = tree;
                 refused = refusal.or(refused);
             }
@@ -2839,6 +2867,16 @@ pub fn take_last_zc_secs() -> f64 {
     LAST_ZC_SECS.with(|cell| cell.replace(0.0))
 }
 
+/// Lifts a refused tree attempt made for itself and then released
+/// ([`prove_ladder_bin`]), process-wide. A report.
+static REFUSED_LIFTS_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`REFUSED_LIFTS_RELEASED`].
+#[doc(hidden)]
+pub fn refused_lifts_released() -> u64 {
+    REFUSED_LIFTS_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 type TreePlanHook = Box<dyn FnOnce(bool)>;
 
@@ -3043,7 +3081,7 @@ where
         if checks.preprocessed {
             check_preprocessed(*statement, &reduced, settled)?;
         }
-        for _ in 0..statement.slot_of.len() {
+        for _ in 0..statement.num_committed_columns() {
             points.push(reduced.point.clone());
         }
         values.extend(reduced.column_values);
@@ -3258,7 +3296,7 @@ where
                     &sources,
                     factor_values,
                     at,
-                    statement.slot_of.len(),
+                    statement.num_committed_columns(),
                     transcript,
                 )?
             }
@@ -3267,7 +3305,7 @@ where
                 column_values: direct_column_values(
                     statement.kinds,
                     factor_values,
-                    statement.slot_of.len(),
+                    statement.num_committed_columns(),
                 )?,
             },
             (false, Some(_)) if !checks.reduce_shape => claim_reduce::ReducedClaim {
@@ -3275,7 +3313,7 @@ where
                 column_values: direct_column_values(
                     statement.kinds,
                     factor_values,
-                    statement.slot_of.len(),
+                    statement.num_committed_columns(),
                 )?,
             },
             _ => return Err(MlError::ArgueShapeMismatch { part: "reduction" }),

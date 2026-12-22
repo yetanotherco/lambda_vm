@@ -82,7 +82,8 @@ pub(crate) use word_walk::WordRows;
 
 #[cfg(test)]
 thread_local! {
-    /// The runtime pages [`Traces::page_configs_from_elf_and_runtime`] listed
+    /// The runtime pages [`Traces::page_configs_with_runtime`] (and so its
+    /// wrapper [`Traces::page_configs_from_elf_and_runtime`]) listed
     /// from ranges on this thread, counted as a range passes its checks and
     /// before its pages are pushed: a test reads it around a frame.
     pub(crate) static RUNTIME_PAGES_LISTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -3820,18 +3821,6 @@ fn collect_copy_register_ops(
     }
 
     Ok(ops)
-}
-
-/// Test hook for the schedule, so the COPY unit tests can pin it.
-#[cfg(test)]
-pub fn copy_row_width_for_test(
-    src: u64,
-    dst: u64,
-    offset: u64,
-    remaining: u64,
-    is_write: bool,
-) -> u8 {
-    executor::vm::instruction::execution::copy_row_width(src, dst, offset, remaining, is_write)
 }
 
 /// [`collect_keccak256_ops`] under the word memory format: the same register
@@ -8423,7 +8412,23 @@ impl Traces {
         num_private_input_pages: usize,
         max_pages: usize,
     ) -> Result<Vec<PageConfig>, Error> {
-        let mut configs = Self::page_configs_from_elf(elf);
+        Self::page_configs_with_runtime(
+            Self::page_configs_from_elf(elf),
+            runtime_page_ranges,
+            num_private_input_pages,
+            max_pages,
+        )
+    }
+
+    /// [`Self::page_configs_from_elf_and_runtime`] over the ELF's pages already built (`configs`,
+    /// [`Self::page_configs_from_elf`]'s): the runtime and private pages added, the same limits,
+    /// order and refusals. Route 2's AIR-free frame passes the ELF's pages from its key.
+    pub(crate) fn page_configs_with_runtime(
+        mut configs: Vec<PageConfig>,
+        runtime_page_ranges: &[crate::RuntimePageRange],
+        num_private_input_pages: usize,
+        max_pages: usize,
+    ) -> Result<Vec<PageConfig>, Error> {
         let page_size = page::DEFAULT_PAGE_SIZE;
 
         let too_many = |have: usize| {

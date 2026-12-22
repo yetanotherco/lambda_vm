@@ -20,6 +20,14 @@ pub trait IsTranscript<F: IsField> {
     /// Prover and verifier must replay the same absorb and sample schedule,
     /// since equal states can have different buffered challenges.
     fn state(&self) -> [u8; 32];
+    /// The state a statement binds to (a fork absorbing another transcript, a
+    /// published state): the hash's whole output, of which [`Self::state`] is
+    /// the 32-byte squeeze. The same bytes as [`Self::state`] for every
+    /// 32-byte hash; BLAKE2b-320's 40 under the 160-bit build, where a 32-byte
+    /// binding would cap collisions at 128 bits.
+    fn binding_state(&self) -> alloc::vec::Vec<u8> {
+        self.state().to_vec()
+    }
     /// Returns a random field element.
     fn sample_field_element(&mut self) -> FieldElement<F>;
     /// Returns a random index in [0, `upper_bound`).

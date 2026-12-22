@@ -201,6 +201,7 @@ pub(crate) fn lfm_fill_executed_parts(
     // The lean BLAKE3 records fill their own tables (the block prover's);
     // the fixed chip set's traces are built from the rest.
     let b3l_records = core::mem::take(&mut records.b3l);
+    let b2l_records = core::mem::take(&mut records.b2l);
     // The final write-once array: 32 bytes per address, a few hundred MB for a
     // wrap. It is a diagnostic surface for tests — nothing on the proving path
     // reads it — so held to the end of this scope it would stay live through the
@@ -218,8 +219,15 @@ pub(crate) fn lfm_fill_executed_parts(
     let prefilled =
         lean.and_then(|p| super::b3l_tables::build_b3l_traces_prefilled(program, &b3l_records, p));
     let lean_prefilled = prefilled.is_some();
-    let mut b3l = prefilled.or_else(|| super::b3l_tables::build_b3l_traces(program, &b3l_records));
+    let b3l = prefilled.or_else(|| super::b3l_tables::build_b3l_traces(program, &b3l_records));
     drop(b3l_records);
+    let mut b3l = super::b3l_tables::add_b2l_traces(
+        b3l,
+        program,
+        &b2l_records,
+        super::b3l_tables::fill_hold(),
+    );
+    drop(b2l_records);
     let tables_secs = t_lean.elapsed().as_secs_f64();
     // The one-output selects ride the lean tables (only a program with
     // compressions has them).
@@ -286,6 +294,7 @@ fn lfm_fill_parts_at_once(
         split: exec_split,
     } = execution;
     let b3l_records = core::mem::take(&mut records.b3l);
+    let b2l_records = core::mem::take(&mut records.b2l);
     let mux_records = core::mem::take(&mut records.mux);
     let cap_records = core::mem::take(&mut records.cap);
     let read_records = core::mem::take(&mut records.cap_read);
@@ -295,7 +304,7 @@ fn lfm_fill_parts_at_once(
     // A program with no compression has no lean tables (both builders return
     // `None` at zero rows): its selects and caps are not built, only checked
     // absent, as in series.
-    let has_lean = program.groups.b3l.real_rows > 0;
+    let has_lean = program.groups.b3l.real_rows > 0 || program.groups.b2l.real_rows > 0;
     let hold = fill_hold();
     // A part's panic is resumed here, as the same panic in series would be.
     fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
@@ -312,6 +321,8 @@ fn lfm_fill_parts_at_once(
                 let lean_prefilled = prefilled.is_some();
                 let b3l = prefilled.or_else(|| build_b3l_traces_held(program, &b3l_records, hold));
                 drop(b3l_records);
+                let b3l = super::b3l_tables::add_b2l_traces(b3l, program, &b2l_records, hold);
+                drop(b2l_records);
                 (b3l, lean_prefilled, t.elapsed().as_secs_f64())
             });
             let selects_part = has_lean.then(|| {
@@ -432,6 +443,11 @@ impl LfmFilled {
     }
 }
 
+/// The buses the verifier balances against public terms (the claimed words), not only against
+/// other tables: [`expected_public_balance`]'s bus. The depth-3 guard's idle-bus rule
+/// (`wire::idle_buses`) never pins a multiplicity on one of them.
+pub(crate) const PUBLIC_TERM_BUSES: [BusId; 1] = [BusId::LfmPublic];
+
 /// `Σ_i 1/(z − (LfmPublic + index_i·α + Σ_l v_l·α^{2+l}))` — the fingerprint
 /// layout matches the `LFM_PUBLIC` sender token `(index, v0..v3)`.
 ///
@@ -443,7 +459,7 @@ pub(crate) fn expected_public_balance(
     z: &FieldElement<E>,
     alpha: &FieldElement<E>,
 ) -> Option<FieldElement<E>> {
-    let bus = FieldElement::<E>::from(BusId::LfmPublic as u64);
+    let bus = FieldElement::<E>::from(PUBLIC_TERM_BUSES[0] as u64);
     let mut powers = [FieldElement::<E>::zero(); 5];
     powers[0] = *alpha;
     for i in 1..5 {

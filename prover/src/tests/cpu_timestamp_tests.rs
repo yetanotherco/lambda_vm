@@ -70,3 +70,106 @@ fn cpu_proof_start_matches_air_refs_layout() {
         }
     }
 }
+
+/// Audit pin N4-2: ONE family order ([`crate::AIR_FAMILY_ORDER`]) places every table. Over
+/// generated counts (every counted family before and after CPU, HALT on and off), each family's
+/// tables sit in `air_refs` at [`crate::family_start`] (pointer-equal to the set's own tables),
+/// `cpu_proof_start` from the counts alone is the CPU family's start, and `first_page_index`
+/// agrees. Mutant: the same order with two families swapped (LT and SHIFT, then COPY and
+/// KECCAK) misplaces a table on some generated count, so the property is not vacuous.
+#[test]
+fn one_family_order_places_every_table() {
+    use crate::{AIR_FAMILY_ORDER, AirFamily};
+    let elf = asm_elf_bytes(GUEST);
+    let program = Elf::load(&elf).unwrap();
+    let options = opts();
+    let traces =
+        crate::test_utils::whole_run_traces(&program, &run_logs(&elf), &MaxRowsConfig::small())
+            .expect("trace build");
+    let register = crate::test_utils::halted_register_commitment(&options, &program, &[]);
+    let start_in = |order: &[AirFamily], f: AirFamily, airs: &VmAirs| -> usize {
+        order
+            .iter()
+            .take_while(|&&g| g != f)
+            .map(|&g| airs.family(g).len())
+            .sum()
+    };
+    let placed = |order: &[AirFamily], airs: &VmAirs| -> bool {
+        let refs = airs.air_refs();
+        order.iter().all(|&f| {
+            let at = start_in(order, f, airs);
+            airs.family(f).iter().enumerate().all(|(i, air)| {
+                refs.get(at + i)
+                    .is_some_and(|r| std::ptr::addr_eq(*r as *const _, air.as_ref() as *const _))
+            })
+        })
+    };
+    let mut swaps = [AIR_FAMILY_ORDER, AIR_FAMILY_ORDER];
+    swaps[0].swap(11, 12); // LT, SHIFT
+    swaps[1].swap(5, 6); // COPY, KECCAK
+    assert_eq!(
+        (AIR_FAMILY_ORDER[11], AIR_FAMILY_ORDER[12]),
+        (AirFamily::Lt, AirFamily::Shift)
+    );
+    assert_eq!(
+        (AIR_FAMILY_ORDER[5], AIR_FAMILY_ORDER[6]),
+        (AirFamily::Copy, AirFamily::Keccak)
+    );
+    let mut caught = [false, false];
+    // A small deterministic generator (no RNG dependency): 64 count vectors.
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |m: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % m as u64) as usize
+    };
+    for case in 0..64 {
+        let include_halt = case % 2 == 0;
+        let mut counts = traces.table_counts();
+        counts.cpu = 1 + next(4);
+        counts.lt = next(3);
+        counts.shift = next(3);
+        counts.mul = next(3);
+        counts.dvrm = next(2);
+        counts.branch = next(3);
+        counts.copy = next(3);
+        counts.keccak = next(2);
+        counts.keccak_rnd = next(2);
+        counts.ecdas = next(2);
+        counts.ecrec = next(2);
+        counts.eq = next(2);
+        counts.bytewise = next(2);
+        counts.cpu32 = next(2);
+        counts.memw_register = next(2);
+        let airs = VmAirs::new(
+            &program,
+            &options,
+            false,
+            &counts,
+            &vec![4; counts.cpu],
+            include_halt,
+            register.preprocessed(),
+        );
+        assert!(placed(&AIR_FAMILY_ORDER, &airs), "case {case}: {counts:?}");
+        assert_eq!(
+            airs.family(AirFamily::Halt).len(),
+            usize::from(include_halt)
+        );
+        assert_eq!(
+            crate::cpu_proof_start(include_halt, &counts),
+            airs.family_start(AirFamily::Cpu),
+            "case {case}"
+        );
+        assert!(airs.check_cpu_position(&counts).is_ok(), "case {case}");
+        assert_eq!(
+            crate::block_whir::first_page_index(&airs).unwrap(),
+            airs.air_refs().len(),
+            "no page tables here: the index is the set's length"
+        );
+        for (m, order) in swaps.iter().enumerate() {
+            caught[m] |= !placed(order, &airs);
+        }
+    }
+    assert_eq!(caught, [true, true], "each family-swap mutant is caught");
+}
