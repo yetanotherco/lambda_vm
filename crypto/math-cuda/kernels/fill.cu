@@ -834,6 +834,377 @@ extern "C" __global__ void fill_b3l_round(const B3lOpC *ops, uint32_t nops, uint
 }
 
 // ---------------------------------------------------------------------------
+// The lean BLAKE2b round table (`prover/src/lfm/blake2b_lean.rs`,
+// `fill_round_row`) and its spread table's counts (`count_round_row`): rows
+// `[skip, skip + rows)` of the table `ops` make, op `k`'s round `r` at row
+// `12k + r`; rows past the last op are zero (MU = 0). One thread a row: the
+// thread runs the op's rounds before its own, then writes its row (or, for
+// `B2L_SPREAD`, adds its row's 480 spread lookups into the counts).
+// ---------------------------------------------------------------------------
+
+// One compression as B2L's records carry it (`fill.rs`, `B2lOpC`).
+struct B2lOpC {
+    uint64_t h[8];
+    uint64_t m[16];
+    uint64_t t;
+    uint64_t last;
+    uint64_t tag;
+};
+static_assert(sizeof(B2lOpC) == 216, "B2lOpC is 216 bytes");
+static_assert(offsetof(B2lOpC, t) == 192, "B2lOpC field order");
+static_assert(offsetof(B2lOpC, tag) == 208, "B2lOpC field order");
+
+namespace b2l {
+
+constexpr uint32_t ROUNDS = 12;
+constexpr uint32_t COLS = 461;
+// `round::` columns.
+constexpr uint32_t MU = 0, TAG = 1, RND = 2, E_ = 3;
+constexpr uint32_t AI = 13, CI = 21, BP = 29, DP = 45, M = 61, G0 = 93, G_WIDTH = 46;
+// Offsets inside a G.
+constexpr uint32_t A1 = 0, C1 = 4, A2 = 8, C2 = 12, D1X = 16, B1X = 20, D2X = 28, ZX = 36, K = 42;
+static_assert(G0 + 8 * G_WIDTH == COLS, "the round row's width");
+
+// `spread::`: columns and the row offsets of the digit-count blocks.
+constexpr uint32_t SP_K = 0, SP_S = 1, SP_M = 2, SP_M2 = 3;
+constexpr uint64_t AT16 = 0, AT15 = 1u << 16, AT12 = AT15 + (1u << 15), AT8 = AT12 + (1u << 12),
+                   AT4 = AT8 + (1u << 8);
+
+__constant__ uint64_t IV[8] = {0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull,
+                               0x3c6ef372fe94f82bull, 0xa54ff53a5f1d36f1ull,
+                               0x510e527fade682d1ull, 0x9b05688c2b3e6c1full,
+                               0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull};
+__constant__ uint8_t SIGMA[10][16] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
+    {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4},
+    {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8},
+    {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13},
+    {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9},
+    {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11},
+    {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
+    {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5},
+    {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0}};
+// The (a, b, c, d) of a round's 8 Gs: 4 column steps, then 4 diagonal.
+__constant__ uint8_t LANES[8][4] = {{0, 4, 8, 12}, {1, 5, 9, 13}, {2, 6, 10, 14}, {3, 7, 11, 15},
+                                    {0, 5, 10, 15}, {1, 6, 11, 12}, {2, 7, 8, 13}, {3, 4, 9, 14}};
+
+__device__ __forceinline__ uint64_t rotr(uint64_t x, uint32_t n) {
+    return (x >> n) | (x << (64u - n));
+}
+
+// `plane(x, odd)`: bits `2i + odd` of `x` as base-four digits (at bit `2i`).
+__device__ __forceinline__ uint64_t plane(uint32_t x, uint32_t odd) {
+    return (uint64_t)((x >> odd) & 0x55555555u);
+}
+
+// A plane's digits back as bits (`unspread` of an honest plane).
+__device__ __forceinline__ uint32_t compact(uint64_t p) {
+    uint32_t x = (uint32_t)p & 0x55555555u;
+    x = (x | (x >> 1)) & 0x33333333u;
+    x = (x | (x >> 2)) & 0x0F0F0F0Fu;
+    x = (x | (x >> 4)) & 0x00FF00FFu;
+    x = (x | (x >> 8)) & 0x0000FFFFu;
+    return x;
+}
+
+// `spread_bits(i)` for `i < 2^16`.
+__device__ __forceinline__ uint64_t spread16(uint32_t i) {
+    uint32_t x = i & 0xFFFFu;
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    x = (x | (x << 4)) & 0x0F0F0F0Fu;
+    x = (x | (x << 2)) & 0x33333333u;
+    x = (x | (x << 1)) & 0x55555555u;
+    return (uint64_t)x;
+}
+
+// The work vector before round 0 (`executor::blake2::init` at counter
+// `[t, 0]`).
+__device__ __forceinline__ void init(const B2lOpC &o, uint64_t *v) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = o.h[i];
+        v[8 + i] = IV[i];
+    }
+    v[12] ^= o.t;
+    if (o.last != 0) v[14] = ~v[14];
+}
+
+// One full round on `v` (SIGMA row `rr mod 10`).
+__device__ __forceinline__ void round(uint64_t *v, const uint64_t *m, uint32_t rr) {
+    const uint8_t *s = SIGMA[rr % 10];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const int a = LANES[g][0], b = LANES[g][1], c = LANES[g][2], d = LANES[g][3];
+        v[a] = v[a] + v[b] + m[s[2 * g]];
+        v[d] = rotr(v[d] ^ v[a], 32);
+        v[c] = v[c] + v[d];
+        v[b] = rotr(v[b] ^ v[c], 24);
+        v[a] = v[a] + v[b] + m[s[2 * g + 1]];
+        v[d] = rotr(v[d] ^ v[a], 16);
+        v[c] = v[c] + v[d];
+        v[b] = rotr(v[b] ^ v[c], 63);
+    }
+}
+
+// One G's words, as `fill_round_row` computes them.
+struct GWords {
+    uint64_t a1, c1, a2, c2, d1x, d1, b1x, b1, d2x, d2, zx, b2;
+    uint64_t k[4];
+};
+
+// `a + b + x mod 2^64` and the carries out of its low and high halves.
+__device__ __forceinline__ uint64_t add3(uint64_t a, uint64_t b, uint64_t x, uint64_t &k0,
+                                         uint64_t &k1) {
+    const uint64_t lo = (a & 0xFFFFFFFFull) + (b & 0xFFFFFFFFull) + (x & 0xFFFFFFFFull);
+    k0 = lo >> 32;
+    const uint64_t hi = (a >> 32) + (b >> 32) + (x >> 32) + k0;
+    k1 = hi >> 32;
+    return a + b + x;
+}
+
+__device__ __forceinline__ GWords gwords(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
+                                         uint64_t x, uint64_t y) {
+    GWords w;
+    w.a1 = add3(a, b, x, w.k[0], w.k[1]);
+    w.d1x = d ^ w.a1;
+    w.d1 = rotr(w.d1x, 32);
+    w.c1 = c + w.d1;
+    w.b1x = b ^ w.c1;
+    w.b1 = rotr(w.b1x, 24);
+    w.a2 = add3(w.a1, w.b1, y, w.k[2], w.k[3]);
+    w.d2x = w.d1 ^ w.a2;
+    w.d2 = rotr(w.d2x, 16);
+    w.c2 = w.c1 + w.d2;
+    w.zx = w.b1 ^ w.c2;
+    w.b2 = rotr(w.zx, 63);
+    return w;
+}
+
+// `put_planes`: per half `h`, its even then odd plane at `col + 2h`.
+__device__ __forceinline__ void planes(const fill::RowWriter &w, uint32_t col, uint64_t x) {
+#pragma unroll
+    for (uint32_t h = 0; h < 2; ++h) {
+        const uint32_t half = (uint32_t)(x >> (32 * h));
+        w.word(col + 2 * h, plane(half, 0));
+        w.word(col + 2 * h + 1, plane(half, 1));
+    }
+}
+
+// `put_split`: per half `h` at `col + 4h`, the planes of its low `low` bits
+// then of its top bits.
+__device__ __forceinline__ void split(const fill::RowWriter &w, uint32_t col, uint64_t x,
+                                      uint32_t low) {
+#pragma unroll
+    for (uint32_t h = 0; h < 2; ++h) {
+        const uint32_t half = (uint32_t)(x >> (32 * h));
+        const uint32_t lo = half & ((1u << low) - 1u), top = half >> low;
+        w.word(col + 4 * h, plane(lo, 0));
+        w.word(col + 4 * h + 1, plane(lo, 1));
+        w.word(col + 4 * h + 2, plane(top, 0));
+        w.word(col + 4 * h + 3, plane(top, 1));
+    }
+}
+
+// The spread counts: `(k, s)` at row `at + i` of column `M`, `(DBL, 2s)` at
+// row `i` of column `M2`.
+struct Counts {
+    unsigned long long *m;
+    unsigned long long *m2;
+    __device__ __forceinline__ void add(uint64_t at, uint64_t p) const {
+        atomicAdd(m + at + compact(p), 1ull);
+    }
+    __device__ __forceinline__ void dbl(uint64_t p) const { atomicAdd(m2 + compact(p), 1ull); }
+    // A word's four planes, `S16` each.
+    __device__ __forceinline__ void word16(uint64_t x) const {
+#pragma unroll
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint32_t half = (uint32_t)(x >> (32 * h));
+            add(AT16, plane(half, 0));
+            add(AT16, plane(half, 1));
+        }
+    }
+    // The XOR residual of words `x` and `y`: `2·(X ∧ Y)` plane by plane.
+    __device__ __forceinline__ void residual(uint64_t x, uint64_t y) const {
+        const uint64_t z = x & y;
+#pragma unroll
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint32_t half = (uint32_t)(z >> (32 * h));
+            dbl(plane(half, 0));
+            dbl(plane(half, 1));
+        }
+    }
+};
+
+}  // namespace b2l
+
+extern "C" __global__ void fill_b2l_round(const B2lOpC *ops, uint32_t nops, uint64_t skip,
+                                          uint64_t rows, uint64_t *out) {
+    namespace l = b2l;
+    const uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    const fill::RowWriter w{out, rows, row};
+    const uint64_t at = skip + row;
+    const uint64_t op = at / l::ROUNDS;
+    const uint32_t r = (uint32_t)(at % l::ROUNDS);
+    if (op >= nops) {
+        w.zeros(0, l::COLS);
+        return;
+    }
+    const B2lOpC &o = ops[op];
+    uint64_t v[16], m[16];
+    l::init(o, v);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) m[i] = o.m[i];
+    for (uint32_t rr = 0; rr < r; ++rr) l::round(v, m, rr);
+
+    const uint32_t sigma = r % 10;
+    w.word(l::MU, 1);
+    w.word(l::TAG, o.tag);
+    w.word(l::RND, r);
+#pragma unroll
+    for (uint32_t j = 0; j < 10; ++j) w.word(l::E_ + j, j == sigma ? 1 : 0);
+#pragma unroll
+    for (uint32_t i = 0; i < 4; ++i) {
+        w.word(l::AI + 2 * i, v[i] & 0xFFFFFFFFull);
+        w.word(l::AI + 2 * i + 1, v[i] >> 32);
+        w.word(l::CI + 2 * i, v[8 + i] & 0xFFFFFFFFull);
+        w.word(l::CI + 2 * i + 1, v[8 + i] >> 32);
+        l::planes(w, l::BP + 4 * i, v[4 + i]);
+        l::planes(w, l::DP + 4 * i, v[12 + i]);
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i) {
+        w.word(l::M + 2 * i, m[i] & 0xFFFFFFFFull);
+        w.word(l::M + 2 * i + 1, m[i] >> 32);
+    }
+    const uint8_t *s = l::SIGMA[sigma];
+#pragma unroll
+    for (uint32_t g = 0; g < 8; ++g) {
+        const int a = l::LANES[g][0], b = l::LANES[g][1], c = l::LANES[g][2], d = l::LANES[g][3];
+        const uint32_t base = l::G0 + l::G_WIDTH * g;
+        const l::GWords gw = l::gwords(v[a], v[b], v[c], v[d], m[s[2 * g]], m[s[2 * g + 1]]);
+        l::planes(w, base + l::A1, gw.a1);
+        l::planes(w, base + l::C1, gw.c1);
+        l::planes(w, base + l::A2, gw.a2);
+        l::planes(w, base + l::C2, gw.c2);
+        l::planes(w, base + l::D1X, gw.d1x);
+        l::split(w, base + l::B1X, gw.b1x, 24);
+        l::split(w, base + l::D2X, gw.d2x, 16);
+#pragma unroll
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint32_t half = (uint32_t)(gw.zx >> (32 * h));
+            const uint64_t odd = l::plane(half, 1);
+            w.word(base + l::ZX + 2 * h, l::plane(half, 0));
+            w.word(base + l::ZX + 2 * h + 1, odd & ((1ull << 30) - 1));
+            w.word(base + l::ZX + 4 + h, odd >> 30);
+        }
+#pragma unroll
+        for (uint32_t n = 0; n < 4; ++n) w.word(base + l::K + n, gw.k[n]);
+        v[a] = gw.a2;
+        v[b] = gw.b2;
+        v[c] = gw.c2;
+        v[d] = gw.d2;
+    }
+}
+
+// `B2L_SPREAD`'s preprocessed `K`, `S` (`spread_prep`) and zeroed counts:
+// one thread a row.
+extern "C" __global__ void fill_b2l_spread_prep(uint64_t rows, uint64_t *out) {
+    namespace l = b2l;
+    const uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    const fill::RowWriter w{out, rows, row};
+    uint64_t k = 16, s = 0;
+    if (row < l::AT15) {
+        k = 16;
+        s = l::spread16((uint32_t)(row - l::AT16));
+    } else if (row < l::AT12) {
+        k = 15;
+        s = l::spread16((uint32_t)(row - l::AT15));
+    } else if (row < l::AT8) {
+        k = 12;
+        s = l::spread16((uint32_t)(row - l::AT12));
+    } else if (row < l::AT4) {
+        k = 8;
+        s = l::spread16((uint32_t)(row - l::AT8));
+    } else if (row < l::AT4 + 16) {
+        k = 4;
+        s = l::spread16((uint32_t)(row - l::AT4));
+    }
+    w.word(l::SP_K, k);
+    w.word(l::SP_S, s);
+    w.word(l::SP_M, 0);
+    w.word(l::SP_M2, 0);
+}
+
+// Every spread lookup of round row `i` of the table `ops` make (12 an op),
+// added into `B2L_SPREAD`'s counts (`out`, `rows` = 2^17, column-major; the
+// prep kernel zeroed them first): `round_spread_values`' 480, as words.
+extern "C" __global__ void fill_b2l_spread_count(const B2lOpC *ops, uint32_t nops, uint64_t rows,
+                                                 uint64_t *out) {
+    namespace l = b2l;
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (uint64_t)nops * l::ROUNDS) return;
+    const uint64_t op = i / l::ROUNDS;
+    const uint32_t r = (uint32_t)(i % l::ROUNDS);
+    const B2lOpC &o = ops[op];
+    uint64_t v[16], m[16];
+    l::init(o, v);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) m[j] = o.m[j];
+    for (uint32_t rr = 0; rr < r; ++rr) l::round(v, m, rr);
+    const l::Counts cnt{reinterpret_cast<unsigned long long *>(out) + l::SP_M * rows,
+                        reinterpret_cast<unsigned long long *>(out) + l::SP_M2 * rows};
+    // The 32 incoming `b` and `d` planes.
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+        cnt.word16(v[4 + j]);
+        cnt.word16(v[12 + j]);
+    }
+    const uint8_t *s = l::SIGMA[r % 10];
+#pragma unroll
+    for (uint32_t g = 0; g < 8; ++g) {
+        const int a = l::LANES[g][0], b = l::LANES[g][1], c = l::LANES[g][2], d = l::LANES[g][3];
+        const l::GWords gw = l::gwords(v[a], v[b], v[c], v[d], m[s[2 * g]], m[s[2 * g + 1]]);
+        // The stored pieces: A1, C1, A2, C2, D1X (S16 each).
+        cnt.word16(gw.a1);
+        cnt.word16(gw.c1);
+        cnt.word16(gw.a2);
+        cnt.word16(gw.c2);
+        cnt.word16(gw.d1x);
+#pragma unroll
+        for (uint32_t h = 0; h < 2; ++h) {
+            // B1X: low 24 bits' planes (S12), top 8 bits' (S4).
+            const uint32_t bh = (uint32_t)(gw.b1x >> (32 * h));
+            cnt.add(l::AT12, l::plane(bh & 0xFFFFFFu, 0));
+            cnt.add(l::AT12, l::plane(bh & 0xFFFFFFu, 1));
+            cnt.add(l::AT4, l::plane(bh >> 24, 0));
+            cnt.add(l::AT4, l::plane(bh >> 24, 1));
+            // D2X: low and top 16 bits' planes (S8).
+            const uint32_t dh = (uint32_t)(gw.d2x >> (32 * h));
+            cnt.add(l::AT8, l::plane(dh & 0xFFFFu, 0));
+            cnt.add(l::AT8, l::plane(dh & 0xFFFFu, 1));
+            cnt.add(l::AT8, l::plane(dh >> 16, 0));
+            cnt.add(l::AT8, l::plane(dh >> 16, 1));
+            // ZX: the even plane (S16), the odd plane's low 15 digits (S15).
+            const uint32_t zh = (uint32_t)(gw.zx >> (32 * h));
+            cnt.add(l::AT16, l::plane(zh, 0));
+            cnt.add(l::AT15, l::plane(zh, 1) & ((1ull << 30) - 1));
+        }
+        // The XOR residuals: (d, A1), (b, C1), (d1, A2), (b1, C2).
+        cnt.residual(v[d], gw.a1);
+        cnt.residual(v[b], gw.c1);
+        cnt.residual(gw.d1, gw.a2);
+        cnt.residual(gw.b1, gw.c2);
+        v[a] = gw.a2;
+        v[b] = gw.b2;
+        v[c] = gw.c2;
+        v[d] = gw.d2;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The LFM recursion chips' value columns (`prover/src/lfm/chip_records.rs`,
 // the host's `trace.rs` fillers): a chip table's preprocessed prefix is
 // widened into its first columns by `widen_narrow_col_major`; `out` here is

@@ -63,7 +63,7 @@ struct Cli {
     #[arg(long, default_value = "ethproofs-work")]
     work_dir: PathBuf,
     /// Proof compression profile
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=4))]
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=5))]
     compression: u8,
     /// Start a fresh prover subprocess for each block
     #[arg(long)]

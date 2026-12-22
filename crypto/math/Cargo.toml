@@ -52,3 +52,6 @@ getrandom = { version = "0.2.15", features = ["js"] }
 [[bench]]
 name = "goldilocks_benchmark"
 harness = false
+[[bench]]
+name = "ext4_vs_ext3"
+harness = false

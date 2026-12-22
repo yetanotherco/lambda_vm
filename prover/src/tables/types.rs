@@ -17,7 +17,10 @@
 
 use executor::vm::instruction::decoding::{ArithOp, Comparison, Instruction, LoadStoreWidth};
 use math::field::element::FieldElement;
+#[cfg(not(feature = "ext4"))]
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField;
+#[cfg(feature = "ext4")]
+use math::field::extensions_goldilocks::Degree4GoldilocksExtensionField;
 use math::field::goldilocks::GoldilocksField as GoldilocksBaseField;
 use stark::table::Table;
 
@@ -25,13 +28,35 @@ use stark::table::Table;
 pub type GoldilocksField = GoldilocksBaseField;
 
 /// Extension field type: Degree 3 extension of Goldilocks (w³ = 2)
+#[cfg(not(feature = "ext4"))]
 pub type GoldilocksExtension = Degree3GoldilocksExtensionField;
+
+/// Extension field type (feature `ext4`): Degree 4 extension of Goldilocks (v⁴ = 7)
+#[cfg(feature = "ext4")]
+pub type GoldilocksExtension = Degree4GoldilocksExtensionField;
+
+/// Base coordinates per extension element (3 for the cubic, 4 under `ext4`).
+#[cfg(not(feature = "ext4"))]
+pub const EXT_DEGREE: usize = 3;
+/// Base coordinates per extension element (3 for the cubic, 4 under `ext4`).
+#[cfg(feature = "ext4")]
+pub const EXT_DEGREE: usize = 4;
 
 /// Field element in the base Goldilocks field
 pub type FE = FieldElement<GoldilocksField>;
 
 /// Field element in the Goldilocks extension field
 pub type FEE = FieldElement<GoldilocksExtension>;
+
+/// Tests: an extension element from three coordinates, as the cubic-era tests
+/// write them. Under `ext4` the fourth coordinate is zero, so a test value
+/// keeps its meaning (a base value stays a base value).
+#[cfg(test)]
+pub(crate) fn fee3(c: [FE; 3]) -> FEE {
+    FEE::new(core::array::from_fn(
+        |i| if i < 3 { c[i] } else { FE::zero() },
+    ))
+}
 
 /// Decompose a `u64` into its two little-endian 32-bit limbs as field elements:
 /// `[x[0..32], x[32..64]]` (the `DWordWL` column encoding).
@@ -474,6 +499,19 @@ pub enum BusId {
     /// The byte walk's lookups: `(state, byte, next, hit)`, sent by every
     /// JUMPDEST lane and received by JUMPDEST_STEP's fixed rows.
     JumpDestStep = 56,
+
+    // =========================================================================
+    // LFM — BLAKE2b on the lean tables (`lfm::blake2b_lean`)
+    // =========================================================================
+    /// The lean BLAKE2b round chain: `(tag, round, round mod 10, v, m)` as
+    /// 32-bit halves, from a compression's `B2L_HEAD` row through its twelve
+    /// `B2L_ROUND` rows and back. Its own id, apart from the guest's
+    /// [`BusId::Blake2bChain`].
+    B2lRound = 57,
+    /// The lean BLAKE2b round's spread lookups: `(k, s)` with `s` a value
+    /// whose `k` base-four digits are each 0 or 1, or `(32, 2s)` for an XOR
+    /// residual; `B2L_SPREAD` provides them.
+    B2lSpread = 58,
 }
 
 impl BusId {
@@ -522,6 +560,8 @@ impl BusId {
             BusId::BnBit => "BnBit",
             BusId::JumpDestNext => "JumpDestNext",
             BusId::JumpDestStep => "JumpDestStep",
+            BusId::B2lRound => "B2lRound",
+            BusId::B2lSpread => "B2lSpread",
         }
     }
 }
@@ -573,6 +613,8 @@ impl TryFrom<u64> for BusId {
             54 => Ok(BusId::BnBit),
             55 => Ok(BusId::JumpDestNext),
             56 => Ok(BusId::JumpDestStep),
+            57 => Ok(BusId::B2lRound),
+            58 => Ok(BusId::B2lSpread),
             other => Err(other),
         }
     }

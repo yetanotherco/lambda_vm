@@ -30,8 +30,8 @@ a fact about the ensemble's balance (`Buses/RegChain.lean`), not about one messa
 
 ## Direction, and the Rust names for it
 
-`register.rs:279` sends the initial value with `BusInteraction::receiver` and the two final
-ones with `BusInteraction::sender`. That is the logUp convention the whole prover uses -- the
+`register::inrow::bus_interactions` sends the initial value with `BusInteraction::receiver`
+and the two final ones with `BusInteraction::sender`. That is the logUp convention the whole prover uses -- the
 side that *answers* is the receiver -- and it reads backwards here, where neither side
 answers. `Tables/KeccakRc.lean` and `Buses/Branch.lean` say the same about their own buses.
 

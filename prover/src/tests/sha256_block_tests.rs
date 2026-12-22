@@ -184,6 +184,7 @@ fn the_providers_sha256_proves_as_a_word_block() {
 /// public output. In a process of its own, as the default prover installs
 /// the process format.
 #[cfg(feature = "test-security")]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test, as its entry's module
 #[test]
 fn a_block_with_sha256_calls_proves_through_the_default_entry() {
     let (ok, stdout, stderr) = crate::lfm::default_block_tests::child(
@@ -305,6 +306,7 @@ fn a_word_block_with_sha256_and_arithmetic_calls_proves_with_both_finishes() {
 /// levels prove, the last level's file verifies for the seven-kind statement
 /// and is refused for another output. In a process of its own.
 #[cfg(feature = "test-security")]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test, as its entry's module
 #[test]
 fn a_block_with_sha256_and_arithmetic_calls_proves_through_the_default_entry() {
     let (ok, stdout, stderr) = crate::lfm::default_block_tests::child(

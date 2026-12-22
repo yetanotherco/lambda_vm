@@ -75,22 +75,15 @@ fn the_bitwise_preprocessed_closed_form_agrees_with_the_row_generator_on_the_cub
         let point: Vec<FieldElement<GoldilocksExtension>> = (0..vars)
             .map(|i| {
                 let bit = (index >> (vars - 1 - i)) & 1;
-                FieldElement::<GoldilocksExtension>::new([
-                    FE::from(bit as u64),
-                    FE::zero(),
-                    FE::zero(),
-                ])
+                crate::tables::types::fee3([FE::from(bit as u64), FE::zero(), FE::zero()])
             })
             .collect();
         let got = crate::tables::bitwise::preprocessed_mle_at(&point)
             .expect("the point is NUM_VARS long");
         let want = generate_bitwise_row(index);
         for col in 0..NUM_PRECOMPUTED_COLS {
-            let expected = FieldElement::<GoldilocksExtension>::new([
-                FE::from(want[col]),
-                FE::zero(),
-                FE::zero(),
-            ]);
+            let expected =
+                crate::tables::types::fee3([FE::from(want[col]), FE::zero(), FE::zero()]);
             assert_eq!(
                 got[col], expected,
                 "column {col} at row index {index:#07x}: the closed form and \

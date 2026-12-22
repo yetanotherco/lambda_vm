@@ -224,6 +224,31 @@ fn the_memory_target_is_the_smaller_limit_less_ten_gib() {
     assert_eq!(memory_target_from(None, None), u64::MAX);
 }
 
+/// A pair's worker leaves out of its memory target what its coordinator may
+/// keep (the coordinator's keep cap on the same host: 18 GiB on a 120 GiB
+/// host, a sixth on a small one) where its reading cannot see those pages:
+/// the BLAKE2B admission (what the process holds) and any reading on a host
+/// with no cgroup charge. A reading of the cgroup's working set already counts
+/// them, and a one-card process or a coordinator reads the host's target.
+#[test]
+fn a_pair_workers_target_leaves_out_the_coordinators_kept_pages() {
+    use super::target_for;
+    let host = memory_target_from(Some(120 * GIB), Some(125 * GIB));
+    assert_eq!(host, 110 * GIB);
+    assert_eq!(target_for(host, false, false), host);
+    assert_eq!(target_for(host, false, true), host);
+    assert_eq!(target_for(host, true, true), host, "the cgroup counts them");
+    assert_eq!(target_for(host, true, false), 92 * GIB);
+    assert_eq!(
+        host - target_for(host, true, false),
+        crate::alloc_purge::kept_cap(host),
+        "the reserve is the coordinator's cap"
+    );
+    let small = memory_target_from(None, Some(64 * GIB));
+    assert_eq!(target_for(small, true, false), small - small / 6);
+    assert_eq!(target_for(u64::MAX, true, false), u64::MAX);
+}
+
 /// The `auto` rule wants a table out only once the host, its reserve and
 /// the table would pass the target.
 #[test]
@@ -377,4 +402,23 @@ fn the_held_bytes_are_the_resident_set_less_the_allocators_dirty_pages() {
         held_from(Some(7 * GIB), stats(3 * GIB, 2 * GIB)),
         7 * GIB as u64
     );
+}
+
+/// Freed pages an admission could not return (its wait timed out, its purge
+/// failed) count as held: the resident set whole, not less them.
+#[test]
+fn freed_pages_not_returned_count_as_held() {
+    use super::held_for;
+    use crate::alloc_purge::AllocStats;
+    const GIB: usize = 1 << 30;
+    let stats = Some(AllocStats {
+        allocated: 9 * GIB,
+        active: 9 * GIB,
+        resident: 30 * GIB,
+        mapped: 30 * GIB,
+        retained: 0,
+    });
+    assert_eq!(held_for(Some(60 * GIB), stats, true), 39 * GIB as u64);
+    assert_eq!(held_for(Some(60 * GIB), stats, false), 60 * GIB as u64);
+    assert_eq!(held_for(None, stats, false), 0);
 }

@@ -288,7 +288,38 @@ impl GrindDigest for crate::hash::platform_keccak::PlatformKeccak256 {
 /// [`Blake3Chain`](crate::hash::blake3::chain::Blake3Chain) below does not:
 /// that kernel is compiled at 7 rounds only.
 impl GrindDigest for crate::hash::blake3::chain::Blake3Std {
-    const DEVICE_GRIND: Option<DeviceGrindKey> = Some(DeviceGrindKey::Blake3Std);
+    /// PoC: under the blake2b-* features the card's WHIR grind arm is BLAKE2b,
+    /// so a BLAKE3 grind searches on the host.
+    const DEVICE_GRIND: Option<DeviceGrindKey> =
+        if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
+            None
+        } else {
+            Some(DeviceGrindKey::Blake3Std)
+        };
+}
+
+/// PoC: the card's WHIR grind arm runs BLAKE2b under the blake2b-* features
+/// (`math_cuda::blake2b_whir`, `b2w_grind_search`): the 256 and the 320 sponge
+/// share the first eight digest bytes of their own length's BLAKE2b.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+impl GrindDigest for crate::hash::blake2b::Blake2b256 {
+    const DEVICE_GRIND: Option<DeviceGrindKey> = if cfg!(feature = "blake2b-320") {
+        None
+    } else {
+        Some(DeviceGrindKey::Blake3Std)
+    };
+}
+
+/// PoC: the card's WHIR grind arm runs BLAKE2b under the blake2b-* features
+/// (`math_cuda::blake2b_whir`, `b2w_grind_search`): the 256 and the 320 sponge
+/// share the first eight digest bytes of their own length's BLAKE2b.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+impl GrindDigest for crate::hash::blake2b::Blake2b320Sponge {
+    const DEVICE_GRIND: Option<DeviceGrindKey> = if cfg!(feature = "blake2b-320") {
+        Some(DeviceGrindKey::Blake3Std)
+    } else {
+        None
+    };
 }
 
 impl GrindDigest for crate::hash::blake3::chain::Blake3Chain {
@@ -381,8 +412,32 @@ where
         eprintln!(
             "[gpu] grind returned an invalid nonce ({nonce}); falling back to the CPU search"
         );
+    } else if grinding_factor >= math_cuda::grinding::GRIND_MIN_FACTOR {
+        // The card searches from that factor up, so an empty answer is a device error.
+        say_empty_grind(grinding_factor);
     }
     generate_nonce::<D>(seed, grinding_factor)
+}
+
+/// Says that the card returned nothing and the host searches: 2^factor hashes expected. Measured at
+/// 27 bits, a 16-core host with 32 threads: 0.5 s for one grind on average and 2.5 s for the five of
+/// a design W last level, against 3 ms and 16 ms on an RTX 5090. A block whose card fails grinds
+/// many times, so this is one line in ten seconds at most, with the grinds since the last one.
+#[cfg(feature = "cuda")]
+fn say_empty_grind(grinding_factor: u8) {
+    static SAID: std::sync::Mutex<(Option<std::time::Instant>, u64)> =
+        std::sync::Mutex::new((None, 0));
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    said.1 += 1;
+    if said.0.is_some_and(|at| at.elapsed().as_secs() < 10) {
+        return;
+    }
+    eprintln!(
+        "[gpu] a grind of {grinding_factor} bits returned nothing; falling back to the CPU search \
+         (grinds since the last such line: {})",
+        said.1
+    );
+    *said = (Some(std::time::Instant::now()), 0);
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -429,6 +484,43 @@ fn grinding_limit(factor: u8) -> u64 {
 #[inline(always)]
 fn digest_prefix_below_limit(digest: &[u8], limit: u64) -> bool {
     u64::from_be_bytes(digest[..8].try_into().unwrap()) < limit
+}
+
+#[cfg(all(test, any(feature = "blake2b-256", feature = "blake2b-320")))]
+#[test]
+fn blake2b_grinding_matches_hashlib() {
+    use crate::fiat_shamir::transcript_hash::{
+        Blake2b256TranscriptHash, Blake2b320TranscriptHash, TranscriptHash,
+    };
+    use alloc::format;
+
+    fn check<T: TranscriptHash>(expected_inner: &str, expected_nonce: u64) {
+        let seed = core::array::from_fn(|i| i as u8);
+        let factor = 8;
+        let inner: digest::Output<T::Digest> = get_inner_hash::<T::Digest>(&seed, factor).into();
+        assert_eq!(format!("{inner:x}"), expected_inner, "{}", T::NAME);
+        assert_eq!(
+            generate_nonce_smallest::<T::Digest>(&seed, factor),
+            Some(expected_nonce)
+        );
+        assert!(is_valid_nonce::<T::Digest>(&seed, expected_nonce, factor));
+        assert!(!is_valid_nonce::<T::Digest>(
+            &seed,
+            expected_nonce - 1,
+            factor
+        ));
+    }
+
+    // Python hashlib.blake2b(data, digest_size=32 or 40).digest()[:32].
+    // Seed bytes 0..31, factor 8, big-endian nonce, first outer byte zero.
+    check::<Blake2b256TranscriptHash>(
+        "4ec7e6cad1721402b6aa9a622cea502c1ce5aee08a677f3eb089fc4ea3cd564c",
+        94,
+    );
+    check::<Blake2b320TranscriptHash>(
+        "8febf6dd7afef7fd4a7330a7a8d93c05a2f33e0b50642d7cd9e41310800fb158",
+        647,
+    );
 }
 
 #[cfg(test)]

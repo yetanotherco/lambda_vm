@@ -14,6 +14,8 @@
 //! Plus the fused convenience `compute_and_invert_denoms_ext3_dev` for the
 //! R3 OOD and R4 DEEP denominator pipelines.
 
+use crate::EXT_DEGREE;
+
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
@@ -47,19 +49,19 @@ fn check_inverse_fault_injection() -> Result<()> {
     Ok(())
 }
 
-/// Host-input batch inverse. Returns a fresh `Vec<u64>` of length `3 * n`
+/// Host-input batch inverse. Returns a fresh `Vec<u64>` of length `EXT_DEGREE * n`
 /// containing the inverses. Used by the parity-test suite; production
 /// callers should prefer `batch_inverse_ext3_dev` to avoid the D2H.
 pub fn batch_inverse_ext3(a: &[u64]) -> Result<Vec<u64>> {
-    assert!(a.len().is_multiple_of(3));
-    let n = a.len() / 3;
+    assert!(a.len().is_multiple_of(EXT_DEGREE));
+    let n = a.len() / EXT_DEGREE;
     if n == 0 {
         return Ok(Vec::new());
     }
     if n == 1 {
         // Below GPU break-even (one element). Invert on host via the math
         // crate's `Fp3::inv`.
-        let inv = invert_ext3_host([a[0], a[1], a[2]])?;
+        let inv = invert_ext3_host(a[..EXT_DEGREE].try_into().unwrap())?;
         return Ok(inv.to_vec());
     }
 
@@ -67,33 +69,23 @@ pub fn batch_inverse_ext3(a: &[u64]) -> Result<Vec<u64>> {
     let stream = be.next_stream();
     let input_dev = stream.clone_htod(a)?;
     let out_dev = batch_inverse_ext3_dev(&input_dev, n, &stream)?;
-    // Result download (3 * n u64s): async D2H through the per-worker pinned
+    // Result download (EXT_DEGREE * n u64s): async D2H through the per-worker pinned
     // slab instead of a blocking pageable copy. The synchronize drains the
     // kernels and the DMA so the pending wait below is instant.
-    let pending =
-        crate::device::async_dtoh_via(&stream, be.pinned_staging(), &be.ctx, &out_dev, 3 * n)?;
+    let pending = crate::device::async_dtoh_via(
+        &stream,
+        be.pinned_staging(),
+        &be.ctx,
+        &out_dev,
+        EXT_DEGREE * n,
+    )?;
     stream.synchronize()?;
-    let mut out = vec![0u64; 3 * n];
+    let mut out = vec![0u64; EXT_DEGREE * n];
     pending.wait_into_u64(&mut out)?;
     Ok(out)
 }
 
-/// `p^3 - 2` as little-endian u64 limbs: the Fermat exponent for inversion in
-/// the Goldilocks cubic extension (`|F_{p^3}^*| = p^3 - 1`).
-const EXT3_FERMAT_EXP: [u64; 3] = ext3_fermat_exponent();
-
-const fn ext3_fermat_exponent() -> [u64; 3] {
-    const P: u128 = 0xFFFF_FFFF_0000_0001;
-    let p2 = P * P;
-    let m0 = ((p2 as u64) as u128) * P;
-    let m1 = (p2 >> 64) * P + (m0 >> 64);
-    let l0 = m0 as u64;
-    // p^3 mod 2^64 ends in ...0001, so subtracting 2 never borrows.
-    assert!(l0 >= 2);
-    [l0 - 2, m1 as u64, (m1 >> 64) as u64]
-}
-
-/// One-thread Fermat inversion of `src[n-1]` into `out[0..3]`, stream-ordered.
+/// One-thread norm inversion of `src[n-1]` into `out[0..EXT_DEGREE]`, stream-ordered.
 ///
 /// Unlike a host Fermat inversion, a zero total maps silently to zero instead
 /// of `Err`. Unreachable with honest inputs (LogUp/barycentric
@@ -115,19 +107,15 @@ fn launch_invert_total(
         shared_mem_bytes: 0,
     };
     let n_u64 = n as u64;
-    let [e0, e1, e2] = EXT3_FERMAT_EXP;
     unsafe {
         stream
             .launch_builder(&be.invert_total_ext3)
             .arg(src)
             .arg(&n_u64)
-            .arg(&e0)
-            .arg(&e1)
-            .arg(&e2)
             .arg(&mut *out)
             .launch(cfg)?;
     }
-    // Invertibility guard. The Fermat kernel maps a zero total (some
+    // Invertibility guard. The inverse kernel maps a zero total (some
     // denominator was zero) silently to zero, so the batch would ship
     // all-zero "inverses" instead of erroring. A valid inverse is never zero,
     // so `out == 0` unambiguously flags a zero total. Gated off plain release
@@ -137,11 +125,11 @@ fn launch_invert_total(
     // and that suite is where CI can actually catch it.
     #[cfg(any(debug_assertions, feature = "test-faults"))]
     {
-        let mut host = [0u64; 3];
-        crate::readback::memcpy_dtoh(stream, &out.slice(0..3), &mut host)?;
+        let mut host = [0u64; EXT_DEGREE];
+        crate::readback::memcpy_dtoh(stream, &out.slice(0..EXT_DEGREE), &mut host)?;
         stream.synchronize()?;
         assert_ne!(
-            host, [0u64; 3],
+            host, [0u64; EXT_DEGREE],
             "batch inverse: zero total has no inverse (a denominator was zero)"
         );
     }
@@ -199,7 +187,7 @@ mod launch_bound_tests {
 }
 
 /// Device-input batch inverse. Allocates and returns a fresh `CudaSlice<u64>`
-/// of length `3 * n` holding the inverses. Requires `n >= 1`.
+/// of length `EXT_DEGREE * n` holding the inverses. Requires `n >= 1`.
 ///
 /// Stream-ordered end to end: every launch (including the total's Fermat
 /// inversion) goes on the caller's `stream`, so downstream same-stream
@@ -223,7 +211,7 @@ pub fn batch_inverse_ext3_dev(
         // Single element: one-thread Fermat kernel, skipping the scan +
         // combine machinery (and any host round-trip).
         let be = backend()?;
-        let mut out = unsafe { stream.alloc::<u64>(3) }?;
+        let mut out = unsafe { stream.alloc::<u64>(EXT_DEGREE) }?;
         launch_invert_total(stream, be, input, 1, &mut out)?;
         return Ok(out);
     }
@@ -233,21 +221,21 @@ pub fn batch_inverse_ext3_dev(
     // Prefix and suffix scan scratch buffers; fully overwritten by the
     // scan kernels, so `alloc` is safe (no need for `alloc_zeros`).
     // SAFETY: the multi-block scan kernels write every output slot.
-    let mut prefix = unsafe { stream.alloc::<u64>(3 * n) }?;
-    let mut suffix = unsafe { stream.alloc::<u64>(3 * n) }?;
+    let mut prefix = unsafe { stream.alloc::<u64>(EXT_DEGREE * n) }?;
+    let mut suffix = unsafe { stream.alloc::<u64>(EXT_DEGREE * n) }?;
 
     scan_into_fwd(stream, be, input, &mut prefix, n)?;
     scan_into_rev(stream, be, input, &mut suffix, n)?;
 
-    // total = prefix[n-1] = suffix[0]. One-thread Fermat inversion on device,
+    // total = prefix[n-1] = suffix[0]. One-thread norm inversion on device,
     // keeping the whole batch inverse stream-ordered (the host round-trip here
     // blocked the calling thread once per batch).
-    let mut inv_total_dev = unsafe { stream.alloc::<u64>(3) }?;
+    let mut inv_total_dev = unsafe { stream.alloc::<u64>(EXT_DEGREE) }?;
     launch_invert_total(stream, be, &prefix, n, &mut inv_total_dev)?;
 
     // Combine: out[i] = prefix[i-1] * inv_total * suffix[i+1].
     // SAFETY: the combine kernel writes every slot before any read.
-    let mut out_dev = unsafe { stream.alloc::<u64>(3 * n) }?;
+    let mut out_dev = unsafe { stream.alloc::<u64>(EXT_DEGREE * n) }?;
     let cfg = LaunchConfig {
         grid_dim: ((n as u32).div_ceil(BLOCK_SIZE), 1, 1),
         block_dim: (BLOCK_SIZE, 1, 1),
@@ -285,7 +273,7 @@ pub enum DenomSign {
 
 /// Compute `denoms[k*n + i] = sign-dependent (z, x) combination` on
 /// device and invert them. Returns a fresh `CudaSlice<u64>` of length
-/// `3 * k_scalars * n` holding the inverted denominators. Entire pipeline
+/// `EXT_DEGREE * k_scalars * n` holding the inverted denominators. Entire pipeline
 /// stays on device (no PCIe traffic beyond the small `z_scalars` upload).
 ///
 /// Up to [`ROWWISE_MAX_K`] denominators per row this is one row-wise kernel
@@ -308,7 +296,7 @@ pub fn compute_and_invert_denoms_ext3_dev(
     // so on that path the Nth inversion is R3's.
     #[cfg(feature = "test-faults")]
     check_inverse_fault_injection()?;
-    assert_eq!(z_scalars_host.len(), k_scalars * 3);
+    assert_eq!(z_scalars_host.len(), k_scalars * EXT_DEGREE);
     assert!(n >= 1 && k_scalars >= 1);
 
     if k_scalars <= ROWWISE_MAX_K {
@@ -330,7 +318,7 @@ pub fn compute_and_invert_denoms_ext3_scan_dev(
     sign: DenomSign,
     stream: &Arc<CudaStream>,
 ) -> Result<CudaSlice<u64>> {
-    assert_eq!(z_scalars_host.len(), k_scalars * 3);
+    assert_eq!(z_scalars_host.len(), k_scalars * EXT_DEGREE);
     assert!(n >= 1 && k_scalars >= 1);
 
     let be = backend()?;
@@ -347,7 +335,7 @@ pub fn compute_and_invert_denoms_ext3_scan_dev(
 
     let z_dev = stream.clone_htod(z_scalars_host)?;
     // SAFETY: the compute_denoms_ext3 kernel writes every output slot.
-    let mut denoms = unsafe { stream.alloc::<u64>(3 * total) }?;
+    let mut denoms = unsafe { stream.alloc::<u64>(EXT_DEGREE * total) }?;
     let n_u64 = n as u64;
     let k_u64 = k_scalars as u64;
     // Kernel `denom_sign`: 0 = DenomSign::ZMinusX, 1 = DenomSign::XMinusZ.
@@ -396,7 +384,7 @@ pub fn invert_denoms_rowwise_dev(
     sign: DenomSign,
     stream: &Arc<CudaStream>,
 ) -> Result<CudaSlice<u64>> {
-    assert_eq!(z_scalars_host.len(), k_scalars * 3);
+    assert_eq!(z_scalars_host.len(), k_scalars * EXT_DEGREE);
     assert!(n >= 1 && (1..=ROWWISE_MAX_K).contains(&k_scalars));
     assert!(x_lde_dev.len() >= n, "one coset point per row");
     let total = k_scalars
@@ -410,7 +398,7 @@ pub fn invert_denoms_rowwise_dev(
     let be = backend()?;
     let z_dev = stream.clone_htod(z_scalars_host)?;
     // SAFETY: the kernel writes all `k_scalars` inverses of every row.
-    let mut out = unsafe { stream.alloc::<u64>(3 * total) }?;
+    let mut out = unsafe { stream.alloc::<u64>(EXT_DEGREE * total) }?;
     let n_u64 = n as u64;
     let denom_sign_u64: u64 = match sign {
         DenomSign::ZMinusX => 0,
@@ -473,7 +461,7 @@ fn scan_into_fwd(
     let k = (n as u32).div_ceil(BLOCK_SIZE);
     // SAFETY: phase-1 writes every block_totals slot when the kernel emits
     // the "last in block" value; partial last block also writes its total.
-    let mut block_totals = unsafe { stream.alloc::<u64>(3 * k as usize) }?;
+    let mut block_totals = unsafe { stream.alloc::<u64>(EXT_DEGREE * k as usize) }?;
     let n_u64 = n as u64;
 
     let phase_cfg = LaunchConfig {
@@ -524,7 +512,7 @@ fn scan_inplace_fwd(
         return Ok(());
     }
     let k = (n as u32).div_ceil(BLOCK_SIZE);
-    let mut block_totals = unsafe { stream.alloc::<u64>(3 * k as usize) }?;
+    let mut block_totals = unsafe { stream.alloc::<u64>(EXT_DEGREE * k as usize) }?;
     let n_u64 = n as u64;
 
     let phase_cfg = LaunchConfig {
@@ -536,7 +524,7 @@ fn scan_inplace_fwd(
     // Scratch buffer + memcpy_dtod: cudarc's `launch_builder` chains a
     // `&buf` read arg and a `&mut buf` write arg, which the borrow checker
     // rejects even though the kernel is safe in place.
-    let mut scratch = unsafe { stream.alloc::<u64>(3 * n) }?;
+    let mut scratch = unsafe { stream.alloc::<u64>(EXT_DEGREE * n) }?;
     unsafe {
         stream
             .launch_builder(&be.block_inclusive_scan_fwd_ext3)
@@ -576,7 +564,7 @@ fn scan_into_rev(
         return Ok(());
     }
     let k = (n as u32).div_ceil(BLOCK_SIZE);
-    let mut block_totals = unsafe { stream.alloc::<u64>(3 * k as usize) }?;
+    let mut block_totals = unsafe { stream.alloc::<u64>(EXT_DEGREE * k as usize) }?;
     let n_u64 = n as u64;
 
     let phase_cfg = LaunchConfig {
@@ -623,21 +611,17 @@ fn scan_into_rev(
 /// inverse work stays on GPU. Returns a cudarc `DriverError` on zero norm
 /// so the caller's `Err(_) => None` fallback path fires (instead of
 /// panicking past it).
-fn invert_ext3_host(x: [u64; 3]) -> Result<[u64; 3]> {
+fn invert_ext3_host(x: [u64; EXT_DEGREE]) -> Result<[u64; EXT_DEGREE]> {
+    use crate::ExtensionField;
     use math::field::element::FieldElement;
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField;
     use math::field::goldilocks::GoldilocksField;
 
     type Fp = FieldElement<GoldilocksField>;
-    type Fp3 = FieldElement<Degree3GoldilocksExtensionField>;
+    type Fp3 = FieldElement<ExtensionField>;
 
-    let elem = Fp3::new([Fp::from_raw(x[0]), Fp::from_raw(x[1]), Fp::from_raw(x[2])]);
+    let elem = Fp3::new(x.map(Fp::from_raw));
     let inv = elem.inv().map_err(|_| {
         cudarc::driver::DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_UNKNOWN)
     })?;
-    Ok([
-        *inv.value()[0].value(),
-        *inv.value()[1].value(),
-        *inv.value()[2].value(),
-    ])
+    Ok(inv.value().map(|limb| limb.to_raw()))
 }

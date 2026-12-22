@@ -994,6 +994,9 @@ fn timestamp_slot(ts_base: u64, offset: i64) -> BusValue {
 /// `rs1 = x255` (AUIPC, JAL) reads the PC's token through slot 1 at `ts`, which
 /// is where `pc_double_read` moves the PC's own consume.
 pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
+    // kcreplay (test only): a CPU table's base moved, to locate its literals at release.
+    #[cfg(test)]
+    let ts_base = crate::lfm::builder::census_hook::moved_ts(ts_base);
     use inrow_cols::*;
     let mut interactions = shared_interactions(ts_base);
     debug_assert_eq!(interactions.len(), 13);

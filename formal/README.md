@@ -186,7 +186,10 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   selector, with virtual carries; the repacked sum `next_pc_unmasked` is virtual
   too. The low bit is cleared by a `BYTE_ALU[AND, unmasked_low_byte, 254]`
   lookup, so `next_pc_low[0]` has no constraint of its own: both its value and
-  its byte-ness come from that guarantee. No `BranchCore.lean`: the arithmetic
+  its byte-ness come from that guarantee. `branchResult` clears bit 0 on every
+  jump, where RISC-V clears it only for `JALR`; the two agree when the target is
+  even, which for branches and `JAL` the CPU and decoder guarantee outside this
+  model. No `BranchCore.lean`: the arithmetic
   is two carries and a bit-clear, smaller than LT's. The asymmetry that holds
   the chip up is that `ARE_BYTES[μ, next_pc_low[1]]` fires with multiplicity `1`
   on every row while `BYTE_ALU` and the three `IS_HALF` fire with `μ`, so the
@@ -249,7 +252,13 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   with its 1,010 pulls answered takes, when active, the state it pushes to the
   state it pulls by one round of Keccak-f[1600].
   Completeness: an honest row meets the constraints and every pull it makes is
-  legal. The Keccak arithmetic is written once, in `rowSpec_of_honest`:
+  legal. Completeness here is the framework's: an honest, fully filled row is
+  accepted; it does not say that every valid round has an accepting row. The
+  row statement allows round indices up to 31: indices 24-31 use a zero round
+  constant, and the real system excludes them through the sponge's constants,
+  which are outside this model. No test in this repository yet ties the Lean
+  round to Keccak-f[1600] on concrete inputs; a known-answer test is a
+  follow-up. The Keccak arithmetic is written once, in `rowSpec_of_honest`:
   soundness derives `Honest` from the lookups and applies it, completeness
   assumes `Honest` and owes the constraints instead, so what the two proofs
   share is that structure and not the lemma. Two facts the chip relies on and nothing had stated
@@ -258,7 +267,7 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   (`rotatedCVal_lt`, the ℕ twin of `cxzLeft_byte_of_theta`); and a `pi` byte
   stays a byte because its two sources sit a halfword apart and their bits never
   collide inside one (`piVal_lt`). Without them χ's lookups would carry operands
-  `BYTE_ALU` has no row for.
+  `LOCAL_BYTE_ALU` has no row for.
 - `LambdaVM/Tables/DecodeCore.lean` and `Tables/Decode.lean` — the DECODE table,
   which like KECCAK_RC is a static lookup channel and not a chip: `decode.rs`
   emits no constraint and one interaction, and its five value columns are
@@ -266,8 +275,8 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   and soundness over zero constraints would say nothing. What the model does say
   is where the content is. `DecodeCore.pack` is `packed_decode`: ten flag bits at
   positions 0..9 and six bytes at `10 + 8·i`, the layout
-  `ShrunkDecode::pack` in `types.rs` fixes — not the field order of the prose
-  list in `decode.toml`. `ShrunkDecode::pack` folds its shifted fields with `|`
+  `ShrunkDecode::pack` in `types.rs` fixes, and the positions `decode.toml`
+  lists. `ShrunkDecode::pack` folds its shifted fields with `|`
   and this with `+`, which agree only because no field reaches into another's
   bits — not assumed, but what `unpackFlag_pack` and `unpackByte_pack` say.
   `pack_inj` proves that packing is unambiguous, which is what lets CPU and
@@ -279,51 +288,29 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   are checked on the prover's table by `lean_diff_decode_program`, and
   `pcFunctional` holds only because no instruction sits at the padding's
   `pc = 1`: `generate_decode_trace` does not check that, and the ELF's word
-  alignment is what keeps it true. `packed` is the one value in the whole model that passes `2^40`: it packs
-  58 bits, so it needs the bound against `p` itself rather than the `2^40` helper
-  every other limb uses. `decode.toml` is identical in all three spec revisions;
+  alignment is what keeps it true. `packed` is the one value in the whole model
+  that passes `2^40`: it packs 58 bits, so it needs the bound against `p` itself
+  rather than the `2^40` helper every other limb uses. `decode.toml` is identical in all three spec revisions;
   PR #1049 rewrites `cpu.toml` and `cpu32.toml`, the consumers, instead.
 
 - `LambdaVM/Buses/Reg.lean` and `Tables/Register.lean` — the REGISTER chip,
-  one row a register (`x0`-`x31`, `x254` the commit index, `x255` the PC),
-  padded from 34 rows to 64. Six of its seven columns are preprocessed and
-  `create_register_air` builds it with `EmptyConstraints`, so like DECODE it has
-  no `circuit`: soundness over an empty constraint set would say nothing. Its
-  content is the three `REG` interactions — push `(reg, 1, init)`, pull
-  `(reg, final_pc_ts, fini)` on `is_pc` and `(reg, T, fini)` on `1 − is_pc` —
-  which open and close the register chain, and `lean_diff_register` pins them.
-  `REG` is the second non-lookup bus here after `KECCAK`: no table, no output,
-  all four of its users pushing and pulling, so its `Guarantees` is `True` for
-  the reason `Buses/Keccak.lean` gives. What the model proves about the table is
-  that `registerOfRow` and `registerBaseAddress` are injective on its own rows —
-  so each register has one initial and one final token in the table — and that
-  every register word sits below 512. `traceRow` is what `generate_trace` writes,
-  checked cell by cell by `lean_diff_register`, and
-  it is where the four `precomputed = true` entries of `register.toml` land:
-  `is_pc` being a `Bit` and `reg` a `Byte` are facts about the preprocessed
-  columns and **not** about the AIR, which has no constraint at all, so the two
-  multiplicities `is_pc` and `1 − is_pc` are complementary by construction.
-  `padding_cancels` is what makes the padding sound: past the 34 registers the
-  row pushes the very token it pulls, so it adds nothing to the `REG` balance —
-  `register.rs:177` says so in prose, and here it is proven whole: `is_pc` is
-  zero there, so push and `T` pull both count once, and the two messages are
-  equal. Note `NUM_REGISTER_ADDRESSES` is `34 · 2 = 68`,
-  the *count* of addresses rather than their span: `x0`-`x31` take 0-63 and
-  `x254`, `x255` take 508-511, with a gap between, so a reader who takes that
-  constant for a bound gets the wrong answer. Nothing in the AIR binds `init` or
-  `fini`; the verifier checks the preprocessed columns against the program
-  (`check_preprocessed`), outside anything modelled here. **`register.toml`
-  exists only in PR #1049**: the vendored copy has `memw_register.toml` and
-  `spec/main` has `reg_read.toml` and `reg_write.toml`, both of an architecture
-  the prover no longer has, so here the PR is not the newest revision but the
-  only one.
+  one row a register (`x0`-`x31`, `x254`, `x255` the PC), padded from 34 rows to
+  64, six of its seven columns preprocessed. Like DECODE it has no `circuit`:
+  `create_register_air` builds it with `EmptyConstraints`. Its content is the
+  three `REG` interactions that open and close the register chain, pinned by
+  `lean_diff_register`, and the shape of `traceRow`: `registerOfRow` is
+  injective, `is_pc` is one on the PC's row alone, and the padding cancels on
+  the honest trace (`padding_cancels`, completeness only: `TS` is committed and
+  unconstrained, and `padding_tokens` says what any padding row sends). The
+  header of `Tables/Register.lean` has the details, including why
+  `register.toml` exists only in PR #1049.
 
 - `LambdaVM/Buses/Memw.lean` and `Tables/MemwR.lean` — MEMW_R, the residual
   register table (`prover/src/tables/register_residual.rs`): the chip that does
   what a CPU row cannot. It is the **only** receiver of `MEMW`, a bus eleven
   modules build a send on, `cpu32` among them,
-  so it is what gives that bus an answerer. Its rows are register writes from
-  outside the CPU and *keep-alives*, which advance a register's clock without
+  so it is what gives that bus an answerer. Its rows are register reads and
+  writes from outside the CPU and *keep-alives*, which advance a register's clock without
   changing its value when the CPU's step range is too small to span the gap. A
   keep-alive has no `MEMW` requester at all — the prover adds the row itself —
   so nothing outside says what the new value should be, and `MU_KEEP · (OLDᵢ −
@@ -355,8 +342,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `MAX_ROWS_TOTAL`, **a verifier constant rather than a constraint**:
   `timestamps_do_not_wrap` states it as an implication so a reader sees exactly
   what has to hold outside the circuit — the AIR has no column counting rows.
-  `equations_independent_of_reg` proves what is usually only asserted: nothing
-  here bounds the register index, which `memw_r.toml` types a `Byte` but
+  `honest_independent_of_reg` proves what is usually only asserted: nothing
+  here bounds the register index (neither `RowSpec` nor `Honest` mentions it, so
+  by completeness `main` accepts a row whatever its `reg`), which `memw_r.toml` types a `Byte` but
   declares `auxiliary` rather than `precomputed`, unlike REGISTER's. What keeps
   a row from naming a register no REGISTER row opened is the `REG` balance. Like
   `register.toml`, **`memw_r.toml` exists only in PR #1049**; the vendored spec
@@ -487,8 +475,9 @@ that they are the same polynomials and the same bus interactions is mechanical:
    `export/local_bytes.json`, the same for the LOCAL_BYTES table. Last, it
    writes `export/keccak_rc.json` (the whole KECCAK_RC table),
    `export/decode.json` (DECODE's packing samples and three of its table
-   entries), `export/register_trace.json` (a register file, its `final_ts` map
-   and REGISTER's trace on them) and `export/bus_ids.json` (the bus ID of every channel the verifier
+   entries), `export/register_trace.json` (a register file, its `final_ts` map,
+   REGISTER's trace on them, its base addresses and the `final_pc_ts` of
+   `register.json`) and `export/bus_ids.json` (the bus ID of every channel the verifier
    proofs name).
 2. `prover/src/tests/lean_diff.rs` is the prover test that reads them:
    `cargo test -p lambda-vm-prover lean_diff -- --nocapture`.
@@ -605,15 +594,18 @@ enforces, on every PR:
   of `generate_trace`. That trace is built from the register file and
   `final_ts` map `export/register_trace.json` carries, and compared cell by cell
   with `REGISTER.traceRow` on the same inputs, which is what ties
-  `padding_cancels` and the `IS_PC` lemmas to the Rust; the test also asserts
-  `IS_PC` is one on row 33 alone and every padding row is `[0,0,0,0,0,0,1]`.
-  The register file has `x0` zero, `x1` all ones, and a word pair of low limb
-  `0` and high limb `1` in both `init` and `fini`; every fifth register is left
-  unaccessed, so both branches of the `final_ts` fallback appear.
+  `padding_cancels` and the `IS_PC` lemmas to the Rust; `register_base_address`
+  is compared with `REGISTER.registerBaseAddress` on the 34 registers.
+  The register file has `x0` zero in both `init` and `fini`, `x1` all ones in
+  `init`, and a register of low limb `0` and high limb `1` in each (`x3` in
+  `init`, `x2` in `fini`); every fifth register but the PC is left
+  unaccessed, so both branches of the `final_ts` fallback appear and the PC's
+  `TS` is not `1`.
   `final_pc_ts` is a constant the AIR is built with, so it has to be fixed on
   both sides; the export is taken at `1234567`, deliberately neither `0` nor
-  `1`, since `1` is the initial token's timestamp and a value shared with it
-  would hide a swap between the two pulls.
+  `1`, the values a model is most likely to have hardcoded in place of the
+  parameter (`1` is the initial token's timestamp): such a model would match an
+  export taken at either.
 
 Every modelled chip now has a test here. The three that landed without one,
 BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were
@@ -834,8 +826,8 @@ constrain those flags to be bits. They are bits because `MSB16` returned them.
 nothing, so `component_rows_correct` discharges `witness.Assumptions` rather
 than leaving it to the caller, and the conclusion is about rows: for any witness
 whose constraints hold, whose channels carry few enough interactions for the
-balance check and whose channels balance, every `DVRM` row carries the quotient
-and remainder of its two operands, signed or unsigned, with the division-by-zero
+balance check and whose channels balance, every active `DVRM` row (`μ ≠ 0`)
+carries the quotient and remainder of its two operands, signed or unsigned, with the division-by-zero
 and overflow cases the spec names. That is the shape `eq_rows_correct` has and
 `LtStaged` still lacks.
 
@@ -894,8 +886,9 @@ Scope limits, not bugs. Each is also noted where it applies.
   either — the verifier binds the preprocessed columns, outside the AIR. And
   until CPU or CPU32 pulls the channel, nothing in the model exercises it.
 - **KECCAK_ROUND is in no ensemble.** The chip itself is proven: `circuit`
-  carries soundness and completeness over 1,480 columns, 141 constraints and
-  1,011 interactions. What it has no counterpart for is its `KECCAK` push, which
+  carries soundness and completeness (an honest row is accepted) over 1,480
+  columns, 141 constraints and 1,011 interactions, for round indices below 32;
+  that the index is below 24 comes from the sponge, which is not modelled. What it has no counterpart for is its `KECCAK` push, which
   `keccak_w.rs` — the sponge — answers in the prover and which no model pulls.
   An ensemble holding this chip alone would push messages nothing pulls, a
   balanced witness would force `μ = 0` on every row, and all three row theorems
@@ -922,7 +915,8 @@ Scope limits, not bugs. Each is also noted where it applies.
   CPU reaches nine buses of which three — `Cpu32`, `MemoryOp`, `Ecall` — have
   no model at all, `Decode` and `Reg` being the ones that now do. So
   `BRANCH.circuit` is a row theorem and a differential check, and no more: no
-  `LogUpBalanced` argument ties its rows to anything, the way `LtStaged` and `DvrmStaged` do for theirs.
+  `LogUpBalanced` argument ties its rows to anything, the way `LtStaged` and
+  `DvrmStaged` do for theirs.
   Adding it to `DvrmStaged` would not help, since a bus that is only pushed
   cannot balance.
 - **The Lean BITWISE table is compared with Rust on 656 sampled rows.** The
@@ -933,9 +927,11 @@ Scope limits, not bugs. Each is also noted where it applies.
   the Sail results of 22 RV64 shift, set-less-than and branch-condition
   instructions, assuming the operands the CPU sends. The CPU is not modelled,
   and the stand-in consumers inside `LtStaged` and `DvrmStaged` conclude `True`,
-  so they keep the ensemble theorems from being vacuous without saying anything
-  about meaning. "Proved against the spec" means `spec/main@2eaf1f080`, not the
-  `spec/` copy in this repository.
+  so they make active rows admissible without saying anything about meaning.
+  No lemma here exhibits a balanced witness with an active row: the consumer
+  removes the reason the theorems were vacuous, but non-vacuity is not proven.
+  "Proved against the spec" means `spec/main@2eaf1f080`, not the `spec/` copy
+  in this repository.
 
 ## Known differences from the Rust prover
 

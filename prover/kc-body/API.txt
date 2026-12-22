@@ -1,0 +1,558 @@
+air.rs: pub enum Step<L> {
+air.rs: pub fn emit_steps<B: KcBuild>(
+air.rs: pub fn emit_program<B: KcBuild>(
+air.rs: pub fn emit_combine<B: KcBuild>(
+argue.rs: pub struct Source {
+argue.rs: pub column: usize,
+argue.rs: pub offset: usize,
+argue.rs: pub trait TableIn<L> {
+argue.rs: fn num_vars(&self) -> usize;
+argue.rs: fn num_columns(&self) -> usize;
+argue.rs: fn steps(&self) -> impl ExactSizeIterator<Item = Step<L>>;
+argue.rs: fn roots(&self) -> impl ExactSizeIterator<Item = (u32, Option<usize>)>;
+argue.rs: fn selectors(&self) -> impl ExactSizeIterator<Item = usize>;
+argue.rs: fn kinds(&self) -> impl ExactSizeIterator<Item = Option<Source>> + Clone;
+argue.rs: pub trait BusIn<L> {
+argue.rs: type Affine<'s>: AffineIn<L>
+argue.rs: fn interactions(&self) -> usize;
+argue.rs: fn numerator(&self, j: usize) -> Self::Affine<'_>;
+argue.rs: fn bus_id(&self, j: usize) -> ConstUse<L>;
+argue.rs: fn elements(&self, j: usize) -> impl Iterator<Item = Self::Affine<'_>>;
+argue.rs: pub struct Pair<'a, B: KcBuild, U> {
+argue.rs: pub claim: &'a Claim<B::Ext>,
+argue.rs: pub bus: U,
+argue.rs: pub z: B::Ext,
+argue.rs: pub alpha_powers: &'a [B::Ext],
+argue.rs: pub struct TablePair<'a, B: KcBuild, U> {
+argue.rs: pub global: Option<Pair<'a, B, U>>,
+argue.rs: pub local: Option<Pair<'a, B, U>>,
+argue.rs: pub struct TermContext<'a, E> {
+argue.rs: pub r: &'a [E],
+argue.rs: pub xi: &'a [E],
+argue.rs: pub betas: &'a [E],
+argue.rs: pub lambdas: [E; 3],
+argue.rs: pub lambda4: Option<E>,
+argue.rs: pub trait ArgueProbe<B: KcBuild, U> {
+argue.rs: fn gkr(&mut self, b: &B);
+argue.rs: fn rounds(&mut self, b: &B, num_vars: usize);
+argue.rs: fn term(&mut self, b: &B, t: usize);
+argue.rs: fn term_at(
+argue.rs: fn reduced(&mut self, b: &B);
+argue.rs: pub struct ArguePlan {
+argue.rs: pub num_vars: usize,
+argue.rs: pub degree: usize,
+argue.rs: pub local: bool,
+argue.rs: pub shifted: Vec<bool>,
+argue.rs: pub type Reduce<'a, E> = (&'a [Vec<E>], &'a [E]);
+argue.rs: pub type ColumnClaims<E> = (Vec<E>, Vec<E>);
+argue.rs: pub struct ArgueWires<'a, E> {
+argue.rs: pub constraint: &'a [Vec<E>],
+argue.rs: pub factor_values: &'a [Vec<E>],
+argue.rs: pub reduces: &'a [Option<Reduce<'a, E>>],
+argue.rs: pub fn emit_selector<B: KcBuild>(b: &mut B, exempt: usize, point: &[B::Ext]) -> B::Ext {
+argue.rs: pub fn emit_shift_eval<B: KcBuild>(b: &mut B, x: &[B::Ext], y: &[B::Ext], k: usize) -> B::Ext {
+argue.rs: pub fn claim_point_vars(interactions: usize, num_row_vars: usize) -> usize {
+argue.rs: pub fn emit_claim_statements<B: KcBuild, U: BusIn<B::LitExt>>(
+argue.rs: pub fn weave<E: Copy, K: Iterator<Item = Option<Source>> + Clone>(
+argue.rs: pub fn emit_table_term<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::LitExt> + Copy>(
+argue.rs: pub fn emit_table_term_at_with<B: KcBuild, I: TableIn<B::LitExt>, U: BusIn<B::LitExt> + Copy>(
+argue.rs: pub fn put_table_key<L: Copy, I: TableIn<L>>(
+argue.rs: pub fn put_bus_key<L: Copy, U: BusIn<L>>(
+argue.rs: pub fn emit_direct_columns<B: KcBuild>(
+argue.rs: pub const REDUCE_DEGREE: usize = 2;
+argue.rs: pub fn emit_claim_reduce<B: KcBuild, T: Transcript<B>>(
+argue.rs: pub fn emit_xi_rounds<B: KcBuild, T: Transcript<B>>(
+argue.rs: pub fn emit_argue_rest<
+argue.rs: pub struct Walk<E> {
+argue.rs: pub outputs: Vec<(E, E)>,
+argue.rs: pub points: Vec<Vec<E>>,
+argue.rs: pub widths: Vec<usize>,
+argue.rs: pub values: Vec<E>,
+argue.rs: pub struct WalkLadders<'a, B: KcBuild> {
+argue.rs: pub plan: &'a LadderPlan<B::LitFelt>,
+argue.rs: pub bus_outputs: &'a [(B::Ext, B::Ext)],
+argue.rs: pub gkr: &'a [Vec<LadderStepWires<B>>],
+argue.rs: pub struct WalkArgue<'a, B: KcBuild, I> {
+argue.rs: pub plan: &'a ArguePlan,
+argue.rs: pub proof: &'a ArgueWires<'a, B::Ext>,
+argue.rs: pub tables: &'a [I],
+argue.rs: pub beta: B::Ext,
+argue.rs: pub legs: &'a [Leg],
+argue.rs: pub fn emit_batched_walk<
+argue.rs: pub struct WalkLocal<'a, B: KcBuild, U> {
+argue.rs: pub claims: &'a [Option<Claim<B::Ext>>],
+argue.rs: pub buses: &'a [Option<U>],
+argue.rs: pub z: B::Ext,
+argue.rs: pub alpha_powers: &'a [B::Ext],
+argue.rs: pub fn emit_batched_walk_classed<
+argue.rs: pub struct SegmentWords {
+argue.rs: pub trees: usize,
+argue.rs: pub bins: Vec<Vec<LadderWords>>,
+argue.rs: pub after_g: AfterGWords,
+argue.rs: pub struct SegmentArgue<'a, B: KcBuild, I> {
+argue.rs: pub ladders: &'a LadderPlan<B::LitFelt>,
+argue.rs: pub plan: &'a ArguePlan,
+argue.rs: pub tables: &'a [I],
+argue.rs: pub beta: B::Ext,
+argue.rs: pub legs: &'a [Leg],
+argue.rs: pub struct SegmentLocal<'a, B: KcBuild, U> {
+argue.rs: pub claims: &'a [Option<Claim<B::Ext>>],
+argue.rs: pub buses: &'a [Option<U>],
+argue.rs: pub z: B::Ext,
+argue.rs: pub alpha: B::Ext,
+argue.rs: pub powers: usize,
+argue.rs: pub fn emit_walk_segment<
+argue.rs: pub fn emit_walk_segment_classed<
+b3.rs: pub const BLOCK_LEN: usize = 64;
+b3.rs: pub const fn num_blocks(len_bytes: usize) -> usize {
+b3.rs: pub const fn block_flags(index: usize, num_blocks: usize) -> u32 {
+b3.rs: pub const fn block_len_of(index: usize, len_bytes: usize) -> u32 {
+b3.rs: pub enum Cv<C> {
+b3.rs: pub enum Block<C> {
+b3.rs: pub fn chain_from<B: KcBuild>(
+b3.rs: pub fn hash_pair<B: KcBuild>(
+b3.rs: pub fn absorb_all<B: KcBuild>(
+b3.rs: pub fn midstate_words<B: KcBuild>(b: &mut B, cv: &[u32; 8]) -> [B::Cell; 2] {
+b3.rs: pub fn felt_chain<B: KcBuild>(
+b3.rs: pub fn resumed<B: KcBuild>(
+b3.rs: pub fn felts_resumed<B: KcBuild>(
+b3.rs: pub fn pow_bits<B: KcBuild>(
+block.rs: pub fn emit_share<B: KcBuild>(b: &mut B, p: B::Ext, q: B::Ext) -> B::Ext {
+block.rs: pub fn emit_commit_ood<B: KcBuild, T: Transcript<B>>(
+block.rs: pub fn emit_commit_ood_labelled<B: KcBuild, T: Transcript<B>>(
+block.rs: pub fn emit_local_absorbs<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
+block.rs: pub fn emit_local_balance<B: KcBuild>(b: &mut B, outputs: &[(B::Ext, B::Ext)]) {
+block.rs: pub fn absorb_fork_index<B: KcBuild, T: Transcript<B>>(
+block.rs: pub fn emit_fork_entry<B: KcBuild, T: Transcript<B>>(
+block.rs: pub struct LocalPlan<L> {
+block.rs: pub n_stack: usize,
+block.rs: pub log_size: usize,
+block.rs: pub answers: usize,
+block.rs: pub trees: usize,
+block.rs: pub hints: Vec<Vec<crate::hint::LadderWords>>,
+block.rs: pub ladders: crate::ladder::LadderPlan<L>,
+block.rs: pub members: Vec<usize>,
+block.rs: pub tables: usize,
+block.rs: pub struct LocalLeaf<B: KcBuild> {
+block.rs: pub point: Vec<B::Ext>,
+block.rs: pub state: B::Digest,
+block.rs: pub z: B::Ext,
+block.rs: pub alpha: B::Ext,
+block.rs: pub claims: Vec<Option<crate::ladder::Claim<B::Ext>>>,
+block.rs: pub fn emit_local_argue<B: KcBuild, T: Transcript<B>, D: AsRef<[B::LitByte]>>(
+block.rs: pub trait BodyProbe<B: KcBuild> {
+block.rs: fn routed(&mut self, b: &B);
+block.rs: fn local_argued(&mut self, b: &B);
+block.rs: fn walked(&mut self, b: &B);
+block.rs: fn ood_point(&mut self, b: &B);
+block.rs: pub struct KcLocal<'a, B: KcBuild, D, U> {
+block.rs: pub plan: LocalPlan<B::LitFelt>,
+block.rs: pub label: &'a [B::LitByte],
+block.rs: pub digests: &'a [D],
+block.rs: pub global: &'a [Option<(usize, U)>],
+block.rs: pub buses: &'a [Option<U>],
+block.rs: pub powers: usize,
+block.rs: pub enum KcWalk<'a, B: KcBuild, D, U> {
+block.rs: pub struct KcEntry<'a, B: KcBuild> {
+block.rs: pub alpha: B::Ext,
+block.rs: pub ladder_len: usize,
+block.rs: pub index: &'a [B::LitByte; 8],
+block.rs: pub prefix: &'a [B::LitByte],
+block.rs: pub n_stack: usize,
+block.rs: pub log_size: usize,
+block.rs: pub struct KcBody<'a, B: KcBuild, I, D, U> {
+block.rs: pub entry: KcEntry<'a, B>,
+block.rs: pub words: crate::argue::SegmentWords,
+block.rs: pub argue: crate::argue::SegmentArgue<'a, B, I>,
+block.rs: pub walk: KcWalk<'a, B, D, U>,
+block.rs: pub z: B::Ext,
+block.rs: pub opening: crate::stacked::OpeningPlan<B::LitFelt>,
+block.rs: pub roots: &'a [B::Cell],
+block.rs: pub answers: &'a [B::Ext],
+block.rs: pub fn emit_kc_body<
+bus.rs: pub enum Term<L> {
+bus.rs: pub enum Tail<L> {
+bus.rs: pub struct Affine<L> {
+bus.rs: pub terms: Vec<Term<L>>,
+bus.rs: pub tail: Tail<L>,
+bus.rs: pub trait AffineIn<L> {
+bus.rs: fn terms(&self) -> impl Iterator<Item = Term<L>>;
+bus.rs: fn tail(&self) -> Tail<L>;
+bus.rs: pub fn put_affine_key<L: Copy, A: AffineIn<L>>(
+bus.rs: pub fn emit_affine<B: KcBuild, A: AffineIn<B::LitExt>>(
+bus.rs: pub fn emit_interaction<B: KcBuild, A: AffineIn<B::LitExt>>(
+bus.rs: pub fn emit_eq_evals<B: KcBuild>(b: &mut B, point: &[B::Ext]) -> Vec<B::Ext> {
+cap.rs: pub fn pack_digest<B: KcBuild>(b: &mut B, d: &[B::Cell]) -> B::Cell {
+chain.rs: pub fn emit_mle_eval<B: KcBuild>(b: &mut B, values: &[B::Ext], point: &[B::Ext]) -> B::Ext {
+chain.rs: pub fn emit_eq_index<B: KcBuild>(
+chain.rs: pub fn emit_require_out_of_domain<B: KcBuild>(b: &mut B, raised: B::Ext, one: B::Ext) {
+chain.rs: pub fn emit_out_of_domain_point<B: KcBuild>(
+chain.rs: pub fn emit_final_check<B: KcBuild>(
+chain.rs: pub type ShiftClaim<E, F> = (E, Vec<F>, usize);
+chain.rs: pub fn emit_shift_weight<B: KcBuild>(
+chain.rs: pub enum Step {
+chain.rs: pub trait ChainProbe<B: KcBuild> {
+chain.rs: fn step(&mut self, b: &B, step: Step);
+chain.rs: fn ext(&mut self, e: B::Ext);
+chain.rs: fn index(&mut self, bits: &[B::Bit]);
+chain.rs: fn ood_domain(&mut self, log_size: usize);
+chain.rs: fn closing(&mut self, claim: B::Ext, weight: B::Ext);
+chain.rs: fn shift_claims(
+chain.rs: fn shift_weight(&mut self, shift: &[ShiftClaim<B::Ext, B::Felt>], alphas: usize);
+chain.rs: pub struct RoundNonces<F> {
+chain.rs: pub folding: Option<F>,
+chain.rs: pub ood: Option<F>,
+chain.rs: pub query: Option<F>,
+chain.rs: pub struct ChainRoundWires<'a, B: KcBuild> {
+chain.rs: pub sumcheck: &'a [Vec<B::Ext>],
+chain.rs: pub next_root: Option<B::Digest>,
+chain.rs: pub ood_value: Option<B::Ext>,
+chain.rs: pub nonces: RoundNonces<B::Felt>,
+chain.rs: pub current: &'a [QueryOpening<'a, B>],
+chain.rs: pub next: &'a [QueryOpening<'a, B>],
+chain.rs: pub current_cap: &'a [B::Digest],
+chain.rs: pub next_cap: &'a [B::Digest],
+chain.rs: pub final_poly: &'a [B::Ext],
+chain.rs: pub struct RoundConsts<L> {
+chain.rs: pub fold_factors: Vec<ConstUse<L>>,
+chain.rs: pub fold_strides: Vec<ConstUse<L>>,
+chain.rs: pub point_factors: Vec<ConstUse<L>>,
+chain.rs: pub successor_log: usize,
+chain.rs: pub struct RoundPlan {
+chain.rs: pub k: usize,
+chain.rs: pub messages: usize,
+chain.rs: pub queried: bool,
+chain.rs: pub final_vars: Option<usize>,
+chain.rs: pub has_next: bool,
+chain.rs: pub depth: usize,
+chain.rs: pub trees: usize,
+chain.rs: pub queries: usize,
+chain.rs: pub cap: usize,
+chain.rs: pub reversed_walk: bool,
+chain.rs: pub struct ChainPlan<L> {
+chain.rs: pub rounds: Vec<RoundPlan>,
+chain.rs: pub consts: Vec<RoundConsts<L>>,
+chain.rs: pub trees: usize,
+chain.rs: pub index_vars: usize,
+chain.rs: pub chain_vars: usize,
+chain.rs: pub grind: (usize, usize, usize),
+chain.rs: pub ext_degree: usize,
+chain.rs: pub cap_mode: CapMode,
+chain.rs: pub joint: Option<JointLeaf>,
+chain.rs: pub one: ConstUse<L>,
+chain.rs: pub fn emit_spent_grind<B: KcBuild, T: Transcript<B>>(
+chain.rs: pub fn tree_auth<B: KcBuild>(
+chain.rs: pub fn block_ext<B: KcBuild>(b: &mut B, values: BlockValues<'_, B>) -> Vec<B::Ext> {
+chain.rs: pub fn emit_combine<B: KcBuild>(
+chain.rs: pub fn emit_combine_joint<B: KcBuild>(
+chain.rs: pub fn folded_block<B: KcBuild>(
+chain.rs: pub fn emit_power_coefficients<B: KcBuild>(b: &mut B, values: &[B::Ext], n: usize) -> Vec<B::Ext> {
+chain.rs: pub fn horner_ext<B: KcBuild>(b: &mut B, alpha: B::Ext, coeffs_low_to_high: &[B::Ext]) -> B::Ext {
+chain.rs: pub fn emit_query_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+chain.rs: pub fn emit_claim_queries<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+chain.rs: pub fn emit_shift_claims<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+chain.rs: pub fn emit_final_poly_phase<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+chain.rs: pub fn emit_chain<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+chain.rs: pub const SUMCHECK_DEGREE: usize = 2;
+epoch.rs: pub fn emit_grinding_check<B: KcBuild>(
+fold.rs: pub fn prepare_lean_alphas<B: KcBuild>(b: &mut B, alphas: &[B::Ext]) -> (Vec<B::Ext>, B::Felt) {
+fold.rs: pub fn emit_fold_coset_lean_at<B: KcBuild>(
+fold.rs: pub fn emit_fold_coset_lean<B: KcBuild>(
+hint.rs: pub const NODE_WORDS: usize = 2;
+hint.rs: pub struct RoundWords {
+hint.rs: pub messages: usize,
+hint.rs: pub carries: [bool; 3],
+hint.rs: pub cap_nodes: usize,
+hint.rs: pub openings: usize,
+hint.rs: pub block: usize,
+hint.rs: pub base_block: bool,
+hint.rs: pub path: usize,
+hint.rs: pub next: bool,
+hint.rs: pub sent: usize,
+hint.rs: pub fn words(&self) -> usize {
+hint.rs: pub enum CurrentBlock<B: KcBuild> {
+hint.rs: pub type CurrentOpening<B> = (CurrentBlock<B>, Vec<<B as KcBuild>::Digest>);
+hint.rs: pub type NextOpening<B> = (Vec<<B as KcBuild>::Ext>, Vec<<B as KcBuild>::Digest>);
+hint.rs: pub struct RoundStorage<B: KcBuild> {
+hint.rs: pub sumchecks: Vec<Vec<Vec<B::Ext>>>,
+hint.rs: pub currents: Vec<Vec<CurrentOpening<B>>>,
+hint.rs: pub nexts: Vec<Vec<NextOpening<B>>>,
+hint.rs: pub roots: Vec<Option<B::Digest>>,
+hint.rs: pub oods: Vec<Option<B::Ext>>,
+hint.rs: pub nonces: Vec<RoundNonces<B::Felt>>,
+hint.rs: pub current_caps: Vec<Vec<B::Digest>>,
+hint.rs: pub next_caps: Vec<Vec<B::Digest>>,
+hint.rs: pub sent: Vec<Vec<B::Ext>>,
+hint.rs: pub fn chain_words(rounds: &[RoundWords]) -> usize {
+hint.rs: pub fn hint(b: &mut B, at: &mut B::Cursor, rounds: &[RoundWords]) -> Self {
+hint.rs: pub fn openings(&self) -> (Vec<Vec<QueryOpening<'_, B>>>, Vec<Vec<QueryOpening<'_, B>>>) {
+hint.rs: pub fn wires<'a>(
+hint.rs: pub fn hint_group_chains<B: KcBuild>(
+hint.rs: pub struct LadderWords {
+hint.rs: pub parent: usize,
+hint.rs: pub degree: usize,
+hint.rs: pub halves: usize,
+hint.rs: pub struct LadderStepWires<B: KcBuild> {
+hint.rs: pub sumcheck: Vec<Vec<B::Ext>>,
+hint.rs: pub halves: Vec<[B::Ext; 4]>,
+hint.rs: pub fn hint_ladders<B: KcBuild>(
+hint.rs: pub struct TableWords {
+hint.rs: pub sources: usize,
+hint.rs: pub reduce: Option<(usize, usize, usize)>,
+hint.rs: pub struct AfterGWords {
+hint.rs: pub constraint: (usize, usize),
+hint.rs: pub tables: Vec<TableWords>,
+hint.rs: pub stream_cells: Option<usize>,
+hint.rs: pub type ReduceParts<E> = (Vec<Vec<E>>, Vec<E>);
+hint.rs: pub struct AfterGWires<B: KcBuild> {
+hint.rs: pub constraint: Vec<Vec<B::Ext>>,
+hint.rs: pub factor_values: Vec<Vec<B::Ext>>,
+hint.rs: pub stream_tail: Option<Vec<B::Ext>>,
+hint.rs: pub reduce_parts: Vec<Option<ReduceParts<B::Ext>>>,
+hint.rs: pub fn hint_after_g<B: KcBuild>(b: &mut B, at: &mut B::Cursor, w: &AfterGWords) -> AfterGWires<B> {
+ladder.rs: pub enum Relation {
+ladder.rs: pub const fn layers(self) -> usize {
+ladder.rs: pub struct StepPlan {
+ladder.rs: pub parent: usize,
+ladder.rs: pub degree: usize,
+ladder.rs: pub relations: Vec<(usize, Relation)>,
+ladder.rs: pub fn halves(&self) -> usize {
+ladder.rs: pub fn draws_second(&self) -> bool {
+ladder.rs: pub struct BinPlan<L> {
+ladder.rs: pub tables: Vec<usize>,
+ladder.rs: pub members: Vec<(usize, usize)>,
+ladder.rs: pub heights: Vec<usize>,
+ladder.rs: pub schedule: Vec<StepPlan>,
+ladder.rs: pub counted: Option<(usize, L)>,
+ladder.rs: pub struct TableTrees {
+ladder.rs: pub count: usize,
+ladder.rs: pub first: usize,
+ladder.rs: pub combine_vars: usize,
+ladder.rs: pub struct LadderPlan<L> {
+ladder.rs: pub bins: Vec<BinPlan<L>>,
+ladder.rs: pub tables: Vec<TableTrees>,
+ladder.rs: pub trees: usize,
+ladder.rs: pub c2_every_step: bool,
+ladder.rs: pub double_degree: usize,
+ladder.rs: pub type Claim<E> = (Vec<E>, E, E);
+ladder.rs: pub fn emit_relation<B: KcBuild>(
+ladder.rs: pub fn emit_line<B: KcBuild>(b: &mut B, lo: B::Ext, hi: B::Ext, c: B::Ext) -> B::Ext {
+ladder.rs: pub fn emit_combine_chunks<B: KcBuild>(
+ladder.rs: pub fn emit_add_fractions<B: KcBuild>(b: &mut B, outputs: &[(B::Ext, B::Ext)]) -> (B::Ext, B::Ext) {
+ladder.rs: pub fn emit_sumcheck_rounds<B: KcBuild>(
+ladder.rs: pub fn emit_active_bits<B: KcBuild>(b: &mut B, m: B::Felt, cap: usize, bits: usize) -> Vec<B::Bit> {
+ladder.rs: pub fn emit_ladders<B: KcBuild, T: Transcript<B>>(
+lib.rs: pub mod air;
+lib.rs: pub mod argue;
+lib.rs: pub mod b3;
+lib.rs: pub mod block;
+lib.rs: pub mod bus;
+lib.rs: pub mod cap;
+lib.rs: pub mod chain;
+lib.rs: pub mod epoch;
+lib.rs: pub mod fold;
+lib.rs: pub mod hint;
+lib.rs: pub mod ladder;
+lib.rs: pub mod open;
+lib.rs: pub mod piece;
+lib.rs: pub mod poly;
+lib.rs: pub mod pre;
+lib.rs: pub mod stacked;
+lib.rs: pub mod tr;
+lib.rs: pub enum Code {
+lib.rs: pub enum ConstUse<L> {
+lib.rs: pub trait KcBuild {
+lib.rs: type Felt: Copy;
+lib.rs: type Ext: Copy;
+lib.rs: type Cell: Copy;
+lib.rs: type Bit: Copy;
+lib.rs: type LitFelt: Copy;
+lib.rs: type LitExt: Copy;
+lib.rs: type LitByte: Copy;
+lib.rs: type Digest: Copy + AsRef<[Self::Cell]>;
+lib.rs: type CapTable: Copy;
+lib.rs: type Cursor: Copy;
+lib.rs: fn eadd(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
+lib.rs: fn esub(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
+lib.rs: fn emul(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
+lib.rs: fn emul_add(&mut self, a: Self::Ext, b: Self::Ext, c: Self::Ext) -> Self::Ext;
+lib.rs: fn ediv(&mut self, a: Self::Ext, b: Self::Ext) -> Self::Ext;
+lib.rs: fn assert_eq_ext(&mut self, a: Self::Ext, b: Self::Ext);
+lib.rs: fn ext_lit(&mut self, v: Self::LitExt) -> Self::Ext;
+lib.rs: fn ext_const_use(&mut self, c: ConstUse<Self::LitExt>) -> Self::Ext;
+lib.rs: fn ext_code(&mut self, c: Code) -> Self::Ext;
+lib.rs: fn mul(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
+lib.rs: fn mul_add(&mut self, a: Self::Felt, b: Self::Felt, c: Self::Felt) -> Self::Felt;
+lib.rs: fn emul_base(&mut self, a: Self::Ext, b: Self::Felt) -> Self::Ext;
+lib.rs: fn felt_code(&mut self, c: Code) -> Self::Felt;
+lib.rs: fn felt_const_use(&mut self, c: ConstUse<Self::LitFelt>) -> Self::Felt;
+lib.rs: fn word_code(&mut self, lanes: [u64; 4]) -> Self::Cell;
+lib.rs: fn add(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
+lib.rs: fn sub(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
+lib.rs: fn div(&mut self, a: Self::Felt, b: Self::Felt) -> Self::Felt;
+lib.rs: fn assert_eq(&mut self, a: Self::Felt, b: Self::Felt);
+lib.rs: fn felt_lit(&mut self, v: Self::LitFelt) -> Self::Felt;
+lib.rs: fn lit_le(&mut self, bytes: &[Self::LitByte], shift: u32) -> Self::LitFelt;
+lib.rs: fn bit_dec32(&mut self, x: Self::Felt) -> [Self::Bit; 32];
+lib.rs: fn be_halves(&mut self, v: Self::Felt) -> [Self::Felt; 2];
+lib.rs: fn bit_felt(&mut self, bit: Self::Bit) -> Self::Felt;
+lib.rs: fn felt_bit(&mut self, f: Self::Felt) -> Self::Bit;
+lib.rs: fn felt_cell(&mut self, f: Self::Felt) -> Self::Cell;
+lib.rs: fn felt_ext(&mut self, f: Self::Felt) -> Self::Ext;
+lib.rs: fn cell_felt(&mut self, c: Self::Cell) -> Self::Felt;
+lib.rs: fn ext_cell(&mut self, e: Self::Ext) -> Self::Cell;
+lib.rs: fn digest_of(&mut self, words: [Self::Cell; 2]) -> Self::Digest;
+lib.rs: fn pack_ext(&mut self, coords: &[Self::Felt]) -> Self::Ext;
+lib.rs: fn cap_table(&mut self, words: &[Self::Cell]) -> Self::CapTable;
+lib.rs: fn cap_read(&mut self, table: Self::CapTable, bits: &[Self::Bit]) -> Self::Cell;
+lib.rs: fn select(&mut self, bit: Self::Bit, l: Self::Cell, r: Self::Cell) -> [Self::Cell; 2];
+lib.rs: fn b3_compress(
+lib.rs: fn b3_compress_rev(
+lib.rs: fn unpack(&mut self, w: Self::Cell) -> [Self::Felt; 4];
+lib.rs: fn pack_word(&mut self, lanes: [Self::Felt; 4]) -> Self::Cell;
+lib.rs: fn hint_run(&mut self, at: &mut Self::Cursor, count: usize) -> Vec<Self::Ext>;
+lib.rs: fn hint_word(&mut self, at: &mut Self::Cursor) -> Self::Cell;
+lib.rs: fn cell_ext(&mut self, c: Self::Cell) -> Self::Ext;
+lib.rs: fn mux(&mut self, bit: Self::Bit, l: Self::Cell, r: Self::Cell) -> Self::Cell;
+lib.rs: fn bit_dec(&mut self, x: Self::Felt, n: usize) -> Vec<Self::Bit>;
+lib.rs: fn enter(&mut self, label: &'static str);
+lib.rs: fn leave(&mut self, label: &'static str);
+lib.rs: fn piece<O: piece::PieceOut<Self>>(
+open.rs: pub type RootLanes<F> = [[F; 4]; 2];
+open.rs: pub enum BlockValues<'a, B: KcBuild> {
+open.rs: pub fn len(&self) -> usize {
+open.rs: pub fn is_empty(&self) -> bool {
+open.rs: pub enum Siblings<'a, B: KcBuild> {
+open.rs: pub struct QueryOpening<'a, B: KcBuild> {
+open.rs: pub values: BlockValues<'a, B>,
+open.rs: pub siblings: Siblings<'a, B>,
+open.rs: pub struct JointLeaf {
+open.rs: pub blocks: usize,
+open.rs: pub per_block: usize,
+open.rs: pub midstate: [u32; 8],
+open.rs: pub fn words<B: KcBuild>(d: &B::Digest) -> [B::Cell; 2] {
+open.rs: pub fn hash_pair<B: KcBuild>(b: &mut B, left: &B::Digest, right: &B::Digest) -> B::Digest {
+open.rs: pub fn leaf_hash<B: KcBuild>(b: &mut B, values: &[B::Felt]) -> B::Digest {
+open.rs: pub fn emit_block_leaf<B: KcBuild>(
+open.rs: pub fn emit_joint_block_leaf<B: KcBuild>(
+open.rs: pub fn merkle_walk<B: KcBuild>(
+open.rs: pub fn merkle_tree_root<B: KcBuild>(b: &mut B, leaves: &[B::Digest]) -> B::Digest {
+open.rs: pub fn assert_word_eq_lanes<B: KcBuild>(b: &mut B, x: B::Cell, y: &[B::Felt; 4]) {
+open.rs: pub fn assert_word_eq<B: KcBuild>(b: &mut B, x: B::Cell, y: B::Cell) {
+open.rs: pub fn assert_digest_eq_lanes<B: KcBuild>(b: &mut B, d: &B::Digest, lanes: &RootLanes<B::Felt>) {
+open.rs: pub fn emit_verify_opening_at<B: KcBuild>(
+open.rs: pub enum CapMode {
+open.rs: pub struct CapCells<B: KcBuild> {
+open.rs: pub fn authenticate(
+open.rs: pub fn height(&self) -> usize {
+open.rs: pub fn verify_path(
+open.rs: pub enum TreeAuth<B: KcBuild> {
+open.rs: pub fn put_ports(&self, w: &mut crate::piece::Wires<B>) {
+open.rs: pub fn cap_height(&self) -> usize {
+open.rs: pub fn verify_opening(
+open.rs: pub fn verify_joint_opening(
+piece.rs: pub struct PieceKey<L, E> {
+piece.rs: pub label: &'static str,
+piece.rs: pub words: Vec<u64>,
+piece.rs: pub lits: Vec<ConstUse<L>>,
+piece.rs: pub elits: Vec<ConstUse<E>>,
+piece.rs: pub struct Wires<B: KcBuild> {
+piece.rs: pub felts: Vec<B::Felt>,
+piece.rs: pub exts: Vec<B::Ext>,
+piece.rs: pub bits: Vec<B::Bit>,
+piece.rs: pub cells: Vec<B::Cell>,
+piece.rs: pub caps: Vec<B::CapTable>,
+piece.rs: pub shape: Vec<u64>,
+piece.rs: pub type Ports<B> = Wires<B>;
+piece.rs: pub fn new() -> Self {
+piece.rs: pub fn clear(&mut self) {
+piece.rs: pub fn felt_run(&mut self, xs: &[B::Felt]) {
+piece.rs: pub fn ext_run(&mut self, xs: &[B::Ext]) {
+piece.rs: pub fn bit_run(&mut self, xs: &[B::Bit]) {
+piece.rs: pub fn cell_run(&mut self, xs: &[B::Cell]) {
+piece.rs: pub fn digest_run(&mut self, xs: &[B::Digest]) {
+piece.rs: pub fn cap(&mut self, t: B::CapTable) {
+piece.rs: pub fn tag(&mut self, w: u64) {
+piece.rs: pub fn take_tag(&mut self) -> u64 {
+piece.rs: pub fn take_felt(&mut self) -> B::Felt {
+piece.rs: pub fn take_ext(&mut self) -> B::Ext {
+piece.rs: pub fn take_bit(&mut self) -> B::Bit {
+piece.rs: pub fn take_cell(&mut self) -> B::Cell {
+piece.rs: pub trait PieceOut<B: KcBuild>: Sized {
+piece.rs: fn put(&self, w: &mut Wires<B>);
+piece.rs: fn take(w: &mut Wires<B>) -> Self;
+piece.rs: pub struct OutExt<E>(pub E);
+piece.rs: pub struct OutFelt<F>(pub F);
+piece.rs: pub struct OutBit<T>(pub T);
+poly.rs: pub fn emit_challenge_powers<B: KcBuild>(b: &mut B, gamma: B::Ext, count: usize) -> Vec<B::Ext> {
+poly.rs: pub fn emit_eq_eval<B: KcBuild>(b: &mut B, r: &[B::Ext], x: &[B::Ext]) -> B::Ext {
+poly.rs: pub fn emit_newton_step<B: KcBuild>(b: &mut B, r: B::Ext, j: usize) -> B::Ext {
+poly.rs: pub fn emit_sumcheck_round<B: KcBuild>(
+pre.rs: pub fn emit_offset_ramp<B: KcBuild>(b: &mut B, point: &[B::Ext]) -> B::Ext {
+pre.rs: pub fn emit_timestamp_ramp<B: KcBuild>(b: &mut B, point: &[B::Ext], stride: u64) -> B::Ext {
+pre.rs: pub fn emit_local_bytes_preprocessed<B: KcBuild>(
+pre.rs: pub enum Leg {
+pre.rs: pub fn emit_leg<B: KcBuild>(b: &mut B, leg: &Leg, point: &[B::Ext], column_values: &[B::Ext]) {
+stacked.rs: pub struct ColumnClaim<'a, E> {
+stacked.rs: pub point: &'a [E],
+stacked.rs: pub weight: E,
+stacked.rs: pub struct WeightPlan {
+stacked.rs: pub parents: Vec<Vec<usize>>,
+stacked.rs: pub groups: Vec<WeightGroup>,
+stacked.rs: pub struct WeightGroup {
+stacked.rs: pub leader: usize,
+stacked.rs: pub prefix: usize,
+stacked.rs: pub members: Vec<(usize, usize, usize)>,
+stacked.rs: pub fn emit_weight_at<B: KcBuild>(
+stacked.rs: pub struct StackedChain<'a, B: KcBuild> {
+stacked.rs: pub rounds: &'a [ChainRoundWires<'a, B>],
+stacked.rs: pub roots: &'a [B::Cell],
+stacked.rs: pub final_value: B::Ext,
+stacked.rs: pub struct RunPlan<L> {
+stacked.rs: pub polys: Range<usize>,
+stacked.rs: pub chain: ChainPlan<L>,
+stacked.rs: pub index_at: (usize, usize),
+stacked.rs: pub struct StackedPlan<L> {
+stacked.rs: pub runs: Vec<RunPlan<L>>,
+stacked.rs: pub columns: Vec<Vec<usize>>,
+stacked.rs: pub weights: Vec<Option<WeightPlan>>,
+stacked.rs: pub n_stack: usize,
+stacked.rs: pub type OodAnswers<'a, E> = (&'a [E], &'a [E]);
+stacked.rs: pub fn emit_stacked_chains<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+stacked.rs: pub struct WalkGroup<'a, B: KcBuild> {
+stacked.rs: pub plan: StackedPlan<B::LitFelt>,
+stacked.rs: pub chains: &'a [StackedChain<'a, B>],
+stacked.rs: pub ood: Option<OodAnswers<'a, B::Ext>>,
+stacked.rs: pub fn emit_group_walk<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+stacked.rs: pub struct OpeningPlan<L> {
+stacked.rs: pub runs: Vec<Vec<RoundWords>>,
+stacked.rs: pub run_roots: Vec<Range<usize>>,
+stacked.rs: pub stacked: StackedPlan<L>,
+stacked.rs: pub fn emit_group_opening<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
+tr.rs: pub trait Transcript<B: KcBuild> {
+tr.rs: fn absorb_const_bytes(&mut self, b: &mut B, bytes: &[B::LitByte]);
+tr.rs: fn absorb_ext(&mut self, b: &mut B, value: B::Ext);
+tr.rs: fn absorb_digest_lanes(&mut self, b: &mut B, lanes: &[[B::Felt; 4]]);
+tr.rs: fn absorb_root(&mut self, b: &mut B, root: &B::Digest);
+tr.rs: fn sample_ext(&mut self, b: &mut B) -> B::Ext;
+tr.rs: fn sample_index(&mut self, b: &mut B, nbits: usize) -> Vec<B::Bit>;
+tr.rs: fn grind(&mut self, b: &mut B, bits: u8, nonce: B::Felt);
+tr.rs: fn state_digest_wide(&mut self, b: &mut B) -> B::Digest;
+tr.rs: fn absorb_state(&mut self, b: &mut B, state: &B::Digest);
+tr.rs: type State: Clone + crate::piece::PieceOut<B>;
+tr.rs: fn squeezed(&self) -> Self::State;
+tr.rs: fn resumed(state: Self::State) -> Self
+tr.rs: fn mux_state(b: &mut B, bit: B::Bit, old: &Self::State, new: &Self::State) -> Self::State
+tr.rs: pub const BYTES_PER_HALF: usize = 4;
+tr.rs: pub struct Candidate<F> {
+tr.rs: pub lo: F,
+tr.rs: pub hi: F,
+tr.rs: pub fn assert_canonical<B: KcBuild>(b: &mut B, c: Candidate<B::Felt>) {
+tr.rs: pub fn candidate_to_felt<B: KcBuild>(b: &mut B, c: Candidate<B::Felt>) -> B::Felt {
+tr.rs: pub fn is_nonzero<B: KcBuild>(b: &mut B, x: B::Felt) -> B::Bit {
+tr.rs: pub fn candidate_out_of_range<B: KcBuild>(b: &mut B, c: Candidate<B::Felt>) -> B::Bit {
+tr.rs: pub fn felt_of_candidates_live<B: KcBuild>(
+tr.rs: pub fn bits_to_felt<B: KcBuild>(b: &mut B, bits: &[B::Bit]) -> B::Felt {
+tr.rs: pub fn split_half<B: KcBuild>(b: &mut B, d: B::Felt, k: usize) -> (B::Felt, B::Felt) {
+tr.rs: pub enum Piece<'a, L, F> {
+tr.rs: pub fn pack_pieces<'a, B: KcBuild>(
